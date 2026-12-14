@@ -86,7 +86,7 @@ record STInlineEnv (0 s : Type) where
 public export
 conservativeDce : TypeEnv -> FnGraph -> FnGraph
 conservativeDce tenv fg =
-  Builtin.fst (dceAndCompactFn tenv (\_ => MkEffects True True True True True) (\_ => True) fg)
+  Builtin.fst (dceAndCompactFn tenv noCallPermissions fg)
 
 -- Each occurrence contributes a call, including tail calls in nested regions.
 targetsST : STInlineEnv s -> List UOpNode -> (Nat -> ST s ()) -> ST s ()

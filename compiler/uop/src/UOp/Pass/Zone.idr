@@ -194,27 +194,18 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
 -- Scoped region zone transitions backed by O(1) `snapshotDbm` / `rollbackDbm`
 
 export
-withSwitchArmZoneST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> STDbm s ->
-                      UOpId -> Bool -> Integer -> ST s a -> ST s a
-withSwitchArmZoneST fuel nodes aliases dbm scrut scrutIsBool key act =
+withSwitchEntryST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> STDbm s ->
+                    UOpId -> Bool -> SwitchFact -> ST s a -> ST s a
+withSwitchEntryST fuel nodes aliases dbm scrut scrutIsBool fact act =
   withDbmScope dbm (do
-    addEqIntegerDbm dbm scrut key
-    whenST scrutIsBool (refineBoolST fuel nodes aliases scrut (key /= 0) dbm)
-    act)
-
-hasZeroArmKey : List (Integer, RegionId) -> Bool
-hasZeroArmKey [] = False
-hasZeroArmKey ((k, _) :: rest) = k == 0 || hasZeroArmKey rest
-
-export
-withSwitchDefaultZoneST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> STDbm s ->
-                          UOpId -> Bool -> List (Integer, RegionId) -> ST s a -> ST s a
-withSwitchDefaultZoneST fuel nodes aliases dbm scrut scrutIsBool arms act =
-  withDbmScope dbm (do
-    whenST (hasZeroArmKey arms) (addNonZeroDbm dbm scrut)
-    whenST scrutIsBool (case arms of
-      [(k, _)] => refineBoolST fuel nodes aliases scrut (k == 0) dbm
-      _        => pure ())
+    let refine = \b => whenST scrutIsBool (refineBoolST fuel nodes aliases scrut b dbm)
+    case fact of
+      SoleKey key => do addEqIntegerDbm dbm scrut key
+                        refine (key /= 0)
+      ExcludesZero => do addNonZeroDbm dbm scrut
+                         refine True
+      ExcludesOne => refine False
+      AnyKey => pure ()
     act)
 
 ||| Enter a child region (`Loop`, `Join`, `ArrayBuild`, `Range`, `Reduce`, `Wait`,

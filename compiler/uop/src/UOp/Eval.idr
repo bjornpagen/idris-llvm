@@ -213,6 +213,14 @@ Show MachineFault where
   show (FaultTypeError s) = "type error: " ++ s
   show FaultOutOfFuel = "out of fuel"
 
+-- A frame owns the byte range from the previous top to this one.
+-- Keep a logical value only for each initialized field start.
+public export
+record EvalFrame where
+  constructor MkEvalFrame
+  endByte : Integer
+  fields : List (Addr, Val)
+
 public export
 record Heap where
   constructor MkHeap
@@ -221,7 +229,7 @@ record Heap where
   arrays         : List (Addr, ArrState)
   holes          : List (Addr, HoleState)
   memos          : List (Addr, MemoState)
-  frames         : List (List Val)
+  frames         : List EvalFrame
   traceRev       : List Event
   liveAllocCount : Nat
   allocsMade     : Nat
@@ -875,31 +883,47 @@ evalFieldVal idx (VCell a) h =
     Nothing => Left (FaultMissingEntity ("cell@" ++ show a))
 evalFieldVal _ _ _ = Left (FaultTypeError "field expects cell")
 
-evalFrameOp : FrameKind -> Nat -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalFrameOp FramePush slots _ h =
-  let newFrame = replicate slots (VBits W64 Signed 0)
-  in Right (VUnit, { frames := newFrame :: h.frames } h)
-evalFrameOp FramePop _ _ h =
-  case h.frames of
-    [] => Left FaultFrameUnderflow
-    (_ :: fs) => Right (VUnit, { frames := fs } h)
-evalFrameOp FrameTop _ _ h =
-  Right (VBits W64 Unsigned (maskBits W64 (cast (length h.frames))), h)
-evalFrameOp FrameFieldLoad off _ h =
-  case h.frames of
-    [] => Left FaultFrameUnderflow
-    (top :: _) =>
-      case listGet off top of
-        Nothing => Left (FaultOutOfBounds 0 (cast off))
-        Just v  => Right (v, h)
-evalFrameOp FrameFieldStore off [val] h =
-  case h.frames of
-    [] => Left FaultFrameUnderflow
-    (top :: rest) =>
-      case listSet off val top of
-        Nothing => Left (FaultOutOfBounds 0 (cast off))
-        Just top' => Right (VUnit, { frames := top' :: rest } h)
-evalFrameOp FrameFieldStore _ _ _ = Left (FaultTypeError "frame.fstore expects 1 val")
+frameTop : List EvalFrame -> Integer
+frameTop [] = 0
+frameTop (f :: _) = f.endByte
+
+-- A tag can be read at top minus one word or written at base plus offset.
+frameField : Integer -> Nat -> List EvalFrame -> Either MachineFault (EvalFrame, List EvalFrame, Addr)
+frameField _ _ [] = Left FaultFrameUnderflow
+frameField ptr off (f :: rest) =
+  let addr = ptr + cast off
+      base = frameTop rest
+  in if addr >= base && addr < f.endByte
+       then Right (f, rest, cast (addr - base))
+       else Left (FaultOutOfBounds 0 addr)
+
+evalFrameOp : FrameKind -> Nat -> Ty -> List Val -> Heap -> Either MachineFault (Val, Heap)
+evalFrameOp fk n ty vs h = do
+  Just op <- pure (frameAccess address fk n ty vs)
+    | Nothing => Left (FaultTypeError "invalid operands for frame operation")
+  case op of
+    FrameEnter bytes =>
+      let base = frameTop h.frames
+          fresh = MkEvalFrame (base + cast bytes) []
+      in Right (VBits W64 Signed base, { frames := fresh :: h.frames } h)
+    FrameCursor => Right (VBits W64 Signed (frameTop h.frames), h)
+    FrameLeave bytes => case h.frames of
+      [] => Left FaultFrameUnderflow
+      f :: rest => if f.endByte == frameTop rest + cast bytes
+                     then Right (VUnit, { frames := rest } h)
+                     else Left (FaultTypeError "frame pop size mismatch")
+    FrameRead ptr off => do
+      (f, _, slot) <- frameField ptr off h.frames
+      Just v <- pure (lookup slot f.fields) | Nothing => Left (FaultMissingEntity "uninitialized frame field")
+      Right (v, h)
+    FrameWrite ptr off v => do
+      (f, rest, slot) <- frameField ptr off h.frames
+      let updated = { fields := setAssoc slot v f.fields } f
+      Right (VUnit, { frames := updated :: rest } h)
+  where
+    address : Val -> Maybe Integer
+    address (VBits W64 Signed ptr) = Just ptr
+    address _ = Nothing
 
 -- Pure node evaluation (strictly read-only on `Heap`!)
 
@@ -1349,7 +1373,7 @@ mutual
                 case demandVals nodeBound fg nd.src env h of
                   Left f => Left (OutFault f h)
                   Right (vs, env1) =>
-                    case evalFrameOp fk n vs h of
+                    case evalFrameOp fk n nd.ty vs h of
                       Left f => Left (OutFault f h)
                       Right (v, h1) => evalStmts fuel prog fg rest (setVal uid v env1) h1
               _ => Left (OutFault (FaultTypeError "frame_op missing arg") h)
@@ -1888,8 +1912,8 @@ mutual
     case reuseCell (lookupVar vEnv tokV) sid cid (lookupAllVars vEnv fs) h of
       Left f => (OutFault f h, st)
       Right (v, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
-  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SFrameOp fk n _ _ args k) h =
-    case evalFrameOp fk n (lookupAllVars vEnv args) h of
+  evalRegionTypedS (S fuel) st jEnv lEnv vEnv (SFrameOp fk n _ ty args k) h =
+    case evalFrameOp fk n ty (lookupAllVars vEnv args) h of
       Left f => (OutFault f h, st)
       Right (v, h1) => evalRegionTypedS fuel st jEnv lEnv (ECons v vEnv) k h1
   evalRegionTypedS (S _) st _ _ vEnv (TReturn v) h = (OutReturned (lookupVar vEnv v) h, st)

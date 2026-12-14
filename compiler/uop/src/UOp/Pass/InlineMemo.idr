@@ -28,24 +28,19 @@ isNonCafMemoDelay nd =
     (OpMemoDelay, ArgMemoDelay False _) => True
     _ => False
 
-canAscendToST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
-canAscendToST limit rm start tgt = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mc <- readSTRef curRef
-    case mc of
-      Nothing  => pure False
-      Just cur =>
-        ifST (cur == tgt) (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False) (do
-          mrn <- lookupST rm cur
-          case mrn of
-            Nothing => do writeSTRef curRef Nothing; pure False
-            Just rn =>
-              ifST (rn.kind == RgnSwitchArm || rn.kind == RgnJoin)
-                (do writeSTRef curRef rn.parent; pure (isJust rn.parent))
-                (do writeSTRef curRef Nothing; pure False)))
-  readSTRef resRef
+-- A unique force site can execute repeatedly through sibling joins. Walk
+-- only up to this allocation. Re-entering its own region creates a fresh
+-- delay. Each parent step removes a distinct region from the lexical path.
+oncePerDelayST : List RegionNode -> STTable s RegionNode -> Bool ->
+                 RegionId -> RegionId -> ST s Bool
+oncePerDelayST [] _ _ cur owner = pure (cur == owner)
+oncePerDelayST (_ :: rest) rm dag cur owner =
+  if cur == owner then pure True else do
+    Just rn <- lookupST rm cur | Nothing => pure False
+    Just parent <- pure rn.parent | Nothing => pure False
+    if rn.kind == RgnSwitchArm || (rn.kind == RgnJoin && dag)
+      then oncePerDelayST rest rm dag parent owner
+      else pure False
 
 hasSharedCapBetweenST : STTable s UOpNode -> List UOpId -> List UOpId -> Nat -> Nat -> ST s Bool
 hasSharedCapBetweenST nm caps stmts si fi = do
@@ -56,9 +51,9 @@ hasSharedCapBetweenST nm caps stmts si fi = do
       (anyListST (\sv => do ms <- lookupST nm sv; pure (maybe False (\sn => elem cap sn.src) ms)) between)
       (pure False)) caps
 
-tryOneMemoST : FnGraph -> Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
+tryOneMemoST : FnGraph -> Bool -> Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
                STTable s (Nat, UOpId) -> RegionId -> Nat -> UOpId -> ST s (Maybe FnGraph)
-tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
+tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
   mmNd <- lookupST nm mId
   case mmNd of
     Nothing  => pure Nothing
@@ -86,7 +81,7 @@ tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
                                                 (hasSharedCapBetweenST nm mNd.src fRn.stmts si fi)
                                                 (pure False)
                                     ifST shared (pure Nothing) (do
-                                      asc <- canAscendToST rLim rm fNd.home mR
+                                      asc <- oncePerDelayST g.regions rm dag fNd.home mR
                                       ifST (not asc) (pure Nothing) (do
                                         cMapAll <- buildChildRgnTblST False g.regions
                                         subRgns <- collectSubtreeRegionsST rLim rCap cMapAll memoR
@@ -191,32 +186,29 @@ inlineNonEscapingMemosST fg0 =
     whileFuelST (S (length fg1.nodes)) (do
       g <- readSTRef gRef
       ifST (not (any isNonCafMemoDelay g.nodes)) (pure False) (do
-        let rLim = S (length g.regions)
+        -- Compute transfer evidence once for this graph, before any splice.
+        let dag = any (\rn => rn.kind == RgnJoin) g.regions && acyclicTransfers g
+            rLim = S (length g.regions)
             rCap = maxRgnCapI g.regions
             nCap = maxNodeCapI g.nodes
         nm        <- loadNodeTblST g.nodes
         rm        <- loadRgnTblST g.regions
-        reach     <- collectReachableRegionsST rLim rCap nm rm g.root
-        reachBits <- newSTBitSet rCap
-        forEachST reach (setBitST reachBits)
+        -- Jumps can reach a region without a declaration edge. Count every
+        -- operand before deleting a definition, including uses in dead code.
         useTbl    <- newSTTable nCap
-        forEachST g.nodes (\nd => do
-          inR <- testBitST reachBits nd.home
-          whenST inR (forEachST nd.src (\sv =>
-            modifyST useTbl sv (\cur => Just (case cur of Nothing => (1, nd.nodeId); Just (c, _) => (S c, nd.nodeId))))))
+        forEachST g.nodes (\nd => forEachST nd.src (\sv =>
+          modifyST useTbl sv (\cur => Just (case cur of Nothing => (1, nd.nodeId); Just (c, _) => (S c, nd.nodeId)))))
         stepRef <- newSTRef (the (Maybe FnGraph) Nothing)
-        forEachST reach (\r => do
+        forEachST g.regions (\rn => do
           done <- readSTRef stepRef
           whenST (isNothing done) (do
-            mrn <- lookupST rm r
-            whenJustST mrn (\rn => do
-              siRef <- newSTRef (the Nat 0)
-              forEachST rn.stmts (\sv => do
-                doneS <- readSTRef stepRef
-                si    <- readSTRef siRef; writeSTRef siRef (S si)
-                whenST (isNothing doneS) (do
-                  mRes <- tryOneMemoST g rLim rCap nm rm useTbl r si sv
-                  whenJustST mRes (\g' => writeSTRef stepRef (Just g')))))))
+            siRef <- newSTRef (the Nat 0)
+            forEachST rn.stmts (\sv => do
+              doneS <- readSTRef stepRef
+              si    <- readSTRef siRef; writeSTRef siRef (S si)
+              whenST (isNothing doneS) (do
+                mRes <- tryOneMemoST g dag rLim rCap nm rm useTbl rn.rgnId si sv
+                whenJustST mRes (\g' => writeSTRef stepRef (Just g'))))))
         mStep <- readSTRef stepRef
         case mStep of
           Just g' => do writeSTRef gRef g'; modifySTRef cntRef S; pure True

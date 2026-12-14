@@ -538,7 +538,7 @@ Show LaunchMapping where
 
 public export
 data LaunchError
-  = ErrOutputDomain String
+  = ErrStorageDomain String
   | ErrMissingParam Nat
   | ErrNegativeExtent Nat Integer
   | ErrGridOverflow String Nat
@@ -546,7 +546,7 @@ data LaunchError
 
 public export
 Eq LaunchError where
-  ErrOutputDomain a    == ErrOutputDomain b    = a == b
+  ErrStorageDomain a       == ErrStorageDomain b       = a == b
   ErrMissingParam a        == ErrMissingParam b        = a == b
   ErrNegativeExtent s1 v1  == ErrNegativeExtent s2 v2  = s1 == s2 && v1 == v2
   ErrGridOverflow a1 n1    == ErrGridOverflow a2 n2    = a1 == a2 && n1 == n2
@@ -555,7 +555,7 @@ Eq LaunchError where
 
 public export
 Show LaunchError where
-  show (ErrOutputDomain msg) = msg
+  show (ErrStorageDomain msg)   = msg
   show (ErrMissingParam sl)     = "missing launch parameter slot " ++ show sl
   show (ErrNegativeExtent sl v) = "negative extent " ++ show v ++ " at parameter slot " ++ show sl
   show (ErrGridOverflow ax n)   = "grid overflow on axis " ++ ax ++ ": " ++ show n ++ " > " ++ show maxGpuUint32
@@ -597,17 +597,21 @@ record SharedBuffer where
   ty    : Ty
   count : Nat
 
+-- A recognized array has an exact affine read and common result shape.
+-- Other graphs retain only the independently established destinations.
+data LaunchStorage = ArrayDomains ArrayFootprint | WriteDomains (List (Ty, StorageDomain))
+
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
 export
 data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List GpuKernelParam)
-                                     (LaunchMapping, List (Ty, StorageDomain)) (List SharedBuffer) Nat
+                                     (LaunchMapping, LaunchStorage) (List SharedBuffer) Nat
 
-||| Dispatch needs the physical writes of this exact kernel. An argument
-||| used solely for a serial column loop or an offset is absent from its grid.
+||| A serial fold length or a strided origin is absent from the grid.
+||| Resolve the planned domains with the actual arguments of this dispatch.
 export
 evalLaunchGrid : GpuKernelSpec -> (Nat -> Maybe Integer) -> Either LaunchError DispatchGrid
-evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, writes) _ _) lookupParam =
+evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, storage) _ _) lookupParam =
   let (bx, by, bz) = launchBlockDims lm
       (rx, ry, rz) = launchGridRules lm
   in if bx == 0 || by == 0 || bz == 0
@@ -622,7 +626,7 @@ evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, writes) _ _) lookupParam =
              checkThreads "x" gx bx
              checkThreads "y" gy by
              checkThreads "z" gz bz
-             traverse_ checked writes
+             Right () <- pure (check storage) | Left msg => Left (ErrStorageDomain msg)
              Right (DispatchRun gx gy gz bx by bz)
   where
     argument : Nat -> Either String (Maybe Integer)
@@ -632,10 +636,9 @@ evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, writes) _ _) lookupParam =
                   then Left ("argument " ++ show slot ++ " exceeds signed i64")
                   else Right (Just v)
 
-    checked : (Ty, StorageDomain) -> Either LaunchError ()
-    checked (ty, shape) = case checkDomain argument "output" ty shape of
-      Right () => Right ()
-      Left msg => Left (ErrOutputDomain msg)
+    check : LaunchStorage -> Either String ()
+    check (ArrayDomains access) = checkStorage argument access
+    check (WriteDomains writes) = traverse_ (\(ty, shape) => checkDomain argument "output" ty shape) writes
 
     maxI : Integer
     maxI = cast maxGpuUint32
@@ -1389,12 +1392,16 @@ extractGpuKernelFromFn kernel = do
     Just mapping => do
       shapes <- cooperative fg destinations mapping
       pure (mapping, shapes)
-  traverse_ fitsOutput domains
+  -- The mapping still proves write separation. Array recognition already
+  -- checked its physical spans, including both destinations of a row fold.
+  storage <- case kernelForm kernel of
+    ArrayForm op => pure (ArrayDomains op.storage)
+    _ => traverse_ fitsOutput domains $> WriteDomains domains
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * tyElemBytes b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, domains) bs bytes)
+  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage) bs bytes)
   where
     -- Only a per-row launch constrains a leader to write its own row.
     -- A cooperative column loop always owns a contiguous rectangle.

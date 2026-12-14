@@ -84,21 +84,17 @@ buildEntryWrapperST m layouts = do
     pure ())
   paramIds <- toListSTVec paramIdsVec
   let pIds      = initArg ++ paramIds
-  let retSz     = frameSize layouts m.origRetTy
-  let slotBytes = if retSz > 0 then alignUpWord (max retSz kWordBytes) else 0
-  let sentBytes = slotBytes + kWordBytes
-  sfp <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush sentBytes [] True
+  let sent = sentinel layouts m.origRetTy
+  sfp <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush (frameBytes sent) [] True
   c0  <- emitConstI64ST arena 0 0
-  _   <- emitFrameOpST arena 0 TUnit FrameFieldStore slotBytes [sfp, c0] True
+  _   <- emitFrameOpST arena 0 TUnit FrameFieldStore (tagOffset sent) [sfp, c0] True
   callId <- appendFreshStmtST arena nfFrameStack TUnit 0 pIds (InstCall 0 m.frName)
   mR0a <- lookupRegionST arena 0
   whenJustST mR0a (\r0 => putRegionST arena ({ stmts := r0.stmts ++ [callId] } r0))
-  retVal <- ifST (retSz > 0)
+  retVal <- ifST (tagOffset sent > 0)
               (emitFrameOpST arena 0 m.origRetTy FrameFieldLoad 0 [sfp] True)
-              (case m.origRetTy of
-                 TSum sid => appendFreshPureST arena 0 m.origRetTy 0 [] (InstConst (CAtom sid 0))
-                 _        => emitConstUnitST arena 0)
-  _     <- emitFrameOpST arena 0 TUnit FramePop sentBytes [] True
+              (emitEmptyST arena m.origRetTy)
+  _     <- emitFrameOpST arena 0 TUnit FramePop (frameBytes sent) [] True
   retId <- appendFreshTermST arena 0 TUnit 0 [retVal] InstReturn
   mR0b  <- lookupRegionST arena 0
   whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
@@ -141,10 +137,9 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
 
   -- Arm 0: external caller sentinel frame
   rSent <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-  let retSz = frameSize layouts retTy
-  whenST (retSz > 0) $ do
-    let sentBytes = alignUpWord (max retSz kWordBytes) + kWordBytes
-    retSlotPtr <- emitSubI64ST dfgArena rSent topId sentBytes
+  let sent = sentinel layouts retTy
+  whenST (tagOffset sent > 0) $ do
+    retSlotPtr <- emitSubI64ST dfgArena rSent topId (frameBytes sent)
     _ <- emitFrameOpST dfgArena rSent TUnit FrameFieldStore 0 [retSlotPtr, vVal] True
     pure ()
   uConst  <- emitConstUnitST dfgArena rSent
@@ -157,14 +152,10 @@ buildRetDispatcherST sccId rtIdx retTy fnsVec conts layouts removedConts = do
   forEachST conts (\cr =>
     whenST (cr.retTy == retTy) $ do
       rArm   <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-      baseId <- emitSubI64ST dfgArena rArm topId cr.frameBytes
-      loadedVec <- newSTVec (max 4 (length cr.fields))
-      forEachST cr.fields (\(off, fTy) => do
-        lid <- emitFrameOpST dfgArena rArm fTy FrameFieldLoad off [baseId] True
-        _ <- pushSTVec loadedVec lid
-        pure ())
-      loaded <- toListSTVec loadedVec
-      _ <- emitFrameOpST dfgArena rArm TUnit FramePop cr.frameBytes [] True
+      let bytes = frameBytes cr.frame
+      baseId <- emitSubI64ST dfgArena rArm topId bytes
+      loaded <- restoreCapturesST dfgArena rArm baseId cr.frame
+      _ <- emitFrameOpST dfgArena rArm TUnit FramePop bytes [] True
       let contArgs = loaded ++ [vVal]
       mCfg <- readSTVec fnsVec cr.contFnIdx
       inlined <- case mCfg of

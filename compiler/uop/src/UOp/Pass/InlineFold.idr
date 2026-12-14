@@ -150,13 +150,6 @@ foldLocalConFieldsST sumTbl fg0 =
 
 -- 2. Constant switch folding
 
-constKey : UOpNode -> Maybe Integer
-constKey sc =
-  case (sc.op, sc.arg) of
-    (OpConst, ArgConst (CBits w s raw)) => Just (if s == Signed then toSigned w raw else raw)
-    (OpConst, ArgConst (CBool b))       => Just (if b then 1 else 0)
-    _ => Nothing
-
 public export
 foldConstSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 foldConstSwitchesST fg0 =
@@ -179,7 +172,7 @@ foldConstSwitchesST fg0 =
             case (sw.instr, sw.src) of
               (InstSwitch arms defR, [scId]) => do
                 msc <- lookupST nm scId
-                whenJustST (msc >>= constKey) (\kv => do
+                whenJustST (msc >>= switchConstKey) (\kv => do
                   let chosen = lookupSwitchArm arms defR kv
                   whenST (chosen /= rn.rgnId && chosen /= g.root) (do
                     mcr <- lookupST rm chosen

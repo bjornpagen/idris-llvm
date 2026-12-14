@@ -155,25 +155,30 @@ frameAlignment off = case prim__and_Bits64 (cast off) 7 of
   _ => 1
 
 public export emitFrameOp : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitFrameOp ctx nd srcs =
-  let asPtr : LlvmVal -> ST s LlvmVal
-      asPtr v = if v.ty == lPtr then pure v else emitCastInst ctx "inttoptr" v lPtr
-      maybeInt : LlvmVal -> ST s LlvmVal
-      maybeInt p = case nd.ty of
-        THandle  => emitCastInst ctx "ptrtoint" p lI64
-        TInt _ _ => emitCastInst ctx "ptrtoint" p lI64
-        _        => pure p
-  in case nd.arg of
-    ArgFrame FramePush off => do fn <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False; p <- emitCall ctx CCC lPtr fn [ci64 off]; maybeInt p
-    ArgFrame FrameTop _    => do fn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False; p <- emitCall ctx CCC lPtr fn []; maybeInt p
-    ArgFrame FramePop off  => do fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False; _ <- emitCall ctx CCC lVoid fn [ci64 off]; pure unitVal
-    ArgFrame FrameFieldLoad off => case srcs of
-      (s0 :: _) => do p <- asPtr s0; loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
-      _ => failEmitVal ctx "FrameFieldLoad missing frame ptr"
-    ArgFrame FrameFieldStore off => case srcs of
-      (s0 :: s1 :: _) => do p <- asPtr s0; storeAt ctx s1 p off (frameAlignment off); pure unitVal
-      _ => failEmitVal ctx "FrameFieldStore missing operands"
-    _ => pure unitVal
+emitFrameOp ctx nd srcs = do
+  let InstFrameOp fk n = nd.instr | _ => failEmitVal ctx "expected frame operation"
+  let addr = \v => if v.ty == lI64 then Just v else Nothing
+  let Just op = frameAccess addr fk n nd.ty srcs | _ => failEmitVal ctx "invalid frame operation"
+  case op of
+    FrameEnter bytes => pointer "idris_rt_frame_push" [lI64] [ci64 bytes]
+    FrameCursor => pointer "idris_rt_frame_top" [] []
+    FrameLeave bytes => do
+      fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
+      _ <- emitCall ctx CCC lVoid fn [ci64 bytes]
+      pure unitVal
+    FrameRead base off => do
+      p <- emitCastInst ctx "inttoptr" base lPtr
+      loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
+    FrameWrite base off v => do
+      p <- emitCastInst ctx "inttoptr" base lPtr
+      storeAt ctx v p off (frameAlignment off)
+      pure unitVal
+  where
+    pointer : String -> List LlvmTy -> List LlvmVal -> ST s LlvmVal
+    pointer name tys args = do
+      fn <- declRt ctx.mod name lPtr tys EffDefault False False False
+      p <- emitCall ctx CCC lPtr fn args
+      emitCastInst ctx "ptrtoint" p lI64
 
 elemBytesForAlloc : LayoutTable -> Ty -> Nat
 elemBytesForAlloc _    TBuffer        = 1

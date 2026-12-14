@@ -2,17 +2,19 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Effect-gated `STWorklist` (`VisitOnce`) reachability DCE, O(1) `STNatMap` /
 ||| `STBitSet` dense compaction, cold-branch `OpCon` sinking (`sinkConToUses`),
-||| interprocedural effects and conservative call ordering.
+||| local call permissions and conservative call ordering.
 module UOp.Pass.Dce
 
 import Data.List
 import Data.Maybe
+import Data.List.Quantifiers
 import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
+import UOp.Props
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Types
@@ -21,130 +23,94 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- Fast O(1) local effect row via closed `Instruction` + `BuiltinSym`
-
-||| O(1) local 5-bit effect row matching `UOp.Props.nodeLocalEffects`, resolving
-||| `OpExtCall` via `resolveBuiltinSym` and treating unknown `OpApply` targets
-||| conservatively as `allEffects`.
-public export
-fastNodeLocalEffects : TypeEnv -> (String -> Effects) -> UOpNode -> Effects
-fastNodeLocalEffects tenv fnEff nd =
-  case nd.instr of
-    InstGuard _ _ _    => effCrash
-    InstCrash _ _      => effCrash
-    InstLoop _         => effDiverge
-    InstWait _ _       => effWait
-    InstMemoForce _ _  => joinEff effCrash effDiverge
-    InstApply          => allEffects
-    InstDrop _         => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
-    InstCall _ nm      => fnEff nm
-    InstTailCall _ nm  => fnEff nm
-    InstExtCall sid nm =>
-      case resolveBuiltinSym sid nm of
-        Just bs => (builtinExtSym bs).effects
-        Nothing => allEffects
-    _                  => pureEff
-
 public export
 0 applyNeverEliminable : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (nd : UOpNode) ->
                          nd.instr = InstApply ->
-                         canEliminate (fastNodeLocalEffects tenv fnEff nd) = False
+                         canEliminate (nodeLocalEffects tenv fnEff nd) = False
 applyNeverEliminable _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
-indexFns : Nat -> List FnGraph -> List (Nat, FnGraph)
-indexFns _ [] = []
-indexFns i (fg :: rest) = (i, fg) :: indexFns (S i) rest
+||| A pass can consult a snapshot or decline to delete calls. There is no
+||| callback for manufacturing an optimistic answer when information is absent.
+export
+data CallPermissions = Snapshot (SortedMap String Bool)
 
-buildNameIndex : List (Nat, FnGraph) -> SortedMap String Nat
-buildNameIndex = foldl (\m, (i, fg) => insert fg.fnName i m) empty
+export
+noCallPermissions : CallPermissions
+noCallPermissions = Snapshot empty
 
--- A caller's nodes are contiguous, so its first edge stays at the head
--- of each callee's reverse list until the next function.
-addRevEdgeST : STIdTable s (List Nat) -> Nat -> Nat -> ST s ()
-addRevEdgeST revCallers caller callee =
-  whenST (callee /= caller) $ do
-    callers <- readIdTableOr revCallers callee []
-    let seen = case callers of
-                 c :: _ => c == caller
-                 [] => False
-    unlessST seen (writeIdTable revCallers callee (caller :: callers))
+export
+canDiscard : CallPermissions -> String -> Bool
+canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
 
--- O(V + E) reverse-worklist interprocedural effects
-
-||| Exact interprocedural 5-bit effect fixpoint via `STWorklist Requeue` over
-||| dense function indices, returning `SortedMap String Effects`.
+-- A callee summary controls only a direct call. Local effects and the
+-- statement's own operation determine every other keep decision.
 public export
-computeFnEffectsMap : TypeEnv -> List FnGraph -> SortedMap String Effects
-computeFnEffectsMap _ [] = empty
-computeFnEffectsMap tenv fns =
-  let indexed = indexFns 0 fns; nFns = length indexed; nameToIdx = buildNameIndex indexed
-  in runST (\s => do
-       effTbl <- newSTIdTable {s} nFns pureEff; revCallers <- newSTIdTable nFns (the (List Nat) [])
-       wl <- newSTWorklist nFns; locRef <- newSTRef pureEff
-       forEachST indexed (\(i, fg) => do
-         writeSTRef locRef pureEff
-         forEachST fg.nodes (\nd =>
-           case nd.instr of
-             InstCall _ nm     => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
-             InstTailCall _ nm => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
-             _ => let e = fastNodeLocalEffects tenv (\_ => pureEff) nd
-                  in unlessST (canEliminate e) (modifySTRef locRef (\cur => joinEff cur e)))
-         loc <- readSTRef locRef
-         unlessST (canEliminate loc) (do writeIdTable effTbl i loc; _ <- pushWorklist wl i; pure ()))
-       drainWorklist (6 * nFns) wl (\v => do
-         ev <- readIdTableOr effTbl v pureEff; cs <- readIdTableOr revCallers v []
-         forEachST cs (\u => do
-           eu <- readIdTableOr effTbl u pureEff
-           let merged = joinEff eu ev
-           whenST (merged /= eu) (do writeIdTable effTbl u merged; _ <- pushWorklist wl u; pure ())))
-       outRef <- newSTRef (the (SortedMap String Effects) empty)
-       forEachST indexed (\(i, fg) => do e <- readIdTableOr effTbl i pureEff; modifySTRef outRef (insert fg.fnName e))
-       readSTRef outRef)
-
-||| Per-function ordering summary used by callers for deletion and motion.
-||| Uses `nodeOrdersMemory` so read-only external calls do not falsely claim a
-||| write while every direct call, tail call, `OpApply`, `OpBarrier`, loop/region
-||| statement, and memory/RC write conservatively orders its caller (including
-||| recursive cycles whose local effect row stays empty).
-public export
-computeFnWritesMemMap : List FnGraph -> SortedMap String Bool
-computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any nodeOrdersMemory fg.nodes) m) empty
-
--- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
-
-||| Permission-to-erase axis: true iff `nd` MUST be kept live by DCE even when
-||| its SSA result has zero uses. Strictly distinct from cache flush
-||| (`nodeInvalidatesHeapReads`) and ordering (`nodeOrdersMemory`):
-||| 1. Under eager evaluation, any observable effect (`IO|CRASH|DIVERGE|EXIT|WAIT`)
-|||    keeps the statement (`not (canEliminate eff)`).
-||| 2. Even with `pureEff`, writes/RC/sync/hardware/region-body statements stay live,
-|||    while `OpCall` and `OpExtCall` refine against callee/symbol write summaries.
-public export
-isMustKeepStmt : TypeEnv -> (String -> Effects) -> (String -> Bool) -> UOpNode -> Bool
-isMustKeepStmt tenv fnEff fnWrites nd =
-  if not (canEliminate (fastNodeLocalEffects tenv fnEff nd)) then True
-  else case nd.instr of
-    InstCall _ nm      => fnWrites nm
-    InstExtCall sid nm => extSymWritesMemory sid nm
-    InstBarrier _      => True
-    InstShuffle _      => True
-    InstArrayBuild _ _ => True
-    InstRange _ _      => True
-    InstReduce _ _     => True
-    InstApply          => True
-    _                  => opWritesMemory nd.op
+isMustKeepStmt : TypeEnv -> CallPermissions -> UOpNode -> Bool
+isMustKeepStmt tenv permit nd = case nd.instr of
+  InstCall _ nm => not (canDiscard permit nm)
+  InstExtCall sid nm => case resolveBuiltinSym sid nm of
+    Nothing => True
+    Just b => let sym = builtinExtSym b
+              in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym || sym.flags.isFork
+  InstBarrier _ => True
+  InstShuffle _ => True
+  InstArrayBuild _ _ => True
+  InstRange _ _ => True
+  InstReduce _ _ => True
+  InstApply => True
+  _ => opWritesMemory nd.op || not (canEliminate (nodeLocalEffects tenv (const allEffects) nd))
 
 public export
-0 applyAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
+0 applyAlwaysKept : (tenv : TypeEnv) -> (permit : CallPermissions) ->
                     (nd : UOpNode) -> nd.instr = InstApply ->
-                    isMustKeepStmt tenv fnEff fnWrites nd = True
-applyAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+                    isMustKeepStmt tenv permit nd = True
+applyAlwaysKept _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
 public export
-0 barrierAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
+0 barrierAlwaysKept : (tenv : TypeEnv) -> (permit : CallPermissions) ->
                       (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
-                      isMustKeepStmt tenv fnEff fnWrites nd = True
-barrierAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+                      isMustKeepStmt tenv permit nd = True
+barrierAlwaysKept _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+
+-- Only jumps can close a cycle in a verified region tree. Even strictly
+-- descending jump IDs can cycle via intervening switch edges.
+partialValue : Instruction -> Bool
+partialValue (InstUnreachable _) = True
+partialValue InstArrayIndex = True
+partialValue (InstField _ _ _) = True
+partialValue (InstCast _) = True
+partialValue (InstLoad _) = True
+partialValue (InstAlu op) = aluRequiresNonZero op
+partialValue _ = False
+
+scanBody : TypeEnv -> FnGraph -> Bool -> List UOpNode -> Bool
+scanBody env fg jumped [] = not jumped || acyclicTransfers fg
+scanBody env fg jumped (n :: ns) =
+  not (isMustKeepStmt env noCallPermissions n) &&
+  (not (partialValue n.instr) && scanBody env fg (jumped || n.op == OpJump) ns)
+
+-- Wrapping a mandatory operation in an unused call cannot hide it.
+0 coversBody : (env : TypeEnv) -> (fg : FnGraph) -> (jumped : Bool) ->
+               (ns : List UOpNode) -> scanBody env fg jumped ns = True ->
+               All (\n => (isMustKeepStmt env UOp.Pass.Dce.noCallPermissions n = False,
+                             partialValue n.instr = False)) ns
+coversBody env fg jumped [] yes = []
+coversBody env fg jumped (n :: ns) yes =
+  let (keep, ok, rest) = unpack (isMustKeepStmt env noCallPermissions n) (partialValue n.instr)
+                                  (scanBody env fg (jumped || n.op == OpJump) ns) yes
+  in (keep, ok) :: coversBody env fg (jumped || n.op == OpJump) ns rest
+  where
+    0 unpack : (k, p, r : Bool) -> (not k && (not p && r)) = True ->
+               (k = False, p = False, r = True)
+    unpack False False True Refl = (Refl, Refl, Refl)
+    unpack True _ _ Refl impossible
+    unpack False True _ Refl impossible
+    unpack False False False Refl impossible
+
+export
+callPermissions : TypeEnv -> List FnGraph -> CallPermissions
+callPermissions env fns =
+  Snapshot (foldl (\acc, f => insert f.fnName (scanBody env f False f.nodes) acc) empty fns)
 
 mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
 mapReverseST _ [] = pure []
@@ -162,8 +128,8 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 ||| Remove unreachable/pure-dead nodes & regions and compact surviving IDs densely.
 ||| Single-pass `STWorklist VisitOnce` BFS visits each live node & region at most once.
 public export
-dceAndCompactFn : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph -> (FnGraph, Nat)
-dceAndCompactFn tenv fnEff fnWrites fg =
+dceAndCompactFn : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, Nat)
+dceAndCompactFn tenv permit fg =
   let nodeIds = idExtent (.nodeId) fg.nodes 0
       regionIds = idExtent (.rgnId) fg.regions (S fg.root)
       nCap = nodeIds.extent
@@ -193,7 +159,7 @@ dceAndCompactFn tenv fnEff fnWrites fg =
                  whenJustST mnd (\nd =>
                    case nd.op of
                      OpJoin => pure (); OpLoop => pure ()
-                     _ => whenST (isMustKeepStmt tenv fnEff fnWrites nd) (do _ <- pushWorklist nodeWL sId; pure ()))))
+                     _ => whenST (isMustKeepStmt tenv permit nd) (do _ <- pushWorklist nodeWL sId; pure ()))))
              pure True
            Nothing => do
              mn <- popVisitOnce nodeWL

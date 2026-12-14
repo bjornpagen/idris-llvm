@@ -20,6 +20,7 @@ modules
   , UOp.Module
   , UOp.Op
   , UOp.Typed
+  , UOp.Switch
   , UOp.Arena
   , UOp.Wire
   , UOp.Contract

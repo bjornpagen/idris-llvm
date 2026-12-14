@@ -64,13 +64,6 @@ data ArrayAction
   = ScaleMap AffineRead Bits64 Nat
   | SumRows RowSource Bits64 FoldPermission SumOutput
 
-||| The caller establishes exclusivity of every contiguous output.
-public export
-record ArrayKernel where
-  constructor MkArrayKernel
-  rows : AffineBound
-  action : ArrayAction
-
 i64 : Ty
 i64 = TInt W64 Signed
 
@@ -91,6 +84,43 @@ data StorageDomain
 public export
 rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
 rectangle rows cols pitch = Pitched rows cols pitch 1 (BoundNat 0) (BoundNat 0)
+
+||| Each recognized array has one affine source and one output shape,
+||| shared by both stores when the same fold returns two results.
+export
+data ArrayFootprint = Access Nat Ty StorageDomain StorageDomain
+
+footprint : AffineBound -> ArrayAction -> ArrayFootprint
+footprint rows action = case action of
+  ScaleMap v _ _ => read v v.cols
+  SumRows (ReadRows v) _ _ _ => read v (BoundNat 1)
+  -- The binding still owns all data-dependent entry and sample bounds.
+  SumRows (SegmentedRows offsets _ _ _) _ _ _ =>
+    Access offsets i64 (rectangle rows (BoundNat 2) (BoundNat 1)) (write (BoundNat 1))
+  where
+    write : AffineBound -> StorageDomain
+    write width = rectangle rows width width
+
+    read : AffineRead -> AffineBound -> ArrayFootprint
+    read v width = Access v.inputSlot TF32
+      (Pitched rows v.cols (BoundNat v.rowStride) v.colStride (BoundNat 0) (BoundNat v.offset))
+      (write width)
+
+||| The caller establishes exclusivity of every contiguous output.
+export
+data ArrayKernel = MkArrayKernel AffineBound ArrayAction ArrayFootprint
+
+export
+(.rows) : ArrayKernel -> AffineBound
+(.rows) (MkArrayKernel rows _ _) = rows
+
+export
+(.action) : ArrayKernel -> ArrayAction
+(.action) (MkArrayKernel _ action _) = action
+
+export
+(.storage) : ArrayKernel -> ArrayFootprint
+(.storage) (MkArrayKernel _ _ access) = access
 
 -- At planning, zero is a lower bound on missing extents and on the
 -- combined origin. At dispatch, every referenced argument is required.
@@ -130,24 +160,11 @@ checkDomain lookupArg name ty domain = do
       -- Only the occupied lanes of the last tile contribute.
       Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
 
-checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
-checkSpan name ty m n pitch step offset =
-  checkDomain (const (Right Nothing)) name ty (Pitched m n pitch step (BoundNat 0) (BoundNat offset))
-
-checkStorage : ArrayKernel -> Either String ()
-checkStorage op =
-  let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
-      write = \n => checkSpan "output" TF32 op.rows n n 1 0
-  in case op.action of
-    ScaleMap v _ _ => read v *> write v.cols
-    SumRows source _ _ _ => do
-      case source of
-        ReadRows v => read v
-        -- Adjacent offsets delimit each row. Only the binding can prove
-        -- the data-dependent entry counts and sample indices.
-        SegmentedRows {} => checkSpan "segment offsets" i64 op.rows (BoundNat 2) (BoundNat 1) 1 0
-      -- Each destination gets one value per row, including the empty sum.
-      write (BoundNat 1)
+export
+checkStorage : (Nat -> Either String (Maybe Integer)) -> ArrayFootprint -> Either String ()
+checkStorage lookupArg (Access slot ty src dst) = do
+  checkDomain lookupArg ("input at parameter slot " ++ show slot) ty src
+  checkDomain lookupArg "output" TF32 dst
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -374,7 +391,7 @@ extractArray fg = do
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
   case find (uncovered consumed) fg.nodes of
     Just n => Left (RejectUnsupportedEpilogue ("unaccounted " ++ opName n.op ++ " in array graph"))
-    Nothing => Right (MkArrayKernel rows action)
+    Nothing => Right (MkArrayKernel rows action (footprint rows action))
   where
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of
@@ -408,14 +425,15 @@ directBounds fg vc = do
 checkProduct : VerifiedContraction -> DenseBounds -> Either String ()
 checkProduct vc b = do
   let d = vc.desc
-  checkSpan "output" d.outTy b.rows b.cols b.outPitch 1 0
+      check = checkDomain (const (Right Nothing))
+  check "output" d.outTy (rectangle b.rows b.cols b.outPitch)
   case (b.rows, b.cols) of
     (BoundNat (S _), BoundNat (S _)) => do
       let (r, c) = case vc.rhsStorage of
             RhsStrided True _ => (b.cols, b.inner)
             _ => (b.inner, b.cols)
-      checkSpan "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch 1 0
-      checkSpan "rhs" (reprElemTy d.rhs.repr) r c b.rhsPitch 1 0
+      check "lhs" (reprElemTy d.lhs.repr) (rectangle b.rows b.inner b.lhsPitch)
+      check "rhs" (reprElemTy d.rhs.repr) (rectangle r c b.rhsPitch)
     _ => Right ()
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
@@ -430,7 +448,7 @@ classify : FnGraph -> Either String KernelForm
 classify fg = case fg.regions of
   [_, _, _] => do
     let Right op = extractArray fg | Left err => Right (OtherForm err)
-    checkStorage op
+    checkStorage (const (Right Nothing)) op.storage
     Right (ArrayForm op)
   _ :: _ :: _ :: _ :: _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)

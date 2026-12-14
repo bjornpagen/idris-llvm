@@ -1937,6 +1937,25 @@ frameKindName FramePop        = "pop"
 frameKindName FrameFieldLoad  = "fload"
 frameKindName FrameFieldStore = "fstore"
 
+-- Frames use signed 64-bit byte addresses. Decode the wire operands once
+-- per consumer, keeping the checked address separate from the payload.
+public export
+data FrameAccess : Type -> Type -> Type where
+  FrameEnter  : Nat -> FrameAccess p a
+  FrameCursor : FrameAccess p a
+  FrameLeave  : Nat -> FrameAccess p a
+  FrameRead   : p -> Nat -> FrameAccess p a
+  FrameWrite  : p -> Nat -> a -> FrameAccess p a
+
+export
+frameAccess : (a -> Maybe p) -> FrameKind -> Nat -> Ty -> List a -> Maybe (FrameAccess p a)
+frameAccess _ FramePush n (TInt W64 Signed) [] = Just (FrameEnter n)
+frameAccess _ FrameTop 0 (TInt W64 Signed) [] = Just FrameCursor
+frameAccess _ FramePop n TUnit [] = Just (FrameLeave n)
+frameAccess addr FrameFieldLoad off _ [b] = map (\p => FrameRead p off) (addr b)
+frameAccess addr FrameFieldStore off TUnit [b, v] = map (\p => FrameWrite p off v) (addr b)
+frameAccess _ _ _ _ _ = Nothing
+
 public export
 data RegionKind
   = RgnFnBody | RgnJoin | RgnLoop | RgnSwitchArm

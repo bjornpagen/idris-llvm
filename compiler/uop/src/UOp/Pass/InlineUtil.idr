@@ -276,11 +276,19 @@ isManagedValueTy _             = False
 
 -- Region payload & simple graph edit helpers
 
+-- A payload denotes a fixed-width bit pattern. Keys denote the resulting
+-- mathematical value, including the sign of the scrutinee.
+export
+switchConstKey : UOpNode -> Maybe Integer
+switchConstKey nd = case nd.instr of
+  InstConst (CBits w s raw) => Just (interpBits w s raw)
+  InstConst (CBool b) => Just (if b then 1 else 0)
+  InstConst (CChar c) => Just (cast (ord c))
+  _ => Nothing
+
 public export
 lookupSwitchArm : List (Integer, RegionId) -> RegionId -> Integer -> RegionId
-lookupSwitchArm [] defR _ = defR
-lookupSwitchArm ((k, r) :: rest) defR key =
-  if k == key then r else lookupSwitchArm rest defR key
+lookupSwitchArm arms defR key = fromMaybe defR (Data.List.lookup key arms)
 
 public export
 switchArmFor : UOpNode -> Integer -> RegionId

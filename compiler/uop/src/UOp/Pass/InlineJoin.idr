@@ -14,6 +14,8 @@ import UOp.Op
 import UOp.Pass.InlineGraph
 import public UOp.Pass.InlineClone
 import UOp.Pass.InlineJoinUnbox
+import UOp.Pass.RewritePure
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 
@@ -22,47 +24,49 @@ import UOp.Types
 
 -- Rule 1: Uniform-jump switch collapse
 
+-- Distinct keys can share a body. Even a single live arm can own a pure
+-- argument without scheduling any statements. A jump out of the arm
+-- can move up one level only if its target and arguments are still in scope.
+commonJump : STTable s UOpNode -> STTable s RegionNode -> RegionNode ->
+             List (RegionId, SwitchFact) -> Maybe (RegionId, List UOpId) ->
+             ST s (Maybe (RegionId, List UOpId))
+commonJump _ _ _ [] found = pure found
+commonJump nm rm owner ((ar, _) :: rest) found = do
+  Just arm <- lookupST rm ar | Nothing => pure Nothing
+  True <- pure (null arm.params && null arm.stmts) | False => pure Nothing
+  Just term <- lookupST nm arm.term | Nothing => pure Nothing
+  case term.instr of
+    InstUnreachable True => commonJump nm rm owner rest found
+    InstJump target => case found of
+      Just (r, args) =>
+        if target == r && term.src == args then commonJump nm rm owner rest found else pure Nothing
+      Nothing => do
+        Just dest <- lookupST rm target | Nothing => pure Nothing
+        False <- pure (dest.parent == Just ar) | True => pure Nothing
+        True <- allListST visible term.src | False => pure Nothing
+        commonJump nm rm owner rest (Just (target, term.src))
+    _ => pure Nothing
+  where
+    visible : UOpId -> ST s Bool
+    visible u = do
+      Just nd <- lookupST nm u | Nothing => pure False
+      pure (if isIsolatedRgnKind owner.kind then nd.home == owner.rgnId else nd.home /= ar)
+
 tryCollapseUniformJumpSwitchST : STTable s UOpNode -> STTable s RegionNode ->
                                  List RegionId -> FnGraph -> ST s (Maybe FnGraph)
 tryCollapseUniformJumpSwitchST nm rm rq fg = do
   resRef <- newSTRef (the (Maybe FnGraph) Nothing)
+  let cap = maxNodeCapI fg.nodes
   forEachST rq (\r => do
-    done <- readSTRef resRef
-    whenST (isNothing done) (do
-      mrn <- lookupST rm r
-      whenJustST mrn (\rn => do
-        msw <- lookupST nm rn.term
-        whenJustST msw (\sw =>
-          case (sw.op, sw.arg) of
-            (OpSwitch, ArgSwitch arms defR) => do
-              okRef  <- newSTRef True
-              accRef <- newSTRef (the (Maybe (RegionId, List UOpId)) Nothing)
-              forEachST (map Builtin.snd arms ++ [defR]) (\ar => do
-                ok <- readSTRef okRef
-                whenST ok (do
-                  marn <- lookupST rm ar
-                  case marn of
-                    Nothing  => writeSTRef okRef False
-                    Just arn =>
-                      ifST (not (null arn.params) || not (null arn.stmts)) (writeSTRef okRef False) (do
-                        mat <- lookupST nm arn.term
-                        case mat of
-                          Nothing => writeSTRef okRef False
-                          Just at =>
-                            unlessST (at.op == OpUnreachable) (
-                              case (at.op, at.arg) of
-                                (OpJump, ArgJump tgt) => do
-                                  cur <- readSTRef accRef
-                                  case cur of
-                                    Nothing       => writeSTRef accRef (Just (tgt, at.src))
-                                    Just (t0, a0) => unlessST (t0 == tgt && a0 == at.src) (writeSTRef okRef False)
-                                _ => writeSTRef okRef False))))
-              ok  <- readSTRef okRef
-              acc <- readSTRef accRef
-              whenST ok (whenJustST acc (\(tgt, args) => do
-                let jmpNd = (mkTermNode rn.term 0 TUnit r args (InstJump tgt)).node
-                writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg))))
-            _ => pure ()))))
+    Nothing <- readSTRef resRef | Just _ => pure ()
+    Just rn <- lookupST rm r | Nothing => pure ()
+    Just sw <- lookupST nm rn.term | Nothing => pure ()
+    InstSwitch arms defR <- pure sw.instr | _ => pure ()
+    Just (tgt, args) <- commonJump nm rm rn (switchEntries arms defR) Nothing | Nothing => pure ()
+    -- Removing the switch also removes a use of its strict scrutinee.
+    True <- readyValuesST nm cap (\_ => pure Nothing) sw.src | False => pure ()
+    let jmpNd = (mkTermNode rn.term 0 TUnit r args (InstJump tgt)).node
+    writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg)))
   readSTRef resRef
 
 -- Rule 2: Single-predecessor join inlining
@@ -88,8 +92,9 @@ canContinue (Moving m _) = siblings m
 canContinue (Rewritten _) = False
 
 planMoveST : Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
+             (RegionId -> List UOpId -> ST s Bool) ->
              RegionNode -> Nat -> UOpId -> RegionId -> RegionId -> RegionId -> JoinStep -> ST s JoinStep
-planMoveST rLim nm rm used owner si jStmt jr jmpR root step = do
+planMoveST rLim nm rm used ready owner si jStmt jr jmpR root step = do
   Just jrn <- lookupST rm jr | Nothing => pure step
   Just jmprn <- lookupST rm jmpR | Nothing => pure step
   usedOwner <- testBitST used owner.rgnId
@@ -97,6 +102,9 @@ planMoveST rLim nm rm used owner si jStmt jr jmpR root step = do
   usedPred <- testBitST used jmpR
   ifST (jr == root || usedOwner || usedBody || usedPred) (pure step) (do
     Just jmp <- lookupST nm jmprn.term | Nothing => pure step
+    -- Substitution can defer an argument past the body's first effect
+    -- or erase it completely when the corresponding parameter is unused.
+    True <- ready jmpR jmp.src | False => pure step
     desc <- isRgnDescendantST rLim rm jmpR jr
     let move = MoveJoin owner jrn jmprn si jStmt jmp.src
         reserve = do setBitST used owner.rgnId; setBitST used jr; setBitST used jmpR
@@ -311,10 +319,13 @@ simplifyJoinsST fg0 =
             Nothing => do
               reachBits <- newSTBitSet rCap
               forEachST rq (setBitST reachBits)
+              let nCap = maxNodeCapI g.nodes
+              anchors <- newSTTable nCap
               jMap <- newSTTable rCap
               forEachST (reverse rq) (\r => do
                 mr <- lookupST rm r
                 whenJustST mr (\rn => do
+                  forEachST rn.stmts (\u => insertST anchors u r)
                   mt <- lookupST nm rn.term
                   whenJustST mt (\tn =>
                     case (tn.op, tn.arg) of
@@ -322,6 +333,9 @@ simplifyJoinsST fg0 =
                       _ => pure ())))
               stepRef <- newSTRef Searching
               used <- newSTBitSet rCap
+              let ready = \pred => readyValuesST nm nCap (\u => do
+                    home <- lookupST anchors u
+                    pure (if home == Just pred then Just True else Nothing))
               forEachST rq (\ownerR => do
                 step <- readSTRef stepRef
                 whenST (canContinue step) (do
@@ -336,7 +350,7 @@ simplifyJoinsST fg0 =
                       jrs <- lookupOrST jMap jr []
                       case (jrs, cur) of
                         ([jmpR], _) => do
-                          next <- planMoveST rLim nm rm used rn si jStmt jr jmpR g.root cur
+                          next <- planMoveST rLim nm rm used ready rn si jStmt jr jmpR g.root cur
                           writeSTRef stepRef next
                         (_ :: _ :: _, Searching) => do
                           m3 <- tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR si jStmt jr jrs g

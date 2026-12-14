@@ -14,67 +14,25 @@ import UOp.Types
 
 %default total
 
-||| Exact local 5-bit effect row of a single UOp node given a callee effect table.
+||| Unknown callees and unresolved external names provide no evidence of purity.
 public export
 nodeLocalEffects : TypeEnv -> (String -> Effects) -> UOpNode -> Effects
 nodeLocalEffects tenv fnEff nd =
-  case nd.op of
-    OpConst       => pureEff
-    OpParam       => pureEff
-    OpAlu         => pureEff
-    OpCast        => pureEff
-    OpWhere       => pureEff
-    OpField       => pureEff
-    OpTag         => pureEff
-    OpArrayIndex  => pureEff
-    OpArrayView   => pureEff
-    OpJoin        => pureEff
-    OpJump        => pureEff
-    OpSwitch      => pureEff
-    OpReturn      => pureEff
-    OpCon         => pureEff
-    OpLambda      => pureEff
-    OpMemoDelay   => pureEff
-    OpArrayBuild  => pureEff
-    OpRange       => pureEff
-    OpReduce      => pureEff
-    OpBarrier     => pureEff
-    OpAlloc       => pureEff
-    OpLoad        => pureEff
-    OpStore       => pureEff
-    OpExchange    => pureEff
-    OpArrayUpdate => pureEff
-    OpShuffle     => pureEff
-    OpAsyncCopy   => pureEff
-    OpDup         => pureEff
-    OpIsUnique    => pureEff
-    OpReset       => pureEff
-    OpReuse       => pureEff
-    OpHole        => pureEff
-    OpFrameOp     => pureEff
-    OpUnreachable => pureEff
-    OpGuard       => effCrash
-    OpCrash       => effCrash
-    OpLoop        => effDiverge
-    OpWait        => effWait
-    OpMemoForce   => joinEff effCrash effDiverge
-    OpApply       => joinEff effIO (joinEff effCrash effDiverge)
-    OpDrop        => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
-    OpCall        =>
-      case nd.arg of
-        ArgCall _ nm => fnEff nm
-        _            => effIO
-    OpTailCall    =>
-      case nd.arg of
-        ArgCall _ nm => fnEff nm
-        _            => effIO
-    OpExtCall     =>
-      case nd.arg of
-        ArgExtSym sid _ =>
-          case lookupExtSym sid coreExtSyms of
-            Just sym => sym.effects
-            Nothing  => MkEffects True True True True True
-        _ => MkEffects True True True True True
+  case nd.instr of
+    InstGuard _ _ _    => effCrash
+    InstCrash _ _      => effCrash
+    InstLoop _         => effDiverge
+    InstWait _ _       => effWait
+    InstMemoForce _ _  => joinEff effCrash effDiverge
+    InstApply          => allEffects
+    InstDrop _         => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
+    InstCall _ nm      => fnEff nm
+    InstTailCall _ nm  => fnEff nm
+    InstExtCall sid nm =>
+      case resolveBuiltinSym sid nm of
+        Just bs => (builtinExtSym bs).effects
+        Nothing => allEffects
+    _                  => pureEff
 
 ||| Join effects across every node in a function graph.
 public export
@@ -83,7 +41,7 @@ fnBodyEffects tenv fnEff fg =
   foldl (\acc, nd => joinEff acc (nodeLocalEffects tenv fnEff nd)) pureEff fg.nodes
 
 lookupFnEff : String -> List (String, Effects) -> Effects
-lookupFnEff _ [] = pureEff
+lookupFnEff _ [] = allEffects
 lookupFnEff nm ((k, e) :: rest) = if nm == k then e else lookupFnEff nm rest
 
 iterateEff : Nat -> (List (String, Effects) -> List (String, Effects)) ->

@@ -9,22 +9,21 @@ module UOp.Pass.RewritePure
 import Data.Bits
 import Data.List
 import Data.SortedMap
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
+import public UOp.Effects
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 
+%hide Prelude.(>>)
 %default total
 
 -- Single-source op/node classification (strictly separating pure hash-consing,
 -- heap-read cache invalidation, and memory/call ordering)
-
-public export
-allEffects : Effects
-allEffects = MkEffects True True True True True
 
 public export
 isHeapReadOp : Op -> Bool
@@ -59,8 +58,40 @@ public export
 extSymWritesMemory : Nat -> String -> Bool
 extSymWritesMemory sid nm =
   case resolveBuiltinSym sid nm of
-    Just bs => let sym = builtinExtSym bs in sym.mem == MemWrite || sym.flags.writesRc
+    Just bs => extSymInvalidatesHeapReads (builtinExtSym bs)
     Nothing => True
+
+-- A home identifies scope, not execution time. Only an evaluated statement
+-- can cut off this walk. Every newly demanded operand must be safe here.
+export
+readyValuesST : STNatMap s UOpNode -> Nat -> (UOpId -> ST s (Maybe Bool)) ->
+                List UOpId -> ST s Bool
+readyValuesST _ _ _ [] = pure True
+readyValuesST nodes cap scheduled roots = do
+  wl <- newVisitWorklist cap
+  ok <- newSTRef True
+  let enqueue = \xs => forEachST xs (\u => ifST (u < cap)
+        (do _ <- pushWorklist wl u; pure ()) (writeSTRef ok False))
+  enqueue roots
+  drainVisitOnce wl (\u => do
+    True <- readSTRef ok | False => pure ()
+    case !(scheduled u) of
+      Just before => writeSTRef ok before
+      Nothing => do
+        Just nd <- lookupNatMap nodes u | Nothing => writeSTRef ok False
+        ifST (scalar nd.instr) (enqueue nd.src) (writeSTRef ok False))
+  readSTRef ok
+  where
+    scalar : Instruction -> Bool
+    scalar (InstParam _ _) = True
+    scalar (InstConst _) = True
+    scalar InstWhere = True
+    scalar (InstAlu op) = not (aluRequiresNonZero op) && case op of
+      AluFDiv => False; AluRecip => False; AluFPow => False; AluSqrt => False
+      AluSin => False; AluCos => False; AluTan => False; AluASin => False
+      AluACos => False; AluATan => False; AluExp => False; AluLog => False
+      _ => True
+    scalar _ = False
 
 ||| Cache-flush axis: true iff executing `nd` may invalidate previously cached
 ||| heap/buffer reads (`OpField`, `OpTag`, `OpArrayIndex`, `OpLoad`) or active

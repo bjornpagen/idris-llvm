@@ -46,9 +46,37 @@ public export
 frameSize : LayoutTable -> Ty -> Nat
 frameSize layouts t = (frameSizeAlign layouts t).byteSize
 
-public export
-alignUpWord : Nat -> Nat
-alignUpWord n = alignUp n A8
+-- The source identifies the captured SSA value, or the result position
+-- in a sentinel. Storage width and alignment are needed only for the proof.
+record Spill (0 table : LayoutTable) where
+  constructor Save
+  source : UOpId
+  offset : Nat
+  ty : Ty
+  0 aligned : MultipleOf (alignBytes (frameSizeAlign table ty).align) offset
+
+0 physical : {0 table : LayoutTable} -> Spill table -> FieldSlot
+physical (Save u off t aligned) =
+  MkFieldSlot u off (frameSize table t) (frameSizeAlign table t).align
+              (isHeapDmpPtrWithReprs (\sid => map (.repr) (findSum sid table)) t) t aligned
+
+-- Only the packer can build a frame. The tag starts after every slot
+-- and occupies exactly the last word.
+export
+record FrameLayout (0 table : LayoutTable) (0 cursor : Nat) where
+  constructor PackedFrame
+  tagOff : Nat
+  saved : List (Spill table)
+  0 tagAligned : Aligned8 tagOff
+  0 valid : SlotsValid cursor tagOff (map (UOp.Pass.FrameTransform.physical {table}) saved)
+
+export
+frameBytes : FrameLayout table 0 -> Nat
+frameBytes f = f.tagOff + kWordBytes
+
+export
+tagOffset : FrameLayout table 0 -> Nat
+tagOffset f = f.tagOff
 
 -- Frame-cycle SCC metadata & continuation records
 
@@ -67,8 +95,8 @@ record ContRec where
   constructor MkContRec
   tag        : Nat
   retTy      : Ty
-  frameBytes : Nat
-  fields     : List (Nat, Ty)
+  0 originLayouts : LayoutTable
+  frame      : FrameLayout originLayouts 0
   contName   : String
   contFnIdx  : Nat
 
@@ -135,33 +163,65 @@ isCheapRematOp nd =
         _         => False
     _ => False
 
-record CapMeta where
+record CapMeta (0 table : LayoutTable) where
   constructor MkCapMeta
   capUid : UOpId
   capTy  : Ty
   capSA  : SizeAlign
+  0 exact : capSA = frameSizeAlign table capTy
 
-insertCapMetaDesc : CapMeta -> List CapMeta -> List CapMeta
+insertCapMetaDesc : CapMeta table -> List (CapMeta table) -> List (CapMeta table)
 insertCapMetaDesc c [] = [c]
 insertCapMetaDesc c (x :: xs) =
   if alignBytes c.capSA.align >= alignBytes x.capSA.align
     then c :: x :: xs
     else x :: insertCapMetaDesc c xs
 
-sortCapMetasDesc : List CapMeta -> List CapMeta
+sortCapMetasDesc : List (CapMeta table) -> List (CapMeta table)
 sortCapMetasDesc [] = []
 sortCapMetasDesc (c :: cs) = insertCapMetaDesc c (sortCapMetasDesc cs)
 
-packCapMetas : List CapMeta -> Nat -> (List (UOpId, Nat, Ty), List UOpId, Nat)
-packCapMetas [] off = ([], [], off)
-packCapMetas (c :: cs) off =
-  let sz = c.capSA.byteSize
-  in if sz == 0
-       then let (st, uc, finOff) = packCapMetas cs off
-            in (st, c.capUid :: uc, finOff)
-       else let off1 = alignUp off c.capSA.align
-                (st, uc, finOff) = packCapMetas cs (off1 + sz)
-            in ((c.capUid, off1, c.capTy) :: st, uc, finOff)
+prepend : {0 table : LayoutTable} -> (0 cur : Nat) -> (m : CapMeta table) ->
+          (off : Nat) -> (0 after : LTE cur off) ->
+          (0 aligned : MultipleOf (alignBytes m.capSA.align) off) ->
+          FrameLayout table (off + m.capSA.byteSize) -> FrameLayout table cur
+prepend cur (MkCapMeta u t _ Refl) off after aligned (PackedFrame end fields tagAligned valid) =
+  PackedFrame end (Save u off t aligned :: fields) tagAligned (SVCons after valid)
+
+packCapMetas : List (CapMeta table) -> (cur : Nat) ->
+               (FrameLayout table cur, List (UOpId, Ty))
+packCapMetas [] cur =
+  (PackedFrame (alignUp cur A8) [] (alignUpAligned cur A8) (SVNil (alignUpGe cur A8)), [])
+packCapMetas (c :: cs) cur =
+  if c.capSA.byteSize == 0
+    then let (frame, empty) = packCapMetas cs cur in (frame, (c.capUid, c.capTy) :: empty)
+    else add (alignUp cur c.capSA.align) (alignUpGe cur c.capSA.align) (alignUpAligned cur c.capSA.align)
+  where
+    add : (off : Nat) -> (0 after : LTE cur off) ->
+          (0 aligned : MultipleOf (alignBytes c.capSA.align) off) ->
+          (FrameLayout table cur, List (UOpId, Ty))
+    add off after aligned =
+      let (frame, empty) = packCapMetas cs (off + c.capSA.byteSize)
+      in (prepend cur c off after aligned frame, empty)
+
+export
+sentinel : (table : LayoutTable) -> Ty -> FrameLayout table 0
+sentinel table t = fst (packCapMetas [MkCapMeta 0 t (frameSizeAlign table t) Refl] 0)
+
+export
+emitEmptyST : STFnArena s -> Ty -> ST s UOpId
+emitEmptyST arena (TSum sid) = appendFreshPureST arena 0 (TSum sid) 0 [] (InstConst (CAtom sid 0))
+emitEmptyST arena _ = emitConstUnitST arena 0
+
+export
+restoreCapturesST : STFnArena s -> RegionId -> UOpId -> FrameLayout table 0 -> ST s (List UOpId)
+restoreCapturesST arena arm base frame = do
+  args <- newSTVec (length frame.saved)
+  forEachST frame.saved (\slot => do
+    v <- emitFrameOpST arena arm slot.ty FrameFieldLoad slot.offset [base] True
+    _ <- pushSTVec args v
+    pure ())
+  toListSTVec args
 
 -- Split ONE cyclic non-tail `OpCall` in `fg0` into a frame-stack push + tailcall + continuation fn
 
@@ -337,7 +397,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
                     mSn <- lookupNodeST callerArena srcU
                     whenJustST mSn (\sn => whenST (sn.op == OpConst) (setBitST constBS srcU))))))
 
-      capMetaRev <- newSTRef (the (List CapMeta) [])
+      capMetaRev <- newSTRef (the (List (CapMeta layouts)) [])
       forRangeST 0 capsLen (\i => do
         mU <- readSTVec capsVec i
         whenJustST mU (\u => do
@@ -345,29 +405,22 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
           whenST stillCap $ do
             mUn <- lookupNodeST callerArena u
             whenJustST mUn (\un =>
-              modifySTRef capMetaRev (MkCapMeta u un.ty (frameSizeAlign layouts un.ty) ::))))
+              modifySTRef capMetaRev (MkCapMeta u un.ty (frameSizeAlign layouts un.ty) Refl ::))))
       rawMetas <- readSTRef capMetaRev
       let sortedMetas = sortCapMetasDesc (reverse rawMetas)
-      let (storedCaps, unitCaps, endOff) = packCapMetas sortedMetas 0
-      let tagOff     = alignUpWord endOff
-      let frameBytes = tagOff + kWordBytes
+      let (frame, unitCaps) = packCapMetas sortedMetas 0
       let contName   = "__idr_cont_s" ++ show sccId ++ "_k" ++ show nextTag
 
       -- 4. Build continuation `FnGraph` (`contArena`) in O(N + R + E)
       contArena <- newEmptyFnArenaST contName TUnit (nCap + 8) (rCap + 2)
       nodeRemap <- newSTNatMap nCap
-      forEachST storedCaps (\(origU, _, fTy) => do
-        p <- addFrameFnParamST contArena fTy Owned
-        insertNatMap nodeRemap origU p)
+      forEachST frame.saved (\slot => do
+        p <- addFrameFnParamST contArena slot.ty Owned
+        insertNatMap nodeRemap slot.source p)
       callParam <- addFrameFnParamST contArena callRetTy Owned
       insertNatMap nodeRemap callId callParam
-      forEachST unitCaps (\u => do
-        mUn <- lookupNodeST callerArena u
-        cNew <- case mUn of
-                  Just un => case un.ty of
-                    TSum sid => appendFreshPureST contArena 0 un.ty 0 [] (InstConst (CAtom sid 0))
-                    _        => emitConstUnitST contArena 0
-                  Nothing => emitConstUnitST contArena 0
+      forEachST unitCaps (\(u, t) => do
+        cNew <- emitEmptyST contArena t
         insertNatMap nodeRemap u cNew)
 
       -- Reserve the entire destination namespace before resolving forward
@@ -414,8 +467,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
       forEachST children (putRegionST contArena)
       putRegionST contArena ({ stmts := stmts, term := term } root)
       contFg <- freezeFnArenaST contArena
-      let contRec = MkContRec nextTag callRetTy frameBytes
-                      (map (\(_, o, t) => (o, t)) storedCaps) contName newContFnIdx
+      let contRec = MkContRec nextTag callRetTy layouts frame contName newContFnIdx
 
       -- 5. Rewrite caller (`callerArena`): push frame, store captures + tag, tail-call `__fr`, prune dead joins & tail
       -- The caller loses the suffix and every join declared in this
@@ -441,15 +493,15 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 = do
         mR <- lookupRegionST callerArena rid
         whenJustST mR (\r => forEachST (r.term :: r.stmts) removeOwned)
         deleteRegionST callerArena rid)
-      fpId <- emitFrameOpST callerArena rgnId (TInt W64 Signed) FramePush frameBytes [] False
-      storeIdsVec <- newSTVec (max 4 (length storedCaps))
-      forEachST storedCaps (\(origU, fOff, _) => do
-        stId <- emitFrameOpST callerArena rgnId TUnit FrameFieldStore fOff [fpId, origU] False
+      fpId <- emitFrameOpST callerArena rgnId (TInt W64 Signed) FramePush (frameBytes frame) [] False
+      storeIdsVec <- newSTVec (max 4 (length frame.saved))
+      forEachST frame.saved (\slot => do
+        stId <- emitFrameOpST callerArena rgnId TUnit FrameFieldStore slot.offset [fpId, slot.source] False
         _ <- pushSTVec storeIdsVec stId
         pure ())
       storeIds <- toListSTVec storeIdsVec
       tagC  <- emitConstI64ST callerArena rgnId (cast nextTag)
-      tagSt <- emitFrameOpST callerArena rgnId TUnit FrameFieldStore tagOff [fpId, tagC] False
+      tagSt <- emitFrameOpST callerArena rgnId TUnit FrameFieldStore frame.tagOff [fpId, tagC] False
       let keptFinal = kept0 ++ (fpId :: storeIds ++ [tagSt])
       tailArgs <- case calleeMem.loopInit of
         Nothing => pure callArgs

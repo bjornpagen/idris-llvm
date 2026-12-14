@@ -9,7 +9,6 @@ module UOp.Pass.Rewrite
 
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -192,6 +191,7 @@ mutual
 
 -- `SymStrConcat` flattening, constructor eta, and switch folding helpers
 
+export
 isStrConcatNode : UOpNode -> Bool
 isStrConcatNode nd =
   case nd.instr of
@@ -254,19 +254,6 @@ checkConEtaST st nd = do
                             ifST rC (pure Nothing) (matchFields sid cid (S idx) (Just cell) fs)
               Just b  => ifST (b == cell) (matchFields sid cid (S idx) (Just b) fs) (pure Nothing))
         _ => pure Nothing
-
-switchConstKeyST : RwST s -> UOpId -> ST s (Maybe Integer)
-switchConstKeyST st u = do
-  mnd <- lookupNatMap st.nodes u
-  pure (case map (.instr) mnd of
-    Just (InstConst (CBits w s raw)) => Just (interpBits w s raw)
-    Just (InstConst (CBool b))       => Just (if b then 1 else 0)
-    Just (InstConst (CChar c))       => Just (cast (ord c))
-    _ => Nothing)
-
-lookupSwitchTarget : Integer -> List (Integer, RegionId) -> RegionId -> RegionId
-lookupSwitchTarget _ [] defR = defR
-lookupSwitchTarget k ((ak, ar) :: rest) defR = if k == ak then ar else lookupSwitchTarget k rest defR
 
 rehomeArmIntoST : RegionId -> RegionId -> RwST s -> ST s ()
 rehomeArmIntoST armR curR st = do
@@ -376,23 +363,20 @@ mutual
     insertNatMap st.nodes termId tn1
     case (tn1.instr, tn1.src) of
       (InstSwitch arms defR, [scrut]) => do
-        mk <- switchConstKeyST st scrut
-        case mk of
+        msn <- lookupNatMap st.nodes scrut
+        case msn >>= switchConstKey of
           Just k => do
-            let targetArm = lookupSwitchTarget k arms defR
+            let targetArm = lookupSwitchArm arms defR k
             Just armRn <- lookupNatMap st.rgns targetArm | Nothing => finalizeRgnST curR keptRev1 termId st
             ifST (not (null armRn.params)) (finalizeRgnST curR keptRev1 termId st) (do
               modifySTRef st.switchesRef S; rehomeArmIntoST targetArm curR st
               rewriteRegionTailST rgnFuel curR keptRev1 armRn.stmts armRn.term sc2 dbm st)
           Nothing => do
             finalizeRgnST curR keptRev1 termId st
-            msn <- lookupNatMap st.nodes scrut
             let scrutIsBool = case msn of Just sn => sn.ty == TBool; Nothing => False
-            pF <- map S (readSTRef st.nextId)
-            forEachST arms (\(key, armR) =>
-              withSwitchArmZoneST pF st.nodes st.aliases dbm scrut scrutIsBool key (rewriteRegionST rgnFuel armR sc2 dbm st))
-            pF2 <- map S (readSTRef st.nextId)
-            withSwitchDefaultZoneST pF2 st.nodes st.aliases dbm scrut scrutIsBool arms (rewriteRegionST rgnFuel defR sc2 dbm st)
+            forEachST (switchEntries arms defR) (\(armR, fact) => do
+              pF <- map S (readSTRef st.nextId)
+              withSwitchEntryST pF st.nodes st.aliases dbm scrut scrutIsBool fact (rewriteRegionST rgnFuel armR sc2 dbm st))
       (InstWait resR canR, _) => do
         finalizeRgnST curR keptRev1 termId st
         let scB = barrierHeapReads sc2
@@ -408,9 +392,8 @@ mutual
 
 -- Public entry points
 
-public export
-rewriteFnWithEffects : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph -> (FnGraph, RewriteStats)
-rewriteFnWithEffects tenv fnEff fnWrites fg =
+rewriteFnWithPermissions : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
+rewriteFnWithPermissions tenv permit fg =
   let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
       rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
       (fg1, stRaw) = runST (\s => do
@@ -429,7 +412,7 @@ rewriteFnWithEffects tenv fnEff fnWrites fg =
         rgns' <- valuesNatMap rgns
         fC <- readSTRef fRef; cC <- readSTRef cRef; gC <- readSTRef gRef; sC <- readSTRef sRef
         pure (withGraphBody nodes' rgns' fg, MkRewriteStats fC cC gC sC 0))
-      (fg2, dcedCnt) = dceAndCompactFn tenv fnEff fnWrites fg1
+      (fg2, dcedCnt) = dceAndCompactFn tenv permit fg1
   in (sinkConToUses fg2, { dced := dcedCnt } stRaw)
 
 public export
@@ -441,10 +424,9 @@ moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) 
 export
 rewriteModuleThen : (TypeEnv -> FnGraph -> FnGraph) -> UIRModule -> (UIRModule, RewriteStats)
 rewriteModuleThen finish m =
-  let tenv = moduleTypeEnv m; effMap = computeFnEffectsMap tenv m.fns; wrMap = computeFnWritesMemMap m.fns
-      fnEff = \nm => fromMaybe allEffects (lookup nm effMap); fnWr = \nm => fromMaybe True (lookup nm wrMap)
+  let tenv = moduleTypeEnv m; permit = callPermissions tenv m.fns
       (fnsRev, st) = foldl (\(acc, s), fg =>
-        let (f1, s1) = rewriteFnWithEffects tenv fnEff fnWr fg
+        let (f1, s1) = rewriteFnWithPermissions tenv permit fg
         in (finish tenv f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)
 
