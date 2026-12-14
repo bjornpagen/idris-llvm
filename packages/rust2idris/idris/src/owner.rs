@@ -8,13 +8,6 @@ use r2i_contract::{
 };
 use std::fmt::Write;
 
-pub fn present(contract: &SealedContract) -> bool {
-    contract
-        .operations
-        .iter()
-        .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
-}
-
 pub fn emit(dst: &mut String, contract: &SealedContract) {
     let futures: Vec<_> = contract
         .operations

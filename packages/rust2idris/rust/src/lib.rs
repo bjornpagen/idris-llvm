@@ -5,20 +5,37 @@
 //! host-specific adapters for stock Idris 2 on Chez (`cdylib`) and native
 //! `idris-llvm` (`rlib` leaf + single top-level `staticlib`).
 
+use r2i_cargo::AdapterBuild;
 use r2i_contract::native::{Entry, Leaf, Output};
 use r2i_contract::{
-    FutureOutput, GenericArgSpec, HostKind, ParamContract, Refusal, ReturnContract, ScalarTy,
+    FutureOutput, HostKind, ParamContract, Refusal, ReturnContract, ScalarTy,
     SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
+use std::path::Path;
 
-#[derive(Debug, Clone)]
-pub struct GeneratedRustCrate {
-    pub cargo_toml: String,
-    pub core_rs: String,
-    pub adapter_rs: String,
-    pub lib_rs: String,
-    pub crate_name: String,
+fn write_crate(
+    dir: &Path,
+    lock: &Path,
+    manifest: &str,
+    lib: &str,
+    extra: &[(&str, String)],
+) -> Result<(), Refusal> {
+    let failed = |e: std::io::Error| Refusal::new(
+        e.to_string(),
+        dir.display().to_string(),
+        r2i_contract::RefusalReason::BuildFailed,
+        "check the consumer lockfile and output directory",
+    );
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(failed)?;
+    std::fs::write(dir.join("Cargo.toml"), manifest).map_err(failed)?;
+    std::fs::copy(lock, dir.join("Cargo.lock")).map_err(failed)?;
+    std::fs::write(src.join("lib.rs"), lib).map_err(failed)?;
+    for (name, text) in extra {
+        std::fs::write(src.join(name), text).map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// True when the entire contract uses only `core`-compatible scalars and shared
@@ -33,47 +50,6 @@ pub fn contract_supports_no_std(contract: &SealedContract) -> bool {
         })
 }
 
-fn sanitize_crate_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        out.insert_str(0, "r2i_");
-    }
-    out
-}
-
-fn call_expr(op: &VerifiedOperation) -> String {
-    let suffix = if op.generic_args.is_empty() {
-        String::new()
-    } else {
-        let items: Vec<String> = op
-            .generic_args
-            .iter()
-            .map(|a| match a {
-                GenericArgSpec::Type(t) => t.clone(),
-                GenericArgSpec::Const(n) => n.to_string(),
-            })
-            .collect();
-        format!("::<{}>", items.join(", "))
-    };
-    if let Some(ref st) = op.self_type
-        && let Some((tr, meth)) = op.public_path.rsplit_once("::")
-    {
-        return format!("<{st} as {tr}>::{meth}{suffix}");
-    }
-    format!("{}{suffix}", op.public_path)
-}
-
-fn contract_prefix_u64(contract: &SealedContract) -> u64 {
-    u64::from_str_radix(&contract.contract_sha256[..16], 16).unwrap_or(0)
-}
-
 fn crate_manifest(stem: &str, kind: &str, deps: &str) -> String {
     format!(
         "[workspace]\n\n[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"{stem}\"\ncrate-type = [\"{kind}\"]\n\n{deps}\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n"
@@ -83,10 +59,12 @@ fn crate_manifest(stem: &str, kind: &str, deps: &str) -> String {
 /// Owners use the native leaf on either host. The selected operations
 /// determine the entry protocol independently of the Cargo artifact.
 pub fn generate_adapter(
-    contract: &SealedContract,
-    deps: &str,
+    build: &AdapterBuild<'_>,
     host: HostKind,
-) -> Result<GeneratedRustCrate, Refusal> {
+    dir: &Path,
+) -> Result<String, Refusal> {
+    let contract = build.contract;
+    let inputs = build.consumer;
     let (suffix, kind, attr) = match host {
         HostKind::StockChez => ("_r2i", "cdylib", ""),
         HostKind::NativeIdrisLlvm => {
@@ -101,51 +79,36 @@ pub fn generate_adapter(
             ("_r2i_leaf", "rlib", "#![no_std]\n")
         }
     };
-    let stem = format!("{}{suffix}", sanitize_crate_ident(&contract.package_name));
-    let mut cargo_toml = crate_manifest(&stem, kind, deps);
-    if contract
-        .operations
-        .iter()
-        .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
-    {
-        let reactor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../runtime/rust/reactor")
-            .canonicalize()
-            .map_err(|e| {
-                Refusal::new(
-                    e.to_string(),
-                    "Rust owner driver",
-                    r2i_contract::RefusalReason::BuildFailed,
-                    "generate inside the idris-llvm repository",
-                )
-            })?;
-        let _ = writeln!(
-            cargo_toml,
-            "\n[dependencies.r2i_driver]\npackage = \"idris-rt-reactor\"\npath = {reactor:?}"
-        );
+    let stem = format!("{}{suffix}", contract.package_name.replace('-', "_"));
+    let mut cargo_toml = crate_manifest(&stem, kind, &inputs.dependencies_toml);
+    if let Some(dep) = inputs.driver.as_ref().and_then(|driver| driver.dependency.as_ref()) {
+        cargo_toml.push_str(dep);
     }
+    let mut core = String::new();
+    let driver = inputs.driver.as_ref().map_or("", |driver| driver.name.as_str());
+    emit_common_core(&mut core, contract, driver);
     let lib_rs = format!(
         "{attr}// Generated by rust2idris (contract {})\nmod r2i_core;\nmod adapter;\npub use adapter::*;\n",
         contract.contract_sha256
     );
-    Ok(GeneratedRustCrate {
-        cargo_toml,
-        core_rs: emit_common_core(contract),
-        adapter_rs: emit_adapter(contract),
-        lib_rs,
-        crate_name: stem,
-    })
+    write_crate(dir, &inputs.cargo_lock, &cargo_toml, &lib_rs, &[
+        ("r2i_core.rs", core),
+        ("adapter.rs", emit_adapter(contract)),
+    ])?;
+    Ok(stem)
 }
 
 /// Compose core and the user graph into one unit. The executable's runtime
 /// provides the only panic implementation.
 pub fn generate_native_staticlib_crate(
-    contract: &SealedContract,
+    build: &AdapterBuild<'_>,
     leaf_crate_name: &str,
-) -> Result<GeneratedRustCrate, Refusal> {
+    dir: &Path,
+) -> Result<String, Refusal> {
+    let contract = build.contract;
     let stem = format!(
         "{}_r2i_native",
-        sanitize_crate_ident(&contract.package_name)
+        contract.package_name.replace('-', "_")
     );
     let deps = format!("[dependencies]\n{leaf_crate_name} = {{ path = \"../leaf\" }}");
     let cargo_toml = crate_manifest(&stem, "staticlib", &deps);
@@ -161,17 +124,11 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {{
 }}
 "#
     );
-    Ok(GeneratedRustCrate {
-        cargo_toml,
-        core_rs: String::new(),
-        adapter_rs: String::new(),
-        lib_rs,
-        crate_name: stem,
-    })
+    write_crate(dir, &build.consumer.cargo_lock, &cargo_toml, &lib_rs, &[])?;
+    Ok(stem)
 }
 
-fn emit_common_core(contract: &SealedContract) -> String {
-    let mut s = String::new();
+fn emit_common_core(s: &mut String, contract: &SealedContract, driver: &str) {
     s.push_str("// Shared checked Rust core consuming real Rust slices and handles.\n");
     s.push_str("const _: () = assert!(usize::BITS == 64);\n\n");
 
@@ -220,18 +177,17 @@ impl R2iOwnedResult {
         if let Some(ty) = &h.owner_type {
             let _ = writeln!(
                 s,
-                "pub(crate) type Held{name} = {ty};\n#[allow(non_upper_case_globals)]\npub(crate) static HOLD_{name}: r2i_driver::Operation<Held{name}> = r2i_driver::Operation::new();",
+                "pub(crate) type Held{name} = {ty};\n#[allow(non_upper_case_globals)]\npub(crate) static HOLD_{name}: ::{driver}::Operation<Held{name}> = ::{driver}::Operation::new();",
                 name = h.name
             );
         }
     }
     for (id, op) in contract.operations.iter().enumerate() {
-        emit_core_fn(&mut s, id, op);
+        emit_core_fn(s, id, op, driver);
     }
-    s
 }
 
-fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
+fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation, driver: &str) {
     let mut sig_params = Vec::new();
     let mut call_args = Vec::new();
     let mut receiver = None;
@@ -260,7 +216,7 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
                 handle_name,
                 ..
             } if matches!(op.returns, ReturnContract::Owner(_)) => {
-                sig_params.push(format!("{pname}: r2i_driver::Ticket<Held{handle_name}>"));
+                sig_params.push(format!("{pname}: ::{driver}::Ticket<Held{handle_name}>"));
                 let borrow = match receiver {
                     r2i_contract::extract_wire::RefKind::Shared => "&state",
                     r2i_contract::extract_wire::RefKind::Mutable => "&mut state",
@@ -298,7 +254,7 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
         };
         let _ = writeln!(
             out,
-            "pub(crate) type Reply{id} = {result};\npub(crate) static OP_{id}: r2i_driver::Operation<Reply{id}> = r2i_driver::Operation::new();"
+            "pub(crate) type Reply{id} = {result};\npub(crate) static OP_{id}: ::{driver}::Operation<Reply{id}> = ::{driver}::Operation::new();"
         );
     }
     let ret_rust = rust_return(op.returns.transport(), "*mut R2iOwnedResult");
@@ -353,14 +309,16 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
             };
             let _ = writeln!(
                 out,
-                "    let Some(p{i}) = r2i_driver::Input::copy({bytes}) else {{ return 0 }};"
+                "    let Some(p{i}) = ::{driver}::Input::copy({bytes}) else {{ return 0 }};"
             );
             call_args[i] = argument;
             copied = true;
         }
     }
 
-    let callee = call_expr(op);
+    let callee = r2i_contract::manifest::rust_item(
+        &op.public_path, op.self_type.as_deref(), &op.generic_args,
+    );
     let call_invocation = if let Some(hrtb_sig) = hrtb_signature_if_applicable(op) {
         let _ = writeln!(out, "    let r2i_fn: {hrtb_sig} = {callee};");
         format!("r2i_fn({})", call_args.join(", "))
@@ -512,12 +470,12 @@ fn emit_return_decode(id: usize, op: &VerifiedOperation, call: &str) -> String {
 
 fn emit_adapter(contract: &SealedContract) -> String {
     let mut out = String::new();
-    let prefix_u64 = contract_prefix_u64(contract);
+    let prefix = contract.digest_literal();
 
     out.push_str("use crate::r2i_core;\n");
     let _ = writeln!(
         &mut out,
-        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix_u64:#018x}u64\n}}\n",
+        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix}u64\n}}\n",
         Leaf::digest(contract).symbol
     );
 

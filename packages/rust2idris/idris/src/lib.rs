@@ -230,7 +230,7 @@ fn emit_bindings(
             )
         });
     if sized
-        || owner::present(contract)
+        || contract.uses_driver()
         || contract.needs_owned_result()
         || needs_utf8_buf_helper(contract)
     {
@@ -252,7 +252,7 @@ fn emit_bindings(
     emit_utf8_helper(&mut s, contract);
     generate(&mut s);
 
-    let expected_prefix = u64::from_str_radix(&contract.contract_sha256[..16], 16).unwrap_or(0);
+    let expected_prefix = contract.digest_literal();
     let _ = writeln!(
         &mut s,
         "public export\ncontractSha256 : String\ncontractSha256 = \"{}\"\n",

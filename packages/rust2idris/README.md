@@ -44,6 +44,8 @@ sh "$work/wake/upstream/with-package.sh" build/exec/wake-host
 cd "$project"
 ```
 
+The generator follows the locked Cargo graph to the reactor crate. When a dependency already selects the reactor, keep its manifest and Rust sources in sync with the generator checkout. A direct dependency may use a local Cargo alias.
+
 The four output lines are `pending`, `-7`, `42` and `cancelled`. The [selection](examples/wake/project/RustImports.toml) specifies `driver = "owner"` per future. The selection is a promise by the adapter author that polling and cleanup are nonblocking, use the program's driver, never reenter dispatch and end all outstanding access on drop. Rust's trait solver cannot establish those properties or eventual progress.
 
 Rustc projects `Future::Output` on the selected concrete result. The generated outer future must be `'static`. The adapter takes scalars by value. It snapshots `&[u8]` and `&str` into the runtime heap during admission, so the caller can change a source buffer while the operation is pending. The provider borrows the snapshot from inside the pinned future. Local futures can be `!Send` and `!Unpin`.
@@ -107,11 +109,11 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 11 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+Contract version 11 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. A small scalar wrapper can inline into its Idris caller. A larger slice operation may retain a direct call. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
 
 `inspect` and `generate` default to `--host both`. For native providers and owner jobs, set `IDRIS_LLVM_RUNTIME_DIR` to the runtime from `./dev build`. Cargo resolves the consumer offline with its lockfile, then compiles the probe and providers for the same explicit target. The contract digest covers the runtime's Rust triple, CPU, feature changes and page size from `rust-target`. Verifying a package with native imports requires that same profile. Direct `--host chez` packages work without the native runtime.
 
-Regenerate the provider and rebuild the client together when upgrading. Every exported name includes the full contract digest, including destructors and result helpers. Each descriptor carries one local name from which the compiler derives the Idris declaration and linker symbol. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
+Regenerate the provider and rebuild the client together when upgrading. The public `verifyLoadedContract` call reads the leading 64 bits. The linker uses the full contract identity. Every exported name includes the full contract digest, including destructors and result helpers. Each descriptor carries one local name from which the compiler derives the Idris declaration and linker symbol. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
 
 A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. The compiler preserves the measured extension on both declarations and calls, including return values. Rust's debug text is diagnostic only.
 

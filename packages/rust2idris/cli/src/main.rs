@@ -162,7 +162,7 @@ fn cmd_prepare(args: &[String], inspect: bool) -> Result<(), Refusal> {
     let tc = discover_toolchain(&repo_root, owner || host_sel != HostSelection::Chez)?;
     let cache_dir = extractor_cache(&tools_r2i_root);
     let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
-    let consumer = resolve_consumer_cargo(consumer_dir, &tc)?;
+    let consumer = resolve_consumer_cargo(consumer_dir, &tc, owner)?;
     if !inspect && out_dir.is_none() {
         return Err(Refusal::new(
             "missing required --out <dir>",
@@ -260,23 +260,13 @@ fn cmd_prepare(args: &[String], inspect: bool) -> Result<(), Refusal> {
             contract: &contract,
         };
         if !owner && host_sel != HostSelection::Native {
-            let report = build_upstream_chez(
-                &build,
-                &consumer.dependencies_toml,
-                &consumer.cargo_lock,
-                &staging,
-            )?;
+            let report = build_upstream_chez(&build, &staging)?;
             std::fs::write(staging.join("upstream/wrapper-abi.json"), encode(&report)?)
                 .map_err(io_error)?;
         }
 
         if owner || host_sel != HostSelection::Chez {
-            let provider = build_native_artifacts(
-                &build,
-                &consumer.dependencies_toml,
-                &consumer.cargo_lock,
-                &staging,
-            )?;
+            let provider = build_native_artifacts(&build, &staging)?;
             let report = encode(&provider.report)?;
             if owner && host_sel != HostSelection::Native {
                 build_hosted_owner(

@@ -174,6 +174,14 @@ impl ReturnContract {
 }
 
 impl SealedContract {
+    pub fn uses_driver(&self) -> bool {
+        self.operations.iter().any(|op| matches!(op.returns, ReturnContract::Owner(_)))
+    }
+
+    pub fn digest_literal(&self) -> String {
+        format!("0x{}", &self.contract_sha256[..16])
+    }
+
     pub fn needs_owned_result(&self) -> bool {
         self.operations.iter().any(|op| matches!(op.returns.transport(), Output::Owned))
     }

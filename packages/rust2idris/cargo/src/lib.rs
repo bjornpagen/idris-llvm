@@ -9,7 +9,7 @@ use r2i_contract::extract_wire::{
 };
 use r2i_contract::ir::RuntimeProfile;
 use r2i_contract::{
-    GenericArgSpec, ImportSpec, Manifest, PINNED_RUSTC_CHANNEL, PINNED_RUSTC_COMMIT, Refusal,
+    Manifest, PINNED_RUSTC_CHANNEL, PINNED_RUSTC_COMMIT, Refusal,
     RefusalReason, SealedContract, sha256_bytes, sha256_str,
 };
 use serde::Deserialize;
@@ -38,8 +38,41 @@ pub struct ConsumerCargoInfo {
     pub cargo_lock: PathBuf,
     pub cargo_lock_sha256: String,
     pub dependencies_toml: String,
+    pub driver: Option<Driver>,
     cargo_toml_sha256: String,
     selected: BTreeSet<Package>,
+}
+
+/// One resolved owner dependency. A direct edge already supplies a name.
+#[derive(Debug, Clone)]
+pub struct Driver {
+    pub name: String,
+    source: PathBuf,
+    pub dependency: Option<String>,
+}
+
+impl Driver {
+    // The reactor has no build script or external dependencies. Match its
+    // manifest and complete module tree to the generator at build time.
+    fn check(&self) -> Result<(), Refusal> {
+        let files: &[(&str, &[u8])] = &[
+            ("lib.rs", include_bytes!("../../../../runtime/rust/reactor/lib.rs")),
+            ("abi.rs", include_bytes!("../../../../runtime/rust/reactor/abi.rs")),
+            ("socket.rs", include_bytes!("../../../../runtime/rust/reactor/socket.rs")),
+            ("Cargo.toml", include_bytes!("../../../../runtime/rust/reactor/Cargo.toml")),
+        ];
+        if self.source.ends_with("lib.rs") && files.iter().all(|(file, bytes)| {
+            std::fs::read(self.source.with_file_name(file)).is_ok_and(|s| s == *bytes)
+        }) {
+            return Ok(());
+        }
+        Err(Refusal::new(
+            "the selected owner driver differs from the generator",
+            self.source.display().to_string(),
+            RefusalReason::AbiMismatch,
+            "use the reactor source from the selected idris-llvm revision",
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +171,14 @@ struct Graph {
 }
 
 #[derive(Deserialize)]
+struct CargoTarget {
+    name: String,
+    src_path: PathBuf,
+}
+
+#[derive(Deserialize)]
 struct Unit {
+    target: CargoTarget,
     #[serde(flatten)]
     package: Package,
     dependencies: Vec<Edge>,
@@ -148,6 +188,15 @@ struct Unit {
 struct Edge {
     index: usize,
     extern_crate_name: String,
+}
+
+fn ambiguous(name: &str) -> Refusal {
+    Refusal::new(
+        "ambiguous Cargo dependency",
+        name,
+        RefusalReason::InvalidManifest,
+        "select a single package and one direct alias for its owner driver",
+    )
 }
 
 impl Graph {
@@ -204,7 +253,11 @@ impl Graph {
                 let dep = get(edge.index)?;
                 // A binary can depend on its own library or build script.
                 if dep.package.package_id != unit.package.package_id {
-                    direct.insert(edge.extern_crate_name.clone(), &dep.package);
+                    if let Some(other) = direct.insert(edge.extern_crate_name.clone(), &dep.package)
+                        && other != &dep.package
+                    {
+                        return Err(ambiguous(&edge.extern_crate_name));
+                    }
                     pending.push(edge.index);
                 }
             }
@@ -247,6 +300,9 @@ impl ConsumerCargoInfo {
     }
 
     pub fn check_inputs(&self) -> Result<(), Refusal> {
+        if let Some(driver) = &self.driver {
+            driver.check()?;
+        }
         for (path, digest) in [
             (&self.cargo_toml, &self.cargo_toml_sha256),
             (&self.cargo_lock, &self.cargo_lock_sha256),
@@ -513,6 +569,7 @@ pub fn ensure_extractor(
 pub fn resolve_consumer_cargo(
     consumer_dir: &Path,
     tc: &ToolchainPaths,
+    owner: bool,
 ) -> Result<ConsumerCargoInfo, Refusal> {
     #[derive(Deserialize)]
     struct Consumer {
@@ -555,6 +612,40 @@ pub fn resolve_consumer_cargo(
 
     let graph = Graph::resolve(tc, &cargo_toml, &parsed.package.name)?;
     let (direct, selected) = graph.dependencies()?;
+    let driver = if owner {
+        let mut selected_driver = None;
+        for u in &graph.units {
+            if u.target.name == "idris_rt_reactor" && selected.contains(&u.package) {
+                let found = (&u.package, &u.target.src_path);
+                if selected_driver.replace(found).is_some_and(|prior| prior != found) {
+                    return Err(ambiguous("idris-rt-reactor"));
+                }
+            }
+        }
+        let mut aliases = direct.iter().filter_map(|(name, pkg)| {
+            selected_driver.is_some_and(|(driver, _)| driver == *pkg).then_some(name)
+        });
+        let source = selected_driver.map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../runtime/rust/reactor/lib.rs"),
+            |(_, source)| source.clone(),
+        );
+        let (name, dependency) = match (aliases.next(), aliases.next()) {
+            (Some(name), None) => (name.clone(), None),
+            (None, None) => {
+                let mut name = String::from("r2i_driver");
+                while direct.contains_key(&name) {
+                    name.push('_');
+                }
+                let dir = source.parent().ok_or_else(|| ambiguous("idris-rt-reactor"))?;
+                let dep = format!("\n[dependencies.{name}]\npackage = \"idris-rt-reactor\"\npath = {dir:?}\n");
+                (name, Some(dep))
+            }
+            _ => return Err(ambiguous("idris-rt-reactor")),
+        };
+        Some(Driver { name, source, dependency })
+    } else {
+        None
+    };
     let mut dep_entries = toml::Table::new();
     for (alias, val) in parsed.dependencies {
         let active = direct.get(&alias.replace('-', "_")).copied();
@@ -578,6 +669,7 @@ pub fn resolve_consumer_cargo(
     })?;
 
     Ok(ConsumerCargoInfo {
+        driver,
         selected,
         cargo_toml_sha256: sha256_str(&toml_text),
         cargo_toml,
@@ -633,30 +725,6 @@ fn dependency(
     Ok(Value::Table(tbl))
 }
 
-/// Generate a checked downstream probe expression for one `ImportSpec`.
-pub fn format_rust_call_path(spec: &ImportSpec) -> String {
-    let generic_suffix = if spec.args.is_empty() {
-        String::new()
-    } else {
-        let items: Vec<String> = spec
-            .args
-            .iter()
-            .map(|a| match a {
-                GenericArgSpec::Type(t) => t.clone(),
-                GenericArgSpec::Const(n) => n.to_string(),
-            })
-            .collect();
-        format!("::<{}>", items.join(", "))
-    };
-
-    if let Some(ref self_ty) = spec.self_type
-        && let Some((trait_path, method)) = spec.path.rsplit_once("::")
-    {
-        return format!("<{self_ty} as {trait_path}>::{method}{generic_suffix}");
-    }
-    format!("{}{generic_suffix}", spec.path)
-}
-
 /// Compile a checked downstream probe crate under the pinned `rustc_private` extractor,
 /// validate every requested import, and return a [`SealedContract`].
 pub fn extract_and_seal(
@@ -710,7 +778,8 @@ pub fn extract_and_seal(
             .open_type()
             .map(|ty| format!("_: {ty}"))
             .unwrap_or_default();
-        let expr = format_rust_call_path(spec);
+        let expr =
+            r2i_contract::manifest::rust_item(&spec.path, spec.self_type.as_deref(), &spec.args);
         lib_rs.push_str(&format!(
             "pub fn {probe_fn}({owner}) {{\n    let _r2i_item = {expr};\n}}\n"
         ));

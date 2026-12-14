@@ -23,35 +23,19 @@ pub struct Provider {
 
 pub fn build_native_artifacts(
     build: &AdapterBuild<'_>,
-    dependencies_toml: &str,
-    consumer_lock: &Path,
     staging_dir: &Path,
 ) -> Result<Provider, Refusal> {
     let contract = build.contract;
     let tools = build.tools;
     let native_dir = staging_dir.join("native");
     let leaf_dir = native_dir.join("leaf");
-    let leaf_src = leaf_dir.join("src");
     let static_dir = native_dir.join("staticlib");
-    let static_src = static_dir.join("src");
     let bc_dir = native_dir.join("bitcode");
     let cargo_target = native_dir.join("cargo-target");
 
-    for d in [&leaf_src, &static_src, &bc_dir] {
-        std::fs::create_dir_all(d).map_err(io_fail)?;
-    }
-
-    let leaf = generate_adapter(contract, dependencies_toml, HostKind::NativeIdrisLlvm)?;
-    std::fs::write(leaf_dir.join("Cargo.toml"), &leaf.cargo_toml).map_err(io_fail)?;
-    std::fs::copy(consumer_lock, leaf_dir.join("Cargo.lock")).map_err(io_fail)?;
-    std::fs::write(leaf_src.join("lib.rs"), &leaf.lib_rs).map_err(io_fail)?;
-    std::fs::write(leaf_src.join("r2i_core.rs"), &leaf.core_rs).map_err(io_fail)?;
-    std::fs::write(leaf_src.join("adapter.rs"), &leaf.adapter_rs).map_err(io_fail)?;
-
-    let top = generate_native_staticlib_crate(contract, &leaf.crate_name)?;
-    std::fs::write(static_dir.join("Cargo.toml"), &top.cargo_toml).map_err(io_fail)?;
-    std::fs::copy(consumer_lock, static_dir.join("Cargo.lock")).map_err(io_fail)?;
-    std::fs::write(static_src.join("lib.rs"), &top.lib_rs).map_err(io_fail)?;
+    std::fs::create_dir_all(&bc_dir).map_err(io_fail)?;
+    let leaf = generate_adapter(build, HostKind::NativeIdrisLlvm, &leaf_dir)?;
+    let top = generate_native_staticlib_crate(build, &leaf, &static_dir)?;
 
     let mut command = tools.command(
         "rustc",
@@ -72,14 +56,14 @@ pub fn build_native_artifacts(
         .arg("-Clto=fat")
         .arg("-Clinker-plugin-lto")
         .arg("-Zllvm-module-flag=ThinLTO:u32:1:override");
-    let report = build.compile(&mut command, &leaf.crate_name, &leaf_dir, &cargo_target)?;
+    let report = build.compile(&mut command, &leaf, &leaf_dir, &cargo_target)?;
 
-    let archive_name = format!("lib{}.a", top.crate_name);
+    let archive_name = format!("lib{}.a", top);
     let built_archive =
         cargo_target.join(&contract.target.rust_triple).join("release").join(&archive_name);
     let staged_archive = native_dir.join(&archive_name);
-    let bc_path = bc_dir.join(format!("{}.bc", top.crate_name));
-    compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top.crate_name)?;
+    let bc_path = bc_dir.join(format!("{}.bc", top));
+    compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top)?;
     let leaves: Vec<_> = contract.leaves().collect();
     let (mut stack_facts, reactor) =
         frames::inspect(&tools.llvm_bin, &bc_path, &cargo_target, &contract.target, &leaves)?;

@@ -18,49 +18,17 @@ use std::process::Command;
 
 pub fn build_upstream_chez(
     build: &AdapterBuild<'_>,
-    dependencies_toml: &str,
-    consumer_lock: &Path,
     staging_dir: &Path,
 ) -> Result<WrapperVerifyReport, Refusal> {
     let contract = build.contract;
     let tools = build.tools;
     let upstream_dir = staging_dir.join("upstream");
     let rust_dir = upstream_dir.join("rust-bridge");
-    let rust_src = rust_dir.join("src");
     let lib_dir = upstream_dir.join("lib");
     let rust_target_dir = upstream_dir.join("cargo-target");
 
-    for d in [&rust_src, &lib_dir] {
-        std::fs::create_dir_all(d).map_err(|e| {
-            Refusal::new(
-                format!("cannot create upstream staging dir {}: {e}", d.display()),
-                d.display().to_string(),
-                RefusalReason::BuildFailed,
-                "verify staging directory permissions",
-            )
-        })?;
-    }
-
-    let generated_rust = generate_adapter(contract, dependencies_toml, HostKind::StockChez)?;
-    std::fs::write(rust_dir.join("Cargo.toml"), &generated_rust.cargo_toml).map_err(|e| {
-        Refusal::new(
-            format!("cannot write generated Chez Cargo.toml: {e}"),
-            rust_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "verify staging directory permissions",
-        )
-    })?;
-    std::fs::copy(consumer_lock, rust_dir.join("Cargo.lock")).map_err(|e| {
-        Refusal::new(
-            format!("cannot copy consumer Cargo.lock: {e}"),
-            consumer_lock.display().to_string(),
-            RefusalReason::BuildFailed,
-            "verify consumer Cargo.lock exists",
-        )
-    })?;
-    std::fs::write(rust_src.join("lib.rs"), &generated_rust.lib_rs).map_err(io_fail)?;
-    std::fs::write(rust_src.join("r2i_core.rs"), &generated_rust.core_rs).map_err(io_fail)?;
-    std::fs::write(rust_src.join("adapter.rs"), &generated_rust.adapter_rs).map_err(io_fail)?;
+    std::fs::create_dir_all(&lib_dir).map_err(io_fail)?;
+    let bridge = generate_adapter(build, HostKind::StockChez, &rust_dir)?;
 
     let clang = tools.llvm_bin.join("clang");
     let linker_env_key = cargo_linker_env_key(&contract.target.rust_triple);
@@ -85,7 +53,7 @@ pub fn build_upstream_chez(
 
     let report = build.compile(
         &mut build_cmd,
-        &generated_rust.crate_name,
+        &bridge,
         &rust_dir,
         &rust_target_dir,
     )?;
@@ -96,7 +64,7 @@ pub fn build_upstream_chez(
     } else {
         "so"
     };
-    let dylib_filename = format!("lib{}.{dylib_ext}", generated_rust.crate_name);
+    let dylib_filename = format!("lib{}.{dylib_ext}", bridge);
     let built_dylib = rust_target_dir
         .join(&contract.target.rust_triple)
         .join("release")
@@ -116,7 +84,7 @@ pub fn build_upstream_chez(
     let staged_dylib = lib_dir.join(&dylib_filename);
     std::fs::copy(&built_dylib, &staged_dylib).map_err(io_fail)?;
 
-    let gen_idris = generate_chez_package(contract, &generated_rust.crate_name)?;
+    let gen_idris = generate_chez_package(contract, &bridge)?;
     install(build, &upstream_dir, gen_idris)?;
     std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
     Ok(report)

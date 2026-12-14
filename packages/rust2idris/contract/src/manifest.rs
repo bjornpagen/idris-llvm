@@ -74,6 +74,22 @@ pub enum GenericArgSpec {
     Const(u64),
 }
 
+/// Render the same Rust item for the resolving probe and the emitted call.
+pub fn rust_item(path: &str, owner: Option<&str>, args: &[GenericArgSpec]) -> String {
+    let mut item = match (owner, path.rsplit_once("::")) {
+        (Some(ty), Some((iface, method))) => format!("<{ty} as {iface}>::{method}"),
+        _ => path.to_owned(),
+    };
+    if !args.is_empty() {
+        let params: Vec<_> = args.iter().map(|arg| match arg {
+            GenericArgSpec::Type(t) => t.clone(),
+            GenericArgSpec::Const(n) => n.to_string(),
+        }).collect();
+        item.push_str(&format!("::<{}>", params.join(", ")));
+    }
+    item
+}
+
 /// Parsed result annotation before formal parameter labels are bound to indices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResultAnnotation {
