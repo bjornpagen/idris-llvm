@@ -108,12 +108,11 @@ bindLocalArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars ->
 bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
-       bindL (specializeArg lenv rig closedTy val) $ \stat => do
-         if stat
-             then bindStaticArg cb fc lenv val b0
-             else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
-                  bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
-                  ok (VRuntime vUid vTy, b1)
+       bindL (bindStaticArg cb fc lenv rig closedTy val b0) $ \case
+         Just result => ok result
+         Nothing => bindL (lowerTypeTerm fc closedTy) $ \vTy =>
+                    bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
+                      ok (VRuntime vUid vTy, b1)
 
 partitionPolyArgs : FC -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
                     LowerM (List (Either ClosedTerm (Ty, OwnershipMode)), List (Term vars, Ty), ClosedTerm, List (Term vars))
@@ -231,7 +230,7 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
              case !(lookupCtxtExact fullN defs.gamma) of
                Just cdef =>
                  bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, rtTerms, _) =>
-                 bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(_, b1) =>
+                 bindL (lowerRtArgList cb fc rtTerms b0) $ \(_, b1) =>
                    ok (emitConst CUnit b1)
                Nothing => ok (emitConst CUnit b0)
            _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
@@ -415,10 +414,10 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                   rwTargetTy : RewriteKind -> ClosedTerm -> ClosedTerm
                   rwTargetTy RwImpl    fallback = case callArgs of (_ :: xTm :: _ :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv xTm); _ => fallback
                   rwTargetTy RwReplace fallback = case callArgs of (_ :: _ :: yTm :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm); _ => fallback
-                  callMono : Maybe RewriteKind -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
+                  callMono : Maybe RewriteKind -> List StaticArg -> List RtArg -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
                   callMono mUntrustedRw sArgs rtTerms retT =
                     bindL (cb.cbEnsureFn fc fullN sArgs lenv callArgs) $ \fnInfo =>
-                    bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, raw) => do
+                    bindL (lowerRtArgList cb fc rtTerms b0) $ \(aUids, raw) => do
                       b1 <- case mUntrustedRw of
                               Just _ => do
                                 st <- get LSt

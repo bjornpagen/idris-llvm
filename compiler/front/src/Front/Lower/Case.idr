@@ -584,7 +584,7 @@ mutual
                                 True <- canApplyBefore gdef callArgs extraArgs | False => fallback
                                 bindL (partitionCallArgs callFc ar gdef.type callArgs bEnv) $ \(sArgs, rtTerms, retT) =>
                                    bindL (classifyFnParams callFc ar gdef.type sArgs) $ \(pClasses, _) =>
-                                     let prepExtra : Core (Either FrontErr (Maybe (List ParamClass, List (RtArg bvars))))
+                                     let prepExtra : Core (Either FrontErr (Maybe (List ParamClass, List RtArg)))
                                          prepExtra =
                                            if isNil extraArgs then ok (Just ([], []))
                                            else bindL (partitionCallArgs callFc (length extraArgs) retT extraArgs bEnv) $ \(exS, exRt, _) =>
@@ -593,8 +593,8 @@ mutual
                                      in bindL prepExtra $ \case
                                           Nothing => fallback
                                           Just (exClasses, exRtTerms) =>
-                                            bindL (lowerRtArgList cb callFc bEnv rtTerms bx) $ \(rtUids, bx1) =>
-                                            bindL (lowerRtArgList cb callFc bEnv exRtTerms bx1) $ \(exUids, bx2) =>
+                                            bindL (lowerRtArgList cb callFc rtTerms bx) $ \(rtUids, bx1) =>
+                                            bindL (lowerRtArgList cb callFc exRtTerms bx1) $ \(exUids, bx2) =>
                                             bindL (bindPmArgs callFc pmArgs pClasses rtUids) $ \pmEnv =>
                                             bindL (paramLocals callFc exClasses exUids) $ \extraVals => do
                                               st0 <- get LSt

@@ -328,7 +328,7 @@ mutual
                   else bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
                        if !(isIOType retT)
                          then bindL (cb.cbEnsureFnIO callFc fullN sArgs lenv args) $ \fnInfo =>
-                              bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) =>
+                              bindL (lowerRtArgList cb callFc rtTerms b0) $ \(aUids, b1) =>
                                 finishNamedCall m callFc fnInfo aUids innerTy b1
                          else fallback
               else if S (length args) == ar then
@@ -481,7 +481,7 @@ mutual
                     else
                       bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, _) =>
                         bindL (cb.cbEnsureFn callFc fullN sArgs lenv args) $ \fnInfo =>
-                        bindL (lowerRtArgList cb callFc lenv rtTerms b0) $ \(aUids, b1) => do
+                        bindL (lowerRtArgList cb callFc rtTerms b0) $ \(aUids, b1) => do
                           marked <- noteTransport gdef args lenv b1
                           finishNamedCall ExecTail callFc fnInfo aUids retTy marked
                 else fallbackExpr
