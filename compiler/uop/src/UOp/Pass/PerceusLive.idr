@@ -406,11 +406,14 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
-promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
+promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
   backed <- newSTBitSet idx.nodeCap
+  -- The reverse and forward scans of a region are consecutive. Its
+  -- stamp keeps this scratch table local without clearing all IDs.
+  packaged <- newSTTable idx.nodeCap
   useRgnsByVal <- newSTTable idx.nodeCap; rgnOutTgts <- newSTTable idx.rgnCap
   forEachST scopeRgns (\r => do
     mNodes <- lookupST idx.nodesByRgn r
@@ -480,7 +483,16 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
           whenJustST mNd (\nd => do
             forEachST nd.src (\u => do prev <- lookupST lastUse u; whenST (isNothing prev) (insertST lastUse u j))
             whenST (nd.op == OpCall) (modifySTRef callsRef (j ::))
-            whenJustST (reusableCon nd) (\(sumId, _) => modifyST consAsc sumId (\cur => Just (j :: fromMaybe [] cur))))
+            whenJustST (reusableCon nd) (\(sumId, _) => do
+              modifyST consAsc sumId (\cur => Just (j :: fromMaybe [] cur))
+              case order of
+                ObservableDrops => pure ()
+                SilentDrops => forEachST nd.src (\u => do
+                  Just (MkUOpNode _ _ (TSum _) _ _ (InstField _ _ _)) <- resultAtST idx.defs u | _ => pure ()
+                  Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
+                  -- Keep the earliest assembly after the final read of p.
+                  Nothing <- lookupST lastUse p | Just _ => pure ()
+                  insertST packaged p (r,j))))
           writeSTRef jRef (minus j 1))
         mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
@@ -530,16 +542,28 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
                         insertST consAsc sid trimmed
                         pure (case trimmed of (x :: _) => Just x; [] => Nothing)
                     let mFirstCall = case callsNext of (x :: _) => Just x; [] => Nothing
-                    -- When a field outlives a call that takes its container,
-                    -- retain the field itself so the container can move unshared.
-                    moves <- ifST (immutableLeaf fnd.ty) (testBitST callMoves cid) (pure False)
+                    -- An immutable leaf can cross a move of its container
+                    -- without interfering with any in-place descendants.
+                    moves <- ifST (immutableLeaf fnd.ty)
+                      (ifST !(testBitST beyond fid) (pure True) (testBitST callMoves cid))
+                      (pure False)
                     let crosses : Nat -> ST s Bool
                         crosses at = do
                           live <- usedAtOrAfter at fid
                           ifST live (ifST moves (pure True) (map not (usedAtOrAfter at cid))) (pure False)
+                    let outlives : Nat -> Nat -> ST s Bool
+                        outlives start end = do
+                          used <- usedAtOrAfter end fid
+                          ifST used (map not (usedAtOrAfter start cid)) (pure False)
                     pCon <- case mFirstCon of
                       Nothing => pure False
-                      Just fc => do fU <- usedAtOrAfter fc fid; ifST fU (map not (usedAtOrAfter fc cid)) (pure False)
+                      Just fc => outlives fc fc
+                    -- The first constructor taking a sibling may have a
+                    -- different result type. Reserve this leaf only when
+                    -- it survives the transfer and its owner does not.
+                    pSib <- case !(lookupST packaged cid) of
+                      Just (home, fc) => ifST (home == r && curIdx < fc) (outlives fc (S fc)) (pure False)
+                      Nothing => pure False
                     pCall <- case mFirstCall of
                       Nothing => pure False
                       Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
@@ -549,7 +573,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
                       SilentDrops => testBitST rebuilt fid
                       ObservableDrops => pure False
                     pDesc <- ifST (descHasCall || dCon || rebuild || moves) (crosses stmtLen) (pure False)
-                    whenST (pCon || pCall || pDesc) (setBitST promSet fid)
+                    whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))))
   where
     -- A scope-wide transfer in another arm cannot justify retaining a
@@ -644,6 +668,8 @@ analyzePerceusScopeST calls idx scopeRoot = do
   (scopeRgns, scopeSet) <- discoverScopeRgnsST idx scopeRoot
   promSet <- newSTBitSet idx.nodeCap; unionInPlaceST promSet idx.basePromotedLoads
   callMoves <- newSTBitSet idx.nodeCap
+  beyond <- newSTBitSet idx.nodeCap
+  packed <- newSTTable idx.nodeCap
   rolesTbl <- newSTTable idx.nodeCap
   consVec <- newSTVec 8; borVec <- newSTVec 8
   let classifyOne : UOpId -> ST s ()
@@ -652,9 +678,23 @@ analyzePerceusScopeST calls idx scopeRoot = do
         whenJustST mNd (\nd => do
           roles <- classifyNodeOperandsST calls.modes idx consVec borVec nd
           whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
+          -- A constructor can take a record or rebuild it from fields.
+          -- Observe a crossing only at a later constructor in this same
+          -- block. Sibling arms cannot supply this evidence.
+          case (calls.cleanup, nd.instr) of
+            (SilentDrops, InstCon s c 0) => do
+              forEachST roles.consumed $ \v => do
+                Just [p] <- lookupST idx.baseViewContainers v | _ => pure ()
+                Just r <- lookupST packed p | Nothing => pure ()
+                whenST (r == nd.home) (setBitST beyond v)
+              forEachST roles.consumed $ \v => do
+                insertST packed v nd.home
+                Just (MkUOpNode _ _ _ _ [p] (InstField t k _)) <- resultAtST idx.defs v | _ => pure ()
+                whenST (s == t && c == k) (insertST packed p nd.home)
+            _ => pure ()
           insertST rolesTbl u roles)
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts classifyOne >> classifyOne rn.term))
-  promoteFieldsInScopeST calls.cleanup idx scopeRgns scopeSet callMoves promSet
+  promoteFieldsInScopeST calls.cleanup idx scopeRgns scopeSet callMoves beyond promSet
   liveInTbl <- newSTTable idx.rgnCap
   let sc = MkPerceusScopeST scopeRgns scopeSet promSet rolesTbl liveInTbl
   computeLiveInFixpointST idx sc

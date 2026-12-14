@@ -220,14 +220,21 @@ checkOwnership layouts (MkVerifiedModule m linked) =
   mapLeft (uncurry ErrSpecialized)
           (verifySpecializations prepareReads verifyTransfers layouts m linked)
 
+-- A switch path is usable only on the linked graph that established
+-- its entries. Keep the same admission for the original convention
+-- when routing a direct result would eliminate a promised reset.
+verifyPromises : VerifiedModule PhPostMemory imports -> Either PipelineError ()
+verifyPromises (MkVerifiedModule m linked) =
+  mapLeft ErrRefusal (checkUniquenessPromises m linked)
+
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
 allocate : (imports : RustRegistry) -> UIRModule -> LayoutTable ->
            Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
 allocate imports selected layouts = do
   let (owned, stats) = runMemoryPassWithStats selected layouts
-  _ <- mapLeft ErrRefusal (checkUniquenessPromises owned)
   checked <- checkStage "memory(PostMemory)" PhPostMemory imports owned
+  _ <- verifyPromises checked
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
   verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory imports expanded
@@ -263,7 +270,9 @@ lowerMemory target imports arrays = do
       direct <- checkStage "promotion(PostArrays)" PhPostArrays imports promoted
       Right (direct, noDirectReturns)
     Just (m, promises) => do
-      _ <- mapLeft ErrRefusal (checkOriginalPromises promoted layouts)
+      when (any (hasUniqueSumParam . (.params)) promoted.fns) $
+        checkStage "original(PostMemory)" PhPostMemory imports (runMemoryPass promoted layouts)
+          >>= verifyPromises
       direct <- checkStage "direct-results(PostArrays)" PhPostArrays imports m
       Right (direct, promises)
   bindMemory imports selected layouts returns n
