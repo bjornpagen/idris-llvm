@@ -6,8 +6,8 @@
 
 `idris-llvm` is a whole-program compiler from a strict monomorphic subset of
 Idris 2 straight to native CPU (ARM64 Apple Silicon, ARM64 Linux, x86-64 Zen
-3/Linux) and GPU (Apple Metal, NVIDIA PTX) binaries through a closed 44-op
-hash-consed `UOp` IR, a `%default total` pure-Idris middle-end, and LLVM 24
+3/Linux) and GPU (Apple Metal, NVIDIA PTX) code through a closed 38-op
+`UOp` IR, a `%default total` pure-Idris middle-end, and LLVM 24
 (`clang` / `lld` + LTO).
 
 No garbage collector. No silent boxing fallback. Zero `believe_me` in the
@@ -15,13 +15,16 @@ compiler.
 
 ## Pipeline & Architecture
 
+[The UOp execution contract](ARCHITECTURE.md) explains the instruction changes,
+the graph and ownership checks, worker admission and the scope of the proofs.
+
 ```text
 Idris 2 Source (.idr)
   │
   ▼  compiler/checker/   QTT dependent type checker (linear-array parser, flat TTC)
-  ▼  compiler/front/     Total monomorphizer, QTT erasure, TT -> UOp (~6.6k LOC)
+  ▼  compiler/front/     Monomorphization, QTT erasure, TT -> UOp
   │
-  ▼  compiler/uop/       Closed 44-op scoped-region UOp IR (%default total Idris 2)
+  ▼  compiler/uop/       Closed 38-op scoped-region UOp IR (%default total Idris 2)
        Pass/             Layout, defunc, Miné DBM zones, array fusion / Rangeify,
                          borrow inference, Perceus RC, FBIP reuse, static promotion,
                          TRMC destination loops, headerless LIFO frame stacks
@@ -40,12 +43,12 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   faster** linear-array lexer/parser (`23.5s -> 2.18s`, 0 AST diffs across 271
   modules), flat-buffer TTC binary codecs, bit-parallel size-change termination
   checking, and open-addressed identifier interning.
-- **`compiler/front/`** — Total monomorphizer and `TT -> UOp` lowering
-  (~6.6k LOC) performing QTT erasure, closed-sum specialization,
+- **`compiler/front/`** — Monomorphization and `TT -> UOp` lowering
+  performing QTT erasure, closed-sum specialization,
   defunctionalization, and primitive fast paths (`ArrayBuild`, `NatDivNZ`,
   `Linear.ST`).
-- **`compiler/uop/`** — Closed 44-op hash-consed scoped-region `UOp` IR with
-  canonical binary (`UIR\x01`) and ASCII (`.uir`) codecs, a `%default total`
+- **`compiler/uop/`** — Closed 38-op scoped-region `UOp` IR with
+  versioned binary codecs, textual IR output and a `%default total`
   pure-Idris middle-end (Perceus reference counting, FBIP in-place cell reuse,
   borrow inference, static promotion, TRMC destination loops, headerless LIFO
   frame stacks, flow-sensitive Miné DBM zones, and array fusion / Rangeify),
@@ -312,8 +315,8 @@ SHA-256 digests against its output before reporting a successful comparison.
 | Path | Description |
 | --- | --- |
 | `compiler/checker/` | QTT dependent type checker (linear-array parser, flat TTC, size-change termination) |
-| `compiler/front/` | Total monomorphizer and `TT -> UOp` lowering |
-| `compiler/uop/` | 44-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
+| `compiler/front/` | Monomorphization and `TT -> UOp` lowering |
+| `compiler/uop/` | 38-op `UOp` IR, `%default total` middle-end passes, `UOp.Proof.*`, `UOp.Schedule.*`, `UOp.Emit.*` |
 | `libs/` | Two-host standard libraries (`idris-array` + `Linear.ST`, `idris-linear`, `idris-hash`, `idris-json`) |
 | `packages/rust2idris/` | Rust signature extraction, Idris bindings and native bitcode generation |
 | `runtime/rust/` | Shared freestanding runtime, native entry point, shard pool, I/O reactor and host job runner |
