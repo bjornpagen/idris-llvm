@@ -191,44 +191,56 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation, driver: &st
     let mut sig_params = Vec::new();
     let mut call_args = Vec::new();
     let mut receiver = None;
+    let mut claim = String::new();
+    let mut inputs = String::new();
+    let owner = matches!(op.returns, ReturnContract::Owner(_));
 
     for p in &op.params {
-        let pname = format!("p{}", p.index());
-        match p {
-            ParamContract::Scalar { ty, .. } => {
-                sig_params.push(format!("{pname}: {}", ty.rust_name()));
-                call_args.push(pname);
-            }
-            ParamContract::SharedByteSlice { .. } => {
-                sig_params.push(format!("{pname}: &[u8]"));
-                call_args.push(pname);
-            }
-            ParamContract::SharedStr { .. } => {
-                sig_params.push(format!("{pname}: &str"));
-                call_args.push(pname);
+        let name = format!("p{}", p.index());
+        let (ty, arg) = match p {
+            ParamContract::Scalar { ty, .. } => (ty.rust_name().to_owned(), name.clone()),
+            ParamContract::SharedByteSlice { .. } | ParamContract::SharedStr { .. } => {
+                let text = matches!(p, ParamContract::SharedStr { .. });
+                let ty = if text { "&str" } else { "&[u8]" };
+                let arg = if owner {
+                    let bytes = if text { ".as_bytes()" } else { "" };
+                    let _ = writeln!(
+                        inputs,
+                        "    let Some({name}) = ::{driver}::Input::copy({name}{bytes}) else {{ return 0 }};"
+                    );
+                    if text {
+                        // The snapshot holds the exact bytes of a validated str.
+                        format!("unsafe {{ core::str::from_utf8_unchecked({name}.as_slice()) }}")
+                    } else {
+                        format!("{name}.as_slice()")
+                    }
+                } else {
+                    name.clone()
+                };
+                (ty.to_owned(), arg)
             }
             ParamContract::OwnedCopyMutSlice { .. } => {
-                sig_params.push(format!("{pname}: &[u8]"));
-                call_args.push(format!("&mut {pname}_copy"));
+                let _ = writeln!(inputs, "    let mut {name}_copy = {name}.to_vec();");
+                ("&[u8]".to_owned(), format!("&mut {name}_copy"))
             }
-            ParamContract::OpaqueHandle {
-                receiver,
-                handle_name,
-                ..
-            } if matches!(op.returns, ReturnContract::Owner(_)) => {
-                sig_params.push(format!("{pname}: ::{driver}::Ticket<Held{handle_name}>"));
-                let borrow = match receiver {
-                    r2i_contract::extract_wire::RefKind::Shared => "&state",
-                    r2i_contract::extract_wire::RefKind::Mutable => "&mut state",
+            ParamContract::OpaqueHandle { receiver, handle_name, .. } if owner => {
+                let (binding, borrow) = match receiver {
+                    r2i_contract::extract_wire::RefKind::Shared => ("state", "&state"),
+                    r2i_contract::extract_wire::RefKind::Mutable => ("mut state", "&mut state"),
                 };
-                call_args.push(borrow.to_owned());
+                let _ = writeln!(
+                    claim,
+                    "    let Ok(Some({binding})) = {name}.wait() else {{ return 0 }};"
+                );
+                (format!("::{driver}::Ticket<Held{handle_name}>"), borrow.to_owned())
             }
             ParamContract::OpaqueHandle { index, .. } => {
-                sig_params.push(format!("{pname}: *const core::ffi::c_void"));
-                call_args.push("receiver".to_owned());
                 receiver = Some(*index);
+                ("*const core::ffi::c_void".to_owned(), "receiver".to_owned())
             }
-        }
+        };
+        sig_params.push(format!("{name}: {ty}"));
+        call_args.push(arg);
     }
 
     if let ReturnContract::Owner(output) = &op.returns {
@@ -265,56 +277,10 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation, driver: &st
         sig_params.join(", ")
     );
 
-    // Taking the idle generation transfers exclusive ownership to this
-    // future. Every failed admission below drops the value on the owner.
-    let mut retained = false;
-    if matches!(op.returns, ReturnContract::Owner(_)) {
-        for p in &op.params {
-            if let ParamContract::OpaqueHandle {
-                index, receiver, ..
-            } = p
-            {
-                retained = true;
-                let binding = match receiver {
-                    r2i_contract::extract_wire::RefKind::Shared => "state",
-                    r2i_contract::extract_wire::RefKind::Mutable => "mut state",
-                };
-                let _ = writeln!(
-                    out,
-                    "    let Ok(Some({binding})) = p{index}.wait() else {{ return 0 }};"
-                );
-            }
-        }
-    }
-
-    // A provider borrowing across suspension sees a copy that lives inside
-    // the pinned future. No Scheme or native borrow escapes this start call.
-    let mut copied = false;
-    for p in &op.params {
-        if let ParamContract::OwnedCopyMutSlice { index, .. } = p {
-            let _ = writeln!(out, "    let mut p{index}_copy = p{index}.to_vec();");
-        }
-        if matches!(op.returns, ReturnContract::Owner(_)) {
-            let i = p.index();
-            let (bytes, argument) = match p {
-                ParamContract::SharedByteSlice { .. } => {
-                    (format!("p{i}"), format!("p{i}.as_slice()"))
-                }
-                // The copied bytes are exactly those of the validated str.
-                ParamContract::SharedStr { .. } => (
-                    format!("p{i}.as_bytes()"),
-                    format!("unsafe {{ core::str::from_utf8_unchecked(p{i}.as_slice()) }}"),
-                ),
-                _ => continue,
-            };
-            let _ = writeln!(
-                out,
-                "    let Some(p{i}) = ::{driver}::Input::copy({bytes}) else {{ return 0 }};"
-            );
-            call_args[i] = argument;
-            copied = true;
-        }
-    }
+    // Transfer the idle generation before any fallible snapshot. A refused
+    // start then drops the owner even for a receiver after a slice argument.
+    out.push_str(&claim);
+    out.push_str(&inputs);
 
     let callee = r2i_contract::manifest::rust_item(
         &op.public_path, op.self_type.as_deref(), &op.generic_args,
@@ -326,17 +292,7 @@ fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation, driver: &st
         format!("{callee}({})", call_args.join(", "))
     };
 
-    let future;
-    let invocation = if retained {
-        future = format!("async move {{ let reply = {call_invocation}.await; (state, reply) }}");
-        &future
-    } else if copied {
-        future = format!("async move {{ {call_invocation}.await }}");
-        &future
-    } else {
-        &call_invocation
-    };
-    let body_expr = emit_return_decode(id, op, invocation);
+    let body_expr = emit_return_decode(id, op, &call_invocation);
 
     if let Some(index) = receiver {
         let _ = writeln!(
@@ -409,12 +365,18 @@ fn emit_return_decode(id: usize, op: &VerifiedOperation, call: &str) -> String {
         )
     };
     match &op.returns {
-        // The typed Operation fixes Output. start requires the concrete F:
-        // Future<Output = T> + 'static without imposing Send or Unpin.
-        ReturnContract::Owner(_) => format!(
-            "{{ let future = {call}; unsafe {{ OP_{}.start(future) }}.map_or(0, |ticket| ticket.into_raw()) }}",
-            id
-        ),
+        // A function returning a Future can do work before it returns.
+        // Construct it once on first poll, with every input already owned.
+        ReturnContract::Owner(_) => {
+            let body = if op.receiver().is_some() {
+                format!("let reply = {call}.await; (state, reply)")
+            } else {
+                format!("{call}.await")
+            };
+            format!(
+                "{{ let future = async move {{ {body} }}; unsafe {{ OP_{id}.start(future) }}.map_or(0, |ticket| ticket.into_raw()) }}"
+            )
+        }
         ReturnContract::Unit => format!("{{ {call}; }}"),
         ReturnContract::Scalar(ScalarTy::Bool) => format!("u8::from({call})"),
         ReturnContract::Scalar(ScalarTy::Usize) => {

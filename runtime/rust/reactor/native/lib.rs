@@ -416,7 +416,9 @@ unsafe extern "C" fn turn(raw: *const Progress, park: bool) -> bool {
 
 #[inline(always)]
 unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> Phase {
-    let mut first = true;
+    // Only a blocking wait can defer readiness to another turn. A poll
+    // returns after one batch, even if a future keeps waking itself.
+    let mut defer_readiness = block;
     loop {
         let (phase, pending, driver, deadline) = endpoint.with(|owner| {
             let phase = unsafe { (*target).phase };
@@ -427,8 +429,7 @@ unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> Phase {
         if phase != Phase::Running {
             return phase;
         }
-        // A continuously self-waking child cannot starve sockets or timers.
-        if (pending == 0 || !first)
+        if (pending == 0 || !defer_readiness)
             && let Err(error) = readiness::wait(endpoint, driver, deadline, block && pending == 0)
         {
             return endpoint.with(|_| unsafe {
@@ -441,7 +442,7 @@ unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> Phase {
         if !block {
             return endpoint.with(|_| unsafe { (*target).phase });
         }
-        first = false;
+        defer_readiness = false;
     }
 }
 

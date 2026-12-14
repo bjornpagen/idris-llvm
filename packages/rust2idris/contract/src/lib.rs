@@ -14,7 +14,7 @@ pub mod manifest;
 pub mod native;
 pub mod refusal;
 
-pub const CONTRACT_SCHEMA_VERSION: u32 = 11;
+pub const CONTRACT_SCHEMA_VERSION: u32 = 12;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PINNED_RUSTC_CHANNEL: &str = "nightly-2026-10-09";
 pub const PINNED_RUSTC_COMMIT: &str = include_str!("../../rustc-commit").trim_ascii();
