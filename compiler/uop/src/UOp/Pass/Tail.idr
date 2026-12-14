@@ -278,22 +278,37 @@ record AccumArm where
 -- counting pass will place releases. Afterwards a release must exist.
 data Basis = CountedResult | ObservedBase ConstVal
 
--- Neither suffix may cross another call, heap read, guard or drop.
-suffixST : STFnArena s -> Basis -> AccumOp -> UOpId -> List UOpId -> ST s (Maybe (UOpNode, Maybe UOpNode))
-suffixST arena basis op result spine = do
+-- A counted big combine may end in releases of both operands. Only the
+-- recursive result's release changes owner. Keep the other in its exact
+-- position if it ends the private lifetime of a pure big intermediate.
+suffixST : STFnArena s -> STIdTable s Nat -> Basis -> AccumOp -> UOpId ->
+           List UOpId -> ST s (Maybe (UOpNode, Maybe UOpNode))
+suffixST arena uses basis op result spine = do
   Just (last, rest) <- previous (reverse spine) | Nothing => pure Nothing
-  ifST (not (isBigAccum op)) (pure (Just (last, Nothing))) $ do
-    Just (combine, more, release) <- case basis of
-      ObservedBase _ => pure (Just (last, rest, Nothing))
-      CountedResult => do
-        (InstDrop DropFull, [_]) <- pure (last.instr, last.src) | _ => pure Nothing
-        Just (n, ns) <- previous rest | Nothing => pure Nothing
-        pure (Just (n, ns, Just last))
-      | Nothing => pure Nothing
-    Just (call, _) <- previous more | Nothing => pure Nothing
-    let True = combine.nodeId == result && maybe True (\d => d.src == [call.nodeId]) release
+  ifST (not (isBigAccum op)) (pure (Just (last, Nothing))) $ case basis of
+    ObservedBase _ => do
+      let True = last.nodeId == result | False => pure Nothing
+      Just (call, _) <- previous rest | Nothing => pure Nothing
+      pure (Just (call, Nothing))
+    CountedResult => do
+      (InstDrop DropFull, [x]) <- pure (last.instr, last.src) | _ => pure Nothing
+      Just (n, ns) <- previous rest | Nothing => pure Nothing
+      ifST (n.nodeId == result)
+        (do Just (call, _) <- previous ns | Nothing => pure Nothing
+            pure (if x == call.nodeId then Just (call, Just last) else Nothing)) $ do
+        (InstDrop DropFull, [y]) <- pure (n.instr, n.src) | _ => pure Nothing
+        Just (combine, more) <- previous ns | Nothing => pure Nothing
+        let True = combine.nodeId == result && x /= y &&
+                   (combine.src == [x,y] || combine.src == [y,x])
+              | False => pure Nothing
+        Just (call, _) <- previous more | Nothing => pure Nothing
+        let (peer, release) = if x == call.nodeId then (y, last) else (x, n)
+        Just value <- lookupNodeST arena peer | Nothing => pure Nothing
+        2 <- readIdTableOr uses peer 0 | _ => pure Nothing
+        let True = value.home == combine.home && isJust (classifyAccumComb value TBig)
+                   && release.src == [call.nodeId]
         | False => pure Nothing
-    pure (Just (call, release))
+        pure (Just (call, Just release))
   where
     previous : List UOpId -> ST s (Maybe (UOpNode, List UOpId))
     previous [] = pure Nothing
@@ -336,7 +351,7 @@ armST arena basis uses inventory arity r = do
   1 <- readIdTableOr uses u 0 | _ => pure Nothing
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
-  Just (call, release) <- suffixST arena basis op u r.stmts | Nothing => pure Nothing
+  Just (call, release) <- suffixST arena uses basis op u r.stmts | Nothing => pure Nothing
   let InstCall _ name = call.instr | _ => pure Nothing
   count <- readIdTableOr uses call.nodeId 0
   let True = name == arena.fnName && call.home == r.rgnId && call.ty == arena.retTy &&
