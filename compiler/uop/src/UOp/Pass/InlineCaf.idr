@@ -159,8 +159,8 @@ computeInCycleBitsST edges = do
 
 isForkCall : UOpNode -> Bool
 isForkCall nd =
-  case (nd.op, nd.arg) of
-    (OpExtCall, ArgExtSym sid nm) =>
+  case nd.instr of
+    InstExtCall sid nm =>
       case resolveBuiltinSym sid nm of
         Just bs => (builtinExtSym bs).flags.isFork
         Nothing => False
@@ -174,8 +174,8 @@ alreadyMemoized fg =
         [s0, s1] =>
           case (lookupNode s0 fg.nodes, lookupNode s1 fg.nodes) of
             (Just n0, Just n1) =>
-              case (n0.op, n0.arg, n1.op) of
-                (OpMemoDelay, ArgMemoDelay True _, OpMemoForce) => True
+              case (n0.instr, n1.op) of
+                (InstMemoDelay True _, OpMemoForce) => True
                 _ => False
             _ => False
         _ => False
@@ -201,8 +201,8 @@ fnHasLocalImpure tenv fg = any nodeImpure fg.nodes
         OpApply    => True
         OpDrop     => hasEffectfulDrop tenv nd.ty
         OpExtCall  =>
-          case nd.arg of
-            ArgExtSym sid nm =>
+          case nd.instr of
+            InstExtCall sid nm =>
               case resolveBuiltinSym sid nm of
                 Just bs => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
                 Nothing => True
@@ -264,8 +264,8 @@ memoizePureCafs tenv mod =
          tableCalls <- newSTRef (the (List (Nat, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (
-             case nd.arg of
-               ArgCall _ nm =>
+             case directCallee nd of
+               Just nm =>
                  whenJustST (smLookup nm fnNameMap) (\ci => do
                    _ <- pushSTVec tgtsVec ci
                    modifySTArrayNat callSites ci S

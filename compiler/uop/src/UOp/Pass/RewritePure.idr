@@ -515,25 +515,25 @@ trySimplifyPureWith : (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) -> (UOpId 
 trySimplifyPureWith getTy getNd resolve sc nd =
   let getC : UOpId -> Maybe ConstVal
       getC u = case getNd (resolve u) of
-                 Just cn => case (cn.op, cn.arg) of (OpConst, ArgConst cv) => Just cv; _ => Nothing
+                 Just cn => case cn.instr of InstConst cv => Just cv; _ => Nothing
                  Nothing => Nothing
       isUnaryAlu : UOpId -> AluOp -> Maybe UOpId
       isUnaryAlu u target =
         case getNd u of
           Just un =>
-            case (un.op, un.arg, un.src) of
-              (OpAlu, ArgAlu a, [inner]) => if a == target then Just (resolve inner) else Nothing
+            case (un.instr, un.src) of
+              (InstAlu a, [inner]) => if a == target then Just (resolve inner) else Nothing
               _ => Nothing
           Nothing => Nothing
-  in case (nd.op, nd.arg, nd.src) of
-    (OpAlu, ArgAlu aop, srcs) =>
+  in case (nd.instr, nd.src) of
+    (InstAlu aop, srcs) =>
       case allConsts getC srcs of
         Just cvals@(_ :: _) =>
           case evalAluConst aop nd.ty cvals of
             Just cv => SimpConst nd.ty cv
             Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
         _ => tryAluAlgebra getC isUnaryAlu aop srcs
-    (OpCast, ArgCast cop, [s0]) =>
+    (InstCast cop, [s0]) =>
       let sameTy = getTy s0 == Just nd.ty
       in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
            then SimpAlias s0
@@ -543,7 +543,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
                Just ty => if ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
                _ => foldCastConst getC cop s0
            _ => foldCastConst getC cop s0
-    (OpWhere, ArgNone, [c, t, f]) =>
+    (InstWhere, [c, t, f]) =>
       case getC c of
         Just (CBool True)  => SimpAlias t
         Just (CBool False) => SimpAlias f
@@ -557,8 +557,8 @@ trySimplifyPureWith getTy getNd resolve sc nd =
                   tryMinMax =
                     case (nd.ty, getNd c) of
                       (TInt _ sgn, Just cnd) =>
-                        case (cnd.op, cnd.arg, cnd.src) of
-                          (OpAlu, ArgAlu cmp, [xRaw, yRaw]) =>
+                        case (cnd.instr, cnd.src) of
+                          (InstAlu cmp, [xRaw, yRaw]) =>
                             let sCmp = (cmp == AluSLt || cmp == AluSLe) && sgn == Signed
                                 uCmp = (cmp == AluULt || cmp == AluULe) && sgn == Unsigned
                                 x = resolve xRaw
@@ -576,7 +576,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
                        Just cInner => SimpRewriteNode InstWhere [cInner, f, t]
                        Nothing     => SimpNone
                    hit => hit
-    (OpField, ArgField sid cid fidx, [cell]) =>
+    (InstField sid cid fidx, [cell]) =>
       case lookupCon sc cell of
         Just ci =>
           if ci.sumId == sid && ci.ctorId == cid && bitIsZero ci.holeMask fidx
@@ -586,15 +586,15 @@ trySimplifyPureWith getTy getNd resolve sc nd =
                       Nothing => SimpNone
             else SimpNone
         Nothing => SimpNone
-    (OpTag, ArgNone, [cell]) =>
+    (InstTag, [cell]) =>
       case lookupCon sc cell of
         Just ci => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast ci.ctorId))
         Nothing =>
           case getNd cell of
             Just cn =>
-              case (cn.op, cn.arg) of
-                (OpReuse, ArgReuse _ cid _)     => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
-                (OpConst, ArgConst (CAtom _ cid)) => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
+              case cn.instr of
+                InstReuse _ cid _     => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
+                InstConst (CAtom _ cid) => SimpConst (TInt W32 Unsigned) (CBits W32 Unsigned (cast cid))
                 _ => SimpNone
             Nothing => SimpNone
     _ => SimpNone
@@ -624,9 +624,9 @@ trySimplifyPureWith getTy getNd resolve sc nd =
             if aop == AluNot then
               case getNd s0 of
                 Just inner =>
-                  case (inner.op, inner.arg, inner.src) of
-                    (OpAlu, ArgAlu AluEq, [a, b]) => SimpRewriteNode (InstAlu AluNe) [resolve a, resolve b]
-                    (OpAlu, ArgAlu AluNe, [a, b]) => SimpRewriteNode (InstAlu AluEq) [resolve a, resolve b]
+                  case (inner.instr, inner.src) of
+                    (InstAlu AluEq, [a, b]) => SimpRewriteNode (InstAlu AluNe) [resolve a, resolve b]
+                    (InstAlu AluNe, [a, b]) => SimpRewriteNode (InstAlu AluEq) [resolve a, resolve b]
                     _ => SimpNone
                 Nothing => SimpNone
             else SimpNone

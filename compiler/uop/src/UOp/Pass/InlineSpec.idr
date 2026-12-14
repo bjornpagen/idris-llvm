@@ -145,7 +145,7 @@ consumer st i f = do
 
 consumerAt : Planner s -> UOpNode -> ST s (Maybe Consumer)
 consumerAt st n = do
-  ArgCall _ name <- pure n.arg | _ => pure Nothing
+  Just name <- pure (directCallee n) | _ => pure Nothing
   Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
   cached <- lookupST st.consumers i
   case cached of
@@ -160,7 +160,7 @@ consumerAt st n = do
 -- Do not expose a captured owner to a unique call across this boundary.
 observesParts : Planner s -> Slot -> Nat -> List UOpId -> UOpNode -> ST s Bool
 observesParts st slot cid fields site = do
-  ArgCall _ name <- pure site.arg | _ => pure False
+  Just name <- pure (directCallee site) | _ => pure False
   Just (_, f) <- pure (SM.lookup name st.originals) | Nothing => pure False
   True <- pure (privateBoundary st.demands name) | False => pure False
   Just root <- pure (fastRootRegion f) | Nothing => pure False
@@ -179,8 +179,8 @@ observesParts st slot cid fields site = do
   pure (null plan.substitutions || all (respectsOwners plan) plan.armNodes)
   where
     respectsOwners : PeelPlan -> UOpNode -> Bool
-    respectsOwners plan n = case n.arg of
-      ArgCall _ nm => case SM.lookup nm st.originals of
+    respectsOwners plan n = case directCallee n of
+      Just nm => case SM.lookup nm st.originals of
         Nothing => False
         Just (_, target) =>
           let exposed = \t, u => (case t of TSum _ => True; _ => slot.mode == Borrow) &&

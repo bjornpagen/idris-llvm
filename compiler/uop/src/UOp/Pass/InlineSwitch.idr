@@ -166,8 +166,8 @@ ifConvertPureSwitches fg = runST (\s => ifConvertPureSwitchesST {s} fg)
 
 nodeConstBool : Maybe UOpNode -> Maybe Bool
 nodeConstBool (Just nd) =
-  case (nd.op, nd.arg) of
-    (OpConst, ArgConst (CBool bv)) => Just bv
+  case nd.instr of
+    InstConst (CBool bv) => Just bv
     _ => Nothing
 nodeConstBool Nothing = Nothing
 

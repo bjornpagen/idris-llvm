@@ -24,8 +24,8 @@ data MemoInlineMode
 
 isNonCafMemoDelay : UOpNode -> Bool
 isNonCafMemoDelay nd =
-  case (nd.op, nd.arg) of
-    (OpMemoDelay, ArgMemoDelay False _) => True
+  case nd.instr of
+    InstMemoDelay False _ => True
     _ => False
 
 -- A unique force site can execute repeatedly through sibling joins. Walk
@@ -57,8 +57,8 @@ tryOneMemoST g dag rLim rCap nm rm useTbl mR si mId = do
   case mmNd of
     Nothing  => pure Nothing
     Just mNd =>
-      case (mNd.op, mNd.arg) of
-        (OpMemoDelay, ArgMemoDelay False memoR) => do
+      case mNd.instr of
+        InstMemoDelay False memoR => do
           mUse <- lookupST useTbl mId
           case mUse of
             Just (1, fId) => do

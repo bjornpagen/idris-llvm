@@ -91,8 +91,8 @@ conservativeDce tenv fg =
 -- Each occurrence contributes a call, including tail calls in nested regions.
 targetsST : STInlineEnv s -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
 targetsST env nds visit =
-  forEachST nds (\nd => case nd.arg of
-    ArgCall _ nm => whenJustST (smLookup nm env.fnByName) visit
+  forEachST nds (\nd => case directCallee nd of
+    Just nm => whenJustST (smLookup nm env.fnByName) visit
     _ => pure ())
 
 incCallCountST : STInlineEnv s -> Nat -> ST s ()
@@ -184,8 +184,8 @@ public export
 findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Op -> Ty -> ST s (Maybe (Nat, FnGraph))
 findCalleeTargetST env callerIdx nd expectOp expRet =
   ifST (nd.op /= expectOp) (pure Nothing) (
-    case nd.arg of
-      ArgCall _ nm => do
+    case directCallee nd of
+      Just nm => do
         case smLookup nm env.fnByName of
           Nothing => pure Nothing
           Just ci =>
@@ -243,8 +243,8 @@ compactLiveFunctionsST env = do
     let nameMap = buildNameMap 0 liveFns smEmpty
         reidx   = map (\fg =>
                     { nodes := map (\nd =>
-                        case nd.arg of
-                          ArgCall _ nm =>
+                        case directCallee nd of
+                          Just nm =>
                             case smLookup nm nameMap of
                               Just ni => retargetCall nd ni nm nd.src
                               Nothing => nd

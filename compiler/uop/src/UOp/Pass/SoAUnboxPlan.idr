@@ -138,20 +138,20 @@ canCloneWithoutConST gi bodyR startId = do
       mnd <- lookupNatMap gi.nodeMap u
       case mnd of
         Nothing => do known <- containsNatMap gi.argMap u; unlessST known (writeSTRef okRef False)
-        Just nd => whenST (nd.home == bodyR) (case (nd.op, nd.arg, nd.src) of
-          (OpField, ArgField sid 0 fidx, [baseId]) => do
+        Just nd => whenST (nd.home == bodyR) (case (nd.instr, nd.src) of
+          (InstField sid 0 fidx, [baseId]) => do
             mbnd <- lookupNatMap gi.nodeMap baseId
             case mbnd of
               Nothing => enq baseId
-              Just bnd => case (bnd.op, bnd.arg) of
-                (OpCon, ArgCon sid' 0 0) =>
+              Just bnd => case bnd.instr of
+                InstCon sid' 0 0 =>
                   ifST (sid == sid') (maybe (writeSTRef okRef False) enq (listNth fidx bnd.src)) (enq baseId)
                 _ => enq baseId
-          (OpTag, ArgNone, [baseId]) => do
+          (InstTag, [baseId]) => do
             mbnd <- lookupNatMap gi.nodeMap baseId
             case mbnd of
               Nothing => enq baseId
-              Just bnd => case (bnd.op, bnd.arg) of (OpCon, ArgCon _ _ 0) => pure (); _ => enq baseId
+              Just bnd => case bnd.instr of InstCon _ _ 0 => pure (); _ => enq baseId
           _ => ifST (floatingRecipe nd) (forEachST nd.src enq) (writeSTRef okRef False))))
   readSTRef okRef
 
@@ -164,27 +164,27 @@ canResolveBodyPathST gi bodyR (S fuel) curId path@(f :: rest) curTree = do
   mnd <- lookupNatMap gi.nodeMap curId
   case mnd of
     Nothing => argumentPathST gi curId path curTree
-    Just nd => case (nd.op, nd.arg, nd.src) of
-      (OpCon, ArgCon sid 0 0, args) => case curTree of
+    Just nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => canResolveBodyPathST gi bodyR fuel childId rest subT
             _ => pure False)
           (pure False)
         _ => pure False
-      (OpWhere, ArgNone, [condId, tId, eId]) =>
+      (InstWhere, [condId, tId, eId]) =>
         ifST (nd.home == bodyR)
           (do cOk <- canCloneWithoutConST gi bodyR condId
               ifST (not cOk) (pure False) (do
                 tOk <- canResolveBodyPathST gi bodyR fuel tId path curTree
                 ifST (not tOk) (pure False) (canResolveBodyPathST gi bodyR fuel eId path curTree)))
           (pure (pathUsesOnlySums path curTree))
-      (OpField, ArgField sid 0 f0, [baseId]) => do
+      (InstField sid 0 f0, [baseId]) => do
         mbnd <- lookupNatMap gi.nodeMap baseId
         case mbnd of
           Nothing => project
-          Just bnd => case (bnd.op, bnd.arg) of
-            (OpCon, ArgCon sid' 0 0) =>
+          Just bnd => case bnd.instr of
+            InstCon sid' 0 0 =>
               ifST (sid == sid')
                 (maybe (pure False) (\fArg => canResolveBodyPathST gi bodyR fuel fArg path curTree) (listNth f0 bnd.src))
                 project
@@ -203,8 +203,8 @@ canResolveStorePathST gi (S fuel) curId path@(f :: rest) curTree = do
   mnd <- lookupNatMap gi.nodeMap curId
   case mnd of
     Nothing => argumentPathST gi curId path curTree
-    Just nd => case (nd.op, nd.arg, nd.src) of
-      (OpCon, ArgCon sid 0 0, args) => case curTree of
+    Just nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => canResolveStorePathST gi fuel childId rest subT
@@ -228,8 +228,8 @@ bodyNodeClean rootId termId bn =
     _ => False)
 
 classifyRootCandidateST : List (Nat, List (List Ty)) -> STGraphIndex s -> UOpNode -> ST s (Maybe (ArrayKind, FlatProduct))
-classifyRootCandidateST sums gi nd = case (nd.op, nd.arg, nd.ty) of
-  (OpArrayBuild, ArgArrayBuild rank bodyR, TArray rk elemTy) =>
+classifyRootCandidateST sums gi nd = case (nd.instr, nd.ty) of
+  (InstArrayBuild rank bodyR, TArray rk elemTy) =>
     ifST (rank /= rk || length nd.src /= rank) (pure Nothing) (case classifyFlatProduct sums elemTy of
       Nothing => pure Nothing
       Just fp => do
@@ -242,28 +242,28 @@ classifyRootCandidateST sums gi nd = case (nd.op, nd.arg, nd.ty) of
               (pure Nothing)
               (do mTerm <- lookupNatMap gi.nodeMap bodyRn.term
                   case mTerm of
-                    Just termNd => case (termNd.op, termNd.src) of
-                      (OpReturn, [retVal]) => do
+                    Just termNd => case (termNd.instr, termNd.src) of
+                      (InstReturn, [retVal]) => do
                         bNodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
                         ifST (not (all (bodyNodeClean nd.nodeId bodyRn.term) bNodes)) (pure Nothing) (do
                           ok <- allST (\col => canResolveBodyPathST gi bodyR (S gi.nodeCap) retVal col.fieldPath fp.tree) fp.columns
                           pure (if ok then Just (AKBuild rank bodyRn retVal nd.src, fp) else Nothing))
                       _ => pure Nothing
                     Nothing => pure Nothing))
-  (OpAlloc, ArgAlloc ak, TLArray 1 elemTy) =>
+  (InstAlloc ak, TLArray 1 elemTy) =>
     if not (isSoAAllocKind ak) then pure Nothing
     else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak True cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
-  (OpAlloc, ArgAlloc ak, TArray 1 elemTy) =>
+  (InstAlloc ak, TArray 1 elemTy) =>
     if not (isSoAAllocKind ak) then pure Nothing
     else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak False cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
   _ => pure Nothing
 
 public export isRawFlatProductArrayNode : List (Nat, List (List Ty)) -> UOpNode -> Bool
-isRawFlatProductArrayNode sums nd = case (nd.op, nd.ty) of
-  (OpArrayBuild, TArray _ elemTy)  => isJust (classifyFlatProduct sums elemTy)
-  (OpAlloc,      TLArray 1 elemTy) => isJust (classifyFlatProduct sums elemTy)
-  (OpAlloc,      TArray 1 elemTy)  => isJust (classifyFlatProduct sums elemTy)
-  _                                => False
+isRawFlatProductArrayNode sums nd = case (nd.instr, nd.ty) of
+  (InstArrayBuild _ _, TArray _ elemTy) => isJust (classifyFlatProduct sums elemTy)
+  (InstAlloc _, TLArray 1 elemTy)       => isJust (classifyFlatProduct sums elemTy)
+  (InstAlloc _, TArray 1 elemTy)        => isJust (classifyFlatProduct sums elemTy)
+  _                                     => False
 
 checkElemUsesST : STGraphIndex s -> UOpId -> FlatTree -> ST s (Maybe (List LeafProjection, List UOpId))
 checkElemUsesST gi elemId rootTree = do
@@ -283,8 +283,8 @@ checkElemUsesST gi elemId rootTree = do
               mfNd <- lookupNatMap gi.nodeMap uId
               case mfNd of
                 Nothing => writeSTRef okRef False
-                Just fNd => case (fNd.op, fNd.arg, fNd.src, curTree) of
-                  (OpField, ArgField sid 0 fidx, [srcId], FTSum sid' _) =>
+                Just fNd => case (fNd.instr, fNd.src, curTree) of
+                  (InstField sid 0 fidx, [srcId], FTSum sid' _) =>
                     ifST (srcId /= curId || sid /= sid') (writeSTRef okRef False) (case stepFlatField curBase fidx curTree of
                       Just (ProjLeaf colIdx sTy _) => do _ <- pushSTVec ls (MkLeafProjection uId colIdx sTy); pure ()
                       Just (ProjSub nextBase subT) => do _ <- pushSTVec work (uId, nextBase, subT); _ <- pushSTVec ds uId; pure ()
@@ -315,31 +315,31 @@ checkCandidateST gi rootNd arrKind fp = do
               muNd <- lookupNatMap gi.nodeMap uId
               case muNd of
                 Nothing => writeSTRef okRef False
-                Just uNd => case (uNd.op, uNd.arg, uNd.src) of
-                  (OpArrayView, ArgArrayView outRk, base :: off :: tailRest) =>
+                Just uNd => case (uNd.instr, uNd.src) of
+                  (InstArrayView outRk, base :: off :: tailRest) =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId (off :: tailRest)))
                       (do seen <- testBitST vis uId
                           unlessST seen (do setBitST vis uId; _ <- pushSTVec views (MkViewInfo uId curArrId outRk uNd.home (off :: tailRest) uNd.flags); _ <- pushSTVec work uId; pure ()))
                       (writeSTRef okRef False)
-                  (OpArrayIndex, ArgNone, base :: idxs) =>
+                  (InstArrayIndex, base :: idxs) =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId idxs))
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId False uNd.home idxs uNd.flags ls ds); pure ())
                       (writeSTRef okRef False)
-                  (OpLoad, ArgLoad LoadBorrow, [base, idx]) =>
+                  (InstLoad LoadBorrow, [base, idx]) =>
                     ifST (base == curArrId && isLinearKind arrKind && idx /= curArrId)
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId True uNd.home [idx] uNd.flags ls ds); pure ())
                       (writeSTRef okRef False)
-                  (OpStore, ArgStore StoreRaw, [base, idx, val]) =>
+                  (InstStore StoreRaw, [base, idx, val]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && isLinearKind arrKind && idx /= curArrId && val /= curArrId)
                       (do sOk <- allST (\col => canResolveStorePathST gi cap1 val col.fieldPath fp.tree) fp.columns
                           ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val uNd.flags); pure ()) (writeSTRef okRef False))
                       (writeSTRef okRef False)
-                  (OpDrop, ArgDrop dk, [base]) =>
+                  (InstDrop dk, [base]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && dk /= DropToken && dk /= DropMaybeToken)
                       (do _ <- pushSTVec drops (MkDropInfo uId uNd.home dk uNd.flags); pure ()) (writeSTRef okRef False)
-                  (OpDup, ArgNone, [base]) =>
+                  (InstDup, [base]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId)
                       (do _ <- pushSTVec dups (MkDupInfo uId uNd.home uNd.flags); pure ()) (writeSTRef okRef False)
                   _ => writeSTRef okRef False))

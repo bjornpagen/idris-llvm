@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared constants, list utilities, op classification predicates,
-||| machine-checked block-op proofs, and pure `ArgPayload`/graph helpers for
+||| machine-checked block-op proofs, and pure instruction/graph helpers for
 ||| `UOp.Pass.Inline` (100% total, zero escape hatches).
 module UOp.Pass.InlineUtil
 
@@ -150,8 +150,8 @@ public export
 isNoClauseCrash : UOpNode -> Bool
 isNoClauseCrash nd =
   nd.op == OpCrash &&
-  case nd.arg of
-    ArgCrash CrashNoClauseMatched _ => True
+  case nd.instr of
+    InstCrash CrashNoClauseMatched _ => True
     _ => False
 
 public export
@@ -224,10 +224,7 @@ pureOpsNotBlockOp OpFrameOp     Refl impossible
 
 public export
 isCallNode : UOpNode -> Bool
-isCallNode nd = case nd.instr of
-  InstCall _ _ => True
-  InstTailCall _ _ => True
-  _ => False
+isCallNode = isJust . directCallee
 
 public export
 retargetCall : UOpNode -> Nat -> String -> List UOpId -> UOpNode
@@ -269,9 +266,9 @@ isLamHelperName = startsWithStr "__idris_lam_"
 public export
 matchConOrAtom : UOpNode -> Maybe (Nat, Nat)
 matchConOrAtom nd =
-  case (nd.op, nd.arg) of
-    (OpCon, ArgCon sid cid mask) => if mask == 0 then Just (sid, cid) else Nothing
-    (OpConst, ArgConst (CAtom sid cid)) => Just (sid, cid)
+  case nd.instr of
+    InstCon sid cid mask => if mask == 0 then Just (sid, cid) else Nothing
+    InstConst (CAtom sid cid) => Just (sid, cid)
     _ => Nothing
 
 public export

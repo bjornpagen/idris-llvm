@@ -55,8 +55,8 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
                   mrv <- lookupST nm rv
                   case mrv of
                     Just rnd =>
-                      case (rnd.op, rnd.arg) of
-                        (OpCon, ArgCon s _ _) =>
+                      case rnd.instr of
+                        InstCon s _ _ =>
                           ifST (s /= pSumId && elem pId rnd.src) (writeSTRef retRef True) (writeSTRef okRef False)
                         _ => writeSTRef okRef False
                     Nothing => writeSTRef okRef False)
@@ -69,8 +69,8 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
 findSwitchParamST : STTable s UOpNode -> RegionNode -> Maybe UOpNode -> ST s (Maybe Nat)
 findSwitchParamST _ _ Nothing = pure Nothing
 findSwitchParamST nm root (Just tn) =
-  case (tn.op, tn.arg, tn.src) of
-    (OpSwitch, ArgSwitch _ _, [sc]) => do
+  case (tn.instr, tn.src) of
+    (InstSwitch _ _, [sc]) => do
       -- Peeling a known arm may discard only the discriminant itself.
       True <- pure (root.stmts == [sc] && null root.decls) | False => pure Nothing
       Just sn <- lookupST nm sc | Nothing => pure Nothing
@@ -102,11 +102,11 @@ classifyFnST fg =
             blk = isBlockOp op
             nonLeaf = blk || op == OpCall || op == OpTailCall ||
                       (op == OpCrash &&
-                        case nd.arg of
-                          ArgCrash CrashPremiseFalse _ => False
+                        case nd.instr of
+                          InstCrash CrashPremiseFalse _ => False
                           _ => True)
-            isNCD = case (op, nd.arg) of
-                      (OpMemoDelay, ArgMemoDelay False _) => True
+            isNCD = case nd.instr of
+                      InstMemoDelay False _ => True
                       _ => False
         whenST (op == OpDup || op == OpDrop || op == OpReset || op == OpReuse || isNoClauseCrash nd)
           (writeSTRef suBlockRef True)

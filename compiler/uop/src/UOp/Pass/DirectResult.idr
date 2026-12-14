@@ -249,17 +249,20 @@ checkDirectReturns (CheckedReturns promised) m =
     traverse_ (check seen reached) (SM.toList promised)
   where
     edge : String -> SM.SortedMap String () -> UOpNode -> Either String (SM.SortedMap String ())
-    edge owner acc n = case n.arg of
-      ArgCall _ callee => do
-        Just law <- pure (SM.lookup callee promised) | Nothing => Right acc
-        let recordEdge = if owner == callee then acc else SM.insert callee () acc
-        case law of
-          ObserveAs _ _ => Right recordEdge
-          TransferFields _ =>
-            if n.op /= OpTailCall || (n.flags .&. nfMustTailBit) == 0
-              then Left (owner ++ " lost its tail transfer to " ++ callee)
-              else Right recordEdge
+    edge owner acc n = case n.instr of
+      InstCall _ callee => visit callee False
+      InstTailCall _ callee => visit callee ((n.flags .&. nfMustTailBit) /= 0)
       _ => Right acc
+      where
+        visit : String -> Bool -> Either String (SM.SortedMap String ())
+        visit callee tail = case SM.lookup callee promised of
+          Nothing => Right acc
+          Just law =>
+            let next = if owner == callee then acc else SM.insert callee () acc
+            in case law of
+              ObserveAs _ _ => Right next
+              TransferFields _ =>
+                if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
 
     collect : SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
     collect fs g = if isJust (SM.lookup g.fnName promised) then SM.insert g.fnName g fs else fs

@@ -137,8 +137,8 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
     trySameRegion : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
     trySameRegion resetId xId kt pre after absGrps absIds = do
       mFound <- scanReuse resetId [] after
-      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case rNd.arg of
-        ArgReuse rSid rCid _ => do
+      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case rNd.instr of
+        InstReuse rSid rCid _ => do
           midNodes <- lookupNodesST st midIds
           ifST (not (all (isSafeFlatStmt xId) midNodes)) (pure Nothing) (do
             midPures <- collectMidPuresST st rn.rgnId midIds
@@ -168,8 +168,8 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
           consumers <- lookupNodesST st deps
           forEachST consumers (\n => do
             inD <- testBitST descSet n.home
-            let okUse = inD && case (n.op, n.arg, n.src) of
-                  (OpReuse, _, t :: _) => t == resetId; (OpDrop, ArgDrop DropMaybeToken, [t]) => t == resetId; _ => False
+            let okUse = inD && case (n.instr, n.src) of
+                  (InstReuse _ _ _, t :: _) => t == resetId; (InstDrop DropMaybeToken, [t]) => t == resetId; _ => False
             unlessST okUse (writeSTRef tokOkRef False))
           tokOk <- readSTRef tokOkRef
           ifST (not tokOk) (pure Nothing) (do
@@ -228,7 +228,7 @@ cloneSubtreeArmST : Bool -> UOpId -> UOpId -> KnownTag -> RegionId -> RegionId -
 cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns descNodes tokHot pfxStmts st = do
   rCap <- regionBoundST st; nCap <- nodeBoundST st; midNodes <- lookupNodesST st midIds
   rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertNatMap rMap r.rgnId nr)
-  let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.op == OpDrop && n.arg == ArgDrop DropMaybeToken && n.src == [resetId]
+  let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
       keptNodes = filter (not . skipCold) (midPures ++ midNodes ++ [termNd] ++ descNodes)
   nMap <- fromListNatMap nCap (if isHot then [(resetId, tokHot)] else []); allocNodeIdsST keptNodes nMap st
   forEachST descRgns (\r => forEachST r.args (\a => do u <- freshNodeIdST st; insertNatMap nMap a.argId u))
@@ -374,8 +374,8 @@ public export measureReuseMetrics : FnGraph -> ReuseMetrics
 measureReuseMetrics fg = runST (\s => do
   let nCap = definitionCapacity fg; rCap = regionCapacity fg
   nMap <- newSTNatMap {s} nCap; forEachST fg.nodes (\n => insertNatMap nMap n.nodeId n); rootsVec <- newSTVec {s} 8
-  forEachST fg.nodes (\n => case (n.op, n.arg, n.src) of
-    (OpSwitch, ArgSwitch arms defR, [sc]) => do
+  forEachST fg.nodes (\n => case (n.instr, n.src) of
+    (InstSwitch arms defR, [sc]) => do
       Just (MkUOpNode _ _ _ _ [x] InstIsUnique) <- lookupNatMap nMap sc | _ => pure ()
       forEachST (switchEntries arms defR) (\(r, fact) => whenST (branchFact x fact == Unpack x)
         (do _ <- pushSTVec rootsVec r; pure ()))
@@ -384,7 +384,7 @@ measureReuseMetrics fg = runST (\s => do
   forEachST fg.nodes (\n => do inH <- testBitST hotRgns n.home; whenST inH (ifST (n.op == OpDup) (modifySTRef hDups S) (whenST (n.op == OpDrop) (modifySTRef hDrops S))))
   hd <- readSTRef hDups; hdr <- readSTRef hDrops
   let reuseNodes = filter (\n => n.op == OpReuse) fg.nodes
-      maxM = foldl (\m, n => case n.arg of ArgReuse _ _ mk => max m (popcount64 mk); _ => m) Z reuseNodes
+      maxM = foldl (\m, n => case n.instr of InstReuse _ _ mk => max m (popcount64 mk); _ => m) Z reuseNodes
       minW = case filter (\n => hasFlagBit n.flags nfReuseSameCtor) reuseNodes of [] => Z; (r0 :: rs) => foldl (\mn, n => min mn (writesOf n)) (writesOf r0) rs
   pure (MkReuseMetrics (cnt (\n => n.op == OpDup)) (cnt (\n => n.op == OpDrop))
     (cnt (\n => n.op == OpReset && not (hasFlagBit n.flags nfShallowReset))) (cnt (\n => n.op == OpReuse && not (hasFlagBit n.flags nfReuseKnownNonNull)))
@@ -392,7 +392,7 @@ measureReuseMetrics fg = runST (\s => do
     (cnt (\n => n.op == OpReuse && hasFlagBit n.flags nfReuseSameCtor)) (length hotRoots) hd hdr maxM minW))
   where
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
-    writesOf : UOpNode -> Nat; writesOf n = case n.arg of ArgReuse _ _ mk => minus (minus (length n.src) 1) (popcount64 mk); _ => Z
+    writesOf : UOpNode -> Nat; writesOf n = case n.instr of InstReuse _ _ mk => minus (minus (length n.src) 1) (popcount64 mk); _ => Z
 
 SlotKey : Type
 SlotKey = (UOpId, Nat, Nat, Nat)

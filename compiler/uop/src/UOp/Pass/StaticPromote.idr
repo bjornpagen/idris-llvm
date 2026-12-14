@@ -86,10 +86,10 @@ buildPromFreeST env fns = do
         destr <- newSTBitSet (definitionCapacity fg)
         clearAllST constr
         forEachST fg.nodes (\nd =>
-          case (nd.op, nd.arg, nd.src) of
-            (OpTag,   _, s :: _) => setBitST destr s
-            (OpField, _, s :: _) => setBitST destr s
-            (OpCon, ArgCon csid _ 0, _) =>
+          case (nd.instr, nd.src) of
+            (InstTag, s :: _) => setBitST destr s
+            (InstField _ _ _, s :: _) => setBitST destr s
+            (InstCon csid _ 0, _) =>
               unlessST (isStaticCellFlag nd.flags) (setBitST constr csid)
             _ => pure ())
         clearMatched pf destr constr fg.params root.params))
@@ -140,8 +140,8 @@ promoteFnST pf fg =
         OpCon =>
           ifST (isImmortalVal nd)
             (setBitST known nd.nodeId)
-            (case nd.arg of
-               ArgCon _ _ 0 => do
+            (case nd.instr of
+               InstCon _ _ 0 => do
                  ok <- tyPromFreeST pf nd.ty
                  whenST ok (do _ <- pushSTVec rawCands nd; pure ())
                _ => pure ())

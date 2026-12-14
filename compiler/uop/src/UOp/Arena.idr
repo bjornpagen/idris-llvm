@@ -35,80 +35,6 @@ public export
 RegionId : Type
 RegionId = Nat
 
-||| Typed payload attached to a flat arena UOp node.
-public export
-data ArgPayload : Type where
-  ArgNone        : ArgPayload
-  ArgConst       : ConstVal -> ArgPayload
-  ArgAlu         : AluOp -> ArgPayload
-  ArgCast        : CastOp -> ArgPayload
-  ArgGuard       : GuardKind -> CrashCause -> Loc -> ArgPayload
-  ArgCrash       : CrashCause -> Loc -> ArgPayload
-  ArgUnreachable : (trusted : Bool) -> ArgPayload
-  ArgCall        : Nat -> String -> ArgPayload
-  ArgExtSym      : Nat -> String -> ArgPayload
-  ArgJump        : RegionId -> ArgPayload
-  ArgSwitch      : List (Integer, RegionId) -> RegionId -> ArgPayload
-  ArgCon         : (sumId : Nat) -> (ctorId : Nat) -> (holeMask : Bits64) -> ArgPayload
-  ArgField       : (sumId : Nat) -> (ctorId : Nat) -> (fieldIdx : Nat) -> ArgPayload
-  ArgLambda      : Nat -> RegionId -> ArgPayload
-  ArgMemoDelay   : Bool -> RegionId -> ArgPayload
-  ArgMemoForce   : MemoMode -> Loc -> ArgPayload
-  ArgArrayBuild  : Nat -> RegionId -> ArgPayload
-  ArgArrayView   : Nat -> ArgPayload
-  ArgRange       : AxisKind -> RegionId -> ArgPayload
-  ArgReduce      : AcOp -> RegionId -> ArgPayload
-  ArgAlloc       : AllocKind -> ArgPayload
-  ArgLoad        : LoadMode -> ArgPayload
-  ArgStore       : StoreMode -> ArgPayload
-  ArgArrayUpdate : RegionId -> ArgPayload
-  ArgDrop        : DropKind -> ArgPayload
-  ArgReuse       : Nat -> Nat -> Bits64 -> ArgPayload
-  ArgHole        : HoleKind -> ArgPayload
-  ArgFrame       : FrameKind -> Nat -> ArgPayload
-  ArgBarrier     : MemScope -> ArgPayload
-  ArgAtomic      : MemScope -> CacheHint -> ArgPayload
-  ArgShuffle     : ShuffleMode -> ArgPayload
-
-public export
-eqArgPayload : ArgPayload -> ArgPayload -> Bool
-eqArgPayload ArgNone ArgNone = True
-eqArgPayload (ArgConst a) (ArgConst b) = a == b
-eqArgPayload (ArgAlu a) (ArgAlu b) = a == b
-eqArgPayload (ArgCast a) (ArgCast b) = a == b
-eqArgPayload (ArgGuard g1 c1 l1) (ArgGuard g2 c2 l2) = g1 == g2 && c1 == c2 && l1 == l2
-eqArgPayload (ArgCrash c1 l1) (ArgCrash c2 l2) = c1 == c2 && l1 == l2
-eqArgPayload (ArgUnreachable a) (ArgUnreachable b) = a == b
-eqArgPayload (ArgCall i1 n1) (ArgCall i2 n2) = i1 == i2 && n1 == n2
-eqArgPayload (ArgExtSym i1 n1) (ArgExtSym i2 n2) = i1 == i2 && n1 == n2
-eqArgPayload (ArgJump a) (ArgJump b) = a == b
-eqArgPayload (ArgSwitch a1 d1) (ArgSwitch a2 d2) = a1 == a2 && d1 == d2
-eqArgPayload (ArgCon s1 c1 m1) (ArgCon s2 c2 m2) = s1 == s2 && c1 == c2 && m1 == m2
-eqArgPayload (ArgField s1 c1 f1) (ArgField s2 c2 f2) = s1 == s2 && c1 == c2 && f1 == f2
-eqArgPayload (ArgLambda c1 r1) (ArgLambda c2 r2) = c1 == c2 && r1 == r2
-eqArgPayload (ArgMemoDelay f1 r1) (ArgMemoDelay f2 r2) = f1 == f2 && r1 == r2
-eqArgPayload (ArgMemoForce a l1) (ArgMemoForce b l2) = a == b && l1 == l2
-eqArgPayload (ArgArrayBuild k1 r1) (ArgArrayBuild k2 r2) = k1 == k2 && r1 == r2
-eqArgPayload (ArgArrayView a) (ArgArrayView b) = a == b
-eqArgPayload (ArgRange a1 r1) (ArgRange a2 r2) = a1 == a2 && r1 == r2
-eqArgPayload (ArgReduce a1 r1) (ArgReduce a2 r2) = a1 == a2 && r1 == r2
-eqArgPayload (ArgAlloc a) (ArgAlloc b) = a == b
-eqArgPayload (ArgLoad a) (ArgLoad b) = a == b
-eqArgPayload (ArgStore a) (ArgStore b) = a == b
-eqArgPayload (ArgArrayUpdate a) (ArgArrayUpdate b) = a == b
-eqArgPayload (ArgDrop a) (ArgDrop b) = a == b
-eqArgPayload (ArgReuse s1 c1 m1) (ArgReuse s2 c2 m2) = s1 == s2 && c1 == c2 && m1 == m2
-eqArgPayload (ArgHole a) (ArgHole b) = a == b
-eqArgPayload (ArgFrame k1 n1) (ArgFrame k2 n2) = k1 == k2 && n1 == n2
-eqArgPayload (ArgBarrier s1) (ArgBarrier s2) = s1 == s2
-eqArgPayload (ArgAtomic s1 h1) (ArgAtomic s2 h2) = s1 == s2 && h1 == h2
-eqArgPayload (ArgShuffle m1) (ArgShuffle m2) = m1 == m2
-eqArgPayload _ _ = False
-
-public export
-Eq ArgPayload where
-  (==) = eqArgPayload
-
 ||| Each instruction determines both its opcode and its operands on the wire.
 public export
 data Instruction : Type where
@@ -195,51 +121,47 @@ instructionOp (InstCrash _ _) = OpCrash
 instructionOp (InstUnreachable _) = OpUnreachable
 
 public export
-instructionArg : Instruction -> ArgPayload
-instructionArg (InstConst x0) = ArgConst x0
-instructionArg (InstAlu x0) = ArgAlu x0
-instructionArg (InstCast x0) = ArgCast x0
-instructionArg InstWhere = ArgNone
-instructionArg (InstGuard x0 x1 x2) = ArgGuard x0 x1 x2
-instructionArg (InstSwitch x0 x1) = ArgSwitch x0 x1
-instructionArg (InstCon x0 x1 x2) = ArgCon x0 x1 x2
-instructionArg (InstField x0 x1 x2) = ArgField x0 x1 x2
-instructionArg InstTag = ArgNone
-instructionArg (InstLambda x0 x1) = ArgLambda x0 x1
-instructionArg InstApply = ArgNone
-instructionArg (InstMemoDelay x0 x1) = ArgMemoDelay x0 x1
-instructionArg (InstMemoForce x0 x1) = ArgMemoForce x0 x1
-instructionArg (InstArrayBuild x0 x1) = ArgArrayBuild x0 x1
-instructionArg InstArrayIndex = ArgNone
-instructionArg (InstArrayView x0) = ArgArrayView x0
-instructionArg (InstRange x0 x1) = ArgRange x0 x1
-instructionArg (InstReduce step r) = ArgReduce step.operation r
-instructionArg (InstBarrier x0) = ArgBarrier x0
-instructionArg (InstAlloc x0) = ArgAlloc x0
-instructionArg (InstLoad x0) = ArgLoad x0
-instructionArg (InstStore x0) = ArgStore x0
-instructionArg (InstExchange x0 x1) = ArgAtomic x0 x1
-instructionArg (InstArrayUpdate x0) = ArgArrayUpdate x0
-instructionArg (InstShuffle x0) = ArgShuffle x0
-instructionArg InstDup = ArgNone
-instructionArg (InstDrop x0) = ArgDrop x0
-instructionArg InstIsUnique = ArgNone
-instructionArg InstReset = ArgNone
-instructionArg (InstReuse x0 x1 x2) = ArgReuse x0 x1 x2
-instructionArg (InstHole x0) = ArgHole x0
-instructionArg (InstFrameOp x0 x1) = ArgFrame x0 x1
-instructionArg (InstCall x0 x1) = ArgCall x0 x1
-instructionArg (InstTailCall x0 x1) = ArgCall x0 x1
-instructionArg (InstExtCall x0 x1) = ArgExtSym x0 x1
-instructionArg InstReturn = ArgNone
-instructionArg (InstJump x0) = ArgJump x0
-instructionArg (InstCrash x0 x1) = ArgCrash x0 x1
-instructionArg (InstUnreachable x0) = ArgUnreachable x0
-
-public export
 Eq Instruction where
+  InstWhere == InstWhere = True
+  InstTag == InstTag = True
+  InstApply == InstApply = True
+  InstArrayIndex == InstArrayIndex = True
+  InstDup == InstDup = True
+  InstIsUnique == InstIsUnique = True
+  InstReset == InstReset = True
+  InstReturn == InstReturn = True
+  InstConst a == InstConst b = a == b
+  InstAlu a == InstAlu b = a == b
+  InstCast a == InstCast b = a == b
+  InstGuard g1 c1 l1 == InstGuard g2 c2 l2 = g1 == g2 && c1 == c2 && l1 == l2
+  InstCrash c1 l1 == InstCrash c2 l2 = c1 == c2 && l1 == l2
+  InstUnreachable a == InstUnreachable b = a == b
+  InstCall i1 n1 == InstCall i2 n2 = i1 == i2 && n1 == n2
+  InstExtCall i1 n1 == InstExtCall i2 n2 = i1 == i2 && n1 == n2
+  InstJump a == InstJump b = a == b
+  InstSwitch a1 d1 == InstSwitch a2 d2 = a1 == a2 && d1 == d2
+  InstCon s1 c1 m1 == InstCon s2 c2 m2 = s1 == s2 && c1 == c2 && m1 == m2
+  InstField s1 c1 f1 == InstField s2 c2 f2 = s1 == s2 && c1 == c2 && f1 == f2
+  InstLambda c1 r1 == InstLambda c2 r2 = c1 == c2 && r1 == r2
+  InstMemoDelay f1 r1 == InstMemoDelay f2 r2 = f1 == f2 && r1 == r2
+  InstMemoForce a l1 == InstMemoForce b l2 = a == b && l1 == l2
+  InstArrayBuild k1 r1 == InstArrayBuild k2 r2 = k1 == k2 && r1 == r2
+  InstArrayView a == InstArrayView b = a == b
+  InstRange a1 r1 == InstRange a2 r2 = a1 == a2 && r1 == r2
+  InstAlloc a == InstAlloc b = a == b
+  InstLoad a == InstLoad b = a == b
+  InstStore a == InstStore b = a == b
+  InstArrayUpdate a == InstArrayUpdate b = a == b
+  InstDrop a == InstDrop b = a == b
+  InstReuse s1 c1 m1 == InstReuse s2 c2 m2 = s1 == s2 && c1 == c2 && m1 == m2
+  InstHole a == InstHole b = a == b
+  InstFrameOp k1 n1 == InstFrameOp k2 n2 = k1 == k2 && n1 == n2
+  InstBarrier s1 == InstBarrier s2 = s1 == s2
+  InstExchange s1 h1 == InstExchange s2 h2 = s1 == s2 && h1 == h2
+  InstShuffle m1 == InstShuffle m2 = m1 == m2
+  InstTailCall i1 n1 == InstTailCall i2 n2 = i1 == i2 && n1 == n2
   InstReduce a r == InstReduce b s = r == s && a.operation == b.operation && a.stateTy == b.stateTy
-  a == b = instructionOp a == instructionOp b && instructionArg a == instructionArg b
+  _ == _ = False
 
 -- Keep the key and the result of the edge action at their concrete
 -- types while constructing the arm list, including for erased folds.
@@ -417,9 +339,13 @@ isImmortalVal nd = case nd.instr of
   InstCon _ _ 0 => isStaticCellFlag nd.flags
   _ => False
 
+||| Direct and tail transfers have the same callee identity.
 public export
-(.arg) : UOpNode -> ArgPayload
-(.arg) n = instructionArg n.instr
+directCallee : UOpNode -> Maybe String
+directCallee n = case n.instr of
+  InstCall _ name => Just name
+  InstTailCall _ name => Just name
+  _ => Nothing
 
 -- A call declares its parameters in the signature, a jump at the target.
 -- A Rust leaf borrows its whole input spine.

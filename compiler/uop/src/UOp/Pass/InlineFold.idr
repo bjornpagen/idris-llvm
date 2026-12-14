@@ -33,8 +33,8 @@ checkEtaFieldsST nm sid cid fvs = do
       mf <- lookupST nm fv
       case mf of
         Just fnd =>
-          case (fnd.op, fnd.arg, fnd.src) of
-            (OpField, ArgField s c f, [cand]) =>
+          case (fnd.instr, fnd.src) of
+            (InstField s c f, [cand]) =>
               ifST (s == sid && c == cid && f == fi) (do
                 mb <- readSTRef baseRef
                 case mb of
@@ -80,8 +80,8 @@ foldLocalConFieldsST sumTbl fg0 =
           hasSubRef <- newSTRef False
           hasErRef  <- newSTRef False
           forEachST g.nodes (\nd => do
-            etaBase <- case (nd.op, nd.arg) of
-              (OpCon, ArgCon sid cid 0) =>
+            etaBase <- case nd.instr of
+              InstCon sid cid 0 =>
                 ifST (nd.flags /= 0 || null nd.src) (pure Nothing) (do
                   mcs <- lookupST sumTbl sid
                   case mcs >>= nthList cid of
@@ -112,8 +112,8 @@ foldLocalConFieldsST sumTbl fg0 =
                 case (nd.op, nd.src) of
                   (OpField, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
-                    case (nd.arg, kc) of
-                      (ArgField asid acid afi, Just (sid, cid, flds)) =>
+                    case (nd.instr, kc) of
+                      (InstField asid acid afi, Just (sid, cid, flds)) =>
                         whenST (sid == asid && cid == acid) (
                           whenJustST (nthList afi flds) (\rep => do
                             insertST subst nd.nodeId rep; writeSTRef hasSubRef True

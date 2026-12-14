@@ -37,7 +37,7 @@ getConstST fuel nodes aliases u = do
   ru <- resolveAliasST fuel aliases u
   mnd <- lookupNatMap nodes ru
   pure (case mnd of
-          Just nd => case (nd.op, nd.arg) of (OpConst, ArgConst cv) => Just cv; _ => Nothing
+          Just nd => case nd.instr of InstConst cv => Just cv; _ => Nothing
           Nothing => Nothing)
 
 getSignedConstST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> ST s (Maybe Integer)
@@ -59,16 +59,16 @@ recordScalarFactsST fuel nodes aliases u dbm = do
   case mnd of
     Nothing => pure ()
     Just nd =>
-      case (nd.op, nd.arg, nd.src) of
-        (OpConst, ArgConst (CBits w Signed raw), _) =>
+      case (nd.instr, nd.src) of
+        (InstConst (CBits w Signed raw), _) =>
           addEqIntegerDbm dbm u (toSigned w raw)
-        (OpConst, ArgConst (CBits w Unsigned raw), _) =>
+        (InstConst (CBits w Unsigned raw), _) =>
           addEqIntegerDbm dbm u (maskBits w raw)
-        (OpConst, ArgConst (CBool b), _) =>
+        (InstConst (CBool b), _) =>
           addEqConstDbm dbm u (if b then 1 else 0)
-        (OpConst, ArgConst (CChar c), _) =>
+        (InstConst (CChar c), _) =>
           addEqConstDbm dbm u (cast (ord c))
-        (OpCast, ArgCast CastZExt, [s0Raw]) => do
+        (InstCast CastZExt, [s0Raw]) => do
           s0 <- resolveAliasST fuel aliases s0Raw
           msn <- lookupNatMap nodes s0
           case msn of
@@ -150,11 +150,11 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
       case msn of
         Nothing => pure ()
         Just sn =>
-          case (sn.op, sn.arg, sn.src) of
-            (OpAlu, ArgAlu AluNot, [inner]) => do
+          case (sn.instr, sn.src) of
+            (InstAlu AluNot, [inner]) => do
               rIn <- resolveAliasST fuel aliases inner
               go k rIn (not val)
-            (OpAlu, ArgAlu aop, [aRaw, bRaw]) => do
+            (InstAlu aop, [aRaw, bRaw]) => do
               a <- resolveAliasST fuel aliases aRaw
               b <- resolveAliasST fuel aliases bRaw
               man <- lookupNatMap nodes a

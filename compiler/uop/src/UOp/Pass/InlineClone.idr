@@ -95,8 +95,8 @@ canPeelArmST callee armR swParamIdx sid cid fields isCall forbidP0Use = do
                   writeSTRef cntRef cnt1
                   ifST (cnt1 > maxNodes || isBlockOp nd.op || isNoClauseCrash nd)
                     (writeSTRef okRef False)
-                    (case (nd.op, nd.arg, nd.src) of
-                       (OpField, ArgField asid acid afi, [src0]) =>
+                    (case (nd.instr, nd.src) of
+                       (InstField asid acid afi, [src0]) =>
                          ifST (src0 == p0 && asid == sid && acid == cid)
                            (case nthList afi fields of
                               Just fv => do _ <- pushSTVec accVec (nd.nodeId, fv); pure ()

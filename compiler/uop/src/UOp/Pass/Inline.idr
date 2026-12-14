@@ -38,8 +38,8 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
   let exposed : Ty -> UOpId -> Bool
       exposed (TSum _) u = any ((== u) . fst) fields
       exposed _ _ = False
-  forwards <- anyListST (\nd => case nd.arg of
-    ArgCall _ nm => do
+  forwards <- anyListST (\nd => case directCallee nd of
+    Just nm => do
       Just i <- pure (smLookup nm env.fnByName) | Nothing => pure True
       Just target <- lookupST env.fnsTbl i | Nothing => pure True
       pure (passesToUniqueParam exposed target.params nd.src)
@@ -252,8 +252,8 @@ inherit g args vs = do
     forEachST (zip root.params xs) (\(u, x) => unlessST (u == x) (deleteST vs u)))
   where
     selfArgs : UOpNode -> Maybe (List UOpId)
-    selfArgs n = case n.arg of
-      ArgCall _ name => if name == g.fnName then Just n.src else Nothing
+    selfArgs n = case directCallee n of
+      Just name => if name == g.fnName then Just n.src else Nothing
       _ => Nothing
 
 -- Walk callers first over a frozen graph. A missing input (including a
@@ -285,7 +285,7 @@ supplies env components = do
       forEachST g.regions (\r => forEachST (r.stmts ++ [r.term]) (\id => do
         Just n <- lookupST ns id | Nothing => pure ()
         whenST (n.op == OpTag) (forEachST n.src observe)
-        ArgCall _ name <- pure n.arg | _ => pure ()
+        Just name <- pure (directCallee n) | _ => pure ()
         True <- pure (name /= g.fnName) | False => pure ()
         Just j <- pure (smLookup name env.fnByName) | Nothing => pure ()
         whenST (externalCalls d name == 1 && privateBoundary d name) (do

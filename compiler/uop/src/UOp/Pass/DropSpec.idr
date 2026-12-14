@@ -320,15 +320,15 @@ isFieldConsumeOp nd = case nd.op of
   OpIsUnique => True; OpLambda => True; OpMemoDelay => True; OpStore => True
   OpExchange => True; OpArrayUpdate => True
   OpMemoForce => case nd.instr of InstMemoForce MemoConsume _ => True; _ => False
-  OpHole => case nd.arg of ArgHole HoleFill => True; _ => False
+  OpHole => case nd.instr of InstHole HoleFill => True; _ => False
   _ => False
 
 public export isCellBarrier : UOpId -> UOpNode -> Bool
 isCellBarrier xId nd = (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd))
 
 public export fieldIdxOfCellST : EditST s -> UOpId -> KnownTag -> UOpId -> ST s (Maybe (Nat, Ty))
-fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.op, nd.arg, nd.src) of
-  (OpField, ArgField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
+fieldIdxOfCellST st xId kt uid = map (\mnd => mnd >>= (\nd => case (nd.instr, nd.src) of
+  (InstField sid cid fi, [c]) => if c == xId && sid == kt.sumId && cid == kt.ctorId then Just (fi, nd.ty) else Nothing
   _ => Nothing)) (nodeAtST st uid)
 
 ||| Walk `preStmts` backwards from `DropFull`/`Reset` of `xId`, absorbing every
@@ -370,7 +370,7 @@ anchoredFieldsOfCellST st xId kt preKeep = do
   forEachST preKeep (\s => do mf <- fieldIdxOfCellST st xId kt s; whenJustST mf (\(fi, _) => insertNatMap ex fi s))
   pure ex
 
-||| 64-bit `ArgReuse` unchanged-field bitmask when `rSid == xSid && rCid == xCid`.
+||| 64-bit `InstReuse` unchanged-field bitmask when `rSid == xSid && rCid == xCid`.
 public export computeUnchangedMaskST : EditST s -> UOpId -> KnownTag -> Nat -> Nat -> List UOpId -> ST s Bits64
 computeUnchangedMaskST st xId kt rSid rCid fs =
   ifST (rSid /= kt.sumId || rCid /= kt.ctorId) (pure 0) (do
@@ -535,8 +535,8 @@ findDropSpecInRegionST layouts st rCap rn = go [] rn.stmts
     go _ [] = pure Nothing
     go preRev (sid :: rest) = do
       mnd <- lookupNatMap st.nodeMap sid
-      maybe (go (sid :: preRev) rest) (\nd => case (nd.op, nd.arg, nd.src) of
-        (OpDrop, ArgDrop DropFull, [xId]) => do
+      maybe (go (sid :: preRev) rest) (\nd => case (nd.instr, nd.src) of
+        (InstDrop DropFull, [xId]) => do
           mkt <- editKnownTagST layouts st rCap rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev

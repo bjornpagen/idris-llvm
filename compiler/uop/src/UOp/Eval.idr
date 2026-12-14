@@ -1020,76 +1020,64 @@ mutual
     in case lookupNode uid fg.nodes of
       Nothing => Left (OutFault (FaultMissingEntity ("v" ++ show uid)) h)
       Just nd =>
-        case nd.op of
-          OpBarrier => evalStmts fuel prog fg rest env h
-          OpGuard =>
-            case nd.arg of
-              ArgGuard gk cause loc =>
-                case demandVals nodeBound fg nd.src env h of
+        case nd.instr of
+          InstBarrier _ => evalStmts fuel prog fg rest env h
+          InstGuard gk cause loc =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (vs, env1) =>
+                case checkGuardVal gk vs of
                   Left f => Left (OutFault f h)
-                  Right (vs, env1) =>
-                    case checkGuardVal gk vs of
-                      Left f => Left (OutFault f h)
-                      Right True =>
-                        case vs of
-                          (v :: _) => evalStmts fuel prog fg rest (setVal nd v env1) h
-                          [] => Left (OutFault (FaultTypeError "guard missing val") h)
-                      Right False =>
-                        let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
-                        in Left (OutCrashed cause loc hC)
-              _ => Left (OutFault (FaultTypeError "guard missing arg") h)
-          OpCon =>
-            case nd.arg of
-              ArgCon sid cid hmask =>
-                case demandVals nodeBound fg nd.src env h of
+                  Right True =>
+                    case vs of
+                      (v :: _) => evalStmts fuel prog fg rest (setVal nd v env1) h
+                      [] => Left (OutFault (FaultTypeError "guard missing val") h)
+                  Right False =>
+                    let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
+                    in Left (OutCrashed cause loc hC)
+          InstCon sid cid hmask =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (inits, env1) =>
+                let (fields, h1) = expandConFields hmask 0 inits h
+                    (a, h2) = allocCell sid cid fields h1
+                in evalStmts fuel prog fg rest (setVal nd (VCell a) env1) h2
+          InstHole HoleRoot =>
+            let (ha, h1) = allocHole h
+            in evalStmts fuel prog fg rest (setVal nd (VHole ha) env) h1
+          InstHole (HoleField idx) =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VCell a], env1) =>
+                case lookup a h.cells of
+                  Just (CellLive _ _ _ fs) =>
+                    case listGet idx fs of
+                      Just (VHole ha) => evalStmts fuel prog fg rest (setVal nd (VHole ha) env1) h
+                      _ => Left (OutFault (FaultTypeError "hole.field slot is not a hole") h)
+                  _ => Left (OutFault (FaultUseAfterFree a) h)
+              Right _ => Left (OutFault (FaultTypeError "hole.field expects cell") h)
+          InstHole HoleFill =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VHole ha, val], env1) =>
+                case fillHole ha val h of
                   Left f => Left (OutFault f h)
-                  Right (inits, env1) =>
-                    let (fields, h1) = expandConFields hmask 0 inits h
-                        (a, h2) = allocCell sid cid fields h1
-                    in evalStmts fuel prog fg rest (setVal nd (VCell a) env1) h2
-              _ => Left (OutFault (FaultTypeError "con missing arg") h)
-          OpHole =>
-            case nd.arg of
-              ArgHole HoleRoot =>
-                let (ha, h1) = allocHole h
-                in evalStmts fuel prog fg rest (setVal nd (VHole ha) env) h1
-              ArgHole (HoleField idx) =>
-                case demandVals nodeBound fg nd.src env h of
+                  Right h1 => evalStmts fuel prog fg rest env1 h1
+              Right _ => Left (OutFault (FaultTypeError "hole.fill expects (hole, val)") h)
+          InstHole HoleTake =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VHole ha], env1) =>
+                case takeHole ha h of
                   Left f => Left (OutFault f h)
-                  Right ([VCell a], env1) =>
-                    case lookup a h.cells of
-                      Just (CellLive _ _ _ fs) =>
-                        case listGet idx fs of
-                          Just (VHole ha) => evalStmts fuel prog fg rest (setVal nd (VHole ha) env1) h
-                          _ => Left (OutFault (FaultTypeError "hole.field slot is not a hole") h)
-                      _ => Left (OutFault (FaultUseAfterFree a) h)
-                  Right _ => Left (OutFault (FaultTypeError "hole.field expects cell") h)
-              ArgHole HoleFill =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VHole ha, val], env1) =>
-                    case fillHole ha val h of
-                      Left f => Left (OutFault f h)
-                      Right h1 => evalStmts fuel prog fg rest env1 h1
-                  Right _ => Left (OutFault (FaultTypeError "hole.fill expects (hole, val)") h)
-              ArgHole HoleTake =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VHole ha], env1) =>
-                    case takeHole ha h of
-                      Left f => Left (OutFault f h)
-                      Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-                  Right _ => Left (OutFault (FaultTypeError "hole.take expects hole") h)
-              _ => Left (OutFault (FaultTypeError "hole missing arg") h)
-          OpLambda =>
-            case nd.arg of
-              ArgLambda _ lamR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right (caps, env1) =>
-                    evalStmts fuel prog fg rest (setVal nd (VClosure lamR caps) env1) h
-              _ => Left (OutFault (FaultTypeError "lambda missing arg") h)
-          OpApply =>
+                  Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
+              Right _ => Left (OutFault (FaultTypeError "hole.take expects hole") h)
+          InstLambda _ lamR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (caps, env1) =>
+                evalStmts fuel prog fg rest (setVal nd (VClosure lamR caps) env1) h
+          InstApply =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (VClosure lamR caps :: args, env1) =>
@@ -1097,7 +1085,7 @@ mutual
                   OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
                   other => Left other
               Right _ => Left (OutFault (FaultTypeError "apply expects closure") h)
-          OpAlloc =>
+          InstAlloc _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VBits W64 Signed n], env1) =>
@@ -1109,7 +1097,7 @@ mutual
                      let (a, h1) = allocArray (replicate (cast sn) (VBits W64 Signed 0)) h
                      in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
               Right _ => Left (OutFault (FaultTypeError "alloc expects i64 count") h)
-          OpLoad =>
+          InstLoad _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VArray a, VBits W64 Signed idx], env1) =>
@@ -1129,7 +1117,7 @@ mutual
                   Just (ArrLive _ (SlotVal v :: _)) => evalStmts fuel prog fg rest (setVal nd v env1) h
                   _ => Left (OutFault (FaultUseAfterFree a) h)
               Right _ => Left (OutFault (FaultTypeError "load expects mutable target") h)
-          OpStore =>
+          InstStore _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VArray a, VBits W64 Signed idx, val], env1) =>
@@ -1149,7 +1137,7 @@ mutual
                     evalStmts fuel prog fg rest env1 ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
                   _ => Left (OutFault (FaultUseAfterFree a) h)
               Right _ => Left (OutFault (FaultTypeError "store expects mutable target") h)
-          OpExchange =>
+          InstExchange _ _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VArray a, VBits W64 Signed idx, val], env1) =>
@@ -1159,123 +1147,105 @@ mutual
                      Left f => Left (OutFault f h)
                      Right (oldV, h1) => evalStmts fuel prog fg rest (setVal nd oldV env1) h1
               Right _ => Left (OutFault (FaultTypeError "exchange expects (larr, i64, val)") h)
-          OpArrayBuild =>
-            case nd.arg of
-              ArgArrayBuild _ bodyR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VBits W64 Signed n], env1) =>
-                    let sn = toSigned W64 n
-                    in if sn <= 0 then
-                         let (a, h1) = allocArray [] h
-                         in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
-                       else case evalBuildElems fuel prog fg bodyR 0 (cast sn) env1 h [] of
-                         Left f => Left (OutFault f h)
-                         Right (elems, h1) =>
-                           let (a, h2) = allocArray elems h1
-                           in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h2
-                  Right _ => Left (OutFault (FaultTypeError "array_build rank-1 expects 1 extent") h)
-              _ => Left (OutFault (FaultTypeError "array_build missing arg") h)
-          OpRange =>
-            case nd.arg of
-              ArgRange _ bodyR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VBits W64 Signed n], env1) =>
-                    let sn = toSigned W64 n
-                    in if sn <= 0 then evalStmts fuel prog fg rest env1 h
-                       else case evalRangeLoop fuel prog fg bodyR 0 (cast sn) env1 h of
-                         Left f => Left (OutFault f h)
-                         Right h1 => evalStmts fuel prog fg rest env1 h1
-                  Right _ => Left (OutFault (FaultTypeError "range expects i64 extent") h)
-              _ => Left (OutFault (FaultTypeError "range missing arg") h)
-          OpReduce =>
-            case nd.arg of
-              ArgReduce acOp bodyR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VBits W64 Signed n, initV], env1) =>
-                    let sn = toSigned W64 n
-                    in if sn <= 0 then evalStmts fuel prog fg rest (setVal nd initV env1) h
-                       else case evalReduceLoop fuel prog fg acOp bodyR 0 (cast sn) initV env1 h of
-                         Left f => Left (OutFault f h)
-                         Right (resV, h1) => evalStmts fuel prog fg rest (setVal nd resV env1) h1
-                  Right _ => Left (OutFault (FaultTypeError "reduce expects (i64, init)") h)
-              _ => Left (OutFault (FaultTypeError "reduce missing arg") h)
-          OpArrayUpdate =>
-            case nd.arg of
-              ArgArrayUpdate updR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VArray a, VBits W64 Signed idx], env1) =>
-                    let si = toSigned W64 idx
-                    in if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
-                       else case vacateSlot h a (cast si) of
-                         Left f => Left (OutFault f h)
-                         Right (oldElem, hVacated) =>
-                           case evalRegion fuel prog fg updR [oldElem] [] hVacated of
-                             OutReturned newElem hAfter =>
-                               case refillSlot hAfter a (cast si) newElem of
-                                 Left f => Left (OutFault f hAfter)
-                                 Right hRefilled => evalStmts fuel prog fg rest env1 hRefilled
-                             other => Left other
-                  Right _ => Left (OutFault (FaultTypeError "array_update expects (larr, i64)") h)
-              _ => Left (OutFault (FaultTypeError "array_update missing arg") h)
-          OpMemoDelay =>
-            case nd.arg of
-              ArgMemoDelay _ memoR =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right (caps, env1) =>
-                    let a = h.nextAddr
-                        h1 = { nextAddr := S a
-                             , memos := (a, MemoUneval memoR caps) :: h.memos
-                             , liveAllocCount := S h.liveAllocCount
-                             , allocsMade := S h.allocsMade
-                             } h
-                    in evalStmts fuel prog fg rest (setVal nd (VMemo a) env1) h1
-              _ => Left (OutFault (FaultTypeError "memo_delay missing arg") h)
-          OpMemoForce =>
-            case nd.arg of
-              ArgMemoForce mode _ =>
-                case demandVals nodeBound fg nd.src env h of
-                  Left f => Left (OutFault f h)
-                  Right ([VMemo a], env1) =>
-                    case lookup a h.memos of
-                      Nothing => Left (OutFault (FaultMissingEntity ("memo@" ++ show a)) h)
-                      Just MemoDead => Left (OutFault (FaultUseAfterFree a) h)
-                      Just MemoEvaluating =>
-                        let loc = MkLoc "<memo>" 0 0
-                            hC = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
-                        in Left (OutCrashed CrashSuspensionForcedItself loc hC)
-                      Just (MemoForced v) =>
-                        let h1 = case mode of
-                              MemoShared => h
-                              MemoConsume => { memos := setAssoc a MemoDead h.memos
-                                             , liveAllocCount := minus h.liveAllocCount 1
-                                             } h
-                        in evalStmts fuel prog fg rest (setVal nd v env1) h1
-                      Just (MemoUneval memoR caps) =>
-                        let hBlack = { memos := setAssoc a MemoEvaluating h.memos } h
-                        in case evalRegion fuel prog fg memoR caps env1 hBlack of
-                          OutCrashed c l hC => Left (OutCrashed c l hC)
-                          OutExited code hE => Left (OutExited code hE)
-                          OutFault f hF => Left (OutFault f hF)
-                          OutReturned v h2 =>
-                            let h3 = case mode of
-                                  MemoShared => { memos := setAssoc a (MemoForced v) h2.memos } h2
-                                  MemoConsume => { memos := setAssoc a MemoDead h2.memos
-                                                 , liveAllocCount := minus h2.liveAllocCount 1
-                                                 } h2
-                            in evalStmts fuel prog fg rest (setVal nd v env1) h3
-                  Right _ => Left (OutFault (FaultTypeError "memo_force expects memo") h)
-              _ => Left (OutFault (FaultTypeError "memo_force missing arg") h)
-          OpShuffle =>
+          InstArrayBuild _ bodyR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VBits W64 Signed n], env1) =>
+                let sn = toSigned W64 n
+                in if sn <= 0 then
+                     let (a, h1) = allocArray [] h
+                     in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h1
+                   else case evalBuildElems fuel prog fg bodyR 0 (cast sn) env1 h [] of
+                     Left f => Left (OutFault f h)
+                     Right (elems, h1) =>
+                       let (a, h2) = allocArray elems h1
+                       in evalStmts fuel prog fg rest (setVal nd (VArray a) env1) h2
+              Right _ => Left (OutFault (FaultTypeError "array_build rank-1 expects 1 extent") h)
+          InstRange _ bodyR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VBits W64 Signed n], env1) =>
+                let sn = toSigned W64 n
+                in if sn <= 0 then evalStmts fuel prog fg rest env1 h
+                   else case evalRangeLoop fuel prog fg bodyR 0 (cast sn) env1 h of
+                     Left f => Left (OutFault f h)
+                     Right h1 => evalStmts fuel prog fg rest env1 h1
+              Right _ => Left (OutFault (FaultTypeError "range expects i64 extent") h)
+          InstReduce step bodyR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VBits W64 Signed n, initV], env1) =>
+                let sn = toSigned W64 n
+                in if sn <= 0 then evalStmts fuel prog fg rest (setVal nd initV env1) h
+                   else case evalReduceLoop fuel prog fg step.operation bodyR 0 (cast sn) initV env1 h of
+                     Left f => Left (OutFault f h)
+                     Right (resV, h1) => evalStmts fuel prog fg rest (setVal nd resV env1) h1
+              Right _ => Left (OutFault (FaultTypeError "reduce expects (i64, init)") h)
+          InstArrayUpdate updR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VArray a, VBits W64 Signed idx], env1) =>
+                let si = toSigned W64 idx
+                in if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
+                   else case vacateSlot h a (cast si) of
+                     Left f => Left (OutFault f h)
+                     Right (oldElem, hVacated) =>
+                       case evalRegion fuel prog fg updR [oldElem] [] hVacated of
+                         OutReturned newElem hAfter =>
+                           case refillSlot hAfter a (cast si) newElem of
+                             Left f => Left (OutFault f hAfter)
+                             Right hRefilled => evalStmts fuel prog fg rest env1 hRefilled
+                         other => Left other
+              Right _ => Left (OutFault (FaultTypeError "array_update expects (larr, i64)") h)
+          InstMemoDelay _ memoR =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (caps, env1) =>
+                let a = h.nextAddr
+                    h1 = { nextAddr := S a
+                         , memos := (a, MemoUneval memoR caps) :: h.memos
+                         , liveAllocCount := S h.liveAllocCount
+                         , allocsMade := S h.allocsMade
+                         } h
+                in evalStmts fuel prog fg rest (setVal nd (VMemo a) env1) h1
+          InstMemoForce mode _ =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([VMemo a], env1) =>
+                case lookup a h.memos of
+                  Nothing => Left (OutFault (FaultMissingEntity ("memo@" ++ show a)) h)
+                  Just MemoDead => Left (OutFault (FaultUseAfterFree a) h)
+                  Just MemoEvaluating =>
+                    let loc = MkLoc "<memo>" 0 0
+                        hC = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
+                    in Left (OutCrashed CrashSuspensionForcedItself loc hC)
+                  Just (MemoForced v) =>
+                    let h1 = case mode of
+                          MemoShared => h
+                          MemoConsume => { memos := setAssoc a MemoDead h.memos
+                                         , liveAllocCount := minus h.liveAllocCount 1
+                                         } h
+                    in evalStmts fuel prog fg rest (setVal nd v env1) h1
+                  Just (MemoUneval memoR caps) =>
+                    let hBlack = { memos := setAssoc a MemoEvaluating h.memos } h
+                    in case evalRegion fuel prog fg memoR caps env1 hBlack of
+                      OutCrashed c l hC => Left (OutCrashed c l hC)
+                      OutExited code hE => Left (OutExited code hE)
+                      OutFault f hF => Left (OutFault f hF)
+                      OutReturned v h2 =>
+                        let h3 = case mode of
+                              MemoShared => { memos := setAssoc a (MemoForced v) h2.memos } h2
+                              MemoConsume => { memos := setAssoc a MemoDead h2.memos
+                                             , liveAllocCount := minus h2.liveAllocCount 1
+                                             } h2
+                        in evalStmts fuel prog fg rest (setVal nd v env1) h3
+              Right _ => Left (OutFault (FaultTypeError "memo_force expects memo") h)
+          InstShuffle _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([v, _], env1) => evalStmts fuel prog fg rest (setVal nd v env1) h
               Right _ => Left (OutFault (FaultTypeError "shuffle expects (val, laneOrMask)") h)
-          OpDup =>
+          InstDup =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([v], env1) =>
@@ -1283,18 +1253,15 @@ mutual
                   Left f => Left (OutFault f h)
                   Right h1 => evalStmts fuel prog fg rest env1 h1
               Right _ => Left (OutFault (FaultTypeError "dup expects 1 arg") h)
-          OpDrop =>
-            case nd.arg of
-              ArgDrop dk =>
-                case demandVals nodeBound fg nd.src env h of
+          InstDrop dk =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right ([v], env1) =>
+                case dropVal dk v h of
                   Left f => Left (OutFault f h)
-                  Right ([v], env1) =>
-                    case dropVal dk v h of
-                      Left f => Left (OutFault f h)
-                      Right h1 => evalStmts fuel prog fg rest env1 h1
-                  Right _ => Left (OutFault (FaultTypeError "drop expects 1 arg") h)
-              _ => Left (OutFault (FaultTypeError "drop missing DropKind") h)
-          OpIsUnique =>
+                  Right h1 => evalStmts fuel prog fg rest env1 h1
+              Right _ => Left (OutFault (FaultTypeError "drop expects 1 arg") h)
+          InstIsUnique =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([v], env1) =>
@@ -1302,7 +1269,7 @@ mutual
                   Left f => Left (OutFault f h)
                   Right b => evalStmts fuel prog fg rest (setVal nd (VBool b) env1) h
               Right _ => Left (OutFault (FaultTypeError "is_unique expects 1 arg") h)
-          OpReset =>
+          InstReset =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([v], env1) =>
@@ -1310,51 +1277,39 @@ mutual
                   Left f => Left (OutFault f h)
                   Right (tok, h1) => evalStmts fuel prog fg rest (setVal nd tok env1) h1
               Right _ => Left (OutFault (FaultTypeError "reset expects 1 sum arg") h)
-          OpReuse =>
-            case nd.arg of
-              ArgReuse sid cid _ =>
-                case demandVals nodeBound fg nd.src env h of
+          InstReuse sid cid _ =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (tok :: fs, env1) =>
+                case reuseCell tok sid cid fs h of
                   Left f => Left (OutFault f h)
-                  Right (tok :: fs, env1) =>
-                    case reuseCell tok sid cid fs h of
-                      Left f => Left (OutFault f h)
-                      Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-                  Right ([], _) => Left (OutFault (FaultTypeError "reuse missing token") h)
-              _ => Left (OutFault (FaultTypeError "reuse missing arg") h)
-          OpFrameOp =>
-            case nd.arg of
-              ArgFrame fk n =>
-                case demandVals nodeBound fg nd.src env h of
+                  Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
+              Right ([], _) => Left (OutFault (FaultTypeError "reuse missing token") h)
+          InstFrameOp fk n =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (vs, env1) =>
+                case evalFrameOp fk n nd.ty vs h of
                   Left f => Left (OutFault f h)
-                  Right (vs, env1) =>
-                    case evalFrameOp fk n nd.ty vs h of
-                      Left f => Left (OutFault f h)
-                      Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-              _ => Left (OutFault (FaultTypeError "frame_op missing arg") h)
-          OpExtCall =>
-            case nd.arg of
-              ArgExtSym sid nm =>
-                case demandVals nodeBound fg nd.src env h of
+                  Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
+          InstExtCall sid nm =>
+            case demandVals nodeBound fg nd.src env h of
+              Left f => Left (OutFault f h)
+              Right (vs, env1) =>
+                case evalExt sid nm vs h of
                   Left f => Left (OutFault f h)
-                  Right (vs, env1) =>
-                    case evalExt sid nm vs h of
-                      Left f => Left (OutFault f h)
-                      Right (Left code) =>
-                        let hE = { traceRev := EvExit code :: h.traceRev } h
-                        in Left (OutExited code hE)
-                      Right (Right (v, h1)) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-              _ => Left (OutFault (FaultTypeError "ext_call missing arg") h)
-          OpCall =>
-            case nd.arg of
-              ArgCall _ calleeNm =>
-                case (lookupFnGraph calleeNm prog, demandVals nodeBound fg nd.src env h) of
-                  (Nothing, _) => Left (OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h)
-                  (_, Left f) => Left (OutFault f h)
-                  (Just callee, Right (vs, env1)) =>
-                    case evalRegion fuel prog callee callee.root vs [] h of
-                      OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
-                      other => Left other
-              _ => Left (OutFault (FaultTypeError "call missing arg") h)
+                  Right (Left code) =>
+                    let hE = { traceRev := EvExit code :: h.traceRev } h
+                    in Left (OutExited code hE)
+                  Right (Right (v, h1)) => evalStmts fuel prog fg rest (setVal nd v env1) h1
+          InstCall _ calleeNm =>
+            case (lookupFnGraph calleeNm prog, demandVals nodeBound fg nd.src env h) of
+              (Nothing, _) => Left (OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h)
+              (_, Left f) => Left (OutFault f h)
+              (Just callee, Right (vs, env1)) =>
+                case evalRegion fuel prog callee callee.root vs [] h of
+                  OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
+                  other => Left other
           _ => case demandVals nodeBound fg nd.src env h of
             Left f => Left (OutFault f h)
             Right (vs, env1) => case evalBinding nd vs h of
@@ -1384,55 +1339,43 @@ mutual
     in case lookupNode tid fg.nodes of
       Nothing => OutFault (FaultMissingEntity ("term v" ++ show tid)) h
       Just tn =>
-        case tn.op of
-          OpReturn =>
+        case tn.instr of
+          InstReturn =>
             case demandVals nodeBound fg tn.src env h of
               Left f => OutFault f h
               Right ([v], _) => OutReturned v h
               Right ([], _)  => OutReturned VUnit h
               Right _ => OutFault (FaultTypeError "return expects 0 or 1 val") h
-          OpJump =>
-            case tn.arg of
-              ArgJump targetR =>
-                case demandVals nodeBound fg tn.src env h of
-                  Left f => OutFault f h
-                  Right (vs, env1) => evalRegion fuel prog fg targetR vs env1 h
-              _ => OutFault (FaultTypeError "jump missing target") h
-          OpSwitch =>
-            case tn.arg of
-              ArgSwitch arms defR =>
-                case demandVals nodeBound fg tn.src env h of
-                  Left f => OutFault f h
-                  Right ([VBits w s raw], env1) =>
-                    let k = interpBits w s raw
-                        target = fromMaybe defR (lookup k arms)
-                    in evalRegion fuel prog fg target [] env1 h
-                  Right ([VBool b], env1) =>
-                    let k : Integer = if b then 1 else 0
-                        target = fromMaybe defR (lookup k arms)
-                    in evalRegion fuel prog fg target [] env1 h
-                  Right ([VChar c], env1) =>
-                    let k : Integer = cast (ord c)
-                        target = fromMaybe defR (lookup k arms)
-                    in evalRegion fuel prog fg target [] env1 h
-                  Right _ => OutFault (FaultTypeError "switch expects int/bool/char") h
-              _ => OutFault (FaultTypeError "switch missing arms") h
-          OpTailCall =>
-            case tn.arg of
-              ArgCall _ calleeNm =>
-                case (lookupFnGraph calleeNm prog, demandVals nodeBound fg tn.src env h) of
-                  (Nothing, _) => OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h
-                  (_, Left f) => OutFault f h
-                  (Just callee, Right (vs, _)) =>
-                    evalRegion fuel prog callee callee.root vs [] h
-              _ => OutFault (FaultTypeError "tail_call missing arg") h
-          OpCrash =>
-            case tn.arg of
-              ArgCrash cause loc =>
-                let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
-                in OutCrashed cause loc hC
-              _ => OutFault (FaultTypeError "crash missing arg") h
-          OpUnreachable => OutFault (FaultTypeError "reached UNREACHABLE") h
+          InstJump targetR =>
+            case demandVals nodeBound fg tn.src env h of
+              Left f => OutFault f h
+              Right (vs, env1) => evalRegion fuel prog fg targetR vs env1 h
+          InstSwitch arms defR =>
+            case demandVals nodeBound fg tn.src env h of
+              Left f => OutFault f h
+              Right ([VBits w s raw], env1) =>
+                let k = interpBits w s raw
+                    target = fromMaybe defR (lookup k arms)
+                in evalRegion fuel prog fg target [] env1 h
+              Right ([VBool b], env1) =>
+                let k : Integer = if b then 1 else 0
+                    target = fromMaybe defR (lookup k arms)
+                in evalRegion fuel prog fg target [] env1 h
+              Right ([VChar c], env1) =>
+                let k : Integer = cast (ord c)
+                    target = fromMaybe defR (lookup k arms)
+                in evalRegion fuel prog fg target [] env1 h
+              Right _ => OutFault (FaultTypeError "switch expects int/bool/char") h
+          InstTailCall _ calleeNm =>
+            case (lookupFnGraph calleeNm prog, demandVals nodeBound fg tn.src env h) of
+              (Nothing, _) => OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h
+              (_, Left f) => OutFault f h
+              (Just callee, Right (vs, _)) =>
+                evalRegion fuel prog callee callee.root vs [] h
+          InstCrash cause loc =>
+            let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
+            in OutCrashed cause loc hC
+          InstUnreachable _ => OutFault (FaultTypeError "reached UNREACHABLE") h
           _ => OutFault (FaultTypeError ("non-term op: " ++ show tn.op)) h
 
 ||| Execute a flat arena function on the checked reference oracle.

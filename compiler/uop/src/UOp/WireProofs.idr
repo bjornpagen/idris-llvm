@@ -239,7 +239,7 @@ wireTyRoundtrip laws t rest =
   let (_ ** eq) = wireTyAccRoundtrip laws t rest (sizeAccessible (encodeTy t ++ rest))
   in rewrite eq in Refl
 
--- Universal Loc, ConstVal, HoleKind, ArgPayload, UOpNode, RegionNode, FnGraph proofs
+-- Universal Loc, ConstVal, HoleKind, Instruction, UOpNode, RegionNode, FnGraph proofs
 
 public export
 wireLocRoundtrip : (laws : WirePrimLaws) -> (l : Loc) -> (rest : List Bits8) ->
@@ -280,86 +280,6 @@ wireHoleKindRoundtrip laws (HoleField i) rest = rewrite laws.natLaw i rest in Re
 wireHoleKindRoundtrip _ HoleFill _ = Refl
 wireHoleKindRoundtrip _ HoleTake _ = Refl
 
-public export
-wireArgRoundtrip : (laws : WirePrimLaws) -> (a : ArgPayload) -> (rest : List Bits8) ->
-                   decodeArg (encodeArg a ++ rest) = Right (a, rest)
-wireArgRoundtrip _ ArgNone _ = Refl
-wireArgRoundtrip laws (ArgConst c) rest = rewrite wireConstRoundtrip laws c rest in Refl
-wireArgRoundtrip _ (ArgAlu a) rest = rewrite wireAluRoundtrip a rest in Refl
-wireArgRoundtrip _ (ArgCast c) _ = rewrite wireCastRoundtrip c in Refl
-wireArgRoundtrip laws (ArgGuard g c l) rest =
-  rewrite wireGuardRoundtrip g in
-  rewrite wireCrashRoundtrip c in
-  rewrite wireLocRoundtrip laws l rest in Refl
-wireArgRoundtrip laws (ArgCrash c l) rest =
-  rewrite wireCrashRoundtrip c in
-  rewrite wireLocRoundtrip laws l rest in Refl
-wireArgRoundtrip _ (ArgUnreachable False) _ = Refl
-wireArgRoundtrip _ (ArgUnreachable True) _ = Refl
-wireArgRoundtrip laws (ArgCall i nm) rest =
-  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
-  rewrite laws.natLaw i (encodeString nm ++ rest) in
-  rewrite laws.strLaw nm rest in Refl
-wireArgRoundtrip laws (ArgExtSym i nm) rest =
-  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
-  rewrite laws.natLaw i (encodeString nm ++ rest) in
-  rewrite laws.strLaw nm rest in Refl
-wireArgRoundtrip laws (ArgJump r) rest = rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgSwitch arms d) rest =
-  rewrite sym (appendAssociative (encodeNat (length arms) ++ encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d) rest) in
-  rewrite sym (appendAssociative (encodeNat (length arms)) (encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d ++ rest)) in
-  rewrite laws.natLaw (length arms) (encodeListElems (encodePair encodeInteger encodeNat) arms ++ (encodeNat d ++ rest)) in
-  rewrite wireListElemsRoundtrip (encodePair encodeInteger encodeNat) (decodePair decodeInteger decodeNat) (wirePairRoundtrip encodeInteger decodeInteger encodeNat decodeNat laws.intLaw laws.natLaw) arms (encodeNat d ++ rest) in
-  rewrite laws.natLaw d rest in Refl
-wireArgRoundtrip laws (ArgCon s c m) rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeBits64LE m) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeBits64LE m) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeBits64LE m) rest) in
-  rewrite laws.natLaw c (encodeBits64LE m ++ rest) in
-  rewrite laws.b64Law m rest in Refl
-wireArgRoundtrip laws (ArgField s c f) rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeNat f) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeNat f) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeNat f) rest) in
-  rewrite laws.natLaw c (encodeNat f ++ rest) in
-  rewrite laws.natLaw f rest in Refl
-wireArgRoundtrip laws (ArgLambda c r) rest =
-  rewrite sym (appendAssociative (encodeNat c) (encodeNat r) rest) in
-  rewrite laws.natLaw c (encodeNat r ++ rest) in
-  rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgMemoDelay False r) rest = rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgMemoDelay True r) rest = rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgMemoForce m l) rest =
-  rewrite wireMemoRoundtrip m in
-  rewrite wireLocRoundtrip laws l rest in Refl
-wireArgRoundtrip laws (ArgArrayBuild rk r) rest =
-  rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) rest) in
-  rewrite laws.natLaw rk (encodeNat r ++ rest) in
-  rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgArrayView rk) rest = rewrite laws.natLaw rk rest in Refl
-wireArgRoundtrip laws (ArgRange ax r) rest =
-  rewrite wireAxisRoundtrip ax in rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip laws (ArgReduce ac r) rest =
-  rewrite wireAcOpRoundtrip ac in rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip _ (ArgAlloc ak) _ = rewrite wireAllocRoundtrip ak in Refl
-wireArgRoundtrip _ (ArgLoad lm) _ = rewrite wireLoadRoundtrip lm in Refl
-wireArgRoundtrip _ (ArgStore sm) _ = rewrite wireStoreRoundtrip sm in Refl
-wireArgRoundtrip laws (ArgArrayUpdate r) rest = rewrite laws.natLaw r rest in Refl
-wireArgRoundtrip _ (ArgDrop dk) _ = rewrite wireDropRoundtrip dk in Refl
-wireArgRoundtrip laws (ArgReuse s c m) rest =
-  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeBits64LE m) rest) in
-  rewrite laws.natLaw s ((encodeNat c ++ encodeBits64LE m) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat c) (encodeBits64LE m) rest) in
-  rewrite laws.natLaw c (encodeBits64LE m ++ rest) in
-  rewrite laws.b64Law m rest in Refl
-wireArgRoundtrip laws (ArgHole hk) rest = rewrite wireHoleKindRoundtrip laws hk rest in Refl
-wireArgRoundtrip laws (ArgFrame fk n) rest =
-  rewrite wireFrameRoundtrip fk in rewrite laws.natLaw n rest in Refl
-wireArgRoundtrip _ (ArgBarrier sc) _ = rewrite wireMemScopeRoundtrip sc in Refl
-wireArgRoundtrip _ (ArgAtomic sc ch) _ =
-  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
-wireArgRoundtrip _ (ArgShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
-
 -- A reduction's accumulator type occurs only once on the wire. A raw
 -- arena can still pair a checked step with a different node type.
 public export
@@ -398,67 +318,116 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF32})) = Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
 public export
-0 instructionRoundtrip : {t : Ty} -> (ins : Instruction) -> {auto 0 valid : WireResult ins t} ->
-                         decodeInstruction t (instructionOp ins) (instructionArg ins) = Right ins
-instructionRoundtrip (InstConst _)       = Refl
-instructionRoundtrip (InstAlu _)         = Refl
-instructionRoundtrip (InstCast _)        = Refl
-instructionRoundtrip InstWhere           = Refl
-instructionRoundtrip (InstGuard _ _ _)   = Refl
-instructionRoundtrip (InstSwitch _ _)    = Refl
-instructionRoundtrip (InstCon _ _ _)     = Refl
-instructionRoundtrip (InstField _ _ _)   = Refl
-instructionRoundtrip InstTag             = Refl
-instructionRoundtrip (InstLambda _ _)    = Refl
-instructionRoundtrip InstApply           = Refl
-instructionRoundtrip (InstMemoDelay _ _) = Refl
-instructionRoundtrip (InstMemoForce _ _) = Refl
-instructionRoundtrip (InstArrayBuild _ _) = Refl
-instructionRoundtrip InstArrayIndex      = Refl
-instructionRoundtrip (InstArrayView _)   = Refl
-instructionRoundtrip (InstRange _ _)     = Refl
-instructionRoundtrip (InstReduce step _) {valid = Refl} = rewrite stepRoundtrip step in Refl
-instructionRoundtrip (InstBarrier _)     = Refl
-instructionRoundtrip (InstAlloc _)       = Refl
-instructionRoundtrip (InstLoad _)        = Refl
-instructionRoundtrip (InstStore _)       = Refl
-instructionRoundtrip (InstExchange _ _)  = Refl
-instructionRoundtrip (InstArrayUpdate _) = Refl
-instructionRoundtrip (InstShuffle _)     = Refl
-instructionRoundtrip InstDup             = Refl
-instructionRoundtrip (InstDrop _)        = Refl
-instructionRoundtrip InstIsUnique        = Refl
-instructionRoundtrip InstReset           = Refl
-instructionRoundtrip (InstReuse _ _ _)   = Refl
-instructionRoundtrip (InstHole _)        = Refl
-instructionRoundtrip (InstFrameOp _ _)   = Refl
-instructionRoundtrip (InstCall _ _)      = Refl
-instructionRoundtrip (InstTailCall _ _)  = Refl
-instructionRoundtrip (InstExtCall _ _)   = Refl
-instructionRoundtrip InstReturn          = Refl
-instructionRoundtrip (InstJump _)        = Refl
-instructionRoundtrip (InstCrash _ _)     = Refl
-instructionRoundtrip (InstUnreachable _) = Refl
+0 instructionRoundtrip : (laws : WirePrimLaws) -> {t : Ty} -> (ins : Instruction) ->
+                         (rest : List Bits8) -> {auto 0 valid : WireResult ins t} ->
+                         decodeFields t (instructionOp ins) (encodeFields ins ++ rest) = Right (ins, rest)
+instructionRoundtrip _ InstWhere _ = Refl
+instructionRoundtrip _ InstTag _ = Refl
+instructionRoundtrip _ InstApply _ = Refl
+instructionRoundtrip _ InstArrayIndex _ = Refl
+instructionRoundtrip _ InstDup _ = Refl
+instructionRoundtrip _ InstIsUnique _ = Refl
+instructionRoundtrip _ InstReset _ = Refl
+instructionRoundtrip _ InstReturn _ = Refl
+instructionRoundtrip laws (InstConst c) rest = rewrite wireConstRoundtrip laws c rest in Refl
+instructionRoundtrip _ (InstAlu a) rest = rewrite wireAluRoundtrip a rest in Refl
+instructionRoundtrip _ (InstCast c) _ = rewrite wireCastRoundtrip c in Refl
+instructionRoundtrip laws (InstGuard g c l) rest =
+  rewrite wireGuardRoundtrip g in
+  rewrite wireCrashRoundtrip c in
+  rewrite wireLocRoundtrip laws l rest in Refl
+instructionRoundtrip laws (InstCrash c l) rest =
+  rewrite wireCrashRoundtrip c in
+  rewrite wireLocRoundtrip laws l rest in Refl
+instructionRoundtrip _ (InstUnreachable False) _ = Refl
+instructionRoundtrip _ (InstUnreachable True) _ = Refl
+instructionRoundtrip laws (InstCall i nm) rest =
+  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
+  rewrite laws.natLaw i (encodeString nm ++ rest) in
+  rewrite laws.strLaw nm rest in Refl
+instructionRoundtrip laws (InstTailCall i nm) rest =
+  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
+  rewrite laws.natLaw i (encodeString nm ++ rest) in
+  rewrite laws.strLaw nm rest in Refl
+instructionRoundtrip laws (InstExtCall i nm) rest =
+  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
+  rewrite laws.natLaw i (encodeString nm ++ rest) in
+  rewrite laws.strLaw nm rest in Refl
+instructionRoundtrip laws (InstJump r) rest = rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstSwitch arms d) rest =
+  rewrite sym (appendAssociative (encodeNat (length arms) ++ encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d) rest) in
+  rewrite sym (appendAssociative (encodeNat (length arms)) (encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d ++ rest)) in
+  rewrite laws.natLaw (length arms) (encodeListElems (encodePair encodeInteger encodeNat) arms ++ (encodeNat d ++ rest)) in
+  rewrite wireListElemsRoundtrip (encodePair encodeInteger encodeNat) (decodePair decodeInteger decodeNat) (wirePairRoundtrip encodeInteger decodeInteger encodeNat decodeNat laws.intLaw laws.natLaw) arms (encodeNat d ++ rest) in
+  rewrite laws.natLaw d rest in Refl
+instructionRoundtrip laws (InstCon s c m) rest =
+  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeBits64LE m) rest) in
+  rewrite laws.natLaw s ((encodeNat c ++ encodeBits64LE m) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat c) (encodeBits64LE m) rest) in
+  rewrite laws.natLaw c (encodeBits64LE m ++ rest) in
+  rewrite laws.b64Law m rest in Refl
+instructionRoundtrip laws (InstField s c f) rest =
+  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeNat f) rest) in
+  rewrite laws.natLaw s ((encodeNat c ++ encodeNat f) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat c) (encodeNat f) rest) in
+  rewrite laws.natLaw c (encodeNat f ++ rest) in
+  rewrite laws.natLaw f rest in Refl
+instructionRoundtrip laws (InstLambda c r) rest =
+  rewrite sym (appendAssociative (encodeNat c) (encodeNat r) rest) in
+  rewrite laws.natLaw c (encodeNat r ++ rest) in
+  rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstMemoDelay False r) rest = rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstMemoDelay True r) rest = rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstMemoForce m l) rest =
+  rewrite wireMemoRoundtrip m in
+  rewrite wireLocRoundtrip laws l rest in Refl
+instructionRoundtrip laws (InstArrayBuild rk r) rest =
+  rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) rest) in
+  rewrite laws.natLaw rk (encodeNat r ++ rest) in
+  rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstArrayView rk) rest = rewrite laws.natLaw rk rest in Refl
+instructionRoundtrip laws (InstRange ax r) rest =
+  rewrite wireAxisRoundtrip ax in rewrite laws.natLaw r rest in Refl
+instructionRoundtrip laws (InstReduce step r) rest {valid = Refl} =
+  rewrite wireAcOpRoundtrip step.operation in rewrite laws.natLaw r rest in
+  rewrite stepRoundtrip step in Refl
+instructionRoundtrip _ (InstAlloc ak) _ = rewrite wireAllocRoundtrip ak in Refl
+instructionRoundtrip _ (InstLoad lm) _ = rewrite wireLoadRoundtrip lm in Refl
+instructionRoundtrip _ (InstStore sm) _ = rewrite wireStoreRoundtrip sm in Refl
+instructionRoundtrip laws (InstArrayUpdate r) rest = rewrite laws.natLaw r rest in Refl
+instructionRoundtrip _ (InstDrop dk) _ = rewrite wireDropRoundtrip dk in Refl
+instructionRoundtrip laws (InstReuse s c m) rest =
+  rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeBits64LE m) rest) in
+  rewrite laws.natLaw s ((encodeNat c ++ encodeBits64LE m) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat c) (encodeBits64LE m) rest) in
+  rewrite laws.natLaw c (encodeBits64LE m ++ rest) in
+  rewrite laws.b64Law m rest in Refl
+instructionRoundtrip laws (InstHole hk) rest = rewrite wireHoleKindRoundtrip laws hk rest in Refl
+instructionRoundtrip laws (InstFrameOp fk n) rest =
+  rewrite wireFrameRoundtrip fk in rewrite laws.natLaw n rest in Refl
+instructionRoundtrip _ (InstBarrier sc) _ = rewrite wireMemScopeRoundtrip sc in Refl
+instructionRoundtrip _ (InstExchange sc ch) _ =
+  rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
+instructionRoundtrip _ (InstShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
 
 public export
 0 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (0 valid : WireNode nd) -> (rest : List Bits8) ->
                     decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
 wireNodeRoundtrip laws (MkUOpNode nid fl t hm srcs ins) valid rest =
-  rewrite sym (appendAssociative (encodeNat nid) ([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
-  rewrite laws.natLaw nid (([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat nid) ([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite laws.natLaw nid (([opCode (instructionOp ins)] ++ encodeBits16LE fl ++ encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
   rewrite opCodeRoundtrip (instructionOp ins) in
-  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
-  rewrite laws.b16Law fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
-  rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
-  rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) rest) in
-  rewrite laws.natLaw hm ((encodeList encodeNat srcs ++ encodeArg (instructionArg ins)) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat srcs) (encodeArg (instructionArg ins)) rest) in
-  rewrite sym (appendAssociative (encodeNat (length srcs)) (encodeListElems encodeNat srcs) (encodeArg (instructionArg ins) ++ rest)) in
-  rewrite laws.natLaw (length srcs) (encodeListElems encodeNat srcs ++ (encodeArg (instructionArg ins) ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw srcs (encodeArg (instructionArg ins) ++ rest) in
-  rewrite wireArgRoundtrip laws (instructionArg ins) rest in
-  rewrite instructionRoundtrip {t} ins {valid} in Refl
+  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite laws.b16Law fl ((encodeTy t ++ encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
+  rewrite sym (appendAssociative (encodeTy t) (encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite wireTyRoundtrip laws t ((encodeNat hm ++ encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
+  rewrite sym (appendAssociative (encodeNat hm) (encodeList encodeNat srcs ++ encodeFields ins) rest) in
+  rewrite laws.natLaw hm ((encodeList encodeNat srcs ++ encodeFields ins) ++ rest) in
+  rewrite sym (appendAssociative (encodeList encodeNat srcs) (encodeFields ins) rest) in
+  rewrite sym (appendAssociative (encodeNat (length srcs)) (encodeListElems encodeNat srcs) (encodeFields ins ++ rest)) in
+  rewrite laws.natLaw (length srcs) (encodeListElems encodeNat srcs ++ (encodeFields ins ++ rest)) in
+  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw srcs (encodeFields ins ++ rest) in
+  rewrite instructionRoundtrip laws {t} ins rest {valid} in Refl
 
 ||| Taking the result type from the checked step discharges the wire premise.
 public export

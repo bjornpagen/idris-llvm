@@ -90,8 +90,8 @@ specializeST tenv sums w f args = do
   Just slots <- pure (bindFormals f.root (definitionCapacity f) root.args args)
     | Nothing => pure Nothing
   let expand = \u => fromMaybe [u] (lookupAssoc u slots.expanded)
-      change = \n => case n.arg of
-        ArgCall _ name => if name == f.fnName
+      change = \n => case directCallee n of
+        Just name => if name == f.fnName
                             then retargetCall n w.index w.name (concatMap expand n.src)
                             else n
         _ => n

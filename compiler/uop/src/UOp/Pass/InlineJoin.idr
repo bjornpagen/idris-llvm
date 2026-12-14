@@ -239,8 +239,8 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                       case mOwn of
                                         Nothing => writeSTRef fOkRef False
                                         Just jm =>
-                                          case (nd.op, nd.arg, nd.src) of
-                                            (OpField, ArgField asid acid afi, [_]) =>
+                                          case (nd.instr, nd.src) of
+                                            (InstField asid acid afi, [_]) =>
                                               ifST (asid == jm.sid && acid == jm.cid)
                                                 (case nthList afi jm.flds of
                                                    Just rep => do
@@ -332,8 +332,8 @@ simplifyJoinsST fg0 =
                   forEachST rn.stmts (\u => insertST anchors u r)
                   mt <- lookupST nm rn.term
                   whenJustST mt (\tn =>
-                    case (tn.op, tn.arg) of
-                      (OpJump, ArgJump j) => modifyST jMap j (\cur => Just (r :: fromMaybe [] cur))
+                    case tn.instr of
+                      InstJump j => modifyST jMap j (\cur => Just (r :: fromMaybe [] cur))
                       _ => pure ())))
               stepRef <- newSTRef Searching
               used <- newSTBitSet rCap

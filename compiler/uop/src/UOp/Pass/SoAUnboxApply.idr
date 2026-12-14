@@ -86,12 +86,12 @@ mutual
         mnd <- lookupNatMap nodeMap u
         case mnd of
           Nothing => pure u
-          Just nd => ifST (nd.home /= oldR) (pure u) (case (nd.op, nd.arg, nd.src) of
-            (OpField, ArgField sid 0 fidx, [baseId]) => do
+          Just nd => ifST (nd.home /= oldR) (pure u) (case (nd.instr, nd.src) of
+            (InstField sid 0 fidx, [baseId]) => do
               mbnd <- lookupNatMap nodeMap baseId
               case mbnd of
-                Just bnd => case (bnd.op, bnd.arg) of
-                  (OpCon, ArgCon sid' 0 0) =>
+                Just bnd => case bnd.instr of
+                  InstCon sid' 0 0 =>
                     ifST (sid == sid')
                       (case listNth fidx bnd.src of
                         Just fArg => do res <- cloneBodyDepST nodeMap oldR newR fuel fArg cmap rw; insertNatMap cmap u res; pure res
@@ -99,11 +99,11 @@ mutual
                       (cloneNormalST nodeMap oldR newR fuel nd cmap rw)
                   _ => cloneNormalST nodeMap oldR newR fuel nd cmap rw
                 Nothing => cloneNormalST nodeMap oldR newR fuel nd cmap rw
-            (OpTag, ArgNone, [baseId]) => do
+            (InstTag, [baseId]) => do
               mbnd <- lookupNatMap nodeMap baseId
               case mbnd of
-                Just bnd => case (bnd.op, bnd.arg) of
-                  (OpCon, ArgCon _ cid 0) => do
+                Just bnd => case bnd.instr of
+                  InstCon _ cid 0 => do
                     cId <- allocRwPureST rw 0 (TInt W32 Unsigned) newR [] (InstConst (CBits W32 Unsigned (cast cid)))
                     insertNatMap cmap u cId; pure cId
                   _ => cloneNormalST nodeMap oldR newR fuel nd cmap rw
@@ -147,15 +147,15 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
   mnd <- lookupNatMap nodeMap curId
   case mnd of
     Nothing => fallback curId
-    Just nd => case (nd.op, nd.arg, nd.src) of
-      (OpCon, ArgCon sid 0 0, args) => case curTree of
+    Just nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => resolveLeafInBodyST nodeMap oldR newR fuel childId rest subT cmap extraFields rw
             _ => fallback curId)
           (fallback curId)
         _ => fallback curId
-      (OpWhere, ArgNone, [condId, tId, eId]) =>
+      (InstWhere, [condId, tId, eId]) =>
         ifST (nd.home == oldR)
           (do c' <- cloneBodyDepST nodeMap oldR newR (S fuel) condId cmap rw
               t' <- resolveLeafInBodyST nodeMap oldR newR fuel tId path curTree cmap extraFields rw
@@ -163,11 +163,11 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
               let leafTy = case projectFieldPath 0 path curTree of Just (ProjLeaf _ sTy _) => sTy; _ => nd.ty
               allocRwPureST rw nd.flags leafTy newR [c', t', e'] InstWhere)
           (fallback curId)
-      (OpField, ArgField sid 0 f0, [baseId]) => do
+      (InstField sid 0 f0, [baseId]) => do
         mbnd <- lookupNatMap nodeMap baseId
         case mbnd of
-          Just bnd => case (bnd.op, bnd.arg) of
-            (OpCon, ArgCon sid' 0 0) =>
+          Just bnd => case bnd.instr of
+            InstCon sid' 0 0 =>
               ifST (sid == sid')
                 (maybe (fallback curId) (\fArg => resolveLeafInBodyST nodeMap oldR newR fuel fArg path curTree cmap extraFields rw) (listNth f0 bnd.src))
                 (fallback curId)
@@ -271,8 +271,8 @@ resolveLeafInStoreST nodeMap home (S fuel) curId path@(f :: rest) curTree rw = d
   mnd <- lookupNatMap nodeMap curId
   case mnd of
     Nothing => emitFieldChainST home curId path curTree rw
-    Just nd => case (nd.op, nd.arg, nd.src) of
-      (OpCon, ArgCon sid 0 0, args) => case curTree of
+    Just nd => case (nd.instr, nd.src) of
+      (InstCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => do _ <- pushSTVec rw.peeledCons curId; resolveLeafInStoreST nodeMap home fuel childId rest subT rw
