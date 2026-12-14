@@ -6,8 +6,10 @@
 module UOp.Pass.Loan
 
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import UOp.Arena
+import UOp.Switch
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
@@ -32,19 +34,20 @@ seed m source result f = do
   let [root] = f.regions | _ => Nothing
   let [_, x] = root.params | _ => Nothing
   let [xs] = root.stmts | _ => Nothing
-  _ <- guard (s == source && length f.nodes == 5)
+  _ <- guard (s == source && null root.decls && all (\a => a.argFlags == 0) root.args)
   Just [_] <- pure (lookup s m.sums) | _ => Nothing
   Just [fields@(_ :: _)] <- pure (lookup result m.sums) | _ => Nothing
   _ <- guard (all (== TBig) fields)
   MkUOpNode _ 0 (TSum seq) _ [arg] (InstField _ 0 _) <- at xs | _ => Nothing
   Just [[], [_, TSum next]] <- pure (lookup seq m.sums) | _ => Nothing
-  MkUOpNode _ fl _ _ args (InstTailCall i name) <- at root.term | _ => Nothing
+  MkUOpNode _ fl _ _ args (InstTailCall _ name) <- at root.term | _ => Nothing
   let z :: _ = args | _ => Nothing
   _ <- guard (fl == nfMustTail && arg == x && seq == next &&
               args == map (const z) fields ++ [xs])
   MkUOpNode _ 0 _ _ [] (InstConst (CBig 0)) <- at z | _ => Nothing
-  let g :: _ = drop i m.fns | _ => Nothing
-  _ <- guard (g.fnName == name && g.retTy == TSum result &&
+  _ <- guard (all (\n => elem n.nodeId [xs,z,root.term]) f.nodes)
+  g <- find (\g => g.fnName == name) m.fns
+  _ <- guard (g.retTy == TSum result &&
               g.params == map (\ty => (ty,Owned)) fields ++ [(TSum seq,Borrow)])
   pure (Seeded seq g)
   where
@@ -71,8 +74,8 @@ guarded m v here arg s k = case lookup s m.sums of
     parent <- denseLookup p v.regions
     MkUOpNode _ _ _ _ [tag] (InstSwitch arms def) <- node v parent.term | _ => Nothing
     MkUOpNode _ _ _ _ [x] InstTag <- node v tag | _ => Nothing
-    pure (x == arg && def /= here &&
-          filter (\(_,dest) => dest == here) arms == [(cast k,here)])
+    SoleKey ctor <- lookup here (switchEntries arms def) | _ => Nothing
+    pure (x == arg && ctor == cast k)
 
 record Cursor where
   constructor Descend
@@ -85,11 +88,12 @@ record Cursor where
 enter : Seed -> View -> Nat -> Maybe Cursor
 enter start v result = do
   root <- denseLookup start.body.root v.regions
-  let [op] = root.stmts | _ => Nothing
-  MkUOpNode _ fl _ _ args (InstLoop l) <- node v op | _ => Nothing
+  let [(0,l)] = root.decls | _ => Nothing
+  let [] = root.stmts | _ => Nothing
   MkUOpNode _ 0 _ _ init (InstJump target) <- node v root.term | _ => Nothing
-  _ <- guard (fl == nfTrmcLoop && target == l && args == root.params && init == args)
+  _ <- guard (target == l && init == root.params)
   body <- denseLookup l v.regions
+  Just EnterLoop <- pure (transferClass root.rgnId [] body) | _ => Nothing
   let [test] = body.stmts | _ => Nothing
   MkUOpNode _ 0 _ _ [x] InstTag <- node v test | _ => Nothing
   MkUOpNode _ 0 _ _ [tag] (InstSwitch [(1,cons)] nil) <- node v body.term | _ => Nothing
@@ -105,44 +109,108 @@ enter start v result = do
   _ <- guard (elem t.nodeId cell.stmts)
   pure (Descend l nil fields t.nodeId)
 
--- A step either retains all counters or replaces exactly one of them.
--- The old private counter is released after add, before jumping. In
--- particular a permission to release a counter never authorizes a
--- release or an increment of any reference read through the loan.
-step : View -> Cursor -> RegionNode -> Bool
-step v c r = fromMaybe False $ do
-  term <- node v r.term
-  case term.instr of
-    InstSwitch _ _ => pure (all projection r.stmts)
-    InstJump target => pure (target == c.loop &&
-      ((term.src == c.counters ++ [c.rest] && all projection r.stmts) ||
-       increment term.src))
-    _ => Nothing
-  where
-    projection : Nat -> Bool
-    projection u = case node v u of
-      Just n => n.op == OpField || n.op == OpTag
-      _ => False
+-- A missed optimization needs no refutation. A successful check returns
+-- the facts for every member. Only the decision survives erasure.
+public export
+data Admission : (0 p : Type) -> Type where
+  Admit : (0 evidence : p) -> Admission p
+  Decline : Admission p
 
-    increment : List Nat -> Bool
-    increment args = fromMaybe False $ do
-      let [add,d] = r.stmts | _ => Nothing
-      MkUOpNode _ _ _ _ [a,b] (InstExtCall sid name) <- node v add | _ => Nothing
-      MkUOpNode _ _ _ _ [] (InstConst (CBig 1)) <- node v b | _ => Nothing
-      MkUOpNode _ _ _ _ [x] (InstDrop DropFull) <- node v d | _ => Nothing
-      let next = map (\u => if u == x then add else u) c.counters
-      pure (resolveBuiltinSym sid name == Just SymBigAdd && a == x &&
-            elem x c.counters && args == next ++ [c.rest])
+export
+each : {0 p : a -> Type} -> ((x : a) -> Admission (p x)) ->
+       (xs : List a) -> Admission (All p xs)
+each {p} check xs = go xs (\proofs => proofs)
+  where
+    go : (ys : List a) -> (0 done : All p ys -> All p xs) -> Admission (All p xs)
+    go [] done = Admit (done [])
+    go (x :: ys) done = case check x of
+      Decline => Decline
+      Admit yes => go ys (\rest => done (yes :: rest))
+
+-- The IDs are machine integers in generated code. Their magnitudes do
+-- not determine the amount of work spent comparing operand vectors.
+0 exactIds : (xs, ys : List Nat) -> (xs == ys) = True -> xs = ys
+exactIds [] [] _ = Refl
+exactIds [] (_ :: _) eq = absurd eq
+exactIds (_ :: _) [] eq = absurd eq
+exactIds (x :: xs) (y :: ys) eq with (x == y) proof same
+  _ | False = absurd eq
+  _ | True = cong2 (::) (equalNatSound x y same) (exactIds xs ys eq)
+
+export
+sameSlots : (xs, ys : List Nat) -> Admission (xs = ys)
+sameSlots xs ys with (xs == ys) proof eq
+  _ | True = Admit (exactIds xs ys eq)
+  _ | False = Decline
+
+-- Entry, the unique header and the nil return are fixed by enter.
+-- Linked switch edges enter strict children. Every other edge must
+-- consume a cons and transfer the actual tail, even after an increment.
+data Move : (0 c : Cursor) -> List UOpId -> Instruction -> Type where
+  Child : Move c us (InstSwitch arms d)
+  Shorter : (0 newer : List UOpId) -> (0 transfer : l :: us = c.loop :: (newer ++ [c.rest])) ->
+            Move c us (InstJump l)
+
+data Progress : Seed -> View -> Cursor -> RegionNode -> Type where
+  Fixed : (0 at : elem r.rgnId [s.body.root,c.loop,c.empty] = True) -> Progress s v c r
+  Branch : (0 n : UOpNode) -> (0 seen : node v r.term = Just n) ->
+           (0 next : Move c n.src n.instr) -> Progress s v c r
+
+projection : View -> Nat -> Bool
+projection v u = case node v u of
+  Just n => n.op == OpField || n.op == OpTag
+  _ => False
+
+-- An increment releases exactly one old private counter. Every other
+-- arm only reads projections and transports the original counters.
+advance : View -> Cursor -> RegionNode -> Maybe (List UOpId)
+advance v c r =
+  if all (projection v) r.stmts then Just c.counters else do
+    let [add,d] = r.stmts | _ => Nothing
+    MkUOpNode _ _ _ _ [a,b] (InstExtCall sid name) <- node v add | _ => Nothing
+    MkUOpNode _ _ _ _ [] (InstConst (CBig 1)) <- node v b | _ => Nothing
+    MkUOpNode _ _ _ _ [x] (InstDrop DropFull) <- node v d | _ => Nothing
+    _ <- guard (resolveBuiltinSym sid name == Just SymBigAdd && a == x && elem x c.counters)
+    pure (map (\u => if u == x then add else u) c.counters)
+
+step : View -> (c : Cursor) -> RegionNode -> (n : UOpNode) -> Admission (Move c n.src n.instr)
+step v c r (MkUOpNode _ _ _ _ _ (InstSwitch _ _)) =
+  if all (projection v) r.stmts then Admit Child else Decline
+step v c r (MkUOpNode _ _ _ _ us (InstJump l)) =
+  case advance v c r of
+    Nothing => Decline
+    Just next => case sameSlots (l :: us) (c.loop :: next ++ [c.rest]) of
+      Admit exact => Admit (Shorter next exact)
+      Decline => Decline
+step _ _ _ _ = Decline
+
+ordered : (s : Seed) -> (v : View) -> (c : Cursor) -> (r : RegionNode) ->
+          Admission (Progress s v c r)
+ordered s v c r =
+  if valid s.body.root c.loop r then inspect s v c r else Decline
+  where
+    valid : RegionId -> RegionId -> RegionNode -> Bool
+    valid entry head r =
+      (r.rgnId == entry || null r.decls) &&
+      (if r.rgnId == entry || r.rgnId == head then all (\a => a.argFlags == 0) r.args
+       else r.kind == RgnSwitchArm && null r.args)
+
+    inspect : (s : Seed) -> (v : View) -> (c : Cursor) -> (r : RegionNode) ->
+              Admission (Progress s v c r)
+    inspect s v c r with (elem r.rgnId [s.body.root,c.loop,c.empty]) proof fixed
+      _ | True = Admit (Fixed fixed)
+      _ | False with (node v r.term) proof seen
+        _ | Nothing = Decline
+        _ | Just n = case step v c r n of
+          Decline => Decline
+          Admit move => Admit (Branch n seen move)
 
 -- Every statement is scheduled exactly once by the linked verifier.
 -- The region grammar fixes their order; the positive instruction set
 -- rules out latent effects, opaque calls and aliases in pure operands.
-closed : UIRModule -> Seed -> View -> Cursor -> Nat -> UOpNode -> Bool
-closed m start v c result n =
-  case n.instr of
-    InstLoop l => n.home == start.body.root && l == c.loop && n.flags == nfTrmcLoop
-    _ => n.flags == 0 && case n.instr of
-      InstParam _ _ => n.home == c.loop || n.home == start.body.root
+closed : UIRModule -> View -> Cursor -> Nat -> UOpNode -> Bool
+closed m v c result n =
+  n.flags == 0 && case n.instr of
       InstConst (CBig 1) => True
       InstConst _ => case n.ty of TInt _ _ => True; _ => False
       InstAlu op => elem op [AluAnd,AluEq,AluNe]
@@ -163,11 +231,6 @@ closed m start v c result n =
         _ => False
       _ => False
 
-ordered : Seed -> View -> Cursor -> RegionNode -> Bool
-ordered start v c r =
-  r.rgnId == start.body.root || r.rgnId == c.loop || r.rgnId == c.empty ||
-  (r.kind == RgnSwitchArm && null r.params && step v c r)
-
 index : Seed -> View
 index start = Indexed (denseFromKeyed (.nodeId) start.body.nodes)
                       (denseFromKeyed (.rgnId) start.body.regions)
@@ -178,8 +241,8 @@ data Scan : (0 m : UIRModule) -> (0 source, result : Nat) -> (0 f : FnGraph) -> 
               (0 initial : seed m source result f = Just start) ->
               (0 indexed : index start = v) ->
               (0 descending : enter start v result = Just pos) ->
-              (0 linear : all (ordered start v pos) start.body.regions = True) ->
-              (0 pureOps : all (closed m start v pos result) start.body.nodes = True) ->
+              (0 linear : All (Progress start v pos) start.body.regions) ->
+              (0 pureOps : all (closed m v pos result) start.body.nodes = True) ->
               Scan m source result f
 
 certify : (m : UIRModule) -> (0 source : Nat) -> (result : Nat) -> (0 f : FnGraph) ->
@@ -187,11 +250,11 @@ certify : (m : UIRModule) -> (0 source : Nat) -> (result : Nat) -> (0 f : FnGrap
           (v : View) -> (0 exact : index s = v) -> Maybe (Scan m source result f)
 certify m source result f s start v exact with (enter s v result) proof down
   _ | Nothing = Nothing
-  _ | Just pos with (all (ordered s v pos) s.body.regions) proof each
-    _ | False = Nothing
-    _ | True with (all (closed m s v pos result) s.body.nodes) proof pureOps
+  _ | Just pos with (each (ordered s v pos) s.body.regions)
+    _ | Decline = Nothing
+    _ | Admit progress with (all (closed m v pos result) s.body.nodes) proof pureOps
       _ | False = Nothing
-      _ | True = Just (Certified s v pos start exact down each pureOps)
+      _ | True = Just (Certified s v pos start exact down progress pureOps)
 
 export
 scan : (m : UIRModule) -> (source, result : Nat) -> (f : FnGraph) -> Maybe (Scan m source result f)
