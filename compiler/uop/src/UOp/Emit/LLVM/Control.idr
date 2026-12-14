@@ -161,9 +161,26 @@ materializeVal fc uid = materializeGo fc.fg.nodes fc uid
 
 public export
 materializeSrcs : FnCtx s -> UOpNode -> ST s (List LlvmVal)
-materializeSrcs fc nd = materializeListGo fc.fg.nodes fc nd.src
+materializeSrcs fc nd = case nd.instr of
+  InstArrayView _ => pure []
+  InstArrayIndex => pure []
+  _ => materializeListGo fc.fg.nodes fc nd.src
 
 -- 3. OpGuard Emission (all 8 GuardKinds returning witnessed srcs[0])
+
+requireCondition : FnCtx s -> CrashCause -> Loc -> List LlvmVal -> LlvmVal -> ST s ()
+requireCondition fc cc loc srcs cond = do
+  let ctx = fc.emit
+  failBB <- mkBB ctx "guard.fail"
+  okBB <- mkBB ctx "guard.ok"
+  emitCondBr ctx cond okBB failBB
+  setInsertPoint ctx failBB
+  emitCrashCall fc cc loc srcs
+  emitUnreachable ctx
+  setInsertPoint ctx okBB
+
+checkArray : FnCtx s -> LlvmVal -> ST s ()
+checkArray fc = requireCondition fc CrashIndexOutOfBounds (MkLoc fc.fg.fnName 0 0) []
 
 emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitGuard fc nd srcs = do
@@ -172,13 +189,7 @@ emitGuard fc nd srcs = do
   Just (value, check) <- pure (guardCondition kind srcs)
     | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
   cond <- buildGuardCond ctx value check
-  failBB <- mkBB ctx "guard.fail"
-  okBB <- mkBB ctx "guard.ok"
-  emitCondBr ctx cond okBB failBB
-  setInsertPoint ctx failBB
-  emitCrashCall fc cc loc srcs
-  emitUnreachable ctx
-  setInsertPoint ctx okBB
+  requireCondition fc cc loc srcs cond
   pure value
   where
     buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
@@ -438,8 +449,8 @@ mutual
       InstTag => case srcs of
         [cell] => emitTag fc nd cell >>= save
         _ => recordError ctx.mod "invalid tag projection"
-      InstArrayIndex => emitArrayIndex fc nd srcs >>= save
-      InstArrayView _ => emitArrayView ctx nd srcs >>= save
+      InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= save
+      InstArrayView rank => emitArrayView fc rank nd
       InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= save
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"
@@ -447,10 +458,7 @@ mutual
       InstMemoForce mode loc => case srcs of
         [v] => emitMemoForce emitCrashCall fc nd mode loc v >>= save
         _ => recordError ctx.mod "invalid memo operand"
-      InstArrayBuild rank body => case (rank, nd.ty, srcs) of
-        (0, TArray 0 _, []) => emitArrayBuild lowerSub fc nd.ty body (ci64 1) >>= save
-        (1, TArray 1 _, [extent]) => emitArrayBuild lowerSub fc nd.ty body extent >>= save
-        _ => recordError ctx.mod "OpArrayBuild requires matching scalar or vector extents after Rangeify"
+      InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= save
       InstRange axis body => case srcs of
         [ext] => emitRange lowerSub fc axis body ext >> save unitVal
         _ => recordError ctx.mod "range requires one extent"
@@ -463,7 +471,7 @@ mutual
           _ => emitLine ctx "fence seq_cst"
         save unitVal
       InstAlloc kind => case srcs of
-        [n] => emitAlloc ctx nd kind n >>= save
+        [n] => emitAlloc ctx nd kind n (checkArray fc) >>= save
         _ => recordError ctx.mod "invalid allocation count"
       InstLoad _ => emitBufferAccess fc nd srcs >>= save
       InstStore _ => emitBufferAccess fc nd srcs >>= save
@@ -658,6 +666,7 @@ emitFunctionBody ctx fg fnCC retLlvmTy cells = do
   clearNatMap sc.argMap
   clearNatMap sc.rgnMap
   clearNatMap sc.bfsChildMap
+  clearNatMap sc.views
   forEachST fg.regions (\r => do
     insertNatMap sc.rgnMap r.rgnId r
     forEachST r.args (\a => insertNatMap sc.argMap a.argId a)

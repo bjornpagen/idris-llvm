@@ -9,6 +9,7 @@ import Linear.ST
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Emit.LLVM.Types
+import public UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Constants
 
 %hide Prelude.(>>)
@@ -18,17 +19,6 @@ import UOp.Emit.LLVM.Constants
 
 public export memoPayloadOffset : LlvmEmitOptions -> Nat
 memoPayloadOffset opts = if opts.checkedRuntime then 40 else 24
-
--- Unboxed sums own no heap cell. A zero-width slot can sit at the end
--- of the allocation and has no byte to load.
-public export
-managedSlot : FieldSlot -> Bool
-managedSlot slot = slot.byteSize /= 0 && case slot.ty of
-  TSum _ => slot.isDmpPtr
-  _ => isManagedTy slot.ty
-
-public export sumNeedsReleaseHelper : SumLayoutInfo -> Bool
-sumNeedsReleaseHelper si = any (any managedSlot . ctorFields) si.ctors
 
 public export emitIsHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsHeapCell ctx cell si = case si.repr of

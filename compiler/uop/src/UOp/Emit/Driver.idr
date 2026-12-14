@@ -18,6 +18,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.PieceLayout
+import UOp.Emit.LLVM.Release
 import UOp.Pass.Ordered
 import UOp.Pass.InlineGraph
 import UOp.Pass.Pipeline
@@ -834,7 +835,7 @@ public export
 Show StackReport where
   show r = "maxFrame=" ++ show r.maxFrameBytes ++ "B maxStack=" ++ show r.maxStackBytes ++ "B"
 
-record Activation where
+record StackActivation where
   constructor Calls
   symbol : String
   edges : List (Nat, Transfer)
@@ -842,10 +843,13 @@ record Activation where
 -- A component contains only frame replacements. Its successors precede
 -- it in Tarjan order, so the summary needs one visit per edge.
 export
-data StackPlan = Components TargetProfile Nat (List (List (Nat, Activation)))
+data StackPlan = Components TargetProfile Nat (List (List (Nat, StackActivation)))
 
-sealStackST : TargetProfile -> STVec s Activation -> ST s (Either String StackPlan)
-sealStackST tp rows = do
+-- Application entries and explicit thread entries precede private
+-- callbacks. Propagate reachability from them, then fold in reverse.
+-- An unforced and already discarded thunk cannot spend an eval frame.
+sealStackST : TargetProfile -> Nat -> STVec s StackActivation -> ST s (Either String StackPlan)
+sealStackST tp roots rows = do
   n <- lenSTVec rows
   adj <- newSTIdTable n (the (List Nat) [])
   forRangeST 0 n (\i => do
@@ -853,30 +857,52 @@ sealStackST tp rows = do
     writeIdTable adj i (map fst row.edges))
   parts <- strongComponentsST adj
   inside <- newSTBitSet n
+  reached <- newSTBitSet n
   err <- newSTRef (the (Maybe String) Nothing)
-  groups <- mapListST (\part => do
-    forEachST part (setBitST inside)
-    members <- mapListST (\i => do
-      Just row <- readSTVec rows i
-        | Nothing => do writeSTRef err (Just "missing stack vertex")
-                        pure (i, Calls "" [])
-      forEachST row.edges (\(v,t) => case t of
-        ReplaceFrame => pure ()
-        RetainFrame => do
-          cyclic <- testBitST inside v
-          whenST cyclic (writeSTRef err (Just ("unbounded native stack cycle through " ++ row.symbol))))
-      pure (i, row)) part
-    forEachST part (clearBitST inside)
-    pure members) parts
+  groups <- newSTRef (the (List (List (Nat, StackActivation))) [])
+  forEachST (reverse parts) (\part => do
+    active <- anyListST (\i => if i < roots then pure True else testBitST reached i) part
+    whenST active $ do
+      forEachST part (setBitST inside)
+      members <- mapListST (\i => do
+        Just row <- readSTVec rows i
+          | Nothing => do writeSTRef err (Just "missing stack vertex")
+                          pure (i, Calls "" [])
+        forEachST row.edges (\(v,t) => do
+          whenST (v >= roots) (setBitST reached v)
+          case t of
+            ReplaceFrame => pure ()
+            RetainFrame => do
+              cyclic <- testBitST inside v
+              whenST cyclic (writeSTRef err (Just ("unbounded native stack cycle through " ++ row.symbol))))
+        pure (i, row)) part
+      forEachST part (clearBitST inside)
+      modifySTRef groups (members ::))
   Nothing <- readSTRef err | Just msg => pure (Left msg)
-  pure (Right (Components tp n groups))
+  Right . Components tp n <$> readSTRef groups
 
--- A memo's body starts only at a force. The allocation of the thunk
--- neither calls nor shares an activation with its evaluator.
+-- The same memo drop callback has mutually exclusive states. A pending
+-- thunk owns its captures, a cached thunk owns the result. Within a sum
+-- component, cached recursive children bypass this callback altogether.
+record Callbacks where
+  constructor Thunk
+  evaluate, pending, cached : Nat
+
+record Disposal where
+  constructor Release
+  full, children : Nat
+  step : Maybe (Nat, Nat)
+
+record MemoTrace where
+  constructor Tracing
+  finalizer, track, untrack : Nat
+
 record StackGraph (0 s : Type) where
   constructor Graph
-  rows : STVec s Activation
-  indirect : STRef s (StrMap Nat)
+  rows : STVec s StackActivation
+  trace : Maybe MemoTrace
+  indirect : STRef s (StrMap Callbacks)
+  sums : STNatMap s Disposal
   failed : STRef s (Maybe String)
 
 connect : StackGraph s -> Nat -> Nat -> Transfer -> ST s ()
@@ -886,26 +912,92 @@ connect g i j how = do
   _ <- replaceSTVec g.rows i (Calls caller.symbol ((j,how) :: caller.edges))
   pure ()
 
--- All indirect forces of a given type use one zero-cost dispatch node.
--- Only escaping allocations can reach it. A direct force uses its own
--- allocation's evaluator even if another delay has the same result type.
-memoHub : StackGraph s -> Ty -> ST s Nat
+vertex : StackGraph s -> String -> ST s Nat
+vertex g sym = pushSTVec g.rows (Calls sym [])
+
+-- Only escaping thunks participate in indirect calls, grouped by their
+-- result type. A direct force or drop knows the exact allocation site.
+memoHub : StackGraph s -> Ty -> ST s Callbacks
 memoHub g ty = do
   table <- readSTRef g.indirect
   let key = show ty
   Nothing <- pure (smLookup key table) | Just i => pure i
-  i <- pushSTVec g.rows (Calls "" [])
+  i <- Thunk <$> vertex g "" <*> vertex g "" <*> vertex g ""
   writeSTRef g.indirect (smInsert key i table)
   pure i
 
+dropThunk : StackGraph s -> Nat -> Callbacks -> ST s ()
+dropThunk g i cb = do
+  connect g i cb.pending RetainFrame
+  connect g i cb.cached RetainFrame
+
+mutual
+  dropValue : StackGraph s -> Nat -> Ty -> ST s ()
+  dropValue g i (TSum sid) = do
+    Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+    connect g i dest.full RetainFrame
+  dropValue g i (TMemo t) = memoHub g t >>= dropThunk g i
+  dropValue g i (TProd ts) = dropFields g i ts
+  dropValue g i (TIORef t) = dropValue g i t
+  dropValue g i (TIOArray t) = dropValue g i t
+  dropValue g i (TArray _ t) = dropValue g i t
+  dropValue g i (TLArray _ t) = dropValue g i t
+  dropValue _ _ _ = pure ()
+
+  dropFields : StackGraph s -> Nat -> List Ty -> ST s ()
+  dropFields _ _ [] = pure ()
+  dropFields g i (t :: rest) = do
+    dropValue g i t
+    dropFields g i rest
+
+-- Pop is shared by mutual components, but a stored continuation always
+-- returns to its own component. Joining every pop would invent cycles.
+releaseGraph : StackGraph s -> List ReleaseGroup -> ST s ()
+releaseGraph g groups = do
+  forEachST groups (\group => do
+    pop <- case (group.stepGroup, group.members) of
+      (Just _, _ :: _ :: _) => Just <$> vertex g sccPopName
+      _ => pure Nothing
+    forEachST group.members (\si => do
+      full <- vertex g (sumReleaseName si.sumId)
+      children <- vertex g (sumReleaseChildName si.sumId)
+      step <- case group.stepGroup of
+        Nothing => pure Nothing
+        Just c => do
+          body <- vertex g (sumSccStepName si.sumId)
+          connect g full body RetainFrame
+          whenJustST pop (\p => do connect g body p ReplaceFrame; connect g p body ReplaceFrame)
+          pure (Just (c,body))
+      insertNatMap g.sums si.sumId (Release full children step)))
+  forEachST groups (\group => forEachST group.members (\si => do
+    Just node <- lookupNatMap g.sums si.sumId | Nothing => pure ()
+    forEachST si.ctors (\ctor => forEachST (ctorFields ctor) (\slot =>
+      whenST (managedSlot slot) $ do
+        dropValue g node.children slot.ty
+        case node.step of
+          Nothing => dropValue g node.full slot.ty
+          Just (owner, body) => do
+            Just edge <- pure (releaseEdge slot.ty) | Nothing => dropValue g body slot.ty
+            Just (Release _ _ (Just (other, next))) <- lookupNatMap g.sums (targetSum edge)
+              | _ => dropValue g body slot.ty
+            True <- pure (owner == other) | False => dropValue g body slot.ty
+            connect g body next ReplaceFrame
+            case edge of
+              DirectChild _ => pure ()
+              MemoChild sid => do
+                cb <- memoHub g (TSum sid)
+                whenJustST g.trace (\c => connect g body c.untrack RetainFrame)
+                connect g body cb.pending RetainFrame))))
+
 record Scopes (0 s : Type) where
   constructor Owners
-  origin : STNatMap s Nat
+  origin : STNatMap s Callbacks
   home : STNatMap s (Nat, ReturnMode)
 
 scopesST : StackGraph s -> Nat -> FnGraph -> ST s (Maybe (Scopes s))
 scopesST g fn f =
   if not (any (isValueSubRgnKind . (.kind)) f.regions) then pure Nothing else do
+    regions <- loadRgnTblST f.regions
     origin <- newSTNatMap (definitionCapacity f)
     home <- newSTNatMap (regionCapacity f)
     escapes <- newSTBitSet (definitionCapacity f)
@@ -916,18 +1008,27 @@ scopesST g fn f =
       _ => forEachST nd.src (setBitST escapes))
     forEachST f.nodes (\nd => case (nd.instr, nd.ty) of
       (InstMemoDelay _ r, TMemo t) => do
-        i <- pushSTVec g.rows (Calls (memoEvalName f.fnName nd.nodeId) [])
-        insertNatMap origin nd.nodeId i
-        insertNatMap home r (i, RMInlineExit)
+        Just root <- lookupNatMap regions r | Nothing => writeSTRef g.failed (Just "missing memo body")
+        let drop = memoDropName f.fnName nd.nodeId
+        cb <- Thunk <$> vertex g (memoEvalName f.fnName nd.nodeId) <*> vertex g drop <*> vertex g drop
+        whenJustST g.trace (\c => do
+          connect g c.finalizer cb.cached RetainFrame
+          connect g cb.pending c.untrack RetainFrame
+          connect g cb.cached c.untrack RetainFrame)
+        insertNatMap origin nd.nodeId cb
+        insertNatMap home r (cb.evaluate, RMInlineExit)
+        forEachST root.args (\a => dropValue g cb.pending a.argTy)
+        dropValue g cb.cached t
         leaves <- testBitST escapes nd.nodeId
         whenST leaves $ do
           hub <- memoHub g t
-          connect g hub i ReplaceFrame
+          connect g hub.evaluate cb.evaluate ReplaceFrame
+          connect g hub.pending cb.pending ReplaceFrame
+          connect g hub.cached cb.cached ReplaceFrame
       _ => pure ())
     -- Visit the linked region tree once. Only a memo creates a new LLVM
     -- function. Other value bodies just change their return continuation.
     children <- buildChildRgnTblST False f.regions
-    regions <- loadRgnTblST f.regions
     todo <- newSTVec 8
     insertNatMap home f.root (fn, RMFnReturn)
     _ <- pushSTVec todo f.root
@@ -949,6 +1050,7 @@ callsST : StackGraph s -> StrMap (Nat, Ty) -> STBitSet s -> (Ty -> Ty -> Bool) -
 callsST g slots tailCC sameResult i f = do
   scopes <- scopesST g i f
   caller <- testBitST tailCC i
+  defs <- newSTRef (the (Maybe (STNatMap s Definition)) Nothing)
   forEachST f.nodes (\nd => do
     let atSite : ST s (Nat, ReturnMode)
         atSite = case scopes of
@@ -967,21 +1069,49 @@ callsST g slots tailCC sameResult i f = do
               pure (tailTransfer nd.flags mode (if caller then CCTail else CCC)
                      (if callee then CCTail else CCC) (sameResult f.retTy ty))) (pure RetainFrame)
             connect g u j transfer
+    let origin = \x => case scopes of
+          Just sc => lookupNatMap sc.origin x
+          Nothing => pure Nothing
+    let release = \x => do
+          (u, _) <- atSite
+          Nothing <- origin x | Just cb => dropThunk g u cb
+          seen <- readSTRef defs
+          table <- case seen of
+            Just d => pure d
+            Nothing => do
+              d <- definitionTableST f
+              writeSTRef defs (Just d)
+              pure d
+          Just arg <- lookupNatMap table x | Nothing => writeSTRef g.failed (Just "missing drop source")
+          case (nd.instr, defTy arg) of
+            (op, TSum id) => do
+              Just route <- lookupNatMap g.sums id | Nothing => pure ()
+              -- An unpack can release fields inline instead of going
+              -- through the parent's stepped release.
+              connect g u route.children RetainFrame
+              unlessST (op == InstReset) (connect g u route.full RetainFrame)
+            (_, ty) => dropValue g u ty
     case nd.instr of
       InstCall _ name => call name False
       InstTailCall _ name => call name True
+      InstMemoDelay _ _ => whenJustST g.trace (\c => do
+        (u, _) <- atSite
+        connect g u c.track RetainFrame)
       InstMemoForce _ _ => do
         (u, _) <- atSite
-        exact <- case (scopes,nd.src) of
-          (Just sc,[x]) => lookupNatMap sc.origin x
-          _ => pure Nothing
-        v <- maybe (memoHub g nd.ty) pure exact
-        connect g u v RetainFrame
+        [x] <- pure nd.src | _ => writeSTRef g.failed (Just "invalid force")
+        exact <- origin x
+        cb <- maybe (memoHub g nd.ty) pure exact
+        connect g u cb.evaluate RetainFrame
+      InstDrop DropFull => forEachST nd.src release
+      InstDrop DropUniqueDeep => forEachST nd.src release
+      InstReset => forEachST nd.src release
+      InstStore _ => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 
 -- The initiating caller drains synchronously. A pthread starts at worker
 -- instead. Both use the same pull switch and the same allocated stack size.
-orderedRootsST : STVec s Activation -> List WorkerABI -> ST s ()
+orderedRootsST : STVec s StackActivation -> List WorkerABI -> ST s ()
 orderedRootsST _ [] = pure ()
 orderedRootsST rows jobs = do
   pull <- pushSTVec rows (Calls pullName [])
@@ -996,11 +1126,11 @@ orderedRootsST rows jobs = do
   pure ()
 
 export
-planStack : TargetProfile -> (m : UIRModule) -> Dispatch m lays -> (Ty -> Ty -> Bool) ->
+planStack : TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays -> (Ty -> Ty -> Bool) ->
             Either String StackPlan
-planStack tp m dispatch sameResult = runST (\s => do
+planStack tp checked m plan sameResult = runST (\s => do
   let slots = linkedSlots m.fns
-      jobs = if tp.arch == ArchWasm64 then [] else map workerABI (workers dispatch)
+      jobs = if tp.arch == ArchWasm64 then [] else map workerABI (workers (planJobs plan))
       n = length m.fns
   tailCC <- if tp.hw.backend == BackendPTX then newSTBitSet {s} n else markTailST slots m
   wrappers <- newSTBitSet n
@@ -1008,7 +1138,26 @@ planStack tp m dispatch sameResult = runST (\s => do
   rows <- newSTVec (n + length jobs + 3)
   forEachST m.fns (\f => do _ <- pushSTVec rows (Calls f.fnName []); pure ())
   orderedRootsST rows jobs
-  g <- Graph rows <$> newSTRef smEmpty <*> newSTRef Nothing
+  let groups = concatMap (.releases) (codeUnits plan)
+  let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
+                 then Nothing else smLookup m.entryName slots
+  root <- case entry of
+    Nothing => pure Nothing
+    Just (i,ty) => do
+      body <- pushSTVec rows (Calls bodyName [(i, RetainFrame)])
+      pure (Just (body,ty))
+  let helper = \name => pushSTVec rows (Calls name [])
+  trace <- ifST checked (Just <$> (Tracing <$> helper "__idris_release_cells" <*>
+             helper "__idris_memo_track" <*> helper "__idris_memo_untrack")) (pure Nothing)
+  roots <- lenSTVec rows
+  g <- Graph rows trace <$> newSTRef smEmpty <*> newSTNatMap (length m.sums) <*> newSTRef Nothing
+  releaseGraph g groups
+  whenJustST root (\(body,ty) => dropValue g body ty)
+  forEachST jobs (\abi => case abi.invocation of
+    OnHome mode => whenST (mode /= Borrow) (dropValue g abi.mapId abi.captures)
+    OnList src _ env mode _ => do
+      whenST (mode /= Borrow) (dropValue g abi.mapId (TSum src.sid))
+      whenST (env /= Borrow) (dropValue g abi.mapId abi.captures))
   position <- newSTRef (the Nat 0)
   forEachST m.fns (\f => do
     i <- readSTRef position
@@ -1016,11 +1165,7 @@ planStack tp m dispatch sameResult = runST (\s => do
     wrap <- testBitST wrappers i
     ifST wrap (connect g i n RetainFrame) (callsST g slots tailCC sameResult i f))
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
-  unlessST (tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == "") $
-    whenJustST (smLookup m.entryName slots) (\(i, _) => do
-      _ <- pushSTVec rows (Calls bodyName [(i, RetainFrame)])
-      pure ())
-  sealStackST tp rows)
+  sealStackST tp roots rows)
 
 -- At an ordinary call the caller stays live. At a replacement the caller
 -- has already unwound, so either frame can set the peak, never their sum.
@@ -1869,10 +2014,10 @@ taggedExecutable plan shards opts tmp = do
 -- output can already belong to the caller, even on a failed compilation.
 public export
 covering
-runLlvmPipeline : (mod : UIRModule) -> Dispatch mod lays -> (Ty -> Ty -> Bool) ->
+runLlvmPipeline : (mod : UIRModule) -> ShardPlan mod lays -> (Ty -> Ty -> Bool) ->
                   List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
 runLlvmPipeline mod jobs sameResult shards opts = do
-  Right plan <- pure (planStack opts.target mod jobs sameResult) | Left err => pure (Left err)
+  Right plan <- pure (planStack opts.target opts.checkedRuntime mod jobs sameResult) | Left err => pure (Left err)
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path

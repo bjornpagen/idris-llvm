@@ -487,31 +487,105 @@ emitTag fc nd cell = do
       acc1 <- emitSelect ctx eq (ci32 cl.ctorId) acc
       foldAtoms ctx asInt fn (S rk) rest acc1
 
-public export emitArrayIndex : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitArrayIndex fc nd srcs = let ctx = fc.emit in case srcs of
-  (s0 :: rest) => do
-    mst <- lookupSrcTy fc nd.src
-    let arrTy = fromMaybe TUnit mst
-        idxVal = case reverse rest of (lv :: _) => lv; [] => ci64 0
-        lays = ctx.mod.layouts
-    ep <- emitElemPtr ctx s0 idxVal (tyLayoutSize lays nd.ty) (arrayHeaderBytes arrTy)
-    loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) (hasFlag nd.flags nfInvariantLoad) False
-  [] => failEmitVal ctx "Op::ArrayIndex missing array operand"
+-- Descriptors stay in the lexical graph. No interior pointer can be
+-- mistaken for the owner of the backing storage by a call or release.
+public export
+emitArrayView : FnCtx s -> Nat -> UOpNode -> ST s ()
+emitArrayView fc rank nd = do
+  let views = fc.emit.mod.scratch.views
+  buf :: _ <- pure nd.src | [] => recordError fc.emit.mod "missing view input"
+  parent <- lookupNatMap views buf
+  Right view <- pure (viewLayout parent rank nd.src)
+    | Left msg => recordError fc.emit.mod msg
+  insertNatMap views nd.nodeId view
 
-public export emitArrayView : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitArrayView ctx nd srcs = case srcs of
-  (s0 :: rest) => do
-    let lays = ctx.mod.layouts
-        eb = case nd.ty of
-               TArray _ el  => max (tyLayoutSize lays el) 1
-               TLArray _ el => max (tyLayoutSize lays el) 1
-               _ => 1
-        offVal = case rest of (s1 :: _) => s1; [] => ci64 0
-        stepTy = if eb == 1 then lI8 else LArray eb lI8
-    r <- freshReg ctx "view"
-    emitLine ctx (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ s0.repr ++ ", i64 " ++ offVal.repr)
-    pure (mkReg lPtr r)
-  [] => failEmitVal ctx "Op::ArrayView missing source"
+insideAxis : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
+insideAxis ctx ix extent = do
+  lo <- emitICmp ctx "sge" ix (ci64 0)
+  hi <- emitICmp ctx "slt" ix extent
+  emitBinOp ctx "and" lo hi
+
+-- Each product has magnitude at most 2^126. Even a full machine word
+-- of products plus signed origins fits i192. Narrow only after checking
+-- the final address, since opposing strides can cancel.
+viewIndex : EmitCtx s -> (UOpId -> ST s LlvmVal) -> (LlvmVal -> ST s ()) ->
+            LlvmVal -> StridedView -> List UOpId -> ST s LlvmVal
+viewIndex ctx get require count view indices = do
+  Right (Address _ off origins terms) <- pure (indexAddress (Just view) view.base indices)
+    | Left msg => failEmitVal ctx msg
+  start <- wide off
+  origin <- addOrigins start origins
+  (ix, ok) <- project origin (mkConstInt 1 1) view.extents terms
+  cap <- emitCastInst ctx "zext" count (LInt 192)
+  fits <- emitICmp ctx "ult" ix cap
+  valid <- emitBinOp ctx "and" ok fits
+  require valid
+  emitCastInst ctx "trunc" ix lI64
+  where
+    wide : UOpId -> ST s LlvmVal
+    wide id = do v <- get id; emitCastInst ctx "sext" v (LInt 192)
+    addOrigins : LlvmVal -> List UOpId -> ST s LlvmVal
+    addOrigins a [] = pure a
+    addOrigins a (x :: xs) = do
+      v <- wide x
+      next <- emitBinOp ctx "add" a v
+      addOrigins next xs
+    project : LlvmVal -> LlvmVal -> List UOpId -> List (UOpId, UOpId) -> ST s (LlvmVal, LlvmVal)
+    project a ok [] [] = pure (a, ok)
+    project a ok (e :: es) ((i, stride) :: terms) = do
+      x <- get i
+      limit <- get e
+      inside <- insideAxis ctx x limit
+      valid <- emitBinOp ctx "and" ok inside
+      k <- emitCastInst ctx "sext" x (LInt 192)
+      st <- wide stride
+      step <- emitBinOp ctx "mul" k st
+      next <- emitBinOp ctx "add" a step
+      project next valid es terms
+    project a ok _ _ = do recordError ctx.mod "inconsistent view shape"; pure (a, ok)
+
+-- Row-major flattening is exact on the successful path because the
+-- complete product was checked at construction. Arithmetic before the
+-- branch uses wrapping operations, so an invalid index cannot poison it.
+denseIndex : EmitCtx s -> (UOpId -> ST s LlvmVal) -> (LlvmVal -> ST s ()) ->
+             LlvmVal -> LlvmVal -> List UOpId -> ST s LlvmVal
+denseIndex ctx get require cell count [] = pure (ci64 0)
+denseIndex ctx get require cell count [i] = do
+  x <- get i
+  ok <- emitICmp ctx "ult" x count
+  require ok
+  pure x
+denseIndex ctx get require cell count xs = do
+  nonempty <- emitICmp ctx "ne" count (ci64 0)
+  flatten 0 (ci64 0) nonempty xs
+  where
+    flatten : Nat -> LlvmVal -> LlvmVal -> List UOpId -> ST s LlvmVal
+    flatten _ n ok [] = do require ok; pure n
+    flatten d n ok (i :: is) = do
+      x <- get i
+      e <- loadInv ctx lI64 cell (extentOffset d) 8
+      inside <- insideAxis ctx x e
+      valid <- emitBinOp ctx "and" ok inside
+      scaled <- emitBinOp ctx "mul" n e
+      next <- emitBinOp ctx "add" scaled x
+      flatten (S d) next valid is
+
+public export
+emitArrayIndex : FnCtx s -> UOpNode -> (UOpId -> ST s LlvmVal) -> (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitArrayIndex fc nd get require = do
+  let ctx = fc.emit
+      lays = ctx.mod.layouts
+  buf :: indices <- pure nd.src | [] => failEmitVal ctx "missing array operand"
+  view <- lookupNatMap ctx.mod.scratch.views buf
+  let raw = maybe buf (.base) view
+  Just arrTy <- lookupValueTy fc raw | Nothing => failEmitVal ctx "missing backing type"
+  cell <- get raw
+  count <- loadInv ctx lI64 cell 8 8
+  i <- case view of
+    Nothing => denseIndex ctx get require cell count indices
+    Just v => viewIndex ctx get require count v indices
+  ep <- emitElemPtr ctx cell i (tyLayoutSize lays nd.ty) (arrayHeaderBytes arrTy)
+  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) (hasFlag nd.flags nfInvariantLoad) False
 
 public export
 emitScalar : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

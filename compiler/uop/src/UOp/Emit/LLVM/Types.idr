@@ -404,6 +404,7 @@ record FnScratch (0 s : Type) where
   rgnEntryBB   : STNatMap s BlockId
   rgnPhis      : STNatMap s (List PhiId)
   bfsChildMap  : STNatMap s (List RegionId)
+  views        : STNatMap s StridedView
   bfsQueue     : STVec s RegionId
   renderLines  : STVec s String
   renderIncBuf : STVec s String
@@ -420,10 +421,11 @@ newFnScratch = do
   rb <- newSTNatMap 32
   rp <- newSTNatMap 32
   bc <- newSTNatMap 32
+  views <- newSTNatMap 0
   bq <- newSTVec 32
   rl <- newSTVec 64
   ri <- newSTVec 8
-  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc bq rl ri)
+  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq rl ri)
 
 ||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
 ||| linear single-pass LLVM text rendering via `fastUnlines`.

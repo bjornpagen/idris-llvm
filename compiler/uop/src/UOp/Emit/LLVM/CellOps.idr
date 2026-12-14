@@ -189,12 +189,19 @@ needsZeroInit (TIORef _)   = True
 needsZeroInit (TIOArray _) = True
 needsZeroInit t            = isObjectArrayTy t
 
-public export emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal -> ST s LlvmVal
-emitAlloc ctx nd ak countVal = do
+public export emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal ->
+                          (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitAlloc ctx nd ak countVal require = do
   let hdrBytes = arrayHeaderBytes nd.ty
-      storesLen = hdrBytes == 16
+      storesLen = hdrBytes >= 16
       eb = elemBytesForAlloc ctx.mod.layouts nd.ty
   safeCount <- case nd.ty of
+    TArray _ _ => do
+      -- An unsigned comparison also excludes every negative extent.
+      let limit = (the Integer 9223372036854775807 - cast hdrBytes) `div` cast eb
+      valid <- emitICmp ctx "ule" countVal (ci64Signed limit)
+      require valid
+      pure countVal
     TIOArray _ => clampNonNeg countVal
     TBuffer    => clampNonNeg countVal
     _          => pure countVal
@@ -220,7 +227,7 @@ emitAlloc ctx nd ak countVal = do
       let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
       storeBufferHeader ctx cell rc
       whenST storesLen (storeInv ctx safeCount cell 8 8)
-      whenST (needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
+      whenST (nd.op /= OpArrayBuild && needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
       pure cell
 
 -- Keep the typed operand and LLVM value paired until the access has

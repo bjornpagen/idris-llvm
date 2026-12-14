@@ -23,11 +23,6 @@ import UOp.Emit.LLVM.Shard
 
 -- 1. Helper Symbol Naming & Release Component Planning
 
-public export sumReleaseName, sumReleaseChildName, sumSccStepName : Nat -> String
-sumReleaseName      sid = "__idris_release_sum_" ++ show sid
-sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
-sumSccStepName      sid = "__idris_release_step_" ++ show sid
-
 -- Register all local definitions before emitting any body. The remaining
 -- first uses need one hidden import, including calls inside generated helpers.
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
@@ -41,17 +36,6 @@ callSumRelease ctx sid val = do
       pure ()
   _ <- emitCall ctx CCC lVoid nm [val]
   pure ()
-
-data ReleaseEdge = DirectChild Nat | MemoChild Nat
-
-targetSum : ReleaseEdge -> Nat
-targetSum (DirectChild tid) = tid
-targetSum (MemoChild tid) = tid
-
-releaseEdge : Ty -> Maybe ReleaseEdge
-releaseEdge (TSum sid)         = Just (DirectChild sid)
-releaseEdge (TMemo (TSum sid)) = Just (MemoChild sid)
-releaseEdge _                  = Nothing
 
 -- Charge the same region weight as fnWeight for each constructor arm and
 -- for the two conditional blocks surrounding a managed field's last use.
@@ -147,8 +131,8 @@ mutual
         Just dk => emitDropOfTy ctx fv t dk
     dropProd ctx agg (S i) ts mDk
 
-  dropObjArray : EmitCtx s -> LlvmVal -> Ty -> ST s ()
-  dropObjArray ctx val elTy = do
+  dropObjArray : EmitCtx s -> LlvmVal -> Ty -> Ty -> ST s ()
+  dropObjArray ctx val arrTy elTy = do
     whenST (isManagedTy elTy) $ do
       let lays = ctx.mod.layouts
           eb = max (tyLayoutSize lays elTy) 1
@@ -158,7 +142,9 @@ mutual
       emitBr ctx condBB; setInsertPoint ctx condBB
       (ivPhi, iv) <- createPhi ctx lI64 "drop.oarr.i"; addPhiIncoming ctx ivPhi (ci64 0) preBB
       lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
-      ep <- emitElemPtr ctx val iv eb 16; el <- loadAt ctx (llvmTy lays elTy) ep 0 al; emitDropIfNonNull ctx el elTy
+      ep <- emitElemPtr ctx val iv eb (arrayHeaderBytes arrTy)
+      el <- loadAt ctx (llvmTy lays elTy) ep 0 al
+      emitDropIfNonNull ctx el elTy
       nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
       addPhiIncoming ctx ivPhi nxt bEnd; emitBr ctx condBB
       setInsertPoint ctx doneBB
@@ -212,9 +198,9 @@ mutual
                       emitDropIfNonNull ctx v el
                       emitFreeSized ctx val (8 + tyLayoutSize lays el))
                   (freeTokCall ctx val)
-              TIOArray el  => dropObjArray ctx val el
-              TArray _ el  => dropObjArray ctx val el
-              TLArray _ el => dropObjArray ctx val el
+              TIOArray el  => dropObjArray ctx val ty el
+              TArray _ el  => dropObjArray ctx val ty el
+              TLArray _ el => dropObjArray ctx val ty el
               _            => freeTokCall ctx val
 
 -- 3. Sum child release and recursive components
@@ -235,9 +221,6 @@ ensureSumReleaseChildrenHelper mod si = do
       _ => emitRetVoid ctx)
     pure ()
   pure nm
-
-sccPopName : String
-sccPopName = "__idris_release_scc_pop"
 
 -- A singleton component knows the next step even after a sibling pops.
 -- Only a mutual component carries a step through the cursor and frames.

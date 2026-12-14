@@ -67,12 +67,24 @@ buildLoopMetadata mod terminates axis = do
     [] => pure Nothing
     ms => map Just (freshSelfRefLoopMd mod ms)
 
+-- The rightmost coordinate changes fastest. The body is reached only
+-- when the complete product is positive, so no divisor can be zero.
+bindOrdinal : FnCtx s -> LlvmVal -> List UOpId -> List LlvmVal -> ST s ()
+bindOrdinal fc iv [] [] = pure ()
+bindOrdinal fc iv [p] [_] = bindVal fc p iv
+bindOrdinal fc iv (p :: ps) (e :: es) = do
+  ix <- emitBinOp fc.emit "urem" iv e
+  bindVal fc p ix
+  q <- emitBinOp fc.emit "udiv" iv e
+  bindOrdinal fc q ps es
+bindOrdinal fc _ _ _ = recordError fc.emit.mod "iteration argument/extent mismatch"
+
 -- A value-producing loop binds its yield and the only consumer together.
 -- A range cannot request an element and a reduction cannot drop one.
-emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
+emitCountedLoop : FnCtx s -> RegionId -> LlvmVal -> List LlvmVal -> String -> AxisKind -> LowerRegionFn s ->
                   (BlockId -> ST s a) ->
                   Maybe (LlvmTy, a -> LlvmVal -> LlvmVal -> ST s ()) -> ST s a
-emitCountedLoop fc bodyRgn ext tag axis lowerRgn onCond result = do
+emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
   let ctx = fc.emit
   mrn <- lookupNatMap fc.rgnMap bodyRgn
   preBB   <- getInsertBlock ctx
@@ -99,9 +111,8 @@ emitCountedLoop fc bodyRgn ext tag axis lowerRgn onCond result = do
       -- Undo-trail scope isolates inner SSA bindings so inner definitions never
       -- violate dominance in outer regions after the loop exits.
       withInlineScope fc $ do
-        case rn.params of
-          (p0 :: _) => bindVal fc p0 iv
-          []        => pure ()
+        setInsertPoint ctx bodyBB
+        bindOrdinal fc iv (reverse rn.params) (reverse dims)
         insertNatMap fc.rgnEntryBB bodyRgn bodyBB
         lowerRgn fc bodyRgn RMInlineExit (Just (latchBB, map Builtin.fst mYield))
   setInsertPoint ctx latchBB
@@ -130,14 +141,14 @@ combineStep ctx (MkScalarStep ac t _) = case ac of
 public export
 emitRange : LowerRegionFn s -> FnCtx s -> AxisKind -> RegionId -> LlvmVal -> ST s ()
 emitRange lowerRgn fc axis body ext =
-  emitCountedLoop fc body ext "range" axis lowerRgn (\_ => pure ()) Nothing
+  emitCountedLoop fc body ext [ext] "range" axis lowerRgn (\_ => pure ()) Nothing
 
 public export
 emitReduce : LowerRegionFn s -> FnCtx s -> Reduction -> LlvmVal -> LlvmVal -> ST s LlvmVal
 emitReduce lowerRgn fc red ext initVal = do
   let ctx = fc.emit
       accTy = llvmTy ctx.mod.layouts red.accTy
-  (accVal, _) <- emitCountedLoop fc red.bodyId ext "red" AxisLoop lowerRgn
+  (accVal, _) <- emitCountedLoop fc red.bodyId ext [ext] "red" AxisLoop lowerRgn
     (\preBB => do
        (accPhi, accV) <- createPhi ctx accTy "red.acc"
        addPhiIncoming ctx accPhi initVal preBB
@@ -183,24 +194,56 @@ emitArrayUpdate lowerRgn fc nd srcs = do
           storeAt ctx newPhiVal ptr 0 al
     _ => recordError ctx.mod "OpArrayUpdate requires buffer and index operands"
 
+-- Decide emptiness before any multiplication. A later zero extent must
+-- suppress even a very large earlier product. Each positive partial
+-- product fits signed i64 before multiplying by the next i64 extent.
+elementCount : EmitCtx s -> List LlvmVal -> (LlvmVal -> ST s ()) -> ST s LlvmVal
+elementCount ctx [] require = pure (ci64 1)
+elementCount ctx dims require = do
+  empty <- anyEmpty dims (mkConstInt 1 0)
+  start <- emitSelect ctx empty (ci64 0) (ci64 1)
+  productOf start dims
+  where
+    anyEmpty : List LlvmVal -> LlvmVal -> ST s LlvmVal
+    anyEmpty [] acc = pure acc
+    anyEmpty (x :: xs) acc = do
+      zero <- emitICmp ctx "sle" x (ci64 0)
+      next <- emitBinOp ctx "or" acc zero
+      anyEmpty xs next
+    productOf : LlvmVal -> List LlvmVal -> ST s LlvmVal
+    productOf n [] = pure n
+    productOf n (x :: xs) = do
+      a <- emitCastInst ctx "zext" n (LInt 128)
+      b <- emitCastInst ctx "zext" x (LInt 128)
+      wide <- emitBinOp ctx "mul" a b
+      valid <- emitICmp ctx "ule" wide (mkConstInt 128 9223372036854775807)
+      require valid
+      next <- emitCastInst ctx "trunc" wide lI64
+      productOf next xs
+
 public export
-emitArrayBuild : LowerRegionFn s -> FnCtx s -> Ty -> RegionId -> LlvmVal -> ST s LlvmVal
-emitArrayBuild lowerRgn fc arrTy bodyRgn extent = do
-  TArray _ elemTy <- pure arrTy | _ => failEmitVal fc.emit "expected array build"
+emitArrayBuild : LowerRegionFn s -> FnCtx s -> UOpNode -> RegionId -> List LlvmVal ->
+                 (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
+  TArray rank elemTy <- pure nd.ty | _ => failEmitVal fc.emit "expected array build"
   let ctx      = fc.emit
       lays     = ctx.mod.layouts
-      hdrBytes = arrayHeaderBytes arrTy
+      hdrBytes = arrayHeaderBytes nd.ty
       eb       = max (tyLayoutSize lays elemTy) 1
       al       = max (alignBytes (tyLayoutAlign lays elemTy)) 1
       eLlvm    = llvmTy lays elemTy
-  payload    <- emitBinOp ctx "mul" extent (ci64 eb)
-  allocBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-  cell       <- emitAllocCell ctx allocBytes
-  storeBufferHeader ctx cell 1
-  whenST (isObjectArrayTy arrTy) (storeInv ctx extent cell 8 8)
-  emitCountedLoop fc bodyRgn extent "ab" AxisUpcast lowerRgn
+  extent <- elementCount ctx dims require
+  cell <- emitAlloc ctx nd AllocHeapObject extent require
+  whenST (rank > 1) (storeDims ctx cell 0 dims)
+  emitCountedLoop fc bodyRgn extent dims "ab" AxisUpcast lowerRgn
     (\_ => pure ())
     (Just (eLlvm, \_, iv, v => do
        ep <- emitElemPtr ctx cell iv eb hdrBytes
        storeAt ctx v ep 0 al))
   pure cell
+  where
+    storeDims : EmitCtx s -> LlvmVal -> Nat -> List LlvmVal -> ST s ()
+    storeDims _ _ _ [] = pure ()
+    storeDims ctx cell i (e :: es) = do
+      storeInv ctx e cell (extentOffset i) 8
+      storeDims ctx cell (S i) es
