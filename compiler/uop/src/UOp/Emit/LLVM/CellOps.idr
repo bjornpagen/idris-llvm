@@ -196,9 +196,9 @@ emitAlloc ctx nd ak countVal require = do
       storesLen = hdrBytes >= 16
       eb = elemBytesForAlloc ctx.mod.layouts nd.ty
   safeCount <- case nd.ty of
-    TArray _ _ => do
+    TArray rank _ => do
       -- An unsigned comparison also excludes every negative extent.
-      let limit = (the Integer 9223372036854775807 - cast hdrBytes) `div` cast eb
+      let limit = denseArrayLimit rank eb
       valid <- emitICmp ctx "ule" countVal (ci64Signed limit)
       require valid
       pure countVal

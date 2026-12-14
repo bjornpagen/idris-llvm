@@ -651,6 +651,22 @@ tySize : Ty -> Nat
 tySize t = (tySizeAlign t).byteSize
 
 public export
+extentOffset : Nat -> Nat
+extentOffset axis = 16 + 8 * axis
+
+||| The length is also the extent for rank one. Higher ranks store
+||| their extents after the count.
+public export
+denseArrayHeader : Nat -> Nat
+denseArrayHeader rank = extentOffset (if rank > 1 then rank else 0)
+
+||| Even unit values occupy a byte slot.
+public export
+denseArrayLimit : (rank, elementBytes : Nat) -> Integer
+denseArrayLimit rank bytes =
+  (9223372036854775807 - cast (denseArrayHeader rank)) `div` cast (max 1 bytes)
+
+public export
 tyAlign : Ty -> Align
 tyAlign t = (tySizeAlign t).align
 

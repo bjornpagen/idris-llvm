@@ -18,6 +18,7 @@ nodeLocalEffects : UOpNode -> Effects
 nodeLocalEffects nd =
   case nd.instr of
     InstArrayIndex     => effCrash
+    InstArrayBuild _ _ => effCrash
     InstGuard _ _ _    => effCrash
     InstCrash _ _      => effCrash
     InstMemoForce _ _  => joinEff effCrash effDiverge

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Fuse a pure producer into a checked index. A residual build owns its
-||| initializer and shape until emission, even when its result stays local.
+||| Fuse checked producers into their consumers without changing the
+||| consumer's iteration order, accumulator, or arithmetic contract.
 module UOp.Pass.ArraysFuse
 
 import Data.List
@@ -10,6 +10,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Op
+import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
@@ -48,27 +49,16 @@ loadArrST nCap fg = do
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   pure (MkArrST nodes rgns)
 
-remapListST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
-remapListST _ [] = pure []
-remapListST mp (u :: us) = do u' <- lookupNatMapOr mp u u; map (u' ::) (remapListST mp us)
-
-rehomeBodyST : ArrST s -> RegionNode -> RegionId -> STNatMap s UOpId -> ST s ()
-rehomeBodyST st oldBody newHome subst = do
-  deleteNatMap st.nodes oldBody.term
-  deleteNatMap st.rgns oldBody.rgnId
-  allN <- valuesNatMap st.nodes
-  forEachST allN (\nd => do
-    let moved = if nd.home == oldBody.rgnId then { home := newHome } nd else nd
-    ss <- remapListST subst nd.src
-    insertNatMap st.nodes nd.nodeId ({ src := ss } moved))
-
--- An induction parameter denotes [0, extent) only inside its own
--- counted body. A recursive argument has no such evidence here.
+-- An induction parameter and a checked index both denote [0, extent)
+-- within their verified scope. A recursive argument gives no such fact.
 indexDomainST : ArrST s -> STNatMap s UOpId -> UOpNode -> ST s ()
 indexDomainST st bounds n = case (n.instr, n.src) of
   (InstRange _ body, [ext]) => bind body [ext]
   (InstReduce _ body, [ext, _]) => bind body [ext]
   (InstArrayBuild _ body, exts) => bind body exts
+  (InstGuard g _ _, xs) => case guardCondition g xs of
+    Just (_, SignedIndexBelow ext) => insertNatMap bounds n.nodeId ext
+    _ => pure ()
   _ => pure ()
   where
     bind : RegionId -> List UOpId -> ST s ()
@@ -84,9 +74,9 @@ record Pull where
   bindings : List (UOpId, UOpId)
   value : UOpId
 
--- A single syntactic use may execute zero or many times. Only a body
--- with no anchored reads or statements can be skipped or duplicated.
--- Resolve every index before erasing the original indexing operation.
+-- Each use can run zero or many times. In a verified empty spine only
+-- floating recipes remain. A captured owner would still be retained for
+-- each element and released on array destruction, even for a pure body.
 pullST : ArrST s -> STIdTable s Nat -> STNatMap s UOpId -> UOpNode -> ST s (Maybe Pull)
 pullST st uses bounds n = do
   let (OpArrayIndex, prodId :: args) = (n.op, n.src) | _ => pure Nothing
@@ -97,28 +87,35 @@ pullST st uses bounds n = do
   let ([], []) = (body.stmts, body.decls) | _ => pure Nothing
   Just term <- lookupNatMap st.nodes body.term | Nothing => pure Nothing
   let (InstReturn, [v]) = (term.instr, term.src) | _ => pure Nothing
-  True <- shapeFits prod.src | False => pure Nothing
+  True <- ifST (isManagedTy n.ty) (map (maybe False isImmortalVal) (lookupNatMap st.nodes v)) (pure True)
+    | False => pure Nothing
+  True <- fits (denseArrayLimit rank (tySize n.ty)) prod.src | False => pure Nothing
   Just bindings <- bindAxes rank body.params args prod.src | Nothing => pure Nothing
   pure (Just (MkPull n.nodeId prodId n.home body bindings v))
   where
+    constant : UOpNode -> Maybe Integer
+    constant nd = case nd.instr of
+      InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
+      _ => Nothing
+
     literal : UOpId -> ST s (Maybe Integer)
-    literal u = do
+    literal u = map (>>= constant) (lookupNatMap st.nodes u)
+
+    -- Preserve the checked allocation even for rank one. A successful
+    -- guard gives an upper bound without duplicating the guard itself.
+    upper : UOpId -> ST s (Maybe Integer)
+    upper u = do
+      Nothing <- lookupNatMap bounds u | Just len => map (map (subtract 1)) (literal len)
       Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
-      let InstConst (CBits W64 Signed raw) = nd.instr | _ => pure Nothing
-      pure (Just (interpBits W64 Signed raw))
+      let InstGuard g _ _ = nd.instr | _ => pure (constant nd)
+      let Just (_, SignedSliceWithin _ len) = guardCondition g nd.src | _ => pure Nothing
+      literal len
 
-    -- A rank-one count already fits in i64. A larger domain must not
-    -- lose a checked multiplication when the build disappears.
     fits : Integer -> List UOpId -> ST s Bool
-    fits _ [] = pure True
-    fits acc (u :: us) = do
-      Just k <- literal u | Nothing => pure False
-      let next = acc * k
-      if k < 0 || next > 9223372036854775807 then pure False else fits next us
-
-    shapeFits : List UOpId -> ST s Bool
-    shapeFits es@(_ :: _ :: _) = fits 1 es
-    shapeFits _ = pure True
+    fits capacity [] = pure (capacity > 0)
+    fits capacity (u :: us) = do
+      Just k <- upper u | Nothing => pure False
+      if k <= 0 then pure True else if k > capacity then pure False else fits (capacity `div` k) us
 
     binding : UOpId -> UOpId -> UOpId -> ST s (Maybe (UOpId, UOpId))
     binding p i e = do
@@ -126,9 +123,11 @@ pullST st uses bounds n = do
       if bound == Just e
         then pure (Just (p, i))
         else do
-          Just v <- literal i | Nothing => pure Nothing
           Just k <- literal e | Nothing => pure Nothing
-          pure (if 0 <= v && v < k then Just (p, i) else Nothing)
+          ok <- case bound of
+            Just len => map (maybe False (<= k)) (upper len)
+            Nothing => map (maybe False (\v => 0 <= v && v < k)) (literal i)
+          pure (if ok then Just (p, i) else Nothing)
 
     -- Construct the substitution as we consume the rank. A partial
     -- zip cannot strand a parameter when the old body is deleted.
@@ -140,15 +139,23 @@ pullST st uses bounds n = do
       map (map (pair ::)) (bindAxes rk ps is es)
     bindAxes _ _ _ _ = pure Nothing
 
-findPullST : ArrST s -> STIdTable s Nat -> STNatMap s UOpId -> List UOpNode -> ST s (Maybe Pull)
-findPullST _ _ _ [] = pure Nothing
-findPullST st uses bounds (n :: ns) = do
-  Just p <- pullST st uses bounds n | Nothing => findPullST st uses bounds ns
-  pure (Just p)
+-- A producer can forward a read from an earlier producer directly.
+-- Follow and compress these aliases without assuming a node numbering.
+resolve : STNatMap s UOpId -> List Pull -> UOpId -> ST s Bool
+resolve subst = go []
+  where
+    go : List UOpId -> List Pull -> UOpId -> ST s Bool
+    go path rest u = do
+      Just v <- lookupNatMap subst u
+        | Nothing => do forEachST path (\k => insertNatMap subst k u); pure True
+      case rest of
+        [] => pure False
+        _ :: ps => go (u :: path) ps v
 
-public export
-fuseOnePullArray : FnGraph -> Maybe FnGraph
-fuseOnePullArray fg0 = runST (\s => do
+-- Every chosen producer owns a distinct statement-free body. A read is
+-- anchored, so its destination cannot itself be one of the removed bodies.
+fusePulls : FnGraph -> Maybe (Nat, FnGraph)
+fusePulls fg0 = runST (\s => do
     let nCap = definitionCapacity fg0
     st <- loadArrST {s} nCap fg0
     uses <- newSTIdTable nCap (the Nat 0)
@@ -156,16 +163,33 @@ fuseOnePullArray fg0 = runST (\s => do
     forEachST fg0.nodes (\nd => do
       forEachST nd.src (\u => modifyIdTable uses u S)
       indexDomainST st bounds nd)
-    Just p <- findPullST st uses bounds fg0.nodes | Nothing => pure Nothing
-    substMap <- fromListNatMap nCap p.bindings
-    retVal <- lookupNatMapOr substMap p.value p.value
-    insertNatMap substMap p.access retVal
-    deleteNatMap st.nodes p.access
-    deleteNatMap st.nodes p.producer
-    rehomeBodyST st p.body p.home substMap
-    ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
-    let live = \u => u /= p.access && u /= p.producer
-    pure (Just ({ nodes := ns, regions := map (\r => retainBindings r (filter live r.stmts)) rs } fg0)))
+    ps <- foldListST (\acc, n => do
+      Just p <- pullST st uses bounds n | Nothing => pure acc
+      pure (p :: acc)) [] fg0.nodes
+    False <- pure (isNil ps) | True => pure Nothing
+    subst <- newSTNatMap nCap
+    moves <- newSTNatMap (regionCapacity fg0)
+    forEachST ps (\p => do
+      forEachST p.bindings (\(u, v) => insertNatMap subst u v)
+      v <- lookupNatMapOr subst p.value p.value
+      insertNatMap subst p.access v
+      insertNatMap moves p.body.rgnId p.home
+      deleteNatMap st.nodes p.access
+      deleteNatMap st.nodes p.producer
+      deleteNatMap st.nodes p.body.term
+      deleteNatMap st.rgns p.body.rgnId)
+    True <- foldListST (\ok, p => ifST ok (resolve subst ps p.access) (pure False)) True ps
+      | False => pure Nothing
+    ns <- valuesNatMap st.nodes
+    nodes <- mapListST (\n => do
+      r <- lookupNatMapOr moves n.home n.home
+      src <- mapListST (\u => lookupNatMapOr subst u u) n.src
+      pure ({home := r, src := src} n)) ns
+    rs <- valuesNatMap st.rgns
+    regions <- mapListST (expandStmtsST (\u => do
+      live <- containsNatMap st.nodes u
+      pure (if live then [u] else []))) rs
+    pure (Just (length ps, {nodes := nodes, regions := regions} fg0)))
 
 -- Build lowering can change the buffer operand but never introduces an
 -- exchange or update. Resolve only the original update IDs after lowering.
@@ -194,20 +218,19 @@ verifyLinearMoves updates fg =
              _ => modifySTRef cntRef S))
        readSTRef cntRef)
 
--- Each successful rewrite consumes one build. Resolve move operands
--- on the final graph, retaining all unfused initializers as builds.
+-- A round consumes at least one build and can expose a newly empty
+-- producer body. Parallel inputs of a fold share one graph rewrite.
 lowerBuilds : Nat -> List UOpId -> FnGraph -> (FnGraph, ArraysStats)
-lowerBuilds builds updates fg = fuse builds fg
+lowerBuilds builds updates fg = fuse builds 0 fg
   where
     finish : Nat -> FnGraph -> (FnGraph, ArraysStats)
-    finish remaining g =
-      (g, MkArraysStats (minus builds remaining) (verifyLinearMoves updates g))
+    finish done g = (g, MkArraysStats done (verifyLinearMoves updates g))
 
-    fuse : Nat -> FnGraph -> (FnGraph, ArraysStats)
-    fuse Z g = finish 0 g
-    fuse n@(S rest) g = case fuseOnePullArray g of
-      Nothing => finish n g
-      Just next => fuse rest next
+    fuse : Nat -> Nat -> FnGraph -> (FnGraph, ArraysStats)
+    fuse Z done g = finish done g
+    fuse (S rest) done g = case fusePulls g of
+      Nothing => finish done g
+      Just (n, next) => if done + n == builds then finish builds next else fuse rest (done + n) next
 
 ||| One traversal identifies the exact work before allocating mutable
 ||| tables. Only exchanges and updates can enter the private move list.

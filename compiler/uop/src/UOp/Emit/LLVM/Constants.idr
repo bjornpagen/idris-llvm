@@ -65,13 +65,9 @@ isObjectArrayTy _              = False
 
 public export
 arrayHeaderBytes : Ty -> Nat
-arrayHeaderBytes (TArray rank _) = if rank > 1 then 16 + 8 * rank else 16
+arrayHeaderBytes (TArray rank _) = denseArrayHeader rank
 arrayHeaderBytes (TIOArray _) = 16
 arrayHeaderBytes ty           = if isObjectArrayTy ty then 16 else 8
-
-public export
-extentOffset : Nat -> Nat
-extentOffset axis = 16 + 8 * axis
 
 public export
 ptrFactsFor : LayoutTable -> Ty -> PtrFacts

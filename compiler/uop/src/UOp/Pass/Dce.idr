@@ -55,7 +55,6 @@ isMustKeepStmt permit nd = case nd.instr of
               in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym || sym.flags.isFork
   InstBarrier _ => True
   InstShuffle _ => True
-  InstArrayBuild _ _ => True
   InstRange _ _ => True
   InstReduce _ _ => True
   InstApply => True
