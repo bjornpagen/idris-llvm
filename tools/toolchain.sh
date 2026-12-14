@@ -108,13 +108,17 @@ idris2=$idris_prefix/bin/idris2
 # is made from, so the prelude and base our programs compile against are
 # the ones the stock host runs.
 idris_export=$idris_prefix/src
-# The prefix the frontend runs with: this checkout's own, holding only
-# what its frontend built, in the TTC format of compiler/checker:
-# prelude, base, libs/, checker, and uop.
-checkout_prefix=$root/build/idris2
-# Where the pinned Idris installs the packages this checkout builds for it
-# (checker, uop, libs/).
-host_prefix=$root/build/idris2-host
+# Resolve one generation for this invocation, including all child tools.
+# Bootstrap may run before the first generation has been published.
+if [ -n "${IDRIS_LLVM_HOSTED:-}" ]; then
+  IDRIS_LLVM_HOSTED=$(cd "$IDRIS_LLVM_HOSTED" && pwd -P) || exit 1
+else
+  IDRIS_LLVM_HOSTED=$(cd "$root/build/hosted/current" 2>/dev/null && pwd -P) || IDRIS_LLVM_HOSTED=
+fi
+export IDRIS_LLVM_HOSTED
+checkout_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/prefix}
+host_prefix=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/host}
+idris_llvm=${IDRIS_LLVM_HOSTED:+$IDRIS_LLVM_HOSTED/exec/idris-llvm}
 # The stage-2 LLVM: clang, lld, opt, llc, llvm-nm, FileCheck, not, count,
 # with the runtimes beside them and their configuration file. Upstream
 # projects using CMake read the installed toolchain file.
@@ -155,7 +159,6 @@ sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
 # The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
-idris_llvm=$root/compiler/front/build/exec/idris-llvm
 runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack wasm64-unknown-unknown/libidris_rt.a"
 
 compiler_plan() {
@@ -166,7 +169,8 @@ compiler_plan() {
 native_ready() {
   case "$native" in "$root"/build/self/run.*/stage3) ;; *) return 1 ;; esac
   release=${native%/*}
-  [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/finished" &&
+  [ -s "$release/identity" ] && cmp -s "$release/identity" "$release/staged" &&
+    cmp -s "$release/staged" "$release/finished" &&
     cmp -s "$root/toolchain.lock.json" "$release/client/toolchain.lock.json" &&
     [ -d "$release/prefix" ] || return 1
   compiler_plan "$release" && [ -x "$native/$compiler" ] && [ -s "$native/$compiler" ] &&
@@ -186,29 +190,6 @@ use_native_compiler() {
   export IDRIS_LLVM_ROOT=$release
   export IDRIS_LLVM_RUNTIME_DIR=$IDRIS_LLVM_ROOT/build/dev/runtime
 }
-
-# The hosted compiler, its packages and the runtime must belong to
-# one build throughout a self-host. NUL-terminated hash records include
-# both bytes and names, independent of directory order and xargs batches.
-compiler_identity() (
-  cd "$root" || exit 1
-  export LC_ALL=C
-  : "${sha256_tool:?need coreutils sha256sum}" "${sort_tool:?need coreutils sort}"
-  files=$(mktemp -d) || exit 1
-  trap 'rm -rf "$files"' EXIT
-  {
-    printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh \
-      tools/idris/MetalProbe.m "$idris_llvm" || exit 1
-    find "${idris_llvm}_app" "$idris_export/libs/prelude" "$idris_export/libs/base" \
-      \( -type f -o -type l \) -print0 || exit 1
-    find compiler libs tools/idris -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0 || exit 1
-    for input in $runtime_inputs; do printf '%s\0' "$1/$input" || exit 1; done
-  } > "$files/paths" || exit 1
-  xargs -0 "$sha256_tool" -z -- < "$files/paths" > "$files/hashes" || exit 1
-  "$sort_tool" -z "$files/hashes" > "$files/sorted" || exit 1
-  sum=$(sha256 < "$files/sorted") || exit 1
-  printf '%s\n' "${sum%% *}"
-)
 
 # stamp_field PREFIX KEY: a string of PREFIX/provenance.json, the stamp a
 # bootstrap writes once every step of it succeeded.

@@ -206,9 +206,20 @@ tools/compile.sh -p idris-linear -p idris-array Main.idr app
 ./build/exec/app
 ```
 
-For development, `./dev compiler` builds the hosted compiler and installs
-the local library packages in `build/idris2`. `./dev build` also builds
-the native and Wasm64 runtime archives.
+For development, `./dev compiler` and `./dev build` publish the hosted
+compiler, both package prefixes and the native and Wasm64 runtimes together.
+Resolve `build/hosted/current` once before using these files directly.
+
+```sh
+hosted=$(cd build/hosted/current && pwd -P)
+export IDRIS_LLVM_ROOT="$PWD" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
+"$hosted/exec/idris-llvm" --prefix "$hosted/prefix" Main.idr -o app
+```
+
+The stock compiler's packages live under `$hosted/host`. Device packages and
+proof builds have separate links, `build/hosted/devices` and
+`build/hosted/proofs`. Older generations remain available to running commands.
+Remove an unreferenced generation only when its readers have finished.
 
 Run `./dev test` for the UOp proofs, native archive checks, Wasm64 tests
 and checked native suite. `./dev uop-check` and `./dev wasm-test` also run

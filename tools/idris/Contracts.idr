@@ -127,8 +127,9 @@ toolsFor timer o = do
   let Just compiler = o.compiler | Nothing => die "--suite requires --compiler"
   pfx <- case o.packageRoot of
     Just dir => pure (Just (path dir))
-    Nothing => do present <- directory "build/idris2"
-                  pure (if present then Just (path "build/idris2") else Nothing)
+    Nothing => do
+      Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => pure Nothing
+      pure (if null dir then Nothing else Just (dir ++ "/prefix"))
   let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
   pure (Programs (path compiler) pfx flags timer o.timeout)
 

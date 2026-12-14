@@ -15,6 +15,7 @@ use super::{
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
+    num::NonZeroU64,
     ptr::{self, null_mut},
 };
 
@@ -52,19 +53,37 @@ pub struct Piece {
     family: u32,
 }
 
-pub struct Runner {
-    shard: *mut Shard,
-    token: u64,
-    epoch: u64,
-    pieces: *mut Piece,
-    count: usize,
-    direct: *mut Piece,
+// Only the owner of an admitted scope has an epoch to release. A direct
+// leaf is consumed once by the same generated dispatcher as a claimed leaf.
+enum Dispatch {
+    Direct(*mut Piece),
+    Worker(*mut Shard),
+    Submitted(*mut Shard, NonZeroU64),
 }
 
-unsafe fn runner(shard: *mut Shard) -> *mut Runner {
+impl Dispatch {
+    unsafe fn finish(&self) {
+        if let Self::Submitted(shard, epoch) = self {
+            require(unsafe { idris_rt_shard_release(*shard, epoch.get()) });
+        }
+    }
+}
+
+fn admitted(epoch: u64) -> NonZeroU64 {
+    NonZeroU64::new(epoch).unwrap_or_else(|| unsafe { idris_rt_out_of_memory() })
+}
+
+pub struct Runner {
+    dispatch: Dispatch,
+    token: u64,
+    pieces: *mut Piece,
+    count: usize,
+}
+
+unsafe fn runner(dispatch: Dispatch) -> *mut Runner {
     unsafe {
         let r = idris_rt_allocate(size_of::<Runner>()).cast::<Runner>();
-        r.write(Runner { shard, token: 0, epoch: 0, pieces: null_mut(), count: 0, direct: null_mut() });
+        r.write(Runner { dispatch, token: 0, pieces: null_mut(), count: 0 });
         r
     }
 }
@@ -83,7 +102,7 @@ pub unsafe extern "C" fn idris_rt_ordered_attach(arg: *mut c_void) -> *mut Runne
             }
             return null_mut();
         }
-        runner(shard)
+        runner(Dispatch::Worker(shard))
     }
 }
 
@@ -142,7 +161,7 @@ pub unsafe extern "C" fn idris_rt_ordered_begin(
     tail: usize,
 ) -> *mut Runner {
     unsafe {
-        let r = runner(null_mut());
+        let r = runner(Dispatch::Direct(null_mut()));
         let mut count = 0usize;
         let mut capacity = 0usize;
         // Discover block boundaries in one traversal. Grow only before
@@ -173,18 +192,14 @@ pub unsafe extern "C" fn idris_rt_ordered_begin(
         }
         (*r).count = count;
         if count < 2 {
-            (*r).direct = (*r).pieces;
+            (*r).dispatch = Dispatch::Direct((*r).pieces);
             return r;
         }
         let shard = primary(slot, entry);
-        (*r).shard = shard;
-        let epoch = idris_rt_shard_submit_all(
+        let epoch = admitted(idris_rt_shard_submit_all(
             shard, count as u64, family, (*r).pieces.expose_provenance() as u64, size_of::<Piece>() as u64,
-        );
-        if epoch == 0 {
-            idris_rt_out_of_memory();
-        }
-        (*r).epoch = epoch;
+        ));
+        (*r).dispatch = Dispatch::Submitted(shard, epoch);
         r
     }
 }
@@ -195,15 +210,16 @@ pub unsafe extern "C" fn idris_rt_ordered_begin(
 pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
     unsafe {
         let Some(r) = r.as_mut() else { return null_mut() };
-        if r.shard.is_null() {
-            return core::mem::replace(&mut r.direct, null_mut());
-        }
+        let shard = match &mut r.dispatch {
+            Dispatch::Direct(piece) => return core::mem::replace(piece, null_mut()),
+            Dispatch::Worker(h) | Dispatch::Submitted(h, _) => *h,
+        };
         if r.token != 0 {
-            require(idris_rt_shard_publish(r.shard, r.token, 0, 0));
+            require(idris_rt_shard_publish(shard, r.token, 0, 0));
             r.token = 0;
         }
         let mut job = MaybeUninit::uninit();
-        if !idris_rt_shard_pull(r.shard, job.as_mut_ptr(), true) {
+        if !idris_rt_shard_pull(shard, job.as_mut_ptr(), true) {
             return null_mut();
         }
         let job = job.assume_init();
@@ -215,9 +231,7 @@ pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_ordered_finish(r: *mut Runner, nil: *mut u8) -> *mut u8 {
     unsafe {
-        if (*r).epoch != 0 {
-            require(idris_rt_shard_release((*r).shard, (*r).epoch));
-        }
+        (*r).dispatch.finish();
         let mut result = nil;
         let mut link = &raw mut result;
         for i in 0..(*r).count {
@@ -252,15 +266,16 @@ const _: () = assert!(
     && core::mem::offset_of!(Addressed, result) == 24
 );
 
-// The exclusive scope owns this exchange until the primary has joined.
-// Store one in the domain, eliminating per-invocation allocations.
+// The primary owns this exchange through completion. The certified
+// register leaf cannot call a service or otherwise reenter the exchange.
 pub(super) struct Exchange {
     runner: Runner,
     item: Addressed,
 }
 
-// The source supplies a logical home. Check it against the actual grant
-// before creating an obligation. No thief can claim a LOCAL request.
+// Idris indexes the service state before lending us a register. A logical
+// home without a worker keeps this pure computation with the owner. Every
+// submitted descriptor still requires its exact, non-transferable home.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_addressed_begin(
     slot: *mut *mut Runtime,
@@ -272,24 +287,23 @@ pub unsafe extern "C" fn idris_rt_addressed_begin(
 ) -> *mut Runner {
     unsafe {
         let shard = primary(slot, entry);
-        if home >= (*shard).count {
-            let why = b"service home outside admitted shard domain";
-            idris_rt_domain_refused(why.as_ptr(), why.len(), 0);
-        }
-        let epoch = super::idris_rt_shard_reserve(shard, 1, 0, 0);
-        if epoch == 0 {
-            idris_rt_out_of_memory();
-        }
         let exchange = (*(*slot)).service.get().cast::<Exchange>();
         let r = &raw mut (*exchange).runner;
         let item = &raw mut (*exchange).item;
-        item.write(Addressed { capture, value, _stop: 0, result: 0, _hole: 0, family });
-        r.write(Runner { shard, token: 0, epoch, pieces: item.cast(), count: 0, direct: null_mut() });
-        let descriptor = super::Descriptor {
-            token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
-            family, home, flags: super::pull::LOCAL, group: 0,
+        let dispatch = if home < (*shard).count {
+            Dispatch::Submitted(shard, admitted(super::idris_rt_shard_reserve(shard, 1, 0, 0)))
+        } else {
+            Dispatch::Direct(item.cast())
         };
-        require(super::idris_rt_shard_submit(shard, epoch, &descriptor) != 0);
+        item.write(Addressed { capture, value, _stop: 0, result: 0, _hole: 0, family });
+        if let Dispatch::Submitted(_, epoch) = dispatch {
+            let descriptor = super::Descriptor {
+                token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
+                family, home, flags: super::pull::LOCAL, group: 0,
+            };
+            require(super::idris_rt_shard_submit(shard, epoch.get(), &descriptor) != 0);
+        }
+        r.write(Runner { dispatch, token: 0, pieces: item.cast(), count: 0 });
         r
     }
 }
@@ -297,7 +311,7 @@ pub unsafe extern "C" fn idris_rt_addressed_begin(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_addressed_finish(r: *mut Runner) -> u64 {
     unsafe {
-        require(idris_rt_shard_release((*r).shard, (*r).epoch));
+        (*r).dispatch.finish();
         (*(*r).pieces.cast::<Addressed>()).result
     }
 }

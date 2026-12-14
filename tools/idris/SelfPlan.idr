@@ -7,6 +7,7 @@ import Data.String
 import Language.JSON
 import Manifest
 import System
+import System.Directory
 import System.File
 
 %default covering
@@ -20,11 +21,13 @@ invoke args = do
 stem : String -> String
 stem name = pack (map (\c => if c == '.' then '/' else c) (unpack name))
 
+public export
 record Sources where
   constructor Declared
   name, dir : String
   files, imports : List String
 
+export
 readSources : String -> JSON -> IO Sources
 readSources name info = do
   let path = manifest name
@@ -53,14 +56,23 @@ collect path done name = do
 
 -- The pipeline and emitter share a source directory. Snapshot only the
 -- declared files, so a local source cannot shadow an installed dependency.
-copySources : String -> String -> Sources -> IO ()
-copySources dir dest pkg = do
+export
+copyDeclared : String -> String -> String -> List String -> IO ()
+copyDeclared dir src dest files = do
   let archive = dir ++ "/sources.tar"
-      src = location pkg.name ++ "/" ++ pkg.dir
   invoke ["mkdir", "-p", dest]
-  invoke (["tar","-chf",archive,"-C",src] ++ map (++ ".idr") pkg.files)
+  invoke (["tar","-chf",archive,"-C",src] ++ files)
   invoke ["tar","-xf",archive,"-C",dest]
   invoke ["rm",archive]
+
+export
+copySources : String -> String -> Sources -> IO ()
+copySources dir dest pkg =
+  copyDeclared dir (location pkg.name ++ "/" ++ pkg.dir) dest (map (++ ".idr") pkg.files)
+
+snapshot : String -> String -> Sources -> IO ()
+snapshot dir dest pkg = do
+  copySources dir dest pkg
   Right () <- writeFile (dir ++ "/" ++ pkg.name ++ ".interfaces")
                          (unlines (sort (map (++ ".ttc") pkg.files)))
     | Left err => die (show err)
@@ -74,6 +86,7 @@ writePlan path rows = do
 export
 freeze : String -> IO ()
 freeze dir = do
+  True <- changeDir (dir ++ "/source") | False => die ("missing source snapshot in " ++ dir)
   let name = "idris-llvm-front"
       path = manifest name
   info <- packageInfo path
@@ -81,7 +94,7 @@ freeze dir = do
   Just (JString exe) <- pure (lookup "executable" info) | _ => die ("missing executable in " ++ path)
   Just (JString main) <- pure (lookup "main" info) | _ => die ("missing main in " ++ path)
   unless (elem (stem main) front.files) $ die ("undeclared main in " ++ path)
-  copySources dir (dir ++ "/src/" ++ exe) front
+  snapshot dir (dir ++ "/src/" ++ exe) front
   let flags = concatMap (\dep => if dep == "base" then [] else ["-p",dep]) front.imports
   writePlan (dir ++ "/plan") [unwords (exe :: (stem main ++ ".idr") :: flags)]
   -- The implicit standard libraries and the published client libraries
@@ -90,7 +103,7 @@ freeze dir = do
   packages <- foldlM (collect []) [] roots
   rows <- for (reverse packages) $ \pkg => do
     let dest = dir ++ "/packages/" ++ pkg.name
-    copySources dir (dest ++ "/" ++ pkg.dir) pkg
+    snapshot dir (dest ++ "/" ++ pkg.dir) pkg
     invoke ["cp", manifest pkg.name, dest]
     pure pkg.name
   writePlan (dir ++ "/packages.plan") rows

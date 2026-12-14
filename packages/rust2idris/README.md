@@ -26,10 +26,11 @@ stock="$toolchain/idris2/bin/idris2"
 
 ## Poll, wait and cancel on both hosts
 
-The [timer client](examples/wake/Main.idr) polls a future which wakes itself during its first poll, awaits a one-millisecond timer and cancels a long timer. With the compiler and runtime built, run the following from the same shell.
+The [timer client](examples/wake/Main.idr) polls a future which wakes itself during its first poll, awaits a one-millisecond timer and cancels a long timer. After `./dev build` in the repository root, run the following from the same shell.
 
 ```sh
-export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_RUNTIME_DIR="$root/build/dev/runtime"
+hosted=$(cd "$root/build/hosted/current" && pwd -P)
+export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_HOSTED="$hosted" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
 "$cli" generate --host both --manifest "$project/examples/wake/project/RustImports.toml" --out "$work/wake"
 "$cli" verify --out "$work/wake"
 mkdir "$work/client"
@@ -37,7 +38,7 @@ cp "$project/examples/wake/Main.idr" "$work/client/"
 cd "$work/client"
 sh "$work/wake/upstream/with-package.sh" "$stock" --cg chez --total -Werror -p rust-timers -o wake-host Main.idr
 sh "$work/wake/upstream/with-package.sh" build/exec/wake-host
-"$root/compiler/front/build/exec/idris-llvm" --prefix "$root/build/idris2" \
+"$hosted/exec/idris-llvm" --prefix "$hosted/prefix" \
   --rust-package "$work/wake" --total --checked Main.idr -o wake
 ./wake
 cd "$project"

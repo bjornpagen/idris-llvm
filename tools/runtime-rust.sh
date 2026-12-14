@@ -9,7 +9,12 @@ out=$1
 ar=$2
 shift 2
 RUSTC=$(project_rustc) || { echo 'Run tools/bootstrap.sh rust first' >&2; exit 1; }
-export RUSTC CARGO_HOME="$toolchain/cargo" CARGO_TARGET_DIR="$out/cargo"
+# Reuse Cargo's own build graph across publications. Guard the copy out
+# too, since the checked and release builds use the same Cargo filename.
+export RUSTC CARGO_HOME="$toolchain/cargo" CARGO_TARGET_DIR="$dev_prefix/runtime/rust/cargo"
+mkdir -p "$CARGO_TARGET_DIR"
+exec 9< "$CARGO_TARGET_DIR"
+lock_directory 9 || { echo "runtime build in progress in $dev_prefix" >&2; exit 75; }
 cargo=${RUSTC%/*}/cargo
 host=$("$RUSTC" -vV | sed -n 's/^host: //p')
 cd "$root/runtime/rust"

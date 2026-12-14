@@ -15,7 +15,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/array-kernel.XXXXXXXX")
 echo "Artifacts in $work"
 api=$(basename "$("$tc/idris2/bin/idris2" --libdir)")
 export IDRIS2_PREFIX="$tc/idris2"
-export IDRIS2_PACKAGE_PATH="$root/build/idris2-host/$api:$tc/idris2/$api"
+devices=$(cd "$root/build/hosted/devices" && pwd -P)
+export IDRIS2_PACKAGE_PATH="$devices/host/$api:$tc/idris2/$api"
 "$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$here/resident_projection.ipkg"
 cd "$work"

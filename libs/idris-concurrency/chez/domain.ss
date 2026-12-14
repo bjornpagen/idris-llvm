@@ -167,18 +167,14 @@
 (define (idris-shard-fold-ordered transform step seed xs)
   (fold-left (lambda (acc x) ((step acc) x)) seed (idris-shard-map-ordered transform xs)))
 
-;; A single addressed invocation is a non-transferable descriptor. The
-;; requested home is checked against this exact domain before admission.
+;; A submitted invocation is non-transferable. It runs at the exact home.
 (define shard:reserve (foreign-procedure "idris_rt_shard_reserve" (void* unsigned-32 unsigned-32 unsigned-64) unsigned-64))
 (define shard:submit (foreign-procedure "idris_rt_shard_submit" (void* unsigned-64 void*) unsigned-64))
-(define (idris-shard-apply-at home transform value)
-  (let* ([domain (or (shard:current) (and (shard:program) ((shard:program))))]
-         [primary (shard:domain-primary domain)]
+(define (shard:submit-at domain home transform value)
+  (let* ([primary (shard:domain-primary domain)]
          [lock (shard:domain-lock domain)]
          [descriptor (shard:domain-scratch domain)]
          [answer (make-vector 1)])
-    (unless (< -1 home (shard:domain-width domain))
-      (error 'idris-shard-apply-at "service home outside admitted shard domain" home))
     (let ([epoch (shard:reserve primary 1 0 0)])
       (shard:check epoch 'shard:reserve)
       (with-mutex lock
@@ -194,3 +190,11 @@
       (with-mutex lock (shard:domain-roots-set! domain #f)))
     (let ([result (vector-ref answer 0)])
       (if (car result) (vector-ref (cdr result) 0) (raise (cdr result))))))
+
+;; The compiler has proved a pure register operation. Idris already selected
+;; the service slot and writes this result back to that same logical home.
+(define (idris-shard-apply-at home transform value)
+  (let ([domain (or (shard:current) (and (shard:program) ((shard:program))))])
+    (if (< home (shard:domain-width domain))
+        (shard:submit-at domain home transform value)
+        (transform value))))

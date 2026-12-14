@@ -11,6 +11,7 @@ import System.Directory
 import System.File
 import System.Escape
 import Manifest
+import SelfPlan
 import Language.JSON
 import Native
 import Wasm
@@ -19,35 +20,49 @@ import Packages
 
 %default covering
 
--- The two compilers have distinct formats for installed modules.
-data Host = Seed | Native
+-- The installed package description omits module membership and checking
+-- options. Keep these inputs and the compiler identity with its interfaces.
+record Recipe where
+  constructor CheckedBy
+  format, inputs, sha : String
 
-data Product = Configure | Runtime | MetalRunner | Install Host String
-             | Compiler | Proofs | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
+data Program = Compiler | Proofs
+data Package = Library String | Executable Program
+
+packageName : Package -> String
+packageName (Library name) = name
+packageName (Executable Compiler) = "idris-llvm-front"
+packageName (Executable Proofs) = "idris-llvm-uop"
+
+data Product = Configure | Runtime | MetalRunner | Seed (List String) (List Program)
+             | Install String | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
 
 record Environment where
   constructor Env
-  root, api, scratch, timeout, preset : String
+  root, api, scratch, timeout, output, previous, runtimeDir : String
   core : List String
 
 stock : Environment -> String
 stock cfg = cfg.root ++ "/.toolchain/idris2"
 
-store : Environment -> Host -> String
-store cfg Seed = cfg.root ++ "/build/idris2-host"
-store cfg Native = cfg.root ++ "/build/idris2"
+hostStore : Environment -> String
+hostStore cfg = cfg.output ++ "/host"
 
+nativeStore : Environment -> String
+nativeStore cfg = cfg.output ++ "/prefix"
+
+-- A fresh prefix excludes withdrawn packages and older installed versions.
 seed : Environment -> List String
 seed cfg =
-  let host = store cfg Seed
+  let host = hostStore cfg
       base = stock cfg ++ "/" ++ cfg.api in
   ["env", "IDRIS2_PREFIX=" ++ host, "IDRIS2_DATA=" ++ base ++ "/support",
    "IDRIS2_LIBS=" ++ base ++ "/lib",
    "IDRIS2_PACKAGE_PATH=" ++ host ++ "/" ++ cfg.api ++ ":" ++ base,
    stock cfg ++ "/bin/idris2", "--quiet"]
 
-compiler : String
-compiler = "compiler/front/build/exec/idris-llvm"
+compiler : Environment -> String
+compiler cfg = cfg.output ++ "/exec/idris-llvm"
 
 property : String -> String -> IO JSON
 property key path = do
@@ -55,10 +70,14 @@ property key path = do
   Just val <- pure (lookup key fields) | _ => die ("missing " ++ key ++ " in " ++ path)
   pure val
 
-field : String -> String -> IO String
-field key path = do
-  JString value <- property key path | _ => die ("expected text for " ++ key ++ " in " ++ path)
+textField : String -> String -> JSON -> IO String
+textField path key info = do
+  JObject fields <- pure info | _ => die path
+  Just (JString value) <- pure (lookup key fields) | _ => die ("expected text for " ++ key ++ " in " ++ path)
   pure value
+
+field : String -> String -> IO String
+field key path = textField path key !(packageInfo path)
 
 setting : String -> String -> IO String
 setting key def = pure (fromMaybe def !(getEnv key))
@@ -75,19 +94,20 @@ environment = do
   core <- filter (/= "base") <$> traverse dependency deps
   preset <- setting "PRESET" "dev"
   unless (elem preset ["dev","release","lint"]) $ die ("unknown PRESET " ++ preset)
-  True <- setEnv "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/" ++ preset ++ "/runtime") True
-     | False => die "cannot set runtime directory"
-  pure $ Env root ("idris2-" ++ version) work clock preset core
+  output <- setting "IDRIS_LLVM_HOSTED" ""
+  previous <- setting "IDRIS_LLVM_PREVIOUS" ""
+  runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/" ++ preset ++ "/runtime")
+  pure $ Env root ("idris2-" ++ version) work clock output previous runtime core
 
 exec : Environment -> List String -> IO ()
 exec cfg argv = do
   code <- System.runProcessingOutput putStr (escapeCmd ([cfg.timeout, "3600"] ++ argv))
   unless (code == 0) $ die ("command failed (" ++ show code ++ ") " ++ escapeCmd argv)
 
-directory : Environment -> Host -> String -> IO String
-directory cfg which lib = do
-  version <- field "version" (manifest lib)
-  pure (store cfg which ++ "/" ++ cfg.api ++ "/" ++ lib ++ "-" ++ version)
+packageDir : Environment -> String -> JSON -> IO String
+packageDir cfg lib info = do
+  version <- textField (manifest lib) "version" info
+  pure ("/" ++ cfg.api ++ "/" ++ lib ++ "-" ++ version)
 
 verify : String -> String -> IO ()
 verify path name = do
@@ -95,93 +115,155 @@ verify path name = do
   unless (actual == name) $
     die ("invalid package " ++ path)
 
--- Stage one whole package. Never merge yesterday's modules into its result.
--- An installation failure leaves the live version intact.
-publish : Environment -> String -> String -> IO ()
-publish cfg fresh dest = do
-  let old = cfg.scratch ++ "/previous"
-  prior <- exists dest
-  when prior $ exec cfg ["mv",dest,old]
-  (_,status) <- System.run (escapeCmd ["mv",fresh,dest])
-  unless (status == 0) $ do
-    when prior $ exec cfg ["mv",old,dest]
-    die ("cannot install " ++ dest)
-  when prior $ exec cfg ["rm","-rf",old]
+recipe : Environment -> List String -> IO Recipe
+recipe cfg names = do
+  Just sha <- getEnv "IDRIS_LLVM_SHA256" | _ => die "missing SHA-256"
+  let files = ".toolchain/idris2/provenance.json" :: map manifest names
+  (inputs,0) <- System.Escaped.run ([cfg.timeout,"60",sha] ++ files)
+    | _ => die "cannot identify seed manifests"
+  (ttc,0) <- System.Escaped.run ([cfg.timeout,"60"] ++ seed cfg ++ ["--ttc-version"])
+    | _ => die "cannot identify seed interface format"
+  pure (CheckedBy (trim ttc) inputs sha)
 
-install : Environment -> Host -> String -> IO ()
-install cfg host name = do
-  dest <- directory cfg host name
+validLine : String -> Bool
+validLine line =
+  case words line of
+    [key,_] => length key == 64 && all isHexDigit (unpack key)
+    _ => False
+
+-- Only declared modules can be local. An emitter import therefore names
+-- the installed pipeline, even though their source directories coincide.
+projectFile : Environment -> Sources -> IO String
+projectFile cfg pkg = do
   let stage = cfg.scratch ++ "/install"
-  putStrLn ("Installing " ++ dest)
-  exec cfg ["mkdir","-p",stage,store cfg host ++ "/" ++ cfg.api]
-  cmd <- case host of
-    Seed => pure $ seed cfg ++ ["--build-dir",stage ++ "/objects","--output-dir",stage ++ "/bin","--install",manifest name]
-    Native => do
-      file <- if elem name ["prelude","base"]
-         then do
-           let local = stage ++ "/" ++ name
-           exec cfg ["cp","-R",stock cfg ++ "/src/libs/" ++ name,local]
-           exec cfg ["rm","-rf",local ++ "/build"]
-           pure (local ++ "/" ++ name ++ ".ipkg")
-         else pure (manifest name)
-      pure [compiler, "--prefix", store cfg Native, "--install-pkg",file]
-  exec cfg (["env", "DESTDIR=" ++ stage] ++ cmd)
-  verify (stage ++ dest) name
-  publish cfg (stage ++ dest) dest
+      project = stage ++ "/src"
+  copySources stage (project ++ "/" ++ pkg.dir) pkg
+  exec cfg ["cp",manifest pkg.name,project]
+  pure (project ++ "/" ++ pkg.name ++ ".ipkg")
+
+restore : Environment -> Recipe -> Sources -> String -> String -> IO ()
+restore cfg plan pkg suffix objects = do
+  let dest = cfg.previous ++ suffix
+      prior = dest ++ "/.seed"
+  unless (null cfg.previous) $ when !(exists prior) $ do
+    Right marker <- readFile prior | Left err => die (show err)
+    unless (not (null marker) && all validLine (lines marker)) $
+      die ("invalid seed installation: " ++ dest)
+    when (marker == plan.inputs) $ do
+      let files = concatMap (\f => [f ++ ".ttc", f ++ ".ttm"]) pkg.files
+      copyDeclared cfg.scratch (dest ++ "/" ++ plan.format)
+                         (objects ++ "/ttc/" ++ plan.format) files
+
+complete : Environment -> Recipe -> String -> IO ()
+complete cfg plan dest = do
+  let path = dest ++ "/.seed"
+  Right () <- writeFile path plan.inputs | Left err => die (show err)
+  exec cfg [plan.sha,"--check","--status",path]
+
+buildSeed : Environment -> Recipe -> Package -> IO ()
+buildSeed cfg plan action = do
+  let name = packageName action
+      stage = cfg.scratch ++ "/install"
+      suffix = case action of
+        Executable Compiler => "/exec"
+        Executable Proofs => "/check"
+        Library _ => ""
+      objects = case action of
+        Library _ => stage ++ "/objects"
+        Executable _ => cfg.output ++ suffix
+  info <- packageInfo (manifest name)
+  pkg <- readSources name info
+  source <- projectFile cfg pkg
+  let command = seed cfg ++ ["-Xcheck-hashes","--build-dir",objects,"--output-dir",objects]
+  case action of
+    Library _ => do
+      dir <- packageDir cfg name info
+      let dest = hostStore cfg ++ dir
+      restore cfg plan pkg ("/host" ++ dir) objects
+      exec cfg (command ++ ["--install",source])
+      verify dest name
+      complete cfg plan dest
+    Executable program => do
+      restore cfg plan pkg (suffix ++ "/ttc") objects
+      exec cfg (command ++ ["--build",source])
+      case program of
+        Compiler => exec cfg ["sh","tools/chez-support.sh",objects ++ "/idris-llvm_app"]
+        Proofs => exec cfg [objects ++ "/uop-check"]
+      complete cfg plan (objects ++ "/ttc")
+  exec cfg ["rm","-rf",stage]
+
+-- Native interfaces have a distinct wire format. Always build their
+-- declared sources in an empty directory and replace the installation.
+install : Environment -> String -> IO ()
+install cfg name = do
+  info <- packageInfo (manifest name)
+  suffix <- packageDir cfg name info
+  let stage = cfg.scratch ++ "/install"
+      dest = nativeStore cfg ++ suffix
+  source <- projectFile cfg !(readSources name info)
+  exec cfg ["mkdir","-p",nativeStore cfg ++ "/" ++ cfg.api]
+  exec cfg [compiler cfg,"--prefix",nativeStore cfg,"--install-pkg",source]
+  verify dest name
   exec cfg ["rm","-rf",stage]
 
 execute : Environment -> Product -> IO ()
 execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
-execute cfg Runtime = Native.runtime cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
-execute cfg MetalRunner = Native.metal cfg.root (cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime") cfg.timeout (exec cfg)
-execute cfg (Install host name) = install cfg host name
-execute cfg Compiler = do
-  exec cfg (seed cfg ++ ["--build","compiler/front/idris-llvm-front.ipkg"])
-  exec cfg ["sh","tools/chez-support.sh",compiler ++ "_app"]
-execute cfg Proofs = do
-  exec cfg (seed cfg ++ ["--build","compiler/uop/idris-llvm-uop.ipkg"])
-  exec cfg ["compiler/uop/build/exec/uop-check"]
+execute cfg Runtime = Native.runtime cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
+execute cfg MetalRunner = Native.metal cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
+execute cfg (Seed names programs) = do
+  unless (cfg.output == cfg.scratch ++ "/hosted") (die "missing private package directory")
+  exec cfg ["mkdir","-p",hostStore cfg ++ "/" ++ cfg.api]
+  inputs <- recipe cfg names
+  traverse_ (buildSeed cfg inputs . Library) names
+  for_ programs $ \program => do
+    let pkg = Executable program
+    (root,0) <- System.Escaped.run [cfg.timeout,"60",inputs.sha,manifest (packageName pkg)]
+      | _ => die "cannot identify seed executable"
+    buildSeed cfg ({ inputs $= (++ root) } inputs) pkg
+execute cfg (Install name) = install cfg name
 execute cfg ArchiveContracts = do
-  True <- ArchiveTest.run [cfg.root ++ "/build/" ++ cfg.preset ++ "/runtime/libidris_rt.a"]
+  True <- ArchiveTest.run [cfg.runtimeDir ++ "/libidris_rt.a"]
     | False => die "runtime archive contracts failed"
   pure ()
 execute cfg VerifyPrefix = do
+  when (null cfg.output) (die "missing hosted compiler; run ./dev build")
   for_ (["prelude","base"] ++ cfg.core ++ ["idris-hash","idris-json"]) $ \name => do
-    dest <- directory cfg Native name
-    verify dest name
+    suffix <- packageDir cfg name !(packageInfo (manifest name))
+    verify (nativeStore cfg ++ suffix) name
 execute cfg SelfHost = do
   code <- System.runProcessingOutput putStr "sh tools/self.sh"
   unless (code == 0) $ die "self-hosting failed"
 execute cfg WasmClient = do
-  True <- Wasm.run [compiler,store cfg Native] | False => die "Wasm64 contracts failed"
+  True <- Wasm.run [compiler cfg,nativeStore cfg] | False => die "Wasm64 contracts failed"
   pure ()
 
 plan : Environment -> String -> Maybe (List Product)
 plan cfg target =
-  let core = map (Install Seed) cfg.core
+  let core = cfg.core
       deps = ["idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
-      local = map (Install Native) (["prelude","base"] ++ cfg.core ++ ["idris-hash","idris-json"])
-      hosted = core ++ map (Install Seed) deps ++ [Install Seed "idris-json", Compiler]
-      build = [Configure, Runtime] ++ hosted ++ local in
+      local = map Install (["prelude","base"] ++ core ++ ["idris-hash","idris-json"])
+      hosted = core ++ deps ++ ["idris-json"]
+      build = [Configure, Runtime, Seed hosted [Compiler]] ++ local in
   case target of
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
     "metal-run" => Just [Configure, MetalRunner]
-    "devices" => Just (core ++ map (Install Seed) ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"])
+    "devices" => Just [Seed (core ++ ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"]) []]
     "compiler" => Just build
-    "uop-check" => Just (core ++ [Proofs])
+    "uop-check" => Just [Seed core [Proofs]]
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
-    "test" => Just (build ++ [Proofs,ArchiveContracts,WasmClient])
+    "test" => Just ([Configure,Runtime,Seed hosted [Compiler,Proofs]] ++ local ++ [ArchiveContracts,WasmClient])
     "wasm-test" => Just (build ++ [WasmClient])
-    "self" => Just ([Configure, Runtime] ++ hosted ++ [SelfHost])
+    "self" => Just [Configure, Runtime, Seed hosted [Compiler], SelfHost]
     _ => Nothing
 
 export
 hostCommand : IO (List String)
 hostCommand = do
   cfg <- environment
+  when (null cfg.output) (die "missing hosted packages")
   pure ([cfg.timeout,"300"] ++ seed cfg)
 
 export

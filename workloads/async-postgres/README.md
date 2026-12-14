@@ -12,7 +12,7 @@ Build and publish the native compiler with `./dev self` from the checkout root. 
 
 ```sh
 set -eu
-export IDRIS_LLVM_RUNTIME_DIR="$root/build/dev/runtime"
+use_native_compiler
 trap 'pg_ctl -D "$work/data" -m fast -w stop' EXIT
 mkdir -m 700 "$work/socket"
 initdb -D "$work/data" -U idr --auth-local=trust --auth-host=reject --no-locale --encoding=UTF8

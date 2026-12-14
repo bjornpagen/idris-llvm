@@ -9,21 +9,23 @@ set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+hosted=$(cd "$REPO_ROOT/build/hosted/current" && pwd -P)
+export IDRIS_LLVM_ROOT="$REPO_ROOT" IDRIS_LLVM_RUNTIME_DIR="$hosted/runtime"
 
 WL_DIR="$REPO_ROOT/workloads/gemma_gather"
 BUILD_DIR="$WL_DIR/build"
 
 export CHEZ="$REPO_ROOT/.toolchain/chez/bin/scheme"
 export PATH="$REPO_ROOT/.toolchain/chez/bin:$PATH"
-export IDRIS2_PREFIX="$REPO_ROOT/build/idris2-host"
+export IDRIS2_PREFIX="$hosted/host"
 export IDRIS2_DATA="$REPO_ROOT/.toolchain/idris2/idris2-0.8.0/support"
 export IDRIS2_LIBS="$REPO_ROOT/.toolchain/idris2/idris2-0.8.0/lib"
-export IDRIS2_PACKAGE_PATH="$REPO_ROOT/build/idris2-host/idris2-0.8.0:$REPO_ROOT/.toolchain/idris2/idris2-0.8.0"
+export IDRIS2_PACKAGE_PATH="$hosted/host/idris2-0.8.0:$REPO_ROOT/.toolchain/idris2/idris2-0.8.0"
 
 IDRIS2="$REPO_ROOT/.toolchain/idris2/bin/idris2"
-COMPILER="$REPO_ROOT/compiler/front/build/exec/idris-llvm"
+COMPILER="$hosted/exec/idris-llvm"
 OBJDUMP="$REPO_ROOT/.toolchain/llvm/bin/llvm-objdump"
-SHARD_LIB="$REPO_ROOT/build/dev/runtime/libidris_rt.a"
+SHARD_LIB="$hosted/runtime/libidris_rt.a"
 
 run_to() {
   sec="$1"
@@ -82,7 +84,7 @@ echo "=== [2/8] Idris 2 QTT Positive & Negative Linearity Checks ==="
 echo ""
 echo "=== [3/8] Compile GemmaGather.idr and capture gemma_gather.uirm ==="
 mkdir -p "$BUILD_DIR"
-run_to 120 "$COMPILER" --source-dir "$WL_DIR" --save-request="$BUILD_DIR/gemma_gather.uirm" \
+run_to 120 "$COMPILER" --prefix "$hosted/prefix" --source-dir "$WL_DIR" --save-request="$BUILD_DIR/gemma_gather.uirm" \
   "$WL_DIR/GemmaGather.idr" -o "$BUILD_DIR/gemma_standalone"
 ls -lh "$BUILD_DIR/gemma_gather.uirm"
 

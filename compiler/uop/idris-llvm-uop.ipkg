@@ -25,6 +25,7 @@ modules
   , UOp.Contract
   , UOp.Rust
   , UOp.Codec
+  , UOp.Request
   , UOp.Decide
   , UOp.DecideTest
   , UOp.Eval
@@ -47,6 +48,8 @@ modules
   , UOp.Schedule.CostModel
   , UOp.Schedule.Apply
   , UOp.Schedule.Search
+  , UOp.Schedule.Contraction
+  , UOp.Schedule.Physical
   , UOp.Schedule.Test
   , UOp.Pass.STTables
   , UOp.Pass.STDbm
@@ -71,8 +74,10 @@ modules
   , UOp.Pass.InlineCaf
   , UOp.Pass.InlineEnv
   , UOp.Pass.InlineFuse
+  , UOp.Pass.Demand
   , UOp.Pass.InlineSpec
   , UOp.Pass.Inline
+  , UOp.Pass.Transition
   , UOp.Pass.Zone
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
@@ -101,6 +106,11 @@ modules
   , UOp.Pass.TailTrmc
   , UOp.Pass.TailTrmcTest
   , UOp.Pass.Tail
+  , UOp.Pass.FoldState
+  , UOp.Pass.FoldWorker
+  , UOp.Pass.FoldPlan
+  , UOp.Pass.DirectResult
+  , UOp.Pass.Counted
   , UOp.Pass.FrameTransform
   , UOp.Pass.FrameCycles
   , UOp.Pass.Pipeline
@@ -124,6 +134,7 @@ modules
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
   , UOp.Emit.LLVM.Ordered
+  , UOp.Emit.LLVM.Contraction
   , UOp.Emit.LLVM.Module
   , UOp.Emit.Wasm
   , UOp.Emit.GpuCommon

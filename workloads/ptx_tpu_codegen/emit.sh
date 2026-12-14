@@ -30,8 +30,12 @@ fi
 
 VERSION="$(awk '$1=="version" {print $3; exit}' "${STOCK}/src/libs/prelude/prelude.ipkg")"
 API="idris2-${VERSION}"
-HOST_PKG_DIR="${REPO_ROOT}/build/idris2-host/${API}"
 PRIV_PKG_DIR="${PKG_PREFIX}/${API}"
+if devices=$(cd "${REPO_ROOT}/build/hosted/devices" 2>/dev/null && pwd -P); then
+  HOST_PKG_DIR="${devices}/host/${API}"
+else
+  HOST_PKG_DIR="${PRIV_PKG_DIR}"
+fi
 
 mkdir -p "${BUILD_ROOT}/uop-subset" "${BUILD_ROOT}/gen" "${PRIV_PKG_DIR}" "${OUT_DIR}"
 rm -f "${OUT_DIR}"/*.ptx "${OUT_DIR}"/*.ptx.o "${OUT_DIR}"/*.mlir "${OUT_DIR}"/*.refusal.txt "${OUT_DIR}"/*.log "${OUT_DIR}/manifest.tsv"
@@ -50,7 +54,7 @@ run_idris() {
   "${IDRIS2_BIN}" --quiet "$@"
 }
 
-# 1. Ensure idris-linear and idris-array exist (reuse build/idris2-host if
+# 1. Ensure idris-linear and idris-array exist (reuse device packages if
 #    present; otherwise install into our private build/pkg prefix).
 T0="$(now_sec)"
 if [ ! -f "${HOST_PKG_DIR}/idris-linear-0.1.0/idris-linear.ipkg" ] && \

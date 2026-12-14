@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
+import { realpathSync } from "node:fs"
 import { delimiter, join, resolve } from "node:path"
 
 export const defaultRoot = () => process.env["IDRIS_LLVM_ROOT"] ?? resolve(import.meta.dirname, "../../..")
 
 export function toolchain(root: string, source: string, packages: readonly string[]) {
-  const checker = join(root, "compiler/front/build/exec/idris-llvm")
-  const args = ["--source-dir", source, "--prefix", join(root, "build/idris2"),
+  const hosted = realpathSync(join(root, "build/hosted/current"))
+  const checker = join(hosted, "exec/idris-llvm")
+  const args = ["--source-dir", source, "--prefix", join(hosted, "prefix"),
     ...packages.flatMap(p => ["-p", p])]
   const env = {
     ...process.env, IDRIS_LLVM_ROOT: root,
+    IDRIS_LLVM_HOSTED: hosted, IDRIS_LLVM_RUNTIME_DIR: join(hosted, "runtime"),
     PATH: join(root, ".toolchain/chez/bin") + delimiter + process.env["PATH"]
   }
   return { source, checker, args, env }

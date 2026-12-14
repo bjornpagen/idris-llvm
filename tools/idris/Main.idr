@@ -55,9 +55,11 @@ dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ("test" :: args) = do
   let Right () = testOptions args | Left msg => die msg
   runBuild "test"
-  unless (elem "--filter" args) $ require (PackageTest.run "compiler/front/build/exec/idris-llvm" "build/idris2")
-  contracts (["--suite","tests","--compiler","compiler/front/build/exec/idris-llvm",
-              "--prefix","build/idris2","--checked"] ++ args)
+  Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => die "missing private compiler"
+  let compiler = dir ++ "/exec/idris-llvm"
+      packages = dir ++ "/prefix"
+  unless (elem "--filter" args) $ require (PackageTest.run compiler packages)
+  contracts (["--suite","tests","--compiler",compiler,"--prefix",packages,"--checked"] ++ args)
 dispatch [goal] = runBuild goal
 dispatch _ = usage >> exitFailure
 

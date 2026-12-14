@@ -85,13 +85,15 @@ for name in cmake ninja chez llvm sysroot simdjson; do
   fi
 done
 for path in "${idris_llvm#"$root"/}" \
-            "compiler/uop/build/exec/uop-check"; do
+            "build/hosted/proofs/check/uop-check"; do
+  [ -n "$path" ] || { echo "hosted compiler: not built"; continue; }
   if [ -f "$root/$path" ]; then echo "$path: built"; else echo "$path: not built"; fi
 done
 # The two hosts install different packages. List what each actually
 # finished installing, including the version, so stale installs are visible.
 for prefix in "$host_prefix" "$checkout_prefix"; do
   packages=
+  [ -n "$prefix" ] || continue
   for file in "$prefix"/idris2-*/*/*.ipkg; do
     [ -f "$file" ] || continue
     dir=${file%/*}

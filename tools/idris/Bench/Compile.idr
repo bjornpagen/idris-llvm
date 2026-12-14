@@ -68,11 +68,13 @@ compiler root cid = do
       pure (Rust rustc ["--edition=2024","-Copt-level=3","-Ctarget-cpu=native","-Clto=fat",
                         "-Ccodegen-units=1","-Cpanic=abort","-Clinker=" ++ clang])
     "chez" => do
+      generation <- environment "IDRIS_LLVM_HOSTED"
       info <- packageInfo (tc ++ "/idris2/src/libs/prelude/prelude.ipkg")
       Just (JString ver) <- pure (lookup "version" info) | _ => die "missing prelude version"
       let api = "/idris2-" ++ ver
+          local = if null generation then "" else generation ++ "/host" ++ api ++ ":"
       pure (Chez (tc ++ "/idris2") (tc ++ "/chez/bin/scheme")
-                 (root ++ "/build/idris2-host" ++ api ++ ":" ++ tc ++ "/idris2" ++ api))
+                 (local ++ tc ++ "/idris2" ++ api))
     _ => die ("unknown benchmark compiler " ++ cid)
 
 chezFlags, emitFlags : List String

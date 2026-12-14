@@ -14,26 +14,68 @@ esac
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_NCPU="$ncpu"
 export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR
-work=$(mktemp -d "${TMPDIR:-/tmp}/idris-dev.XXXXXXXX")
+
+# Narrower targets must not replace the compiler with a partial package tree.
+store=$root/build/hosted
+case "${1-}" in
+  compiler|build|test|wasm-test) product=current ;;
+  contractions|devices) product=devices ;;
+  uop-check) product=proofs ;;
+  *) product= ;;
+esac
+published() {
+  if [ -L "$store/$product" ]; then (cd "$store/$product" && pwd -P); fi
+}
+tmp=${TMPDIR:-/tmp}
+if [ -n "$product" ]; then
+  mkdir -p "$store"
+  tmp=$store
+  IDRIS_LLVM_PREVIOUS=$(published)
+elif [ "${1-}" = self ]; then
+  IDRIS_LLVM_PREVIOUS=${IDRIS_LLVM_HOSTED:-}
+fi
+work=$(mktemp -d "$tmp/idris-dev.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
 export IDRIS_LLVM_WORK="$work"
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 export IDRIS_LLVM_SHA256="$sha256_tool"
+if [ -n "$product" ] || [ "${1-}" = self ]; then
+  mkdir -p "$work/hosted"
+  export IDRIS_LLVM_PREVIOUS IDRIS_LLVM_HOSTED="$work/hosted"
+  export IDRIS_LLVM_RUNTIME_DIR="$work/hosted/runtime"
+elif [ "${1-}" = runtime ] || [ "${1-}" = metal-run ] || [ "${1-}" = check-archive ]; then
+  export IDRIS_LLVM_RUNTIME_DIR="$dev_prefix/runtime"
+elif [ -n "${IDRIS_LLVM_HOSTED:-}" ]; then
+  export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$IDRIS_LLVM_HOSTED/runtime}"
+fi
+
 # A rebuild of the compiler always starts from the checked-out Idris source.
 # Other commands can use the tool installed with the last verified compiler.
 if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) &&
     native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ]; then
   export IDRIS_LLVM_TOOL="$release/client/dev"
-  "$IDRIS_LLVM_TOOL" "$@"
-  exit $?
+else
+  stock="$root/.toolchain/idris2/bin/idris2"
+  [ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
+  export IDRIS_LLVM_TOOL="$work/dev"
+  cp -R tools/idris/. "$work/"
+  mkdir -p "$work/Core"
+  cp compiler/checker/src/Core/ParallelCheck.idr "$work/Core/"
+  cp -R libs/idris-json/Language libs/idris-json/Text "$work/"
+  "$timeout_cmd" 180 "$stock" --quiet --build "$work/dev.ipkg"
 fi
-stock="$root/.toolchain/idris2/bin/idris2"
-[ -x "$stock" ] || { echo 'Run ./dev bootstrap first.' >&2; exit 1; }
-export IDRIS_LLVM_TOOL="$work/dev"
-cp -R tools/idris/. "$work/"
-mkdir -p "$work/Core"
-cp compiler/checker/src/Core/ParallelCheck.idr "$work/Core/"
-cp -R libs/idris-json/Language libs/idris-json/Text "$work/"
-"$timeout_cmd" 180 "$stock" --quiet --build "$work/dev.ipkg"
 "$IDRIS_LLVM_TOOL" "$@"
+[ -n "$product" ] || exit 0
+
+# Readers keep the physical path they opened. Serialize only the comparison
+# and pointer change, so an older writer cannot overwrite a newer result.
+exec 9< "$store"
+lock_directory 9 || { echo 'another build is publishing' >&2; exit 75; }
+[ "$(published)" = "$IDRIS_LLVM_PREVIOUS" ] ||
+  { echo "a newer $product build was published" >&2; exit 75; }
+run=$(mktemp -d "$store/run.XXXXXXXX")
+"${mv_tool:?need coreutils mv}" -Tf "$work/hosted" "$run"
+ln -s "${run##*/}" "$work/publish"
+"$mv_tool" -Tf "$work/publish" "$store/$product"
+exec 9<&-

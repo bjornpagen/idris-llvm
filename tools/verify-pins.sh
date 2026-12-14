@@ -211,7 +211,7 @@ check() {
       [ -x "$idris_llvm" ] && [ -s "$idris_llvm" ] && [ -s "${idris_llvm}_app/idris-llvm.so" ] ||
         fail "$idris_llvm or its compiler image is missing; run: ./dev build"
       check_support || exit 1
-      runtime=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
+      runtime=$IDRIS_LLVM_HOSTED/runtime
       for item in $runtime_inputs; do
         [ -s "$runtime/$item" ] || fail "$runtime/$item is missing or empty; run: ./dev runtime"
       done

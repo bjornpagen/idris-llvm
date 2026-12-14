@@ -10,32 +10,69 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$root/tools/toolchain.sh"
 : "${timeout_cmd:?$timeout_missing}"
 : "${mv_tool:?need coreutils mv}"
+: "${IDRIS_LLVM_HOSTED:?run ./dev build to publish the hosted compiler}"
+: "${sha256_tool:?need coreutils sha256sum}" "${sort_tool:?need coreutils sort}"
 last=${1-3}
 case "$#:$last" in 0:3|1:[123]) ;; *) echo "usage: tools/self.sh [1|2|3]" >&2; exit 2 ;; esac
 
 mkdir -p "$root/build/self"
+current_native() {
+  readlink "$root/build/self/native" || [ ! -L "$root/build/self/native" ]
+}
+parent=$(current_native)
 run=$(mktemp -d "$root/build/self/run.XXXXXXXX")
 echo "==> $run"
-mkdir "$run/src" "$run/stage0" "$run/client"
+mkdir "$run/src" "$run/stage0" "$run/client" "$run/source"
 ln -s "$toolchain" "$run/.toolchain"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
+runtime=$IDRIS_LLVM_HOSTED/runtime
 export IDRIS_LLVM_ROOT="$run" IDRIS_LLVM_RUNTIME_DIR="$run/build/dev/runtime"
 mkdir -p "$IDRIS_LLVM_RUNTIME_DIR/wasm64-unknown-unknown"
 export PATH="$chez_prefix/bin:$llvm_bin:$PATH"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
 
+# Compare the staged bytes too. Two reads of the live checkout alone
+# cannot detect an intervening edit that was copied and then undone.
+source_paths() {
+  printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh tools/idris/MetalProbe.m
+  find compiler libs tools/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
+    -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0
+}
+
+# Relative names make the same receipt meaningful in both directories.
+identity() (
+  export LC_ALL=C
+  cd "$1"
+  source_paths > "$run/paths"
+  xargs -0 "$sha256_tool" -z -- < "$run/paths" > "$run/hashes"
+  cd "$2"
+  find -L idris-llvm idris-llvm_app -type f -print0 > "$run/seed-paths"
+  xargs -0 "$sha256_tool" -z -- < "$run/seed-paths" >> "$run/hashes"
+  cd "$3"
+  for input in $runtime_inputs; do "$sha256_tool" -z -- "$input" >> "$run/hashes"; done
+  "$sort_tool" -z "$run/hashes" > "$run/sorted"
+  sum=$(sha256 < "$run/sorted")
+  printf '%s\n' "${sum%% *}"
+)
+
 snapshot() {
-  cp "$root/toolchain.lock.json" "$run/client/"
-  cp -R "$root/tools/idris" "$run/src/dev"
+  identity "$root" "$IDRIS_LLVM_HOSTED/exec" "$runtime" > "$run/identity"
+  tar -chf "$run/source.tar" --null -T "$run/paths"
+  tar -xf "$run/source.tar" -C "$run/source"
+  rm "$run/source.tar"
+  cp "$run/source/toolchain.lock.json" "$run/client/"
+  cp -R "$run/source/tools/idris" "$run/src/dev"
   mkdir "$run/src/dev/Core"
-  cp "$root/compiler/checker/src/Core/ParallelCheck.idr" "$run/src/dev/Core/"
+  cp "$run/source/compiler/checker/src/Core/ParallelCheck.idr" "$run/src/dev/Core/"
   "$root/tools/verify-pins.sh" lock llvm revision > "$run/client/expected"
   test -s "$run/client/expected"
-  cp "$root/tools/host.sh" "$run/"
+  cp "$run/source/tools/host.sh" "$run/"
   for input in $runtime_inputs; do
     cp "$runtime/$input" "$IDRIS_LLVM_RUNTIME_DIR/$input"
   done
   cp -RL "$idris_llvm" "${idris_llvm}_app" "$run/stage0/"
+  identity "$run/source" "$run/stage0" "$IDRIS_LLVM_RUNTIME_DIR" > "$run/staged"
+  cmp "$run/identity" "$run/staged" ||
+    { echo "staged files differ from the selected compiler inputs" >&2; exit 1; }
   # A native deployment left in the seed directory must never bootstrap itself.
   [ "$(head -c 2 "$run/stage0/idris-llvm")" = '#!' ] &&
     [ -s "$run/stage0/idris-llvm_app/idris-llvm.so" ] ||
@@ -135,15 +172,17 @@ client() (
 )
 
 # Publish the compiler, package tree and runtime together.
-publish() {
+publish() (
   ln -s stage3/prefix "$run/prefix"
   ln -s "${run##*/}/stage3" "$run/native"
+  exec 9< "$root/build/self"
+  lock_directory 9 || { echo "another self-host is publishing" >&2; exit 1; }
+  [ "$(current_native)" = "$parent" ] ||
+    { echo "another self-host already replaced the selected compiler" >&2; exit 1; }
   "$mv_tool" -Tf "$run/native" "$root/build/self/native"
-}
+)
 
 cd "$root"
-compiler_identity "$runtime" > "$run/identity"
-test -s "$run/identity"
 snapshot
 n=1
 while [ "$n" -le "$last" ]; do
@@ -155,7 +194,7 @@ compare
 prev=$run/stage3
 client
 cd "$root"
-compiler_identity "$runtime" > "$run/finished"
+identity "$root" "$IDRIS_LLVM_HOSTED/exec" "$runtime" > "$run/finished"
 cmp "$run/identity" "$run/finished" ||
   { echo "compiler inputs changed during self-hosting" >&2; exit 1; }
 publish

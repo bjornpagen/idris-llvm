@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/.." && pwd -P)
 [ "$#" -ge 1 ] || { echo "usage: $0 OUTPUT-DIRECTORY [PROVIDER.a ...]" >&2; exit 2; }
 out=$1
 shift
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
+runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:?run ./dev build}/runtime}
 version=$(awk '$1 == "version" {print $3; exit}' "$idris_export/libs/prelude/prelude.ipkg")
 stock="$idris_prefix/idris2-$version/lib/libidris2_support.a"
 triple=$(stamp_field "$llvm_prefix" triple)
