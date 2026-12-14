@@ -23,6 +23,7 @@ import Data.Nat
 import UOp.Proof.TensorCore
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
+import UOp.Types
 import UOp.TargetProofs
 
 %default total

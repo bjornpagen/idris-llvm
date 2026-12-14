@@ -185,9 +185,9 @@ materialize st home dbm sc key = do
 install : RwST s -> RegionId -> STDbm s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
 install st _ _ sc (PVar u) = do v <- resolveSt st u; pure (v,sc)
 install st h db sc (PConst c) = materialize st h db sc (PKConst c)
-install st h db sc (PCast op ty x) = do
+install st h db sc (PCast op ty x {scalar}) = do
   (u,next) <- install st h db sc x
-  materialize st h db next (PKCast op ty u)
+  materialize st h db next (PKCast op ty u {scalar})
 install st h db sc (PUnary op ty x {one}) = do
   (u,next) <- install st h db sc x
   materialize st h db next (PKAlu op ty [u] {size = one})

@@ -351,9 +351,21 @@ public export
 lookupClosSig : ClosEnv -> Nat -> Maybe ClosSig
 lookupClosSig env cid = listNth cid env
 
+-- Under CastTyping, only numeric narrowing into a machine integer
+-- reads a BigInt. A conversion producing a BigInt allocates a cell.
 public export
-scalarCast : Ty -> Ty -> Bool
-scalarCast a b = a /= TBig && b /= TBig
+scalarCast : CastOp -> Ty -> Bool
+scalarCast op t = case t of
+  TBig => False
+  TInt _ _ => op /= CastNumNarrow
+  _ => True
+
+public export
+0 floatCast : {t : Ty} -> (op : CastOp) -> IsArithFloat t -> scalarCast op t = True
+floatCast _ AFF16 = Refl
+floatCast _ AFBF16 = Refl
+floatCast _ AFF32 = Refl
+floatCast _ AFF64 = Refl
 
 public export
 0 CastDomain : CastOp -> Nat -> GuardCtx -> Type

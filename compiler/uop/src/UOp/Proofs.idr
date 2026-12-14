@@ -27,6 +27,8 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Props
+import UOp.Pass.InlineUtil
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -55,7 +57,20 @@ retiredOpcodesAbsent : (opFromCode 1 = Nothing, opFromCode 5 = Nothing,
                         opFromCode 33 = Nothing, opFromCode 36 = Nothing)
 retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
-||| One exhaustive argument covers the inventory and both codecs.
+||| These are structural facts about an opcode. Admission establishes
+||| definedness and permits only immediate operands to move as recipes.
+public export
+record ScalarFamily (o : Op) where
+  constructor Inert
+  pureKind : opMayHaveEffect o = False
+  noAlloc : opAllocates o = False
+  noRead : opReadsMutable o = False
+  noWrite : opWritesMemory o = False
+  noBarrier : opInvalidatesHeapReads o = False
+  noBlock : isBlockOp o = False
+
+||| One exhaustive argument covers the inventory, codecs and the facts
+||| used by hash-consing, inlining and GPU operation admission.
 public export
 record OpLaws (o : Op) where
   constructor CheckedOp
@@ -63,47 +78,55 @@ record OpLaws (o : Op) where
   printed : parseOpName (opName o) = Just o
   encoded : opFromCode (opCode o) = Just o
   reflexive : (opCode o == opCode o) = True
+  0 recipe : opCanHashCons o = True -> ScalarFamily o
+  0 device : opAllocates o = True -> gpuOpAllowed o = True -> o = OpAlloc
+
+0 inert : {o : Op} -> {auto 0 ok : opMayHaveEffect o = False} ->
+          {auto 0 a : opAllocates o = False} -> {auto 0 r : opReadsMutable o = False} ->
+          {auto 0 w : opWritesMemory o = False} -> {auto 0 b : opInvalidatesHeapReads o = False} ->
+          {auto 0 f : isBlockOp o = False} -> opCanHashCons o = True -> ScalarFamily o
+inert _ = Inert ok a r w b f
 
 public export
 opLaws : (o : Op) -> OpLaws o
-opLaws OpConst       = CheckedOp %search Refl Refl Refl
-opLaws OpAlu         = CheckedOp %search Refl Refl Refl
-opLaws OpCast        = CheckedOp %search Refl Refl Refl
-opLaws OpWhere       = CheckedOp %search Refl Refl Refl
-opLaws OpJump        = CheckedOp %search Refl Refl Refl
-opLaws OpSwitch      = CheckedOp %search Refl Refl Refl
-opLaws OpReturn      = CheckedOp %search Refl Refl Refl
-opLaws OpCall        = CheckedOp %search Refl Refl Refl
-opLaws OpTailCall    = CheckedOp %search Refl Refl Refl
-opLaws OpGuard       = CheckedOp %search Refl Refl Refl
-opLaws OpCrash       = CheckedOp %search Refl Refl Refl
-opLaws OpCon         = CheckedOp %search Refl Refl Refl
-opLaws OpField       = CheckedOp %search Refl Refl Refl
-opLaws OpTag         = CheckedOp %search Refl Refl Refl
-opLaws OpLambda      = CheckedOp %search Refl Refl Refl
-opLaws OpApply       = CheckedOp %search Refl Refl Refl
-opLaws OpMemoDelay   = CheckedOp %search Refl Refl Refl
-opLaws OpMemoForce   = CheckedOp %search Refl Refl Refl
-opLaws OpArrayBuild  = CheckedOp %search Refl Refl Refl
-opLaws OpArrayIndex  = CheckedOp %search Refl Refl Refl
-opLaws OpArrayView   = CheckedOp %search Refl Refl Refl
-opLaws OpRange       = CheckedOp %search Refl Refl Refl
-opLaws OpReduce      = CheckedOp %search Refl Refl Refl
-opLaws OpBarrier     = CheckedOp %search Refl Refl Refl
-opLaws OpAlloc       = CheckedOp %search Refl Refl Refl
-opLaws OpLoad        = CheckedOp %search Refl Refl Refl
-opLaws OpStore       = CheckedOp %search Refl Refl Refl
-opLaws OpExchange    = CheckedOp %search Refl Refl Refl
-opLaws OpArrayUpdate = CheckedOp %search Refl Refl Refl
-opLaws OpShuffle     = CheckedOp %search Refl Refl Refl
-opLaws OpDup         = CheckedOp %search Refl Refl Refl
-opLaws OpDrop        = CheckedOp %search Refl Refl Refl
-opLaws OpIsUnique    = CheckedOp %search Refl Refl Refl
-opLaws OpReset       = CheckedOp %search Refl Refl Refl
-opLaws OpReuse       = CheckedOp %search Refl Refl Refl
-opLaws OpHole        = CheckedOp %search Refl Refl Refl
-opLaws OpFrameOp     = CheckedOp %search Refl Refl Refl
-opLaws OpExtCall     = CheckedOp %search Refl Refl Refl
+opLaws OpConst       = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpAlu         = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpCast        = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpWhere       = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpJump        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpSwitch      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReturn      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCall        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpTailCall    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpGuard       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCrash       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCon         = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpField       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpTag         = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpLambda      = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpApply       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpMemoDelay   = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpMemoForce   = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayBuild  = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpArrayIndex  = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayView   = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpRange       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReduce      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpBarrier     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpAlloc       = CheckedOp %search Refl Refl Refl absurd (\_,_ => Refl)
+opLaws OpLoad        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpStore       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpExchange    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayUpdate = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpShuffle     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpDup         = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpDrop        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpIsUnique    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReset       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReuse       = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpHole        = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpFrameOp     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpExtCall     = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
 
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
@@ -189,69 +212,82 @@ decideArithFloatJust AFBF16 = Refl
 decideArithFloatJust AFF32  = Refl
 decideArithFloatJust AFF64  = Refl
 
-||| Soundness of `CastTyping` with respect to the verifier predicate `castTypesOk`.
+-- Projecting from the conversion and its result alone is exact once
+-- the input type is checked. In particular numeric narrowing into a
+-- machine integer must read a managed value, even if the output is dead.
 public export
-castTypingSound : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a b -> castTypesOk cop a b = True
-castTypingSound (CTZExt {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
-castTypingSound (CTSExt {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
-castTypingSound (CTTrunc {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w2 < widthBits w1) ok in Refl
-castTypingSound (CTSIToFP {flt = AFF16})  = Refl
-castTypingSound (CTSIToFP {flt = AFBF16}) = Refl
-castTypingSound (CTSIToFP {flt = AFF32})  = Refl
-castTypingSound (CTSIToFP {flt = AFF64})  = Refl
-castTypingSound (CTUIToFP {flt = AFF16})  = Refl
-castTypingSound (CTUIToFP {flt = AFBF16}) = Refl
-castTypingSound (CTUIToFP {flt = AFF32})  = Refl
-castTypingSound (CTUIToFP {flt = AFF64})  = Refl
-castTypingSound (CTFPToSI {flt = AFF16})  = Refl
-castTypingSound (CTFPToSI {flt = AFBF16}) = Refl
-castTypingSound (CTFPToSI {flt = AFF32})  = Refl
-castTypingSound (CTFPToSI {flt = AFF64})  = Refl
-castTypingSound (CTFPToUI {flt = AFF16})  = Refl
-castTypingSound (CTFPToUI {flt = AFBF16}) = Refl
-castTypingSound (CTFPToUI {flt = AFF32})  = Refl
-castTypingSound (CTFPToUI {flt = AFF64})  = Refl
-castTypingSound (CTBitcast bc) = go bc
+CastFacts : CastOp -> Ty -> Ty -> Type
+CastFacts op a b = (castTypesOk op a b = True,
+                    scalarCast op b = not (isManagedTy a || isManagedTy b))
+
+0 floatImmediate : IsArithFloat t -> isManagedTy t = False
+floatImmediate AFF16 = Refl
+floatImmediate AFBF16 = Refl
+floatImmediate AFF32 = Refl
+floatImmediate AFF64 = Refl
+
+public export
+0 castFacts : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a b -> CastFacts cop a b
+castFacts (CTZExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in (Refl, Refl)
+castFacts (CTSExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in (Refl, Refl)
+castFacts (CTTrunc {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w2 < widthBits w1) ok in (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF16})  = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF32})  = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF64})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF16})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF32})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF64})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF16})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF32})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF64})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF16})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF32})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF64})  = (Refl, Refl)
+castFacts (CTBitcast bc) = go bc
   where
-    go : {x, y : Ty} -> (c : CanBitcast x y) -> castTypesOk CastBitcast x y = True
-    go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in Refl
-    go BitcastI64F64        = Refl
-    go BitcastF64I64        = Refl
-    go BitcastI32F32        = Refl
-    go BitcastF32I32        = Refl
-    go BitcastI16F16        = Refl
-    go BitcastF16I16        = Refl
-    go BitcastI16BF16       = Refl
-    go BitcastBF16I16       = Refl
-    go BitcastI8F8E4M3      = Refl
-    go BitcastF8E4M3I8      = Refl
-    go BitcastI8F8E5M2      = Refl
-    go BitcastF8E5M2I8      = Refl
-    go BitcastI8Packed4     = Refl
-    go BitcastPacked4I8     = Refl
-    go BitcastCharU32       = Refl
-castTypingSound CTNumWiden = Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in Refl
-castTypingSound CTIntChar = Refl
-castTypingSound CTNumNarrow = Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFBF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF32} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF64} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64 < floatRank a) ok in Refl
+    go : {x, y : Ty} -> (c : CanBitcast x y) -> CastFacts CastBitcast x y
+    go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in (Refl, Refl)
+    go BitcastI64F64        = (Refl, Refl)
+    go BitcastF64I64        = (Refl, Refl)
+    go BitcastI32F32        = (Refl, Refl)
+    go BitcastF32I32        = (Refl, Refl)
+    go BitcastI16F16        = (Refl, Refl)
+    go BitcastF16I16        = (Refl, Refl)
+    go BitcastI16BF16       = (Refl, Refl)
+    go BitcastBF16I16       = (Refl, Refl)
+    go BitcastI8F8E4M3      = (Refl, Refl)
+    go BitcastF8E4M3I8      = (Refl, Refl)
+    go BitcastI8F8E5M2      = (Refl, Refl)
+    go BitcastF8E5M2I8      = (Refl, Refl)
+    go BitcastI8Packed4     = (Refl, Refl)
+    go BitcastPacked4I8     = (Refl, Refl)
+    go BitcastCharU32       = (Refl, Refl)
+castFacts CTNumWiden = (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts CTIntChar = (Refl, Refl)
+castFacts CTNumNarrow = (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
 
 ||| Completeness of `castTypesOk`: every cast accepted by the verifier yields a
 ||| canonical `CastTyping` derivation.
@@ -281,27 +317,27 @@ castTypesOkRejectsLArray _ _ _ _ = Refl
 
 ||| No cast operation can ever fabricate a `TReuseTok`.
 public export
-castNeverForgesReuseTok : {cop : CastOp} -> {a : Ty} -> CastTyping cop a TReuseTok -> Void
+0 castNeverForgesReuseTok : {cop : CastOp} -> {a : Ty} -> CastTyping cop a TReuseTok -> Void
 castNeverForgesReuseTok {cop} {a} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsReuseTok cop a))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsReuseTok cop a))
 
 ||| No cast operation can ever fabricate a `THolePtr`.
 public export
-castNeverForgesHolePtr : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a (THolePtr b) -> Void
+0 castNeverForgesHolePtr : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a (THolePtr b) -> Void
 castNeverForgesHolePtr {cop} {a} {b} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsHolePtr cop a b))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsHolePtr cop a b))
 
 ||| No cast operation can ever fabricate a heap sum cell.
 public export
-castNeverForgesSum : {cop : CastOp} -> {a : Ty} -> {sid : Nat} -> CastTyping cop a (TSum sid) -> Void
+0 castNeverForgesSum : {cop : CastOp} -> {a : Ty} -> {sid : Nat} -> CastTyping cop a (TSum sid) -> Void
 castNeverForgesSum {cop} {a} {sid} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsSum cop a sid))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsSum cop a sid))
 
 ||| No cast operation can ever fabricate a linear array handle.
 public export
-castNeverForgesLArray : {cop : CastOp} -> {a : Ty} -> {r : Nat} -> {b : Ty} -> CastTyping cop a (TLArray r b) -> Void
+0 castNeverForgesLArray : {cop : CastOp} -> {a : Ty} -> {r : Nat} -> {b : Ty} -> CastTyping cop a (TLArray r b) -> Void
 castNeverForgesLArray {cop} {a} {r} {b} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsLArray cop a r b))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsLArray cop a r b))
 
 decideUnaryIntSound : (op : AluOp) -> (ctor : {w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
                       (w : Width) -> (s : Signedness) ->
@@ -679,51 +715,6 @@ arithFloatWidenNarrowAllowed = (Refl, Refl, Refl, Refl, Refl)
 -- 3. Scoped Hash-Consing & Pure Operational Semantics Soundness
 
 public export
-hashConsSound : (o : Op) -> opCanHashCons o = True ->
-                (opMayHaveEffect o = False,
-                 opAllocates o = False,
-                 opReadsMutable o = False,
-                 opWritesMemory o = False)
-hashConsSound OpConst       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpAlu         Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpCast        Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpWhere       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpField       p = absurd p
-hashConsSound OpTag         p = absurd p
-hashConsSound OpArrayIndex  p = absurd p
-hashConsSound OpArrayView   p = absurd p
-hashConsSound OpJump        p = absurd p
-hashConsSound OpSwitch      p = absurd p
-hashConsSound OpReturn      p = absurd p
-hashConsSound OpCall        p = absurd p
-hashConsSound OpTailCall    p = absurd p
-hashConsSound OpGuard       p = absurd p
-hashConsSound OpCrash       p = absurd p
-hashConsSound OpCon         p = absurd p
-hashConsSound OpLambda      p = absurd p
-hashConsSound OpApply       p = absurd p
-hashConsSound OpMemoDelay   p = absurd p
-hashConsSound OpMemoForce   p = absurd p
-hashConsSound OpArrayBuild  p = absurd p
-hashConsSound OpRange       p = absurd p
-hashConsSound OpReduce      p = absurd p
-hashConsSound OpBarrier     p = absurd p
-hashConsSound OpAlloc       p = absurd p
-hashConsSound OpLoad        p = absurd p
-hashConsSound OpStore       p = absurd p
-hashConsSound OpExchange    p = absurd p
-hashConsSound OpArrayUpdate p = absurd p
-hashConsSound OpShuffle     p = absurd p
-hashConsSound OpDup         p = absurd p
-hashConsSound OpDrop        p = absurd p
-hashConsSound OpIsUnique    p = absurd p
-hashConsSound OpReset       p = absurd p
-hashConsSound OpReuse       p = absurd p
-hashConsSound OpHole        p = absurd p
-hashConsSound OpFrameOp     p = absurd p
-hashConsSound OpExtCall     p = absurd p
-
-public export
 projectionsAreBindings : (opRole OpField = RoleStmt, opRole OpTag = RoleStmt,
                           opRole OpArrayIndex = RoleStmt, opRole OpArrayView = RoleStmt)
 projectionsAreBindings = (Refl, Refl, Refl, Refl)
@@ -747,48 +738,6 @@ holeNeverConsed = Refl
 public export
 storeNeverConsed : opCanHashCons OpStore = False
 storeNeverConsed = Refl
-
-||| Every `RolePure` op never invalidates cached heap reads.
-public export
-pureOpsNeverInvalidateHeapReads : (o : Op) -> opRole o = RolePure -> opInvalidatesHeapReads o = False
-pureOpsNeverInvalidateHeapReads OpConst       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpAlu         Refl = Refl
-pureOpsNeverInvalidateHeapReads OpCast        Refl = Refl
-pureOpsNeverInvalidateHeapReads OpWhere       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpField       Refl impossible
-pureOpsNeverInvalidateHeapReads OpTag         Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayIndex  Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayView   Refl impossible
-pureOpsNeverInvalidateHeapReads OpJump        Refl impossible
-pureOpsNeverInvalidateHeapReads OpSwitch      Refl impossible
-pureOpsNeverInvalidateHeapReads OpReturn      Refl impossible
-pureOpsNeverInvalidateHeapReads OpCall        Refl impossible
-pureOpsNeverInvalidateHeapReads OpTailCall    Refl impossible
-pureOpsNeverInvalidateHeapReads OpGuard       Refl impossible
-pureOpsNeverInvalidateHeapReads OpCrash       Refl impossible
-pureOpsNeverInvalidateHeapReads OpCon         Refl impossible
-pureOpsNeverInvalidateHeapReads OpLambda      Refl impossible
-pureOpsNeverInvalidateHeapReads OpApply       Refl impossible
-pureOpsNeverInvalidateHeapReads OpMemoDelay   Refl impossible
-pureOpsNeverInvalidateHeapReads OpMemoForce   Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayBuild  Refl impossible
-pureOpsNeverInvalidateHeapReads OpRange       Refl impossible
-pureOpsNeverInvalidateHeapReads OpReduce      Refl impossible
-pureOpsNeverInvalidateHeapReads OpBarrier     Refl impossible
-pureOpsNeverInvalidateHeapReads OpAlloc       Refl impossible
-pureOpsNeverInvalidateHeapReads OpLoad        Refl impossible
-pureOpsNeverInvalidateHeapReads OpStore       Refl impossible
-pureOpsNeverInvalidateHeapReads OpExchange    Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayUpdate Refl impossible
-pureOpsNeverInvalidateHeapReads OpShuffle     Refl impossible
-pureOpsNeverInvalidateHeapReads OpDup         Refl impossible
-pureOpsNeverInvalidateHeapReads OpDrop        Refl impossible
-pureOpsNeverInvalidateHeapReads OpIsUnique    Refl impossible
-pureOpsNeverInvalidateHeapReads OpReset       Refl impossible
-pureOpsNeverInvalidateHeapReads OpReuse       Refl impossible
-pureOpsNeverInvalidateHeapReads OpHole        Refl impossible
-pureOpsNeverInvalidateHeapReads OpFrameOp     Refl impossible
-pureOpsNeverInvalidateHeapReads OpExtCall     Refl impossible
 
 ||| Indirect closure invocation (`OpApply`) and memory barriers (`OpBarrier`)
 ||| both invalidate cached heap reads under the single invalidation law.
@@ -898,11 +847,27 @@ bindingHasNoKey u r key _ stmt Refl =
     distinct : RolePure = RoleStmt -> Void
     distinct Refl impossible
 
+||| The executable interner cannot manufacture a scheduled cast or
+||| selection, even through a rewrite or the dynamic frontend builder.
+public export
+0 internable : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+               floatingRecipe (recipeNode u r key) = True
+internable _ _ (PKConst _) = Refl
+internable _ _ (PKAlu _ _ _) = Refl
+internable _ _ (PKCast _ _ _ {scalar}) = scalar
+internable _ _ (PKWhere t _ _ _ {scalar}) = cong not scalar
+
+public export
+0 recipeFacts : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                ScalarFamily (recipeNode u r key).op
+recipeFacts u r key = (opLaws _).recipe (cong (== RolePure) (recipeRole u r key))
+
 ||| All three operands have been demanded before selection.
 public export
-0 whereSound : (u : UOpId) -> (r : RegionId) -> (ty : Ty) -> (c, x, y : UOpId) ->
+0 whereSound : (u : UOpId) -> (r : RegionId) -> (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} ->
+               (c, x, y : UOpId) ->
                (b : Bool) -> (t, f : Val) ->
-               evalPureNode (recipeNode u r (PKWhere ty c x y)) [VBool b, t, f] =
+               evalPureNode (recipeNode u r (PKWhere ty c x y {scalar})) [VBool b, t, f] =
                Right (if b then t else f)
 whereSound _ _ _ _ _ _ True _ _ = Refl
 whereSound _ _ _ _ _ _ False _ _ = Refl

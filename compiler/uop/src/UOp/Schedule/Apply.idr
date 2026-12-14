@@ -256,20 +256,15 @@ emitBool : Bool -> RegionId -> BuildM UOpId
 emitBool b r = emitRecipe r (PKConst (CBool b))
 
 export
-emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
+emitFloatBits : (ty : Ty) -> {auto 0 flt : IsArithFloat ty} -> Bits64 -> RegionId -> BuildM UOpId
 emitFloatBits TF64 bits r = emitRecipe r (PKConst (CF64 bits))
-emitFloatBits ty   bits r = do
+emitFloatBits ty {flt} bits r = do
   c64 <- emitRecipe r (PKConst (CF64 bits))
-  emitRecipe r (PKCast CastNumNarrow ty c64)
+  emitRecipe r (PKCast CastNumNarrow ty c64 {scalar = floatCast CastNumNarrow flt})
 
 export
 floatValue : (t : Ty) -> {auto 0 flt : IsArithFloat t} -> Bits64 -> RegionId -> BuildM (Operand t)
-floatValue t bits r = Result <$> emitFloatBits t bits r
-
-export
-emitZero : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} -> RegionId -> BuildM (Operand t)
-emitZero (TInt w s) r = Result <$> emitRecipe r (PKConst (CBits w s 0))
-emitZero t r = Result <$> emitFloatBits t f64PosZeroBits r
+floatValue t {flt} bits r = Result <$> emitFloatBits t {flt} bits r
 
 export
 emitAlu : (op : AluOp) -> Ty -> RegionId -> (xs : List UOpId) ->
@@ -277,18 +272,15 @@ emitAlu : (op : AluOp) -> Ty -> RegionId -> (xs : List UOpId) ->
 emitAlu op ty r srcs {size} = emitRecipe r (PKAlu op ty srcs {size})
 
 export
-emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
-emitCast cop ty r src = emitRecipe r (PKCast cop ty src)
-
-export
-emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitWhere ty r cond tVal fVal = emitRecipe r (PKWhere ty cond tVal fVal)
+emitCast : (cop : CastOp) -> (ty : Ty) -> RegionId -> UOpId ->
+           {auto 0 scalar : scalarCast cop ty = True} -> BuildM UOpId
+emitCast cop ty r src {scalar} = emitRecipe r (PKCast cop ty src {scalar})
 
 export
 emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
 emitBoolAnd r a b = do
   cFalse <- emitBool False r
-  emitWhere TBool r a b cFalse
+  emitRecipe r (PKWhere TBool a b cFalse)
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
@@ -321,10 +313,6 @@ export
 aluValue : (op : AluOp) -> (t : Ty) -> RegionId -> (xs : List UOpId) ->
            {auto 0 size : aluArity op = length xs} -> BuildM (Operand t)
 aluValue op t r src {size} = Result <$> emitAlu op t r src {size}
-
-export
-whereValue : (t : Ty) -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM (Operand t)
-whereValue t r cond yes no = Result <$> emitWhere t r cond yes no
 
 export
 loadValue : (t : Ty) -> RegionId -> UOpId -> UOpId -> BuildM (Operand t)

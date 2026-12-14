@@ -493,50 +493,6 @@ gpuParamStorage _    (TMemo _)      p  = absurd p
 gpuParamStorage _    (THolePtr _)   p  = absurd p
 gpuParamStorage _    TReuseTok      p  = absurd p
 
-||| Allocation kinds require separate validation. Every other GPU-admissible
-||| operation is nonallocating.
-public export
-gpuOpNeverAllocatesHeap : (o : Op) -> gpuOpAllowed o = True ->
-                          (o = OpAlloc -> Void) -> opAllocates o = False
-gpuOpNeverAllocatesHeap OpConst       _ _   = Refl
-gpuOpNeverAllocatesHeap OpAlu         _ _   = Refl
-gpuOpNeverAllocatesHeap OpCast        _ _   = Refl
-gpuOpNeverAllocatesHeap OpWhere       _ _   = Refl
-gpuOpNeverAllocatesHeap OpJump        _ _   = Refl
-gpuOpNeverAllocatesHeap OpSwitch      _ _   = Refl
-gpuOpNeverAllocatesHeap OpReturn      _ _   = Refl
-gpuOpNeverAllocatesHeap OpArrayIndex  _ _   = Refl
-gpuOpNeverAllocatesHeap OpArrayView   _ _   = Refl
-gpuOpNeverAllocatesHeap OpRange       _ _   = Refl
-gpuOpNeverAllocatesHeap OpReduce      _ _   = Refl
-gpuOpNeverAllocatesHeap OpBarrier     _ _   = Refl
-gpuOpNeverAllocatesHeap OpAlloc       _ neq = void (neq Refl)
-gpuOpNeverAllocatesHeap OpLoad        _ _   = Refl
-gpuOpNeverAllocatesHeap OpStore       _ _   = Refl
-gpuOpNeverAllocatesHeap OpShuffle     _ _   = Refl
-gpuOpNeverAllocatesHeap OpCall        p _   = absurd p
-gpuOpNeverAllocatesHeap OpTailCall    p _   = absurd p
-gpuOpNeverAllocatesHeap OpGuard       p _   = absurd p
-gpuOpNeverAllocatesHeap OpCrash       p _   = absurd p
-gpuOpNeverAllocatesHeap OpCon         p _   = absurd p
-gpuOpNeverAllocatesHeap OpField       p _   = absurd p
-gpuOpNeverAllocatesHeap OpTag         p _   = absurd p
-gpuOpNeverAllocatesHeap OpLambda      p _   = absurd p
-gpuOpNeverAllocatesHeap OpApply       p _   = absurd p
-gpuOpNeverAllocatesHeap OpMemoDelay   p _   = absurd p
-gpuOpNeverAllocatesHeap OpMemoForce   p _   = absurd p
-gpuOpNeverAllocatesHeap OpArrayBuild  p _   = absurd p
-gpuOpNeverAllocatesHeap OpExchange    p _   = absurd p
-gpuOpNeverAllocatesHeap OpArrayUpdate p _   = absurd p
-gpuOpNeverAllocatesHeap OpDup         p _   = absurd p
-gpuOpNeverAllocatesHeap OpDrop        p _   = absurd p
-gpuOpNeverAllocatesHeap OpIsUnique    p _   = absurd p
-gpuOpNeverAllocatesHeap OpReset       p _   = absurd p
-gpuOpNeverAllocatesHeap OpReuse       p _   = absurd p
-gpuOpNeverAllocatesHeap OpHole        p _   = absurd p
-gpuOpNeverAllocatesHeap OpFrameOp     p _   = absurd p
-gpuOpNeverAllocatesHeap OpExtCall     p _   = absurd p
-
 -- 5. Universal Apple Silicon DMP Pointer-First Field Layout Permutation Proofs
 
 ||| Predicate identifying heap-pointer fields that benefit from Apple Silicon

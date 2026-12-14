@@ -333,14 +333,14 @@ stepLowerBinding r env (EAluBin op a b res {tyOk}) st inv =
   stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b] {size = typedArity (ATBin tyOk)}) st inv
 stepLowerBinding r env (EAluDiv op res a b {tyOk}) st inv =
   stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b] {size = typedArity (ATDiv tyOk)}) st inv
-stepLowerBinding r env (ECast {a} op v res) (MkBuildState nn nr ns rs sc) inv with (scalarCast a res)
-  _ | True = stepEmitConsed r (PKCast op res (lookupVar env v)) (MkBuildState nn nr ns rs sc) inv
-  _ | False = stepAllocNode res r [lookupVar env v] (InstCast op) (MkBuildState nn nr ns rs sc)
+stepLowerBinding r env (ECast {a} op v res) (MkBuildState nn nr ns rs sc) inv with (decideBool (scalarCast op res))
+  _ | IsTrue scalar = stepEmitConsed r (PKCast op res (lookupVar env v) {scalar}) (MkBuildState nn nr ns rs sc) inv
+  _ | IsFalse _ = stepAllocNode res r [lookupVar env v] (InstCast op) (MkBuildState nn nr ns rs sc)
                 (allPhasesAllowed ph OpCast Refl Refl) inv
-stepLowerBinding r env (EWhere a c x y) (MkBuildState nn nr ns rs sc) inv with (isManagedTy a)
-  _ | True = stepAllocNode a r [lookupVar env c, lookupVar env x, lookupVar env y] InstWhere (MkBuildState nn nr ns rs sc)
+stepLowerBinding r env (EWhere a c x y) (MkBuildState nn nr ns rs sc) inv with (decideBool (isManagedTy a))
+  _ | IsTrue _ = stepAllocNode a r [lookupVar env c, lookupVar env x, lookupVar env y] InstWhere (MkBuildState nn nr ns rs sc)
                (allPhasesAllowed ph OpWhere Refl Refl) inv
-  _ | False = stepEmitConsed r (PKWhere a (lookupVar env c) (lookupVar env x) (lookupVar env y)) (MkBuildState nn nr ns rs sc) inv
+  _ | IsFalse managed = stepEmitConsed r (PKWhere a (lookupVar env c) (lookupVar env x) (lookupVar env y) {scalar = managed}) (MkBuildState nn nr ns rs sc) inv
 stepLowerBinding r env (EFieldVal sid cid i t v) (MkBuildState nn nr ns rs sc) inv =
   stepAllocNode t r [lookupVar env v] (InstField sid cid i) (MkBuildState nn nr ns rs sc) (allPhasesAllowed ph OpField Refl Refl) inv
 stepLowerBinding r env (ETag v) (MkBuildState nn nr ns rs sc) inv =

@@ -14,6 +14,17 @@ import UOp.Bits
 
 %default total
 
+||| Keep the decision at runtime and erase the equation it establishes.
+public export
+data BoolDec : Bool -> Type where
+  IsTrue  : (0 prf : b = True)  -> BoolDec b
+  IsFalse : (0 prf : b = False) -> BoolDec b
+
+public export
+decideBool : (b : Bool) -> BoolDec b
+decideBool True  = IsTrue Refl
+decideBool False = IsFalse Refl
+
 ||| Finite five-class numeral storage classification derived from family height.
 public export
 data ByteClass = BCWord Width | BCBig

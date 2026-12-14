@@ -1005,8 +1005,8 @@ Show CastOp where
   show = castOpName
 
 ||| Strictly typed scalar/numeric casts (single source of truth for `Typed` and `Arena.verifyFn`).
-||| By construction, NO `CastOp` can ever target `TReuseTok`, `THolePtr`, or any
-||| heap-managed type (forging capabilities via cast is unrepresentable).
+||| The only managed result is a fresh BigInt. Conversions cannot forge
+||| a token, hole or alias of another managed input.
 ||| Floating-point conversions admit `IsArithFloat` (`TF16`, `TBF16`, `TF32`, `TF64`),
 ||| matching LLVM `sitofp`/`uitofp`/`fptosi`/`fptoui`/`fpext`/`fptrunc`; packed FP8
 ||| storage bytes (`TF8E4M3`, `TF8E5M2`) convert only via `CastBitcast`.
@@ -2212,8 +2212,8 @@ Eq OpRole where
   _         == _         = False
 
 ||| Exact structural role of each op.
-||| Every `RolePure` op is unconditionally pure, total, and hash-consable
-||| (with zero sub-mode exceptions).
+||| RolePure families have scalar recipes. Eligibility also depends on
+||| the result type and on established demands at the actual use.
 public export
 opRole : Op -> OpRole
 opRole OpConst       = RolePure

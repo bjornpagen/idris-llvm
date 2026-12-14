@@ -152,7 +152,9 @@ algebra get n = case (n.instr,n.src,n.ty) of
     val <- bits get m
     guard ((op == AluAnd && val == 1) || (op == AluShrU && val == cast (minus (widthBits v) 1)))
     Just $ if w == v && s == sign then PVar x
-           else PCast (if v == w then CastBitcast else if widthBits v < widthBits w then CastZExt else CastTrunc) n.ty (PVar x)
+           else if v == w then PCast CastBitcast (TInt w s) (PVar x)
+           else if widthBits v < widthBits w then PCast CastZExt (TInt w s) (PVar x)
+           else PCast CastTrunc (TInt w s) (PVar x)
   _ => Nothing
 
 -- Score only work strictly inside the cut. Values produced by other

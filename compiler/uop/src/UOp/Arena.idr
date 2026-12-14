@@ -826,8 +826,10 @@ data PureKey : Type where
   PKConst      : ConstVal -> PureKey
   PKAlu        : (op : AluOp) -> Ty -> (xs : List UOpId) ->
                  {auto 0 size : aluArity op = length xs} -> PureKey
-  PKCast       : CastOp -> Ty -> UOpId -> PureKey
-  PKWhere      : Ty -> UOpId -> UOpId -> UOpId -> PureKey
+  PKCast       : (op : CastOp) -> (ty : Ty) -> UOpId ->
+                 {auto 0 scalar : scalarCast op ty = True} -> PureKey
+  PKWhere      : (ty : Ty) -> UOpId -> UOpId -> UOpId ->
+                 {auto 0 scalar : isManagedTy ty = False} -> PureKey
 
 public export
 Eq PureKey where
@@ -837,12 +839,9 @@ Eq PureKey where
   PKWhere t1 c1 a1 b1 == PKWhere t2 c2 a2 b2 = t1 == t2 && c1 == c2 && a1 == a2 && b1 == b2
   _ == _ = False
 
-||| A valid numeric narrowing into an integer always reads a BigInt.
-||| All other scalar casts operate on immediate machine values.
 public export
 isRecipe : Ty -> Instruction -> Bool
-isRecipe t (InstCast CastNumNarrow) = case t of TInt _ _ => False; _ => True
-isRecipe t (InstCast _) = t /= TBig
+isRecipe t (InstCast op) = scalarCast op t
 isRecipe t InstWhere = not (isManagedTy t)
 isRecipe _ i = opCanHashCons (instructionOp i)
 
@@ -1034,16 +1033,12 @@ lowerBinding r env (EAluDiv op a v1 v2 {tyOk}) st =
   let u1 = lookupVar env v1
       u2 = lookupVar env v2
   in emitConsed r (PKAlu op a [u1, u2] {size = typedArity (ATDiv tyOk)}) st
-lowerBinding r env (ECast {a} cop v resTy) st =
-  let u = lookupVar env v
-  in if scalarCast a resTy then emitConsed r (PKCast cop resTy u) st
-     else scheduledResult (allocNode resTy r [u] (InstCast cop) st)
-lowerBinding r env (EWhere a vc vt vf) st =
-  let c = lookupVar env vc
-      t = lookupVar env vt
-      f = lookupVar env vf
-  in if isManagedTy a then scheduledResult (allocNode a r [c,t,f] InstWhere st)
-     else emitConsed r (PKWhere a c t f) st
+lowerBinding r env (ECast cop v ty) st with (decideBool (scalarCast cop ty))
+  _ | IsTrue scalar = emitConsed r (PKCast cop ty (lookupVar env v) {scalar}) st
+  _ | IsFalse _ = scheduledResult (allocNode ty r [lookupVar env v] (InstCast cop) st)
+lowerBinding r env (EWhere a c t f) st with (decideBool (isManagedTy a))
+  _ | IsTrue _ = scheduledResult (allocNode a r [lookupVar env c, lookupVar env t, lookupVar env f] InstWhere st)
+  _ | IsFalse managed = emitConsed r (PKWhere a (lookupVar env c) (lookupVar env t) (lookupVar env f) {scalar = managed}) st
 lowerBinding r env (EFieldVal sid cid fidx fty v) st =
   let u = lookupVar env v
   in scheduledResult (allocNode fty r [u] (InstField sid cid fidx) st)

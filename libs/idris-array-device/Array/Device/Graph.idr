@@ -41,6 +41,10 @@ floatProof DtF32 = AFF32
 floatProof DtF16 = AFF16
 floatProof DtBF16 = AFBF16
 
+convertFloat : CastOp -> FloatDType -> RegionId -> UOpId -> BuildM UOpId
+convertFloat op dt r u =
+  emitCast op (floatTy dt) r u {scalar = floatCast op (floatProof dt)}
+
 ||| Supported power-of-2 N-block widths (`32`, `64`, `128`) matching `UOp.Schedule.Search`
 ||| blocked-N index parsing; unsupported block widths are unrepresentable.
 public export
@@ -149,7 +153,7 @@ emitAccumOperand ps r raw =
          n16  <- emitCast CastNumNarrow TF16 r w32a
          emitCast CastNumWiden TF32 r n16
        InputExact =>
-         if inT /= accT then emitCast CastNumWiden accT r raw else pure raw
+         if inT /= accT then convertFloat CastNumWiden ps.accDt r raw else pure raw
 
 
 ||| The scalar row argument follows all buffer arguments. Its slot and
@@ -209,7 +213,7 @@ denseGraph nm rows cols inner prec layout contract seed =
        pr   <- aluValue AluFMul (floatTy ps.accDt) 3 [aW, bW]
        (red, dot) <- emitReduce contract AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
                           2 cK z0 3 pKi [aV, bV] pr
-       outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red.ref else pure red.ref
+       outV <- if accT /= outT then convertFloat CastNumNarrow ps.outDt 2 red.ref else pure red.ref
        iN   <- emitAlu AluMul i64T 2 [pI.argId, ldN]
        cIx  <- emitAlu AluAdd i64T 2 [iN, pJ.argId]
        stC  <- emitStore 2 pC cIx outV

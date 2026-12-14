@@ -155,48 +155,6 @@ public export
 0 guardNotBlockOp : isBlockOp OpGuard = False
 guardNotBlockOp = Refl
 
-||| Machine-checked invariant: no `RolePure` op is ever classified as a block op.
-public export
-0 pureOpsNotBlockOp : (op : Op) -> opRole op = RolePure -> isBlockOp op = False
-pureOpsNotBlockOp OpConst       _ = Refl
-pureOpsNotBlockOp OpAlu         _ = Refl
-pureOpsNotBlockOp OpCast        _ = Refl
-pureOpsNotBlockOp OpWhere       _ = Refl
-pureOpsNotBlockOp OpField       Refl impossible
-pureOpsNotBlockOp OpTag         Refl impossible
-pureOpsNotBlockOp OpArrayIndex  Refl impossible
-pureOpsNotBlockOp OpArrayView   Refl impossible
-pureOpsNotBlockOp OpJump        Refl impossible
-pureOpsNotBlockOp OpSwitch      Refl impossible
-pureOpsNotBlockOp OpReturn      Refl impossible
-pureOpsNotBlockOp OpGuard       Refl impossible
-pureOpsNotBlockOp OpCrash       Refl impossible
-pureOpsNotBlockOp OpCall        Refl impossible
-pureOpsNotBlockOp OpTailCall    Refl impossible
-pureOpsNotBlockOp OpExtCall     Refl impossible
-pureOpsNotBlockOp OpCon         Refl impossible
-pureOpsNotBlockOp OpLambda      Refl impossible
-pureOpsNotBlockOp OpApply       Refl impossible
-pureOpsNotBlockOp OpMemoDelay   Refl impossible
-pureOpsNotBlockOp OpMemoForce   Refl impossible
-pureOpsNotBlockOp OpArrayBuild  Refl impossible
-pureOpsNotBlockOp OpRange       Refl impossible
-pureOpsNotBlockOp OpReduce      Refl impossible
-pureOpsNotBlockOp OpBarrier     Refl impossible
-pureOpsNotBlockOp OpAlloc       Refl impossible
-pureOpsNotBlockOp OpLoad        Refl impossible
-pureOpsNotBlockOp OpStore       Refl impossible
-pureOpsNotBlockOp OpExchange    Refl impossible
-pureOpsNotBlockOp OpArrayUpdate Refl impossible
-pureOpsNotBlockOp OpShuffle     Refl impossible
-pureOpsNotBlockOp OpDup         Refl impossible
-pureOpsNotBlockOp OpDrop        Refl impossible
-pureOpsNotBlockOp OpIsUnique    Refl impossible
-pureOpsNotBlockOp OpReset       Refl impossible
-pureOpsNotBlockOp OpReuse       Refl impossible
-pureOpsNotBlockOp OpHole        Refl impossible
-pureOpsNotBlockOp OpFrameOp     Refl impossible
-
 public export
 isCallNode : UOpNode -> Bool
 isCallNode = isJust . directCallee

@@ -544,8 +544,9 @@ castValue loc cop dstTy v b = do
   (uid, b1) <- if castNeedsFinite cop
                   then guardValue GuardFinite CrashNonFiniteCast loc v [] b
                   else Right (bindingId v, b)
-  Right $ if scalarCast srcTy dstTy then emitPure (PKCast cop dstTy uid) b1
-          else emitStmt (InstCast cop) dstTy [uid] b1
+  Right $ case decideBool (scalarCast cop dstTy) of
+    IsTrue scalar => emitPure (PKCast cop dstTy uid {scalar}) b1
+    IsFalse _ => emitStmt (InstCast cop) dstTy [uid] b1
 
 export
 emitCast : Loc -> CastOp -> Ty -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -574,8 +575,9 @@ emitWhere loc c t f b = do
   alt <- operandTy loc b f
   if testTy /= TBool || ty /= alt
     then Left (badOperand loc ("invalid selection on " ++ show [testTy, ty, alt]))
-    else Right $ if isManagedTy ty then emitStmt InstWhere ty [c,t,f] b
-                 else emitPure (PKWhere ty c t f) b
+    else Right $ case decideBool (isManagedTy ty) of
+      IsTrue _ => emitStmt InstWhere ty [c,t,f] b
+      IsFalse scalar => emitPure (PKWhere ty c t f {scalar}) b
 
 checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
 checkCell loc ci cell b = do

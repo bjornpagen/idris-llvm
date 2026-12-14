@@ -14,17 +14,6 @@ import UOp.Types
 %default total
 
 
-||| Runtime-free witness lifting an O(1) boolean decision to an erased (`0`) proof.
-public export
-data BoolDec : Bool -> Type where
-  IsTrue  : (0 prf : b = True)  -> BoolDec b
-  IsFalse : (0 prf : b = False) -> BoolDec b
-
-public export
-decideBool : (b : Bool) -> BoolDec b
-decideBool True  = IsTrue Refl
-decideBool False = IsFalse Refl
-
 public export
 0 lteBoolSound : (a, b : Nat) -> (a <= b) = True -> LTE a b
 lteBoolSound Z     _     _ = LTEZero
