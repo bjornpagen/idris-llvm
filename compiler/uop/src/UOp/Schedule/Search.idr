@@ -20,6 +20,12 @@ import UOp.Schedule.CostModel
 
 %default total
 
+||| chunk * width + lane must cover the vocabulary and fit signed i64.
+export
+validChunks : (count, width, cols : Integer) -> Bool
+validChunks count width cols =
+  count > 0 && width > 0 && cols > 0 && count * width >= cols && count * width <= 9223372036854775808
+
 ||| Closed physical storage layout of a verified contraction's RHS matrix.
 ||| - `RhsStrided False ldB`: row-major `B[k * ldB + j]`.
 ||| - `RhsStrided True  ldB`: transposed `B[j * ldB + k]`.
@@ -103,9 +109,8 @@ record VerifiedContraction where
 constI64InMap : SM.SortedMap UOpId UOpNode -> UOpId -> Maybe Integer
 constI64InMap nm u =
   case SM.lookup u nm of
-    Just nd => case (nd.op, nd.arg) of
-      (OpConst, ArgConst (CBits w Signed raw))   => Just (interpBits w Signed raw)
-      (OpConst, ArgConst (CBits w Unsigned raw)) => Just (interpBits w Unsigned raw)
+    Just nd => case nd.instr of
+      InstConst (CBits w s raw) => Just (interpBits w s raw)
       _ => Nothing
     Nothing => Nothing
 
@@ -230,27 +235,30 @@ domConstI64 nm rmMap rLim useRgn uid = do
 
 flattenAdd4 : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
               Nat -> RegionId -> (UOpId -> Bool) -> Nat -> UOpId -> Maybe (List UOpId)
-flattenAdd4 nm rmMap rLim useRgn stopPred Z u = do
-  nd <- SM.lookup u nm
+flattenAdd4 nm rmMap rLim useRgn stopPred depth u = do
+  Just nd <- pure (SM.lookup u nm)
+    | Nothing => do
+        a <- argument rLim useRgn
+        guard (a.argTy == TInt W64 Signed)
+        Just [u]
   guard (nd.ty == TInt W64 Signed && rgnIsDescOf rmMap rLim useRgn nd.home)
-  if stopPred u
-    then Just [u]
-    else case nd.instr of
-      InstAlu AluAdd => Nothing
-      _ => Just [u]
-flattenAdd4 nm rmMap rLim useRgn stopPred (S lim1) u = do
-  nd <- SM.lookup u nm
-  guard (nd.ty == TInt W64 Signed && rgnIsDescOf rmMap rLim useRgn nd.home)
-  if stopPred u
-    then Just [u]
-    else case (nd.instr, nd.src) of
-      (InstAlu AluAdd, [a, b]) => do
-        la <- flattenAdd4 nm rmMap rLim useRgn stopPred lim1 a
-        lb <- flattenAdd4 nm rmMap rLim useRgn stopPred lim1 b
-        let tot = la ++ lb
-        guard (length tot <= 4)
-        Just tot
-      _ => Just [u]
+  if stopPred u then Just [u] else case (nd.instr, nd.src) of
+    (InstAlu AluAdd, [a, b]) => case depth of
+      Z => Nothing
+      S k => do
+        la <- flattenAdd4 nm rmMap rLim useRgn stopPred k a
+        lb <- flattenAdd4 nm rmMap rLim useRgn stopPred k b
+        guard (length la + length lb <= 4)
+        Just (la ++ lb)
+    _ => Just [u]
+  where
+    argument : Nat -> RegionId -> Maybe BlockArg
+    argument Z _ = Nothing
+    argument (S n) r = do
+      region <- SM.lookup r rmMap
+      case parameterAt region u of
+        Just (_, a) => Just a
+        Nothing => region.parent >>= argument n
 
 parseRowExprWith : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode ->
                    Nat -> RegionId -> RegionId -> (UOpId -> Bool) -> UOpId -> Maybe (Maybe UOpId)
@@ -1686,8 +1694,7 @@ parseSeededContraction fg =
     chunkCoverageOk : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> Bool
     chunkCoverageOk nm chunkColsId numChunksId vId =
       case (constI64InMap nm chunkColsId, constI64InMap nm numChunksId, constI64InMap nm vId) of
-        (Just cc, Just nc, Just vv) =>
-          cc > 0 && nc > 0 && vv > 0 && cc * nc >= vv && cc * nc <= 9223372036854775808
+        (Just cc, Just nc, Just vv) => validChunks nc cc vv
         _                           => True
 
     parseOnlineVocabStage1 : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->
@@ -2400,8 +2407,8 @@ extractPackedContraction fg =
                (Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe UOpId, Maybe RegionId)
     findNest _  _    [] mE nE mP nP nR = (mE, nE, mP, nP, nR)
     findNest rm rLim (nd :: rest) mE nE mP nP nR =
-      case (nd.op, nd.arg, nd.src) of
-        (OpRange, ArgRange _ bId, e :: _) =>
+      case (nd.instr, nd.src) of
+        (InstRange _ bId, [e]) =>
           let d  = rgnRangeDepth rm rLim nd.home
               p0 = SM.lookup bId rm >>= singleInduction
           in if d == 0 && isNothing mE then

@@ -38,9 +38,7 @@ accumulate g spec idx name = do
       byId = SM.fromList (map (\n => (n.nodeId,n)) ns)
       keep = \n => fromMaybe n (SM.lookup n.nodeId byId)
   guard (any (\n => n.op == OpTailCall) ns && any (\n => n.op == OpReturn) ns)
-  guard (all (\n => case n.arg of
-      ArgCall _ target => target /= g.fnName || isJust (SM.lookup n.nodeId byId)
-      _ => True) g.nodes)
+  guard (all (\n => directCallee n /= Just g.fnName || isJust (SM.lookup n.nodeId byId)) g.nodes)
   pure ({ fnName := name, retTy := spec.result,
           nodes := map keep g.nodes, regions := map (bind . fst) edits } g)
   where
@@ -113,7 +111,7 @@ requests sources g = if isGpuKernelFn g then [] else mapMaybe site g.nodes
   where
     site : UOpNode -> Maybe Request
     site read = do
-      ArgCall _ foldName <- pure read.arg | _ => Nothing
+      foldName <- directCallee read
       [u] <- pure read.src | _ => Nothing
       spec <- SM.lookup foldName sources.folds
       make <- lookupNode u g.nodes

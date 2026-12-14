@@ -49,7 +49,7 @@ record ArrST (0 s : Type) where
 loadArrST : FnGraph -> ST s (ArrST s)
 loadArrST fg = do
   let nCap = definitionCapacity fg
-      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+      rCap = regionCapacity fg
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap
   nextN <- newSTRef nCap; nextR <- newSTRef rCap
   forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
@@ -273,8 +273,8 @@ lowerOneArrayBuild fg0 =
   case find (\n => n.op == OpArrayBuild) fg0.nodes of
     Nothing => Nothing
     Just bldNd =>
-      case bldNd.arg of
-        ArgArrayBuild _ bodyR => runST (\s => do
+      case bldNd.instr of
+        InstArrayBuild _ bodyR => runST (\s => do
           st <- loadArrST {s} fg0
           Just bodyRn <- lookupNatMap st.rgns bodyR | Nothing => pure Nothing
           Just termNd <- lookupNatMap st.nodes bodyRn.term | Nothing => pure Nothing
@@ -316,7 +316,7 @@ verifyLinearMoves : List UOpId -> FnGraph -> Nat
 verifyLinearMoves [] _ = 0
 verifyLinearMoves updates fg =
   let nCap = definitionCapacity fg
-      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+      rCap = regionCapacity fg
   in runST (\s => do
        duped <- newSTBitSet {s} nCap; nodesTbl <- newSTNatMap nCap; rgnNodes <- newSTNatMap rCap
        args <- argumentTableST nCap fg.regions

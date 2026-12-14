@@ -77,11 +77,8 @@ mslAluTable _         = Nothing
 argAt : MetalState -> List UOpId -> Nat -> String
 argAt st srcs i = maybe "0" (nameOf st) (listNth i srcs)
 
-public export
-emitAluExpr : MetalState -> UOpNode -> Either String String
-emitAluExpr st nd =
-  case nd.arg of
-    ArgAlu aop =>
+emitAluExpr : MetalState -> UOpNode -> AluOp -> Either String String
+emitAluExpr st nd aop =
       let a = argAt st nd.src 0
           b = argAt st nd.src 1
           c = argAt st nd.src 2
@@ -127,7 +124,6 @@ emitAluExpr st nd =
                Right ("(((" ++ a ++ " % " ++ b ++ ") < 0) ? ((" ++ a ++ " % " ++ b ++ ") + (("
                       ++ b ++ " > 0) ? " ++ b ++ " : -" ++ b ++ ")) : (" ++ a ++ " % " ++ b ++ "))")
              _ => Left ("unsupported ALU op in Metal emitter: " ++ aluOpName aop)
-    _ => Left "malformed Alu node payload"
 
 public export
 indexExpr : MetalState -> UOpId -> List UOpId -> String
@@ -144,12 +140,9 @@ indexExpr st arrId idxs =
           let flat = foldl (\acc, ix => "((" ++ acc ++ ") + " ++ nameOf st ix ++ ")") (nameOf st i0) is
           in nameOf st arrId ++ "[" ++ flat ++ "]"
 
-public export
-recordArrayViewM : UOpNode -> MetalState -> Either String MetalState
-recordArrayViewM nd st =
-  case nd.arg of
-    ArgArrayView rk =>
-      if length nd.src < 2 + rk * 2 then Left "array_view operand mismatch"
+recordArrayViewM : Nat -> UOpNode -> MetalState -> Either String MetalState
+recordArrayViewM rk nd st =
+      if length nd.src /= 2 + rk * 2 then Left "array_view operand mismatch"
       else case nd.src of
         (base :: off :: rest) =>
           let strides = take rk (drop rk rest)
@@ -157,7 +150,6 @@ recordArrayViewM nd st =
               st1 = { views := SM.insert nd.nodeId vi st.views } st
           in Right (bindVar nd.nodeId (nameOf st base) st1)
         _ => Left "array_view missing base/offset"
-    _ => Left "malformed array_view payload"
 
 public export
 emitPureNode : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either String MetalState
@@ -168,31 +160,27 @@ emitPureNode ig indent nd st =
         vn   = "v" ++ show nd.nodeId
         bindDecl : String -> MetalState
         bindDecl rhs = bindVar nd.nodeId vn (emitLine indent ("const " ++ info.name ++ " " ++ vn ++ " = " ++ rhs ++ ";") st)
-    in case nd.op of
-         OpConst =>
+    in case nd.instr of
+         InstConst cv =>
            if nd.ty == TUnit then Right (bindVar nd.nodeId "0u" st)
-           else case nd.arg of
-             ArgConst cv =>
-               let lit = formatConstLit cv nd.ty
-               in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
-             _           => Left "const missing ArgConst payload"
-         OpAlu => do
-           expr <- emitAluExpr st nd
-           Right (bindDecl expr)
-         OpCast =>
-           case (nd.src, nd.arg) of
-             (s0 :: _, ArgCast cop) =>
-               let sBitW = maybe 0 (\sn => (mslTyInfo sn.ty).bitWidth) (findNodeM ig s0)
+           else let lit = formatConstLit cv nd.ty
+                in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
+         InstAlu op => bindDecl <$> emitAluExpr st nd op
+         InstCast cop =>
+           case nd.src of
+             [s0] => do
+               srcTy <- valueTyM ig s0
+               let sBitW = (mslTyInfo srcTy).bitWidth
                    isBit = cop == CastBitcast && sBitW == info.bitWidth
                    opStr = if isBit then "as_type<" else "static_cast<"
-               in Right (bindDecl (opStr ++ info.name ++ ">(" ++ nameOf st s0 ++ ")"))
+               Right (bindDecl (opStr ++ info.name ++ ">(" ++ nameOf st s0 ++ ")"))
              _ => Left "cast missing operand"
-         OpWhere =>
+         InstWhere =>
            case nd.src of
              [c, t, f] => Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
              _         => Left "where expects 3 operands"
-         OpArrayView => recordArrayViewM nd st
-         OpArrayIndex =>
+         InstArrayView rk => recordArrayViewM rk nd st
+         InstArrayIndex =>
            case nd.src of
              (arr :: ix :: ixs) => Right (bindDecl (indexExpr st arr (ix :: ixs)))
              _                  => Left "array_index missing operands"
@@ -213,7 +201,7 @@ emitStmtsSpanM fg ig rgnId stmts indent emitStmtFn st0 = do
     go [] st = Right st
     go (sid :: rest) st =
       case findNodeM ig sid of
-        Nothing => go rest st
+        Nothing => Left ("missing Metal statement v" ++ show sid)
         Just sn => do
           st1 <- emitStmtFn sn indent st
           st2 <- flush st1

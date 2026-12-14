@@ -164,7 +164,7 @@ metalPrecision ig fg =
   case find invalid fg.nodes of
     Just n => Left ("Metal cannot preserve the precision of v" ++ show n.nodeId
                     ++ " (" ++ show n.ty ++ ") in " ++ fg.fnName)
-    Nothing => Right ()
+    Nothing => traverse_ (traverse_ checkArg . (.args)) fg.regions
   where
     representable : Ty -> Bool
     representable TF64 = False
@@ -175,6 +175,10 @@ metalPrecision ig fg =
     representable (TLArray _ el) = representable el
     representable _ = True
 
+    checkArg : BlockArg -> Either String ()
+    checkArg arg = if representable arg.argTy then Right ()
+                   else Left ("Metal cannot preserve the precision of argument v" ++ show arg.argId)
+
     invalid : UOpNode -> Bool
     invalid n = case n.instr of
       InstConst (CF64 _) => False
@@ -182,7 +186,7 @@ metalPrecision ig fg =
       where
         badSource : UOpNode -> UOpId -> Bool
         badSource user u = case findNodeM ig u of
-          Nothing => True
+          Nothing => isNothing (findValueTyM ig u)
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF
@@ -354,15 +358,4 @@ bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState
 bindRootParams spec ig st0 =
   case findRgnM ig spec.body.root of
     Nothing => st0
-    Just rr => foldl step st0 rr.params
-  where
-    step : MetalState -> UOpId -> MetalState
-    step st pid =
-      case findNodeM ig pid of
-        Just pn => case pn.arg of
-          ArgParamSlot sl _ =>
-            case listNth sl spec.params of
-              Just p  => bindVar pid p.name st
-              Nothing => st
-          _ => st
-        Nothing => st
+    Just rr => foldl (\s, (a, p) => bindVar a.argId p.name s) st0 (zip rr.args spec.params)

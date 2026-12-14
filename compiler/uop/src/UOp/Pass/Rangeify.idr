@@ -19,10 +19,6 @@ import public UOp.Pass.ArraysFuse
 -- Flags set by explicit graph builders and schedule application.
 
 public export
-nfGpuKernel : Bits16
-nfGpuKernel = 4
-
-public export
 nfAsyncCopy : Bits16
 nfAsyncCopy = 64
 
@@ -75,11 +71,9 @@ isFnGpuAdmissible fg =
       gpuOpAllowed n.op
       && isGpuParamTy n.ty
       && (n.op /= OpConst || isGpuScalarTy n.ty)
-      && (case (n.op, n.arg) of
-            (OpAlloc, ArgAlloc AllocLocal)  => True
-            (OpAlloc, ArgAlloc AllocShared) => True
-            (OpAlloc, _)                    => False
-            _                              => True)
+      && (case n.instr of
+            InstAlloc a => a == AllocLocal || a == AllocShared
+            _ => True)
 
 ||| Machine-checked invariant: every GPU scalar type is automatically a valid GPU parameter type.
 public export

@@ -43,79 +43,79 @@ rangeHeader fg ig n axis iv extent =
     AxisUnroll => Right ["#pragma unroll", serial]
     _ => Left ("unsupported Metal range axis " ++ axisKindName axis)
 
-emitJoinOrLoop : IndexedGraph -> Bool -> UOpNode -> Nat -> MetalState -> Either String MetalState
-emitJoinOrLoop ig isJoin nd indent st0 =
-  case nd.arg of
-    ArgRegion srId =>
-      case findRgnM ig srId of
-        Nothing => Left "join/loop missing region"
-        Just sr =>
-          let st1 = declParams 0 sr.params st0
-          in Right (if isJoin then { pendingJoins := sr.rgnId :: st1.pendingJoins } st1 else st1)
-    _ => Left "join/loop missing ArgRegion"
+-- A switch, join or loop returns to the enclosing computation. It does
+-- not create a new return destination.
+data MetalExit = KernelExit | RangeExit RegionId | ReduceExit RegionId String AcOp
+
+record MetalControl where
+  constructor Control
+  exitTo : MetalExit
+  loops : List RegionId
+
+declareM : RegionNode -> Nat -> MetalState -> Either String MetalState
+declareM r indent st = do
+  s <- foldlM alloc st r.args
+  -- The join's parameters live across both scopes. The statements
+  -- following its declaration are private to the first scope.
+  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := r.rgnId :: s.pendingJoins} s) else s)
   where
-    declParams : Nat -> List UOpId -> MetalState -> MetalState
-    declParams _ [] s = s
-    declParams i (pid :: ps) s =
-      case findNodeM ig pid of
-        Nothing => declParams (S i) ps s
-        Just pn =>
-          let pi  = mslTyInfo pn.ty
-              pnm = "v" ++ show pid
-              rhs = if not isJoin then maybe pi.zeroLit (nameOf s) (listNth i nd.src) else pi.zeroLit
-              s1  = bindVar pid pnm (emitLine indent (pi.name ++ " " ++ pnm ++ " = " ++ rhs ++ ";") s)
-          in declParams (S i) ps s1
+    alloc : MetalState -> BlockArg -> Either String MetalState
+    alloc s (MkBlockArg u _ TUnit _) = Right (bindVar u "0u" s)
+    alloc s a = do
+      -- A scalar local cannot carry a buffer's address space or strides.
+      when (isArrayTy a.argTy) (Left "Metal cannot transfer buffers through block arguments")
+      let v = "v" ++ show a.argId
+      pure (bindVar a.argId v (emitLine indent ((mslTyInfo a.argTy).name ++ " " ++ v ++ ";") s))
+
+copyJumpArgsM : Nat -> List (BlockArg, UOpId) -> MetalState -> Either String MetalState
+copyJumpArgsM _ [] s = Right s
+copyJumpArgsM indent ((MkBlockArg _ _ TUnit _, _) :: rest) s = copyJumpArgsM indent rest s
+copyJumpArgsM indent ((a, v) :: rest) s = do
+  unless (isEmitted s a.argId && isEmitted s v) (Left "unbound Metal jump operand")
+  let tmp = "next_v" ++ show a.argId
+      save = "const " ++ (mslTyInfo a.argTy).name ++ " " ++ tmp ++ " = " ++ nameOf s v ++ ";"
+  next <- copyJumpArgsM indent rest (emitLine indent save s)
+  pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
 
 mutual
-  emitStmtsListM : FnGraph -> IndexedGraph -> Nat -> RegionId -> List UOpId -> Nat ->
+  emitStmtsListM : FnGraph -> IndexedGraph -> Nat -> RegionId -> List GpuSite -> Nat ->
                    MetalState -> Either String MetalState
   emitStmtsListM _ _ _ _ [] _ st = Right st
-  emitStmtsListM fg ig depth rgnId (sid :: rest) indent st =
-    case findNodeM ig sid of
-      Nothing => emitStmtsListM fg ig depth rgnId rest indent st
-      Just sn => do
-        st1 <- emitStmtM fg ig depth sn indent st
-        st2 <- flushPureM fg ig rgnId indent st1
-        emitStmtsListM fg ig depth rgnId rest indent st2
+  emitStmtsListM fg ig depth rgnId (site :: rest) indent st = do
+    st1 <- case site of
+      BindLabel child => declareM child indent st
+      EmitBinding n => emitStmtM fg ig depth n indent st
+    st2 <- flushPureM fg ig rgnId indent st1
+    emitStmtsListM fg ig depth rgnId rest indent st2
 
-  emitSpanM : FnGraph -> IndexedGraph -> Nat -> RegionId -> List UOpId -> Nat ->
+  -- A range or reduction introduces its own jump scope.
+  emitBodyM : FnGraph -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
               MetalState -> Either String MetalState
-  emitSpanM fg ig depth rgnId stmts indent st0 = do
-    st1 <- flushPureM fg ig rgnId indent st0
-    emitStmtsListM fg ig depth rgnId stmts indent st1
+  emitBodyM fg ig depth rid indent out st = do
+    s <- emitRegionM fg ig depth rid indent (Control out []) ({pendingJoins := []} st)
+    pure ({pendingJoins := st.pendingJoins} s)
 
   emitReduceStepM : FnGraph -> IndexedGraph -> Nat -> RegionId -> Nat ->
                     String -> AcOp -> MetalState -> Either String MetalState
-  emitReduceStepM _ _ Z _ _ _ _ _ = Left "region nesting exceeded graph region count"
-  emitReduceStepM fg ig (S depth) bodyRgn indent accVar ac st0 =
-    case findRgnM ig bodyRgn of
-      Nothing => Left "missing reduce body region"
-      Just rn => do
-        st1 <- emitSpanM fg ig depth bodyRgn rn.stmts indent st0
-        case findNodeM ig rn.term of
-          Just term =>
-            case (term.op, term.src) of
-              (OpReturn, r0 :: _) =>
-                Right (emitLine indent (accVar ++ " = " ++ mslCombine ac accVar (nameOf st1 r0) ++ ";") st1)
-              _ => Left "reduce body must terminate with return value"
-          Nothing => Left "missing reduce body terminator"
+  emitReduceStepM fg ig depth rid indent acc op =
+    emitBodyM fg ig depth rid indent (ReduceExit rid acc op)
 
   emitStmtM : FnGraph -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
   emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
   emitStmtM fg ig (S depth) nd indent st =
     if opRole nd.op == RolePure then emitPureNode ig indent nd st
-    else case nd.op of
-      OpAlloc   => Right st
-      OpBarrier =>
-        let barStmt = case nd.arg of
-              ArgBarrier ScopeWarp   => "simdgroup_barrier(mem_flags::mem_threadgroup);"
-              ArgBarrier ScopeDevice => "threadgroup_barrier(mem_flags::mem_device);"
-              ArgBarrier ScopeSystem => "threadgroup_barrier(mem_flags::mem_device);"
-              _                      => "threadgroup_barrier(mem_flags::mem_threadgroup);"
+    else case nd.instr of
+      InstAlloc _ => Right st
+      InstBarrier scope =>
+        let barStmt = case scope of
+              ScopeWarp   => "simdgroup_barrier(mem_flags::mem_threadgroup);"
+              ScopeDevice => "threadgroup_barrier(mem_flags::mem_device);"
+              ScopeSystem => "threadgroup_barrier(mem_flags::mem_device);"
+              _           => "threadgroup_barrier(mem_flags::mem_threadgroup);"
         in Right (emitLine indent barStmt st)
-      OpShuffle =>
-        case (nd.arg, nd.src) of
-          (ArgShuffle sm, [valId, laneId]) =>
+      InstShuffle sm =>
+        case nd.src of
+          [valId, laneId] =>
             let vn = "v" ++ show nd.nodeId
                 fn = case sm of
                        ShflXor       => "simd_shuffle_xor"
@@ -126,37 +126,36 @@ mutual
             in Right (bindVar nd.nodeId vn
                         (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
                                           ++ fn ++ "(" ++ nameOf st valId ++ ", ushort(" ++ nameOf st laneId ++ "));") st))
-          _ => Left "shuffle expects ArgShuffle + (val, laneOrMask)"
-      OpAsyncCopy => Left "Metal OpAsyncCopy needs a threadgroup copy and completion event"
-      OpLoad    =>
+          _ => Left "shuffle expects (val, laneOrMask)"
+      InstLoad _ =>
         case nd.src of
-          (buf :: ix :: _) =>
+          [buf, ix] =>
             let vn = "v" ++ show nd.nodeId
             in Right (bindVar nd.nodeId vn
                         (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
                                           ++ nameOf st buf ++ "[" ++ nameOf st ix ++ "];") st))
           _ => Left "load expects (buf, idx)"
-      OpStore   =>
+      InstStore _ =>
         case nd.src of
-          (buf :: ix :: val :: _) =>
+          [buf, ix, val] =>
             Right (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)
           _ => Left "store expects (buf, idx, val)"
-      OpRange   =>
-        case (nd.src, nd.arg) of
-          (ext :: _, ArgRange ax bodyId) =>
+      InstRange ax bodyId =>
+        case nd.src of
+          [ext] =>
             case findRgnM ig bodyId of
               Nothing => Left "malformed range: missing body region"
               Just body =>
                 case body.params of
-                  [] => Left "malformed range: missing index param"
-                  (p0 :: _) => do
+                  [p0] => do
                     let iv = "v" ++ show p0
                     header <- rangeHeader fg ig nd ax iv (nameOf st ext)
                     let st1 = emitLines indent header (bindVar p0 iv st)
-                    st2 <- emitRegionM fg ig depth body.rgnId (S indent) Nothing st1
+                    st2 <- emitBodyM fg ig depth body.rgnId (S indent) (RangeExit body.rgnId) st1
                     Right (emitLine indent "}" st2)
+                  _ => Left "range expects one index in Metal"
           _ => Left "malformed range node"
-      OpReduce  =>
+      InstReduce _ _ =>
         case viewReduction nd of
           Just red =>
             case findRgnM ig red.bodyId of
@@ -175,108 +174,93 @@ mutual
                       Right (bindVar nd.nodeId av (emitLine indent "}" st3))
                   _ => Left "malformed reduce: expected one index parameter"
           Nothing => Left "malformed reduce node"
-      OpJoin    => emitJoinOrLoop ig True nd indent st
-      OpLoop    => emitJoinOrLoop ig False nd indent st
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
 
-  emitSwitchArmsM : FnGraph -> IndexedGraph -> Nat -> Nat -> Maybe RegionId ->
-                    List (Integer, RegionId) -> MetalState -> Either String MetalState
+  emitSwitchArmsM : FnGraph -> IndexedGraph -> Nat -> Nat -> MetalControl ->
+                    List (RegionId, List Integer) -> MetalState -> Either String MetalState
   emitSwitchArmsM _ _ _ _ _ [] st = Right st
-  emitSwitchArmsM fg ig depth indent activeLoop ((key, tgt) :: rest) st0 = do
-    let st1 = emitLine indent ("case " ++ show key ++ ": {") st0
-    st2 <- emitRegionM fg ig depth tgt (S indent) activeLoop st1
+  emitSwitchArmsM fg ig depth indent control ((tgt, keys) :: rest) st0 = do
+    let st1 = emitLine indent "{" (emitLines indent (map (\key => "case " ++ show key ++ ":") keys) st0)
+    st2 <- emitRegionM fg ig depth tgt (S indent) control st1
     let st3 = emitLine indent "} break;" st2
-    emitSwitchArmsM fg ig depth indent activeLoop rest st3
+    emitSwitchArmsM fg ig depth indent control rest st3
 
-  flushPendingJoinsM : FnGraph -> IndexedGraph -> Nat -> Nat -> Nat -> Maybe RegionId ->
+  flushPendingJoinsM : FnGraph -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
                        MetalState -> Either String MetalState
-  flushPendingJoinsM _ _ Z _ _ _ st0 = Right st0
-  flushPendingJoinsM fg ig (S d') joinMark indent activeLoop st0 =
+  flushPendingJoinsM _ _ Z mark _ _ st =
+    if length st.pendingJoins <= mark then Right st else Left "unemitted Metal join"
+  flushPendingJoinsM fg ig (S d') joinMark indent control st0 =
     if length st0.pendingJoins <= joinMark then Right st0
     else case st0.pendingJoins of
       [] => Right st0
       (jid :: rest) => do
-        let st1 = emitLine indent ("join_r" ++ show jid ++ ": {") ({ pendingJoins := rest } st0)
-        st2 <- emitRegionM fg ig d' jid (S indent) activeLoop st1
+        let st1 = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest } st0)
+        st2 <- emitRegionM fg ig d' jid (S indent) control st1
         let st3 = emitLine indent "}" st2
-        flushPendingJoinsM fg ig d' joinMark indent activeLoop st3
+        flushPendingJoinsM fg ig d' joinMark indent control st3
 
-  emitRegionM : FnGraph -> IndexedGraph -> Nat -> RegionId -> Nat -> Maybe RegionId ->
+  emitRegionM : FnGraph -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
                 MetalState -> Either String MetalState
   emitRegionM _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
-  emitRegionM fg ig (S depth) rgnId indent activeLoop st0 =
+  emitRegionM fg ig (S depth) rgnId indent control st0 =
     case findRgnM ig rgnId of
       Nothing => Left "missing region"
       Just rn => do
         let joinMark = length st0.pendingJoins
-        st1 <- emitSpanM fg ig depth rgnId rn.stmts indent st0
+        sites <- gpuSpine ig rn
+        ready <- flushPureM fg ig rgnId indent st0
+        st1 <- emitStmtsListM fg ig depth rgnId sites indent ready
         case findNodeM ig rn.term of
           Nothing => Left "missing terminator"
           Just term => do
-            st2 <- emitTermM fg ig depth rn term indent activeLoop st1
-            flushPendingJoinsM fg ig depth joinMark indent activeLoop st2
+            st2 <- emitTermM fg ig depth rn term indent control st1
+            flushPendingJoinsM fg ig depth joinMark indent control st2
 
-  emitTermM : FnGraph -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> Maybe RegionId ->
+  emitTermM : FnGraph -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
               MetalState -> Either String MetalState
-  emitTermM fg ig depth rn term indent activeLoop st =
-    case term.op of
-      OpReturn =>
-        if rn.kind == RgnFnBody then
-          let st1 = if ig.hasImplicitOut then
-                      case term.src of
-                        (rv :: _) =>
-                          let cond = if ig.use2D then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
-                          in emitLine indent ("if " ++ cond ++ " { out_result[0] = " ++ nameOf st rv ++ "; }") st
-                        [] => st
-                    else st
-          in Right (emitLine indent "return;" st1)
-        else Right st
-      OpUnreachable => Right (emitLine indent "return;" st)
-      OpSwitch =>
-        case (term.src, term.arg) of
-          (sc :: _, ArgSwitch arms defR) => do
+  emitTermM fg ig depth rn term indent control st =
+    case term.instr of
+      InstReturn =>
+        case control.exitTo of
+          KernelExit => case (ig.hasImplicitOut, term.src) of
+            (False, _) => Right (emitLine indent "return;" st)
+            (True, [rv]) =>
+              let cond = if ig.use2D then "(gid2.x == 0u && gid2.y == 0u)" else "(gid == 0u)"
+              in Right (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ nameOf st rv ++ "; }", "return;"] st)
+            _ => Left "missing Metal kernel result"
+          RangeExit rid => Right (finish rid st)
+          ReduceExit rid acc op => do
+            let [v] = term.src | _ => Left "missing Metal reduction result"
+            let combine = acc ++ " = " ++ mslCombine op acc (nameOf st v) ++ ";"
+            pure (finish rid (emitLine indent combine st))
+      InstUnreachable True => Right (emitLine indent "return;" st)
+      InstSwitch arms defR =>
+        case term.src of
+          [sc] => do
             let st1 = emitLine indent ("switch (" ++ nameOf st sc ++ ") {") st
-            st2 <- emitSwitchArmsM fg ig depth indent activeLoop arms st1
+            st2 <- emitSwitchArmsM fg ig depth indent control (gpuArms arms defR) st1
             let st3 = emitLine indent "default: {" st2
-            st4 <- emitRegionM fg ig depth defR (S indent) activeLoop st3
+            st4 <- emitRegionM fg ig depth defR (S indent) control st3
             Right (emitLines indent ["} break;", "}"] st4)
           _ => Left "switch missing scrutinee or arms"
-      OpJump =>
-        case term.arg of
-          ArgJump targetR =>
-            case findRgnM ig targetR of
-              Nothing => Left "jump to missing region"
-              Just tr =>
-                case tr.kind of
-                  RgnLoop =>
-                    if activeLoop == Just targetR then
-                      let pairs = zip tr.params term.src
-                          st1 = emitLoopTmps ig indent 0 pairs st
-                          st2 = emitLoopAssigns indent 0 pairs st1
-                      in Right (emitLine indent "continue;" st2)
-                    else do
-                      let st1 = emitLine indent "for (;;) {" st
-                      st2 <- emitRegionM fg ig depth targetR (S indent) (Just targetR) st1
-                      Right (emitLines indent ["break;", "}"] st2)
-                  RgnJoin =>
-                    let pairs = zip tr.params term.src
-                        st1 = foldl (\s, (p, v) => emitLine indent (nameOf s p ++ " = " ++ nameOf s v ++ ";") s) st pairs
-                    in Right (emitLine indent ("goto join_r" ++ show targetR ++ ";") st1)
-                  _ => Left "invalid jump target region kind"
-          _ => Left "jump missing ArgJump"
+      InstJump dest => do
+        edge <- gpuJump ig rn control.loops st.pendingJoins dest term.src
+        copied <- copyJumpArgsM indent edge.moves st
+        -- Metal has no goto. A transfer to an ancestor exits every
+        -- intervening loop and skips joins until the destination matches.
+        case edge.transfer of
+          EnterLoop => do
+            let opened = emitLine indent "do {" copied
+            s <- emitRegionM fg ig depth dest (S indent) ({loops := dest :: control.loops} control) opened
+            pure (emitLine indent ("} while (dest_r == " ++ show dest ++ "ul);") s)
+          _ => Right (route dest copied)
       _ => Left ("unsupported terminator in Metal kernel: " ++ opName term.op)
     where
-      emitLoopTmps : IndexedGraph -> Nat -> Nat -> List (UOpId, UOpId) -> MetalState -> MetalState
-      emitLoopTmps _ _ _ [] s = s
-      emitLoopTmps ig' ind i ((p, v) :: rest) s =
-        let ty = maybe (TInt W64 Signed) (.ty) (findNodeM ig' p)
-            s1 = emitLine ind ("const " ++ (mslTyInfo ty).name ++ " _n" ++ show i ++ " = " ++ nameOf s v ++ ";") s
-        in emitLoopTmps ig' ind (S i) rest s1
+      route : RegionId -> MetalState -> MetalState
+      route rid = emitLine indent ("dest_r = " ++ show rid ++ "ul;")
 
-      emitLoopAssigns : Nat -> Nat -> List (UOpId, UOpId) -> MetalState -> MetalState
-      emitLoopAssigns _ _ [] s = s
-      emitLoopAssigns ind i ((p, _) :: rest) s =
-        emitLoopAssigns ind (S i) rest (emitLine ind (nameOf s p ++ " = _n" ++ show i ++ ";") s)
+      finish : RegionId -> MetalState -> MetalState
+      finish rid s = if null control.loops && null s.pendingJoins then s else route rid s
 
 -- 2. Single-Kernel & Module Entrypoints
 
@@ -286,7 +270,8 @@ emitGeneralMetalKernel spec ig st0 =
       depth = S (S (length fg.regions) * 3)
       st1   = bindRootParams spec ig (emitHoistedLocalAllocs spec.buffers (emitSignature spec ig False st0))
   in do
-    st2 <- emitRegionM fg ig depth fg.root 1 Nothing st1
+    let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st1 else st1
+    st2 <- emitRegionM fg ig depth fg.root 1 (Control KernelExit []) st
     Right (emitLine 0 "}" st2)
 
 profileForTier : MetalTier -> HwId

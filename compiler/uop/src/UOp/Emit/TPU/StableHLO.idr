@@ -883,14 +883,10 @@ rowSeed nm dt seed = case (seed.instr, seed.src) of
       else if bits == one then Just "1.000000e+00"
       else Nothing
 
-induction : SM.SortedMap UOpId UOpNode -> RegionNode -> RegionId -> RegionKind -> Maybe UOpId
-induction nm rn parent kind = do
-  guard (rn.parent == Just parent && rn.kind == kind)
-  [iv] <- pure rn.params | _ => Nothing
-  p <- SM.lookup iv nm
-  InstParam 0 _ <- pure p.instr | _ => Nothing
-  guard (p.home == rn.rgnId && p.ty == TInt W64 Signed)
-  pure iv
+induction : RegionNode -> RegionId -> RegionKind -> Maybe UOpId
+induction rn parent kind = do
+  guard (rn.parent == Just parent && rn.kind == kind && null rn.decls)
+  singleInduction rn
 
 unitReturn : SM.SortedMap UOpId UOpNode -> RegionNode -> Bool
 unitReturn nm rn = fromMaybe False $ do
@@ -917,35 +913,25 @@ parseTensorLoop : FnGraph -> SM.SortedMap UOpId UOpNode -> UOpNode -> Maybe Tens
 parseTensorLoop fg nm r = do
   root <- lookupRegion fg.root fg.regions
   guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent &&
-         root.stmts == [r.nodeId] && r.home == fg.root && length fg.params == length root.params)
+         root.stmts == [r.nodeId] && r.home == fg.root && null root.decls)
   InstRange ax rowR <- pure r.instr | _ => Nothing
   guard (length r.src == 1 && (ax == AxisLoop || ax == AxisGlobal))
   row <- lookupRegion rowR fg.regions
-  i <- induction nm row fg.root RgnRangeBody
+  i <- induction row fg.root RgnRangeBody
   guard (unitReturn nm root && unitReturn nm row)
   st <- last' row.stmts >>= (\sid => SM.lookup sid nm)
   [output, dst, value] <- pure st.src | _ => Nothing
   guard (st.home == rowR && st.instr == InstStore StoreRaw && dst == i)
   -- Dropping the destination from the inputs turns it into a fresh
   -- tensor result. A borrowed parameter cannot supply that permission.
-  out <- SM.lookup output nm
-  InstParam _ Unique <- pure out.instr | _ => Nothing
+  (_, out) <- parameterAt root output
+  guard (out.argMode == Unique)
   v <- SM.lookup value nm
   dt <- tensorDType v.ty
-  guard (v.home == rowR && checkBuffers v.ty 0 root.params)
+  guard (v.home == rowR && all (\p => p.argTy == TLArray 1 v.ty || p.argTy == TArray 1 v.ty) root.args)
   inBufs <- removeOnce output root.params
   guard (length (filter (\n => n.op == OpLoad || n.op == OpArrayIndex || n.op == OpStore) fg.nodes) == length root.params)
   pure (MkTensorLoop inBufs row i v.ty dt st value)
-  where
-    checkBuffers : Ty -> Nat -> List UOpId -> Bool
-    checkBuffers _ _ [] = True
-    checkBuffers el slot (u :: us) =
-      fromMaybe False (do
-        p <- SM.lookup u nm
-        (ty, mode) <- listNth slot fg.params
-        pure (p.home == fg.root && p.instr == InstParam slot mode && p.ty == ty &&
-              (ty == TLArray 1 el || ty == TArray 1 el)))
-      && checkBuffers el (S slot) us
 
 -- The only value crossing the row reduction boundary must be input[row * cols + col],
 -- and the outer store must write that reduction result.
@@ -985,7 +971,7 @@ lowerRowReduce fg nm r red = do
                    "supply a constant i32 or an exact floating zero or one"
   Just col <- pure (lookupRegion colR fg.regions)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body region" "supply valid RgnReduceBody"
-  Just j <- pure (induction nm col loop.body.rgnId RgnReduceBody)
+  Just j <- pure (induction col loop.body.rgnId RgnReduceBody)
     | Nothing => refuse fg.fnName RuleMalformedIr "invalid reduction induction variable" "use 64-bit signed induction parameter"
   Just ret <- pure (SM.lookup col.term nm)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction return terminator" "terminate reduction body with OpReturn"

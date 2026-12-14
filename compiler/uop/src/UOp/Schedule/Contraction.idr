@@ -122,8 +122,17 @@ export
 (.storage) : ArrayKernel -> ArrayFootprint
 (.storage) (MkArrayKernel _ _ access) = access
 
--- At planning, zero is a lower bound on missing extents and on the
--- combined origin. At dispatch, every referenced argument is required.
+boundValue : (Nat -> Either String (Maybe Integer)) -> AffineBound -> Either String (Maybe Integer)
+boundValue _ (BoundNat n) = Right (Just (cast n))
+boundValue lookupArg (BoundArg slot) = lookupArg slot
+
+-- A missing extent at planning time cannot establish a live domain.
+-- At dispatch every referenced argument is required.
+boundExtent : (Nat -> Either String (Maybe Integer)) -> String -> AffineBound -> Either String Nat
+boundExtent lookupArg name b = do
+  Just n <- boundValue lookupArg b | Nothing => Right 0
+  if n < 0 then Left (name ++ " negative extent or pitch") else Right (cast n)
+
 export
 checkDomain : (Nat -> Either String (Maybe Integer)) -> String -> Ty -> StorageDomain -> Either String ()
 checkDomain lookupArg name ty domain = do
@@ -132,31 +141,21 @@ checkDomain lookupArg name ty domain = do
     then Right ()
     else Left (name ++ " byte span exceeds signed i64 addressing")
   where
-    value : AffineBound -> Either String (Maybe Integer)
-    value (BoundNat n) = Right (Just (cast n))
-    value (BoundArg slot) = lookupArg slot
-
-    extent : AffineBound -> Either String Nat
-    extent b = do
-      Just n <- value b | Nothing => Right 0
-      if n < 0 then Left (name ++ " negative extent or pitch") else Right (cast n)
-
     elements : StorageDomain -> Either String Nat
     elements (Pitched rows cols pitch step dr dc) = do
-      m <- extent rows
-      n <- extent cols
-      p <- extent pitch
-      r <- value dr
-      c <- value dc
+      S i <- boundExtent lookupArg name rows | Z => Right 0
+      S j <- boundExtent lookupArg name cols | Z => Right 0
+      p <- boundExtent lookupArg name pitch
+      r <- boundValue lookupArg dr
+      c <- boundValue lookupArg dc
       let offset : Integer = case (r, c) of
             (Just i, Just j) => i * cast p + j
             _ => 0
-      if m == 0 || n == 0 then Right 0
-        else if offset < 0 then Left (name ++ " negative origin")
-        else Right (storageSpan m n p step (cast offset))
+      if offset < 0 then Left (name ++ " negative origin")
+        else Right (storageSpan (S i) (S j) p step (cast offset))
     elements (Interleaved rows cols b) = do
-      S i <- extent rows | Z => Right 0
-      n <- extent cols
+      S i <- boundExtent lookupArg name rows | Z => Right 0
+      n <- boundExtent lookupArg name cols
       -- Only the occupied lanes of the last tile contribute.
       Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
 
@@ -172,26 +171,23 @@ node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNod
 region : FnGraph -> RegionId -> Either ContractionReject RegionNode
 region fg r = maybe (Left RejectNoContractionNest) Right (lookupRegion r fg.regions)
 
-||| Only a root parameter can name an invocation argument. An induction
-||| variable has the same instruction but a different binder.
-slotOf : FnGraph -> Ty -> OwnershipMode -> UOpNode -> Either ContractionReject Nat
-slotOf fg ty mode n = do
-  let InstParam slot usage = n.instr | _ => Left (RejectMissingOperand "parameter")
+||| Only a root parameter can name an invocation argument.
+slotOf : FnGraph -> Ty -> OwnershipMode -> UOpId -> Either ContractionReject Nat
+slotOf fg ty mode u = do
   root <- region fg fg.root
-  if n.home == fg.root && n.ty == ty && usage == mode
-     && nthList slot root.params == Just n.nodeId && nthList slot fg.params == Just (ty, mode)
+  let Just (slot, arg) = parameterAt root u | _ => Left (RejectMissingOperand "parameter")
+  if argSpec arg == (ty, mode)
     then Right slot
     else Left (RejectMissingOperand ("root parameter " ++ show slot))
 
 export
 affineBound : FnGraph -> UOpId -> Either ContractionReject AffineBound
 affineBound fg u = do
-  n <- node fg u
+  let Just n = lookupNode u fg.nodes | Nothing => BoundArg <$> slotOf fg i64 Borrow u
   case (n.ty, n.instr, n.src) of
     (TInt W64 Signed, InstConst (CBits W64 Signed raw), []) =>
       let v = interpBits W64 Signed raw in
       if v >= 0 then Right (BoundNat (cast v)) else Left (RejectMissingOperand "nonnegative bound")
-    (_, InstParam _ _, []) => BoundArg <$> slotOf fg i64 Borrow n
     _ => Left (RejectMissingOperand "constant or parameter i64 bound")
 
 constant : FnGraph -> UOpId -> Either ContractionReject Nat
@@ -262,10 +258,9 @@ counted fg parent n = do
       Right (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
-  let [iv] = body.params | _ => Left RejectNoContractionNest
-  p <- node fg iv
+  let [MkBlockArg iv _ (TInt W64 Signed) Borrow] = body.args | _ => Left RejectNoContractionNest
   if n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind
-     && p.ty == i64 && p.instr == InstParam 0 Borrow && p.home == bodyId
+     && null body.decls
     then Right (MkCounted iteration ext iv body)
     else Left RejectNoContractionNest
 
@@ -274,7 +269,7 @@ readAt fg ty id = do
   ld <- node fg id
   let (InstLoad LoadBorrow, [src, ix]) = (ld.instr, ld.src)
         | _ => Left (RejectMissingOperand "borrowed read")
-  slot <- node fg src >>= slotOf fg (TLArray 1 ty) Borrow
+  slot <- slotOf fg (TLArray 1 ty) Borrow src
   if ld.ty == ty then Right (slot, ix)
                  else Left (RejectMissingOperand "input element type")
 
@@ -317,7 +312,7 @@ output fg id = do
   st <- node fg id
   let (InstStore StoreRaw, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
         | _ => Left RejectNoOutputStore
-  slot <- node fg dst >>= slotOf fg (TLArray 1 TF32) Unique
+  slot <- slotOf fg (TLArray 1 TF32) Unique dst
   Right (slot, ix, val)
 
 scale : FnGraph -> UOpId -> UOpId -> Either ContractionReject Bits64
@@ -349,6 +344,7 @@ rowOutputs _ _ _ _ = Left (RejectUnsupportedEpilogue "unaccounted row statements
 extractArray : FnGraph -> Either ContractionReject ArrayKernel
 extractArray fg = do
   root <- region fg fg.root
+  unless (null root.decls) (Left RejectNoContractionNest)
   let [outer] = root.stmts | _ => Left RejectNoContractionNest
   row <- node fg outer >>= counted fg root
   let FreeAxis = row.iteration | _ => Left RejectNoContractionNest
@@ -396,7 +392,6 @@ extractArray fg = do
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of
       InstConst _ => False
-      InstParam _ _ => False
       InstAlu _ => False
       InstCast _ => False
       _ => not (elem n.nodeId ids)
@@ -420,21 +415,57 @@ directBounds fg vc = do
   [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
                    (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
 
+||| The result and the right-hand input need not have the same width.
+||| Gate/up reads a second slice. A chunk fold writes one partial per
+||| chunk to each of four separate buffers with four-byte elements.
+public export
+data ProductColumns
+  = SameWidth
+  | SecondSlice AffineBound
+  | Partials AffineBound AffineBound (Maybe Ty)
+
 -- Every output row stores even when K is zero. Inputs are live only
 -- when both free axes run. A dynamic free axis can still make them empty.
-checkProduct : VerifiedContraction -> DenseBounds -> Either String ()
-checkProduct vc b = do
+export
+checkProduct : (Nat -> Either String (Maybe Integer)) -> VerifiedContraction -> DenseBounds ->
+               ProductColumns -> Either String ()
+checkProduct lookupArg vc b shape = do
   let d = vc.desc
-      check = checkDomain (const (Right Nothing))
-  check "output" d.outTy (rectangle b.rows b.cols b.outPitch)
-  case (b.rows, b.cols) of
-    (BoundNat (S _), BoundNat (S _)) => do
-      let (r, c) = case vc.rhsStorage of
-            RhsStrided True _ => (b.cols, b.inner)
-            _ => (b.inner, b.cols)
-      check "lhs" (reprElemTy d.lhs.repr) (rectangle b.rows b.inner b.lhsPitch)
-      check "rhs" (reprElemTy d.rhs.repr) (rectangle r c b.rhsPitch)
-    _ => Right ()
+      shift = maybe (BoundNat 0) BoundArg d.rowOffSlot
+      rhs = reprElemTy d.rhs.repr
+  S _ <- boundExtent lookupArg "rows" b.rows | Z => Right ()
+  S n <- boundExtent lookupArg "columns" b.cols | Z => Right ()
+  output <- case shape of
+    Partials count width mask => do
+      nc <- boundValue lookupArg count
+      cc <- boundValue lookupArg width
+      case (nc, cc) of
+        (Just c, Just w) =>
+          if validChunks c w (cast (S n))
+            then Right () else Left "chunks must span the columns in signed i64"
+        _ => Right ()
+      traverse_ (\t => checkDomain lookupArg "mask" t (rectangle (BoundNat 1) b.cols b.cols)) mask
+      Right count
+    _ => Right b.cols
+  matrix "output" d.outTy b.rows output b.outPitch shift
+  S _ <- boundExtent lookupArg "reduction" b.inner | Z => Right ()
+  matrix "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch shift
+  cols <- case shape of
+    SecondSlice offset => do
+      off <- boundExtent lookupArg "second slice" offset
+      Right (BoundNat (off + S n))
+    _ => Right b.cols
+  case vc.rhsStorage of
+    RhsStrided True _ => matrix "rhs" rhs cols b.inner b.rhsPitch (BoundNat 0)
+    RhsStrided False _ => matrix "rhs" rhs b.inner cols b.rhsPitch (BoundNat 0)
+    RhsBlockedN width => checkDomain lookupArg "rhs" rhs (Interleaved cols b.inner width)
+  where
+    matrix : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> AffineBound -> Either String ()
+    matrix name ty rows cols pitch shift = do
+      width <- boundExtent lookupArg name cols
+      Just p <- boundValue lookupArg pitch | Nothing => Right ()
+      if p < cast width then Left (name ++ " pitch smaller than row width")
+        else checkDomain lookupArg name ty (Pitched rows cols pitch 1 shift (BoundNat 0))
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
@@ -453,14 +484,14 @@ classify fg = case fg.regions of
   _ :: _ :: _ :: _ :: _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
     let bounds = directBounds fg vc
-    traverse_ (checkProduct vc) bounds
+    traverse_ (\b => checkProduct (const (Right Nothing)) vc b SameWidth) bounds
     Right (ProductForm vc seed bounds)
   _ => Right (OtherForm RejectNoContractionNest)
 
 ||| The graph, its classification and the target come from the same plan.
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : ArrayProgram -> FnGraph -> KernelForm -> VerifiedKernel
+  MkVerifiedKernel : ArrayProgram UOp.ExtSym.noImports -> FnGraph -> KernelForm -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
@@ -485,7 +516,7 @@ kernelForm (MkVerifiedKernel _ _ form) = form
 export
 verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
 verifyKernel target fg = do
-  Right plan <- pure (prepareArrays target (MkUIRModule fg.fnName [] [fg]))
+  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [fg]))
     | Left err => Left (fg.fnName ++ ": " ++ show err)
   let [entry] = (arrayModule plan).fns
     | _ => Left (fg.fnName ++ ": device entry must be closed after planning")

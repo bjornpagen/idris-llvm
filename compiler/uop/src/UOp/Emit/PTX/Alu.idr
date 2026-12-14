@@ -31,20 +31,6 @@ log2eBits = 0x3FF71547652B82FE -- 1.4426950408889634
 ln2Bits : Bits64
 ln2Bits = 0x3FE62E42FEFA39EF   -- 0.6931471805599453
 
-lookupSrcNodesP : IndexedGraph -> List UOpId -> Either String (List UOpNode)
-lookupSrcNodesP _ [] = Right []
-lookupSrcNodesP ig (u :: us) = do
-  nd <- maybe (Left ("PTX missing source node v" ++ show u)) Right (findNodeM ig u)
-  rest <- lookupSrcNodesP ig us
-  Right (nd :: rest)
-
-lookupSrcRegsP : PtxState -> List UOpId -> Either String (List String)
-lookupSrcRegsP _ [] = Right []
-lookupSrcRegsP st (u :: us) = do
-  r <- lookupRegP st u
-  rest <- lookupSrcRegsP st us
-  Right (r :: rest)
-
 emitShiftConstP : Width -> Signedness -> Bool -> String -> String -> Integer -> PtxState -> PtxState
 emitShiftConstP w s isLeft dst a0 c st0 =
   let (goLeft, places) : (Bool, Integer) =
@@ -159,13 +145,13 @@ emitSfuF32P nd aop ft dst body st0 =
     PF64 => Left ("PTX SFU transcendental '" ++ aluOpName aop ++ "' does not support f64")
     _    => Right (canonFloatP ft dst (body dst ({ sfuUse := ExplicitApproxSfu } st0)))
 
-emitAluScalarP : IndexedGraph -> AluOp -> UOpNode -> PtxScalarTy -> List UOpNode -> List String ->
+emitAluScalarP : IndexedGraph -> AluOp -> UOpNode -> PtxScalarTy -> List Ty -> List String ->
                  PtxState -> Either String PtxState
-emitAluScalarP ig aop nd resSc srcNodes srcRegs st0 =
+emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
   let (dst, st1) = allocS (ptxScalarRegClass resSc) st0
       finish : PtxState -> Either String PtxState
       finish s = Right (bindP nd.nodeId dst s)
-  in case (aop, resSc, srcNodes, srcRegs) of
+  in case (aop, resSc, srcTys, srcRegs) of
     -- Unary integer ops
     (AluNeg, PSInt w s, [_], [a0]) =>
       finish (canonIntP w s dst (op2 ("neg" ++ ptxIntSuffix w Signed) dst a0 st1))
@@ -295,20 +281,20 @@ emitAluScalarP ig aop nd resSc srcNodes srcRegs st0 =
       finish (op3 ("min" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
     (AluMax, PSFloat ft, [_, _], [a0, a1]) =>
       finish (op3 ("max" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
-    (AluShlU, PSInt w Unsigned, [_, bNd], [a0, a1]) =>
-      finish (case constInt64M ig bNd.nodeId of
+    (AluShlU, PSInt w Unsigned, [_, _], [a0, a1]) =>
+      finish (case listNth 1 nd.src >>= constInt64M ig of
                 Just c  => emitShiftConstP w Unsigned True dst a0 c st1
                 Nothing => emitShiftDynP w Unsigned True dst a0 a1 st1)
-    (AluShrU, PSInt w Unsigned, [_, bNd], [a0, a1]) =>
-      finish (case constInt64M ig bNd.nodeId of
+    (AluShrU, PSInt w Unsigned, [_, _], [a0, a1]) =>
+      finish (case listNth 1 nd.src >>= constInt64M ig of
                 Just c  => emitShiftConstP w Unsigned False dst a0 c st1
                 Nothing => emitShiftDynP w Unsigned False dst a0 a1 st1)
-    (AluShlS, PSInt w Signed, [_, bNd], [a0, a1]) =>
-      finish (case constInt64M ig bNd.nodeId of
+    (AluShlS, PSInt w Signed, [_, _], [a0, a1]) =>
+      finish (case listNth 1 nd.src >>= constInt64M ig of
                 Just c  => emitShiftConstP w Signed True dst a0 c st1
                 Nothing => emitShiftDynP w Signed True dst a0 a1 st1)
-    (AluShrS, PSInt w Signed, [_, bNd], [a0, a1]) =>
-      finish (case constInt64M ig bNd.nodeId of
+    (AluShrS, PSInt w Signed, [_, _], [a0, a1]) =>
+      finish (case listNth 1 nd.src >>= constInt64M ig of
                 Just c  => emitShiftConstP w Signed False dst a0 c st1
                 Nothing => emitShiftDynP w Signed False dst a0 a1 st1)
     (AluRotl, PSInt W8 s, [_, _], [a0, a1]) =>
@@ -370,73 +356,73 @@ emitAluScalarP ig aop nd resSc srcNodes srcRegs st0 =
         in op2 "ex2.approx.ftz.f32" d pr (op3 "mul.rn.f32" pr a1 lg (op2 "lg2.approx.f32" lg a0 s3))) st1
     -- Comparisons (result is PSBool)
     (AluEq, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSBool =>
           let (t, s2) = rP st1
           in finish (op2 "not.pred" dst t (op3 "xor.pred" t a0 a1 s2))
         PSInt w _ =>
           finish (op3 ("setp.eq" ++ ptxBitSuffix w) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluEq in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluEq in PTX: " ++ show s0)
     (AluNe, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSBool => finish (op3 "xor.pred" dst a0 a1 st1)
         PSInt w _ => finish (op3 ("setp.ne" ++ ptxBitSuffix w) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluNe in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluNe in PTX: " ++ show s0)
     (AluSLt, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSInt w s =>
           let (x0, s2) = signExtSubWordP w s a0 st1
               (x1, s3) = signExtSubWordP w s a1 s2
           in finish (op3 ("setp.lt" ++ ptxIntSuffix w Signed) dst x0 x1 s3)
-        _ => Left ("invalid operand type for AluSLt in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluSLt in PTX: " ++ show s0)
     (AluSLe, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSInt w s =>
           let (x0, s2) = signExtSubWordP w s a0 st1
               (x1, s3) = signExtSubWordP w s a1 s2
           in finish (op3 ("setp.le" ++ ptxIntSuffix w Signed) dst x0 x1 s3)
-        _ => Left ("invalid operand type for AluSLe in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluSLe in PTX: " ++ show s0)
     (AluULt, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSInt w s =>
           let (x0, s2) = maskSubWordP w s a0 st1
               (x1, s3) = maskSubWordP w s a1 s2
           in finish (op3 ("setp.lo" ++ ptxIntSuffix w Unsigned) dst x0 x1 s3)
-        _ => Left ("invalid operand type for AluULt in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluULt in PTX: " ++ show s0)
     (AluULe, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSInt w s =>
           let (x0, s2) = maskSubWordP w s a0 st1
               (x1, s3) = maskSubWordP w s a1 s2
           in finish (op3 ("setp.ls" ++ ptxIntSuffix w Unsigned) dst x0 x1 s3)
-        _ => Left ("invalid operand type for AluULe in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluULe in PTX: " ++ show s0)
     (AluFEq, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSFloat ft => finish (op3 ("setp.eq" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluFEq in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluFEq in PTX: " ++ show s0)
     (AluFNe, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         -- IEEE `!=` is unordered (True on NaN), matching `UOp.Eval` (`not (f64EqBits a b)`).
         PSFloat ft => finish (op3 ("setp.neu" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluFNe in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluFNe in PTX: " ++ show s0)
     (AluFLt, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSFloat ft => finish (op3 ("setp.lt" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluFLt in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluFLt in PTX: " ++ show s0)
     (AluFLe, PSBool, [s0, _], [a0, a1]) => do
-      sc <- parsePtxScalarTy s0.ty
+      sc <- parsePtxScalarTy s0
       case sc of
         PSFloat ft => finish (op3 ("setp.le" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
-        _ => Left ("invalid operand type for AluFLe in PTX: " ++ show s0.ty)
+        _ => Left ("invalid operand type for AluFLe in PTX: " ++ show s0)
     -- Ternary ops
     (AluFma, PSFloat ft, [_, _, _], [a0, a1, a2]) =>
       let fs = if ft == PF64 then ".f64" else ".f32"
@@ -462,20 +448,15 @@ emitAluScalarP ig aop nd resSc srcNodes srcRegs st0 =
       finish (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1)
     _ => Left ("unsupported ALU op in PTX kernel: " ++ aluOpName aop)
 
-public export
-emitAluP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
-emitAluP ig nd st0 =
-  case nd.arg of
-    ArgAlu aop => do
-      srcNodes <- lookupSrcNodesP ig nd.src
-      let srcTys = map (.ty) srcNodes
-      if length srcNodes /= aluArity aop || not (aluTypesOk aop srcTys nd.ty)
+emitAluP : IndexedGraph -> UOpNode -> AluOp -> PtxState -> Either String PtxState
+emitAluP ig nd aop st0 = do
+      srcTys <- traverse (valueTyM ig) nd.src
+      if length srcTys /= aluArity aop || not (aluTypesOk aop srcTys nd.ty)
         then Left ("malformed/ill-typed ALU op '" ++ aluOpName aop ++ "' at v" ++ show nd.nodeId)
         else do
           resSc   <- parsePtxScalarTy nd.ty
-          srcRegs <- lookupSrcRegsP st0 nd.src
-          emitAluScalarP ig aop nd resSc srcNodes srcRegs st0
-    _ => Left "malformed Alu payload in PTX"
+          srcRegs <- traverse (lookupRegP st0) nd.src
+          emitAluScalarP ig aop nd resSc srcTys srcRegs st0
 
 -- A nearest-even conversion to f32 can invent a tie at a BF16 midpoint.
 -- Truncate toward zero and set the low bit on an inexact round trip.
@@ -592,34 +573,31 @@ emitCastScalarP CastBitcast (PSFloat PBF16) (PSInt W16 s2) dst s st1 =
   in Right (op2 ext dst h (op2 "cvt.rn.bf16.f32" h s st2))
 emitCastScalarP cop _ _ _ _ _ = Left ("unsupported cast '" ++ castOpName cop ++ "' in PTX")
 
-recordArrayViewP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
-recordArrayViewP ig nd st =
-  case nd.arg of
-    ArgArrayView rk =>
+recordArrayViewP : IndexedGraph -> Nat -> UOpNode -> PtxState -> Either String PtxState
+recordArrayViewP ig rk nd st =
       if length nd.src /= 2 + rk * 2 then Left "array_view operand count mismatch in PTX"
       else case nd.src of
         (base :: off :: rest) => do
           if isJust (SM.lookup base st.views)
             then Left ("nested OpArrayView is unsupported in PTX at v" ++ show nd.nodeId)
             else Right ()
-          baseNd <- maybe (Left ("array_view missing base node v" ++ show base)) Right (findNodeM ig base)
-          if not (isArrayTy baseNd.ty)
+          baseTy <- valueTyM ig base
+          if not (isArrayTy baseTy)
             then Left ("array_view base v" ++ show base ++ " is not an array")
             else Right ()
-          _ <- parsePtxScalarTy (arrayElemTy baseNd.ty)
+          _ <- parsePtxScalarTy (arrayElemTy baseTy)
           baseReg <- lookupRegP st base
           let strides = take rk (drop rk rest)
           _ <- checkIntOperands ig st (off :: strides)
           let st1 = { views := SM.insert nd.nodeId (MkArrayViewInfo base off strides) st.views } st
           Right (bindP nd.nodeId baseReg st1)
         _ => Left "array_view missing base/offset in PTX"
-    _ => Left "malformed array_view payload in PTX"
   where
     checkIntOperands : IndexedGraph -> PtxState -> List UOpId -> Either String ()
     checkIntOperands _ _ [] = Right ()
     checkIntOperands ig' s (u :: us) = do
-      un <- maybe (Left ("array_view missing index/stride node v" ++ show u)) Right (findNodeM ig' u)
-      sc <- parsePtxScalarTy un.ty
+      un <- valueTyM ig' u
+      sc <- parsePtxScalarTy un
       case sc of
         PSInt _ _ => do
           _ <- lookupRegP s u
@@ -630,21 +608,21 @@ public export
 emitPureNodeP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
 emitPureNodeP ig nd st0 =
   if isEmittedP st0 nd.nodeId then Right st0
-  else case nd.op of
-    OpConst =>
-      case (nd.arg, nd.ty) of
-        (ArgConst CUnit, TUnit) => Right (markUnitEmittedP nd.nodeId st0)
-        (ArgConst (CBool b), TBool) =>
+  else case nd.instr of
+    InstConst cv =>
+      case (cv, nd.ty) of
+        (CUnit, TUnit) => Right (markUnitEmittedP nd.nodeId st0)
+        (CBool b, TBool) =>
           let (dst, st1) = rP st0
               st2 = insn ("setp.ne.u32 " ++ dst ++ ", " ++ (if b then "1" else "0") ++ ", 0;") st1
           in Right (bindP nd.nodeId dst st2)
-        (ArgConst (CBits w _ raw), TInt w' s) =>
+        (CBits w _ raw, TInt w' s) =>
           if w /= w' then Left ("OpConst width mismatch at v" ++ show nd.nodeId)
           else
             let (dst, st1) = allocS (ptxScalarRegClass (PSInt w s)) st0
                 st2 = op2 (ptxIntMoveOpc w s raw) dst (ptxIntLit w s raw) st1
             in Right (bindP nd.nodeId dst st2)
-        (ArgConst (CF64 bits), ty) => do
+        (CF64 bits, ty) => do
           sc <- parsePtxScalarTy ty
           case sc of
             PSFloat ft =>
@@ -662,28 +640,28 @@ emitPureNodeP ig nd st0 =
               in Right (bindP nd.nodeId dst st2)
             _ => Left ("OpConst CF64 has non-float type " ++ show ty ++ " at v" ++ show nd.nodeId)
         _ => Left ("unsupported OpConst in PTX kernel at v" ++ show nd.nodeId ++ " (" ++ show nd.ty ++ ")")
-    OpAlu => emitAluP ig nd st0
-    OpCast =>
-      case (nd.src, nd.arg) of
-        ([s0], ArgCast cop) => do
-          srcNd <- maybe (Left ("cast missing source node v" ++ show s0)) Right (findNodeM ig s0)
-          if not (castTypesOk cop srcNd.ty nd.ty)
-            then Left ("ill-typed cast '" ++ castOpName cop ++ "' from " ++ show srcNd.ty ++ " to " ++ show nd.ty)
+    InstAlu op => emitAluP ig nd op st0
+    InstCast cop =>
+      case nd.src of
+        [s0] => do
+          srcTy <- valueTyM ig s0
+          if not (castTypesOk cop srcTy nd.ty)
+            then Left ("ill-typed cast '" ++ castOpName cop ++ "' from " ++ show srcTy ++ " to " ++ show nd.ty)
             else do
-              srcSc <- parsePtxScalarTy srcNd.ty
+              srcSc <- parsePtxScalarTy srcTy
               dstSc <- parsePtxScalarTy nd.ty
               sReg  <- lookupRegP st0 s0
               let (dst, st1) = allocS (ptxScalarRegClass dstSc) st0
               st2 <- emitCastScalarP cop srcSc dstSc dst sReg st1
               Right (bindP nd.nodeId dst st2)
-        _ => Left "cast expects 1 operand and ArgCast in PTX"
-    OpWhere =>
+        _ => Left "cast expects 1 operand in PTX"
+    InstWhere =>
       case nd.src of
         [c, t, f] => do
-          cNd <- maybe (Left ("where missing cond node v" ++ show c)) Right (findNodeM ig c)
-          tNd <- maybe (Left ("where missing true node v" ++ show t)) Right (findNodeM ig t)
-          fNd <- maybe (Left ("where missing false node v" ++ show f)) Right (findNodeM ig f)
-          if cNd.ty /= TBool || tNd.ty /= nd.ty || fNd.ty /= nd.ty
+          cTy <- valueTyM ig c
+          tTy <- valueTyM ig t
+          fTy <- valueTyM ig f
+          if cTy /= TBool || tTy /= nd.ty || fTy /= nd.ty
             then Left ("ill-typed where at v" ++ show nd.nodeId)
             else do
               sc <- parsePtxScalarTy nd.ty
@@ -704,12 +682,12 @@ emitPureNodeP ig nd st0 =
                           PSInt _ _    => insn ("selp.b32 " ++ dst ++ ", " ++ tR ++ ", " ++ fR ++ ", " ++ cR ++ ";") st1
               Right (bindP nd.nodeId dst st2)
         _ => Left "where expects 3 operands in PTX"
-    OpArrayView => recordArrayViewP ig nd st0
-    OpArrayIndex =>
+    InstArrayView rk => recordArrayViewP ig rk nd st0
+    InstArrayIndex =>
       case nd.src of
         (arrId :: ix0 :: restIx) => do
-          arrNd <- maybe (Left ("array_index missing array node v" ++ show arrId)) Right (findNodeM ig arrId)
-          if not (isArrayTy arrNd.ty) || arrayElemTy arrNd.ty /= nd.ty
+          arrTy <- valueTyM ig arrId
+          if not (isArrayTy arrTy) || arrayElemTy arrTy /= nd.ty
             then Left ("array_index type mismatch at v" ++ show nd.nodeId)
             else do
               elSc <- parsePtxScalarTy nd.ty

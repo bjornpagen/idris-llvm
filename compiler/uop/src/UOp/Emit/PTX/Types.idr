@@ -877,14 +877,14 @@ emitStoreScalarP sc addr val shared st0 =
 public export
 toIdx64P : IndexedGraph -> UOpId -> PtxState -> Either String (String, PtxState)
 toIdx64P ig uid st0 = do
-  nd <- maybe (Left ("PTX missing index node v" ++ show uid)) Right (findNodeM ig uid)
-  sc <- parsePtxScalarTy nd.ty
+  ty <- valueTyM ig uid
+  sc <- parsePtxScalarTy ty
   r  <- lookupRegP st0 uid
   case sc of
     PSInt W64 _        => Right (r, st0)
     PSInt _   Signed   => Right (cvt64 r st0)
     PSInt _   Unsigned => Right (cvtU64 r st0)
-    _ => Left ("PTX array index v" ++ show uid ++ " must be an integer, got " ++ show nd.ty)
+    _ => Left ("PTX array index v" ++ show uid ++ " must be an integer, got " ++ show ty)
 
 scaleAndAddAddrP : String -> String -> PtxScalarTy -> PtxState -> (String, PtxState)
 scaleAndAddAddrP baseReg idx64 sc st0 =
@@ -941,35 +941,23 @@ public export
 loadValidatedParamsP : PtxKernelHeader -> IndexedGraph -> RegionId -> PtxState -> Either String PtxState
 loadValidatedParamsP hdr ig rootR st0 = do
   rr <- maybe (Left "missing root region in PTX") Right (findRgnM ig rootR)
-  st1 <- loadList rr.params st0
+  st1 <- loadList rr.args hdr.params st0
   case hdr.implicitOut of
     Just _ =>
       let (ob, st2) = r64 st1
       in Right ({ outBufReg := ob } (op2 "ld.param.u64" ob "[out_result]" st2))
     Nothing => Right st1
   where
-    loadOne : UOpId -> PtxState -> Either String PtxState
-    loadOne pid st = do
-      pn <- maybe (Left ("missing root param node v" ++ show pid)) Right (findNodeM ig pid)
-      case pn.instr of
-        InstParam sl _ =>
-          case listNth sl hdr.params of
-            Nothing => Left ("root param slot " ++ show sl ++ " out of range in PTX")
-            Just p =>
-              case p.ty of
-                PParamPtr _ =>
-                  let (r, st1) = r64 st
-                  in Right (bindP pid r (op2 "ld.param.u64" r ("[" ++ p.name ++ "]") st1))
-                PParamScalar sc =>
-                  let (r, st1) = emitLoadScalarP sc p.name ".param" st
-                  in Right (bindP pid r st1)
-        _ => Left ("root param v" ++ show pid ++ " is not OpParam")
-
-    loadList : List UOpId -> PtxState -> Either String PtxState
-    loadList [] st = Right st
-    loadList (pid :: rest) st = do
-      st1 <- loadOne pid st
-      loadList rest st1
+    loadList : List BlockArg -> List PtxKernelParam -> PtxState -> Either String PtxState
+    loadList [] [] st = Right st
+    loadList (a :: rest) (p :: ps) st =
+      let (reg, next) = case p.ty of
+            PParamPtr _ =>
+              let (r, s) = r64 st
+              in (r, op2 "ld.param.u64" r ("[" ++ p.name ++ "]") s)
+            PParamScalar sc => emitLoadScalarP sc p.name ".param" st
+      in loadList rest ps (bindP a.argId reg next)
+    loadList _ _ _ = Left "root parameter count mismatch in PTX"
 
 public export
 declareValidatedSharedAllocsP : List PtxSharedAlloc -> PtxState -> PtxState
