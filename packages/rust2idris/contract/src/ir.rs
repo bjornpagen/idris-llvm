@@ -357,10 +357,6 @@ pub struct TargetProfile {
 /// Checked, normalized, monomorphic operation bound to real `rustc` evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedOperation {
-    /// Deterministic content hash of this operation's semantic contract (never selection-order index).
-    pub op_hash: String,
-    /// Stable private C ABI symbol name exported by generated Rust adapters (`r2i_<hash12>_<as>`).
-    pub symbol_name: String,
     /// Public Idris identifier requested by `as`.
     pub as_name: String,
     /// Callable public Rust route from the consumer crate (NEVER `tcx.def_path_str`).
@@ -410,7 +406,6 @@ pub struct HandleFamily {
     pub name: String,
     pub type_id: String,
     pub is_sync: bool,
-    pub drop_symbol: String,
     pub is_send: bool,
     pub needs_drop: bool,
     /// An inherent constructor names its concrete type in Rust source.
@@ -451,7 +446,6 @@ pub struct FrameObservation {
 pub struct NativeDescriptor {
     pub entry: crate::native::Entry,
     pub contract_sha256: String,
-    pub op_hash: String,
     pub symbol_name: String,
     pub idris_name: String,
     pub operands: Vec<NativeOperand>,
@@ -541,13 +535,7 @@ impl SealedContract {
                 ));
             }
 
-            let op = verify_operation(
-                &manifest.module,
-                spec,
-                extracted,
-                &target,
-                &mut handles_by_name,
-            )?;
+            let op = verify_operation(spec, extracted, &mut handles_by_name)?;
             operations.push(op);
         }
 
@@ -617,6 +605,7 @@ impl SealedContract {
         };
 
         contract.contract_sha256 = contract.digest()?;
+        contract.validate_names()?;
         Ok(contract)
     }
 
@@ -696,10 +685,8 @@ fn resolve_label_to_index(
 }
 
 fn verify_operation(
-    module: &str,
     spec: &ImportSpec,
     ex: &ExtractedCall,
-    target: &TargetProfile,
     handles: &mut BTreeMap<String, HandleFamily>,
 ) -> Result<VerifiedOperation, Refusal> {
     let loc = format!("import {} ({})", spec.as_name, spec.path);
@@ -844,24 +831,7 @@ fn verify_operation(
 
     let (returns, borrow_origin) = classify_return(spec, ex, &params, handles, &loc)?;
 
-    // Distinct public entries need distinct operation markers even if two
-    // selections happen to call the same Rust monomorphization.
-    let op_seed = format!(
-        "v{CONTRACT_SCHEMA_VERSION}|{module}.{}|{}|{}|{}|{}|{:?}|{:?}",
-        spec.as_name,
-        ex.def_path_hash,
-        spec.public_path_key(),
-        target.rust_triple,
-        target.data_layout,
-        params,
-        returns
-    );
-    let op_hash = sha256_str(&op_seed);
-    let symbol_name = format!("r2i_{}_{}", &op_hash[..12], spec.as_name);
-
     Ok(VerifiedOperation {
-        op_hash,
-        symbol_name,
         as_name: spec.as_name.clone(),
         public_path: spec.path.clone(),
         resolved_crate: ex.resolved_crate.clone(),
@@ -1136,15 +1106,9 @@ fn classify_return(
                     "select an associated constructor returning its own static resource type",
                 ));
             }
-            let drop_hash = sha256_str(&format!("drop|{name}|{type_id}"));
             let family = HandleFamily {
                 name: name.clone(),
                 type_id: type_id.clone(),
-                drop_symbol: format!(
-                    "r2i_drop_{}_{}",
-                    &drop_hash[..12],
-                    name.to_ascii_lowercase()
-                ),
                 is_send: *is_send,
                 is_sync: *is_sync,
                 needs_drop: *needs_drop,

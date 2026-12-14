@@ -262,13 +262,13 @@ impl R2iOwnedResult {
             );
         }
     }
-    for op in &contract.operations {
-        emit_core_fn(&mut s, op);
+    for (id, op) in contract.operations.iter().enumerate() {
+        emit_core_fn(&mut s, id, op);
     }
     s
 }
 
-fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
+fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation) {
     let mut sig_params = Vec::new();
     let mut call_args = Vec::new();
     let mut receiver = None;
@@ -336,14 +336,14 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
         let _ = writeln!(
             out,
             "pub(crate) static OP_{}: r2i_driver::Operation<{result}> = r2i_driver::Operation::new();",
-            op.op_hash.to_uppercase()
+            id
         );
     }
     let ret_rust = rust_return(op.returns.transport(), "*mut R2iOwnedResult");
     let _ = writeln!(
         out,
         "#[inline(always)]\npub(crate) fn core_{}({}) -> {ret_rust} {{",
-        op.op_hash,
+        id,
         sig_params.join(", ")
     );
 
@@ -416,7 +416,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
     } else {
         &call_invocation
     };
-    let body_expr = emit_return_decode(op, invocation);
+    let body_expr = emit_return_decode(id, op, invocation);
 
     if let Some(index) = receiver {
         let _ = writeln!(
@@ -482,7 +482,7 @@ fn scalar_bits(ty: &ScalarTy) -> &'static str {
     }
 }
 
-fn emit_return_decode(op: &VerifiedOperation, call: &str) -> String {
+fn emit_return_decode(id: usize, op: &VerifiedOperation, call: &str) -> String {
     let result = |payload: &str| {
         format!(
             "match {call} {{ Ok(x) => R2iOwnedResult::{payload}, Err(e) => R2iOwnedResult::Message(format!(\"{{e}}\")) }}.into_raw()"
@@ -493,7 +493,7 @@ fn emit_return_decode(op: &VerifiedOperation, call: &str) -> String {
         // Future<Output = T> + 'static without imposing Send or Unpin.
         ReturnContract::Owner(_) => format!(
             "{{ let future = {call}; unsafe {{ OP_{}.start(future) }}.map_or(0, |ticket| ticket.into_raw()) }}",
-            op.op_hash.to_uppercase()
+            id
         ),
         ReturnContract::Unit => format!("{{ {call}; }}"),
         ReturnContract::Scalar(ScalarTy::Bool) => format!("u8::from({call})"),
@@ -561,7 +561,7 @@ fn emit_adapter(contract: &SealedContract, target: AdapterTarget) -> String {
     );
 
     if contract.needs_owned_result() && !is_native {
-        let prefix = contract.helper_prefix();
+        let prefix = contract.symbol("");
         let _ = write!(
             out,
             r#"use r2i_core::R2iOwnedResult as Owned;
@@ -631,25 +631,25 @@ pub unsafe extern "C" fn {prefix}resFree(res: *mut core::ffi::c_void) {{
     }
 
     for h in contract.handles.iter().filter(|h| h.owner_type.is_none()) {
-        emit_handle_drop(&mut out, h);
+        emit_handle_drop(&mut out, contract, h);
     }
 
-    for op in &contract.operations {
-        emit_adapter_fn(&mut out, op, target);
+    for (id, op) in contract.operations.iter().enumerate() {
+        emit_adapter_fn(&mut out, contract, id, op, target);
     }
 
     out
 }
 
-fn emit_handle_drop(out: &mut String, h: &HandleFamily) {
+fn emit_handle_drop(out: &mut String, contract: &SealedContract, h: &HandleFamily) {
     let _ = writeln!(
         out,
         "#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}(ptr: *mut core::ffi::c_void) -> i64 {{\n    unsafe {{ r2i_core::drop_handle(ptr) }}\n}}\n",
-        h.drop_symbol
+        contract.symbol(&format!("drop{}", h.name))
     );
 }
 
-fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarget) {
+fn emit_adapter_fn(out: &mut String, contract: &SealedContract, id: usize, op: &VerifiedOperation, target: AdapterTarget) {
     let is_native = matches!(target, AdapterTarget::Native);
     let result = op.returns.transport();
     let ret_ty = rust_return(result, "*mut core::ffi::c_void");
@@ -733,7 +733,7 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
 
     let entry = match &op.returns {
         ReturnContract::Owner(output) => {
-            emit_owner_entries(out, op, output);
+            emit_owner_entries(out, contract, id, op, output);
             Entry::Start
         }
         _ => Entry::Direct,
@@ -742,14 +742,14 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
     let _ = writeln!(
         out,
         "#[unsafe(no_mangle)]\npub {unsafe_kw}extern \"C\" fn {}({}) -> {ret_ty} {{",
-        entry.symbol(op),
+        entry.symbol(contract, op),
         ffi_params.join(", ")
     );
     for line in conversions {
         out.push_str(&line);
         out.push('\n');
     }
-    let call = format!("r2i_core::core_{}({})", op.op_hash, core_args.join(", "));
+    let call = format!("r2i_core::core_{}({})", id, core_args.join(", "));
     if matches!(result, Output::Owned) {
         let _ = writeln!(out, "    {call} as *mut core::ffi::c_void");
     } else {
@@ -758,8 +758,8 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
     out.push_str("}\n\n");
 }
 
-fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureOutput) {
-    let instance = format!("r2i_core::OP_{}", op.op_hash.to_uppercase());
+fn emit_owner_entries(out: &mut String, contract: &SealedContract, id: usize, op: &VerifiedOperation, result: &FutureOutput) {
+    let instance = format!("r2i_core::OP_{}", id);
     let decode = match result {
         FutureOutput::Unit => "() => (1, 0u64)".to_owned(),
         FutureOutput::Value(ty) => format!("x => (1, {})", scalar_bits(ty)),
@@ -772,7 +772,7 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
     };
     let size = op.receipt_bytes();
     let success = if let FutureOutput::Open { handle, fallible } = result {
-        let close = Entry::Close.symbol(op);
+        let close = Entry::Close.symbol(contract, op);
         let _ = writeln!(
             out,
             "#[unsafe(no_mangle)]\npub extern \"C\" fn {close}(key: u64) -> u64 {{\n    r2i_core::HOLD_{handle}.ticket(key).cancel().map_or_else(|e| e as u64, |_| 0)\n}}\n"
@@ -821,7 +821,7 @@ pub unsafe extern "C" fn {symbol}(key: u64, out: *mut u8, bytes: i64) -> u64 {{
     tag
 }}
 "#,
-            symbol = entry.symbol(op)
+            symbol = entry.symbol(contract, op)
         );
     }
 }

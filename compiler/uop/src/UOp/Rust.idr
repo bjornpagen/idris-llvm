@@ -78,15 +78,14 @@ readHelper bs = do
 readLeaf : String -> String -> List Bits8 -> Either String (RustLeaf, List Bits8)
 readLeaf root digest bytes = do
   (name, a) <- decodeString bytes
-  (sym, b) <- decodeString a
-  (entry :: ret :: c) <- pure b | _ => Left ("truncated Rust signature for " ++ name)
+  (entry :: ret :: c) <- pure a | _ => Left ("truncated Rust signature for " ++ name)
   (args, d) <- decodeList decodeByte c
   Just sig <- pure (readSignature entry ret args) | Nothing => Left ("invalid Rust signature for " ++ name)
   (fixed, rest) <- readFrame name d
-  unless (isPrefixOf (root ++ ".Internal.Native.prim__") name &&
-          isPrefixOf "r2i_" sym && all ident (unpack sym) ) $
+  unless (not (null name) && all ident (unpack name) &&
+          ((entry == 0) == (name == "contractDigestPrefix"))) $
     Left ("invalid Rust leaf " ++ name)
-  Right (MkRustLeaf name sym digest sig fixed, rest)
+  Right (MkRustLeaf root name digest sig fixed, rest)
 
 -- Rustc reports the unversioned Darwin triple in its target specification.
 matches : HwTarget -> String -> Bool
@@ -95,7 +94,7 @@ matches hw t = hw.backend == BackendLLVM && hw.triple /= targetWasm64.triple &&
 
 export
 decodeRustPackage : HwTarget -> String -> List Bits8 -> Either String RustPackage
-decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 4 :: bytes) = do
+decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 5 :: bytes) = do
   (target, a) <- decodeString bytes
   unless (matches hw target) $ Left ("Rust target " ++ target ++ " does not match " ++ hw.triple)
   (digest, b) <- decodeString a
@@ -107,11 +106,12 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 4 :: bytes) = do
   unless (all (\part => part /= "" && all ident (unpack part)) (split (== '.') root)) $
     Left "invalid Rust module name"
   (ops, e) <- decodeList (readLeaf root digest) d
-  when (isNil ops) $ Left "empty Rust package"
+  (first :: _ :: _) <- pure ops | _ => Left "missing Rust digest or operation"
+  RustDigest <- pure first.signature | _ => Left "expected Rust digest before operations"
   (reactor, f) <- decodeBool e
   (helpers, []) <- decodeList readHelper f | _ => Left "trailing Rust descriptor data"
   Right (MkRustPackage (dir ++ "/native/src") root digest (dir ++ "/native/" ++ lib) ops reactor helpers)
-decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v4"
+decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v5"
 
 export
 rustLeaves : List RustPackage -> Either String RustRegistry

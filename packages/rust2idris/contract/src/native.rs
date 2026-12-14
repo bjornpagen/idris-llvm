@@ -56,8 +56,8 @@ impl Entry {
     pub fn idris(self, op: &VerifiedOperation) -> String {
         format!("{}{}", op.as_name, self.suffix())
     }
-    pub fn symbol(self, op: &VerifiedOperation) -> String {
-        format!("{}{}", op.symbol_name, self.suffix())
+    pub fn symbol(self, contract: &SealedContract, op: &VerifiedOperation) -> String {
+        contract.symbol(&self.idris(op))
     }
 }
 
@@ -66,7 +66,6 @@ pub struct Leaf<'a> {
     pub entry: Entry,
     pub idris: String,
     pub symbol: String,
-    pub op_hash: &'a str,
     pub params: &'a [ParamContract],
     pub returns: ReturnContract,
 }
@@ -76,14 +75,14 @@ impl<'a> Leaf<'a> {
         Self {
             entry: Entry::Digest,
             idris: "contractDigestPrefix".into(),
-            symbol: format!("r2i_{}_contractDigestPrefix", &contract.contract_sha256[..12]),
-            op_hash: &contract.contract_sha256,
+            symbol: contract.symbol("contractDigestPrefix"),
+
             params: &[],
             returns: ReturnContract::Scalar(ScalarTy::U64),
         }
     }
 
-    pub fn operation(op: &'a VerifiedOperation) -> impl Iterator<Item = Self> + 'a {
+    fn operation(contract: &'a SealedContract, op: &'a VerifiedOperation) -> impl Iterator<Item = Self> + 'a {
         use Entry::*;
         static KEY: [ParamContract; 1] =
             [ParamContract::Scalar { index: 0, label: String::new(), ty: ScalarTy::U64 }];
@@ -97,8 +96,8 @@ impl<'a> Leaf<'a> {
         entries.iter().copied().map(move |entry| Self {
             entry,
             idris: entry.idris(op),
-            symbol: entry.symbol(op),
-            op_hash: &op.op_hash,
+            symbol: entry.symbol(contract, op),
+
             params: if matches!(entry, Direct | Start) { &op.params } else { &KEY },
             returns: if entry == Direct {
                 op.returns.clone()
@@ -209,10 +208,30 @@ impl SealedContract {
         self.operations.iter().any(|op| matches!(op.returns.transport(), Output::Owned))
     }
 
-    // Chez loads multiple packages into one process. A result may be
-    // interpreted and freed only by the library that produced it.
-    pub fn helper_prefix(&self) -> String {
-        format!("r2i_{}_owned_", &self.contract_sha256[..12])
+    // Private entry names are meaningful only within a sealed contract.
+    // Every exported operation, destructor and helper uses that same namespace.
+    pub fn symbol(&self, name: &str) -> String {
+        format!("r2i_{}_{name}", self.contract_sha256)
+    }
+
+    pub fn leaves(&self) -> impl Iterator<Item = Leaf<'_>> {
+        std::iter::once(Leaf::digest(self))
+            .chain(self.operations.iter().flat_map(|op| Leaf::operation(self, op)))
+    }
+
+    pub(crate) fn validate_names(&self) -> Result<(), Refusal> {
+        let mut names = std::collections::BTreeSet::new();
+        for call in self.chez_calls() {
+            if !names.insert(call.name.clone()) {
+                return Err(Refusal::new(
+                    format!("multiple generated bindings for {}", call.name),
+                    &self.module,
+                    RefusalReason::InvalidIdentifier,
+                    "choose a distinct import name, including generated owner and result methods",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn owned_helpers(&self) -> impl Iterator<Item = Call> {
@@ -230,26 +249,26 @@ impl SealedContract {
         .into_iter()
         .map(move |(name, args, result)| Call {
             name: name.into(),
-            symbol: format!("{}{}", self.helper_prefix(), name),
+            symbol: self.symbol(name),
             args,
             result,
         })
     }
 
     pub fn chez_calls(&self) -> Vec<Call> {
-        let mut calls = vec![Leaf::digest(self).call()];
+        let mut calls: Vec<_> = self.leaves().map(|leaf| leaf.call()).collect();
         if self.needs_owned_result() {
             calls.extend(self.owned_helpers());
         }
-        for h in &self.handles {
+        for h in self.handles.iter().filter(|h| h.owner_type.is_none()) {
+            let name = format!("drop{}", h.name);
             calls.push(Call {
-                name: format!("drop{}", h.name),
-                symbol: h.drop_symbol.clone(),
+                symbol: self.symbol(&name),
+                name,
                 args: vec![Transport::Owned],
                 result: Output::Scalar(AbiScalar::I64),
             });
         }
-        calls.extend(self.operations.iter().flat_map(Leaf::operation).map(|leaf| leaf.call()));
         calls
     }
 }
@@ -472,15 +491,14 @@ pub fn imports(
                 | (u8::from(f.has_tail_call) << 2),
         );
     }
-    let mut out = b"R2I\x04".to_vec();
+    let mut out = b"R2I\x05".to_vec();
     text(&mut out, &contract.target.llvm_target);
     text(&mut out, &contract.contract_sha256);
     text(&mut out, archive);
     text(&mut out, &contract.module);
     nat(&mut out, rows.len());
     for row in rows {
-        text(&mut out, &format!("{}.Internal.Native.{}", contract.module, row.primitive()));
-        text(&mut out, &row.symbol_name);
+        text(&mut out, &row.idris_name);
         out.push(row.entry.tag());
         out.push(match row.result {
             NativeResult::Unit => 0,

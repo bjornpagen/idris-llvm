@@ -107,9 +107,9 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 9 and binary `R2I` revision 4 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+Contract version 10 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
 
-Regenerate the provider and rebuild the client together when upgrading. The contract revision contributes to operation symbols. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
+Regenerate the provider and rebuild the client together when upgrading. Every exported name includes the full contract digest, including destructors and result helpers. Each descriptor carries one local name from which the compiler derives the Idris declaration and linker symbol. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
 
 A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. The compiler preserves the measured extension on both declarations and calls, including return values. Rust's debug text is diagnostic only.
 

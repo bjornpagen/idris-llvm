@@ -155,8 +155,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), Refusal> {
     println!("data_layout: {}", contract.target.data_layout);
     for op in &contract.operations {
         println!(
-            "  - {} -> {} [resolved crate={}, def_hash={}, sym={}]",
-            op.as_name, op.public_path, op.resolved_crate, op.def_path_hash, op.symbol_name
+            "  - {} -> {} [resolved crate={}, def_hash={}]",
+            op.as_name, op.public_path, op.resolved_crate, op.def_path_hash
         );
     }
     Ok(())

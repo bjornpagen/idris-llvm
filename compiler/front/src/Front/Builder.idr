@@ -591,7 +591,7 @@ emitBuiltin loc bs =
 
 export
 emitImport : Loc -> RustRegistry -> RustLeaf -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitImport loc imports leaf = emitExternal loc imports rustImportId leaf.callKey leaf.result
+emitImport loc imports leaf = emitExternal loc imports rustImportId leaf.symbol leaf.result
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

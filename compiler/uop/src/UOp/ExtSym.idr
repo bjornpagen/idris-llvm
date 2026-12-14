@@ -5,7 +5,6 @@ module UOp.ExtSym
 
 import Data.List
 import Data.SortedMap as SM
-import Data.SortedSet as SS
 import UOp.Bits
 import UOp.Effects
 import UOp.Types
@@ -49,8 +48,8 @@ data RustSignature
 public export
 record RustLeaf where
   constructor MkRustLeaf
-  primitive : String
-  symbol : String
+  leafModule : String
+  binding : String
   contractDigest : String
   signature : RustSignature
   frameBytes : Nat
@@ -96,11 +95,15 @@ public export
 (.operands) = map fst . rustParams
 
 public export
-(.callKey) : RustLeaf -> String
-(.callKey) leaf = leaf.symbol ++ "/" ++ leaf.contractDigest
+(.primitive) : RustLeaf -> String
+(.primitive) leaf = leaf.leafModule ++ ".Internal.Native.prim__" ++ leaf.binding
 
--- Both names select the same descriptor. Even two different digests
--- cannot share one native symbol in the final link.
+-- The linker identity is also the key in the executable graph. Changing
+-- any part of a sealed contract requires relinking its own operations.
+public export
+(.symbol) : RustLeaf -> String
+(.symbol) leaf = "r2i_" ++ leaf.contractDigest ++ "_" ++ leaf.binding
+
 export
 data RustRegistry = Registry (SM.SortedMap String RustLeaf) (SM.SortedMap String RustLeaf)
 
@@ -110,16 +113,17 @@ noImports = Registry SM.empty SM.empty
 
 export
 indexImports : List RustLeaf -> Either String RustRegistry
-indexImports leaves = map snd (foldlM register (SS.empty, noImports) leaves)
+indexImports = foldlM register noImports
   where
-    register : (SS.SortedSet String, RustRegistry) -> RustLeaf ->
-               Either String (SS.SortedSet String, RustRegistry)
-    register (symbols, Registry names keys) leaf = do
-      Nothing <- pure (SM.lookup leaf.primitive names)
-        | Just _ => Left ("ambiguous Rust primitive " ++ leaf.primitive)
-      when (SS.contains leaf.symbol symbols) $ Left ("ambiguous Rust symbol " ++ leaf.symbol)
-      Right (SS.insert leaf.symbol symbols,
-             Registry (SM.insert leaf.primitive leaf names) (SM.insert leaf.callKey leaf keys))
+    register : RustRegistry -> RustLeaf -> Either String RustRegistry
+    register (Registry names keys) leaf = do
+      let pname = leaf.primitive
+          symbol = leaf.symbol
+      Nothing <- pure (SM.lookup pname names)
+        | Just _ => Left ("ambiguous Rust primitive " ++ pname)
+      Nothing <- pure (SM.lookup symbol keys)
+        | Just _ => Left ("ambiguous Rust symbol " ++ symbol)
+      Right (Registry (SM.insert pname leaf names) (SM.insert symbol leaf keys))
 
 export
 resolvePrimitive : RustRegistry -> String -> Maybe RustLeaf

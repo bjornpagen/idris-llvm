@@ -5,7 +5,7 @@
 //! and frame inspector for generated leaf functions.
 
 use r2i_cargo::AdapterBuild;
-use r2i_contract::native::{Leaf, imports};
+use r2i_contract::native::imports;
 use r2i_contract::{
     EffectProfile, MemAccess, NativeDescriptor, Refusal, RefusalReason,
     WrapperVerifyReport,
@@ -87,9 +87,7 @@ pub fn build_native_artifacts(
     let staged_archive = native_dir.join(&archive_name);
     let bc_path = bc_dir.join(format!("{}.bc", top.lib_stem));
     compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top.lib_stem)?;
-    let leaves: Vec<_> = std::iter::once(Leaf::digest(contract))
-        .chain(contract.operations.iter().flat_map(Leaf::operation))
-        .collect();
+    let leaves: Vec<_> = contract.leaves().collect();
     let (mut stack_facts, reactor) =
         frames::inspect(&tools.llvm_bin, &bc_path, &cargo_target, &contract.target, &leaves)?;
 
@@ -109,7 +107,6 @@ pub fn build_native_artifacts(
             Ok(NativeDescriptor {
                 entry: op.entry,
                 contract_sha256: contract.contract_sha256.clone(),
-                op_hash: op.op_hash.to_owned(),
                 symbol_name: op.symbol,
                 idris_name: op.idris,
                 operands,
