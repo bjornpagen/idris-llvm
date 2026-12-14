@@ -1,10 +1,9 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed 44-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
+||| Closed 39-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
 ||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
 |||
-||| Every `RolePure` opcode is unconditionally pure, total, non-allocating, and
-||| non-mutable-reading (`OpField` is strictly pure; TRMC holes live under
+||| Scalar families require a defined operand at admission before interning.
 ||| `OpHole`; `TReuseTok` is minted exclusively by `OpReset`).
 module UOp.Op
 
@@ -17,18 +16,15 @@ import UOp.Types
 
 %default total
 
-||| Closed 44-op opcode set (hard cap <= 45).
+||| Closed 39-op opcode set (hard cap <= 45).
 public export
 data Op
-  -- Group 1: Values & Pure Scalar (5)
+  -- Group 1: Values & Pure Scalar (4)
   = OpConst
-  | OpParam
   | OpAlu
   | OpCast
   | OpWhere
-  -- Group 2: Structured Regions, Control & Guards (11)
-  | OpJoin
-  | OpLoop
+  -- Group 2: Structured Regions, Control & Guards (8)
   | OpJump
   | OpSwitch
   | OpReturn
@@ -37,7 +33,6 @@ data Op
   | OpGuard
   | OpCrash
   | OpUnreachable
-  | OpWait
   -- Group 3: ADTs, Closures & Suspensions (7)
   | OpCon
   | OpField
@@ -46,7 +41,7 @@ data Op
   | OpApply
   | OpMemoDelay
   | OpMemoForce
-  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (13)
+  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
   | OpArrayBuild
   | OpArrayIndex
   | OpArrayView
@@ -59,7 +54,6 @@ data Op
   | OpExchange
   | OpArrayUpdate
   | OpShuffle
-  | OpAsyncCopy
   -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
   | OpDup
   | OpDrop
@@ -74,12 +68,9 @@ data Op
 public export
 opCode : Op -> Bits8
 opCode OpConst       = 0
-opCode OpParam       = 1
 opCode OpAlu         = 2
 opCode OpCast        = 3
 opCode OpWhere       = 4
-opCode OpJoin        = 5
-opCode OpLoop        = 6
 opCode OpJump        = 7
 opCode OpSwitch      = 8
 opCode OpReturn      = 9
@@ -88,7 +79,6 @@ opCode OpTailCall    = 11
 opCode OpGuard       = 12
 opCode OpCrash       = 13
 opCode OpUnreachable = 14
-opCode OpWait        = 15
 opCode OpCon         = 16
 opCode OpField       = 17
 opCode OpTag         = 18
@@ -108,7 +98,6 @@ opCode OpStore       = 31
 opCode OpExchange    = 32
 opCode OpArrayUpdate = 34
 opCode OpShuffle     = 35
-opCode OpAsyncCopy   = 36
 opCode OpDup         = 37
 opCode OpDrop        = 38
 opCode OpIsUnique    = 39
@@ -121,12 +110,9 @@ opCode OpExtCall     = 44
 public export
 opFromCode : Bits8 -> Maybe Op
 opFromCode 0  = Just OpConst
-opFromCode 1  = Just OpParam
 opFromCode 2  = Just OpAlu
 opFromCode 3  = Just OpCast
 opFromCode 4  = Just OpWhere
-opFromCode 5  = Just OpJoin
-opFromCode 6  = Just OpLoop
 opFromCode 7  = Just OpJump
 opFromCode 8  = Just OpSwitch
 opFromCode 9  = Just OpReturn
@@ -135,7 +121,6 @@ opFromCode 11 = Just OpTailCall
 opFromCode 12 = Just OpGuard
 opFromCode 13 = Just OpCrash
 opFromCode 14 = Just OpUnreachable
-opFromCode 15 = Just OpWait
 opFromCode 16 = Just OpCon
 opFromCode 17 = Just OpField
 opFromCode 18 = Just OpTag
@@ -155,7 +140,6 @@ opFromCode 31 = Just OpStore
 opFromCode 32 = Just OpExchange
 opFromCode 34 = Just OpArrayUpdate
 opFromCode 35 = Just OpShuffle
-opFromCode 36 = Just OpAsyncCopy
 opFromCode 37 = Just OpDup
 opFromCode 38 = Just OpDrop
 opFromCode 39 = Just OpIsUnique
@@ -173,12 +157,9 @@ Eq Op where
 public export
 opName : Op -> String
 opName OpConst       = "const"
-opName OpParam       = "param"
 opName OpAlu         = "alu"
 opName OpCast        = "cast"
 opName OpWhere       = "where"
-opName OpJoin        = "join"
-opName OpLoop        = "loop"
 opName OpJump        = "jump"
 opName OpSwitch      = "switch"
 opName OpReturn      = "return"
@@ -187,7 +168,6 @@ opName OpTailCall    = "tail_call"
 opName OpGuard       = "guard"
 opName OpCrash       = "crash"
 opName OpUnreachable = "unreachable"
-opName OpWait        = "wait"
 opName OpCon         = "con"
 opName OpField       = "field"
 opName OpTag         = "tag"
@@ -207,7 +187,6 @@ opName OpStore       = "store"
 opName OpExchange    = "exchange"
 opName OpArrayUpdate = "array_update"
 opName OpShuffle     = "shuffle"
-opName OpAsyncCopy   = "async_copy"
 opName OpDup         = "dup"
 opName OpDrop        = "drop"
 opName OpIsUnique    = "is_unique"
@@ -224,12 +203,9 @@ Show Op where
 public export
 parseOpName : String -> Maybe Op
 parseOpName "const"        = Just OpConst
-parseOpName "param"        = Just OpParam
 parseOpName "alu"          = Just OpAlu
 parseOpName "cast"         = Just OpCast
 parseOpName "where"        = Just OpWhere
-parseOpName "join"         = Just OpJoin
-parseOpName "loop"         = Just OpLoop
 parseOpName "jump"         = Just OpJump
 parseOpName "switch"       = Just OpSwitch
 parseOpName "return"       = Just OpReturn
@@ -238,7 +214,6 @@ parseOpName "tail_call"    = Just OpTailCall
 parseOpName "guard"        = Just OpGuard
 parseOpName "crash"        = Just OpCrash
 parseOpName "unreachable"  = Just OpUnreachable
-parseOpName "wait"         = Just OpWait
 parseOpName "con"          = Just OpCon
 parseOpName "field"        = Just OpField
 parseOpName "tag"          = Just OpTag
@@ -258,7 +233,6 @@ parseOpName "store"        = Just OpStore
 parseOpName "exchange"     = Just OpExchange
 parseOpName "array_update" = Just OpArrayUpdate
 parseOpName "shuffle"      = Just OpShuffle
-parseOpName "async_copy"   = Just OpAsyncCopy
 parseOpName "dup"          = Just OpDup
 parseOpName "drop"         = Just OpDrop
 parseOpName "is_unique"    = Just OpIsUnique
@@ -272,13 +246,13 @@ parseOpName _              = Nothing
 public export
 allOps : List Op
 allOps =
-  [ OpConst, OpParam, OpAlu, OpCast, OpWhere
-  , OpJoin, OpLoop, OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
-  , OpGuard, OpCrash, OpUnreachable, OpWait
+  [ OpConst, OpAlu, OpCast, OpWhere
+  , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
+  , OpGuard, OpCrash, OpUnreachable
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
   , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
-  , OpShuffle, OpAsyncCopy
+  , OpShuffle
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
   , OpExtCall
   ]
@@ -1656,7 +1630,7 @@ allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 
--- Hardware-aligned Shuffle, AsyncCopy, CacheHint, and MemScope sub-enums
+-- Hardware-aligned Shuffle, CacheHint, and MemScope sub-enums
 
 public export
 data ShuffleMode
@@ -1694,43 +1668,6 @@ shuffleModeName ShflBroadcast = "broadcast"
 public export
 Show ShuffleMode where
   show = shuffleModeName
-
-public export
-data AsyncCopyKind
-  = CopyGlobalToShared | CopyTma2D | CopyVmemDma | CopyIciSend | CopyPeerStore
-
-public export
-asyncCopyKindCode : AsyncCopyKind -> Bits8
-asyncCopyKindCode CopyGlobalToShared = 0
-asyncCopyKindCode CopyTma2D          = 1
-asyncCopyKindCode CopyVmemDma        = 2
-asyncCopyKindCode CopyIciSend        = 3
-asyncCopyKindCode CopyPeerStore      = 4
-
-public export
-asyncCopyKindFromCode : Bits8 -> Maybe AsyncCopyKind
-asyncCopyKindFromCode 0 = Just CopyGlobalToShared
-asyncCopyKindFromCode 1 = Just CopyTma2D
-asyncCopyKindFromCode 2 = Just CopyVmemDma
-asyncCopyKindFromCode 3 = Just CopyIciSend
-asyncCopyKindFromCode 4 = Just CopyPeerStore
-asyncCopyKindFromCode _ = Nothing
-
-public export
-Eq AsyncCopyKind where
-  a == b = asyncCopyKindCode a == asyncCopyKindCode b
-
-public export
-asyncCopyKindName : AsyncCopyKind -> String
-asyncCopyKindName CopyGlobalToShared = "g2s"
-asyncCopyKindName CopyTma2D          = "tma2d"
-asyncCopyKindName CopyVmemDma        = "vmem_dma"
-asyncCopyKindName CopyIciSend        = "ici_send"
-asyncCopyKindName CopyPeerStore      = "peer_store"
-
-public export
-Show AsyncCopyKind where
-  show = asyncCopyKindName
 
 public export
 data CacheHint = CacheDefault | CacheStreaming | CachePersist
@@ -1960,7 +1897,7 @@ public export
 data RegionKind
   = RgnFnBody | RgnJoin | RgnLoop | RgnSwitchArm
   | RgnLambda | RgnMemo | RgnArrayBody | RgnRangeBody
-  | RgnReduceBody | RgnUpdateBody | RgnWaitResume | RgnWaitCancel
+  | RgnReduceBody | RgnUpdateBody
 
 public export
 rgnKindCode : RegionKind -> Bits8
@@ -1974,8 +1911,6 @@ rgnKindCode RgnArrayBody  = 6
 rgnKindCode RgnRangeBody  = 7
 rgnKindCode RgnReduceBody = 8
 rgnKindCode RgnUpdateBody = 9
-rgnKindCode RgnWaitResume = 10
-rgnKindCode RgnWaitCancel = 11
 
 public export
 rgnKindFromCode : Bits8 -> Maybe RegionKind
@@ -1989,8 +1924,6 @@ rgnKindFromCode 6  = Just RgnArrayBody
 rgnKindFromCode 7  = Just RgnRangeBody
 rgnKindFromCode 8  = Just RgnReduceBody
 rgnKindFromCode 9  = Just RgnUpdateBody
-rgnKindFromCode 10 = Just RgnWaitResume
-rgnKindFromCode 11 = Just RgnWaitCancel
 rgnKindFromCode _  = Nothing
 
 public export
@@ -2009,8 +1942,6 @@ rgnKindName RgnArrayBody  = "arr"
 rgnKindName RgnRangeBody  = "range"
 rgnKindName RgnReduceBody = "reduce"
 rgnKindName RgnUpdateBody = "upd"
-rgnKindName RgnWaitResume = "resume"
-rgnKindName RgnWaitCancel = "cancel"
 
 -- Monotonic compilation pipeline phases
 
@@ -2062,11 +1993,10 @@ allowedInPhase ph o =
 -- Zero-exception structural roles & side-effect classification
 
 public export
-data OpRole = RoleParam | RolePure | RoleStmt | RoleTerm
+data OpRole = RolePure | RoleStmt | RoleTerm
 
 public export
 Eq OpRole where
-  RoleParam == RoleParam = True
   RolePure  == RolePure  = True
   RoleStmt  == RoleStmt  = True
   RoleTerm  == RoleTerm  = True
@@ -2077,22 +2007,16 @@ Eq OpRole where
 ||| (with zero sub-mode exceptions).
 public export
 opRole : Op -> OpRole
-opRole OpParam       = RoleParam
 opRole OpConst       = RolePure
 opRole OpAlu         = RolePure
 opRole OpCast        = RolePure
 opRole OpWhere       = RolePure
-opRole OpField       = RolePure
-opRole OpTag         = RolePure
-opRole OpArrayIndex  = RolePure
-opRole OpArrayView   = RolePure
 opRole OpJump        = RoleTerm
 opRole OpSwitch      = RoleTerm
 opRole OpReturn      = RoleTerm
 opRole OpTailCall    = RoleTerm
 opRole OpCrash       = RoleTerm
 opRole OpUnreachable = RoleTerm
-opRole OpWait        = RoleTerm
 opRole _             = RoleStmt
 
 public export
@@ -2116,7 +2040,6 @@ opReadsMutable OpHole        = True
 opReadsMutable OpMemoForce   = True
 opReadsMutable OpFrameOp     = True
 opReadsMutable OpExchange    = True
-opReadsMutable OpAsyncCopy   = True
 opReadsMutable OpArrayUpdate = True
 opReadsMutable OpCall        = True
 opReadsMutable OpTailCall    = True
@@ -2127,7 +2050,6 @@ public export
 opWritesMemory : Op -> Bool
 opWritesMemory OpStore       = True
 opWritesMemory OpExchange    = True
-opWritesMemory OpAsyncCopy   = True
 opWritesMemory OpArrayUpdate = True
 opWritesMemory OpDup         = True
 opWritesMemory OpDrop        = True
@@ -2142,14 +2064,9 @@ opWritesMemory OpApply       = True
 opWritesMemory OpExtCall     = True
 opWritesMemory _             = False
 
-||| Single-source op-level heap-read cache invalidation law: true iff executing
-||| `o` may mutate heap memory/RC, execute a structured loop/kernel body that
-||| can mutate memory, or act as a memory synchronization barrier, requiring
-||| cached pure heap reads (`FIELD`/`TAG`/`ARRAY_INDEX`) to be evicted.
-||| Distinct from `opMayHaveEffect` / 5-bit `Effects` (DCE/motion).
+||| An intervening write or synchronization can invalidate a preceding read.
 public export
 opInvalidatesHeapReads : Op -> Bool
-opInvalidatesHeapReads OpLoop       = True
 opInvalidatesHeapReads OpArrayBuild = True
 opInvalidatesHeapReads OpRange      = True
 opInvalidatesHeapReads OpReduce     = True
@@ -2159,7 +2076,6 @@ opInvalidatesHeapReads o            = opWritesMemory o
 public export
 opMayHaveEffect : Op -> Bool
 opMayHaveEffect OpConst      = False
-opMayHaveEffect OpParam      = False
 opMayHaveEffect OpAlu        = False
 opMayHaveEffect OpCast       = False
 opMayHaveEffect OpWhere      = False

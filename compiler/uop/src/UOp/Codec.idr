@@ -72,7 +72,6 @@ showOperands InstIsUnique = ""
 showOperands InstReset = ""
 showOperands InstReturn = ""
 showOperands (InstConst c) = " " ++ showConst c
-showOperands (InstParam idx m) = " #" ++ show idx ++ ":" ++ show m
 showOperands (InstAlu aop) = "." ++ aluOpName aop
 showOperands (InstCast cop) = "." ++ castOpName cop
 showOperands (InstGuard g c l) = " " ++ guardKindName g ++ "!" ++ crashCauseName c ++ "@" ++ show l
@@ -82,13 +81,10 @@ showOperands (InstUnreachable False) = " untrusted"
 showOperands (InstCall idx fn) = " @" ++ fn ++ "#" ++ show idx
 showOperands (InstTailCall idx fn) = " @" ++ fn ++ "#" ++ show idx
 showOperands (InstExtCall sid nm) = " @" ++ nm ++ "#" ++ show sid
-showOperands (InstJoin r) = " r" ++ show r
-showOperands (InstLoop r) = " r" ++ show r
 showOperands (InstJump r) = " r" ++ show r
 showOperands (InstSwitch arms defR) =
   " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)
   ++ "] default=>r" ++ show defR
-showOperands (InstWait resR canR) = " resume=>r" ++ show resR ++ " cancel=>r" ++ show canR
 showOperands (InstCon sid cid hmask) =
   " sum#" ++ show sid ++ ".c" ++ show cid
   ++ (if hmask == 0 then "" else " holes=" ++ show hmask)
@@ -111,7 +107,6 @@ showOperands (InstFrameOp fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
 showOperands (InstBarrier sc) = " ." ++ memScopeName sc
 showOperands (InstExchange sc ch) = " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
 showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
-showOperands (InstAsyncCopy ak) = " ." ++ asyncCopyKindName ak
 
 showIds : List UOpId -> String
 showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
@@ -119,6 +114,10 @@ showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
 showFlagBits : Bits16 -> String
 showFlagBits 0 = ""
 showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
+
+showBlockArg : BlockArg -> String
+showBlockArg a = "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
+              ++ showFlagBits a.argFlags
 
 showInstruction : Instruction -> Bits16 -> String
 showInstruction ins fl =
@@ -145,11 +144,12 @@ printRegion byHome rn =
   let nodes = fromMaybe [] (SM.lookup rn.rgnId byHome)
       hdr  = "  r" ++ show rn.rgnId ++ "[" ++ rgnKindName rn.kind ++ "]"
              ++ (case rn.parent of Nothing => ""; Just p => "^r" ++ show p)
-             ++ "(" ++ showIds rn.params ++ "):"
-      -- Definitions include the parameter types and ownership modes. The
-      -- ordered statements determine execution order independently of IDs.
+             ++ "(" ++ joinBy ", " (map showBlockArg rn.args) ++ "):"
+      -- The statement offset and list order position each declaration.
       (terms, defs) = partition (\n => n.nodeId == rn.term) nodes
-      stmts = "    stmts [" ++ showIds rn.stmts ++ "]"
+      stmts = "    stmts [" ++ showIds rn.stmts ++ "]" ++ case rn.decls of
+                [] => ""
+                ds => " decls [" ++ joinBy ", " (map (\(i,r) => show i ++ "=>r" ++ show r) ds) ++ "]"
       termLine = case terms of
                    [] => "    <missing term v" ++ show rn.term ++ ">"
                    tn :: _ => printNode tn
@@ -177,12 +177,11 @@ orderRegionsParentFirst rootId rgns = case lookupRegion rootId rgns of
       else let kids = fromMaybe [] (SM.lookup (Just rn.rgnId) children)
            in go children k (kids ++ stk) (rn :: acc) (SS.insert rn.rgnId vis)
 
-||| Pretty-print a flat arena function graph in lossless human-readable `.uir` syntax.
+||| The root block prints the complete function parameter signature.
 public export
 printFn : FnGraph -> String
 printFn fg =
-  let pStr = joinBy ", " (map (\(t, m) => show m ++ " " ++ show t) fg.params)
-      hdr  = "fn @" ++ fg.fnName ++ "(" ++ pStr ++ ") -> " ++ show fg.retTy
+  let hdr  = "fn @" ++ fg.fnName ++ " -> " ++ show fg.retTy
              ++ " [root=r" ++ show fg.root ++ "] {"
       byHome = bucketBy (.home) fg.nodes
       orderedRgns = orderRegionsParentFirst fg.root fg.regions

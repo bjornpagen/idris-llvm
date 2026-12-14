@@ -4,7 +4,6 @@
 ||| its own plan, so a serialized flag cannot stand in for verification.
 module UOp.Request
 
-import Data.List
 import UOp.TargetProofs
 import UOp.Wire
 
@@ -27,7 +26,7 @@ targetKey (MkHwTarget name backend triple cpu page line vec warp shared m n k dm
 -- UIRQ contains a pre-defunctionalization module. Inspection codecs for
 -- arbitrary functions and intermediate graphs are never entry points.
 requestMagic : List Bits8
-requestMagic = [0x55, 0x49, 0x52, 0x51, 1]
+requestMagic = [0x55, 0x49, 0x52, 0x51, wireVersion]
 
 export
 encodeRequestHeader : HwTarget -> String -> UIRModule -> List Bits8
@@ -37,12 +36,8 @@ encodeRequestHeader hw source m =
 export
 decodeRequest : HwTarget -> List Bits8 -> Either String (String, UIRModule)
 decodeRequest hw bytes = do
-  True <- pure (isPrefixOf requestMagic bytes)
-    | False => Left "expected a UIRQ request from idris-llvm-front"
-  let key = targetKey hw
-      payload = drop (length requestMagic) bytes
-  True <- pure (isPrefixOf key payload)
-    | False => Left ("frontend and emitter disagree on target " ++ hw.name)
-  (source, body) <- decodeString (drop (length key) payload)
+  payload <- readWirePrefix "invalid UIRQ magic or version from idris-llvm-front" requestMagic bytes
+  rest <- readWirePrefix ("frontend and emitter disagree on target " ++ hw.name) (targetKey hw) payload
+  (source, body) <- decodeString rest
   m <- decodeModule body
   Right (source, m)

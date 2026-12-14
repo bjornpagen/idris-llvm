@@ -72,6 +72,11 @@ data ConstVal : Type where
   CNullToken    : ConstVal
 
 public export
+nonZeroLiteral : ConstVal -> Bool
+nonZeroLiteral (CBits w _ n) = maskBits w n /= 0
+nonZeroLiteral _ = False
+
+public export
 constTy : ConstVal -> Ty
 constTy CUnit           = TUnit
 constTy (CBool _)       = TBool
@@ -249,37 +254,38 @@ data BufTarget : List Ty -> Ty -> Type where
   BufIORef   : Var ctx (TIORef a) -> BufTarget ctx a
   BufBytes   : Var ctx TBuffer -> Var ctx (TInt W64 Signed) -> BufTarget ctx (TInt W8 Unsigned)
 
-||| Strictly typed pure, total, non-allocating, non-mutable-reading expressions.
-||| Every `PureExpr` is unconditionally eligible for scoped hash-consing.
+public export
+scalarCast : Ty -> Ty -> Bool
+scalarCast a b = a /= TBig && b /= TBig
+
+||| A typed binding can establish a computation or refer to a scalar recipe.
 ||| Indexed by erased `gctx : GuardCtx` so `EAluDiv` requires an active
 ||| dominating `GuardNonZero` proof that cannot be stripped from `SGuard` or
 ||| smuggled across isolated binders (`SLambda`, `SMemoDelay`, `SArrayUpdate`).
 public export
-data PureExpr : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 gctx : GuardCtx) -> (t : Ty) -> Type where
-  EConst      : (c : ConstVal) -> PureExpr tenv ctx gctx (constTy c)
+data Binding : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 gctx : GuardCtx) -> (t : Ty) -> Type where
+  EConst      : (c : ConstVal) -> Binding tenv ctx gctx (constTy c)
   EAluUnary   : (op : AluOp) -> Var ctx a -> (resTy : Ty) ->
-                {auto 0 tyOk : AluUnaryTyping op a resTy} -> PureExpr tenv ctx gctx resTy
+                {auto 0 tyOk : AluUnaryTyping op a resTy} -> Binding tenv ctx gctx resTy
   EAluBin     : (op : AluOp) -> Var ctx a -> Var ctx b -> (resTy : Ty) ->
-                {auto 0 tyOk : AluBinTyping op a b resTy} -> PureExpr tenv ctx gctx resTy
+                {auto 0 tyOk : AluBinTyping op a b resTy} -> Binding tenv ctx gctx resTy
   EAluDiv     : (op : AluOp) -> (a : Ty) -> Var ctx a -> (denom : Var ctx a) ->
                 {auto 0 guarded : Elem (GuardNonZero, varIdx denom) gctx} ->
-                {auto 0 tyOk : AluDivTyping op a} -> PureExpr tenv ctx gctx a
-  ECast       : (cop : CastOp) -> Var ctx a -> (resTy : Ty) ->
-                {auto 0 tyOk : CastTyping cop a resTy} -> PureExpr tenv ctx gctx resTy
-  EWhere      : (a : Ty) -> Var ctx TBool -> Var ctx a -> Var ctx a -> PureExpr tenv ctx gctx a
+                {auto 0 tyOk : AluDivTyping op a} -> Binding tenv ctx gctx a
+  ECast       : {a : Ty} -> (cop : CastOp) -> Var ctx a -> (resTy : Ty) ->
+                {auto 0 tyOk : CastTyping cop a resTy} -> Binding tenv ctx gctx resTy
+  EWhere      : (a : Ty) -> Var ctx TBool -> Var ctx a -> Var ctx a -> Binding tenv ctx gctx a
   EFieldVal   : (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (fieldTy : Ty) ->
                 {auto 0 ok : lookupFieldTy tenv sid cid fidx = Just fieldTy} ->
-                Var ctx (TSum sid) -> PureExpr tenv ctx gctx fieldTy
-  ETag        : Var ctx (TSum sid) -> PureExpr tenv ctx gctx (TInt W32 Unsigned)
+                Var ctx (TSum sid) -> Binding tenv ctx gctx fieldTy
+  ETag        : Var ctx (TSum sid) -> Binding tenv ctx gctx (TInt W32 Unsigned)
   EArrayIndex : (elemTy : Ty) -> Var ctx (TArray rank elemTy) ->
-                Vect rank (Var ctx (TInt W64 Signed)) -> PureExpr tenv ctx gctx elemTy
+                Vect rank (Var ctx (TInt W64 Signed)) -> Binding tenv ctx gctx elemTy
   EArrayView  : (elemTy : Ty) -> Var ctx (TArray inRank elemTy) -> (outRank : Nat) ->
                 Var ctx (TInt W64 Signed) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
-                PureExpr tenv ctx gctx (TArray outRank elemTy)
-  EExtPure    : (sym : ExtSym) -> {auto 0 ok : extCanHashCons sym = True} ->
-                AllVars ctx (map Builtin.fst sym.params) -> PureExpr tenv ctx gctx sym.ret
+                Binding tenv ctx gctx (TArray outRank elemTy)
 
 ||| Publicly reducible repetition for rank-indexed array body contexts.
 public export
@@ -302,7 +308,7 @@ data Region : (0 tenv : TypeEnv) ->
               (0 gctx : GuardCtx) ->
               (retT : Ty) -> Type where
 
-  SPure : PureExpr tenv ctx gctx t ->
+  SLet : Binding tenv ctx gctx t ->
           Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
@@ -438,10 +444,6 @@ data Region : (0 tenv : TypeEnv) ->
              Region tenv sigs cenv ph joins loops (valTy :: ctx) (shiftGuards gctx) retT ->
              Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SAsyncCopy : AsyncCopyKind -> Var ctx dst -> Var ctx src -> Var ctx (TInt W64 Signed) ->
-               Region tenv sigs cenv ph joins loops (THandle :: ctx) (shiftGuards gctx) retT ->
-               Region tenv sigs cenv ph joins loops ctx gctx retT
-
   -- Post-Memory Perceus RC & unforgeable FBIP Reuse
   SDup : {auto 0 ok : allowedInPhase ph OpDup = True} ->
          Var ctx a ->
@@ -506,11 +508,6 @@ data Region : (0 tenv : TypeEnv) ->
 
   TUnreachable : (0 trust : PremiseTrust) -> {auto 0 ok : trust = TrustedTotal} ->
                  Region tenv sigs cenv ph joins loops ctx gctx retT
-
-  TWait : (valTy : Ty) -> Var ctx THandle ->
-          (resumeRgn : Region tenv sigs cenv ph joins loops (valTy :: ctx) (shiftGuards gctx) retT) ->
-          (cancelRgn : Region tenv sigs cenv ph joins loops ctx gctx retT) ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
 
 ||| Sound emission for an Idris `Impossible` branch: `UNREACHABLE` is produced
 ||| iff the erased premise passed the transitive totality gate.

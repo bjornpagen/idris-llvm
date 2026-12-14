@@ -6,7 +6,7 @@
 ||| Apple Metal (MSL 3.x + 32-wide SIMDgroups + threadgroup SRAM + simdgroup_matrix 8x8),
 ||| and NVIDIA PTX Ampere sm_86 (RTX 3090 + 32-thread warps + cp.async + mma.sync m16n8k16).
 |||
-||| All proofs operate strictly over the closed 45-op UOp IR (zero new opcodes).
+||| All proofs operate over the closed UOp IR.
 module UOp.TargetProofs
 
 import Data.List
@@ -402,18 +402,14 @@ isGpuParamTy (TArray _ el)  = isGpuScalarTy el
 isGpuParamTy (TLArray _ el) = isGpuScalarTy el
 isGpuParamTy t              = isGpuScalarTy t
 
-||| Closed subset of our 45 ops admissible inside Metal/PTX device kernels:
-||| zero heap-cell allocation, zero Perceus RC, zero strings, zero frame stacks,
-||| zero closures/memos, zero async waits.
+||| Metal and PTX kernels admit a closed set of operations. Arguments and
+||| labels belong to blocks, and target-specific copies to the device plan.
 public export
 gpuOpAllowed : Op -> Bool
 gpuOpAllowed OpConst       = True
-gpuOpAllowed OpParam       = True
 gpuOpAllowed OpAlu         = True
 gpuOpAllowed OpCast        = True
 gpuOpAllowed OpWhere       = True
-gpuOpAllowed OpJoin        = True
-gpuOpAllowed OpLoop        = True
 gpuOpAllowed OpJump        = True
 gpuOpAllowed OpSwitch      = True
 gpuOpAllowed OpReturn      = True
@@ -427,7 +423,6 @@ gpuOpAllowed OpAlloc       = True  -- restricted to AllocLocal / AllocShared
 gpuOpAllowed OpLoad        = True
 gpuOpAllowed OpStore       = True
 gpuOpAllowed OpShuffle     = True
-gpuOpAllowed OpAsyncCopy   = True
 gpuOpAllowed _             = False
 
 ||| Universal theorem: every GPU scalar type is unconditionally `Send` across
@@ -564,18 +559,15 @@ gpuParamNoDrop _    (THolePtr _)   p  = absurd p
 gpuParamNoDrop _    TReuseTok      p  = absurd p
 gpuParamNoDrop _    (TForeign _)   p  = absurd p
 
-||| Universal theorem: no GPU-admissible op (other than `OpAlloc` restricted to
-||| on-chip `AllocLocal` SRAM) ever performs heap allocation.
+||| Allocation kinds require separate validation. Every other GPU-admissible
+||| operation is nonallocating.
 public export
 gpuOpNeverAllocatesHeap : (o : Op) -> gpuOpAllowed o = True ->
                           (o = OpAlloc -> Void) -> opAllocates o = False
 gpuOpNeverAllocatesHeap OpConst       _ _   = Refl
-gpuOpNeverAllocatesHeap OpParam       _ _   = Refl
 gpuOpNeverAllocatesHeap OpAlu         _ _   = Refl
 gpuOpNeverAllocatesHeap OpCast        _ _   = Refl
 gpuOpNeverAllocatesHeap OpWhere       _ _   = Refl
-gpuOpNeverAllocatesHeap OpJoin        _ _   = Refl
-gpuOpNeverAllocatesHeap OpLoop        _ _   = Refl
 gpuOpNeverAllocatesHeap OpJump        _ _   = Refl
 gpuOpNeverAllocatesHeap OpSwitch      _ _   = Refl
 gpuOpNeverAllocatesHeap OpReturn      _ _   = Refl
@@ -589,12 +581,10 @@ gpuOpNeverAllocatesHeap OpAlloc       _ neq = void (neq Refl)
 gpuOpNeverAllocatesHeap OpLoad        _ _   = Refl
 gpuOpNeverAllocatesHeap OpStore       _ _   = Refl
 gpuOpNeverAllocatesHeap OpShuffle     _ _   = Refl
-gpuOpNeverAllocatesHeap OpAsyncCopy   _ _   = Refl
 gpuOpNeverAllocatesHeap OpCall        p _   = absurd p
 gpuOpNeverAllocatesHeap OpTailCall    p _   = absurd p
 gpuOpNeverAllocatesHeap OpGuard       p _   = absurd p
 gpuOpNeverAllocatesHeap OpCrash       p _   = absurd p
-gpuOpNeverAllocatesHeap OpWait        p _   = absurd p
 gpuOpNeverAllocatesHeap OpCon         p _   = absurd p
 gpuOpNeverAllocatesHeap OpField       p _   = absurd p
 gpuOpNeverAllocatesHeap OpTag         p _   = absurd p

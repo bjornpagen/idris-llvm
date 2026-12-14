@@ -129,13 +129,11 @@ isNoClauseCrash nd =
 
 public export
 isBlockOp : Op -> Bool
-isBlockOp OpLoop        = True
 isBlockOp OpRange       = True
 isBlockOp OpReduce      = True
 isBlockOp OpAlloc       = True
 isBlockOp OpArrayBuild  = True
 isBlockOp OpArrayUpdate = True
-isBlockOp OpWait        = True
 isBlockOp OpLambda      = True
 isBlockOp OpApply       = True
 isBlockOp OpMemoDelay   = True
@@ -158,7 +156,6 @@ guardNotBlockOp = Refl
 public export
 0 pureOpsNotBlockOp : (op : Op) -> opRole op = RolePure -> isBlockOp op = False
 pureOpsNotBlockOp OpConst       _ = Refl
-pureOpsNotBlockOp OpParam       _ = Refl
 pureOpsNotBlockOp OpAlu         _ = Refl
 pureOpsNotBlockOp OpCast        _ = Refl
 pureOpsNotBlockOp OpWhere       _ = Refl
@@ -166,10 +163,8 @@ pureOpsNotBlockOp OpField       _ = Refl
 pureOpsNotBlockOp OpTag         _ = Refl
 pureOpsNotBlockOp OpArrayIndex  _ = Refl
 pureOpsNotBlockOp OpArrayView   _ = Refl
-pureOpsNotBlockOp OpJoin        Refl impossible
 pureOpsNotBlockOp OpJump        Refl impossible
 pureOpsNotBlockOp OpSwitch      Refl impossible
-pureOpsNotBlockOp OpLoop        Refl impossible
 pureOpsNotBlockOp OpReturn      Refl impossible
 pureOpsNotBlockOp OpGuard       Refl impossible
 pureOpsNotBlockOp OpCrash       Refl impossible
@@ -192,7 +187,6 @@ pureOpsNotBlockOp OpStore       Refl impossible
 pureOpsNotBlockOp OpExchange    Refl impossible
 pureOpsNotBlockOp OpArrayUpdate Refl impossible
 pureOpsNotBlockOp OpShuffle     Refl impossible
-pureOpsNotBlockOp OpAsyncCopy   Refl impossible
 pureOpsNotBlockOp OpDup         Refl impossible
 pureOpsNotBlockOp OpDrop        Refl impossible
 pureOpsNotBlockOp OpIsUnique    Refl impossible
@@ -200,7 +194,6 @@ pureOpsNotBlockOp OpReset       Refl impossible
 pureOpsNotBlockOp OpReuse       Refl impossible
 pureOpsNotBlockOp OpHole        Refl impossible
 pureOpsNotBlockOp OpFrameOp     Refl impossible
-pureOpsNotBlockOp OpWait        Refl impossible
 
 public export
 isCallNode : UOpNode -> Bool
@@ -304,33 +297,21 @@ mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
 mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
 
 ||| Role- and trust-checked node reconstruction for cloning/remapping passes.
-||| Routes every instruction through `mkParamNode`/`mkPureNode`/`mkStmtNode`/
-||| `mkTermNode`, rejecting `InstUnreachable False` and malformed `InstParam`
-||| nodes with operands.
 public export
 rebuildNodeChecked : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe UOpNode
-rebuildNodeChecked nid fl ty home srcs (InstParam slot mode) =
-  if null srcs
-    then let base = (mkParamNode nid ty home slot mode).node
-         in Just (if fl == 0 then base else { flags := fl } base)
-    else Nothing
 rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
-  _ | RoleParam = Nothing
   _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
   _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
   _ | RoleTerm with (exitAllowed ins) proof admitted
     _ | False = Nothing
     _ | True  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq} {trOk = rewrite admitted in ()}).node
 
-nextFreshNodeId : List UOpNode -> UOpId
-nextFreshNodeId = foldl (\m, nd => max m (S nd.nodeId)) 0
-
 public export
 addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                    FnGraph -> (UOpId, FnGraph)
 addDenseStmtNode fl ty home src ins {ok} fg =
-  let nid = nextFreshNodeId fg.nodes
+  let nid = definitionCapacity fg
       nd  = (mkStmtNode nid fl ty home src ins {ok}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
@@ -340,7 +321,7 @@ addDenseTermNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction)
                    {auto 0 trOk : InstTrustedUnreachable ins} ->
                    FnGraph -> (UOpId, FnGraph)
 addDenseTermNode fl ty home src ins {ok} {trOk} fg =
-  let nid = nextFreshNodeId fg.nodes
+  let nid = definitionCapacity fg
       nd  = (mkTermNode nid fl ty home src ins {ok} {trOk}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 

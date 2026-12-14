@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Exact canonical binary `.uir` wire codec (magic `UIR\x01`).
+||| Canonical binary UIR codec with structural block arguments.
 |||
 ||| Defines the byte-level interchange contract between `compiler/front/` and
 ||| `compiler/uop/`, with total encoder/decoder pairs for every IR entity.
@@ -23,9 +23,21 @@ import UOp.Types
 
 %default total
 
+||| A function body has the same layout in every enclosing container.
+public export
+wireVersion : Bits8
+wireVersion = 2
+
 public export
 uirMagic : List Bits8
-uirMagic = [0x55, 0x49, 0x52, 0x01] -- "UIR\x01"
+uirMagic = [0x55, 0x49, 0x52, wireVersion]
+
+public export
+readWirePrefix : String -> List Bits8 -> List Bits8 -> Either String (List Bits8)
+readWirePrefix _ [] bytes = Right bytes
+readWirePrefix err (_ :: _) [] = Left err
+readWirePrefix err (x :: xs) (b :: bs) =
+  if x == b then readWirePrefix err xs bs else Left err
 
 ||| Definitional `Either` bind so structural codec round-trip proofs reduce
 ||| directly without dictionary-passing overhead.
@@ -473,7 +485,6 @@ public export
 encodeArg : ArgPayload -> List Bits8
 encodeArg ArgNone               = [0]
 encodeArg (ArgConst c)          = 1 :: encodeConst c
-encodeArg (ArgParamSlot i m)    = 2 :: encodeNat i ++ [ownershipCode m]
 encodeArg (ArgAlu a)            = 3 :: encodeAluOp a
 encodeArg (ArgCast c)           = [4, castOpCode c]
 encodeArg (ArgGuard g c l)      = 5 :: guardKindCode g :: crashCauseCode c :: encodeLoc l
@@ -481,10 +492,8 @@ encodeArg (ArgCrash c l)        = 6 :: crashCauseCode c :: encodeLoc l
 encodeArg (ArgUnreachable b)    = 7 :: encodeBool b
 encodeArg (ArgCall i nm)        = 8 :: encodeNat i ++ encodeString nm
 encodeArg (ArgExtSym i nm)      = 9 :: encodeNat i ++ encodeString nm
-encodeArg (ArgRegion r)         = 10 :: encodeNat r
 encodeArg (ArgJump r)           = 11 :: encodeNat r
 encodeArg (ArgSwitch arms d)    = 12 :: encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
-encodeArg (ArgWait r c)         = 13 :: encodeNat r ++ encodeNat c
 encodeArg (ArgCon s c m)        = 14 :: encodeNat s ++ encodeNat c ++ encodeBits64LE m
 encodeArg (ArgField s c f)      = 15 :: encodeNat s ++ encodeNat c ++ encodeNat f
 encodeArg (ArgLambda c r)       = 16 :: encodeNat c ++ encodeNat r
@@ -505,7 +514,6 @@ encodeArg (ArgFrame fk n)       = 30 :: frameKindCode fk :: encodeNat n
 encodeArg (ArgBarrier sc)       = [31, memScopeCode sc]
 encodeArg (ArgAtomic sc ch)     = [32, memScopeCode sc, cacheHintCode ch]
 encodeArg (ArgShuffle sm)       = [34, shuffleModeCode sm]
-encodeArg (ArgAsyncCopy ak)     = [35, asyncCopyKindCode ak]
 
 public export
 decodeArg : List Bits8 -> Either String (ArgPayload, List Bits8)
@@ -514,10 +522,6 @@ decodeArg bs =
   case tag of
     0  => Right (ArgNone, rest)
     1  => bindE (decodeConst rest) $ \(c, r1) => Right (ArgConst c, r1)
-    2  =>
-      bindE (decodeNat rest) $ \(i, r1) =>
-      bindE (decodeTag "ownership" ownershipFromCode r1) $ \(m, r2) =>
-      Right (ArgParamSlot i m, r2)
     3  => bindE (decodeAluOp rest) $ \(a, r1) => Right (ArgAlu a, r1)
     4  => bindE (decodeTag "cast" castOpFromCode rest) $ \(c, r1) => Right (ArgCast c, r1)
     5  =>
@@ -532,13 +536,11 @@ decodeArg bs =
     7  => bindE (decodeBool rest) $ \(b, r1) => Right (ArgUnreachable b, r1)
     8  => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (ArgCall i nm, r2)
     9  => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (ArgExtSym i nm, r2)
-    10 => bindE (decodeNat rest) $ \(r, r1) => Right (ArgRegion r, r1)
     11 => bindE (decodeNat rest) $ \(r, r1) => Right (ArgJump r, r1)
     12 =>
       bindE (decodeList (decodePair decodeInteger decodeNat) rest) $ \(arms, r1) =>
       bindE (decodeNat r1) $ \(d, r2) =>
       Right (ArgSwitch arms d, r2)
-    13 => bindE (decodeNat rest) $ \(r, r1) => bindE (decodeNat r1) $ \(c, r2) => Right (ArgWait r c, r2)
     14 =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
@@ -584,7 +586,6 @@ decodeArg bs =
       bindE (decodeTag "cache" cacheHintFromCode r1) $ \(ch, r2) =>
       Right (ArgAtomic sc ch, r2)
     34 => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (ArgShuffle sm, r1)
-    35 => bindE (decodeTag "async_copy" asyncCopyKindFromCode rest) $ \(ak, r1) => Right (ArgAsyncCopy ak, r1)
     _  => Left ("unknown ArgPayload tag " ++ show tag)
 
 -- UOpNode, RegionNode, FnGraph
@@ -603,15 +604,11 @@ encodeNode nd =
 public export
 decodeInstruction : Ty -> Op -> ArgPayload -> Either String Instruction
 decodeInstruction _ OpConst (ArgConst x0) = Right (InstConst x0)
-decodeInstruction _ OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
 decodeInstruction _ OpAlu (ArgAlu x0) = Right (InstAlu x0)
 decodeInstruction _ OpCast (ArgCast x0) = Right (InstCast x0)
 decodeInstruction _ OpWhere ArgNone = Right InstWhere
 decodeInstruction _ OpGuard (ArgGuard x0 x1 x2) = Right (InstGuard x0 x1 x2)
-decodeInstruction _ OpJoin (ArgRegion x0) = Right (InstJoin x0)
-decodeInstruction _ OpLoop (ArgRegion x0) = Right (InstLoop x0)
 decodeInstruction _ OpSwitch (ArgSwitch x0 x1) = Right (InstSwitch x0 x1)
-decodeInstruction _ OpWait (ArgWait x0 x1) = Right (InstWait x0 x1)
 decodeInstruction _ OpCon (ArgCon x0 x1 x2) = Right (InstCon x0 x1 x2)
 decodeInstruction _ OpField (ArgField x0 x1 x2) = Right (InstField x0 x1 x2)
 decodeInstruction _ OpTag ArgNone = Right InstTag
@@ -633,7 +630,6 @@ decodeInstruction _ OpStore (ArgStore x0) = Right (InstStore x0)
 decodeInstruction _ OpExchange (ArgAtomic x0 x1) = Right (InstExchange x0 x1)
 decodeInstruction _ OpArrayUpdate (ArgArrayUpdate x0) = Right (InstArrayUpdate x0)
 decodeInstruction _ OpShuffle (ArgShuffle x0) = Right (InstShuffle x0)
-decodeInstruction _ OpAsyncCopy (ArgAsyncCopy x0) = Right (InstAsyncCopy x0)
 decodeInstruction _ OpDup ArgNone = Right InstDup
 decodeInstruction _ OpDrop (ArgDrop x0) = Right (InstDrop x0)
 decodeInstruction _ OpIsUnique ArgNone = Right InstIsUnique
@@ -663,13 +659,30 @@ decodeNode bs =
   bindE (decodeInstruction t op a) $ \ins =>
   Right (MkUOpNode nid fl t hm srcs ins, r7)
 
+||| The enclosing block and argument order determine home and slot.
+||| The root's arguments are also the entire parameter signature.
+public export
+encodeBlockArg : BlockArg -> List Bits8
+encodeBlockArg (MkBlockArg arg fl ty mode) =
+  encodeNat arg ++ encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode mode]
+
+public export
+decodeBlockArg : List Bits8 -> Either String (BlockArg, List Bits8)
+decodeBlockArg bs =
+  bindE (decodeNat bs) $ \(arg, r1) =>
+  bindE (decodeBits16LE r1) $ \(fl, r2) =>
+  bindE (decodeTy r2) $ \(ty, r3) =>
+  bindE (decodeTag "ownership" ownershipFromCode r3) $ \(mode, r4) =>
+  Right (MkBlockArg arg fl ty mode, r4)
+
 public export
 encodeRegion : RegionNode -> List Bits8
 encodeRegion rn =
      encodeNat rn.rgnId
   ++ encodeMaybe encodeNat rn.parent
   ++ [rgnKindCode rn.kind]
-  ++ encodeList encodeNat rn.params
+  ++ encodeList encodeBlockArg rn.args
+  ++ encodeList (encodePair encodeNat encodeNat) rn.decls
   ++ encodeList encodeNat rn.stmts
   ++ encodeNat rn.term
 
@@ -679,16 +692,16 @@ decodeRegion bs =
   bindE (decodeNat bs) $ \(rid, r1) =>
   bindE (decodeMaybe decodeNat r1) $ \(par, r2) =>
   bindE (decodeTag "rgn_kind" rgnKindFromCode r2) $ \(knd, r3) =>
-  bindE (decodeList decodeNat r3) $ \(ps, r4) =>
-  bindE (decodeList decodeNat r4) $ \(ss, r5) =>
-  bindE (decodeNat r5) $ \(tm, r6) =>
-  Right (MkRegionNode rid par knd ps ss tm, r6)
+  bindE (decodeList decodeBlockArg r3) $ \(args, r4) =>
+  bindE (decodeList (decodePair decodeNat decodeNat) r4) $ \(decls, r5) =>
+  bindE (decodeList decodeNat r5) $ \(ss, r6) =>
+  bindE (decodeNat r6) $ \(tm, r7) =>
+  Right (MkRegionNode rid par knd args decls ss tm, r7)
 
 public export
 encodeFnBody : FnGraph -> List Bits8
 encodeFnBody fg =
      encodeString fg.fnName
-  ++ encodeList (encodePair encodeTy (\m => [ownershipCode m])) fg.params
   ++ encodeTy fg.retTy
   ++ encodeNat fg.root
   ++ encodeList encodeNode fg.nodes
@@ -698,12 +711,11 @@ public export
 decodeFnBody : List Bits8 -> Either String (FnGraph, List Bits8)
 decodeFnBody bs =
   bindE (decodeString bs) $ \(nm, r1) =>
-  bindE (decodeList (decodePair decodeTy (decodeTag "ownership" ownershipFromCode)) r1) $ \(ps, r2) =>
-  bindE (decodeTy r2) $ \(rt, r3) =>
-  bindE (decodeNat r3) $ \(root, r4) =>
-  bindE (decodeList decodeNode r4) $ \(nds, r5) =>
-  bindE (decodeList decodeRegion r5) $ \(rgs, r6) =>
-  Right (MkFnGraph nm ps rt root nds rgs, r6)
+  bindE (decodeTy r1) $ \(rt, r2) =>
+  bindE (decodeNat r2) $ \(root, r3) =>
+  bindE (decodeList decodeNode r3) $ \(nds, r4) =>
+  bindE (decodeList decodeRegion r4) $ \(rgs, r5) =>
+  Right (MkFnGraph nm rt root nds rgs, r5)
 
 public export
 encodeFn : FnGraph -> List Bits8
@@ -711,18 +723,18 @@ encodeFn fg = uirMagic ++ encodeFnBody fg
 
 public export
 decodeFn : List Bits8 -> Either String FnGraph
-decodeFn (0x55 :: 0x49 :: 0x52 :: 0x01 :: rest) =
+decodeFn bytes =
+  bindE (readWirePrefix "invalid UIR magic or version" uirMagic bytes) $ \rest =>
   bindE (decodeFnBody rest) $ \(fg, trailing) =>
   case trailing of
     [] => Right fg
     _  => Left "trailing bytes after FnGraph"
-decodeFn _ = Left "bad UIR magic header"
 
-||| Canonical module-level `.uir` binary container (`"UIRM"`, version 1) shared
+||| Canonical module-level `.uir` binary container (`"UIRM"`) shared
 ||| between `compiler/front/` and `compiler/uop/`.
 public export
 uirModMagic : List Bits8
-uirModMagic = [0x55, 0x49, 0x52, 0x4D, 0x01]
+uirModMagic = [0x55, 0x49, 0x52, 0x4D, wireVersion]
 
 public export
 record UIRModule where
@@ -760,14 +772,14 @@ encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 
 public export
 decodeModule : List Bits8 -> Either String UIRModule
-decodeModule (0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: rest) =
+decodeModule bytes =
+  bindE (readWirePrefix "invalid UIRM magic or version" uirModMagic bytes) $ \rest =>
   bindE (decodeString rest) $ \(entry, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
   bindE (decodeList decodeFnBody r2) $ \(fns, trailing) =>
   case trailing of
     [] => Right (MkUIRModule entry sums fns)
     _  => Left "trailing bytes after UIRModule"
-decodeModule _ = Left "bad UIRM magic header"
 
 -- Validated boundary decoders: parse untrusted wire bytes and verify all
 -- structural, phase, dominance, closure-signature, and type invariants once
