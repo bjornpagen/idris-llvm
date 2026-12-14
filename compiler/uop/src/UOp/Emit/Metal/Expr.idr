@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Apple Metal (MSL) pure expression lowering: data-driven ALU ops, casts,
-||| selects, array views/indexing, and bounded pure-DAG scheduling.
+||| Apple Metal expressions and ordered array reads.
 module UOp.Emit.Metal.Expr
 
 import Data.Bits
@@ -13,6 +12,7 @@ import UOp.Arena
 import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
 import UOp.Op
+import UOp.Typed
 import UOp.Types
 
 %default total
@@ -117,43 +117,38 @@ emitAluExpr st nd aop =
                if nd.ty == TBF16
                  then Right ("bfloat(fma(float(" ++ a ++ "), float(" ++ b ++ "), float(" ++ c ++ ")))")
                  else Right ("fma(" ++ a ++ ", " ++ b ++ ", " ++ c ++ ")")
-             AluEuclidDiv =>
-               Right ("((" ++ a ++ " % " ++ b ++ " < 0) ? ((" ++ a ++ " / " ++ b ++ ") - (("
-                      ++ b ++ " > 0) ? 1 : -1)) : (" ++ a ++ " / " ++ b ++ "))")
-             AluEuclidMod =>
-               Right ("(((" ++ a ++ " % " ++ b ++ ") < 0) ? ((" ++ a ++ " % " ++ b ++ ") + (("
-                      ++ b ++ " > 0) ? " ++ b ++ " : -" ++ b ++ ")) : (" ++ a ++ " % " ++ b ++ "))")
              _ => Left ("unsupported ALU op in Metal emitter: " ++ aluOpName aop)
 
-public export
-indexExpr : MetalState -> UOpId -> List UOpId -> String
-indexExpr st arrId idxs =
-  case SM.lookup arrId st.views of
-    Just vi =>
-      let off = foldl (\acc, (ix, str) => acc ++ " + (" ++ nameOf st ix ++ " * " ++ nameOf st str ++ ")")
-                      (nameOf st vi.offset) (zip idxs vi.strides)
-      in nameOf st vi.base ++ "[" ++ off ++ "]"
-    Nothing =>
-      case idxs of
-        []        => nameOf st arrId ++ "[0]"
-        (i0 :: is) =>
-          let flat = foldl (\acc, ix => "((" ++ acc ++ ") + " ++ nameOf st ix ++ ")") (nameOf st i0) is
-          in nameOf st arrId ++ "[" ++ flat ++ "]"
+-- MIN / -1 wraps to MIN with remainder zero. Correct a negative
+-- remainder by subtraction for a negative divisor, never by negating MIN.
+euclid : Nat -> UOpNode -> Bool -> MetalState -> Either String MetalState
+euclid indent n modulo st = do
+  let [x,y] = n.src | _ => Left "signed division requires two operands"
+  let a = nameOf st x
+      b = nameOf st y
+      v = "v" ++ show n.nodeId
+      d = "d" ++ v
+      r = "r" ++ v
+      decl = "const " ++ (mslTyInfo n.ty).name ++ " "
+      divisor = "(" ++ a ++ " == " ++ mslIdentity DomainMin n.ty ++ " && " ++ b ++ " == -1) ? 1 : " ++ b
+      correction = if modulo then "(" ++ d ++ " > 0 ? " ++ r ++ " + " ++ d ++ " : " ++ r ++ " - " ++ d ++ ")"
+                   else "(" ++ a ++ " / " ++ d ++ ") - (" ++ d ++ " > 0 ? 1 : -1)"
+      base = if modulo then r else a ++ " / " ++ d
+  pure (bindVar n.nodeId v (emitLines indent
+    [ decl ++ d ++ " = " ++ divisor ++ ";"
+    , decl ++ r ++ " = " ++ a ++ " % " ++ d ++ ";"
+    , decl ++ v ++ " = " ++ r ++ " < 0 ? " ++ correction ++ " : " ++ base ++ ";" ] st))
 
-recordArrayViewM : Nat -> UOpNode -> MetalState -> Either String MetalState
-recordArrayViewM rk nd st =
-      if length nd.src /= 2 + rk * 2 then Left "array_view operand mismatch"
-      else case nd.src of
-        (base :: off :: rest) =>
-          let strides = take rk (drop rk rest)
-              vi = MkArrayViewInfo base off strides
-              st1 = { views := SM.insert nd.nodeId vi st.views } st
-          in Right (bindVar nd.nodeId (nameOf st base) st1)
-        _ => Left "array_view missing base/offset"
+indexExpr : MetalState -> IndexAddress -> String
+indexExpr st (Address base offset origins terms) =
+  let word = \u => "ulong(" ++ nameOf st u ++ ")"
+      term = \(i, stride) => word i ++ " * " ++ word stride
+      linear = joinBy " + " (map word (offset :: origins) ++ map term terms)
+  in nameOf st base ++ "[" ++ linear ++ "]"
 
 public export
-emitPureNode : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either String MetalState
-emitPureNode ig indent nd st =
+emitExpressionM : IndexedGraph -> Nat -> UOpNode -> MetalState -> Either String MetalState
+emitExpressionM ig indent nd st =
   if isEmitted st nd.nodeId then Right st
   else
     let info = mslTyInfo nd.ty
@@ -165,6 +160,8 @@ emitPureNode ig indent nd st =
            if nd.ty == TUnit then Right (bindVar nd.nodeId "0u" st)
            else let lit = formatConstLit cv nd.ty
                 in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
+         InstAlu AluEuclidDiv => euclid indent nd False st
+         InstAlu AluEuclidMod => euclid indent nd True st
          InstAlu op => bindDecl <$> emitAluExpr st nd op
          InstCast cop =>
            case nd.src of
@@ -179,30 +176,25 @@ emitPureNode ig indent nd st =
            case nd.src of
              [c, t, f] => Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
              _         => Left "where expects 3 operands"
-         InstArrayView rk => recordArrayViewM rk nd st
-         InstArrayIndex =>
-           case nd.src of
-             (arr :: ix :: ixs) => Right (bindDecl (indexExpr st arr (ix :: ixs)))
-             _                  => Left "array_index missing operands"
-         _ => Left ("unsupported pure op in Metal kernel: " ++ opName nd.op)
+         InstArrayView rank => do
+           view <- gpuView st.views rank nd.src
+           pure (bindVar nd.nodeId (nameOf st view.base) ({ views $= SM.insert nd.nodeId view } st))
+         InstArrayIndex => do
+           let arr :: ix = nd.src | [] => Left "array_index missing buffer"
+           bindDecl . indexExpr st <$> indexAddress (SM.lookup arr st.views) arr ix
+         _ => Left ("unsupported Metal expression: " ++ opName nd.op)
+
+export
+demandM : FnGraph -> IndexedGraph -> Nat -> List UOpId -> MetalState -> Either String MetalState
+demandM fg ig indent = demandGpu fg ig isEmitted (emitExpressionM ig indent)
 
 public export
-emitStmtsSpanM : FnGraph -> IndexedGraph -> RegionId -> List UOpId -> Nat ->
+emitStmtsSpanM : IndexedGraph -> List UOpId -> Nat ->
                  (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                  MetalState -> Either String MetalState
-emitStmtsSpanM fg ig rgnId stmts indent emitStmtFn st0 = do
-  st1 <- flush st0
-  go stmts st1
+emitStmtsSpanM ig stmts indent emitStmtFn st0 = foldlM step st0 stmts
   where
-    flush : MetalState -> Either String MetalState
-    flush = flushReadyPure fg.nodes rgnId ig (emitPureNode ig indent) (.emitted)
-
-    go : List UOpId -> MetalState -> Either String MetalState
-    go [] st = Right st
-    go (sid :: rest) st =
-      case findNodeM ig sid of
-        Nothing => Left ("missing Metal statement v" ++ show sid)
-        Just sn => do
-          st1 <- emitStmtFn sn indent st
-          st2 <- flush st1
-          go rest st2
+    step : MetalState -> UOpId -> Either String MetalState
+    step st sid = do
+      Just n <- pure (findNodeM ig sid) | Nothing => Left ("missing Metal statement v" ++ show sid)
+      emitStmtFn n indent st

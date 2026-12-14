@@ -573,40 +573,9 @@ emitCastScalarP CastBitcast (PSFloat PBF16) (PSInt W16 s2) dst s st1 =
   in Right (op2 ext dst h (op2 "cvt.rn.bf16.f32" h s st2))
 emitCastScalarP cop _ _ _ _ _ = Left ("unsupported cast '" ++ castOpName cop ++ "' in PTX")
 
-recordArrayViewP : IndexedGraph -> Nat -> UOpNode -> PtxState -> Either String PtxState
-recordArrayViewP ig rk nd st =
-      if length nd.src /= 2 + rk * 2 then Left "array_view operand count mismatch in PTX"
-      else case nd.src of
-        (base :: off :: rest) => do
-          if isJust (SM.lookup base st.views)
-            then Left ("nested OpArrayView is unsupported in PTX at v" ++ show nd.nodeId)
-            else Right ()
-          baseTy <- valueTyM ig base
-          if not (isArrayTy baseTy)
-            then Left ("array_view base v" ++ show base ++ " is not an array")
-            else Right ()
-          _ <- parsePtxScalarTy (arrayElemTy baseTy)
-          baseReg <- lookupRegP st base
-          let strides = take rk (drop rk rest)
-          _ <- checkIntOperands ig st (off :: strides)
-          let st1 = { views := SM.insert nd.nodeId (MkArrayViewInfo base off strides) st.views } st
-          Right (bindP nd.nodeId baseReg st1)
-        _ => Left "array_view missing base/offset in PTX"
-  where
-    checkIntOperands : IndexedGraph -> PtxState -> List UOpId -> Either String ()
-    checkIntOperands _ _ [] = Right ()
-    checkIntOperands ig' s (u :: us) = do
-      un <- valueTyM ig' u
-      sc <- parsePtxScalarTy un
-      case sc of
-        PSInt _ _ => do
-          _ <- lookupRegP s u
-          checkIntOperands ig' s us
-        _ => Left ("array_view offset/stride v" ++ show u ++ " must be an integer")
-
 public export
-emitPureNodeP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
-emitPureNodeP ig nd st0 =
+emitExpressionP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
+emitExpressionP ig nd st0 =
   if isEmittedP st0 nd.nodeId then Right st0
   else case nd.instr of
     InstConst cv =>
@@ -682,21 +651,24 @@ emitPureNodeP ig nd st0 =
                           PSInt _ _    => insn ("selp.b32 " ++ dst ++ ", " ++ tR ++ ", " ++ fR ++ ", " ++ cR ++ ";") st1
               Right (bindP nd.nodeId dst st2)
         _ => Left "where expects 3 operands in PTX"
-    InstArrayView rk => recordArrayViewP ig rk nd st0
+    InstArrayView rk => do
+      view <- gpuView st0.views rk nd.src
+      reg <- lookupRegP st0 view.base
+      pure (bindP nd.nodeId reg ({views $= SM.insert nd.nodeId view} st0))
     InstArrayIndex =>
       case nd.src of
-        (arrId :: ix0 :: restIx) => do
+        (arrId :: indices) => do
           arrTy <- valueTyM ig arrId
           if not (isArrayTy arrTy) || arrayElemTy arrTy /= nd.ty
             then Left ("array_index type mismatch at v" ++ show nd.nodeId)
             else do
               elSc <- parsePtxScalarTy nd.ty
-              (addr, isSh, st1) <- emitIndexedAddrP ig arrId (ix0 :: restIx) elSc st0
+              (addr, isSh, st1) <- emitIndexedAddrP ig arrId indices elSc st0
               let (val, st2) = emitLoadScalarP elSc addr (if isSh then ".shared" else ".global") st1
               Right (bindP nd.nodeId val st2)
         _ => Left "array_index missing operands in PTX"
-    _ => Left ("unsupported pure op in PTX kernel: " ++ opName nd.op)
+    _ => Left ("unsupported PTX expression: " ++ opName nd.op)
 
 public export
-flushPureP : FnGraph -> IndexedGraph -> RegionId -> PtxState -> Either String PtxState
-flushPureP fg ig rid = flushReadyPure fg.nodes rid ig (emitPureNodeP ig) (.emitted)
+demandP : FnGraph -> IndexedGraph -> List UOpId -> PtxState -> Either String PtxState
+demandP fg ig = demandGpu fg ig isEmittedP (emitExpressionP ig)

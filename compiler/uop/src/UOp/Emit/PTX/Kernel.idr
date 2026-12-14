@@ -335,7 +335,7 @@ paramClass (PParamScalar sc) = ptxScalarRegClass sc
 declareP : RegionNode -> PtxState -> Either String PtxState
 declareP label st = do
   s <- foldlM alloc st label.args
-  pure (if label.kind == RgnJoin then {pendingJoins := label.rgnId :: s.pendingJoins} s else s)
+  pure (if label.kind == RgnJoin then {pendingJoins := (label.rgnId,s.emitted) :: s.pendingJoins} s else s)
   where
     alloc : PtxState -> BlockArg -> Either String PtxState
     alloc s arg = case arg.argTy of
@@ -420,20 +420,13 @@ emitShuffleP ig nd sm st0 =
 
 mutual
   emitStmtsListP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
-                   Nat -> RegionId -> List GpuSite -> PtxState -> Either String PtxState
-  emitStmtsListP _ _ _ _ _ [] st = Right st
-  emitStmtsListP fg ig rMap depth rgnId (site :: rest) st = do
+                   Nat -> List GpuSite -> PtxState -> Either String PtxState
+  emitStmtsListP _ _ _ _ [] st = Right st
+  emitStmtsListP fg ig rMap depth (site :: rest) st = do
     st1 <- case site of
       BindLabel child => declareP child st
       EmitBinding n => emitStmtP fg ig rMap depth n st
-    st2 <- flushPureP fg ig rgnId st1
-    emitStmtsListP fg ig rMap depth rgnId rest st2
-
-  emitSpanP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
-              Nat -> RegionId -> List GpuSite -> PtxState -> Either String PtxState
-  emitSpanP fg ig rMap depth rgnId stmts st0 = do
-    st1 <- flushPureP fg ig rgnId st0
-    emitStmtsListP fg ig rMap depth rgnId stmts st1
+    emitStmtsListP fg ig rMap depth rest st1
 
   emitBodyP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
               Nat -> RegionId -> PtxReturnTarget -> PtxState -> Either String PtxState
@@ -453,9 +446,10 @@ mutual
   emitStmtP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
               Nat -> UOpNode -> PtxState -> Either String PtxState
   emitStmtP _ _ _ Z _ _ = Left "region nesting exceeded graph region count"
-  emitStmtP fg ig rMap (S depth) nd st =
-    if opRole nd.op == RolePure then emitPureNodeP ig nd st
-    else case nd.instr of
+  emitStmtP fg ig rMap (S depth) nd st0 = do
+    ready <- demandP fg ig nd.src st0
+    let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
+    if gpuExpression nd then emitExpressionP ig nd st else case nd.instr of
       InstAlloc AllocLocal  => Right st
       InstAlloc AllocShared => Right st
       InstBarrier ScopeThread => Right st
@@ -581,9 +575,9 @@ mutual
     if length st0.pendingJoins <= joinMark then Right st0
     else case st0.pendingJoins of
       [] => Right st0
-      (jid :: rest) => do
+      ((jid, scope) :: rest) => do
         st1 <- emitRegionP fg ig rMap d' jid retTgt activeLoops
-                 (label ("L_join_r" ++ show jid) ({ pendingJoins := rest } st0))
+                 (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, emitted := scope } st0))
         flushPendingJoinsP fg ig rMap d' joinMark retTgt activeLoops st1
 
   emitRegionP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
@@ -596,12 +590,14 @@ mutual
       Just rn => do
         let joinMark = length st0.pendingJoins
         spine <- gpuSpine ig rn
-        st1 <- emitSpanP fg ig rMap depth rgnId spine st0
+        st1 <- emitStmtsListP fg ig rMap depth spine st0
         case findNodeM ig rn.term of
           Nothing => Left "missing terminator in PTX"
           Just term => do
-            st2 <- emitTermP fg ig rMap depth rn term retTgt activeLoops st1
-            flushPendingJoinsP fg ig rMap depth joinMark retTgt activeLoops st2
+            ready <- demandP fg ig term.src st1
+            st2 <- emitTermP fg ig rMap depth rn term retTgt activeLoops ready
+            end <- flushPendingJoinsP fg ig rMap depth joinMark retTgt activeLoops st2
+            pure ({emitted := st0.emitted} end)
 
   emitTermP : FnGraph -> IndexedGraph -> SM.SortedMap UOpId PtxRangeBinding ->
               Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
@@ -714,9 +710,9 @@ emitPtxKernelWithPlan spec = do
   hdr <- validatePtxKernelHeader spec ig
   let depth   = S (S (length spec.body.regions) * 3)
       sMap    = seqOnlyRangeMap spec.body
-      spanFn  = \rid, ss, s => do
+      spanFn  = \ss, s => do
         sites <- traverse (gpuBinding ig) ss
-        emitSpanP spec.body ig sMap depth rid sites s
+        emitStmtsListP spec.body ig sMap depth sites s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec.body ig sMap depth br acc ac ty s
   (plan, st) <- case spec.launch of
     MapTiledMma m => do

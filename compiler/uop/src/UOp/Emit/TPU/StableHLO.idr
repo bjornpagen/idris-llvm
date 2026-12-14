@@ -986,8 +986,7 @@ lowerRowReduce fg nm r red = do
     | _ => refuse fg.fnName RuleMalformedIr "reduction load must carry [buf, idx]" "index 2D input buffer"
   let readOk = buf == input && ld.ty == red.ty && ld.home == colR
                && denseIndex nm loop.index colsId j ix
-               && ((ld.instr == InstLoad LoadBorrow && col.stmts == [u])
-                   || (ld.instr == InstArrayIndex && (null col.stmts || col.stmts == [u])))
+               && col.stmts == [u] && (ld.instr == InstLoad LoadBorrow || ld.instr == InstArrayIndex)
   if not readOk
     then refuse fg.fnName RuleMalformedIr
            "row reduction body must directly load input[row * cols + col]"
@@ -1024,14 +1023,7 @@ lowerBinaryMap fg nm r = do
 
     validStmts : UOpNode -> UOpNode -> UOpId -> List UOpId -> Bool
     validStmts a b stId stmts =
-      case reverse stmts of
-        (lastId :: preRev) =>
-          let pre = reverse preRev
-              noDup = case pre of [u1, u2] => u1 /= u2; _ => True
-          in lastId == stId && length pre <= 2 && noDup
-             && all (\u => u == a.nodeId || u == b.nodeId) pre
-             && (a.op /= OpLoad || elem a.nodeId pre) && (b.op /= OpLoad || elem b.nodeId pre)
-        [] => False
+      stmts == [a.nodeId, b.nodeId, stId] || stmts == [b.nodeId, a.nodeId, stId]
 
     matchBinMap : Maybe (ShloBinOp, TpuDType, String, String)
     matchBinMap = do

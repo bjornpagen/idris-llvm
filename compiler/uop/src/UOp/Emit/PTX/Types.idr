@@ -668,9 +668,9 @@ record PtxState where
   outBufReg      : String
   varMap         : SM.SortedMap UOpId String
   emitted        : SS.SortedSet UOpId
-  views          : SM.SortedMap UOpId ArrayViewInfo
+  views          : SM.SortedMap UOpId StridedView
   sharedBufs     : SS.SortedSet UOpId
-  pendingJoins   : List RegionId
+  pendingJoins   : List PendingJoin
   sfuUse         : PtxSfuUse
 
 public export
@@ -902,32 +902,23 @@ scaleAndAddAddrP baseReg idx64 sc st0 =
 public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
                    Either String (String, Bool, PtxState)
-emitIndexedAddrP ig bufId ixIds elSc st0 =
-  case SM.lookup bufId st0.views of
-    Just vi =>
-      if length ixIds /= length vi.strides then
-        Left ("PTX index count (" ++ show (length ixIds) ++ ") does not match OpArrayView rank ("
-              ++ show (length vi.strides) ++ ") at v" ++ show bufId)
-      else do
-        (off64, st1) <- toIdx64P ig vi.offset st0
-        let (accR, st2) = r64 st1
-            st3 = mov ".b64" accR off64 st2
-        st4 <- accumTerms accR (zip ixIds vi.strides) st3
-        baseReg <- lookupRegP st4 vi.base
-        let isSh = SS.contains vi.base st4.sharedBufs
-            (addr, st5) = scaleAndAddAddrP baseReg accR elSc st4
-        Right (addr, isSh, st5)
-    Nothing =>
-      case ixIds of
-        [ix0] => do
-          (idx64, st1) <- toIdx64P ig ix0 st0
-          baseReg <- lookupRegP st1 bufId
-          let isSh = SS.contains bufId st1.sharedBufs
-              (addr, st2) = scaleAndAddAddrP baseReg idx64 elSc st1
-          Right (addr, isSh, st2)
-        [] => Left ("PTX missing index operand for buffer v" ++ show bufId)
-        _  => Left ("multi-dimensional indexing without OpArrayView is unsupported in PTX at v" ++ show bufId)
+emitIndexedAddrP ig bufId ixIds elSc st0 = do
+  Address base off origins terms <- indexAddress (SM.lookup bufId st0.views) bufId ixIds
+  (value, s1) <- toIdx64P ig off st0
+  (idx, s2) <- if null origins && null terms then Right (value, s1) else do
+    let (acc, x) = r64 s1
+    y <- foldlM (accumOrigin acc) (mov ".b64" acc value x) origins
+    z <- accumTerms acc terms y
+    pure (acc, z)
+  baseReg <- lookupRegP s2 base
+  let (addr, s3) = scaleAndAddAddrP baseReg idx elSc s2
+  pure (addr, SS.contains base s2.sharedBufs, s3)
   where
+    accumOrigin : String -> PtxState -> UOpId -> Either String PtxState
+    accumOrigin acc st origin = do
+      (u, s) <- toIdx64P ig origin st
+      pure (op3 "add.s64" acc acc u s)
+
     accumTerms : String -> List (UOpId, UOpId) -> PtxState -> Either String PtxState
     accumTerms _ [] st = Right st
     accumTerms accR ((ix, str) :: rest) st = do

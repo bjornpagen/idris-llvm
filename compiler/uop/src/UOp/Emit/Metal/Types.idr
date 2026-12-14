@@ -257,8 +257,8 @@ record MetalState where
   linesRev      : List String
   varMap        : SM.SortedMap UOpId String
   emitted       : SS.SortedSet UOpId
-  views         : SM.SortedMap UOpId ArrayViewInfo
-  pendingJoins  : List RegionId
+  views         : SM.SortedMap UOpId StridedView
+  pendingJoins  : List PendingJoin
 
 public export
 initMetalState : MetalState

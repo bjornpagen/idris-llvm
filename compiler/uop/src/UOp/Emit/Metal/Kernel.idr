@@ -6,6 +6,7 @@
 module UOp.Emit.Metal.Kernel
 
 import Data.List
+import Data.SortedSet as SS
 import Data.Maybe
 import Data.String
 import UOp.Arena
@@ -23,9 +24,6 @@ import UOp.Types
 %default total
 
 -- 1. Structured Region & Statement Lowering (Strictly Decreasing on Region Depth)
-
-flushPureM : FnGraph -> IndexedGraph -> RegionId -> Nat -> MetalState -> Either String MetalState
-flushPureM fg ig rid indent = flushReadyPure fg.nodes rid ig (emitPureNode ig indent) (.emitted)
 
 -- The 2D launch proves a root range and its direct child. Both local and
 -- global axes follow this nesting. A local extent fits in one group along
@@ -57,7 +55,7 @@ declareM r indent st = do
   s <- foldlM alloc st r.args
   -- The join's parameters live across both scopes. The statements
   -- following its declaration are private to the first scope.
-  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := r.rgnId :: s.pendingJoins} s) else s)
+  pure (if r.kind == RgnJoin then emitLine indent "{" ({pendingJoins := (r.rgnId,s.emitted) :: s.pendingJoins} s) else s)
   where
     alloc : MetalState -> BlockArg -> Either String MetalState
     alloc s (MkBlockArg u _ TUnit _) = Right (bindVar u "0u" s)
@@ -78,15 +76,14 @@ copyJumpArgsM indent ((a, v) :: rest) s = do
   pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
 
 mutual
-  emitStmtsListM : FnGraph -> IndexedGraph -> Nat -> RegionId -> List GpuSite -> Nat ->
+  emitStmtsListM : FnGraph -> IndexedGraph -> Nat -> List GpuSite -> Nat ->
                    MetalState -> Either String MetalState
-  emitStmtsListM _ _ _ _ [] _ st = Right st
-  emitStmtsListM fg ig depth rgnId (site :: rest) indent st = do
+  emitStmtsListM _ _ _ [] _ st = Right st
+  emitStmtsListM fg ig depth (site :: rest) indent st = do
     st1 <- case site of
       BindLabel child => declareM child indent st
       EmitBinding n => emitStmtM fg ig depth n indent st
-    st2 <- flushPureM fg ig rgnId indent st1
-    emitStmtsListM fg ig depth rgnId rest indent st2
+    emitStmtsListM fg ig depth rest indent st1
 
   -- A range or reduction introduces its own jump scope.
   emitBodyM : FnGraph -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
@@ -102,9 +99,10 @@ mutual
 
   emitStmtM : FnGraph -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
   emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
-  emitStmtM fg ig (S depth) nd indent st =
-    if opRole nd.op == RolePure then emitPureNode ig indent nd st
-    else case nd.instr of
+  emitStmtM fg ig (S depth) nd indent st0 = do
+    ready <- demandM fg ig indent nd.src st0
+    let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
+    if gpuExpression nd then emitExpressionM ig indent nd st else case nd.instr of
       InstAlloc _ => Right st
       InstBarrier scope =>
         let barStmt = case scope of
@@ -193,8 +191,8 @@ mutual
     if length st0.pendingJoins <= joinMark then Right st0
     else case st0.pendingJoins of
       [] => Right st0
-      (jid :: rest) => do
-        let st1 = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest } st0)
+      ((jid, scope) :: rest) => do
+        let st1 = emitLine indent ("} if (dest_r == " ++ show jid ++ "ul) {") ({ pendingJoins := rest, emitted := scope } st0)
         st2 <- emitRegionM fg ig d' jid (S indent) control st1
         let st3 = emitLine indent "}" st2
         flushPendingJoinsM fg ig d' joinMark indent control st3
@@ -208,13 +206,14 @@ mutual
       Just rn => do
         let joinMark = length st0.pendingJoins
         sites <- gpuSpine ig rn
-        ready <- flushPureM fg ig rgnId indent st0
-        st1 <- emitStmtsListM fg ig depth rgnId sites indent ready
+        st1 <- emitStmtsListM fg ig depth sites indent st0
         case findNodeM ig rn.term of
           Nothing => Left "missing terminator"
           Just term => do
-            st2 <- emitTermM fg ig depth rn term indent control st1
-            flushPendingJoinsM fg ig depth joinMark indent control st2
+            ready <- demandM fg ig indent term.src st1
+            st2 <- emitTermM fg ig depth rn term indent control ready
+            end <- flushPendingJoinsM fg ig depth joinMark indent control st2
+            pure ({emitted := st0.emitted} end)
 
   emitTermM : FnGraph -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
               MetalState -> Either String MetalState

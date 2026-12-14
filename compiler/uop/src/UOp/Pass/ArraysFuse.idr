@@ -1,9 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Producer-consumer pull-array fusion (`OpArrayBuild` -> `OpArrayIndex`),
-||| `OpArrayBuild` materialization into `OpAlloc` + nested `OpRange` + `OpStore`
-||| loops, and linear `TLArray` move verification in `Linear.ST`
-||| (`STNatMap`, `STIdTable`, `STBitSet`, `STWorklist`, `STVec`).
+||| Fuse a pure producer into a checked index. A residual build owns its
+||| initializer and shape until emission, even when its result stays local.
 module UOp.Pass.ArraysFuse
 
 import Data.List
@@ -11,7 +9,6 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.STTables
 import UOp.Typed
@@ -43,91 +40,27 @@ record ArrST (0 s : Type) where
   constructor MkArrST
   nodes   : STNatMap s UOpNode
   rgns    : STNatMap s RegionNode
-  nextNId : STRef s UOpId
-  nextRId : STRef s RegionId
 
-loadArrST : FnGraph -> ST s (ArrST s)
-loadArrST fg = do
-  let nCap = definitionCapacity fg
-      rCap = regionCapacity fg
-  nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap
-  nextN <- newSTRef nCap; nextR <- newSTRef rCap
+loadArrST : Nat -> FnGraph -> ST s (ArrST s)
+loadArrST nCap fg = do
+  nodes <- newSTNatMap nCap; rgns <- newSTNatMap (regionCapacity fg)
   forEachST fg.nodes (\nd => insertNatMap nodes nd.nodeId nd)
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
-  pure (MkArrST nodes rgns nextN nextR)
-
-freshNodeIdST : ArrST s -> ST s UOpId
-freshNodeIdST st = do nid <- readSTRef st.nextNId; writeSTRef st.nextNId (S nid); pure nid
-
-freshPureST : ArrST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-              {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
-freshPureST st fl ty home srcs ins {ok} = do
-  nid <- freshNodeIdST st
-  insertNatMap st.nodes nid (mkPureNode nid fl ty home srcs ins {ok}).node
-  pure nid
-
-freshStmtST : ArrST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-              {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
-freshStmtST st fl ty home srcs ins {ok} = do
-  nid <- freshNodeIdST st
-  insertNatMap st.nodes nid (mkStmtNode nid fl ty home srcs ins {ok}).node
-  pure nid
-
-freshTermST : ArrST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-              {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-              {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
-freshTermST st fl ty home srcs ins {ok} {trOk} = do
-  nid <- freshNodeIdST st
-  insertNatMap st.nodes nid (mkTermNode nid fl ty home srcs ins {ok} {trOk}).node
-  pure nid
-
-freshRgnIdST : ArrST s -> ST s RegionId
-freshRgnIdST st = do rid <- readSTRef st.nextRId; writeSTRef st.nextRId (S rid); pure rid
+  pure (MkArrST nodes rgns)
 
 remapListST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
 remapListST _ [] = pure []
 remapListST mp (u :: us) = do u' <- lookupNatMapOr mp u u; map (u' ::) (remapListST mp us)
 
-rehomeBodyST : ArrST s -> RegionNode -> RegionId -> Maybe (STNatMap s UOpId) -> ST s ()
+rehomeBodyST : ArrST s -> RegionNode -> RegionId -> STNatMap s UOpId -> ST s ()
 rehomeBodyST st oldBody newHome subst = do
   deleteNatMap st.nodes oldBody.term
   deleteNatMap st.rgns oldBody.rgnId
   allN <- valuesNatMap st.nodes
   forEachST allN (\nd => do
     let moved = if nd.home == oldBody.rgnId then { home := newHome } nd else nd
-    case subst of
-      Nothing => whenST (nd.home == oldBody.rgnId) (insertNatMap st.nodes nd.nodeId moved)
-      Just table => do
-        ss <- remapListST table nd.src
-        insertNatMap st.nodes nd.nodeId ({ src := ss } moved))
-  allR <- valuesNatMap st.rgns
-  forEachST allR (\rn => whenST (rn.parent == Just oldBody.rgnId)
-    (insertNatMap st.rgns rn.rgnId ({ parent := Just newHome } rn)))
-
-i64TyA : Ty
-i64TyA = TInt W64 Signed
-
-emitFlatIndexST : ArrST s -> RegionId -> List UOpId -> List UOpId -> ST s UOpId
-emitFlatIndexST st home [] _ = freshPureST st 0 i64TyA home [] (InstConst (CBits W64 Signed 0))
-emitFlatIndexST st home (i0 :: restIdxs) exts =
-  case exts of
-    [] => pure i0
-    (_ :: eRest) => go i0 restIdxs eRest
-  where
-    go : UOpId -> List UOpId -> List UOpId -> ST s UOpId
-    go flat [] _ = pure flat
-    go flat _ [] = pure flat
-    go flat (i :: is) (e :: es) = do
-      mulId <- freshPureST st 0 i64TyA home [flat, e] (InstAlu AluMul)
-      addId <- freshPureST st 0 i64TyA home [mulId, i] (InstAlu AluAdd)
-      go addId is es
-
-emitUnitRetST : ArrST s -> RegionId -> ST s UOpId
-emitUnitRetST st r = do
-  uc <- freshPureST st 0 TUnit r [] (InstConst CUnit)
-  freshTermST st 0 TUnit r [uc] InstReturn
-
--- 1. Single-use producer-consumer pull-array fusion (`ArrayBuild` -> `ArrayIndex`)
+    ss <- remapListST subst nd.src
+    insertNatMap st.nodes nd.nodeId ({ src := ss } moved))
 
 -- An induction parameter denotes [0, extent) only inside its own
 -- counted body. A recursive argument has no such evidence here.
@@ -164,6 +97,7 @@ pullST st uses bounds n = do
   let ([], []) = (body.stmts, body.decls) | _ => pure Nothing
   Just term <- lookupNatMap st.nodes body.term | Nothing => pure Nothing
   let (InstReturn, [v]) = (term.instr, term.src) | _ => pure Nothing
+  True <- shapeFits prod.src | False => pure Nothing
   Just bindings <- bindAxes rank body.params args prod.src | Nothing => pure Nothing
   pure (Just (MkPull n.nodeId prodId n.home body bindings v))
   where
@@ -172,6 +106,19 @@ pullST st uses bounds n = do
       Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
       let InstConst (CBits W64 Signed raw) = nd.instr | _ => pure Nothing
       pure (Just (interpBits W64 Signed raw))
+
+    -- A rank-one count already fits in i64. A larger domain must not
+    -- lose a checked multiplication when the build disappears.
+    fits : Integer -> List UOpId -> ST s Bool
+    fits _ [] = pure True
+    fits acc (u :: us) = do
+      Just k <- literal u | Nothing => pure False
+      let next = acc * k
+      if k < 0 || next > 9223372036854775807 then pure False else fits next us
+
+    shapeFits : List UOpId -> ST s Bool
+    shapeFits es@(_ :: _ :: _) = fits 1 es
+    shapeFits _ = pure True
 
     binding : UOpId -> UOpId -> UOpId -> ST s (Maybe (UOpId, UOpId))
     binding p i e = do
@@ -202,7 +149,8 @@ findPullST st uses bounds (n :: ns) = do
 public export
 fuseOnePullArray : FnGraph -> Maybe FnGraph
 fuseOnePullArray fg0 = runST (\s => do
-    st <- loadArrST {s} fg0; nCap <- readSTRef st.nextNId
+    let nCap = definitionCapacity fg0
+    st <- loadArrST {s} nCap fg0
     uses <- newSTIdTable nCap (the Nat 0)
     bounds <- newSTNatMap nCap
     forEachST fg0.nodes (\nd => do
@@ -214,101 +162,10 @@ fuseOnePullArray fg0 = runST (\s => do
     insertNatMap substMap p.access retVal
     deleteNatMap st.nodes p.access
     deleteNatMap st.nodes p.producer
-    rehomeBodyST st p.body p.home (Just substMap)
+    rehomeBodyST st p.body p.home substMap
     ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
     let live = \u => u /= p.access && u /= p.producer
     pure (Just ({ nodes := ns, regions := map (\r => retainBindings r (filter live r.stmts)) rs } fg0)))
-
--- 2. Materialize remaining `OpArrayBuild` into `OpAlloc` + nested `OpRange` + `OpStore`
-
-arrayElemTy : Ty -> Maybe Ty
-arrayElemTy (TArray _ e)  = Just e
-arrayElemTy (TLArray _ e) = Just e
-arrayElemTy _             = Nothing
-
-arrayEscapes : FnGraph -> UOpId -> Bool
-arrayEscapes fg bldId = any escapesIn fg.nodes where
-  escapesIn : UOpNode -> Bool
-  escapesIn n = case (n.op, n.src) of (OpArrayIndex, _ :: rest) => elem bldId rest; _ => elem bldId n.src
-
-emitExtentProductST : ArrST s -> RegionId -> List UOpId -> ST s UOpId
-emitExtentProductST st home [] = freshPureST st 0 i64TyA home [] (InstConst (CBits W64 Signed 1))
-emitExtentProductST st home (e0 :: es) = go e0 es where
-  go : UOpId -> List UOpId -> ST s UOpId
-  go acc [] = pure acc
-  go acc (e :: rest) = do mId <- freshPureST st 0 i64TyA home [acc, e] (InstAlu AluMul); go mId rest
-
--- Move each existing induction binder to its own axis. Every axis still
--- dominates the old body, so its values and nested captures keep their IDs.
-buildNestedRangesST : ArrST s -> RegionId -> List (UOpId, BlockArg) -> ST s (RegionId, Maybe UOpId)
-buildNestedRangesST st home axes = go home Nothing axes where
-  go : RegionId -> Maybe UOpId -> List (UOpId, BlockArg) -> ST s (RegionId, Maybe UOpId)
-  go dstR outerR [] = pure (dstR, outerR)
-  go dstR outerR ((ext, arg) :: rest) = do
-    rId <- freshRgnIdST st
-    insertNatMap st.rgns rId (MkRegionNode rId (Just dstR) RgnRangeBody [arg] [] [] 0)
-    rngId <- freshStmtST st 0 TUnit dstR [ext] (InstRange AxisLoop rId)
-    outer1 <- case outerR of
-      Nothing => pure (Just rngId)
-      Just o  => do
-        retId <- emitUnitRetST st dstR
-        mPrev <- lookupNatMap st.rgns dstR
-        whenJustST mPrev (\prev => insertNatMap st.rgns dstR ({ stmts := prev.stmts ++ [rngId], term := retId } prev))
-        pure (Just o)
-    go rId outer1 rest
-
-rewriteIndexUsersToLoadsST : ArrST s -> UOpId -> List UOpId -> ST s ()
-rewriteIndexUsersToLoadsST st bldId exts = do
-  allN <- valuesNatMap st.nodes
-  forEachST allN (\n => case (n.instr, n.src) of
-    (InstArrayIndex, src :: idxs) => whenST (src == bldId) (do
-      lf <- emitFlatIndexST st n.home idxs exts
-      -- Both operations occupy the same mandatory statement slot.
-      insertNatMap st.nodes n.nodeId ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } n))
-    _ => pure ())
-
-public export
-lowerOneArrayBuild : FnGraph -> Maybe FnGraph
-lowerOneArrayBuild fg0 =
-  case find (\n => n.op == OpArrayBuild) fg0.nodes of
-    Nothing => Nothing
-    Just bldNd =>
-      case bldNd.instr of
-        InstArrayBuild _ bodyR => runST (\s => do
-          st <- loadArrST {s} fg0
-          Just bodyRn <- lookupNatMap st.rgns bodyR | Nothing => pure Nothing
-          Just termNd <- lookupNatMap st.nodes bodyRn.term | Nothing => pure Nothing
-          let (InstReturn, [elemVal]) = (termNd.instr, termNd.src) | _ => pure Nothing
-          let Just elemTy = arrayElemTy bldNd.ty | Nothing => pure Nothing
-          let home = bldNd.home; exts = bldNd.src; escapes = arrayEscapes fg0 bldNd.nodeId
-          let True = length exts == length bodyRn.args | _ => pure Nothing
-          Just hr <- lookupNatMap st.rgns home | Nothing => pure Nothing
-          let Right parent = orderedSpine hr | Left _ => pure Nothing
-          let Right body = orderedSpine bodyRn | Left _ => pure Nothing
-          totalId <- emitExtentProductST st home exts
-          let allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
-          insertNatMap st.nodes bldNd.nodeId ({ ty := allocTy, instr := InstAlloc AllocHeapObject, src := [totalId] } bldNd)
-          (dstRgn, mOuterRng) <- buildNestedRangesST st home (zip exts bodyRn.args)
-          flatId <- emitFlatIndexST st dstRgn bodyRn.params exts
-          stId <- freshStmtST st 0 TUnit dstRgn [bldNd.nodeId, flatId, elemVal] (InstStore StoreRaw)
-          toInsert <- case mOuterRng of
-            Nothing => pure (body ++ [Execute stId])
-            Just outerRng => do
-              retId <- emitUnitRetST st dstRgn
-              mir <- lookupNatMap st.rgns dstRgn
-              whenJustST mir (\ir => insertNatMap st.rgns dstRgn
-                ({ decls := bodyRn.decls, stmts := bodyRn.stmts ++ [stId], term := retId } ir))
-              pure [Execute outerRng]
-          let after = \case Execute u => if u == bldNd.nodeId then Execute u :: toInsert else [Execute u]
-                            Declare k => [Declare k]
-          insertNatMap st.rgns home (withSpine hr (concatMap after parent))
-          rehomeBodyST st bodyRn dstRgn Nothing
-          unlessST escapes (rewriteIndexUsersToLoadsST st bldNd.nodeId exts)
-          ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
-          pure (Just ({ nodes := ns, regions := rs } fg0)))
-        _ => Nothing
-
--- 3. Linear `TLArray` move algebra verification (`STBitSet` + `STNatMap`)
 
 -- Build lowering can change the buffer operand but never introduces an
 -- exchange or update. Resolve only the original update IDs after lowering.
@@ -337,8 +194,8 @@ verifyLinearMoves updates fg =
              _ => modifySTRef cntRef S))
        readSTRef cntRef)
 
--- Each successful rewrite consumes one build. Exhaust fusion before
--- choosing storage, then resolve move operands on the final graph.
+-- Each successful rewrite consumes one build. Resolve move operands
+-- on the final graph, retaining all unfused initializers as builds.
 lowerBuilds : Nat -> List UOpId -> FnGraph -> (FnGraph, ArraysStats)
 lowerBuilds builds updates fg = fuse builds fg
   where
@@ -346,16 +203,10 @@ lowerBuilds builds updates fg = fuse builds fg
     finish remaining g =
       (g, MkArraysStats (minus builds remaining) (verifyLinearMoves updates g))
 
-    materialize : Nat -> FnGraph -> (FnGraph, ArraysStats)
-    materialize Z g = finish 0 g
-    materialize n@(S rest) g = case lowerOneArrayBuild g of
-      Nothing => finish n g
-      Just next => materialize rest next
-
     fuse : Nat -> FnGraph -> (FnGraph, ArraysStats)
     fuse Z g = finish 0 g
     fuse n@(S rest) g = case fuseOnePullArray g of
-      Nothing => materialize n g
+      Nothing => finish n g
       Just next => fuse rest next
 
 ||| One traversal identifies the exact work before allocating mutable

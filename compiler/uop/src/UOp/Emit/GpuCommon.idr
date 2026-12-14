@@ -879,15 +879,21 @@ record GpuJump where
   transfer : TransferClass
   moves    : List (BlockArg, UOpId)
 
+-- A sibling arm or a later statement cannot provide a value to this
+-- continuation. Persistent sets keep a declaration snapshot in O(1).
+public export
+PendingJoin : Type
+PendingJoin = (RegionId, SS.SortedSet UOpId)
+
 export
-gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List RegionId ->
+gpuJump : IndexedGraph -> RegionNode -> List RegionId -> List PendingJoin ->
           RegionId -> List UOpId -> Either String GpuJump
 gpuJump ig source loops joins dest actuals = do
   Just target <- pure (findRgnM ig dest) | Nothing => Left "jump to missing region"
   Just kind <- pure (transferClass source.rgnId loops target)
     | Nothing => Left "jump outside active loop or owner"
   case kind of
-    EnterJoin => unless (elem dest joins) (Left "jump to invisible join")
+    EnterJoin => unless (any ((== dest) . fst) joins) (Left "jump to invisible join")
     EnterLoop => unless (any ((== dest) . snd) source.decls) (Left "undeclared loop entry")
     RepeatLoop => Right ()
   moves <- pair target.args actuals
@@ -939,12 +945,18 @@ public export
 hasAluAnywhere : List UOpNode -> AluOp -> Bool
 hasAluAnywhere nodes aop = any (\n => n.instr == InstAlu aop) nodes
 
-public export
-record ArrayViewInfo where
-  constructor MkArrayViewInfo
-  base    : UOpId
-  offset  : UOpId
-  strides : List UOpId
+export
+gpuView : SM.SortedMap UOpId StridedView -> Nat -> List UOpId -> Either String StridedView
+gpuView views rank src = viewLayout (head' src >>= flip SM.lookup views) rank src
+
+-- A read and its view have ordered definitions. They share the scalar
+-- expression emitter, but only floating recipes can be demanded early.
+export
+gpuExpression : UOpNode -> Bool
+gpuExpression n = case n.instr of
+  InstArrayView _ => True
+  InstArrayIndex => True
+  _ => opRole n.op == RolePure
 
 public export
 record ParamGroups where
@@ -1607,38 +1619,15 @@ formatMslFloatBits b tyName ty =
             TBF16 => "bfloat(" ++ lit ++ ")"
             _     => lit
 
--- 7. Pure Bounded Pure-DAG Topological Scheduler
-
-public export
-allSrcsEmitted : SS.SortedSet UOpId -> List UOpId -> Bool
-allSrcsEmitted em = all (\s => SS.contains s em)
-
-||| Collect and emit all ready `RolePure` non-anchored nodes in `rgnId` using
-||| structural iteration bounded by `length fg.nodes` (exact worst-case depth
-||| of an acyclic pure DAG, zero fuel hacks).
-public export
-flushReadyPure : List UOpNode -> RegionId -> IndexedGraph ->
-                 (UOpNode -> st -> Either String st) ->
-                 (st -> SS.SortedSet UOpId) ->
-                 st -> Either String st
-flushReadyPure nodes rid ig emitPure getEmitted st0 = go (S (length nodes)) st0
+||| Materialize recipes where their operands are demanded. Only that
+||| path is known to satisfy facts such as a nonzero integer divisor.
+export
+demandGpu : FnGraph -> IndexedGraph -> (st -> UOpId -> Bool) ->
+            (UOpNode -> st -> Either String st) -> List UOpId -> st -> Either String st
+demandGpu fg ig ready = foldRecipes fg.nodes recipe ready missing
   where
-    stepAll : List UOpNode -> st -> Bool -> Either String (st, Bool)
-    stepAll [] st prog = Right (st, prog)
-    stepAll (n :: rest) st prog =
-      let em = getEmitted st
-      in if n.home == rid
-            && opRole n.op == RolePure
-            && not (SS.contains n.nodeId em)
-            && not (SS.contains n.nodeId ig.anchored)
-            && allSrcsEmitted em n.src
-           then do
-             st1 <- emitPure n st
-             stepAll rest st1 True
-           else stepAll rest st prog
+    recipe : UOpId -> Maybe UOpNode
+    recipe u = if SS.contains u ig.anchored then Nothing else findNodeM ig u
 
-    go : Nat -> st -> Either String st
-    go Z st = Right st
-    go (S k) st = do
-      (st1, prog) <- stepAll nodes st False
-      if prog then go k st1 else Right st1
+    missing : UOpId -> String
+    missing u = "GPU operand v" ++ show u ++ " unavailable at demand"

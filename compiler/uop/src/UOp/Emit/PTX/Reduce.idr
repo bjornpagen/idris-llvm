@@ -7,6 +7,7 @@ module UOp.Emit.PTX.Reduce
 import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Emit.GpuCommon
+import UOp.Emit.PTX.Alu
 import UOp.Emit.PTX.Types
 import UOp.Op
 import UOp.Schedule.Spec
@@ -44,7 +45,7 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
 export
 emitWarpButterflyReducePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
                               WarpReduceMatch -> PtxReduction ->
-                              (RegionId -> List UOpId -> PtxState -> Either String PtxState) ->
+                              (List UOpId -> PtxState -> Either String PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
                               PtxState -> Either String (PtxLaunchPlan, PtxState)
 emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
@@ -66,7 +67,7 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
          $ mov ".u32" tid "%tid.x" s5
   (first, stride, s7) <- case mode of
     RowPerWarp row rows => do
-      root <- span spec.body.root [] s6
+      root <- demandP spec.body ig [rows] s6
       limit <- lookupRegP root rows
       let (cta, sa) = r32 root
           (index, sb) = r64 sa
@@ -80,7 +81,8 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
       Right (lane, sm86Limits.warpSize, se)
     SingleCta _ =>
       Right (tid, hdr.blockX, addSharedDecl ("  .shared .align 16 .b8 smem[" ++ show bytes ++ "];") s6)
-  s8 <- span planMatch.workR.rgnId planMatch.preS s7
+  pre <- span planMatch.preS s7
+  s8 <- demandP spec.body ig [p.red.extent, p.red.seed] pre
   limit <- lookupRegP s8 p.red.extent
   seed <- lookupRegP s8 p.red.seed
   pad <- case p.padding of
@@ -110,11 +112,12 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
       (finish, s19) = freshLbl "red_finish" s18
       s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
   s21 <- emitCombineScalarP p.red.combiner sc value seed acc s20
-  s22 <- span planMatch.workR.rgnId planMatch.postS (bindP p.redId value (label finish s21))
+  s22 <- span planMatch.postS (bindP p.redId value (label finish s21))
   s23 <- case mode of
     SingleCta (Just rv) => do
-      ret <- lookupRegP s22 rv
+      ready <- demandP spec.body ig [rv] s22
+      ret <- lookupRegP ready rv
       retSc <- parsePtxScalarTy spec.body.retTy
-      Right (emitStoreScalarP retSc s22.outBufReg ret False s22)
+      Right (emitStoreScalarP retSc ready.outBufReg ret False ready)
     _ => Right s22
   Right (plan, insn "ret;" (label done s23))

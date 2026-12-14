@@ -88,26 +88,26 @@ emitMetalGroup spec ig plan domain stmt step st = do
   start <- case domain of
     Nothing => Right (emitLine 1 "{" init)
     Just (rp, rows) => do
-      root <- emitStmtsSpanM fg ig fg.root [] 1 stmt init
+      root <- demandM fg ig 1 [rows] init
       let row = "v" ++ show rp
       Right (emitLines 1
         [ "const long " ++ row ++ " = long(tgid);"
         , "if (" ++ row ++ " < " ++ nameOf root rows ++ ") {" ] (bindVar rp row root))
   results <- loops plan.folds start
   done <- case plan.output of
-    LeaderStores post => emitStmtsSpanM fg ig plan.workR.rgnId post 3 stmt
+    LeaderStores post => emitStmtsSpanM ig post 3 stmt
                            (emitLine 2 "if (lid == 0u) {" results)
     ColumnLoop body col width => do
-      ready <- emitStmtsSpanM fg ig plan.workR.rgnId [] 2 stmt results
+      ready <- demandM fg ig 2 [width] results
       let hdr = stripe col width "lid" "tg_size" ready
-      emitStmtsSpanM fg ig body.rgnId body.stmts 3 stmt
+      emitStmtsSpanM ig body.stmts 3 stmt
         (emitLine 2 hdr (bindVar col ("v" ++ show col) ready))
   Right (emitLines 0 ["    }", "  }", "}"] done)
   where
     loops : List CooperativeFold -> MetalState -> Either String MetalState
     loops [] s = Right s
     loops (f :: rest) s = do
-      ready <- emitStmtsSpanM spec.body ig plan.workR.rgnId [] 2 stmt s
+      ready <- demandM spec.body ig 2 [f.red.extent, f.red.seed] s
       local <- stripedLoop f 2 "lid" "tg_size" step ready
       let ty = (mslTyInfo f.red.accTy).name
           rv = "v" ++ show f.redId
@@ -140,22 +140,27 @@ emitMetalWarp spec ig plan dest stmt step st0 = do
   (ind, lane, stride, st2) <- case dest of
     Left _ => Right (1, "lid", "tg_size", st1)
     Right (rp, rows) => do
-      root <- emitStmtsSpanM fg ig fg.root [] 1 stmt st1
+      root <- demandM fg ig 1 [rows] st1
       let row = "v" ++ show rp
           header = "const long " ++ row ++ " = long(tgid) * long(tg_size >> 5u) + long(simd_id); if ("
                    ++ row ++ " < " ++ nameOf root rows ++ ") {"
       Right (2, "simd_lane", "32ul", emitLine 1 header (bindVar rp row root))
-  st3 <- emitStmtsSpanM fg ig plan.workR.rgnId plan.preS ind stmt st2
+  pre <- emitStmtsSpanM ig plan.preS ind stmt st2
+  st3 <- demandM fg ig ind [wm.red.extent, wm.red.seed] pre
   st4 <- stripedLoop wm ind lane stride step st3
   let acc = "acc" ++ show wm.redId
       st6 = case dest of
         Left _ => emitGlobalCombine wm.red.combiner tnm (paddingValue wm st3) rv acc (globalCombinePlanFor wm.red.combiner wm.red.accTy spec.blockX) st4
         Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimdFn wm.red.combiner ++ "(" ++ acc ++ ");") st4
       finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded wm st6 rv ++ ";"
-  st7 <- emitStmtsSpanM fg ig plan.workR.rgnId plan.postS (S ind) stmt
+  st7 <- emitStmtsSpanM ig plan.postS (S ind) stmt
                             (emitLine ind finish (bindVar wm.redId rv st6))
-  Right $ case dest of
-    Left out =>
-      let st8 = maybe st7 (\v => emitLine 2 ("out_result[0] = " ++ nameOf st7 v ++ ";") st7) out
-      in emitLines 0 ["  }", "}"] st8
-    Right _ => emitLines 0 ["    }", "  }", "}"] st7
+  case dest of
+    Left out => do
+      st8 <- case out of
+        Nothing => Right st7
+        Just v => do
+          ready <- demandM fg ig 2 [v] st7
+          pure (emitLine 2 ("out_result[0] = " ++ nameOf ready v ++ ";") ready)
+      pure (emitLines 0 ["  }", "}"] st8)
+    Right _ => pure (emitLines 0 ["    }", "  }", "}"] st7)
