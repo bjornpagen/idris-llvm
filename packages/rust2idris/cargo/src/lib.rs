@@ -11,6 +11,8 @@ use r2i_contract::{
     GenericArgSpec, ImportSpec, Manifest, PINNED_RUSTC_CHANNEL, PINNED_RUSTC_COMMIT, Refusal,
     RefusalReason, SealedContract, sha256_bytes, sha256_str,
 };
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,6 +39,150 @@ pub struct ConsumerCargoInfo {
     pub target_triple: String,
     pub cpu: String,
     pub page_size_bytes: u64,
+    cargo_toml_sha256: String,
+    selected: BTreeSet<Package>,
+}
+
+// Cargo uses pkg_id in the unit graph and package_id in artifact messages.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Package {
+    #[serde(alias = "pkg_id")]
+    package_id: String,
+    features: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Graph {
+    roots: Vec<usize>,
+    units: Vec<Unit>,
+}
+
+#[derive(Deserialize)]
+struct Unit {
+    #[serde(flatten)]
+    package: Package,
+    dependencies: Vec<Edge>,
+}
+
+#[derive(Deserialize)]
+struct Edge {
+    index: usize,
+    extern_crate_name: String,
+}
+
+impl Graph {
+    // Ask Cargo for the ordinary release graph without compiling the consumer.
+    // The adapter's own package name necessarily differs from the consumer's.
+    fn resolve(tc: &ToolchainPaths, manifest: &Path, name: &str) -> Result<Self, Refusal> {
+        let problem = |why: String| {
+            Refusal::new(
+                format!("cannot resolve locked release dependencies: {why}"),
+                manifest.display().to_string(),
+                RefusalReason::InvalidManifest,
+                "resolve Cargo.toml and Cargo.lock together for this target before generating bindings",
+            )
+        };
+        let output = Command::new(&tc.cargo)
+            .args([
+                "build",
+                "--offline",
+                "--locked",
+                "--release",
+                "-Zunstable-options",
+                "--unit-graph",
+            ])
+            .arg("--manifest-path")
+            .arg(manifest)
+            .arg("--package")
+            .arg(name)
+            .env("RUSTC", &tc.rustc)
+            .output()
+            .map_err(|e| problem(e.to_string()))?;
+        if !output.status.success() {
+            return Err(problem(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| problem(e.to_string()))
+    }
+
+    fn dependencies(&self) -> Result<(BTreeMap<String, &Package>, BTreeSet<Package>), Refusal> {
+        let get = |i: usize| {
+            self.units.get(i).ok_or_else(|| {
+                Refusal::new(
+                    "Cargo unit graph names an absent build unit",
+                    "release dependencies",
+                    RefusalReason::BuildFailed,
+                    "resolve the project with the pinned Cargo toolchain",
+                )
+            })
+        };
+        let mut direct = BTreeMap::new();
+        let mut pending = Vec::new();
+        for &root in &self.roots {
+            let unit = get(root)?;
+            for edge in &unit.dependencies {
+                let dep = get(edge.index)?;
+                // A binary can depend on its own library or build script.
+                if dep.package.package_id != unit.package.package_id {
+                    direct.insert(edge.extern_crate_name.clone(), &dep.package);
+                    pending.push(edge.index);
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        while let Some(i) = pending.pop() {
+            if seen.insert(i) {
+                let unit = get(i)?;
+                selected.insert(unit.package.clone());
+                pending.extend(unit.dependencies.iter().map(|e| e.index));
+            }
+        }
+        Ok((direct, selected))
+    }
+}
+
+impl ConsumerCargoInfo {
+    // Check the packages Cargo actually compiled, not just a copied lockfile.
+    // A provider can additionally link its own runtime and standard library.
+    fn check_build(&self, stdout: &[u8]) -> Result<(), Refusal> {
+        let mut missing: BTreeSet<_> = self.selected.iter().collect();
+        for line in stdout.split(|&b| b == b'\n') {
+            if let Ok(artifact) = serde_json::from_slice::<Package>(line) {
+                missing.remove(&artifact);
+            }
+        }
+        if let Some(package) = missing.first() {
+            return Err(Refusal::new(
+                format!(
+                    "Cargo did not build {} with locked features {:?}",
+                    package.package_id, package.features
+                ),
+                self.cargo_toml.display().to_string(),
+                RefusalReason::BuildFailed,
+                "ensure the generated dependency paths, versions and features match the consumer",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_inputs(&self) -> Result<(), Refusal> {
+        for (path, digest) in [
+            (&self.cargo_toml, &self.cargo_toml_sha256),
+            (&self.cargo_lock, &self.cargo_lock_sha256),
+        ] {
+            if !std::fs::read(path).is_ok_and(|bytes| sha256_bytes(&bytes) == *digest) {
+                return Err(Refusal::new(
+                    "Cargo input changed during generation",
+                    path.display().to_string(),
+                    RefusalReason::BuildFailed,
+                    "regenerate using the current dependency selection",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Discover the pinned nightly Rust toolchain, LLVM 24 binaries, stock Idris 2, and Chez.
@@ -286,6 +432,16 @@ pub fn resolve_consumer_cargo(
     consumer_dir: &Path,
     tc: &ToolchainPaths,
 ) -> Result<ConsumerCargoInfo, Refusal> {
+    #[derive(Deserialize)]
+    struct Consumer {
+        package: Project,
+        #[serde(default)]
+        dependencies: toml::Table,
+    }
+    #[derive(Deserialize)]
+    struct Project {
+        name: String,
+    }
     let cargo_toml = consumer_dir.join("Cargo.toml");
     let cargo_lock = consumer_dir.join("Cargo.lock");
     let toml_text = std::fs::read_to_string(&cargo_toml).map_err(|e| {
@@ -306,7 +462,7 @@ pub fn resolve_consumer_cargo(
     })?;
     let cargo_lock_sha256 = sha256_bytes(&lock_bytes);
 
-    let parsed: toml::Value = toml::from_str(&toml_text).map_err(|e| {
+    let parsed: Consumer = toml::from_str(&toml_text).map_err(|e| {
         Refusal::new(
             format!("invalid consumer Cargo.toml: {e}"),
             cargo_toml.display().to_string(),
@@ -315,12 +471,15 @@ pub fn resolve_consumer_cargo(
         )
     })?;
 
+    let graph = Graph::resolve(tc, &cargo_toml, &parsed.package.name)?;
+    let (direct, selected) = graph.dependencies()?;
     let mut dep_entries = toml::Table::new();
-    if let Some(deps) = parsed.get("dependencies").and_then(|v| v.as_table()) {
-        for (alias, val) in deps {
-            let rewritten = rewrite_dep_paths(val, consumer_dir)?;
-            dep_entries.insert(alias.clone(), rewritten);
+    for (alias, val) in parsed.dependencies {
+        let active = direct.get(&alias.replace('-', "_")).copied();
+        if active.is_none() && val.get("optional").and_then(toml::Value::as_bool) == Some(true) {
+            continue;
         }
+        dep_entries.insert(alias, dependency(val, consumer_dir, active)?);
     }
 
     // Serialize the parent as well. A dependency with options is a nested
@@ -339,6 +498,8 @@ pub fn resolve_consumer_cargo(
     let (cpu, page_size_bytes) = target_defaults(&target_triple);
 
     Ok(ConsumerCargoInfo {
+        selected,
+        cargo_toml_sha256: sha256_str(&toml_text),
         cargo_toml,
         cargo_lock,
         cargo_lock_sha256,
@@ -361,12 +522,36 @@ fn target_defaults(triple: &str) -> (String, u64) {
     }
 }
 
-fn rewrite_dep_paths(val: &toml::Value, base_dir: &Path) -> Result<toml::Value, Refusal> {
-    let mut cloned = val.clone();
-    if let Some(tbl) = cloned.as_table_mut()
-        && let Some(rel) = tbl.get("path").and_then(|v| v.as_str()).map(str::to_owned)
-    {
-        let joined = base_dir.join(&rel);
+fn dependency(
+    val: toml::Value,
+    base_dir: &Path,
+    active: Option<&Package>,
+) -> Result<toml::Value, Refusal> {
+    use toml::Value;
+    let mut tbl = match val {
+        Value::String(_) => toml::Table::from_iter([("version".into(), val)]),
+        Value::Table(table) => table,
+        _ => {
+            return Err(Refusal::new(
+                "unrecognized dependency declaration",
+                base_dir.display().to_string(),
+                RefusalReason::InvalidManifest,
+                "use a Cargo dependency table or version string",
+            ));
+        }
+    };
+    // Consumer features may enable an optional dependency or forward
+    // features that don't appear on its dependency line.
+    if let Some(unit) = active {
+        tbl.remove("optional");
+        tbl.insert("default-features".into(), Value::Boolean(false));
+        tbl.insert(
+            "features".into(),
+            Value::Array(unit.features.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if let Some(rel) = tbl.get("path").and_then(Value::as_str) {
+        let joined = base_dir.join(rel);
         let canon = std::fs::canonicalize(&joined).map_err(|e| {
             Refusal::new(
                 format!("cannot resolve dependency path `{rel}`: {e}"),
@@ -380,7 +565,7 @@ fn rewrite_dep_paths(val: &toml::Value, base_dir: &Path) -> Result<toml::Value, 
             toml::Value::String(canon.to_string_lossy().into_owned()),
         );
     }
-    Ok(cloned)
+    Ok(Value::Table(tbl))
 }
 
 /// Generate a checked downstream probe expression for one `ImportSpec`.
@@ -529,6 +714,8 @@ pub fn extract_and_seal(
         ));
     }
 
+    consumer.check_build(&output.stdout)?;
+    consumer.check_inputs()?;
     let report_text = std::fs::read_to_string(&out_path).map_err(|e| {
         Refusal::new(
             format!(
@@ -564,6 +751,7 @@ pub fn extract_and_seal(
 /// The native leaf is a dependency of the static library, so a workspace
 /// wrapper alone would miss it.
 pub struct AdapterBuild<'a> {
+    pub consumer: &'a ConsumerCargoInfo,
     pub tools: &'a ToolchainPaths,
     pub extractor: &'a Path,
     pub contract: &'a SealedContract,
@@ -590,6 +778,10 @@ impl AdapterBuild<'_> {
         let dir = target_dir.canonicalize().map_err(io)?;
         let req_path = dir.join("verify-request.json");
         let out_path = dir.join("verify-report.json");
+        // Only a report emitted by this invocation can witness this build.
+        if out_path.try_exists().map_err(io)? {
+            std::fs::remove_file(&out_path).map_err(io)?;
+        }
         let req = ProbeRequest {
             probe_crate: crate_name.to_owned(),
             mode: ExtractMode::VerifyWrappers,
@@ -614,9 +806,9 @@ impl AdapterBuild<'_> {
             ))
             .with_notes(vec![
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
             ]));
         }
+        self.consumer.check_build(&output.stdout)?;
         let bytes = std::fs::read(&out_path)
             .map_err(|e| problem(format!("no ABI report from `{crate_name}`: {e}")))?;
         let report: WrapperVerifyReport = serde_json::from_slice(&bytes)

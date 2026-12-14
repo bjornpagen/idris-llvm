@@ -130,7 +130,10 @@ fn cmd_inspect(args: &[String]) -> Result<(), Refusal> {
     let consumer_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let consumer = resolve_consumer_cargo(consumer_dir, &tc)?;
 
-    let work_dir = cache_dir.join(format!("inspect-{}", std::process::id()));
+    let work_dir = std::path::absolute(&cache_dir)
+        .map_err(io_error)?
+        .join(format!("inspect-{}", std::process::id()));
+    std::fs::create_dir(&work_dir).map_err(io_error)?;
     let res = extract_and_seal(
         &manifest,
         manifest_sha,
@@ -237,20 +240,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
     // A path dependency can change without altering Cargo.lock. Let the
     // compiler resolve the actual graph on every generation.
     let out_dir = std::path::absolute(&out_dir).map_err(io_error)?;
-    if out_dir.exists()
-        && !out_dir.join("receipt.json").is_file()
-        && std::fs::read_dir(&out_dir)
-            .map_err(io_error)?
-            .next()
-            .is_some()
-    {
-        return Err(Refusal::new(
-            "output directory belongs to another project",
-            out_dir.display().to_string(),
-            RefusalReason::BuildFailed,
-            "select an empty directory or an existing Rust2Idris package",
-        ));
-    }
+    let previous = published_files(&out_dir)?;
     // Build next to the destination so publication stays on one filesystem.
     let parent = out_dir.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| {
@@ -279,7 +269,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
         let probe_work = staging.join(".probe-work");
         let contract = extract_and_seal(
             &manifest,
-            manifest_sha.clone(),
+            manifest_sha,
             &consumer,
             &tc,
             &extractor,
@@ -300,25 +290,10 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             ));
         }
 
-        let contract_json = serde_json::to_string_pretty(&contract).map_err(|e| {
-            Refusal::new(
-                format!("cannot serialize contract.json: {e}"),
-                "contract.json",
-                RefusalReason::BuildFailed,
-                "inspect contract serialization",
-            )
-        })?;
-        let contract_path = staging.join("contract.json");
-        std::fs::write(&contract_path, &contract_json).map_err(|e| {
-            Refusal::new(
-                format!("cannot write contract.json: {e}"),
-                contract_path.display().to_string(),
-                RefusalReason::BuildFailed,
-                "check disk permissions",
-            )
-        })?;
+        std::fs::write(staging.join("contract.json"), encode(&contract)?).map_err(io_error)?;
 
         let build = AdapterBuild {
+            consumer: &consumer,
             tools: &tc,
             extractor: &extractor,
             contract: &contract,
@@ -372,15 +347,28 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             hosts_built: wanted_hosts.clone(),
             artifacts: inventory(&staging)?,
         };
-        let receipt_json = encode(&receipt)?;
-        std::fs::write(staging.join("receipt.json"), &receipt_json).map_err(|e| {
-            Refusal::new(
-                format!("cannot write receipt.json: {e}"),
-                staging.display().to_string(),
+        std::fs::write(staging.join("receipt.json"), encode(&receipt)?).map_err(io_error)?;
+        consumer.check_inputs()?;
+        if sha256_bytes(&std::fs::read(&manifest_path).map_err(io_error)?)
+            != receipt.manifest_sha256
+        {
+            return Err(Refusal::new(
+                "import manifest changed during generation",
+                manifest_path.display().to_string(),
                 RefusalReason::BuildFailed,
-                "check permissions",
-            )
-        })?;
+                "regenerate from the current import manifest",
+            ));
+        }
+        if previous != published_files(&out_dir)?
+            || matches!(previous.as_ref(), Some(files) if *files != inventory(&out_dir)?)
+        {
+            return Err(Refusal::new(
+                "generated package has changed or contains unrecorded files",
+                out_dir.display().to_string(),
+                RefusalReason::BuildFailed,
+                "preserve the modified files and generate into a separate directory",
+            ));
+        }
         Ok(receipt)
     })();
 
@@ -407,10 +395,17 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
         })?;
     }
     if let Err(e) = std::fs::rename(&staging, &out_dir) {
-        if had_prev {
-            let _ = std::fs::rename(&backup, &out_dir);
-        }
         let _ = std::fs::remove_dir_all(&staging);
+        if had_prev && let Err(restore) = std::fs::rename(&backup, &out_dir) {
+            return Err(Refusal::new(
+                format!(
+                    "publication failed ({e}) and the old package could not be restored ({restore})"
+                ),
+                backup.display().to_string(),
+                RefusalReason::BuildFailed,
+                "the previous package is retained in the backup directory",
+            ));
+        }
         return Err(Refusal::new(
             format!("failed to publish output dir: {e}"),
             out_dir.display().to_string(),
@@ -430,6 +425,31 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
         receipt.artifacts.len()
     );
     Ok(())
+}
+
+// Upgrades can replace an earlier schema. Ownership depends only on the
+// previous file inventory, whereas verify requires a current contract.
+fn published_files(dir: &Path) -> Result<Option<BTreeMap<String, String>>, Refusal> {
+    #[derive(serde::Deserialize)]
+    struct Published {
+        artifacts: BTreeMap<String, String>,
+    }
+    if !dir.exists() || std::fs::read_dir(dir).map_err(io_error)?.next().is_none() {
+        return Ok(None);
+    }
+    let receipt = std::fs::read(dir.join("receipt.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Published>(&bytes).ok())
+        .filter(|r| r.artifacts.contains_key("contract.json"))
+        .ok_or_else(|| {
+            Refusal::new(
+                "output directory has no Rust2Idris inventory",
+                dir.display().to_string(),
+                RefusalReason::BuildFailed,
+                "select an empty directory or an existing Rust2Idris package",
+            )
+        })?;
+    Ok(Some(receipt.artifacts))
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
