@@ -291,10 +291,8 @@ splitCalls (Just p) m defs f =
         sid <- map (p.firstSum +) (lenSTVec p.sums)
         i <- map (p.firstFn +) (lenSTVec p.extra)
         let worker = "__idris_apply_map_" ++ show i
-        one <- newSTTable 1
-        insertST one 0 ({ ctorId := 0 } lam)
         kernel <- buildDispatcherST
-          ({ sumId := sid, dispatchName := worker, lambdaIndices := [0] } fam) one
+          ({ sumId := sid, dispatchName := worker, lambdaIndices := [0] } fam) [{ctorId := 0} lam]
         _ <- pushSTVec p.sums (sid, [captures])
         _ <- pushSTVec p.extra (specialized template shape sid i worker)
         _ <- pushSTVec p.extra kernel
@@ -398,8 +396,7 @@ matches m shape worker =
 
 -- Publication ends a borrow. A tail transfer would instead force the
 -- callee to release an owned capture. Keep the parent until its leaf
--- returns. The closed equation excludes explicit musttail, and the
--- register-only kernel cannot call or jump back into the program.
+-- returns. Its register-only kernel cannot call or jump back into the program.
 export
 retainAddressed : UIRModule -> StrMap (FnGraph, Nat) -> FnGraph -> Maybe FnGraph
 retainAddressed m defs f = do

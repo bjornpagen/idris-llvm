@@ -173,7 +173,7 @@ validateLambdaSiteST fnRets rLim nm rm rgns nd cid bodyRgn =
             LamRetDiverges     => Right (argPs, capPs, Nothing)
 
 public export
-collectPlan : UIRModule -> (DefuncPlan, List (Nat, List (List Ty)), Nat)
+collectPlan : UIRModule -> DefuncPlan
 collectPlan mod = runST (\s => do
   let origCnt = length mod.fns
       fnRets  = buildFnRetMap mod.fns
@@ -181,7 +181,6 @@ collectPlan mod = runST (\s => do
   famTbl       <- newSTTable 16
   famCntTbl    <- newSTTable 16
   closIdTbl    <- newSTTable 16
-  hasAppRef    <- newSTRef False
   extraErrsRef <- newSTRef (the (List (Nat, String)) [])
   fnIdxRef     <- newSTRef (the Nat 0)
   forEachST mod.sums (\(_, cs) => forEachST cs (markClosIdsListST closIdTbl))
@@ -220,7 +219,6 @@ collectPlan mod = runST (\s => do
                            } fam0
                 insertST famTbl cid fam'
           InstApply => do
-            writeSTRef hasAppRef True
             case nd.src of
               [] => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " in @" ++ fg.fnName ++ " has no closure operand") ::)
               (closU :: argUs) => do
@@ -245,35 +243,10 @@ collectPlan mod = runST (\s => do
   sortedPairs <- toListST closIdTbl
   extraErrs   <- map reverse (readSTRef extraErrsRef)
   let sortedIds = map Builtin.fst sortedPairs
-  hasApp <- readSTRef hasAppRef
-  ifST (isNil allLams && not hasApp && isNil sortedIds && isNil extraErrs)
-    (pure (MkDefuncPlan origCnt False [] [] [] [] [], [], 0))
-    (do let nextSum0 = foldl (\acc, (sid, _) => if acc <= sid then S sid else acc) 0 mod.sums
-        nextSidRef <- newSTRef nextSum0
-        c2sTbl     <- newSTTable (length sortedIds)
-        c2sVec     <- newSTVec (length sortedIds)
-        famsVec    <- newSTVec (length sortedIds)
-        forEachST sortedIds (\cid => do
-          sid <- readSTRef nextSidRef
-          writeSTRef nextSidRef (S sid)
-          insertST c2sTbl cid sid
-          _ <- pushSTVec c2sVec (cid, sid)
-          mfam <- lookupST famTbl cid
-          let fam0 = fromMaybe (defaultFamily cid) mfam
-              fam1 = { sumId := sid, lambdaIndices := reverse fam0.lambdaIndices } fam0
-          _ <- pushSTVec famsVec fam1
-          pure ())
-        closToSum <- toListSTVec c2sVec
-        famsList  <- toListSTVec famsVec
-        sumsVec   <- newSTVec (length famsList)
-        forEachST famsList (\fam => do
-          ctors <- mapListST (\idx => do
-            ms <- readSTVec lamsVec idx
-            case ms of
-              Just st => rewriteClosureTyListST c2sTbl (map Builtin.fst st.capParams)
-              Nothing => pure []) fam.lambdaIndices
-          _ <- pushSTVec sumsVec (fam.sumId, ctors)
-          pure ())
-        newSums <- toListSTVec sumsVec
-        let plan = MkDefuncPlan origCnt hasApp allLams famsList sortedIds closToSum extraErrs
-        pure (plan, newSums, length newSums)))
+  let nextSum = foldl (\n, (sid, _) => max n (S sid)) 0 mod.sums
+  families <- mapListST (\(sid,cid) => do
+    mfam <- lookupST famTbl cid
+    let fam = fromMaybe (defaultFamily cid) mfam
+    pure ({sumId := sid, lambdaIndices := reverse fam.lambdaIndices} fam))
+    (indexFrom nextSum sortedIds)
+  pure (MkDefuncPlan origCnt allLams families extraErrs))

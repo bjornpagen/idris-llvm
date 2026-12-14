@@ -53,43 +53,8 @@ intern reg ty = do
   writeSTRef reg.groups ((ty,f) :: rows)
   pure f
 
-mutual
-  closeTy : Registry s -> Ty -> ST s Ty
-  closeTy reg (TMemo a) = do
-    ty <- closeTy reg a
-    group <- intern reg ty
-    pure (TIORef (TSum group.sid))
-  closeTy reg (TProd ts) = map TProd (closeList reg ts)
-  closeTy reg (TArray r a) = map (TArray r) (closeTy reg a)
-  closeTy reg (TLArray r a) = map (TLArray r) (closeTy reg a)
-  closeTy reg (TIOArray a) = map TIOArray (closeTy reg a)
-  closeTy reg (TIORef a) = map TIORef (closeTy reg a)
-  closeTy reg (THolePtr a) = map THolePtr (closeTy reg a)
-  closeTy reg (TVec n a) = map (TVec n) (closeTy reg a)
-  closeTy _ t = pure t
-
-  closeList : Registry s -> List Ty -> ST s (List Ty)
-  closeList _ [] = pure []
-  closeList reg (t :: ts) = do
-    t' <- closeTy reg t
-    rest <- closeList reg ts
-    pure (t' :: rest)
-
-mutual
-  suspended : Ty -> Bool
-  suspended (TMemo _) = True
-  suspended (TProd ts) = someTy ts
-  suspended (TArray _ a) = suspended a
-  suspended (TLArray _ a) = suspended a
-  suspended (TIOArray a) = suspended a
-  suspended (TIORef a) = suspended a
-  suspended (THolePtr a) = suspended a
-  suspended (TVec _ a) = suspended a
-  suspended _ = False
-
-  someTy : List Ty -> Bool
-  someTy [] = False
-  someTy (t :: ts) = suspended t || someTy ts
+closing : Registry s -> Closing s Suspensions
+closing reg = Suspend (\ty => map (.sid) (intern reg ty))
 
 tagTy : Ty
 tagTy = TInt W32 Unsigned
@@ -112,7 +77,7 @@ replace reg edit n = do
   case (n.instr, n.ty, n.src) of
     (InstMemoDelay caf r, TMemo a, caps) => do
       Just body <- lookupST edit.regions r | Nothing => pure Nothing
-      ty <- closeTy reg a
+      Just ty <- closeType (closing reg) a | _ => pure Nothing
       family <- intern reg ty
       let sid = family.sid
       i <- lenSTVec reg.allSites
@@ -130,7 +95,7 @@ replace reg edit n = do
       let k = if caf && reg.staticCells then AllocCaf else AllocIORef
       pure (Just (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k)).node)
     (InstMemoForce loc, a, [ref]) => do
-      ty <- closeTy reg a
+      Just ty <- closeType (closing reg) a | _ => pure Nothing
       family <- intern reg ty
       v <- readSTRef edit.fresh
       let t = S v
@@ -140,20 +105,18 @@ replace reg edit n = do
       _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
       _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
       insertST edit.before u [v,t,g]
-      pure (Just (mkStmtNode u ty h [ref,v,g] (InstCall family.entry (forceName family.sid))).node)
+      pure (Just (mkStmtNode u ty h [ref,v] (InstCall family.entry (forceName family.sid))).node)
     _ => do
-      ty <- closeTy reg n.ty
+      Just ty <- closeType (closing reg) n.ty | _ => pure Nothing
       pure (Just ({ty := ty} n))
 
 prepare : Registry s -> (Nat, FnGraph) -> ST s (Maybe FnGraph)
 prepare reg (i, f) =
-  if not (foldDefinitions (\yes,_,t => yes || suspended t) (suspended f.retTy) f)
-    then pure (Just f)
+  if allClosed Suspensions f then pure (Just f)
     else do
-      ret <- closeTy reg f.retTy
-      rows <- mapListST (\r => do
-        args <- mapListST (\a => do ty <- closeTy reg a.argTy; pure ({argTy := ty} a)) r.args
-        pure ({args := args} r)) f.regions
+      let env = closing reg
+      Just ret <- closeType env f.retTy | _ => pure Nothing
+      Just rows <- closeRegions env f.regions | _ => pure Nothing
       let cap = definitionCapacity f
       rm <- loadRgnTblST rows
       next <- newSTRef cap
@@ -178,8 +141,9 @@ entryPoint : Family s -> ResolvedFamily -> FnGraph
 entryPoint f dispatch =
   let state = TSum f.sid
       answer = f.answer
-      args = [MkBlockArg 0 (TIORef state) Borrow, MkBlockArg 1 state Owned, MkBlockArg 2 tagTy Owned]
-      nodes = [ (mkTermNode 3 TUnit 0 [2] (InstSwitch [(1,1)] 2)).node
+      args = [MkBlockArg 0 (TIORef state) Borrow, MkBlockArg 1 state Owned]
+      nodes = [ (mkStmtNode 2 tagTy 0 [1] InstTag).node
+              , (mkTermNode 3 TUnit 0 [2] (InstSwitch [(1,1)] 2)).node
               , (mkStmtNode 4 answer 1 [1] (InstField f.sid 1 0)).node
               , (mkTermNode 5 TUnit 1 [4] InstReturn).node
               , (mkPureNode 6 state 2 [] (InstConst (CAtom f.sid 0))).node
@@ -188,7 +152,7 @@ entryPoint f dispatch =
               , (mkStmtNode 9 state 2 [8] (InstCon f.sid 1 FreshCell)).node
               , (mkStmtNode 10 TUnit 2 [0,9] InstStore).node
               , (mkTermNode 11 TUnit 2 [8] InstReturn).node ]
-      blocks = [ MkRegionNode 0 Nothing RgnFnBody args [] [] 3
+      blocks = [ MkRegionNode 0 Nothing RgnFnBody args [] [2] 3
                , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4] 5
                , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [7,8,9,10] 11 ]
   in MkFnGraph (forceName f.sid) answer 0 nodes blocks
@@ -225,12 +189,11 @@ finish reg originals sums main = do
     | Nothing => pure (Left "a suspension still references a detached body")
   Just groups <- mapStrictST (\f => do
     ids <- toListSTVec f.sites
-    Just shapes <- mapStrictST (\i => do
-      Just site <- lookupST table i | _ => pure Nothing
-      pure (Just (map fst site.capParams))) ids | _ => pure Nothing
+    Just arms <- mapStrictST (lookupST table) ids | _ => pure Nothing
+    let shapes = map (map fst . capParams) arms
     let sig = MkResolvedClosSig [] f.answer False
         call = MkResolvedFamily f.sid f.sid (S f.entry) ("__idris_resume_" ++ show f.sid) sig ids
-    body <- buildDispatcherST call table
+    body <- buildDispatcherST call arms
     pure (Just ((f.sid, [] :: [f.answer] :: shapes), [entryPoint f call, body]))) families
     | Nothing => pure (Left "incomplete suspension family")
   pure (Right (MkUIRModule main (sums ++ map fst groups) (fs ++ concatMap snd groups ++ impl)))
@@ -243,7 +206,8 @@ closeSuspensions statics m = runST (\s => do
   sites <- newSTVec 16
   sources <- newSTTable (length m.fns)
   let reg = RegistryOf top (length m.fns) groups sites sources statics
-  sums <- mapListST (\(i,cs) => do rows <- mapListST (closeList reg) cs; pure (i,rows)) m.sums
+  Just sums <- mapStrictST (closeSum (closing reg)) m.sums
+    | _ => pure (Left "unresolved closure in suspension layout")
   Just fns <- mapStrictST (prepare reg) (indexFrom 0 m.fns)
     | Nothing => pure (Left "missing suspension body")
   finish reg fns sums m.entryName)

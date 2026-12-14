@@ -4,6 +4,7 @@
 ||| closure-type / region-ID remapping primitives for `UOp.Pass.Defunc`.
 module UOp.Pass.DefuncGraph
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Linear.ST
@@ -25,30 +26,99 @@ indexFrom : Nat -> List a -> List (Nat, a)
 indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
 
-mutual
-  public export
-  rewriteClosureTyST : STTable s Nat -> Ty -> ST s Ty
-  rewriteClosureTyST c2s t =
-    ifST (not (tyHasClosure t)) (pure t) $
-      case t of
-        TClosure cid => do ms <- lookupST c2s cid; pure (case ms of Just sid => TSum sid; Nothing => TClosure cid)
-        TProd xs     => do xs' <- rewriteClosureTyListST c2s xs; pure (TProd xs')
-        TArray r a   => do a' <- rewriteClosureTyST c2s a; pure (TArray r a')
-        TLArray r a  => do a' <- rewriteClosureTyST c2s a; pure (TLArray r a')
-        TIORef a     => do a' <- rewriteClosureTyST c2s a; pure (TIORef a')
-        TIOArray a   => do a' <- rewriteClosureTyST c2s a; pure (TIOArray a')
-        TMemo a      => do a' <- rewriteClosureTyST c2s a; pure (TMemo a')
-        THolePtr a   => do a' <- rewriteClosureTyST c2s a; pure (THolePtr a')
-        TVec n a     => do a' <- rewriteClosureTyST c2s a; pure (TVec n a')
-        other        => pure other
+-- Both conversions run this traversal. A successful return carries
+-- the postcondition of the actual table lookup, not of a model map.
+public export
+data Closing : Type -> CloseStage -> Type where
+  Dispatch : STTable s ResolvedFamily -> Closing s Functions
+  Suspend : (Ty -> ST s Nat) -> Closing s Suspensions
 
-  public export
-  rewriteClosureTyListST : STTable s Nat -> List Ty -> ST s (List Ty)
-  rewriteClosureTyListST _ [] = pure []
-  rewriteClosureTyListST c2s (t :: ts) = do
-    t' <- rewriteClosureTyST c2s t
-    ts' <- rewriteClosureTyListST c2s ts
-    pure (t' :: ts')
+Closed : CloseStage -> Type
+Closed k = Subset Ty (\t => closedTy k t = True)
+
+mutual
+  convert : Closing s k -> Ty -> ST s (Maybe (Closed k))
+  convert (Dispatch families) (TClosure cid) = do
+    Just fam <- lookupST families cid | _ => pure Nothing
+    pure (Just (Element (TSum fam.sumId) Refl))
+  convert (Suspend _) (TClosure _) = pure Nothing
+  convert env@(Dispatch _) (TMemo t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TMemo a) ok))
+  convert env@(Suspend family) (TMemo t) = do
+    Just (Element a _) <- convert env t | _ => pure Nothing
+    sid <- family a
+    pure (Just (Element (TIORef (TSum sid)) Refl))
+  convert env (TProd ts) = do
+    Just (Element xs ok) <- convertList env ts | _ => pure Nothing
+    pure (Just (Element (TProd xs) ok))
+  convert env (TArray r t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TArray r a) ok))
+  convert env (TLArray r t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TLArray r a) ok))
+  convert env (TIORef t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TIORef a) ok))
+  convert env (TIOArray t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TIOArray a) ok))
+  convert env (TVec n t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TVec n a) ok))
+  convert env (THolePtr t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (THolePtr a) ok))
+  convert _ t@TUnit = pure (Just (Element t Refl))
+  convert _ t@TBool = pure (Just (Element t Refl))
+  convert _ t@(TInt _ _) = pure (Just (Element t Refl))
+  convert _ t@TF64 = pure (Just (Element t Refl))
+  convert _ t@TChar = pure (Just (Element t Refl))
+  convert _ t@TBig = pure (Just (Element t Refl))
+  convert _ t@TStr = pure (Just (Element t Refl))
+  convert _ t@TBuilder = pure (Just (Element t Refl))
+  convert _ t@THandle = pure (Just (Element t Refl))
+  convert _ t@(TSum _) = pure (Just (Element t Refl))
+  convert _ t@TBuffer = pure (Just (Element t Refl))
+  convert _ t@TReuseTok = pure (Just (Element t Refl))
+  convert _ t@(TForeign _) = pure (Just (Element t Refl))
+  convert _ t@TF32 = pure (Just (Element t Refl))
+  convert _ t@TF16 = pure (Just (Element t Refl))
+  convert _ t@TBF16 = pure (Just (Element t Refl))
+  convert _ t@TF8E4M3 = pure (Just (Element t Refl))
+  convert _ t@TF8E5M2 = pure (Just (Element t Refl))
+  convert _ t@(TPacked4 _) = pure (Just (Element t Refl))
+
+  convertList : Closing s k -> List Ty ->
+                ST s (Maybe (Subset (List Ty) (\ts => closedTys k ts = True)))
+  convertList env [] = pure (Just (Element [] Refl))
+  convertList env (t :: ts) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    Just (Element rest good) <- convertList env ts | _ => pure Nothing
+    pure (Just (Element (a :: rest) (rewrite ok in good)))
+
+export
+closeType : Closing s k -> Ty -> ST s (Maybe Ty)
+closeType env ty = do
+  Just (Element t _) <- convert env ty | _ => pure Nothing
+  pure (Just t)
+
+export
+closeRegions : Closing s k -> List RegionNode -> ST s (Maybe (List RegionNode))
+closeRegions env = mapStrictST (\r => do
+  Just args <- mapStrictST (\a => do
+    Just t <- closeType env a.argTy | _ => pure Nothing
+    pure (Just ({argTy := t} a))) r.args | _ => pure Nothing
+  pure (Just ({args := args} r)))
+
+export
+closeSum : Closing s k -> (Nat, List (List Ty)) -> ST s (Maybe (Nat, List (List Ty)))
+closeSum env (sid, cs) = do
+  Just rows <- mapStrictST (\fields => do
+    Just (Element ts _) <- convertList env fields | _ => pure Nothing
+    pure (Just ts)) cs | _ => pure Nothing
+  pure (Just (sid,rows))
 
 public export
 regionDepthST : Nat -> STTable s RegionNode -> RegionId -> ST s Nat

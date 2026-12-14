@@ -184,8 +184,8 @@ finalizeOrigST st = do
 |||   to a `Unique` capture parameter; `Perceus.checkUniquenessPromises` (RO)
 |||   enforces exclusivity dynamically across `OpField` -> `closP`.
 public export
-buildDispatcherST : ResolvedFamily -> STTable s LambdaSite -> ST s FnGraph
-buildDispatcherST fam lamsTbl = do
+buildDispatcherST : ResolvedFamily -> List LambdaSite -> ST s FnGraph
+buildDispatcherST fam sites = do
   b <- newFnBuildST fam.dispatchName fam.sig.retTy
   clos <- emitArgST b (TSum fam.sumId, Owned)
   args <- mapListST (emitArgST b) fam.sig.argParams
@@ -208,33 +208,24 @@ buildDispatcherST fam lamsTbl = do
         crId <- emitCrashTermST b 0 CrashNoClauseMatched (MkLoc "" 0 0)
         addRootRegionST b 0 rootPs [] crId
         finishFnBuildST b 0
-  case fam.lambdaIndices of
+  case sites of
     [] => finishCrashRoot
-    [onlyIdx] => do
-      ms <- lookupST lamsTbl onlyIdx
-      case ms of
-        Nothing => finishCrashRoot
-        Just site => do
-          (stmts, termId) <- emitArm 0 site
-          addRootRegionST b 0 rootPs stmts termId
-          finishFnBuildST b 0
-    idxs@(_ :: _ :: _) => do
+    -- Only the complete singleton layout has no alternative. A single
+    -- pending arm of a suspension follows the running and cached states.
+    [site@(MkLambdaSite _ _ _ 0 _ _ _ _ _)] => do
+      (stmts, termId) <- emitArm 0 site
+      addRootRegionST b 0 rootPs stmts termId
+      finishFnBuildST b 0
+    _ => do
       tagId <- emitTagST b 0 closP
-      armsVec <- newSTVec (length idxs)
-      armRgnsVec <- newSTVec (S (length idxs))
-      forEachST idxs (\idx => do
-        ms <- lookupST lamsTbl idx
-        whenJustST ms (\site => do
-          armId <- allocRegionIdST b
-          (stmts, termId) <- emitArm armId site
-          _ <- pushSTVec armRgnsVec (armId, stmts, termId)
-          _ <- pushSTVec armsVec (cast site.ctorId, armId); pure ()))
+      arms <- mapListST (\site => do
+        armId <- allocRegionIdST b
+        (stmts, termId) <- emitArm armId site
+        pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) sites
       defId <- allocRegionIdST b
       miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
-      arms <- toListSTVec armsVec
-      swId <- emitSwitchTermST b 0 tagId arms defId
+      swId <- emitSwitchTermST b 0 tagId (map (\(key,r,_,_) => (key,r)) arms) defId
       addRootRegionST b 0 rootPs [tagId] swId
-      armRgns <- toListSTVec armRgnsVec
-      forEachST armRgns (\(armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
+      forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
       addChildRegionST b defId 0 RgnSwitchArm [] [] miss
       finishFnBuildST b 0

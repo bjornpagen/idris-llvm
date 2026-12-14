@@ -25,44 +25,31 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- Steps 5–7: Apply rewrite, TClosure -> TSum rewrite, tail-call promotion
-
-rewriteAppliesInFnST : STTable s ResolvedFamily -> FnGraph -> ST s (FnGraph, List UOpId, Nat)
-rewriteAppliesInFnST famsTbl fg =
-  ifST (not (any (\nd => nd.op == OpApply) fg.nodes)) (pure (fg, [], 0)) (do
-    nm <- definitionTableST fg
-    outNodes <- newSTVec (length fg.nodes)
-    dispIds  <- newSTVec 8
-    cntRef   <- newSTRef (the Nat 0)
-    forEachST fg.nodes (\nd =>
-      case (nd.instr, nd.src) of
-        (InstApply, closU :: _) => do
-          mcn <- lookupST nm closU
-          case mcn of
-            Just cn =>
-              case defTy cn of
-                TClosure cid => do
-                  mfam <- lookupST famsTbl cid
-                  case mfam of
-                    Just fam => do
-                      _ <- pushSTVec outNodes (rewriteApplyToCall fam.dispatchFnIdx fam.dispatchName nd)
-                      _ <- pushSTVec dispIds nd.nodeId
-                      modifySTRef cntRef S
-                    Nothing => do _ <- pushSTVec outNodes nd; pure ()
-                _ => do _ <- pushSTVec outNodes nd; pure ()
-            Nothing => do _ <- pushSTVec outNodes nd; pure ()
-        _ => do _ <- pushSTVec outNodes nd; pure ())
-    nds' <- toListSTVec outNodes; dIds <- toListSTVec dispIds; cnt <- readSTRef cntRef
-    pure (withGraphNodes nds' fg, dIds, cnt))
-
-rewriteFnTypesST : STTable s Nat -> FnGraph -> ST s FnGraph
-rewriteFnTypesST c2s fg = do
-  ret' <- rewriteClosureTyST c2s fg.retTy
-  rgs' <- mapListST (\r => do
-    args <- mapListST (\a => do t' <- rewriteClosureTyST c2s a.argTy; pure ({ argTy := t' } a)) r.args
-    pure ({ args := args } r)) fg.regions
-  nds' <- mapListST (\nd => do t' <- rewriteClosureTyST c2s nd.ty; pure (withNodeTy t' nd)) fg.nodes
-  pure ({ retTy := ret', nodes := nds', regions := rgs' } fg)
+-- Apply sites inspect the original parameter types, then rewrite the
+-- instruction and its result together. Unaffected bodies keep their storage.
+rewriteBody : STTable s ResolvedFamily -> FnGraph -> ST s (Maybe (FnGraph, List UOpId))
+rewriteBody families fg =
+  ifST (allClosed Functions fg) (pure (Just (fg, []))) $ do
+    let env = Dispatch families
+    Just ret <- closeType env fg.retTy | _ => pure Nothing
+    Just rs <- closeRegions env fg.regions | _ => pure Nothing
+    let apps = any (\n => n.op == OpApply) fg.nodes
+    defs <- ifST apps (definitionTableST fg) (newSTTable 0)
+    ids <- newSTVec 4
+    Just nodes <- mapStrictST (\nd => do
+      Just ty <- closeType env nd.ty | _ => pure Nothing
+      let body = withNodeTy ty nd
+      case nd.instr of
+        InstApply => do
+          let u :: _ = nd.src | _ => pure Nothing
+          Just d <- lookupST defs u | _ => pure Nothing
+          let TClosure cid = defTy d | _ => pure Nothing
+          Just fam <- lookupST families cid | _ => pure Nothing
+          _ <- pushSTVec ids nd.nodeId
+          pure (Just (rewriteApplyToCall fam.dispatchFnIdx fam.dispatchName body))
+        _ => pure (Just body)) fg.nodes | _ => pure Nothing
+    used <- toListSTVec ids
+    pure (Just (MkFnGraph fg.fnName ret fg.root nodes rs, used))
 
 lastOpt : List a -> Maybe a
 lastOpt []        = Nothing
@@ -114,14 +101,13 @@ defunctionalizeModuleChecked : UIRModule -> Either (List (Nat, String)) (UIRModu
 defunctionalizeModuleChecked mod0 =
   let prunedFns = map pruneDeadCapturesFn mod0.fns
       mod1 = { fns := prunedFns } mod0
-      (plan, newSums, sumsCreated) = collectPlan mod1
+      plan = collectPlan mod1
   in case validateDefuncPlan plan of
        Left errs => Left errs
        Right resolvedFams =>
-         if isNil plan.allLambdas && not plan.hasAnyApply && isNil resolvedFams
+         if isNil resolvedFams
            then Right (mod1, emptyDefuncStats)
            else runST (\s => do
-             let sumsWithClos = mod1.sums ++ newSums
              errsRef <- newSTRef {s} (the (List (Nat, String)) [])
              -- Only source graphs that supply a lifted lambda need mutable indices.
              origins <- newSTBitSet plan.origFnCount
@@ -143,14 +129,13 @@ defunctionalizeModuleChecked mod0 =
              stk <- newSTVec 32; subRVec <- newSTVec 32; subNVec <- newSTVec 64
              liftedVec <- newSTVec (length plan.allLambdas)
              nextFnRef <- newSTRef plan.origFnCount
-             lamCntRef <- newSTRef (the Nat 0)
              forEachST (sortLiftOrder plan.allLambdas) (\siteIdx => do
                nIdx <- readSTRef nextFnRef
                res <- liftOneLambdaST nIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec siteIdx
                case res of
                  Left err => modifySTRef errsRef ((siteIdx, err) ::)
                  Right lfn => do
-                   writeSTRef nextFnRef (S nIdx); modifySTRef lamCntRef S
+                   writeSTRef nextFnRef (S nIdx)
                    _ <- pushSTVec liftedVec lfn; pure ())
              origOutVec <- newSTVec plan.origFnCount
              writeSTRef idxRef 0
@@ -166,32 +151,19 @@ defunctionalizeModuleChecked mod0 =
              compOrigs <- toListSTVec origOutVec
              liftedFns <- toListSTVec liftedVec
              let fnsAfterLift = compOrigs ++ liftedFns
-             dispVec    <- newSTVec (length plan.sortedClosIds)
-             dispIdxRef <- newSTRef (length fnsAfterLift)
-             dispCntRef <- newSTRef (the Nat 0)
-             forEachST plan.sortedClosIds (\cid => do
-               mfam <- lookupST famsTbl cid
-               whenJustST mfam (\fam => do
-                 di <- readSTRef dispIdxRef; writeSTRef dispIdxRef (S di)
-                 disp <- buildDispatcherST fam lamsTbl
-                 insertST famsTbl cid ({ dispatchFnIdx := di } fam)
-                 _ <- pushSTVec dispVec disp; modifySTRef dispCntRef S))
-             dispFns <- toListSTVec dispVec
-             let fnsWithDisp = fnsAfterLift ++ dispFns
-             appliedVec <- newSTVec (length fnsWithDisp)
-             dispIdsVec <- newSTVec (length fnsWithDisp)
-             appCntRef  <- newSTRef (the Nat 0)
-             forEachST fnsWithDisp (\fg => do
-               (fg1, dIds, c1) <- rewriteAppliesInFnST famsTbl fg
-               _ <- pushSTVec appliedVec fg1; _ <- pushSTVec dispIdsVec dIds
-               modifySTRef appCntRef (+ c1))
-             fnsApplied <- toListSTVec appliedVec
-             dispLists  <- toListSTVec dispIdsVec
-             c2sTbl <- newSTTable (length plan.closToSum)
-             forEachST plan.closToSum (\(cid, sid) => insertST c2sTbl cid sid)
-             fnsTyped  <- mapListST (rewriteFnTypesST c2sTbl) fnsApplied
-             sumsTyped <- mapListST (\(sid, cs) => do
-               cs' <- mapListST (rewriteClosureTyListST c2sTbl) cs; pure (sid, cs')) sumsWithClos
+             -- Use each family's actual sites for both the environment
+             -- layout and the dispatcher. A missing site is never nullary.
+             Just groups <- mapStrictST (\fam => do
+               Just sites <- mapStrictST (lookupST lamsTbl) fam.lambdaIndices | _ => pure Nothing
+               body <- buildDispatcherST fam sites
+               pure (Just ((fam.sumId, map (map fst . capParams) sites), body))) resolvedFams
+               | _ => pure (Left [(0, "incomplete closure family")])
+             let (newSums, dispFns) = unzip groups
+             Just sumsTyped <- mapStrictST (closeSum (Dispatch famsTbl)) (mod1.sums ++ newSums)
+               | _ => pure (Left [(0, "unbound family in constructor signature")])
+             Just bodies <- mapStrictST (rewriteBody famsTbl) (fnsAfterLift ++ dispFns)
+               | _ => pure (Left [(0, "unbound closure or application")])
+             let fnsTyped = map fst bodies
              allFnsTbl <- newSTTable (length fnsTyped)
              fIdxRef <- newSTRef (the Nat 0)
              forEachST fnsTyped (\fg => do
@@ -200,7 +172,7 @@ defunctionalizeModuleChecked mod0 =
              let typed = MkUIRModule mod1.entryName sumsTyped fnsTyped
              splits <- newSplits typed resolvedFams lamsTbl
              writeSTRef fIdxRef 0
-             forEachST (zip fnsTyped dispLists) (\(fg, ds) => do
+             forEachST bodies (\(fg, ds) => do
                i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i)
                res <- promoteTailAppliesFnST allFnsTbl ds fg
                case res of
@@ -212,6 +184,8 @@ defunctionalizeModuleChecked mod0 =
                (_ :: _) => pure (Left errs)
                [] => do
                  fnsPromoted <- toListSTVec promVec
-                 lamCnt <- readSTRef lamCntRef; appCnt <- readSTRef appCntRef; dispCnt <- readSTRef dispCntRef
+                 let lamCnt = length liftedFns
+                     appCnt = foldl (\totalSoFar, (_,ds) => totalSoFar + length ds) 0 bodies
+                     made = length groups
                  (output, n) <- finishSplits splits ({ fns := fnsPromoted } typed)
-                 pure (Right (output, MkDefuncStats lamCnt appCnt (sumsCreated + n) (dispCnt + n))))
+                 pure (Right (output, MkDefuncStats lamCnt appCnt (made + n) (made + n))))

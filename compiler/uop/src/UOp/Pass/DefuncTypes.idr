@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Core types, verification helpers, and machine-checked closure-elimination
-||| theorem for `UOp.Pass.Defunc`.
+||| Signatures and closure-family resolution for lifted functions and delays.
 module UOp.Pass.DefuncTypes
 
 import Data.List
@@ -47,134 +46,35 @@ public export
 moduleFnSigs : UIRModule -> List FnSig
 moduleFnSigs m = map graphSignature m.fns
 
--- Closure type predicates, total rewriting, and machine-checked elimination proof
-
-mutual
-  public export
-  tyHasClosure : Ty -> Bool
-  tyHasClosure (TClosure _)  = True
-  tyHasClosure (TProd xs)    = tyListHasClosure xs
-  tyHasClosure (TArray _ a)  = tyHasClosure a
-  tyHasClosure (TLArray _ a) = tyHasClosure a
-  tyHasClosure (TIORef a)    = tyHasClosure a
-  tyHasClosure (TIOArray a)  = tyHasClosure a
-  tyHasClosure (TMemo a)     = tyHasClosure a
-  tyHasClosure (THolePtr a)  = tyHasClosure a
-  tyHasClosure (TVec _ a)    = tyHasClosure a
-  tyHasClosure _             = False
-
-  public export
-  tyListHasClosure : List Ty -> Bool
-  tyListHasClosure []        = False
-  tyListHasClosure (t :: ts) = tyHasClosure t || tyListHasClosure ts
-
-mutual
-  public export
-  allClosuresMapped : List (Nat, Nat) -> Ty -> Bool
-  allClosuresMapped m (TClosure cid) = isJust (lookup cid m)
-  allClosuresMapped m (TProd xs)     = allClosuresMappedList m xs
-  allClosuresMapped m (TArray _ a)   = allClosuresMapped m a
-  allClosuresMapped m (TLArray _ a)  = allClosuresMapped m a
-  allClosuresMapped m (TIORef a)     = allClosuresMapped m a
-  allClosuresMapped m (TIOArray a)   = allClosuresMapped m a
-  allClosuresMapped m (TMemo a)      = allClosuresMapped m a
-  allClosuresMapped m (THolePtr a)   = allClosuresMapped m a
-  allClosuresMapped m (TVec _ a)     = allClosuresMapped m a
-  allClosuresMapped _ _              = True
-
-  public export
-  allClosuresMappedList : List (Nat, Nat) -> List Ty -> Bool
-  allClosuresMappedList _ []        = True
-  allClosuresMappedList m (t :: ts) = allClosuresMapped m t && allClosuresMappedList m ts
-
-mutual
-  public export
-  rewriteClosureTy : List (Nat, Nat) -> Ty -> Ty
-  rewriteClosureTy m (TClosure cid) =
-    case lookup cid m of
-      Just sid => TSum sid
-      Nothing  => TClosure cid
-  rewriteClosureTy m (TProd xs)     = TProd (rewriteClosureTyList m xs)
-  rewriteClosureTy m (TArray r a)   = TArray r (rewriteClosureTy m a)
-  rewriteClosureTy m (TLArray r a)  = TLArray r (rewriteClosureTy m a)
-  rewriteClosureTy m (TIORef a)     = TIORef (rewriteClosureTy m a)
-  rewriteClosureTy m (TIOArray a)   = TIOArray (rewriteClosureTy m a)
-  rewriteClosureTy m (TMemo a)      = TMemo (rewriteClosureTy m a)
-  rewriteClosureTy m (THolePtr a)   = THolePtr (rewriteClosureTy m a)
-  rewriteClosureTy m (TVec n a)     = TVec n (rewriteClosureTy m a)
-  rewriteClosureTy _ t              = t
-
-  public export
-  rewriteClosureTyList : List (Nat, Nat) -> List Ty -> List Ty
-  rewriteClosureTyList _ []        = []
-  rewriteClosureTyList m (t :: ts) = rewriteClosureTy m t :: rewriteClosureTyList m ts
-
-boolAndTrueL : (a, b : Bool) -> (a && b) = True -> (a = True, b = True)
-boolAndTrueL True  True  _ = (Refl, Refl)
-boolAndTrueL False _     p = absurd p
-boolAndTrueL True  False p = absurd p
-
-mutual
-  ||| Universal theorem: whenever `closToSum` maps every `TClosure` inside `t`,
-  ||| `rewriteClosureTy closToSum t` is guaranteed 100% closure-free.
-  public export
-  rewriteEliminatesClosures : (m : List (Nat, Nat)) -> (t : Ty) ->
-                              allClosuresMapped m t = True ->
-                              tyHasClosure (rewriteClosureTy m t) = False
-  rewriteEliminatesClosures m (TClosure cid) ok with (lookup cid m)
-    _ | Just _  = Refl
-    _ | Nothing = absurd ok
-  rewriteEliminatesClosures m (TProd xs)    ok = rewriteEliminatesClosuresList m xs ok
-  rewriteEliminatesClosures m (TArray _ a)  ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures m (TLArray _ a) ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures m (TIORef a)    ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures m (TIOArray a)  ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures m (TMemo a)     ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures m (THolePtr a)  ok = rewriteEliminatesClosures m a ok
-  rewriteEliminatesClosures _ TUnit         _  = Refl
-  rewriteEliminatesClosures _ TBool         _  = Refl
-  rewriteEliminatesClosures _ (TInt _ _)    _  = Refl
-  rewriteEliminatesClosures _ TF64          _  = Refl
-  rewriteEliminatesClosures _ TChar         _  = Refl
-  rewriteEliminatesClosures _ TBig          _  = Refl
-  rewriteEliminatesClosures _ TStr          _  = Refl
-  rewriteEliminatesClosures _ TBuilder      _  = Refl
-  rewriteEliminatesClosures _ THandle       _  = Refl
-  rewriteEliminatesClosures _ (TSum _)      _  = Refl
-  rewriteEliminatesClosures _ TBuffer       _  = Refl
-  rewriteEliminatesClosures _ TReuseTok     _  = Refl
-  rewriteEliminatesClosures _ (TForeign _)  _  = Refl
-  rewriteEliminatesClosures _ TF32          _  = Refl
-  rewriteEliminatesClosures _ TF16          _  = Refl
-  rewriteEliminatesClosures _ TBF16         _  = Refl
-  rewriteEliminatesClosures _ TF8E4M3       _  = Refl
-  rewriteEliminatesClosures _ TF8E5M2       _  = Refl
-  rewriteEliminatesClosures _ (TPacked4 _)  _  = Refl
-  rewriteEliminatesClosures m (TVec _ a)    ok = rewriteEliminatesClosures m a ok
-
-  public export
-  rewriteEliminatesClosuresList : (m : List (Nat, Nat)) -> (ts : List Ty) ->
-                                  allClosuresMappedList m ts = True ->
-                                  tyListHasClosure (rewriteClosureTyList m ts) = False
-  rewriteEliminatesClosuresList _ []        _  = Refl
-  rewriteEliminatesClosuresList m (t :: ts) ok =
-    let (okT, okTs) = boolAndTrueL (allClosuresMapped m t) (allClosuresMappedList m ts) ok
-    in rewrite rewriteEliminatesClosures m t okT in
-       rewriteEliminatesClosuresList m ts okTs
-
-||| True iff a `UIRModule` contains zero `OpLambda`, zero `OpApply`, zero
-||| `RgnLambda`, and zero `TClosure` anywhere in sums, signatures, or nodes.
+-- A closure may enclose a suspension. Closing the latter is the
+-- stronger boundary and must also exclude every remaining closure.
 public export
-isClosureFree : UIRModule -> Bool
-isClosureFree m =
-     all (\(_, cs) => all (\fs => not (tyListHasClosure fs)) cs) m.sums
-  && all fnClean m.fns
-  where
-    fnClean : FnGraph -> Bool
-    fnClean fg =
-         not (tyHasClosure fg.retTy)
-      && all (\rn => rn.kind /= RgnLambda && all (not . tyHasClosure . argTy) rn.args) fg.regions
-      && all (\nd => nd.op /= OpLambda && nd.op /= OpApply && not (tyHasClosure nd.ty)) fg.nodes
+data CloseStage = Functions | Suspensions
+
+mutual
+  public export
+  closedTy : CloseStage -> Ty -> Bool
+  closedTy _ (TClosure _) = False
+  closedTy k (TMemo a) = case k of Functions => closedTy Functions a; Suspensions => False
+  closedTy k (TProd ts) = closedTys k ts
+  closedTy k (TArray _ a) = closedTy k a
+  closedTy k (TLArray _ a) = closedTy k a
+  closedTy k (TIOArray a) = closedTy k a
+  closedTy k (TIORef a) = closedTy k a
+  closedTy k (THolePtr a) = closedTy k a
+  closedTy k (TVec _ a) = closedTy k a
+  closedTy _ _ = True
+
+  public export
+  closedTys : CloseStage -> List Ty -> Bool
+  closedTys _ [] = True
+  closedTys k (a :: ts) = closedTy k a && closedTys k ts
+
+export
+allClosed : CloseStage -> FnGraph -> Bool
+allClosed k fg = closedTy k fg.retTy
+              && all (all (closedTy k . argTy) . args) fg.regions
+              && all (closedTy k . ty) fg.nodes
 
 -- Closed closure-family contracts & ownership-mode agreement
 
@@ -324,11 +224,8 @@ public export
 record DefuncPlan where
   constructor MkDefuncPlan
   origFnCount   : Nat
-  hasAnyApply   : Bool
   allLambdas    : List LambdaSite
   families      : List ClosFamily
-  sortedClosIds : List Nat
-  closToSum     : List (Nat, Nat)
   extraErrors   : List (Nat, String)
 
 public export
@@ -338,16 +235,16 @@ defaultFamily cid = MkClosFamily cid 0 ("__idris_apply_clos_" ++ show cid) FamUn
 public export
 validateDefuncPlan : DefuncPlan -> Either (List (Nat, String)) (List ResolvedFamily)
 validateDefuncPlan plan =
-  let (errs, resolved) = go plan.families [] []
+  let (errs, resolved) = go (plan.origFnCount + length plan.allLambdas) plan.families [] []
       allErrs = plan.extraErrors ++ reverse errs
   in case allErrs of
        [] => Right (reverse resolved)
        es => Left es
   where
-    go : List ClosFamily -> List (Nat, String) -> List ResolvedFamily ->
+    go : Nat -> List ClosFamily -> List (Nat, String) -> List ResolvedFamily ->
          (List (Nat, String), List ResolvedFamily)
-    go [] errs acc = (errs, acc)
-    go (fam :: rest) errs acc =
+    go _ [] errs acc = (errs, acc)
+    go slot (fam :: rest) errs acc =
       case resolveFamilyContract fam.contract fam.hasUniqueCapture of
-        Left msg  => go rest ((fam.closId, msg) :: errs) acc
-        Right sig => go rest errs (MkResolvedFamily fam.closId fam.sumId 0 fam.dispatchName sig fam.lambdaIndices :: acc)
+        Left msg  => go (S slot) rest ((fam.closId, msg) :: errs) acc
+        Right sig => go (S slot) rest errs (MkResolvedFamily fam.closId fam.sumId slot fam.dispatchName sig fam.lambdaIndices :: acc)
