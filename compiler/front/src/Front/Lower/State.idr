@@ -23,6 +23,7 @@ import Data.String
 import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Prims.Types
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -161,6 +162,18 @@ public export
 SpecStack : Type
 SpecStack = NameMap (List (List ArgGrowth))
 
+-- Pattern matching and primitive admission consult the same lexical
+-- function, whether it is named or exposed inside a selector.
+public export
+record FnScope where
+  constructor MkFnScope
+  inUserCode  : Bool
+  inDecEqCore : Bool
+  userCallFc  : Maybe FC
+  inCovering  : Bool
+  curFnTy     : Maybe ClosedTerm
+  curFnArity  : Nat
+
 public export
 record LowerState where
   constructor MkLowerState
@@ -176,15 +189,10 @@ record LowerState where
   fnGraphs    : IntMap FnGraph
   specStack   : SpecStack
   userMods    : List ModuleIdent
-  inUserCode  : Bool
-  inDecEqCore : Bool
+  activeFn    : FnScope
   relParamMap : SortedMap RelevanceKey NatSet
   trustedMap  : NameMap Bool
-  userCallFc  : Maybe FC
-  inCovering  : Bool
-  traceLower       : Bool
-  curFnTy          : Maybe ClosedTerm
-  curFnArity       : Nat
+  traceLower  : Bool
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
@@ -398,6 +406,29 @@ public export total
 isUserFC : List ModuleIdent -> FC -> Bool
 isUserFC umods = isUserSite umods False
 
+isDecEqCoreNS : Name -> Bool
+isDecEqCoreNS n = case nameNS n of [c, b, a] => a.text == "Decidable" && b.text == "Equality" && c.text == "Core"; _ => False
+
+export total
+isFromEqEscape : Name -> Bool
+isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b.text == "Equality" && go fullN; _ => False
+  where
+    go : Name -> Bool
+    go (NS _ n) = go n; go (Nested _ n) = go n
+    go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
+
+export
+sourceAt : LowerState -> FC -> GlobalDef -> (Bool, Maybe FC)
+sourceAt st fc def =
+  let user = isUserFC st.userMods def.location in
+  (user, if user then Nothing else if isUserFC st.userMods fc then Just fc else st.activeFn.userCallFc)
+
+export
+functionScope : Name -> GlobalDef -> (Bool, Maybe FC) -> ClosedTerm -> Nat -> FnScope
+functionScope n def (user, call) ty arity =
+  let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
+  in MkFnScope user (isDecEqCoreNS n) call coveringFn (Just ty) arity
+
 public export total
 pickCallFc : LowerState -> FC -> FC -> FC
 pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
@@ -459,4 +490,4 @@ isTrustedTotal gdef =
 public export
 crashLoc : LowerState -> FC -> Loc
 crashLoc st fc =
-  if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.userCallFc) else fcToLoc fc
+  if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc

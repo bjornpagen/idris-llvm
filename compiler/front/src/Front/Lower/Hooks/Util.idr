@@ -161,7 +161,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                   (Local fc Nothing 0 First :: map weaken revBoundArgs) bNext
           in if isErased rig
                then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) (subst sVal cod) bCur
-               else bindL (specializeArg rig dom arg) $ \statDom => do
+               else bindL (specializeArg lenv rig dom arg) $ \statDom => do
                  if statDom
                    then bindL (bindStaticArg cb fc lenv arg bCur) $ \(v, next) =>
                           pushVal v (subst (case v of VStatic t => t; _ => ph) cod) next

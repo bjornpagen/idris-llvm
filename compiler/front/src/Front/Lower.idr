@@ -64,29 +64,10 @@ isCrashCapableLib fullN gdef =
     ([c, b, a], _) => a.text == "Control" && b.text == "Monad" && c.text == "Identity"
     _ => False
 
-isDecEqCoreNS : Name -> Bool
-isDecEqCoreNS n = case nameNS n of [c, b, a] => a.text == "Decidable" && b.text == "Equality" && c.text == "Core"; _ => False
-
-isFromEqEscape : Name -> Bool
-isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b.text == "Equality" && go fullN; _ => False
-  where
-    go : Name -> Bool
-    go (NS _ n) = go n; go (Nested _ n) = go n
-    go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
-
 isPrimEqTy : Ty -> Bool
 isPrimEqTy (TInt _ _) = True; isPrimEqTy TF64 = True; isPrimEqTy TChar = True
 isPrimEqTy TStr = True;       isPrimEqTy TBig = True; isPrimEqTy TBool = True
 isPrimEqTy _ = False
-
-record FnScopeSave where
-  constructor MkFnScopeSave
-  sInUser : Bool
-  sDecEqC : Bool
-  sCallFc : Maybe FC
-  sCov    : Bool
-  sFnTy   : Maybe ClosedTerm
-  sFnAr   : Nat
 
 record FnLookupRes where
   constructor MkFnLookupRes
@@ -109,8 +90,8 @@ describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {
                  Nat -> StaticArg -> StaticArg -> Core String
 describeGrowth nm ty sas env args slot prev next = do
   st <- get LSt
-  let params = maybe [] names st.curFnTy
-      inner = minus (envSize env).size st.curFnArity
+  let params = maybe [] names st.activeFn.curFnTy
+      inner = minus (envSize env).size st.activeFn.curFnArity
       localName : Nat -> LocalVal -> ClosedTerm
       localName i _ =
         let name = if i < inner then Nothing else getAt (minus i inner) params
@@ -167,8 +148,7 @@ mutual
     let inputs = map (\a => (a, operand a)) staticArgs
     MkFnLookupRes fnInUser effUserFc key mHit curStack <- do
       st <- get LSt
-      let inU = isUserFC st.userMods gdef.location
-          uFc = if inU then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
+      let (inU, uFc) = sourceAt st fc gdef
           site = do u <- uFc
                     guard (isCrashCapableLib fullN gdef)
                     let MkLoc file line col = fcToLoc u
@@ -207,7 +187,7 @@ mutual
                        "Decidable.Equality.FromEq reaches Builtin.believe_me on a non-primitive type"
                        "define DecEq by pattern matching instead of FromEq")
                 else do
-                  let isCov = case gdef.totality.isCovering of IsCovering => True; _ => False
+                  let current = functionScope fullN gdef (fnInUser, effUserFc) fnTy (length pmArgs)
                   (info, saved) <- do
                     st1 <- get LSt
                     candidate <- if isIOFn || fnInUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
@@ -216,15 +196,12 @@ mutual
                           Just sym => sym
                           Nothing => "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
                         fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
-                        prev    = MkFnScopeSave st1.inUserCode st1.inDecEqCore st1.userCallFc st1.inCovering st1.curFnTy st1.curFnArity
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
                     put LSt ({ nextFn := S fnIdx, instances $= putSpec key (SpecPending fnInfo)
-                             , specStack := active, inUserCode := fnInUser
-                             , inDecEqCore := isDecEqCoreNS fullN, userCallFc := effUserFc, inCovering := isCov
-                             , curFnTy := Just fnTy, curFnArity := length pmArgs
+                             , specStack := active, activeFn := current
                              } st1)
-                    pure (fnInfo, prev)
+                    pure (fnInfo, st1.activeFn)
                   let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
@@ -232,10 +209,7 @@ mutual
                     walkProjected body (\leaf, tree =>
                       lowerTree cbs bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
-                  put LSt ({ specStack := curStack, inUserCode := saved.sInUser
-                           , inDecEqCore := saved.sDecEqC, userCallFc := saved.sCallFc, inCovering := saved.sCov
-                           , curFnTy := saved.sFnTy, curFnArity := saved.sFnAr
-                           } st2)
+                  put LSt ({ specStack := curStack, activeFn := saved } st2)
                   case res of
                     Left err => do
                       when st2.traceLower $
@@ -546,7 +520,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) True False empty NameMap.empty Nothing False doTrace Nothing 0 empty empty empty [] imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty [] imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

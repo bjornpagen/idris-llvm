@@ -108,7 +108,7 @@ bindLocalArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars ->
 bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
-       bindL (specializeArg rig closedTy val) $ \stat => do
+       bindL (specializeArg lenv rig closedTy val) $ \stat => do
          if stat
              then bindStaticArg cb fc lenv val b0
              else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
@@ -122,7 +122,7 @@ partitionPolyArgs fc rawTy (a :: as) lenv = do
   ty <- normaliseHead rawTy
   case ty of
     Bind _ _ (Pi _ rig _ dom) cod => do
-      Right stat <- (if isErased rig then ok True else specializeArg rig dom a) | Left err => failE err
+      Right stat <- (if isErased rig then ok True else specializeArg lenv rig dom a) | Left err => failE err
       needsValue <- if isErased rig then pure False else if stat then hasRuntimeArg lenv a else pure True
       if not needsValue
         then do
@@ -242,7 +242,7 @@ lowerPrimApp : LowerCallbacks -> FC -> Name -> {arity : Nat} -> PrimFn arity -> 
 lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
   BelieveMe => do
     st <- get LSt
-    if isUserSite st.userMods st.inUserCode fc
+    if isUserSite st.userMods st.activeFn.inUserCode fc
       then failE (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset" "remove believe_me from the program")
       else if expTy == TUnit then ok (emitConst CUnit b0)
       else case reverse args of

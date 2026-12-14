@@ -751,7 +751,7 @@ record Offers where
   direct : List Nat
   directPath : Exposure
   beforeCut : List (Exposure,Nat)
-  afterCut : List Nat
+  afterCut : List (Exposure,Nat)
   cut : Maybe (Exposure,Nat)
 
 addDirect : Nat -> Offers -> Offers
@@ -1052,7 +1052,9 @@ indexSupply names links f = do
         True <- dominates f.root from | False => pending r dst p g
         True <- dominates from r | False => pending r dst p g
         case reset of
-          ResetCell => pure ({ afterCut $= (dst ::) } g)
+          ResetCell => do
+            path <- siteOf r p
+            pure ({ afterCut $= ((path,dst) ::) } g)
           ReturnedCell => pending from dst p g
       offer : RegionId -> Nat -> UOpId -> ST s ()
       offer r dst u = do
@@ -1197,6 +1199,18 @@ record Retainer (0 slots : List Nat) where
   slot : Nat
   0 evidence : Elem slot slots
 
+-- The intact owner can leave through a different switch arm. Discharge
+-- a projected use only when the two arms cannot run together.
+compete : Exposure -> List Nat -> (Exposure,Nat) -> List Nat
+compete direct ks (path,k) = case overlap path direct of
+  Apart _ => ks
+  Possible => k :: ks
+
+0 coCharged : (direct,path : Exposure) -> (ks : List Nat) -> (k : Nat) ->
+              Visits direct trace -> Visits path trace ->
+              compete direct ks (path,k) = k :: ks
+coCharged direct path ks k a b = rewrite coVisited path direct b a in Refl
+
 -- A borrower may retain a reference inside a different result. Trace
 -- that possibility through intervening forwarding loans. Count each
 -- group of actual uses once, even with many loans of the same object.
@@ -1212,17 +1226,14 @@ closeLoans links = do
   forEachST groups $ \(name,v,Group direct directPath priorUses later cut) => do
     -- Compare actual switch sites only after seeing every sibling.
     -- A projection before retirement may overlap a later reset.
-    -- With no reset, a projection can only compete with a direct
-    -- offer on a path that visits both. Ambiguity retains pressure.
     let classify : (List Nat,List Nat) -> (Exposure,Nat) -> (List Nat,List Nat)
         classify (xs,ys) (path,k) = case cut of
-          Nothing => case overlap path directPath of
-            Apart _ => (xs,ys)
-            Possible => (xs,k :: ys)
+          Nothing => (xs,compete directPath ys (path,k))
           Just (whereCut,_) => case overlap path whereCut of
             Apart _ => (xs,k :: ys)
             Possible => (k :: xs,ys)
-    let (early,late) = foldl classify ([],later) priorUses
+    let post = foldl (compete directPath) [] (reverse later)
+        (early,late) = foldl classify ([],post) priorUses
     let lose : Nat -> Nat -> ST s ()
         lose loan k = insertNatMap links.lost k (AtValue name v (Retained loan))
         prior : Nat -> ST s ()

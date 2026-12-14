@@ -452,7 +452,7 @@ mutual
       checkVoidEscape : FC -> Core (Either FrontErr RegionEnd)
       checkVoidEscape callFc = do
         st <- get LSt
-        if isUserSite st.userMods st.inUserCode callFc
+        if isUserSite st.userMods st.activeFn.inUserCode callFc
           then fallbackExpr
           else bindL (isVoidTarget tgt) $ \isVoid =>
                if isVoid then ok (CrashAt CrashPremiseFalse (fcToLoc callFc), b0)

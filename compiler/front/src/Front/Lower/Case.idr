@@ -11,7 +11,6 @@ import Core.Core
 import Core.Env
 import Core.FC
 import Core.Name
-import Core.Name.Namespace
 import Core.Name.Scoped
 import Core.Normalise
 import Core.TT
@@ -60,19 +59,14 @@ bindCaseVars fc what cargs vals lenv =
                    ++ " arguments but received " ++ show (length vals))
                   "check constructor pattern arity")
 
-isLinearSTCon : Name -> Bool
-isLinearSTCon nm = case (nameNS nm, splitLeaf nm) of
-  ([b, a], Just (_, leaf)) => a.text == "Linear" && b.text == "ST" && leaf.text == "MkST"
-  _                        => False
 
-isSTCaseAlts : {auto c : Ref Ctxt Defs} -> List (CaseAlt' t vars) -> Core Bool
-isSTCaseAlts (ConCase cname _ _ _ :: _) = isLinearSTCon <$> toFullNames cname
-isSTCaseAlts _                          = pure False
-
-setCapScope : {auto ls : Ref LSt LowerState} -> Bool -> Maybe FC -> Core ()
-setCapScope inU uFc = do
-  st <- get LSt
-  put LSt ({ inUserCode := inU, userCallFc := uFc } st)
+inFunction : {auto ls : Ref LSt LowerState} -> FnScope -> Core a -> Core a
+inFunction current act = do
+  prev <- activeFn <$> get LSt
+  update LSt { activeFn := current }
+  v <- act
+  update LSt { activeFn := prev }
+  pure v
 
 pushExtraArgs : {0 vs : Scope} -> FC -> LocalEnv vs -> Term vs -> List LocalVal ->
                 ({0 ws : Scope} -> LocalEnv ws -> Term ws -> r) -> r
@@ -506,7 +500,8 @@ mutual
           NErased _ _ => lowerErasedCase cb fc leaf lenv (Just idx) "VStatic/NErased" scrutTyAct alts tgt b0
           _ => lowerStaticCase cb fc leaf lenv val alts tgt b0
       VStaticCap capTm capVals => do
-        allowSTUnfold <- isSTCaseAlts alts
+        consumer <- activeFn <$> get LSt
+        selector <- selectsField leaf idx alts
         let matchCapTerm : {0 bvars : Scope} -> List Name -> LocalEnv bvars -> Term bvars -> FnBuilder ->
                            Core (Either FrontErr RegionEnd)
             matchCapTerm seen bEnv bTm bx =
@@ -515,18 +510,18 @@ mutual
                     st <- scrutTyAct
                     bindL (lowerTypeTerm fc (substStaticEnv lenv st)) $ \sTy =>
                       bindL (cb.cbLowerExpr fc bEnv bTm sTy bx) $ \(u, b1) =>
-                        lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1
+                        inFunction consumer (lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
               in case bTm of
                 As _ _ _ p                      => matchCapTerm seen bEnv p bx
                 Erased _ (Dotted t)             => matchCapTerm seen bEnv t bx
                 TForce _ _ (TDelay _ _ _ inner) => matchCapTerm seen bEnv inner bx
                 Bind _ _ (Let _ rig val ty) sc  =>
-                  if allowSTUnfold
+                  if selector
                     then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) =>
                            matchCapTerm seen (LCons lv bEnv) sc b1
                     else fallback
                 Bind _ _ (PLet _ rig val ty) sc =>
-                  if allowSTUnfold
+                  if selector
                     then bindL (bindLocalArg cb fc bEnv rig val ty bx) $ \(lv, b1) =>
                            matchCapTerm seen (LCons lv bEnv) sc b1
                     else fallback
@@ -537,7 +532,7 @@ mutual
                       fullD <- toFullNames dname
                       let matchAlt : List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
                           matchAlt [] = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), bx)
-                          matchAlt (DefaultCase sc :: _) = lowerTree cb fc leaf lenv sc tgt bx
+                          matchAlt (DefaultCase sc :: _) = inFunction consumer (lowerTree cb fc leaf lenv sc tgt bx)
                           matchAlt (ConCase cname _ cargs sc :: rest) = do
                             fullC <- toFullNames cname
                             if fullD == fullC
@@ -548,18 +543,18 @@ mutual
                                   let (ct, cs) = abstractRuntimeLocals fc bEnv pfa
                                   pure (if isNil cs then VStatic ct else VStaticCap ct cs)) fArgs
                                 bindL (bindCaseVars fc (show fullC) cargs fVals lenv) $ \env' =>
-                                  lowerTree cb fc leaf env' sc tgt bx
+                                  inFunction consumer (lowerTree cb fc leaf env' sc tgt bx)
                               else matchAlt rest
                           matchAlt (_ :: rest) = matchAlt rest
                       matchAlt alts
                     Bind _ _ (Lam _ rig _ domTy) sc =>
-                      case (allowSTUnfold, hArgs) of
+                      case (selector, hArgs) of
                         (True, a :: as) =>
                           bindL (bindLocalArg cb fc bEnv rig a domTy bx) $ \(lv, b1) =>
                             matchCapTerm seen (LCons lv bEnv) (foldl (\acc, x => App fc acc x) sc (map weaken as)) b1
                         _ => fallback
                     Local _ _ bIdx bp =>
-                      if not allowSTUnfold then fallback
+                      if not selector then fallback
                       else case lookupLocal bIdx bEnv bp of
                         VStatic sTm =>
                           let (sh, shArgs) = unwindApp sTm in
@@ -570,11 +565,11 @@ mutual
                             matchCapTerm seen e' (foldl (\acc, x => App fc acc x) t' a') bx
                         _ => fallback
                     Ref rfc Func fn =>
-                      if not allowSTUnfold || length seen >= 16 then fallback
+                      if not selector then fallback
                       else do
                         fullN <- toFullNames fn
                         -- Equality transports need the premise check at the call site.
-                        if elem fullN seen || isJust (classifyKnownFn fullN) || isJust (rewriteKind fullN)
+                        if opaqueProducer seen fullN
                           then fallback
                           else do
                           defs <- get Ctxt
@@ -583,13 +578,12 @@ mutual
                             PMDef _ pmArgs pmBody =>
                               let ar = length pmArgs in
                               if length hArgs < ar then fallback
-                              else
+                              else do
                                 let (callArgs, extraArgs) = splitAt ar hArgs
                                     callFc = if rfc == EmptyFC then fc else rfc
-                                in bindL (partitionCallArgs callFc ar gdef.type callArgs bEnv) $ \(sArgs, rtTerms, retT) =>
+                                True <- canApplyBefore gdef callArgs extraArgs | False => fallback
+                                bindL (partitionCallArgs callFc ar gdef.type callArgs bEnv) $ \(sArgs, rtTerms, retT) =>
                                    bindL (classifyFnParams callFc ar gdef.type sArgs) $ \(pClasses, _) =>
-                                   if length pClasses /= ar then fallback
-                                   else
                                      let prepExtra : Core (Either FrontErr (Maybe (List ParamClass, List (RtArg bvars))))
                                          prepExtra =
                                            if isNil extraArgs then ok (Just ([], []))
@@ -604,24 +598,15 @@ mutual
                                             bindL (bindPmArgs callFc pmArgs pClasses rtUids) $ \pmEnv =>
                                             bindL (paramLocals callFc exClasses exUids) $ \extraVals => do
                                               st0 <- get LSt
-                                              let prevInUser = st0.inUserCode
-                                                  prevCallFc = st0.userCallFc
-                                                  fnInUser   = isUserFC st0.userMods gdef.location
-                                                  effUserFc  = if fnInUser then Nothing else if isUserFC st0.userMods callFc then Just callFc else prevCallFc
-                                              setCapScope fnInUser effUserFc
-                                              let cbUnfold : LowerCallbacks
-                                                  cbUnfold = { cbLowerTail := \_, leafEnv, leafTm, _, bLeaf => do
-                                                                 setCapScope @{ls} prevInUser prevCallFc
-                                                                 r <- pushExtraArgs callFc leafEnv leafTm extraVals $ \appEnv, appTm =>
-                                                                        matchCapTerm (fullN :: seen) appEnv appTm bLeaf
-                                                                 setCapScope @{ls} fnInUser effUserFc
-                                                                 pure r
+                                              let current = functionScope fullN gdef (sourceAt st0 callFc gdef) gdef.type ar
+                                                  cbUnfold : LowerCallbacks
+                                                  cbUnfold = { cbLowerTail := \_, leafEnv, leafTm, _, bLeaf =>
+                                                                 pushExtraArgs callFc leafEnv leafTm extraVals $ \appEnv, appTm =>
+                                                                   matchCapTerm (fullN :: seen) appEnv appTm bLeaf
                                                              } cb
-                                              let bodyFc = if gdef.location == EmptyFC then callFc else gdef.location
-                                              res <- walkTree pmBody (\pmLeaf, pmTree =>
+                                                  bodyFc = if gdef.location == EmptyFC then callFc else gdef.location
+                                              inFunction current $ walkTree pmBody (\pmLeaf, pmTree =>
                                                 lowerTree cbUnfold bodyFc pmLeaf pmEnv pmTree tgt bx2)
-                                              setCapScope prevInUser prevCallFc
-                                              pure res
                             _ => fallback
                     _ => fallback
         peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>

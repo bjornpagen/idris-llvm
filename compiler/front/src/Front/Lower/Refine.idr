@@ -88,7 +88,7 @@ public export
 emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
 emitUnmatchedCrash fc b = do
   st <- get LSt
-  let cause = if st.inCovering then CrashPremiseFalse else CrashNoClauseMatched
+  let cause = if st.activeFn.inCovering then CrashPremiseFalse else CrashNoClauseMatched
   ok (CrashAt cause (crashLoc st fc), b)
 
 ||| Check whether a constructor's return-type indices are compatible with a closed scrutinee type.
@@ -171,11 +171,11 @@ hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerStat
                         LocalEnv vars -> Core Bool
 hasEmptyErasedWitness lenv = do
   st <- get LSt
-  case st.curFnTy of
+  case st.activeFn.curFnTy of
     Nothing => pure False
     Just fnTy =>
       let ss = localSubsts lenv
-          pVals = drop (minus (length ss) st.curFnArity) ss
+          pVals = drop (minus (length ss) st.activeFn.curFnArity) ss
       in walkTele fnTy pVals
   where
     isPlaceholder : ClosedTerm -> Bool

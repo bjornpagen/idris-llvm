@@ -84,14 +84,14 @@ lowerExternalHook _ fc (HookDeprecated repl) fullN _ _ _ _ =
            ("replace " ++ show fullN ++ " with " ++ repl))
 lowerExternalHook cb fc HookRefuseEscape fullN args lenv expTy b0 = do
   st <- get LSt
-  if isUserSite st.userMods st.inUserCode fc || st.inDecEqCore
+  if isUserSite st.userMods st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
     then failE (refuse RefEscapeHatch fc ("escape hatch " ++ show fullN ++ " is forbidden in the strict subset")
            "remove unchecked casts and linearity overrides")
     else if expTy == TUnit then ok (emitConst CUnit b0)
     else case reverse args of (v :: _) => cb.cbLowerExpr fc lenv v expTy b0; [] => ok (emitConst CUnit b0)
 lowerExternalHook cb fc HookUnsafePerformIO _ args lenv expTy b0 = do
   st <- get LSt
-  if isUserSite st.userMods st.inUserCode fc
+  if isUserSite st.userMods st.activeFn.inUserCode fc
     then failE (refuse RefLibrary fc "PrimIO.unsafePerformIO is forbidden in the strict subset"
            "keep IO actions inside IO instead of escaping with unsafePerformIO")
     else case reverse args of
@@ -99,7 +99,7 @@ lowerExternalHook cb fc HookUnsafePerformIO _ args lenv expTy b0 = do
            []           => ok (emitConst CUnit b0)
 lowerExternalHook cb fc (HookAssert disp) _ args lenv expTy b0 = do
   st <- get LSt
-  if isUserSite st.userMods st.inUserCode fc
+  if isUserSite st.userMods st.activeFn.inUserCode fc
     then failE (refuse RefEscapeHatch fc (disp ++ " is forbidden in user code")
            ("prove termination structurally instead of using " ++ disp))
     else case reverse args of (v :: _) => cb.cbLowerExpr fc lenv v expTy b0; [] => ok (emitConst CUnit b0)
