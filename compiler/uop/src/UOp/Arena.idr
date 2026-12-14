@@ -506,10 +506,20 @@ directCallee n = case n.instr of
   InstTailCall name => Just name
   _ => Nothing
 
+||| Arguments are definitions, never executable instructions. The binder supplies
+||| the region and the position supplies the ordinal.
+public export
+record BlockArg where
+  constructor MkBlockArg
+  argId    : UOpId
+  argTy    : Ty
+  argMode  : OwnershipMode
+
 -- A call declares its parameters in the signature, a jump at the target.
 -- A Rust leaf borrows its whole input spine.
 public export
 data OperandModes = BySignature (List (Ty, OwnershipMode))
+                  | ByArguments (List BlockArg)
                   | BorrowAll
 
 public export
@@ -524,10 +534,11 @@ foldOperandModes : Monad m => (a -> UOpId -> OwnershipMode -> m a) ->
                    a -> OperandModes -> List UOpId -> m a
 foldOperandModes _ acc _ [] = pure acc
 foldOperandModes step acc modes (u :: us) = do
-  (mode, rest) <- case modes of
-    BySignature ((_, m) :: ps) => pure (m, BySignature ps)
-    BorrowAll => pure (Borrow, BorrowAll)
-    _ => pure (Owned, modes)
+  let (mode, rest) = case modes of
+        BySignature ((_, m) :: ps) => (m, BySignature ps)
+        ByArguments (p :: ps) => (p.argMode, ByArguments ps)
+        BorrowAll => (Borrow, BorrowAll)
+        _ => (Owned, modes)
   val <- step acc u mode
   foldOperandModes step val rest us
 
@@ -539,18 +550,17 @@ Eq UOpNode where
         && a.src    == b.src
         && a.instr  == b.instr
 
-||| Arguments are definitions, never executable instructions. The binder supplies
-||| the region and the position supplies the ordinal.
-public export
-record BlockArg where
-  constructor MkBlockArg
-  argId    : UOpId
-  argTy    : Ty
-  argMode  : OwnershipMode
-
 public export
 argSpec : BlockArg -> (Ty, OwnershipMode)
 argSpec a = (a.argTy, a.argMode)
+
+||| Binder identities are local to their block, the transfer contract is not.
+export
+sameArgumentSpecs : List BlockArg -> List BlockArg -> Bool
+sameArgumentSpecs [] [] = True
+sameArgumentSpecs (a :: xs) (b :: ys) =
+  a.argTy == b.argTy && a.argMode == b.argMode && sameArgumentSpecs xs ys
+sameArgumentSpecs _ _ = False
 
 public export
 Eq BlockArg where
@@ -885,14 +895,15 @@ attachParent v Nothing = v
 attachParent v (Just p) = {base := p.base, origins := v.origins ++ (p.offset :: p.origins)} v
 
 public export
-data IndexAddress = Address UOpId UOpId (List UOpId) (List (UOpId, UOpId))
+data IndexAddress = Address UOpId (List UOpId) (List (UOpId, UOpId))
 
 export
 indexAddress : Maybe StridedView -> UOpId -> List UOpId -> Either String IndexAddress
 indexAddress (Just v) _ indices = do
   unless (length indices == length v.strides) (Left "array_index rank mismatch")
-  pure (Address v.base v.offset v.origins (zip indices v.strides))
-indexAddress Nothing buf [i] = Right (Address buf i [] [])
+  pure (Address v.base (v.offset :: v.origins) (zip indices v.strides))
+indexAddress Nothing buf [] = Right (Address buf [] [])
+indexAddress Nothing buf [i] = Right (Address buf [i] [])
 indexAddress Nothing buf _ = Left ("buffer v" ++ show buf ++ " needs an explicit strided view")
 
 public export
@@ -1706,11 +1717,6 @@ public export
 graphSignature : FnGraph -> FnSig
 graphSignature fg = MkFnSig fg.fnName fg.params fg.retTy
 
--- Reverse insertion preserves the first match of the ordered declarations.
-public export
-indexSignatures : List FnSig -> SM.SortedMap String FnSig
-indexSignatures = foldl (\m, sig => SM.insert sig.fnName sig m) SM.empty . reverse
-
 export
 signatureAt : VerifyIndex -> String -> Maybe FnSig
 signatureAt ix name = SM.lookup name ix.callees
@@ -2389,10 +2395,16 @@ checkProgram ph ix m = do
 
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
-  MkLinkedProof : (0 ix : VerifyIndex) ->
+  MkLinkedProof : (sigs : Callees) -> (0 ix : VerifyIndex) ->
+                  (0 exact : sigs = ix.callees) ->
                   (0 indexed : moduleVerifyIndex imports m = Right ix) ->
                   (0 checks : checkProgram ph ix m = Right ()) ->
                   LinkedProof ph imports m
+
+||| Keep the admitted signature table only while an ownership audit needs it.
+export
+linkedSignatures : LinkedProof ph imports m -> Callees
+linkedSignatures (MkLinkedProof sigs _ _ _ _) = sigs
 
 export
 checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
@@ -2400,7 +2412,7 @@ checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) -> (i
                Either VerifyError (LinkedProof ph imports m)
 checkIndexed ph imports m ix indexed with (checkProgram ph ix m) proof checks
   _ | Left err = Left err
-  _ | Right () = Right (MkLinkedProof ix indexed checks)
+  _ | Right () = Right (MkLinkedProof ix.callees ix Refl indexed checks)
 
 export
 checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->

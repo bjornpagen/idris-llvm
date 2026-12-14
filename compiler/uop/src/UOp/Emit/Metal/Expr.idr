@@ -132,10 +132,11 @@ euclid indent n modulo st = do
     , decl ++ v ++ " = " ++ r ++ " < 0 ? " ++ correction ++ " : " ++ base ++ ";" ] st))
 
 indexExpr : MetalState -> IndexAddress -> String
-indexExpr st (Address base offset origins terms) =
+indexExpr st (Address base [] []) = nameOf st base ++ "[0]"
+indexExpr st (Address base origins terms) =
   let word = \u => "ulong(" ++ nameOf st u ++ ")"
       term = \(i, stride) => word i ++ " * " ++ word stride
-      linear = joinBy " + " (map word (offset :: origins) ++ map term terms)
+      linear = joinBy " + " (map word origins ++ map term terms)
   in nameOf st base ++ "[" ++ linear ++ "]"
 
 public export

@@ -38,18 +38,6 @@ record FnIndexST (0 s : Type) where
   nodeCap, rgnCap, rgnCount : Nat
 
 public export
-CalleeModes : Type
-CalleeModes = StrMap (List (Ty, OwnershipMode))
-
-public export
-buildFnParamsMap : UIRModule -> CalleeModes
-buildFnParamsMap mod = go mod.fns smEmpty
-  where
-    go : List FnGraph -> CalleeModes -> CalleeModes
-    go [] acc = acc
-    go (fg :: rest) acc = go rest (smInsert fg.fnName fg.params acc)
-
-public export
 childBodyOf : UOpNode -> Maybe RegionId
 childBodyOf nd = case nd.instr of
   InstArrayBuild _ bR => Just bR
@@ -178,7 +166,7 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     InstExtCall target => addByModes (Just (externalModes target (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
-      addByModes (map (BySignature . map argSpec . (.args)) mTrn)
+      addByModes (map (ByArguments . (.args)) mTrn)
     _                => addAll True nd.src
   cs <- toListSTVec consVec; bs <- toListSTVec borVec
   pure (MkOperandRoles cs bs)
@@ -201,7 +189,7 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     addByModes (Just modes) = foldOperandModes (\_, u, m => addRole (m == Borrow) u) () modes nd.src
 
     addCall : String -> ST s ()
-    addCall nm = addByModes (map BySignature (smLookup nm fnParamsMap))
+    addCall nm = addByModes (map ByArguments (calleeArgs nm fnParamsMap))
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 

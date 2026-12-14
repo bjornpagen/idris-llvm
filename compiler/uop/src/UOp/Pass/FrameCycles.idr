@@ -10,7 +10,6 @@ import Data.Bits
 import Data.Either
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
@@ -68,23 +67,8 @@ activations : FrameLoans m table -> List Activation
 activations (Delivered xs _ _) = xs
 
 export
-verifyFrameTransfersWith : (SortedMap String FnSig -> (g : FnGraph) -> ReadCheck ->
-                            Either OwnershipError (Destinations g)) ->
-                           (layouts : LayoutTable) -> (m : UIRModule) ->
-                           FrameLoans m layouts -> Either OwnershipError ()
-verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
-  let sigs = indexSignatures (map graphSignature m.fns)
-  in traverse_ (inspect sigs) rows
-  where
-    inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
-    inspect sigs (Built fg loans via) = do
-      let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) fg
-      Right ok <- pure (check sigs fg reads)
-        | Left err => Left (ErrOwnershipInFunction fg.fnName err)
-      let pins = heldAt loans
-      Right () <- pure (verifyTransfersAt (\t, u => pins t u || anchored ok t u) reads sigs fg)
-        | Left err => Left (ErrOwnershipInFunction fg.fnName err)
-      Right ()
+fragments : FrameLoans m table -> List Fragment
+fragments (Delivered _ rows _) = rows
 
 -- Helpers
 
@@ -209,7 +193,7 @@ matchPeelHeaderST arena frFg = do
   let Just EnterLoop = transferClass frFg.root [] loop | _ => pure Nothing
   let (InstJump target, ini :: rest) = (jump.instr, jump.src) | _ => pure Nothing
   let acc :: args = loop.args | _ => pure Nothing
-  let True = target == body && rest == root.params && map argSpec args == map argSpec root.args
+  let True = target == body && rest == root.params && sameArgumentSpecs args root.args
     | False => pure Nothing
   Just value <- lookupNodeST arena ini | Nothing => pure Nothing
   let InstConst literal = value.instr | _ => pure Nothing
@@ -483,7 +467,7 @@ runFrameCyclePlanningWithStats mod0 layouts counted = runST (\s => do
   cg           <- computeCallGraphST {s} mod0
   scratchBS    <- newSTBitSet (max 1 cg.nFns)
   fnsVec       <- fromListSTVec (map plain mod0.fns)
-  sources      <- fromListSTVec (countedRows counted)
+  sources      <- fromListSTVec (countedRows (const True) counted)
   evidence     <- newSTVec 4
   removedConts <- newSTNatMap (max 16 cg.nFns)
   sccIdRef     <- newSTRef (the Nat 0)

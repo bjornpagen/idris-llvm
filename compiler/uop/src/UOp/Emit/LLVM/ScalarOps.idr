@@ -508,10 +508,9 @@ insideAxis ctx ix extent = do
 viewIndex : EmitCtx s -> (UOpId -> ST s LlvmVal) -> (LlvmVal -> ST s ()) ->
             LlvmVal -> StridedView -> List UOpId -> ST s LlvmVal
 viewIndex ctx get require count view indices = do
-  Right (Address _ off origins terms) <- pure (indexAddress (Just view) view.base indices)
+  Right (Address _ origins terms) <- pure (indexAddress (Just view) view.base indices)
     | Left msg => failEmitVal ctx msg
-  start <- wide off
-  origin <- addOrigins start origins
+  origin <- addOrigins (mkConstInt 192 0) origins
   (ix, ok) <- project origin (mkConstInt 1 1) view.extents terms
   cap <- emitCastInst ctx "zext" count (LInt 192)
   fits <- emitICmp ctx "ult" ix cap

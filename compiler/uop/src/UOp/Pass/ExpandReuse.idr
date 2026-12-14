@@ -844,12 +844,13 @@ data Counted : (0 m : UIRModule) -> Type where
   CheckedCalls : (gs : List FnGraph) -> All (\f => CallCredits f) gs -> (0 exact : gs = m.fns) -> Counted m
 
 export
-countedRows : Counted m -> List (g : FnGraph ** CallCredits g)
-countedRows (CheckedCalls gs cs _) = rows gs cs
+countedRows : (String -> Bool) -> Counted m -> List (g : FnGraph ** CallCredits g)
+countedRows keep (CheckedCalls gs cs _) = rows gs cs
   where
     rows : (fs : List FnGraph) -> All (\f => CallCredits f) fs -> List (g : FnGraph ** CallCredits g)
     rows [] [] = []
-    rows (g :: gs) (c :: cs) = (g ** c) :: rows gs cs
+    rows (g :: gs) (c :: cs) =
+      if keep g.fnName then (g ** c) :: rows gs cs else rows gs cs
 
 bindArgument : Ledger -> Balance -> BlockArg -> Own Balance
 bindArgument l b a =
@@ -901,7 +902,7 @@ walk l depth headers rid entry seen = do
             (InstJump dest, _) => do
               Just target <- pure (denseLookup dest l.blocks)
                 | Nothing => Left (ErrBranchOwnershipMismatch dest t.src [])
-              after <- transfer l end (BySignature (map argSpec target.args)) t
+              after <- transfer l end (ByArguments target.args) t
               walk l less more dest after next
             (InstCrash _ _, _) => Right next
             _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
@@ -942,13 +943,44 @@ export
 indexDefinitions : FnGraph -> DenseIndex Definition
 indexDefinitions fg = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
 
-checkBalance : FrameRights -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
+||| A jump reads its entire actual vector in the old environment.
+||| A Borrow slot must outlive every local credit that could move or
+||| be spent in the destination. Assume that invariant on the source
+||| slots, then check every edge, including repeats to an outer loop.
+||| At the boundary the caller supplies the initial loans. A saved
+||| frame can additionally pin a value at one particular transfer.
+verifyTransfers : Ledger -> (UOpNode -> UOpId -> Bool) -> List UOpNode -> Own ()
+verifyTransfers l pins = traverse_ incoming
+  where
+    recordLoan : List UOpId -> UOpId -> OwnershipMode -> Own (List UOpId)
+    recordLoan loans u Borrow = Right (u :: loans)
+    recordLoan loans _ _ = Right loans
+
+    transfer : UOpNode -> OperandModes -> Own ()
+    transfer n modes = do
+      loans <- foldOperandModes recordLoan [] modes n.src
+      case loans of
+        [] => Right ()
+        _ => l.reads (\u => pins n u || l.payload n u) loans
+
+    incoming : UOpNode -> Own ()
+    incoming n = case n.instr of
+      InstJump bid => case denseLookup bid l.blocks of
+        Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
+        Just target => transfer n (ByArguments target.args)
+      InstTailCall name => case SM.lookup name l.signatures of
+        Nothing => Left (ErrUseAfterConsume n.nodeId)
+        Just sig => transfer n (BySignature sig.params)
+      _ => Right ()
+
+checkBalance : FrameRights -> (UOpNode -> UOpId -> Bool) -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
                (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
-checkBalance rights reads managed layouts sigs fg ok = do
+checkBalance rights pins reads managed layouts sigs fg ok = do
   let known = resetTags rights.origins layouts fg
       ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
                         reads (anchored ok) known sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
+  _ <- verifyTransfers ledger pins fg.nodes
   Right (Saved fg seen.sites)
 
 export
@@ -956,31 +988,27 @@ verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String Fn
 verifyPerceusWith reads managed ph sigs fg =
   if phaseOrd ph < phaseOrd PhPostMemory then Right () else do
     ok <- standalone fg
-    _ <- checkBalance noFrameRights reads managed Nothing sigs fg ok
+    _ <- checkBalance noFrameRights (\_, _ => False) reads managed Nothing sigs fg ok
     Right ()
 
 export
 verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
-                        ((UOpNode -> UOpId -> Bool) -> ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
                         LayoutTable -> (m : UIRModule) ->
-                        (0 linked : LinkedProof ph imports m) ->
+                        LinkedProof ph imports m ->
                         Either (String, OwnershipError) (Counted m)
-verifySpecializations prepare transfers layouts m linked =
-  let sigs = indexSignatures (map graphSignature m.fns)
-  in do cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked (inspect sigs)
-        Right (CheckedCalls m.fns cs Refl)
+verifySpecializations prepare layouts m linked = do
+  cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked (inspect (linkedSignatures linked))
+  Right (CheckedCalls m.fns cs Refl)
   where
     inspect : SM.SortedMap String FnSig -> (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
     inspect sigs fg ok = do
       let managed = \t => isTrackedLayoutTy t layouts
           reads = prepare managed fg
-      cs <- checkBalance noFrameRights reads managed (Just layouts) sigs fg ok
-      _ <- transfers (anchored ok) reads sigs fg
-      Right cs
+      checkBalance noFrameRights (\_, _ => False) reads managed (Just layouts) sigs fg ok
 
 export
-verifyRestored : FrameRights -> ReadCheck -> LayoutTable -> SM.SortedMap String FnSig ->
+verifyRestored : FrameRights -> (UOpNode -> UOpId -> Bool) -> ReadCheck -> LayoutTable -> SM.SortedMap String FnSig ->
                  (fg : FnGraph) -> Destinations fg -> Either OwnershipError ()
-verifyRestored rights reads table sigs fg ok = do
-  _ <- checkBalance rights reads (\t => isTrackedLayoutTy t table) (Just table) sigs fg ok
+verifyRestored rights pins reads table sigs fg ok = do
+  _ <- checkBalance rights pins reads (\t => isTrackedLayoutTy t table) (Just table) sigs fg ok
   Right ()

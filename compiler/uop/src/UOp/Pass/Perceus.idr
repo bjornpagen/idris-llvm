@@ -138,53 +138,11 @@ export
 prepareReads : (Ty -> Bool) -> FnGraph -> ReadCheck
 prepareReads = prepareReadsWith (const Nothing)
 
-||| A jump reads its entire actual vector in the old environment.
-||| A Borrow slot must outlive every local credit that could move or
-||| be spent in the destination. Assume that invariant on the source
-||| slots, then check every edge, including repeats to an outer loop.
-||| At the boundary the caller supplies the initial loans. A saved
-||| frame can additionally pin a value at one particular transfer.
-export
-verifyTransfersAt : (UOpNode -> UOpId -> Bool) -> ReadCheck ->
-                    SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
-verifyTransfersAt pins reads sigs fg =
-  traverse_ (incoming (denseFromKeyed (.rgnId) fg.regions)) fg.nodes
-  where
-    recordLoan : List UOpId -> UOpId -> OwnershipMode -> Either OwnershipError (List UOpId)
-    recordLoan loans u Borrow = Right (u :: loans)
-    recordLoan loans _ _ = Right loans
-
-    transfer : UOpNode -> OperandModes -> Either OwnershipError ()
-    transfer n modes = do
-      loans <- foldOperandModes recordLoan [] modes n.src
-      case loans of
-        [] => Right ()
-        _ => reads (pins n) loans
-
-    incoming : DenseIndex RegionNode -> UOpNode -> Either OwnershipError ()
-    incoming blocks n = case n.instr of
-      InstJump bid => case denseLookup bid blocks of
-        Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
-        Just target => transfer n (BySignature (map argSpec target.args))
-      InstTailCall name => case Data.SortedMap.lookup name sigs of
-        Nothing => Left (ErrUseAfterConsume n.nodeId)
-        Just sig => transfer n (BySignature sig.params)
-      _ => Right ()
-
-export
-verifyTransfers : ReadCheck -> SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
-verifyTransfers = verifyTransfersAt (\_, _ => False)
-
 export
 verifyIndexed : (Ty -> Bool) -> Phase -> SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
 verifyIndexed managed ph signatures fg = do
   let reads = prepareReads managed fg
-  _ <- verifyPerceusWith reads managed ph signatures fg
-  when (phaseOrd ph >= phaseOrd PhPostMemory) (verifyTransfers reads signatures fg)
-
-public export
-verifyPerceus : (Ty -> Bool) -> Phase -> List FnSig -> FnGraph -> Either OwnershipError ()
-verifyPerceus managed ph sigs = verifyIndexed managed ph (indexSignatures sigs)
+  verifyPerceusWith reads managed ph signatures fg
 
 -- Memory pass statistics & mutable counters
 
@@ -1498,8 +1456,8 @@ sameInputs earlier current f g result =
   where
     same : UOpNode -> UOpNode -> Bool
     same x y = case directCallee x of
-      Just name => case smLookup name earlier of
-        Just ps => smLookup name current == Just ps
+      Just name => case calleeArgs name earlier of
+        Just ps => maybe False (sameArgumentSpecs ps) (calleeArgs name current)
         Nothing => False
       Nothing => case (x.instr, y.instr) of
         (InstConst (CBits _ _ a), InstConst (CBits _ _ b)) => a == b
@@ -1551,10 +1509,7 @@ runMemoryModule calls mod layouts borrowCnt reuse =
 -- Borrowing a fresh value across a returned call would require a drop
 -- on the way back. Expose tail transfers before choosing ownership.
 preparedCalls : Demands -> LayoutTable -> (CalleeModes, UIRModule, Nat)
-preparedCalls demands layouts =
-  let mod0 = exposeTailCalls (prepareCalls demands)
-      (mod1, bCount) = runBorrowInference demands mod0 layouts
-  in (buildFnParamsMap mod1, mod1, bCount)
+preparedCalls demands layouts = runBorrowInference demands (exposeTailCalls (prepareCalls demands)) layouts
 
 -- Keep the input and its actual result together only while discharging
 -- the original promise. Stats always come from the selected module.

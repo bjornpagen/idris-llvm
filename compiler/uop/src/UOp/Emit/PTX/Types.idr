@@ -866,7 +866,11 @@ public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
                    Either String (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
-  Address base off origins terms <- indexAddress (SM.lookup bufId ig.views) bufId ixIds
+  Address base starts terms <- indexAddress (SM.lookup bufId ig.views) bufId ixIds
+  off :: origins <- pure starts
+    | [] => do
+      baseReg <- lookupRegP st0 base
+      pure (baseReg, SS.contains base st0.sharedBufs, st0)
   (value, s1) <- toIdx64P ig off st0
   (idx, s2) <- if null origins && null terms then Right (value, s1) else do
     let (acc, x) = r64 s1
@@ -1134,7 +1138,7 @@ validatePtxLaunchPlan plan = do
     checkGridAxis ax (AxisConst n) maxD =
       req (n >= 1 && n <= maxD)
           ("PTX sm_86 static grid" ++ dimSuffix ax ++ " out of bounds: " ++ show n)
-    checkGridAxis ax (AxisParamDiv sl d) _ = do
+    checkGridAxis ax (AxisParamDiv sl d _) _ = do
       let matches = case plan.remainderMode of
             RemExtentBounds => d == blockDimOf plan.header ax
             RemWarpLockstepMask => ax == DimX && d * sm86Limits.warpSize == plan.header.blockX

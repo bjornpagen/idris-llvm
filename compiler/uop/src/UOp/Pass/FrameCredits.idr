@@ -22,6 +22,7 @@ import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
+import UOp.Pass.Perceus
 
 %hide Linear.ST.(>>)
 %default total
@@ -201,11 +202,15 @@ send term ids counts c =
 Sources : Type
 Sources = SM.SortedMap String (g : FnGraph ** CallCredits g)
 
+-- Synthetic sentinel rows have no suspended call.
+originalName : Activation -> Maybe String
+originalName a = case a.continuation of Sentinel => Nothing; _ => Just a.original
+
 amounts : Sources -> Activation -> Check (List (Maybe Credit))
-amounts sources a = case a.continuation of
-  Sentinel => Right (map result a.fields)
-  _ => do
-    Just (_ ** cs) <- pure (SM.lookup a.original sources)
+amounts sources a = case originalName a of
+  Nothing => Right (map result a.fields)
+  Just name => do
+    Just (_ ** cs) <- pure (SM.lookup name sources)
       | Nothing => Left (ErrUnverifiedCredit a.site "missing suspension source")
     traverse (saved cs) a.fields
   where
@@ -334,13 +339,13 @@ participating a = a.caller :: a.dispatch :: case a.continuation of
 
 export
 verifyFrameCredits : (layouts : LayoutTable) -> Counted originalGraph -> (m : UIRModule) ->
-                     (0 linked : LinkedProof PhPostFrames imports m) ->
+                     LinkedProof PhPostFrames imports m ->
                      FrameLoans m layouts -> Either OwnershipError ()
 verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
-      inputs = countedRows counted
+      suspended = SS.fromList (mapMaybe originalName rows)
+      inputs = countedRows (\name => SS.contains name suspended) counted
       sources = SM.fromList (map (\pair@(g ** _) => (g.fnName, pair)) inputs)
-      workers = SM.fromList (mapMaybe (\g => map (\(t, _) => (g.fnName, t)) (workerInput g)) m.fns)
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
                                 then Just (g.fnName, index g) else Nothing) m.fns)
@@ -349,14 +354,18 @@ verifyFrameCredits layouts counted m linked loans = do
       origins = SM.fromList (mapMaybe (\(g ** _) => if SS.contains g.fnName need
                                  then Just (g.fnName, index g) else Nothing) inputs)
   claims <- foldlM (recordSite layouts sources targets graphs origins) SM.empty rows
-  verifyFrameTransfersWith (audit workers claims) layouts m loans
+  traverse_ (inspect claims (linkedSignatures linked)) (fragments loans)
   where
-    audit : SM.SortedMap String Ty -> Claims -> SM.SortedMap String FnSig ->
-            (g : FnGraph) -> ReadCheck -> Check (Destinations g)
-    audit workers claims sigs g reads = do
+    audit : Claims -> Callees -> Fragment -> Check ()
+    audit claims sigs (Built g grants via) = do
       let c = fromMaybe empty (SM.lookup g.fnName claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
-      ok <- relocated layouts workers c.passed g
-      _ <- verifyRestored c.rights reads layouts sigs g ok
-      Right ok
+      ok <- relocated layouts sigs c.passed g
+      let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) g
+      verifyRestored c.rights (heldAt grants) reads layouts sigs g ok
+
+    inspect : Claims -> Callees -> Fragment -> Check ()
+    inspect claims sigs f = case audit claims sigs f of
+      Left err => Left (ErrOwnershipInFunction f.graph.fnName err)
+      Right () => Right ()

@@ -8,7 +8,6 @@
 module UOp.Pass.Pipeline
 
 import Data.List
-import Data.SortedMap
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
@@ -41,23 +40,18 @@ import public UOp.Pass.FrameCycles
 
 %default total
 
-checkFunctions : (SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
-                 UIRModule -> Either OwnershipError ()
+checkFunctions : (FnGraph -> Either OwnershipError ()) -> UIRModule -> Either OwnershipError ()
 checkFunctions check m =
-  let sigs = indexSignatures (moduleFnSigs m)
-  in traverse_ (\fg => case check sigs fg of
+  traverse_ (\fg => case check fg of
                    Left err => Left (ErrOwnershipInFunction fg.fnName err)
                    Right () => Right ()) m.fns
 
-public export
-verifyModulePerceusStrict : Phase -> UIRModule -> Either OwnershipError ()
-verifyModulePerceusStrict ph = checkFunctions (verifyIndexed isManagedTy ph)
-
 ||| Unboxed values carry no reference count. Their neighbours still do.
 public export
-verifyModulePerceus : Phase -> LayoutTable -> UIRModule -> Either OwnershipError ()
-verifyModulePerceus ph layouts =
-  checkFunctions (verifyIndexed (\t => isTrackedLayoutTy t layouts) ph)
+verifyModulePerceus : (ph : Phase) -> LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m ->
+                      Either OwnershipError ()
+verifyModulePerceus ph layouts m linked =
+  checkFunctions (verifyIndexed (\t => isTrackedLayoutTy t layouts) ph (linkedSignatures linked)) m
 
 -- Pipeline error, stats & phase-witnessed result
 
@@ -205,10 +199,10 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
 
 -- Every ownership-changing rewrite must preserve credits, loans and the
 -- destination protocol on the same graph as the linked proof.
-checkOwnership : LayoutTable -> (p : VerifiedModule ph imports) -> Either PipelineError (Counted p.mod)
-checkOwnership layouts (MkVerifiedModule m linked) =
+checkOwnership : LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m -> Either PipelineError (Counted m)
+checkOwnership layouts m linked =
   mapLeft (uncurry ErrSpecialized)
-          (verifySpecializations prepareReads verifyTransfersAt layouts m linked)
+          (verifySpecializations prepareReads layouts m linked)
 
 -- A switch path is usable only on the linked graph that established
 -- its entries. Keep the same admission for the original convention
@@ -227,13 +221,13 @@ allocate imports original selected layouts = do
     checkStage "original(PostMemory)" PhPostMemory imports (originalMemory source layouts rows)
       >>= verifyPromises) original
   let (owned, stats) = memoryOutput rows
-  checked <- checkStage "memory(PostMemory)" PhPostMemory imports owned
-  _ <- verifyPromises checked
-  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
-  let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts checked.mod
-  verified <- checkStage "dropspec+expandreuse(PostMemory)" PhPostMemory imports expanded
-  _ <- checkOwnership layouts verified
-  Right (verified, stats)
+  checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
+  _ <- verifyPromises (MkVerifiedModule owned checked)
+  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts owned checked)
+  let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts owned
+  verified <- mapLeft (ErrVerifyStage "dropspec+expandreuse(PostMemory)") (checkLinked PhPostMemory imports expanded)
+  _ <- checkOwnership layouts expanded verified
+  Right (MkVerifiedModule expanded verified, stats)
 
 record MemoryPlan (0 imports : RustRegistry) where
   constructor MkMemoryPlan
@@ -276,9 +270,10 @@ lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
               Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats)
 lowerFrames target imports plan = do
   let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
-  counted <- checkStage "tail+counted(PostTRMC)" PhPostTRMC imports (lowerCountedLoops target loops)
-  credits <- checkOwnership plan.layouts counted
-  (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts credits)
+  let counted = lowerCountedLoops target loops
+  ok <- mapLeft (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
+  credits <- checkOwnership plan.layouts counted ok
+  (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted plan.layouts credits)
   linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
   let verified = MkVerifiedModule frames linked
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)

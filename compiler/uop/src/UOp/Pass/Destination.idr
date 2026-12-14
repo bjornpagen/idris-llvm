@@ -14,6 +14,7 @@ import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Demand
@@ -99,7 +100,7 @@ record Body where
   graph : FnGraph
   scope : Scope
   nodes : DenseIndex (UOpNode, Nat)
-  workers : SM.SortedMap String Ty
+  callees : Callees
   handoff : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
@@ -151,6 +152,18 @@ step b active state u = do
         Right (Open n next (removeAt i fields ++ payload))
       _ => invalid
 
+workerHead : (Ty, OwnershipMode) -> (Ty, OwnershipMode) -> Bool
+workerHead (r, Owned) h = h == (THolePtr r, Owned)
+workerHead _ _ = False
+
+-- Frame dispatch can change a worker's result, but never its destination pair.
+workerTarget : Body -> String -> Maybe Ty
+workerTarget b name = do
+  sig <- SM.lookup name b.callees
+  r :: h :: _ <- pure sig.params | _ => Nothing
+  guard (workerHead r h && (isJust b.handoff || fst r == sig.retTy))
+  pure (fst r)
+
 -- Switch arms are checked independently in the same incoming scope.
 -- Returning discharges a root. Only a back edge may keep it unfinished.
 finish : Body -> Bool -> Progress -> UOpNode -> Bool
@@ -170,7 +183,7 @@ finish b active state t =
         _ => direct root h name xs
     (True, Worker _ _, InstReturn, Clear, _) => isJust (b.handoff >>= wrapper)
     (True, Entry, InstTailCall name, Open cell field _, r :: next :: rest) =>
-      SM.lookup name b.workers == Just cell.ty && r == cell.nodeId && next == field
+      workerTarget b name == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
     (False, _, _, Clear, _) => clean t.src
@@ -196,9 +209,8 @@ isHole _ = False
 export
 workerInput : FnGraph -> Maybe (Ty, (UOpId, UOpId))
 workerInput fg = do
-  root <- lookupRegion fg.root fg.regions
-  r :: h :: _ <- pure root.args | _ => Nothing
-  guard (r.argMode == Owned && argSpec h == (THolePtr r.argTy, Owned))
+  r :: h :: _ <- fg.rootArgs | _ => Nothing
+  guard (workerHead (argSpec r) (argSpec h))
   pure (r.argTy, r.argId, h.argId)
 
 export
@@ -236,8 +248,8 @@ scopeOf entry fg nodes = do
 Payloads : Type
 Payloads = SS.SortedSet (UOpId, UOpId)
 
-inspect : LayoutTable -> String -> SM.SortedMap String Ty -> Maybe Handoff -> FnGraph -> Check Payloads
-inspect layouts entry workers lifted fg = do
+inspect : LayoutTable -> String -> Callees -> Maybe Handoff -> FnGraph -> Check Payloads
+inspect layouts entry sigs lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
         rs <- fromListNatMap (length fg.regions) (map (\r => (r.rgnId, r)) fg.regions)
@@ -250,7 +262,7 @@ inspect layouts entry workers lifted fg = do
     Just row => case row.resume <|> map snd (workerInput fg) of
       Just (r, h) => Right (Worker r h)
       Nothing => scopeOf entry fg ns
-  let b = InBody layouts fg scope ns workers lifted
+  let b = InBody layouts fg scope ns sigs lifted
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
     InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
@@ -289,7 +301,7 @@ needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
 export
 data Destinations : (0 g : FnGraph) -> Type where
   Closed : (0 none : needs g = False) -> Destinations g
-  Checked : (held : Payloads) -> (0 ok : inspect table entry privateFns lifted g = Right held) -> Destinations g
+  Checked : (held : Payloads) -> (0 ok : inspect table entry sigs lifted g = Right held) -> Destinations g
 
 export
 anchored : Destinations g -> UOpNode -> UOpId -> Bool
@@ -297,11 +309,11 @@ anchored (Closed _) _ _ = False
 anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
 
 export
-relocated : LayoutTable -> SM.SortedMap String Ty -> Handoff -> (g : FnGraph) ->
+relocated : LayoutTable -> Callees -> Handoff -> (g : FnGraph) ->
             Either OwnershipError (Destinations g)
-relocated table workers row g with (needs g) proof none
+relocated table sigs row g with (needs g) proof none
   _ | False = Right (Closed none)
-  _ | True with (inspect table "" workers (Just row) g) proof ok
+  _ | True with (inspect table "" sigs (Just row) g) proof ok
     _ | Left err = Left err
     _ | Right held = Right (Checked held ok)
 
@@ -315,23 +327,20 @@ standalone g with (needs g) proof none
 -- residual linear protocol before any frame transformation hides edges.
 export
 verifyDestinations : {0 p : FnGraph -> Type} -> LayoutTable -> (m : UIRModule) ->
-                     (0 linked : LinkedProof ph imports m) ->
+                     LinkedProof ph imports m ->
                      ((g : FnGraph) -> Destinations g -> Either OwnershipError (p g)) ->
                      Either (String, OwnershipError) (All p m.fns)
 verifyDestinations layouts m linked check =
-  go (SM.fromList (mapMaybe worker m.fns)) m.fns
+  go (linkedSignatures linked) m.fns
   where
-    worker : FnGraph -> Maybe (String, Ty)
-    worker fg = map (const (fg.fnName, fg.retTy)) (workerPair fg)
-
-    verify : SM.SortedMap String Ty -> (g : FnGraph) -> Check (p g)
-    verify workers g with (needs g) proof none
+    verify : Callees -> (g : FnGraph) -> Check (p g)
+    verify sigs g with (needs g) proof none
       _ | False = check g (Closed none)
-      _ | True with (inspect layouts m.entryName workers Nothing g) proof ok
+      _ | True with (inspect layouts m.entryName sigs Nothing g) proof ok
         _ | Left err = Left err
         _ | Right held = check g (Checked held ok)
 
-    go : SM.SortedMap String Ty -> (gs : List FnGraph) ->
+    go : Callees -> (gs : List FnGraph) ->
          Either (String, OwnershipError) (All p gs)
     go _ [] = Right []
     go ws (g :: gs) = do

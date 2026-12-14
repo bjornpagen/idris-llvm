@@ -8,6 +8,7 @@
 ||| a callee parameter when any `OpTailCall` passes an owned value).
 module UOp.Pass.Borrow
 
+import Array.Core
 import Data.Bits
 import Data.List
 import Data.Maybe
@@ -311,7 +312,7 @@ checkSrcUses env meta seen nd = case nd.instr of
     jump : RegionId -> ST s ()
     jump r = do
       target <- lookupST meta.rgnTbl r
-      fixed (map (BySignature . map argSpec . (.args)) target)
+      fixed (map (ByArguments . (.args)) target)
 
 checkTailCallArgs : BorrowEnv s -> FnBorrowMeta s -> FnBorrowMeta s ->
                     STBitSet s -> STVec s UOpId -> STVec s UOpId -> STVec s Nat ->
@@ -402,13 +403,18 @@ applyBorrowToFn candBorrow meta = do
       loan <- testBitST candBorrow slot
       pure ((if loan then { argMode := Borrow } arg else arg) :: !(promoteSlots (S slot) rest))
 
-||| Run interprocedural borrow inference on a module, returning the rewritten
-||| module and the exact number of parameters promoted from `Owned` to `Borrow`.
-public export
-runBorrowInference : Demands -> UIRModule -> LayoutTable -> (UIRModule, Nat)
-runBorrowInference boundaries mod layouts =
-  if isNil mod.fns then (mod, 0)
-  else runST (\s => do
+||| The name index and rewritten operands belong to this inference run.
+||| Only the symbol crosses into a different run.
+export
+data CalleeModes = Resolved (StrMap Nat) (DenseIndex (List BlockArg))
+
+export
+calleeArgs : String -> CalleeModes -> Maybe (List BlockArg)
+calleeArgs name (Resolved names slots) = smLookup name names >>= (\i => denseLookup i slots)
+
+export
+runBorrowInference : Demands -> UIRModule -> LayoutTable -> (CalleeModes, UIRModule, Nat)
+runBorrowInference boundaries mod layouts = runST (\s => do
     (env, totP) <- buildBorrowEnv {s} boundaries mod.fns layouts
     nFns <- lenSTVec env.fnMetas
     forRangeST 0 nFns (\fi => do
@@ -429,8 +435,14 @@ runBorrowInference boundaries mod layouts =
         Nothing    => pure False
         Just depGs => do mTs <- lookupST env.clearDeps depGs; whenJustST mTs (\ts => forEachST ts (enqueueClear env)); pure True
     outFns <- newSTVec nFns; totCnt <- newSTRef (the Nat 0)
+    slots <- newSTArray {s} nFns (the (Maybe (List BlockArg)) Nothing)
     forRangeST 0 nFns (\fi => do
       mMeta <- readSTVec env.fnMetas fi
-      whenJustST mMeta (\meta => do (fg', c) <- applyBorrowToFn env.candBorrow meta; _ <- pushSTVec outFns fg'; modifySTRef totCnt (+ c)))
+      whenJustST mMeta (\meta => do
+        (fg', c) <- applyBorrowToFn env.candBorrow meta
+        writeSTArrayNat slots fi fg'.rootArgs
+        _ <- pushSTVec outFns fg'
+        modifySTRef totCnt (+ c)))
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
-    pure ({ fns := fns' } mod, cnt))
+    calls <- freezeSTArray slots
+    pure (Resolved env.fnIdByName (MkDenseIndex calls), { fns := fns' } mod, cnt))

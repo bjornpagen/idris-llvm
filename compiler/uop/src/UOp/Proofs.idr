@@ -55,128 +55,67 @@ retiredOpcodesAbsent : (opFromCode 1 = Nothing, opFromCode 5 = Nothing,
                         opFromCode 33 = Nothing, opFromCode 36 = Nothing)
 retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
+||| One exhaustive argument covers the inventory and both codecs.
+public export
+record OpLaws (o : Op) where
+  constructor CheckedOp
+  present : Elem o UOp.Op.allOps
+  printed : parseOpName (opName o) = Just o
+  encoded : opFromCode (opCode o) = Just o
+  reflexive : (opCode o == opCode o) = True
+
+public export
+opLaws : (o : Op) -> OpLaws o
+opLaws OpConst       = CheckedOp %search Refl Refl Refl
+opLaws OpAlu         = CheckedOp %search Refl Refl Refl
+opLaws OpCast        = CheckedOp %search Refl Refl Refl
+opLaws OpWhere       = CheckedOp %search Refl Refl Refl
+opLaws OpJump        = CheckedOp %search Refl Refl Refl
+opLaws OpSwitch      = CheckedOp %search Refl Refl Refl
+opLaws OpReturn      = CheckedOp %search Refl Refl Refl
+opLaws OpCall        = CheckedOp %search Refl Refl Refl
+opLaws OpTailCall    = CheckedOp %search Refl Refl Refl
+opLaws OpGuard       = CheckedOp %search Refl Refl Refl
+opLaws OpCrash       = CheckedOp %search Refl Refl Refl
+opLaws OpCon         = CheckedOp %search Refl Refl Refl
+opLaws OpField       = CheckedOp %search Refl Refl Refl
+opLaws OpTag         = CheckedOp %search Refl Refl Refl
+opLaws OpLambda      = CheckedOp %search Refl Refl Refl
+opLaws OpApply       = CheckedOp %search Refl Refl Refl
+opLaws OpMemoDelay   = CheckedOp %search Refl Refl Refl
+opLaws OpMemoForce   = CheckedOp %search Refl Refl Refl
+opLaws OpArrayBuild  = CheckedOp %search Refl Refl Refl
+opLaws OpArrayIndex  = CheckedOp %search Refl Refl Refl
+opLaws OpArrayView   = CheckedOp %search Refl Refl Refl
+opLaws OpRange       = CheckedOp %search Refl Refl Refl
+opLaws OpReduce      = CheckedOp %search Refl Refl Refl
+opLaws OpBarrier     = CheckedOp %search Refl Refl Refl
+opLaws OpAlloc       = CheckedOp %search Refl Refl Refl
+opLaws OpLoad        = CheckedOp %search Refl Refl Refl
+opLaws OpStore       = CheckedOp %search Refl Refl Refl
+opLaws OpExchange    = CheckedOp %search Refl Refl Refl
+opLaws OpArrayUpdate = CheckedOp %search Refl Refl Refl
+opLaws OpShuffle     = CheckedOp %search Refl Refl Refl
+opLaws OpDup         = CheckedOp %search Refl Refl Refl
+opLaws OpDrop        = CheckedOp %search Refl Refl Refl
+opLaws OpIsUnique    = CheckedOp %search Refl Refl Refl
+opLaws OpReset       = CheckedOp %search Refl Refl Refl
+opLaws OpReuse       = CheckedOp %search Refl Refl Refl
+opLaws OpHole        = CheckedOp %search Refl Refl Refl
+opLaws OpFrameOp     = CheckedOp %search Refl Refl Refl
+opLaws OpExtCall     = CheckedOp %search Refl Refl Refl
+
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
-allOpsComplete OpConst       = %search
-allOpsComplete OpAlu         = %search
-allOpsComplete OpCast        = %search
-allOpsComplete OpWhere       = %search
-allOpsComplete OpJump        = %search
-allOpsComplete OpSwitch      = %search
-allOpsComplete OpReturn      = %search
-allOpsComplete OpCall        = %search
-allOpsComplete OpTailCall    = %search
-allOpsComplete OpGuard       = %search
-allOpsComplete OpCrash       = %search
-allOpsComplete OpCon         = %search
-allOpsComplete OpField       = %search
-allOpsComplete OpTag         = %search
-allOpsComplete OpLambda      = %search
-allOpsComplete OpApply       = %search
-allOpsComplete OpMemoDelay   = %search
-allOpsComplete OpMemoForce   = %search
-allOpsComplete OpArrayBuild  = %search
-allOpsComplete OpArrayIndex  = %search
-allOpsComplete OpArrayView   = %search
-allOpsComplete OpRange       = %search
-allOpsComplete OpReduce      = %search
-allOpsComplete OpBarrier     = %search
-allOpsComplete OpAlloc       = %search
-allOpsComplete OpLoad        = %search
-allOpsComplete OpStore       = %search
-allOpsComplete OpExchange    = %search
-allOpsComplete OpArrayUpdate = %search
-allOpsComplete OpShuffle     = %search
-allOpsComplete OpDup         = %search
-allOpsComplete OpDrop        = %search
-allOpsComplete OpIsUnique    = %search
-allOpsComplete OpReset       = %search
-allOpsComplete OpReuse       = %search
-allOpsComplete OpHole        = %search
-allOpsComplete OpFrameOp     = %search
-allOpsComplete OpExtCall     = %search
+allOpsComplete o = (opLaws o).present
 
 public export
 parsePrintOpRoundtrip : (o : Op) -> parseOpName (opName o) = Just o
-parsePrintOpRoundtrip OpConst       = Refl
-parsePrintOpRoundtrip OpAlu         = Refl
-parsePrintOpRoundtrip OpCast        = Refl
-parsePrintOpRoundtrip OpWhere       = Refl
-parsePrintOpRoundtrip OpJump        = Refl
-parsePrintOpRoundtrip OpSwitch      = Refl
-parsePrintOpRoundtrip OpReturn      = Refl
-parsePrintOpRoundtrip OpCall        = Refl
-parsePrintOpRoundtrip OpTailCall    = Refl
-parsePrintOpRoundtrip OpGuard       = Refl
-parsePrintOpRoundtrip OpCrash       = Refl
-parsePrintOpRoundtrip OpCon         = Refl
-parsePrintOpRoundtrip OpField       = Refl
-parsePrintOpRoundtrip OpTag         = Refl
-parsePrintOpRoundtrip OpLambda      = Refl
-parsePrintOpRoundtrip OpApply       = Refl
-parsePrintOpRoundtrip OpMemoDelay   = Refl
-parsePrintOpRoundtrip OpMemoForce   = Refl
-parsePrintOpRoundtrip OpArrayBuild  = Refl
-parsePrintOpRoundtrip OpArrayIndex  = Refl
-parsePrintOpRoundtrip OpArrayView   = Refl
-parsePrintOpRoundtrip OpRange       = Refl
-parsePrintOpRoundtrip OpReduce      = Refl
-parsePrintOpRoundtrip OpBarrier     = Refl
-parsePrintOpRoundtrip OpAlloc       = Refl
-parsePrintOpRoundtrip OpLoad        = Refl
-parsePrintOpRoundtrip OpStore       = Refl
-parsePrintOpRoundtrip OpExchange    = Refl
-parsePrintOpRoundtrip OpArrayUpdate = Refl
-parsePrintOpRoundtrip OpShuffle     = Refl
-parsePrintOpRoundtrip OpDup         = Refl
-parsePrintOpRoundtrip OpDrop        = Refl
-parsePrintOpRoundtrip OpIsUnique    = Refl
-parsePrintOpRoundtrip OpReset       = Refl
-parsePrintOpRoundtrip OpReuse       = Refl
-parsePrintOpRoundtrip OpHole        = Refl
-parsePrintOpRoundtrip OpFrameOp     = Refl
-parsePrintOpRoundtrip OpExtCall     = Refl
+parsePrintOpRoundtrip o = (opLaws o).printed
 
 public export
 opCodeRoundtrip : (o : Op) -> opFromCode (opCode o) = Just o
-opCodeRoundtrip OpConst       = Refl
-opCodeRoundtrip OpAlu         = Refl
-opCodeRoundtrip OpCast        = Refl
-opCodeRoundtrip OpWhere       = Refl
-opCodeRoundtrip OpJump        = Refl
-opCodeRoundtrip OpSwitch      = Refl
-opCodeRoundtrip OpReturn      = Refl
-opCodeRoundtrip OpCall        = Refl
-opCodeRoundtrip OpTailCall    = Refl
-opCodeRoundtrip OpGuard       = Refl
-opCodeRoundtrip OpCrash       = Refl
-opCodeRoundtrip OpCon         = Refl
-opCodeRoundtrip OpField       = Refl
-opCodeRoundtrip OpTag         = Refl
-opCodeRoundtrip OpLambda      = Refl
-opCodeRoundtrip OpApply       = Refl
-opCodeRoundtrip OpMemoDelay   = Refl
-opCodeRoundtrip OpMemoForce   = Refl
-opCodeRoundtrip OpArrayBuild  = Refl
-opCodeRoundtrip OpArrayIndex  = Refl
-opCodeRoundtrip OpArrayView   = Refl
-opCodeRoundtrip OpRange       = Refl
-opCodeRoundtrip OpReduce      = Refl
-opCodeRoundtrip OpBarrier     = Refl
-opCodeRoundtrip OpAlloc       = Refl
-opCodeRoundtrip OpLoad        = Refl
-opCodeRoundtrip OpStore       = Refl
-opCodeRoundtrip OpExchange    = Refl
-opCodeRoundtrip OpArrayUpdate = Refl
-opCodeRoundtrip OpShuffle     = Refl
-opCodeRoundtrip OpDup         = Refl
-opCodeRoundtrip OpDrop        = Refl
-opCodeRoundtrip OpIsUnique    = Refl
-opCodeRoundtrip OpReset       = Refl
-opCodeRoundtrip OpReuse       = Refl
-opCodeRoundtrip OpHole        = Refl
-opCodeRoundtrip OpFrameOp     = Refl
-opCodeRoundtrip OpExtCall     = Refl
+opCodeRoundtrip o = (opLaws o).encoded
 
 public export
 opCodeInjective : (o1, o2 : Op) -> opCode o1 = opCode o2 -> o1 = o2
@@ -204,49 +143,9 @@ public export
 allOpCodesDistinctHolds : UOp.Proofs.allOpCodesDistinct = True
 allOpCodesDistinctHolds = Refl
 
-opCodeEqRefl : (o : Op) -> (opCode o == opCode o) = True
-opCodeEqRefl OpConst       = Refl
-opCodeEqRefl OpAlu         = Refl
-opCodeEqRefl OpCast        = Refl
-opCodeEqRefl OpWhere       = Refl
-opCodeEqRefl OpJump        = Refl
-opCodeEqRefl OpSwitch      = Refl
-opCodeEqRefl OpReturn      = Refl
-opCodeEqRefl OpCall        = Refl
-opCodeEqRefl OpTailCall    = Refl
-opCodeEqRefl OpGuard       = Refl
-opCodeEqRefl OpCrash       = Refl
-opCodeEqRefl OpCon         = Refl
-opCodeEqRefl OpField       = Refl
-opCodeEqRefl OpTag         = Refl
-opCodeEqRefl OpLambda      = Refl
-opCodeEqRefl OpApply       = Refl
-opCodeEqRefl OpMemoDelay   = Refl
-opCodeEqRefl OpMemoForce   = Refl
-opCodeEqRefl OpArrayBuild  = Refl
-opCodeEqRefl OpArrayIndex  = Refl
-opCodeEqRefl OpArrayView   = Refl
-opCodeEqRefl OpRange       = Refl
-opCodeEqRefl OpReduce      = Refl
-opCodeEqRefl OpBarrier     = Refl
-opCodeEqRefl OpAlloc       = Refl
-opCodeEqRefl OpLoad        = Refl
-opCodeEqRefl OpStore       = Refl
-opCodeEqRefl OpExchange    = Refl
-opCodeEqRefl OpArrayUpdate = Refl
-opCodeEqRefl OpShuffle     = Refl
-opCodeEqRefl OpDup         = Refl
-opCodeEqRefl OpDrop        = Refl
-opCodeEqRefl OpIsUnique    = Refl
-opCodeEqRefl OpReset       = Refl
-opCodeEqRefl OpReuse       = Refl
-opCodeEqRefl OpHole        = Refl
-opCodeEqRefl OpFrameOp     = Refl
-opCodeEqRefl OpExtCall     = Refl
-
 notElemByCode : (x : Op) -> (xs : List Op) -> elemOpCode x xs = False -> Not (Elem x xs)
 notElemByCode x (x :: ys) h Here =
-  absurd (replace {p = \b => (b || elemOpCode x ys) = False} (opCodeEqRefl x) h)
+  absurd (replace {p = \b => (b || elemOpCode x ys) = False} (opLaws x).reflexive h)
 notElemByCode x (y :: ys) h (There e) =
   notElemByCode x ys (orFalseR (opCode x == opCode y) (elemOpCode x ys) h) e
   where

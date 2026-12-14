@@ -112,7 +112,7 @@ validatePtxKernelHeader spec ig = do
         Right Nothing
 
 isDynamic : GridAxisRule -> Bool
-isDynamic (AxisParamDiv _ _) = True
+isDynamic (AxisParamDiv _ _ _) = True
 isDynamic _ = False
 
 axisSuffix : ElementDim -> String

@@ -41,10 +41,6 @@ Show DefuncStats where
         ++ ", sums=" ++ show s.sumsCreated
         ++ ", dispatchFns=" ++ show s.dispatchFnsCreated ++ ")"
 
-public export
-moduleFnSigs : UIRModule -> List FnSig
-moduleFnSigs m = map graphSignature m.fns
-
 -- A closure may enclose a suspension. Closing the latter is the
 -- stronger boundary and must also exclude every remaining closure.
 public export

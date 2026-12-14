@@ -4,6 +4,7 @@
 module UOp.ExtSym
 
 import Data.List
+import Data.DPair
 import Data.SortedMap as SM
 import UOp.Bits
 import UOp.Effects
@@ -245,125 +246,6 @@ data BuiltinSym
   | SymIoPipeOpen | SymIoPipeClose
   | SymIoGrant | SymIoJobs
 
-||| Canonical wire ID for each builtin.
-public export
-symId : BuiltinSym -> Nat
-symId SymIoPutStr                = 0
-symId SymIoPutChar               = 1
-symId SymIoPutS                  = 2
-symId SymExit                    = 3
-symId SymStrLength               = 4
-symId SymStrBytesLength          = 5
-symId SymStrScalarBytes          = 6
-symId SymStrFreeze               = 7
-symId SymBigAdd                  = 8
-symId SymBigCmp                  = 9
-symId SymNatFromBig              = 10
-symId SymToInt                   = 11
-symId SymBigSub                  = 16
-symId SymBigMul                  = 17
-symId SymBigDiv                  = 18
-symId SymBigMod                  = 19
-symId SymBigNeg                  = 20
-symId SymBigAnd                  = 21
-symId SymBigOr                   = 22
-symId SymBigXor                  = 23
-symId SymBigShl                  = 24
-symId SymBigShr                  = 25
-symId SymBigFromDouble           = 26
-symId SymBigToDouble             = 27
-symId SymBigFromStr              = 28
-symId SymStrHead                 = 29
-symId SymStrTail                 = 30
-symId SymStrIndex                = 31
-symId SymStrReverse              = 32
-symId SymStrSubstr               = 33
-symId SymStrCmp                  = 34
-symId SymStrToInt                = 35
-symId SymStrToDouble             = 36
-symId SymIoGetLine               = 37
-symId SymIoGetByte               = 38
-symId SymIoPutU                  = 39
-symId SymIoPutF64                = 40
-symId SymIoPutBig                = 41
-symId SymBigFromIntS             = 42
-symId SymBigFromIntU             = 43
-symId SymBigToInt                = 44
-symId SymIoArgCount              = 45
-symId SymIoArg                   = 46
-symId SymBigPred                 = 47
-symId SymSmallWord               = 48
-symId SymStrScalarAt             = 49
-symId SymStrDropBytes            = 50
-symId SymIoStrerror              = 51
-symId SymIoBufferCopy            = 52
-symId SymIoBufferSetString       = 53
-symId SymIoBufferGetString       = 54
-symId SymIoReadBytes             = 55
-symId SymIoWriteBytes            = 56
-symId SymIoEof                   = 57
-symId SymIoFileOpen              = 58
-symId SymIoFileClose             = 59
-symId SymIoFileError             = 60
-symId SymIoFileErrno             = 61
-symId SymIoFileReadLine          = 62
-symId SymIoFileReadChars         = 63
-symId SymIoFileReadChar          = 64
-symId SymIoFileWriteLine         = 65
-symId SymIoFileFlush             = 66
-symId SymIoFileSeekLine          = 67
-symId SymIoFileRemove            = 68
-symId SymIoFileSize              = 69
-symId SymIoFilePoll              = 70
-symId SymIoFileIsTty             = 71
-symId SymIoFileTime              = 72
-symId SymHandleFileTimeAtimeSec  = 73
-symId SymHandleFileTimeAtimeNsec = 74
-symId SymHandleFileTimeMtimeSec  = 75
-symId SymHandleFileTimeMtimeNsec = 76
-symId SymHandleFileTimeCtimeSec  = 77
-symId SymHandleFileTimeCtimeNsec = 78
-symId SymIoFileChmod             = 79
-symId SymIoDirCurrent            = 80
-symId SymIoDirChange             = 81
-symId SymIoDirCreate             = 82
-symId SymIoDirRemove             = 83
-symId SymIoDirOpen               = 84
-symId SymIoDirClose              = 85
-symId SymIoDirEntry              = 86
-symId SymIoEnvGet                = 87
-symId SymIoEnvPair               = 88
-symId SymIoEnvSet                = 89
-symId SymIoEnvUnset              = 90
-symId SymIoSleep                 = 91
-symId SymIoUsleep                = 92
-symId SymIoTime                  = 93
-symId SymIoPid                   = 94
-symId SymIoTermRaw               = 95
-symId SymIoTermReset             = 96
-symId SymIoTermCols              = 97
-symId SymIoTermLines             = 98
-symId SymIoErrno                 = 99
-symId SymIoClockMonotonic        = 100
-symId SymIoClockUtc              = 101
-symId SymIoClockProcess          = 102
-symId SymIoClockThread           = 103
-symId SymHandleString            = 104
-symId SymIoHandleFree            = 105
-symId SymHandleHoldsString       = 106
-symId SymIoNProcessors           = 107
-symId SymStrConcat               = 109
-symId SymStrPutS                 = 110
-symId SymStrPutC                 = 111
-symId SymStrPutI                 = 112
-symId SymStrPutU                 = 113
-symId SymStrPutD                 = 114
-symId SymStrPutB                 = 115
-symId SymIoPipeOpen              = 116
-symId SymIoPipeClose             = 117
-symId SymIoGrant                 = 118
-symId SymIoJobs                  = 119
-
 ||| Decode a canonical wire ID.
 public export
 symFromId : Nat -> Maybe BuiltinSym
@@ -484,128 +366,137 @@ symFromId 118 = Just SymIoGrant
 symFromId 119 = Just SymIoJobs
 symFromId _   = Nothing
 
+||| A symbol has exactly one encoding, and the decoder must recognize it.
+public export
+symbolTag : (s : BuiltinSym) -> Subset Nat (\i => symFromId i = Just s)
+symbolTag SymIoPutStr                  = Element 0 Refl
+symbolTag SymIoPutChar                 = Element 1 Refl
+symbolTag SymIoPutS                    = Element 2 Refl
+symbolTag SymExit                      = Element 3 Refl
+symbolTag SymStrLength                 = Element 4 Refl
+symbolTag SymStrBytesLength            = Element 5 Refl
+symbolTag SymStrScalarBytes            = Element 6 Refl
+symbolTag SymStrFreeze                 = Element 7 Refl
+symbolTag SymBigAdd                    = Element 8 Refl
+symbolTag SymBigCmp                    = Element 9 Refl
+symbolTag SymNatFromBig                = Element 10 Refl
+symbolTag SymToInt                     = Element 11 Refl
+symbolTag SymBigSub                    = Element 16 Refl
+symbolTag SymBigMul                    = Element 17 Refl
+symbolTag SymBigDiv                    = Element 18 Refl
+symbolTag SymBigMod                    = Element 19 Refl
+symbolTag SymBigNeg                    = Element 20 Refl
+symbolTag SymBigAnd                    = Element 21 Refl
+symbolTag SymBigOr                     = Element 22 Refl
+symbolTag SymBigXor                    = Element 23 Refl
+symbolTag SymBigShl                    = Element 24 Refl
+symbolTag SymBigShr                    = Element 25 Refl
+symbolTag SymBigFromDouble             = Element 26 Refl
+symbolTag SymBigToDouble               = Element 27 Refl
+symbolTag SymBigFromStr                = Element 28 Refl
+symbolTag SymStrHead                   = Element 29 Refl
+symbolTag SymStrTail                   = Element 30 Refl
+symbolTag SymStrIndex                  = Element 31 Refl
+symbolTag SymStrReverse                = Element 32 Refl
+symbolTag SymStrSubstr                 = Element 33 Refl
+symbolTag SymStrCmp                    = Element 34 Refl
+symbolTag SymStrToInt                  = Element 35 Refl
+symbolTag SymStrToDouble               = Element 36 Refl
+symbolTag SymIoGetLine                 = Element 37 Refl
+symbolTag SymIoGetByte                 = Element 38 Refl
+symbolTag SymIoPutU                    = Element 39 Refl
+symbolTag SymIoPutF64                  = Element 40 Refl
+symbolTag SymIoPutBig                  = Element 41 Refl
+symbolTag SymBigFromIntS               = Element 42 Refl
+symbolTag SymBigFromIntU               = Element 43 Refl
+symbolTag SymBigToInt                  = Element 44 Refl
+symbolTag SymIoArgCount                = Element 45 Refl
+symbolTag SymIoArg                     = Element 46 Refl
+symbolTag SymBigPred                   = Element 47 Refl
+symbolTag SymSmallWord                 = Element 48 Refl
+symbolTag SymStrScalarAt               = Element 49 Refl
+symbolTag SymStrDropBytes              = Element 50 Refl
+symbolTag SymIoStrerror                = Element 51 Refl
+symbolTag SymIoBufferCopy              = Element 52 Refl
+symbolTag SymIoBufferSetString         = Element 53 Refl
+symbolTag SymIoBufferGetString         = Element 54 Refl
+symbolTag SymIoReadBytes               = Element 55 Refl
+symbolTag SymIoWriteBytes              = Element 56 Refl
+symbolTag SymIoEof                     = Element 57 Refl
+symbolTag SymIoFileOpen                = Element 58 Refl
+symbolTag SymIoFileClose               = Element 59 Refl
+symbolTag SymIoFileError               = Element 60 Refl
+symbolTag SymIoFileErrno               = Element 61 Refl
+symbolTag SymIoFileReadLine            = Element 62 Refl
+symbolTag SymIoFileReadChars           = Element 63 Refl
+symbolTag SymIoFileReadChar            = Element 64 Refl
+symbolTag SymIoFileWriteLine           = Element 65 Refl
+symbolTag SymIoFileFlush               = Element 66 Refl
+symbolTag SymIoFileSeekLine            = Element 67 Refl
+symbolTag SymIoFileRemove              = Element 68 Refl
+symbolTag SymIoFileSize                = Element 69 Refl
+symbolTag SymIoFilePoll                = Element 70 Refl
+symbolTag SymIoFileIsTty               = Element 71 Refl
+symbolTag SymIoFileTime                = Element 72 Refl
+symbolTag SymHandleFileTimeAtimeSec    = Element 73 Refl
+symbolTag SymHandleFileTimeAtimeNsec   = Element 74 Refl
+symbolTag SymHandleFileTimeMtimeSec    = Element 75 Refl
+symbolTag SymHandleFileTimeMtimeNsec   = Element 76 Refl
+symbolTag SymHandleFileTimeCtimeSec    = Element 77 Refl
+symbolTag SymHandleFileTimeCtimeNsec   = Element 78 Refl
+symbolTag SymIoFileChmod               = Element 79 Refl
+symbolTag SymIoDirCurrent              = Element 80 Refl
+symbolTag SymIoDirChange               = Element 81 Refl
+symbolTag SymIoDirCreate               = Element 82 Refl
+symbolTag SymIoDirRemove               = Element 83 Refl
+symbolTag SymIoDirOpen                 = Element 84 Refl
+symbolTag SymIoDirClose                = Element 85 Refl
+symbolTag SymIoDirEntry                = Element 86 Refl
+symbolTag SymIoEnvGet                  = Element 87 Refl
+symbolTag SymIoEnvPair                 = Element 88 Refl
+symbolTag SymIoEnvSet                  = Element 89 Refl
+symbolTag SymIoEnvUnset                = Element 90 Refl
+symbolTag SymIoSleep                   = Element 91 Refl
+symbolTag SymIoUsleep                  = Element 92 Refl
+symbolTag SymIoTime                    = Element 93 Refl
+symbolTag SymIoPid                     = Element 94 Refl
+symbolTag SymIoTermRaw                 = Element 95 Refl
+symbolTag SymIoTermReset               = Element 96 Refl
+symbolTag SymIoTermCols                = Element 97 Refl
+symbolTag SymIoTermLines               = Element 98 Refl
+symbolTag SymIoErrno                   = Element 99 Refl
+symbolTag SymIoClockMonotonic          = Element 100 Refl
+symbolTag SymIoClockUtc                = Element 101 Refl
+symbolTag SymIoClockProcess            = Element 102 Refl
+symbolTag SymIoClockThread             = Element 103 Refl
+symbolTag SymHandleString              = Element 104 Refl
+symbolTag SymIoHandleFree              = Element 105 Refl
+symbolTag SymHandleHoldsString         = Element 106 Refl
+symbolTag SymIoNProcessors             = Element 107 Refl
+symbolTag SymStrConcat                 = Element 109 Refl
+symbolTag SymStrPutS                   = Element 110 Refl
+symbolTag SymStrPutC                   = Element 111 Refl
+symbolTag SymStrPutI                   = Element 112 Refl
+symbolTag SymStrPutU                   = Element 113 Refl
+symbolTag SymStrPutD                   = Element 114 Refl
+symbolTag SymStrPutB                   = Element 115 Refl
+symbolTag SymIoPipeOpen                = Element 116 Refl
+symbolTag SymIoPipeClose               = Element 117 Refl
+symbolTag SymIoGrant                   = Element 118 Refl
+symbolTag SymIoJobs                    = Element 119 Refl
+
+public export
+symId : BuiltinSym -> Nat
+symId s = let Element i _ = symbolTag s in i
+
+public export
+0 symIdRoundtrip : (s : BuiltinSym) -> symFromId (symId s) = Just s
+symIdRoundtrip s with (symbolTag s)
+  _ | Element _ ok = ok
+
 public export
 Eq BuiltinSym where
   a == b = symId a == symId b
-
-||| Every builtin decodes to itself.
-public export
-symIdRoundtrip : (s : BuiltinSym) -> symFromId (symId s) = Just s
-symIdRoundtrip SymIoPutStr                = Refl
-symIdRoundtrip SymIoPutChar               = Refl
-symIdRoundtrip SymIoPutS                  = Refl
-symIdRoundtrip SymExit                    = Refl
-symIdRoundtrip SymStrLength               = Refl
-symIdRoundtrip SymStrBytesLength          = Refl
-symIdRoundtrip SymStrScalarBytes          = Refl
-symIdRoundtrip SymStrFreeze               = Refl
-symIdRoundtrip SymBigAdd                  = Refl
-symIdRoundtrip SymBigCmp                  = Refl
-symIdRoundtrip SymNatFromBig              = Refl
-symIdRoundtrip SymToInt                   = Refl
-symIdRoundtrip SymBigSub                  = Refl
-symIdRoundtrip SymBigMul                  = Refl
-symIdRoundtrip SymBigDiv                  = Refl
-symIdRoundtrip SymBigMod                  = Refl
-symIdRoundtrip SymBigNeg                  = Refl
-symIdRoundtrip SymBigAnd                  = Refl
-symIdRoundtrip SymBigOr                   = Refl
-symIdRoundtrip SymBigXor                  = Refl
-symIdRoundtrip SymBigShl                  = Refl
-symIdRoundtrip SymBigShr                  = Refl
-symIdRoundtrip SymBigFromDouble           = Refl
-symIdRoundtrip SymBigToDouble             = Refl
-symIdRoundtrip SymBigFromStr              = Refl
-symIdRoundtrip SymStrHead                 = Refl
-symIdRoundtrip SymStrTail                 = Refl
-symIdRoundtrip SymStrIndex                = Refl
-symIdRoundtrip SymStrReverse              = Refl
-symIdRoundtrip SymStrSubstr               = Refl
-symIdRoundtrip SymStrCmp                  = Refl
-symIdRoundtrip SymStrToInt                = Refl
-symIdRoundtrip SymStrToDouble             = Refl
-symIdRoundtrip SymIoGetLine               = Refl
-symIdRoundtrip SymIoGetByte               = Refl
-symIdRoundtrip SymIoPutU                  = Refl
-symIdRoundtrip SymIoPutF64                = Refl
-symIdRoundtrip SymIoPutBig                = Refl
-symIdRoundtrip SymBigFromIntS             = Refl
-symIdRoundtrip SymBigFromIntU             = Refl
-symIdRoundtrip SymBigToInt                = Refl
-symIdRoundtrip SymIoArgCount              = Refl
-symIdRoundtrip SymIoArg                   = Refl
-symIdRoundtrip SymBigPred                 = Refl
-symIdRoundtrip SymSmallWord               = Refl
-symIdRoundtrip SymStrScalarAt             = Refl
-symIdRoundtrip SymStrDropBytes            = Refl
-symIdRoundtrip SymIoStrerror              = Refl
-symIdRoundtrip SymIoBufferCopy            = Refl
-symIdRoundtrip SymIoBufferSetString       = Refl
-symIdRoundtrip SymIoBufferGetString       = Refl
-symIdRoundtrip SymIoReadBytes             = Refl
-symIdRoundtrip SymIoWriteBytes            = Refl
-symIdRoundtrip SymIoEof                   = Refl
-symIdRoundtrip SymIoFileOpen              = Refl
-symIdRoundtrip SymIoFileClose             = Refl
-symIdRoundtrip SymIoFileError             = Refl
-symIdRoundtrip SymIoFileErrno             = Refl
-symIdRoundtrip SymIoFileReadLine          = Refl
-symIdRoundtrip SymIoFileReadChars         = Refl
-symIdRoundtrip SymIoFileReadChar          = Refl
-symIdRoundtrip SymIoFileWriteLine         = Refl
-symIdRoundtrip SymIoFileFlush             = Refl
-symIdRoundtrip SymIoFileSeekLine          = Refl
-symIdRoundtrip SymIoFileRemove            = Refl
-symIdRoundtrip SymIoFileSize              = Refl
-symIdRoundtrip SymIoFilePoll              = Refl
-symIdRoundtrip SymIoFileIsTty             = Refl
-symIdRoundtrip SymIoFileTime              = Refl
-symIdRoundtrip SymHandleFileTimeAtimeSec  = Refl
-symIdRoundtrip SymHandleFileTimeAtimeNsec = Refl
-symIdRoundtrip SymHandleFileTimeMtimeSec  = Refl
-symIdRoundtrip SymHandleFileTimeMtimeNsec = Refl
-symIdRoundtrip SymHandleFileTimeCtimeSec  = Refl
-symIdRoundtrip SymHandleFileTimeCtimeNsec = Refl
-symIdRoundtrip SymIoFileChmod             = Refl
-symIdRoundtrip SymIoDirCurrent            = Refl
-symIdRoundtrip SymIoDirChange             = Refl
-symIdRoundtrip SymIoDirCreate             = Refl
-symIdRoundtrip SymIoDirRemove             = Refl
-symIdRoundtrip SymIoDirOpen               = Refl
-symIdRoundtrip SymIoDirClose              = Refl
-symIdRoundtrip SymIoDirEntry              = Refl
-symIdRoundtrip SymIoEnvGet                = Refl
-symIdRoundtrip SymIoEnvPair               = Refl
-symIdRoundtrip SymIoEnvSet                = Refl
-symIdRoundtrip SymIoEnvUnset              = Refl
-symIdRoundtrip SymIoSleep                 = Refl
-symIdRoundtrip SymIoUsleep                = Refl
-symIdRoundtrip SymIoTime                  = Refl
-symIdRoundtrip SymIoPid                   = Refl
-symIdRoundtrip SymIoTermRaw               = Refl
-symIdRoundtrip SymIoTermReset             = Refl
-symIdRoundtrip SymIoTermCols              = Refl
-symIdRoundtrip SymIoTermLines             = Refl
-symIdRoundtrip SymIoErrno                 = Refl
-symIdRoundtrip SymIoClockMonotonic        = Refl
-symIdRoundtrip SymIoClockUtc              = Refl
-symIdRoundtrip SymIoClockProcess          = Refl
-symIdRoundtrip SymIoClockThread           = Refl
-symIdRoundtrip SymHandleString            = Refl
-symIdRoundtrip SymIoHandleFree            = Refl
-symIdRoundtrip SymHandleHoldsString       = Refl
-symIdRoundtrip SymIoNProcessors           = Refl
-symIdRoundtrip SymStrConcat               = Refl
-symIdRoundtrip SymStrPutS                 = Refl
-symIdRoundtrip SymStrPutC                 = Refl
-symIdRoundtrip SymStrPutI                 = Refl
-symIdRoundtrip SymStrPutU                 = Refl
-symIdRoundtrip SymStrPutD                 = Refl
-symIdRoundtrip SymStrPutB                 = Refl
-symIdRoundtrip SymIoPipeOpen              = Refl
-symIdRoundtrip SymIoPipeClose             = Refl
-symIdRoundtrip SymIoGrant                 = Refl
-symIdRoundtrip SymIoJobs                  = Refl
 
 -- Compact ABI descriptor builders for canonical runtime symbols
 

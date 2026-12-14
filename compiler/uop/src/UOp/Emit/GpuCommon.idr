@@ -387,21 +387,31 @@ public export
 maxGpuUint32 : Nat
 maxGpuUint32 = 4294967295
 
-||| A resolved launch axis is a constant or a root argument divided by the
-||| group size. Empty axes are valid. Unknown axes fail during extraction.
+||| An empty range produces no array elements, but a scalar function
+||| still returns through the leader of its first block.
 public export
-data GridAxisRule = AxisConst Nat | AxisParamDiv Nat Nat
+data EmptyAxis = SkipAxis | KeepLeader
+
+emptyGroups : EmptyAxis -> Nat
+emptyGroups SkipAxis = 0
+emptyGroups KeepLeader = 1
+
+public export
+data GridAxisRule = AxisConst Nat | AxisParamDiv Nat Nat EmptyAxis
 
 public export
 Eq GridAxisRule where
   AxisConst a        == AxisConst b        = a == b
-  AxisParamDiv s1 d1 == AxisParamDiv s2 d2 = s1 == s2 && d1 == d2
+  AxisParamDiv s d x == AxisParamDiv t e y = s == t && d == e && emptyGroups x == emptyGroups y
   _                  == _                  = False
 
 public export
 formatGridAxisRule : GridAxisRule -> String
 formatGridAxisRule (AxisConst n)       = "const:" ++ show n
-formatGridAxisRule (AxisParamDiv sl d) = "param:" ++ show sl ++ ":div:" ++ show d
+formatGridAxisRule (AxisParamDiv sl d empty) =
+  "param:" ++ show sl ++ ":div:" ++ show d ++ case empty of
+    SkipAxis => ""
+    KeepLeader => ":min:1"
 
 public export
 Show GridAxisRule where
@@ -451,13 +461,13 @@ public export
 rowPartialCount : Nat -> Nat
 rowPartialCount bx = natDiv bx 32
 
--- Keep the induction site with the bound it supplied. Rediscovering a
+-- Keep the induction site with the grid it supplied. Rediscovering a
 -- dimension from the enclosing region loses serial loops in the nest.
 public export
 record ElementAxis where
   constructor MkElementAxis
   site : UOpId
-  bound : AffineBound
+  grid : GridAxisRule
   width : Nat
 
 ||| The implementation and its grid are inseparable. A cooperative dispatch
@@ -485,9 +495,13 @@ launchModeName (MapElement1D _)       = "element_1d"
 launchModeName (MapElement2D _ _)     = "element_2d"
 launchModeName MapScalar              = "scalar"
 
-ruleForExtent : AffineBound -> Nat -> GridAxisRule
-ruleForExtent (BoundNat n)  d = AxisConst (if n == 0 then 0 else natCeilDiv n (max 1 d))
-ruleForExtent (BoundArg sl) d = AxisParamDiv sl (max 1 d)
+groupCount : EmptyAxis -> Nat -> Nat -> Nat
+groupCount empty Z _ = emptyGroups empty
+groupCount _ n d = natCeilDiv n (max 1 d)
+
+ruleForExtent : EmptyAxis -> AffineBound -> Nat -> GridAxisRule
+ruleForExtent empty (BoundNat n)  d = AxisConst (groupCount empty n d)
+ruleForExtent empty (BoundArg sl) d = AxisParamDiv sl (max 1 d) empty
 
 public export
 launchGridRules : LaunchMapping -> (GridAxisRule, GridAxisRule, GridAxisRule)
@@ -496,15 +510,15 @@ launchGridRules (MapTiledMma plan) =
              CkOnlineVocabStage1 numChunks _ _ _ _ _ _ _ _ => numChunks
              _                                           => natCeilDiv plan.cols plan.sched.tileN
   in (AxisConst gx, AxisConst (natCeilDiv plan.rows plan.sched.tileM), AxisConst 1)
-launchGridRules (MapGroupPerRow ext _ _ _ _)    = (ruleForExtent ext 1, AxisConst 1, AxisConst 1)
+launchGridRules (MapGroupPerRow ext _ _ _ _)    = (ruleForExtent SkipAxis ext 1, AxisConst 1, AxisConst 1)
 launchGridRules (MapSingleGroup {})         = (AxisConst 1, AxisConst 1, AxisConst 1)
-launchGridRules (MapWarpPerRow ext wpg _ _ _) = (ruleForExtent ext wpg, AxisConst 1, AxisConst 1)
+launchGridRules (MapWarpPerRow ext wpg _ _ _) = (ruleForExtent SkipAxis ext wpg, AxisConst 1, AxisConst 1)
 -- A single result needs one group even when the input is empty. Additional
 -- groups would each produce a partial sum with no consumer to merge them.
 launchGridRules (MapGlobalReduce {})        = (AxisConst 1, AxisConst 1, AxisConst 1)
-launchGridRules (MapElement1D x) = (ruleForExtent x.bound x.width, AxisConst 1, AxisConst 1)
+launchGridRules (MapElement1D x) = (x.grid, AxisConst 1, AxisConst 1)
 launchGridRules (MapElement2D y x) =
-  (ruleForExtent x.bound x.width, ruleForExtent y.bound y.width, AxisConst 1)
+  (x.grid, y.grid, AxisConst 1)
 launchGridRules MapScalar                   = (AxisConst 1, AxisConst 1, AxisConst 1)
 
 public export
@@ -703,13 +717,12 @@ evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage) _ _) args =
 
     evalAxis : String -> GridAxisRule -> Either LaunchError Nat
     evalAxis _  (AxisConst n)  = Right n
-    evalAxis ax (AxisParamDiv sl d) =
+    evalAxis ax (AxisParamDiv sl d empty) =
       case nthList sl args of
         Just (IntArg _ _ v) =>
           if v < 0 then Left (ErrNegativeExtent sl v)
-          else if v == 0 then Right 0
           else if v > maxI then Left (ErrGridOverflow ax (cast v))
-          else Right (natCeilDiv (cast v) (max 1 d))
+          else Right (groupCount empty (cast v) d)
         _ => Left (ErrMissingParam sl)
 
     checkThreads : String -> Nat -> Nat -> Either LaunchError ()
@@ -798,7 +811,7 @@ export
 -- Static manifest columns accompany the full rule, including parameter slots.
 staticGridDim : GridAxisRule -> Nat
 staticGridDim (AxisConst n)      = n
-staticGridDim (AxisParamDiv _ _) = 0
+staticGridDim (AxisParamDiv _ _ _) = 0
 
 export
 (.gridX) : GpuKernelSpec -> Nat
@@ -1167,13 +1180,16 @@ footprints fg ig root scratch written launch partitioned =
     immutable : SM.SortedMap RegionId UOpId -> UOpId -> List UOpId -> Maybe Access
     immutable counts buf ix = do
       let view = SM.lookup buf ig.views
-      Right (Address raw off origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
+      Right (Address raw origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
       slot <- rootSlotM ig root Borrow raw
       TArray _ t <- findValueTyM ig raw | _ => Nothing
       case view of
-        Nothing => VectorAt (AtSlot slot) t <$> coord counts off
+        Nothing => case origins of
+          [] => Just (VectorAt (AtSlot slot) t (Point (FixedIndex 0)))
+          [i] => VectorAt (AtSlot slot) t <$> coord counts i
+          _ => Nothing
         Just v => do
-          starts <- traverse value (off :: origins)
+          starts <- traverse value origins
           axes <- traverse (\(e,i,s) => [| (,,) (coord counts i) (value e) (value s) |]) (zip v.extents terms)
           pure (ViewAt slot t starts axes)
 
@@ -1550,14 +1566,19 @@ elementLaunch fg ig writes bx = do
           i <- findRgnM ig body >>= singleInduction
           guard (all (\w => w.common == Just i) writes)
           pure (map (onePerRow ext) writes)
-      pure (MapElement1D (MkElementAxis a.nodeId ext width), shapes)
+      pure (MapElement1D (axis a ext width), shapes)
     [a, b] => do
       shapes <- checkRows fg ig writes a b
       r <- extent elementWidth a
       c <- extent elementWidth b
-      pure (MapElement2D (MkElementAxis a.nodeId r elementWidth) (MkElementAxis b.nodeId c elementWidth), shapes)
+      pure (MapElement2D (axis a r elementWidth) (axis b c elementWidth), shapes)
     _ => Nothing
   where
+    axis : UOpNode -> AffineBound -> Nat -> ElementAxis
+    axis n extent width =
+      let empty = if ig.hasImplicitOut then KeepLeader else SkipAxis
+      in MkElementAxis n.nodeId (ruleForExtent empty extent width) width
+
     rank : UOpNode -> Maybe (Nat, UOpNode)
     rank n = go (S (length fg.regions)) n.home 0
       where
