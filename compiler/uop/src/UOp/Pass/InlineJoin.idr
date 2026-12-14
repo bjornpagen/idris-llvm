@@ -203,7 +203,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                                 case kc of
                                                   Nothing => writeSTRef mOkRef False
                                                   Just (sid, cid, flds) => do
-                                                    let armR = lookupSwitchArm arms defR (cast cid)
+                                                    let armR = dispatch (cast cid) arms defR
                                                     used <- testBitST usedArms armR
                                                     ifST (used || armR == fg.root) (writeSTRef mOkRef False) (do
                                                       marn <- lookupST rm armR

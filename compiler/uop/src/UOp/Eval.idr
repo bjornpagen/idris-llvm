@@ -622,6 +622,12 @@ expandConFields mask idx inits h = go (S (length inits + 64)) mask idx inits h
 
 -- Exact pure ALU, Cast, Guard, and External Runtime evaluation
 
+switchValue : Val -> Maybe Integer
+switchValue (VBits w s raw) = switchKey (CBits w s raw)
+switchValue (VBool b) = switchKey (CBool b)
+switchValue (VChar c) = switchKey (CChar c)
+switchValue _ = Nothing
+
 public export
 constToVal : ConstVal -> Val
 constToVal CUnit           = VUnit
@@ -1350,18 +1356,10 @@ mutual
           InstSwitch arms defR =>
             case demandVals nodeBound fg tn.src env h of
               Left f => OutFault f h
-              Right ([VBits w s raw], env1) =>
-                let k = interpBits w s raw
-                    target = fromMaybe defR (lookup k arms)
-                in evalRegion fuel prog fg target [] env1 h
-              Right ([VBool b], env1) =>
-                let k : Integer = if b then 1 else 0
-                    target = fromMaybe defR (lookup k arms)
-                in evalRegion fuel prog fg target [] env1 h
-              Right ([VChar c], env1) =>
-                let k : Integer = cast (ord c)
-                    target = fromMaybe defR (lookup k arms)
-                in evalRegion fuel prog fg target [] env1 h
+              Right ([value], env1) =>
+                case switchValue value of
+                  Just k => evalRegion fuel prog fg (dispatch k arms defR) [] env1 h
+                  Nothing => OutFault (FaultTypeError "switch expects int/bool/char") h
               Right _ => OutFault (FaultTypeError "switch expects int/bool/char") h
           InstTailCall _ calleeNm =>
             case (lookupFnGraph calleeNm prog, demandVals nodeBound fg tn.src env h) of

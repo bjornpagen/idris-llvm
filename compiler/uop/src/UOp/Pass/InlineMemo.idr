@@ -46,7 +46,7 @@ hasSharedCapBetweenST : STTable s UOpNode -> List (UOpId, BlockArg) -> List UOpI
 hasSharedCapBetweenST nm caps stmts si fi = do
   let between = take (minus fi (S si)) (drop (S si) stmts)
   anyListST (\(cap, a) =>
-    ifST (isManagedValueTy a.argTy)
+    ifST (not (independentValue a.argTy))
       (anyListST (\sv => do ms <- lookupST nm sv; pure (maybe False (\sn => elem cap sn.src) ms)) between)
       (pure False)) caps
 

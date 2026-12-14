@@ -176,7 +176,7 @@ foldConstSwitchesST fg0 =
               (InstSwitch arms defR, [scId]) => do
                 msc <- lookupST nm scId
                 whenJustST (msc >>= switchConstKey) (\kv => do
-                  let chosen = lookupSwitchArm arms defR kv
+                  let chosen = dispatch kv arms defR
                   whenST (chosen /= rn.rgnId && chosen /= g.root) (do
                     mcr <- lookupST rm chosen
                     whenJustST mcr (\cr => whenST (null cr.args) (writeSTRef foundRef (Just (rn, cr))))))

@@ -169,11 +169,10 @@ observesParts st slot cid fields site = do
   let k = length (takeWhile (/= slot.formal) site.src)
   Just (TSum s, mode) <- pure (map argSpec (nthList k root.args)) | _ => pure False
   True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
-  Just arm <- pure (case info.switchParamIdx of
-    Just i => if i == k then Just (switchArmFor sw (cast cid)) else Nothing
-    Nothing => case (slot.mode, f.regions, sw.instr) of
-      (Borrow, [_], InstTailCall _ _) => Just f.root
-      _ => Nothing) | Nothing => pure False
+  Just arm <- pure (case (info.switchParamIdx, sw.instr) of
+    (Just i, InstSwitch arms fall) => if i == k then Just (dispatch (cast cid) arms fall) else Nothing
+    (Nothing, InstTailCall _ _) => if slot.mode == Borrow && length f.regions == 1 then Just f.root else Nothing
+    _ => Nothing) | Nothing => pure False
   Just plan <- canPeelArmST f arm k s cid fields (site.op == OpCall) True
     | Nothing => pure False
   pure (null plan.substitutions || all (respectsOwners plan) plan.armNodes)

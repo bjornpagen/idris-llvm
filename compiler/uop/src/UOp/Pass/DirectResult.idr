@@ -18,6 +18,7 @@ import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
 import UOp.Pass.InlineGraph
 import UOp.Pass.StaticPromote
+import UOp.Pass.Tail
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
@@ -124,7 +125,7 @@ caseArms g root p call tag = do
   sw <- lookupNode root.term g.nodes
   InstSwitch as def <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag] && all (\n => n.nodeId == root.term || not (elem tag n.src)) g.nodes)
-  let targets = map (\e => lookupSwitchArm as def (cast e.ctor)) p.exits
+  let targets = map (\e => dispatch (cast e.ctor) as def) p.exits
   guard (length (nub targets) == length targets && S (length targets) == length g.regions)
   traverse arm (zip p.exits targets)
   where
@@ -277,7 +278,7 @@ checkDirectReturns (CheckedReturns promised) m =
           case form of
             ScalarWorker => Right ()
             ClosedLoop =>
-              if any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse]) g.nodes
+              if not (isClosedLoop g)
                 then Left (name ++ " lost its closed scalar loop after frame lowering")
                 else Right ()
         TransferFields sid =>

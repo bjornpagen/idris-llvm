@@ -60,6 +60,14 @@ data ConstVal : Type where
   CEmptyBuilder : ConstVal
   CNullToken    : ConstVal
 
+||| Dispatch observes the represented value, including the sign bit.
+public export
+switchKey : ConstVal -> Maybe Integer
+switchKey (CBits w s raw) = Just (interpBits w s raw)
+switchKey (CBool b) = Just (if b then 1 else 0)
+switchKey (CChar c) = Just (cast (ord c))
+switchKey _ = Nothing
+
 public export
 nonZeroLiteral : ConstVal -> Bool
 nonZeroLiteral (CBits w _ n) = maskBits w n /= 0

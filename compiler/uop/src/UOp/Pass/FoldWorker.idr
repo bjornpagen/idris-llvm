@@ -198,11 +198,15 @@ summarizeProducer g spec index name = do
   (_, out) <- foldlM (lower op) (definitionCapacity g, []) nodes
   let worker = normalizeDenseIds ({ fnName := name, retTy := spec.result,
                                     nodes := reverse out, regions := map update g.regions } g)
-  case op of
-    AluAdd => case affineLoop w sign worker of
-      Just loop => pure (loop, ClosedLoop)
-      Nothing => pure (worker, ScalarWorker)
-    _ => pure (worker, ScalarWorker)
+  -- A single-use result needs only the ordinary accumulator. Repeated
+  -- child occurrences can instead require a changing coefficient.
+  case closeWordFold spec.combine worker of
+    Just loop => pure (loop, ClosedLoop)
+    Nothing => case op of
+      AluAdd => case affineLoop w sign worker of
+        Just loop => pure (loop, ClosedLoop)
+        Nothing => pure (worker, ScalarWorker)
+      _ => pure (worker, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True

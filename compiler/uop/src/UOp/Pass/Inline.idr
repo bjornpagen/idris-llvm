@@ -120,7 +120,8 @@ peel env scope caller cal info site known = do
     | Nothing => pure Nothing
   Just root <- pure (fastRootRegion cal) | Nothing => pure Nothing
   Just sw <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
-  let r = switchArmFor sw (cast cid)
+  InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
+  let r = dispatch (cast cid) arms fall
   candidate <- canPeelArmST cal r k sid cid fields (site.op == OpCall) False
   plan <- preserveFieldOwners env caller site arg candidate
   pure (map (Arm cid r) plan)

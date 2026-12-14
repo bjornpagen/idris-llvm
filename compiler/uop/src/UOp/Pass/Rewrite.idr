@@ -408,7 +408,7 @@ mutual
         msn <- lookupNatMap st.nodes scrut
         case msn >>= switchConstKey of
           Just k => do
-            let targetArm = lookupSwitchArm arms defR k
+            let targetArm = dispatch k arms defR
             Just armRn <- lookupNatMap st.rgns targetArm | Nothing => finalizeRgnST curR keptRev1 termId st
             Right body <- pure (orderedSpine armRn) | Left _ => finalizeRgnST curR keptRev1 termId st
             ifST (not (null armRn.args)) (finalizeRgnST curR keptRev1 termId st) (do

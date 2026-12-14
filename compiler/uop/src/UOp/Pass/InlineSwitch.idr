@@ -57,8 +57,8 @@ checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn = do
   Just TBool <- lookupValueTyST nm ps cond | _ => pure Nothing
   -- Move exactly the two selected leaves. Leave any distinct default
   -- subtree attached, and never import captures into an isolated root.
-  let armT = lookupSwitchArm arms defR 1
-      armF = lookupSwitchArm arms defR 0
+  let armT = dispatch 1 arms defR
+      armF = dispatch 0 arms defR
   True <- pure (armT /= armF && (defR == armT || defR == armF) && not (isIsolatedKind rn.kind))
     | False => pure Nothing
   Just (rT, tnT) <- leaf armT | Nothing => pure Nothing
@@ -90,7 +90,7 @@ checkConvertibleRgnST nm ps rm hasChild sizes anchors cap rn = do
     pair (a, b) = do
       Just x <- lookupValueTyST nm ps a | Nothing => pure Nothing
       Just y <- lookupValueTyST nm ps b | Nothing => pure Nothing
-      pure (if x == y && (a == b || not (isManagedValueTy x))
+      pure (if x == y && (a == b || independentValue x)
              then Just (a, b, x) else Nothing)
 
 ||| If-convert pure-arm boolean `OpSwitch` terminators (<= 6 speculatable pure
@@ -229,7 +229,7 @@ collapseBoolSwitchesST fg =
                 Just (_, cid) => do
                   -- Folding a tag can also remove the final use of its constructor.
                   True <- discard un.src | False => pure Nothing
-                  mb <- pureBoolRet (lookupSwitchArm arms defR (cast cid))
+                  mb <- pureBoolRet (dispatch (cast cid) arms defR)
                   case mb of
                     Just bv => do id <- mkBool r bv; pure (Just id)
                     Nothing => pure Nothing
@@ -247,13 +247,13 @@ collapseBoolSwitchesST fg =
           mun <- lookupST nm u
           case mun >>= switchConstKey of
             Just k => do
-              Just bv <- pureBoolRet (lookupSwitchArm arms defR k) | Nothing => pure Nothing
+              Just bv <- pureBoolRet (dispatch k arms defR) | Nothing => pure Nothing
               map Just (mkBool r bv)
             Nothing => do
               ty <- lookupValueTyST nm ps u
               ifST (ty == Just TBool) (do
-                Just bT <- pureBoolRet (lookupSwitchArm arms defR 1) | Nothing => pure Nothing
-                Just bF <- pureBoolRet (lookupSwitchArm arms defR 0) | Nothing => pure Nothing
+                Just bT <- pureBoolRet (dispatch 1 arms defR) | Nothing => pure Nothing
+                Just bF <- pureBoolRet (dispatch 0 arms defR) | Nothing => pure Nothing
                 vT <- mkBool r bT
                 vF <- mkBool r bF
                 combineWhere r u vT vF) $ do

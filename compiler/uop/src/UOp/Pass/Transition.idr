@@ -77,7 +77,7 @@ transfers ws es g =
         Nothing => pure Nothing
         Just u => lookupST ns u
       let dest = case arg >>= matchConOrAtom of
-            Just (sid, cid) => if sid == d.sid then lookupSwitchArm d.cases d.fallback (cast cid) else d.root
+            Just (sid, cid) => if sid == d.sid then UOp.Switch.dispatch (cast cid) d.cases d.fallback else d.root
             Nothing => d.root
       -- Forwarding the same formal to the same dispatch cannot add a state.
       unlessST (g.fnName == name && actual == Just d.formal) (do
