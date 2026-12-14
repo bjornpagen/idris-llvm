@@ -13,76 +13,14 @@ import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldState
 import public UOp.Pass.FoldWorker
+import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
-import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %default total
-
--- The state starts at the base value. Every emitted constructor contributes
--- its weight once. Every skipped constructor forwards the same state.
--- Commutativity and associativity put the base and all weights in exactly
--- the same product as the original observer. No producer action is moved.
-accumulate : FnGraph -> FoldSpec -> Nat -> String -> Maybe FnGraph
-accumulate g spec idx name = do
-  [slot] <- pure spec.slots | _ => Nothing
-  guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
-  let state = definitionCapacity g
-      param = MkBlockArg state spec.result Owned
-      bind = \r => if r.rgnId == g.root then { args $= (++ [param]) } r else r
-  edits <- traverse (lower slot state) g.regions
-  let changes = concatMap snd edits
-      byId = SM.fromList changes
-      ns = mapMaybe snd changes
-      keep = \n => fromMaybe (Just n) (SM.lookup n.nodeId byId)
-  guard (any (\n => n.op == OpTailCall) ns && any (\n => n.op == OpReturn) ns)
-  guard (all (\n => directCallee n /= Just g.fnName || isJust (SM.lookup n.nodeId byId)) g.nodes)
-  pure ({ fnName := name, retTy := spec.result,
-          nodes := mapMaybe keep g.nodes, regions := map (bind . fst) edits } g)
-  where
-    sole : UOpId -> UOpId -> Bool
-    sole v owner = all (\n => n.nodeId == owner || not (elem v n.src)) g.nodes
-
-    lower : Nat -> UOpId -> RegionNode -> Maybe (RegionNode, List (UOpId, Maybe UOpNode))
-    lower slot state r = do
-      t <- lookupNode r.term g.nodes
-      let replace = \n => (n.nodeId, Just (the UOpNode n))
-          transfer = \xs => (mkTermNode r.term 0 TUnit r.rgnId xs (InstTailCall idx name)).node
-      case t.instr of
-        InstSwitch _ _ => pure (r, [])
-        InstTailCall _ dest => do
-          guard (dest == g.fnName && t.flags == 0)
-          pure (r, [replace (transfer (t.src ++ [state]))])
-        InstReturn => do
-          [v] <- pure t.src | _ => Nothing
-          node <- lookupNode v g.nodes
-          (sid, cid) <- matchConOrAtom node
-          guard (sid == spec.sid && t.flags == 0)
-          if cid == spec.baseCtor then (do
-            guard (node.op == OpConst && null node.src)
-            pure (r, [replace ({ src := [state] } t)])) else do
-            guard (cid == spec.stepCtor && node.flags == 0 && sole v r.term)
-            u <- nthList slot node.src
-            call <- lookupNode u g.nodes
-            InstCall _ dest <- pure call.instr | _ => Nothing
-            guard (dest == g.fnName && call.flags == 0 && sole u v &&
-                   length (filter (== u) node.src) == 1)
-            (c :: k :: pre) <- pure (reverse r.stmts) | _ => Nothing
-            guard (c == v && k == u && node.home == r.rgnId && call.home == r.rgnId)
-            -- When the weight is a field, use its already-established
-            -- producer operand. The recursive call has no residual value.
-            (w, binding) <- case spec.weight of
-              Fixed x => pure (u, Just (mkPureNode u 0 spec.result r.rgnId [] (InstConst x)).node)
-              Payload i => do
-                src <- nthList i node.src
-                pure (src, Nothing)
-            let stmts = reverse (if isBigAccum spec.combine then v :: pre else pre)
-            next <- rebuildNodeChecked v 0 spec.result r.rgnId [state, w] (accumInstr spec.combine)
-            pure ({ stmts := stmts } r, [(u, binding), replace next, replace (transfer (call.src ++ [v]))])
-        _ => Nothing
 
 record Request where
   constructor Fuse
@@ -139,13 +77,13 @@ record Worker where
   constructor WorkerAt
   idx : Nat
   name : String
-  seed : Maybe ConstVal
 
 record Plan where
   constructor Workers
   next : Nat
   cache : SM.SortedMap (String,String) (Maybe Worker)
-  generated : List (FnGraph, Ty, FoldForm)
+  generated : List FnGraph
+  projected : SM.SortedMap String (Maybe (Ty, FoldForm))
 
 -- Only original observation edges are candidates. Each producer and
 -- observer pair gets at most one worker, including across different callers.
@@ -158,18 +96,15 @@ select sources req plan =
     Just decided => (plan, decided)
     Nothing => case build name of
       Nothing => ({ cache := save Nothing } plan, Nothing)
-      Just (body, seed, form) =>
-        let w = Just (WorkerAt plan.next name seed)
-        in (Workers (S plan.next) (save w) ((body, req.spec.result, form) :: plan.generated), w)
+      Just (body, form) =>
+        let w = Just (WorkerAt plan.next name)
+            projected = SM.insert name (Just (req.spec.result, form)) plan.projected
+        in (Workers (S plan.next) (save w) (body :: plan.generated) projected, w)
   where
-    build : String -> Maybe (FnGraph, Maybe ConstVal, FoldForm)
+    build : String -> Maybe (FnGraph, FoldForm)
     build name = do
-      guard (isNothing (SM.lookup name sources.defs))
-      case accumulate req.producer req.spec plan.next name of
-        Just g => pure (g, Just req.spec.base, ScalarWorker)
-        Nothing => do
-          (g, form) <- summarizeProducer req.producer req.spec plan.next name
-          pure (g, Nothing, form)
+      guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
+      summarizeProducer req.producer req.spec plan.next name
 
 apply : Sources -> (Plan, List (UOpId, UOpNode), List UOpId) -> Request ->
         (Plan, List (UOpId, UOpNode), List UOpId)
@@ -178,20 +113,19 @@ apply sources (plan, edits, erased) req =
       u = req.create.nodeId
       v = req.observe.nodeId
       r = req.create.home
-      (seed, args) = case w.seed of
-        Just z => ((mkPureNode u 0 req.spec.result r [] (InstConst z)).node, req.args ++ [u])
-        Nothing => (mkUnitTombstoneNode u r, req.args)
       call = if req.observe.op == OpTailCall
-               then (mkTermNode v 0 TUnit r args (InstTailCall w.idx w.name)).node
-               else (mkStmtNode v 0 req.spec.result r args (InstCall w.idx w.name)).node
-  in (next, (u, seed) :: (v, call) :: edits, u :: erased)
+               then (mkTermNode v 0 TUnit r req.args (InstTailCall w.idx w.name)).node
+               else (mkStmtNode v 0 req.spec.result r req.args (InstCall w.idx w.name)).node
+      retire = foldl (\acc, nm => SM.insert nm Nothing acc) next.projected
+                     (req.producer.fnName :: req.foldName :: mapMaybe directCallee [req.create])
+  in ({ projected := retire } next, (v, call) :: edits, u :: erased)
 
 rewriteCaller : Sources -> (Plan, List FnGraph) -> FnGraph -> (Plan, List FnGraph)
 rewriteCaller sources (plan, done) g =
   let (p, edits, removed) = foldl (apply sources) (plan, [], []) (requests sources g)
-      node = \n => fromMaybe n (lookupAssoc n.nodeId edits)
+      node = \n => if elem n.nodeId removed then Nothing else Just (fromMaybe n (lookupAssoc n.nodeId edits))
       region = \r => retainBindings r (filter (\v => not (elem v removed)) r.stmts)
-      out = if null edits then g else { nodes $= map node, regions $= map region } g
+      out = if null edits then g else normalizeDenseIds ({ nodes $= mapMaybe node, regions $= map region } g)
   in (p, out :: done)
 
 export
@@ -201,11 +135,14 @@ synthesizeFolds tenv demands = do
       folds = SM.fromList (mapMaybe observer m.fns)
   guard (not (null folds))
   let sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
-      (plan, bodies) = foldl (rewriteCaller sources) (Workers (length m.fns) SM.empty [], []) m.fns
+      (plan, bodies) = foldl (rewriteCaller sources) (Workers (length m.fns) SM.empty [] SM.empty, []) m.fns
   guard (not (null plan.generated))
-  let generated = reverse plan.generated
-  pure ({ fns := reverseOnto (map fst generated) bodies } m,
-        map (\(g, ty, form) => (g.fnName, ty, form)) generated)
+  let all = { fns := reverseOnto (reverse plan.generated) bodies } m
+      live = retireDetached demands (\nm => isJust (SM.lookup nm plan.projected)) all
+      obligation = \f => do
+        Just (ty, form) <- SM.lookup f.fnName plan.projected | Nothing => Nothing
+        pure (f.fnName, ty, form)
+  pure (live, mapMaybe obligation live.fns)
   where
     observer : FnGraph -> Maybe (String, FoldSpec)
     observer g = do

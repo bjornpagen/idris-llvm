@@ -221,9 +221,7 @@ lower tr = do
       let names = SM.fromList (k.binders ++ ren)
       traverse (\n => do
         Just ss <- pure (traverse (\u => SM.lookup u names) n.src) | Nothing => Left err
-        Just x <- pure (rebuildNodeChecked (off + n.nodeId) n.flags n.ty ret.home ss n.instr)
-          | Nothing => Left err
-        pure x) k.code
+        pure ({nodeId := off + n.nodeId, home := ret.home, src := ss} n)) k.code
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.

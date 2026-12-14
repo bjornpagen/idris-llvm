@@ -89,10 +89,10 @@ conservativeDce fg =
   Builtin.fst (dceAndCompactFn noCallPermissions fg)
 
 -- Each occurrence contributes a call, including tail calls in nested regions.
-targetsST : STInlineEnv s -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
-targetsST env nds visit =
+targetsST : StrMap Nat -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
+targetsST names nds visit =
   forEachST nds (\nd => case directCallee nd of
-    Just nm => whenJustST (smLookup nm env.fnByName) visit
+    Just nm => whenJustST (smLookup nm names) visit
     _ => pure ())
 
 incCallCountST : STInlineEnv s -> Nat -> ST s ()
@@ -100,7 +100,7 @@ incCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe
 
 public export
 addCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-addCallCountsST env nds = targetsST env nds (incCallCountST env)
+addCallCountsST env nds = targetsST env.fnByName nds (incCallCountST env)
 
 public export
 decCallCountST : STInlineEnv s -> Nat -> ST s ()
@@ -108,7 +108,7 @@ decCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (minus (fromM
 
 public export
 subCallCountsST : STInlineEnv s -> List UOpNode -> ST s ()
-subCallCountsST env nds = targetsST env nds (decCallCountST env)
+subCallCountsST env nds = targetsST env.fnByName nds (decCallCountST env)
 
 -- A reset can require exclusive access at a Unique sum parameter. Any
 -- transitive caller may carry that obligation, even from an uncalled body.
@@ -135,26 +135,30 @@ rootWorklist env roots = do
     whenST root (do _ <- pushWorklist live i; pure ()))
   pure live
 
+indexFnsST : Nat -> List FnGraph -> ST s (STTable s FnGraph, StrMap Nat)
+indexFnsST nFns fs = do
+  fnsTbl <- newSTTable nFns
+  nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
+  idxRef   <- newSTRef (the Nat 0)
+  forEachST fs (\fg => do
+    i <- readSTRef idxRef; writeSTRef idxRef (S i)
+    insertST fnsTbl i fg
+    modifySTRef nmRef (smInsert fg.fnName i))
+  fnByName <- readSTRef nmRef
+  pure (fnsTbl, fnByName)
+
 public export
 buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
 buildInitialEnvST mod sumTbl initial originals roots = do
   let nFns = length mod.fns
-  fnsTbl   <- newSTTable nFns
+  (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
   ccTbl    <- newSTTable nFns
   fixed    <- newSTBitSet nFns
   retained <- newSTBitSet nFns
-  nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
-  idxRef   <- newSTRef (the Nat 0)
-  forEachST mod.fns (\fg => do
-    i <- readSTRef idxRef; writeSTRef idxRef (S i)
-    insertST fnsTbl i fg
-    modifySTRef nmRef (smInsert fg.fnName i))
-  fnCnt    <- readSTRef idxRef
-  fnByName <- readSTRef nmRef
   statsRef <- newSTRef initial
-  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl fnCnt fnByName fixed
+  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
                           retained ccTbl infoTbl statsRef
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
@@ -163,7 +167,7 @@ buildInitialEnvST mod sumTbl initial originals roots = do
   forEachST roots (setBitST fixed)
   forRangeST 0 nFns (\i => do
     Just fg <- lookupST fnsTbl i | Nothing => pure ()
-    targetsST env fg.nodes (\j => modifyIdTable edges i (j ::)))
+    targetsST fnByName fg.nodes (\j => modifyIdTable edges i (j ::)))
   components <- strongComponentsST edges
   retainPromisesST env edges components
   forEachST roots (setBitST retained)
@@ -224,22 +228,19 @@ cleanupAfterInlineST sumTbl fg = do
   (g6, _)    <- collapseBoolSwitchesST g5
   pure (conservativeDce g6, mCnt, j1 + j2)
 
-public export
-compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
-compactLiveFunctionsST env = do
-  let fnCnt = env.fnCount
-  live <- rootWorklist env env.fnCount
+reachableST : Nat -> STTable s FnGraph -> StrMap Nat -> STWorklist s VisitOnce -> ST s (List FnGraph)
+reachableST fnCnt table names live = do
   drainVisitOnce live (\i => do
-    Just fg <- lookupST env.fnsTbl i | Nothing => pure ()
-    targetsST env fg.nodes (\j => do _ <- pushWorklist live j; pure ()))
+    Just fg <- lookupST table i | Nothing => pure ()
+    targetsST names fg.nodes (\j => do _ <- pushWorklist live j; pure ()))
   liveVec <- newSTVec fnCnt
   forRangeST 0 fnCnt (\i => do
     True <- isVisited live i | False => pure ()
-    mfg <- lookupST env.fnsTbl i
+    mfg <- lookupST table i
     whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ()))
   liveFns <- toListSTVec liveVec
   count <- lenSTVec liveVec
-  ifST (count == fnCnt) (pure (MkUIRModule env.entryName env.sums liveFns)) (do
+  ifST (count == fnCnt) (pure liveFns) (do
     let nameMap = buildNameMap 0 liveFns smEmpty
         reidx   = map (\fg =>
                     { nodes := map (\nd =>
@@ -249,8 +250,30 @@ compactLiveFunctionsST env = do
                               Just ni => retargetCall nd ni nm nd.src
                               Nothing => nd
                           _ => nd) fg.nodes } fg) liveFns
-    pure (MkUIRModule env.entryName env.sums reidx))
+    pure reidx)
   where
     buildNameMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
     buildNameMap _ [] acc = acc
     buildNameMap i (f :: fs) acc = buildNameMap (S i) fs (smInsert f.fnName i acc)
+
+public export
+compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
+compactLiveFunctionsST env = do
+  live <- rootWorklist env env.fnCount
+  fns <- reachableST env.fnCount env.fnsTbl env.fnByName live
+  pure (MkUIRModule env.entryName env.sums fns)
+
+-- A result rewrite may retire only its private participants. Every
+-- other original body stays a root, including detached proof obligations.
+export
+retireDetached : Demands -> (String -> Bool) -> UIRModule -> UIRModule
+retireDetached owners candidate m = runST (\s => do
+  let count = length m.fns
+  (table, names) <- indexFnsST {s} count m.fns
+  live <- newVisitWorklist count
+  forRangeST 0 count (\i => do
+    Just f <- lookupST table i | Nothing => pure ()
+    unlessST (candidate f.fnName && privateBoundary owners f.fnName)
+             (do _ <- pushWorklist live i; pure ()))
+  fs <- reachableST count table names live
+  pure ({fns := fs} m))

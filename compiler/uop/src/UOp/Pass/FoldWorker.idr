@@ -181,58 +181,89 @@ data FoldForm = ScalarWorker | ClosedLoop
 export
 summarizeProducer : FnGraph -> FoldSpec -> Nat -> String -> Maybe (FnGraph, FoldForm)
 summarizeProducer g spec index name = do
-  TInt w sign <- pure spec.result | _ => Nothing
-  InstAlu op <- pure (accumInstr spec.combine) | _ => Nothing
   root <- fastRootRegion g
-  _ <- guard (g.retTy == TSum spec.sid && all (scalar . argSpec) root.args &&
-         all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args)) g.regions &&
-         all (closed g.fnName) g.nodes)
-  let calls = filter (\n => n.op == OpCall) g.nodes
-  _ <- guard (not (null calls) && any (\n => n.op == OpCon) g.nodes)
-  let edits = sharedCalls spec.weight g calls
+  _ <- guard (g.retTy == TSum spec.sid &&
+         all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args)) g.regions)
+  let whole = not (isBigAccum spec.combine) && all (scalar . argSpec) root.args &&
+              all (closed g.fnName) g.nodes
+      calls = filter (\n => n.op == OpCall && directCallee n == Just g.fnName) g.nodes
+  _ <- guard (not (null calls) && any (\n => n.op == OpCon) g.nodes && (whole || length spec.slots == 1))
+  -- A general producer keeps its spine, including every original guard,
+  -- read and unobserved call. Only its actual result cells are projected.
+  let defs = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
+      results = SM.fromList (map (\u => (u, ())) (concatMap (.src) (filter (\n => n.op == OpReturn) g.nodes)))
+      selected = \n => whole || isJust (SM.lookup n.nodeId results)
+      edits = if whole then sharedCalls spec.weight g calls else []
       keep = \u => isNothing (lookupAssoc u edits)
       use = \u => fromMaybe u (lookupAssoc u edits)
       spine = \u => keep u && any (\n => n.nodeId == u) calls
-      update = \r => { stmts $= filter spine } r
+      update = \r => if whole then { stmts $= filter spine } r else r
       nodes = map (\n => { src $= map use } n) (filter (keep . (.nodeId)) g.nodes)
-  (_, out) <- foldlM (lower op) (definitionCapacity g, []) nodes
-  let worker = normalizeDenseIds ({ fnName := name, retTy := spec.result,
-                                    nodes := reverse out, regions := map update g.regions } g)
+  (_, out) <- foldlM (lower whole defs selected) (definitionCapacity g, []) nodes
+  let worker = { fnName := name, retTy := spec.result,
+                 nodes := reverse out, regions := map update g.regions } g
   -- A single-use result needs only the ordinary accumulator. Repeated
   -- child occurrences can instead require a changing coefficient.
-  case closeWordFold spec.combine worker of
-    Just loop => pure (loop, ClosedLoop)
-    Nothing => case op of
-      AluAdd => case affineLoop w sign worker of
-        Just loop => pure (loop, ClosedLoop)
-        Nothing => pure (worker, ScalarWorker)
-      _ => pure (worker, ScalarWorker)
+  case closeFold spec.combine spec.base worker of
+    Just loop => pure (loop, if isClosedLoop loop then ClosedLoop else ScalarWorker)
+    Nothing => do
+      _ <- guard whole
+      let body = normalizeDenseIds worker
+      case (spec.result, accumInstr spec.combine) of
+        (TInt w sign, InstAlu AluAdd) => case affineLoop w sign body of
+          Just loop => pure (loop, ClosedLoop)
+          Nothing => pure (body, ScalarWorker)
+        _ => pure (body, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True
     scalar (TBool, Owned) = True
     scalar _ = False
 
-    lower : AluOp -> (Nat, List UOpNode) -> UOpNode -> Maybe (Nat, List UOpNode)
-    lower op (next, acc) n = do
+    lower : Bool -> SM.SortedMap UOpId UOpNode -> (UOpNode -> Bool) ->
+            (Nat, List UOpNode) -> UOpNode -> Maybe (Nat, List UOpNode)
+    lower whole defs selected (next, acc) n = do
       let emit = \node => Just (next, node :: acc)
           constant = \u, x => (mkPureNode u 0 spec.result n.home [] (InstConst x)).node
       case n.instr of
-        InstConst (CAtom s c) => do
+        InstConst (CAtom s c) => if not whole then emit n else do
           _ <- guard (s == spec.sid && c == spec.baseCtor)
           emit (constant n.nodeId spec.base)
-        InstCall _ _ => emit (mkStmtNode n.nodeId 0 spec.result n.home n.src (InstCall index name)).node
-        InstCon s c 0 => do
-          _ <- guard (s == spec.sid && c == spec.stepCtor)
+        InstCall _ callee => if callee == g.fnName then do
+            _ <- guard (n.flags == 0)
+            emit (mkStmtNode n.nodeId 0 spec.result n.home n.src (InstCall index name)).node
+          else emit n
+        InstTailCall _ callee => do
+          _ <- guard (callee == g.fnName && n.flags == 0)
+          emit ({ instr := InstTailCall index name } n)
+        InstReturn => if whole then emit n else do
+          [u] <- pure n.src | _ => Nothing
+          a <- SM.lookup u defs
+          _ <- guard (n.flags == 0)
+          case a.instr of
+            InstConst (CAtom s c) => do
+              _ <- guard (s == spec.sid && c == spec.baseCtor)
+              pure (S next, { src := [next] } n :: constant next spec.base :: acc)
+            InstCon _ _ 0 => emit n
+            _ => Nothing
+        InstCon s c 0 => if not (selected n) then emit n else do
+          _ <- guard (s == spec.sid && c == spec.stepCtor && (whole || n.flags == 0))
           args <- traverse (\k => nthList k n.src) spec.slots
+          -- Projecting away other fields must not hide a repeated
+          -- reference to the same strict producer result.
+          _ <- if whole then pure () else do
+            [child] <- pure args | _ => Nothing
+            call <- SM.lookup child defs
+            _ <- guard (call.op == OpCall && directCallee call == Just g.fnName &&
+                        length (filter (== child) n.src) == 1)
+            pure ()
           (first, fresh, start) <- case spec.weight of
             Fixed x => Just (next, S next, [constant next x])
             Payload i => do
               src <- nthList i n.src
               pure (src, next, [])
           let add = \(prev, i, vs), x =>
-                (i, S i, (mkPureNode i 0 spec.result n.home [prev, x] (InstAlu op)).node :: vs)
-          let (last, _, top :: more) = foldl add (first, fresh, start) args
-              | _ => Nothing
+                (i, S i, (accumNode spec.combine i n.home prev x).node :: vs)
+          let (last, _, top :: more) = foldl add (first, fresh, start) args | _ => Nothing
           pure (last, { nodeId := n.nodeId } top :: more ++ acc)
         _ => emit n
