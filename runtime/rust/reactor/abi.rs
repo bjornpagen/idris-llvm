@@ -12,9 +12,9 @@ pub(crate) struct Methods {
     pub destroy: unsafe extern "C" fn(*mut u8, bool, *mut u8),
 }
 
-// A cancelled poll or wait is terminal, distinct from both a pending
-// poll (zero) and every negative driver status. Cancel itself joins
-// synchronously and keeps its zero result when cancellation won.
+// Every collector reports the same terminal cancellation. Zero means
+// pending for a poll or acknowledgement for a separate request. Driver
+// errors are negative, including an operating system cancellation.
 pub(crate) const CANCELLED: i32 = 2;
 
 #[repr(u8)]

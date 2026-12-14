@@ -66,7 +66,7 @@ FILENAME == ARGV[2] {
 }
 END {
 	if (failed) exit 1
-	if (!count || !("idris_rt_reactor_step" in frames) || !callbacks) fail("incomplete evidence")
+	if (!count || !("idris_rt_reactor_collect" in frames) || !callbacks) fail("incomplete evidence")
 	for (fn in frames) if (!fixed[fn] || !measured[fn] || !seen[fn]) fail("missing fixed frame or graph entry")
 	print total; print biggest
 }' "$usage" "$work/frames.mir" "$work/graph" >"$work/result"

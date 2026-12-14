@@ -38,7 +38,7 @@ fn external(name: &str) -> bool {
             | "idris_rt_release"
             | "idris_rt_reactor_start"
             | "idris_rt_reactor_attach"
-            | "idris_rt_reactor_step"
+            | "idris_rt_reactor_collect"
             | "idris_rt_reactor_wake"
             | "idris_rt_reactor_adopt"
             | "idris_rt_reactor_connect"
@@ -126,7 +126,7 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
             // start another task or reenter dispatch through another export.
             let allowed = match callee {
                 "idris_rt_allocate" => matches!(exports.get(caller), Some(Entry::Start)),
-                "idris_rt_reactor_start" | "idris_rt_reactor_attach" | "idris_rt_reactor_step" => {
+                "idris_rt_reactor_start" | "idris_rt_reactor_attach" | "idris_rt_reactor_collect" => {
                     matches!(
                         exports.get(caller),
                         Some(

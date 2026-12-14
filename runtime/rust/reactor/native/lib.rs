@@ -499,7 +499,7 @@ unsafe extern "C" fn idris_rt_reactor_discard(task: u64) -> bool {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_reactor_step(
+unsafe extern "C" fn idris_rt_reactor_collect(
     op: *const u8,
     key: u64,
     action: Action,
@@ -543,9 +543,7 @@ unsafe extern "C" fn idris_rt_reactor_step(
         Phase::Running => 0,
         Phase::Ready => 1,
         Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error)) => -error,
-        Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel) => {
-            if action == Action::Cancel { 0 } else { abi::CANCELLED }
-        }
+        Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel) => abi::CANCELLED,
     }
 }
 

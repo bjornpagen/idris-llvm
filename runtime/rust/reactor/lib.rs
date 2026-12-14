@@ -31,7 +31,7 @@ unsafe extern "C" {
         source: *const u8,
         key: *mut u64,
     ) -> i32;
-    fn idris_rt_reactor_step(op: *const u8, key: u64, action: Action, output: *mut u8) -> i32;
+    fn idris_rt_reactor_collect(op: *const u8, key: u64, action: Action, output: *mut u8) -> i32;
     fn idris_rt_reactor_wake(key: u64);
     fn idris_rt_panic() -> !;
 }
@@ -184,7 +184,7 @@ impl<T: 'static> Operation<T> {
     #[inline]
     pub fn request_cancel(&'static self, key: u64) -> Result<(), i32> {
         let status = unsafe {
-            idris_rt_reactor_step(
+            idris_rt_reactor_collect(
                 self.identity.as_ptr(),
                 key,
                 Action::Request,
@@ -209,10 +209,10 @@ impl<T> Ticket<T> {
     }
 
     #[inline]
-    fn step(&mut self, action: Action) -> Result<Poll<Option<T>>, i32> {
+    fn collect(&mut self, action: Action) -> Result<Poll<Option<T>>, i32> {
         let mut output = MaybeUninit::<T>::uninit();
         let status = unsafe {
-            idris_rt_reactor_step(
+            idris_rt_reactor_collect(
                 self.op.identity.as_ptr(),
                 self.key,
                 action,
@@ -226,7 +226,6 @@ impl<T> Ticket<T> {
         match status {
             1 => Ok(Poll::Ready(Some(unsafe { output.assume_init() }))),
             abi::CANCELLED => Ok(Poll::Ready(None)),
-            0 if action == Action::Cancel => Ok(Poll::Ready(None)),
             error if error < 0 => Err(-error),
             _ => unsafe { idris_rt_panic() },
         }
@@ -234,12 +233,12 @@ impl<T> Ticket<T> {
 
     #[inline]
     pub fn poll(&mut self) -> Result<Poll<Option<T>>, i32> {
-        self.step(Action::Poll)
+        self.collect(Action::Poll)
     }
 
     #[inline]
     fn join(mut self, action: Action) -> Result<Option<T>, i32> {
-        match self.step(action)? {
+        match self.collect(action)? {
             Poll::Ready(winner) => Ok(winner),
             Poll::Pending => unsafe { idris_rt_panic() },
         }
@@ -263,7 +262,7 @@ impl<T> Drop for Ticket<T> {
     fn drop(&mut self) {
         if self.key != 0 {
             unsafe {
-                idris_rt_reactor_step(
+                idris_rt_reactor_collect(
                     self.op.identity.as_ptr(),
                     self.key,
                     Action::Cancel,
