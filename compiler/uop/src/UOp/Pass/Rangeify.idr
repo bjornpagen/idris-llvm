@@ -67,7 +67,7 @@ public export
 isFnGpuAdmissible : FnGraph -> Bool
 isFnGpuAdmissible fg =
   if isNil fg.nodes || isNil fg.regions || not (isGpuParamTy fg.retTy) then False
-  else all (\(t, _) => isGpuParamTy t) fg.params
+  else all (\r => all (isGpuParamTy . argTy) r.args) fg.regions
        && all nodeGpuOk fg.nodes
   where
     nodeGpuOk : UOpNode -> Bool

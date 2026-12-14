@@ -173,8 +173,7 @@ isClosureFree m =
     fnClean : FnGraph -> Bool
     fnClean fg =
          not (tyHasClosure fg.retTy)
-      && all (\p => not (tyHasClosure (Builtin.fst p))) fg.params
-      && all (\rn => rn.kind /= RgnLambda) fg.regions
+      && all (\rn => rn.kind /= RgnLambda && all (not . tyHasClosure . argTy) rn.args) fg.regions
       && all (\nd => nd.op /= OpLambda && nd.op /= OpApply && not (tyHasClosure nd.ty)) fg.nodes
 
 -- Closed closure-family contracts & ownership-mode agreement
@@ -299,7 +298,6 @@ record LambdaSite where
   lamNodeId   : UOpId
   bodyRgn     : RegionId
   liftedName  : String
-  argParams   : List (Ty, OwnershipMode)
   capParams   : List (Ty, OwnershipMode)
 
 public export

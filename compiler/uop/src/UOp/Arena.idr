@@ -412,6 +412,7 @@ isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
 ||| Only literals and closed, fully initialized static cells outlive the heap.
 public export isImmortalVal : UOpNode -> Bool
 isImmortalVal nd = case nd.instr of
+  InstConst CEmptyBuilder => False
   InstConst _ => True
   InstCon _ _ 0 => isStaticCellFlag nd.flags
   _ => False
@@ -545,6 +546,39 @@ public export
 withSpine : RegionNode -> List SpineItem -> RegionNode
 withSpine r items = let (ds, ss) = splitSpine items in {decls := ds, stmts := ss} r
 
+-- The old spine is a subsequence. Every insertion before a boundary
+-- moves that boundary and the declarations attached to it together.
+export
+insertBindings : RegionNode -> List UOpId -> RegionNode
+insertBindings rn us =
+  { stmts := us, decls := shift 0 0 rn.stmts us rn.decls } rn
+  where
+    shift : Nat -> Nat -> List Nat -> List Nat -> List (Nat, RegionId) -> List (Nat, RegionId)
+    shift _ _ _ _ [] = []
+    shift _ j _ [] ds = map (\(_, r) => (j, r)) ds
+    shift i j old (u :: rest) ds = case old of
+      v :: vs => if u == v
+        then let (here, later) = span (\(pos, _) => pos == i) ds in
+             map (\(_, r) => (j, r)) here ++ shift (S i) (S j) vs rest later
+        else shift i (S j) old rest ds
+      [] => map (\(_, r) => (S j + length rest, r)) ds
+
+-- Keep the declarations at the same cuts when removing statements.
+export
+retainBindings : RegionNode -> List UOpId -> RegionNode
+retainBindings rn us =
+  { stmts := us, decls := thin 0 0 rn.stmts us rn.decls } rn
+  where
+    thin : Nat -> Nat -> List UOpId -> List UOpId -> List (Nat, RegionId) -> List (Nat, RegionId)
+    thin _ _ _ _ [] = []
+    thin _ j [] _ ds = map (\(_, r) => (j, r)) ds
+    thin i j (u :: rest) ys ds =
+      let (here, later) = span (\(pos, _) => pos == i) ds
+          (k, zs) = case ys of
+            v :: vs => if u == v then (S j, vs) else (j, ys)
+            [] => (j, [])
+      in map (\(_, r) => (j, r)) here ++ thin (S i) k rest zs later
+
 public export
 isLabelKind : RegionKind -> Bool
 isLabelKind RgnJoin = True
@@ -575,6 +609,17 @@ namespace FnGraph
   public export
   (.params) : FnGraph -> List (Ty, OwnershipMode)
   (.params) g = concatMap (\r => if r.rgnId == g.root then map argSpec r.args else []) g.regions
+
+public export
+nfGpuKernelBit : Bits16
+nfGpuKernelBit = 4
+
+public export
+isGpuKernelFn : FnGraph -> Bool
+isGpuKernelFn fg = any (\n => marked n.flags) fg.nodes || any (any (marked . argFlags) . args) fg.regions
+  where
+    marked : Bits16 -> Bool
+    marked fl = (fl .&. nfGpuKernelBit) /= 0
 
 public export
 regionCapacity : FnGraph -> Nat
@@ -682,6 +727,17 @@ Eq PureKey where
   PKCast c1 t1 u1 == PKCast c2 t2 u2 = c1 == c2 && t1 == t2 && u1 == u2
   PKWhere t1 c1 a1 b1 == PKWhere t2 c2 a2 b2 = t1 == t2 && c1 == c2 && a1 == a2 && b1 == b2
   _ == _ = False
+
+||| A valid numeric narrowing into an integer always reads a BigInt.
+||| All other scalar casts operate on immediate machine values.
+public export
+floatingRecipe : UOpNode -> Bool
+floatingRecipe n = case n.instr of
+  InstConst CEmptyBuilder => False
+  InstCast CastNumNarrow => case n.ty of TInt _ _ => False; _ => True
+  InstCast _ => n.ty /= TBig
+  InstWhere => not (isManagedTy n.ty)
+  _ => opCanHashCons n.op
 
 public export
 recipeNode : UOpId -> RegionId -> PureKey -> UOpNode
@@ -802,7 +858,8 @@ lowerBinding r env (EWhere a vc vt vf) st =
   let c = lookupVar env vc
       t = lookupVar env vt
       f = lookupVar env vf
-  in emitConsed r (PKWhere a c t f) st
+  in if isManagedTy a then executeBinding a r [c,t,f] InstWhere st
+     else emitConsed r (PKWhere a c t f) st
 lowerBinding r env (EFieldVal sid cid fidx fty v) st =
   let u = lookupVar env v
   in executeBinding fty r [u] (InstField sid cid fidx) st
@@ -1543,6 +1600,7 @@ checkCall targets uid fid nm tys mRet kind = case targets of
       in if tys == map Builtin.fst sig.params && retOk then Right ()
          else Left (ErrTypeMismatch uid (kind ++ " @" ++ nm ++ " signature mismatch"))
 
+public export
 isValueSubRgnKind : RegionKind -> Bool
 isValueSubRgnKind RgnLambda     = True
 isValueSubRgnKind RgnMemo       = True
@@ -1891,7 +1949,7 @@ checkDemands nodes regions scopes inventory rn = do
           then Left (ErrTypeMismatch u ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use))
           else Right ()
         _ => Right ()
-      let next = if u == use || opRole n.op == RolePure
+      let next = if u == use || floatingRecipe n
                     then foldl push (seen, pending) n.src else (seen, pending)
       visit scope use rest next
 
@@ -2198,7 +2256,7 @@ checkFnAt ph ix fg families = do
       if not (allowedInPhase ph nd.op)
         then Left (ErrPhaseViolation ph nd.op nd.nodeId)
         else Right ()
-      if opRole nd.op == RoleStmt && not (SS.contains nd.nodeId stmtSet)
+      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && not (SS.contains nd.nodeId stmtSet)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       if exitAllowed nd.instr then Right () else Left (ErrUntrustedUnreachable nd.nodeId)

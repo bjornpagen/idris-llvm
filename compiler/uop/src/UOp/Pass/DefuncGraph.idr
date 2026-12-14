@@ -37,18 +37,6 @@ zipPairs _ [] = []
 zipPairs (x :: xs) (y :: ys) = (x, y) :: zipPairs xs ys
 
 public export
-takeNat : Nat -> List a -> List a
-takeNat Z     _         = []
-takeNat _     []        = []
-takeNat (S k) (x :: xs) = x :: takeNat k xs
-
-public export
-dropNat : Nat -> List a -> List a
-dropNat Z     xs        = xs
-dropNat _     []        = []
-dropNat (S k) (_ :: xs) = dropNat k xs
-
-public export
 indexFrom : Nat -> List a -> List (Nat, a)
 indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
@@ -199,14 +187,6 @@ promoteReturnToTailCall : Nat -> String -> List UOpId -> UOpNode -> UOpNode
 promoteReturnToTailCall dispIdx dispName args nd =
   (mkTermNode nd.nodeId nd.flags TUnit nd.home args (InstTailCall dispIdx dispName)).node
 
-||| Renumber a surviving `OpParam` slot while preserving its exact `OwnershipMode`.
-public export
-renumberParamSlot : Nat -> UOpNode -> UOpNode
-renumberParamSlot idx nd =
-  case nd.instr of
-    InstParam _ m => rewriteNodeInstr (InstParam idx m) nd.src nd
-    _             => nd
-
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode
@@ -227,7 +207,6 @@ export
 record FnBuildST (0 s : Type) where
   constructor MkFnBuildST
   fnName   : String
-  fnParams : List (Ty, OwnershipMode)
   fnRetTy  : Ty
   nextN    : STRef s UOpId
   nextR    : STRef s RegionId
@@ -235,13 +214,13 @@ record FnBuildST (0 s : Type) where
   rgnsVec  : STVec s RegionNode
 
 export
-newFnBuildST : String -> List (Ty, OwnershipMode) -> Ty -> ST s (FnBuildST s)
-newFnBuildST nm ps rt = do
+newFnBuildST : String -> Ty -> ST s (FnBuildST s)
+newFnBuildST nm rt = do
   nn <- newSTRef (the UOpId 0)
   nr <- newSTRef (the RegionId 1)
   nv <- newSTVec 16
   rv <- newSTVec 8
-  pure (MkFnBuildST nm ps rt nn nr nv rv)
+  pure (MkFnBuildST nm rt nn nr nv rv)
 
 export
 allocRegionIdST : FnBuildST s -> ST s RegionId
@@ -262,22 +241,22 @@ pushCheckedNodeST b cn = do
   pure cn.node.nodeId
 
 export
-emitParamST : FnBuildST s -> RegionId -> Nat -> Ty -> OwnershipMode -> ST s UOpId
-emitParamST b h slot t m = do
+emitArgST : FnBuildST s -> (Ty, OwnershipMode) -> ST s BlockArg
+emitArgST b (t, m) = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkParamNode nid t h slot m)
+  pure (MkBlockArg nid 0 t m)
 
 export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
 emitFieldST b h sid cid fidx fty cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkPureNode nid 0 fty h [cell] (InstField sid cid fidx))
+  pushCheckedNodeST b (mkStmtNode nid 0 fty h [cell] (InstField sid cid fidx))
 
 export
 emitTagST : FnBuildST s -> RegionId -> UOpId -> ST s UOpId
 emitTagST b h cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkPureNode nid 0 (TInt W32 Unsigned) h [cell] InstTag)
+  pushCheckedNodeST b (mkStmtNode nid 0 (TInt W32 Unsigned) h [cell] InstTag)
 
 export
 emitTailCallTermST : FnBuildST s -> RegionId -> Nat -> String -> List UOpId -> ST s TermId
@@ -304,16 +283,16 @@ emitUnreachableTermST b h = do
   map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstUnreachable True)))
 
 export
-addRootRegionST : FnBuildST s -> RegionId -> List UOpId -> List UOpId -> TermId -> ST s ()
+addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()
 addRootRegionST b rid ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (mkRootRegion rid ps ss tm)
+  _ <- pushSTVec b.rgnsVec (MkRegionNode rid Nothing RgnFnBody ps [] ss tm)
   pure ()
 
 export
 addChildRegionST : FnBuildST s -> RegionId -> RegionId -> RegionKind ->
-                   List UOpId -> List UOpId -> TermId -> ST s ()
+                   List BlockArg -> List UOpId -> TermId -> ST s ()
 addChildRegionST b rid par knd ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (mkChildRegion rid par knd ps ss tm)
+  _ <- pushSTVec b.rgnsVec (MkRegionNode rid (Just par) knd ps [] ss tm)
   pure ()
 
 export
@@ -321,7 +300,7 @@ finishFnBuildST : FnBuildST s -> RegionId -> ST s FnGraph
 finishFnBuildST b rootR = do
   nds <- toListSTVec b.nodesVec
   rgs <- toListSTVec b.rgnsVec
-  pure (MkFnGraph b.fnName b.fnParams b.fnRetTy rootR nds rgs)
+  pure (MkFnGraph b.fnName b.fnRetTy rootR nds rgs)
 
 ||| Remap a single node's ID, home region, operand IDs, and instruction child
 ||| regions while checking every handle against `nMap`/`rMap`.
@@ -336,36 +315,43 @@ remapNodeCheckedST errRef nMap rMap newId nd = do
   instr <- traverseInstrRegions reqR nd.instr
   pure (MkUOpNode newId nd.flags nd.ty h' ss' instr)
 
-||| Remap a single region's ID, parent, surviving params, surviving statements,
-||| and terminator while checking every handle against `nMap`/`rMap`.
+||| Rebuild declaration positions from the retained lexical spine.
 public export
 remapRegionCheckedST : STRef s (Maybe String) -> STTable s Nat -> STTable s Nat ->
                        RegionId -> Maybe RegionId -> RegionKind ->
-                       (UOpId -> ST s Bool) -> (UOpId -> ST s Bool) ->
-                       RegionNode -> ST s RegionNode
-remapRegionCheckedST errRef nMap rMap newId par' knd' skipParam skipStmt rn = do
+                       (UOpId -> ST s Bool) -> RegionNode -> ST s RegionNode
+remapRegionCheckedST errRef nMap rMap newId par' knd' skipStmt rn = do
   let reqN = requireRemapST errRef "node" nMap
-  psAcc <- newSTRef (the (List UOpId) [])
-  forEachST rn.params (\u => do
-    sk <- skipParam u
-    unlessST sk (do u' <- reqN u; modifySTRef psAcc (u' ::)))
-  stAcc <- newSTRef (the (List UOpId) [])
-  forEachST rn.stmts (\u => do
-    sk <- skipStmt u
-    unlessST sk (do u' <- reqN u; modifySTRef stAcc (u' ::)))
+      reqR = requireRemapST errRef "region" rMap
+  Right items <- pure (orderedSpine rn)
+    | Left why => do writeSTRef errRef (Just why); pure rn
+  args <- mapListST (traverseBlockArg reqN) rn.args
+  stAcc <- newSTRef (the (List SpineItem) [])
+  forEachST items (\item => case item of
+    Declare r => do r' <- reqR r; modifySTRef stAcc (Declare r' ::)
+    Execute u => do
+      sk <- skipStmt u
+      unlessST sk (do u' <- reqN u; modifySTRef stAcc (Execute u' ::)))
   tm' <- reqN rn.term
-  psRev <- readSTRef psAcc
   stRev <- readSTRef stAcc
-  pure (MkRegionNode newId par' knd' (reverse psRev) (reverse stRev) tm')
+  pure (regionFromSpine newId par' knd' args (reverse stRev) tm')
+
+export
+numberValueST : STRef s Nat -> STTable s Nat -> UOpId -> ST s ()
+numberValueST next tbl old = do
+  i <- readSTRef next
+  insertST tbl old i
+  writeSTRef next (S i)
 
 ||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
 ||| verifying that no surviving node, region, instruction, or root references
 ||| a removed/stale node or region handle.
 public export
-compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s -> ST s (Either String FnGraph)
-compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
+compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
+                          (UOpId -> ST s Bool) -> ST s (Either String FnGraph)
+compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
   rMap <- newSTTable (maxRgnCap fg.regions)
-  nMap <- newSTTable (maxNodeCap fg.nodes)
+  nMap <- newSTTable (definitionCapacity fg)
   errRef <- newSTRef (the (Maybe String) Nothing)
   keptRgns <- newSTVec (length fg.regions)
   keptNodes <- newSTVec (length fg.nodes)
@@ -374,6 +360,7 @@ compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
   forEachST fg.regions (\rn => do
     rm <- testBitST rmRgnBits rn.rgnId
     unlessST rm (do
+      forEachST rn.args (numberValueST nextN nMap . argId)
       nid <- readSTRef nextR; insertST rMap rn.rgnId nid
       _ <- pushSTVec keptRgns (nid, rn); writeSTRef nextR (S nid)))
   forEachST fg.nodes (\nd => do
@@ -384,7 +371,10 @@ compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
   kNodes <- toListSTVec keptNodes
   kRgns  <- toListSTVec keptRgns
   let reqR = requireRemapST errRef "region" rMap
-      isRm = testBitST rmNodeBits
+      skip : UOpId -> ST s Bool
+      skip u = do
+        removed <- testBitST rmNodeBits u
+        ifST removed (pure True) (unschedule u)
   outNodes <- newSTVec (length kNodes)
   forEachST kNodes (\(newId, nd) => do
     nd' <- remapNodeCheckedST errRef nMap rMap newId nd
@@ -394,7 +384,7 @@ compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
     p' <- case rn.parent of
             Nothing => pure Nothing
             Just p  => map Just (reqR p)
-    rn' <- remapRegionCheckedST errRef nMap rMap newId p' rn.kind isRm isRm rn
+    rn' <- remapRegionCheckedST errRef nMap rMap newId p' rn.kind skip rn
     _ <- pushSTVec outRgns rn'
     pure ())
   newRoot <- reqR fg.root
@@ -404,4 +394,4 @@ compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
     Nothing  => do
       nsOut <- toListSTVec outNodes
       rsOut <- toListSTVec outRgns
-      pure (Right (MkFnGraph fg.fnName fg.params fg.retTy newRoot nsOut rsOut))
+      pure (Right (MkFnGraph fg.fnName fg.retTy newRoot nsOut rsOut))

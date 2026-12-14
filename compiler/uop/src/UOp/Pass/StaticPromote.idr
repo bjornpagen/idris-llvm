@@ -83,7 +83,7 @@ buildPromFreeST env fns = do
   forEachST fns (\fg =>
     whenST (hasUniqueSumParam fg.params) $
       whenJustST (lookupRegion fg.root fg.regions) (\root => do
-        destr <- newSTBitSet (maxNodeCap fg.nodes 1)
+        destr <- newSTBitSet (definitionCapacity fg)
         clearAllST constr
         forEachST fg.nodes (\nd =>
           case (nd.op, nd.arg, nd.src) of
@@ -128,7 +128,7 @@ buildPromFreeST env fns = do
 promoteFnST : STBitSet s -> FnGraph -> ST s (FnGraph, Nat)
 promoteFnST pf fg =
   ifST (isNil fg.nodes) (pure (fg, 0)) $ do
-    let nCap = maxNodeCap fg.nodes 1
+    let nCap = definitionCapacity fg
     known    <- newSTBitSet nCap
     resets   <- newSTBitSet nCap
     promoted <- newSTBitSet nCap

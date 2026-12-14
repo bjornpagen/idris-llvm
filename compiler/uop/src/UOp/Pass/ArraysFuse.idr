@@ -48,7 +48,7 @@ record ArrST (0 s : Type) where
 
 loadArrST : FnGraph -> ST s (ArrST s)
 loadArrST fg = do
-  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+  let nCap = definitionCapacity fg
       rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
   nodes <- newSTNatMap nCap; rgns <- newSTNatMap rCap
   nextN <- newSTRef nCap; nextR <- newSTRef rCap
@@ -58,12 +58,6 @@ loadArrST fg = do
 
 freshNodeIdST : ArrST s -> ST s UOpId
 freshNodeIdST st = do nid <- readSTRef st.nextNId; writeSTRef st.nextNId (S nid); pure nid
-
-freshParamST : ArrST s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
-freshParamST st ty home slot mode = do
-  nid <- freshNodeIdST st
-  insertNatMap st.nodes nid (mkParamNode nid ty home slot mode).node
-  pure nid
 
 freshPureST : ArrST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
               {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
@@ -94,68 +88,21 @@ remapListST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
 remapListST _ [] = pure []
 remapListST mp (u :: us) = do u' <- lookupNatMapOr mp u u; map (u' ::) (remapListST mp us)
 
-filterNotInBitsST : STBitSet s -> List UOpId -> ST s (List UOpId)
-filterNotInBitsST _ [] = pure []
-filterNotInBitsST bs (u :: us) = do
-  dead <- testBitST bs u; rest <- filterNotInBitsST bs us
-  pure (if dead then rest else u :: rest)
-
-stmtUsesPureTransitivelyST : ArrST s -> RegionId -> UOpId -> UOpId -> ST s Bool
-stmtUsesPureTransitivelyST st rgnId startId targetId =
-  ifST (startId == targetId) (pure True) (do
-    nCap <- readSTRef st.nextNId
-    wl <- newVisitWorklist nCap; found <- newSTRef False
-    _ <- pushWorklist wl startId
-    drainVisitOnce wl (\u => do
-      False <- readSTRef found | True => pure ()
-      ifST (u == targetId) (writeSTRef found True) (do
-        Just nd <- lookupNatMap st.nodes u | Nothing => pure ()
-        whenST (nd.home == rgnId) (
-          ifST (elem targetId nd.src) (writeSTRef found True)
-            (forEachST nd.src (\s => do
-              Just sn <- lookupNatMap st.nodes s | Nothing => pure ()
-              whenST (sn.home == rgnId && opRole sn.op == RolePure) (do _ <- pushWorklist wl s; pure ()))))))
-    readSTRef found)
-
--- An index already anchored in the spine keeps its position. Otherwise
--- the new load must precede the first statement that needs its value.
-anchorLoadST : ArrST s -> RegionNode -> UOpId -> ST s ()
-anchorLoadST st rgn uid =
-  unlessST (elem uid rgn.stmts) (do
-    ss' <- insertIn rgn.stmts
-    insertNatMap st.rgns rgn.rgnId ({ stmts := ss' } rgn))
-  where
-    insertIn : List UOpId -> ST s (List UOpId)
-    insertIn [] = pure [uid]
-    insertIn (s :: ss) = do
-      hit <- stmtUsesPureTransitivelyST st rgn.rgnId s uid
-      ifST hit (pure (uid :: s :: ss)) (map (s ::) (insertIn ss))
-
-insertAfterStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
-insertAfterStmt _ extra [] = extra
-insertAfterStmt anchor extra (s :: ss) =
-  if s == anchor then s :: (extra ++ ss) else s :: insertAfterStmt anchor extra ss
-
-rehomeBodyAndPruneST : ArrST s -> RegionNode -> RegionId -> STNatMap s UOpId -> List UOpId -> ST s ()
-rehomeBodyAndPruneST st oldBody newHome substMap extraDead = do
-  nCap <- readSTRef st.nextNId
-  dead <- newSTBitSet nCap
-  setBitST dead oldBody.term
-  forEachST oldBody.params (setBitST dead)
-  forEachST extraDead (setBitST dead)
-  forEachBitST dead (deleteNatMap st.nodes)
+rehomeBodyST : ArrST s -> RegionNode -> RegionId -> Maybe (STNatMap s UOpId) -> ST s ()
+rehomeBodyST st oldBody newHome subst = do
+  deleteNatMap st.nodes oldBody.term
   deleteNatMap st.rgns oldBody.rgnId
   allN <- valuesNatMap st.nodes
   forEachST allN (\nd => do
-    let h1 = if nd.home == oldBody.rgnId then newHome else nd.home
-    ss' <- remapListST substMap nd.src
-    insertNatMap st.nodes nd.nodeId ({ home := h1, src := ss' } nd))
+    let moved = if nd.home == oldBody.rgnId then { home := newHome } nd else nd
+    case subst of
+      Nothing => whenST (nd.home == oldBody.rgnId) (insertNatMap st.nodes nd.nodeId moved)
+      Just table => do
+        ss <- remapListST table nd.src
+        insertNatMap st.nodes nd.nodeId ({ src := ss } moved))
   allR <- valuesNatMap st.rgns
-  forEachST allR (\rn => do
-    let p1 = if rn.parent == Just oldBody.rgnId then Just newHome else rn.parent
-    ps' <- filterNotInBitsST dead rn.params
-    ss' <- filterNotInBitsST dead rn.stmts
-    insertNatMap st.rgns rn.rgnId ({ parent := p1, params := ps', stmts := ss' } rn))
+  forEachST allR (\rn => whenST (rn.parent == Just oldBody.rgnId)
+    (insertNatMap st.rgns rn.rgnId ({ parent := Just newHome } rn)))
 
 i64TyA : Ty
 i64TyA = TInt W64 Signed
@@ -214,7 +161,7 @@ pullST st uses bounds n = do
   let InstArrayBuild rank rid = prod.instr | _ => pure Nothing
   1 <- readIdTableOr uses prodId 0 | _ => pure Nothing
   Just body <- lookupNatMap st.rgns rid | Nothing => pure Nothing
-  let [] = body.stmts | _ => pure Nothing
+  let ([], []) = (body.stmts, body.decls) | _ => pure Nothing
   Just term <- lookupNatMap st.nodes body.term | Nothing => pure Nothing
   let (InstReturn, [v]) = (term.instr, term.src) | _ => pure Nothing
   Just bindings <- bindAxes rank body.params args prod.src | Nothing => pure Nothing
@@ -265,9 +212,12 @@ fuseOnePullArray fg0 = runST (\s => do
     substMap <- fromListNatMap nCap p.bindings
     retVal <- lookupNatMapOr substMap p.value p.value
     insertNatMap substMap p.access retVal
-    rehomeBodyAndPruneST st p.body p.home substMap [p.access, p.producer]
+    deleteNatMap st.nodes p.access
+    deleteNatMap st.nodes p.producer
+    rehomeBodyST st p.body p.home (Just substMap)
     ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
-    pure (Just ({ nodes := ns, regions := rs } fg0)))
+    let live = \u => u /= p.access && u /= p.producer
+    pure (Just ({ nodes := ns, regions := map (\r => retainBindings r (filter live r.stmts)) rs } fg0)))
 
 -- 2. Materialize remaining `OpArrayBuild` into `OpAlloc` + nested `OpRange` + `OpStore`
 
@@ -288,14 +238,15 @@ emitExtentProductST st home (e0 :: es) = go e0 es where
   go acc [] = pure acc
   go acc (e :: rest) = do mId <- freshPureST st 0 i64TyA home [acc, e] (InstAlu AluMul); go mId rest
 
-buildNestedRangesST : ArrST s -> RegionId -> List UOpId -> ST s (RegionId, Maybe UOpId, List UOpId)
-buildNestedRangesST st home exts = go home Nothing [] exts where
-  go : RegionId -> Maybe UOpId -> List UOpId -> List UOpId -> ST s (RegionId, Maybe UOpId, List UOpId)
-  go dstR outerR idxsRev [] = pure (dstR, outerR, reverse idxsRev)
-  go dstR outerR idxsRev (ext :: rest) = do
+-- Move each existing induction binder to its own axis. Every axis still
+-- dominates the old body, so its values and nested captures keep their IDs.
+buildNestedRangesST : ArrST s -> RegionId -> List (UOpId, BlockArg) -> ST s (RegionId, Maybe UOpId)
+buildNestedRangesST st home axes = go home Nothing axes where
+  go : RegionId -> Maybe UOpId -> List (UOpId, BlockArg) -> ST s (RegionId, Maybe UOpId)
+  go dstR outerR [] = pure (dstR, outerR)
+  go dstR outerR ((ext, arg) :: rest) = do
     rId <- freshRgnIdST st
-    pId <- freshParamST st i64TyA rId 0 Borrow
-    insertNatMap st.rgns rId (mkChildRegion rId dstR RgnRangeBody [pId] [] 0)
+    insertNatMap st.rgns rId (MkRegionNode rId (Just dstR) RgnRangeBody [arg] [] [] 0)
     rngId <- freshStmtST st 0 TUnit dstR [ext] (InstRange AxisLoop rId)
     outer1 <- case outerR of
       Nothing => pure (Just rngId)
@@ -304,7 +255,7 @@ buildNestedRangesST st home exts = go home Nothing [] exts where
         mPrev <- lookupNatMap st.rgns dstR
         whenJustST mPrev (\prev => insertNatMap st.rgns dstR ({ stmts := prev.stmts ++ [rngId], term := retId } prev))
         pure (Just o)
-    go rId outer1 (pId :: idxsRev) rest
+    go rId outer1 rest
 
 rewriteIndexUsersToLoadsST : ArrST s -> UOpId -> List UOpId -> ST s ()
 rewriteIndexUsersToLoadsST st bldId exts = do
@@ -312,9 +263,8 @@ rewriteIndexUsersToLoadsST st bldId exts = do
   forEachST allN (\n => case (n.instr, n.src) of
     (InstArrayIndex, src :: idxs) => whenST (src == bldId) (do
       lf <- emitFlatIndexST st n.home idxs exts
-      insertNatMap st.nodes n.nodeId ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } n)
-      Just rn <- lookupNatMap st.rgns n.home | Nothing => pure ()
-      anchorLoadST st rn n.nodeId)
+      -- Both operations occupy the same mandatory statement slot.
+      insertNatMap st.nodes n.nodeId ({ instr := InstLoad LoadBorrow, src := [bldId, lf] } n))
     _ => pure ())
 
 public export
@@ -328,28 +278,31 @@ lowerOneArrayBuild fg0 =
           st <- loadArrST {s} fg0
           Just bodyRn <- lookupNatMap st.rgns bodyR | Nothing => pure Nothing
           Just termNd <- lookupNatMap st.nodes bodyRn.term | Nothing => pure Nothing
-          let (InstReturn, [elemVal0]) = (termNd.instr, termNd.src) | _ => pure Nothing
+          let (InstReturn, [elemVal]) = (termNd.instr, termNd.src) | _ => pure Nothing
           let Just elemTy = arrayElemTy bldNd.ty | Nothing => pure Nothing
           let home = bldNd.home; exts = bldNd.src; escapes = arrayEscapes fg0 bldNd.nodeId
+          let True = length exts == length bodyRn.args | _ => pure Nothing
+          Just hr <- lookupNatMap st.rgns home | Nothing => pure Nothing
+          let Right parent = orderedSpine hr | Left _ => pure Nothing
+          let Right body = orderedSpine bodyRn | Left _ => pure Nothing
           totalId <- emitExtentProductST st home exts
           let allocTy = if escapes then bldNd.ty else TLArray 1 elemTy
           insertNatMap st.nodes bldNd.nodeId ({ ty := allocTy, instr := InstAlloc AllocHeapObject, src := [totalId] } bldNd)
-          (dstRgn, mOuterRng, loopIdxs) <- buildNestedRangesST st home exts
-          nCap <- readSTRef st.nextNId
-          substMap <- fromListNatMap nCap (zip bodyRn.params loopIdxs)
-          elemVal <- lookupNatMapOr substMap elemVal0 elemVal0
-          flatId <- emitFlatIndexST st dstRgn loopIdxs exts
+          (dstRgn, mOuterRng) <- buildNestedRangesST st home (zip exts bodyRn.args)
+          flatId <- emitFlatIndexST st dstRgn bodyRn.params exts
           stId <- freshStmtST st 0 TUnit dstRgn [bldNd.nodeId, flatId, elemVal] (InstStore StoreRaw)
           toInsert <- case mOuterRng of
-            Nothing => pure (bodyRn.stmts ++ [stId])
+            Nothing => pure (body ++ [Execute stId])
             Just outerRng => do
               retId <- emitUnitRetST st dstRgn
               mir <- lookupNatMap st.rgns dstRgn
-              whenJustST mir (\ir => insertNatMap st.rgns dstRgn ({ stmts := ir.stmts ++ bodyRn.stmts ++ [stId], term := retId } ir))
-              pure [outerRng]
-          mhr <- lookupNatMap st.rgns home
-          whenJustST mhr (\hr => insertNatMap st.rgns home ({ stmts := insertAfterStmt bldNd.nodeId toInsert hr.stmts } hr))
-          rehomeBodyAndPruneST st bodyRn dstRgn substMap []
+              whenJustST mir (\ir => insertNatMap st.rgns dstRgn
+                ({ decls := bodyRn.decls, stmts := bodyRn.stmts ++ [stId], term := retId } ir))
+              pure [Execute outerRng]
+          let after = \case Execute u => if u == bldNd.nodeId then Execute u :: toInsert else [Execute u]
+                            Declare k => [Declare k]
+          insertNatMap st.rgns home (withSpine hr (concatMap after parent))
+          rehomeBodyST st bodyRn dstRgn Nothing
           unlessST escapes (rewriteIndexUsersToLoadsST st bldNd.nodeId exts)
           ns <- valuesNatMap st.nodes; rs <- valuesNatMap st.rgns
           pure (Just ({ nodes := ns, regions := rs } fg0)))
@@ -362,10 +315,11 @@ lowerOneArrayBuild fg0 =
 verifyLinearMoves : List UOpId -> FnGraph -> Nat
 verifyLinearMoves [] _ = 0
 verifyLinearMoves updates fg =
-  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
+  let nCap = definitionCapacity fg
       rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
   in runST (\s => do
        duped <- newSTBitSet {s} nCap; nodesTbl <- newSTNatMap nCap; rgnNodes <- newSTNatMap rCap
+       args <- argumentTableST nCap fg.regions
        forEachST fg.nodes (\nd => do
          insertNatMap nodesTbl nd.nodeId nd; consNatMap rgnNodes nd.home nd
          case (nd.op, nd.src) of (OpDup, x :: _) => setBitST duped x; _ => pure ())
@@ -373,8 +327,7 @@ verifyLinearMoves updates fg =
        forEachST updates (\u => do
          Just n <- lookupNatMap nodesTbl u | Nothing => pure ()
          let (bufId :: restSrc) = n.src | [] => pure ()
-         Just bufNd <- lookupNatMap nodesTbl bufId | Nothing => pure ()
-         let TLArray _ _ = bufNd.ty | _ => pure ()
+         Just (TLArray _ _) <- lookupValueTyST nodesTbl args bufId | _ => pure ()
          isDup <- testBitST duped bufId
          unlessST (isDup || elem bufId restSrc) (
            case n.instr of

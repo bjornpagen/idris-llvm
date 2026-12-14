@@ -33,33 +33,12 @@ isHeapReadOp OpArrayIndex = True
 isHeapReadOp _            = False
 
 public export
-isIsolatedRgnKind : RegionKind -> Bool
-isIsolatedRgnKind RgnUpdateBody = True
-isIsolatedRgnKind RgnLambda     = True
-isIsolatedRgnKind RgnMemo       = True
-isIsolatedRgnKind _             = False
-
-public export
 isPureExtNode : UOpNode -> Bool
 isPureExtNode nd =
   case nd.instr of
     InstExtCall sid nm =>
       maybe False (extCanHashCons . builtinExtSym) (resolveBuiltinSym sid nm)
     _ => False
-
-||| True iff a node is pure and hash-consable (`opCanHashCons` or a closed
-||| `BuiltinSym` satisfying `extCanHashCons`).
-public export
-nodeCanHashCons : UOpNode -> Bool
-nodeCanHashCons nd = opCanHashCons nd.op || isPureExtNode nd
-
-||| True iff an external runtime symbol may write memory or refcounts (or is unknown).
-public export
-extSymWritesMemory : Nat -> String -> Bool
-extSymWritesMemory sid nm =
-  case resolveBuiltinSym sid nm of
-    Just bs => extSymInvalidatesHeapReads (builtinExtSym bs)
-    Nothing => True
 
 -- A home identifies scope, not execution time. Only an evaluated statement
 -- can cut off this walk. Every newly demanded operand must be safe here.
@@ -92,31 +71,9 @@ readyValuesST nodes cap scheduled roots = do
       _ => True
     scalar _ = False
 
-||| Cache-flush axis: true iff executing `nd` may invalidate previously cached
-||| heap/buffer reads (`OpField`, `OpTag`, `OpArrayIndex`, `OpLoad`) or active
-||| `ConInfo` records in the enclosing region's continuation.
-|||
-||| Derived from `UOp.Op.opWritesMemory` with exact instruction-level precision:
-||| - `OpExtCall`: invalidates iff unknown symbol or `MemWrite || writesRc`.
-||| - `OpHole`: ONLY `HoleFill` mutates cell memory (`HoleRoot`/`HoleField`/`HoleTake` do not).
-||| - `OpDup`: increments RC only; never mutates payloads (kept separate from ordering/DCE).
-||| - `OpApply`, `OpBarrier`: always invalidate (unknown callee / cross-thread visibility).
-||| - Structured region-executing statements (`OpArrayBuild`, `OpRange`, `OpReduce`):
-|||   always invalidate the continuation because child bodies may store, call, or drop.
 public export
 nodeInvalidatesHeapReads : UOpNode -> Bool
-nodeInvalidatesHeapReads nd =
-  case nd.instr of
-    InstExtCall sid nm => extSymWritesMemory sid nm
-    InstHole HoleFill  => True
-    InstHole _         => False
-    InstDup            => False
-    InstApply          => True
-    InstBarrier _      => True
-    InstArrayBuild _ _ => True
-    InstRange _ _      => True
-    InstReduce _ _     => True
-    _                  => opWritesMemory nd.op
+nodeInvalidatesHeapReads = instInvalidatesHeapReads . (.instr)
 
 ||| Ordering axis: true iff `nd` imposes a memory/RC/call ordering barrier
 ||| (cannot be reordered past interfering accesses or hoisted/sunk out of order).
@@ -139,12 +96,12 @@ public export
 barrierInvalidatesHeapReads (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 public export
-0 applyNeverHashCons : (nd : UOpNode) -> nd.instr = InstApply -> nodeCanHashCons nd = False
+0 applyNeverHashCons : (nd : UOpNode) -> nd.instr = InstApply -> floatingRecipe nd = False
 applyNeverHashCons (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
 
 public export
 0 barrierNeverHashCons : (nd : UOpNode) -> (sc : MemScope) ->
-                         nd.instr = InstBarrier sc -> nodeCanHashCons nd = False
+                         nd.instr = InstBarrier sc -> floatingRecipe nd = False
 barrierNeverHashCons (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 public export

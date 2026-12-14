@@ -188,7 +188,7 @@ public export
 collectSubtreeRegions : Bool -> FnGraph -> RegionId -> List RegionId
 collectSubtreeRegions stopAtNested fg start = runST (\s => do
   cTbl <- buildChildRgnTblST {s} stopAtNested fg.regions
-  collectSubtreeRegionsST (S (length fg.regions)) (maxRgnCapI fg.regions) cTbl start)
+  collectSubtreeRegionsST (S (length fg.regions)) (regionCapacity fg) cTbl start)
 
 public export
 collectReachableRegionsST : Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
@@ -211,6 +211,7 @@ collectReachableRegionsST limit rCap nm rm rootR = do
         mrn <- lookupST rm r
         whenJustST mrn (\rn => do
           _ <- pushSTVec out r
+          forEachST (reverse rn.decls) (pushR . snd)
           mTerm <- lookupST nm rn.term
           whenJustST mTerm (\tn => forEachST (reverse (childRegionsOfNode tn)) pushR)
           forEachST (reverse rn.stmts) (\sid => do
@@ -249,47 +250,52 @@ relocateNodeST nMap rMap n = do
 
 export
 relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Maybe RegionNode)
-relocateRegionST nMap rMap r = do
-  mId <- lookupST rMap r.rgnId
-  mPs <- mapStrictST (lookupST nMap) r.params
-  mSs <- mapStrictST (lookupST nMap) r.stmts
-  mTm <- lookupST nMap r.term
-  case (mId, mPs, mSs, mTm) of
-    (Just id', Just ps', Just ss', Just tm') =>
-      case r.parent of
-        Nothing =>
-          pure (if r.kind == RgnFnBody
-                  then Just (mkRootRegion id' ps' ss' tm')
-                  else Nothing)
-        Just p  => do
-          mPm <- lookupST rMap p
-          pure (map (\pm => mkChildRegion id' pm r.kind ps' ss' tm') mPm)
-    _ => pure Nothing
+relocateRegionST nMap rMap r =
+  let value : UOpId -> STMaybe s UOpId
+      value = \u => MkSTMaybe (lookupST nMap u)
+      label : RegionId -> STMaybe s RegionId
+      label = \k => MkSTMaybe (lookupST rMap k)
+      decl : (Nat, RegionId) -> STMaybe s (Nat, RegionId)
+      decl = \(i, k) => map (\j => (i, j)) (label k)
+  in runSTMaybe $ MkRegionNode <$> label r.rgnId <*> traverse label r.parent <*> pure r.kind
+           <*> traverse (traverseBlockArg value) r.args <*> traverse decl r.decls
+           <*> MkSTMaybe (mapStrictST (lookupST nMap) r.stmts) <*> value r.term
 
 public export
 normalizeDenseIds : FnGraph -> FnGraph
 normalizeDenseIds fg =
-  if isDense 0 fg.nodes && isDenseR 0 fg.regions && fg.root < length fg.regions
+  if isDense 0 fg.nodes && isDenseR 0 (length fg.nodes) fg.regions && fg.root < length fg.regions
     then fg
     else runST (\s => do
-      nMap <- newSTTable {s} (maxNodeCapI fg.nodes)
-      rMap <- newSTTable (maxRgnCapI fg.regions)
+      nMap <- newSTTable {s} (definitionCapacity fg)
+      rMap <- newSTTable (regionCapacity fg)
       niRef <- newSTRef (the Nat 0)
       forEachST fg.nodes (\nd => do i <- readSTRef niRef; insertST nMap nd.nodeId i; writeSTRef niRef (S i))
       riRef <- newSTRef (the Nat 0)
-      forEachST fg.regions (\rn => do i <- readSTRef riRef; insertST rMap rn.rgnId i; writeSTRef riRef (S i))
+      forEachST fg.regions (\rn => do
+        i <- readSTRef riRef
+        insertST rMap rn.rgnId i
+        writeSTRef riRef (S i)
+        forEachST rn.args (\a => do
+          u <- readSTRef niRef
+          insertST nMap a.argId u
+          writeSTRef niRef (S u)))
       mNds <- mapStrictST (relocateNodeST nMap rMap) fg.nodes
       mRgs <- mapStrictST (relocateRegionST nMap rMap) fg.regions
       mRoot <- lookupST rMap fg.root
       pure (case (mNds, mRgs, mRoot) of
               (Just nds', Just rgs', Just root') =>
-                MkFnGraph fg.fnName fg.params fg.retTy root' nds' rgs'
+                MkFnGraph fg.fnName fg.retTy root' nds' rgs'
               _ => fg))
   where
     isDense : Nat -> List UOpNode -> Bool
     isDense _ [] = True
     isDense i (n :: ns) = n.nodeId == i && isDense (S i) ns
 
-    isDenseR : Nat -> List RegionNode -> Bool
-    isDenseR _ [] = True
-    isDenseR i (r :: rs) = r.rgnId == i && isDenseR (S i) rs
+    isDenseR : Nat -> Nat -> List RegionNode -> Bool
+    isDenseR _ _ [] = True
+    isDenseR i j (r :: rs) = r.rgnId == i && go j r.args && isDenseR (S i) (j + length r.args) rs
+      where
+        go : Nat -> List BlockArg -> Bool
+        go _ [] = True
+        go k (a :: as) = a.argId == k && go (S k) as

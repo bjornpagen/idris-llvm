@@ -68,6 +68,22 @@ definitionTableST fg = do
   forEachST fg.regions (\r => forEachST r.args (\a => insertST defs a.argId (Argument r.rgnId a)))
   pure defs
 
+||| Rewrite one statement at a time, preserving the declaration boundary
+||| before each expansion, including when the old instruction disappears.
+export
+expandStmtsST : (UOpId -> ST s (List UOpId)) -> RegionNode -> ST s RegionNode
+expandStmtsST expand r = go 0 0 r.stmts r.decls [] []
+  where
+    go : Nat -> Nat -> List UOpId -> List (Nat, RegionId) ->
+         List UOpId -> List (Nat, RegionId) -> ST s RegionNode
+    go _ j [] ds ss acc =
+      pure ({stmts := reverse ss, decls := reverseOnto (map (\(_, k) => (j, k)) ds) acc} r)
+    go i j (u :: us) ds ss acc = do
+      xs <- expand u
+      let (here, later) = span (\(offset, _) => offset == i) ds
+      go (S i) (j + length xs) us later (reverseOnto ss xs)
+         (foldl (\as, (_, k) => (j, k) :: as) acc here)
+
 -- 2. STIdTable: fixed-capacity [0, cap) dense table backed directly by STArray
 
 export

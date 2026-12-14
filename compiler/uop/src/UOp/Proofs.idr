@@ -1,16 +1,16 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Machine-checked soundness proofs for the 44-op Scoped-Region UOp kernel.
+||| Machine-checked soundness proofs for the Scoped-Region UOp kernel.
 |||
 ||| Covers:
-||| 1. Closed 44-op cardinality, completeness, uniqueness (`NoDup`), and codecs.
+||| 1. Closed opcode cardinality, completeness, uniqueness (`NoDup`), and codecs.
 ||| 2. Unforgeability of linear capabilities (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`).
 ||| 3. Scoped hash-consing soundness (op purity, scoped table dominance/isolation,
-|||    and read-only deterministic `evalPureTyped` + `where`/DCE semantic proofs).
+|||    heap independence and selection on the executable scalar evaluator).
 ||| 4. Perceus heap-conservation & linear capability proofs directly over `UOp.Eval`
 |||    (`swapSlot`, `exchangeSlot`, `resetCell`, `reuseCell`, `fillHole`, `takeHole`).
 ||| 5. General niche layout round-trip proofs (arbitrary parameters) + sentinels.
-||| 6. Binary `.uir` wire codec bijections across all 14 sub-enums & primitives.
+||| 6. Binary `.uir` wire codec bijections for sub-enums and primitives.
 ||| 7. Totality, borrow, phase-boundary, and fuel-free `TypeEnv` fixpoint soundness.
 module UOp.Proofs
 
@@ -27,14 +27,13 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Props
-import UOp.Rewrite
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %default total
 
--- 1. Closed 44-Op Algebra, Completeness, NoDup & Codec Bijections
+-- 1. Closed Op Algebra, Completeness, NoDup & Codec Bijections
 
 public export
 data NoDup : List a -> Type where
@@ -42,73 +41,67 @@ data NoDup : List a -> Type where
   NDCons : {0 x : a} -> {0 xs : List a} -> (Not (Elem x xs)) -> NoDup xs -> NoDup (x :: xs)
 
 public export
-opCountIs44 : length UOp.Op.allOps = 44
-opCountIs44 = Refl
+opCountIs39 : length UOp.Op.allOps = 39
+opCountIs39 = Refl
 
 public export
 opCountWithinCap : LTE (length UOp.Op.allOps) 45
-opCountWithinCap = lteAddRight 44 {m = 1}
+opCountWithinCap = lteAddRight 39 {m = 6}
 
 public export
-retiredOpcodeAbsent : opFromCode 33 = Nothing
-retiredOpcodeAbsent = Refl
+retiredOpcodesAbsent : (opFromCode 1 = Nothing, opFromCode 5 = Nothing,
+                        opFromCode 6 = Nothing, opFromCode 15 = Nothing,
+                        opFromCode 33 = Nothing, opFromCode 36 = Nothing)
+retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl)
 
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
-allOpsComplete OpConst       = Here
-allOpsComplete OpParam       = There Here
-allOpsComplete OpAlu         = There (There Here)
-allOpsComplete OpCast        = There (There (There Here))
-allOpsComplete OpWhere       = There (There (There (There Here)))
-allOpsComplete OpJoin        = There (There (There (There (There Here))))
-allOpsComplete OpLoop        = There (There (There (There (There (There Here)))))
-allOpsComplete OpJump        = There (There (There (There (There (There (There Here))))))
-allOpsComplete OpSwitch      = There (There (There (There (There (There (There (There Here)))))))
-allOpsComplete OpReturn      = There (There (There (There (There (There (There (There (There Here))))))))
-allOpsComplete OpCall        = There (There (There (There (There (There (There (There (There (There Here)))))))))
-allOpsComplete OpTailCall    = There (There (There (There (There (There (There (There (There (There (There Here))))))))))
-allOpsComplete OpGuard       = There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))
-allOpsComplete OpCrash       = There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))
-allOpsComplete OpUnreachable = There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))
-allOpsComplete OpWait        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))
-allOpsComplete OpCon         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))
-allOpsComplete OpField       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))
-allOpsComplete OpTag         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))
-allOpsComplete OpLambda      = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))
-allOpsComplete OpApply       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))
-allOpsComplete OpMemoDelay   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))
-allOpsComplete OpMemoForce   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))
-allOpsComplete OpArrayBuild  = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))
-allOpsComplete OpArrayIndex  = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))
-allOpsComplete OpArrayView   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))
-allOpsComplete OpRange       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))
-allOpsComplete OpReduce      = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))
-allOpsComplete OpBarrier     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))
-allOpsComplete OpAlloc       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))
-allOpsComplete OpLoad        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))
-allOpsComplete OpStore       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))
-allOpsComplete OpExchange    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))
-allOpsComplete OpArrayUpdate = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))
-allOpsComplete OpShuffle     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))
-allOpsComplete OpAsyncCopy   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))
-allOpsComplete OpDup         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))
-allOpsComplete OpDrop        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))
-allOpsComplete OpIsUnique    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReset       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReuse       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpHole        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpFrameOp     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpExtCall     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))))
+allOpsComplete OpConst       = %search
+allOpsComplete OpAlu         = %search
+allOpsComplete OpCast        = %search
+allOpsComplete OpWhere       = %search
+allOpsComplete OpJump        = %search
+allOpsComplete OpSwitch      = %search
+allOpsComplete OpReturn      = %search
+allOpsComplete OpCall        = %search
+allOpsComplete OpTailCall    = %search
+allOpsComplete OpGuard       = %search
+allOpsComplete OpCrash       = %search
+allOpsComplete OpUnreachable = %search
+allOpsComplete OpCon         = %search
+allOpsComplete OpField       = %search
+allOpsComplete OpTag         = %search
+allOpsComplete OpLambda      = %search
+allOpsComplete OpApply       = %search
+allOpsComplete OpMemoDelay   = %search
+allOpsComplete OpMemoForce   = %search
+allOpsComplete OpArrayBuild  = %search
+allOpsComplete OpArrayIndex  = %search
+allOpsComplete OpArrayView   = %search
+allOpsComplete OpRange       = %search
+allOpsComplete OpReduce      = %search
+allOpsComplete OpBarrier     = %search
+allOpsComplete OpAlloc       = %search
+allOpsComplete OpLoad        = %search
+allOpsComplete OpStore       = %search
+allOpsComplete OpExchange    = %search
+allOpsComplete OpArrayUpdate = %search
+allOpsComplete OpShuffle     = %search
+allOpsComplete OpDup         = %search
+allOpsComplete OpDrop        = %search
+allOpsComplete OpIsUnique    = %search
+allOpsComplete OpReset       = %search
+allOpsComplete OpReuse       = %search
+allOpsComplete OpHole        = %search
+allOpsComplete OpFrameOp     = %search
+allOpsComplete OpExtCall     = %search
 
 public export
 parsePrintOpRoundtrip : (o : Op) -> parseOpName (opName o) = Just o
 parsePrintOpRoundtrip OpConst       = Refl
-parsePrintOpRoundtrip OpParam       = Refl
 parsePrintOpRoundtrip OpAlu         = Refl
 parsePrintOpRoundtrip OpCast        = Refl
 parsePrintOpRoundtrip OpWhere       = Refl
-parsePrintOpRoundtrip OpJoin        = Refl
-parsePrintOpRoundtrip OpLoop        = Refl
 parsePrintOpRoundtrip OpJump        = Refl
 parsePrintOpRoundtrip OpSwitch      = Refl
 parsePrintOpRoundtrip OpReturn      = Refl
@@ -117,7 +110,6 @@ parsePrintOpRoundtrip OpTailCall    = Refl
 parsePrintOpRoundtrip OpGuard       = Refl
 parsePrintOpRoundtrip OpCrash       = Refl
 parsePrintOpRoundtrip OpUnreachable = Refl
-parsePrintOpRoundtrip OpWait        = Refl
 parsePrintOpRoundtrip OpCon         = Refl
 parsePrintOpRoundtrip OpField       = Refl
 parsePrintOpRoundtrip OpTag         = Refl
@@ -137,7 +129,6 @@ parsePrintOpRoundtrip OpStore       = Refl
 parsePrintOpRoundtrip OpExchange    = Refl
 parsePrintOpRoundtrip OpArrayUpdate = Refl
 parsePrintOpRoundtrip OpShuffle     = Refl
-parsePrintOpRoundtrip OpAsyncCopy   = Refl
 parsePrintOpRoundtrip OpDup         = Refl
 parsePrintOpRoundtrip OpDrop        = Refl
 parsePrintOpRoundtrip OpIsUnique    = Refl
@@ -150,12 +141,9 @@ parsePrintOpRoundtrip OpExtCall     = Refl
 public export
 opCodeRoundtrip : (o : Op) -> opFromCode (opCode o) = Just o
 opCodeRoundtrip OpConst       = Refl
-opCodeRoundtrip OpParam       = Refl
 opCodeRoundtrip OpAlu         = Refl
 opCodeRoundtrip OpCast        = Refl
 opCodeRoundtrip OpWhere       = Refl
-opCodeRoundtrip OpJoin        = Refl
-opCodeRoundtrip OpLoop        = Refl
 opCodeRoundtrip OpJump        = Refl
 opCodeRoundtrip OpSwitch      = Refl
 opCodeRoundtrip OpReturn      = Refl
@@ -164,7 +152,6 @@ opCodeRoundtrip OpTailCall    = Refl
 opCodeRoundtrip OpGuard       = Refl
 opCodeRoundtrip OpCrash       = Refl
 opCodeRoundtrip OpUnreachable = Refl
-opCodeRoundtrip OpWait        = Refl
 opCodeRoundtrip OpCon         = Refl
 opCodeRoundtrip OpField       = Refl
 opCodeRoundtrip OpTag         = Refl
@@ -184,7 +171,6 @@ opCodeRoundtrip OpStore       = Refl
 opCodeRoundtrip OpExchange    = Refl
 opCodeRoundtrip OpArrayUpdate = Refl
 opCodeRoundtrip OpShuffle     = Refl
-opCodeRoundtrip OpAsyncCopy   = Refl
 opCodeRoundtrip OpDup         = Refl
 opCodeRoundtrip OpDrop        = Refl
 opCodeRoundtrip OpIsUnique    = Refl
@@ -208,13 +194,13 @@ elemOpCode : Op -> List Op -> Bool
 elemOpCode _ []        = False
 elemOpCode x (y :: ys) = (opCode x == opCode y) || elemOpCode x ys
 
+distinctOpsList : List Op -> Bool
+distinctOpsList []        = True
+distinctOpsList (x :: xs) = not (elemOpCode x xs) && distinctOpsList xs
+
 public export
 allOpCodesDistinct : Bool
-allOpCodesDistinct = distinctOps UOp.Op.allOps
-  where
-    distinctOps : List Op -> Bool
-    distinctOps []        = True
-    distinctOps (x :: xs) = not (elemOpCode x xs) && distinctOps xs
+allOpCodesDistinct = distinctOpsList UOp.Op.allOps
 
 public export
 allOpCodesDistinctHolds : UOp.Proofs.allOpCodesDistinct = True
@@ -222,12 +208,9 @@ allOpCodesDistinctHolds = Refl
 
 opCodeEqRefl : (o : Op) -> (opCode o == opCode o) = True
 opCodeEqRefl OpConst       = Refl
-opCodeEqRefl OpParam       = Refl
 opCodeEqRefl OpAlu         = Refl
 opCodeEqRefl OpCast        = Refl
 opCodeEqRefl OpWhere       = Refl
-opCodeEqRefl OpJoin        = Refl
-opCodeEqRefl OpLoop        = Refl
 opCodeEqRefl OpJump        = Refl
 opCodeEqRefl OpSwitch      = Refl
 opCodeEqRefl OpReturn      = Refl
@@ -236,7 +219,6 @@ opCodeEqRefl OpTailCall    = Refl
 opCodeEqRefl OpGuard       = Refl
 opCodeEqRefl OpCrash       = Refl
 opCodeEqRefl OpUnreachable = Refl
-opCodeEqRefl OpWait        = Refl
 opCodeEqRefl OpCon         = Refl
 opCodeEqRefl OpField       = Refl
 opCodeEqRefl OpTag         = Refl
@@ -256,7 +238,6 @@ opCodeEqRefl OpStore       = Refl
 opCodeEqRefl OpExchange    = Refl
 opCodeEqRefl OpArrayUpdate = Refl
 opCodeEqRefl OpShuffle     = Refl
-opCodeEqRefl OpAsyncCopy   = Refl
 opCodeEqRefl OpDup         = Refl
 opCodeEqRefl OpDrop        = Refl
 opCodeEqRefl OpIsUnique    = Refl
@@ -265,10 +246,6 @@ opCodeEqRefl OpReuse       = Refl
 opCodeEqRefl OpHole        = Refl
 opCodeEqRefl OpFrameOp     = Refl
 opCodeEqRefl OpExtCall     = Refl
-
-distinctOpsList : List Op -> Bool
-distinctOpsList []        = True
-distinctOpsList (x :: xs) = not (elemOpCode x xs) && distinctOpsList xs
 
 notElemByCode : (x : Op) -> (xs : List Op) -> elemOpCode x xs = False -> Not (Elem x xs)
 notElemByCode x (x :: ys) h Here =
@@ -297,7 +274,7 @@ distinctOpsSound (x :: xs) prf =
 
 public export
 allOpsNoDup : NoDup UOp.Op.allOps
-allOpsNoDup = distinctOpsSound UOp.Op.allOps Refl
+allOpsNoDup = distinctOpsSound UOp.Op.allOps allOpCodesDistinctHolds
 
 -- 2. Unforgeability of Linear Capabilities & Arithmetic/Cast Soundness/Completeness
 
@@ -815,13 +792,10 @@ hashConsSound OpConst       Refl = (Refl, Refl, Refl, Refl)
 hashConsSound OpAlu         Refl = (Refl, Refl, Refl, Refl)
 hashConsSound OpCast        Refl = (Refl, Refl, Refl, Refl)
 hashConsSound OpWhere       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpField       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpTag         Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpArrayIndex  Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpArrayView   Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpParam       p = absurd p
-hashConsSound OpJoin        p = absurd p
-hashConsSound OpLoop        p = absurd p
+hashConsSound OpField       p = absurd p
+hashConsSound OpTag         p = absurd p
+hashConsSound OpArrayIndex  p = absurd p
+hashConsSound OpArrayView   p = absurd p
 hashConsSound OpJump        p = absurd p
 hashConsSound OpSwitch      p = absurd p
 hashConsSound OpReturn      p = absurd p
@@ -830,7 +804,6 @@ hashConsSound OpTailCall    p = absurd p
 hashConsSound OpGuard       p = absurd p
 hashConsSound OpCrash       p = absurd p
 hashConsSound OpUnreachable p = absurd p
-hashConsSound OpWait        p = absurd p
 hashConsSound OpCon         p = absurd p
 hashConsSound OpLambda      p = absurd p
 hashConsSound OpApply       p = absurd p
@@ -846,7 +819,6 @@ hashConsSound OpStore       p = absurd p
 hashConsSound OpExchange    p = absurd p
 hashConsSound OpArrayUpdate p = absurd p
 hashConsSound OpShuffle     p = absurd p
-hashConsSound OpAsyncCopy   p = absurd p
 hashConsSound OpDup         p = absurd p
 hashConsSound OpDrop        p = absurd p
 hashConsSound OpIsUnique    p = absurd p
@@ -857,8 +829,9 @@ hashConsSound OpFrameOp     p = absurd p
 hashConsSound OpExtCall     p = absurd p
 
 public export
-fieldAlwaysPure : opCanHashCons OpField = True
-fieldAlwaysPure = Refl
+projectionsAreBindings : (opRole OpField = RoleStmt, opRole OpTag = RoleStmt,
+                          opRole OpArrayIndex = RoleStmt, opRole OpArrayView = RoleStmt)
+projectionsAreBindings = (Refl, Refl, Refl, Refl)
 
 public export
 conNeverConsed : opCanHashCons OpCon = False
@@ -887,13 +860,10 @@ pureOpsNeverInvalidateHeapReads OpConst       Refl = Refl
 pureOpsNeverInvalidateHeapReads OpAlu         Refl = Refl
 pureOpsNeverInvalidateHeapReads OpCast        Refl = Refl
 pureOpsNeverInvalidateHeapReads OpWhere       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpField       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpTag         Refl = Refl
-pureOpsNeverInvalidateHeapReads OpArrayIndex  Refl = Refl
-pureOpsNeverInvalidateHeapReads OpArrayView   Refl = Refl
-pureOpsNeverInvalidateHeapReads OpParam       Refl impossible
-pureOpsNeverInvalidateHeapReads OpJoin        Refl impossible
-pureOpsNeverInvalidateHeapReads OpLoop        Refl impossible
+pureOpsNeverInvalidateHeapReads OpField       Refl impossible
+pureOpsNeverInvalidateHeapReads OpTag         Refl impossible
+pureOpsNeverInvalidateHeapReads OpArrayIndex  Refl impossible
+pureOpsNeverInvalidateHeapReads OpArrayView   Refl impossible
 pureOpsNeverInvalidateHeapReads OpJump        Refl impossible
 pureOpsNeverInvalidateHeapReads OpSwitch      Refl impossible
 pureOpsNeverInvalidateHeapReads OpReturn      Refl impossible
@@ -902,7 +872,6 @@ pureOpsNeverInvalidateHeapReads OpTailCall    Refl impossible
 pureOpsNeverInvalidateHeapReads OpGuard       Refl impossible
 pureOpsNeverInvalidateHeapReads OpCrash       Refl impossible
 pureOpsNeverInvalidateHeapReads OpUnreachable Refl impossible
-pureOpsNeverInvalidateHeapReads OpWait        Refl impossible
 pureOpsNeverInvalidateHeapReads OpCon         Refl impossible
 pureOpsNeverInvalidateHeapReads OpLambda      Refl impossible
 pureOpsNeverInvalidateHeapReads OpApply       Refl impossible
@@ -918,7 +887,6 @@ pureOpsNeverInvalidateHeapReads OpStore       Refl impossible
 pureOpsNeverInvalidateHeapReads OpExchange    Refl impossible
 pureOpsNeverInvalidateHeapReads OpArrayUpdate Refl impossible
 pureOpsNeverInvalidateHeapReads OpShuffle     Refl impossible
-pureOpsNeverInvalidateHeapReads OpAsyncCopy   Refl impossible
 pureOpsNeverInvalidateHeapReads OpDup         Refl impossible
 pureOpsNeverInvalidateHeapReads OpDrop        Refl impossible
 pureOpsNeverInvalidateHeapReads OpIsUnique    Refl impossible
@@ -950,11 +918,10 @@ holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 ||| to `UOp.Pass.RewritePure.nodeInvalidatesHeapReads`.
 public export
 structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) ->
-  (instInvalidatesHeapReads (InstLoop r)           = True,
-   instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
+  (instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
    instInvalidatesHeapReads (InstRange AxisLoop r) = True,
    instInvalidatesHeapReads (InstReduce step r)    = True)
-structuredRegionsInvalidateHeapReads _ _ = (Refl, Refl, Refl, Refl)
+structuredRegionsInvalidateHeapReads _ _ = (Refl, Refl, Refl)
 
 ||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
 ||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.
@@ -1021,11 +988,6 @@ extHashConsNeverInvalidates s prf =
   let (_, pMem, _, pWRc, _) = extHashConsSound s prf
   in rewrite pMem in rewrite pWRc in Refl
 
-public export
-paramKeyDisjointRegions : (r1, r2 : RegionId) -> (s1, s2 : Nat) ->
-                          Not (r1 = r2) -> Not (MkParamKey r1 s1 = MkParamKey r2 s2)
-paramKeyDisjointRegions _ _ _ _ neq Refl = neq Refl
-
 ||| Popping a child scope discards every pure node inserted inside that child,
 ||| guaranteeing sibling switch arms can never leak SSA definitions to each other.
 public export
@@ -1033,128 +995,44 @@ popScopeDiscardsChildBindings : (k : PureKey) -> (u : UOpId) -> (st : ScopedTabl
                                 popScope (insertScope k u (pushScope st)) = st
 popScopeDiscardsChildBindings _ _ _ = Refl
 
-||| Helper: `lookup` on a filtered layer never finds a key whose predicate is False.
-lookupFilterHeapReadNone : (k : PureKey) -> isHeapReadKey k = True ->
-                           (layer : List (PureKey, UOpId)) ->
-                           lookup k (evictLayer layer) = Nothing
-lookupFilterHeapReadNone _ _ [] = Refl
-lookupFilterHeapReadNone k hk ((k', v) :: rest) with (isHeapReadKey k') proof hkp
-  lookupFilterHeapReadNone k hk ((k', v) :: rest) | True = lookupFilterHeapReadNone k hk rest
-  lookupFilterHeapReadNone k hk ((k', v) :: rest) | False with (k == k') proof eqkk
-    lookupFilterHeapReadNone k hk ((k', v) :: rest) | False | False = lookupFilterHeapReadNone k hk rest
-    lookupFilterHeapReadNone k hk ((k', v) :: rest) | False | True =
-      void (heapKeyEqFalse k k' hk hkp eqkk)
-      where
-        heapKeyEqFalse : (a, b : PureKey) -> isHeapReadKey a = True -> isHeapReadKey b = False ->
-                         (a == b) = True -> Void
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKConst _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKAlu _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKCast _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKWhere _ _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKArrayView _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKExtPure _ _ _) _ ha _ _ = absurd ha
-
-||| Machine-checked memory-barrier hash-consing soundness:
-||| after `evictHeapReads`, NO heap-reading key (`PKField`, `PKTag`, `PKArrayIndex`)
-||| can ever be retrieved from ANY layer of `ScopedTable`.
+||| The expression table can only produce scalar recipes. A scheduled
+||| projection has no key to evict when its backing storage changes.
 public export
-evictHeapReadsClearsHeapKeys : (k : PureKey) -> isHeapReadKey k = True -> (st : ScopedTable) ->
-                               lookupScope k (evictHeapReads st) = Nothing
-evictHeapReadsClearsHeapKeys _ _ [] = Refl
-evictHeapReadsClearsHeapKeys k hk (layer :: rest) =
-  rewrite lookupFilterHeapReadNone k hk layer in evictHeapReadsClearsHeapKeys k hk rest
-
-||| Pure memory-free keys (constants, ALU, casts, where) survive `evictHeapReads`
-||| untouched when inserted in the top scope!
-public export
-evictHeapReadsKeepsMemoryFreeKey : (k : PureKey) -> isHeapReadKey k = False ->
-                                   (u : UOpId) -> (st : ScopedTable) ->
-                                   evictHeapReads (insertScope k u (pushScope st)) =
-                                   insertScope k u (pushScope (evictHeapReads st))
-evictHeapReadsKeepsMemoryFreeKey k hk u st = rewrite hk in Refl
-
-||| Any instruction satisfying `instInvalidatesHeapReads ins = True` clears every
-||| cached heap-reading key via `applyInvalidation`.
-public export
-applyInvalidationClearsHeapKeys : (ins : Instruction) -> instInvalidatesHeapReads ins = True ->
-                                  (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                                  lookupScope k (applyInvalidation ins st).scopes = Nothing
-applyInvalidationClearsHeapKeys ins hInv k hk (MkBuildState nn nr ns rs sc) =
-  rewrite hInv in evictHeapReadsClearsHeapKeys k hk sc
+0 recipeRole : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+               opRole (recipeNode u r key).op = RolePure
+recipeRole _ _ (PKConst _)       = Refl
+recipeRole _ _ (PKAlu _ _ _)     = Refl
+recipeRole _ _ (PKCast _ _ _)    = Refl
+recipeRole _ _ (PKWhere _ _ _ _) = Refl
 
 public export
-barrierEvictsHeapReads : (sc : MemScope) -> (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                         lookupScope k (applyInvalidation (InstBarrier sc) st).scopes = Nothing
-barrierEvictsHeapReads sc = applyInvalidationClearsHeapKeys (InstBarrier sc) Refl
+0 bindingHasNoKey : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                    (n : UOpNode) -> opRole n.op = RoleStmt ->
+                    Not (recipeNode u r key = n)
+bindingHasNoKey u r key _ stmt Refl =
+  distinct (trans (sym (recipeRole u r key)) stmt)
+  where
+    distinct : RolePure = RoleStmt -> Void
+    distinct Refl impossible
 
+||| All three operands have been demanded before selection.
 public export
-applyEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                       lookupScope k (applyInvalidation InstApply st).scopes = Nothing
-applyEvictsHeapReads = applyInvalidationClearsHeapKeys InstApply Refl
+0 whereSound : (u : UOpId) -> (r : RegionId) -> (ty : Ty) -> (c, x, y : UOpId) ->
+               (b : Bool) -> (t, f : Val) ->
+               evalPureNode (recipeNode u r (PKWhere ty c x y)) [VBool b, t, f] =
+               Right (if b then t else f)
+whereSound _ _ _ _ _ _ True _ _ = Refl
+whereSound _ _ _ _ _ _ False _ _ = Refl
 
+||| Discarding a successful scalar result preserves the continuation for
+||| every heap. The premise does not permit erasing input demands or guards.
 public export
-holeFillEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                          lookupScope k (applyInvalidation (InstHole HoleFill) st).scopes = Nothing
-holeFillEvictsHeapReads = applyInvalidationClearsHeapKeys (InstHole HoleFill) Refl
-
-||| Semantic soundness of `where(true, t, f) = t` on `evalPureTyped`.
-public export
-whereTrueSound : (env : Env ctx Val) -> (h : Heap) ->
-                 (vc : Var ctx TBool) -> (vt, vf : Var ctx a) ->
-                 lookupVar env vc = VBool True ->
-                 evalPureTyped {tenv} (EWhere a vc vt vf) env h = Right (lookupVar env vt)
-whereTrueSound env h vc vt vf eq = rewrite eq in Refl
-
-||| Semantic soundness of `where(false, t, f) = f` on `evalPureTyped`.
-public export
-whereFalseSound : (env : Env ctx Val) -> (h : Heap) ->
-                  (vc : Var ctx TBool) -> (vt, vf : Var ctx a) ->
-                  lookupVar env vc = VBool False ->
-                  evalPureTyped {tenv} (EWhere a vc vt vf) env h = Right (lookupVar env vf)
-whereFalseSound env h vc vt vf eq = rewrite eq in Refl
-
-||| Semantic soundness of dead pure binding elimination before `TReturn (There v)`:
-||| discarding an unused pure binding that succeeds yields the identical outcome & heap.
-public export
-dcePureReturnSound :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {t, retT : Ty} ->
-  (fuel : Nat) ->
-  (jEnv : JoinEnv tenv sigs cenv ph joins retT) ->
-  (lEnv : LoopEnv tenv sigs cenv ph loops retT) ->
-  (vEnv : Env ctx Val) -> (h : Heap) ->
-  (e : PureExpr tenv ctx gctx t) -> (v : Var ctx retT) -> (val : Val) ->
-  evalPureTyped e vEnv h = Right val ->
-  evalRegionTyped (S (S fuel)) jEnv lEnv vEnv (SPure e (TReturn (There v))) h =
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (TReturn v) h
-dcePureReturnSound fuel jEnv lEnv vEnv h e v val ok = rewrite ok in Refl
+0 discardSuccessfulRecipe : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                            (vs : List Val) -> (v : Val) ->
+                            evalPureNode (recipeNode u r key) vs = Right v ->
+                            (h : Heap) -> (next : Heap -> Either MachineFault Val) ->
+                            (evalPureNode (recipeNode u r key) vs >>= (\_ => next h)) = next h
+discardSuccessfulRecipe u r key vs v ok h next = rewrite ok in Refl
 
 -- 4. Perceus Heap-Conservation & Linear Capability Proofs Over `UOp.Eval`
 
@@ -1773,14 +1651,6 @@ wireShuffleRoundtrip ShflIdx       = Refl
 wireShuffleRoundtrip ShflBroadcast = Refl
 
 public export
-wireAsyncCopyRoundtrip : (k : AsyncCopyKind) -> asyncCopyKindFromCode (asyncCopyKindCode k) = Just k
-wireAsyncCopyRoundtrip CopyGlobalToShared = Refl
-wireAsyncCopyRoundtrip CopyTma2D          = Refl
-wireAsyncCopyRoundtrip CopyVmemDma        = Refl
-wireAsyncCopyRoundtrip CopyIciSend        = Refl
-wireAsyncCopyRoundtrip CopyPeerStore      = Refl
-
-public export
 wireCacheHintRoundtrip : (c : CacheHint) -> cacheHintFromCode (cacheHintCode c) = Just c
 wireCacheHintRoundtrip CacheDefault   = Refl
 wireCacheHintRoundtrip CacheStreaming = Refl
@@ -1833,8 +1703,6 @@ wireRgnKindRoundtrip RgnArrayBody  = Refl
 wireRgnKindRoundtrip RgnRangeBody  = Refl
 wireRgnKindRoundtrip RgnReduceBody = Refl
 wireRgnKindRoundtrip RgnUpdateBody = Refl
-wireRgnKindRoundtrip RgnWaitResume = Refl
-wireRgnKindRoundtrip RgnWaitCancel = Refl
 
 -- 7. Erased-Premise Gate, Borrow Safety, Phase Boundaries & Fuel-Free TypeEnv Fixpoints
 

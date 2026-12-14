@@ -25,10 +25,6 @@ public export
 nfMustTailBit : Bits16
 nfMustTailBit = 2
 
-public export
-nfGpuKernelBit : Bits16
-nfGpuKernelBit = 4
-
 -- Pure list & small graph helpers
 
 public export

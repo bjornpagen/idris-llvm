@@ -919,8 +919,8 @@ evalFrameOp fk n ty vs h = do
 -- Only admitted scalar recipes can be evaluated on demand. Reading
 -- storage belongs to the statement below that establishes the result.
 public export
-evalPureNode : UOpNode -> List Val -> Heap -> Either MachineFault Val
-evalPureNode nd vs _ = case (nd.instr, vs) of
+evalPureNode : UOpNode -> List Val -> Either MachineFault Val
+evalPureNode nd vs = case (nd.instr, vs) of
   (InstConst c, []) => Right (constToVal c)
   (InstAlu aop, _) => evalAlu aop vs
   (InstCast cop, [v]) => evalCast cop nd.ty v
@@ -934,7 +934,7 @@ evalBinding nd vs h = case (nd.instr, vs) of
   (InstArrayIndex, arr :: idxs) => evalArrayIndexVal arr idxs h
   (InstArrayView rk, base :: off :: rest) =>
     let (exts, strs) = splitAt rk rest in evalArrayViewVal base off exts strs
-  _ => evalPureNode nd vs h
+  _ => evalPureNode nd vs
 
 -- Flat Arena Evaluator (`runFn`)
 
@@ -963,8 +963,9 @@ mutual
         case lookupNode u fg.nodes of
           Nothing => Left (FaultMissingEntity ("v" ++ show u))
           Just nd => do
+            unless (floatingRecipe nd) (Left (FaultTypeError ("unestablished result v" ++ show u)))
             (vs, env1) <- demandVals bound fg nd.src env h
-            v <- evalPureNode nd vs h
+            v <- evalPureNode nd vs
             Right (v, setVal nd v env1)
 
   demandVals : Nat -> FnGraph -> List UOpId -> ValEnv -> Heap -> Either MachineFault (List Val, ValEnv)

@@ -60,7 +60,6 @@ record OrigST (0 s : Type) where
   rmNodes    : STBitSet s
   rmRgns     : STBitSet s
   zeroCap    : STBitSet s
-  hasZeroCap : STRef s Bool
   dirty      : STRef s Bool
 
 public export
@@ -77,8 +76,8 @@ mkOrigST fg = do
   forEachST (reverse fg.nodes) (\nd =>
     modifyST br nd.home (\cur => Just (nd.nodeId :: fromMaybe [] cur)))
   rmN <- newSTBitSet nCap; rmR <- newSTBitSet rCap; zc <- newSTBitSet nCap
-  hzc <- newSTRef False; drt <- newSTRef False
-  pure (MkOrigST fg nt rt ct br (S (length fg.regions)) rmN rmR zc hzc drt)
+  drt <- newSTRef False
+  pure (MkOrigST fg nt rt ct br (S (length fg.regions)) rmN rmR zc drt)
 
 collectLiveSubtreeST : OrigST s -> RegionId -> STBitSet s -> STVec s RegionId ->
                        STVec s RegionId -> ST s (List RegionId)
@@ -125,19 +124,15 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
           subNodes <- toListSTVec subNVec
           clearST rMap; clearST nMap
           rIdxRef <- newSTRef (the Nat 0)
-          forEachST subRgns (\oldR => do i <- readSTRef rIdxRef; insertST rMap oldR i; writeSTRef rIdxRef (S i))
           nIdxRef <- newSTRef (the Nat 0)
-          forEachST subNodes (\oldU => do i <- readSTRef nIdxRef; insertST nMap oldU i; writeSTRef nIdxRef (S i))
+          forEachST subRgns (\oldR => do
+            numberValueST rIdxRef rMap oldR
+            mr <- lookupST st.rgnTbl oldR
+            whenJustST mr (\rn => forEachST rn.args (numberValueST nIdxRef nMap . argId)))
+          forEachST subNodes (numberValueST nIdxRef nMap)
           errRef <- newSTRef (the (Maybe String) Nothing)
           let reqR = requireRemapST errRef "region" rMap
               reqN = requireRemapST errRef "node" nMap
-              -- Preserve exact declared OwnershipMode on both explicit args and captures
-              -- parsed once at DefuncCollect (zero synthesized Owned defaults).
-              liftedParams = site.argParams ++ site.capParams
-              liftedRet    = fam.sig.retTy
-          hasZc <- readSTRef st.hasZeroCap
-          let skipStmt : UOpId -> ST s Bool
-              skipStmt su = ifST hasZc (testBitST st.zeroCap su) (pure False)
           liftedRgnsVec <- newSTVec (length subRgns)
           forEachST subRgns (\oldR => do
             mrn <- lookupST st.rgnTbl oldR
@@ -148,7 +143,7 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
                            Nothing => pure Nothing
                            Just p  => map Just (reqR p))
               let knd' = if oldR == site.bodyRgn then RgnFnBody else rn.kind
-              rn' <- remapRegionCheckedST errRef nMap rMap newId par' knd' (\_ => pure False) skipStmt rn
+              rn' <- remapRegionCheckedST errRef nMap rMap newId par' knd' (testBitST st.zeroCap) rn
               _ <- pushSTVec liftedRgnsVec rn'; pure ()))
           liftedNodesVec <- newSTVec (length subNodes)
           forEachST subNodes (\oldU => do
@@ -163,13 +158,13 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
             Nothing  => do
               lRgns  <- toListSTVec liftedRgnsVec
               lNodes <- toListSTVec liftedNodesVec
-              let liftedFn  = MkFnGraph site.liftedName liftedParams liftedRet 0 lNodes lRgns
+              let liftedFn  = MkFnGraph site.liftedName fam.sig.retTy 0 lNodes lRgns
                   isZeroCap = isNil site.capParams
               -- Keep `nd.ty = TClosure cid` until Step 6 so Step 5 recognizes every OpApply.
               mLam <- lookupST st.nodeTbl site.lamNodeId
               whenJustST mLam (\lamNd =>
                 insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lamNd))
-              whenST isZeroCap (do setBitST st.zeroCap site.lamNodeId; writeSTRef st.hasZeroCap True)
+              whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
               forEachST subNodes (setBitST st.rmNodes)
               forEachST subRgns  (setBitST st.rmRgns)
               writeSTRef st.dirty True
@@ -183,16 +178,7 @@ finalizeOrigST st = do
   d <- readSTRef st.dirty
   ifST (not d) (pure (Right st.graph)) (do
     nds' <- mapListST (\nd => do mv <- lookupST st.nodeTbl nd.nodeId; pure (fromMaybe nd mv)) st.graph.nodes
-    hzc  <- readSTRef st.hasZeroCap
-    rgs' <- ifST (not hzc) (pure st.graph.regions) (
-              mapListST (\rn => do
-                acc <- newSTRef (the (List UOpId) [])
-                forEachST rn.stmts (\su => do
-                  zc <- testBitST st.zeroCap su
-                  unlessST zc (modifySTRef acc (su ::)))
-                rev <- readSTRef acc
-                pure (withRegionStmts (reverse rev) rn)) st.graph.regions)
-    compactFnGraphCheckedST (withGraphBody nds' rgs' st.graph) st.rmNodes st.rmRgns)
+    compactFnGraphCheckedST (withGraphNodes nds' st.graph) st.rmNodes st.rmRgns (testBitST st.zeroCap))
 
 ||| Synthesize `__idris_apply_clos_<cid>` from a validated `ResolvedFamily`.
 |||
@@ -206,18 +192,12 @@ finalizeOrigST st = do
 public export
 buildDispatcherST : ResolvedFamily -> STTable s LambdaSite -> ST s FnGraph
 buildDispatcherST fam lamsTbl = do
-  let argSpecs = fam.sig.argParams
-      retT     = fam.sig.retTy
-      fnPars   = (TSum fam.sumId, Owned) :: argSpecs
-  b <- newFnBuildST fam.dispatchName fnPars retT
-  closP <- emitParamST b 0 0 (TSum fam.sumId) Owned
-  argPsVec <- newSTVec (length argSpecs)
-  slotRef  <- newSTRef (the Nat 1)
-  forEachST argSpecs (\(t, m) => do
-    sl <- readSTRef slotRef; writeSTRef slotRef (S sl)
-    p <- emitParamST b 0 sl t m; _ <- pushSTVec argPsVec p; pure ())
-  argPs <- toListSTVec argPsVec
-  let rootPs = closP :: argPs
+  b <- newFnBuildST fam.dispatchName fam.sig.retTy
+  clos <- emitArgST b (TSum fam.sumId, Owned)
+  args <- mapListST (emitArgST b) fam.sig.argParams
+  let rootPs = clos :: args
+      closP = clos.argId
+      argPs = map argId args
       emitArm : RegionId -> LambdaSite -> ST s (List UOpId, TermId)
       emitArm rid site = do
         fIdsVec <- newSTVec (length site.capParams)

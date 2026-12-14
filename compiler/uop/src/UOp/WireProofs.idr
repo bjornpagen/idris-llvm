@@ -285,10 +285,6 @@ wireArgRoundtrip : (laws : WirePrimLaws) -> (a : ArgPayload) -> (rest : List Bit
                    decodeArg (encodeArg a ++ rest) = Right (a, rest)
 wireArgRoundtrip _ ArgNone _ = Refl
 wireArgRoundtrip laws (ArgConst c) rest = rewrite wireConstRoundtrip laws c rest in Refl
-wireArgRoundtrip laws (ArgParamSlot i m) rest =
-  rewrite sym (appendAssociative (encodeNat i) [ownershipCode m] rest) in
-  rewrite laws.natLaw i (ownershipCode m :: rest) in
-  rewrite wireOwnershipRoundtrip m in Refl
 wireArgRoundtrip _ (ArgAlu a) rest = rewrite wireAluRoundtrip a rest in Refl
 wireArgRoundtrip _ (ArgCast c) _ = rewrite wireCastRoundtrip c in Refl
 wireArgRoundtrip laws (ArgGuard g c l) rest =
@@ -308,7 +304,6 @@ wireArgRoundtrip laws (ArgExtSym i nm) rest =
   rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
   rewrite laws.natLaw i (encodeString nm ++ rest) in
   rewrite laws.strLaw nm rest in Refl
-wireArgRoundtrip laws (ArgRegion r) rest = rewrite laws.natLaw r rest in Refl
 wireArgRoundtrip laws (ArgJump r) rest = rewrite laws.natLaw r rest in Refl
 wireArgRoundtrip laws (ArgSwitch arms d) rest =
   rewrite sym (appendAssociative (encodeNat (length arms) ++ encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d) rest) in
@@ -316,10 +311,6 @@ wireArgRoundtrip laws (ArgSwitch arms d) rest =
   rewrite laws.natLaw (length arms) (encodeListElems (encodePair encodeInteger encodeNat) arms ++ (encodeNat d ++ rest)) in
   rewrite wireListElemsRoundtrip (encodePair encodeInteger encodeNat) (decodePair decodeInteger decodeNat) (wirePairRoundtrip encodeInteger decodeInteger encodeNat decodeNat laws.intLaw laws.natLaw) arms (encodeNat d ++ rest) in
   rewrite laws.natLaw d rest in Refl
-wireArgRoundtrip laws (ArgWait r c) rest =
-  rewrite sym (appendAssociative (encodeNat r) (encodeNat c) rest) in
-  rewrite laws.natLaw r (encodeNat c ++ rest) in
-  rewrite laws.natLaw c rest in Refl
 wireArgRoundtrip laws (ArgCon s c m) rest =
   rewrite sym (appendAssociative (encodeNat s) (encodeNat c ++ encodeBits64LE m) rest) in
   rewrite laws.natLaw s ((encodeNat c ++ encodeBits64LE m) ++ rest) in
@@ -368,7 +359,6 @@ wireArgRoundtrip _ (ArgBarrier sc) _ = rewrite wireMemScopeRoundtrip sc in Refl
 wireArgRoundtrip _ (ArgAtomic sc ch) _ =
   rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
 wireArgRoundtrip _ (ArgShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
-wireArgRoundtrip _ (ArgAsyncCopy ak) _ = rewrite wireAsyncCopyRoundtrip ak in Refl
 
 -- A reduction's accumulator type occurs only once on the wire. A raw
 -- arena can still pair a checked step with a different node type.
@@ -411,15 +401,11 @@ public export
 0 instructionRoundtrip : {t : Ty} -> (ins : Instruction) -> {auto 0 valid : WireResult ins t} ->
                          decodeInstruction t (instructionOp ins) (instructionArg ins) = Right ins
 instructionRoundtrip (InstConst _)       = Refl
-instructionRoundtrip (InstParam _ _)     = Refl
 instructionRoundtrip (InstAlu _)         = Refl
 instructionRoundtrip (InstCast _)        = Refl
 instructionRoundtrip InstWhere           = Refl
 instructionRoundtrip (InstGuard _ _ _)   = Refl
-instructionRoundtrip (InstJoin _)        = Refl
-instructionRoundtrip (InstLoop _)        = Refl
 instructionRoundtrip (InstSwitch _ _)    = Refl
-instructionRoundtrip (InstWait _ _)      = Refl
 instructionRoundtrip (InstCon _ _ _)     = Refl
 instructionRoundtrip (InstField _ _ _)   = Refl
 instructionRoundtrip InstTag             = Refl
@@ -439,7 +425,6 @@ instructionRoundtrip (InstStore _)       = Refl
 instructionRoundtrip (InstExchange _ _)  = Refl
 instructionRoundtrip (InstArrayUpdate _) = Refl
 instructionRoundtrip (InstShuffle _)     = Refl
-instructionRoundtrip (InstAsyncCopy _)   = Refl
 instructionRoundtrip InstDup             = Refl
 instructionRoundtrip (InstDrop _)        = Refl
 instructionRoundtrip InstIsUnique        = Refl
@@ -485,22 +470,33 @@ public export
 wireReductionRoundtrip laws step u flags home extent seed body rest = wireNodeRoundtrip laws _ Refl rest
 
 public export
+wireBlockArgRoundtrip : (laws : WirePrimLaws) -> (arg : BlockArg) -> (rest : List Bits8) ->
+                        decodeBlockArg (encodeBlockArg arg ++ rest) = Right (arg, rest)
+wireBlockArgRoundtrip laws (MkBlockArg i fl ty m) rest =
+  rewrite sym (appendAssociative (encodeNat i) (encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode m]) rest) in
+  rewrite laws.natLaw i ((encodeBits16LE fl ++ encodeTy ty ++ [ownershipCode m]) ++ rest) in
+  rewrite sym (appendAssociative (encodeBits16LE fl) (encodeTy ty ++ [ownershipCode m]) rest) in
+  rewrite laws.b16Law fl ((encodeTy ty ++ [ownershipCode m]) ++ rest) in
+  rewrite sym (appendAssociative (encodeTy ty) [ownershipCode m] rest) in
+  rewrite wireTyRoundtrip laws ty (ownershipCode m :: rest) in
+  rewrite wireOwnershipRoundtrip m in Refl
+
+public export
 wireRegionRoundtrip : (laws : WirePrimLaws) -> (rn : RegionNode) -> (rest : List Bits8) ->
                       decodeRegion (encodeRegion rn ++ rest) = Right (rn, rest)
-wireRegionRoundtrip laws (MkRegionNode rid par knd ps ss tm) rest =
-  rewrite sym (appendAssociative (encodeNat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeNat ps ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite laws.natLaw rid ((encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeNat ps ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
-  rewrite sym (appendAssociative (encodeMaybe encodeNat par) ([rgnKindCode knd] ++ encodeList encodeNat ps ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite wireMaybeRoundtrip encodeNat decodeNat laws.natLaw par (([rgnKindCode knd] ++ encodeList encodeNat ps ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
+wireRegionRoundtrip laws (MkRegionNode rid par knd args decls ss tm) rest =
+  rewrite sym (appendAssociative (encodeNat rid) (encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
+  rewrite laws.natLaw rid ((encodeMaybe encodeNat par ++ [rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
+  rewrite sym (appendAssociative (encodeMaybe encodeNat par) ([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
+  rewrite wireMaybeRoundtrip encodeNat decodeNat laws.natLaw par (([rgnKindCode knd] ++ encodeList encodeBlockArg args ++ encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
   rewrite wireRgnKindRoundtrip knd in
-  rewrite sym (appendAssociative (encodeList encodeNat ps) (encodeList encodeNat ss ++ encodeNat tm) rest) in
-  rewrite sym (appendAssociative (encodeNat (length ps)) (encodeListElems encodeNat ps) ((encodeList encodeNat ss ++ encodeNat tm) ++ rest)) in
-  rewrite laws.natLaw (length ps) (encodeListElems encodeNat ps ++ ((encodeList encodeNat ss ++ encodeNat tm) ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw ps ((encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
+  rewrite sym (appendAssociative (encodeList encodeBlockArg args) (encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) rest) in
+  rewrite wireListRoundtrip laws encodeBlockArg decodeBlockArg (wireBlockArgRoundtrip laws) args ((encodeList (encodePair encodeNat encodeNat) decls ++ encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
+  rewrite sym (appendAssociative (encodeList (encodePair encodeNat encodeNat) decls) (encodeList encodeNat ss ++ encodeNat tm) rest) in
+  rewrite wireListRoundtrip laws (encodePair encodeNat encodeNat) (decodePair decodeNat decodeNat)
+            (wirePairRoundtrip encodeNat decodeNat encodeNat decodeNat laws.natLaw laws.natLaw) decls ((encodeList encodeNat ss ++ encodeNat tm) ++ rest) in
   rewrite sym (appendAssociative (encodeList encodeNat ss) (encodeNat tm) rest) in
-  rewrite sym (appendAssociative (encodeNat (length ss)) (encodeListElems encodeNat ss) (encodeNat tm ++ rest)) in
-  rewrite laws.natLaw (length ss) (encodeListElems encodeNat ss ++ (encodeNat tm ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw ss (encodeNat tm ++ rest) in
+  rewrite wireListRoundtrip laws encodeNat decodeNat laws.natLaw ss (encodeNat tm ++ rest) in
   rewrite laws.natLaw tm rest in Refl
 
 0 wireListWhere :
@@ -525,18 +521,9 @@ wireListWhere laws p enc dec law xs valid rest =
 public export
 0 wireFnBodyRoundtrip : (laws : WirePrimLaws) -> (fg : FnGraph) -> (0 valid : WireGraph fg) -> (rest : List Bits8) ->
                       decodeFnBody (encodeFnBody fg ++ rest) = Right (fg, rest)
-wireFnBodyRoundtrip laws (MkFnGraph nm ps rt root nds rgs) valid rest =
-  let ownLaw : (m : OwnershipMode) -> (r : List Bits8) ->
-               decodeTag "ownership" UOp.ExtSym.ownershipFromCode ([ownershipCode m] ++ r) = Right (m, r)
-      ownLaw m r = wireTagRoundtrip "ownership" ownershipCode UOp.ExtSym.ownershipFromCode wireOwnershipRoundtrip m r
-      encP : (Ty, OwnershipMode) -> List Bits8
-      encP = encodePair encodeTy (\m => [ownershipCode m])
-      decP : List Bits8 -> Either String ((Ty, OwnershipMode), List Bits8)
-      decP = decodePair decodeTy (decodeTag "ownership" UOp.ExtSym.ownershipFromCode)
-  in rewrite sym (appendAssociative (encodeString nm) (encodeList encP ps ++ encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
-     rewrite laws.strLaw nm ((encodeList encP ps ++ encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
-     rewrite sym (appendAssociative (encodeList encP ps) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
-     rewrite wireListRoundtrip laws encP decP (wirePairRoundtrip encodeTy decodeTy (\m => [ownershipCode m]) (decodeTag "ownership" UOp.ExtSym.ownershipFromCode) (wireTyRoundtrip laws) ownLaw) ps ((encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
+wireFnBodyRoundtrip laws (MkFnGraph nm rt root nds rgs) valid rest =
+     rewrite sym (appendAssociative (encodeString nm) (encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
+     rewrite laws.strLaw nm ((encodeTy rt ++ encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
      rewrite sym (appendAssociative (encodeTy rt) (encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in
      rewrite wireTyRoundtrip laws rt ((encodeNat root ++ encodeList encodeNode nds ++ encodeList encodeRegion rgs) ++ rest) in
      rewrite sym (appendAssociative (encodeNat root) (encodeList encodeNode nds ++ encodeList encodeRegion rgs) rest) in

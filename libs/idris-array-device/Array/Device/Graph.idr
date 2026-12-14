@@ -162,26 +162,18 @@ data RowExtent = FixedRows Nat | ArgumentRows
 export
 arrayKernel : String -> RowExtent -> Vect n (Ty, OwnershipMode) ->
               (Vect n UOpId -> UOpId -> BuildM (UOpId, List RegionNode)) -> FnGraph
-arrayKernel nm rows buffers body =
-  let args = toList buffers ++ case rows of
-               FixedRows _ => []
-               ArgumentRows => [(i64T, Borrow)]
-  in buildFnGraph nm args TUnit $ do
-       ps <- params 0 buffers
+arrayKernel nm rows buffers body = buildFnGraph nm TUnit $ do
+       ps <- traverse (uncurry blockParam) buffers
        (bound, root) <- case rows of
          FixedRows m => do
            c <- emitI64 (cast m) 0
            pure (c, toList ps)
          ArgumentRows => do
-           p <- emitParam (length buffers) Borrow i64T 0
-           pure (p, toList ps ++ [p])
-       (loop, regions) <- body ps bound
+           p <- blockParam i64T Borrow
+           pure (p.argId, toList ps ++ [p])
+       (loop, regions) <- body (map argId ps) bound
        ret <- emitUnitRet 0
-       pure (MkRegionNode 0 Nothing RgnFnBody root [loop] ret :: regions)
-  where
-    params : Nat -> Vect k (Ty, OwnershipMode) -> BuildM (Vect k UOpId)
-    params i [] = pure []
-    params i ((t, mode) :: rest) = [| emitParam i mode t 0 :: params (S i) rest |]
+       pure (MkRegionNode 0 Nothing RgnFnBody root [] [loop] ret :: regions)
 
 -- Empty domains have no addresses. Keep the physical pitch positive
 -- without substituting it for a zero trip count.
@@ -205,14 +197,14 @@ denseGraph nm rows cols inner prec layout redFl seed =
        cK   <- extent inner 0
        ldN  <- pitch cols cN
        ldK  <- pitch inner cK.ref
-       pI   <- emitParam 0 Borrow i64T 1
-       pJ   <- emitParam 0 Borrow i64T 2
+       pI   <- blockParam i64T Borrow
+       pJ   <- blockParam i64T Borrow
        z0   <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed 2
        pKi  <- reductionIndex 3
-       iK   <- emitAlu AluMul i64T 3 [pI, ldK]
+       iK   <- emitAlu AluMul i64T 3 [pI.argId, ldK]
        aIx  <- emitAlu AluAdd i64T 3 [iK, pKi.counter]
        aV   <- emitLoad inT 3 pA aIx
-       bIx  <- emitRhsIndex layout 3 pKi.counter pJ ldN ldK
+       bIx  <- emitRhsIndex layout 3 pKi.counter pJ.argId ldN ldK
        bV   <- emitLoad inT 3 pB bIx
        aW   <- emitAccumOperand ps 3 aV
        bW   <- emitAccumOperand ps 3 bV
@@ -220,15 +212,15 @@ denseGraph nm rows cols inner prec layout redFl seed =
        (red, dot) <- emitReduce redFl AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
                           2 cK z0 3 pKi [aV, bV] pr
        outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red.ref else pure red.ref
-       iN   <- emitAlu AluMul i64T 2 [pI, ldN]
-       cIx  <- emitAlu AluAdd i64T 2 [iN, pJ]
+       iN   <- emitAlu AluMul i64T 2 [pI.argId, ldN]
+       cIx  <- emitAlu AluAdd i64T 2 [iN, pJ.argId]
        stC  <- emitStore 2 pC cIx outV
        r2t  <- emitUnitRet 2
        rnN  <- emitRange nfGpuKernel AxisGlobal 1 cN 2
        r1t  <- emitUnitRet 1
        rnM  <- emitRange nfGpuKernel AxisGlobal 0 cM 1
-       pure (rnM, [ MkRegionNode 1 (Just 0) RgnRangeBody  [pI]  [rnN]      r1t
-                  , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]  [red.ref, stC] r2t
+       pure (rnM, [ MkRegionNode 1 (Just 0) RgnRangeBody [pI] [] [rnN] r1t
+                  , MkRegionNode 2 (Just 1) RgnRangeBody [pJ] [] [red.ref, stC] r2t
                   , dot ])
 
 ||| Both consumers read the original backing. A transpose exchanges
@@ -274,7 +266,8 @@ rowGraph nm rows x action =
        rs <- emitI64 (cast x.rowStride) 0
        cs <- emitI64 (cast x.colStride) 0
        off <- emitI64 (cast x.offset) 0
-       i <- emitParam 0 Borrow i64T 1
+       idx <- blockParam i64T Borrow
+       let i = idx.argId
        j <- reductionIndex 2
        ri <- emitAlu AluMul i64T 2 [i, rs]
        cj <- emitAlu AluMul i64T 2 [j.counter, cs]
@@ -288,7 +281,7 @@ rowGraph nm rows x action =
            store <- scaleInto 2 dst bits out val.ref
            ret <- emitUnitRet 2
            loop <- emitRange nfGpuKernel AxisGlobal 1 n.ref 2
-           pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.counter] [val.ref, store] ret)
+           pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.indexArg] [] [val.ref, store] ret)
          FoldBody flags bits write => do
            seed <- floatValue TF32 bits 1
            (red, fold) <- emitReduce flags AcAdd 1 n seed 2 j [val.ref] val
@@ -296,7 +289,7 @@ rowGraph nm rows x action =
            pure (red.ref :: stores, fold)
        exit <- emitUnitRet 1
        outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
-       pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] stmts exit, inner])
+       pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [idx] [] stmts exit, inner])
 
 ||| Each row owns one result. Equal adjacent offsets return the seed.
 export
@@ -307,7 +300,8 @@ weightedGraph nm rows bits =
   in arrayKernel nm rows [ix, ix, src, src, (TLArray 1 TF32, Unique)] $
        \[offsets, indices, weights, samples, dst], m => do
          one <- emitI64 1 0
-         i <- emitParam 0 Borrow i64T 1
+         rowArg <- blockParam i64T Borrow
+         let i = rowArg.argId
          next <- emitAlu AluAdd i64T 1 [i, one]
          lo <- emitLoad i64T 1 offsets i
          hi <- emitLoad i64T 1 offsets next
@@ -323,5 +317,5 @@ weightedGraph nm rows bits =
          st <- emitStore 1 dst i red.ref
          exit <- emitUnitRet 1
          outer <- emitRange nfGpuKernel AxisGlobal 0 m 1
-         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [i] [lo, hi, red.ref, st] exit,
+         pure (outer, [MkRegionNode 1 (Just 0) RgnRangeBody [rowArg] [] [lo, hi, red.ref, st] exit,
                        fold])

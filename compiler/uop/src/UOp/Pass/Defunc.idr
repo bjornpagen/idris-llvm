@@ -19,6 +19,7 @@ import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.InlineGraph
 import UOp.Pass.Ordered
+import UOp.Pass.STTables
 import UOp.Types
 import UOp.Wire
 
@@ -30,7 +31,7 @@ import UOp.Wire
 rewriteAppliesInFnST : STTable s ResolvedFamily -> FnGraph -> ST s (FnGraph, List UOpId, Nat)
 rewriteAppliesInFnST famsTbl fg =
   ifST (not (any (\nd => nd.op == OpApply) fg.nodes)) (pure (fg, [], 0)) (do
-    nm <- loadNodeTableST fg.nodes
+    nm <- definitionTableST fg
     outNodes <- newSTVec (length fg.nodes)
     dispIds  <- newSTVec 8
     cntRef   <- newSTRef (the Nat 0)
@@ -40,7 +41,7 @@ rewriteAppliesInFnST famsTbl fg =
           mcn <- lookupST nm closU
           case mcn of
             Just cn =>
-              case cn.ty of
+              case defTy cn of
                 TClosure cid => do
                   mfam <- lookupST famsTbl cid
                   case mfam of
@@ -58,24 +59,21 @@ rewriteAppliesInFnST famsTbl fg =
 rewriteFnTypesST : STTable s Nat -> FnGraph -> ST s FnGraph
 rewriteFnTypesST c2s fg = do
   ret' <- rewriteClosureTyST c2s fg.retTy
-  ps'  <- mapListST (\(t, m) => do t' <- rewriteClosureTyST c2s t; pure (t', m)) fg.params
+  rgs' <- mapListST (\r => do
+    args <- mapListST (\a => do t' <- rewriteClosureTyST c2s a.argTy; pure ({ argTy := t' } a)) r.args
+    pure ({ args := args } r)) fg.regions
   nds' <- mapListST (\nd => do t' <- rewriteClosureTyST c2s nd.ty; pure (withNodeTy t' nd)) fg.nodes
-  pure (withGraphNodesAndSig ps' ret' nds' fg)
+  pure ({ retTy := ret', nodes := nds', regions := rgs' } fg)
 
 lastOpt : List a -> Maybe a
 lastOpt []        = Nothing
 lastOpt [x]       = Just x
 lastOpt (_ :: xs) = lastOpt xs
 
-initSafe : List a -> List a
-initSafe []        = []
-initSafe [_]       = []
-initSafe (x :: xs) = x :: initSafe xs
-
 promoteTailAppliesFnST : STTable s FnGraph -> List UOpId -> FnGraph -> ST s (Either String FnGraph)
 promoteTailAppliesFnST allFnsTbl dispIds fg =
   ifST (isNil dispIds) (pure (Right fg)) (do
-    let nCap = maxNodeCap fg.nodes
+    let nCap = definitionCapacity fg
         rLim = S (length fg.regions)
     dispBits <- newSTBitSet nCap
     forEachST dispIds (setBitST dispBits)
@@ -86,41 +84,26 @@ promoteTailAppliesFnST allFnsTbl dispIds fg =
     upds    <- newSTTable nCap
     rmBits  <- newSTBitSet nCap
     rmRgn   <- newSTBitSet (maxRgnCap fg.regions)
-    rgnsOut <- newSTVec (length fg.regions)
     promRef <- newSTRef False
     forEachST fg.regions (\rn => do
+      Just cid <- pure (lastOpt rn.stmts) | Nothing => pure ()
+      True <- testBitST dispBits cid | False => pure ()
+      Just 1 <- readSTArrayNat uses cid | _ => pure ()
       retR <- isFnReturningRegionST rLim fg.root rm rn.rgnId
-      ifST (not retR) (do _ <- pushSTVec rgnsOut rn; pure ()) (do
-        mTerm <- lookupST nm rn.term
-        case (lastOpt rn.stmts, mTerm) of
-          (Just cid, Just term) => do
-            isD  <- testBitST dispBits cid
-            uCnt <- readSTArrayNat uses cid
-            ifST (term.op == OpReturn && term.src == [cid] && isD && fromMaybe 0 uCnt == 1)
-              (do mcnd <- lookupST nm cid
-                  case mcnd of
-                    Just cnd =>
-                      case cnd.instr of
-                        InstCall dispIdx dispName => do
-                          mDisp <- lookupST allFnsTbl dispIdx
-                          case mDisp of
-                            Just disp =>
-                              ifST (disp.retTy == fg.retTy && length cnd.src == length disp.params)
-                                (do insertST upds term.nodeId (promoteReturnToTailCall dispIdx dispName cnd.src term)
-                                    setBitST rmBits cid
-                                    writeSTRef promRef True
-                                    _ <- pushSTVec rgnsOut (withRegionStmts (initSafe rn.stmts) rn); pure ())
-                                (do _ <- pushSTVec rgnsOut rn; pure ())
-                            Nothing => do _ <- pushSTVec rgnsOut rn; pure ()
-                        _ => do _ <- pushSTVec rgnsOut rn; pure ()
-                    Nothing => do _ <- pushSTVec rgnsOut rn; pure ())
-              (do _ <- pushSTVec rgnsOut rn; pure ())
-          _ => do _ <- pushSTVec rgnsOut rn; pure ()))
+      whenST retR (do
+        Just term <- lookupST nm rn.term | Nothing => pure ()
+        Just call <- lookupST nm cid | Nothing => pure ()
+        InstCall idx name <- pure call.instr | _ => pure ()
+        Just disp <- lookupST allFnsTbl idx | Nothing => pure ()
+        whenST (term.op == OpReturn && term.src == [cid] &&
+                disp.retTy == fg.retTy && length call.src == length disp.params) (do
+          insertST upds term.nodeId (promoteReturnToTailCall idx name call.src term)
+          setBitST rmBits cid
+          writeSTRef promRef True)))
     prom <- readSTRef promRef
     ifST (not prom) (pure (Right fg)) (do
       nds' <- mapListST (\nd => do mu <- lookupST upds nd.nodeId; pure (fromMaybe nd mu)) fg.nodes
-      rgs' <- toListSTVec rgnsOut
-      compactFnGraphCheckedST (withGraphBody nds' rgs' fg) rmBits rmRgn))
+      compactFnGraphCheckedST (withGraphNodes nds' fg) rmBits rmRgn (\_ => pure False)))
 
 -- Main entrypoints
 

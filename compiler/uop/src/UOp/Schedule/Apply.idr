@@ -158,7 +158,7 @@ data Operand : Ty -> Type where
 
 export
 data IndexParam : RegionId -> Type where
-  Counter : UOpId -> IndexParam r
+  Counter : BlockArg -> IndexParam r
 
 export
 (.ref) : Operand t -> UOpId
@@ -166,7 +166,11 @@ export
 
 export
 (.counter) : IndexParam r -> UOpId
-(.counter) (Counter u) = u
+(.counter) (Counter a) = a.argId
+
+export
+(.indexArg) : IndexParam r -> BlockArg
+(.indexArg) (Counter a) = a
 
 record GraphAcc where
   constructor MkGraphAcc
@@ -210,8 +214,9 @@ emitNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
 emitNode fl ty r src ins = fresh $ \u => MkUOpNode u fl ty r src ins
 
 export
-emitParam : Nat -> OwnershipMode -> Ty -> RegionId -> BuildM UOpId
-emitParam slot mode ty r = emitNode 0 ty r [] (InstParam slot mode)
+blockParam : Ty -> OwnershipMode -> BuildM BlockArg
+blockParam ty mode = MkBuildM $ \st =>
+  (MkBlockArg st.nextId 0 ty mode, { nextId $= S } st)
 
 export
 emitI64 : Integer -> RegionId -> BuildM UOpId
@@ -230,16 +235,12 @@ extent : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
 extent n r = Result <$> emitI64 (cast n) r
 
 export
-extentParam : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
-extentParam slot r = Result <$> emitParam slot Borrow i64Ty r
-
-export
 int32 : Integer -> RegionId -> BuildM (Operand (TInt W32 Signed))
 int32 v r = Result <$> emitNode 0 i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
 
 export
 reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
-reductionIndex body = Counter <$> emitParam 0 Borrow i64Ty body
+reductionIndex body = Counter <$> blockParam i64Ty Borrow
 
 export
 emitBool : Bool -> RegionId -> BuildM UOpId
@@ -301,10 +302,10 @@ emitUnitRet r = do
   emitReturn r u
 
 export
-buildFnGraph : String -> List (Ty, OwnershipMode) -> Ty -> BuildM (List RegionNode) -> FnGraph
-buildFnGraph nm ps retT body =
+buildFnGraph : String -> Ty -> BuildM (List RegionNode) -> FnGraph
+buildFnGraph nm retT body =
   let (rgns, ns) = runBuildM body
-  in MkFnGraph nm ps retT 0 ns rgns
+  in MkFnGraph nm retT 0 ns rgns
 
 export
 aluValue : AluOp -> (t : Ty) -> RegionId -> List UOpId -> BuildM (Operand t)
@@ -327,7 +328,7 @@ emitReduce : Bits16 -> (ac : AcOp) -> {t : Ty} -> {auto 0 ok : ReduceTyping ac t
 emitReduce fl ac {t} {ok} parent count seed body ix stmts element = do
   ret <- emitReturn body element.ref
   result <- fresh $ \u => mkReduction u fl ac t {ok} parent count.ref seed.ref body
-  pure (Result result, MkRegionNode body (Just parent) RgnReduceBody [ix.counter] stmts ret)
+  pure (Result result, MkRegionNode body (Just parent) RgnReduceBody [ix.indexArg] [] stmts ret)
 
 -- Both matrix builders have exactly this loop nest and arithmetic.
 -- The optional second pass owns a separate parameter and range.
@@ -335,27 +336,27 @@ gemmLoop : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
            UOpId -> UOpId -> UOpId -> UOpId -> UOpId -> Operand (TInt W64 Signed) ->
            BuildM (UOpId, List RegionNode)
 gemmLoop t a b c rows cols inner = do
-  i <- emitParam 0 Borrow i64Ty 1
-  j <- emitParam 0 Borrow i64Ty 2
+  i <- blockParam i64Ty Borrow
+  j <- blockParam i64Ty Borrow
   seed <- emitZero t 2
   k <- reductionIndex 3
-  iK <- emitAlu AluMul i64Ty 3 [i, inner.ref]
+  iK <- emitAlu AluMul i64Ty 3 [i.argId, inner.ref]
   ai <- emitAlu AluAdd i64Ty 3 [iK, k.counter]
   av <- emitLoad t 3 a ai
   kN <- emitAlu AluMul i64Ty 3 [k.counter, cols]
-  bi <- emitAlu AluAdd i64Ty 3 [kN, j]
+  bi <- emitAlu AluAdd i64Ty 3 [kN, j.argId]
   bv <- emitLoad t 3 b bi
   product <- aluValue (if isFloatTy t then AluFMul else AluMul) t 3 [av, bv]
   (dot, body) <- emitReduce 0 AcAdd 2 inner seed 3 k [av, bv] product
-  iN <- emitAlu AluMul i64Ty 2 [i, cols]
-  ci <- emitAlu AluAdd i64Ty 2 [iN, j]
+  iN <- emitAlu AluMul i64Ty 2 [i.argId, cols]
+  ci <- emitAlu AluAdd i64Ty 2 [iN, j.argId]
   store <- emitStore 2 c ci dot.ref
   endJ <- emitUnitRet 2
   js <- emitRange 0 AxisLoop 1 cols 2
   endI <- emitUnitRet 1
   is <- emitRange 0 AxisLoop 0 rows 1
-  pure (is, [ MkRegionNode 1 (Just 0) RgnRangeBody [i] [js] endI
-            , MkRegionNode 2 (Just 1) RgnRangeBody [j] [dot.ref, store] endJ
+  pure (is, [ MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [js] endI
+            , MkRegionNode 2 (Just 1) RgnRangeBody [j] [] [dot.ref, store] endJ
             , body ])
 
 ||| Row-major multiplication with a zero seed and ordered scalar arithmetic.
@@ -363,51 +364,51 @@ export
 mkGemmGraph : String -> (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
               (m, n, k : Nat) -> FnGraph
 mkGemmGraph nm t m n k =
-  let arr = (TLArray 1 t, Borrow)
-  in buildFnGraph nm [arr, arr, arr] TUnit $ do
-       a <- emitParam 0 Borrow (fst arr) 0
-       b <- emitParam 1 Borrow (fst arr) 0
-       c <- emitParam 2 Borrow (fst arr) 0
+  let arr = blockParam (TLArray 1 t) Borrow
+  in buildFnGraph nm TUnit $ do
+       a <- arr
+       b <- arr
+       c <- arr
        rows <- emitI64 (cast m) 0
        cols <- emitI64 (cast n) 0
        inner <- extent k 0
-       (outer, nest) <- gemmLoop t a b c rows cols inner
+       (outer, nest) <- gemmLoop t a.argId b.argId c.argId rows cols inner
        done <- emitUnitRet 0
-       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c] [outer] done :: nest)
+       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c] [] [outer] done :: nest)
 
 ||| Matrix multiplication followed by a separate bias and ReLU pass.
 export
 mkGemmBiasReluGraph : String -> (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
                       (m, n, k : Nat) -> FnGraph
 mkGemmBiasReluGraph nm t m n k =
-  let arr = (TLArray 1 t, Borrow)
-  in buildFnGraph nm [arr, arr, arr, arr] TUnit $ do
-       a <- emitParam 0 Borrow (fst arr) 0
-       b <- emitParam 1 Borrow (fst arr) 0
-       c <- emitParam 2 Borrow (fst arr) 0
-       bias <- emitParam 3 Borrow (fst arr) 0
+  let arr = blockParam (TLArray 1 t) Borrow
+  in buildFnGraph nm TUnit $ do
+       a <- arr
+       b <- arr
+       c <- arr
+       bias <- arr
        rows <- emitI64 (cast m) 0
        cols <- emitI64 (cast n) 0
        inner <- extent k 0
-       (outer, nest) <- gemmLoop t a b c rows cols inner
-       i <- emitParam 0 Borrow i64Ty 4
-       j <- emitParam 0 Borrow i64Ty 5
-       row <- emitAlu AluMul i64Ty 5 [i, cols]
-       ci <- emitAlu AluAdd i64Ty 5 [row, j]
-       cv <- emitLoad t 5 c ci
-       bv <- emitLoad t 5 bias j
+       (outer, nest) <- gemmLoop t a.argId b.argId c.argId rows cols inner
+       i <- blockParam i64Ty Borrow
+       j <- blockParam i64Ty Borrow
+       row <- emitAlu AluMul i64Ty 5 [i.argId, cols]
+       ci <- emitAlu AluAdd i64Ty 5 [row, j.argId]
+       cv <- emitLoad t 5 c.argId ci
+       bv <- emitLoad t 5 bias.argId j.argId
        sum <- emitAlu (if isFloatTy t then AluFAdd else AluAdd) t 5 [cv, bv]
        z <- emitZero t 5
        relu <- emitAlu AluMax t 5 [sum, z.ref]
-       store <- emitStore 5 c ci relu
+       store <- emitStore 5 c.argId ci relu
        endJ <- emitUnitRet 5
        js <- emitRange 0 AxisLoop 4 cols 5
        endI <- emitUnitRet 4
        is <- emitRange 0 AxisLoop 0 rows 4
        done <- emitUnitRet 0
-       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c,bias] [outer,is] done :: nest ++
-             [ MkRegionNode 4 (Just 0) RgnRangeBody [i] [js] endI
-             , MkRegionNode 5 (Just 4) RgnRangeBody [j] [cv,bv,store] endJ ])
+       pure (MkRegionNode 0 Nothing RgnFnBody [a,b,c,bias] [] [outer,is] done :: nest ++
+             [ MkRegionNode 4 (Just 0) RgnRangeBody [i] [] [js] endI
+             , MkRegionNode 5 (Just 4) RgnRangeBody [j] [] [cv,bv,store] endJ ])
 
 ||| Row maximum seeded with zero, followed by a sum of exp(x - max)
 ||| for floats or a sum of max - x for integers.
@@ -415,33 +416,33 @@ export
 mkTwoPassReduceGraph : String -> (t : Ty) -> {auto 0 add : ReduceTyping AcAdd t} ->
                        {auto 0 top : ReduceTyping AcMax t} -> (rows, cols : Nat) -> FnGraph
 mkTwoPassReduceGraph nm t rows cols =
-  let arr = (TLArray 1 t, Borrow)
-  in buildFnGraph nm [arr,arr] TUnit $ do
-       x <- emitParam 0 Borrow (fst arr) 0
-       dst <- emitParam 1 Borrow (fst arr) 0
+  let arr = blockParam (TLArray 1 t) Borrow
+  in buildFnGraph nm TUnit $ do
+       x <- arr
+       dst <- arr
        m <- emitI64 (cast rows) 0
        n <- extent cols 0
-       i <- emitParam 0 Borrow i64Ty 1
-       row <- emitAlu AluMul i64Ty 1 [i,n.ref]
+       i <- blockParam i64Ty Borrow
+       row <- emitAlu AluMul i64Ty 1 [i.argId,n.ref]
        z <- emitZero t 1
        j <- reductionIndex 2
        ix <- emitAlu AluAdd i64Ty 2 [row,j.counter]
-       v <- loadValue t 2 x ix
+       v <- loadValue t 2 x.argId ix
        (largest, first) <- emitReduce 0 AcMax 1 n z 2 j [v.ref] v
        k <- reductionIndex 3
        iy <- emitAlu AluAdd i64Ty 3 [row,k.counter]
-       w <- emitLoad t 3 x iy
+       w <- emitLoad t 3 x.argId iy
        term <- if isFloatTy t
                  then do d <- emitAlu AluFSub t 3 [w,largest.ref]
                          aluValue AluExp t 3 [d]
                  else aluValue AluSub t 3 [largest.ref,w]
        (totalSum, second) <- emitReduce 0 AcAdd 1 n z 3 k [w] term
-       store <- emitStore 1 dst i totalSum.ref
+       store <- emitStore 1 dst.argId i.argId totalSum.ref
        endI <- emitUnitRet 1
        outer <- emitRange 0 AxisLoop 0 m 1
        done <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing RgnFnBody [x,dst] [outer] done
-            , MkRegionNode 1 (Just 0) RgnRangeBody [i] [largest.ref,totalSum.ref,store] endI
+       pure [ MkRegionNode 0 Nothing RgnFnBody [x,dst] [] [outer] done
+            , MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [largest.ref,totalSum.ref,store] endI
             , first, second ]
 
 ||| Build a small bit-exact executable `i64` `FnGraph` for `UOp.Eval.runFn` differential parity!
