@@ -92,7 +92,7 @@ cloneFlatSliceST dstR nodes initPairs st = do
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion
 
 data ExpandPlan
-  = PlanSameRegion UOpId UOpId UOpId KnownTag (List UOpId) (List UOpId) TailPlan (List FieldDupGroup) (List UOpId) (List UOpNode) Nat Nat
+  = PlanSameRegion UOpId UOpId UOpId KnownTag (List UOpId) (List UOpId) TailPlan (List FieldDupGroup) (List UOpId) (List UOpNode) Nat Nat Bits64 (List UOpId)
   | PlanCrossSubtree UOpId UOpId KnownTag (List UOpId) (List UOpId) (List FieldDupGroup) (List UOpId) (List UOpNode) (List RegionNode) (List UOpNode)
 
 -- Every use of a cloned value must either move with the slice or be
@@ -140,8 +140,8 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
     trySameRegion : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
     trySameRegion resetId xId kt pre after absGrps absIds = do
       mFound <- scanReuse resetId [] after
-      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case rNd.instr of
-        InstReuse rSid rCid _ => do
+      maybe (pure Nothing) (\(midIds, rNd, postIds) => ifST (any (\(pos, _) => pos > length pre && pos <= S (length pre + length midIds)) rn.decls) (pure Nothing) (case (rNd.instr, rNd.src) of
+        (InstReuse rSid rCid mask, _ :: fields) => do
           midNodes <- lookupNodesST st midIds
           ifST (not (all (isSafeFlatStmt xId) midNodes)) (pure Nothing) (do
             midPures <- collectMidPuresST st rn.rgnId midIds
@@ -151,7 +151,7 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
             noDead <- ifST noEsc (noDeadOrCellRefST layouts st xId kt absGrps (rNd :: midNodes ++ midPures)) (pure False)
             let True = noDead | False => pure Nothing
             Just tail <- planTailST st rn (pre ++ midIds) postIds (Just rNd.nodeId) | Nothing => pure Nothing
-            pure (Just (PlanSameRegion resetId rNd.nodeId xId kt pre midIds tail absGrps absIds midPures rSid rCid)))
+            pure (Just (PlanSameRegion resetId rNd.nodeId xId kt pre midIds tail absGrps absIds midPures rSid rCid mask fields)))
         _ => pure Nothing)) mFound
     tryCrossSubtree : UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId -> List FieldDupGroup -> List UOpId -> ST s (Maybe ExpandPlan)
     tryCrossSubtree resetId xId kt pre midIds absGrps absIds = do
@@ -203,12 +203,10 @@ setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st = do
   coldPfx <- emitColdUnsharePrefixST xId absGrps coldR st; pure (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx)
 
 applySameRegionST : LayoutTable -> RegionNode -> UOpId -> UOpId -> UOpId -> KnownTag -> List UOpId -> List UOpId ->
-                    TailPlan -> List FieldDupGroup -> List UOpId -> List UOpNode -> Nat -> Nat -> EditST s -> ST s ExpandReuseStats
-applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absIds midPures rSid rCid st = do
+                    TailPlan -> List FieldDupGroup -> List UOpId -> List UOpNode -> Nat -> Nat -> Bits64 -> List UOpId -> EditST s -> ST s ExpandReuseStats
+applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absIds midPures rSid rCid uMask rFields st = do
   let curR = rn.rgnId
-  midNodes <- lookupNodesST st midIds; mrNd <- nodeAtST st reuseId
-  let rFields = maybe [] (\n => case n.src of (_ :: fs) => fs; [] => []) mrNd
-  uMask <- computeUnchangedMaskST st xId kt rSid rCid rFields
+  midNodes <- lookupNodesST st midIds
   let reuseFl = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
   joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
   u <- freshNodeIdST st
@@ -226,9 +224,9 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps absI
   delNodesST st (resetId :: reuseId :: absIds ++ midIds ++ map (.nodeId) midPures)
   pure (MkExpandReuseStats 1 1 0 1 savedHot (popcount64 uMask) 1)
 
-cloneSubtreeArmST : Bool -> UOpId -> UOpId -> KnownTag -> RegionId -> RegionId -> List UOpNode -> List UOpId -> UOpNode ->
+cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionId -> RegionId -> List UOpNode -> List UOpId -> UOpNode ->
                     List RegionNode -> List UOpNode -> UOpId -> List UOpId -> EditST s -> ST s (Nat, Nat)
-cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns descNodes tokHot pfxStmts st = do
+cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns descNodes tokHot pfxStmts st = do
   rCap <- regionBoundST st; nCap <- nodeBoundST st; midNodes <- lookupNodesST st midIds
   rMap <- fromListNatMap rCap [(curR, armR)]; forEachST descRgns (\r => do nr <- freshRgnIdST st; insertNatMap rMap r.rgnId nr)
   let skipCold : UOpNode -> Bool; skipCold n = not isHot && n.instr == InstDrop DropMaybeToken && n.src == [resetId]
@@ -242,9 +240,9 @@ cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns
                       instr <- traverseInstrRegions (\r => lookupNatMapOr rMap r r) nd.instr
                       putNodeST st ({ nodeId := nid, home := hm, src := ss, instr := instr } nd)
     case (nd.instr, nd.src) of
-      (InstReuse rSid rCid _, t :: fs) => ifST (t /= resetId) copyNode
+      (InstReuse rSid rCid uMask, t :: fs) => ifST (t /= resetId) copyNode
         (ifST isHot
-          (do uMask <- computeUnchangedMaskST st xId kt rSid rCid fs; fs' <- remapIdsST nMap fs
+          (do fs' <- remapIdsST nMap fs
               let flH = nfReuseKnownNonNull .|. (if rSid == kt.sumId && rCid == kt.ctorId then nfReuseSameCtor else 0)
               putNodeST st (mkStmtNode nid flH nd.ty hm (tokHot :: fs') (InstReuse rSid rCid uMask)).node; modifySTRef skRef (+ popcount64 uMask))
           (do fs' <- remapIdsST nMap fs; putNodeST st (mkStmtNode nid 0 nd.ty hm fs' (InstCon rSid rCid 0)).node; modifySTRef cnRef S))
@@ -272,8 +270,8 @@ applyCrossSubtreeST layouts rn resetId xId kt pre midIds absGrps absIds midPures
     let curR = rn.rgnId
     hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
     (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps absIds hotR coldR st
-    (skips, _) <- cloneSubtreeArmST True resetId xId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
-    (_, coldCons) <- cloneSubtreeArmST False resetId xId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
+    (skips, _) <- cloneSubtreeArmST True resetId kt curR hotR midPures midIds termNd descRgns descNodes tokHot hotPfx st
+    (_, coldCons) <- cloneSubtreeArmST False resetId kt curR coldR midPures midIds termNd descRgns descNodes tokHot coldPfx st
     swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
     putRgnST st ({ stmts $= (++ [uniqNd]), term := swId } (retainBindings rn preAnc))
     delNodesST st (resetId :: termNd.nodeId :: absIds ++ midIds ++ map (.nodeId) midPures ++ map (.nodeId) descNodes)
@@ -290,9 +288,9 @@ expandST layouts resets st =
       mFound <- findSplitST st first rCap (findExpandInRegionST layouts st nCap rCap)
       case mFound of
         Nothing => pure False
-        Just (rn, PlanSameRegion rId uId xId kt pre mid post aG aI mP rS rC) => do
+        Just (rn, PlanSameRegion rId uId xId kt pre mid post aG aI mP rS rC mask fields) => do
           writeSTRef cursor rn.rgnId
-          es <- applySameRegionST layouts rn rId uId xId kt pre mid post aG aI mP rS rC st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True
+          es <- applySameRegionST layouts rn rId uId xId kt pre mid post aG aI mP rS rC mask fields st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True
         Just (rn, PlanCrossSubtree rId xId kt pre mid aG aI mP dR dN) => do
           writeSTRef cursor rn.rgnId
           es <- applyCrossSubtreeST layouts rn rId xId kt pre mid aG aI mP dR dN st; modifySTRef accRef (\a => addExpandReuseStats a es); pure True)

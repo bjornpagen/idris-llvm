@@ -85,11 +85,6 @@ releaseGroups tbl opts =
 
 -- 2. Container and value drops
 
-uniformNonAtomBytes : List CtorLayout -> Nat -> Maybe Nat
-uniformNonAtomBytes [] acc = if acc > 0 then Just acc else Nothing
-uniformNonAtomBytes (cl :: rest) acc = if ctorIsAtom cl then uniformNonAtomBytes rest acc else
-  let sz = ctorTotalBytes cl in if acc == 0 || acc == sz then uniformNonAtomBytes rest sz else Nothing
-
 freeTokCall : EmitCtx s -> LlvmVal -> ST s ()
 freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft [v]; pure ()
 
@@ -182,7 +177,7 @@ mutual
                   emitIfTrue ctx isL "drop.sum" $
                     ifST (sumNeedsReleaseHelper si)
                       (callSumRelease ctx sid val)
-                      (case uniformNonAtomBytes si.ctors 0 of
+                      (case si.uniformCellBytes of
                          Just sz => do
                            unknown <- containsNatMap ctx.mod.unsizedCells sid
                            ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val sz)

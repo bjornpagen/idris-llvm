@@ -357,19 +357,6 @@ anchoredFieldsOfCellST st xId kt preKeep = do
   forEachST preKeep (\s => do mf <- fieldIdxOfCellST st xId kt s; whenJustST mf (\(fi, _) => insertNatMap ex fi s))
   pure ex
 
-||| 64-bit `InstReuse` unchanged-field bitmask when `rSid == xSid && rCid == xCid`.
-public export computeUnchangedMaskST : EditST s -> UOpId -> KnownTag -> Nat -> Nat -> List UOpId -> ST s Bits64
-computeUnchangedMaskST st xId kt rSid rCid fs =
-  ifST (rSid /= kt.sumId || rCid /= kt.ctorId) (pure 0) (do
-    idxRef <- newSTRef (the Nat 0); accRef <- newSTRef (the Bits64 0)
-    forEachST fs (\u => do
-      idx <- readSTRef idxRef
-      whenST (idx < 64) (do
-        mf <- fieldIdxOfCellST st xId kt u
-        whenJustST mf (\(fi, _) => whenST (fi == idx) (modifySTRef accRef (\a => prim__or_Bits64 a (prim__shl_Bits64 1 (cast (cast {to = Integer} idx))))))
-        writeSTRef idxRef (S idx)))
-    readSTRef accRef)
-
 ||| Unique fast-path unpack prefix in `hotR`: anchor unprojected dead managed
 ||| `OpField` reads before `OpReset`, emit `nfShallowReset`, then drop dead / emit extra dups.
 public export emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldDupGroup ->

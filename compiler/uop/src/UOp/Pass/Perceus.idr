@@ -8,6 +8,7 @@ module UOp.Pass.Perceus
 
 import Array.Core
 import Data.Bits
+import Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
@@ -468,93 +469,48 @@ runPerceusForScopeST calls idx env scopeRoot = do
 
 -- 2. FBIP Reset+Reuse pairing using target-exact 2-pass physical cell sizes
 
-mutual
-  realTySizeAlignST : STTable s SumLayoutInfo -> Ty -> ST s SizeAlign
-  realTySizeAlignST sumTbl (TProd elems) = realProdSizeAlignST sumTbl elems 0 A1
-  realTySizeAlignST sumTbl (TSum sid) = do
-    mSi <- lookupST sumTbl sid
-    pure $ case mSi of
-      Just si => case si.repr of
-        SLZeroWord     => MkSizeAlign 0 A1
-        SLPureEnum cnt => if cnt <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
-        _              => MkSizeAlign wordBytes A8
-      Nothing => MkSizeAlign wordBytes A8
-  realTySizeAlignST _ t = pure (scalarSizeAlign t)
-
-  realProdSizeAlignST : STTable s SumLayoutInfo -> List Ty -> Nat -> Align -> ST s SizeAlign
-  realProdSizeAlignST _ [] off maxAl = pure (MkSizeAlign (alignUp off maxAl) maxAl)
-  realProdSizeAlignST sumTbl (t :: ts) off maxAl = do
-    MkSizeAlign bsz al <- realTySizeAlignST sumTbl t
-    realProdSizeAlignST sumTbl ts (alignUp off al + bsz) (maxAlign maxAl al)
-
-realCtorTotalBytesST : STTable s SumLayoutInfo -> CtorLayout -> ST s Nat
-realCtorTotalBytesST sumTbl cl =
-  ifST (ctorIsAtom cl) (pure (ctorTotalBytes cl)) (map (\t => alignUp t A8) (go cellHeaderBytes (ctorFields cl)))
+-- Only a physical write can be skipped. Reconstructing a zero-byte
+-- value across a continuation requires neither a slot nor a saved origin.
+reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> SumLayoutInfo -> UOpNode -> ST s Bits64
+reuseUnchangedMaskST defs dead si n = do
+  let InstCon sid cid _ = n.instr | _ => pure 0
+  let True = si.sumId == sid | False => pure 0
+  let Just cl = findCtor cid si | Nothing => pure 0
+  foldListST (mark cid) 0 (ctorFields cl)
   where
-    go : Nat -> List FieldSlot -> ST s Nat
-    go acc [] = pure acc
-    go acc (s :: ss) = do MkSizeAlign bsz _ <- realTySizeAlignST sumTbl s.ty; go (acc + bsz) ss
+    mark : Nat -> Bits64 -> FieldSlot -> ST s Bits64
+    mark cid mask f = do
+      let True = f.byteSize /= 0 | False => pure mask
+      let Just k = natToFin f.logicalIdx 64 | Nothing => pure mask
+      let Just u = getAt f.logicalIdx n.src | Nothing => pure mask
+      Just d <- lookupST defs u | Nothing => pure mask
+      pure (if projection d == Just (dead, si.sumId, cid, f.logicalIdx)
+              then mask .|. shiftL 1 k else mask)
 
-data UniformBytes = UBNone | UBOne Nat | UBMismatch
+cellBytes : SumLayoutInfo -> Nat -> Maybe Nat
+cellBytes si cid = do
+  cl <- findCtor cid si
+  if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
 
-record SumReuseInfoST (0 s : Type) where
-  constructor MkSumReuseInfoST
-  layout              : SumLayoutInfo
-  ctorSizes           : STTable s Nat
-  uniformNonAtomBytes : Maybe Nat
-
-buildReuseTableST : STTable s SumLayoutInfo -> Nat -> LayoutTable -> ST s (STTable s (SumReuseInfoST s))
-buildReuseTableST sumTbl sumCap layouts = do
-  tbl <- newSTTable sumCap
-  forEachST layouts.sums (\si =>
-    whenST (si.maxCellBytes > 0) $ do
-      cm <- newSTTable (max 4 (length si.ctors)); ubRef <- newSTRef UBNone
-      forEachST si.ctors (\cl =>
-        unlessST (ctorIsAtom cl) $ do
-          sz <- realCtorTotalBytesST sumTbl cl
-          whenST (sz >= cellHeaderBytes) (insertST cm cl.ctorId sz)
-          modifySTRef ubRef (\ub => case ub of
-            UBNone => UBOne sz; UBOne s0 => if s0 == sz then UBOne s0 else UBMismatch; UBMismatch => UBMismatch))
-      ub <- readSTRef ubRef
-      let unif = case ub of UBOne sz => if sz >= cellHeaderBytes then Just sz else Nothing; _ => Nothing
-      insertST tbl si.sumId (MkSumReuseInfoST si cm unif))
-  pure tbl
-
-reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> UOpNode -> ST s Bits64
-reuseUnchangedMaskST defs deadId conNd = case conNd.instr of InstCon sid cid _ => go sid cid 0 conNd.src 0; _ => pure 0
-  where
-    go : Nat -> Nat -> Nat -> List UOpId -> Bits64 -> ST s Bits64
-    go _ _ _ [] acc = pure acc
-    go sid cid idx (fId :: rest) acc = ifST (idx >= 64) (pure acc) $ do
-      mFnd <- resultAtST defs fId
-      let bit : Bits64 = case mFnd of
-            Just fnd => case (fnd.instr, fnd.src) of
-              (InstField fsid fcid fidx, [cell]) =>
-                if cell == deadId && fsid == sid && fcid == cid && fidx == idx
-                  then prim__shl_Bits64 1 (cast (cast {to = Integer} idx)) else 0
-              _ => 0
-            Nothing => 0
-      go sid cid (S idx) rest (prim__or_Bits64 acc bit)
-
-lookupDropSumInfoST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> UOpId -> ST s (Maybe (SumReuseInfoST s))
-lookupDropSumInfoST env reuseTbl deadId = do
+lookupDropSumInfoST : FnMutEnv s -> STTable s SumLayoutInfo -> UOpId -> ST s (Maybe SumLayoutInfo)
+lookupDropSumInfoST env sumTbl deadId = do
   Just d <- lookupST env.defs deadId | Nothing => pure Nothing
   let TSum sid = defTy d | _ => pure Nothing
   case d of
-    Result n => ifST (isImmortalVal n) (pure Nothing) (lookupST reuseTbl sid)
-    Argument _ _ => lookupST reuseTbl sid
+    Result n => ifST (isImmortalVal n) (pure Nothing) (lookupST sumTbl sid)
+    Argument _ _ => lookupST sumTbl sid
 
-dropReuseBytesWithInfoST : FnMutEnv s -> UOpId -> SumReuseInfoST s -> RegionId -> ST s (Maybe Nat)
+dropReuseBytesWithInfoST : FnMutEnv s -> UOpId -> SumLayoutInfo -> RegionId -> ST s (Maybe Nat)
 dropReuseBytesWithInfoST env xNd xInfo rgnId = do
-  mCid <- findKnownCtorIdST xInfo.layout (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) rgnId xNd
-  case mCid of Just knownCid => lookupST xInfo.ctorSizes knownCid; Nothing => pure xInfo.uniformNonAtomBytes
+  mCid <- findKnownCtorIdST xInfo (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) rgnId xNd
+  pure (maybe xInfo.uniformCellBytes (cellBytes xInfo) mCid)
 
-conReuseBytesST : STTable s (SumReuseInfoST s) -> UOpNode -> ST s (Maybe Nat)
-conReuseBytesST reuseTbl conNd = case conNd.instr of
+conReuseBytesST : STTable s SumLayoutInfo -> UOpNode -> ST s (Maybe Nat)
+conReuseBytesST sumTbl conNd = case conNd.instr of
   InstCon cSid cCid 0 =>
     ifST (isStaticCellFlag conNd.flags) (pure Nothing) $ do
-      mInfo <- lookupST reuseTbl cSid
-      case mInfo of Just cInfo => lookupST cInfo.ctorSizes cCid; Nothing => pure Nothing
+      mInfo <- lookupST sumTbl cSid
+      pure (mInfo >>= flip cellBytes cCid)
   _ => pure Nothing
 
 isFullDropNode : UOpNode -> Maybe UOpId
@@ -572,9 +528,9 @@ record Candidate where
   node : UOpNode
   mask : Bits64
 
-consider : FnMutEnv s -> UOpId -> STRef s (List Candidate) -> UOpNode -> ST s ()
-consider env dead choices n = do
-  mask <- reuseUnchangedMaskST env.defs dead n
+consider : FnMutEnv s -> SumLayoutInfo -> UOpId -> STRef s (List Candidate) -> UOpNode -> ST s ()
+consider env info dead choices n = do
+  mask <- reuseUnchangedMaskST env.defs dead info n
   modifySTRef choices (\cs => case cs of
     [] => [Reusable n mask]
     c :: _ => if mask == 0 then cs
@@ -602,8 +558,8 @@ rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.instr of
   _ => pure ()
 
 -- Same-region pairing using per-byte-size-class `STTable s (STVec s (Nat, UOpId))` pools
-pairSameRegionST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> RegionId -> ST s ()
-pairSameRegionST env reuseTbl rgnId = do
+pairSameRegionST : FnMutEnv s -> STTable s SumLayoutInfo -> RegionId -> ST s ()
+pairSameRegionST env sumTbl rgnId = do
   mRn <- lookupST env.rgnTbl rgnId
   whenJustST mRn (\rn => do
     consBySize <- newSTTable 64; hasDropRef <- newSTRef False; hasConRef <- newSTRef False; idxRef <- newSTRef (the Nat 0)
@@ -612,7 +568,7 @@ pairSameRegionST env reuseTbl rgnId = do
       mNd <- resultAtST env.defs s
       whenJustST mNd (\nd => do
         whenST (isJust (isFullDropNode nd)) (writeSTRef hasDropRef True)
-        mSz <- conReuseBytesST reuseTbl nd
+        mSz <- conReuseBytesST sumTbl nd
         whenJustST mSz (\sz => do
           writeSTRef hasConRef True
           mPool <- lookupST consBySize sz
@@ -626,7 +582,7 @@ pairSameRegionST env reuseTbl rgnId = do
         mNd <- resultAtST env.defs s
         whenJustST mNd (\dropNd =>
           whenJustST (isFullDropNode dropNd) (\xId => do
-            mInfo <- lookupDropSumInfoST env reuseTbl xId
+            mInfo <- lookupDropSumInfoST env sumTbl xId
             whenJustST mInfo (\xInfo => do
               mBytes <- dropReuseBytesWithInfoST env xId xInfo rgnId
               whenJustST mBytes (\bytes => do
@@ -637,7 +593,7 @@ pairSameRegionST env reuseTbl rgnId = do
                     mEntry <- readSTVec pool pi
                     whenJustST mEntry (\(j, cId) => whenST (j > i) $ do
                       mCNd <- resultAtST env.defs cId
-                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) (consider env xId choices cNd))))
+                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) (consider env xInfo xId choices cNd))))
                   mBest <- map choose (readSTRef choices)
                   whenJustST mBest (\con => turnDropToResetST env dropNd >> rewriteConToReuseST env dropNd.nodeId con))))))))
 
@@ -647,22 +603,22 @@ switchArmTargetsST env rgnId = do
   Just (MkUOpNode _ _ _ _ _ (InstSwitch arms defR)) <- resultAtST env.defs rn.term | _ => pure []
   pure (map fst (switchEntries arms defR))
 
-findBestConInArmST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> Nat -> UOpId -> List UOpId -> ST s (Maybe Candidate)
-findBestConInArmST env reuseTbl targetBytes deadId stmts = do
+findBestConInArmST : FnMutEnv s -> STTable s SumLayoutInfo -> SumLayoutInfo -> Nat -> UOpId -> List UOpId -> ST s (Maybe Candidate)
+findBestConInArmST env sumTbl xInfo targetBytes deadId stmts = do
   choices <- newSTRef []
   forEachST stmts (\s => do
     mCNd <- resultAtST env.defs s
     whenJustST mCNd (\cNd => do
-      mSz <- conReuseBytesST reuseTbl cNd
-      whenST (mSz == Just targetBytes) (consider env deadId choices cNd)))
+      mSz <- conReuseBytesST sumTbl cNd
+      whenST (mSz == Just targetBytes) (consider env xInfo deadId choices cNd)))
   map choose (readSTRef choices)
 
 -- Cross-region switch-arm Drop(Full, x) -> Reset(x) + arm Reuse + sibling Drop(MaybeToken).
 -- Resolve each arm separately because constructors of a sum can differ in size.
-pairCrossRegionST : FnMutEnv s -> STTable s (SumReuseInfoST s) ->
+pairCrossRegionST : FnMutEnv s -> STTable s SumLayoutInfo ->
                     STBitSet s -> STBitSet s ->
                     STVec s RegionId -> STVec s RegionId -> RegionId -> ST s ()
-pairCrossRegionST env reuseTbl seenBs hasRBs workVec orderVec rgnId = do
+pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec rgnId = do
   rootArms <- switchArmTargetsST env rgnId
   unlessST (isNil rootArms) $ do
     mRn <- lookupST env.rgnTbl rgnId
@@ -671,7 +627,7 @@ pairCrossRegionST env reuseTbl seenBs hasRBs workVec orderVec rgnId = do
         mNd <- resultAtST env.defs s
         whenJustST mNd (\dropNd =>
           whenJustST (isFullDropNode dropNd) (\xId => do
-            mInfo <- lookupDropSumInfoST env reuseTbl xId
+            mInfo <- lookupDropSumInfoST env sumTbl xId
             whenJustST mInfo (\xInfo => do
               clearAllST seenBs; clearAllST hasRBs; clearSTVec workVec; clearSTVec orderVec
               direct <- newSTTable env.rgnCap
@@ -688,7 +644,7 @@ pairCrossRegionST env reuseTbl seenBs hasRBs workVec orderVec rgnId = do
                       whenJustST mCrn (\crn => do
                         mArmBytes <- dropReuseBytesWithInfoST env xId xInfo cr
                         mHit <- case mArmBytes of
-                                  Just tb => findBestConInArmST env reuseTbl tb xId crn.stmts
+                                  Just tb => findBestConInArmST env sumTbl xInfo tb xId crn.stmts
                                   Nothing => pure Nothing
                         case mHit of
                           Just con => insertST direct cr con >> setBitST hasRBs cr
@@ -731,12 +687,12 @@ pairCrossRegionST env reuseTbl seenBs hasRBs workVec orderVec rgnId = do
                                   insertST env.rgnTbl cr (insertBindings crn (dropTok :: crn.stmts))))
                       pure True)))))
 
-runReusePairingOnEnvST : FnMutEnv s -> STTable s (SumReuseInfoST s) -> List RegionId -> ST s ()
-runReusePairingOnEnvST env reuseTbl rgnIds = do
-  forEachST rgnIds (pairSameRegionST env reuseTbl)
+runReusePairingOnEnvST : FnMutEnv s -> STTable s SumLayoutInfo -> List RegionId -> ST s ()
+runReusePairingOnEnvST env sumTbl rgnIds = do
+  forEachST rgnIds (pairSameRegionST env sumTbl)
   seenBs <- newSTBitSet env.rgnCap; hasRBs <- newSTBitSet env.rgnCap
   workVec <- newSTVec 16; orderVec <- newSTVec 16
-  forEachST rgnIds (pairCrossRegionST env reuseTbl seenBs hasRBs workVec orderVec)
+  forEachST rgnIds (pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec)
 
 materializeFnST : FnGraph -> STNatMap s Definition -> STTable s RegionNode -> STVec s UOpNode -> ST s FnGraph
 materializeFnST fg nTbl rTbl newVec = do
@@ -1509,15 +1465,15 @@ checkUniquenessPromises m _ =
 -- 5. Top-level memory pass orchestration
 
 runPerceusOnFnST : CallFacts -> STTable s SumLayoutInfo -> Nat ->
-                   STTable s (SumReuseInfoST s) -> MemCounters s -> FnGraph -> ST s FnGraph
-runPerceusOnFnST calls sumTbl sumCap reuseTbl counters fg =
+                   MemCounters s -> FnGraph -> ST s FnGraph
+runPerceusOnFnST calls sumTbl sumCap counters fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
     idx <- buildFnIndexST sumTbl sumCap fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
     let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
     forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
-    runReusePairingOnEnvST env reuseTbl (map (.rgnId) fg.regions)
+    runReusePairingOnEnvST env sumTbl (map (.rgnId) fg.regions)
     materializeFnST fg idx.defs idx.rgnTbl newVec
 
 runMemoryModule : DropOrder -> UIRModule -> LayoutTable -> Nat -> (UIRModule, MemoryStats)
@@ -1525,12 +1481,11 @@ runMemoryModule order mod layouts borrowCnt =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
   else runST (\s => do
     (sumTbl, sumCap) <- buildSumLayoutTblST {s} layouts
-    reuseTbl <- buildReuseTableST sumTbl sumCap layouts
     counters <- newMemCounters zeroMemoryStats
     let calls = Calls (buildFnParamsMap mod) order
     outFns <- newSTVec (length mod.fns)
     forEachST mod.fns (\fg => do
-      fg' <- runPerceusOnFnST calls sumTbl sumCap reuseTbl counters fg
+      fg' <- runPerceusOnFnST calls sumTbl sumCap counters fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))

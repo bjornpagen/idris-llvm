@@ -606,6 +606,16 @@ findLogicalField li cl = go (ctorFields cl)
     go [] = Nothing
     go (s :: ss) = if s.logicalIdx == li then Just s else go ss
 
+-- Unknown tags can reuse a cell or choose sized release only if every
+-- possible allocated constructor has the same physical size.
+uniformBytes : List CtorLayout -> Maybe Nat
+uniformBytes [] = Nothing
+uniformBytes (cl :: rest) =
+  if ctorIsAtom cl then uniformBytes rest else
+    let bytes = ctorTotalBytes cl in
+    if all (\c => ctorIsAtom c || ctorTotalBytes c == bytes) rest
+      then Just bytes else Nothing
+
 public export
 record SumLayoutInfo where
   constructor MkSumLayoutInfo
@@ -614,6 +624,7 @@ record SumLayoutInfo where
   maxCellBytes  : Nat
   ctors         : List CtorLayout
   ctorIdx       : DenseIndex CtorLayout
+  uniformCellBytes : Maybe Nat
   0 maxAligned8 : Aligned8 maxCellBytes
 
 public export
@@ -621,7 +632,7 @@ mkSumLayoutInfo : (sumId : Nat) -> (repr : SumRepr) -> (maxCellBytes : Nat) ->
                   (ctors : List CtorLayout) -> (0 maxAligned8 : Aligned8 maxCellBytes) ->
                   SumLayoutInfo
 mkSumLayoutInfo sid sr maxB cls maxP =
-  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) maxP
+  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP
 
 public export
 sumKind : SumLayoutInfo -> SumLayoutKind
