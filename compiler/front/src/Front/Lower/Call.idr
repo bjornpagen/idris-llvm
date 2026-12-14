@@ -101,16 +101,6 @@ coerceUnionVal fc uid actTy expTy b0 =
           Nothing => mismatch
       _ => mismatch
 
-public export
-lowerRtArgList : LowerCallbacks -> FC -> LocalEnv vars -> List (RtArg vars) -> FnBuilder ->
-                 LowerM (List UOpId, FnBuilder)
-lowerRtArgList _ _ _ [] b = ok ([], b)
-lowerRtArgList cb fc lenv (RtVal u :: rest) b0 =
-  bindL (lowerRtArgList cb fc lenv rest b0) $ \(us, b1) => ok (u :: us, b1)
-lowerRtArgList cb fc lenv (RtExpr t ty :: rest) b0 =
-  bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
-  bindL (lowerRtArgList cb fc lenv rest b1) $ \(us, b2) => ok (u :: us, b2)
-
 ||| Classify and lower a `Let`/`PLet`/beta-reduced `Lam` argument into a `LocalVal`.
 public export
 bindLocalArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
@@ -119,15 +109,8 @@ bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
        bindL (isStaticDomain closedTy) $ \stat => do
-         prepVal <- if stat then prepareStatic lenv val else pure val
-         hasRt <- hasRuntimeArg lenv prepVal
-         if stat && not hasRt
-           then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm (substStaticEnv lenv prepVal)
-           else if stat
-             then let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal in
-                  if isNil caps
-                    then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm cTm
-                    else ok (VStaticCap cTm caps, b0)
+         if stat
+             then bindStaticArg cb fc lenv val b0
              else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
                   bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
                   bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)

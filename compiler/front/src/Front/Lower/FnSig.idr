@@ -11,6 +11,7 @@ import Core.FC
 import Core.Name
 import Core.Name.Scoped
 import Core.Normalise.Eval
+import Core.Primitives.Names
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Stored
@@ -21,6 +22,7 @@ import Core.TT.Term.Subst
 import Data.List
 import Data.Maybe
 import Data.String
+import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Env
@@ -28,6 +30,7 @@ import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
+import Front.Prims.Hooks
 import Front.Prims.Types
 import UOp.Arena
 import UOp.ExtSym
@@ -38,7 +41,33 @@ import UOp.Types
 public export
 data RtArg : Scope -> Type where
   RtExpr : Term vars -> Ty -> RtArg vars
-  RtVal  : UOpId -> RtArg vars
+  RtVal  : UOpId -> Ty -> RtArg vars
+
+total
+argType : RtArg vars -> Ty
+argType (RtExpr _ t) = t
+argType (RtVal _ t) = t
+
+total
+alreadyBound : RtArg vars -> Bool
+alreadyBound (RtVal {}) = True
+alreadyBound (RtExpr {}) = False
+
+lowerActuals : (UOpId -> Ty -> a) -> LowerCallbacks -> FC -> LocalEnv vars ->
+               List (RtArg vars) -> FnBuilder -> LowerM (List a, FnBuilder)
+lowerActuals _ _ _ _ [] b = ok ([], b)
+lowerActuals f cb fc env (arg :: rest) b =
+  let value = case arg of
+        RtVal u _ => ok (u, b)
+        RtExpr tm t => cb.cbLowerExpr fc env tm t b
+  in bindL value $ \(u, next) =>
+     bindL (lowerActuals f cb fc env rest next) $ \(vs, end) =>
+       ok (f u (argType arg) :: vs, end)
+
+public export
+lowerRtArgList : LowerCallbacks -> FC -> LocalEnv vars -> List (RtArg vars) -> FnBuilder ->
+                 LowerM (List UOpId, FnBuilder)
+lowerRtArgList = lowerActuals const
 
 -- Each source parameter consumes zero, one, or a whole environment of
 -- runtime arguments. Only an explicitly erased parameter can become VErased.
@@ -289,21 +318,20 @@ ctorErasedArgFlags cn ar = do
 -- constructor arguments never execute at runtime and are skipped, so private type
 -- synonyms or type expressions in erased slots cannot keep a dead reconstruction alive.
 -- Non-erased calls and opaque captures keep the original let.
-mutual
-  inertCtorArgs : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
-                  Name -> Nat -> List (Term vars) -> Core Bool
-  inertCtorArgs depth outerEnv cn ar args = do
-    Just flags <- ctorErasedArgFlags cn ar | Nothing => pure False
-    checkArgs flags args
-    where
-      checkArgs : List Bool -> List (Term vars) -> Core Bool
-      checkArgs [] [] = pure True
-      checkArgs (True :: fs) (_ :: as) = checkArgs fs as
-      checkArgs (False :: fs) (a :: as) = do
-        okA <- inertField depth outerEnv a
-        if okA then checkArgs fs as else pure False
-      checkArgs _ _ = pure False
+inertArgs : {auto c : Ref Ctxt Defs} -> (Term vars -> Core Bool) -> Name -> List (Term vars) -> Core Bool
+inertArgs check cn args = do
+  Just flags <- ctorErasedArgFlags cn (length args) | Nothing => pure False
+  checkArgs flags args
+  where
+    checkArgs : List Bool -> List (Term vars) -> Core Bool
+    checkArgs [] [] = pure True
+    checkArgs (True :: fs) (_ :: as) = checkArgs fs as
+    checkArgs (False :: fs) (a :: as) = do
+      okA <- check a
+      if okA then checkArgs fs as else pure False
+    checkArgs _ _ = pure False
 
+mutual
   lookupInertAt : {auto c : Ref Ctxt Defs} -> {0 outer : Scope} -> Nat -> LocalEnv outer -> Core Bool
   lookupInertAt _ LNil = pure False
   lookupInertAt Z (LCons v _) = case v of
@@ -320,7 +348,7 @@ mutual
                Term vars -> Core Bool
   inertField depth outerEnv tm = case unwindApp tm of
     (Ref _ (DataCon _ ar) cn, args) =>
-      if length args == ar then inertCtorArgs depth outerEnv cn ar args else pure False
+      if length args == ar then inertArgs (inertField depth outerEnv) cn args else pure False
     (Ref _ (TyCon _) _, _)     => pure True
     (Erased _ (Dotted t), [])  => inertField depth outerEnv t
     (As _ _ _ p, [])           => inertField depth outerEnv p
@@ -337,7 +365,7 @@ reconstruction : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> L
                  Term vars -> Core Bool
 reconstruction depth outerEnv tm = case unwindApp tm of
   (Ref _ (DataCon _ ar) cn, args) =>
-    if length args == ar then inertCtorArgs depth outerEnv cn ar args else pure False
+    if length args == ar then inertArgs (inertField depth outerEnv) cn args else pure False
   _ => pure False
 
 -- Drop an unused reconstruction (or unused erased binding) before closing replaces
@@ -379,6 +407,174 @@ prepareStaticGo _ _ tm = pure tm
 public export
 prepareStatic : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> LocalEnv vars -> Term vars -> Core (Term vars)
 prepareStatic env = prepareStaticGo 0 env
+
+-- Count the pattern binders consumed by a definition, not the Pis in
+-- its result. Seeing a returned function does not imply it is free to
+-- construct. Only follow forwarding definitions whose single leaf builds
+-- a value from values. This covers dictionaries and eta-reduced aliases.
+data Formation = PartialFn | ReadyData | Executes
+
+mutual
+  formation : {auto c : Ref Ctxt Defs} -> List Name -> GlobalDef -> Nat -> Core Formation
+  formation seen def n = do
+    PMDef _ params source <- pure def.definition | _ => pure Executes
+    let name = def.fullname
+    if n < length params then pure PartialFn
+      else if elem name seen || isJust (classifyKnownFn name) || isJust (rewriteKind name)
+        then pure Executes
+        else walkTree source (\leaf, tree => case tree of
+          STerm _ rhs => formedTerm (name :: seen) (minus n (length params)) !(leafTerm leaf rhs)
+          _ => pure Executes)
+
+  formedTerm : {auto c : Ref Ctxt Defs} -> List Name -> Nat -> Term vs -> Core Formation
+  formedTerm seen extra t = case unwindApp t of
+    (Ref _ Func n, args) => do
+      defs <- get Ctxt
+      full <- toFullNames n
+      Just def <- lookupCtxtExact full defs.gamma | Nothing => pure Executes
+      True <- inertArgs (valueField seen) full args | False => pure Executes
+      formation seen def (length args + extra)
+    (Ref _ (DataCon _ ar) n, args) => do
+      if extra /= 0 || length args /= ar then pure Executes
+        else do
+          True <- inertArgs (valueField seen) n args | False => pure Executes
+          pure ReadyData
+    (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
+    _ => do ready <- inertField 0 LNil t
+            pure (if extra == 0 && ready then ReadyData else Executes)
+
+  valueField : {auto c : Ref Ctxt Defs} -> List Name -> Term vs -> Core Bool
+  valueField seen t = do
+    Executes <- formedTerm seen 0 t | _ => pure True
+    pure False
+
+total
+remainingPi : Nat -> Term vars -> Bool
+remainingPi Z (Bind _ _ (Pi {}) _) = True
+remainingPi (S n) (Bind _ _ (Pi {}) sc) = remainingPi n sc
+remainingPi _ _ = False
+
+-- Arguments of a partial application become values before the remaining
+-- arguments arrive. Nest the pending computations in source order. Each
+-- computation remains in the caller's scope, while the residual term sees
+-- one fresh variable per result.
+data Supplied : Scope -> Scope -> Type where
+  Ready : Term vs -> Supplied vars vs
+  Compute : (x : Name) -> Term vars -> Ty -> Supplied vars (x :: vs) -> Supplied vars vs
+
+total
+bindSupplied : FC -> Supplied vars vs -> (Term vs, List (RtArg vars))
+bindSupplied fc (Ready t) = (t, [])
+bindSupplied fc (Compute x a ty rest) =
+  let (body, args) = bindSupplied fc rest in
+  (Bind fc x (Lam fc top Explicit (Erased fc Placeholder)) body, RtExpr a ty :: args)
+
+-- Use definition arity. Counting Pis would look through a returned function
+-- and move arguments across a saturated call.
+partialView : {auto c : Ref Ctxt Defs} ->
+              Term vars -> Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars)))
+partialView tm = do
+  let (head@(Ref _ Func n), args) = unwindApp tm | _ => pure Nothing
+  defs <- get Ctxt
+  Just def <- lookupCtxtExact !(toFullNames n) defs.gamma | Nothing => pure Nothing
+  PMDef _ params _ <- pure def.definition | _ => pure Nothing
+  if length args >= length params && not (remainingPi (length args) def.type)
+    then pure Nothing
+    else do
+      PartialFn <- formation [] def (length args) | _ => pure Nothing
+      pure (Just (application def head args))
+  where
+    application : GlobalDef -> Term vars -> List (Term vars) ->
+                  (Nat, ClosedTerm, Term vars, List (Term vars))
+    application def head args =
+      -- Nested definitions abstract the whole lexical environment first.
+      -- Specialization can substitute a template into one of those slots.
+      -- Reopening it here would execute the original binding a second time.
+      let lexical = case (def.belongsTo, dropNS def.fullname) of
+            (BlockOf _, Nested {}) => length def.localVars
+            _ => 0
+      in if length args == lexical then (0, def.type, tm, [])
+         else (lexical, def.type, head, args)
+
+capturePartial : FC -> LocalEnv vars -> Term vars -> LowerM (Term vars, List (RtArg vars))
+capturePartial fc env tm@(App {}) = do
+  Just (lexical, ty, head, args) <- partialView tm | Nothing => ok (tm, [])
+  bindL (supply lexical ty id head args) $ \case
+    Ready _ => ok (tm, [])
+    pending => ok (bindSupplied fc pending)
+  where
+    blocked : String -> Core (Either FrontErr a)
+    blocked kind = failE (refuse RefUnsupported fc ("unresolved " ++ kind ++ " argument in a static partial application")
+                           "bind the computation to a local value before partially applying the function")
+
+    supply : {0 vs : Scope} -> Nat -> ClosedTerm -> (Term vars -> Term vs) -> Term vs ->
+             List (Term vars) -> Core (Either FrontErr (Supplied vars vs))
+    feed : {0 vs : Scope} -> ClosedTerm -> (Term vars -> Term vs) -> Term vs ->
+           Supplied vars vs -> List (Term vars) -> Core (Either FrontErr (Supplied vars vs))
+
+    supply Z _ _ acc [] = ok (Ready acc)
+    supply (S _) _ _ _ [] = blocked "incomplete lexical"
+    supply inherited ty inject acc (a :: rest) = do
+      Bind _ _ (Pi _ rig _ dom) cod <- normaliseHead ty
+        | _ => failE (refuse RefType fc "partial application exceeds its type"
+                       "check the function's declared arity")
+      ready <- if inherited /= 0 || isErased rig then pure True else case a of
+        Local {} => pure True
+        _ => inertField 0 env a
+      if ready
+        then supply (minus inherited 1) (subst (substStaticEnv env a) cod) inject (App fc acc (inject a)) rest
+        else if isLinear rig then blocked "linear"
+        else bindL (classifyPiSlot rig dom cod) $ \case
+          SlotRuntime =>
+            let nm = MN (known Kx) 0
+                next = App fc (weaken acc) (Local fc Nothing 0 First)
+            in bindL (lowerTypeTerm fc dom) $ \t =>
+               bindL (supply {vs=nm :: vs} 0 (subst (Erased fc Placeholder) cod) (weaken . inject) next rest) $ \body =>
+                 ok (Compute nm a t body)
+          SlotStaticOnly => do
+            Just (n, inner, fn, actuals) <- partialView a
+              | Nothing => do
+                  True <- valueField [] a | False => do
+                    let subject = case getFn a of Ref _ _ n => " " ++ show n; _ => ""
+                    blocked ("static" ++ subject)
+                  supply 0 (subst (substStaticEnv env a) cod) inject (App fc acc (inject a)) rest
+            bindL (supply n inner inject (inject fn) actuals) $ \nested =>
+              let sub = case nested of
+                    Ready _ => substStaticEnv env a
+                    Compute {} => Erased fc Placeholder
+              in feed (subst sub cod) inject acc nested rest
+          SlotDependent => blocked "type-dependent"
+          SlotErased => supply 0 (subst (substStaticEnv env a) cod) inject (App fc acc (inject a)) rest
+
+    -- Transfer the prefix of a nested partial application without ever
+    -- reordering it past a strict operand of the enclosing application.
+    feed ty inject acc (Ready a) rest = supply 0 ty inject (App fc acc a) rest
+    feed ty inject acc (Compute x a t more) rest =
+      bindL (feed ty (weaken . inject) (weaken acc) more rest) $ \body =>
+        ok (Compute x a t body)
+capturePartial _ _ tm = ok (tm, [])
+
+captureStatic : FC -> LocalEnv vars -> Term vars -> LowerM (ClosedTerm, List (RtArg vars))
+captureStatic fc env arg = do
+  prepared <- prepareStatic env arg
+  bindL (capturePartial fc env prepared) $ \(tm, supplied) => do
+    live <- hasRuntimeArg env tm
+    if live
+      then let (closed, caps) = abstractRuntimeLocals fc env tm
+           in ok (closed, map (uncurry RtVal) caps ++ supplied)
+      else ok (substStaticEnv env tm, supplied)
+
+public export
+bindStaticArg : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> FnBuilder ->
+                LowerM (LocalVal, FnBuilder)
+bindStaticArg cb fc env arg b =
+  bindL (captureStatic fc env arg) $ \case
+    (tm, []) => do
+      closed <- normaliseTypeTerm tm
+      ok (VStatic closed, b)
+    (tm, caps) =>
+      bindL (lowerActuals MkPair cb fc env caps b) $ \(values, next) =>
+        ok (VStaticCap tm values, next)
 
 -- A closed type may contain a saturated index function whose case tree
 -- already returns a constant constructor. Use that literal without reducing
@@ -539,30 +735,22 @@ partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
                      ok (sa :: sArgs, rArgs, retT)
                  else bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
                         ok (SAErased :: sArgs, rArgs, retT)
-           SlotStaticOnly => do
-             prepArg <- prepareStatic lenv arg
-             hasRt <- hasRuntimeArg lenv prepArg
-             if not hasRt
+           SlotStaticOnly => bindL (captureStatic fc lenv arg) $ \(capTm0, caps) =>
+             if isNil caps
                then do
-                 sa <- lowerStaticArg (substStaticEnv lenv prepArg)
+                 sa <- lowerStaticArg capTm0
                  bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
                    ok (sa :: sArgs, rArgs, retT)
                else do
-                 let (capTm0, caps) = abstractRuntimeLocals fc lenv prepArg
-                 if isNil caps
-                   then do
-                     sa <- lowerStaticArg capTm0
-                     bindL (more (subst (staticArgCodSubst fc sa) cod)) $ \(sArgs, rArgs, retT) =>
-                       ok (sa :: sArgs, rArgs, retT)
-                   else do
-                     case !(unusedCapture target (S k) cod) of
-                       Just next => bindL (more next) $ \(sArgs, rArgs, retT) =>
-                         ok (SAUnbound :: sArgs, rArgs, retT)
-                       Nothing => do
-                         capTm <- toFullNames capTm0
-                         let sa = SACap capTm (map snd caps)
-                         bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
-                           ok (sa :: sArgs, map (RtVal . fst) caps ++ rArgs, retT)
+                 absent <- if all alreadyBound caps then unusedCapture target (S k) cod else pure Nothing
+                 case absent of
+                   Just next => bindL (more next) $ \(sArgs, rArgs, retT) =>
+                     ok (SAUnbound :: sArgs, rArgs, retT)
+                   Nothing => do
+                     capTm <- toFullNames capTm0
+                     let sa = SACap capTm (map argType caps)
+                     bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
+                       ok (sa :: sArgs, caps ++ rArgs, retT)
            SlotDependent => do
              prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg

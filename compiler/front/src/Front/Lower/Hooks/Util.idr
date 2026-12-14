@@ -143,18 +143,11 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
           in if isErased rig
                then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) (subst sVal cod) bCur
                else bindL (isStaticDomain dom) $ \statDom => do
-                 prepArg <- if statDom then prepareStatic lenv arg else pure arg
-                 hasRt <- hasRuntimeArg lenv prepArg
                  if statDom
-                   then if not hasRt
-                          then do normArg <- normaliseTypeTerm (substStaticEnv lenv prepArg)
-                                  pushVal (VStatic normArg) (subst normArg cod) bCur
-                          else let (capTm, caps) = abstractRuntimeLocals fc lenv prepArg in
-                               if isNil caps
-                                 then do normArg <- normaliseTypeTerm capTm
-                                         pushVal (VStatic normArg) (subst normArg cod) bCur
-                                 else pushVal (VStaticCap capTm caps) (subst ph cod) bCur
+                   then bindL (bindStaticArg cb fc lenv arg bCur) $ \(v, next) =>
+                          pushVal v (subst (case v of VStatic t => t; _ => ph) cod) next
                    else do
+                     hasRt <- hasRuntimeArg lenv arg
                      rel <- isRelevantInType 0 cod
                      if rel && not hasRt && isPureClosedData arg
                        then do normArg <- normaliseTypeTerm (substStaticEnv lenv arg)

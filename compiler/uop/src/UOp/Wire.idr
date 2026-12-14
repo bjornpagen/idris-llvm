@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 10
+wireVersion = 11
 
 public export
 uirMagic : List Bits8
@@ -528,7 +528,7 @@ encodeFields (InstMemoForce l)      = encodeLoc l
 encodeFields (InstArrayBuild rk r)  = encodeNat rk ++ encodeNat r
 encodeFields (InstArrayView rk)     = encodeNat rk
 encodeFields (InstRange ax r)       = axisKindCode ax :: encodeNat r
-encodeFields (InstReduce ac fp r)   = acOpCode ac.operation :: fpCode fp :: encodeNat r
+encodeFields (InstReduce ac fp r)   = acOpCode ac.operation :: fpCode fp :: (encodeTy ac.stateTy ++ encodeNat r)
 encodeFields (InstAlloc ak)         = [allocKindCode ak]
 encodeFields InstLoad = []
 encodeFields InstStore = []
@@ -542,8 +542,8 @@ encodeFields (InstExchange sc ch)     = [memScopeCode sc, cacheHintCode ch]
 encodeFields (InstShuffle sm)       = [shuffleModeCode sm]
 
 public export
-decodeFields : Ty -> Op -> List Bits8 -> Either String (Instruction, List Bits8)
-decodeFields t op rest = case op of
+decodeFields : Op -> List Bits8 -> Either String (Instruction, List Bits8)
+decodeFields op rest = case op of
     OpWhere => Right (InstWhere, rest)
     OpTag => Right (InstTag, rest)
     OpApply => Right (InstApply, rest)
@@ -599,7 +599,8 @@ decodeFields t op rest = case op of
     OpReduce =>
       bindE (decodeTag "acop" acOpFromCode rest) $ \(ac, r1) =>
       bindE (decodeTag "reduction arithmetic" fpFromCode r1) $ \(fp, more) =>
-      bindE (decodeNat more) $ \(r, r2) =>
+      bindE (decodeTy more) $ \(t, tail) =>
+      bindE (decodeNat tail) $ \(r, r2) =>
       case scalarStep ac t of
         Just step => Right (InstReduce step fp r, r2)
         Nothing => Left "invalid reduction combiner for accumulator"
@@ -625,27 +626,40 @@ decodeFields t op rest = case op of
       Right (InstExchange sc ch, r2)
     OpShuffle => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
+-- Decode the payload before deciding if a result annotation exists.
+-- A constructor already names its sum and a reduction carries its step.
+public export
+encodeResult : UOpNode -> List Bits8
+encodeResult nd = case intrinsicResult nd.instr of
+  Just _ => []
+  Nothing => encodeTy nd.ty
+
+public export
+decodeResult : Instruction -> List Bits8 -> Either String (Ty, List Bits8)
+decodeResult ins rest = case intrinsicResult ins of
+  Just ty => Right (ty, rest)
+  Nothing => decodeTy rest
+
 public export
 encodeNode : UOpNode -> List Bits8
 encodeNode nd =
      encodeNat nd.nodeId
   ++ [opCode nd.op]
-  ++ encodeTy nd.ty
   ++ encodeNat nd.home
   ++ encodeList encodeNat nd.src
   ++ encodeFields nd.instr
+  ++ encodeResult nd
 
 public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
 decodeNode bs =
   bindE (decodeNat bs) $ \(nid, r1) =>
-  bindE (decodeTag "op" opFromCode r1) $ \(op, r3) =>
-  bindE (decodeTy r3) $ \(t, r4) =>
-  bindE (decodeNat r4) $ \(hm, r5) =>
-  bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
-  bindE (decodeFields t op r6) $ \(ins, r7) =>
-  bindE (checkedNode nid t hm srcs ins) $ \nd =>
-  Right (nd, r7)
+  bindE (decodeTag "op" opFromCode r1) $ \(op, r2) =>
+  bindE (decodeNat r2) $ \(hm, r3) =>
+  bindE (decodeList decodeNat r3) $ \(srcs, r4) =>
+  bindE (decodeFields op r4) $ \(ins, r5) =>
+  bindE (decodeResult ins r5) $ \(ty, r6) =>
+  Right (allocatedNode nid ty hm srcs ins, r6)
 
 ||| The enclosing block and argument order determine home and slot.
 ||| The root's arguments are also the entire parameter signature.

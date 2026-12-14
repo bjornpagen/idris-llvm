@@ -199,6 +199,7 @@ mapInstrRegions f i = runIdentity (traverseInstrRegions (Id . f) i)
 
 -- A result fixed by the instruction has no independent annotation.
 -- Other results need the operand and declaration environment at linkage.
+export
 intrinsicResult : Instruction -> Maybe Ty
 intrinsicResult (InstConst c) = Just (constTy c)
 intrinsicResult (InstCon s _ _) = Just (TSum s)
@@ -226,11 +227,16 @@ intrinsicResult (InstJump _) = Just TUnit
 intrinsicResult InstReturn = Just TUnit
 intrinsicResult _ = Nothing
 
+public export
+pick : Ty -> Maybe Ty -> Ty
+pick supplied Nothing = supplied
+pick _ (Just fixed) = fixed
+
 -- Keep one flat record. No type discrimination or tuple is needed on read.
 export
 data UOpNode : Type where
   BindNode : UOpId -> (t : Ty) -> RegionId -> List UOpId -> (i : Instruction) ->
-             (0 fixed : fromMaybe t (intrinsicResult i) = t) -> UOpNode
+             (0 fixed : pick t (intrinsicResult i) = t) -> UOpNode
 
 public export
 (.nodeId) : UOpNode -> UOpId
@@ -261,41 +267,31 @@ src : UOpNode -> List UOpId
 src = (.src)
 
 0 chosen : (a : Maybe Ty) -> (t : Ty) ->
-           fromMaybe (fromMaybe t a) a = fromMaybe t a
+           pick (pick t a) a = pick t a
 chosen Nothing _ = Refl
 chosen (Just _) _ = Refl
 
 public export
 allocatedNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> UOpNode
 allocatedNode u t h ss i =
-  BindNode u (fromMaybe t (intrinsicResult i)) h ss i (chosen (intrinsicResult i) t)
-
-confirm : (a : Maybe Ty) -> (t : Ty) -> Dec (fromMaybe t a = t)
-confirm Nothing t = Yes Refl
-confirm (Just a) t = decEqTy a t
-
-public export
-checkedNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> Either String UOpNode
-checkedNode u t h ss i = case confirm (intrinsicResult i) t of
-  No _ => Left "result disagrees with the instruction"
-  Yes ok => Right (BindNode u t h ss i ok)
+  BindNode u (pick t (intrinsicResult i)) h ss i (chosen (intrinsicResult i) t)
 
 export
-0 checkedNodeReadback : (n : UOpNode) -> checkedNode n.nodeId n.ty n.home n.src n.instr = Right n
-checkedNodeReadback (BindNode u t h ss i fixed) with (confirm (intrinsicResult i) t)
-  _ | No contra = void (contra fixed)
-  _ | Yes ok = rewrite unique ok fixed in Refl
+0 fixedTy : (n : UOpNode) -> pick n.ty (intrinsicResult n.instr) = n.ty
+fixedTy (BindNode _ _ _ _ _ fixed) = fixed
+
+-- Stored annotations and derived conclusions have a unique representation.
+export
+0 allocatedReadback : (n : UOpNode) -> allocatedNode n.nodeId n.ty n.home n.src n.instr = n
+allocatedReadback (BindNode u t h ss i ok) = same (chosen (intrinsicResult i) t) ok ok
   where
     unique : {x, y : Ty} -> (a, b : x = y) -> a = b
     unique Refl Refl = Refl
 
-export
-0 reductionResult : (n : UOpNode) -> (s : ScalarStep) -> (fp : FpContract) -> (r : RegionId) ->
-                    n.instr = InstReduce s fp r -> n.ty = s.stateTy
-reductionResult (BindNode _ t _ _ (InstReduce s fp r) fixed) s fp r Refl = sym fixed
-
-0 fixedTy : (n : UOpNode) -> fromMaybe n.ty (intrinsicResult n.instr) = n.ty
-fixedTy (BindNode _ _ _ _ _ fixed) = fixed
+    same : {a,b : Ty} -> (p : pick a (intrinsicResult i) = a) ->
+           (q : pick b (intrinsicResult i) = b) -> a = b ->
+           BindNode u a h ss i p = BindNode u b h ss i q
+    same p q Refl = rewrite unique p q in Refl
 
 public export
 relabelNode : UOpId -> RegionId -> List UOpId -> UOpNode -> UOpNode

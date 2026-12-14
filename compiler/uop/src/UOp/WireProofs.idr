@@ -353,11 +353,8 @@ stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF32})) = Refl
 stepRoundtrip (MkScalarStep _ _ (ReduceFMax {flt = AFF64})) = Refl
 
 public export
-0 instructionRoundtrip : (laws : WirePrimLaws) -> {t : Ty} -> (ins : Instruction) ->
-                         (rest : List Bits8) ->
-                         {0 result : (s : ScalarStep) -> (fp : FpContract) -> (r : RegionId) ->
-                                     ins = InstReduce s fp r -> t = s.stateTy} ->
-                         decodeFields t (instructionOp ins) (encodeFields ins ++ rest) = Right (ins, rest)
+0 instructionRoundtrip : (laws : WirePrimLaws) -> (ins : Instruction) -> (rest : List Bits8) ->
+                         decodeFields (instructionOp ins) (encodeFields ins ++ rest) = Right (ins, rest)
 instructionRoundtrip _ InstWhere _ = Refl
 instructionRoundtrip _ InstTag _ = Refl
 instructionRoundtrip _ InstApply _ = Refl
@@ -420,9 +417,10 @@ instructionRoundtrip laws (InstArrayBuild rk r) rest =
 instructionRoundtrip laws (InstArrayView rk) rest = rewrite laws.natLaw rk rest in Refl
 instructionRoundtrip laws (InstRange ax r) rest =
   rewrite wireAxisRoundtrip ax in rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstReduce step fp r) rest {result} =
-  rewrite result step fp r Refl in
+instructionRoundtrip laws (InstReduce step fp r) rest =
   rewrite wireAcOpRoundtrip step.operation in rewrite wireFpRoundtrip fp in
+  rewrite sym (appendAssociative (encodeTy step.stateTy) (encodeNat r) rest) in
+  rewrite wireTyRoundtrip laws step.stateTy (encodeNat r ++ rest) in
   rewrite laws.natLaw r rest in
   rewrite stepRoundtrip step in Refl
 instructionRoundtrip _ (InstAlloc ak) _ = rewrite wireAllocRoundtrip ak in Refl
@@ -444,25 +442,28 @@ instructionRoundtrip _ (InstExchange sc ch) _ =
   rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
 instructionRoundtrip _ (InstShuffle sm) _ = rewrite wireShuffleRoundtrip sm in Refl
 
+0 resultRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->
+                    decodeResult nd.instr (encodeResult nd ++ rest) = Right (nd.ty, rest)
+resultRoundtrip laws nd rest with (intrinsicResult nd.instr) proof known
+  _ | Nothing = wireTyRoundtrip laws nd.ty rest
+  _ | Just t = cong (\x => Right (x,rest)) (trans (sym (cong (pick nd.ty) known)) (fixedTy nd))
+
 public export
 0 wireNodeRoundtrip : (laws : WirePrimLaws) -> (nd : UOpNode) -> (rest : List Bits8) ->
                     decodeNode (encodeNode nd ++ rest) = Right (nd, rest)
 wireNodeRoundtrip laws nd rest =
-  rewrite sym (appendAssociative (encodeNat nd.nodeId) (opCode (instructionOp nd.instr) :: (encodeTy nd.ty ++ encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr)) rest) in
-  rewrite laws.natLaw nd.nodeId (opCode (instructionOp nd.instr) :: ((encodeTy nd.ty ++ encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest)) in
-  rewrite opCodeRoundtrip (instructionOp nd.instr) in
-  rewrite sym (appendAssociative (encodeTy nd.ty) (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) rest) in
-  rewrite wireTyRoundtrip laws nd.ty ((encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest) in
-  rewrite sym (appendAssociative (encodeNat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr) rest) in
-  rewrite laws.natLaw nd.home ((encodeList encodeNat nd.src ++ encodeFields nd.instr) ++ rest) in
-  rewrite sym (appendAssociative (encodeList encodeNat nd.src) (encodeFields nd.instr) rest) in
-  rewrite sym (appendAssociative (encodeNat (length nd.src)) (encodeListElems encodeNat nd.src) (encodeFields nd.instr ++ rest)) in
-  rewrite laws.natLaw (length nd.src) (encodeListElems encodeNat nd.src ++ (encodeFields nd.instr ++ rest)) in
-  rewrite wireListElemsRoundtrip encodeNat decodeNat laws.natLaw nd.src (encodeFields nd.instr ++ rest) in
-  rewrite instructionRoundtrip laws {t = nd.ty} nd.instr rest {result = reductionResult nd} in
-  rewrite checkedNodeReadback nd in Refl
+  rewrite sym (appendAssociative (encodeNat nd.nodeId) (opCode nd.op :: (encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd)) rest) in
+  rewrite laws.natLaw nd.nodeId (opCode nd.op :: ((encodeNat nd.home ++ encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) ++ rest)) in
+  rewrite opCodeRoundtrip nd.op in
+  rewrite sym (appendAssociative (encodeNat nd.home) (encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) rest) in
+  rewrite laws.natLaw nd.home ((encodeList encodeNat nd.src ++ encodeFields nd.instr ++ encodeResult nd) ++ rest) in
+  rewrite sym (appendAssociative (encodeList encodeNat nd.src) (encodeFields nd.instr ++ encodeResult nd) rest) in
+  rewrite wireListRoundtrip laws encodeNat decodeNat laws.natLaw nd.src ((encodeFields nd.instr ++ encodeResult nd) ++ rest) in
+  rewrite sym (appendAssociative (encodeFields nd.instr) (encodeResult nd) rest) in
+  rewrite instructionRoundtrip laws nd.instr (encodeResult nd ++ rest) in
+  rewrite resultRoundtrip laws nd rest in
+  rewrite allocatedReadback nd in Refl
 
-||| A reduction recovers the checked accumulator from its node type.
 public export
 0 wireReductionRoundtrip : (laws : WirePrimLaws) -> (step : ScalarStep) ->
                            (u : UOpId) -> (fp : FpContract) -> (home : RegionId) ->
