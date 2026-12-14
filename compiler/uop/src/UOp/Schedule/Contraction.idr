@@ -18,7 +18,6 @@ import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 

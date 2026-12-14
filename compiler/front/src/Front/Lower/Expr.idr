@@ -151,25 +151,16 @@ mutual
                      Just (uci, h) =>
                        bindL (buildLam h) $ \(lamU, b1) =>
                          pure (emitCon (fcToLoc fc) uci [lamU] b1)
-                     Nothing => tryStaticBinder
-              else tryStaticBinder
-          Nothing => tryStaticBinder
+                     Nothing => badExpTy
+              else badExpTy
+          Nothing => badExpTy
       (_, TUnit) => ok (emitConst CUnit b0)
-      _ => tryStaticBinder
+      _ => badExpTy
     where
       badExpTy : Core (Either FrontErr (UOpId, FnBuilder))
       badExpTy = failE (refuse RefType fc
         ("lambda expression requires a closure expected type, got " ++ show expTy)
         "provide a concrete monomorphic function type for this lambda")
-
-      tryStaticBinder : Core (Either FrontErr (UOpId, FnBuilder))
-      tryStaticBinder =
-        let closedDom = substStaticEnv lenv domTm in
-        case closedDom of
-          Erased _ _ => badExpTy
-          _ => bindL (isPolyPi closedDom) $ \domPoly =>
-               bindL (if domPoly then ok False else isStaticDomain closedDom) $ \statDom =>
-                 if statDom then lowerExpr cb fc (LCons VErased lenv) sc expTy b0 else badExpTy
 
       domain : Core (Either FrontErr ClosBinder)
       domain = if isErased rig then ok ErasedBinder else

@@ -781,20 +781,6 @@ decodeModule bytes =
     [] => Right (MkUIRModule entry sums families fns)
     _  => Left "trailing bytes after UIRModule"
 
-||| Linkage certifies the exact signatures and graph list. Entry selection
-||| is specific to an executable or library and is checked by admitSource.
-public export
-record VerifiedModule (0 ph : Phase) (0 imports : RustRegistry) where
-  constructor MkVerifiedModule
-  mod : UIRModule
-  0 linked : LinkedProof ph imports mod
-
-export
-verifyModule : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (VerifiedModule ph imports)
-verifyModule ph imports m = do
-  ok <- checkLinked ph imports m
-  Right (MkVerifiedModule m ok)
-
 public export
 decodeVerifiedFn : Phase -> TypeEnv -> ClosEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
 decodeVerifiedFn ph tenv closures sigs bs =
@@ -810,47 +796,3 @@ decodeVerifiedModule ph imports bs = do
   m <- decodeModule bs
   Right checked <- pure (verifyModule ph imports m) | Left e => Left (show e)
   Right checked
-
-public export
-data Product = ProgramImage | LibraryImage (List Bits8)
-
-||| Only programs enter through a nullary call. Libraries keep the parameter
-||| and result types of the first export, checked against the ABI at emission.
-export
-imageEntry : Product -> String -> (a -> List (Ty, OwnershipMode)) -> Maybe a -> Either String a
-imageEntry _ "" _ _ = Left "missing entry name"
-imageEntry _ name _ Nothing = Left ("missing entry function @" ++ name)
-imageEntry ProgramImage name params (Just fn) =
-  case params fn of
-    [] => Right fn
-    _ => Left ("program entry @" ++ name ++ " requires arguments")
-imageEntry (LibraryImage _) _ _ (Just fn) = Right fn
-
-||| Both lowering and replay use the actual import registry and the same
-||| function index for resolving the entry, calls and closure families.
-export
-data SourceGraph : (0 imports : RustRegistry) -> Type where
-  Admitted : Product -> String -> VerifiedModule PhPreDefunc imports -> SourceGraph imports
-
-export
-(.product) : SourceGraph imports -> Product
-(.product) (Admitted p _ _) = p
-
-export
-(.origin) : SourceGraph imports -> String
-(.origin) (Admitted _ name _) = name
-
-export
-(.input) : SourceGraph imports -> VerifiedModule PhPreDefunc imports
-(.input) (Admitted _ _ m) = m
-
-export
-admitSource : (imports : RustRegistry) -> Product -> String -> UIRModule ->
-              Either String (SourceGraph imports)
-admitSource imports product source m with (moduleVerifyIndex imports m) proof indexed
-  _ | Left e = Left (show e)
-  _ | Right ix = do
-    _ <- imageEntry product m.entryName (.params) (signatureAt ix m.entryName)
-    Right linked <- pure (checkIndexed PhPreDefunc imports m ix indexed)
-      | Left e => Left (show e)
-    Right (Admitted product source (MkVerifiedModule m linked))

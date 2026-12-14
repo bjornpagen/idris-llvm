@@ -20,7 +20,6 @@ import UOp.Pass.FoldState
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -28,8 +27,8 @@ import UOp.Wire
 -- Shared calls must agree on both control and observed payloads.
 -- The recursive argument edges close those demands over every depth.
 -- Each SSA definition is visited at most once, including on back edges.
-observed : Contribution -> FnGraph -> List UOpNode -> List Nat
-observed weight g calls = runST (\s => do
+observed : Contribution -> FnGraph -> List BlockArg -> List UOpNode -> List Nat
+observed weight g args calls = runST (\s => do
   let cap = definitionCapacity g
       slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
@@ -48,22 +47,28 @@ observed weight g calls = runST (\s => do
       Nothing => do
         Just n <- lookupST defs u | Nothing => pure ()
         forEachST n.src push)
-  filterListST (testBitST live) (map fst (zip [0 .. length g.params] g.params)))
+  positions live 0 args [])
+  where
+    positions : STBitSet s -> Nat -> List BlockArg -> List Nat -> ST s (List Nat)
+    positions _ _ [] acc = pure (reverse acc)
+    positions live i (_ :: rest) acc = do
+      used <- testBitST live i
+      positions live (S i) rest (if used then i :: acc else acc)
 
 -- A second evaluation at the same observed arguments can only repeat
 -- the first. Sharing stays in a single statement spine: the first call
 -- must return before the second can execute, even for a partial producer.
-sharedCalls : Contribution -> FnGraph -> List UOpNode -> List (UOpId, UOpId)
-sharedCalls weight g calls =
-  let positions = observed weight g calls
+sharedCalls : Contribution -> FnGraph -> List BlockArg -> List UOpNode -> List (UOpId, UOpId)
+sharedCalls weight g args calls =
+  let positions = observed weight g args calls
       key : UOpNode -> List UOpId
       key = \n => mapMaybe (\i => nthList i n.src) positions
       step : (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId)) -> UOpId -> (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId))
       step = \(seen, edits), u => case lookupNode u calls of
         Nothing => (seen, edits)
-        Just n => case SM.lookup (key n) seen of
+        Just n => let actual = key n in case SM.lookup actual seen of
           Just prior => (seen, (u, prior) :: edits)
-          Nothing => (SM.insert (key n) u seen, edits)
+          Nothing => (SM.insert actual u seen, edits)
   in concatMap (\r => snd (foldl step (SM.empty, []) r.stmts)) g.regions
 
 -- Control and termination must depend only on ordinary value arguments.
@@ -193,7 +198,7 @@ summarizeProducer g spec name = do
   let defs = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
       results = SM.fromList (map (\u => (u, ())) (concatMap (.src) (filter (\n => n.op == OpReturn) g.nodes)))
       selected = \n => whole || isJust (SM.lookup n.nodeId results)
-      edits = if whole then sharedCalls spec.weight g calls else []
+      edits = if whole then sharedCalls spec.weight g root.args calls else []
       keep = \u => isNothing (lookupAssoc u edits)
       use = \u => fromMaybe u (lookupAssoc u edits)
       spine = \u => keep u && any (\n => n.nodeId == u) calls

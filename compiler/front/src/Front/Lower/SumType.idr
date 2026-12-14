@@ -326,24 +326,21 @@ mutual
       _ => failE (refuse RefUnsupported fc ("expected TCon for " ++ show fullN)
                     "ensure type aliases normalize to concrete data types")
 
-  public export
-  isPolyPi : ClosedTerm -> LowerM Bool
-  isPolyPi rawTy = if !(returnsType rawTy) then ok False else go rawTy
-    where
-      go : ClosedTerm -> Core (Either FrontErr Bool)
-      go r = do
-        t <- normaliseHead r
-        case t of
-          Bind _ _ (Pi _ rig _ dom) cod =>
-            let next = subst (Erased EmptyFC Placeholder) cod in
-            if isErased rig
-              then if !(isRelevantInType 0 cod) then ok True else go next
-              else do
-                nd <- normaliseHead dom
-                case nd of
-                  Bind _ _ (Pi {}) _ => go next
-                  _ => bindL (isStaticDomain nd) $ \stat => if stat then ok True else go next
-          _ => ok False
+  -- Decide the entire telescope before allocating a signature. A single
+  -- specialized binder makes the whole function a closed family. Otherwise
+  -- each source binder produces exactly one closure, including erased ones.
+  monomorphic : FC -> ClosedTerm -> LowerM (Maybe Ty)
+  monomorphic fc (Bind _ _ (Pi _ rig _ dom) cod) =
+    bindL (if isErased rig then Right <$> isRelevantInType 0 cod else isStaticDomain dom) $ \specialize =>
+      if specialize then ok Nothing else do
+        next <- normaliseHead (subst (Erased fc Placeholder) cod)
+        bindL (monomorphic fc next) $ \case
+          Nothing => ok Nothing
+          Just retTy =>
+            bindL (if isErased rig then ok ErasedBinder else
+                     bindL (lowerTypeTerm fc dom) $ \t => ok (RuntimeBinder t (paramOwnership rig t))) $ \arg =>
+              bindL (ensureClosHandle arg retTy) $ \h => ok (Just (TClosure h.closId))
+  monomorphic fc ty = map Just <$> lowerTypeTerm fc ty
 
   ensurePolySum : FC -> ClosedTerm -> LowerM Nat
   ensurePolySum fc rawTy = do
@@ -373,20 +370,9 @@ mutual
       Erased _ _         => ok TUnit
       PrimVal _ (PrT pt) => ok (primTypeToTy pt)
       TDelayed _ _ inner => map TMemo <$> lowerTypeTerm fc inner
-      Bind _ _ (Pi _ rig _ dom) cod =>
-        bindL (isPolyPi ty) $ \poly =>
-          if poly then map TSum <$> ensurePolySum fc ty
-          else let cod0 = subst (Erased fc Placeholder) cod in
-               -- An erased binder takes a source argument but no SSA operand.
-               if isErased rig
-                 then bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                      bindL (ensureClosHandle ErasedBinder retTy) $ \h => ok (TClosure h.closId)
-               else bindL (isPolyPi dom) $ \domPoly =>
-                    bindL (if domPoly then ok False else isStaticDomain dom) $ \stat =>
-                      if stat then lowerTypeTerm fc cod0
-                      else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                           bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                           bindL (ensureClosHandle (RuntimeBinder domTy (paramOwnership rig domTy)) retTy) $ \h => ok (TClosure h.closId)
+      Bind _ _ (Pi {}) _ => bindL (monomorphic fc ty) $ \case
+        Just fn => ok fn
+        Nothing => map TSum <$> ensurePolySum fc ty
       _ => case unwindApp ty of
         (Ref _ (TyCon _) tn, args) => do
           fullN <- toFullNames tn

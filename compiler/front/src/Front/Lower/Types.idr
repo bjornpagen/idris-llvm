@@ -33,8 +33,17 @@ import UOp.Types
 
 %default covering
 
-||| Decide whether a parameter domain is compile-time static (universe, interface
-||| dictionary, tuple of interface dictionaries, or rank-2 function over them).
+public export
+returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
+returnsType (TType _ _)                = pure True
+returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
+returnsType rawTm = case fst (unwindApp rawTm) of
+  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
+    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
+  _ => pure False
+
+||| Function-valued arguments are strict even when application specializes
+||| a type parameter. Only a function returning a type stays static.
 public export
 isStaticDomain : ClosedTerm -> LowerM Bool
 isStaticDomain rawDom = do
@@ -42,15 +51,7 @@ isStaticDomain rawDom = do
   case dom of
     TType _ _  => ok True
     Erased _ _ => ok True
-    Bind _ _ (Pi _ rig _ d) cod => do
-      -- An erased binder whose domain became `Erased` (placeholder) does not
-      -- make a runtime function type into a static domain.
-      dNorm <- normaliseHead d
-      let erasedPh = isErased rig && (case dNorm of Erased _ _ => True; _ => False)
-      if erasedPh
-        then isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
-        else bindL (isStaticDomain dNorm) $ \sd =>
-               if sd then ok True else isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
+    Bind _ _ (Pi {}) _ => ok !(returnsType dom)
     _ => case unwindApp dom of
       (Ref _ (TyCon _) tn, args) => do
         fullN <- toFullNames tn
@@ -165,15 +166,6 @@ ctorErasedFlags (S k) rawTy = do
     Bind _ _ (Pi _ rig _ _) sc =>
       (isErased rig ::) <$> ctorErasedFlags k (subst (Erased EmptyFC Placeholder) sc)
     _ => pure (replicate (S k) False)
-
-public export
-returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-returnsType (TType _ _)                = pure True
-returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
-returnsType rawTm = case fst (unwindApp rawTm) of
-  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
-    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
-  _ => pure False
 
 mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
 mkComposeLam afc f g =

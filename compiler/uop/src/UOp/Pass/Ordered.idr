@@ -23,7 +23,6 @@ import UOp.Pass.Layout
 import public UOp.Pass.Loan
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Data.List.Quantifiers.All.(::)
 %hide Data.List.Quantifiers.All.Nil

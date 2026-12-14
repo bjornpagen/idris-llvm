@@ -15,7 +15,6 @@ import UOp.Module
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Suspension
 import UOp.Pass.Counted
 import UOp.Pass.Demand
@@ -267,7 +266,7 @@ lowerMemory target imports arrays = do
   let (stage, selected, returns, preceding) = case routed of
         Nothing => ("promotion(PostArrays)", original, noDirectReturns, Nothing)
         Just (next, promises) =>
-          let before = if any (hasUniqueSumParam . (.params)) promoted.fns then Just original else Nothing
+          let before = if any hasUniqueSumParam promoted.fns then Just original else Nothing
           in ("direct-results(PostArrays)", next, promises, before)
   ok <- mapLeft (ErrVerifyStage stage)
           (checkLinked PhPostArrays imports (demandProgram selected))

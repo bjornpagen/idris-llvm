@@ -17,7 +17,6 @@ import UOp.Op
 import public UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -120,13 +119,6 @@ public export
 findSumCtors : Nat -> List (Nat, List (List Ty)) -> Maybe (List (List Ty))
 findSumCtors _ [] = Nothing
 findSumCtors sid ((s, cs) :: rest) = if s == sid then Just cs else findSumCtors sid rest
-
-public export
-fastRootRegion : FnGraph -> Maybe RegionNode
-fastRootRegion f =
-  case f.regions of
-    []        => Nothing
-    (r0 :: _) => if r0.rgnId == f.root then Just r0 else lookupRegion f.root f.regions
 
 -- Op classification, managed-value predicate & machine-checked structural proofs
 

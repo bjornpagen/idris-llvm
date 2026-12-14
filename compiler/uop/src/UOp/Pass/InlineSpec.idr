@@ -19,7 +19,6 @@ import UOp.Pass.InlineFuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineScore
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -250,16 +249,22 @@ tailResult st site = do
   Just ret <- pure (lookupNode r.term g.nodes) | Nothing => Nothing
   Just box <- pure (lookupNode v g.nodes) | Nothing => Nothing
   InstCon s c FreshCell <- pure box.instr | _ => Nothing
-  True <- pure (privateBoundary st.demands name && ret.instr == InstReturn &&
-         ret.src == [v] && box.src == r.params && length r.params == length site.src &&
-         all (\(t, mode) => mode /= Borrow && not (isStrictlyLinearTy t)) g.params &&
-         (not (hasUniqueSumParam g.params) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing
+  True <- pure (privateBoundary st.demands name && r.rgnId == g.root && ret.instr == InstReturn &&
+         ret.src == [v] && forwards r.args box.src site.src &&
+         (not (any uniqueSumArg r.args) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing
   pure (mkStmtNode box.nodeId (TSum s) box.home site.src (InstCon s c FreshCell)).node
+  where
+    forwards : List BlockArg -> List UOpId -> List UOpId -> Bool
+    forwards [] [] [] = True
+    forwards (a :: rest) (u :: us) (_ :: actuals) =
+      a.argId == u && a.argMode /= Borrow && not (isStrictlyLinearTy a.argTy) &&
+      forwards rest us actuals
+    forwards _ _ _ = False
 
 producerExits : Planner s -> Slot -> FnGraph -> ST s (Maybe (List ConstructorExit))
 producerExits st slot f =
   ifST (f.retTy /= TSum slot.sumId || not (privateBoundary st.demands f.fnName) ||
-        any (isStrictlyLinearTy . fst) f.params ||
+        maybe True (any (isStrictlyLinearTy . argTy)) f.rootArgs ||
         any (\r => not (elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin])) f.regions)
     (pure Nothing) (do
       let ends = filter (\n => n.op == OpReturn || n.op == OpTailCall) f.nodes

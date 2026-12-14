@@ -15,7 +15,6 @@ import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.Borrow

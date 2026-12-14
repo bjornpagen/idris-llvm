@@ -17,7 +17,6 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -140,10 +139,13 @@ canStripParams (Observed _ uses) name = case SM.lookup name uses of
 
 -- A reset of a Unique sum seeds both retention and the in-place proof.
 export
-hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-hasUniqueSumParam [] = False
-hasUniqueSumParam ((TSum _, Unique) :: _) = True
-hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
+uniqueSumArg : BlockArg -> Bool
+uniqueSumArg (MkBlockArg _ (TSum _) Unique) = True
+uniqueSumArg _ = False
+
+export
+hasUniqueSumParam : FnGraph -> Bool
+hasUniqueSumParam g = maybe False (any uniqueSumArg) g.rootArgs
 
 export
 soleConsumer : Demands -> String -> Bool

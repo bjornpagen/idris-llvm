@@ -24,7 +24,6 @@ import UOp.Pass.STTables
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -119,7 +118,7 @@ retainPromisesST env edges groups =
   forEachST groups (\group => do
     needed <- anyListST (\i => do
       Just f <- lookupST env.fnsTbl i | Nothing => pure False
-      ifST (hasUniqueSumParam f.params) (pure True) (do
+      ifST (hasUniqueSumParam f) (pure True) (do
         callees <- readIdTableOr edges i []
         anyListST (testBitST env.retained) callees)) group
     whenST needed (forEachST group (setBitST env.retained)))
@@ -201,7 +200,7 @@ findCalleeTargetST env callerIdx nd expectOp expRet =
                         Nothing => Nothing
                         Just f  =>
                           case fastRootRegion f of
-                            Just rr => if f.retTy == expRet && length rr.params == length nd.src then Just (ci, f) else Nothing
+                            Just rr => if f.retTy == expRet && length rr.args == length nd.src then Just (ci, f) else Nothing
                             Nothing => Nothing)))
       _ => pure Nothing)
 

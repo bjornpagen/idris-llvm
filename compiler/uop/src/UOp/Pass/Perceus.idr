@@ -24,7 +24,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Typed
-import UOp.Wire
 import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
@@ -723,7 +722,7 @@ materializeFnST fg nTbl rTbl newVec = do
 
 totalModuleParams : List FnGraph -> Nat
 totalModuleParams [] = 0
-totalModuleParams (fg :: rest) = length fg.params + totalModuleParams rest
+totalModuleParams (fg :: rest) = fg.paramCount + totalModuleParams rest
 
 filterByMask : List Bool -> List a -> List a
 filterByMask [] _ = []
@@ -746,29 +745,26 @@ prepareCalls demands =
       strippedRef <- newSTRef (the (StrMap (Nat, List Bool)) smEmpty)
       changedRef <- newSTRef False; outFns <- newSTVec (length curFns)
       -- Keep declared borrowing and uniqueness contracts intact at every call.
-      forEachST curFns (\fg =>
-        ifST (isNil fg.params || any (\pair => snd pair /= Owned) fg.params
-              || not (canStripParams demands fg.fnName))
-          (do _ <- pushSTVec outFns fg; pure ())
-          (case lookupRegion fg.root fg.regions of
-             Nothing => do _ <- pushSTVec outFns fg; pure ()
-             Just root => do
-                 let nCap = definitionCapacity fg
-                 usedBs <- newSTBitSet nCap
-                 forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
-                 kVec <- newSTVec (length root.args); allK <- newSTRef True
-                 forEachST root.args (\a => do
-                   keep <- testBitST usedBs a.argId
-                   unlessST keep (writeSTRef allK False)
-                   _ <- pushSTVec kVec keep; pure ())
-                 ak <- readSTRef allK
-                 ifST ak (do _ <- pushSTVec outFns fg; pure ()) $ do
-                   keep <- toListSTVec kVec
-                   let stripped = { args $= filterByMask keep } root
-                   let fg' = { regions := updateRegionInList stripped fg.regions } fg
-                   _ <- pushSTVec outFns fg'
-                   modifySTRef strippedRef (smInsert fg.fnName (length keep, keep))
-                   writeSTRef changedRef True))
+      forEachST curFns (\fg => case candidate fg of
+          Nothing => do _ <- pushSTVec outFns fg; pure ()
+          Just root => do
+            let nCap = definitionCapacity fg
+            usedBs <- newSTBitSet nCap
+            forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
+            let arity = length root.args
+            kVec <- newSTVec arity; allK <- newSTRef True
+            forEachST root.args (\a => do
+              keep <- testBitST usedBs a.argId
+              unlessST keep (writeSTRef allK False)
+              _ <- pushSTVec kVec keep; pure ())
+            ak <- readSTRef allK
+            ifST ak (do _ <- pushSTVec outFns fg; pure ()) $ do
+              keep <- toListSTVec kVec
+              let stripped = { args $= filterByMask keep } root
+              let fg' = { regions := updateRegionInList stripped fg.regions } fg
+              _ <- pushSTVec outFns fg'
+              modifySTRef strippedRef (smInsert fg.fnName (arity, keep))
+              writeSTRef changedRef True)
       ch <- readSTRef changedRef
       ifST (not ch) (pure False) $ do
         sm <- readSTRef strippedRef; fns1 <- toListSTVec outFns
@@ -777,6 +773,12 @@ prepareCalls demands =
     fns' <- readSTRef fnsRef
     pure ({ fns := fns' } mod))
   where
+    candidate : FnGraph -> Maybe RegionNode
+    candidate g =
+      if not (canStripParams demands g.fnName) then Nothing else do
+        root <- fastRootRegion g
+        if not (null root.args) && all (\a => a.argMode == Owned) root.args then Just root else Nothing
+
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
     stripNode sm nd = case nd.instr of
       InstCall nm => strip nm
@@ -1415,7 +1417,7 @@ checkUniquenessPromises : (m : UIRModule) ->
                           (0 linked : LinkedProof PhPostMemory imports m) ->
                           Either UniquenessRefusal ()
 checkUniquenessPromises m _ =
-  if not (any (hasUniqueSumParam . (.params)) m.fns) then Right ()
+  if not (any hasUniqueSumParam m.fns) then Right ()
   else let (names, size) = indexSlots (observeCalls m) in runST $ \s => do
     up <- newSTNatMap {s} size
     down <- newSTNatMap size

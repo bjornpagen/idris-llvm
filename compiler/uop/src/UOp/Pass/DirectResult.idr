@@ -22,7 +22,6 @@ import UOp.Pass.Tail
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -46,7 +45,8 @@ producer g = do
   TSum sid <- pure g.retTy | _ => Nothing
   -- A fixed borrow may keep an owner live until after the call. Only
   -- inferred borrows are recomputed against every new tail edge.
-  guard (all (\(_, mode) => mode /= Borrow) g.params)
+  args <- g.rootArgs
+  guard (all (\a => a.argMode /= Borrow) args)
   guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) g.regions)
   let backs = filter (\n => n.op == OpTailCall) g.nodes
   guard (not (null backs) && all recur backs)
@@ -132,7 +132,7 @@ caseArms g root p call tag = do
     arm : (Exit, RegionId) -> Maybe Continuation
     arm (e, r) = do
       rn <- lookupRegion r g.regions
-      guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.params)
+      guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.args)
       continuation p.sid call e (filter (\n => n.home == r) g.nodes) rn.stmts rn.term
 
 -- A static field crossing the cut must remain a literal in the worker.

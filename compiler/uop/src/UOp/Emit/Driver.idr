@@ -28,7 +28,6 @@ import UOp.Pass.TailLoop
 import UOp.Rust
 import public UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default total
 

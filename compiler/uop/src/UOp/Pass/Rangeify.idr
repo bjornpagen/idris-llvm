@@ -11,7 +11,6 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import public UOp.Pass.ArraysFuse
 
 %default total

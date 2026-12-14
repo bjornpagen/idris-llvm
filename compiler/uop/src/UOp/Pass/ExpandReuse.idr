@@ -18,7 +18,6 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.Destination

@@ -16,7 +16,6 @@ import UOp.Pass.InlineGraph
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 

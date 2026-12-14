@@ -18,7 +18,6 @@ import UOp.Pass.TailLoop
 import UOp.Props
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -160,20 +159,16 @@ computeInCycleBitsST edges = do
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
-alreadyMemoized : FnGraph -> Bool
-alreadyMemoized fg =
-  case fastRootRegion fg of
-    Just rr =>
-      case rr.stmts of
-        [s0, s1] =>
-          case (lookupNode s0 fg.nodes, lookupNode s1 fg.nodes) of
-            (Just n0, Just n1) =>
-              case (n0.instr, n1.op) of
-                (InstMemoDelay True _, OpMemoForce) => True
-                _ => False
-            _ => False
-        _ => False
-    Nothing => False
+freshNullary : FnGraph -> Bool
+freshNullary fg = case fastRootRegion fg of
+  Nothing => False
+  Just rr => null rr.args && case rr.stmts of
+    [s0, s1] => case (lookupNode s0 fg.nodes, lookupNode s1 fg.nodes) of
+      (Just n0, Just n1) => case (n0.instr, n1.op) of
+        (InstMemoDelay True _, OpMemoForce) => False
+        _ => True
+      _ => True
+    _ => True
 
 cafBodyOk : Bool -> FnGraph -> Bool
 cafBodyOk table fg =
@@ -228,7 +223,7 @@ memoizePureCafs mod =
        let nFns      = length mod.fns
            fnNameMap = buildNameIdx 0 mod.fns smEmpty
            uniqTys   : List Ty
-           uniqTys   = concatMap (\fg => mapMaybe (\(t, m) => if m == Unique then Just t else Nothing) fg.params) mod.fns
+           uniqTys   = concatMap (\fg => maybe [] (mapMaybe uniqueTy) fg.rootArgs) mod.fns
            sumBound  = S (length mod.sums * 8 + 32)
        edges     <- newSTIdTable {s} nFns (the (List Nat) [])
        callSites <- newSTArray nFns (the Nat 0)
@@ -239,7 +234,7 @@ memoizePureCafs mod =
        forEachST mod.fns (\fg => do
          u <- readSTRef uIdxRef; writeSTRef uIdxRef (S u)
          case fg.retTy of
-           TSum _ => whenST (isNil fg.params && any buildsTable fg.nodes)
+           TSum _ => whenST (maybe False isNil fg.rootArgs && any buildsTable fg.nodes)
                        (setBitST tableRoots u)
            _ => pure ())
        writeSTRef uIdxRef 0
@@ -290,8 +285,8 @@ memoizePureCafs mod =
        sumTbl <- buildSumCtorsTblST mod.sums
        let syntacticCafOk : Nat -> FnGraph -> ST s Bool
            syntacticCafOk fi fg =
-             ifST (not (null fg.params) || fg.fnName == mod.entryName || fg.retTy == TUnit
-                   || null fg.regions || alreadyMemoized fg || elem fg.retTy uniqTys)
+             ifST (fg.fnName == mod.entryName || fg.retTy == TUnit
+                   || not (freshNullary fg) || elem fg.retTy uniqTys)
                (pure False) $ do
                  table <- testBitST tableRoots fi
                  bad <- testBitST escaped fi
@@ -353,8 +348,11 @@ memoizePureCafs mod =
          cnt  <- readSTRef cntRef
          pure ({ fns := fns' } mod, cnt)))
   where
+    uniqueTy : BlockArg -> Maybe Ty
+    uniqueTy a = if a.argMode == Unique then Just a.argTy else Nothing
+
     candidate : FnGraph -> Bool
-    candidate fg = null fg.params && fg.fnName /= mod.entryName && fg.retTy /= TUnit && not (null fg.regions)
+    candidate fg = fg.fnName /= mod.entryName && fg.retTy /= TUnit && maybe False null fg.rootArgs
 
     buildNameIdx : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
     buildNameIdx _ [] acc = acc

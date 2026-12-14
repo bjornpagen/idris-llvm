@@ -280,7 +280,7 @@ packGraphST fg ns rs trim = do
 public export
 normalizeDenseIds : FnGraph -> FnGraph
 normalizeDenseIds fg =
-  if isDense 0 fg.nodes && isDenseR 0 (length fg.nodes) fg.regions && fg.root < length fg.regions
+  if isDense 0 fg.nodes
     then fg
     else runST (\s => do
       let ds = definitionsOf fg
@@ -288,14 +288,14 @@ normalizeDenseIds fg =
       rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0) (\_ => pure True)
       map (fromMaybe fg) (packGraphST fg ns rs pure))
   where
-    isDense : Nat -> List UOpNode -> Bool
-    isDense _ [] = True
-    isDense i (n :: ns) = n.nodeId == i && isDense (S i) ns
-
     isDenseR : Nat -> Nat -> List RegionNode -> Bool
-    isDenseR _ _ [] = True
-    isDenseR i j (r :: rs) = r.rgnId == i && go j r.args && isDenseR (S i) (j + length r.args) rs
+    isDenseR i _ [] = fg.root < i
+    isDenseR i j (r :: rs) = r.rgnId == i && go j r.args
       where
         go : Nat -> List BlockArg -> Bool
-        go _ [] = True
+        go k [] = isDenseR (S i) k rs
         go k (a :: as) = a.argId == k && go (S k) as
+
+    isDense : Nat -> List UOpNode -> Bool
+    isDense i [] = isDenseR 0 i fg.regions
+    isDense i (n :: ns) = n.nodeId == i && isDense (S i) ns

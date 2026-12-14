@@ -20,7 +20,6 @@ import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Borrow
 import UOp.Pass.Layout
 import public UOp.Pass.Ordered

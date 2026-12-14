@@ -18,7 +18,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
 import UOp.Pass.Ordered
@@ -60,7 +59,7 @@ buildFnSigMap [] acc = acc
 buildFnSigMap (fg :: rest) acc =
   let acc1 = case smLookup fg.fnName acc of
                Just _  => acc
-               Nothing => smInsert fg.fnName (fg, length fg.params) acc
+               Nothing => smInsert fg.fnName (fg, fg.paramCount) acc
   in buildFnSigMap rest acc1
 
 calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool

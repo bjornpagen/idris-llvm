@@ -128,8 +128,7 @@ partitionPolyArgs fc rawTy (a :: as) lenv = do
           sArg <- normaliseTypeTerm (substStaticEnv lenv a)
           bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
             ok (Left sArg :: sp, rts, ret, ex)
-        else bindL (isPolyPi dom) $ \dp =>
-             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
+        else bindL (isStaticDomain dom) $ \stat => do
                hasRt <- if stat then hasRuntimeArg lenv a else pure True
                if stat && not hasRt
                  then do

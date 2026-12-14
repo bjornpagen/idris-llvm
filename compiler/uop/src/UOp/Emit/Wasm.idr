@@ -23,7 +23,6 @@ import UOp.Pass.Layout
 import UOp.Request
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

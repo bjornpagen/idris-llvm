@@ -4,7 +4,7 @@
 ||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
 |||
 ||| Scalar families require a defined operand at admission before interning.
-||| `OpHole`; `TReuseTok` is minted exclusively by `OpReset`).
+||| `OpHole` handles TRMC destinations. Only `OpReset` mints `TReuseTok`.
 module UOp.Op
 
 import Data.Bits
@@ -24,7 +24,7 @@ data Op
   | OpAlu
   | OpCast
   | OpWhere
-  -- Group 2: Structured Regions, Control & Guards (8)
+  -- Group 2: Structured Regions, Control & Guards (7)
   | OpJump
   | OpSwitch
   | OpReturn
@@ -61,7 +61,7 @@ data Op
   | OpReuse
   | OpHole
   | OpFrameOp
-  -- Group 6: Unified Runtime / Foreign / Shard-Fork Call (1)
+  -- Group 6: Builtin or Rust call (1)
   | OpExtCall
 
 public export

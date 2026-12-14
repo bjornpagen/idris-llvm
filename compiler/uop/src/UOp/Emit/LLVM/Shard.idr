@@ -21,7 +21,6 @@ import UOp.Pass.Layout
 import UOp.Pass.Ordered
 import UOp.Pass.Pipeline
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

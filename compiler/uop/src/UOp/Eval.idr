@@ -845,6 +845,12 @@ evalCast CastBitcast dst v = case (scalarBits v, scalarStorage dst) of
   _ => Left (FaultTypeError "invalid scalar bitcast")
 evalCast CastNumWiden TBig (VBits w s a) = Right (VBig (interpBits w s a))
 evalCast CastNumNarrow (TInt w s) (VBig n) = Right (VBits w s (maskBits w n))
+evalCast cop (TInt w s) (VF64 bits) =
+  if castNeedsFinite cop && castTypesOk cop TF64 (TInt w s)
+    then case finiteF64ToBits w bits of
+      Just raw => Right (VBits w s raw)
+      Nothing => Left (FaultTypeError "nonfinite integer conversion")
+    else Left (FaultTypeError ("invalid cast: " ++ show cop))
 evalCast cop _ _ = Left (FaultTypeError ("invalid cast: " ++ show cop))
 
 ||| Exhaustive guard condition check over all 8 `GuardKind`s (zero unsound `_ = True`).

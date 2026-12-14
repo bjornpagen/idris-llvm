@@ -408,14 +408,6 @@ emitCastScalarP CastSIToFP (PSInt w Signed) (PSFloat ft) dst s st1 =
   Right (integerToFloat w Signed ft dst s st1)
 emitCastScalarP CastUIToFP (PSInt w Unsigned) (PSFloat ft) dst s st1 =
   Right (integerToFloat w Unsigned ft dst s st1)
-emitCastScalarP CastFPToSI (PSFloat ft) (PSInt w Signed) dst s st1 =
-  let sSfx = if ft == PF64 then ".f64" else ".f32"
-      dSfx = ptxIntSuffix w Signed
-  in Right (canonIntP w Signed dst (op2 ("cvt.rzi" ++ dSfx ++ sSfx) dst s st1))
-emitCastScalarP CastFPToUI (PSFloat ft) (PSInt w Unsigned) dst s st1 =
-  let sSfx = if ft == PF64 then ".f64" else ".f32"
-      dSfx = ptxIntSuffix w Unsigned
-  in Right (canonIntP w Unsigned dst (op2 ("cvt.rzi" ++ dSfx ++ sSfx) dst s st1))
 emitCastScalarP CastNumWiden (PSFloat sf) (PSFloat df) dst s st1 =
   if not (ptxFloatRank sf < ptxFloatRank df) then Left "invalid CastNumWiden float ranks in PTX"
   else case (sf, df) of
@@ -466,6 +458,11 @@ emitCastScalarP CastBitcast (PSFloat PBF16) (PSInt W16 s2) dst s st1 =
   in Right (op2 ext dst h (op2 "cvt.rn.bf16.f32" h s st2))
 emitCastScalarP cop _ _ _ _ _ = Left ("unsupported cast '" ++ castOpName cop ++ "' in PTX")
 
+bindInteger : UOpId -> Width -> Signedness -> Integer -> PtxState -> PtxState
+bindInteger u w s raw st =
+  let (dst, st1) = allocS (ptxScalarRegClass (PSInt w s)) st
+  in bindP u dst (op2 (ptxIntMoveOpc w s raw) dst (ptxIntLit w s raw) st1)
+
 public export
 emitExpressionP : IndexedGraph -> UOpNode -> PtxState -> Either String PtxState
 emitExpressionP ig nd st0 =
@@ -480,10 +477,7 @@ emitExpressionP ig nd st0 =
           in Right (bindP nd.nodeId dst st2)
         (CBits w _ raw, TInt w' s) =>
           if w /= w' then Left ("OpConst width mismatch at v" ++ show nd.nodeId)
-          else
-            let (dst, st1) = allocS (ptxScalarRegClass (PSInt w s)) st0
-                st2 = op2 (ptxIntMoveOpc w s raw) dst (ptxIntLit w s raw) st1
-            in Right (bindP nd.nodeId dst st2)
+          else Right (bindInteger nd.nodeId w s raw st0)
         (CF64 bits, ty) => do
           sc <- parsePtxScalarTy ty
           case sc of
@@ -509,6 +503,14 @@ emitExpressionP ig nd st0 =
           srcTy <- valueTyM ig s0
           if not (castTypesOk cop srcTy nd.ty)
             then Left ("ill-typed cast '" ++ castOpName cop ++ "' from " ++ show srcTy ++ " to " ++ show nd.ty)
+            -- PTX cvt.rzi saturates. The GPU subset excludes guards,
+            -- so the only admissible finite operand is a binary64 literal.
+            else if castNeedsFinite cop then do
+              let (TInt w s, Just (InstConst (CF64 bits))) = (nd.ty, map (.instr) (findNodeM ig s0))
+                | _ => Left "PTX integer conversion requires a finite binary64 literal"
+              let Just raw = finiteF64ToBits w bits
+                | Nothing => Left "nonfinite integer conversion in PTX"
+              Right (bindInteger nd.nodeId w s raw st0)
             else do
               srcSc <- parsePtxScalarTy srcTy
               dstSc <- parsePtxScalarTy nd.ty

@@ -15,7 +15,6 @@ import UOp.ExtSym
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import UOp.Pass.Rewrite

@@ -489,14 +489,12 @@ emitTag fc nd cell = do
 -- Descriptors stay in the lexical graph. No interior pointer can be
 -- mistaken for the owner of the backing storage by a call or release.
 public export
-emitArrayView : FnCtx s -> Nat -> UOpNode -> ST s ()
-emitArrayView fc rank nd = do
+emitArrayView : FnCtx s -> UOpNode -> ST s ()
+emitArrayView fc nd = do
   let views = fc.emit.mod.scratch.views
-  buf :: _ <- pure nd.src | [] => recordError fc.emit.mod "missing view input"
-  parent <- lookupNatMap views buf
-  Right view <- pure (viewLayout parent rank nd.src)
-    | Left msg => recordError fc.emit.mod msg
-  insertNatMap views nd.nodeId view
+  Just view <- pure (viewLayout nd) | Nothing => recordError fc.emit.mod "expected array view"
+  parent <- lookupNatMap views view.base
+  insertNatMap views nd.nodeId (attachParent view parent)
 
 insideAxis : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
 insideAxis ctx ix extent = do

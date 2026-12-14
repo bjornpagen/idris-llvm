@@ -25,7 +25,6 @@ import public UOp.Pass.InlineSpec
 import UOp.Pass.Layout
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

@@ -499,6 +499,18 @@ public export
 isFiniteF64Bits : Bits64 -> Bool
 isFiniteF64Bits b = (b .&. doubleExpMask) /= doubleExpMask
 
+||| Truncate the unsigned magnitude before applying the sign and wrapping.
+||| The significand is positive even as a signed word, so a negative
+||| exponent shifts in zeros. For subnormals the entire word shifts out.
+public export
+finiteF64ToBits : Width -> Bits64 -> Maybe Integer
+finiteF64ToBits w bits =
+  if not (isFiniteF64Bits bits) then Nothing
+  else let power : Integer = cast (shiftR (bits .&. doubleExpMask) 52) - 1075
+           significand = (bits .&. 0x000fffffffffffff) .|. 0x0010000000000000
+           magnitude = bitShl W64 Signed (cast significand) power
+       in Just (if bits .&. doubleSignBit == 0 then maskBits w magnitude else bitNeg w magnitude)
+
 ||| True iff IEEE-754 binary64 decimal text begins with '-' (sign set and not NaN).
 public export
 minusLeadsF64Bits : Bits64 -> Bool

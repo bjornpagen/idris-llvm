@@ -1030,14 +1030,13 @@ indexViews ig nodes = foldlM (visit nodes) SM.empty nodes
             Maybe (SM.SortedMap UOpId StridedView)
     visit [] _ _ = Nothing
     visit (_ :: rest) seen n = case n.instr of
-      InstArrayView r => do
+      InstArrayView _ => do
         Nothing <- pure (SM.lookup n.nodeId seen) | Just _ => Just seen
-        u <- head' n.src
-        parents <- case findNodeM ig u of
+        view <- viewLayout n
+        parents <- case findNodeM ig view.base of
           Just p => visit rest seen p
           Nothing => pure seen
-        Right view <- pure (viewLayout (SM.lookup u parents) r n.src) | Left _ => Nothing
-        pure (SM.insert n.nodeId view parents)
+        pure (SM.insert n.nodeId (attachParent view (SM.lookup view.base parents)) parents)
       _ => pure seen
 
 export

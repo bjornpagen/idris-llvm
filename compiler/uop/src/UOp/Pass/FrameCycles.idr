@@ -19,7 +19,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.InlineGraph
 import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Top-level function specialization, entry wrapper assembly, and whole-module
-||| lowering into canonical `UOp.Wire.UIRModule`.
+||| lowering into canonical `UOp.Arena.UIRModule`.
 module Front.Lower
 
 import Algebra
@@ -50,7 +50,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default covering
 

@@ -12,7 +12,6 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -73,10 +72,9 @@ stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
 export
 recognizeFold : FnGraph -> Maybe FoldSpec
 recognizeFold g = do
-  [(TSum sid, Owned)] <- pure g.params | _ => Nothing
   [_,_,_] <- pure g.regions | _ => Nothing
   root <- fastRootRegion g
-  [x] <- pure root.params | _ => Nothing
+  [MkBlockArg x (TSum sid) Owned] <- pure root.args | _ => Nothing
   [tag] <- pure root.stmts | _ => Nothing
   t <- lookupNode tag g.nodes
   InstTag <- pure t.instr | _ => Nothing
@@ -100,7 +98,7 @@ recognizeFold g = do
   where
     returned : RegionNode -> Maybe UOpNode
     returned r = do
-      guard (r.kind == RgnSwitchArm && null r.params && r.parent == Just g.root)
+      guard (r.kind == RgnSwitchArm && null r.args && r.parent == Just g.root)
       t <- lookupNode r.term g.nodes
       InstReturn <- pure t.instr | _ => Nothing
       [v] <- pure t.src | _ => Nothing

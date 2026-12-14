@@ -14,7 +14,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
-import UOp.Wire
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -245,35 +244,36 @@ strConcat nd = case nd.instr of
   InstExtCall (BuiltinCall SymStrConcat) => True
   _ => False
 
+-- Keep a literal run reversed until the next dynamic operand. Only the
+-- finished string needs an arena node. A singleton already has one.
 flattenAndMergeStrsST : RwST s -> RegionId -> List UOpId -> ST s (List UOpId)
 flattenAndMergeStrsST st home us = do
-  flat <- newSTVec (length us)
-  forEachST us (\u => do
-    mnd <- lookupNatMap st.nodes u
-    case mnd of
-      Just nd =>
-        case nd.instr of
-          InstConst (CStr "") => pure ()
-          _ =>
-            ifST (strConcat nd)
-              (forEachST nd.src (\x => do _ <- pushSTVec flat x; pure ()))
-              (do _ <- pushSTVec flat u; pure ())
-      Nothing => do _ <- pushSTVec flat u; pure ())
-  fList <- toListSTVec flat; out <- newSTVec (length fList)
-  accRef <- newSTRef (the (Maybe (UOpId, String)) Nothing)
-  forEachST fList (\u => do
-    mnd <- lookupNatMap st.nodes u
-    case map (.instr) mnd of
-      Just (InstConst (CStr s)) => do
-        cur <- readSTRef accRef
-        case cur of
-          Nothing => writeSTRef accRef (Just (u, s))
-          Just (_, sPrev) => do cid <- allocConstSt st home (CStr (sPrev ++ s)); writeSTRef accRef (Just (cid, sPrev ++ s))
-      _ => do
-        cur <- readSTRef accRef; whenJustST cur (\(uid, _) => do _ <- pushSTVec out uid; writeSTRef accRef Nothing)
-        _ <- pushSTVec out u; pure ())
-  cur <- readSTRef accRef; whenJustST cur (\(uid, _) => do _ <- pushSTVec out uid; pure ())
-  toListSTVec out
+  (out, run) <- foldListST flatten ([], []) us
+  map reverse (flush out run)
+  where
+    flush : List UOpId -> List (UOpId, String) -> ST s (List UOpId)
+    flush out [] = pure out
+    flush out [(u, _)] = pure (u :: out)
+    flush out run = do
+      u <- allocConstSt st home (CStr (fastConcat (reverse (map snd run))))
+      pure (u :: out)
+
+    add : (List UOpId, List (UOpId, String)) -> UOpId -> Maybe UOpNode ->
+          ST s (List UOpId, List (UOpId, String))
+    add acc@(out, run) u nd = case map (.instr) nd of
+      Just (InstConst (CStr "")) => pure acc
+      Just (InstConst (CStr s)) => pure (out, (u, s) :: run)
+      _ => do done <- flush out run; pure (u :: done, [])
+
+    flatten : (List UOpId, List (UOpId, String)) -> UOpId ->
+              ST s (List UOpId, List (UOpId, String))
+    flatten acc u = do
+      nd <- lookupNatMap st.nodes u
+      case nd of
+        Just n => ifST (strConcat n)
+                    (foldListST (\a, x => do m <- lookupNatMap st.nodes x; add a x m) acc n.src)
+                    (add acc u nd)
+        Nothing => add acc u nd
 
 checkConEtaST : RwST s -> UOpNode -> ST s (Maybe UOpId)
 checkConEtaST st nd = do
@@ -466,5 +466,5 @@ rewriteModuleWithStats hw m =
   let tenv = moduleTypeEnv m; permit = callPermissions m.fns
       (fnsRev, st) = foldl (\(acc, s), fg =>
         let (f1, s1) = rewriteFnWithPermissions hw tenv permit fg
-        in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
+        in (f1 :: acc, addRewriteStats s s1)) (the (List FnGraph) [], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)

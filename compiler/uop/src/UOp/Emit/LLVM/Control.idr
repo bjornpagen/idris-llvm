@@ -426,7 +426,7 @@ mutual
         [cell] => emitTag fc nd cell >>= bindVal fc uid
         _ => recordError ctx.mod "invalid tag projection"
       InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
-      InstArrayView rank => emitArrayView fc rank nd
+      InstArrayView _ => emitArrayView fc nd
       InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= bindVal fc uid
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"

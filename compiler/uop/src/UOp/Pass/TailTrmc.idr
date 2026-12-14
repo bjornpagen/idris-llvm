@@ -25,7 +25,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Destination
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
@@ -231,7 +230,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   let origName   = fg0.fnName
   let workerName = freshWorkerName usedNames origName
   let holeTy     = THolePtr fg0.retTy
-  let paramLen   = length fg0.params
+  let paramLen   = length an.body.args
 
   openArms an.arena an (Enter workerName)
   fgEntry <- compactFnArenaST an.arena an.removed

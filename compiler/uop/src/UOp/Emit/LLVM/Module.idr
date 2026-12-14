@@ -37,7 +37,6 @@ import UOp.Schedule.Physical
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

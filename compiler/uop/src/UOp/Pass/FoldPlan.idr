@@ -20,7 +20,6 @@ import UOp.Pass.Tail
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 

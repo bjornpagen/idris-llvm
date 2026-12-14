@@ -19,7 +19,6 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

@@ -11,7 +11,6 @@ import Data.Nat
 import UOp.Arena
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default total
 

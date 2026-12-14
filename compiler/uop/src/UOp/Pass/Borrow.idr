@@ -17,7 +17,6 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Demand
 import UOp.Pass.Layout
 import UOp.Pass.TailTrmc
@@ -335,12 +334,13 @@ buildBorrowEnv boundaries fns layouts = do
   offRef <- newSTRef (the Nat 0)
   forEachST fns (\fg => do
     pOff <- readSTRef offRef
-    let pLen = length fg.params
-    writeSTRef offRef (pOff + pLen)
     let nCap = definitionCapacity fg
     nodeTbl <- newSTTable nCap; rgnTbl <- newSTTable (regionCapacity fg); destr <- newSTBitSet nCap
     clearDirtyBitsST reuseSums dirty
     forEachST fg.regions (\rn => insertST rgnTbl rn.rgnId rn)
+    mRoot <- lookupST rgnTbl fg.root
+    let pLen = maybe 0 (length . (.args)) mRoot
+    writeSTRef offRef (pOff + pLen)
     forEachST fg.nodes (\nd => do
       insertST nodeTbl nd.nodeId nd
       case (nd.instr, nd.src) of
@@ -356,7 +356,6 @@ buildBorrowEnv boundaries fns layouts = do
     whenJustST (case fg.retTy of TSum sid => Just sid; _ => Nothing) (\sid => do
       True <- testBitST reuseSums sid | False => pure ()
       whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (clearBitST reuseSums sid))
-    mRoot <- lookupST rgnTbl fg.root
     slots <- newSTTable nCap
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
@@ -368,7 +367,7 @@ buildBorrowEnv boundaries fns layouts = do
     indexNames : List FnGraph -> Nat -> StrMap Nat -> Nat -> (StrMap Nat, Nat)
     indexNames [] _ m tot = (m, tot)
     indexNames (fg :: rest) fi m tot =
-      indexNames rest (S fi) (maybe (smInsert fg.fnName fi m) (const m) (smLookup fg.fnName m)) (tot + length fg.params)
+      indexNames rest (S fi) (maybe (smInsert fg.fnName fi m) (const m) (smLookup fg.fnName m)) (tot + fg.paramCount)
 
     initFnSlots : STTable s SumLayoutInfo -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s ->
                   STTable s Nat -> Bool -> Nat -> List BlockArg -> ST s ()

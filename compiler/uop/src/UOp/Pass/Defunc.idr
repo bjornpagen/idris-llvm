@@ -20,7 +20,6 @@ import UOp.Pass.Perceus
 import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

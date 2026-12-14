@@ -687,10 +687,28 @@ record FnGraph where
   nodes   : List UOpNode
   regions : List RegionNode
 
+public export
+lookupRegion : RegionId -> List RegionNode -> Maybe RegionNode
+lookupRegion _ [] = Nothing
+lookupRegion r (g :: gs) = if g.rgnId == r then Just g else lookupRegion r gs
+
+public export
+fastRootRegion : FnGraph -> Maybe RegionNode
+fastRootRegion g = lookupRegion g.root g.regions
+
 namespace FnGraph
+  -- Admission establishes one root by ID, regardless of inventory order.
+  public export
+  (.rootArgs) : FnGraph -> Maybe (List BlockArg)
+  (.rootArgs) g = map (.args) (fastRootRegion g)
+
   public export
   (.params) : FnGraph -> List (Ty, OwnershipMode)
-  (.params) g = concatMap (\r => if r.rgnId == g.root then map argSpec r.args else []) g.regions
+  (.params) g = maybe [] (map argSpec) g.rootArgs
+
+  public export
+  (.paramCount) : FnGraph -> Nat
+  (.paramCount) g = maybe 0 length g.rootArgs
 
 ||| The global iteration domain makes the function a kernel.
 public export
@@ -851,14 +869,20 @@ record StridedView where
   strides : List UOpId
 
 export
-viewLayout : Maybe StridedView -> Nat -> List UOpId -> Either String StridedView
-viewLayout previous rank (buf :: off :: rest) = do
-  let (es, ss) = splitAt rank rest
-  unless (length ss == rank) (Left "array_view rank mismatch")
-  pure $ case previous of
-    Just p => MkStridedView p.base off (p.offset :: p.origins) es ss
-    Nothing => MkStridedView buf off [] es ss
-viewLayout _ _ _ = Left "array_view missing base or offset"
+viewLayout : UOpNode -> Maybe StridedView
+viewLayout (BindNode _ _ _ xs (InstArrayView rank) _ count) = Just (layout xs count)
+  where
+    layout : (ids : List UOpId) -> (0 exact : S (S (rank + rank)) = length ids) -> StridedView
+    layout [] Refl impossible
+    layout [_] Refl impossible
+    layout (buf :: off :: rest) _ =
+      let (es, ss) = splitAt rank rest in MkStridedView buf off [] es ss
+viewLayout _ = Nothing
+
+export
+attachParent : StridedView -> Maybe StridedView -> StridedView
+attachParent v Nothing = v
+attachParent v (Just p) = {base := p.base, origins := v.origins ++ (p.offset :: p.origins)} v
 
 public export
 data IndexAddress = Address UOpId UOpId (List UOpId) (List (UOpId, UOpId))
@@ -1323,11 +1347,6 @@ public export
 lookupNode : UOpId -> List UOpNode -> Maybe UOpNode
 lookupNode _ [] = Nothing
 lookupNode u (n :: ns) = if n.nodeId == u then Just n else lookupNode u ns
-
-public export
-lookupRegion : RegionId -> List RegionNode -> Maybe RegionNode
-lookupRegion _ [] = Nothing
-lookupRegion r (g :: gs) = if g.rgnId == r then Just g else lookupRegion r gs
 
 ||| Dominance check on verified acyclic region trees.
 public export
@@ -2475,3 +2494,61 @@ Show OwnershipError where
   show (ErrUnshareNotShared u c) = "drop.unshare v" ++ show u ++ " lacks sharing evidence for v" ++ show c
   show (ErrReuseKnownNonNullBadTok u t) = "reuse[nonnull] v" ++ show u ++ " non-proven v" ++ show t
   show (ErrUnverifiedCredit u why) = "unverified credit at v" ++ show u ++ " " ++ why
+
+||| Linkage certifies the exact signatures and graph list. Entry selection
+||| is specific to an executable or library and is checked by admitSource.
+public export
+record VerifiedModule (0 ph : Phase) (0 imports : RustRegistry) where
+  constructor MkVerifiedModule
+  mod : UIRModule
+  0 linked : LinkedProof ph imports mod
+
+export
+verifyModule : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (VerifiedModule ph imports)
+verifyModule ph imports m = do
+  ok <- checkLinked ph imports m
+  Right (MkVerifiedModule m ok)
+
+public export
+data ImageKind = ProgramImage | LibraryImage (List Bits8)
+
+||| Only programs enter through a nullary call. Libraries keep the parameter
+||| and result types of the first export, checked against the ABI at emission.
+export
+imageEntry : ImageKind -> String -> (a -> List (Ty, OwnershipMode)) -> Maybe a -> Either String a
+imageEntry _ "" _ _ = Left "missing entry name"
+imageEntry _ name _ Nothing = Left ("missing entry function @" ++ name)
+imageEntry ProgramImage name params (Just fn) =
+  case params fn of
+    [] => Right fn
+    _ => Left ("program entry @" ++ name ++ " requires arguments")
+imageEntry (LibraryImage _) _ _ (Just fn) = Right fn
+
+||| Both lowering and replay use the actual import registry and the same
+||| function index for resolving the entry, calls and closure families.
+export
+data SourceGraph : (0 imports : RustRegistry) -> Type where
+  Admitted : ImageKind -> String -> VerifiedModule PhPreDefunc imports -> SourceGraph imports
+
+export
+(.product) : SourceGraph imports -> ImageKind
+(.product) (Admitted p _ _) = p
+
+export
+(.origin) : SourceGraph imports -> String
+(.origin) (Admitted _ name _) = name
+
+export
+(.input) : SourceGraph imports -> VerifiedModule PhPreDefunc imports
+(.input) (Admitted _ _ m) = m
+
+export
+admitSource : (imports : RustRegistry) -> ImageKind -> String -> UIRModule ->
+              Either String (SourceGraph imports)
+admitSource imports product source m with (moduleVerifyIndex imports m) proof indexed
+  _ | Left e = Left (show e)
+  _ | Right ix = do
+    _ <- imageEntry product m.entryName (.params) (signatureAt ix m.entryName)
+    Right linked <- pure (checkIndexed PhPreDefunc imports m ix indexed)
+      | Left e => Left (show e)
+    Right (Admitted product source (MkVerifiedModule m linked))

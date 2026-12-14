@@ -16,7 +16,6 @@ import UOp.Pass.InlineFold
 import UOp.Pass.InlineGraph
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total

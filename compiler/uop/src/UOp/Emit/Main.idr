@@ -30,7 +30,6 @@ import UOp.Request
 import UOp.Rust
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default covering
 
@@ -259,7 +258,7 @@ loadInputs cli = do
       Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
       pure (MkBuildInputs tp imports (Just bindings))
 
-emitProgram : CompileCli -> (inputs : BuildInputs) -> Product -> PipelineResult inputs.leaves -> IO ()
+emitProgram : CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
 emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
   let packages = maybe [] (.providers) bindings
       mod = emissionModule planned
