@@ -880,13 +880,34 @@ data Objection = Unproven | SharedRoot | SharedChild | BorrowedInput
 
 data Obstacle = AtValue String UOpId Objection | AtBoundary
 
+-- Every overlapping pair has a group at its shorter path: one use
+-- there is direct. Equal field paths use one projection or climb fails.
+-- Disjoint children require the selected path's complete supply proof.
+-- A reset also sees earlier descendants, never just later ones.
+record Offers where
+  constructor Group
+  direct, beforeCut, afterCut : List Nat
+  cut : Maybe (RegionId,Nat)
+
+addDirect : Nat -> Offers -> Offers
+addDirect slot g = { direct $= (slot ::) } g
+
+recordReset : Bool -> RegionId -> Nat -> Offers -> Offers
+recordReset True r k (Group d b a Nothing) = Group d b a (Just (r,k))
+recordReset _ _ k g = addDirect k g
+
+0 firstCut : (ok : Bool) -> (r,k : Nat) -> (g : Offers) -> g.cut = Just old ->
+             ((recordReset ok r k g).cut = Just old, Elem k (recordReset ok r k g).direct)
+firstCut True _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
+firstCut False _ _ (Group _ _ _ (Just _)) Refl = (Refl, Here)
+
 record Supply (0 s : Type) where
   constructor Links
   upstream, downstream : STNatMap s (List Nat)
   lost : STNatMap s Obstacle
   promised, recycled, retains : STWorklist s VisitOnce
   loans : STBitSet s
-  uses : STRef s (List (String,UOpId,List Nat))
+  uses : STRef s (List (String,UOpId,Offers))
   selected : STNatMap s (List (Nat,List FieldKey))
   fields : STNatMap s (List (FieldKey,Nat))
   boundaries : STRef s (List (Nat,Nat))
@@ -1008,6 +1029,27 @@ retainAt x (Just (One first)) =
 retainAt x (Just (Split table)) = Just (maybe Escaped Split (admit table x))
 retainAt _ _ = Just Escaped
 
+-- A saved event from another arm is unusable unless its region is on
+-- the current path. Only verified single-entry edges extend that path.
+data History : RegionId -> List RegionId -> Type where
+  Earlier : (0 atRegion : Elem r path) -> History r path
+  Unavailable : History r path
+
+history : (r : RegionId) -> (path : List RegionId) -> History r path
+history r path = findOn path id
+  where
+    findOn : (xs : List RegionId) -> (0 embed : Elem r xs -> Elem r path) -> History r path
+    findOn [] _ = Unavailable
+    findOn (a :: xs) embed with (r == a) proof eq
+      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (sameArm r a eq)) Here))
+      _ | False = findOn xs (embed . There)
+
+0 noSibling : (r : RegionId) -> (path : List RegionId) -> Not (Elem r path) ->
+              history r path = Unavailable
+noSibling r path absent with (history r path)
+  _ | Earlier present = absurd (absent present)
+  _ | Unavailable = Refl
+
 indexSupply : Demands -> StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
 indexSupply demands names links f = do
   Just fn <- pure (smLookup f.fnName names) | Nothing => pure ()
@@ -1023,9 +1065,11 @@ indexSupply demands names links f = do
   nested <- newSTNatMap {a = Exposure} cap
   arms <- newSTNatMap height
   joins <- newSTNatMap {a = Maybe RegionId} height
+  children <- newSTNatMap height
+  histories <- newSTNatMap height
   paths <- newSTRef (the (SortedMap FieldKey (Maybe UOpId)) Data.SortedMap.empty)
   retained <- newSTNatMap {a = (RegionId,Nat)} cap
-  offers <- newSTNatMap cap
+  offers <- newSTNatMap {a = Offers} cap
   copies <- newSTNatMap {a = Exposure} cap
   next <- newSTRef (S fn.result)
   let refuse : Nat -> UOpId -> Objection -> ST s ()
@@ -1072,19 +1116,12 @@ indexSupply demands names links f = do
         table <- readSTRef paths
         let Just (Just _) = Data.SortedMap.lookup (parent,c,i) table | _ => pure Nothing
         climb rest parent ((v,(t,c,i)) :: keys)
-      -- A join can inherit earlier statements only when every incoming
-      -- jump is from its parent or one of that parent's switch paths.
-      -- Never infer an exclusive alternative from entering a join.
-      ancestor : List RegionNode -> RegionId -> RegionId -> ST s Bool
-      ancestor [] _ _ = pure False
-      ancestor (_ :: fuel) a b = ifST (a == b) (pure True) $ do
-        Just p <- lookupNatMap arms b
-          | Nothing => do
-              Just (Just p) <- lookupNatMap joins b | _ => pure False
-              ancestor fuel a p
-        ancestor fuel a p
       dominates : RegionId -> RegionId -> ST s Bool
-      dominates = ancestor f.regions
+      dominates a b = do
+        path <- lookupNatMapOr histories b []
+        pure $ case history a path of
+          Earlier _ => True
+          Unavailable => False
       before : (RegionId,Nat) -> (RegionId,Nat) -> ST s Bool
       before (a,i) (b,j) =
         ifST (a == b) (pure (i < j)) (dominates a b)
@@ -1107,7 +1144,7 @@ indexSupply demands names links f = do
       unpack r v = do
         True <- containsNatMap exposures v | False => pure Nothing
         Just (root, ks@(_ :: _)) <- climb f.nodes v [] | _ => pure Nothing
-        -- The tables only contain events already processed in this block.
+        -- The local statements already ran, any other event must dominate.
         True <- detach r Nothing root ks | False => pure Nothing
         pure (Just (root,map snd ks))
       intact : RegionId -> Nat -> UOpId -> RegionId -> ST s ()
@@ -1117,11 +1154,21 @@ indexSupply demands names links f = do
         case overlap threat use of
           Apart _ => pure ()
           Possible => refuse dst root SharedRoot
+      readUses : UOpId -> ST s Offers
+      readUses u = lookupNatMapOr offers u (Group [] [] [] Nothing)
+      projected : RegionId -> Nat -> UOpId -> Offers -> ST s Offers
+      projected r dst p g = do
+        Just (from,_) <- lookupNatMap released p | Nothing => pure (addDirect dst g)
+        True <- dominates f.root from | False => pure (addDirect dst g)
+        True <- dominates from r | False => pure (addDirect dst g)
+        pure $ case g.cut of
+          Just (c,_) => if c == from then { afterCut $= (dst ::) } g else { beforeCut $= (dst ::) } g
+          Nothing => { beforeCut $= (dst ::) } g
       offer : RegionId -> Nat -> UOpId -> ST s ()
       offer r dst u = do
-        consNatMap offers u dst
+        insertNatMap offers u (addDirect dst !(readUses u))
         _ <- parents f.nodes u $ \p => do
-          consNatMap offers p dst
+          insertNatMap offers p !(projected r dst p !(readUses p))
           Just (_,src) <- lookupNatMap origin p | Nothing => pure ()
           whenST !(testBitST links.loans src) (consNatMap links.upstream dst src)
         -- A retained descendant precludes forwarding this whole object
@@ -1140,6 +1187,7 @@ indexSupply demands names links f = do
       actuals _ _ [] = pure ()
       actuals r dst (u :: us) = offer r dst u >> actuals r (S dst) us
   forEachST f.regions $ \r => do
+    whenJustST r.parent (\p => consNatMap children p r.rgnId)
     whenJustST !(lookupNatMap nodes r.term) $ \term => case term.instr of
       InstSwitch _ _ => forEachST (nodeRefRegions term) $ \dest => do
         Just arm <- lookupNatMap blocks dest | Nothing => pure ()
@@ -1201,7 +1249,21 @@ indexSupply demands names links f = do
           InstExtCall _ _ => n.src
           _ => aliases n
     forEachST retained (expose (n.op == OpDup) n.home)
-  forEachST f.regions $ \r => do
+  -- Arena admission proves every region reaches this root. Visit the
+  -- parent before its children regardless of physical storage order.
+  -- A join inherits only when all jumps come from its parent's switch
+  -- tree. Entering a join never proves two alternatives exclusive.
+  work <- newVisitWorklist height
+  _ <- pushWorklist work f.root
+  drainVisitOnce work $ \rid => do
+    Just r <- lookupNatMap blocks rid | Nothing => pure ()
+    pushAllWorklist work !(lookupNatMapOr children rid [])
+    via <- lookupNatMap arms rid
+    parent <- case via of
+      Just _ => pure via
+      Nothing => lookupNatMapOr joins rid Nothing
+    path <- maybe (pure []) (\p => lookupNatMapOr histories p []) parent
+    insertNatMap histories rid (rid :: path)
     pos <- newSTRef 0
     forEachST (r.stmts ++ [r.term]) $ \id => do
       i <- readSTRef pos
@@ -1225,7 +1287,12 @@ indexSupply demands names links f = do
         InstReset => forEachST n.src $ \u => do
           Just (home,k) <- lookupNatMap origin u | _ => pure ()
           _ <- pushWorklist links.recycled k
-          consNatMap offers u k
+          g <- readUses u
+          once <- dominates f.root n.home
+          borrowed <- testBitST links.loans k
+          -- Keep the first cut. Every additional reset is direct and
+          -- therefore still charged against every retained occurrence.
+          insertNatMap offers u (recordReset (once && not borrowed) n.home k g)
           intact n.home k u home
         InstJump r => local r
         InstMemoDelay _ r => local r
@@ -1242,9 +1309,18 @@ indexSupply demands names links f = do
           forEachST (aliases n) (offer n.home k)
 
   groups <- readSTRef links.uses
-  writeSTRef links.uses !(foldNatMap (\acc, v, xs => case xs of
-      _ :: _ :: _ => (f.fnName,v,xs) :: acc
-      _ => acc) groups offers)
+  writeSTRef links.uses !(foldNatMap (\acc, v, g => case g of
+      Group [] _ _ Nothing => acc
+      Group [] [] _ _ => acc
+      Group [_] [] [] Nothing => acc
+      _ => (f.fnName,v,g) :: acc) groups offers)
+
+-- The first retaining loan sets the charge. A direct retainer covers
+-- all slots. Only an identified late projection can omit the first cut.
+record Retainer (0 slots : List Nat) where
+  constructor Retains
+  slot : Nat
+  0 evidence : Elem slot slots
 
 -- A borrower may retain a reference inside a different result. Trace
 -- that possibility through intervening forwarding loans. Count each
@@ -1258,13 +1334,29 @@ closeLoans links = do
       _ <- pushWorklist links.retains a
       pure ()
   groups <- readSTRef links.uses
-  forEachST groups $ \(name,v,xs) => do
-    Just loan <- retaining xs | Nothing => pure ()
-    forEachST xs (\k => insertNatMap links.lost k (AtValue name v (Retained loan)))
+  forEachST groups $ \(name,v,Group direct early late cut) => do
+    let lose : Nat -> Nat -> ST s ()
+        lose loan k = insertNatMap links.lost k (AtValue name v (Retained loan))
+        prior : Nat -> ST s ()
+        prior loan = forEachST direct (lose loan) >> whenJustST cut (lose loan . snd)
+    Just (Retains loan _) <- retaining direct
+      | Nothing => do
+          Just (Retains loan _) <- retaining early
+            | Nothing => whenJustST !(retaining late) (\x => forEachST direct (lose x.slot))
+          prior loan
+    prior loan
+    forEachST early (lose loan)
+    forEachST late (lose loan)
   where
-    retaining : List Nat -> ST s (Maybe Nat)
-    retaining [] = pure Nothing
-    retaining (x :: xs) = do ifST !(isVisited links.retains x) (pure (Just x)) (retaining xs)
+    retaining : (xs : List Nat) -> ST s (Maybe (Retainer xs))
+    retaining xs = seek xs (\x => x)
+      where
+        seek : (ys : List Nat) -> (0 embed : {k : Nat} -> Elem k ys -> Elem k xs) ->
+               ST s (Maybe (Retainer xs))
+        seek [] _ = pure Nothing
+        seek (x :: rest) embed = do
+          True <- isVisited links.retains x | False => seek rest (\p => embed (There p))
+          pure (Just (Retains x (embed Here)))
 
 spread : STWorklist s VisitOnce -> STNatMap s (List Nat) -> ST s ()
 spread jobs edges = drainVisitOnce jobs (\u => lookupNatMapOr edges u [] >>= pushAllWorklist jobs)

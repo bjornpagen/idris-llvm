@@ -78,21 +78,12 @@ buildPromFreeST env fns = do
   let sumCap = maxSumMetaCap env.sums 1
   pf <- newSTBitSet sumCap
   forEachST env.sums (\sm => unlessST sm.hasInPlacePromise (setBitST pf sm.sumId))
-  -- Exclude sum IDs directly rebuilt in place through a `Unique` parameter.
-  constr <- newSTBitSet sumCap
-  forEachST fns (\fg =>
-    whenST (hasUniqueSumParam fg.params) $
-      whenJustST (lookupRegion fg.root fg.regions) (\root => do
-        destr <- newSTBitSet (definitionCapacity fg)
-        clearAllST constr
-        forEachST fg.nodes (\nd =>
-          case (nd.instr, nd.src) of
-            (InstTag, s :: _) => setBitST destr s
-            (InstField _ _ _, s :: _) => setBitST destr s
-            (InstCon csid _ 0, _) =>
-              unlessST (isStaticCellFlag nd.flags) (setBitST constr csid)
-            _ => pure ())
-        clearMatched pf destr constr fg.params root.params))
+  -- A promised cell can be forwarded to another block or recycled into
+  -- a different sum of the same size. An immortal cell cannot supply it.
+  forEachST fns $ \f => forEachST f.regions $ \r => forEachST r.args $ \a =>
+    case (a.argMode, a.argTy) of
+      (Unique, TSum sid) => clearBitST pf sid
+      _ => pure ()
   -- Greatest-fixpoint clearing on `pf` (monotone shrinking, <= |sums| rounds).
   chRef <- newSTRef False
   whileFuelST (S (length env.sums)) $ do
@@ -104,25 +95,6 @@ buildPromFreeST env fns = do
         unlessST ok (clearBitST pf sm.sumId >> writeSTRef chRef True))
     readSTRef chRef
   pure pf
-  where
-    hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-    hasUniqueSumParam [] = False
-    hasUniqueSumParam ((TSum _, Unique) :: _) = True
-    hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
-
-    clearMatched : STBitSet s -> STBitSet s -> STBitSet s ->
-                   List (Ty, OwnershipMode) -> List UOpId -> ST s ()
-    clearMatched _ _ _ [] _ = pure ()
-    clearMatched _ _ _ _ [] = pure ()
-    clearMatched pf destr constr ((ty, mode) :: ps) (pid :: pids) = do
-      case (mode, ty) of
-        (Unique, TSum sid) => do
-          d <- testBitST destr pid
-          whenST d $ do
-            c <- testBitST constr sid
-            whenST c (clearBitST pf sid)
-        _ => pure ()
-      clearMatched pf destr constr ps pids
 
 -- O(N + E) Kahn-worklist static promotion on a single function graph
 promoteFnST : STBitSet s -> FnGraph -> ST s (FnGraph, Nat)
