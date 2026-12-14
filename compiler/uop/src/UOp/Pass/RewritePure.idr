@@ -218,8 +218,6 @@ cseKeyOf (InstConst cv) _ =
     CChar c       => CKConstInt 11 (cast (ord c))
     CBig n        => CKConstInt 12 n
     CAtom sid cid => CKConstAtom sid cid
-    CEmptyBuilder => CKConstInt 13 0
-    CNullToken    => CKConstInt 14 0
 cseKeyOf instr ss = CKOp (opCode (instructionOp instr)) ss
 
 public export

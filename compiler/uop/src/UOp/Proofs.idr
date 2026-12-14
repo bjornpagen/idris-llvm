@@ -1636,6 +1636,7 @@ wireAllocRoundtrip AllocArena         = Refl
 wireAllocRoundtrip AllocLocal         = Refl
 wireAllocRoundtrip AllocShared        = Refl
 wireAllocRoundtrip AllocPeer          = Refl
+wireAllocRoundtrip AllocBuilder       = Refl
 
 public export
 wireShuffleRoundtrip : (m : ShuffleMode) -> shuffleModeFromCode (shuffleModeCode m) = Just m

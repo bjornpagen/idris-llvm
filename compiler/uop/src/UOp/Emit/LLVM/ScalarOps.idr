@@ -156,8 +156,6 @@ emitConst ctx nd = case nd.instr of
     CBig n        => emitBigIntConst ctx.mod n
     CStr s        => internStrConstant ctx.mod s
     CAtom sid cid => emitAtomConstant ctx.mod sid cid
-    CEmptyBuilder => pure (mkConst lBuilderTy "zeroinitializer")
-    CNullToken    => pure nullPtr
   _ => failEmitVal ctx ("expected constant at v" ++ show nd.nodeId)
 
 unaryIntrName : AluOp -> Maybe String
@@ -423,8 +421,8 @@ emitCast fc nd srcVal = do
     InstCast CastSIToFP  => emitCastInst ctx "sitofp" srcVal dst
     InstCast CastUIToFP  => emitCastInst ctx "uitofp" srcVal dst
     InstCast CastBitcast => emitCastInst ctx "bitcast" srcVal dst
-    InstCast CastFPToSI  => emitFPToInt ctx "fptosi" srcTy srcVal dst
-    InstCast CastFPToUI  => emitFPToInt ctx "fptoui" srcTy srcVal dst
+    InstCast CastFPToSI  => emitFPToInt ctx srcVal dst
+    InstCast CastFPToUI  => emitFPToInt ctx srcVal dst
     InstCast CastNumWiden =>
       ifST (nd.ty == TBig)
         (do let s = case srcTy of TInt _ Signed => True; _ => False
@@ -439,12 +437,13 @@ emitCast fc nd srcVal = do
         (emitCastInst ctx "fptrunc" srcVal dst)
     _ => failEmitVal ctx ("expected cast at v" ++ show nd.nodeId)
   where
-    emitFPToInt : EmitCtx s -> String -> Ty -> LlvmVal -> LlvmTy -> ST s LlvmVal
-    emitFPToInt ctx op st0 sv d =
-      ifST (st0 == TF64)
-        (do fn <- declRt ctx.mod "idris_rt_to_int" lI64 [lF64] EffNone False False False
-            v64 <- emitCall ctx CCC lI64 fn [sv]; emitCastInst ctx "trunc" v64 d)
-        (emitCastInst ctx op sv d)
+    -- Conversion truncates, then wraps. LLVM's fptosi and fptoui are
+    -- undefined outside the range of the destination, even for finite inputs.
+    emitFPToInt : EmitCtx s -> LlvmVal -> LlvmTy -> ST s LlvmVal
+    emitFPToInt ctx sv d = do
+      fn <- declRt ctx.mod "idris_rt_to_int" lI64 [lF64] EffNone False False False
+      v64 <- emitCall ctx CCC lI64 fn [sv]
+      emitCastInst ctx "trunc" v64 d
 
 public export emitField : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitField ctx nd cell = case nd.instr of

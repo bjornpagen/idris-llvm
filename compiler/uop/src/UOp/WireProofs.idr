@@ -270,8 +270,6 @@ wireConstRoundtrip laws (CAtom s c) rest =
   rewrite sym (appendAssociative (encodeNat s) (encodeNat c) rest) in
   rewrite laws.natLaw s (encodeNat c ++ rest) in
   rewrite laws.natLaw c rest in Refl
-wireConstRoundtrip _ CEmptyBuilder _ = Refl
-wireConstRoundtrip _ CNullToken _ = Refl
 
 public export
 wireHoleKindRoundtrip : (laws : WirePrimLaws) -> (hk : HoleKind) -> (rest : List Bits8) ->

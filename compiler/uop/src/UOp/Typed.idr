@@ -57,8 +57,6 @@ data ConstVal : Type where
   CBig          : Integer -> ConstVal
   CStr          : String -> ConstVal
   CAtom         : (sumId : Nat) -> (ctorTag : Nat) -> ConstVal
-  CEmptyBuilder : ConstVal
-  CNullToken    : ConstVal
 
 ||| Dispatch observes the represented value, including the sign bit.
 public export
@@ -83,8 +81,6 @@ constTy (CChar _)       = TChar
 constTy (CBig _)        = TBig
 constTy (CStr _)        = TStr
 constTy (CAtom sid _)   = TSum sid
-constTy CEmptyBuilder   = TBuilder
-constTy CNullToken      = TReuseTok
 
 public export
 eqConstVal : ConstVal -> ConstVal -> Bool
@@ -96,8 +92,6 @@ eqConstVal (CChar a) (CChar b) = a == b
 eqConstVal (CBig a) (CBig b) = a == b
 eqConstVal (CStr a) (CStr b) = a == b
 eqConstVal (CAtom s1 c1) (CAtom s2 c2) = s1 == s2 && c1 == c2
-eqConstVal CEmptyBuilder CEmptyBuilder = True
-eqConstVal CNullToken CNullToken = True
 eqConstVal _ _ = False
 
 public export
@@ -255,6 +249,10 @@ public export
 scalarCast : Ty -> Ty -> Bool
 scalarCast a b = a /= TBig && b /= TBig
 
+public export
+0 CastDomain : CastOp -> Nat -> GuardCtx -> Type
+CastDomain op u ctx = if castNeedsFinite op then Elem (GuardFinite, u) ctx else ()
+
 ||| A typed binding can establish a computation or refer to a scalar recipe.
 ||| Indexed by erased `gctx : GuardCtx` so `EAluDiv` requires an active
 ||| dominating `GuardNonZero` proof that cannot be stripped from `SGuard` or
@@ -269,7 +267,8 @@ data Binding : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 gctx : GuardCtx) -> (
   EAluDiv     : (op : AluOp) -> (a : Ty) -> Var ctx a -> (denom : Var ctx a) ->
                 {auto 0 guarded : Elem (GuardNonZero, varIdx denom) gctx} ->
                 {auto 0 tyOk : AluDivTyping op a} -> Binding tenv ctx gctx a
-  ECast       : {a : Ty} -> (cop : CastOp) -> Var ctx a -> (resTy : Ty) ->
+  ECast       : {a : Ty} -> (cop : CastOp) -> (v : Var ctx a) -> (resTy : Ty) ->
+                {auto 0 domain : CastDomain cop (varIdx v) gctx} ->
                 {auto 0 tyOk : CastTyping cop a resTy} -> Binding tenv ctx gctx resTy
   EWhere      : (a : Ty) -> Var ctx TBool -> Var ctx a -> Var ctx a -> Binding tenv ctx gctx a
   EFieldVal   : (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (fieldTy : Ty) ->
@@ -415,8 +414,8 @@ data Region : (0 tenv : TypeEnv) ->
              Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Linear & mutable memory
-  SAlloc : (kind : AllocKind) -> Var ctx (TInt W64 Signed) -> (resTy : Ty) ->
-           {auto 0 valid : allocTypesOk kind [TInt W64 Signed] resTy = True} ->
+  SAlloc : {0 operands : List Ty} -> (kind : AllocKind) -> AllVars ctx operands -> (resTy : Ty) ->
+           {auto 0 valid : allocTypesOk kind operands resTy = True} ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 

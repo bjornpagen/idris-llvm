@@ -61,7 +61,7 @@ emitStrPutPart loc bld val b0 = case tyOfNode b0 val of
 
 formatToStr : Loc -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 formatToStr loc pieces b0 = do
-  let (bld0, b1) = emitConst CEmptyBuilder b0
+  let (bld0, b1) = emitBuilder b0
   (bld1, b2) <- foldlM (\(cur, b), u => emitStrPutPart loc cur u b) (bld0, b1) pieces
   emitBuiltin loc SymStrFreeze [bld1] b2
 

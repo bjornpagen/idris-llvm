@@ -110,7 +110,7 @@ lowerListToStr : LowerCallbacks -> FC -> PrimType -> Ty -> Term vars -> LocalEnv
 lowerListToStr cb fc pt elemTy xsTm lenv b0 =
   bindL (ensureNamedSum fc ["Prelude", "Basics"] "List" [PrimVal fc (PrT pt)]) $ \lsid =>
   bindL (cb.cbLowerExpr fc lenv xsTm (TSum lsid) b0) $ \(xsU, b1) => bindL (ensureListToStrFn (fcToLoc fc) lsid elemTy) $ \info =>
-    let (bld0, b2) = emitConst CEmptyBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
+    let (bld0, b2) = emitBuilder b1 in pure (emitCall (fcToLoc fc) info [xsU, bld0] b2)
 
 natCmpZero : Loc -> AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 natCmpZero loc op a b s = do

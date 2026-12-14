@@ -468,6 +468,7 @@ mutual
           ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
           _ => emitLine ctx "fence seq_cst"
         bindVal fc uid unitVal
+      InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
       InstAlloc kind => case srcs of
         [n] => emitAlloc ctx nd kind n (checkArray fc) >>= bindVal fc uid
         _ => recordError ctx.mod "invalid allocation count"

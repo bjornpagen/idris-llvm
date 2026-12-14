@@ -123,7 +123,7 @@ buildWrapper : String -> List BlockArg -> Nat -> String -> Maybe Nat -> FnGraph
 buildWrapper origName params swIdx swName accIdx =
   let pIds = map argId params
       b0Id = foldl (\n, p => max n (S p.argId)) 0 params
-      b0 = (mkPureNode b0Id 0 TBuilder 0 [] (InstConst CEmptyBuilder)).node
+      b0 = (mkStmtNode b0Id 0 TBuilder 0 [] (InstAlloc AllocBuilder)).node
       putS = builtinExtSym SymStrPutS
       (args, start) = case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
         Just (ai, pAcc) =>

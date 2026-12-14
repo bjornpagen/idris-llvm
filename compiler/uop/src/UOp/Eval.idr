@@ -638,8 +638,6 @@ constToVal (CChar c)       = VChar c
 constToVal (CBig n)        = VBig n
 constToVal (CStr s)        = VStr s
 constToVal (CAtom sid cid) = VAtom sid cid
-constToVal CEmptyBuilder   = VBuilder ""
-constToVal CNullToken      = VToken Nothing
 
 f64EqBits : Bits64 -> Bits64 -> Bool
 f64EqBits a b =
@@ -1097,6 +1095,7 @@ mutual
                   OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
                   other => Left other
               Right _ => Left (OutFault (FaultTypeError "apply expects closure") h)
+          InstAlloc AllocBuilder => evalStmts fuel prog fg rest (setVal nd (VBuilder "") env) h
           InstAlloc _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)

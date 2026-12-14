@@ -428,8 +428,11 @@ finishBody loc end = do
 
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
-emitConst CEmptyBuilder = emitStmt (InstConst CEmptyBuilder) TBuilder []
-emitConst cv            = emitPure (PKConst cv)
+emitConst cv = emitPure (PKConst cv)
+
+export
+emitBuilder : FnBuilder -> (UOpId, FnBuilder)
+emitBuilder = emitStmt (InstAlloc AllocBuilder) TBuilder []
 
 resolveOperand : Loc -> FnBuilder -> UOpId -> Either FrontErr LocalDef
 resolveOperand loc b uid = case binding b uid of
@@ -443,12 +446,7 @@ operandTy loc b uid = bindingTy <$> resolveOperand loc b uid
 -- A literal or the result of the very same unary check carries its own
 -- evidence. No fact is attached to the unchecked source of the guard.
 established : GuardKind -> LocalDef -> Bool
-established kind (Defined nd) = case (kind, nd.instr) of
-  (GuardNonZero, InstConst c) => nonZeroLiteral c
-  (GuardNonZero, InstGuard GuardNonZero _ _) => True
-  (GuardFinite, InstConst (CF64 bits)) => isFiniteF64Bits bits
-  (GuardFinite, InstGuard GuardFinite _ _) => True
-  _ => False
+established kind (Defined nd) = establishesUnary kind nd
 established _ (Input _) = False
 
 guardValue : GuardKind -> CrashCause -> Loc -> LocalDef -> List UOpId ->
@@ -491,10 +489,9 @@ castValue loc cop dstTy v b = do
   let srcTy = bindingTy v
   Just _ <- pure (decideCastTyping cop srcTy dstTy)
     | Nothing => Left (badOperand loc ("invalid " ++ show cop ++ " from " ++ show srcTy ++ " to " ++ show dstTy))
-  (uid, b1) <- case cop of
-    CastFPToSI => guardValue GuardFinite CrashNonFiniteCast loc v [] b
-    CastFPToUI => guardValue GuardFinite CrashNonFiniteCast loc v [] b
-    _ => Right (bindingId v, b)
+  (uid, b1) <- if castNeedsFinite cop
+                  then guardValue GuardFinite CrashNonFiniteCast loc v [] b
+                  else Right (bindingId v, b)
   Right $ if scalarCast srcTy dstTy then emitPure (PKCast cop dstTy uid) b1
           else emitStmt (InstCast cop) dstTy [uid] b1
 

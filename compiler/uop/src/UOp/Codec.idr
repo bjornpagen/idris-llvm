@@ -59,8 +59,6 @@ showConst (CChar c)      = "char#" ++ show (ord c)
 showConst (CBig n)       = "big#" ++ show n
 showConst (CStr s)       = "\"" ++ escapeUirString s ++ "\""
 showConst (CAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
-showConst CEmptyBuilder  = "empty_builder"
-showConst CNullToken     = "null_tok"
 
 showOperands : Instruction -> String
 showOperands InstWhere = ""

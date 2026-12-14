@@ -359,7 +359,6 @@ validFlags _ _ = False
 ||| Only literals and closed, fully initialized static cells outlive the heap.
 public export isImmortalVal : UOpNode -> Bool
 isImmortalVal nd = case nd.instr of
-  InstConst CEmptyBuilder => False
   InstConst _ => True
   InstCon _ _ 0 => isStaticCellFlag nd.flags
   _ => False
@@ -663,7 +662,6 @@ Eq PureKey where
 public export
 floatingRecipe : UOpNode -> Bool
 floatingRecipe n = case n.instr of
-  InstConst CEmptyBuilder => False
   InstCast CastNumNarrow => case n.ty of TInt _ _ => False; _ => True
   InstCast _ => n.ty /= TBig
   InstWhere => not (isManagedTy n.ty)
@@ -815,7 +813,6 @@ executeBinding t r ss ins st = let (u, next) = allocNode 0 t r ss ins st in (u, 
 
 public export
 lowerBinding : RegionId -> Env ctx UOpId -> Binding tenv ctx gctx t -> BuildState -> (UOpId, Bool, BuildState)
-lowerBinding r _ (EConst CEmptyBuilder) st = executeBinding TBuilder r [] (InstConst CEmptyBuilder) st
 lowerBinding r _ (EConst c) st =
   emitConsed r (PKConst c) st
 lowerBinding r env (EAluUnary op v resTy) st =
@@ -1020,8 +1017,8 @@ mutual
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
-    let uc = lookupVar vEnv cnt
-        (u, st1) = allocNode 0 resTy r [uc] (InstAlloc kind) st
+    let us = lookupAllVars vEnv cnt
+        (u, st1) = allocNode 0 resTy r us (InstAlloc kind) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad mode elemTy target k) st =
@@ -1891,25 +1888,31 @@ excludesZero PassedNonZero _ ok eq = ok eq
 excludesZero (SelectedArm cases def arm) ok eq Refl =
   UOp.Switch.apart (dispatch 0 cases def) arm ok eq
 
+-- A guard establishes its own result. A literal establishes precisely
+-- those unary checks justified by its represented value.
+public export
+establishesUnary : GuardKind -> UOpNode -> Bool
+establishesUnary needed n = case n.instr of
+  InstConst c => case (needed, c) of
+    (GuardNonZero, CBits w _ v) => nonzero (LiteralBits w v)
+    (GuardFinite, CF64 bits) => isFiniteF64Bits bits
+    _ => False
+  InstGuard kind _ _ => (needed == GuardNonZero || needed == GuardFinite) && kind == needed
+  _ => False
+
 -- Guard scope ends at the exact binding or declaration where control
 -- leaves the parent. A declaration cannot capture a later statement.
-divisorReady : NodeMap -> SM.SortedMap RegionId RegionNode ->
-               RegionScope -> RegionNode -> Point -> UOpId -> Bool
-divisorReady nodes regions scope rn point d =
-  literal || prior 0 point rn.stmts || outer rn.rgnId scope.inherited
+guardedAt : GuardKind -> NodeMap -> SM.SortedMap RegionId RegionNode ->
+            RegionScope -> RegionNode -> Point -> UOpId -> Bool
+guardedAt needed nodes regions scope rn point d =
+  maybe False (establishesUnary needed) (nodeAt d nodes) ||
+  prior 0 point rn.stmts || outer rn.rgnId scope.inherited
   where
-    literal : Bool
-    literal = case nodeAt d nodes of
-      Just n => case n.instr of
-        InstConst (CBits w _ v) => nonzero (LiteralBits w v)
-        _ => False
-      Nothing => False
-
     prior : Nat -> Point -> List UOpId -> Bool
     prior _ _ [] = False
     prior i stop (u :: us) = before i stop && case nodeAt u nodes of
       Just n => case n.instr of
-        InstGuard GuardNonZero _ _ => (u == d || n.src == [d]) || prior (S i) stop us
+        InstGuard kind _ _ => (kind == needed && n.src == [d]) || prior (S i) stop us
         _ => prior (S i) stop us
       Nothing => False
 
@@ -1918,7 +1921,7 @@ divisorReady nodes regions scope rn point d =
     selected : Point -> RegionId -> RegionNode -> Bool
     selected AtExit child parent = case nodeAt parent.term nodes of
       Just n => case n.instr of
-        InstSwitch arms def => n.src == [d] && (def == child || any ((== child) . snd) arms)
+        InstSwitch arms def => needed == GuardNonZero && n.src == [d] && (def == child || any ((== child) . snd) arms)
                                && nonzero (SelectedArm arms def child)
         _ => False
       _ => False
@@ -1972,8 +1975,11 @@ checkDemands nodes regions slots scope inventory rn = do
     require : Point -> UOpId -> UOpNode -> Either VerifyError ()
     require site use n = case (n.instr, n.src) of
       (InstAlu op, [_, d]) =>
-        when (aluRequiresNonZero op && not (divisorReady nodes regions scope rn site d))
+        when (aluRequiresNonZero op && not (guardedAt GuardNonZero nodes regions scope rn site d))
           (Left (ErrTypeMismatch n.nodeId ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use)))
+      (InstCast op, [v]) =>
+        when (castNeedsFinite op && not (guardedAt GuardFinite nodes regions scope rn site v))
+          (Left (ErrTypeMismatch n.nodeId ("unproved finite input v" ++ show v ++ " at demand v" ++ show use)))
       _ => Right ()
 
     execute : Point -> Bool -> Seen -> UOpId -> Either VerifyError Seen

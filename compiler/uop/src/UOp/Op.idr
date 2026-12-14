@@ -914,6 +914,12 @@ data CastOp
   | CastBitcast | CastNumWiden | CastNumNarrow
 
 public export
+castNeedsFinite : CastOp -> Bool
+castNeedsFinite CastFPToSI = True
+castNeedsFinite CastFPToUI = True
+castNeedsFinite _ = False
+
+public export
 castOpCode : CastOp -> Bits8
 castOpCode CastZExt      = 0
 castOpCode CastSExt      = 1
@@ -1582,7 +1588,7 @@ public export
 data AllocKind
   = AllocHeapUncounted | AllocHeapObject | AllocBuffer
   | AllocIORef | AllocIOArray | AllocArena | AllocLocal
-  | AllocShared | AllocPeer
+  | AllocShared | AllocPeer | AllocBuilder
 
 public export
 allocKindCode : AllocKind -> Bits8
@@ -1595,6 +1601,7 @@ allocKindCode AllocArena         = 5
 allocKindCode AllocLocal         = 6
 allocKindCode AllocShared        = 7
 allocKindCode AllocPeer          = 8
+allocKindCode AllocBuilder       = 9
 
 public export
 allocKindFromCode : Bits8 -> Maybe AllocKind
@@ -1607,6 +1614,7 @@ allocKindFromCode 5 = Just AllocArena
 allocKindFromCode 6 = Just AllocLocal
 allocKindFromCode 7 = Just AllocShared
 allocKindFromCode 8 = Just AllocPeer
+allocKindFromCode 9 = Just AllocBuilder
 allocKindFromCode _ = Nothing
 
 public export
@@ -1624,11 +1632,13 @@ allocKindName AllocArena         = "arena"
 allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
+allocKindName AllocBuilder       = "builder"
 
 -- The allocator determines the storage layout, including whether the
 -- payload is a single mutable slot, a byte buffer or a counted sequence.
 public export
 allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
+allocTypesOk AllocBuilder args result = isNil args && result == TBuilder
 allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
   (AllocBuffer, TBuffer) => True
   (AllocIORef, TIORef _) => True

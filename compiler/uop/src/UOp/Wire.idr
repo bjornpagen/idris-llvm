@@ -27,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 4
+wireVersion = 5
 
 public export
 uirMagic : List Bits8
@@ -437,8 +437,6 @@ encodeConst (CChar c)     = 4 :: encodeChar c
 encodeConst (CBig n)      = 5 :: encodeInteger n
 encodeConst (CStr s)      = 6 :: encodeString s
 encodeConst (CAtom s c)   = 7 :: encodeNat s ++ encodeNat c
-encodeConst CEmptyBuilder = [8]
-encodeConst CNullToken    = [9]
 
 public export
 decodeConst : List Bits8 -> Either String (ConstVal, List Bits8)
@@ -460,8 +458,6 @@ decodeConst bs =
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       Right (CAtom s c, r2)
-    8 => Right (CEmptyBuilder, rest)
-    9 => Right (CNullToken, rest)
     _ => Left ("unknown ConstVal tag " ++ show tag)
 
 public export
