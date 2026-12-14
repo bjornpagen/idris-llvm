@@ -45,7 +45,6 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
       whenJustST mt (\tn =>
         case tn.op of
           OpCrash       => pure ()
-          OpUnreachable => pure ()
           OpSwitch      => pure ()
           OpJump        => pure ()
           OpReturn      =>

@@ -236,11 +236,11 @@ buildDispatcherST fam lamsTbl = do
           _ <- pushSTVec armRgnsVec (armId, stmts, termId)
           _ <- pushSTVec armsVec (cast site.ctorId, armId); pure ()))
       defId <- allocRegionIdST b
-      unrId <- emitUnreachableTermST b defId
+      miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
       arms <- toListSTVec armsVec
       swId <- emitSwitchTermST b 0 tagId arms defId
       addRootRegionST b 0 rootPs [tagId] swId
       armRgns <- toListSTVec armRgnsVec
       forEachST armRgns (\(armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
-      addChildRegionST b defId 0 RgnSwitchArm [] [] unrId
+      addChildRegionST b defId 0 RgnSwitchArm [] [] miss
       finishFnBuildST b 0

@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| IR-level Perceus Drop Specialization (`specializeDrops`) over the closed
-||| 39-family Scoped-Region UOp IR (zero new opcodes) backed by flat O(1) `Linear.ST`
+||| 38-family Scoped-Region UOp IR (zero new opcodes) backed by flat O(1) `Linear.ST`
 ||| arenas (`EditST`), shared known-tag inference, barrier-safe absorbed-dup
 ||| analysis, and region-splitting helpers.
 module UOp.Pass.DropSpec
@@ -220,11 +220,10 @@ freshStmtNodeST st fl ty home srcs ins {ok} = do
   pure nid
 
 public export freshTermNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                                {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
-freshTermNodeST st fl ty home srcs ins {ok} {trOk} = do
+                                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+freshTermNodeST st fl ty home srcs ins {ok} = do
   nid <- freshNodeIdST st
-  insertNode st (mkTermNode nid fl ty home srcs ins {ok} {trOk}).node
+  insertNode st (mkTermNode nid fl ty home srcs ins {ok}).node
   pure nid
 
 public export freshRgnIdST : EditST s -> ST s RegionId

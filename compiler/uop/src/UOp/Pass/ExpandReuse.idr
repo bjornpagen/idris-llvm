@@ -254,12 +254,12 @@ cloneSubtreeArmST isHot resetId xId kt curR armR midPures midIds termNd descRgns
   putRgnST st (MkRegionNode armR (Just curR) RgnSwitchArm [] [] (pfxStmts ++ mids') tm')
   forEachST descRgns (\r => do
     nr <- lookupNatMapOr rMap r.rgnId r.rgnId; par <- maybe (pure armR) (\p => lookupNatMapOr rMap p p) r.parent
-    args <- traverse (traverseBlockArg (\u => lookupNatMapOr nMap u u)) r.args
+    args <- mapListST (\a => do u <- lookupNatMapOr nMap a.argId a.argId; pure ({argId := u} a)) r.args
     rtm' <- lookupNatMapOr nMap r.term r.term; keptS <- newSTVec (length r.stmts)
     forEachST r.stmts (\u => do mu <- nodeAtST st u; unlessST (maybe False skipCold mu) (do _ <- pushSTVec keptS u; pure ()))
     ids <- toListSTVec keptS
     ss' <- remapIdsST nMap ids
-    decls <- traverse (\(i, child) => do c <- lookupNatMapOr rMap child child; pure (i, c)) (retainBindings r ids).decls
+    decls <- mapListST (\(i, child) => do c <- lookupNatMapOr rMap child child; pure (i, c)) (retainBindings r ids).decls
     putRgnST st (MkRegionNode nr (Just par) r.kind args decls ss' rtm'))
   sk <- readSTRef skRef; cn <- readSTRef cnRef; pure (sk, cn)
 
@@ -727,7 +727,6 @@ walk l depth headers rid entry seen = do
               after <- transfer l end (BySignature (map argSpec target.args)) t.src
               walk l less more dest after next
             (InstCrash _ _, _) => Right next
-            (InstUnreachable _, _) => Right next
             _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
   where
     binding : UOpId -> Own UOpNode

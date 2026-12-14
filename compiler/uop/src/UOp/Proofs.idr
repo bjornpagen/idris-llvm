@@ -41,18 +41,19 @@ data NoDup : List a -> Type where
   NDCons : {0 x : a} -> {0 xs : List a} -> (Not (Elem x xs)) -> NoDup xs -> NoDup (x :: xs)
 
 public export
-opCountIs39 : length UOp.Op.allOps = 39
-opCountIs39 = Refl
+opCountIs38 : length UOp.Op.allOps = 38
+opCountIs38 = Refl
 
 public export
 opCountWithinCap : LTE (length UOp.Op.allOps) 45
-opCountWithinCap = lteAddRight 39 {m = 6}
+opCountWithinCap = lteAddRight 38 {m = 7}
 
 public export
 retiredOpcodesAbsent : (opFromCode 1 = Nothing, opFromCode 5 = Nothing,
-                        opFromCode 6 = Nothing, opFromCode 15 = Nothing,
+                        opFromCode 6 = Nothing, opFromCode 14 = Nothing,
+                        opFromCode 15 = Nothing,
                         opFromCode 33 = Nothing, opFromCode 36 = Nothing)
-retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl)
+retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
@@ -67,7 +68,6 @@ allOpsComplete OpCall        = %search
 allOpsComplete OpTailCall    = %search
 allOpsComplete OpGuard       = %search
 allOpsComplete OpCrash       = %search
-allOpsComplete OpUnreachable = %search
 allOpsComplete OpCon         = %search
 allOpsComplete OpField       = %search
 allOpsComplete OpTag         = %search
@@ -109,7 +109,6 @@ parsePrintOpRoundtrip OpCall        = Refl
 parsePrintOpRoundtrip OpTailCall    = Refl
 parsePrintOpRoundtrip OpGuard       = Refl
 parsePrintOpRoundtrip OpCrash       = Refl
-parsePrintOpRoundtrip OpUnreachable = Refl
 parsePrintOpRoundtrip OpCon         = Refl
 parsePrintOpRoundtrip OpField       = Refl
 parsePrintOpRoundtrip OpTag         = Refl
@@ -151,7 +150,6 @@ opCodeRoundtrip OpCall        = Refl
 opCodeRoundtrip OpTailCall    = Refl
 opCodeRoundtrip OpGuard       = Refl
 opCodeRoundtrip OpCrash       = Refl
-opCodeRoundtrip OpUnreachable = Refl
 opCodeRoundtrip OpCon         = Refl
 opCodeRoundtrip OpField       = Refl
 opCodeRoundtrip OpTag         = Refl
@@ -218,7 +216,6 @@ opCodeEqRefl OpCall        = Refl
 opCodeEqRefl OpTailCall    = Refl
 opCodeEqRefl OpGuard       = Refl
 opCodeEqRefl OpCrash       = Refl
-opCodeEqRefl OpUnreachable = Refl
 opCodeEqRefl OpCon         = Refl
 opCodeEqRefl OpField       = Refl
 opCodeEqRefl OpTag         = Refl
@@ -803,7 +800,6 @@ hashConsSound OpCall        p = absurd p
 hashConsSound OpTailCall    p = absurd p
 hashConsSound OpGuard       p = absurd p
 hashConsSound OpCrash       p = absurd p
-hashConsSound OpUnreachable p = absurd p
 hashConsSound OpCon         p = absurd p
 hashConsSound OpLambda      p = absurd p
 hashConsSound OpApply       p = absurd p
@@ -871,7 +867,6 @@ pureOpsNeverInvalidateHeapReads OpCall        Refl impossible
 pureOpsNeverInvalidateHeapReads OpTailCall    Refl impossible
 pureOpsNeverInvalidateHeapReads OpGuard       Refl impossible
 pureOpsNeverInvalidateHeapReads OpCrash       Refl impossible
-pureOpsNeverInvalidateHeapReads OpUnreachable Refl impossible
 pureOpsNeverInvalidateHeapReads OpCon         Refl impossible
 pureOpsNeverInvalidateHeapReads OpLambda      Refl impossible
 pureOpsNeverInvalidateHeapReads OpApply       Refl impossible
@@ -1705,16 +1700,6 @@ wireRgnKindRoundtrip RgnReduceBody = Refl
 wireRgnKindRoundtrip RgnUpdateBody = Refl
 
 -- 7. Erased-Premise Gate, Borrow Safety, Phase Boundaries & Fuel-Free TypeEnv Fixpoints
-
-public export
-untrustedImpossibleAlwaysCrashes :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {retT : Ty} ->
-  (t : PremiseTrust) -> Not (t = TrustedTotal) -> (loc : Loc) ->
-  emitImpossible {tenv} {sigs} {cenv} {ph} {joins} {loops} {ctx} {gctx} {retT} t loc =
-    TCrash CrashPremiseFalse loc Nothing
-untrustedImpossibleAlwaysCrashes TrustedTotal neq _   = void (neq Refl)
-untrustedImpossibleAlwaysCrashes Untrusted    _   loc = Refl
 
 public export
 record CallSiteFacts where

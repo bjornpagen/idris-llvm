@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed 39-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
+||| Closed 38-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
 ||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
 |||
 ||| Scalar families require a defined operand at admission before interning.
@@ -16,7 +16,7 @@ import UOp.Types
 
 %default total
 
-||| Closed 39-op opcode set (hard cap <= 45).
+||| Closed 38-op opcode set (hard cap <= 45).
 public export
 data Op
   -- Group 1: Values & Pure Scalar (4)
@@ -32,7 +32,6 @@ data Op
   | OpTailCall
   | OpGuard
   | OpCrash
-  | OpUnreachable
   -- Group 3: ADTs, Closures & Suspensions (7)
   | OpCon
   | OpField
@@ -78,7 +77,6 @@ opCode OpCall        = 10
 opCode OpTailCall    = 11
 opCode OpGuard       = 12
 opCode OpCrash       = 13
-opCode OpUnreachable = 14
 opCode OpCon         = 16
 opCode OpField       = 17
 opCode OpTag         = 18
@@ -120,7 +118,6 @@ opFromCode 10 = Just OpCall
 opFromCode 11 = Just OpTailCall
 opFromCode 12 = Just OpGuard
 opFromCode 13 = Just OpCrash
-opFromCode 14 = Just OpUnreachable
 opFromCode 16 = Just OpCon
 opFromCode 17 = Just OpField
 opFromCode 18 = Just OpTag
@@ -167,7 +164,6 @@ opName OpCall        = "call"
 opName OpTailCall    = "tail_call"
 opName OpGuard       = "guard"
 opName OpCrash       = "crash"
-opName OpUnreachable = "unreachable"
 opName OpCon         = "con"
 opName OpField       = "field"
 opName OpTag         = "tag"
@@ -213,7 +209,6 @@ parseOpName "call"         = Just OpCall
 parseOpName "tail_call"    = Just OpTailCall
 parseOpName "guard"        = Just OpGuard
 parseOpName "crash"        = Just OpCrash
-parseOpName "unreachable"  = Just OpUnreachable
 parseOpName "con"          = Just OpCon
 parseOpName "field"        = Just OpField
 parseOpName "tag"          = Just OpTag
@@ -248,7 +243,7 @@ allOps : List Op
 allOps =
   [ OpConst, OpAlu, OpCast, OpWhere
   , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
-  , OpGuard, OpCrash, OpUnreachable
+  , OpGuard, OpCrash
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
   , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
@@ -2031,7 +2026,6 @@ opRole OpSwitch      = RoleTerm
 opRole OpReturn      = RoleTerm
 opRole OpTailCall    = RoleTerm
 opRole OpCrash       = RoleTerm
-opRole OpUnreachable = RoleTerm
 opRole _             = RoleStmt
 
 public export

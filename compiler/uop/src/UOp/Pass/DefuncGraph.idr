@@ -239,12 +239,6 @@ emitCrashTermST b h cause loc = do
   map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstCrash cause loc)))
 
 export
-emitUnreachableTermST : FnBuildST s -> RegionId -> ST s TermId
-emitUnreachableTermST b h = do
-  nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstUnreachable True)))
-
-export
 addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()
 addRootRegionST b rid ps ss (MkTermId tm) = do
   _ <- pushSTVec b.rgnsVec (MkRegionNode rid Nothing RgnFnBody ps [] ss tm)

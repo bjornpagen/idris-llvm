@@ -6,7 +6,6 @@
 ||| Unrepresentable by type:
 ||| - Cyclic `JOIN` points (`SJoin` never puts itself in scope inside `jBody`).
 ||| - Code or caller `DROP`s after `TAIL_CALL` (terminators carry no continuation).
-||| - Untrusted `UNREACHABLE` (`TUnreachable` requires `TrustedTotal`).
 ||| - Capability forging via `CAST` (`CastTyping` rejects `TReuseTok`/`THolePtr`).
 ||| - Floating uninitialized TRMC holes (`CHole` does not exist in `ConstVal`).
 ||| - Ill-typed `ALU`, `CAST`, `SWITCH`, `LOAD`/`STORE`, `CON`, `FIELD`, `CALL`.
@@ -44,16 +43,6 @@ Eq Loc where
 public export
 Show Loc where
   show l = l.file ++ ":" ++ show l.line ++ ":" ++ show l.col
-
-||| Trust status of an erased quantity-0 premise from the checker.
-public export
-data PremiseTrust = Untrusted | TrustedTotal
-
-public export
-Eq PremiseTrust where
-  Untrusted    == Untrusted    = True
-  TrustedTotal == TrustedTotal = True
-  _            == _            = False
 
 ||| Exact literal constant payloads for `OpConst`.
 ||| Floats are stored as raw IEEE-754 `Bits64` so `-0.0` and `+0.0` never alias
@@ -505,16 +494,6 @@ data Region : (0 tenv : TypeEnv) ->
 
   TCrash : CrashCause -> Loc -> Maybe (Var ctx (TInt W64 Signed)) ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
-
-  TUnreachable : (0 trust : PremiseTrust) -> {auto 0 ok : trust = TrustedTotal} ->
-                 Region tenv sigs cenv ph joins loops ctx gctx retT
-
-||| Sound emission for an Idris `Impossible` branch: `UNREACHABLE` is produced
-||| iff the erased premise passed the transitive totality gate.
-public export
-emitImpossible : (trust : PremiseTrust) -> Loc -> Region tenv sigs cenv ph joins loops ctx gctx retT
-emitImpossible TrustedTotal _   = TUnreachable TrustedTotal
-emitImpossible Untrusted    loc = TCrash CrashPremiseFalse loc Nothing
 
 ||| Complete typed function bound to a module's `TypeEnv`, `FnSig` table, and `ClosEnv`.
 public export

@@ -141,7 +141,6 @@ finish b active state t =
       SM.lookup name b.workers == Just b.graph.retTy && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
-    (_, _, InstUnreachable _, Clear, _) => clean t.src
     (False, _, _, Clear, _) => clean t.src
     (_, Entry, _, Clear, _) => True
     _ => False

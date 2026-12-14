@@ -339,8 +339,6 @@ instructionRoundtrip laws (InstGuard g c l) rest =
 instructionRoundtrip laws (InstCrash c l) rest =
   rewrite wireCrashRoundtrip c in
   rewrite wireLocRoundtrip laws l rest in Refl
-instructionRoundtrip _ (InstUnreachable False) _ = Refl
-instructionRoundtrip _ (InstUnreachable True) _ = Refl
 instructionRoundtrip laws (InstCall i nm) rest =
   rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
   rewrite laws.natLaw i (encodeString nm ++ rest) in

@@ -183,7 +183,6 @@ pureOpsNotBlockOp OpSwitch      Refl impossible
 pureOpsNotBlockOp OpReturn      Refl impossible
 pureOpsNotBlockOp OpGuard       Refl impossible
 pureOpsNotBlockOp OpCrash       Refl impossible
-pureOpsNotBlockOp OpUnreachable Refl impossible
 pureOpsNotBlockOp OpCall        Refl impossible
 pureOpsNotBlockOp OpTailCall    Refl impossible
 pureOpsNotBlockOp OpExtCall     Refl impossible
@@ -308,15 +307,13 @@ public export
 mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
 mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
 
-||| Role- and trust-checked node reconstruction for cloning/remapping passes.
+||| Role-checked node reconstruction for cloning/remapping passes.
 public export
 rebuildNodeChecked : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe UOpNode
 rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
   _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
   _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleTerm with (exitAllowed ins) proof admitted
-    _ | False = Nothing
-    _ | True  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq} {trOk = rewrite admitted in ()}).node
+  _ | RoleTerm  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq}).node
 
 public export
 addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
@@ -330,11 +327,10 @@ addDenseStmtNode fl ty home src ins {ok} fg =
 public export
 addDenseTermNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                   {auto 0 trOk : InstTrustedUnreachable ins} ->
                    FnGraph -> (UOpId, FnGraph)
-addDenseTermNode fl ty home src ins {ok} {trOk} fg =
+addDenseTermNode fl ty home src ins {ok} fg =
   let nid = definitionCapacity fg
-      nd  = (mkTermNode nid fl ty home src ins {ok} {trOk}).node
+      nd  = (mkTermNode nid fl ty home src ins {ok}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export

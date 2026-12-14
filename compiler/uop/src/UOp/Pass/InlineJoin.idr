@@ -36,7 +36,6 @@ commonJump nm rm owner ((ar, _) :: rest) found = do
   True <- pure (null arm.args && null arm.decls && null arm.stmts) | False => pure Nothing
   Just term <- lookupST nm arm.term | Nothing => pure Nothing
   case term.instr of
-    InstUnreachable True => commonJump nm rm owner rest found
     InstJump target => case found of
       Just (r, args) =>
         if target == r && term.src == args then commonJump nm rm owner rest found else pure Nothing

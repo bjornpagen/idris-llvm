@@ -59,9 +59,8 @@ allocRwStmtST : RwST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instr
 allocRwStmtST rw fl ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkStmtNode nid fl ty home srcs ins {ok})
 
 allocRwTermST : RwST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
-allocRwTermST rw fl ty home srcs ins {ok} {trOk} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid fl ty home srcs ins {ok} {trOk})
+                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+allocRwTermST rw fl ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid fl ty home srcs ins {ok})
 
 cloneRwNodeST : RwST s -> RegionId -> List UOpId -> UOpNode -> ST s UOpId
 cloneRwNodeST rw home srcs nd = do
@@ -187,7 +186,7 @@ buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> Nat -> RegionNode 
 buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts rootTree col rw = do
   newR <- allocRwRgnIdST rw
   cmap <- newSTNatMap gi.nodeCap
-  args <- traverse (traverseBlockArg (\u => do
+  args <- mapListST (traverseBlockArg (\u => do
     fresh <- allocRwIdST rw
     insertNatMap cmap u fresh
     pure fresh)) oldBody.args

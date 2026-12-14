@@ -140,12 +140,12 @@ lowerExternalHook cb fc HookExitWith fullN args lenv expTy b0 =
               (tagU, b3) <- emitTag loc ecP b2
               let (z8, ba1) = emitConst (CBits W8 Unsigned 0) (enterArm b3)
               (_, ba2) <- emitBuiltin loc SymExit [z8] ba1
-              (arm0, b4) <- finishSubE (AfterExit, ba2)
+              (arm0, b4) <- finishSubE (CrashAt CrashPremiseFalse loc, ba2)
               (codeU, bb1) <- emitField loc ci 0 ecP (enterArm b4)
               (okC, bb2) <- emitGuardVal GuardFitsByte CrashExitStatusOutOfRange loc codeU [] bb1
               (u8, bb3) <- emitCast loc CastTrunc (TInt W8 Unsigned) okC bb2
               (_, bb4) <- emitBuiltin loc SymExit [u8] bb3
-              (arm1, b5) <- finishSubE (AfterExit, bb4)
+              (arm1, b5) <- finishSubE (CrashAt CrashPremiseFalse loc, bb4)
               (defR, b6) <- finishSubE (CrashAt CrashNoClauseMatched loc, enterArm b5)
               finishBody loc (BranchOn tagU [(0, arm0), (1, arm1)] defR, b6)
             _ => failE (refuse RefUnsupported fc "internal exitWith lambda parameter allocation failed" "report this issue")

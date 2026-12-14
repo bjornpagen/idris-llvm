@@ -1372,7 +1372,6 @@ mutual
           InstCrash cause loc =>
             let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
             in OutCrashed cause loc hC
-          InstUnreachable _ => OutFault (FaultTypeError "reached UNREACHABLE") h
           _ => OutFault (FaultTypeError ("non-term op: " ++ show tn.op)) h
 
 ||| Execute a flat arena function on the checked reference oracle.

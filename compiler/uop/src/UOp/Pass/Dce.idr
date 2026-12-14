@@ -76,7 +76,6 @@ barrierAlwaysKept _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 -- Only jumps can close a cycle in a verified region tree. Even strictly
 -- descending jump IDs can cycle via intervening switch edges.
 partialValue : Instruction -> Bool
-partialValue (InstUnreachable _) = True
 partialValue (InstField _ _ _) = True
 partialValue (InstCast _) = True
 partialValue (InstLoad _) = True

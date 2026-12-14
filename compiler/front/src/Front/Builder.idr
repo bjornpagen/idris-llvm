@@ -183,7 +183,6 @@ public export
 data RegionError
   = ErrCloseAtRoot
   | ErrFinishWithOpenSub RegionId
-  | ErrUntrustedUnreachable
   | ErrMissingValue UOpId
   | ErrSignature String (List Ty) (List Ty)
   | ErrBinding String
@@ -192,7 +191,6 @@ public export
 Show RegionError where
   show ErrCloseAtRoot = "finishSubRegion called at root region (unbalanced open/close)"
   show (ErrFinishWithOpenSub rid) = "finishRoot called with unclosed sub-region r" ++ show rid
-  show ErrUntrustedUnreachable = "a non-returning exit must immediately follow a terminating call"
   show (ErrMissingValue uid) = "value v" ++ show uid ++ " is not in scope"
   show (ErrSignature name want got) = name ++ " expected " ++ show want ++ ", got " ++ show got
   show (ErrBinding msg) = msg
@@ -339,7 +337,6 @@ data RegionExit
   | TailTo FnInfo (List UOpId)
   | CrashAt CrashCause Loc
   | CrashMessage Loc UOpId
-  | AfterExit
 
 public export
 RegionEnd : Type
@@ -371,12 +368,6 @@ terminal exit b =
     CrashMessage loc u => do
       [TStr] <- operandTypes b [u] | ts => Left (ErrSignature "crash message" [TStr] ts)
       pure (mkTermNode uid 0 TUnit home [u] (InstCrash CrashUserMessage loc)).node
-    AfterExit => do
-      step :: _ <- pure b.current.stepsRev | _ => Left ErrUntrustedUnreachable
-      Just (Defined nd) <- pure (binding b step) | _ => Left ErrUntrustedUnreachable
-      InstExtCall sid nm <- pure nd.instr | _ => Left ErrUntrustedUnreachable
-      unless (resolveBuiltinSym sid nm == Just SymExit) $ Left ErrUntrustedUnreachable
-      pure (mkTermNode uid 0 TUnit home [] (InstUnreachable True)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term

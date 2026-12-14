@@ -117,7 +117,7 @@ isSimpleSwitchTree fg =
   && all (\rn => null rn.decls && (rn.kind == RgnFnBody || rn.kind == RgnSwitchArm)
                  && (rn.rgnId == fg.root || null rn.args)) fg.regions
   && all (\nd => elem nd.op [ OpConst, OpAlu, OpCast, OpWhere, OpSwitch, OpReturn, OpCall, OpTailCall, OpGuard
-                            , OpCrash, OpUnreachable, OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView ]) fg.nodes
+                            , OpCrash, OpCon, OpField, OpTag, OpExtCall, OpMemoForce, OpArrayIndex, OpArrayView ]) fg.nodes
 
 buildWrapper : String -> List BlockArg -> Nat -> String -> Maybe Nat -> FnGraph
 buildWrapper origName params swIdx swName accIdx =
@@ -175,7 +175,6 @@ checkTailAccST g inSt accIdx accId = do
                       ifST bad (writeSTRef okRef False) (forEachST (switchEntries arms def) (\(ar, _) => do _ <- pushSTVec stk (ar, curB); pure ()))
         _ => writeSTRef okRef False
       InstCrash _ _ => do bad <- anyInBitsST chain tn.src; whenST bad (writeSTRef okRef False)
-      InstUnreachable _ => do bad <- anyInBitsST chain tn.src; whenST bad (writeSTRef okRef False)
       _             => writeSTRef okRef False
     pure True)
   ok <- readSTRef okRef; rem <- lenSTVec stk; cnt <- readSTRef cntRef
@@ -315,7 +314,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
       Just selfPos <- selfPosST oN ar g.nodes 0 oldSt | Nothing => pure False
       Just tn <- lookupNatMap g.nodes termId | Nothing => pure False
       case tn.instr of
-        InstSwitch _ _ => pure (null selfPos); InstCrash _ _ => pure (null selfPos); InstUnreachable _ => pure (null selfPos)
+        InstSwitch _ _ => pure (null selfPos); InstCrash _ _ => pure (null selfPos)
         InstTailCall fn cn => do
           let True = null selfPos | False => pure False
           ifST (cn == oN)

@@ -496,7 +496,6 @@ encodeFields (InstAlu a)            = encodeAluOp a
 encodeFields (InstCast c)           = [castOpCode c]
 encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: encodeLoc l
 encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
-encodeFields (InstUnreachable b)    = encodeBool b
 encodeFields (InstCall i nm)        = encodeNat i ++ encodeString nm
 encodeFields (InstTailCall i nm)        = encodeNat i ++ encodeString nm
 encodeFields (InstExtCall i nm)      = encodeNat i ++ encodeString nm
@@ -546,7 +545,6 @@ decodeFields t op rest = case op of
       bindE (decodeTag "crash" crashCauseFromCode rest) $ \(c, r1) =>
       bindE (decodeLoc r1) $ \(l, r2) =>
       Right (InstCrash c l, r2)
-    OpUnreachable => bindE (decodeBool rest) $ \(b, r1) => Right (InstUnreachable b, r1)
     OpCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstCall i nm, r2)
     OpTailCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstTailCall i nm, r2)
     OpExtCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstExtCall i nm, r2)

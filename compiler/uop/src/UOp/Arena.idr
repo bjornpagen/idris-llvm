@@ -76,7 +76,6 @@ data Instruction : Type where
   InstReturn : Instruction
   InstJump : RegionId -> Instruction
   InstCrash : CrashCause -> Loc -> Instruction
-  InstUnreachable : (trusted : Bool) -> Instruction
 
 public export
 instructionOp : Instruction -> Op
@@ -118,7 +117,6 @@ instructionOp (InstExtCall _ _) = OpExtCall
 instructionOp InstReturn = OpReturn
 instructionOp (InstJump _) = OpJump
 instructionOp (InstCrash _ _) = OpCrash
-instructionOp (InstUnreachable _) = OpUnreachable
 
 public export
 Eq Instruction where
@@ -135,7 +133,6 @@ Eq Instruction where
   InstCast a == InstCast b = a == b
   InstGuard g1 c1 l1 == InstGuard g2 c2 l2 = g1 == g2 && c1 == c2 && l1 == l2
   InstCrash c1 l1 == InstCrash c2 l2 = c1 == c2 && l1 == l2
-  InstUnreachable a == InstUnreachable b = a == b
   InstCall i1 n1 == InstCall i2 n2 = i1 == i2 && n1 == n2
   InstExtCall i1 n1 == InstExtCall i2 n2 = i1 == i2 && n1 == n2
   InstJump a == InstJump b = a == b
@@ -587,49 +584,30 @@ Eq FnGraph where
 -- reserved read-only passes that destructure/update graphs directly; new and
 -- writable builders/passes should construct nodes through these checked APIs.)
 
--- Only a terminal instruction can claim that control never arrives.
--- Dynamic clones use the same decision as the erased builder constraint.
-public export
-exitAllowed : Instruction -> Bool
-exitAllowed (InstUnreachable False) = False
-exitAllowed _ = True
-
-public export
-InstTrustedUnreachable : Instruction -> Type
-InstTrustedUnreachable ins = if exitAllowed ins then () else Void
-
-public export
-TrustFor : OpRole -> Instruction -> Type
-TrustFor RoleTerm ins = InstTrustedUnreachable ins
-TrustFor _ _ = ()
-
-||| Role-checked `UOpNode` proving the instruction matches its declared `OpRole`
-||| and is never an untrusted `OpUnreachable`.
+||| The role of a constructed instruction follows from its constructor.
 public export
 record CheckedNode (role : OpRole) where
   constructor MkCheckedNode
   node          : UOpNode
   0 roleMatches : opRole node.op = role
-  0 trustedUnr  : TrustFor role node.instr
 
 public export
 mkPureNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RolePure} -> CheckedNode RolePure
 mkPureNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok ()
+  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
 
 public export
 mkStmtNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> CheckedNode RoleStmt
 mkStmtNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok ()
+  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
 
 public export
 mkTermNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-             {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-             {auto 0 trOk : InstTrustedUnreachable ins} -> CheckedNode RoleTerm
-mkTermNode nid fl ty home srcs ins {ok} {trOk} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok trOk
+             {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> CheckedNode RoleTerm
+mkTermNode nid fl ty home srcs ins {ok} =
+  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
 
 
 public export
@@ -1121,10 +1099,6 @@ mutual
         (u, st1) = allocNode 0 TUnit r us (InstCrash cause loc) st
     in (reverse stmtsRev, u, st1)
 
-  lowerRegionBody r _ _ _ stmtsRev (TUnreachable _) st =
-    let (u, st1) = allocNode 0 TUnit r [] (InstUnreachable True) st
-    in (reverse stmtsRev, u, st1)
-
   public export
   lowerArms : RegionId -> Env joins RegionId -> Env loops RegionId -> Env ctx UOpId ->
               List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT) ->
@@ -1217,7 +1191,6 @@ data VerifyError
   | ErrJumpArgMismatch RegionId RegionId
   | ErrBadChildRegion RegionId RegionId
   | ErrDuplicateSwitchKey UOpId Integer
-  | ErrUntrustedUnreachable UOpId
   | ErrTypeMismatch UOpId String
   | ErrClosureSigMismatch UOpId Nat String
 
@@ -1248,7 +1221,6 @@ Eq VerifyError where
   ErrJumpArgMismatch a1 b1 == ErrJumpArgMismatch a2 b2 = a1 == a2 && b1 == b2
   ErrBadChildRegion a1 b1 == ErrBadChildRegion a2 b2 = a1 == a2 && b1 == b2
   ErrDuplicateSwitchKey u1 k1 == ErrDuplicateSwitchKey u2 k2 = u1 == u2 && k1 == k2
-  ErrUntrustedUnreachable a == ErrUntrustedUnreachable b = a == b
   ErrTypeMismatch u1 s1 == ErrTypeMismatch u2 s2 = u1 == u2 && s1 == s2
   ErrClosureSigMismatch u1 c1 s1 == ErrClosureSigMismatch u2 c2 s2 = u1 == u2 && c1 == c2 && s1 == s2
   _ == _ = False
@@ -1280,7 +1252,6 @@ Show VerifyError where
   show (ErrJumpArgMismatch fromR toR) = "jump args mismatch from r" ++ show fromR ++ " to r" ++ show toR
   show (ErrBadChildRegion p c) = "bad child region r" ++ show c ++ " under r" ++ show p
   show (ErrDuplicateSwitchKey u k) = "duplicate switch key " ++ show k ++ " at v" ++ show u
-  show (ErrUntrustedUnreachable u) = "untrusted unreachable at v" ++ show u
   show (ErrTypeMismatch u msg) = "type error at v" ++ show u ++ ": " ++ msg
   show (ErrClosureSigMismatch u cid msg) = "closure #" ++ show cid ++ " signature mismatch at v" ++ show u ++ ": " ++ msg
 
@@ -2019,7 +1990,6 @@ export
 checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
-  unless (exitAllowed nd.instr) (Left (ErrUntrustedUnreachable nd.nodeId))
   when (opRole nd.op == RoleTerm && nd.ty /= TUnit) (Left (ErrTypeMismatch nd.nodeId "control transfer cannot bind a result"))
   unless (length tys == length nd.src) (Left (ErrTypeMismatch nd.nodeId "operand count does not match source vector"))
   case nd.instr of
@@ -2211,7 +2181,6 @@ checkInstruction ph env returns nd tys = do
       Just target <- pure (env.regionFor toR) | Nothing => Left (ErrMissingRegion toR)
       unless (tys == map argTy target.args) (Left (ErrJumpArgMismatch nd.home toR))
     InstCrash _ _ => unless (null tys || tys == [TInt W64 Signed]) (Left (ErrTypeMismatch nd.nodeId "crash expects optional i64"))
-    InstUnreachable _ => unless (null tys) (Left (ErrTypeMismatch nd.nodeId "unreachable takes no operands"))
 
 ||| Complete independent structural + type verifier for flat arena graphs.
 checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
