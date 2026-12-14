@@ -54,11 +54,6 @@ zeroFrameStats = MkFrameStats 0 0
 
 -- Keep restoration rights attached to the generated dispatcher, even
 -- while removing inlined continuations and renumbering functions.
-record Fragment where
-  constructor Built
-  graph : FnGraph
-  loans : List Restored
-
 plain : FnGraph -> Fragment
 plain f = Built f []
 
@@ -77,11 +72,7 @@ verifyFrameTransfers layouts m (Delivered rows _) =
     inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
     inspect sigs (Built fg loans) =
       let reads = prepareReads (\t => isTrackedLayoutTy t layouts) fg
-          check = case loans of
-            [] => reads
-            _ => let pins = denseFromKeyed restoredId loans in
-                 \credit => reads (\u => credit u || isJust (denseLookup u pins))
-      in case verifyTransfers check sigs fg of
+      in case verifyTransfersAt (heldAt loans) reads sigs fg of
         Left err => Left (ErrOwnershipInFunction fg.fnName err)
         Right () => Right ()
 
@@ -175,7 +166,6 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
     whenST (cr.retTy == retTy) $ do
       rArm   <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
       (loaded, pins) <- restoreCapturesST dfgArena rArm top cr
-      modifySTRef restored (pins ++)
       let contArgs = loaded ++ [vVal]
       mCfg <- readSTVec fnsVec cr.contFnIdx
       inlined <- case mCfg of
@@ -186,6 +176,8 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts = do
         (do tcId <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
             mRn <- lookupRegionST dfgArena rArm
             whenJustST mRn (\rn => putRegionST dfgArena ({ term := tcId } rn)))
+      Just arm <- lookupRegionST dfgArena rArm | Nothing => pure ()
+      modifySTRef restored (resumeAt arm.term pins)
       _ <- pushSTVec contArmsVec (cast cr.tag, rArm)
       pure ())
   contArms <- toListSTVec contArmsVec
@@ -378,12 +370,12 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec moduleCalls removedConts = do
         newContIdx <- lenSTVec fnsVec
         nextTag <- readSTRef nextTagRef
         let reads = prepareReads (\t => isTrackedLayoutTy t layouts) row.graph
-        Right mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts row.graph
+        Right mRes <- splitOneCyclicCallSiteST sccId nextTag newContIdx memMap layouts row
                         (\u => isRight (reads (const False) [u]))
           | Left err => do writeSTRef problem (Just err); pure False
         whenJustST mRes (\res => do
-          _ <- replaceSTVec fnsVec fIdx (plain res.updatedCaller)
-          _ <- pushSTVec fnsVec (plain res.newContFn)
+          _ <- replaceSTVec fnsVec fIdx res.updatedCaller
+          _ <- pushSTVec fnsVec res.newContFn
           _ <- pushSTVec contsVec res.newContRec
           writeSTRef nextTagRef (S nextTag)
           _ <- pushSTVec workStk newContIdx

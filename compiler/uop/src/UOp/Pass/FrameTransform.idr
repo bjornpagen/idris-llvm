@@ -278,7 +278,6 @@ data Restored : Type where
   FromSlot : (load : UOpId) -> (0 field : Spill layout) ->
              (0 loan : field.mode = Borrow) -> Restored
 
-export
 restoredId : Restored -> UOpId
 restoredId (FromSlot load _ _) = load
 
@@ -302,19 +301,57 @@ restoreCapturesST arena arm top cont = do
   setSpineST arena arm (args ++ [pop])
   pure (args, !(readSTRef loans))
 
+-- A suspension pins its saved values only across the tail entering the
+-- child. After the pop, only externally backed slots remain loans. Neither
+-- grant is an ownership credit and neither extends to any other transfer.
+export
+record FrameGrant where
+  constructor HeldAt
+  terminal : UOpId
+  roots : List UOpId
+
+export
+resumeAt : UOpId -> List Restored -> List FrameGrant -> List FrameGrant
+resumeAt _ [] grants = grants
+resumeAt u pins grants = HeldAt u (map restoredId pins) :: grants
+
+export
+heldAt : List FrameGrant -> UOpNode -> UOpId -> Bool
+heldAt [] = \_, _ => False
+heldAt grants =
+  let index = denseFromKeyed terminal grants
+  in \n => case denseLookup n.nodeId index of
+    Just grant => \u => elem u grant.roots
+    Nothing => const False
+
+-- A shared join can be retained in the caller and copied into the
+-- continuation. Relocate the grant with exactly the same substitution as
+-- its frame stores and tail. A partial substitution cannot create a right.
+copyGrantST : STNatMap s UOpId -> FrameGrant -> ST s (Maybe FrameGrant)
+copyGrantST names grant = do
+  Just term <- lookupNatMap names grant.terminal | Nothing => pure Nothing
+  Just roots <- mapStrictST (lookupNatMap names) grant.roots | Nothing => pure Nothing
+  pure (Just (HeldAt term roots))
+
+public export
+record Fragment where
+  constructor Built
+  graph : FnGraph
+  loans : List FrameGrant
+
 -- Split ONE cyclic non-tail `OpCall` in `fg0` into a frame-stack push + tailcall + continuation fn
 
 public export
 record SplitResult where
   constructor MkSplitResult
-  updatedCaller : FnGraph
-  newContFn     : FnGraph
+  updatedCaller : Fragment
+  newContFn     : Fragment
   newContRec    : ContRec
 
 public export
-splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> LayoutTable -> FnGraph -> (UOpId -> Bool) ->
+splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> LayoutTable -> Fragment -> (UOpId -> Bool) ->
                            ST s (Either String (Maybe SplitResult))
-splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 pinned = do
+splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts (Built fg0 grants) pinned = do
   callerArena <- loadFnArenaST fg0
   nCap0 <- readSTRef callerArena.nextNode
   rCap0 <- readSTRef callerArena.nextRgn
@@ -387,7 +424,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 pinned = 
       forEachST rn.params   (setBitST preBS)
       -- The enclosing lexical scopes become the continuation root.
       rgnRemap <- newSTNatMap rCap
-      insertNatMap rgnRemap rgnId 0
+      insertNatMap rgnRemap rgnId (the RegionId 0)
       outerSpines <- newSTRef [before]
       ancRef <- newSTRef rn.parent
       whileFuelST (S (length fg0.regions)) $ do
@@ -541,6 +578,9 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 pinned = 
         | Nothing => failed "unmapped root statement"
       Just suffix <- relocateRegionST nodeRemap rgnRemap ({ args := [], parent := Nothing } after)
         | Nothing => failed "incomplete continuation spine"
+      moved <- filterListST (containsNatMap nodeRemap . terminal) grants
+      Just copied <- mapStrictST (copyGrantST nodeRemap) moved
+        | Nothing => failed "incomplete frame loan relocation"
       Just root <- lookupRegionST contArena 0 | Nothing => failed "missing continuation root"
       forEachST code (putNodeST contArena)
       forEachST children (putRegionST contArena)
@@ -585,4 +625,8 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts fg0 pinned = 
         inTr <- testBitST tailRgnBS nd.home
         whenST (gone || (inTd && not inTr)) (deleteNodeST callerArena nd.nodeId))
       callerUpdated <- freezeFnArenaST callerArena
-      pure (Right (Just (MkSplitResult callerUpdated contFg contRec)))
+      kept <- filterListST (containsNatMap callerArena.nodeMap . terminal) grants
+      let suspended = if any ((== UOp.ExtSym.Borrow) . snd) calleeMem.origParams && not (null frame.saved)
+                         then HeldAt tcId (map (.source) frame.saved) :: kept
+                         else kept
+      pure (Right (Just (MkSplitResult (Built callerUpdated suspended) (Built contFg copied) contRec)))
