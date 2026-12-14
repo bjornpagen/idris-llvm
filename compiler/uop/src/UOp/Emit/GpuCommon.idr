@@ -275,6 +275,7 @@ record GpuKernelParam where
   name   : String
   ty     : Ty
   access : ParamAccess
+  passing : OwnershipMode
 
 public export
 isOutputParam : GpuKernelParam -> Bool
@@ -587,6 +588,7 @@ record IndexedGraph where
   argMap         : SM.SortedMap UOpId (RegionId, Nat, BlockArg)
   rgnMap         : SM.SortedMap RegionId RegionNode
   anchored       : SS.SortedSet UOpId
+  views          : SM.SortedMap UOpId StridedView
   hasImplicitOut : Bool
   use2D          : Bool
 
@@ -599,27 +601,128 @@ record SharedBuffer where
 
 -- Serial reductions and shifts can access more memory without changing
 -- the launch grid. Keep their bounds until the scalar bindings are known.
+data IndexValue = FixedIndex Integer | ScalarAt Nat
+data Coordinate = Point IndexValue | Sweep IndexValue
+
+-- A raw vector has one coordinate. An explicit view can also be
+-- zero-dimensional, in which case its origin is the complete address.
+data ReadPlan = ReadVector Nat Ty Coordinate
+              | ReadView Nat Ty (List IndexValue) (List (Coordinate, IndexValue, IndexValue))
+
+checkRead : DomainEnv -> ReadPlan -> Either String ()
+checkRead env read = case read of
+  ReadVector slot t ix => do
+    Just (lo, hi) <- range ix | Nothing => Right ()
+    budget slot t lo hi
+  ReadView slot t starts axes => do
+    offsets <- traverse value starts
+    spans <- traverse project axes
+    let Just (os, ds) = [| MkPair (sequence offsets) (sequence spans) |] | Nothing => Right ()
+    let start = sum os
+    unless (any (\(lo,hi) => hi < lo) ds)
+      (budget slot t (start + sum (map fst ds)) (start + sum (map snd ds)))
+  where
+    value : IndexValue -> Either String (Maybe Integer)
+    value (FixedIndex n) = Right (Just n)
+    value (ScalarAt i) = env.scalar i
+
+    range : Coordinate -> Either String (Maybe (Integer, Integer))
+    range (Point x) = map (map (\i => (i,i))) (value x)
+    range (Sweep n) = map (map (\m => (0,m-1))) (value n)
+
+    project : (Coordinate, IndexValue, IndexValue) ->
+              Either String (Maybe (Integer, Integer))
+    project (index, extent, stride) = do
+      Just (lo,hi) <- range index | Nothing => Right Nothing
+      if hi < lo then Right (Just (lo,hi)) else do
+        Just n <- value extent | Nothing => Right Nothing
+        unless (lo >= 0 && hi < n) (Left "index outside GPU view extent")
+        Just s <- value stride | Nothing => Right Nothing
+        pure (Just (if s < 0 then (hi*s, lo*s) else (lo*s, hi*s)))
+
+    -- Origins and products may cancel. Check the mathematical addresses
+    -- before allowing the device to evaluate the low 64 bits.
+    budget : Nat -> Ty -> Integer -> Integer -> Either String ()
+    budget slot t lo hi = when (hi >= lo) $ do
+      unless (lo >= 0) (Left "negative GPU backing index")
+      let bytes = S (cast hi) * deviceStride t
+      unless (bytes <= 0x7FFFFFFFFFFFFFFF) (Left "GPU backing span exceeds signed i64")
+      env.requireBytes (AtSlot slot) bytes
+
 data LaunchStorage
   = ArrayDomains ArrayFootprint
   | ProductDomains VerifiedContraction DenseBounds ProductColumns
-  | WriteDomains (List (Ty, StorageDomain))
+  | WriteDomains (List (Nat, Ty, StorageDomain))
+
+||| Bind an entire allocation at its origin. A view supplies its own
+||| element offset. Repeated identities must name the same read-only data.
+public export
+data LaunchArg : Type where
+  IntArg : Width -> Signedness -> Integer -> LaunchArg
+  ScalarArg : Ty -> LaunchArg
+  BufferArg : (allocation : Nat) -> ParamAccess -> Ty -> (bytes : Nat) -> LaunchArg
+
+-- The implicit scalar result is the last writable binding, exactly as
+-- in both shader signatures. No scalar argument can stand for a buffer.
+bindings : List GpuKernelParam -> List LaunchArg -> Either String DomainEnv
+bindings ps args = do
+  validate SM.empty ps args
+  pure (Domains scalar require)
+  where
+    validate : SM.SortedMap Nat (OwnershipMode, Ty, Nat) ->
+               List GpuKernelParam -> List LaunchArg -> Either String ()
+    validate seen [] [] = Right ()
+    validate seen (p :: rest) (a :: more) = do
+      let mismatch = Left ("incorrect launch argument " ++ p.name)
+      case a of
+        BufferArg key access ty bytes => do
+          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) mismatch
+          let layout = (p.passing, arrayElemTy ty, bytes)
+          case SM.lookup key seen of
+            Nothing => validate (SM.insert key layout seen) rest more
+            Just other => do
+              unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
+              validate seen rest more
+        IntArg w s i => do
+          unless (p.ty == TInt w s && interpBits w s i == i) mismatch
+          validate seen rest more
+        ScalarArg t => case t of
+          TInt _ _ => mismatch
+          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else mismatch
+    validate _ _ _ = Left "incorrect GPU binding count"
+
+    scalar : Nat -> Either String (Maybe Integer)
+    scalar slot = case nthList slot args of
+      Just (IntArg _ _ i) => Right (Just i)
+      _ => Left ("missing GPU integer argument " ++ show slot)
+
+    require : StoragePort -> Nat -> Either String ()
+    require (AtSlot slot) need = case nthList slot args of
+      Just (BufferArg _ _ _ bytes) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
+      _ => Left ("missing GPU buffer " ++ show slot)
+    require ResultBuffers need =
+      traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
+                       _ => Right ()) args
 
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
 export
 data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List GpuKernelParam)
-                                     (LaunchMapping, LaunchStorage) (List SharedBuffer) Nat
+                                     (LaunchMapping, LaunchStorage, List ReadPlan) (List SharedBuffer) Nat
 
 ||| A serial fold length or a strided origin is absent from the grid.
 ||| Resolve the planned domains with the actual arguments of this dispatch.
 export
-evalLaunchGrid : GpuKernelSpec -> (Nat -> Maybe Integer) -> Either LaunchError DispatchGrid
-evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, storage) _ _) lookupParam =
+evalLaunchGrid : GpuKernelSpec -> List LaunchArg -> Either LaunchError DispatchGrid
+evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage, reads) _ _) args =
   let (bx, by, bz) = launchBlockDims lm
       (rx, ry, rz) = launchGridRules lm
   in if bx == 0 || by == 0 || bz == 0
        then Left (ErrInvalidBlock bx by bz)
        else do
+         let out = MkGpuKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
+         Right env <- pure (bindings (if ig.hasImplicitOut then ps ++ [out] else ps) args)
+           | Left msg => Left (ErrStorageDomain msg)
          gx <- evalAxis "x" rx
          gy <- evalAxis "y" ry
          gz <- evalAxis "z" rz
@@ -629,20 +732,17 @@ evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, storage) _ _) lookupParam =
              checkThreads "x" gx bx
              checkThreads "y" gy by
              checkThreads "z" gz bz
-             Right () <- pure (check storage) | Left msg => Left (ErrStorageDomain msg)
+             Right () <- pure (check env storage) | Left msg => Left (ErrStorageDomain msg)
              Right (DispatchRun gx gy gz bx by bz)
   where
-    argument : Nat -> Either String (Maybe Integer)
-    argument slot = case lookupParam slot of
-      Nothing => Left (show (ErrMissingParam slot))
-      Just v => if v < -9223372036854775808 || v > 9223372036854775807
-                  then Left ("argument " ++ show slot ++ " exceeds signed i64")
-                  else Right (Just v)
-
-    check : LaunchStorage -> Either String ()
-    check (ArrayDomains access) = checkStorage argument access
-    check (ProductDomains vc bounds shape) = checkProduct argument vc bounds shape
-    check (WriteDomains writes) = traverse_ (\(ty, shape) => checkDomain argument "output" ty shape) writes
+    check : DomainEnv -> LaunchStorage -> Either String ()
+    check env storage = do
+      when ig.hasImplicitOut (env.requireBytes (AtSlot (length ps)) (deviceStride fg.retTy))
+      traverse_ (checkRead env) reads
+      case storage of
+        ArrayDomains access => checkStorage env access
+        ProductDomains vc bounds shape => checkProduct env vc bounds shape
+        WriteDomains writes => traverse_ (\(i,t,s) => checkDomain env (AtSlot i) "output" t s) writes
 
     maxI : Integer
     maxI = cast maxGpuUint32
@@ -650,13 +750,13 @@ evalLaunchGrid (MkGpuKernelSpec _ _ _ _ (lm, storage) _ _) lookupParam =
     evalAxis : String -> GridAxisRule -> Either LaunchError Nat
     evalAxis _  (AxisConst n)  = Right n
     evalAxis ax (AxisParamDiv sl d) =
-      case lookupParam sl of
-        Nothing => Left (ErrMissingParam sl)
-        Just v  =>
+      case nthList sl args of
+        Just (IntArg _ _ v) =>
           if v < 0 then Left (ErrNegativeExtent sl v)
           else if v == 0 then Right 0
           else if v > maxI then Left (ErrGridOverflow ax (cast v))
           else Right (natCeilDiv (cast v) (max 1 d))
+        _ => Left (ErrMissingParam sl)
 
     checkThreads : String -> Nat -> Nat -> Either LaunchError ()
     checkThreads ax g b =
@@ -683,7 +783,7 @@ export
 
 export
 (.launch) : GpuKernelSpec -> LaunchMapping
-(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _) _ _) = lm
+(.launch) (MkGpuKernelSpec _ _ _ _ (lm, _, _) _ _) = lm
 
 export
 (.buffers) : GpuKernelSpec -> List SharedBuffer
@@ -945,9 +1045,28 @@ public export
 hasAluAnywhere : List UOpNode -> AluOp -> Bool
 hasAluAnywhere nodes aop = any (\n => n.instr == InstAlu aop) nodes
 
+-- The inventory need not be topological. Resolve each parent once and
+-- keep the shared view descriptors for planning and both emitters.
+indexViews : IndexedGraph -> List UOpNode -> Maybe (SM.SortedMap UOpId StridedView)
+indexViews ig nodes = foldlM (visit nodes) SM.empty nodes
+  where
+    visit : List UOpNode -> SM.SortedMap UOpId StridedView -> UOpNode ->
+            Maybe (SM.SortedMap UOpId StridedView)
+    visit [] _ _ = Nothing
+    visit (_ :: rest) seen n = case n.instr of
+      InstArrayView r => do
+        Nothing <- pure (SM.lookup n.nodeId seen) | Just _ => Just seen
+        u <- head' n.src
+        parents <- case findNodeM ig u of
+          Just p => visit rest seen p
+          Nothing => pure seen
+        Right view <- pure (viewLayout (SM.lookup u parents) r n.src) | Left _ => Nothing
+        pure (SM.insert n.nodeId view parents)
+      _ => pure seen
+
 export
-gpuView : SM.SortedMap UOpId StridedView -> Nat -> List UOpId -> Either String StridedView
-gpuView views rank src = viewLayout (head' src >>= flip SM.lookup views) rank src
+gpuView : IndexedGraph -> UOpId -> Either String StridedView
+gpuView ig id = maybe (Left "missing GPU view") Right (SM.lookup id ig.views)
 
 -- A read and its view have ordered definitions. They share the scalar
 -- expression emitter, but only floating recipes can be demanded early.
@@ -1036,6 +1155,51 @@ rootSlotM ig root mode u = do
   guard (home == root.rgnId && arg.argMode == mode)
   pure slot
 
+-- A direct argument is a single coordinate. An induction variable
+-- reaches every coordinate below its own trip count. Neither case
+-- permits an arbitrary data-dependent gather to masquerade as a span.
+immutableReads : FnGraph -> IndexedGraph -> RegionNode -> Maybe (List ReadPlan)
+immutableReads fg ig root =
+  case filter (\n => n.op == OpArrayIndex) fg.nodes of
+    [] => Just []
+    ns => traverse (plan (foldl count SM.empty fg.nodes)) ns
+  where
+    count : SM.SortedMap RegionId UOpId -> UOpNode -> SM.SortedMap RegionId UOpId
+    count acc n = case (n.instr, n.src) of
+      (InstRange _ rid, [e]) => SM.insert rid e acc
+      (InstReduce _ rid, [e, _]) => SM.insert rid e acc
+      _ => acc
+
+    value : UOpId -> Maybe IndexValue
+    value u = case constInt64M ig u of
+      Just n => Just (FixedIndex n)
+      Nothing => do
+        (rid, slot, _) <- SM.lookup u ig.argMap
+        guard (rid == fg.root)
+        pure (ScalarAt slot)
+
+    coord : SM.SortedMap RegionId UOpId -> UOpId -> Maybe Coordinate
+    coord counts u = case SM.lookup u ig.argMap of
+      Just (rid, _, _) => if rid == fg.root then Point <$> value u
+                          else Sweep <$> (SM.lookup rid counts >>= value)
+      _ => Point <$> value u
+
+    plan : SM.SortedMap RegionId UOpId -> UOpNode -> Maybe ReadPlan
+    plan counts n = do
+      buf :: ix <- pure n.src | [] => Nothing
+      let view = SM.lookup buf ig.views
+      Right (Address raw off origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
+      slot <- rootSlotM ig root Borrow raw
+      TArray _ t <- findValueTyM ig raw | _ => Nothing
+      access <- case view of
+        Nothing => ReadVector slot t <$> coord counts off
+        Just v => do
+          starts <- traverse value (off :: origins)
+          axes <- traverse (\(e,i,s) => [| (,,) (coord counts i) (value e) (value s) |]) (zip v.extents terms)
+          pure (ReadView slot t starts axes)
+      Right () <- pure (checkRead planning access) | Left _ => Nothing
+      pure access
+
 matchExtentM : IndexedGraph -> RegionNode -> UOpId -> Maybe ()
 matchExtentM ig root u = do
   guard (findValueTyM ig u == Just (TInt W64 Signed))
@@ -1079,7 +1243,12 @@ readOnlyStep ig root rid u = do
   guard (n.home == rid)
   case (n.instr, n.src) of
     (InstLoad LoadBorrow, [buf, _]) => map (const ()) (rootSlotM ig root Borrow buf)
+    (InstArrayView _, _) => borrowed u
+    (InstArrayIndex, buf :: _) => borrowed buf
     _ => guard (opRole n.op == RolePure)
+  where
+    borrowed : UOpId -> Maybe ()
+    borrowed buf = rootSlotM ig root Borrow (maybe buf (.base) (SM.lookup buf ig.views)) $> ()
 
 rowPost : IndexedGraph -> RegionNode -> RegionId -> (UOpId -> Bool) -> UOpId -> Maybe ()
 rowPost ig root rid owns u = do
@@ -1190,9 +1359,9 @@ matchMetalGroup fg ig bx = do
       guard (all (\n => opRole n.op == RolePure || SS.contains n.nodeId covered) fg.nodes)
       pure (MkRowFoldPlan work folds write)
 
-fitsOutput : (Ty, StorageDomain) -> Maybe ()
-fitsOutput (ty, shape) = do
-  Right () <- pure (checkDomain (const (Right Nothing)) "output" ty shape) | Left _ => Nothing
+fitsOutput : (Nat, Ty, StorageDomain) -> Maybe ()
+fitsOutput (i,ty,shape) = do
+  Right () <- pure (checkDomain planning (AtSlot i) "output" ty shape) | Left _ => Nothing
   pure ()
 
 -- A cooperative launch changes the mapping from threads to outputs. Only
@@ -1342,11 +1511,12 @@ matchWarpLaunch target fg ig bx = do
 -- common index, while distinct addresses need a joint separation proof.
 record OutputWrites where
   constructor Writes
+  slot : Nat
   element : Ty
   common : Maybe UOpId
 
-onePerRow : AffineBound -> OutputWrites -> (Ty, StorageDomain)
-onePerRow count write = (write.element, rectangle count (BoundNat 1) (BoundNat 1))
+onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
+onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1) (BoundNat 1))
 
 outputDomain : FnGraph -> IndexedGraph -> AffineBound -> AffineBound -> OutputIndex -> Maybe StorageDomain
 outputDomain fg ig rows cols (PitchedIndex r p c) = do
@@ -1363,7 +1533,7 @@ outputDomain _ _ rows cols (InterleavedIndex b) = Just (Interleaved rows cols b)
 -- Unique separates bindings, not threads. Check the actual destinations
 -- even when no specialized product matched. Different indices into one
 -- output could alias across invocations despite passing individually.
-checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe (List (Ty, StorageDomain))
+checkRows : FnGraph -> IndexedGraph -> List OutputWrites -> UOpNode -> UOpNode -> Maybe (List (Nat, Ty, StorageDomain))
 checkRows fg ig writes a b = do
   (InstRange _ outer, [m]) <- pure (a.instr, a.src) | _ => Nothing
   (InstRange _ inner, [n]) <- pure (b.instr, b.src) | _ => Nothing
@@ -1377,7 +1547,7 @@ checkRows fg ig writes a b = do
     else traverse (partition inner i j n rows cols) writes
   where
     partition : RegionId -> UOpId -> UOpId -> UOpId -> AffineBound -> AffineBound ->
-                OutputWrites -> Maybe (Ty, StorageDomain)
+                OutputWrites -> Maybe (Nat, Ty, StorageDomain)
     partition inner i j n rows cols write = do
       ix <- write.common
       -- One output can hold a scalar per launched index while another
@@ -1386,11 +1556,11 @@ checkRows fg ig writes a b = do
         else if ix == j && not (isLaunchAxis a) then Just (onePerRow cols write)
         else do
           layout <- outputIndex ig.nodeMap ig.rgnMap (S (length fg.regions)) fg.root inner i j n ix
-          pure (write.element, !(outputDomain fg ig rows cols layout))
+          pure (write.slot, write.element, !(outputDomain fg ig rows cols layout))
 
 -- A local index is only unique inside one block. A warp index is unique
 -- only within one warp. Dynamic local extents need a proved upper bound.
-elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe (LaunchMapping, List (Ty, StorageDomain))
+elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe (LaunchMapping, List (Nat, Ty, StorageDomain))
 elementLaunch fg ig writes bx =
   let ranges = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
                       (filter (\n => n.op == OpRange) fg.nodes)
@@ -1436,7 +1606,7 @@ productStorage : FnGraph -> IndexedGraph -> VerifiedContraction ->
 productStorage fg ig vc direct = do
   let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
       borrowed = \i => do (t, Borrow) <- nthList i fg.params | _ => Nothing
-                          pure (arrayElemTy t)
+                          pure (i, arrayElemTy t)
   _ <- borrowed vc.desc.lhs.bufSlot
   _ <- borrowed vc.desc.rhs.bufSlot
   bounds <- case direct of
@@ -1448,7 +1618,7 @@ productStorage fg ig vc direct = do
     FormGateUpGeGlu offset _ => SecondSlice <$> bound offset
     FormOnlineVocabStage1 count width _ _ mask _ _ _ _ =>
       [| Partials (bound count) (bound width) (traverse borrowed mask) |]
-  Right () <- pure (checkProduct (const (Right Nothing)) vc bounds columns)
+  Right () <- pure (checkProduct planning vc bounds columns)
     | Left _ => Nothing
   pure (ProductDomains vc bounds columns)
 
@@ -1461,13 +1631,17 @@ extractGpuKernelFromFn kernel = do
   guard (hw.isGpu && hw.warpWidth == 32)
   guard (targetKey target == targetKey (hwTargetOf hw.hwId))
   guard (isGpuKernelFn fg || any (\n => n.op == OpRange || n.op == OpReduce) fg.nodes)
-  let indexed = MkIndexedGraph
+  let base = MkIndexedGraph
         (foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes)
         (indexArgs fg.regions)
         (foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions)
         (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
+        SM.empty
         (fg.retTy /= TUnit) False
+  views <- indexViews base fg.nodes
+  let indexed = { views := views } base
   root <- findRgnM indexed fg.root
+  reads <- immutableReads fg indexed root
   written <- writeSlots indexed root SM.empty fg.nodes
   let ps = mkParams 0 written fg.params
       width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
@@ -1491,14 +1665,14 @@ extractGpuKernelFromFn kernel = do
     ProductForm vc _ direct => productStorage fg indexed vc direct
     OtherForm _ => traverse_ fitsOutput domains $> WriteDomains domains
   let (x, y, z) = launchBlockDims lm
-      bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * tyElemBytes b.ty) 16) bs)
+      bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * deviceStride b.ty) 16) bs)
       twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage) bs bytes)
+  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage, reads) bs bytes)
   where
     -- Only a per-row launch constrains a leader to write its own row.
     -- A cooperative column loop always owns a contiguous rectangle.
-    cooperative : FnGraph -> List OutputWrites -> LaunchMapping -> Maybe (List (Ty, StorageDomain))
+    cooperative : FnGraph -> List OutputWrites -> LaunchMapping -> Maybe (List (Nat, Ty, StorageDomain))
     cooperative fg writes lm = case lm of
       MapGroupPerRow m _ _ _ plan => case plan.output of
         LeaderStores _ => pure (map (onePerRow m) writes)
@@ -1509,10 +1683,10 @@ extractGpuKernelFromFn kernel = do
         LeaderStores _ => pure []
       _ => pure []
       where
-        columns : AffineBound -> UOpId -> Maybe (List (Ty, StorageDomain))
+        columns : AffineBound -> UOpId -> Maybe (List (Nat, Ty, StorageDomain))
         columns m width = do
           Right n <- pure (affineBound fg width) | Left _ => Nothing
-          pure (map (\w => (w.element, rectangle m n n)) writes)
+          pure (map (\w => (w.slot, w.element, rectangle m n n)) writes)
 
     buffer : IndexedGraph -> UOpNode -> Maybe SharedBuffer
     buffer ig n = do
@@ -1535,16 +1709,16 @@ extractGpuKernelFromFn kernel = do
             slot <- rootSlotM ig root Unique buf
             ty <- findValueTyM ig buf
             let site = case SM.lookup slot acc of
-                  Nothing => Writes (arrayElemTy ty) (Just ix)
+                  Nothing => Writes slot (arrayElemTy ty) (Just ix)
                   Just w => if w.common == Just ix then w else { common := Nothing } w
             writeSlots ig root (SM.insert slot site acc) ns
       _ => writeSlots ig root acc ns
 
     mkParams : Nat -> SM.SortedMap Nat OutputWrites -> List (Ty, OwnershipMode) -> List GpuKernelParam
     mkParams _ _ [] = []
-    mkParams i wr ((t, _) :: rest) =
+    mkParams i wr ((t, mode) :: rest) =
       let acc = if isArrayTy t && isJust (SM.lookup i wr) then ParamReadWrite else ParamReadOnly
-      in MkGpuKernelParam ("p" ++ show i) t acc :: mkParams (S i) wr rest
+      in MkGpuKernelParam ("p" ++ show i) t acc mode :: mkParams (S i) wr rest
 
 -- 6. Pure IEEE-754 Binary64 -> Hex / Binary32 / MSL Float Literal Codecs
 

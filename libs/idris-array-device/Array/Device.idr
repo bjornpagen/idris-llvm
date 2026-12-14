@@ -16,6 +16,7 @@ import Data.Nat
 import Data.String
 import System.File
 import UOp.Arena
+import UOp.Bits
 import UOp.Op
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Metal
@@ -121,13 +122,14 @@ launchJson (DispatchRun x y z a b c) =
 -- Only the selected backend plans the kernel, including its precise target.
 emit : ExecutionPlanDesc -> List Nat -> FnGraph -> Either Refusal Product
 emit p args fg =
-  let lookupArg = argument (length p.bindings) args
-      gpu : HwTarget -> Either Refusal GpuKernelSpec
+  let gpu : HwTarget -> Either Refusal (GpuKernelSpec, List LaunchArg)
       gpu = \hw => do
         verified <- compiled (verifyKernel hw fg)
         let Just spec = extractGpuKernelFromFn verified
               | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
-        Right spec
+        let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
+        buffers <- bind fresh p.bindings
+        Right (spec, buffers ++ map (IntArg W64 Signed . cast) args)
   in case p.target of
     TargetCpuNative => do
       let hw = targetHardware (resolveHost TgtHost)
@@ -136,16 +138,16 @@ emit p args fg =
       Right (Emitted "ll" ir ("\"profile\":" ++ show hw.name))
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2
-      spec <- gpu hw
-      let Right grid = evalLaunchGrid spec lookupArg
+      (spec, bindings) <- gpu hw
+      let Right grid = evalLaunchGrid spec bindings
             | Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
       msl <- compiled (emitMetal [spec])
       Right (Emitted "metal" msl
         ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
     TargetNvidiaSm86 => do
-      spec <- gpu targetPtxSm86
-      let Right grid = evalPtxLaunchGrid spec lookupArg
+      (spec, bindings) <- gpu targetPtxSm86
+      let Right grid = evalPtxLaunchGrid spec bindings
             | Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "sm_86")
       ptx <- compiled (emitPTX [spec])
@@ -162,9 +164,19 @@ emit p args fg =
           ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
             ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
   where
-    argument : Nat -> List Nat -> Nat -> Maybe Integer
-    argument slot [n] i = if slot == i then Just (cast n) else Nothing
-    argument _ _ _ = Nothing
+    bind : Nat -> List TensorBindingDesc -> Either Refusal (List LaunchArg)
+    bind _ [] = Right []
+    bind fresh (b :: bs) = do
+      t <- case b.dtype of
+        I64 => Right (TInt W64 Signed)
+        F32 => Right TF32
+        F16 => Right TF16
+        BF16 => Right TBF16
+        _ => refuse UnsupportedArithContract b.slotName "Use a supported device element type."
+      let (key, access) = case b.role of
+            RoleOutput => (fresh, ParamReadWrite)
+            _ => (b.backingId, ParamReadOnly)
+      (BufferArg key access (TLArray 1 t) b.backingBytes ::) <$> bind (S fresh) bs
 
 payload : Buffer -> Double -> IO Bits64
 payload scratch value = do

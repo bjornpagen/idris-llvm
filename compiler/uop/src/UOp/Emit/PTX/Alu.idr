@@ -651,10 +651,10 @@ emitExpressionP ig nd st0 =
                           PSInt _ _    => insn ("selp.b32 " ++ dst ++ ", " ++ tR ++ ", " ++ fR ++ ", " ++ cR ++ ";") st1
               Right (bindP nd.nodeId dst st2)
         _ => Left "where expects 3 operands in PTX"
-    InstArrayView rk => do
-      view <- gpuView st0.views rk nd.src
+    InstArrayView _ => do
+      view <- gpuView ig nd.nodeId
       reg <- lookupRegP st0 view.base
-      pure (bindP nd.nodeId reg ({views $= SM.insert nd.nodeId view} st0))
+      pure (bindP nd.nodeId reg st0)
     InstArrayIndex =>
       case nd.src of
         (arrId :: indices) => do

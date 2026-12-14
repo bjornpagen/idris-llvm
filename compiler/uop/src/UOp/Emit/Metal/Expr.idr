@@ -176,12 +176,12 @@ emitExpressionM ig indent nd st =
            case nd.src of
              [c, t, f] => Right (bindDecl ("select(" ++ nameOf st f ++ ", " ++ nameOf st t ++ ", " ++ nameOf st c ++ ")"))
              _         => Left "where expects 3 operands"
-         InstArrayView rank => do
-           view <- gpuView st.views rank nd.src
-           pure (bindVar nd.nodeId (nameOf st view.base) ({ views $= SM.insert nd.nodeId view } st))
+         InstArrayView _ => do
+           view <- gpuView ig nd.nodeId
+           pure (bindVar nd.nodeId (nameOf st view.base) st)
          InstArrayIndex => do
            let arr :: ix = nd.src | [] => Left "array_index missing buffer"
-           bindDecl . indexExpr st <$> indexAddress (SM.lookup arr st.views) arr ix
+           bindDecl . indexExpr st <$> indexAddress (SM.lookup arr ig.views) arr ix
          _ => Left ("unsupported Metal expression: " ++ opName nd.op)
 
 export

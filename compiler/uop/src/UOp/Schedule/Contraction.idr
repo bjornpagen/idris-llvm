@@ -133,16 +133,40 @@ boundExtent lookupArg name b = do
   Just n <- boundValue lookupArg b | Nothing => Right 0
   if n < 0 then Left (name ++ " negative extent or pitch") else Right (cast n)
 
+-- Planning knows literal dimensions. Launch additionally supplies the
+-- actual integer arguments and the byte budget at each storage port.
+public export
+data StoragePort = AtSlot Nat | ResultBuffers
+
+public export
+record DomainEnv where
+  constructor Domains
+  scalar : Nat -> Either String (Maybe Integer)
+  requireBytes : StoragePort -> Nat -> Either String ()
+
 export
-checkDomain : (Nat -> Either String (Maybe Integer)) -> String -> Ty -> StorageDomain -> Either String ()
-checkDomain lookupArg name ty domain = do
+planning : DomainEnv
+planning = Domains (const (Right Nothing)) (\_, _ => Right ())
+
+-- Metal's three-lane vector occupies four scalar slots. PTX accepts
+-- scalar buffer elements only. Both layouts agree on scalar pitches.
+export
+deviceStride : Ty -> Nat
+deviceStride (TVec n el) = (if n == 3 then 4 else n) * deviceStride el
+deviceStride t = tyElemBytes t
+
+export
+checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
+checkDomain env port name ty domain = do
   count <- elements domain
-  if count * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF
-    then Right ()
+  let bytes = count * deviceStride ty
+  if bytes <= 0x7FFFFFFFFFFFFFFF
+    then env.requireBytes port bytes
     else Left (name ++ " byte span exceeds signed i64 addressing")
   where
     elements : StorageDomain -> Either String Nat
     elements (Pitched rows cols pitch step dr dc) = do
+      let lookupArg = env.scalar
       S i <- boundExtent lookupArg name rows | Z => Right 0
       S j <- boundExtent lookupArg name cols | Z => Right 0
       p <- boundExtent lookupArg name pitch
@@ -154,16 +178,16 @@ checkDomain lookupArg name ty domain = do
       if offset < 0 then Left (name ++ " negative origin")
         else Right (storageSpan (S i) (S j) p step (cast offset))
     elements (Interleaved rows cols b) = do
-      S i <- boundExtent lookupArg name rows | Z => Right 0
-      n <- boundExtent lookupArg name cols
+      S i <- boundExtent env.scalar name rows | Z => Right 0
+      n <- boundExtent env.scalar name cols
       -- Only the occupied lanes of the last tile contribute.
       Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
 
 export
-checkStorage : (Nat -> Either String (Maybe Integer)) -> ArrayFootprint -> Either String ()
-checkStorage lookupArg (Access slot ty src dst) = do
-  checkDomain lookupArg ("input at parameter slot " ++ show slot) ty src
-  checkDomain lookupArg "output" TF32 dst
+checkStorage : DomainEnv -> ArrayFootprint -> Either String ()
+checkStorage env (Access slot ty src dst) = do
+  checkDomain env (AtSlot slot) ("input at parameter slot " ++ show slot) ty src
+  checkDomain env ResultBuffers "output" TF32 dst
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -422,15 +446,16 @@ public export
 data ProductColumns
   = SameWidth
   | SecondSlice AffineBound
-  | Partials AffineBound AffineBound (Maybe Ty)
+  | Partials AffineBound AffineBound (Maybe (Nat, Ty))
 
 -- Every output row stores even when K is zero. Inputs are live only
 -- when both free axes run. A dynamic free axis can still make them empty.
 export
-checkProduct : (Nat -> Either String (Maybe Integer)) -> VerifiedContraction -> DenseBounds ->
+checkProduct : DomainEnv -> VerifiedContraction -> DenseBounds ->
                ProductColumns -> Either String ()
-checkProduct lookupArg vc b shape = do
+checkProduct env vc b shape = do
   let d = vc.desc
+      lookupArg = env.scalar
       shift = maybe (BoundNat 0) BoundArg d.rowOffSlot
       rhs = reprElemTy d.rhs.repr
   S _ <- boundExtent lookupArg "rows" b.rows | Z => Right ()
@@ -444,28 +469,29 @@ checkProduct lookupArg vc b shape = do
           if validChunks c w (cast (S n))
             then Right () else Left "chunks must span the columns in signed i64"
         _ => Right ()
-      traverse_ (\t => checkDomain lookupArg "mask" t (rectangle (BoundNat 1) b.cols b.cols)) mask
+      traverse_ (\(i,t) => checkDomain env (AtSlot i) "mask" t (rectangle (BoundNat 1) b.cols b.cols)) mask
       Right count
     _ => Right b.cols
-  matrix "output" d.outTy b.rows output b.outPitch shift
+  matrix ResultBuffers "output" d.outTy b.rows output b.outPitch shift
   S _ <- boundExtent lookupArg "reduction" b.inner | Z => Right ()
-  matrix "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch shift
+  matrix (AtSlot d.lhs.bufSlot) "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch shift
   cols <- case shape of
     SecondSlice offset => do
       off <- boundExtent lookupArg "second slice" offset
       Right (BoundNat (off + S n))
     _ => Right b.cols
+  let port = AtSlot d.rhs.bufSlot
   case vc.rhsStorage of
-    RhsStrided True _ => matrix "rhs" rhs cols b.inner b.rhsPitch (BoundNat 0)
-    RhsStrided False _ => matrix "rhs" rhs b.inner cols b.rhsPitch (BoundNat 0)
-    RhsBlockedN width => checkDomain lookupArg "rhs" rhs (Interleaved cols b.inner width)
+    RhsStrided True _ => matrix port "rhs" rhs cols b.inner b.rhsPitch (BoundNat 0)
+    RhsStrided False _ => matrix port "rhs" rhs b.inner cols b.rhsPitch (BoundNat 0)
+    RhsBlockedN width => checkDomain env port "rhs" rhs (Interleaved cols b.inner width)
   where
-    matrix : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> AffineBound -> Either String ()
-    matrix name ty rows cols pitch shift = do
-      width <- boundExtent lookupArg name cols
-      Just p <- boundValue lookupArg pitch | Nothing => Right ()
+    matrix : StoragePort -> String -> Ty -> AffineBound -> AffineBound -> AffineBound -> AffineBound -> Either String ()
+    matrix port name ty rows cols pitch shift = do
+      width <- boundExtent env.scalar name cols
+      Just p <- boundValue env.scalar pitch | Nothing => Right ()
       if p < cast width then Left (name ++ " pitch smaller than row width")
-        else checkDomain lookupArg name ty (Pitched rows cols pitch 1 shift (BoundNat 0))
+        else checkDomain env port name ty (Pitched rows cols pitch 1 shift (BoundNat 0))
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
@@ -479,12 +505,12 @@ classify : FnGraph -> Either String KernelForm
 classify fg = case fg.regions of
   [_, _, _] => do
     let Right op = extractArray fg | Left err => Right (OtherForm err)
-    checkStorage (const (Right Nothing)) op.storage
+    checkStorage planning op.storage
     Right (ArrayForm op)
   _ :: _ :: _ :: _ :: _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
     let bounds = directBounds fg vc
-    traverse_ (\b => checkProduct (const (Right Nothing)) vc b SameWidth) bounds
+    traverse_ (\b => checkProduct planning vc b SameWidth) bounds
     Right (ProductForm vc seed bounds)
   _ => Right (OtherForm RejectNoContractionNest)
 

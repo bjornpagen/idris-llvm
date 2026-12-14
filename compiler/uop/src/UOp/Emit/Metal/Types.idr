@@ -257,12 +257,11 @@ record MetalState where
   linesRev      : List String
   varMap        : SM.SortedMap UOpId String
   emitted       : SS.SortedSet UOpId
-  views         : SM.SortedMap UOpId StridedView
   pendingJoins  : List PendingJoin
 
 public export
 initMetalState : MetalState
-initMetalState = MkMetalState [] SM.empty SS.empty SM.empty []
+initMetalState = MkMetalState [] SM.empty SS.empty []
 
 public export
 indentStr : Nat -> String

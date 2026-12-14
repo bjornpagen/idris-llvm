@@ -668,14 +668,13 @@ record PtxState where
   outBufReg      : String
   varMap         : SM.SortedMap UOpId String
   emitted        : SS.SortedSet UOpId
-  views          : SM.SortedMap UOpId StridedView
   sharedBufs     : SS.SortedSet UOpId
   pendingJoins   : List PendingJoin
   sfuUse         : PtxSfuUse
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SM.empty SS.empty [] NoApproxSfu
+initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SS.empty [] NoApproxSfu
 
 public export
 insn : String -> PtxState -> PtxState
@@ -903,7 +902,7 @@ public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
                    Either String (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
-  Address base off origins terms <- indexAddress (SM.lookup bufId st0.views) bufId ixIds
+  Address base off origins terms <- indexAddress (SM.lookup bufId ig.views) bufId ixIds
   (value, s1) <- toIdx64P ig off st0
   (idx, s2) <- if null origins && null terms then Right (value, s1) else do
     let (acc, x) = r64 s1

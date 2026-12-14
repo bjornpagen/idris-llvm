@@ -52,7 +52,7 @@ validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Li
 ||| Resolve actual argument values before dispatch. The shared thread bounds
 ||| alone do not enforce Ampere's smaller grid limits on y and z.
 public export
-evalPtxLaunchGrid : GpuKernelSpec -> (Nat -> Maybe Integer) -> Either String DispatchGrid
+evalPtxLaunchGrid : GpuKernelSpec -> List LaunchArg -> Either String DispatchGrid
 evalPtxLaunchGrid spec args = do
   ensure (spec.profile == HwPtxSm86) "PTX dispatch requires an sm_86 kernel"
   Right grid <- pure (evalLaunchGrid spec args) | Left err => Left (show err)
@@ -345,22 +345,22 @@ declareP label st = do
         let (r, s1) = allocS (paramClass pty) s
         pure (bindP arg.argId r s1)
 
-copyJumpArgsP : List (BlockArg, UOpId) -> PtxState -> Either String PtxState
-copyJumpArgsP [] st = Right st
-copyJumpArgsP ((arg, v) :: rest) st = case arg.argTy of
-  TUnit => copyJumpArgsP rest st
+copyJumpArgsP : IndexedGraph -> List (BlockArg, UOpId) -> PtxState -> Either String PtxState
+copyJumpArgsP _ [] st = Right st
+copyJumpArgsP ig ((arg, v) :: rest) st = case arg.argTy of
+  TUnit => copyJumpArgsP ig rest st
   ty => do
     pty <- parsePtxParamTy ty
     case pty of
       PParamPtr _ =>
-        ensure (not (SS.contains v st.sharedBufs) && isNothing (SM.lookup v st.views))
+        ensure (not (SS.contains v st.sharedBufs) && isNothing (SM.lookup v ig.views))
           "passing shared buffer or array view through jump is unsupported in PTX"
       PParamScalar _ => Right ()
     dest <- lookupRegP st arg.argId
     src <- lookupRegP st v
     let (tmp, s1) = allocS (paramClass pty) st
     -- Save on descent and write on return. All sources precede all writes.
-    s2 <- copyJumpArgsP rest (emitCopyParamP pty tmp src s1)
+    s2 <- copyJumpArgsP ig rest (emitCopyParamP pty tmp src s1)
     pure (emitCopyParamP pty dest tmp s2)
 
 emitShuffleP : IndexedGraph -> UOpNode -> ShuffleMode -> PtxState -> Either String PtxState
@@ -641,7 +641,6 @@ mutual
                 if rn.kind == RgnReduceBody && null rn.decls then Right s1
                   else Right (insn ("bra " ++ stepL ++ ";") s1)
               _ => Left "reduce body must terminate with single return value in PTX"
-      InstUnreachable True => Right (insn "trap;" st)
       InstSwitch arms defR =>
         case term.src of
           [sc] => do
@@ -658,7 +657,7 @@ mutual
           _ => Left "switch expects 1 scrutinee in PTX"
       InstJump targetR => do
         edge <- gpuJump ig rn (map fst activeLoops) st.pendingJoins targetR term.src
-        s1 <- copyJumpArgsP edge.moves st
+        s1 <- copyJumpArgsP ig edge.moves st
         case edge.transfer of
           EnterJoin => Right (insn ("bra L_join_r" ++ show targetR ++ ";") s1)
           RepeatLoop => do

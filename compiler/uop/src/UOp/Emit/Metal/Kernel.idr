@@ -232,7 +232,6 @@ mutual
             let [v] = term.src | _ => Left "missing Metal reduction result"
             let combine = acc ++ " = " ++ mslCombine op acc (nameOf st v) ++ ";"
             pure (finish rid (emitLine indent combine st))
-      InstUnreachable True => Right (emitLine indent "return;" st)
       InstSwitch arms defR =>
         case term.src of
           [sc] => do
