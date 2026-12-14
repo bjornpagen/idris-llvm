@@ -55,6 +55,16 @@ enum Phase {
     Ready,
 }
 
+impl Phase {
+    // The first terminal event holds the owner gate. A later driver
+    // failure cannot replace a cancellation committed during the wait.
+    fn stop(&mut self, why: Stop) {
+        if *self == Self::Running {
+            *self = Self::Draining(why);
+        }
+    }
+}
+
 // Only the task that started the operation may consume its result.
 // Suspension lends that right to the owner's completion queue.
 #[derive(Clone, Copy, PartialEq)]
@@ -154,11 +164,7 @@ impl Owner {
     }
 
     fn request(&mut self, slot: *mut Slot) {
-        unsafe {
-            if (*slot).phase == Phase::Running {
-                (*slot).phase = Phase::Draining(Stop::Cancel);
-            }
-        }
+        unsafe { (*slot).phase.stop(Stop::Cancel) }
         self.notify(slot);
     }
 }
@@ -409,7 +415,7 @@ unsafe extern "C" fn turn(raw: *const Progress, park: bool) -> bool {
 }
 
 #[inline(always)]
-unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> IoResult<Phase> {
+unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> Phase {
     let mut first = true;
     loop {
         let (phase, pending, driver, deadline) = endpoint.with(|owner| {
@@ -419,16 +425,21 @@ unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> IoResult
             (phase, pending, owner.driver, owner.timers.first().map(|pair| pair.0))
         });
         if phase != Phase::Running {
-            return Ok(phase);
+            return phase;
         }
         // A continuously self-waking child cannot starve sockets or timers.
-        if pending == 0 || !first {
-            readiness::wait(endpoint, driver, deadline, block && pending == 0)?;
+        if (pending == 0 || !first)
+            && let Err(error) = readiness::wait(endpoint, driver, deadline, block && pending == 0)
+        {
+            return endpoint.with(|_| unsafe {
+                (*target).phase.stop(Stop::Driver(error));
+                (*target).phase
+            });
         }
         let count = endpoint.with(|owner| owner.ready.len);
         unsafe { pass(endpoint, count) };
         if !block {
-            return Ok(endpoint.with(|_| unsafe { (*target).phase }));
+            return endpoint.with(|_| unsafe { (*target).phase });
         }
         first = false;
     }
@@ -512,8 +523,8 @@ unsafe extern "C" fn idris_rt_reactor_step(
                 return Err(libc::EPERM);
             }
             owner.drive = Drive::Busy;
-            if action == Action::Cancel && (*slot).phase == Phase::Running {
-                (*slot).phase = Phase::Draining(Stop::Cancel);
+            if action == Action::Cancel {
+                (*slot).phase.stop(Stop::Cancel);
             }
             Ok(slot)
         })
@@ -523,25 +534,19 @@ unsafe extern "C" fn idris_rt_reactor_step(
         Err(error) => return -error,
     };
     let endpoint = unsafe { &*here };
-    let result = unsafe { drive(endpoint, slot, action == Action::Wait) };
-    let status = match result {
-        Ok(Phase::Running) => 0,
-        result => {
-            let phase = result.unwrap_or(Phase::Draining(Stop::Cancel));
-            unsafe { retire(endpoint, slot, phase, output) };
-            match result {
-                Ok(Phase::Ready) => 1,
-                Ok(Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error))) => -error,
-                Err(error) => -error,
-                Ok(Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel)) => {
-                    if action == Action::Cancel { 0 } else { abi::CANCELLED }
-                }
-                Ok(Phase::Running) => fatal(),
-            }
-        }
-    };
+    let phase = unsafe { drive(endpoint, slot, action == Action::Wait) };
+    if phase != Phase::Running {
+        unsafe { retire(endpoint, slot, phase, output) };
+    }
     endpoint.with(|owner| owner.drive = Drive::Idle);
-    status
+    match phase {
+        Phase::Running => 0,
+        Phase::Ready => 1,
+        Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error)) => -error,
+        Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel) => {
+            if action == Action::Cancel { 0 } else { abi::CANCELLED }
+        }
+    }
 }
 
 unsafe extern "C" fn shutdown() {
