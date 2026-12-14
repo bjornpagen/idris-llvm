@@ -396,6 +396,7 @@ measureReuseMetrics fg = runST (\s => do
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
     writesOf : UOpNode -> Nat; writesOf n = case n.instr of InstReuse _ _ mk => minus (minus (length n.src) 1) (popcount64 mk); _ => Z
 
+public export
 SlotKey : Type
 SlotKey = (UOpId, Nat, Nat, Nat)
 
@@ -426,6 +427,7 @@ insCredit x xs@(y :: ys) = if x <= y then x :: xs else y :: insCredit x ys
 grant : UOpId -> Balance -> Balance
 grant u b = {owned $= insCredit u} b
 
+export
 projection : Definition -> Maybe SlotKey
 projection (Result (MkUOpNode _ _ _ _ [cell] (InstField sid cid fi))) = Just (cell,sid,cid,fi)
 projection _ = Nothing
@@ -438,19 +440,31 @@ record Grants where
   tag : SM.SortedMap UOpId KnownTag
   fieldAt : UOpId -> SlotKey -> Maybe UOpId
 
+public export
+record Origins where
+  constructor FromCall
+  tags : SM.SortedMap UOpId KnownTag
+  fields : SM.SortedMap UOpId SlotKey
+
+public export
+noOrigins : Origins
+noOrigins = FromCall SM.empty SM.empty
+
 noGrants : Grants
 noGrants = GrantsFor SM.empty (\_, _ => Nothing)
 
-grantsFor : Maybe LayoutTable -> FnGraph -> Either OwnershipError Grants
-grantsFor Nothing _ = Right noGrants
-grantsFor (Just layouts) fg = case filter shallow fg.nodes of
+grantsFor : Origins -> Maybe LayoutTable -> FnGraph -> Either OwnershipError Grants
+grantsFor _ Nothing _ = Right noGrants
+grantsFor origins (Just layouts) fg = case filter shallow fg.nodes of
   [] => Right noGrants
   resets => do
     Right order <- pure (indexSchedule fg)
       | Left e => Left (ErrUnverifiedCredit fg.root (show e))
-    let fields = foldl field SM.empty fg.nodes
+    let fields = foldl field (foldl add SM.empty (SM.toList origins.fields)) fg.nodes
+        available : UOpId -> UOpId -> Bool
+        available atId v = isJust (SM.lookup v origins.fields) || establishedBefore order v atId
         visible : UOpId -> SlotKey -> Maybe UOpId
-        visible atId k = case filter (\v => establishedBefore order v atId)
+        visible atId k = case filter (available atId)
                                      (fromMaybe [] (SM.lookup k fields)) of
           [v] => Just v
           _ => Nothing
@@ -459,9 +473,12 @@ grantsFor (Just layouts) fg = case filter shallow fg.nodes of
     shallow : UOpNode -> Bool
     shallow n = n.op == OpReset && hasFlagBit n.flags nfShallowReset
 
+    add : SM.SortedMap SlotKey (List UOpId) -> (UOpId, SlotKey) -> SM.SortedMap SlotKey (List UOpId)
+    add t (u, key) = SM.insert key (u :: fromMaybe [] (SM.lookup key t)) t
+
     field : SM.SortedMap SlotKey (List UOpId) -> UOpNode -> SM.SortedMap SlotKey (List UOpId)
     field t n = case projection (Result n) of
-      Just key => SM.insert key (n.nodeId :: fromMaybe [] (SM.lookup key t)) t
+      Just key => add t (n.nodeId, key)
       Nothing => t
 
     tagsFor : List UOpNode -> SM.SortedMap UOpId KnownTag
@@ -475,9 +492,24 @@ grantsFor (Just layouts) fg = case filter shallow fg.nodes of
       forEachST resets $ \n => case n.src of
         [x] => do
           kt <- inferKnownTagST layouts nodes args blocks height n.home x
-          whenJustST kt (\k => modifySTRef tags (SM.insert n.nodeId k))
+          whenJustST (kt <|> SM.lookup x origins.tags) (\k => modifySTRef tags (SM.insert n.nodeId k))
         _ => pure ()
       readSTRef tags
+
+-- Each restored word carries its original multiplicity, independently
+-- of the number of machine words used to represent it. A zero denotes
+-- a loan in a typed dispatcher slot. Charge a whole save at its terminal
+-- so a child projection and its owner are read in the same environment.
+public export
+record FrameRights where
+  constructor FrameRules
+  received : SM.SortedMap UOpId (Nat, Bool)
+  sent : SM.SortedMap UOpId (List (UOpId, Bool))
+  origins : Origins
+
+public export
+noFrameRights : FrameRights
+noFrameRights = FrameRules SM.empty SM.empty noOrigins
 
 record Ledger where
   constructor Accounts
@@ -487,14 +519,28 @@ record Ledger where
   reads : ReadCheck
   grants : Grants
   signatures : SM.SortedMap String FnSig
+  frames : FrameRights
 
 Own : Type -> Type
 Own = Either OwnershipError
 
+receive : Ledger -> UOpId -> Balance -> Balance
+receive l u b = case SM.lookup u l.frames.received of
+  Nothing => grant u b
+  Just (Z, _) => {pinned $= (u ::)} b
+  Just (k, present) => {owned $= add k, nonNull $= if present then (u ::) else id} b
+  where
+    add : Nat -> List UOpId -> List UOpId
+    add k [] = replicate k u
+    add k xs@(v :: vs) = if u <= v then replicate k u ++ xs else v :: add k vs
+
+slot : Ledger -> UOpId -> Maybe SlotKey
+slot l u = (denseLookup u l.defs >>= projection) <|> SM.lookup u l.frames.origins.fields
+
 borrowable : Ledger -> Balance -> UOpId -> Bool
 borrowable l b u = elem u b.owned || elem u b.pinned ||
   (not (isNil b.slots && isNil b.views) &&
-    case denseLookup u l.defs >>= projection of
+    case slot l u of
       Just k => elem k b.slots || elem k b.views
       Nothing => False)
 
@@ -503,7 +549,7 @@ debit l b u = do
   Just d <- pure (denseLookup u l.defs) | Nothing => Left (ErrUseAfterConsume u)
   if not (l.charges (defTy d)) || immortal d then Right b
     else if elem u b.owned then Right ({owned $= delete u, nonNull $= delete u, fact := NoCellFact} b)
-    else case projection d of
+    else case slot l u of
     Just k => if elem k b.slots then Right ({slots $= delete k, fact := NoCellFact} b)
               else Left (ErrUseAfterConsume u)
     Nothing => case d of
@@ -601,6 +647,8 @@ charge l before n = do
           Right (produce after)
         (InstHole HoleFill, _) => foldlM (debit l) stable n.src
         (InstHole _, _) => Right (produce stable)
+        (InstFrameOp FrameFieldLoad _, _) =>
+          if l.charges n.ty then Right (receive l u stable) else Right stable
         (InstLoad _, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
         (InstArrayBuild _ _, _) => Right (produce stable)
         (InstAlloc _, _) => Right (produce stable)
@@ -620,6 +668,7 @@ record Residual where
   constructor AfterCall
   credits : List UOpId
   logical : List SlotKey
+  present : List UOpId
 
 Sites : Type
 Sites = SM.SortedMap UOpId (List Residual)
@@ -636,6 +685,12 @@ data CallCredits : (0 g : FnGraph) -> Type where
 export
 destinationPair : CallCredits g -> Maybe (UOpId, UOpId)
 destinationPair (Saved g _) = workerPair g
+
+export
+presentAt : CallCredits g -> UOpId -> UOpId -> Bool
+presentAt (Saved _ sites) site u = case SM.lookup site sites of
+  Just states@(_ :: _) => all (\b => elem u b.present) states
+  _ => False
 
 export
 remainingCredit : CallCredits g -> UOpId -> UOpId -> Either OwnershipError Nat
@@ -678,7 +733,7 @@ bindArgument : Ledger -> Balance -> BlockArg -> Own Balance
 bindArgument l b a =
   if a.argMode == Borrow then
     if isStrictlyLinearTy a.argTy then Left (ErrConsumeBorrowed a.argId) else Right b
-    else Right (if l.charges a.argTy then grant a.argId b else b)
+    else Right (if l.charges a.argTy then receive l a.argId b else b)
 
 finish : RegionId -> Balance -> Own ()
 finish rid b = case b.owned of
@@ -711,12 +766,12 @@ walk l depth headers rid entry seen = do
           case (t.instr, t.src) of
             (InstReturn, _) => do
               rest <- foldlM (debit l) end t.src
-              _ <- finish rid rest
+              _ <- discharge t rest
               Right next
             (InstTailCall _ name, _) => do
               modes <- callModes l t.nodeId name
               rest <- transfer l end modes t.src
-              _ <- finish rid rest
+              _ <- discharge t rest
               Right next
             (InstSwitch arms def, [sc]) =>
               foldlM (\acc, (dest, fact) => walk l less more dest (arm end sc fact) acc)
@@ -729,6 +784,16 @@ walk l depth headers rid entry seen = do
             (InstCrash _ _, _) => Right next
             _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
   where
+    move : Balance -> (UOpId, Bool) -> Own Balance
+    move b (u, present) =
+      if present && not (elem u b.nonNull) then Left (ErrDropTokenNotNonNull u u)
+      else debit l b u
+
+    discharge : UOpNode -> Balance -> Own ()
+    discharge t b = case SM.lookup t.nodeId l.frames.sent of
+      Nothing => finish rid b
+      Just us => do final <- foldlM move b us; finish rid final
+
     binding : UOpId -> Own UOpNode
     binding u = case denseLookup u l.defs of
       Just (Result n) => Right n
@@ -750,17 +815,17 @@ walk l depth headers rid entry seen = do
         walk l less [] child initial acc) visited (childRegionsOfNode n)
       let recordCall : Sites -> Sites
           recordCall sites =
-            let b = AfterCall after.owned after.slots in
+            let b = AfterCall after.owned after.slots after.nonNull in
             SM.insert u (b :: fromMaybe [] (SM.lookup u sites)) sites
       Right (after, if n.op == OpCall then {sites $= recordCall} next else next)
 
-checkBalance : ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
+checkBalance : FrameRights -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
                (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
-checkBalance reads managed layouts sigs fg ok = do
-  grants <- grantsFor layouts fg
+checkBalance rights reads managed layouts sigs fg ok = do
+  grants <- grantsFor rights.origins layouts fg
   let defs = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
       ledger = Accounts defs (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
-                        reads grants sigs
+                        reads grants sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
   Right (Saved fg seen.sites)
 
@@ -769,7 +834,7 @@ verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String Fn
 verifyPerceusWith reads managed ph sigs fg =
   if phaseOrd ph < phaseOrd PhPostMemory then Right () else do
     ok <- standalone fg
-    _ <- checkBalance reads managed Nothing sigs fg ok
+    _ <- checkBalance noFrameRights reads managed Nothing sigs fg ok
     Right ()
 
 export
@@ -787,6 +852,13 @@ verifySpecializations prepare transfers layouts m linked =
     inspect sigs fg ok = do
       let managed = \t => isTrackedLayoutTy t layouts
           reads = prepare managed fg
-      cs <- checkBalance reads managed (Just layouts) sigs fg ok
+      cs <- checkBalance noFrameRights reads managed (Just layouts) sigs fg ok
       _ <- transfers reads sigs fg
       Right cs
+
+export
+verifyRestored : FrameRights -> ReadCheck -> LayoutTable -> SM.SortedMap String FnSig ->
+                 (fg : FnGraph) -> (0 ok : Destinations fg) -> Either OwnershipError ()
+verifyRestored rights reads table sigs fg ok = do
+  _ <- checkBalance rights reads (\t => isTrackedLayoutTy t table) (Just table) sigs fg ok
+  Right ()

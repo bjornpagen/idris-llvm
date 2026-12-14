@@ -60,6 +60,21 @@ destinationMask layouts sid cid i ty = do
 -- destination together. Neither part may be observed by general code.
 data Scope = Entry | Local RegionId UOpId UOpId | Worker UOpId UOpId
 
+-- A split can forward a destination through a wrapper call, suspend the
+-- pair in one checked frame, or bind it in a different parameter order.
+public export
+record Handoff where
+  constructor Handover
+  resume : Maybe (UOpId, UOpId)
+  saved : SM.SortedMap UOpId (UOpId, UOpId)
+  wrapper : Maybe UOpId
+  restored : List UOpId
+  exits : Maybe (String, String)
+
+public export
+localOnly : Handoff
+localOnly = Handover Nothing SM.empty Nothing [] Nothing
+
 current : Scope -> Maybe UOpId
 current Entry = Nothing
 current (Local _ _ h) = Just h
@@ -85,6 +100,7 @@ record Body where
   scope : Scope
   nodes : DenseIndex (UOpNode, Nat)
   workers : SM.SortedMap String Ty
+  handoff : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
 instruction b u = maybe (Left (ErrUnverifiedCredit u "missing destination instruction")) Right
@@ -104,8 +120,9 @@ step b active state u = do
         then Right (Fresh n) else invalid
     (Fresh cell, InstHole (HoleField i), [c]) => do
       InstCon sid cid mask <- pure cell.instr | _ => invalid
-      if c == cell.nodeId && uses == 1 && n.ty == THolePtr result &&
-         cell.ty == TSum sid && destinationMask b.layouts sid cid i result == Just mask
+      THolePtr payload <- pure n.ty | _ => invalid
+      if c == cell.nodeId && uses == 1 && (isJust b.handoff || payload == result) &&
+         cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
         then Right (Open cell u) else invalid
     (_, InstHole HoleFill, [h, v]) => do
       True <- pure (active && current b.scope == Just h && ordinary b.scope [v]) | False => invalid
@@ -118,6 +135,16 @@ step b active state u = do
       _ => invalid
     (_, InstHole HoleTake, [h]) => Left (ErrPrematureHoleTake h)
     (_, InstHole _, _) => invalid
+    (Clear, InstFrameOp FrameFieldStore _, _) =>
+      if safe then Right Clear else do
+        (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
+        Just region <- pure (lookupRegion n.home b.graph.regions) | Nothing => invalid
+        if SM.lookup region.term row.saved == Just (root, cursor) then Right Clear else invalid
+    (Clear, InstCall _ name, r :: h :: rest) =>
+      if safe then Right Clear else do
+        (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
+        if row.wrapper == Just u && map fst row.exits == Just name &&
+           root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
     _ => case state of
       Clear => if safe then Right Clear else invalid
       Open cell next =>
@@ -135,10 +162,16 @@ finish b active state t =
     (True, Worker root _, InstReturn, Filled, [v]) => root == v
     (True, Local label _ h, InstJump dest, _, next :: rest) =>
       dest == label && forwards h next && clean rest
-    (True, Worker root h, InstTailCall _ name, _, r :: next :: rest) =>
-      name == b.graph.fnName && r == root && forwards h next && clean rest
+    (True, Worker root h, InstTailCall _ name, _, xs) =>
+      case (b.handoff, state, xs) of
+        (Just row, Clear, _) => case SM.lookup t.nodeId row.saved of
+          Just p => p == (root, h) && clean xs
+          Nothing => direct root h name xs
+        (Just row, Filled, [r]) => r == root && map snd row.exits == Just name
+        _ => direct root h name xs
+    (True, Worker _ _, InstReturn, Clear, _) => isJust (b.handoff >>= wrapper)
     (True, Entry, InstTailCall _ name, Open cell field, r :: next :: rest) =>
-      SM.lookup name b.workers == Just b.graph.retTy && r == cell.nodeId && next == field
+      SM.lookup name b.workers == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
     (False, _, _, Clear, _) => clean t.src
@@ -151,17 +184,30 @@ finish b active state t =
       Advanced dest => dest == next
       _ => False
 
+    direct : UOpId -> UOpId -> String -> List UOpId -> Bool
+    direct root h name (r :: next :: rest) =
+      name == maybe b.graph.fnName fst (b.handoff >>= exits)
+        && r == root && forwards h next && ordinary b.scope rest
+    direct _ _ _ _ = False
+
 isHole : Ty -> Bool
 isHole (THolePtr _) = True
 isHole _ = False
 
 export
+workerInput : FnGraph -> Maybe (Ty, (UOpId, UOpId))
+workerInput fg = do
+  root <- lookupRegion fg.root fg.regions
+  r :: h :: _ <- pure root.args | _ => Nothing
+  guard (r.argMode == Owned && argSpec h == (THolePtr r.argTy, Owned))
+  pure (r.argTy, r.argId, h.argId)
+
+export
 workerPair : FnGraph -> Maybe (UOpId, UOpId)
 workerPair fg = do
-  root <- lookupRegion fg.root fg.regions
-  (r :: h :: _) <- Just root.args | _ => Nothing
-  guard (argSpec r == (fg.retTy, Owned) && argSpec h == (THolePtr fg.retTy, Owned))
-  pure (r.argId, h.argId)
+  (ty, pair) <- workerInput fg
+  guard (ty == fg.retTy)
+  pure pair
 
 scopeOf : String -> FnGraph -> DenseIndex (UOpNode, Nat) -> Check Scope
 scopeOf entry fg nodes = do
@@ -186,8 +232,8 @@ scopeOf entry fg nodes = do
     (_, [], _) => Right Entry
     _ => invalid
 
-inspect : LayoutTable -> String -> SM.SortedMap String Ty -> FnGraph -> Check ()
-inspect layouts entry workers fg = do
+inspect : LayoutTable -> String -> SM.SortedMap String Ty -> Maybe Handoff -> FnGraph -> Check ()
+inspect layouts entry workers lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
         rs <- fromListNatMap (length fg.regions) (map (\r => (r.rgnId, r)) fg.regions)
@@ -195,10 +241,16 @@ inspect layouts entry workers fg = do
         nodes <- mapListST (\n => do count <- readIdTableOr uses n.nodeId 0; pure (n, count)) fg.nodes
         blocks <- mapListST (\r => do active <- testBitST returns r.rgnId; pure (r, active)) fg.regions
         pure (denseFromKeyed (nodeId . fst) nodes, blocks))
-  scope <- scopeOf entry fg ns
-  let b = InBody layouts fg scope ns workers
+  scope <- case lifted of
+    Nothing => scopeOf entry fg ns
+    Just row => case row.resume <|> map snd (workerInput fg) of
+      Just (r, h) => Right (Worker r h)
+      Nothing => scopeOf entry fg ns
+  let b = InBody layouts fg scope ns workers lifted
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
+    InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
+      then Left (ErrUnverifiedCredit n.nodeId "unpaired destination load") else Right ()
     _ => if isHole n.ty || (floatingRecipe n && not (ordinary scope n.src))
            then Left (ErrUnverifiedCredit n.nodeId "destination escapes its scope")
            else Right ()) () fg.nodes
@@ -227,7 +279,16 @@ needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
 export
 data Destinations : (0 g : FnGraph) -> Type where
   Closed : (0 none : needs g = False) -> Destinations g
-  Checked : (0 ok : inspect table entry privateFns g = Right ()) -> Destinations g
+  Checked : (0 ok : inspect table entry privateFns lifted g = Right ()) -> Destinations g
+
+export
+relocated : LayoutTable -> SM.SortedMap String Ty -> Handoff -> (g : FnGraph) ->
+            Either OwnershipError (Destinations g)
+relocated table workers row g with (needs g) proof none
+  _ | False = Right (Closed none)
+  _ | True with (inspect table "" workers (Just row) g) proof ok
+    _ | Left err = Left err
+    _ | Right () = Right (Checked ok)
 
 export
 standalone : (g : FnGraph) -> Either OwnershipError (Destinations g)
@@ -251,7 +312,7 @@ verifyDestinations layouts m linked check =
     verify : SM.SortedMap String Ty -> (g : FnGraph) -> Check (p g)
     verify workers g with (needs g) proof none
       _ | False = check g (Closed none)
-      _ | True with (inspect layouts m.entryName workers g) proof ok
+      _ | True with (inspect layouts m.entryName workers Nothing g) proof ok
         _ | Left err = Left err
         _ | Right () = check g (Checked ok)
 

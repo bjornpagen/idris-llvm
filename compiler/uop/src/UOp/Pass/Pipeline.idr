@@ -277,7 +277,7 @@ lowerFrames target imports plan = do
   (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts credits)
   linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames.sums frames.fns)
   let verified = MkVerifiedModule frames linked
-  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts frames linked loans)
+  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
   Right (verified, ts, fs)
 

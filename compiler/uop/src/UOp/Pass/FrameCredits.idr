@@ -8,9 +8,11 @@ import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
 import Data.SortedSet as SS
+import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -21,6 +23,7 @@ import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
 
+%hide Linear.ST.(>>)
 %default total
 
 Check : Type -> Type
@@ -32,6 +35,8 @@ record View where
   nodes : DenseIndex UOpNode
   blocks : DenseIndex RegionNode
   cases : SM.SortedMap Integer RegionId
+  depth : Nat
+  resets : Bool
 
 index : FnGraph -> View
 index g =
@@ -41,7 +46,7 @@ index g =
       keys = case root >>= (\r => denseLookup r.term nodes) of
         Just (MkUOpNode _ _ _ _ _ (InstSwitch arms _)) => SM.fromList arms
         _ => SM.empty
-  in Indexed g nodes blocks keys
+  in Indexed g nodes blocks keys (length g.regions) (any (\n => n.op == OpReset) g.nodes)
 
 node : View -> UOpId -> Maybe UOpNode
 node g u = denseLookup u g.nodes
@@ -156,9 +161,11 @@ route gs a = do
 record Coverage where
   constructor Covered
   checked : SS.SortedSet UOpId
+  rights : FrameRights
+  passed : Handoff
 
 empty : Coverage
-empty = Covered SS.empty
+empty = Covered SS.empty noFrameRights localOnly
 
 Claims : Type
 Claims = SM.SortedMap String Coverage
@@ -169,11 +176,142 @@ update name add all = SM.insert name (add (fromMaybe empty (SM.lookup name all))
 seen : List UOpId -> Coverage -> Coverage
 seen us c = {checked $= \set => foldl (flip SS.insert) set us} c
 
-recordSite : SM.SortedMap String View -> Claims -> Activation -> Check Claims
-recordSite graphs all a = do
+-- A frame slot takes a whole value even when several references to
+-- that value are live. The number of real references is conserved,
+-- including the non-null fact for a shallow RESET crossing the call.
+Amount : Type
+Amount = (Nat, Bool)
+
+receive : List UOpId -> List Amount -> Coverage -> Coverage
+receive ids counts c =
+  let add = \m, (u, n) => SM.insert u n m
+  in {rights.received $= \m => foldl add m (zip ids counts)} c
+
+send : UOpId -> List UOpId -> List Amount -> Coverage -> Coverage
+send term ids counts c =
+  let moved = concatMap (\(u, k, hot) => replicate k (u, hot)) (zip ids counts)
+  in {rights.sent $= SM.insert term moved} c
+
+Sources : Type
+Sources = SM.SortedMap String (g : FnGraph ** CallCredits g)
+
+amounts : Sources -> Activation -> Check (List Amount)
+amounts sources a = case a.continuation of
+  Sentinel => Right (map result a.fields)
+  _ => do
+    Just (_ ** cs) <- pure (SM.lookup a.original sources)
+      | Nothing => Left (ErrUnverifiedCredit a.site "missing suspension source")
+    traverse (saved cs) a.fields
+  where
+    result : Capture -> Amount
+    result f = case f.role of Held _ => (1, False); _ => (0, False)
+
+    saved : CallCredits g -> Capture -> Check Amount
+    saved cs f = case f.role of
+      Plain => Right (0, False)
+      role => do
+        k <- remainingCredit cs a.callId f.source
+        let expected = case role of Held n => n; _ => 0
+        if k /= expected || (k == 0 && slotMode role == Owned)
+          then Left (ErrUnverifiedCredit f.source "frame slot changed reference count")
+          else Right (k, presentAt cs a.callId f.source)
+
+-- A worker returns through the dispatcher for its own result type.
+-- Its continuation may have an unrelated name and parameter order.
+Targets : Type
+Targets = SM.SortedMap String (String, String)
+
+target : SM.SortedMap String View -> Activation -> Maybe (String, String, String)
+target graphs a = do
+  Sentinel <- pure a.continuation | _ => Nothing
+  g <- SM.lookup a.caller graphs
+  _ <- workerPair g.graph
+  n <- node g a.site
+  InstCall _ name <- pure n.instr | _ => Nothing
+  pure (a.caller, name, a.dispatch)
+
+destinations : Targets -> Activation -> Route -> Claims -> Check Claims
+destinations targets a r all = case (a.continuation, a.destinations) of
+  (Sentinel, []) => case SM.lookup a.caller targets of
+    Nothing => Right all
+    Just ends => Right $ update (fst ends) (\c => {passed.exits := Just ends} c)
+                       $ update a.caller (\c => {passed.wrapper := Just a.site, passed.exits := Just ends} c) all
+  (_, []) => Right all
+  (Continue name, [(owner, cursor)]) => do
+    Just ends <- pure (SM.lookup a.original targets) | Nothing => bad
+    let move : List UOpId -> Maybe (UOpId, UOpId)
+        move ids = let renamed = zip (map (.source) a.fields) ids
+                   in [| MkPair (lookup owner renamed) (lookup cursor renamed) |]
+    Just pair <- pure (move a.actuals) | Nothing => bad
+    Just (_, h) <- pure (move a.loads) | Nothing => bad
+    Just incoming <- pure (move r.params) | Nothing => bad
+    Right $ update a.caller (\c => {passed.saved $= SM.insert a.site pair} c)
+          $ update a.dispatch (\c => {passed.restored $= (h ::)} c)
+          $ update name (\c => {passed.resume := Just incoming, passed.exits := Just ends} c) all
+  _ => bad
+  where
+    bad : Check Claims
+    bad = Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site "broken frame destination"))
+
+-- A shallow reset after resumption may rely on a tag selected before
+-- suspension. Recover only facts established at the original call and
+-- rename both ends of a FIELD together. No credit is created here.
+originOf : SM.SortedMap String View -> Activation -> Maybe String
+originOf graphs a = do
+  Continue name <- pure a.continuation | _ => Nothing
+  g <- SM.lookup name graphs
+  guard g.resets
+  pure a.original
+
+inherit : LayoutTable -> SM.SortedMap String View -> Activation -> Route -> Coverage -> Coverage
+inherit layouts origins a r c = case SM.lookup a.original origins of
+  Nothing => c
+  Just g => case node g a.callId of
+    Nothing => c
+    Just site =>
+      let row = zip a.fields r.params
+          names = SM.fromList (zip (map (.source) a.fields) r.params)
+          fields = SM.fromList (mapMaybe (project g names) row)
+          tags = SM.fromList (mapMaybe (tag g site.home) row)
+      in {rights.origins := FromCall tags fields} c
+  where
+    project : View -> SM.SortedMap UOpId UOpId -> (Capture, UOpId) -> Maybe (UOpId, SlotKey)
+    project g names (f, u) = do
+      n <- node g f.source
+      (x, rest) <- projection (Result n)
+      owner <- SM.lookup x names
+      pure (u, owner, rest)
+
+    tag : View -> RegionId -> (Capture, UOpId) -> Maybe (UOpId, KnownTag)
+    tag g region (f, u) = do
+      TSum sid <- pure f.ty | _ => Nothing
+      si <- findSum sid layouts
+      cid <- runST (\s => findKnownCtorIdST {s} si (\v => pure (node g v))
+                         (\k => pure (denseLookup k g.blocks)) g.depth region f.source)
+      known <- mkKnownTag layouts sid cid
+      pure (u, known)
+
+recordSite : LayoutTable -> Sources -> Targets -> SM.SortedMap String View -> SM.SortedMap String View ->
+             Claims -> Activation -> Check Claims
+recordSite layouts sources targets graphs origins all a = do
   Just r <- pure (route graphs a)
     | Nothing => Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site "invalid frame save or restore"))
-  Right (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all))
+  counts <- amounts sources a
+  start <- destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all))
+  case a.continuation of
+    Sentinel =>
+      Right (update a.caller (receive a.loads counts)
+            (update a.dispatch (send r.exitId a.actuals counts) start))
+    action => do
+      let saved = update a.caller (send a.site a.actuals counts) start
+          restored = update a.dispatch (receive a.loads counts) saved
+      case action of
+        Continue target => do
+          -- A normal Owned transfer already pays one credit per actual.
+          let extra = map (\(k, _) => (minus k 1, False)) counts
+          Right (update target (inherit layouts origins a r . receive r.params counts)
+                (update a.dispatch (send r.exitId a.loads extra) restored))
+        _ => Right restored
 
 participating : Activation -> List String
 participating a = a.caller :: a.dispatch :: case a.continuation of
@@ -181,20 +319,29 @@ participating a = a.caller :: a.dispatch :: case a.continuation of
   _ => []
 
 export
-verifyFrameCredits : (layouts : LayoutTable) -> (m : UIRModule) ->
+verifyFrameCredits : (layouts : LayoutTable) -> Counted originalGraph -> (m : UIRModule) ->
                      (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) ->
                      FrameLoans m layouts -> Either OwnershipError ()
-verifyFrameCredits layouts m linked loans = do
+verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
+      inputs = countedRows counted
+      sources = SM.fromList (map (\pair@(g ** _) => (g.fnName, pair)) inputs)
+      sigs = indexSignatures (map graphSignature m.fns)
+      workers = SM.fromList (mapMaybe (\g => map (\(t, _) => (g.fnName, t)) (workerInput g)) m.fns)
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
                                 then Just (g.fnName, index g) else Nothing) m.fns)
-  claims <- foldlM (recordSite graphs) SM.empty rows
-  verifyFrameTransfersWith (audit claims) layouts m loans
+      need = SS.fromList (mapMaybe (originOf graphs) rows)
+      targets = SM.fromList (mapMaybe (target graphs) rows)
+      origins = SM.fromList (mapMaybe (\(g ** _) => if SS.contains g.fnName need
+                                 then Just (g.fnName, index g) else Nothing) inputs)
+  claims <- foldlM (recordSite layouts sources targets graphs origins) SM.empty rows
+  verifyFrameTransfersWith (audit sigs workers claims) layouts m loans
   where
-    audit : Claims -> FnGraph -> ReadCheck -> Check ()
-    audit claims g reads =
-      let rights = fromMaybe empty (SM.lookup g.fnName claims)
-      in case find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId rights.checked)) g.nodes of
-        Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
-        Nothing => Right ()
+    audit : SM.SortedMap String FnSig -> SM.SortedMap String Ty -> Claims -> FnGraph -> ReadCheck -> Check ()
+    audit sigs workers claims g reads = do
+      let c = fromMaybe empty (SM.lookup g.fnName claims)
+      Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
+        | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
+      ok <- relocated layouts workers c.passed g
+      verifyRestored c.rights reads layouts sigs g ok
