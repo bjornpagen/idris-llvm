@@ -818,8 +818,25 @@ emitConsed r key st = case lookupScope key st.scopes of
     in (u, False, { nextNode := S u, nodesRev $= (recipeNode u r key ::),
                     scopes $= insertScope key u } st)
 
-executeBinding : Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, Bool, BuildState)
-executeBinding t r ss ins st = let (u, next) = allocNode 0 t r ss ins st in (u, True, next)
+-- The internal intern operation can leave the builder unchanged or add
+-- exactly the requested recipe. Only the erased state is observable here.
+public export
+0 recipeState : RegionId -> PureKey -> BuildState -> BuildState
+recipeState r k st = snd (snd (emitConsed r k st))
+
+export
+0 onRecipeState : (r : RegionId) -> (k : PureKey) -> (st : BuildState) ->
+                  (p : BuildState -> Type) -> p st ->
+                  p (MkBuildState (S st.nextNode) st.nextRgn (recipeNode st.nextNode r k :: st.nodesRev)
+                                  st.rgnsRev (insertScope k st.nextNode st.scopes)) ->
+                  p (recipeState r k st)
+onRecipeState r k (MkBuildState nn nr ns rs sc) p hit miss with (lookupScope k sc)
+  _ | Just _ = hit
+  _ | Nothing = miss
+
+public export
+scheduledResult : (UOpId, BuildState) -> (UOpId, Bool, BuildState)
+scheduledResult (u, next) = (u, True, next)
 
 public export
 lowerBinding : RegionId -> Env ctx UOpId -> Binding tenv ctx gctx t -> BuildState -> (UOpId, Bool, BuildState)
@@ -839,30 +856,30 @@ lowerBinding r env (EAluDiv op a v1 v2) st =
 lowerBinding r env (ECast {a} cop v resTy) st =
   let u = lookupVar env v
   in if scalarCast a resTy then emitConsed r (PKCast cop resTy u) st
-     else executeBinding resTy r [u] (InstCast cop) st
+     else scheduledResult (allocNode 0 resTy r [u] (InstCast cop) st)
 lowerBinding r env (EWhere a vc vt vf) st =
   let c = lookupVar env vc
       t = lookupVar env vt
       f = lookupVar env vf
-  in if isManagedTy a then executeBinding a r [c,t,f] InstWhere st
+  in if isManagedTy a then scheduledResult (allocNode 0 a r [c,t,f] InstWhere st)
      else emitConsed r (PKWhere a c t f) st
 lowerBinding r env (EFieldVal sid cid fidx fty v) st =
   let u = lookupVar env v
-  in executeBinding fty r [u] (InstField sid cid fidx) st
+  in scheduledResult (allocNode 0 fty r [u] (InstField sid cid fidx) st)
 lowerBinding r env (ETag v) st =
   let u = lookupVar env v
-  in executeBinding (TInt W32 Unsigned) r [u] InstTag st
+  in scheduledResult (allocNode 0 (TInt W32 Unsigned) r [u] InstTag st)
 lowerBinding r env (EArrayIndex a arr idxs) st =
   let ua = lookupVar env arr
       us = lookupVectVars env idxs
-  in executeBinding a r (ua :: us) InstArrayIndex st
+  in scheduledResult (allocNode 0 a r (ua :: us) InstArrayIndex st)
 lowerBinding r env (EArrayView a arr outRank off exts strs) st =
   let ua = lookupVar env arr
       uo = lookupVar env off
       ue = lookupVectVars env exts
       us = lookupVectVars env strs
       allSrc = ua :: uo :: (ue ++ us)
-  in executeBinding (TArray outRank a) r allSrc (InstArrayView outRank) st
+  in scheduledResult (allocNode 0 (TArray outRank a) r allSrc (InstArrayView outRank) st)
 
 public export
 instInvalidatesHeapReads : Instruction -> Bool
@@ -875,6 +892,7 @@ instInvalidatesHeapReads (InstExtCall sid nm) =
   maybe True (extSymInvalidatesHeapReads . builtinExtSym) (resolveBuiltinSym sid nm)
 instInvalidatesHeapReads ins = retainsInSlot ins || opInvalidatesHeapReads (instructionOp ins)
 
+public export
 allocParamsEnv : (ps : List (Ty, OwnershipMode)) -> BuildState ->
                  (List BlockArg, Env (map Builtin.fst ps) UOpId, BuildState)
 allocParamsEnv [] st = ([], ENil, st)
@@ -883,6 +901,7 @@ allocParamsEnv ((t, m) :: rest) st =
       (us, envRest, st2) = allocParamsEnv rest ({nextNode := S u} st)
   in (MkBlockArg u t m :: us, ECons u envRest, st2)
 
+public export
 allocUniform : OwnershipMode -> (ts : List Ty) -> BuildState ->
                (List BlockArg, Env ts UOpId, BuildState)
 allocUniform _ [] st = ([], ENil, st)

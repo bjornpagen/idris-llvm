@@ -1147,6 +1147,28 @@ evalValue nd vs h = case (nd.instr, vs) of
     let (exts, strs) = splitAt rk rest in evalArrayViewVal base off exts strs
   _ => evalPureNode nd vs
 
+public export
+0 observeChoice : Val -> Val -> Val -> Either MachineFault Val
+observeChoice (VBool b) x y = Right (if b then x else y)
+observeChoice _ _ _ = Left (FaultTypeError "expected a boolean")
+
+||| The binding lemma observes the value at its original evaluation point.
+||| In particular, projections consult the same heap as the flat evaluator.
+public export
+0 observeBinding : Binding tenv ctx gctx t -> Env ctx Val -> Heap -> Either MachineFault Val
+observeBinding (EConst c) _ _ = Right (constToVal c)
+observeBinding (EAluUnary op v _) env _ = evalAlu op [lookupVar env v]
+observeBinding (EAluBin op x y _) env _ = evalAlu op [lookupVar env x, lookupVar env y]
+observeBinding (EAluDiv op _ x y) env _ = evalAlu op [lookupVar env x, lookupVar env y]
+observeBinding (ECast op v t) env _ = evalCast op t (lookupVar env v)
+observeBinding (EWhere a c x y) env _ =
+  observeChoice (lookupVar env c) (lookupVar env x) (lookupVar env y)
+observeBinding (ETag v) env h = evalTagVal (lookupVar env v) h
+observeBinding (EFieldVal _ _ i _ v) env h = evalFieldVal i (lookupVar env v) h
+observeBinding (EArrayIndex _ xs ix) env h = evalArrayIndexVal (lookupVar env xs) (lookupVectVars env ix) h
+observeBinding (EArrayView _ xs _ off sizes strides) env _ =
+  evalArrayViewVal (lookupVar env xs) (lookupVar env off) (lookupVectVars env sizes) (lookupVectVars env strides)
+
 evalBinding : UOpNode -> List (Ty, Val) -> Heap -> Either MachineFault (Val, Heap)
 evalBinding nd operands h = case viewBufferAccess nd.instr nd.ty operands of
   Just access => evalAccess access h

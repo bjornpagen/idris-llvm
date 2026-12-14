@@ -1,9 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Universal machine-checked soundness proofs for `lowerToArena` (phase
-||| discipline, trusted-unreachable preservation, unique node and region IDs,
-||| well-formed root region) and `UOp.Rewrite` (constant folding and
-||| strengthening semantic preservation over all `PureExpr`s).
+||| Scope and phase invariants of the arena builder. Binding proofs hold
+||| at a fixed heap and make no claim about deleting a computation.
 module UOp.LowerProofs
 
 import Data.Bits
@@ -154,53 +152,112 @@ noDestinationMask ph absent FINil = Refl
 noDestinationMask ph absent (FIVal _ rest) = rewrite noDestinationMask ph absent rest in Refl
 noDestinationMask ph absent (FIHole {ok} _ _) = absurd (trans (sym absent) ok)
 
--- Node invariants and strictly descending node IDs
+-- Record arguments in stack order within a block. Nested bodies can
+-- allocate more IDs while their owning region is still being built.
+public export
+argumentIds : List RegionNode -> List Nat
+argumentIds [] = []
+argumentIds (r :: rs) = reverse (map (.argId) r.args) ++ argumentIds rs
 
 public export
-NodeTrustedUnreachable : UOpNode -> Type
-NodeTrustedUnreachable nd =
-  case nd.arg of
-    ArgUnreachable False => Void
-    _                    => ()
+definitionIds : FnGraph -> List Nat
+definitionIds fg = map (.nodeId) fg.nodes ++ argumentIds fg.regions
 
-public export
-record NodeOk (ph : Phase) (nd : UOpNode) where
-  constructor MkNodeOk
-  phaseOk : allowedInPhase ph nd.op = True
-  unrOk   : NodeTrustedUnreachable nd
+record Fresh (n : Nat) (xs : List Nat) where
+  constructor Supply
+  below : All (\x => LT x n) xs
+  distinct : NoDupNat xs
 
-public export
-data NodeIdsBelow : Nat -> List UOpNode -> Type where
-  NIBNil  : NodeIdsBelow hi []
-  NIBCons : LTE (S nd.nodeId) hi -> NodeIdsBelow nd.nodeId nds -> NodeIdsBelow hi (nd :: nds)
+-- The same operation reserves an instruction and a block argument.
+-- The partition is arbitrary, so later spine order is immaterial.
+insertFresh : {n : Nat} -> {ys : List Nat} -> (xs : List Nat) ->
+              Fresh n (xs ++ ys) -> Fresh (S n) (xs ++ (n :: ys))
+insertFresh [] (Supply bound unique) =
+  Supply (reflexive :: allWeaken (\_, p => lteSuccRight p) bound)
+         (NDCons (absent bound) unique)
+  where
+    absent : All (\i => LT i n) zs -> NotInNat n zs
+    absent [] = NINil
+    absent (p :: ps) = NICons (gtNotEq p) (absent ps)
+insertFresh (x :: xs) (Supply (p :: ps) (NDCons q qs)) =
+  let s = insertFresh {ys} xs (Supply ps qs)
+  in Supply (lteSuccRight p :: s.below) (NDCons (keep xs q) s.distinct)
+  where
+    keep : (front : List Nat) -> NotInNat x (front ++ ys) -> NotInNat x (front ++ (n :: ys))
+    keep [] rest = NICons (ltNotEq p) rest
+    keep (_ :: rest) (NICons neq others) = NICons neq (keep rest others)
 
-nibToAllLt : {hi : Nat} -> {nds : List UOpNode} -> NodeIdsBelow hi nds -> All (\nd => LTE (S nd.nodeId) hi) nds
-nibToAllLt {nds = []} NIBNil = []
-nibToAllLt {nds = _ :: _} (NIBCons lt rest) =
-  lt :: allWeaken (\_, p => transitive p (lteSuccLeft lt)) (nibToAllLt rest)
+pending : List BlockArg -> List Nat -> List Nat
+pending ps stack = reverseOnto stack (map (.argId) ps)
 
-public export
-nibImpliesNoDup : {nds : List UOpNode} -> NodeIdsBelow hi nds -> NoDupNat (map (.nodeId) nds)
-nibImpliesNoDup {nds = []} NIBNil = NDNil
-nibImpliesNoDup {nds = nd :: restNds} (NIBCons _ rest) =
-  NDCons (notInFromLtMap nd.nodeId (nibToAllLt rest)) (nibImpliesNoDup rest)
+allocated : BuildState -> List Nat -> List Nat
+allocated st = ((map (.nodeId) (reverse st.nodesRev) ++ argumentIds (reverse st.rgnsRev)) ++)
+
+onto : (xs, ys : List a) -> reverseOnto ys xs = reverse xs ++ ys
+onto [] ys = Refl
+onto (x :: xs) ys =
+  trans (onto xs (x :: ys)) (rewrite onto xs [x] in appendAssociative (reverse xs) [x] ys)
+
+argumentSnoc : (rs : List RegionNode) -> (r : RegionNode) ->
+               argumentIds (rs ++ [r]) = argumentIds rs ++ reverse (map (.argId) r.args)
+argumentSnoc [] r = appendNilRightNeutral (reverse (map (.argId) r.args))
+argumentSnoc (x :: xs) r =
+  rewrite argumentSnoc xs r in
+  appendAssociative (reverse (map (.argId) x.args)) (argumentIds xs) (reverse (map (.argId) r.args))
+
+supplyNode : (n : Nat) -> (ns : List UOpNode) -> (rs : List RegionNode) ->
+             (nd : UOpNode) -> nd.nodeId = n -> (stack : List Nat) ->
+             Fresh n ((map (.nodeId) (reverse ns) ++ argumentIds (reverse rs)) ++ stack) ->
+             Fresh (S n) ((map (.nodeId) (reverse (nd :: ns)) ++ argumentIds (reverse rs)) ++ stack)
+supplyNode n ns rs nd fresh stack before =
+  rewrite onto ns [nd] in
+  rewrite Data.List.mapAppend (.nodeId) (reverse ns) [nd] in
+  rewrite fresh in put (map (.nodeId) (reverse ns)) (argumentIds (reverse rs)) before
+  where
+    put : (xs, ys : List Nat) -> Fresh n ((xs ++ ys) ++ stack) ->
+          Fresh (S n) (((xs ++ [n]) ++ ys) ++ stack)
+    put xs ys bound =
+      rewrite sym (appendAssociative xs [n] ys) in
+      rewrite sym (appendAssociative xs (n :: ys) stack) in
+      insertFresh {ys = ys ++ stack} xs (rewrite appendAssociative xs ys stack in bound)
+
+closeArgs : (ns : List UOpNode) -> (rs : List RegionNode) -> (r : RegionNode) -> (stack : List Nat) ->
+            (map (.nodeId) (reverse ns) ++ argumentIds (reverse (r :: rs))) ++ stack =
+            (map (.nodeId) (reverse ns) ++ argumentIds (reverse rs)) ++ pending r.args stack
+closeArgs ns rs r stack =
+  rewrite onto rs [r] in rewrite argumentSnoc (reverse rs) r in
+  rewrite onto (map (.argId) r.args) stack in
+  regroup (map (.nodeId) (reverse ns)) (argumentIds (reverse rs)) (reverse (map (.argId) r.args))
+  where
+    regroup : (xs, ys, zs : List Nat) -> (xs ++ (ys ++ zs)) ++ stack = (xs ++ ys) ++ (zs ++ stack)
+    regroup xs ys zs =
+      rewrite appendAssociative xs ys zs in sym (appendAssociative (xs ++ ys) zs stack)
+
+justNodes : (xs : List Nat) -> NoDupNat (xs ++ ys) -> NoDupNat xs
+justNodes [] _ = NDNil
+justNodes (x :: xs) (NDCons p ps) = NDCons (keep xs p) (justNodes xs ps)
+  where
+    keep : (zs : List Nat) -> NotInNat x (zs ++ ys) -> NotInNat x zs
+    keep [] _ = NINil
+    keep (_ :: zs) (NICons q rest) = NICons q (keep zs rest)
 
 -- Builder state invariant and composable step delta
 
 public export
 record BuildInv (ph : Phase) (st : BuildState) where
   constructor MkBuildInv
-  nodesOk  : All (NodeOk ph) st.nodesRev
-  nodeIds  : NodeIdsBelow st.nextNode st.nodesRev
+  nodesOk  : All (\nd => allowedInPhase ph nd.op = True) st.nodesRev
   rgnNoDup : NoDupNat (map (.rgnId) st.rgnsRev)
   rgnLt    : All (\rn => LTE (S rn.rgnId) st.nextRgn) st.rgnsRev
 
 public export
 initBuildInv : (ph : Phase) -> BuildInv ph UOp.Arena.initBuild
-initBuildInv _ = MkBuildInv [] NIBNil NDNil []
+initBuildInv _ = MkBuildInv [] NDNil []
 
-public export
-record StepPost (ph : Phase) (st0 : BuildState) (st1 : BuildState) where
+-- Each step acts on the owner's pending stack. The only non-identity
+-- action reserves arguments. Closing a region installs exactly that list.
+record Progress (ph : Phase) (st0 : BuildState) (st1 : BuildState)
+                (push : List Nat -> List Nat) where
   constructor MkStepPost
   inv1       : BuildInv ph st1
   rgnMono    : LTE st0.nextRgn st1.nextRgn
@@ -210,30 +267,24 @@ record StepPost (ph : Phase) (st0 : BuildState) (st1 : BuildState) where
   addedLt    : All (\rn => LTE (S rn.rgnId) st1.nextRgn) addedRgns
   addedNoDup : NoDupNat (map (.rgnId) addedRgns)
 
+  0 supply : (stack : List Nat) -> Fresh st0.nextNode (allocated st0 stack) ->
+           Fresh st1.nextNode (allocated st1 (push stack))
+
+StepPost : Phase -> BuildState -> BuildState -> Type
+StepPost ph from to = Progress ph from to (\xs => xs)
+
+Reserved : Phase -> BuildState -> (List BlockArg, a, BuildState) -> Type
+Reserved ph from (ps, _, to) = Progress ph from to (\stack => pending ps stack)
+
+givenArgs : {0 env : a} -> {0 v : (List BlockArg, a, BuildState)} ->
+            v = (ps, env, to) -> Reserved ph from v -> Progress ph from to (\stack => pending ps stack)
+givenArgs Refl got = got
+
 stepRefl : (st : BuildState) -> BuildInv ph st -> StepPost ph st st
-stepRefl st inv = MkStepPost inv (reflexive {x = st.nextRgn}) [] Refl [] [] NDNil
+stepRefl st inv = MkStepPost inv (reflexive {x = st.nextRgn}) [] Refl [] [] NDNil (\_ => id)
 
-stepSetScopes : (sc' : ScopedTable) -> (st : BuildState) -> BuildInv ph st ->
-                StepPost ph st (setScopes sc' st)
-stepSetScopes _ (MkBuildState nn nr ns rs sc) (MkBuildInv nOk nIds rND rLt) =
-  MkStepPost (MkBuildInv nOk nIds rND rLt) (reflexive {x = nr}) [] Refl [] [] NDNil
-
-stepBarrier : (st : BuildState) -> BuildInv ph st -> StepPost ph st (barrierScopes st)
-stepBarrier st inv = stepSetScopes (evictHeapReads st.scopes) st inv
-
-stepBarrierIf : (cond : Bool) -> (st : BuildState) -> BuildInv ph st ->
-                StepPost ph st (if cond then barrierScopes st else st)
-stepBarrierIf True  st inv = stepBarrier st inv
-stepBarrierIf False st inv = stepRefl st inv
-
-stepApplyInvalidation : (ins : Instruction) -> (st : BuildState) -> BuildInv ph st ->
-                        StepPost ph st (applyInvalidation ins st)
-stepApplyInvalidation ins st inv with (instInvalidatesHeapReads ins)
-  _ | True  = stepBarrier st inv
-  _ | False = stepRefl st inv
-
-stepComp : {st0, st1, st2 : BuildState} ->
-           StepPost ph st0 st1 -> StepPost ph st1 st2 -> StepPost ph st0 st2
+stepComp : {0 f, g : List Nat -> List Nat} -> {st0, st1, st2 : BuildState} ->
+           Progress ph st0 st1 f -> Progress ph st1 st2 g -> Progress ph st0 st2 (\xs => g (f xs))
 stepComp s1 s2 =
   MkStepPost
     s2.inv1
@@ -243,143 +294,97 @@ stepComp s1 s2 =
     (allAppend (allWeaken (\_, p => transitive s1.rgnMono p) s2.addedGe) s1.addedGe)
     (allAppend s2.addedLt (allWeaken (\_, p => transitive p s2.rgnMono) s1.addedLt))
     (noDupBoundAppend st1.nextRgn s2.addedNoDup s2.addedGe s1.addedNoDup s1.addedLt)
+    (\stack, old => s2.supply (f stack) (s1.supply stack old))
 
 stepAllocNode : (fl : Bits16) -> (t : Ty) -> (r : RegionId) ->
                 (ss : List UOpId) -> (ins : Instruction) ->
                 (st : BuildState) ->
                 allowedInPhase ph (instructionOp ins) = True ->
-                NodeTrustedUnreachable (MkUOpNode st.nextNode fl t r ss ins) ->
                 BuildInv ph st ->
                 StepPost ph st (Builtin.snd (allocNode fl t r ss ins st))
-stepAllocNode fl t r ss ins (MkBuildState nn nr ns rs sc) pOk uOk (MkBuildInv nOk nIds rND rLt) =
-  MkStepPost
-    (MkBuildInv
-      (MkNodeOk pOk uOk :: nOk)
-      (NIBCons (reflexive {x = S nn}) nIds)
-      rND
-      rLt)
-    (reflexive {x = nr})
-    []
-    Refl
-    []
-    []
-    NDNil
+stepAllocNode fl t r ss ins (MkBuildState nn nr ns rs sc) pOk (MkBuildInv nOk rND rLt) =
+  MkStepPost (MkBuildInv (pOk :: nOk) rND rLt) reflexive [] Refl [] [] NDNil
+             (supplyNode nn ns rs (MkUOpNode nn fl t r ss ins) Refl)
 
-stepAllocStmt : (fl : Bits16) -> (t : Ty) -> (r : RegionId) ->
-                (ss : List UOpId) -> (ins : Instruction) ->
-                (st : BuildState) ->
-                allowedInPhase ph (instructionOp ins) = True ->
-                NodeTrustedUnreachable (MkUOpNode (applyInvalidation ins st).nextNode fl t r ss ins) ->
-                BuildInv ph st ->
-                StepPost ph st (Builtin.snd (allocStmt fl t r ss ins st))
-stepAllocStmt fl t r ss ins st pOk uOk inv =
-  let si = stepApplyInvalidation ins st inv
-      sa = stepAllocNode fl t r ss ins (applyInvalidation ins st) pOk uOk si.inv1
-  in stepComp si sa
+-- Hash-consing either finds an existing ID or emits a fresh recipe.
+recipeInfo : (ph : Phase) -> (u, r : Nat) -> (k : PureKey) ->
+             ((recipeNode u r k).nodeId = u, allowedInPhase ph (recipeNode u r k).op = True)
+recipeInfo ph _ _ (PKConst _) = (Refl, allPhasesAllowed ph OpConst Refl Refl)
+recipeInfo ph _ _ (PKAlu _ _ _) = (Refl, allPhasesAllowed ph OpAlu Refl Refl)
+recipeInfo ph _ _ (PKCast _ _ _) = (Refl, allPhasesAllowed ph OpCast Refl Refl)
+recipeInfo ph _ _ (PKWhere _ _ _ _) = (Refl, allPhasesAllowed ph OpWhere Refl Refl)
 
-stepEmitConsed : (key : PureKey) -> (t : Ty) -> (r : RegionId) ->
-                 (ss : List UOpId) -> (ins : Instruction) ->
-                 (st : BuildState) ->
-                 allowedInPhase ph (instructionOp ins) = True ->
-                 NodeTrustedUnreachable (MkUOpNode st.nextNode 0 t r ss ins) ->
-                 BuildInv ph st ->
-                 StepPost ph st (Builtin.snd (Builtin.snd (emitConsed key t r ss ins st)))
-stepEmitConsed key t r ss ins st pOk uOk inv with (lookupScope key st.scopes)
-  _ | Just _  = stepRefl st inv
-  _ | Nothing with (allocNode 0 t r ss ins st) proof eqA
-    _ | (uid, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in stepAllocNode 0 t r ss ins st pOk uOk inv
-          s2 = stepSetScopes (insertScope key uid st1.scopes) st1 s1.inv1
-      in stepComp s1 s2
+0 stepEmitConsed : {ph : Phase} -> (r : RegionId) -> (k : PureKey) ->
+                   (st : BuildState) -> BuildInv ph st -> StepPost ph st (recipeState r k st)
+stepEmitConsed r k (MkBuildState nn nr ns rs sc) inv =
+  let (fresh, legal) = recipeInfo ph nn r k
+  in onRecipeState r k (MkBuildState nn nr ns rs sc) (StepPost ph _)
+       (stepRefl _ inv)
+       (MkStepPost (MkBuildInv (legal :: inv.nodesOk) inv.rgnNoDup inv.rgnLt)
+                   reflexive [] Refl [] [] NDNil (supplyNode nn ns rs (recipeNode nn r k) fresh))
 
-stepLowerPure : {ph : Phase} -> (r : RegionId) -> (env : Env ctx UOpId) ->
-                (e : PureExpr tenv ctx gctx t) -> (st : BuildState) -> BuildInv ph st ->
-                StepPost ph st (Builtin.snd (Builtin.snd (lowerPure r env e st)))
-stepLowerPure r _ (EConst c) st inv =
-  stepEmitConsed (PKConst c) (constTy c) r [] (InstConst c) st
-    (allPhasesAllowed ph OpConst Refl Refl) () inv
-stepLowerPure r env (EAluUnary op v resTy) st inv =
-  stepEmitConsed (PKAlu op resTy [lookupVar env v]) resTy r [lookupVar env v] (InstAlu op) st
-    (allPhasesAllowed ph OpAlu Refl Refl) () inv
-stepLowerPure r env (EAluBin op v1 v2 resTy) st inv =
-  stepEmitConsed (PKAlu op resTy [lookupVar env v1, lookupVar env v2]) resTy r [lookupVar env v1, lookupVar env v2] (InstAlu op) st
-    (allPhasesAllowed ph OpAlu Refl Refl) () inv
-stepLowerPure r env (EAluDiv op a v1 v2) st inv =
-  stepEmitConsed (PKAlu op a [lookupVar env v1, lookupVar env v2]) a r [lookupVar env v1, lookupVar env v2] (InstAlu op) st
-    (allPhasesAllowed ph OpAlu Refl Refl) () inv
-stepLowerPure r env (ECast cop v resTy) st inv =
-  stepEmitConsed (PKCast cop resTy (lookupVar env v)) resTy r [lookupVar env v] (InstCast cop) st
-    (allPhasesAllowed ph OpCast Refl Refl) () inv
-stepLowerPure r env (EWhere a vc vt vf) st inv =
-  stepEmitConsed (PKWhere a (lookupVar env vc) (lookupVar env vt) (lookupVar env vf)) a r [lookupVar env vc, lookupVar env vt, lookupVar env vf] InstWhere st
-    (allPhasesAllowed ph OpWhere Refl Refl) () inv
-stepLowerPure r env (EFieldVal sid cid fidx fty v) st inv =
-  stepEmitConsed (PKField sid cid fidx fty (lookupVar env v)) fty r [lookupVar env v] (InstField sid cid fidx) st (allPhasesAllowed ph OpField Refl Refl) () inv
-stepLowerPure r env (ETag v) st inv =
-  stepEmitConsed (PKTag (lookupVar env v)) (TInt W32 Unsigned) r [lookupVar env v] InstTag st
-    (allPhasesAllowed ph OpTag Refl Refl) () inv
-stepLowerPure r env (EArrayIndex a arr idxs) st inv =
-  stepEmitConsed (PKArrayIndex a (lookupVar env arr) (lookupVectVars env idxs)) a r (lookupVar env arr :: lookupVectVars env idxs) InstArrayIndex st
-    (allPhasesAllowed ph OpArrayIndex Refl Refl) () inv
-stepLowerPure r env (EArrayView a arr outRank off exts strs) st inv =
-  stepEmitConsed (PKArrayView outRank (TArray outRank a) (lookupVar env arr :: lookupVar env off :: (lookupVectVars env exts ++ lookupVectVars env strs))) (TArray outRank a) r (lookupVar env arr :: lookupVar env off :: (lookupVectVars env exts ++ lookupVectVars env strs)) (InstArrayView outRank) st (allPhasesAllowed ph OpArrayView Refl Refl) () inv
-stepLowerPure r env (EExtPure sym args) st inv =
-  stepEmitConsed (PKExtPure sym.symId sym.ret (lookupAllVars env args)) sym.ret r (lookupAllVars env args) (InstExtCall sym.symId sym.name) st (allPhasesAllowed ph OpExtCall Refl Refl) () inv
+0 stepLowerBinding : {ph : Phase} -> (r : RegionId) -> (env : Env ctx UOpId) ->
+                   (e : Binding tenv ctx gctx t) -> (st : BuildState) -> BuildInv ph st ->
+                   StepPost ph st (snd (snd (lowerBinding r env e st)))
+stepLowerBinding r _ (EConst c) st inv = stepEmitConsed r (PKConst c) st inv
+stepLowerBinding r env (EAluUnary op v res) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env v]) st inv
+stepLowerBinding r env (EAluBin op a b res) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b]) st inv
+stepLowerBinding r env (EAluDiv op res a b) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b]) st inv
+stepLowerBinding r env (ECast {a} op v res) (MkBuildState nn nr ns rs sc) inv with (scalarCast a res)
+  _ | True = stepEmitConsed r (PKCast op res (lookupVar env v)) (MkBuildState nn nr ns rs sc) inv
+  _ | False = stepAllocNode 0 res r [lookupVar env v] (InstCast op) (MkBuildState nn nr ns rs sc)
+                (allPhasesAllowed ph OpCast Refl Refl) inv
+stepLowerBinding r env (EWhere a c x y) (MkBuildState nn nr ns rs sc) inv with (isManagedTy a)
+  _ | True = stepAllocNode 0 a r [lookupVar env c, lookupVar env x, lookupVar env y] InstWhere (MkBuildState nn nr ns rs sc)
+               (allPhasesAllowed ph OpWhere Refl Refl) inv
+  _ | False = stepEmitConsed r (PKWhere a (lookupVar env c) (lookupVar env x) (lookupVar env y)) (MkBuildState nn nr ns rs sc) inv
+stepLowerBinding r env (EFieldVal sid cid i t v) (MkBuildState nn nr ns rs sc) inv =
+  stepAllocNode 0 t r [lookupVar env v] (InstField sid cid i) (MkBuildState nn nr ns rs sc) (allPhasesAllowed ph OpField Refl Refl) inv
+stepLowerBinding r env (ETag v) (MkBuildState nn nr ns rs sc) inv =
+  stepAllocNode 0 (TInt W32 Unsigned) r [lookupVar env v] InstTag (MkBuildState nn nr ns rs sc) (allPhasesAllowed ph OpTag Refl Refl) inv
+stepLowerBinding r env (EArrayIndex a arr ix) (MkBuildState nn nr ns rs sc) inv =
+  stepAllocNode 0 a r (lookupVar env arr :: lookupVectVars env ix) InstArrayIndex (MkBuildState nn nr ns rs sc)
+    (allPhasesAllowed ph OpArrayIndex Refl Refl) inv
+stepLowerBinding r env (EArrayView a arr k off sizes strides) (MkBuildState nn nr ns rs sc) inv =
+  stepAllocNode 0 (TArray k a) r (lookupVar env arr :: lookupVar env off ::
+    (lookupVectVars env sizes ++ lookupVectVars env strides)) (InstArrayView k) (MkBuildState nn nr ns rs sc)
+    (allPhasesAllowed ph OpArrayView Refl Refl) inv
 
-stepAllocParamsEnv : {ph : Phase} -> (r : RegionId) -> (idx : Nat) ->
-                     (ps : List (Ty, OwnershipMode)) ->
-                     (st : BuildState) -> BuildInv ph st ->
-                     StepPost ph st (Builtin.snd (Builtin.snd (allocParamsEnv r idx ps st)))
-stepAllocParamsEnv _ _ [] st inv = stepRefl st inv
-stepAllocParamsEnv r idx ((t, m) :: rest) st inv
-    with (allocNode 0 t r [] (InstParam idx m) st) proof eqA
-  _ | (_, st1)
-      with (allocParamsEnv r (S idx) rest st1) proof eqR
-    _ | (_, _, st2) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocNode 0 t r [] (InstParam idx m) st (allPhasesAllowed ph OpParam Refl Refl) () inv
-          s2 : StepPost ph st1 st2
-          s2 = rewrite sym (tripleTrd eqR) in stepAllocParamsEnv r (S idx) rest st1 s1.inv1
-      in stepComp s1 s2
+-- A block argument consumes a fresh value ID without emitting an instruction.
+stepArg : (st : BuildState) -> BuildInv ph st ->
+          Progress ph st (MkBuildState (S st.nextNode) st.nextRgn st.nodesRev st.rgnsRev st.scopes)
+                   (st.nextNode ::)
+stepArg (MkBuildState nn nr ns rs sc) (MkBuildInv legal uniq lt) =
+  MkStepPost (MkBuildInv legal uniq lt) reflexive [] Refl [] [] NDNil
+             (\stack => insertFresh {ys = stack} (map (.nodeId) (reverse ns) ++ argumentIds (reverse rs)))
 
-stepAllocOwnedParamsEnv : {ph : Phase} -> (r : RegionId) -> (idx : Nat) -> (ts : List Ty) ->
-                          (st : BuildState) -> BuildInv ph st ->
-                          StepPost ph st (Builtin.snd (Builtin.snd (allocOwnedParamsEnv r idx ts st)))
-stepAllocOwnedParamsEnv _ _ [] st inv = stepRefl st inv
-stepAllocOwnedParamsEnv r idx (t :: ts) st inv
-    with (allocNode 0 t r [] (InstParam idx Owned) st) proof eqA
-  _ | (_, st1)
-      with (allocOwnedParamsEnv r (S idx) ts st1) proof eqR
-    _ | (_, _, st2) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocNode 0 t r [] (InstParam idx Owned) st (allPhasesAllowed ph OpParam Refl Refl) () inv
-          s2 : StepPost ph st1 st2
-          s2 = rewrite sym (tripleTrd eqR) in stepAllocOwnedParamsEnv r (S idx) ts st1 s1.inv1
-      in stepComp s1 s2
+stepAllocParamsEnv : (ps : List (Ty, OwnershipMode)) -> (st : BuildState) ->
+                     BuildInv ph st -> Reserved ph st (allocParamsEnv ps st)
+stepAllocParamsEnv [] st inv = stepRefl st inv
+stepAllocParamsEnv ((t, m) :: ps) (MkBuildState nn nr ns rs sc) inv with (allocParamsEnv ps (MkBuildState (S nn) nr ns rs sc)) proof eq
+  _ | (args, env, done) =
+    let slot = stepArg (MkBuildState nn nr ns rs sc) inv
+        rest : Progress ph (MkBuildState (S nn) nr ns rs sc) done (\stack => pending args stack)
+        rest = givenArgs {env} eq (stepAllocParamsEnv ps _ slot.inv1)
+    in stepComp slot rest
 
-stepAllocRankIdxParams : {ph : Phase} -> (r : RegionId) -> (idx : Nat) -> (k : Nat) ->
-                         (st : BuildState) -> BuildInv ph st ->
-                         StepPost ph st (Builtin.snd (Builtin.snd (allocRankIdxParams r idx k st)))
-stepAllocRankIdxParams _ _ Z st inv = stepRefl st inv
-stepAllocRankIdxParams r idx (S k) st inv
-    with (allocNode 0 (TInt W64 Signed) r [] (InstParam idx Borrow) st) proof eqA
-  _ | (_, st1)
-      with (allocRankIdxParams r (S idx) k st1) proof eqR
-    _ | (_, _, st2) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocNode 0 (TInt W64 Signed) r [] (InstParam idx Borrow) st (allPhasesAllowed ph OpParam Refl Refl) () inv
-          s2 : StepPost ph st1 st2
-          s2 = rewrite sym (tripleTrd eqR) in stepAllocRankIdxParams r (S idx) k st1 s1.inv1
-      in stepComp s1 s2
+stepAllocUniform : (m : OwnershipMode) -> (ts : List Ty) -> (st : BuildState) ->
+                   BuildInv ph st -> Reserved ph st (allocUniform m ts st)
+stepAllocUniform _ [] st inv = stepRefl st inv
+stepAllocUniform m (_ :: ts) (MkBuildState nn nr ns rs sc) inv with (allocUniform m ts (MkBuildState (S nn) nr ns rs sc)) proof eq
+  _ | (args, env, done) =
+    let slot = stepArg (MkBuildState nn nr ns rs sc) inv
+        rest : Progress ph (MkBuildState (S nn) nr ns rs sc) done (\stack => pending args stack)
+        rest = givenArgs {env} eq (stepAllocUniform m ts _ slot.inv1)
+    in stepComp slot rest
 
 stepEnterRgnWith : (sc' : ScopedTable) -> (st : BuildState) -> BuildInv ph st ->
                    BuildInv ph (enterRegionWithScopes sc' st)
-stepEnterRgnWith _ (MkBuildState nn nr ns rs _) (MkBuildInv nOk nIds rND rLt) =
-  MkBuildInv nOk nIds rND (allWeaken (\_, p => lteSuccRight p) rLt)
+stepEnterRgnWith _ (MkBuildState nn nr ns rs _) (MkBuildInv nOk rND rLt) =
+  MkBuildInv nOk rND (allWeaken (\_, p => lteSuccRight p) rLt)
 
 stepEnterRgn : (st : BuildState) -> BuildInv ph st -> BuildInv ph (enterRegionState st)
 stepEnterRgn st inv = stepEnterRgnWith (pushScope st.scopes) st inv
@@ -387,552 +392,323 @@ stepEnterRgn st inv = stepEnterRgnWith (pushScope st.scopes) st inv
 stepEnterIsolatedRgn : (st : BuildState) -> BuildInv ph st -> BuildInv ph (enterIsolatedRegionState st)
 stepEnterIsolatedRgn st inv = stepEnterRgnWith [[]] st inv
 
-stepEnterChildRgn : (kind : RegionKind) -> (st : BuildState) -> BuildInv ph st ->
-                    BuildInv ph (enterChildRegionState kind st)
-stepEnterChildRgn kind st inv with (rgnEntersFreshHeap kind)
-  _ | True  = stepEnterRgnWith (pushScope (evictHeapReads st.scopes)) st inv
-  _ | False = stepEnterRgnWith (pushScope st.scopes) st inv
-
 ||| Single reusable region-wrapping step lemma covering `SLoop`, `SLambda`,
 ||| `SMemoDelay`, `SArrayBuild`, `SArrayUpdate`, `buildSubRegionSpecs`, and
 ||| `lowerToArena`'s root region with arbitrary entry/exit `ScopedTable`s.
 stepWrapRegionWith : (scIn, scOut : ScopedTable) ->
                      (st : BuildState) -> (inv : BuildInv ph st) ->
                      (st2 : BuildState) ->
-                     StepPost ph (enterRegionWithScopes scIn st) st2 ->
+                     (pIds : List BlockArg) -> Progress ph (enterRegionWithScopes scIn st) st2 (\stack => pending pIds stack) ->
                      (par : Maybe RegionId) -> (knd : RegionKind) ->
-                     (pIds : List UOpId) -> (bStmts : List UOpId) -> (bTerm : UOpId) ->
-                     StepPost ph st (finishRegionWithScopes scOut (MkRegionNode st.nextRgn par knd pIds bStmts bTerm) st2)
-stepWrapRegionWith _ scOut (MkBuildState nn rid ns rs sc) inv (MkBuildState nn2 nr2 ns2 rs2 sc2) bodyStep par knd pIds bStmts bTerm =
-  let niAdded : NotInNat rid (map (.rgnId) bodyStep.addedRgns)
-      niAdded = notInFromGtMap rid bodyStep.addedGe
-      niOld : NotInNat rid (map (.rgnId) rs)
-      niOld = notInFromLtMap rid inv.rgnLt
-      niAll : NotInNat rid (map (.rgnId) rs2)
-      niAll = rewrite bodyStep.rgnsSplit in
-              rewrite Data.List.mapAppend (.rgnId) bodyStep.addedRgns rs in
-              notInAppend niAdded niOld
-      rNodeLt : LTE (S rid) nr2
-      rNodeLt = bodyStep.rgnMono
-      newInv : BuildInv ph (MkBuildState nn2 nr2 ns2 (MkRegionNode rid par knd pIds bStmts bTerm :: rs2) scOut)
-      newInv = MkBuildInv
-                 bodyStep.inv1.nodesOk
-                 bodyStep.inv1.nodeIds
-                 (NDCons niAll bodyStep.inv1.rgnNoDup)
-                 (rNodeLt :: bodyStep.inv1.rgnLt)
-      newAddedGe : All (\rn => LTE rid rn.rgnId) (MkRegionNode rid par knd pIds bStmts bTerm :: bodyStep.addedRgns)
-      newAddedGe = reflexive {x = rid} :: allWeaken (\_, p => lteSuccLeft p) bodyStep.addedGe
-      newAddedLt : All (\rn => LTE (S rn.rgnId) nr2) (MkRegionNode rid par knd pIds bStmts bTerm :: bodyStep.addedRgns)
-      newAddedLt = rNodeLt :: bodyStep.addedLt
-      newAddedND : NoDupNat (map (.rgnId) (MkRegionNode rid par knd pIds bStmts bTerm :: bodyStep.addedRgns))
-      newAddedND = NDCons niAdded bodyStep.addedNoDup
-  in MkStepPost
-       newInv
-       (lteSuccLeft bodyStep.rgnMono)
-       (MkRegionNode rid par knd pIds bStmts bTerm :: bodyStep.addedRgns)
-       (cong (MkRegionNode rid par knd pIds bStmts bTerm ::) bodyStep.rgnsSplit)
-       newAddedGe
-       newAddedLt
-       newAddedND
+                     (bStmts : List SpineItem) -> (bTerm : UOpId) ->
+                     StepPost ph st (finishRegionWithScopes scOut (regionFromSpine st.nextRgn par knd pIds bStmts bTerm) st2)
+stepWrapRegionWith _ scOut (MkBuildState nn rid ns rs sc) inv (MkBuildState nn2 nr2 ns2 rs2 sc2) pIds bodyStep par knd bStmts bTerm with (splitSpine bStmts)
+  _ | (ds, stmts) =
+    let niAdded : NotInNat rid (map (.rgnId) bodyStep.addedRgns)
+        niAdded = notInFromGtMap rid bodyStep.addedGe
+        niOld : NotInNat rid (map (.rgnId) rs)
+        niOld = notInFromLtMap rid inv.rgnLt
+        niAll : NotInNat rid (map (.rgnId) rs2)
+        niAll = rewrite bodyStep.rgnsSplit in
+                rewrite Data.List.mapAppend (.rgnId) bodyStep.addedRgns rs in
+                notInAppend niAdded niOld
+        rNodeLt : LTE (S rid) nr2
+        rNodeLt = bodyStep.rgnMono
+        newInv : BuildInv ph (MkBuildState nn2 nr2 ns2 (MkRegionNode rid par knd pIds ds stmts bTerm :: rs2) scOut)
+        newInv = MkBuildInv
+                   bodyStep.inv1.nodesOk
+                   (NDCons niAll bodyStep.inv1.rgnNoDup)
+                   (rNodeLt :: bodyStep.inv1.rgnLt)
+        newAddedGe : All (\rn => LTE rid rn.rgnId) (MkRegionNode rid par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
+        newAddedGe = reflexive {x = rid} :: allWeaken (\_, p => lteSuccLeft p) bodyStep.addedGe
+        newAddedLt : All (\rn => LTE (S rn.rgnId) nr2) (MkRegionNode rid par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
+        newAddedLt = rNodeLt :: bodyStep.addedLt
+        newAddedND : NoDupNat (map (.rgnId) (MkRegionNode rid par knd pIds ds stmts bTerm :: bodyStep.addedRgns))
+        newAddedND = NDCons niAdded bodyStep.addedNoDup
+    in MkStepPost
+         newInv
+         (lteSuccLeft bodyStep.rgnMono)
+         (MkRegionNode rid par knd pIds ds stmts bTerm :: bodyStep.addedRgns)
+         (cong (MkRegionNode rid par knd pIds ds stmts bTerm ::) bodyStep.rgnsSplit)
+         newAddedGe
+         newAddedLt
+         newAddedND
+         (\stack => rewrite closeArgs ns2 rs2 (MkRegionNode rid par knd pIds ds stmts bTerm) stack in
+                    bodyStep.supply stack)
 
 stepWrapRegion : (st : BuildState) -> (inv : BuildInv ph st) ->
                  (st2 : BuildState) ->
-                 StepPost ph (enterRegionState st) st2 ->
+                 (pIds : List BlockArg) -> Progress ph (enterRegionState st) st2 (\stack => pending pIds stack) ->
                  (par : Maybe RegionId) -> (knd : RegionKind) ->
-                 (pIds : List UOpId) -> (bStmts : List UOpId) -> (bTerm : UOpId) ->
-                 StepPost ph st (finishRegionState (MkRegionNode st.nextRgn par knd pIds bStmts bTerm) st2)
-stepWrapRegion st inv st2 bodyStep =
-  stepWrapRegionWith (pushScope st.scopes) (popScope st2.scopes) st inv st2 bodyStep
-
-stepWrapChildRegion : (kind : RegionKind) ->
-                      (st : BuildState) -> (inv : BuildInv ph st) ->
-                      (st2 : BuildState) ->
-                      StepPost ph (enterChildRegionState kind st) st2 ->
-                      (par : Maybe RegionId) -> (knd : RegionKind) ->
-                      (pIds : List UOpId) -> (bStmts : List UOpId) -> (bTerm : UOpId) ->
-                      StepPost ph st (finishRegionRestoreScopes st.scopes (MkRegionNode st.nextRgn par knd pIds bStmts bTerm) st2)
-stepWrapChildRegion kind st inv st2 bodyStep par knd pIds bStmts bTerm with (rgnEntersFreshHeap kind)
-  _ | True  = stepWrapRegionWith (pushScope (evictHeapReads st.scopes)) st.scopes st inv st2 bodyStep par knd pIds bStmts bTerm
-  _ | False = stepWrapRegionWith (pushScope st.scopes) st.scopes st inv st2 bodyStep par knd pIds bStmts bTerm
+                 (bStmts : List SpineItem) -> (bTerm : UOpId) ->
+                 StepPost ph st (finishRegionState (regionFromSpine st.nextRgn par knd pIds bStmts bTerm) st2)
+stepWrapRegion st inv st2 pIds bodyStep =
+  stepWrapRegionWith (pushScope st.scopes) (popScope st2.scopes) st inv st2 pIds bodyStep
 
 mutual
-  stepLowerRegion : {ph : Phase} ->
+  0 stepLowerRegion : {ph : Phase} ->
                     (r : RegionId) -> (jEnv : Env joins RegionId) -> (lEnv : Env loops RegionId) ->
-                    (vEnv : Env ctx UOpId) -> (stmtsRev : List UOpId) ->
+                    (vEnv : Env ctx UOpId) -> (stmtsRev : List SpineItem) ->
                     (body : Region tenv sigs cenv ph joins loops ctx gctx retT) ->
                     (st : BuildState) -> BuildInv ph st ->
                     StepPost ph st (Builtin.snd (Builtin.snd (lowerRegionBody r jEnv lEnv vEnv stmtsRev body st)))
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SPure e k) st inv
-      with (lowerPure r vEnv e st) proof eq1
-    _ | (u, fresh, st1) with (fresh && pureReadsHeap e)
-      _ | True =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (tripleTrd eq1) in stepLowerPure r vEnv e st inv
-        in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
-      _ | False =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (tripleTrd eq1) in stepLowerPure r vEnv e st inv
-        in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) stmtsRev k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLet e k) st inv with (lowerBinding r vEnv e st) proof eq
+    _ | (u, True, st1) =
+      let 0 s : StepPost ph st st1 = rewrite sym (tripleTrd eq) in stepLowerBinding r vEnv e st inv
+      in stepComp s (stepLowerRegion r jEnv lEnv (ECons u vEnv)
+                       (Execute u :: stmtsRev) k st1 s.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras body) st inv
-      with (allocStmt 0 t r (lookupVar vEnv v :: lookupAllVars vEnv extras) (InstGuard g cause loc) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 t r (lookupVar vEnv v :: lookupAllVars vEnv extras) (InstGuard g cause loc) st (allPhasesAllowed ph OpGuard Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) body st1 s1.inv1)
+    _ | (u, False, st1) =
+      let 0 s : StepPost ph st st1 = rewrite sym (tripleTrd eq) in stepLowerBinding r vEnv e st inv
+      in stepComp s (stepLowerRegion r jEnv lEnv (ECons u vEnv)
+                       stmtsRev k st1 s.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SJoin jParams jBody cont) st inv
-      with (buildSubRegionSpecs (Just r) RgnJoin jEnv lEnv vEnv jParams jBody st) proof eq1
-    _ | (jr, st1)
-        with (allocStmt 0 TUnit r [] (InstJoin jr) st1) proof eq2
-      _ | (u, st2) =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (pairSnd eq1) in
-                 stepBuildSubRegionSpecs (Just r) RgnJoin jEnv lEnv vEnv jParams jBody st inv
-            s2 : StepPost ph st1 st2
-            s2 = rewrite sym (pairSnd eq2) in
-                 stepAllocStmt 0 TUnit r [] (InstJoin jr) st1
-                   (allPhasesAllowed ph OpJoin Refl Refl) () s1.inv1
-            s3 = stepLowerRegion r (ECons jr jEnv) lEnv vEnv (u :: stmtsRev) cont st2 s2.inv1
-        in stepComp (stepComp s1 s2) s3
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras body) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 t r ((lookupVar vEnv v) :: (lookupAllVars vEnv extras)) (InstGuard g cause loc) _
+              (allPhasesAllowed ph OpGuard Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) body _ p.inv1)
+
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SJoin ps jBody cont) st inv
+      with (buildSubRegionSpecs (Just r) RgnJoin jEnv lEnv vEnv ps jBody st) proof eq
+    _ | (jr, st1) =
+      let 0 s : StepPost ph st st1 = rewrite sym (pairSnd eq) in stepBuildSubRegionSpecs (Just r) RgnJoin jEnv lEnv vEnv ps jBody st inv
+      in stepComp s (stepLowerRegion r (ECons jr jEnv) lEnv vEnv (Declare jr :: stmtsRev) cont st1 s.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLoop lParams inits body) st inv
-      with (allocParamsEnv st.nextRgn 0 lParams (enterChildRegionState RgnLoop st)) proof eq1
+      with (allocParamsEnv lParams (enterRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn jEnv (ECons st.nextRgn lEnv) (appendEnv pEnv vEnv) [] body st1) proof eq2
-      _ | (bStmts, bTerm, st2)
-          with (allocStmt 0 TUnit r (lookupAllVars vEnv inits) (InstLoop st.nextRgn)
-                  (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLoop pIds bStmts bTerm) st2)) proof eq4
-        _ | (_, st4)
-            with (allocNode 0 TUnit r (lookupAllVars vEnv inits) (InstJump st.nextRgn) st4) proof eq5
-          _ | (_, st5) =
-            let s1 : StepPost ph (enterChildRegionState RgnLoop st) st1
-                s1 = rewrite sym (tripleTrd eq1) in
-                     stepAllocParamsEnv st.nextRgn 0 lParams (enterChildRegionState RgnLoop st) (stepEnterChildRgn RgnLoop st inv)
-                s2 : StepPost ph st1 st2
-                s2 = rewrite sym (tripleTrd eq2) in
-                     stepLowerRegion st.nextRgn jEnv (ECons st.nextRgn lEnv) (appendEnv pEnv vEnv) [] body st1 s1.inv1
-                sWrap = stepWrapRegionWith (pushScope (evictHeapReads st.scopes)) st.scopes st inv st2 (stepComp s1 s2) (Just r) RgnLoop pIds bStmts bTerm
-                s4 : StepPost ph (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLoop pIds bStmts bTerm) st2) st4
-                s4 = rewrite sym (pairSnd eq4) in
-                     stepAllocStmt 0 TUnit r (lookupAllVars vEnv inits) (InstLoop st.nextRgn)
-                       (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLoop pIds bStmts bTerm) st2)
-                       (allPhasesAllowed ph OpLoop Refl Refl) () sWrap.inv1
-                s5 : StepPost ph st4 st5
-                s5 = rewrite sym (pairSnd eq5) in
-                     stepAllocNode 0 TUnit r (lookupAllVars vEnv inits) (InstJump st.nextRgn) st4
-                       (allPhasesAllowed ph OpJump Refl Refl) () s4.inv1
-            in stepComp (stepComp sWrap s4) s5
+      _ | (stmts, term, MkBuildState u nr ns rs sc0) =
+        let 0 a : Progress ph (enterRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                stepAllocParamsEnv lParams (enterRegionState st) (stepEnterRgn st inv)
+            0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq2) in
+                stepLowerRegion st.nextRgn jEnv (ECons st.nextRgn lEnv) (appendEnv pEnv vEnv) [] body st1 a.inv1
+            0 w = stepWrapRegionWith (pushScope st.scopes) st.scopes st inv _ pIds (stepComp a b)
+                  (Just r) RgnLoop stmts term
+            0 p = stepAllocNode 0 TUnit r (lookupAllVars vEnv inits) (InstJump st.nextRgn) _
+                  (allPhasesAllowed ph OpJump Refl Refl) w.inv1
+        in stepComp w p
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) st inv
-      with (allocStmt 0 resTy r (lookupAllVars vEnv args) (InstCall (fnVarIdx fv) fnName) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 resTy r (lookupAllVars vEnv args) (InstCall (fnVarIdx fv) fnName) st
-                 (allPhasesAllowed ph OpCall Refl Refl) () inv
-          s2 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1
-      in stepComp s1 s2
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 resTy r (lookupAllVars vEnv args) (InstCall (fnVarIdx fv) fnName) _
+              (allPhasesAllowed ph OpCall Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExtCall esym args k) st inv
-      with (allocStmt 0 esym.ret r (lookupAllVars vEnv args) (InstExtCall esym.symId esym.name) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 esym.ret r (lookupAllVars vEnv args) (InstExtCall esym.symId esym.name) st
-                 (allPhasesAllowed ph OpExtCall Refl Refl) () inv
-          s2 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1
-      in stepComp s1 s2
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 sym.ret r (lookupAllVars vEnv args) (InstExtCall sym.symId sym.name) _
+              (allPhasesAllowed ph OpExtCall Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st inv
-      with (allocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf finits)) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf finits)) st
-                 (allPhasesAllowed ph OpCon Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 (TSum sid) r (lookupFieldInits vEnv finits) (InstCon sid cid (holeMaskOf finits)) _
+              (allPhasesAllowed ph OpCon Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleRoot {ok = valid} hty k) st inv
-      with (allocStmt 0 (THolePtr hty) r [] (InstHole HoleRoot) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 (THolePtr hty) r [] (InstHole HoleRoot) st
-                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleRoot hty k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 (THolePtr hty) r [] (InstHole HoleRoot) _
+              (boolEqRestore (allowedInPhase ph OpHole) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleField {phaseOK = valid} _ _ fidx hty cell k) st inv
-      with (allocStmt 0 (THolePtr hty) r [lookupVar vEnv cell] (InstHole (HoleField fidx)) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 (THolePtr hty) r [lookupVar vEnv cell] (InstHole (HoleField fidx)) st
-                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleField _ _ fidx hty cell k {phaseOK}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 (THolePtr hty) r [(lookupVar vEnv cell)] (InstHole (HoleField fidx)) _
+              (boolEqRestore (allowedInPhase ph OpHole) phaseOK) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleFill {ok = valid} hp val k) st inv
-      with (allocStmt 0 TUnit r [lookupVar vEnv hp, lookupVar vEnv val] (InstHole HoleFill) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TUnit r [lookupVar vEnv hp, lookupVar vEnv val] (InstHole HoleFill) st
-                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleFill hp val k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r [(lookupVar vEnv hp), (lookupVar vEnv val)] (InstHole HoleFill) _
+              (boolEqRestore (allowedInPhase ph OpHole) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleTake {ok = valid} a hp k) st inv
-      with (allocStmt 0 a r [lookupVar vEnv hp] (InstHole HoleTake) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 a r [lookupVar vEnv hp] (InstHole HoleTake) st
-                 (boolEqRestore (allowedInPhase ph OpHole) valid) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SHoleTake a hp k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 a r [(lookupVar vEnv hp)] (InstHole HoleTake) _
+              (boolEqRestore (allowedInPhase ph OpHole) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLambda {ok} cid capTys argTys _ caps body k) st inv
-      with (allocOwnedParamsEnv st.nextRgn 0 (argTys ++ capTys) (enterIsolatedRegionState st)) proof eq1
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k {ok}) st inv
+      with (allocUniform Owned (argTys ++ capTys) (enterIsolatedRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn ENil ENil pEnv [] body st1) proof eq2
-      _ | (bStmts, bTerm, st2)
-          with (allocStmt 0 (TClosure cid) r (lookupAllVars vEnv caps) (InstLambda cid st.nextRgn)
-                  (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLambda pIds bStmts bTerm) st2)) proof eq4
-        _ | (u, st4) =
-          let s1 : StepPost ph (enterIsolatedRegionState st) st1
-              s1 = rewrite sym (tripleTrd eq1) in
-                   stepAllocOwnedParamsEnv st.nextRgn 0 (argTys ++ capTys) (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (tripleTrd eq2) in
-                   stepLowerRegion st.nextRgn ENil ENil pEnv [] body st1 s1.inv1
-              sWrap = stepWrapRegionWith [[]] st.scopes st inv st2 (stepComp s1 s2) (Just r) RgnLambda pIds bStmts bTerm
-              s4 : StepPost ph (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLambda pIds bStmts bTerm) st2) st4
-              s4 = rewrite sym (pairSnd eq4) in
-                   stepAllocStmt 0 (TClosure cid) r (lookupAllVars vEnv caps) (InstLambda cid st.nextRgn)
-                     (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnLambda pIds bStmts bTerm) st2)
-                     (boolEqRestore (allowedInPhase ph OpLambda) ok) () sWrap.inv1
-              s5 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4 s4.inv1
-          in stepComp (stepComp sWrap s4) s5
+      _ | (stmts, term, MkBuildState u nr ns rs sc0) =
+        let 0 a : Progress ph (enterIsolatedRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                stepAllocUniform Owned (argTys ++ capTys) (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
+            0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq2) in
+                stepLowerRegion st.nextRgn ENil ENil pEnv [] body st1 a.inv1
+            0 w = stepWrapRegionWith [[]] st.scopes st inv _ pIds (stepComp a b)
+                  (Just r) RgnLambda stmts term
+            0 p = stepAllocNode 0 (TClosure cid) r (lookupAllVars vEnv caps) (InstLambda cid st.nextRgn) _
+                  (boolEqRestore (allowedInPhase ph OpLambda) ok) w.inv1
+        in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SApply {ok} clos _ resTy args k) st inv
-      with (allocStmt 0 resTy r (lookupVar vEnv clos :: lookupAllVars vEnv args) InstApply st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 resTy r (lookupVar vEnv clos :: lookupAllVars vEnv args) InstApply st
-                 (boolEqRestore (allowedInPhase ph OpApply) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SApply clos _ resTy args k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 resTy r ((lookupVar vEnv clos) :: (lookupAllVars vEnv args)) InstApply _
+              (boolEqRestore (allowedInPhase ph OpApply) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k) st inv
-      with (allocOwnedParamsEnv st.nextRgn 0 capTys (enterIsolatedRegionState st)) proof eq1
+      with (allocUniform Owned capTys (enterIsolatedRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn ENil ENil pEnv [] body st1) proof eq2
-      _ | (bStmts, bTerm, st2)
-          with (allocStmt 0 (TMemo resTy) r (lookupAllVars vEnv caps) (InstMemoDelay isCaf st.nextRgn)
-                  (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnMemo pIds bStmts bTerm) st2)) proof eq4
-        _ | (u, st4) =
-          let s1 : StepPost ph (enterIsolatedRegionState st) st1
-              s1 = rewrite sym (tripleTrd eq1) in
-                   stepAllocOwnedParamsEnv st.nextRgn 0 capTys (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (tripleTrd eq2) in
-                   stepLowerRegion st.nextRgn ENil ENil pEnv [] body st1 s1.inv1
-              sWrap = stepWrapRegionWith [[]] st.scopes st inv st2 (stepComp s1 s2) (Just r) RgnMemo pIds bStmts bTerm
-              s4 : StepPost ph (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnMemo pIds bStmts bTerm) st2) st4
-              s4 = rewrite sym (pairSnd eq4) in
-                   stepAllocStmt 0 (TMemo resTy) r (lookupAllVars vEnv caps) (InstMemoDelay isCaf st.nextRgn)
-                     (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnMemo pIds bStmts bTerm) st2)
-                     (allPhasesAllowed ph OpMemoDelay Refl Refl) () sWrap.inv1
-              s5 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4 s4.inv1
-          in stepComp (stepComp sWrap s4) s5
+      _ | (stmts, term, MkBuildState u nr ns rs sc0) =
+        let 0 a : Progress ph (enterIsolatedRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                stepAllocUniform Owned capTys (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
+            0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq2) in
+                stepLowerRegion st.nextRgn ENil ENil pEnv [] body st1 a.inv1
+            0 w = stepWrapRegionWith [[]] st.scopes st inv _ pIds (stepComp a b)
+                  (Just r) RgnMemo stmts term
+            0 p = stepAllocNode 0 (TMemo resTy) r (lookupAllVars vEnv caps) (InstMemoDelay isCaf st.nextRgn) _
+                  (allPhasesAllowed ph OpMemoDelay Refl Refl) w.inv1
+        in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoForce mode a thunk k) st inv
-      with (allocStmt 0 a r [lookupVar vEnv thunk] (InstMemoForce mode (MkLoc "" 0 0)) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 a r [lookupVar vEnv thunk] (InstMemoForce mode (MkLoc "" 0 0)) st
-                 (allPhasesAllowed ph OpMemoForce Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoForce a thunk k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 a r [(lookupVar vEnv thunk)] (InstMemoForce (MkLoc "" 0 0)) _
+              (allPhasesAllowed ph OpMemoForce Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SArrayBuild {ok} rank elemTy exts body k) st inv
-      with (allocRankIdxParams st.nextRgn 0 rank (enterChildRegionState RgnArrayBody st)) proof eq1
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SArrayBuild {rank} result exts body k) st inv
+      with (allocUniform Borrow (repeatTy rank (TInt W64 Signed)) (enterRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn ENil ENil (appendEnv pEnv vEnv) [] body st1) proof eq2
-      _ | (bStmts, bTerm, st2)
-          with (allocStmt 0 (TArray rank elemTy) r (lookupVectVars vEnv exts) (InstArrayBuild rank st.nextRgn)
-                  (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnArrayBody pIds bStmts bTerm) st2)) proof eq4
-        _ | (u, st4) =
-          let s1 : StepPost ph (enterChildRegionState RgnArrayBody st) st1
-              s1 = rewrite sym (tripleTrd eq1) in
-                   stepAllocRankIdxParams st.nextRgn 0 rank (enterChildRegionState RgnArrayBody st) (stepEnterChildRgn RgnArrayBody st inv)
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (tripleTrd eq2) in
-                   stepLowerRegion st.nextRgn ENil ENil (appendEnv pEnv vEnv) [] body st1 s1.inv1
-              sWrap = stepWrapRegionWith (pushScope (evictHeapReads st.scopes)) st.scopes st inv st2 (stepComp s1 s2) (Just r) RgnArrayBody pIds bStmts bTerm
-              s4 : StepPost ph (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnArrayBody pIds bStmts bTerm) st2) st4
-              s4 = rewrite sym (pairSnd eq4) in
-                   stepAllocStmt 0 (TArray rank elemTy) r (lookupVectVars vEnv exts) (InstArrayBuild rank st.nextRgn)
-                     (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnArrayBody pIds bStmts bTerm) st2)
-                     (boolEqRestore (allowedInPhase ph OpArrayBuild) ok) () sWrap.inv1
-              s5 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st4 s4.inv1
-          in stepComp (stepComp sWrap s4) s5
+      _ | (stmts, term, MkBuildState u nr ns rs sc0) =
+        let 0 a : Progress ph (enterRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                stepAllocUniform Borrow (repeatTy rank (TInt W64 Signed)) (enterRegionState st) (stepEnterRgn st inv)
+            0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq2) in
+                stepLowerRegion st.nextRgn ENil ENil (appendEnv pEnv vEnv) [] body st1 a.inv1
+            0 w = stepWrapRegionWith (pushScope st.scopes) st.scopes st inv _ pIds (stepComp a b)
+                  (Just r) RgnArrayBody stmts term
+            0 p = stepAllocNode 0 result r (lookupVectVars vEnv exts) (InstArrayBuild rank st.nextRgn) _
+                  (allPhasesAllowed ph OpArrayBuild Refl Refl) w.inv1
+        in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SRange axis ext body k) st inv
-      with (buildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st) proof eq1
-    _ | (bR, st1)
-        with (allocStmt 0 TUnit r [lookupVar vEnv ext] (InstRange axis bR) st1) proof eq2
-      _ | (u, st2) =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (pairSnd eq1) in
-                 stepBuildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st inv
-            s2 : StepPost ph st1 st2
-            s2 = rewrite sym (pairSnd eq2) in
-                 stepAllocStmt 0 TUnit r [lookupVar vEnv ext] (InstRange axis bR) st1
-                   (allPhasesAllowed ph OpRange Refl Refl) () s1.inv1
-            s3 = stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st2 s2.inv1
-        in stepComp (stepComp s1 s2) s3
+      with (buildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st) proof eq
+    _ | (bR, MkBuildState u nr ns rs sc0) =
+      let 0 w : StepPost ph st (MkBuildState u nr ns rs sc0) = rewrite sym (pairSnd eq) in
+              stepBuildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st inv
+          0 p = stepAllocNode 0 TUnit r [(lookupVar vEnv ext)] (InstRange axis bR) _
+                (allPhasesAllowed ph OpRange Refl Refl) w.inv1
+      in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReduce step arithmetic ext initV body k) st inv
-      with (buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st) proof eq1
-    _ | (bR, st1)
-        with (allocStmt (encodeFpContract arithmetic) step.stateTy r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce step bR) st1) proof eq2
-      _ | (u, st2) =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (pairSnd eq1) in
-                 stepBuildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st inv
-            s2 : StepPost ph st1 st2
-            s2 = rewrite sym (pairSnd eq2) in
-                 stepAllocStmt (encodeFpContract arithmetic) step.stateTy r [lookupVar vEnv ext, lookupVar vEnv initV] (InstReduce step bR) st1
-                   (allPhasesAllowed ph OpReduce Refl Refl) () s1.inv1
-            s3 = stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st2 s2.inv1
-        in stepComp (stepComp s1 s2) s3
+      with (buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st) proof eq
+    _ | (bR, MkBuildState u nr ns rs sc0) =
+      let 0 w : StepPost ph st (MkBuildState u nr ns rs sc0) = rewrite sym (pairSnd eq) in
+              stepBuildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st inv
+          0 p = stepAllocNode (encodeFpContract arithmetic) step.stateTy r [(lookupVar vEnv ext), (lookupVar vEnv initV)] (InstReduce step bR) _
+                (allPhasesAllowed ph OpReduce Refl Refl) w.inv1
+      in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st inv
-      with (allocStmt 0 TUnit r [] (InstBarrier sc) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TUnit r [] (InstBarrier sc) st (allPhasesAllowed ph OpBarrier Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SBarrier sc k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r [] (InstBarrier sc) _
+              (allPhasesAllowed ph OpBarrier Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st inv
-      with (allocStmt 0 resTy r [lookupVar vEnv cnt] (InstAlloc kind) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 resTy r [lookupVar vEnv cnt] (InstAlloc kind) st
-                 (allPhasesAllowed ph OpAlloc Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 resTy r (lookupAllVars vEnv cnt) (InstAlloc kind) _
+              (allPhasesAllowed ph OpAlloc Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLoad mode elemTy target k) st inv
-      with (allocStmt 0 elemTy r (bufTargetSrcs vEnv target) (InstLoad mode) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 elemTy r (bufTargetSrcs vEnv target) (InstLoad mode) st
-                 (allPhasesAllowed ph OpLoad Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExtent obj k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 (TInt W64 Signed) r [lookupVar vEnv obj] InstLoad _
+              (allPhasesAllowed ph OpLoad Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SStore mode target val k) st inv
-      with (allocStmt 0 TUnit r (bufTargetSrcs vEnv target ++ [lookupVar vEnv val]) (InstStore mode) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TUnit r (bufTargetSrcs vEnv target ++ [lookupVar vEnv val]) (InstStore mode) st
-                 (allPhasesAllowed ph OpStore Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLoad elemTy target k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 elemTy r (bufTargetSrcs vEnv target) InstLoad _
+              (allPhasesAllowed ph OpLoad Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) st inv
-      with (allocStmt 0 a r [lookupVar vEnv buf, lookupVar vEnv idx, lookupVar vEnv val] (InstExchange sc ch) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 a r [lookupVar vEnv buf, lookupVar vEnv idx, lookupVar vEnv val] (InstExchange sc ch) st
-                 (allPhasesAllowed ph OpExchange Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SStore target val k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r (bufTargetSrcs vEnv target ++ [lookupVar vEnv val]) InstStore _
+              (allPhasesAllowed ph OpStore Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SArrayUpdate a buf idx upd k) st inv
-      with (allocOwnedParamsEnv st.nextRgn 0 [a] (enterIsolatedRegionState st)) proof eq1
-    _ | (pIds, pEnv, st1)
-        with (lowerRegionBody st.nextRgn ENil ENil pEnv [] upd st1) proof eq2
-      _ | (bStmts, bTerm, st2)
-          with (allocStmt 0 TUnit r [lookupVar vEnv buf, lookupVar vEnv idx] (InstArrayUpdate st.nextRgn)
-                  (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnUpdateBody pIds bStmts bTerm) st2)) proof eq4
-        _ | (u, st4) =
-          let s1 : StepPost ph (enterIsolatedRegionState st) st1
-              s1 = rewrite sym (tripleTrd eq1) in
-                   stepAllocOwnedParamsEnv st.nextRgn 0 [a] (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (tripleTrd eq2) in
-                   stepLowerRegion st.nextRgn ENil ENil pEnv [] upd st1 s1.inv1
-              sWrap = stepWrapRegionWith [[]] st.scopes st inv st2 (stepComp s1 s2) (Just r) RgnUpdateBody pIds bStmts bTerm
-              s4 : StepPost ph (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnUpdateBody pIds bStmts bTerm) st2) st4
-              s4 = rewrite sym (pairSnd eq4) in
-                   stepAllocStmt 0 TUnit r [lookupVar vEnv buf, lookupVar vEnv idx] (InstArrayUpdate st.nextRgn)
-                     (finishRegionRestoreScopes st.scopes (mkChildRegion st.nextRgn r RgnUpdateBody pIds bStmts bTerm) st2)
-                     (allPhasesAllowed ph OpArrayUpdate Refl Refl) () sWrap.inv1
-              s5 = stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st4 s4.inv1
-          in stepComp (stepComp sWrap s4) s5
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 a r [(lookupVar vEnv buf), (lookupVar vEnv idx), (lookupVar vEnv val)] (InstExchange sc ch) _
+              (allPhasesAllowed ph OpExchange Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st inv
-      with (allocStmt 0 valTy r [lookupVar vEnv vv, lookupVar vEnv vl] (InstShuffle mode) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 valTy r [lookupVar vEnv vv, lookupVar vEnv vl] (InstShuffle mode) st
-                 (allPhasesAllowed ph OpShuffle Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SArrayUpdate elemTy buf idx upd k)
+      (MkBuildState n rid xs ys scopes) inv
+      with (lowerRegionBody rid ENil ENil (ECons n ENil) [] upd
+              (MkBuildState (S n) (S rid) xs ys [[]])) proof eq
+    _ | (stmts, term, MkBuildState u nr ns rs sc0) =
+      let 0 a = stepAllocUniform Owned [elemTy]
+                (enterIsolatedRegionState (MkBuildState n rid xs ys scopes)) (stepEnterIsolatedRgn _ inv)
+          0 b : StepPost ph (MkBuildState (S n) (S rid) xs ys [[]]) (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq) in stepLowerRegion rid ENil ENil (ECons n ENil) [] upd _ a.inv1
+          0 w = stepWrapRegionWith [[]] scopes _ inv _ [MkBlockArg n elemTy Owned] (stepComp a b)
+                (Just r) RgnUpdateBody stmts term
+          0 p = stepAllocNode 0 TUnit r [lookupVar vEnv buf, lookupVar vEnv idx] (InstArrayUpdate rid) _
+                (allPhasesAllowed ph OpArrayUpdate Refl Refl) w.inv1
+      in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAsyncCopy kind vdst vsrc vlen k) st inv
-      with (allocStmt 0 THandle r [lookupVar vEnv vdst, lookupVar vEnv vsrc, lookupVar vEnv vlen] (InstAsyncCopy kind) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 THandle r [lookupVar vEnv vdst, lookupVar vEnv vsrc, lookupVar vEnv vlen] (InstAsyncCopy kind) st
-                 (allPhasesAllowed ph OpAsyncCopy Refl Refl) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 valTy r [(lookupVar vEnv vv), (lookupVar vEnv vl)] (InstShuffle mode) _
+              (allPhasesAllowed ph OpShuffle Refl Refl) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SDup {ok} v k) st inv
-      with (allocStmt 0 TUnit r [lookupVar vEnv v] InstDup st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TUnit r [lookupVar vEnv v] InstDup st
-                 (boolEqRestore (allowedInPhase ph OpDup) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SDup v k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r [(lookupVar vEnv v)] InstDup _
+              (boolEqRestore (allowedInPhase ph OpDup) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SDrop {ok} dk v k) st inv
-      with (allocStmt 0 TUnit r [lookupVar vEnv v] (InstDrop dk) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TUnit r [lookupVar vEnv v] (InstDrop dk) st
-                 (boolEqRestore (allowedInPhase ph OpDrop) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv vEnv (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SDrop dk v k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r [(lookupVar vEnv v)] (InstDrop dk) _
+              (boolEqRestore (allowedInPhase ph OpDrop) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SIsUnique {ok} v k) st inv
-      with (allocStmt 0 TBool r [lookupVar vEnv v] InstIsUnique st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TBool r [lookupVar vEnv v] InstIsUnique st
-                 (boolEqRestore (allowedInPhase ph OpIsUnique) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SIsUnique v k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TBool r [(lookupVar vEnv v)] InstIsUnique _
+              (boolEqRestore (allowedInPhase ph OpIsUnique) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReset {ok} cell k) st inv
-      with (allocStmt 0 TReuseTok r [lookupVar vEnv cell] InstReset st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 TReuseTok r [lookupVar vEnv cell] InstReset st
-                 (boolEqRestore (allowedInPhase ph OpReset) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReset cell k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TReuseTok r [(lookupVar vEnv cell)] (InstReset ReleaseFields) _
+              (boolEqRestore (allowedInPhase ph OpReset) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReuse {ok} tok sid cid mask _ fields k) st inv
-      with (allocStmt 0 (TSum sid) r (lookupVar vEnv tok :: lookupAllVars vEnv fields) (InstReuse sid cid mask) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 (TSum sid) r (lookupVar vEnv tok :: lookupAllVars vEnv fields) (InstReuse sid cid mask) st
-                 (boolEqRestore (allowedInPhase ph OpReuse) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SReuse tok sid cid mask _ fields k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 (TSum sid) r ((lookupVar vEnv tok) :: (lookupAllVars vEnv fields)) (InstReuse sid cid mask) _
+              (boolEqRestore (allowedInPhase ph OpReuse) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp {ok} fk bytesOrOff _ resTy args k) st inv
-      with (allocStmt 0 resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff) st) proof eqA
-    _ | (u, st1) =
-      let s1 : StepPost ph st st1
-          s1 = rewrite sym (pairSnd eqA) in
-               stepAllocStmt 0 resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff) st
-                 (boolEqRestore (allowedInPhase ph OpFrameOp) ok) () inv
-      in stepComp s1 (stepLowerRegion r jEnv lEnv (ECons u vEnv) (u :: stmtsRev) k st1 s1.inv1)
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff _ resTy args k {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff) _
+              (boolEqRestore (allowedInPhase ph OpFrameOp) ok) inv
+    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  -- Terminators
-  stepLowerRegion r _ _ vEnv _ (TReturn v) st inv
-      with (allocNode 0 TUnit r [lookupVar vEnv v] InstReturn st) proof eqA
-    _ | (_, st1) =
-      rewrite sym (pairSnd eqA) in
-      stepAllocNode 0 TUnit r [lookupVar vEnv v] InstReturn st
-        (allPhasesAllowed ph OpReturn Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TReturn v) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r [(lookupVar vEnv v)] InstReturn _ (allPhasesAllowed ph OpReturn Refl Refl) inv
 
-  stepLowerRegion r jEnv _ vEnv _ (TJumpJoin jv args) st inv
-      with (allocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupJoin jEnv jv)) st) proof eqA
-    _ | (_, st1) =
-      rewrite sym (pairSnd eqA) in
-      stepAllocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupJoin jEnv jv)) st
-        (allPhasesAllowed ph OpJump Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TJumpJoin jv args) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupJoin jEnv jv)) _ (allPhasesAllowed ph OpJump Refl Refl) inv
 
-  stepLowerRegion r _ lEnv vEnv _ (TJumpLoop lv args) st inv
-      with (allocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupLoop lEnv lv)) st) proof eqA
-    _ | (_, st1) =
-      rewrite sym (pairSnd eqA) in
-      stepAllocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupLoop lEnv lv)) st
-        (allPhasesAllowed ph OpJump Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TJumpLoop lv args) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r (lookupAllVars vEnv args) (InstJump (lookupLoop lEnv lv)) _ (allPhasesAllowed ph OpJump Refl Refl) inv
 
-  stepLowerRegion r jEnv lEnv vEnv _ (TSwitch scrut arms defArm) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TSwitch scrut arms defArm) st inv
       with (lowerArms r jEnv lEnv vEnv arms st) proof eq1
     _ | (armPairs, st1)
         with (buildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] defArm st1) proof eq2
-      _ | (defRgn, st2)
-          with (allocNode 0 TUnit r [lookupVar vEnv scrut] (InstSwitch armPairs defRgn) st2) proof eq3
-        _ | (_, st3) =
-          let s1 : StepPost ph st st1
-              s1 = rewrite sym (pairSnd eq1) in stepLowerArms r jEnv lEnv vEnv arms st inv
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (pairSnd eq2) in
-                   stepBuildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] defArm st1 s1.inv1
-              s3 : StepPost ph st2 st3
-              s3 = rewrite sym (pairSnd eq3) in
-                   stepAllocNode 0 TUnit r [lookupVar vEnv scrut] (InstSwitch armPairs defRgn) st2
-                     (allPhasesAllowed ph OpSwitch Refl Refl) () s2.inv1
-          in stepComp (stepComp s1 s2) s3
+      _ | (defRgn, MkBuildState u nr ns rs sc0) =
+        let 0 a : StepPost ph st st1 = rewrite sym (pairSnd eq1) in stepLowerArms r jEnv lEnv vEnv arms st inv
+            0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (pairSnd eq2) in
+                stepBuildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] defArm st1 a.inv1
+            0 w = stepComp a b
+            0 p = stepAllocNode 0 TUnit r [(lookupVar vEnv scrut)] (InstSwitch armPairs defRgn) _
+                  (allPhasesAllowed ph OpSwitch Refl Refl) w.inv1
+        in stepComp w p
 
-  stepLowerRegion r _ _ vEnv _ (TTailCall fv fnName args) st inv
-      with (allocStmt 0 TUnit r (lookupAllVars vEnv args) (InstTailCall (fnVarIdx fv) fnName) st) proof eqA
-    _ | (_, st1) =
-      rewrite sym (pairSnd eqA) in
-      stepAllocStmt 0 TUnit r (lookupAllVars vEnv args) (InstTailCall (fnVarIdx fv) fnName) st
-        (allPhasesAllowed ph OpTailCall Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TTailCall fv fnName args) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r (lookupAllVars vEnv args) (InstTailCall (fnVarIdx fv) fnName) _ (allPhasesAllowed ph OpTailCall Refl Refl) inv
 
-  stepLowerRegion r _ _ vEnv _ (TCrash cause loc mOp) st inv with (mOp)
-    _ | Nothing with (allocNode 0 TUnit r [] (InstCrash cause loc) st) proof eqA
-      _ | (_, st1) =
-        rewrite sym (pairSnd eqA) in
-        stepAllocNode 0 TUnit r [] (InstCrash cause loc) st
-          (allPhasesAllowed ph OpCrash Refl Refl) () inv
-    _ | Just v with (allocNode 0 TUnit r [lookupVar vEnv v] (InstCrash cause loc) st) proof eqA
-      _ | (_, st1) =
-        rewrite sym (pairSnd eqA) in
-        stepAllocNode 0 TUnit r [lookupVar vEnv v] (InstCrash cause loc) st
-          (allPhasesAllowed ph OpCrash Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc Nothing) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r [] (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv
 
-  stepLowerRegion r _ _ _ _ (TUnreachable _) st inv
-      with (allocNode 0 TUnit r [] (InstUnreachable True) st) proof eqA
-    _ | (_, st1) =
-      rewrite sym (pairSnd eqA) in
-      stepAllocNode 0 TUnit r [] (InstUnreachable True) st
-        (allPhasesAllowed ph OpUnreachable Refl Refl) () inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc (Just v)) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode 0 TUnit r [lookupVar vEnv v] (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv
 
-  stepLowerRegion r jEnv lEnv vEnv _ (TWait valTy fut resumeRgn cancelRgn) st inv
-      with (buildSubRegionSpecs (Just r) RgnWaitResume jEnv lEnv vEnv [(valTy, Owned)] resumeRgn st) proof eq1
-    _ | (resR, st1)
-        with (buildSubRegionSpecs (Just r) RgnWaitCancel jEnv lEnv vEnv [] cancelRgn st1) proof eq2
-      _ | (canR, st2)
-          with (allocNode 0 TUnit r [lookupVar vEnv fut] (InstWait resR canR) st2) proof eq3
-        _ | (_, st3) =
-          let s1 : StepPost ph st st1
-              s1 = rewrite sym (pairSnd eq1) in
-                   stepBuildSubRegionSpecs (Just r) RgnWaitResume jEnv lEnv vEnv [(valTy, Owned)] resumeRgn st inv
-              s2 : StepPost ph st1 st2
-              s2 = rewrite sym (pairSnd eq2) in
-                   stepBuildSubRegionSpecs (Just r) RgnWaitCancel jEnv lEnv vEnv [] cancelRgn st1 s1.inv1
-              s3 : StepPost ph st2 st3
-              s3 = rewrite sym (pairSnd eq3) in
-                   stepAllocNode 0 TUnit r [lookupVar vEnv fut] (InstWait resR canR) st2
-                     (allPhasesAllowed ph OpWait Refl Refl) () s2.inv1
-          in stepComp (stepComp s1 s2) s3
-
-  stepLowerArms : {ph : Phase} ->
+  0 stepLowerArms : {ph : Phase} ->
                   (r : RegionId) -> (jEnv : Env joins RegionId) -> (lEnv : Env loops RegionId) ->
                   (vEnv : Env ctx UOpId) ->
                   (arms : List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT)) ->
@@ -944,15 +720,13 @@ mutual
     _ | (_, st1)
         with (lowerArms r jEnv lEnv vEnv rest st1) proof eq2
       _ | (_, st2) =
-        let s1 : StepPost ph st st1
-            s1 = rewrite sym (pairSnd eq1) in
+        let 0 s1 : StepPost ph st st1 = rewrite sym (pairSnd eq1) in
                  stepBuildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] arm st inv
-            s2 : StepPost ph st1 st2
-            s2 = rewrite sym (pairSnd eq2) in
+            0 s2 : StepPost ph st1 st2 = rewrite sym (pairSnd eq2) in
                  stepLowerArms r jEnv lEnv vEnv rest st1 s1.inv1
         in stepComp s1 s2
 
-  stepBuildSubRegionSpecs : {ph : Phase} ->
+  0 stepBuildSubRegionSpecs : {ph : Phase} ->
                             (parentRgn : Maybe RegionId) -> (kind : RegionKind) ->
                             (jEnv : Env joins RegionId) -> (lEnv : Env loops RegionId) ->
                             (outerEnv : Env ctx UOpId) ->
@@ -961,25 +735,24 @@ mutual
                             (st : BuildState) -> BuildInv ph st ->
                             StepPost ph st (Builtin.snd (buildSubRegionSpecs parentRgn kind jEnv lEnv outerEnv pSpecs body st))
   stepBuildSubRegionSpecs parentRgn kind jEnv lEnv outerEnv pSpecs body st inv
-      with (allocParamsEnv st.nextRgn 0 pSpecs (enterChildRegionState kind st)) proof eq1
+      with (allocParamsEnv pSpecs (enterRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn jEnv lEnv (appendEnv pEnv outerEnv) [] body st1) proof eq2
       _ | (bStmts, bTerm, st2) =
-        let s1 : StepPost ph (enterChildRegionState kind st) st1
-            s1 = rewrite sym (tripleTrd eq1) in
-                 stepAllocParamsEnv st.nextRgn 0 pSpecs (enterChildRegionState kind st) (stepEnterChildRgn kind st inv)
-            s2 : StepPost ph st1 st2
-            s2 = rewrite sym (tripleTrd eq2) in
+        let 0 s1 : Progress ph (enterRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                 stepAllocParamsEnv pSpecs (enterRegionState st) (stepEnterRgn st inv)
+            0 s2 : StepPost ph st1 st2 = rewrite sym (tripleTrd eq2) in
                  stepLowerRegion st.nextRgn jEnv lEnv (appendEnv pEnv outerEnv) [] body st1 s1.inv1
-        in stepWrapChildRegion kind st inv st2 (stepComp s1 s2) parentRgn kind pIds bStmts bTerm
+        in stepWrapRegionWith (pushScope st.scopes) st.scopes st inv st2 pIds (stepComp s1 s2) parentRgn kind bStmts bTerm
+
 
 -- Top-level universal lowering theorems
 
 skipPos : (y : RegionNode) -> LTE 1 y.rgnId -> (acc : List RegionNode) ->
           lookupRegion 0 acc = Just rNode ->
           lookupRegion 0 (y :: acc) = Just rNode
-skipPos (MkRegionNode Z _ _ _ _ _) yGe _ _ = absurd yGe
-skipPos (MkRegionNode (S _) _ _ _ _ _) _ _ prf = prf
+skipPos (MkRegionNode Z _ _ _ _ _ _) yGe _ _ = absurd yGe
+skipPos (MkRegionNode (S _) _ _ _ _ _ _) _ _ prf = prf
 
 lookupRegionZeroSkipsPos : (rNode : RegionNode) -> rNode.rgnId = 0 ->
                            (xs : List RegionNode) -> All (\rn => LTE 1 rn.rgnId) xs ->
@@ -1000,8 +773,7 @@ public export
 record LoweredProps (ph : Phase) (fg : FnGraph) where
   constructor MkLoweredProps
   allPhaseLegal  : All (\nd => allowedInPhase ph nd.op = True) fg.nodes
-  allTrustedUnr  : All NodeTrustedUnreachable fg.nodes
-  uniqueNodeIds  : NoDupNat (map (.nodeId) fg.nodes)
+  uniqueValues   : NoDupNat (definitionIds fg)
   uniqueRgnIds   : NoDupNat (map (.rgnId) fg.regions)
   rootIsZero     : fg.root = 0
   rootWellFormed : (rn : RegionNode **
@@ -1009,61 +781,71 @@ record LoweredProps (ph : Phase) (fg : FnGraph) where
                       rn.parent = Nothing,
                       rn.kind = RgnFnBody))
 
+rootShape : (ps : List BlockArg) -> (xs : List SpineItem) -> (tm : UOpId) ->
+            let root = regionFromSpine 0 Nothing RgnFnBody ps xs tm
+            in (root.rgnId = 0, root.parent = Nothing, root.kind = RgnFnBody)
+rootShape ps xs tm with (splitSpine xs)
+  _ | (_, _) = (Refl, Refl, Refl)
+
+0 complete : {st : BuildState} -> StepPost ph UOp.Arena.initBuild st ->
+           NoDupNat (map (.nodeId) (reverse st.nodesRev) ++ argumentIds (reverse st.rgnsRev))
+complete p =
+  let result = p.supply [] (Supply [] NDNil)
+  in rewrite sym (appendNilRightNeutral (map (.nodeId) (reverse st.nodesRev) ++ argumentIds (reverse st.rgnsRev))) in
+     result.distinct
+
 public export
-lowerToArenaSound : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) -> LoweredProps ph (lowerToArena fn)
+0 lowerToArenaSound : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) -> LoweredProps ph (lowerToArena fn)
 lowerToArenaSound (MkTypedFn fnName params retTy body)
-    with (allocParamsEnv 0 0 params (enterRegionState UOp.Arena.initBuild)) proof eq1
+    with (allocParamsEnv params (enterRegionState UOp.Arena.initBuild)) proof eq1
   _ | (pIds, pEnv, st1)
       with (lowerRegionBody 0 ENil ENil pEnv [] body st1) proof eq2
     _ | (bStmts, bTerm, MkBuildState nn2 nr2 ns2 rs2 sc2) =
-      let s1 : StepPost ph (enterRegionState UOp.Arena.initBuild) st1
-          s1 = rewrite sym (tripleTrd eq1) in
-               stepAllocParamsEnv 0 0 params (enterRegionState UOp.Arena.initBuild)
-                 (stepEnterRgn UOp.Arena.initBuild (initBuildInv ph))
-          s2 : StepPost ph st1 (MkBuildState nn2 nr2 ns2 rs2 sc2)
-          s2 = rewrite sym (tripleTrd eq2) in
-               stepLowerRegion 0 ENil ENil pEnv [] body st1 s1.inv1
-          bodyStep = stepComp s1 s2
-          sWrap = stepWrapRegion UOp.Arena.initBuild (initBuildInv ph) (MkBuildState nn2 nr2 ns2 rs2 sc2) bodyStep Nothing RgnFnBody pIds bStmts bTerm
-          ge1 : All (\rn => LTE 1 rn.rgnId) rs2
-          ge1 = rewrite bodyStep.rgnsSplit in rewrite appendNilRightNeutral bodyStep.addedRgns in bodyStep.addedGe
-      in MkLoweredProps
-           (allReverse (allWeaken (\_, ok => ok.phaseOk) sWrap.inv1.nodesOk))
-           (allReverse (allWeaken (\_, ok => ok.unrOk) sWrap.inv1.nodesOk))
-           (rewrite mapReverse (.nodeId) ns2 in noDupReverse (nibImpliesNoDup sWrap.inv1.nodeIds))
-           (rewrite mapReverse (.rgnId) (mkRootRegion 0 pIds bStmts bTerm :: rs2) in noDupReverse sWrap.inv1.rgnNoDup)
-           Refl
-           (mkRootRegion 0 pIds bStmts bTerm **
-             (lookupRegionZeroSkipsPos (mkRootRegion 0 pIds bStmts bTerm) Refl rs2 ge1, Refl, Refl))
+        let 0 s1 : Progress ph (enterRegionState UOp.Arena.initBuild) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
+                 stepAllocParamsEnv params (enterRegionState UOp.Arena.initBuild)
+                   (stepEnterRgn UOp.Arena.initBuild (initBuildInv ph))
+            0 s2 : StepPost ph st1 (MkBuildState nn2 nr2 ns2 rs2 sc2) = rewrite sym (tripleTrd eq2) in
+                 stepLowerRegion 0 ENil ENil pEnv [] body st1 s1.inv1
+            0 bodyStep = stepComp s1 s2
+            0 sWrap = stepWrapRegion UOp.Arena.initBuild (initBuildInv ph) (MkBuildState nn2 nr2 ns2 rs2 sc2) pIds bodyStep Nothing RgnFnBody bStmts bTerm
+            0 ge1 : All (\rn => LTE 1 rn.rgnId) rs2 = rewrite bodyStep.rgnsSplit in rewrite appendNilRightNeutral bodyStep.addedRgns in bodyStep.addedGe
+            0 origin = rootShape pIds bStmts bTerm
+        in MkLoweredProps
+             (allReverse sWrap.inv1.nodesOk)
+             (complete sWrap)
+             (rewrite mapReverse (.rgnId) (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm :: rs2) in noDupReverse sWrap.inv1.rgnNoDup)
+             Refl
+             (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm **
+               (lookupRegionZeroSkipsPos (regionFromSpine 0 Nothing RgnFnBody pIds bStmts bTerm) (fst origin) rs2 ge1, fst (snd origin), snd (snd origin)))
 
 ||| Universal theorem: every node emitted by `lowerToArena` obeys phase discipline.
 public export
-lowerPreservesPhase : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
+0 lowerPreservesPhase : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
                       All (\nd => allowedInPhase ph nd.op = True) (lowerToArena fn).nodes
 lowerPreservesPhase fn = (lowerToArenaSound fn).allPhaseLegal
 
-||| Universal theorem: `lowerToArena` NEVER emits an untrusted `OpUnreachable`.
+||| Every node and block argument, across all regions, uses a distinct ID.
 public export
-lowerNeverEmitsUntrustedUnreachable : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
-                                      All NodeTrustedUnreachable (lowerToArena fn).nodes
-lowerNeverEmitsUntrustedUnreachable fn = (lowerToArenaSound fn).allTrustedUnr
+0 lowerUniqueValues : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
+                    NoDupNat (definitionIds (lowerToArena fn))
+lowerUniqueValues fn = (lowerToArenaSound fn).uniqueValues
 
 ||| Universal theorem: every node in `(lowerToArena fn).nodes` has a distinct `UOpId`.
 public export
-lowerUniqueNodeIds : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
+0 lowerUniqueNodeIds : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
                      NoDupNat (map (.nodeId) (lowerToArena fn).nodes)
-lowerUniqueNodeIds fn = (lowerToArenaSound fn).uniqueNodeIds
+lowerUniqueNodeIds fn = justNodes (map (.nodeId) (lowerToArena fn).nodes) (lowerToArenaSound fn).uniqueValues
 
 ||| Universal theorem: every region in `(lowerToArena fn).regions` has a distinct `RegionId`.
 public export
-lowerUniqueRegionIds : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
+0 lowerUniqueRegionIds : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
                        NoDupNat (map (.rgnId) (lowerToArena fn).regions)
 lowerUniqueRegionIds fn = (lowerToArenaSound fn).uniqueRgnIds
 
 ||| Universal theorem: `lowerToArena`'s root region exists in `.regions` with
 ||| `parent = Nothing` and `kind = RgnFnBody`.
 public export
-lowerRootWellFormed : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
+0 lowerRootWellFormed : {ph : Phase} -> (fn : TypedFn tenv sigs cenv ph) ->
                       (rn : RegionNode **
                         (lookupRegion (lowerToArena fn).root (lowerToArena fn).regions = Just rn,
                          rn.parent = Nothing,
@@ -1105,11 +887,12 @@ valToConstSound (VAtom _ _) _ prf = absurd prf
 valToConstSound (VCell _) _ prf = absurd prf
 valToConstSound (VToken _) _ prf = absurd prf
 valToConstSound (VHole _) _ prf = absurd prf
-valToConstSound (VArray _) _ prf = absurd prf
-valToConstSound (VView _ _ _ _) _ prf = absurd prf
+valToConstSound (VArray _ _) _ prf = absurd prf
+valToConstSound (VF32 _) _ prf = absurd prf
+valToConstSound (VF16 _) _ prf = absurd prf
+valToConstSound (VBF16 _) _ prf = absurd prf
 valToConstSound (VClosure _ _) _ prf = absurd prf
 valToConstSound (VMemo _) _ prf = absurd prf
-valToConstSound (VFuture _) _ prf = absurd prf
 
 public export
 bindMJust : (mx : Maybe a) -> (f : a -> Maybe b) -> bindM mx f = Just y ->
@@ -1128,13 +911,13 @@ evalResValToConst : (res : Either MachineFault Val) -> (c : ConstVal) ->
 evalResValToConst (Left _)   _ p = absurd p
 evalResValToConst (Right v') c p = cong Right (sym (valToConstSound v' c p))
 
-||| Universal constant-folding semantic soundness theorem over all `PureExpr`s.
+||| Universal constant-folding semantic soundness theorem over all `Binding`s.
 public export
-constFoldExprSound : {kc : KnownConst ctx} -> {c : ConstVal} ->
+0 constFoldExprSound : {kc : KnownConst ctx} -> {c : ConstVal} ->
                      KnownMatches kc env ->
-                     (e : PureExpr tenv ctx gctx t) -> (h : Heap) ->
+                     (e : Binding tenv ctx gctx t) -> (h : Heap) ->
                      constFoldExpr kc e = Just c ->
-                     evalPureTyped e env h = Right (constToVal c)
+                     observeBinding e env h = Right (constToVal c)
 constFoldExprSound _ (EConst c) _ Refl = Refl
 constFoldExprSound {kc} {c} km (EAluUnary op v _) _ prf =
   let (cv ** (lkEq, step1)) = bindMJust (lookupKnown kc v) _ prf
@@ -1175,36 +958,28 @@ constFoldExprSound {kc} km (EWhere _ vc vt vf) _ prf =
        CBig _         => absurd step1
        CStr _         => absurd step1
        CAtom _ _      => absurd step1
-       CEmptyBuilder  => absurd step1
-       CNullToken     => absurd step1
 constFoldExprSound _ (EFieldVal _ _ _ _ _) _ prf = absurd prf
 constFoldExprSound _ (ETag _) _ prf = absurd prf
 constFoldExprSound _ (EArrayIndex _ _ _) _ prf = absurd prf
 constFoldExprSound _ (EArrayView _ _ _ _ _ _) _ prf = absurd prf
-constFoldExprSound _ (EExtPure _ _) _ prf = absurd prf
 
 public export
-evalTransportConst : {0 tenv : TypeEnv} -> {0 ctx : List Ty} -> {0 gctx : GuardCtx} -> {u, t : Ty} ->
-                     (c : ConstVal) -> (eq1 : constTy c = u) -> (eq2 : u = t) ->
-                     (env : Env ctx Val) -> (h : Heap) ->
-                     evalPureTyped (the (PureExpr tenv ctx gctx t) (rewrite sym eq2 in rewrite sym eq1 in EConst c)) env h
-                       = Right (constToVal c)
-evalTransportConst _ Refl Refl _ _ = Refl
+0 observeFolded : {0 tenv : TypeEnv} -> {0 ctx : List Ty} -> {0 gctx : GuardCtx} ->
+                  (c : ConstVal) -> (eq : constTy c = t) ->
+                  (env : Env ctx Val) -> (h : Heap) ->
+                  observeBinding (the (Binding tenv ctx gctx t) (rewrite sym eq in EConst c)) env h
+                    = Right (constToVal c)
+observeFolded _ Refl _ _ = Refl
 
-||| Universal semantic preservation theorem for `rewritePureExpr`.
 public export
-rewritePureExprSound : {kc : KnownConst ctx} -> KnownMatches kc env ->
-                       (e : PureExpr tenv ctx gctx t) -> (h : Heap) ->
-                       evalPureTyped (rewritePureExpr kc e) env h = evalPureTyped e env h
-rewritePureExprSound {kc} km e h with (constFoldExpr kc e) proof foldPrf
+0 foldBindingSound : {kc : KnownConst ctx} -> {t : Ty} -> KnownMatches kc env ->
+                     (e : Binding tenv ctx gctx t) -> (h : Heap) ->
+                     observeBinding (foldBinding kc e) env h = observeBinding e env h
+foldBindingSound {kc} {t} km e h with (constFoldExpr kc e) proof eq
   _ | Nothing = Refl
-  _ | Just c with (decEqTy (constTy c) (pureExprTy e))
-    _ | No  _  = Refl
-    _ | Yes eq =
-      rewrite evalTransportConst {tenv} {ctx} {gctx} c eq (pureExprTyExact e) env h in
-      sym (constFoldExprSound km e h foldPrf)
-
--- Universal strengthening semantic soundness (dead pure binding elimination)
+  _ | Just c with (decEqTy (constTy c) t)
+    _ | No _ = Refl
+    _ | Yes same = trans (observeFolded {tenv} {gctx} c same env h) (sym (constFoldExprSound km e h eq))
 
 public export
 strengthenVarSound : (v : Var (u :: ctx) t) -> (v' : Var ctx t) ->
@@ -1237,31 +1012,30 @@ strengthenVectVarsSound (v :: vs) vs' prf =
      rewrite strengthenVarSound {x} {env} v v1 p1 in
      rewrite strengthenVectVarsSound {x} {env} vs vs1 p2 in Refl
 
-||| Universal theorem: strengthening a pure expression that does not mention
+||| Universal theorem: strengthening a binding that does not mention
 ||| the head variable preserves evaluation identically across all `Heap`s.
 public export
-strengthenPureSound : (e : PureExpr tenv (u :: ctx) (shiftGuards gctx) t) -> (e' : PureExpr tenv ctx gctx t) ->
-                      strengthenPure e = Just e' ->
-                      evalPureTyped e (ECons x env) h = evalPureTyped e' env h
-strengthenPureSound (EConst c) e' prf = rewrite sym (justInj prf) in Refl
-strengthenPureSound (EAluUnary op v r) e' prf =
+0 strengthenBindingSound : (e : Binding tenv (u :: ctx) (shiftGuards gctx) t) -> (e' : Binding tenv ctx gctx t) ->
+                      strengthenBinding e = Just e' ->
+                      observeBinding e (ECons x env) h = observeBinding e' env h
+strengthenBindingSound (EConst c) e' prf = rewrite sym (justInj prf) in Refl
+strengthenBindingSound (EAluUnary op v r) e' prf =
   let (v1 ** (p1, s1)) = bindMJust (strengthenVar v) _ prf
   in rewrite sym (justInj s1) in rewrite strengthenVarSound {x} {env} v v1 p1 in Refl
-strengthenPureSound (EAluBin op v1 v2 r) e' prf =
+strengthenBindingSound (EAluBin op v1 v2 r) e' prf =
   let (a1 ** (p1, s1)) = bindMJust (strengthenVar v1) _ prf
       (a2 ** (p2, s2)) = bindMJust (strengthenVar v2) _ s1
   in rewrite sym (justInj s2) in
      rewrite strengthenVarSound {x} {env} v1 a1 p1 in
      rewrite strengthenVarSound {x} {env} v2 a2 p2 in Refl
-strengthenPureSound (EAluDiv op a v1 Here) e' prf = absurd prf
-strengthenPureSound (EAluDiv op a v1 (There v2)) e' prf =
+strengthenBindingSound (EAluDiv op a v1 Here) e' prf = absurd prf
+strengthenBindingSound (EAluDiv op a v1 (There v2)) e' prf =
   let (a1 ** (p1, s1)) = bindMJust (strengthenVar v1) _ prf
   in rewrite sym (justInj s1) in
      rewrite strengthenVarSound {x} {env} v1 a1 p1 in Refl
-strengthenPureSound (ECast cop v r) e' prf =
-  let (v1 ** (p1, s1)) = bindMJust (strengthenVar v) _ prf
-  in rewrite sym (justInj s1) in rewrite strengthenVarSound {x} {env} v v1 p1 in Refl
-strengthenPureSound (EWhere a vc vt vf) e' prf =
+strengthenBindingSound (ECast cop Here r) _ prf = absurd prf
+strengthenBindingSound (ECast cop (There v) r) _ Refl = Refl
+strengthenBindingSound (EWhere a vc vt vf) e' prf =
   let (ac ** (p1, s1)) = bindMJust (strengthenVar vc) _ prf
       (at ** (p2, s2)) = bindMJust (strengthenVar vt) _ s1
       (af ** (p3, s3)) = bindMJust (strengthenVar vf) _ s2
@@ -1269,19 +1043,19 @@ strengthenPureSound (EWhere a vc vt vf) e' prf =
      rewrite strengthenVarSound {x} {env} vc ac p1 in
      rewrite strengthenVarSound {x} {env} vt at p2 in
      rewrite strengthenVarSound {x} {env} vf af p3 in Refl
-strengthenPureSound (EFieldVal sid cid fidx fty v) e' prf =
+strengthenBindingSound (EFieldVal sid cid fidx fty v) e' prf =
   let (v1 ** (p1, s1)) = bindMJust (strengthenVar v) _ prf
   in rewrite sym (justInj s1) in rewrite strengthenVarSound {x} {env} v v1 p1 in Refl
-strengthenPureSound (ETag v) e' prf =
+strengthenBindingSound (ETag v) e' prf =
   let (v1 ** (p1, s1)) = bindMJust (strengthenVar v) _ prf
   in rewrite sym (justInj s1) in rewrite strengthenVarSound {x} {env} v v1 p1 in Refl
-strengthenPureSound (EArrayIndex a arr idxs) e' prf =
+strengthenBindingSound (EArrayIndex a arr idxs) e' prf =
   let (a1 ** (p1, s1)) = bindMJust (strengthenVar arr) _ prf
       (i1 ** (p2, s2)) = bindMJust (strengthenVectVars idxs) _ s1
   in rewrite sym (justInj s2) in
      rewrite strengthenVarSound {x} {env} arr a1 p1 in
      rewrite strengthenVectVarsSound {x} {env} idxs i1 p2 in Refl
-strengthenPureSound (EArrayView a arr rk off exts strs) e' prf =
+strengthenBindingSound (EArrayView a arr rk off exts strs) e' prf =
   let (a1 ** (p1, s1)) = bindMJust (strengthenVar arr) _ prf
       (o1 ** (p2, s2)) = bindMJust (strengthenVar off) _ s1
       (e1 ** (p3, s3)) = bindMJust (strengthenVectVars exts) _ s2
@@ -1291,6 +1065,3 @@ strengthenPureSound (EArrayView a arr rk off exts strs) e' prf =
      rewrite strengthenVarSound {x} {env} off o1 p2 in
      rewrite strengthenVectVarsSound {x} {env} exts e1 p3 in
      rewrite strengthenVectVarsSound {x} {env} strs t1 p4 in Refl
-strengthenPureSound (EExtPure esym args) e' prf =
-  let (a1 ** (p1, s1)) = bindMJust (strengthenAllVars args) _ prf
-  in rewrite sym (justInj s1) in rewrite strengthenAllVarsSound {x} {env} args a1 p1 in Refl
