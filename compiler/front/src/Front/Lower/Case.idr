@@ -217,7 +217,7 @@ mutual
           then enterCtor (dc == Just DCFZ) (replicate (length cargs) VErased) b
           else if not isZero && (dc == Just DCS || dc == Just DCFS || ctag == 1)
             then bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [scrutUid] b)) $ \(predU, ba) =>
-                   let predV = maybe (vRt predU TBig) (VRefined predU TBig) mInnerSh in
+                   let predV = maybe (VRuntime predU TBig) (VRefined predU TBig) mInnerSh in
                    enterCtor (dc == Just DCFS) (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
             else runBranch mInnerSh isZero rs b
       runBranch mInnerSh isZero (_ :: rs) b = runBranch mInnerSh isZero rs b
@@ -258,7 +258,7 @@ mutual
       [DelayCase _ _ sc] => do
         st <- get LSt
         Right (fUid, elemTy, b1) <- pure (emitMemoForce (crashLoc st fc) scrutUid b0) | Left err => failE err
-        lowerTree cb fc leaf (LCons VErased (LCons (vRt fUid elemTy) lenv)) sc tgt b1
+        lowerTree cb fc leaf (LCons VErased (LCons (VRuntime fUid elemTy) lenv)) sc tgt b1
       (ConCase cn _ cargs sc :: _) => do
         fullC <- toFullNames cn
         let firstTyArg : Bool -> Core LocalVal
@@ -270,17 +270,17 @@ mutual
           Just DCMkIORes => do
             aVal <- firstTyArg (length cargs == 3)
             let vals = case cargs of
-                         [_, _, _] => [aVal, vRt scrutUid scrutTy, VErased]
-                         [_, _]    => [vRt scrutUid scrutTy, VErased]
-                         [_]       => [vRt scrutUid scrutTy]
+                         [_, _, _] => [aVal, VRuntime scrutUid scrutTy, VErased]
+                         [_, _]    => [VRuntime scrutUid scrutTy, VErased]
+                         [_]       => [VRuntime scrutUid scrutTy]
                          _         => replicate (length cargs) VErased
             bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
               lowerTree cb fc leaf env' sc tgt b0
           Just DCMkIO => do
             aVal <- firstTyArg (length cargs == 2)
             let vals = case cargs of
-                         [_, _] => [aVal, vRt scrutUid scrutTy]
-                         _      => replicate (minus (length cargs) 1) VErased ++ [vRt scrutUid scrutTy]
+                         [_, _] => [aVal, VRuntime scrutUid scrutTy]
+                         _      => replicate (minus (length cargs) 1) VErased ++ [VRuntime scrutUid scrutTy]
             bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
               lowerTree cb fc leaf env' sc tgt b0
           _ => dispatchByTy
@@ -628,4 +628,4 @@ mutual
           matchCapTerm [] extEnv bodyTm b0
       VErased => lowerErasedCase cb fc leaf lenv (Just idx) "VErased" scrutTyAct alts tgt b0
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
-      VRuntime uid ty _  => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0
+      VRuntime uid ty    => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0

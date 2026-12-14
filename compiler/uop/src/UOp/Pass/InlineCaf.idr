@@ -195,14 +195,13 @@ cafBodyOk table fg =
              any (\nd => isCallNode nd || nd.op == OpExtCall) fg.nodes
   in not bad && work
 
-fnHasLocalImpure : TypeEnv -> FnGraph -> Bool
-fnHasLocalImpure tenv fg = any nodeImpure fg.nodes
+fnHasLocalImpure : FnGraph -> Bool
+fnHasLocalImpure fg = any nodeImpure fg.nodes
   where
     nodeImpure : UOpNode -> Bool
     nodeImpure nd =
       case nd.op of
         OpApply    => True
-        OpDrop     => hasEffectfulDrop tenv nd.ty
         OpExtCall  =>
           case nd.instr of
             InstExtCall sid nm =>
@@ -226,7 +225,7 @@ wrapCaf fg0 =
       fId     = S mId
       rId     = S fId
       mNd     = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0))).node
+      fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
       rNd     = (mkTermNode rId newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
@@ -237,8 +236,8 @@ wrapCaf fg0 =
 ||| Wrap pure multi-call / in-loop 0-parameter work-doing CAFs in a shared
 ||| `OpMemoDelay True` + `OpMemoForce` thunk.
 public export
-memoizePureCafs : TypeEnv -> UIRModule -> (UIRModule, Nat)
-memoizePureCafs tenv mod =
+memoizePureCafs : UIRModule -> (UIRModule, Nat)
+memoizePureCafs mod =
   let (hasFork, hasCand) = scanQuick mod.fns False False
   in if null mod.fns || hasFork || not hasCand then (mod, 0)
      else runST (\s => do
@@ -330,7 +329,7 @@ memoizePureCafs tenv mod =
          forEachST mod.fns (\fg => do
            i <- readSTRef liRef; writeSTRef liRef (S i)
            unlessST (all tableBuilderNode fg.nodes) (setBitST notBuilder i)
-           whenST (fnHasLocalImpure tenv fg) (setBitST localImp i))
+           whenST (fnHasLocalImpure fg) (setBitST localImp i))
          vis <- newSTBitSet nFns
          stk <- newSTVec nFns
          let reachesImpure : Nat -> ST s Bool
@@ -361,7 +360,7 @@ memoizePureCafs tenv mod =
          forEachST mod.fns (\fg => do
            fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
            sOk <- syntacticCafOk fi fg
-           canCaf <- ifST (not sOk || hasEffectfulDrop tenv fg.retTy) (pure False) (do
+           canCaf <- ifST (not sOk) (pure False) (do
                        imp <- reachesImpure fi; pure (not imp))
            ifST canCaf
              (do _ <- pushSTVec outFns (wrapCaf fg); modifySTRef cntRef S)

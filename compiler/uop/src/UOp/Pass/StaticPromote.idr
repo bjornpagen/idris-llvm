@@ -17,6 +17,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
+import UOp.Pass.STTables
 import UOp.Pass.Borrow
 
 %hide Prelude.(>>)
@@ -37,58 +38,31 @@ staticDependencies nodeAt needed spine = do
       modifySTRef cells (n ::))
   readSTRef cells
 
--- Cached per-module promise-free `STBitSet` (De Morgan dual of `coveredPromise`).
--- Bit `sid` is 1 iff `sid` is a known sum in `env.sums` with no `in_place`
--- promise and no reachable `in_place` / `TLArray` field. Unknown sums (and
--- out-of-range IDs) read `False` from `testBitST`, eliminating `Maybe Bool`.
-
-maxSumMetaCap : List SumMeta -> Nat -> Nat
-maxSumMetaCap [] acc = acc
-maxSumMetaCap (sm :: rest) acc = maxSumMetaCap rest (max acc (S sm.sumId))
-
-mutual
-  tyPromFreeST : STBitSet s -> Ty -> ST s Bool
-  tyPromFreeST pf (TSum sid)    = testBitST pf sid
-  tyPromFreeST pf (TProd xs)    = listPromFreeST pf xs
-  tyPromFreeST pf (TArray _ a)  = tyPromFreeST pf a
-  tyPromFreeST _  (TLArray _ _) = pure False
-  tyPromFreeST pf (TMemo a)     = tyPromFreeST pf a
-  tyPromFreeST _  _             = pure True
-
-  listPromFreeST : STBitSet s -> List Ty -> ST s Bool
-  listPromFreeST _  []        = pure True
-  listPromFreeST pf (x :: xs) = do
-    ok <- tyPromFreeST pf x
-    ifST ok (listPromFreeST pf xs) (pure False)
-
-ctorsPromFreeST : STBitSet s -> List (List Ty) -> ST s Bool
-ctorsPromFreeST _  []        = pure True
-ctorsPromFreeST pf (c :: cs) = do
-  ok <- listPromFreeST pf c
-  ifST ok (ctorsPromFreeST pf cs) (pure False)
-
+-- Mark every declared sum initially. A linear field or a Unique
+-- boundary forbids promotion in every container that can reach it.
+-- Only the first loss of eligibility can enqueue a sum.
 buildPromFreeST : TypeEnv -> List FnGraph -> ST s (STBitSet s)
 buildPromFreeST env fns = do
-  let sumCap = maxSumMetaCap env.sums 1
-  pf <- newSTBitSet sumCap
-  forEachST env.sums (\sm => unlessST sm.hasInPlacePromise (setBitST pf sm.sumId))
-  -- A promised cell can be forwarded to another block or recycled into
-  -- a different sum of the same size. An immortal cell cannot supply it.
+  let cap = foldl (\n, sm => max n (S sm.sumId)) 0 env.sums
+  free <- newSTBitSet cap
+  outer <- newSTNatMap cap
+  blocked <- newVisitWorklist cap
+  let forbid : Nat -> ST s ()
+      forbid sid = do _ <- pushWorklist blocked sid; pure ()
+  forEachST env.sums (\sm => setBitST free sm.sumId)
+  forEachST env.sums $ \sm => case promotionDependencies sm of
+    Nothing => forbid sm.sumId
+    Just deps => forEachST deps $ \sid => do
+      True <- testBitST free sid | False => forbid sm.sumId
+      consNatMap outer sid sm.sumId
   forEachST fns $ \f => forEachST f.regions $ \r => forEachST r.args $ \a =>
     case (a.argMode, a.argTy) of
-      (Unique, TSum sid) => clearBitST pf sid
+      (Unique, TSum sid) => forbid sid
       _ => pure ()
-  -- Greatest-fixpoint clearing on `pf` (monotone shrinking, <= |sums| rounds).
-  chRef <- newSTRef False
-  whileFuelST (S (length env.sums)) $ do
-    writeSTRef chRef False
-    forEachST env.sums (\sm => do
-      still <- testBitST pf sm.sumId
-      whenST still $ do
-        ok <- ctorsPromFreeST pf sm.ctors
-        unlessST ok (clearBitST pf sm.sumId >> writeSTRef chRef True))
-    readSTRef chRef
-  pure pf
+  drainVisitOnce blocked $ \sid => do
+    clearBitST free sid
+    pushAllWorklist blocked !(lookupNatMapOr outer sid [])
+  pure free
 
 -- O(N + E) Kahn-worklist static promotion on a single function graph
 promoteFnST : STBitSet s -> FnGraph -> ST s (FnGraph, Nat)
@@ -107,8 +81,8 @@ promoteFnST pf fg =
           ifST (isImmortalVal nd)
             (setBitST known nd.nodeId)
             (case nd.instr of
-               InstCon _ _ FreshCell => do
-                 ok <- tyPromFreeST pf nd.ty
+               InstCon sid _ FreshCell => do
+                 ok <- testBitST pf sid
                  whenST ok (do _ <- pushSTVec rawCands nd; pure ())
                _ => pure ())
         _ => pure ())
@@ -168,7 +142,7 @@ promoteFnST pf fg =
         forEachST fg.nodes (\nd => do
           p <- testBitST promoted nd.nodeId
           let nd' = case (p, nd.instr) of
-                (True, InstCon s c FreshCell) => (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCon s c StaticCell)).node
+                (True, InstCon s c FreshCell) => (mkStmtNode nd.nodeId (TSum s) nd.home nd.src (InstCon s c StaticCell)).node
                 _ => nd
           _ <- pushSTVec outNodes nd'
           pure ())

@@ -16,6 +16,7 @@ import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
 import UOp.Pass.InlineGraph
+import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
 import UOp.Pass.Tail
 import UOp.Pass.TailLoop
@@ -187,13 +188,15 @@ lower tr = do
       params = map (\(i, (_, t)) => MkBlockArg (base + i) t Owned) (zip [0 .. length args] carry)
       extras = map argId params
       offset = base + length params
-      constants = map (\n => relabelNode (offset + n.nodeId) g.root (map (offset +) n.src) n) tr.literals
+      constants = map (\n => relabelNode (offset + n.nodeId) g.root n (remapSrc (offset +) n.src)) tr.literals
       cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
       moved = map (.nodeId) tr.literals ++ concatMap (\k => map (.nodeId) k.code) tr.branches
       ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
       keep = filter (\n => not (elem n.nodeId removed)) g.nodes
-      recur = \n => if n.op == OpTailCall then withNodeSrc (n.src ++ extras) n else n
+      recur = \n => case n.instr of
+        InstTailCall name => (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
+        _ => n
       fixRegion = \r => case find (\k => k.result.term == r.term) tr.branches of
         Just k => let start = retainBindings r (filter (/= k.result.cell) r.stmts) in
                   { stmts $= (++ map (offset +) k.stmts), term := offset + k.term } start
@@ -220,8 +223,8 @@ lower tr = do
       Just ret <- pure (lookupNode k.result.term g.nodes) | Nothing => Left err
       let names = SM.fromList (k.binders ++ ren)
       traverse (\n => do
-        Just ss <- pure (traverse (\u => SM.lookup u names) n.src) | Nothing => Left err
-        pure (relabelNode (off + n.nodeId) ret.home ss n)) k.code
+        Just ss <- pure (remapSrcM (\u => SM.lookup u names) n.src) | Nothing => Left err
+        pure (relabelNode (off + n.nodeId) ret.home n ss)) k.code
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.
@@ -286,8 +289,8 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String ReturnLaw
 
-routeDirect : TypeEnv -> SM.SortedMap Nat Bool -> Demands -> Either String (Maybe (Demands, DirectReturns))
-routeDirect tenv drops demands = do
+routeDirect : Demands -> Either String (Maybe (Demands, DirectReturns))
+routeDirect demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
@@ -303,7 +306,7 @@ routeDirect tenv drops demands = do
       else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
-    safe t = not (isStrictlyLinearTy t || hasEffectfulDropWithMap tenv drops t)
+    safe = not . isStrictlyLinearTy
 
     candidate : FnGraph -> Maybe (String, Producer)
     candidate f = do
@@ -351,14 +354,9 @@ routeDirect tenv drops demands = do
 export
 routeResults : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
 routeResults tenv demands = do
-  -- Eliminating a constructor can shorten the lifetime of a projected
-  -- owner, including one captured in a memo with a scalar result.
-  let drops = computeDropMap tenv
-  SilentDrops <- pure (dropOrder tenv drops (demandProgram demands))
-    | ObservableDrops => Right Nothing
-  Just (m, observed) <- pure (synthesizeFolds tenv drops demands) | Nothing => routeDirect tenv drops demands
+  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect demands
   let next = observeCalls m
-  routed <- routeDirect tenv drops next
+  routed <- routeDirect next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
       laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
   pure (Just (out, CheckedReturns laws))

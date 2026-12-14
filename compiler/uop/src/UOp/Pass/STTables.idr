@@ -33,6 +33,26 @@ export
 mapListST : (a -> ST s b) -> List a -> ST s (List b)
 mapListST f xs = map reverse (mapReverseST f xs)
 
+-- Substitution may fail on an unresolved edge. Count and order are
+-- preserved by the traversal itself, with no post-pass over the operands.
+export
+remapSrcM : Monad m => (UOpId -> m UOpId) -> (xs : List UOpId) -> m (Remap xs)
+remapSrcM f xs = go xs [] (plusZeroRightNeutral (length xs))
+  where
+    0 reversed : (us, acc : List UOpId) ->
+                 length (reverseOnto acc us) = length us + length acc
+    reversed [] acc = Refl
+    reversed (u :: us) acc = trans (reversed us (u :: acc))
+                                    (sym (plusSuccRightSucc (length us) (length acc)))
+
+    go : (us, acc : List UOpId) ->
+         (0 count : length us + length acc = length xs) -> m (Remap xs)
+    go [] acc count = pure (Remapped (reverse acc)
+      (trans (reversed acc []) (trans (plusZeroRightNeutral (length acc)) count)))
+    go (u :: us) acc count = do
+      v <- f u
+      go us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count)
+
 -- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
 
 public export STNatMap : (0 s : Type) -> Type -> Type

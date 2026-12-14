@@ -57,7 +57,6 @@ data Expansion = Body Bool | Arm Nat RegionId PeelPlan
 closesCycle : STInlineEnv s -> STTable s UOpNode -> Nat -> FnGraph -> FnGraph -> UOpNode -> SwitchInput -> ST s Bool
 closesCycle env nodes ci caller cal n (ForwardTo k name) = do
   True <- pure (n.op == OpTailCall && name == caller.fnName) | False => pure False
-  SilentDrops <- pure env.disposal | _ => pure False
   False <- testBitST env.retained ci | True => pure False
   Just key <- pure (nthList k n.src) | Nothing => pure False
   True <- pure (count (== key) n.src == 1) | False => pure False
@@ -391,14 +390,14 @@ inlineModuleWithStats plan = runST (\s => do
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
-  (env, components) <- buildInitialEnvST (plannedDrops plan) ({ fns := initFns } mod0) sumTbl
+  (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
                ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan) (fixedFunctions plan)
   runInlinePeelST env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)
   forEachST mod2.fns (\fg => do
-    (fg1, m1) <- inlineNonEscapingMemosST env.disposal fg
+    (fg1, m1) <- inlineNonEscapingMemosST fg
     let fg2 = if m1 > 0 then conservativeDce fg1 else fg1
     modifySTRef mFinalRef (+ m1)
     _ <- pushSTVec finalVec fg2; pure ())

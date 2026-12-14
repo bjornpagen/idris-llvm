@@ -298,13 +298,13 @@ stepComp s1 s2 =
 
 stepAllocNode : (t : Ty) -> (r : RegionId) ->
                 (ss : List UOpId) -> (ins : Instruction) ->
-                (st : BuildState) ->
+                {auto 0 arity : Fits ins ss} -> (st : BuildState) ->
                 allowedInPhase ph (instructionOp ins) = True ->
                 BuildInv ph st ->
-                StepPost ph st (Builtin.snd (allocNode t r ss ins st))
-stepAllocNode t r ss ins (MkBuildState nn nr ns rs sc) pOk (MkBuildInv nOk rND rLt) =
+                StepPost ph st (Builtin.snd (allocNode t r ss ins {arity} st))
+stepAllocNode t r ss ins {arity} (MkBuildState nn nr ns rs sc) pOk (MkBuildInv nOk rND rLt) =
   MkStepPost (MkBuildInv (pOk :: nOk) rND rLt) reflexive [] Refl [] [] NDNil
-             (supplyNode nn ns rs (allocatedNode nn t r ss ins) Refl)
+             (supplyNode nn ns rs (allocatedNode nn t r ss ins {arity}) Refl)
 
 -- Hash-consing either finds an existing ID or emits a fresh recipe.
 recipeInfo : (ph : Phase) -> (u, r : Nat) -> (k : PureKey) ->

@@ -135,8 +135,8 @@ applyMovesST rCap rm moves fg = do
     h' <- lookupOrST dest nd.home nd.home
     k <- testBitST killed nd.nodeId
     ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
-      s' <- ifST hasSub (mapListST (resolveSubstST nLim subst) nd.src) (pure nd.src)
-      pure (relabelNode nd.nodeId h' s' nd))) fg.nodes
+      s' <- ifST hasSub (remapSrcM (resolveSubstST nLim subst) nd.src) (pure (sameSrc nd.src))
+      pure (relabelNode nd.nodeId h' nd s'))) fg.nodes
   rs <- newSTVec (length fg.regions)
   forEachST fg.regions (\orig => do
     Just rn <- lookupST rm orig.rgnId | Nothing => pure ()
@@ -267,8 +267,8 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                     h' <- lookupOrST reparentTbl nd.home nd.home
                                     k  <- testBitST killBits nd.nodeId
                                     ifST k (pure (mkUnitTombstoneNode nd.nodeId h')) (do
-                                      s' <- ifST hasSub (mapListST (resolveSubstST nLim repTbl) nd.src) (pure nd.src)
-                                      pure (relabelNode nd.nodeId h' s' nd))) fg.nodes
+                                      s' <- ifST hasSub (remapSrcM (resolveSubstST nLim repTbl) nd.src) (pure (sameSrc nd.src))
+                                      pure (relabelNode nd.nodeId h' nd s'))) fg.nodes
                                   rgsVec <- newSTVec (length fg.regions)
                                   forEachST fg.regions (\rn =>
                                     unlessST (rn.rgnId == jr) (do

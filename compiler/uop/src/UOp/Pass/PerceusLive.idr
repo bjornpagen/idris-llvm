@@ -18,7 +18,6 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
-import UOp.Pass.Demand
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
@@ -40,10 +39,14 @@ record FnIndexST (0 s : Type) where
   nodeCap, rgnCap, rgnCount : Nat
 
 public export
-buildFnParamsMap : UIRModule -> StrMap (List (Ty, OwnershipMode))
+CalleeModes : Type
+CalleeModes = StrMap (List (Ty, OwnershipMode))
+
+public export
+buildFnParamsMap : UIRModule -> CalleeModes
 buildFnParamsMap mod = go mod.fns smEmpty
   where
-    go : List FnGraph -> StrMap (List (Ty, OwnershipMode)) -> StrMap (List (Ty, OwnershipMode))
+    go : List FnGraph -> CalleeModes -> CalleeModes
     go [] acc = acc
     go (fg :: rest) acc = go rest (smInsert fg.fnName fg.params acc)
 
@@ -155,7 +158,7 @@ record OperandRoles where
   constructor MkOperandRoles
   consumed, borrowed : List UOpId
 
-classifyNodeOperandsST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s ->
+classifyNodeOperandsST : CalleeModes -> FnIndexST s ->
                          STVec s UOpId -> STVec s UOpId -> UOpNode -> ST s OperandRoles
 classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
   clearSTVec consVec; clearSTVec borVec
@@ -407,8 +410,8 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
-promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = do
+promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
   backing <- newSTTable idx.nodeCap
@@ -497,15 +500,13 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
               modifySTRef constructors $ \m =>
                 let (below, js) = fromMaybe (False, []) (SM.lookup sumId m)
                 in SM.insert sumId (below, j :: js) m
-              case order of
-                ObservableDrops => pure ()
-                SilentDrops => forEachST nd.src (\u => do
-                  Just candidate <- resultAtST idx.defs u | Nothing => pure ()
-                  let (TSum _, _, InstField _ _ _) = viewNode candidate | _ => pure ()
-                  Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
-                  -- Keep the earliest assembly after the final read of p.
-                  Nothing <- local lastUse p | Just _ => pure ()
-                  insertST packaged p (r,j))))
+              forEachST nd.src (\u => do
+                Just candidate <- resultAtST idx.defs u | Nothing => pure ()
+                let (TSum _, _, InstField _ _ _) = viewNode candidate | _ => pure ()
+                Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
+                -- Keep the earliest assembly after the final read of p.
+                Nothing <- local lastUse p | Just _ => pure ()
+                insertST packaged p (r,j))))
           writeSTRef jRef (minus j 1))
         mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
@@ -541,9 +542,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
                   whenJustST root $ \owner => do
                     -- A retained projection starts a new chain. Otherwise
                     -- keep its actual owner across immutable field reads.
-                    case order of
-                      SilentDrops => insertST backing fid owner
-                      ObservableDrops => pure ()
+                    insertST backing fid owner
                     mTy <- map (map defTy) (lookupST idx.defs cid)
                     (dCon, mFirstCon) <- case mTy of
                       Just (TSum sid) => do
@@ -589,9 +588,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
                       Nothing => pure False
                       Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
                     -- Promoting a child may release its container and siblings earlier.
-                    rebuild <- case order of
-                      SilentDrops => testBitST rebuilt fid
-                      ObservableDrops => pure False
+                    rebuild <- testBitST rebuilt fid
                     pDesc <- ifST (descHasCall || dCon || rebuild || moves) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))))
@@ -667,16 +664,10 @@ computeLiveInFixpointST idx sc = do
                 q <- testBitST inQueue p; unlessST q (setBitST inQueue p >> (do _ <- pushSTVec workVec p; pure ()))))))
         pure True
 
-public export
-record CallFacts where
-  constructor Calls
-  modes : StrMap (List (Ty, OwnershipMode))
-  cleanup : DropOrder
-
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region
 ||| `OpField` ownership promotion, cached operand roles, and worklist liveness fixpoint.
 public export
-analyzePerceusScopeST : CallFacts -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
+analyzePerceusScopeST : CalleeModes -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
 analyzePerceusScopeST calls idx scopeRoot = do
   (scopeRgns, scopeSet) <- discoverScopeRgnsST idx scopeRoot
   promSet <- newSTBitSet idx.nodeCap; unionInPlaceST promSet idx.basePromotedLoads
@@ -689,13 +680,13 @@ analyzePerceusScopeST calls idx scopeRoot = do
       classifyOne u = do
         mNd <- resultAtST idx.defs u
         whenJustST mNd (\nd => do
-          roles <- classifyNodeOperandsST calls.modes idx consVec borVec nd
+          roles <- classifyNodeOperandsST calls idx consVec borVec nd
           whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
           -- A constructor can take a record or rebuild it from fields.
           -- Observe a crossing only at a later constructor in this same
           -- block. Sibling arms cannot supply this evidence.
-          case (calls.cleanup, nd.instr) of
-            (SilentDrops, InstCon s c FreshCell) => do
+          case nd.instr of
+            InstCon s c FreshCell => do
               forEachST roles.consumed $ \v => do
                 Just [p] <- lookupST idx.baseViewContainers v | _ => pure ()
                 Just r <- lookupST packed p | Nothing => pure ()
@@ -708,7 +699,7 @@ analyzePerceusScopeST calls idx scopeRoot = do
             _ => pure ()
           insertST rolesTbl u roles)
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts classifyOne >> classifyOne rn.term))
-  promoteFieldsInScopeST calls.cleanup idx scopeRgns scopeSet callMoves beyond promSet
+  promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet
   liveInTbl <- newSTTable idx.rgnCap
   let sc = MkPerceusScopeST scopeRgns scopeSet promSet rolesTbl liveInTbl
   computeLiveInFixpointST idx sc

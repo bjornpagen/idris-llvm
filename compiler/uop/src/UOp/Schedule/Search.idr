@@ -23,9 +23,11 @@ import UOp.Schedule.CostModel
 
 ||| chunk * width + lane must cover the vocabulary and fit signed i64.
 export
-validChunks : (count, width, cols : Integer) -> Bool
-validChunks count width cols =
-  count > 0 && width > 0 && cols > 0 && count * width >= cols && count * width <= 9223372036854775808
+chunkPadding : (count, width, cols : Integer) -> Maybe Nat
+chunkPadding count width cols = do
+  let end = count * width
+  guard (count > 0 && width > 0 && cols > 0 && end >= cols && end <= 9223372036854775808)
+  pure (cast (end - cols))
 
 ||| Closed physical storage layout of a verified contraction's RHS matrix.
 ||| - `RhsStrided False ldB`: row-major `B[k * ldB + j]`.
@@ -1728,7 +1730,7 @@ parseSeededContraction fg =
     chunkCoverageOk : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> Bool
     chunkCoverageOk nm chunkColsId numChunksId vId =
       case (constI64InMap nm chunkColsId, constI64InMap nm numChunksId, constI64InMap nm vId) of
-        (Just cc, Just nc, Just vv) => validChunks nc cc vv
+        (Just cc, Just nc, Just vv) => isJust (chunkPadding nc cc vv)
         _                           => True
 
     parseOnlineVocabStage1 : SM.SortedMap UOpId UOpNode -> SM.SortedMap RegionId RegionNode -> Nat ->

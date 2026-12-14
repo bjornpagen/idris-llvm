@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Plain monomorphic types, byte-class numerals, niche sum layouts, decidable
-||| type equality, capability unforgeability predicates, and fuel-free
-||| Knaster-Tarski fixpoints over finite type DAGs.
+||| type equality, and reachability over recursive storage types.
 |||
 ||| Mutable optimization facts such as borrowing, uniqueness, or static
 ||| placement are deliberately absent from `Ty` so optimizations never trigger
@@ -11,7 +10,6 @@ module UOp.Types
 
 import Data.List
 import Data.Maybe
-import Data.SortedMap
 import UOp.Bits
 
 %default total
@@ -177,7 +175,6 @@ data Ty : Type where
   TMemo     : Ty -> Ty
   THolePtr  : Ty -> Ty
   TReuseTok : Ty
-  TForeign  : (foreignId : Nat) -> Ty
   TF32      : Ty
   TF16      : Ty
   TBF16     : Ty
@@ -227,7 +224,6 @@ tyTag (TClosure _) = 16
 tyTag (TMemo _)    = 17
 tyTag (THolePtr _) = 18
 tyTag TReuseTok    = 19
-tyTag (TForeign _) = 20
 tyTag TF32         = 21
 tyTag TF16         = 22
 tyTag TBF16        = 23
@@ -316,10 +312,6 @@ decEqTy a b with (decNat (tyTag a) (tyTag b))
       Yes Refl => Yes Refl
       No neq   => No (\case Refl => neq Refl)
   decEqTy TReuseTok TReuseTok | Yes _ = Yes Refl
-  decEqTy (TForeign a) (TForeign b) | Yes _ =
-    case decNat a b of
-      Yes Refl => Yes Refl
-      No neq   => No (\case Refl => neq Refl)
   decEqTy TF32 TF32 | Yes _ = Yes Refl
   decEqTy TF16 TF16 | Yes _ = Yes Refl
   decEqTy TBF16 TBF16 | Yes _ = Yes Refl
@@ -378,7 +370,6 @@ showTy (TClosure k) = "clos#" ++ show k
 showTy (TMemo a) = "memo<" ++ showTy a ++ ">"
 showTy (THolePtr a) = "hole<" ++ showTy a ++ ">"
 showTy TReuseTok = "reuse_tok"
-showTy (TForeign k) = "foreign#" ++ show k
 showTy TF32 = "f32"
 showTy TF16 = "f16"
 showTy TBF16 = "bf16"
@@ -571,18 +562,8 @@ public export
 headerIsCounted : (rc : Nat) -> (saturated : Nat) -> Bool
 headerIsCounted rc sat = rc > 0 && rc < sat
 
--- Finite Type Environment & Fuel-Free Knaster-Tarski Fixpoints
-
-public export
-record ForeignMeta where
-  constructor MkForeignMeta
-  foreignId     : Nat
-  hasDrop       : Bool
-  isSendForeign : Bool
-
-public export
-Eq ForeignMeta where
-  a == b = a.foreignId == b.foreignId && a.hasDrop == b.hasDrop && a.isSendForeign == b.isSendForeign
+-- Only language storage has a type here. Rust releases are explicit
+-- calls, so the last reference to a cell cannot invoke user code.
 
 public export
 record SumMeta where
@@ -599,21 +580,15 @@ public export
 record TypeEnv where
   constructor MkTypeEnv
   sums     : List SumMeta
-  foreigns : List ForeignMeta
 
 public export
 emptyTypeEnv : TypeEnv
-emptyTypeEnv = MkTypeEnv [] []
+emptyTypeEnv = MkTypeEnv []
 
 public export
 lookupSum : Nat -> List SumMeta -> Maybe SumMeta
 lookupSum _ [] = Nothing
 lookupSum k (s :: ss) = if s.sumId == k then Just s else lookupSum k ss
-
-public export
-lookupForeign : Nat -> List ForeignMeta -> Maybe ForeignMeta
-lookupForeign _ [] = Nothing
-lookupForeign k (f :: fs) = if f.foreignId == k then Just f else lookupForeign k fs
 
 public export
 listNth : Nat -> List a -> Maybe a
@@ -637,384 +612,72 @@ lookupFieldTy env sid cid fidx =
     Nothing => Nothing
     Just fs => listNth fidx fs
 
--- Knaster-Tarski finite-lattice fixpoint iteration over `env.sums`.
--- On a finite set of N declared sum types, any monotone operator on `Bool^N`
--- converges in at most N iterations (height of the lattice = N). Zero fuel!
+-- Nothing stops at the first obstruction. Just carries a visited set,
+-- the dependency list for promotion, or unit for closed-type admission.
+public export
+data Reachability = Undeclared | LocalOnly | PromisedCell
 
 public export
-lookupVal : Bool -> Nat -> List (Nat, Bool) -> Bool
-lookupVal def _ [] = def
-lookupVal def k ((k', v) :: rest) = if k == k' then v else lookupVal def k rest
+inspectTy : Reachability -> (Nat -> a -> Maybe a) -> Ty -> a -> Maybe a
+public export
+inspectFields : Reachability -> (Nat -> a -> Maybe a) -> List Ty -> a -> Maybe a
+
+inspectTy _ visit (TSum sid) acc = visit sid acc
+inspectTy k visit (TProd xs) acc = inspectFields k visit xs acc
+inspectTy k visit (TArray _ t) acc = inspectTy k visit t acc
+inspectTy PromisedCell _ (TLArray _ _) _ = Nothing
+inspectTy k visit (TLArray _ t) acc = inspectTy k visit t acc
+inspectTy k visit (TVec _ t) acc = inspectTy k visit t acc
+inspectTy k visit (TMemo t) acc = inspectTy k visit t acc
+inspectTy Undeclared visit (TIORef t) acc = inspectTy Undeclared visit t acc
+inspectTy Undeclared visit (TIOArray t) acc = inspectTy Undeclared visit t acc
+inspectTy Undeclared visit (THolePtr t) acc = inspectTy Undeclared visit t acc
+inspectTy LocalOnly _ TBuffer _ = Nothing
+inspectTy LocalOnly _ (TIORef _) _ = Nothing
+inspectTy LocalOnly _ (TIOArray _) _ = Nothing
+inspectTy LocalOnly _ (THolePtr _) _ = Nothing
+inspectTy LocalOnly _ TReuseTok _ = Nothing
+inspectTy LocalOnly _ THandle _ = Nothing
+inspectTy _ _ _ acc = Just acc
+
+inspectFields _ _ [] acc = Just acc
+inspectFields k visit (x :: xs) acc = case inspectTy k visit x acc of
+  Nothing => Nothing
+  Just acc' => inspectFields k visit xs acc'
 
 public export
-iterateSums : List SumMeta -> (List (Nat, Bool) -> List (Nat, Bool)) ->
-              List (Nat, Bool) -> List (Nat, Bool)
-iterateSums [] _ vals = vals
-iterateSums (_ :: rest) step vals =
-  let next = step vals
-  in if next == vals then vals else iterateSums rest step next
-
-iterateSumMap : List SumMeta ->
-                (SortedMap Nat Bool -> (SortedMap Nat Bool, Bool)) ->
-                SortedMap Nat Bool -> SortedMap Nat Bool
-iterateSumMap [] _ vals = vals
-iterateSumMap (_ :: rest) step vals =
-  let (next, changed) = step vals
-  in if changed then iterateSumMap rest step next else vals
-
-lookupMapVal : Bool -> Nat -> SortedMap Nat Bool -> Bool
-lookupMapVal def k m = fromMaybe def (lookup k m)
-
-initSumMap : Bool -> List SumMeta -> SortedMap Nat Bool
-initSumMap initVal = foldr (\sm, acc => insert sm.sumId initVal acc) empty
-
-stepSumMap : Bool -> List SumMeta -> (SumMeta -> SortedMap Nat Bool -> Bool) ->
-             SortedMap Nat Bool -> (SortedMap Nat Bool, Bool)
-stepSumMap initVal sums evalSm vals = go sums vals False
-  where
-    go : List SumMeta -> SortedMap Nat Bool -> Bool -> (SortedMap Nat Bool, Bool)
-    go [] acc changed = (acc, changed)
-    go (sm :: rest) acc changed =
-      let oldV = lookupMapVal initVal sm.sumId vals
-          newV = evalSm sm vals
-      in if newV == oldV
-           then go rest acc changed
-           else go rest (insert sm.sumId newV acc) True
-
--- 1. `hasEffectfulDrop`: least fixpoint (starts from all False; cycle without drop = False)
+inspectCtors : Reachability -> (Nat -> a -> Maybe a) -> List (List Ty) -> a -> Maybe a
+inspectCtors _ _ [] acc = Just acc
+inspectCtors k visit (xs :: rest) acc = case inspectFields k visit xs acc of
+  Nothing => Nothing
+  Just acc' => inspectCtors k visit rest acc'
 
 public export
-dropStepTy : TypeEnv -> List (Nat, Bool) -> Ty -> Bool
+inspectSum : Reachability -> (Nat -> a -> Maybe a) -> SumMeta -> a -> Maybe a
+inspectSum PromisedCell visit sm acc =
+  if sm.hasInPlacePromise then Nothing else inspectCtors PromisedCell visit sm.ctors acc
+inspectSum k visit sm acc = inspectCtors k visit sm.ctors acc
+
+-- A fresh descent consumes one declaration. Other paths that re-enter
+-- the same sum can reuse the visit even in a mutually recursive family.
 public export
-dropStepList : TypeEnv -> List (Nat, Bool) -> List Ty -> Bool
+visitSum : Reachability -> TypeEnv -> List SumMeta -> Nat -> List Nat -> Maybe (List Nat)
+visitSum _ _ [] sid seen = if elem sid seen then Just seen else Nothing
+visitSum k e (_ :: rest) sid seen =
+  if elem sid seen then Just seen else case lookupSum sid e.sums of
+    Nothing => Nothing
+    Just sm => inspectSum k (visitSum k e rest) sm (sid :: seen)
 
-dropStepTy env _ (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => True
-    Just m  => m.hasDrop
-dropStepTy _ vals (TSum sid) = lookupVal True sid vals
-dropStepTy env vals (TProd xs) = dropStepList env vals xs
-dropStepTy env vals (TArray _ a) = dropStepTy env vals a
-dropStepTy env vals (TLArray _ a) = dropStepTy env vals a
-dropStepTy env vals (TIORef a) = dropStepTy env vals a
-dropStepTy env vals (TIOArray a) = dropStepTy env vals a
-dropStepTy env vals (TMemo a) = dropStepTy env vals a
-dropStepTy env vals (TVec _ a) = dropStepTy env vals a
-dropStepTy _ _ _ = False
-
-dropStepList _ _ [] = False
-dropStepList env vals (x :: xs) = dropStepTy env vals x || dropStepList env vals xs
-
-public export
-hasEffectfulDropWithMap : TypeEnv -> SortedMap Nat Bool -> Ty -> Bool
-dropMapStepList : TypeEnv -> SortedMap Nat Bool -> List Ty -> Bool
-
-hasEffectfulDropWithMap env _ (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => True
-    Just m  => m.hasDrop
-hasEffectfulDropWithMap _ vals (TSum sid) = lookupMapVal True sid vals
-hasEffectfulDropWithMap env vals (TProd xs) = dropMapStepList env vals xs
-hasEffectfulDropWithMap env vals (TArray _ a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap env vals (TLArray _ a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap env vals (TIORef a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap env vals (TIOArray a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap env vals (TMemo a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap env vals (TVec _ a) = hasEffectfulDropWithMap env vals a
-hasEffectfulDropWithMap _ _ _ = False
-
-dropMapStepList _ _ [] = False
-dropMapStepList env vals (x :: xs) =
-  hasEffectfulDropWithMap env vals x || dropMapStepList env vals xs
-
-||| Fast early-stopping `SortedMap`-backed least fixpoint for `hasEffectfulDrop`.
-public export
-computeDropMap : TypeEnv -> SortedMap Nat Bool
-computeDropMap env =
-  iterateSumMap env.sums
-    (stepSumMap False env.sums (\sm, vals => any (dropMapStepList env vals) sm.ctors))
-    (initSumMap False env.sums)
-
-public export
-dropFixpoint : TypeEnv -> List (Nat, Bool)
-dropFixpoint env =
-  let m = computeDropMap env
-  in map (\sm => (sm.sumId, lookupMapVal True sm.sumId m)) env.sums
-
--- Single-source reachability DFS matching `dropFixpoint` (visits only sums reachable from `ty`).
-mutual
-  public export
-  dropDfsTy : TypeEnv -> List SumMeta -> List Nat -> Ty -> (Bool, List Nat)
-  dropDfsTy env _ vis (TForeign fid) =
-    (case lookupForeign fid env.foreigns of
-       Nothing => True
-       Just m  => m.hasDrop, vis)
-  dropDfsTy env rem vis (TSum sid) =
-    if elem sid vis then (False, vis)
-    else case lookupSum sid env.sums of
-      Nothing => (True, vis)
-      Just sm => case rem of
-        []        => (False, sid :: vis)
-        _ :: rest => dropDfsCtors env rest (sid :: vis) sm.ctors
-  dropDfsTy env rem vis (TProd xs) = dropDfsList env rem vis xs
-  dropDfsTy env rem vis (TArray _ a) = dropDfsTy env rem vis a
-  dropDfsTy env rem vis (TLArray _ a) = dropDfsTy env rem vis a
-  dropDfsTy env rem vis (TIORef a) = dropDfsTy env rem vis a
-  dropDfsTy env rem vis (TIOArray a) = dropDfsTy env rem vis a
-  dropDfsTy env rem vis (TMemo a) = dropDfsTy env rem vis a
-  dropDfsTy env rem vis (TVec _ a) = dropDfsTy env rem vis a
-  dropDfsTy _ _ vis _ = (False, vis)
-
-  public export
-  dropDfsList : TypeEnv -> List SumMeta -> List Nat -> List Ty -> (Bool, List Nat)
-  dropDfsList _ _ vis [] = (False, vis)
-  dropDfsList env rem vis (x :: xs) =
-    let (b, vis1) = dropDfsTy env rem vis x
-    in if b then (True, vis1) else dropDfsList env rem vis1 xs
-
-  public export
-  dropDfsCtors : TypeEnv -> List SumMeta -> List Nat -> List (List Ty) -> (Bool, List Nat)
-  dropDfsCtors _ _ vis [] = (False, vis)
-  dropDfsCtors env rem vis (c :: cs) =
-    let (b, vis1) = dropDfsList env rem vis c
-    in if b then (True, vis1) else dropDfsCtors env rem vis1 cs
-
-||| Exact fuel-free least fixpoint: True iff dropping a value of `ty` can run
-||| a foreign destructor.
-public export
-hasEffectfulDrop : TypeEnv -> Ty -> Bool
-hasEffectfulDrop env (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => True
-    Just m  => m.hasDrop
-hasEffectfulDrop env (TSum sid) = fst (dropDfsTy env env.sums [] (TSum sid))
-hasEffectfulDrop env (TProd xs) = fst (dropDfsList env env.sums [] xs)
-hasEffectfulDrop env (TArray _ a) = hasEffectfulDrop env a
-hasEffectfulDrop env (TLArray _ a) = hasEffectfulDrop env a
-hasEffectfulDrop env (TIORef a) = hasEffectfulDrop env a
-hasEffectfulDrop env (TIOArray a) = hasEffectfulDrop env a
-hasEffectfulDrop env (TMemo a) = hasEffectfulDrop env a
-hasEffectfulDrop env (TVec _ a) = hasEffectfulDrop env a
-hasEffectfulDrop _ _ = False
-
--- 2. `isSendTy`: greatest fixpoint (starts from all True; cycle without !Send = True)
-
-public export
-sendStepTy : TypeEnv -> List (Nat, Bool) -> Ty -> Bool
-public export
-sendStepList : TypeEnv -> List (Nat, Bool) -> List Ty -> Bool
-
-sendStepTy _ _ TBuffer = False
-sendStepTy _ _ (TIORef _) = False
-sendStepTy _ _ (TIOArray _) = False
-sendStepTy _ _ (THolePtr _) = False
-sendStepTy _ _ TReuseTok = False
-sendStepTy _ _ THandle = False
-sendStepTy env _ (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => False
-    Just m  => m.isSendForeign
-sendStepTy _ vals (TSum sid) = lookupVal False sid vals
-sendStepTy env vals (TProd xs) = sendStepList env vals xs
-sendStepTy env vals (TArray _ a) = sendStepTy env vals a
-sendStepTy env vals (TLArray _ a) = sendStepTy env vals a
-sendStepTy env vals (TMemo a) = sendStepTy env vals a
-sendStepTy env vals (TVec _ a) = sendStepTy env vals a
-sendStepTy _ _ _ = True
-
-sendStepList _ _ [] = True
-sendStepList env vals (x :: xs) = sendStepTy env vals x && sendStepList env vals xs
-
-public export
-isSendTyWithMap : TypeEnv -> SortedMap Nat Bool -> Ty -> Bool
-sendMapStepList : TypeEnv -> SortedMap Nat Bool -> List Ty -> Bool
-
-isSendTyWithMap _ _ TBuffer = False
-isSendTyWithMap _ _ (TIORef _) = False
-isSendTyWithMap _ _ (TIOArray _) = False
-isSendTyWithMap _ _ (THolePtr _) = False
-isSendTyWithMap _ _ TReuseTok = False
-isSendTyWithMap _ _ THandle = False
-isSendTyWithMap env _ (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => False
-    Just m  => m.isSendForeign
-isSendTyWithMap _ vals (TSum sid) = lookupMapVal False sid vals
-isSendTyWithMap env vals (TProd xs) = sendMapStepList env vals xs
-isSendTyWithMap env vals (TArray _ a) = isSendTyWithMap env vals a
-isSendTyWithMap env vals (TLArray _ a) = isSendTyWithMap env vals a
-isSendTyWithMap env vals (TMemo a) = isSendTyWithMap env vals a
-isSendTyWithMap env vals (TVec _ a) = isSendTyWithMap env vals a
-isSendTyWithMap _ _ _ = True
-
-sendMapStepList _ _ [] = True
-sendMapStepList env vals (x :: xs) =
-  isSendTyWithMap env vals x && sendMapStepList env vals xs
-
-||| Fast early-stopping `SortedMap`-backed greatest fixpoint for `isSendTy`.
-public export
-computeSendMap : TypeEnv -> SortedMap Nat Bool
-computeSendMap env =
-  iterateSumMap env.sums
-    (stepSumMap True env.sums (\sm, vals => all (sendMapStepList env vals) sm.ctors))
-    (initSumMap True env.sums)
-
--- Dual reachability DFS for `not . isSendTy` (returns True iff a `!Send` witness is reachable).
-mutual
-  public export
-  notSendDfsTy : TypeEnv -> List SumMeta -> List Nat -> Ty -> (Bool, List Nat)
-  notSendDfsTy _ _ vis TBuffer = (True, vis)
-  notSendDfsTy _ _ vis (TIORef _) = (True, vis)
-  notSendDfsTy _ _ vis (TIOArray _) = (True, vis)
-  notSendDfsTy _ _ vis (THolePtr _) = (True, vis)
-  notSendDfsTy _ _ vis TReuseTok = (True, vis)
-  notSendDfsTy _ _ vis THandle = (True, vis)
-  notSendDfsTy env _ vis (TForeign fid) =
-    (case lookupForeign fid env.foreigns of
-       Nothing => True
-       Just m  => not m.isSendForeign, vis)
-  notSendDfsTy env rem vis (TSum sid) =
-    if elem sid vis then (False, vis)
-    else case lookupSum sid env.sums of
-      Nothing => (True, vis)
-      Just sm => case rem of
-        []        => (False, sid :: vis)
-        _ :: rest => notSendDfsCtors env rest (sid :: vis) sm.ctors
-  notSendDfsTy env rem vis (TProd xs) = notSendDfsList env rem vis xs
-  notSendDfsTy env rem vis (TArray _ a) = notSendDfsTy env rem vis a
-  notSendDfsTy env rem vis (TLArray _ a) = notSendDfsTy env rem vis a
-  notSendDfsTy env rem vis (TMemo a) = notSendDfsTy env rem vis a
-  notSendDfsTy env rem vis (TVec _ a) = notSendDfsTy env rem vis a
-  notSendDfsTy _ _ vis _ = (False, vis)
-
-  public export
-  notSendDfsList : TypeEnv -> List SumMeta -> List Nat -> List Ty -> (Bool, List Nat)
-  notSendDfsList _ _ vis [] = (False, vis)
-  notSendDfsList env rem vis (x :: xs) =
-    let (b, vis1) = notSendDfsTy env rem vis x
-    in if b then (True, vis1) else notSendDfsList env rem vis1 xs
-
-  public export
-  notSendDfsCtors : TypeEnv -> List SumMeta -> List Nat -> List (List Ty) -> (Bool, List Nat)
-  notSendDfsCtors _ _ vis [] = (False, vis)
-  notSendDfsCtors env rem vis (c :: cs) =
-    let (b, vis1) = notSendDfsList env rem vis c
-    in if b then (True, vis1) else notSendDfsCtors env rem vis1 cs
-
-||| Exact fuel-free greatest fixpoint: True iff `ty` cannot transitively reach
-||| shard-local mutable handles or `!Send` foreign types.
-||| Undeclared `TSum` IDs default conservatively to `False`.
 public export
 isSendTy : TypeEnv -> Ty -> Bool
-isSendTy _ TBuffer = False
-isSendTy _ (TIORef _) = False
-isSendTy _ (TIOArray _) = False
-isSendTy _ (THolePtr _) = False
-isSendTy _ TReuseTok = False
-isSendTy _ THandle = False
-isSendTy env (TForeign fid) =
-  case lookupForeign fid env.foreigns of
-    Nothing => False
-    Just m  => m.isSendForeign
-isSendTy env (TSum sid) = not (fst (notSendDfsTy env env.sums [] (TSum sid)))
-isSendTy env (TProd xs) = not (fst (notSendDfsList env env.sums [] xs))
-isSendTy env (TArray _ a) = isSendTy env a
-isSendTy env (TLArray _ a) = isSendTy env a
-isSendTy env (TMemo a) = isSendTy env a
-isSendTy env (TVec _ a) = isSendTy env a
-isSendTy _ _ = True
+isSendTy e t = isJust (inspectTy LocalOnly (visitSum LocalOnly e e.sums) t [])
 
--- 3. `coveredPromise`: least fixpoint (starts from all False)
-
-public export
-promiseStepTy : TypeEnv -> List (Nat, Bool) -> Ty -> Bool
-public export
-promiseStepList : TypeEnv -> List (Nat, Bool) -> List Ty -> Bool
-
-promiseStepTy _ vals (TSum sid) = lookupVal True sid vals
-promiseStepTy env vals (TProd xs) = promiseStepList env vals xs
-promiseStepTy env vals (TArray _ a) = promiseStepTy env vals a
-promiseStepTy _ _ (TLArray _ _) = True
-promiseStepTy env vals (TMemo a) = promiseStepTy env vals a
-promiseStepTy env vals (TVec _ a) = promiseStepTy env vals a
-promiseStepTy _ _ _ = False
-
-promiseStepList _ _ [] = False
-promiseStepList env vals (x :: xs) = promiseStepTy env vals x || promiseStepList env vals xs
-
-public export
-coveredPromiseWithMap : TypeEnv -> SortedMap Nat Bool -> Ty -> Bool
-promiseMapStepList : TypeEnv -> SortedMap Nat Bool -> List Ty -> Bool
-
-coveredPromiseWithMap _ vals (TSum sid) = lookupMapVal True sid vals
-coveredPromiseWithMap env vals (TProd xs) = promiseMapStepList env vals xs
-coveredPromiseWithMap env vals (TArray _ a) = coveredPromiseWithMap env vals a
-coveredPromiseWithMap _ _ (TLArray _ _) = True
-coveredPromiseWithMap env vals (TMemo a) = coveredPromiseWithMap env vals a
-coveredPromiseWithMap env vals (TVec _ a) = coveredPromiseWithMap env vals a
-coveredPromiseWithMap _ _ _ = False
-
-promiseMapStepList _ _ [] = False
-promiseMapStepList env vals (x :: xs) =
-  coveredPromiseWithMap env vals x || promiseMapStepList env vals xs
-
-||| Fast early-stopping `SortedMap`-backed least fixpoint for `coveredPromise`.
-public export
-computeCoveredPromiseMap : TypeEnv -> SortedMap Nat Bool
-computeCoveredPromiseMap env =
-  iterateSumMap env.sums
-    (stepSumMap False env.sums (\sm, vals => sm.hasInPlacePromise || any (promiseMapStepList env vals) sm.ctors))
-    (initSumMap False env.sums)
-
-public export
-promiseFixpoint : TypeEnv -> List (Nat, Bool)
-promiseFixpoint env =
-  let m = computeCoveredPromiseMap env
-  in map (\sm => (sm.sumId, lookupMapVal True sm.sumId m)) env.sums
-
--- Single-source reachability DFS matching `promiseFixpoint` (visits only sums reachable from `ty`).
-mutual
-  public export
-  promiseDfsTy : TypeEnv -> List SumMeta -> List Nat -> Ty -> (Bool, List Nat)
-  promiseDfsTy env rem vis (TSum sid) =
-    if elem sid vis then (False, vis)
-    else case lookupSum sid env.sums of
-      Nothing => (True, vis)
-      Just sm =>
-        if sm.hasInPlacePromise then (True, sid :: vis)
-        else case rem of
-          []        => (False, sid :: vis)
-          _ :: rest => promiseDfsCtors env rest (sid :: vis) sm.ctors
-  promiseDfsTy env rem vis (TProd xs) = promiseDfsList env rem vis xs
-  promiseDfsTy env rem vis (TArray _ a) = promiseDfsTy env rem vis a
-  promiseDfsTy _ _ vis (TLArray _ _) = (True, vis)
-  promiseDfsTy env rem vis (TMemo a) = promiseDfsTy env rem vis a
-  promiseDfsTy env rem vis (TVec _ a) = promiseDfsTy env rem vis a
-  promiseDfsTy _ _ vis _ = (False, vis)
-
-  public export
-  promiseDfsList : TypeEnv -> List SumMeta -> List Nat -> List Ty -> (Bool, List Nat)
-  promiseDfsList _ _ vis [] = (False, vis)
-  promiseDfsList env rem vis (x :: xs) =
-    let (b, vis1) = promiseDfsTy env rem vis x
-    in if b then (True, vis1) else promiseDfsList env rem vis1 xs
-
-  public export
-  promiseDfsCtors : TypeEnv -> List SumMeta -> List Nat -> List (List Ty) -> (Bool, List Nat)
-  promiseDfsCtors _ _ vis [] = (False, vis)
-  promiseDfsCtors env rem vis (c :: cs) =
-    let (b, vis1) = promiseDfsList env rem vis c
-    in if b then (True, vis1) else promiseDfsCtors env rem vis1 cs
-
-||| Exact fuel-free least fixpoint: True iff `ty` or any reachable field carries
-||| an in-place uniqueness promise (forbidding `.rodata` static promotion).
-||| Undeclared `TSum` IDs default conservatively to `True`.
 public export
 coveredPromise : TypeEnv -> Ty -> Bool
-coveredPromise env (TSum sid) = fst (promiseDfsTy env env.sums [] (TSum sid))
-coveredPromise env (TProd xs) = fst (promiseDfsList env env.sums [] xs)
-coveredPromise env (TArray _ a) = coveredPromise env a
-coveredPromise _ (TLArray _ _) = True
-coveredPromise env (TMemo a) = coveredPromise env a
-coveredPromise env (TVec _ a) = coveredPromise env a
-coveredPromise _ _ = False
+coveredPromise e t = isNothing (inspectTy PromisedCell (visitSum PromisedCell e e.sums) t [])
+
+||| Dependencies on other sums for static cell promotion. A direct
+||| promise or a linear array forbids promotion before any graph walk.
+export
+promotionDependencies : SumMeta -> Maybe (List Nat)
+promotionDependencies sm = inspectSum PromisedCell (\sid, ids => Just (sid :: ids)) sm []

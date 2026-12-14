@@ -183,8 +183,8 @@ fusePulls fg0 = runST (\s => do
     ns <- valuesNatMap st.nodes
     nodes <- mapListST (\n => do
       r <- lookupNatMapOr moves n.home n.home
-      src <- mapListST (\u => lookupNatMapOr subst u u) n.src
-      pure (relabelNode n.nodeId r src n)) ns
+      src <- remapSrcM (\u => lookupNatMapOr subst u u) n.src
+      pure (relabelNode n.nodeId r n src)) ns
     rs <- valuesNatMap st.rgns
     regions <- mapListST (expandStmtsST (\u => do
       live <- containsNatMap st.nodes u

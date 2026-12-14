@@ -116,8 +116,8 @@ buildEntryWrapperST m = do
   arena <- newEmptyFnArenaST m.origName (resultType m.result) (length m.origParams + 12) 2
   initArg <- case m.loopInit of
     Nothing => pure (the (List UOpId) [])
-    Just (iTy, iCv) => do
-      ic <- appendFreshPureST arena iTy 0 [] (InstConst iCv)
+    Just iCv => do
+      ic <- appendFreshPureST arena (constTy iCv) 0 [] (InstConst iCv)
       pure [ic]
   paramIds <- bindFrameArgsST arena m.origParams
   (retVal, call, loads) <- callWorkerST arena m (initArg ++ paramIds)
@@ -213,7 +213,7 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
 
 -- 4. A closed accumulator loop can become the worker's entry.
 
-matchPeelHeaderST : STFnArena s -> FnGraph -> ST s (Maybe (RegionId, RegionNode, Ty, ConstVal))
+matchPeelHeaderST : STFnArena s -> FnGraph -> ST s (Maybe (RegionId, RegionNode, ConstVal))
 matchPeelHeaderST arena frFg = do
   Just root <- lookupRegionST arena frFg.root | Nothing => pure Nothing
   let ([], [(0, body)]) = (root.stmts, root.decls) | _ => pure Nothing
@@ -227,16 +227,16 @@ matchPeelHeaderST arena frFg = do
   Just value <- lookupNodeST arena ini | Nothing => pure Nothing
   let InstConst literal = value.instr | _ => pure Nothing
   pure (if value.ty == acc.argTy && isImmortalVal value
-          then Just (body, loop, value.ty, literal) else Nothing)
+          then Just (body, loop, literal) else Nothing)
 
-peelAccumLoopInPlaceST : FnGraph -> ST s (FnGraph, Maybe (Ty, ConstVal))
+peelAccumLoopInPlaceST : FnGraph -> ST s (FnGraph, Maybe ConstVal)
 peelAccumLoopInPlaceST frFg =
   ifST (any (\nd => nd.op == OpHole) frFg.nodes) (pure (frFg, Nothing)) $ do
     arena <- loadFnArenaST frFg
     mHdr  <- matchPeelHeaderST arena frFg
     case mHdr of
       Nothing => pure (frFg, Nothing)
-      Just (loopR, loopRn, initTy, initCv) => do
+      Just (loopR, loopRn, initCv) => do
         nCap0 <- readSTRef arena.nextNode
         rCap0 <- readSTRef arena.nextRgn
         let nCap = max 1 nCap0
@@ -285,7 +285,7 @@ peelAccumLoopInPlaceST frFg =
           forEachST frFg.nodes (\n => do
             live <- testBitST inLoopNdBS n.nodeId
             unlessST live (deleteNodeST arena n.nodeId))
-          pure (!(freezeFnArenaST arena), Just (initTy, initCv))
+          pure (!(freezeFnArenaST arena), Just initCv)
 
 -- 5. Rewrite one cyclic SCC onto the contiguous LIFO frame stack
 
@@ -314,8 +314,8 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
                 Just callee => do
                   newSrc <- case callee.loopInit of
                     Nothing => pure tn.src
-                    Just (iTy, iCv) => do
-                      ic <- appendFreshPureST arena iTy rid [] (InstConst iCv)
+                    Just iCv => do
+                      ic <- appendFreshPureST arena (constTy iCv) rid [] (InstConst iCv)
                       pure (ic :: tn.src)
                   putNodeST arena (mkTermNode tn.nodeId
                     rid newSrc (InstTailCall callee.frName)).node

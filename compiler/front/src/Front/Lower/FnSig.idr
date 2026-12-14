@@ -82,8 +82,8 @@ paramLocals fc ps us = case unpackArgs ps us of
     unpackArgs [] [] = Just []
     unpackArgs (PStatic s :: rest) ids = (VStatic s ::) <$> unpackArgs rest ids
     unpackArgs (PErased :: rest) ids = (VErased ::) <$> unpackArgs rest ids
-    unpackArgs (PRuntime t _ mask sh :: rest) (u :: ids) =
-      let v = maybe (VRuntime u t mask) (VRefined u t) sh
+    unpackArgs (PRuntime t _ sh :: rest) (u :: ids) =
+      let v = maybe (VRuntime u t) (VRefined u t) sh
       in (v ::) <$> unpackArgs rest ids
     unpackArgs (PStaticCap tm tys :: rest) ids =
       let (captured, more) = splitAt (length tys) ids
@@ -162,25 +162,6 @@ checkRelWithLater fc cod (a :: as) lenv =
         else ok !(isRelevantInType 0 cod)
     _ => ok !(isRelevantInType 0 cod)
 
-public export
-closArgMask : ClosedTerm -> LowerM (List Bool)
-closArgMask rawTy = do
-  ty <- normaliseHead rawTy
-  case ty of
-    Bind _ _ (Pi _ rig _ dom) cod =>
-      let cod0 = subst (Erased EmptyFC Placeholder) cod in
-      if isErased rig
-        then map (True ::) <$> closArgMask cod0
-        else bindL (isPolyPi dom) $ \dp =>
-               if dp then map (False ::) <$> closArgMask cod0
-               else bindL (isStaticDomain dom) $ \sd => map (sd ::) <$> closArgMask cod0
-    _ => ok []
-
-public export
-closMaskFor : Ty -> ClosedTerm -> LowerM (List Bool)
-closMaskFor (TClosure _) dom = closArgMask dom
-closMaskFor _ _              = ok []
-
 ||| Authoritative classification of one `Pi` binder in a function telescope.
 ||| Shared by caller (`partitionCallArgs`) and callee (`classifyFnParams`) so
 ||| both sides apply the exact same erasure, static-domain, relevance, and
@@ -240,10 +221,9 @@ classifyFnParams fc (S k) rawTy staticVals = do
           rtParam mSh nextS =
             let codSub = fromMaybe ph mSh in
             bindL (lowerTypeTerm fc dom) $ \domTy =>
-            bindL (closMaskFor domTy dom) $ \mask =>
               let mode = paramOwnership rig domTy in
               bindL (classifyFnParams fc k (subst codSub cod) nextS) $ \(ps, retT) =>
-                ok (PRuntime domTy mode mask mSh :: ps, retT)
+                ok (PRuntime domTy mode mSh :: ps, retT)
           stepStatic : ParamClass -> StaticArg -> List StaticArg -> Core (Either FrontErr (List ParamClass, ClosedTerm))
           stepStatic pc sa nextS =
             bindL (classifyFnParams fc k (subst (staticArgCodSubst fc sa) cod) nextS) $ \(ps, retT) =>

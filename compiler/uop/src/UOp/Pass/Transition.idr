@@ -29,6 +29,7 @@ record Dispatch where
   base : Nat
   root : RegionId
   term : UOpId
+  scrutinee : UOpId
   slot : Nat
   formal : UOpId
   sid : Nat
@@ -50,7 +51,7 @@ dispatch demands base g = do
   (i, p) <- parameterAt r v
   TSum s <- pure p.argTy | _ => Nothing
   _ <- guard (privateBoundary demands g.fnName)
-  pure (OnTag base r.rgnId r.term i v s cs def)
+  pure (OnTag base r.rgnId r.term t i v s cs def)
 
 Workers : Type
 Workers = SM.SortedMap String Dispatch
@@ -212,8 +213,7 @@ project g d rs@(def :: _) = do
   let live = SS.fromList rs
       cs = filter (\(_, r) => SS.contains r live && r /= def) d.cases
   if null cs then splice def >>= retain else do
-    Just sw <- pure (lookupNode d.term g.nodes) | Nothing => Left err
-    let next = (mkTermNode sw.nodeId sw.home sw.src (InstSwitch cs def)).node
+    let next = (mkTermNode d.term d.root [d.scrutinee] (InstSwitch cs def)).node
     retain ({ nodes $= replaceNode next } g)
   where
     err : String

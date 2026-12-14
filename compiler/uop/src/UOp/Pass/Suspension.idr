@@ -104,7 +104,7 @@ replace reg edit n = do
       pure (Just (mkStmtNode u ty h [ref,v] (InstCall (forceName family.sid))).node)
     _ => do
       Just ty <- closeType (closing reg) n.ty | _ => pure Nothing
-      pure (Just (withNodeTyAndSrc ty n.src n))
+      pure (Just (withNodeTyAndSrc ty n (sameSrc n.src)))
 
 prepare : Registry s -> (Nat, FnGraph) -> ST s (Maybe FnGraph)
 prepare reg (i, f) =
@@ -142,10 +142,10 @@ entryPoint f dispatch =
               , (mkTermNode 3 0 [2] (InstSwitch [(1,1)] 2)).node
               , (mkStmtNode 4 answer 1 [1] (InstField f.sid 1 0)).node
               , (mkTermNode 5 1 [4] InstReturn).node
-              , (mkPureNode 6 state 2 [] (InstConst (CAtom f.sid 0))).node
+              , (mkPureNode 6 (TSum f.sid) 2 [] (InstConst (CAtom f.sid 0))).node
               , (mkStmtNode 7 TUnit 2 [0,6] InstStore).node
               , (mkStmtNode 8 answer 2 [1] (InstCall dispatch.dispatchName)).node
-              , (mkStmtNode 9 state 2 [8] (InstCon f.sid 1 FreshCell)).node
+              , (mkStmtNode 9 (TSum f.sid) 2 [8] (InstCon f.sid 1 FreshCell)).node
               , (mkStmtNode 10 TUnit 2 [0,9] InstStore).node
               , (mkTermNode 11 2 [8] InstReturn).node ]
       blocks = [ MkRegionNode 0 Nothing RgnFnBody args [] [2] 3

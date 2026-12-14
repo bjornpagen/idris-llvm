@@ -16,31 +16,20 @@ import UOp.Types
 
 %default total
 
-||| Closed threadgroup reduction combine strategy for `MapGlobalReduce`:
-||| - `GlobalSimd sfn`: 2-stage SIMDgroup intrinsic + 32-slot scratch combine.
-||| - `GlobalSmem cap`: general tree reduction over `threadgroup T _smem[cap]`
-|||   with power-of-2 ceiling stride so every `tg_size` (including non-pow2)
-|||   combines all active threads within the shared-memory budget.
-data GlobalCombinePlan
-  = GlobalSimd String
-  | GlobalSmem Nat
-
-globalCombinePlanFor : AcOp -> Ty -> Nat -> GlobalCombinePlan
-globalCombinePlanFor ac ty blockX =
-  if tySupportsWarpSimdCombine BackendMetal ty
-    then GlobalSimd (mslSimdFn ac)
-    else GlobalSmem (max 1 blockX)
-
-emitGlobalCombine : AcOp -> String -> String -> String -> String -> GlobalCombinePlan -> MetalState -> MetalState
-emitGlobalCombine _ tnm ident rv acc (GlobalSimd sfn) st =
-  emitLines 1
-    [ acc ++ " = " ++ sfn ++ "(" ++ acc ++ "); threadgroup " ++ tnm ++ " _smem[32]; if (simd_lane == 0u) _smem[simd_id] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
-    , tnm ++ " " ++ rv ++ " = " ++ ident ++ "; if (simd_id == 0u) { " ++ rv ++ " = " ++ sfn ++ "((simd_lane < ((tg_size + 31u) >> 5u)) ? _smem[simd_lane] : " ++ ident ++ "); }" ] st
-emitGlobalCombine ac tnm _ rv acc (GlobalSmem smemCap) st =
-  emitLines 1
-    [ "threadgroup " ++ tnm ++ " _smem[" ++ show smemCap ++ "]; _smem[lid] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
+-- Shared-memory reductions without an intrinsic use a power-of-two
+-- ceiling stride so every active thread contributes exactly once.
+emitGlobalCombine : Reduction -> Nat -> String -> String -> String -> MetalState -> MetalState
+emitGlobalCombine red cap ident rv acc st =
+  let tnm = (mslTyInfo red.accTy).name
+      simd = mslSimd red.step
+      incoming = "(simd_lane < ((tg_size + 31u) >> 5u)) ? _smem[simd_lane] : " ++ ident
+  in if tySupportsWarpSimdCombine BackendMetal red.accTy then emitLines 1
+    [ acc ++ " = " ++ simd acc ++ "; threadgroup " ++ tnm ++ " _smem[32]; if (simd_lane == 0u) _smem[simd_id] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
+    , tnm ++ " " ++ rv ++ " = " ++ ident ++ "; if (simd_id == 0u) { " ++ rv ++ " = " ++ simd incoming ++ "; }" ] st
+  else emitLines 1
+    [ "threadgroup " ++ tnm ++ " _smem[" ++ show (max 1 cap) ++ "]; _smem[lid] = " ++ acc ++ "; threadgroup_barrier(mem_flags::mem_threadgroup);"
     , "uint _s = 1u; while ((_s << 1u) < tg_size) _s <<= 1u;"
-    , "for (; _s > 0u; _s >>= 1u) { if (lid < _s && lid + _s < tg_size) _smem[lid] = " ++ mslCombine ac "_smem[lid]" "_smem[lid + _s]" ++ "; threadgroup_barrier(mem_flags::mem_threadgroup); }"
+    , "for (; _s > 0u; _s >>= 1u) { if (lid < _s && lid + _s < tg_size) _smem[lid] = " ++ mslCombine red.step "_smem[lid]" "_smem[lid + _s]" ++ "; threadgroup_barrier(mem_flags::mem_threadgroup); }"
     , tnm ++ " " ++ rv ++ " = _smem[0];" ] st
 
 -- SIMD lanes stripe the original loop. Only a repeatable seed can fill
@@ -60,25 +49,25 @@ paddingValue f st = case f.padding of
   BySeed => nameOf st f.red.seed
 
 stripedLoop : CooperativeFold -> Nat -> String -> String ->
-              (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
+              (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
               MetalState -> Either String MetalState
 stripedLoop f ind lane stride step st = do
   let iv = "v" ++ show f.ivId
       acc = "acc" ++ show f.redId
       hdr = (mslTyInfo f.red.accTy).name ++ " " ++ acc ++ " = " ++ paddingValue f st
             ++ "; " ++ stripe f.ivId f.red.extent lane stride st
-  body <- step f.red.bodyId (S ind) acc f.red.combiner (emitLine ind hdr (bindVar f.ivId iv st))
+  body <- step f.red (S ind) acc (emitLine ind hdr (bindVar f.ivId iv st))
   Right (emitLine ind "}" body)
 
 seeded : CooperativeFold -> MetalState -> String -> String
 seeded f st value =
   let seed = nameOf st f.red.seed
-  in nameOf st f.red.extent ++ " > 0l ? " ++ mslCombine f.red.combiner seed value ++ " : " ++ seed
+  in nameOf st f.red.extent ++ " > 0l ? " ++ mslCombine f.red.step seed value ++ " : " ++ seed
 
 export
 emitMetalGroup : GpuKernelSpec -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
                  (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                 (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
+                 (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
                  MetalState -> Either String MetalState
 emitMetalGroup spec ig plan domain stmt step st = do
   let fg = spec.body
@@ -112,15 +101,16 @@ emitMetalGroup spec ig plan domain stmt step st = do
       let ty = (mslTyInfo f.red.accTy).name
           rv = "v" ++ show f.redId
           acc = "acc" ++ show f.redId
-          simd = mslSimdFn f.red.combiner
+          simd = mslSimd f.red.step
+          incoming = "simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty
+                    ++ ">(partials[simd_lane]) : " ++ paddingValue f local
           -- All SIMD groups read the same partials. No writer can reuse
           -- the array until every group has finished its read.
           reduced = emitLines 2
-            [ acc ++ " = " ++ simd ++ "(" ++ acc ++ ");"
+            [ acc ++ " = " ++ simd acc ++ ";"
             , "if (simd_lane == 0u) partials[simd_id] = as_type<uint>(" ++ acc ++ ");"
             , "threadgroup_barrier(mem_flags::mem_threadgroup);"
-            , acc ++ " = " ++ simd ++ "(simd_lane < ((tg_size + 31u) >> 5u) ? as_type<" ++ ty
-              ++ ">(partials[simd_lane]) : " ++ paddingValue f local ++ ");"
+            , acc ++ " = " ++ simd incoming ++ ";"
             , "const " ++ ty ++ " " ++ rv ++ " = " ++ seeded f local acc ++ ";" ] local
           next = if isNil rest then reduced else emitLine 2 "threadgroup_barrier(mem_flags::mem_threadgroup);" reduced
       loops rest (bindVar f.redId rv next)
@@ -129,7 +119,7 @@ export
 emitMetalWarp : GpuKernelSpec -> IndexedGraph -> WarpReduceMatch ->
                 Either (Maybe UOpId) (UOpId, UOpId) ->
                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
-                (RegionId -> Nat -> String -> AcOp -> MetalState -> Either String MetalState) ->
+                (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
                 MetalState -> Either String MetalState
 emitMetalWarp spec ig plan dest stmt step st0 = do
   let wm = plan.reduction
@@ -150,8 +140,8 @@ emitMetalWarp spec ig plan dest stmt step st0 = do
   st4 <- stripedLoop wm ind lane stride step st3
   let acc = "acc" ++ show wm.redId
       st6 = case dest of
-        Left _ => emitGlobalCombine wm.red.combiner tnm (paddingValue wm st3) rv acc (globalCombinePlanFor wm.red.combiner wm.red.accTy spec.blockX) st4
-        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimdFn wm.red.combiner ++ "(" ++ acc ++ ");") st4
+        Left _ => emitGlobalCombine wm.red spec.blockX (paddingValue wm st3) rv acc st4
+        Right _ => emitLine ind (tnm ++ " " ++ rv ++ " = " ++ mslSimd wm.red.step acc ++ ";") st4
       finish = "if (" ++ lane ++ " == 0u) { " ++ rv ++ " = " ++ seeded wm st6 rv ++ ";"
   st7 <- emitStmtsSpanM ig plan.postS (S ind) stmt
                             (emitLine ind finish (bindVar wm.redId rv st6))

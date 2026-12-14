@@ -39,7 +39,7 @@ rangeHeader spec binding iv extent =
 
 -- A switch, join or loop returns to the enclosing computation. It does
 -- not create a new return destination.
-data MetalExit = KernelExit | RangeExit RegionId | ReduceExit RegionId String AcOp
+data MetalExit = KernelExit | RangeExit RegionId | ReduceExit Reduction String
 
 record MetalControl where
   constructor Control
@@ -88,10 +88,10 @@ mutual
     s <- emitRegionM spec ig depth rid indent (Control out []) ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
 
-  emitReduceStepM : GpuKernelSpec -> IndexedGraph -> Nat -> RegionId -> Nat ->
-                    String -> AcOp -> MetalState -> Either String MetalState
-  emitReduceStepM spec ig depth rid indent acc op =
-    emitBodyM spec ig depth rid indent (ReduceExit rid acc op)
+  emitReduceStepM : GpuKernelSpec -> IndexedGraph -> Nat -> Reduction -> Nat ->
+                    String -> MetalState -> Either String MetalState
+  emitReduceStepM spec ig depth red indent acc =
+    emitBodyM spec ig depth red.bodyId indent (ReduceExit red acc)
 
   emitStmtM : GpuKernelSpec -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
   emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
@@ -148,7 +148,7 @@ mutual
             init = (mslTyInfo red.accTy).name ++ " " ++ av ++ " = " ++ nameOf st red.seed ++ ";"
             header = rangeHeader spec (BindSeqLoop False) iv (nameOf st red.extent)
             st1 = emitLines indent (init :: header) (bindVar p0 iv st)
-        st2 <- emitReduceStepM spec ig depth red.bodyId (S indent) av red.combiner st1
+        st2 <- emitReduceStepM spec ig depth red (S indent) av st1
         Right (bindVar nd.nodeId av (emitLine indent "}" st2))
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
 
@@ -206,10 +206,10 @@ mutual
               in Right (emitLines indent ["if " ++ cond ++ " { out_result[0] = " ++ nameOf st rv ++ "; }", "return;"] st)
             _ => Left "missing Metal kernel result"
           RangeExit rid => Right (finish rid st)
-          ReduceExit rid acc op => do
+          ReduceExit red acc => do
             let [v] = term.src | _ => Left "missing Metal reduction result"
-            let combine = acc ++ " = " ++ mslCombine op acc (nameOf st v) ++ ";"
-            pure (finish rid (emitLine indent combine st))
+            let combine = acc ++ " = " ++ mslCombine red.step acc (nameOf st v) ++ ";"
+            pure (finish red.bodyId (emitLine indent combine st))
       InstSwitch arms defR =>
         case term.src of
           [sc] => do
@@ -264,7 +264,7 @@ emitMetalKernel cfg spec =
     let ig       = indexKernel spec
         depth    = S (S (length spec.body.regions) * 3)
         stmtFn   = \nd, ind, s => emitStmtM spec ig depth nd ind s
-        redStep  = \br, ind, av, ac, s => emitReduceStepM spec ig depth br ind av ac s
+        redStep  = emitReduceStepM spec ig depth
         header   = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
         st0      = if cfg.emitResidency
                      then emitLine 0 (formatResidencyMetadata (residencySpecFor spec ig.hasImplicitOut)) header

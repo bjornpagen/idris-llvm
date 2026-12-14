@@ -198,7 +198,7 @@ mutual
                              _                => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
               if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs lenv args else do
-              let rtParams = concatMap (\case PRuntime t m _ _ => [(t, m)]
+              let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
                                               PStaticCap _ ts => map (\t => (t, Owned)) ts
                                               _ => []) pClasses
                   badFromEq = isFromEqEscape fullN
@@ -270,7 +270,7 @@ mutual
     feedPolyArgs fc env body sp rts (weakenClosed env sArg :: acc) k
   feedPolyArgs fc env body (Right rtTy :: sp) (u :: rts) acc k =
     let nm = MN (known Kx) 0 in
-    feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (vRt u rtTy) env) (weaken body) sp rts
+    feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (VRuntime u rtTy) env) (weaken body) sp rts
       (Local fc Nothing 0 First :: map weaken acc) k
   feedPolyArgs fc _ _ _ _ _ _ = failE (refuse RefType fc
     "polymorphic call operands do not match the specialized signature"

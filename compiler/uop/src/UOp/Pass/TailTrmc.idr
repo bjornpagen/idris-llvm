@@ -55,7 +55,7 @@ destination layouts name ty arity top call con = do
   _ <- guard (con.ty == TSum sid)
   i <- findStmtIdx call.nodeId con.src
   mask <- destinationMask layouts sid cid i call.ty
-  let cell = (mkStmtNode con.nodeId con.ty con.home (removeAt i con.src) (InstCon sid cid (formation mask))).node
+  let cell = (mkStmtNode con.nodeId (TSum sid) con.home (removeAt i con.src) (InstCon sid cid (formation mask))).node
   pure (MkTrmcArm call top cell i)
 
 -- Each constructor wraps the preceding result once. A retain for an
@@ -181,7 +181,7 @@ lowerAnalyzedSingleLoopST fg0 an = do
   openArms an.arena an (Loop lp.loopR lp.loopStateId)
   rewriteStateLoopExitsST an.arena an.fnRetBS lp (testBitST an.armRgnBS) (\rid, val, _ => do
     fillId <- appendFreshStmtST an.arena TUnit rid [lp.loopStateId, val] (InstHole HoleFill)
-    takeId <- appendFreshStmtST an.arena fg0.retTy rid [lp.initStateId] (InstHole HoleTake)
+    takeId <- appendFreshStmtST an.arena fg0.retTy rid [lp.initStateId] (InstHole HoleTake) {result = Refl}
     Just rn <- lookupRegionST an.arena rid | Nothing => pure takeId
     putRegionST an.arena ({ stmts := rn.stmts ++ [fillId, takeId] } rn)
     pure takeId)
@@ -216,11 +216,11 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
     (InstReturn, [v]) => do
       fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
-      putNodeST wArena (withNodeSrc [rootParamId] tc)
+      putNodeST wArena (mkTermNode tc.nodeId tc.home [rootParamId] InstReturn).node
     (InstTailCall nm, tcSrc) =>
       ifST (nm == origName && length tcSrc == paramLen)
         (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
-        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall nm)
+        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall nm) {result = Refl}
             fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, callId] (InstHole HoleFill)
             putRegionST wArena ({ stmts := rn.stmts ++ [callId, fillId] } rn)
             putNodeST wArena (mkTermNode rn.term rid [rootParamId] InstReturn).node)

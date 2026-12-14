@@ -274,32 +274,15 @@ mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
 mkUnitTombstoneNode nid home = (mkPureNode nid TUnit home [] (InstConst CUnit)).node
 
 public export
-addDenseStmtNode : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                   {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
-                   FnGraph -> (UOpId, FnGraph)
-addDenseStmtNode ty home src ins {ok} fg =
-  let nid = definitionCapacity fg
-      nd  = (mkStmtNode nid ty home src ins {ok}).node
-  in (nid, { nodes := fg.nodes ++ [nd] } fg)
-
-public export
-addDenseTermNode : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                   {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                   FnGraph -> (UOpId, FnGraph)
-addDenseTermNode ty home src ins {ok} fg =
-  let nid = definitionCapacity fg
-      nd  = (mkTermNode nid home src ins {ok}).node
-  in (nid, { nodes := fg.nodes ++ [nd] } fg)
-
-public export
 demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall nm =>
-      let (cid, fg1) = addDenseStmtNode fg.retTy home tn.src (InstCall nm) fg
+      let cid = definitionCapacity fg
+          call = (mkStmtNode cid fg.retTy home tn.src (InstCall nm) {result = Refl}).node
           tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
-          rgs' = case lookupRegion home fg1.regions of
-                   Nothing => fg1.regions
-                   Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions
-      in { nodes := replaceNode tn' fg1.nodes, regions := rgs' } fg1
+          rgs' = case lookupRegion home fg.regions of
+                   Nothing => fg.regions
+                   Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg.regions
+      in { nodes := replaceNode tn' (fg.nodes ++ [call]), regions := rgs' } fg
     _ => fg

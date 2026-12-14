@@ -114,25 +114,46 @@ mslIdentity pad t =
                 32 => "(-2147483647 - 1)"
                 _  => "(-9223372036854775807l - 1l)"
 
-public export
-mslCombine : AcOp -> String -> String -> String
-mslCombine AcAdd a b = "(" ++ a ++ " + " ++ b ++ ")"
-mslCombine AcMul a b = "(" ++ a ++ " * " ++ b ++ ")"
-mslCombine AcMin a b = "min(" ++ a ++ ", " ++ b ++ ")"
-mslCombine AcMax a b = "max(" ++ a ++ ", " ++ b ++ ")"
-mslCombine AcAnd a b = "(" ++ a ++ " & " ++ b ++ ")"
-mslCombine AcOr  a b = "(" ++ a ++ " | " ++ b ++ ")"
-mslCombine AcXor a b = "(" ++ a ++ " ^ " ++ b ++ ")"
+-- Integer operations wrap at their declared width. Use unsigned arithmetic
+-- at least as wide as uint so narrow operands cannot promote to signed int.
+export
+mslWrap : Ty -> ((String -> String) -> String) -> String
+mslWrap ty@(TInt w s) expr =
+  let word = if w == W64 then "ulong" else "uint"
+      raw = expr (\a => word ++ "(" ++ a ++ ")")
+      bits = case w of
+        W8 => "uchar(" ++ raw ++ ")"
+        W16 => "ushort(" ++ raw ++ ")"
+        _ => raw
+  in if s == Signed then "as_type<" ++ (mslTyInfo ty).name ++ ">(" ++ bits ++ ")" else bits
+mslWrap _ expr = expr id
 
-public export
-mslSimdFn : AcOp -> String
-mslSimdFn AcAdd = "simd_sum"
-mslSimdFn AcMul = "simd_product"
-mslSimdFn AcMin = "simd_min"
-mslSimdFn AcMax = "simd_max"
-mslSimdFn AcAnd = "simd_and"
-mslSimdFn AcOr  = "simd_or"
-mslSimdFn AcXor = "simd_xor"
+export
+mslArithmetic : Ty -> String -> String -> String -> String
+mslArithmetic ty op a b =
+  mslWrap ty $ \word => "(" ++ word a ++ " " ++ op ++ " " ++ word b ++ ")"
+
+export
+mslCombine : ScalarStep -> String -> String -> String
+mslCombine step a b = case step.operation of
+  AcAdd => mslArithmetic step.stateTy "+" a b
+  AcMul => mslArithmetic step.stateTy "*" a b
+  AcMin => "min(" ++ a ++ ", " ++ b ++ ")"
+  AcMax => "max(" ++ a ++ ", " ++ b ++ ")"
+  AcAnd => "(" ++ a ++ " & " ++ b ++ ")"
+  AcOr  => "(" ++ a ++ " | " ++ b ++ ")"
+  AcXor => "(" ++ a ++ " ^ " ++ b ++ ")"
+
+export
+mslSimd : ScalarStep -> String -> String
+mslSimd step a = case step.operation of
+  AcAdd => mslWrap step.stateTy $ \word => "simd_sum(" ++ word a ++ ")"
+  AcMul => mslWrap step.stateTy $ \word => "simd_product(" ++ word a ++ ")"
+  AcMin => "simd_min(" ++ a ++ ")"
+  AcMax => "simd_max(" ++ a ++ ")"
+  AcAnd => "simd_and(" ++ a ++ ")"
+  AcOr  => "simd_or(" ++ a ++ ")"
+  AcXor => "simd_xor(" ++ a ++ ")"
 
 public export
 formatConstLit : ConstVal -> Ty -> String

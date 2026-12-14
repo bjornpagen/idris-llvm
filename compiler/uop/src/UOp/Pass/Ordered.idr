@@ -246,7 +246,7 @@ specialized f shape sid i worker =
         if name == f.fnName then rewriteApplyToCall (rootFor shape.transport i) n
         else rewriteApplyToCall worker n
       InstTailCall _ => (mkTermNode n.nodeId n.home n.src (InstTailCall worker)).node
-      _ => withNodeTyAndSrc (change n.ty) n.src n
+      _ => withNodeTyAndSrc (change n.ty) n (sameSrc n.src)
 
 callSite : UOpNode -> Maybe (String, UOpId)
 callSite n = case (directCallee n, n.src) of
@@ -405,7 +405,7 @@ retainAddressed m defs f = do
     InstReturn => Just f
     InstTailCall name =>
       let y = definitionCapacity f
-          invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall name)).node
+          invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall name) {result = Refl}).node
           done = (mkTermNode transfer.nodeId f.root [y] InstReturn).node
           body = map (\n => if n.nodeId == root.term then done else n) f.nodes
       in Just ({ nodes := body ++ [invoke], regions := [{ stmts := [y] } root] } f)

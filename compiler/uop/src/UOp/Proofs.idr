@@ -1773,11 +1773,10 @@ recursiveListEnv = MkTypeEnv
   [ MkSumMeta 1 [[], [TInt W64 Signed, TSum 1]] False
   , MkSumMeta 2 [[], [TIORef (TInt W64 Signed), TSum 2]] False
   , MkSumMeta 3 [[TSum 2]] False
-  , MkSumMeta 4 [[TForeign 7]] False
+  , MkSumMeta 4 [[TLArray 1 TBool]] False
   , MkSumMeta 5 [[TSum 4]] False
   , MkSumMeta 6 [[TSum 5]] False
   ]
-  [ MkForeignMeta 7 True False ]
 
 ||| Recursive `List Int` (sum#1) converges to `isSendTy = True` with zero fuel.
 public export
@@ -1789,15 +1788,13 @@ public export
 deepWrapListIORefNotSend : isSendTy UOp.Proofs.recursiveListEnv (TSum 3) = False
 deepWrapListIORefNotSend = Refl
 
-||| 3-level wrapper around foreign destructor (sum#6 -> sum#5 -> sum#4 -> foreign#7) detects drop.
+||| An in-place constraint at a linear array survives nested sums.
 public export
-deepForeignDropDetected : hasEffectfulDrop UOp.Proofs.recursiveListEnv (TSum 6) = True
-deepForeignDropDetected = Refl
+deepPromiseDetected : coveredPromise UOp.Proofs.recursiveListEnv (TSum 6) = True
+deepPromiseDetected = Refl
 
-||| Undeclared sum IDs default conservatively (not Send, hasEffectfulDrop = True, coveredPromise = True).
 public export
 undeclaredSumConservative :
   (isSendTy UOp.Types.emptyTypeEnv (TSum 99) = False,
-   hasEffectfulDrop UOp.Types.emptyTypeEnv (TSum 99) = True,
    coveredPromise UOp.Types.emptyTypeEnv (TSum 99) = True)
-undeclaredSumConservative = (Refl, Refl, Refl)
+undeclaredSumConservative = (Refl, Refl)

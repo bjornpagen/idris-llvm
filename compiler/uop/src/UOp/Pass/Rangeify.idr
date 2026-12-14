@@ -95,7 +95,6 @@ gpuScalarIsParamTy (TClosure _) h = absurd h
 gpuScalarIsParamTy (TMemo _)    h = absurd h
 gpuScalarIsParamTy (THolePtr _) h = absurd h
 gpuScalarIsParamTy TReuseTok    h = absurd h
-gpuScalarIsParamTy (TForeign _) h = absurd h
 
 addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
 addArraysStats a b = MkArraysStats

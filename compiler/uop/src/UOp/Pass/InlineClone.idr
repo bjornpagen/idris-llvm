@@ -231,7 +231,7 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst site = do
                   Just mappedRet => do
                     let est = if dropRet then est0 else est0 ++ [mappedRet]
                         rewriteNd : UOpNode -> UOpNode
-                        rewriteNd nd = withNodeSrc (map (\x => if x == callId then mappedRet else x) nd.src) nd
+                        rewriteNd nd = withNodeSrc nd (remapSrc (\x => if x == callId then mappedRet else x) nd.src)
                         nds' = map rewriteNd (filter (\n => n.nodeId /= callId) caller.nodes)
                         rgs' = map (\rn => if rn.rgnId == curR
                                              then spliceRegion stmtPos ({ stmts := est, decls := decls } entry) rn
@@ -268,7 +268,7 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               -- (matches OpCall return ownership; never fabricates Unique, never borrows).
               jInit  = MkRegionNode joinR (Just curR) RgnJoin [MkBlockArg jParam callTy Owned]
                                     after.decls after.stmts callerR.term
-              nds4 = map (\n => withNodeSrc (map (\x => if x == callId then jParam else x) n.src) n)
+              nds4 = map (\n => withNodeSrc n (remapSrc (\x => if x == callId then jParam else x) n.src))
                          (filter (\n => n.nodeId /= callId) caller.nodes)
               curRNodes = filter (\nd => nd.home == curR) nds4
           moved <- newSTBitSet (S jParam)

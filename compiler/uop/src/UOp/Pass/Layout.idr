@@ -393,7 +393,6 @@ dmpPtrIsWordSized THandle       p = absurd p
 dmpPtrIsWordSized (TProd _)     p = absurd p
 dmpPtrIsWordSized (THolePtr _)  p = absurd p
 dmpPtrIsWordSized TReuseTok     p = absurd p
-dmpPtrIsWordSized (TForeign _)  p = absurd p
 dmpPtrIsWordSized TF32          p = absurd p
 dmpPtrIsWordSized TF16          p = absurd p
 dmpPtrIsWordSized TBF16         p = absurd p
@@ -752,8 +751,7 @@ public export
 refBytes : SlotLayout -> Nat
 refBytes slot = cellHeaderBytes + slot.slotStride
 
--- Retaining these values cannot share an in-place descendant or
--- postpone an effectful destructor.
+-- Retaining these immutable leaves cannot share an in-place descendant.
 export
 immutableLeaf : Ty -> Bool
 immutableLeaf TBig = True

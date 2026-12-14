@@ -248,7 +248,7 @@ mutual
   lowerExecMode m cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) innerTy b0 =
     bindL (deferBindLet cb fc lenv rig val ty sc b0) $ \(lv, b1) => lowerExecMode m cb fc (LCons lv lenv) sc innerTy b1
   lowerExecMode m cb fc lenv (Bind _ _ (Lam {}) sc) innerTy b0 =
-    let (wU, b1) = emitConst CUnit b0 in lowerExecPure m cb fc (LCons (vRt wU TUnit) lenv) sc innerTy b1
+    let (wU, b1) = emitConst CUnit b0 in lowerExecPure m cb fc (LCons (VRuntime wU TUnit) lenv) sc innerTy b1
   lowerExecMode m cb fc lenv (TForce _ _ (TDelay _ _ _ inner)) innerTy b0 =
     lowerExecMode m cb fc lenv inner innerTy b0
   lowerExecMode m cb fc lenv (As _ _ _ p) innerTy b0 = lowerExecMode m cb fc lenv p innerTy b0
@@ -297,12 +297,11 @@ mutual
                          let (wU, b4) = emitConst CUnit b3
                          map (finishExec m) <$> emitApplyHandleM callFc h act2U [wU] b4
           (CtrlIOMap, [t0, t1, fTm, actTm]) =>
-            runActWithArg callFc fullN [t0, t1, fTm] actTm $ \xUid, aTy, aClosed, b1 =>
-              bindL (closMaskFor aTy aClosed) $ \aMask =>
-                let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy aMask) lenv
+            runActWithArg callFc fullN [t0, t1, fTm] actTm $ \xUid, aTy, b1 =>
+                let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv
                 in lowerExecPure m cb callFc env' (App callFc (weaken fTm) (Local callFc Nothing 0 First)) innerTy b1
           (CtrlIOIgnore, [mT, dT, aT, actTm]) =>
-            runActWithArg callFc fullN [mT, dT, aT] actTm $ \_, _, _, b1 => ok (finishExec m (emitConst CUnit b1))
+            runActWithArg callFc fullN [mT, dT, aT] actTm $ \_, _, b1 => ok (finishExec m (emitConst CUnit b1))
           (CtrlIfThenElse, [_, c, t, f]) => execIf callFc c t f
           (CtrlIfThenElse, [c, t, f])    => execIf callFc c t f
           _ => fallback
@@ -355,17 +354,16 @@ mutual
       execIf ifc c t f = case m of ExecTail => lowerIfThenElse cb ifc c t f lenv (TargetIOReturn innerTy) b0; ExecVal => fallback
 
       runActWithArg : FC -> Name -> List (Term vars) -> Term vars ->
-                      (UOpId -> Ty -> ClosedTerm -> FnBuilder -> Core (Either FrontErr (ExecOut m))) -> Core (Either FrontErr (ExecOut m))
+                      (UOpId -> Ty -> FnBuilder -> Core (Either FrontErr (ExecOut m))) -> Core (Either FrontErr (ExecOut m))
       runActWithArg bfc fnN preArgs actTm k = do
         Just aClosed <- bindActArgTy fnN (length preArgs) preArgs lenv | Nothing => fallback
         bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
-          bindL (lowerExecMode ExecVal cb bfc lenv actTm aTy b0) $ \(xUid, b1) => k xUid aTy aClosed b1
+          bindL (lowerExecMode ExecVal cb bfc lenv actTm aTy b0) $ \(xUid, b1) => k xUid aTy b1
 
       doBind : FC -> Name -> List (Term vars) -> Term vars -> Term vars -> Core (Either FrontErr (ExecOut m))
       doBind bfc fnN tyArgs actTm kTm =
-        runActWithArg bfc fnN tyArgs actTm $ \xUid, aTy, aClosed, b1 =>
-          bindL (closMaskFor aTy aClosed) $ \aMask =>
-            let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy aMask) lenv
+        runActWithArg bfc fnN tyArgs actTm $ \xUid, aTy, b1 =>
+            let env' = LCons {x = MN (known Kx) 0} (VRuntime xUid aTy) lenv
             in lowerExecMode m cb bfc env' (App bfc (weaken kTm) (Local bfc Nothing 0 First)) innerTy b1
 
   public export

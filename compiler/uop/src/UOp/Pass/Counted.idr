@@ -138,11 +138,11 @@ serial f =
       observe = \u => fromMaybe (resolve u) (SM.lookup u exit)
       node : UOpNode -> UOpNode
       node n =
-        if n.nodeId == f.root.term then withNodeSrc seeds n
-        else if n.nodeId == f.step.term then withNodeSrc updates n
+        if n.nodeId == f.root.term then (mkTermNode n.nodeId n.home seeds (InstJump h)).node
+        else if n.nodeId == f.step.term then (mkTermNode n.nodeId n.home updates (InstJump h)).node
         else if n.nodeId == f.branch.nodeId then
           mapNodeRegions (\r => if r == e then arm else r) n
-        else withNodeSrc (map (if n.home == h || n.home == f.step.rgnId then resolve else observe) n.src) n
+        else withNodeSrc n (remapSrc (if n.home == h || n.home == f.step.rgnId then resolve else observe) n.src)
       region : RegionNode -> RegionNode
       region r =
         if r.rgnId == h then { args := current, decls := [(0,e)] } r
@@ -198,7 +198,7 @@ storeRange f = do
         if n.nodeId == root.term then Just (mkPureNode root.term TUnit bodyId [] (InstConst CUnit)).node
         else if n.nodeId == step.term then Just (mkTermNode step.term bodyId [root.term] InstReturn).node
         else if n.home == headId || elem n.nodeId dead then Nothing
-        else Just (relabelNode n.nodeId (if n.home == exitId then fg.root else n.home) (map subst n.src) n)
+        else Just (relabelNode n.nodeId (if n.home == exitId then fg.root else n.home) n (remapSrc subst n.src))
       rewriteRegion : RegionNode -> Maybe RegionNode
       rewriteRegion r =
         if r.rgnId == headId || r.rgnId == exitId then Nothing

@@ -57,7 +57,7 @@ bindConFields fc ci scrut b = do
     go : List Bool -> List (UOpId, Ty) -> Maybe (List LocalVal)
     go [] [] = Just []
     go (True :: es) fields = (VErased ::) <$> go es fields
-    go (False :: es) ((u, t) :: fields) = (vRt u t ::) <$> go es fields
+    go (False :: es) ((u, t) :: fields) = (VRuntime u t ::) <$> go es fields
     go _ _ = Nothing
 
 public export total

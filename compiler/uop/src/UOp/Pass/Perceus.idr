@@ -29,7 +29,6 @@ import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.InlineUtil
-import UOp.Pass.Rewrite
 import UOp.Pass.STTables
 import UOp.Pass.Tail
 import public UOp.Pass.Borrow
@@ -294,7 +293,7 @@ emitDropST env home val outStmts = do
     nid <- appendDropST env home val (dropKindForTy t)
     _ <- pushSTVec outStmts nid; pure ())
 
-runPerceusForScopeST : CallFacts -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
+runPerceusForScopeST : CalleeModes -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
 runPerceusForScopeST calls idx env scopeRoot = do
   sc <- analyzePerceusScopeST calls idx scopeRoot
   let nCap = idx.nodeCap
@@ -458,7 +457,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 ifST demote
                   (do dropDeadKeepMask r owned (Just borAtTail)
                       putResultST env
-                        (mkStmtNode termCopy.nodeId env.retTy termCopy.home termCopy.src (InstCall nm)).node
+                        (mkStmtNode termCopy.nodeId env.retTy termCopy.home termCopy.src (InstCall nm) {result = Refl}).node
                       _ <- pushSTVec outStmts rn.term
                       retId <- freshResultIdST env
                       appendNodeST env (mkTermNode retId r [rn.term] InstReturn)
@@ -529,9 +528,9 @@ conReuseBytesST sumTbl conNd = case conNd.instr of
 isFullDropNode : UOpNode -> Maybe UOpId
 isFullDropNode nd = case (nd.instr, nd.src) of (InstDrop DropFull, [x]) => Just x; _ => Nothing
 
-turnDropToResetST : FnMutEnv s -> UOpNode -> ST s ()
-turnDropToResetST env dropNd = do
-  putResultST env (mkStmtNode dropNd.nodeId TReuseTok dropNd.home dropNd.src (InstReset ReleaseFields)).node
+turnDropToResetST : FnMutEnv s -> UOpNode -> UOpId -> ST s ()
+turnDropToResetST env dropNd xId = do
+  putResultST env (mkStmtNode dropNd.nodeId TReuseTok dropNd.home [xId] (InstReset ReleaseFields)).node
   modifySTRef env.counters.dropsRef (\d => minus d 1); modifySTRef env.counters.resetsRef S
 
 -- The chosen mask is also the rewrite's exact field certificate. It
@@ -566,7 +565,7 @@ choose (c :: rest@(_ :: _)) =
 rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
 rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.instr of
   InstCon sid cid _ => do
-    putResultST env (mkStmtNode conNd.nodeId conNd.ty conNd.home (tokId :: conNd.src) (InstReuse sid cid (TryReuse mask))).node
+    putResultST env (mkStmtNode conNd.nodeId (TSum sid) conNd.home (tokId :: conNd.src) (InstReuse sid cid (TryReuse mask))).node
     modifySTRef env.counters.reusesRef S
   _ => pure ()
 
@@ -608,7 +607,7 @@ pairSameRegionST env sumTbl rgnId = do
                       mCNd <- resultAtST env.defs cId
                       whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) (consider env xInfo xId choices cNd))))
                   mBest <- map choose (readSTRef choices)
-                  whenJustST mBest (\con => turnDropToResetST env dropNd >> rewriteConToReuseST env dropNd.nodeId con))))))))
+                  whenJustST mBest (\con => turnDropToResetST env dropNd xId >> rewriteConToReuseST env dropNd.nodeId con))))))))
 
 switchArmTargetsST : FnMutEnv s -> RegionId -> ST s (List RegionId)
 switchArmTargetsST env rgnId = do
@@ -677,7 +676,7 @@ pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec rgnId = do
                     whenST anySub (setBitST hasRBs cr)))
               anyRoot <- anyInBitSetST hasRBs rootArms
               whenST anyRoot $ do
-                turnDropToResetST env dropNd
+                turnDropToResetST env dropNd xId
                 let tokId = dropNd.nodeId
                 clearSTVec workVec
                 forEachST (reverse rootArms) (\cr => do _ <- pushSTVec workVec cr; pure ())
@@ -736,18 +735,10 @@ updateRegionInList : RegionNode -> List RegionNode -> List RegionNode
 updateRegionInList rn [] = [rn]
 updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: updateRegionInList rn xs
 
-prepareCalls : Demands -> (DropOrder, UIRModule)
+prepareCalls : Demands -> UIRModule
 prepareCalls demands =
   let mod = demandProgram demands
-      tenv = moduleTypeEnv mod
-      drops = computeDropMap tenv
-      order = dropOrder tenv drops mod
-      -- A closure or memo can own a resource absent from its result type.
-      hiddenDrop : FnGraph -> Bool
-      hiddenDrop fg = any (\r => r.rgnId /= fg.root &&
-                              any (hasEffectfulDropWithMap tenv drops . (.argTy)) r.args) fg.regions
-      captured = case order of SilentDrops => False; ObservableDrops => any hiddenDrop mod.fns
-  in (order, if isNil mod.fns || captured then mod
+  in if isNil mod.fns then mod
   else runST (\s => do
     fnsRef <- newSTRef {s} mod.fns
     whileFuelST (S (totalModuleParams mod.fns)) $ do
@@ -767,8 +758,7 @@ prepareCalls demands =
                  forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
                  kVec <- newSTVec (length root.args); allK <- newSTRef True
                  forEachST root.args (\a => do
-                   used <- testBitST usedBs a.argId
-                   let keep = used || hasEffectfulDropWithMap tenv drops a.argTy
+                   keep <- testBitST usedBs a.argId
                    unlessST keep (writeSTRef allK False)
                    _ <- pushSTVec kVec keep; pure ())
                  ak <- readSTRef allK
@@ -785,7 +775,7 @@ prepareCalls demands =
         writeSTRef fnsRef (map (\fg => { nodes := map (stripNode sm) fg.nodes } fg) fns1)
         pure True
     fns' <- readSTRef fnsRef
-    pure ({ fns := fns' } mod)))
+    pure ({ fns := fns' } mod))
   where
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
     stripNode sm nd = case nd.instr of
@@ -795,12 +785,12 @@ prepareCalls demands =
       where
         strip : String -> UOpNode
         strip nm = case smLookup nm sm of
-          Just (kLen, keep) => if length nd.src == kLen then withNodeSrc (filterByMask keep nd.src) nd else nd
+          Just (kLen, keep) => if length nd.src == kLen then retargetCall nd nm (filterByMask keep nd.src) else nd
           Nothing => nd
 
 public export
 eliminateDeadParams : UIRModule -> UIRModule
-eliminateDeadParams = snd . prepareCalls . observeCalls
+eliminateDeadParams = prepareCalls . observeCalls
 
 -- 4. Uniqueness promise verification (`in_place` / `Unique` parameter checks)
 
@@ -1484,7 +1474,7 @@ checkUniquenessPromises m _ =
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFnST : CallFacts -> STTable s SumLayoutInfo ->
+runPerceusOnFnST : CalleeModes -> STTable s SumLayoutInfo ->
                    MemCounters s -> FnGraph -> ST s FnGraph
 runPerceusOnFnST calls sumTbl counters fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
@@ -1497,19 +1487,17 @@ runPerceusOnFnST calls sumTbl counters fg =
     materializeFnST fg idx.defs idx.rgnTbl newVec
 
 -- Preparation reaches a separate fixed point on each module. A physical
--- body depends only on its exact prepared graph, the common layouts and
--- disposal order, and the modes of every direct call it makes. Eq ConstVal
+-- body depends only on its exact prepared graph, the common layouts,
+-- and the modes of every direct call it makes. Eq ConstVal
 -- compares represented words, so also check the original integer bits.
-sameInputs : CallFacts -> CallFacts -> FnGraph -> FnGraph -> FnGraph -> Bool
-sameInputs earlier current f g result = case (earlier.cleanup, current.cleanup) of
-  (SilentDrops, SilentDrops) =>
-    result.fnName == f.fnName && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
-  _ => False
+sameInputs : CalleeModes -> CalleeModes -> FnGraph -> FnGraph -> FnGraph -> Bool
+sameInputs earlier current f g result =
+  result.fnName == f.fnName && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
   where
     same : UOpNode -> UOpNode -> Bool
     same x y = case directCallee x of
-      Just name => case smLookup name earlier.modes of
-        Just ps => smLookup name current.modes == Just ps
+      Just name => case smLookup name earlier of
+        Just ps => smLookup name current == Just ps
         Nothing => False
       Nothing => case (x.instr, y.instr) of
         (InstConst (CBits _ _ a), InstConst (CBits _ _ b)) => a == b
@@ -1522,19 +1510,19 @@ sameInputs earlier current f g result = case (earlier.cleanup, current.cleanup) 
 
 record CompletedRows where
   constructor Finished
-  facts : CallFacts
+  facts : CalleeModes
   rows : StrMap (FnGraph, FnGraph)
 
 -- The sole reusable body is the result at this name in the selected run.
 -- Only the proofs of lookup and input agreement erase.
-data RowPlan : (0 source : Maybe CompletedRows) -> (0 calls : CallFacts) -> (0 f : FnGraph) -> Type where
+data RowPlan : (0 source : Maybe CompletedRows) -> (0 calls : CalleeModes) -> (0 f : FnGraph) -> Type where
   Fresh : RowPlan source calls f
   Shared : (0 g : FnGraph) -> (body : FnGraph) ->
            (0 found : smLookup f.fnName sel.rows = Just (g, body)) ->
            (0 exact : sameInputs calls sel.facts f g body = True) ->
            RowPlan (Just sel) calls f
 
-chooseRow : (source : Maybe CompletedRows) -> (calls : CallFacts) -> (f : FnGraph) -> RowPlan source calls f
+chooseRow : (source : Maybe CompletedRows) -> (calls : CalleeModes) -> (f : FnGraph) -> RowPlan source calls f
 chooseRow Nothing _ _ = Fresh
 chooseRow (Just sel) calls f with (smLookup f.fnName sel.rows) proof found
   _ | Nothing = Fresh
@@ -1542,7 +1530,7 @@ chooseRow (Just sel) calls f with (smLookup f.fnName sel.rows) proof found
     _ | False = Fresh
     _ | True = Shared g body found same
 
-runMemoryModule : CallFacts -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
+runMemoryModule : CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
                   (UIRModule, MemoryStats)
 runMemoryModule calls mod layouts borrowCnt reuse =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
@@ -1560,18 +1548,17 @@ runMemoryModule calls mod layouts borrowCnt reuse =
 
 -- Borrowing a fresh value across a returned call would require a drop
 -- on the way back. Expose tail transfers before choosing ownership.
-preparedCalls : Demands -> LayoutTable -> (CallFacts, UIRModule, Nat)
+preparedCalls : Demands -> LayoutTable -> (CalleeModes, UIRModule, Nat)
 preparedCalls demands layouts =
-  let (order, stripped) = prepareCalls demands
-      mod0 = exposeTailCalls order stripped
+  let mod0 = exposeTailCalls (prepareCalls demands)
       (mod1, bCount) = runBorrowInference demands mod0 layouts
-  in (Calls (buildFnParamsMap mod1) order, mod1, bCount)
+  in (buildFnParamsMap mod1, mod1, bCount)
 
 -- Keep the input and its actual result together only while discharging
 -- the original promise. Stats always come from the selected module.
 export
 data MemoryRun : (0 layouts : LayoutTable) -> Type where
-  Rows : (calls : CallFacts) -> (source : UIRModule) -> (0 count : Nat) ->
+  Rows : (calls : CalleeModes) -> (source : UIRModule) -> (0 count : Nat) ->
          (result : (UIRModule, MemoryStats)) ->
          (0 produced : runMemoryModule calls source layouts count Nothing = result) ->
          MemoryRun layouts

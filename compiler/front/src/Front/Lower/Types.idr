@@ -69,7 +69,7 @@ mutual
   hasRuntimeArg : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
   hasRuntimeArg lenv (Local _ _ idx p) =
     pure $ case lookupLocal idx lenv p of
-             VRuntime _ _ _    => True
+             VRuntime _ _    => True
              VRefined _ _ _    => True
              VStaticCap _ caps => not (isNil caps)
              _                 => False
@@ -305,18 +305,11 @@ mutual
               _ => pure tm
           _ => pure tm
       Bind fc x b@(Pi bfc rig info dom) sc =>
-        if isErased rig
-          then if unfoldPriv
-                 then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-                 else do
-                   dom' <- maskIndicesClosed unfoldPriv dom
-                   Bind fc x (Pi bfc rig info dom') <$> maskIndicesDeep (b :: Env.empty) sc
-          else do
-            dom' <- maskIndicesClosed unfoldPriv dom
-            sc'  <- if NatSet.elem 0 (freeIndicesSet 0 sc)
-                      then maskIndicesDeep (b :: Env.empty) sc
-                      else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-            pure (Bind fc x (Pi bfc rig info dom') sc')
+        do dom' <- maskIndicesClosed unfoldPriv dom
+           sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
+                    then maskIndicesDeep (b :: Env.empty) sc
+                    else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
+           pure (Bind fc x (Pi bfc rig info dom') sc')
       Bind fc x b@(Lam bfc rig info _) sc =>
         let r' = if unfoldPriv then top else rig in
         case sc of

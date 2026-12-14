@@ -66,7 +66,7 @@ inferAppHeadTy fc lenv (Local _ _ idx p) = case lookupLocal idx lenv p of
   VStaticCap capTm capVals =>
     peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
       inferAppHeadTy fc extEnv bodyTm
-  VRuntime _ ty _ => ok (Just ty)
+  VRuntime _ ty => ok (Just ty)
   VRefined _ ty _ => ok (Just ty)
   VErased         => ok Nothing
 inferAppHeadTy fc lenv (As _ _ _ p) = inferAppHeadTy fc lenv p
@@ -141,29 +141,21 @@ mutual
     let isPoly = case expTy of TSum sid => isJust (lookup (cast sid) st.polyTys); _ => False
     case (isPoly, expTy) of
       (True, TSum sid) => packPolyFn fc sid lenv fullTm b0
-      _ => if isErased rig
-             then lowerExpr cb fc (LCons VErased lenv) sc expTy b0
-             else case expTy of
-               TClosure cid =>
-                 bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-                   [argTy] => buildLam h argTy h.retTy
-                   _       => failE (refuse RefType fc
-                                ("closure family clos#" ++ show cid ++ " has arity " ++ show (length h.argTys) ++ ", expected 1")
-                                "ensure higher-order functions have matching monomorphic closure signatures")
-               TSum sid =>
-                 bindL (lookupSumInfo sid) $ \case
-                   Just si =>
-                     if si.isUnion
-                       then bindL (lowerTypeTerm fc (substStaticEnv lenv domTm)) $ \argTy =>
-                            bindL (findUnionClos si.ctors argTy) $ \case
-                              Just (uci, h) =>
-                                bindL (buildLam h argTy h.retTy) $ \(lamU, b1) =>
-                                  pure (emitCon (fcToLoc fc) uci [lamU] b1)
-                              Nothing => tryStaticBinder
-                       else tryStaticBinder
-                   Nothing => tryStaticBinder
-               TUnit => ok (emitConst CUnit b0)
-               _     => tryStaticBinder
+      (_, TClosure cid) => bindL (requireClosHandle fc cid) buildLam
+      (_, TSum sid) =>
+        bindL (lookupSumInfo sid) $ \case
+          Just si =>
+            if si.isUnion
+              then bindL domain $ \params =>
+                   bindL (findUnionClos si.ctors params) $ \case
+                     Just (uci, h) =>
+                       bindL (buildLam h) $ \(lamU, b1) =>
+                         pure (emitCon (fcToLoc fc) uci [lamU] b1)
+                     Nothing => tryStaticBinder
+              else tryStaticBinder
+          Nothing => tryStaticBinder
+      (_, TUnit) => ok (emitConst CUnit b0)
+      _ => tryStaticBinder
     where
       badExpTy : Core (Either FrontErr (UOpId, FnBuilder))
       badExpTy = failE (refuse RefType fc
@@ -179,25 +171,33 @@ mutual
                bindL (if domPoly then ok False else isStaticDomain closedDom) $ \statDom =>
                  if statDom then lowerExpr cb fc (LCons VErased lenv) sc expTy b0 else badExpTy
 
-      findUnionClos : List CtorInfo -> Ty -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
+      domain : Core (Either FrontErr (List (Ty, OwnershipMode)))
+      domain = if isErased rig then ok [] else
+        bindL (lowerTypeTerm fc (substStaticEnv lenv domTm)) $ \argTy =>
+          ok [(argTy, paramOwnership rig argTy)]
+
+      findUnionClos : List CtorInfo -> List (Ty, OwnershipMode) -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
       findUnionClos [] _ = ok Nothing
-      findUnionClos (ci :: rs) argTy = case ci.fieldTys of
+      findUnionClos (ci :: rs) params = case ci.fieldTys of
         [TClosure cid] =>
           bindL (requireClosHandle fc cid) $ \h =>
-            if h.argParams == [(argTy, paramOwnership rig argTy)] then ok (Just (ci, h)) else findUnionClos rs argTy
-        _ => findUnionClos rs argTy
+            if h.argParams == params then ok (Just (ci, h)) else findUnionClos rs params
+        _ => findUnionClos rs params
 
-      buildLam : ClosHandle -> Ty -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
-      buildLam h argTy retTy =
+      buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
+      buildLam h =
         let (caps, captured) = prepCaptures (freeIndicesSet 1 sc) lenv in
         bindL (pure (enterLambda (fcToLoc fc) h captured b0)) $ \(pIds, b1) =>
-          case pIds of
-            (argUid :: capParamUids) =>
-              bindL (closMaskFor argTy (substStaticEnv lenv domTm)) $ \aMask =>
-                let innerEnv = LCons (VRuntime argUid argTy aMask) (remapCapsEnv caps capParamUids lenv) in
-                bindL (cb.cbLowerTail fc innerEnv sc (TargetSubReturn retTy) b1) $ \term =>
+          let body : LocalVal -> List UOpId -> Core (Either FrontErr (UOpId, FnBuilder))
+              body arg ids =
+                let inner = LCons {x} arg (remapCapsEnv caps ids lenv) in
+                bindL (cb.cbLowerTail fc inner sc (TargetSubReturn h.retTy) b1) $ \term =>
                   pure (finishBody (fcToLoc fc) term)
-            [] => failE (refuse RefUnsupported fc "internal lambda parameter allocation failed" "report this issue")
+          in case (isErased rig, h.argTys, pIds) of
+            (True, [], ids) => body VErased ids
+            (False, [ty], u :: ids) => body (VRuntime u ty) ids
+            _ => failE (refuse RefType fc "lambda multiplicity disagrees with closure signature"
+                          "preserve the erased and runtime binders of the declared function type")
 
   lowerMemoDelay : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Term vars -> Ty ->
                    FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -224,12 +224,10 @@ mutual
     bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
       lowerApp cb fc (LCons lv lenv) sc (map weaken args) expTy b1
   lowerApp cb fc lenv (Local _ _ idx p) args expTy b0 = case lookupLocal idx lenv p of
-    VRuntime uid ty [] =>
-      bindL (applyClosureArgs cb fc lenv uid ty Nothing args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
-    VRuntime uid ty m  =>
-      bindL (applyClosureMasked cb fc lenv uid ty m args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
+    VRuntime uid ty    =>
+      bindL (applyClosureArgs cb fc lenv uid ty args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
     VRefined uid ty _  =>
-      bindL (applyClosureArgs cb fc lenv uid ty Nothing args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
+      bindL (applyClosureArgs cb fc lenv uid ty args b0) $ \(u, t, b1) => coerceUnionVal fc u t expTy b1
     VStatic staticTm   =>
       let (h, hArgs) = unwindApp staticTm
       in lowerApp cb fc lenv (weakenClosed lenv h) (map (weakenClosed lenv) hArgs ++ args) expTy b0
@@ -263,7 +261,7 @@ mutual
         VStaticCap capTm capVals =>
           peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
             lowerApp cb fc extEnv (TForce tfc r bodyTm) wArgs expTy b0
-        VRuntime uid (TMemo _) _ => forceAndApply useFc uid b0
+        VRuntime uid (TMemo _) => forceAndApply useFc uid b0
         VRefined uid (TMemo _) _ => forceAndApply useFc uid b0
         _ => inferForceAndApply useFc
       _ => inferForceAndApply useFc
@@ -272,7 +270,7 @@ mutual
       forceAndApply ffc tUid bx = do
         st <- get LSt
         Right (fUid, innerTy, b1) <- pure (emitMemoForce (crashLoc st ffc) tUid bx) | Left err => failE err
-        bindL (applyClosureArgs cb fc lenv fUid innerTy Nothing args b1) $ \(u, t, b2) =>
+        bindL (applyClosureArgs cb fc lenv fUid innerTy args b1) $ \(u, t, b2) =>
           coerceUnionVal fc u t expTy b2
 
       inferForceAndApply : FC -> Core (Either FrontErr (UOpId, FnBuilder))
@@ -286,7 +284,7 @@ mutual
     bindL (inferAppHeadTy fc lenv head) $ \mHeadTy =>
     bindL (lowerExpr cb fc lenv head (fromMaybe expTy mHeadTy) b0) $ \(fnUid, b1) =>
       bindL (pure (operandTy (fcToLoc fc) b1 fnUid)) $ \fnTy =>
-      bindL (applyClosureArgs cb fc lenv fnUid fnTy Nothing args b1) $ \(u, t, b2) =>
+      bindL (applyClosureArgs cb fc lenv fnUid fnTy args b1) $ \(u, t, b2) =>
         coerceUnionVal fc u t expTy b2
 
   lowerLet : LowerCallbacks -> FC -> LocalEnv vars -> (x : Name) -> RigCount -> Term vars -> Term vars ->
@@ -310,7 +308,7 @@ mutual
       if expTy == TUnit then ok (emitConst CUnit b0)
       else failE (refuse RefUnsupported fc ("runtime use of erased variable #" ++ show idx ++ " expecting " ++ show expTy)
                     "do not return erased values in non-unit positions")
-    VRuntime uid ty _ => coerceUnionVal fc uid ty expTy b0
+    VRuntime uid ty => coerceUnionVal fc uid ty expTy b0
     VRefined uid ty _ => coerceUnionVal fc uid ty expTy b0
   lowerExpr _ fc _ (PrimVal _ c) expTy b0 =
     bindL (lowerConstant fc c b0) $ \(u, b1) =>

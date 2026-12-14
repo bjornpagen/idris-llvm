@@ -105,22 +105,25 @@ freshArgST arena ty mode = do
   pure (MkBlockArg u ty mode)
 
 public export
-appendFreshPureST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+appendFreshPureST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                    {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 appendFreshPureST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
   appendCheckedNodeST arena (mkPureNode nid ty home srcs ins {ok})
 
 public export
-appendFreshStmtST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
+appendFreshStmtST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                    {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 appendFreshStmtST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
   appendCheckedNodeST arena (mkStmtNode nid ty home srcs ins {ok})
 
 public export
-appendFreshTermST : STFnArena s -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+appendFreshTermST : STFnArena s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                    {auto 0 arity : Fits ins xs} -> ST s UOpId
 appendFreshTermST arena home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
   appendCheckedNodeST arena (mkTermNode nid home srcs ins {ok})
@@ -407,12 +410,11 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
             case (tc.instr, tc.src) of
               (InstReturn, [v]) => do
                 resId <- finishVal rid v False
-                mTn <- lookupNodeST arena rn.term
-                whenJustST mTn (\tn => putNodeST arena (withNodeSrc [resId] tn))
+                putNodeST arena (mkTermNode tc.nodeId tc.home [resId] InstReturn).node
               (InstTailCall nm, tcSrc) =>
                 ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall nm)
+                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall nm) {result = Refl}
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True

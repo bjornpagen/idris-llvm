@@ -9,6 +9,8 @@
 ||| All proofs operate over the closed UOp IR.
 module UOp.TargetProofs
 
+import Data.Maybe
+
 import Data.List
 import Data.List.Elem
 import Data.Nat
@@ -397,10 +399,14 @@ isGpuScalarTy _            = False
 ||| Parameter types legal at a Metal/PTX kernel boundary: GPU scalars or
 ||| unboxed/linear numeric arrays of GPU scalars.
 public export
+deviceElement : Ty -> Ty
+deviceElement (TArray _ el) = el
+deviceElement (TLArray _ el) = el
+deviceElement t = t
+
+public export
 isGpuParamTy : Ty -> Bool
-isGpuParamTy (TArray _ el)  = isGpuScalarTy el
-isGpuParamTy (TLArray _ el) = isGpuScalarTy el
-isGpuParamTy t              = isGpuScalarTy t
+isGpuParamTy t = isGpuScalarTy (deviceElement t)
 
 ||| Metal and PTX kernels admit a closed set of operations. Arguments and
 ||| labels belong to blocks, and target-specific copies to the device plan.
@@ -424,139 +430,70 @@ gpuOpAllowed OpStore       = True
 gpuOpAllowed OpShuffle     = True
 gpuOpAllowed _             = False
 
-||| Universal theorem: every GPU scalar type is unconditionally `Send` across
-||| any `TypeEnv`.
+||| A scalar can travel between workers without a counted cell.
 public export
-gpuScalarIsSend : (tenv : TypeEnv) -> (t : Ty) ->
-                  isGpuScalarTy t = True -> isSendTy tenv t = True
-gpuScalarIsSend _ TUnit      _ = Refl
-gpuScalarIsSend _ TBool      _ = Refl
-gpuScalarIsSend _ (TInt _ _) _ = Refl
-gpuScalarIsSend _ TF64         _  = Refl
-gpuScalarIsSend _ TF32         _  = Refl
-gpuScalarIsSend _ TF16         _  = Refl
-gpuScalarIsSend _ TBF16        _  = Refl
-gpuScalarIsSend _ TF8E4M3      _  = Refl
-gpuScalarIsSend _ TF8E5M2      _  = Refl
-gpuScalarIsSend _ (TPacked4 _) _  = Refl
-gpuScalarIsSend e (TVec _ a)   ok = gpuScalarIsSend e a ok
-gpuScalarIsSend _ TChar      p = absurd p
-gpuScalarIsSend _ TBig       p = absurd p
-gpuScalarIsSend _ TStr       p = absurd p
-gpuScalarIsSend _ TBuilder   p = absurd p
-gpuScalarIsSend _ THandle    p = absurd p
-gpuScalarIsSend _ (TSum _)   p = absurd p
-gpuScalarIsSend _ (TProd _)  p = absurd p
-gpuScalarIsSend _ (TArray _ _) p = absurd p
-gpuScalarIsSend _ (TLArray _ _) p = absurd p
-gpuScalarIsSend _ TBuffer    p = absurd p
-gpuScalarIsSend _ (TIORef _) p = absurd p
-gpuScalarIsSend _ (TIOArray _) p = absurd p
-gpuScalarIsSend _ (TClosure _) p = absurd p
-gpuScalarIsSend _ (TMemo _)  p = absurd p
-gpuScalarIsSend _ (THolePtr _) p = absurd p
-gpuScalarIsSend _ TReuseTok  p = absurd p
-gpuScalarIsSend _ (TForeign _) p = absurd p
+0 gpuScalarStorage : (tenv : TypeEnv) -> (t : Ty) ->
+    isGpuScalarTy t = True -> (isSendTy tenv t = True, isManagedTy t = False)
+gpuScalarStorage _ TUnit      _ = (Refl, Refl)
+gpuScalarStorage _ TBool      _ = (Refl, Refl)
+gpuScalarStorage _ (TInt _ _) _ = (Refl, Refl)
+gpuScalarStorage _ TF64         _  = (Refl, Refl)
+gpuScalarStorage _ TF32         _  = (Refl, Refl)
+gpuScalarStorage _ TF16         _  = (Refl, Refl)
+gpuScalarStorage _ TBF16        _  = (Refl, Refl)
+gpuScalarStorage _ TF8E4M3      _  = (Refl, Refl)
+gpuScalarStorage _ TF8E5M2      _  = (Refl, Refl)
+gpuScalarStorage _ (TPacked4 _) _  = (Refl, Refl)
+gpuScalarStorage e (TVec _ a)   ok = gpuScalarStorage e a ok
+gpuScalarStorage _ TChar      p = absurd p
+gpuScalarStorage _ TBig       p = absurd p
+gpuScalarStorage _ TStr       p = absurd p
+gpuScalarStorage _ TBuilder   p = absurd p
+gpuScalarStorage _ THandle    p = absurd p
+gpuScalarStorage _ (TSum _)   p = absurd p
+gpuScalarStorage _ (TProd _)  p = absurd p
+gpuScalarStorage _ (TArray _ _) p = absurd p
+gpuScalarStorage _ (TLArray _ _) p = absurd p
+gpuScalarStorage _ TBuffer    p = absurd p
+gpuScalarStorage _ (TIORef _) p = absurd p
+gpuScalarStorage _ (TIOArray _) p = absurd p
+gpuScalarStorage _ (TClosure _) p = absurd p
+gpuScalarStorage _ (TMemo _)  p = absurd p
+gpuScalarStorage _ (THolePtr _) p = absurd p
+gpuScalarStorage _ TReuseTok  p = absurd p
 
-||| Universal theorem: every GPU scalar type has zero effectful drop.
+||| The backing of an array still has an owner. Only the elements
+||| cross the device boundary as unmanaged data.
 public export
-gpuScalarNoDrop : (tenv : TypeEnv) -> (t : Ty) ->
-                  isGpuScalarTy t = True -> hasEffectfulDrop tenv t = False
-gpuScalarNoDrop _ TUnit      _ = Refl
-gpuScalarNoDrop _ TBool      _ = Refl
-gpuScalarNoDrop _ (TInt _ _) _ = Refl
-gpuScalarNoDrop _ TF64         _  = Refl
-gpuScalarNoDrop _ TF32         _  = Refl
-gpuScalarNoDrop _ TF16         _  = Refl
-gpuScalarNoDrop _ TBF16        _  = Refl
-gpuScalarNoDrop _ TF8E4M3      _  = Refl
-gpuScalarNoDrop _ TF8E5M2      _  = Refl
-gpuScalarNoDrop _ (TPacked4 _) _  = Refl
-gpuScalarNoDrop e (TVec _ a)   ok = gpuScalarNoDrop e a ok
-gpuScalarNoDrop _ TChar      p = absurd p
-gpuScalarNoDrop _ TBig       p = absurd p
-gpuScalarNoDrop _ TStr       p = absurd p
-gpuScalarNoDrop _ TBuilder   p = absurd p
-gpuScalarNoDrop _ THandle    p = absurd p
-gpuScalarNoDrop _ (TSum _)   p = absurd p
-gpuScalarNoDrop _ (TProd _)  p = absurd p
-gpuScalarNoDrop _ (TArray _ _) p = absurd p
-gpuScalarNoDrop _ (TLArray _ _) p = absurd p
-gpuScalarNoDrop _ TBuffer    p = absurd p
-gpuScalarNoDrop _ (TIORef _) p = absurd p
-gpuScalarNoDrop _ (TIOArray _) p = absurd p
-gpuScalarNoDrop _ (TClosure _) p = absurd p
-gpuScalarNoDrop _ (TMemo _)  p = absurd p
-gpuScalarNoDrop _ (THolePtr _) p = absurd p
-gpuScalarNoDrop _ TReuseTok  p = absurd p
-gpuScalarNoDrop _ (TForeign _) p = absurd p
-
-||| Universal theorem: every GPU kernel boundary parameter type is `Send`
-||| (safe to pass zero-copy via Apple Unified Memory or copy to RTX 3090 VRAM).
-public export
-gpuParamIsSend : (tenv : TypeEnv) -> (t : Ty) ->
-                 isGpuParamTy t = True -> isSendTy tenv t = True
-gpuParamIsSend tenv (TArray _ el)  ok = gpuScalarIsSend tenv el ok
-gpuParamIsSend tenv (TLArray _ el) ok = gpuScalarIsSend tenv el ok
-gpuParamIsSend tenv TUnit          ok = gpuScalarIsSend tenv TUnit ok
-gpuParamIsSend tenv TBool          ok = gpuScalarIsSend tenv TBool ok
-gpuParamIsSend tenv (TInt w s)     ok = gpuScalarIsSend tenv (TInt w s) ok
-gpuParamIsSend tenv TF64           ok = gpuScalarIsSend tenv TF64 ok
-gpuParamIsSend tenv TF32           ok = gpuScalarIsSend tenv TF32 ok
-gpuParamIsSend tenv TF16           ok = gpuScalarIsSend tenv TF16 ok
-gpuParamIsSend tenv TBF16          ok = gpuScalarIsSend tenv TBF16 ok
-gpuParamIsSend tenv TF8E4M3        ok = gpuScalarIsSend tenv TF8E4M3 ok
-gpuParamIsSend tenv TF8E5M2        ok = gpuScalarIsSend tenv TF8E5M2 ok
-gpuParamIsSend tenv (TPacked4 k)   ok = gpuScalarIsSend tenv (TPacked4 k) ok
-gpuParamIsSend tenv (TVec n a)     ok = gpuScalarIsSend tenv (TVec n a) ok
-gpuParamIsSend _    TChar          p  = absurd p
-gpuParamIsSend _    TBig           p  = absurd p
-gpuParamIsSend _    TStr           p  = absurd p
-gpuParamIsSend _    TBuilder       p  = absurd p
-gpuParamIsSend _    THandle        p  = absurd p
-gpuParamIsSend _    (TSum _)       p  = absurd p
-gpuParamIsSend _    (TProd _)      p  = absurd p
-gpuParamIsSend _    TBuffer        p  = absurd p
-gpuParamIsSend _    (TIORef _)     p  = absurd p
-gpuParamIsSend _    (TIOArray _)   p  = absurd p
-gpuParamIsSend _    (TClosure _)   p  = absurd p
-gpuParamIsSend _    (TMemo _)      p  = absurd p
-gpuParamIsSend _    (THolePtr _)   p  = absurd p
-gpuParamIsSend _    TReuseTok      p  = absurd p
-gpuParamIsSend _    (TForeign _)   p  = absurd p
-
-||| Universal theorem: every GPU kernel boundary parameter has zero effectful drop.
-public export
-gpuParamNoDrop : (tenv : TypeEnv) -> (t : Ty) ->
-                 isGpuParamTy t = True -> hasEffectfulDrop tenv t = False
-gpuParamNoDrop tenv (TArray _ el)  ok = gpuScalarNoDrop tenv el ok
-gpuParamNoDrop tenv (TLArray _ el) ok = gpuScalarNoDrop tenv el ok
-gpuParamNoDrop tenv TUnit          ok = gpuScalarNoDrop tenv TUnit ok
-gpuParamNoDrop tenv TBool          ok = gpuScalarNoDrop tenv TBool ok
-gpuParamNoDrop tenv (TInt w s)     ok = gpuScalarNoDrop tenv (TInt w s) ok
-gpuParamNoDrop tenv TF64           ok = gpuScalarNoDrop tenv TF64 ok
-gpuParamNoDrop tenv TF32           ok = gpuScalarNoDrop tenv TF32 ok
-gpuParamNoDrop tenv TF16           ok = gpuScalarNoDrop tenv TF16 ok
-gpuParamNoDrop tenv TBF16          ok = gpuScalarNoDrop tenv TBF16 ok
-gpuParamNoDrop tenv TF8E4M3        ok = gpuScalarNoDrop tenv TF8E4M3 ok
-gpuParamNoDrop tenv TF8E5M2        ok = gpuScalarNoDrop tenv TF8E5M2 ok
-gpuParamNoDrop tenv (TPacked4 k)   ok = gpuScalarNoDrop tenv (TPacked4 k) ok
-gpuParamNoDrop tenv (TVec n a)     ok = gpuScalarNoDrop tenv (TVec n a) ok
-gpuParamNoDrop _    TChar          p  = absurd p
-gpuParamNoDrop _    TBig           p  = absurd p
-gpuParamNoDrop _    TStr           p  = absurd p
-gpuParamNoDrop _    TBuilder       p  = absurd p
-gpuParamNoDrop _    THandle        p  = absurd p
-gpuParamNoDrop _    (TSum _)       p  = absurd p
-gpuParamNoDrop _    (TProd _)      p  = absurd p
-gpuParamNoDrop _    TBuffer        p  = absurd p
-gpuParamNoDrop _    (TIORef _)     p  = absurd p
-gpuParamNoDrop _    (TIOArray _)   p  = absurd p
-gpuParamNoDrop _    (TClosure _)   p  = absurd p
-gpuParamNoDrop _    (TMemo _)      p  = absurd p
-gpuParamNoDrop _    (THolePtr _)   p  = absurd p
-gpuParamNoDrop _    TReuseTok      p  = absurd p
-gpuParamNoDrop _    (TForeign _)   p  = absurd p
+0 gpuParamStorage : (tenv : TypeEnv) -> (t : Ty) ->
+    isGpuParamTy t = True -> (isSendTy tenv t = True, isManagedTy (deviceElement t) = False)
+gpuParamStorage tenv (TArray _ el)  ok = gpuScalarStorage tenv el ok
+gpuParamStorage tenv (TLArray _ el) ok = gpuScalarStorage tenv el ok
+gpuParamStorage tenv TUnit          ok = gpuScalarStorage tenv TUnit ok
+gpuParamStorage tenv TBool          ok = gpuScalarStorage tenv TBool ok
+gpuParamStorage tenv (TInt w s)     ok = gpuScalarStorage tenv (TInt w s) ok
+gpuParamStorage tenv TF64           ok = gpuScalarStorage tenv TF64 ok
+gpuParamStorage tenv TF32           ok = gpuScalarStorage tenv TF32 ok
+gpuParamStorage tenv TF16           ok = gpuScalarStorage tenv TF16 ok
+gpuParamStorage tenv TBF16          ok = gpuScalarStorage tenv TBF16 ok
+gpuParamStorage tenv TF8E4M3        ok = gpuScalarStorage tenv TF8E4M3 ok
+gpuParamStorage tenv TF8E5M2        ok = gpuScalarStorage tenv TF8E5M2 ok
+gpuParamStorage tenv (TPacked4 k)   ok = gpuScalarStorage tenv (TPacked4 k) ok
+gpuParamStorage tenv (TVec n a)     ok = gpuScalarStorage tenv (TVec n a) ok
+gpuParamStorage _    TChar          p  = absurd p
+gpuParamStorage _    TBig           p  = absurd p
+gpuParamStorage _    TStr           p  = absurd p
+gpuParamStorage _    TBuilder       p  = absurd p
+gpuParamStorage _    THandle        p  = absurd p
+gpuParamStorage _    (TSum _)       p  = absurd p
+gpuParamStorage _    (TProd _)      p  = absurd p
+gpuParamStorage _    TBuffer        p  = absurd p
+gpuParamStorage _    (TIORef _)     p  = absurd p
+gpuParamStorage _    (TIOArray _)   p  = absurd p
+gpuParamStorage _    (TClosure _)   p  = absurd p
+gpuParamStorage _    (TMemo _)      p  = absurd p
+gpuParamStorage _    (THolePtr _)   p  = absurd p
+gpuParamStorage _    TReuseTok      p  = absurd p
 
 ||| Allocation kinds require separate validation. Every other GPU-admissible
 ||| operation is nonallocating.

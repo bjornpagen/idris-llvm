@@ -138,8 +138,8 @@ rewriteCaller sources groups (plan, done) (g, sites) =
     pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
-synthesizeFolds : TypeEnv -> SM.SortedMap Nat Bool -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
-synthesizeFolds tenv drops demands = do
+synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
+synthesizeFolds tenv demands = do
   let m = demandProgram demands
       folds = SM.fromList (mapMaybe observer m.fns)
   guard (not (null folds))
@@ -161,8 +161,7 @@ synthesizeFolds tenv drops demands = do
       spec <- recognizeFold g
       guard (privateBoundary demands g.fnName)
       meta <- lookupSum spec.sid tenv.sums
-      guard (length meta.ctors == 2 && nthList spec.baseCtor meta.ctors == Just [] &&
-             not (hasEffectfulDropWithMap tenv drops (TSum spec.sid)))
+      guard (length meta.ctors == 2 && nthList spec.baseCtor meta.ctors == Just [])
       fields <- nthList spec.stepCtor meta.ctors
       guard (all (\i => nthList i fields == Just (TSum spec.sid)) spec.slots)
       case spec.weight of

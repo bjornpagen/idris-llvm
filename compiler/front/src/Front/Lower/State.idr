@@ -130,7 +130,7 @@ data ParamClass
   | PUnbound
   | PStaticCap ClosedTerm (List Ty)
   | PErased
-  | PRuntime Ty OwnershipMode (List Bool) (Maybe ClosedTerm)
+  | PRuntime Ty OwnershipMode (Maybe ClosedTerm)
 
 public export
 record PolyMember where

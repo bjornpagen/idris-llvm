@@ -173,33 +173,9 @@ traverseArms : Applicative f => (RegionId -> f RegionId) -> List (Integer, Regio
 traverseArms _ [] = pure []
 traverseArms f ((k, r) :: rs) = (\x, xs => (k, x) :: xs) <$> f r <*> traverseArms f rs
 
--- A jump refers to an existing declaration. A subtree move owns the
--- declaration edges only, while reachability and renaming follow both.
-public export
-traverseRegionEdges : Applicative f => (child, target : RegionId -> f RegionId) ->
-                      Instruction -> f Instruction
-traverseRegionEdges _ target (InstJump r) = InstJump <$> target r
-traverseRegionEdges f _ (InstSwitch arms d) =
-  InstSwitch <$> traverseArms f arms <*> f d
-traverseRegionEdges f _ (InstLambda cid r) = InstLambda cid <$> f r
-traverseRegionEdges f _ (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
-traverseRegionEdges f _ (InstArrayBuild rank r) = InstArrayBuild rank <$> f r
-traverseRegionEdges f _ (InstArrayUpdate r) = InstArrayUpdate <$> f r
-traverseRegionEdges f _ (InstRange ax r) = InstRange ax <$> f r
-traverseRegionEdges f _ (InstReduce ac fp r) = InstReduce ac fp <$> f r
-traverseRegionEdges _ _ i = pure i
-
-public export
-traverseInstrRegions : Applicative f => (RegionId -> f RegionId) -> Instruction -> f Instruction
-traverseInstrRegions f = traverseRegionEdges f f
-
-public export
-mapInstrRegions : (RegionId -> RegionId) -> Instruction -> Instruction
-mapInstrRegions f i = runIdentity (traverseInstrRegions (Id . f) i)
-
 -- A result fixed by the instruction has no independent annotation.
 -- Other results need the operand and declaration environment at linkage.
-export
+public export
 intrinsicResult : Instruction -> Maybe Ty
 intrinsicResult (InstConst c) = Just (constTy c)
 intrinsicResult (InstCon s _ _) = Just (TSum s)
@@ -232,31 +208,65 @@ pick : Ty -> Maybe Ty -> Ty
 pick supplied Nothing = supplied
 pick _ (Just fixed) = fixed
 
+-- Fixed-width operand spines are independent of lexical lookup. Callable,
+-- target, constructor and primitive signatures are resolved at admission.
+public export
+operandCount : Instruction -> Maybe Nat
+operandCount (InstConst _) = Just 0
+operandCount (InstCast _) = Just 1
+operandCount InstWhere = Just 3
+operandCount (InstSwitch _ _) = Just 1
+operandCount (InstField _ _ _) = Just 1
+operandCount InstTag = Just 1
+operandCount (InstMemoForce _) = Just 1
+operandCount (InstRange _ _) = Just 1
+operandCount (InstReduce _ _ _) = Just 2
+operandCount (InstBarrier _) = Just 0
+operandCount (InstArrayUpdate _) = Just 2
+operandCount (InstShuffle _) = Just 2
+operandCount InstDup = Just 1
+operandCount (InstDrop _) = Just 1
+operandCount InstIsUnique = Just 1
+operandCount (InstReset ReleaseFields) = Just 1
+operandCount (InstHole HoleRoot) = Just 0
+operandCount (InstHole (HoleField _)) = Just 1
+operandCount (InstHole HoleFill) = Just 2
+operandCount (InstHole HoleTake) = Just 1
+operandCount _ = Nothing
+
+public export
+0 Concludes : Instruction -> Ty -> Type
+Concludes i t = pick t (intrinsicResult i) = t
+
+public export
+0 Fits : Instruction -> List UOpId -> Type
+Fits i xs = fromMaybe (length xs) (operandCount i) = length xs
+
 -- Keep one flat record. No type discrimination or tuple is needed on read.
 export
 data UOpNode : Type where
-  BindNode : UOpId -> (t : Ty) -> RegionId -> List UOpId -> (i : Instruction) ->
-             (0 fixed : pick t (intrinsicResult i) = t) -> UOpNode
+  BindNode : UOpId -> (t : Ty) -> RegionId -> (xs : List UOpId) -> (i : Instruction) ->
+             (0 fixed : Concludes i t) -> (0 count : Fits i xs) -> UOpNode
 
 public export
 (.nodeId) : UOpNode -> UOpId
-(.nodeId) (BindNode u _ _ _ _ _) = u
+(.nodeId) (BindNode u _ _ _ _ _ _) = u
 
 public export
 (.ty) : UOpNode -> Ty
-(.ty) (BindNode _ t _ _ _ _) = t
+(.ty) (BindNode _ t _ _ _ _ _) = t
 
 public export
 (.home) : UOpNode -> RegionId
-(.home) (BindNode _ _ h _ _ _) = h
+(.home) (BindNode _ _ h _ _ _ _) = h
 
 public export
 (.src) : UOpNode -> List UOpId
-(.src) (BindNode _ _ _ ss _ _) = ss
+(.src) (BindNode _ _ _ ss _ _ _) = ss
 
 public export
 (.instr) : UOpNode -> Instruction
-(.instr) (BindNode _ _ _ _ i _) = i
+(.instr) (BindNode _ _ _ _ i _ _) = i
 
 public export
 nodeId : UOpNode -> UOpId
@@ -272,46 +282,104 @@ chosen Nothing _ = Refl
 chosen (Just _) _ = Refl
 
 public export
-allocatedNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> UOpNode
-allocatedNode u t h ss i =
-  BindNode u (pick t (intrinsicResult i)) h ss i (chosen (intrinsicResult i) t)
+allocatedNode : UOpId -> Ty -> RegionId -> (ss : List UOpId) -> (i : Instruction) ->
+                {auto 0 arity : Fits i ss} -> UOpNode
+allocatedNode u t h ss i {arity} =
+  BindNode u (pick t (intrinsicResult i)) h ss i (chosen (intrinsicResult i) t) arity
 
 export
-0 fixedTy : (n : UOpNode) -> pick n.ty (intrinsicResult n.instr) = n.ty
-fixedTy (BindNode _ _ _ _ _ fixed) = fixed
+0 fixedTy : (n : UOpNode) -> Concludes n.instr n.ty
+fixedTy (BindNode _ _ _ _ _ fixed _) = fixed
 
--- Stored annotations and derived conclusions have a unique representation.
 export
-0 allocatedReadback : (n : UOpNode) -> allocatedNode n.nodeId n.ty n.home n.src n.instr = n
-allocatedReadback (BindNode u t h ss i ok) = same (chosen (intrinsicResult i) t) ok ok
-  where
-    unique : {x, y : Ty} -> (a, b : x = y) -> a = b
-    unique Refl Refl = Refl
+0 fixedArity : (n : UOpNode) -> Fits n.instr n.src
+fixedArity (BindNode _ _ _ _ _ _ ar) = ar
 
-    same : {a,b : Ty} -> (p : pick a (intrinsicResult i) = a) ->
-           (q : pick b (intrinsicResult i) = b) -> a = b ->
-           BindNode u a h ss i p = BindNode u b h ss i q
-    same p q Refl = rewrite unique p q in Refl
+arityOf : (a : Maybe Nat) -> (ss : List UOpId) -> Dec (fromMaybe (length ss) a = length ss)
+arityOf Nothing _ = Yes Refl
+arityOf (Just k) ss = decNat k (length ss)
 
 public export
-relabelNode : UOpId -> RegionId -> List UOpId -> UOpNode -> UOpNode
-relabelNode u h ss n = BindNode u n.ty h ss n.instr (fixedTy n)
+readNode : UOpId -> Ty -> RegionId -> List UOpId -> Instruction -> Either String UOpNode
+readNode u t h ss i = case arityOf (operandCount i) ss of
+  No _ => Left "incorrect operand count"
+  Yes arity => Right (allocatedNode u t h ss i {arity})
+
+export
+0 allocatedReadback : (n : UOpNode) -> readNode n.nodeId n.ty n.home n.src n.instr = Right n
+allocatedReadback (BindNode u t h ss i ok ar) with (arityOf (operandCount i) ss)
+  _ | No no = void (no ar)
+  _ | Yes proofAr = same (chosen (intrinsicResult i) t) ok proofAr ar ok
+  where
+    unique : {a : Type} -> {x, y : a} -> (p, q : x = y) -> p = q
+    unique Refl Refl = Refl
+
+    same : {a,b : Ty} -> (p : Concludes i a) -> (q : Concludes i b) ->
+           (l, r : Fits i ss) -> a = b ->
+           Right {a = String} (BindNode u a h ss i p l) = Right (BindNode u b h ss i q r)
+    same p q l r Refl = rewrite unique p q in rewrite unique l r in Refl
+
+0 transported : (n : UOpNode) -> (ss : List UOpId) -> length ss = length n.src -> Fits n.instr ss
+transported n ss eq = rewrite eq in fixedArity n
+
+-- Substitution can redirect each use, never insert or remove an argument.
+public export
+data Remap : (0 source : List UOpId) -> Type where
+  Remapped : (ys : List UOpId) -> (0 same : length ys = length source) -> Remap source
+
+public export
+sameSrc : (xs : List UOpId) -> Remap xs
+sameSrc xs = Remapped xs Refl
+
+public export
+remapSrc : (UOpId -> UOpId) -> (xs : List UOpId) -> Remap xs
+remapSrc f xs = Remapped (map f xs) (count xs)
+  where
+    0 count : (us : List UOpId) -> length (map f us) = length us
+    count [] = Refl
+    count (_ :: us) = cong S (count us)
+
+public export
+relabelNode : UOpId -> RegionId -> (n : UOpNode) -> Remap n.src -> UOpNode
+relabelNode u h n (Remapped ss eq) = BindNode u n.ty h ss n.instr (fixedTy n) (transported n ss eq)
 
 public export
 rehomeNode : RegionId -> UOpNode -> UOpNode
-rehomeNode h n = relabelNode n.nodeId h n.src n
+rehomeNode h n = relabelNode n.nodeId h n (sameSrc n.src)
 
 public export
-withNodeSrc : List UOpId -> UOpNode -> UOpNode
-withNodeSrc ss n = relabelNode n.nodeId n.home ss n
+withNodeSrc : (n : UOpNode) -> Remap n.src -> UOpNode
+withNodeSrc n = relabelNode n.nodeId n.home n
 
 public export
-withNodeTyAndSrc : Ty -> List UOpId -> UOpNode -> UOpNode
-withNodeTyAndSrc t ss n = allocatedNode n.nodeId t n.home ss n.instr
+withNodeTyAndSrc : Ty -> (n : UOpNode) -> Remap n.src -> UOpNode
+withNodeTyAndSrc t n (Remapped ss eq) = allocatedNode n.nodeId t n.home ss n.instr {arity = transported n ss eq}
+
+-- Traverse owned child scopes and jump destinations in one place. A change
+-- of label leaves the binding, input count and output type unchanged.
+traverseRegionEdges : Applicative f => (child, target : RegionId -> f RegionId) ->
+                      UOpNode -> f UOpNode
+traverseRegionEdges _ target (BindNode u t h xs (InstJump r) ty ar) =
+  (\p => BindNode u t h xs (InstJump p) ty ar) <$> target r
+traverseRegionEdges f _ (BindNode u t h xs (InstSwitch arms d) ty ar) =
+  (\as, z => BindNode u t h xs (InstSwitch as z) ty ar) <$> traverseArms f arms <*> f d
+traverseRegionEdges f _ (BindNode u t h xs (InstLambda cid r) ty ar) =
+  (\p => BindNode u t h xs (InstLambda cid p) ty ar) <$> f r
+traverseRegionEdges f _ (BindNode u t h xs (InstMemoDelay caf r) ty ar) =
+  (\p => BindNode u t h xs (InstMemoDelay caf p) ty ar) <$> f r
+traverseRegionEdges f _ (BindNode u t h xs (InstArrayBuild rank r) ty ar) =
+  (\p => BindNode u t h xs (InstArrayBuild rank p) ty ar) <$> f r
+traverseRegionEdges f _ (BindNode u t h xs (InstArrayUpdate r) ty ar) =
+  (\p => BindNode u t h xs (InstArrayUpdate p) ty ar) <$> f r
+traverseRegionEdges f _ (BindNode u t h xs (InstRange ax r) ty ar) =
+  (\p => BindNode u t h xs (InstRange ax p) ty ar) <$> f r
+traverseRegionEdges f _ (BindNode u t h xs (InstReduce ac fp r) ty ar) =
+  (\p => BindNode u t h xs (InstReduce ac fp p) ty ar) <$> f r
+traverseRegionEdges _ _ n = pure n
 
 public export
 traverseNodeRegions : Applicative f => (RegionId -> f RegionId) -> UOpNode -> f UOpNode
-traverseNodeRegions f n = allocatedNode n.nodeId n.ty n.home n.src <$> traverseInstrRegions f n.instr
+traverseNodeRegions f = traverseRegionEdges f f
 
 public export
 mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
@@ -323,11 +391,11 @@ viewNode n = (n.ty, n.src, n.instr)
 
 export
 nodeRefRegions : UOpNode -> List RegionId
-nodeRefRegions n = runConst (traverseInstrRegions (\r => MkConst [r]) n.instr)
+nodeRefRegions n = runConst (traverseNodeRegions (\r => MkConst [r]) n)
 
 export
 childRegionsOfNode : UOpNode -> List RegionId
-childRegionsOfNode n = runConst (traverseRegionEdges (\r => MkConst [r]) pure n.instr)
+childRegionsOfNode n = runConst (traverseRegionEdges (\r => MkConst [r]) pure n)
 
 ||| A reduction has exactly one extent, seed and element producer.
 ||| The accumulator result comes from the checked operation.
@@ -672,23 +740,31 @@ record CheckedNode (role : OpRole) where
   0 roleMatches : opRole node.op = role
 
 public export
-mkPureNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-             {auto 0 ok : opRole (instructionOp ins) = RolePure} -> CheckedNode RolePure
-mkPureNode nid ty home srcs ins {ok} =
-  MkCheckedNode (allocatedNode nid ty home srcs ins) ok
+bindNode : UOpId -> (t : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+           {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins t} ->
+           {auto 0 bindable : (opRole (instructionOp ins) == RoleTerm) = False} -> UOpNode
+bindNode u t h xs ins {arity} {result} = BindNode u t h xs ins result arity
 
 public export
-mkStmtNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-             {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> CheckedNode RoleStmt
-mkStmtNode nid ty home srcs ins {ok} =
-  MkCheckedNode (allocatedNode nid ty home srcs ins) ok
+mkPureNode : UOpId -> (t : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+             {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+             {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins t} -> CheckedNode RolePure
+mkPureNode nid ty home srcs ins {ok} {arity} {result} =
+  MkCheckedNode (BindNode nid ty home srcs ins result arity) ok
 
 public export
-mkTermNode : UOpId -> RegionId -> List UOpId -> (ins : Instruction) ->
-             {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> CheckedNode RoleTerm
-mkTermNode nid home srcs ins {ok} =
-  MkCheckedNode (allocatedNode nid TUnit home srcs ins) ok
+mkStmtNode : UOpId -> (t : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+             {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+             {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins t} -> CheckedNode RoleStmt
+mkStmtNode nid ty home srcs ins {ok} {arity} {result} =
+  MkCheckedNode (BindNode nid ty home srcs ins result arity) ok
 
+public export
+mkTermNode : UOpId -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+             {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+             {auto 0 arity : Fits ins xs} -> CheckedNode RoleTerm
+mkTermNode nid home srcs ins {ok} {arity} =
+  MkCheckedNode (allocatedNode nid TUnit home srcs ins {arity}) ok
 
 public export
 regionFromSpine : RegionId -> Maybe RegionId -> RegionKind -> List BlockArg -> List SpineItem -> UOpId -> RegionNode
@@ -854,9 +930,10 @@ finishRegionRestoreScopes : ScopedTable -> RegionNode -> BuildState -> BuildStat
 finishRegionRestoreScopes = finishRegionWithScopes
 
 public export
-allocNode : Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, BuildState)
-allocNode t r ss ins (MkBuildState nn nr ns rs sc) =
-  (nn, MkBuildState (S nn) nr (allocatedNode nn t r ss ins :: ns) rs sc)
+allocNode : Ty -> RegionId -> (ss : List UOpId) -> (ins : Instruction) ->
+            {auto 0 arity : Fits ins ss} -> BuildState -> (UOpId, BuildState)
+allocNode t r ss ins {arity} (MkBuildState nn nr ns rs sc) =
+  (nn, MkBuildState (S nn) nr (allocatedNode nn t r ss ins {arity} :: ns) rs sc)
 
 emitConsed : RegionId -> PureKey -> BuildState -> (UOpId, Bool, BuildState)
 emitConsed r key st = case lookupScope key st.scopes of
@@ -1257,6 +1334,7 @@ data VerifyError
   = ErrInFunction String VerifyError
   | ErrDuplicateFunction String
   | ErrDuplicateSum Nat
+  | ErrOpenType Ty
   | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
   | ErrDuplicateNodeId UOpId
@@ -1286,6 +1364,7 @@ public export
 Eq VerifyError where
   ErrInFunction f a == ErrInFunction g b = f == g && a == b
   ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
+  ErrOpenType a == ErrOpenType b = a == b
   ErrDuplicateSum a == ErrDuplicateSum b = a == b
   ErrMissingRegion a == ErrMissingRegion b = a == b
   ErrMissingNode a == ErrMissingNode b = a == b
@@ -1317,6 +1396,7 @@ public export
 Show VerifyError where
   show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrDuplicateFunction fn) = "duplicate function name @" ++ fn ++ " in UIRModule"
+  show (ErrOpenType t) = "undeclared sum in " ++ show t
   show (ErrDuplicateSum sid) = "duplicate sumId #" ++ show sid ++ " in UIRModule"
   show (ErrMissingRegion r) = "missing region r" ++ show r
   show (ErrMissingNode u) = "missing node v" ++ show u
@@ -1592,10 +1672,23 @@ export
 signatureAt : VerifyIndex -> String -> Maybe FnSig
 signatureAt ix name = SM.lookup name ix.callees
 
+-- Close each declaration against the complete table. Mutual references
+-- are legal and a sum edge needs just one lookup, even on a cycle.
+closedTy : SM.SortedMap Nat (List (List Ty)) -> Ty -> Either VerifyError ()
+closedTy fields t = case inspectTy Undeclared declared t () of
+  Just () => Right ()
+  Nothing => Left (ErrOpenType t)
+  where
+    declared : Nat -> () -> Maybe ()
+    declared sid _ = case SM.lookup sid fields of
+      Just _ => Just ()
+      Nothing => Nothing
+
 buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> (a -> FnSig) -> List a ->
              Either VerifyError VerifyIndex
 buildIndex imports sums signature decls = do
   fields <- buildSums SM.empty sums
+  checkAll (checkAll (checkAll (closedTy fields)) . snd) sums
   sigs <- buildSigs SM.empty decls
   Right (MkVerifyIndex sigs fields imports)
   where
@@ -2266,6 +2359,7 @@ checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
             SM.SortedMap Nat ClosFamState ->
             Either VerifyError (SM.SortedMap Nat ClosFamState)
 checkFnAt ph ix fg families = do
+  closedTy ix.sumFields fg.retTy
   (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule fg
   let rgnCount = length fg.regions
   checkRecipeGraph nodeMap slots fg.nodes
@@ -2280,6 +2374,7 @@ checkFnAt ph ix fg families = do
     checkNode : NodeMap -> InstructionEnv ->
                 Scopes -> Positions -> UOpNode -> Either VerifyError ()
     checkNode nodeMap env scopes slots nd = do
+      closedTy ix.sumFields nd.ty
       if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (SM.lookup nd.nodeId slots)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
@@ -2325,6 +2420,7 @@ checkFnAt ph ix fg families = do
                   Scopes -> Bodies -> Positions -> RegionNode -> Either VerifyError ()
     checkRegion nodeMap rgnMap scopes bodies slots rn = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
+      checkAll (closedTy ix.sumFields . argTy) rn.args
       checkAll (checkDeclaration rgnMap) rn.decls
       case SM.lookup rn.rgnId bodies of
         Just (TransferTarget owner _ _) =>
@@ -2409,6 +2505,9 @@ export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
 verifyFn ph tenv sigs fg = do
   ix <- buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) id sigs
+  checkAll (\sig => do
+    closedTy ix.sumFields sig.retTy
+    checkAll (closedTy ix.sumFields . fst) sig.params) sigs
   case signatureAt ix fg.fnName of
     Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnName))
     Nothing => Right ()

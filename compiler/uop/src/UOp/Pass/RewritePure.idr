@@ -417,8 +417,10 @@ data SimplifyOutcome : Type where
   SimpNone : SimplifyOutcome
   SimpAlias : UOpId -> SimplifyOutcome
   SimpConst : ConstVal -> SimplifyOutcome
-  SimpRewriteNode : (ins : Instruction) -> List UOpId ->
-                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> SimplifyOutcome
+  SimpRewriteNode : (ins : Instruction) -> (xs : List UOpId) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                    {auto 0 arity : Fits ins xs} ->
+                    {auto 0 contextual : intrinsicResult ins = Nothing} -> SimplifyOutcome
   SimpRecipe : PeepExpr -> SimplifyOutcome
 
 countInitBefore : Bits64 -> Nat -> Nat -> Nat

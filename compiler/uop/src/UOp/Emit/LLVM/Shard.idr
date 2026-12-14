@@ -15,6 +15,7 @@ import public Concurrent.Process
 import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
+import UOp.Emit.LLVM.Release
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Ordered
@@ -137,6 +138,37 @@ record ReleaseGroup where
   stepGroup : Maybe Nat
   members   : List SumLayoutInfo
   weight    : Nat
+
+-- A singleton component knows the next step even after a sibling pops.
+-- Only a mutual component carries a step through the cursor and frames.
+public export
+data Step a = Fixed Nat | Stored a
+
+export
+stepShape : ReleaseGroup -> Step ()
+stepShape g = case g.members of
+  [si] => Fixed si.sumId
+  _ => Stored ()
+
+export
+needsSharedPop : ReleaseGroup -> Bool
+needsSharedPop g = case stepShape g of
+  Fixed _ => False
+  Stored _ => isJust g.stepGroup
+
+-- Only a continuation within the same recursive group replaces a frame.
+export
+resumesIn : Maybe Nat -> Maybe Nat -> Bool
+resumesIn (Just group) dest = dest == Just group
+resumesIn Nothing _ = False
+
+-- The SCC builder and the stack planner stop at the same sum
+-- boundaries, even inside products and nested containers.
+export
+eachReleaseTarget : SumLayoutInfo -> (Nat -> ST s ()) -> ST s ()
+eachReleaseTarget si visit = whenST (si.maxCellBytes > 0) $
+  forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
+    whenST (managedSlot slot) (forEachST (releaseTargets slot.ty) visit)))
 
 data ShardJob = EmitFn Nat | EmitReleases ReleaseGroup
 

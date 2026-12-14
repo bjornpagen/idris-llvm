@@ -377,7 +377,11 @@ mutual
         bindL (isPolyPi ty) $ \poly =>
           if poly then map TSum <$> ensurePolySum fc ty
           else let cod0 = subst (Erased fc Placeholder) cod in
-               if isErased rig then lowerTypeTerm fc cod0
+               -- An erased binder takes a source argument but no SSA operand.
+               -- The empty domain survives any transfer of the closure itself.
+               if isErased rig
+                 then bindL (lowerTypeTerm fc cod0) $ \retTy =>
+                      bindL (ensureClosHandle [] retTy) $ \h => ok (TClosure h.closId)
                else bindL (isPolyPi dom) $ \domPoly =>
                     bindL (if domPoly then ok False else isStaticDomain dom) $ \stat =>
                       if stat then lowerTypeTerm fc cod0

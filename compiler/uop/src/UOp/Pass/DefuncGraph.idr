@@ -82,7 +82,6 @@ mutual
   convert _ t@(TSum _) = pure (Just (Element t Refl))
   convert _ t@TBuffer = pure (Just (Element t Refl))
   convert _ t@TReuseTok = pure (Just (Element t Refl))
-  convert _ t@(TForeign _) = pure (Just (Element t Refl))
   convert _ t@TF32 = pure (Just (Element t Refl))
   convert _ t@TF16 = pure (Just (Element t Refl))
   convert _ t@TBF16 = pure (Just (Element t Refl))
@@ -185,7 +184,8 @@ pruneCaptureNode liveSrc nd =
   -- A captured suspension stays per-allocation even when its last field dies.
   case nd.instr of
     InstMemoDelay caf r => (mkStmtNode nd.nodeId nd.ty nd.home liveSrc (InstMemoDelay (caf && isNil nd.src) r)).node
-    _ => withNodeSrc liveSrc nd
+    InstLambda cid r => (mkStmtNode nd.nodeId (TClosure cid) nd.home liveSrc (InstLambda cid r)).node
+    _ => nd
 
 ||| Terminator node handle minted exclusively by terminator emitters on `FnBuildST`,
 ||| making non-terminator region terminators unrepresentable during synthesis.

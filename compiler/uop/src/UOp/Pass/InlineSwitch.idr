@@ -183,8 +183,9 @@ collapseBoolSwitchesST fg =
     addedVec <- newSTVec 8
     upds     <- newSTTable cap
     anyCRef  <- newSTRef False
-    let addPureNd : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+    let addPureNd : (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                    {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
         addPureNd ty r src ins {ok} = do
           nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
           let nd = (mkPureNode nid ty r src ins {ok}).node

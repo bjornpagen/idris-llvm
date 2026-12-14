@@ -71,10 +71,9 @@ bindFormals r fresh (a :: ps) (Open c _ :: args) = do
   let fields = freshArgs fresh (map (\t => (t, a.argMode)) c.types)
       ids = map argId fields
       p = a.argId
-      ty = TSum c.sumId
       box = if null ids
-               then (mkPureNode p ty r [] (InstConst (CAtom c.sumId c.ctorId))).node
-               else (mkStmtNode p ty r ids (InstCon c.sumId c.ctorId FreshCell)).node
+               then (mkPureNode p (TSum c.sumId) r [] (InstConst (CAtom c.sumId c.ctorId))).node
+               else (mkStmtNode p (TSum c.sumId) r ids (InstCon c.sumId c.ctorId FreshCell)).node
   pure (Bindings (fields ++ more.formals) (box :: more.minted) ((p, ids) :: more.expanded)
                  (if null ids then more.boxes else p :: more.boxes))
 bindFormals _ _ _ _ = Nothing

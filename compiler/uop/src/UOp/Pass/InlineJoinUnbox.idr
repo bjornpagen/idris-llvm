@@ -61,8 +61,10 @@ tryUnboxJoinParamST rLim nm ps rm reachBits jr jrs fg = do
         Just nd <- lookupST nm u | Nothing => pure Nothing
         pure (if floatingRecipe nd then Nothing else Just True)) [x]
       whenST ready (do
-        let change = \n => let ss = if n.instr == InstJump jr then removeAt k n.src else n.src
-                           in withNodeSrc (map (\u => if u == a.argId then x else u) ss) n
+        let rename = \u => if u == a.argId then x else u
+            change = \n => if n.instr == InstJump jr
+                           then (mkTermNode n.nodeId n.home (map rename (removeAt k n.src)) (InstJump jr)).node
+                           else withNodeSrc n (remapSrc rename n.src)
             next = { args $= removeAt k } body
         writeSTRef result (Just ({ nodes $= map change, regions $= replaceRegion next } fg))))
       (do TSum sid <- pure a.argTy | _ => pure ()
@@ -88,12 +90,12 @@ tryUnboxJoinParamST rLim nm ps rm reachBits jr jrs fg = do
               InstField _ _ i => whenJustST (nthList i args) (\arg => insertST subst n.nodeId arg.argId)
               _ => insertST edits n.nodeId (knownTag n cid))
           forEachST (zip jumps cells) (\(n, (_, _, fs)) =>
-            insertST edits n.nodeId (withNodeSrc (spliceReplace k fs n.src) n))
+            insertST edits n.nodeId (mkTermNode n.nodeId n.home (spliceReplace k fs n.src) (InstJump jr)).node)
           nodes <- mapListST (\n => do
             Nothing <- lookupST subst n.nodeId | Just _ => pure (mkUnitTombstoneNode n.nodeId n.home)
             next <- lookupOrST edits n.nodeId n
-            ss <- mapListST (\u => lookupOrST subst u u) next.src
-            pure (withNodeSrc ss next)) fg.nodes
+            ss <- remapSrcM (\u => lookupOrST subst u u) next.src
+            pure (withNodeSrc next ss)) fg.nodes
           regions <- mapListST (\r => do
             ss <- filterListST (\u => map not (testBitST erased u)) r.stmts
             let next = retainBindings r ss

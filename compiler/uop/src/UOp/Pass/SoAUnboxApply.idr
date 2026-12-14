@@ -50,23 +50,20 @@ allocRwIdST rw = do nid <- readSTRef rw.nextNode; writeSTRef rw.nextNode (S nid)
 pushRwCheckedST : RwST s -> CheckedNode role -> ST s UOpId
 pushRwCheckedST rw cn = do _ <- pushSTVec rw.newNodes cn.node; pure cn.node.nodeId
 
-allocRwPureST : RwST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
+allocRwPureST : RwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 allocRwPureST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkPureNode nid ty home srcs ins {ok})
 
-allocRwStmtST : RwST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
+allocRwStmtST : RwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 allocRwStmtST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkStmtNode nid ty home srcs ins {ok})
 
-allocRwTermST : RwST s -> RegionId -> List UOpId -> (ins : Instruction) ->
-                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+allocRwTermST : RwST s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                {auto 0 arity : Fits ins xs} -> ST s UOpId
 allocRwTermST rw home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid home srcs ins {ok})
-
-cloneRwNodeST : RwST s -> RegionId -> List UOpId -> UOpNode -> ST s UOpId
-cloneRwNodeST rw home srcs nd = do
-  nid <- allocRwIdST rw
-  _ <- pushSTVec rw.newNodes (relabelNode nid home srcs nd)
-  pure nid
 
 allocRwRgnIdST : RwST s -> ST s RegionId
 allocRwRgnIdST rw = do rid <- readSTRef rw.nextRgn; writeSTRef rw.nextRgn (S rid); pure rid
@@ -112,16 +109,10 @@ mutual
   cloneNormalST : STNatMap s UOpNode -> RegionId -> RegionId -> Nat ->
                   UOpNode -> STNatMap s UOpId -> RwST s -> ST s UOpId
   cloneNormalST nodeMap oldR newR fuel nd cmap rw = do
-    newSrcs <- cloneBodyDepListST nodeMap oldR newR fuel nd.src cmap rw
-    newId <- cloneRwNodeST rw newR newSrcs nd
+    newSrcs <- remapSrcM (\u => cloneBodyDepST nodeMap oldR newR fuel u cmap rw) nd.src
+    newId <- allocRwIdST rw
+    _ <- pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs)
     insertNatMap cmap nd.nodeId newId; pure newId
-
-  cloneBodyDepListST : STNatMap s UOpNode -> RegionId -> RegionId -> Nat ->
-                       List UOpId -> STNatMap s UOpId -> RwST s -> ST s (List UOpId)
-  cloneBodyDepListST _ _ _ _ [] _ _ = pure []
-  cloneBodyDepListST nodeMap oldR newR fuel (s :: ss) cmap rw = do
-    s' <- cloneBodyDepST nodeMap oldR newR fuel s cmap rw
-    map (s' ::) (cloneBodyDepListST nodeMap oldR newR fuel ss cmap rw)
 
 emitFieldChainST : RegionId -> UOpId -> List Nat -> FlatTree -> RwST s -> ST s (UOpId, List UOpId)
 emitFieldChainST home startId startPath startTree rw = do
@@ -250,8 +241,8 @@ rewriteAllReadsST cols arrCols rs rw = do
     forEachST reqCols (\ci => case (listNth ci colArrs, listNth ci cols) of
       (Just cArr, Just cMeta) => do
         rid <- ifST ri.isLoad
-          (allocRwStmtST rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstLoad)
-          (allocRwStmtST rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex)
+          (allocRwStmtST rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstLoad {result = Refl})
+          (allocRwStmtST rw cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex {result = Refl})
         insertNatMap readMap ci rid; _ <- pushSTVec rIdsVec rid; pure ()
       _ => pure ())
     readIds <- toListSTVec rIdsVec
@@ -327,9 +318,6 @@ pruneDeadPeeledConsST nCap peeled fg0 = do
         writeSTRef nodesRef n1; writeSTRef rgnsRef r1; writeSTRef candsRef c1; pure True)))
   ns <- readSTRef nodesRef; rs <- readSTRef rgnsRef; pure ({ nodes := ns, regions := rs } fg0)
 
-remapSrcListST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
-remapSrcListST _ [] = pure []
-remapSrcListST sub (u :: us) = do u' <- lookupNatMapOr sub u u; map (u' ::) (remapSrcListST sub us)
 
 public export
 applySoAPlanST : FnGraph -> STGraphIndex s -> SoAPlan -> ST s (FnGraph, SoABundle, SoAStats)
@@ -345,10 +333,14 @@ applySoAPlanST fg gi plan = do
   rewritePerColOpST rootCols plan.dups  (.dupId)  (\dp, c => allocRwStmtST rw TUnit dp.home [c] InstDup) rw
   newN <- toListSTVec rw.newNodes; newR <- toListSTVec rw.newRgns; peeled <- toListSTVec rw.peeledCons
   allNVec <- newSTVec (length fg.nodes + length newN)
+  let push = \nd => do
+        ss <- remapSrcM (\u => lookupNatMapOr rw.substMap u u) nd.src
+        _ <- pushSTVec allNVec (withNodeSrc nd ss)
+        pure ()
   forEachST fg.nodes (\nd => do
     isD <- testBitST rw.deadNodes nd.nodeId
-    unlessST isD (do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec (withNodeSrc ss nd); pure ()))
-  forEachST newN (\nd => do ss <- remapSrcListST rw.substMap nd.src; _ <- pushSTVec allNVec (withNodeSrc ss nd); pure ())
+    unlessST isD (push nd))
+  forEachST newN push
   allRVec <- newSTVec (length fg.regions + length newR)
   forEachST fg.regions (\rn => do
     isD <- testBitST rw.deadRgns rn.rgnId

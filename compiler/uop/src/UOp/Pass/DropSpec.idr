@@ -207,15 +207,17 @@ initEditST fg = do
 public export freshNodeIdST : EditST s -> ST s UOpId
 freshNodeIdST st = do nid <- readSTRef st.nextNode; writeSTRef st.nextNode (S nid); pure nid
 
-public export freshStmtNodeST : EditST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                                {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
+public export freshStmtNodeST : EditST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                                {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                                {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 freshStmtNodeST st ty home srcs ins {ok} = do
   nid <- freshNodeIdST st
   insertNode st (mkStmtNode nid ty home srcs ins {ok}).node
   pure nid
 
-public export freshTermNodeST : EditST s -> RegionId -> List UOpId -> (ins : Instruction) ->
-                                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+public export freshTermNodeST : EditST s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                                {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
+                                {auto 0 arity : Fits ins xs} -> ST s UOpId
 freshTermNodeST st home srcs ins {ok} = do
   nid <- freshNodeIdST st
   insertNode st (mkTermNode nid home srcs ins {ok}).node
@@ -373,7 +375,7 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
     v <- case found of
       Just u => pure u
       Nothing => do
-        u <- freshStmtNodeST st sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx)
+        u <- freshStmtNodeST st sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx) {result = Refl}
         _ <- pushSTVec loads u
         pure u
     drop <- freshStmtNodeST st TUnit hotR [v] (InstDrop DropFull)
@@ -487,7 +489,7 @@ moveTailToJoinST plan joinR param st = do
     uses <- lookupNatMapOr st.users old []
     forEachST uses (\u => do
       mu <- lookupNatMap st.nodeMap u
-      whenJustST mu (\nd => putNodeST st (withNodeSrc (map (\v => if v == old then new.argId else v) nd.src) nd))))
+      whenJustST mu (\nd => putNodeST st (withNodeSrc nd (remapSrc (\v => if v == old then new.argId else v) nd.src)))))
   putRgnST st (MkRegionNode joinR (Just plan.owner) RgnJoin (maybe [] (\(_, v) => [v]) param) plan.remaining plan.rest plan.final)
 
 -- The inspected prefix and the new join share one lexical cut. A declaration

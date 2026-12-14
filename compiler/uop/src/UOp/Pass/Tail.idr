@@ -21,7 +21,6 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
-import UOp.Pass.Demand
 import UOp.Pass.Ordered
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
@@ -97,9 +96,8 @@ returnsValueST arena seen (_ :: rs) (InstJump j) = do
   pure result
 returnsValueST _ _ _ _ = pure False
 
-markTailCallsInFnST : DropOrder -> StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
-markTailCallsInFnST ObservableDrops _ fg = pure fg
-markTailCallsInFnST SilentDrops sigMap fg0 =
+markTailCallsInFnST : StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
+markTailCallsInFnST sigMap fg0 =
   ifST (not (any (\n => n.op == OpCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
     nCap0   <- readSTRef arena.nextNode
@@ -135,14 +133,14 @@ markTailCallsInFnST SilentDrops sigMap fg0 =
     ifST hasRem (compactFnArenaST arena removedBS) (freezeFnArenaST arena)
 
 export
-exposeTailCalls : DropOrder -> UIRModule -> UIRModule
-exposeTailCalls order mod = runST (\s => do
+exposeTailCalls : UIRModule -> UIRModule
+exposeTailCalls mod = runST (\s => do
   let sigMap = buildFnSigMap mod.fns smEmpty
   outVec <- newSTVec (max 4 (length mod.fns))
   forEachST mod.fns (\fg => do
     fg1 <- case retainAddressed mod sigMap fg of
       Just joined => pure joined
-      Nothing => markTailCallsInFnST {s} order sigMap fg
+      Nothing => markTailCallsInFnST {s} sigMap fg
     _ <- pushSTVec outVec fg1
     pure ())
   fns' <- toListSTVec outVec
@@ -424,8 +422,10 @@ lowerAccumInFnST basis fg = do
   changed <- newSTBitSet rCap
   removed <- newSTBitSet nCap
   forEachST arms (\arm => do
-    putNodeST arena (withNodeSrc (fill (\x,y => [x,y]) arm.operand lp.loopStateId) arm.consumer)
-    whenJustST arm.release (\d => putNodeST arena (withNodeSrc [lp.loopStateId] d))
+    let combine = \x, y => (accumNode op arm.consumer.nodeId arm.consumer.home x y).node
+    putNodeST arena (fill combine arm.operand lp.loopStateId)
+    whenJustST arm.release (\d => putNodeST arena
+      (mkStmtNode d.nodeId TUnit d.home [lp.loopStateId] (InstDrop DropFull)).node)
     rewriteTermToJumpST arena arm.term arm.result arm.call.src lp.loopR
     setBitST changed arm.call.home
     setBitST removed arm.call.nodeId)

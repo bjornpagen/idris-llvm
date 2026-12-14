@@ -135,7 +135,7 @@ affineLoop w sign g = runST (\s => do
       insertST coeff n.nodeId (bitAdd w a b)
     _ => pure ())
   root <- readSTRef arena.nextRgn
-  let literal = \r, x => appendFreshPureST arena g.retTy r [] (InstConst (CBits w sign x))
+  let literal = \r, x => appendFreshPureST arena (TInt w sign) r [] (InstConst (CBits w sign x))
   Just body <- lookupRegionST arena g.root | Nothing => pure Nothing
   one <- literal root 1
   zero <- literal root 0
@@ -158,13 +158,13 @@ affineLoop w sign g = runST (\s => do
         case ss of
           [] => do
             offset <- applyAffine mul add a b v
-            putNodeST arena (withNodeSrc [offset] t)
+            putNodeST arena (mkTermNode t.nodeId t.home [offset] InstReturn).node
             pure (Just ())
           [u] => do
             Just call <- lookupNodeST arena u | Nothing => pure Nothing
             Just k <- lookupST coeff v | Nothing => pure Nothing
             -- The original expression evaluated at x=0 is the offset c.
-            putNodeST arena (mkPureNode u g.retTy home [] (InstConst (CBits w sign 0))).node
+            putNodeST arena (mkPureNode u (TInt w sign) home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
             (scale, offset) <- composeAffine mul add a b factor v
             putNodeST arena (mkTermNode r.term home (scale :: offset :: call.src) (InstJump g.root)).node
@@ -198,7 +198,7 @@ summarizeProducer g spec name = do
       use = \u => fromMaybe u (lookupAssoc u edits)
       spine = \u => keep u && any (\n => n.nodeId == u) calls
       update = \r => if whole then { stmts $= filter spine } r else r
-      nodes = map (\n => withNodeSrc (map use n.src) n) (filter (keep . (.nodeId)) g.nodes)
+      nodes = map (\n => withNodeSrc n (remapSrc use n.src)) (filter (keep . (.nodeId)) g.nodes)
   (_, out) <- foldlM (lower whole defs selected) (definitionCapacity g, []) nodes
   let worker = { fnName := name, retTy := spec.result,
                  nodes := reverse out, regions := map update g.regions } g
@@ -224,13 +224,13 @@ summarizeProducer g spec name = do
             (Nat, List UOpNode) -> UOpNode -> Maybe (Nat, List UOpNode)
     lower whole defs selected (next, acc) n = do
       let emit = \node => Just (next, node :: acc)
-          constant = \u, x => (mkPureNode u spec.result n.home [] (InstConst x)).node
+          constant = \u, x => (mkPureNode u (constTy x) n.home [] (InstConst x)).node
       case n.instr of
         InstConst (CAtom s c) => if not whole then emit n else do
           _ <- guard (s == spec.sid && c == spec.baseCtor)
           emit (constant n.nodeId spec.base)
         InstCall callee => if callee == g.fnName then do
-            emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall name)).node
+            emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall name) {result = Refl}).node
           else emit n
         InstTailCall callee => do
           _ <- guard (callee == g.fnName)
@@ -241,7 +241,7 @@ summarizeProducer g spec name = do
           case a.instr of
             InstConst (CAtom s c) => do
               _ <- guard (s == spec.sid && c == spec.baseCtor)
-              pure (S next, withNodeSrc [next] n :: constant next spec.base :: acc)
+              pure (S next, (mkTermNode n.nodeId n.home [next] InstReturn).node :: constant next spec.base :: acc)
             InstCon _ _ FreshCell => emit n
             _ => Nothing
         InstCon s c form => if not (selected n) then emit n else do
@@ -263,5 +263,5 @@ summarizeProducer g spec name = do
           let add = \(prev, i, vs), x =>
                 (i, S i, (accumNode spec.combine i n.home prev x).node :: vs)
           let (last, _, top :: more) = foldl add (first, fresh, start) args | _ => Nothing
-          pure (last, relabelNode n.nodeId top.home top.src top :: more ++ acc)
+          pure (last, relabelNode n.nodeId top.home top (sameSrc top.src) :: more ++ acc)
         _ => emit n

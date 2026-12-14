@@ -9,6 +9,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Pass.STTables
 import UOp.Bits
 import UOp.Op
 import UOp.Pass.InlineGraph
@@ -140,7 +141,7 @@ foldLocalConFieldsST sumTbl fg0 =
                   Just cNd => pure cNd
                   Nothing  =>
                     ifST hasSub
-                      (do ss' <- mapListST (resolveSubstST nLim subst) nd.src; pure (withNodeSrc ss' nd))
+                      (do ss' <- remapSrcM (resolveSubstST nLim subst) nd.src; pure (withNodeSrc nd ss'))
                       (pure nd))) g.nodes
             rgs' <- ifST (not hasEr) (pure g.regions) (
                       mapListST (\rn => do

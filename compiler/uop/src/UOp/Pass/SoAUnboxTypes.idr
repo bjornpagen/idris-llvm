@@ -148,7 +148,7 @@ soaScalarIsUnboxed (TArray _ _) h = absurd h; soaScalarIsUnboxed (TLArray _ _) h
 soaScalarIsUnboxed TBuffer h = absurd h; soaScalarIsUnboxed (TIORef _) h = absurd h
 soaScalarIsUnboxed (TIOArray _) h = absurd h; soaScalarIsUnboxed (TClosure _) h = absurd h
 soaScalarIsUnboxed (TMemo _) h = absurd h; soaScalarIsUnboxed (THolePtr _) h = absurd h
-soaScalarIsUnboxed TReuseTok h = absurd h; soaScalarIsUnboxed (TForeign _) h = absurd h
+soaScalarIsUnboxed TReuseTok h = absurd h
 
 ||| Every SoA column scalar requires zero Perceus RC traffic per element.
 public export
@@ -166,7 +166,7 @@ soaScalarIsNotManaged (TArray _ _) h = absurd h; soaScalarIsNotManaged (TLArray 
 soaScalarIsNotManaged TBuffer h = absurd h; soaScalarIsNotManaged (TIORef _) h = absurd h
 soaScalarIsNotManaged (TIOArray _) h = absurd h; soaScalarIsNotManaged (TClosure _) h = absurd h
 soaScalarIsNotManaged (TMemo _) h = absurd h; soaScalarIsNotManaged (THolePtr _) h = absurd h
-soaScalarIsNotManaged TReuseTok h = absurd h; soaScalarIsNotManaged (TForeign _) h = absurd h
+soaScalarIsNotManaged TReuseTok h = absurd h
 
 ||| Every SoA column scalar is automatically GPU/SIMD kernel-admissible.
 public export
@@ -184,7 +184,7 @@ soaScalarIsGpuScalar (TArray _ _) h = absurd h; soaScalarIsGpuScalar (TLArray _ 
 soaScalarIsGpuScalar TBuffer h = absurd h; soaScalarIsGpuScalar (TIORef _) h = absurd h
 soaScalarIsGpuScalar (TIOArray _) h = absurd h; soaScalarIsGpuScalar (TClosure _) h = absurd h
 soaScalarIsGpuScalar (TMemo _) h = absurd h; soaScalarIsGpuScalar (THolePtr _) h = absurd h
-soaScalarIsGpuScalar TReuseTok h = absurd h; soaScalarIsGpuScalar (TForeign _) h = absurd h
+soaScalarIsGpuScalar TReuseTok h = absurd h
 
 ||| Every flattened `SoAColumn` yields a valid GPU/SIMD array element type.
 public export

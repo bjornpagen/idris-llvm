@@ -9,6 +9,7 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
+import UOp.Pass.STTables
 import UOp.Op
 import public UOp.Pass.InlineUtil
 import UOp.Types
@@ -99,6 +100,11 @@ Applicative (STMaybe s) where
     case f of
       Nothing => pure Nothing
       Just g  => map (map g) mx
+
+Monad (STMaybe s) where
+  MkSTMaybe m >>= f = MkSTMaybe $ do
+    Just x <- m | Nothing => pure Nothing
+    runSTMaybe (f x)
 
 mapRevStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
 mapRevStrictST f = go []
@@ -223,9 +229,8 @@ renameNode : Rename s -> Rename s -> UOpNode -> ST s (Maybe UOpNode)
 renameNode value label n = do
   Just u <- value n.nodeId | _ => pure Nothing
   Just h <- label n.home | _ => pure Nothing
-  Just inputs <- mapStrictST value n.src | _ => pure Nothing
-  Just moved <- runSTMaybe (traverseNodeRegions (MkSTMaybe . label) n) | _ => pure Nothing
-  pure (Just (relabelNode u h inputs moved))
+  Just inputs <- runSTMaybe (remapSrcM (MkSTMaybe . value) n.src) | _ => pure Nothing
+  runSTMaybe (traverseNodeRegions (MkSTMaybe . label) (relabelNode u h n inputs))
 
 renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Maybe RegionNode)
 renameRegion value label r = do

@@ -151,9 +151,6 @@ mutual
     let (p1 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTy a ++ rest) (LTESucc reflexive))
     in (lteSuccRight p1 ** rewrite eqA in Refl)
   wireTyAccRoundtrip _ TReuseTok rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip laws (TForeign fid) rest (Access _) =
-    let (q ** eqN) = wireNatBoundLaw laws fid rest
-    in (LTESucc q ** rewrite eqN in Refl)
   wireTyAccRoundtrip _ TF32 rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TF16 rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TBF16 rest (Access _) = (LTESucc reflexive ** Refl)

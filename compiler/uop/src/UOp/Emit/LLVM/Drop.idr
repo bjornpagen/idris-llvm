@@ -58,12 +58,8 @@ releaseGroups tbl opts =
     let cap = foldl (\n, si => max n (S si.sumId)) 0 tbl.sums
     adj <- newSTIdTable {s} cap (the (List Nat) [])
     forEachST tbl.sums (\si =>
-      whenST (si.maxCellBytes > 0) $
-        forEachST si.ctors (\cl =>
-          forEachST (ctorFields cl) (\slot =>
-            whenST (managedSlot slot) $
-              forEachST (releaseTargets slot.ty) (\tid =>
-                whenST (isJust (findSum tid tbl)) (modifyIdTable adj si.sumId (tid ::))))))
+      eachReleaseTarget si (\tid =>
+        whenST (isJust (findSum tid tbl)) (modifyIdTable adj si.sumId (tid ::))))
     groups <- strongComponentsST adj
     out <- newSTVec {s} (length tbl.sums)
     forEachST groups (\ids => case ids of
@@ -223,21 +219,6 @@ ensureSumReleaseChildrenHelper mod si = do
     pure ()
   pure nm
 
--- A singleton component knows the next step even after a sibling pops.
--- Only a mutual component carries a step through the cursor and frames.
-data Step a = Fixed Nat | Stored a
-
-stepShape : ReleaseGroup -> Step ()
-stepShape g = case g.members of
-  [si] => Fixed si.sumId
-  _ => Stored ()
-
-export
-needsSharedPop : ReleaseGroup -> Bool
-needsSharedPop g = case stepShape g of
-  Fixed _ => False
-  Stored _ => isJust g.stepGroup
-
 mapStored : Step a -> (a -> ST s b) -> ST s (Step b)
 mapStored (Fixed sid) _ = pure (Fixed sid)
 mapStored (Stored x) f = do y <- f x; pure (Stored y)
@@ -314,7 +295,7 @@ emitSumSccStep mod myGrp shape si = do
     enqueue : EmitCtx s -> Cursor -> Nat -> LlvmVal -> ST s ()
     enqueue ctx (MkCursor ncS nsS npS) sid cell = do
       group <- lookupNatMap mod.sumSccGroup sid
-      ifST (group == Just myGrp)
+      ifST (resumesIn (Just myGrp) group)
         (do prev <- loadAt ctx lPtr ncS 0 0
             has <- emitICmp ctx "ne" prev nullPtr
             emitIfTrue ctx has "scc.sp" $ do
@@ -350,7 +331,7 @@ emitSumSccStep mod myGrp shape si = do
       emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
         children <- newSTRef (the (List (Ty, LlvmVal)) [])
         forEachManagedField ctx curCell cl (\slot, fv => do
-          crossing <- anyListST (\sid => (== Just myGrp) <$> lookupNatMap mod.sumSccGroup sid)
+          crossing <- anyListST (\sid => resumesIn (Just myGrp) <$> lookupNatMap mod.sumSccGroup sid)
                                 (releaseTargets slot.ty)
           ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
         rev <- readSTRef children

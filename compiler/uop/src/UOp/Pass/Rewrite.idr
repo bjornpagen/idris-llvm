@@ -215,15 +215,16 @@ mutual
       (do Just nd <- lookupNatMap st.nodes u | Nothing => pure (u, sc)
           ifST (not (floatingRecipe nd)) (pure (u, sc)) (do
             (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st
-            let nd1 = withNodeSrc rSrc nd; domSc = dominatingScopesFor nd1.home sc1
+            let nd1 = withNodeSrc nd rSrc; domSc = dominatingScopesFor nd1.home sc1
             insertNatMap st.nodes u nd1
             simp <- simplifyST st domSc nd nd1
             case simp of
               SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
               SimpConst cv      => do cid <- foldToConstST st dbm nd1.home u cv; pure (cid, sc1)
-              SimpRewriteNode newInstr newSrc {ok} => do
-                (rSrc2, sc2) <- resolvePureListST fuel sc1 dbm newSrc st
-                let nd2 = (mkPureNode nd1.nodeId nd1.ty nd1.home rSrc2 newInstr {ok}).node
+              SimpRewriteNode newInstr newSrc {ok} {arity} {contextual} => do
+                (Remapped rSrc2 same, sc2) <- resolvePureListST fuel sc1 dbm newSrc st
+                let nd2 = (mkPureNode nd1.nodeId nd1.ty nd1.home rSrc2 newInstr {ok}
+                            {arity = rewrite same in arity} {result = rewrite contextual in Refl}).node
                 insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
                 recordFactsSt st dbm u
                 let sc3 = updateScopeLayer nd2.home (insertCseLayer nd2) sc2
@@ -236,20 +237,21 @@ mutual
                 out <- foldToAliasST st dbm u v
                 pure (out,sc2)))
 
-  resolvePureListST : Nat -> ScopeStack -> STDbm s -> List UOpId -> RwST s -> ST s (List UOpId, ScopeStack)
-  resolvePureListST _ sc _ [] _ = pure ([], sc)
+  resolvePureListST : Nat -> ScopeStack -> STDbm s -> (xs : List UOpId) -> RwST s -> ST s (Remap xs, ScopeStack)
+  resolvePureListST _ sc _ [] _ = pure (sameSrc [], sc)
   resolvePureListST fuel sc dbm (u :: us) st = do
-    (u1, sc1) <- resolvePureST fuel sc dbm u st; (us1, sc2) <- resolvePureListST fuel sc1 dbm us st
-    pure (u1 :: us1, sc2)
+    (u1, sc1) <- resolvePureST fuel sc dbm u st
+    (Remapped us1 same, sc2) <- resolvePureListST fuel sc1 dbm us st
+    pure (Remapped (u1 :: us1) (cong S same), sc2)
 
 -- `SymStrConcat` flattening, constructor eta, and switch folding helpers
 
 export
-isStrConcatNode : UOpNode -> Bool
-isStrConcatNode nd =
+strConcat : UOpNode -> Maybe (Nat, String)
+strConcat nd =
   case nd.instr of
-    InstExtCall sid nm => resolveBuiltinSym sid nm == Just SymStrConcat
-    _                  => False
+    InstExtCall sid nm => if resolveBuiltinSym sid nm == Just SymStrConcat then Just (sid, nm) else Nothing
+    _                  => Nothing
 
 flattenAndMergeStrsST : RwST s -> RegionId -> List UOpId -> ST s (List UOpId)
 flattenAndMergeStrsST st home us = do
@@ -261,7 +263,7 @@ flattenAndMergeStrsST st home us = do
         case nd.instr of
           InstConst (CStr "") => pure ()
           _ =>
-            ifST (isStrConcatNode nd)
+            ifST (isJust (strConcat nd))
               (forEachST nd.src (\x => do _ <- pushSTVec flat x; pure ()))
               (do _ <- pushSTVec flat u; pure ())
       Nothing => do _ <- pushSTVec flat u; pure ())
@@ -337,7 +339,7 @@ mutual
     Just nd <- lookupNatMap st.nodes sid | Nothing => pure (Nothing, sc)
     pFuel <- map S (readSTRef st.nextId)
     (rSrc, sc1) <- resolvePureListST pFuel sc dbm nd.src st
-    let nd1 = withNodeSrc rSrc nd
+    let nd1 = withNodeSrc nd rSrc
     insertNatMap st.nodes sid nd1
     case nd1.op of
       OpField => rewriteHeapReadST curR sid nd1 sc1 dbm st
@@ -352,21 +354,23 @@ mutual
             ifST red (do setAliasSt st sid (fst check); modifySTRef st.guardsRef S; pure (Nothing, sc1))
                      (do recordGuardFactsST sid check dbm; pure (Just sid, sc1))
           _ => pure (Just sid, sc1)
-      OpExtCall =>
-        ifST (isStrConcatNode nd1) (do
+      OpExtCall => case strConcat nd1 of
+        Just (id, name) => do
           flat1 <- flattenAndMergeStrsST st curR nd1.src
           case flat1 of
             []       => do cid <- allocConstSt st curR (CStr ""); setAliasSt st sid cid; modifySTRef st.foldedRef S; pure (Nothing, sc1)
             [single] => do setAliasSt st sid single; modifySTRef st.foldedRef S; pure (Nothing, sc1)
             _ => ifST (flat1 == nd1.src) (pure (Just sid, sc1))
-                   (do insertNatMap st.nodes sid (withNodeSrc flat1 nd1); modifySTRef st.foldedRef S; pure (Just sid, sc1))) (do
+                   (do insertNatMap st.nodes sid (mkStmtNode nd1.nodeId nd1.ty nd1.home flat1 (InstExtCall id name)).node
+                       modifySTRef st.foldedRef S; pure (Just sid, sc1))
+        Nothing => do
           mcv <- tryFoldExtCallST st nd1
           case mcv of
             Just cv => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc1)
             Nothing =>
               ifST (isPureExtNode nd1)
                 (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
-                (pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1)))
+                (pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1))
       OpCon => do
         mEta <- checkConEtaST st nd1
         case mEta of
@@ -399,7 +403,7 @@ mutual
     Just tn <- lookupNatMap st.nodes termId | Nothing => pure ()
     pFuel <- map S (readSTRef st.nextId)
     (rSrc, sc2) <- resolvePureListST pFuel sc1 dbm tn.src st
-    let tn1 = withNodeSrc rSrc tn
+    let tn1 = withNodeSrc tn rSrc
     insertNatMap st.nodes termId tn1
     case (tn1.instr, tn1.src) of
       (InstSwitch arms defR, [scrut]) => do
@@ -452,7 +456,7 @@ rewriteFnWithPermissions hw tenv permit fg =
         dbm <- newSTDbm
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes
-        nodes' <- mapListST (\nd => do ss <- mapListST (resolveSt st) nd.src; pure (withNodeSrc ss nd)) rawNodes
+        nodes' <- mapListST (\nd => do ss <- remapSrcM (resolveSt st) nd.src; pure (withNodeSrc nd ss)) rawNodes
         rgns' <- valuesNatMap rgns
         fC <- readSTRef fRef; cC <- readSTRef cRef; gC <- readSTRef gRef; sC <- readSTRef sRef
         pure (withGraphBody nodes' rgns' fg, MkRewriteStats fC cC gC sC 0))
@@ -461,7 +465,7 @@ rewriteFnWithPermissions hw tenv permit fg =
 
 public export
 moduleTypeEnv : UIRModule -> TypeEnv
-moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
+moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums)
 
 ||| A function is traversed once with immutable callee permissions.
 export

@@ -7,8 +7,8 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
+import UOp.Pass.STTables
 import UOp.Op
-import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Types
 
@@ -124,11 +124,11 @@ splice ix delay body d = do
   let killed = [delay.nodeId, d.force.nodeId, if isJust result then body.term else host.term]
       replace = \r => if r == body.rgnId then host.rgnId else r
   nodes <- mapListST (\n => do
-    inputs <- mapListST (\u => lookupOrST subst u u) n.src
-    let updated = relabelNode n.nodeId (replace n.home) inputs n
+    inputs <- remapSrcM (\u => lookupOrST subst u u) n.src
+    let updated = relabelNode n.nodeId (replace n.home) n inputs
     Just j <- pure target | Nothing => pure updated
     True <- testBitST returns n.home | False => pure updated
-    pure (if n.op == OpReturn then (mkTermNode n.nodeId updated.home inputs (InstJump j)).node
+    pure (if n.op == OpReturn then (mkTermNode n.nodeId updated.home updated.src (InstJump j)).node
                               else updated)) (filter (\n => not (elem n.nodeId killed)) g.nodes)
   let regions = map (\r =>
         let moved = {parent $= map replace} r
@@ -152,9 +152,8 @@ tryDelay ix delay = do
 -- Any rewrite removes one actual delay and introduces none. Index every
 -- occurrence, including operands in unscheduled or currently dead code.
 export
-inlineNonEscapingMemosST : DropOrder -> FnGraph -> ST s (FnGraph, Nat)
-inlineNonEscapingMemosST ObservableDrops g = pure (g, 0)
-inlineNonEscapingMemosST SilentDrops g = go (filter localDelay g.nodes) g 0
+inlineNonEscapingMemosST : FnGraph -> ST s (FnGraph, Nat)
+inlineNonEscapingMemosST g = go (filter localDelay g.nodes) g 0
   where
     localDelay : UOpNode -> Bool
     localDelay n = case n.instr of InstMemoDelay False _ => True; _ => False

@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 11
+wireVersion = 12
 
 public export
 uirMagic : List Bits8
@@ -258,34 +258,19 @@ encodeTy : Ty -> List Bits8
 public export
 encodeTyElems : List Ty -> List Bits8
 
-encodeTy TUnit         = [0]
-encodeTy TBool         = [1]
-encodeTy (TInt w s)    = [2, widthCode w, signedCode s]
-encodeTy TF64          = [3]
-encodeTy TChar         = [4]
-encodeTy TBig          = [5]
-encodeTy TStr          = [6]
-encodeTy TBuilder      = [7]
-encodeTy THandle       = [8]
-encodeTy (TSum k)      = 9 :: encodeNat k
-encodeTy (TProd xs)    = 10 :: encodeNat (length xs) ++ encodeTyElems xs
-encodeTy (TArray r a)  = 11 :: encodeNat r ++ encodeTy a
-encodeTy (TLArray r a) = 12 :: encodeNat r ++ encodeTy a
-encodeTy TBuffer       = [13]
-encodeTy (TIORef a)    = 14 :: encodeTy a
-encodeTy (TIOArray a)  = 15 :: encodeTy a
-encodeTy (TClosure k)  = 16 :: encodeNat k
-encodeTy (TMemo a)     = 17 :: encodeTy a
-encodeTy (THolePtr a)  = 18 :: encodeTy a
-encodeTy TReuseTok     = [19]
-encodeTy (TForeign k)  = 20 :: encodeNat k
-encodeTy TF32          = [21]
-encodeTy TF16          = [22]
-encodeTy TBF16         = [23]
-encodeTy TF8E4M3       = [24]
-encodeTy TF8E5M2       = [25]
-encodeTy (TPacked4 k)  = [26, packed4Code k]
-encodeTy (TVec n a)    = 27 :: encodeNat n ++ encodeTy a
+encodeTy t@(TInt w s) = cast (tyTag t) :: [widthCode w, signedCode s]
+encodeTy t@(TSum k) = cast (tyTag t) :: encodeNat k
+encodeTy t@(TProd xs) = cast (tyTag t) :: encodeNat (length xs) ++ encodeTyElems xs
+encodeTy t@(TArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
+encodeTy t@(TLArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
+encodeTy t@(TIORef a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TIOArray a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TClosure k) = cast (tyTag t) :: encodeNat k
+encodeTy t@(TMemo a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(THolePtr a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TPacked4 k) = cast (tyTag t) :: [packed4Code k]
+encodeTy t@(TVec n a) = cast (tyTag t) :: encodeNat n ++ encodeTy a
+encodeTy t = [cast (tyTag t)]
 
 encodeTyElems []        = []
 encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
@@ -356,9 +341,6 @@ decodeTyAcc (tag :: rest) (Access rec) =
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (THolePtr el, Element r1 (lteSuccRight p1))
     19 => Right (TReuseTok, Element rest (LTESucc reflexive))
-    20 =>
-      bindE (decodeNatBound rest) $ \(fid, Element r1 q) =>
-      Right (TForeign fid, Element r1 (LTESucc q))
     21 => Right (TF32, Element rest (LTESucc reflexive))
     22 => Right (TF16, Element rest (LTESucc reflexive))
     23 => Right (TBF16, Element rest (LTESucc reflexive))
@@ -659,7 +641,7 @@ decodeNode bs =
   bindE (decodeList decodeNat r3) $ \(srcs, r4) =>
   bindE (decodeFields op r4) $ \(ins, r5) =>
   bindE (decodeResult ins r5) $ \(ty, r6) =>
-  Right (allocatedNode nid ty hm srcs ins, r6)
+  bindE (readNode nid ty hm srcs ins) $ \nd => Right (nd, r6)
 
 ||| The enclosing block and argument order determine home and slot.
 ||| The root's arguments are also the entire parameter signature.

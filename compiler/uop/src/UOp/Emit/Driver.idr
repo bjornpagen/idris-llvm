@@ -819,7 +819,7 @@ parseWarnStackSizes txt = foldl step smEmpty (lines txt)
                       Just afterFn =>
                         let fnNm = pack (fst (break (== '\'') afterFn))
                         in if fnNm == "" then acc
-                           else insertMaxStr fnNm sz (insertMaxStr (stripMachOPrefix fnNm) sz acc)
+                           else insertMaxStr fnNm sz acc
 
 public export
 record StackReport where
@@ -839,44 +839,52 @@ record StackActivation where
   symbol : String
   edges : List (Nat, Transfer)
 
--- A component contains only frame replacements. Its successors precede
--- it in Tarjan order, so the summary needs one visit per edge.
-export
-data StackPlan = Components TargetProfile Nat (List (List (Nat, StackActivation)))
+-- A release SCC already has a single depth. Keep each member's retained
+-- calls paired with its own frame. The member with the largest frame need
+-- not be the one with the deepest callee.
+Vertices : Type -> Type
+Vertices s = STVec s (List StackActivation)
 
--- Application entries and explicit thread entries precede private
--- callbacks. Propagate reachability from them, then fold in reverse.
--- An unforced and already discarded thunk cannot spend an eval frame.
-sealStackST : TargetProfile -> Nat -> STVec s StackActivation -> ST s (Either String StackPlan)
+record Component where
+  constructor TogetherAt
+  indices : List Nat
+  frames : List StackActivation
+
+export
+data StackPlan = Components TargetProfile Nat (List Component)
+
+-- Only entry-reachable components can contribute to the bound. All
+-- successors precede their callers in Tarjan order.
+sealStackST : TargetProfile -> Nat -> Vertices s -> ST s (Either String StackPlan)
 sealStackST tp roots rows = do
   n <- lenSTVec rows
   adj <- newSTIdTable n (the (List Nat) [])
   forRangeST 0 n (\i => do
-    Just row <- readSTVec rows i | Nothing => pure ()
-    writeIdTable adj i (map fst row.edges))
+    Just members <- readSTVec rows i | Nothing => pure ()
+    writeIdTable adj i (foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members))
   parts <- strongComponentsST adj
   inside <- newSTBitSet n
   reached <- newSTBitSet n
   err <- newSTRef (the (Maybe String) Nothing)
-  groups <- newSTRef (the (List (List (Nat, StackActivation))) [])
+  groups <- newSTRef (the (List Component) [])
   forEachST (reverse parts) (\part => do
     active <- anyListST (\i => if i < roots then pure True else testBitST reached i) part
     whenST active $ do
       forEachST part (setBitST inside)
-      members <- mapListST (\i => do
-        Just row <- readSTVec rows i
+      members <- foldListST (\acc, i => do
+        Just frames <- readSTVec rows i
           | Nothing => do writeSTRef err (Just "missing stack vertex")
-                          pure (i, Calls "" [])
-        forEachST row.edges (\(v,t) => do
+                          pure acc
+        forEachST frames (\row => forEachST row.edges (\(v,t) => do
           whenST (v >= roots) (setBitST reached v)
           case t of
             ReplaceFrame => pure ()
             RetainFrame => do
               cyclic <- testBitST inside v
-              whenST cyclic (writeSTRef err (Just ("unbounded native stack cycle through " ++ row.symbol))))
-        pure (i, row)) part
+              whenST cyclic (writeSTRef err (Just ("unbounded native stack cycle through " ++ row.symbol)))))
+        pure (frames ++ acc)) [] part
       forEachST part (clearBitST inside)
-      modifySTRef groups (members ::))
+      modifySTRef groups (TogetherAt part members ::))
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   Right . Components tp n <$> readSTRef groups
 
@@ -887,47 +895,42 @@ record Disposal where
 
 record StackGraph (0 s : Type) where
   constructor Graph
-  rows : STVec s StackActivation
+  rows : Vertices s
   finalizer : Maybe Nat
   sums : STNatMap s Disposal
   failed : STRef s (Maybe String)
 
 connect : StackGraph s -> Nat -> Nat -> Transfer -> ST s ()
 connect g i j how = do
-  Just caller <- readSTVec g.rows i
-    | Nothing => writeSTRef g.failed (Just "missing stack caller")
-  _ <- replaceSTVec g.rows i (Calls caller.symbol ((j,how) :: caller.edges))
+  Just (caller :: rest) <- readSTVec g.rows i
+    | _ => writeSTRef g.failed (Just "missing stack caller")
+  _ <- replaceSTVec g.rows i (Calls caller.symbol ((j,how) :: caller.edges) :: rest)
   pure ()
-
-vertex : StackGraph s -> String -> ST s Nat
-vertex g sym = pushSTVec g.rows (Calls sym [])
 
 dropValue : StackGraph s -> Nat -> Ty -> ST s ()
 dropValue g i ty = forEachST (releaseTargets ty) (\sid => do
   Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
   connect g i dest.full RetainFrame)
 
--- Pop is shared by mutual components, but a stored continuation always
--- returns to its own component. Joining every pop would invent cycles.
+-- Each full-release group is already maximal under musttail. Its pop
+-- replaces the current frame and resumes within this same group. A reset
+-- retains the child helper even when it calls back into that group.
 releaseGraph : StackGraph s -> List ReleaseGroup -> ST s ()
 releaseGraph g groups = do
   forEachST groups (\group => do
-    pop <- case (group.stepGroup, group.members) of
-      (Just _, _ :: _ :: _) => Just <$> vertex g sccPopName
-      _ => pure Nothing
+    full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName []] else [])
     forEachST group.members (\si => do
-      full <- vertex g (sumReleaseName si.sumId)
-      children <- vertex g (sumReleaseChildName si.sumId)
-      whenJustST pop (\p => do connect g full p ReplaceFrame; connect g p full ReplaceFrame)
+      children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) []]
       insertNatMap g.sums si.sumId (Release full children group.stepGroup)))
   forEachST groups (\group => forEachST group.members (\si => do
-    Just node <- lookupNatMap g.sums si.sumId | Nothing => pure ()
-    forEachST si.ctors (\ctor => forEachST (ctorFields ctor) (\slot =>
-      whenST (managedSlot slot) $ forEachST (releaseTargets slot.ty) (\sid => do
-        Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
-        connect g node.children dest.full RetainFrame
-        let resume = isJust node.step && node.step == dest.step
-        connect g node.full dest.full (if resume then ReplaceFrame else RetainFrame))))))
+    Just node <- lookupNatMap g.sums si.sumId | Nothing => writeSTRef g.failed (Just "missing release entry")
+    Just peers <- readSTVec g.rows node.full | Nothing => writeSTRef g.failed (Just "missing release group")
+    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) [] :: peers)
+    eachReleaseTarget si (\sid => do
+      Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+      connect g node.children dest.full RetainFrame
+      unlessST (resumesIn node.step dest.step)
+               (connect g node.full dest.full RetainFrame))))
 
 -- Only subtrees of a value-producing region return into a continuation.
 -- The same parent walk classifies these sites during tail lowering.
@@ -963,13 +966,11 @@ callsST g slots tailCC i f = do
               pure d
           Just arg <- lookupNatMap table x | Nothing => writeSTRef g.failed (Just "missing drop source")
           case (nd.instr, defTy arg) of
-            (InstStore, ty) => dropValue g i ty
-            (op, TSum id) => do
+            -- Fused unpack bypasses the helper, but its children fit the
+            -- same entry bound (fusedDropBound).
+            (InstReset ReleaseFields, TSum id) => do
               Just route <- lookupNatMap g.sums id | Nothing => pure ()
-              -- An unpack can release fields inline instead of going
-              -- through the parent's stepped release.
               connect g i route.children RetainFrame
-              unlessST (op == InstReset ReleaseFields) (connect g i route.full RetainFrame)
             (_, ty) => dropValue g i ty
     case nd.instr of
       InstCall name => call name False
@@ -983,18 +984,18 @@ callsST g slots tailCC i f = do
 
 -- The initiating caller drains synchronously. A pthread starts at worker
 -- instead. Both use the same pull switch and the same allocated stack size.
-orderedRootsST : STVec s StackActivation -> List WorkerABI -> ST s ()
+orderedRootsST : Vertices s -> List WorkerABI -> ST s ()
 orderedRootsST _ [] = pure ()
 orderedRootsST rows jobs = do
-  pull <- pushSTVec rows (Calls pullName [])
-  _ <- pushSTVec rows (Calls workerName [(pull, RetainFrame)])
+  pull <- pushSTVec rows [Calls pullName []]
+  _ <- pushSTVec rows [Calls workerName [(pull, RetainFrame)]]
   targets <- mapListST (\abi => do
     dest <- case abi.invocation of
-      OnList _ _ _ _ (IntoCell _ _ _ _) => pushSTVec rows (Calls (scanName abi.mapId) [])
+      OnList _ _ _ _ (IntoCell _ _ _ _) => pushSTVec rows [Calls (scanName abi.mapId) []]
       OnList _ _ _ _ ByValue => pure abi.workerId
       OnHome _ => pure abi.workerId
     pure (dest, RetainFrame)) jobs
-  _ <- replaceSTVec rows pull (Calls pullName targets)
+  _ <- replaceSTVec rows pull [Calls pullName targets]
   pure ()
 
 export
@@ -1008,7 +1009,7 @@ planStack tp checked m plan = runST (\s => do
   wrappers <- newSTBitSet n
   forEachST jobs (\abi => setBitST wrappers abi.mapId)
   rows <- newSTVec (n + length jobs + 3)
-  forEachST m.fns (\f => do _ <- pushSTVec rows (Calls f.fnName []); pure ())
+  forEachST m.fns (\f => do _ <- pushSTVec rows [Calls f.fnName []]; pure ())
   orderedRootsST rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
@@ -1016,10 +1017,10 @@ planStack tp checked m plan = runST (\s => do
   root <- case entry of
     Nothing => pure Nothing
     Just (i,ty) => do
-      body <- pushSTVec rows (Calls bodyName [(i, RetainFrame)])
+      body <- pushSTVec rows [Calls bodyName [(i, RetainFrame)]]
       pure (Just (body,ty))
   finalizer <- ifST checked
-    (Just <$> pushSTVec rows (Calls "__idris_release_cells" [])) (pure Nothing)
+    (Just <$> pushSTVec rows [Calls "__idris_release_cells" []]) (pure Nothing)
   roots <- lenSTVec rows
   g <- Graph rows finalizer <$> newSTNatMap (length m.sums) <*> newSTRef Nothing
   releaseGraph g groups
@@ -1077,6 +1078,21 @@ coversEdge t f slot best k ok =
   let (next, old) = coversBoth (edgeDemand t f slot k) best
   in (old, transitive (underCall t f slot ok) next)
 
+-- Fusing an unpack can call a child directly. In a stepped component
+-- the child already has its parent's depth. Across components the full
+-- entry pays at least that much, including the retained return slot.
+0 fusedDropBound : (t : Transfer) -> (caller, parent, slot, child, best : Nat) ->
+    LTE (edgeDemand RetainFrame caller slot child)
+        (edgeDemand RetainFrame caller slot (maxOf (edgeDemand t parent slot child) best))
+fusedDropBound t caller parent slot child best =
+  underCall RetainFrame caller slot
+    (transitive (dominates t parent slot child) (fst (coversBoth (edgeDemand t parent slot child) best)))
+  where
+    0 dominates : (how : Transfer) -> (parent, slot, child : Nat) -> LTE child (edgeDemand how parent slot child)
+    dominates ReplaceFrame _ _ _ = reflexive
+    dominates RetainFrame parent slot child =
+      rewrite plusCommutative (parent + slot) child in lteAddRight child
+
 export
 computeMaxStackBytes : StackPlan -> StrMap Nat -> StackReport
 computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
@@ -1085,14 +1101,14 @@ computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
   peak <- newSTRef maxFrame
   forEachST parts (\group => do
     best <- newSTRef (the Nat 0)
-    forEachST group (\(_, row) => do
+    forEachST group.frames (\row => do
       let size = fromMaybe 0 (smLookup row.symbol frames)
       modifySTRef best (maxOf size)
       forEachST row.edges (\(v, transfer) => do
         downstream <- readIdTableOr depths v 0
         modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
     depth <- readSTRef best
-    forEachST group (\(i, _) => writeIdTable depths i depth)
+    forEachST group.indices (\i => writeIdTable depths i depth)
     modifySTRef peak (maxOf depth))
   depth <- readSTRef peak
   -- A Wasm export enters through run and exactly one generated invoke.
@@ -1492,7 +1508,7 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v3") tp.hw.triple
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v4") tp.hw.triple
             h1 = mixStr128 h0 tp.hw.cpuOrArch
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
@@ -1534,44 +1550,66 @@ collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) job
           | Left err => pure (Left err)
         go (mergeFrameSizes acc frames) steps
 
--- A partial ThinLTO hit emits no warning for reused code. Only a complete
--- prior measurement of these inputs allows reads from the linker cache.
+-- A cold ThinLTO backend reports frames, a hit is silent. One snapshot
+-- contains the backend objects and the map measured for the whole link.
+-- Each reader extracts one inode into its own working directory. Publishing
+-- a successor never changes the snapshot held by an earlier reader.
 record LinkCache where
   constructor Evidence
-  directory : String
-  sidecar : String
+  archive : String
+  receipt : String
   measured : Maybe (StrMap Nat)
 
+private
+backendFiles : String -> IO (Either FileError (List String))
+backendFiles dir = map (map (filter (isPrefixOf "llvmcache-"))) (listDir dir)
+
 covering
-prepareLinkCache : DriverOptions -> List CguWork -> List String -> IO (Either String (Maybe LinkCache))
-prepareLinkCache opts works keys = case (opts.ltoCacheDir, keys) of
+prepareLinkCache : DriverOptions -> String -> List CguWork -> List String -> IO (Either String (Maybe LinkCache))
+prepareLinkCache opts dir works keys = case (opts.ltoCacheDir, keys) of
   (Nothing, []) => pure (Right Nothing)
   (Just "", []) => pure (Right Nothing)
   (Just root, seed :: key :: hashes) => do
     True <- pure (root /= "" && length works == length hashes && all valid keys)
       | False => pure (Left "invalid or incomplete codegen fingerprints")
-    let dir = root ++ "/" ++ seed
-        file = "llvmcache-idris-" ++ key
-    ensureDirExists dir
-    txt <- readFile (dir ++ "/" ++ file)
-    let cached = either (const Nothing) parseFrameMapSidecar txt
-    pure (Right (Just (Evidence dir file cached)))
+    let file = root ++ "/idris-" ++ opts.target.hw.triple ++
+               (if opts.checkedRuntime then "-checked" else "") ++ ".a"
+        ticket = "llvmcache-idris-" ++ key
+        cold = Right (Just (Evidence file ticket Nothing))
+    ensureDirExists root
+    True <- exists file | False => pure cold
+    loaded <- runStep "read linker cache" [opts.toolchain.llvmDir ++ "/llvm-ar", "x", "--output=" ++ dir, file]
+    evidence <- readFile (dir ++ "/" ++ ticket)
+    case (loaded, either (const Nothing) parseFrameMapSidecar evidence) of
+      (Right _, Just frames) => pure (Right (Just (Evidence file ticket (Just frames))))
+      _ => do
+        -- No object from a partial extraction may suppress a measurement.
+        Right names <- backendFiles dir | Left _ => pure (Right Nothing)
+        results <- traverse (\f => removeFile (dir ++ "/" ++ f)) names
+        pure (if all removed results then cold else Right Nothing)
   _ => pure (Left "unexpected compiler job result")
   where
+    removed : Either FileError () -> Bool
+    removed (Right ()) = True
+    removed _ = False
     valid : String -> Bool
     valid value = length value == 32 && all (\c => isDigit c || (c >= 'a' && c <= 'f')) (unpack value)
 
--- Fresh codegen uses the caller's empty working directory. LLD imports
--- never depend on the bound because the bound is an ordinary data object.
 covering
-publishFrames : String -> LinkCache -> StrMap Nat -> IO ()
-publishFrames dir cache frames = do
-  Right () <- writeFile (dir ++ "/" ++ cache.sidecar) (formatFrameMapSidecar (smEntries frames))
+publishFrames : ToolchainPaths -> String -> LinkCache -> StrMap Nat -> IO ()
+publishFrames tc dir cache frames = do
+  Right () <- writeFile (dir ++ "/" ++ cache.receipt) (formatFrameMapSidecar (smEntries frames))
     | Left _ => pure ()
-  Right names <- listDir dir | Left _ => pure ()
-  let files = map (\nm => dir ++ "/" ++ nm) (filter (isPrefixOf "llvmcache-") names)
-  unless (isNil files) $
-    ignore (runStep "populate linker cache" (["/bin/mv", "-f", "--"] ++ files ++ [cache.directory ++ "/"]))
+  Right names <- backendFiles dir | Left _ => pure ()
+  Right work <- runStep "stage linker cache" ["mktemp", "-d", cache.archive ++ ".XXXXXXXX"]
+    | Left _ => pure ()
+  let tmp = trim work ++ "/snapshot.a"
+  packed <- runStep "store linker cache" ([tc.llvmDir ++ "/llvm-ar", "--format=gnu", "qcSD", tmp] ++ map (\nm => dir ++ "/" ++ nm) names)
+  case packed of
+    Left _ => pure ()
+    Right _ => ignore (runStep "publish linker cache" ["/bin/mv", "-f", "--", tmp, cache.archive])
+  ignore (removeFile tmp)
+  removeDir (trim work)
 
 -- Object and assembly output have the same import obligations as a linked
 -- executable. A wait can poll a child in another package. Closed, acyclic
@@ -1705,26 +1743,31 @@ compileShards plan shards opts dir = do
           let jobs = map (buildCguJob opts') works ++
                      [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
           Right keys <- runParallelJobs opts' jobs | Left err => pure (Left err)
-          Right cache <- prepareLinkCache opts' works keys | Left err => pure (Left err)
+          Right cache <- prepareLinkCache opts' dir works keys | Left err => pure (Left err)
           let prior = cache >>= (.measured)
               before = maybe initial (nativeStack opts plan) prior
-              paths = map (\c => maybe dir (const c.directory) c.measured) cache
+              paths = map (const dir) cache
               link = linkExeArgs ({ ltoCacheDir := paths } opts') cguOuts builtObj
           Right _ <- (if bounds before == bounds initial then pure (Right "") else update before)
             | Left err => pure (Left err)
           Right log <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
-          let frames = mergeFrameSizes (fromMaybe smEmpty prior) (parseWarnStackSizes log)
+          let fresh = parseWarnStackSizes log
+              frames = mergeFrameSizes (fromMaybe smEmpty prior) fresh
               final = nativeStack opts plan frames
-          Right () <- (if bounds before == bounds final then pure (Right ()) else do
-                         Right _ <- update final | Left err => pure (Left err)
-                         Right again <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
-                         let actual = nativeStack opts plan (mergeFrameSizes frames (parseWarnStackSizes again))
-                         pure (if bounds actual == bounds final then Right () else Left "stack plan changed while linking"))
+              relink = bounds before /= bounds final
+          Right (sizes, report) <- (if not relink then pure (Right (frames, final)) else do
+                       Right _ <- update final | Left err => pure (Left err)
+                       Right again <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
+                       let allFrames = mergeFrameSizes frames (parseWarnStackSizes again)
+                           actual = nativeStack opts plan allFrames
+                       pure (if bounds actual == bounds final then Right (allFrames, actual)
+                             else Left "stack plan changed while linking"))
             | Left err => pure (Left err)
           case cache of
-            Just c => when (isNothing c.measured) (publishFrames dir c frames)
+            Just c => when (isNothing prior || relink || not (isNil (smEntries fresh))) $
+                        publishFrames tc dir c sizes
             Nothing => pure ()
-          pure (Right (MkDriverResult outPath final))
+          pure (Right (MkDriverResult outPath report))
         else do
           let jobs = map (buildCguJob opts') works
           Right [] <- runParallelJobs opts' jobs

@@ -226,6 +226,31 @@ gpuTensorCoreProofAnchor =
   , cuteSwizzle243ColInjective
   )
 
+-- A scalar expression can share the fold's arithmetic without granting
+-- permission to rearrange, pad or fuse any of its operations.
+public export
+data BinaryArithmetic = Combine ScalarStep | ShiftBits Width Signedness Bool
+
+export
+binaryArithmetic : AluOp -> Ty -> Maybe BinaryArithmetic
+binaryArithmetic AluShlS (TInt w Signed)   = Just (ShiftBits w Signed True)
+binaryArithmetic AluShlU (TInt w Unsigned) = Just (ShiftBits w Unsigned True)
+binaryArithmetic AluShrS (TInt w Signed)   = Just (ShiftBits w Signed False)
+binaryArithmetic AluShrU (TInt w Unsigned) = Just (ShiftBits w Unsigned False)
+binaryArithmetic op ty = do
+  ac <- case op of
+    AluAdd  => Just AcAdd
+    AluFAdd => Just AcAdd
+    AluMul  => Just AcMul
+    AluFMul => Just AcMul
+    AluMin  => Just AcMin
+    AluMax  => Just AcMax
+    AluAnd  => Just AcAnd
+    AluOr   => Just AcOr
+    AluXor  => Just AcXor
+    _ => Nothing
+  Combine <$> scalarStep ac ty
+
 ||| True iff `backend` provides complete cross-lane warp/SIMDgroup reduction
 ||| combiners for `ty` (all lanes combined with zero lane-0 partial truncation).
 ||| - `BackendMetal`: matches `UOp.Emit.Metal.Types.mslTyInfo.supportsSimdIntrinsic`

@@ -113,31 +113,7 @@ bindLocalArg cb fc lenv rig val ty b0 =
              then bindStaticArg cb fc lenv val b0
              else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
                   bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
-                  bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)
-
-closArity : FC -> Ty -> LowerM Nat
-closArity fc (TClosure cid) =
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [_] => map S <$> closArity fc h.retTy
-    _   => ok 0
-closArity _ _ = ok 0
-
-isErasedTerm : LocalEnv vars -> Term vars -> Bool
-isErasedTerm _ (Erased _ _)          = True
-isErasedTerm _ (TType _ _)           = True
-isErasedTerm lenv (Local _ _ idx p)  = case lookupLocal idx lenv p of VErased => True; VStatic _ => True; _ => False
-isErasedTerm _ _                     = False
-
-applyOneClos : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Nat -> Term vars ->
-               FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyOneClos cb fc lenv curUid cid a b0 =
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [argTy] =>
-      bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-      bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
-        ok (nextUid, h.retTy, b2)
-    _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
-                  "ensure higher-order applications are monomorphic")
+                  ok (VRuntime vUid vTy, b1)
 
 partitionPolyArgs : FC -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
                     LowerM (List (Either ClosedTerm Ty), List (Term vars, Ty), ClosedTerm, List (Term vars))
@@ -165,14 +141,18 @@ partitionPolyArgs fc rawTy (a :: as) lenv = do
                         ok (Right domTy :: sp, (a, domTy) :: rts, ret, ex)
     _ => ok ([], [], ty, a :: as)
 
+invalidApplication : FC -> Ty -> Core (Either FrontErr a)
+invalidApplication fc t = failE (refuse RefType fc ("unexpected application of " ++ show t)
+                             "supply exactly the parameters of the function or closure")
+
 public export
-applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> Maybe ClosedTerm ->
+applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty ->
                    List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyClosureArgs _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
-applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
+applyClosureArgs _ _ _ curUid curTy [] b = ok (curUid, curTy, b)
+applyClosureArgs cb fc lenv curUid curTy@(TSum sid) args@(_ :: _) b0 = do
   st <- get LSt
   case lookup (cast sid) st.polyTys of
-    Nothing     => ok (curUid, curTy, b0)
+    Nothing     => invalidApplication fc curTy
     Just polyTy =>
       bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
@@ -190,52 +170,17 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
         bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>
           bindL (pure (emitCall (fcToLoc fc) site.function (curUid :: rtUids) b1)) $ \(resUid, b2) =>
           if isNil extraArgs then ok (resUid, retTy, b2)
-          else applyClosureArgs cb fc lenv resUid retTy (Just remRetTy) extraArgs b2
-applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
-  retTy0 <- normaliseHead rawRet
-  case retTy0 of
-    Bind _ _ (Pi _ rig _ dom) cod =>
-      if isErased rig
-        then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                applyClosureArgs cb fc lenv curUid curTy (Just (subst sArg cod)) as b0
-        else bindL (isPolyPi dom) $ \dp =>
-             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
-               hasRt <- hasRuntimeArg lenv a
-               if stat && not hasRt
-                 then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                         applyClosureArgs cb fc lenv curUid curTy (Just (subst sArg cod)) as b0
-                 else step (Just (subst (Erased fc Placeholder) cod))
-    _ => step Nothing
-  where
-    step : Maybe ClosedTerm -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
-    step nextRet = case curTy of
-      TClosure cid => bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
-                        applyClosureArgs cb fc lenv nu rt nextRet as b1
-      _            => applyClosureArgs cb fc lenv curUid curTy nextRet as b0
-applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing (a :: as) b0 =
-  bindL (closArity fc (TClosure cid)) $ \cAr =>
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [argTy] =>
-      if isErasedTerm lenv a && (argTy /= TUnit || length (a :: as) > cAr)
-        then applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing as b0
-        else bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-             bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
-               applyClosureArgs cb fc lenv nextUid h.retTy Nothing as b2
-    _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
-                  "ensure higher-order applications are monomorphic")
-applyClosureArgs _ _ _ curUid curTy Nothing (_ :: _) b0 = ok (curUid, curTy, b0)
-
-public export
-applyClosureMasked : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> List Bool ->
-                     List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyClosureMasked _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
-applyClosureMasked cb fc lenv curUid curTy [] args b = applyClosureArgs cb fc lenv curUid curTy Nothing args b
-applyClosureMasked cb fc lenv curUid curTy (True :: ms) (_ :: as) b =
-  applyClosureMasked cb fc lenv curUid curTy ms as b
-applyClosureMasked cb fc lenv curUid (TClosure cid) (False :: ms) (a :: as) b0 =
-  bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
-    applyClosureMasked cb fc lenv nu rt ms as b1
-applyClosureMasked _ _ _ curUid curTy (False :: _) (_ :: _) b0 = ok (curUid, curTy, b0)
+          else applyClosureArgs cb fc lenv resUid retTy extraArgs b2
+applyClosureArgs cb fc lenv uid ty@(TClosure cid) (a :: rest) b =
+  bindL (requireClosHandle fc cid) $ \h =>
+    let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
+        apply xs start = bindL (emitApplyHandleM fc h uid xs start) $ \(next, done) =>
+                           applyClosureArgs cb fc lenv next h.retTy rest done
+    in case h.argTys of
+      [] => apply [] b
+      [dom] => bindL (cb.cbLowerExpr fc lenv a dom b) $ \(u, next) => apply [u] next
+      _ => invalidApplication fc ty
+applyClosureArgs _ fc _ _ ty (_ :: _) _ = invalidApplication fc ty
 
 public export
 lowerDataCon : LowerCallbacks -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
@@ -494,7 +439,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                                       Nothing  => ok (resUid, b2)
                       bindL checked $ \(chkUid, b3) =>
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
-                           else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3) $ \(appUid, appTy, b4) =>
+                           else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy extraArgs b3) $ \(appUid, appTy, b4) =>
                                   coerceUnionVal fc appUid appTy expTy b4
               in do
                 mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv

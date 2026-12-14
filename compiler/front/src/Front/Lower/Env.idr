@@ -27,19 +27,15 @@ import UOp.Types
 ||| Lexical binding separating runtime UOp SSA values from compile-time terms.
 public export
 data LocalVal : Type where
-  VRuntime   : UOpId -> Ty -> List Bool -> LocalVal
+  VRuntime   : UOpId -> Ty -> LocalVal
   VStatic    : ClosedTerm -> LocalVal
   VStaticCap : ClosedTerm -> List (UOpId, Ty) -> LocalVal
   VRefined   : UOpId -> Ty -> ClosedTerm -> LocalVal
   VErased    : LocalVal
 
 public export
-vRt : UOpId -> Ty -> LocalVal
-vRt u t = VRuntime u t []
-
-public export
 rtValOf : LocalVal -> Maybe (UOpId, Ty)
-rtValOf (VRuntime u t _) = Just (u, t)
+rtValOf (VRuntime u t) = Just (u, t)
 rtValOf (VRefined u t _) = Just (u, t)
 rtValOf _                = Nothing
 
@@ -156,7 +152,7 @@ collectCaptureSlotsWith keepIdx = go 0
     go i (LCons v rest) =
       if not (keepIdx i) then go (S i) rest
       else case v of
-        VRuntime u t _    => (i, 0, u, t) :: go (S i) rest
+        VRuntime u t    => (i, 0, u, t) :: go (S i) rest
         VRefined u t _    => (i, 0, u, t) :: go (S i) rest
         VStaticCap _ caps => tagCaps i 0 caps ++ go (S i) rest
         _                 => go (S i) rest
@@ -191,7 +187,7 @@ remapEnvCaps mapping = go 0
     go i (LIndex ref rest) = LIndex ref (go (S i) rest)
     go i (LCons v rest) =
       let v' = case v of
-                 VRuntime u t m      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t' m
+                 VRuntime u t      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t'
                  VRefined u t stm    => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRefined u' t' stm
                  VStaticCap stm caps => VStaticCap stm (remapCaps i 0 caps)
                  _                   => v
@@ -201,7 +197,7 @@ public export
 peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty) -> List (Term vars) ->
               ({0 vs : Scope} -> LocalEnv vs -> Term vs -> List (Term vs) -> r) -> r
 peelCapLams lenv (Bind _ x (Lam {}) sc) ((u, t) :: rest) args k =
-  peelCapLams (LCons (vRt u t) lenv) sc rest (map weaken args) k
+  peelCapLams (LCons (VRuntime u t) lenv) sc rest (map weaken args) k
 peelCapLams lenv tm _ args k = k lenv tm args
 
 ||| Static substitution terms corresponding to each lexical binding in `lenv`.
@@ -234,7 +230,7 @@ refineLocalEnv refs lenv = go 0 lenv
     go i (LCons v rest) =
       let v' = case (v, findRef i refs) of
                  (VStatic stm, Just (u, t)) => VRefined u t stm
-                 (VErased,     Just (u, t)) => vRt u t
+                 (VErased,     Just (u, t)) => VRuntime u t
                  _                          => v
       in LCons v' (go (S i) rest)
 
@@ -274,7 +270,7 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
   let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First) in
   case lookupLocal idx lenv p of
     VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
-    VRuntime u t _ => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
+    VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
   let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv in
   case mkCapSlots 0 slots of

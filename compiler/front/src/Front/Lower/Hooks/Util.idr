@@ -153,8 +153,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                        then do normArg <- normaliseTypeTerm (substStaticEnv lenv arg)
                                pushVal (VStatic normArg) (subst normArg cod) bCur
                        else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                            bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) =>
-                            bindL (closMaskFor domTy dom) $ \mask => do
+                            bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) => do
                               let mLocalRef : Maybe ClosedTerm
                                   mLocalRef = case arg of
                                     Local _ _ idx p => case lookupLocal idx lenv p of
@@ -168,7 +167,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                                     then do n <- normaliseTypeTerm (substStaticEnv lenv arg)
                                             pure (if isStuckFunc n then Nothing else Just n)
                                     else pure Nothing
-                              let lv = maybe (VRuntime u domTy mask) (VRefined u domTy) mRef
+                              let lv = maybe (VRuntime u domTy) (VRefined u domTy) mRef
                               pushVal lv (subst (fromMaybe ph mRef) cod) b1
         _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show ty)
                       "check the callee's declared arity and type")

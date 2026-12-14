@@ -34,7 +34,7 @@ rewriteBody families fg =
     Just rs <- closeRegions env fg.regions | _ => pure Nothing
     Just nodes <- mapStrictST (\nd => do
       Just ty <- closeType env nd.ty | _ => pure Nothing
-      pure (Just (withNodeTyAndSrc ty nd.src nd))) fg.nodes | _ => pure Nothing
+      pure (Just (withNodeTyAndSrc ty nd (sameSrc nd.src)))) fg.nodes | _ => pure Nothing
     pure (Just (MkFnGraph fg.fnName ret fg.root nodes rs))
 
 -- Main entrypoints

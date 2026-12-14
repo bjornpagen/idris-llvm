@@ -27,27 +27,23 @@ import UOp.Wire
 -- The original prefix carries source obligations. A worker appended to
 -- represent an intermediate continuation may have no caller at all.
 export
-data ConstructorPlan = Planned UIRModule InlineStats Nat (List Nat) DropOrder
+data ConstructorPlan = Planned UIRModule InlineStats Nat (List Nat)
 
 export
 plannedConstructors : ConstructorPlan -> UIRModule
-plannedConstructors (Planned m _ _ _ _) = m
+plannedConstructors (Planned m _ _ _) = m
 
 export
 constructorStats : ConstructorPlan -> InlineStats
-constructorStats (Planned _ stats _ _ _) = stats
+constructorStats (Planned _ stats _ _) = stats
 
 export
 originalCount : ConstructorPlan -> Nat
-originalCount (Planned _ _ n _ _) = n
+originalCount (Planned _ _ n _) = n
 
 export
 fixedFunctions : ConstructorPlan -> List Nat
-fixedFunctions (Planned _ _ _ fixed _) = fixed
-
-export
-plannedDrops : ConstructorPlan -> DropOrder
-plannedDrops (Planned _ _ _ _ cleanup) = cleanup
+fixedFunctions (Planned _ _ _ fixed) = fixed
 
 export
 passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
@@ -113,8 +109,6 @@ record Planner (0 s : Type) where
   constructor Search
   env : TypeEnv
   demands : Demands
-  drops : SM.SortedMap Nat Bool
-  cleanup : DropOrder
   sums : STTable s (List (List Ty))
   originals : SM.SortedMap String (Nat, FnGraph)
   consumers : STTable s (Maybe Consumer)
@@ -124,9 +118,6 @@ record Planner (0 s : Type) where
   nextId : STRef s Nat
   stats : STRef s InlineStats
   error : STRef s (Maybe String)
-
-movable : Planner s -> Ty -> Bool
-movable st t = not (isStrictlyLinearTy t || hasEffectfulDropWithMap st.env st.drops t)
 
 consumer : Planner s -> Nat -> FnGraph -> Maybe Consumer
 consumer st i f = do
@@ -138,7 +129,7 @@ consumer st i f = do
   where
     slot : Nat -> UOpId -> (Ty, OwnershipMode) -> Maybe Slot
     slot k p (TSum sid, mode) = do
-      True <- pure (mode /= Unique && movable st (TSum sid)) | False => Nothing
+      True <- pure (mode /= Unique) | False => Nothing
       Parts edges <- pure (foldl (observe f.fnName k p sid) Unused f.nodes) | _ => Nothing
       pure (Observed sid mode p edges)
     slot _ _ _ = Nothing
@@ -194,8 +185,8 @@ observesParts st slot cid fields site = do
 -- A borrowed field may cross the call only as plain value data, with
 -- neither an owner to retain nor a mutable handle to alias.
 fieldAllowed : Planner s -> OwnershipMode -> Ty -> Bool
-fieldAllowed st Owned t = movable st t
-fieldAllowed st Borrow t = isUnboxedScalar t && isSendTyWithMap st.env SM.empty t
+fieldAllowed _ Owned t = not (isStrictlyLinearTy t)
+fieldAllowed st Borrow t = isUnboxedScalar t && isSendTy st.env t
 fieldAllowed _ Unique _ = False
 
 -- Only a freshly produced, unshared cell can surrender its ownership.
@@ -258,17 +249,17 @@ tailResult st site = do
   [v] <- pure r.stmts | _ => Nothing
   Just ret <- pure (lookupNode r.term g.nodes) | Nothing => Nothing
   Just box <- pure (lookupNode v g.nodes) | Nothing => Nothing
-  InstCon _ _ FreshCell <- pure box.instr | _ => Nothing
+  InstCon s c FreshCell <- pure box.instr | _ => Nothing
   True <- pure (privateBoundary st.demands name && ret.instr == InstReturn &&
          ret.src == [v] && box.src == r.params && length r.params == length site.src &&
-         all (\(t, mode) => mode /= Borrow && movable st t) g.params &&
+         all (\(t, mode) => mode /= Borrow && not (isStrictlyLinearTy t)) g.params &&
          (not (hasUniqueSumParam g.params) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing
-  pure (withNodeSrc site.src box)
+  pure (mkStmtNode box.nodeId (TSum s) box.home site.src (InstCon s c FreshCell)).node
 
 producerExits : Planner s -> Slot -> FnGraph -> ST s (Maybe (List ConstructorExit))
 producerExits st slot f =
   ifST (f.retTy /= TSum slot.sumId || not (privateBoundary st.demands f.fnName) ||
-        not (all (movable st . fst) f.params) ||
+        any (isStrictlyLinearTy . fst) f.params ||
         any (\r => not (elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin])) f.regions)
     (pure Nothing) (do
       let ends = filter (\n => n.op == OpReturn || n.op == OpTailCall) f.nodes
@@ -302,7 +293,6 @@ record Transfer where
 
 findProducer : Planner s -> CallScope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
 findProducer st scope cal site prev = do
-  SilentDrops <- pure st.cleanup | ObservableDrops => pure Nothing
   Just (first, name) <- singleProducer scope site prev | Nothing => pure Nothing
   Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
   let k = length (takeWhile (/= prev) site.src)
@@ -311,7 +301,7 @@ findProducer st scope cal site prev = do
   Owned <- pure slot.mode | _ => pure Nothing
   let rest = removeAt k cal.body.params
   ifST (first.ty /= TSum slot.sumId ||
-        name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))
+        name == cal.body.fnName || any (\(t, m) => m /= Owned || isStrictlyLinearTy t) rest)
     (pure Nothing) (pure (Just (Via first i f k slot)))
 
 buildRoute : Planner s -> Consumer -> List Argument -> Transfer -> ST s (Maybe Route)
@@ -395,13 +385,12 @@ planConstructorDemands tenv demands = runST (\s => do
   next <- newSTRef n
   stats <- newSTRef emptyInlineStats
   err <- newSTRef (the (Maybe String) Nothing)
-  let drops = computeDropMap tenv
-      st = Search tenv demands drops (dropOrder tenv drops m) sums originals consumers selected routes workers next stats err
+  let st = Search tenv demands sums originals consumers selected routes workers next stats err
   bodies <- mapListST (planBody st) m.fns
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   additions <- toListSTVec workers
   counts <- readSTRef stats
-  pure (Right (Planned ({ fns := bodies ++ additions } m) counts n fixed st.cleanup)))
+  pure (Right (Planned ({ fns := bodies ++ additions } m) counts n fixed)))
   where
     number : Nat -> List FnGraph -> List (String, (Nat, FnGraph))
     number _ [] = []

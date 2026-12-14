@@ -198,7 +198,7 @@ rewriteFunctions : (imports : RustRegistry) -> ArrayProgram imports ->
                    Either PipelineError (VerifiedModule PhPostArrays imports, RewriteStats, Nat, StrWriterStats)
 rewriteFunctions imports (Scheduled target input _ _ _) = do
   let (simplified, stats) = rewriteModuleWithStats target input.mod
-  let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
+  let (memoized, n) = memoizePureCafs simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
   closed <- mapLeft ErrSuspension (closeSuspensions (target.triple /= targetWasm64.triple) writers)
   verified <- checkStage "rewrite+writers+closures(PostArrays)" PhPostArrays imports closed

@@ -86,7 +86,10 @@ allocNodeIdsST ns mp st = forEachST ns (\nd => do nid <- freshNodeIdST st; inser
 cloneFlatSliceST : RegionId -> List UOpNode -> List (UOpId, UOpId) -> EditST s -> ST s (STNatMap s UOpId)
 cloneFlatSliceST dstR nodes initPairs st = do
   nCap <- nodeBoundST st; nMap <- fromListNatMap nCap initPairs; allocNodeIdsST nodes nMap st
-  forEachST nodes (\nd => do nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; ss <- remapIdsST nMap nd.src; putNodeST st (relabelNode nid dstR ss nd))
+  forEachST nodes (\nd => do
+    nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId
+    ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
+    putNodeST st (relabelNode nid dstR nd ss))
   pure nMap
 
 -- 2. Mode 1 (Same-Region) & Mode 2 (Cross-Region Switch Subtree) Expansion
@@ -242,18 +245,18 @@ cloneSubtreeArmST isHot resetId kt curR armR midPures midIds termNd descRgns des
   skRef <- newSTRef (the Nat 0); cnRef <- newSTRef (the Nat 0)
   forEachST keptNodes (\nd => do
     nid <- lookupNatMapOr nMap nd.nodeId nd.nodeId; hm <- lookupNatMapOr rMap nd.home nd.home
-    let copyNode = do ss <- remapIdsST nMap nd.src
-                      moved <- traverseNodeRegions (\r => lookupNatMapOr rMap r r) nd
-                      putNodeST st (relabelNode nid hm ss moved)
+    let copyNode = do ss <- remapSrcM (\u => lookupNatMapOr nMap u u) nd.src
+                      moved <- traverseNodeRegions (\r => lookupNatMapOr rMap r r) (relabelNode nid hm nd ss)
+                      putNodeST st moved
     case (nd.instr, nd.src) of
       (InstReuse rSid rCid (TryReuse uMask), t :: fs) => ifST (t /= resetId) copyNode
         (ifST isHot
           (do fs' <- remapIdsST nMap fs
               let plan = heldReuse kt rSid rCid uMask
-              putNodeST st (mkStmtNode nid nd.ty hm (tokHot :: fs') (InstReuse rSid rCid plan)).node; modifySTRef skRef (+ popcount64 (reuseMask plan)))
-          (do fs' <- remapIdsST nMap fs; putNodeST st (mkStmtNode nid nd.ty hm fs' (InstCon rSid rCid FreshCell)).node; modifySTRef cnRef S))
+              putNodeST st (mkStmtNode nid (TSum rSid) hm (tokHot :: fs') (InstReuse rSid rCid plan)).node; modifySTRef skRef (+ popcount64 (reuseMask plan)))
+          (do fs' <- remapIdsST nMap fs; putNodeST st (mkStmtNode nid (TSum rSid) hm fs' (InstCon rSid rCid FreshCell)).node; modifySTRef cnRef S))
       (InstDrop DropMaybeToken, [t]) => ifST (isHot && t == resetId)
-        (putNodeST st (mkStmtNode nid nd.ty hm [tokHot] (InstDrop DropToken)).node) copyNode
+        (putNodeST st (mkStmtNode nid TUnit hm [tokHot] (InstDrop DropToken)).node) copyNode
       _ => copyNode)
   mids' <- remapIdsST nMap midIds; tm' <- lookupNatMapOr nMap termNd.nodeId termNd.nodeId
   putRgnST st (MkRegionNode armR (Just curR) RgnSwitchArm [] [] (pfxStmts ++ mids') tm')

@@ -88,21 +88,6 @@ editedCalls edits f = do
   rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
   pure (Just ({ nodes := reverse ns, regions := rs } f))
 
--- A projected field can borrow an owner with a different drop effect.
--- Even another caller may change which side drops it when inference
--- links their modes. Include captured values hidden by a memo's result.
-public export
-data DropOrder = SilentDrops | ObservableDrops
-
-export
-dropOrder : TypeEnv -> SM.SortedMap Nat Bool -> UIRModule -> DropOrder
-dropOrder env drops m =
-  if any (\f => any (observable . (.ty)) f.nodes || any (any (observable . argTy) . args) f.regions) m.fns
-     then ObservableDrops else SilentDrops
-  where
-    observable : Ty -> Bool
-    observable = hasEffectfulDropWithMap env drops
-
 -- The compiler calls a retained leaf through a known signature. Its
 -- parameters must survive even when unused, but their ownership can
 -- still be inferred from all callers. An outside ABI fixes both.
@@ -301,8 +286,8 @@ unboxFnST tbl fg = do
     empty <- isEmptyST removed
     nds <- mapListST (\nd => do
       ty <- scalarTyST tbl nd.ty
-      ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
-      pure (withNodeTyAndSrc ty ss nd)) fg.nodes
+      ss <- ifST empty (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src)
+      pure (withNodeTyAndSrc ty nd ss)) fg.nodes
     let out = { nodes := nds } typed
     ifST empty (pure (Right out)) (do
       keepRegions <- newSTBitSet (regionCapacity fg)

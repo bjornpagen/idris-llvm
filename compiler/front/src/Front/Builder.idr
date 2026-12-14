@@ -9,6 +9,7 @@ module Front.Builder
 
 import Core.Name
 import Data.List
+import Data.Maybe
 import Front.Diag
 import public Front.Lower.Premise
 import Data.SortedMap
@@ -56,7 +57,6 @@ mutual
       compareSame (TClosure x)   (TClosure y)   = compare x y
       compareSame (TMemo x)      (TMemo y)      = compareTy x y
       compareSame (THolePtr x)   (THolePtr y)   = compareTy x y
-      compareSame (TForeign x)   (TForeign y)   = compare x y
       compareSame (TPacked4 x)   (TPacked4 y)   = comparePacked4 x y
       compareSame (TVec n1 x)    (TVec n2 y)    = case compare n1 n2 of EQ => compareTy x y; o => o
       compareSame _              _              = EQ
@@ -297,6 +297,11 @@ establishedPrefix b buf n = case b.current.stepsRev of
 operandTypes : FnBuilder -> List UOpId -> Either RegionError (List Ty)
 operandTypes b = traverse (\u => maybe (Left (ErrMissingValue u)) Right (tyOfNode b u))
 
+checkOperands : FnBuilder -> List UOpId -> List Ty -> Lazy String -> Either RegionError ()
+checkOperands b ids expected label = do
+  actual <- operandTypes b ids
+  unless (actual == expected) $ Left (ErrSignature label expected actual)
+
 badOperand : Loc -> String -> FrontErr
 badOperand loc msg = ErrDiag (MkDiag RefType msg loc "check the primitive's operands and their types")
 
@@ -322,9 +327,8 @@ enterCaptured : Loc -> (List UOpId -> Body) -> Ty -> List (Ty, OwnershipMode) ->
                 List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
 enterCaptured loc body ret params captures b = atSite loc $ do
   let (ids, expected) = unzip captures
-  actual <- operandTypes b ids
-  unless (actual == expected) $ Left (ErrSignature "captures" expected actual)
-  pure (enter (body ids) ret (params ++ map (\ty => (ty, Owned)) actual) b)
+  checkOperands b ids expected "captures"
+  pure (enter (body ids) ret (params ++ map (\ty => (ty, Owned)) expected) b)
 
 export
 enterLambda : Loc -> ClosHandle -> List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
@@ -359,8 +363,7 @@ terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
 terminal exit b =
   let uid = b.nextNode; home = b.current.rgnId in case exit of
     YieldValue u => do
-      ty <- operandTypes b [u]
-      unless (ty == [b.current.result]) $ Left (ErrSignature "return" [b.current.result] ty)
+      checkOperands b [u] [b.current.result] "return"
       pure (mkTermNode uid home [u] InstReturn).node
     BranchOn u arms def => do
       [t] <- operandTypes b [u] | _ => Left (ErrMissingValue u)
@@ -420,9 +423,14 @@ emitPure key b =
     Nothing => define (recipeNode b.nextNode b.current.rgnId key)
                       ({ scopes $= insertScope key b.nextNode } b.current) b
 
-emitStmt : Instruction -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
+0 Binding : Type -> Type
+Binding r = (ins : Instruction) -> (t : Ty) -> (xs : List UOpId) ->
+            {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins t} ->
+            {auto 0 bindable : (opRole (instructionOp ins) == RoleTerm) = False} -> FnBuilder -> r
+
+emitStmt : Binding (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
-  let nd = allocatedNode b.nextNode ty b.current.rgnId srcs ins
+  let nd = bindNode b.nextNode ty b.current.rgnId srcs ins
   in define nd ({ stepsRev $= (b.nextNode ::) } b.current) b
 
 export
@@ -440,8 +448,7 @@ finishBody loc end = do
 export
 emitArrayRepeat : Loc -> Ty -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitArrayRepeat loc el extent value b = do
-  [TInt W64 Signed] <- atSite loc (operandTypes b [extent])
-    | ts => atSite loc (Left (ErrSignature "array size" [ti64] ts))
+  atSite loc (checkOperands b [extent] [ti64] "array size")
   unless (slotElementOk RetainSlot el) $ Left (badOperand loc ("cannot repeat array element " ++ show el))
   let (_, body) = enter (ArrayBody extent) el [(ti64, Borrow)] b
   finishBody loc (YieldValue value, body)
@@ -537,9 +544,9 @@ emitIntConvert loc w s src b = do
 export
 emitWhere : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitWhere loc c t f b = do
-  testTy <- bindingTy <$> resolveOperand loc b c
-  ty <- bindingTy <$> resolveOperand loc b t
-  alt <- bindingTy <$> resolveOperand loc b f
+  testTy <- operandTy loc b c
+  ty <- operandTy loc b t
+  alt <- operandTy loc b f
   if testTy /= TBool || ty /= alt
     then Left (badOperand loc ("invalid selection on " ++ show [testTy, ty, alt]))
     else Right $ if isManagedTy ty then emitStmt InstWhere ty [c,t,f] b
@@ -583,8 +590,7 @@ export
 emitCon : Loc -> CtorInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCon loc ci fields b = do
   when ci.isImpossible $ Left (badOperand loc ("impossible constructor " ++ show ci.ctorName))
-  ts <- atSite loc (operandTypes b fields)
-  unless (ts == ci.fieldTys) $ atSite loc (Left (ErrSignature (show ci.ctorName) ci.fieldTys ts))
+  atSite loc (checkOperands b fields ci.fieldTys (show ci.ctorName))
   Right $ case fields of
     [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
     _  => emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
@@ -592,8 +598,9 @@ emitCon loc ci fields b = do
 export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCall loc info args b = do
-  atSite loc (checkedCall b info args info.retTy "call")
-  pure (emitStmt (InstCall info.mangledName) info.retTy args b)
+  let ty = info.retTy
+  atSite loc (checkedCall b info args ty "call")
+  pure (emitStmt (InstCall info.mangledName) ty args b)
 
 emitExternal : Loc -> RustRegistry -> Nat -> String -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)
@@ -625,7 +632,7 @@ emitAllocStmt loc input ty b = do
     Left (badOperand loc ("invalid allocation operand " ++ show ts ++ " for " ++ show ty))
   pure (emitStmt (InstAlloc kind) ty [input] b)
 
-access : Loc -> Instruction -> Ty -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+access : Loc -> Binding (Either FrontErr (UOpId, FnBuilder))
 access loc op ty ids b = do
   ts <- atSite loc (operandTypes b ids)
   Just _ <- pure (viewBufferAccess op ty (zip ts ids))
@@ -688,9 +695,9 @@ emitApplyHandle : ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either Regio
 emitApplyHandle h clos args b = do
   let ids = clos :: args
       expected = TClosure h.closId :: h.argTys
-  actual <- operandTypes b ids
-  if expected == actual then Right (emitStmt InstApply h.retTy ids b)
-    else Left (ErrSignature ("closure application #" ++ show h.closId) expected actual)
+      ty = h.retTy
+  checkOperands b ids expected ("closure application #" ++ show h.closId)
+  pure (emitStmt InstApply ty ids b)
 
 export
 emitMemoForce : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, Ty, FnBuilder)

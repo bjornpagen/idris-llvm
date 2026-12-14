@@ -153,7 +153,7 @@ record SccMember where
   origParams : List (Ty, OwnershipMode)
   result     : ResultFrame
   index      : Nat
-  loopInit   : Maybe (Ty, ConstVal)
+  loopInit   : Maybe ConstVal
 
 savedDestination : Maybe (UOpId,UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId,UOpId))
 savedDestination Nothing _ = Just []
@@ -221,7 +221,8 @@ emitConstUnitST : STFnArena s -> RegionId -> ST s UOpId
 emitConstUnitST arena r =
   appendFreshPureST arena TUnit r [] (InstConst CUnit)
 
-emitFrameOpST : STFnArena s -> RegionId -> Ty -> FrameKind -> Nat -> List UOpId -> ST s UOpId
+emitFrameOpST : STFnArena s -> RegionId -> (ty : Ty) -> (fk : FrameKind) -> (field : Nat) ->
+                List UOpId -> {auto 0 result : Concludes (InstFrameOp fk field) ty} -> ST s UOpId
 emitFrameOpST arena r ty fk bytesOrOff srcs =
   appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff)
 
@@ -328,7 +329,7 @@ callWorkerST arena m args = do
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do
-      v <- emitFrameOpST arena 0 slot.ty FrameFieldLoad slot.offset [base]
+      v <- emitFrameOpST arena 0 slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
       pure (v, [v])
   pop <- emitFrameOpST arena 0 TUnit FramePop bytes []
   setSpineST arena 0 (base :: mark :: call :: loads ++ [pop])
@@ -397,7 +398,7 @@ restoreCapturesST arena arm top cont = do
   base <- emitSubI64ST arena arm top.cursor bytes
   loans <- newSTRef []
   args <- mapListST (\slot => do
-    v <- emitFrameOpST arena arm slot.ty FrameFieldLoad slot.offset [base]
+    v <- emitFrameOpST arena arm slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
     whenJustST (restorePin slot v) (\pin => modifySTRef loans (pin ::))
     pure v) frame.saved
   pop <- emitFrameOpST arena arm TUnit FramePop bytes []
@@ -787,8 +788,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   let keptFinal = beforeStmts ++ (fpId :: storeIds ++ [tagSt])
   tailArgs <- case calleeMem.loopInit of
     Nothing => pure callArgs
-    Just (iTy, iCv) => do
-      ic <- appendFreshPureST callerArena iTy rgnId [] (InstConst iCv)
+    Just iCv => do
+      ic <- appendFreshPureST callerArena (constTy iCv) rgnId [] (InstConst iCv)
       pure (ic :: callArgs)
   tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.frName
   putRegionST callerArena ({ decls := [], stmts := keptFinal, term := tcId } rn)
