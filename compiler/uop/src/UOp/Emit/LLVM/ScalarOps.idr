@@ -579,12 +579,13 @@ emitArrayIndex fc nd get require = do
   let raw = maybe buf (.base) view
   Just arrTy <- lookupValueTy fc raw | Nothing => failEmitVal ctx "missing backing type"
   cell <- get raw
-  count <- loadInv ctx lI64 cell 8 8
+  count <- loadInv ctx lI64 cell cellHeaderBytes wordBytes
   i <- case view of
     Nothing => denseIndex ctx get require cell count indices
     Just v => viewIndex ctx get require count v indices
-  ep <- emitElemPtr ctx cell i (tyLayoutSize lays nd.ty) (arrayHeaderBytes arrTy)
-  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (max (alignBytes (tyLayoutAlign lays nd.ty)) 1) False False
+  let slot = slotLayout lays nd.ty
+  ep <- emitElemPtr ctx cell i slot (arrayHeaderBytes arrTy)
+  loadDecorated ctx (llvmTy lays nd.ty) nd.ty ep 0 (slotAlign slot) False False
 
 public export
 emitScalar : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

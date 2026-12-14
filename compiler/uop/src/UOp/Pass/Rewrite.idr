@@ -62,7 +62,7 @@ record RwST (0 s : Type) where
   hw : HwTarget
   tenv : TypeEnv; nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
   rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
-  resetTargets : STBitSet s; pureDone : STNatMap s ()
+  keepBinding : STBitSet s; pureDone : STNatMap s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
 
 resolveSt : RwST s -> UOpId -> ST s UOpId
@@ -287,7 +287,7 @@ flattenAndMergeStrsST st home us = do
 checkConEtaST : RwST s -> UOpNode -> ST s (Maybe UOpId)
 checkConEtaST st nd = do
   let InstCon sid cid 0 = nd.instr | _ => pure Nothing
-  isRst <- testBitST st.resetTargets nd.nodeId
+  isRst <- testBitST st.keepBinding nd.nodeId
   ifST (nd.flags /= 0 || isRst) (pure Nothing) (do
     Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
     let Just fs = lookupCtorFields st.tenv sid cid | Nothing => pure Nothing
@@ -306,7 +306,7 @@ checkConEtaST st nd = do
           ifST (fsid /= sid || fcid /= cid || fidx /= idx) (pure Nothing) (do
             cell <- resolveSt st cellRaw
             case base of
-              Nothing => do rC <- testBitST st.resetTargets cell
+              Nothing => do rC <- testBitST st.keepBinding cell
                             ifST rC (pure Nothing) (matchFields sid cid (S idx) (Just cell) fs)
               Just b  => ifST (b == cell) (matchFields sid cid (S idx) (Just b) fs) (pure Nothing))
         _ => pure Nothing
@@ -350,7 +350,8 @@ mutual
         case nd1.instr of
           InstGuard kind _ _ => do
             Just check <- pure (guardCondition kind nd1.src) | Nothing => pure (Just sid, sc1)
-            red <- checkGuardRedundantST pFuel st.nodes st.aliases check dbm
+            used <- testBitST st.keepBinding sid
+            red <- ifST used (pure False) (checkGuardRedundantST pFuel st.nodes st.aliases check dbm)
             ifST red (do setAliasSt st sid (fst check); modifySTRef st.guardsRef S; pure (Nothing, sc1))
                      (do recordGuardFactsST sid check dbm; pure (Just sid, sc1))
           _ => pure (Just sid, sc1)
@@ -374,7 +375,7 @@ mutual
         case mEta of
           Just base => do setAliasSt st sid base; modifySTRef st.foldedRef S; pure (Nothing, sc1)
           Nothing => do
-            isRst <- testBitST st.resetTargets sid
+            isRst <- testBitST st.keepBinding sid
             let sc2 = if isRst then sc1
                       else case nd1.instr of
                         InstCon sId cId hm => updateScopeLayer curR (\l => { cons := insertOptMap sid (MkConInfo sid sId cId hm nd1.src) l.cons } l) sc1
@@ -438,14 +439,19 @@ rewriteFnWithPermissions hw tenv permit fg =
       rCap = regionCapacity fg
       (fg1, stRaw) = runST (\s => do
         nodes <- newSTNatMap {s} nCap; rgns <- newSTNatMap rCap; aliases <- newSTNatMap nCap; pDone <- newSTNatMap nCap
-        rsts <- newSTBitSet nCap; nextRef <- newSTRef nCap
+        keep <- newSTBitSet nCap; nextRef <- newSTRef nCap
         fRef <- newSTRef (the Nat 0); cRef <- newSTRef (the Nat 0); gRef <- newSTRef (the Nat 0); sRef <- newSTRef (the Nat 0)
         forEachST fg.nodes (\nd => do
           insertNatMap nodes nd.nodeId nd
-          case (nd.instr, nd.src) of (InstReset, x :: _) => setBitST rsts x; _ => pure ())
+          -- A reset observes constructor identity. Rust slices observe the
+          -- checked binder of their extent, not just its integer value.
+          case (nd.instr, nd.src) of
+            (InstReset, x :: _) => setBitST keep x
+            (InstExtCall sid _, us) => whenST (sid == rustImportId) (forEachST us (setBitST keep))
+            _ => pure ())
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
         args <- argumentTableST nCap fg.regions
-        let st = MkRwST hw tenv nodes args rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
+        let st = MkRwST hw tenv nodes args rgns rCap nextRef aliases keep pDone fRef cRef gRef sRef
         dbm <- newSTDbm
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes

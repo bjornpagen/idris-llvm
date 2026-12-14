@@ -1002,7 +1002,7 @@ scopesST g fn f =
     home <- newSTNatMap (regionCapacity f)
     escapes <- newSTBitSet (definitionCapacity f)
     forEachST f.nodes (\nd => case nd.instr of
-      InstMemoForce _ _ => pure ()
+      InstMemoForce _ => pure ()
       InstDup => pure ()
       InstDrop _ => pure ()
       _ => forEachST nd.src (setBitST escapes))
@@ -1097,7 +1097,7 @@ callsST g slots tailCC sameResult i f = do
       InstMemoDelay _ _ => whenJustST g.trace (\c => do
         (u, _) <- atSite
         connect g u c.track RetainFrame)
-      InstMemoForce _ _ => do
+      InstMemoForce _ => do
         (u, _) <- atSite
         [x] <- pure nd.src | _ => writeSTRef g.failed (Just "invalid force")
         exact <- origin x
@@ -1596,10 +1596,6 @@ ensureDirExists dir = do
 
 runStep : String -> List String -> IO (Either String String)
 runStep label = runCommand label Nothing
-
-export covering
-verifyRustPackage : String -> IO (Either String String)
-verifyRustPackage dir = runStep "Rust package verification" ["rust2idris", "verify", "--out", dir]
 
 record CguWork where
   constructor MkCguWork

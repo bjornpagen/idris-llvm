@@ -32,18 +32,6 @@ import UOp.Emit.LLVM.Types
 -- 1. Layout Size/Alignment, Type Facts, and Function Attribute Builders
 
 public export
-tyLayoutSizeAlign : LayoutTable -> Ty -> SizeAlign
-tyLayoutSizeAlign = layoutTySizeAlign
-
-public export
-tyLayoutSize : LayoutTable -> Ty -> Nat
-tyLayoutSize = layoutTySize
-
-public export
-tyLayoutAlign : LayoutTable -> Ty -> Align
-tyLayoutAlign = layoutTyAlign
-
-public export
 record PtrFacts where
   constructor MkPtrFacts
   nonNull    : Bool
@@ -57,27 +45,15 @@ record IntRange where
   hi   : Integer
 
 public export
-isObjectArrayTy : Ty -> Bool
-isObjectArrayTy (TIOArray el)  = isManagedTy el
-isObjectArrayTy (TArray _ el)  = isManagedTy el
-isObjectArrayTy (TLArray _ el) = isManagedTy el
-isObjectArrayTy _              = False
-
-public export
-arrayHeaderBytes : Ty -> Nat
-arrayHeaderBytes (TArray rank _) = denseArrayHeader rank
-arrayHeaderBytes ty = if hasStoredExtent ty || isObjectArrayTy ty then 16 else 8
-
-public export
 ptrFactsFor : LayoutTable -> Ty -> PtrFacts
 ptrFactsFor lays ty = case ty of
   TStr         => MkPtrFacts True 8 24
   TMemo _      => MkPtrFacts True 8 24
-  TBuffer      => MkPtrFacts True 8 (arrayHeaderBytes TBuffer)
-  TIOArray _   => MkPtrFacts True 8 16
-  TIORef el    => MkPtrFacts True 8 (8 + tyLayoutSize lays el)
-  TArray _ el  => MkPtrFacts True (max (alignBytes (tyLayoutAlign lays el)) 1) 0
-  TLArray _ el => MkPtrFacts True (max (alignBytes (tyLayoutAlign lays el)) 1) 0
+  TBuffer      => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
+  TIOArray _   => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
+  TIORef el    => MkPtrFacts True wordBytes (refBytes (slotLayout lays el))
+  TArray _ el  => MkPtrFacts True (slotAlign (slotLayout lays el)) 0
+  TLArray _ el => MkPtrFacts True (slotAlign (slotLayout lays el)) 0
   TReuseTok    => MkPtrFacts False 8 0
   TSum sid => case findSum sid lays of
     Just si => case si.repr of
@@ -160,7 +136,7 @@ fnIsNoFree fg = go fg.nodes True
       InstReuse _ _ _   => (False, False)
       InstCall _ _      => (False, False)
       InstTailCall _ _  => (False, False)
-      InstMemoForce _ _ => (False, False)
+      InstMemoForce _ => (False, False)
       InstApply         => (False, False)
       InstBarrier _     => go rest False
       InstExtCall sid nm => case resolveBuiltinSym sid nm of
@@ -178,7 +154,7 @@ localProgress : UOpNode -> Bool
 localProgress n = case n.instr of
   InstCall _ _ => False
   InstTailCall _ _ => False
-  InstMemoForce _ _ => False
+  InstMemoForce _ => False
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => False
     Just bs =>
@@ -221,9 +197,9 @@ gep8Signed ctx p off = do
   pure (mkReg lPtr r)
 
 public export
-emitElemPtr : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s LlvmVal
-emitElemPtr ctx base idx eb hdr = do
-  let stepTy = if max eb 1 == 1 then lI8 else LArray (max eb 1) lI8
+emitElemPtr : EmitCtx s -> LlvmVal -> LlvmVal -> SlotLayout -> Nat -> ST s LlvmVal
+emitElemPtr ctx base idx slot hdr = do
+  let stepTy = if slot.slotStride == 1 then lI8 else LArray slot.slotStride lI8
   b <- gep8 ctx base hdr
   r <- freshReg ctx "ep"
   emitLine ctx (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ b.repr ++ ", " ++ showTypedVal idx)

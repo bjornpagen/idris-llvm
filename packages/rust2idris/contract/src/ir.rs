@@ -350,8 +350,21 @@ pub struct TargetProfile {
     pub rust_triple: String,
     pub llvm_target: String,
     pub data_layout: String,
+    pub runtime: Option<RuntimeProfile>,
+}
+
+/// A standalone stock package does not link the native runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProfile {
     pub cpu: String,
+    pub features: String,
     pub page_size_bytes: u64,
+}
+
+impl RuntimeProfile {
+    pub fn matches(profile: Option<&Self>, cpu: &str, features: &str) -> bool {
+        profile.map_or(("", ""), |p| (p.cpu.as_str(), p.features.as_str())) == (cpu, features)
+    }
 }
 
 /// Checked, normalized, monomorphic operation bound to real `rustc` evidence.
@@ -480,8 +493,7 @@ impl SealedContract {
         manifest: &Manifest,
         probe: &ProbeReport,
         rust_triple: &str,
-        cpu: &str,
-        page_size_bytes: u64,
+        runtime: Option<RuntimeProfile>,
         cargo_lock_sha256: String,
         manifest_sha256: String,
     ) -> Result<Self, Refusal> {
@@ -497,12 +509,19 @@ impl SealedContract {
             ));
         }
 
+        if !RuntimeProfile::matches(runtime.as_ref(), &probe.cpu, &probe.features) {
+            return Err(Refusal::new(
+                format!("probe used cpu={} features={}", probe.cpu, probe.features),
+                &manifest.module,
+                RefusalReason::TargetMismatch,
+                "compile with the selected runtime profile",
+            ));
+        }
         let target = TargetProfile {
             rust_triple: rust_triple.to_owned(),
             llvm_target: probe.target_llvm.clone(),
             data_layout: probe.target_data_layout.clone(),
-            cpu: cpu.to_owned(),
-            page_size_bytes,
+            runtime,
         };
 
         if probe.calls.len() != manifest.imports.len() {

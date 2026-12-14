@@ -154,14 +154,20 @@ discoverRuntimeDir root = do
           okRel <- complete relDir
           pure (if okRel then relDir else devDir)
 
-discoverToolchain : Bool -> IO ToolchainPaths
-discoverToolchain needsGrant = do
+discoverToolchain : IO ToolchainPaths
+discoverToolchain = do
   root  <- discoverRoot
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  grant <- if needsGrant then discoverGrant >>= either failExit pure else pure (PrimaryPlus 0)
-  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) grant)
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) (PrimaryPlus 0))
+
+-- Verifying a provider needs the chosen runtime, never a link grant.
+withGrant : Bool -> ToolchainPaths -> IO ToolchainPaths
+withGrant False tc = pure tc
+withGrant True tc = do
+  grant <- discoverGrant >>= either failExit pure
+  pure ({ grant := grant } tc)
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
@@ -186,9 +192,9 @@ runQuery QueryHelp _ = putStr usageText
 runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (resolveTargetProfile tid))
 runQuery QueryTargetTriple tid = putStrLn (resolveTargetProfile tid).hw.triple
 runQuery QueryLinkFlags tid = do
-  tc <- discoverToolchain ((resolveTargetProfile tid).arch /= ArchWasm64)
-  let tp     = resolveTargetProfile tid
-      gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
+  let tp = resolveTargetProfile tid
+  tc <- discoverToolchain >>= withGrant (tp.arch /= ArchWasm64)
+  let gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
 
 trimTrailingSlashes : String -> String
@@ -208,11 +214,12 @@ resolveLtoCacheDir LtoCacheDefault  = do
                Nothing => "/tmp"
   pure (Just (base ++ "/idris-llvm-lto-cache"))
 
-loadRust : HwTarget -> String -> IO RustPackage
-loadRust hw path = do
-  Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+loadRust : HwTarget -> ToolchainPaths -> String -> String -> IO RustPackage
+loadRust hw tc cwd path = do
   let dir = if isPrefixOf "/" path then path else cwd ++ "/" ++ path
-  Right _ <- verifyRustPackage dir | Left msg => failExit msg
+  Right _ <- runCommand "Rust package verification" Nothing
+    ["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify", "--out", dir]
+    | Left msg => failExit msg
   Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
   either failExit pure (decodeRustPackage hw dir bs)
 
@@ -222,18 +229,23 @@ record BuildInputs where
   profile : TargetProfile
   providers : List RustPackage
   leaves : RustRegistry
+  toolchain : Maybe ToolchainPaths
 
 export
 loadInputs : CompileCli -> IO BuildInputs
 loadInputs cli = do
   let tp = resolveTargetProfile cli.targetId
-  packages <- traverse (loadRust tp.hw) cli.rustPackages
-  Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
-  pure (MkBuildInputs tp packages imports)
+  case cli.rustPackages of
+    [] => pure (MkBuildInputs tp [] noImports Nothing)
+    dirs => do
+      Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+      tc <- discoverToolchain
+      packages <- traverse (loadRust tp.hw tc cwd) dirs
+      Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
+      pure (MkBuildInputs tp packages imports (Just tc))
 
-emitProgram : CompileCli -> TargetProfile -> List RustPackage -> (imports : RustRegistry) ->
-              Product -> PipelineResult imports -> IO ()
-emitProgram cli tp packages imports product planned = do
+emitProgram : CompileCli -> (inputs : BuildInputs) -> Product -> PipelineResult inputs.leaves -> IO ()
+emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
   let mod = emissionModule planned
       layouts = emissionLayouts planned
   when cli.showStats $
@@ -245,7 +257,7 @@ emitProgram cli tp packages imports product planned = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
-      tc <- discoverToolchain (cli.emit == EmitExe && tp.arch /= ArchWasm64)
+      tc <- maybe discoverToolchain pure tools >>= withGrant (cli.emit == EmitExe && tp.arch /= ArchWasm64)
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
@@ -291,13 +303,13 @@ emitProgram cli tp packages imports product planned = do
 
 export
 runModule : CompileCli -> BuildInputs -> SourceGraph -> IO ()
-runModule cli (MkBuildInputs tp packages imports) (MkSourceGraph product source raw) = do
-  Right planned <- pure (runMiddleEnd tp.hw imports raw)
+runModule cli inputs (MkSourceGraph product source raw) = do
+  Right planned <- pure (runMiddleEnd inputs.profile.hw inputs.leaves raw)
     | Left (ErrRefusal r) => do
         ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
         exitWith (ExitFailure 3)
     | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli tp packages imports product planned
+  emitProgram cli inputs product planned
 
 export
 replay : CompileCli -> IO ()

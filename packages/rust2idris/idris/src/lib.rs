@@ -367,7 +367,7 @@ checkBoundedPrefix {n} bytes k status with (k < S n) proof ok
             r#"resultFailure : AnyPtr -> IO (Either BoundaryError (Either String a))
 resultFailure res = do
   message <- extractResultString res
-  primIO (prim__resFree res)
+  _ <- primIO (prim__resFree res)
   pure (maybe (Left InvalidExtent) (Right . Left) message)
 
 "#,
@@ -390,8 +390,8 @@ data Closed : (0 r : Type) -> Type -> Type where
             );
             let _ = writeln!(
                 &mut s,
-                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  status <- primIO (prim__drop{} ptr)\n  pure (MkClosed (if status == 0 then Right val else Left NullOwner))\n",
-                h.name, h.name, h.name, h.name, h.name
+                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  status <- primIO (prim__resFree ptr)\n  pure (MkClosed (if status == 0 then Right val else Left NullOwner))\n",
+                h.name, h.name, h.name, h.name
             );
         }
     }
@@ -755,27 +755,30 @@ fn emit_result(out: &mut String, call: &str, read: &str, decode: &str, fallible:
   if st == 0
     then do
       value <- {read}
-      primIO (prim__resFree res)
+      _ <- primIO (prim__resFree res)
       pure ({decode})
     else {on_error}do
-      primIO (prim__resFree res)
+      _ <- primIO (prim__resFree res)
       pure (Left InvalidExtent)"#
     );
 }
 
 fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, fallible: bool) {
-    let _ = writeln!(out, "  res <- {raw_call}");
-    out.push_str("  st <- primIO (prim__resStatus res)\n");
-    out.push_str("  if st == 0\n    then do\n      ptr <- primIO (prim__resTakeHandle res)\n      primIO (prim__resFree res)\n      MkClosed out <- body {r = ()} (Mk");
-    out.push_str(handle_name);
-    out.push_str(" ptr)\n");
-    if fallible {
-        out.push_str(
-            "      pure (map Right out)\n    else if st == 1\n      then resultFailure res\n      else do primIO (prim__resFree res); pure (Left NullOwner)\n\n",
-        );
+    let (success, failure) = if fallible {
+        ("(map Right out)", "if st == 1 then resultFailure res else ")
     } else {
-        out.push_str(
-            "      pure out\n    else do primIO (prim__resFree res); pure (Left NullOwner)\n\n",
-        );
-    }
+        ("out", "")
+    };
+    let _ = writeln!(
+        out,
+        r#"  res <- {raw_call}
+  st <- primIO (prim__resStatus res)
+  if st == 2
+    then do
+      MkClosed out <- body {{r = ()}} (Mk{handle_name} res)
+      pure {success}
+    else {failure}do
+      _ <- primIO (prim__resFree res)
+      pure (Left NullOwner)"#
+    );
 }

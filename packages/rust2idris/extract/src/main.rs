@@ -456,6 +456,18 @@ fn accepts_loan<'tcx>(
     ) && ocx.resolve_regions(caller, params, []).is_empty()
 }
 
+fn profile(tcx: TyCtxt<'_>, version: &str) -> String {
+    let cg = &tcx.sess.opts.cg;
+    format!(
+        "\"rustc_version\":{},\"target_llvm\":{},\"target_data_layout\":{},\"cpu\":{},\"features\":{}",
+        json_escape(version),
+        json_escape(tcx.sess.target.llvm_target.as_ref()),
+        json_escape(tcx.sess.target.data_layout.as_ref()),
+        json_escape(cg.target_cpu.as_deref().unwrap_or_default()),
+        json_escape(&cg.target_feature),
+    )
+}
+
 fn extract_probe_calls<'tcx>(
     tcx: TyCtxt<'tcx>,
     req: &Request,
@@ -612,10 +624,8 @@ fn extract_probe_calls<'tcx>(
     }
 
     Ok(format!(
-        "{{\"rustc_version\":{},\"target_llvm\":{},\"target_data_layout\":{},\"has_panic_impl\":{},\"calls\":[{}]}}",
-        json_escape(rustc_version),
-        json_escape(tcx.sess.target.llvm_target.as_ref()),
-        json_escape(tcx.sess.target.data_layout.as_ref()),
+        "{{{},\"has_panic_impl\":{},\"calls\":[{}]}}",
+        profile(tcx, rustc_version),
         tcx.lang_items().panic_impl().is_some(),
         call_entries.join(","),
     ))
@@ -651,10 +661,8 @@ fn verify_wrappers<'tcx>(tcx: TyCtxt<'tcx>, rustc_version: &str) -> Result<Strin
     }
 
     Ok(format!(
-        "{{\"rustc_version\":{},\"target_llvm\":{},\"target_data_layout\":{},\"wrappers\":[{}]}}",
-        json_escape(rustc_version),
-        json_escape(tcx.sess.target.llvm_target.as_ref()),
-        json_escape(tcx.sess.target.data_layout.as_ref()),
+        "{{{},\"wrappers\":[{}]}}",
+        profile(tcx, rustc_version),
         entries.join(","),
     ))
 }

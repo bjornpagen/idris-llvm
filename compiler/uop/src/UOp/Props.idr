@@ -17,11 +17,14 @@ public export
 nodeLocalEffects : UOpNode -> Effects
 nodeLocalEffects nd =
   case nd.instr of
+    InstAlloc AllocBuilder => pureEff
+    InstAlloc AllocIORef   => pureEff
+    InstAlloc _        => effCrash
     InstArrayIndex     => effCrash
     InstArrayBuild _ _ => effCrash
     InstGuard _ _ _    => effCrash
     InstCrash _ _      => effCrash
-    InstMemoForce _ _  => joinEff effCrash effDiverge
+    InstMemoForce _    => allEffects
     InstApply          => allEffects
     -- Drop returns unit. Without its operand, the release cannot be
     -- distinguished from an effectful foreign destructor.

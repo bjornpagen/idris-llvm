@@ -101,7 +101,7 @@ weigh : Nat -> Nat -> Nat -> List UOpNode -> Price
 weigh n d f [] = Counts n d f
 weigh n d f (x :: xs) = case x.instr of
   InstMemoDelay _ _ => weigh n (S d) f xs
-  InstMemoForce _ _ => weigh n d (S f) xs
+  InstMemoForce _ => weigh n d (S f) xs
   _ => weigh (S n) d f xs
 
 fnWeight : FnGraph -> Price -> Nat

@@ -1219,12 +1219,10 @@ indexSupply demands names links f = do
           writeSTRef next new
           add k
           unlessST (isNil (aliases n)) (refuse k n.nodeId (Selection (aliases n)))
-  -- A managed store retains its replacement inside the slot. Exchange
-  -- moves the replacement instead. Foreign borrowers may keep a copy.
+  -- Foreign borrowers and retaining writes can keep a copy.
   forEachST f.nodes $ \n => do
-    let retained = case n.instr of
+    let retained = if retainsInSlot n.instr then n.src else case n.instr of
           InstDup => n.src
-          InstStore => n.src
           InstExtCall _ _ => n.src
           _ => aliases n
     forEachST retained (expose (n.op == OpDup) n.home)

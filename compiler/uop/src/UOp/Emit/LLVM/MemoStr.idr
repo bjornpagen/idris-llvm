@@ -141,7 +141,7 @@ emitMemoDelay lowerRgn fc nd caps = do
       -- A freestanding instance reclaims the whole region after each
       -- operation. No cached pointer may outlive the call that produced it.
       let isCaf          = isCafFlag && isNil caps && mod.opts.target.arch /= ArchWasm64
-          valBytes       = max (max (tyLayoutSize mod.layouts resTy) 8) (length caps * 8)
+          valBytes       = max (max (layoutTySize mod.layouts resTy) 8) (length caps * 8)
           totalMemoBytes = payOff + valBytes
       let dropName = memoDropName fc.fg.fnName nd.nodeId
       dropSym <- emitHelperFn mod dropName lVoid "" [(lPtr, pAttrs)] CCC True True (\subCtx, args =>
@@ -201,8 +201,8 @@ emitMemoDelay lowerRgn fc nd caps = do
             pure cell)
 
 public export
-emitMemoForce : EmitCrashFn s -> FnCtx s -> UOpNode -> MemoMode -> Loc -> LlvmVal -> ST s LlvmVal
-emitMemoForce emitCrash fc nd mode loc thunk = do
+emitMemoForce : EmitCrashFn s -> FnCtx s -> UOpNode -> Loc -> LlvmVal -> ST s LlvmVal
+emitMemoForce emitCrash fc nd loc thunk = do
   let ctx = fc.emit
       mod = ctx.mod
       payOff  = memoPayloadOffset mod.opts
@@ -220,23 +220,19 @@ emitMemoForce emitCrash fc nd mode loc thunk = do
   storeAt ctx (ci32 1) thunk 4 0
   fnPtr    <- loadAt ctx lPtr thunk 8 0
   computed <- emitIndirectCall ctx CCC resLlvm fnPtr [thunk]
-  case mode of
-    MemoConsume => storeAt ctx (ci32 3) thunk 4 0
-    MemoShared  => do
-      storeAt ctx computed thunk payOff 0
-      storeAt ctx (ci32 2) thunk 4 0
-      emitDup ctx computed nd.ty
+  storeAt ctx computed thunk payOff 0
+  storeAt ctx (ci32 2) thunk 4 0
   evalEnd <- getInsertBlock ctx
   emitBr ctx doneBB
   setInsertPoint ctx cachedBB
   cached <- loadAt ctx resLlvm thunk payOff 0
-  emitDup ctx cached nd.ty
   cachedEnd <- getInsertBlock ctx
   emitBr ctx doneBB
   setInsertPoint ctx doneBB
   (phiId, phiVal) <- createPhi ctx resLlvm "memo.v"
   addPhiIncoming ctx phiId computed evalEnd
   addPhiIncoming ctx phiId cached cachedEnd
+  emitDup ctx phiVal nd.ty
   pure phiVal
 
 -- 3. String Concatenation & Mutable Builder Writes

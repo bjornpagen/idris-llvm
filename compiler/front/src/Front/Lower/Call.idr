@@ -382,8 +382,9 @@ ioSignature word tys ret raw = do
 -- witnessed extent after checking the empty range at that offset.
 rustArgs : Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
 rustArgs loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
-  let (zero, b1) = emitConst (CBits W64 Signed 0) b
-  (checked, b2) <- bufCheckRange loc buf n zero b1
+  (checked, b2) <- if establishedPrefix b buf n then Right (n, b)
+                     else let (zero, b1) = emitConst (CBits W64 Signed 0) b in
+                            bufCheckRange loc buf n zero b1
   (tail, b3) <- rustArgs loc ts us b2
   Right (buf :: checked :: tail, b3)
 rustArgs loc (TBuffer :: _) _ _ =

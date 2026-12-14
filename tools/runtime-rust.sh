@@ -29,6 +29,7 @@ member() {
   "$ar" p "$input" "$unit" > "$out/$3.bc.tmp"
   mv "$out/$3.bc.tmp" "$out/$3.bc"
 }
+unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes $*"
 native() {
   module=$1
@@ -55,6 +56,19 @@ for package in idris-rt-shard idris-rt-reactor-native; do
   name=$(printf '%s' "$package" | tr - _)
   member "$release/lib$name.rlib" "$name" "$name"
 done
+
+# Providers need rustc's CPU and feature deltas. Clang's expanded features
+# do not have the same spellings and cannot be used as Rust options.
+{
+  printf '["%s",{"page_size_bytes":%s' "$host" "$IDRIS_RT_PAGE_SIZE"
+  for flag do
+    case "$flag" in
+      -Ctarget-cpu=*) printf ',"cpu":"%s"' "${flag#*=}";;
+      -Ctarget-feature=*) printf ',"features":"%s"' "${flag#*=}";;
+    esac
+  done
+  printf '}]\n'
+} > "$out/../rust-target"
 
 wasm=wasm64-unknown-unknown
 export RUSTFLAGS="-Dwarnings -Ctarget-feature=+simd128,+bulk-memory,+tail-call"

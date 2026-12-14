@@ -713,8 +713,7 @@ charge l before n = do
           produce <$> foldlM (debit l) stable n.src
         (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoDelay _ _, _) => produce <$> foldlM (debit l) stable n.src
-        (InstMemoForce MemoConsume _, [v]) => produce <$> debit l stable v
-        (InstMemoForce _ _, _) => Right (produce stable)
+        (InstMemoForce _, _) => Right (produce stable)
         (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n.src
         (InstExtCall sid name, _) => do
           Just modes <- pure (externalModes sid name (length n.src))

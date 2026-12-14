@@ -375,8 +375,7 @@ instructionRoundtrip laws (InstLambda c r) rest =
   rewrite laws.natLaw r rest in Refl
 instructionRoundtrip laws (InstMemoDelay False r) rest = rewrite laws.natLaw r rest in Refl
 instructionRoundtrip laws (InstMemoDelay True r) rest = rewrite laws.natLaw r rest in Refl
-instructionRoundtrip laws (InstMemoForce m l) rest =
-  rewrite wireMemoRoundtrip m in
+instructionRoundtrip laws (InstMemoForce l) rest =
   rewrite wireLocRoundtrip laws l rest in Refl
 instructionRoundtrip laws (InstArrayBuild rk r) rest =
   rewrite sym (appendAssociative (encodeNat rk) (encodeNat r) rest) in

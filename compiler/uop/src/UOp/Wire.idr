@@ -27,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 6
+wireVersion = 7
 
 public export
 uirMagic : List Bits8
@@ -502,7 +502,7 @@ encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeBits64
 encodeFields (InstField s c f)      = encodeNat s ++ encodeNat c ++ encodeNat f
 encodeFields (InstLambda c r)       = encodeNat c ++ encodeNat r
 encodeFields (InstMemoDelay b r)    = encodeBool b ++ encodeNat r
-encodeFields (InstMemoForce m l)    = memoModeCode m :: encodeLoc l
+encodeFields (InstMemoForce l)      = encodeLoc l
 encodeFields (InstArrayBuild rk r)  = encodeNat rk ++ encodeNat r
 encodeFields (InstArrayView rk)     = encodeNat rk
 encodeFields (InstRange ax r)       = axisKindCode ax :: encodeNat r
@@ -562,8 +562,7 @@ decodeFields t op rest = case op of
       Right (InstField s c f, r3)
     OpLambda => bindE (decodeNat rest) $ \(c, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstLambda c r, r2)
     OpMemoDelay => bindE (decodeBool rest) $ \(b, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstMemoDelay b r, r2)
-    OpMemoForce => bindE (decodeTag "memo" memoModeFromCode rest) $ \(m, r1) =>
-          bindE (decodeLoc r1) $ \(l, r2) => Right (InstMemoForce m l, r2)
+    OpMemoForce => bindE (decodeLoc rest) $ \(l, r1) => Right (InstMemoForce l, r1)
     OpArrayBuild => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstArrayBuild rk r, r2)
     OpArrayView => bindE (decodeNat rest) $ \(rk, r1) => Right (InstArrayView rk, r1)
     OpRange =>

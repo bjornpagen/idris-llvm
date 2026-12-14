@@ -174,10 +174,10 @@ emitArrayUpdate lowerRgn fc nd srcs = do
         Just bufTy => do
           TLArray 1 elemTy <- pure bufTy | _ => recordError ctx.mod "expected a vector update"
           let lays   = ctx.mod.layouts
-              eb     = tyLayoutSize lays elemTy
-              al     = max (alignBytes (tyLayoutAlign lays elemTy)) 1
+              slot   = slotLayout lays elemTy
+              al     = slotAlign slot
               eLlvm  = llvmTy lays elemTy
-          ptr     <- emitElemPtr ctx bufVal idxVal eb (arrayHeaderBytes bufTy)
+          ptr     <- emitElemPtr ctx bufVal idxVal slot (arrayHeaderBytes bufTy)
           oldVal  <- loadDecorated ctx eLlvm elemTy ptr 0 al False False
           bodyBB  <- mkBB ctx "upd.body"
           afterBB <- mkBB ctx "upd.after"
@@ -229,21 +229,21 @@ emitArrayBuild lowerRgn fc nd bodyRgn dims require = do
   let ctx      = fc.emit
       lays     = ctx.mod.layouts
       hdrBytes = arrayHeaderBytes nd.ty
-      eb       = max (tyLayoutSize lays elemTy) 1
-      al       = max (alignBytes (tyLayoutAlign lays elemTy)) 1
+      slot     = slotLayout lays elemTy
+      al       = slotAlign slot
       eLlvm    = llvmTy lays elemTy
   extent <- elementCount ctx dims require
-  cell <- emitAlloc ctx nd AllocHeapObject extent require
+  cell <- emitSequence ctx nd AllocHeapObject slot extent require
   whenST (rank > 1) (storeDims ctx cell 0 dims)
   emitCountedLoop fc bodyRgn extent dims "ab" AxisUpcast lowerRgn
     (\_ => pure ())
     (Just (eLlvm, \_, iv, v => do
-       ep <- emitElemPtr ctx cell iv eb hdrBytes
+       ep <- emitElemPtr ctx cell iv slot hdrBytes
        storeAt ctx v ep 0 al))
   pure cell
   where
     storeDims : EmitCtx s -> LlvmVal -> Nat -> List LlvmVal -> ST s ()
     storeDims _ _ _ [] = pure ()
     storeDims ctx cell i (e :: es) = do
-      storeInv ctx e cell (extentOffset i) 8
+      storeInv ctx e cell (extentOffset i) wordBytes
       storeDims ctx cell (S i) es

@@ -159,7 +159,7 @@ sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake
 # The hosted compiler seeds the build. Applications use the last
 # complete self-host, including its own prefix and Rust archives.
-runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack wasm64-unknown-unknown/libidris_rt.a"
+runtime_inputs="libidris_rt.a libidris_rt_checked.a idris_rt.thin.o reactor-stack rust-target wasm64-unknown-unknown/libidris_rt.a"
 
 compiler_plan() {
   { read -r compiler compiler_main compiler_packages && ! read -r extra; } < "$1/plan" &&

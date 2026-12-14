@@ -50,7 +50,7 @@ data Instruction : Type where
   InstLambda : Nat -> RegionId -> Instruction
   InstApply : Instruction
   InstMemoDelay : Bool -> RegionId -> Instruction
-  InstMemoForce : MemoMode -> Loc -> Instruction
+  InstMemoForce : Loc -> Instruction
   InstArrayBuild : Nat -> RegionId -> Instruction
   InstArrayIndex : Instruction
   InstArrayView : Nat -> Instruction
@@ -91,7 +91,7 @@ instructionOp InstTag = OpTag
 instructionOp (InstLambda _ _) = OpLambda
 instructionOp InstApply = OpApply
 instructionOp (InstMemoDelay _ _) = OpMemoDelay
-instructionOp (InstMemoForce _ _) = OpMemoForce
+instructionOp (InstMemoForce _) = OpMemoForce
 instructionOp (InstArrayBuild _ _) = OpArrayBuild
 instructionOp InstArrayIndex = OpArrayIndex
 instructionOp (InstArrayView _) = OpArrayView
@@ -141,7 +141,7 @@ Eq Instruction where
   InstField s1 c1 f1 == InstField s2 c2 f2 = s1 == s2 && c1 == c2 && f1 == f2
   InstLambda c1 r1 == InstLambda c2 r2 = c1 == c2 && r1 == r2
   InstMemoDelay f1 r1 == InstMemoDelay f2 r2 = f1 == f2 && r1 == r2
-  InstMemoForce a l1 == InstMemoForce b l2 = a == b && l1 == l2
+  InstMemoForce l1 == InstMemoForce l2 = l1 == l2
   InstArrayBuild k1 r1 == InstArrayBuild k2 r2 = k1 == k2 && r1 == r2
   InstArrayView a == InstArrayView b = a == b
   InstRange a1 r1 == InstRange a2 r2 = a1 == a2 && r1 == r2
@@ -302,7 +302,7 @@ exchangeTransfer _ = Nothing
 export
 viewBufferAccess : Instruction -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
 viewBufferAccess ins result args = case args of
-  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
+  (TIORef t, ref) :: rest => guard (refElementOk t) *> typed (RefCell ref) t rest
   (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
   (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
   [(t, buf)] => guard (hasStoredExtent t && ins == InstLoad && result == TInt W64 Signed) $>
@@ -319,6 +319,14 @@ viewBufferAccess ins result args = case args of
       (InstStore, [(u, v)]) => guard (result == TUnit && u == t) $> Access loc t (WriteCell v)
       (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t) $> Access loc t (ExchangeCell sc ch v)
       _ => Nothing
+
+-- These borrows retain a managed copy in a mutable slot. Exchange instead
+-- transfers the replacement and returns the previous owner.
+public export
+retainsInSlot : Instruction -> Bool
+retainsInSlot (InstAlloc AllocIORef) = True
+retainsInSlot InstStore = True
+retainsInSlot _ = False
 
 public export
 (.op) : UOpNode -> Op
@@ -865,7 +873,7 @@ instInvalidatesHeapReads (InstHole HoleFill)      = True
 instInvalidatesHeapReads InstDup                  = False
 instInvalidatesHeapReads (InstExtCall sid nm) =
   maybe True (extSymInvalidatesHeapReads . builtinExtSym) (resolveBuiltinSym sid nm)
-instInvalidatesHeapReads ins = opInvalidatesHeapReads (instructionOp ins)
+instInvalidatesHeapReads ins = retainsInSlot ins || opInvalidatesHeapReads (instructionOp ins)
 
 allocParamsEnv : (ps : List (Ty, OwnershipMode)) -> BuildState ->
                  (List BlockArg, Env (map Builtin.fst ps) UOpId, BuildState)
@@ -985,9 +993,9 @@ mutual
         (u, st4) = allocNode 0 (TMemo resTy) r capIds (InstMemoDelay isCaf memoR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoForce mode a thunk k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoForce a thunk k) st =
     let ut = lookupVar vEnv thunk
-        (u, st1) = allocNode 0 a r [ut] (InstMemoForce mode (MkLoc "" 0 0)) st
+        (u, st1) = allocNode 0 a r [ut] (InstMemoForce (MkLoc "" 0 0)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild rank elemTy exts body k) st =
@@ -2026,6 +2034,34 @@ checkAccess nd tys = case viewBufferAccess nd.instr nd.ty (zip tys nd.src) of
   Nothing => Left (ErrTypeMismatch nd.nodeId
     (opName nd.op ++ " cannot access " ++ show tys ++ " with result " ++ show nd.ty))
 
+-- The length must name the immutable extent of this buffer, or a guard
+-- result proved within it. A successful range check returns the offset.
+-- Its count is nonnegative, so the offset itself is a legal prefix size.
+export
+bufferPrefix : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Bool
+bufferPrefix fetch buf n = case fetch n of
+  Just r => case r.instr of
+    InstGuard kind _ _ => case guardCondition kind r.src of
+      Just (_, SignedSliceWithin _ size) => maybe False extent (fetch size)
+      Just (_, SignedIndexBelow size) => maybe False extent (fetch size)
+      _ => False
+    _ => extent r
+  Nothing => False
+  where
+    extent : UOpNode -> Bool
+    extent r = r.instr == InstLoad && r.src == [buf]
+
+-- checkExternal has already established the exact import signature.
+-- checkDemands ensures that every named statement executed before this use.
+checkPrefixes : UOpId -> (UOpId -> Maybe UOpNode) -> List (Ty, UOpId) -> Either VerifyError ()
+checkPrefixes call fetch ((TBuffer, buf) :: (_, n) :: rest) = do
+  unless (bufferPrefix fetch buf n) $
+    Left (ErrTypeMismatch call ("Rust prefix v" ++ show n ++ " not established for buffer v" ++ show buf))
+  checkPrefixes call fetch rest
+checkPrefixes call _ [(TBuffer, _)] = Left (ErrTypeMismatch call "missing Rust buffer length")
+checkPrefixes call fetch (_ :: rest) = checkPrefixes call fetch rest
+checkPrefixes _ _ [] = Right ()
+
 -- The same decision accepts direct builder operands and resolved wire
 -- operands. Graph admission first checks lexical membership and order.
 export
@@ -2108,7 +2144,7 @@ checkInstruction ph env returns nd tys = do
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
       when (caf && not (null tys)) (Left (ErrTypeMismatch nd.nodeId "shared memo cannot have local captures"))
-    InstMemoForce _ _ =>
+    InstMemoForce _ =>
       case tys of
         [TMemo a] => if nd.ty == a then Right ()
                      else Left (ErrTypeMismatch nd.nodeId "memo_force return mismatch")
@@ -2214,7 +2250,7 @@ checkInstruction ph env returns nd tys = do
       checkCall env.called nd.nodeId fid nm tys returns "tail_call"
     InstExtCall sid nm => case checkExternal env.registry sid nm tys nd.ty of
       Left msg => Left (ErrTypeMismatch nd.nodeId msg)
-      Right () => Right ()
+      Right () => when (sid == rustImportId) (checkPrefixes nd.nodeId env.resultFor (zip tys nd.src))
     InstReturn => case (tys, returns) of
       ([], Nothing) => Right ()
       ([], Just TUnit) => Right ()

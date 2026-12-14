@@ -1272,29 +1272,6 @@ Show CrashCause where
 -- Remaining closed sub-enums (single-source codes & names)
 
 public export
-data MemoMode = MemoShared | MemoConsume
-
-public export
-memoModeCode : MemoMode -> Bits8
-memoModeCode MemoShared  = 0
-memoModeCode MemoConsume = 1
-
-public export
-memoModeFromCode : Bits8 -> Maybe MemoMode
-memoModeFromCode 0 = Just MemoShared
-memoModeFromCode 1 = Just MemoConsume
-memoModeFromCode _ = Nothing
-
-public export
-Eq MemoMode where
-  a == b = memoModeCode a == memoModeCode b
-
-public export
-memoModeName : MemoMode -> String
-memoModeName MemoShared  = "shared"
-memoModeName MemoConsume = "consume"
-
-public export
 data AxisKind
   = AxisLoop | AxisUnroll | AxisUpcast | AxisThread
   | AxisGlobal | AxisLocal | AxisWarp | AxisTensor
@@ -1634,14 +1611,26 @@ allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 allocKindName AllocBuilder       = "builder"
 
--- The allocator determines the storage layout, including whether the
--- payload is a single mutable slot, a byte buffer or a counted sequence.
+-- Reading a reference can retain its value while the slot still owns it.
+-- A raw linear array may also denote storage local to its defining scope.
+public export
+refElementOk : Ty -> Bool
+refElementOk (TLArray _ _) = False
+refElementOk (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+refElementOk (TProd ts) = fields ts
+  where
+    fields : List Ty -> Bool
+    fields [] = True
+    fields (t :: rest) = refElementOk t && fields rest
+refElementOk t = not (isStrictlyLinearTy t)
+
+-- A reference takes its initializer. Only sequences take an extent.
 public export
 allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
 allocTypesOk AllocBuilder args result = isNil args && result == TBuilder
+allocTypesOk AllocIORef [value] (TIORef t) = value == t && refElementOk t
 allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
   (AllocBuffer, TBuffer) => True
-  (AllocIORef, TIORef _) => True
   (AllocIOArray, TIOArray _) => True
   (AllocBuffer, _) => False
   (AllocIORef, _) => False

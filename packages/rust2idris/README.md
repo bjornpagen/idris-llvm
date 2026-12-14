@@ -68,8 +68,8 @@ The search client reads a file and prints the position of its first zero byte.
 
 ```sh
 selection="$PWD/examples/search/project/RustImports.toml"
-"$cli" inspect --manifest "$selection"
-"$cli" generate --manifest "$selection" --out "$work/package" --host both
+"$cli" inspect --host chez --manifest "$selection"
+"$cli" generate --manifest "$selection" --out "$work/package" --host chez
 "$cli" verify --out "$work/package"
 cp examples/search/Main.idr "$work/"
 cd "$work"
@@ -107,7 +107,9 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 10 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+Contract version 11 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+
+`inspect` and `generate` default to `--host both`. For native providers and owner jobs, set `IDRIS_LLVM_RUNTIME_DIR` to the runtime from `./dev build`. Cargo resolves the consumer offline with its lockfile, then compiles the probe and providers for the same explicit target. The contract digest covers the runtime's Rust triple, CPU, feature changes and page size from `rust-target`. Verifying a package with native imports requires that same profile. Direct `--host chez` packages work without the native runtime.
 
 Regenerate the provider and rebuild the client together when upgrading. Every exported name includes the full contract digest, including destructors and result helpers. Each descriptor carries one local name from which the compiler derives the Idris declaration and linker symbol. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
 

@@ -12,7 +12,7 @@
 use r2i_cargo::AdapterBuild;
 use r2i_contract::{HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport};
 use r2i_idris::{GeneratedIdrisPackage, generate_chez_package, generate_runtime_package};
-use r2i_rust::generate_chez_crate;
+use r2i_rust::generate_adapter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -41,7 +41,7 @@ pub fn build_upstream_chez(
         })?;
     }
 
-    let generated_rust = generate_chez_crate(contract, dependencies_toml)?;
+    let generated_rust = generate_adapter(contract, dependencies_toml, HostKind::StockChez)?;
     std::fs::write(rust_dir.join("Cargo.toml"), &generated_rust.cargo_toml).map_err(|e| {
         Refusal::new(
             format!("cannot write generated Chez Cargo.toml: {e}"),
@@ -65,22 +65,20 @@ pub fn build_upstream_chez(
     let clang = tools.llvm_bin.join("clang");
     let linker_env_key = cargo_linker_env_key(&contract.target.rust_triple);
     let rustflags = if contract.target.rust_triple.contains("apple-darwin") {
-        "-Dwarnings -C link-arg=-fuse-ld=lld"
+        "-Dwarnings -Clink-arg=-fuse-ld=lld"
     } else {
         "-Dwarnings"
     };
 
-    let mut build_cmd = Command::new(&tools.cargo);
+    let mut build_cmd = tools.command("build", rustflags);
     build_cmd
-        .arg("build")
         .arg("--manifest-path")
         .arg(rust_dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&rust_target_dir)
         .arg("--offline")
         .arg("--message-format=json-render-diagnostics")
-        .arg("--release")
-        .env("RUSTFLAGS", rustflags);
+        .arg("--release");
     if clang.exists() {
         build_cmd.env(&linker_env_key, &clang);
     }
@@ -98,8 +96,11 @@ pub fn build_upstream_chez(
     } else {
         "so"
     };
-    let dylib_filename = format!("lib{}.{dylib_ext}", generated_rust.lib_stem);
-    let built_dylib = rust_target_dir.join("release").join(&dylib_filename);
+    let dylib_filename = format!("lib{}.{dylib_ext}", generated_rust.crate_name);
+    let built_dylib = rust_target_dir
+        .join(&contract.target.rust_triple)
+        .join("release")
+        .join(&dylib_filename);
     if !built_dylib.exists() {
         return Err(Refusal::new(
             format!(
@@ -115,7 +116,7 @@ pub fn build_upstream_chez(
     let staged_dylib = lib_dir.join(&dylib_filename);
     std::fs::copy(&built_dylib, &staged_dylib).map_err(io_fail)?;
 
-    let gen_idris = generate_chez_package(contract, &generated_rust.lib_stem)?;
+    let gen_idris = generate_chez_package(contract, &generated_rust.crate_name)?;
     install(build, &upstream_dir, gen_idris)?;
     std::fs::remove_dir_all(rust_target_dir).map_err(io_fail)?;
     Ok(report)
@@ -133,7 +134,16 @@ pub fn build_hosted_owner(
     let upstream = staging.join("upstream");
     let lib_dir = upstream.join("lib");
     std::fs::create_dir_all(&lib_dir).map_err(io_fail)?;
+    let rt = build.tools.runtime.as_ref().ok_or_else(|| {
+        Refusal::new(
+            "owner driver requires a built runtime",
+            &build.contract.module,
+            RefusalReason::TargetMismatch,
+            "select the runtime used by the owner provider",
+        )
+    })?;
     let link = Command::new("sh")
+        .env("IDRIS_LLVM_RUNTIME_DIR", &rt.dir)
         .arg(root.join("tools/chez-support.sh"))
         .arg(&lib_dir)
         .arg(archive)

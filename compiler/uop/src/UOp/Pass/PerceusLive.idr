@@ -165,7 +165,7 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
     InstReset           => addFirst False nd.src
     InstDrop _          => addFirst False nd.src
     InstReturn          => addFirst False nd.src
-    InstMemoForce m _   => addFirst (m /= MemoConsume) nd.src
+    InstMemoForce _     => addFirst True nd.src
     InstHole HoleFill   => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement

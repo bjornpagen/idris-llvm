@@ -304,11 +304,10 @@ public export isFieldConsumeOp : UOpNode -> Bool
 isFieldConsumeOp nd = case nd.op of
   OpDrop => True; OpReset => True; OpReuse => True; OpCon => True
   OpCall => True; OpTailCall => True; OpExtCall => True; OpApply => True
-  OpIsUnique => True; OpLambda => True; OpMemoDelay => True; OpStore => True
+  OpIsUnique => True; OpLambda => True; OpMemoDelay => True
   OpExchange => True; OpArrayUpdate => True
-  OpMemoForce => case nd.instr of InstMemoForce MemoConsume _ => True; _ => False
   OpHole => case nd.instr of InstHole HoleFill => True; _ => False
-  _ => False
+  _ => retainsInSlot nd.instr
 
 public export isCellBarrier : UOpId -> UOpNode -> Bool
 isCellBarrier xId nd = (elem xId nd.src && (nd.op == OpDup || isFieldConsumeOp nd))

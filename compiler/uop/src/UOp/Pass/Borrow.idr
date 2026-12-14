@@ -79,12 +79,6 @@ findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
       Just (MkUOpNode _ _ _ _ [x] InstTag) <- nodeAt sc | _ => pure Nothing
       ifST (x == val) (armCtorIdST si cur arms defR) (pure Nothing)
 
-public export isStrictlyLinearTy : Ty -> Bool
-isStrictlyLinearTy TReuseTok    = True
-isStrictlyLinearTy (THolePtr _) = True
-isStrictlyLinearTy TBuilder     = True
-isStrictlyLinearTy _            = False
-
 ||| Tokens and destinations have a lifetime even when no automatic
 ||| retain or release is emitted for them.
 export
@@ -256,7 +250,7 @@ checkSrcUses env meta seen nd = case nd.instr of
   InstTailCall _ nm => direct nm
   InstExtCall sid nm => fixed (externalModes sid nm (length nd.src))
   InstJump target => jump target
-  InstMemoForce MemoShared _ => pure ()
+  InstMemoForce _ => pure ()
   InstReturn => forEachST nd.src (\u => candidate u (\gs => do
     d <- testBitST meta.destructed u
     unlessST d (enqueueClear env gs)))

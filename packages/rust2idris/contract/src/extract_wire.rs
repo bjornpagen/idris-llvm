@@ -34,6 +34,8 @@ pub struct ProbeItemRequest {
 /// Complete report emitted by the extractor on successful compilation of the probe crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {
+    pub cpu: String,
+    pub features: String,
     pub has_panic_impl: bool,
     pub rustc_version: String,
     pub target_llvm: String,
@@ -172,6 +174,8 @@ pub struct ExtractedArgAbi {
 /// Wrapper ABI verification report collected by compiling the generated wrapper crate itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrapperVerifyReport {
+    pub cpu: String,
+    pub features: String,
     pub rustc_version: String,
     pub target_llvm: String,
     pub target_data_layout: String,

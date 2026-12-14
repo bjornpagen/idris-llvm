@@ -165,13 +165,15 @@ data HoleState
   | HoleFilled Val
   | HoleTaken
 
-||| Lazy suspension state.
+||| A region number belongs to the creator, even when the memo escapes.
 public export
-data MemoState
-  = MemoUneval RegionId (List Val)
+data MemoPayload
+  = MemoUneval FnGraph RegionId (List Val)
   | MemoEvaluating
   | MemoForced Val
-  | MemoDead
+
+public export
+data MemoState = MemoLive Nat MemoPayload | MemoDead
 
 public export
 data MachineFault
@@ -418,6 +420,13 @@ refillSlot h a idx newVal =
             Just slots' => Right ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
         Just (SlotVal _) => Left (FaultTypeError "refillSlot on non-vacated slot")
 
+liveMemo : Addr -> Heap -> Either MachineFault (Nat, MemoPayload)
+liveMemo a h = case lookup a h.memos of
+  Nothing => Left (FaultMissingEntity ("memo@" ++ show a))
+  Just MemoDead => Left (FaultUseAfterFree a)
+  Just (MemoLive Z _) => Left (FaultBadFreeCount a 0)
+  Just (MemoLive rc payload) => Right (rc, payload)
+
 public export
 dupVal : Val -> Heap -> Either MachineFault Heap
 dupVal (VCell a) h =
@@ -438,6 +447,10 @@ dupVal (VArray a _) h =
       Right ({ arrays := setAssoc a (ArrLive (S rc) slots) h.arrays
              , rcOpsCount := S h.rcOpsCount
              } h)
+dupVal (VMemo a) h = do
+  (rc, payload) <- liveMemo a h
+  Right ({ memos := setAssoc a (MemoLive (S rc) payload) h.memos
+         , rcOpsCount := S h.rcOpsCount } h)
 dupVal _ h = Right h
 
 public export
@@ -454,6 +467,7 @@ isUniqueVal (VArray a _) h =
     Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
     Just ArrDead => Left (FaultUseAfterFree a)
     Just (ArrLive rc _) => Right (rc == 1)
+isUniqueVal (VMemo a) h = map ((== 1) . fst) (liveMemo a h)
 isUniqueVal _ _ = Right False
 
 ||| Atomic Perceus `OpReset`: sole producer of non-null `VToken`.
@@ -577,14 +591,24 @@ dropValBounded (S bound) DropFull (VHole ha) h =
   case lookup ha h.holes of
     Just (HoleFilled v) => dropValBounded bound DropFull v h
     _ => Right h
-dropValBounded (S _) _ (VMemo a) h =
+dropValBounded (S bound) kind (VMemo a) h =
   case lookup a h.memos of
-    Nothing => Right h
+    Nothing => Left (FaultMissingEntity ("memo@" ++ show a))
     Just MemoDead => Left (FaultDoubleFree a)
-    Just _ =>
-      Right ({ memos := setAssoc a MemoDead h.memos
-             , liveAllocCount := minus h.liveAllocCount 1
-             } h)
+    Just (MemoLive Z _) => Left (FaultBadFreeCount a 0)
+    Just (MemoLive 1 payload) => do
+      when (kind == DropUnshare) (Left (FaultUnshareOnUnique a))
+      let released = { memos := setAssoc a MemoDead h.memos
+                     , liveAllocCount := minus h.liveAllocCount 1
+                     , rcOpsCount := S h.rcOpsCount } h
+      case payload of
+        MemoUneval _ _ caps => dropListBounded bound caps released
+        MemoForced v => dropValBounded bound DropFull v released
+        MemoEvaluating => Right released
+    Just (MemoLive (S (S k)) payload) => do
+      when (kind == DropUniqueDeep) (Left (FaultBadFreeCount a (S (S k))))
+      Right ({ memos := setAssoc a (MemoLive (S k) payload) h.memos
+             , rcOpsCount := S h.rcOpsCount } h)
 dropValBounded (S _) _ _ h = Right h
 
 public export
@@ -875,23 +899,27 @@ initialSlot t = case scalarStorage t of
   Nothing => SlotVacated
 
 allocateSlots : Ty -> Integer -> Either MachineFault (List ArraySlot)
-allocateSlots (TIORef _) 1 = Right [SlotVacated]
-allocateSlots (TIORef _) _ = Left (FaultTypeError "IORef allocation requires one slot")
 allocateSlots TBuffer n = Right (replicate (cast n) (SlotVal (VBits W8 Unsigned 0)))
 allocateSlots (TIOArray t) n = Right (replicate (cast n) (initialSlot t))
 allocateSlots (TLArray _ t) n = Right (replicate (cast n) (initialSlot t))
 allocateSlots _ _ = Left (FaultTypeError "invalid array allocation")
 
-slotAccess : Addr -> Integer -> BufferAction Val -> Heap -> Either MachineFault (Val, Heap)
-slotAccess a i action h =
+slotAccess : Addr -> Integer -> BufferAccess Val -> Heap -> Either MachineFault (Val, Heap)
+slotAccess a i access h =
   if i < 0 then Left (FaultOutOfBounds a i)
-  else case action of
+  else case access.action of
     ReadCell => map (, h) (readArraySlot a i h)
     WriteCell val => do
-      (rc, slots) <- liveSlots a h
+      -- Retain even on self-assignment. Only exchange moves the old owner out.
+      let managed = isManagedTy access.elementTy
+      held <- if managed then dupVal val h else Right h
+      (rc, slots) <- liveSlots a held
       Just updated <- pure (listSet (cast i) (SlotVal val) slots)
         | Nothing => Left (FaultOutOfBounds a i)
-      Right (VUnit, { arrays := setAssoc a (ArrLive rc updated) h.arrays } h)
+      let stored = { arrays := setAssoc a (ArrLive rc updated) held.arrays } held
+      case (if managed then listGet (cast i) slots else Nothing) of
+        Just (SlotVal old) => map (VUnit,) (dropVal DropFull old stored)
+        _ => Right (VUnit, stored)
     ExchangeCell _ _ val => exchangeSlot h a (cast i) val
 
 -- The byte span is validated as a whole before replacing any of it.
@@ -933,7 +961,7 @@ evalAccess access h = case access.address of
   ExtentOf (VArray a LinearStorage) => do
     (_, slots) <- liveSlots a h
     Right (VBits W64 Signed (cast (length slots)), h)
-  RefCell (VArray a LinearStorage) => slotAccess a 0 access.action h
+  RefCell (VArray a LinearStorage) => slotAccess a 0 access h
   LinearSlot (VArray a LinearStorage) idx => indexed a idx
   IOSlot (VArray a LinearStorage) idx => indexed a idx
   ByteOffset (VArray a LinearStorage) idx => do
@@ -944,7 +972,7 @@ evalAccess access h = case access.address of
     indexed : Addr -> Val -> Either MachineFault (Val, Heap)
     indexed a idx = do
       i <- asIndex idx
-      slotAccess a i access.action h
+      slotAccess a i access h
 
 denseShape : List Integer -> ArrayLayout
 denseShape es = Strided 0 (snd (foldl step (1, []) (reverse es)))
@@ -1146,6 +1174,29 @@ mutual
         Right acc1 => evalIndexed fuel prog fg body (advance point) env h1 step acc1
       other => Left other
 
+  -- Evaluation transfers the captures to the body. The cache owns the
+  -- result and every observer receives a separate credit, including the first.
+  evalMemo : Nat -> List FnGraph -> Addr -> Loc -> Heap -> Either EvalOutcome (Val, Heap)
+  evalMemo fuel prog a loc h = do
+    Right (rc, payload) <- pure (liveMemo a h) | Left f => Left (OutFault f h)
+    case payload of
+      MemoEvaluating =>
+        let failed = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
+        in Left (OutCrashed CrashSuspensionForcedItself loc failed)
+      MemoForced v => observe v h
+      MemoUneval creator body caps =>
+        let busy = { memos := setAssoc a (MemoLive rc MemoEvaluating) h.memos } h
+        in case evalRegion fuel prog creator body caps [] busy of
+          OutReturned v hp => do
+            Right (count, _) <- pure (liveMemo a hp) | Left f => Left (OutFault f hp)
+            observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) hp.memos } hp)
+          other => Left other
+    where
+      observe : Val -> Heap -> Either EvalOutcome (Val, Heap)
+      observe v hp = case dupVal v hp of
+        Left f => Left (OutFault f hp)
+        Right retained => Right (v, retained)
+
   evalStmts : Nat -> List FnGraph -> FnGraph -> List UOpId -> ValEnv -> Heap ->
               Either EvalOutcome (ValEnv, Heap)
   evalStmts Z _ _ _ _ h = Left (OutFault FaultOutOfFuel h)
@@ -1221,6 +1272,13 @@ mutual
                   other => Left other
               Right _ => Left (OutFault (FaultTypeError "apply expects closure") h)
           InstAlloc AllocBuilder => evalStmts fuel prog fg rest (setVal nd (VBuilder "") env) h
+          InstAlloc AllocIORef => do
+            Right (values, env1) <- pure (demandVals nodeBound fg nd.src env h)
+              | Left f => Left (OutFault f h)
+            let [v] = values | _ => Left (OutFault (FaultTypeError "IORef expects an initializer") h)
+            Right retained <- pure (dupVal v h) | Left f => Left (OutFault f h)
+            let (a, h1) = allocArray [v] retained
+            evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
           InstAlloc _ =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
@@ -1278,42 +1336,17 @@ mutual
               Right (caps, env1) =>
                 let a = h.nextAddr
                     h1 = { nextAddr := S a
-                         , memos := (a, MemoUneval memoR caps) :: h.memos
+                         , memos := (a, MemoLive 1 (MemoUneval fg memoR caps)) :: h.memos
                          , liveAllocCount := S h.liveAllocCount
                          , allocsMade := S h.allocsMade
                          } h
                 in evalStmts fuel prog fg rest (setVal nd (VMemo a) env1) h1
-          InstMemoForce mode _ =>
+          InstMemoForce loc =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right ([VMemo a], env1) =>
-                case lookup a h.memos of
-                  Nothing => Left (OutFault (FaultMissingEntity ("memo@" ++ show a)) h)
-                  Just MemoDead => Left (OutFault (FaultUseAfterFree a) h)
-                  Just MemoEvaluating =>
-                    let loc = MkLoc "<memo>" 0 0
-                        hC = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
-                    in Left (OutCrashed CrashSuspensionForcedItself loc hC)
-                  Just (MemoForced v) =>
-                    let h1 = case mode of
-                          MemoShared => h
-                          MemoConsume => { memos := setAssoc a MemoDead h.memos
-                                         , liveAllocCount := minus h.liveAllocCount 1
-                                         } h
-                    in evalStmts fuel prog fg rest (setVal nd v env1) h1
-                  Just (MemoUneval memoR caps) =>
-                    let hBlack = { memos := setAssoc a MemoEvaluating h.memos } h
-                    in case evalRegion fuel prog fg memoR caps env1 hBlack of
-                      OutCrashed c l hC => Left (OutCrashed c l hC)
-                      OutExited code hE => Left (OutExited code hE)
-                      OutFault f hF => Left (OutFault f hF)
-                      OutReturned v h2 =>
-                        let h3 = case mode of
-                              MemoShared => { memos := setAssoc a (MemoForced v) h2.memos } h2
-                              MemoConsume => { memos := setAssoc a MemoDead h2.memos
-                                             , liveAllocCount := minus h2.liveAllocCount 1
-                                             } h2
-                        in evalStmts fuel prog fg rest (setVal nd v env1) h3
+              Right ([VMemo a], env1) => do
+                (v, h1) <- evalMemo fuel prog a loc h
+                evalStmts fuel prog fg rest (setVal nd v env1) h1
               Right _ => Left (OutFault (FaultTypeError "memo_force expects memo") h)
           InstShuffle _ =>
             case demandVals nodeBound fg nd.src env h of

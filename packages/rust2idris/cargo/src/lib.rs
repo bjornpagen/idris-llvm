@@ -7,6 +7,7 @@
 use r2i_contract::extract_wire::{
     ExtractMode, ProbeItemRequest, ProbeReport, ProbeRequest, WrapperVerifyReport,
 };
+use r2i_contract::ir::RuntimeProfile;
 use r2i_contract::{
     GenericArgSpec, ImportSpec, Manifest, PINNED_RUSTC_CHANNEL, PINNED_RUSTC_COMMIT, Refusal,
     RefusalReason, SealedContract, sha256_bytes, sha256_str,
@@ -20,6 +21,7 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct ToolchainPaths {
     pub rustc: PathBuf,
+    pub runtime: Option<Runtime>,
     pub cargo: PathBuf,
     pub rust_sysroot: PathBuf,
     pub rustc_host: String,
@@ -36,11 +38,89 @@ pub struct ConsumerCargoInfo {
     pub cargo_lock: PathBuf,
     pub cargo_lock_sha256: String,
     pub dependencies_toml: String,
-    pub target_triple: String,
-    pub cpu: String,
-    pub page_size_bytes: u64,
     cargo_toml_sha256: String,
     selected: BTreeSet<Package>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Runtime {
+    pub dir: PathBuf,
+    profile: RuntimeProfile,
+}
+
+fn runtime_profile(host: &str) -> Result<Runtime, Refusal> {
+    let problem = |what: String| {
+        Refusal::new(
+            what,
+            "runtime/rust-target",
+            RefusalReason::TargetMismatch,
+            "set IDRIS_LLVM_RUNTIME_DIR to the selected runtime from ./dev build",
+        )
+    };
+    let dir = std::env::var_os("IDRIS_LLVM_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| problem("no native runtime selected".into()))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| problem(format!("{}: {e}", dir.display())))?;
+    let path = dir.join("rust-target");
+    let bytes = std::fs::read(&path).map_err(|e| problem(format!("{}: {e}", path.display())))?;
+    let (triple, rt): (String, RuntimeProfile) =
+        serde_json::from_slice(&bytes).map_err(|e| problem(format!("{}: {e}", path.display())))?;
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    if triple != host
+        || !rt.page_size_bytes.is_power_of_two()
+        || !name(&rt.cpu)
+        || !rt
+            .features
+            .split(',')
+            .all(|f| f.strip_prefix(['+', '-']).is_some_and(name))
+    {
+        return Err(problem(format!(
+            "invalid Rust profile for {host} at {}",
+            path.display()
+        )));
+    }
+    Ok(Runtime { dir, profile: rt })
+}
+
+pub fn verify_runtime(contract: &SealedContract) -> Result<(), Refusal> {
+    let rt = runtime_profile(&contract.target.rust_triple)?;
+    if contract.target.runtime.as_ref() != Some(&rt.profile) {
+        return Err(Refusal::new(
+            "provider and selected runtime disagree on the Rust target",
+            rt.dir.display().to_string(),
+            RefusalReason::TargetMismatch,
+            "regenerate the provider for this runtime",
+        ));
+    }
+    Ok(())
+}
+
+impl ToolchainPaths {
+    // One rustc target for Cargo resolution, API discovery and each emitted
+    // leaf. An explicit target keeps these flags off procedural macros.
+    pub fn command(&self, verb: &str, extra: &str) -> Command {
+        let mut flags = extra.to_owned();
+        if let Some(Runtime { profile: rt, .. }) = &self.runtime {
+            flags.push_str(&format!(
+                " -Ctarget-cpu={} -Ctarget-feature={}",
+                rt.cpu, rt.features
+            ));
+        }
+        let mut command = Command::new(&self.cargo);
+        command
+            .args([verb, "--target", &self.rustc_host])
+            .env("RUSTC", &self.rustc)
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("RUSTFLAGS", flags);
+        command
+    }
 }
 
 // Cargo uses pkg_id in the unit graph and package_id in artifact messages.
@@ -82,9 +162,9 @@ impl Graph {
                 "resolve Cargo.toml and Cargo.lock together for this target before generating bindings",
             )
         };
-        let output = Command::new(&tc.cargo)
+        let output = tc
+            .command("build", "")
             .args([
-                "build",
                 "--offline",
                 "--locked",
                 "--release",
@@ -95,7 +175,6 @@ impl Graph {
             .arg(manifest)
             .arg("--package")
             .arg(name)
-            .env("RUSTC", &tc.rustc)
             .output()
             .map_err(|e| problem(e.to_string()))?;
         if !output.status.success() {
@@ -186,7 +265,7 @@ impl ConsumerCargoInfo {
 }
 
 /// Discover the pinned nightly Rust toolchain, LLVM 24 binaries, stock Idris 2, and Chez.
-pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
+pub fn discover_toolchain(repo_root: &Path, uses_runtime: bool) -> Result<ToolchainPaths, Refusal> {
     let local = std::env::var_os("IDRIS_LLVM_TOOLCHAIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo_root.join(".toolchain"));
@@ -238,6 +317,9 @@ pub fn discover_toolchain(repo_root: &Path) -> Result<ToolchainPaths, Refusal> {
     }
 
     Ok(ToolchainPaths {
+        runtime: uses_runtime
+            .then(|| runtime_profile(&rustc_host))
+            .transpose()?,
         rustc,
         cargo,
         rust_sysroot,
@@ -494,8 +576,6 @@ pub fn resolve_consumer_cargo(
             "check the dependency table in Cargo.toml",
         )
     })?;
-    let target_triple = tc.rustc_host.clone();
-    let (cpu, page_size_bytes) = target_defaults(&target_triple);
 
     Ok(ConsumerCargoInfo {
         selected,
@@ -504,22 +584,7 @@ pub fn resolve_consumer_cargo(
         cargo_lock,
         cargo_lock_sha256,
         dependencies_toml,
-        target_triple,
-        cpu,
-        page_size_bytes,
     })
-}
-
-fn target_defaults(triple: &str) -> (String, u64) {
-    if triple.contains("apple-darwin") && triple.starts_with("aarch64") {
-        ("apple-m1".to_owned(), 16384)
-    } else if triple.starts_with("aarch64") {
-        ("generic".to_owned(), 4096)
-    } else if triple.starts_with("x86_64") {
-        ("znver3".to_owned(), 4096)
-    } else {
-        ("generic".to_owned(), 4096)
-    }
 }
 
 fn dependency(
@@ -681,8 +746,8 @@ pub fn extract_and_seal(
     })?;
 
     let target_dir = work_dir.join("probe-target");
-    let output = Command::new(&tc.cargo)
-        .arg("build")
+    let output = tc
+        .command("build", "")
         .arg("--manifest-path")
         .arg(probe_dir.join("Cargo.toml"))
         .arg("--target-dir")
@@ -690,7 +755,6 @@ pub fn extract_and_seal(
         .arg("--offline")
         .arg("--release")
         .arg("--message-format=json")
-        .env("RUSTC", &tc.rustc)
         .env("RUSTC_WORKSPACE_WRAPPER", extractor_bin)
         .env("RUST_SYSROOT", &tc.rust_sysroot)
         .env("R2I_EXTRACT_REQUEST", &req_path)
@@ -739,9 +803,8 @@ pub fn extract_and_seal(
     SealedContract::seal(
         manifest,
         &report,
-        &consumer.target_triple,
-        &consumer.cpu,
-        consumer.page_size_bytes,
+        &tc.rustc_host,
+        tc.runtime.as_ref().map(|rt| rt.profile.clone()),
         consumer.cargo_lock_sha256.clone(),
         manifest_sha256,
     )
@@ -789,11 +852,9 @@ impl AdapterBuild<'_> {
         };
         std::fs::write(&req_path, request_json(&req)?).map_err(io)?;
         let output = command
-            .env("RUSTC", &self.tools.rustc)
             .env("RUST_SYSROOT", &self.tools.rust_sysroot)
             .env("RUSTC_WRAPPER", self.extractor)
             .env("RUSTC_WORKSPACE_WRAPPER", "")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env("R2I_WRAPPER_DIR", wrapper_dir.canonicalize().map_err(io)?)
             .env("R2I_EXTRACT_REQUEST", &req_path)
             .env("R2I_EXTRACT_OUTPUT", &out_path)
@@ -814,6 +875,11 @@ impl AdapterBuild<'_> {
         let report: WrapperVerifyReport = serde_json::from_slice(&bytes)
             .map_err(|e| problem(format!("invalid ABI report from `{crate_name}`: {e}")))?;
         if report.target_llvm != self.contract.target.llvm_target
+            || !RuntimeProfile::matches(
+                self.contract.target.runtime.as_ref(),
+                &report.cpu,
+                &report.features,
+            )
             || report.target_data_layout != self.contract.target.data_layout
             || report.rustc_version != self.contract.rustc_version
         {

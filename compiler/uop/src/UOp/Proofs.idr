@@ -1600,11 +1600,6 @@ wireCrashRoundtrip CrashPremiseFalse           = Refl
 wireCrashRoundtrip CrashUserMessage            = Refl
 
 public export
-wireMemoRoundtrip : (m : MemoMode) -> memoModeFromCode (memoModeCode m) = Just m
-wireMemoRoundtrip MemoShared  = Refl
-wireMemoRoundtrip MemoConsume = Refl
-
-public export
 wireAxisRoundtrip : (a : AxisKind) -> axisKindFromCode (axisKindCode a) = Just a
 wireAxisRoundtrip AxisLoop   = Refl
 wireAxisRoundtrip AxisUnroll = Refl

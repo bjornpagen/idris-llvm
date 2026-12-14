@@ -7,10 +7,10 @@
 use r2i_cargo::AdapterBuild;
 use r2i_contract::native::imports;
 use r2i_contract::{
-    EffectProfile, MemAccess, NativeDescriptor, Refusal, RefusalReason,
+    EffectProfile, HostKind, MemAccess, NativeDescriptor, Refusal, RefusalReason,
     WrapperVerifyReport,
 };
-use r2i_rust::{generate_native_leaf_crate, generate_native_staticlib_crate};
+use r2i_rust::{generate_adapter, generate_native_staticlib_crate};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 mod frames;
@@ -41,7 +41,7 @@ pub fn build_native_artifacts(
         std::fs::create_dir_all(d).map_err(io_fail)?;
     }
 
-    let leaf = generate_native_leaf_crate(contract, dependencies_toml)?;
+    let leaf = generate_adapter(contract, dependencies_toml, HostKind::NativeIdrisLlvm)?;
     std::fs::write(leaf_dir.join("Cargo.toml"), &leaf.cargo_toml).map_err(io_fail)?;
     std::fs::copy(consumer_lock, leaf_dir.join("Cargo.lock")).map_err(io_fail)?;
     std::fs::write(leaf_src.join("lib.rs"), &leaf.lib_rs).map_err(io_fail)?;
@@ -53,17 +53,11 @@ pub fn build_native_artifacts(
     std::fs::copy(consumer_lock, static_dir.join("Cargo.lock")).map_err(io_fail)?;
     std::fs::write(static_src.join("lib.rs"), &top.lib_rs).map_err(io_fail)?;
 
-    let rustflags = format!(
-        "-Dwarnings -Cembed-bitcode=yes -Ctarget-cpu={} -Ccodegen-units=1 -Cpanic=abort",
-        contract.target.cpu
+    let mut command = tools.command(
+        "rustc",
+        "-Dwarnings -Cembed-bitcode=yes -Ccodegen-units=1 -Cpanic=abort",
     );
-    let mut command = Command::new(&tools.cargo);
-    // Cargo also builds executable build scripts and procedural macros.
-    // An explicit target confines bitcode and abort semantics to the library.
     command
-        .arg("rustc")
-        .arg("--target")
-        .arg(&contract.target.rust_triple)
         .arg("--manifest-path")
         .arg(static_dir.join("Cargo.toml"))
         .arg("--target-dir")
@@ -77,16 +71,15 @@ pub fn build_native_artifacts(
         .arg("--")
         .arg("-Clto=fat")
         .arg("-Clinker-plugin-lto")
-        .arg("-Zllvm-module-flag=ThinLTO:u32:1:override")
-        .env("RUSTFLAGS", &rustflags);
+        .arg("-Zllvm-module-flag=ThinLTO:u32:1:override");
     let report = build.compile(&mut command, &leaf.crate_name, &leaf_dir, &cargo_target)?;
 
-    let archive_name = format!("lib{}.a", top.lib_stem);
+    let archive_name = format!("lib{}.a", top.crate_name);
     let built_archive =
         cargo_target.join(&contract.target.rust_triple).join("release").join(&archive_name);
     let staged_archive = native_dir.join(&archive_name);
-    let bc_path = bc_dir.join(format!("{}.bc", top.lib_stem));
-    compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top.lib_stem)?;
+    let bc_path = bc_dir.join(format!("{}.bc", top.crate_name));
+    compose(&tools.llvm_bin, &built_archive, &staged_archive, &bc_path, &top.crate_name)?;
     let leaves: Vec<_> = contract.leaves().collect();
     let (mut stack_facts, reactor) =
         frames::inspect(&tools.llvm_bin, &bc_path, &cargo_target, &contract.target, &leaves)?;

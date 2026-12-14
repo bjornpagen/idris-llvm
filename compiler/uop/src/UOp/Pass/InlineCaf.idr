@@ -222,7 +222,7 @@ wrapCaf fg0 =
       fId     = S mId
       rId     = S fId
       mNd     = (mkStmtNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))).node
+      fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0))).node
       rNd     = (mkTermNode rId 0 TUnit newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
@@ -231,7 +231,7 @@ wrapCaf fg0 =
   in { root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg2
 
 ||| Wrap pure multi-call / in-loop 0-parameter work-doing CAFs in a shared
-||| `OpMemoDelay True` + `OpMemoForce MemoShared` thunk.
+||| `OpMemoDelay True` + `OpMemoForce` thunk.
 public export
 memoizePureCafs : TypeEnv -> UIRModule -> (UIRModule, Nat)
 memoizePureCafs tenv mod =

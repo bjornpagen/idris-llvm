@@ -9,7 +9,7 @@ use r2i_cargo::{
 };
 use r2i_contract::{
     CONTRACT_SCHEMA_VERSION, ContractReceipt, HostKind, Manifest, Refusal, RefusalReason,
-    ReturnContract, SealedContract, sha256_bytes,
+    SealedContract, sha256_bytes,
 };
 use r2i_host_native::build_native_artifacts;
 use r2i_host_upstream::{build_hosted_owner, build_upstream_chez};
@@ -41,8 +41,8 @@ fn run(args: &[String]) -> Result<(), Refusal> {
         return Ok(());
     };
     match cmd {
-        "generate" => cmd_generate(&args[1..]),
-        "inspect" => cmd_inspect(&args[1..]),
+        "generate" => cmd_prepare(&args[1..], false),
+        "inspect" => cmd_prepare(&args[1..], true),
         "verify" => cmd_verify(&args[1..]),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -63,7 +63,7 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20 rust2idris generate --manifest <RustImports.toml> --out <dir> [--host chez|native|both]\n\
-         \x20 rust2idris inspect  --manifest <RustImports.toml>\n\
+         \x20 rust2idris inspect  --manifest <RustImports.toml> [--host chez|native|both]\n\
          \x20 rust2idris verify   --out <dir>"
     );
 }
@@ -96,73 +96,12 @@ fn extractor_cache(root: &Path) -> PathBuf {
         .join(".r2i-cache")
 }
 
-fn cmd_inspect(args: &[String]) -> Result<(), Refusal> {
-    let mut manifest_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--manifest" && i + 1 < args.len() {
-            manifest_path = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else {
-            return Err(Refusal::new(
-                format!("unexpected argument `{}`", args[i]),
-                "rust2idris inspect",
-                RefusalReason::InvalidManifest,
-                "usage: rust2idris inspect --manifest <RustImports.toml>",
-            ));
-        }
-    }
-    let manifest_path = manifest_path.ok_or_else(|| {
-        Refusal::new(
-            "missing required `--manifest <RustImports.toml>`",
-            "rust2idris inspect",
-            RefusalReason::InvalidManifest,
-            "pass `--manifest path/to/RustImports.toml`",
-        )
-    })?;
-
-    let (repo_root, tools_r2i_root) = locate_roots()?;
-    let tc = discover_toolchain(&repo_root)?;
-    let cache_dir = extractor_cache(&tools_r2i_root);
-    let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
-
-    let (manifest, manifest_sha) = read_selection(&manifest_path)?;
-    let consumer_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let consumer = resolve_consumer_cargo(consumer_dir, &tc)?;
-
-    let work_dir = std::path::absolute(&cache_dir)
-        .map_err(io_error)?
-        .join(format!("inspect-{}", std::process::id()));
-    std::fs::create_dir(&work_dir).map_err(io_error)?;
-    let res = extract_and_seal(
-        &manifest,
-        manifest_sha,
-        &consumer,
-        &tc,
-        &extractor,
-        &work_dir,
-    );
-    let _ = std::fs::remove_dir_all(&work_dir);
-    let contract = res?;
-
-    println!("module: {}", contract.module);
-    println!("contract_sha256: {}", contract.contract_sha256);
-    println!("rustc: {}", contract.rustc_version);
-    println!(
-        "target: {} (cpu={}, page={}B)",
-        contract.target.llvm_target, contract.target.cpu, contract.target.page_size_bytes
-    );
-    println!("data_layout: {}", contract.target.data_layout);
-    for op in &contract.operations {
-        println!(
-            "  - {} -> {} [resolved crate={}, def_hash={}]",
-            op.as_name, op.public_path, op.resolved_crate, op.def_path_hash
-        );
-    }
-    Ok(())
-}
-
-fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
+fn cmd_prepare(args: &[String], inspect: bool) -> Result<(), Refusal> {
+    let action = if inspect {
+        "rust2idris inspect"
+    } else {
+        "rust2idris generate"
+    };
     let mut manifest_path: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut host_sel = HostSelection::Both;
@@ -174,7 +113,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
                 manifest_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--out" if i + 1 < args.len() => {
+            "--out" if !inspect && i + 1 < args.len() => {
                 out_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
@@ -186,7 +125,7 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
                     other => {
                         return Err(Refusal::new(
                             format!("unsupported host `{other}`"),
-                            "rust2idris generate --host",
+                            action,
                             RefusalReason::InvalidManifest,
                             "choose `--host chez`, `--host native`, or `--host both`",
                         ));
@@ -197,9 +136,9 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
             other => {
                 return Err(Refusal::new(
                     format!("unexpected argument `{other}`"),
-                    "rust2idris generate",
+                    action,
                     RefusalReason::InvalidManifest,
-                    "usage: rust2idris generate --manifest <RustImports.toml> --out <dir> [--host chez|native|both]",
+                    "pass --manifest and optionally --host, with --out for generation",
                 ));
             }
         }
@@ -208,28 +147,65 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
     let manifest_path = manifest_path.ok_or_else(|| {
         Refusal::new(
             "missing required `--manifest <RustImports.toml>`",
-            "rust2idris generate",
+            action,
             RefusalReason::InvalidManifest,
             "pass `--manifest path/to/RustImports.toml`",
         )
     })?;
-    let out_dir = out_dir.ok_or_else(|| {
-        Refusal::new(
-            "missing required `--out <dir>`",
-            "rust2idris generate",
-            RefusalReason::InvalidManifest,
-            "pass `--out path/to/output-dir`",
-        )
-    })?;
-
     let (repo_root, tools_r2i_root) = locate_roots()?;
-    let tc = discover_toolchain(&repo_root)?;
-    let cache_dir = extractor_cache(&tools_r2i_root);
-    let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
-
     let (manifest, manifest_sha) = read_selection(&manifest_path)?;
     let consumer_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let owner = manifest
+        .imports
+        .iter()
+        .any(|op| op.driver == r2i_contract::manifest::Driver::Owner);
+    let tc = discover_toolchain(&repo_root, owner || host_sel != HostSelection::Chez)?;
+    let cache_dir = extractor_cache(&tools_r2i_root);
+    let extractor = ensure_extractor(&tc, &tools_r2i_root, &cache_dir)?;
     let consumer = resolve_consumer_cargo(consumer_dir, &tc)?;
+    if !inspect && out_dir.is_none() {
+        return Err(Refusal::new(
+            "missing required --out <dir>",
+            action,
+            RefusalReason::InvalidManifest,
+            "pass --out path/to/output-dir",
+        ));
+    }
+    let work_dir = std::path::absolute(&cache_dir)
+        .map_err(io_error)?
+        .join(format!("probe-{}", std::process::id()));
+    std::fs::create_dir(&work_dir).map_err(io_error)?;
+    let res = extract_and_seal(
+        &manifest,
+        manifest_sha,
+        &consumer,
+        &tc,
+        &extractor,
+        &work_dir,
+    );
+    let cleanup = std::fs::remove_dir_all(&work_dir);
+    let contract = res?;
+    cleanup.map_err(io_error)?;
+    let Some(out_dir) = out_dir else {
+        println!("module: {}", contract.module);
+        println!("contract_sha256: {}", contract.contract_sha256);
+        println!("rustc: {}", contract.rustc_version);
+        println!("target: {}", contract.target.llvm_target);
+        if let Some(rt) = &contract.target.runtime {
+            println!(
+                "runtime: cpu={}, features={}, page={}B",
+                rt.cpu, rt.features, rt.page_size_bytes
+            );
+        }
+        println!("data_layout: {}", contract.target.data_layout);
+        for op in &contract.operations {
+            println!(
+                "  - {} -> {} [resolved crate={}, def_hash={}]",
+                op.as_name, op.public_path, op.resolved_crate, op.def_path_hash
+            );
+        }
+        return Ok(());
+    };
 
     let wanted_hosts = match host_sel {
         HostSelection::Chez => vec![HostKind::StockChez],
@@ -266,21 +242,6 @@ fn cmd_generate(args: &[String]) -> Result<(), Refusal> {
     })?;
 
     let build_res = (|| -> Result<ContractReceipt, Refusal> {
-        let probe_work = staging.join(".probe-work");
-        let contract = extract_and_seal(
-            &manifest,
-            manifest_sha,
-            &consumer,
-            &tc,
-            &extractor,
-            &probe_work,
-        )?;
-        std::fs::remove_dir_all(&probe_work).map_err(io_error)?;
-
-        let owner = contract
-            .operations
-            .iter()
-            .any(|op| matches!(op.returns, ReturnContract::Owner(_)));
         if owner && contract.has_panic_impl {
             return Err(Refusal::new(
                 "the shared owner driver requires a freestanding package",
@@ -538,17 +499,24 @@ fn verify_artifacts_on_disk(out_dir: &Path, receipt: &ContractReceipt) -> Result
         ));
     }
     let actual = inventory(out_dir)?;
-    if receipt.schema_version != CONTRACT_SCHEMA_VERSION || receipt.artifacts != actual {
+    let native = actual.contains_key("native/imports.r2i");
+    if receipt.schema_version != CONTRACT_SCHEMA_VERSION
+        || receipt.artifacts != actual
+        || native != receipt.hosts_built.contains(&HostKind::NativeIdrisLlvm)
+    {
         let mismatch = actual
             .keys()
             .chain(receipt.artifacts.keys())
             .find(|name| actual.get(*name) != receipt.artifacts.get(*name));
         return Err(Refusal::new(
-            "published files or schema differ from the generation receipt",
+            "published files, host or schema differ from the generation receipt",
             mismatch.map(String::as_str).unwrap_or("receipt.json"),
             RefusalReason::AbiMismatch,
             "regenerate the package from its manifest",
         ));
+    }
+    if native {
+        r2i_cargo::verify_runtime(&contract)?;
     }
     Ok(())
 }

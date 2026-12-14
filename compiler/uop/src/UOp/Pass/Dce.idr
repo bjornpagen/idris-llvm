@@ -58,7 +58,7 @@ isMustKeepStmt permit nd = case nd.instr of
   InstRange _ _ => True
   InstReduce _ _ => True
   InstApply => True
-  _ => opWritesMemory nd.op || not (canEliminate (nodeLocalEffects nd))
+  _ => retainsInSlot nd.instr || opWritesMemory nd.op || not (canEliminate (nodeLocalEffects nd))
 
 public export
 0 applyAlwaysKept : (permit : CallPermissions) ->

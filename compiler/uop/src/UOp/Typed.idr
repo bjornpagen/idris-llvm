@@ -388,7 +388,7 @@ data Region : (0 tenv : TypeEnv) ->
                Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftGuards gctx) retT ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SMemoForce : MemoMode -> (resTy : Ty) -> Var ctx (TMemo resTy) ->
+  SMemoForce : (resTy : Ty) -> Var ctx (TMemo resTy) ->
                Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 

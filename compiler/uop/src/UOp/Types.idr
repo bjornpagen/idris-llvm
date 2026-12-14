@@ -514,6 +514,13 @@ isManagedTy TChar        = False
 isManagedTy THandle      = False
 isManagedTy _            = True
 
+public export
+isStrictlyLinearTy : Ty -> Bool
+isStrictlyLinearTy TReuseTok    = True
+isStrictlyLinearTy (THolePtr _) = True
+isStrictlyLinearTy TBuilder     = True
+isStrictlyLinearTy _            = False
+
 ||| Orthogonal physical representation wrapper kept separate from logical ADTs.
 public export
 data Repr = RScalar | RCell | RColumnar | RPacked

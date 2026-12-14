@@ -191,11 +191,7 @@ lowerExternalHook cb fc HookArraySwap _ (tyTm :: arrTm :: iTm :: jTm :: rest) le
     (\_, [au, iu, ju], b => emitArrayAccess loc au iu (SwapSlots ju) b) b0
 lowerExternalHook cb fc HookNewIORef _ (tyTm :: valTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(valTm, elTy)])
-    (\elTy, [vu], b => do
-      let (one, ba) = emitConst (CBits W64 Signed 1) b
-      (ref, bb) <- emitAllocStmt (fcToLoc fc) one (TIORef elTy) ba
-      (_, bc) <- emitStoreRef (fcToLoc fc) ref vu bb
-      Right (ref, bc)) b0
+    (\elTy, [vu], b => emitAllocStmt (fcToLoc fc) vu (TIORef elTy) b) b0
 lowerExternalHook cb fc HookReadIORef _ (tyTm :: refTm :: rest) lenv expTy b0 =
   withElemIOVect cb fc tyTm (not (isNil rest)) lenv expTy (\elTy => [(refTm, TIORef elTy)])
     (\_, [ru], b => emitLoadRef (fcToLoc fc) ru b) b0

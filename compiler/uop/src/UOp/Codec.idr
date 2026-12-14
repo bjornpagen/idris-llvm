@@ -87,7 +87,7 @@ showOperands (InstCon sid cid hmask) =
 showOperands (InstField sid cid idx) = " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
 showOperands (InstLambda cid r) = " clos#" ++ show cid ++ " r" ++ show r
 showOperands (InstMemoDelay caf r) = (if caf then " caf r" else " r") ++ show r
-showOperands (InstMemoForce m l) = " ." ++ memoModeName m ++ "@" ++ show l
+showOperands (InstMemoForce l) = " @" ++ show l
 showOperands (InstArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
 showOperands (InstArrayView rk) = " rank=" ++ show rk
 showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r

@@ -453,8 +453,8 @@ mutual
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"
       InstMemoDelay _ _ => emitMemoDelay lowerSub fc nd srcs >>= bindVal fc uid
-      InstMemoForce mode loc => case srcs of
-        [v] => emitMemoForce emitCrashCall fc nd mode loc v >>= bindVal fc uid
+      InstMemoForce loc => case srcs of
+        [v] => emitMemoForce emitCrashCall fc nd loc v >>= bindVal fc uid
         _ => recordError ctx.mod "invalid memo operand"
       InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
       InstRange axis body => case srcs of
@@ -470,8 +470,8 @@ mutual
         bindVal fc uid unitVal
       InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
       InstAlloc kind => case srcs of
-        [n] => emitAlloc ctx nd kind n (checkArray fc) >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid allocation count"
+        [input] => emitAlloc ctx nd kind input (checkArray fc) >>= bindVal fc uid
+        _ => recordError ctx.mod "invalid allocation operands"
       InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid

@@ -130,15 +130,14 @@ mutual
   dropObjArray ctx val arrTy elTy = do
     whenST (isManagedTy elTy) $ do
       let lays = ctx.mod.layouts
-          eb = max (tyLayoutSize lays elTy) 1
-          al = max (alignBytes (tyLayoutAlign lays elTy)) 1
-      len <- loadAt ctx lI64 val 8 8; preBB <- getInsertBlock ctx
+          slot = slotLayout lays elTy
+      len <- loadAt ctx lI64 val cellHeaderBytes wordBytes; preBB <- getInsertBlock ctx
       condBB <- mkBB ctx "drop.oarr.cond"; bodyBB <- mkBB ctx "drop.oarr.body"; doneBB <- mkBB ctx "drop.oarr.done"
       emitBr ctx condBB; setInsertPoint ctx condBB
       (ivPhi, iv) <- createPhi ctx lI64 "drop.oarr.i"; addPhiIncoming ctx ivPhi (ci64 0) preBB
       lt <- emitICmp ctx "slt" iv len; emitCondBr ctx lt bodyBB doneBB; setInsertPoint ctx bodyBB
-      ep <- emitElemPtr ctx val iv eb (arrayHeaderBytes arrTy)
-      el <- loadAt ctx (llvmTy lays elTy) ep 0 al
+      ep <- emitElemPtr ctx val iv slot (arrayHeaderBytes arrTy)
+      el <- loadAt ctx (llvmTy lays elTy) ep 0 (slotAlign slot)
       emitDropIfNonNull ctx el elTy
       nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1); bEnd <- getInsertBlock ctx
       addPhiIncoming ctx ivPhi nxt bEnd; emitBr ctx condBB
@@ -187,12 +186,12 @@ mutual
             isL <- emitLastMaybeCellFast ctx val
             emitIfTrue ctx isL "drop.cell" $ case ty of
               TMemo _      => emitCallMemoDrop ctx val
-              TIORef el    =>
-                ifST (isManagedTy el)
-                  (do v <- loadAt ctx (llvmTy lays el) val 8 (max (alignBytes (tyLayoutAlign lays el)) 1)
-                      emitDropIfNonNull ctx v el
-                      emitFreeSized ctx val (8 + tyLayoutSize lays el))
-                  (freeTokCall ctx val)
+              TIORef el    => do
+                let slot = slotLayout lays el
+                whenST (isManagedTy el) $ do
+                  v <- loadAt ctx (llvmTy lays el) val cellHeaderBytes (slotAlign slot)
+                  emitDropIfNonNull ctx v el
+                emitFreeSized ctx val (refBytes slot)
               TIOArray el  => dropObjArray ctx val ty el
               TArray _ el  => dropObjArray ctx val ty el
               TLArray _ el => dropObjArray ctx val ty el

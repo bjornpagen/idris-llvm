@@ -11,6 +11,7 @@ import Data.List
 import Data.Nat
 import Linear.ST
 import UOp.Bits
+import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
@@ -663,7 +664,7 @@ tySize t = (tySizeAlign t).byteSize
 
 public export
 extentOffset : Nat -> Nat
-extentOffset axis = 16 + 8 * axis
+extentOffset axis = cellHeaderBytes + wordBytes * S axis
 
 ||| The length is also the extent for rank one. Higher ranks store
 ||| their extents after the count.
@@ -671,11 +672,22 @@ public export
 denseArrayHeader : Nat -> Nat
 denseArrayHeader rank = extentOffset (if rank > 1 then rank else 0)
 
-||| Even unit values occupy a byte slot.
+-- A dense array owns its dimensions. A linear array carries a count
+-- only when release must walk the element slots.
+public export
+arrayHeaderBytes : Ty -> Nat
+arrayHeaderBytes (TArray rank _) = denseArrayHeader rank
+arrayHeaderBytes (TLArray _ t) = if isManagedTy t then extentOffset 0 else cellHeaderBytes
+arrayHeaderBytes t = if hasStoredExtent t then extentOffset 0 else cellHeaderBytes
+
+public export
+allocationLimit : (headerBytes, elementBytes : Nat) -> Integer
+allocationLimit hdr bytes =
+  (9223372036854775807 - cast hdr) `div` cast (max 1 bytes)
+
 public export
 denseArrayLimit : (rank, elementBytes : Nat) -> Integer
-denseArrayLimit rank bytes =
-  (9223372036854775807 - cast (denseArrayHeader rank)) `div` cast (max 1 bytes)
+denseArrayLimit rank = allocationLimit (denseArrayHeader rank)
 
 public export
 tyAlign : Ty -> Align
@@ -712,6 +724,33 @@ layoutTySize tbl t = (layoutTySizeAlign tbl t).byteSize
 public export
 layoutTyAlign : LayoutTable -> Ty -> Align
 layoutTyAlign tbl t = (layoutTySizeAlign tbl t).align
+
+-- A zero-word field can be omitted in a constructor. An addressable
+-- reference or array slot instead holds the one-byte SSA value.
+public export
+record SlotLayout where
+  constructor MkSlotLayout
+  slotStride : Nat
+  slotAlignment : Align
+  0 nonEmpty : NonZero slotStride
+
+public export
+byteSlot : SlotLayout
+byteSlot = MkSlotLayout 1 A1 ItIsSucc
+
+public export
+slotLayout : LayoutTable -> Ty -> SlotLayout
+slotLayout lays el = case layoutTySizeAlign lays el of
+  MkSizeAlign 0 _ => byteSlot
+  MkSizeAlign (S n) al => MkSlotLayout (S n) al ItIsSucc
+
+public export
+slotAlign : SlotLayout -> Nat
+slotAlign slot = alignBytes slot.slotAlignment
+
+public export
+refBytes : SlotLayout -> Nat
+refBytes slot = cellHeaderBytes + slot.slotStride
 
 public export
 isHeapDmpPtrWithReprs : (Nat -> Maybe SumRepr) -> Ty -> Bool

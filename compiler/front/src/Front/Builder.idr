@@ -280,6 +280,20 @@ export
 tyOfNode : FnBuilder -> UOpId -> Maybe Ty
 tyOfNode b uid = bindingTy <$> binding b uid
 
+-- A call between a witness and this import could split them into separate
+-- continuations. Reuse only an adjacent extent or extent-and-guard pair.
+export
+establishedPrefix : FnBuilder -> UOpId -> UOpId -> Bool
+establishedPrefix b buf n = case b.current.stepsRev of
+  [] => False
+  last :: older => last == n && bufferPrefix (recent (head' older)) buf n
+  where
+    recent : Maybe UOpId -> UOpId -> Maybe UOpNode
+    recent prior u = do
+      guard (n == u || prior == Just u)
+      Defined nd <- binding b u | _ => Nothing
+      Just nd
+
 operandTypes : FnBuilder -> List UOpId -> Either RegionError (List Ty)
 operandTypes b = traverse (\u => maybe (Left (ErrMissingValue u)) Right (tyOfNode b u))
 
@@ -595,15 +609,16 @@ emitImport loc imports leaf = emitExternal loc imports rustImportId leaf.symbol 
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitAllocStmt loc cnt ty b = do
+emitAllocStmt loc input ty b = do
   kind <- case ty of
     TBuffer => Right AllocBuffer
     TIORef _ => Right AllocIORef
     TIOArray _ => Right AllocIOArray
     _ => Left (badOperand loc ("unsupported allocation of " ++ show ty))
-  ts <- atSite loc (operandTypes b [cnt])
-  unless (allocTypesOk kind ts ty) $ Left (badOperand loc "allocation expects an i64 count")
-  pure (emitStmt (InstAlloc kind) ty [cnt] b)
+  ts <- atSite loc (operandTypes b [input])
+  unless (allocTypesOk kind ts ty) $
+    Left (badOperand loc ("invalid allocation operand " ++ show ts ++ " for " ++ show ty))
+  pure (emitStmt (InstAlloc kind) ty [input] b)
 
 access : Loc -> Instruction -> Ty -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 access loc op ty ids b = do
@@ -705,7 +720,7 @@ export
 emitMemoForce : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, Ty, FnBuilder)
 emitMemoForce loc thunk b = do
   Just (TMemo ty) <- pure (tyOfNode b thunk) | _ => Left (badOperand loc "force expects a delayed value")
-  let (u, next) = emitStmt (InstMemoForce MemoShared loc) ty [thunk] b
+  let (u, next) = emitStmt (InstMemoForce loc) ty [thunk] b
   pure (u, ty, next)
 
 public export

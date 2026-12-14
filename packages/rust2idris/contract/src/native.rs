@@ -243,8 +243,7 @@ impl SealedContract {
             ("resCopy", vec![Shared, Receipt], i),
             ("resScalarBits", vec![Shared], Output::Scalar(AbiScalar::U64)),
             ("resScalarDouble", vec![Shared], Output::Scalar(AbiScalar::F64)),
-            ("resTakeHandle", vec![Owned], Output::Owned),
-            ("resFree", vec![Owned], Output::Unit),
+            ("resFree", vec![Owned], i),
         ]
         .into_iter()
         .map(move |(name, args, result)| Call {
@@ -259,15 +258,6 @@ impl SealedContract {
         let mut calls: Vec<_> = self.leaves().map(|leaf| leaf.call()).collect();
         if self.needs_owned_result() {
             calls.extend(self.owned_helpers());
-        }
-        for h in self.handles.iter().filter(|h| h.owner_type.is_none()) {
-            let name = format!("drop{}", h.name);
-            calls.push(Call {
-                symbol: self.symbol(&name),
-                name,
-                args: vec![Transport::Owned],
-                result: Output::Scalar(AbiScalar::I64),
-            });
         }
         calls
     }

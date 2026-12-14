@@ -175,39 +175,22 @@ emitFrameOp ctx nd srcs = do
       p <- emitCall ctx CCC lPtr fn args
       emitCastInst ctx "ptrtoint" p lI64
 
-elemBytesForAlloc : LayoutTable -> Ty -> Nat
-elemBytesForAlloc _    TBuffer        = 1
-elemBytesForAlloc lays (TArray _ el)  = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TLArray _ el) = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TIORef el)    = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TIOArray el)  = max (tyLayoutSize lays el) 1
-elemBytesForAlloc _    _              = 1
-
-needsZeroInit : Ty -> Bool
-needsZeroInit TBuffer      = True
-needsZeroInit (TIORef _)   = True
-needsZeroInit (TIOArray _) = True
-needsZeroInit t            = isObjectArrayTy t
-
-public export emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal ->
-                          (LlvmVal -> ST s ()) -> ST s LlvmVal
-emitAlloc ctx nd ak countVal require = do
+export
+emitSequence : EmitCtx s -> UOpNode -> AllocKind -> SlotLayout -> LlvmVal ->
+               (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitSequence ctx nd ak slot countVal require = do
   let hdrBytes = arrayHeaderBytes nd.ty
-      storesLen = hdrBytes >= 16
-      eb = elemBytesForAlloc ctx.mod.layouts nd.ty
-  safeCount <- case nd.ty of
-    TIOArray _ => clampNonNeg countVal
-    TBuffer    => clampNonNeg countVal
-    TIORef _   => pure (ci64 1)
-    _          => pure countVal
+      storesLen = hdrBytes > cellHeaderBytes
+      eb = slot.slotStride
+  safeCount <- ifST (hasStoredExtent nd.ty) (clampNonNeg countVal) (pure countVal)
   -- Check the count before forming either the byte product or the total.
-  let limit = (9223372036854775807 - cast hdrBytes) `div` the Integer (cast eb)
+  let limit = allocationLimit hdrBytes eb
   valid <- emitICmp ctx "ule" safeCount (ci64Signed limit)
   require valid
   case (ak == AllocLocal && not storesLen, asConstInt safeCount) of
     (True, Just n) =>
       ifST (n >= 0 && n <= limit)
-        (emitEntryAlloca ctx "local.buf" (LArray (hdrBytes + the Nat (cast n) * eb) lI8) 8)
+        (emitEntryAlloca ctx "local.buf" (LArray (hdrBytes + the Nat (cast n) * eb) lI8) wordBytes)
         (emitHeapAlloc ak hdrBytes storesLen eb safeCount)
     _ => emitHeapAlloc ak hdrBytes storesLen eb safeCount
   where
@@ -222,9 +205,31 @@ emitAlloc ctx nd ak countVal require = do
       cell <- emitAllocCell ctx totBytes
       let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
       storeBufferHeader ctx cell rc
-      whenST storesLen (storeInv ctx safeCount cell 8 8)
-      whenST (nd.op /= OpArrayBuild && needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
+      whenST storesLen $ do
+        storeInv ctx safeCount cell cellHeaderBytes wordBytes
+        unlessST (nd.op == OpArrayBuild) $ do
+          p <- gep8 ctx cell hdrBytes
+          emitMemSetZero ctx p payload wordBytes
       pure cell
+
+public export
+emitAlloc : EmitCtx s -> UOpNode -> AllocKind -> LlvmVal ->
+            (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitAlloc ctx nd ak input require =
+  let lays = ctx.mod.layouts
+      sequenceOf = \slot => emitSequence ctx nd ak slot input require
+  in case nd.ty of
+    TIORef el => do
+      let slot = slotLayout lays el
+      cell <- emitAllocCell ctx (ci64 (refBytes slot))
+      storeBufferHeader ctx cell 1
+      emitDup ctx input el
+      storeAt ctx input cell cellHeaderBytes (slotAlign slot)
+      pure cell
+    TBuffer      => sequenceOf byteSlot
+    TIOArray el  => sequenceOf (slotLayout lays el)
+    TLArray _ el => sequenceOf (slotLayout lays el)
+    _            => failEmitVal ctx "invalid allocation type"
 
 -- Keep the typed operand and LLVM value paired until the access has
 -- determined which one is the address, index and replacement value.
@@ -240,14 +245,14 @@ slotAddress : EmitCtx s -> BufferAccess LlvmVal -> ST s (LlvmVal, Nat)
 slotAddress ctx access = do
   let t = access.elementTy
       lays = ctx.mod.layouts
-      stride = max (tyLayoutSize lays t) 1
-      align = alignBytes (tyLayoutAlign lays t)
+      slot = slotLayout lays t
+      align = slotAlign slot
   case access.address of
-    ExtentOf obj => do p <- gep8 ctx obj 8; pure (p, 8)
-    RefCell ref => do p <- gep8 ctx ref 8; pure (p, align)
-    LinearSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
-    IOSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TIOArray t)); pure (p, align)
-    ByteOffset buf i => do p <- emitElemPtr ctx buf i 1 (arrayHeaderBytes TBuffer); pure (p, 1)
+    ExtentOf obj => do p <- gep8 ctx obj cellHeaderBytes; pure (p, wordBytes)
+    RefCell ref => do p <- gep8 ctx ref cellHeaderBytes; pure (p, align)
+    LinearSlot buf i => do p <- emitElemPtr ctx buf i slot (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
+    IOSlot buf i => do p <- emitElemPtr ctx buf i slot (arrayHeaderBytes (TIOArray t)); pure (p, align)
+    ByteOffset buf i => do p <- emitElemPtr ctx buf i byteSlot (arrayHeaderBytes TBuffer); pure (p, 1)
 
 public export
 emitBufferAccess : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
