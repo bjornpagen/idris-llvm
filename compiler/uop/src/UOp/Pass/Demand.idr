@@ -3,7 +3,6 @@
 ||| Whole-program observations shared by specialization and return routing.
 module UOp.Pass.Demand
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -15,6 +14,7 @@ import UOp.Op
 import UOp.Pass.DefuncGraph
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
+import UOp.Pass.STTables
 import UOp.Types
 import UOp.Wire
 
@@ -30,8 +30,11 @@ data DropOrder = SilentDrops | ObservableDrops
 export
 dropOrder : TypeEnv -> SM.SortedMap Nat Bool -> UIRModule -> DropOrder
 dropOrder env drops m =
-  if any (\f => any (hasEffectfulDropWithMap env drops . (.ty)) f.nodes) m.fns
+  if any (\f => any (observable . (.ty)) f.nodes || any (any (observable . argTy) . args) f.regions) m.fns
      then ObservableDrops else SilentDrops
+  where
+    observable : Ty -> Bool
+    observable = hasEffectfulDropWithMap env drops
 
 -- The compiler calls a retained leaf through a known signature. Its
 -- parameters must survive even when unused, but their ownership can
@@ -99,8 +102,7 @@ soleConsumer (Observed _ uses) name = case SM.lookup name uses of
 public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
-                      isMapRoot f.fnName || isAtRoot f.fnName ||
-                      any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes
+                      isMapRoot f.fnName || isAtRoot f.fnName || isGpuKernelFn f
 
 -- Every decision uses names, never node ids that compaction could renumber.
 -- Recompute after topology changes. A retained interface can never become
@@ -186,11 +188,11 @@ checkWrapperUsesST : STTable s Ty -> Demands -> FnGraph -> ST s ()
 checkWrapperUsesST tbl demands fg = do
   let internal = privateBoundary demands fg.fnName
   checkWrapperTyST tbl internal fg.retTy
-  forEachST fg.params (\(t, m) => checkWrapperTyST tbl (internal && m == Owned) t)
-  nodes <- loadNodeTableST fg.nodes
+  forEachST fg.regions (\r => forEachST r.args (\a =>
+    checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned && a.argFlags == 0) a.argTy))
+  defs <- definitionTableST fg
   forEachST fg.nodes (\nd => do
     let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of
-          (0, InstParam _ Owned, []) => (nd.home == fg.root, False)
           (0, InstCall _ _, _)       => (True, True)
           (0, InstTailCall _ _, _)   => (False, True)
           (0, InstReturn, [_])       => (False, True)
@@ -199,8 +201,8 @@ checkWrapperUsesST tbl demands fg = do
           _                          => (False, False)
     checkWrapperTyST tbl produces nd.ty
     unlessST consumes (forEachST nd.src (\u => do
-      Just src <- lookupST nodes u | Nothing => pure ()
-      case src.ty of TSum sid => deleteST tbl sid; _ => pure ())))
+      Just src <- lookupST defs u | Nothing => pure ()
+      case defTy src of TSum sid => deleteST tbl sid; _ => pure ())))
 
 scalarTyST : STTable s Ty -> Ty -> ST s Ty
 scalarTyST tbl t@(TSum sid) = map (fromMaybe t) (lookupST tbl sid)
@@ -209,11 +211,16 @@ scalarTyST _ t = pure t
 unboxFnST : STTable s Ty -> FnGraph -> ST s (Either String FnGraph)
 unboxFnST tbl fg = do
   ret <- scalarTyST tbl fg.retTy
-  ps <- mapListST (\(t, m) => do t' <- scalarTyST tbl t; pure (t', m)) fg.params
-  let typed = withGraphSig ps ret fg
-  uses <- anyListST (\nd => case nd.ty of TSum sid => containsST tbl sid; _ => pure False) fg.nodes
+  rs <- mapListST (\r => ifST (r.rgnId /= fg.root) (pure r) (do
+    ps <- mapListST (\a => do t <- scalarTyST tbl a.argTy; pure ({ argTy := t } a)) r.args
+    pure ({ args := ps } r))) fg.regions
+  let typed = { retTy := ret, regions := rs } fg
+  uses <- anyListST (\nd => case (nd.instr, nd.ty) of
+    (InstField sid 0 0, _) => containsST tbl sid
+    (_, TSum sid) => containsST tbl sid
+    _ => pure False) fg.nodes
   ifST (not uses) (pure (Right typed)) (do
-    let cap = maxNodeCap fg.nodes
+    let cap = definitionCapacity fg
     subst <- newSTTable cap
     removed <- newSTBitSet cap
     let alias : Nat -> UOpId -> UOpId -> ST s ()
@@ -228,11 +235,11 @@ unboxFnST tbl fg = do
     nds <- mapListST (\nd => do
       ty <- scalarTyST tbl nd.ty
       ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
-      pure (withNodeTyAndSrc ty ss nd)) fg.nodes
-    let out = withGraphNodes nds typed
+      pure ({ ty := ty, src := ss } nd)) fg.nodes
+    let out = { nodes := nds } typed
     ifST empty (pure (Right out)) (do
-      keepRegions <- newSTBitSet (maxRgnCap fg.regions)
-      compactFnGraphCheckedST out removed keepRegions))
+      keepRegions <- newSTBitSet (regionCapacity fg)
+      compactFnGraphCheckedST out removed keepRegions (const (pure False))))
 
 ||| Discover both use multiplicity and the required observations before
 ||| stripping a box. Aliasing projections cannot add or remove call edges.

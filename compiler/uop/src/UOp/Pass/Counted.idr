@@ -24,10 +24,10 @@ import UOp.Wire
 -- observer takes parameters of this same type and mode on the false edge.
 record Lane where
   constructor Carry
-  seed, binder, update : UOpNode
-  mode : OwnershipMode
-  0 initialType : seed.ty = binder.ty
-  0 stepType : update.ty = binder.ty
+  seed, binder : BlockArg
+  update : Definition
+  0 initialType : seed.argTy = binder.argTy
+  0 stepType : defTy update = binder.argTy
 
 record State where
   constructor VectorOf
@@ -42,7 +42,7 @@ record OrderedFold where
   constructor Iterate
   source : FnGraph
   root, header, step, observer : RegionNode
-  declaration, branch : UOpNode
+  branch : UOpNode
   state : State
   endPoint : EndPoint
   upper, one : UOpId
@@ -58,41 +58,37 @@ domain (InstSwitch [(0, body)] done) (InstAlu AluSLt) [n, i] = Just (Inclusive, 
 domain (InstSwitch [(0, body)] done) (InstAlu AluSLe) [n, i] = Just (Exclusive, i, n, body, done)
 domain _ _ _ = Nothing
 
-bindLanes : SM.SortedMap UOpId UOpNode -> Nat -> List UOpId -> List UOpId ->
+bindLanes : SM.SortedMap UOpId Definition -> List BlockArg -> List BlockArg ->
             List UOpId -> Maybe (List Lane)
-bindLanes _ _ [] [] [] = Just []
-bindLanes ns i (s :: ss) (b :: bs) (v :: vs) = do
-  seed <- SM.lookup s ns
-  binder <- SM.lookup b ns
+bindLanes _ [] [] [] = Just []
+bindLanes ns (seed :: ss) (binder :: bs) (v :: vs) = do
   update <- SM.lookup v ns
-  InstParam slot mode <- pure binder.instr | _ => Nothing
-  guard (slot == i && seed.instr == InstParam i mode)
-  Yes init <- pure (decEqTy seed.ty binder.ty) | No _ => Nothing
-  Yes next <- pure (decEqTy update.ty binder.ty) | No _ => Nothing
-  rest <- bindLanes ns (S i) ss bs vs
-  pure (Carry seed binder update mode init next :: rest)
-bindLanes _ _ _ _ _ = Nothing
+  guard (seed.argMode == binder.argMode)
+  Yes init <- pure (decEqTy seed.argTy binder.argTy) | No _ => Nothing
+  Yes next <- pure (decEqTy (defTy update) binder.argTy) | No _ => Nothing
+  rest <- bindLanes ns ss bs vs
+  pure (Carry seed binder update init next :: rest)
+bindLanes _ _ _ _ = Nothing
 
 -- A repeated borrow of the same owner stays outside the loop. A different
 -- borrowed value would need a separate lifetime argument at each transfer.
 classify : UOpId -> List Lane -> Maybe State
 classify iv lanes = do
-  let (indices, rest) = partition (\l => l.binder.nodeId == iv) lanes
-      (stable, moving) = partition (\l => l.binder.nodeId == l.update.nodeId) rest
+  let (indices, rest) = partition (\l => l.binder.argId == iv) lanes
+      (stable, moving) = partition (\l => l.binder.argId == defId l.update) rest
   [index] <- pure indices | _ => Nothing
-  guard (index.binder.ty == TInt W64 Signed && all (\l => l.mode /= Borrow || not (isManagedTy l.binder.ty)) moving)
-  pure (VectorOf index moving (SM.fromList (map (\l => (l.binder.nodeId, l.seed.nodeId)) stable)))
+  guard (index.binder.argTy == TInt W64 Signed &&
+         all (\l => l.binder.argMode /= Borrow || not (isManagedTy l.binder.argTy)) moving)
+  pure (VectorOf index moving (SM.fromList (map (\l => (l.binder.argId, l.seed.argId)) stable)))
 
 orderedFold : FnGraph -> Maybe OrderedFold
 orderedFold fg = do
   root <- fastRootRegion fg
-  [decl] <- pure root.stmts | _ => Nothing
-  loop <- lookupNode decl fg.nodes
-  InstLoop headId <- pure loop.instr | _ => Nothing
+  ([], [(0, headId)]) <- pure (root.stmts, root.decls) | _ => Nothing
   start <- lookupNode root.term fg.nodes
-  guard (start.instr == InstJump headId && start.src == root.params && loop.src == start.src)
+  guard (start.instr == InstJump headId && start.src == root.params)
   header <- lookupRegion headId fg.regions
-  guard (header.kind == RgnLoop && header.parent == Just fg.root && null header.stmts)
+  guard (header.kind == RgnLoop && header.parent == Just fg.root && null header.stmts && null header.decls)
   branch <- lookupNode header.term fg.nodes
   [cond] <- pure branch.src | _ => Nothing
   cmp <- lookupNode cond fg.nodes
@@ -101,7 +97,7 @@ orderedFold fg = do
   step <- lookupRegion bodyId fg.regions
   done <- lookupRegion exitId fg.regions
   guard (step.parent == Just headId && done.parent == Just headId && bodyId /= exitId
-         && null step.params && null done.params)
+         && null step.args && null done.args)
   back <- lookupNode step.term fg.nodes
   guard (back.instr == InstJump headId)
   -- No second backedge or alternate entry may bypass the state vector.
@@ -110,15 +106,16 @@ orderedFold fg = do
       edge : UOpNode -> Bool
       edge n = n.instr /= InstJump headId || elem n.nodeId [root.term, step.term]
   guard (all scoped fg.regions && all edge fg.nodes)
-  let ns = SM.fromList (map (\n => (n.nodeId, n)) fg.nodes)
-  lanes <- bindLanes ns 0 start.src header.params back.src
+  let ns = SM.fromList (map (\n => (n.nodeId, Result n)) fg.nodes ++
+             concatMap (\r => map (\a => (a.argId, Argument r.rgnId a)) r.args) fg.regions)
+  lanes <- bindLanes ns root.args header.args back.src
   state <- classify iv lanes
   upper <- SM.lookup limit state.captures
-  let inc = state.index.update
+  Result inc <- pure state.index.update | _ => Nothing
   (InstAlu AluAdd, [x, one]) <- pure (inc.instr, inc.src) | _ => Nothing
-  unit <- SM.lookup one ns
+  Result unit <- SM.lookup one ns | _ => Nothing
   guard (x == iv && unit.instr == InstConst (CBits W64 Signed 1))
-  pure (Iterate fg root header step done loop branch state bound upper one)
+  pure (Iterate fg root header step done branch state bound upper one)
 
 -- Bind the final observer in the header, where shared expressions already
 -- dominate both arms. The first false edge passes the seeds unchanged.
@@ -128,50 +125,37 @@ serial f =
   let g = f.source
       h = f.header.rgnId
       e = f.observer.rgnId
-      arm = maxRgnCapI g.regions
-      join = maxNodeCapI g.nodes
-      jump = S join
+      arm = regionCapacity g
+      jump = definitionCapacity g
       state = f.state.index :: f.state.carried
-      seeds = map (\l => l.seed.nodeId) state
-      current = map (\l => l.binder.nodeId) state
+      seeds = map (\l => l.seed.argId) state
+      current = map binder state
       capture = f.state.captures
       resolve = \u => fromMaybe u (SM.lookup u capture)
-      updates = map (\l => resolve l.update.nodeId) state
-      params = bind 0 (S jump) e state
-      finals = map (.nodeId) params
-      exit = SM.fromList (zip current finals)
+      updates = map (\l => resolve (defId l.update)) state
+      finals = bind (S jump) current
+      exit = SM.fromList (zip (map argId current) (map argId finals))
       observe = \u => fromMaybe (resolve u) (SM.lookup u exit)
-      slots = SM.fromList (number 0 state)
-      node : UOpNode -> Maybe UOpNode
+      node : UOpNode -> UOpNode
       node n =
-        if n.nodeId == f.declaration.nodeId || n.nodeId == f.root.term then Just ({ src := seeds } n)
-        else if n.nodeId == f.step.term then Just ({ src := updates } n)
+        if n.nodeId == f.root.term then { src := seeds } n
+        else if n.nodeId == f.step.term then { src := updates } n
         else if n.nodeId == f.branch.nodeId then
-          Just ({ instr := mapInstrRegions (\r => if r == e then arm else r) n.instr } n)
-        else if n.home == h then
-          if isJust (SM.lookup n.nodeId capture) then Nothing
-          else case SM.lookup n.nodeId slots of
-            Just p => Just ({ instr := p } n)
-            Nothing => Just ({ src := map resolve n.src } n)
-        else Just ({ src := map (if n.home == f.step.rgnId then resolve else observe) n.src } n)
+          { instr := mapInstrRegions (\r => if r == e then arm else r) n.instr } n
+        else { src := map (if n.home == h || n.home == f.step.rgnId then resolve else observe) n.src } n
       region : RegionNode -> RegionNode
       region r =
-        if r.rgnId == h then { params := current, stmts := [join] } r
-        else if r.rgnId == e then { kind := RgnJoin, params := finals } r
+        if r.rgnId == h then { args := current, decls := [(0,e)] } r
+        else if r.rgnId == e then { kind := RgnJoin, args := finals } r
         else r
-      decl = (mkStmtNode join 0 TUnit h [] (InstJoin e)).node
-      stop = (mkTermNode jump 0 TUnit arm current (InstJump e)).node
-      edge = mkChildRegion arm h RgnSwitchArm [] [] jump
-  in { nodes := mapMaybe node g.nodes ++ (decl :: stop :: params)
+      stop = (mkTermNode jump 0 TUnit arm (map argId current) (InstJump e)).node
+      edge = MkRegionNode arm (Just h) RgnSwitchArm [] [] [] jump
+  in { nodes := map node g.nodes ++ [stop]
      , regions := map region g.regions ++ [edge] } g
   where
-    bind : Nat -> Nat -> RegionId -> List Lane -> List UOpNode
-    bind _ _ _ [] = []
-    bind i p e (l :: ls) = (mkParamNode p l.binder.ty e i l.mode).node :: bind (S i) (S p) e ls
-
-    number : Nat -> List Lane -> List (UOpId, Instruction)
-    number _ [] = []
-    number i (l :: ls) = (l.binder.nodeId, InstParam i l.mode) :: number (S i) ls
+    bind : Nat -> List BlockArg -> List BlockArg
+    bind _ [] = []
+    bind p (a :: rest) = {argId := p} a :: bind (S p) rest
 
 -- A half-open traversal with no carried state and a single raw store has
 -- the narrower Range ABI, provided every caller actually supplies zero.
@@ -186,19 +170,19 @@ storeRange f = do
       bodyId = step.rgnId
       done = f.observer
       exitId = done.rgnId
-      decl = f.declaration.nodeId
-      iv = f.state.index.binder.nodeId
-      next = f.state.index.update.nodeId
+      decl = definitionCapacity fg
+      iv = f.state.index.binder.argId
+      next = defId f.state.index.update
       subst = \u => fromMaybe u (SM.lookup u f.state.captures)
   [write] <- pure step.stmts | _ => Nothing
   store <- lookupNode write fg.nodes
   (InstStore StoreRaw, [dest, at, _]) <- pure (store.instr, store.src) | _ => Nothing
   guard (at == iv)
-  output <- SM.lookup dest f.state.captures >>= (\u => lookupNode u fg.nodes)
-  TIOArray _ <- pure output.ty | _ => Nothing
+  (_, output) <- SM.lookup dest f.state.captures >>= parameterAt root
+  TIOArray _ <- pure output.argTy | _ => Nothing
   let covered : UOpNode -> Bool
       covered n =
-        if n.home == headId then elem n.nodeId f.header.params || elem n.nodeId (f.branch.nodeId :: f.branch.src)
+        if n.home == headId then elem n.nodeId (f.branch.nodeId :: f.branch.src)
         else if any (\u => elem u n.src) (f.branch.src ++ [f.branch.nodeId, root.term, step.term]) then False
         else if n.home == bodyId then
           elem n.nodeId [write, step.term] || elem n.op [OpConst, OpAlu, OpCast, OpWhere]
@@ -211,20 +195,21 @@ storeRange f = do
       dead = foldl prune [step.term] [next, f.one]
       rewriteNode : UOpNode -> Maybe UOpNode
       rewriteNode n =
-        if n.nodeId == decl then Just (mkStmtNode decl 0 TUnit fg.root [f.upper] (InstRange AxisLoop bodyId)).node
-        else if n.nodeId == iv then Just (mkParamNode iv f.state.index.binder.ty bodyId 0 Borrow).node
-        else if n.nodeId == root.term then Just (mkPureNode root.term 0 TUnit bodyId [] (InstConst CUnit)).node
+        if n.nodeId == root.term then Just (mkPureNode root.term 0 TUnit bodyId [] (InstConst CUnit)).node
         else if n.nodeId == step.term then Just (mkTermNode step.term 0 TUnit bodyId [root.term] InstReturn).node
         else if n.home == headId || elem n.nodeId dead then Nothing
         else Just ({ home := if n.home == exitId then fg.root else n.home, src := map subst n.src } n)
       rewriteRegion : RegionNode -> Maybe RegionNode
       rewriteRegion r =
         if r.rgnId == headId || r.rgnId == exitId then Nothing
-        else if r.rgnId == fg.root then Just ({ stmts := decl :: done.stmts, term := done.term } root)
-        else if r.rgnId == bodyId then Just (mkChildRegion bodyId fg.root RgnRangeBody [iv] [write] step.term)
+        else if r.rgnId == fg.root then Just (insertBindings
+          ({ stmts := done.stmts, decls := done.decls, term := done.term } root) (decl :: done.stmts))
+        else if r.rgnId == bodyId then Just ({ parent := Just fg.root, kind := RgnRangeBody,
+          args := [{argMode := Borrow} f.state.index.binder] } step)
         else if r.parent == Just exitId then Just ({ parent := Just fg.root } r)
         else Just r
-  pure ({ nodes := mapMaybe rewriteNode fg.nodes, regions := mapMaybe rewriteRegion fg.regions } fg)
+      loop = (mkStmtNode decl 0 TUnit fg.root [f.upper] (InstRange AxisLoop bodyId)).node
+  pure ({ nodes := mapMaybe rewriteNode fg.nodes ++ [loop], regions := mapMaybe rewriteRegion fg.regions } fg)
 
 -- Only a private function reached exclusively at index zero can discard
 -- its incoming index. One unknown call site withdraws that permission.
@@ -258,7 +243,7 @@ ranges m folds = case mapMaybe store folds of
   where
     store : OrderedFold -> Maybe (String, Nat, FnGraph)
     store f = do
-      InstParam i _ <- pure f.state.index.seed.instr | _ => Nothing
+      (i, _) <- parameterAt f.root f.state.index.seed.argId
       g <- storeRange f
       pure (g.fnName, i, g)
 

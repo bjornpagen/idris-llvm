@@ -85,7 +85,8 @@ record Transfer where
   site : UOpNode
   start : FnGraph
   worker : Producer
-  captures : List UOpNode
+  captures : List (UOpId, Ty)
+  literals : List UOpNode
   branches : List Continuation
 
 simpleEnd : UOpNode -> Bool
@@ -135,26 +136,29 @@ caseArms g root p call tag = do
 
 -- A static field crossing the cut must remain a literal in the worker.
 -- Carrying its address as a parameter would break the enclosing constant.
-captureClosure : FnGraph -> List UOpNode -> List UOpId -> List UOpId -> List UOpNode
-captureClosure g kept pre used = runST (\s => do
-  needed <- newSTBitSet {s} (maxNodeCapI g.nodes)
+captureClosure : FnGraph -> RegionNode -> List UOpNode -> List UOpId -> List UOpId ->
+                 (List (UOpId, Ty), List UOpNode)
+captureClosure g root kept pre used = runST (\s => do
+  needed <- newSTBitSet {s} (definitionCapacity g)
   _ <- forEachST used (setBitST needed)
   defs <- loadNodeTblST kept
   cells <- staticDependencies (lookupST defs) needed pre
   _ <- forEachST cells (clearBitST needed . (.nodeId))
+  inputs <- filterListST (testBitST needed . argId) root.args
   values <- filterListST (testBitST needed . (.nodeId)) kept
-  pure (values ++ cells))
+  let (lits, rest) = partition isImmortalVal values
+  pure (map (\a => (a.argId, a.argTy)) inputs ++ map (\n => (n.nodeId,n.ty)) rest, lits ++ cells))
 
 -- Only closed root suffixes move. Everything evaluated before the call
 -- stays in the caller, including strict computations whose results die.
 plan : FnGraph -> UOpNode -> Producer -> Maybe Transfer
 plan g call p = do
   root <- fastRootRegion g
+  guard (null root.decls)
   let (pre, suffix) = break (== call.nodeId) root.stmts
   (_ :: post) <- pure suffix | _ => Nothing
-  let keep = root.params ++ pre
-      kept = filter (\n => n.home == g.root && (elem n.nodeId keep || n.op == OpConst)) g.nodes
-      ids = map (.nodeId) kept
+  let kept = filter (\n => n.home == g.root && (elem n.nodeId pre || (n.op == OpConst && isImmortalVal n))) g.nodes
+      ids = root.params ++ map (.nodeId) kept
   guard (all (\n => null (childRegionsOfNode n) && all (\u => elem u ids) n.src) kept
          && all (\u => elem u ids) call.src)
   let later = filter (\n => n.home == g.root && n.nodeId /= call.nodeId && not (elem n.nodeId ids)) g.nodes
@@ -165,9 +169,9 @@ plan g call p = do
       caseArms g root p call.nodeId tag
     _ => Nothing
   let used = concatMap (\k => concatMap (.src) k.code) ks
-      env = captureClosure g kept pre used
+      (env, lits) = captureClosure g root kept pre used
       start = { nodes := kept, regions := [{ stmts := pre, term := call.nodeId } root] } g
-  pure (Connect call start p env ks)
+  pure (Connect call start p env lits ks)
 
 -- The only outputs of a successful plan are a tail transfer and the
 -- worker's branch bodies. The intermediate result has no value slot.
@@ -175,44 +179,41 @@ lower : Transfer -> Either String (FnGraph, FnGraph)
 lower tr = do
   let g = tr.worker.body
   Just root <- pure (fastRootRegion g) | Nothing => Left g.fnName
-  let (lits, rest) = partition isImmortalVal tr.captures
-      stable = filter (\(v, _) => any (\n => v == n.nodeId) rest)
-                 (mapMaybe (invariant g) (zip [0 .. length root.params] (zip tr.site.src root.params)))
-      carry = filter (\n => isNothing (lookupAssoc n.nodeId stable)) rest
-      base = maxNodeCapI g.nodes
-      arity = length g.params
-      args = map (.nodeId) carry
-      caps = zip [0 .. length args] carry
-      params = map (\(i, n) => (mkParamNode (base + i) n.ty g.root (arity + i) Owned).node) caps
-      extras = map (.nodeId) params
+  let stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
+                 (mapMaybe (invariant g) (zip [0 .. length root.args] (zip tr.site.src root.args)))
+      carry = filter (\(u, _) => isNothing (lookupAssoc u stable)) tr.captures
+      base = definitionCapacity g
+      args = map fst carry
+      params = map (\(i, (_, t)) => MkBlockArg (base + i) 0 t Owned) (zip [0 .. length args] carry)
+      extras = map argId params
       offset = base + length params
-      constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) lits
+      constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) tr.literals
       cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
-      moved = map (.nodeId) lits ++ concatMap (\k => map (.nodeId) k.code) tr.branches
+      moved = map (.nodeId) tr.literals ++ concatMap (\k => map (.nodeId) k.code) tr.branches
       ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
       keep = filter (\n => not (elem n.nodeId removed)) g.nodes
       recur = \n => if n.op == OpTailCall then { src $= (++ extras) } n else n
       fixRegion = \r => case find (\k => k.result.term == r.term) tr.branches of
-        Just k => { stmts := filter (/= k.result.cell) r.stmts ++ map (offset +) k.stmts,
-                    term := offset + k.term } r
+        Just k => let start = retainBindings r (filter (/= k.result.cell) r.stmts) in
+                  { stmts $= (++ map (offset +) k.stmts), term := offset + k.term } start
         Nothing => r
       bind : RegionNode -> RegionNode
-      bind = \r => if r.rgnId == g.root then { params $= (++ extras), stmts $= (cells ++) } r else r
+      bind = \r => if r.rgnId == g.root
+                      then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
   InstCall idx nm <- pure tr.site.instr | _ => Left err
   let jump = (mkTermNode tr.site.nodeId 0 TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
   blocks <- traverse (move g err ren offset) tr.branches
-  let worker = { params $= (++ map (\n => (n.ty, Owned)) carry), retTy := tr.start.retTy,
-                 nodes := map recur keep ++ params ++ constants ++ concat blocks, regions := map (bind . fixRegion) g.regions } g
+  let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
+                 regions := map (bind . fixRegion) g.regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
   where
-    invariant : FnGraph -> (Nat, (UOpId, UOpId)) -> Maybe (UOpId, UOpId)
+    invariant : FnGraph -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
     invariant g (i, (v, param)) = do
-      (ty, mode) <- nthList i g.params
-      guard (mode /= Unique && not (isStrictlyLinearTy ty))
-      guard (all (\n => n.op /= OpTailCall || nthList i n.src == Just param) g.nodes)
-      pure (v, param)
+      guard (param.argMode /= Unique && not (isStrictlyLinearTy param.argTy))
+      guard (all (\n => n.op /= OpTailCall || nthList i n.src == Just param.argId) g.nodes)
+      pure (v, param.argId)
 
     move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> Continuation -> Either String (List UOpNode)
     move g err ren off k = do
@@ -319,7 +320,8 @@ routeDirect tenv demands = do
       p <- SM.lookup name workers
       guard (n.ty == p.body.retTy && n.ty /= g.retTy && safe n.ty)
       t <- plan g n p
-      guard (all (safe . (.ty)) t.captures && all (\k => not (any (allocates p.sid) k.code)) t.branches)
+      guard (all (safe . snd) t.captures && all (safe . (.ty)) t.literals &&
+             all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
     process : SM.SortedMap String Producer -> Changes -> FnGraph -> Either String Changes

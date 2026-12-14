@@ -47,10 +47,9 @@ dispatch demands base g = do
   tag <- lookupNode t g.nodes
   _ <- guard (tag.instr == InstTag && not (null cs) && all (\(k, _) => k >= 0 && k <= 4294967295) cs)
   [v] <- pure tag.src | _ => Nothing
-  p <- lookupNode v g.nodes
-  InstParam i _ <- pure p.instr | _ => Nothing
-  TSum s <- pure p.ty | _ => Nothing
-  _ <- guard (nthList i r.params == Just v && privateBoundary demands g.fnName)
+  (i, p) <- parameterAt r v
+  TSum s <- pure p.argTy | _ => Nothing
+  _ <- guard (privateBoundary demands g.fnName)
   pure (OnTag base r.rgnId r.term i v s cs def)
 
 Workers : Type
@@ -73,14 +72,15 @@ transfers ws es g =
     let owner = SM.lookup g.fnName ws
         guarded = maybe [] arms owner
     forEachST calls (\(call, name, d) => do
-      arg <- case nthList d.slot call.src of
+      let actual = nthList d.slot call.src
+      arg <- case actual of
         Nothing => pure Nothing
         Just u => lookupST ns u
       let dest = case arg >>= matchConOrAtom of
             Just (sid, cid) => if sid == d.sid then lookupSwitchArm d.cases d.fallback (cast cid) else d.root
             Nothing => d.root
       -- Forwarding the same formal to the same dispatch cannot add a state.
-      unlessST (g.fnName == name && map (.nodeId) arg == Just d.formal) (do
+      unlessST (g.fnName == name && actual == Just d.formal) (do
         let src = if elem call.home guarded then maybe 0 (\a => a.base + call.home) owner else 0
         modifyST es src (\xs => Just ((d.base + dest) :: fromMaybe [] xs)))))
   where
@@ -112,23 +112,22 @@ retain : FnGraph -> Either String FnGraph
 retain g = runST (\s => do
   ns <- loadNodeTblST {s} g.nodes
   rs <- loadRgnTblST g.regions
-  let cap = maxRgnCapI g.regions
+  let cap = regionCapacity g
   reachableIds <- collectReachableRegionsST (length g.regions) cap ns rs g.root
   keep <- newSTBitSet cap
   forEachST reachableIds (setBitST keep)
-  nodes <- newSTBitSet (maxNodeCapI g.nodes)
+  nodes <- newSTBitSet (definitionCapacity g)
   regions <- newSTBitSet cap
   forEachST g.nodes (\n => do live <- testBitST keep n.home; unlessST live (setBitST nodes n.nodeId))
   forEachST g.regions (\r => do live <- testBitST keep r.rgnId; unlessST live (setBitST regions r.rgnId))
-  compactFnGraphCheckedST g nodes regions)
+  compactFnGraphCheckedST g nodes regions (const (pure False)))
 
 -- Each column observes the same finite input. The row indexed by its
 -- constructor jumps to the next join with one constant result.
 record Column where
   constructor Select
-  declaration : UOpId
   target : RegionNode
-  param : UOpId
+  param : BlockArg
   cells : List (UOpId, UOpId)
 
 -- Every legal tag must have its own arm, including the one represented by
@@ -150,7 +149,7 @@ columns g d width =
         cell : RegionId -> RegionId -> Maybe (UOpId, UOpId)
         cell next rid = do
           r <- region rid
-          _ <- guard (null r.stmts && null r.params)
+          _ <- guard (null r.stmts && null r.args && null r.decls)
           jump <- node r.term
           [v] <- pure jump.src | _ => Nothing
           _ <- guard (jump.instr == InstJump next)
@@ -161,13 +160,10 @@ columns g d width =
         readColumn : Maybe Column
         readColumn = do
           r <- region here
-          [j, t] <- pure r.stmts | _ => Nothing
-          link <- node j
-          InstJoin next <- pure link.instr | _ => Nothing
+          ([(0, next)], [t]) <- pure (r.decls, r.stmts) | _ => Nothing
           join <- region next
-          [p] <- pure join.params | _ => Nothing
-          formal <- node p
-          _ <- guard (formal.instr == InstParam 0 Owned)
+          [p] <- pure join.args | _ => Nothing
+          _ <- guard (join.kind == RgnJoin && p.argMode == Owned)
           tag <- node t
           sw <- node r.term
           InstSwitch cs def <- pure sw.instr | _ => Nothing
@@ -176,7 +172,7 @@ columns g d width =
           let table = SM.fromList cs
           cells <- traverse (\i => cell next (fromMaybe def (SM.lookup (cast i) table))) [0 .. minus width 1]
           _ <- guard (length (Prelude.toList (SS.fromList (map fst cells))) == width)
-          pure (Select j join p cells)
+          pure (Select join p cells)
 
 -- Zip all column results for a constructor into the original first arm.
 -- The last join receives all the old parameters in order. Nothing in its
@@ -185,33 +181,29 @@ columns g d width =
 fuse : SM.SortedMap Nat Nat -> FnGraph -> Dispatch -> Maybe FnGraph
 fuse widths g d = do
   root <- fastRootRegion g
-  [_, _] <- pure root.stmts | _ => Nothing
+  ([(0, _)], [_]) <- pure (root.decls, root.stmts) | _ => Nothing
   width <- SM.lookup d.sid widths
   _ <- guard (width == S (length d.cases))
   cols@(first :: second :: rest) <- pure (columns g d width) | _ => Nothing
   let end = (last (second :: rest)).target.rgnId
       params = map (.param) cols
-      slots = SM.fromList (map (\(i, u) => (u, i)) (indexFrom 0 params))
       rows = transpose (map (map snd . (.cells)) cols)
       updates = SM.fromList (zip (map fst first.cells) rows)
       jumps = SS.fromList (concatMap (map fst . (.cells)) cols)
       atoms = SS.fromList (concat rows)
       joins = SS.fromList (map (\c => c.target.rgnId) cols)
       middle = \n => n.home /= end && SS.contains n.home joins
-      removed = SS.fromList (map (.nodeId) (filter (\n => middle n && not (SS.contains n.nodeId atoms)
-                                                      && isNothing (SM.lookup n.nodeId slots)) g.nodes))
+      removed = SS.fromList (map (.nodeId) (filter (\n => middle n && not (SS.contains n.nodeId atoms)) g.nodes))
       legal = \n => (middle n || all (\v => not (SS.contains v removed)) n.src) &&
         case n.instr of
           InstJump k => not (SS.contains k joins) || SS.contains n.nodeId jumps
           _ => True
   _ <- guard (all legal g.nodes)
-  let move = \n => case SM.lookup n.nodeId slots of
-        Just i => renumberParamSlot i ({ home := end } n)
-        Nothing => case SM.lookup n.nodeId updates of
-          Just args => { instr := InstJump end, src := args } n
-          Nothing => if n.nodeId == first.declaration then { instr := InstJoin end } n
-                     else if SS.contains n.nodeId atoms then { home := g.root } n else n
-      adopt = \r => if r.rgnId == end then { parent := Just g.root, params := params } r else r
+  let move = \n => case SM.lookup n.nodeId updates of
+        Just args => { instr := InstJump end, src := args } n
+        Nothing => if SS.contains n.nodeId atoms then { home := g.root } n else n
+      adopt = \r => if r.rgnId == end then { parent := Just g.root, args := params } r
+                    else if r.rgnId == g.root then { decls := [(0,end)] } r else r
   pure ({ nodes $= map move, regions $= map adopt } g)
 
 project : FnGraph -> Dispatch -> List RegionId -> Either String FnGraph
@@ -230,9 +222,13 @@ project g d rs@(def :: _) = do
     splice : RegionId -> Either String FnGraph
     splice r = do
       Just arm <- pure (lookupRegion r g.regions) | Nothing => Left err
-      if arm.parent /= Just g.root || not (null arm.params) then Left err else do
+      if arm.parent /= Just g.root || not (null arm.args) then Left err else do
+        Just root <- pure (fastRootRegion g) | Nothing => Left err
+        before <- orderedSpine root
+        after <- orderedSpine arm
+        let merged = withSpine ({term := arm.term} root) (before ++ after)
         let move = \n => if n.home == r then { home := g.root } n else n
-            adopt = \b => if b.rgnId == g.root then { stmts $= (++ arm.stmts), term := arm.term } b
+            adopt = \b => if b.rgnId == g.root then merged
                          else if b.parent == Just r then { parent := Just g.root } b else b
         Right ({ nodes $= map move . filter (\n => n.nodeId /= d.term),
                  regions $= map adopt . filter (\b => b.rgnId /= r) } g)

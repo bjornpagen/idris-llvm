@@ -455,9 +455,10 @@ emitWhere loc c t f b = do
   testTy <- bindingTy <$> resolveOperand loc b c
   ty <- bindingTy <$> resolveOperand loc b t
   alt <- bindingTy <$> resolveOperand loc b f
-  if testTy == TBool && ty == alt
-    then Right (emitPure (PKWhere ty c t f) b)
-    else Left (badOperand loc ("invalid selection on " ++ show [testTy, ty, alt]))
+  if testTy /= TBool || ty /= alt
+    then Left (badOperand loc ("invalid selection on " ++ show [testTy, ty, alt]))
+    else Right $ if isManagedTy ty then emitStmt InstWhere ty [c,t,f] b
+                 else emitPure (PKWhere ty c t f) b
 
 export
 emitField : Nat -> Nat -> Nat -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)

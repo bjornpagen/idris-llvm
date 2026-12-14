@@ -43,10 +43,10 @@ isPureExtNode nd =
 -- A home identifies scope, not execution time. Only an evaluated statement
 -- can cut off this walk. Every newly demanded operand must be safe here.
 export
-readyValuesST : STNatMap s UOpNode -> Nat -> (UOpId -> ST s (Maybe Bool)) ->
+readyValuesST : STNatMap s UOpNode -> STNatMap s BlockArg -> Nat -> (UOpId -> ST s (Maybe Bool)) ->
                 List UOpId -> ST s Bool
-readyValuesST _ _ _ [] = pure True
-readyValuesST nodes cap scheduled roots = do
+readyValuesST _ _ _ _ [] = pure True
+readyValuesST nodes args cap scheduled roots = do
   wl <- newVisitWorklist cap
   ok <- newSTRef True
   let enqueue = \xs => forEachST xs (\u => ifST (u < cap)
@@ -57,8 +57,8 @@ readyValuesST nodes cap scheduled roots = do
     case !(scheduled u) of
       Just before => writeSTRef ok before
       Nothing => do
-        Just nd <- lookupNatMap nodes u | Nothing => writeSTRef ok False
-        ifST (scalar nd.instr) (enqueue nd.src) (writeSTRef ok False))
+        Just nd <- lookupNatMap nodes u | Nothing => containsNatMap args u >>= writeSTRef ok
+        ifST (floatingRecipe nd && scalar nd.instr) (enqueue nd.src) (writeSTRef ok False))
   readSTRef ok
   where
     scalar : Instruction -> Bool

@@ -30,20 +30,21 @@ import UOp.Wire
 -- Each SSA definition is visited at most once, including on back edges.
 observed : FnGraph -> List UOpNode -> List Nat
 observed g calls = runST (\s => do
-  let cap = maxNodeCapI g.nodes
+  let cap = definitionCapacity g
+      slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
   work <- newVisitWorklist cap
   live <- newSTBitSet cap
   let push = \u => do _ <- pushWorklist work u; pure ()
   forEachST g.nodes (\n => whenST (n.op == OpSwitch) (forEachST n.src push))
-  forEachST g.nodes (\_ => do
-    Just u <- popVisitOnce work | Nothing => pure ()
-    Just n <- lookupST defs u | Nothing => pure ()
-    case n.instr of
-      InstParam i _ => do
+  drainVisitOnce work (\u => do
+    case SM.lookup u slots of
+      Just (_, i, _) => do
         setBitST live i
         forEachST calls (\call => whenJustST (nthList i call.src) push)
-      _ => forEachST n.src push)
+      Nothing => do
+        Just n <- lookupST defs u | Nothing => pure ()
+        forEachST n.src push)
   filterListST (testBitST live) (map fst (zip [0 .. length g.params] g.params)))
 
 -- A second evaluation at the same observed arguments can only repeat
@@ -71,7 +72,7 @@ closed name n = case n.instr of
   InstCall _ self => self == name && n.flags == 0
   InstAlu op => n.flags == 0 && elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
-  _ => n.flags == 0 && elem n.op [OpConst, OpParam, OpReturn, OpSwitch]
+  _ => n.flags == 0 && elem n.op [OpConst, OpReturn, OpSwitch]
 
 -- The emitter and the algebraic model use the same transition.
 applyAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,x : t) -> m t
@@ -132,27 +133,21 @@ affineLoop w sign g = runST (\s => do
     _ => pure ())
   root <- readSTRef arena.nextRgn
   let literal = \r, x => appendFreshPureST arena 0 g.retTy r [] (InstConst (CBits w sign x))
-  ps <- mapListST (\(i, (t,m)) => appendFreshParamST arena t root i m)
-                  (zip [0 .. length g.params] g.params)
+  Just body <- lookupRegionST arena g.root | Nothing => pure Nothing
   one <- literal root 1
   zero <- literal root 0
-  let args = ps ++ [one, zero]
-  loop <- appendFreshStmtST arena nfTrmcLoop TUnit root args (InstLoop g.root)
-  entry <- appendFreshTermST arena 0 TUnit root args (InstJump g.root)
-  rid <- appendFreshRootRegionST arena ps [loop] entry
-  writeSTRef arena.rootRef rid
-  a <- appendFreshParamST arena g.retTy g.root (length ps) Owned
-  b <- appendFreshParamST arena g.retTy g.root (S (length ps)) Owned
+  scaleArg <- freshArgST arena g.retTy Owned
+  offsetArg <- freshArgST arena g.retTy Owned
+  _ <- enterLoopST arena ({stmts := []} body) [] [(scaleArg, one), (offsetArg, zero)]
+  let a = scaleArg.argId
+      b = offsetArg.argId
   -- The pending continuation is y => a*y+b. Compose on descent, even
   -- when k wraps to zero, since the recursive computation can diverge.
   Just _ <- mapStrictST (\r => do
     let home = r.rgnId
-        arm = if home == g.root
-          then mkChildRegion home rid RgnLoop (r.params ++ [a,b]) [] r.term
-          else { stmts := [] } r
         mul = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluMul)
         add = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluAdd)
-    putRegionST arena arm
+    unlessST (home == g.root) (putRegionST arena ({stmts := []} r))
     Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
     case (t.instr, t.src, r.stmts) of
       (InstSwitch _ _, _, []) => pure (Just ())
@@ -169,7 +164,7 @@ affineLoop w sign g = runST (\s => do
             putNodeST arena (mkPureNode u 0 g.retTy home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
             (scale, offset) <- composeAffine mul add a b factor v
-            putNodeST arena (mkTermNode r.term 0 TUnit home (call.src ++ [scale,offset]) (InstJump g.root)).node
+            putNodeST arena (mkTermNode r.term 0 TUnit home (scale :: offset :: call.src) (InstJump g.root)).node
             pure (Just ())
           _ => pure Nothing
       _ => pure Nothing) g.regions | Nothing => pure Nothing
@@ -185,8 +180,9 @@ summarizeProducer : FnGraph -> FoldSpec -> Nat -> String -> Maybe (FnGraph, Fold
 summarizeProducer g spec index name = do
   TInt w sign <- pure spec.result | _ => Nothing
   InstAlu op <- pure (accumInstr spec.combine) | _ => Nothing
-  _ <- guard (g.retTy == TSum spec.sid && all scalar g.params &&
-         all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.params)) g.regions &&
+  root <- fastRootRegion g
+  _ <- guard (g.retTy == TSum spec.sid && all (\a => a.argFlags == 0 && scalar (argSpec a)) root.args &&
+         all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args)) g.regions &&
          all (closed g.fnName) g.nodes)
   let calls = filter (\n => n.op == OpCall) g.nodes
   _ <- guard (not (null calls) && any (\n => n.op == OpCon) g.nodes)
@@ -196,7 +192,7 @@ summarizeProducer g spec index name = do
       spine = \u => keep u && any (\n => n.nodeId == u) calls
       update = \r => { stmts $= filter spine } r
       nodes = map (\n => { src $= map use } n) (filter (keep . (.nodeId)) g.nodes)
-  (_, out) <- foldlM (lower op) (maxNodeCapI g.nodes, []) nodes
+  (_, out) <- foldlM (lower op) (definitionCapacity g, []) nodes
   let worker = normalizeDenseIds ({ fnName := name, retTy := spec.result,
                                     nodes := reverse out, regions := map update g.regions } g)
   case op of

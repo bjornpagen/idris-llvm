@@ -50,9 +50,6 @@ allocRwIdST rw = do nid <- readSTRef rw.nextNode; writeSTRef rw.nextNode (S nid)
 pushRwCheckedST : RwST s -> CheckedNode role -> ST s UOpId
 pushRwCheckedST rw cn = do _ <- pushSTVec rw.newNodes cn.node; pure cn.node.nodeId
 
-allocRwParamST : RwST s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
-allocRwParamST rw ty home slot mode = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkParamNode nid ty home slot mode)
-
 allocRwPureST : RwST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
 allocRwPureST rw fl ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkPureNode nid fl ty home srcs ins {ok})
@@ -136,7 +133,7 @@ emitFieldChainST home startId startPath startTree rw = do
     go curId (f :: fs) (FTSum sid ts) out = case stepFieldList 0 f ts of
       Nothing => pure curId
       Just (_, subTree) => do
-        fId <- allocRwPureST rw 0 (flatTreeTy subTree) home [curId] (InstField sid 0 f)
+        fId <- allocRwStmtST rw 0 (flatTreeTy subTree) home [curId] (InstField sid 0 f)
         _ <- pushSTVec out fId; go fId fs subTree out
     go curId _ _ _ = pure curId
 
@@ -149,7 +146,7 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId [] _ cmap _ rw =
 resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cmap extraFields rw = do
   mnd <- lookupNatMap nodeMap curId
   case mnd of
-    Nothing => pure curId
+    Nothing => fallback curId
     Just nd => case (nd.op, nd.arg, nd.src) of
       (OpCon, ArgCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
@@ -185,50 +182,43 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
       forEachST fChain (\fi => do _ <- pushSTVec extraFields fi; pure ())
       pure leafId
 
-buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> Nat -> RegionId ->
+buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> Nat -> RegionNode ->
                          UOpId -> List UOpId -> FlatTree -> SoAColumn -> RwST s -> ST s UOpId
-buildColumnArrayNodeST gi nodeBound homeRgn rank oldBodyR retVal exts rootTree col rw = do
-  mBody <- lookupNatMap gi.rgnMap oldBodyR
-  case mBody of
-    Nothing => pure 0
-    Just oldBody => do
-      newR <- allocRwRgnIdST rw; cmap <- newSTNatMap gi.nodeCap; pVec <- newSTVec (length oldBody.params)
-      slotRef <- newSTRef (the Nat 0)
-      forEachST oldBody.params (\p => do
-        slot0 <- readSTRef slotRef; writeSTRef slotRef (S slot0)
-        mpnd <- lookupNatMap gi.nodeMap p
-        let (ty, slot, mode) = case mpnd of
-              Just pnd => case pnd.instr of
-                InstParam sl m => (pnd.ty, sl, m)
-                _              => (pnd.ty, slot0, UOp.ExtSym.Borrow)
-              Nothing => (TInt W64 Signed, slot0, UOp.ExtSym.Borrow)
-        np <- allocRwParamST rw ty newR slot mode
-        insertNatMap cmap p np; _ <- pushSTVec pVec np; pure ())
-      newParams <- toListSTVec pVec; bodyStartId <- readSTRef rw.nextNode; extraFields <- newSTVec 8
-      leafId <- resolveLeafInBodyST gi.nodeMap oldBodyR newR nodeBound retVal col.fieldPath rootTree cmap extraFields rw
-      curMax <- readSTRef rw.nextNode; seen <- newSTBitSet curMax; bStmts <- newSTVec (length oldBody.stmts)
-      forEachST oldBody.stmts (\s => do
-        mm <- lookupNatMap cmap s
-        whenJustST mm (\m => whenST (m >= bodyStartId) (do
-          was <- testBitST seen m; unlessST was (do setBitST seen m; _ <- pushSTVec bStmts m; pure ()))))
-      baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
-      termId <- allocRwTermST rw 0 TUnit newR [leafId] InstReturn
-      _ <- pushSTVec rw.newRgns (mkChildRegion newR homeRgn RgnArrayBody newParams (baseStmts ++ exF) termId)
-      allocRwStmtST rw 0 (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR)
+buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts rootTree col rw = do
+  newR <- allocRwRgnIdST rw
+  cmap <- newSTNatMap gi.nodeCap
+  args <- traverse (traverseBlockArg (\u => do
+    fresh <- allocRwIdST rw
+    insertNatMap cmap u fresh
+    pure fresh)) oldBody.args
+  bodyStartId <- readSTRef rw.nextNode
+  extraFields <- newSTVec 8
+  leafId <- resolveLeafInBodyST gi.nodeMap oldBody.rgnId newR nodeBound retVal col.fieldPath rootTree cmap extraFields rw
+  curMax <- readSTRef rw.nextNode
+  seen <- newSTBitSet curMax
+  bStmts <- newSTVec (length oldBody.stmts)
+  forEachST oldBody.stmts (\s => do
+    mm <- lookupNatMap cmap s
+    whenJustST mm (\m => whenST (m >= bodyStartId) (do
+      was <- testBitST seen m; unlessST was (do setBitST seen m; _ <- pushSTVec bStmts m; pure ()))))
+  baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
+  termId <- allocRwTermST rw 0 TUnit newR [leafId] InstReturn
+  _ <- pushSTVec rw.newRgns (MkRegionNode newR (Just homeRgn) RgnArrayBody args [] (baseStmts ++ exF) termId)
+  allocRwStmtST rw 0 (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR)
 
 -- 3. Column Root, View, Read, Store, Drop & Dup Rewriters
 
 emitRootColumnsST : STGraphIndex s -> Nat -> SoAPlan -> RwST s -> ST s (List UOpId)
 emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
-  AKBuild rank bodyR retVal exts => do
+  AKBuild rank body retVal exts => do
     cVec <- newSTVec (length plan.product.columns)
     forEachST plan.product.columns (\c => do
-      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank bodyR retVal exts plan.product.tree c rw
+      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank body retVal exts plan.product.tree c rw
       _ <- pushSTVec cVec cid; pure ())
     colIds <- toListSTVec cVec
-    bNodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
+    bNodes <- lookupNatMapOr gi.rgnNodesMap body.rgnId []
     forEachST bNodes (\bn => setBitST rw.deadNodes bn.nodeId)
-    setBitST rw.deadRgns bodyR; setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds
+    setBitST rw.deadRgns body.rgnId; setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds
     pure colIds
   AKAlloc ak _ cntId => do
     cVec <- newSTVec (length plan.product.columns)
@@ -243,7 +233,7 @@ emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
   parentCols <- lookupNatMapOr arrCols vi.parentArr []
   vVec <- newSTVec (length cols)
   forEachST (zip cols parentCols) (\(c, p) => do
-    vid <- allocRwPureST rw vi.flags (TArray vi.outRank c.scalarTy) vi.home (p :: vi.tailSrcs) (InstArrayView vi.outRank)
+    vid <- allocRwStmtST rw vi.flags (TArray vi.outRank c.scalarTy) vi.home (p :: vi.tailSrcs) (InstArrayView vi.outRank)
     _ <- pushSTVec vVec vid; pure ())
   viewCols <- toListSTVec vVec
   setBitST rw.deadNodes vi.viewId; insertNatMap rw.stmtRepls vi.viewId viewCols; insertNatMap arrCols vi.viewId viewCols)
@@ -251,8 +241,8 @@ emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
 distinctColIdxs : List LeafProjection -> List Nat
 distinctColIdxs ls = reverse (foldl (\acc, lp => if elem lp.colIdx acc then acc else lp.colIdx :: acc) [] ls)
 
-rewriteAllReadsST : STGraphIndex s -> List SoAColumn -> STNatMap s (List UOpId) -> List ElemReadInfo -> RwST s -> ST s Nat
-rewriteAllReadsST gi cols arrCols rs rw = do
+rewriteAllReadsST : List SoAColumn -> STNatMap s (List UOpId) -> List ElemReadInfo -> RwST s -> ST s Nat
+rewriteAllReadsST cols arrCols rs rw = do
   cntRef <- newSTRef (the Nat 0)
   forEachST rs (\ri => do
     colArrs <- lookupNatMapOr arrCols ri.arrOrViewId []
@@ -262,27 +252,14 @@ rewriteAllReadsST gi cols arrCols rs rw = do
       (Just cArr, Just cMeta) => do
         rid <- ifST ri.isLoad
           (allocRwStmtST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) (InstLoad LoadBorrow))
-          (allocRwPureST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex)
+          (allocRwStmtST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex)
         insertNatMap readMap ci rid; _ <- pushSTVec rIdsVec rid; pure ()
       _ => pure ())
     readIds <- toListSTVec rIdsVec
-    inStmts <- testBitST gi.stmtBits ri.readId
-    ifST (ri.isLoad || inStmts)
-      (do insertNatMap rw.stmtRepls ri.readId readIds
-          forEachST ri.leaves (\lp => do
-            nr <- lookupNatMapOr readMap lp.colIdx lp.projNodeId
-            insertNatMap rw.substMap lp.projNodeId nr; insertNatMap rw.stmtRepls lp.projNodeId []; setBitST rw.deadNodes lp.projNodeId))
-      (do curCap <- readSTRef rw.nextNode; placed <- newSTBitSet curCap
-          forEachST ri.leaves (\lp => do
-            nr <- lookupNatMapOr readMap lp.colIdx lp.projNodeId
-            mlnd <- lookupNatMap gi.nodeMap lp.projNodeId
-            inSt <- testBitST gi.stmtBits lp.projNodeId
-            let sameHomeAnc = maybe False (\lnd => lnd.home == ri.home && inSt) mlnd
-            wasPl <- testBitST placed nr
-            ifST (sameHomeAnc && not wasPl)
-              (do setBitST placed nr; insertNatMap rw.stmtRepls lp.projNodeId [nr])
-              (insertNatMap rw.stmtRepls lp.projNodeId [])
-            insertNatMap rw.substMap lp.projNodeId nr; setBitST rw.deadNodes lp.projNodeId))
+    insertNatMap rw.stmtRepls ri.readId readIds
+    forEachST ri.leaves (\lp => do
+      nr <- lookupNatMapOr readMap lp.colIdx lp.projNodeId
+      insertNatMap rw.substMap lp.projNodeId nr; insertNatMap rw.stmtRepls lp.projNodeId []; setBitST rw.deadNodes lp.projNodeId)
     forEachST ri.deadFields (\df => do insertNatMap rw.stmtRepls df []; setBitST rw.deadNodes df)
     setBitST rw.deadNodes ri.readId; modifySTRef cntRef (+ length ri.leaves))
   readSTRef cntRef
@@ -293,7 +270,7 @@ resolveLeafInStoreST _ _ (S _) curId [] _ _ = pure (curId, [])
 resolveLeafInStoreST nodeMap home (S fuel) curId path@(f :: rest) curTree rw = do
   mnd <- lookupNatMap nodeMap curId
   case mnd of
-    Nothing => pure (curId, [])
+    Nothing => emitFieldChainST home curId path curTree rw
     Just nd => case (nd.op, nd.arg, nd.src) of
       (OpCon, ArgCon sid 0 0, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
@@ -346,7 +323,7 @@ pruneDeadPeeledConsST nCap peeled fg0 = do
         forEachST curRgns (\rn => do
           sOut <- newSTVec (length rn.stmts)
           forEachST rn.stmts (\s => do isD <- testBitST dead s; unlessST isD (do _ <- pushSTVec sOut s; pure ()))
-          ss <- toListSTVec sOut; _ <- pushSTVec rOut ({ stmts := ss } rn); pure ())
+          ss <- toListSTVec sOut; _ <- pushSTVec rOut (retainBindings rn ss); pure ())
         n1 <- toListSTVec nOut; r1 <- toListSTVec rOut; c1 <- toListSTVec remVec
         writeSTRef nodesRef n1; writeSTRef rgnsRef r1; writeSTRef candsRef c1; pure True)))
   ns <- readSTRef nodesRef; rs <- readSTRef rgnsRef; pure ({ nodes := ns, regions := rs } fg0)
@@ -363,7 +340,7 @@ applySoAPlanST fg gi plan = do
   rootCols <- emitRootColumnsST gi nodeBound plan rw
   arrCols <- newSTNatMap gi.nodeCap; insertNatMap arrCols plan.rootId rootCols
   emitColumnViewsST plan.product.columns plan.views arrCols rw
-  readsRw <- rewriteAllReadsST gi plan.product.columns arrCols plan.reads rw
+  readsRw <- rewriteAllReadsST plan.product.columns arrCols plan.reads rw
   rewriteAllStoresST gi.nodeMap nodeBound plan.product rootCols plan.stores rw
   rewritePerColOpST rootCols plan.drops (.dropId) (\dr, c => allocRwStmtST rw dr.flags TUnit dr.home [c] (InstDrop dr.dropKind)) rw
   rewritePerColOpST rootCols plan.dups  (.dupId)  (\dp, c => allocRwStmtST rw dp.flags TUnit dp.home [c] InstDup) rw
@@ -377,11 +354,8 @@ applySoAPlanST fg gi plan = do
   forEachST fg.regions (\rn => do
     isD <- testBitST rw.deadRgns rn.rgnId
     unlessST isD (do
-      stOut <- newSTVec (length rn.stmts)
-      forEachST rn.stmts (\s => do
-        mRepl <- lookupNatMap rw.stmtRepls s
-        forEachST (fromMaybe [s] mRepl) (\u => do _ <- pushSTVec stOut u; pure ()))
-      ss <- toListSTVec stOut; _ <- pushSTVec allRVec ({ stmts := ss } rn); pure ()))
+      out <- expandStmtsST (\u => lookupNatMapOr rw.stmtRepls u [u]) rn
+      _ <- pushSTVec allRVec out; pure ()))
   forEachST newR (\rn => do _ <- pushSTVec allRVec rn; pure ())
   allNodes <- toListSTVec allNVec; allRgns <- toListSTVec allRVec; curCap <- readSTRef rw.nextNode
   fgClean <- pruneDeadPeeledConsST curCap peeled ({ nodes := allNodes, regions := allRgns } fg)

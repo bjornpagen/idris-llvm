@@ -8,7 +8,7 @@
 ||| - Multi-constructor chains (`topId /= botId`), sibling non-recursive ctors,
 |||   and both fresh `OpCon` and FBIP `OpReuse` cells.
 ||| - Two representation-driven lowering shapes (`TrmcPlan`):
-|||   * `TrmcSingleLoop`: 0 non-tail self-calls remain -> single-fn `OpLoop` +
+|||   * `TrmcSingleLoop`: 0 non-tail self-calls remain -> single-fn loop +
 |||     `HoleRoot`/`HoleField`/`HoleFill`/`HoleTake` + `OpJump`.
 |||   * `TrmcSplitWorker`: >=1 earlier non-tail self-calls remain -> zero-alloca
 |||     peeled entry + `(root, curHole)` tail-recursive `__trmc` worker so
@@ -115,7 +115,6 @@ record SearchEnv (0 s : Type) where
   seLayout : STNatMap s SumLayoutInfo
   seAtom   : Maybe (Nat, Nat)
   seArena  : STFnArena s
-  seNCap   : Nat
   seFg     : FnGraph
   seUses   : STIdTable s Nat
   sePos    : STNatMap s Nat
@@ -138,8 +137,7 @@ checkSelfFieldST env curId botKind chain fi fid fty =
           curBest <- readSTRef env.seBest
           let better = maybe True (\(bIdx, _) => cIdx > bIdx) curBest
           whenST better $ do
-            clean <- hasCleanTrailingGapST env.seArena.nodeMap env.seNCap env.seFg.params
-                       env.seRn cIdx fid (\u => elem u chain)
+            clean <- hasCleanTrailingGapST env.seArena.nodeMap env.seRn cIdx (\u => elem u chain)
             whenST clean $
               writeSTRef env.seBest (Just (cIdx, MkTrmcArm env.seRn.rgnId fid fNd.src env.seTopId curId fi botKind))
       _ => pure ()
@@ -173,9 +171,9 @@ visitChainCtorST env curId remDepth chain = do
     forEachST fieldIds (enqueueChildCtorST env curIdx remDepth chain)
 
 findTrmcArmInRegionST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                        Maybe (Nat, Nat) -> STFnArena s -> Nat -> FnGraph -> STIdTable s Nat ->
+                        Maybe (Nat, Nat) -> STFnArena s -> FnGraph -> STIdTable s Nat ->
                         STBitSet s -> STNatMap s Nat -> RegionNode -> ST s (Maybe TrmcArm)
-findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena nCap fg uses fnRetBS stmtPos rn = do
+findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena fg uses fnRetBS stmtPos rn = do
   isFr <- testBitST fnRetBS rn.rgnId
   ifST (not isFr || length rn.stmts < 2) (pure Nothing) $ do
     Just termNd <- lookupNodeST arena rn.term | Nothing => pure Nothing
@@ -195,7 +193,7 @@ findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena nCap fg uses fnRetB
             bestRef <- newSTRef (the (Maybe (Nat, TrmcArm)) Nothing)
             whenST hasTop $ do
               work <- newSTVec 8
-              let env = MkSearchEnv sumCtorsTbl sumLayoutTbl retAtom arena nCap fg uses stmtPos rn topId bestRef work
+              let env = MkSearchEnv sumCtorsTbl sumLayoutTbl retAtom arena fg uses stmtPos rn topId bestRef work
               _ <- pushSTVec work (topId, the Nat 8, [topId])
               whileFuelST 64 $ do
                 mItem <- popSTVec work
@@ -213,6 +211,7 @@ findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena nCap fg uses fnRetB
 
 record TrmcAnalysis (0 s : Type) where
   constructor MkTrmcAnalysis
+  body             : RegionNode
   arena            : STFnArena s
   nCap             : Nat
   fnRetBS          : STBitSet s
@@ -230,6 +229,7 @@ analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 =
         retLayout <- lookupNatMap sumLayoutTbl retSid
         let retAtom = map (\cl => (retSid, cl.ctorId)) (retLayout >>= \sl => find ctorIsAtom sl.ctors)
         arena   <- loadFnArenaST fg0
+        Just body <- lookupRegionST arena fg0.root | Nothing => pure Nothing
         nCap0   <- readSTRef arena.nextNode
         rCap0   <- readSTRef arena.nextRgn
         let nCap = max 1 nCap0
@@ -241,7 +241,7 @@ analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 =
         armRgnBS  <- newSTBitSet rCap
         armCallBS <- newSTBitSet nCap
         forEachST fg0.regions (\rn => do
-          mArm <- findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena nCap fg0 uses fnRetBS stmtPos rn
+          mArm <- findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena fg0 uses fnRetBS stmtPos rn
           whenJustST mArm (\arm => do
             _ <- pushSTVec armsVec arm
             setBitST armRgnBS  arm.rgnId
@@ -260,7 +260,7 @@ analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 =
                     whenST (isFr && not isAr) (writeSTRef otherRef True)
                 _ => pure ())
           hasOther <- readSTRef otherRef
-          pure (Just (MkTrmcAnalysis arena nCap fnRetBS armsVec armCnt armRgnBS hasOther))
+          pure (Just (MkTrmcAnalysis body arena nCap fnRetBS armsVec armCnt armRgnBS hasOther))
     _ => pure Nothing
 
 patchBotCtorForHoleST : STFnArena s -> TrmcArm -> ST s ()
@@ -280,15 +280,15 @@ removeCallAndAppendST : STFnArena s -> RegionId -> UOpId -> List UOpId -> ST s (
 removeCallAndAppendST arena rid callId extraStmts = do
   Just rn <- lookupRegionST arena rid | Nothing => pure Nothing
   let stmts1 = maybe rn.stmts (\cPos => removeAt cPos rn.stmts) (findStmtIdx callId rn.stmts)
-  putRegionST arena ({ stmts := stmts1 ++ extraStmts } rn)
+  putRegionST arena ({ stmts $= (++ extraStmts) } (retainBindings rn stmts1))
   pure (Just rn.term)
 
--- 3. Strategy A: Single-function `OpLoop` + `HoleRoot`/`HoleTake` (0 other non-tail calls)
+-- 3. Strategy A: Single-function loop + `HoleRoot`/`HoleTake` (0 other non-tail calls)
 
 lowerAnalyzedSingleLoopST : FnGraph -> TrmcAnalysis s -> ST s FnGraph
 lowerAnalyzedSingleLoopST fg0 an = do
   let holeTy = THolePtr fg0.retTy
-  lp <- wrapFnBodyInStateLoopST an.arena (Destination fg0.retTy)
+  lp <- wrapFnBodyInStateLoopST an.arena an.body (Destination fg0.retTy)
   removedBS <- newSTBitSet an.nCap
   forRangeST 0 an.armCnt (\i => do
     Just arm <- readSTVec an.armsVec i | Nothing => pure ()
@@ -310,14 +310,21 @@ lowerAnalyzedSingleLoopST fg0 an = do
 
 freshWorkerName : StrMap () -> String -> String
 freshWorkerName used base =
-  let cand0 = base ++ "__trmc"
-  in maybe cand0 (const (go 1024 1)) (smLookup cand0 used)
+  let stem = base ++ "__trmc" in case smLookup stem used of
+    Nothing => stem
+    Just _ => pick stem (size used)
   where
-    go : Nat -> Nat -> String
-    go Z _ = base ++ "__trmc_x"
-    go (S fuel) k =
-      let cand = base ++ "__trmc_" ++ show k
-      in maybe cand (const (go fuel (S k))) (smLookup cand used)
+    size : StrMap () -> Nat
+    size SME = 0
+    size (SMT _ l _ _ r) = S (size l + size r)
+
+    -- One key is the bare stem. At least one of these distinct
+    -- suffixes is free even if every other key is a collision.
+    pick : String -> Nat -> String
+    pick stem Z = stem ++ "_0"
+    pick stem (S n) =
+      let name = stem ++ "_" ++ show (S n)
+      in case smLookup name used of Nothing => name; Just _ => pick stem n
 
 rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
 rewriteTermToTailCallST arena termId args callee = do
@@ -362,20 +369,11 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   fgEntry <- compactFnArenaST an.arena entryRemovedBS
 
   wArena <- loadFnArenaST ({ fnName := workerName } fg0)
-  rootParamId <- appendFreshParamST wArena fg0.retTy fg0.root 0 Owned
-  holeParamId <- appendFreshParamST wArena holeTy fg0.root 1 Owned
-  mRootRn <- lookupRegionST wArena fg0.root
-  whenJustST mRootRn (\rootRn => do
-    slotRef <- newSTRef (the Nat 2)
-    forEachST rootRn.params (\pid => do
-      sl <- readSTRef slotRef
-      writeSTRef slotRef (S sl)
-      Just pn <- lookupNodeST wArena pid | Nothing => pure ()
-      case pn.arg of
-        ArgParamSlot _ m => putNodeST wArena ({ instr := InstParam sl m } pn)
-        _                => pure ())
-    putRegionST wArena ({ params := rootParamId :: holeParamId :: rootRn.params } rootRn))
-  writeSTRef wArena.paramsRef ((fg0.retTy, Owned) :: (holeTy, Owned) :: fg0.params)
+  rootArg <- freshArgST wArena fg0.retTy Owned
+  holeArg <- freshArgST wArena holeTy Owned
+  putRegionST wArena ({args $= (rootArg ::) . (holeArg ::)} an.body)
+  let rootParamId = rootArg.argId
+      holeParamId = holeArg.argId
 
   wRemovedBS <- newSTBitSet an.nCap
   forRangeST 0 an.armCnt (\i => do

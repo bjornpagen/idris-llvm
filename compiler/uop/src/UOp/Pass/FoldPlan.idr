@@ -30,9 +30,9 @@ accumulate : FnGraph -> FoldSpec -> Nat -> String -> Maybe FnGraph
 accumulate g spec idx name = do
   [slot] <- pure spec.slots | _ => Nothing
   guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
-  let state = maxNodeCapI g.nodes
-      param = (mkParamNode state spec.result g.root (length g.params) Owned).node
-      bind = \r => if r.rgnId == g.root then { params $= (++ [state]) } r else r
+  let state = definitionCapacity g
+      param = MkBlockArg state 0 spec.result Owned
+      bind = \r => if r.rgnId == g.root then { args $= (++ [param]) } r else r
   edits <- traverse (lower slot state) g.regions
   let ns = concatMap snd edits
       byId = SM.fromList (map (\n => (n.nodeId,n)) ns)
@@ -41,8 +41,8 @@ accumulate g spec idx name = do
   guard (all (\n => case n.arg of
       ArgCall _ target => target /= g.fnName || isJust (SM.lookup n.nodeId byId)
       _ => True) g.nodes)
-  pure ({ fnName := name, params $= (++ [(spec.result, Owned)]), retTy := spec.result,
-          nodes := map keep g.nodes ++ [param], regions := map (bind . fst) edits } g)
+  pure ({ fnName := name, retTy := spec.result,
+          nodes := map keep g.nodes, regions := map (bind . fst) edits } g)
   where
     sole : UOpId -> UOpId -> Bool
     sole v owner = all (\n => n.nodeId == owner || not (elem v n.src)) g.nodes
@@ -184,7 +184,7 @@ rewriteCaller : Sources -> (Plan, List FnGraph) -> FnGraph -> (Plan, List FnGrap
 rewriteCaller sources (plan, done) g =
   let (p, edits, removed) = foldl (apply sources) (plan, [], []) (requests sources g)
       node = \n => fromMaybe n (lookupAssoc n.nodeId edits)
-      region = \r => { stmts $= filter (\v => not (elem v removed)) } r
+      region = \r => retainBindings r (filter (\v => not (elem v removed)) r.stmts)
       out = if null edits then g else { nodes $= map node, regions $= map region } g
   in (p, out :: done)
 
