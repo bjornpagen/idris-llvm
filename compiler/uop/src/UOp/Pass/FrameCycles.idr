@@ -392,17 +392,15 @@ data Pieces : (0 members : StrMap SccMember) -> (0 sites : List UOpId) -> Type w
   Resume : ContRec -> Finished members -> Pieces members more -> Pieces members (u :: more)
 
 splitAllST : Nat -> Nat -> Nat -> (members : StrMap SccMember) -> LayoutTable ->
-             (source : FnGraph) -> CallCredits source -> Fragment ->
+             (source : FnGraph) -> CallCredits source -> ReadCheck -> Fragment ->
              (sites : List UOpId) -> ST s (Either String (Pieces members sites))
-splitAllST _ _ _ members _ _ _ row [] = pure (map Worker (finish members row))
-splitAllST scc tag idx members layouts source credit row (u :: us) = do
-  let reads = prepareReads (\t => isTrackedLayoutTy t layouts) row.graph
+splitAllST _ _ _ members _ _ _ _ row [] = pure (map Worker (finish members row))
+splitAllST scc tag idx members layouts source credit reads row (u :: us) = do
   Right split <- splitOneCyclicCallSiteST scc tag idx members layouts row
-                   (\v => isRight (reads (const False) [v])) source.fnName (destinationPair credit)
-                   (\v => either (Left . show) Right (remainingCredit credit u v)) u
+                   (\v => isRight (reads (const False) [v])) source credit u
     | Left e => pure (Left e)
   let Right cont = finish members split.newContFn | Left e => pure (Left e)
-  Right tail <- splitAllST scc (S tag) (S idx) members layouts source credit split.updatedCaller us
+  Right tail <- splitAllST scc (S tag) (S idx) members layouts source credit reads split.updatedCaller us
     | Left e => pure (Left e)
   pure (Right (Resume split.newContRec cont tail))
 
@@ -452,7 +450,8 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
     order <- splitOrderST memMap worker
     next <- lenSTVec contsVec
     idx <- lenSTVec fnsVec
-    Right code <- splitAllST sccId (S next) idx memMap layouts source credit (plain worker) order
+    let reads = prepareReads (\t => isTrackedLayoutTy t layouts) source
+    Right code <- splitAllST sccId next idx memMap layouts source credit reads (plain worker) order
       | Left err => writeSTRef problem (Just err)
     installST fnsVec contsVec code)
   Nothing <- readSTRef problem | Just err => pure (Left err)

@@ -19,6 +19,7 @@ import UOp.Wire
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
 import UOp.Pass.TailLoop
@@ -160,6 +161,34 @@ record SccMember where
   index      : Nat
   loopInit   : Maybe (Ty, ConstVal)
 
+savedDestination : Maybe (UOpId,UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId,UOpId))
+savedDestination Nothing _ = Just []
+savedDestination (Just (root, current)) row =
+  case (lookup root slots, lookup current slots) of
+    (Nothing, Nothing) => Just []
+    (Just (Held 1), Just (Held 1)) => Just [(root, current)]
+    _ => Nothing
+  where
+    slots : List (UOpId, SpillRole)
+    slots = map (\f => (f.source, f.role)) row.saved
+
+-- The root and its hole still name the same destination when suspended.
+-- This witness ties the two saved unit credits to the original worker and
+-- to a nonzero arm in the precise layout. Only the slot IDs survive.
+export
+data SavedAt : (0 row : FrameLayout table 0) -> (0 tag : Nat) ->
+               (0 original : String) -> (0 pairs : List (UOpId,UOpId)) -> Type where
+  Across : {0 g : FnGraph} -> (0 cs : CallCredits g) -> (0 fits : Encoded row (S k)) ->
+           (0 exact : savedDestination (destinationPair cs) row = Just pairs) ->
+           SavedAt row (S k) g.fnName pairs
+
+checkSaved : {g : FnGraph} -> (cs : CallCredits g) -> (row : FrameLayout table 0) ->
+             (0 fits : Encoded row (S k)) ->
+             Maybe (ps : List (UOpId,UOpId) ** SavedAt row (S k) g.fnName ps)
+checkSaved cs row fits with (savedDestination (destinationPair cs) row) proof exact
+  _ | Nothing = Nothing
+  _ | Just ps = Just (ps ** Across cs fits exact)
+
 public export
 record ContRec where
   constructor MkContRec
@@ -167,12 +196,12 @@ record ContRec where
   retTy      : Ty
   0 originLayouts : LayoutTable
   frame      : FrameLayout originLayouts 0
-  0 callFits : Encoded frame tag
   contName   : String
   contFnIdx  : Nat
   original   : String
   callId     : UOpId
   destinations : List (UOpId,UOpId)
+  0 rights : SavedAt frame tag original destinations
 
 export
 canInline : ContRec -> Bool
@@ -492,23 +521,15 @@ rebindLoansST names row =
       Just xs' <- mapStrictST (lookupNatMap names) xs | Nothing => pure Nothing
       pure (Just (v', (x', xs')))
 
-savedDestination : Maybe (UOpId,UOpId) -> FrameLayout table 0 -> Maybe (List (UOpId,UOpId))
-savedDestination Nothing _ = Just []
-savedDestination (Just (root, current)) row =
-  case (lookup root slots, lookup current slots) of
-    (Nothing, Nothing) => Just []
-    (Just (Held 1), Just (Held 1)) => Just [(root, current)]
-    _ => Nothing
-  where
-    slots : List (UOpId, SpillRole)
-    slots = map (\f => (f.source, f.role)) row.saved
-
 export
 splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> LayoutTable -> Fragment ->
-                           (UOpId -> Bool) -> String -> Maybe (UOpId,UOpId) ->
-                           (UOpId -> Either String Nat) -> UOpId -> ST s (Either String SplitResult)
-splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts (Built fg0 grants via)
-                         pinned original destination credits site = do
+                           (UOpId -> Bool) -> (g : FnGraph) -> CallCredits g ->
+                           UOpId -> ST s (Either String SplitResult)
+splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grants via)
+                         pinned g ledger site = do
+  let original = g.fnName
+  let credits = \v => either (Left . show) Right (remainingCredit ledger site v)
+  let nextTag = S next
   callerArena <- loadFnArenaST fg0
   nCap <- readSTRef callerArena.nextNode
   rCap <- readSTRef callerArena.nextRgn
@@ -672,7 +693,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts (Built fg0 gr
   rawMetas <- readSTRef capMetaRev
   let sortedMetas = sortCapMetasDesc (reverse rawMetas)
   let (frame, unitCaps) = packCapMetas sortedMetas 0
-  let Just fits = encodeFrame frame nextTag
+  let Just fits = encodeFrame frame (S next)
     | Nothing => pure (Left (fg0.fnName ++ ": frame size or tag exceeds signed i64"))
   let contName   = "__idr_cont_s" ++ show sccId ++ "_k" ++ show nextTag
 
@@ -685,7 +706,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts (Built fg0 gr
     (uncurry (insertNatMap nodeRemap))
   Just aliases <- rebindLoansST nodeRemap frame
     | Nothing => pure (Left (original ++ ": missing backing slot for local loan"))
-  let Just pairs = savedDestination destination frame
+  let Just (pairs ** rights) = checkSaved ledger frame fits
     | Nothing => pure (Left (original ++ ": partial or duplicated destination"))
   forEachST unitCaps (\(u, t) => do
     cNew <- emitEmptyST contArena t
@@ -733,7 +754,7 @@ splitOneCyclicCallSiteST sccId nextTag newContFnIdx memMap layouts (Built fg0 gr
   let start = { stmts := stmts, decls := map (\label => (length stmts, label)) imported } root
   putRegionST contArena (appendRegion start suffix)
   contFg <- freezeFnArenaST contArena
-  let contRec = MkContRec nextTag callRetTy layouts frame fits contName newContFnIdx original callId pairs
+  let contRec = MkContRec (S next) callRetTy layouts frame contName newContFnIdx g.fnName callId pairs rights
 
   -- 5. Rewrite caller (`callerArena`): push frame, store captures + tag, tail-call `__fr`, prune dead joins & tail
   -- The caller loses the suffix and every join declared in this
