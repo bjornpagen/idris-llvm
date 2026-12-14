@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Lazy memo thunks (CAF globals and heap suspensions with blackhole detection
-||| and checked-runtime tracking), string concatenation/builders, and runtime
-||| `OpExtCall` lowering to canonical LLVM 24 IR in flat `Linear.ST`.
+||| Runtime string builders, built-ins and Rust calls in flat Linear.ST.
 module UOp.Emit.LLVM.MemoStr
 
 import Data.List
@@ -15,7 +13,6 @@ import UOp.Emit.Driver
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
-import UOp.Emit.LLVM.Drop
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Layout
@@ -26,216 +23,7 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
--- 1. Checked-runtime live memo tracking & exit teardown
-
-ensureMemoTrackFn : ModCtx s -> ST s String
-ensureMemoTrackFn mod = do
-  let fnName = "__idris_memo_track"
-  done <- readSTRef mod.memoTrackDoneRef
-  unlessST done $ do
-    writeSTRef mod.memoTrackDoneRef True
-    _ <- emitHelperFn mod fnName lVoid "" [(lPtr, "")] CCC False False (\subCtx, args => case args of
-      [cell] => do
-        headNm  <- ensureLiveMemoHead mod
-        let headGv = mkConst lPtr (llvmGlobalRef headNm)
-        oldHead <- loadAt subCtx lPtr headGv 0 0
-        storeAt subCtx nullPtr cell 24 0
-        storeAt subCtx oldHead cell 32 0
-        ne <- emitICmp subCtx "ne" oldHead nullPtr
-        emitIfTrue subCtx ne "mt" (storeAt subCtx cell oldHead 24 0)
-        storeAt subCtx cell headGv 0 0
-        emitRetVoid subCtx
-      _ => emitRetVoid subCtx)
-    pure ()
-  pure fnName
-
-public export
-emitClearLiveMemos : EmitCtx s -> ST s ()
-emitClearLiveMemos ctx = do
-  hasHead <- readSTRef ctx.mod.liveMemoHeadRef
-  whenST hasHead $ do
-    let headGv = mkConst lPtr (llvmGlobalRef "__idris_live_memos")
-    scanStart <- mkBB ctx "memo.scan.start"
-    scanLoop  <- mkBB ctx "memo.scan.loop"
-    scanBody  <- mkBB ctx "memo.scan.body"
-    scanClear <- mkBB ctx "memo.scan.clear"
-    scanNext  <- mkBB ctx "memo.scan.next"
-    scanDone  <- mkBB ctx "memo.scan.done"
-    emitBr ctx scanStart
-    setInsertPoint ctx scanStart
-    headVal <- loadAt ctx lPtr headGv 0 0
-    emitBr ctx scanLoop
-    setInsertPoint ctx scanLoop
-    (curPhi, curVal) <- createPhi ctx lPtr "mcur"
-    addPhiIncoming ctx curPhi headVal scanStart
-    hasCur <- emitICmp ctx "ne" curVal nullPtr
-    emitCondBr ctx hasCur scanBody scanDone
-    setInsertPoint ctx scanBody
-    stVal <- loadAt ctx lI32 curVal 4 0
-    isCached <- emitICmp ctx "eq" stVal (ci32 2)
-    emitCondBr ctx isCached scanClear scanNext
-    setInsertPoint ctx scanClear
-    storeAt ctx (ci32 4) curVal 4 0
-    emitCallMemoDrop ctx curVal
-    emitBr ctx scanStart
-    setInsertPoint ctx scanNext
-    nxt <- loadAt ctx lPtr curVal 32 0
-    addPhiIncoming ctx curPhi nxt scanNext
-    emitBr ctx scanLoop
-    setInsertPoint ctx scanDone
-
--- 2. OpMemoDelay & OpMemoForce
-
-loadCapturedParams : FnCtx s -> LlvmVal -> Nat -> List BlockArg -> ST s ()
-loadCapturedParams _ _ _ [] = pure ()
-loadCapturedParams fc th off (a :: rest) = do
-  v <- loadAt fc.emit (llvmTy fc.emit.mod.layouts a.argTy) th off 0
-  insertNatMap fc.vals a.argId v
-  loadCapturedParams fc th (off + 8) rest
-
-dropCapturedParams : EmitCtx s -> LayoutTable -> LlvmVal -> Nat -> Nat -> List Ty -> ST s ()
-dropCapturedParams _ _ _ _ _ [] = pure ()
-dropCapturedParams ctx tbl th payOff idx (cTy :: rest) = do
-  whenST (isManagedTy cTy) $ do
-    v <- loadAt ctx (llvmTy tbl cTy) th (payOff + idx * 8) 0
-    emitDropOfTy ctx v cTy DropFull
-  dropCapturedParams ctx tbl th payOff (S idx) rest
-
-storeCaptures : EmitCtx s -> LlvmVal -> Nat -> Nat -> List LlvmVal -> ST s ()
-storeCaptures _ _ _ _ [] = pure ()
-storeCaptures ctx cell payOff idx (v :: vs) = do
-  storeAt ctx v cell (payOff + idx * 8) 0
-  storeCaptures ctx cell payOff (S idx) vs
-
-public export
-emitMemoDelay : LowerRegionFn s -> FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitMemoDelay lowerRgn fc nd caps = do
-  let ctx = fc.emit
-      mod = ctx.mod
-  InstMemoDelay isCafFlag memoRgn <- pure nd.instr
-    | _ => failEmitVal ctx "expected memo allocation"
-  TMemo resTy <- pure nd.ty | _ => failEmitVal ctx "missing memo result type"
-  mrn <- lookupNatMap fc.rgnMap memoRgn
-  case mrn of
-    Nothing => failEmitVal ctx "OpMemoDelay missing body region"
-    Just rn => do
-      let payOff  = memoPayloadOffset mod.opts
-          resLlvm = llvmTy mod.layouts resTy
-          pAttrs  = cellArgAttrs 24
-      let evalName = memoEvalName fc.fg.fnName nd.nodeId
-      let capTys = map (.argTy) rn.args
-      evalSym <- emitHelperFn mod evalName resLlvm (valueAttrs mod.layouts resTy) [(lPtr, pAttrs)] CCC False False (\subCtx, args =>
-        case args of
-          [th] => do
-            evalEntry <- getInsertBlock subCtx
-            subFc <- newIsolatedFnCtx subCtx fc CCC resLlvm
-            loadCapturedParams subFc th payOff rn.args
-            retBB <- mkBB subCtx "memo.ret"
-            setInsertPoint subCtx retBB
-            (retPhi, retVal) <- createPhi subCtx resLlvm "memo.rv"
-            emitRet subCtx retVal
-            setInsertPoint subCtx evalEntry
-            insertNatMap subFc.rgnEntryBB memoRgn evalEntry
-            lowerRgn subFc memoRgn RMInlineExit (Just (retBB, Just retPhi))
-          _ => emitUnreachable subCtx)
-      -- A freestanding instance reclaims the whole region after each
-      -- operation. No cached pointer may outlive the call that produced it.
-      let isCaf          = isCafFlag && isNil caps && mod.opts.target.arch /= ArchWasm64
-          valBytes       = max (max (layoutTySize mod.layouts resTy) 8) (length caps * 8)
-          totalMemoBytes = payOff + valBytes
-      let dropName = memoDropName fc.fg.fnName nd.nodeId
-      dropSym <- emitHelperFn mod dropName lVoid "" [(lPtr, pAttrs)] CCC True True (\subCtx, args =>
-        case args of
-          [th] => do
-            dUneval <- mkBB subCtx "memo.drop.uneval"
-            dCached <- mkBB subCtx "memo.drop.cached"
-            dClear  <- mkBB subCtx "memo.drop.clear"
-            dFree   <- mkBB subCtx "memo.drop.free"
-            stLd <- loadWithRange subCtx lI32 th 4 0 False 32 0 5
-            emitSwitch subCtx stLd dFree [(ci32 0, dUneval), (ci32 2, dCached), (ci32 4, dClear)]
-            setInsertPoint subCtx dUneval
-            dropCapturedParams subCtx mod.layouts th payOff 0 capTys
-            emitBr subCtx dFree
-            let dropCached : ST s () = do
-                  storeAt subCtx (ci32 3) th 4 0
-                  whenST (isManagedTy resTy) $ do
-                    cv <- loadAt subCtx resLlvm th payOff 0
-                    emitDropOfTy subCtx cv resTy DropFull
-            setInsertPoint subCtx dCached
-            dropCached
-            emitBr subCtx dFree
-            setInsertPoint subCtx dClear
-            dropCached
-            emitRetVoid subCtx
-            setInsertPoint subCtx dFree
-            unlessST isCaf $ do
-              whenST mod.opts.checkedRuntime $ do
-                untrSym <- ensureMemoUntrackFn mod
-                _ <- emitCall subCtx CCC lVoid untrSym [th]
-                pure ()
-              emitFreeSized subCtx th totalMemoBytes
-            emitRetVoid subCtx
-          _ => emitRetVoid subCtx)
-      ifST isCaf
-        (do cafUid <- freshUnique mod
-            let cafNm  = "__idris_caf_" ++ show cafUid
-                padLen = minus payOff 24 + valBytes
-                padTy  = "[" ++ show padLen ++ " x i8]"
-                def    = llvmGlobalRef cafNm ++ " = private global { { i32, i32 }, ptr, ptr, " ++ padTy
-                         ++ " } { { i32, i32 } zeroinitializer, ptr " ++ llvmGlobalRef evalSym
-                         ++ ", ptr " ++ llvmGlobalRef dropSym
-                         ++ ", " ++ padTy ++ " zeroinitializer }, align 8"
-            addGlobal mod def
-            _ <- pushSTVec mod.cafGlobals (cafNm, dropSym)
-            pure (mkConst lPtr (llvmGlobalRef cafNm)))
-        (do cell <- emitAllocCell ctx (ci64 totalMemoBytes)
-            storeAt ctx (ci32 1) cell 0 4
-            storeAt ctx (ci32 0) cell 4 4
-            storeAt ctx (mkConst lPtr (llvmGlobalRef evalSym)) cell 8 0
-            storeAt ctx (mkConst lPtr (llvmGlobalRef dropSym)) cell 16 0
-            whenST mod.opts.checkedRuntime $ do
-              trSym <- ensureMemoTrackFn mod
-              _ <- emitCall ctx CCC lVoid trSym [cell]
-              pure ()
-            storeCaptures ctx cell payOff 0 caps
-            pure cell)
-
-public export
-emitMemoForce : EmitCrashFn s -> FnCtx s -> UOpNode -> Loc -> LlvmVal -> ST s LlvmVal
-emitMemoForce emitCrash fc nd loc thunk = do
-  let ctx = fc.emit
-      mod = ctx.mod
-      payOff  = memoPayloadOffset mod.opts
-      resLlvm = llvmTy mod.layouts nd.ty
-  cachedBB <- mkBB ctx "memo.cached"
-  evalBB   <- mkBB ctx "memo.eval"
-  bhBB     <- mkBB ctx "memo.bh"
-  doneBB   <- mkBB ctx "memo.done"
-  stLd <- loadWithRange ctx lI32 thunk 4 0 False 32 0 5
-  emitSwitch ctx stLd cachedBB [(ci32 0, evalBB), (ci32 1, bhBB)]
-  setInsertPoint ctx bhBB
-  emitCrash fc CrashSuspensionForcedItself loc []
-  emitUnreachable ctx
-  setInsertPoint ctx evalBB
-  storeAt ctx (ci32 1) thunk 4 0
-  fnPtr    <- loadAt ctx lPtr thunk 8 0
-  computed <- emitIndirectCall ctx CCC resLlvm fnPtr [thunk]
-  storeAt ctx computed thunk payOff 0
-  storeAt ctx (ci32 2) thunk 4 0
-  evalEnd <- getInsertBlock ctx
-  emitBr ctx doneBB
-  setInsertPoint ctx cachedBB
-  cached <- loadAt ctx resLlvm thunk payOff 0
-  cachedEnd <- getInsertBlock ctx
-  emitBr ctx doneBB
-  setInsertPoint ctx doneBB
-  (phiId, phiVal) <- createPhi ctx resLlvm "memo.v"
-  addPhiIncoming ctx phiId computed evalEnd
-  addPhiIncoming ctx phiId cached cachedEnd
-  emitDup ctx phiVal nd.ty
-  pure phiVal
-
--- 3. String Concatenation & Mutable Builder Writes
+-- 1. String Concatenation & Mutable Builder Writes
 
 public export
 emitStrConcat : EmitCtx s -> List LlvmVal -> ST s LlvmVal
@@ -341,7 +129,7 @@ emitStrPut ctx partTy bVal partVal = do
   v2 <- emitInsertValue ctx v1 s1 2
   emitInsertValue ctx v2 r1 3
 
--- 4. External Call Lowering (`OpExtCall`)
+-- 2. External Call Lowering (`OpExtCall`)
 
 extRetAttrs : LayoutTable -> LlvmTy -> Ty -> Bool -> String
 extRetAttrs _    LVoid _  _       = ""

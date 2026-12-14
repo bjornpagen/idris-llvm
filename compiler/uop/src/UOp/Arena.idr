@@ -268,33 +268,6 @@ viewReduction nd = do
   guard (step.stateTy == nd.ty)
   Just (MkReduction step ext seed body (foldPermission step nd.flags))
 
--- The address determines whether an index is present and what it counts.
--- Byte offsets have no element alignment, even for a word-sized primitive.
-public export
-data BufferAddress a = RefCell a | ExtentOf a | LinearSlot a a | IOSlot a a | ByteOffset a a
-
-public export
-data BufferAction a = ReadCell | WriteCell a | ExchangeCell MemScope CacheHint a
-
-export
-record BufferAccess (a : Type) where
-  constructor Access
-  location : BufferAddress a
-  element : Ty
-  operation : BufferAction a
-
-export
-(.address) : BufferAccess a -> BufferAddress a
-(.address) b = b.location
-
-export
-(.elementTy) : BufferAccess a -> Ty
-(.elementTy) b = b.element
-
-export
-(.action) : BufferAccess a -> BufferAction a
-(.action) b = b.operation
-
 -- Once the access is checked, the address is borrowed and the replacement
 -- moves into the slot. The returned old value belongs to the caller.
 export
@@ -307,30 +280,17 @@ exchangeTransfer _ = Nothing
 -- Only a typed slot can transfer the old owner via exchange.
 export
 viewBufferAccess : Instruction -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
-viewBufferAccess ins result args = case args of
-  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
-  (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
-  (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
-  [(t, buf)] => guard (hasStoredExtent t && ins == InstLoad && result == TInt W64 Signed) $>
-                Access (ExtentOf buf) result ReadCell
-  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (ins, rest) of
-    (InstLoad, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
-    (InstStore, [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
-    _ => Nothing
-  _ => Nothing
-  where
-    typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
-    typed loc t rest = case (ins, rest) of
-      (InstLoad, []) => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
-      (InstStore, [(u, v)]) => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
-      (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
-      _ => Nothing
+viewBufferAccess InstLoad = decodeSlotAccess ReadCell
+viewBufferAccess InstStore = decodeSlotAccess (WriteCell ())
+viewBufferAccess (InstExchange sc ch) = decodeSlotAccess (ExchangeCell sc ch ())
+viewBufferAccess _ = \_, _ => Nothing
 
 -- These borrows retain a managed copy in a mutable slot. Exchange instead
 -- transfers the replacement and returns the previous owner.
 public export
 retainsInSlot : Instruction -> Bool
 retainsInSlot (InstAlloc AllocIORef) = True
+retainsInSlot (InstAlloc AllocCaf) = True
 retainsInSlot InstStore = True
 retainsInSlot _ = False
 
@@ -910,13 +870,6 @@ allocUniform m (t :: ts) st =
       (us, envRest, st2) = allocUniform m ts ({nextNode := S u} st)
   in (MkBlockArg u t m :: us, ECons u envRest, st2)
 
-public export
-bufTargetSrcs : Env ctx UOpId -> BufTarget ctx a -> List UOpId
-bufTargetSrcs env (BufLArray b i)  = [lookupVar env b, lookupVar env i]
-bufTargetSrcs env (BufIOArray b i) = [lookupVar env b, lookupVar env i]
-bufTargetSrcs env (BufIORef r)     = [lookupVar env r]
-bufTargetSrcs env (BufBytes b i)   = [lookupVar env b, lookupVar env i]
-
 mutual
   public export
   lowerRegionBody : RegionId -> Env joins RegionId -> Env loops RegionId -> Env ctx UOpId ->
@@ -1050,25 +1003,16 @@ mutual
         (u, st1) = allocNode 0 resTy r us (InstAlloc kind) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtent obj k) st =
-    let (u, st1) = allocNode 0 (TInt W64 Signed) r [lookupVar vEnv obj] InstLoad st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad t args k) st =
+    let (u, st1) = allocNode 0 t r (lookupAllVars vEnv args) InstLoad st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad elemTy target k) st =
-    let srcs = bufTargetSrcs vEnv target
-        (u, st1) = allocNode 0 elemTy r srcs InstLoad st
-    in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
-
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore target val k) st =
-    let srcs = bufTargetSrcs vEnv target ++ [lookupVar vEnv val]
-        (u, st1) = allocNode 0 TUnit r srcs InstStore st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore args k) st =
+    let (u, st1) = allocNode 0 TUnit r (lookupAllVars vEnv args) InstStore st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) st =
-    let ub = lookupVar vEnv buf
-        ui = lookupVar vEnv idx
-        uv = lookupVar vEnv val
-        (u, st1) = allocNode 0 a r [ub, ui, uv] (InstExchange sc ch) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch t args k) st =
+    let (u, st1) = allocNode 0 t r (lookupAllVars vEnv args) (InstExchange sc ch) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayUpdate a buf idx upd k) st =
@@ -1115,7 +1059,7 @@ mutual
         (u, st1) = allocNode 0 (TSum sid) r (ut :: us) (InstReuse sid cid mask) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff _ resTy args k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k) st =
     let us = lookupAllVars vEnv args
         (u, st1) = allocNode 0 resTy r us (InstFrameOp fk bytesOrOff) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
@@ -2068,6 +2012,18 @@ checkPrefixes call _ [(TBuffer, _)] = Left (ErrTypeMismatch call "missing Rust b
 checkPrefixes call fetch (_ :: rest) = checkPrefixes call fetch rest
 checkPrefixes _ _ [] = Right ()
 
+-- A closed suspension has one mutable slot per nullary initializer.
+-- The tag is stable across cloning and across all functions in the module.
+export
+cafIdentity : (UOpId -> Maybe UOpNode) -> UOpNode -> Maybe (Nat, Nat)
+cafIdentity fetch nd = do
+  InstAlloc AllocCaf <- pure nd.instr | _ => Nothing
+  [u] <- pure nd.src | _ => Nothing
+  seed <- fetch u
+  InstConst (CAtom sid cid) <- pure seed.instr | _ => Nothing
+  guard (seed.ty == TSum sid && nd.ty == TIORef seed.ty)
+  Just (sid, cid)
+
 -- The same decision accepts direct builder operands and resolved wire
 -- operands. Graph admission first checks lexical membership and order.
 export
@@ -2149,7 +2105,7 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
-      when (caf && not (null tys)) (Left (ErrTypeMismatch nd.nodeId "shared memo cannot have local captures"))
+      unless (memoCapturesOk caf tys) (Left (ErrTypeMismatch nd.nodeId "shared memo cannot have local captures"))
     InstMemoForce _ =>
       case tys of
         [TMemo a] => if nd.ty == a then Right ()
@@ -2186,9 +2142,15 @@ checkInstruction ph env returns nd tys = do
       if tys == [TInt W64 Signed, red.accTy] then Right ()
          else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
     InstBarrier _ => unless (null tys && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "barrier takes no operands and returns unit"))
-    InstAlloc kind =>
-      if allocTypesOk kind tys nd.ty then Right ()
-      else Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
+    InstAlloc kind => do
+      unless (allocTypesOk kind tys nd.ty) $
+        Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
+      when (kind == AllocCaf) $ do
+        when (phaseOrd ph < phaseOrd PhPostArrays) $ Left (ErrPhaseViolation ph nd.op nd.nodeId)
+        Just (sid, cid) <- pure (cafIdentity env.resultFor nd)
+          | Nothing => Left (ErrTypeMismatch nd.nodeId "caf requires a constant atom initializer")
+        unless (env.fieldsFor sid cid == Just []) $
+          Left (ErrTypeMismatch nd.nodeId "caf initializer must be nullary")
     InstLoad => checkAccess nd tys
     InstStore => checkAccess nd tys
     InstExchange _ _ => checkAccess nd tys
@@ -2206,13 +2168,9 @@ checkInstruction ph env returns nd tys = do
       unless (length tys == 1 && nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "dup expects one operand and returns unit"))
     InstDrop dk => do
       unless (nd.ty == TUnit) (Left (ErrTypeMismatch nd.nodeId "drop returns unit"))
-      case (dk, tys) of
-        (DropToken, [TReuseTok])      => Right ()
-        (DropMaybeToken, [TReuseTok]) => Right ()
-        (DropToken, _)                => Left (ErrTypeMismatch nd.nodeId "drop.token expects reuse_tok")
-        (DropMaybeToken, _)           => Left (ErrTypeMismatch nd.nodeId "drop.maybe_token expects reuse_tok")
-        (_, [_])                      => Right ()
-        _                             => Left (ErrTypeMismatch nd.nodeId "drop expects 1 arg")
+      case dropInputError dk tys of
+        Nothing => Right ()
+        Just why => Left (ErrTypeMismatch nd.nodeId why)
     InstIsUnique =>
       if length tys == 1 && nd.ty == TBool then Right ()
       else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
@@ -2248,10 +2206,8 @@ checkInstruction ph env returns nd tys = do
                         else Left (ErrTypeMismatch nd.nodeId "hole.take type mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "hole.take expects THolePtr a")
     InstFrameOp fk n =>
-      let addr = \t => if t == TInt W64 Signed then Just () else Nothing
-      in case frameAccess addr fk n nd.ty tys of
-           Just _ => Right ()
-           Nothing => Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature"))
+      unless (frameSignature fk n nd.ty tys)
+        (Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature")))
     InstCall fid nm => checkCall env.called nd.nodeId fid nm tys (Just nd.ty) "call"
     InstTailCall fid nm =>
       checkCall env.called nd.nodeId fid nm tys returns "tail_call"

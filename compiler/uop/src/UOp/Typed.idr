@@ -236,15 +236,6 @@ lookupClosSig : ClosEnv -> Nat -> Maybe ClosSig
 lookupClosSig [] _ = Nothing
 lookupClosSig ((k, s) :: rest) cid = if k == cid then Just s else lookupClosSig rest cid
 
-||| Strictly typed mutable storage targets for `SLoad` / `SStore`.
-||| Eliminates fake `idx = 0` on `IORef` and forbids passing `THolePtr` or scalars.
-public export
-data BufTarget : List Ty -> Ty -> Type where
-  BufLArray  : Var ctx (TLArray 1 a) -> Var ctx (TInt W64 Signed) -> BufTarget ctx a
-  BufIOArray : Var ctx (TIOArray a) -> Var ctx (TInt W64 Signed) -> BufTarget ctx a
-  BufIORef   : Var ctx (TIORef a) -> BufTarget ctx a
-  BufBytes   : Var ctx TBuffer -> Var ctx (TInt W64 Signed) -> {auto 0 valid : isPrimScalarTy a = True} -> BufTarget ctx a
-
 public export
 scalarCast : Ty -> Ty -> Bool
 scalarCast a b = a /= TBig && b /= TBig
@@ -385,6 +376,7 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Lazy suspensions (isolated `gctx = []`)
   SMemoDelay : (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
+               {auto 0 closed : memoCapturesOk isStaticCaf capTys = True} ->
                AllVars ctx capTys ->
                Region tenv sigs cenv ph [] [] capTys [] resTy ->
                Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftGuards gctx) retT ->
@@ -418,27 +410,24 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Linear & mutable memory
   SAlloc : {0 operands : List Ty} -> (kind : AllocKind) -> AllVars ctx operands -> (resTy : Ty) ->
+           {auto 0 localRef : (kind == AllocCaf) = False} ->
            {auto 0 valid : allocationInputs kind resTy = Just operands} ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SExtent : Var ctx t -> {auto 0 stored : hasStoredExtent t = True} ->
-            Region tenv sigs cenv ph joins loops (TInt W64 Signed :: ctx) (shiftGuards gctx) retT ->
-            Region tenv sigs cenv ph joins loops ctx gctx retT
-
-  SLoad : (elemTy : Ty) -> BufTarget ctx elemTy ->
-          {auto 0 slot : slotElementOk RetainSlot elemTy = True} ->
-          Region tenv sigs cenv ph joins loops (elemTy :: ctx) (shiftGuards gctx) retT ->
+  SLoad : {0 ts : List Ty} -> (t : Ty) -> AllVars ctx ts ->
+          {auto 0 slot : slotSignature ReadCell t ts = True} ->
+          Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SStore : BufTarget ctx valTy -> Var ctx valTy ->
-           {auto 0 slot : slotElementOk RetainSlot valTy = True} ->
+  SStore : {0 ts : List Ty} -> AllVars ctx ts ->
+           {auto 0 slot : slotSignature (WriteCell ()) TUnit ts = True} ->
            Region tenv sigs cenv ph joins loops ctx gctx retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SExchange : MemScope -> CacheHint -> (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) -> Var ctx elemTy ->
-              {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
-              Region tenv sigs cenv ph joins loops (elemTy :: ctx) (shiftGuards gctx) retT ->
+  SExchange : {0 ts : List Ty} -> (sc : MemScope) -> (ch : CacheHint) -> (t : Ty) -> AllVars ctx ts ->
+              {auto 0 slot : slotSignature (ExchangeCell sc ch ()) t ts = True} ->
+              Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SArrayUpdate : (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) ->
@@ -458,7 +447,7 @@ data Region : (0 tenv : TypeEnv) ->
          Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SDrop : {auto 0 ok : allowedInPhase ph OpDrop = True} ->
-          DropKind -> Var ctx a ->
+          (dk : DropKind) -> Var ctx a -> {auto 0 input : dropInputError dk [a] = Nothing} ->
           Region tenv sigs cenv ph joins loops ctx gctx retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
@@ -484,8 +473,8 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Post-Frames LIFO frame-stack ops
   SFrameOp : {auto 0 ok : allowedInPhase ph OpFrameOp = True} ->
-             FrameKind -> (bytesOrOff : Nat) -> (argTys : List Ty) -> (resTy : Ty) ->
-             AllVars ctx argTys ->
+             {0 ts : List Ty} -> (fk : FrameKind) -> (bytesOrOff : Nat) -> (resTy : Ty) ->
+             AllVars ctx ts -> {auto 0 valid : frameSignature fk bytesOrOff resTy ts = True} ->
              Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
              Region tenv sigs cenv ph joins loops ctx gctx retT
 

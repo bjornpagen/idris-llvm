@@ -528,10 +528,7 @@ record ModCtx (0 s : Type) where
   sumReleaseKnown     : STBitSet s
   sumReleaseChildDone : STBitSet s
   sumSccGroup         : STNatMap s Nat
-  memoTrackDoneRef    : STRef s Bool
-  memoUntrackDoneRef  : STRef s Bool
-  liveMemoHeadRef     : STRef s Bool
-  cafGlobals          : STVec s (String, String)
+  cafGlobals          : STRef s (StrMap (), List (LlvmVal, Nat))
   mdPoolRef           : STRef s (StrMap Nat)
   mdList              : STVec s String
   attrGroupMapRef     : STRef s (StrMap Nat)
@@ -648,10 +645,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   sumReleaseKnown <- newSTBitSet shared.sumCap
   sumReleaseChildDone <- newSTBitSet shared.sumCap
   sumSccGroup <- newSTNatMap shared.sumCap
-  memoTrackDoneRef <- newSTRef False
-  memoUntrackDoneRef <- newSTRef False
-  liveMemoHeadRef <- newSTRef False
-  cafGlobals <- newSTVec 8
+  cafGlobals <- newSTRef (smEmpty, [])
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
   _ <- pushSTVec mdList "!{}"
@@ -663,7 +657,6 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone sumSccGroup
-          memoTrackDoneRef memoUntrackDoneRef liveMemoHeadRef
           cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
           uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
 
@@ -700,19 +693,6 @@ withInlineScope fc act = do
       Just old => insertNatMap fc.vals uid old
       Nothing  => deleteNatMap fc.vals uid))
   pure res
-
-||| Build a fresh isolated `FnCtx` for a memo eval helper sharing read-only graph tables.
-public export
-newIsolatedFnCtx : EmitCtx s -> FnCtx s -> CallConv -> LlvmTy -> ST s (FnCtx s)
-newIsolatedFnCtx subEmit fc cc retTy = do
-  recipes <- newSTVec 8
-  vals <- newSTNatMap fc.nodeCap
-  trail <- newSTVec 8
-  depth <- newSTRef (the Nat 0)
-  rgnBB <- newSTNatMap fc.rgnCap
-  rgnPh <- newSTNatMap fc.rgnCap
-  pure (MkFnCtx subEmit fc.fg cc retTy FreshCells fc.nodeCap fc.rgnCap
-          fc.nodeMap fc.argMap fc.rgnMap recipes vals trail depth rgnBB rgnPh)
 
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives
 
@@ -932,12 +912,8 @@ addPhiIncoming ctx pid val predBB = do
     Nothing => recordError ctx.mod ("unknown phi " ++ show pid)
     Just pn => do _ <- pushSTVec pn.incoming (val.repr, predBB); pure ()
 
--- 7. Callback Signatures Breaking Module Cycles Cleanly (Control -> MemoStr/Loops)
+-- Structured loops use the enclosing region emitter.
 
 public export
 LowerRegionFn : Type -> Type
 LowerRegionFn s = FnCtx s -> RegionId -> ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-
-public export
-EmitCrashFn : Type -> Type
-EmitCrashFn s = FnCtx s -> CrashCause -> Loc -> List LlvmVal -> ST s ()

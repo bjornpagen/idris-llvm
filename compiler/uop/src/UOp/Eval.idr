@@ -59,6 +59,7 @@ data Val : Type where
   VAtom    : (sumId : Nat) -> (ctorId : Nat) -> Val
   VCell    : Addr -> Val
   VArray   : Addr -> ArrayLayout -> Val
+  VCaf     : Addr -> Val
   VHole    : Addr -> Val
   VMemo    : Addr -> Val
   VClosure : RegionId -> List Val -> Val
@@ -81,6 +82,7 @@ eqVal (VStr a) (VStr b) = a == b
 eqVal (VBuilder a) (VBuilder b) = a == b
 eqVal (VAtom s1 c1) (VAtom s2 c2) = s1 == s2 && c1 == c2
 eqVal (VCell a) (VCell b) = a == b
+eqVal (VCaf a) (VCaf b) = a == b
 eqVal (VArray a x) (VArray b y) = a == b && x == y
 eqVal (VHole a) (VHole b) = a == b
 eqVal (VMemo a) (VMemo b) = a == b
@@ -111,6 +113,7 @@ Show Val where
   show (VBuilder s) = "builder(\"" ++ s ++ "\")"
   show (VAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
   show (VCell a) = "cell@" ++ show a
+  show (VCaf a) = "caf@" ++ show a
   show (VArray a LinearStorage) = "arr@" ++ show a
   show (VArray a (Strided off _)) = "view@" ++ show a ++ "+" ++ show off
   show (VHole a) = "hole@" ++ show a
@@ -240,6 +243,7 @@ record Heap where
   arrays         : List (Addr, ArrState)
   holes          : List (Addr, HoleState)
   memos          : List (Addr, MemoState)
+  cafs           : List ((Nat, Nat), Addr)
   frames         : List EvalFrame
   traceRev       : List Event
   liveAllocCount : Nat
@@ -248,7 +252,7 @@ record Heap where
 
 public export
 emptyHeap : Heap
-emptyHeap = MkHeap 1 [] [] [] [] [] [] 0 0 0
+emptyHeap = MkHeap 1 [] [] [] [] [] [] [] 0 0 0
 
 public export
 heapTrace : Heap -> List Event
@@ -303,6 +307,17 @@ construct flags sid cid fs h =
      then let a = h.nextAddr
           in (VCell a, { nextAddr := S a, cells := (a, CellStatic sid cid fs) :: h.cells } h)
      else let (a, h1) = allocCell sid cid fs h in (VCell a, h1)
+
+-- A CAF is a permanent root. Only its contents participate in ownership
+-- transfer. Re-entering the same initializer never resets a cached value.
+activateCaf : Nat -> Nat -> Heap -> (Val, Heap)
+activateCaf sid cid h = case lookup (sid, cid) h.cafs of
+  Just a => (VCaf a, h)
+  Nothing =>
+    let a = h.nextAddr
+        slot = ArrLive 1 [SlotVal (VAtom sid cid)]
+    in (VCaf a, { nextAddr := S a, cafs := ((sid, cid), a) :: h.cafs,
+                  arrays := (a, slot) :: h.arrays } h)
 
 allocSlots : List ArraySlot -> Heap -> (Addr, Heap)
 allocSlots slots h =
@@ -1013,6 +1028,7 @@ evalAccess access h = case access.address of
     (_, slots) <- liveSlots a h
     Right (VBits W64 Signed (cast (length slots)), h)
   RefCell (VArray a LinearStorage) => slotAccess a 0 access h
+  RefCell (VCaf a) => slotAccess a 0 access h
   LinearSlot (VArray a LinearStorage) idx => indexed a idx
   IOSlot (VArray a LinearStorage) idx => indexed a idx
   ByteOffset (VArray a LinearStorage) idx => do
@@ -1345,6 +1361,11 @@ mutual
                   other => Left other
               Right _ => Left (OutFault (FaultTypeError "apply expects closure") h)
           InstAlloc AllocBuilder => evalStmts fuel prog fg rest (setVal nd (VBuilder "") env) h
+          InstAlloc AllocCaf => do
+            Just (sid, cid) <- pure (cafIdentity (\u => lookupNode u fg.nodes) nd)
+              | Nothing => Left (OutFault (FaultTypeError "caf requires a constant atom initializer") h)
+            let (ref, h1) = activateCaf sid cid h
+            evalStmts fuel prog fg rest (setVal nd ref env) h1
           InstAlloc AllocIORef => do
             Right (values, env1) <- pure (demandVals nodeBound fg nd.src env h)
               | Left f => Left (OutFault f h)

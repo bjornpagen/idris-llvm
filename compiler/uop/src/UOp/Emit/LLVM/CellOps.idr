@@ -15,6 +15,8 @@ import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.DropSpec
 import UOp.Pass.STTables
+import UOp.Emit.Driver
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -205,22 +207,51 @@ emitSequence ctx nd slot countVal require = do
       Just n  => pure (ci64Signed (if n < 0 then 0 else n))
       Nothing => do neg <- emitICmp ctx "slt" v (ci64 0); emitSelect ctx neg (ci64 0) v
 
+-- The operand has already been lowered by emitAtomConstant. A mutable
+-- global keeps its address, even when two atoms share a representation.
+emitCaf : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
+emitCaf fc nd input = do
+  let ctx = fc.emit
+      mdl = ctx.mod
+  let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && mdl.opts.target.arch /= ArchWasm64
+    | False => failEmitVal ctx "CAF outside the native root compilation unit"
+  let [u] = nd.src | _ => failEmitVal ctx "missing CAF initializer"
+  seed <- lookupNatMap fc.nodeMap u
+  let Just (sid, cid) = cafIdentity (const seed) nd
+    | Nothing => failEmitVal ctx "invalid CAF initializer"
+  let ty = TSum sid
+      stride = (slotLayout mdl.layouts ty).slotStride
+  let True = isConstVal input && input.ty == llvmTy mdl.layouts ty && stride <= wordBytes
+    | False => failEmitVal ctx "CAF requires a constant sum slot"
+  let name = "__idris_caf_s" ++ show sid ++ "_c" ++ show cid
+      cell = mkConst lPtr (llvmGlobalRef name)
+  (seen, roots) <- readSTRef mdl.cafGlobals
+  unlessST (isJust (smLookup name seen)) $ do
+    let pad = "[" ++ show (minus wordBytes stride) ++ " x i8]"
+    addGlobal mdl (cell.repr ++ " = private global { { i32, i32 }, " ++ showLlvmTy input.ty
+                   ++ ", " ++ pad ++ " } { " ++ staticHeaderConst 0 ++ ", " ++ showTypedVal input
+                   ++ ", " ++ pad ++ " zeroinitializer }, align 8")
+    writeSTRef mdl.cafGlobals (smInsert name () seen, (cell, sid) :: roots)
+  pure cell
+
 public export
-emitAlloc : EmitCtx s -> UOpNode -> LlvmVal ->
+emitAlloc : FnCtx s -> UOpNode -> LlvmVal ->
             (LlvmVal -> ST s ()) -> ST s LlvmVal
-emitAlloc ctx nd input require =
-  let lays = ctx.mod.layouts
+emitAlloc fc nd input require =
+  let ctx = fc.emit
+      lays = ctx.mod.layouts
       sequenceOf = \slot => emitSequence ctx nd slot input require
-  in case nd.ty of
-    TIORef el => do
+  in case (nd.instr, nd.ty) of
+    (InstAlloc AllocCaf, _) => emitCaf fc nd input
+    (_, TIORef el) => do
       let slot = slotLayout lays el
       cell <- emitAllocCell ctx (ci64 (refBytes slot))
       storeBufferHeader ctx cell
       emitDup ctx input el
       storeAt ctx input cell cellHeaderBytes (slotAlign slot)
       pure cell
-    TBuffer      => sequenceOf byteSlot
-    TLArray _ el => sequenceOf (slotLayout lays el)
+    (_, TBuffer)      => sequenceOf byteSlot
+    (_, TLArray _ el) => sequenceOf (slotLayout lays el)
     _            => failEmitVal ctx "invalid allocation type"
 
 -- Keep the typed operand and LLVM value paired until the access has

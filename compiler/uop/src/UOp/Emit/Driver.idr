@@ -881,27 +881,15 @@ sealStackST tp roots rows = do
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   Right . Components tp n <$> readSTRef groups
 
--- The same memo drop callback has mutually exclusive states. A pending
--- thunk owns its captures, a cached thunk owns the result. Within a sum
--- component, cached recursive children bypass this callback altogether.
-record Callbacks where
-  constructor Thunk
-  evaluate, pending, cached : Nat
-
 record Disposal where
   constructor Release
   full, children : Nat
   step : Maybe (Nat, Nat)
 
-record MemoTrace where
-  constructor Tracing
-  finalizer, track, untrack : Nat
-
 record StackGraph (0 s : Type) where
   constructor Graph
   rows : STVec s StackActivation
-  trace : Maybe MemoTrace
-  indirect : STRef s (StrMap Callbacks)
+  finalizer : Maybe Nat
   sums : STNatMap s Disposal
   failed : STRef s (Maybe String)
 
@@ -915,40 +903,10 @@ connect g i j how = do
 vertex : StackGraph s -> String -> ST s Nat
 vertex g sym = pushSTVec g.rows (Calls sym [])
 
--- Only escaping thunks participate in indirect calls, grouped by their
--- result type. A direct force or drop knows the exact allocation site.
-memoHub : StackGraph s -> Ty -> ST s Callbacks
-memoHub g ty = do
-  table <- readSTRef g.indirect
-  let key = show ty
-  Nothing <- pure (smLookup key table) | Just i => pure i
-  i <- Thunk <$> vertex g "" <*> vertex g "" <*> vertex g ""
-  writeSTRef g.indirect (smInsert key i table)
-  pure i
-
-dropThunk : StackGraph s -> Nat -> Callbacks -> ST s ()
-dropThunk g i cb = do
-  connect g i cb.pending RetainFrame
-  connect g i cb.cached RetainFrame
-
-mutual
-  dropValue : StackGraph s -> Nat -> Ty -> ST s ()
-  dropValue g i (TSum sid) = do
-    Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
-    connect g i dest.full RetainFrame
-  dropValue g i (TMemo t) = memoHub g t >>= dropThunk g i
-  dropValue g i (TProd ts) = dropFields g i ts
-  dropValue g i (TIORef t) = dropValue g i t
-  dropValue g i (TIOArray t) = dropValue g i t
-  dropValue g i (TArray _ t) = dropValue g i t
-  dropValue g i (TLArray _ t) = dropValue g i t
-  dropValue _ _ _ = pure ()
-
-  dropFields : StackGraph s -> Nat -> List Ty -> ST s ()
-  dropFields _ _ [] = pure ()
-  dropFields g i (t :: rest) = do
-    dropValue g i t
-    dropFields g i rest
+dropValue : StackGraph s -> Nat -> Ty -> ST s ()
+dropValue g i ty = forEachST (releaseTargets ty) (\sid => do
+  Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+  connect g i dest.full RetainFrame)
 
 -- Pop is shared by mutual components, but a stored continuation always
 -- returns to its own component. Joining every pop would invent cycles.
@@ -977,104 +935,61 @@ releaseGraph g groups = do
         case node.step of
           Nothing => dropValue g node.full slot.ty
           Just (owner, body) => do
-            Just edge <- pure (releaseEdge slot.ty) | Nothing => dropValue g body slot.ty
-            Just (Release _ _ (Just (other, next))) <- lookupNatMap g.sums (targetSum edge)
-              | _ => dropValue g body slot.ty
-            True <- pure (owner == other) | False => dropValue g body slot.ty
-            connect g body next ReplaceFrame
-            case edge of
-              DirectChild _ => pure ()
-              MemoChild sid => do
-                cb <- memoHub g (TSum sid)
-                whenJustST g.trace (\c => connect g body c.untrack RetainFrame)
-                connect g body cb.pending RetainFrame))))
+            forEachST (releaseTargets slot.ty) (\sid => do
+              Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+              case dest.step of
+                Just (other, next) => ifST (owner == other)
+                  (connect g body next ReplaceFrame) (connect g body dest.full RetainFrame)
+                Nothing => connect g body dest.full RetainFrame)))))
 
-record Scopes (0 s : Type) where
-  constructor Owners
-  origin : STNatMap s Callbacks
-  home : STNatMap s (Nat, ReturnMode)
-
-scopesST : StackGraph s -> Nat -> FnGraph -> ST s (Maybe (Scopes s))
-scopesST g fn f =
+-- Inline value regions return to their own continuation inside the
+-- enclosing LLVM function. Every other region inherits its parent mode.
+scopesST : FnGraph -> ST s (Maybe (STNatMap s ReturnMode))
+scopesST f =
   if not (any (isValueSubRgnKind . (.kind)) f.regions) then pure Nothing else do
     regions <- loadRgnTblST f.regions
-    origin <- newSTNatMap (definitionCapacity f)
     home <- newSTNatMap (regionCapacity f)
-    escapes <- newSTBitSet (definitionCapacity f)
-    forEachST f.nodes (\nd => case nd.instr of
-      InstMemoForce _ => pure ()
-      InstDup => pure ()
-      InstDrop _ => pure ()
-      _ => forEachST nd.src (setBitST escapes))
-    forEachST f.nodes (\nd => case (nd.instr, nd.ty) of
-      (InstMemoDelay _ r, TMemo t) => do
-        Just root <- lookupNatMap regions r | Nothing => writeSTRef g.failed (Just "missing memo body")
-        let drop = memoDropName f.fnName nd.nodeId
-        cb <- Thunk <$> vertex g (memoEvalName f.fnName nd.nodeId) <*> vertex g drop <*> vertex g drop
-        whenJustST g.trace (\c => do
-          connect g c.finalizer cb.cached RetainFrame
-          connect g cb.pending c.untrack RetainFrame
-          connect g cb.cached c.untrack RetainFrame)
-        insertNatMap origin nd.nodeId cb
-        insertNatMap home r (cb.evaluate, RMInlineExit)
-        forEachST root.args (\a => dropValue g cb.pending a.argTy)
-        dropValue g cb.cached t
-        leaves <- testBitST escapes nd.nodeId
-        whenST leaves $ do
-          hub <- memoHub g t
-          connect g hub.evaluate cb.evaluate ReplaceFrame
-          connect g hub.pending cb.pending ReplaceFrame
-          connect g hub.cached cb.cached ReplaceFrame
-      _ => pure ())
-    -- Visit the linked region tree once. Only a memo creates a new LLVM
-    -- function. Other value bodies just change their return continuation.
     children <- buildChildRgnTblST False f.regions
     todo <- newSTVec 8
-    insertNatMap home f.root (fn, RMFnReturn)
+    insertNatMap home f.root RMFnReturn
     _ <- pushSTVec todo f.root
     whileFuelST (length f.regions) $ do
       Just r <- popSTVec todo | Nothing => pure False
-      Just (i, mode) <- lookupNatMap home r | Nothing => pure False
+      Just mode <- lookupNatMap home r | Nothing => pure False
       kids <- lookupNatMapOr children r []
       forEachST kids (\c => do
         Just rn <- lookupNatMap regions c | Nothing => pure ()
-        unlessST (rn.kind == RgnMemo) $
-          insertNatMap home c (i, if isValueSubRgnKind rn.kind then RMInlineExit else mode)
+        insertNatMap home c (if isValueSubRgnKind rn.kind then RMInlineExit else mode)
         _ <- pushSTVec todo c
         pure ())
       pure True
-    pure (Just (Owners origin home))
+    pure (Just home)
 
 callsST : StackGraph s -> StrMap (Nat, Ty) -> STBitSet s -> (Ty -> Ty -> Bool) ->
           Nat -> FnGraph -> ST s ()
 callsST g slots tailCC sameResult i f = do
-  scopes <- scopesST g i f
+  scopes <- scopesST f
   caller <- testBitST tailCC i
   defs <- newSTRef (the (Maybe (STNatMap s Definition)) Nothing)
   forEachST f.nodes (\nd => do
-    let atSite : ST s (Nat, ReturnMode)
+    let atSite : ST s ReturnMode
         atSite = case scopes of
-          Nothing => pure (i, RMFnReturn)
+          Nothing => pure RMFnReturn
           Just sc => do
-            Just here <- lookupNatMap sc.home (UOp.Arena.UOpNode.home nd)
+            Just here <- lookupNatMap sc (UOp.Arena.UOpNode.home nd)
               | Nothing => do writeSTRef g.failed (Just ("missing stack owner in " ++ f.fnName))
-                              pure (i, RMInlineExit)
+                              pure RMInlineExit
             pure here
     let call = \name, isTail => case smLookup name slots of
           Nothing => writeSTRef g.failed (Just ("unresolved stack callee " ++ name))
           Just (j, ty) => do
-            (u, mode) <- atSite
+            mode <- atSite
             transfer <- ifST isTail (do
               callee <- testBitST tailCC j
               pure (tailTransfer nd.flags mode (if caller then CCTail else CCC)
                      (if callee then CCTail else CCC) (sameResult f.retTy ty))) (pure RetainFrame)
-            connect g u j transfer
-    let origin = \x => case scopes of
-          Just sc => lookupNatMap sc.origin x
-          Nothing => pure Nothing
+            connect g i j transfer
     let release = \x => do
-          (u, _) <- atSite
-          Nothing <- origin x | Just cb => dropThunk g u cb
           seen <- readSTRef defs
           table <- case seen of
             Just d => pure d
@@ -1088,21 +1003,13 @@ callsST g slots tailCC sameResult i f = do
               Just route <- lookupNatMap g.sums id | Nothing => pure ()
               -- An unpack can release fields inline instead of going
               -- through the parent's stepped release.
-              connect g u route.children RetainFrame
-              unlessST (op == InstReset ReleaseFields) (connect g u route.full RetainFrame)
-            (_, ty) => dropValue g u ty
+              connect g i route.children RetainFrame
+              unlessST (op == InstReset ReleaseFields) (connect g i route.full RetainFrame)
+            (_, ty) => dropValue g i ty
     case nd.instr of
       InstCall _ name => call name False
       InstTailCall _ name => call name True
-      InstMemoDelay _ _ => whenJustST g.trace (\c => do
-        (u, _) <- atSite
-        connect g u c.track RetainFrame)
-      InstMemoForce _ => do
-        (u, _) <- atSite
-        [x] <- pure nd.src | _ => writeSTRef g.failed (Just "invalid force")
-        exact <- origin x
-        cb <- maybe (memoHub g nd.ty) pure exact
-        connect g u cb.evaluate RetainFrame
+      InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
       InstReset ReleaseFields => whenJustST (head' nd.src) release
@@ -1146,11 +1053,10 @@ planStack tp checked m plan sameResult = runST (\s => do
     Just (i,ty) => do
       body <- pushSTVec rows (Calls bodyName [(i, RetainFrame)])
       pure (Just (body,ty))
-  let helper = \name => pushSTVec rows (Calls name [])
-  trace <- ifST checked (Just <$> (Tracing <$> helper "__idris_release_cells" <*>
-             helper "__idris_memo_track" <*> helper "__idris_memo_untrack")) (pure Nothing)
+  finalizer <- ifST checked
+    (Just <$> pushSTVec rows (Calls "__idris_release_cells" [])) (pure Nothing)
   roots <- lenSTVec rows
-  g <- Graph rows trace <$> newSTRef smEmpty <*> newSTNatMap (length m.sums) <*> newSTRef Nothing
+  g <- Graph rows finalizer <$> newSTNatMap (length m.sums) <*> newSTRef Nothing
   releaseGraph g groups
   whenJustST root (\(body,ty) => dropValue g body ty)
   forEachST jobs (\abi => case abi.invocation of

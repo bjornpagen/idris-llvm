@@ -15,7 +15,7 @@ modules
   , UOp.Typed, UOp.Switch, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
   , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
   , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
-  , UOp.Pass.DefuncCollect, UOp.Pass.Defunc
+  , UOp.Pass.DefuncCollect, UOp.Pass.Defunc, UOp.Pass.Suspension
   , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
   , UOp.Pass.InlineFold, UOp.Pass.InlineSwitch, UOp.Pass.InlineClone
   , UOp.Pass.InlineJoinUnbox, UOp.Pass.InlineJoin, UOp.Pass.InlineMemo

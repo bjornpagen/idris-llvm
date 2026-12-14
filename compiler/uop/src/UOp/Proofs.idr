@@ -1055,29 +1055,29 @@ swapPreservesHeapCounters :
   (h'.liveAllocCount = h.liveAllocCount,
    h'.allocsMade     = h.allocsMade,
    h'.rcOpsCount     = h.rcOpsCount)
-swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq with (lookup a as)
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Nothing = absurd eq
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just ArrDead = absurd eq
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) with (i == k)
-    swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True with (listGet i slots)
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Nothing = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just SlotVacated = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just (SlotVal _) =
+swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq with (lookup a as)
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Nothing = absurd eq
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just ArrDead = absurd eq
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) with (i == k)
+    swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True with (listGet i slots)
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Nothing = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just SlotVacated = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just (SlotVal _) =
         case eq of Refl => (Refl, Refl, Refl)
-    swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False with (listGet i slots)
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing with (listGet k slots)
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Nothing = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just SlotVacated = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just (SlotVal _) = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just SlotVacated = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) with (listGet k slots)
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Nothing = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just SlotVacated = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots)
-          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Nothing = absurd eq
-          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 with (listSet k (SlotVal vi) s1)
-            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Nothing = absurd eq
-            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Just slots' =
+    swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False with (listGet i slots)
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing with (listGet k slots)
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Nothing = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just SlotVacated = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just (SlotVal _) = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just SlotVacated = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) with (listGet k slots)
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Nothing = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just SlotVacated = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots)
+          swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Nothing = absurd eq
+          swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 with (listSet k (SlotVal vi) s1)
+            swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Nothing = absurd eq
+            swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Just slots' =
               case eq of Refl => (Refl, Refl, Refl)
 
 ||| Self-swap `swapSlot h a i i` on any live non-vacated slot is a pure identity on `Heap`.
@@ -1203,7 +1203,7 @@ doubleSwapIsIdentity :
   swapSlot h a i k = Right h1 ->
   swapSlot h1 a i k = Right h2 ->
   lookup a h2.arrays = lookup a h.arrays
-doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 eq1 eq2
+doubleSwapIsIdentity (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h1 h2 eq1 eq2
     with (lookup a as) proof lkA
   _ | Nothing = absurd eq1
   _ | Just ArrDead = absurd eq1
@@ -1214,9 +1214,9 @@ doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 e
       _ | Just (SlotVal _) =
         case eq1 of
           Refl =>
-            let step2 : (swapSlot (MkHeap na cs as hs ms fr tr live made rcOps) a i k = Right (MkHeap na cs as hs ms fr tr live made rcOps))
+            let step2 : (swapSlot (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k = Right (MkHeap na cs as hs ms roots fr tr live made rcOps))
                 step2 = rewrite lkA in rewrite eqik in rewrite getIT in Refl
-                h2Eq : (h2 = MkHeap na cs as hs ms fr tr live made rcOps)
+                h2Eq : (h2 = MkHeap na cs as hs ms roots fr tr live made rcOps)
                 h2Eq = case trans (sym eq2) step2 of Refl => Refl
             in rewrite h2Eq in lkA
     _ | False with (listGet i slots) proof getI
@@ -1239,10 +1239,10 @@ doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 e
                         swapSlotsInvolution i k eqik (SlotVal vi) (SlotVal vk) slots s1 s2 getI getK setI setK
                   in let lk1 : (lookup a (setAssoc a (ArrLive rc s2) as) = Just (ArrLive rc s2))
                          lk1 = lookupSetAssocSame a (ArrLive rc s2) as
-                         step2 : (swapSlot (MkHeap na cs (setAssoc a (ArrLive rc s2) as) hs ms fr tr live made rcOps) a i k
-                                    = Right (MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps))
+                         step2 : (swapSlot (MkHeap na cs (setAssoc a (ArrLive rc s2) as) hs ms roots fr tr live made rcOps) a i k
+                                    = Right (MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms roots fr tr live made rcOps))
                          step2 = rewrite lk1 in rewrite eqik in rewrite getIS2 in rewrite getKS2 in rewrite setIS2 in rewrite setKT1 in Refl
-                         h2Eq : (h2 = MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps)
+                         h2Eq : (h2 = MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms roots fr tr live made rcOps)
                          h2Eq = case trans (sym eq2) step2 of Refl => Refl
                      in rewrite h2Eq in
                         rewrite lookupSetAssocSame a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as) in
@@ -1256,15 +1256,15 @@ exchangePreservesHeapCounters :
   (h'.liveAllocCount = h.liveAllocCount,
    h'.allocsMade     = h.allocsMade,
    h'.rcOpsCount     = h.rcOpsCount)
-exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq with (lookup a as)
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Nothing = absurd eq
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just ArrDead = absurd eq
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) with (listGet idx slots)
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Nothing = absurd eq
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just SlotVacated = absurd eq
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) with (listSet idx (SlotVal nv) slots)
-      exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Nothing = absurd eq
-      exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Just slots' =
+exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq with (lookup a as)
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Nothing = absurd eq
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just ArrDead = absurd eq
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) with (listGet idx slots)
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Nothing = absurd eq
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just SlotVacated = absurd eq
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) with (listSet idx (SlotVal nv) slots)
+      exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Nothing = absurd eq
+      exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Just slots' =
         case eq of Refl => (Refl, Refl, Refl)
 
 ||| Perceus `resetCell` on a unique cell (`rc == 1`) mints `VToken (Just a)`
@@ -1277,7 +1277,7 @@ resetUniqueMintsTokenZeroAlloc :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = h.rcOpsCount))
-resetUniqueMintsTokenZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a sid cid fs prf =
+resetUniqueMintsTokenZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a sid cid fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| Perceus `resetCell` on a shared cell (`rc >= 2`) decrements `rc` by 1,
@@ -1290,7 +1290,7 @@ resetSharedDecrementsAndMintsNull :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = S h.rcOpsCount))
-resetSharedDecrementsAndMintsNull (MkHeap na cs as hs ms fr tr live made rcOps) a k sid cid fs prf =
+resetSharedDecrementsAndMintsNull (MkHeap na cs as hs ms roots fr tr live made rcOps) a k sid cid fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| `reuseCell` on a valid `CellToken` overwrites the cell in place with
@@ -1303,7 +1303,7 @@ reuseTokenZeroAlloc :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = h.rcOpsCount))
-reuseTokenZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a s0 c0 sid cid f0 fs prf =
+reuseTokenZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a s0 c0 sid cid f0 fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| End-to-end Perceus FBIP zero-allocation in-place update theorem:
@@ -1321,7 +1321,7 @@ resetThenReuseZeroAlloc :
      h2.liveAllocCount = h.liveAllocCount,
      h2.allocsMade     = h.allocsMade,
      h2.rcOpsCount     = h.rcOpsCount)))
-resetThenReuseZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a s0 c0 s1 c1 f0 f1 prf =
+resetThenReuseZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a s0 c0 s1 c1 f0 f1 prf =
   let lk1 : (lookup a (setAssoc a (CellToken s0 c0 f0) cs) = Just (CellToken s0 c0 f0))
       lk1 = lookupSetAssocSame a (CellToken s0 c0 f0) cs
       lk2 : (lookup a (setAssoc a (CellLive 1 s1 c1 f1) (setAssoc a (CellToken s0 c0 f0) cs)) = Just (CellLive 1 s1 c1 f1))
@@ -1336,7 +1336,7 @@ holeFillThenTakeExact :
   lookup a h.holes = Just HoleEmpty ->
   (h1 : Heap ** (fillHole a v h = Right h1,
                  (h2 : Heap ** takeHole a h1 = Right (v, h2))))
-holeFillThenTakeExact (MkHeap na cs as hs ms fr tr live made rcOps) a v prf =
+holeFillThenTakeExact (MkHeap na cs as hs ms roots fr tr live made rcOps) a v prf =
   let lk : (lookup a (setAssoc a (HoleFilled v) hs) = Just (HoleFilled v))
       lk = lookupSetAssocSame a (HoleFilled v) hs
   in (_ ** (rewrite prf in Refl, (_ ** rewrite lk in Refl)))
@@ -1631,6 +1631,7 @@ wireAllocRoundtrip AllocLocal         = Refl
 wireAllocRoundtrip AllocShared        = Refl
 wireAllocRoundtrip AllocPeer          = Refl
 wireAllocRoundtrip AllocBuilder       = Refl
+wireAllocRoundtrip AllocCaf           = Refl
 
 public export
 wireShuffleRoundtrip : (m : ShuffleMode) -> shuffleModeFromCode (shuffleModeCode m) = Just m

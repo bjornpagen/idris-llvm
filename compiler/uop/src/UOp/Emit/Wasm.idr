@@ -149,6 +149,9 @@ checkNode fn n = case n.instr of
                            SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
                    then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
       Nothing => refuse fn ("unknown runtime primitive " ++ nm)
+  InstAlloc AllocCaf => refuse fn "CAF storage requires the native program lifetime"
+  InstMemoDelay _ _ => refuse fn "memo delay after closure conversion"
+  InstMemoForce _ => refuse fn "memo force after closure conversion"
   InstFrameOp _ _ => Right ()
   _ => case n.ty of
     TChar => Right ()
@@ -157,7 +160,7 @@ checkNode fn n = case n.instr of
     TIORef _ => Right ()
     TArray _ _ => Right ()
     TLArray _ _ => Right ()
-    TMemo _ => Right ()
+    TMemo _ => refuse fn "memo value after closure conversion"
     TSum _ => Right ()
     TBuilder => Right ()
     TReuseTok => Right ()

@@ -15,10 +15,7 @@ import UOp.Emit.LLVM.Constants
 %hide Prelude.(>>)
 %default total
 
--- 1. Heap-Cell Allocator, Free, Niche Tests, Managed Fields & Memo Teardown ABI
-
-public export memoPayloadOffset : LlvmEmitOptions -> Nat
-memoPayloadOffset opts = if opts.checkedRuntime then 40 else 24
+-- 1. Heap-cell allocation, niches and managed fields
 
 public export emitIsHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsHeapCell ctx cell si = case si.repr of
@@ -84,40 +81,6 @@ emitFreeSized ctx c bs = do
   fn <- declFreeRt ctx.mod "idris_rt_free_sized" [lPtr, lI64] True
   _ <- emitCall ctx CCC lVoid fn [c, ci64 bs]
   pure ()
-
-public export emitCallMemoDrop : EmitCtx s -> LlvmVal -> ST s ()
-emitCallMemoDrop ctx c = do
-  fp <- loadAt ctx lPtr c 16 0
-  _ <- emitIndirectCall ctx CCC lVoid fp [c]
-  pure ()
-
-public export ensureLiveMemoHead : ModCtx s -> ST s String
-ensureLiveMemoHead mod = do
-  done <- readSTRef mod.liveMemoHeadRef
-  unlessST done $ do
-    addGlobal mod "@__idris_live_memos = internal global ptr null, align 8"
-    writeSTRef mod.liveMemoHeadRef True
-  pure "__idris_live_memos"
-
-public export ensureMemoUntrackFn : ModCtx s -> ST s String
-ensureMemoUntrackFn mod = do
-  done <- readSTRef mod.memoUntrackDoneRef
-  unlessST done $ do
-    writeSTRef mod.memoUntrackDoneRef True
-    _ <- emitHelperFn mod "__idris_memo_untrack" lVoid "" [(lPtr, "")] CCC False False (\subCtx, args => case args of
-      [cell] => do
-        hGv <- ensureLiveMemoHead mod
-        let hp = mkConst lPtr (llvmGlobalRef hGv)
-        prev <- loadAt subCtx lPtr cell 24 0; next <- loadAt subCtx lPtr cell 32 0
-        hasP <- emitICmp subCtx "ne" prev nullPtr
-        emitIfElse subCtx hasP "mu.p" (storeAt subCtx next prev 32 0)
-          (do ch <- loadAt subCtx lPtr hp 0 0; ih <- emitICmp subCtx "eq" ch cell; emitIfTrue subCtx ih "mu.h" (storeAt subCtx next hp 0 0))
-        hasN <- emitICmp subCtx "ne" next nullPtr
-        emitIfTrue subCtx hasN "mu.n" (storeAt subCtx prev next 24 0)
-        storeAt subCtx nullPtr cell 24 0; storeAt subCtx nullPtr cell 32 0; emitRetVoid subCtx
-      _ => emitRetVoid subCtx)
-    pure ()
-  pure "__idris_memo_untrack"
 
 -- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
 

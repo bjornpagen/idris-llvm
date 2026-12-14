@@ -3,9 +3,8 @@
 ||| Deterministic size-balanced LPT (Longest Processing Time) partitioning of a
 ||| `UIRModule` into sharded LLVM Codegen Units (`--cgu=N`) in flat `Linear.ST`.
 |||
-||| Entry functions and `OpMemoDelay` (CAF / checked live-memo) owners are pinned
-||| to CGU 0 with the checked live-memo list. A release component moves as a
-||| unit, so its internal tail calls never cross codegen units.
+||| The entry unit owns all static cells. Each release component moves
+||| as a unit so internal tail calls never cross codegen units.
 module UOp.Emit.LLVM.Shard
 
 import Data.List
@@ -92,25 +91,19 @@ Show ShardRole where
 
 -- 2. Function Weight, Auto-Sharding Policy, and Root-Pinning Predicate
 
--- Counting by class keeps each worker private to its own counters.
--- A delay may introduce six blocks and two functions. A force needs
--- four blocks. Only delays require the checked live-memo list.
-data Price = Counts Nat Nat Nat
+data Price = Counts Nat Bool
 
-weigh : Nat -> Nat -> Nat -> List UOpNode -> Price
-weigh n d f [] = Counts n d f
-weigh n d f (x :: xs) = case x.instr of
-  InstMemoDelay _ _ => weigh n (S d) f xs
-  InstMemoForce _ => weigh n d (S f) xs
-  _ => weigh (S n) d f xs
+weigh : Nat -> Bool -> List UOpNode -> Price
+weigh n caf [] = Counts n caf
+weigh n caf (x :: xs) = weigh (S n) (caf || x.instr == InstAlloc AllocCaf) xs
 
 fnWeight : FnGraph -> Price -> Nat
-fnWeight g (Counts n d f) = 1 + 4 * length g.regions + n + 27 * d + 17 * f
+fnWeight g (Counts n _) = 1 + 4 * length g.regions + n
 
 -- Joining by position does not copy the graphs into worker results.
 -- The map equation guarantees the exact graph, not just equal lengths.
 priced : Nat -> (gs : List FnGraph) -> (ps : List Price) ->
-         (0 exact : mapOrdered (\g => weigh 0 0 0 g.nodes) gs = ps) ->
+         (0 exact : mapOrdered (\g => weigh 0 False g.nodes) gs = ps) ->
          (Nat -> FnGraph -> Price -> ST s ()) -> ST s ()
 priced _ [] [] _ _ = pure ()
 priced _ (_ :: _) [] Refl _ impossible
@@ -144,7 +137,6 @@ record ReleaseGroup where
   stepGroup : Maybe Nat
   members   : List SumLayoutInfo
   weight    : Nat
-  needsMemoHead : Bool
 
 data ShardJob = EmitFn Nat | EmitReleases ReleaseGroup
 
@@ -314,14 +306,11 @@ partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.
            bucketFns <- newSTArray {s} reqK (the (List (Nat, FnGraph)) [])
            fnOwner <- newSTArray {s} nFns (the Nat 0)
            unpinned <- newSTVec {s} nFns
-           forEachST helpers (\g =>
-             ifST g.needsMemoHead
-               (modifySTRef pinned (\b => { work $= (+ g.weight), defs $= (g ::) } b))
-               (do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ()))
-           priced 0 uir.fns (mapOrdered (\g => weigh 0 0 0 g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ delays _) => do
+           forEachST helpers (\g => do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ())
+           priced 0 uir.fns (mapOrdered (\g => weigh 0 False g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ caf) => do
              let w = fnWeight fg p
                  entry = uir.entryName /= "" && fg.fnName == uir.entryName
-             ifST (delays /= 0 || entry || elem i roots)
+             ifST (caf || entry || elem i roots)
                (modifySTRef pinned (\b => { work $= (+ w) } b))
                (do _ <- pushSTVec unpinned (w, S i, EmitFn i); pure ()))
            root <- readSTRef pinned

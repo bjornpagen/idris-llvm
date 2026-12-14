@@ -48,7 +48,6 @@ public export
 ptrFactsFor : LayoutTable -> Ty -> PtrFacts
 ptrFactsFor lays ty = case ty of
   TStr         => MkPtrFacts True 8 24
-  TMemo _      => MkPtrFacts True 8 24
   TBuffer      => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
   TIOArray _   => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
   TIORef el    => MkPtrFacts True wordBytes (refBytes (slotLayout lays el))
@@ -132,11 +131,11 @@ fnIsNoFree fg = go fg.nodes True
     go [] ns = (True, ns)
     go (nd :: rest) ns = case nd.instr of
       InstDrop _        => (False, False)
+      InstStore         => (False, False)
       InstReset _       => (False, False)
       InstReuse _ _ _   => (False, False)
       InstCall _ _      => (False, False)
       InstTailCall _ _  => (False, False)
-      InstMemoForce _ => (False, False)
       InstApply         => (False, False)
       InstBarrier _     => go rest False
       InstExtCall sid nm => case resolveBuiltinSym sid nm of
@@ -154,7 +153,6 @@ localProgress : UOpNode -> Bool
 localProgress n = case n.instr of
   InstCall _ _ => False
   InstTailCall _ _ => False
-  InstMemoForce _ => False
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => False
     Just bs =>
@@ -440,10 +438,6 @@ emitCall ctx cc rt nm = emitCallCore ctx "" cc rt (llvmGlobalRef nm)
 public export
 emitCallRef : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
 emitCallRef ctx cc rt ref = emitCallCore ctx "" cc rt ref
-
-public export
-emitIndirectCall : EmitCtx s -> CallConv -> LlvmTy -> LlvmVal -> List LlvmVal -> ST s LlvmVal
-emitIndirectCall ctx cc rt fp = emitCallCore ctx "" cc rt fp.repr
 
 public export
 emitMustTailVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()

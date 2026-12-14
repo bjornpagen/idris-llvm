@@ -91,7 +91,3 @@ export
 tailConventionsST : Bool -> UIRModule -> ST s (STBitSet s)
 tailConventionsST True m = newSTBitSet (length m.fns)
 tailConventionsST False m = markTailST (linkedSlots m.fns) m
-
-public export memoEvalName, memoDropName : String -> UOpId -> String
-memoEvalName name i = "__idris_memo_" ++ show i ++ "_" ++ name
-memoDropName name i = "__idris_memo_drop_" ++ show i ++ "_" ++ name

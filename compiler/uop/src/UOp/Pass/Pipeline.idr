@@ -16,6 +16,7 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
+import UOp.Pass.Suspension
 import UOp.Pass.Counted
 import UOp.Pass.Demand
 import UOp.Pass.DirectResult
@@ -82,6 +83,7 @@ public export
 data PipelineError
   = ErrVerifyStage String VerifyError
   | ErrDefunc (List (Nat, String))
+  | ErrSuspension String
   | ErrDemand String
   | ErrDirectResult String
   | ErrFrames String
@@ -92,6 +94,7 @@ data PipelineError
 public export
 Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
+  show (ErrSuspension err)     = "suspension conversion failed: " ++ err
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
   show (ErrDemand e)           = "cannot plan constructor demand: " ++ e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
@@ -210,7 +213,8 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
   let (simplified, stats) = rewriteModuleWithStats target input.mod
   let (memoized, n) = memoizePureCafs (UOp.Pass.Rewrite.moduleTypeEnv simplified) simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
-  verified <- checkStage "rewrite+aegraph+caf+strwriter(PostArrays)" PhPostArrays imports writers
+  closed <- mapLeft ErrSuspension (closeSuspensions (target.triple /= targetWasm64.triple) writers)
+  verified <- checkStage "rewrite+writers+closures(PostArrays)" PhPostArrays imports closed
   Right (verified, stats, n, sw)
 
 -- Every ownership-changing rewrite must preserve credits, loans and the

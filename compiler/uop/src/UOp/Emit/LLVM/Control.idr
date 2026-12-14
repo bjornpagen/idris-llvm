@@ -103,7 +103,7 @@ demangleCrashFnName fnName =
     _ => fnName
 
 public export
-emitCrashCall : EmitCrashFn s
+emitCrashCall : FnCtx s -> CrashCause -> Loc -> List LlvmVal -> ST s ()
 emitCrashCall fc cause loc srcs = do
   let ctx = fc.emit
   fnTxt <- internTextConstant ctx.mod (demangleCrashFnName fc.fg.fnName)
@@ -435,10 +435,8 @@ mutual
       InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= bindVal fc uid
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"
-      InstMemoDelay _ _ => emitMemoDelay lowerSub fc nd srcs >>= bindVal fc uid
-      InstMemoForce loc => case srcs of
-        [v] => emitMemoForce emitCrashCall fc nd loc v >>= bindVal fc uid
-        _ => recordError ctx.mod "invalid memo operand"
+      InstMemoDelay _ _ => recordError ctx.mod "memo delay after closure conversion"
+      InstMemoForce _ => recordError ctx.mod "memo force after closure conversion"
       InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
       InstRange axis body => case srcs of
         [ext] => emitRange lowerSub fc axis body ext >> bindVal fc uid unitVal
@@ -453,7 +451,7 @@ mutual
         bindVal fc uid unitVal
       InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
       InstAlloc _ => case srcs of
-        [input] => emitAlloc ctx nd input (checkArray fc) >>= bindVal fc uid
+        [input] => emitAlloc fc nd input (checkArray fc) >>= bindVal fc uid
         _ => recordError ctx.mod "invalid allocation operands"
       InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid

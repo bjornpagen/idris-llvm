@@ -100,6 +100,47 @@ collectLiveSubtreeST st rootR vis stk out = do
         pure True)
   toListSTVec out
 
+export
+extractBodyST : OrigST s -> LambdaSite -> Ty -> STTable s RegionId -> STTable s UOpId ->
+                STVec s RegionId -> STVec s RegionId -> STVec s UOpId -> ST s (Either String FnGraph)
+extractBodyST st site ty rMap nMap stk subRVec subNVec = do
+  vis <- newSTBitSet (regionCapacity st.graph)
+  subRgns <- collectLiveSubtreeST st site.bodyRgn vis stk subRVec
+  clearSTVec subNVec
+  forEachST subRgns (\r => do
+    mus <- lookupST st.nodesByRgn r
+    forEachST (fromMaybe [] mus) (\u => do
+      rm <- testBitST st.rmNodes u
+      unlessST rm (do _ <- pushSTVec subNVec u; pure ())))
+  subNodes <- toListSTVec subNVec
+  clearST rMap; clearST nMap
+  rIdxRef <- newSTRef (the Nat 0)
+  nIdxRef <- newSTRef (the Nat 0)
+  forEachST subNodes (numberValueST nIdxRef nMap)
+  forEachST subRgns (\oldR => do
+    numberValueST rIdxRef rMap oldR
+    mr <- lookupST st.rgnTbl oldR
+    whenJustST mr (\rn => forEachST rn.args (numberValueST nIdxRef nMap . argId)))
+  let retain : UOpId -> ST s (List UOpId)
+      retain u = do
+        gone <- testBitST st.zeroCap u
+        pure (if gone then [] else [u])
+      move : RegionId -> ST s (Maybe RegionNode)
+      move oldR = do
+        Just r <- lookupST st.rgnTbl oldR | _ => pure Nothing
+        let parent = if oldR == site.bodyRgn then {parent := Nothing, kind := RgnFnBody} r else r
+        expandStmtsST retain parent >>= relocateRegionST nMap rMap
+      bad = "liftLambda(" ++ site.liftedName ++ "): incomplete lexical relocation"
+  Just root <- lookupST rMap site.bodyRgn | _ => pure (Left bad)
+  Just lRgns <- mapStrictST move subRgns | _ => pure (Left bad)
+  Just lNodes <- mapStrictST (\u => do
+    Just nd <- lookupST st.nodeTbl u | _ => pure Nothing
+    relocateNodeST nMap rMap nd) subNodes | _ => pure (Left bad)
+  forEachST subNodes (setBitST st.rmNodes)
+  forEachST subRgns (setBitST st.rmRgns)
+  writeSTRef st.dirty True
+  pure (Right (MkFnGraph site.liftedName ty root lNodes lRgns))
+
 public export
 liftOneLambdaST : Nat -> STTable s (OrigST s) -> STTable s LambdaSite -> STTable s ResolvedFamily ->
                   STTable s RegionId -> STTable s UOpId -> STVec s RegionId -> STVec s RegionId ->
@@ -113,47 +154,14 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
       mFam <- lookupST famsTbl site.closId
       case (mSt, mFam) of
         (Just st, Just fam) => do
-          vis <- newSTBitSet (regionCapacity st.graph)
-          subRgns <- collectLiveSubtreeST st site.bodyRgn vis stk subRVec
-          clearSTVec subNVec
-          forEachST subRgns (\r => do
-            mus <- lookupST st.nodesByRgn r
-            forEachST (fromMaybe [] mus) (\u => do
-              rm <- testBitST st.rmNodes u
-              unlessST rm (do _ <- pushSTVec subNVec u; pure ())))
-          subNodes <- toListSTVec subNVec
-          clearST rMap; clearST nMap
-          rIdxRef <- newSTRef (the Nat 0)
-          nIdxRef <- newSTRef (the Nat 0)
-          forEachST subNodes (numberValueST nIdxRef nMap)
-          forEachST subRgns (\oldR => do
-            numberValueST rIdxRef rMap oldR
-            mr <- lookupST st.rgnTbl oldR
-            whenJustST mr (\rn => forEachST rn.args (numberValueST nIdxRef nMap . argId)))
-          let retain : UOpId -> ST s (List UOpId)
-              retain u = do
-                gone <- testBitST st.zeroCap u
-                pure (if gone then [] else [u])
-              move : RegionId -> ST s (Maybe RegionNode)
-              move oldR = do
-                Just r <- lookupST st.rgnTbl oldR | _ => pure Nothing
-                let parent = if oldR == site.bodyRgn then {parent := Nothing, kind := RgnFnBody} r else r
-                expandStmtsST retain parent >>= relocateRegionST nMap rMap
-              bad = "liftLambda(" ++ site.liftedName ++ "): incomplete lexical relocation"
-          Just root <- lookupST rMap site.bodyRgn | _ => pure (Left bad)
-          Just lRgns <- mapStrictST move subRgns | _ => pure (Left bad)
-          Just lNodes <- mapStrictST (\u => do
-            Just nd <- lookupST st.nodeTbl u | _ => pure Nothing
-            relocateNodeST nMap rMap nd) subNodes | _ => pure (Left bad)
-          let liftedFn = MkFnGraph site.liftedName fam.sig.retTy root lNodes lRgns
-              isZeroCap = isNil site.capParams
+          Right liftedFn <- extractBodyST st site fam.sig.retTy rMap nMap stk subRVec subNVec
+            | Left e => pure (Left e)
+          let isZeroCap = isNil site.capParams
+              bad = "missing lambda " ++ site.liftedName
           -- Applications still use the source family until all lambdas are lifted.
           Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
           insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lam)
           whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
-          forEachST subNodes (setBitST st.rmNodes)
-          forEachST subRgns (setBitST st.rmRgns)
-          writeSTRef st.dirty True
           insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
           pure (Right liftedFn)
         _ => pure (Left ("missing origin graph or closure family for site #" ++ show siteIdx))

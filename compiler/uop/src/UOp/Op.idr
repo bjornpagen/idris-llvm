@@ -1565,7 +1565,7 @@ public export
 data AllocKind
   = AllocHeapUncounted | AllocHeapObject | AllocBuffer
   | AllocIORef | AllocArena | AllocLocal
-  | AllocShared | AllocPeer | AllocBuilder
+  | AllocShared | AllocPeer | AllocBuilder | AllocCaf
 
 public export
 allocKindCode : AllocKind -> Bits8
@@ -1578,6 +1578,7 @@ allocKindCode AllocLocal         = 6
 allocKindCode AllocShared        = 7
 allocKindCode AllocPeer          = 8
 allocKindCode AllocBuilder       = 9
+allocKindCode AllocCaf           = 10
 
 public export
 allocKindFromCode : Bits8 -> Maybe AllocKind
@@ -1590,6 +1591,7 @@ allocKindFromCode 6 = Just AllocLocal
 allocKindFromCode 7 = Just AllocShared
 allocKindFromCode 8 = Just AllocPeer
 allocKindFromCode 9 = Just AllocBuilder
+allocKindFromCode 10 = Just AllocCaf
 allocKindFromCode _ = Nothing
 
 public export
@@ -1607,6 +1609,7 @@ allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
 allocKindName AllocBuilder       = "builder"
+allocKindName AllocCaf           = "caf"
 
 -- An exchange moves the sole owner. A read or a retaining write must
 -- allow the caller and the slot to own the same value simultaneously.
@@ -1659,9 +1662,11 @@ public export
 allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
 allocationInputs AllocBuilder TBuilder = Just []
 allocationInputs AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> [t]
+allocationInputs AllocCaf (TIORef t@(TSum _)) = Just [t]
 allocationInputs AllocBuffer TBuffer = Just [TInt W64 Signed]
 allocationInputs AllocBuilder _ = Nothing
 allocationInputs AllocIORef _ = Nothing
+allocationInputs AllocCaf _ = Nothing
 allocationInputs AllocBuffer _ = Nothing
 allocationInputs _ (TLArray _ t) = guard (zeroSlotTy t) $> [TInt W64 Signed]
 allocationInputs _ _ = Nothing
@@ -1782,6 +1787,67 @@ hasStoredExtent TBuffer = True
 hasStoredExtent (TIOArray _) = True
 hasStoredExtent _ = False
 
+-- The address determines whether an index is present and what it counts.
+-- Byte offsets have no element alignment, even for a word-sized primitive.
+public export
+data BufferAddress a = RefCell a | ExtentOf a | LinearSlot a a | IOSlot a a | ByteOffset a a
+
+public export
+data BufferAction a = ReadCell | WriteCell a | ExchangeCell MemScope CacheHint a
+
+export
+record BufferAccess (a : Type) where
+  constructor Access
+  location : BufferAddress a
+  element : Ty
+  operation : BufferAction a
+
+export
+(.address) : BufferAccess a -> BufferAddress a
+(.address) b = b.location
+
+export
+(.elementTy) : BufferAccess a -> Ty
+(.elementTy) b = b.element
+
+export
+(.action) : BufferAccess a -> BufferAction a
+(.action) b = b.operation
+
+-- Typed operands and dynamic values share one access decoder. Only
+-- an exchange moves a slot. The other operations must admit retention.
+public export
+decodeSlotAccess : BufferAction () -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+decodeSlotAccess op result args = case args of
+  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
+  (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
+  (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
+  [(t, buf)] => case op of
+    ReadCell => guard (hasStoredExtent t && result == TInt W64 Signed) $> Access (ExtentOf buf) result ReadCell
+    _ => Nothing
+  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (op, rest) of
+    (ReadCell, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
+    (WriteCell (), [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
+    _ => Nothing
+  _ => Nothing
+  where
+    typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+    typed loc t rest = case (op, rest) of
+      (ReadCell, []) => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
+      (WriteCell (), [(u, v)]) => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
+      (ExchangeCell sc ch (), [(u, v)]) => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
+      _ => Nothing
+
+public export
+0 slotSignature : BufferAction () -> Ty -> List Ty -> Bool
+slotSignature op result args = maybe False (const True) (decodeSlotAccess op result (map (, ()) args))
+
+-- A closed suspension may still allocate a fresh memo on each execution.
+public export
+memoCapturesOk : Bool -> List Ty -> Bool
+memoCapturesOk True ts = null ts
+memoCapturesOk False _ = True
+
 public export
 data DropKind
   = DropFull | DropUniqueDeep | DropUnshare | DropToken | DropMaybeToken
@@ -1814,6 +1880,15 @@ dropKindName DropUniqueDeep = "unique"
 dropKindName DropUnshare    = "unshare"
 dropKindName DropToken      = "token"
 dropKindName DropMaybeToken = "maybe_token"
+
+public export
+dropInputError : DropKind -> List Ty -> Maybe String
+dropInputError DropToken [TReuseTok] = Nothing
+dropInputError DropMaybeToken [TReuseTok] = Nothing
+dropInputError DropToken _ = Just "drop.token expects reuse_tok"
+dropInputError DropMaybeToken _ = Just "drop.maybe_token expects reuse_tok"
+dropInputError _ [_] = Nothing
+dropInputError _ _ = Just "drop expects 1 arg"
 
 ||| Linear TRMC destination hole sub-operations (eliminating `CHole`,
 ||| `FieldHoleAddr`, and dummy index 0 on `Load`/`Store`).
@@ -1882,7 +1957,7 @@ data FrameAccess : Type -> Type -> Type where
   FrameRead   : p -> Nat -> FrameAccess p a
   FrameWrite  : p -> Nat -> a -> FrameAccess p a
 
-export
+public export
 frameAccess : (a -> Maybe p) -> FrameKind -> Nat -> Ty -> List a -> Maybe (FrameAccess p a)
 frameAccess _ FramePush n (TInt W64 Signed) [] = Just (FrameEnter n)
 frameAccess _ FrameTop 0 (TInt W64 Signed) [] = Just FrameCursor
@@ -1890,6 +1965,14 @@ frameAccess _ FramePop n TUnit [] = Just (FrameLeave n)
 frameAccess addr FrameFieldLoad off _ [b] = map (\p => FrameRead p off) (addr b)
 frameAccess addr FrameFieldStore off TUnit [b, v] = map (\p => FrameWrite p off v) (addr b)
 frameAccess _ _ _ _ _ = Nothing
+
+public export
+frameSignature : FrameKind -> Nat -> Ty -> List Ty -> Bool
+frameSignature kind off result operands = maybe False (const True) (frameAccess addr kind off result operands)
+  where
+    addr : Ty -> Maybe ()
+    addr (TInt W64 Signed) = Just ()
+    addr _ = Nothing
 
 public export
 data RegionKind

@@ -608,23 +608,18 @@ mutual
               (allPhasesAllowed ph OpAlloc Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExtent obj k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode 0 (TInt W64 Signed) r [lookupVar vEnv obj] InstLoad _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLoad elemTy args k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 elemTy r (lookupAllVars vEnv args) InstLoad _
               (allPhasesAllowed ph OpLoad Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLoad elemTy target k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode 0 elemTy r (bufTargetSrcs vEnv target) InstLoad _
-              (allPhasesAllowed ph OpLoad Refl Refl) inv
-    in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
-
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SStore target val k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode 0 TUnit r (bufTargetSrcs vEnv target ++ [lookupVar vEnv val]) InstStore _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SStore args k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 TUnit r (lookupAllVars vEnv args) InstStore _
               (allPhasesAllowed ph OpStore Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode 0 a r [(lookupVar vEnv buf), (lookupVar vEnv idx), (lookupVar vEnv val)] (InstExchange sc ch) _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExchange sc ch a args k) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode 0 a r (lookupAllVars vEnv args) (InstExchange sc ch) _
               (allPhasesAllowed ph OpExchange Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
@@ -672,7 +667,7 @@ mutual
               (boolEqRestore (allowedInPhase ph OpReuse) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff _ resTy args k {ok}) (MkBuildState u nr ns rs sc0) inv =
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k {ok}) (MkBuildState u nr ns rs sc0) inv =
     let 0 p = stepAllocNode 0 resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff) _
               (boolEqRestore (allowedInPhase ph OpFrameOp) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)

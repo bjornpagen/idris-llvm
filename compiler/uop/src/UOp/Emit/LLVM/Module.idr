@@ -22,7 +22,6 @@ import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
-import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Control
 import UOp.Emit.LLVM.Ordered
 import UOp.Emit.LLVM.PieceLayout
@@ -63,12 +62,12 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   progDef <-
     ifST mod.opts.checkedRuntime
       (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC False False (\ctx, _ => do
-            -- Drop CAFs in exact reverse insertion order (LIFO).
-            cafs <- toListSTVec mod.cafGlobals
-            forEachST (reverse cafs) (\(cafNm, dropNm) => do
-              _ <- emitCall ctx CCC lVoid dropNm [mkConst lPtr (llvmGlobalRef cafNm)]
-              pure ())
-            emitClearLiveMemos ctx
+            -- Each CAF owns its current payload, never its static header.
+            (_, roots) <- readSTRef mod.cafGlobals
+            forEachST roots (\(cell, sid) => do
+              let ty = TSum sid
+              value <- loadAt ctx (llvmTy mod.layouts ty) cell cellHeaderBytes wordBytes
+              emitDropOfTy ctx value ty DropFull)
             emitRetVoid ctx)
           pure ("@__idris_program = private constant { ptr, i64, ptr } { ptr " ++ llvmGlobalRef bodySym
                 ++ ", i64 0, ptr " ++ llvmGlobalRef relSym ++ " }, align 8"))

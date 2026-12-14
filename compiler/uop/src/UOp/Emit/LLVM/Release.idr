@@ -12,19 +12,22 @@ sumReleaseName      sid = "__idris_release_sum_" ++ show sid
 sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
 sumSccStepName      sid = "__idris_release_step_" ++ show sid
 
-public export
-data ReleaseEdge = DirectChild Nat | MemoChild Nat
+-- These are precisely the sum boundaries crossed by a full drop.
+-- Containers are traversed inline. A sum starts its own release step.
+mutual
+  public export
+  releaseTargets : Ty -> List Nat
+  releaseTargets (TSum sid) = [sid]
+  releaseTargets (TIORef t) = releaseTargets t
+  releaseTargets (TIOArray t) = releaseTargets t
+  releaseTargets (TArray _ t) = releaseTargets t
+  releaseTargets (TLArray _ t) = releaseTargets t
+  releaseTargets (TProd ts) = fields ts
+  releaseTargets _ = []
 
-public export
-targetSum : ReleaseEdge -> Nat
-targetSum (DirectChild tid) = tid
-targetSum (MemoChild tid) = tid
-
-public export
-releaseEdge : Ty -> Maybe ReleaseEdge
-releaseEdge (TSum sid)         = Just (DirectChild sid)
-releaseEdge (TMemo (TSum sid)) = Just (MemoChild sid)
-releaseEdge _                  = Nothing
+  fields : List Ty -> List Nat
+  fields [] = []
+  fields (t :: ts) = releaseTargets t ++ fields ts
 
 public export
 sccPopName : String

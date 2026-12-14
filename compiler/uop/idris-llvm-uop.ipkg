@@ -62,6 +62,7 @@ modules
   , UOp.Pass.DefuncGraph
   , UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect
+  , UOp.Pass.Suspension
   , UOp.Pass.Defunc
   , UOp.Pass.InlineUtil
   , UOp.Pass.InlineGraph
