@@ -87,7 +87,7 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
     children <- lookupNatMapOr uses u []
     pushAllWorklist moving children)
   forEachST fg.regions (\r => whenST (hasLoan r) $ do
-    args <- traverse (promote moving r.rgnId) r.args
+    args <- mapListST (promote moving r.rgnId) r.args
     insertST idx.rgnTbl r.rgnId ({ args := args } r))
   where
     hasLoan : RegionNode -> Bool

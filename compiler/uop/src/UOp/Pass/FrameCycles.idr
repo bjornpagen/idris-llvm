@@ -68,18 +68,21 @@ activations : FrameLoans m layouts -> List Activation
 activations (Delivered xs _ _) = xs
 
 export
-verifyFrameTransfers : (layouts : LayoutTable) -> (m : UIRModule) ->
-                       FrameLoans m layouts -> Either OwnershipError ()
-verifyFrameTransfers layouts m (Delivered _ rows _) =
+verifyFrameTransfersWith : (FnGraph -> ReadCheck -> Either OwnershipError ()) ->
+                           (layouts : LayoutTable) -> (m : UIRModule) ->
+                           FrameLoans m layouts -> Either OwnershipError ()
+verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
   let sigs = indexSignatures (map graphSignature m.fns)
   in traverse_ (inspect sigs) rows
   where
     inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
-    inspect sigs (Built fg loans via) =
+    inspect sigs (Built fg loans via) = do
       let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) fg
-      in case verifyTransfersAt (heldAt loans) reads sigs fg of
-        Left err => Left (ErrOwnershipInFunction fg.fnName err)
-        Right () => Right ()
+      Right () <- pure (verifyTransfersAt (heldAt loans) reads sigs fg)
+        | Left err => Left (ErrOwnershipInFunction fg.fnName err)
+      Right () <- pure (check fg reads)
+        | Left err => Left (ErrOwnershipInFunction fg.fnName err)
+      Right ()
 
 -- Helpers
 
