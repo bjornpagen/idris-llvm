@@ -16,6 +16,7 @@ import public UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.STTables
+import UOp.Pass.DivConst
 import UOp.Typed
 import UOp.Types
 
@@ -449,6 +450,7 @@ data SimplifyOutcome
   | SimpAlias UOpId
   | SimpConst Ty ConstVal
   | SimpRewriteNode Instruction (List UOpId)
+  | SimpRecipe PeepExpr
 
 countInitBefore : Bits64 -> Nat -> Nat -> Nat
 countInitBefore _ _ Z = 0
@@ -509,8 +511,8 @@ integerRoundTrip _ _ _ = Nothing
 ||| Pure algebraic simplification over a single already-operand-resolved node,
 ||| parameterized by an O(log N) node lookup function.
 public export
-trySimplifyPureWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
-trySimplifyPureWith getNd resolve sc nd =
+trySimplifyPureWith : (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
+trySimplifyPureWith getTy getNd resolve sc nd =
   let getC : UOpId -> Maybe ConstVal
       getC u = case getNd (resolve u) of
                  Just cn => case (cn.op, cn.arg) of (OpConst, ArgConst cv) => Just cv; _ => Nothing
@@ -532,13 +534,13 @@ trySimplifyPureWith getNd resolve sc nd =
             Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
         _ => tryAluAlgebra getC isUnaryAlu aop srcs
     (OpCast, ArgCast cop, [s0]) =>
-      let sameTy = case getNd s0 of Just sn => sn.ty == nd.ty; Nothing => False
+      let sameTy = getTy s0 == Just nd.ty
       in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
            then SimpAlias s0
          else case (nd.flags, getNd s0 >>= integerRoundTrip cop nd.ty) of
            (0, Just xRaw) =>
-             let x = resolve xRaw in case getNd x of
-               Just xn => if xn.ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
+             let x = resolve xRaw in case getTy x of
+               Just ty => if ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
                _ => foldCastConst getC cop s0
            _ => foldCastConst getC cop s0
     (OpWhere, ArgNone, [c, t, f]) =>
@@ -608,8 +610,8 @@ trySimplifyPureWith getNd resolve sc nd =
 
     notFloat : UOpId -> Bool
     notFloat u =
-      case getNd u of
-        Just n  => not (isFloatTy n.ty)
+      case getTy u of
+        Just ty => not (isFloatTy ty)
         Nothing => False
 
     tryAluAlgebra : (UOpId -> Maybe ConstVal) -> (UOpId -> AluOp -> Maybe UOpId) ->

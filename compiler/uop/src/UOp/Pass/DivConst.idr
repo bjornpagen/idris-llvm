@@ -12,18 +12,12 @@ module UOp.Pass.DivConst
 
 import Data.List
 import Data.Maybe
-import Linear.ST
 import UOp.Arena
 import UOp.Bits
-import UOp.Module
 import UOp.Op
-import UOp.Pass.Layout
-import UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
-%hide Prelude.(>>)
 %default total
 
 -- Exact bitwidth arithmetic helpers (total, structural recursion only)
@@ -161,8 +155,14 @@ evalEuclidModPlan w (EModViaDiv dp absD) a = bitSub w a (bitMul w (evalEuclidDiv
 public export data PeepExpr = PVar UOpId | PConst Ty ConstVal | PAlu AluOp Ty (List PeepExpr) | PCast CastOp Ty PeepExpr
 
 widenW : Width -> Maybe Width; widenW W8 = Just W16; widenW W16 = Just W32; widenW W32 = Just W64; widenW W64 = Nothing
-pBits  : Width -> Signedness -> Integer -> PeepExpr; pBits w s r = PConst (TInt w s) (CBits w s (interpBits w s r))
-pBin   : AluOp -> Ty -> PeepExpr -> PeepExpr -> PeepExpr; pBin o t a b = PAlu o t [a, b]
+
+public export
+pBits : Width -> Signedness -> Integer -> PeepExpr
+pBits w s r = PConst (TInt w s) (CBits w s (interpBits w s r))
+
+public export
+pBin : AluOp -> Ty -> PeepExpr -> PeepExpr -> PeepExpr
+pBin o t a b = PAlu o t [a, b]
 
 peepMulHiU : Width -> PeepExpr -> Integer -> Maybe PeepExpr
 peepMulHiU w x m = map (\w2 => let t2 = TInt w2 Unsigned in
@@ -203,20 +203,26 @@ data BoundDir = BLo | BHi
 record CmpBound where { constructor MkCmpBound; varId : UOpId; width : Width; varSign, cmpSign : Signedness; dir : BoundDir; strict : Bool; bound : Integer }
 
 getIntC : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe (Width, Signedness, Integer)
-getIntC g u = case g u of Just n => (case (n.op, n.arg) of (OpConst, ArgConst (CBits w s r)) => Just (w, s, r); _ => Nothing); Nothing => Nothing
-isZeroId : (UOpId -> Maybe UOpNode) -> UOpId -> Bool; isZeroId g u = case getIntC g u of Just (w, _, r) => maskBits w r == 0; Nothing => False
-isOpSrc  : (UOpId -> Maybe UOpNode) -> UOpId -> AluOp -> List UOpId -> Bool; isOpSrc g u a ss = case g u of Just n => n.op == OpAlu && n.arg == ArgAlu a && n.src == ss; Nothing => False
+getIntC g u = do
+  Just (MkUOpNode _ _ t _ [] (InstConst (CBits w s raw))) <- pure (g u) | _ => Nothing
+  guard (t == TInt w s)
+  pure (w, s, interpBits w s raw)
+
+isOpSrc : (UOpId -> Maybe UOpNode) -> UOpId -> AluOp -> List UOpId -> Bool
+isOpSrc g u a ss = case g u of Just n => n.instr == InstAlu a && n.src == ss; Nothing => False
 
 extractCmpBound : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe CmpBound
 extractCmpBound g u = case g u of
-  Just nd => case (nd.op, nd.arg, nd.src) of
-    (OpAlu, ArgAlu aop, [a, b]) =>
+  Just nd => case (nd.instr, nd.ty, nd.src) of
+    (InstAlu aop, TBool, [a, b]) =>
       let mI : Maybe (Signedness, Bool) = case aop of
             AluSLt => Just (Signed, True); AluSLe => Just (Signed, False)
             AluULt => Just (Unsigned, True); AluULe => Just (Unsigned, False); _ => Nothing
-      in mI >>= \(cs, st) => case (getIntC g a, getIntC g b, g a, g b) of
-           (Nothing, Just (w, vs, r), Just _, _) => Just (MkCmpBound a w vs cs BHi st (interpBits w cs r))
-           (Just (w, vs, r), Nothing, _, Just _) => Just (MkCmpBound b w vs cs BLo st (interpBits w cs r))
+      -- A checked integer comparison gives both operands the same type.
+      -- Its variable can be a block argument with no instruction.
+      in mI >>= \(cs, st) => case (getIntC g a, getIntC g b) of
+           (Nothing, Just (w, vs, r)) => Just (MkCmpBound a w vs cs BHi st (interpBits w cs r))
+           (Just (w, vs, r), Nothing) => Just (MkCmpBound b w vs cs BLo st (interpBits w cs r))
            _ => Nothing
     _ => Nothing
   Nothing => Nothing
@@ -241,7 +247,7 @@ tryRangeCheck a b =
 tryBitMaskSelect : (UOpId -> Maybe UOpNode) -> Ty -> UOpId -> UOpId -> Maybe PeepExpr
 tryBitMaskSelect g ty l r = case (g l, g r) of
   (Just ln, Just rn) =>
-    if ln.op == OpAlu && ln.arg == ArgAlu AluAnd && rn.op == OpAlu && rn.arg == ArgAlu AluAnd then
+    if ln.instr == InstAlu AluAnd && rn.instr == InstAlu AluAnd then
       case (ln.src, rn.src) of
         ([a1, a2], [b1, b2]) =>
           let pair : (UOpId, UOpId) -> (UOpId, UOpId) -> Maybe PeepExpr
@@ -257,162 +263,68 @@ tryBitMaskSelect g ty l r = case (g l, g r) of
   _ => Nothing
 
 tryDivisible : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> Bool -> UOpId -> UOpId -> Maybe PeepExpr
-tryDivisible gO res eqZ remId zeroId =
-  if not (isZeroId gO zeroId) then Nothing else case gO remId of
-    Just rn => case (rn.op, rn.arg, rn.src) of
-      (OpAlu, ArgAlu AluURem, [x, dId]) => case getIntC gO dId of
-        Just (w, Unsigned, d) => map (peepDivisible w eqZ (PVar (res x))) (planDivisibleConst w d); _ => Nothing
-      _ => Nothing
-    Nothing => Nothing
+tryDivisible gO res eqZ remId zeroId = do
+  (w, Unsigned, 0) <- getIntC gO zeroId | _ => Nothing
+  MkUOpNode _ _ ty _ [x, dId] (InstAlu AluURem) <- gO remId | _ => Nothing
+  (dw, Unsigned, d) <- getIntC gO dId | _ => Nothing
+  guard (ty == TInt w Unsigned && dw == w)
+  plan <- planDivisibleConst w d
+  pure (peepDivisible w eqZ (PVar (res x)) plan)
 
 ||| Pure single-node peephole matcher covering constant div/mod, divisibility
 ||| tests, branchless range-checks, branchless `abs`, monus, and mask-select.
 public export tryPeepNodeWith : (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> (UOpId -> Maybe UOpNode) -> UOpNode -> UOpNode -> Maybe PeepExpr
-tryPeepNodeWith gO res g ndOrig nd = case (nd.op, nd.arg, nd.src) of
-  (OpAlu, ArgAlu AluUDiv, [x, y]) => case getIntC g y of
-    Just (w, Unsigned, d) => planUDivConst w d (widthMod w - 1) >>= peepUDiv w (PVar x); _ => Nothing
-  (OpAlu, ArgAlu AluURem, [x, y]) => case getIntC g y of
-    Just (w, Unsigned, d) => planURemConst w d (widthMod w - 1) >>= \rp => case rp of
-      URemZero   => Just (pBits w Unsigned 0)
-      URemMask m => Just (pBin AluAnd (TInt w Unsigned) (PVar x) (pBits w Unsigned m))
-      _          => planUDivConst w d (widthMod w - 1) >>= peepUDiv w (PVar x) >>= \q =>
-                      Just (pBin AluSub (TInt w Unsigned) (PVar x) (pBin AluMul (TInt w Unsigned) q (pBits w Unsigned d)))
-    _ => Nothing
-  (OpAlu, ArgAlu AluEuclidDiv, [a, y]) => case getIntC g y of
-    Just (w, Signed, d) => planEuclidDivConst w d >>= peepEuclidDiv w (PVar a); _ => Nothing
-  (OpAlu, ArgAlu AluEuclidMod, [a, y]) => case getIntC g y of
-    Just (w, Signed, d) => planEuclidModConst w d >>= \ep => case ep of
-      EModZero   => Just (pBits w Signed 0)
-      EModMask m => Just (pBin AluAnd (TInt w Signed) (PVar a) (pBits w Signed m))
-      _          => let absD = abs (toSigned w d) in planEuclidDivConst w absD >>= peepEuclidDiv w (PVar a) >>= \q =>
-                      Just (pBin AluSub (TInt w Signed) (PVar a) (pBin AluMul (TInt w Signed) q (pBits w Signed absD)))
-    _ => Nothing
-  (OpAlu, ArgAlu cmp, [a, b]) =>
-    if cmp == AluEq || cmp == AluNe then case ndOrig.src of
-      [oa, ob] => let eqZ = cmp == AluEq in case tryDivisible gO res eqZ oa ob of Just e => Just e; Nothing => tryDivisible gO res eqZ ob oa
-      _ => Nothing
-    else if cmp == AluOr then tryBitMaskSelect g nd.ty a b else Nothing
-  (OpWhere, ArgNone, [c, t, f]) =>
-    let isF = case g f of Just fn => fn.op == OpConst && fn.arg == ArgConst (CBool False); Nothing => False
-        tryR = if not isF then Nothing else case (extractCmpBound g c, extractCmpBound g t) of (Just b1, Just b2) => tryRangeCheck b1 b2; _ => Nothing
-    in case tryR of
-      Just e  => Just e
-      Nothing => case (nd.ty, g c) of
-        (TInt w Signed, Just cnd) => case (cnd.op, cnd.arg, cnd.src) of
-          (OpAlu, ArgAlu aop, [x, y]) =>
-            let ltZ = (aop == AluSLt || aop == AluSLe) && isZeroId g y && isOpSrc g t AluNeg [x] && f == x
-                gtZ = (aop == AluSLe || aop == AluSLt) && isZeroId g x && t == y && isOpSrc g f AluNeg [y]
-            in map (\xv => let ty = TInt w Signed; s = pBin AluShrS ty (PVar xv) (pBits w Signed (cast (minus (widthBits w) 1)))
-                           in pBin AluSub ty (pBin AluXor ty (PVar xv) s) s) (if ltZ then Just x else if gtZ then Just y else Nothing)
-          _ => Nothing
-        (TInt w Unsigned, Just cnd) => case (cnd.op, cnd.arg, cnd.src) of
-          (OpAlu, ArgAlu aop, [x, y]) =>
-            if (aop == AluULt || aop == AluULe) && isZeroId g t && isOpSrc g f AluSub [x, y]
-              then Just (pBin AluSub (TInt w Unsigned) (pBin AluMax (TInt w Unsigned) (PVar x) (PVar y)) (PVar y))
-            else if (aop == AluULe || aop == AluULt) && isZeroId g f && isOpSrc g t AluSub [y, x]
-              then Just (pBin AluSub (TInt w Unsigned) (pBin AluMax (TInt w Unsigned) (PVar y) (PVar x)) (PVar x))
-            else Nothing
-          _ => Nothing
+tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
+  (InstAlu op, TInt w s, [x, y]) => if op == AluOr then tryBitMaskSelect g nd.ty x y
+    else do
+      guard (aluRequiresNonZero op)
+      (dw, ds, d) <- getIntC g y
+      guard (dw == w && ds == s)
+      let rem = \q, k => pBin AluSub nd.ty (PVar x) (pBin AluMul nd.ty q (pBits w s k))
+          mask = \k => pBin AluAnd nd.ty (PVar x) (pBits w s (k - 1))
+      case (op, s) of
+        (AluUDiv, Unsigned) => planUDivConst w d (widthMod w - 1) >>= peepUDiv w (PVar x)
+        (AluURem, Unsigned) => do
+          plan <- planUDivConst w d (widthMod w - 1)
+          case plan of
+            UDivId => Just (pBits w s 0)
+            UDivShift _ => Just (mask d)
+            _ => map (\q => rem q d) (peepUDiv w (PVar x) plan)
+        (AluEuclidDiv, Signed) => planEuclidDivConst w d >>= peepEuclidDiv w (PVar x)
+        (AluEuclidMod, Signed) => do
+          plan <- planEuclidDivConst w (abs d)
+          case plan of
+            EDivId => Just (pBits w s 0)
+            EDivShrS _ => Just (mask (abs d))
+            EDivIntMin => Just (mask (abs d))
+            _ => map (\q => rem q (abs d)) (peepEuclidDiv w (PVar x) plan)
         _ => Nothing
+  (InstAlu cmp, TBool, [a,b]) => do
+    guard ((cmp == AluEq || cmp == AluNe) && ndOrig.instr == nd.instr && ndOrig.ty == TBool)
+    [oa,ob] <- pure ndOrig.src | _ => Nothing
+    let eqZ = cmp == AluEq
+    e <- tryDivisible gO res eqZ oa ob <|> tryDivisible gO res eqZ ob oa
+    let x = res oa; y = res ob
+    guard ((x == a && y == b) || (x == b && y == a))
+    pure e
+  (InstWhere, TBool, [c, t, f]) => do
+    MkUOpNode _ _ TBool _ [] (InstConst (CBool False)) <- g f | _ => Nothing
+    lo <- extractCmpBound g c
+    hi <- extractCmpBound g t
+    tryRangeCheck lo hi
+  (InstWhere, TInt w s, [c, t, f]) => do
+    MkUOpNode _ _ TBool _ [x,y] (InstAlu op) <- g c | _ => Nothing
+    let zero = \u => getIntC g u == Just (w, s, 0)
+    case s of
+      Signed => do
+        guard (op == AluSLt || op == AluSLe)
+        v <- (guard (zero y && f == x && isOpSrc g t AluNeg [x]) $> PVar x) <|>
+             (guard (zero x && t == y && isOpSrc g f AluNeg [y]) $> PVar y)
+        let sign = pBin AluShrS nd.ty v (pBits w s (cast (minus (widthBits w) 1)))
+        pure (pBin AluSub nd.ty (pBin AluXor nd.ty v sign) sign)
+      Unsigned => do
+        guard (op == AluULt || op == AluULe)
+        (a,b) <- (guard (zero t && isOpSrc g f AluSub [x,y]) $> (x,y)) <|>
+                 (guard (zero f && isOpSrc g t AluSub [y,x]) $> (y,x))
+        pure (pBin AluSub nd.ty (pBin AluMax nd.ty (PVar a) (PVar b)) (PVar b))
   _ => Nothing
-
-public export tryPeepNode : (UOpId -> Maybe UOpNode) -> UOpNode -> Maybe PeepExpr
-tryPeepNode g nd = tryPeepNodeWith g id g nd nd
-
--- Total O(N) Linear.ST FnGraph rewriter with local CSE dedup & topological preservation
-record DivRwST (0 s : Type) where
-  constructor MkDivRwST
-  nextId  : STRef s UOpId; outNodes : STVec s UOpNode
-  origM, accM : STNatMap s UOpNode; rgnM : STNatMap s (List UOpNode); subs : STNatMap s UOpId
-
-needsPeep : UOpNode -> Bool
-needsPeep nd = case (nd.op, nd.arg) of
-  (OpAlu, ArgAlu AluUDiv) => True; (OpAlu, ArgAlu AluURem) => True
-  (OpAlu, ArgAlu AluEuclidDiv) => True; (OpAlu, ArgAlu AluEuclidMod) => True
-  (OpAlu, ArgAlu AluEq) => True; (OpAlu, ArgAlu AluNe) => True
-  (OpAlu, ArgAlu AluOr) => True; (OpWhere, ArgNone) => True; _ => False
-
-remapSrcST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
-remapSrcST _ [] = pure []
-remapSrcST subs (u :: us) = do u' <- lookupNatMapOr subs u u; map (u' ::) (remapSrcST subs us)
-
-fetch2LvlST : STNatMap s UOpNode -> List UOpId -> ST s (List (UOpId, UOpNode))
-fetch2LvlST tbl ids = do
-  acc <- newSTRef (the (List (UOpId, UOpNode)) [])
-  forEachST ids (\u => do
-    mu <- lookupNatMap tbl u
-    whenJustST mu (\nd => do
-      modifySTRef acc ((u, nd) ::)
-      forEachST nd.src (\v => do mv <- lookupNatMap tbl v; whenJustST mv (\vnd => modifySTRef acc ((v, vnd) ::)))))
-  readSTRef acc
-
-emitPureNodeST : DivRwST s -> RegionId -> Ty -> List UOpId -> (ins : Instruction) ->
-                 {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
-emitPureNodeST rw r t ss ins {ok} = do
-  rNodes <- lookupNatMapOr rw.rgnM r []
-  case find (\n => n.instr == ins && n.ty == t && n.src == ss) rNodes of
-    Just hit => pure hit.nodeId
-    Nothing  => do
-      nid <- readSTRef rw.nextId; writeSTRef rw.nextId (S nid)
-      let nd = (mkPureNode nid 0 t r ss ins {ok}).node
-      _ <- pushSTVec rw.outNodes nd; insertNatMap rw.accM nid nd; insertNatMap rw.rgnM r (nd :: rNodes); pure nid
-
-mutual
-  emitPeepST : DivRwST s -> RegionId -> PeepExpr -> ST s UOpId
-  emitPeepST _  _ (PVar u)         = pure u
-  emitPeepST rw r (PConst ty cv)   = emitPureNodeST rw r ty [] (InstConst cv)
-  emitPeepST rw r (PCast cop ty e) = do u <- emitPeepST rw r e; emitPureNodeST rw r ty [u] (InstCast cop)
-  emitPeepST rw r (PAlu aop ty es) = do us <- emitPeepListST rw r es; emitPureNodeST rw r ty us (InstAlu aop)
-
-  emitPeepListST : DivRwST s -> RegionId -> List PeepExpr -> ST s (List UOpId)
-  emitPeepListST _  _ [] = pure []
-  emitPeepListST rw r (e :: es) = do u <- emitPeepST rw r e; map (u ::) (emitPeepListST rw r es)
-
-||| Each substitution removes an input node and only allocates fresh IDs.
-||| Return a replacement exactly when there is new work for simplification.
-export
-rewriteDivConstChanged : FnGraph -> Maybe FnGraph
-rewriteDivConstChanged fg = runST (\s => do
-  let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
-      rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
-  nxt <- newSTRef {s} nCap; out <- newSTVec {s} (length fg.nodes); chg <- newSTRef {s} False
-  origM <- newSTNatMap {s} nCap; accM <- newSTNatMap {s} nCap
-  rgnM <- newSTNatMap {s} rCap; subs <- newSTNatMap {s} nCap
-  forEachST fg.nodes (\n => insertNatMap origM n.nodeId n)
-  let rw = MkDivRwST nxt out origM accM rgnM subs
-  forEachST fg.nodes (\nd => do
-    src' <- remapSrcST subs nd.src
-    let nd1 = { src := src' } nd
-    mPeep <- ifST (not (needsPeep nd1)) (pure Nothing) (do
-      let isEqCmp = nd1.op == OpAlu && (nd1.arg == ArgAlu AluEq || nd1.arg == ArgAlu AluNe)
-      ifST isEqCmp
-        (do origL <- fetch2LvlST origM nd.src
-            subAcc <- newSTRef (the (List (UOpId, UOpId)) [])
-            forEachST origL (\(_, on) => forEachST on.src (\v => do mv <- lookupNatMap subs v; whenJustST mv (\v' => modifySTRef subAcc ((v, v') ::))))
-            subL <- readSTRef subAcc
-            pure (tryPeepNodeWith (\u => lookup u origL) (\u => fromMaybe u (lookup u subL)) (\_ => Nothing) nd nd1))
-        (do accL <- fetch2LvlST accM nd1.src
-            pure (tryPeepNodeWith (\_ => Nothing) id (\u => lookup u accL) nd nd1)))
-    case mPeep of
-      Nothing => do _ <- pushSTVec out nd1; insertNatMap accM nd1.nodeId nd1; consNatMap rgnM nd1.home nd1
-      Just pe => do resId <- emitPeepST rw nd1.home pe; insertNatMap subs nd1.nodeId resId; writeSTRef chg True)
-  didChg <- readSTRef chg
-  ifST (not didChg) (pure Nothing) (do
-    ndsRaw <- toListSTVec out
-    ndsOut <- newSTVec {s} (length ndsRaw)
-    forEachST ndsRaw (\nd => do
-      ss' <- remapSrcST subs nd.src
-      _ <- pushSTVec ndsOut ({ src := ss' } nd); pure ())
-    rgnsOut <- newSTVec {s} (length fg.regions)
-    forEachST fg.regions (\rn => do
-      ss' <- remapSrcST subs rn.stmts; tm' <- lookupNatMapOr subs rn.term rn.term
-      _ <- pushSTVec rgnsOut ({ stmts := ss', term := tm' } rn); pure ())
-    nds' <- toListSTVec ndsOut; rgs' <- toListSTVec rgnsOut
-    pure (Just ({ nodes := nds', regions := rgs' } fg))))
-
-public export rewriteDivConstFn : FnGraph -> FnGraph
-rewriteDivConstFn fg = fromMaybe fg (rewriteDivConstChanged fg)
-
-||| Apply `DivConst` + branchless peepholes across every function in a `UIRModule`.
-public export rewriteDivConstModule : UIRModule -> UIRModule
-rewriteDivConstModule m = { fns := map rewriteDivConstFn m.fns } m

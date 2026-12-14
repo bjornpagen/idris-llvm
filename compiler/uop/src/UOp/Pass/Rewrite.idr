@@ -18,6 +18,8 @@ import UOp.Wire
 import UOp.Op
 import UOp.Typed
 import UOp.Types
+import UOp.TargetProofs
+import UOp.Pass.Aegraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import public UOp.Pass.Zone
@@ -57,6 +59,7 @@ addRewriteStats a b = MkRewriteStats
 
 record RwST (0 s : Type) where
   constructor MkRwST
+  hw : HwTarget
   tenv : TypeEnv; nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
   rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
   resetTargets : STBitSet s; pureDone : STNatMap s ()
@@ -119,25 +122,6 @@ tryFoldExtCallST st nd =
         Just bs => map (>>= foldBuiltinExtCallWithTy bs nd.ty) (collectConstValsST st nd.src)
     _ => pure Nothing
 
-assocGet : List (UOpId, a) -> UOpId -> Maybe a
-assocGet [] _ = Nothing
-assocGet ((k, v) :: rest) u = if k == u then Just v else assocGet rest u
-
-simplifyPureST : RwST s -> ScopeStack -> UOpNode -> ST s SimplifyOutcome
-simplifyPureST st sc nd = do
-  let needSub = nd.op == OpCast || nd.op == OpWhere || (nd.op == OpAlu && case nd.src of [_] => True; _ => False)
-      needSubNode = nd.op == OpCast
-  locN <- newSTRef (the (List (UOpId, UOpNode)) []); locA <- newSTRef (the (List (UOpId, UOpId)) [])
-  forEachST nd.src (\sId => do
-    msn <- lookupNatMap st.nodes sId
-    whenJustST msn (\sn => do
-      modifySTRef locN ((sId, sn) ::)
-      whenST needSub (forEachST sn.src (\t => do
-        rt <- resolveSt st t; modifySTRef locA ((t, rt) ::)
-        whenST needSubNode (do mrn <- lookupNatMap st.nodes rt; whenJustST mrn (\rn => modifySTRef locN ((rt, rn) ::)))))))
-  ns <- readSTRef locN; als <- readSTRef locA
-  pure (trySimplifyPureWith (assocGet ns) (\u => fromMaybe u (assocGet als u)) sc nd)
-
 -- Unified CSE lookup/insertion + pure DAG resolution
 
 cseOrKeepST : RegionId -> UOpNode -> Bool -> ScopeStack -> STDbm s -> RwST s -> ST s (Bool, UOpId, ScopeStack)
@@ -153,6 +137,74 @@ cseOrKeepST layerR nd doFacts sc dbm st =
           Nothing =>
             keepSelf (updateScopeLayer layerR (insertCseLayer nd) sc))
 
+-- The scalar planner uses only an operand and its immediate inputs.
+-- Preserve the old comparison edge until a remainder rewrite has been
+-- considered together with its use. Block arguments have types, no opcode.
+simplifyST : RwST s -> ScopeStack -> UOpNode -> UOpNode -> ST s SimplifyOutcome
+simplifyST st sc original n =
+  if n.flags /= 0 || isNil n.src then pure SimpNone else do
+    defs <- newSTRef (the (List (UOpId, Either Ty UOpNode)) [])
+    aliases <- newSTRef (zip original.src n.src)
+    let capture : UOpId -> ST s (Maybe UOpNode)
+        capture u = do
+          m <- lookupNatMap st.nodes u
+          case m of
+            Just v => modifySTRef defs ((u,Right v) ::)
+            Nothing => do
+              a <- lookupNatMap st.args u
+              whenJustST a (\arg => modifySTRef defs ((u,Left arg.argTy) ::))
+          pure m
+    forEachST (if original.src == n.src then n.src else original.src ++ n.src) $ \u => do
+      Just v <- capture u | Nothing => pure ()
+      whenST (floatingRecipe v) $ forEachST v.src $ \x => do
+        y <- resolveSt st x
+        modifySTRef aliases ((x,y) ::)
+        _ <- capture x
+        whenST (x /= y) (map (const ()) (capture y))
+    ds <- readSTRef defs
+    pairs <- readSTRef aliases
+    let get : UOpId -> Maybe UOpNode
+        get u = case lookup u ds of Just (Right v) => Just v; _ => Nothing
+        ty : UOpId -> Maybe Ty
+        ty u = map (either id (.ty)) (lookup u ds)
+        resolve = \u => fromMaybe u (lookup u pairs)
+    case trySimplifyPureWith ty get resolve sc n of
+      SimpNone => pure (maybe SimpNone SimpRecipe (selectScalar st.hw ty get resolve original n))
+      simple => pure simple
+
+-- No second graph, synthetic argument nodes, or speculative fresh IDs.
+-- The same scope used by ordinary expressions owns every selected node.
+materialize : RwST s -> RegionId -> STDbm s -> ScopeStack -> PureKey -> ST s (UOpId, ScopeStack)
+materialize st home dbm sc key = do
+  u <- readSTRef st.nextId
+  let v = recipeNode u home key
+  case lookupCse (dominatingScopesFor home sc) v of
+    Just hit => pure (hit,sc)
+    Nothing => do
+      writeSTRef st.nextId (S u)
+      insertNatMap st.nodes u v
+      insertNatMap st.pureDone u ()
+      recordFactsSt st dbm u
+      pure (u,updateScopeLayer home (insertCseLayer v) sc)
+
+mutual
+  install : RwST s -> RegionId -> STDbm s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
+  install st _ _ sc (PVar u) = do v <- resolveSt st u; pure (v,sc)
+  install st h db sc (PConst _ c) = materialize st h db sc (PKConst c)
+  install st h db sc (PCast op ty x) = do
+    (u,next) <- install st h db sc x
+    materialize st h db next (PKCast op ty u)
+  install st h db sc (PAlu op ty xs) = do
+    (us,next) <- installList st h db sc xs
+    materialize st h db next (PKAlu op ty us)
+
+  installList : RwST s -> RegionId -> STDbm s -> ScopeStack -> List PeepExpr -> ST s (List UOpId, ScopeStack)
+  installList _ _ _ sc [] = pure ([],sc)
+  installList st h db sc (x :: xs) = do
+    (u,next) <- install st h db sc x
+    (us,out) <- installList st h db next xs
+    pure (u :: us,out)
+
 mutual
   resolvePureST : Nat -> ScopeStack -> STDbm s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)
   resolvePureST Z sc _ u st = do ru <- resolveSt st u; pure (ru, sc)
@@ -166,7 +218,7 @@ mutual
             (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st
             let nd1 = withNodeSrc rSrc nd; domSc = dominatingScopesFor nd1.home sc1
             insertNatMap st.nodes u nd1
-            simp <- simplifyPureST st domSc nd1
+            simp <- simplifyST st domSc nd nd1
             case simp of
               SimpAlias targetRaw => do target <- foldToAliasST st dbm u targetRaw; pure (target, sc1)
               SimpConst _ cv      => do cid <- foldToConstST st dbm nd1.home u cv; pure (cid, sc1)
@@ -179,7 +231,13 @@ mutual
                             then updateScopeLayer nd2.home (insertCseLayer nd2) sc2
                             else sc2
                 pure (u, sc3)
-              SimpNone => do (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st; pure (resId, sc2)))
+              SimpNone => do
+                (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st
+                pure (resId, sc2)
+              SimpRecipe plan => do
+                (v,sc2) <- install st nd1.home dbm sc1 plan
+                out <- foldToAliasST st dbm u v
+                pure (out,sc2)))
 
   resolvePureListST : Nat -> ScopeStack -> STDbm s -> List UOpId -> RwST s -> ST s (List UOpId, ScopeStack)
   resolvePureListST _ sc _ [] _ = pure ([], sc)
@@ -271,7 +329,7 @@ finalizeRgnST rid rev term st = do
 mutual
   rewriteHeapReadST : RegionId -> UOpId -> UOpNode -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
   rewriteHeapReadST curR sid nd sc dbm st = do
-    simp <- simplifyPureST st sc nd
+    simp <- simplifyST st sc nd nd
     case simp of
       SimpAlias targetRaw => do _ <- foldToAliasST st dbm sid targetRaw; pure (Nothing, sc)
       SimpConst _ cv      => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc)
@@ -374,8 +432,8 @@ mutual
 
 -- Public entry points
 
-rewriteFnWithPermissions : TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
-rewriteFnWithPermissions tenv permit fg =
+rewriteFnWithPermissions : HwTarget -> TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
+rewriteFnWithPermissions hw tenv permit fg =
   let nCap = definitionCapacity fg
       rCap = regionCapacity fg
       (fg1, stRaw) = runST (\s => do
@@ -387,7 +445,7 @@ rewriteFnWithPermissions tenv permit fg =
           case (nd.instr, nd.src) of (InstReset, x :: _) => setBitST rsts x; _ => pure ())
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
         args <- argumentTableST nCap fg.regions
-        let st = MkRwST tenv nodes args rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
+        let st = MkRwST hw tenv nodes args rgns rCap nextRef aliases rsts pDone fRef cRef gRef sRef
         dbm <- newSTDbm
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes
@@ -402,17 +460,12 @@ public export
 moduleTypeEnv : UIRModule -> TypeEnv
 moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums) []
 
-||| Freeze callee summaries before touching any function. The local finish
-||| step can then consume the compacted graph before the next function starts.
+||| A function is traversed once with immutable callee permissions.
 export
-rewriteModuleThen : (TypeEnv -> FnGraph -> FnGraph) -> UIRModule -> (UIRModule, RewriteStats)
-rewriteModuleThen finish m =
+rewriteModuleWithStats : HwTarget -> UIRModule -> (UIRModule, RewriteStats)
+rewriteModuleWithStats hw m =
   let tenv = moduleTypeEnv m; permit = callPermissions tenv m.fns
       (fnsRev, st) = foldl (\(acc, s), fg =>
-        let (f1, s1) = rewriteFnWithPermissions tenv permit fg
-        in (finish tenv f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
+        let (f1, s1) = rewriteFnWithPermissions hw tenv permit fg
+        in (f1 :: acc, addRewriteStats s s1)) ([], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)
-
-public export
-rewriteModuleWithStats : UIRModule -> (UIRModule, RewriteStats)
-rewriteModuleWithStats = rewriteModuleThen (\_ => id)
