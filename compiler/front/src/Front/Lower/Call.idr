@@ -352,15 +352,20 @@ rustSignature tys ret raw = do
 
 -- A prefix view can be shorter than the allocation. Pass precisely the
 -- witnessed extent after checking the empty range at that offset.
-rustArgs : Nat -> Loc -> List Ty -> List UOpId -> FnBuilder -> (List UOpId, FnBuilder)
-rustArgs sid loc (TBuffer :: _ :: ts) (buf :: n :: us) b =
+rustArgs : Nat -> Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+rustArgs sid loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
   let (zero, b1) = emitConst (CBits W64 Signed 0) b
-      (raw, checked, b2) = bufCheckRange sid loc buf n zero b1
-      (tail, b3) = rustArgs sid loc ts us b2
-  in (raw :: checked :: tail, b3)
-rustArgs sid loc (_ :: ts) (u :: us) b =
-  let (tail, b1) = rustArgs sid loc ts us b in (u :: tail, b1)
-rustArgs _ _ _ _ b = ([], b)
+  (raw, checked, b2) <- bufCheckRange sid loc buf n zero b1
+  (tail, b3) <- rustArgs sid loc ts us b2
+  Right (raw :: checked :: tail, b3)
+rustArgs _ loc (TBuffer :: _) _ _ =
+  Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int length"))
+rustArgs sid loc (_ :: ts) (u :: us) b = do
+  (tail, b1) <- rustArgs sid loc ts us b
+  Right (u :: tail, b1)
+rustArgs _ _ [] [] b = Right ([], b)
+rustArgs _ loc _ _ _ =
+  Left (ErrDiag (MkDiag RefForeign "unexpected Rust operand count" loc "use the declared import arity"))
 
 export
 lowerRust : LowerCallbacks -> FC -> Name -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
@@ -378,9 +383,9 @@ lowerRust cb fc name decl args lenv expTy b = do
                  "use the generated primitive at its declared type and arity")
     else bindL (if elem TBuffer leaf.operands then ensureBufSumId else ok 0) $ \sid =>
       let tys = map (\t => if t == TBuffer then TSum sid else t) leaf.operands
-          emit = \us, builder =>
-            let (actual, next) = rustArgs sid (crashLoc st fc) leaf.operands us builder
-            in emitExtCall rustImportId leaf.callKey leaf.result actual next
+          emit = \us, builder => do
+            (actual, next) <- rustArgs sid (crashLoc st fc) leaf.operands us builder
+            Right (emitExtCall rustImportId leaf.callKey leaf.result actual next)
       in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
 
 -- Only the two declared process services can cross this boundary. A

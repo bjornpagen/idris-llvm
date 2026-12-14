@@ -209,33 +209,17 @@ lowerWithIOVect cb fc lenv typedArgs hasWorld expTy emitAct b0 =
   bindL (lowerExprVect cb fc lenv typedArgs b0) $ \(us, b1) =>
     wrapIOActionVect fc (zip us (map snd typedArgs)) hasWorld expTy emitAct b1
 
-||| Lower a dynamic-arity PrimIO action directly or wrapped in a verified `ClosHandle` thunk.
-public export
-wrapIOActionList : FC -> List (UOpId, Ty) -> Bool -> Ty ->
-                   (List UOpId -> FnBuilder -> (UOpId, FnBuilder)) ->
-                   FnBuilder -> LowerM (UOpId, FnBuilder)
-wrapIOActionList fc capArgs hasWorld expTy emitAct b0 =
-  case (hasWorld, expTy) of
-    (False, TClosure cid) =>
-      bindL (requireClosHandle fc cid) $ \h =>
-        let (lamR, pIds, b1) = enterSubRegion RgnLambda ((TUnit, Owned) :: map (\(_, t) => (t, Owned)) capArgs) b0
-            (resUid, b2)     = emitAct (drop 1 pIds) b1
-        in bindL (finishSubRegionM (InstReturn, [resUid], b2)) $ \(_, b3) =>
-             ok (emitLambdaHandle h lamR (map fst capArgs) b3)
-    _ => ok (emitAct (map fst capArgs) b0)
-
 ||| Lower a dynamic-arity list of typed arguments then execute or thunk an IO emitter.
 public export
 lowerWithIOList : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars, Ty) -> Bool -> Ty ->
-                  (List UOpId -> FnBuilder -> (UOpId, FnBuilder)) ->
+                  (List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerWithIOList cb fc lenv typedArgs hasWorld expTy emitAct b0 =
-  bindL (lowerExprListH cb fc lenv typedArgs b0) $ \(us, b1) =>
-    wrapIOActionList fc (zip us (map snd typedArgs)) hasWorld expTy emitAct b1
+lowerWithIOList cb fc lenv typedArgs hasWorld expTy emitAct =
+  lowerWithIOVect cb fc lenv (Data.Vect.fromList typedArgs) hasWorld expTy (emitAct . toList)
 
 public export
 coerceI64ToExp : FC -> Ty -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-coerceI64ToExp _  TBig x b       = Right (emitCast CastNumWiden TBig x b)
-coerceI64ToExp _  (TInt w s) x b = Right (emitIntConvert W64 Signed w s x b)
+coerceI64ToExp fc TBig x b       = emitCast (fcToLoc fc) CastNumWiden TBig x b
+coerceI64ToExp fc (TInt w s) x b = emitIntConvert (fcToLoc fc) w s x b
 coerceI64ToExp fc expTy _ _      = Left (refuse RefType fc ("cannot convert i64 to " ++ show expTy)
                                            "use an integer or Nat target type")

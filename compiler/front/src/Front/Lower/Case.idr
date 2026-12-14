@@ -46,9 +46,9 @@ import UOp.Types
 
 %default covering
 
-cmpEqZero : UOpId -> FnBuilder -> (UOpId, FnBuilder)
-cmpEqZero cmp32 b0 =
-  let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitAluBin AluEq TBool cmp32 z32 b1
+cmpEqZero : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+cmpEqZero loc cmp32 b0 =
+  let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitPrimAlu loc AluEq TBool [cmp32, z32] b1
 
 bindCaseVars : FC -> String -> (cargs : Scope) -> List LocalVal -> LocalEnv vars ->
                LowerM (LocalEnv (Scope.addInner vars cargs))
@@ -185,8 +185,8 @@ mutual
             []       => Nothing
     let (zBig, b1)  = emitConst (CBig 0) b0
         (ord32, b2) = emitCoreExt symBigCmp [scrutUid, zBig] b1
-        (isZ, b3)   = cmpEqZero ord32 b2
-        (_, _, b4)  = enterSubRegion RgnSwitchArm [] b3
+    Right (isZ, b3) <- pure (cmpEqZero (fcToLoc fc) ord32 b2) | Left err => failE err
+    let (_, _, b4) = enterSubRegion RgnSwitchArm [] b3
         zDead = maybe False (\n => case classifyDataCon n of Just DCS => True; Just DCFS => True; _ => False) mShName
         sDead = maybe False (\n => case classifyDataCon n of Just DCZ => True; Just DCFZ => True; _ => False) mShName
         deadArm : FnBuilder -> Core (Either FrontErr RegionEnd)
@@ -234,12 +234,14 @@ mutual
                                "compare Doubles with == or < instead of pattern matching")
       _ =>
         bindL (lowerConstant fc c b0) $ \(cUid, b1) =>
-          let (eqBool, b2) = case scrutTy of
-                TF64 => emitAluBin AluFEq TBool scrutUid cUid b1
-                TStr => let (cmp32, ba) = emitBuiltin SymStrCmp [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
-                TBig => let (cmp32, ba) = emitCoreExt symBigCmp [scrutUid, cUid] b1 in cmpEqZero cmp32 ba
-                _    => emitAluBin AluEq TBool scrutUid cUid b1
-              (_, _, b3) = enterSubRegion RgnSwitchArm [] b2
+          let loc = fcToLoc fc
+              compareWith = case scrutTy of
+                TF64 => emitPrimAlu loc AluFEq TBool [scrutUid, cUid] b1
+                TStr => let (cmp32, ba) = emitBuiltin SymStrCmp [scrutUid, cUid] b1 in cmpEqZero loc cmp32 ba
+                TBig => let (cmp32, ba) = emitCoreExt symBigCmp [scrutUid, cUid] b1 in cmpEqZero loc cmp32 ba
+                _    => emitPrimAlu loc AluEq TBool [scrutUid, cUid] b1
+          in bindL (pure compareWith) $ \(eqBool, b2) =>
+          let (_, _, b3) = enterSubRegion RgnSwitchArm [] b2
           in bindL (lowerTree cb fc leaf lenv armTree tgt b3) $ \matchEnd =>
              bindL (finishSubRegionM matchEnd) $ \(matchR, b5) =>
                let (_, _, b6) = enterSubRegion RgnSwitchArm [] b5 in

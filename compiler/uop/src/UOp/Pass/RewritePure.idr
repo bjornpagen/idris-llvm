@@ -83,7 +83,6 @@ readyValuesST nodes cap scheduled roots = do
   readSTRef ok
   where
     scalar : Instruction -> Bool
-    scalar (InstParam _ _) = True
     scalar (InstConst _) = True
     scalar InstWhere = True
     scalar (InstAlu op) = not (aluRequiresNonZero op) && case op of
@@ -102,7 +101,7 @@ readyValuesST nodes cap scheduled roots = do
 ||| - `OpHole`: ONLY `HoleFill` mutates cell memory (`HoleRoot`/`HoleField`/`HoleTake` do not).
 ||| - `OpDup`: increments RC only; never mutates payloads (kept separate from ordering/DCE).
 ||| - `OpApply`, `OpBarrier`: always invalidate (unknown callee / cross-thread visibility).
-||| - Structured region-executing statements (`OpLoop`, `OpArrayBuild`, `OpRange`, `OpReduce`):
+||| - Structured region-executing statements (`OpArrayBuild`, `OpRange`, `OpReduce`):
 |||   always invalidate the continuation because child bodies may store, call, or drop.
 public export
 nodeInvalidatesHeapReads : UOpNode -> Bool
@@ -114,7 +113,6 @@ nodeInvalidatesHeapReads nd =
     InstDup            => False
     InstApply          => True
     InstBarrier _      => True
-    InstLoop _         => True
     InstArrayBuild _ _ => True
     InstRange _ _      => True
     InstReduce _ _     => True
@@ -183,35 +181,15 @@ rewriteNodeInstr ins ss (MkUOpNode nid fl ty hm _ _) = MkUOpNode nid fl ty hm ss
 
 public export
 reparentRegion : Maybe RegionId -> RegionNode -> RegionNode
-reparentRegion par (MkRegionNode rid _ knd ps ss tm) = MkRegionNode rid par knd ps ss tm
-
-public export
-withRegionParams : List UOpId -> RegionNode -> RegionNode
-withRegionParams ps (MkRegionNode rid par knd _ ss tm) = MkRegionNode rid par knd ps ss tm
-
-public export
-withRegionStmts : List UOpId -> RegionNode -> RegionNode
-withRegionStmts ss (MkRegionNode rid par knd ps _ tm) = MkRegionNode rid par knd ps ss tm
-
-public export
-withRegionStmtsTerm : List UOpId -> UOpId -> RegionNode -> RegionNode
-withRegionStmtsTerm ss tm (MkRegionNode rid par knd ps _ _) = MkRegionNode rid par knd ps ss tm
+reparentRegion par r = {parent := par} r
 
 public export
 withGraphNodes : List UOpNode -> FnGraph -> FnGraph
-withGraphNodes ns (MkFnGraph nm ps rt r _ rs) = MkFnGraph nm ps rt r ns rs
+withGraphNodes ns g = {nodes := ns} g
 
 public export
 withGraphBody : List UOpNode -> List RegionNode -> FnGraph -> FnGraph
-withGraphBody ns rs (MkFnGraph nm ps rt r _ _) = MkFnGraph nm ps rt r ns rs
-
-public export
-withGraphSig : List (Ty, OwnershipMode) -> Ty -> FnGraph -> FnGraph
-withGraphSig ps rt (MkFnGraph nm _ _ r ns rs) = MkFnGraph nm ps rt r ns rs
-
-public export
-withGraphNodesAndSig : List (Ty, OwnershipMode) -> Ty -> List UOpNode -> FnGraph -> FnGraph
-withGraphNodesAndSig ps rt ns (MkFnGraph nm _ _ r _ rs) = MkFnGraph nm ps rt r ns rs
+withGraphBody ns rs g = {nodes := ns, regions := rs} g
 
 -- Optional SortedMap: EmptyMap reduces definitionally in proofs while FilledMap gives O(log N)
 

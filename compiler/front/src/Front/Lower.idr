@@ -377,7 +377,7 @@ record Captures where
 checkMutableCycles : Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
 checkMutableCycles trace fc sumInfos fns = do
   caps <- foldlM collectFn (MkCaptures empty empty) fns
-  let fromFns = foldl (\acc, fg => foldl (\a, n => mutParts a n.ty) acc fg.nodes) (Seen.empty, []) fns
+  let fromFns = foldl (foldDefinitions (\a, _, t => mutParts a t)) (Seen.empty, []) fns
       (_, roots) = foldl (\acc, si => foldl (\a, c => foldl mutParts a c.fieldTys) acc si.ctors)
                          fromFns (values sumInfos)
   checkRoots caps (reverse roots)
@@ -386,7 +386,7 @@ checkMutableCycles trace fc sumInfos fns = do
     collectFn acc fg = case filter hasEnv fg.nodes of
       [] => Right acc
       envs =>
-        let tys = foldl (\m, n => insert (cast n.nodeId) n.ty m) empty fg.nodes
+        let tys = foldDefinitions (\m, u, t => insert (cast u) t m) empty fg
         in foldlM (collect tys) acc envs
       where
         hasEnv : UOpNode -> Bool

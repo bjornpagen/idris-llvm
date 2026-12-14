@@ -494,6 +494,27 @@ Eq RegionNode where
   a == b = a.rgnId == b.rgnId && a.parent == b.parent && a.kind == b.kind
         && a.args == b.args && a.decls == b.decls && a.stmts == b.stmts && a.term == b.term
 
+export
+parameterAt : RegionNode -> UOpId -> Maybe (Nat, BlockArg)
+parameterAt r u = go 0 r.args
+  where
+    go : Nat -> List BlockArg -> Maybe (Nat, BlockArg)
+    go _ [] = Nothing
+    go i (a :: rest) = if u == a.argId then Just (i, a) else go (S i) rest
+
+export
+indexArgs : List RegionNode -> SM.SortedMap UOpId (RegionId, Nat, BlockArg)
+indexArgs = foldl (\m, r => go r.rgnId m 0 r.args) SM.empty
+  where
+    go : RegionId -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> Nat ->
+         List BlockArg -> SM.SortedMap UOpId (RegionId, Nat, BlockArg)
+    go _ acc _ [] = acc
+    go r acc i (a :: rest) = go r (SM.insert a.argId (r, i, a) acc) (S i) rest
+
+public export
+traverseBlockArg : Applicative f => (UOpId -> f UOpId) -> BlockArg -> f BlockArg
+traverseBlockArg f a = (\i => {argId := i} a) <$> f a.argId
+
 public export
 data SpineItem = Declare RegionId | Execute UOpId
 
@@ -554,6 +575,10 @@ namespace FnGraph
   public export
   (.params) : FnGraph -> List (Ty, OwnershipMode)
   (.params) g = concatMap (\r => if r.rgnId == g.root then map argSpec r.args else []) g.regions
+
+public export
+regionCapacity : FnGraph -> Nat
+regionCapacity fg = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
 
 public export
 foldDefinitions : (a -> UOpId -> Ty -> a) -> a -> FnGraph -> a

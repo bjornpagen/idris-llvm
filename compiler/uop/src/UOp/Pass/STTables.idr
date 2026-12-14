@@ -11,6 +11,8 @@ import Data.Maybe
 import Data.Nat
 import Data.So
 import Linear.ST
+import UOp.Arena
+import UOp.Types
 
 %hide Prelude.(>>)
 %default total
@@ -44,6 +46,27 @@ fromListNatMap initCap kvs = do
   m <- newSTNatMap initCap
   forEachST kvs (\(k, v) => insertNatMap m k v)
   pure m
+
+export
+argumentTableST : Nat -> List RegionNode -> ST s (STNatMap s BlockArg)
+argumentTableST cap regions = do
+  args <- newSTTable cap
+  forEachST regions (\r => forEachST r.args (\a => insertST args a.argId a))
+  pure args
+
+export
+lookupValueTyST : STNatMap s UOpNode -> STNatMap s BlockArg -> UOpId -> ST s (Maybe Ty)
+lookupValueTyST ns args u = do
+  Just n <- lookupST ns u | Nothing => map (map argTy) (lookupST args u)
+  pure (Just n.ty)
+
+export
+definitionTableST : FnGraph -> ST s (STNatMap s Definition)
+definitionTableST fg = do
+  defs <- newSTTable (definitionCapacity fg)
+  forEachST fg.nodes (\n => insertST defs n.nodeId (Result n))
+  forEachST fg.regions (\r => forEachST r.args (\a => insertST defs a.argId (Argument r.rgnId a)))
+  pure defs
 
 -- 2. STIdTable: fixed-capacity [0, cap) dense table backed directly by STArray
 
