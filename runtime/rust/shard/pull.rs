@@ -130,6 +130,9 @@ struct Group {
 
 pub(super) struct Queues {
     active: u64,
+    // Only this shard lends or reclaims its tasks' join rights. A
+    // continuation always returns here, even after a foreign wake.
+    waiting_futures: usize,
     started: u64,
     floor: u64,
 }
@@ -316,6 +319,7 @@ impl Scope {
             worker.active = token;
             if let Some(active) = idris_rt_reactor_activity().as_mut() {
                 active.task = token;
+                worker.waiting_futures -= task.futures;
                 active.live = core::mem::take(&mut task.futures);
             }
             if self.classes > 1 {
@@ -333,6 +337,7 @@ impl Scope {
         worker.active = 0;
         if let Some(active) = unsafe { idris_rt_reactor_activity().as_mut() } {
             task.futures = core::mem::take(&mut active.live);
+            worker.waiting_futures += task.futures;
             active.task = 0;
         }
         if self.classes > 1 {
@@ -465,7 +470,10 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
     // A managed worker may lend its current task to only one dispatcher.
     let active = unsafe { idris_rt_reactor_activity().as_ref() };
     if active.is_some_and(|a| a.task != 0) { return false; }
-    let local = active.and_then(|a| NonNull::new(a.endpoint.cast::<Progress>()));
+    // A pure dispatch must not poll an unrelated future of its caller.
+    // Only join rights lent by this dispatch authorize a reactor turn.
+    let local = active.filter(|_| unsafe { (*slot.queues.get()).waiting_futures != 0 })
+        .and_then(|a| NonNull::new(a.endpoint.cast::<Progress>()));
     let mut reactor = local.filter(|endpoint| unsafe { (endpoint.as_ref().turn)(endpoint.as_ptr(), false) });
     if claims.epoch != 0 && let Some(job) = claims.next(rt, id) {
         unsafe { out.write(job) };
