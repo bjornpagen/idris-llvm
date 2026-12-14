@@ -32,24 +32,30 @@ Check = Either OwnershipError
 record View where
   constructor Indexed
   graph : FnGraph
-  nodes : DenseIndex UOpNode
+  nodes : DenseIndex Definition
   blocks : DenseIndex RegionNode
   cases : SM.SortedMap Integer RegionId
   depth : Nat
-  resets : Bool
+  needsOrigins : Bool
 
 index : FnGraph -> View
 index g =
-  let nodes = denseFromKeyed (.nodeId) g.nodes
+  let nodes = indexDefinitions g
       blocks = denseFromKeyed (.rgnId) g.regions
       root = denseLookup g.root blocks
       keys = case root >>= (\r => denseLookup r.term nodes) of
-        Just (MkUOpNode _ _ _ _ _ (InstSwitch arms _)) => SM.fromList arms
+        Just (Result (MkUOpNode _ _ _ _ _ (InstSwitch arms _))) => SM.fromList arms
         _ => SM.empty
-  in Indexed g nodes blocks keys (length g.regions) (any (\n => n.op == OpReset) g.nodes)
+  in Indexed g nodes blocks keys (length g.regions) (any usesOrigin g.nodes)
+  where
+    usesOrigin : UOpNode -> Bool
+    usesOrigin n = case n.instr of
+      InstReset => hasFlag n.flags nfShallowReset
+      InstReuse _ _ mask => mask /= 0
+      _ => False
 
 node : View -> UOpId -> Maybe UOpNode
-node g u = denseLookup u g.nodes
+node g u = case denseLookup u g.nodes of Just (Result n) => Just n; _ => Nothing
 
 root : View -> Maybe RegionNode
 root g = denseLookup g.graph.root g.blocks
@@ -82,7 +88,8 @@ slots writer writeBase reader readBase a = go a.fields a.stores a.actuals a.load
       [p, u] <- frame writer s FrameFieldStore f.offset | _ => Nothing
       [q] <- frame reader v FrameFieldLoad f.offset | _ => Nothing
       load <- node reader v
-      guard (u == x && load.ty == f.ty)
+      actual <- denseLookup u writer.nodes
+      guard (u == x && defTy actual == f.ty && load.ty == f.ty)
       writeBase p
       readBase q
       go fs ss xs vs
@@ -179,23 +186,20 @@ seen us c = {checked $= \set => foldl (flip SS.insert) set us} c
 -- A frame slot takes a whole value even when several references to
 -- that value are live. The number of real references is conserved,
 -- including the non-null fact for a shallow RESET crossing the call.
-Amount : Type
-Amount = (Nat, Bool)
-
-receive : List UOpId -> List Amount -> Coverage -> Coverage
+receive : List UOpId -> List (Maybe Credit) -> Coverage -> Coverage
 receive ids counts c =
   let add = \m, (u, n) => SM.insert u n m
   in {rights.received $= \m => foldl add m (zip ids counts)} c
 
-send : UOpId -> List UOpId -> List Amount -> Coverage -> Coverage
+send : UOpId -> List UOpId -> List (Maybe Credit) -> Coverage -> Coverage
 send term ids counts c =
-  let moved = concatMap (\(u, k, hot) => replicate k (u, hot)) (zip ids counts)
+  let moved = mapMaybe (\(u, k) => map (MkPair u) k) (zip ids counts)
   in {rights.sent $= SM.insert term moved} c
 
 Sources : Type
 Sources = SM.SortedMap String (g : FnGraph ** CallCredits g)
 
-amounts : Sources -> Activation -> Check (List Amount)
+amounts : Sources -> Activation -> Check (List (Maybe Credit))
 amounts sources a = case a.continuation of
   Sentinel => Right (map result a.fields)
   _ => do
@@ -203,18 +207,19 @@ amounts sources a = case a.continuation of
       | Nothing => Left (ErrUnverifiedCredit a.site "missing suspension source")
     traverse (saved cs) a.fields
   where
-    result : Capture -> Amount
-    result f = case f.role of Held _ => (1, False); _ => (0, False)
+    result : Capture -> Maybe Credit
+    result f = case f.role of Held _ => Just (Copies 0); _ => Nothing
 
-    saved : CallCredits g -> Capture -> Check Amount
+    saved : CallCredits g -> Capture -> Check (Maybe Credit)
     saved cs f = case f.role of
-      Plain => Right (0, False)
+      Plain => Right Nothing
       role => do
-        k <- remainingCredit cs a.callId f.source
-        let expected = case role of Held n => n; _ => 0
+        amount <- remainingAmount cs a.callId f.source
+        let k = quantity amount
+            expected = case role of Held n => n; _ => 0
         if k /= expected || (k == 0 && slotMode role == Owned)
           then Left (ErrUnverifiedCredit f.source "frame slot changed reference count")
-          else Right (k, presentAt cs a.callId f.source)
+          else Right amount
 
 -- A worker returns through the dispatcher for its own result type.
 -- Its continuation may have an unrelated name and parameter order.
@@ -260,7 +265,7 @@ originOf : SM.SortedMap String View -> Activation -> Maybe String
 originOf graphs a = do
   Continue name <- pure a.continuation | _ => Nothing
   g <- SM.lookup name graphs
-  guard g.resets
+  guard g.needsOrigins
   pure a.original
 
 inherit : LayoutTable -> SM.SortedMap String View -> Activation -> Route -> Coverage -> Coverage
@@ -273,8 +278,15 @@ inherit layouts origins a r c = case SM.lookup a.original origins of
           names = SM.fromList (zip (map (.source) a.fields) r.params)
           fields = SM.fromList (mapMaybe (project g names) row)
           tags = SM.fromList (mapMaybe (tag g site.home) row)
-      in {rights.origins := FromCall tags fields} c
+          saved = SM.fromList (mapMaybe (origin g) row)
+      in {rights.origins := FromCall tags fields saved} c
   where
+    origin : View -> (Capture, UOpId) -> Maybe (UOpId, UOpNode)
+    origin g (f, u) = do
+      n <- node g f.source
+      guard (n.op == OpReset || n.op == OpField)
+      pure (u, n)
+
     project : View -> SM.SortedMap UOpId UOpId -> (Capture, UOpId) -> Maybe (UOpId, SlotKey)
     project g names (f, u) = do
       n <- node g f.source
@@ -308,7 +320,7 @@ recordSite layouts sources targets graphs origins all a = do
       case action of
         Continue target => do
           -- A normal Owned transfer already pays one credit per actual.
-          let extra = map (\(k, _) => (minus k 1, False)) counts
+          let extra = map (>>= afterFirst) counts
           Right (update target (inherit layouts origins a r . receive r.params counts)
                 (update a.dispatch (send r.exitId a.loads extra) restored))
         _ => Right restored

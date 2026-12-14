@@ -26,10 +26,6 @@ import UOp.Pass.STTables
 %hide Prelude.(>>)
 %default total
 
-public export
-hasFlag : Bits16 -> Bits16 -> Bool
-hasFlag fl bit = (fl .&. bit) /= 0
-
 -- Mutable O(1) FnGraph editor (`STFnArena`)
 
 public export

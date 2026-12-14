@@ -23,18 +23,6 @@ import UOp.Pass.STTables
 %hide Prelude.(>>)
 %default total
 
--- 1. Node Flags (0 new opcodes) & Parsed Boundary Representations
-
-||| `OpReset` on a proven-unique known-tag cell (children handled inline; 0 child drops).
-public export nfShallowReset : Bits16; nfShallowReset = 512
-||| `OpReuse` on a proven non-null token (skips `tok != null` branch; keeps launder.invariant.group).
-public export nfReuseKnownNonNull : Bits16; nfReuseKnownNonNull = 1024
-||| `OpReuse` with `reuseCtor == resetCtor` (skips tag write & masked unchanged field stores).
-public export nfReuseSameCtor : Bits16; nfReuseSameCtor = 2048
-
-public export hasFlagBit : Bits16 -> Bits16 -> Bool
-hasFlagBit fl bit = (fl .&. bit) /= 0
-
 ||| Non-atom heap constructor proof: atoms and pure-atom enums are unrepresentable.
 public export
 record KnownTag where
@@ -578,7 +566,7 @@ public export
 census : Nat -> Nat -> List UOpNode -> Census
 census a b [] = Counts a b
 census a b (n :: ns) = case n.instr of
-  InstReset => if hasFlagBit n.flags nfShallowReset
+  InstReset => if hasFlag n.flags nfShallowReset
                  then census a b ns else census (S a) b ns
   InstDrop DropFull => census a (S b) ns
   _ => census a b ns

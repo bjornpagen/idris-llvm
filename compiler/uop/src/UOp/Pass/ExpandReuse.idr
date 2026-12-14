@@ -8,6 +8,7 @@ import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
+import Decidable.Equality
 import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
@@ -183,7 +184,7 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
     go preRev (sid :: rest) = do
       mnd <- nodeAtST st sid
       maybe (go (sid :: preRev) rest) (\nd => case (nd.op, nd.src) of
-        (OpReset, [xId]) => ifST (hasFlagBit nd.flags nfShallowReset) (go (sid :: preRev) rest) (do
+        (OpReset, [xId]) => ifST (hasFlag nd.flags nfShallowReset) (go (sid :: preRev) rest) (do
           mkt <- editKnownTagST layouts st rCap rn.rgnId xId
           maybe (go (sid :: preRev) rest) (\kt => do
             let pre = reverse preRev
@@ -300,7 +301,7 @@ expandST layouts resets st =
 
 public export expandResetReuseFnWithStats : LayoutTable -> FnGraph -> (FnGraph, ExpandReuseStats)
 expandResetReuseFnWithStats layouts fg =
-  let resets = foldl (\n, nd => if nd.op == OpReset && not (hasFlagBit nd.flags nfShallowReset) then S n else n) 0 fg.nodes in
+  let resets = foldl (\n, nd => if nd.op == OpReset && not (hasFlag nd.flags nfShallowReset) then S n else n) 0 fg.nodes in
   if resets == 0 || isNil fg.regions then (fg, zeroExpandReuseStats)
   else runST (\s => do
     st <- initEditST {s} fg
@@ -387,11 +388,11 @@ measureReuseMetrics fg = runST (\s => do
   hd <- readSTRef hDups; hdr <- readSTRef hDrops
   let reuseNodes = filter (\n => n.op == OpReuse) fg.nodes
       maxM = foldl (\m, n => case n.instr of InstReuse _ _ mk => max m (popcount64 mk); _ => m) Z reuseNodes
-      minW = case filter (\n => hasFlagBit n.flags nfReuseSameCtor) reuseNodes of [] => Z; (r0 :: rs) => foldl (\mn, n => min mn (writesOf n)) (writesOf r0) rs
+      minW = case filter (\n => hasFlag n.flags nfReuseSameCtor) reuseNodes of [] => Z; (r0 :: rs) => foldl (\mn, n => min mn (writesOf n)) (writesOf r0) rs
   pure (MkReuseMetrics (cnt (\n => n.op == OpDup)) (cnt (\n => n.op == OpDrop))
-    (cnt (\n => n.op == OpReset && not (hasFlagBit n.flags nfShallowReset))) (cnt (\n => n.op == OpReuse && not (hasFlagBit n.flags nfReuseKnownNonNull)))
-    (cnt (\n => n.op == OpReset && hasFlagBit n.flags nfShallowReset)) (cnt (\n => n.op == OpReuse && hasFlagBit n.flags nfReuseKnownNonNull))
-    (cnt (\n => n.op == OpReuse && hasFlagBit n.flags nfReuseSameCtor)) (length hotRoots) hd hdr maxM minW))
+    (cnt (\n => n.op == OpReset && not (hasFlag n.flags nfShallowReset))) (cnt (\n => n.op == OpReuse && not (hasFlag n.flags nfReuseKnownNonNull)))
+    (cnt (\n => n.op == OpReset && hasFlag n.flags nfShallowReset)) (cnt (\n => n.op == OpReuse && hasFlag n.flags nfReuseKnownNonNull))
+    (cnt (\n => n.op == OpReuse && hasFlag n.flags nfReuseSameCtor)) (length hotRoots) hd hdr maxM minW))
   where
     cnt : (UOpNode -> Bool) -> Nat; cnt p = length (filter p fg.nodes)
     writesOf : UOpNode -> Nat; writesOf n = case n.instr of InstReuse _ _ mk => minus (minus (length n.src) 1) (popcount64 mk); _ => Z
@@ -400,32 +401,86 @@ public export
 SlotKey : Type
 SlotKey = (UOpId, Nat, Nat, Nat)
 
--- Credits form a multiset. A repeated child can observe a captured
--- credit but must retain its own copy before transferring it.
+-- A live name has one reference plus any duplicates. A non-null token
+-- is linear. Its presence fact cannot outlive its only reference.
+public export
+data Credit = Copies Nat | NonNullToken Nat Nat
+
+export
+Eq Credit where
+  Copies i == Copies j = i == j
+  NonNullToken s c == NonNullToken t d = s == t && c == d
+  _ == _ = False
+
+positive : Credit -> Nat
+positive (Copies k) = S k
+positive (NonNullToken _ _) = 1
+
+export
+quantity : Maybe Credit -> Nat
+quantity = maybe 0 positive
+
+-- The dispatcher pays the first credit with its ordinary argument.
+-- Neither that payment nor a saved bulk transfer can reissue a token.
+export
+afterFirst : Credit -> Maybe Credit
+afterFirst (Copies (S k)) = Just (Copies k)
+afterFirst _ = Nothing
+
+record Change (0 available : Credit) (0 paid : Credit) where
+  constructor Remainder
+  left : Maybe Credit
+  0 exact : positive available = positive paid + quantity left
+
+withdraw : (available, paid : Credit) -> Maybe (Change available paid)
+withdraw (NonNullToken s c) (NonNullToken t d) =
+  if s == t && c == d then Just (Remainder Nothing Refl) else Nothing
+withdraw (Copies _) (NonNullToken _ _) = Nothing
+withdraw (NonNullToken _ _) (Copies Z) = Just (Remainder Nothing Refl)
+withdraw (NonNullToken _ _) (Copies (S _)) = Nothing
+withdraw (Copies Z) (Copies Z) = Just (Remainder Nothing Refl)
+withdraw available@(Copies (S k)) (Copies Z) = Just (Remainder (afterFirst available) Refl)
+withdraw (Copies n) (Copies (S k)) =
+  let rest = case minus n (S k) of Z => Nothing; S j => Just (Copies j)
+  in case decEq (S n) (S (S k) + quantity rest) of
+    Yes exact => Just (Remainder rest exact)
+    No _ => Nothing
+
+-- A repeated child can observe a captured credit but must retain its
+-- own copy before transferring it. Equality uses canonical key order.
 record Balance where
   constructor Credits
-  owned : List UOpId
+  owned : SM.SortedMap UOpId Credit
   slots : List SlotKey
-  nonNull : List UOpId
   pinned : List UOpId
   views : List SlotKey
   freshLoad : Maybe UOpId
   fact : CellFact
 
 Eq Balance where
-  a == b = a.owned == b.owned && a.slots == b.slots && a.nonNull == b.nonNull &&
+  a == b = SM.toList a.owned == SM.toList b.owned && a.slots == b.slots &&
            a.pinned == b.pinned && a.views == b.views &&
            a.freshLoad == b.freshLoad && a.fact == b.fact
 
 emptyBalance : Balance
-emptyBalance = Credits [] [] [] [] [] Nothing NoCellFact
+emptyBalance = Credits SM.empty [] [] [] Nothing NoCellFact
 
 insCredit : Ord a => a -> List a -> List a
 insCredit x [] = [x]
 insCredit x xs@(y :: ys) = if x <= y then x :: xs else y :: insCredit x ys
 
+deposit : Credit -> UOpId -> Balance -> Balance
+deposit amount u b =
+  let merged = case SM.lookup u b.owned of
+        Nothing => amount
+        Just old => Copies (positive old + minus (positive amount) 1)
+  in {owned $= SM.insert u merged} b
+
 grant : UOpId -> Balance -> Balance
-grant u b = {owned $= insCredit u} b
+grant = deposit (Copies 0)
+
+nonNull : UOpId -> Balance -> Bool
+nonNull u b = case SM.lookup u b.owned of Just (NonNullToken _ _) => True; _ => False
 
 export
 projection : Definition -> Maybe SlotKey
@@ -445,10 +500,11 @@ record Origins where
   constructor FromCall
   tags : SM.SortedMap UOpId KnownTag
   fields : SM.SortedMap UOpId SlotKey
+  saved : SM.SortedMap UOpId UOpNode
 
 public export
 noOrigins : Origins
-noOrigins = FromCall SM.empty SM.empty
+noOrigins = FromCall SM.empty SM.empty SM.empty
 
 noGrants : Grants
 noGrants = GrantsFor SM.empty (\_, _ => Nothing)
@@ -471,7 +527,7 @@ grantsFor origins (Just layouts) fg = case filter shallow fg.nodes of
     Right (GrantsFor (tagsFor resets) visible)
   where
     shallow : UOpNode -> Bool
-    shallow n = n.op == OpReset && hasFlagBit n.flags nfShallowReset
+    shallow n = n.op == OpReset && hasFlag n.flags nfShallowReset
 
     add : SM.SortedMap SlotKey (List UOpId) -> (UOpId, SlotKey) -> SM.SortedMap SlotKey (List UOpId)
     add t (u, key) = SM.insert key (u :: fromMaybe [] (SM.lookup key t)) t
@@ -497,14 +553,14 @@ grantsFor origins (Just layouts) fg = case filter shallow fg.nodes of
       readSTRef tags
 
 -- Each restored word carries its original multiplicity, independently
--- of the number of machine words used to represent it. A zero denotes
+-- of the number of machine words used to represent it. Nothing denotes
 -- a loan in a typed dispatcher slot. Charge a whole save at its terminal
 -- so a child projection and its owner are read in the same environment.
 public export
 record FrameRights where
   constructor FrameRules
-  received : SM.SortedMap UOpId (Nat, Bool)
-  sent : SM.SortedMap UOpId (List (UOpId, Bool))
+  received : SM.SortedMap UOpId (Maybe Credit)
+  sent : SM.SortedMap UOpId (List (UOpId, Credit))
   origins : Origins
 
 public export
@@ -527,38 +583,40 @@ Own = Either OwnershipError
 receive : Ledger -> UOpId -> Balance -> Balance
 receive l u b = case SM.lookup u l.frames.received of
   Nothing => grant u b
-  Just (Z, _) => {pinned $= (u ::)} b
-  Just (k, present) => {owned $= add k, nonNull $= if present then (u ::) else id} b
-  where
-    add : Nat -> List UOpId -> List UOpId
-    add k [] = replicate k u
-    add k xs@(v :: vs) = if u <= v then replicate k u ++ xs else v :: add k vs
+  Just Nothing => {pinned $= (u ::)} b
+  Just (Just k) => deposit k u b
 
 slot : Ledger -> UOpId -> Maybe SlotKey
 slot l u = (denseLookup u l.defs >>= projection) <|> SM.lookup u l.frames.origins.fields
 
 borrowable : Ledger -> Balance -> UOpId -> Bool
-borrowable l b u = elem u b.owned || elem u b.pinned ||
+borrowable l b u = isJust (SM.lookup u b.owned) || elem u b.pinned ||
   (not (isNil b.slots && isNil b.views) &&
     case slot l u of
       Just k => elem k b.slots || elem k b.views
       Nothing => False)
 
-debit : Ledger -> Balance -> UOpId -> Own Balance
-debit l b u = do
+spend : Ledger -> Credit -> Balance -> UOpId -> Own Balance
+spend l amount b u = do
   Just d <- pure (denseLookup u l.defs) | Nothing => Left (ErrUseAfterConsume u)
   if not (l.charges (defTy d)) || immortal d then Right b
-    else if elem u b.owned then Right ({owned $= delete u, nonNull $= delete u, fact := NoCellFact} b)
-    else case slot l u of
-    Just k => if elem k b.slots then Right ({slots $= delete k, fact := NoCellFact} b)
-              else Left (ErrUseAfterConsume u)
-    Nothing => case d of
-      Argument _ a => Left (if a.argMode == Borrow then ErrConsumeBorrowed u else ErrUseAfterConsume u)
-      Result _ => Left (ErrUseAfterConsume u)
+    else case SM.lookup u b.owned of
+      Just available => do
+        Just change <- pure (withdraw available amount) | Nothing => Left (ErrUseAfterConsume u)
+        Right ({owned $= maybe (SM.delete u) (SM.insert u) change.left, fact := NoCellFact} b)
+      Nothing => case slot l u of
+        Just k => if amount == Copies 0 && elem k b.slots then Right ({slots $= delete k, fact := NoCellFact} b)
+                  else Left (ErrUseAfterConsume u)
+        Nothing => case d of
+          Argument _ a => Left (if a.argMode == Borrow then ErrConsumeBorrowed u else ErrUseAfterConsume u)
+          Result _ => Left (ErrUseAfterConsume u)
   where
     immortal : Definition -> Bool
     immortal (Result n) = isImmortalVal n
     immortal _ = False
+
+debit : Ledger -> Balance -> UOpId -> Own Balance
+debit l = spend l (Copies 0)
 
 -- Read all actuals in the old environment. Arguments passed by loan
 -- must still have backing after the last simultaneous transfer.
@@ -580,18 +638,39 @@ callModes l u nm = case SM.lookup nm l.signatures of
 reset : Ledger -> UOpNode -> Balance -> UOpId -> Own Balance
 reset l n b cell = do
   spent <- debit l b cell
-  let tok = grant n.nodeId spent
-  if not (hasFlagBit n.flags nfShallowReset) then Right tok else do
+  if not (hasFlag n.flags nfShallowReset) then Right (grant n.nodeId spent) else do
     True <- pure (b.fact == Unpack cell) | False => Left (ErrShallowResetNotUnique n.nodeId cell)
     Just kt <- pure (SM.lookup n.nodeId l.grants.tag) | Nothing => Left (ErrShallowResetUnknownTag n.nodeId cell)
     let keys = map (\sl => (cell, kt.sumId, kt.ctorId, sl.logicalIdx))
                    (filter (\sl => l.charges sl.ty) (ctorFields kt.ctor))
-    Right (foldl give ({nonNull $= (n.nodeId ::)} tok) keys)
+    Right (foldl give (deposit (NonNullToken kt.sumId kt.ctorId) n.nodeId spent) keys)
   where
     give : Balance -> SlotKey -> Balance
     give s k = case l.grants.fieldAt n.nodeId k of
       Just u => grant u s
       _ => {slots $= insCredit k} s
+
+-- A skipped write must name the very same field of the cell consumed
+-- by this reset. After a suspension both ends are compared in the
+-- original graph, never across two SSA namespaces.
+unchanged : Ledger -> UOpId -> Nat -> Nat -> Bits64 -> List UOpId -> Bool
+unchanged _ _ _ _ 0 _ = True
+unchanged l token s c mask fields = case denseLookup token l.defs of
+  Just (Result n) => fromReset n (slot l)
+  Just (Argument _ _) => case SM.lookup token l.frames.origins.saved of
+    Just n => fromReset n (\u => SM.lookup u l.frames.origins.saved >>= projection . Result)
+    Nothing => False
+  Nothing => False
+  where
+    verify : UOpId -> (UOpId -> Maybe SlotKey) -> Nat -> Bits64 -> List UOpId -> Bool
+    verify _ _ _ bits [] = bits == 0
+    verify x atSlot i bits (u :: us) =
+      bits == 0 || (((bits .&. 1) == 0 || atSlot u == Just (x,s,c,i)) &&
+                   verify x atSlot (S i) (shiftR bits 1) us)
+
+    fromReset : UOpNode -> (UOpId -> Maybe SlotKey) -> Bool
+    fromReset (MkUOpNode _ _ _ _ [x] InstReset) atSlot = verify x atSlot 0 mask fields
+    fromReset _ _ = False
 
 -- A managed load lends only to its immediately following retain.
 -- A pending probe can cross pure work but cannot survive an RC change.
@@ -620,16 +699,20 @@ charge l before n = do
           False <- pure (isStrictlyLinearTy (defTy d)) | True => Left (ErrDupLinearCapability v)
           let keep = case d of Result val => not (isImmortalVal val); _ => True
           Right (if keep && l.charges (defTy d) then grant v stable else stable)
-        (InstDrop DropToken, [t]) => if elem t st.nonNull then debit l stable t else Left (ErrDropTokenNotNonNull u t)
+        (InstDrop DropToken, [t]) => if nonNull t st then debit l stable t else Left (ErrDropTokenNotNonNull u t)
         (InstDrop DropUnshare, [v]) =>
           if st.fact == Unshare v then debit l stable v
           else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
         (InstDrop _, [v]) => debit l stable v
         (InstReset, [v]) => reset l n st v
-        (InstReuse _ _ _, t :: _) =>
-          if hasFlagBit n.flags nfReuseKnownNonNull && not (elem t st.nonNull)
-            then Left (ErrReuseKnownNonNullBadTok u t)
-            else produce <$> foldlM (debit l) stable n.src
+        (InstReuse sid cid mask, t :: fs) => do
+          _ <- when (hasFlag n.flags nfReuseKnownNonNull && not (nonNull t st))
+               (Left (ErrReuseKnownNonNullBadTok u t))
+          _ <- when (hasFlag n.flags nfReuseSameCtor && SM.lookup t st.owned /= Just (NonNullToken sid cid))
+               (Left (ErrUnverifiedCredit u "reuse tag differs from reset"))
+          _ <- unless (unchanged l t sid cid mask fs)
+                 (Left (ErrUnverifiedCredit u "reuse mask lacks unchanged fields"))
+          produce <$> foldlM (debit l) stable n.src
         (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoDelay _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoForce MemoConsume _, [v]) => produce <$> debit l stable v
@@ -662,13 +745,12 @@ charge l before n = do
 Headers : Type
 Headers = List (RegionId, Balance)
 
--- A call snapshot shares the persistent credit lists. The callee result
+-- A call snapshot shares the persistent credit table. The callee result
 -- has its own continuation parameter and can never be a capture.
 record Residual where
   constructor AfterCall
-  credits : List UOpId
+  credits : SM.SortedMap UOpId Credit
   logical : List SlotKey
-  present : List UOpId
 
 Sites : Type
 Sites = SM.SortedMap UOpId (List Residual)
@@ -687,21 +769,15 @@ destinationPair : CallCredits g -> Maybe (UOpId, UOpId)
 destinationPair (Saved g _) = workerPair g
 
 export
-presentAt : CallCredits g -> UOpId -> UOpId -> Bool
-presentAt (Saved _ sites) site u = case SM.lookup site sites of
-  Just states@(_ :: _) => all (\b => elem u b.present) states
-  _ => False
-
-export
-remainingCredit : CallCredits g -> UOpId -> UOpId -> Either OwnershipError Nat
-remainingCredit (Saved g sites) site u = do
+remainingAmount : CallCredits g -> UOpId -> UOpId -> Either OwnershipError (Maybe Credit)
+remainingAmount (Saved g sites) site u = do
   Just (b :: bs) <- pure (SM.lookup site sites)
     | _ => Left (ErrUnverifiedCredit site "missing suspension")
   False <- pure (site == u) | True => Left (ErrUnverifiedCredit u "call result is not a capture")
   held <- balance b
   foldlM agree held bs
   where
-    balance : Residual -> Own Nat
+    balance : Residual -> Own (Maybe Credit)
     balance b = do
       -- Only a unique binding can receive a field as a named credit.
       -- One logical slot cannot be split among aliased projections.
@@ -710,12 +786,20 @@ remainingCredit (Saved g sites) site u = do
         _ => case lookupNode u g.nodes >>= projection . Result of
           Just k => if elem k b.logical then Left (ErrUnverifiedCredit u "ambiguous unpacked field") else Right ()
           Nothing => Right ()
-      Right (length (filter (== u) b.credits))
+      Right (SM.lookup u b.credits)
 
-    agree : Nat -> Residual -> Own Nat
-    agree k next = do
-      n <- balance next
-      if k == n then Right k else Left (ErrUnverifiedCredit site ("path-dependent capture v" ++ show u))
+    agree : Maybe Credit -> Residual -> Own (Maybe Credit)
+    agree prior next = do
+      now <- balance next
+      case (prior, now) of
+        (Just (NonNullToken _ _), Just (Copies 0)) => Right now
+        (Just (Copies 0), Just (NonNullToken _ _)) => Right prior
+        _ => if prior == now then Right prior
+               else Left (ErrUnverifiedCredit site ("path-dependent capture v" ++ show u))
+
+export
+remainingCredit : CallCredits g -> UOpId -> UOpId -> Either OwnershipError Nat
+remainingCredit cs site u = quantity <$> remainingAmount cs site u
 
 export
 data Counted : (0 m : UIRModule) -> Type where
@@ -735,25 +819,28 @@ bindArgument l b a =
     if isStrictlyLinearTy a.argTy then Left (ErrConsumeBorrowed a.argId) else Right b
     else Right (if l.charges a.argTy then receive l a.argId b else b)
 
+-- Expand a multiset only to render the complete diagnostic.
+leaks : Balance -> List UOpId
+leaks b = concatMap (\(u,k) => replicate (positive k) u) (SM.toList b.owned)
+
 finish : RegionId -> Balance -> Own ()
-finish rid b = case b.owned of
-  _ :: _ => Left (ErrLeakAtTerminator b.owned rid)
-  [] => case b.slots of
+finish rid b = if not (null b.owned) then Left (ErrLeakAtTerminator (leaks b) rid)
+  else case b.slots of
     [] => Right ()
     ks => Left (ErrUnpackedSlotLeak ks rid)
 
 capture : Balance -> Balance
-capture b = {pinned := b.owned ++ b.pinned, views := b.slots ++ b.views} emptyBalance
+capture b = {pinned := map fst (SM.toList b.owned) ++ b.pinned, views := b.slots ++ b.views} emptyBalance
 
 walk : Ledger -> Nat -> Headers -> RegionId -> Balance -> Seen -> Own Seen
 walk l depth headers rid entry seen = do
-  Just r <- pure (denseLookup rid l.blocks) | Nothing => Left (ErrBranchOwnershipMismatch rid entry.owned [])
+  Just r <- pure (denseLookup rid l.blocks) | Nothing => Left (ErrBranchOwnershipMismatch rid (leaks entry) [])
   let base = if isLabelKind r.kind then {fact := NoCellFact, freshLoad := Nothing} entry else entry
   case Data.List.lookup rid headers of
     Just invariant => if r.kind == RgnLoop && base == invariant then Right seen
-                      else Left (ErrBranchOwnershipMismatch rid invariant.owned base.owned)
+                      else Left (ErrBranchOwnershipMismatch rid (leaks invariant) (leaks base))
     Nothing => case depth of
-      Z => Left (ErrBranchOwnershipMismatch rid [] base.owned)
+      Z => Left (ErrBranchOwnershipMismatch rid [] (leaks base))
       S less => do
         let arrivals = fromMaybe [] (SM.lookup rid seen.blocks)
         if elem (headers,base) arrivals then Right seen else do
@@ -784,10 +871,8 @@ walk l depth headers rid entry seen = do
             (InstCrash _ _, _) => Right next
             _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
   where
-    move : Balance -> (UOpId, Bool) -> Own Balance
-    move b (u, present) =
-      if present && not (elem u b.nonNull) then Left (ErrDropTokenNotNonNull u u)
-      else debit l b u
+    move : Balance -> (UOpId, Credit) -> Own Balance
+    move b (u, k) = spend l k b u
 
     discharge : UOpNode -> Balance -> Own ()
     discharge t b = case SM.lookup t.nodeId l.frames.sent of
@@ -810,21 +895,24 @@ walk l depth headers rid entry seen = do
       after <- charge l b n
       next <- foldlM (\acc, child => do
         Just body <- pure (denseLookup child l.blocks)
-          | Nothing => Left (ErrBranchOwnershipMismatch child b.owned [])
+          | Nothing => Left (ErrBranchOwnershipMismatch child (leaks b) [])
         let initial = if isIsolatedKind body.kind then emptyBalance else capture b
         walk l less [] child initial acc) visited (childRegionsOfNode n)
       let recordCall : Sites -> Sites
           recordCall sites =
-            let b = AfterCall after.owned after.slots after.nonNull in
+            let b = AfterCall after.owned after.slots in
             SM.insert u (b :: fromMaybe [] (SM.lookup u sites)) sites
       Right (after, if n.op == OpCall then {sites $= recordCall} next else next)
+
+export
+indexDefinitions : FnGraph -> DenseIndex Definition
+indexDefinitions fg = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
 
 checkBalance : FrameRights -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
                (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
 checkBalance rights reads managed layouts sigs fg ok = do
   grants <- grantsFor rights.origins layouts fg
-  let defs = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
-      ledger = Accounts defs (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
+  let ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
                         reads grants sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
   Right (Saved fg seen.sites)

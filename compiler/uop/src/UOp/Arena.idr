@@ -322,11 +322,39 @@ public export
 (.op) : UOpNode -> Op
 (.op) n = instructionOp n.instr
 
+public export
+hasFlag : Bits16 -> Bits16 -> Bool
+hasFlag fl bit = (fl .&. bit) /= 0
+
 public export nfStaticCell : Bits16
 nfStaticCell = 1
 
+public export nfMustTail : Bits16
+nfMustTail = 2
+
+public export nfShallowReset : Bits16
+nfShallowReset = 512
+
+public export nfReuseKnownNonNull : Bits16
+nfReuseKnownNonNull = 1024
+
+public export nfReuseSameCtor : Bits16
+nfReuseSameCtor = 2048
+
 public export isStaticCellFlag : Bits16 -> Bool
-isStaticCellFlag fl = (fl .&. nfStaticCell) /= 0
+isStaticCellFlag fl = hasFlag fl nfStaticCell
+
+-- The same bit position may have a different meaning for a reduction
+-- and a reset. No other instruction may inherit it during a rewrite.
+validFlags : Instruction -> Bits16 -> Bool
+validFlags _ 0 = True
+validFlags (InstCon _ _ 0) fl = fl == nfStaticCell
+validFlags (InstTailCall _ _) fl = fl == nfMustTail
+validFlags InstReset fl = fl == nfShallowReset
+validFlags (InstReuse _ _ _) fl =
+  fl == nfReuseKnownNonNull || fl == (nfReuseKnownNonNull .|. nfReuseSameCtor)
+validFlags (InstReduce _ _) fl = encodeFpContract (parseFpContract fl) == fl
+validFlags _ _ = False
 
 ||| Only literals and closed, fully initialized static cells outlive the heap.
 public export isImmortalVal : UOpNode -> Bool
@@ -531,10 +559,6 @@ namespace FnGraph
   public export
   (.params) : FnGraph -> List (Ty, OwnershipMode)
   (.params) g = concatMap (\r => if r.rgnId == g.root then map argSpec r.args else []) g.regions
-
-public export
-nfMustTail : Bits16
-nfMustTail = 2
 
 ||| The global iteration domain makes the function a kernel.
 public export
@@ -1889,18 +1913,22 @@ divisorReady nodes regions scope rn point d =
         _ => prior (S i) stop us
       Nothing => False
 
-    selected : RegionId -> RegionNode -> Bool
-    selected child parent = case nodeAt parent.term nodes of
+    -- A lexical child can also be entered by a jump or an indexed
+    -- binding. Only the actual switch transfer establishes a case fact.
+    selected : Point -> RegionId -> RegionNode -> Bool
+    selected AtExit child parent = case nodeAt parent.term nodes of
       Just n => case n.instr of
-        InstSwitch arms def => n.src == [d] && nonzero (SelectedArm arms def child)
+        InstSwitch arms def => n.src == [d] && (def == child || any ((== child) . snd) arms)
+                               && nonzero (SelectedArm arms def child)
         _ => False
       _ => False
+    selected _ _ _ = False
 
     outer : RegionId -> List (RegionId, Point) -> Bool
     outer _ [] = False
     outer child ((p, stop) :: ps) = case SM.lookup p regions of
       Nothing => False
-      Just parent => selected child parent || prior 0 stop parent.stmts || outer p ps
+      Just parent => selected stop child parent || prior 0 stop parent.stmts || outer p ps
 
 -- Even a dead recipe must denote a finite expression. The same operand
 -- walk handles disconnected components and stops at established bindings.
@@ -1992,6 +2020,7 @@ export
 checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
+  unless (validFlags nd.instr nd.flags) (Left (ErrTypeMismatch nd.nodeId ("invalid flags for " ++ opName nd.op)))
   when (opRole nd.op == RoleTerm && nd.ty /= TUnit) (Left (ErrTypeMismatch nd.nodeId "control transfer cannot bind a result"))
   unless (length tys == length nd.src) (Left (ErrTypeMismatch nd.nodeId "operand count does not match source vector"))
   case nd.instr of
