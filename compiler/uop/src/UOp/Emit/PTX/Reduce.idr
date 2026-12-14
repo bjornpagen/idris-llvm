@@ -29,7 +29,7 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
       (skipWarp, s3) = freshLbl "skip_warp" s2
       (skipLoad, s4) = freshLbl "skip_load" s3
       sh = ptxScalarShift ty
-      s5 = brUnless "eq.u32" lane "0" skipWrite (mov ".u64" sm "smem" s4)
+      s5 = brUnless "eq.u32" lane "0" skipWrite (mov ".u64" sm (sharedName WarpSums) s4)
       (dst, s6) = emitOffAddr32 sm warp sh s5
       s7 = insn "bar.sync 0;" (label skipWrite (emitStoreScalarP ty dst acc True s6))
       s8 = brUnless "lt.u32" lane (show nw) skipLoad
@@ -54,8 +54,10 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
       remMode = case mode of
         RowPerWarp _ _ => RemWarpLockstepMask
         SingleCta _ => RemCtaWarpMask nw
-      bytes = spec.sharedMemBytes
-      plan = MkPtxLaunchPlan hdr DirReqNtid [] bytes 0 (ptxScalarBytes sc) remMode 0
+      scratch = case mode of
+        RowPerWarp _ _ => []
+        SingleCta _ => [Reserve WarpSums (nw * ptxScalarBytes sc)]
+      plan = MkPtxLaunchPlan hdr DirReqNtid scratch (ptxScalarBytes sc) remMode 0
   s1 <- loadValidatedParamsP hdr ig spec.body.root st0
   let (tid, s2) = r32 s1
       (lane, s3) = r32 s2
@@ -79,7 +81,7 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
              $ mov ".u32" cta "%ctaid.x" sd
       Right (lane, sm86Limits.warpSize, se)
     SingleCta _ =>
-      Right (tid, hdr.blockX, addSharedDecl ("  .shared .align 16 .b8 smem[" ++ show bytes ++ "];") s6)
+      Right (tid, hdr.blockX, s6)
   pre <- span planMatch.preS s7
   s8 <- demandP spec.body ig [p.red.extent, p.red.seed] pre
   limit <- lookupRegP s8 p.red.extent

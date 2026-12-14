@@ -45,10 +45,6 @@ ensure : Bool -> String -> Either String ()
 ensure True  _   = Right ()
 ensure False msg = Left msg
 
-validBlock : Nat -> Nat -> Nat -> Bool
-validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Limits.maxBlockXY
-                   && z >= 1 && z <= sm86Limits.maxBlockZ && x * y * z <= sm86Limits.maxThreadsPerBlock
-
 ||| Resolve actual argument values before dispatch. The shared thread bounds
 ||| alone do not enforce Ampere's smaller grid limits on y and z.
 public export
@@ -69,12 +65,7 @@ validatePtxKernelHeader spec ig = do
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
   ensure (validBlock spec.blockX spec.blockY spec.blockZ)
-    ("invalid PTX sm_86 block dimensions ("
-     ++ show spec.blockX ++ ", " ++ show spec.blockY ++ ", " ++ show spec.blockZ
-     ++ ") for kernel '" ++ spec.name ++ "'")
-  ensure (spec.sharedMemBytes <= sm86Limits.maxDynamicSharedBytes)
-    ("kernel '" ++ spec.name ++ "' shared memory " ++ show spec.sharedMemBytes
-     ++ " B exceeds sm_86 CTA limit (" ++ show sm86Limits.maxDynamicSharedBytes ++ " B)")
+    ("invalid PTX sm_86 block for kernel '" ++ spec.name ++ "'")
   -- kernelBindings numbers the verified root parameters in order. The
   -- synthetic result has a distinct name outside the p0, p1, ... sequence.
   params <- parseSlots 0 spec.params
@@ -88,7 +79,7 @@ validatePtxKernelHeader spec ig = do
   where
     parseSlots : Nat -> List KernelParam -> Either String (List PtxKernelParam)
     parseSlots _ [] = Right []
-    parseSlots i (p :: ps) = [| (MkPtxKernelParam i p.name <$> parsePtxParamTy p.ty) :: parseSlots (S i) ps |]
+    parseSlots i (p :: ps) = [| (MkPtxKernelParam i p.name p.access <$> parsePtxParamTy p.ty) :: parseSlots (S i) ps |]
 
 isDynamic : GridAxisRule -> Bool
 isDynamic (AxisParamDiv _ _ _) = True
@@ -116,7 +107,7 @@ planGeneralPtxLaunch hdr spec = do
       dir      = if needsReq then DirReqNtid else DirMaxNtid
       remMode  = case spec.launch of MapScalar => RemNone; _ => RemExtentBounds
       vecAlign = maxParamAlignBytes hdr.params
-  Right (MkPtxLaunchPlan hdr dir allocs spec.sharedMemBytes 0 vecAlign remMode 0)
+  Right (MkPtxLaunchPlan hdr dir allocs vecAlign remMode 0)
   where
     needsBlock : UOpNode -> Bool
     needsBlock n = case n.instr of
@@ -130,7 +121,7 @@ planGeneralPtxLaunch hdr spec = do
     sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
     sharedAlloc b = do
       sc <- parsePtxScalarTy b.ty
-      pure (MkPtxSharedAlloc b.node ("smem_n" ++ show b.node) (physicalSlots b * ptxScalarBytes sc))
+      pure (Reserve (LocalBuffer b.node) (physicalSlots b * ptxScalarBytes sc))
 
 -- 2. Structured Statement & Region Lowering (100% Structurally Total)
 
@@ -514,7 +505,7 @@ emitGeneralPtxKernel hdr spec ig = do
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
   st1 <- loadValidatedParamsP hdr ig fg.root initPtxState
-  let st2 = declareValidatedSharedAllocsP plan.sharedAllocs st1
+  let st2 = bindSharedBuffers plan.sharedAllocs st1
   st3 <- emitRegionP spec ig depth fg.root (RetKernel plan) [] st2
   Right (plan, st3)
 
@@ -522,12 +513,10 @@ finalizePtxKernel : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String 
 finalizePtxKernel spec plan st = do
   -- All paths pass the same plan and emitted-resource checks before
   -- serializing either the kernel or its host-visible launch contract.
-  kBody <- wrapPtxLaunchPlan plan st
-  let bp = buildPtxBindingPlan plan spec.params
+  (kBody, bp) <- wrapPtxLaunchPlan spec plan st
   Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan bp ++ kBody, bp)
 
-||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`
-||| (always `execStatus = RungEmitted`).
+||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`.
 public export
 emitPtxKernelWithPlan : GpuKernelSpec -> Either String (String, PtxBindingPlan)
 emitPtxKernelWithPlan spec = do

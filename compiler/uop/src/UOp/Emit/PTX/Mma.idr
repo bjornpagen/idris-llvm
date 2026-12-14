@@ -22,11 +22,6 @@ import UOp.Types
 
 %default total
 
-||| Static `.shared` memory cap per CTA on `sm_86` (48 KiB without dynamic opt-in).
-public export
-sm86StaticSharedMaxBytes : Nat
-sm86StaticSharedMaxBytes = 49152
-
 public export
 emitCountedLoopP : String -> String -> String -> String ->
                    (PtxState -> Either String PtxState) ->
@@ -145,11 +140,6 @@ parseAmperePlan spec ig m = do
       stageBB = sc.tileK * sc.tileN * 2
       totalBA = sc.pipelineStages * stageBA
       totalBB = sc.pipelineStages * stageBB
-      totalSh = totalBA + totalBB
-  require (totalSh == sc.sharedBytes && totalSh == spec.sharedMemBytes)
-          "PTX MMA shared memory footprint disagrees with schedule/spec"
-  require (totalSh <= sm86StaticSharedMaxBytes)
-          "PTX MMA static .shared footprint exceeds sm_86 48 KiB limit"
   require (sc.regsPerThread <= 255 && mTiles * nTiles * 4 + 48 <= 255)
           "PTX MMA fragment register footprint exceeds sm_86 255-register limit"
   Right (MkAmperePlan
@@ -224,12 +214,7 @@ addRowChunk r n = op3 "add.u32" r r (show n)
 emitAmperePlan : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph -> AmperePlan -> PtxState -> Either String PtxState
 emitAmperePlan hdr spec ig p st0 = do
   let mElem = amperePtxElem p.inTy
-      stSh = addSharedDecl ("  // " ++ show (p.sgM * warpColsNat p.sgCols) ++ "-warp "
-                              ++ show p.tileM ++ "x" ++ show p.tileN ++ "x" ++ show p.tileK
-                              ++ " x " ++ show p.stages ++ "-stage cp.async.cg, CuTe Swizzle<2,4,3>/<3,4,3> (0 padding)")
-               (addSharedDecl ("  .shared .align 16 .b8 smem_b[" ++ show p.totalBB ++ "];")
-                 (addSharedDecl ("  .shared .align 16 .b8 smem_a[" ++ show p.totalBA ++ "];") st0))
-  st1 <- loadValidatedParamsP hdr ig spec.body.root stSh
+  st1 <- loadValidatedParamsP hdr ig spec.body.root st0
   rdA <- lookupRegP st1 p.aId
   rdB <- lookupRegP st1 p.bId
   rdC <- lookupRegP st1 p.cId
@@ -246,8 +231,8 @@ emitAmperePlan hdr spec ig p st0 = do
       (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
       s27 = mov ".u32" rStWr (show (minus p.stages 1))
           $ mov ".u32" rStCur "0"
-          $ mov ".u32" rSmB0 "smem_b"
-          $ mov ".u32" rSmA0 "smem_a"
+          $ mov ".u32" rSmB0 (sharedName RightStages)
+          $ mov ".u32" rSmA0 (sharedName LeftStages)
           $ op3 "mul.wide.u32" rdColB rCx (show p.tileN)
           $ op3 "mul.wide.u32" rdRowB rCy (show p.tileM)
           $ emitWarpOrigin p.sgCols rWarp rWm rWn p.warpM p.warpN
@@ -415,6 +400,7 @@ emitAmpereTensorMma hdr spec = do
       ig = indexKernel spec
   plan <- parseAmperePlan spec ig m
   state <- emitAmperePlan hdr spec ig plan initPtxState
-  let launch = MkPtxLaunchPlan hdr DirReqNtid [] m.sched.sharedBytes 0 16
+  let slabs = [Reserve LeftStages plan.totalBA, Reserve RightStages plan.totalBB]
+      launch = MkPtxLaunchPlan hdr DirReqNtid slabs 16
                  (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK) m.sched.regsPerThread
   Right (launch, state)

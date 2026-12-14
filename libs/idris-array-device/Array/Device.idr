@@ -163,14 +163,14 @@ emit p sources args fg =
       let [plan] = ptx.bindingPlans
             | _ => refuse CompileError fg.fnName "Expected one PTX entry."
       executable bindings (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
-        ("\"profile\":\"sm_86\",\"scratch\":" ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
+        ("\"profile\":\"sm_86\",\"scratch\":" ++ show plan.staticSharedBytes
          ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
     TargetTpuStableHlo => do
       (verified, bindings) <- prepare (targetHardware TgtTpuV7)
       _ <- compiled (bindRows verified bindings)
       case lowerUOpWithBindingPlan verified [] of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
-        Right hlo => Right (Emitted "mlir" hlo.stableHloText
+        Right hlo => Right (Emitted pjrtFormat hlo.stableHloText
           ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
             ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
   where

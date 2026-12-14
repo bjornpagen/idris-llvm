@@ -1066,13 +1066,12 @@ lowerOneFnGraph checked colls = do
   let fn    = MkShloFunc fg.fnName (map bindingParam core.inputs) (map bindingParam outsB) (core.insts ++ cOps) True
       nPart = numPartitionsFor colls
       plan  = MkTpuBindingPlan
-                fg.fnName fg.fnName FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
-                RungEmitted core.arith nPart 1 core.inputs outsB defaultTpuMxuPolicyNote
+                fg.fnName fg.fnName core.arith nPart 1 core.inputs outsB
   checkKernelStorage fn
   Right (fn, plan)
 
 ||| Lower a single `FnGraph` into both StableHLO MLIR text (`"stablehlo-text-v1"`)
-||| and its explicit `TpuBindingPlan` (always `RungEmitted`).
+||| and its explicit `TpuBindingPlan`.
 public export
 lowerUOpWithBindingPlan : VerifiedKernel -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
 lowerUOpWithBindingPlan checked colls = do
@@ -1093,7 +1092,7 @@ hasDuplicateNames []        = False
 hasDuplicateNames (x :: xs) = elem x xs || hasDuplicateNames xs
 
 ||| Lower multiple `FnGraph`s into a single whole-program StableHLO `module @modName`
-||| alongside its `TpuBindingPlan` (`FormatStableHloTextV1`, `RungEmitted`).
+||| alongside its `TpuBindingPlan`.
 ||| The last function in `fns` is treated as the module's primary entry binding
 ||| (or the only function when `fns` is a singleton).
 public export
@@ -1244,12 +1243,9 @@ buildTpuSubgraphArtifact sp = do
       shloM  = MkShloModule sp.moduleName nPart nRepl allFuncs
       modTxt = emitShloModule shloM
       plan   = MkTpuBindingPlan
-                 sp.moduleName sp.entryFunc.funcName
-                 FormatStableHloTextV1 (tpuPjrtFormatName FormatStableHloTextV1)
-                 RungEmitted sp.arithContract nPart nRepl
+                 sp.moduleName sp.entryFunc.funcName sp.arithContract nPart nRepl
                  (toArgBindings 0 sp.inputParams)
                  (toArgBindings 0 sp.outputParams)
-                 defaultTpuMxuPolicyNote
   Right (MkTpuEmitArtifact modTxt plan)
   where
     validateAllFuncs : List ShloFunc -> Either TpuEmitErr ()

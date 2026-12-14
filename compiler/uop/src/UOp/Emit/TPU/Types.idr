@@ -800,61 +800,11 @@ requireDotArith site True arith =
     reject : TpuRefusalRule -> String -> String -> Either TpuEmitErr TpuArithContract
     reject rule what guidance = Left (ErrUnsupported (MkTpuRefusal what site rule guidance))
 
-||| Explicit serialized program format emitted by the pure Idris StableHLO backend.
-||| Portable VHLO bytecode is intentionally omitted until a true VHLO serializer exists,
-||| making mislabeling plain MLIR text as VHLO unrepresentable.
-public export
-data TpuProgramFormat = FormatStableHloTextV1
-
-public export
-Eq TpuProgramFormat where
-  FormatStableHloTextV1 == FormatStableHloTextV1 = True
-
-public export
-tpuProgramFormatId : TpuProgramFormat -> String
-tpuProgramFormatId FormatStableHloTextV1 = "stablehlo-text-v1"
-
-public export
-tpuPjrtFormatName : TpuProgramFormat -> String
-tpuPjrtFormatName FormatStableHloTextV1 = "mlir"
-
-public export
-Show TpuProgramFormat where
-  show = tpuProgramFormatId
-
-||| Closed execution-rung evidence status. Pure emitters ONLY produce `RungEmitted`;
-||| higher rungs require live PJRT plugin/device evidence from `runtime/Tpu/Pjrt.cc`.
-public export
-data TpuExecRung
-  = RungEmitted
-  | RungPjrtAccepted
-  | RungPjrtLaunched
-  | RungPjrtCompleted
-  | RungPjrtTimed
-
-public export
-tpuExecRungCode : TpuExecRung -> Nat
-tpuExecRungCode RungEmitted       = 0
-tpuExecRungCode RungPjrtAccepted  = 1
-tpuExecRungCode RungPjrtLaunched  = 2
-tpuExecRungCode RungPjrtCompleted = 3
-tpuExecRungCode RungPjrtTimed     = 4
-
-public export
-Eq TpuExecRung where
-  a == b = tpuExecRungCode a == tpuExecRungCode b
-
-public export
-tpuExecRungName : TpuExecRung -> String
-tpuExecRungName RungEmitted       = "emitted"
-tpuExecRungName RungPjrtAccepted  = "accepted"
-tpuExecRungName RungPjrtLaunched  = "launched"
-tpuExecRungName RungPjrtCompleted = "completed"
-tpuExecRungName RungPjrtTimed     = "timed"
-
-public export
-Show TpuExecRung where
-  show = tpuExecRungName
+||| StableHLO text uses PJRT's MLIR format. Only the target runtime
+||| can report acceptance, launch or completion.
+export
+pjrtFormat : String
+pjrtFormat = "mlir"
 
 ||| Closed argument/buffer ownership role in a TPU device binding plan.
 public export
@@ -952,29 +902,21 @@ record TpuBindingPlan where
   constructor MkTpuBindingPlan
   moduleName    : String
   entryFunction : String
-  programFormat : TpuProgramFormat
-  pjrtFormat    : String
-  execRung      : TpuExecRung
   arithContract : TpuArithContract
   numPartitions : Nat
   numReplicas   : Nat
   argBindings   : List TpuArgBinding
   outBindings   : List TpuArgBinding
-  mxuPolicyNote : String
 
 public export
 Eq TpuBindingPlan where
   a == b = a.moduleName == b.moduleName
         && a.entryFunction == b.entryFunction
-        && a.programFormat == b.programFormat
-        && a.pjrtFormat == b.pjrtFormat
-        && a.execRung == b.execRung
         && a.arithContract == b.arithContract
         && a.numPartitions == b.numPartitions
         && a.numReplicas == b.numReplicas
         && a.argBindings == b.argBindings
         && a.outBindings == b.outBindings
-        && a.mxuPolicyNote == b.mxuPolicyNote
 
 ||| Default generation-agnostic MXU policy description for `TpuBindingPlan`.
 public export
@@ -982,7 +924,7 @@ defaultTpuMxuPolicyNote : String
 defaultTpuMxuPolicyNote =
   "MXU geometry varies across TPU generations (128x128 on v4/v5, 256x256 2x2 sub-tiles on v6e/v7); StableHLO preserves exact logical extents without hardcoded padding and relies on XLA target lowering for MXU padding/masking."
 
-||| Combined StableHLO text artifact and device binding plan (`execRung = RungEmitted`).
+||| Combined StableHLO text artifact and device binding plan.
 public export
 record TpuEmitArtifact where
   constructor MkTpuEmitArtifact
@@ -1018,13 +960,13 @@ emitTpuBindingPlan p =
         [ "tpu_binding_plan_v1"
         , "module=" ++ p.moduleName
         , "entry=" ++ p.entryFunction
-        , "program_format=" ++ tpuProgramFormatId p.programFormat
-        , "pjrt_format=" ++ p.pjrtFormat
-        , "execution_rung=" ++ show p.execRung
+        , "program_format=stablehlo-text-v1"
+        , "pjrt_format=" ++ pjrtFormat
+        , "execution_rung=emitted"
         , "arith_contract=" ++ show p.arithContract
         , "num_partitions=" ++ show p.numPartitions
         , "num_replicas=" ++ show p.numReplicas
-        , "mxu_policy=\"" ++ p.mxuPolicyNote ++ "\""
+        , "mxu_policy=\"" ++ defaultTpuMxuPolicyNote ++ "\""
         ]
       ins  = map (formatBindingLine "arg") p.argBindings
       outs = map (formatBindingLine "out") p.outBindings

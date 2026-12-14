@@ -566,12 +566,6 @@ materializeFnST fg nTbl rTbl newVec = do
   ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
   pure ({ nodes := ns', regions := rs' } fg)
 
-0 sameNat : (a,b : Nat) -> (a == b) = True -> a = b
-sameNat Z Z _ = Refl
-sameNat (S a) (S b) p = cong S (sameNat a b p)
-sameNat Z (S _) Refl impossible
-sameNat (S _) Z Refl impossible
-
 -- 3. Each occurrence keeps its formal alive until its exact receiving slot
 -- disappears. A forwarding cycle with no initial deletion stays intact.
 record Formals (0 ds : Demands) where
@@ -626,7 +620,7 @@ select masks name xs = case smLookup name masks of
   where
     applyAt : (n : Nat) -> Projection n -> Maybe (List a)
     applyAt n ps with (n == length xs) proof eq
-      _ | True = Just (project xs (replace {p=Projection} (sameNat n (length xs) eq) ps))
+      _ | True = Just (project xs (replace {p=Projection} (equalNatSound n (length xs) eq) ps))
       _ | False = Nothing
 
 -- Only operands of linked direct transfers may disappear. Other uses keep
@@ -830,7 +824,7 @@ overlap : (x, y : Exposure) -> Conflict x y
 overlap (Choice p a xs) (Choice q b ys) with (p == q) proof same
   _ | False = Possible
   _ | True with (a /= b) proof different
-    _ | True = Apart (diverged a b different (sameNat p q same))
+    _ | True = Apart (diverged a b different (equalNatSound p q same))
     _ | False = case overlap xs ys of
       Apart separate => Apart (deeper separate)
       Possible => Possible
@@ -880,7 +874,7 @@ common (Choice p a xs) (Choice q b ys) with (p == q) proof sameSource
   _ | True with (a == b) proof same
     _ | True = let CoversBoth z left right = common xs ys in
                CoversBoth (Choice p a z) (liftPath Refl Refl left)
-                 (liftPath (sameNat p q sameSource) (sameNat a b same) right)
+                 (liftPath (equalNatSound p q sameSource) (equalNatSound a b same) right)
     _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 
@@ -944,7 +938,7 @@ history r path = findOn path id
     findOn : (xs : List RegionId) -> (0 embed : Elem r xs -> Elem r path) -> History r path
     findOn [] _ = Unavailable
     findOn (a :: xs) embed with (r == a) proof eq
-      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (sameNat r a eq)) Here))
+      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (equalNatSound r a eq)) Here))
       _ | False = findOn xs (embed . There)
 
 0 noSibling : (r : RegionId) -> (path : List RegionId) -> Not (Elem r path) ->

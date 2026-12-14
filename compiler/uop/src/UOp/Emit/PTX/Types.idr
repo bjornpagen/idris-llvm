@@ -317,7 +317,6 @@ record Sm86Limits where
   regsPerSm             : Nat
   maxRegsPerThread      : Nat
   maxStaticSharedBytes  : Nat
-  maxDynamicSharedBytes : Nat
   sharedAlignBytes      : Nat
 
 public export
@@ -336,7 +335,6 @@ sm86Limits = MkSm86Limits
   65536       -- 32-bit registers per SM
   255         -- max 32-bit registers per thread
   49152       -- 48 KiB static `.shared` limit without dynamic opt-in
-  101376      -- 99 KiB max per-block shared memory with dynamic opt-in
   16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
 
 ||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
@@ -345,40 +343,10 @@ public export
   ( UOp.Emit.PTX.Types.sm86Limits.maxWarpsPerSm * UOp.Emit.PTX.Types.sm86Limits.warpSize
       = UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm
   , (UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerBlock <= UOp.Emit.PTX.Types.sm86Limits.maxThreadsPerSm) = True
-  , (UOp.Emit.PTX.Types.sm86Limits.maxStaticSharedBytes <= UOp.Emit.PTX.Types.sm86Limits.maxDynamicSharedBytes) = True
   , (UOp.Emit.PTX.Types.sm86Limits.maxRegsPerThread * UOp.Emit.PTX.Types.sm86Limits.warpSize
       <= UOp.Emit.PTX.Types.sm86Limits.regsPerSm) = True
   )
-sm86LimitsConsistent = (Refl, Refl, Refl, Refl)
-
-||| Honest execution-rung status for a PTX artifact.
-||| The pure-Idris PTX emitter emits `RungEmitted` ONLY; `RungAssembled`,
-||| `RungLaunched`, `RungCompleted`, and `RungTimed` require external `ptxas`
-||| and real RTX 3090 hardware runs.
-public export
-data PtxExecRung
-  = RungEmitted
-  | RungAssembled
-  | RungLaunched
-  | RungCompleted
-  | RungTimed
-
-public export
-Eq PtxExecRung where
-  RungEmitted   == RungEmitted   = True
-  RungAssembled == RungAssembled = True
-  RungLaunched  == RungLaunched  = True
-  RungCompleted == RungCompleted = True
-  RungTimed     == RungTimed     = True
-  _             == _             = False
-
-public export
-Show PtxExecRung where
-  show RungEmitted   = "emitted"
-  show RungAssembled = "assembled"
-  show RungLaunched  = "launched"
-  show RungCompleted = "completed"
-  show RungTimed     = "timed"
+sm86LimitsConsistent = (Refl, Refl, Refl)
 
 public export
 data PtxDim = DimX | DimY | DimZ
@@ -492,6 +460,7 @@ record PtxKernelParam where
   constructor MkPtxKernelParam
   slot : Nat
   name : String
+  access : ParamAccess
   ty   : PtxParamTy
 
 public export
@@ -500,12 +469,26 @@ record PtxImplicitOut where
   retTy             : PtxScalarTy
   needsThread0Guard : Bool
 
+||| The same object selects a storage declaration and every use of its
+||| address. A reduction partial or MMA stage has no UOp buffer ID.
+public export
+data SharedObject = LocalBuffer UOpId | WarpSums | LeftStages | RightStages
+
+public export
+sharedName : SharedObject -> String
+sharedName (LocalBuffer i) = "smem_n" ++ show i
+sharedName WarpSums = "smem"
+sharedName LeftStages = "smem_a"
+sharedName RightStages = "smem_b"
+
 public export
 record PtxSharedAlloc where
-  constructor MkPtxSharedAlloc
-  nodeId : UOpId
-  sym    : String
-  bytes  : Nat
+  constructor Reserve
+  object : SharedObject
+  bytes : Nat
+
+declaredBytes : List PtxSharedAlloc -> Nat
+declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes sm86Limits.sharedAlignBytes) 0
 
 public export
 record PtxKernelHeader where
@@ -534,48 +517,35 @@ record PtxLaunchPlan where
   header             : PtxKernelHeader
   directive          : PtxLaunchDirective
   sharedAllocs       : List PtxSharedAlloc
-  staticSharedBytes  : Nat
-  dynamicSharedBytes : Nat
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
   estRegsPerThread   : Nat
 
 ||| Inspectable structured binding plan emitted alongside PTX text.
-||| Always reports `execStatus = RungEmitted` from the compiler emitter.
 public export
 record PtxBindingPlan where
   constructor MkPtxBindingPlan
   entryName          : String
-  arch               : String
-  ptxVersion         : String
   params             : List PtxParamBinding
   blockDim           : (Nat, Nat, Nat)
   gridRule           : (GridAxisRule, GridAxisRule, GridAxisRule)
   launchDirective    : PtxLaunchDirective
-  maxntid            : (Nat, Nat, Nat)
   staticSharedBytes  : Nat
-  dynamicSharedBytes : Nat
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
   maxRegsPerThread   : Nat
-  execStatus         : PtxExecRung
 
 public export
 Eq PtxBindingPlan where
   a == b = a.entryName == b.entryName
-        && a.arch == b.arch
-        && a.ptxVersion == b.ptxVersion
         && a.params == b.params
         && a.blockDim == b.blockDim
         && a.gridRule == b.gridRule
         && a.launchDirective == b.launchDirective
-        && a.maxntid == b.maxntid
         && a.staticSharedBytes == b.staticSharedBytes
-        && a.dynamicSharedBytes == b.dynamicSharedBytes
         && a.vectorAlignBytes == b.vectorAlignBytes
         && a.remainderMode == b.remainderMode
         && a.maxRegsPerThread == b.maxRegsPerThread
-        && a.execStatus == b.execStatus
 
 -- The chosen plan fixes reduction order and instruction family. Scalar
 -- multiply and add carry .rn, even for source graphs permitting contraction.
@@ -595,21 +565,19 @@ public export
 formatPtxBindingPlan : PtxBindingPlan -> String
 formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
-      (mx, my, mz) = bp.maxntid
       (gx, gy, gz) = bp.gridRule
       dirTag   = case bp.launchDirective of
                    DirReqNtid => "reqntid"
                    DirMaxNtid => "maxntid"
       hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
-                ++ " arch=" ++ bp.arch
-                ++ " ptx=" ++ bp.ptxVersion
-                ++ " status=" ++ show bp.execStatus
+                ++ " arch=" ++ sm86Limits.archName
+                ++ " ptx=" ++ sm86Limits.ptxVersion
+                ++ " status=emitted"
                 ++ " dir=" ++ dirTag
                 ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
-                ++ " maxntid=" ++ show mx ++ "x" ++ show my ++ "x" ++ show mz
+                ++ " maxntid=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
                 ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
                 ++ " smem_static=" ++ show bp.staticSharedBytes ++ "B"
-                ++ " smem_dynamic=" ++ show bp.dynamicSharedBytes ++ "B"
                 ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
                 ++ " rem=" ++ show bp.remainderMode
                 ++ " reg_cap=" ++ show bp.maxRegsPerThread
@@ -628,7 +596,6 @@ record PtxState where
   constructor MkPtxState
   regs           : PtxRegBank
   lblIdx         : Nat
-  sharedDeclsRev : List String
   bodyRev        : List String
   outBufReg      : String
   varMap         : SM.SortedMap UOpId String
@@ -638,7 +605,7 @@ record PtxState where
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SS.empty []
+initPtxState = MkPtxState emptyRegBank 0 [] "" SM.empty SS.empty SS.empty []
 
 public export
 insn : String -> PtxState -> PtxState
@@ -647,10 +614,6 @@ insn t st = { bodyRev := ("  " ++ t ++ "\n") :: st.bodyRev } st
 public export
 label : String -> PtxState -> PtxState
 label nm st = { bodyRev := (nm ++ ":\n") :: st.bodyRev } st
-
-public export
-addSharedDecl : String -> PtxState -> PtxState
-addSharedDecl d st = { sharedDeclsRev := (d ++ "\n") :: st.sharedDeclsRev } st
 
 public export
 freshLbl : String -> PtxState -> (String, PtxState)
@@ -917,16 +880,16 @@ loadValidatedParamsP hdr ig rootR st0 = do
       in loadList rest ps (bindP a.argId reg next)
     loadList _ _ _ = Left "root parameter count mismatch in PTX"
 
-public export
-declareValidatedSharedAllocsP : List PtxSharedAlloc -> PtxState -> PtxState
-declareValidatedSharedAllocsP allocs st0 = foldl step st0 allocs
+export
+bindSharedBuffers : List PtxSharedAlloc -> PtxState -> PtxState
+bindSharedBuffers allocs st0 = foldl step st0 allocs
   where
     step : PtxState -> PtxSharedAlloc -> PtxState
-    step st a =
+    step st (Reserve slot@(LocalBuffer uid) _) =
       let (ptr, st1) = r64 st
-          st2 = addSharedDecl ("  .shared .align 16 .b8 " ++ a.sym ++ "[" ++ show a.bytes ++ "];") st1
-          st3 = mov ".u64" ptr a.sym st2
-      in bindP a.nodeId ptr ({ sharedBufs := SS.insert a.nodeId st3.sharedBufs } st3)
+          st2 = mov ".u64" ptr (sharedName slot) st1
+      in bindP uid ptr ({ sharedBufs := SS.insert uid st2.sharedBufs } st2)
+    step st _ = st
 
 public export
 ptxCombineSupported : AcOp -> PtxScalarTy -> Bool
@@ -1023,15 +986,6 @@ emitWarpButterflyP ac sc acc st0 =
 
 -- 7. Checked `sm_86` Launch Plan Validation, Post-Emit Audit, & Binding Plan Construction
 
-parseNatAscii : List Char -> Maybe Nat
-parseNatAscii [] = Nothing
-parseNatAscii cs = go cs 0
-  where
-    go : List Char -> Nat -> Maybe Nat
-    go [] acc = Just acc
-    go (c :: rs) acc =
-      if isDigit c then go rs (acc * 10 + cast (ord c - ord '0')) else Nothing
-
 isPowerOfTwoAlign : Nat -> Bool
 isPowerOfTwoAlign 1  = True
 isPowerOfTwoAlign 2  = True
@@ -1040,93 +994,34 @@ isPowerOfTwoAlign 8  = True
 isPowerOfTwoAlign 16 = True
 isPowerOfTwoAlign _  = False
 
-||| Parse one emitted `.shared` declaration line (ignoring comment/blank lines)
-||| and return its 16-byte-aligned static shared byte footprint.
-parseEmittedSharedLine : String -> Either String Nat
-parseEmittedSharedLine raw =
-  let t = trim raw
-  in if t == "" || isPrefixOf "//" t then Right 0
-     else
-       let clean = case reverse (unpack t) of
-                     (';' :: rs) => trim (pack (reverse rs))
-                     _           => t
-           ws = words clean
-       in case ws of
-            (".shared" :: ".align" :: alTok :: rest) =>
-              case parseNatAscii (unpack alTok) of
-                Just al =>
-                  if al < sm86Limits.sharedAlignBytes || natMod al sm86Limits.sharedAlignBytes /= 0 then
-                    Left ("PTX .shared declaration alignment " ++ show al
-                          ++ "B violates sm_86 16B alignment: " ++ t)
-                  else case last' rest of
-                    Nothing => Left ("malformed PTX .shared declaration: " ++ t)
-                    Just arrTok =>
-                      case span (\c => c /= '[') (unpack arrTok) of
-                        (_, '[' :: r1) =>
-                          let (nCs, r2) = span isDigit r1
-                          in case (r2, parseNatAscii nCs) of
-                               (']' :: _, Just cnt) =>
-                                 let elemB : Nat =
-                                       if elem ".b8" rest || elem ".u8" rest || elem ".s8" rest then 1
-                                       else if elem ".b16" rest || elem ".u16" rest || elem ".s16" rest then 2
-                                       else if elem ".b64" rest || elem ".u64" rest || elem ".s64" rest || elem ".f64" rest then 8
-                                       else 4
-                                 in Right (alignUpNat (cnt * elemB) sm86Limits.sharedAlignBytes)
-                               _ => Left ("malformed PTX .shared array bound: " ++ t)
-                        _ => Left ("malformed PTX .shared array declaration: " ++ t)
-                Nothing => Left ("malformed PTX .shared .align value: " ++ t)
-            _ => Left ("PTX .shared declaration missing required .align 16: " ++ t)
+export
+validBlock : Nat -> Nat -> Nat -> Bool
+validBlock x y z = x >= 1 && x <= sm86Limits.maxBlockXY && y >= 1 && y <= sm86Limits.maxBlockXY
+                   && z >= 1 && z <= sm86Limits.maxBlockZ && x * y * z <= sm86Limits.maxThreadsPerBlock
 
-sumEmittedSharedBytes : List String -> Either String Nat
-sumEmittedSharedBytes [] = Right 0
-sumEmittedSharedBytes (l :: ls) = do
-  b  <- parseEmittedSharedLine l
-  bs <- sumEmittedSharedBytes ls
-  Right (b + bs)
-
-||| Validate a `PtxLaunchPlan` against every NVIDIA Ampere `sm_86` hardware
-||| ceiling and internal consistency invariant before kernel emission succeeds.
-public export
-validatePtxLaunchPlan : PtxLaunchPlan -> Either String PtxLaunchPlan
-validatePtxLaunchPlan plan = do
+validatePtxLaunchPlan : PtxLaunchPlan -> Nat -> Either String Nat
+validatePtxLaunchPlan plan footprint = do
   let hdr = plan.header
   checkGridAxis DimX hdr.gridX sm86Limits.maxGridX
   checkGridAxis DimY hdr.gridY sm86Limits.maxGridYZ
   checkGridAxis DimZ hdr.gridZ sm86Limits.maxGridYZ
   let blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
       warpsPerBlk  = natCeilDiv blockThreads sm86Limits.warpSize
-  req (hdr.blockX >= 1 && hdr.blockX <= sm86Limits.maxBlockXY
-       && hdr.blockY >= 1 && hdr.blockY <= sm86Limits.maxBlockXY
-       && hdr.blockZ >= 1 && hdr.blockZ <= sm86Limits.maxBlockZ
-       && blockThreads >= 1 && blockThreads <= sm86Limits.maxThreadsPerBlock
-       && blockThreads <= sm86Limits.maxThreadsPerSm
-       && warpsPerBlk <= sm86Limits.maxWarpsPerSm)
-      ("PTX sm_86 block dims (" ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ
-       ++ ") exceed Ampere limits (maxThreadsPerBlock=" ++ show sm86Limits.maxThreadsPerBlock
-       ++ ", maxWarpsPerSm=" ++ show sm86Limits.maxWarpsPerSm ++ ")")
+  req (validBlock hdr.blockX hdr.blockY hdr.blockZ)
+      ("invalid PTX sm_86 block for kernel '" ++ hdr.kernelName ++ "'")
   req (isPowerOfTwoAlign plan.vectorAlignBytes)
       ("PTX invalid vector alignment " ++ show plan.vectorAlignBytes ++ "B for kernel '" ++ hdr.kernelName ++ "'")
-  req (plan.staticSharedBytes <= sm86Limits.maxStaticSharedBytes)
-      ("PTX kernel '" ++ hdr.kernelName ++ "' static .shared (" ++ show plan.staticSharedBytes
-       ++ " B) exceeds sm_86 48 KiB (" ++ show sm86Limits.maxStaticSharedBytes ++ " B) limit")
-  req (plan.staticSharedBytes + plan.dynamicSharedBytes <= sm86Limits.maxDynamicSharedBytes)
-      ("PTX kernel '" ++ hdr.kernelName ++ "' total shared memory ("
-       ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
-       ++ " B) exceeds sm_86 99 KiB (" ++ show sm86Limits.maxDynamicSharedBytes ++ " B) opt-in limit")
-  let allocSum = foldl (\acc, a => acc + alignUpNat a.bytes sm86Limits.sharedAlignBytes) 0 plan.sharedAllocs
-  req (allocSum <= plan.staticSharedBytes)
-      ("PTX kernel '" ++ hdr.kernelName ++ "' sharedAllocs (" ++ show allocSum
-       ++ " B) exceed planned staticSharedBytes (" ++ show plan.staticSharedBytes ++ " B)")
-  when (plan.estRegsPerThread > 0) $ do
-    req (plan.estRegsPerThread <= sm86Limits.maxRegsPerThread)
-        ("PTX kernel '" ++ hdr.kernelName ++ "' register estimate (" ++ show plan.estRegsPerThread
-         ++ ") exceeds sm_86 maxRegsPerThread (" ++ show sm86Limits.maxRegsPerThread ++ ")")
-    req (plan.estRegsPerThread * warpsPerBlk * sm86Limits.warpSize <= sm86Limits.regsPerSm)
-        ("PTX kernel '" ++ hdr.kernelName ++ "' CTA register footprint ("
-         ++ show (plan.estRegsPerThread * warpsPerBlk * sm86Limits.warpSize)
-         ++ ") exceeds sm_86 regsPerSm (" ++ show sm86Limits.regsPerSm ++ ")")
+  req (footprint <= sm86Limits.maxStaticSharedBytes)
+      ("PTX kernel '" ++ hdr.kernelName ++ "' static shared storage exceeds "
+       ++ show sm86Limits.maxStaticSharedBytes ++ " bytes")
+  req (all (\a => a.bytes > 0) plan.sharedAllocs) "empty PTX shared declaration"
+  let cap = min sm86Limits.maxRegsPerThread
+                (natDiv sm86Limits.regsPerSm (warpsPerBlk * sm86Limits.warpSize))
+  req (plan.estRegsPerThread <= cap)
+      ("PTX kernel '" ++ hdr.kernelName ++ "' register estimate " ++ show plan.estRegsPerThread
+       ++ " exceeds the sm_86 per-thread limit " ++ show cap ++ " for this block")
   checkRemainder blockThreads
-  Right plan
+  pure cap
   where
     req : Bool -> String -> Either String ()
     req True  _   = Right ()
@@ -1179,34 +1074,11 @@ validatePtxLaunchPlan plan = do
                && natMod tn 8 == 0 && natMod tk 8 == 0)
               ("PTX RemMmaCpAsyncZeroFill inconsistent with .reqntid / 16B alignment / tile dims")
 
-||| Post-emit soundness check verifying that the actual emitted `PtxState` obeys
-||| `plan` (`sm_86` static `.shared` exact match, `.align 16`, zero `.local`).
-public export
-validatePostEmitPtxState : PtxLaunchPlan -> PtxState -> Either String ()
-validatePostEmitPtxState plan st = do
-  actualSh <- sumEmittedSharedBytes (reverse st.sharedDeclsRev)
-  if actualSh /= plan.staticSharedBytes
-    then Left ("PTX emitted static .shared (" ++ show actualSh
-               ++ " B) disagrees with checked PtxLaunchPlan (" ++ show plan.staticSharedBytes
-               ++ " B) in kernel '" ++ plan.header.kernelName ++ "'")
-    else if actualSh > sm86Limits.maxStaticSharedBytes
-      then Left ("PTX emitted static .shared (" ++ show actualSh
-                 ++ " B) exceeds sm_86 48 KiB limit in kernel '" ++ plan.header.kernelName ++ "'")
-      else if any (isInfixOf ".local") st.sharedDeclsRev || any (isInfixOf ".local") st.bodyRev
-        then Left ("PTX kernel '" ++ plan.header.kernelName ++ "' emitted forbidden .local spill declaration")
-        else Right ()
-
-||| Construct the structured `PtxBindingPlan` directly from the one checked
-||| `PtxLaunchPlan` and kernel parameter access metadata.
-public export
-buildPtxBindingPlan : PtxLaunchPlan -> List KernelParam -> PtxBindingPlan
-buildPtxBindingPlan plan specParams =
+buildPtxBindingPlan : (spec : GpuKernelSpec) -> (plan : PtxLaunchPlan) ->
+                      (0 same : declaredBytes plan.sharedAllocs = spec.sharedMemBytes) -> Nat -> PtxBindingPlan
+buildPtxBindingPlan spec plan _ regCap =
   let hdr          = plan.header
-      blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
-      warpsPerBlk  = max 1 (natCeilDiv blockThreads sm86Limits.warpSize)
-      regCap       = min sm86Limits.maxRegsPerThread
-                         (natDiv sm86Limits.regsPerSm (warpsPerBlk * sm86Limits.warpSize))
-      baseBindings = map mkOne (zip hdr.params specParams)
+      baseBindings = map mkOne hdr.params
       allBindings  = case hdr.implicitOut of
                        Nothing => baseBindings
                        Just imp =>
@@ -1215,36 +1087,36 @@ buildPtxBindingPlan plan specParams =
                                ".u64" imp.retTy (ptxScalarBytes imp.retTy) (ptxScalarBytes imp.retTy) ]
   in MkPtxBindingPlan
        hdr.kernelName
-       sm86Limits.archName
-       sm86Limits.ptxVersion
        allBindings
        (hdr.blockX, hdr.blockY, hdr.blockZ)
        (hdr.gridX, hdr.gridY, hdr.gridZ)
        plan.directive
-       (hdr.blockX, hdr.blockY, hdr.blockZ)
-       plan.staticSharedBytes
-       plan.dynamicSharedBytes
+       spec.sharedMemBytes
        plan.vectorAlignBytes
        plan.remainderMode
        regCap
-       RungEmitted
   where
-    mkOne : (PtxKernelParam, KernelParam) -> PtxParamBinding
-    mkOne (kp, gp) =
+    mkOne : PtxKernelParam -> PtxParamBinding
+    mkOne kp =
       case kp.ty of
         PParamScalar sc =>
           MkPtxParamBinding kp.slot kp.name RoleScalarArg (ptxScalarMemTy sc)
             sc (ptxScalarBytes sc) (ptxScalarBytes sc)
         PParamPtr elSc =>
-          let role  = if gp.access == ParamReadWrite then RoleOutputBuffer else RoleInputBuffer
+          let role  = if kp.access == ParamReadWrite then RoleOutputBuffer else RoleInputBuffer
               align = case (plan.remainderMode, role) of
                         (RemMmaCpAsyncZeroFill _ _, RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
                         _ => ptxScalarBytes elSc
           in MkPtxParamBinding kp.slot kp.name role ".u64" elSc (ptxScalarBytes elSc) align
 
-public export
-wrapValidatedPtxKernel : PtxKernelHeader -> PtxLaunchDirective -> PtxState -> String
-wrapValidatedPtxKernel hdr dir st =
+renderKernel : PtxLaunchPlan -> PtxState -> String
+renderKernel plan st =
+  let hdr = plan.header
+      dir = plan.directive
+      reserve : PtxSharedAlloc -> String
+      reserve a = "  .shared .align " ++ show sm86Limits.sharedAlignBytes ++ " .b8 "
+                  ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
+  in
   let ps0    = map (\p => "  .param " ++ ptxParamMemTy p.ty ++ " " ++ p.name) hdr.params
       ps     = case hdr.implicitOut of
                  Just _  => ps0 ++ ["  .param .u64 out_result"]
@@ -1257,7 +1129,7 @@ wrapValidatedPtxKernel hdr dir st =
      ++ launch ++ show hdr.blockX ++ ", " ++ show hdr.blockY ++ ", " ++ show hdr.blockZ ++ "\n"
      ++ "{\n"
      ++ regBankDecls st.regs
-     ++ fastConcat (reverse st.sharedDeclsRev)
+     ++ fastConcat (map reserve plan.sharedAllocs)
      ++ fastConcat (reverse st.bodyRev)
      ++ "}\n"
   where
@@ -1266,11 +1138,14 @@ wrapValidatedPtxKernel hdr dir st =
     fmtParams [p]       = p ++ "\n"
     fmtParams (p :: ps) = p ++ ",\n" ++ fmtParams ps
 
-||| Validate `plan` against `sm_86` limits and `st` post-emit invariants, then
-||| wrap the kernel using `plan`'s single-source launch directive and header.
-public export
-wrapPtxLaunchPlan : PtxLaunchPlan -> PtxState -> Either String String
-wrapPtxLaunchPlan plan st = do
-  checked <- validatePtxLaunchPlan plan
-  validatePostEmitPtxState checked st
-  Right (wrapValidatedPtxKernel checked.header checked.directive st)
+||| Discharge the launch's storage obligation against the exact typed
+||| declarations that will be rendered, before publishing either result.
+export
+wrapPtxLaunchPlan : GpuKernelSpec -> PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
+wrapPtxLaunchPlan spec plan st = do
+  cap <- validatePtxLaunchPlan plan spec.sharedMemBytes
+  let Yes same = decNat (declaredBytes plan.sharedAllocs) spec.sharedMemBytes
+    | No _ => Left "PTX shared declarations do not cover the selected scratch layout"
+  when (any (isInfixOf ".local") st.bodyRev) $
+    Left ("PTX kernel '" ++ plan.header.kernelName ++ "' emitted forbidden .local spill declaration")
+  pure (renderKernel plan st, buildPtxBindingPlan spec plan same cap)
