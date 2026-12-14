@@ -124,7 +124,7 @@ emitMemoDelay lowerRgn fc nd caps = do
           pAttrs  = cellArgAttrs 24
       let evalName = memoEvalName fc.fg.fnName nd.nodeId
       let capTys = map (.argTy) rn.args
-      evalSym <- emitHelperFn mod evalName resLlvm (retAttrsForTy mod.layouts resTy) [(lPtr, pAttrs)] CCC False False (\subCtx, args =>
+      evalSym <- emitHelperFn mod evalName resLlvm (valueAttrs mod.layouts resTy) [(lPtr, pAttrs)] CCC False False (\subCtx, args =>
         case args of
           [th] => do
             evalEntry <- getInsertBlock subCtx
@@ -359,7 +359,7 @@ extRetAttrs lays LPtr  ty isFresh =
        , if al > 1 then Just ("align " ++ show al) else Nothing
        , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
        ]
-extRetAttrs lays _ ty _ = retAttrsForTy lays ty
+extRetAttrs lays _ ty _ = valueAttrs lays ty
 
 buildExtParamSpecs : LayoutTable -> Bool -> List LlvmVal -> List (Ty, OwnershipMode) ->
                      List (LlvmTy, String)
@@ -368,7 +368,7 @@ buildExtParamSpecs tbl roPtr (v :: vs) [] =
   let ro = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
   in (v.ty, ro) :: buildExtParamSpecs tbl roPtr vs []
 buildExtParamSpecs tbl roPtr (v :: vs) ((pTy, _) :: ps) =
-  let base = paramAttrsForTy tbl pTy False
+  let base = valueAttrs tbl pTy
       ro   = if roPtr && v.ty == lPtr then "readonly captures(none)" else ""
       attr = fmtAttrs [if base == "" then Nothing else Just base, if ro == "" then Nothing else Just ro]
   in (v.ty, attr) :: buildExtParamSpecs tbl roPtr vs ps

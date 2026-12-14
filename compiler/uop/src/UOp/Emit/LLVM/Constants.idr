@@ -109,14 +109,15 @@ public export
 fmtAttrs : List (Maybe String) -> String
 fmtAttrs = fastJoinBy " " . catMaybes
 
+-- Layout justifies facts about the value. A linear use or the absence
+-- of frees proves nothing about other pointers into its storage.
 public export
-paramAttrsForTy : LayoutTable -> Ty -> Bool -> String
-paramAttrsForTy lays ty addNoAlias = case llvmTy lays ty of
+valueAttrs : LayoutTable -> Ty -> String
+valueAttrs lays ty = case llvmTy lays ty of
   LPtr =>
     let pf = ptrFactsFor lays ty
     in fmtAttrs
-         [ if addNoAlias && pf.nonNull then Just "noalias" else Nothing
-         , if pf.nonNull then Just "nonnull" else Nothing
+         [ if pf.nonNull then Just "nonnull" else Nothing
          , if pf.align > 1 then Just ("align " ++ show pf.align) else Nothing
          , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
          ]
@@ -124,10 +125,6 @@ paramAttrsForTy lays ty addNoAlias = case llvmTy lays ty of
     Just rg => if rg.bits == bw then "range(i" ++ show bw ++ " 0, " ++ show rg.hi ++ ")" else ""
     Nothing => ""
   _ => ""
-
-public export
-retAttrsForTy : LayoutTable -> Ty -> String
-retAttrsForTy lays ty = paramAttrsForTy lays ty False
 
 public export
 cellArgAttrs : Nat -> String

@@ -2,8 +2,8 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Module-level LLVM 24 orchestration in flat `Linear.ST`: single-CGU and
 ||| sharded multi-CGU emission (`dso_local hidden` cross-CGU visibility),
-||| `tailcc` signatures, `nofree` / `nosync` / `mustprogress` inference, sound
-||| `noalias` gating, sum release & SCC step helper generation, NVPTX kernel
+||| `tailcc` signatures, `nofree` / `nosync` / `mustprogress` inference,
+||| sum release & SCC step helper generation, NVPTX kernel
 ||| annotations, runtime entry trampoline (`__idris_body`,
 ||| `__idris_release_cells`, `@__idris_program`, `@main`), and linear
 ||| `fastConcat` LLVM 24 `.ll` rendering.
@@ -90,14 +90,14 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
 
 -- 2. Module & Sharded CGU Function Emission Orchestration
 
-formatParamList : LayoutTable -> Bool -> Nat -> List (Ty, OwnershipMode) -> String
-formatParamList tbl noFree i ps = fastJoinBy ", " (go i ps)
+formatParamList : LayoutTable -> List (Ty, OwnershipMode) -> String
+formatParamList tbl ps = fastJoinBy ", " (go 0 ps)
   where
     go : Nat -> List (Ty, OwnershipMode) -> List String
     go _ [] = []
-    go k ((t, mode) :: rest) =
+    go k ((t, _) :: rest) =
       let lt    = llvmTy tbl t
-          attrs = paramAttrsForTy tbl t (noFree && mode == Unique)
+          attrs = valueAttrs tbl t
           seg   = showLlvmTy lt ++ (if attrs == "" then " " else " " ++ attrs ++ " ") ++ "%arg" ++ show k
       in seg :: go (S k) rest
 
@@ -111,16 +111,14 @@ emitCrossCguFnDecl mod idx = do
   let localOnly      = not mod.opts.emitNvptxIr && isNothing (orderedAt mod idx)
       (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
       mustProg       = localOnly && fnIsMustProgress fg
-      retAttrs       = retAttrsForTy mod.layouts fg.retTy
+      retAttrs       = valueAttrs mod.layouts fg.retTy
       fnAttrs        = fmtAttrs
                          [ Just "nounwind"
                          , if noFree then Just "nofree" else Nothing
                          , if noFree && noSy then Just "nosync" else Nothing
                          , if mustProg then Just "mustprogress" else Nothing
                          ]
-      pSpecs         = map (\(t, mode) =>
-                             (llvmTy mod.layouts t, paramAttrsForTy mod.layouts t (noFree && mode == Unique)))
-                           fg.params
+      pSpecs         = map (\(t, _) => (llvmTy mod.layouts t, valueAttrs mod.layouts t)) fg.params
   _ <- declareHiddenExtern mod (MkExternDecl fg.fnName retAttrs fnAttrs sig.retTy pSpecs (not mod.opts.emitNvptxIr) sig.cc)
   pure ()
 
@@ -136,7 +134,7 @@ emitModuleFn mod hasMainEntry idx = do
       localOnly      = not mod.opts.emitNvptxIr && isNothing job
       (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
       mustProg       = localOnly && fnIsMustProgress fg
-      retAttrs       = retAttrsForTy mod.layouts fg.retTy
+      retAttrs       = valueAttrs mod.layouts fg.retTy
       baseAttrs      = targetFnAttrs mod.opts False False
       fullAttrs      = fmtAttrs
                          [ if baseAttrs == "" then Nothing else Just baseAttrs
@@ -152,7 +150,7 @@ emitModuleFn mod hasMainEntry idx = do
                _ =>
                  if mod.opts.emitNvptxIr then "hidden " else "dso_local hidden "
       ra   = if retAttrs == "" then "" else retAttrs ++ " "
-      ps   = formatParamList mod.layouts noFree 0 fg.params
+      ps   = formatParamList mod.layouts fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
