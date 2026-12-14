@@ -34,26 +34,28 @@ accumulate g spec idx name = do
       param = MkBlockArg state 0 spec.result Owned
       bind = \r => if r.rgnId == g.root then { args $= (++ [param]) } r else r
   edits <- traverse (lower slot state) g.regions
-  let ns = concatMap snd edits
-      byId = SM.fromList (map (\n => (n.nodeId,n)) ns)
-      keep = \n => fromMaybe n (SM.lookup n.nodeId byId)
+  let changes = concatMap snd edits
+      byId = SM.fromList changes
+      ns = mapMaybe snd changes
+      keep = \n => fromMaybe (Just n) (SM.lookup n.nodeId byId)
   guard (any (\n => n.op == OpTailCall) ns && any (\n => n.op == OpReturn) ns)
   guard (all (\n => directCallee n /= Just g.fnName || isJust (SM.lookup n.nodeId byId)) g.nodes)
   pure ({ fnName := name, retTy := spec.result,
-          nodes := map keep g.nodes, regions := map (bind . fst) edits } g)
+          nodes := mapMaybe keep g.nodes, regions := map (bind . fst) edits } g)
   where
     sole : UOpId -> UOpId -> Bool
     sole v owner = all (\n => n.nodeId == owner || not (elem v n.src)) g.nodes
 
-    lower : Nat -> UOpId -> RegionNode -> Maybe (RegionNode, List UOpNode)
+    lower : Nat -> UOpId -> RegionNode -> Maybe (RegionNode, List (UOpId, Maybe UOpNode))
     lower slot state r = do
       t <- lookupNode r.term g.nodes
-      let transfer = \xs => (mkTermNode r.term 0 TUnit r.rgnId xs (InstTailCall idx name)).node
+      let replace = \n => (n.nodeId, Just (the UOpNode n))
+          transfer = \xs => (mkTermNode r.term 0 TUnit r.rgnId xs (InstTailCall idx name)).node
       case t.instr of
         InstSwitch _ _ => pure (r, [])
         InstTailCall _ dest => do
           guard (dest == g.fnName && t.flags == 0)
-          pure (r, [transfer (t.src ++ [state])])
+          pure (r, [replace (transfer (t.src ++ [state]))])
         InstReturn => do
           [v] <- pure t.src | _ => Nothing
           node <- lookupNode v g.nodes
@@ -61,7 +63,7 @@ accumulate g spec idx name = do
           guard (sid == spec.sid && t.flags == 0)
           if cid == spec.baseCtor then (do
             guard (node.op == OpConst && null node.src)
-            pure (r, [{ src := [state] } t])) else do
+            pure (r, [replace ({ src := [state] } t)])) else do
             guard (cid == spec.stepCtor && node.flags == 0 && sole v r.term)
             u <- nthList slot node.src
             call <- lookupNode u g.nodes
@@ -70,10 +72,16 @@ accumulate g spec idx name = do
                    length (filter (== u) node.src) == 1)
             (c :: k :: pre) <- pure (reverse r.stmts) | _ => Nothing
             guard (c == v && k == u && node.home == r.rgnId && call.home == r.rgnId)
-            let weight = (mkPureNode u 0 spec.result r.rgnId [] (InstConst spec.weight)).node
+            -- When the weight is a field, use its already-established
+            -- producer operand. The recursive call has no residual value.
+            (w, binding) <- case spec.weight of
+              Fixed x => pure (u, Just (mkPureNode u 0 spec.result r.rgnId [] (InstConst x)).node)
+              Payload i => do
+                src <- nthList i node.src
+                pure (src, Nothing)
             let stmts = reverse (if isBigAccum spec.combine then v :: pre else pre)
-            next <- rebuildNodeChecked v 0 spec.result r.rgnId [state, u] (accumInstr spec.combine)
-            pure ({ stmts := stmts } r, [weight, next, transfer (call.src ++ [v])])
+            next <- rebuildNodeChecked v 0 spec.result r.rgnId [state, w] (accumInstr spec.combine)
+            pure ({ stmts := stmts } r, [(u, binding), replace next, replace (transfer (call.src ++ [v]))])
         _ => Nothing
 
 record Request where
@@ -208,4 +216,7 @@ synthesizeFolds tenv demands = do
              not (hasEffectfulDrop tenv (TSum spec.sid)))
       fields <- nthList spec.stepCtor meta.ctors
       guard (all (\i => nthList i fields == Just (TSum spec.sid)) spec.slots)
+      case spec.weight of
+        Payload i => guard (nthList i fields == Just spec.result)
+        Fixed _ => pure ()
       pure (g.fnName, spec)

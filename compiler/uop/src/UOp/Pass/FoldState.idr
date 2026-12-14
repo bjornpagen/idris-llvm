@@ -16,8 +16,11 @@ import UOp.Wire
 
 %default total
 
-||| The step is the product of one constant and the observations of
-||| distinct immediate children under one exact commutative monoid.
+||| A step observes one contribution and distinct recursive children.
+||| Field indices are constructor slots, never SSA ids in the observer.
+public export
+data Contribution = Fixed ConstVal | Payload Nat
+
 public export
 record FoldSpec where
   constructor FoldBy
@@ -25,7 +28,7 @@ record FoldSpec where
   baseCtor : Nat
   base : ConstVal
   stepCtor : Nat
-  weight : ConstVal
+  weight : Contribution
   slots : List Nat
   combine : AccumOp
 
@@ -37,11 +40,11 @@ export
 -- even for a DAG with repeated subexpressions. Every evaluated statement
 -- must belong to this tree, including the projected recursive arguments.
 stepTerms : FnGraph -> RegionNode -> Nat -> Nat -> UOpId -> AccumOp ->
-            UOpId -> Maybe (ConstVal, List Nat)
+            UOpId -> Maybe (Contribution, List Nat)
 stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
   where
-    go : List UOpNode -> List UOpId -> List UOpId -> List Nat -> List ConstVal ->
-         Maybe (ConstVal, List Nat)
+    go : List UOpNode -> List UOpId -> List UOpId -> List Nat -> List Contribution ->
+         Maybe (Contribution, List Nat)
     go _ [] seen slots [weight] = do
       guard (not (null slots) && all (\u => elem u seen) arm.stmts)
       pure (weight, sort slots)
@@ -51,7 +54,10 @@ stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
       n <- lookupNode u g.nodes
       guard (n.ty == g.retTy && n.flags == 0)
       case (n.instr, n.src) of
-        (InstConst k, []) => go ns us seen slots (k :: lits)
+        (InstConst k, []) => go ns us seen slots (Fixed k :: lits)
+        (InstField s c i, [v]) => do
+          guard (s == sid && c == cid && v == arg && n.home == arm.rgnId)
+          go ns us (u :: seen) slots (Payload i :: lits)
         (InstCall _ name, [v]) => do
           guard (name == g.fnName && n.home == arm.rgnId)
           fld <- lookupNode v g.nodes
@@ -76,10 +82,10 @@ recognizeFold g = do
   InstTag <- pure t.instr | _ => Nothing
   guard (t.src == [x] && t.flags == 0)
   sw <- lookupNode root.term g.nodes
-  InstSwitch _ _ <- pure sw.instr | _ => Nothing
+  InstSwitch arms fallback <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag] && sw.flags == 0)
   let arm : Nat -> Maybe RegionNode
-      arm i = lookupRegion (switchArmFor sw (cast i)) g.regions
+      arm i = lookupRegion (dispatch (cast i) arms fallback) g.regions
   a <- arm 0
   b <- arm 1
   let (baseCtor, nil, stepCtor, step) = if null a.stmts

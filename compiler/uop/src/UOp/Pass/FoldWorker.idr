@@ -25,18 +25,21 @@ import UOp.Wire
 %hide Prelude.(>>)
 %default total
 
--- Only branch decisions can distinguish paths through a constructor
--- grammar. Follow their dependencies through the recursive arguments too.
+-- Shared calls must agree on both control and observed payloads.
+-- The recursive argument edges close those demands over every depth.
 -- Each SSA definition is visited at most once, including on back edges.
-observed : FnGraph -> List UOpNode -> List Nat
-observed g calls = runST (\s => do
+observed : Contribution -> FnGraph -> List UOpNode -> List Nat
+observed weight g calls = runST (\s => do
   let cap = definitionCapacity g
       slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
   work <- newVisitWorklist cap
   live <- newSTBitSet cap
   let push = \u => do _ <- pushWorklist work u; pure ()
-  forEachST g.nodes (\n => whenST (n.op == OpSwitch) (forEachST n.src push))
+  forEachST g.nodes (\n => case (n.instr, weight) of
+    (InstSwitch _ _, _) => forEachST n.src push
+    (InstCon _ _ _, Payload i) => whenJustST (nthList i n.src) push
+    _ => pure ())
   drainVisitOnce work (\u => do
     case SM.lookup u slots of
       Just (_, i, _) => do
@@ -50,9 +53,9 @@ observed g calls = runST (\s => do
 -- A second evaluation at the same observed arguments can only repeat
 -- the first. Sharing stays in a single statement spine: the first call
 -- must return before the second can execute, even for a partial producer.
-sharedCalls : FnGraph -> List UOpNode -> List (UOpId, UOpId)
-sharedCalls g calls =
-  let positions = observed g calls
+sharedCalls : Contribution -> FnGraph -> List UOpNode -> List (UOpId, UOpId)
+sharedCalls weight g calls =
+  let positions = observed weight g calls
       key : UOpNode -> List UOpId
       key = \n => mapMaybe (\i => nthList i n.src) positions
       step : (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId)) -> UOpId -> (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId))
@@ -122,7 +125,7 @@ composeResidue n nz a b k c x =
 affineLoop : Width -> Signedness -> FnGraph -> Maybe FnGraph
 affineLoop w sign g = runST (\s => do
   arena <- loadFnArenaST {s} g
-  coeff <- newSTTable (length g.nodes)
+  coeff <- newSTTable (definitionCapacity g)
   forEachST g.nodes (\n => case (n.instr, n.src) of
     (InstConst _, _) => insertST coeff n.nodeId (the Integer 0)
     (InstCall _ _, _) => insertST coeff n.nodeId 1
@@ -186,7 +189,7 @@ summarizeProducer g spec index name = do
          all (closed g.fnName) g.nodes)
   let calls = filter (\n => n.op == OpCall) g.nodes
   _ <- guard (not (null calls) && any (\n => n.op == OpCon) g.nodes)
-  let edits = sharedCalls g calls
+  let edits = sharedCalls spec.weight g calls
       keep = \u => isNothing (lookupAssoc u edits)
       use = \u => fromMaybe u (lookupAssoc u edits)
       spine = \u => keep u && any (\n => n.nodeId == u) calls
@@ -218,9 +221,14 @@ summarizeProducer g spec index name = do
         InstCon s c 0 => do
           _ <- guard (s == spec.sid && c == spec.stepCtor)
           args <- traverse (\k => nthList k n.src) spec.slots
-          let add = \(i, vs), x =>
-                (S i, (mkPureNode (S i) 0 spec.result n.home [i, x] (InstAlu op)).node :: vs)
-          let (last, top :: more) = foldl add (next, [constant next spec.weight]) args
+          (first, fresh, start) <- case spec.weight of
+            Fixed x => Just (next, S next, [constant next x])
+            Payload i => do
+              src <- nthList i n.src
+              pure (src, next, [])
+          let add = \(prev, i, vs), x =>
+                (i, S i, (mkPureNode i 0 spec.result n.home [prev, x] (InstAlu op)).node :: vs)
+          let (last, _, top :: more) = foldl add (first, fresh, start) args
               | _ => Nothing
           pure (last, { nodeId := n.nodeId } top :: more ++ acc)
         _ => emit n
