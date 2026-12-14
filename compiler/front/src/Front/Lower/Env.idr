@@ -239,12 +239,17 @@ data CapSlots : Scope -> Type where
   CSCons : (nm : Name) -> (envI : Nat) -> (subI : Nat) -> (uid : UOpId) -> (ty : Ty) ->
            CapSlots sc -> CapSlots (nm :: sc)
 
-mkCapSlots : Nat -> List (Nat, Nat, UOpId, Ty) -> (sc : Scope ** (SizeOf sc, CapSlots sc))
-mkCapSlots _ [] = ([] ** (zero, CSNil))
-mkCapSlots n ((envI, subI, uid, ty) :: rs) =
-  let nm = MN (known Kx) (cast n) in
-  case mkCapSlots (S n) rs of
-    (sc ** (sz, cs)) => (nm :: sc ** (suc sz, CSCons nm envI subI uid ty cs))
+data CapturedSlots : Type where
+  Captured : {0 sc : Scope} -> SizeOf sc -> CapSlots sc -> CapturedSlots
+
+-- pruneWrapCaps introduces each new binder outermost. Build the scope
+-- inside out so a re-abstracted value keeps its capture order instead of
+-- alternating two specializations at each recursive use.
+mkCapSlots : SizeOf sc -> CapSlots sc -> List (Nat, Nat, UOpId, Ty) -> CapturedSlots
+mkCapSlots sz cs [] = Captured sz cs
+mkCapSlots sz cs ((envI, subI, uid, ty) :: rs) =
+  let nm = MN (known Kx) (cast sz.size)
+  in mkCapSlots (suc sz) (CSCons nm envI subI uid ty cs) rs
 
 findCapSlot : FC -> CapSlots sc -> Nat -> Nat -> Maybe (Term sc)
 findCapSlot _ CSNil _ _ = Nothing
@@ -262,7 +267,7 @@ pruneWrapCaps fc (CSCons nm _ _ u ty rest) t acc =
     Nothing => pruneWrapCaps fc rest (Bind fc nm (Lam fc top Explicit (Erased fc Placeholder)) t) ((u, ty) :: acc)
 
 ||| Abstract live runtime locals of `tm` in `lenv` into leading `Lam` binders,
-||| returning a closed template and the runtime capture list in outer-to-inner order.
+||| returning a closed template and the runtime capture list in application order.
 public export
 abstractRuntimeLocals : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                         (ClosedTerm, List (UOpId, Ty))
@@ -273,8 +278,8 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
     VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
   let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv in
-  case mkCapSlots 0 slots of
-    (capSc ** (capSz, capSlots)) =>
+  case mkCapSlots zero CSNil slots of
+    Captured {sc=capSc} capSz capSlots =>
       let wClosed : ClosedTerm -> Term capSc
           wClosed ct = replace {p = Term} (appendNilRightNeutral capSc) (weakenNs capSz ct)
           betaApply : Term capSc -> List (Term capSc) -> Term capSc

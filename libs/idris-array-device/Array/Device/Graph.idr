@@ -125,17 +125,18 @@ emitBlockedNIndex bn r kIdx colIdx kExt = do
   t0     <- emitAlu AluAdd i64T r [blkOff, kOff]
   emitAlu AluAdd i64T r [t0, inBlk]
 
+rowIndex : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+rowIndex r i pitch j = do
+  base <- emitAlu AluMul i64T r [i, pitch]
+  emitAlu AluAdd i64T r [base, j]
+
 ||| Emit linear RHS element index for `B[K, rhsCols]` (`RhsNormal`: `k * rhsCols + col`),
 ||| transposed `B[rhsCols, K]` (`RhsTransposed`: `col * kExt + k`), or
 ||| N-blocked `B_blk[N/bn, K, bn]` (`RhsBlockedN bn`).
 export
 emitRhsIndex : RhsLayout -> RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitRhsIndex RhsNormal r kIdx colIdx rhsCols _ = do
-  rowOff <- emitAlu AluMul i64T r [kIdx, rhsCols]
-  emitAlu AluAdd i64T r [rowOff, colIdx]
-emitRhsIndex RhsTransposed r kIdx colIdx _ kExt = do
-  rowOff <- emitAlu AluMul i64T r [colIdx, kExt]
-  emitAlu AluAdd i64T r [rowOff, kIdx]
+emitRhsIndex RhsNormal r kIdx colIdx rhsCols _ = rowIndex r kIdx rhsCols colIdx
+emitRhsIndex RhsTransposed r kIdx colIdx _ kExt = rowIndex r colIdx kExt kIdx
 emitRhsIndex (RhsBlockedN bn {validBn}) r kIdx colIdx _ kExt =
   emitBlockedNIndex bn {validBn} r kIdx colIdx kExt
 
@@ -203,8 +204,7 @@ denseGraph nm rows cols inner prec layout contract seed =
        pJ   <- blockParam i64T Borrow
        z0   <- floatValue (floatTy ps.accDt) {flt = floatProof ps.accDt} seed 2
        pKi  <- reductionIndex 3
-       iK   <- emitAlu AluMul i64T 3 [pI.argId, ldK]
-       aIx  <- emitAlu AluAdd i64T 3 [iK, pKi.counter]
+       aIx  <- rowIndex 3 pI.argId ldK pKi.counter
        aV   <- emitLoad inT 3 pA aIx
        bIx  <- emitRhsIndex layout 3 pKi.counter pJ.argId ldN ldK
        bV   <- emitLoad inT 3 pB bIx
@@ -214,8 +214,7 @@ denseGraph nm rows cols inner prec layout contract seed =
        (red, dot) <- emitReduce contract AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
                           2 cK z0 3 pKi [aV, bV] pr
        outV <- if accT /= outT then convertFloat CastNumNarrow ps.outDt 2 red.ref else pure red.ref
-       iN   <- emitAlu AluMul i64T 2 [pI.argId, ldN]
-       cIx  <- emitAlu AluAdd i64T 2 [iN, pJ.argId]
+       cIx  <- rowIndex 2 pI.argId ldN pJ.argId
        stC  <- emitStore 2 pC cIx outV
        r2t  <- emitUnitRet 2
        rnN  <- emitRange AxisGlobal 1 cN 2
@@ -265,21 +264,22 @@ rowGraph nm rows x action =
     build : UOpId -> RowBody -> UOpId -> BuildM (UOpId, List RegionNode)
     build src body m = do
        n <- extent x.cols 0
-       rs <- emitI64 (cast x.rowStride) 0
-       cs <- emitI64 (cast x.colStride) 0
-       off <- emitI64 (cast x.offset) 0
+       rs <- if x.rowStride == x.cols then pure n.ref else emitI64 (cast x.rowStride) 0
        idx <- blockParam i64T Borrow
        let i = idx.argId
        j <- reductionIndex 2
-       ri <- emitAlu AluMul i64T 2 [i, rs]
-       cj <- emitAlu AluMul i64T 2 [j.counter, cs]
-       base <- emitAlu AluAdd i64T 2 [ri, cj]
-       ix <- emitAlu AluAdd i64T 2 [base, off]
+       ix <- if x.offset == 0 && x.colStride == 1
+         then rowIndex 2 i rs j.counter
+         else do
+           cs <- emitI64 (cast x.colStride) 0
+           off <- emitI64 (cast x.offset) 0
+           cj <- emitAlu AluMul i64T 2 [j.counter, cs]
+           base <- rowIndex 2 i rs cj
+           emitAlu AluAdd i64T 2 [base, off]
        val <- loadValue TF32 2 src ix
        (stmts, inner) <- case body of
          MapBody dst bits => do
-           start <- emitAlu AluMul i64T 2 [i, n.ref]
-           out <- emitAlu AluAdd i64T 2 [start, j.counter]
+           out <- rowIndex 2 i n.ref j.counter
            store <- scaleInto 2 dst bits out val.ref
            ret <- emitUnitRet 2
            loop <- emitRange AxisGlobal 1 n.ref 2

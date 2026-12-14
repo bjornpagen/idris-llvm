@@ -1545,6 +1545,19 @@ outputDomain fg ig rows cols (PitchedIndex r p c) = do
     shift (Just u) = resolveGridExtent ig fg.root 1 u
 outputDomain _ _ rows cols (InterleavedIndex b) = Just (Interleaved rows cols b)
 
+-- An empty range skips its body, not its siblings. Only nested range
+-- headers, returns and pure recipes may be left outside the skipped body.
+-- A collective, read, jump or any other statement still needs an invocation.
+skippableAxis : FnGraph -> IndexedGraph -> UOpNode -> Bool
+skippableAxis fg ig axis = case axis.instr of
+  InstRange _ body =>
+    let fuel = S (length fg.regions)
+    in not ig.hasImplicitOut && all (\n => case n.instr of
+         InstRange {} => True
+         InstReturn => True
+         _ => opRole n.op == RolePure || rgnIsDescOf ig.rgnMap fuel n.home body) fg.nodes
+  _ => False
+
 -- Unique separates bindings, not threads. Check the actual destinations
 -- even when no specialized product matched. Different indices into one
 -- output could alias across invocations despite passing individually.
@@ -1557,7 +1570,8 @@ checkRows fg ig writes a b = do
   j <- findRgnM ig inner >>= singleInduction
   Right rows <- pure (affineBound fg m) | Left _ => Nothing
   Right cols <- pure (affineBound fg n) | Left _ => Nothing
-  if (isLaunchAxis a && rows == BoundNat 0) || (isLaunchAxis b && cols == BoundNat 0)
+  if (isLaunchAxis a && rows == BoundNat 0 && skippableAxis fg ig a) ||
+     (isLaunchAxis b && cols == BoundNat 0 && skippableAxis fg ig b)
     then pure []
     else traverse (partition inner i j n rows cols) writes
   where
@@ -1606,7 +1620,7 @@ elementLaunch fg ig writes bx = do
   where
     axis : UOpNode -> AffineBound -> Nat -> ElementAxis
     axis n extent width =
-      let empty = if ig.hasImplicitOut then KeepLeader else SkipAxis
+      let empty = if skippableAxis fg ig n then SkipAxis else KeepLeader
       in MkElementAxis n.nodeId (ruleForExtent empty extent width) width
 
     rank : UOpNode -> Maybe (Nat, UOpNode)

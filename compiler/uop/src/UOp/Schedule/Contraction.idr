@@ -264,6 +264,8 @@ binary fg ty op u = do
 ||| address expression would also accept permutations and indirect loads.
 inputMap : FnGraph -> UOpId -> UOpId -> UOpId -> Either ContractionReject (Nat, Nat, Nat)
 inputMap fg i j addr = do
+  let Nothing = rowPitch (flip lookupNode fg.nodes) i j addr
+        | Just pitch => [| (,,) (pure 0) (constant fg pitch) (pure 1) |]
   (base, offset) <- binary fg i64 AluAdd addr
   (row, col) <- binary fg i64 AluAdd base
   (x, rs) <- binary fg i64 AluMul row
@@ -416,11 +418,11 @@ extractArray fg = do
       unitExit fg col.body
       src <- affineRead fg row.iv col ld
       (slot, ix, v) <- output fg st
-      (base, j) <- binary fg i64 AluAdd ix
-      (i, width) <- binary fg i64 AluMul base
+      let Just width = rowPitch (flip lookupNode fg.nodes) row.iv col.iv ix
+            | Nothing => Left RejectNoOutputStore
       stride <- affineBound fg width
       bits <- scale fg ld v
-      if i == row.iv && j == col.iv && stride == src.cols
+      if stride == src.cols
         then Right (ScaleMap src bits slot)
         else Left (RejectUnsupportedEpilogue "expected contiguous scaled map")
     AddAxis bits contract => do

@@ -73,6 +73,7 @@ unitReturn nm rn = fromMaybe False $ do
   val <- returnedValue nm rn >>= (\u => SM.lookup u nm)
   pure (val.ty == TUnit && val.instr == InstConst CUnit && isNil val.src)
 
+export
 rgnIsDescOf : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> RegionId -> Bool
 rgnIsDescOf _  Z     _     _   = False
 rgnIsDescOf rm (S k) child anc =
@@ -1846,18 +1847,23 @@ parseSeededContraction fg =
             Just ld => Left (unaccountedLoadErr ld)
             Nothing => Left RejectNoContractionNest
 
--- Dependency sets alone do not distinguish row-major indexing from a
--- permutation, a different stride, or a nonlinear function of the same axes.
+-- Return the pitch operand only for row * pitch + column. Matching
+-- the dependency set would also admit nonlinear functions of the axes.
+export
+rowPitch : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> UOpId -> Maybe UOpId
+rowPitch at row col ix = do
+  add <- at ix
+  [a, b] <- pure add.src | _ => Nothing
+  guard (add.instr == InstAlu AluAdd && add.ty == TInt W64 Signed && (a == col || b == col))
+  mul <- at (if a == col then b else a)
+  [x, y] <- pure mul.src | _ => Nothing
+  guard (mul.instr == InstAlu AluMul && mul.ty == add.ty && (x == row || y == row))
+  pure (if x == row then y else x)
+
 public export
 denseIndex : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> UOpId -> UOpId -> Bool
 denseIndex nm row width col ix = fromMaybe False $ do
-  add <- SM.lookup ix nm
-  [a, b] <- pure add.src | _ => Nothing
-  guard (add.instr == InstAlu AluAdd && add.ty == TInt W64 Signed && (a == col || b == col))
-  mul <- SM.lookup (if a == col then b else a) nm
-  [x, y] <- pure mul.src | _ => Nothing
-  guard (mul.instr == InstAlu AluMul && mul.ty == add.ty && (x == row || y == row))
-  let stride = if x == row then y else x
+  stride <- rowPitch (flip SM.lookup nm) row col ix
   pure (stride == width || case constI64InMap nm width of
                              Just n => constI64InMap nm stride == Just n
                              Nothing => False)

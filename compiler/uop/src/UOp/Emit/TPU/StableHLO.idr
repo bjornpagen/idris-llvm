@@ -150,19 +150,6 @@ Eq ShloGatherDims where
         && a.sliceSizes == b.sliceSizes
         && a.indicesAreSorted == b.indicesAreSorted
 
--- Unlike the source seed, a StableHLO initializer may occur repeatedly.
--- The shared permission supplies the only admissible padding value.
-treeStep : FoldPermission -> TpuDType -> Maybe (ShloReduceKind, ShloBinOp, String)
-treeStep permission dt = do
-  pad <- mergeIdentity permission
-  case (pad, dt) of
-    (AddZero, TpuS32) => Just (ShloRedAdd, ShloAdd, "0")
-    (NegativeZero, _) => Just (ShloRedAdd, ShloAdd, "-0.000000e+00")
-    (MulOne, _) => Just (ShloRedMul, ShloMul, if tpuDTypeIsFloat dt then "1.000000e+00" else "1")
-    (DomainMax, TpuS32) => Just (ShloRedMin, ShloMin, "2147483647")
-    (DomainMin, TpuS32) => Just (ShloRedMax, ShloMax, "-2147483648")
-    _ => Nothing
-
 -- A strict row fold needs one column at a time. A zero column stride
 -- permits sharing the same gathered vector across every iteration.
 public export
@@ -700,6 +687,26 @@ lowerDenseDot fg d seed bounds = do
         else ("%dot_cast", steps ++ [ShloConvert "%dot_cast" "%dot0" accTy outTy])
   Right (MkKernelCore ps (oneOutput outVar outTy) insts arith)
 
+-- A tree can apply its padding to many lanes. Its identity comes from
+-- the fold permission. Combine the caller's seed once, outside the tree.
+rowTree : FoldPermission -> String -> ShloTensorTy -> ShloTensorTy ->
+          Maybe (TpuArithContract, List ShloInst)
+rowTree permission input view out = do
+  pad <- mergeIdentity permission
+  let dt = view.dtype
+  (kind, combine, literal) <- case (pad, dt) of
+    (AddZero, TpuS32) => Just (ShloRedAdd, ShloAdd, "0")
+    (NegativeZero, _) => Just (ShloRedAdd, ShloAdd, "-0.000000e+00")
+    (MulOne, _) => Just (ShloRedMul, ShloMul, if tpuDTypeIsFloat dt then "1.000000e+00" else "1")
+    (DomainMax, TpuS32) => Just (ShloRedMin, ShloMin, "2147483647")
+    (DomainMin, TpuS32) => Just (ShloRedMax, ShloMax, "-2147483648")
+    _ => Nothing
+  let scalar = MkShloTensorTy [] dt
+      arith = if tpuDTypeIsFloat dt then tpuFpArithmetic (foldArithmetic permission) else ArithExactInt
+  pure (arith, [ ShloConst "%identity" scalar literal
+               , ShloReduce "%subtotal" kind input view "%identity" scalar [1] out
+               , ShloBinary "%sum" combine "%seed" "%subtotal" out ])
+
 -- Keep an exact, representable source seed. The tree never uses this
 -- value as padding, including for the positive-zero case.
 rowSeed : SM.SortedMap UOpId UOpNode -> TpuDType -> UOpNode -> Maybe String
@@ -797,15 +804,6 @@ lowerRowReduce fg nm r red = do
         | Nothing => refuse fg.fnName RuleMalformedIr "invalid row reduction" "supply a typed scalar reduction"
   let colR = step.bodyId
       colsId = step.extent
-      arith = if tpuDTypeIsFloat loop.dtype
-                then tpuFpArithmetic (foldArithmetic step.permission) else ArithExactInt
-  let Just (rKind, combine, pad) = treeStep step.permission loop.dtype
-        | Nothing => if mayReassociate step.permission
-                       then refuse fg.fnName RuleUnsupportedEpilogue "no exact StableHLO padding for this reduction"
-                              "use an ordered row kernel"
-                       else refuse fg.fnName (if mayContract step.permission then RuleContractWithoutReassoc else RuleStrictFpOrder)
-                              "ordered floating reduction cannot use a StableHLO tree"
-                              "use an ordered kernel or grant reduction reassociation"
   Just seed <- pure (SM.lookup step.seed nm)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing OpReduce seed node" "supply valid seed node"
   Just initLit <- pure (rowSeed nm loop.dtype seed)
@@ -832,13 +830,19 @@ lowerRowReduce fg nm r red = do
   rows <- staticExtentAllowZero nm fg.fnName (head' r.src)
   cols <- staticExtentAllowZero nm fg.fnName (Just colsId)
   let inTy  = MkShloTensorTy [rows, cols] loop.dtype
-      scTy  = MkShloTensorTy [] loop.dtype
       outTy = MkShloTensorTy [rows] loop.dtype
-      empty = rows == 0 || cols == 0
-      (value, steps) = if empty then ("%seed", the (List ShloInst) [])
-        else ("%red0", [ ShloConst "%identity" scTy pad
-                       , ShloReduce "%subtotal" rKind "%arg0" inTy "%identity" scTy [1] outTy
-                       , ShloBinary "%red0" combine "%seed" "%subtotal" outTy ])
+      exact = if tpuDTypeIsFloat loop.dtype then ArithFpExactOrder else ArithExactInt
+  (value, arith, steps) <- if rows == 0 || cols == 0 then Right ("%seed", exact, the (List ShloInst) [])
+    else case rowTree step.permission "%arg0" inTy outTy of
+      Just (policy, ops) => Right ("%sum", policy, ops)
+      Nothing => case (step.combiner, loop.dtype) of
+        (AcAdd, TpuF32) => Right ("%sum", exact, [ShloFoldColumns "%sum" (SliceColumns "%arg0") "%seed" rows cols])
+        _ => if mayReassociate step.permission
+               then refuse fg.fnName RuleUnsupportedEpilogue "no exact StableHLO padding for this reduction"
+                      "use an ordered row kernel"
+               else refuse fg.fnName (if mayContract step.permission then RuleContractWithoutReassoc else RuleStrictFpOrder)
+                      "ordered floating reduction cannot use a StableHLO tree"
+                      "use an ordered kernel or grant reduction reassociation"
   Right (MkKernelCore [inputBinding 0 inTy] (oneOutput value outTy)
            (ShloConst "%seed" outTy initLit :: steps) arith)
 
@@ -911,8 +915,8 @@ matrixIndices view = MkShloTensorTy view.shape TpuS64
 
 -- Only maps and tree reductions require a matrix of indices.
 matrixRead : AffineRead -> Bool -> ShloTensorTy -> ShloTensorTy -> List ShloInst
-matrixRead _ True src view = [ShloReshape "%view" "%arg0" src view]
-matrixRead k False src view =
+matrixRead _ True _ _ = []
+matrixRead k False src view = if elem 0 view.shape then [ShloReshape "%view" "%arg0" src view] else
   let ix = matrixIndices view
   in rowOffsets k ix ++
      [ ShloIota "%j" ix 1, ShloConst "%cs" ix (show k.colStride)
@@ -925,7 +929,7 @@ foldColumns : AffineRead -> Bool -> ShloTensorTy -> Nat -> Nat -> List ShloInst
 foldColumns k dense src rows cols =
   let ix = MkShloTensorTy [rows] TpuS64
       (setup, source) = if dense
-        then ([ShloReshape "%view" "%arg0" src (MkShloTensorTy [rows, cols] TpuF32)], SliceColumns "%view")
+        then (the (List ShloInst) [], SliceColumns "%arg0")
         else if k.colStride == 0
           then (rowOffsets k ix ++
                  [ShloGather "%values" "%arg0" src "%offsets" ix (MkShloTensorTy [rows] TpuF32) columnGather],
@@ -960,28 +964,21 @@ lowerAffine fg k = do
     | _ => refuse fg.fnName RuleNonStaticShape "parametric affine view in a static StableHLO function"
              "specialize the runtime dimensions before requesting StableHLO"
   let empty = rows == 0 || cols == 0
-      dense = empty || (source.offset == 0 && source.rowStride == cols && source.colStride == 1)
-      src = MkShloTensorTy [storageSpan rows cols source.rowStride source.colStride source.offset] TpuF32
+      dense = source.offset == 0 && source.rowStride == cols && source.colStride == 1
       view = MkShloTensorTy [rows, cols] TpuF32
+      src = if dense then view else MkShloTensorTy [storageSpan rows cols source.rowStride source.colStride source.offset] TpuF32
+      input = if dense then "%arg0" else "%view"
       ps = [{ physicalShape := src.shape } (inputBinding 0 view)]
       out = MkShloTensorTy [rows] TpuF32
   core <- case k.action of
     ScaleMap _ factor _ =>
-      let read = matrixRead source dense src view
-      in Right (MkKernelCore ps (oneOutput "%scaled" view) (read ++ scaleValue "%view" view factor) ArithFpExactOrder)
+      Right (MkKernelCore ps (oneOutput "%scaled" view) (matrixRead source dense src view ++ scaleValue input view factor) ArithFpExactOrder)
     SumRows _ seed policy outputs =>
       let init = f32Splat "%seed" out (f64BitsToF32Bits seed)
-          scalar = MkShloTensorTy [] TpuF32
-          -- Reassociation permits a tree only if its read can be represented.
-          -- Its identity can occur repeatedly, so apply the seed once outside.
-          tree = if dense || tensorFits (matrixIndices view) then treeStep policy TpuF32 else Nothing
+          tree = if dense || tensorFits (matrixIndices view) then rowTree policy input view out else Nothing
           (value, arith, steps) = if empty then ("%seed", ArithFpExactOrder, the (List ShloInst) [])
             else case tree of
-              Just (kind, combine, pad) =>
-                ("%sum", tpuFpArithmetic (foldArithmetic policy), matrixRead source dense src view ++
-                 [ ShloConst "%identity" scalar pad
-                 , ShloReduce "%subtotal" kind "%view" view "%identity" scalar [1] out
-                 , ShloBinary "%sum" combine "%seed" "%subtotal" out ])
+              Just (mode, ops) => ("%sum", mode, matrixRead source dense src view ++ ops)
               Nothing => ("%sum", ArithFpExactOrder, foldColumns source dense src rows cols)
           (results, epilogue) = sumResults value out outputs
       in Right (MkKernelCore ps results (init ++ steps ++ epilogue) arith)
