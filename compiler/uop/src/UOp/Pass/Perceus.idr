@@ -828,6 +828,18 @@ data Obstacle = AtValue String UOpId Objection | AtBoundary
 -- An unknown path conflicts with every possible choice.
 data Exposure = Anywhere | Choice RegionId RegionId Exposure
 
+-- A cell can be retired at most once per path. A retained field
+-- has the same restriction on its copies. Only when
+-- several appear do we need the index. A terminal cannot repeat, extend
+-- any prior terminal, or be an ancestor of a prior terminal.
+-- Each previously chosen arm indexes the next switch to compare.
+-- Nothing at a visited arm means the copy occurs at that prefix.
+Branches : Type
+Branches = SortedMap (Maybe RegionId) (Maybe RegionId)
+
+data Paths = One Exposure | Split Branches
+data Copies = RetainedPaths Paths | Escaped
+
 -- Every overlapping pair has a group at its shorter path: one use
 -- there is direct. Equal field paths use one projection or climb fails.
 -- Disjoint children require the selected path's complete supply proof.
@@ -838,7 +850,7 @@ record Offers where
   directPath : Exposure
   beforeCut : List (Exposure,Nat)
   afterCut : List (Exposure,Nat)
-  cut : Maybe (Exposure,Nat)
+  cut : Maybe (Paths,Nat)
 
 addDirect : Nat -> Offers -> Offers
 addDirect slot g = { direct $= (slot ::), directPath := Anywhere } g
@@ -1032,38 +1044,6 @@ common (Choice p a xs) (Choice q b ys) with (p == q) proof sameSource
     _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 
--- A second retirement can represent the same obligation only on
--- disjoint paths. A common prefix never loses an incoming visit.
-recordReset : Maybe Exposure -> Nat -> Offers -> Offers
-recordReset (Just path) k (Group d p b a Nothing) = Group d p b a (Just (path,k))
-recordReset (Just path) k g@(Group d p b a (Just (prior,h))) =
-  case overlap path prior of
-    Possible => addDirect k g
-    Apart _ => if k == h then Group d p b a (Just ((common path prior).broad,k))
-                         else addDirect k g
-recordReset Nothing k g = addDirect k g
-
--- If both operations can execute in a single activation, recording
--- another retirement always preserves it as a direct use.
-0 repeated : (x,y : Exposure) -> (k,h : Nat) -> Visits x trace -> Visits y trace ->
-             recordReset (Just x) k (Group d p b a (Just (y,h))) =
-             Group (k :: d) Anywhere b a (Just (y,h))
-repeated x y k h left right = rewrite coVisited x y left right in Refl
-
-unionSite : Exposure -> Maybe Exposure -> Maybe Exposure
-unionSite x Nothing = Just x
-unionSite x (Just y) = Just (common x y).broad
-
--- Each retained projection has at most one DUP on a path. Only when
--- several appear do we need the index. A terminal cannot repeat, extend
--- any prior terminal, or be an ancestor of a prior terminal.
--- Each previously chosen arm indexes the next switch to compare.
--- Nothing at a visited arm means the copy occurs at that prefix.
-Branches : Type
-Branches = SortedMap (Maybe RegionId) (Maybe RegionId)
-
-data Copies = One Exposure | Split Branches | Escaped
-
 admit : Maybe RegionId -> Branches -> Exposure -> Maybe Branches
 admit here table Anywhere = case Data.SortedMap.lookup here table of
   Just _ => Nothing
@@ -1073,12 +1053,85 @@ admit here table (Choice p r rest) = case Data.SortedMap.lookup here table of
   Just (Just q) => if p == q then admit (Just r) table rest else Nothing
   Nothing => admit (Just r) (Data.SortedMap.insert here (Just p) table) rest
 
+-- A path already in the trie follows exact discriminators all the way
+-- to a terminal. A prefix is not an occurrence of the longer path.
+data Represented : Maybe RegionId -> Branches -> Exposure -> Type where
+  Stops : (0 found : Data.SortedMap.lookup key table = Just Nothing) ->
+          Represented key table Anywhere
+  Branch : (0 found : Data.SortedMap.lookup key table = Just (Just p)) ->
+           Represented (Just r) table xs -> Represented key table (Choice p r xs)
+
+0 coRejected : (key : Maybe RegionId) -> (table : Branches) -> (x,y : Exposure) ->
+               Represented key table x -> Visits x trace -> Visits y trace ->
+               admit key table y = Nothing
+coRejected key table Anywhere Anywhere (Stops found) _ _ = rewrite found in Refl
+coRejected key table Anywhere (Choice _ _ _) (Stops found) _ _ = rewrite found in Refl
+coRejected key table (Choice _ _ _) Anywhere (Branch found _) _ _ = rewrite found in Refl
+coRejected key table (Choice p a xs) (Choice q b ys) (Branch found seen)
+           (Follow left old) (Follow right new) with (q == p) proof equal
+  _ | False = rewrite found in rewrite equal in Refl
+  _ | True =
+    let same = trans (sym right) (trans (cong trace (equalNatSound q p equal)) left)
+    in rewrite found in rewrite equal in rewrite same in
+      coRejected (Just a) table xs ys seen old new
+
+0 disjointAdmission : (key : Maybe RegionId) -> (table : Branches) -> (x,y : Exposure) ->
+    Represented key table x -> admit key table y = Just out -> Separated x y
+disjointAdmission key table x y seen fresh old new =
+  case trans (sym fresh) (coRejected key table x y seen old new) of
+    Refl impossible
+
+
+0 Recorded : Paths -> Exposure -> Type
+Recorded (One y) x = y = x
+Recorded (Split table) x = Represented Nothing table x
+
+data Contact : Paths -> Exposure -> Type where
+  MayMeet : Contact paths y
+  Separate : (0 apart : (x : Exposure) -> Recorded paths x -> Separated x y) -> Contact paths y
+
+contact : (paths : Paths) -> (y : Exposure) -> Contact paths y
+contact (One x) y = case overlap x y of
+  Possible => MayMeet
+  Apart proofXY => Separate (\_, Refl => proofXY)
+contact (Split table) y with (admit Nothing table y) proof fresh
+  _ | Nothing = MayMeet
+  _ | Just _ = Separate (\x, present => disjointAdmission Nothing table x y present fresh)
+
+-- Keep the union of disjoint visits. A common prefix alone would
+-- also cover unrelated siblings of two mutually exclusive resets.
+extendPaths : Exposure -> Paths -> Maybe Paths
+extendPaths x (One y) = case overlap x y of
+  Possible => Nothing
+  Apart _ => map Split (admit Nothing Data.SortedMap.empty y >>= \t => admit Nothing t x)
+extendPaths x (Split tree) = map Split (admit Nothing tree x)
+
 retainAt : Exposure -> Maybe Copies -> Maybe Copies
-retainAt x Nothing = Just (One x)
-retainAt x (Just (One first)) =
-  Just (maybe Escaped Split (admit Nothing Data.SortedMap.empty first >>= (\t => admit Nothing t x)))
-retainAt x (Just (Split table)) = Just (maybe Escaped Split (admit Nothing table x))
+retainAt x Nothing = Just (RetainedPaths (One x))
+retainAt x (Just (RetainedPaths ps)) = Just (maybe Escaped RetainedPaths (extendPaths x ps))
 retainAt _ _ = Just Escaped
+
+recordReset : Maybe Exposure -> Nat -> Offers -> Offers
+recordReset (Just x) k (Group d p b a Nothing) = Group d p b a (Just (One x,k))
+recordReset (Just x) k g@(Group d p b a (Just (prior,h))) =
+  case extendPaths x prior of
+    Nothing => addDirect k g
+    Just paths => if k == h then Group d p b a (Just (paths,k)) else addDirect k g
+recordReset Nothing k g = addDirect k g
+
+-- If both operations can execute in a single activation, recording
+-- another retirement always preserves it as a direct use.
+0 repeated : (x,y : Exposure) -> (k,h : Nat) -> (ps : Paths) -> Recorded ps y ->
+             Visits x trace -> Visits y trace ->
+             recordReset (Just x) k (Group d p b a (Just (ps,h))) =
+             Group (k :: d) Anywhere b a (Just (ps,h))
+repeated x y k h (One y) Refl left right = rewrite coVisited x y left right in Refl
+repeated x y k h (Split tree) present left right =
+  rewrite coRejected Nothing tree y x present right left in Refl
+
+unionSite : Exposure -> Maybe Exposure -> Maybe Exposure
+unionSite x Nothing = Just x
+unionSite x (Just y) = Just (common x y).broad
 
 -- A saved event from another arm is unusable unless its region is on
 -- the current path. Only verified single-entry edges extend that path.
@@ -1427,9 +1480,9 @@ closeLoans links = do
     let classify : (List Nat,List Nat) -> (Exposure,Nat) -> (List Nat,List Nat)
         classify (xs,ys) (path,k) = case cut of
           Nothing => (xs,compete directPath ys (path,k))
-          Just (whereCut,_) => case overlap path whereCut of
-            Apart _ => (xs,k :: ys)
-            Possible => (k :: xs,ys)
+          Just (ps,_) => case contact ps path of
+            Separate _ => (xs,k :: ys)
+            MayMeet => (k :: xs,ys)
     let post = foldl (compete directPath) [] (reverse later)
         (early,late) = foldl classify ([],post) priorUses
     let lose : Nat -> Nat -> ST s ()
