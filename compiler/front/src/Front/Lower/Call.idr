@@ -6,15 +6,19 @@ module Front.Lower.Call
 import Algebra
 import Core.Context
 import Core.Core
+import Core.Directory
 import Core.FC
 import Core.Name
 import Core.Name.Ident
+import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Options
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
+import Core.TT.Var
 import Data.List
 import Data.Maybe
 import Data.String
@@ -35,6 +39,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import Libraries.Utils.Path
 import Data.SortedMap
 import UOp.Arena
 import UOp.Bits
@@ -331,28 +336,47 @@ lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
                 bindL (pure (operandTy (fcToLoc fc) b2 u)) $ \ty =>
                   coerceUnionVal fc u ty expTy b2
 
--- Match the elaborated declaration, including its World binder. An
--- external name on its own never authorizes a calling convention.
-rustType : {auto c : Ref Ctxt Defs} -> Ty -> ClosedTerm -> Core Bool
-rustType expected raw = do
+-- The checker remembers which TTC actually supplied a module. A package
+-- earlier on the search path can declare the same name and telescope.
+export total
+rustBuildDir : String -> String -> String
+rustBuildDir build digest = build </> "rust" </> digest
+
+rustOrigin : {auto c : Ref Ctxt Defs} -> GlobalDef -> RustLeaf -> Core Bool
+rustOrigin def leaf = do
+  let NS ns (UN (Basic prim)) = def.fullname | _ => pure False
+  let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
+  True <- pure (nsAsModuleIdent ns == source) | False => pure False
+  Right (MkCheckedFile (OnDisk _) (InPackage pkg) _) <- nsToPath def.location source
+    | _ => pure False
+  dirs <- getDirs
+  pure (pkg.dir == (rustBuildDir dirs.build_dir leaf.contractDigest </> "ttc") &&
+        leaf.primitive == pkg.name ++ ".Internal.Native." ++ prim.text)
+
+-- Int and Int64 share a machine representation. Process services declare
+-- Int and generated Rust transports declare Int64, including each extent.
+ioType : {auto c : Ref Ctxt Defs} -> PrimType -> Ty -> ClosedTerm -> Core Bool
+ioType word expected raw = do
   case !(normaliseHead raw) of
-    PrimVal _ (PrT pt) => pure (expected /= TUnit && primTypeToTy pt == expected)
+    PrimVal _ (PrT pt) => pure (if expected == ti64 then pt == word
+                                else expected /= TUnit && primTypeToTy pt == expected)
     Ref _ (TyCon _) n => do
       let cls = classifyTyConName !(toFullNames n)
       pure ((expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit))
     _ => pure False
 
-rustSignature : {auto c : Ref Ctxt Defs} -> List Ty -> Ty -> ClosedTerm -> Core Bool
-rustSignature tys ret raw = do
-  Bind fc _ (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure False
-  let rest = subst (Erased fc Placeholder) cod
+ioSignature : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> Ty -> ClosedTerm -> Core Bool
+ioSignature word tys ret raw = do
+  Bind _ _ (Pi _ rig Explicit dom) cod <- normaliseHead raw | _ => pure False
+  let Just rest = shrink cod (Drop Refl) | _ => pure False
   case tys of
-    t :: ts => if not (isErased rig) && !(rustType t dom)
-                 then rustSignature ts ret rest else pure False
+    t :: ts => if rig == top && !(ioType word t dom)
+                 then ioSignature word ts ret rest else pure False
     [] => do
+      True <- pure (isLinear rig) | False => pure False
       PrimVal _ (PrT WorldType) <- normaliseHead dom | _ => pure False
       let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure False
-      if classifyTyConName !(toFullNames io) == Just STIORes then rustType ret inner else pure False
+      if classifyTyConName !(toFullNames io) == Just STIORes then ioType word ret inner else pure False
 
 -- A prefix view can be shorter than the allocation. Pass precisely the
 -- witnessed extent after checking the empty range at that offset.
@@ -363,7 +387,7 @@ rustArgs (Just ci) loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = d
   (tail, b3) <- rustArgs (Just ci) loc ts us b2
   Right (raw :: checked :: tail, b3)
 rustArgs _ loc (TBuffer :: _) _ _ =
-  Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int length"))
+  Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int64 length"))
 rustArgs buf loc (_ :: ts) (u :: us) b = do
   (tail, b1) <- rustArgs buf loc ts us b
   Right (u :: tail, b1)
@@ -372,27 +396,48 @@ rustArgs _ loc _ _ _ =
   Left (ErrDiag (MkDiag RefForeign "unexpected Rust operand count" loc "use the declared import arity"))
 
 export
-lowerRust : LowerCallbacks -> FC -> Name -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+lowerRust : LowerCallbacks -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
             Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerRust cb fc name decl args lenv expTy b = do
+lowerRust cb fc decl args lenv expTy b = do
   st <- get LSt
-  Just leaf <- pure (resolvePrimitive st.rustImports (show name))
-    | Nothing => failE (refuse RefForeign fc ("extern function " ++ show name ++ " is forbidden")
+  let name = show decl.fullname
+  Just leaf <- pure (resolvePrimitive st.rustImports name)
+    | Nothing => failE (refuse RefForeign fc ("extern function " ++ name ++ " is forbidden")
                           "use a generated Rust import with --rust-package")
-  let n = length leaf.operands
-      world = length args == S n
-  matches <- rustSignature leaf.operands leaf.result decl
-  if not matches || (length args /= n && not world) || (world && expTy /= leaf.result)
-    then failE (refuse RefForeign fc ("Rust signature mismatch for " ++ show name)
-                 "use the generated primitive at its declared type and arity")
-    else bindL (if elem TBuffer leaf.operands then map Just <$> ensureBufCtor else ok Nothing) $ \buf =>
-      let tys = case buf of
-                  Just ci => map (\t => if t == TBuffer then TSum ci.ctorSum else t) leaf.operands
-                  Nothing => leaf.operands
-          emit = \us, builder => do
-            (actual, next) <- rustArgs buf (crashLoc st fc) leaf.operands us builder
-            emitImport (crashLoc st fc) st.rustImports leaf actual next
-      in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
+  True <- rustOrigin decl leaf
+    | False => failE (refuse RefForeign fc ("Rust binding origin mismatch for " ++ name)
+                        "import the generated module from the selected Rust package")
+  let types = leaf.operands
+      result = leaf.result
+      n = length types
+      (terms, extra) = splitAt n args
+      mismatch = failE (refuse RefForeign fc ("Rust signature mismatch for " ++ name)
+                           "use the generated primitive at its declared type and arity")
+  let ExternDef arity = decl.definition | _ => mismatch
+  True <- pure (arity == S n && length terms == n) | False => mismatch
+  True <- ioSignature Int64Type types result decl.type | False => mismatch
+  bindL (if elem TBuffer types then map Just <$> ensureBufCtor else ok Nothing) $ \buf =>
+    let tys = case buf of
+                Just ci => map (\t => if t == TBuffer then TSum ci.ctorSum else t) types
+                Nothing => types
+        typed = zip terms tys
+        loc = crashLoc st fc
+        emit = \us, builder => do
+          (actual, next) <- rustArgs buf loc types us builder
+          emitImport loc st.rustImports leaf actual next
+    -- A PrimIO value captures its arguments now and invokes the leaf
+    -- inside the action. A supplied World is evaluated last, even though
+    -- the calling convention omits its representation.
+    in case (extra, expTy) of
+         ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
+           if h.argParams == [(TUnit, Owned)] && h.retTy == result
+             then lowerWithIOList cb fc lenv typed False expTy emit b
+             else mismatch
+         ([world], _) => if expTy /= result then mismatch else
+           bindL (lowerExprListH cb fc lenv typed b) $ \(us, b1) =>
+           bindL (cb.cbLowerExpr fc lenv world TUnit b1) $ \(_, b2) =>
+             pure (emit us b2)
+         _ => mismatch
 
 -- Only the two declared process services can cross this boundary. A
 -- same-named Idris function remains an ordinary definition.
@@ -403,7 +448,7 @@ lowerForeign cb fc name conventions decl args lenv expTy b = do
   let Just sym = service name | _ => forbidden
   let abi = builtinExtSym sym
   let tys = map fst abi.params
-  if elem ("idris-llvm:" ++ abi.name) conventions && !(rustSignature tys abi.ret decl)
+  if elem ("idris-llvm:" ++ abi.name) conventions && !(ioSignature IntType tys abi.ret decl)
     then lowerExternalHook cb fc (HookDirectRt sym) name args lenv expTy b
     else forbidden
   where
@@ -443,7 +488,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
       case gdef.definition of
         Builtin pfn    => lowerPrimApp cb fc fullN pfn args lenv expTy b0
         ForeignDef _ cs => lowerForeign cb fc fullN cs gdef.type args lenv expTy b0
-        ExternDef _    => lowerRust cb fc fullN gdef.type args lenv expTy b0
+        ExternDef _    => lowerRust cb fc gdef args lenv expTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs in
           if length args < ar

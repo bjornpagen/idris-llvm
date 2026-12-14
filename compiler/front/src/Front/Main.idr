@@ -21,6 +21,7 @@ import Front.Diag
 import Front.Holes
 import Front.Lower
 import Front.Lower.Audit
+import Front.Lower.Call
 import Idris.Error
 import Idris.ModTree
 import Idris.Package
@@ -157,7 +158,7 @@ rustBindings cfg inputs = traverse_ buildBinding inputs.providers
     buildBinding : RustPackage -> Core ()
     buildBinding pkg = do
       dirs <- getDirs
-      let dir = dirs.build_dir </> "rust" </> pkg.digest
+      let dir = rustBuildDir dirs.build_dir pkg.digest
       compileBinding cfg dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 

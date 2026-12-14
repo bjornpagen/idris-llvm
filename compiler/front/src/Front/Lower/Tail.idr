@@ -316,8 +316,10 @@ mutual
           Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
           case gdef.definition of
             Builtin Crash => case m of ExecTail => lowerCrashTail cb callFc lenv args b0; ExecVal => fallback
-            ExternDef _ => map (finishExec m) <$> lowerRust cb callFc fullN gdef.type
-                              (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
+            ExternDef ar => do
+              -- Supply the action's World only for a bare PrimIO value.
+              let actuals = if ar == S (length args) then args ++ [PrimVal callFc WorldVal] else args
+              map (finishExec m) <$> lowerRust cb callFc gdef actuals lenv innerTy b0
             ForeignDef _ cs => map (finishExec m) <$> lowerForeign cb callFc fullN cs gdef.type
                                   (args ++ [PrimVal callFc WorldVal]) lenv innerTy b0
             PMDef _ pmArgs _ =>
