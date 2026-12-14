@@ -3,7 +3,7 @@
 ||| Executable semantics for typed and decoded functions.
 |||
 ||| Models the checked runtime contract directly:
-||| - Exact fixed-width bitvector arithmetic (`UOp.Bits`) and IEEE-754 `Bits64`.
+||| - Exact fixed-width arithmetic (`UOp.Bits`) and bit-preserving scalar storage.
 ||| - Exact live reference counts, dead tombstones, UAF / double-free / bad-free /
 |||   unshare-on-unique / premature-hole-read / double-hole-fill / blackhole-memo /
 |||   frame-underflow / leak detection.
@@ -49,6 +49,9 @@ data Val : Type where
   VBool    : Bool -> Val
   VBits    : Width -> Signedness -> Integer -> Val
   VF64     : Bits64 -> Val
+  VF32     : Bits32 -> Val
+  VF16     : Bits16 -> Val
+  VBF16    : Bits16 -> Val
   VChar    : Char -> Val
   VBig     : Integer -> Val
   VStr     : String -> Val
@@ -69,6 +72,9 @@ eqVal VUnit VUnit = True
 eqVal (VBool a) (VBool b) = a == b
 eqVal (VBits w1 s1 a) (VBits w2 s2 b) = w1 == w2 && s1 == s2 && maskBits w1 a == maskBits w2 b
 eqVal (VF64 a) (VF64 b) = eqF64Bits a b
+eqVal (VF32 a) (VF32 b) = a == b
+eqVal (VF16 a) (VF16 b) = a == b
+eqVal (VBF16 a) (VBF16 b) = a == b
 eqVal (VChar a) (VChar b) = a == b
 eqVal (VBig a) (VBig b) = a == b
 eqVal (VStr a) (VStr b) = a == b
@@ -96,6 +102,9 @@ Show Val where
   show (VBool b) = show b
   show (VBits w s n) = show s ++ show w ++ "#" ++ show (interpBits w s n)
   show (VF64 b) = "f64@0x" ++ show b
+  show (VF32 b) = "f32@0x" ++ show b
+  show (VF16 b) = "f16@0x" ++ show b
+  show (VBF16 b) = "bf16@0x" ++ show b
   show (VChar c) = show c
   show (VBig n) = "big#" ++ show n
   show (VStr s) = "\"" ++ s ++ "\""
@@ -138,7 +147,7 @@ data CellState : Type where
   CellToken  : (sumId : Nat) -> (ctorId : Nat) -> (fields : List Val) -> CellState
   CellDead   : CellState
 
-||| Slot inside a linear/mutable array (`SlotVacated` exists ONLY during `ARRAY_UPDATE`).
+||| An unwritten slot or one borrowed by ARRAY_UPDATE cannot be read or dropped.
 public export
 data ArraySlot
   = SlotVal Val
@@ -283,16 +292,19 @@ allocCell sid cid fs h =
            } h
   in (a, h')
 
-public export
-allocArray : List Val -> Heap -> (Addr, Heap)
-allocArray elems h =
+allocSlots : List ArraySlot -> Heap -> (Addr, Heap)
+allocSlots slots h =
   let a = h.nextAddr
       h' = { nextAddr := S a
-           , arrays := (a, ArrLive 1 (map SlotVal elems)) :: h.arrays
+           , arrays := (a, ArrLive 1 slots) :: h.arrays
            , liveAllocCount := S h.liveAllocCount
            , allocsMade := S h.allocsMade
            } h
   in (a, h')
+
+public export
+allocArray : List Val -> Heap -> (Addr, Heap)
+allocArray elems = allocSlots (map SlotVal elems)
 
 public export
 allocHole : Heap -> (Addr, Heap)
@@ -698,6 +710,25 @@ evalAlu AluFEq [VF64 a, VF64 b] = Right (VBool (f64EqBits a b))
 evalAlu AluFNe [VF64 a, VF64 b] = Right (VBool (not (f64EqBits a b)))
 evalAlu op _ = Left (FaultTypeError ("unsupported alu op/operands: " ++ show op))
 
+-- Storage moves the exact payload, including signed zeros and NaN bits.
+scalarStorage : Ty -> Maybe (Nat, Integer -> Val)
+scalarStorage (TInt w s) = Just (widthBits w `div` 8, VBits w s . maskBits w)
+scalarStorage TBool = Just (1, \x => VBool (x `mod` 2 == 1))
+scalarStorage TF64 = Just (floatKindBytes F64, VF64 . cast)
+scalarStorage TF32 = Just (floatKindBytes F32, VF32 . cast)
+scalarStorage TF16 = Just (floatKindBytes F16, VF16 . cast)
+scalarStorage TBF16 = Just (floatKindBytes BF16, VBF16 . cast)
+scalarStorage _ = Nothing
+
+scalarBits : Val -> Maybe (Ty, Integer)
+scalarBits (VBits w s x) = Just (TInt w s, maskBits w x)
+scalarBits (VBool b) = Just (TBool, if b then 1 else 0)
+scalarBits (VF64 x) = Just (TF64, cast x)
+scalarBits (VF32 x) = Just (TF32, cast x)
+scalarBits (VF16 x) = Just (TF16, cast x)
+scalarBits (VBF16 x) = Just (TBF16, cast x)
+scalarBits _ = Nothing
+
 public export
 evalCast : CastOp -> Ty -> Val -> Either MachineFault Val
 evalCast CastZExt (TInt w2 s2) (VBits w1 _ a) =
@@ -709,13 +740,13 @@ evalCast CastSExt (TInt w2 s2) (VBits w1 _ a) =
 evalCast CastTrunc (TInt w2 s2) (VBits w1 _ a) =
   if widthBits w2 < widthBits w1 then Right (VBits w2 s2 (castTruncBits w1 w2 a))
   else Left (FaultTypeError "trunc requires strictly narrower destination")
-evalCast CastBitcast (TInt w2 s2) (VBits w1 _ a) =
-  if w1 == w2 then Right (VBits w2 s2 (maskBits w2 a))
-  else Left (FaultTypeError "bitcast width mismatch")
-evalCast CastBitcast TF64 (VBits W64 _ a) = Right (VF64 (cast (maskBits W64 a)))
-evalCast CastBitcast (TInt W64 s2) (VF64 b) = Right (VBits W64 s2 (maskBits W64 (cast b)))
 evalCast CastBitcast TChar (VBits W32 Unsigned a) = Right (VChar (chr (cast (maskBits W32 a))))
 evalCast CastBitcast (TInt W32 Unsigned) (VChar c) = Right (VBits W32 Unsigned (maskBits W32 (cast (ord c))))
+evalCast CastBitcast dst v = case (scalarBits v, scalarStorage dst) of
+  (Just (src, raw), Just (_, decode)) =>
+    if canBitcastBool src dst then Right (decode raw)
+    else Left (FaultTypeError "bitcast width mismatch")
+  _ => Left (FaultTypeError "invalid scalar bitcast")
 evalCast CastNumWiden TBig (VBits w s a) = Right (VBig (interpBits w s a))
 evalCast CastNumNarrow (TInt w s) (VBig n) = Right (VBits w s (maskBits w n))
 evalCast cop _ _ = Left (FaultTypeError ("invalid cast: " ++ show cop))
@@ -815,21 +846,105 @@ evalAcOp AcOr  (VBits w s a) (VBits _ _ b) = Right (VBits w s (bitOr w a b))
 evalAcOp AcXor (VBits w s a) (VBits _ _ b) = Right (VBits w s (bitXor w a b))
 evalAcOp _ _ _ = Left (FaultTypeError "unsupported AcOp")
 
+liveSlots : Addr -> Heap -> Either MachineFault (Nat, List ArraySlot)
+liveSlots a h = case lookup a h.arrays of
+  Just (ArrLive rc slots) => Right (rc, slots)
+  Just ArrDead => Left (FaultUseAfterFree a)
+  Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
+
 readArraySlot : Addr -> Integer -> Heap -> Either MachineFault Val
-readArraySlot a si h =
-  case lookup a h.arrays of
-    Just (ArrLive _ slots) =>
-      if si < 0 then Left (FaultOutOfBounds a si)
-      else case listGet (cast si) slots of
-        Just (SlotVal v) => Right v
-        Just SlotVacated => Left (FaultVacatedSlotRead a (cast si))
-        Nothing => Left (FaultOutOfBounds a si)
-    Just ArrDead => Left (FaultUseAfterFree a)
-    Nothing => Left (FaultMissingEntity ("arr@" ++ show a))
+readArraySlot a si h = do
+  (_, slots) <- liveSlots a h
+  when (si < 0) (Left (FaultOutOfBounds a si))
+  case listGet (cast si) slots of
+    Just (SlotVal v) => Right v
+    Just SlotVacated => Left (FaultVacatedSlotRead a (cast si))
+    Nothing => Left (FaultOutOfBounds a si)
 
 asIndex : Val -> Either MachineFault Integer
 asIndex (VBits W64 Signed x) = Right (toSigned W64 x)
 asIndex _ = Left (FaultTypeError "expected an i64 coordinate")
+
+-- A zero-filled machine slot only denotes a value for known representations.
+-- In particular, no owner is manufactured for an unwritten managed slot.
+initialSlot : Ty -> ArraySlot
+initialSlot TUnit = SlotVal VUnit
+initialSlot TChar = SlotVal (VChar (chr 0))
+initialSlot t = case scalarStorage t of
+  Just (_, decode) => SlotVal (decode 0)
+  Nothing => SlotVacated
+
+allocateSlots : Ty -> Integer -> Either MachineFault (List ArraySlot)
+allocateSlots (TIORef _) 1 = Right [SlotVacated]
+allocateSlots (TIORef _) _ = Left (FaultTypeError "IORef allocation requires one slot")
+allocateSlots TBuffer n = Right (replicate (cast n) (SlotVal (VBits W8 Unsigned 0)))
+allocateSlots (TIOArray t) n = Right (replicate (cast n) (initialSlot t))
+allocateSlots (TLArray _ t) n = Right (replicate (cast n) (initialSlot t))
+allocateSlots _ _ = Left (FaultTypeError "invalid array allocation")
+
+slotAccess : Addr -> Integer -> BufferAction Val -> Heap -> Either MachineFault (Val, Heap)
+slotAccess a i action h =
+  if i < 0 then Left (FaultOutOfBounds a i)
+  else case action of
+    ReadCell => map (, h) (readArraySlot a i h)
+    WriteCell val => do
+      (rc, slots) <- liveSlots a h
+      Just updated <- pure (listSet (cast i) (SlotVal val) slots)
+        | Nothing => Left (FaultOutOfBounds a i)
+      Right (VUnit, { arrays := setAssoc a (ArrLive rc updated) h.arrays } h)
+    ExchangeCell _ _ val => exchangeSlot h a (cast i) val
+
+-- The byte span is validated as a whole before replacing any of it.
+-- Byte zero always holds the low bits, even at an unaligned address.
+byteAccess : Addr -> Integer -> Ty -> BufferAction Val -> Heap -> Either MachineFault (Val, Heap)
+byteAccess a i t action h = do
+  Just (width, decode) <- pure (scalarStorage t)
+    | Nothing => Left (FaultTypeError "invalid buffer scalar")
+  (rc, slots) <- liveSlots a h
+  when (i < 0) (Left (FaultOutOfBounds a i))
+  let (before, rest) = splitAt (cast i) slots
+  let (bytes, after) = splitAt width rest
+  unless (length bytes == width) (Left (FaultOutOfBounds a i))
+  case action of
+    ReadCell => do
+      raw <- readLE bytes
+      Right (decode raw, h)
+    WriteCell v => do
+      Just (ty, raw) <- pure (scalarBits v)
+        | Nothing => Left (FaultTypeError "invalid buffer payload")
+      unless (ty == t) (Left (FaultTypeError "buffer payload type mismatch"))
+      let updated = before ++ writeLE width raw ++ after
+      Right (VUnit, { arrays := setAssoc a (ArrLive rc updated) h.arrays } h)
+    ExchangeCell _ _ _ => Left (FaultTypeError "byte offset cannot exchange")
+  where
+    readLE : List ArraySlot -> Either MachineFault Integer
+    readLE [] = Right 0
+    readLE (SlotVal (VBits W8 Unsigned x) :: xs) = do
+      high <- readLE xs
+      Right (maskBits W8 x + 256 * high)
+    readLE _ = Left (FaultTypeError "expected byte storage")
+
+    writeLE : Nat -> Integer -> List ArraySlot
+    writeLE Z _ = []
+    writeLE (S k) x = SlotVal (VBits W8 Unsigned (maskBits W8 x)) :: writeLE k (x `div` 256)
+
+evalAccess : BufferAccess Val -> Heap -> Either MachineFault (Val, Heap)
+evalAccess access h = case access.address of
+  ExtentOf (VArray a LinearStorage) => do
+    (_, slots) <- liveSlots a h
+    Right (VBits W64 Signed (cast (length slots)), h)
+  RefCell (VArray a LinearStorage) => slotAccess a 0 access.action h
+  LinearSlot (VArray a LinearStorage) idx => indexed a idx
+  IOSlot (VArray a LinearStorage) idx => indexed a idx
+  ByteOffset (VArray a LinearStorage) idx => do
+    i <- asIndex idx
+    byteAccess a i access.elementTy access.action h
+  _ => Left (FaultTypeError "expected linear storage")
+  where
+    indexed : Addr -> Val -> Either MachineFault (Val, Heap)
+    indexed a idx = do
+      i <- asIndex idx
+      slotAccess a i access.action h
 
 denseShape : List Integer -> ArrayLayout
 denseShape es = Strided 0 (snd (foldl step (1, []) (reverse es)))
@@ -944,8 +1059,8 @@ evalPureNode nd vs = case (nd.instr, vs) of
   (InstWhere, [VBool c, vt, vf]) => Right (if c then vt else vf)
   _ => Left (FaultTypeError ("unavailable result v" ++ show nd.nodeId))
 
-evalBinding : UOpNode -> List Val -> Heap -> Either MachineFault Val
-evalBinding nd vs h = case (nd.instr, vs) of
+evalValue : UOpNode -> List Val -> Heap -> Either MachineFault Val
+evalValue nd vs h = case (nd.instr, vs) of
   (InstTag, [v]) => evalTagVal v h
   (InstField _ _ idx, [v]) => evalFieldVal idx v h
   (InstArrayIndex, arr :: idxs) => evalArrayIndexVal arr idxs h
@@ -953,17 +1068,22 @@ evalBinding nd vs h = case (nd.instr, vs) of
     let (exts, strs) = splitAt rk rest in evalArrayViewVal base off exts strs
   _ => evalPureNode nd vs
 
+evalBinding : UOpNode -> List (Ty, Val) -> Heap -> Either MachineFault (Val, Heap)
+evalBinding nd operands h = case viewBufferAccess nd.instr nd.ty operands of
+  Just access => evalAccess access h
+  Nothing => map (, h) (evalValue nd (map snd operands) h)
+
 -- Flat Arena Evaluator (`runFn`)
 
 ValEnv : Type
-ValEnv = List (UOpId, RegionId, Val)
+ValEnv = List (UOpId, Definition, Val)
 
 setVal : UOpNode -> Val -> ValEnv -> ValEnv
-setVal n v env = (n.nodeId, n.home, v) :: env
+setVal n v env = (n.nodeId, Result n, v) :: env
 
 bindParams : RegionId -> List BlockArg -> List Val -> ValEnv -> Maybe ValEnv
 bindParams _ [] [] env = Just env
-bindParams r (p :: ps) (v :: vs) env = bindParams r ps vs ((p.argId, r, v) :: env)
+bindParams r (p :: ps) (v :: vs) env = bindParams r ps vs ((p.argId, Argument r p, v) :: env)
 bindParams _ _ _ _ = Nothing
 
 lookupFnGraph : String -> List FnGraph -> Maybe FnGraph
@@ -985,11 +1105,11 @@ advance ((i, n) :: rest) =
   else map ((0, n) ::) (advance rest)
 
 mutual
-  demandVal : Nat -> FnGraph -> UOpId -> ValEnv -> Heap -> Either MachineFault (Val, ValEnv)
+  demandVal : Nat -> FnGraph -> UOpId -> ValEnv -> Heap -> Either MachineFault ((Ty, Val), ValEnv)
   demandVal Z _ _ _ _ = Left FaultOutOfFuel
   demandVal (S bound) fg u env h =
     case lookup u env of
-      Just (_, v) => Right (v, env)
+      Just (def, v) => Right ((defTy def, v), env)
       Nothing =>
         case lookupNode u fg.nodes of
           Nothing => Left (FaultMissingEntity ("v" ++ show u))
@@ -997,14 +1117,19 @@ mutual
             unless (floatingRecipe nd) (Left (FaultTypeError ("unestablished result v" ++ show u)))
             (vs, env1) <- demandVals bound fg nd.src env h
             v <- evalPureNode nd vs
-            Right (v, setVal nd v env1)
+            Right ((nd.ty, v), setVal nd v env1)
+
+  demandOperands : Nat -> FnGraph -> List UOpId -> ValEnv -> Heap -> Either MachineFault (List (Ty, Val), ValEnv)
+  demandOperands _ _ [] env _ = Right ([], env)
+  demandOperands bound fg (u :: us) env h = do
+    (v, env1) <- demandVal bound fg u env h
+    (vs, env2) <- demandOperands bound fg us env1 h
+    Right (v :: vs, env2)
 
   demandVals : Nat -> FnGraph -> List UOpId -> ValEnv -> Heap -> Either MachineFault (List Val, ValEnv)
-  demandVals _ _ [] env _ = Right ([], env)
-  demandVals bound fg (u :: us) env h = do
-    (v, env1) <- demandVal bound fg u env h
-    (vs, env2) <- demandVals bound fg us env1 h
-    Right (v :: vs, env2)
+  demandVals bound fg us env h = do
+    (vs, env1) <- demandOperands bound fg us env h
+    Right (map snd vs, env1)
 
   -- Build, range and reduction share the visit order and the original
   -- abnormal outcome, including its location and the heap at that point.
@@ -1100,64 +1225,12 @@ mutual
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VBits W64 Signed n], env1) =>
-                let sn = toSigned W64 n
-                in if sn <= 0 then
-                     let (a, h1) = allocArray [] h
-                     in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
-                   else
-                     let (a, h1) = allocArray (replicate (cast sn) (VBits W64 Signed 0)) h
-                     in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
+                case allocateSlots nd.ty (toSigned W64 n) of
+                  Left f => Left (OutFault f h)
+                  Right slots =>
+                    let (a, h1) = allocSlots slots h
+                    in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
               Right _ => Left (OutFault (FaultTypeError "alloc expects i64 count") h)
-          InstLoad =>
-            case demandVals nodeBound fg nd.src env h of
-              Left f => Left (OutFault f h)
-              Right ([VArray a LinearStorage, VBits W64 Signed idx], env1) =>
-                let si = toSigned W64 idx
-                in case lookup a h.arrays of
-                  Just (ArrLive _ slots) =>
-                    if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
-                    else case listGet (cast si) slots of
-                      Just (SlotVal v) => evalStmts fuel prog fg rest (setVal nd v env1) h
-                      Just SlotVacated => Left (OutFault (FaultVacatedSlotRead a (cast si)) h)
-                      Nothing => Left (OutFault (FaultOutOfBounds a si) h)
-                  Just ArrDead => Left (OutFault (FaultUseAfterFree a) h)
-                  Nothing => Left (OutFault (FaultMissingEntity ("arr@" ++ show a)) h)
-              Right ([VArray a LinearStorage], env1) =>
-                -- IORef 1-slot load
-                case lookup a h.arrays of
-                  Just (ArrLive _ (SlotVal v :: _)) => evalStmts fuel prog fg rest (setVal nd v env1) h
-                  _ => Left (OutFault (FaultUseAfterFree a) h)
-              Right _ => Left (OutFault (FaultTypeError "load expects mutable target") h)
-          InstStore =>
-            case demandVals nodeBound fg nd.src env h of
-              Left f => Left (OutFault f h)
-              Right ([VArray a LinearStorage, VBits W64 Signed idx, val], env1) =>
-                let si = toSigned W64 idx
-                in case lookup a h.arrays of
-                  Just (ArrLive rc slots) =>
-                    if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
-                    else case listSet (cast si) (SlotVal val) slots of
-                      Nothing => Left (OutFault (FaultOutOfBounds a si) h)
-                      Just slots' =>
-                        evalStmts fuel prog fg rest env1 ({ arrays := setAssoc a (ArrLive rc slots') h.arrays } h)
-                  Just ArrDead => Left (OutFault (FaultUseAfterFree a) h)
-                  Nothing => Left (OutFault (FaultMissingEntity ("arr@" ++ show a)) h)
-              Right ([VArray a LinearStorage, val], env1) =>
-                case lookup a h.arrays of
-                  Just (ArrLive rc (_ :: ss)) =>
-                    evalStmts fuel prog fg rest env1 ({ arrays := setAssoc a (ArrLive rc (SlotVal val :: ss)) h.arrays } h)
-                  _ => Left (OutFault (FaultUseAfterFree a) h)
-              Right _ => Left (OutFault (FaultTypeError "store expects mutable target") h)
-          InstExchange _ _ =>
-            case demandVals nodeBound fg nd.src env h of
-              Left f => Left (OutFault f h)
-              Right ([VArray a LinearStorage, VBits W64 Signed idx, val], env1) =>
-                let si = toSigned W64 idx
-                in if si < 0 then Left (OutFault (FaultOutOfBounds a si) h)
-                   else case exchangeSlot h a (cast si) val of
-                     Left f => Left (OutFault f h)
-                     Right (oldV, h1) => evalStmts fuel prog fg rest (setVal nd oldV env1) h1
-              Right _ => Left (OutFault (FaultTypeError "exchange expects (larr, i64, val)") h)
           InstArrayBuild rank bodyR => do
             Right (values, env1) <- pure (demandVals nodeBound fg nd.src env h)
               | Left f => Left (OutFault f h)
@@ -1312,16 +1385,17 @@ mutual
                 case evalRegion fuel prog callee callee.root vs [] h of
                   OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
                   other => Left other
-          _ => case demandVals nodeBound fg nd.src env h of
+          _ => case demandOperands nodeBound fg nd.src env h of
             Left f => Left (OutFault f h)
             Right (vs, env1) => case evalBinding nd vs h of
               Left f => Left (OutFault f h)
-              Right v => evalStmts fuel prog fg rest (setVal nd v env1) h
+              Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
 
   -- Only the enclosing activations survive. Simultaneous jump operands
   -- have already been read from the old environment.
   pruneEnvForRegion : FnGraph -> RegionId -> ValEnv -> ValEnv
-  pruneEnvForRegion fg rid = filter (\(_, home, _) => home /= rid && dominates fg.regions home rid)
+  pruneEnvForRegion fg rid =
+    filter (\(_, def, _) => let home = defHome def in home /= rid && dominates fg.regions home rid)
 
   evalRegion : Nat -> List FnGraph -> FnGraph -> RegionId -> List Val -> ValEnv -> Heap -> EvalOutcome
   evalRegion Z _ _ _ _ _ h = OutFault FaultOutOfFuel h
