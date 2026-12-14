@@ -1397,7 +1397,7 @@ checkUniquenessPromises : (m : UIRModule) ->
                           Either UniquenessRefusal ()
 checkUniquenessPromises m _ =
   if not (any (hasUniqueSumParam . (.params)) m.fns) then Right ()
-  else runST $ \s => do
+  else let demands = observeCalls m in runST $ \s => do
     let (names, size) = indexSlots m.fns
     up <- newSTNatMap {s} size
     down <- newSTNatMap size
@@ -1411,7 +1411,7 @@ checkUniquenessPromises m _ =
     fields <- newSTNatMap size
     outside <- newSTRef []
     let links = Links up down lost starts ends retains loans uses selected fields outside
-    forEachST m.fns (indexSupply (observeCalls m) names links)
+    forEachST m.fns (indexSupply demands names links)
     closeLoans links
     spread starts down
     spread ends up
