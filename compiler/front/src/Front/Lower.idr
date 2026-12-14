@@ -242,7 +242,7 @@ mutual
                         coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
-                    Right term@(_, _, builder) => do
+                    Right term@(_, builder) => do
                       case finishRoot term of
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
@@ -264,59 +264,50 @@ mutual
                  List (Either ClosedTerm Ty) -> List UOpId -> List (Term vs) ->
                  ({0 ws : Scope} -> LocalEnv ws -> Term ws -> List (Term ws) -> Core (Either FrontErr r)) ->
                  Core (Either FrontErr r)
-  feedPolyArgs _ env body [] _ acc k = k env body (reverse acc)
+  feedPolyArgs _ env body [] [] acc k = k env body (reverse acc)
   feedPolyArgs fc env body (Left sArg :: sp) rts acc k =
     feedPolyArgs fc env body sp rts (weakenClosed env sArg :: acc) k
   feedPolyArgs fc env body (Right rtTy :: sp) (u :: rts) acc k =
     let nm = MN (known Kx) 0 in
     feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (vRt u rtTy) env) (weaken body) sp rts
       (Local fc Nothing 0 First :: map weaken acc) k
-  feedPolyArgs fc env body (Right _ :: sp) [] acc k = feedPolyArgs fc env body sp [] acc k
+  feedPolyArgs fc _ _ _ _ _ _ = failE (refuse RefType fc
+    "polymorphic call operands do not match the specialized signature"
+    "ensure each runtime parameter has one argument")
 
   lowerPolySite : ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
   lowerPolySite key site mems = do
-    let rtTys = mapMaybe (\case Right t => Just t; Left _ => Nothing) site.paArgSpecs
-        params = (TSum site.paPolySid, Owned) :: map (\t => (t, Owned)) rtTys
-        (pIds, b0) = initFnBuilder site.paName params site.paRetTy
-        polyUid = fromMaybe 0 (getAt 0 pIds)
-        rtUids  = drop 1 pIds
-        (tagUid, b1) = emitTag polyUid b0
+    let info = site.function
+    let (polyUid :: rtUids, b0) = initFnBuilder info.mangledName info.paramTys info.retTy
+      | _ => failE (ErrIO ("missing closure argument for " ++ info.mangledName))
+    Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
     st0 <- get LSt
     put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
-      let (_, _, bd0) = enterSubRegion RgnSwitchArm [] b2 in
-      bindL (finishSubRegionM (InstCrash CrashPremiseFalse (fcToLoc site.paFc), [], bd0)) $ \(defArm, b3) =>
-      bindL (finishRootM (InstSwitch arms defArm, [tagUid], b3)) $ \fg => do
+      bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
+      bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
         st1 <- get LSt
-        put LSt ({ fnGraphs $= insert (cast site.paFnIdx) fg } st1)
+        put LSt ({ fnGraphs $= insert (cast info.fnIdx) fg } st1)
         ok ()
     where
-      projCaps : UOpId -> Nat -> Nat -> List Ty -> FnBuilder -> (List (UOpId, Ty), FnBuilder)
-      projCaps _ _ _ [] b = ([], b)
-      projCaps pUid cid idx (t :: ts) b =
-        let (u, b1) = emitField site.paPolySid cid idx t pUid b
-            (rs, b2) = projCaps pUid cid (S idx) ts b1
-        in ((u, t) :: rs, b2)
-
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
                   Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
       buildArms _ _ [] b = ok ([], b)
       buildArms pUid rtUids (m :: ms) b =
-        let (_, _, ba0) = enterSubRegion RgnSwitchArm [] b
-            (capVals, ba1) = projCaps pUid m.pmCtorId 0 m.pmCapTys ba0 in
+        bindL (pure (emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b))) $ \(capVals, ba1) =>
         peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
           feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
             bindL (lowerTail cbs m.pmFc armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
-                             (TargetReturn site.paRetTy) ba1) $ \term =>
+                             (TargetReturn site.function.retTy) ba1) $ \term =>
             bindL (finishSubRegionM term) $ \(armR, ba3) =>
-            bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtorId, armR) :: rest, bFin)
+            bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
   lowerPendingPolySites : LowerM ()
   lowerPendingPolySites = do
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.function.fnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -324,25 +315,25 @@ mutual
         bindL (lowerPolySite k s mems) $ \() => lowerPendingPolySites
 
 buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
-buildEntryWrapper fc mainInfo =
+buildEntryWrapper fc mainInfo = do
+  let [] = mainInfo.paramTys
+    | _ => failE (refuse RefProgram fc "entry point main requires runtime arguments"
+                     "define main as an IO action with no parameters")
   let (_, b0) = initFnBuilder "idris_main" [] TUnit
-      (callArgs, b0a) : (List UOpId, FnBuilder) = case mainInfo.paramTys of
-        [] => ([], b0)
-        _  => let (u, ba) = emitConst CUnit b0 in (replicate (length mainInfo.paramTys) u, ba)
-      (mUid, b1) = emitCall mainInfo.fnIdx mainInfo.mangledName mainInfo.retTy callArgs b0a
-  in case mainInfo.retTy of
-    TUnit => finishRootM (InstReturn, [mUid], b1)
+  Right (mUid, b1) <- pure (emitCall (fcToLoc fc) mainInfo [] b0) | Left err => failE err
+  case mainInfo.retTy of
+    TUnit => finishRootM (YieldValue mUid, b1)
     TClosure cid =>
       bindL (requireClosHandle fc cid) $ \h =>
         case h.argParams of
           [(TUnit, Owned)] =>
             let (wUid, b2) = emitConst CUnit b1 in
             bindL (emitApplyHandleM fc h mUid [wUid] b2) $ \(_, b3) =>
-              finishRootM (InstReturn, [wUid], b3)
+              finishRootM (YieldValue wUid, b3)
           _ => failE (refuse RefProgram fc
                         ("entry point main returned closure with non-IO parameter signature " ++ show h.argParams)
                         "give main the type IO ()")
-    _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (InstReturn, [uUnit], b2)
+    _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (YieldValue uUnit, b2)
 
 verifyAllFns : Bool -> IntMap FnGraph -> RustRegistry -> UIRModule -> Either FrontErr ()
 verifyAllFns trace fnGraphs imports mod =
@@ -486,7 +477,7 @@ resultGroups fc (TClosure cid) =
 resultGroups _ ty = ok ([], ty)
 
 finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM FnGraph
-finishExport _ [] value [] b = finishRootM (InstReturn, [value], b)
+finishExport _ [] value [] b = finishRootM (YieldValue value, b)
 finishExport _ [] _ _ _ = failE (ErrIO "unused library parameters")
 finishExport fc (h :: rest) value args b =
   let (xs, more) = splitAt (length h.argParams) args in
@@ -499,8 +490,8 @@ exportWrapper fc i info =
     let params = map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)
         (args, b0) = initFnBuilder (libraryRoot i) params ret
         (direct, trailing) = splitAt (length info.paramTys) args
-        (value, b1) = emitCall info.fnIdx info.mangledName info.retTy direct b0
-    in finishExport fc groups value trailing b1
+    in bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
+       finishExport fc groups value trailing b1
 
 otherExports : FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
 otherExports _ _ [] acc = ok (reverse acc)

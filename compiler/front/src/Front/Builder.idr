@@ -7,6 +7,7 @@
 ||| recipes together, unless it runs in isolation.
 module Front.Builder
 
+import Core.Name
 import Data.List
 import Front.Diag
 import public Front.Lower.Premise
@@ -15,6 +16,7 @@ import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.Bits
 import public UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
@@ -154,18 +156,26 @@ export
 lookupClosHandle : Nat -> ClosTable -> Maybe ClosHandle
 lookupClosHandle cid tbl = IntMap.lookup (cast cid) tbl.closSigs
 
-||| Witness that a `RegionKind` is valid for a nested sub-region (forbidding `RgnFnBody`).
+||| A specialization reserves its complete signature before lowering the
+||| body. Recursive and ordinary calls both use that reservation.
 public export
-data IsSubRegionKind : RegionKind -> Type where
-  SubJoin       : IsSubRegionKind RgnJoin
-  SubLoop       : IsSubRegionKind RgnLoop
-  SubSwitchArm  : IsSubRegionKind RgnSwitchArm
-  SubLambda     : IsSubRegionKind RgnLambda
-  SubMemo       : IsSubRegionKind RgnMemo
-  SubArrayBody  : IsSubRegionKind RgnArrayBody
-  SubRangeBody  : IsSubRegionKind RgnRangeBody
-  SubReduceBody : IsSubRegionKind RgnReduceBody
-  SubUpdateBody : IsSubRegionKind RgnUpdateBody
+record CtorInfo where
+  constructor MkCtorInfo
+  ctorSum      : Nat
+  ctorName     : Name
+  ctorId       : Nat
+  arity        : Nat
+  erasedPos    : List Bool
+  fieldTys     : List Ty
+  isImpossible : Bool
+
+public export
+record FnInfo where
+  constructor MkFnInfo
+  fnIdx       : Nat
+  mangledName : String
+  paramTys    : List (Ty, OwnershipMode)
+  retTy       : Ty
 
 ||| Structural region nesting / terminator / apply-arity error returned instead
 ||| of silently corrupting the graph.
@@ -173,27 +183,19 @@ public export
 data RegionError
   = ErrCloseAtRoot
   | ErrFinishWithOpenSub RegionId
-  | ErrNonTerminator Op
   | ErrUntrustedUnreachable
-  | ErrApplyArityMismatch Nat Nat Nat
-
-public export
-Eq RegionError where
-  ErrCloseAtRoot                == ErrCloseAtRoot                = True
-  ErrFinishWithOpenSub a        == ErrFinishWithOpenSub b        = a == b
-  ErrNonTerminator a            == ErrNonTerminator b            = a == b
-  ErrUntrustedUnreachable       == ErrUntrustedUnreachable       = True
-  ErrApplyArityMismatch c1 e1 g1 == ErrApplyArityMismatch c2 e2 g2 = c1 == c2 && e1 == e2 && g1 == g2
-  _                             == _                             = False
+  | ErrMissingValue UOpId
+  | ErrSignature String (List Ty) (List Ty)
+  | ErrBinding String
 
 public export
 Show RegionError where
   show ErrCloseAtRoot = "finishSubRegion called at root region (unbalanced open/close)"
   show (ErrFinishWithOpenSub rid) = "finishRoot called with unclosed sub-region r" ++ show rid
-  show (ErrNonTerminator op) = "region terminator requires a RoleTerm op, got " ++ show op
-  show ErrUntrustedUnreachable = "untrusted InstUnreachable False is forbidden as a region terminator"
-  show (ErrApplyArityMismatch cid expN gotN) =
-    "closure apply clos#" ++ show cid ++ " expected " ++ show expN ++ " arg(s), got " ++ show gotN
+  show ErrUntrustedUnreachable = "a non-returning exit must immediately follow a terminating call"
+  show (ErrMissingValue uid) = "value v" ++ show uid ++ " is not in scope"
+  show (ErrSignature name want got) = name ++ " expected " ++ show want ++ ", got " ++ show got
+  show (ErrBinding msg) = msg
 
 data LocalDef = Input BlockArg | Defined UOpNode
 
@@ -208,18 +210,26 @@ bindingTy (Defined nd) = nd.ty
 record OpenRegion where
   constructor MkOpenRegion
   rgnId     : RegionId
+  result    : Ty
   args      : List BlockArg
-  spineRev  : List SpineItem
+  stepsRev  : List UOpId
   bindings  : IntMap LocalDef
   scopes    : ScopedTable
 
-data Parents = AtRoot | InSub RegionKind OpenRegion Parents
+data Body = Arm | LambdaBody ClosHandle (List UOpId) | MemoBody Ty (List UOpId) | FillBody UOpId
+
+bodyKind : Body -> RegionKind
+bodyKind Arm = RgnSwitchArm
+bodyKind (LambdaBody _ _) = RgnLambda
+bodyKind (MemoBody _ _) = RgnMemo
+bodyKind (FillBody _) = RgnRangeBody
+
+data Parents = AtRoot | InSub Body OpenRegion Parents
 
 export
 record FnBuilder where
   constructor MkFnBuilder
   fnName          : String
-  fnRetTy         : Ty
   nextNode        : UOpId
   nextRgn         : RegionId
   nodesRev        : List UOpNode
@@ -242,11 +252,11 @@ sitesFor fn b sites = foldl (\acc, (u, site) => (fn, u, site) :: acc) sites b.or
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
-openRegion : RegionId -> List (Ty, OwnershipMode) -> UOpId ->
+openRegion : RegionId -> Ty -> List (Ty, OwnershipMode) -> UOpId ->
              IntMap LocalDef -> ScopedTable -> (OpenRegion, UOpId)
-openRegion rid params start outer scopes =
+openRegion rid result params start outer scopes =
   let (args, next, env) = bindArgs params start outer
-  in (MkOpenRegion rid args [] env scopes, next)
+  in (MkOpenRegion rid result args [] env scopes, next)
   where
     bindArgs : List (Ty, OwnershipMode) -> UOpId -> IntMap LocalDef ->
                (List BlockArg, UOpId, IntMap LocalDef)
@@ -259,8 +269,8 @@ openRegion rid params start outer scopes =
 export
 initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
 initFnBuilder name params retTy =
-  let (root, next) = openRegion 0 params 0 IntMap.empty [[]]
-  in (map argId root.args, MkFnBuilder name retTy next 1 [] [] root AtRoot [])
+  let (root, next) = openRegion 0 retTy params 0 IntMap.empty [[]]
+  in (map argId root.args, MkFnBuilder name next 1 [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
 binding b uid = do
@@ -272,62 +282,130 @@ export
 tyOfNode : FnBuilder -> UOpId -> Maybe Ty
 tyOfNode b uid = bindingTy <$> binding b uid
 
-export
-enterSubRegion : (kind : RegionKind) -> {auto 0 _ : IsSubRegionKind kind} ->
-                 List (Ty, OwnershipMode) -> FnBuilder -> (RegionId, List UOpId, FnBuilder)
-enterSubRegion kind params b =
+operandTypes : FnBuilder -> List UOpId -> Either RegionError (List Ty)
+operandTypes b = traverse (\u => maybe (Left (ErrMissingValue u)) Right (tyOfNode b u))
+
+badOperand : Loc -> String -> FrontErr
+badOperand loc msg = ErrDiag (MkDiag RefType msg loc "check the primitive's operands and their types")
+
+atSite : Loc -> Either RegionError a -> Either FrontErr a
+atSite loc = either (Left . badOperand loc . show) Right
+
+enter : Body -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
+enter body ret params b =
   let rid = b.nextRgn
-      (env, scopes) = if isIsolatedKind kind then (IntMap.empty, [[]])
+      (env, scopes) = if isIsolatedKind (bodyKind body) then (IntMap.empty, [[]])
                         else (b.current.bindings, pushScope b.current.scopes)
-      (sub, next) = openRegion rid params b.nextNode env scopes
-  in (rid, map argId sub.args, { nextRgn := S rid, nextNode := next, current := sub
-                             , parents := InSub kind b.current b.parents } b)
+      (sub, next) = openRegion rid ret params b.nextNode env scopes
+  in (map argId sub.args, { nextRgn := S rid, nextNode := next, current := sub
+                          , parents := InSub body b.current b.parents } b)
+
+export
+enterArm : FnBuilder -> FnBuilder
+enterArm b = snd (enter Arm b.current.result [] b)
+
+-- Resolve the environment before entering isolation. The same captures
+-- that determine the parameter types will be stored when the body closes.
+enterCaptured : Loc -> (List UOpId -> Body) -> Ty -> List (Ty, OwnershipMode) ->
+                List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+enterCaptured loc body ret params captures b = atSite loc $ do
+  let (ids, expected) = unzip captures
+  actual <- operandTypes b ids
+  unless (actual == expected) $ Left (ErrSignature "captures" expected actual)
+  pure (enter (body ids) ret (params ++ map (\ty => (ty, Owned)) actual) b)
+
+export
+enterLambda : Loc -> ClosHandle -> List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+enterLambda loc h = enterCaptured loc (LambdaBody h) h.retTy h.argParams
+
+export
+enterMemo : Loc -> Ty -> List (UOpId, Ty) -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+enterMemo loc ty = enterCaptured loc (MemoBody ty) ty []
+
+export
+enterFill : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+enterFill loc extent b = atSite loc $ do
+  [TInt W64 Signed] <- operandTypes b [extent] | ts => Left (ErrSignature "range" [TInt W64 Signed] ts)
+  let ([idx], b') = enter (FillBody extent) TUnit [(TInt W64 Signed, Borrow)] b
+    | _ => Left (ErrBinding "missing range index")
+  pure (idx, b')
+
+-- A tail call carries the reserved signature until the actual result
+-- destination and all its arguments can be checked together.
+public export
+data RegionExit
+  = YieldValue UOpId
+  | BranchOn UOpId (List (Integer, RegionId)) RegionId
+  | TailTo FnInfo (List UOpId)
+  | CrashAt CrashCause Loc
+  | CrashMessage Loc UOpId
+  | AfterExit
 
 public export
 RegionEnd : Type
-RegionEnd = (Instruction, List UOpId, FnBuilder)
+RegionEnd = (RegionExit, FnBuilder)
 
-validateTerm : Instruction -> Either RegionError ()
-validateTerm (InstUnreachable False) = Left ErrUntrustedUnreachable
-validateTerm ins =
-  let op = instructionOp ins in
-  if opRole op == RoleTerm then Right () else Left (ErrNonTerminator op)
+checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> String -> Either RegionError ()
+checkedCall b info ids ret kind = do
+  ts <- operandTypes b ids
+  let sig = MkFnSig info.mangledName info.paramTys info.retTy
+      targets = Specialized (\i => if i == info.fnIdx then Just sig else Nothing)
+  either (Left . ErrBinding . show) Right
+    (checkCall targets b.nextNode info.fnIdx info.mangledName ts (Just ret) kind)
+
+terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
+terminal exit b =
+  let uid = b.nextNode; home = b.current.rgnId in case exit of
+    YieldValue u => do
+      ty <- operandTypes b [u]
+      unless (ty == [b.current.result]) $ Left (ErrSignature "return" [b.current.result] ty)
+      pure (mkTermNode uid 0 TUnit home [u] InstReturn).node
+    BranchOn u arms def => do
+      [t] <- operandTypes b [u] | _ => Left (ErrMissingValue u)
+      unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
+      pure (mkTermNode uid 0 TUnit home [u] (InstSwitch arms def)).node
+    TailTo info args => do
+      checkedCall b info args b.current.result "tail call"
+      pure (mkTermNode uid 0 TUnit home args (InstTailCall info.fnIdx info.mangledName)).node
+    CrashAt cause loc => Right (mkTermNode uid 0 TUnit home [] (InstCrash cause loc)).node
+    CrashMessage loc u => do
+      [TStr] <- operandTypes b [u] | ts => Left (ErrSignature "crash message" [TStr] ts)
+      pure (mkTermNode uid 0 TUnit home [u] (InstCrash CrashUserMessage loc)).node
+    AfterExit => do
+      step :: _ <- pure b.current.stepsRev | _ => Left ErrUntrustedUnreachable
+      Just (Defined nd) <- pure (binding b step) | _ => Left ErrUntrustedUnreachable
+      InstExtCall sid nm <- pure nd.instr | _ => Left ErrUntrustedUnreachable
+      unless (resolveBuiltinSym sid nm == Just SymExit) $ Left ErrUntrustedUnreachable
+      pure (mkTermNode uid 0 TUnit home [] (InstUnreachable True)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
-seal r parent kind term =
-  regionFromSpine r.rgnId parent kind r.args (reverse r.spineRev) term
+seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
 
-declare : RegionKind -> RegionId -> OpenRegion -> OpenRegion
-declare kind rid parent =
-  if kind == RgnJoin || kind == RgnLoop
-     then { spineRev $= (Declare rid ::) } parent
-     else parent
+close : RegionEnd -> Either RegionError (Body, RegionId, FnBuilder)
+close (exit, b) = do
+  InSub body parent rest <- pure b.parents | AtRoot => Left ErrCloseAtRoot
+  nd <- terminal exit b
+  let sub = b.current
+      sealed = seal sub (Just parent.rgnId) (bodyKind body) b.nextNode
+  Right (body, sub.rgnId, { finishedRgnsRev $= (sealed ::), nodesRev $= (nd ::)
+                          , nextNode $= S, parents := rest, current := parent } b)
 
 export
 finishSubRegion : RegionEnd -> Either RegionError (RegionId, FnBuilder)
-finishSubRegion (term, termSrcs, b) = do
-  validateTerm term
-  case b.parents of
-    AtRoot => Left ErrCloseAtRoot
-    InSub kind parent rest =>
-      let sub = b.current
-          nd = MkUOpNode b.nextNode 0 TUnit sub.rgnId termSrcs term
-          sealed = seal sub (Just parent.rgnId) kind b.nextNode
-      in Right (sub.rgnId, { finishedRgnsRev $= (sealed ::), nodesRev $= (nd ::)
-                           , nextNode $= S, parents := rest
-                           , current := declare kind sub.rgnId parent } b)
+finishSubRegion term = do
+  (Arm, rid, b) <- close term | _ => Left (ErrBinding "expected switch arm")
+  pure (rid, b)
 
 export
 finishRoot : RegionEnd -> Either RegionError FnGraph
-finishRoot (term, termSrcs, b) = do
-  validateTerm term
+finishRoot (exit, b) = do
   case b.parents of
     InSub _ _ _ => Left (ErrFinishWithOpenSub b.current.rgnId)
-    AtRoot =>
+    AtRoot => do
+      nd <- terminal exit b
       let root = b.current
-          nd = MkUOpNode b.nextNode 0 TUnit root.rgnId termSrcs term
           sealed = seal root Nothing RgnFnBody b.nextNode
-      in Right (MkFnGraph b.fnName b.fnRetTy root.rgnId
+      Right (MkFnGraph b.fnName root.result root.rgnId
                   (reverse (nd :: b.nodesRev)) (reverse (sealed :: b.finishedRgnsRev)))
 
 define : UOpNode -> OpenRegion -> FnBuilder -> (UOpId, FnBuilder)
@@ -345,20 +423,31 @@ emitPure key b =
 emitStmt : Instruction -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
   let nd = MkUOpNode b.nextNode 0 ty b.current.rgnId srcs ins
-  in define nd ({ spineRev $= (Execute b.nextNode ::) } b.current) b
+  in define nd ({ stepsRev $= (b.nextNode ::) } b.current) b
+
+export
+finishBody : Loc -> RegionEnd -> Either FrontErr (UOpId, FnBuilder)
+finishBody loc end = do
+  (body, rid, b) <- atSite loc (close end)
+  case body of
+    Arm => Left (badOperand loc "expected a binding body")
+    LambdaBody h caps => Right (emitStmt (InstLambda h.closId rid) (TClosure h.closId) caps b)
+    MemoBody ty caps => Right (emitStmt (InstMemoDelay (null caps) rid) (TMemo ty) caps b)
+    FillBody extent => Right (emitStmt (InstRange AxisLoop rid) TUnit [extent] b)
 
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
 emitConst CEmptyBuilder = emitStmt (InstConst CEmptyBuilder) TBuilder []
 emitConst cv            = emitPure (PKConst cv)
 
-badOperand : Loc -> String -> FrontErr
-badOperand loc msg = ErrDiag (MkDiag RefType msg loc "check the primitive's operands and their types")
-
 resolveOperand : Loc -> FnBuilder -> UOpId -> Either FrontErr LocalDef
 resolveOperand loc b uid = case binding b uid of
   Just val => Right val
   Nothing => Left (badOperand loc ("value v" ++ show uid ++ " is not available in " ++ b.fnName))
+
+export
+operandTy : Loc -> FnBuilder -> UOpId -> Either FrontErr Ty
+operandTy loc b uid = bindingTy <$> resolveOperand loc b uid
 
 -- A literal or the result of the very same unary check carries its own
 -- evidence. No fact is attached to the unchecked source of the guard.
@@ -448,86 +537,140 @@ emitWhere loc c t f b = do
     else Right $ if isManagedTy ty then emitStmt InstWhere ty [c,t,f] b
                  else emitPure (PKWhere ty c t f) b
 
-export
-emitField : Nat -> Nat -> Nat -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitField sid cid fidx fty cell = emitStmt (InstField sid cid fidx) fty [cell]
+checkCell : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr ()
+checkCell loc ci cell b = do
+  ty <- operandTy loc b cell
+  unless (ty == TSum ci.ctorSum && not ci.isImpossible) $
+    Left (badOperand loc ("cannot project " ++ show ci.ctorName ++ " from " ++ show ty))
 
 export
-emitTag : UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitTag cell = emitStmt InstTag (TInt W32 Unsigned) [cell]
+emitField : Loc -> CtorInfo -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitField loc ci i cell b = do
+  checkCell loc ci cell b
+  t :: _ <- pure (drop i ci.fieldTys)
+    | [] => Left (badOperand loc ("missing field " ++ show i ++ " of " ++ show ci.ctorName))
+  Right (emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] b)
+
+-- Bulk projection consumes the layout once, including for large closure environments.
+export
+emitFields : Loc -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (List (UOpId, Ty), FnBuilder)
+emitFields loc ci cell b = do
+  checkCell loc ci cell b
+  Right (go 0 ci.fieldTys b)
+  where
+    go : Nat -> List Ty -> FnBuilder -> (List (UOpId, Ty), FnBuilder)
+    go _ [] st = ([], st)
+    go i (t :: ts) st =
+      let (u, st1) = emitStmt (InstField ci.ctorSum ci.ctorId i) t [cell] st
+          (us, st2) = go (S i) ts st1
+      in ((u, t) :: us, st2)
 
 export
-emitCon : Nat -> Nat -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitCon sid cid []     = emitConst (CAtom sid cid)
-emitCon sid cid fields = emitStmt (InstCon sid cid 0) (TSum sid) fields
+emitTag : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitTag loc cell b = do
+  TSum _ <- operandTy loc b cell | t => Left (badOperand loc ("tag of " ++ show t))
+  Right (emitStmt InstTag (TInt W32 Unsigned) [cell] b)
 
 export
-emitCall : Nat -> String -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitCall fnIdx fnName = emitStmt (InstCall fnIdx fnName)
+emitCon : Loc -> CtorInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitCon loc ci fields b = do
+  when ci.isImpossible $ Left (badOperand loc ("impossible constructor " ++ show ci.ctorName))
+  ts <- atSite loc (operandTypes b fields)
+  unless (ts == ci.fieldTys) $ atSite loc (Left (ErrSignature (show ci.ctorName) ci.fieldTys ts))
+  Right $ case fields of
+    [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
+    _  => emitStmt (InstCon ci.ctorSum ci.ctorId 0) (TSum ci.ctorSum) fields b
 
 export
-emitCoreExt : ExtSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitCoreExt sym = emitStmt (InstExtCall sym.symId sym.name) sym.ret
+emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitCall loc info args b = do
+  atSite loc (checkedCall b info args info.retTy "call")
+  pure (emitStmt (InstCall info.fnIdx info.mangledName) info.retTy args b)
+
+emitExternal : Loc -> RustRegistry -> Nat -> String -> Ty -> List UOpId -> FnBuilder ->
+               Either FrontErr (UOpId, FnBuilder)
+emitExternal loc imports sid name ret ids b = do
+  ts <- atSite loc (operandTypes b ids)
+  Right () <- pure (checkExternal imports sid name ts ret) | Left e => Left (badOperand loc e)
+  pure (emitStmt (InstExtCall sid name) ret ids b)
 
 export
-emitImport : RustLeaf -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitImport leaf = emitStmt (InstExtCall rustImportId leaf.callKey) leaf.result
+emitBuiltin : Loc -> BuiltinSym -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitBuiltin loc bs =
+  let s = builtinExtSym bs
+      ret = case s.ret of THandle => ti64; t => t
+  in emitExternal loc noImports s.symId s.name ret
 
 export
-emitRangeStmt : AxisKind -> UOpId -> RegionId -> FnBuilder -> (UOpId, FnBuilder)
-emitRangeStmt axis ext bodyR = emitStmt (InstRange axis bodyR) TUnit [ext]
+emitImport : Loc -> RustRegistry -> RustLeaf -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitImport loc imports leaf = emitExternal loc imports rustImportId leaf.callKey leaf.result
 
 export
-emitAllocStmt : AllocKind -> UOpId -> Ty -> FnBuilder -> (UOpId, FnBuilder)
-emitAllocStmt kind cnt resTy = emitStmt (InstAlloc kind) resTy [cnt]
+emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitAllocStmt loc cnt ty b = do
+  kind <- case ty of
+    TBuffer => Right AllocBuffer
+    TIORef _ => Right AllocIORef
+    TIOArray _ => Right AllocIOArray
+    _ => Left (badOperand loc ("unsupported allocation of " ++ show ty))
+  ts <- atSite loc (operandTypes b [cnt])
+  unless (allocTypesOk kind ts ty) $ Left (badOperand loc "allocation expects an i64 count")
+  pure (emitStmt (InstAlloc kind) ty [cnt] b)
+
+access : Loc -> Instruction -> Ty -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+access loc op ty ids b = do
+  ts <- atSite loc (operandTypes b ids)
+  Just _ <- pure (viewBufferAccess op ty (zip ts ids))
+    | Nothing => Left (badOperand loc ("invalid " ++ show (instructionOp op) ++ " on " ++ show ts ++ " returning " ++ show ty))
+  pure (emitStmt op ty ids b)
 
 export
-emitLoadRef : LoadMode -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitLoadRef mode ty ref = emitStmt (InstLoad mode) ty [ref]
+emitLoadRef : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitLoadRef loc ref b = do
+  Just (TIORef ty) <- pure (tyOfNode b ref) | _ => Left (badOperand loc "expected a reference")
+  access loc (InstLoad LoadBorrow) ty [ref] b
 
 export
-emitLoadBytes : Ty -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitLoadBytes ty buf off = emitStmt (InstLoad LoadUnalignedBytes) ty [buf, off]
+emitLoadBytes : Loc -> Ty -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitLoadBytes loc ty buf off = access loc (InstLoad LoadUnalignedBytes) ty [buf, off]
 
 export
-emitStoreRef : StoreMode -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitStoreRef mode ref val = emitStmt (InstStore mode) TUnit [ref, val]
+emitStoreRef : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitStoreRef loc ref val = access loc (InstStore StoreRaw) TUnit [ref, val]
 
 export
-emitStoreBytes : UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitStoreBytes buf off val = emitStmt (InstStore StoreUnalignedBytes) TUnit [buf, off, val]
+emitStoreBytes : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitStoreBytes loc buf off val = access loc (InstStore StoreUnalignedBytes) TUnit [buf, off, val]
 
 ||| Initialization loops use the same extent for allocation and iteration.
 export
-emitArrayFill : UOpId -> UOpId -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitArrayFill arr idx val = emitStmt (InstStore StoreRaw) TUnit [arr, idx, val]
+emitArrayFill : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitArrayFill loc arr idx val = access loc (InstStore StoreRaw) TUnit [arr, idx, val]
 
 ||| A checked operation cannot carry its guarded offset into another region
 ||| or supply a different backing array for a subsequent store.
 public export
-data ArrayAccess = ReadSlot Ty | WriteSlot UOpId | ExchangeSlot Ty UOpId | SwapSlots Ty UOpId
+data ArrayAccess = ReadSlot | WriteSlot UOpId | ExchangeSlot UOpId | SwapSlots UOpId
 
 export
 emitArrayAccess : Loc -> UOpId -> UOpId -> ArrayAccess -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitArrayAccess loc arr i op b = do
-  let (len, b1) = emitCoreExt (builtinExtSym SymIoArrayLen) [arr] b
-      check = \idx => emitGuardVal GuardInBounds CrashIndexOutOfBounds loc idx [len]
-      load = \ty, idx => emitStmt (InstLoad LoadBorrow) ty [arr, idx]
+  Just (TIOArray ty) <- pure (tyOfNode b arr) | _ => Left (badOperand loc "expected an IO array")
+  (len, b1) <- emitBuiltin loc SymIoArrayLen [arr] b
+  let check = \idx => emitGuardVal GuardInBounds CrashIndexOutOfBounds loc idx [len]
+      load = \idx => access loc (InstLoad LoadBorrow) ty [arr, idx]
   (x, b2) <- check i b1
   case op of
-    ReadSlot ty => Right (load ty x b2)
-    WriteSlot val => Right (emitArrayFill arr x val b2)
-    ExchangeSlot ty val => Right (emitStmt (InstExchange ScopeDevice CacheDefault) ty [arr, x, val] b2)
-    SwapSlots ty j => do
+    ReadSlot => load x b2
+    WriteSlot val => emitArrayFill loc arr x val b2
+    ExchangeSlot val => access loc (InstExchange ScopeDevice CacheDefault) ty [arr, x, val] b2
+    SwapSlots j => do
       (y, b3) <- check j b2
-      let (a, b4) = load ty x b3
-          (v, b5) = load ty y b4
-          (_, b6) = emitArrayFill arr x v b5
-      Right (arr, snd (emitArrayFill arr y a b6))
-
-export
-emitLambdaHandle : ClosHandle -> RegionId -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitLambdaHandle h lamR caps = emitStmt (InstLambda h.closId lamR) (TClosure h.closId) caps
+      (a, b4) <- load x b3
+      (v, b5) <- load y b4
+      (_, b6) <- emitArrayFill loc arr x v b5
+      (_, b7) <- emitArrayFill loc arr y a b6
+      Right (arr, b7)
 
 export
 data CallbackArg = ExistingClosure UOpId | FreshClosure UOpId
@@ -556,29 +699,23 @@ callbackMode (FreshClosure _)    = Owned
 
 export
 emitApplyHandle : ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either RegionError (UOpId, FnBuilder)
-emitApplyHandle h clos args b =
-  let expN = length h.argParams
-      gotN = length args
-  in if gotN == expN
-       then Right (emitStmt InstApply h.retTy (clos :: args) b)
-       else Left (ErrApplyArityMismatch h.closId expN gotN)
+emitApplyHandle h clos args b = do
+  let ids = clos :: args
+      expected = TClosure h.closId :: h.argTys
+  actual <- operandTypes b ids
+  if expected == actual then Right (emitStmt InstApply h.retTy ids b)
+    else Left (ErrSignature ("closure application #" ++ show h.closId) expected actual)
 
 export
-emitMemoDelayStmt : Ty -> Bool -> RegionId -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitMemoDelayStmt resTy isCaf memoR = emitStmt (InstMemoDelay isCaf memoR) (TMemo resTy)
-
-export
-emitMemoForceStmt : MemoMode -> Loc -> Ty -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitMemoForceStmt mode loc resTy thunk = emitStmt (InstMemoForce mode loc) resTy [thunk]
+emitMemoForce : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, Ty, FnBuilder)
+emitMemoForce loc thunk b = do
+  Just (TMemo ty) <- pure (tyOfNode b thunk) | _ => Left (badOperand loc "force expects a delayed value")
+  let (u, next) = emitStmt (InstMemoForce MemoShared loc) ty [thunk] b
+  pure (u, ty, next)
 
 public export
-data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetJoin RegionId Ty | TargetIOReturn Ty
+data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetIOReturn Ty
 
 public export
 targetTy : LowerTarget -> Ty
-targetTy (TargetReturn t) = t; targetTy (TargetSubReturn t) = t; targetTy (TargetJoin _ t) = t; targetTy (TargetIOReturn t) = t
-
-public export
-terminateWith : LowerTarget -> UOpId -> FnBuilder -> RegionEnd
-terminateWith (TargetJoin jr _) uid b = (InstJump jr, [uid], b)
-terminateWith _ uid b                 = (InstReturn, [uid], b)
+targetTy (TargetReturn t) = t; targetTy (TargetSubReturn t) = t; targetTy (TargetIOReturn t) = t

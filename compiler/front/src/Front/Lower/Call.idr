@@ -72,7 +72,7 @@ coerceUnionVal fc uid actTy expTy b0 =
         Just es =>
           if es.isUnion
             then case unionMember actTy es of
-                   Just ci => ok (emitCon expSid ci.ctorId (if actTy == TUnit then [] else [uid]) b0)
+                   Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
                    Nothing => tryProject
             else tryProject
         Nothing => tryProject
@@ -90,7 +90,7 @@ coerceUnionVal fc uid actTy expTy b0 =
           Just as =>
             if as.isUnion
               then case unionMember expTy as of
-                     Just ci => ok (emitField actSid ci.ctorId 0 expTy uid b0)
+                     Just ci => pure (emitField (fcToLoc fc) ci 0 uid b0)
                      Nothing => mismatch
               else mismatch
           Nothing => mismatch
@@ -195,11 +195,12 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
           Nothing => do
             let fnIdx = st1.nextFn
                 nm    = "__idris_poly_apply_" ++ show sid ++ "__f" ++ show fnIdx
-                s     = MkPolyApplySite fnIdx nm sid fc argSpecs retTy 0
+                params = (TSum sid, Owned) :: map (\(_, t) => (t, Owned)) rtExprs
+                s     = MkPolyApplySite (MkFnInfo fnIdx nm params retTy) sid fc argSpecs 0
             put LSt ({ nextFn := S fnIdx, polySites $= insert key s } st1)
             pure s
         bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>
-          let (resUid, b2) = emitCall site.paFnIdx site.paName retTy (curUid :: rtUids) b1 in
+          bindL (pure (emitCall (fcToLoc fc) site.function (curUid :: rtUids) b1)) $ \(resUid, b2) =>
           if isNil extraArgs then ok (resUid, retTy, b2)
           else applyClosureArgs cb fc lenv resUid retTy (Just remRetTy) extraArgs b2
 applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
@@ -257,8 +258,9 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
       emitConstCoerce cv ty = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u ty expTy b1
       succOf : Term vars -> Core (Either FrontErr (UOpId, FnBuilder))
       succOf nTm = bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-        let (one, b2) = emitConst (CBig 1) b1; (res, b3) = emitCoreExt symBigAdd [nU, one] b2
-        in coerceUnionVal fc res TBig expTy b3
+        let (one, b2) = emitConst (CBig 1) b1 in
+        bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [nU, one] b2)) $ \(res, b3) =>
+          coerceUnionVal fc res TBig expTy b3
       partialCtor : Core (Either FrontErr (UOpId, FnBuilder))
       partialCtor = lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
   case classifyDataCon fullN of
@@ -287,7 +289,7 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                          case (innerTy, unionMember innerTy sinfo) of
                            (TSum _, Just uci) =>
                              bindL (lowerDataCon cb fc dconName tag arity args lenv innerTy b0) $ \(innerU, b1) =>
-                               ok (emitCon sid uci.ctorId [innerU] b1)
+                               pure (emitCon (fcToLoc fc) uci [innerU] b1)
                            _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
                                         "ensure the constructor has a concrete result type")
                    else case find (\ci => ci.ctorName == fullN && not ci.isImpossible) sinfo.ctors of
@@ -296,7 +298,7 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                          | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
                                         "check the constructor arguments and erased parameters")
                        bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
-                         ok (emitCon sid ci.ctorId fUids b1)
+                         pure (emitCon (fcToLoc fc) ci fUids b1)
                      Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
                                          "check constructor declaration and type arguments")
            TUnit => do
@@ -318,13 +320,16 @@ lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
     if isUserSite st.userMods st.inUserCode fc
       then failE (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset" "remove believe_me from the program")
       else if expTy == TUnit then ok (emitConst CUnit b0)
-      else case reverse args of (v :: _) => cb.cbLowerExpr fc lenv v expTy b0; [] => ok (emitConst CUnit b0)
+      else case reverse args of
+             (v :: _) => cb.cbLowerExpr fc lenv v expTy b0
+             [] => failE (refuse RefPrimitive fc "primitive value operand is missing" "supply a runtime value")
   Crash => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
   _ => if length args < arity
          then lowerPartialApp cb fc Func fullN arity args lenv expTy b0
          else bindL (lowerExprListH cb fc lenv (zip args (primArgTys pfn)) b0) $ \(aUids, b1) =>
                 bindL (pure (lowerPrimValue fc pfn aUids b1)) $ \(u, b2) =>
-                  coerceUnionVal fc u (fromMaybe expTy (tyOfNode b2 u)) expTy b2
+                bindL (pure (operandTy (fcToLoc fc) b2 u)) $ \ty =>
+                  coerceUnionVal fc u ty expTy b2
 
 -- Match the elaborated declaration, including its World binder. An
 -- external name on its own never authorizes a calling convention.
@@ -351,16 +356,16 @@ rustSignature tys ret raw = do
 
 -- A prefix view can be shorter than the allocation. Pass precisely the
 -- witnessed extent after checking the empty range at that offset.
-rustArgs : Nat -> Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
-rustArgs sid loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
+rustArgs : Maybe CtorInfo -> Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+rustArgs (Just ci) loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
   let (zero, b1) = emitConst (CBits W64 Signed 0) b
-  (raw, checked, b2) <- bufCheckRange sid loc buf n zero b1
-  (tail, b3) <- rustArgs sid loc ts us b2
+  (raw, checked, b2) <- bufCheckRange ci loc buf n zero b1
+  (tail, b3) <- rustArgs (Just ci) loc ts us b2
   Right (raw :: checked :: tail, b3)
 rustArgs _ loc (TBuffer :: _) _ _ =
   Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int length"))
-rustArgs sid loc (_ :: ts) (u :: us) b = do
-  (tail, b1) <- rustArgs sid loc ts us b
+rustArgs buf loc (_ :: ts) (u :: us) b = do
+  (tail, b1) <- rustArgs buf loc ts us b
   Right (u :: tail, b1)
 rustArgs _ _ [] [] b = Right ([], b)
 rustArgs _ loc _ _ _ =
@@ -380,11 +385,13 @@ lowerRust cb fc name decl args lenv expTy b = do
   if not matches || (length args /= n && not world) || (world && expTy /= leaf.result)
     then failE (refuse RefForeign fc ("Rust signature mismatch for " ++ show name)
                  "use the generated primitive at its declared type and arity")
-    else bindL (if elem TBuffer leaf.operands then ensureBufSumId else ok 0) $ \sid =>
-      let tys = map (\t => if t == TBuffer then TSum sid else t) leaf.operands
+    else bindL (if elem TBuffer leaf.operands then map Just <$> ensureBufCtor else ok Nothing) $ \buf =>
+      let tys = case buf of
+                  Just ci => map (\t => if t == TBuffer then TSum ci.ctorSum else t) leaf.operands
+                  Nothing => leaf.operands
           emit = \us, builder => do
-            (actual, next) <- rustArgs sid (crashLoc st fc) leaf.operands us builder
-            Right (emitImport leaf actual next)
+            (actual, next) <- rustArgs buf (crashLoc st fc) leaf.operands us builder
+            emitImport (crashLoc st fc) st.rustImports leaf actual next
       in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
 
 -- Only the two declared process services can cross this boundary. A
@@ -456,8 +463,8 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                                 pure (if fnInfo.retTy /= TBig && isUserFC st.userMods fc
                                         then rememberResult (Transport (fcToLoc fc)) raw else raw)
                               Nothing => noteTransport gdef callArgs lenv raw
-                      let (resUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
-                          checked = case mUntrustedRw of
+                      Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids b1) | Left err => failE err
+                      let checked = case mUntrustedRw of
                                       Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
                                       Nothing  => ok (resUid, b2)
                       bindL checked $ \(chkUid, b3) =>

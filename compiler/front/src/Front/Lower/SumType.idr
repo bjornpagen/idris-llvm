@@ -190,8 +190,8 @@ mutual
                   Just sid => ok (TSum sid)
                   Nothing => do
                     let sid = st.nextSum
-                    let mkC = \cid, t => if t == TUnit then MkCtorInfo fullN cid 0 [] [] False
-                                         else MkCtorInfo fullN cid 1 [False] [t] False
+                    let mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
+                                         else MkCtorInfo sid fullN cid 1 [False] [t] False
                     let cInfos = zipWith mkC [0 .. length uniq] uniq
                     put LSt ({ nextSum := S sid
                              , sumIdMap $= insert key sid
@@ -254,24 +254,26 @@ mutual
                    Right fTy => cont False (Just fTy)
       _ => ok ([], [])
 
-  lowerCtors : FC -> NatSet -> List ClosedTerm -> Nat -> List Name -> LowerM (List CtorInfo)
-  lowerCtors _ _ _ _ [] = ok []
-  lowerCtors fc paramPos tyArgs cid (cn :: cns) = do
+  lowerCtors : FC -> Nat -> NatSet -> List ClosedTerm -> Nat -> List Name -> LowerM (List CtorInfo)
+  lowerCtors _ _ _ _ _ [] = ok []
+  lowerCtors fc sid paramPos tyArgs cid (cn :: cns) = do
     defs <- get Ctxt
     fullC <- toFullNames cn
     Just cdef <- lookupCtxtExact fullC defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("missing constructor " ++ show fullC)
                             "ensure all imported data constructors are available")
-    let ar = case cdef.definition of DCon _ a _ => a; _ => 0
+    let DCon _ ar _ = cdef.definition
+      | _ => failE (refuse RefType fc ("expected a data constructor for " ++ show fullC)
+                      "check this data declaration")
     cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
     case binderParamMap paramPos tyArgs cTy of
       Nothing =>
-        bindL (lowerCtors fc paramPos tyArgs (S cid) cns) $ \rest =>
-          ok (MkCtorInfo fullC cid ar [] [] True :: rest)
+        bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
+          ok (MkCtorInfo sid fullC cid ar [] [] True :: rest)
       Just bMap =>
         bindL (lowerCtorFields fc fullC bMap 0 cTy) $ \(erasedPos, fieldTys) =>
-        bindL (lowerCtors fc paramPos tyArgs (S cid) cns) $ \rest =>
-          ok (MkCtorInfo fullC cid ar erasedPos fieldTys False :: rest)
+        bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
+          ok (MkCtorInfo sid fullC cid ar erasedPos fieldTys False :: rest)
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
@@ -309,7 +311,7 @@ mutual
                          , openSums $= NameMap.insert fullN (visit :: parents)
                          , sumInfos $= insert (cast sid) (MkSumInfo sid fullN [] False)
                          } st)
-                fields <- lowerCtors fc relPos keyArgs 0 dcons
+                fields <- lowerCtors fc sid relPos keyArgs 0 dcons
                 later <- get LSt
                 let done = { openSums := st.openSums } later
                 Right cInfos <- pure fields | Left err => put LSt done >> failE err
@@ -396,7 +398,7 @@ mutual
             Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle [(TUnit, Owned)] rTy) $ \h => ok (TClosure h.closId)
             Just STArrayData => headArg TIOArray
             Just STMut       => headArg TIORef
-            Just STBuffer    => map TSum <$> ensureBufSumId
+            Just STBuffer    => map (TSum . (.ctorSum)) <$> ensureBufCtor
             Just STOSClock   => ok (TInt W64 Signed)
             Just STHandle    => ok (TInt W64 Signed)
             Just STRefuseFinalizer =>

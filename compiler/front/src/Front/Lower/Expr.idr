@@ -34,10 +34,10 @@ import UOp.Types
 %default covering
 
 prepCaptures : NatSet -> LocalEnv vars ->
-               (List (Nat, Nat, UOpId, Ty), List (Ty, OwnershipMode), List UOpId)
+               (List (Nat, Nat, UOpId, Ty), List (UOpId, Ty))
 prepCaptures freeSet lenv =
   let caps = collectCaptureSlotsSet freeSet lenv
-  in (caps, map (\(_, _, _, t) => (t, Owned)) caps, map (\(_, _, u, _) => u) caps)
+  in (caps, map (\(_, _, u, t) => (u, t)) caps)
 
 remapCapsEnv : List (Nat, Nat, UOpId, Ty) -> List UOpId -> LocalEnv vars -> LocalEnv vars
 remapCapsEnv caps capParamUids =
@@ -118,19 +118,21 @@ mutual
         capKey = termKey capTm
     st <- get LSt
     let mems = fromMaybe [] (lookup (cast sid) st.polyMems)
-    case find (\m => m.pmCapTys == capTys && m.pmCapKey == capKey) mems of
-      Just m  => ok (emitCon sid m.pmCtorId (map fst capVals) b0)
+    case find (\m => m.pmCtor.fieldTys == capTys && m.pmCapKey == capKey) mems of
+      Just m  => pure (emitCon (fcToLoc fc) m.pmCtor (map fst capVals) b0)
       Nothing => do
+        Just si <- pure (lookup (cast sid) st.sumInfos)
+          | Nothing => failE (refuse RefType fc ("missing closure layout for sum#" ++ show sid)
+                                 "register the polymorphic function family before capturing it")
         let cid = length mems
         cn <- intern ("PolyMem_" ++ show sid ++ "_" ++ show cid)
-        let newMem  = MkPolyMember cid capTm capKey capTys fc
-            newCtor = MkCtorInfo (UN (Basic cn)) cid (length capTys) (replicate (length capTys) False) capTys False
-            sinfo'  = case lookup (cast sid) st.sumInfos of
-                        Just si => { ctors $= (++ [newCtor]) } si
-                        Nothing => MkSumInfo sid (UN (Basic cn)) [newCtor] False
+        let newCtor = MkCtorInfo sid (UN (Basic cn)) cid (length capTys) (replicate (length capTys) False) capTys False
+            newMem = MkPolyMember newCtor capTm capKey fc
+            sinfo' = { ctors $= (++ [newCtor]) } si
+        Right pair <- pure (emitCon (fcToLoc fc) newCtor (map fst capVals) b0) | Left err => failE err
         put LSt ({ polyMems $= insert (cast sid) (mems ++ [newMem])
                  , sumInfos $= insert (cast sid) sinfo' } st)
-        ok (emitCon sid cid (map fst capVals) b0)
+        ok pair
 
   lowerLambda : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> RigCount -> Term vars -> Term (x :: vars) ->
                 Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -156,7 +158,7 @@ mutual
                             bindL (findUnionClos si.ctors argTy) $ \case
                               Just (uci, h) =>
                                 bindL (buildLam h argTy h.retTy) $ \(lamU, b1) =>
-                                  ok (emitCon sid uci.ctorId [lamU] b1)
+                                  pure (emitCon (fcToLoc fc) uci [lamU] b1)
                               Nothing => tryStaticBinder
                        else tryStaticBinder
                    Nothing => tryStaticBinder
@@ -187,29 +189,27 @@ mutual
 
       buildLam : ClosHandle -> Ty -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
       buildLam h argTy retTy =
-        let (caps, capSpecs, capUids) = prepCaptures (freeIndicesSet 1 sc) lenv
-            (lamR, pIds, b1) = enterSubRegion RgnLambda (h.argParams ++ capSpecs) b0
-        in case pIds of
-          (argUid :: capParamUids) =>
-            bindL (closMaskFor argTy (substStaticEnv lenv domTm)) $ \aMask =>
-              let innerEnv = LCons (VRuntime argUid argTy aMask) (remapCapsEnv caps capParamUids lenv) in
-              bindL (cb.cbLowerTail fc innerEnv sc (TargetSubReturn retTy) b1) $ \term =>
-              bindL (finishSubRegionM term) $ \(_, b3) =>
-                ok (emitLambdaHandle h lamR capUids b3)
-          [] => failE (refuse RefUnsupported fc "internal lambda parameter allocation failed" "report this issue")
+        let (caps, captured) = prepCaptures (freeIndicesSet 1 sc) lenv in
+        bindL (pure (enterLambda (fcToLoc fc) h captured b0)) $ \(pIds, b1) =>
+          case pIds of
+            (argUid :: capParamUids) =>
+              bindL (closMaskFor argTy (substStaticEnv lenv domTm)) $ \aMask =>
+                let innerEnv = LCons (VRuntime argUid argTy aMask) (remapCapsEnv caps capParamUids lenv) in
+                bindL (cb.cbLowerTail fc innerEnv sc (TargetSubReturn retTy) b1) $ \term =>
+                  pure (finishBody (fcToLoc fc) term)
+            [] => failE (refuse RefUnsupported fc "internal lambda parameter allocation failed" "report this issue")
 
   lowerMemoDelay : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Term vars -> Ty ->
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerMemoDelay cb fc lenv tyTm argTm expTy b0 =
     let resTyAct = case expTy of TMemo inner => ok inner; _ => lowerTypeTerm fc (substStaticEnv lenv tyTm) in
     bindL resTyAct $ \resTy =>
-      let (caps, capSpecs, capUids) = prepCaptures (freeIndicesSet 0 argTm) lenv
-          (memoR, capParamUids, b1) = enterSubRegion RgnMemo capSpecs b0
-          innerEnv = remapCapsEnv caps capParamUids lenv
+      let (caps, captured) = prepCaptures (freeIndicesSet 0 argTm) lenv in
+      bindL (pure (enterMemo (fcToLoc fc) resTy captured b0)) $ \(capParamUids, b1) =>
+      let innerEnv = remapCapsEnv caps capParamUids lenv
       in bindL (cb.cbLowerTail fc innerEnv argTm (TargetSubReturn resTy) b1) $ \term =>
-         bindL (finishSubRegionM term) $ \(_, b3) =>
-           let (mUid, b4) = emitMemoDelayStmt resTy (isNil caps) memoR capUids b3
-           in coerceUnionVal fc mUid (TMemo resTy) expTy b4
+         bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
+           coerceUnionVal fc mUid (TMemo resTy) expTy b4
 
   lowerApp : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->
              FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -263,15 +263,15 @@ mutual
         VStaticCap capTm capVals =>
           peelCapLams lenv (weakenClosed lenv capTm) capVals args $ \extEnv, bodyTm, wArgs =>
             lowerApp cb fc extEnv (TForce tfc r bodyTm) wArgs expTy b0
-        VRuntime uid (TMemo innerTy) _ => forceAndApply useFc uid innerTy b0
-        VRefined uid (TMemo innerTy) _ => forceAndApply useFc uid innerTy b0
+        VRuntime uid (TMemo _) _ => forceAndApply useFc uid b0
+        VRefined uid (TMemo _) _ => forceAndApply useFc uid b0
         _ => inferForceAndApply useFc
       _ => inferForceAndApply useFc
     where
-      forceAndApply : FC -> UOpId -> Ty -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
-      forceAndApply ffc tUid innerTy bx = do
+      forceAndApply : FC -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
+      forceAndApply ffc tUid bx = do
         st <- get LSt
-        let (fUid, b1) = emitMemoForceStmt MemoShared (crashLoc st ffc) innerTy tUid bx
+        Right (fUid, innerTy, b1) <- pure (emitMemoForce (crashLoc st ffc) tUid bx) | Left err => failE err
         bindL (applyClosureArgs cb fc lenv fUid innerTy Nothing args b1) $ \(u, t, b2) =>
           coerceUnionVal fc u t expTy b2
 
@@ -280,17 +280,12 @@ mutual
         bindL (inferAppHeadTy ffc lenv inner) $ \mMemoTy =>
           let targetMemoTy = fromMaybe (TMemo expTy) mMemoTy in
           bindL (lowerExpr cb ffc lenv inner targetMemoTy b0) $ \(tUid, b1) =>
-            case tyOfNode b1 tUid of
-              Just (TMemo innerTy) => forceAndApply ffc tUid innerTy b1
-              _ => case targetMemoTy of
-                     TMemo innerTy => forceAndApply ffc tUid innerTy b1
-                     _ => failE (refuse RefType ffc "forced expression does not have a delayed type"
-                                   "ensure forced expressions have Lazy or Inf types")
+            forceAndApply ffc tUid b1
   lowerApp cb fc lenv head [] expTy b0 = lowerExpr cb fc lenv head expTy b0
   lowerApp cb fc lenv head args expTy b0 =
     bindL (inferAppHeadTy fc lenv head) $ \mHeadTy =>
     bindL (lowerExpr cb fc lenv head (fromMaybe expTy mHeadTy) b0) $ \(fnUid, b1) =>
-      let fnTy = fromMaybe (fromMaybe expTy mHeadTy) (tyOfNode b1 fnUid) in
+      bindL (pure (operandTy (fcToLoc fc) b1 fnUid)) $ \fnTy =>
       bindL (applyClosureArgs cb fc lenv fnUid fnTy Nothing args b1) $ \(u, t, b2) =>
         coerceUnionVal fc u t expTy b2
 
@@ -319,7 +314,8 @@ mutual
     VRefined uid ty _ => coerceUnionVal fc uid ty expTy b0
   lowerExpr _ fc _ (PrimVal _ c) expTy b0 =
     bindL (lowerConstant fc c b0) $ \(u, b1) =>
-      coerceUnionVal fc u (fromMaybe expTy (tyOfNode b1 u)) expTy b1
+    bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
+      coerceUnionVal fc u ty expTy b1
   lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ dom) sc) e b = lowerLambda cb fc lenv tm rig dom sc e b
   lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b
   lowerExpr cb fc lenv (Bind _ x (PLet _ rig v t) sc) e b  = lowerLet cb fc lenv x rig v t sc e b
@@ -332,8 +328,7 @@ mutual
             _                => TMemo expTy in
       bindL (lowerExpr cb fc lenv inner targetMemoTy b0) $ \(tUid, b1) => do
         st <- get LSt
-        let resTy = case tyOfNode b1 tUid of Just (TMemo innerTy) => innerTy; _ => expTy
-            (fUid, b2) = emitMemoForceStmt MemoShared (crashLoc st useFc) resTy tUid b1
+        Right (fUid, resTy, b2) <- pure (emitMemoForce (crashLoc st useFc) tUid b1) | Left err => failE err
         coerceUnionVal fc fUid resTy expTy b2
   lowerExpr cb fc lenv (As _ _ _ pat) expTy b0             = lowerExpr cb fc lenv pat expTy b0
   lowerExpr cb fc lenv (Erased _ (Dotted t)) expTy b0      = lowerExpr cb fc lenv t expTy b0

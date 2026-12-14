@@ -190,14 +190,12 @@ wrapIOActionVect fc capArgs hasWorld expTy emitAct b0 =
   case (hasWorld, expTy) of
     (False, TClosure cid) =>
       bindL (requireClosHandle fc cid) $ \h =>
-        let capList = toList capArgs
-            (lamR, pIds, b1) = enterSubRegion RgnLambda ((TUnit, Owned) :: map (\(_, t) => (t, Owned)) capList) b0
-        in case zipVectList capArgs (drop 1 pIds) of
-             Nothing => failE (refuse RefUnsupported fc "internal lambda capture parameter count mismatch" "report this issue")
-             Just capParams => pure $ do
-               (resUid, b2) <- emitAct capParams b1
-               (_, b3)      <- finishSubE (InstReturn, [resUid], b2)
-               Right (emitLambdaHandle h lamR (map fst capList) b3)
+        bindL (pure (enterLambda (fcToLoc fc) h (toList capArgs) b0)) $ \(pIds, b1) =>
+          case (h.argParams, zipVectList capArgs (drop 1 pIds)) of
+            ([(TUnit, _)], Just capParams) => pure $ do
+              (resUid, b2) <- emitAct capParams b1
+              finishBody (fcToLoc fc) (YieldValue resUid, b2)
+            _ => failE (refuse RefType fc "IO action signature mismatch" "expect one world argument and the captured values")
     _ => pure (emitAct (map fst capArgs) b0)
 
 ||| Lower a fixed-arity vector of typed arguments then execute or thunk an IO emitter.

@@ -39,30 +39,12 @@ import UOp.Types
 %default covering
 
 public export
-record CtorInfo where
-  constructor MkCtorInfo
-  ctorName     : Name
-  ctorId       : Nat
-  arity        : Nat
-  erasedPos    : List Bool
-  fieldTys     : List Ty
-  isImpossible : Bool
-
-public export
 record SumInfo where
   constructor MkSumInfo
   sumId   : Nat
   tyName  : Name
   ctors   : List CtorInfo
   isUnion : Bool
-
-public export
-record FnInfo where
-  constructor MkFnInfo
-  fnIdx       : Nat
-  mangledName : String
-  paramTys    : List (Ty, OwnershipMode)
-  retTy       : Ty
 
 ||| Explicit lifecycle state of a specialized or synthetic function entry.
 ||| Pending entries let recursive calls bind to the registered signature without
@@ -150,21 +132,18 @@ data ParamClass
 public export
 record PolyMember where
   constructor MkPolyMember
-  pmCtorId : Nat
+  pmCtor   : CtorInfo
   pmCapTm  : ClosedTerm
   pmCapKey : List KeyNode
-  pmCapTys : List Ty
   pmFc     : FC
 
 public export
 record PolyApplySite where
   constructor MkPolyApplySite
-  paFnIdx    : Nat
-  paName     : String
+  function   : FnInfo
   paPolySid  : Nat
   paFc       : FC
   paArgSpecs : List (Either ClosedTerm Ty)
-  paRetTy    : Ty
   paDoneCnt  : Nat
 
 public export
@@ -196,7 +175,7 @@ record LowerState where
   userMods    : List ModuleIdent
   inUserCode  : Bool
   inDecEqCore : Bool
-  bufSumId    : Maybe Nat
+  bufCtor     : Maybe CtorInfo
   relParamMap : SortedMap RelevanceKey NatSet
   trustedMap  : NameMap Bool
   userCallFc  : Maybe FC
@@ -384,24 +363,32 @@ public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
 lookupSumInfo sid = ok . lookup (cast sid) . (.sumInfos) =<< get LSt
 
+public export total
+requireCtor : Loc -> IntMap SumInfo -> Nat -> Nat -> Either FrontErr CtorInfo
+requireCtor loc sums sid cid = case lookup (cast sid) sums >>= Data.List.find (\ci => ci.ctorId == cid) . (.ctors) of
+  Just ci => Right ci
+  Nothing => Left (ErrDiag (MkDiag RefType ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
+                             loc "check the generated constructor layout"))
+
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
 mkNS segs = unsafeFoldNamespace . reverse <$> traverse intern segs
 
 ||| Ensure the dedicated 1-ctor sum `(TBuffer, i64)` backing `Data.Buffer.Buffer`.
 public export
-ensureBufSumId : LowerM Nat
-ensureBufSumId = do
+ensureBufCtor : LowerM CtorInfo
+ensureBufCtor = do
   st <- get LSt
-  case st.bufSumId of
-    Just sid => ok sid
+  case st.bufCtor of
+    Just ci => ok ci
     Nothing => do
       ns <- mkNS ["Data", "Buffer"]
       bi <- intern "Buffer"
       let sid = st.nextSum; nm = NS ns (UN (Basic bi))
-          si  = MkSumInfo sid nm [MkCtorInfo nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False] False
-      put LSt ({ nextSum := S sid, sumInfos $= insert (cast sid) si, bufSumId := Just sid } st)
-      ok sid
+          ci = MkCtorInfo sid nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False
+          si = MkSumInfo sid nm [ci] False
+      put LSt ({ nextSum := S sid, sumInfos $= insert (cast sid) si, bufCtor := Just ci } st)
+      ok ci
 
 public export
 isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> Name -> Core Bool

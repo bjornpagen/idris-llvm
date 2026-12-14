@@ -168,7 +168,7 @@ isTrivialLazy _                      = False
 
 data LazyBranch : Scope -> Type where
   LBDelayed : Term vars -> LazyBranch vars
-  LBEager   : UOpId -> Ty -> Maybe ClosHandle -> LazyBranch vars
+  LBEager   : UOpId -> Maybe ClosHandle -> LazyBranch vars
 
 data ExecMode = ExecVal | ExecTail
 
@@ -179,16 +179,16 @@ ExecOut ExecTail = RegionEnd
 mutual
   finishExec : (m : ExecMode) -> (UOpId, FnBuilder) -> ExecOut m
   finishExec ExecVal  r      = r
-  finishExec ExecTail (u, b) = (InstReturn, [u], b)
+  finishExec ExecTail (u, b) = (YieldValue u, b)
 
   finishNamedCall : (m : ExecMode) -> FC -> FnInfo -> List UOpId -> Ty -> FnBuilder -> LowerM (ExecOut m)
   finishNamedCall ExecTail callFc fnInfo aUids expRet b1 =
     if fnInfo.retTy == expRet
-      then ok (InstTailCall fnInfo.fnIdx fnInfo.mangledName, aUids, b1)
-      else let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
+      then ok (TailTo fnInfo aUids, b1)
+      else bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
            map (finishExec ExecTail) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
   finishNamedCall ExecVal callFc fnInfo aUids expRet b1 =
-    let (rUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1 in
+    bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
     coerceUnionVal callFc rUid fnInfo.retTy expRet b2
 
   prepLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
@@ -202,24 +202,24 @@ mutual
           TargetIOReturn innerTy =>
             bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
             bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) =>
-              ok (LBEager mUid (TClosure h.closId) (Just h), b1)
+              ok (LBEager mUid (Just h), b1)
           _ =>
             let elemTy = targetTy tgt in
             bindL (cb.cbLowerExpr fc lenv tm (TMemo elemTy) b0) $ \(mUid, b1) =>
-              ok (LBEager mUid elemTy Nothing, b1)
+              ok (LBEager mUid Nothing, b1)
 
   runLazyBranch : LowerCallbacks -> FC -> LocalEnv vars -> LazyBranch vars -> LowerTarget ->
                   FnBuilder -> LowerM RegionEnd
   runLazyBranch cb fc lenv (LBDelayed body) tgt b0 = lowerTail cb fc lenv body tgt b0
-  runLazyBranch _ fc _ (LBEager mUid elemTy mIoH) tgt b0 = do
+  runLazyBranch _ fc _ (LBEager mUid mIoH) tgt b0 = do
     st <- get LSt
-    let (fUid, b1) = emitMemoForceStmt MemoShared (crashLoc st fc) elemTy mUid b0
+    Right (fUid, _, b1) <- pure (emitMemoForce (crashLoc st fc) mUid b0) | Left err => failE err
     case mIoH of
       Just h =>
         let (wU, b2) = emitConst CUnit b1
         in bindL (emitApplyHandleM fc h fUid [wU] b2) $ \(resU, b3) =>
-             ok (InstReturn, [resU], b3)
-      Nothing => ok (terminateWith tgt fUid b1)
+             ok (YieldValue resU, b3)
+      Nothing => ok (YieldValue fUid, b1)
 
   lowerExecFallback : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                       LowerM (ExecOut m)
@@ -238,8 +238,8 @@ mutual
                    LowerM RegionEnd
   lowerCrashTail cb callFc lenv args b0 = case reverse args of
     (msgTm :: _) => bindL (lowerExpr cb callFc lenv msgTm TStr b0) $ \(mUid, b1) =>
-                      ok (InstCrash CrashUserMessage (fcToLoc callFc), [mUid], b1)
-    []           => ok (InstCrash CrashUserMessage (fcToLoc callFc), [], b0)
+                      ok (CrashMessage (fcToLoc callFc) mUid, b1)
+    []           => ok (CrashAt CrashUserMessage (fcToLoc callFc), b0)
 
   lowerExecMode : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (ExecOut m)
@@ -254,7 +254,7 @@ mutual
   lowerExecMode m cb fc lenv (As _ _ _ p) innerTy b0 = lowerExecMode m cb fc lenv p innerTy b0
   lowerExecMode m cb fc lenv (Erased _ (Dotted t)) innerTy b0 = lowerExecMode m cb fc lenv t innerTy b0
   lowerExecMode ExecTail _ fc _ (Erased _ Impossible) _ b0 = do
-    st <- get LSt; ok (InstCrash CrashPremiseFalse (crashLoc st fc), [], b0)
+    st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
   lowerExecMode m cb fc lenv tm innerTy b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
@@ -293,8 +293,8 @@ mutual
                        bindL (cb.cbLowerExpr callFc lenv delayK (TMemo (TClosure h.closId)) b0) $ \(dUid, b1) =>
                        bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b1) $ \(_, b2) => do
                          st <- get LSt
-                         let (act2U, b3) = emitMemoForceStmt MemoShared (crashLoc st callFc) (TClosure h.closId) dUid b2
-                             (wU, b4)    = emitConst CUnit b3
+                         Right (act2U, _, b3) <- pure (emitMemoForce (crashLoc st callFc) dUid b2) | Left err => failE err
+                         let (wU, b4) = emitConst CUnit b3
                          map (finishExec m) <$> emitApplyHandleM callFc h act2U [wU] b4
           (CtrlIOMap, [t0, t1, fTm, actTm]) =>
             runActWithArg callFc fullN [t0, t1, fTm] actTm $ \xUid, aTy, aClosed, b1 =>
@@ -375,14 +375,12 @@ mutual
   lowerShortCircuitBool cb fc isAnd lhsTm rhsTm lenv tgt b0 =
     bindL (lowerExpr cb fc lenv lhsTm TBool b0) $ \(lUid, b1) =>
     bindL (prepLazyBranch cb fc lenv rhsTm tgt b1) $ \(rhsBr, b1a) =>
-      let (_, _, b2)     = enterSubRegion RgnSwitchArm [] b1a
-          (shortVal, b3) = emitConst (CBool (not isAnd)) b2
-      in bindL (finishSubRegionM (terminateWith tgt shortVal b3)) $ \(shortArm, b4) =>
-         let (_, _, b5) = enterSubRegion RgnSwitchArm [] b4 in
-         bindL (runLazyBranch cb fc lenv rhsBr tgt b5) $ \rhsEnd =>
-         bindL (finishSubRegionM rhsEnd) $ \(rhsArm, b7) =>
-           let (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
-           in ok (InstSwitch [(1, tArm)] fArm, [lUid], b7)
+    let (shortVal, b3) = emitConst (CBool (not isAnd)) (enterArm b1a) in
+    bindL (finishSubRegionM (YieldValue shortVal, b3)) $ \(shortArm, b4) =>
+    bindL (runLazyBranch cb fc lenv rhsBr tgt (enterArm b4)) $ \rhsEnd =>
+    bindL (finishSubRegionM rhsEnd) $ \(rhsArm, b7) =>
+      let (tArm, fArm) = if isAnd then (rhsArm, shortArm) else (shortArm, rhsArm)
+      in ok (BranchOn lUid [(1, tArm)] fArm, b7)
 
   lowerIfThenElse : LowerCallbacks -> FC -> Term vars -> Term vars -> Term vars -> LocalEnv vars ->
                     LowerTarget -> FnBuilder -> LowerM RegionEnd
@@ -390,13 +388,13 @@ mutual
     bindL (lowerExpr cb fc lenv condTm TBool b0) $ \(cUid, b1) =>
     bindL (prepLazyBranch cb fc lenv tTm tgt b1) $ \(tBr, b1a) =>
     bindL (prepLazyBranch cb fc lenv fTm tgt b1a) $ \(fBr, b1b) =>
-      let (_, _, b2) = enterSubRegion RgnSwitchArm [] b1b in
+    let b2 = enterArm b1b in
       bindL (runLazyBranch cb fc lenv tBr tgt b2) $ \trueEnd =>
       bindL (finishSubRegionM trueEnd) $ \(tArm, b4) =>
-        let (_, _, b5) = enterSubRegion RgnSwitchArm [] b4 in
+      let b5 = enterArm b4 in
         bindL (runLazyBranch cb fc lenv fBr tgt b5) $ \falseEnd =>
         bindL (finishSubRegionM falseEnd) $ \(fArm, b7) =>
-          ok (InstSwitch [(1, tArm)] fArm, [cUid], b7)
+        ok (BranchOn cUid [(1, tArm)] fArm, b7)
 
   public export
   lowerTail : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> LowerTarget ->
@@ -411,7 +409,7 @@ mutual
       lowerTail cb fc (LCons lv lenv) sc tgt b1
   lowerTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt
-    ok (InstCrash CrashPremiseFalse (crashLoc st fc), [], b0)
+    ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
   lowerTail cb fc lenv tm tgt b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
@@ -449,7 +447,7 @@ mutual
       fallbackExpr : Core (Either FrontErr RegionEnd)
       fallbackExpr =
         bindL (lowerExpr cb fc lenv tm (targetTy tgt) b0) $ \(vUid, b1) =>
-          ok (terminateWith tgt vUid b1)
+          ok (YieldValue vUid, b1)
 
       checkVoidEscape : FC -> Core (Either FrontErr RegionEnd)
       checkVoidEscape callFc = do
@@ -457,7 +455,7 @@ mutual
         if isUserSite st.userMods st.inUserCode callFc
           then fallbackExpr
           else bindL (isVoidTarget tgt) $ \isVoid =>
-               if isVoid then ok (InstCrash CrashPremiseFalse (fcToLoc callFc), [], b0)
+               if isVoid then ok (CrashAt CrashPremiseFalse (fcToLoc callFc), b0)
                else fallbackExpr
 
       handlePmDef : FC -> Name -> GlobalDef -> Scope -> List (Term vars) ->

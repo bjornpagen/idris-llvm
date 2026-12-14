@@ -220,10 +220,10 @@ emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
     forEachST bNodes (\bn => setBitST rw.deadNodes bn.nodeId)
     setBitST rw.deadRgns body.rgnId; setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds
     pure colIds
-  AKAlloc ak _ cntId => do
+  AKAlloc ak cntId => do
     cVec <- newSTVec (length plan.product.columns)
     forEachST plan.product.columns (\c => do
-      cid <- allocRwStmtST rw 0 (colArrayTy plan.arrKind c.scalarTy) plan.homeRgn [cntId] (InstAlloc ak)
+      cid <- allocRwStmtST rw 0 (TLArray 1 c.scalarTy) plan.homeRgn [cntId] (InstAlloc ak)
       _ <- pushSTVec cVec cid; pure ())
     colIds <- toListSTVec cVec
     setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds; pure colIds

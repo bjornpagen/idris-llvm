@@ -18,13 +18,6 @@ import UOp.Types
 
 %default total
 
-||| The frontend represents primitive handles as signed machine integers.
-public export
-emitBuiltin : BuiltinSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitBuiltin bs =
-  let s = builtinExtSym bs in
-  emitCoreExt (case s.ret of THandle => { ret := ti64 } s; _ => s)
-
 public export
 boolToInt64 : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 boolToInt64 loc cond b0 =
@@ -54,23 +47,23 @@ emitIntToChar loc x b0 = do
 public export
 emitStrPutPart : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitStrPutPart loc bld val b0 = case tyOfNode b0 val of
-  Just TStr  => append symStrPutS
-  Just TChar => append symStrPutC
-  Just TF64  => append symStrPutD
-  Just TBig  => append symStrPutB
+  Just TStr  => append SymStrPutS
+  Just TChar => append SymStrPutC
+  Just TF64  => append SymStrPutD
+  Just TBig  => append SymStrPutB
   Just (TInt _ s) => do
     (w64, b1) <- emitIntConvert loc W64 s val b0
-    Right (emitCoreExt (case s of Signed => symStrPutI; Unsigned => symStrPutU) [bld, w64] b1)
+    emitBuiltin loc (case s of Signed => SymStrPutI; Unsigned => SymStrPutU) [bld, w64] b1
   _ => Left (ErrDiag (MkDiag RefType ("cannot format v" ++ show val) loc "supply a string, character or number"))
   where
-    append : ExtSym -> Either FrontErr (UOpId, FnBuilder)
-    append sym = Right (emitCoreExt sym [bld, val] b0)
+    append : BuiltinSym -> Either FrontErr (UOpId, FnBuilder)
+    append sym = emitBuiltin loc sym [bld, val] b0
 
 formatToStr : Loc -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 formatToStr loc pieces b0 = do
   let (bld0, b1) = emitConst CEmptyBuilder b0
   (bld1, b2) <- foldlM (\(cur, b), u => emitStrPutPart loc cur u b) (bld0, b1) pieces
-  Right (emitCoreExt symStrFreeze [bld1] b2)
+  emitBuiltin loc SymStrFreeze [bld1] b2
 
 lowerCast : FC -> PrimType -> PrimType -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerCast fc fromPt toPt x b =
@@ -93,17 +86,18 @@ lowerCast fc fromPt toPt x b =
       emitIntToChar loc i64 b1
     (PCF64, PCBig)             => do
       (finX, b1) <- emitGuardVal GuardFinite CrashNonFiniteCast loc x [] b
-      Right (emitBuiltin SymBigFromDouble [finX] b1)
-    (PCBig, PCF64)             => Right (emitBuiltin SymBigToDouble [x] b)
+      emitBuiltin loc SymBigFromDouble [finX] b1
+    (PCBig, PCF64)             => emitBuiltin loc SymBigToDouble [x] b
     (PCStr, PCStr)             => Right (x, b)
     (PCInt _ _, PCStr)         => formatToStr loc [x] b
     (PCF64, PCStr)             => formatToStr loc [x] b
     (PCChar, PCStr)            => formatToStr loc [x] b
     (PCBig, PCStr)             => formatToStr loc [x] b
-    (PCStr, PCInt w2 s2)       => let (i64, b1) = emitBuiltin SymStrToInt [x] b
-                                  in emitIntConvert loc w2 s2 i64 b1
-    (PCStr, PCBig)             => Right (emitBuiltin SymBigFromStr [x] b)
-    (PCStr, PCF64)             => Right (emitBuiltin SymStrToDouble [x] b)
+    (PCStr, PCInt w2 s2)       => do
+      (i64, b1) <- emitBuiltin loc SymStrToInt [x] b
+      emitIntConvert loc w2 s2 i64 b1
+    (PCStr, PCBig)             => emitBuiltin loc SymBigFromStr [x] b
+    (PCStr, PCF64)             => emitBuiltin loc SymStrToDouble [x] b
     _ => Left (refuse RefPrimitive fc ("unsupported primitive cast from " ++ show fromPt ++ " to " ++ show toPt)
                  "convert through a supported scalar, integer, or string cast")
 
@@ -127,8 +121,8 @@ lowerCmp fc dir pt a bnd b0 =
         (ua, b1) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) a b0
         (ub, b2) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) bnd b1
         cmp unsignedOp ua ub b2
-    PCBig   => let (ord, b1) = emitCoreExt symBigCmp [a, bnd] b0 in cmpZero ord b1
-    PCStr   => let (ord, b1) = emitBuiltin SymStrCmp [a, bnd] b0 in cmpZero ord b1
+    PCBig   => emitBuiltin (fcToLoc fc) SymBigCmp [a, bnd] b0 >>= uncurry cmpZero
+    PCStr   => emitBuiltin (fcToLoc fc) SymStrCmp [a, bnd] b0 >>= uncurry cmpZero
     PCWorld => Left (refuse RefPrimitive fc "cannot compare %World values" "do not compare opaque world tokens")
   where
     cmp : AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
@@ -195,13 +189,13 @@ lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
       emitPrimAlu (fcToLoc fc) (case s of Signed => sOp; Unsigned => uOp) (TInt w s) [a, b] st
     PCF64 => maybe (Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use integral types"))
                    (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a, b] st) mFOp
-    PCBig => Right (emitBuiltin bigSym [a, b] st)
+    PCBig => emitBuiltin (fcToLoc fc) bigSym [a, b] st
     _     => Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use numeric types")
   (PSNumUnary pt iOp mFOp bigSym, [a]) => case classifyPrim pt of
     PCInt w s => emitPrimAlu (fcToLoc fc) iOp (TInt w s) [a] st
     PCF64     => maybe (Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types"))
                        (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a] st) mFOp
-    PCBig     => Right (emitBuiltin bigSym [a] st)
+    PCBig     => emitBuiltin (fcToLoc fc) bigSym [a] st
     _         => Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types")
   (PSCmp dir pt swap, [a, b]) => if swap then lowerCmp fc dir pt b a st else lowerCmp fc dir pt a b st
   (PSF64Unary aop, [x])       => emitPrimAlu (fcToLoc fc) aop TF64 [x] st
@@ -212,21 +206,21 @@ lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
   (PSEscape False, _)         => Left (refuse RefEscapeHatch fc "prim__crash is forbidden as a value expression"
                                    "use total definitions or trusted library crash wrappers")
   (PSStr, _) => case (pfn, args) of
-    (StrLength, [s]) => Right (emitCoreExt symStrLength [s] st)
+    (StrLength, [s]) => emitBuiltin (fcToLoc fc) SymStrLength [s] st
     (StrHead, [s])   => do
       (ne, st1) <- emitGuardVal GuardNonEmpty CrashHeadOfEmptyString (fcToLoc fc) s [] st
-      Right (emitBuiltin SymStrHead [ne] st1)
+      emitBuiltin (fcToLoc fc) SymStrHead [ne] st1
     (StrTail, [s])   => do
       (ne, st1) <- emitGuardVal GuardNonEmpty CrashTailOfEmptyString (fcToLoc fc) s [] st
-      Right (emitBuiltin SymStrTail [ne] st1)
+      emitBuiltin (fcToLoc fc) SymStrTail [ne] st1
     (StrIndex, [s, i]) => do
-      let (len, st1) = emitCoreExt symStrLength [s] st
+      (len, st1) <- emitBuiltin (fcToLoc fc) SymStrLength [s] st
       (okI, st2) <- emitGuardVal GuardInBounds CrashStringIndexOutOfRange (fcToLoc fc) i [len] st1
-      Right (emitBuiltin SymStrIndex [s, okI] st2)
+      emitBuiltin (fcToLoc fc) SymStrIndex [s, okI] st2
     (StrCons, [c, s])          => formatToStr (fcToLoc fc) [c, s] st
-    (StrAppend, [a, b])        => Right (emitCoreExt symStrConcat [a, b] st)
-    (StrReverse, [s])          => Right (emitBuiltin SymStrReverse [s] st)
-    (StrSubstr, [off, len, s]) => Right (emitBuiltin SymStrSubstr [s, off, len] st)
+    (StrAppend, [a, b])        => emitBuiltin (fcToLoc fc) SymStrConcat [a, b] st
+    (StrReverse, [s])          => emitBuiltin (fcToLoc fc) SymStrReverse [s] st
+    (StrSubstr, [off, len, s]) => emitBuiltin (fcToLoc fc) SymStrSubstr [s, off, len] st
     _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))
                  "ensure primitive calls are fully applied")
   _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))

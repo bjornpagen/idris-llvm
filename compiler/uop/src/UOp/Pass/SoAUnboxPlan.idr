@@ -22,15 +22,10 @@ import public UOp.Pass.SoAUnboxTypes
 public export
 data ArrayKind : Type where
   AKBuild : (rank : Nat) -> (body : RegionNode) -> (retVal : UOpId) -> (exts : List UOpId) -> ArrayKind
-  AKAlloc : (allocKind : AllocKind) -> (isLinear : Bool) -> (countId : UOpId) -> ArrayKind
-
-public export colArrayTy : ArrayKind -> Ty -> Ty
-colArrayTy (AKBuild rank _ _ _) sTy = TArray rank sTy
-colArrayTy (AKAlloc _ True _)   sTy = TLArray 1 sTy
-colArrayTy (AKAlloc _ False _)  sTy = TArray 1 sTy
+  AKAlloc : (allocKind : AllocKind) -> (countId : UOpId) -> ArrayKind
 
 public export isLinearKind : ArrayKind -> Bool
-isLinearKind (AKAlloc _ True _) = True; isLinearKind _ = False
+isLinearKind (AKAlloc _ _) = True; isLinearKind _ = False
 
 public export
 record ViewInfo where
@@ -252,17 +247,13 @@ classifyRootCandidateST sums gi nd = case (nd.instr, nd.ty) of
                     Nothing => pure Nothing))
   (InstAlloc ak, TLArray 1 elemTy) =>
     if not (isSoAAllocKind ak) then pure Nothing
-    else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak True cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
-  (InstAlloc ak, TArray 1 elemTy) =>
-    if not (isSoAAllocKind ak) then pure Nothing
-    else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak False cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
+    else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
   _ => pure Nothing
 
 public export isRawFlatProductArrayNode : List (Nat, List (List Ty)) -> UOpNode -> Bool
 isRawFlatProductArrayNode sums nd = case (nd.instr, nd.ty) of
   (InstArrayBuild _ _, TArray _ elemTy) => isJust (classifyFlatProduct sums elemTy)
   (InstAlloc _, TLArray 1 elemTy)       => isJust (classifyFlatProduct sums elemTy)
-  (InstAlloc _, TArray 1 elemTy)        => isJust (classifyFlatProduct sums elemTy)
   _                                     => False
 
 checkElemUsesST : STGraphIndex s -> UOpId -> FlatTree -> ST s (Maybe (List LeafProjection, List UOpId))
