@@ -467,8 +467,6 @@ record ContractionSchedule where
   factorGroupScale : Bool   -- requires explicit scale movement permission
   sharedBytes      : Nat
   regsPerThread    : Nat
-  estDecodeOps     : Nat
-  estBytesMoved    : Nat
 
 public export
 Eq ContractionSchedule where

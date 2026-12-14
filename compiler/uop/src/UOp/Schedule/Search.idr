@@ -2555,17 +2555,24 @@ public export
 cpuLanes : HwProfile -> Ty -> Nat
 cpuLanes hw ty = max 1 (natDiv hw.simdWidthBytes (tyElemBytes ty))
 
-candidateContractionSchedules : HwProfile -> ContractionDesc -> Maybe Nat -> List ContractionSchedule
-candidateContractionSchedules hw desc blockN =
-  let packed         = isPackedRepr desc.lhs.repr || isPackedRepr desc.rhs.repr
-      canFactorScale = packed && fpContractAllowsMma desc.fpContract && desc.fpContract.allowScaleFactor
-      mmaPolicy      = if fpContractAllowsMma desc.fpContract
-                         then resolveMmaAccumPolicy desc.accTy desc.fpContract
-                         else Nothing
+||| Use the same dimensions when the original two free axes are emitted.
+export
+elementWidth : Nat
+elementWidth = 16
+
+candidateContractionSchedules : HwProfile -> VerifiedContraction -> List ContractionSchedule
+candidateContractionSchedules hw vc =
+  let desc = vc.desc
+      blockN = case vc.rhsStorage of
+        RhsBlockedN width => Just width
+        RhsStrided {} => Nothing
       mk : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Bool -> Nat -> Nat -> Bool ->
-           ContractionTileKind -> Bool -> Nat -> ContractionSchedule
-      mk tm tn tk sm sn tx ty sL sR pad stg swz kind fac regs =
-        MkContractionSchedule tm tn tk sm sn tx ty sL sR pad stg swz kind fac 0 regs 0 0
+           ContractionTileKind -> Nat -> ContractionSchedule
+      mk tm tn tk sm sn tx ty sL sR pad stg swz kind regs =
+        MkContractionSchedule tm tn tk sm sn tx ty sL sR pad stg swz kind False 0 regs
+      exact : Nat -> ContractionSchedule
+      exact regs = mk elementWidth elementWidth 8 1 1 elementWidth elementWidth
+                      False False 0 1 False TileScalarExact regs
       -- Lanes own independent output columns in either RHS orientation.
       -- Contiguous columns load together, transposed columns load by pitch.
       cpuCands : List ContractionSchedule
@@ -2573,27 +2580,15 @@ candidateContractionSchedules hw desc blockN =
         let lanes = cpuLanes hw desc.accTy
             block : Nat -> ContractionSchedule
             block rows = mk rows lanes desc.kElemsPerIter 1 1 1 1 False False 0 1 False
-                            TileCpuRegBlock False (2 * rows + 2)
+                            TileCpuRegBlock (2 * rows + 2)
         in [block 4, block 2, block 1]
       mkMetalMma : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> ContractionSchedule
       mkMetalMma tm tn tk sm sn tx ty =
-        let c0 = mk tm tn tk sm sn tx ty False False 0 1 False TileSimdgroupMma canFactorScale 0
+        let c0 = mk tm tn tk sm sn tx ty False False 0 1 False TileSimdgroupMma 0
         in { regsPerThread := estimateContractionRegs hw desc c0 } c0
-      metalAllowsMma : Bool
-      metalAllowsMma =
-        if packed then False
-        else case mmaPolicy of
-          Nothing                 => False
-          Just AccExactF32        => True
-          Just AccWidenedF16ToF32 => True
-          Just AccExactF16        =>
-            desc.lhs.repr == ReprDense TF16 False
-            && reprElemTy desc.rhs.repr == TF16
-            && desc.outTy == TF16
-            && desc.epilogue == CEpiNone
       metalCands : Bool -> List ContractionSchedule
       metalCands isM6 =
-        let exactCands = [mk 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact False 48]
+        let exactCands = [exact 48]
             mmaCands = case desc.epilogue of
               -- The cooperative merge consumes two independent column groups.
               CEpiSoftcapOnlineVocab _ _ _ _ _ =>
@@ -2608,82 +2603,30 @@ candidateContractionSchedules hw desc blockN =
                       ]
                 in if isM6 || blockN == Just 128
                      then baseMma ++ [mkMetalMma 64 128 32 2 4 256 1] else baseMma
-        in if not metalAllowsMma then exactCands else
-             case (blockN, desc.epilogue) of
-               (Just width, _) => filter (\s => s.tileN == width) mmaCands
-               (_, CEpiSoftcapOnlineVocab {}) => mmaCands
-               _ => mmaCands ++ exactCands
+        in case (blockN, desc.epilogue) of
+             (Just width, _) => filter (\s => s.tileN == width) mmaCands
+             (_, CEpiSoftcapOnlineVocab {}) => mmaCands
+             _ => mmaCands ++ exactCands
   in case hw.hwId of
        HwMetalM2Max => metalCands False
        HwMetalM6    => metalCands True
        HwPtxSm86 =>
-         let exactCands = [mk 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact False 96]
-             mmaCands =
-               [ mk 64 64 32 2 2 128 1 True True 0 3 True TileAmpereMma canFactorScale 128
-               ]
-             halves = desc.lhs.repr == desc.rhs.repr &&
-                      (desc.lhs.repr == ReprDense TF16 False || desc.lhs.repr == ReprDense TBF16 False)
-             ptxAllowsMma = case mmaPolicy of
-               Just AccExactF32 => halves && desc.accTy == TF32 && desc.outTy == TF32
-               _                => False
-         in if ptxAllowsMma then mmaCands ++ exactCands else exactCands
+         [ mk 64 64 32 2 2 128 1 True True 0 3 True TileAmpereMma 128, exact 96 ]
        HwAppleM6 => cpuCands
        HwAmdZen3 => cpuCands
 
-evalContractionCandidate : (hw : HwProfile) -> (desc : ContractionDesc) -> ContractionSchedule ->
-                           (ContractionSchedule, Nat, Either LegalErr (ValidContractionSchedule hw desc))
-evalContractionCandidate hw desc s0 =
-  let s1 = { sharedBytes := contractionSharedBytes desc s0 } s0
-      (ns, decs, bytes) = estimateContractionCost hw desc s1
-      s2 = { estDecodeOps := decs, estBytesMoved := bytes } s1
-  in (s2, ns, checkContractionSchedule hw desc s2)
-
--- A blocked RHS fixes the width of every cooperative tile before ranking.
--- The emitter consumes the same resource and cost decisions as other callers.
-public export
-selectVerifiedContractionSchedule : {default Nothing blockN : Maybe Nat} ->
-                                    (hw : HwProfile) -> (cd : ContractionDesc) ->
-                                    Either LegalErr (ValidContractionSchedule hw cd)
-selectVerifiedContractionSchedule {blockN} hw cd =
-  let cands  = candidateContractionSchedules hw cd blockN
-      scored = mapMaybe evalOne cands
-  in case scored of
-       []              => Left ErrKernelNotMmaCompatible
-       (first :: rest) => Right (Builtin.fst (foldl pickBest first rest))
+||| The layout comes from the matched graph. Rank only implementations
+||| the backend can construct for it and retain the first on a tie.
+export
+selectExecution : (hw : HwProfile) -> (vc : VerifiedContraction) ->
+                  (ValidContractionSchedule hw vc.desc -> Maybe a) -> Maybe a
+selectExecution hw vc admit =
+  map snd (foldl choose Nothing (candidateContractionSchedules hw vc))
   where
-    evalOne : ContractionSchedule -> Maybe (ValidContractionSchedule hw cd, Nat)
-    evalOne s0 =
-      case evalContractionCandidate hw cd s0 of
-        (_, ns, Right vs) => Just (vs, ns)
-        (_, _,  Left _)   => Nothing
-
-    pickBest : (ValidContractionSchedule hw cd, Nat) -> (ValidContractionSchedule hw cd, Nat) ->
-               (ValidContractionSchedule hw cd, Nat)
-    pickBest best@(_, nsB) cand@(_, nsC) =
-      if nsC < nsB then cand else best
-
-||| Choose the lowest-cost proof-carrying `ContractionSchedule` for `(hw, desc)`
-||| populated with exact cost-model decode & byte estimates.
-public export
-selectContractionSchedule : (hw : HwProfile) -> (desc : ContractionDesc) -> Either LegalErr ContractionSchedule
-selectContractionSchedule hw desc = map (.sched) (selectVerifiedContractionSchedule hw desc)
-
-||| Diagnostic summary listing every candidate schedule for `(hw, desc)` with its
-||| `(accepted, ns, bytes, regs, smem)` or `(rejected, LegalErr)`.
-public export
-explainContractionSelection : HwProfile -> ContractionDesc -> List String
-explainContractionSelection hw desc =
-  map describe (candidateContractionSchedules hw desc Nothing)
-  where
-    describe : ContractionSchedule -> String
-    describe s0 =
-      case evalContractionCandidate hw desc s0 of
-        (_, ns, Right vs) =>
-          let sc = vs.sched
-          in "accepted " ++ show sc
-             ++ " (ns=" ++ show ns
-             ++ ", bytes=" ++ show sc.estBytesMoved
-             ++ ", regs=" ++ show sc.regsPerThread
-             ++ ", smem=" ++ show sc.sharedBytes ++ "B)"
-        (s2, _, Left err) =>
-          "rejected " ++ show s2 ++ " (" ++ show err ++ ")"
+    choose : Maybe (Nat, a) -> ContractionSchedule -> Maybe (Nat, a)
+    choose best candidate = do
+      let Right checked = checkContractionSchedule hw vc.desc candidate | Left _ => best
+          (ns, _, _) = estimateContractionCost hw vc.desc checked.sched
+      if maybe False ((<= ns) . fst) best then best else do
+        let Just plan = admit checked | Nothing => best
+        Just (ns, plan)

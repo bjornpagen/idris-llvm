@@ -183,21 +183,28 @@ mmaInputBytes desc TileSimdgroupMma =
   if desc.lhs.repr == ReprDense TF16 False && desc.rhs.repr == desc.lhs.repr then 2 else 4
 mmaInputBytes _ _ = 0
 
+mergeStride : ContractionTileKind -> ContractionEpilogue -> Nat
+mergeStride TileSimdgroupMma (CEpiSoftcapOnlineVocab {}) =
+  3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed)
+mergeStride _ _ = 0
+
+stagedBytes : Bool -> Nat -> Nat -> Nat -> Nat -> Nat
+stagedBytes False _ _ _ _ = 0
+stagedBytes True rows width pad bytes = rows * (width + pad) * bytes
+
 public export
 contractionSharedBytes : ContractionDesc -> ContractionSchedule -> Nat
 contractionSharedBytes desc sched =
   let elemB = mmaInputBytes desc sched.tileKind
-      lhsB  = if sched.stageLhsSmem then sched.tileM * (sched.tileK + sched.smemPadElems) * elemB else 0
-      rhsB  = if sched.stageRhsSmem then sched.tileK * (sched.tileN + sched.smemPadElems) * elemB else 0
+      lhsB  = stagedBytes sched.stageLhsSmem sched.tileM sched.tileK sched.smemPadElems elemB
+      rhsB  = stagedBytes sched.stageRhsSmem sched.tileK sched.tileN sched.smemPadElems elemB
       -- Each column simdgroup contributes three floats and one index per
       -- row. Row simdgroups divide those rows between them.
-      mergeB = case (sched.tileKind, desc.epilogue) of
-        (TileSimdgroupMma, CEpiSoftcapOnlineVocab {}) =>
-          sched.tileM * sched.sgN * (3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed))
-        _ => 0
+      mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.epilogue
   in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB
 
 -- MMA assigns whole warps to subtiles. Scalar kernels use a thread per output.
+public export
 contractionGeometry : HwProfile -> ContractionSchedule -> Bool
 contractionGeometry hw s =
   let staged = s.stageLhsSmem || s.stageRhsSmem
@@ -216,6 +223,8 @@ public export
 record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) where
   constructor MkValidContractionSchedule
   sched           : ContractionSchedule
+  0 geometry      : contractionGeometry hw sched = True
+  0 staging       : sched.sharedBytes = contractionSharedBytes desc sched
   0 fitsShared    : LTE sched.sharedBytes hw.maxSharedBytes
   0 fitsThreads   : LTE (sched.threadsX * sched.threadsY) hw.maxThreadsPerGroup
   0 fitsRegs      : LTE sched.regsPerThread hw.maxRegsPerThread
@@ -223,62 +232,50 @@ record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) wh
   0 warpAligned   : (hw.warpWidth > 1) = True -> natMod (sched.threadsX * sched.threadsY) hw.warpWidth = 0
   0 permissionsSound   : contractionFpLegal desc.fpContract sched = True
 
-public export
+0 trueNotFalse : True = False -> Void
+trueNotFalse Refl impossible
+
+threads : ContractionSchedule -> Nat
+threads sched = sched.threadsX * sched.threadsY
+
+admit : (hw : HwProfile) -> (desc : ContractionDesc) -> (sched : ContractionSchedule) ->
+        (0 bytes : sched.sharedBytes = contractionSharedBytes desc sched) ->
+        Either LegalErr (ValidContractionSchedule hw desc)
+admit hw desc sched bytes = do
+  let staged = sched.stageLhsSmem || sched.stageRhsSmem
+      badGeometry = ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY
+  when (sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0) (Left (ErrBadTileFactor 0))
+  when (isMmaTileKind sched.tileKind && not hw.supportsTensorCore) (Left ErrTensorCoreUnsupported)
+  when (not hw.isGpu && staged) (Left ErrSharedUnsupported)
+  when (sched.pipelineStages == 0 || sched.pipelineStages > 4)
+       (Left (ErrBadPipelineStages sched.pipelineStages))
+  when (sched.pipelineStages > 1 && not staged) (Left ErrDoubleBufferNeedsShared)
+  when (sched.pipelineStages > 1 && (not hw.supportsCpAsync || sched.tileKind /= TileAmpereMma))
+       (Left ErrCpAsyncUnsupported)
+  when (desc.kElemsPerIter == 0 || natMod sched.tileK desc.kElemsPerIter /= 0) (Left badGeometry)
+  let IsTrue geom = decideBool (contractionGeometry hw sched) | IsFalse _ => Left badGeometry
+      IsTrue fpOk = decideBool (contractionFpLegal desc.fpContract sched) | IsFalse _ => Left ErrFpContractRequired
+      IsTrue shOk = decideBool (sched.sharedBytes <= hw.maxSharedBytes)
+        | IsFalse _ => Left (ErrSharedOverflow sched.sharedBytes hw.maxSharedBytes)
+      IsTrue thOk = decideBool (threads sched <= hw.maxThreadsPerGroup)
+        | IsFalse _ => Left (ErrThreadsOverflow (threads sched) hw.maxThreadsPerGroup)
+      IsTrue posOk = decideBool (1 <= threads sched)
+        | IsFalse _ => Left (ErrThreadsOverflow 0 hw.maxThreadsPerGroup)
+      IsTrue regOk = decideBool (sched.regsPerThread <= hw.maxRegsPerThread)
+        | IsFalse _ => Left (ErrRegsOverflow sched.regsPerThread hw.maxRegsPerThread)
+      accepted : (0 alignment : (hw.warpWidth > 1) = True -> natMod (threads sched) hw.warpWidth = 0) ->
+                 Either LegalErr (ValidContractionSchedule hw desc)
+      accepted = \ok => Right (MkValidContractionSchedule sched geom bytes
+                               (lteBoolSound _ _ shOk) (lteBoolSound _ _ thOk)
+                               (lteBoolSound _ _ regOk) (lteBoolSound _ _ posOk) ok fpOk)
+  case decideBool (hw.warpWidth > 1) of
+    IsFalse noWarp => accepted (\h => void (trueNotFalse (trans (sym h) noWarp)))
+    IsTrue _ => case decideBool (natMod (threads sched) hw.warpWidth == 0) of
+      IsFalse _ => Left (ErrWarpMisaligned (threads sched) hw.warpWidth)
+      IsTrue wOk => accepted (\_ => natEqZeroSound _ wOk)
+
+export
 checkContractionSchedule : (hw : HwProfile) -> (desc : ContractionDesc) -> ContractionSchedule ->
                            Either LegalErr (ValidContractionSchedule hw desc)
-checkContractionSchedule hw desc s0 =
-  let shB    = contractionSharedBytes desc s0
-      sched  = { sharedBytes := shB } s0
-  in if sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0 then
-       Left (ErrBadTileFactor 0)
-     else if isMmaTileKind sched.tileKind && not hw.supportsTensorCore then
-       Left ErrTensorCoreUnsupported
-     else if not hw.isGpu && (sched.stageLhsSmem || sched.stageRhsSmem) then
-       Left ErrSharedUnsupported
-     else if sched.pipelineStages == 0 || sched.pipelineStages > 4 then
-       Left (ErrBadPipelineStages sched.pipelineStages)
-     else if sched.pipelineStages > 1 && not (sched.stageLhsSmem || sched.stageRhsSmem) then
-       Left ErrDoubleBufferNeedsShared
-     else if sched.pipelineStages > 1 && (not hw.supportsCpAsync || sched.tileKind /= TileAmpereMma) then
-       Left ErrCpAsyncUnsupported
-     else if desc.kElemsPerIter == 0 || natMod sched.tileK desc.kElemsPerIter /= 0
-             || not (contractionGeometry hw sched) then
-       Left (ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY)
-     else case decideBool (contractionFpLegal desc.fpContract sched) of
-       IsFalse _ => Left ErrFpContractRequired
-       IsTrue fpOk =>
-         case decideBool (sched.sharedBytes <= hw.maxSharedBytes) of
-           IsFalse _ => Left (ErrSharedOverflow sched.sharedBytes hw.maxSharedBytes)
-           IsTrue shOk =>
-             case decideBool (sched.threadsX * sched.threadsY <= hw.maxThreadsPerGroup) of
-               IsFalse _ => Left (ErrThreadsOverflow (sched.threadsX * sched.threadsY) hw.maxThreadsPerGroup)
-               IsTrue thOk =>
-                 case decideBool (1 <= sched.threadsX * sched.threadsY) of
-                   IsFalse _ => Left (ErrThreadsOverflow 0 hw.maxThreadsPerGroup)
-                   IsTrue posOk =>
-                     case decideBool (sched.regsPerThread <= hw.maxRegsPerThread) of
-                       IsFalse _ => Left (ErrRegsOverflow sched.regsPerThread hw.maxRegsPerThread)
-                       IsTrue regOk =>
-                         case decideBool (hw.warpWidth > 1) of
-                           IsFalse noWarp =>
-                             Right (MkValidContractionSchedule sched
-                               (lteBoolSound _ _ shOk)
-                               (lteBoolSound _ _ thOk)
-                               (lteBoolSound _ _ regOk)
-                               (lteBoolSound _ _ posOk)
-                               (\h => void (trueNotFalse (trans (sym h) noWarp)))
-                               fpOk)
-                           IsTrue _ =>
-                             case decideBool (natMod (sched.threadsX * sched.threadsY) hw.warpWidth == 0) of
-                               IsFalse _ => Left (ErrWarpMisaligned (sched.threadsX * sched.threadsY) hw.warpWidth)
-                               IsTrue wOk =>
-                                 Right (MkValidContractionSchedule sched
-                                   (lteBoolSound _ _ shOk)
-                                   (lteBoolSound _ _ thOk)
-                                   (lteBoolSound _ _ regOk)
-                                   (lteBoolSound _ _ posOk)
-                                   (\_ => natEqZeroSound _ wOk)
-                                   fpOk)
-  where
-    0 trueNotFalse : True = False -> Void
-    trueNotFalse Refl impossible
+checkContractionSchedule hw desc s@(MkContractionSchedule {}) =
+  admit hw desc ({ sharedBytes := contractionSharedBytes desc s } s) Refl

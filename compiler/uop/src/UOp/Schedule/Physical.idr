@@ -1,10 +1,15 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Checked schedules for the raw-buffer CPU entry point. A caller supplies
-||| borrowed input views and a fresh output spanning all addressed elements.
+||| Physical kernel bindings and checked row schedules over borrowed storage.
 module UOp.Schedule.Physical
 
+import Array.Core
+import Data.Fin
 import Data.List
+import Data.Maybe
+import Data.Nat
+import Data.So
+import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -18,21 +23,197 @@ import UOp.Types
 
 %default total
 
-||| Argument slots are shared across the whole scope. Only the row slices
-||| of output buffers are exclusive to an invocation.
+||| An output is a buffer to which the admitted graph actually writes.
 public export
-data CpuBinding = SharedInput | SharedExtent | ExclusiveRows
+data ParamAccess = ParamReadOnly | ParamReadWrite
 
-bindings : Nat -> List (Ty, OwnershipMode) -> Either String (List CpuBinding)
-bindings _ [] = Right []
-bindings i (p :: ps) = do
-  role <- case p of
-    (TLArray 1 _, Borrow) => Right SharedInput
-    (TArray 1 _, Borrow) => Right SharedInput
-    (TLArray 1 _, Unique) => Right ExclusiveRows
-    (TInt W64 Signed, Borrow) => Right SharedExtent
-    _ => Left ("CPU kernel expects a flat view or signed i64 bound at %arg" ++ show i)
-  pure (role :: !(bindings (S i) ps))
+public export
+Eq ParamAccess where
+  ParamReadOnly  == ParamReadOnly  = True
+  ParamReadWrite == ParamReadWrite = True
+  _              == _              = False
+
+public export
+Show ParamAccess where
+  show ParamReadOnly  = "read_only"
+  show ParamReadWrite = "read_write"
+
+public export
+record KernelParam where
+  constructor MkKernelParam
+  name   : String
+  ty     : Ty
+  access : ParamAccess
+  passing : OwnershipMode
+
+public export
+isOutputParam : KernelParam -> Bool
+isOutputParam p = p.access == ParamReadWrite
+
+public export
+isArrayTy : Ty -> Bool
+isArrayTy (TArray _ _)  = True
+isArrayTy (TLArray _ _) = True
+isArrayTy _             = False
+
+public export
+arrayElemTy : Ty -> Ty
+arrayElemTy (TArray _ el)  = el
+arrayElemTy (TLArray _ el) = el
+arrayElemTy t              = t
+
+-- A parallel output needs a single partition. Two different indices
+-- into the same buffer could alias across invocations.
+public export
+record OutputWrites where
+  constructor Writes
+  slot : Nat
+  element : Ty
+  common : Maybe UOpId
+
+-- The store targets in the verified graph determine the writable slots.
+-- A unique argument with no store is not another result. scratch is
+-- private to the launch and never has an external argument.
+export
+kernelBindings : FnGraph -> SM.SortedMap UOpId (RegionId, Nat, BlockArg) -> (UOpId -> Bool) ->
+                 Maybe (List KernelParam, SM.SortedMap Nat OutputWrites)
+kernelBindings fg args scratch = do
+  written <- collect SM.empty fg.nodes
+  pure (params 0 written fg.params, written)
+  where
+    collect : SM.SortedMap Nat OutputWrites -> List UOpNode -> Maybe (SM.SortedMap Nat OutputWrites)
+    collect acc [] = Just acc
+    collect acc (n :: ns) = case n.instr of
+      InstStore => do
+        [buf, ix, _] <- pure n.src | _ => Nothing
+        if scratch buf then collect acc ns else do
+          (home, slot, arg) <- SM.lookup buf args
+          guard (home == fg.root && arg.argMode == Unique)
+          let site = case SM.lookup slot acc of
+                Nothing => Writes slot (arrayElemTy arg.argTy) (Just ix)
+                Just w => if w.common == Just ix then w else { common := Nothing } w
+          collect (SM.insert slot site acc) ns
+      _ => collect acc ns
+
+    params : Nat -> SM.SortedMap Nat OutputWrites -> List (Ty, OwnershipMode) -> List KernelParam
+    params _ _ [] = []
+    params i written ((t, mode) :: rest) =
+      let access = if isJust (SM.lookup i written) then ParamReadWrite else ParamReadOnly
+      in MkKernelParam ("p" ++ show i) t access mode :: params (S i) written rest
+
+||| Bind an entire allocation at its origin. A view supplies its own
+||| element offset. Repeated identities must name the same read-only data.
+public export
+data LaunchArg : Type where
+  IntArg : Width -> Signedness -> Integer -> LaunchArg
+  ScalarArg : Ty -> LaunchArg
+  BufferArg : (allocation : Nat) -> ParamAccess -> Ty -> (bytes : Nat) -> LaunchArg
+  IndexArg : (allocation : Nat) -> Vector n Nat -> LaunchArg
+
+bufferLayout : LaunchArg -> Maybe (Nat, ParamAccess, Ty, Nat)
+bufferLayout (BufferArg key access t bytes) = Just (key, access, t, bytes)
+bufferLayout (IndexArg key xs) =
+  let [<len] = shape xs
+  in Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len)
+bufferLayout _ = Nothing
+
+-- The snapshot stays tied to the allocation. Before submission, prove the
+-- whole index window fits once, including the last row's terminal offset.
+data Snapshot : Type where
+  Indices : Vector n Nat -> Snapshot
+
+observe : Snapshot -> Nat -> Nat -> Either String IndexBounds
+observe (Indices xs) start endExclusive = do
+  let [<len] = shape xs
+  Left present <- pure (choose (start < endExclusive)) | _ => Left "empty index window"
+  Left fits <- pure (choose (endExclusive < S len)) | _ => Left "outside index backing"
+  let 0 lo = ltOpReflectsLT start endExclusive present
+      0 hi = fromLteSucc (ltOpReflectsLT endExclusive (S len) fits)
+      first = index1 xs (natToFinLT start {prf = transitive lo hi})
+      0 stop = trans (plusCommutative (S start) (minus endExclusive (S start)))
+                     (plusMinusLte (S start) endExclusive lo)
+      bounds = loop xs (S start) (minus endExclusive (S start))
+                    (replace {p = \m => LTE m len} (sym stop) hi) (Observed first first True)
+  if bounds.high <= 0x7FFFFFFFFFFFFFFF then Right bounds else Left "index exceeds signed i64"
+  where
+    loop : Vector n Nat -> (i, left : Nat) -> (0 fits : LTE (i + left) n) -> IndexBounds -> IndexBounds
+    loop _ _ Z _ b = b
+    loop v i (S left) fits b =
+      let 0 next = replace {p = \m => LTE m n} (sym (plusSuccRightSucc i left)) fits
+          0 inside : LT i n
+          inside = transitive (lteAddRight (S i)) next
+          x = index1 v (natToFinLT i {prf = inside})
+      in loop v (S i) left next (Observed (min b.low x) (max b.high x) (b.nondecreasing && x >= b.high))
+
+-- Other borrowed slots may refer to one immutable payload by identity and layout.
+Backings : Type
+Backings = SM.SortedMap Nat ((OwnershipMode, Ty, Nat), Maybe Snapshot)
+
+||| Validate the actual argument table before resolving the launch domains.
+export
+bindArguments : List KernelParam -> List LaunchArg -> Either String DomainEnv
+bindArguments ps args = do
+  storage <- validate SM.empty ps args
+  pure (Domains scalar require (indices storage))
+  where
+    validate : Backings -> List KernelParam -> List LaunchArg -> Either String Backings
+    validate seen [] [] = Right seen
+    validate seen (p :: rest) (a :: more) = do
+      let mismatch = "incorrect launch argument " ++ p.name
+      case a of
+        IntArg w s i => do
+          unless (p.ty == TInt w s && interpBits w s i == i) (Left mismatch)
+          validate seen rest more
+        ScalarArg t => case t of
+          TInt _ _ => Left mismatch
+          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else Left mismatch
+        _ => do
+          Just (key, access, ty, bytes) <- pure (bufferLayout a) | Nothing => Left mismatch
+          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) (Left mismatch)
+          let layout = (p.passing, arrayElemTy ty, bytes)
+          previous <- case SM.lookup key seen of
+            Nothing => Right Nothing
+            Just (other, facts) => do
+              unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
+              Right facts
+          observed <- case a of
+            IndexArg _ xs => do
+              unless (isNothing previous) (Left ("duplicate index payload for " ++ p.name))
+              Right (Just (Indices xs))
+            _ => Right previous
+          validate (SM.insert key (layout, observed) seen) rest more
+    validate _ _ _ = Left "incorrect binding count"
+
+    scalar : Nat -> Either String (Maybe Integer)
+    scalar slot = case nthList slot args of
+      Just (IntArg _ _ i) => Right (Just i)
+      _ => Left ("missing integer argument " ++ show slot)
+
+    require : StoragePort -> Nat -> Either String ()
+    require (ScratchBytes bytes) need = unless (need <= bytes) (Left "GPU scratch buffer too small")
+    require (AtSlot slot) need = case nthList slot args >>= bufferLayout of
+      Just (_, _, _, bytes) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
+      _ => Left ("missing buffer " ++ show slot)
+    require ResultBuffers need =
+      traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
+                       _ => Right ()) args
+
+    indices : Backings -> Nat -> Nat -> Nat -> Either String (Maybe IndexBounds)
+    indices storage slot start endExclusive = do
+      Just (key, _, _, _) <- pure (nthList slot args >>= bufferLayout) | Nothing => Left "missing index buffer"
+      Just (_, Just snapshot) <- pure (SM.lookup key storage)
+        | _ => Left ("missing index snapshot at slot " ++ show slot)
+      Just <$> observe snapshot start endExclusive
+
+||| Both implementations read the two operands and write independent rows.
+||| The inputs may share storage with each other.
+export
+productRoles : FnGraph -> ContractionDesc -> Bool
+productRoles fg d =
+  mode d.outBufSlot == Just Unique && mode d.lhs.bufSlot == Just Borrow && mode d.rhs.bufSlot == Just Borrow
+  where
+    mode : Nat -> Maybe OwnershipMode
+    mode i = map snd (nthList i fg.params)
 
 -- Two unrelated symbolic bounds carry no ordering evidence.
 public export
@@ -88,27 +269,9 @@ data RowWork : (0 hw : HwProfile) -> Type where
 public export
 record CpuKernel (0 hw : HwProfile) where
   constructor ScopedRows
-  slots : List CpuBinding
+  slots : List KernelParam
   partition : RowPartition
   work : RowWork hw
-
--- The caller's unique buffer is the physical disjointness guarantee.
--- No non-aliasing promise is needed between the borrowed arguments.
-checkViews : List CpuBinding -> ContractionDesc -> Either String ()
-checkViews slots d = do
-  let Just ExclusiveRows = nthList d.outBufSlot slots
-        | _ => Left "CPU output requires a unique buffer disjoint from borrowed inputs"
-  let mode = \op => nthList op.bufSlot slots
-  case (mode d.lhs, mode d.rhs) of
-    (Just SharedInput, Just SharedInput) => Right ()
-    _ => Left "CPU input views require borrowed storage"
-
-arrayPartition : ArrayKernel -> Either String RowPartition
-arrayPartition op =
-  let width = case op.action of
-        ScaleMap v _ _ => v.cols
-        SumRows {} => BoundNat 1
-  in rowPartition op.rows width width
 
 -- The graph parser proves identical input types and conversions on both
 -- operands, including the type of the product fed to the reduction.
@@ -129,28 +292,42 @@ conversions vc = do
     _ => Left "CPU register tiles require an F32 result or a final narrowing to F16 or BF16"
   Right (src, dst)
 
-||| The verified graph already determines its operation and static spans.
-||| CPU planning checks buffer ownership and exclusive row partitions.
-public export
-planCpuKernel : (kernel : VerifiedKernel) -> Either String (CpuKernel (hwProfileForTarget (kernelTarget kernel)))
-planCpuKernel kernel = do
+||| Check the supplied storage against the same graph whose row kernel
+||| will be emitted. The partition is valid for every invocation.
+export
+planCpuKernel : (kernel : VerifiedKernel) -> List LaunchArg ->
+                Either String (CpuKernel (hwProfileForTarget (kernelTarget kernel)))
+planCpuKernel kernel args = do
   let fg = kernel.graph
   if (kernelTarget kernel).backend /= BackendLLVM || isTpuKernel kernel
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
-  slots <- bindings 0 fg.params
+  Just (slots, _) <- pure (kernelBindings fg (indexArgs fg.regions) (const False))
+    | Nothing => Left "CPU output requires a unique buffer"
+  traverse_ cpuSlot slots
+  env <- bindArguments slots args
   case kernelForm kernel of
     ArrayForm op => do
-      part <- arrayPartition op
+      checkStorage env op.storage
+      let width = rowWidth op.action
+      part <- rowPartition op.rows width width
       Right (ScopedRows slots part (OrderedArray op.action))
     ProductForm vc seed (Right shape) => do
-      let d = vc.desc
       (src, dst) <- conversions vc
-      checkViews slots d
+      unless (productRoles fg vc.desc) (Left "CPU product requires borrowed inputs and a unique output")
+      checkProduct env vc shape SameWidth
       part <- rowPartition shape.rows shape.cols shape.outPitch
-      let Right win = selectVerifiedContractionSchedule (hwProfileForTarget (kernelTarget kernel)) d
-            | Left err => Left (show err)
-      let op = MkCpuDot d win src dst seed shape.inner shape.lhsPitch shape.rhsPitch
+      let Just op = selectExecution (hwProfileForTarget (kernelTarget kernel)) vc
+                      (\win => Just (MkCpuDot vc.desc win src dst seed shape.inner shape.lhsPitch shape.rhsPitch))
+            | Nothing => Left "no legal CPU register tile"
       Right (ScopedRows slots part (OrderedDot op))
     ProductForm _ _ (Left err) => Left (show err)
     OtherForm err => Left (show err)
+  where
+    cpuSlot : KernelParam -> Either String ()
+    cpuSlot p = case (p.ty, p.passing) of
+      (TLArray 1 _, Borrow) => Right ()
+      (TArray 1 _, Borrow) => Right ()
+      (TLArray 1 _, Unique) => Right ()
+      (TInt W64 Signed, Borrow) => Right ()
+      _ => Left ("CPU kernel expects a flat view or signed i64 bound at " ++ p.name)

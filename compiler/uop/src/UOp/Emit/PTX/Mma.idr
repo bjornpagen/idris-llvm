@@ -430,9 +430,13 @@ emitAmperePlan hdr spec ig p st0 = do
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
   Right (insn "ret;" (foldl storeTile s65 accs))
 
-public export
-emitAmpereTensorMma : PtxKernelHeader -> GpuKernelSpec -> IndexedGraph ->
-                      CheckedContraction -> PtxState -> Either String PtxState
-emitAmpereTensorMma hdr spec ig m st0 = do
+export
+emitAmpereTensorMma : PtxKernelHeader -> GpuKernelSpec -> Either String (PtxLaunchPlan, PtxState)
+emitAmpereTensorMma hdr spec = do
+  let MapTiledMma m = spec.launch | _ => Left "PTX kernel has no selected MMA tile"
+      ig = indexKernel spec
   plan <- parseAmperePlan spec ig m
-  emitAmperePlan hdr spec ig plan st0
+  state <- emitAmperePlan hdr spec ig plan initPtxState
+  let launch = MkPtxLaunchPlan hdr DirReqNtid [] m.sched.sharedBytes 0 16
+                 (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK) m.sched.regsPerThread
+  Right (launch, state)

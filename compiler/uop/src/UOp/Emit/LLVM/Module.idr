@@ -33,6 +33,7 @@ import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Schedule.Contraction
+import UOp.Schedule.Physical
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
@@ -44,9 +45,9 @@ import UOp.Wire
 ||| Array clients lend raw storage and a fresh output. Managed Idris
 ||| functions keep their own calling convention and ownership lowering.
 export
-emitArrayModule : VerifiedKernel -> Either String String
-emitArrayModule kernel = do
-  body <- emitCpuContraction kernel
+emitArrayModule : VerifiedKernel -> List LaunchArg -> Either String String
+emitArrayModule kernel args = do
+  body <- emitCpuContraction kernel args
   pure ("target triple = \"" ++ (kernelTarget kernel).triple ++ "\"\n\n" ++ body)
 
 -- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)

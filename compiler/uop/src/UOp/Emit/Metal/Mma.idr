@@ -173,13 +173,13 @@ record OnlineVocabStage1Plan where
   numChunks  : Nat
   chunkCols  : Nat
   fmaMode    : FormBFmaMode
-  pInvTemp   : GpuKernelParam
-  pSoftcap   : GpuKernelParam
-  pMask      : Maybe GpuKernelParam
-  pPartMax   : GpuKernelParam
-  pPartSum   : GpuKernelParam
-  pPartW     : GpuKernelParam
-  pPartArgmx : GpuKernelParam
+  pInvTemp   : KernelParam
+  pSoftcap   : KernelParam
+  pMask      : Maybe KernelParam
+  pPartMax   : KernelParam
+  pPartSum   : KernelParam
+  pPartW     : KernelParam
+  pPartArgmx : KernelParam
 
 ||| Closed execution-kind plan parsed once at the boundary so downstream emitters
 ||| carry only the validated fields legal for each contraction kind.
@@ -213,9 +213,9 @@ rhsSlicesOf (KindOnlineVocabStage1 _)    = [MkRhsSlice "acc" 0]
 record MetalMmaPlanInfo where
   constructor MkMetalMmaPlanInfo
   contr       : CheckedContraction
-  pA          : GpuKernelParam
-  pB          : GpuKernelParam
-  pC          : GpuKernelParam
+  pA          : KernelParam
+  pB          : KernelParam
+  pC          : KernelParam
   inFmt       : MmaInputFmt
   accumPolicy : MmaAccumPolicy
   accFmt      : MmaAccFmt
@@ -312,7 +312,7 @@ isValidMaskElem (TInt W8 Unsigned) = True
 isValidMaskElem (TInt W32 Signed)  = True
 isValidMaskElem _                  = False
 
-parseRwArrayParam : GpuKernelSpec -> Nat -> Ty -> String -> Either String GpuKernelParam
+parseRwArrayParam : GpuKernelSpec -> Nat -> Ty -> String -> Either String KernelParam
 parseRwArrayParam spec slot expectedTy label = do
   p <- paramAt spec slot
   require (isArrayTy p.ty && p.access == ParamReadWrite)
@@ -321,14 +321,14 @@ parseRwArrayParam spec slot expectedTy label = do
     ("Metal MMA " ++ label ++ " element type mismatch: expected " ++ show expectedTy ++ ", got " ++ show (arrayElemTy p.ty))
   Right p
 
-parseScalarF32Param : GpuKernelSpec -> Nat -> String -> Either String GpuKernelParam
+parseScalarF32Param : GpuKernelSpec -> Nat -> String -> Either String KernelParam
 parseScalarF32Param spec slot label = do
   p <- paramAt spec slot
   require (not (isArrayTy p.ty) && p.ty == TF32)
     ("Metal MMA " ++ label ++ " must be a scalar TF32 parameter")
   Right p
 
-parseOptionalMaskParam : GpuKernelSpec -> Maybe Nat -> Either String (Maybe GpuKernelParam)
+parseOptionalMaskParam : GpuKernelSpec -> Maybe Nat -> Either String (Maybe KernelParam)
 parseOptionalMaskParam _    Nothing     = Right Nothing
 parseOptionalMaskParam spec (Just slot) = do
   p <- paramAt spec slot
@@ -336,7 +336,7 @@ parseOptionalMaskParam spec (Just slot) = do
     "Metal MMA online vocab mask must be a read_only uchar or int device array"
   Right (Just p)
 
-parseKindPlan : GpuKernelSpec -> ContractionSchedule -> CheckedContraction -> GpuKernelParam -> Ty ->
+parseKindPlan : GpuKernelSpec -> ContractionSchedule -> CheckedContraction -> KernelParam -> Ty ->
                 MmaAccFmt -> Either String MmaKindPlan
 parseKindPlan spec tc m pC cEl accFmt =
   let aIdx = m.desc.lhs.bufSlot
@@ -400,10 +400,6 @@ parseMetalMmaPlan cfg spec ig m = do
            && natMod tc.tileK 8 == 0)
     "Metal MMA tile dimensions must be positive multiples of 8x8 simdgroup tiles"
   require (m.rows > 0 && m.cols > 0 && m.inner > 0) "Metal MMA requires positive matrix extents"
-  -- Every lane computes its tile coordinates before the boundary predicate.
-  require (alignUpNat m.rows tc.tileM <= maxGpuUint32 &&
-           alignUpNat m.cols tc.tileN <= maxGpuUint32)
-    "Metal MMA padded row and column coordinates must fit uint"
   require (m.lhsStride >= m.inner) "Metal MMA LHS stride must cover inner dimension"
   require (not ig.hasImplicitOut) "Metal MMA expects an explicit read-write output buffer"
   require (cIdx /= aIdx && cIdx /= bIdx) "Metal MMA output buffer cannot alias input buffer"
@@ -1025,7 +1021,7 @@ emitSimdgroupMma raster plan epi st1 =
 --    Adjacent chunks can share a physical tile. Only columns in the source
 --    chunk contribute to its four partial outputs.
 
-emitVocabPushElem : Nat -> FormBFmaMode -> Maybe GpuKernelParam -> String -> String -> MetalState -> MetalState
+emitVocabPushElem : Nat -> FormBFmaMode -> Maybe KernelParam -> String -> String -> MetalState -> MetalState
 emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
   let pushFn = "idris_formb_push_" ++ formBTag fma
       body =
@@ -1036,7 +1032,7 @@ emitVocabPushElem ind fma pMask gcVar elemIdx st0 =
              maybe "" (\pm => " && " ++ pm.name ++ "[" ++ gcVar ++ "] != 0") pMask
   in emitLine ind "}" (emitLines (S ind) body (emitLine ind ("if (" ++ cond ++ ") {") st0))
 
-emitVocabAccPush : Nat -> FormBFmaMode -> Bool -> Maybe GpuKernelParam -> MetalState -> MetalState
+emitVocabAccPush : Nat -> FormBFmaMode -> Bool -> Maybe KernelParam -> MetalState -> MetalState
 emitVocabAccPush ind fma fullGrid pMask st0 =
   let innerNi : Nat -> MetalState -> MetalState
       innerNi i s0 =
@@ -1153,10 +1149,11 @@ mmaContractComment plan =
   ++ " policy=" ++ show plan.accumPolicy
   ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
 
-public export
-emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> CheckedContraction ->
-                      MetalState -> Either String MetalState
-emitTensorMmaKernel cfg spec ig m st0 = do
+export
+emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> MetalState -> Either String MetalState
+emitTensorMmaKernel cfg spec st0 = do
+  let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
+      ig = indexKernel spec
   plan <- parseMetalMmaPlan cfg spec ig m
   let emitHdr : MetalState -> MetalState
       emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) (bindRootParams spec ig s))

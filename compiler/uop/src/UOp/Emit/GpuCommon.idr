@@ -10,7 +10,6 @@
 ||| `UOp.Proof.TensorCore` (zero scattered magic constants).
 module UOp.Emit.GpuCommon
 
-import Array.Core
 import Data.Bits
 import Data.Fin
 import Data.List
@@ -28,7 +27,7 @@ import UOp.Request
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
-import UOp.Schedule.Physical
+import public UOp.Schedule.Physical
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -38,21 +37,6 @@ import UOp.Types
 %default total
 
 -- 1. Closed Backend Tier, Access, and Mode ADTs (Illegal States Unrepresentable)
-
-||| Closed kernel buffer access mode replacing contradictory `(isOutput, isReadOnly)` flags.
-public export
-data ParamAccess = ParamReadOnly | ParamReadWrite
-
-public export
-Eq ParamAccess where
-  ParamReadOnly  == ParamReadOnly  = True
-  ParamReadWrite == ParamReadWrite = True
-  _              == _              = False
-
-public export
-Show ParamAccess where
-  show ParamReadOnly  = "read_only"
-  show ParamReadWrite = "read_write"
 
 ||| Apple Silicon GPU codegen tier:
 ||| - `GpuMetalM2`: MSL 3.2 live M2 Max execution (`simdgroup_float8x8`/`half8x8`).
@@ -270,30 +254,6 @@ tySupportsWarpSimdCombine BackendPTX   _            = False
 tySupportsWarpSimdCombine _            _            = False
 
 -- 3. GPU Kernel Spec, Closed Launch Representation, and `MTLResidencySet` Metadata
-
-public export
-record GpuKernelParam where
-  constructor MkGpuKernelParam
-  name   : String
-  ty     : Ty
-  access : ParamAccess
-  passing : OwnershipMode
-
-public export
-isOutputParam : GpuKernelParam -> Bool
-isOutputParam p = p.access == ParamReadWrite
-
-public export
-isArrayTy : Ty -> Bool
-isArrayTy (TArray _ _)  = True
-isArrayTy (TLArray _ _) = True
-isArrayTy _             = False
-
-public export
-arrayElemTy : Ty -> Ty
-arrayElemTy (TArray _ el)  = el
-arrayElemTy (TLArray _ el) = el
-arrayElemTy t              = t
 
 ||| Closed resolved RHS storage layout carried by `CheckedContraction`.
 ||| - `CheckedRhsStrided transposed stride`: row-major `B[K, stride]` (`False`)
@@ -671,114 +631,10 @@ data LaunchStorage
   | ProductDomains VerifiedContraction DenseBounds ProductColumns
   | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
-||| Bind an entire allocation at its origin. A view supplies its own
-||| element offset. Repeated identities must name the same read-only data.
-public export
-data LaunchArg : Type where
-  IntArg : Width -> Signedness -> Integer -> LaunchArg
-  ScalarArg : Ty -> LaunchArg
-  BufferArg : (allocation : Nat) -> ParamAccess -> Ty -> (bytes : Nat) -> LaunchArg
-  IndexArg : (allocation : Nat) -> Vector n Nat -> LaunchArg
-
-bufferLayout : LaunchArg -> Maybe (Nat, ParamAccess, Ty, Nat)
-bufferLayout (BufferArg key access t bytes) = Just (key, access, t, bytes)
-bufferLayout (IndexArg key xs) =
-  let [<len] = shape xs
-  in Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len)
-bufferLayout _ = Nothing
-
--- The snapshot stays tied to the allocation. Before submission, prove the
--- whole index window fits once, including the last row's terminal offset.
-data Snapshot : Type where
-  Indices : Vector n Nat -> Snapshot
-
-observe : Snapshot -> Nat -> Nat -> Either String IndexBounds
-observe (Indices xs) start endExclusive = do
-  let [<len] = shape xs
-  Left present <- pure (choose (start < endExclusive)) | _ => Left "empty GPU index window"
-  Left fits <- pure (choose (endExclusive < S len)) | _ => Left "outside GPU index backing"
-  let 0 lo = ltOpReflectsLT start endExclusive present
-      0 hi = fromLteSucc (ltOpReflectsLT endExclusive (S len) fits)
-      first = index1 xs (natToFinLT start {prf = transitive lo hi})
-      0 stop = trans (plusCommutative (S start) (minus endExclusive (S start)))
-                     (plusMinusLte (S start) endExclusive lo)
-      bounds = loop xs (S start) (minus endExclusive (S start))
-                    (replace {p = \m => LTE m len} (sym stop) hi) (Observed first first True)
-  if bounds.high <= 0x7FFFFFFFFFFFFFFF then Right bounds else Left "GPU index exceeds signed i64"
-  where
-    loop : Vector n Nat -> (i, left : Nat) -> (0 fits : LTE (i + left) n) -> IndexBounds -> IndexBounds
-    loop _ _ Z _ b = b
-    loop v i (S left) fits b =
-      let 0 next = replace {p = \m => LTE m n} (sym (plusSuccRightSucc i left)) fits
-          0 inside : LT i n
-          inside = transitive (lteAddRight (S i)) next
-          x = index1 v (natToFinLT i {prf = inside})
-      in loop v (S i) left next (Observed (min b.low x) (max b.high x) (b.nondecreasing && x >= b.high))
-
--- Other borrowed slots may refer to one immutable payload by identity and layout.
-Backings : Type
-Backings = SM.SortedMap Nat ((OwnershipMode, Ty, Nat), Maybe Snapshot)
-
--- The implicit scalar result is the last writable binding, exactly as
--- in both shader signatures. No scalar argument can stand for a buffer.
-bindings : List GpuKernelParam -> List LaunchArg -> Either String DomainEnv
-bindings ps args = do
-  storage <- validate SM.empty ps args
-  pure (Domains scalar require (indices storage))
-  where
-    validate : Backings -> List GpuKernelParam -> List LaunchArg -> Either String Backings
-    validate seen [] [] = Right seen
-    validate seen (p :: rest) (a :: more) = do
-      let mismatch = "incorrect launch argument " ++ p.name
-      case a of
-        IntArg w s i => do
-          unless (p.ty == TInt w s && interpBits w s i == i) (Left mismatch)
-          validate seen rest more
-        ScalarArg t => case t of
-          TInt _ _ => Left mismatch
-          _ => if t == p.ty && isGpuScalarTy t then validate seen rest more else Left mismatch
-        _ => do
-          Just (key, access, ty, bytes) <- pure (bufferLayout a) | Nothing => Left mismatch
-          unless (isArrayTy ty && p.ty == ty && p.access == access && bytes <= 0x7FFFFFFFFFFFFFFF) (Left mismatch)
-          let layout = (p.passing, arrayElemTy ty, bytes)
-          previous <- case SM.lookup key seen of
-            Nothing => Right Nothing
-            Just (other, facts) => do
-              unless (p.passing == Borrow && layout == other) (Left ("conflicting backing for " ++ p.name))
-              Right facts
-          observed <- case a of
-            IndexArg _ xs => do
-              unless (isNothing previous) (Left ("duplicate index payload for " ++ p.name))
-              Right (Just (Indices xs))
-            _ => Right previous
-          validate (SM.insert key (layout, observed) seen) rest more
-    validate _ _ _ = Left "incorrect GPU binding count"
-
-    scalar : Nat -> Either String (Maybe Integer)
-    scalar slot = case nthList slot args of
-      Just (IntArg _ _ i) => Right (Just i)
-      _ => Left ("missing GPU integer argument " ++ show slot)
-
-    require : StoragePort -> Nat -> Either String ()
-    require (ScratchBytes bytes) need = unless (need <= bytes) (Left "GPU scratch buffer too small")
-    require (AtSlot slot) need = case nthList slot args >>= bufferLayout of
-      Just (_, _, _, bytes) => unless (need <= bytes) (Left ("buffer too small at slot " ++ show slot))
-      _ => Left ("missing GPU buffer " ++ show slot)
-    require ResultBuffers need =
-      traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
-                       _ => Right ()) args
-
-    indices : Backings -> Nat -> Nat -> Nat -> Either String (Maybe IndexBounds)
-    indices storage slot start endExclusive = do
-      Just (key, _, _, _) <- pure (nthList slot args >>= bufferLayout) | Nothing => Left "missing index buffer"
-      Just (_, Just snapshot) <- pure (SM.lookup key storage)
-        | _ => Left ("missing index snapshot at slot " ++ show slot)
-      Just <$> observe snapshot start endExclusive
-
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
 export
-data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List GpuKernelParam)
+data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List KernelParam)
                                      (LaunchMapping, LaunchStorage) (List SharedBuffer) Nat
 
 ||| A serial fold length or a strided origin is absent from the grid.
@@ -791,8 +647,8 @@ evalLaunchGrid (MkGpuKernelSpec _ fg ig ps (lm, storage) _ _) args =
   in if bx == 0 || by == 0 || bz == 0
        then Left (ErrInvalidBlock bx by bz)
        else do
-         let out = MkGpuKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
-         Right env <- pure (bindings (if ig.hasImplicitOut then ps ++ [out] else ps) args)
+         let out = MkKernelParam "out_result" (TLArray 1 fg.retTy) ParamReadWrite Unique
+         Right env <- pure (bindArguments (if ig.hasImplicitOut then ps ++ [out] else ps) args)
            | Left msg => Left (ErrStorageDomain msg)
          gx <- evalAxis "x" rx
          gy <- evalAxis "y" ry
@@ -850,7 +706,7 @@ indexKernel : GpuKernelSpec -> IndexedGraph
 indexKernel (MkGpuKernelSpec _ _ ig _ _ _ _) = ig
 
 export
-(.params) : GpuKernelSpec -> List GpuKernelParam
+(.params) : GpuKernelSpec -> List KernelParam
 (.params) (MkGpuKernelSpec _ _ _ ps _ _ _) = ps
 
 export
@@ -970,7 +826,7 @@ residencySpecFor spec hasImpOut =
                  else baseBs
   in MkMetalResidencySpec spec.name ("idris_residency_" ++ spec.name) True allBs
   where
-    go : Nat -> List GpuKernelParam -> List ResidencyBinding
+    go : Nat -> List KernelParam -> List ResidencyBinding
     go _ [] = []
     go i (p :: ps) =
       MkResidencyBinding i p.name p.access (isArrayTy p.ty) (arrayElemTy p.ty) :: go (S i) ps
@@ -1180,10 +1036,10 @@ record ParamGroups where
   fScalars : List Nat
 
 public export
-classifyParams : List GpuKernelParam -> ParamGroups
+classifyParams : List KernelParam -> ParamGroups
 classifyParams ps = go 0 ps [] Nothing [] []
   where
-    go : Nat -> List GpuKernelParam -> List Nat -> Maybe Nat -> List Nat -> List Nat -> ParamGroups
+    go : Nat -> List KernelParam -> List Nat -> Maybe Nat -> List Nat -> List Nat -> ParamGroups
     go _ [] ro ob is fs = MkParamGroups (reverse ro) ob (reverse is) (reverse fs)
     go i (p :: rest) ro ob is fs =
       if isArrayTy p.ty then
@@ -1242,14 +1098,6 @@ rootSlotM ig root mode u = do
   (home, slot, arg) <- SM.lookup u ig.argMap
   guard (home == root.rgnId && arg.argMode == mode)
   pure slot
-
--- A parallel output needs a single partition. Two different indices
--- into the same buffer could alias across invocations.
-record OutputWrites where
-  constructor Writes
-  slot : Nat
-  element : Ty
-  common : Maybe UOpId
 
 -- The grid need not cover a serial reduction or a leader's stores.
 -- Retain the actual coordinates of every unpartitioned access.
@@ -1475,13 +1323,10 @@ fitsOutput (i,ty,shape) = do
 -- A cooperative launch changes the mapping from threads to outputs. Only
 -- select it when the emitter implements the whole operation and the graph
 -- licenses reordering. A store alone says nothing about disjointness.
-scheduledContraction : HwTarget -> VerifiedKernel -> IndexedGraph -> Maybe CheckedContraction
-scheduledContraction target kernel ig = do
-  let ProductForm vc 0 _ = kernelForm kernel | _ => Nothing
-  let fg = kernel.graph
-      d = vc.desc
-  (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
-  guard (fpContractAllowsMma d.fpContract)
+scheduleMma : (hw : HwProfile) -> IndexedGraph -> (vc : VerifiedContraction) ->
+              ValidContractionSchedule hw vc.desc -> Maybe CheckedContraction
+scheduleMma hw ig vc vs = do
+  let d = vc.desc
   guard (isNothing d.rowOffSlot)
   m   <- constI64InMap ig.nodeMap vc.mExtent
   n   <- constI64InMap ig.nodeMap vc.nExtent
@@ -1525,15 +1370,15 @@ scheduledContraction target kernel ig = do
         _ => cast n
   Right part <- pure (rowPartition (BoundNat (cast m)) (BoundNat cols) (BoundNat (cast ldC)))
     | Left _ => Nothing
-  let hw = hwProfileForTarget target
-      blockN = case rhsStor of CheckedRhsBlockedN width => Just width; _ => Nothing
-  Right vs <- pure (selectVerifiedContractionSchedule {blockN} hw d) | Left _ => Nothing
   -- Product verification already proves homogeneous direct loads, the
   -- conversion chain and every epilogue store. Check target limits here.
   let sc = vs.sched
       aEl = reprElemTy d.lhs.repr
-  case (target.backend, sc.tileKind) of
+  case (hw.target.backend, sc.tileKind) of
     (BackendMetal, TileSimdgroupMma) => do
+      -- Lanes form their coordinates before applying the edge predicate.
+      guard (alignUpNat (cast m) sc.tileM <= maxGpuUint32 &&
+             alignUpNat (cast n) sc.tileN <= maxGpuUint32)
       accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
       guard (case accPolicy of
                AccExactF32        => True
@@ -1561,7 +1406,7 @@ scheduledContraction target kernel ig = do
       guard (ldA == k && ldC == n)
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
-  pure (MkCheckedContraction hw d vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding)
+  pure (MkCheckedContraction hw vc.desc vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding)
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -1683,9 +1528,9 @@ elementLaunch fg ig writes bx = do
       pure (MapElement1D (MkElementAxis a.nodeId ext width), shapes)
     [a, b] => do
       shapes <- checkRows fg ig writes a b
-      r <- extent 16 a
-      c <- extent 16 b
-      pure (MapElement2D (MkElementAxis a.nodeId r 16) (MkElementAxis b.nodeId c 16), shapes)
+      r <- extent elementWidth a
+      c <- extent elementWidth b
+      pure (MapElement2D (MkElementAxis a.nodeId r elementWidth) (MkElementAxis b.nodeId c elementWidth), shapes)
     _ => Nothing
   where
     rank : UOpNode -> Maybe (Nat, UOpNode)
@@ -1711,15 +1556,14 @@ elementLaunch fg ig writes bx = do
         _ => Nothing
 
 -- The two reads may share storage. Unique destinations, including all
--- partials, were established separately by writeSlots and the matcher.
+-- partials, were established separately by kernelBindings and the matcher.
 productStorage : FnGraph -> IndexedGraph -> LaunchMapping -> VerifiedContraction ->
                  Either ContractionReject DenseBounds -> Maybe LaunchStorage
 productStorage fg ig launch vc direct = do
   let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
       borrowed = \i => do (t, Borrow) <- nthList i fg.params | _ => Nothing
                           pure (i, arrayElemTy t)
-  _ <- borrowed vc.desc.lhs.bufSlot
-  _ <- borrowed vc.desc.rhs.bufSlot
+  guard (productRoles fg vc.desc)
   -- The verified single-product form already checked these same bounds
   -- during classification. Rebind the dynamic operands only at launch.
   Left _ <- pure direct | Right b => pure (ProductDomains vc b SameWidth)
@@ -1759,18 +1603,27 @@ extractGpuKernelFromFn kernel = do
   views <- indexViews base fg.nodes
   let indexed = { views := views } base
   root <- findRgnM indexed fg.root
-  written <- writeSlots indexed root SM.empty fg.nodes
-  let ps = mkParams 0 written fg.params
-      width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
+  (ps, written) <- kernelBindings fg indexed.argMap (\u => case map (.instr) (findNodeM indexed u) of
+    Just (InstAlloc _) => True
+    _ => False)
+  let width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
   bs <- traverse (buffer indexed) (filter (\n => n.op == OpAlloc) fg.nodes)
   let destinations = SM.values written
   -- Cooperative plans consume straight-line spans without a label stack.
   let special = do
         guard (all (null . (.decls)) fg.regions)
-        (MapTiledMma <$> scheduledContraction target kernel indexed)
-          <|> (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
-          <|> matchWarpLaunch target fg indexed width
+        case kernelForm kernel of
+          ProductForm vc seed _ => selectExecution hw vc $ \win => case win.sched.tileKind of
+            TileScalarExact => do
+              (lm@(MapElement2D _ _), _) <- elementLaunch fg indexed destinations width | _ => Nothing
+              guard (launchBlockDims lm == (win.sched.threadsX, win.sched.threadsY, 1))
+              pure lm
+            _ => do
+              guard (seed == 0)
+              MapTiledMma <$> scheduleMma hw indexed vc win
+          _ => (guard (target.backend == BackendMetal) *> matchMetalGroup fg indexed width)
+                 <|> matchWarpLaunch target fg indexed width
   (lm, domains) <- case special of
     Nothing => elementLaunch fg indexed destinations width
     Just mapping => do
@@ -1813,31 +1666,6 @@ extractGpuKernelFromFn kernel = do
       count <- constI64InMap ig.nodeMap u
       guard (isArrayTy n.ty && count > 0)
       pure (MkSharedBuffer n.nodeId (arrayElemTy n.ty) (cast count))
-
-    -- Checked stores write a linear buffer. Immutable array views are
-    -- read-only. Only kernel-local scratch has no external binding.
-    writeSlots : IndexedGraph -> RegionNode -> SM.SortedMap Nat OutputWrites -> List UOpNode ->
-                 Maybe (SM.SortedMap Nat OutputWrites)
-    writeSlots _ _ acc [] = Just acc
-    writeSlots ig root acc (n :: ns) = case n.instr of
-      InstStore => do
-        [buf, ix, _] <- pure n.src | _ => Nothing
-        case map (.instr) (findNodeM ig buf) of
-          Just (InstAlloc _) => writeSlots ig root acc ns
-          _ => do
-            slot <- rootSlotM ig root Unique buf
-            ty <- findValueTyM ig buf
-            let site = case SM.lookup slot acc of
-                  Nothing => Writes slot (arrayElemTy ty) (Just ix)
-                  Just w => if w.common == Just ix then w else { common := Nothing } w
-            writeSlots ig root (SM.insert slot site acc) ns
-      _ => writeSlots ig root acc ns
-
-    mkParams : Nat -> SM.SortedMap Nat OutputWrites -> List (Ty, OwnershipMode) -> List GpuKernelParam
-    mkParams _ _ [] = []
-    mkParams i wr ((t, mode) :: rest) =
-      let acc = if isArrayTy t && isJust (SM.lookup i wr) then ParamReadWrite else ParamReadOnly
-      in MkGpuKernelParam ("p" ++ show i) t acc mode :: mkParams (S i) wr rest
 
 -- 6. Pure IEEE-754 Binary64 -> Hex / Binary32 / MSL Float Literal Codecs
 

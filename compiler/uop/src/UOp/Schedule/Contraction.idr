@@ -92,18 +92,21 @@ export
 data ArrayFootprint = Access Nat Ty StorageDomain StorageDomain
                     | Segments AffineBound Nat Nat Nat Nat
 
+export
+rowWidth : ArrayAction -> AffineBound
+rowWidth (ScaleMap v _ _) = v.cols
+rowWidth (SumRows {}) = BoundNat 1
+
 footprint : AffineBound -> ArrayAction -> ArrayFootprint
 footprint rows action = case action of
-  ScaleMap v _ _ => read v v.cols
-  SumRows (ReadRows v) _ _ _ => read v (BoundNat 1)
+  ScaleMap v _ _ => read v
+  SumRows (ReadRows v) _ _ _ => read v
   SumRows (SegmentedRows offsets indices weights samples) _ _ _ =>
     Segments rows offsets indices weights samples
   where
-    write : AffineBound -> StorageDomain
-    write width = rectangle rows width width
-
-    read : AffineRead -> AffineBound -> ArrayFootprint
-    read v width = Access v.inputSlot TF32 (AffineInput rows v) (write width)
+    read : AffineRead -> ArrayFootprint
+    read v = let width = rowWidth action in
+             Access v.inputSlot TF32 (AffineInput rows v) (rectangle rows width width)
 
 ||| The caller establishes exclusivity of every contiguous output.
 export

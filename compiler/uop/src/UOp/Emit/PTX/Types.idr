@@ -1217,7 +1217,7 @@ validatePostEmitPtxState plan st = do
 ||| Construct the structured `PtxBindingPlan` directly from the one checked
 ||| `PtxLaunchPlan`, kernel parameter access metadata, and emitted SFU use.
 public export
-buildPtxBindingPlan : PtxLaunchPlan -> List GpuKernelParam -> PtxSfuUse -> PtxBindingPlan
+buildPtxBindingPlan : PtxLaunchPlan -> List KernelParam -> PtxSfuUse -> PtxBindingPlan
 buildPtxBindingPlan plan specParams sfu =
   let hdr          = plan.header
       blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
@@ -1248,7 +1248,7 @@ buildPtxBindingPlan plan specParams sfu =
        sfu
        RungEmitted
   where
-    mkOne : (PtxKernelParam, GpuKernelParam) -> PtxParamBinding
+    mkOne : (PtxKernelParam, KernelParam) -> PtxParamBinding
     mkOne (kp, gp) =
       case kp.ty of
         PParamScalar sc =>

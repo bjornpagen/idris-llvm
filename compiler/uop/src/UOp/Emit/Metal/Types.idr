@@ -283,7 +283,7 @@ bindVar u nm st =
   , emitted := SS.insert u st.emitted } st
 
 public export
-paramAt : GpuKernelSpec -> Nat -> Either String GpuKernelParam
+paramAt : GpuKernelSpec -> Nat -> Either String KernelParam
 paramAt spec idx = case listNth idx spec.params of
   Just param => Right param
   Nothing    => Left ("missing parameter " ++ show idx ++ " in Metal kernel " ++ spec.name)
@@ -339,7 +339,7 @@ emitSignature spec ig includeGridSize st0 =
       allArgs = pArgs ++ impArgs ++ cArgs ++ sgArgs
   in emitLines 0 (formatCommaArgs allArgs) st2
   where
-    mkParamArgs : Nat -> List GpuKernelParam -> (List String, Nat)
+    mkParamArgs : Nat -> List KernelParam -> (List String, Nat)
     mkParamArgs idx [] = ([], idx)
     mkParamArgs idx (p :: ps) =
       let isBuf = isArrayTy p.ty

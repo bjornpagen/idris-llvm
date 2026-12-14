@@ -41,15 +41,14 @@ dispatchName name =
 
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
-abiParams : Nat -> List CpuBinding -> List String
+abiParams : Nat -> List KernelParam -> List String
 abiParams _ [] = []
 abiParams i (role :: rest) =
   let x = arg i
       slot = "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
       pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
-      loadSlot = case role of
-        SharedExtent => [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
-        _ => [pointer x]
+      loadSlot = if isArrayTy role.ty then [pointer x]
+                   else [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
   in slot :: (loadSlot ++ abiParams (S i) rest)
 
 -- Each block starts at the first unprocessed index. Checking remaining
@@ -299,11 +298,11 @@ arrayBody hw part action =
 ||| The caller supplies in-range views and fresh outputs. Disjoint calls
 ||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
 export
-emitCpuContraction : VerifiedKernel -> Either String String
-emitCpuContraction verified = do
+emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either String String
+emitCpuContraction verified args = do
   let hw = hwProfileForTarget (kernelTarget verified)
       fg = verified.graph
-  kernel <- planCpuKernel verified
+  kernel <- planCpuKernel verified args
   name <- dispatchName fg.fnName
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of

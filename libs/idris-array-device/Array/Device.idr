@@ -122,19 +122,23 @@ launchJson (DispatchRun x y z a b c) =
 -- Only the selected backend plans the kernel, including its precise target.
 emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
 emit p sources args fg =
-  let gpu : HwTarget -> Either Refusal (GpuKernelSpec, List LaunchArg)
-      gpu = \hw => do
+  let prepare : HwTarget -> Either Refusal (VerifiedKernel, List LaunchArg)
+      prepare = \hw => do
         verified <- compiled (verifyKernel hw fg)
-        let Just spec = extractGpuKernelFromFn verified
-              | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
         let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
         buffers <- bind fresh p.bindings
-        Right (spec, buffers ++ map (IntArg W64 Signed . cast) args)
+        Right (verified, buffers ++ map (IntArg W64 Signed . cast) args)
+      gpu : HwTarget -> Either Refusal (GpuKernelSpec, List LaunchArg)
+      gpu = \hw => do
+        (verified, bindings) <- prepare hw
+        let Just spec = extractGpuKernelFromFn verified
+              | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
+        Right (spec, bindings)
   in case p.target of
     TargetCpuNative => do
       let hw = targetHardware (resolveHost TgtHost)
-      verified <- compiled (verifyKernel hw fg)
-      ir <- compiled (emitArrayModule verified)
+      (verified, bindings) <- prepare hw
+      ir <- compiled (emitArrayModule verified bindings)
       Right (Emitted "ll" ir ("\"profile\":" ++ show hw.name))
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2

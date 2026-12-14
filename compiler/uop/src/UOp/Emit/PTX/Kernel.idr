@@ -82,7 +82,7 @@ validatePtxKernelHeader spec ig = do
   Right (MkPtxKernelHeader spec.name gx gy gz
                            spec.blockX spec.blockY spec.blockZ parsedParams impOut)
   where
-    checkParams : Nat -> SS.SortedSet String -> List GpuKernelParam -> List BlockArg ->
+    checkParams : Nat -> SS.SortedSet String -> List KernelParam -> List BlockArg ->
                   Either String (List PtxKernelParam, SS.SortedSet String)
     checkParams _ seen [] [] = Right ([], seen)
     checkParams idx seen (gp :: gps) (arg :: restArgs) = do
@@ -542,12 +542,7 @@ emitPtxKernelWithPlan spec = do
         emitStmtsListP spec ig depth sites s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec ig depth br acc ac ty s
   (plan, st) <- case spec.launch of
-    MapTiledMma m => do
-      state <- emitAmpereTensorMma hdr spec ig m initPtxState
-      let mma = MkPtxLaunchPlan hdr DirReqNtid [] m.sched.sharedBytes 0 16
-                   (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
-                   m.sched.regsPerThread
-      Right (mma, state)
+    MapTiledMma _ => emitAmpereTensorMma hdr spec
     MapWarpPerRow _ _ rp rows wm =>
       emitWarpButterflyReducePlan hdr spec ig wm (RowPerWarp rp rows) spanFn redStep initPtxState
     MapGlobalReduce _ out wm =>

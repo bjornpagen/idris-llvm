@@ -271,7 +271,7 @@ emitMetalKernel cfg spec =
                      else header
         resSt    : Either String MetalState
         resSt    = case spec.launch of
-                     MapTiledMma m => emitTensorMmaKernel cfg spec ig m st0
+                     MapTiledMma _ => emitTensorMmaKernel cfg spec st0
                      MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
                      MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
                      MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
