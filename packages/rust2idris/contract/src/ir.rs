@@ -514,26 +514,35 @@ impl SealedContract {
             native_buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,
         };
 
-        let mut call_map: BTreeMap<&str, &ExtractedCall> = BTreeMap::new();
-        for c in &probe.calls {
-            call_map.insert(c.as_name.as_str(), c);
+        if probe.calls.len() != manifest.imports.len() {
+            return Err(Refusal::new(
+                "resolved calls do not cover the selected imports exactly",
+                &manifest.module,
+                RefusalReason::BuildFailed,
+                "regenerate the probe for this import manifest",
+            ));
         }
 
         let mut handles_by_name: BTreeMap<String, HandleFamily> = BTreeMap::new();
         let mut operations = Vec::with_capacity(manifest.imports.len());
 
-        for spec in &manifest.imports {
-            let extracted = call_map.get(spec.as_name.as_str()).ok_or_else(|| {
-                Refusal::new(
-                    format!(
-                        "checked probe report is missing resolved call for `{}` ({})",
-                        spec.as_name, spec.path
-                    ),
+        for (index, (spec, extracted)) in manifest.imports.iter().zip(&probe.calls).enumerate() {
+            if extracted.probe_fn != spec.probe_name(index)
+                || extracted.as_name != spec.as_name
+                || extracted.public_path != spec.path
+                || extracted
+                    .params
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| p.index != i)
+            {
+                return Err(Refusal::new(
+                    "resolved call or parameter order differs from the selected import",
                     format!("import {}", spec.as_name),
                     RefusalReason::BuildFailed,
-                    "re-run rust2idris extraction cleanly against the consumer Cargo workspace",
-                )
-            })?;
+                    "regenerate the probe for this import manifest",
+                ));
+            }
 
             let op = verify_operation(
                 &manifest.module,
@@ -546,7 +555,7 @@ impl SealedContract {
         }
 
         // Constructors and their methods may appear in either order.
-        for op in &operations {
+        for (spec, op) in manifest.imports.iter().zip(&operations) {
             let mut has_receiver = false;
             for p in &op.params {
                 if let ParamContract::OpaqueHandle {
@@ -584,6 +593,14 @@ impl SealedContract {
                     }
                     has_receiver = true;
                 }
+            }
+            if !has_receiver && spec.handle.is_some() {
+                return Err(Refusal::new(
+                    "handle annotation has no resource receiver",
+                    &op.as_name,
+                    RefusalReason::InvalidResultAnnotation,
+                    "use handle only on a method borrowing its registered family",
+                ));
             }
         }
         let handles: Vec<HandleFamily> = handles_by_name.into_values().collect();
@@ -868,6 +885,24 @@ impl ImportSpec {
     fn public_path_key(&self) -> String {
         format!("{}|{:?}|{:?}", self.path, self.self_type, self.args)
     }
+
+    pub fn probe_name(&self, index: usize) -> String {
+        format!(
+            "__r2i_probe_{index}_{}",
+            sha256_str(&self.public_path_key())
+        )
+    }
+
+    /// Only the checked probe establishes whether this candidate spelling
+    /// names the exact resource produced by the selected constructor.
+    pub fn open_type(&self) -> Option<&str> {
+        if self.driver != Driver::Owner || !matches!(self.result, ResultAnnotation::Handle { .. }) {
+            return None;
+        }
+        self.self_type
+            .as_deref()
+            .or_else(|| self.path.rsplit_once("::").map(|p| p.0))
+    }
 }
 
 fn validate_future(
@@ -890,8 +925,8 @@ fn validate_future(
     let receiver = params
         .iter()
         .any(|p| matches!(p, ParamContract::OpaqueHandle { .. }));
-    if receiver != spec.handle.is_some() || !matches!(spec.result, ResultAnnotation::Ordinary) {
-        return Err(reject("a method must name its borrowed handle family"));
+    if !matches!(spec.result, ResultAnnotation::Ordinary) {
+        return Err(reject("a future requires an owner result"));
     }
     let scalar = |ty: &ExtractedTy| match ty {
         ExtractedTy::Scalar(s) => Ok(*s),
@@ -1029,7 +1064,17 @@ fn classify_return(
             }
         }
         ResultAnnotation::OwnedCopy { input_label } => {
-            let i_idx = resolve_label_to_index(input_label, ex, &format!("{loc}, result"))?;
+            let Some(i_idx) = params
+                .iter()
+                .position(|p| matches!(p, ParamContract::OwnedCopyMutSlice { .. }))
+            else {
+                return Err(Refusal::new(
+                    format!("owned-copy parameter `{input_label}` is not `&mut [u8]`"),
+                    loc,
+                    RefusalReason::InvalidResultAnnotation,
+                    "name the mutable byte slice receiving the owned copy",
+                ));
+            };
             if !matches!(ex.return_ty, ExtractedTy::Unit) {
                 return Err(Refusal::new(
                     format!(
@@ -1050,17 +1095,9 @@ fn classify_return(
             let (result, owner_type) = match (&ex.return_ty, spec.driver) {
                 (ExtractedTy::Future(output), Driver::Owner)
                     if spec.handle.is_none()
-                        && matches!(
-                            output.as_ref(),
-                            ExtractedTy::OpaqueAdt { .. } | ExtractedTy::Result { .. }
-                        )
                         && !matches!(output.as_ref(), ExtractedTy::Result { err, .. } if **err != ExtractedTy::Scalar(ScalarTy::I32)) =>
                 {
-                    let receiver = spec
-                        .self_type
-                        .as_deref()
-                        .or_else(|| spec.path.rsplit_once("::").map(|p| p.0));
-                    (output.as_ref(), receiver.map(str::to_owned))
+                    (output.as_ref(), spec.open_type().map(str::to_owned))
                 }
                 (_, Driver::Owner) => {
                     return Err(Refusal::new(
@@ -1092,6 +1129,16 @@ fn classify_return(
                     "construct an owned resource or a Result containing one",
                 ));
             };
+            if spec.driver == Driver::Owner
+                && (owner_type.is_none() || ex.owner_type_id.as_ref() != Some(type_id))
+            {
+                return Err(Refusal::new(
+                    "async constructor does not establish the selected Rust owner type",
+                    loc,
+                    RefusalReason::UnsupportedAsync,
+                    "select an associated constructor returning its own static resource type",
+                ));
+            }
             let drop_hash = sha256_str(&format!("drop|{name}|{type_id}"));
             let family = HandleFamily {
                 name: name.clone(),

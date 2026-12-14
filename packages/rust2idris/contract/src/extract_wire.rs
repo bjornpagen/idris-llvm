@@ -52,6 +52,9 @@ pub struct ExtractedCall {
     pub diagnostic_def_path: String,
     /// Stable per-definition hash (`tcx.def_path_hash`), never a session-local `DefId`.
     pub def_path_hash: String,
+    /// Present only after rustc matches the nameable owner type with the
+    /// normalized successful output of the selected future.
+    pub owner_type_id: Option<String>,
     pub is_unsafe: bool,
     pub params: Vec<ExtractedParam>,
     pub return_ty: ExtractedTy,
@@ -151,6 +154,8 @@ pub enum Passing {
     Direct(ScalarTy, Extension),
     ConstBytes,
     MutBytes,
+    ConstVoid,
+    MutVoid,
     Other,
 }
 

@@ -455,10 +455,14 @@ pub fn extract_and_seal(
     let mut lib_rs = String::from("#![no_std]\n");
     let mut req_items = Vec::with_capacity(manifest.imports.len());
     for (idx, spec) in manifest.imports.iter().enumerate() {
-        let probe_fn = format!("__r2i_probe_{idx}");
+        let probe_fn = spec.probe_name(idx);
+        let owner = spec
+            .open_type()
+            .map(|ty| format!("_: {ty}"))
+            .unwrap_or_default();
         let expr = format_rust_call_path(spec);
         lib_rs.push_str(&format!(
-            "pub fn {probe_fn}() {{\n    let _r2i_item = {expr};\n}}\n"
+            "pub fn {probe_fn}({owner}) {{\n    let _r2i_item = {expr};\n}}\n"
         ));
         req_items.push(ProbeItemRequest {
             probe_fn,
@@ -685,8 +689,7 @@ fn parse_rustc_failure_to_refusal(stdout: &[u8], stderr: &[u8], manifest: &Manif
         }
         if matched_import.is_none() {
             for (idx, spec) in manifest.imports.iter().enumerate() {
-                if rendered.contains(&format!("__r2i_probe_{idx}")) || rendered.contains(&spec.path)
-                {
+                if rendered.contains(&spec.probe_name(idx)) || rendered.contains(&spec.path) {
                     matched_import = Some(format!(
                         "RustImports.toml, import {} ({})",
                         spec.as_name, spec.path
@@ -711,6 +714,9 @@ fn parse_rustc_failure_to_refusal(stdout: &[u8], stderr: &[u8], manifest: &Manif
         }
         Some("E0603") => {
             "select a publicly exported Rust path; private modules and items are unnameable"
+        }
+        Some("E0573") | Some("E0782") => {
+            "an async handle must name its Rust type via Type::open or a qualified trait constructor"
         }
         Some("E0425") | Some("E0433") => {
             "verify the public Rust path and active Cargo features/target cfg"

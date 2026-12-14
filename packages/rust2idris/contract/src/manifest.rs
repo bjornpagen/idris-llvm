@@ -55,7 +55,7 @@ struct RawTypeArg {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawGenericArg {
     Type {
         #[serde(rename = "type")]

@@ -11,15 +11,18 @@ extern crate rustc_middle;
 extern crate rustc_span;
 extern crate rustc_target;
 extern crate rustc_trait_selection;
+extern crate rustc_type_ir;
 
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def::{DefKind, Res};
 use rustc_interface::interface::Compiler;
-use rustc_middle::ty::{self, Instance, Mutability, RegionKind, Ty, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, Instance, Mutability, Ty, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_span::sym;
 use rustc_target::callconv::{ArgAbi, ArgExtension, PassMode};
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
+use rustc_trait_selection::traits::{Obligation, ObligationCause, ObligationCtxt, TraitErrors};
+use rustc_type_ir::outlives::{Component, push_outlives_components};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitCode;
@@ -172,81 +175,31 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn region_key<'tcx>(r: ty::Region<'tcx>) -> Option<String> {
-    match r.kind() {
-        RegionKind::ReBound(db, br) => Some(format!("bound:{db:?}:{:?}", br.var)),
-        RegionKind::ReEarlyParam(ep) => Some(format!("early:{}", ep.index)),
-        RegionKind::ReStatic => Some("static".to_owned()),
-        RegionKind::ReLateParam(lp) => Some(format!("late:{:?}", lp.kind)),
-        RegionKind::ReVar(v) => Some(format!("var:{v:?}")),
-        _ => None,
+fn compute_borrow_origin_json<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    inputs: &[Ty<'tcx>],
+    output: Ty<'tcx>,
+) -> String {
+    if output.has_erased_regions() {
+        return "\"Unknown\"".to_owned();
     }
-}
-
-fn contains_static_region<'tcx>(ty: Ty<'tcx>) -> bool {
-    match ty.kind() {
-        ty::Ref(r, inner, _) => {
-            matches!(r.kind(), RegionKind::ReStatic) || contains_static_region(*inner)
-        }
-        ty::Adt(_, args) => args.iter().any(|ga| match ga.kind() {
-            ty::GenericArgKind::Lifetime(r) => matches!(r.kind(), RegionKind::ReStatic),
-            ty::GenericArgKind::Type(t) => contains_static_region(t),
-            ty::GenericArgKind::Const(_) => false,
-        }),
-        ty::Tuple(ts) => ts.iter().any(contains_static_region),
-        ty::Slice(inner) | ty::Array(inner, _) => contains_static_region(*inner),
-        _ => false,
-    }
-}
-
-fn collect_ref_regions<'tcx>(ty: Ty<'tcx>, out: &mut Vec<String>) {
-    match ty.kind() {
-        ty::Ref(r, inner, _) => {
-            if let Some(k) = region_key(*r) {
-                out.push(k);
-            }
-            collect_ref_regions(*inner, out);
-        }
-        ty::Adt(_, args) => {
-            for ga in *args {
-                match ga.kind() {
-                    ty::GenericArgKind::Lifetime(r) => {
-                        if let Some(k) = region_key(r) {
-                            out.push(k);
-                        }
-                    }
-                    ty::GenericArgKind::Type(t) => collect_ref_regions(t, out),
-                    ty::GenericArgKind::Const(_) => {}
-                }
-            }
-        }
-        ty::Tuple(ts) => {
-            for t in *ts {
-                collect_ref_regions(t, out);
-            }
-        }
-        ty::Slice(inner) | ty::Array(inner, _) => collect_ref_regions(*inner, out),
-        _ => {}
-    }
-}
-
-fn compute_borrow_origin_json<'tcx>(inputs: &[Ty<'tcx>], output: Ty<'tcx>) -> String {
-    let mut out_regions = Vec::new();
-    collect_ref_regions(output, &mut out_regions);
-    if out_regions.is_empty() {
+    let mut regions = Vec::new();
+    tcx.for_each_free_region(&output, |r| regions.push(r));
+    if regions.is_empty() {
         return "\"NoBorrowedOutput\"".to_owned();
     }
-    if out_regions.iter().all(|r| r == "static") {
+    regions.retain(|r| !r.is_static());
+    let Some(&origin) = regions.first() else {
         return "\"StaticOutput\"".to_owned();
+    };
+    if regions.iter().any(|r| *r != origin) {
+        return "\"Unknown\"".to_owned();
     }
-    let mut matching_params = Vec::new();
-    for (idx, inp) in inputs.iter().enumerate() {
-        let mut in_regions = Vec::new();
-        collect_ref_regions(*inp, &mut in_regions);
-        if out_regions.iter().any(|r| in_regions.contains(r)) {
-            matching_params.push(idx);
-        }
-    }
+    let matching_params: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| tcx.any_free_region_meets(t, |r| r == origin).then_some(i))
+        .collect();
     match matching_params.as_slice() {
         [single] => format!("{{\"SingleInput\":{single}}}"),
         many if many.len() >= 2 => {
@@ -285,9 +238,10 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
     }
     match ty.kind() {
         ty::Ref(r, inner, mutbl) => {
-            let rk = match region_key(*r) {
-                Some(k) => json_escape(&k),
-                None => "null".to_owned(),
+            let rk = if r.is_erased() {
+                "null".to_owned()
+            } else {
+                json_escape(&format!("{r:?}"))
             };
             match (mutbl, inner.kind()) {
                 (Mutability::Not, ty::Slice(elem))
@@ -318,7 +272,6 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
         }
         ty::Adt(adt_def, args) => {
             let did = adt_def.did();
-            let diag = tcx.def_path_str(did);
             if tcx.is_diagnostic_item(rustc_span::sym::Option, did) {
                 let inner = args.type_at(0);
                 return format!("{{\"Option\":{}}}", classify_ty_json(tcx, env, inner));
@@ -334,13 +287,11 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
             }
             if tcx.is_diagnostic_item(rustc_span::sym::Vec, did)
                 && matches!(args.type_at(0).kind(), ty::Uint(ty::UintTy::U8))
+                && matches!(args.type_at(1).kind(), ty::Adt(a, _) if Some(a.did()) == tcx.lang_items().global_alloc_ty())
             {
                 return "\"OwnedBytes\"".to_owned();
             }
-            if tcx.is_diagnostic_item(rustc_span::sym::String, did)
-                || diag == "alloc::string::String"
-                || diag == "std::string::String"
-            {
+            if tcx.lang_items().string() == Some(did) {
                 return "\"OwnedString\"".to_owned();
             }
             emit_opaque_adt_json(tcx, env, ty, did, None)
@@ -358,6 +309,16 @@ fn classify_ty_json<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>)
     }
 }
 
+// The type ID erases free lifetimes. First require the actual components
+// of T: 'static, including those under generic type arguments.
+fn retained<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let mut components = Default::default();
+    push_outlives_components(tcx, ty, &mut components);
+    components
+        .iter()
+        .all(|c| matches!(c, Component::Region(r) if r.is_static()))
+}
+
 fn emit_opaque_adt_json<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: TypingEnv<'tcx>,
@@ -365,6 +326,9 @@ fn emit_opaque_adt_json<'tcx>(
     did: DefId,
     by_ref: Option<&'static str>,
 ) -> String {
+    if !retained(tcx, adt_ty) {
+        return "{\"Unsupported\":{\"description\":\"resource type does not establish a static lifetime\"}}".to_owned();
+    }
     let crate_name = tcx.crate_name(did.krate).to_string();
     let diag = tcx.def_path_str(did);
     let hash = format!("{:?}", tcx.type_id_hash(adt_ty));
@@ -388,20 +352,30 @@ fn emit_opaque_adt_json<'tcx>(
 
 // Classify the adjusted, target-specific ABI. Source types alone do not
 // distinguish a bare integer register from a sign- or zero-extended one.
-fn arg_json<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
+fn arg_json<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> String {
     let ty = arg.layout.ty;
     let passing = match &arg.mode {
         PassMode::Ignore if ty.is_unit() => json_escape("Unit"),
         PassMode::Direct(attrs) => match (ty.kind(), attrs.arg_ext) {
-            (ty::RawPtr(elem, Mutability::Not), ArgExtension::None)
-                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) =>
-            {
-                json_escape("ConstBytes")
-            }
-            (ty::RawPtr(elem, Mutability::Mut), ArgExtension::None)
-                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) =>
-            {
-                json_escape("MutBytes")
+            (ty::RawPtr(elem, mutbl), ArgExtension::None) => {
+                let mutable = *mutbl == Mutability::Mut;
+                json_escape(match elem.kind() {
+                    ty::Uint(ty::UintTy::U8) => {
+                        if mutable {
+                            "MutBytes"
+                        } else {
+                            "ConstBytes"
+                        }
+                    }
+                    ty::Adt(adt, _) if Some(adt.did()) == tcx.lang_items().c_void() => {
+                        if mutable {
+                            "MutVoid"
+                        } else {
+                            "ConstVoid"
+                        }
+                    }
+                    _ => "Other",
+                })
             }
             _ => match scalar_variant(ty) {
                 Some(s) => {
@@ -433,8 +407,12 @@ fn abi_json<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String,
         .fn_abi_of_instance(env.as_query_input((instance, ty::List::empty())))
         .map_err(|e| format!("fn_abi_of_instance failed: {e:?}"))?;
 
-    let args_json = abi.args.iter().map(arg_json).collect::<Vec<_>>();
-    let ret_json = arg_json(&abi.ret);
+    let args_json = abi
+        .args
+        .iter()
+        .map(|arg| arg_json(tcx, arg))
+        .collect::<Vec<_>>();
+    let ret_json = arg_json(tcx, &abi.ret);
     let fixed_c = matches!(abi.conv, rustc_abi::CanonAbi::C) && !abi.c_variadic;
     Ok(format!(
         "{{\"conv\":{},\"fixed_c\":{fixed_c},\"can_unwind\":{},\"fixed_count\":{},\"args\":[{}],\"ret\":{ret_json}}}",
@@ -443,6 +421,39 @@ fn abi_json<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<String,
         abi.fixed_count,
         args_json.join(","),
     ))
+}
+
+// A path expression can already have erased early-bound lifetimes. Recheck
+// the function and impl predicates for an arbitrary call-scoped loan. This
+// common reborrow lasts through one call and never establishes an origin.
+fn accepts_loan<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    caller: LocalDefId,
+    did: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> bool {
+    if !args.has_erased_regions() {
+        return false;
+    }
+    let (infcx, params) = tcx.infer_ctxt().build_with_typing_env(env);
+    let loan = ty::Region::new_placeholder(
+        tcx,
+        ty::PlaceholderRegion::new_anon(infcx.create_next_universe(), ty::BoundVar::from_u32(0)),
+    );
+    let args = ty::fold_regions(tcx, args, |r, _| if r.is_erased() { loan } else { r });
+    let ocx = ObligationCtxt::new(&infcx);
+    let cause = ObligationCause::dummy();
+    for clause in tcx.clauses_of(did).instantiate(tcx, args).clauses {
+        let Ok(p) = ocx.deeply_normalize(&cause, params, clause) else {
+            return false;
+        };
+        ocx.register_obligation(Obligation::new(tcx, cause.clone(), params, p));
+    }
+    matches!(
+        ocx.evaluate_obligations_error_on_ambiguity(),
+        TraitErrors::NoErrors
+    ) && ocx.resolve_regions(caller, params, []).is_empty()
 }
 
 fn extract_probe_calls<'tcx>(
@@ -470,8 +481,15 @@ fn extract_probe_calls<'tcx>(
         let mut found: Option<(DefId, ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>)> = None;
         for (_, t) in typeck.node_types().items_in_stable_order() {
             if let ty::FnDef(did, args) = *t.kind() {
-                found = Some((did, args));
-                break;
+                if found
+                    .replace((did, args))
+                    .is_some_and(|old| old != (did, args))
+                {
+                    return Err(format!(
+                        "ambiguous callable in probe for {}",
+                        item.public_path
+                    ));
+                }
             }
         }
         let (did, raw_args) = found.ok_or_else(|| {
@@ -488,23 +506,25 @@ fn extract_probe_calls<'tcx>(
         })?;
 
         let poly_sig = tcx.fn_sig(did).instantiate(tcx, args);
-        let declared_sig = poly_sig.skip_binder();
-        let is_unsafe = declared_sig.safety().is_unsafe();
-        let borrow_origin_json =
-            compute_borrow_origin_json(declared_sig.inputs(), declared_sig.output());
-        let requires_static_flags: Vec<bool> = declared_sig
-            .inputs()
-            .iter()
-            .map(|t| contains_static_region(*t))
-            .collect();
-
-        let normalized_sig = tcx
-            .try_normalize_erasing_regions(env, poly_sig)
+        // Keep explicit static lifetimes and instantiate each bound lifetime
+        // with its own placeholder until ownership and provenance are decided.
+        let (infcx, params) = tcx.infer_ctxt().build_with_typing_env(env);
+        let ocx = ObligationCtxt::new(&infcx);
+        let cause = ObligationCause::dummy();
+        let normalized_sig = ocx
+            .deeply_normalize(&cause, params, poly_sig)
             .map_err(|e| format!("normalization failed for `{}`: {e:?}", item.public_path))?;
-        let result = tcx.instantiate_bound_regions_with_erased(normalized_sig.output());
-        let normalized_sig = normalized_sig.skip_binder();
+        let normalized_sig = infcx.enter_forall(normalized_sig, |sig| sig);
+        let result = normalized_sig.output();
+        let is_unsafe = normalized_sig.safety().is_unsafe();
+        let borrow_origin_json = compute_borrow_origin_json(tcx, normalized_sig.inputs(), result);
 
         let labels = tcx.fn_arg_idents(did);
+        let scoped = normalized_sig
+            .inputs()
+            .iter()
+            .any(|t| matches!(t.kind(), ty::Ref(r, _, _) if r.is_erased()))
+            && accepts_loan(tcx, env, ldid, did, args);
         let mut params_json = Vec::with_capacity(normalized_sig.inputs().len());
         for (idx, param_ty) in normalized_sig.inputs().iter().enumerate() {
             let label_json = labels
@@ -512,7 +532,7 @@ fn extract_probe_calls<'tcx>(
                 .and_then(|opt| *opt)
                 .map(|ident| json_escape(ident.name.as_str()))
                 .unwrap_or_else(|| "null".to_owned());
-            let req_static = *requires_static_flags.get(idx).unwrap_or(&false);
+            let req_static = matches!(param_ty.kind(), ty::Ref(r, _, _) if r.is_static() || r.is_erased() && !scoped);
             let ty_json = classify_ty_json(tcx, env, *param_ty);
             params_json.push(format!(
                 "{{\"index\":{idx},\"label\":{label_json},\"ty\":{ty_json},\"requires_static\":{req_static}}}"
@@ -522,7 +542,6 @@ fn extract_probe_calls<'tcx>(
         // Ask rustc for <R as Future>::Output on the concrete return type.
         // Opaque, named and compiler-generated futures use this same path.
         let projected = tcx.lang_items().future_trait().and_then(|id| {
-            let (infcx, params) = tcx.infer_ctxt().build_with_typing_env(env);
             if !infcx
                 .type_implements_trait(id, [result], params)
                 .must_apply_modulo_regions()
@@ -532,14 +551,37 @@ fn extract_probe_calls<'tcx>(
             let output = tcx.lang_items().future_output()?;
             Some(Ty::new_projection(tcx, ty::IsRigid::No, output, [result]))
         });
+        let mut owner_type_id = "null".to_owned();
         let return_ty_json = match projected {
             Some(output) => {
-                let ty = tcx
-                    .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(output))
+                let ty = ocx
+                    .deeply_normalize(&cause, params, ty::Unnormalized::new_wip(output))
                     .map_err(|e| format!("cannot normalize Future::Output: {e:?}"))?;
+                let probe = ocx
+                    .deeply_normalize(&cause, params, tcx.fn_sig(ldid).instantiate_identity())
+                    .map_err(|e| {
+                        format!(
+                            "cannot normalize owner type for {}: {e:?}",
+                            item.public_path
+                        )
+                    })?;
+                if let Some(&named) = infcx.enter_forall(probe, |sig| sig).inputs().first() {
+                    let success = match ty.kind() {
+                        ty::Adt(adt, args) if tcx.is_diagnostic_item(sym::Result, adt.did()) => {
+                            args.type_at(0)
+                        }
+                        _ => ty,
+                    };
+                    if tcx.opt_associated_item(did).is_some()
+                        && named == success
+                        && retained(tcx, success)
+                    {
+                        owner_type_id = json_escape(&format!("{:?}", tcx.type_id_hash(named)));
+                    }
+                }
                 format!("{{\"Future\":{}}}", classify_ty_json(tcx, env, ty))
             }
-            None => classify_ty_json(tcx, env, normalized_sig.output()),
+            None => classify_ty_json(tcx, env, result),
         };
 
         let erased_args = tcx.erase_and_anonymize_regions(args);
@@ -558,7 +600,7 @@ fn extract_probe_calls<'tcx>(
         let def_path_hash = format!("{:?}", tcx.def_path_hash(did));
 
         call_entries.push(format!(
-            "{{\"probe_fn\":{},\"as_name\":{},\"public_path\":{},\"resolved_crate\":{},\"diagnostic_def_path\":{},\"def_path_hash\":{},\"is_unsafe\":{is_unsafe},\"params\":[{}],\"return_ty\":{return_ty_json},\"borrow_origin\":{borrow_origin_json},\"abi\":{abi_str}}}",
+            "{{\"probe_fn\":{},\"as_name\":{},\"public_path\":{},\"resolved_crate\":{},\"diagnostic_def_path\":{},\"def_path_hash\":{},\"owner_type_id\":{owner_type_id},\"is_unsafe\":{is_unsafe},\"params\":[{}],\"return_ty\":{return_ty_json},\"borrow_origin\":{borrow_origin_json},\"abi\":{abi_str}}}",
             json_escape(&item.probe_fn),
             json_escape(&item.as_name),
             json_escape(&item.public_path),
@@ -592,14 +634,20 @@ fn verify_wrappers<'tcx>(tcx: TyCtxt<'tcx>, rustc_version: &str) -> Result<Strin
         let Res::Def(DefKind::Fn, did) = child.res else {
             continue;
         };
-        if !tcx.generics_of(did).requires_monomorphization(tcx) {
-            let inst = Instance::mono(tcx, did);
-            let abi_str = abi_json(tcx, inst)?;
-            entries.push(format!(
-                "{{\"symbol_name\":{},\"abi\":{abi_str}}}",
-                json_escape(name),
-            ));
+        if !did.is_local() || tcx.generics_of(did).requires_monomorphization(tcx) {
+            continue;
         }
+        let inst = Instance::mono(tcx, did);
+        // Internal helpers can share the prefix. Only the exact link symbol
+        // supplies evidence for a required adapter entry.
+        if tcx.symbol_name(inst).name != name {
+            continue;
+        }
+        let abi_str = abi_json(tcx, inst)?;
+        entries.push(format!(
+            "{{\"symbol_name\":{},\"abi\":{abi_str}}}",
+            json_escape(name),
+        ));
     }
 
     Ok(format!(
