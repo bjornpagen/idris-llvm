@@ -21,6 +21,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.InlineGraph
+import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
@@ -61,14 +62,14 @@ plain f = Built f [] []
 export
 data FrameLoans : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> Type where
   Delivered : List Activation -> (rows : List Fragment) ->
-              (0 exact : map Fragment.graph rows = m.fns) -> FrameLoans m layouts
+              (0 exact : map Fragment.graph rows = m.fns) -> FrameLoans m table
 
 export
-activations : FrameLoans m layouts -> List Activation
+activations : FrameLoans m table -> List Activation
 activations (Delivered xs _ _) = xs
 
 export
-verifyFrameTransfersWith : (FnGraph -> ReadCheck -> Either OwnershipError ()) ->
+verifyFrameTransfersWith : ((g : FnGraph) -> ReadCheck -> Either OwnershipError (Destinations g)) ->
                            (layouts : LayoutTable) -> (m : UIRModule) ->
                            FrameLoans m layouts -> Either OwnershipError ()
 verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
@@ -78,9 +79,10 @@ verifyFrameTransfersWith check layouts m (Delivered _ rows _) =
     inspect : SortedMap String FnSig -> Fragment -> Either OwnershipError ()
     inspect sigs (Built fg loans via) = do
       let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) fg
-      Right () <- pure (verifyTransfersAt (heldAt loans) reads sigs fg)
+      Right ok <- pure (check fg reads)
         | Left err => Left (ErrOwnershipInFunction fg.fnName err)
-      Right () <- pure (check fg reads)
+      let pins = heldAt loans
+      Right () <- pure (verifyTransfersAt (\t, u => pins t u || anchored ok t u) reads sigs fg)
         | Left err => Left (ErrOwnershipInFunction fg.fnName err)
       Right ()
 

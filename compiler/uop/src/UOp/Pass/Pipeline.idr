@@ -218,7 +218,7 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
 checkOwnership : LayoutTable -> (p : VerifiedModule ph imports) -> Either PipelineError (Counted p.mod)
 checkOwnership layouts (MkVerifiedModule m linked) =
   mapLeft (uncurry ErrSpecialized)
-          (verifySpecializations prepareReads verifyTransfers layouts m linked)
+          (verifySpecializations prepareReads verifyTransfersAt layouts m linked)
 
 -- A switch path is usable only on the linked graph that established
 -- its entries. Keep the same admission for the original convention

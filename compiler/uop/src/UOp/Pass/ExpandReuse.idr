@@ -571,6 +571,7 @@ record Ledger where
   blocks : DenseIndex RegionNode
   charges : Ty -> Bool
   reads : ReadCheck
+  payload : UOpNode -> UOpId -> Bool
   grants : Grants
   signatures : SM.SortedMap String FnSig
   frames : FrameRights
@@ -616,12 +617,15 @@ spend l amount b u = do
 debit : Ledger -> Balance -> UOpId -> Own Balance
 debit l = spend l (Copies 0)
 
+readAt : Ledger -> UOpNode -> Balance -> UOpId -> Bool
+readAt l n b u = borrowable l b u || l.payload n u
+
 -- Read all actuals in the old environment. Arguments passed by loan
 -- must still have backing after the last simultaneous transfer.
-transfer : Ledger -> Balance -> OperandModes -> List UOpId -> Own Balance
-transfer l b modes us = do
-  (after, loans) <- foldOperandModes spend (b, []) modes us
-  _ <- l.reads (borrowable l after) loans
+transfer : Ledger -> Balance -> OperandModes -> UOpNode -> Own Balance
+transfer l b modes n = do
+  (after, loans) <- foldOperandModes spend (b, []) modes n.src
+  _ <- l.reads (readAt l n after) loans
   Right after
   where
     spend : (Balance,List UOpId) -> UOpId -> OwnershipMode -> Own (Balance,List UOpId)
@@ -714,11 +718,11 @@ charge l before n = do
         (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoDelay _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoForce _, _) => Right (produce stable)
-        (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n.src
+        (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
         (InstExtCall sid name, _) => do
           Just modes <- pure (externalModes sid name (length n.src))
             | Nothing => Left (ErrUnverifiedCredit u ("unknown external " ++ name))
-          produce <$> transfer l stable modes n.src
+          produce <$> transfer l stable modes n
         (InstExchange _ _, _) => do
           Just (loans, v) <- pure (exchangeTransfer n.src)
             | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")
@@ -846,7 +850,7 @@ walk l depth headers rid entry seen = do
           start <- foldlM (bindArgument l) base r.args
           (end, next) <- foldlM (step less) (start, visited) r.stmts
           t <- binding r.term
-          _ <- l.reads (borrowable l end) t.src
+          _ <- l.reads (readAt l t end) t.src
           case (t.instr, t.src) of
             (InstReturn, _) => do
               rest <- foldlM (debit l) end t.src
@@ -854,7 +858,7 @@ walk l depth headers rid entry seen = do
               Right next
             (InstTailCall _ name, _) => do
               modes <- callModes l t.nodeId name
-              rest <- transfer l end modes t.src
+              rest <- transfer l end modes t
               _ <- discharge t rest
               Right next
             (InstSwitch arms def, [sc]) =>
@@ -863,7 +867,7 @@ walk l depth headers rid entry seen = do
             (InstJump dest, _) => do
               Just target <- pure (denseLookup dest l.blocks)
                 | Nothing => Left (ErrBranchOwnershipMismatch dest t.src [])
-              after <- transfer l end (BySignature (map argSpec target.args)) t.src
+              after <- transfer l end (BySignature (map argSpec target.args)) t
               walk l less more dest after next
             (InstCrash _ _, _) => Right next
             _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
@@ -906,11 +910,11 @@ indexDefinitions : FnGraph -> DenseIndex Definition
 indexDefinitions fg = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
 
 checkBalance : FrameRights -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
-               (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
+               (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
 checkBalance rights reads managed layouts sigs fg ok = do
   grants <- grantsFor rights.origins layouts fg
   let ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
-                        reads grants sigs rights
+                        reads (anchored ok) grants sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
   Right (Saved fg seen.sites)
 
@@ -924,7 +928,7 @@ verifyPerceusWith reads managed ph sigs fg =
 
 export
 verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
-                        (ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
+                        ((UOpNode -> UOpId -> Bool) -> ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
                         LayoutTable -> (m : UIRModule) ->
                         (0 linked : LinkedProof ph imports m.sums m.fns) ->
                         Either (String, OwnershipError) (Counted m)
@@ -933,17 +937,17 @@ verifySpecializations prepare transfers layouts m linked =
   in do cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked (inspect sigs)
         Right (CheckedCalls m.fns cs Refl)
   where
-    inspect : SM.SortedMap String FnSig -> (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
+    inspect : SM.SortedMap String FnSig -> (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
     inspect sigs fg ok = do
       let managed = \t => isTrackedLayoutTy t layouts
           reads = prepare managed fg
       cs <- checkBalance noFrameRights reads managed (Just layouts) sigs fg ok
-      _ <- transfers reads sigs fg
+      _ <- transfers (anchored ok) reads sigs fg
       Right cs
 
 export
 verifyRestored : FrameRights -> ReadCheck -> LayoutTable -> SM.SortedMap String FnSig ->
-                 (fg : FnGraph) -> (0 ok : Destinations fg) -> Either OwnershipError ()
+                 (fg : FnGraph) -> Destinations fg -> Either OwnershipError ()
 verifyRestored rights reads table sigs fg ok = do
   _ <- checkBalance rights reads (\t => isTrackedLayoutTy t table) (Just table) sigs fg ok
   Right ()

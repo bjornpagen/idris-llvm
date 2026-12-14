@@ -350,10 +350,12 @@ verifyFrameCredits layouts counted m linked loans = do
   claims <- foldlM (recordSite layouts sources targets graphs origins) SM.empty rows
   verifyFrameTransfersWith (audit sigs workers claims) layouts m loans
   where
-    audit : SM.SortedMap String FnSig -> SM.SortedMap String Ty -> Claims -> FnGraph -> ReadCheck -> Check ()
+    audit : SM.SortedMap String FnSig -> SM.SortedMap String Ty -> Claims ->
+            (g : FnGraph) -> ReadCheck -> Check (Destinations g)
     audit sigs workers claims g reads = do
       let c = fromMaybe empty (SM.lookup g.fnName claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
       ok <- relocated layouts workers c.passed g
-      verifyRestored c.rights reads layouts sigs g ok
+      _ <- verifyRestored c.rights reads layouts sigs g ok
+      Right ok

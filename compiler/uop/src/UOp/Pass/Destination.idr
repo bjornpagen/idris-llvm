@@ -10,6 +10,7 @@ import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -35,7 +36,7 @@ storedField layouts sid cid i ty = do
 -- An unchanged reuse field does not receive its operand. It cannot carry
 -- a newly constructed child, even when their types and sizes agree.
 export
-enclosingField : LayoutTable -> UOpNode -> UOpNode -> Maybe Nat
+enclosingField : LayoutTable -> UOpNode -> UOpNode -> Maybe (Nat, List UOpId)
 enclosingField layouts cell child = do
   (sid, cid, skip, fields) <- case (cell.instr, cell.src) of
     (InstCon s c 0, fs) => Just (s, c, the Bits64 0, fs)
@@ -45,7 +46,7 @@ enclosingField layouts cell child = do
   i <- findStmtIdx child.nodeId fields
   guard (maybe True (\k => not (testBit skip k)) (natToFin i 64))
   _ <- storedField layouts sid cid i child.ty
-  pure i
+  pure (i, fields)
 
 export
 destinationMask : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe Bits64
@@ -85,10 +86,10 @@ ordinary Entry _ = True
 ordinary (Local _ root h) xs = not (elem root xs || elem h xs)
 ordinary (Worker root h) xs = not (elem root xs || elem h xs)
 
--- A partial cell can only be wrapped by its next owner. Once passed to
--- the previous destination, its field is the next one to forward.
-data Progress = Clear | Fresh UOpNode | Open UOpNode UOpId
-              | Advanced UOpId | Filled | Taken UOpId
+-- The payload moves with the partial cell. Its initialized fields
+-- remain readable at the handoff that keeps this root alive.
+data Progress = Clear | Fresh UOpNode | Open UOpNode UOpId (List UOpId)
+              | Advanced UOpId (List UOpId) | Filled | Taken UOpId
 
 Check : Type -> Type
 Check = Either OwnershipError
@@ -123,12 +124,12 @@ step b active state u = do
       THolePtr payload <- pure n.ty | _ => invalid
       if c == cell.nodeId && uses == 1 && (isJust b.handoff || payload == result) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
-        then Right (Open cell u) else invalid
+        then Right (Open cell u cell.src) else invalid
     (_, InstHole HoleFill, [h, v]) => do
       True <- pure (active && current b.scope == Just h && ordinary b.scope [v]) | False => invalid
       case state of
         Clear => Right Filled
-        Open cell next => if cell.nodeId == v then Right (Advanced next) else invalid
+        Open cell next payload => if cell.nodeId == v then Right (Advanced next payload) else invalid
         _ => Left (ErrDoubleHoleFillStatic h)
     (Filled, InstHole HoleTake, [h]) => case b.scope of
       Local _ root _ => if h == root && uses == 1 then Right (Taken u) else invalid
@@ -147,9 +148,10 @@ step b active state u = do
            root == r && cursor == h && ordinary b.scope rest then Right Clear else invalid
     _ => case state of
       Clear => if safe then Right Clear else invalid
-      Open cell next =>
-        if safe && uses == 1 && isJust (enclosingField b.layouts n cell)
-          then Right (Open n next) else invalid
+      Open cell next payload => do
+        True <- pure (safe && uses == 1) | False => invalid
+        Just (i, fields) <- pure (enclosingField b.layouts n cell) | Nothing => invalid
+        Right (Open n next (removeAt i fields ++ payload))
       _ => invalid
 
 -- Switch arms are checked independently in the same incoming scope.
@@ -170,7 +172,7 @@ finish b active state t =
         (Just row, Filled, [r]) => r == root && map snd row.exits == Just name
         _ => direct root h name xs
     (True, Worker _ _, InstReturn, Clear, _) => isJust (b.handoff >>= wrapper)
-    (True, Entry, InstTailCall _ name, Open cell field, r :: next :: rest) =>
+    (True, Entry, InstTailCall _ name, Open cell field _, r :: next :: rest) =>
       SM.lookup name b.workers == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src
@@ -181,7 +183,7 @@ finish b active state t =
     forwards : UOpId -> UOpId -> Bool
     forwards h next = case state of
       Clear => h == next
-      Advanced dest => dest == next
+      Advanced dest _ => dest == next
       _ => False
 
     direct : UOpId -> UOpId -> String -> List UOpId -> Bool
@@ -232,7 +234,12 @@ scopeOf entry fg nodes = do
     (_, [], _) => Right Entry
     _ => invalid
 
-inspect : LayoutTable -> String -> SM.SortedMap String Ty -> Maybe Handoff -> FnGraph -> Check ()
+-- Each terminal names a single transfer. This is read backing for that
+-- edge alone, never a credit, a spill or part of the loop invariant.
+Payloads : Type
+Payloads = SS.SortedSet (UOpId, UOpId)
+
+inspect : LayoutTable -> String -> SM.SortedMap String Ty -> Maybe Handoff -> FnGraph -> Check Payloads
 inspect layouts entry workers lifted fg = do
   let (ns, regions) = runST (\s => do
         uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
@@ -254,18 +261,24 @@ inspect layouts entry workers lifted fg = do
     _ => if isHole n.ty || (floatingRecipe n && not (ordinary scope n.src))
            then Left (ErrUnverifiedCredit n.nodeId "destination escapes its scope")
            else Right ()) () fg.nodes
-  foldlM (block b) () regions
+  foldlM (block b) SS.empty regions
   where
-    block : Body -> () -> (RegionNode, Bool) -> Check ()
-    block b _ (rn, active) = do
+    block : Body -> Payloads -> (RegionNode, Bool) -> Check Payloads
+    block b held (rn, active) = do
       let bad = Left (ErrUnverifiedCredit rn.term "incomplete TRMC destination transfer")
       False <- pure (any (\a => isHole a.argTy && current b.scope /= Just a.argId) rn.args)
         | True => bad
-      if rn.rgnId == fg.root && not (null rn.decls) then Right () else do
+      if rn.rgnId == fg.root && not (null rn.decls) then Right held else do
         True <- pure (null rn.decls) | False => bad
         end <- foldlM (step b active) Clear rn.stmts
         (t, _) <- instruction b rn.term
-        if finish b active end t then Right () else bad
+        True <- pure (finish b active end t) | False => bad
+        let payload : List UOpId
+            payload = case end of
+              Open _ _ fields => fields
+              Advanced _ fields => fields
+              _ => []
+        Right (foldl (\acc, field => SS.insert (rn.term, field) acc) held payload)
 
 needs : FnGraph -> Bool
 needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
@@ -279,7 +292,12 @@ needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
 export
 data Destinations : (0 g : FnGraph) -> Type where
   Closed : (0 none : needs g = False) -> Destinations g
-  Checked : (0 ok : inspect table entry privateFns lifted g = Right ()) -> Destinations g
+  Checked : (held : Payloads) -> (0 ok : inspect table entry privateFns lifted g = Right held) -> Destinations g
+
+export
+anchored : Destinations g -> UOpNode -> UOpId -> Bool
+anchored (Closed _) _ _ = False
+anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
 
 export
 relocated : LayoutTable -> SM.SortedMap String Ty -> Handoff -> (g : FnGraph) ->
@@ -288,7 +306,7 @@ relocated table workers row g with (needs g) proof none
   _ | False = Right (Closed none)
   _ | True with (inspect table "" workers (Just row) g) proof ok
     _ | Left err = Left err
-    _ | Right () = Right (Checked ok)
+    _ | Right held = Right (Checked held ok)
 
 export
 standalone : (g : FnGraph) -> Either OwnershipError (Destinations g)
@@ -301,7 +319,7 @@ standalone g with (needs g) proof none
 export
 verifyDestinations : {0 p : FnGraph -> Type} -> LayoutTable -> (m : UIRModule) ->
                      (0 linked : LinkedProof ph imports m.sums m.fns) ->
-                     ((g : FnGraph) -> (0 ok : Destinations g) -> Either OwnershipError (p g)) ->
+                     ((g : FnGraph) -> Destinations g -> Either OwnershipError (p g)) ->
                      Either (String, OwnershipError) (All p m.fns)
 verifyDestinations layouts m linked check =
   go (SM.fromList (mapMaybe worker m.fns)) m.fns
@@ -314,7 +332,7 @@ verifyDestinations layouts m linked check =
       _ | False = check g (Closed none)
       _ | True with (inspect layouts m.entryName workers Nothing g) proof ok
         _ | Left err = Left err
-        _ | Right () = check g (Checked ok)
+        _ | Right held = check g (Checked held ok)
 
     go : SM.SortedMap String Ty -> (gs : List FnGraph) ->
          Either (String, OwnershipError) (All p gs)
