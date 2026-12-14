@@ -203,8 +203,6 @@ void idris_rt_io_handle_free(int64_t handle);
 
 // a new block of size bytes for a counted cell, an array's as every other's, whose header and fields its caller writes before anything reads it
 IDRIS_RT_FRESH idris_rt_header * idris_rt_cell(int64_t size);
-// memref.copy of one view onto another that no memcpy covers, of elements of stride bytes that hold no reference, nothing counted
-void idris_rt_memref_copy(int64_t rank, int32_t stride, const idris_rt_memref *from, const idris_rt_memref *to);
 // one more owned reference to a word of its kind
 void idris_rt_inc_cell(idris_rt_header *word);
 // one more owned reference to a word of its kind
@@ -275,10 +273,6 @@ IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_operand_at(int32_t c
 IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_crash_message_at(const idris_rt_str *message, const idris_rt_text *function, const idris_rt_text *place);
 // ends the program as out of memory, for a size no allocation can meet
 IDRIS_RT_NORETURN __attribute__((cold)) void idris_rt_out_of_memory(void);
-// a chunk of at least size_hint bytes, or null for a hint of 0
-char * idris_rt_arena_open(int64_t size_hint);
-// releases a chunk opened by idris_rt_arena_open; null does nothing
-void idris_rt_arena_close(char *cursor);
 // the next frame's bytes on the thread's frame stack, contiguous within a chunk: the frame's first byte
 char * idris_rt_frame_push(int64_t bytes);
 // where the thread's frame stack's top frame ends, its tag the bytes just below

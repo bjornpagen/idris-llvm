@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-//! Counted cells, array views and frame chunks have one layout. Native
-//! programs allocate from snmalloc and a Wasm call owns one linear region.
+//! Counted cells and frame chunks use snmalloc on native targets.
+//! Each Wasm call owns one linear memory region.
 
-mod arrays;
 pub(crate) mod buffer;
 mod counting;
 #[cfg(not(target_arch = "wasm64"))]
@@ -11,7 +10,6 @@ mod heap;
 #[cfg(not(target_arch = "wasm64"))]
 mod native;
 
-use core::ptr;
 pub(crate) use counting::inc_cell;
 
 #[cfg(idris_rt_checked)]
@@ -77,19 +75,4 @@ pub(crate) unsafe fn chunk(older: usize, bytes: usize, overhead: usize) -> (*mut
         rounded
     };
     (unsafe { allocate(size) }, size)
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_arena_open(hint: i64) -> *mut u8 {
-    if hint <= 0 {
-        return ptr::null_mut();
-    }
-    unsafe { chunk(0, hint as usize, 0).0 }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_arena_close(base: *mut u8) {
-    if !base.is_null() {
-        unsafe { release(base) };
-    }
 }

@@ -51,8 +51,7 @@ extern "C" {
 /* The records lowered code and the runtime share, each laid out by the
  * compiler as the C here reads it: the header every heap object starts
  * with (idris_rt_header), a string (idris_rt_str), a big outside the small
- * range (idris_rt_bignum), an array cell whose element holds no reference
- * (idris_rt_array) and one whose element holds one (idris_rt_object_array),
+ * range (idris_rt_bignum), the byte I/O buffer prefix (idris_rt_array),
  * a text of the program's static data (idris_rt_text), what the lowering
  * knows of the program (idris_rt_program, and idris_rt_checked_program for the
  * checked runtime) and what only the driver knows of it
@@ -99,26 +98,11 @@ typedef int64_t idris_rt_big;
 IDRIS_RT_INLINE bool idris_rt_word_is_small(idris_rt_big word) { return (word & 1) != 0; }
 IDRIS_RT_INLINE int64_t idris_rt_small_value(idris_rt_big word) { return word >> 1; }
 
-/* The bytes of a byte array (a Data.Buffer), right after its header. A byte
- * array passes as its cell; every span an entry point reads or writes lies in
- * it, idr.check.range having tested it before the call, and an address in it
- * need not be aligned. */
+/* Data.Buffer bytes start immediately past the count. A byte offset
+ * need not be word-aligned. */
 IDRIS_RT_INLINE char *idris_rt_array_bytes(idris_rt_array *cell) {
   return IDRIS_RT_PAST(char *, cell);
 }
-
-/* A memref's descriptor, as LLVM lays one out for a memref of rank R: the
- * allocated pointer, the cell; the aligned pointer, always the cell's first
- * element, right after its header (and an object array's length); the
- * offset of the view's first element from the aligned pointer; then R sizes
- * and R strides, int64_t each, right
- * after these three words. The offset, the sizes and the strides count
- * elements. */
-typedef struct idris_rt_memref {
-  idris_rt_array *allocated;
-  char *aligned;
-  int64_t offset;
-} idris_rt_memref;
 
 /* A box is the header (the constructor's tag), then the constructor's
  * fields, object slots first (after its group's word, in a sum of more
