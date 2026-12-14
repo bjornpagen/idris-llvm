@@ -22,7 +22,6 @@ import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
-import UOp.Pass.Perceus
 
 %hide Linear.ST.(>>)
 %default total
@@ -362,8 +361,9 @@ verifyFrameCredits layouts counted m linked loans = do
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
       ok <- relocated layouts sigs c.passed g
-      let reads = prepareReadsWith (\u => Data.List.lookup u via) (\t => isTrackedLayoutTy t layouts) g
-      verifyRestored c.rights (heldAt grants) reads layouts sigs g ok
+      let pins = foldl (\m, grant => let (u, roots) = terminalGrant grant in SM.insert u roots m) SM.empty grants
+          rights = { grants := pins, via := via } c.rights
+      verifyRestored rights layouts sigs g ok
 
     inspect : Claims -> Callees -> Fragment -> Check ()
     inspect claims sigs f = case audit claims sigs f of

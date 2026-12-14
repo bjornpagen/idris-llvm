@@ -370,15 +370,18 @@ emitSignature spec ig includeGridSize st0 =
           (rest, endI) = mkParamArgs (S idx) ps
       in (arg :: rest, endI)
 
-public export
-emitHoistedLocalAllocs : List SharedBuffer -> MetalState -> MetalState
-emitHoistedLocalAllocs bs st0 = foldl step st0 bs
-  where
-    step : MetalState -> SharedBuffer -> MetalState
-    step st b =
-      let sn = "s" ++ show b.node
-          decl = "threadgroup " ++ (mslTyInfo b.ty).name ++ " " ++ sn ++ "[" ++ show b.count ++ "];"
-      in bindVar b.node sn (emitLine 1 decl st)
+-- Per-lane arrays are initialized at the lexical allocation site.
+-- Published tiles have a checked writer for every visible cell.
+export
+allocateScratch : SharedBuffer -> Nat -> MetalState -> Either String MetalState
+allocateScratch b indent st = do
+  let sn = "s" ++ show b.node
+      arr = (mslTyInfo b.ty).name ++ " " ++ sn ++ "[" ++ show b.count ++ "]"
+  decl <- case b.space of
+    LanePrivate => Right ("thread " ++ arr ++ " = {};")
+    BlockTile => Right ("threadgroup " ++ arr ++ ";")
+    LaneSlices _ => Left "PTX scratch layout in Metal"
+  pure (bindVar b.node sn (emitLine indent decl st))
 
 public export
 bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState

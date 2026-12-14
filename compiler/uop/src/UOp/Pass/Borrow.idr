@@ -82,12 +82,6 @@ findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
       let (_, [x], InstTag) = viewNode candidate | _ => pure Nothing
       ifST (x == val) (armCtorIdST si cur arms defR) (pure Nothing)
 
-||| Tokens and destinations have a lifetime even when no automatic
-||| retain or release is emitted for them.
-export
-requiresCredit : (Ty -> Bool) -> Ty -> Bool
-requiresCredit tracked ty = isStrictlyLinearTy ty || tracked ty
-
 public export isPerceusTrackedTy : Ty -> Bool
 isPerceusTrackedTy (THolePtr _) = False
 isPerceusTrackedTy TReuseTok    = False
@@ -128,6 +122,12 @@ isTrackedLayoutTy t layouts =
     anyTracked : List Ty -> Bool
     anyTracked [] = False
     anyTracked (e :: es) = isTrackedLayoutTy e layouts || anyTracked es
+
+||| Tokens and destinations have a lifetime even when no automatic
+||| retain or release is emitted for them.
+export
+requiresCredit : LayoutTable -> Ty -> Bool
+requiresCredit layouts ty = isStrictlyLinearTy ty || isTrackedLayoutTy ty layouts
 
 -- Shared flat Linear.ST helpers (one source of truth across Borrow, StaticPromote, PerceusLive, Perceus)
 

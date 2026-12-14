@@ -296,7 +296,7 @@ packCapMetas (c :: cs) cur =
 export
 sentinel : LayoutTable -> Ty -> Maybe ResultFrame
 sentinel table t = do
-  let res = if requiresCredit (\ty => isTrackedLayoutTy ty table) t then Held 1 else Plain
+  let res = if requiresCredit table t then Held 1 else Plain
   let row = fst (packCapMetas [MkCapMeta 0 t res (frameSizeAlign table t) Refl] 0)
   ok <- encodeFrame row 0
   Just (ResultSlot t table row ok)
@@ -412,15 +412,9 @@ resumeAt : UOpId -> List Restored -> List FrameGrant -> List FrameGrant
 resumeAt _ [] grants = grants
 resumeAt u pins grants = HeldAt u (map restoredId pins) Nothing :: grants
 
-grantAt : DenseIndex FrameGrant -> UOpNode -> UOpId -> Bool
-grantAt ix n u = case denseLookup n.nodeId ix of
-  Just grant => elem u grant.roots
-  Nothing => False
-
 export
-heldAt : List FrameGrant -> UOpNode -> UOpId -> Bool
-heldAt [] = \_, _ => False
-heldAt grants = grantAt (denseFromKeyed terminal grants)
+terminalGrant : FrameGrant -> (UOpId, List UOpId)
+terminalGrant grant = (grant.terminal, grant.roots)
 
 -- A shared join can be retained in the caller and copied into the
 -- continuation. Relocate the grant with exactly the same substitution as
@@ -469,25 +463,27 @@ record SplitResult where
 -- A captured projection can be retained independently or can still live
 -- off an enclosing owner. Stop each path at its first credited value or
 -- external pin. Any credited root must itself have a continuation binder.
-roleST : STFnArena s -> Nat -> (UOpId -> Bool) -> (UOpId -> Either String Nat) ->
-         UOpId -> ST s (Either String SpillRole)
-roleST arena cap pinned credits u = do
-  let Right k = credits u | Left e => pure (Left e)
+roleST : STFnArena s -> Nat -> SplitReads table g -> CallCredits g ->
+         UOpId -> UOpId -> ST s (Either String SpillRole)
+roleST arena cap reads ledger site u = do
+  let Right k = remainingCredit ledger site u | Left e => pure (Left (show e))
   ifST (k > 0) (pure (Right (Held k))) $
-    ifST (pinned u) (pure (Right Pinned)) $ do
+    ifST (readableAtSplit reads u) (pure (Right Pinned)) $ do
       pending <- newVisitWorklist cap
-      _ <- pushWorklist pending u
       roots <- newSTRef []
       err <- newSTRef (the (Maybe String) Nothing)
-      drainVisitOnce pending (\v => do
-        Nothing <- readSTRef err | Just _ => pure ()
-        let Right amount = credits v | Left e => writeSTRef err (Just e)
-        ifST (amount > 0) (modifySTRef roots (v ::)) $
-          unlessST (pinned v) $ do
+      let parents : UOpId -> ST s ()
+          parents v = do
             def <- lookupNodeST arena v
             case maybe [] loanParents def of
               [] => writeSTRef err (Just ("no live root for v" ++ show v))
-              ps => pushAllWorklist pending ps)
+              ps => pushAllWorklist pending ps
+      parents u
+      drainVisitOnce pending (\v => do
+        Nothing <- readSTRef err | Just _ => pure ()
+        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just (show e))
+        ifST (amount > 0) (modifySTRef roots (v ::)) $
+          unlessST (readableAtSplit reads v) (parents v))
       Nothing <- readSTRef err | Just e => pure (Left e)
       x :: xs <- readSTRef roots | [] => pure (Left ("unbacked suspension of v" ++ show u))
       pure (Right (Via x xs))
@@ -509,13 +505,12 @@ rebindLoansST names row =
       pure (Just (v', (x', xs')))
 
 export
-splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> LayoutTable -> Fragment ->
-                           (UOpId -> Bool) -> (g : FnGraph) -> CallCredits g ->
+splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> (layouts : LayoutTable) -> Fragment ->
+                           (g : FnGraph) -> CallCredits g -> SplitReads layouts g ->
                            UOpId -> ST s (Either String SplitResult)
 splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grants via)
-                         pinned g ledger site = do
+                         g ledger reads site = do
   let original = g.fnName
-  let credits = \v => either (Left . show) Right (remainingCredit ledger site v)
   let nextTag = S next
   callerArena <- loadFnArenaST fg0
   nCap <- readSTRef callerArena.nextNode
@@ -652,7 +647,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
       unlessST isPre $ do
         mUn <- lookupNodeST callerArena u
         whenJustST mUn (\un =>
-          whenST (not (requiresCredit (\ty => isTrackedLayoutTy ty layouts) un.ty)
+          whenST (not (requiresCredit layouts un.ty)
                && frameSize layouts un.ty > 0 && isCheapRematOp un) $ do
             allOkRef <- newSTRef True
             forEachST un.src (\srcU => do
@@ -683,8 +678,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
       whenST stillCap $ do
         Just t <- lookupValueTyST callerArena.nodeMap callerArena.argMap u
           | Nothing => writeSTRef missing (Just ("missing capture v" ++ show u))
-        Right role <- ifST (requiresCredit (\ty => isTrackedLayoutTy ty layouts) t)
-                        (roleST callerArena nCap pinned credits u) (pure (Right Plain))
+        Right role <- ifST (requiresCredit layouts t)
+                        (roleST callerArena nCap reads ledger site u) (pure (Right Plain))
           | Left e => writeSTRef missing (Just e)
         modifySTRef capMetaRev (MkCapMeta u t role (frameSizeAlign layouts t) Refl ::)))
   Nothing <- readSTRef missing

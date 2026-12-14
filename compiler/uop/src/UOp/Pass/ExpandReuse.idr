@@ -3,7 +3,11 @@
 ||| Expand reset/reuse and check its branch-local ownership transfers.
 module UOp.Pass.ExpandReuse
 
+import Array.Core
 import Data.Bits
+import Data.Either
+import Data.List.Elem
+import Data.SortedMap.Dependent as DM
 import Data.DPair
 import Data.Nat
 import Data.List
@@ -546,9 +550,8 @@ noOrigins = FromCall SM.empty SM.empty SM.empty
 
 -- A reset claims one exact tag. Check its provenance independently
 -- of the projection names, including tags transported by a frame.
-resetTags : Origins -> Maybe LayoutTable -> FnGraph -> SM.SortedMap UOpId KnownTag
-resetTags _ Nothing _ = SM.empty
-resetTags origins (Just layouts) fg = case filter takes fg.nodes of
+resetTags : Origins -> LayoutTable -> FnGraph -> SM.SortedMap UOpId KnownTag
+resetTags origins layouts fg = case filter takes fg.nodes of
   [] => SM.empty
   resets => tagsFor resets
   where
@@ -577,20 +580,141 @@ resetTags origins (Just layouts) fg = case filter takes fg.nodes of
 public export
 record FrameRights where
   constructor FrameRules
+  grants : SM.SortedMap UOpId (List UOpId)
+  via : List (UOpId, (UOpId, List UOpId))
   received : SM.SortedMap UOpId (Maybe Credit)
   sent : SM.SortedMap UOpId (List (UOpId, Credit))
   origins : Origins
 
 public export
 noFrameRights : FrameRights
-noFrameRights = FrameRules SM.empty SM.empty noOrigins
+noFrameRights = FrameRules SM.empty [] SM.empty SM.empty noOrigins
+
+-- A live credit stops the search at this value. An uncounted view
+-- instead depends on every possible backing value, including both
+-- alternatives of a select. Missing or spent sources have no proof.
+data Backing = Pinned | Spent | Through UOpId (List UOpId)
+
+data Readable : (0 source : UOpId -> Backing) -> UOpId -> Type where
+  Held : (0 ok : source u = Pinned) -> Readable source u
+  Loan : (0 via : source u = Through v vs) ->
+         (0 roots : All (Readable source) (v :: vs)) -> Readable source u
+
+-- Evidence is tied to the exact credit query, so an invalidating
+-- ownership operation cannot reuse the previous walk.
+record ReadProof (0 source : UOpId -> Backing) (0 u : UOpId) where
+  constructor Proven
+  0 evidence : Readable source u
+
+record CheckedReads (0 source : UOpId -> Backing) (0 us : List UOpId) where
+  constructor ReadOK
+  seen : DM.SortedDMap UOpId (\u => ReadProof source u)
+  0 readable : All (Readable source) us
+
+-- A credited projection terminates the path. Otherwise *any* parent
+-- can be the actual backing, including the unselected arm of a Where.
+data PathTo : (0 source : UOpId -> Backing) -> UOpId -> UOpId -> Type where
+  ThisValue : PathTo source u u
+  ViaParent : source u = Through v vs -> Elem p (v :: vs) ->
+              PathTo source p x -> PathTo source u x
+
+0 noDanglingRead : CheckedReads source us -> Elem u us ->
+                   PathTo source u x -> source x = Spent -> Void
+noDanglingRead reads atUse path dead = follow (indexAll atUse reads.readable) path dead
+  where
+    follow : Readable source a -> PathTo source a b -> source b = Spent -> Void
+    follow (Held ok) ThisValue gone = case trans (sym ok) gone of Refl impossible
+    follow (Loan via _) ThisValue gone = case trans (sym via) gone of Refl impossible
+    follow (Held ok) (ViaParent via _ _) _ = case trans (sym ok) via of Refl impossible
+    follow (Loan first roots) (ViaParent via atParent next) gone =
+      case trans (sym first) via of Refl => follow (indexAll atParent roots) next gone
+
+-- A simple projection path contains at most one occurrence of each
+-- definition. Only proofs with all parents discharged enter the memo.
+checkReads : Nat -> (source : UOpId -> Backing) ->
+             DM.SortedDMap UOpId (\u => ReadProof source u) -> (us : List UOpId) ->
+             Either OwnershipError (CheckedReads source us)
+checkReads _ _ seen [] = Right (ReadOK seen [])
+checkReads path source seen (u :: us) with (source u) proof origin
+  _ | Spent = Left (ErrUseAfterConsume u)
+  _ | Pinned = do
+    ReadOK done rest <- checkReads path source seen us
+    Right (ReadOK done (Held origin :: rest))
+  _ | Through v vs = case DM.lookupPrecise u seen of
+    Just (Proven known) => do
+      ReadOK done rest <- checkReads path source seen us
+      Right (ReadOK done (known :: rest))
+    Nothing => case path of
+      Z => Left (ErrUseAfterConsume u)
+      S shorter => do
+        ReadOK parents roots <- checkReads shorter source seen (v :: vs)
+        ReadOK done rest <- checkReads path source (DM.insert u (Proven (Loan origin roots)) parents) us
+        Right (ReadOK done (Loan origin roots :: rest))
+
+-- A single sparse-ID table owns each definition and its read obligation.
+-- Both projections are built from the same binder, including frame loans.
+indexWith : Nat -> (Definition -> a) -> FnGraph -> DenseIndex a
+indexWith cap make g = runST (\s => do
+  slots <- newSTArray {s} cap (the (Maybe a) Nothing)
+  forEachST g.nodes (\n => writeSTArrayNat slots n.nodeId (Just (make (Result n))))
+  forEachST g.regions (\r => forEachST r.args (\arg =>
+    writeSTArrayNat slots arg.argId (Just (make (Argument r.rgnId arg)))))
+  pure (MkDenseIndex !(freezeSTArray slots)))
+
+export
+indexDefinitions : FnGraph -> DenseIndex Definition
+indexDefinitions g = indexWith (definitionCapacity g) id g
+
+record Values where
+  constructor IndexedValues
+  depth : Nat
+  slots : DenseIndex (Definition, Backing)
+
+valuesAt : FrameRights -> LayoutTable -> FnGraph -> Values
+valuesAt rights layouts fg =
+  let cap = definitionCapacity fg in
+  IndexedValues cap (indexWith cap (\d => (d, support d)) fg)
+  where
+    support : Definition -> Backing
+    support (Argument _ a) = case a.argMode of
+      Borrow => case Data.List.lookup a.argId rights.via of
+        Just (v, vs) => Through v vs
+        Nothing => Pinned
+      _ => if requiresCredit layouts a.argTy then Spent else Pinned
+    support (Result n) =
+      if isImmortalVal n || not (requiresCredit layouts n.ty) then Pinned
+      else case loanParents n of [] => Spent; v :: vs => Through v vs
+
+backingAt : Values -> (UOpId -> Bool) -> UOpId -> Backing
+backingAt values credit u = case denseLookup u values.slots of
+  Nothing => Spent
+  Just (_, Pinned) => Pinned
+  Just (_, support) => if credit u then Pinned else support
+
+readValues : Values -> (UOpId -> Bool) -> List UOpId -> Either OwnershipError ()
+readValues values credit us =
+  map (const ()) (checkReads values.depth (backingAt values credit) DM.empty us)
+
+-- Only the original function, without local credits or restored grants,
+-- can establish that a spill is pinned across suspension.
+export
+data SplitReads : (0 table : LayoutTable) -> (0 g : FnGraph) -> Type where
+  SourceReads : (values : Values) -> (0 exact : values = valuesAt UOp.Pass.ExpandReuse.noFrameRights table g) ->
+                SplitReads table g
+
+export
+prepareSplit : (table : LayoutTable) -> (g : FnGraph) -> SplitReads table g
+prepareSplit table g = SourceReads (valuesAt noFrameRights table g) Refl
+
+export
+readableAtSplit : SplitReads table g -> UOpId -> Bool
+readableAtSplit (SourceReads values _) u = isRight (readValues values (const False) [u])
 
 record Ledger where
   constructor Accounts
-  defs : DenseIndex Definition
+  values : Values
   blocks : DenseIndex RegionNode
-  charges : Ty -> Bool
-  reads : ReadCheck
+  creditLayouts : LayoutTable
   payload : UOpNode -> UOpId -> Bool
   known : SM.SortedMap UOpId KnownTag
   signatures : SM.SortedMap String FnSig
@@ -599,6 +723,9 @@ record Ledger where
 Own : Type -> Type
 Own = Either OwnershipError
 
+definedAt : Ledger -> UOpId -> Maybe Definition
+definedAt l u = map fst (denseLookup u l.values.slots)
+
 receive : Ledger -> UOpId -> Balance -> Balance
 receive l u b = case SM.lookup u l.frames.received of
   Nothing => grant u b
@@ -606,15 +733,15 @@ receive l u b = case SM.lookup u l.frames.received of
   Just (Just k) => deposit k u b
 
 slot : Ledger -> UOpId -> Maybe SlotKey
-slot l u = (denseLookup u l.defs >>= projection) <|> SM.lookup u l.frames.origins.fields
+slot l u = (definedAt l u >>= projection) <|> SM.lookup u l.frames.origins.fields
 
 borrowable : Balance -> UOpId -> Bool
 borrowable b u = isJust (SM.lookup u b.owned) || elem u b.pinned
 
 spend : Ledger -> Credit -> Balance -> UOpId -> Own Balance
 spend l amount b u = do
-  Just d <- pure (denseLookup u l.defs) | Nothing => Left (ErrUseAfterConsume u)
-  if not (l.charges (defTy d)) || immortal d then Right b
+  Just d <- pure (definedAt l u) | Nothing => Left (ErrUseAfterConsume u)
+  if not (requiresCredit l.creditLayouts (defTy d)) || immortal d then Right b
     else case SM.lookup u b.owned of
       Just available => do
         Just change <- pure (withdraw available amount) | Nothing => Left (ErrUseAfterConsume u)
@@ -638,7 +765,7 @@ readAt l n b u = borrowable b u || l.payload n u
 transfer : Ledger -> Balance -> OperandModes -> UOpNode -> Own Balance
 transfer l b modes n = do
   (after, loans) <- foldOperandModes spend (b, []) modes n.src
-  _ <- l.reads (readAt l n after) loans
+  _ <- readValues l.values (readAt l n after) loans
   Right after
   where
     spend : (Balance,List UOpId) -> UOpId -> OwnershipMode -> Own (Balance,List UOpId)
@@ -676,14 +803,14 @@ data Granted : Ledger -> UOpId -> Nat -> Nat -> List FieldSlot ->
           Granted l x s c (f :: fs) (v :: vs) b outgoing
 
 handoff : (l : Ledger) -> UOpId -> (cell : UOpId) -> (sid, cid : Nat) ->
-          (planSlots : List FieldSlot) -> (witnessIds : List UOpId) -> (start : Balance) ->
-          Own (Subset Balance (Granted l cell sid cid planSlots witnessIds start))
-handoff l u cell sid cid planSlots witnessIds start = give planSlots witnessIds start id
+          (planSlots : List FieldSlot) -> (witnessIds : List UOpId) -> (initial : Balance) ->
+          Own (Subset Balance (Granted l cell sid cid planSlots witnessIds initial))
+handoff l u cell sid cid planSlots witnessIds initial = give planSlots witnessIds initial id
   where
     give : (fs : List FieldSlot) -> (vs : List UOpId) -> (b : Balance) ->
            (0 done : {0 z : Balance} -> Granted l cell sid cid fs vs b z ->
-                     Granted l cell sid cid planSlots witnessIds start z) ->
-           Own (Subset Balance (Granted l cell sid cid planSlots witnessIds start))
+                     Granted l cell sid cid planSlots witnessIds initial z) ->
+           Own (Subset Balance (Granted l cell sid cid planSlots witnessIds initial))
     give [] [] b done = Right (Element b (done Settled))
     give (f :: fs) (v :: vs) b done with (slot l v == Just (cell,sid,cid,f.logicalIdx)) proof eq
       _ | True = give fs vs (grant v b) (\rest => done (Named (sameSlot _ _ eq) rest))
@@ -700,7 +827,7 @@ reset l u (TakeFields sid cid) b cell fields = do
   Just kt <- pure (SM.lookup u l.known) | Nothing => Left (ErrShallowResetUnknownTag u cell)
   True <- pure (sid == kt.sumId && cid == kt.ctorId) | False => Left (ErrShallowResetUnknownTag u cell)
   spent <- debit l b cell
-  Element final _ <- handoff l u cell sid cid (transferSlots l.charges kt) fields
+  Element final _ <- handoff l u cell sid cid (transferSlots l.creditLayouts kt) fields
                              (deposit (NonNullToken sid cid) u spent)
   Right final
 
@@ -709,7 +836,7 @@ reset l u (TakeFields sid cid) b cell fields = do
 -- original graph, never across two SSA namespaces.
 unchanged : Ledger -> UOpId -> Nat -> Nat -> Bits64 -> List UOpId -> Bool
 unchanged _ _ _ _ 0 _ = True
-unchanged l token s c mask fields = case denseLookup token l.defs of
+unchanged l token s c mask fields = case definedAt l token of
   Just (Result n) => fromReset n (slot l)
   Just (Argument _ _) => case SM.lookup token l.frames.origins.saved of
     Just n => fromReset n (\u => SM.lookup u l.frames.origins.saved >>= projection . Result)
@@ -740,20 +867,20 @@ charge l before n = do
         (_, InstDup) => {fact := NoCellFact} st
         _ => if instInvalidatesHeapReads n.instr then {fact := NoCellFact} st else st
       produce : Balance -> Balance
-      produce = if l.charges n.ty && not (isImmortalVal n) then grant u else id
+      produce = if requiresCredit l.creditLayouts n.ty && not (isImmortalVal n) then grant u else id
   case (n.instr, n.src) of
     -- The original stack slot was moved into the loop. Its final take
     -- extracts the completed value, never a second copy of that credit.
     (InstHole HoleTake, [_]) => Right (produce stable)
     _ => do
-      _ <- l.reads read n.src
+      _ <- readValues l.values read n.src
       case (n.instr, n.src) of
         (InstIsUnique, [x]) => Right ({fact := Probed u x} st)
         (InstDup, [v]) => do
-          Just d <- pure (denseLookup v l.defs) | Nothing => Left (ErrUseAfterConsume v)
+          Just d <- pure (definedAt l v) | Nothing => Left (ErrUseAfterConsume v)
           False <- pure (isStrictlyLinearTy (defTy d)) | True => Left (ErrDupLinearCapability v)
           let keep = case d of Result val => not (isImmortalVal val); _ => True
-          Right (if keep && l.charges (defTy d) then grant v stable else stable)
+          Right (if keep && requiresCredit l.creditLayouts (defTy d) then grant v stable else stable)
         (InstDrop DropToken, [t]) => if nonNull t st then debit l stable t else Left (ErrDropTokenNotNonNull u t)
         (InstDrop DropUnshare, [v]) =>
           if st.fact == Unshare v then debit l stable v
@@ -778,13 +905,13 @@ charge l before n = do
           Just (loans, v) <- pure (exchangeTransfer n.src)
             | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")
           after <- debit l stable v
-          _ <- l.reads (borrowable after) loans
+          _ <- readValues l.values (borrowable after) loans
           Right (produce after)
         (InstHole HoleFill, _) => foldlM (debit l) stable n.src
         (InstHole _, _) => Right (produce stable)
         (InstFrameOp FrameFieldLoad _, _) =>
-          if l.charges n.ty then Right (receive l u stable) else Right stable
-        (InstLoad, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
+          if requiresCredit l.creditLayouts n.ty then Right (receive l u stable) else Right stable
+        (InstLoad, _) => Right ({freshLoad := if requiresCredit l.creditLayouts n.ty then Just u else Nothing} stable)
         (InstArrayBuild _ _, _) => Right (produce stable)
         (InstAlloc _, _) => Right (produce stable)
         (InstCast _, _) => Right (if n.ty == TBig then produce stable else stable)
@@ -856,7 +983,7 @@ bindArgument : Ledger -> Balance -> BlockArg -> Own Balance
 bindArgument l b a =
   if a.argMode == Borrow then
     if isStrictlyLinearTy a.argTy then Left (ErrConsumeBorrowed a.argId) else Right b
-    else Right (if l.charges a.argTy then receive l a.argId b else b)
+    else Right (if requiresCredit l.creditLayouts a.argTy then receive l a.argId b else b)
 
 -- Expand a multiset only to render the complete diagnostic.
 leaks : Balance -> List UOpId
@@ -885,7 +1012,7 @@ walk l depth headers rid entry seen = do
           start <- foldlM (bindArgument l) base r.args
           (end, next) <- foldlM (step less) (start, visited) r.stmts
           t <- binding r.term
-          _ <- l.reads (readAt l t end) t.src
+          _ <- readValues l.values (readAt l t end) t.src
           case (t.instr, t.src) of
             (InstReturn, _) => do
               rest <- foldlM (debit l) end t.src
@@ -916,7 +1043,7 @@ walk l depth headers rid entry seen = do
       Just us => do final <- foldlM move b us; finish rid final
 
     binding : UOpId -> Own UOpNode
-    binding u = case denseLookup u l.defs of
+    binding u = case definedAt l u of
       Just (Result n) => Right n
       _ => Left (ErrUnverifiedCredit u "missing instruction")
 
@@ -939,19 +1066,19 @@ walk l depth headers rid entry seen = do
             SM.insert u (after.owned :: fromMaybe [] (SM.lookup u sites)) sites
       Right (after, if n.op == OpCall then {sites $= recordCall} next else next)
 
-export
-indexDefinitions : FnGraph -> DenseIndex Definition
-indexDefinitions fg = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
-
 ||| A jump reads its entire actual vector in the old environment.
 ||| A Borrow slot must outlive every local credit that could move or
 ||| be spent in the destination. Assume that invariant on the source
 ||| slots, then check every edge, including repeats to an outer loop.
 ||| At the boundary the caller supplies the initial loans. A saved
 ||| frame can additionally pin a value at one particular transfer.
-verifyTransfers : Ledger -> (UOpNode -> UOpId -> Bool) -> List UOpNode -> Own ()
-verifyTransfers l pins = traverse_ incoming
+verifyTransfers : Ledger -> List UOpNode -> Own ()
+verifyTransfers l = traverse_ incoming
   where
+    authorized : UOpNode -> UOpId -> Bool
+    authorized n u = l.payload n u ||
+      maybe False (elem u) (SM.lookup n.nodeId l.frames.grants)
+
     recordLoan : List UOpId -> UOpId -> OwnershipMode -> Own (List UOpId)
     recordLoan loans u Borrow = Right (u :: loans)
     recordLoan loans _ _ = Right loans
@@ -961,7 +1088,7 @@ verifyTransfers l pins = traverse_ incoming
       loans <- foldOperandModes recordLoan [] modes n.src
       case loans of
         [] => Right ()
-        _ => l.reads (\u => pins n u || l.payload n u) loans
+        _ => readValues l.values (authorized n) loans
 
     incoming : UOpNode -> Own ()
     incoming n = case n.instr of
@@ -973,42 +1100,39 @@ verifyTransfers l pins = traverse_ incoming
         Just sig => transfer n (BySignature sig.params)
       _ => Right ()
 
-checkBalance : FrameRights -> (UOpNode -> UOpId -> Bool) -> ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
+checkBalance : FrameRights -> LayoutTable -> SM.SortedMap UOpId KnownTag -> Callees ->
                (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
-checkBalance rights pins reads managed layouts sigs fg ok = do
-  let known = resetTags rights.origins layouts fg
-      ledger = Accounts (indexDefinitions fg) (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
-                        reads (anchored ok) known sigs rights
+checkBalance rights layouts known sigs fg ok = do
+  let ledger = Accounts (valuesAt rights layouts fg) (denseFromKeyed (.rgnId) fg.regions)
+                        layouts (anchored ok) known sigs rights
   seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
-  _ <- verifyTransfers ledger pins fg.nodes
+  _ <- verifyTransfers ledger fg.nodes
   Right (Saved fg seen.sites)
 
+-- Before reset expansion there are no shallow grants or open destinations.
 export
-verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
-verifyPerceusWith reads managed ph sigs fg =
-  if phaseOrd ph < phaseOrd PhPostMemory then Right () else do
-    ok <- standalone fg
-    _ <- checkBalance noFrameRights (\_, _ => False) reads managed Nothing sigs fg ok
-    Right ()
+verifyIndexed : LayoutTable -> Callees -> FnGraph -> Either OwnershipError ()
+verifyIndexed layouts sigs fg = do
+  ok <- standalone fg
+  _ <- checkBalance noFrameRights layouts SM.empty sigs fg ok
+  Right ()
+
+expanded : FrameRights -> LayoutTable -> Callees -> (fg : FnGraph) ->
+           Destinations fg -> Own (CallCredits fg)
+expanded rights layouts sigs fg =
+  checkBalance rights layouts (resetTags rights.origins layouts fg) sigs fg
 
 export
-verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
-                        LayoutTable -> (m : UIRModule) ->
-                        LinkedProof ph imports m ->
+verifySpecializations : LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m ->
                         Either (String, OwnershipError) (Counted m)
-verifySpecializations prepare layouts m linked = do
-  cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked (inspect (linkedSignatures linked))
+verifySpecializations layouts m linked = do
+  cs <- verifyDestinations {p = \f => CallCredits f} layouts m linked
+          (expanded noFrameRights layouts (linkedSignatures linked))
   Right (CheckedCalls m.fns cs Refl)
-  where
-    inspect : SM.SortedMap String FnSig -> (fg : FnGraph) -> Destinations fg -> Own (CallCredits fg)
-    inspect sigs fg ok = do
-      let managed = \t => isTrackedLayoutTy t layouts
-          reads = prepare managed fg
-      checkBalance noFrameRights (\_, _ => False) reads managed (Just layouts) sigs fg ok
 
 export
-verifyRestored : FrameRights -> (UOpNode -> UOpId -> Bool) -> ReadCheck -> LayoutTable -> SM.SortedMap String FnSig ->
-                 (fg : FnGraph) -> Destinations fg -> Either OwnershipError ()
-verifyRestored rights pins reads table sigs fg ok = do
-  _ <- checkBalance rights pins reads (\t => isTrackedLayoutTy t table) (Just table) sigs fg ok
+verifyRestored : FrameRights -> LayoutTable -> Callees -> (fg : FnGraph) ->
+                 Destinations fg -> Either OwnershipError ()
+verifyRestored rights layouts sigs fg ok = do
+  _ <- expanded rights layouts sigs fg ok
   Right ()

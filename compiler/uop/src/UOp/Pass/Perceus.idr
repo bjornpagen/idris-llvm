@@ -11,10 +11,8 @@ import Data.Bits
 import Data.Fin
 import Data.List
 import Data.List.Elem
-import Data.List.Quantifiers
 import Data.Maybe
 import Data.SortedMap
-import Data.SortedMap.Dependent as DM
 import Decidable.Equality
 import Linear.ST
 import UOp.Arena
@@ -35,114 +33,6 @@ import public UOp.Pass.PerceusLive
 
 %hide Prelude.(>>)
 %default total
-
--- A live credit stops the search at this value. An uncounted view
--- instead depends on every possible backing value, including both
--- alternatives of a select. Missing or spent sources have no proof.
-data Backing = Pinned | Spent | Through UOpId (List UOpId)
-
-data Readable : (0 source : UOpId -> Backing) -> UOpId -> Type where
-  Held : (0 ok : source u = Pinned) -> Readable source u
-  Loan : (0 via : source u = Through v vs) ->
-         (0 roots : All (Readable source) (v :: vs)) -> Readable source u
-
--- Evidence is tied to the exact credit query, so an invalidating
--- ownership operation cannot reuse the previous walk.
-record Seen (0 source : UOpId -> Backing) (0 u : UOpId) where
-  constructor Proven
-  0 evidence : Readable source u
-
-record CheckedReads (0 source : UOpId -> Backing) (0 us : List UOpId) where
-  constructor ReadOK
-  seen : DM.SortedDMap UOpId (\u => Seen source u)
-  0 readable : All (Readable source) us
-
--- A credited projection terminates the path. Otherwise *any* parent
--- can be the actual backing, including the unselected arm of a Where.
-data PathTo : (0 source : UOpId -> Backing) -> UOpId -> UOpId -> Type where
-  ThisValue : PathTo source u u
-  ViaParent : source u = Through v vs -> Elem p (v :: vs) ->
-              PathTo source p x -> PathTo source u x
-
-0 noDanglingRead : CheckedReads source us -> Elem u us ->
-                   PathTo source u x -> source x = Spent -> Void
-noDanglingRead reads atUse path dead = follow (indexAll atUse reads.readable) path dead
-  where
-    follow : Readable source a -> PathTo source a b -> source b = Spent -> Void
-    follow (Held ok) ThisValue gone = case trans (sym ok) gone of Refl impossible
-    follow (Loan via _) ThisValue gone = case trans (sym via) gone of Refl impossible
-    follow (Held ok) (ViaParent via _ _) _ = case trans (sym ok) via of Refl impossible
-    follow (Loan first roots) (ViaParent via atParent next) gone =
-      case trans (sym first) via of Refl => follow (indexAll atParent roots) next gone
-
--- A simple projection path contains at most one occurrence of each
--- definition. Only proofs with all parents discharged enter the memo.
-checkReads : Nat -> (source : UOpId -> Backing) ->
-             DM.SortedDMap UOpId (\u => Seen source u) -> (us : List UOpId) ->
-             Either OwnershipError (CheckedReads source us)
-checkReads _ _ seen [] = Right (ReadOK seen [])
-checkReads path source seen (u :: us) with (source u) proof origin
-  _ | Spent = Left (ErrUseAfterConsume u)
-  _ | Pinned = do
-    ReadOK done rest <- checkReads path source seen us
-    Right (ReadOK done (Held origin :: rest))
-  _ | Through v vs = case DM.lookupPrecise u seen of
-    Just (Proven known) => do
-      ReadOK done rest <- checkReads path source seen us
-      Right (ReadOK done (known :: rest))
-    Nothing => case path of
-      Z => Left (ErrUseAfterConsume u)
-      S shorter => do
-        ReadOK parents roots <- checkReads shorter source seen (v :: vs)
-        ReadOK done rest <- checkReads path source (DM.insert u (Proven (Loan origin roots)) parents) us
-        Right (ReadOK done (Loan origin roots :: rest))
-
-backingAt : DenseIndex Backing -> (UOpId -> Bool) -> UOpId -> Backing
-backingAt defs credit u = case denseLookup u defs of
-  Nothing => Spent
-  Just Pinned => Pinned
-  Just support => if credit u then Pinned else support
-
--- Pass the built index to a separate worker. Placing the index under
--- an eta-expanded callback would rebuild the graph at every statement.
-readFrom : Nat -> DenseIndex Backing -> ReadCheck
-readFrom path defs credit us =
-  map (const ()) (checkReads path (backingAt defs credit) DM.empty us)
-
-||| Build one definition index per graph. The count checker supplies
-||| current credits on each read, including unpacked slots and loads.
-export
-prepareReadsWith : (UOpId -> Maybe (UOpId,List UOpId)) -> (Ty -> Bool) -> FnGraph -> ReadCheck
-prepareReadsWith via managed fg =
-  let cap = definitionCapacity fg
-      definitions : DenseIndex Backing
-      definitions = runST (\s => do
-        slots <- newSTArray {s} cap (the (Maybe Backing) Nothing)
-        forEachST fg.nodes (\n => writeSTArrayNat slots n.nodeId (Just (stmt n)))
-        forEachST fg.regions (\r => forEachST r.args (\a => writeSTArrayNat slots a.argId (Just (arg a))))
-        pure (MkDenseIndex !(freezeSTArray slots)))
-  in readFrom cap definitions
-  where
-    arg : BlockArg -> Backing
-    arg a = case a.argMode of
-      Borrow => case via a.argId of
-        Just (v, vs) => Through v vs
-        Nothing => Pinned
-      _ => if requiresCredit managed a.argTy then Spent else Pinned
-
-    stmt : UOpNode -> Backing
-    stmt n = if isImmortalVal n || not (requiresCredit managed n.ty) then Pinned
-             else case loanParents n of [] => Spent; v :: vs => Through v vs
-
-export
-prepareReads : (Ty -> Bool) -> FnGraph -> ReadCheck
-prepareReads = prepareReadsWith (const Nothing)
-
-export
-verifyIndexed : (Ty -> Bool) -> Phase -> SortedMap String FnSig -> FnGraph -> Either OwnershipError ()
-verifyIndexed managed ph signatures fg = do
-  let reads = prepareReads managed fg
-  verifyPerceusWith reads managed ph signatures fg
 
 -- Memory pass statistics & mutable counters
 

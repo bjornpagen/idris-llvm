@@ -132,12 +132,7 @@ planGeneralPtxLaunch : PtxKernelHeader -> GpuKernelSpec -> Either String PtxLaun
 planGeneralPtxLaunch hdr spec = do
   let fg    = spec.body
   allocs <- traverse sharedAlloc spec.buffers
-  let hasWarpOp = any (\n => n.op == OpShuffle || n.instr == InstBarrier ScopeWarp) fg.nodes
-      totalBlock = hdr.blockX * hdr.blockY * hdr.blockZ
-  ensure (not hasWarpOp || natMod totalBlock sm86Limits.warpSize == 0)
-    ("kernel '" ++ hdr.kernelName ++ "' uses full-mask warp ops with non-warp-aligned block size "
-     ++ show totalBlock)
-  let needsReq = hasWarpOp || any isDynamic [hdr.gridX, hdr.gridY, hdr.gridZ]
+  let needsReq = not (null allocs) || any isDynamic [hdr.gridX, hdr.gridY, hdr.gridZ]
                  || any needsBlock fg.nodes
       dir      = if needsReq then DirReqNtid else DirMaxNtid
       remMode  = case spec.launch of MapScalar => RemNone; _ => RemExtentBounds
@@ -149,14 +144,38 @@ planGeneralPtxLaunch hdr spec = do
       InstRange AxisLocal _ => True
       InstRange AxisWarp _ => True
       InstBarrier ScopeCta => True
+      InstBarrier ScopeWarp => True
+      InstShuffle _ => True
       _ => False
 
     sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
     sharedAlloc b = do
       sc <- parsePtxScalarTy b.ty
-      pure (MkPtxSharedAlloc b.node ("smem_n" ++ show b.node) (b.count * ptxScalarBytes sc))
+      pure (MkPtxSharedAlloc b.node ("smem_n" ++ show b.node) (physicalSlots b * ptxScalarBytes sc))
 
 -- 2. Structured Statement & Region Lowering (100% Structurally Total)
+
+-- No spills. Every lane owns a contiguous, disjoint slice charged
+-- to the block. Re-entering a lexical allocation initializes it again.
+allocateScratchP : GpuKernelSpec -> SharedBuffer -> PtxState -> Either String PtxState
+allocateScratchP spec b st = case b.space of
+  BlockTile => Right st
+  LanePrivate => Left "Metal scratch layout in PTX"
+  LaneSlices _ => do
+    base <- lookupRegP st b.node
+    let bytes = show (b.count * deviceStride b.ty)
+        (tid,s1) = r32 st
+        (row,s2) = r32 (mov ".u32" tid "%tid.x" s1)
+        s3 = if spec.blockY == 1 then s2 else
+               op3 "add.u32" tid tid row
+                 (op3 "mul.lo.u32" row row (show spec.blockX) (mov ".u32" row "%tid.y" s2))
+        (ptr,s4) = r64 s3
+        (cur,s5) = r64 (op3 "add.u64" ptr base ptr (op3 "mul.wide.u32" ptr tid bytes s4))
+        (end,s6) = r64 (mov ".u64" cur ptr s5)
+        (again,s7) = freshLbl "clear" (op3 "add.u64" end ptr bytes s6)
+        s8 = op2 "st.shared.u8" ("[" ++ cur ++ "]") row (label again (mov ".u32" row "0" s7))
+        s9 = brUnless "eq.u64" cur end again (op3 "add.u64" cur cur "1" s8)
+    pure (bindP b.node ptr s9)
 
 data PtxReturnTarget
   = RetKernel PtxLaunchPlan
@@ -334,8 +353,7 @@ mutual
     ready <- demandP spec.body ig nd.src st0
     let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
     if gpuExpression nd then emitExpressionP ig nd st else case nd.instr of
-      InstAlloc AllocLocal  => Right st
-      InstAlloc AllocShared => Right st
+      InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratchP spec b st
       InstBarrier ScopeThread => Right st
       InstBarrier ScopeWarp   => Right (insn "bar.warp.sync 0xffffffff;" st)
       InstBarrier ScopeCta    => Right (insn "bar.sync 0;" st)

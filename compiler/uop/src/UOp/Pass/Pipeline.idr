@@ -48,10 +48,10 @@ checkFunctions check m =
 
 ||| Unboxed values carry no reference count. Their neighbours still do.
 public export
-verifyModulePerceus : (ph : Phase) -> LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m ->
+verifyModulePerceus : LayoutTable -> (m : UIRModule) -> LinkedProof PhPostMemory imports m ->
                       Either OwnershipError ()
-verifyModulePerceus ph layouts m linked =
-  checkFunctions (verifyIndexed (\t => isTrackedLayoutTy t layouts) ph (linkedSignatures linked)) m
+verifyModulePerceus layouts m linked =
+  checkFunctions (verifyIndexed layouts (linkedSignatures linked)) m
 
 -- Pipeline error, stats & phase-witnessed result
 
@@ -202,7 +202,7 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
 checkOwnership : LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m -> Either PipelineError (Counted m)
 checkOwnership layouts m linked =
   mapLeft (uncurry ErrSpecialized)
-          (verifySpecializations prepareReads layouts m linked)
+          (verifySpecializations layouts m linked)
 
 -- A switch path is usable only on the linked graph that established
 -- its entries. Keep the same admission for the original convention
@@ -223,7 +223,7 @@ allocate imports original selected layouts = do
   let (owned, stats) = memoryOutput rows
   checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
   _ <- verifyPromises (MkVerifiedModule owned checked)
-  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts owned checked)
+  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
   let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts owned
   verified <- mapLeft (ErrVerifyStage "dropspec+expandreuse(PostMemory)") (checkLinked PhPostMemory imports expanded)
   _ <- checkOwnership layouts expanded verified

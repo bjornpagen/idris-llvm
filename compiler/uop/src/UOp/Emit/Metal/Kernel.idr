@@ -99,7 +99,8 @@ mutual
     ready <- demandM spec.body ig indent nd.src st0
     let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
     if gpuExpression nd then emitExpressionM ig indent nd st else case nd.instr of
-      InstAlloc _ => Right st
+      InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratch b indent st
+      InstBarrier ScopeThread => Right st
       InstBarrier scope =>
         let barStmt = case scope of
               ScopeWarp   => "simdgroup_barrier(mem_flags::mem_threadgroup);"
@@ -111,15 +112,16 @@ mutual
         case nd.src of
           [valId, laneId] =>
             let vn = "v" ++ show nd.nodeId
-                fn = case sm of
-                       ShflXor       => "simd_shuffle_xor"
-                       ShflDown      => "simd_shuffle_down"
-                       ShflUp        => "simd_shuffle_up"
-                       ShflIdx       => "simd_shuffle"
-                       ShflBroadcast => "simd_broadcast"
+                k = "uint(" ++ nameOf st laneId ++ ")"
+                -- PTX returns the calling lane for a shift beyond the group.
+                src = case sm of
+                  ShflXor  => "simd_lane ^ " ++ k
+                  ShflDown => "simd_lane + " ++ k ++ " < 32u ? simd_lane + " ++ k ++ " : simd_lane"
+                  ShflUp   => "simd_lane >= " ++ k ++ " ? simd_lane - " ++ k ++ " : simd_lane"
+                  _ => k
+                rhs = "simd_shuffle(" ++ nameOf st valId ++ ", ushort(" ++ src ++ "))"
             in Right (bindVar nd.nodeId vn
-                        (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
-                                          ++ fn ++ "(" ++ nameOf st valId ++ ", ushort(" ++ nameOf st laneId ++ "));") st))
+                 (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = " ++ rhs ++ ";") st))
           _ => Left "shuffle expects (val, laneOrMask)"
       InstLoad =>
         case nd.src of
@@ -244,7 +246,7 @@ emitGeneralMetalKernel : GpuKernelSpec -> IndexedGraph -> MetalState -> Either S
 emitGeneralMetalKernel spec ig st0 =
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
-      st1   = bindRootParams spec ig (emitHoistedLocalAllocs spec.buffers (emitSignature spec ig False st0))
+      st1   = bindRootParams spec ig (emitSignature spec ig False st0)
   in do
     let st = if any (not . null . (.decls)) fg.regions then emitLine 1 "ulong dest_r;" st1 else st1
     st2 <- emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st

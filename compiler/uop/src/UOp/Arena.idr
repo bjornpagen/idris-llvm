@@ -2466,10 +2466,6 @@ data OwnershipError
   | ErrUnverifiedCredit UOpId String
 
 public export
-ReadCheck : Type
-ReadCheck = (UOpId -> Bool) -> List UOpId -> Either OwnershipError ()
-
-public export
 Eq OwnershipError where
   ErrOwnershipInFunction f a == ErrOwnershipInFunction g b = f == g && a == b
   ErrUseAfterConsume a == ErrUseAfterConsume b = a == b

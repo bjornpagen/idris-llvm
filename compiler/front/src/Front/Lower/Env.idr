@@ -294,21 +294,5 @@ abstractRuntimeLocals fc lenv tm =
             in betaApply (wClosed cTm) (collectSub 0 cCaps)
           buildSlot _ VErased = Erased fc Placeholder
 
-          stripDeadPLets : {0 vs : Scope} -> Term vs -> Term vs
-          stripDeadPLets (Bind bfc x (PLet lfc rig v t) sc) =
-            let v'  = stripDeadPLets v
-                sc' = stripDeadPLets sc
-            in if isErased rig || not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
-                 then subst v' sc'
-                 else Bind bfc x (PLet lfc rig v' t) sc'
-          stripDeadPLets (Bind bfc x (Let lfc rig v t) sc) = Bind bfc x (Let lfc rig (stripDeadPLets v) t) (stripDeadPLets sc)
-          stripDeadPLets (Bind bfc x (Lam lfc rig info dom) sc) = Bind bfc x (Lam lfc rig info dom) (stripDeadPLets sc)
-          stripDeadPLets (App afc f a)        = App afc (stripDeadPLets f) (stripDeadPLets a)
-          stripDeadPLets (TDelay dfc r t a)   = TDelay dfc r t (stripDeadPLets a)
-          stripDeadPLets (TForce ffc r a)     = TForce ffc r (stripDeadPLets a)
-          stripDeadPLets (As afc u a p)       = As afc u (stripDeadPLets a) (stripDeadPLets p)
-          stripDeadPLets other                = other
-
-          body : Term capSc
-          body = stripDeadPLets (closeUnderEnv buildSlot lenv tm)
+          body = closeUnderEnv buildSlot lenv tm
       in pruneWrapCaps fc capSlots body []

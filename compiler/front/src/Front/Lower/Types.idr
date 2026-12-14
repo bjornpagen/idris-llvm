@@ -75,8 +75,8 @@ mutual
              VStaticCap _ caps => not (isNil caps)
              _                 => False
   hasRuntimeArg lenv (Bind _ _ (Lam {}) sc)           = hasRuntimeArg (LCons VErased lenv) sc
-  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet False lenv rig val sc
-  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet True lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet lenv rig val sc
   hasRuntimeArg lenv (As _ _ _ p)                     = hasRuntimeArg lenv p
   hasRuntimeArg lenv (TDelay _ _ _ a)                 = hasRuntimeArg lenv a
   hasRuntimeArg lenv (TForce _ _ t)                   = hasRuntimeArg lenv t
@@ -116,9 +116,9 @@ mutual
         walkPiArgs gdef.type xs
   hasRuntimeArg _ _ = pure False
 
-  checkLet : {auto c : Ref Ctxt Defs} -> Bool -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
-  checkLet isPatternLet lenv rig val sc =
-    if isErased rig || (isPatternLet && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc)))
+  checkLet : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
+  checkLet lenv rig val sc =
+    if isErased rig
       then hasRuntimeArg (LCons VErased lenv) sc
       else do
         vRt <- hasRuntimeArg lenv val

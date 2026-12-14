@@ -602,12 +602,25 @@ record IndexedGraph where
   views          : SM.SortedMap UOpId StridedView
   hasImplicitOut : Bool
 
+-- A private allocation is created at the statement, once per thread.
+-- PTX reserves disjoint slices of a static block allocation for these.
+public export
+data ScratchSpace = BlockTile | LanePrivate | LaneSlices Nat
+
 public export
 record SharedBuffer where
   constructor MkSharedBuffer
   node  : UOpId
   ty    : Ty
   count : Nat
+  space : ScratchSpace
+
+public export
+physicalSlots : SharedBuffer -> Nat
+physicalSlots b = case b.space of
+  LanePrivate => 0
+  LaneSlices threads => b.count * threads
+  BlockTile => b.count
 
 -- Serial reductions and shifts can access more memory without changing
 -- the launch grid. Keep their bounds until the scalar bindings are known.
@@ -618,6 +631,8 @@ data Coordinate = Point IndexValue | Sweep IndexValue | Gather Nat Coordinate
 -- zero-dimensional, in which case its origin is the complete address.
 data Access = VectorAt StoragePort Ty Coordinate
             | ViewAt Nat Ty (List IndexValue) (List (Coordinate, IndexValue, IndexValue))
+            | Published IndexValue Nat Coordinate
+            | Collective (List (IndexValue, Nat)) (Maybe Coordinate)
 
 -- Planning can emit device source without binding the data. A launch
 -- requires coverage for every access inside a nonempty iteration domain.
@@ -627,7 +642,15 @@ checkFootprint : DomainEnv -> Footprint -> Either String ()
 checkFootprint env (OnTrips trips u access) = do
   extents <- traverse value trips
   unless (any (<= 0) extents) $ case access of
-    Nothing => Left ("unresolved GPU storage access v" ++ show u)
+    Nothing => Left ("unresolved GPU access or collective v" ++ show u)
+    Just (Published width lanes ix) => do
+      n <- value width
+      (lo,hi) <- range ix
+      unless (0 <= lo && hi < n && n <= cast lanes)
+        (Left "shared read outside the prefix published in this block")
+    Just (Collective axes lane) => do
+      traverse_ complete axes
+      traverse_ source lane
     Just (VectorAt port t ix) => do
       (lo, hi) <- range ix
       budget port t lo hi
@@ -642,6 +665,11 @@ checkFootprint env (OnTrips trips u access) = do
       Just n <- env.scalar i | Nothing => Left "unbound GPU coordinate"
       Right n
 
+    complete : (IndexValue, Nat) -> Either String ()
+    complete (bound, size) = do
+      n <- value bound
+      unless (natMod (cast n) size == 0) (Left "partial GPU collective")
+
     range : Coordinate -> Either String (Integer, Integer)
     range (Point x) = map (\i => (i,i)) (value x)
     range (Sweep n) = map (\m => (0,m-1)) (value n)
@@ -650,6 +678,11 @@ checkFootprint env (OnTrips trips u access) = do
       unless (lo >= 0 && lo <= hi) (Left "invalid GPU gather positions")
       Just keys <- env.indexBounds slot (cast lo) (S (cast hi)) | Nothing => Left "unbound GPU indices"
       Right (cast keys.low, cast keys.high)
+
+    source : Coordinate -> Either String ()
+    source ix = do
+      (lo,hi) <- range ix
+      unless (lo >= 0 && hi < 32) (Left "shuffle source outside the SIMD group")
 
     project : (Coordinate, IndexValue, IndexValue) -> Either String (Integer, Integer)
     project (index, extent, stride) = do
@@ -675,7 +708,7 @@ data LaunchStorage
 ||| checked launch of one function with the body or bindings of another.
 export
 data GpuKernelSpec = MkGpuKernelSpec HwId FnGraph IndexedGraph (List KernelParam)
-                                     (LaunchMapping, LaunchStorage) (List SharedBuffer) Nat
+                                     (LaunchMapping, LaunchStorage) (SM.SortedMap UOpId SharedBuffer) Nat
 
 ||| A serial fold length or a strided origin is absent from the grid.
 ||| Resolve the planned domains with the actual arguments of this dispatch.
@@ -754,7 +787,11 @@ export
 
 export
 (.buffers) : GpuKernelSpec -> List SharedBuffer
-(.buffers) (MkGpuKernelSpec _ _ _ _ _ bs _) = bs
+(.buffers) (MkGpuKernelSpec _ _ _ _ _ bs _) = SM.values bs
+
+export
+scratchAt : GpuKernelSpec -> UOpId -> Either String SharedBuffer
+scratchAt (MkGpuKernelSpec _ _ _ _ _ bs _) u = maybe (Left "missing scratch allocation") Right (SM.lookup u bs)
 
 export
 (.sharedMemBytes) : GpuKernelSpec -> Nat
@@ -994,6 +1031,12 @@ plannedReduction spec n = do
   Just red <- pure (viewReduction n) | _ => Left "malformed reduction"
   pure (red, !(induction spec red.bodyId))
 
+elementAxis : LaunchMapping -> UOpId -> Maybe (ElementDim, ElementAxis)
+elementAxis (MapElement1D x) u = guard (u == x.site) $> (ElementX,x)
+elementAxis (MapElement2D y x) u =
+  if u == y.site then Just (ElementY,y) else guard (u == x.site) $> (ElementX,x)
+elementAxis _ _ = Nothing
+
 export
 plannedRange : GpuKernelSpec -> UOpNode -> Either String (RangeBinding, UOpId, RegionId, UOpId)
 plannedRange spec n = do
@@ -1011,13 +1054,8 @@ plannedRange spec n = do
   pure (binding, ext, body, iv)
   where
     dim : LaunchMapping -> Either String ElementDim
-    dim mapping =
-      let missing = Left ("unplanned parallel range v" ++ show n.nodeId)
-          column = \x => if n.nodeId == x.site then Right ElementX else missing
-      in case mapping of
-        MapElement1D x => column x
-        MapElement2D y x => if n.nodeId == y.site then Right ElementY else column x
-        _ => missing
+    dim mapping = maybe (Left ("unplanned parallel range v" ++ show n.nodeId)) (Right . fst)
+                        (elementAxis mapping n.nodeId)
 
 public export
 rootParamIdM : IndexedGraph -> RegionId -> Nat -> Maybe UOpId
@@ -1137,17 +1175,39 @@ rootSlotM ig root mode u = do
   guard (home == root.rgnId && arg.argMode == mode)
   pure slot
 
+isLaunchAxis : UOpNode -> Bool
+isLaunchAxis n = case n.instr of
+  InstRange AxisGlobal _ => True
+  InstRange AxisLocal _ => True
+  InstRange AxisWarp _ => True
+  _ => False
+
+-- A collective under a predicate needs whole groups on every trip.
+-- Serial extents have to be uniform, including those inside reductions.
+-- A transfer into an unrelated label supplies no such fact.
+record Trip where
+  constructor Step
+  site : UOpNode
+  extent : UOpId
+
+Spans : Type
+Spans = SM.SortedMap RegionId Trip
+
 -- The grid need not cover a serial reduction or a leader's stores.
 -- Retain the actual coordinates of every unpartitioned access.
-footprints : FnGraph -> IndexedGraph -> RegionNode -> List SharedBuffer ->
+footprints : FnGraph -> IndexedGraph -> RegionNode -> SM.SortedMap UOpId SharedBuffer ->
              SM.SortedMap Nat OutputWrites -> LaunchMapping -> Bool -> List Footprint
 footprints fg ig root scratch written launch partitioned =
-  mapMaybe (plan (foldl count SM.empty fg.nodes)) fg.nodes
+  let (bounded, spans) = foldl count (True, SM.empty) fg.nodes
+  in mapMaybe (plan bounded spans) fg.nodes
   where
-    count : SM.SortedMap RegionId UOpId -> UOpNode -> SM.SortedMap RegionId UOpId
-    count acc n = case (n.instr, n.src) of
-      (InstRange _ rid, [e]) => SM.insert rid e acc
-      (InstReduce _ _ rid, [e, _]) => SM.insert rid e acc
+    -- A verified transfer admitted without an active loop is a join
+    -- or an entry. A backedge can strand peers before a later collective.
+    count : (Bool, Spans) -> UOpNode -> (Bool, Spans)
+    count acc@(ok, spans) n = case (n.instr, n.src) of
+      (InstRange _ rid, [e]) => (ok, SM.insert rid (Step n e) spans)
+      (InstReduce _ _ rid, [e, _]) => (ok, SM.insert rid (Step n e) spans)
+      (InstJump dest, _) => (ok && isJust (findRgnM ig dest >>= transferClass n.home []), spans)
       _ => acc
 
     value : UOpId -> Maybe IndexValue
@@ -1158,26 +1218,26 @@ footprints fg ig root scratch written launch partitioned =
         guard (rid == fg.root)
         pure (ScalarAt slot)
 
-    trips : SM.SortedMap RegionId UOpId -> List RegionNode -> RegionId -> List IndexValue
+    trips : Spans -> List RegionNode -> RegionId -> List IndexValue
     trips counts [] _ = []
     trips counts (_ :: rest) rid =
       let outer = maybe [] (trips counts rest) (findRgnM ig rid >>= parent)
-      in maybe outer (:: outer) (SM.lookup rid counts >>= value)
+      in maybe outer (:: outer) (SM.lookup rid counts >>= (value . extent))
 
-    coord : SM.SortedMap RegionId UOpId -> UOpId -> Maybe Coordinate
+    coord : Spans -> UOpId -> Maybe Coordinate
     coord counts = follow fg.nodes
       where
         follow : List UOpNode -> UOpId -> Maybe Coordinate
         follow [] _ = Nothing
         follow (_ :: rest) u = case SM.lookup u ig.argMap of
           Just (rid, _, _) => if rid == fg.root then Point <$> value u
-                              else Sweep <$> (SM.lookup rid counts >>= value)
+                              else Sweep <$> (SM.lookup rid counts >>= (value . extent))
           _ => case map viewNode (findNodeM ig u) of
             Just (TInt W64 Signed, [src, pos], InstLoad) =>
               [| Gather (rootSlotM ig root Borrow src) (follow rest pos) |]
             _ => Point <$> value u
 
-    immutable : SM.SortedMap RegionId UOpId -> UOpId -> List UOpId -> Maybe Access
+    immutable : Spans -> UOpId -> List UOpId -> Maybe Access
     immutable counts buf ix = do
       let view = SM.lookup buf ig.views
       Right (Address raw origins terms) <- pure (indexAddress view buf ix) | Left _ => Nothing
@@ -1193,11 +1253,47 @@ footprints fg ig root scratch written launch partitioned =
           axes <- traverse (\(e,i,s) => [| (,,) (coord counts i) (value e) (value s) |]) (zip v.extents terms)
           pure (ViewAt slot t starts axes)
 
-    linear : SM.SortedMap RegionId UOpId -> UOpId -> UOpId -> Maybe Access
-    linear counts buf ix = do
+    -- Each active lane of a one-dimensional range writes a distinct
+    -- cell. A serial reader after a root CTA barrier can then use the
+    -- entire published prefix, provided a single block produced it.
+    shared : Spans -> SharedBuffer -> UOpNode -> UOpId -> Coordinate -> Maybe Access
+    shared counts b n ix c = do
+      MapElement1D x <- pure launch | _ => Nothing
+      writer <- findNodeM ig x.site
+      guard (writer.home == fg.root)
+      (InstRange _ rid, [lim]) <- pure (writer.instr, writer.src) | _ => Nothing
+      body <- findRgnM ig rid
+      iv <- singleInduction body
+      let local = VectorAt (ScratchBytes (b.count * deviceStride b.ty)) b.ty c
+      if n.op == OpStore then guard (n.home == rid && ix == iv) $> local
+        else case under fg.regions rid n of
+          Just site => guard (ix == iv && any stored (takeWhile (/= site) body.stmts)) $> local
+          Nothing => do
+            site <- under fg.regions fg.root n
+            let before = takeWhile (/= site) root.stmts
+            guard (any stored body.stmts && any barrier (dropWhile (/= x.site) before))
+            pure (Published !(value lim) x.width c)
+      where
+        under : List RegionNode -> RegionId -> UOpNode -> Maybe UOpId
+        under [] _ _ = Nothing
+        under (_ :: rest) r stmt = if stmt.home == r then Just stmt.nodeId
+          else do owner <- SM.lookup stmt.home counts; under rest r owner.site
+
+        stored : UOpId -> Bool
+        stored u = case map viewNode (findNodeM ig u) of
+          Just (_, [buf,_,_], InstStore) => buf == b.node
+          _ => False
+
+        barrier : UOpId -> Bool
+        barrier u = map (.instr) (findNodeM ig u) == Just (InstBarrier ScopeCta)
+
+    linear : Spans -> UOpNode -> UOpId -> UOpId -> Maybe Access
+    linear counts n buf ix = do
       c <- coord counts ix
-      case find (\b => b.node == buf) scratch of
-        Just b => pure (VectorAt (ScratchBytes (b.count * deviceStride b.ty)) b.ty c)
+      case SM.lookup buf scratch of
+        Just b => case b.space of
+          BlockTile => shared counts b n ix c
+          _ => pure (VectorAt (ScratchBytes (b.count * deviceStride b.ty)) b.ty c)
         Nothing => do
           slot <- rootSlotM ig root Borrow buf <|> rootSlotM ig root Unique buf
           TLArray 1 t <- findValueTyM ig buf | _ => Nothing
@@ -1209,13 +1305,38 @@ footprints fg ig root scratch written launch partitioned =
             _ => pure ()
           pure (VectorAt (AtSlot slot) t c)
 
-    plan : SM.SortedMap RegionId UOpId -> UOpNode -> Maybe Footprint
-    plan counts n = case (n.instr, n.src) of
+    participation : Spans -> Bool -> List RegionNode -> RegionId -> Maybe (List (IndexValue,Nat))
+    participation _ _ [] _ = Nothing
+    participation counts warp (_ :: rest) r =
+      if r == fg.root then Just [] else do
+        step <- SM.lookup r counts
+        bound <- value step.extent
+        parents <- participation counts warp rest step.site.home
+        if not (isLaunchAxis step.site) then pure parents else do
+          (dim,axis) <- elementAxis launch step.site.nodeId
+          let (bx,_,_) = launchBlockDims launch
+              size = if not warp then axis.width else case dim of
+                ElementX => min bx 32
+                ElementY => max 1 (natDiv 32 bx)
+          pure ((bound,size) :: parents)
+
+    plan : Bool -> Spans -> UOpNode -> Maybe Footprint
+    plan bounded counts n = case (n.instr, n.src) of
+      (InstBarrier ScopeThread, []) => Nothing
+      (InstBarrier scope, []) => need $ do
+        guard bounded
+        pure (Collective !(participation counts (scope == ScopeWarp) fg.regions n.home) Nothing)
+      (InstShuffle mode, [_,lane]) => need $ do
+        guard bounded
+        src <- case mode of
+          ShflBroadcast => map Point (value lane)
+          _ => coord counts lane
+        pure (Collective !(participation counts True fg.regions n.home) (Just src))
       (InstArrayIndex, buf :: ix) => need (immutable counts buf ix)
-      (InstLoad, [buf, ix]) => need (linear counts buf ix)
+      (InstLoad, [buf, ix]) => need (linear counts n buf ix)
       (InstStore, [buf, ix, _]) =>
         if partitioned && isJust (rootSlotM ig root Unique buf) then Nothing
-        else need (linear counts buf ix)
+        else need (linear counts n buf ix)
       _ => Nothing
       where
         need : Maybe Access -> Maybe Footprint
@@ -1451,13 +1572,6 @@ scheduleMma hw ig vc vs = do
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
-isLaunchAxis : UOpNode -> Bool
-isLaunchAxis n = case n.instr of
-  InstRange AxisGlobal _ => True
-  InstRange AxisLocal _ => True
-  InstRange AxisWarp _ => True
-  _ => False
-
 launchSharedBytes : HwTarget -> LaunchMapping -> Nat
 launchSharedBytes _ (MapTiledMma plan) = plan.sched.sharedBytes
 launchSharedBytes _ (MapGroupPerRow _ bx _ _ _) = rowPartialCount bx * 4
@@ -1654,7 +1768,6 @@ extractGpuKernelFromFn kernel = do
     _ => False)
   let width = min hw.maxThreadsPerGroup (8 * hw.warpWidth)
   guard (not (indexed.hasImplicitOut && any isOutputParam ps))
-  bs <- traverse (buffer indexed) (filter (\n => n.op == OpAlloc) fg.nodes)
   let destinations = SM.values written
   -- Cooperative plans consume straight-line spans without a label stack.
   let special = do
@@ -1675,6 +1788,10 @@ extractGpuKernelFromFn kernel = do
     Just mapping => do
       shapes <- cooperative fg destinations mapping
       pure (mapping, shapes)
+  let (x,y,z) = launchBlockDims lm
+  guard (not (any warp fg.nodes) || natMod (x*y*z) 32 == 0)
+  scratch <- traverse (buffer indexed (x*y*z)) (filter (\n => n.op == OpAlloc) fg.nodes)
+  let bs = SM.fromList (map (\b => (b.node, b)) scratch)
   -- The mapping identifies independent axes. The checked domains prove
   -- row separation and backing spans once the actual pitches are bound.
   storage <- case kernelForm kernel of
@@ -1683,8 +1800,7 @@ extractGpuKernelFromFn kernel = do
     OtherForm _ => do
       traverse_ fitsOutput domains
       pure (DirectDomains domains (footprints fg indexed root bs written lm (not (isNil domains))))
-  let (x, y, z) = launchBlockDims lm
-      bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * deviceStride b.ty) 16) bs)
+  let bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (physicalSlots b * deviceStride b.ty) 16) scratch)
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
   pure (MkGpuKernelSpec hw.hwId fg indexed ps (lm, storage) bs bytes)
   where
@@ -1706,12 +1822,22 @@ extractGpuKernelFromFn kernel = do
           Right n <- pure (affineBound fg width) | Left _ => Nothing
           pure (map (\w => (w.slot, w.element, rectangle m n n)) writes)
 
-    buffer : IndexedGraph -> UOpNode -> Maybe SharedBuffer
-    buffer ig n = do
+    warp : UOpNode -> Bool
+    warp n = n.op == OpShuffle || n.instr == InstBarrier ScopeWarp
+
+    buffer : IndexedGraph -> Nat -> UOpNode -> Maybe SharedBuffer
+    buffer ig threads n = do
       [u] <- pure n.src | _ => Nothing
       count <- constI64InMap ig.nodeMap u
-      guard (isArrayTy n.ty && count > 0)
-      pure (MkSharedBuffer n.nodeId (arrayElemTy n.ty) (cast count))
+      guard (count > 0)
+      TLArray 1 t <- pure n.ty | _ => Nothing
+      let privateSlot = if (kernelTarget kernel).backend == BackendPTX then LaneSlices threads else LanePrivate
+      space <- case n.instr of
+        InstAlloc AllocLocal => Just privateSlot
+        InstAlloc AllocShared => if threads == 1 then Just privateSlot
+                                 else guard (n.home == kernel.graph.root) $> BlockTile
+        _ => Nothing
+      pure (MkSharedBuffer n.nodeId t (cast count) space)
 
 -- 6. Pure IEEE-754 Binary64 -> Hex / Binary32 / MSL Float Literal Codecs
 

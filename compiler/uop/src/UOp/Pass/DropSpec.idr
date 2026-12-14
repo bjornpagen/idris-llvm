@@ -54,8 +54,8 @@ record FieldTransfer where
   dupId : UOpId
 
 export
-transferSlots : (Ty -> Bool) -> KnownTag -> List FieldSlot
-transferSlots tracked kt = filter (tracked . (.ty)) (ctorFields kt.ctor)
+transferSlots : LayoutTable -> KnownTag -> List FieldSlot
+transferSlots layouts kt = filter (requiresCredit layouts . (.ty)) (ctorFields kt.ctor)
 
 public export
 record DropSpecStats where
@@ -367,7 +367,7 @@ emitHotUnpackPrefixST : LayoutTable -> UOpId -> KnownTag -> List FieldTransfer -
 emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
   loads <- newSTVec 8
   drops <- newSTVec 8
-  let slots = transferSlots (requiresCredit (\t => isTrackedLayoutTy t layouts)) kt
+  let slots = transferSlots layouts kt
   grants <- mapListST (\sl => do
     Nothing <- pure (transferred sl.logicalIdx absorbed) | Just u => pure u
     found <- lookupNatMap existing sl.logicalIdx

@@ -64,16 +64,12 @@ popN Z     s = s
 popN (S k) s = popN k (NatSet.popZ s)
 
 mutual
-  -- Single free-variable traversal supporting both syntactic (`FVAll`) and
-  -- runtime-live (`FVLive`) queries. Computing `scSet` once per binder avoids
-  -- exponential re-traversal of nested `PLet` bodies.
+  -- A strict initializer can need a capture even when its result is unused.
   freeVarsSet : FreeVarMode -> Term vars -> NatSet
   freeVarsSet _ (Local _ _ idx _)      = NatSet.insert idx NatSet.empty
   freeVarsSet m (Meta _ _ _ xs)        = freeVarsList m xs
   freeVarsSet m (Bind _ _ b sc)        =
-    let scSet = freeVarsSet m sc
-        bSet  = freeVarsBinder m b (NatSet.elem 0 scSet)
-    in NatSet.union bSet (NatSet.popZ scSet)
+    NatSet.union (freeVarsBinder m b) (NatSet.popZ (freeVarsSet m sc))
   freeVarsSet m (App _ f a)            = NatSet.union (freeVarsSet m f) (freeVarsSet m a)
   freeVarsSet m (As _ _ _ p)           = freeVarsSet m p
   freeVarsSet m (TDelayed _ _ t)       = freeVarsSet m t
@@ -83,19 +79,19 @@ mutual
   freeVarsSet m (Erased _ (Dotted t))  = freeVarsSet m t
   freeVarsSet _ _                      = NatSet.empty
 
-  freeVarsBinder : FreeVarMode -> Binder (Term vars) -> Bool -> NatSet
-  freeVarsBinder FVAll  (Let _ _ v t) _       = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
-  freeVarsBinder FVAll  (PLet _ _ v t) _      = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
-  freeVarsBinder FVAll  (Lam _ _ _ t) _       = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (Pi _ _ _ t) _        = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (PVar _ _ _ t) _      = freeVarsSet FVAll t
-  freeVarsBinder FVAll  (PVTy _ _ t) _        = freeVarsSet FVAll t
-  freeVarsBinder FVLive (Let _ rig v _) _     = if isErased rig then NatSet.empty else freeVarsSet FVLive v
-  freeVarsBinder FVLive (PLet _ rig v _) used = if not (isErased rig) && used then freeVarsSet FVLive v else NatSet.empty
-  freeVarsBinder FVLive (Lam {}) _            = NatSet.empty
-  freeVarsBinder FVLive (Pi _ _ _ dom) _      = freeVarsSet FVLive dom
-  freeVarsBinder FVLive (PVar _ _ _ t) _      = freeVarsSet FVAll t
-  freeVarsBinder FVLive (PVTy _ _ t) _        = freeVarsSet FVAll t
+  freeVarsBinder : FreeVarMode -> Binder (Term vars) -> NatSet
+  freeVarsBinder FVAll  (Let _ _ v t) = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
+  freeVarsBinder FVAll  (PLet _ _ v t) = NatSet.union (freeVarsSet FVAll v) (freeVarsSet FVAll t)
+  freeVarsBinder FVAll  (Lam _ _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (Pi _ _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (PVar _ _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder FVAll  (PVTy _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder FVLive (Let _ rig v _) = if isErased rig then NatSet.empty else freeVarsSet FVLive v
+  freeVarsBinder FVLive (PLet _ rig v _) = if isErased rig then NatSet.empty else freeVarsSet FVLive v
+  freeVarsBinder FVLive (Lam {}) = NatSet.empty
+  freeVarsBinder FVLive (Pi _ _ _ dom) = freeVarsSet FVLive dom
+  freeVarsBinder FVLive (PVar _ _ _ t) = freeVarsSet FVAll t
+  freeVarsBinder FVLive (PVTy _ _ t) = freeVarsSet FVAll t
 
   freeVarsList : FreeVarMode -> List (Term vars) -> NatSet
   freeVarsList _ []        = NatSet.empty
