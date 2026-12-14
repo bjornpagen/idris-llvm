@@ -18,15 +18,82 @@ public export
 rustImportId : Nat
 rustImportId = 65536
 
+-- These are the measured ABI decisions. A shared slice and a writable
+-- receipt both occupy two C operands, but only a driver operation can
+-- name a receipt. Retain the distinction until the final call.
+public export
+data RustExtension = RustPlain | RustZeroExt | RustSignExt
+
+public export
+data RustScalar
+  = RustInt Width Signedness
+  | RustExt8 Signedness
+  | RustExt16 Signedness
+  | RustExt32 Signedness
+  | RustDouble
+
+public export
+data RustInput = RustValue RustScalar | RustSlice
+
+public export
+data RustStep = RustPoll | RustWait | RustRequest | RustCancel
+
+public export
+data RustSignature
+  = RustDigest
+  | RustDirect (List RustInput) (Maybe RustScalar)
+  | RustStart (List RustInput)
+  | RustCollect RustStep
+  | RustClose
+
 public export
 record RustLeaf where
   constructor MkRustLeaf
   primitive : String
   symbol : String
   contractDigest : String
-  result : Ty
-  operands : List Ty
+  signature : RustSignature
   frameBytes : Nat
+
+abiScalar : RustScalar -> (Ty, RustExtension)
+abiScalar (RustInt w s) = (TInt w s, RustPlain)
+abiScalar (RustExt8 s) = (TInt W8 s, if s == Signed then RustSignExt else RustZeroExt)
+abiScalar (RustExt16 s) = (TInt W16 s, if s == Signed then RustSignExt else RustZeroExt)
+abiScalar (RustExt32 s) = (TInt W32 s, if s == Signed then RustSignExt else RustZeroExt)
+abiScalar RustDouble = (TF64, RustPlain)
+
+public export
+rustParams : RustLeaf -> List (Ty, RustExtension)
+rustParams leaf = case leaf.signature of
+  RustDigest => []
+  RustDirect args _ => concatMap flatten args
+  RustStart args => concatMap flatten args
+  RustCollect _ => key :: buffer
+  RustClose => [key]
+  where
+    key : (Ty, RustExtension)
+    key = (TInt W64 Unsigned, RustPlain)
+
+    buffer : List (Ty, RustExtension)
+    buffer = [(TBuffer, RustPlain), (TInt W64 Signed, RustPlain)]
+
+    flatten : RustInput -> List (Ty, RustExtension)
+    flatten RustSlice = buffer
+    flatten (RustValue s) = [abiScalar s]
+
+public export
+rustReturn : RustLeaf -> (Ty, RustExtension)
+rustReturn leaf = case leaf.signature of
+  RustDirect _ ret => maybe (TUnit, RustPlain) abiScalar ret
+  _ => (TInt W64 Unsigned, RustPlain)
+
+public export
+(.result) : RustLeaf -> Ty
+(.result) = fst . rustReturn
+
+public export
+(.operands) : RustLeaf -> List Ty
+(.operands) = map fst . rustParams
 
 public export
 (.callKey) : RustLeaf -> String

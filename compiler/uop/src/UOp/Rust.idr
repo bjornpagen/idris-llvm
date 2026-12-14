@@ -24,25 +24,41 @@ record RustPackage where
   usesReactor : Bool
   helpers    : List (String, Nat)
 
-scalar : Bits8 -> Maybe Ty
-scalar 1 = Just (TInt W8 Unsigned)
-scalar 2 = Just (TInt W64 Signed)
-scalar 3 = Just (TInt W64 Unsigned)
-scalar 5 = Just (TInt W32 Signed)
-scalar 6 = Just (TInt W32 Unsigned)
-scalar 7 = Just (TInt W8 Signed)
-scalar 8 = Just (TInt W16 Signed)
-scalar 9 = Just (TInt W16 Unsigned)
-scalar 10 = Just TF64
+scalar : Bits8 -> Maybe RustScalar
+scalar 1 = Just (RustInt W8 Unsigned)
+scalar 2 = Just (RustInt W64 Signed)
+scalar 3 = Just (RustInt W64 Unsigned)
+scalar 5 = Just (RustInt W32 Signed)
+scalar 6 = Just (RustInt W32 Unsigned)
+scalar 7 = Just (RustInt W8 Signed)
+scalar 8 = Just (RustInt W16 Signed)
+scalar 9 = Just (RustInt W16 Unsigned)
+scalar 10 = Just RustDouble
+scalar 12 = Just (RustExt8 Unsigned)
+scalar 13 = Just (RustExt8 Signed)
+scalar 14 = Just (RustExt16 Unsigned)
+scalar 15 = Just (RustExt16 Signed)
+scalar 16 = Just (RustExt32 Unsigned)
+scalar 17 = Just (RustExt32 Signed)
 scalar _ = Nothing
 
--- The extent follows its buffer. Neither a raw pointer nor a retained
--- loan can be returned by a leaf.
-validArgs : List Ty -> Bool
-validArgs [] = True
-validArgs (TBuffer :: TInt W64 Signed :: xs) = validArgs xs
-validArgs (TBuffer :: _) = False
-validArgs (_ :: xs) = validArgs xs
+input : Bits8 -> Maybe RustInput
+input 4 = Just RustSlice
+input tag = RustValue <$> scalar tag
+
+-- The key is always a plain u64. The receipt is a single logical
+-- output and never a general input, even when its Idris type is Buffer.
+readSignature : Bits8 -> Bits8 -> List Bits8 -> Maybe RustSignature
+readSignature 0 3 [] = Just RustDigest
+readSignature 1 result args =
+  RustDirect <$> traverse input args <*> (if result == 0 then Just Nothing else map Just (scalar result))
+readSignature 2 3 args = RustStart <$> traverse input args
+readSignature 3 3 [3,11] = Just (RustCollect RustPoll)
+readSignature 4 3 [3,11] = Just (RustCollect RustWait)
+readSignature 5 3 [3,11] = Just (RustCollect RustRequest)
+readSignature 6 3 [3,11] = Just (RustCollect RustCancel)
+readSignature 7 3 [3] = Just RustClose
+readSignature _ _ _ = Nothing
 
 ident : Char -> Bool
 ident c = (ord c < 128 && isAlphaNum c) || c == '_'
@@ -63,13 +79,14 @@ readLeaf : String -> String -> List Bits8 -> Either String (RustLeaf, List Bits8
 readLeaf root digest bytes = do
   (name, a) <- decodeString bytes
   (sym, b) <- decodeString a
-  (ret, c) <- decodeTag "Rust result" (\t => if t == 0 then Just TUnit else scalar t) b
-  (args, d) <- decodeList (decodeTag "Rust operand" (\t => if t == 4 then Just TBuffer else scalar t)) c
+  (entry :: ret :: c) <- pure b | _ => Left ("truncated Rust signature for " ++ name)
+  (args, d) <- decodeList decodeByte c
+  Just sig <- pure (readSignature entry ret args) | Nothing => Left ("invalid Rust signature for " ++ name)
   (fixed, rest) <- readFrame name d
   unless (isPrefixOf (root ++ ".Internal.Native.prim__") name &&
-          isPrefixOf "r2i_" sym && all ident (unpack sym) && validArgs args) $
+          isPrefixOf "r2i_" sym && all ident (unpack sym) ) $
     Left ("invalid Rust leaf " ++ name)
-  Right (MkRustLeaf name sym digest ret args fixed, rest)
+  Right (MkRustLeaf name sym digest sig fixed, rest)
 
 -- Rustc reports the unversioned Darwin triple in its target specification.
 matches : HwTarget -> String -> Bool
@@ -78,7 +95,7 @@ matches hw t = hw.backend == BackendLLVM && hw.triple /= targetWasm64.triple &&
 
 export
 decodeRustPackage : HwTarget -> String -> List Bits8 -> Either String RustPackage
-decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 2 :: bytes) = do
+decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 3 :: bytes) = do
   (target, a) <- decodeString bytes
   unless (matches hw target) $ Left ("Rust target " ++ target ++ " does not match " ++ hw.triple)
   (digest, b) <- decodeString a
@@ -94,7 +111,7 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 2 :: bytes) = do
   (reactor, f) <- decodeBool e
   (helpers, []) <- decodeList readHelper f | _ => Left "trailing Rust descriptor data"
   Right (MkRustPackage (dir ++ "/native/src") root digest (dir ++ "/native/" ++ lib) ops reactor helpers)
-decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v2"
+decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v3"
 
 export
 rustLeaves : List RustPackage -> Either String RustRegistry

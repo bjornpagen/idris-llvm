@@ -23,6 +23,19 @@ pub enum Entry {
 }
 
 impl Entry {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Digest => 0,
+            Self::Direct => 1,
+            Self::Start => 2,
+            Self::Poll => 3,
+            Self::Wait => 4,
+            Self::Request => 5,
+            Self::Cancel => 6,
+            Self::Close => 7,
+        }
+    }
+
     pub fn writes_receipt(self) -> bool {
         matches!(self, Self::Poll | Self::Wait | Self::Request | Self::Cancel)
     }
@@ -135,21 +148,29 @@ impl Transport {
             Self::Scalar(s) => s.idris_name(),
         }
     }
+}
 
+// A machine signature retains rustc's extension decision. Flattening
+// through the Idris type would silently identify distinct C ABIs.
+impl NativeScalar {
     fn tag(self) -> u8 {
         use AbiScalar::*;
         match self {
-            Self::Unit => 0,
-            Self::Scalar(U8) => 1,
-            Self::Scalar(I64) => 2,
-            Self::Scalar(U64) => 3,
-            Self::Buffer => 4,
-            Self::Scalar(I32) => 5,
-            Self::Scalar(U32) => 6,
-            Self::Scalar(I8) => 7,
-            Self::Scalar(I16) => 8,
-            Self::Scalar(U16) => 9,
-            Self::Scalar(F64) => 10,
+            Self::Plain(U8) => 1,
+            Self::Plain(I64) => 2,
+            Self::Plain(U64) => 3,
+            Self::Plain(I32) => 5,
+            Self::Plain(U32) => 6,
+            Self::Plain(I8) => 7,
+            Self::Plain(I16) => 8,
+            Self::Plain(U16) => 9,
+            Self::Plain(F64) => 10,
+            Self::ZeroExt8 => 12,
+            Self::SignExt8 => 13,
+            Self::ZeroExt16 => 14,
+            Self::SignExt16 => 15,
+            Self::ZeroExt32 => 16,
+            Self::SignExt32 => 17,
         }
     }
 }
@@ -206,7 +227,7 @@ pub fn imports(
                 | (u8::from(f.has_tail_call) << 2),
         );
     }
-    let mut out = b"R2I\x02".to_vec();
+    let mut out = b"R2I\x03".to_vec();
     text(&mut out, &contract.target.llvm_target);
     text(&mut out, &contract.contract_sha256);
     text(&mut out, archive);
@@ -218,10 +239,17 @@ pub fn imports(
             &format!("{}.Internal.Native.{}", contract.module, row.primitive()),
         );
         text(&mut out, &row.symbol_name);
-        out.push(row.output().tag());
-        let args = row.args();
-        nat(&mut out, args.len());
-        out.extend(args.into_iter().map(Transport::tag));
+        out.push(row.entry.tag());
+        out.push(match row.result {
+            NativeResult::Unit => 0,
+            NativeResult::Scalar(s) => s.tag(),
+        });
+        nat(&mut out, row.operands.len());
+        out.extend(row.operands.iter().map(|arg| match *arg {
+            NativeOperand::Copy(s) => s.tag(),
+            NativeOperand::BorrowedSlice => 4,
+            NativeOperand::Receipt => 11,
+        }));
         frame(&mut out, row.local_frame);
     }
     out.push(u8::from(reactor));

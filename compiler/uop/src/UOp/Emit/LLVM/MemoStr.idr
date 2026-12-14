@@ -379,42 +379,43 @@ toLlvmMemEff MemRead       = EffReadOnly
 toLlvmMemEff MemArgMemRead = EffArgMemRead
 toLlvmMemEff MemWrite      = EffDefault
 
--- Narrow integer extension is part of the C ABI at both the declaration
--- and the call. Signedness has already disappeared from LLVM integer types.
-rustAttr : TargetProfile -> Ty -> String
-rustAttr tp (TInt width sign) =
-  if (tp.isDarwin || tp.arch == ArchX86_64) && (width == W8 || width == W16)
-    then if sign == Signed then "signext" else "zeroext"
-    else ""
-rustAttr _ _ = ""
+-- The provider measured each extension before lowering erased signedness.
+-- Produce the declaration and the actual argument from that same decision.
+rustAttr : RustExtension -> String
+rustAttr RustPlain = ""
+rustAttr RustSignExt = "signext"
+rustAttr RustZeroExt = "zeroext"
 
-rustOperands : FnCtx s -> List Ty -> List UOpId -> ST s Bool
-rustOperands _ [] [] = pure True
-rustOperands fc (t :: ts) (u :: us) = do
-  ty <- lookupValueTy fc u
-  ifST (ty == Just t) (rustOperands fc ts us) (pure False)
-rustOperands _ _ _ = pure False
+annotate : String -> String -> String
+annotate "" v = v
+annotate a v = a ++ " " ++ v
+
+rustOperands : FnCtx s -> List (Ty, RustExtension) -> List UOpId -> List LlvmVal ->
+               ST s (Maybe (List (LlvmTy, String), List String))
+rustOperands _ [] [] [] = pure (Just ([], []))
+rustOperands fc ((t, ext) :: ts) (u :: us) (v :: vs) = do
+  Just actual <- lookupValueTy fc u | Nothing => pure Nothing
+  let True = actual == t && llvmTy fc.emit.mod.layouts t == v.ty | False => pure Nothing
+  Just (specs, args) <- rustOperands fc ts us vs | Nothing => pure Nothing
+  let a = rustAttr ext
+  pure (Just ((v.ty, a) :: specs, (showLlvmTy v.ty ++ " " ++ annotate a v.repr) :: args))
+rustOperands _ _ _ _ = pure Nothing
 
 export
 emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
 emitRust fc nd key srcs =
   let ctx = fc.emit
-      lays = ctx.mod.layouts
-      attr = rustAttr ctx.mod.opts.target
-      annotate : String -> String -> String
-      annotate a v = if a == "" then v else a ++ " " ++ v
+      mismatch = \leaf => failEmitVal ctx ("Rust operand or result mismatch for " ++ leaf.primitive)
   in case resolveImport ctx.mod.opts.rustImports key of
     Nothing => failEmitVal ctx ("missing --rust-package for " ++ key)
     Just leaf => do
-      valid <- rustOperands fc leaf.operands nd.src
-      let ps = map (\t => (llvmTy lays t, attr t)) leaf.operands
-      ifST (valid && nd.ty == leaf.result && map fst ps == map (.ty) srcs)
-        (do let rt = if nd.ty == TUnit then lVoid else llvmTy lays nd.ty
-                ra = attr nd.ty
-                args = zipWith (\(t, a), v => showLlvmTy t ++ " " ++ annotate a v.repr) ps srcs
-            fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
-            emitCallText ctx "" CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args)
-        (failEmitVal ctx ("Rust operand or result mismatch for " ++ leaf.primitive))
+      let (result, ext) = rustReturn leaf
+      let True = nd.ty == result | False => mismatch leaf
+      Just (ps, args) <- rustOperands fc (rustParams leaf) nd.src srcs | Nothing => mismatch leaf
+      let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
+          ra = rustAttr ext
+      fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
+      emitCallText ctx "" CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
 
 public export
 emitExtCall : EmitCtx s -> UOpNode -> Nat -> String -> List LlvmVal -> ST s LlvmVal
