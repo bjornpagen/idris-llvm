@@ -111,6 +111,19 @@ launchJson DispatchEmpty = "\"empty\":true"
 launchJson (DispatchRun x y z a b c) =
   "\"grid\":" ++ tripleJson (x,y,z) ++ ",\"block\":" ++ tripleJson (a,b,c)
 
+-- Keep the actual ABI order, including runtime extents. The CPU worker
+-- emits byte-aligned accesses. Metal matrix tiles can load scalar pairs.
+metalAlignment : GpuKernelSpec -> KernelParam -> Nat
+metalAlignment spec slot =
+  let lanes : Nat = if spec.usesTensorMma && isArrayTy slot.ty then 2 else 1
+  in lanes * tyElemBytes (arrayElemTy slot.ty)
+
+executable : List LaunchArg -> List Nat -> String -> String -> String -> Either Refusal Product
+executable slots alignment ext code fields =
+  if length alignment == length slots && all (> 0) alignment
+    then Right (Emitted ext code ("\"alignBytes\":" ++ show alignment ++ "," ++ fields))
+    else refuse CompileError "unsupported binding layout" "Supply an alignment for every argument."
+
 -- Only the selected backend plans the kernel, including its precise target.
 emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
 emit p sources args fg =
@@ -131,7 +144,7 @@ emit p sources args fg =
       let hw = targetHardware (resolveHost TgtHost)
       (verified, bindings) <- prepare hw
       ir <- compiled (emitArrayModule verified bindings)
-      Right (Emitted "ll" ir ("\"profile\":" ++ show hw.name))
+      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show hw.name)
     TargetMetalApple => do
       let hw = targetHardware TgtMetalM2
       (spec, bindings) <- gpu hw
@@ -139,8 +152,8 @@ emit p sources args fg =
             | Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
       msl <- compiled (emitMetal [spec])
-      Right (Emitted "metal" msl
-        ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
+      executable bindings (map (metalAlignment spec) spec.params) "metal" msl
+        ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
     TargetNvidiaSm86 => do
       (spec, bindings) <- gpu targetPtxSm86
       let Right grid = evalPtxLaunchGrid spec bindings
@@ -149,9 +162,9 @@ emit p sources args fg =
       ptx <- compiled (emitPTX [spec])
       let [plan] = ptx.bindingPlans
             | _ => refuse CompileError fg.fnName "Expected one PTX entry."
-      Right (Emitted "ptx" ptx.ptxSource
+      executable bindings (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
         ("\"profile\":\"sm_86\",\"scratch\":" ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
-         ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid))
+         ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
     TargetTpuStableHlo => do
       verified <- compiled (verifyKernel (targetHardware TgtTpuV7) fg)
       case lowerUOpWithBindingPlan verified [] of

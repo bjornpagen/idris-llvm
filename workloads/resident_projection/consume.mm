@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 #ifdef ARRAY_ENTRY
@@ -38,6 +39,31 @@ static void report(const char *name, Samples &us) {
          us[(warm + 1) / 2], name, us[(warm * 95 + 99) / 100]);
 }
 
+template<class T>
+static T readAt(const void *bytes, size_t i) {
+  T value;
+  std::memcpy(&value, static_cast<const uint8_t *>(bytes) + i * sizeof(T), sizeof(T));
+  return value;
+}
+
+// At publication the compiler checked the source vectors. Establish the
+// indirect bounds on the bytes the worker actually borrows after loading.
+static bool validIndices(NSString *role, NSData *storage, NSDictionary *op) {
+  bool offsets = [role isEqual:@"offsets"];
+  if (!offsets && ![role isEqual:@"indices"]) return true;
+  NSUInteger entries = [op[@"entries"] unsignedIntegerValue];
+  NSUInteger count = offsets ? [op[@"m"] unsignedIntegerValue] + 1 : entries;
+  NSUInteger limit = offsets ? entries : [op[@"samples"] unsignedIntegerValue];
+  if (storage.length % 8 || storage.length / 8 != count) return false;
+  uint64_t previous = 0;
+  for (NSUInteger i = 0; i < count; ++i) {
+    auto x = readAt<uint64_t>(storage.bytes, i);
+    if (offsets ? ((!i && x) || x < previous || x > limit) : x >= limit) return false;
+    previous = x;
+  }
+  return !offsets || previous == entries;
+}
+
 #ifdef ARRAY_ENTRY
 extern "C" void ARRAY_ENTRY(void **, int64_t begin, int64_t end);
 #else
@@ -64,6 +90,20 @@ int main(int argc, char **argv) {
     if (!plan) return fail(error.localizedDescription);
     NSDictionary *op = plan[@"operation"];
     NSArray *bindings = op[@"bindings"];
+#ifdef ARRAY_ENTRY
+    if (![op[@"target"] isEqual:@"cpu"]) return fail(@"expected a CPU product");
+#else
+    if (![op[@"target"] isEqual:@"metal"]) return fail(@"expected a Metal product");
+    if (argc != 2) return fail(@"Metal uses the compiled launch grid");
+    // An empty launch has a manifest only. It publishes no backing files.
+    if ([plan[@"empty"] boolValue]) {
+      for (NSDictionary *b in bindings)
+        if ([b[@"role"] isEqual:@"output"] && [b[@"backingBytes"] unsignedIntegerValue])
+          return fail(@"empty grid has a nonempty result");
+      puts("empty result, no GPU submission");
+      return 0;
+    }
+#endif
     NSMutableDictionary *allocs = [NSMutableDictionary dictionary];
     // The CPU argument table borrows raw bytes through the last join and
     // result read. ARC must retain the backing allocations for this scope.
@@ -85,27 +125,39 @@ int main(int argc, char **argv) {
         } else {
           NSString *file = [key.stringValue stringByAppendingString:@".bin"];
           storage = [NSMutableData dataWithContentsOfFile:file];
-          if (!storage || storage.length != bytes) return fail(file);
+          if (!storage) return fail(file);
           allocs[key] = storage;
         }
         backingBytes += bytes;
-        // Even an unused pointer argument needs an address for binding.
-        if (!bytes) storage.length = sizeof(float);
       }
+      if (!storage || storage.length != bytes || !validIndices(b[@"role"], storage, op[@"op"]))
+        return fail(b[@"slot"]);
       [buffers addObject:storage];
     }
     if (results.empty()) return fail(@"expected a fresh output");
+    // Bind a real address even for a zero-length read inside a nonempty launch.
+    for (NSMutableData *b in buffers) if (!b.length) b.length = sizeof(float);
     for (NSNumber *scalar in plan[@"args"]) {
       int64_t value = scalar.longLongValue;
+      if (value != [op[@"op"][@"m"] longLongValue]) return fail(@"inconsistent row extent");
       [buffers addObject:[NSMutableData dataWithBytes:&value length:sizeof(value)]];
     }
+    NSArray<NSNumber *> *alignment = plan[@"alignBytes"];
+    if (alignment.count != buffers.count) return fail(@"incomplete binding layout");
+    auto aligned = [&](NSUInteger slot, uint64_t base) {
+      auto bytes = alignment[slot].unsignedIntegerValue;
+      return base && bytes && base % bytes == 0;
+    };
     Samples wall, gpu;
     wall.reserve(iterations);
     gpu.reserve(iterations);
 #ifdef ARRAY_ENTRY
-    if (![op[@"target"] isEqual:@"cpu"]) return fail(@"expected a CPU product");
     std::vector<void *> args;
-    for (NSMutableData *b in buffers) args.push_back(b.mutableBytes);
+    for (NSMutableData *b in buffers) {
+      void *base = b.mutableBytes;
+      if (!aligned(args.size(), reinterpret_cast<uintptr_t>(base))) return fail(@"CPU binding alignment");
+      args.push_back(base);
+    }
     const int64_t rows = [op[@"op"][@"m"] longLongValue];
     const int64_t span = argc == 3 ? strtoll(argv[2], nullptr, 10) : std::max<int64_t>(1, rows);
     IdrisRtRowPlan rowPlan{};
@@ -116,13 +168,6 @@ int main(int argc, char **argv) {
     if (!pool) return fail(@"cannot open CPU worker pool");
     printf("row_span=%lld ", span);
 #else
-    if (argc != 2) return fail(@"Metal uses the compiled launch grid");
-    if (![op[@"target"] isEqual:@"metal"]) return fail(@"expected a Metal product");
-    if ([plan[@"empty"] boolValue]) {
-      if (resultBytes) return fail(@"empty grid has a nonempty result");
-      printf("empty result, no GPU submission, backing_bytes=%lu\n", backingBytes);
-      return 0;
-    }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return fail(@"no Metal device");
     MTLCompileOptions *options = [MTLCompileOptions new];
@@ -155,6 +200,7 @@ int main(int argc, char **argv) {
         if (!buf) return fail(@"Metal allocation failed");
         [bound setObject:buf forKey:b];
       }
+      if (buf.length != b.length || !aligned(slots.count, buf.gpuAddress)) return fail(@"Metal binding layout");
       [slots addObject:buf];
     }
     printf("device=%s simd_width=%lu scratch_bytes=%lu ", device.name.UTF8String,
@@ -186,12 +232,12 @@ int main(int argc, char **argv) {
            complete, iterations, setup, backingBytes, footprint(), resultBytes / sizeof(float));
     for (auto [slot, bytes] : results) {
 #ifdef ARRAY_ENTRY
-      const float *values = static_cast<const float *>(args[slot]);
+      const void *values = args[slot];
 #else
-      const float *values = static_cast<const float *>(slots[slot].contents);
+      const void *values = slots[slot].contents;
 #endif
       double sum = 0;
-      for (NSUInteger i = 0; i < bytes / sizeof(float); ++i) sum += values[i];
+      for (NSUInteger i = 0; i < bytes / sizeof(float); ++i) sum += readAt<float>(values, i);
       printf(" %s_sum=%.17g", [bindings[slot][@"slot"] UTF8String], sum);
     }
     report("host", wall);
