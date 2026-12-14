@@ -250,8 +250,8 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
 
 -- Resolve the target once, then visit every occurrence of each actual.
 -- A direct call depends on the evolving mode of its callee slot.
-checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> UOpNode -> ST s ()
-checkSrcUses env meta nd = case nd.instr of
+checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STBitSet s -> UOpNode -> ST s ()
+checkSrcUses env meta seen nd = case nd.instr of
   InstCall _ nm => direct nm
   InstTailCall _ nm => direct nm
   InstExtCall sid nm => fixed (externalModes sid nm (length nd.src))
@@ -272,21 +272,40 @@ checkSrcUses env meta nd = case nd.instr of
     consume : UOpId -> ST s ()
     consume u = candidate u (enqueueClear env)
 
+    -- An exclusive field transfer needs its owner retired first. Keep
+    -- that credit available to Perceus, which must still prove the move.
+    reserve : List UOpNode -> UOpId -> ST s ()
+    reserve [] u = consume u
+    reserve (_ :: fuel) u = do
+      False <- testBitST seen u | True => pure ()
+      setBitST seen u
+      Just n <- lookupST meta.nodeTbl u | Nothing => consume u
+      case (n.instr,n.src) of
+        (InstField _ _ _, [p]) => reserve fuel p
+        _ => pure ()
+
+    require : OwnershipMode -> UOpId -> ST s ()
+    require Borrow _ = pure ()
+    require Owned u = consume u
+    require Unique u = reserve meta.fg.nodes u
+
     -- Without a resolved contract no actual may acquire a new loan.
     fixed : Maybe OperandModes -> ST s ()
     fixed Nothing = forEachST nd.src consume
-    fixed (Just modes) = foldOperandModes (\_, u, m => unlessST (m == Borrow) (consume u)) () modes nd.src
+    fixed (Just modes) = foldOperandModes (\_, u, m => require m u) () modes nd.src
 
-    link : Nat -> Nat -> List UOpId -> ST s ()
+    link : Nat -> List BlockArg -> List UOpId -> ST s ()
     link _ _ [] = pure ()
-    link _ Z us = forEachST us consume
-    link off (S n) (u :: us) = candidate u (addClearDep env off) >> link (S off) n us
+    link _ [] us = forEachST us consume
+    link off (a :: args) (u :: us) = do
+      ifST (a.argMode == Unique) (reserve meta.fg.nodes u) (candidate u (addClearDep env off))
+      link (S off) args us
 
     direct : String -> ST s ()
     direct nm = do
       Just i <- pure (smLookup nm env.fnIdByName) | Nothing => forEachST nd.src consume
       Just callee <- readSTVec env.fnMetas i | Nothing => forEachST nd.src consume
-      link callee.pOff callee.pLen nd.src
+      link callee.pOff (maybe [] (.args) callee.mRoot) nd.src
 
     jump : RegionId -> ST s ()
     jump r = do
@@ -396,7 +415,7 @@ runBorrowInference boundaries mod layouts =
           _ => pure ())
         anyC <- foldRangeST 0 meta.pLen False (\found, i =>
           ifST found (pure True) (testBitST env.candBorrow (meta.pOff + i)))
-        whenST anyC $ forEachST meta.fg.nodes (checkSrcUses env meta)))
+        whenST anyC $ forEachST meta.fg.nodes (checkSrcUses env meta vis)))
     whileFuelST (S totP) $ do
       mDep <- popSTVec env.clearWork
       case mDep of

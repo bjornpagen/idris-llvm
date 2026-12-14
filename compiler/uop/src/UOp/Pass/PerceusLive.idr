@@ -410,6 +410,7 @@ promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s
 promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
+  backed <- newSTBitSet idx.nodeCap
   useRgnsByVal <- newSTTable idx.nodeCap; rgnOutTgts <- newSTTable idx.rgnCap
   forEachST scopeRgns (\r => do
     mNodes <- lookupST idx.nodesByRgn r
@@ -506,11 +507,19 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
             mOk <- lookupST idx.baseOwnKind fid
             whenST (mOk == Just VOBorrowedView) $ do
               mFnd <- resultAtST idx.defs fid
-              whenJustST mFnd (\fnd => case (fnd.op, fnd.src) of
-                (OpField, cid :: _) => unlessST (isStrictlyLinearTy fnd.ty) $ do
+              parent <- lookupST idx.baseViewContainers fid
+              whenJustST mFnd (\fnd => case (fnd.op, parent) of
+                (OpField, Just [cid]) => unlessST (isStrictlyLinearTy fnd.ty) $ do
                   cidProm <- testBitST promSet cid
-                  cidOwn <- ifST cidProm (pure True) (do mc <- lookupST idx.baseOwnKind cid; pure (mc == Just VOOwned))
-                  whenST cidOwn $ do
+                  direct <- ifST cidProm (pure True) (do mc <- lookupST idx.baseOwnKind cid; pure (mc == Just VOOwned))
+                  nested <- testBitST backed cid
+                  whenST (direct || nested) $ do
+                    -- An immutable field may borrow through several fields.
+                    -- Retain only the crossing leaf. Intermediate projections
+                    -- still owe all their roots until that retain executes.
+                    case order of
+                      SilentDrops => setBitST backed fid
+                      ObservableDrops => pure ()
                     mTy <- map (map defTy) (lookupST idx.defs cid)
                     let cSum = case mTy of Just (TSum s) => Just s; _ => Nothing
                     mFirstCon <- case cSum of
