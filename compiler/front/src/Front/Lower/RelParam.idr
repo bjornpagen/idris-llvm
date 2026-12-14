@@ -295,9 +295,19 @@ mutual
   isRelevantInTypeWith hb idx (TForce _ _ inner)      = isRelevantInTypeWith hb idx inner
   isRelevantInTypeWith hb idx (As _ _ _ p)            = isRelevantInTypeWith hb idx p
   isRelevantInTypeWith hb idx (Erased _ (Dotted t))   = isRelevantInTypeWith hb idx t
-  isRelevantInTypeWith hb idx tm@(App {}) =
+  isRelevantInTypeWith hb idx tm@(App {}) = relevantHead hb idx tm
+  isRelevantInTypeWith hb idx tm@(Meta {}) = relevantHead hb idx tm
+  isRelevantInTypeWith _ _ _ = pure False
+
+  relevantHead : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                 {auto rb : Ref RelBatch Dependencies} ->
+                 List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
+  relevantHead hb idx tm =
     let (h, args) = unwindApp tm in
     case h of
+      -- A solved return type can still be quoted as a metavariable under
+      -- binders. Its environment precedes the explicit application spine.
+      Meta _ _ i env => checkFuncRel (Resolved i) (env ++ args)
       Ref _ (TyCon _) tn => toFullNames tn >>= \fullN => checkTyConArgs fullN args
       Local _ _ k _ =>
         if k == idx then pure True
@@ -446,7 +456,6 @@ mutual
                     _                => checkAny callArgs)
             _ => checkAny callArgs
           Nothing => checkAny callArgs
-  isRelevantInTypeWith _ _ _ = pure False
 
   checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
               {auto rb : Ref RelBatch Dependencies} ->
