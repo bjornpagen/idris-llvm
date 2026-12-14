@@ -307,6 +307,13 @@ formatCommaArgs []        = []
 formatCommaArgs [a]       = ["    " ++ a ++ ") {"]
 formatCommaArgs (a :: as) = ("    " ++ a ++ ",") :: formatCommaArgs as
 
+export
+usesGrid2 : GpuKernelSpec -> Bool
+usesGrid2 spec = case spec.launch of
+  MapTiledMma {} => True
+  MapElement2D {} => True
+  _ => False
+
 public export
 emitSignature : GpuKernelSpec -> IndexedGraph -> Bool -> MetalState -> MetalState
 emitSignature spec ig includeGridSize st0 =
@@ -316,7 +323,7 @@ emitSignature spec ig includeGridSize st0 =
                   then ["device " ++ (mslTyInfo spec.body.retTy).name
                         ++ "* out_result [[buffer(" ++ show nextSlot ++ ")]]"]
                   else []
-      sfx = if ig.use2D then "2" else ""
+      sfx = if usesGrid2 spec then "2" else ""
       baseCoords : List (String, String) =
         [ ("gid", "thread_position_in_grid")
         , ("lid", "thread_position_in_threadgroup")

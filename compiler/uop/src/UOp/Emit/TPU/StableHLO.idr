@@ -888,13 +888,6 @@ induction rn parent kind = do
   guard (rn.parent == Just parent && rn.kind == kind && null rn.decls)
   singleInduction rn
 
-unitReturn : SM.SortedMap UOpId UOpNode -> RegionNode -> Bool
-unitReturn nm rn = fromMaybe False $ do
-  ret <- SM.lookup rn.term nm
-  [u] <- pure ret.src | _ => Nothing
-  val <- SM.lookup u nm
-  pure (ret.home == rn.rgnId && ret.instr == InstReturn && val.instr == InstConst CUnit)
-
 removeOnce : Eq a => a -> List a -> Maybe (List a)
 removeOnce _ [] = Nothing
 removeOnce x (y :: ys) = if x == y then Just ys else map (y ::) (removeOnce x ys)
@@ -973,13 +966,8 @@ lowerRowReduce fg nm r red = do
     | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body region" "supply valid RgnReduceBody"
   Just j <- pure (induction col loop.body.rgnId RgnReduceBody)
     | Nothing => refuse fg.fnName RuleMalformedIr "invalid reduction induction variable" "use 64-bit signed induction parameter"
-  Just ret <- pure (SM.lookup col.term nm)
-    | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction return terminator" "terminate reduction body with OpReturn"
-  [u] <- pure ret.src
-    | _ => refuse fg.fnName RuleMalformedIr "reduction return must carry single value" "return loaded element"
-  if ret.home /= colR || ret.instr /= InstReturn
-    then refuse fg.fnName RuleMalformedIr "invalid reduction terminator" "terminate reduction body with InstReturn"
-    else pure ()
+  Just u <- pure (returnedValue nm col)
+    | Nothing => refuse fg.fnName RuleMalformedIr "invalid reduction terminator" "return a single loaded element"
   Just ld <- pure (SM.lookup u nm)
     | Nothing => refuse fg.fnName RuleMalformedIr "missing reduction body load" "load input[row * cols + col]"
   [buf, ix] <- pure ld.src

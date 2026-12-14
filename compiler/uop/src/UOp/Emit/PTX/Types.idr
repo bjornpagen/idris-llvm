@@ -416,13 +416,6 @@ dimSuffix DimY = ".y"
 dimSuffix DimZ = ".z"
 
 public export
-data PtxRangeBinding
-  = BindGlobal PtxDim
-  | BindLocal PtxDim
-  | BindWarp
-  | BindSeqLoop
-
-public export
 data PtxLaunchDirective = DirReqNtid | DirMaxNtid
 
 public export
@@ -547,12 +540,6 @@ record PtxKernelHeader where
   implicitOut : Maybe PtxImplicitOut
 
 export
-gridDimOf : PtxKernelHeader -> PtxDim -> GridAxisRule
-gridDimOf h DimX = h.gridX
-gridDimOf h DimY = h.gridY
-gridDimOf h DimZ = h.gridZ
-
-export
 blockDimOf : PtxKernelHeader -> PtxDim -> Nat
 blockDimOf h DimX = h.blockX
 blockDimOf h DimY = h.blockY
@@ -571,7 +558,6 @@ record PtxLaunchPlan where
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
   estRegsPerThread   : Nat
-  rangeMap           : SM.SortedMap UOpId PtxRangeBinding
 
 ||| Inspectable structured binding plan emitted alongside PTX text.
 ||| Always reports `execStatus = RungEmitted` from the compiler emitter.

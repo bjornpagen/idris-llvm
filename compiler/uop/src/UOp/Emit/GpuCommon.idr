@@ -464,6 +464,15 @@ public export
 rowPartialCount : Nat -> Nat
 rowPartialCount bx = natDiv bx 32
 
+-- Keep the induction site with the bound it supplied. Rediscovering a
+-- dimension from the enclosing region loses serial loops in the nest.
+public export
+record ElementAxis where
+  constructor MkElementAxis
+  site : UOpId
+  bound : AffineBound
+  width : Nat
+
 ||| The implementation and its grid are inseparable. A cooperative dispatch
 ||| carries the matched graph, so neither emitter can silently switch to
 ||| scalar code under a warp or threadgroup launch.
@@ -474,8 +483,8 @@ data LaunchMapping
   | MapSingleGroup Nat RowFoldPlan
   | MapWarpPerRow AffineBound Nat UOpId UOpId WarpReduceMatch
   | MapGlobalReduce Nat (Maybe UOpId) WarpReduceMatch
-  | MapElement1D AffineBound Nat
-  | MapElement2D AffineBound AffineBound Nat Nat
+  | MapElement1D ElementAxis
+  | MapElement2D ElementAxis ElementAxis
   | MapScalar
 
 public export
@@ -485,8 +494,8 @@ launchModeName (MapGroupPerRow {})    = "group_per_row"
 launchModeName (MapSingleGroup {})    = "single_group"
 launchModeName (MapWarpPerRow {})     = "warp_per_row"
 launchModeName (MapGlobalReduce {})   = "global_reduce"
-launchModeName (MapElement1D _ _)     = "element_1d"
-launchModeName (MapElement2D _ _ _ _) = "element_2d"
+launchModeName (MapElement1D _)       = "element_1d"
+launchModeName (MapElement2D _ _)     = "element_2d"
 launchModeName MapScalar              = "scalar"
 
 ruleForExtent : AffineBound -> Nat -> GridAxisRule
@@ -506,9 +515,9 @@ launchGridRules (MapWarpPerRow ext wpg _ _ _) = (ruleForExtent ext wpg, AxisCons
 -- A single result needs one group even when the input is empty. Additional
 -- groups would each produce a partial sum with no consumer to merge them.
 launchGridRules (MapGlobalReduce {})        = (AxisConst 1, AxisConst 1, AxisConst 1)
-launchGridRules (MapElement1D ext bx)       = (ruleForExtent ext (max 1 bx), AxisConst 1, AxisConst 1)
-launchGridRules (MapElement2D rExt cExt bx by) =
-  (ruleForExtent cExt (max 1 bx), ruleForExtent rExt (max 1 by), AxisConst 1)
+launchGridRules (MapElement1D x) = (ruleForExtent x.bound x.width, AxisConst 1, AxisConst 1)
+launchGridRules (MapElement2D y x) =
+  (ruleForExtent x.bound x.width, ruleForExtent y.bound y.width, AxisConst 1)
 launchGridRules MapScalar                   = (AxisConst 1, AxisConst 1, AxisConst 1)
 
 public export
@@ -518,8 +527,8 @@ launchBlockDims (MapGroupPerRow _ bx _ _ _) = (bx, 1, 1)
 launchBlockDims (MapSingleGroup bx _)   = (bx, 1, 1)
 launchBlockDims (MapWarpPerRow _ wpg _ _ _) = (wpg * 32, 1, 1)
 launchBlockDims (MapGlobalReduce bx _ _) = (bx, 1, 1)
-launchBlockDims (MapElement1D _ bx)     = (bx, 1, 1)
-launchBlockDims (MapElement2D _ _ bx by) = (bx, by, 1)
+launchBlockDims (MapElement1D x) = (x.width, 1, 1)
+launchBlockDims (MapElement2D y x) = (x.width, y.width, 1)
 launchBlockDims MapScalar               = (1, 1, 1)
 
 public export
@@ -591,7 +600,6 @@ record IndexedGraph where
   anchored       : SS.SortedSet UOpId
   views          : SM.SortedMap UOpId StridedView
   hasImplicitOut : Bool
-  use2D          : Bool
 
 public export
 record SharedBuffer where
@@ -1041,28 +1049,50 @@ gpuJump ig source loops joins dest actuals = do
     pair _ _ = Left "jump argument count mismatch"
 
 public export
-constInt64M : IndexedGraph -> UOpId -> Maybe Integer
-constInt64M ig u =
-  case findNodeM ig u of
-    Just nd => case nd.instr of
-      InstConst (CBits w s raw) => Just (interpBits w s raw)
-      _ => Nothing
-    Nothing => Nothing
+data ElementDim = ElementX | ElementY
 
 public export
-rangeDepthM : IndexedGraph -> Nat -> RegionId -> Nat
-rangeDepthM ig lim startR = go lim startR 0
+data ThreadIndex = BindGlobal ElementDim | BindLocal ElementDim | BindWarp
+
+public export
+data RangeBinding = PerThread ThreadIndex | BindSeqLoop Bool
+
+-- The verifier binds one borrowed signed i64 for both kinds of index body.
+induction : GpuKernelSpec -> RegionId -> Either String UOpId
+induction spec body =
+  maybe (Left ("missing induction variable in r" ++ show body)) Right
+        (findRgnM (indexKernel spec) body >>= singleInduction)
+
+export
+plannedReduction : GpuKernelSpec -> UOpNode -> Either String (Reduction, UOpId)
+plannedReduction spec n = do
+  Just red <- pure (viewReduction n) | _ => Left "malformed reduction"
+  pure (red, !(induction spec red.bodyId))
+
+export
+plannedRange : GpuKernelSpec -> UOpNode -> Either String (RangeBinding, UOpId, RegionId, UOpId)
+plannedRange spec n = do
+  (InstRange axis body, [ext]) <- pure (n.instr, n.src) | _ => Left "range requires one extent"
+  iv <- induction spec body
+  binding <- case axis of
+    AxisLoop => Right (BindSeqLoop False)
+    AxisUnroll => Right (BindSeqLoop True)
+    AxisGlobal => PerThread . BindGlobal <$> dim spec.launch
+    AxisLocal => PerThread . BindLocal <$> dim spec.launch
+    AxisWarp => do
+      ElementX <- dim spec.launch | _ => Left "warp axis must be innermost"
+      Right (PerThread BindWarp)
+    _ => Left ("unsupported range axis " ++ axisKindName axis)
+  pure (binding, ext, body, iv)
   where
-    go : Nat -> RegionId -> Nat -> Nat
-    go Z _ acc = acc
-    go (S k) cur acc =
-      case findRgnM ig cur of
-        Nothing => acc
-        Just rn =>
-          let acc1 = if rn.kind == RgnRangeBody then S acc else acc
-          in case rn.parent of
-               Nothing => acc1
-               Just p  => go k p acc1
+    dim : LaunchMapping -> Either String ElementDim
+    dim mapping =
+      let missing = Left ("unplanned parallel range v" ++ show n.nodeId)
+          column = \x => if n.nodeId == x.site then Right ElementX else missing
+      in case mapping of
+        MapElement1D x => column x
+        MapElement2D y x => if n.nodeId == y.site then Right ElementY else column x
+        _ => missing
 
 public export
 rootParamIdM : IndexedGraph -> RegionId -> Nat -> Maybe UOpId
@@ -1177,12 +1207,6 @@ allDistinctNat : List Nat -> Bool
 allDistinctNat []        = True
 allDistinctNat (x :: xs) = not (elem x xs) && allDistinctNat xs
 
-sameExtentM : IndexedGraph -> UOpId -> UOpId -> Bool
-sameExtentM ig a b =
-  a == b || case (constInt64M ig a, constInt64M ig b) of
-              (Just va, Just vb) => va == vb
-              _                  => False
-
 rootSlotM : IndexedGraph -> RegionNode -> OwnershipMode -> UOpId -> Maybe Nat
 rootSlotM ig root mode u = do
   (home, slot, arg) <- SM.lookup u ig.argMap
@@ -1211,7 +1235,7 @@ footprints fg ig root scratch written launch partitioned =
       _ => acc
 
     value : UOpId -> Maybe IndexValue
-    value u = case constInt64M ig u of
+    value u = case constI64InMap ig.nodeMap u of
       Just n => Just (FixedIndex n)
       Nothing => do
         (rid, slot, _) <- SM.lookup u ig.argMap
@@ -1277,37 +1301,13 @@ footprints fg ig root scratch written launch partitioned =
 matchExtentM : IndexedGraph -> RegionNode -> UOpId -> Maybe ()
 matchExtentM ig root u = do
   guard (findValueTyM ig u == Just (TInt W64 Signed))
-  case constInt64M ig u of
+  case constI64InMap ig.nodeMap u of
     Just c  => guard (c >= 0)
     Nothing => map (const ()) (rootSlotM ig root Borrow u)
 
-loopIndexM : RegionNode -> Maybe UOpId
-loopIndexM body = do
-  [MkBlockArg u (TInt W64 Signed) Borrow] <- pure body.args | _ => Nothing
-  pure u
-
-retValOfM : IndexedGraph -> RegionNode -> Maybe UOpId
-retValOfM ig rn = do
-  t <- findNodeM ig rn.term
-  guard (t.home == rn.rgnId && t.op == OpReturn)
-  [v] <- pure t.src | _ => Nothing
-  pure v
-
-matchUnitReturnM : IndexedGraph -> RegionNode -> Maybe ()
-matchUnitReturnM ig rn = do
-  n <- retValOfM ig rn >>= findNodeM ig
-  guard (n.ty == TUnit && n.instr == InstConst CUnit && isNil n.src)
-
 columnAddress : IndexedGraph -> Maybe UOpId -> UOpId -> UOpId -> UOpId -> Bool
 columnAddress _ Nothing _ col ix = ix == col
-columnAddress ig (Just rowP) colsNd colP ix = fromMaybe False $ do
-  addN <- findNodeM ig ix
-  (InstAlu AluAdd, [a, b]) <- pure (addN.instr, addN.src) | _ => Nothing
-  mulId <- if a == colP then Just b else if b == colP then Just a else Nothing
-  mulN <- findNodeM ig mulId
-  (InstAlu AluMul, [x, y]) <- pure (mulN.instr, mulN.src) | _ => Nothing
-  guard (addN.ty == TInt W64 Signed && mulN.ty == addN.ty)
-  pure ((x == rowP && sameExtentM ig y colsNd) || (y == rowP && sameExtentM ig x colsNd))
+columnAddress ig (Just row) width col ix = denseIndex ig.nodeMap row width col ix
 
 -- A lane may duplicate a prelude or stripe a loop only over immutable
 -- inputs. The postlude runs once and owns exactly the row it writes.
@@ -1346,8 +1346,8 @@ matchFold ig root work n = do
   guard (n.home == work)
   body <- findRgnM ig red.bodyId
   guard (body.kind == RgnReduceBody && body.parent == Just work)
-  iv <- loopIndexM body
-  valueTy <- retValOfM ig body >>= findValueTyM ig
+  iv <- singleInduction body
+  valueTy <- returnedValue ig.nodeMap body >>= findValueTyM ig
   guard (valueTy == red.accTy)
   _ <- traverse (readOnlyStep ig root red.bodyId) body.stmts
   admitFold ig body n.nodeId iv red
@@ -1376,8 +1376,8 @@ matchRowWrite ig root wid row nodes = case nodes of
       matchExtentM ig root width
       body <- findRgnM ig bid
       guard (body.kind == RgnRangeBody && body.parent == Just wid)
-      matchUnitReturnM ig body
-      col <- loopIndexM body
+      guard (unitReturn ig.nodeMap body)
+      col <- singleInduction body
       stores <- traverse (findNodeM ig) body.stmts
       guard (any (\s => s.op == OpStore) stores)
       _ <- traverse (rowPost ig root bid (columnAddress ig row width col)) body.stmts
@@ -1400,7 +1400,7 @@ matchMetalGroup fg ig bx = do
   guard (bx > 0 && natMod bx 32 == 0 && rowPartialCount bx <= 32)
   root <- findRgnM ig fg.root
   guard (fg.retTy == TUnit && root.kind == RgnFnBody && isNothing root.parent)
-  matchUnitReturnM ig root
+  guard (unitReturn ig.nodeMap root)
   case root.stmts of
     [sid] => do
       rng <- findNodeM ig sid
@@ -1409,8 +1409,8 @@ matchMetalGroup fg ig bx = do
       matchExtentM ig root rows
       work <- findRgnM ig wid
       guard (work.kind == RgnRangeBody && work.parent == Just fg.root)
-      matchUnitReturnM ig work
-      row <- loopIndexM work
+      guard (unitReturn ig.nodeMap work)
+      row <- singleInduction work
       plan <- chain root work (Just row)
       ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
       pure (MapGroupPerRow ext bx row rows plan)
@@ -1449,15 +1449,15 @@ scheduledContraction target kernel ig = do
   (_, Unique) <- nthList d.outBufSlot fg.params | _ => Nothing
   guard (fpContractAllowsMma d.fpContract)
   guard (isNothing d.rowOffSlot)
-  m   <- constInt64M ig vc.mExtent
-  n   <- constInt64M ig vc.nExtent
-  k   <- constInt64M ig vc.kExtent
-  ldA <- constInt64M ig vc.lhsStride
-  ldC <- constInt64M ig vc.outStride
+  m   <- constI64InMap ig.nodeMap vc.mExtent
+  n   <- constI64InMap ig.nodeMap vc.nExtent
+  k   <- constI64InMap ig.nodeMap vc.kExtent
+  ldA <- constI64InMap ig.nodeMap vc.lhsStride
+  ldC <- constI64InMap ig.nodeMap vc.outStride
   guard (m > 0 && n > 0 && k > 0 && ldA >= k && ldC > 0)
   rhsStor <- case vc.rhsStorage of
     RhsStrided tr strideNd => do
-      ldB <- constInt64M ig strideNd
+      ldB <- constI64InMap ig.nodeMap strideNd
       guard (ldB > 0)
       pure (CheckedRhsStrided tr (cast ldB))
     RhsBlockedN bn => do
@@ -1470,7 +1470,7 @@ scheduledContraction target kernel ig = do
         CheckedRhsBlockedN _     => pure ()
       pure CkDenseSingle
     FormGateUpGeGlu upNode _ => do
-      upOff <- constInt64M ig upNode
+      upOff <- constI64InMap ig.nodeMap upNode
       guard (upOff >= n)
       case rhsStor of
         CheckedRhsStrided tr ldB =>
@@ -1479,8 +1479,8 @@ scheduledContraction target kernel ig = do
           guard (natMod (cast upOff) bn == 0)
       pure (CkGateUpGeGlu (cast upOff))
     FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl mSl pSumSl pWSl pArgSl chkFma => do
-      nc <- constInt64M ig numChunksNd
-      cc <- constInt64M ig chunkColsNd
+      nc <- constI64InMap ig.nodeMap numChunksNd
+      cc <- constI64InMap ig.nodeMap chunkColsNd
       guard (nc <= cast maxGpuUint32 && ldC == nc)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
@@ -1558,12 +1558,12 @@ matchWarpLaunch target fg ig bx = do
       case (s.instr, s.src) of
         (InstRange AxisGlobal bodyId, [rows]) => do
           guard (fg.retTy == TUnit && length fg.regions == 3)
-          matchUnitReturnM ig root
+          guard (unitReturn ig.nodeMap root)
           matchExtentM ig root rows
           work <- findRgnM ig bodyId
           guard (work.kind == RgnRangeBody && work.parent == Just fg.root)
-          matchUnitReturnM ig work
-          rp <- loopIndexM work
+          guard (unitReturn ig.nodeMap work)
+          rp <- singleInduction work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
           guard (tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
           ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
@@ -1577,8 +1577,8 @@ matchWarpLaunch target fg ig bx = do
       wm <- matchWarpReduceGraph fg ig root root Nothing
       guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
       out <- if ig.hasImplicitOut
-                then map Just (retValOfM ig root)
-                else matchUnitReturnM ig root $> Nothing
+                then map Just (returnedValue ig.nodeMap root)
+                else guard (unitReturn ig.nodeMap root) $> Nothing
       pure (MapGlobalReduce bx out wm)
 
 onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
@@ -1604,8 +1604,8 @@ checkRows fg ig writes a b = do
   (InstRange _ outer, [m]) <- pure (a.instr, a.src) | _ => Nothing
   (InstRange _ inner, [n]) <- pure (b.instr, b.src) | _ => Nothing
   guard (b.home == outer && a.home == fg.root)
-  i <- findRgnM ig outer >>= loopIndexM
-  j <- findRgnM ig inner >>= loopIndexM
+  i <- findRgnM ig outer >>= singleInduction
+  j <- findRgnM ig inner >>= singleInduction
   Right rows <- pure (affineBound fg m) | Left _ => Nothing
   Right cols <- pure (affineBound fg n) | Left _ => Nothing
   if (isLaunchAxis a && rows == BoundNat 0) || (isLaunchAxis b && cols == BoundNat 0)
@@ -1627,10 +1627,10 @@ checkRows fg ig writes a b = do
 -- A local index is only unique inside one block. A warp index is unique
 -- only within one warp. Dynamic local extents need a proved upper bound.
 elementLaunch : FnGraph -> IndexedGraph -> List OutputWrites -> Nat -> Maybe (LaunchMapping, List (Nat, Ty, StorageDomain))
-elementLaunch fg ig writes bx =
-  let ranges = sortBy (comparing (rangeDepthM ig (S (length fg.regions)) . (.home)))
-                      (filter (\n => n.op == OpRange) fg.nodes)
-  in case filter isLaunchAxis ranges of
+elementLaunch fg ig writes bx = do
+  ranked <- traverse rank (filter (\n => n.op == OpRange) fg.nodes)
+  let ranges = map snd (sortBy (comparing fst) ranked)
+  case filter isLaunchAxis ranges of
     [] => Just (MapScalar, [])
     [a] => do
       let width = case a.instr of InstRange AxisWarp _ => 32; _ => bx
@@ -1644,17 +1644,29 @@ elementLaunch fg ig writes bx =
           checkRows fg ig writes x y
         _ => do
           InstRange _ body <- pure a.instr | _ => Nothing
-          i <- findRgnM ig body >>= loopIndexM
+          i <- findRgnM ig body >>= singleInduction
           guard (all (\w => w.common == Just i) writes)
           pure (map (onePerRow ext) writes)
-      pure (MapElement1D ext width, shapes)
+      pure (MapElement1D (MkElementAxis a.nodeId ext width), shapes)
     [a, b] => do
       shapes <- checkRows fg ig writes a b
       r <- extent 16 a
       c <- extent 16 b
-      pure (MapElement2D r c 16 16, shapes)
+      pure (MapElement2D (MkElementAxis a.nodeId r 16) (MkElementAxis b.nodeId c 16), shapes)
     _ => Nothing
   where
+    rank : UOpNode -> Maybe (Nat, UOpNode)
+    rank n = go (S (length fg.regions)) n.home 0
+      where
+        go : Nat -> RegionId -> Nat -> Maybe (Nat, UOpNode)
+        go Z _ _ = Nothing
+        go (S k) cur depth = do
+          rn <- findRgnM ig cur
+          guard (rn.kind /= RgnReduceBody || not (isLaunchAxis n))
+          case rn.parent of
+            Nothing => pure (depth, n)
+            Just p => go k p (if rn.kind == RgnRangeBody then S depth else depth)
+
     extent : Nat -> UOpNode -> Maybe AffineBound
     extent width n = do
       [u] <- pure n.src | _ => Nothing
@@ -1702,7 +1714,7 @@ extractGpuKernelFromFn kernel = do
         (foldl (\m, r => SM.insert r.rgnId r m) SM.empty fg.regions)
         (foldl (\s, r => foldl (flip SS.insert) s r.stmts) SS.empty fg.regions)
         SM.empty
-        (fg.retTy /= TUnit) False
+        (fg.retTy /= TUnit)
   views <- indexViews base fg.nodes
   let indexed = { views := views } base
   root <- findRgnM indexed fg.root
@@ -1732,9 +1744,8 @@ extractGpuKernelFromFn kernel = do
       pure (DirectDomains domains (footprints fg indexed root bs written lm (not (isNil domains))))
   let (x, y, z) = launchBlockDims lm
       bytes = launchSharedBytes target lm + sum (map (\b => alignUpNat (b.count * deviceStride b.ty) 16) bs)
-      twoDim = case lm of MapTiledMma _ => True; _ => y > 1
   guard (x * y * z <= hw.maxThreadsPerGroup && bytes <= hw.maxSharedBytes)
-  pure (MkGpuKernelSpec hw.hwId fg ({ use2D := twoDim } indexed) ps (lm, storage) bs bytes)
+  pure (MkGpuKernelSpec hw.hwId fg indexed ps (lm, storage) bs bytes)
   where
     -- Only a per-row launch constrains a leader to write its own row.
     -- A cooperative column loop always owns a contiguous rectangle.
@@ -1757,7 +1768,7 @@ extractGpuKernelFromFn kernel = do
     buffer : IndexedGraph -> UOpNode -> Maybe SharedBuffer
     buffer ig n = do
       [u] <- pure n.src | _ => Nothing
-      count <- constInt64M ig u
+      count <- constI64InMap ig.nodeMap u
       guard (isArrayTy n.ty && count > 0)
       pure (MkSharedBuffer n.nodeId (arrayElemTy n.ty) (cast count))
 

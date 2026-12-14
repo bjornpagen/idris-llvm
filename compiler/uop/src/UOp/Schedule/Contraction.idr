@@ -297,7 +297,7 @@ counted fg parent n = do
       Right (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
-  let [MkBlockArg iv (TInt W64 Signed) Borrow] = body.args | _ => Left RejectNoContractionNest
+  let Just iv = singleInduction body | _ => Left RejectNoContractionNest
   if n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind
      && null body.decls
     then Right (MkCounted iteration ext iv body)

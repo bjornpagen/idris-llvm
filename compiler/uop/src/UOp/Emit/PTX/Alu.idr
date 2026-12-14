@@ -19,6 +19,7 @@ import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Types
 import UOp.Op
+import UOp.Schedule.Search
 import UOp.Typed
 import UOp.Types
 
@@ -282,19 +283,19 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluMax, PSFloat ft, [_, _], [a0, a1]) =>
       finish (op3 ("max" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1)
     (AluShlU, PSInt w Unsigned, [_, _], [a0, a1]) =>
-      finish (case listNth 1 nd.src >>= constInt64M ig of
+      finish (case listNth 1 nd.src >>= constI64InMap ig.nodeMap of
                 Just c  => emitShiftConstP w Unsigned True dst a0 c st1
                 Nothing => emitShiftDynP w Unsigned True dst a0 a1 st1)
     (AluShrU, PSInt w Unsigned, [_, _], [a0, a1]) =>
-      finish (case listNth 1 nd.src >>= constInt64M ig of
+      finish (case listNth 1 nd.src >>= constI64InMap ig.nodeMap of
                 Just c  => emitShiftConstP w Unsigned False dst a0 c st1
                 Nothing => emitShiftDynP w Unsigned False dst a0 a1 st1)
     (AluShlS, PSInt w Signed, [_, _], [a0, a1]) =>
-      finish (case listNth 1 nd.src >>= constInt64M ig of
+      finish (case listNth 1 nd.src >>= constI64InMap ig.nodeMap of
                 Just c  => emitShiftConstP w Signed True dst a0 c st1
                 Nothing => emitShiftDynP w Signed True dst a0 a1 st1)
     (AluShrS, PSInt w Signed, [_, _], [a0, a1]) =>
-      finish (case listNth 1 nd.src >>= constInt64M ig of
+      finish (case listNth 1 nd.src >>= constI64InMap ig.nodeMap of
                 Just c  => emitShiftConstP w Signed False dst a0 c st1
                 Nothing => emitShiftDynP w Signed False dst a0 a1 st1)
     (AluRotl, PSInt W8 s, [_, _], [a0, a1]) =>

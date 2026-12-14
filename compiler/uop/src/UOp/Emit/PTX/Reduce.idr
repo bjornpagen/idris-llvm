@@ -4,7 +4,6 @@
 ||| ordered prelude, lane body and single-writer postlude.
 module UOp.Emit.PTX.Reduce
 
-import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Alu
@@ -56,7 +55,7 @@ emitWarpButterflyReducePlan hdr spec ig planMatch mode span step st0 = do
         RowPerWarp _ _ => RemWarpLockstepMask
         SingleCta _ => RemCtaWarpMask nw
       bytes = spec.sharedMemBytes
-      plan = MkPtxLaunchPlan hdr DirReqNtid [] bytes 0 (ptxScalarBytes sc) remMode 0 SM.empty
+      plan = MkPtxLaunchPlan hdr DirReqNtid [] bytes 0 (ptxScalarBytes sc) remMode 0
   s1 <- loadValidatedParamsP hdr ig spec.body.root st0
   let (tid, s2) = r32 s1
       (lane, s3) = r32 s2

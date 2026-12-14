@@ -106,6 +106,7 @@ record VerifiedContraction where
   rhsStorage    : RhsStorage
   inputRounding : MmaInputRounding
 
+export
 constI64InMap : SM.SortedMap UOpId UOpNode -> UOpId -> Maybe Integer
 constI64InMap nm u =
   case SM.lookup u nm of
@@ -139,8 +140,22 @@ rootSlot r u = map fst (parameterAt r u)
 export
 singleInduction : RegionNode -> Maybe UOpId
 singleInduction rn = case rn.args of
-  [MkBlockArg iv (TInt W64 Signed) _] => Just iv
+  [MkBlockArg iv (TInt W64 Signed) Borrow] => Just iv
   _ => Nothing
+
+export
+returnedValue : SM.SortedMap UOpId UOpNode -> RegionNode -> Maybe UOpId
+returnedValue nm rn = do
+  ret <- SM.lookup rn.term nm
+  guard (ret.home == rn.rgnId && ret.instr == InstReturn)
+  [v] <- pure ret.src | _ => Nothing
+  pure v
+
+export
+unitReturn : SM.SortedMap UOpId UOpNode -> RegionNode -> Bool
+unitReturn nm rn = fromMaybe False $ do
+  val <- returnedValue nm rn >>= (\u => SM.lookup u nm)
+  pure (val.ty == TUnit && val.instr == InstConst CUnit && isNil val.src)
 
 -- One visit per root, then one visit per edge and one completion per
 -- expanded node. The map distinguishes a back edge from a shared operand.
@@ -938,13 +953,6 @@ parseSeededContraction fg =
   in if fg.retTy /= TUnit || any (not . null . decls) fg.regions then Left RejectNoContractionNest
      else parseBody nm rm rLim
   where
-    unitReturn : SM.SortedMap UOpId UOpNode -> RegionNode -> Bool
-    unitReturn nm rn = fromMaybe False $ do
-      ret <- SM.lookup rn.term nm
-      [u] <- pure ret.src | _ => Nothing
-      val <- SM.lookup u nm
-      pure (ret.home == rn.rgnId && ret.instr == InstReturn && val.instr == InstConst CUnit)
-
     bufferSlot : RegionNode -> Maybe OwnershipMode -> Ty -> UOpId -> Maybe Nat
     bufferSlot root mode el uid = do
       (slot, p) <- parameterAt root uid
