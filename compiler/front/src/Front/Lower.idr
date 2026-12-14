@@ -48,7 +48,6 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -345,9 +344,9 @@ buildEntryWrapper fc mainInfo =
                         "give main the type IO ()")
     _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (InstReturn, [uUnit], b2)
 
-verifyAllFns : Bool -> IntMap FnGraph -> UIRModule -> Either FrontErr ()
-verifyAllFns trace fnGraphs mod =
-  go (MkVerifyIndex (Specialized byId) (indexSums mod.sums)) 0 [] mod.fns
+verifyAllFns : Bool -> IntMap FnGraph -> RustRegistry -> UIRModule -> Either FrontErr ()
+verifyAllFns trace fnGraphs imports mod =
+  go (MkVerifyIndex (Specialized byId) (indexSums mod.sums) imports) 0 [] mod.fns
   where
     byId : Nat -> Maybe FnSig
     byId fid =
@@ -519,7 +518,7 @@ entryFunction (Library _ rest) fc info =
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> List RustLeaf -> Core (Either FrontErr UIRModule)
+              Entry -> ModuleIdent -> Bool -> RustRegistry -> Core (Either FrontErr UIRModule)
 lowerModule entry mainMod doTrace imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
@@ -558,6 +557,6 @@ lowerModule entry mainMod doTrace imports = do
             Right () => do
               let mod = MkUIRModule root allSums allFns
               when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
-              case verifyAllFns doTrace stFin.fnGraphs mod of
+              case verifyAllFns doTrace stFin.fnGraphs imports mod of
                 Left err => failE err
                 Right () => ok mod

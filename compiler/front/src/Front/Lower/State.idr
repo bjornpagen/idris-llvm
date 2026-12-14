@@ -33,7 +33,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -209,7 +208,7 @@ record LowerState where
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : Sites
-  rustImports      : List RustLeaf
+  rustImports      : RustRegistry
 
 public export
 data LSt : Type where

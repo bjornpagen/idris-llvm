@@ -1545,6 +1545,7 @@ record VerifyIndex where
   constructor MkVerifyIndex
   callees : Callees
   sumFields : SM.SortedMap Nat (List (List Ty))
+  externals : RustRegistry
 
 public export
 graphSignature : FnGraph -> FnSig
@@ -1560,11 +1561,11 @@ indexSums : List (Nat, List (List Ty)) -> SM.SortedMap Nat (List (List Ty))
 indexSums = foldl (\m, (sid, cs) => SM.insert sid cs m) SM.empty . reverse
 
 ||| A linked signature table is unambiguous before any call can consult it.
-moduleVerifyIndex : List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
-moduleVerifyIndex sums fns = do
+moduleVerifyIndex : RustRegistry -> List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
+moduleVerifyIndex imports sums fns = do
   fields <- buildSums SM.empty sums
   sigs <- buildSigs SM.empty fns
-  Right (MkVerifyIndex (Linked sigs) fields)
+  Right (MkVerifyIndex (Linked sigs) fields imports)
   where
     buildSums : SM.SortedMap Nat (List (List Ty)) -> List (Nat, List (List Ty)) ->
                 Either VerifyError (SM.SortedMap Nat (List (List Ty)))
@@ -2216,33 +2217,9 @@ checkFnAt ph ix fg families = do
         InstCall fid nm => checkCall ix.callees nd.nodeId fid nm tys (Just nd.ty) "call"
         InstTailCall fid nm =>
           checkCall ix.callees nd.nodeId fid nm tys returns "tail_call"
-        InstExtCall sid nm =>
-          let matchTy : Ty -> Ty -> Bool
-              matchTy a e =
-                a == e
-                || (case (a, e) of (TIOArray _, TIOArray TUnit) => True; _ => False)
-                || ((a == TInt W64 Signed || a == THandle) && (e == TInt W64 Signed || e == THandle))
-                || ((a == TInt W32 Signed || a == TChar) && (e == TInt W32 Signed || e == TChar))
-              matchList : List Ty -> List Ty -> Bool
-              matchList [] [] = True
-              matchList (x :: xs) (y :: ys) = matchTy x y && matchList xs ys
-              matchList _ _ = False
-              checkBuiltin : BuiltinSym -> Either VerifyError ()
-              checkBuiltin bs =
-                let sym    = builtinExtSym bs
-                    expTys = map Builtin.fst (extCallParamSpecs bs (length tys))
-                in if matchList tys expTys && matchTy nd.ty sym.ret then Right ()
-                   else Left (ErrTypeMismatch nd.nodeId ("ext_call @" ++ sym.name ++ " signature mismatch"))
-          in case (symFromId sid, if nm == "" then Nothing else symFromName nm) of
-               (Just s1, Just s2) =>
-                 if s1 /= s2
-                   then Left (ErrTypeMismatch nd.nodeId ("ext_call id #" ++ show sid ++ " conflicts with name @" ++ nm))
-                   else checkBuiltin s1
-               (Just s1, Nothing) =>
-                 if nm == "" || symName s1 == nm then checkBuiltin s1
-                 else Left (ErrTypeMismatch nd.nodeId ("ext_call id #" ++ show sid ++ " conflicts with unknown name @" ++ nm))
-               (Nothing, Just s2) => checkBuiltin s2
-               (Nothing, Nothing) => Right ()
+        InstExtCall sid nm => case checkExternal ix.externals sid nm tys nd.ty of
+          Left msg => Left (ErrTypeMismatch nd.nodeId msg)
+          Right () => Right ()
         InstReturn =>
           if length tys <= 1 then Right ()
           else Left (ErrTypeMismatch nd.nodeId "return expects 0 or 1 val")
@@ -2391,11 +2368,11 @@ data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnG
            AllVerifiedAt ph ix (fg :: gs)
 
 export
-data LinkedProof : (0 ph : Phase) -> (0 sums : List (Nat, List (List Ty))) ->
+data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : List (Nat, List (List Ty))) ->
                    (0 fns : List FnGraph) -> Type where
   MkLinkedProof : {0 sums : List (Nat, List (List Ty))} -> (0 ix : VerifyIndex) ->
-                  (0 indexed : moduleVerifyIndex sums fns = Right ix) ->
-                  (0 checks : AllVerifiedAt ph ix fns) -> LinkedProof ph sums fns
+                  (0 indexed : moduleVerifyIndex imports sums fns = Right ix) ->
+                  (0 checks : AllVerifiedAt ph ix fns) -> LinkedProof ph imports sums fns
 
 checkFunctions : (ph : Phase) -> (ix : VerifyIndex) -> SM.SortedMap Nat ClosFamState ->
                  (fns : List FnGraph) -> Either VerifyError (AllVerifiedAt ph ix fns)
@@ -2407,9 +2384,9 @@ checkFunctions ph ix families (fg :: rest) = do
   Right (AVCons here there)
 
 export
-checkLinked : (ph : Phase) -> (sums : List (Nat, List (List Ty))) -> (fns : List FnGraph) ->
-              Either VerifyError (LinkedProof ph sums fns)
-checkLinked ph sums fns with (moduleVerifyIndex sums fns) proof eq
+checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (sums : List (Nat, List (List Ty))) -> (fns : List FnGraph) ->
+              Either VerifyError (LinkedProof ph imports sums fns)
+checkLinked ph imports sums fns with (moduleVerifyIndex imports sums fns) proof eq
   _ | Left err = Left err
   _ | Right ix = do
     checks <- checkFunctions ph ix SM.empty fns
@@ -2419,7 +2396,7 @@ checkLinked ph sums fns with (moduleVerifyIndex sums fns) proof eq
 export
 verifiedGraphs : {0 sums : List (Nat, List (List Ty))} ->
                  (ph : Phase) -> (fns : List FnGraph) ->
-                 (0 ok : LinkedProof ph sums fns) -> List VerifiedFn
+                 (0 ok : LinkedProof ph imports sums fns) -> List VerifiedFn
 verifiedGraphs ph fns (MkLinkedProof ix _ checks) = collect fns checks
   where
     collect : (gs : List FnGraph) -> (0 proofs : AllVerifiedAt ph ix gs) -> List VerifiedFn
@@ -2436,7 +2413,7 @@ public export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
 verifyFn ph tenv sigs =
   verifyFnWith ph (MkVerifyIndex (Standalone (indexSignatures sigs))
-                      (indexSums (map (\sm => (sm.sumId, sm.ctors)) tenv.sums)))
+                      (indexSums (map (\sm => (sm.sumId, sm.ctors)) tenv.sums)) noImports)
 
 -- Post-Memory Perceus Linear Ownership & Capability Checker
 
@@ -2450,6 +2427,10 @@ data OwnershipError
   | ErrBranchOwnershipMismatch RegionId (List UOpId) (List UOpId)
   | ErrPrematureHoleTake UOpId
   | ErrDoubleHoleFillStatic UOpId
+  | ErrShallowResetNotUnique UOpId UOpId | ErrShallowResetUnknownTag UOpId UOpId
+  | ErrDropTokenNotNonNull UOpId UOpId | ErrUnshareOnKnownUnique UOpId UOpId | ErrUnshareNotShared UOpId UOpId
+  | ErrReuseKnownNonNullBadTok UOpId UOpId | ErrUnpackedSlotLeak (List (UOpId, Nat, Nat, Nat)) RegionId
+  | ErrUnverifiedCredit UOpId String
 
 public export
 ReadCheck : Type
@@ -2465,6 +2446,14 @@ Eq OwnershipError where
   ErrBranchOwnershipMismatch r1 a1 b1 == ErrBranchOwnershipMismatch r2 a2 b2 = r1 == r2 && a1 == a2 && b1 == b2
   ErrPrematureHoleTake a == ErrPrematureHoleTake b = a == b
   ErrDoubleHoleFillStatic a == ErrDoubleHoleFillStatic b = a == b
+  ErrShallowResetNotUnique x y == ErrShallowResetNotUnique a b = x == a && y == b
+  ErrShallowResetUnknownTag x y == ErrShallowResetUnknownTag a b = x == a && y == b
+  ErrDropTokenNotNonNull x y == ErrDropTokenNotNonNull a b = x == a && y == b
+  ErrUnshareOnKnownUnique x y == ErrUnshareOnKnownUnique a b = x == a && y == b
+  ErrUnshareNotShared x y == ErrUnshareNotShared a b = x == a && y == b
+  ErrReuseKnownNonNullBadTok x y == ErrReuseKnownNonNullBadTok a b = x == a && y == b
+  ErrUnpackedSlotLeak x y == ErrUnpackedSlotLeak a b = x == a && y == b
+  ErrUnverifiedCredit x y == ErrUnverifiedCredit a b = x == a && y == b
   _ == _ = False
 
 public export
@@ -2477,3 +2466,12 @@ Show OwnershipError where
   show (ErrBranchOwnershipMismatch r a b) = "branch ownership mismatch in r" ++ show r ++ ": " ++ show a ++ " vs " ++ show b
   show (ErrPrematureHoleTake u) = "hole.take before hole.fill on v" ++ show u
   show (ErrDoubleHoleFillStatic u) = "double hole.fill on v" ++ show u
+
+  show (ErrShallowResetNotUnique u c) = "shallow reset v" ++ show u ++ " non-unique v" ++ show c
+  show (ErrShallowResetUnknownTag u c) = "shallow reset v" ++ show u ++ " unknown tag v" ++ show c
+  show (ErrDropTokenNotNonNull u t) = "drop.token v" ++ show u ++ " non-proven v" ++ show t
+  show (ErrUnshareOnKnownUnique u c) = "drop.unshare v" ++ show u ++ " on unique v" ++ show c
+  show (ErrUnshareNotShared u c) = "drop.unshare v" ++ show u ++ " lacks sharing evidence for v" ++ show c
+  show (ErrReuseKnownNonNullBadTok u t) = "reuse[nonnull] v" ++ show u ++ " non-proven v" ++ show t
+  show (ErrUnpackedSlotLeak sls r) = "leaked unpacked slots " ++ show sls ++ " at r" ++ show r
+  show (ErrUnverifiedCredit u why) = "unverified credit at v" ++ show u ++ " " ++ why

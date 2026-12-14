@@ -18,20 +18,12 @@ import UOp.Types
 
 %default total
 
-||| Derive a frontend `RtSym` from the single-source `UOp.ExtSym.BuiltinSym` table,
-||| lowering `THandle` results to signed 64-bit integers (`ti64`) to match `Front`'s
-||| `Ptr`/`AnyPtr` representation.
-public export
-rtBuiltin : BuiltinSym -> RtSym
-rtBuiltin bs =
-  let s = builtinExtSym bs
-      r = case s.ret of THandle => ti64; other => other
-  in MkRtSym s.symId s.name r
-
-||| Emit a canonical runtime call from its closed `BuiltinSym` identifier.
+||| The frontend represents primitive handles as signed machine integers.
 public export
 emitBuiltin : BuiltinSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitBuiltin bs = emitRt (rtBuiltin bs)
+emitBuiltin bs =
+  let s = builtinExtSym bs in
+  emitCoreExt (case s.ret of THandle => { ret := ti64 } s; _ => s)
 
 public export
 boolToInt64 : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

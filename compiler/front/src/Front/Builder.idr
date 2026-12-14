@@ -154,18 +154,6 @@ export
 lookupClosHandle : Nat -> ClosTable -> Maybe ClosHandle
 lookupClosHandle cid tbl = IntMap.lookup (cast cid) tbl.closSigs
 
-||| Typed external C runtime symbol matching `UOp.ExtSym` dense IDs.
-public export
-record RtSym where
-  constructor MkRtSym
-  symId : Nat
-  name  : String
-  retTy : Ty
-
-public export
-rtFromExt : ExtSym -> RtSym
-rtFromExt s = MkRtSym s.symId s.name s.ret
-
 ||| Witness that a `RegionKind` is valid for a nested sub-region (forbidding `RgnFnBody`).
 public export
 data IsSubRegionKind : RegionKind -> Type where
@@ -478,16 +466,12 @@ emitCall : Nat -> String -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitCall fnIdx fnName = emitStmt (InstCall fnIdx fnName)
 
 export
-emitExtCall : Nat -> String -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitExtCall symId symName = emitStmt (InstExtCall symId symName)
-
-export
 emitCoreExt : ExtSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitCoreExt sym = emitExtCall sym.symId sym.name sym.ret
+emitCoreExt sym = emitStmt (InstExtCall sym.symId sym.name) sym.ret
 
 export
-emitRt : RtSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitRt sym = emitExtCall sym.symId sym.name sym.retTy
+emitImport : RustLeaf -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
+emitImport leaf = emitStmt (InstExtCall rustImportId leaf.callKey) leaf.result
 
 export
 emitRangeStmt : AxisKind -> UOpId -> RegionId -> FnBuilder -> (UOpId, FnBuilder)

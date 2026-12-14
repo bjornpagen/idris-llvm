@@ -67,18 +67,9 @@ buildChildRgnTblST : Bool -> List RegionNode -> ST s (STTable s (List RegionId))
 buildChildRgnTblST stopAtNested rgns = do
   tbl <- newSTTable (maxRgnCapI rgns)
   forEachST (reverse rgns) (\rn =>
-    unlessST (stopAtNested && isNested rn.kind) (
+    unlessST (stopAtNested && isValueSubRgnKind rn.kind) (
       whenJustST rn.parent (\p => modifyST tbl p (\cur => Just (rn.rgnId :: fromMaybe [] cur)))))
   pure tbl
-  where
-    isNested : RegionKind -> Bool
-    isNested RgnLambda     = True
-    isNested RgnMemo       = True
-    isNested RgnArrayBody  = True
-    isNested RgnRangeBody  = True
-    isNested RgnReduceBody = True
-    isNested RgnUpdateBody = True
-    isNested _             = False
 
 public export
 buildNodesByRgnTblST : List UOpNode -> Nat -> ST s (STTable s (List UOpNode))

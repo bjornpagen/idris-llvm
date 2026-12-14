@@ -804,6 +804,6 @@ public export
 decodeVerifiedModule : Phase -> List Bits8 -> Either String (UIRModule, List VerifiedFn)
 decodeVerifiedModule ph bs = do
   m <- decodeModule bs
-  case checkLinked ph m.sums m.fns of
+  case checkLinked ph noImports m.sums m.fns of
     Left err => Left (show err)
     Right ok => Right (m, verifiedGraphs ph m.fns ok)

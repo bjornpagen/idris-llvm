@@ -40,7 +40,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -372,7 +371,7 @@ lowerRust : LowerCallbacks -> FC -> Name -> ClosedTerm -> List (Term vars) -> Lo
             Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerRust cb fc name decl args lenv expTy b = do
   st <- get LSt
-  Just leaf <- pure (find (\op => op.primitive == show name) st.rustImports)
+  Just leaf <- pure (resolvePrimitive st.rustImports (show name))
     | Nothing => failE (refuse RefForeign fc ("extern function " ++ show name ++ " is forbidden")
                           "use a generated Rust import with --rust-package")
   let n = length leaf.operands
@@ -385,7 +384,7 @@ lowerRust cb fc name decl args lenv expTy b = do
       let tys = map (\t => if t == TBuffer then TSum sid else t) leaf.operands
           emit = \us, builder => do
             (actual, next) <- rustArgs sid (crashLoc st fc) leaf.operands us builder
-            Right (emitExtCall rustImportId leaf.callKey leaf.result actual next)
+            Right (emitImport leaf actual next)
       in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
 
 -- Only the two declared process services can cross this boundary. A

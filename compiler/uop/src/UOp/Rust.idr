@@ -6,21 +6,12 @@ import Data.List
 import Data.List1
 import Data.String
 import UOp.Bits
+import public UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Wire
 
 %default total
-
-public export
-record RustLeaf where
-  constructor MkRustLeaf
-  primitive : String
-  symbol    : String
-  callKey   : String
-  result    : Ty
-  operands  : List Ty
-  frameBytes : Nat
 
 public export
 record RustPackage where
@@ -78,7 +69,7 @@ readLeaf root digest bytes = do
   unless (isPrefixOf (root ++ ".Internal.Native.prim__") name &&
           isPrefixOf "r2i_" sym && all ident (unpack sym) && validArgs args) $
     Left ("invalid Rust leaf " ++ name)
-  Right (MkRustLeaf name sym (sym ++ "/" ++ digest) ret args fixed, rest)
+  Right (MkRustLeaf name sym digest ret args fixed, rest)
 
 -- Rustc reports the unversioned Darwin triple in its target specification.
 matches : HwTarget -> String -> Bool
@@ -106,10 +97,5 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 2 :: bytes) = do
 decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v2"
 
 export
-rustLeaves : List RustPackage -> Either String (List RustLeaf)
-rustLeaves packages =
-  let ops = concatMap (.leaves) packages
-      unique : List String -> Bool
-      unique xs = length (nub xs) == length xs
-  in if unique (map (.primitive) ops) && unique (map (.symbol) ops)
-       then Right ops else Left "ambiguous Rust primitive or symbol"
+rustLeaves : List RustPackage -> Either String RustRegistry
+rustLeaves = indexImports . concatMap (.leaves)

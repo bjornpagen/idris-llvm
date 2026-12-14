@@ -4,6 +4,8 @@
 module UOp.ExtSym
 
 import Data.List
+import Data.SortedMap as SM
+import Data.SortedSet as SS
 import UOp.Bits
 import UOp.Effects
 import UOp.Types
@@ -15,6 +17,50 @@ import UOp.Types
 public export
 rustImportId : Nat
 rustImportId = 65536
+
+public export
+record RustLeaf where
+  constructor MkRustLeaf
+  primitive : String
+  symbol : String
+  contractDigest : String
+  result : Ty
+  operands : List Ty
+  frameBytes : Nat
+
+public export
+(.callKey) : RustLeaf -> String
+(.callKey) leaf = leaf.symbol ++ "/" ++ leaf.contractDigest
+
+-- Both names select the same descriptor. Even two different digests
+-- cannot share one native symbol in the final link.
+export
+data RustRegistry = Registry (SM.SortedMap String RustLeaf) (SM.SortedMap String RustLeaf)
+
+export
+noImports : RustRegistry
+noImports = Registry SM.empty SM.empty
+
+export
+indexImports : List RustLeaf -> Either String RustRegistry
+indexImports leaves = map snd (foldlM register (SS.empty, noImports) leaves)
+  where
+    register : (SS.SortedSet String, RustRegistry) -> RustLeaf ->
+               Either String (SS.SortedSet String, RustRegistry)
+    register (symbols, Registry names keys) leaf = do
+      Nothing <- pure (SM.lookup leaf.primitive names)
+        | Just _ => Left ("ambiguous Rust primitive " ++ leaf.primitive)
+      when (SS.contains leaf.symbol symbols) $ Left ("ambiguous Rust symbol " ++ leaf.symbol)
+      Right (SS.insert leaf.symbol symbols,
+             Registry (SM.insert leaf.primitive leaf names) (SM.insert leaf.callKey leaf keys))
+
+export
+resolvePrimitive : RustRegistry -> String -> Maybe RustLeaf
+resolvePrimitive (Registry names _) name = SM.lookup name names
+
+export
+resolveImport : RustRegistry -> String -> Maybe RustLeaf
+resolveImport (Registry _ keys) key = SM.lookup key keys
 
 ||| Per-argument ownership convention at call and region boundaries.
 public export
@@ -110,9 +156,8 @@ record ExtSym where
   allocates : Bool
   flags     : ExtFlags
 
-||| An `OpExtCall` may enter the scoped pure hash-cons table ONLY when it is
-||| effect-free, touches no memory, does not allocate, does not touch RC, and
-||| is never a shard fork boundary.
+||| An ordered builtin can be redundant after its operands are evaluated.
+||| This never licenses a floating recipe at construction.
 public export
 extCanHashCons : ExtSym -> Bool
 extCanHashCons s =
@@ -801,23 +846,14 @@ allBuiltinSyms =
   , SymIoGrant, SymIoJobs
   ]
 
-public export
-symFromName : String -> Maybe BuiltinSym
-symFromName nm = go allBuiltinSyms
-  where
-    go : List BuiltinSym -> Maybe BuiltinSym
-    go []        = Nothing
-    go (s :: ss) = if symName s == nm then Just s else go ss
-
-||| Resolve a wire `(symId, name)` pair to its closed `BuiltinSym`.
-||| Prefers O(1) canonical wire ID when `nm` is empty or matches `symName s`;
-||| never hijacks an unknown non-empty symbol name onto a builtin ID.
+||| Identity includes both parts of the emitted call. A matching spelling
+||| cannot transfer a builtin's effects to a different symbol ID.
 public export
 resolveBuiltinSym : Nat -> String -> Maybe BuiltinSym
-resolveBuiltinSym sid nm =
-  case symFromId sid of
-    Just s  => if nm == "" || symName s == nm then Just s else Nothing
-    Nothing => symFromName nm
+resolveBuiltinSym sid nm = do
+  s <- symFromId sid
+  guard (symName s == nm)
+  pure s
 
 -- Named Core ABI constants (derived from the single-source `builtinExtSym` table)
 
@@ -884,6 +920,35 @@ public export
 extCallParamSpecs : BuiltinSym -> (arity : Nat) -> List (Ty, OwnershipMode)
 extCallParamSpecs SymStrConcat arity = replicate arity (TStr, Borrow)
 extCallParamSpecs s            _     = (builtinExtSym s).params
+
+-- Only runtime builtins use representation aliases. A Rust leaf must
+-- match its descriptor exactly, including a buffer's adjacent extent.
+export
+checkExternal : RustRegistry -> Nat -> String -> List Ty -> Ty -> Either String ()
+checkExternal imports sid name args result =
+  if sid == rustImportId then do
+    Just leaf <- pure (resolveImport imports name)
+      | Nothing => Left ("missing Rust descriptor for " ++ name)
+    unless (args == leaf.operands && result == leaf.result) $
+      Left ("Rust signature mismatch for " ++ leaf.primitive)
+  else do
+    Just s <- pure (resolveBuiltinSym sid name)
+      | Nothing => Left ("invalid external symbol #" ++ show sid ++ " @" ++ name)
+    unless (matches args (extCallParamSpecs s (length args)) && sameABI result (builtinExtSym s).ret) $
+      Left ("ext_call @" ++ name ++ " signature mismatch")
+  where
+    sameABI : Ty -> Ty -> Bool
+    sameABI (TIOArray _) (TIOArray TUnit) = True
+    sameABI (TInt W64 Signed) THandle = True
+    sameABI THandle (TInt W64 Signed) = True
+    sameABI (TInt W32 Signed) TChar = True
+    sameABI TChar (TInt W32 Signed) = True
+    sameABI actual expected = actual == expected
+
+    matches : List Ty -> List (Ty, OwnershipMode) -> Bool
+    matches [] [] = True
+    matches (x :: xs) ((y, _) :: ys) = sameABI x y && matches xs ys
+    matches _ _ = False
 
 ||| Select the typed builder-append `BuiltinSym` for a piece type.
 public export
