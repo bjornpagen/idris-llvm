@@ -370,10 +370,14 @@ terminal exit b =
     TailTo info args => do
       checkedCall b info args b.current.result "tail call"
       pure (mkTermNode uid TUnit home args (InstTailCall info.fnIdx info.mangledName)).node
-    CrashAt cause loc => Right (mkTermNode uid TUnit home [] (InstCrash cause loc)).node
-    CrashMessage loc u => do
-      [TStr] <- operandTypes b [u] | ts => Left (ErrSignature "crash message" [TStr] ts)
-      pure (mkTermNode uid TUnit home [u] (InstCrash CrashUserMessage loc)).node
+    CrashAt cause loc => crash cause loc []
+    CrashMessage loc u => crash CrashUserMessage loc [u]
+  where
+    crash : CrashCause -> Loc -> List UOpId -> Either RegionError UOpNode
+    crash cause loc ids = do
+      ts <- operandTypes b ids
+      unless (crashTypesOk cause ts) $ Left (ErrBinding ("invalid operand for " ++ crashCauseName cause))
+      pure (mkTermNode b.nextNode TUnit b.current.rgnId ids (InstCrash cause loc)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
@@ -471,7 +475,7 @@ guardValue : GuardKind -> CrashCause -> Loc -> LocalDef -> List UOpId ->
 guardValue kind cause loc v extras b = do
   let ty = bindingTy v
   ts <- traverse (map bindingTy . resolveOperand loc b) extras
-  if not (guardTypesOk kind (ty :: ts) ty)
+  if not (guardTypesOk kind cause (ty :: ts) ty)
     then Left (badOperand loc ("invalid " ++ guardKindName kind ++ " guard on " ++ show (ty :: ts)))
     else if established kind v then Right (bindingId v, b)
          else Right (emitStmt (InstGuard kind cause loc) ty (bindingId v :: extras) b)

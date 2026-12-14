@@ -1184,19 +1184,6 @@ guardCondition GuardDistinctBuf [x, y]          = Just (x, DistinctFrom y)
 guardCondition _ _ = Nothing
 
 public export
-guardTypesOk : GuardKind -> List Ty -> Ty -> Bool
-guardTypesOk g ts result = case (guardCondition g ts, result) of
-  (Just (TInt w s, NonZeroInt), TInt w' s') => w == w' && s == s'
-  (Just (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TStr, NonEmptyString), TStr) => True
-  (Just (TF64, FiniteDouble), TF64) => True
-  (Just (TInt W64 Signed, FitsByte), TInt W64 Signed) => True
-  (Just (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed)), TBuffer) => True
-  (Just (TBuffer, DistinctFrom TBuffer), TBuffer) => True
-  _ => False
-
-public export
 data CrashCause
   = CrashDivisionByZero
   | CrashIndexOutOfBounds
@@ -1211,6 +1198,48 @@ data CrashCause
   | CrashExitStatusOutOfRange
   | CrashPremiseFalse
   | CrashUserMessage
+
+-- Direct crashes have exactly zero or one operand. A failed guard can
+-- report its first input, but never its other bounds or backing values.
+public export
+data CrashPayload a = BareCrash CrashCause | UserMessage a | ExitStatus a
+
+public export
+guardFailure : CrashCause -> a -> CrashPayload a
+guardFailure CrashUserMessage v = UserMessage v
+guardFailure CrashExitStatusOutOfRange v = ExitStatus v
+guardFailure cause _ = BareCrash cause
+
+public export
+crashPayload : CrashCause -> List a -> Maybe (CrashPayload a)
+crashPayload cause [] = Just (BareCrash cause)
+crashPayload cause [v] = case guardFailure cause v of
+  BareCrash _ => Nothing
+  payload => Just payload
+crashPayload _ _ = Nothing
+
+public export
+payloadOk : CrashPayload Ty -> Bool
+payloadOk (BareCrash _) = True
+payloadOk (UserMessage ty) = ty == TStr
+payloadOk (ExitStatus ty) = ty == TInt W64 Signed
+
+public export
+crashTypesOk : CrashCause -> List Ty -> Bool
+crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
+
+public export
+guardTypesOk : GuardKind -> CrashCause -> List Ty -> Ty -> Bool
+guardTypesOk g cause ts result = payloadOk (guardFailure cause result) && case (guardCondition g ts, result) of
+  (Just (TInt w s, NonZeroInt), TInt w' s') => w == w' && s == s'
+  (Just (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed)), TInt W64 Signed) => True
+  (Just (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed)), TInt W64 Signed) => True
+  (Just (TStr, NonEmptyString), TStr) => True
+  (Just (TF64, FiniteDouble), TF64) => True
+  (Just (TInt W64 Signed, FitsByte), TInt W64 Signed) => True
+  (Just (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed)), TBuffer) => True
+  (Just (TBuffer, DistinctFrom TBuffer), TBuffer) => True
+  _ => False
 
 public export
 crashCauseCode : CrashCause -> Bits8

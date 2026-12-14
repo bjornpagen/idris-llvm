@@ -301,9 +301,9 @@ data Region : (0 tenv : TypeEnv) ->
           Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SGuard : (g : GuardKind) -> CrashCause -> Loc ->
+  SGuard : (g : GuardKind) -> (cause : CrashCause) -> Loc ->
            (valTy : Ty) -> (extraTys : List Ty) ->
-           {auto 0 ok : guardTypesOk g (valTy :: extraTys) valTy = True} ->
+           {auto 0 ok : guardTypesOk g cause (valTy :: extraTys) valTy = True} ->
            Var ctx valTy -> AllVars ctx extraTys ->
            Region tenv sigs cenv ph joins loops (valTy :: ctx) ((g, 0) :: shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
@@ -501,7 +501,8 @@ data Region : (0 tenv : TypeEnv) ->
               AllVars ctx (map Builtin.fst sig.params) ->
               Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  TCrash : CrashCause -> Loc -> Maybe (Var ctx (TInt W64 Signed)) ->
+  TCrash : (cause : CrashCause) -> Loc -> AllVars ctx ts ->
+           {auto 0 ok : crashTypesOk cause ts = True} ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
 ||| Complete typed function bound to a module's `TypeEnv`, `FnSig` table, and `ClosEnv`.

@@ -102,26 +102,24 @@ demangleCrashFnName fnName =
       in pack (modOut ++ blkOut ++ body3)
     _ => fnName
 
-public export
-emitCrashCall : FnCtx s -> CrashCause -> Loc -> List LlvmVal -> ST s ()
-emitCrashCall fc cause loc srcs = do
+emitCrashCall : FnCtx s -> Loc -> CrashPayload LlvmVal -> ST s ()
+emitCrashCall fc loc payload = do
   let ctx = fc.emit
   fnTxt <- internTextConstant ctx.mod (demangleCrashFnName fc.fg.fnName)
   plTxt <- internTextConstant ctx.mod (formatCrashLoc loc)
-  let cCode = ci32 (cast (crashCauseCode cause))
-  case (cause, srcs) of
-    (CrashUserMessage, s0 :: _) => do
+  let code = \cause => ci32 (cast (crashCauseCode cause))
+  case payload of
+    UserMessage msg => do
       sym <- declRt ctx.mod "idris_rt_crash_message_at" lVoid [lPtr, lPtr, lPtr] EffDefault True True False
-      _   <- emitCall ctx CCC lVoid sym [s0, fnTxt, plTxt]
+      _   <- emitCall ctx CCC lVoid sym [msg, fnTxt, plTxt]
       pure ()
-    (CrashExitStatusOutOfRange, s0 :: _) => do
-      op64 <- ifST (s0.ty == lI64) (pure s0) (emitCastInst ctx "sext" s0 lI64)
-      sym  <- declRt ctx.mod "idris_rt_crash_operand_at" lVoid [lI32, lI64, lPtr, lPtr] EffDefault True True False
-      _    <- emitCall ctx CCC lVoid sym [cCode, op64, fnTxt, plTxt]
+    ExitStatus n => do
+      sym <- declRt ctx.mod "idris_rt_crash_operand_at" lVoid [lI32, lI64, lPtr, lPtr] EffDefault True True False
+      _   <- emitCall ctx CCC lVoid sym [code CrashExitStatusOutOfRange, n, fnTxt, plTxt]
       pure ()
-    _ => do
+    BareCrash cause => do
       sym <- declRt ctx.mod "idris_rt_crash_at" lVoid [lI32, lPtr, lPtr] EffDefault True True False
-      _   <- emitCall ctx CCC lVoid sym [cCode, fnTxt, plTxt]
+      _   <- emitCall ctx CCC lVoid sym [code cause, fnTxt, plTxt]
       pure ()
 
 -- A recipe first demanded in one switch arm need not dominate another.
@@ -168,19 +166,19 @@ materializeSrcs fc nd = case nd.instr of
 
 -- 3. OpGuard Emission (all 8 GuardKinds returning witnessed srcs[0])
 
-requireCondition : FnCtx s -> CrashCause -> Loc -> List LlvmVal -> LlvmVal -> ST s ()
-requireCondition fc cc loc srcs cond = do
+requireCondition : FnCtx s -> Loc -> CrashPayload LlvmVal -> LlvmVal -> ST s ()
+requireCondition fc loc payload cond = do
   let ctx = fc.emit
   failBB <- mkBB ctx "guard.fail"
   okBB <- mkBB ctx "guard.ok"
   emitCondBr ctx cond okBB failBB
   setInsertPoint ctx failBB
-  emitCrashCall fc cc loc srcs
+  emitCrashCall fc loc payload
   emitUnreachable ctx
   setInsertPoint ctx okBB
 
 checkArray : FnCtx s -> LlvmVal -> ST s ()
-checkArray fc = requireCondition fc CrashIndexOutOfBounds (MkLoc fc.fg.fnName 0 0) []
+checkArray fc = requireCondition fc (MkLoc fc.fg.fnName 0 0) (BareCrash CrashIndexOutOfBounds)
 
 emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitGuard fc nd srcs = do
@@ -189,7 +187,7 @@ emitGuard fc nd srcs = do
   Just (value, check) <- pure (guardCondition kind srcs)
     | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
   cond <- buildGuardCond ctx value check
-  requireCondition fc cc loc srcs cond
+  requireCondition fc loc (guardFailure cc value) cond
   pure value
   where
     buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
@@ -420,7 +418,9 @@ mutual
         res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs
         emitExitVal ctx retMode res
       InstGuard _ _ _ => emitGuard fc nd srcs >>= bindVal fc uid
-      InstCrash cc loc => emitCrashCall fc cc loc srcs >> emitUnreachable ctx
+      InstCrash cc loc => case crashPayload cc srcs of
+        Nothing => recordError ctx.mod "invalid crash operands"
+        Just payload => emitCrashCall fc loc payload >> emitUnreachable ctx
       InstField _ _ _ => case srcs of
         [cell] => emitField ctx nd cell >>= bindVal fc uid
         _ => recordError ctx.mod "invalid field projection"

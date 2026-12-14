@@ -127,20 +127,21 @@ public export
 data Event
   = EvStdout String
   | EvExit Int
-  | EvCrash CrashCause Loc
+  | EvCrash CrashCause Loc (Maybe String)
 
 public export
 Eq Event where
   EvStdout a == EvStdout b = a == b
   EvExit a == EvExit b = a == b
-  EvCrash c1 l1 == EvCrash c2 l2 = c1 == c2 && l1 == l2
+  EvCrash c1 l1 m1 == EvCrash c2 l2 m2 = c1 == c2 && l1 == l2 && m1 == m2
   _ == _ = False
 
 public export
 Show Event where
   show (EvStdout s) = "stdout(" ++ show s ++ ")"
   show (EvExit c) = "exit(" ++ show c ++ ")"
-  show (EvCrash c l) = "crash(" ++ show c ++ "@" ++ show l ++ ")"
+  show (EvCrash c l payload) =
+    "crash(" ++ show c ++ "@" ++ show l ++ maybe "" ((", " ++) . show) payload ++ ")"
 
 ||| Cell state in the checked heap.
 public export
@@ -884,6 +885,16 @@ data EvalOutcome
   | OutCrashed CrashCause Loc Heap
   | OutFault MachineFault Heap
 
+reportCrash : CrashPayload Val -> Loc -> Heap -> EvalOutcome
+reportCrash payload loc h = case payload of
+  BareCrash cause => report cause Nothing
+  UserMessage (VStr msg) => report CrashUserMessage (Just msg)
+  ExitStatus (VBits W64 Signed n) => report CrashExitStatusOutOfRange (Just (show (toSigned W64 n)))
+  _ => OutFault (FaultTypeError "invalid crash operand") h
+  where
+    report : CrashCause -> Maybe String -> EvalOutcome
+    report cause msg = OutCrashed cause loc ({ traceRev := EvCrash cause loc msg :: h.traceRev } h)
+
 evalExtSym : BuiltinSym -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
 evalExtSym SymIoPutStr [VStr s] h =
   Right (Right (VUnit, { traceRev := EvStdout s :: h.traceRev } h))
@@ -1270,9 +1281,7 @@ mutual
   evalMemo fuel prog a loc h = do
     Right (rc, payload) <- pure (liveMemo a h) | Left f => Left (OutFault f h)
     case payload of
-      MemoEvaluating =>
-        let failed = { traceRev := EvCrash CrashSuspensionForcedItself loc :: h.traceRev } h
-        in Left (OutCrashed CrashSuspensionForcedItself loc failed)
+      MemoEvaluating => Left (reportCrash (BareCrash CrashSuspensionForcedItself) loc h)
       MemoForced v => observe v h
       MemoUneval creator body caps =>
         let busy = { memos := setAssoc a (MemoLive rc MemoEvaluating) h.memos } h
@@ -1304,13 +1313,10 @@ mutual
               Right (vs, env1) =>
                 case checkGuardVal gk vs of
                   Left f => Left (OutFault f h)
-                  Right True =>
-                    case vs of
-                      (v :: _) => evalStmts fuel prog fg rest (setVal nd v env1) h
-                      [] => Left (OutFault (FaultTypeError "guard missing val") h)
-                  Right False =>
-                    let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
-                    in Left (OutCrashed cause loc hC)
+                  Right ok => case vs of
+                    [] => Left (OutFault (FaultTypeError "guard missing val") h)
+                    v :: _ => if ok then evalStmts fuel prog fg rest (setVal nd v env1) h
+                              else Left (reportCrash (guardFailure cause v) loc h)
           InstCon sid cid kind =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
@@ -1568,9 +1574,11 @@ mutual
               (_, Left f) => OutFault f h
               (Just callee, Right (vs, _)) =>
                 evalRegion fuel prog callee callee.root vs [] h
-          InstCrash cause loc =>
-            let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
-            in OutCrashed cause loc hC
+          InstCrash cause loc => case demandVals nodeBound fg tn.src env h of
+            Left f => OutFault f h
+            Right (vs, _) => case crashPayload cause vs of
+              Nothing => OutFault (FaultTypeError "invalid crash operands") h
+              Just payload => reportCrash payload loc h
           _ => OutFault (FaultTypeError ("non-term op: " ++ show tn.op)) h
 
 ||| Execute a flat arena function on the checked reference oracle.

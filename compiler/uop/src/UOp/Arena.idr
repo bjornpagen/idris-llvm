@@ -1070,8 +1070,8 @@ mutual
         (u, st1) = allocNode TUnit r us (InstTailCall (fnVarIdx fv) fnName) st
     in (reverse stmtsRev, u, st1)
 
-  lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc mOp) st =
-    let us = case mOp of Nothing => []; Just v => [lookupVar vEnv v]
+  lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc args) st =
+    let us = lookupAllVars vEnv args
         (u, st1) = allocNode TUnit r us (InstCrash cause loc) st
     in (reverse stmtsRev, u, st1)
 
@@ -2029,8 +2029,8 @@ checkInstruction ph env returns nd tys = do
         [TBool, t1, t2] => if t1 == t2 && nd.ty == t1 then Right ()
                            else Left (ErrTypeMismatch nd.nodeId "where branch types mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "where expects (bool, a, a)")
-    InstGuard gk _ _ =>
-      if guardTypesOk gk tys nd.ty then Right ()
+    InstGuard gk cause _ =>
+      if guardTypesOk gk cause tys nd.ty then Right ()
       else Left (ErrTypeMismatch nd.nodeId ("bad guard types for " ++ show gk))
     InstSwitch arms defR => do
       case tys of
@@ -2199,7 +2199,8 @@ checkInstruction ph env returns nd tys = do
     InstJump toR => do
       Just target <- pure (env.regionFor toR) | Nothing => Left (ErrMissingRegion toR)
       unless (tys == map argTy target.args) (Left (ErrJumpArgMismatch nd.home toR))
-    InstCrash _ _ => unless (null tys || tys == [TInt W64 Signed]) (Left (ErrTypeMismatch nd.nodeId "crash expects optional i64"))
+    InstCrash cause _ => unless (crashTypesOk cause tys)
+      (Left (ErrTypeMismatch nd.nodeId ("invalid operand for " ++ crashCauseName cause)))
 
 ||| Complete independent structural + type verifier for flat arena graphs.
 checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->

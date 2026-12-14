@@ -697,11 +697,8 @@ mutual
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (TTailCall fv fnName args) (MkBuildState _ _ _ _ _) inv =
     stepAllocNode TUnit r (lookupAllVars vEnv args) (InstTailCall (fnVarIdx fv) fnName) _ (allPhasesAllowed ph OpTailCall Refl Refl) inv
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc Nothing) (MkBuildState _ _ _ _ _) inv =
-    stepAllocNode TUnit r [] (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv
-
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc (Just v)) (MkBuildState _ _ _ _ _) inv =
-    stepAllocNode TUnit r [lookupVar vEnv v] (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc args) (MkBuildState _ _ _ _ _) inv =
+    stepAllocNode TUnit r (lookupAllVars vEnv args) (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv
 
   0 stepLowerArms : {ph : Phase} ->
                   (r : RegionId) -> (jEnv : Env joins RegionId) -> (lEnv : Env loops RegionId) ->
