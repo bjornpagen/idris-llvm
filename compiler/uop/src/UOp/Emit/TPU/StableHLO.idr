@@ -629,12 +629,10 @@ lowerDenseDot fg vc seed bounds = do
         ("tile-blocked RHS storage [N/" ++ show bn ++ ", K, " ++ show bn
          ++ "] cannot be emitted as flat 2D stablehlo.dot_general")
         "provide contiguous 2D row-major [K, N] or transposed [N, K] RHS storage, or unpack blocked tiles via buildTpuSubgraphArtifact"
-  -- The parser ties each slot to its root parameter. Read ownership in
-  -- operand order since any of the three slots can be the output.
-  if length fg.params /= 3 || not (productRoles fg d)
-    then refuse fg.fnName RuleMalformedIr
-           "dense contraction requires two borrowed inputs and a unique output"
-           "supply exactly the three distinct buffer slots used by the contraction"
+  -- The two reads can name the same backing. They occupy distinct ports.
+  if length fg.params /= 3
+    then refuse fg.fnName RuleMalformedIr "extra parameters on a dense product"
+           "supply exactly the three buffer slots used by the contraction"
     else pure ()
   let inEl = reprElemTy d.lhs.repr
   Right layout <- pure bounds

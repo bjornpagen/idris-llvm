@@ -11,7 +11,7 @@
 |||    (`swapSlot`, `exchangeSlot`, `resetCell`, `reuseCell`, `fillHole`, `takeHole`).
 ||| 5. General niche layout round-trip proofs (arbitrary parameters) + sentinels.
 ||| 6. Binary `.uir` wire codec bijections for sub-enums and primitives.
-||| 7. Totality, borrow, phase-boundary, and fuel-free `TypeEnv` fixpoint soundness.
+||| 7. Phase boundaries and fuel-free `TypeEnv` fixpoints.
 module UOp.Proofs
 
 import Data.List
@@ -1572,44 +1572,7 @@ wireRgnKindRoundtrip RgnRangeBody  = Refl
 wireRgnKindRoundtrip RgnReduceBody = Refl
 wireRgnKindRoundtrip RgnUpdateBody = Refl
 
--- 7. Erased-Premise Gate, Borrow Safety, Phase Boundaries & Fuel-Free TypeEnv Fixpoints
-
-public export
-record CallSiteFacts where
-  constructor MkCallSiteFacts
-  isTailCall       : Bool
-  feedsReuse       : Bool
-  crossesWaitUnpin : Bool
-  isForkSite       : Bool
-  ownerLiveAfter   : Bool
-
-public export
-mayBorrowArg : CallSiteFacts -> Bool
-mayBorrowArg f =
-     f.ownerLiveAfter
-  && not f.isTailCall
-  && not f.feedsReuse
-  && not f.crossesWaitUnpin
-  && not f.isForkSite
-
-public export
-borrowNeverBreaksMustTail : (f : CallSiteFacts) -> f.isTailCall = True -> mayBorrowArg f = False
-borrowNeverBreaksMustTail (MkCallSiteFacts True _ _ _ live) Refl = andFalseR live
-
-public export
-borrowNeverFeedsReuse : (f : CallSiteFacts) -> f.feedsReuse = True -> mayBorrowArg f = False
-borrowNeverFeedsReuse (MkCallSiteFacts tc True _ _ live) Refl =
-  rewrite andFalseR (not tc) in andFalseR live
-
-public export
-borrowNeverCrossesWaitUnpin : (f : CallSiteFacts) -> f.crossesWaitUnpin = True -> mayBorrowArg f = False
-borrowNeverCrossesWaitUnpin (MkCallSiteFacts tc fr True _ live) Refl =
-  rewrite andFalseR (not fr) in rewrite andFalseR (not tc) in andFalseR live
-
-public export
-borrowNeverCrossesFork : (f : CallSiteFacts) -> f.isForkSite = True -> mayBorrowArg f = False
-borrowNeverCrossesFork (MkCallSiteFacts tc fr wu True live) Refl =
-  rewrite andFalseR (not wu) in rewrite andFalseR (not fr) in rewrite andFalseR (not tc) in andFalseR live
+-- Phase boundaries and type-environment fixpoints
 
 public export
 closuresGonePostDefunc : (allowedInPhase PhPostDefunc OpLambda = False,

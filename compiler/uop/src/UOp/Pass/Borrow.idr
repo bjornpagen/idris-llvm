@@ -385,23 +385,47 @@ buildBorrowEnv boundaries fns layouts = do
           whenST okFbip (setBitST candB gs)
       initFnSlots sumTbl origB candB destr rSums slots infer (S gs) rest
 
+-- The final edit can only turn Owned into Borrow. It preserves the
+-- argument identities, types, original loans and uniqueness promises.
+-- The index counts the exact number of new loans, not the number of
+-- candidates before propagation.
+data Promotions : List BlockArg -> List BlockArg -> Nat -> Type where
+  Same : Promotions xs xs 0
+  Keep : Promotions xs ys n -> Promotions (arg :: xs) (arg :: ys) n
+  Lend : Promotions xs ys n ->
+         Promotions (MkBlockArg u t Owned :: xs) (MkBlockArg u t Borrow :: ys) (S n)
+
+-- An unchanged suffix shares the original spine, including when a
+-- function has no candidates. Only build the prefix up to the last edit.
+data Slots : (0 args : List BlockArg) -> Type where
+  Unchanged : Slots xs
+  Changed : (ys : List BlockArg) -> (prior : Nat) ->
+            (0 how : Promotions xs ys (S prior)) -> Slots xs
+
+keepSlot : (arg : BlockArg) -> Slots xs -> Slots (arg :: xs)
+keepSlot _ Unchanged = Unchanged
+keepSlot arg (Changed ys n how) = Changed (arg :: ys) n (Keep how)
+
+promoteSlots : STBitSet s -> Nat -> (args : List BlockArg) -> ST s (Slots args)
+promoteSlots _ _ [] = pure Unchanged
+promoteSlots bits i (a :: xs) = do
+  rest <- promoteSlots bits (S i) xs
+  case a of
+    MkBlockArg u t Owned => do
+      True <- testBitST bits i | False => pure (keepSlot (MkBlockArg u t Owned) rest)
+      pure $ case rest of
+        Unchanged => Changed (MkBlockArg u t Borrow :: xs) 0 (Lend Same)
+        Changed ys n how => Changed (MkBlockArg u t Borrow :: ys) (S n) (Lend how)
+    _ => pure (keepSlot a rest)
+
 applyBorrowToFn : STBitSet s -> FnBorrowMeta s -> ST s (FnGraph, Nat)
 applyBorrowToFn candBorrow meta = do
   let Just root = meta.mRoot | Nothing => pure (meta.fg, 0)
-  count <- foldRangeST 0 meta.pLen 0 (\n, i => do
-    loan <- testBitST candBorrow (meta.pOff + i)
-    pure (if loan then S n else n))
-  ifST (count == 0) (pure (meta.fg, 0)) $ do
-    args <- promoteSlots meta.pOff root.args
-    let replaceRoot : RegionNode -> RegionNode
-        replaceRoot r = if r.rgnId == root.rgnId then { args := args } root else r
-    pure ({ regions $= map replaceRoot } meta.fg, count)
-  where
-    promoteSlots : Nat -> List BlockArg -> ST s (List BlockArg)
-    promoteSlots _ [] = pure []
-    promoteSlots slot (arg :: rest) = do
-      loan <- testBitST candBorrow slot
-      pure ((if loan then { argMode := Borrow } arg else arg) :: !(promoteSlots (S slot) rest))
+  Changed args n _ <- promoteSlots candBorrow meta.pOff root.args
+    | Unchanged => pure (meta.fg, 0)
+  let replaceRoot : RegionNode -> RegionNode
+      replaceRoot r = if r.rgnId == root.rgnId then { args := args } root else r
+  pure ({ regions $= map replaceRoot } meta.fg, S n)
 
 ||| The name index and rewritten operands belong to this inference run.
 ||| Only the symbol crosses into a different run.

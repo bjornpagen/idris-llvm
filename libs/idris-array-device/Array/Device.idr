@@ -166,7 +166,8 @@ emit p sources args fg =
         ("\"profile\":\"sm_86\",\"scratch\":" ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
          ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
     TargetTpuStableHlo => do
-      verified <- compiled (verifyKernel (targetHardware TgtTpuV7) fg)
+      (verified, bindings) <- prepare (targetHardware TgtTpuV7)
+      _ <- compiled (bindRows verified bindings)
       case lowerUOpWithBindingPlan verified [] of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
         Right hlo => Right (Emitted "mlir" hlo.stableHloText

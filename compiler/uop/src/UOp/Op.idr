@@ -197,48 +197,6 @@ Show Op where
   show = opName
 
 public export
-parseOpName : String -> Maybe Op
-parseOpName "const"        = Just OpConst
-parseOpName "alu"          = Just OpAlu
-parseOpName "cast"         = Just OpCast
-parseOpName "where"        = Just OpWhere
-parseOpName "jump"         = Just OpJump
-parseOpName "switch"       = Just OpSwitch
-parseOpName "return"       = Just OpReturn
-parseOpName "call"         = Just OpCall
-parseOpName "tail_call"    = Just OpTailCall
-parseOpName "guard"        = Just OpGuard
-parseOpName "crash"        = Just OpCrash
-parseOpName "con"          = Just OpCon
-parseOpName "field"        = Just OpField
-parseOpName "tag"          = Just OpTag
-parseOpName "lambda"       = Just OpLambda
-parseOpName "apply"        = Just OpApply
-parseOpName "memo_delay"   = Just OpMemoDelay
-parseOpName "memo_force"   = Just OpMemoForce
-parseOpName "array_build"  = Just OpArrayBuild
-parseOpName "array_index"  = Just OpArrayIndex
-parseOpName "array_view"   = Just OpArrayView
-parseOpName "range"        = Just OpRange
-parseOpName "reduce"       = Just OpReduce
-parseOpName "barrier"      = Just OpBarrier
-parseOpName "alloc"        = Just OpAlloc
-parseOpName "load"         = Just OpLoad
-parseOpName "store"        = Just OpStore
-parseOpName "exchange"     = Just OpExchange
-parseOpName "array_update" = Just OpArrayUpdate
-parseOpName "shuffle"      = Just OpShuffle
-parseOpName "dup"          = Just OpDup
-parseOpName "drop"         = Just OpDrop
-parseOpName "is_unique"    = Just OpIsUnique
-parseOpName "reset"        = Just OpReset
-parseOpName "reuse"        = Just OpReuse
-parseOpName "hole"         = Just OpHole
-parseOpName "frame_op"     = Just OpFrameOp
-parseOpName "ext_call"     = Just OpExtCall
-parseOpName _              = Nothing
-
-public export
 allOps : List Op
 allOps =
   [ OpConst, OpAlu, OpCast, OpWhere
@@ -251,6 +209,10 @@ allOps =
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
   , OpExtCall
   ]
+
+public export
+parseOpName : String -> Maybe Op
+parseOpName name = find (\o => opName o == name) allOps
 
 -- Exhaustive sub-opcode enums with single-source binary codes and ASCII names
 

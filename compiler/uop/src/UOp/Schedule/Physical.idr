@@ -206,16 +206,6 @@ bindArguments ps args = do
         | _ => Left ("missing index snapshot at slot " ++ show slot)
       Just <$> observe snapshot start endExclusive
 
-||| Both implementations read the two operands and write independent rows.
-||| The inputs may share storage with each other.
-export
-productRoles : FnGraph -> ContractionDesc -> Bool
-productRoles fg d =
-  mode d.outBufSlot == Just Unique && mode d.lhs.bufSlot == Just Borrow && mode d.rhs.bufSlot == Just Borrow
-  where
-    mode : Nat -> Maybe OwnershipMode
-    mode i = map snd (nthList i fg.params)
-
 -- Two unrelated symbolic bounds carry no ordering evidence.
 public export
 separateRows : AffineBound -> AffineBound -> Bool
@@ -293,30 +283,40 @@ conversions vc = do
     _ => Left "CPU register tiles require an F32 result or a final narrowing to F16 or BF16"
   Right (src, dst)
 
+-- CPU and static tensor clients submit the original row layout.
+-- GPU launch plans also account for implicit outputs and tiled addressing.
+export
+bindRows : VerifiedKernel -> List LaunchArg -> Either String (List KernelParam)
+bindRows kernel args = do
+  let fg = kernel.graph
+  Just (slots, _) <- pure (kernelBindings fg (indexArgs fg.regions) (const False))
+    | Nothing => Left "row output requires a unique buffer"
+  env <- bindArguments slots args
+  case kernelForm kernel of
+    ArrayForm op => checkStorage env op
+    ProductForm vc _ (Right shape) => checkProduct env vc shape SameWidth
+    ProductForm _ _ (Left err) => Left (show err)
+    OtherForm err => Left (show err)
+  pure slots
+
 ||| Check the supplied storage against the same graph whose row kernel
 ||| will be emitted. The partition is valid for every invocation.
 export
 planCpuKernel : (kernel : VerifiedKernel) -> List LaunchArg ->
                 Either String (CpuKernel (hwProfileForTarget (kernelTarget kernel)))
 planCpuKernel kernel args = do
-  let fg = kernel.graph
   if (kernelTarget kernel).backend /= BackendLLVM || isTpuKernel kernel
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
-  Just (slots, _) <- pure (kernelBindings fg (indexArgs fg.regions) (const False))
-    | Nothing => Left "CPU output requires a unique buffer"
+  slots <- bindRows kernel args
   traverse_ cpuSlot slots
-  env <- bindArguments slots args
   case kernelForm kernel of
     ArrayForm op => do
-      checkStorage env op.storage
       let width = rowWidth op.action
       part <- rowPartition op.rows width width
       Right (ScopedRows slots part (OrderedArray op.action))
     ProductForm vc seed (Right shape) => do
       (src, dst) <- conversions vc
-      unless (productRoles fg vc.desc) (Left "CPU product requires borrowed inputs and a unique output")
-      checkProduct env vc shape SameWidth
       part <- rowPartition shape.rows shape.cols shape.outPitch
       let Just op = selectExecution (hwProfileForTarget (kernelTarget kernel)) vc
                       (\win => Just (MkCpuDot vc.desc win src dst seed shape.inner shape.lhsPitch shape.rhsPitch))

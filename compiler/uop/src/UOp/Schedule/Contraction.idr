@@ -10,9 +10,11 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Pass.Pipeline
 import UOp.Pass.Rangeify
 import UOp.Request
+import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -78,50 +80,28 @@ storageSpan _ _ _ _ _ = 0
 public export
 data StorageDomain
   = Pitched AffineBound AffineBound AffineBound AffineBound AffineBound
-  | AffineInput AffineBound AffineRead
   | Interleaved AffineBound AffineBound Nat
 
 public export
 rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
 rectangle rows cols pitch = Pitched rows cols pitch (BoundNat 0) (BoundNat 0)
 
-||| Both stores of a paired fold share the same output shape. A segment
-||| additionally needs the actual offset and sample-index backings.
-export
-data ArrayFootprint = Access Nat Ty StorageDomain StorageDomain
-                    | Segments AffineBound Nat Nat Nat Nat
-
 export
 rowWidth : ArrayAction -> AffineBound
 rowWidth (ScaleMap v _ _) = v.cols
 rowWidth (SumRows {}) = BoundNat 1
 
-footprint : AffineBound -> ArrayAction -> ArrayFootprint
-footprint rows action = case action of
-  ScaleMap v _ _ => read v
-  SumRows (ReadRows v) _ _ _ => read v
-  SumRows (SegmentedRows offsets indices weights samples) _ _ _ =>
-    Segments rows offsets indices weights samples
-  where
-    read : AffineRead -> ArrayFootprint
-    read v = let width = rowWidth action in
-             Access v.inputSlot TF32 (AffineInput rows v) (rectangle rows width width)
-
 ||| The caller establishes exclusivity of every contiguous output.
 export
-data ArrayKernel = MkArrayKernel AffineBound ArrayAction ArrayFootprint
+data ArrayKernel = MkArrayKernel AffineBound ArrayAction
 
 export
 (.rows) : ArrayKernel -> AffineBound
-(.rows) (MkArrayKernel rows _ _) = rows
+(.rows) (MkArrayKernel rows _) = rows
 
 export
 (.action) : ArrayKernel -> ArrayAction
-(.action) (MkArrayKernel _ action _) = action
-
-export
-(.storage) : ArrayKernel -> ArrayFootprint
-(.storage) (MkArrayKernel _ _ access) = access
+(.action) (MkArrayKernel _ action) = action
 
 boundValue : (Nat -> Either String (Maybe Integer)) -> AffineBound -> Either String (Maybe Integer)
 boundValue _ (BoundNat n) = Right (Just (cast n))
@@ -196,10 +176,6 @@ interleavedSpan Z _ _ = 0
 
 export
 checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
-checkDomain env port name ty (AffineInput rows v) = do
-  Just m <- boundExtent env.scalar name rows | Nothing => Right ()
-  Just n <- boundExtent env.scalar name v.cols | Nothing => Right ()
-  checkSpan env port name ty (storageSpan m n v.rowStride v.colStride v.offset)
 checkDomain env port name ty (Pitched rows cols pitch dr dc) = do
   Just m <- boundExtent env.scalar name rows | Nothing => Right ()
   Just n <- boundExtent env.scalar name cols | Nothing => Right ()
@@ -209,22 +185,31 @@ checkDomain env port name ty (Interleaved rows cols b) = do
   Just n <- boundExtent env.scalar name cols | Nothing => Right ()
   checkSpan env port name ty (interleavedSpan m n b)
 
+-- Read the same row action the emitter consumes. A zero-length fold
+-- still writes a seed for each row. Empty segments read only offsets.
 export
-checkStorage : DomainEnv -> ArrayFootprint -> Either String ()
-checkStorage env (Access slot ty src dst) = do
-  checkDomain env (AtSlot slot) ("input at parameter slot " ++ show slot) ty src
-  checkDomain env ResultBuffers "output" TF32 dst
-checkStorage env (Segments rows offsets indices weights samples) = do
-  Just (S m) <- boundExtent env.scalar "rows" rows | _ => Right ()
-  checkSpan env ResultBuffers "output" TF32 (S m)
-  checkSpan env (AtSlot offsets) "offsets" i64 (S (S m))
-  Just bounds <- env.indexBounds offsets 0 (S (S m)) | Nothing => Right ()
-  unless bounds.nondecreasing (Left "segment offsets must be nondecreasing")
-  when (bounds.low < bounds.high) $ do
-    checkSpan env (AtSlot indices) "indices" i64 bounds.high
-    checkSpan env (AtSlot weights) "weights" TF32 bounds.high
-    Just keys <- env.indexBounds indices bounds.low bounds.high | Nothing => Right ()
-    checkSpan env (AtSlot samples) "samples" TF32 (S keys.high)
+checkStorage : DomainEnv -> ArrayKernel -> Either String ()
+checkStorage env (MkArrayKernel rows action) = do
+  let width = rowWidth action
+  checkDomain env ResultBuffers "output" TF32 (rectangle rows width width)
+  Just m <- boundExtent env.scalar "rows" rows | Nothing => Right ()
+  case action of
+    ScaleMap v _ _ => affine m v
+    SumRows (ReadRows v) _ _ _ => affine m v
+    SumRows (SegmentedRows offsets indices weights samples) _ _ _ => when (m > 0) $ do
+      checkSpan env (AtSlot offsets) "offsets" i64 (S m)
+      Just bounds <- env.indexBounds offsets 0 (S m) | Nothing => Right ()
+      unless bounds.nondecreasing (Left "segment offsets must be nondecreasing")
+      when (bounds.low < bounds.high) $ do
+        checkSpan env (AtSlot indices) "indices" i64 bounds.high
+        checkSpan env (AtSlot weights) "weights" TF32 bounds.high
+        Just keys <- env.indexBounds indices bounds.low bounds.high | Nothing => Right ()
+        checkSpan env (AtSlot samples) "samples" TF32 (S keys.high)
+  where
+    affine : Nat -> AffineRead -> Either String ()
+    affine m v = do
+      Just n <- boundExtent env.scalar "columns" v.cols | Nothing => Right ()
+      checkSpan env (AtSlot v.inputSlot) "input" TF32 (storageSpan m n v.rowStride v.colStride v.offset)
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -448,7 +433,7 @@ extractArray fg = do
   let consumed = [outer, root.term, row.body.term, col.body.term] ++ row.body.stmts ++ col.body.stmts
   case find (uncovered consumed) fg.nodes of
     Just n => Left (RejectUnsupportedEpilogue ("unaccounted " ++ opName n.op ++ " in array graph"))
-    Nothing => Right (MkArrayKernel rows action (footprint rows action))
+    Nothing => Right (MkArrayKernel rows action)
   where
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of
@@ -542,7 +527,7 @@ classify : FnGraph -> Either String KernelForm
 classify fg = case fg.regions of
   [_, _, _] => do
     let Right op = extractArray fg | Left err => Right (OtherForm err)
-    checkStorage planning op.storage
+    checkStorage planning op
     Right (ArrayForm op)
   _ :: _ :: _ :: _ :: _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
@@ -551,14 +536,27 @@ classify fg = case fg.regions of
     Right (ProductForm vc seed bounds)
   _ => Right (OtherForm RejectNoContractionNest)
 
+-- Identify each product read and write by its real entry slot. The matcher
+-- checks element types and auxiliary stores. Distinct slots may still name
+-- the same backing, so binding must establish physical separation.
+portModes : FnGraph -> KernelForm -> Bool
+portModes fg (ProductForm vc _ _) =
+  let d = vc.desc
+      ps = fg.params
+      mode : Nat -> Maybe OwnershipMode
+      mode i = map snd (nthList i ps)
+  in mode d.outBufSlot == Just Unique && mode d.lhs.bufSlot == Just Borrow && mode d.rhs.bufSlot == Just Borrow
+portModes _ _ = True
+
 ||| The graph, its classification and the target come from the same plan.
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : ArrayProgram UOp.ExtSym.noImports -> FnGraph -> KernelForm -> VerifiedKernel
+  MkVerifiedKernel : ArrayProgram UOp.ExtSym.noImports -> (fg : FnGraph) -> (form : KernelForm) ->
+                     (0 owned : portModes fg form = True) -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
-kernelTarget (MkVerifiedKernel plan _ _) = arrayTarget plan
+kernelTarget (MkVerifiedKernel plan _ _ _) = arrayTarget plan
 
 export
 isTpuKernel : VerifiedKernel -> Bool
@@ -568,11 +566,11 @@ isTpuKernel kernel =
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel _ fg _) = fg
+(.graph) (MkVerifiedKernel _ fg _ _) = fg
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (MkVerifiedKernel _ _ form) = form
+kernelForm (MkVerifiedKernel _ _ form _) = form
 
 ||| Array builders supply one closed entry with an external buffer ABI.
 ||| Preserve every parameter and classify the selected graph once.
@@ -588,9 +586,12 @@ verifyKernel target fg = do
     else Right ()
   -- The caller owns all backing storage. An entry can write through an
   -- exclusive view but cannot consume a managed value or return a buffer.
-  if isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params
-    then MkVerifiedKernel plan entry <$> classify entry
-    else Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers")
+  unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params)
+    (Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers"))
+  form <- classify entry
+  let IsTrue owned = decideBool (portModes entry form)
+        | IsFalse _ => Left (fg.fnName ++ ": product requires borrowed inputs and a unique output")
+  Right (MkVerifiedKernel plan entry form owned)
   where
     external : (Ty, OwnershipMode) -> Bool
     external (t, Owned) = isGpuScalarTy t

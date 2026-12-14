@@ -107,15 +107,6 @@ require False msg = Left msg
 
 parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
 parseAmperePlan spec ig m = do
-  require (m.kind == CkDenseSingle && m.desc.epilogue == CEpiNone) "PTX MMA does not support fused epilogues"
-  require (fpContractAllowsMma m.desc.fpContract)
-          "PTX Ampere MMA requires FMA contraction and reduction reassociation"
-  require (not m.rhsTrans && not (reprIsTransposed m.desc.lhs.repr)) "PTX MMA does not support transposed operands"
-  require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "PTX MMA requires direct contiguous operands"
-  require (m.desc.accTy == TF32 && m.desc.outTy == TF32) "PTX MMA requires FP32 accumulation and FP32 output"
-  require (m.rhsStorage == CheckedRhsStrided False m.cols) "PTX MMA requires unblocked row-major RHS"
-  require (m.inputRounding == InputExact) "PTX MMA requires exact input precision"
-  require (m.lhsStride == m.inner && m.outStride == m.cols) "PTX MMA requires tight row strides"
   let sc   = m.sched
       aIdx = m.desc.lhs.bufSlot
       bIdx = m.desc.rhs.bufSlot
@@ -123,24 +114,11 @@ parseAmperePlan spec ig m = do
   require (sc.tileKind == TileAmpereMma) "PTX MMA schedule is not TileAmpereMma"
   require (sc.stageLhsSmem && sc.stageRhsSmem) "PTX MMA requires staged A and B shared tiles"
   require (sc.useXorSwizzle && sc.smemPadElems == 0) "PTX MMA requires zero-padding CuTe XOR swizzle"
-  require (not ig.hasImplicitOut) "PTX MMA expects an explicit read-write output buffer"
-  require (cIdx /= aIdx && cIdx /= bIdx) "PTX MMA output aliases an input buffer"
   let Just aid = rootParamIdM ig spec.body.root aIdx | Nothing => Left "missing PTX MMA left input"
   let Just bid = rootParamIdM ig spec.body.root bIdx | Nothing => Left "missing PTX MMA right input"
   let Just cid = rootParamIdM ig spec.body.root cIdx | Nothing => Left "missing PTX MMA output"
-  let Just pA  = listNth aIdx spec.params | Nothing => Left "missing PTX MMA left param descriptor"
-  let Just pB  = listNth bIdx spec.params | Nothing => Left "missing PTX MMA right param descriptor"
-  let Just pC  = listNth cIdx spec.params | Nothing => Left "missing PTX MMA output param descriptor"
-  require (isArrayTy pA.ty && isArrayTy pB.ty && isArrayTy pC.ty) "PTX MMA operands must be device arrays"
-  require (pC.access == ParamReadWrite) "PTX MMA output parameter must be read_write"
-  let aEl = arrayElemTy pA.ty
-      bEl = arrayElemTy pB.ty
-      cEl = arrayElemTy pC.ty
-  require (aEl == bEl) "PTX MMA input element types must match"
-  let Just inTy = parseAmpereInputTy aEl | Nothing => Left "PTX MMA requires f16 or bf16 inputs"
-  require (cEl == TF32) "PTX MMA requires f32 output for f32 accumulation"
-  require (m.rows > 0 && m.cols > 0 && m.inner > 0) "PTX MMA requires positive matrix dimensions"
-  require (natMod m.cols 8 == 0 && natMod m.inner 8 == 0) "PTX MMA requires N and K divisible by 8 halfwords (16B)"
+  let Just inTy = parseAmpereInputTy (reprElemTy m.desc.lhs.repr)
+        | Nothing => Left "PTX MMA requires f16 or bf16 inputs"
   -- Swizzle<2,4,3> assumes 64B A rows (tileK == 32) and Swizzle<3,4,3> assumes 128B B rows (tileN == 64).
   require (sc.tileK == 32 && sc.tileN == 64 && sc.tileM > 0) "PTX MMA supports tileN=64, tileK=32, tileM>0"
   require (sc.sgM > 0) "PTX MMA requires positive warp row count"

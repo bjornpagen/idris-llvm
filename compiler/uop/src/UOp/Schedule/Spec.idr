@@ -159,48 +159,6 @@ hwProfileForTarget t =
     BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
 
 public export
-data KernelKind
-  = KGemm
-  | KGemvBatch1
-  | KGemmBiasRelu
-  | KOnlineSoftmax
-  | KLayerNorm
-  | KFlashAttentionTile
-
-public export
-allKernelKinds : List KernelKind
-allKernelKinds =
-  [ KGemm
-  , KGemvBatch1
-  , KGemmBiasRelu
-  , KOnlineSoftmax
-  , KLayerNorm
-  , KFlashAttentionTile
-  ]
-
-public export
-kernelKindCode : KernelKind -> Nat
-kernelKindCode KGemm               = 0
-kernelKindCode KGemvBatch1         = 1
-kernelKindCode KGemmBiasRelu       = 2
-kernelKindCode KOnlineSoftmax      = 3
-kernelKindCode KLayerNorm          = 4
-kernelKindCode KFlashAttentionTile = 5
-
-public export
-Eq KernelKind where
-  a == b = kernelKindCode a == kernelKindCode b
-
-public export
-Show KernelKind where
-  show KGemm               = "GEMM(1024x1024x1024,f16)"
-  show KGemvBatch1         = "GEMV-b1(1x4096x4096,f16)"
-  show KGemmBiasRelu       = "GEMM+Bias+ReLU(512^3,f16)"
-  show KOnlineSoftmax      = "Online-Softmax(64x4096,f32)"
-  show KLayerNorm          = "LayerNorm(64x4096,f32)"
-  show KFlashAttentionTile = "FlashAttn-Tile(16x16x1024x64,f16)"
-
-public export
 tyElemBytes : Ty -> Nat
 tyElemBytes TBool        = 1
 tyElemBytes (TInt W8 _)  = 1

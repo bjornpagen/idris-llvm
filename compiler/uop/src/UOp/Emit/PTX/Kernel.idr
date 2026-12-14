@@ -75,41 +75,20 @@ validatePtxKernelHeader spec ig = do
   ensure (spec.sharedMemBytes <= sm86Limits.maxDynamicSharedBytes)
     ("kernel '" ++ spec.name ++ "' shared memory " ++ show spec.sharedMemBytes
      ++ " B exceeds sm_86 CTA limit (" ++ show sm86Limits.maxDynamicSharedBytes ++ " B)")
-  rootR <- maybe (Left ("kernel '" ++ spec.name ++ "' missing root region")) Right (findRgnM ig spec.body.root)
-  ensure (rootR.kind == RgnFnBody) ("kernel '" ++ spec.name ++ "' root region is not RgnFnBody")
-  (parsedParams, seenNames) <- checkParams 0 SS.empty spec.params rootR.args
-  impOut <- checkImplicitOut seenNames
-  Right (MkPtxKernelHeader spec.name gx gy gz
-                           spec.blockX spec.blockY spec.blockZ parsedParams impOut)
+  -- kernelBindings numbers the verified root parameters in order. The
+  -- synthetic result has a distinct name outside the p0, p1, ... sequence.
+  params <- parseSlots 0 spec.params
+  output <- if ig.hasImplicitOut then do
+              ty <- parsePtxScalarTy spec.body.retTy
+              let single = (gx,gy,gz) == (AxisConst 1, AxisConst 1, AxisConst 1)
+                           && launchBlockDims spec.launch == (1, 1, 1)
+              Right (Just (MkPtxImplicitOut ty (not single)))
+            else Right Nothing
+  Right (MkPtxKernelHeader spec.name gx gy gz spec.blockX spec.blockY spec.blockZ params output)
   where
-    checkParams : Nat -> SS.SortedSet String -> List KernelParam -> List BlockArg ->
-                  Either String (List PtxKernelParam, SS.SortedSet String)
-    checkParams _ seen [] [] = Right ([], seen)
-    checkParams idx seen (gp :: gps) (arg :: restArgs) = do
-      ensure (isValidPtxIdent gp.name)
-        ("invalid PTX parameter identifier '" ++ gp.name ++ "' in kernel '" ++ spec.name ++ "'")
-      ensure (not (SS.contains gp.name seen))
-        ("duplicate PTX parameter name '" ++ gp.name ++ "' in kernel '" ++ spec.name ++ "'")
-      ensure (gp.ty == arg.argTy)
-        ("param '" ++ gp.name ++ "' type mismatch: spec " ++ show gp.ty ++ " vs body " ++ show arg.argTy)
-      pty <- parsePtxParamTy gp.ty
-      (rest, seen') <- checkParams (S idx) (SS.insert gp.name seen) gps restArgs
-      Right (MkPtxKernelParam idx gp.name pty :: rest, seen')
-    checkParams _ _ _ _ = Left ("param list mismatch in kernel '" ++ spec.name ++ "'")
-
-    checkImplicitOut : SS.SortedSet String -> Either String (Maybe PtxImplicitOut)
-    checkImplicitOut seen =
-      if ig.hasImplicitOut then do
-        ensure (not (SS.contains "out_result" seen))
-          ("kernel '" ++ spec.name ++ "' param 'out_result' collides with implicit output buffer")
-        retSc <- parsePtxScalarTy spec.body.retTy
-        let single = launchGridRules spec.launch == (AxisConst 1, AxisConst 1, AxisConst 1)
-                     && launchBlockDims spec.launch == (1, 1, 1)
-        Right (Just (MkPtxImplicitOut retSc (not single)))
-      else do
-        ensure (spec.body.retTy == TUnit)
-          ("PTX kernel '" ++ spec.name ++ "' with output buffer param must return unit, got " ++ show spec.body.retTy)
-        Right Nothing
+    parseSlots : Nat -> List KernelParam -> Either String (List PtxKernelParam)
+    parseSlots _ [] = Right []
+    parseSlots i (p :: ps) = [| (MkPtxKernelParam i p.name <$> parsePtxParamTy p.ty) :: parseSlots (S i) ps |]
 
 isDynamic : GridAxisRule -> Bool
 isDynamic (AxisParamDiv _ _ _) = True

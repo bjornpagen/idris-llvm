@@ -176,13 +176,14 @@ mutual
         _ => findUnionClos rs params
 
       buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
-      buildLam h =
-        let (caps, captured) = prepCaptures (freeIndicesSet 1 sc) lenv in
+      buildLam h = do
+        source <- prepareLambdaBody lenv sc
+        let (caps, captured) = prepCaptures (freeIndicesSet 1 source) lenv
         bindL (pure (enterLambda (fcToLoc fc) h captured b0)) $ \(pIds, b1) =>
           let body : LocalVal -> List UOpId -> Core (Either FrontErr (UOpId, FnBuilder))
               body arg ids =
                 let inner = LCons {x} arg (remapCapsEnv caps ids lenv) in
-                bindL (cb.cbLowerTail fc inner sc (TargetSubReturn h.retTy) b1) $ \term =>
+                bindL (cb.cbLowerTail fc inner source (TargetSubReturn h.retTy) b1) $ \term =>
                   pure (finishBody (fcToLoc fc) term)
           in case (isErased rig, h.closBinder, pIds) of
             (True, ErasedBinder, ids) => body VErased ids
@@ -194,13 +195,14 @@ mutual
                    FnBuilder -> LowerM (UOpId, FnBuilder)
   lowerMemoDelay cb fc lenv tyTm argTm expTy b0 =
     let resTyAct = case expTy of TMemo inner => ok inner; _ => lowerTypeTerm fc (substStaticEnv lenv tyTm) in
-    bindL resTyAct $ \resTy =>
-      let (caps, captured) = prepCaptures (freeIndicesSet 0 argTm) lenv in
+    bindL resTyAct $ \resTy => do
+      source <- prepareStatic lenv argTm
+      let (caps, captured) = prepCaptures (freeIndicesSet 0 source) lenv
       bindL (pure (enterMemo (fcToLoc fc) resTy captured b0)) $ \(capParamUids, b1) =>
-      let innerEnv = remapCapsEnv caps capParamUids lenv
-      in bindL (cb.cbLowerTail fc innerEnv argTm (TargetSubReturn resTy) b1) $ \term =>
-         bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
-           coerceUnionVal fc mUid (TMemo resTy) expTy b4
+        let innerEnv = remapCapsEnv caps capParamUids lenv
+        in bindL (cb.cbLowerTail fc innerEnv source (TargetSubReturn resTy) b1) $ \term =>
+           bindL (pure (finishBody (fcToLoc fc) term)) $ \(mUid, b4) =>
+             coerceUnionVal fc mUid (TMemo resTy) expTy b4
 
   lowerApp : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> List (Term vars) -> Ty ->
              FnBuilder -> LowerM (UOpId, FnBuilder)

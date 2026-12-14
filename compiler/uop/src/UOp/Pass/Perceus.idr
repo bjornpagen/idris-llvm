@@ -566,77 +566,131 @@ materializeFnST fg nTbl rTbl newVec = do
   ns' <- toListSTVec outNodes; rs' <- toListSTVec outRgns
   pure ({ nodes := ns', regions := rs' } fg)
 
--- 3. Dead-parameter stripping in Linear.ST
+0 sameNat : (a,b : Nat) -> (a == b) = True -> a = b
+sameNat Z Z _ = Refl
+sameNat (S a) (S b) p = cong S (sameNat a b p)
+sameNat Z (S _) Refl impossible
+sameNat (S _) Z Refl impossible
 
-totalModuleParams : List FnGraph -> Nat
-totalModuleParams [] = 0
-totalModuleParams (fg :: rest) = fg.paramCount + totalModuleParams rest
+-- 3. Each occurrence keeps its formal alive until its exact receiving slot
+-- disappears. A forwarding cycle with no initial deletion stays intact.
+record Formals (0 ds : Demands) where
+  constructor Slots
+  first, arity : Nat
+  args : List BlockArg
+  0 ownerGraph : FnGraph
+  0 removable : canStripParams ds ownerGraph.fnName = True
+  0 root : ownerGraph.rootArgs = Just args
+  0 owned : all (\a => a.argMode == Owned) args = True
+  0 width : arity = length args
 
-filterByMask : List Bool -> List a -> List a
-filterByMask [] _ = []
-filterByMask _ [] = []
-filterByMask (True :: ks) (x :: xs) = x :: filterByMask ks xs
-filterByMask (False :: ks) (_ :: xs) = filterByMask ks xs
+indexFormals : (ds : Demands) -> (StrMap (Formals ds), Nat)
+indexFormals ds = foldl add (smEmpty, 0) (demandProgram ds).fns
+  where
+    add : (StrMap (Formals ds), Nat) -> FnGraph -> (StrMap (Formals ds), Nat)
+    add acc@(names, next) f with (canStripParams ds f.fnName) proof ok
+      _ | False = acc
+      _ | True with (f.rootArgs) proof found
+        _ | Just (x :: xs) with (all (\a => a.argMode == Owned) (x :: xs)) proof own
+          _ | True = let row = Slots next (length (x :: xs)) (x :: xs) f ok found own Refl
+                     in (smInsert f.fnName row names, next + row.arity)
+          _ | False = acc
+        _ | _ = acc
 
-updateRegionInList : RegionNode -> List RegionNode -> List RegionNode
-updateRegionInList rn [] = [rn]
-updateRegionInList rn (x :: xs) = if x.rgnId == rn.rgnId then rn :: xs else x :: updateRegionInList rn xs
+-- One positional projection for the root and every direct transfer.
+-- Unchanged suffixes need neither a mask nor a fresh list.
+data Projection : Nat -> Type where
+  Rest : Projection n
+  Save : Projection n -> Projection (S n)
+  Omit : Projection n -> Projection (S n)
+
+project : (xs : List a) -> Projection (length xs) -> List a
+project xs Rest = xs
+project (x :: xs) (Save ps) = x :: project xs ps
+project (_ :: xs) (Omit ps) = project xs ps
+
+projections : STWorklist s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs))
+projections _ _ [] = pure Rest
+projections dead i (_ :: xs) = do
+  more <- projections dead (S i) xs
+  if !(isVisited dead i) then pure (Omit more)
+    else pure (case more of Rest => Rest; _ => Save more)
+
+MaskTable : Type
+MaskTable = StrMap (k ** Projection k)
+
+select : MaskTable -> String -> (xs : List a) -> Maybe (List a)
+select masks name xs = case smLookup name masks of
+  Just (n ** ps) => applyAt n ps
+  Nothing => Nothing
+  where
+    applyAt : (n : Nat) -> Projection n -> Maybe (List a)
+    applyAt n ps with (n == length xs) proof eq
+      _ | True = Just (project xs (replace {p=Projection} (sameNat n (length xs) eq) ps))
+      _ | False = Nothing
+
+-- Only operands of linked direct transfers may disappear. Other uses keep
+-- their full count, including captures, ordered effects and explicit drops.
+usesOf : StrMap (Formals d) -> STIdTable s Nat -> STNatMap s (List Nat) -> FnGraph -> ST s ()
+usesOf names uses callers f = do
+  Just root <- pure (smLookup f.fnName names) | Nothing => pure ()
+  ids <- newSTNatMap root.arity
+  _ <- foldListST (\k, a => do insertNatMap ids a.argId k; pure (S k)) root.first root.args
+  forEachST f.nodes $ \n => do
+    let dst = do
+          callee <- directCallee n
+          target <- smLookup callee names
+          if length n.src == target.arity then Just target.first else Nothing
+    _ <- foldListST (\pos, u => do
+      Just k <- lookupNatMap ids u | Nothing => pure (map S pos)
+      modifyIdTable uses k S
+      whenJustST pos (\j => consNatMap callers j k)
+      pure (map S pos)) dst n.src
+    pure ()
 
 prepareCalls : Demands -> UIRModule
 prepareCalls demands =
-  let mod = demandProgram demands
-  in if isNil mod.fns then mod
-  else runST (\s => do
-    fnsRef <- newSTRef {s} mod.fns
-    whileFuelST (S (totalModuleParams mod.fns)) $ do
-      curFns <- readSTRef fnsRef
-      strippedRef <- newSTRef (the (StrMap (Nat, List Bool)) smEmpty)
-      changedRef <- newSTRef False; outFns <- newSTVec (length curFns)
-      -- Keep declared borrowing and uniqueness contracts intact at every call.
-      forEachST curFns (\fg => case candidate fg of
-          Nothing => do _ <- pushSTVec outFns fg; pure ()
-          Just root => do
-            let nCap = definitionCapacity fg
-            usedBs <- newSTBitSet nCap
-            forEachST fg.nodes (\nd => forEachST nd.src (setBitST usedBs))
-            let arity = length root.args
-            kVec <- newSTVec arity; allK <- newSTRef True
-            forEachST root.args (\a => do
-              keep <- testBitST usedBs a.argId
-              unlessST keep (writeSTRef allK False)
-              _ <- pushSTVec kVec keep; pure ())
-            ak <- readSTRef allK
-            ifST ak (do _ <- pushSTVec outFns fg; pure ()) $ do
-              keep <- toListSTVec kVec
-              let stripped = { args $= filterByMask keep } root
-              let fg' = { regions := updateRegionInList stripped fg.regions } fg
-              _ <- pushSTVec outFns fg'
-              modifySTRef strippedRef (smInsert fg.fnName (arity, keep))
-              writeSTRef changedRef True)
-      ch <- readSTRef changedRef
-      ifST (not ch) (pure False) $ do
-        sm <- readSTRef strippedRef; fns1 <- toListSTVec outFns
-        writeSTRef fnsRef (map (\fg => { nodes := map (stripNode sm) fg.nodes } fg) fns1)
-        pure True
-    fns' <- readSTRef fnsRef
-    pure ({ fns := fns' } mod))
+  let m = demandProgram demands
+      (names, count) = indexFormals demands
+  in runST (\s => do
+    uses <- newSTIdTable {s} count Z
+    callers <- newSTNatMap count
+    forEachST m.fns (usesOf names uses callers)
+    dead <- newVisitWorklist count
+    forRangeST 0 count (\k => do
+      Just 0 <- readIdTable uses k | _ => pure ()
+      _ <- pushWorklist dead k; pure ())
+    drainVisitOnce dead $ \j => do
+      edges <- lookupNatMapOr callers j []
+      forEachST edges $ \k => do
+        Just (S n) <- readIdTable uses k | _ => pure ()
+        writeIdTable uses k n
+        whenST (n == 0) (do _ <- pushWorklist dead k; pure ())
+    masks <- collect dead names smEmpty
+    case masks of
+      SME => pure m
+      _ => pure ({ fns $= map (projectCalls masks) } m))
   where
-    candidate : FnGraph -> Maybe RegionNode
-    candidate g =
-      if not (canStripParams demands g.fnName) then Nothing else do
-        root <- fastRootRegion g
-        if not (null root.args) && all (\a => a.argMode == Owned) root.args then Just root else Nothing
+    collect : STWorklist s VisitOnce -> StrMap (Formals demands) -> MaskTable -> ST s MaskTable
+    collect dead SME acc = pure acc
+    collect dead (SMT _ l name slot r) acc = do
+      masks <- collect dead l acc
+      ps <- projections dead slot.first slot.args
+      collect dead r $ case ps of
+        Rest => masks
+        _ => smInsert name (slot.arity ** replace {p=Projection} (sym slot.width) ps) masks
 
-    stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
-    stripNode sm nd = case nd.instr of
-      InstCall nm => strip nm
-      InstTailCall nm => strip nm
-      _ => nd
+    projectCalls : MaskTable -> FnGraph -> FnGraph
+    projectCalls masks f = { nodes $= map strip, regions $= map binders } f
       where
-        strip : String -> UOpNode
-        strip nm = case smLookup nm sm of
-          Just (kLen, keep) => if length nd.src == kLen then retargetCall nd nm (filterByMask keep nd.src) else nd
-          Nothing => nd
+        binders : RegionNode -> RegionNode
+        binders r = if r.rgnId /= f.root then r else
+          maybe r (\xs => { args := xs } r) (select masks f.fnName r.args)
+        strip : UOpNode -> UOpNode
+        strip n = fromMaybe n $ do
+          name <- directCallee n
+          xs <- select masks name n.src
+          pure (retargetCall n name xs)
 
 public export
 eliminateDeadParams : UIRModule -> UIRModule
@@ -760,12 +814,6 @@ data Visits : Exposure -> (RegionId -> RegionId) -> Type where
 0 Separated : Exposure -> Exposure -> Type
 Separated x y = {trace : RegionId -> RegionId} -> Visits x trace -> Visits y trace -> Void
 
-0 sameArm : (a,b : Nat) -> (a == b) = True -> a = b
-sameArm Z Z _ = Refl
-sameArm (S a) (S b) p = cong S (sameArm a b p)
-sameArm Z (S _) Refl impossible
-sameArm (S _) Z Refl impossible
-
 0 diverged : (a,b : Nat) -> (a /= b) = True -> p = q ->
              Separated (Choice p a xs) (Choice q b ys)
 diverged a b different Refl (Follow left _) (Follow right _) =
@@ -782,7 +830,7 @@ overlap : (x, y : Exposure) -> Conflict x y
 overlap (Choice p a xs) (Choice q b ys) with (p == q) proof same
   _ | False = Possible
   _ | True with (a /= b) proof different
-    _ | True = Apart (diverged a b different (sameArm p q same))
+    _ | True = Apart (diverged a b different (sameNat p q same))
     _ | False = case overlap xs ys of
       Apart separate => Apart (deeper separate)
       Possible => Possible
@@ -832,7 +880,7 @@ common (Choice p a xs) (Choice q b ys) with (p == q) proof sameSource
   _ | True with (a == b) proof same
     _ | True = let CoversBoth z left right = common xs ys in
                CoversBoth (Choice p a z) (liftPath Refl Refl left)
-                 (liftPath (sameArm p q sameSource) (sameArm a b same) right)
+                 (liftPath (sameNat p q sameSource) (sameNat a b same) right)
     _ | False = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 
@@ -896,7 +944,7 @@ history r path = findOn path id
     findOn : (xs : List RegionId) -> (0 embed : Elem r xs -> Elem r path) -> History r path
     findOn [] _ = Unavailable
     findOn (a :: xs) embed with (r == a) proof eq
-      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (sameArm r a eq)) Here))
+      _ | True = Earlier (embed (replace {p = \v => Elem v (a :: xs)} (sym (sameNat r a eq)) Here))
       _ | False = findOn xs (embed . There)
 
 0 noSibling : (r : RegionId) -> (path : List RegionId) -> Not (Elem r path) ->

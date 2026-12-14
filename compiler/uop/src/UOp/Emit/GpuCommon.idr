@@ -355,32 +355,12 @@ record CheckedContraction where
   kind          : CheckedContractionKind
   rhsStorage    : CheckedRhsStorage
   inputRounding : MmaInputRounding
+  accumulation  : MmaAccumPolicy
 
 ||| Authoritative checked schedule (convenience projection over `valid.sched`).
 public export
 (.sched) : CheckedContraction -> ContractionSchedule
 (.sched) c = c.valid.sched
-
-||| True iff RHS is stored transposed `[N, K]` (derived once from `rhsStorage`).
-public export
-(.rhsTrans) : CheckedContraction -> Bool
-(.rhsTrans) c =
-  case c.rhsStorage of
-    CheckedRhsStrided tr _ => tr
-    CheckedRhsBlockedN _   => False
-
-public export
-Eq CheckedContraction where
-  a == b = a.desc == b.desc
-        && a.sched == b.sched
-        && a.rows == b.rows
-        && a.cols == b.cols
-        && a.inner == b.inner
-        && a.lhsStride == b.lhsStride
-        && a.outStride == b.outStride
-        && a.kind == b.kind
-        && a.rhsStorage == b.rhsStorage
-        && a.inputRounding == b.inputRounding
 
 ||| Maximum 32-bit unsigned GPU grid/thread coordinate (`2^32 - 1`).
 public export
@@ -700,7 +680,7 @@ checkFootprint env (OnTrips trips u access) = do
       checkSpan env port "GPU backing" t (S (cast hi))
 
 data LaunchStorage
-  = ArrayDomains ArrayFootprint
+  = ArrayDomains ArrayKernel
   | ProductDomains VerifiedContraction DenseBounds ProductColumns
   | DirectDomains (List (Nat, Ty, StorageDomain)) (List Footprint)
 
@@ -1063,15 +1043,6 @@ rootParamIdM ig rootR slot = do
   r <- findRgnM ig rootR
   map (.argId) (listNth slot r.args)
 
-public export
-hasAluInRgn : IndexedGraph -> List UOpNode -> RegionId -> AluOp -> Bool
-hasAluInRgn _ nodes rid aop =
-  any (\n => n.home == rid && n.instr == InstAlu aop) nodes
-
-public export
-hasAluAnywhere : List UOpNode -> AluOp -> Bool
-hasAluAnywhere nodes aop = any (\n => n.instr == InstAlu aop) nodes
-
 -- The inventory need not be topological. Resolve each parent once and
 -- keep the shared view descriptors for planning and both emitters.
 indexViews : IndexedGraph -> List UOpNode -> Maybe (SM.SortedMap UOpId StridedView)
@@ -1102,31 +1073,6 @@ gpuExpression n = case n.instr of
   InstArrayView _ => True
   InstArrayIndex => True
   _ => opRole n.op == RolePure
-
-public export
-record ParamGroups where
-  constructor MkParamGroups
-  roBufs   : List Nat
-  outBuf   : Maybe Nat
-  iScalars : List Nat
-  fScalars : List Nat
-
-public export
-classifyParams : List KernelParam -> ParamGroups
-classifyParams ps = go 0 ps [] Nothing [] []
-  where
-    go : Nat -> List KernelParam -> List Nat -> Maybe Nat -> List Nat -> List Nat -> ParamGroups
-    go _ [] ro ob is fs = MkParamGroups (reverse ro) ob (reverse is) (reverse fs)
-    go i (p :: rest) ro ob is fs =
-      if isArrayTy p.ty then
-        case (p.access, ob) of
-          (ParamReadWrite, Nothing) => go (S i) rest ro (Just i) is fs
-          _                         => go (S i) rest (i :: ro) ob is fs
-      else case p.ty of
-        TInt _ _ => go (S i) rest ro ob (i :: is) fs
-        t        => if isFloatTy t
-                      then go (S i) rest ro ob is (i :: fs)
-                      else go (S i) rest ro ob is fs
 
 ||| Preserve zero while rejecting an unresolvable grid axis.
 export
@@ -1490,6 +1436,7 @@ scheduleMma : (hw : HwProfile) -> IndexedGraph -> (vc : VerifiedContraction) ->
 scheduleMma hw ig vc vs = do
   let d = vc.desc
   guard (isNothing d.rowOffSlot)
+  accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
   m   <- constI64InMap ig.nodeMap vc.mExtent
   n   <- constI64InMap ig.nodeMap vc.nExtent
   k   <- constI64InMap ig.nodeMap vc.kExtent
@@ -1502,7 +1449,7 @@ scheduleMma hw ig vc vs = do
       guard (ldB > 0)
       pure (CheckedRhsStrided tr (cast ldB))
     RhsBlockedN bn => do
-      guard (bn > 0)
+      guard (bn > 0 && bn == vs.sched.tileN)
       pure (CheckedRhsBlockedN bn)
   kind <- case vc.form of
     FormDenseSingle => do
@@ -1522,7 +1469,7 @@ scheduleMma hw ig vc vs = do
     FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chunkContract => do
       nc <- constI64InMap ig.nodeMap numChunksNd
       cc <- constI64InMap ig.nodeMap chunkColsNd
-      guard (nc <= cast maxGpuUint32 && ldC == nc)
+      guard (nc > 0 && cc > 0 && nc <= cast maxGpuUint32 && ldC == nc)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
@@ -1541,7 +1488,6 @@ scheduleMma hw ig vc vs = do
       -- Lanes form their coordinates before applying the edge predicate.
       guard (alignUpNat (cast m) sc.tileM <= maxGpuUint32 &&
              alignUpNat (cast n) sc.tileN <= maxGpuUint32)
-      accPolicy <- resolveMmaAccumPolicy d.accTy d.fpContract
       guard (case accPolicy of
                AccExactF32        => True
                AccWidenedF16ToF32 => True
@@ -1568,7 +1514,7 @@ scheduleMma hw ig vc vs = do
       guard (ldA == k && ldC == n)
       guard (mod k 8 == 0 && mod n 8 == 0)
     _ => Nothing
-  pure (MkCheckedContraction hw vc.desc vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding)
+  pure (MkCheckedContraction hw vc.desc vs (cast m) (cast n) (cast k) (cast ldA) (cast ldC) kind rhsStor vc.inputRounding accPolicy)
 
 -- Loop and unroll axes run inside a thread. Counting them as grid axes
 -- makes multiple threads execute the same stores.
@@ -1723,7 +1669,6 @@ productStorage fg ig launch vc direct = do
   let bound = resolveGridExtent ig fg.root (S (length fg.nodes))
       borrowed = \i => do (t, Borrow) <- nthList i fg.params | _ => Nothing
                           pure (i, arrayElemTy t)
-  guard (productRoles fg vc.desc)
   -- The verified single-product form already checked these same bounds
   -- during classification. Rebind the dynamic operands only at launch.
   Left _ <- pure direct | Right b => pure (ProductDomains vc b SameWidth)
@@ -1795,7 +1740,7 @@ extractGpuKernelFromFn kernel = do
   -- The mapping identifies independent axes. The checked domains prove
   -- row separation and backing spans once the actual pitches are bound.
   storage <- case kernelForm kernel of
-    ArrayForm op => pure (ArrayDomains op.storage)
+    ArrayForm op => pure (ArrayDomains op)
     ProductForm vc _ direct => productStorage fg indexed lm vc direct
     OtherForm _ => do
       traverse_ fitsOutput domains

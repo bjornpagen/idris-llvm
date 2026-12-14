@@ -83,16 +83,6 @@ accZeroInit : MmaAccFmt -> String
 accZeroInit AccF32 = "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)"
 accZeroInit AccF16 = "make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h))"
 
-public export
-mmaInputFmtFor : MetalTier -> Ty -> Ty -> MmaInputFmt
-mmaInputFmtFor tier aTy bTy =
-  let aEl = arrayElemTy aTy
-      bEl = arrayElemTy bTy
-  in if aEl == TBF16 || bEl == TBF16 then
-       case tier of GpuMetalM2 => FmtBf16Widen; GpuMetalM6 => FmtBf16Native
-     else if aEl == TF16 && bEl == TF16 then FmtF16
-     else FmtF32
-
 ||| Closed output element format for Metal MMA epilogue stores (eliminates
 ||| string comparisons downstream and makes invalid vector store types unrepresentable).
 data MmaOutFmt = OutF32 | OutF16 | OutBF16
@@ -206,10 +196,8 @@ rhsSlicesOf (KindDenseSingle _)          = [MkRhsSlice "acc" 0]
 rhsSlicesOf (KindGateUpGeGlu upOff _ _)  = [MkRhsSlice "accG" 0, MkRhsSlice "accU" upOff]
 rhsSlicesOf (KindOnlineVocabStage1 _)    = [MkRhsSlice "acc" 0]
 
-||| Boundary-validated Metal MMA plan parsed once from `CheckedContraction`.
-||| All buffer slots, element formats, accumulator precision policy, layout,
-||| strides, rounding, and alignment predicates are verified here so downstream
-||| emitters never re-check or compare type strings.
+||| Metal rendering of the admitted tile, with its argument bindings and
+||| the pair-load alignment implied by each pitch.
 record MetalMmaPlanInfo where
   constructor MkMetalMmaPlanInfo
   contr       : CheckedContraction
@@ -217,7 +205,6 @@ record MetalMmaPlanInfo where
   pB          : KernelParam
   pC          : KernelParam
   inFmt       : MmaInputFmt
-  accumPolicy : MmaAccumPolicy
   accFmt      : MmaAccFmt
   rhsLay      : RhsLayout
   rhsStride   : Nat
@@ -249,18 +236,6 @@ parseOutFmt TF16  = Right OutF16
 parseOutFmt TBF16 = Right OutBF16
 parseOutFmt ty    = Left ("unsupported Metal MMA output element type: " ++ show ty)
 
-parseAccumPolicy : Ty -> FpContract -> Either String (MmaAccumPolicy, MmaAccFmt)
-parseAccumPolicy accTy fp =
-  case resolveMmaAccumPolicy accTy fp of
-    Nothing                 =>
-      Left ("Metal MMA unsupported accumulation element type: " ++ show accTy)
-    Just AccExactF32        => Right (AccExactF32, AccF32)
-    Just AccWidenedF16ToF32 =>
-      if fp.allowAccWiden
-        then Right (AccWidenedF16ToF32, AccF32)
-        else Left "Metal MMA AccWidenedF16ToF32 requires explicit fpContract.allowAccWiden"
-    Just AccExactF16        => Right (AccExactF16, AccF16)
-
 parseDenseStoreMode : MmaAccFmt -> MmaOutFmt -> Bool -> Either String DenseStoreMode
 parseDenseStoreMode AccF32 OutF32  _       = Right (StoreDirectNative OutF32)
 parseDenseStoreMode AccF32 OutF16  evenOut = Right (StoreNarrowFromF32 OutF16 evenOut)
@@ -270,157 +245,43 @@ parseDenseStoreMode AccF16 outFmt  _       =
   Left ("Metal MMA AccExactF16 requires OutF16 output (got " ++ show outFmt
         ++ "); never silently widens to FP32")
 
-epilogueMatchesKind : CheckedContractionKind -> ContractionEpilogue -> Bool
-epilogueMatchesKind CkDenseSingle                         CEpiNone                           = True
-epilogueMatchesKind (CkGateUpGeGlu _)                     CEpiGeGluHalf                      = True
-epilogueMatchesKind (CkOnlineVocabStage1 _ _ _ _ _ _ _ _ _) (CEpiSoftcapOnlineVocab _ _ _ _ _) = True
-epilogueMatchesKind _                                     _                                  = False
+-- The checked tile carries its exact storage pitch and accumulation policy.
+-- Only the load width and Metal-specific output representation remain.
+rhsLayout : CheckedContraction -> ParsedRhs
+rhsLayout m = case m.rhsStorage of
+  CheckedRhsBlockedN bn => MkParsedRhs (RhsBlockedN bn) bn (natMod bn 2 == 0)
+  CheckedRhsStrided trans pitch =>
+    let aligned = case m.kind of
+          CkGateUpGeGlu offset => natMod offset 2 == 0
+          _ => True
+    in MkParsedRhs (if trans then RhsTransposed else RhsNormal) pitch
+                   (not trans && natMod pitch 2 == 0 && aligned)
 
-rhsRequiredStride : Bool -> CheckedContraction -> Nat
-rhsRequiredStride True  m = m.inner
-rhsRequiredStride False m =
-  case m.kind of
-    CkDenseSingle                       => m.cols
-    CkGateUpGeGlu upOf                  => upOf + m.cols
-    CkOnlineVocabStage1 _ _ _ _ _ _ _ _ _ => m.cols
-
-parseRhsLayout : ContractionSchedule -> CheckedContraction -> Either String ParsedRhs
-parseRhsLayout tc m =
-  case m.rhsStorage of
-    CheckedRhsStrided trans ldB => do
-      require (trans == reprIsTransposed m.desc.rhs.repr)
-        "Metal MMA RHS storage transpose flag contradicts operand descriptor"
-      require (ldB >= rhsRequiredStride trans m)
-        "Metal MMA RHS stride must cover matrix extent"
-      let lay   = if trans then RhsTransposed else RhsNormal
-          upAln = case m.kind of
-                    CkGateUpGeGlu upOf => natMod upOf 2 == 0
-                    _                  => True
-          alnB  = not trans && natMod ldB 2 == 0 && upAln
-      Right (MkParsedRhs lay ldB alnB)
-    CheckedRhsBlockedN bn => do
-      require (bn > 0 && bn == tc.tileN)
-        "Metal MMA blocked-N RHS requires positive block width equal to tileN"
-      require (case m.kind of
-                 CkGateUpGeGlu upOf => natMod upOf bn == 0
-                 _                  => True)
-        "Metal MMA blocked-N RHS requires GateUp slice offset to be a multiple of block width"
-      Right (MkParsedRhs (RhsBlockedN bn) bn True)
-
-isValidMaskElem : Ty -> Bool
-isValidMaskElem (TInt W8 Unsigned) = True
-isValidMaskElem (TInt W32 Signed)  = True
-isValidMaskElem _                  = False
-
-parseRwArrayParam : GpuKernelSpec -> Nat -> Ty -> String -> Either String KernelParam
-parseRwArrayParam spec slot expectedTy label = do
-  p <- paramAt spec slot
-  require (isArrayTy p.ty && p.access == ParamReadWrite)
-    ("Metal MMA " ++ label ++ " must be a read_write device array")
-  require (arrayElemTy p.ty == expectedTy)
-    ("Metal MMA " ++ label ++ " element type mismatch: expected " ++ show expectedTy ++ ", got " ++ show (arrayElemTy p.ty))
-  Right p
-
-parseScalarF32Param : GpuKernelSpec -> Nat -> String -> Either String KernelParam
-parseScalarF32Param spec slot label = do
-  p <- paramAt spec slot
-  require (not (isArrayTy p.ty) && p.ty == TF32)
-    ("Metal MMA " ++ label ++ " must be a scalar TF32 parameter")
-  Right p
-
-parseOptionalMaskParam : GpuKernelSpec -> Maybe Nat -> Either String (Maybe KernelParam)
-parseOptionalMaskParam _    Nothing     = Right Nothing
-parseOptionalMaskParam spec (Just slot) = do
-  p <- paramAt spec slot
-  require (isArrayTy p.ty && p.access == ParamReadOnly && isValidMaskElem (arrayElemTy p.ty))
-    "Metal MMA online vocab mask must be a read_only uchar or int device array"
-  Right (Just p)
-
-parseKindPlan : GpuKernelSpec -> ContractionSchedule -> CheckedContraction -> KernelParam -> Ty ->
-                MmaAccFmt -> Either String MmaKindPlan
-parseKindPlan spec tc m pC cEl accFmt =
-  let aIdx = m.desc.lhs.bufSlot
-      bIdx = m.desc.rhs.bufSlot
-      cIdx = m.desc.outBufSlot
-  in case m.kind of
-       CkDenseSingle => do
-         require (m.outStride >= m.cols) "Metal MMA output stride must cover matrix columns"
-         outFmt    <- parseOutFmt cEl
-         storeMode <- parseDenseStoreMode accFmt outFmt (natMod m.outStride 2 == 0)
-         Right (KindDenseSingle storeMode)
-       CkGateUpGeGlu upOff => do
-         require (accFmt == AccF32)
-           "Metal MMA AccExactF16 is only supported for dense single contractions (GateUp+GeGLU requires FP32 accumulation)"
-         require (m.outStride >= m.cols) "Metal MMA output stride must cover matrix columns"
-         outFmt <- parseOutFmt cEl
-         Right (KindGateUpGeGlu upOff outFmt (natMod m.outStride 2 == 0))
-       CkOnlineVocabStage1 numChunks chunkCols invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkContract => do
-         require (accFmt == AccF32)
-           "Metal MMA AccExactF16 is only supported for dense single contractions (online vocab stage-1 requires FP32 accumulation)"
-         require (numChunks > 0 && chunkCols > 0 && m.outStride == numChunks)
-           "Metal online vocab stage-1 requires positive chunks and one output per chunk"
-         require (m.cols <= 2147483647) "Metal online vocab stage-1 requires dim_n <= INT32_MAX"
-         require (tc.tileM == 64 && tc.tileN == 64 && tc.sgM == 2 && tc.sgN == 2)
-           "Metal online vocab stage-1 requires 64x64 tile with 2x2 simdgroups"
-         require (cEl == TF32) "Metal online vocab stage-1 partMax must be TF32"
-         pSum   <- parseRwArrayParam spec partSumSlot TF32 "partSum"
-         pW     <- parseRwArrayParam spec partWSlot TF32 "partW"
-         pArgmx <- parseRwArrayParam spec partArgmaxSlot (TInt W32 Signed) "partArgmax"
-         pInvT  <- parseScalarF32Param spec invTempSlot "invTemp"
-         pScap  <- parseScalarF32Param spec softcapSlot "softcap"
-         pMask  <- parseOptionalMaskParam spec maskSlot
-         require (cIdx /= partSumSlot && cIdx /= partWSlot && cIdx /= partArgmaxSlot
-                  && partSumSlot /= partWSlot && partSumSlot /= partArgmaxSlot && partWSlot /= partArgmaxSlot)
-           "Metal online vocab stage-1 output buffers must be distinct"
-         let inSlots  = aIdx :: bIdx :: maybe [] (\ms => [ms]) maskSlot
-             outSlots = [cIdx, partSumSlot, partWSlot, partArgmaxSlot]
-         require (all (\o => not (elem o inSlots)) outSlots)
-           "Metal online vocab stage-1 output buffers cannot alias input buffers"
-         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks chunkCols (formBFmaModeOf chunkContract.allowFma) pInvT pScap pMask pC pSum pW pArgmx))
-
-parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> CheckedContraction ->
-                    Either String MetalMmaPlanInfo
-parseMetalMmaPlan cfg spec ig m = do
-  let tc   = m.sched
-      aIdx = m.desc.lhs.bufSlot
-      bIdx = m.desc.rhs.bufSlot
-      cIdx = m.desc.outBufSlot
-  require (tc.tileKind == TileSimdgroupMma) "Metal MMA requires TileSimdgroupMma"
-  require (fpContractAllowsMma m.desc.fpContract)
-    ("Metal MMA requires both allowFma and allowReassoc (got "
-     ++ fpContractName m.desc.fpContract ++ ")")
-  require (epilogueMatchesKind m.kind m.desc.epilogue) "Metal MMA contraction kind does not match epilogue"
-  require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "Metal MMA requires AddrDirect operands"
-  require (not (reprIsTransposed m.desc.lhs.repr)) "Metal MMA does not support transposed LHS operand"
-  (accumPolicy, accFmt) <- parseAccumPolicy m.desc.accTy m.desc.fpContract
-  require (tc.tileM > 0 && tc.tileN > 0 && tc.tileK > 0 && tc.sgM > 0 && tc.sgN > 0)
-    "Metal MMA requires positive tile and simdgroup dimensions"
-  require (tc.tileM >= tc.sgM * 8 && natMod tc.tileM (tc.sgM * 8) == 0
-           && tc.tileN >= tc.sgN * 8 && natMod tc.tileN (tc.sgN * 8) == 0
-           && natMod tc.tileK 8 == 0)
-    "Metal MMA tile dimensions must be positive multiples of 8x8 simdgroup tiles"
-  require (m.rows > 0 && m.cols > 0 && m.inner > 0) "Metal MMA requires positive matrix extents"
-  require (m.lhsStride >= m.inner) "Metal MMA LHS stride must cover inner dimension"
-  require (not ig.hasImplicitOut) "Metal MMA expects an explicit read-write output buffer"
-  require (cIdx /= aIdx && cIdx /= bIdx) "Metal MMA output buffer cannot alias input buffer"
-  pA <- paramAt spec aIdx
-  pB <- paramAt spec bIdx
-  pC <- paramAt spec cIdx
-  require (isArrayTy pA.ty && isArrayTy pB.ty && isArrayTy pC.ty) "Metal MMA operands must be device arrays"
-  require (pC.access == ParamReadWrite) "Metal MMA output parameter must be read_write"
-  let aEl = arrayElemTy pA.ty
-      bEl = arrayElemTy pB.ty
-      cEl = arrayElemTy pC.ty
-  require (aEl == reprElemTy m.desc.lhs.repr && bEl == reprElemTy m.desc.rhs.repr && cEl == m.desc.outTy)
-    "Metal MMA parameter element types do not match contraction descriptor"
-  inFmt    <- parseInputFmt cfg.tier m.inputRounding aEl bEl
-  require (accFmt /= AccF16 || inFmt == FmtF16)
-    ("Metal MMA AccExactF16 requires FP16 inputs (got " ++ show inFmt
-     ++ "); never silently widens to FP32")
-  rhsInfo  <- parseRhsLayout tc m
-  kindPlan <- parseKindPlan spec tc m pC cEl accFmt
-  let alignedA = natMod m.lhsStride 2 == 0
-  Right (MkMetalMmaPlanInfo m pA pB pC inFmt accumPolicy accFmt rhsInfo.layout rhsInfo.strideVal alignedA rhsInfo.alignedB kindPlan)
+-- The verifier tied each operand slot to the matching read or store.
+-- Resolve the binding names in that same kernel, including all partials.
+parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> CheckedContraction -> Either String MetalMmaPlanInfo
+parseMetalMmaPlan cfg spec m = do
+  require (m.sched.tileKind == TileSimdgroupMma) "Metal MMA requires TileSimdgroupMma"
+  let param = paramAt spec
+      acc = case m.accumulation of AccExactF16 => AccF16; _ => AccF32
+      rhs = rhsLayout m
+      paired = natMod m.outStride 2 == 0
+  a <- param m.desc.lhs.bufSlot
+  b <- param m.desc.rhs.bufSlot
+  c <- param m.desc.outBufSlot
+  input <- parseInputFmt cfg.tier m.inputRounding (arrayElemTy a.ty) (arrayElemTy b.ty)
+  output <- parseOutFmt m.desc.outTy
+  kind <- case m.kind of
+    CkDenseSingle => KindDenseSingle <$> parseDenseStoreMode acc output paired
+    CkGateUpGeGlu off => Right (KindGateUpGeGlu off output paired)
+    CkOnlineVocabStage1 count width invT cap mask sum weight arg fp => do
+      let fma = formBFmaModeOf fp.allowFma
+      plan <- [| MkOnlineVocabStage1Plan (pure count) (pure width) (pure fma)
+                   (param invT) (param cap) (traverse param mask) (pure c)
+                   (param sum) (param weight) (param arg) |]
+      Right (KindOnlineVocabStage1 plan)
+  Right (MkMetalMmaPlanInfo m a b c input acc rhs.layout rhs.strideVal
+                            (natMod m.lhsStride 2 == 0) rhs.alignedB kind)
 
 -- 2. Format Helpers, Coordinates, and Inline Activation / Online Form-B Helpers
 
@@ -1146,7 +1007,7 @@ mmaContractComment plan =
   "// idris-mma-contract: in=" ++ show plan.inFmt
   ++ " acc=" ++ accMatTy plan.accFmt
   ++ " out=" ++ show (outFmtOf plan.kindPlan)
-  ++ " policy=" ++ show plan.accumPolicy
+  ++ " policy=" ++ show plan.contr.accumulation
   ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
   ++ case plan.contr.kind of
        CkOnlineVocabStage1 _ _ _ _ _ _ _ _ c => " chunk=" ++ fpContractName c
@@ -1157,7 +1018,7 @@ emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> MetalState -> Either S
 emitTensorMmaKernel cfg spec st0 = do
   let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
       ig = indexKernel spec
-  plan <- parseMetalMmaPlan cfg spec ig m
+  plan <- parseMetalMmaPlan cfg spec m
   let emitHdr : MetalState -> MetalState
       emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) (bindRootParams spec ig s))
   case cfg.mmaPlan of

@@ -392,6 +392,10 @@ public export
 prepareStatic : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> LocalEnv vars -> Term vars -> Core (Term vars)
 prepareStatic env = prepareStaticGo 0 env
 
+export
+prepareLambdaBody : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term (x :: vars) -> Core (Term (x :: vars))
+prepareLambdaBody = prepareStaticGo 1
+
 -- Count the pattern binders consumed by a definition, not the Pis in
 -- its result. Seeing a returned function does not imply it is free to
 -- construct. Only follow forwarding definitions whose single leaf builds

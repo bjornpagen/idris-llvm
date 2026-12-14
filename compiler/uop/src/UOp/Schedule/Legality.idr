@@ -210,7 +210,8 @@ contractionGeometry hw s =
   let staged = s.stageLhsSmem || s.stageRhsSmem
       divides : Nat -> Nat -> Bool
       divides d n = d > 0 && natMod n d == 0
-      mma = hw.isGpu && s.threadsX * s.threadsY == s.sgM * s.sgN * hw.warpWidth
+      mma = hw.isGpu && s.tileM > 0 && s.tileN > 0 && s.tileK > 0
+            && s.threadsX * s.threadsY == s.sgM * s.sgN * hw.warpWidth
             && divides (s.sgM * hw.mmaM) s.tileM && divides (s.sgN * hw.mmaN) s.tileN
             && divides hw.mmaK s.tileK
   in case s.tileKind of
