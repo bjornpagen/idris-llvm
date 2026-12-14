@@ -356,17 +356,40 @@ verifyAllFns trace fnGraphs imports mod =
                       else errs
                 in go ix (S n) details rest
 
+||| Only executable programs acquire the zero-argument IO wrapper. A library
+||| keeps the concrete parameters and return of its checked operation.
+public export
+data Entry = Program | Library Name (List Name)
+
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
 record Captures where
   constructor MkCaptures
   closures : IntMap (List Ty)
   delays : SortedMap Ty (List Ty)
+  -- A constructor loses its closure edges only if every occurrence stores
+  -- literal, empty environments. A parameter or a projection loses that
+  -- evidence, even if another allocation stores a lambda of the same type.
+  closed : Maybe (SortedMap (Nat, Nat) Bool)
+
+closureField : Ty -> Bool
+closureField (TClosure _) = True
+closureField _ = False
+
+-- Only scalar values and the runtime's leaf objects cannot supply new
+-- functional data. Unknown external products open the constructor set.
+leafResult : Ty -> Bool
+leafResult TBig = True
+leafResult TStr = True
+leafResult TBuilder = True
+leafResult TBuffer = True
+leafResult t = not (isManagedTy t)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
-checkMutableCycles trace fc sumInfos fns = do
-  caps <- foldlM collectFn (MkCaptures empty empty) fns
+checkMutableCycles : Entry -> Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles entry trace fc sumInfos fns = do
+  let origin = case entry of Program => Just SortedMap.empty; Library {} => Nothing
+  caps <- foldlM collectFn (MkCaptures empty empty origin) fns
   let fromFns = foldl (foldDefinitions (\a, _, t => mutParts a t)) (Seen.empty, []) fns
       (_, roots) = foldl (\acc, si => foldl (\a, c => foldl mutParts a c.fieldTys) acc si.ctors)
                          fromFns (values sumInfos)
@@ -377,19 +400,34 @@ checkMutableCycles trace fc sumInfos fns = do
       [] => Right acc
       envs =>
         let tys = foldDefinitions (\m, u, t => insert (cast u) t m) empty fg
-        in foldlM (collect tys) acc envs
+            closed = foldl recordLambda IntMap.empty envs
+        in foldlM (collect tys closed) acc envs
       where
+        recordLambda : IntMap UOpId -> UOpNode -> IntMap UOpId
+        recordLambda m nd = case nd.instr of
+          InstLambda {} => if isNil nd.src then insert (cast nd.nodeId) nd.nodeId m else m
+          _ => m
+
         hasEnv : UOpNode -> Bool
         hasEnv nd = case nd.instr of
           InstLambda {} => True
           InstMemoDelay {} => True
+          InstCon sid _ _ => isJust acc.closed && maybe False (any (any closureField . (.fieldTys)) . (.ctors)) (lookup (cast sid) sumInfos)
+          InstExtCall {} => not (leafResult nd.ty)
+          InstReuse {} => True
           _ => False
 
-        collect : IntMap Ty -> Captures -> UOpNode -> Either FrontErr Captures
-        collect tys acc nd = do
+        collect : IntMap Ty -> IntMap UOpId -> Captures -> UOpNode -> Either FrontErr Captures
+        collect tys closed acc nd = do
           Just fields <- pure (traverse (\u => lookup (cast u) tys) nd.src)
             | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
           case (nd.instr, nd.ty) of
+            (InstCon s k 0, TSum _) =>
+              let direct = all (\(u,t) => not (closureField t) || lookup (cast u) closed == Just u) (zip nd.src fields)
+                  add = \m => SortedMap.insert (s,k) (direct && SortedMap.lookup (s,k) m /= Just False) m
+              in Right ({ closed $= map add } acc)
+            (InstExtCall {}, _) => Right ({ closed := Nothing } acc)
+            (InstReuse {}, _) => Right ({ closed := Nothing } acc)
             (InstLambda cid _, TClosure sig) =>
               if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
               else Right ({ closures $= IntMap.insertWith (++) (cast cid) fields } acc)
@@ -419,8 +457,13 @@ checkMutableCycles trace fc sumInfos fns = do
     addCell acc@(seen, roots) t e =
       if Seen.contains t seen then acc else mutParts (Seen.insert t seen, t :: roots) e
 
+    kept : Captures -> CtorInfo -> List Ty
+    kept cc ci = case cc.closed >>= SortedMap.lookup (ci.ctorSum, ci.ctorId) of
+      Just True => filter (not . closureField) ci.fieldTys
+      _ => ci.fieldTys
+
     tyChildren : Captures -> Ty -> List Ty
-    tyChildren _  (TSum sid)     = maybe [] (concatMap (.fieldTys) . (.ctors)) (lookup (cast sid) sumInfos)
+    tyChildren cc (TSum sid)     = maybe [] (concatMap (kept cc) . (.ctors)) (lookup (cast sid) sumInfos)
     tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc.closures)
     tyChildren cc (TMemo e) = e :: fromMaybe [] (lookup e cc.delays)
     tyChildren _ t = parts t
@@ -461,11 +504,6 @@ findMain : Defs -> List Name -> Core (Maybe (Name, GlobalDef))
 findMain _ [] = pure Nothing
 findMain defs (cand :: rest) =
   maybe (findMain defs rest) (\gd => pure (Just (cand, gd))) !(lookupCtxtExact cand defs.gamma)
-
-||| Only executable programs acquire the zero-argument IO wrapper. A library
-||| keeps the concrete parameters and return of its checked operation.
-public export
-data Entry = Program | Library Name (List Name)
 
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
@@ -543,7 +581,7 @@ lowerModule entry mainMod doTrace imports = do
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute stFin.premiseSites (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles doTrace mainDef.location stFin.sumInfos allFns of
+          case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
             Right () => do
               let mod = MkUIRModule root allSums allFns
