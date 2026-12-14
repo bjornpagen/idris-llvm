@@ -8,7 +8,7 @@
 #[cfg(not(target_feature = "simd128"))]
 compile_error!("This runtime requires Memory64 and SIMD128");
 
-use crate::{frames, strings::Str};
+use crate::{frames, memory::buffer::Buffer, strings::Str};
 use core::{arch::wasm64, mem, ptr, slice, str};
 mod codec;
 pub(crate) mod integer;
@@ -276,21 +276,8 @@ fn reply_bytes(body: &[u8]) -> u32 {
     context(|c| c.reply(&n.to_le_bytes(), body))
 }
 
-// Only the byte count and payload cross the wire. The compiler checks
-// the private constructor layout before emitting a call to this codec.
-#[repr(C)]
-struct Buffer {
-    header: u64,
-    raw: *mut u64,
-    size: usize,
-}
-
-impl Buffer {
-    unsafe fn bytes<'a>(b: *const Self) -> &'a [u8] {
-        unsafe { slice::from_raw_parts((*b).raw.add(1).cast(), (*b).size) }
-    }
-}
-
+// The wire length is u32, so the header and payload fit in one
+// address-sized reservation even at the maximum encodable length.
 #[unsafe(no_mangle)]
 extern "C" fn idris_wasm_buffer() -> *mut Buffer {
     context(|c| {
@@ -298,28 +285,19 @@ extern "C" fn idris_wasm_buffer() -> *mut Buffer {
         let Some(src) = c.take(n) else {
             return ptr::null_mut();
         };
-        let (Some(raw), Some(cell)) = (c.cell(8 + n), c.cell(mem::size_of::<Buffer>())) else {
+        let Some(cell) = c.cell(mem::size_of::<Buffer>() + n) else {
             c.phase = Phase::Failed(EXHAUSTED);
             return ptr::null_mut();
         };
-        let raw = raw as *mut u64;
-        let b = cell as *mut Buffer;
-        unsafe {
-            raw.write(1);
-            ptr::copy_nonoverlapping(src as *const u8, raw.add(1).cast(), n);
-            b.write(Buffer {
-                header: 1,
-                raw,
-                size: n,
-            });
-        }
-        b
+        let cell = cell as *mut Buffer;
+        unsafe { Buffer::init(cell, src as *const u8, n) };
+        cell
     })
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_wasm_reply_buffer(b: *const Buffer) -> u32 {
-    reply_bytes(unsafe { Buffer::bytes(b) })
+    reply_bytes(unsafe { Buffer::payload(b) })
 }
 
 pub(crate) fn text(bytes: usize, scalars: usize) -> *mut Str {

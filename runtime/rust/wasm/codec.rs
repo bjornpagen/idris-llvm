@@ -6,6 +6,7 @@
 //! an input list nor a recursive data type consumes the native stack.
 
 use super::{EXHAUSTED, INVALID, Phase, Str, context, idris_wasm_text, idris_wasm_word};
+use crate::memory::buffer::Buffer;
 use alloc::vec::Vec;
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -163,7 +164,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                         let s = word as *const Str;
                         unsafe { slice::from_raw_parts(Str::data(s), (*s).bytes) }
                     } else {
-                        unsafe { super::Buffer::bytes(word as *const super::Buffer) }
+                        unsafe { Buffer::payload(word as *const Buffer) }
                     };
                     extend(
                         out,
