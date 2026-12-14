@@ -442,7 +442,6 @@ mutual
         emitExitVal ctx retMode inlineExit res
       InstGuard _ _ _ => emitGuard fc nd srcs >>= save
       InstCrash cc loc => emitCrashCall fc cc loc srcs >> emitUnreachable ctx
-      InstUnreachable _ => emitUnreachable ctx
       InstField _ _ _ => case srcs of
         [cell] => emitField ctx nd cell >>= save
         _ => recordError ctx.mod "invalid field projection"

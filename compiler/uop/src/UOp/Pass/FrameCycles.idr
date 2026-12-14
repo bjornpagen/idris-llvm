@@ -196,11 +196,11 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
       pure ())
   contArms <- toListSTVec contArmsVec
 
-  -- Default arm: trusted unreachable
   rDef  <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-  unrId <- appendFreshTermST dfgArena 0 TUnit rDef [] (InstUnreachable True)
+  failure <- appendFreshTermST dfgArena 0 TUnit rDef []
+               (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
   mRd   <- lookupRegionST dfgArena rDef
-  whenJustST mRd (\rd => putRegionST dfgArena ({ term := unrId } rd))
+  whenJustST mRd (\rd => putRegionST dfgArena ({ term := failure } rd))
 
   let allArms = (0, rSent) :: contArms
   swId <- appendFreshTermST dfgArena 0 TUnit 0 [dispatchTag top] (InstSwitch allArms rDef)

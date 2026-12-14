@@ -142,11 +142,10 @@ appendFreshStmtST arena flags ty home srcs ins {ok} = do
 
 public export
 appendFreshTermST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                    {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
-appendFreshTermST arena flags ty home srcs ins {ok} {trOk} = do
+                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
+appendFreshTermST arena flags ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok} {trOk})
+  appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok})
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
