@@ -115,6 +115,7 @@ modules
   , UOp.Pass.Counted
   , UOp.Pass.FrameTransform
   , UOp.Pass.FrameCycles
+  , UOp.Pass.FrameCredits
   , UOp.Pass.Pipeline
   , UOp.Pass.TestOpt
   , UOp.Pass.TestInline

@@ -14,7 +14,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.STTables
+import public UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -94,10 +94,6 @@ public export
 freshArgs : UOpId -> List (Ty, OwnershipMode) -> List BlockArg
 freshArgs _ [] = []
 freshArgs n ((t, m) :: rest) = MkBlockArg n 0 t m :: freshArgs (S n) rest
-
-public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST f xs = map reverse (mapReverseST f xs)
 
 public export
 filterListST : (a -> ST s Bool) -> List a -> ST s (List a)

@@ -2237,16 +2237,22 @@ checkFnAt ph ix fg families = do
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
-      tys <- operands scope nd.src
+      tys <- operands scope (nd.op == OpArrayIndex || nd.op == OpArrayView) nd.src
       checkInstruction ph env scope.returns nd tys
       where
-        operands : RegionScope -> List UOpId -> Either VerifyError (List Ty)
-        operands _ [] = Right []
-        operands scope (s :: rest) = do
+        -- A view describes how to address its backing. Only a subsequent
+        -- index or view consumes that description without storing a pointer.
+        operands : RegionScope -> Bool -> List UOpId -> Either VerifyError (List Ty)
+        operands _ _ [] = Right []
+        operands scope base (s :: rest) = do
           Just sn <- pure (definitionAt s nodeMap) | Nothing => Left (ErrMissingNode s)
+          case sn of
+            Result src => when (src.op == OpArrayView && not base)
+                            (Left (ErrTypeMismatch nd.nodeId "array view escapes its backing"))
+            Argument _ _ => Right ()
           case visibleAt scope AtExit (defHome sn) of
             Nothing => Left (ErrOperandNotDominating s (defHome sn) nd.home)
-            Just _ => map (defTy sn ::) (operands scope rest)
+            Just _ => map (defTy sn ::) (operands scope False rest)
 
     checkJump : SM.SortedMap RegionId RegionNode -> Scopes -> Bodies ->
                 RegionScope -> RegionId -> Either VerifyError ()

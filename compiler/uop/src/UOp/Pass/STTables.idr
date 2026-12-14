@@ -30,6 +30,10 @@ export
 mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
 mapReverseST f = foldListST (\acc, x => do y <- f x; pure (y :: acc)) []
 
+export
+mapListST : (a -> ST s b) -> List a -> ST s (List b)
+mapListST f xs = map reverse (mapReverseST f xs)
+
 -- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
 
 public export STNatMap : (0 s : Type) -> Type -> Type

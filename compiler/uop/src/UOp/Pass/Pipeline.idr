@@ -19,6 +19,7 @@ import UOp.Wire
 import UOp.Pass.Counted
 import UOp.Pass.Demand
 import UOp.Pass.DirectResult
+import UOp.Pass.FrameCredits
 import UOp.Pass.Transition
 import public UOp.Pass.Layout
 import public UOp.Pass.Defunc
@@ -274,8 +275,9 @@ lowerFrames target imports plan = do
   counted <- checkStage "tail+counted(PostTRMC)" PhPostTRMC imports (lowerCountedLoops target loops)
   credits <- checkOwnership plan.layouts counted
   (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts credits)
-  verified <- checkStage "tail+frames(PostFrames)" PhPostFrames imports frames
-  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameTransfers plan.layouts frames loans)
+  linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames.sums frames.fns)
+  let verified = MkVerifiedModule frames linked
+  _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts frames linked loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
   Right (verified, ts, fs)
 
