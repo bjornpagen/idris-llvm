@@ -855,13 +855,22 @@ Show UniquenessRefusal where
 
 -- A binding or function result has one slot regardless of the number
 -- of predecessors. A dynamic constructor or successful reuse starts a
--- lifetime. An unknown producer, including a field of an otherwise
--- unshared parent, confers no right to mutate the result.
+-- lifetime. An extracted field needs both a retired parent and the
+-- field's own exclusive origin at each reachable construction site.
 record Endpoint where
   constructor Site
   result, inputs : Nat
 
-data Origin = Fresh | FromSlot Nat
+FieldKey : Type
+FieldKey = (Nat,Nat,Nat)
+
+-- A constructor consumes its fields on entry. A reuse has the same
+-- logical fields after its token, including fields whose bytes stay put.
+fieldsOf : UOpNode -> Maybe (Nat,Nat,List UOpId)
+fieldsOf n = case (n.instr,n.src) of
+  (InstCon t c 0, args) => if isImmortalVal n then Nothing else Just (t,c,args)
+  (InstReuse t c _, _ :: args) => Just (t,c,args)
+  _ => Nothing
 
 record Supply (0 s : Type) where
   constructor Links
@@ -870,6 +879,9 @@ record Supply (0 s : Type) where
   promised, recycled, retains : STWorklist s VisitOnce
   loans : STBitSet s
   uses : STRef s (List (List Nat))
+  selected : STNatMap s (List (Nat,List FieldKey))
+  fields : STNatMap s (List (FieldKey,Nat))
+  boundaries : STRef s (List (Nat,Nat))
 
 -- A selector can expose either input under another identity.
 aliases : UOpNode -> List UOpId
@@ -880,6 +892,11 @@ aliases n = case n.ty of
     _ => []
   _ => []
 
+extra : Nat -> UOpNode -> Nat
+extra k n = case fieldsOf n of
+  Just (_,_,xs) => S (k + length xs)
+  Nothing => if isNil (aliases n) then k else S k
+
 indexSlots : List FnGraph -> (StrMap Endpoint, Nat)
 indexSlots = foldl enter (smEmpty, 0)
   where
@@ -888,7 +905,7 @@ indexSlots = foldl enter (smEmpty, 0)
       let (args, end) = foldl (\(start, pos), r =>
               (if f.root == r.rgnId then pos else start, pos + length r.args))
               (S next, S next) f.regions
-          limit = foldl (\k, n => if isNil (aliases n) then k else S k) end f.nodes
+          limit = foldl extra end f.nodes
       in (smInsert f.fnName (Site next args) names, limit)
 
 -- Switch alternatives immediately under a definition's home are
@@ -924,35 +941,83 @@ indexSupply demands names links f = do
   blocks <- fromListNatMap height (map (\r => (r.rgnId,r)) f.regions)
   returns <- computeFnRetRgnsST blocks f.regions height
   sites <- newSTNatMap height
-  origin <- newSTNatMap {a = (RegionId,Origin)} cap
+  origin <- newSTNatMap {a = (RegionId,Nat)} cap
+  nodes <- fromListNatMap cap (map (\n => (n.nodeId,n)) f.nodes)
+  released <- newSTNatMap {a = (RegionId,Nat)} cap
+  exposures <- newSTNatMap {a = Maybe RegionId} cap
+  nested <- newSTBitSet cap
+  paths <- newSTRef (the (SortedMap FieldKey (Maybe UOpId)) Data.SortedMap.empty)
+  retained <- newSTNatMap {a = (RegionId,Nat)} cap
   offers <- newSTNatMap cap
   copies <- newSTNatMap {a = Exposure} cap
   next <- newSTRef (S fn.result)
   let link : Nat -> Nat -> ST s ()
       link dst k = consNatMap links.upstream dst k >> consNatMap links.downstream k dst
+      -- Escapes through fields follow every ancestor, even when the
+      -- projection is ambiguous or does not own a credit of its own.
+      parents : List UOpNode -> UOpId -> (UOpId -> ST s ()) -> ST s ()
+      parents [] _ _ = pure ()
+      parents (_ :: rest) v visit = do
+        Just (MkUOpNode _ _ (TSum _) _ [parent] (InstField _ _ _)) <- lookupNatMap nodes v
+          | _ => pure ()
+        visit parent
+        parents rest parent visit
+      retainedLoan : UOpId -> ST s ()
+      retainedLoan u = do
+        Just (_, source) <- lookupNatMap origin u | Nothing => pure ()
+        True <- testBitST links.loans source | False => pure ()
+        _ <- pushWorklist links.retains source
+        pure ()
       -- A transferred extra credit can persist inside a different
       -- object even after the local count returns to one.
       expose : RegionId -> UOpId -> ST s ()
       expose r u = do
-        Just (home, source) <- lookupNatMap origin u | Nothing => pure ()
-        case source of
-          Fresh => pure ()
-          FromSlot k => do
-            True <- testBitST links.loans k | False => pure ()
-            _ <- pushWorklist links.retains k
-            pure ()
+        parents f.nodes u (\p => setBitST nested p >> retainedLoan p)
+        retainedLoan u
+        Just (home, _) <- lookupNatMap origin u | Nothing => pure ()
         site <- under blocks f.regions home r
         modifyNatMap copies u (\prev => Just (maybe site (const Anywhere) prev))
-      offer : RegionId -> Nat -> UOpId -> ST s ()
-      offer r dst u = do
-        Just (home, source) <- lookupNatMap origin u | Nothing => setBitST links.lost dst
-        consNatMap offers u dst
-        case source of Fresh => pure (); FromSlot k => link dst k
-        Just threat <- lookupNatMap copies u | Nothing => pure ()
+      climb : List UOpNode -> UOpId -> List FieldKey -> ST s (Maybe (UOpId,List FieldKey))
+      climb [] _ _ = pure Nothing
+      climb (_ :: rest) v keys = do
+        Just (MkUOpNode _ _ _ _ [parent] (InstField t c i)) <- lookupNatMap nodes v
+          | _ => pure (Just (v,keys))
+        table <- readSTRef paths
+        let Just (Just _) = Data.SortedMap.lookup (parent,c,i) table | _ => pure Nothing
+        exposed <- containsNatMap exposures v
+        ifST (exposed && not (isNil keys)) (pure Nothing) (climb rest parent ((t,c,i) :: keys))
+      -- The two events must have executed in this very block before
+      -- this handoff. A later RESET cannot justify an earlier transfer.
+      unpack : RegionId -> UOpId -> ST s (Maybe (UOpId,List FieldKey))
+      unpack r v = do
+        Just (Just copyHere) <- lookupNatMap exposures v | _ => pure Nothing
+        Just (dupAt,i) <- lookupNatMap retained v | Nothing => pure Nothing
+        Just (root, ks@(_ :: _)) <- climb f.nodes v [] | _ => pure Nothing
+        Just (retired,j) <- lookupNatMap released root | Nothing => pure Nothing
+        let True = r == copyHere && r == dupAt && r == retired && i < j | False => pure Nothing
+        pure (Just (root,ks))
+      intact : RegionId -> Nat -> UOpId -> RegionId -> ST s ()
+      intact r dst root home = do
+        Just threat <- lookupNatMap copies root | Nothing => pure ()
         use <- under blocks f.regions home r
         case overlap threat use of
           Apart _ => pure ()
           Possible => setBitST links.lost dst
+      offer : RegionId -> Nat -> UOpId -> ST s ()
+      offer r dst u = do
+        consNatMap offers u dst
+        parents f.nodes u $ \p => do
+          consNatMap offers p dst
+          Just (_,src) <- lookupNatMap origin p | Nothing => pure ()
+          whenST !(testBitST links.loans src) (consNatMap links.upstream dst src)
+        -- A retained descendant precludes forwarding this whole object
+        -- for later unpacking. RESET ends its lifetime without forwarding.
+        whenST !(testBitST nested u) (setBitST links.lost dst)
+        isRoot <- containsNatMap origin u
+        Just (root,ks) <- ifST isRoot (pure (Just (u,[]))) (unpack r u) | Nothing => setBitST links.lost dst
+        Just (home, source) <- lookupNatMap origin root | Nothing => setBitST links.lost dst
+        ifST isRoot (link dst source) (consNatMap links.selected dst (source,ks))
+        intact r dst root home
       actuals : RegionId -> Nat -> List UOpId -> ST s ()
       actuals _ _ [] = pure ()
       actuals r dst (u :: us) = offer r dst u >> actuals r (S dst) us
@@ -962,8 +1027,10 @@ indexSupply demands names links f = do
     forEachST r.args $ \a => do
       k <- readSTRef next
       writeSTRef next (S k)
-      let TSum _ = a.argTy | _ => pure ()
-      insertNatMap origin a.argId (r.rgnId, FromSlot k)
+      let TSum t = a.argTy | _ => pure ()
+      insertNatMap origin a.argId (r.rgnId,k)
+      whenST (r.kind == RgnFnBody && not (privateBoundary demands f.fnName)) $
+        modifySTRef links.boundaries ((t,k) ::)
       whenST (a.argMode == Borrow) (setBitST links.loans k)
       whenST (a.argMode == Unique) $ do
         _ <- pushWorklist links.promised k
@@ -976,16 +1043,21 @@ indexSupply demands names links f = do
       unlessST (supplied && a.argMode /= Borrow) (setBitST links.lost k)
   forEachST f.nodes $ \n => do
     let TSum _ = n.ty | _ => pure ()
-    let add = \src => insertNatMap origin n.nodeId (n.home, src)
-    case n.instr of
-      InstCon _ _ 0 => unlessST (isImmortalVal n) (add Fresh)
-      InstReuse _ _ _ => add Fresh
-      InstCall _ name => whenJustST (smLookup name names) (add . FromSlot . (.result))
-      _ => unlessST (isNil (aliases n)) $ do
+    let add = \k => insertNatMap origin n.nodeId (n.home,k)
+    case (n.instr,n.src) of
+      (InstCall _ name, _) => whenJustST (smLookup name names) (add . (.result))
+      (InstField t c i, [parent]) => do
+        old <- readSTRef paths
+        let key = (parent,c,i)
+        let val = if isJust (Data.SortedMap.lookup key old) then Nothing else Just n.nodeId
+        writeSTRef paths (Data.SortedMap.insert key val old)
+      _ => do
         k <- readSTRef next
-        writeSTRef next (S k)
-        add (FromSlot k)
-        setBitST links.lost k
+        let new = extra k n
+        whenST (k /= new) $ do
+          writeSTRef next new
+          add k
+          unlessST (isNil (aliases n)) (setBitST links.lost k)
   -- A managed store retains its replacement inside the slot. Exchange
   -- moves the replacement instead. Foreign borrowers may keep a copy.
   forEachST f.nodes $ \n => do
@@ -994,30 +1066,48 @@ indexSupply demands names links f = do
           InstStore _ => n.src
           InstExtCall _ _ => n.src
           _ => aliases n
-    forEachST retained (expose n.home)
-  forEachST f.nodes $ \n => do
-    let local : RegionId -> ST s ()
-        local r = do
-          Just slot <- lookupNatMap sites r | Nothing => pure ()
-          actuals n.home slot n.src
-    case n.instr of
-      InstReset => forEachST n.src $ \u => do
-        Just (_,FromSlot k) <- lookupNatMap origin u | _ => pure ()
-        _ <- pushWorklist links.recycled k
-        offer n.home k u
-      InstJump r => local r
-      InstMemoDelay _ r => local r
-      InstCall _ name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
-      InstTailCall _ name => whenJustST (smLookup name names) (\dst => do
-        actuals n.home dst.inputs n.src
-        exits <- testBitST returns n.home
-        whenST exits (link fn.result dst.result))
-      InstReturn => do
-        exits <- testBitST returns n.home
-        whenST exits (forEachST n.src (offer n.home fn.result))
-      _ => unlessST (isNil (aliases n)) $ do
-        Just (_,FromSlot k) <- lookupNatMap origin n.nodeId | _ => pure ()
-        forEachST (aliases n) (offer n.home k)
+    forEachST retained $ \v => do
+      modifyNatMap exposures v (\old => Just (if n.op == OpDup && isNothing old then Just n.home else Nothing))
+      expose n.home v
+  forEachST f.regions $ \r => do
+    pos <- newSTRef 0
+    forEachST (r.stmts ++ [r.term]) $ \id => do
+      i <- readSTRef pos
+      writeSTRef pos (S i)
+      Just n <- lookupNatMap nodes id | Nothing => pure ()
+      case (n.instr,n.src) of
+        (InstDup,[u]) => insertNatMap retained u (r.rgnId,i)
+        (InstDrop DropFull,[u]) => insertNatMap released u (r.rgnId,i)
+        (InstReset,[u]) => insertNatMap released u (r.rgnId,i)
+        _ => pure ()
+      whenJustST (fieldsOf n) $ \(t,c,xs) => do
+        Just (_,k) <- lookupNatMap origin id | Nothing => pure ()
+        actuals r.rgnId (S k) xs
+        forRangeST 0 (length xs) (\j => consNatMap links.fields k ((t,c,j),S k + j))
+
+      let local : RegionId -> ST s ()
+          local r = do
+            Just slot <- lookupNatMap sites r | Nothing => pure ()
+            actuals n.home slot n.src
+      case n.instr of
+        InstReset => forEachST n.src $ \u => do
+          Just (home,k) <- lookupNatMap origin u | _ => pure ()
+          _ <- pushWorklist links.recycled k
+          consNatMap offers u k
+          intact n.home k u home
+        InstJump r => local r
+        InstMemoDelay _ r => local r
+        InstCall _ name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
+        InstTailCall _ name => whenJustST (smLookup name names) (\dst => do
+          actuals n.home dst.inputs n.src
+          exits <- testBitST returns n.home
+          whenST exits (link fn.result dst.result))
+        InstReturn => do
+          exits <- testBitST returns n.home
+          whenST exits (forEachST n.src (offer n.home fn.result))
+        _ => unlessST (isNil (aliases n)) $ do
+          Just (_,k) <- lookupNatMap origin n.nodeId | _ => pure ()
+          forEachST (aliases n) (offer n.home k)
 
   groups <- valuesNatMap offers
   forEachST groups $ \xs => case xs of
@@ -1060,7 +1150,10 @@ checkUniquenessPromises m =
     retains <- newVisitWorklist size
     loans <- newSTBitSet size
     uses <- newSTRef []
-    let links = Links up down lost starts ends retains loans uses
+    selected <- newSTNatMap size
+    fields <- newSTNatMap size
+    outside <- newSTRef []
+    let links = Links up down lost starts ends retains loans uses selected fields outside
     forEachST m.fns (indexSupply (observeCalls m) names links)
     closeLoans links
     spread starts down
@@ -1072,7 +1165,31 @@ checkUniquenessPromises m =
       True <- isVisited ends k | False => pure ()
       _ <- pushWorklist required k
       pure ()
-    spread required up
+    -- A constructed field must itself be exclusive if its enclosing
+    -- object is required AND this field is extracted on a required route.
+    -- Publish pending suppliers once, regardless of discovery order.
+    table <- newSTRef (the (SortedMap FieldKey (Maybe (List Nat))) Data.SortedMap.empty)
+    drainVisitOnce required $ \k => do
+      lookupNatMapOr up k [] >>= pushAllWorklist required
+      needs <- lookupNatMapOr selected k []
+      forEachST needs $ \(root,ks) => do
+        _ <- pushWorklist required root
+        forEachST ks $ \key => do
+          old <- readSTRef table
+          let Just pending = fromMaybe (Just []) (Data.SortedMap.lookup key old) | Nothing => pure ()
+          writeSTRef table (Data.SortedMap.insert key Nothing old)
+          pushAllWorklist required pending
+      stores <- lookupNatMapOr fields k []
+      forEachST stores $ \(key,src) => do
+        old <- readSTRef table
+        case fromMaybe (Just []) (Data.SortedMap.lookup key old) of
+          Just pending => writeSTRef table (Data.SortedMap.insert key (Just (src :: pending)) old)
+          Nothing => do _ <- pushWorklist required src; pure ()
+    keys <- readSTRef table
+    roots <- readSTRef outside
+    let active = mapMaybe (\(key,val) => if isNothing val then Just key else Nothing) (Data.SortedMap.toList keys)
+    forEachST roots $ \(t,k) =>
+      whenST (any (\(a,_,_) => a == t) active) (setBitST lost k)
     bad <- intersectsST (visitedSet required) lost
     pure $ if bad then Left (MkUniquenessRefusal
              "cannot establish exclusive ownership at an in-place handoff"
