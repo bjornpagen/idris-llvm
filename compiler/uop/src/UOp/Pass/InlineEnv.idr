@@ -73,6 +73,7 @@ record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
   entryName     : String
   sums          : List (Nat, List (List Ty))
+  disposal      : DropOrder
   sumTbl        : STTable s (List (List Ty))
   fnsTbl        : STTable s FnGraph
   fnCount       : Nat
@@ -148,9 +149,9 @@ indexFnsST nFns fs = do
   pure (fnsTbl, fnByName)
 
 public export
-buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> Nat -> List Nat ->
+buildInitialEnvST : DropOrder -> UIRModule -> STTable s (List (List Ty)) -> InlineStats -> Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST mod sumTbl initial originals roots = do
+buildInitialEnvST disposal mod sumTbl initial originals roots = do
   let nFns = length mod.fns
   (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
@@ -158,7 +159,7 @@ buildInitialEnvST mod sumTbl initial originals roots = do
   fixed    <- newSTBitSet nFns
   retained <- newSTBitSet nFns
   statsRef <- newSTRef initial
-  let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
+  let env = MkSTInlineEnv mod.entryName mod.sums disposal sumTbl fnsTbl nFns fnByName fixed
                           retained ccTbl infoTbl statsRef
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
@@ -216,12 +217,12 @@ retireOrDecST env ci dropFn addedNodes =
         addCallCountsST env addedNodes)
 
 public export
-cleanupAfterInlineST : STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Nat, Nat)
-cleanupAfterInlineST sumTbl fg = do
-  (g1, mCnt) <- inlineNonEscapingMemosST fg
+cleanupAfterInlineST : STInlineEnv s -> FnGraph -> ST s (FnGraph, Nat, Nat)
+cleanupAfterInlineST env fg = do
+  (g1, mCnt) <- inlineNonEscapingMemosST env.disposal fg
   (g1b, _)   <- ifConvertPureSwitchesST g1
   (g2, j1)   <- simplifyJoinsST g1b
-  (g3, _)    <- foldLocalConFieldsST sumTbl g2
+  (g3, _)    <- foldLocalConFieldsST env.sumTbl g2
   (g4, _)    <- foldConstSwitchesST g3
   (g4b, _)   <- ifConvertPureSwitchesST g4
   (g5, j2)   <- simplifyJoinsST g4b

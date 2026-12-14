@@ -27,23 +27,27 @@ import UOp.Wire
 -- The original prefix carries source obligations. A worker appended to
 -- represent an intermediate continuation may have no caller at all.
 export
-data ConstructorPlan = Planned UIRModule InlineStats Nat (List Nat)
+data ConstructorPlan = Planned UIRModule InlineStats Nat (List Nat) DropOrder
 
 export
 plannedConstructors : ConstructorPlan -> UIRModule
-plannedConstructors (Planned m _ _ _) = m
+plannedConstructors (Planned m _ _ _ _) = m
 
 export
 constructorStats : ConstructorPlan -> InlineStats
-constructorStats (Planned _ stats _ _) = stats
+constructorStats (Planned _ stats _ _ _) = stats
 
 export
 originalCount : ConstructorPlan -> Nat
-originalCount (Planned _ _ n _) = n
+originalCount (Planned _ _ n _ _) = n
 
 export
 fixedFunctions : ConstructorPlan -> List Nat
-fixedFunctions (Planned _ _ _ fixed) = fixed
+fixedFunctions (Planned _ _ _ fixed _) = fixed
+
+export
+plannedDrops : ConstructorPlan -> DropOrder
+plannedDrops (Planned _ _ _ _ cleanup) = cleanup
 
 export
 passesToUniqueParam : (Ty -> UOpId -> Bool) -> List (Ty, OwnershipMode) -> List UOpId -> Bool
@@ -442,7 +446,7 @@ planConstructorDemands tenv demands = runST (\s => do
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   additions <- toListSTVec workers
   counts <- readSTRef stats
-  pure (Right (Planned ({ fns := bodies ++ additions } m) counts n fixed)))
+  pure (Right (Planned ({ fns := bodies ++ additions } m) counts n fixed st.cleanup)))
   where
     number : Nat -> List FnGraph -> List (String, (Nat, FnGraph))
     number _ [] = []

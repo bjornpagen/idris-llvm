@@ -379,16 +379,28 @@ splitOrderST members fg = do
         pure ()))
   pure (reverse !(readSTRef sites))
 
--- The generated list is indexed by the actual work remaining. No child
--- can re-enqueue a shared join: both the final worker and every separated
--- continuation must already be free of ordinary calls to the SCC.
+-- A delay's body runs in a separate evaluator, entered through force.
+-- The native stack graph charges that edge to the forcing activation.
+-- Loops and array bodies still execute here and cannot hide an unsplit call.
+retainsCycle : StrMap SccMember -> FnGraph -> Bool
+retainsCycle members fg = case filter (inCycle members) fg.nodes of
+  [] => False
+  calls => runST (\s => do
+    let cap = regionCapacity fg
+    regions <- newSTNatMap cap
+    forEachST fg.regions (\r => insertNatMap regions r.rgnId r)
+    deferred <- computeRgnPredSetST regions fg.regions cap (\r =>
+      if r.kind == RgnMemo then RgnStopTrue
+      else case r.parent of Nothing => RgnStopFalse; Just _ => RgnFollowParent)
+    anyListST (\n => map not (testBitST deferred n.home)) calls)
+
 record Finished (0 members : StrMap SccMember) where
   constructor Closed
   body : Fragment
-  0 clear : any (inCycle members) body.graph.nodes = False
+  0 clear : retainsCycle members body.graph = False
 
 finish : (members : StrMap SccMember) -> Fragment -> Either String (Finished members)
-finish members row with (any (inCycle members) row.graph.nodes) proof present
+finish members row with (retainsCycle members row.graph) proof present
   _ | True = Left (row.graph.fnName ++ ": unsplit recursive call in continuation")
   _ | False = Right (Closed row present)
 

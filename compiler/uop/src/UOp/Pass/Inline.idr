@@ -215,7 +215,7 @@ sweepCaller env i history sites = do
   (body, tagged) <- map (applyTags sites) (readSTRef current)
   ifST (case progress of Stable => tagged; _ => True) (do
     subCallCountsST env body.nodes
-    (clean, m, j) <- cleanupAfterInlineST env.sumTbl body
+    (clean, m, j) <- cleanupAfterInlineST env body
     addCallCountsST env clean.nodes
     insertST env.fnsTbl i clean
     info <- classifyFnST clean
@@ -367,14 +367,14 @@ inlineModuleWithStats plan = runST (\s => do
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
-  (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
+  (env, components) <- buildInitialEnvST (plannedDrops plan) ({ fns := initFns } mod0) sumTbl
                ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan) (fixedFunctions plan)
   runInlinePeelST env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)
   forEachST mod2.fns (\fg => do
-    (fg1, m1) <- inlineNonEscapingMemosST fg
+    (fg1, m1) <- inlineNonEscapingMemosST env.disposal fg
     let fg2 = if m1 > 0 then conservativeDce fg1 else fg1
     modifySTRef mFinalRef (+ m1)
     _ <- pushSTVec finalVec fg2; pure ())
