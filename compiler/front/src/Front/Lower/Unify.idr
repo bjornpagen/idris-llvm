@@ -36,17 +36,6 @@ nubNat = go []
     go acc []        = reverse acc
     go acc (x :: xs) = if elem x acc then go acc xs else go (x :: acc) xs
 
-public export
-etaExpandRigs : FC -> List RigCount -> Term vars -> Term vars
-etaExpandRigs _ [] tm = tm
-etaExpandRigs fc (r :: rs) tm =
-  let body = etaExpandRigs fc rs (App fc (weaken tm) (Local fc Nothing 0 First))
-  in Bind fc (MN (known Kx) (cast (length rs))) (Lam fc r Explicit (Erased fc Placeholder)) body
-
-public export
-etaExpandLam : FC -> Nat -> Term vars -> Term vars
-etaExpandLam fc k = etaExpandRigs fc (replicate k top)
-
 mutual
   public export
   termSize : Term vars -> Nat

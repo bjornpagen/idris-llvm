@@ -108,7 +108,7 @@ bindLocalArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars ->
 bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
-       bindL (isStaticDomain closedTy) $ \stat => do
+       bindL (specializeArg rig closedTy val) $ \stat => do
          if stat
              then bindStaticArg cb fc lenv val b0
              else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
@@ -116,28 +116,22 @@ bindLocalArg cb fc lenv rig val ty b0 =
                   ok (VRuntime vUid vTy, b1)
 
 partitionPolyArgs : FC -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
-                    LowerM (List (Either ClosedTerm Ty), List (Term vars, Ty), ClosedTerm, List (Term vars))
+                    LowerM (List (Either ClosedTerm (Ty, OwnershipMode)), List (Term vars, Ty), ClosedTerm, List (Term vars))
 partitionPolyArgs _ rawTy [] _ = ok ([], [], rawTy, [])
 partitionPolyArgs fc rawTy (a :: as) lenv = do
   ty <- normaliseHead rawTy
   case ty of
-    Bind _ _ (Pi _ rig _ dom) cod =>
-      let ph = Erased fc Placeholder in
-      if isErased rig
+    Bind _ _ (Pi _ rig _ dom) cod => do
+      Right stat <- (if isErased rig then ok True else specializeArg rig dom a) | Left err => failE err
+      needsValue <- if isErased rig then pure False else if stat then hasRuntimeArg lenv a else pure True
+      if not needsValue
         then do
           sArg <- normaliseTypeTerm (substStaticEnv lenv a)
           bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
             ok (Left sArg :: sp, rts, ret, ex)
-        else bindL (isStaticDomain dom) $ \stat => do
-               hasRt <- if stat then hasRuntimeArg lenv a else pure True
-               if stat && not hasRt
-                 then do
-                   sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                   bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
-                     ok (Left sArg :: sp, rts, ret, ex)
-                 else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                      bindL (partitionPolyArgs fc (subst ph cod) as lenv) $ \(sp, rts, ret, ex) =>
-                        ok (Right domTy :: sp, (a, domTy) :: rts, ret, ex)
+        else bindL (lowerTypeTerm fc dom) $ \t =>
+             bindL (partitionPolyArgs fc (subst (Erased fc Placeholder) cod) as lenv) $ \(sp, rts, ret, ex) =>
+               ok (Right (t, paramOwnership rig t) :: sp, (a, t) :: rts, ret, ex)
     _ => ok ([], [], ty, a :: as)
 
 invalidApplication : FC -> Ty -> Core (Either FrontErr a)
@@ -156,14 +150,14 @@ applyClosureArgs cb fc lenv curUid curTy@(TSum sid) args@(_ :: _) b0 = do
       bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
         st1 <- get LSt
-        let key = (sid, map (either (Left . termKey) Right) argSpecs, retTy)
+        let key = (sid, map (either (Left . termKey) (\(t,m) => Right (t, ownershipCode m))) argSpecs, retTy)
         site <- case SortedMap.lookup key st1.polySites of
           Just s  => pure s
           Nothing => do
             let fnIdx = st1.nextFn
                 nm    = "__idris_poly_apply_" ++ show sid ++ "__f" ++ show fnIdx
-                params = (TSum sid, Owned) :: map (\(_, t) => (t, Owned)) rtExprs
-                s     = MkPolyApplySite (MkFnInfo fnIdx nm params retTy) sid fc argSpecs 0
+                params = (TSum sid, Owned) :: mapMaybe (either (const Nothing) Just) argSpecs
+                s     = MkPolyApplySite (MkFnInfo fnIdx nm params retTy) sid fc (map (map fst) argSpecs) 0
             put LSt ({ nextFn := S fnIdx, polySites $= insert key s } st1)
             pure s
         bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>

@@ -6,6 +6,7 @@ module Front.Lower.Hooks.Util
 import Algebra
 import Core.Context
 import Core.Core
+import Core.Env
 import Core.FC
 import Core.Name
 import Core.Name.Scoped
@@ -102,6 +103,27 @@ isStuckFunc tm = case fst (unwindApp tm) of
   Ref _ Func _ => True
   _            => False
 
+-- Open aliases only for the still missing source binders.
+declaredSpine : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Term vs)
+declaredSpine Z _ ty = pure ty
+declaredSpine (S n) env raw = do
+  ty <- case raw of
+          Bind _ _ (Pi {}) _ => pure raw
+          _ => normaliseIn env raw
+  case ty of
+    Bind fc x b@(Pi {}) cod => Bind fc x b <$> declaredSpine n (b :: env) cod
+    _ => pure ty
+
+-- The declaration supplies both scope and multiplicity. Stop at the
+-- definition's arity, without entering a function returned by its body.
+total
+abstractRemaining : FC -> Nat -> Term vs -> Term vs -> Maybe (Term vs)
+abstractRemaining _ Z _ tm = Just tm
+abstractRemaining fc (S n) (Bind _ x (Pi _ rig info dom) cod) tm =
+  Bind fc x (Lam fc rig info dom) <$>
+    abstractRemaining fc n cod (App fc (weaken tm) (Local fc Nothing 0 First))
+abstractRemaining _ (S _) _ _ = Nothing
+
 ||| Evaluate already-supplied arguments of an under-applied function, constructor,
 ||| or primitive hook strictly left-to-right BEFORE eta-expanding the remaining
 ||| binders, so residual closures capture evaluated values instead of re-evaluating
@@ -111,25 +133,22 @@ lowerPartialApp : LowerCallbacks -> FC -> NameType -> Name -> Nat -> List (Term 
                   LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   defs <- get Ctxt
-  mGdef <- lookupCtxtExact fullN defs.gamma
-  case args of
-    [] => do
-      rigs <- case mGdef of
-                Just gd => peelRemainingRigs 0 arity gd.type
-                Nothing => pure (replicate arity top)
-      cb.cbLowerExpr fc lenv (etaExpandRigs fc rigs (Ref fc nt fullN)) expTy b0
-    _ => case mGdef of
-      Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN ++ " in partial application")
+  Just gd <- lookupCtxtExact fullN defs.gamma
+    | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN ++ " in partial application")
                           "ensure the callee is defined and imported")
-      Just gd => stepSupplied gd.type args lenv [] b0
+  stepSupplied gd.type args lenv [] b0
   where
     stepSupplied : {0 vs : Scope} -> ClosedTerm -> List (Term vars) ->
                    LocalEnv vs -> List (Term vs) -> FnBuilder ->
                    Core (Either FrontErr (UOpId, FnBuilder))
     stepSupplied remTy [] extEnv revBoundArgs bCur = do
-      rigs <- peelRemainingRigs 0 (minus arity (length args)) remTy
+      let need = minus arity (length args)
+      ty <- declaredSpine need Env.empty remTy
       let applied = foldl (\acc, a => App fc acc a) (Ref fc nt fullN) (reverse revBoundArgs)
-      cb.cbLowerExpr fc extEnv (etaExpandRigs fc rigs applied) expTy bCur
+      Just body <- pure (abstractRemaining fc need (weakenClosed extEnv ty) applied)
+        | Nothing => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
+                               "give the remaining parameters a concrete function type")
+      cb.cbLowerExpr fc extEnv body expTy bCur
     stepSupplied rawTy (arg :: rest) extEnv revBoundArgs bCur = do
       ty <- normaliseHead rawTy
       case ty of
@@ -142,7 +161,7 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                   (Local fc Nothing 0 First :: map weaken revBoundArgs) bNext
           in if isErased rig
                then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) (subst sVal cod) bCur
-               else bindL (isStaticDomain dom) $ \statDom => do
+               else bindL (specializeArg rig dom arg) $ \statDom => do
                  if statDom
                    then bindL (bindStaticArg cb fc lenv arg bCur) $ \(v, next) =>
                           pushVal v (subst (case v of VStatic t => t; _ => ph) cod) next

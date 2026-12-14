@@ -112,7 +112,7 @@ SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
 
 public export
 ApplyKey : Type
-ApplyKey = (Nat, List (Either (List KeyNode) Ty), Ty)
+ApplyKey = (Nat, List (Either (List KeyNode) (Ty, Bits8)), Ty)
 
 export
 lookupSpec : SpecKey -> Specializations -> Maybe SpecStatus
@@ -324,12 +324,16 @@ unfoldPiSpine env tm = do
     _ => pure t
 
 public export
-normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseFullTerm tm = do
+normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+normaliseIn env tm = do
   defs <- get Ctxt
   tmR <- toResolvedNames tm
-  v <- nfOpts withAll defs Env.empty tmR
-  quote (clearDefs defs) Env.empty v >>= toFullNames
+  v <- nfOpts withAll defs env tmR
+  quote (clearDefs defs) env v >>= toFullNames
+
+public export
+normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+normaliseFullTerm = normaliseIn Env.empty
 
 ||| Normalise a closed type term and unfold a stuck `Func` head when present.
 public export

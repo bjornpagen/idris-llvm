@@ -236,6 +236,10 @@ classifyFnParams fc (S k) rawTy staticVals = do
              _ => failE (refuse RefType fc "non-erased specialization argument supplied to erased parameter"
                            "ensure caller and callee agree on quantity-0 parameter erasure")
            SlotStaticOnly => case staticVals of
+             (SARuntime Nothing :: rs) => case getFn !(normaliseHead dom) of
+               Ref _ (TyCon _) _ => rtParam Nothing rs
+               _ => failE (refuse RefType fc "runtime argument supplied to a static type parameter"
+                             "provide a compile-time type")
              (SAUnbound :: rs) =>
                case shrink cod (Drop Refl) of
                  Just rest => bindL (classifyFnParams fc k rest rs) $ \(ps, retT) =>
@@ -404,6 +408,27 @@ runtimeField Z (Bind _ _ (Pi _ rig _ _) _) = not (isErased rig)
 runtimeField (S n) (Bind _ _ (Pi {}) sc) = runtimeField n sc
 runtimeField _ _ = False
 
+-- A projection with no further application merely selects a value from
+-- an already evaluated input. Require an exhaustive, non-external type and
+-- a real stored field even when the constructor is hidden behind a local.
+storedProjection : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Nat -> Core Bool
+storedProjection cn ar idx = do
+  defs <- get Ctxt
+  full <- toFullNames cn
+  Just d <- lookupCtxtExact full defs.gamma | _ => pure False
+  DCon _ size _ <- pure d.definition | _ => pure False
+  True <- pure (size == ar && runtimeField idx d.type) | False => pure False
+  Just parent <- pure (family d.type) | Nothing => pure False
+  Just (TCon _ _ _ fl _ (Just [only]) _) <- lookupDefExact parent defs.gamma
+    | _ => pure False
+  pure (not fl.external && full == !(toFullNames only))
+  where
+    family : Term vs -> Maybe Name
+    family (Bind _ _ (Pi {}) sc) = family sc
+    family t = case getFn t of
+      Ref _ (TyCon _) n => Just n
+      _ => Nothing
+
 mutual
   -- Only the prefix has been checked to consist of values. Further
   -- applications contribute arity, never evidence for a case split.
@@ -423,7 +448,9 @@ mutual
             True <- pure (runtimeField i def.type) | False => pure Executes
             let (Local _ _ j _, args) = unwindApp !(leafTerm leaf rhs) | _ => pure Executes
             True <- pure (j < length fields && all localArg args) | False => pure Executes
-            project (name :: seen) cn (length fields) j (length args + rest) val
+            if isNil args && rest == 0 && !(storedProjection cn (length fields) j)
+              then pure ReadyData
+              else project (name :: seen) cn (length fields) j (length args + rest) val
           _ => pure Executes)
     where
       localArg : Term xs -> Bool
@@ -475,6 +502,12 @@ mutual
     (Bind _ _ (Lam {}) body, []) => case extra of
       Z => pure PartialFn
       S k => formedTerm seen k body
+    (Bind _ _ (Let _ rig val _) body, []) => do
+      True <- (if isErased rig then pure True else valueField seen val) | False => pure Executes
+      formedTerm seen extra body
+    (Bind _ _ (PLet _ rig val _) body, []) => do
+      True <- (if isErased rig then pure True else valueField seen val) | False => pure Executes
+      formedTerm seen extra body
     (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
     _ => do ready <- inertField 0 LNil t
             pure (if extra == 0 && ready then ReadyData else Executes)
@@ -483,6 +516,18 @@ mutual
   valueField seen t = do
     Executes <- formedTerm seen 0 t | _ => pure True
     pure False
+
+-- A dictionary is ordinary strict data. It can remain a template only
+-- when producing it and all its strict operands is already inert.
+readyTemplate : {auto c : Ref Ctxt Defs} -> RigCount -> ClosedTerm -> Term vars -> Core Bool
+readyTemplate rig dom arg = case getFn !(normaliseHead dom) of
+  Ref _ (TyCon _) _ => if isLinear rig then pure False else valueField [] arg
+  _ => pure True
+
+export
+specializeArg : RigCount -> ClosedTerm -> Term vars -> LowerM Bool
+specializeArg rig dom arg = bindL (isStaticDomain dom) $ \stat =>
+  if stat then Right <$> readyTemplate rig dom arg else ok False
 
 -- Arguments of a partial application become values before the remaining
 -- arguments arrive. Nest the pending computations in source order. Each
@@ -769,7 +814,12 @@ partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
                      ok (sa :: sArgs, rArgs, retT)
                  else bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
                         ok (SAErased :: sArgs, rArgs, retT)
-           SlotStaticOnly => bindL (captureStatic fc lenv arg) $ \(capTm0, caps) =>
+           SlotStaticOnly => do
+             True <- readyTemplate rig dom arg
+               | False => bindL (lowerTypeTerm fc dom) $ \t =>
+                          bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
+                            ok (SARuntime Nothing :: sArgs, RtExpr arg t :: rArgs, retT)
+             Right (capTm0, caps) <- captureStatic fc lenv arg | Left err => failE err
              if isNil caps
                then do
                  sa <- lowerStaticArg capTm0
@@ -808,19 +858,3 @@ partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
                bindL (more (subst ph cod)) $ \(sArgs, rArgs, retT) =>
                  ok (sArgs, RtExpr arg domTy :: rArgs, retT)
     _ => ok ([], [], ty)
-
-||| Peel `need` Pi binder multiplicities after skipping `skip` leading binders.
-export
-peelRemainingRigs : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-                    {auto ls : Ref LSt LowerState} ->
-                    Nat -> Nat -> ClosedTerm -> Core (List RigCount)
-peelRemainingRigs _ Z _ = pure []
-peelRemainingRigs skip need rawTy = do
-  ty <- normaliseHead rawTy
-  case ty of
-    Bind _ _ (Pi _ rig _ _) cod =>
-      let nextCod = subst (Erased EmptyFC Placeholder) cod in
-      case skip of
-        S k => peelRemainingRigs k need nextCod
-        Z   => ((if isErased rig then erased else rig) ::) <$> peelRemainingRigs 0 (minus need 1) nextCod
-    _ => pure (replicate need top)
