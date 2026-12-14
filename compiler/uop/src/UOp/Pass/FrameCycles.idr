@@ -118,36 +118,30 @@ buildEntryWrapperST m = do
     Just iCv => do
       ic <- appendFreshPureST arena (constTy iCv) 0 [] (InstConst iCv)
       pure [ic]
-  paramIds <- bindFrameArgsST arena m.origParams
-  (retVal, call, loads) <- callWorkerST arena m (initArg ++ paramIds)
-  retId <- appendFreshTermST arena 0 [retVal] InstReturn
-  mR0b  <- lookupRegionST arena 0
-  whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
+  (call, loads) <- callWorkerST arena m initArg
   pure (!(freezeFnArenaST arena), call, loads)
 
 -- 2. Pure single-region continuation inlining directly into return dispatcher switch arm
 
-tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s -> ST s Bool
+tryInlinePureContST : RegionId -> List UOpId -> FnGraph -> STFnArena s -> ST s (Maybe UOpId)
 tryInlinePureContST rArm contArgs cfg dfgArena = do
-  let [root] = cfg.regions | _ => pure False
-  let True = null root.stmts && null root.decls && length root.args == length contArgs | False => pure False
-  let Just exit = lookupNode root.term cfg.nodes | Nothing => pure False
+  let [root] = cfg.regions | _ => pure Nothing
+  let True = null root.stmts && null root.decls && length root.args == length contArgs | False => pure Nothing
+  let Just exit = lookupNode root.term cfg.nodes | Nothing => pure Nothing
   let body = cfg.nodes
   let True = exit.op == OpTailCall && all (\n => n.nodeId == root.term || opRole n.op == RolePure) body
-    | False => pure False
-  Just arm <- lookupRegionST dfgArena rArm | Nothing => pure False
+    | False => pure Nothing
 
   -- Assign the whole body before resolving uses. Until every source is
   -- mapped, the dispatcher must remain untouched for the ordinary call.
   base <- readSTRef dfgArena.nextNode
   let numbered = zip body [base .. base + length body]
   names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs ++ map (\(n, i) => (n.nodeId, i)) numbered)
-  Just target <- lookupNatMap names root.term | Nothing => pure False
+  Just target <- lookupNatMap names root.term | Nothing => pure Nothing
   scopes <- fromListNatMap (S root.rgnId) [(root.rgnId, rArm)]
-  Just code <- mapStrictST (relocateNodeST names scopes) body | Nothing => pure False
+  Just code <- mapStrictST (relocateNodeST names scopes) body | Nothing => pure Nothing
   forEachST code (putNodeST dfgArena)
-  putRegionST dfgArena ({ term := target } arm)
-  pure True
+  pure (Just target)
 
 -- 3. Return dispatcher `__idr_ret_s<sccId>_r<rtIdx>(vVal : Owned retTy) -> Unit`
 
@@ -158,56 +152,50 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
   let retTy = resultType result
   dfgArena <- newEmptyFnArenaST (retDispName sccId rtIdx) TUnit 32 (length conts + 4)
   arg <- freshArgST dfgArena retTy Owned
-  putRegionST dfgArena (MkRegionNode 0 Nothing RgnFnBody [arg] [] [] 0)
   let vVal = arg.argId
   top <- beginDispatchST dfgArena
 
   -- Arm 0: external caller sentinel frame
-  rSent <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
+  rSent <- readSTRef dfgArena.nextRgn
   stores <- storeResultST dfgArena rSent top result vVal
   forEachST entries (\(m, call, loads) => whenST (m.index == rtIdx) $ do
     _ <- pushSTVec evidence (initialActivation dfgArena.fnName rSent result vVal stores m.origName call loads)
     pure ())
   uConst  <- emitConstUnitST dfgArena rSent
   sentRet <- appendFreshTermST dfgArena rSent [uConst] InstReturn
-  mRs <- lookupRegionST dfgArena rSent
-  whenJustST mRs (\rs => putRegionST dfgArena ({ term := sentRet } rs))
+  putRegionST dfgArena (MkRegionNode rSent (Just 0) RgnSwitchArm [] [] stores sentRet)
 
   -- Continuation arms
   contArmsVec <- newSTVec (max 4 (length conts))
   restored <- newSTRef []
   forEachST conts (\cr =>
     whenST (cr.retTy == retTy) $ do
-      rArm   <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-      (loaded, pins) <- restoreCapturesST dfgArena rArm top cr
+      rArm   <- readSTRef dfgArena.nextRgn
+      (loaded, pop, pins) <- restoreCapturesST dfgArena rArm top cr
       let contArgs = loaded ++ [vVal]
       mCfg <- readSTVec fnsVec cr.contFnIdx
-      inlined <- case mCfg of
-        Nothing  => pure False
-        Just cfg => ifST (canInline cr) (tryInlinePureContST rArm contArgs cfg.graph dfgArena) (pure False)
-      ifST inlined
-        (insertNatMap removedConts cr.contFnIdx ())
-        (do tcId <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
-            mRn <- lookupRegionST dfgArena rArm
-            whenJustST mRn (\rn => putRegionST dfgArena ({ term := tcId } rn)))
-      Just arm <- lookupRegionST dfgArena rArm | Nothing => pure ()
-      modifySTRef restored (resumeAt arm.term pins)
-      let action = if inlined then Inlined else Continue cr.contName
+      target <- case mCfg of
+        Just cfg => ifST (canInline cr) (tryInlinePureContST rArm contArgs cfg.graph dfgArena) (pure Nothing)
+        Nothing => pure Nothing
+      (exit, action) <- case target of
+        Just t => do
+          insertNatMap removedConts cr.contFnIdx ()
+          pure (t, Inlined)
+        Nothing => do
+          t <- emitFrameTailCallST dfgArena rArm contArgs cr.contName
+          pure (t, Continue cr.contName)
+      putRegionST dfgArena (MkRegionNode rArm (Just 0) RgnSwitchArm [] [] (loaded ++ [pop]) exit)
+      modifySTRef restored (resumeAt exit pins)
       insertNatMap arms cr.tag (Arm dfgArena.fnName rArm action loaded)
       _ <- pushSTVec contArmsVec (cast cr.tag, rArm)
       pure ())
   contArms <- toListSTVec contArmsVec
 
-  rDef  <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
+  rDef  <- readSTRef dfgArena.nextRgn
   failure <- appendFreshTermST dfgArena rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
-  mRd   <- lookupRegionST dfgArena rDef
-  whenJustST mRd (\rd => putRegionST dfgArena ({ term := failure } rd))
-
-  let allArms = (0, rSent) :: contArms
-  swId <- appendFreshTermST dfgArena 0 [dispatchTag top] (InstSwitch allArms rDef)
-  mR0  <- lookupRegionST dfgArena 0
-  whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
+  putRegionST dfgArena (MkRegionNode rDef (Just 0) RgnSwitchArm [] [] [] failure)
+  finishDispatchST dfgArena top arg ((0, rSent) :: contArms) rDef
   pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) [])
 
 -- 4. A closed accumulator loop can become the worker's entry.

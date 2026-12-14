@@ -202,14 +202,9 @@ canInline c = all (\slot => case slot.role of Plain => True; _ => False) c.frame
 
 -- Frame-stack IR builder helpers (O(1) STFnArena)
 
--- A fresh root receives its complete binder once. Operand ordinals and
--- the function signature both follow from this same ordered vector.
 export
-bindFrameArgsST : STFnArena s -> List (Ty, OwnershipMode) -> ST s (List UOpId)
-bindFrameArgsST arena specs = do
-  args <- mapListST (uncurry (freshArgST arena)) specs
-  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody args [] [] 0)
-  pure (map argId args)
+frameArgsST : STFnArena s -> List (Ty, OwnershipMode) -> ST s (List BlockArg)
+frameArgsST arena = mapListST (uncurry (freshArgST arena))
 
 emitConstI64ST : STFnArena s -> RegionId -> Integer -> ST s UOpId
 emitConstI64ST arena r val =
@@ -225,11 +220,6 @@ emitFrameOpST : STFnArena s -> RegionId -> (ty : Ty) -> (fk : FrameKind) -> (fie
                 {auto 0 result : Concludes (InstFrameOp fk field) ty} -> ST s UOpId
 emitFrameOpST arena r ty fk bytesOrOff srcs {arity} =
   appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff) {arity}
-
-setSpineST : STFnArena s -> RegionId -> List UOpId -> ST s ()
-setSpineST arena r ids = do
-  Just rn <- lookupRegionST arena r | Nothing => pure ()
-  putRegionST arena ({ stmts := ids } rn)
 
 emitSubI64ST : STFnArena s -> RegionId -> UOpId -> Nat -> ST s UOpId
 emitSubI64ST arena r lhs imm = do
@@ -318,8 +308,10 @@ emitEmptyST arena _ = emitConstUnitST arena 0
 -- The sentinel belongs to the entry wrapper until its callee returns.
 -- A zero-sized result has neither a physical read nor a physical store.
 export
-callWorkerST : STFnArena s -> SccMember -> List UOpId -> ST s (UOpId, UOpId, List UOpId)
-callWorkerST arena m args = do
+callWorkerST : STFnArena s -> SccMember -> List UOpId -> ST s (UOpId, List UOpId)
+callWorkerST arena m initial = do
+  params <- frameArgsST arena m.origParams
+  let args = initial ++ map argId params
   let sent = m.result.retLayout
   let bytes = frameBytes sent
   base <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush bytes []
@@ -332,8 +324,9 @@ callWorkerST arena m args = do
       v <- emitFrameOpST arena 0 slot.ty FrameFieldLoad slot.offset [base] {result = Refl}
       pure (v, [v])
   pop <- emitFrameOpST arena 0 TUnit FramePop bytes []
-  setSpineST arena 0 (base :: mark :: call :: loads ++ [pop])
-  pure (result, call, loads)
+  exit <- appendFreshTermST arena 0 [result] InstReturn
+  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] (base :: mark :: call :: loads ++ [pop]) exit)
+  pure (call, loads)
 
 -- No numeric cursor crosses a call, push or pop. Each dispatch starts at
 -- the fresh one-past-top and chooses a single layout by its last word.
@@ -344,8 +337,10 @@ record DispatchTop where
   tag : UOpId
 
 export
-dispatchTag : DispatchTop -> UOpId
-dispatchTag = tag
+finishDispatchST : STFnArena s -> DispatchTop -> BlockArg -> List (Integer, RegionId) -> RegionId -> ST s ()
+finishDispatchST arena top value arms other = do
+  sw <- appendFreshTermST arena 0 [top.tag] (InstSwitch arms other)
+  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody [value] [] [top.cursor, top.tag] sw)
 
 export
 beginDispatchST : STFnArena s -> ST s DispatchTop
@@ -353,7 +348,6 @@ beginDispatchST arena = do
   top <- emitFrameOpST arena 0 (TInt W64 Signed) FrameTop 0 []
   ptr <- emitSubI64ST arena 0 top kWordBytes
   tag <- emitFrameOpST arena 0 (TInt W64 Signed) FrameFieldLoad 0 [ptr]
-  setSpineST arena 0 [top,tag]
   pure (AtTop top tag)
 
 export
@@ -363,7 +357,6 @@ storeResultST arena arm top sent value = case sent.retLayout.saved of
   slot :: _ => do
     base <- emitSubI64ST arena arm top.cursor (frameBytes sent.retLayout)
     store <- emitFrameOpST arena arm TUnit FrameFieldStore slot.offset [base,value]
-    setSpineST arena arm [store]
     pure [store]
 
 export
@@ -391,7 +384,7 @@ restorePin (Save src off ty (Via x xs) aligned) load =
 restorePin _ _ = Nothing
 
 export
-restoreCapturesST : STFnArena s -> RegionId -> DispatchTop -> ContRec -> ST s (List UOpId, List Restored)
+restoreCapturesST : STFnArena s -> RegionId -> DispatchTop -> ContRec -> ST s (List UOpId, UOpId, List Restored)
 restoreCapturesST arena arm top cont = do
   let frame = cont.frame
   let bytes = frameBytes frame
@@ -402,8 +395,7 @@ restoreCapturesST arena arm top cont = do
     whenJustST (restorePin slot v) (\pin => modifySTRef loans (pin ::))
     pure v) frame.saved
   pop <- emitFrameOpST arena arm TUnit FramePop bytes []
-  setSpineST arena arm (args ++ [pop])
-  pure (args, !(readSTRef loans))
+  pure (args, pop, !(readSTRef loans))
 
 -- A suspension pins its saved values only across the tail entering the
 -- child. After the pop a local loan travels with its sibling roots into
@@ -708,7 +700,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   contArena <- newEmptyFnArenaST contName TUnit (nCap + 8) (rCap + 2)
   nodeRemap <- newSTNatMap nCap
   let captured = map (\slot => (slot.ty, slotMode slot.role)) frame.saved
-  actuals <- bindFrameArgsST contArena (captured ++ [(callRetTy, Owned)])
+  params <- frameArgsST contArena (captured ++ [(callRetTy, Owned)])
+  let actuals = map argId params
   forEachST (zip (map (.source) frame.saved ++ [callId]) actuals)
     (uncurry (insertNatMap nodeRemap))
   Just aliases <- rebindLoansST nodeRemap frame
@@ -755,11 +748,10 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   moved <- filterListST (containsNatMap nodeRemap . terminal) grants
   Just copied <- mapStrictST (copyGrantST nodeRemap) moved
     | Nothing => failed "incomplete frame loan relocation"
-  Just root <- lookupRegionST contArena 0 | Nothing => failed "missing continuation root"
   forEachST code (putNodeST contArena)
-  forEachST children (putRegionST contArena)
-  let start = { stmts := stmts, decls := map (\label => (length stmts, label)) imported } root
+  let start = MkRegionNode 0 Nothing RgnFnBody params (map (\label => (length stmts, label)) imported) stmts suffix.term
   putRegionST contArena (appendRegion start suffix)
+  forEachST children (putRegionST contArena)
   contFg <- freezeFnArenaST contArena
   let contRec = MkContRec (S next) callRetTy layouts frame contName newContFnIdx g.fnName callId pairs rights
 

@@ -52,9 +52,6 @@ newEmptyFnArenaST name rTy initNCap initRCap = do
   rOrd  <- newSTVec (max 4 initRCap)
   nxtN  <- newSTRef (the UOpId 0)
   nxtR  <- newSTRef (the RegionId 1)
-  let root0 = MkRegionNode 0 Nothing RgnFnBody [] [] [] 0
-  insertNatMap rMap 0 root0
-  _ <- pushSTVec rOrd 0
   pure (MkSTFnArena name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
@@ -170,14 +167,6 @@ appendFreshRootRegionST : STFnArena s -> List BlockArg -> List (Nat, RegionId) -
 appendFreshRootRegionST arena args decls stmts term = do
   rid <- readSTRef arena.nextRgn
   putRegionST arena (MkRegionNode rid Nothing RgnFnBody args decls stmts term)
-  pure rid
-
-public export
-appendFreshChildRegionST : STFnArena s -> RegionId -> RegionKind -> List BlockArg ->
-                           List UOpId -> UOpId -> ST s RegionId
-appendFreshChildRegionST arena par kind args stmts term = do
-  rid <- readSTRef arena.nextRgn
-  putRegionST arena (MkRegionNode rid (Just par) kind args [] stmts term)
   pure rid
 
 public export
