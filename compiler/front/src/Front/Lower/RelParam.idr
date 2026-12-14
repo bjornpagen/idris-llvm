@@ -307,7 +307,7 @@ mutual
     case h of
       -- A solved return type can still be quoted as a metavariable under
       -- binders. Its environment precedes the explicit application spine.
-      Meta _ _ i env => checkFuncRel (Resolved i) (env ++ args)
+      Meta _ _ i env => checkMeta i (env ++ args)
       Ref _ (TyCon _) tn => toFullNames tn >>= \fullN => checkTyConArgs fullN args
       Local _ _ k _ =>
         if k == idx then pure True
@@ -350,6 +350,27 @@ mutual
       checkAny : List (Term vars) -> Core Bool
       checkAny []        = pure False
       checkAny (a :: as) = do r <- isRelevantInTypeWith hb idx a; if r then pure True else checkAny as
+
+      -- A solved meta is a closed lambda over its lexical environment.
+      -- Instantiate that telescope once, then inspect the actual result.
+      -- The captured arguments alone do not imply type dependence.
+      checkSolution : SizeOf vs -> SubstEnv vs vars -> Term vs -> List (Term vars) -> Core Bool
+      checkSolution sz sub (Bind _ _ (Lam {}) body) (a :: rest) =
+        checkSolution (suc sz) (a :: sub) body rest
+      checkSolution sz sub rhs extra =
+        isRelevantInTypeWith hb idx
+          (foldl (App EmptyFC) (substs sz sub (Core.Name.Scoped.embed rhs)) extra)
+
+      checkMeta : Int -> List (Term vars) -> Core Bool
+      checkMeta i spine = do
+        defs <- get Ctxt
+        Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => checkAny spine
+        PMDef _ [] body <- pure gd.definition | _ => checkAny spine
+        walkTree body (\leaf, tree => case tree of
+          STerm _ rhs => do
+            tm <- leafTerm leaf rhs
+            checkSolution zero [] tm spine
+          _ => checkAny spine)
 
       checkParamArgs : Nat -> NatSet -> List (Term vars) -> Core Bool
       checkParamArgs _ _ [] = pure False
