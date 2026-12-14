@@ -19,21 +19,21 @@ import UOp.Emit.LLVM.Constants
 
 public export emitIsHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsHeapCell ctx cell si = case si.repr of
-  SLPtrNiche _ fn nc =>
-    if fn == 0 && nc == 1
+  SLPtrNiche u n =>
+    let limit = atomLimit u n in if limit == 1
       then emitICmp ctx "ne" cell nullPtr
-      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 (fn + nc))
+      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 limit)
   _ => pure (boolVal True)
 
 public export emitOnSumHeap : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> String -> ST s () -> ST s ()
 emitOnSumHeap ctx cell (Just si) tag body = case si.repr of
-  SLPtrNiche _ _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
+  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
   _ => body
 emitOnSumHeap _ _ Nothing _ body = body
 
 public export emitOnSumHeapValue : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
 emitOnSumHeapValue ctx cell (Just si) ev tag fn = case si.repr of
-  SLPtrNiche _ _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
+  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
   _ => fn
 emitOnSumHeapValue _ _ Nothing _ _ fn = fn
 

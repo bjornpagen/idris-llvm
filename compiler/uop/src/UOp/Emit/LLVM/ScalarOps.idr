@@ -155,7 +155,7 @@ emitConst ctx nd = case nd.instr of
     CChar c       => pure (ci32 (cast (ord c)))
     CBig n        => emitBigIntConst ctx.mod n
     CStr s        => internStrConstant ctx.mod s
-    CAtom sid cid => emitAtomConstant ctx.mod sid cid
+    CAtom sid cid => emitAtomConstant ctx sid cid
   _ => failEmitVal ctx ("expected constant at v" ++ show nd.nodeId)
 
 unaryIntrName : AluOp -> Maybe String
@@ -479,23 +479,19 @@ emitTag fc nd cell = do
         Nothing => failEmitVal ctx ("Op::Tag unknown sumId " ++ show sid)
         Just si => case si.repr of
           SLZeroWord => pure (ci32 0)
-          SLSingle => pure (ci32 (case si.ctors of (c :: _) => c.ctorId; [] => 0))
+          SLSingle => pure (ci32 0)
           SLPureEnum _ => emitCastInst ctx "zext" cell lI32
-          SLPtrNiche untagged fn nc =>
-            ifST (fn == 0 && nc == 1)
-              (let atomId = case filter ctorIsAtom si.ctors of (a :: _) => a.ctorId; [] => 0
-               in do isN <- emitICmp ctx "eq" cell nullPtr; emitSelect ctx isN (ci32 atomId) (ci32 untagged))
-              (do asInt <- emitCastInst ctx "ptrtoint" cell lI64
-                  foldAtoms ctx asInt fn 0 (filter ctorIsAtom si.ctors) (ci32 untagged))
+          SLPtrNiche payload atoms => do
+            let limit = atomLimit payload atoms
+            ifST (limit == 1)
+              (do isNil <- emitICmp ctx "eq" cell nullPtr
+                  emitSelect ctx isNil (ci32 0) (ci32 payload))
+              (do word <- emitCastInst ctx "ptrtoint" cell lI64
+                  low <- emitICmp ctx "ult" word (ci64 limit)
+                  tag <- emitCastInst ctx "trunc" word lI32
+                  emitSelect ctx low tag (ci32 payload))
           SLTagged => loadCtorTag ctx cell si
     _ => failEmitVal ctx ("Op::Tag non-sum operand at v" ++ show nd.nodeId)
-  where
-    foldAtoms : EmitCtx s -> LlvmVal -> Nat -> Nat -> List CtorLayout -> LlvmVal -> ST s LlvmVal
-    foldAtoms _ _ _ _ [] acc = pure acc
-    foldAtoms ctx asInt fn rk (cl :: rest) acc = do
-      eq <- emitICmp ctx "eq" asInt (ci64 (fn + rk))
-      acc1 <- emitSelect ctx eq (ci32 cl.ctorId) acc
-      foldAtoms ctx asInt fn (S rk) rest acc1
 
 -- Descriptors stay in the lexical graph. No interior pointer can be
 -- mistaken for the owner of the backing storage by a call or release.

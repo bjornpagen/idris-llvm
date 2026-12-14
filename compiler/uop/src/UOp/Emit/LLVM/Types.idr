@@ -134,7 +134,7 @@ mutual
     TSum sid => case findSum sid lays of
       Just si => case si.repr of
         SLZeroWord    => lI8
-        SLPureEnum nc => if nc <= 256 then lI8 else lI16
+        SLPureEnum nc => LInt (enumBits nc)
         _             => lPtr
       Nothing => lPtr
     TProd []  => lI8

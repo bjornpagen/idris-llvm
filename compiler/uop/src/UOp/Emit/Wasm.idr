@@ -12,7 +12,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Contract
-import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Module
@@ -187,12 +186,6 @@ variants _ (Optional s) = Right (1, [[], [s]])
 variants _ (Sequence s) = Right (2, [[], [s, Sequence s]])
 variants _ _ = Left "expected a composite shape"
 
-niches : SumRepr -> Nat
-niches SLZeroWord = 1
-niches (SLPureEnum n) = n
-niches (SLPtrNiche _ _ n) = n
-niches _ = 0
-
 descriptor : String -> Nat -> Nat -> Nat -> String -> String
 descriptor ty a b c ref = ty ++ " { i64 " ++ show a ++ ", i64 " ++ show b ++ ", i64 "
                         ++ show c ++ ", ptr " ++ ref ++ " }"
@@ -219,9 +212,9 @@ ctorSpec tbl si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn "constructor arity mismatch"
   slots <- traverse (slotSpec tbl fn cl) (zip [0 .. length shapes] shapes)
-  let atom = fromMaybe 0 (nicheValueForAtom si cl.ctorId)
-      fields = array fn "%idris_slot" (map fst slots)
-      ctor = descriptor "%idris_ctor" (ctorTotalBytes cl) atom (length shapes) fn
+  let fields = array fn "%idris_slot" (map fst slots)
+      ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
+             show (length shapes) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
 sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either String (String, List Field)
@@ -233,7 +226,7 @@ sumSpec tbl defs sid shape = do
   specs <- traverse (ctorSpec tbl si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
       header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind
-                   (niches si.repr) (length ctors) (fn ++ "_ctors")
+                   (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")
   pure (fastUnlines (header :: ds :: map fst specs), concatMap (snd . snd) specs)
 
 -- Each round visits at least one previously unseen layout. Recursive
@@ -286,7 +279,7 @@ argument i ty =
         Bytes => [v ++ " = call ptr @idris_wasm_buffer()"]
         Composite sid _ lt =>
           let op = if lt == LPtr then "inttoptr" else "trunc"
-          in [ v ++ ".raw = call i64 @idris_wasm_read_sum(ptr " ++ shapeRef sid ++ ")"
+          in [ v ++ ".raw = call i64 @idris_wasm_read_variant(ptr " ++ shapeRef sid ++ ")"
              , v ++ " = " ++ op ++ " i64 " ++ v ++ ".raw to " ++ fieldTy ty ]
   in (lines, case ty of Empty => "i8 0"; _ => fieldTy ty ++ " " ++ v)
 
@@ -307,7 +300,7 @@ answer value ty =
        Composite sid _ lt =>
          let op = if lt == LPtr then "ptrtoint" else "zext"
          in [ bits ++ " = " ++ op ++ " " ++ fieldTy ty ++ " " ++ value ++ " to i64"
-            , status ++ " = call i32 @idris_wasm_write_sum(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
+            , status ++ " = call i32 @idris_wasm_write_variant(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
 
 arm : String -> Arm -> List String
 arm name (MkArm _ Empty) = (name ++ ".arm:") :: answer ("%" ++ name) Empty
@@ -353,15 +346,15 @@ boundary ctx attrs ops ds =
       headerEnd = maybe "" (\g => " #" ++ show g) attrs ++ " {"
   in fastUnlines $
     [ "%idris_slot = type { i64, i64, i64, ptr }"
-    , "%idris_ctor = type { i64, i64, i64, ptr }"
+    , "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }"
     , "@idris_wasm_count = constant i32 " ++ show (length ops)
     , "declare i32 @idris_wasm_operation(i32)"
     , "declare i64 @idris_wasm_word(i32)"
     , "declare ptr @idris_wasm_text()"
     , "declare ptr @idris_wasm_buffer()"
-    , "declare i64 @idris_wasm_read_sum(ptr)"
-    , "declare i32 @idris_wasm_write_sum(ptr, i64)"
+    , "declare i64 @idris_wasm_read_variant(ptr)"
+    , "declare i32 @idris_wasm_write_variant(ptr, i64)"
     , "declare i32 @idris_wasm_ready()"
     , "declare i32 @idris_wasm_reply(i64, i32)"
     , "declare i32 @idris_wasm_reply_text(ptr)"

@@ -61,8 +61,8 @@ emitCon ctx cells nd srcs = case nd.instr of
         let static = isStaticCell nd
         let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
           | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
-        ifST (ctorIsAtom cl || sumKind si == ZeroWord)
-          (emitAtomConstant ctx.mod sid cid)
+        ifST (ctorIsAtom cl)
+          (atomConstant ctx si cl)
           (ifST static
              (emitStaticCellConstant ctx.mod cl srcs)
              (do cell <- case cells of
@@ -86,10 +86,10 @@ emitReuse ctx nd srcs = case (nd.instr, srcs) of
               unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
               storeCtorFields ctx cell cl fieldVals (reuseMask plan) False
               pure cell
-        ifST (ctorIsAtom cl || sumKind si == ZeroWord)
+        ifST (ctorIsAtom cl)
           (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
               _ <- emitCall ctx CCC lVoid fn [tok]
-              emitAtomConstant ctx.mod sid cid)
+              atomConstant ctx si cl)
           (ifST (needsToken plan) recycle $ do
              hasTok <- emitICmp ctx "ne" tok nullPtr
              emitIfElseValue ctx hasTok "reuse" recycle $ do

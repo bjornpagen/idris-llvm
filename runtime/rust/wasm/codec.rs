@@ -38,7 +38,7 @@ unsafe impl GlobalAlloc for Region {
 #[repr(C)]
 struct Shape {
     kind: usize, // record, optional, sequence, tagged
-    niches: usize,
+    immediate_limit: usize,
     count: usize,
     ctors: *const Ctor,
 }
@@ -46,7 +46,6 @@ struct Shape {
 #[repr(C)]
 struct Ctor {
     size: usize,
-    atom: usize,
     count: usize,
     fields: *const Field,
 }
@@ -68,12 +67,8 @@ impl Shape {
     }
 
     fn tag(&self, value: usize) -> usize {
-        if value < self.niches {
-            let ctors = unsafe { slice::from_raw_parts(self.ctors, self.count) };
-            ctors
-                .iter()
-                .position(|c| c.size == 0 && c.atom == value)
-                .unwrap()
+        if value < self.immediate_limit {
+            value
         } else {
             unsafe { *((value as *const u32).add(1)) as usize }
         }
@@ -207,7 +202,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
                 let ctor = shape.ctor(tag)?;
                 let base = if READ {
                     let cell = if ctor.size == 0 {
-                        ctor.atom
+                        tag
                     } else {
                         let cell = context(|c| c.cell(ctor.size)).ok_or(EXHAUSTED)?;
                         unsafe { (cell as *mut usize).write(1 | (tag << 32)) };
@@ -234,7 +229,7 @@ fn walk<const READ: bool>(root: &Shape, value: &mut usize, out: &mut Vec<u8>) ->
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_wasm_read_sum(shape: &Shape) -> usize {
+extern "C" fn idris_wasm_read_variant(shape: &Shape) -> usize {
     let mut value = 0;
     if let Err(code) = walk::<true>(shape, &mut value, &mut Vec::new()) {
         context(|c| c.phase = Phase::Failed(code));
@@ -243,7 +238,7 @@ extern "C" fn idris_wasm_read_sum(shape: &Shape) -> usize {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn idris_wasm_write_sum(shape: &Shape, mut value: usize) -> u32 {
+extern "C" fn idris_wasm_write_variant(shape: &Shape, mut value: usize) -> u32 {
     let mut bytes = Vec::new();
     match walk::<false>(shape, &mut value, &mut bytes) {
         Err(code) => code,

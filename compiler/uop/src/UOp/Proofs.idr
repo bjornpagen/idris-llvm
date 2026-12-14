@@ -1214,67 +1214,35 @@ andFalseR : (b : Bool) -> (b && False) = False
 andFalseR False = Refl
 andFalseR True  = Refl
 
-lteFalseImpliesLtFalse : (a, b : Nat) -> (a >= b) = False -> ((a >= b) && c) = False
-lteFalseImpliesLtFalse _ _ p = rewrite p in Refl
-
-||| General theorem: any payload word below `firstNiche` decodes to `untagged`.
+-- The two disjoint domains used by tag extraction and reference counting.
 public export
-nichePayloadBelowUntagged :
-  (untagged, firstNiche, nicheCount, word : Nat) ->
-  (word >= firstNiche) = False ->
-  decodeNicheWord untagged firstNiche nicheCount word = untagged
-nichePayloadBelowUntagged untagged firstNiche nicheCount word h =
-  rewrite h in Refl
+0 nichePayload : (payload, atoms, address : Nat) ->
+                 (address < atomLimit payload atoms) = False ->
+                 decodeNicheWord payload atoms address = payload
+nichePayload payload atoms address above = rewrite above in Refl
 
-||| General theorem: any payload word at or above `firstNiche + nicheCount` decodes to `untagged`.
+0 beforeLast : (tag, last : Nat) -> (tag < S last) = True ->
+               (tag == last) = False -> (tag < last) = True
+beforeLast Z Z _ ne = absurd ne
+beforeLast Z (S _) _ _ = Refl
+beforeLast (S Z) Z lt _ = absurd lt
+beforeLast (S (S _)) Z lt _ = absurd lt
+beforeLast (S t) (S n) lt ne = beforeLast t n lt ne
+
 public export
-nichePayloadAboveUntagged :
-  (untagged, firstNiche, nicheCount, word : Nat) ->
-  (word < firstNiche + nicheCount) = False ->
-  decodeNicheWord untagged firstNiche nicheCount word = untagged
-nichePayloadAboveUntagged untagged firstNiche nicheCount word h =
-  rewrite h in rewrite andFalseR (word >= firstNiche) in Refl
+0 atomOrdinal : (payload, atoms, tag : Nat) ->
+                (tag < S atoms) = True -> (tag == payload) = False ->
+                (tag < atomLimit payload atoms) = True
+atomOrdinal u n tag valid distinct with (u == n) proof eq
+  _ | False = valid
+  _ | True = beforeLast tag n valid
+                (replace {p = \k => (tag == k) = False} (equalNatSound u n eq) distinct)
 
-plusMinusLeft : (a, b : Nat) -> minus (a + b) a = b
-plusMinusLeft Z     b = minusZeroRight b
-plusMinusLeft (S a) b = plusMinusLeft a b
-
-gtePlusLeft : (a, b : Nat) -> ((a + b) >= a) = True
-gtePlusLeft Z     Z     = Refl
-gtePlusLeft Z     (S _) = Refl
-gtePlusLeft (S a) b     = gtePlusLeft a b
-
-ltPlusLeft : (a, b, c : Nat) -> (b < c) = True -> ((a + b) < (a + c)) = True
-ltPlusLeft Z     _ _ h = h
-ltPlusLeft (S a) b c h = ltPlusLeft a b c h
-
-||| General niche round-trip for every atom constructor below `untagged`:
-||| encoding `ctor < untagged` into `firstNiche + ctor` and decoding recovers `ctor`.
 public export
-nicheAtomBelowRoundtrip :
-  (untagged, firstNiche, nicheCount, ctor : Nat) ->
-  (ctor < untagged) = True ->
-  (ctor < nicheCount) = True ->
-  decodeNicheWord untagged firstNiche nicheCount (firstNiche + ctor) = ctor
-nicheAtomBelowRoundtrip untagged firstNiche nicheCount ctor hLtU hLtN =
-  rewrite gtePlusLeft firstNiche ctor in
-  rewrite ltPlusLeft firstNiche ctor nicheCount hLtN in
-  rewrite plusMinusLeft firstNiche ctor in
-  rewrite hLtU in Refl
-
-||| General niche round-trip for every atom constructor above `untagged`:
-||| encoding `S c` (with `c >= untagged`) into `firstNiche + c` and decoding recovers `S c`.
-public export
-nicheAtomAboveRoundtrip :
-  (untagged, firstNiche, nicheCount, c : Nat) ->
-  (c < untagged) = False ->
-  (c < nicheCount) = True ->
-  decodeNicheWord untagged firstNiche nicheCount (firstNiche + c) = S c
-nicheAtomAboveRoundtrip untagged firstNiche nicheCount c hGeU hLtN =
-  rewrite gtePlusLeft firstNiche c in
-  rewrite ltPlusLeft firstNiche c nicheCount hLtN in
-  rewrite plusMinusLeft firstNiche c in
-  rewrite hGeU in Refl
+0 nicheAtom : (payload, atoms, tag : Nat) ->
+              (tag < S atoms) = True -> (tag == payload) = False ->
+              decodeNicheWord payload atoms tag = tag
+nicheAtom u n tag valid distinct = rewrite atomOrdinal u n tag valid distinct in Refl
 
 public export
 nicheZeroUncounted : wordHoldsHeapCell 0 = False

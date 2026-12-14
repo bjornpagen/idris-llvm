@@ -163,8 +163,8 @@ emitOrderedJob ctx job =
     OnList src dst envMode listMode produce => do
       (env, args) <- capture abi "%arg0"
       let input = mkReg lPtr "%arg1"
-      srcNil <- emitAtomConstant ctx.mod src.sid 0
-      dstNil <- emitAtomConstant ctx.mod dst.sid 0
+      srcNil <- emitAtomConstant ctx src.sid 0
+      dstNil <- emitAtomConstant ctx dst.sid 0
       let bytes = case produce of
             ByValue => 0
             IntoCell _ _ _ cell => ctorTotalBytes cell

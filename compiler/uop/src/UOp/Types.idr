@@ -516,15 +516,16 @@ Eq Repr where
 
 -- Niche decoding & count-free sentinel model
 
-||| Decode a raw word back to its constructor index.
+-- A constructor with no payload uses its tag as the word. When the
+-- payload is last, its tag is already the exclusive bound on atoms.
 public export
-decodeNicheWord : (untaggedCtor : Nat) -> (firstNiche : Nat) -> (nicheCount : Nat) ->
-                  (word : Nat) -> Nat
-decodeNicheWord untagged firstNiche nicheCount word =
-  if word >= firstNiche && word < firstNiche + nicheCount then
-    let off = minus word firstNiche
-    in if off < untagged then off else S off
-  else untagged
+atomLimit : (payload, atoms : Nat) -> Nat
+atomLimit payload atoms = if payload == atoms then atoms else S atoms
+
+public export
+decodeNicheWord : (payload, atoms, word : Nat) -> Nat
+decodeNicheWord payload atoms word =
+  if word < atomLimit payload atoms then word else payload
 
 public export
 isEvenNat : Nat -> Bool

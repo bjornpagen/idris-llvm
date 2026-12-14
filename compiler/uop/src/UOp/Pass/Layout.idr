@@ -501,7 +501,7 @@ data SumRepr : Type where
                {auto 0 fitsGuardPage : LTE nicheCount 4095} ->
                SumRepr
   SLSingle   : SumRepr
-  SLPtrNiche : (untaggedCtor : Nat) -> (firstNiche : Nat) -> (nicheCount : Nat) ->
+  SLPtrNiche : (untaggedCtor : Nat) -> (nicheCount : Nat) ->
                {auto 0 hasAtom : LTE 1 nicheCount} ->
                {auto 0 fitsNiche : LTE nicheCount 256} ->
                SumRepr
@@ -513,7 +513,7 @@ Eq SumRepr where
   SLZeroWord             == SLZeroWord             = True
   SLPureEnum c1          == SLPureEnum c2          = c1 == c2
   SLSingle               == SLSingle               = True
-  SLPtrNiche u1 f1 c1    == SLPtrNiche u2 f2 c2    = u1 == u2 && f1 == f2 && c1 == c2
+  SLPtrNiche u1 c1       == SLPtrNiche u2 c2       = u1 == u2 && c1 == c2
   SLTagged               == SLTagged               = True
   _                      == _                      = False
 
@@ -522,15 +522,26 @@ Show SumRepr where
   show SLZeroWord           = "SLZeroWord"
   show (SLPureEnum c)       = "SLPureEnum(" ++ show c ++ ")"
   show SLSingle             = "SLSingle"
-  show (SLPtrNiche u f c)   = "SLPtrNiche(untagged=" ++ show u ++ ", first=" ++ show f ++ ", count=" ++ show c ++ ")"
+  show (SLPtrNiche u c)     = "SLPtrNiche(untagged=" ++ show u ++ ", count=" ++ show c ++ ")"
   show SLTagged             = "SLTagged"
+
+public export
+immediateLimit : SumRepr -> Nat
+immediateLimit SLZeroWord = 1
+immediateLimit (SLPureEnum n) = n
+immediateLimit (SLPtrNiche u n) = atomLimit u n
+immediateLimit _ = 0
+
+public export
+enumBits : Nat -> Nat
+enumBits n = if n <= 256 then 8 else 16
 
 public export
 sumLayoutKind : SumRepr -> SumLayoutKind
 sumLayoutKind SLZeroWord         = ZeroWord
 sumLayoutKind (SLPureEnum _)     = Niched
 sumLayoutKind SLSingle           = Single
-sumLayoutKind (SLPtrNiche _ _ _) = Niched
+sumLayoutKind (SLPtrNiche _ _) = Niched
 sumLayoutKind SLTagged           = Tagged
 
 ||| Constructor physical representation: atoms carry zero fields; payload
@@ -704,7 +715,7 @@ sumIsUnboxed si = sumReprIsUnboxed si.repr
 public export
 sumReprSizeAlign : SumRepr -> SizeAlign
 sumReprSizeAlign SLZeroWord     = MkSizeAlign 0 A1
-sumReprSizeAlign (SLPureEnum n) = if n <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+sumReprSizeAlign (SLPureEnum n) = if enumBits n == 8 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
 sumReprSizeAlign _              = MkSizeAlign wordBytes A8
 
 public export
@@ -918,7 +929,7 @@ classifySum ctorsList =
      else if numCtors == 1 then SLSingle
      else if payloadCtors == 1 then
        case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
-         (EYes p1, EYes pMax) => SLPtrNiche solePayload 0 atomCtors {hasAtom = p1} {fitsNiche = pMax}
+         (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
          _                    => SLTagged
      else SLTagged
 
@@ -951,7 +962,7 @@ buildCtorWith _ srepr cid [] =
   let crepr = case srepr of
         SLZeroWord       => CRAtomZero
         SLPureEnum _     => CRAtomNiched
-        SLPtrNiche _ _ _ => CRAtomNiched
+        SLPtrNiche _ _ => CRAtomNiched
         SLSingle         => CRAtomHeader
         SLTagged         => CRAtomHeader
   in MkCtorLayout cid crepr

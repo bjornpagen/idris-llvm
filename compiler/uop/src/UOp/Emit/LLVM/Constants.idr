@@ -15,7 +15,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
-import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.ExtSym
 import UOp.Op
@@ -71,7 +70,7 @@ intRangeFor _    TChar      = Just (MkIntRange 32 0x110000)
 intRangeFor lays (TSum sid) = case findSum sid lays of
   Just si => case si.repr of
     SLPureEnum nc =>
-      let bw  : Nat = if nc <= 256 then 8 else 16
+      let bw  : Nat = enumBits nc
           lim : Nat = if bw == 8 then 256 else 65536
       in if nc > 0 && nc < lim then Just (MkIntRange bw (cast nc)) else Nothing
     _ => Nothing
@@ -669,31 +668,41 @@ emitBigIntConst mod v =
                      ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
       pure (mkConst lI64 ("ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64)"))
 
+-- Nullary cases and payloads share one constructor numbering. Only
+-- header-backed atoms need a distinct global for their address.
 public export
-emitAtomConstant : ModCtx s -> Nat -> Nat -> ST s LlvmVal
-emitAtomConstant mod sumId ctorId = do
-  msi <- lookupSum mod sumId
-  case msi of
-    Nothing => pure nullPtr
-    Just si => case si.repr of
-      SLZeroWord     => pure (mkConstInt 8 0)
-      SLPureEnum nc  => pure (mkConstInt (if nc <= 256 then 8 else 16) (cast (fromMaybe 0 (nicheValueForAtom si ctorId))))
-      SLPtrNiche _ _ _ => case nicheValueForAtom si ctorId of
-        Just nv => pure (if nv == 0 then nullPtr else mkConst lPtr ("inttoptr (i64 " ++ show nv ++ " to ptr)"))
-        Nothing => pure nullPtr
-      _ => do
-        mInner <- lookupNatMap mod.atomPool sumId
-        inner <- case mInner of
-                   Just t  => pure t
-                   Nothing => do t <- newSTNatMap 4; insertNatMap mod.atomPool sumId t; pure t
-        mGv <- lookupNatMap inner ctorId
-        case mGv of
-          Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
-          Nothing => do
-            let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
-            addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
-            insertNatMap inner ctorId gv
-            pure (mkConst lPtr (llvmGlobalRef gv))
+atomConstant : EmitCtx s -> SumLayoutInfo -> CtorLayout -> ST s LlvmVal
+atomConstant ctx si cl = do
+  let mod = ctx.mod
+      sumId = si.sumId
+      ctorId = cl.ctorId
+  case si.repr of
+    SLZeroWord => pure unitVal
+    SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
+    SLPtrNiche _ _ => pure (if ctorId == 0 then nullPtr
+                             else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
+    SLSingle => failEmitVal ctx "payload constructor used as atom"
+    SLTagged => do
+      mInner <- lookupNatMap mod.atomPool sumId
+      inner <- case mInner of
+                 Just t  => pure t
+                 Nothing => do t <- newSTNatMap 4; insertNatMap mod.atomPool sumId t; pure t
+      mGv <- lookupNatMap inner ctorId
+      case mGv of
+        Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
+        Nothing => do
+          let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
+          addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
+          insertNatMap inner ctorId gv
+          pure (mkConst lPtr (llvmGlobalRef gv))
+
+public export
+emitAtomConstant : EmitCtx s -> Nat -> Nat -> ST s LlvmVal
+emitAtomConstant ctx sid cid = do
+  Just si <- lookupSum ctx.mod sid | _ => failEmitVal ctx "missing atom sum"
+  Just cl <- pure (findCtor cid si) | _ => failEmitVal ctx "missing atom constructor"
+  True <- pure (ctorIsAtom cl) | False => failEmitVal ctx "atom has fields"
+  atomConstant ctx si cl
 
 public export
 emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal
