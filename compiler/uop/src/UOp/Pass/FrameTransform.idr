@@ -623,25 +623,37 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   capBS   <- newSTBitSet nCap
   capsVec <- newSTVec 8
   constBS <- newSTBitSet nCap
+  needsViews <- newSTRef False
+  let capture : UOpId -> ST s ()
+      capture u = do
+        False <- testBitST tailDefBS u | True => pure ()
+        False <- testBitST capBS u | True => pure ()
+        sn <- lookupNodeST callerArena u
+        ifST (maybe False isImmortalVal sn) (setBitST constBS u) $ do
+          setBitST capBS u
+          ifST (maybe False (\n => n.op == OpArrayView) sn)
+            (writeSTRef needsViews True)
+            (do _ <- pushSTVec capsVec u; pure ())
   forEachST fg0.nodes (\nd => do
     inTd <- testBitST tailDefBS nd.nodeId
-    whenST (inTd && nd.nodeId /= callId) $
-      forEachST nd.src (\u => do
-        sInTd <- testBitST tailDefBS u
-        unlessST sInTd $ do
-          mSn <- lookupNodeST callerArena u
-          ifST (maybe False isImmortalVal mSn)
-            (setBitST constBS u)
-            (do seen <- testBitST capBS u
-                unlessST seen $ do
-                  setBitST capBS u
-                  _ <- pushSTVec capsVec u
-                  pure ())))
+    whenST (inTd && nd.nodeId /= callId) (forEachST nd.src capture))
 
-  -- A suspended caller can only pass dynamic values in frame slots.
-  -- Rebuild the entire closed constant expression at the continuation root.
+  -- A lexical view has no runtime value. Demand its base and coordinates
+  -- through the same capture set, then replay only the descriptor. A
+  -- backwards walk reaches each parent view before passing its binding.
   spines <- readSTRef outerSpines
-  statics <- staticDependencies (lookupNodeST callerArena) constBS (concatMap (.stmts) spines)
+  let spine = concatMap (.stmts) spines
+  views <- ifST !(readSTRef needsViews) (do
+    needed <- newSTRef []
+    forEachST (reverse spine) (\u => do
+      True <- testBitST capBS u | False => pure ()
+      Just n <- lookupNodeST callerArena u | Nothing => pure ()
+      let InstArrayView _ = n.instr | _ => pure ()
+      forEachST n.src capture
+      modifySTRef needed (n ::))
+    readSTRef needed) (pure [])
+  statics <- staticDependencies (lookupNodeST callerArena) constBS spine
+  let prelude = statics ++ views
 
   -- `tailDef U caps U remat` is invariant as captures move to `remat`, so one pass is exact.
   rematBS <- newSTBitSet nCap
@@ -733,7 +745,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
     inCs <- testBitST constBS nd.nodeId
     inRm <- testBitST rematBS nd.nodeId
     pure (nd.nodeId /= callId && (inTd || (inCs && nd.op == OpConst) || inRm))) fg0.nodes
-  let body = statics ++ tail
+  let body = prelude ++ tail
   forEachST body (\nd => do
     nid <- allocFreshNodeIdST contArena
     insertNatMap nodeRemap nd.nodeId nid)
@@ -741,7 +753,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
     | Nothing => failed "incomplete node, source or instruction relocation"
   Just children <- mapStrictST (relocateRegionST nodeRemap rgnRemap) regions
     | Nothing => failed "incomplete region, parent or statement relocation"
-  Just stmts <- mapStrictST (lookupNatMap nodeRemap . (.nodeId)) statics
+  Just stmts <- mapStrictST (lookupNatMap nodeRemap . (.nodeId)) prelude
     | Nothing => failed "unmapped root statement"
   Just suffix <- relocateRegionST nodeRemap rgnRemap ({ args := [], parent := Nothing } after)
     | Nothing => failed "incomplete continuation spine"
