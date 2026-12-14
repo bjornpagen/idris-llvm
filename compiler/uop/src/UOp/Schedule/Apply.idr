@@ -218,6 +218,13 @@ blockParam : Ty -> OwnershipMode -> BuildM BlockArg
 blockParam ty mode = MkBuildM $ \st =>
   (MkBlockArg st.nextId ty mode, { nextId $= S } st)
 
+||| Keep the argument that binds this typed operand beside its use.
+export
+typedParam : (t : Ty) -> OwnershipMode -> BuildM (BlockArg, Operand t)
+typedParam t mode = do
+  arg <- blockParam t mode
+  pure (arg, Result arg.argId)
+
 export
 emitI64 : Integer -> RegionId -> BuildM UOpId
 emitI64 v r = emitNode 0 i64Ty r [] (InstConst (CBits W64 Signed (maskBits W64 v)))

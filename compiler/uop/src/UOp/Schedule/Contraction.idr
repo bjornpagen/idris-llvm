@@ -74,16 +74,17 @@ storageSpan : (rows, cols, pitch, step, offset : Nat) -> Nat
 storageSpan (S i) (S j) pitch step offset = S (offset + i * pitch + j * step)
 storageSpan _ _ _ _ _ = 0
 
-||| A pitch is measured in elements. The origin is rowShift * pitch +
-||| colShift. Each interleaved block packs one lane from each row.
+||| A pitched matrix has a contiguous row per independent writer.
+||| Only an input view may broadcast or transpose those coordinates.
 public export
 data StorageDomain
-  = Pitched AffineBound AffineBound AffineBound Nat AffineBound AffineBound
+  = Pitched AffineBound AffineBound AffineBound AffineBound AffineBound
+  | AffineInput AffineBound AffineRead
   | Interleaved AffineBound AffineBound Nat
 
 public export
 rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
-rectangle rows cols pitch = Pitched rows cols pitch 1 (BoundNat 0) (BoundNat 0)
+rectangle rows cols pitch = Pitched rows cols pitch (BoundNat 0) (BoundNat 0)
 
 ||| Both stores of a paired fold share the same output shape. A segment
 ||| additionally needs the actual offset and sample-index backings.
@@ -102,9 +103,7 @@ footprint rows action = case action of
     write width = rectangle rows width width
 
     read : AffineRead -> AffineBound -> ArrayFootprint
-    read v width = Access v.inputSlot TF32
-      (Pitched rows v.cols (BoundNat v.rowStride) v.colStride (BoundNat 0) (BoundNat v.offset))
-      (write width)
+    read v width = Access v.inputSlot TF32 (AffineInput rows v) (write width)
 
 ||| The caller establishes exclusivity of every contiguous output.
 export
@@ -138,16 +137,24 @@ boundExtent lookupArg name b = do
 public export
 data StoragePort = AtSlot Nat | ResultBuffers | ScratchBytes Nat
 
+||| An ordered offset window covers exactly [low, high) entries.
+||| An unordered gather observes both extrema but requires no ordering.
+public export
+record IndexBounds where
+  constructor Observed
+  low, high : Nat
+  nondecreasing : Bool
+
 public export
 record DomainEnv where
   constructor Domains
   scalar : Nat -> Either String (Maybe Integer)
   requireBytes : StoragePort -> Nat -> Either String ()
-  indexBounds : Nat -> Either String (Maybe (Nat, Bool))
+  indexBounds : (slot, start, endExclusive : Nat) -> Either String (Maybe IndexBounds)
 
 export
 planning : DomainEnv
-planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (const (Right Nothing))
+planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (\_, _, _ => Right Nothing)
 
 -- Metal's three-lane vector occupies four scalar slots. PTX accepts
 -- scalar buffer elements only. Both layouts agree on scalar pitches.
@@ -169,18 +176,23 @@ checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Eithe
 checkDomain env port name ty domain = elements domain >>= checkSpan env port name ty
   where
     elements : StorageDomain -> Either String Nat
-    elements (Pitched rows cols pitch step dr dc) = do
+    elements (AffineInput rows v) = do
+      m <- boundExtent env.scalar name rows
+      n <- boundExtent env.scalar name v.cols
+      Right (storageSpan m n v.rowStride v.colStride v.offset)
+    elements (Pitched rows cols pitch dr dc) = do
       let lookupArg = env.scalar
       S i <- boundExtent lookupArg name rows | Z => Right 0
       S j <- boundExtent lookupArg name cols | Z => Right 0
-      p <- boundExtent lookupArg name pitch
+      Just stride <- boundValue lookupArg pitch | Nothing => Right 0
+      when (stride < cast (S j)) (Left (name ++ " pitch smaller than row width"))
       r <- boundValue lookupArg dr
       c <- boundValue lookupArg dc
       let offset : Integer = case (r, c) of
-            (Just i, Just j) => i * cast p + j
+            (Just i, Just j) => i * stride + j
             _ => 0
       if offset < 0 then Left (name ++ " negative origin")
-        else Right (storageSpan (S i) (S j) p step (cast offset))
+        else Right (storageSpan (S i) (S j) (cast stride) 1 (cast offset))
     elements (Interleaved rows cols b) = do
       S i <- boundExtent env.scalar name rows | Z => Right 0
       n <- boundExtent env.scalar name cols
@@ -196,13 +208,13 @@ checkStorage env (Segments rows offsets indices weights samples) = do
   S m <- boundExtent env.scalar "rows" rows | Z => Right ()
   checkSpan env ResultBuffers "output" TF32 (S m)
   checkSpan env (AtSlot offsets) "offsets" i64 (S (S m))
-  Just (entries, ordered) <- env.indexBounds offsets | Nothing => Right ()
-  unless ordered (Left "segment offsets must be nondecreasing")
-  when (entries > 0) $ do
-    checkSpan env (AtSlot indices) "indices" i64 entries
-    checkSpan env (AtSlot weights) "weights" TF32 entries
-    Just (last, _) <- env.indexBounds indices | Nothing => Right ()
-    checkSpan env (AtSlot samples) "samples" TF32 (S last)
+  Just bounds <- env.indexBounds offsets 0 (S (S m)) | Nothing => Right ()
+  unless bounds.nondecreasing (Left "segment offsets must be nondecreasing")
+  when (bounds.low < bounds.high) $ do
+    checkSpan env (AtSlot indices) "indices" i64 bounds.high
+    checkSpan env (AtSlot weights) "weights" TF32 bounds.high
+    Just keys <- env.indexBounds indices bounds.low bounds.high | Nothing => Right ()
+    checkSpan env (AtSlot samples) "samples" TF32 (S keys.high)
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -502,11 +514,8 @@ checkProduct env vc b shape = do
     RhsBlockedN width => checkDomain env port "rhs" rhs (Interleaved cols b.inner width)
   where
     matrix : StoragePort -> String -> Ty -> AffineBound -> AffineBound -> AffineBound -> AffineBound -> Either String ()
-    matrix port name ty rows cols pitch shift = do
-      width <- boundExtent env.scalar name cols
-      Just p <- boundValue env.scalar pitch | Nothing => Right ()
-      if p < cast width then Left (name ++ " pitch smaller than row width")
-        else checkDomain env port name ty (Pitched rows cols pitch 1 shift (BoundNat 0))
+    matrix port name ty rows cols pitch shift =
+      checkDomain env port name ty (Pitched rows cols pitch shift (BoundNat 0))
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.

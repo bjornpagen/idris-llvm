@@ -16,6 +16,7 @@ import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.So
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
@@ -611,7 +612,7 @@ record SharedBuffer where
 -- Serial reductions and shifts can access more memory without changing
 -- the launch grid. Keep their bounds until the scalar bindings are known.
 data IndexValue = FixedIndex Integer | ScalarAt Nat
-data Coordinate = Point IndexValue | Sweep IndexValue | Gather Nat
+data Coordinate = Point IndexValue | Sweep IndexValue | Gather Nat Coordinate
 
 -- A raw vector has one coordinate. An explicit view can also be
 -- zero-dimensional, in which case its origin is the complete address.
@@ -644,9 +645,11 @@ checkFootprint env (OnTrips trips u access) = do
     range : Coordinate -> Either String (Integer, Integer)
     range (Point x) = map (\i => (i,i)) (value x)
     range (Sweep n) = map (\m => (0,m-1)) (value n)
-    range (Gather slot) = do
-      Just (high, _) <- env.indexBounds slot | Nothing => Left "unbound GPU indices"
-      Right (0, cast high)
+    range (Gather slot positions) = do
+      (lo, hi) <- range positions
+      unless (lo >= 0 && lo <= hi) (Left "invalid GPU gather positions")
+      Just keys <- env.indexBounds slot (cast lo) (S (cast hi)) | Nothing => Left "unbound GPU indices"
+      Right (cast keys.low, cast keys.high)
 
     project : (Coordinate, IndexValue, IndexValue) -> Either String (Integer, Integer)
     project (index, extent, stride) = do
@@ -684,10 +687,37 @@ bufferLayout (IndexArg key xs) =
   in Just (key, ParamReadOnly, TLArray 1 (TInt W64 Signed), 8 * len)
 bufferLayout _ = Nothing
 
--- Exactly one immutable payload can establish facts for an allocation.
--- Other borrowed slots may refer to it by identity and layout.
+-- The snapshot stays tied to the allocation. Before submission, prove the
+-- whole index window fits once, including the last row's terminal offset.
+data Snapshot : Type where
+  Indices : Vector n Nat -> Snapshot
+
+observe : Snapshot -> Nat -> Nat -> Either String IndexBounds
+observe (Indices xs) start endExclusive = do
+  let [<len] = shape xs
+  Left present <- pure (choose (start < endExclusive)) | _ => Left "empty GPU index window"
+  Left fits <- pure (choose (endExclusive < S len)) | _ => Left "outside GPU index backing"
+  let 0 lo = ltOpReflectsLT start endExclusive present
+      0 hi = fromLteSucc (ltOpReflectsLT endExclusive (S len) fits)
+      first = index1 xs (natToFinLT start {prf = transitive lo hi})
+      0 stop = trans (plusCommutative (S start) (minus endExclusive (S start)))
+                     (plusMinusLte (S start) endExclusive lo)
+      bounds = loop xs (S start) (minus endExclusive (S start))
+                    (replace {p = \m => LTE m len} (sym stop) hi) (Observed first first True)
+  if bounds.high <= 0x7FFFFFFFFFFFFFFF then Right bounds else Left "GPU index exceeds signed i64"
+  where
+    loop : Vector n Nat -> (i, left : Nat) -> (0 fits : LTE (i + left) n) -> IndexBounds -> IndexBounds
+    loop _ _ Z _ b = b
+    loop v i (S left) fits b =
+      let 0 next = replace {p = \m => LTE m n} (sym (plusSuccRightSucc i left)) fits
+          0 inside : LT i n
+          inside = transitive (lteAddRight (S i)) next
+          x = index1 v (natToFinLT i {prf = inside})
+      in loop v (S i) left next (Observed (min b.low x) (max b.high x) (b.nondecreasing && x >= b.high))
+
+-- Other borrowed slots may refer to one immutable payload by identity and layout.
 Backings : Type
-Backings = SM.SortedMap Nat ((OwnershipMode, Ty, Nat), Maybe (Nat, Bool))
+Backings = SM.SortedMap Nat ((OwnershipMode, Ty, Nat), Maybe Snapshot)
 
 -- The implicit scalar result is the last writable binding, exactly as
 -- in both shader signatures. No scalar argument can stand for a buffer.
@@ -719,7 +749,7 @@ bindings ps args = do
           observed <- case a of
             IndexArg _ xs => do
               unless (isNothing previous) (Left ("duplicate index payload for " ++ p.name))
-              Right (Just (foldlArray (\(h, ok), x => (max h x, ok && x >= h)) (0, True) xs))
+              Right (Just (Indices xs))
             _ => Right previous
           validate (SM.insert key (layout, observed) seen) rest more
     validate _ _ _ = Left "incorrect GPU binding count"
@@ -738,12 +768,12 @@ bindings ps args = do
       traverse_ (\case BufferArg _ ParamReadWrite _ b => unless (need <= b) (Left "output buffer too small")
                        _ => Right ()) args
 
-    indices : Backings -> Nat -> Either String (Maybe (Nat, Bool))
-    indices storage slot = do
+    indices : Backings -> Nat -> Nat -> Nat -> Either String (Maybe IndexBounds)
+    indices storage slot start endExclusive = do
       Just (key, _, _, _) <- pure (nthList slot args >>= bufferLayout) | Nothing => Left "missing index buffer"
-      Just (_, Just summary) <- pure (SM.lookup key storage)
+      Just (_, Just snapshot) <- pure (SM.lookup key storage)
         | _ => Left ("missing index snapshot at slot " ++ show slot)
-      Right (Just summary)
+      Just <$> observe snapshot start endExclusive
 
 ||| Extraction owns the constructor. In particular one cannot pair the
 ||| checked launch of one function with the body or bindings of another.
@@ -1249,13 +1279,17 @@ footprints fg ig root scratch written launch partitioned =
       in maybe outer (:: outer) (SM.lookup rid counts >>= value)
 
     coord : SM.SortedMap RegionId UOpId -> UOpId -> Maybe Coordinate
-    coord counts u = case SM.lookup u ig.argMap of
-      Just (rid, _, _) => if rid == fg.root then Point <$> value u
-                          else Sweep <$> (SM.lookup rid counts >>= value)
-      _ => case findNodeM ig u of
-        Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, _] InstLoad) =>
-          Gather <$> rootSlotM ig root Borrow src
-        _ => Point <$> value u
+    coord counts = follow fg.nodes
+      where
+        follow : List UOpNode -> UOpId -> Maybe Coordinate
+        follow [] _ = Nothing
+        follow (_ :: rest) u = case SM.lookup u ig.argMap of
+          Just (rid, _, _) => if rid == fg.root then Point <$> value u
+                              else Sweep <$> (SM.lookup rid counts >>= value)
+          _ => case findNodeM ig u of
+            Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, pos] InstLoad) =>
+              [| Gather (rootSlotM ig root Borrow src) (follow rest pos) |]
+            _ => Point <$> value u
 
     immutable : SM.SortedMap RegionId UOpId -> UOpId -> List UOpId -> Maybe Access
     immutable counts buf ix = do
@@ -1587,8 +1621,7 @@ onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1)
 outputDomain : FnGraph -> IndexedGraph -> AffineBound -> AffineBound -> OutputIndex -> Maybe StorageDomain
 outputDomain fg ig rows cols (PitchedIndex r p c) = do
   Right pitch <- pure (affineBound fg p) | Left _ => Nothing
-  Right part <- pure (rowPartition rows cols pitch) | Left _ => Nothing
-  pure (Pitched part.rows part.cols part.pitch 1 !(shift r) !(shift c))
+  pure (Pitched rows cols pitch !(shift r) !(shift c))
   where
     -- The index matcher only admits constants and root scalar arguments.
     shift : Maybe UOpId -> Maybe AffineBound
@@ -1687,10 +1720,11 @@ productStorage fg ig vc direct = do
                           pure (i, arrayElemTy t)
   _ <- borrowed vc.desc.lhs.bufSlot
   _ <- borrowed vc.desc.rhs.bufSlot
-  bounds <- case direct of
-    Right b => Just b
-    Left _ => [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
-                               (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
+  -- The verified single-product form already checked these same bounds
+  -- during classification. Rebind the dynamic operands only at launch.
+  Left _ <- pure direct | Right b => pure (ProductDomains vc b SameWidth)
+  bounds <- [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
+                             (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
   columns <- case vc.form of
     FormDenseSingle => Just SameWidth
     FormGateUpGeGlu offset _ => SecondSlice <$> bound offset
@@ -1735,7 +1769,8 @@ extractGpuKernelFromFn kernel = do
     Just mapping => do
       shapes <- cooperative fg destinations mapping
       pure (mapping, shapes)
-  -- The mapping proves separation of writes, not the span of inputs.
+  -- The mapping identifies independent axes. The checked domains prove
+  -- row separation and backing spans once the actual pitches are bound.
   storage <- case kernelForm kernel of
     ArrayForm op => pure (ArrayDomains op.storage)
     ProductForm vc _ direct => productStorage fg indexed vc direct
