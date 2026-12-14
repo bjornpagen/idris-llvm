@@ -184,7 +184,7 @@ emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitGuard fc nd srcs = do
   let ctx = fc.emit
   InstGuard kind cc loc <- pure nd.instr | _ => failEmitVal ctx "expected guard instruction"
-  Just (value, check) <- pure (guardCondition kind srcs)
+  Just (Guarded value check _) <- pure (guardCondition kind srcs)
     | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
   cond <- buildGuardCond ctx value check
   requireCondition fc loc (guardFailure cc value) cond
@@ -474,9 +474,8 @@ mutual
       InstReuse _ _ _ => emitReuse ctx nd srcs >>= bindVal fc uid
       InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
       InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
-      InstExtCall sid key => if sid == rustImportId
-        then emitRust fc nd key srcs >>= bindVal fc uid
-        else emitExtCall ctx nd sid key srcs >>= bindVal fc uid
+      InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
+      InstExtCall (BuiltinCall sym) => emitExtCall ctx nd sym srcs >>= bindVal fc uid
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
                   RegionExit -> ST s ()

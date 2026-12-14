@@ -30,7 +30,7 @@ record StrWriterStats where
 
 public export Eq StrWriterStats where a == b = a.tailAccLowered == b.tailAccLowered && a.selfRecLowered == b.selfRecLowered
 public export Show StrWriterStats where show s = "strWriter(tailAcc=" ++ show s.tailAccLowered ++ ",selfRec=" ++ show s.selfRecLowered ++ ")"
-public export 0 strFreezeSymIdOk : (builtinExtSym SymStrFreeze).symId = 7; strFreezeSymIdOk = Refl
+public export 0 strFreezeSymIdOk : symId SymStrFreeze = 7; strFreezeSymIdOk = Refl
 public export 0 strFreezeRetTyOk : (builtinExtSym SymStrFreeze).ret = TStr; strFreezeRetTyOk = Refl
 
 -- Mutable `Linear.ST` graph state & helpers
@@ -86,16 +86,13 @@ resolveSwAliasST (S k) mp u = do
 emitStrPutChainST : SwST s -> RegionId -> UOpId -> List UOpId -> Maybe UOpId -> ST s (UOpId, List UOpId)
 emitStrPutChainST _ _ bIn [] _ = pure (bIn, [])
 emitStrPutChainST g rid bIn [p] (Just uid) = do
-  let sym = builtinExtSym SymStrPutS
-  insertNatMap g.nodes uid (mkStmtNode uid TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)).node
+  insertNatMap g.nodes uid (mkStmtNode uid TBuilder rid [bIn, p] (InstExtCall (BuiltinCall SymStrPutS))).node
   pure (uid, [uid])
 emitStrPutChainST g rid bIn [p] Nothing = do
-  let sym = builtinExtSym SymStrPutS
-  nid <- addSwStmtST g TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)
+  nid <- addSwStmtST g TBuilder rid [bIn, p] (InstExtCall (BuiltinCall SymStrPutS))
   pure (nid, [nid])
 emitStrPutChainST g rid bIn (p :: ps) mReuse = do
-  let sym = builtinExtSym SymStrPutS
-  nid <- addSwStmtST g TBuilder rid [bIn, p] (InstExtCall sym.symId sym.name)
+  nid <- addSwStmtST g TBuilder rid [bIn, p] (InstExtCall (BuiltinCall SymStrPutS))
   (lastId, restIds) <- emitStrPutChainST g rid nid ps mReuse
   pure (lastId, nid :: restIds)
 
@@ -123,16 +120,15 @@ buildWrapper origName params swName accIdx =
   let pIds = map argId params
       b0Id = foldl (\n, p => max n (S p.argId)) 0 params
       b0 = (mkStmtNode b0Id TBuilder 0 [] (InstAlloc AllocBuilder)).node
-      putS = builtinExtSym SymStrPutS
       (args, start) = case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
         Just (ai, pAcc) =>
           let b1Id = S b0Id
-              b1 = (mkStmtNode b1Id TBuilder 0 [b0Id, pAcc] (InstExtCall putS.symId putS.name)).node
+              b1 = (mkStmtNode b1Id TBuilder 0 [b0Id, pAcc] (InstExtCall (BuiltinCall SymStrPutS))).node
           in (setNth ai b1Id pIds, [b0, b1])
         Nothing => (b0Id :: pIds, [b0])
-      bOutId = b0Id + length start; frz = builtinExtSym SymStrFreeze; sId = S bOutId; retId = S sId
+      bOutId = b0Id + length start; sId = S bOutId; retId = S sId
       stmts = start ++ [ (mkStmtNode bOutId TBuilder 0 args (InstCall swName)).node
-                       , (mkStmtNode sId TStr 0 [bOutId] (InstExtCall frz.symId frz.name)).node ]
+                       , (mkStmtNode sId TStr 0 [bOutId] (InstExtCall (BuiltinCall SymStrFreeze))).node ]
       ret = (mkTermNode retId 0 [sId] InstReturn).node
   in MkFnGraph origName TStr 0 (stmts ++ [ret]) [MkRegionNode 0 Nothing RgnFnBody params [] (map (.nodeId) stmts) retId]
 
@@ -152,7 +148,7 @@ checkTailAccST g inSt accIdx accId = do
       True <- readSTRef okRef | False => pure ()
       Just nd <- lookupNatMap g.nodes sid | Nothing => writeSTRef okRef False
       curB <- readSTRef curBRef
-      ifST (isJust (strConcat nd))
+      ifST (strConcat nd)
         (case nd.src of
           (s0 :: parts) =>
             ifST (s0 == curB)
@@ -317,9 +313,8 @@ tryLowerSelfRec usedNames swIdx fg0 = do
           let True = null selfPos | False => pure False
           ifST (cn == oN)
             (ifST (length tn.src /= ar) (pure False) (do insertNatMap g.nodes termId (retargetCall tn swN (bP :: tn.src)); pure True))
-            (do let putS = builtinExtSym SymStrPutS
-                cId <- addSwStmtST g TStr rid tn.src (InstCall cn)
-                bwId <- addSwStmtST g TBuilder rid [bP, cId] (InstExtCall putS.symId putS.name)
+            (do cId <- addSwStmtST g TStr rid tn.src (InstCall cn)
+                bwId <- addSwStmtST g TBuilder rid [bP, cId] (InstExtCall (BuiltinCall SymStrPutS))
                 insertNatMap g.nodes termId (mkTermNode termId rid [bwId] InstReturn).node
                 insertNatMap g.rgns rid ({ stmts := oldSt ++ [cId, bwId] } rn); pure True)
         InstReturn => do
@@ -330,7 +325,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
               ifST emp (do insertNatMap g.nodes termId (mkTermNode termId rid [bP] InstReturn).node; pure True) (do
                 rv <- lookupNatMap g.nodes retV
                 uCnt <- readIdTableOr uses retV 0
-                ifST (maybe False (\n => isJust (strConcat n) && n.home == rid && uCnt == 1) rv)
+                ifST (maybe False (\n => strConcat n && n.home == rid && uCnt == 1) rv)
                   (do Just cat <- pure rv | Nothing => pure False
                       cl <- filterNonEmptyST g.nodes cat.src
                       ifST (null cl)
@@ -339,8 +334,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV [] oldSt } rn); pure True)
                         (do (_, chainIds) <- emitStrPutChainST g rid bP cl (Just retV)
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV chainIds oldSt } rn); pure True))
-                  (do let sym = builtinExtSym SymStrPutS
-                      bwId <- addSwStmtST g TBuilder rid [bP, retV] (InstExtCall sym.symId sym.name)
+                  (do bwId <- addSwStmtST g TBuilder rid [bP, retV] (InstExtCall (BuiltinCall SymStrPutS))
                       insertNatMap g.nodes termId (mkTermNode termId rid [bwId] InstReturn).node; insertNatMap g.rgns rid ({ stmts := oldSt ++ [bwId] } rn); pure True))
             [sp] => do
               let Just selfId = nthList sp oldSt | Nothing => pure False
@@ -351,7 +345,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
                 (ifST (retV == selfId) (pure (Just (the (List UOpId) [], the (List UOpId) [], False))) (do
                   Just rv <- lookupNatMap g.nodes retV | Nothing => pure Nothing
                   1 <- readIdTableOr uses retV 0 | _ => pure Nothing
-                  let True = isJust (strConcat rv) && rv.home == rid | False => pure Nothing
+                  let True = strConcat rv && rv.home == rid | False => pure Nothing
                   Just cPos <- lookupNatMap stmtIdx retV | Nothing => pure Nothing
                   let True = cPos > sp | False => pure Nothing
                   Just (pre, post) <- splitOnSelfST g.nodes selfId rv.src | Nothing => pure Nothing

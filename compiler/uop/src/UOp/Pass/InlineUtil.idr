@@ -255,11 +255,10 @@ matchConOrAtom nd =
     InstConst (CAtom sid cid) => Just (sid, cid)
     _ => Nothing
 
--- A handle can be an immediate machine word and still denote a resource.
--- Only ordinary values may cross a speculative select or a delayed use.
+-- Capabilities have transfer obligations even when stored in a single word.
 export
 independentValue : Ty -> Bool
-independentValue ty = not (isManagedTy ty) && ty /= THandle
+independentValue ty = not (isManagedTy ty || isStrictlyLinearTy ty)
 
 export
 switchConstKey : UOpNode -> Maybe Integer

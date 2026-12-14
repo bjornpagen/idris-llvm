@@ -17,12 +17,6 @@ import UOp.Types
 
 %default total
 
-||| Frontend argument types for any canonical `BuiltinSym`, lowering `THandle`
-||| parameters to signed 64-bit integers (`ti64`).
-public export
-builtinFrontArgTys : BuiltinSym -> List Ty
-builtinFrontArgTys bs = map ((\t => case t of THandle => ti64; other => other) . fst) (builtinExtSym bs).params
-
 public export
 data BufHook
   = BufSize | BufNew | BufGet BufScalarKind | BufSet BufScalarKind

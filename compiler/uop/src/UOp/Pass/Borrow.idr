@@ -257,7 +257,7 @@ checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STBitSet s -> UOpNode -> ST s ()
 checkSrcUses env meta seen nd = case nd.instr of
   InstCall nm => direct nm
   InstTailCall nm => direct nm
-  InstExtCall sid nm => fixed (externalModes sid nm (length nd.src))
+  InstExtCall target => fixed (Just (externalModes target (length nd.src)))
   InstJump target => jump target
   InstReturn => forEachST nd.src (\u => candidate u (\gs => do
     d <- testBitST meta.destructed u

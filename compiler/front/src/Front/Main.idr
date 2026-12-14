@@ -153,7 +153,13 @@ compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
   buildAll [(root, file)]
 
 rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
-rustBindings cfg inputs = traverse_ buildBinding inputs.providers
+rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
+  -- A restored provider can have an older timestamp than the application
+  -- or its generated TTCs. Keep both under the same verified source key.
+  dirs <- getDirs
+  when (isNothing dirs.output_dir) $ setOutputDir (Just (dirs.build_dir </> "exec"))
+  setBuildDir (dirs.build_dir </> "bindings" </> native.sourceKey)
+  traverse_ buildBinding native.providers
   where
     buildBinding : RustPackage -> Core ()
     buildBinding pkg = do

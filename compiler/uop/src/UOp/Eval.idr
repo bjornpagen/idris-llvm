@@ -936,11 +936,9 @@ evalExtSym SymBigFromIntU [VBits W64 Unsigned a] h = Right (Right (VBig (maskBit
 evalExtSym SymBigToInt [VBig a] h = Right (Right (VBits W64 Signed (maskBits W64 a), h))
 evalExtSym s _ _ = Left (FaultMissingEntity ("ext @" ++ symName s))
 
-evalExt : Nat -> String -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
-evalExt sid nm vs h =
-  case resolveBuiltinSym sid nm of
-    Just s  => evalExtSym s vs h
-    Nothing => Left (FaultMissingEntity ("ext @" ++ nm))
+evalExt : External -> List Val -> Heap -> Either MachineFault (Either Int (Val, Heap))
+evalExt (BuiltinCall s) vs h = evalExtSym s vs h
+evalExt (RustCall key) _ _ = Left (FaultMissingEntity ("ext @" ++ key))
 
 evalAcOp : AcOp -> Val -> Val -> Either MachineFault Val
 evalAcOp AcAdd (VBits w s a) (VBits _ _ b) = Right (VBits w s (bitAdd w a b))
@@ -1501,11 +1499,11 @@ mutual
                 case evalFrameOp fk n nd.ty vs h of
                   Left f => Left (OutFault f h)
                   Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-          InstExtCall sid nm =>
+          InstExtCall target =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (vs, env1) =>
-                case evalExt sid nm vs h of
+                case evalExt target vs h of
                   Left f => Left (OutFault f h)
                   Right (Left code) =>
                     let hE = { traceRev := EvExit code :: h.traceRev } h

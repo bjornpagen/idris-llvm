@@ -78,7 +78,6 @@ mutual
   convert _ t@TBig = pure (Just (Element t Refl))
   convert _ t@TStr = pure (Just (Element t Refl))
   convert _ t@TBuilder = pure (Just (Element t Refl))
-  convert _ t@THandle = pure (Just (Element t Refl))
   convert _ t@(TSum _) = pure (Just (Element t Refl))
   convert _ t@TBuffer = pure (Just (Element t Refl))
   convert _ t@TReuseTok = pure (Just (Element t Refl))

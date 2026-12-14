@@ -481,6 +481,16 @@ export
 operandTy : Loc -> FnBuilder -> UOpId -> Either FrontErr Ty
 operandTy loc b uid = bindingTy <$> resolveOperand loc b uid
 
+data Operands : (0 ids : List UOpId) -> Type where
+  Resolved : (vs : List LocalDef) -> (0 same : length (map Front.Builder.bindingTy vs) = length ids) -> Operands ids
+
+operands : Loc -> FnBuilder -> (xs : List UOpId) -> Either FrontErr (Operands xs)
+operands _ _ [] = Right (Resolved [] Refl)
+operands loc b (x :: xs) = do
+  v <- resolveOperand loc b x
+  Resolved vs same <- operands loc b xs
+  Right (Resolved (v :: vs) (cong S same))
+
 -- A literal or the result of the very same unary check carries its own
 -- evidence. No fact is attached to the unchecked source of the guard.
 established : GuardKind -> LocalDef -> Bool
@@ -491,11 +501,12 @@ guardValue : GuardKind -> CrashCause -> Loc -> LocalDef -> List UOpId ->
              FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 guardValue kind cause loc v extras b = do
   let ty = bindingTy v
-  ts <- traverse (map bindingTy . resolveOperand loc b) extras
-  if not (guardTypesOk kind cause (ty :: ts) ty)
-    then Left (badOperand loc ("invalid " ++ guardKindName kind ++ " guard on " ++ show (ty :: ts)))
-    else if established kind v then Right (bindingId v, b)
-         else Right (emitStmt (InstGuard kind cause loc) ty (bindingId v :: extras) b)
+  Resolved vs same <- operands loc b extras
+  Just view <- pure (guardTyping kind cause (ty :: map bindingTy vs) ty)
+    | Nothing => Left (badOperand loc ("invalid " ++ guardKindName kind ++ " guard on " ++ show (ty :: map bindingTy vs)))
+  if established kind v then Right (bindingId v, b)
+    else Right (emitStmt (InstGuard kind cause loc) ty (bindingId v :: extras)
+                         {arity = trans view.exact (cong S same)} b)
 
 ||| The first operand fixes the result type, even for a guard emitted
 ||| solely to preserve the original crash.
@@ -505,16 +516,6 @@ emitGuardVal : GuardKind -> CrashCause -> Loc -> UOpId -> List UOpId ->
 emitGuardVal kind cause loc val extras b = do
   v <- resolveOperand loc b val
   guardValue kind cause loc v extras b
-
-data Operands : (0 ids : List UOpId) -> Type where
-  Resolved : (vs : List LocalDef) -> (0 same : length (map Front.Builder.bindingTy vs) = length ids) -> Operands ids
-
-operands : Loc -> FnBuilder -> (xs : List UOpId) -> Either FrontErr (Operands xs)
-operands _ _ [] = Right (Resolved [] Refl)
-operands loc b (x :: xs) = do
-  v <- resolveOperand loc b x
-  Resolved vs same <- operands loc b xs
-  Right (Resolved (v :: vs) (cong S same))
 
 ||| Dynamic primitives and clock projections use one typing decision.
 ||| Only the division alternative needs evidence about its second operand.
@@ -626,35 +627,34 @@ emitCall loc info args b = do
   atSite loc (checkedCall b info args ty "call")
   pure (emitStmt (InstCall info.mangledName) ty args b)
 
-emitExternal : Loc -> RustRegistry -> Nat -> String -> Ty -> List UOpId -> FnBuilder ->
+emitExternal : Loc -> RustRegistry -> External -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)
-emitExternal loc imports sid name ret ids b = do
+emitExternal loc imports target ret ids b = do
   ts <- atSite loc (operandTypes b ids)
-  Right () <- pure (checkExternal imports sid name ts ret) | Left e => Left (badOperand loc e)
-  pure (emitStmt (InstExtCall sid name) ret ids b)
+  Right () <- pure (checkExternal imports target ts ret) | Left e => Left (badOperand loc e)
+  pure (emitStmt (InstExtCall target) ret ids b)
 
 export
 emitBuiltin : Loc -> BuiltinSym -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitBuiltin loc bs =
-  let s = builtinExtSym bs
-      ret = case s.ret of THandle => ti64; t => t
-  in emitExternal loc noImports s.symId s.name ret
+emitBuiltin loc bs = emitExternal loc noImports (BuiltinCall bs) (builtinExtSym bs).ret
 
 export
 emitImport : Loc -> RustRegistry -> RustLeaf -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitImport loc imports leaf = emitExternal loc imports rustImportId leaf.symbol leaf.result
+emitImport loc imports leaf = emitExternal loc imports (RustCall leaf.symbol) leaf.result
 
 export
 emitAllocStmt : Loc -> UOpId -> Ty -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitAllocStmt loc input ty b = do
-  kind <- case ty of
-    TBuffer => Right AllocBuffer
-    TIORef _ => Right AllocIORef
-    _ => Left (badOperand loc ("unsupported allocation of " ++ show ty))
-  ts <- atSite loc (operandTypes b [input])
-  unless (allocTypesOk kind ts ty) $
-    Left (badOperand loc ("invalid allocation operand " ++ show ts ++ " for " ++ show ty))
-  pure (emitStmt (InstAlloc kind) ty [input] b)
+emitAllocStmt loc input ty b = case ty of
+  TBuffer => allocate AllocBuffer
+  TIORef _ => allocate AllocIORef
+  _ => Left (badOperand loc ("unsupported allocation of " ++ show ty))
+  where
+    allocate : (k : AllocKind) -> {auto 0 one : allocArity k = 1} -> Either FrontErr (UOpId, FnBuilder)
+    allocate k {one} = do
+      ts <- atSite loc (operandTypes b [input])
+      unless (allocTypesOk k ts ty) $
+        Left (badOperand loc ("invalid allocation operand " ++ show ts ++ " for " ++ show ty))
+      pure (emitStmt (InstAlloc k) ty [input] {arity = one} b)
 
 access : Loc -> Binding (Either FrontErr (UOpId, FnBuilder))
 access loc op ty ids b = do

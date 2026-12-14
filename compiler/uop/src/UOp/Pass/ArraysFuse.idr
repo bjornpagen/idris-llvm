@@ -57,7 +57,7 @@ indexDomainST st bounds n = case (n.instr, n.src) of
   (InstReduce _ _ body, [ext, _]) => bind body [ext]
   (InstArrayBuild _ body, exts) => bind body exts
   (InstGuard g _ _, xs) => case guardCondition g xs of
-    Just (_, SignedIndexBelow ext) => insertNatMap bounds n.nodeId ext
+    Just (Guarded _ (SignedIndexBelow ext) _) => insertNatMap bounds n.nodeId ext
     _ => pure ()
   _ => pure ()
   where
@@ -108,7 +108,7 @@ pullST st uses bounds n = do
       Nothing <- lookupNatMap bounds u | Just len => map (map (subtract 1)) (literal len)
       Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
       let InstGuard g _ _ = nd.instr | _ => pure (constant nd)
-      let Just (_, SignedSliceWithin _ len) = guardCondition g nd.src | _ => pure Nothing
+      let Just (Guarded _ (SignedSliceWithin _ len) _) = guardCondition g nd.src | _ => pure Nothing
       literal len
 
     fits : Integer -> List UOpId -> ST s Bool

@@ -30,7 +30,7 @@ public export
 data ArrayKind : Type where
   AKBuild : (rank : Nat) -> (body : RegionNode) -> (retVal : UOpId) -> (exts : List UOpId) ->
             (0 exact : rank = length exts) -> ArrayKind
-  AKAlloc : (allocKind : AllocKind) -> (countId : UOpId) -> ArrayKind
+  AKAlloc : (kind : AllocKind) -> UOpId -> {0 exact : allocArity kind = 1} -> ArrayKind
 
 public export isLinearKind : ArrayKind -> Bool
 isLinearKind (AKAlloc _ _) = True; isLinearKind _ = False
@@ -254,9 +254,9 @@ classifyRootCandidateST sums gi nd = case (inputs nd, nd.ty) of
                           pure (if ok then Just (AKBuild rank bodyRn retVal exts exact, fp) else Nothing))
                       _ => pure Nothing
                     Nothing => pure Nothing))
-  (FromNode (InstAlloc ak) [cntId] _, TLArray 1 elemTy) =>
+  (FromNode (InstAlloc ak) [cntId] exact, TLArray 1 elemTy) =>
     if not (isSoAAllocKind ak) then pure Nothing
-    else pure (map (\fp => (AKAlloc ak cntId, fp)) (classifyFlatProduct sums elemTy))
+    else pure (map (\fp => (AKAlloc ak cntId {exact}, fp)) (classifyFlatProduct sums elemTy))
   _ => pure Nothing
 
 public export isRawFlatProductArrayNode : List (Nat, List (List Ty)) -> UOpNode -> Bool

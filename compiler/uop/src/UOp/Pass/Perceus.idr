@@ -1236,7 +1236,7 @@ indexSupply names links f = do
   forEachST f.nodes $ \n => do
     let retained = if retainsInSlot n.instr then n.src else case n.instr of
           InstDup => n.src
-          InstExtCall _ _ => n.src
+          InstExtCall _ => n.src
           _ => aliases n
     forEachST retained (expose (n.op == OpDup) n.home)
   -- Arena admission proves every region reaches this root. Visit the

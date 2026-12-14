@@ -11,12 +11,6 @@ import UOp.Types
 
 %default total
 
--- Rust imports borrow every managed argument until the call returns.
--- The descriptor digest and leaf symbol travel together in the name.
-public export
-rustImportId : Nat
-rustImportId = 65536
-
 -- These are the measured ABI decisions. A shared slice and a writable
 -- receipt both occupy two C operands, but only a driver operation can
 -- name a receipt. Retain the distinction until the final call.
@@ -176,31 +170,14 @@ Eq MemEffect where
   _             == _             = False
 
 public export
-record ExtFlags where
-  constructor MkExtFlags
-  isFork            : Bool
-  isAllocatorHelper : Bool
-  foldable          : Bool
-  writesRc          : Bool
-  noReturn          : Bool
-  cold              : Bool
-  alwaysInline      : Bool
-
-public export
-defaultExtFlags : ExtFlags
-defaultExtFlags = MkExtFlags False False False False False False False
-
-public export
 record ExtSym where
   constructor MkExtSym
-  symId     : Nat
   name      : String
   params    : List (Ty, OwnershipMode)
   ret       : Ty
   effects   : Effects
   mem       : MemEffect
   allocates : Bool
-  flags     : ExtFlags
 
 ||| An ordered builtin can be redundant after its operands are evaluated.
 ||| This never licenses a floating recipe at construction.
@@ -210,8 +187,6 @@ extCanHashCons s =
      canEliminate s.effects
   && s.mem == MemNone
   && not s.allocates
-  && not s.flags.writesRc
-  && not s.flags.isFork
 
 ||| Single-source heap-read invalidation predicate for external calls:
 ||| true iff calling `s` may write heap memory or mutate reference counts,
@@ -220,17 +195,16 @@ extCanHashCons s =
 ||| `extCanHashCons s` (pure value numbering).
 public export
 extSymInvalidatesHeapReads : ExtSym -> Bool
-extSymInvalidatesHeapReads s = s.mem == MemWrite || s.flags.writesRc
+extSymInvalidatesHeapReads s = s.mem == MemWrite
 
-||| Closed runtime ABI. New symbols are appended to preserve existing IDs.
+||| Closed runtime ABI.
 ||| Compiler passes pattern-match `BuiltinSym` directly with zero string comparisons.
 public export
 data BuiltinSym
-  -- 0..15: Core IO, String, BigInt, Arena & Shard-Fork
+  -- 0..11: Core IO, String, BigInt
   = SymIoPutStr | SymIoPutChar | SymIoPutS | SymExit
   | SymStrLength | SymStrBytesLength | SymStrScalarBytes | SymStrFreeze
   | SymBigAdd | SymBigCmp | SymNatFromBig | SymToInt
-  | SymArenaOpen | SymArenaClose | SymMemrefCopy | SymShardFork
   -- 16..28: BigInt arithmetic, bitwise & conversions
   | SymBigSub | SymBigMul | SymBigDiv | SymBigMod
   | SymBigNeg | SymBigAnd | SymBigOr | SymBigXor
@@ -286,10 +260,6 @@ symId SymBigAdd                  = 8
 symId SymBigCmp                  = 9
 symId SymNatFromBig              = 10
 symId SymToInt                   = 11
-symId SymArenaOpen               = 12
-symId SymArenaClose              = 13
-symId SymMemrefCopy              = 14
-symId SymShardFork               = 15
 symId SymBigSub                  = 16
 symId SymBigMul                  = 17
 symId SymBigDiv                  = 18
@@ -409,10 +379,6 @@ symFromId 8   = Just SymBigAdd
 symFromId 9   = Just SymBigCmp
 symFromId 10  = Just SymNatFromBig
 symFromId 11  = Just SymToInt
-symFromId 12  = Just SymArenaOpen
-symFromId 13  = Just SymArenaClose
-symFromId 14  = Just SymMemrefCopy
-symFromId 15  = Just SymShardFork
 symFromId 16  = Just SymBigSub
 symFromId 17  = Just SymBigMul
 symFromId 18  = Just SymBigDiv
@@ -537,10 +503,6 @@ symIdRoundtrip SymBigAdd                  = Refl
 symIdRoundtrip SymBigCmp                  = Refl
 symIdRoundtrip SymNatFromBig              = Refl
 symIdRoundtrip SymToInt                   = Refl
-symIdRoundtrip SymArenaOpen               = Refl
-symIdRoundtrip SymArenaClose              = Refl
-symIdRoundtrip SymMemrefCopy              = Refl
-symIdRoundtrip SymShardFork               = Refl
 symIdRoundtrip SymBigSub                  = Refl
 symIdRoundtrip SymBigMul                  = Refl
 symIdRoundtrip SymBigDiv                  = Refl
@@ -671,173 +633,143 @@ public export
 ow : Ty -> (Ty, OwnershipMode)
 ow t = (t, Owned)
 
-public export
-flFold : ExtFlags
-flFold = { foldable := True } defaultExtFlags
-
-public export
-flFoldIn : ExtFlags
-flFoldIn = { foldable := True, alwaysInline := True } defaultExtFlags
-
-public export
-flFoldRcIn : ExtFlags
-flFoldRcIn = { foldable := True, writesRc := True, alwaysInline := True } defaultExtFlags
-
-public export
-mkSym : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty ->
-        Effects -> MemEffect -> Bool -> ExtFlags -> ExtSym
-mkSym s nm ps r eff mem alloc fl = MkExtSym (symId s) nm ps r eff mem alloc fl
-
-public export
-ioW : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-ioW s nm ps r = mkSym s nm ps r effIO MemWrite False defaultExtFlags
+ioW : String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
+ioW nm ps r = MkExtSym nm ps r effIO MemWrite False
 
 -- A File can hold a child process. Both ways of closing it can wait.
-closeIO : BuiltinSym -> String -> Ty -> ExtSym
-closeIO s nm r = mkSym s nm [br THandle] r (joinEff effIO effWait) MemWrite False defaultExtFlags
+closeIO : String -> Ty -> ExtSym
+closeIO nm r = MkExtSym nm [br ti64] r (joinEff effIO effWait) MemWrite False
 
-public export
-ioWAlloc : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-ioWAlloc s nm ps r = mkSym s nm ps r effIO MemWrite True defaultExtFlags
+ioWAlloc : String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
+ioWAlloc nm ps r = MkExtSym nm ps r effIO MemWrite True
 
-public export
-ioR : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-ioR s nm ps r = mkSym s nm ps r effIO MemRead False defaultExtFlags
+ioR : String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
+ioR nm ps r = MkExtSym nm ps r effIO MemRead False
 
-public export
-bgW : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-bgW s nm ps r = mkSym s nm ps r pureEff MemWrite True flFold
+bgW : String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
+bgW nm ps r = MkExtSym nm ps r pureEff MemWrite True
 
-public export
-bgIn : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-bgIn s nm ps r = mkSym s nm ps r pureEff MemWrite True flFoldIn
-
-public export
-stA : BuiltinSym -> String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
-stA s nm ps r = mkSym s nm ps r pureEff MemArgMemRead False flFold
+stA : String -> List (Ty, OwnershipMode) -> Ty -> ExtSym
+stA nm ps r = MkExtSym nm ps r pureEff MemArgMemRead False
 
 ||| ABI, effect and memory metadata for every builtin.
 public export
 builtinExtSym : BuiltinSym -> ExtSym
-builtinExtSym s@SymIoPutStr                = ioW s "idris_rt_io_put_str" [br TStr] TUnit
-builtinExtSym s@SymIoPutChar               = ioW s "idris_rt_io_put_char" [br TChar] TUnit
-builtinExtSym s@SymIoPutS                  = ioW s "idris_rt_io_put_s" [br ti64] TUnit
-builtinExtSym s@SymExit                    = mkSym s "idris_rt_exit" [br tu8] TUnit effExit MemWrite False ({ noReturn := True } defaultExtFlags)
-builtinExtSym s@SymStrLength               = stA s "idris_rt_str_length" [br TStr] ti64
-builtinExtSym s@SymStrBytesLength          = stA s "idris_rt_str_bytes_length" [br TStr] ti64
-builtinExtSym s@SymStrScalarBytes          = mkSym s "idris_rt_str_scalar_bytes" [br TChar] ti64 pureEff MemNone False flFold
-builtinExtSym s@SymStrFreeze               = mkSym s "idris_rt_str_freeze" [ow TBuilder] TStr pureEff MemWrite False defaultExtFlags
-builtinExtSym s@SymBigAdd                  = bgIn s "idris_rt_big_add" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigCmp                  = mkSym s "idris_rt_big_cmp" [br TBig, br TBig] ti32 pureEff MemRead False flFoldIn
-builtinExtSym s@SymNatFromBig              = mkSym s "idris_rt_nat_from_big" [br TBig] TBig pureEff MemWrite False flFoldRcIn
-builtinExtSym s@SymToInt                   = mkSym s "idris_rt_to_int" [br TF64] ti64 pureEff MemNone False flFold
-builtinExtSym s@SymArenaOpen               = mkSym s "idris_rt_arena_open" [br ti64] THandle pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymArenaClose              = mkSym s "idris_rt_arena_close" [ow THandle] TUnit pureEff MemWrite False defaultExtFlags
-builtinExtSym s@SymMemrefCopy              = mkSym s "idris_rt_memref_copy" [br ti64, br ti32, br THandle, br THandle] TUnit pureEff MemWrite False defaultExtFlags
-builtinExtSym s@SymShardFork               = mkSym s "idris_rt_shard_fork" [ow (TClosure 0)] THandle effIO MemWrite True ({ isFork := True } defaultExtFlags)
-builtinExtSym s@SymBigSub                  = bgIn s "idris_rt_big_sub" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigMul                  = bgIn s "idris_rt_big_mul" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigDiv                  = bgW  s "idris_rt_big_div" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigMod                  = bgW  s "idris_rt_big_mod" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigNeg                  = bgIn s "idris_rt_big_neg" [br TBig] TBig
-builtinExtSym s@SymBigAnd                  = bgW  s "idris_rt_big_and" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigOr                   = bgW  s "idris_rt_big_or" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigXor                  = bgW  s "idris_rt_big_xor" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigShl                  = bgW  s "idris_rt_big_shl" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigShr                  = bgW  s "idris_rt_big_shr" [br TBig, br TBig] TBig
-builtinExtSym s@SymBigFromDouble           = bgW  s "idris_rt_big_from_double" [br TF64] TBig
-builtinExtSym s@SymBigToDouble             = mkSym s "idris_rt_big_to_double" [br TBig] TF64 pureEff MemRead False flFold
-builtinExtSym s@SymBigFromStr              = bgW  s "idris_rt_big_from_str" [br TStr] TBig
-builtinExtSym s@SymStrHead                 = stA  s "idris_rt_str_head" [br TStr] TChar
-builtinExtSym s@SymStrTail                 = bgW  s "idris_rt_str_tail" [br TStr] TStr
-builtinExtSym s@SymStrIndex                = stA  s "idris_rt_str_index" [br TStr, br ti64] TChar
-builtinExtSym s@SymStrReverse              = bgW  s "idris_rt_str_reverse" [br TStr] TStr
-builtinExtSym s@SymStrSubstr               = bgW  s "idris_rt_str_substr" [br TStr, br ti64, br ti64] TStr
-builtinExtSym s@SymStrCmp                  = mkSym s "idris_rt_str_cmp" [br TStr, br TStr] ti32 pureEff MemRead False flFold
-builtinExtSym s@SymStrToInt                = mkSym s "idris_rt_str_to_int" [br TStr] ti64 pureEff MemRead False flFold
-builtinExtSym s@SymStrToDouble             = mkSym s "idris_rt_str_to_double" [br TStr] TF64 pureEff MemRead False flFold
-builtinExtSym s@SymIoGetLine               = ioWAlloc s "idris_rt_io_get_line" [] TStr
-builtinExtSym s@SymIoGetByte               = ioW s "idris_rt_io_get_byte" [] ti32
-builtinExtSym s@SymIoPutU                  = ioW s "idris_rt_io_put_u" [br tu64] TUnit
-builtinExtSym s@SymIoPutF64                = ioW s "idris_rt_io_put_f64" [br TF64] TUnit
-builtinExtSym s@SymIoPutBig                = ioW s "idris_rt_io_put_big" [br TBig] TUnit
-builtinExtSym s@SymBigFromIntS             = bgIn s "idris_rt_big_from_int_s" [br ti64] TBig
-builtinExtSym s@SymBigFromIntU             = bgIn s "idris_rt_big_from_int_u" [br tu64] TBig
-builtinExtSym s@SymBigToInt                = mkSym s "idris_rt_big_to_int" [br TBig] ti64 pureEff MemRead False flFoldIn
-builtinExtSym s@SymIoArgCount              = mkSym s "idris_rt_io_arg_count" [] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymIoArg                   = mkSym s "idris_rt_io_arg" [br ti64] TStr pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymBigPred                 = bgIn s "idris_rt_big_pred" [br TBig] TBig
-builtinExtSym s@SymSmallWord               = mkSym s "idris_rt_small_word" [br ti64] TBig pureEff MemNone False flFoldIn
-builtinExtSym s@SymStrScalarAt             = stA s "idris_rt_str_scalar_at" [br TStr, br ti64] TChar
-builtinExtSym s@SymStrDropBytes            = bgW s "idris_rt_str_drop_bytes" [br TStr, br ti64] TStr
-builtinExtSym s@SymIoStrerror              = mkSym s "idris_rt_io_strerror" [br ti64] TStr pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymIoBufferCopy            = ioW s "idris_rt_io_buffer_copy" [br TBuffer, br ti64, br ti64, br TBuffer, br ti64] TUnit
-builtinExtSym s@SymIoBufferSetString       = ioW s "idris_rt_io_buffer_set_string" [br TBuffer, br ti64, br TStr] TUnit
-builtinExtSym s@SymIoBufferGetString       = ioWAlloc s "idris_rt_io_buffer_get_string" [br TBuffer, br ti64, br ti64] TStr
-builtinExtSym s@SymIoReadBytes             = ioW s "idris_rt_io_read_bytes" [br THandle, br TBuffer, br ti64, br ti64] ti64
-builtinExtSym s@SymIoWriteBytes            = ioW s "idris_rt_io_write_bytes" [br THandle, br TBuffer, br ti64, br ti64] ti64
-builtinExtSym s@SymIoEof                   = ioW s "idris_rt_io_eof" [br THandle] ti64
-builtinExtSym s@SymIoFileOpen              = ioW s "idris_rt_io_file_open" [br TStr, br TStr] THandle
-builtinExtSym s@SymIoFileClose             = closeIO s "idris_rt_io_file_close" TUnit
-builtinExtSym s@SymIoPipeOpen              = ioW s "idris_rt_io_pipe_open" [br TStr, br TStr] THandle
-builtinExtSym s@SymIoPipeClose             = closeIO s "idris_rt_io_pipe_close" ti64
-builtinExtSym s@SymIoGrant                 = ioW s "idris_rt_io_grant" [] ti64
-builtinExtSym s@SymIoJobs                  = mkSym s "idris_rt_io_jobs" [br TStr] TStr (joinEff effIO effWait) MemWrite True defaultExtFlags
-builtinExtSym s@SymIoFileError             = ioW s "idris_rt_io_file_error" [br THandle] ti64
-builtinExtSym s@SymIoFileErrno             = ioR s "idris_rt_io_file_errno" [] ti64
-builtinExtSym s@SymIoFileReadLine          = ioW s "idris_rt_io_file_read_line" [br THandle] THandle
-builtinExtSym s@SymIoFileReadChars         = ioW s "idris_rt_io_file_read_chars" [br ti64, br THandle] THandle
-builtinExtSym s@SymIoFileReadChar          = ioW s "idris_rt_io_file_read_char" [br THandle] ti64
-builtinExtSym s@SymIoFileWriteLine         = ioW s "idris_rt_io_file_write_line" [br THandle, br TStr] ti64
-builtinExtSym s@SymIoFileFlush             = ioW s "idris_rt_io_file_flush" [br THandle] ti64
-builtinExtSym s@SymIoFileSeekLine          = ioW s "idris_rt_io_file_seek_line" [br THandle] ti64
-builtinExtSym s@SymIoFileRemove            = ioW s "idris_rt_io_file_remove" [br TStr] ti64
-builtinExtSym s@SymIoFileSize              = ioW s "idris_rt_io_file_size" [br THandle] ti64
-builtinExtSym s@SymIoFilePoll              = ioW s "idris_rt_io_file_poll" [br THandle] ti64
-builtinExtSym s@SymIoFileIsTty             = ioW s "idris_rt_io_file_is_tty" [br THandle] ti64
-builtinExtSym s@SymIoFileTime              = ioW s "idris_rt_io_file_time" [br THandle] THandle
-builtinExtSym s@SymHandleFileTimeAtimeSec  = mkSym s "idris_rt_handle_file_time_atime_sec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymHandleFileTimeAtimeNsec = mkSym s "idris_rt_handle_file_time_atime_nsec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymHandleFileTimeMtimeSec  = mkSym s "idris_rt_handle_file_time_mtime_sec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymHandleFileTimeMtimeNsec = mkSym s "idris_rt_handle_file_time_mtime_nsec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymHandleFileTimeCtimeSec  = mkSym s "idris_rt_handle_file_time_ctime_sec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymHandleFileTimeCtimeNsec = mkSym s "idris_rt_handle_file_time_ctime_nsec" [br THandle] ti64 pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymIoFileChmod             = ioW s "idris_rt_io_file_chmod" [br TStr, br ti64] ti64
-builtinExtSym s@SymIoDirCurrent            = ioW s "idris_rt_io_dir_current" [] THandle
-builtinExtSym s@SymIoDirChange             = ioW s "idris_rt_io_dir_change" [br TStr] ti64
-builtinExtSym s@SymIoDirCreate             = ioW s "idris_rt_io_dir_create" [br TStr] ti64
-builtinExtSym s@SymIoDirRemove             = ioW s "idris_rt_io_dir_remove" [br TStr] TUnit
-builtinExtSym s@SymIoDirOpen               = ioW s "idris_rt_io_dir_open" [br TStr] THandle
-builtinExtSym s@SymIoDirClose              = ioW s "idris_rt_io_dir_close" [br THandle] TUnit
-builtinExtSym s@SymIoDirEntry              = ioW s "idris_rt_io_dir_entry" [br THandle] THandle
-builtinExtSym s@SymIoEnvGet                = ioW s "idris_rt_io_env_get" [br TStr] THandle
-builtinExtSym s@SymIoEnvPair               = ioW s "idris_rt_io_env_pair" [br ti64] THandle
-builtinExtSym s@SymIoEnvSet                = ioW s "idris_rt_io_env_set" [br TStr, br TStr, br ti64] ti64
-builtinExtSym s@SymIoEnvUnset              = ioW s "idris_rt_io_env_unset" [br TStr] ti64
-builtinExtSym s@SymIoSleep                 = ioW s "idris_rt_io_sleep" [br ti64] TUnit
-builtinExtSym s@SymIoUsleep                = ioW s "idris_rt_io_usleep" [br ti64] TUnit
-builtinExtSym s@SymIoTime                  = ioW s "idris_rt_io_time" [] ti64
-builtinExtSym s@SymIoPid                   = ioR s "idris_rt_io_pid" [] ti64
-builtinExtSym s@SymIoTermRaw               = ioW s "idris_rt_io_term_raw" [] ti64
-builtinExtSym s@SymIoTermReset             = ioW s "idris_rt_io_term_reset" [] TUnit
-builtinExtSym s@SymIoTermCols              = ioW s "idris_rt_io_term_cols" [] ti64
-builtinExtSym s@SymIoTermLines             = ioW s "idris_rt_io_term_lines" [] ti64
-builtinExtSym s@SymIoErrno                 = ioR s "idris_rt_io_errno" [] ti64
-builtinExtSym s@SymIoClockMonotonic        = ioW s "idris_rt_io_clock_monotonic" [] ti64
-builtinExtSym s@SymIoClockUtc              = ioW s "idris_rt_io_clock_utc" [] ti64
-builtinExtSym s@SymIoClockProcess          = ioW s "idris_rt_io_clock_process" [] ti64
-builtinExtSym s@SymIoClockThread           = ioW s "idris_rt_io_clock_thread" [] ti64
-builtinExtSym s@SymHandleString            = mkSym s "idris_rt_handle_string" [br THandle] TStr effIO MemWrite False ({ writesRc := True } defaultExtFlags)
-builtinExtSym s@SymIoHandleFree            = ioW s "idris_rt_io_handle_free" [br THandle] TUnit
-builtinExtSym s@SymHandleHoldsString       = mkSym s "idris_rt_handle_holds_string" [br THandle] TBool pureEff MemRead False defaultExtFlags
-builtinExtSym s@SymIoNProcessors           = ioR s "idris_rt_io_n_processors" [] ti64
-builtinExtSym s@SymStrConcat               = mkSym s "idris_rt_str_concat" [] TStr pureEff MemNone True flFold
-builtinExtSym s@SymStrPutS                 = mkSym s "idris_rt_str_put_s_bld" [ow TBuilder, br TStr] TBuilder pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymStrPutC                 = mkSym s "idris_rt_str_put_c_bld" [ow TBuilder, br TChar] TBuilder pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymStrPutI                 = mkSym s "idris_rt_str_put_i_bld" [ow TBuilder, br ti64] TBuilder pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymStrPutU                 = mkSym s "idris_rt_str_put_u_bld" [ow TBuilder, br tu64] TBuilder pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymStrPutD                 = mkSym s "idris_rt_str_put_d_bld" [ow TBuilder, br TF64] TBuilder pureEff MemWrite True defaultExtFlags
-builtinExtSym s@SymStrPutB                 = mkSym s "idris_rt_str_put_b_bld" [ow TBuilder, br TBig] TBuilder pureEff MemWrite True defaultExtFlags
+builtinExtSym SymIoPutStr                = ioW "idris_rt_io_put_str" [br TStr] TUnit
+builtinExtSym SymIoPutChar               = ioW "idris_rt_io_put_char" [br TChar] TUnit
+builtinExtSym SymIoPutS                  = ioW "idris_rt_io_put_s" [br ti64] TUnit
+builtinExtSym SymExit                    = MkExtSym "idris_rt_exit" [br tu8] TUnit effExit MemWrite False
+builtinExtSym SymStrLength               = stA "idris_rt_str_length" [br TStr] ti64
+builtinExtSym SymStrBytesLength          = stA "idris_rt_str_bytes_length" [br TStr] ti64
+builtinExtSym SymStrScalarBytes          = MkExtSym "idris_rt_str_scalar_bytes" [br TChar] ti64 pureEff MemNone False
+builtinExtSym SymStrFreeze               = MkExtSym "idris_rt_str_freeze" [ow TBuilder] TStr pureEff MemWrite False
+builtinExtSym SymBigAdd                  = bgW "idris_rt_big_add" [br TBig, br TBig] TBig
+builtinExtSym SymBigCmp                  = MkExtSym "idris_rt_big_cmp" [br TBig, br TBig] ti32 pureEff MemRead False
+builtinExtSym SymNatFromBig              = MkExtSym "idris_rt_nat_from_big" [br TBig] TBig pureEff MemWrite False
+builtinExtSym SymToInt                   = MkExtSym "idris_rt_to_int" [br TF64] ti64 pureEff MemNone False
+builtinExtSym SymBigSub                  = bgW "idris_rt_big_sub" [br TBig, br TBig] TBig
+builtinExtSym SymBigMul                  = bgW "idris_rt_big_mul" [br TBig, br TBig] TBig
+builtinExtSym SymBigDiv                  = bgW "idris_rt_big_div" [br TBig, br TBig] TBig
+builtinExtSym SymBigMod                  = bgW "idris_rt_big_mod" [br TBig, br TBig] TBig
+builtinExtSym SymBigNeg                  = bgW "idris_rt_big_neg" [br TBig] TBig
+builtinExtSym SymBigAnd                  = bgW "idris_rt_big_and" [br TBig, br TBig] TBig
+builtinExtSym SymBigOr                   = bgW "idris_rt_big_or" [br TBig, br TBig] TBig
+builtinExtSym SymBigXor                  = bgW "idris_rt_big_xor" [br TBig, br TBig] TBig
+builtinExtSym SymBigShl                  = bgW "idris_rt_big_shl" [br TBig, br TBig] TBig
+builtinExtSym SymBigShr                  = bgW "idris_rt_big_shr" [br TBig, br TBig] TBig
+builtinExtSym SymBigFromDouble           = bgW "idris_rt_big_from_double" [br TF64] TBig
+builtinExtSym SymBigToDouble             = MkExtSym "idris_rt_big_to_double" [br TBig] TF64 pureEff MemRead False
+builtinExtSym SymBigFromStr              = bgW "idris_rt_big_from_str" [br TStr] TBig
+builtinExtSym SymStrHead                 = stA "idris_rt_str_head" [br TStr] TChar
+builtinExtSym SymStrTail                 = bgW "idris_rt_str_tail" [br TStr] TStr
+builtinExtSym SymStrIndex                = stA "idris_rt_str_index" [br TStr, br ti64] TChar
+builtinExtSym SymStrReverse              = bgW "idris_rt_str_reverse" [br TStr] TStr
+builtinExtSym SymStrSubstr               = bgW "idris_rt_str_substr" [br TStr, br ti64, br ti64] TStr
+builtinExtSym SymStrCmp                  = MkExtSym "idris_rt_str_cmp" [br TStr, br TStr] ti32 pureEff MemRead False
+builtinExtSym SymStrToInt                = MkExtSym "idris_rt_str_to_int" [br TStr] ti64 pureEff MemRead False
+builtinExtSym SymStrToDouble             = MkExtSym "idris_rt_str_to_double" [br TStr] TF64 pureEff MemRead False
+builtinExtSym SymIoGetLine               = ioWAlloc "idris_rt_io_get_line" [] TStr
+builtinExtSym SymIoGetByte               = ioW "idris_rt_io_get_byte" [] ti32
+builtinExtSym SymIoPutU                  = ioW "idris_rt_io_put_u" [br tu64] TUnit
+builtinExtSym SymIoPutF64                = ioW "idris_rt_io_put_f64" [br TF64] TUnit
+builtinExtSym SymIoPutBig                = ioW "idris_rt_io_put_big" [br TBig] TUnit
+builtinExtSym SymBigFromIntS             = bgW "idris_rt_big_from_int_s" [br ti64] TBig
+builtinExtSym SymBigFromIntU             = bgW "idris_rt_big_from_int_u" [br tu64] TBig
+builtinExtSym SymBigToInt                = MkExtSym "idris_rt_big_to_int" [br TBig] ti64 pureEff MemRead False
+builtinExtSym SymIoArgCount              = MkExtSym "idris_rt_io_arg_count" [] ti64 pureEff MemRead False
+builtinExtSym SymIoArg                   = MkExtSym "idris_rt_io_arg" [br ti64] TStr pureEff MemWrite True
+builtinExtSym SymBigPred                 = bgW "idris_rt_big_pred" [br TBig] TBig
+builtinExtSym SymSmallWord               = MkExtSym "idris_rt_small_word" [br ti64] TBig pureEff MemNone False
+builtinExtSym SymStrScalarAt             = stA "idris_rt_str_scalar_at" [br TStr, br ti64] TChar
+builtinExtSym SymStrDropBytes            = bgW "idris_rt_str_drop_bytes" [br TStr, br ti64] TStr
+builtinExtSym SymIoStrerror              = MkExtSym "idris_rt_io_strerror" [br ti64] TStr pureEff MemWrite True
+builtinExtSym SymIoBufferCopy            = ioW "idris_rt_io_buffer_copy" [br TBuffer, br ti64, br ti64, br TBuffer, br ti64] TUnit
+builtinExtSym SymIoBufferSetString       = ioW "idris_rt_io_buffer_set_string" [br TBuffer, br ti64, br TStr] TUnit
+builtinExtSym SymIoBufferGetString       = ioWAlloc "idris_rt_io_buffer_get_string" [br TBuffer, br ti64, br ti64] TStr
+builtinExtSym SymIoReadBytes             = ioW "idris_rt_io_read_bytes" [br ti64, br TBuffer, br ti64, br ti64] ti64
+builtinExtSym SymIoWriteBytes            = ioW "idris_rt_io_write_bytes" [br ti64, br TBuffer, br ti64, br ti64] ti64
+builtinExtSym SymIoEof                   = ioW "idris_rt_io_eof" [br ti64] ti64
+builtinExtSym SymIoFileOpen              = ioW "idris_rt_io_file_open" [br TStr, br TStr] ti64
+builtinExtSym SymIoFileClose             = closeIO "idris_rt_io_file_close" TUnit
+builtinExtSym SymIoPipeOpen              = ioW "idris_rt_io_pipe_open" [br TStr, br TStr] ti64
+builtinExtSym SymIoPipeClose             = closeIO "idris_rt_io_pipe_close" ti64
+builtinExtSym SymIoGrant                 = ioW "idris_rt_io_grant" [] ti64
+builtinExtSym SymIoJobs                  = MkExtSym "idris_rt_io_jobs" [br TStr] TStr (joinEff effIO effWait) MemWrite True
+builtinExtSym SymIoFileError             = ioW "idris_rt_io_file_error" [br ti64] ti64
+builtinExtSym SymIoFileErrno             = ioR "idris_rt_io_file_errno" [] ti64
+builtinExtSym SymIoFileReadLine          = ioW "idris_rt_io_file_read_line" [br ti64] ti64
+builtinExtSym SymIoFileReadChars         = ioW "idris_rt_io_file_read_chars" [br ti64, br ti64] ti64
+builtinExtSym SymIoFileReadChar          = ioW "idris_rt_io_file_read_char" [br ti64] ti64
+builtinExtSym SymIoFileWriteLine         = ioW "idris_rt_io_file_write_line" [br ti64, br TStr] ti64
+builtinExtSym SymIoFileFlush             = ioW "idris_rt_io_file_flush" [br ti64] ti64
+builtinExtSym SymIoFileSeekLine          = ioW "idris_rt_io_file_seek_line" [br ti64] ti64
+builtinExtSym SymIoFileRemove            = ioW "idris_rt_io_file_remove" [br TStr] ti64
+builtinExtSym SymIoFileSize              = ioW "idris_rt_io_file_size" [br ti64] ti64
+builtinExtSym SymIoFilePoll              = ioW "idris_rt_io_file_poll" [br ti64] ti64
+builtinExtSym SymIoFileIsTty             = ioW "idris_rt_io_file_is_tty" [br ti64] ti64
+builtinExtSym SymIoFileTime              = ioW "idris_rt_io_file_time" [br ti64] ti64
+builtinExtSym SymHandleFileTimeAtimeSec  = MkExtSym "idris_rt_handle_file_time_atime_sec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymHandleFileTimeAtimeNsec = MkExtSym "idris_rt_handle_file_time_atime_nsec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymHandleFileTimeMtimeSec  = MkExtSym "idris_rt_handle_file_time_mtime_sec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymHandleFileTimeMtimeNsec = MkExtSym "idris_rt_handle_file_time_mtime_nsec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymHandleFileTimeCtimeSec  = MkExtSym "idris_rt_handle_file_time_ctime_sec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymHandleFileTimeCtimeNsec = MkExtSym "idris_rt_handle_file_time_ctime_nsec" [br ti64] ti64 pureEff MemRead False
+builtinExtSym SymIoFileChmod             = ioW "idris_rt_io_file_chmod" [br TStr, br ti64] ti64
+builtinExtSym SymIoDirCurrent            = ioW "idris_rt_io_dir_current" [] ti64
+builtinExtSym SymIoDirChange             = ioW "idris_rt_io_dir_change" [br TStr] ti64
+builtinExtSym SymIoDirCreate             = ioW "idris_rt_io_dir_create" [br TStr] ti64
+builtinExtSym SymIoDirRemove             = ioW "idris_rt_io_dir_remove" [br TStr] TUnit
+builtinExtSym SymIoDirOpen               = ioW "idris_rt_io_dir_open" [br TStr] ti64
+builtinExtSym SymIoDirClose              = ioW "idris_rt_io_dir_close" [br ti64] TUnit
+builtinExtSym SymIoDirEntry              = ioW "idris_rt_io_dir_entry" [br ti64] ti64
+builtinExtSym SymIoEnvGet                = ioW "idris_rt_io_env_get" [br TStr] ti64
+builtinExtSym SymIoEnvPair               = ioW "idris_rt_io_env_pair" [br ti64] ti64
+builtinExtSym SymIoEnvSet                = ioW "idris_rt_io_env_set" [br TStr, br TStr, br ti64] ti64
+builtinExtSym SymIoEnvUnset              = ioW "idris_rt_io_env_unset" [br TStr] ti64
+builtinExtSym SymIoSleep                 = ioW "idris_rt_io_sleep" [br ti64] TUnit
+builtinExtSym SymIoUsleep                = ioW "idris_rt_io_usleep" [br ti64] TUnit
+builtinExtSym SymIoTime                  = ioW "idris_rt_io_time" [] ti64
+builtinExtSym SymIoPid                   = ioR "idris_rt_io_pid" [] ti64
+builtinExtSym SymIoTermRaw               = ioW "idris_rt_io_term_raw" [] ti64
+builtinExtSym SymIoTermReset             = ioW "idris_rt_io_term_reset" [] TUnit
+builtinExtSym SymIoTermCols              = ioW "idris_rt_io_term_cols" [] ti64
+builtinExtSym SymIoTermLines             = ioW "idris_rt_io_term_lines" [] ti64
+builtinExtSym SymIoErrno                 = ioR "idris_rt_io_errno" [] ti64
+builtinExtSym SymIoClockMonotonic        = ioW "idris_rt_io_clock_monotonic" [] ti64
+builtinExtSym SymIoClockUtc              = ioW "idris_rt_io_clock_utc" [] ti64
+builtinExtSym SymIoClockProcess          = ioW "idris_rt_io_clock_process" [] ti64
+builtinExtSym SymIoClockThread           = ioW "idris_rt_io_clock_thread" [] ti64
+builtinExtSym SymHandleString            = MkExtSym "idris_rt_handle_string" [br ti64] TStr effIO MemWrite False
+builtinExtSym SymIoHandleFree            = ioW "idris_rt_io_handle_free" [br ti64] TUnit
+builtinExtSym SymHandleHoldsString       = MkExtSym "idris_rt_handle_holds_string" [br ti64] TBool pureEff MemRead False
+builtinExtSym SymIoNProcessors           = ioR "idris_rt_io_n_processors" [] ti64
+builtinExtSym SymStrConcat               = MkExtSym "idris_rt_str_concat" [] TStr pureEff MemNone True
+builtinExtSym SymStrPutS                 = MkExtSym "idris_rt_str_put_s_bld" [ow TBuilder, br TStr] TBuilder pureEff MemWrite True
+builtinExtSym SymStrPutC                 = MkExtSym "idris_rt_str_put_c_bld" [ow TBuilder, br TChar] TBuilder pureEff MemWrite True
+builtinExtSym SymStrPutI                 = MkExtSym "idris_rt_str_put_i_bld" [ow TBuilder, br ti64] TBuilder pureEff MemWrite True
+builtinExtSym SymStrPutU                 = MkExtSym "idris_rt_str_put_u_bld" [ow TBuilder, br tu64] TBuilder pureEff MemWrite True
+builtinExtSym SymStrPutD                 = MkExtSym "idris_rt_str_put_d_bld" [ow TBuilder, br TF64] TBuilder pureEff MemWrite True
+builtinExtSym SymStrPutB                 = MkExtSym "idris_rt_str_put_b_bld" [ow TBuilder, br TBig] TBuilder pureEff MemWrite True
 
 public export
 symName : BuiltinSym -> String
@@ -847,111 +779,21 @@ public export
 Show BuiltinSym where
   show = symName
 
+-- A builtin carries exactly its closed opcode. Imported calls carry
+-- only a digest-qualified symbol, checked in this module's registry.
 public export
-allBuiltinSyms : List BuiltinSym
-allBuiltinSyms =
-  [ SymIoPutStr, SymIoPutChar, SymIoPutS, SymExit
-  , SymStrLength, SymStrBytesLength, SymStrScalarBytes, SymStrFreeze
-  , SymBigAdd, SymBigCmp, SymNatFromBig, SymToInt
-  , SymArenaOpen, SymArenaClose, SymMemrefCopy, SymShardFork
-  , SymBigSub, SymBigMul, SymBigDiv, SymBigMod
-  , SymBigNeg, SymBigAnd, SymBigOr, SymBigXor
-  , SymBigShl, SymBigShr, SymBigFromDouble, SymBigToDouble, SymBigFromStr
-  , SymStrHead, SymStrTail, SymStrIndex, SymStrReverse
-  , SymStrSubstr, SymStrCmp, SymStrToInt, SymStrToDouble
-  , SymIoGetLine, SymIoGetByte, SymIoPutU, SymIoPutF64, SymIoPutBig
-  , SymBigFromIntS, SymBigFromIntU, SymBigToInt, SymIoArgCount
-  , SymIoArg, SymBigPred, SymSmallWord, SymStrScalarAt
-  , SymStrDropBytes, SymIoStrerror
-  , SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString
-  , SymIoReadBytes, SymIoWriteBytes, SymIoEof
-  , SymIoFileOpen, SymIoFileClose, SymIoFileError, SymIoFileErrno
-  , SymIoFileReadLine, SymIoFileReadChars, SymIoFileReadChar, SymIoFileWriteLine
-  , SymIoFileFlush, SymIoFileSeekLine, SymIoFileRemove, SymIoFileSize
-  , SymIoFilePoll, SymIoFileIsTty, SymIoFileTime
-  , SymHandleFileTimeAtimeSec, SymHandleFileTimeAtimeNsec
-  , SymHandleFileTimeMtimeSec, SymHandleFileTimeMtimeNsec
-  , SymHandleFileTimeCtimeSec, SymHandleFileTimeCtimeNsec
-  , SymIoFileChmod
-  , SymIoDirCurrent, SymIoDirChange, SymIoDirCreate, SymIoDirRemove
-  , SymIoDirOpen, SymIoDirClose, SymIoDirEntry
-  , SymIoEnvGet, SymIoEnvPair, SymIoEnvSet, SymIoEnvUnset
-  , SymIoSleep, SymIoUsleep, SymIoTime, SymIoPid
-  , SymIoTermRaw, SymIoTermReset, SymIoTermCols, SymIoTermLines, SymIoErrno
-  , SymIoClockMonotonic, SymIoClockUtc, SymIoClockProcess, SymIoClockThread
-  , SymHandleString, SymIoHandleFree, SymHandleHoldsString, SymIoNProcessors
-  , SymStrConcat
-  , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
-  , SymIoPipeOpen, SymIoPipeClose
-  , SymIoGrant, SymIoJobs
-  ]
-
-||| Identity includes both parts of the emitted call. A matching spelling
-||| cannot transfer a builtin's effects to a different symbol ID.
-public export
-resolveBuiltinSym : Nat -> String -> Maybe BuiltinSym
-resolveBuiltinSym sid nm = do
-  s <- symFromId sid
-  guard (symName s == nm)
-  pure s
-
--- Named Core ABI constants (derived from the single-source `builtinExtSym` table)
+data External = BuiltinCall BuiltinSym | RustCall String
 
 public export
-symIoPutStr : ExtSym
-symIoPutStr = builtinExtSym SymIoPutStr
+Eq External where
+  BuiltinCall x == BuiltinCall y = x == y
+  RustCall x == RustCall y = x == y
+  _ == _ = False
 
 public export
-symIoPutChar : ExtSym
-symIoPutChar = builtinExtSym SymIoPutChar
-
-public export
-symExit : ExtSym
-symExit = builtinExtSym SymExit
-
-public export
-symStrLength : ExtSym
-symStrLength = builtinExtSym SymStrLength
-
-public export
-symStrBytesLength : ExtSym
-symStrBytesLength = builtinExtSym SymStrBytesLength
-
-public export
-symStrScalarBytes : ExtSym
-symStrScalarBytes = builtinExtSym SymStrScalarBytes
-
-public export
-symStrFreeze : ExtSym
-symStrFreeze = builtinExtSym SymStrFreeze
-
-public export
-symStrConcat : ExtSym
-symStrConcat = builtinExtSym SymStrConcat
-
-public export
-symStrPutS : ExtSym
-symStrPutS = builtinExtSym SymStrPutS
-
-public export
-symStrPutC : ExtSym
-symStrPutC = builtinExtSym SymStrPutC
-
-public export
-symStrPutI : ExtSym
-symStrPutI = builtinExtSym SymStrPutI
-
-public export
-symStrPutU : ExtSym
-symStrPutU = builtinExtSym SymStrPutU
-
-public export
-symStrPutD : ExtSym
-symStrPutD = builtinExtSym SymStrPutD
-
-public export
-symStrPutB : ExtSym
-symStrPutB = builtinExtSym SymStrPutB
+externalName : External -> String
+externalName (BuiltinCall s) = symName s
+externalName (RustCall name) = name
 
 ||| Single-source parameter (type, ownership) list for any builtin call of arity `arity`.
 ||| Handles variadic `SymStrConcat` (all `TStr`, `Borrow`) uniformly across verification,
@@ -961,79 +803,20 @@ extCallParamSpecs : BuiltinSym -> (arity : Nat) -> List (Ty, OwnershipMode)
 extCallParamSpecs SymStrConcat arity = replicate arity (TStr, Borrow)
 extCallParamSpecs s            _     = (builtinExtSym s).params
 
--- Only runtime builtins use representation aliases. A Rust leaf must
--- match its descriptor exactly, including a buffer's adjacent extent.
+-- Match the logical argument types, including each buffer and its extent.
+-- ABI widths alone do not establish the domain of a character or an index.
 export
-checkExternal : RustRegistry -> Nat -> String -> List Ty -> Ty -> Either String ()
-checkExternal imports sid name args result =
-  if sid == rustImportId then do
-    Just leaf <- pure (resolveImport imports name)
-      | Nothing => Left ("missing Rust descriptor for " ++ name)
-    unless (args == leaf.operands && result == leaf.result) $
-      Left ("Rust signature mismatch for " ++ leaf.primitive)
-  else do
-    Just s <- pure (resolveBuiltinSym sid name)
-      | Nothing => Left ("invalid external symbol #" ++ show sid ++ " @" ++ name)
-    unless (matches args (extCallParamSpecs s (length args)) && sameABI result (builtinExtSym s).ret) $
-      Left ("ext_call @" ++ name ++ " signature mismatch")
+checkExternal : RustRegistry -> External -> List Ty -> Ty -> Either String ()
+checkExternal imports (RustCall name) args result = do
+  Just leaf <- pure (resolveImport imports name)
+    | Nothing => Left ("missing Rust descriptor for " ++ name)
+  unless (args == leaf.operands && result == leaf.result) $
+    Left ("Rust signature mismatch for " ++ leaf.primitive)
+checkExternal _ (BuiltinCall s) args result =
+  unless (result == (builtinExtSym s).ret && matches args (extCallParamSpecs s (length args))) $
+    Left ("ext_call @" ++ symName s ++ " signature mismatch")
   where
-    sameABI : Ty -> Ty -> Bool
-    sameABI (TIOArray _) (TIOArray TUnit) = True
-    sameABI (TInt W64 Signed) THandle = True
-    sameABI THandle (TInt W64 Signed) = True
-    sameABI (TInt W32 Signed) TChar = True
-    sameABI TChar (TInt W32 Signed) = True
-    sameABI actual expected = actual == expected
-
     matches : List Ty -> List (Ty, OwnershipMode) -> Bool
     matches [] [] = True
-    matches (x :: xs) ((y, _) :: ys) = sameABI x y && matches xs ys
+    matches (x :: xs) ((y, _) :: ys) = x == y && matches xs ys
     matches _ _ = False
-
-||| Select the typed builder-append `BuiltinSym` for a piece type.
-public export
-strPutSymForTy : Ty -> Maybe BuiltinSym
-strPutSymForTy TStr               = Just SymStrPutS
-strPutSymForTy TChar              = Just SymStrPutC
-strPutSymForTy (TInt W64 Signed)  = Just SymStrPutI
-strPutSymForTy (TInt W64 Unsigned) = Just SymStrPutU
-strPutSymForTy TF64               = Just SymStrPutD
-strPutSymForTy TBig               = Just SymStrPutB
-strPutSymForTy _                  = Nothing
-
-||| True iff `bs` is one of the typed string-builder append primitives.
-public export
-isStrPutSym : BuiltinSym -> Bool
-isStrPutSym SymStrPutS = True
-isStrPutSym SymStrPutC = True
-isStrPutSym SymStrPutI = True
-isStrPutSym SymStrPutU = True
-isStrPutSym SymStrPutD = True
-isStrPutSym SymStrPutB = True
-isStrPutSym _          = False
-
-public export
-symBigAdd : ExtSym
-symBigAdd = builtinExtSym SymBigAdd
-
-public export
-symBigCmp : ExtSym
-symBigCmp = builtinExtSym SymBigCmp
-
-public export
-symNatFromBig : ExtSym
-symNatFromBig = builtinExtSym SymNatFromBig
-
-public export
-coreExtSyms : List ExtSym
-coreExtSyms = map builtinExtSym allBuiltinSyms
-
-public export
-lookupExtSym : Nat -> List ExtSym -> Maybe ExtSym
-lookupExtSym _ [] = Nothing
-lookupExtSym k (s :: ss) = if s.symId == k then Just s else lookupExtSym k ss
-
-public export
-lookupExtSymByName : String -> List ExtSym -> Maybe ExtSym
-lookupExtSymByName _ [] = Nothing
-lookupExtSymByName nm (s :: ss) = if s.name == nm then Just s else lookupExtSymByName nm ss

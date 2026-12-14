@@ -579,7 +579,7 @@ decBoolTrue False = Nothing
 ||| Primitive numeric or boolean scalar elements eligible for SIMD vector ALU
 ||| (`AluSplat`, `AluExtract`, `AluInsert`, `AluZipLo`, `AluZipHi`) and raw
 ||| `TBuffer` byte-buffer loads/stores. Excludes linear capabilities (`TReuseTok`,
-||| `THolePtr`), nested `TVec`, `TUnit`, `THandle`, `TChar`, and heap types.
+||| `THolePtr`), nested `TVec`, `TUnit`, `TChar`, and heap types.
 public export
 data IsPrimScalar : Ty -> Type where
   PSInt   : IsPrimScalar (TInt w s)
@@ -1247,15 +1247,30 @@ data GuardCondition a
   | DistinctFrom a
 
 public export
-guardCondition : GuardKind -> List a -> Maybe (a, GuardCondition a)
-guardCondition GuardNonZero     [x]             = Just (x, NonZeroInt)
-guardCondition GuardInBounds    [i, len]        = Just (i, SignedIndexBelow len)
-guardCondition GuardInRange     [off, cnt, sz]  = Just (off, SignedSliceWithin cnt sz)
-guardCondition GuardNonEmpty    [s]             = Just (s, NonEmptyString)
-guardCondition GuardFinite      [x]             = Just (x, FiniteDouble)
-guardCondition GuardFitsByte    [x]             = Just (x, FitsByte)
-guardCondition GuardHoldsString [buf, off, len] = Just (buf, HoldsString off len)
-guardCondition GuardDistinctBuf [x, y]          = Just (x, DistinctFrom y)
+guardArity : GuardKind -> Nat
+guardArity GuardInBounds = 2
+guardArity GuardInRange = 3
+guardArity GuardHoldsString = 3
+guardArity GuardDistinctBuf = 2
+guardArity _ = 1
+
+public export
+record GuardView (a : Type) (0 kind : GuardKind) (0 xs : List a) where
+  constructor Guarded
+  subject : a
+  condition : GuardCondition a
+  0 exact : guardArity kind = length xs
+
+public export
+guardCondition : (k : GuardKind) -> (xs : List a) -> Maybe (GuardView a k xs)
+guardCondition GuardNonZero     [x]             = Just (Guarded x NonZeroInt Refl)
+guardCondition GuardInBounds    [i, len]        = Just (Guarded i (SignedIndexBelow len) Refl)
+guardCondition GuardInRange     [off, cnt, sz]  = Just (Guarded off (SignedSliceWithin cnt sz) Refl)
+guardCondition GuardNonEmpty    [s]             = Just (Guarded s NonEmptyString Refl)
+guardCondition GuardFinite      [x]             = Just (Guarded x FiniteDouble Refl)
+guardCondition GuardFitsByte    [x]             = Just (Guarded x FitsByte Refl)
+guardCondition GuardHoldsString [buf, off, len] = Just (Guarded buf (HoldsString off len) Refl)
+guardCondition GuardDistinctBuf [x, y]          = Just (Guarded x (DistinctFrom y) Refl)
 guardCondition _ _ = Nothing
 
 public export
@@ -1304,17 +1319,30 @@ crashTypesOk : CrashCause -> List Ty -> Bool
 crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
 
 public export
+guardTyping : (k : GuardKind) -> CrashCause -> (ts : List Ty) -> Ty -> Maybe (GuardView Ty k ts)
+guardTyping k cause ts result = do
+  guard (payloadOk (guardFailure cause result))
+  view <- guardCondition k ts
+  guard $ case (view.subject, view.condition, result) of
+    (TInt w s, NonZeroInt, TInt w' s') => w == w' && s == s'
+    (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed), TInt W64 Signed) => True
+    (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed), TInt W64 Signed) => True
+    (TStr, NonEmptyString, TStr) => True
+    (TF64, FiniteDouble, TF64) => True
+    (TInt W64 Signed, FitsByte, TInt W64 Signed) => True
+    (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed), TBuffer) => True
+    (TBuffer, DistinctFrom TBuffer, TBuffer) => True
+    _ => False
+  Just view
+
+public export
 guardTypesOk : GuardKind -> CrashCause -> List Ty -> Ty -> Bool
-guardTypesOk g cause ts result = payloadOk (guardFailure cause result) && case (guardCondition g ts, result) of
-  (Just (TInt w s, NonZeroInt), TInt w' s') => w == w' && s == s'
-  (Just (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TStr, NonEmptyString), TStr) => True
-  (Just (TF64, FiniteDouble), TF64) => True
-  (Just (TInt W64 Signed, FitsByte), TInt W64 Signed) => True
-  (Just (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed)), TBuffer) => True
-  (Just (TBuffer, DistinctFrom TBuffer), TBuffer) => True
-  _ => False
+guardTypesOk g cause ts t = isJust (guardTyping g cause ts t)
+
+public export
+0 guardWidth : (view : Maybe (GuardView a k xs)) -> isJust view = True -> guardArity k = length xs
+guardWidth (Just view) _ = view.exact
+guardWidth Nothing Refl impossible
 
 public export
 crashCauseCode : CrashCause -> Bits8
@@ -1754,17 +1782,36 @@ arrayBuildOutput _ = Nothing
 -- Derive the exact telescope from the result. The typed constructor can
 -- use it directly, without reducing the runtime equality decision on Ty.
 public export
+allocArity : AllocKind -> Nat
+allocArity kind = if kind == AllocBuilder then 0 else 1
+
+public export
+allocationOperand : AllocKind -> Ty -> Maybe Ty
+allocationOperand AllocBuilder _ = Nothing
+allocationOperand AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> t
+allocationOperand AllocCaf (TIORef t@(TSum _)) = Just t
+allocationOperand AllocBuffer TBuffer = Just (TInt W64 Signed)
+allocationOperand AllocIORef _ = Nothing
+allocationOperand AllocCaf _ = Nothing
+allocationOperand AllocBuffer _ = Nothing
+allocationOperand _ (TLArray _ t) = guard (zeroSlotTy t) $> TInt W64 Signed
+allocationOperand _ _ = Nothing
+
+public export
 allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
-allocationInputs AllocBuilder TBuilder = Just []
-allocationInputs AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> [t]
-allocationInputs AllocCaf (TIORef t@(TSum _)) = Just [t]
-allocationInputs AllocBuffer TBuffer = Just [TInt W64 Signed]
-allocationInputs AllocBuilder _ = Nothing
-allocationInputs AllocIORef _ = Nothing
-allocationInputs AllocCaf _ = Nothing
-allocationInputs AllocBuffer _ = Nothing
-allocationInputs _ (TLArray _ t) = guard (zeroSlotTy t) $> [TInt W64 Signed]
-allocationInputs _ _ = Nothing
+allocationInputs kind ty = if kind == AllocBuilder then guard (ty == TBuilder) $> []
+                           else map (\t => [t]) (allocationOperand kind ty)
+
+public export
+0 allocationWidth : (kind : AllocKind) -> (ty : Ty) -> allocationInputs kind ty = Just ts ->
+                    allocArity kind = length ts
+allocationWidth kind ty ok with (kind == AllocBuilder)
+  _ | True with (ty == TBuilder)
+    _ | True = case ok of Refl => Refl
+    _ | False = case ok of Refl impossible
+  _ | False with (allocationOperand kind ty)
+    _ | Just _ = case ok of Refl => Refl
+    _ | Nothing = case ok of Refl impossible
 
 public export
 allocTypesOk : AllocKind -> List Ty -> Ty -> Bool

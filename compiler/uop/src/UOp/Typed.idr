@@ -143,6 +143,19 @@ lookupCount _ NilV = Refl
 lookupCount env (ConsV _ xs) = cong S (lookupCount env xs)
 
 public export
+0 guardOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
+                  guardTypesOk k cause (t :: ts) t = True ->
+                  guardArity k = S (length (lookupAllVars env args))
+guardOperands {k} {cause} {t} {ts} env args ok =
+  trans (guardWidth (guardTyping k cause (t :: ts) t) ok) (cong S (lookupCount env args))
+
+public export
+0 allocOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
+                  allocationInputs k result = Just ts -> allocArity k = length (lookupAllVars env args)
+allocOperands {k} {result} env args valid =
+  trans (allocationWidth k result valid) (lookupCount env args)
+
+public export
 0 frameOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
                   frameSignature kind off ty ts = True -> frameArity kind = length (lookupAllVars env args)
 frameOperands {kind} {off} {ty} {ts} env args valid =
@@ -347,9 +360,9 @@ data Region : (0 tenv : TypeEnv) ->
           Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SExtCall : (sym : ExtSym) ->
-             AllVars ctx (map Builtin.fst sym.params) ->
-             Region tenv sigs cenv ph joins loops (sym.ret :: ctx) (shiftGuards gctx) retT ->
+  SExtCall : (sym : BuiltinSym) ->
+             AllVars ctx (map Builtin.fst (builtinExtSym sym).params) ->
+             Region tenv sigs cenv ph joins loops ((builtinExtSym sym).ret :: ctx) (shiftGuards gctx) retT ->
              Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SCon : (sumId : Nat) -> (ctorId : Nat) -> (fieldTys : List Ty) ->

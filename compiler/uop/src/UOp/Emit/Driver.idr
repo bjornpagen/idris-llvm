@@ -875,7 +875,7 @@ mutual
 
 -- Reserve ordinary arguments too. A caller may adjust its stack at
 -- the call site instead of reserving a fixed outgoing area at entry.
-incomingArea : TargetProfile -> CallConv -> Ty -> List (Ty, OwnershipMode) -> Nat
+incomingArea : TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
 incomingArea tp cc result args =
   let registers : Nat = case tp.arch of ArchArm64 => 8; ArchX86_64 => 6; _ => 0
       slot = if cc == CCTail then returnSlot tp else 0
@@ -884,7 +884,7 @@ incomingArea tp cc result args =
             else wordBytes + spilled simd 0 args
   in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
   where
-    spilled : Nat -> Nat -> List (Ty, OwnershipMode) -> Nat
+    spilled : Nat -> Nat -> List (Ty, a) -> Nat
     spilled v k [] = 0
     spilled v (S k) ((t,_) :: rest) =
       if scalarArg t then spilled v k rest else argumentBytes v t + spilled v 0 rest
@@ -1704,9 +1704,16 @@ nativeStack opts plan frames =
                + returnSlot opts.target
       in MkRustStack (acc.depth + size) (maxOf size acc.largest)
 
+    -- A slice occupies a pointer and a length at the call. Charge the
+    -- flattened arguments outside the maximum of the two frame observations.
+    chargeLeaf : RustStack -> RustLeaf -> RustStack
+    chargeLeaf acc leaf =
+      let used = charge acc (leaf.symbol, leaf.frameBytes)
+          area = incomingArea opts.target CCC leaf.result (rustParams leaf)
+      in { depth := used.depth + area } used
+
     chargePackage : RustStack -> RustPackage -> RustStack
-    chargePackage acc pkg =
-      foldl (\st, leaf => charge st (leaf.symbol, leaf.frameBytes)) (foldl charge acc pkg.helpers) pkg.leaves
+    chargePackage acc pkg = foldl chargeLeaf (foldl charge acc pkg.helpers) pkg.leaves
 
 covering
 runSingleArtifactPipeline : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)

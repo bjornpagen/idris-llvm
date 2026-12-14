@@ -918,13 +918,10 @@ structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) -> 
    instInvalidatesHeapReads (InstReduce step fp r)    = True)
 structuredRegionsInvalidateHeapReads _ _ _ = (Refl, Refl, Refl)
 
-||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
-||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.
+||| Imported calls have no builtin opcode and never retain a read fact.
 public export
-resolveBuiltinSymRejectsHijack :
-  (resolveBuiltinSym 6 "rust_mutate_heap" = Nothing,
-   instInvalidatesHeapReads (InstExtCall 6 "rust_mutate_heap") = True)
-resolveBuiltinSymRejectsHijack = (Refl, Refl)
+0 importInvalidates : (key : String) -> instInvalidatesHeapReads (InstExtCall (RustCall key)) = True
+importInvalidates _ = Refl
 
 ||| Entering an isolated region clears all outer hash-cons scopes, preventing
 ||| pure nodes inside `RgnLambda`/`RgnMemo`/`RgnUpdateBody` from referencing
@@ -948,19 +945,11 @@ unguardedDivImpossible _ _ impossible
 
 public export
 extHashConsSound : (s : ExtSym) -> extCanHashCons s = True ->
-                   (s.effects = UOp.Effects.pureEff, s.mem = MemNone, s.allocates = False,
-                    s.flags.writesRc = False, s.flags.isFork = False)
-extHashConsSound (MkExtSym _ _ _ _ eff mem alloc (MkExtFlags isFk _ _ wRc _ _ _)) prf =
-  let (pEff, rest1)   = splitAnd prf
-      (pMem, rest2)   = splitAnd rest1
-      (pAlloc, rest3) = splitAnd rest2
-      (pWRc, pFork)   = splitAnd rest3
-  in ( canEliminateOnlyPure eff pEff
-     , memEqNone mem pMem
-     , notTrueFalse alloc pAlloc
-     , notTrueFalse wRc pWRc
-     , notTrueFalse isFk pFork
-     )
+                   (s.effects = UOp.Effects.pureEff, s.mem = MemNone, s.allocates = False)
+extHashConsSound (MkExtSym _ _ _ eff mem alloc) prf =
+  let (pEff, rest) = splitAnd prf
+      (pMem, pAlloc) = splitAnd rest
+  in (canEliminateOnlyPure eff pEff, memEqNone mem pMem, notTrueFalse alloc pAlloc)
   where
     splitAnd : {x, y : Bool} -> (x && y) = True -> (x = True, y = True)
     splitAnd {x = True} p = (Refl, p)
@@ -980,8 +969,8 @@ extHashConsSound (MkExtSym _ _ _ _ eff mem alloc (MkExtFlags isFk _ _ wRc _ _ _)
 public export
 extHashConsNeverInvalidates : (s : ExtSym) -> extCanHashCons s = True -> extSymInvalidatesHeapReads s = False
 extHashConsNeverInvalidates s prf =
-  let (_, pMem, _, pWRc, _) = extHashConsSound s prf
-  in rewrite pMem in rewrite pWRc in Refl
+  let (_, pMem, _) = extHashConsSound s prf
+  in rewrite pMem in Refl
 
 ||| Popping a child scope discards every pure node inserted inside that child,
 ||| guaranteeing sibling switch arms can never leak SSA definitions to each other.

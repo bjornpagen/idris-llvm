@@ -77,7 +77,7 @@ data Instruction : Type where
   InstFrameOp : FrameKind -> Nat -> Instruction
   InstCall : String -> Instruction
   InstTailCall : String -> Instruction
-  InstExtCall : Nat -> String -> Instruction
+  InstExtCall : External -> Instruction
   InstReturn : Instruction
   InstJump : RegionId -> Instruction
   InstCrash : CrashCause -> Loc -> Instruction
@@ -118,7 +118,7 @@ instructionOp (InstHole _) = OpHole
 instructionOp (InstFrameOp _ _) = OpFrameOp
 instructionOp (InstCall _) = OpCall
 instructionOp (InstTailCall _) = OpTailCall
-instructionOp (InstExtCall _ _) = OpExtCall
+instructionOp (InstExtCall _) = OpExtCall
 instructionOp InstReturn = OpReturn
 instructionOp (InstJump _) = OpJump
 instructionOp (InstCrash _ _) = OpCrash
@@ -140,7 +140,7 @@ Eq Instruction where
   InstGuard g1 c1 l1 == InstGuard g2 c2 l2 = g1 == g2 && c1 == c2 && l1 == l2
   InstCrash c1 l1 == InstCrash c2 l2 = c1 == c2 && l1 == l2
   InstCall n1 == InstCall n2 = n1 == n2
-  InstExtCall i1 n1 == InstExtCall i2 n2 = i1 == i2 && n1 == n2
+  InstExtCall a == InstExtCall b = a == b
   InstJump a == InstJump b = a == b
   InstSwitch a1 d1 == InstSwitch a2 d2 = a1 == a2 && d1 == d2
   InstCon s1 c1 m1 == InstCon s2 c2 m2 = s1 == s2 && c1 == c2 && m1 == m2
@@ -217,6 +217,8 @@ operandCount (InstAlu op) = Just (aluArity op)
 operandCount (InstFrameOp fk _) = Just (frameArity fk)
 operandCount (InstArrayBuild rank _) = Just rank
 operandCount (InstArrayView rank) = Just (S (S (rank + rank)))
+operandCount (InstGuard kind _ _) = Just (guardArity kind)
+operandCount (InstAlloc kind) = Just (allocArity kind)
 operandCount (InstCast _) = Just 1
 operandCount InstWhere = Just 3
 operandCount (InstSwitch _ _) = Just 1
@@ -511,10 +513,9 @@ data OperandModes = BySignature (List (Ty, OwnershipMode))
                   | BorrowAll
 
 public export
-externalModes : Nat -> String -> Nat -> Maybe OperandModes
-externalModes sid nm arity =
-  if sid == rustImportId then Just BorrowAll
-  else map (\s => BySignature (extCallParamSpecs s arity)) (resolveBuiltinSym sid nm)
+externalModes : External -> Nat -> OperandModes
+externalModes (RustCall _) _ = BorrowAll
+externalModes (BuiltinCall s) arity = BySignature (extCallParamSpecs s arity)
 
 -- Read each actual occurrence once, including repeated values. Surplus
 -- operands consume by default rather than disappearing in a truncating zip.
@@ -1030,8 +1031,8 @@ instInvalidatesHeapReads (InstHole (HoleField _)) = False
 instInvalidatesHeapReads (InstHole HoleTake)      = False
 instInvalidatesHeapReads (InstHole HoleFill)      = True
 instInvalidatesHeapReads InstDup                  = False
-instInvalidatesHeapReads (InstExtCall sid nm) =
-  maybe True (extSymInvalidatesHeapReads . builtinExtSym) (resolveBuiltinSym sid nm)
+instInvalidatesHeapReads (InstExtCall (BuiltinCall s)) = extSymInvalidatesHeapReads (builtinExtSym s)
+instInvalidatesHeapReads (InstExtCall (RustCall _)) = True
 instInvalidatesHeapReads ins = retainsInSlot ins || opInvalidatesHeapReads (instructionOp ins)
 
 public export
@@ -1062,10 +1063,9 @@ mutual
         stmtsRev' = if scheduled then Execute u :: stmtsRev else stmtsRev
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) stmtsRev' k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras body) st =
-    let uv = lookupVar vEnv v
-        ue = lookupAllVars vEnv extras
-        (u, st1) = allocNode t r (uv :: ue) (InstGuard g cause loc) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t ts v extras body {ok}) st =
+    let (u, st1) = allocNode t r (lookupVar vEnv v :: lookupAllVars vEnv extras) (InstGuard g cause loc)
+                              {arity = guardOperands vEnv extras ok} st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) body st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SJoin jParams jBody cont) st =
@@ -1090,7 +1090,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode sym.ret r us (InstExtCall sym.symId sym.name) st
+        (u, st1) = allocNode (builtinExtSym sym).ret r us (InstExtCall (BuiltinCall sym)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st =
@@ -1180,9 +1180,9 @@ mutual
     let (u, st1) = allocNode TUnit r [] (InstBarrier sc) st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
-    let us = lookupAllVars vEnv cnt
-        (u, st1) = allocNode resTy r us (InstAlloc kind) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k {valid}) st =
+    let (u, st1) = allocNode resTy r (lookupAllVars vEnv cnt) (InstAlloc kind)
+                     {arity = allocOperands vEnv cnt valid} st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad t args k) st =
@@ -2033,8 +2033,8 @@ bufferPrefix : (UOpId -> Maybe UOpNode) -> UOpId -> UOpId -> Bool
 bufferPrefix fetch buf n = case fetch n of
   Just r => case r.instr of
     InstGuard kind _ _ => case guardCondition kind r.src of
-      Just (_, SignedSliceWithin _ size) => maybe False extent (fetch size)
-      Just (_, SignedIndexBelow size) => maybe False extent (fetch size)
+      Just (Guarded _ (SignedSliceWithin _ size) _) => maybe False extent (fetch size)
+      Just (Guarded _ (SignedIndexBelow size) _) => maybe False extent (fetch size)
       _ => False
     _ => extent r
   Nothing => False
@@ -2243,9 +2243,11 @@ checkInstruction ph env returns nd tys = do
     InstCall nm => checkCall env.called nd.nodeId nm tys (Just nd.ty) "call"
     InstTailCall nm =>
       checkCall env.called nd.nodeId nm tys returns "tail_call"
-    InstExtCall sid nm => case checkExternal env.registry sid nm tys nd.ty of
+    InstExtCall target => case checkExternal env.registry target tys nd.ty of
       Left msg => Left (ErrTypeMismatch nd.nodeId msg)
-      Right () => when (sid == rustImportId) (checkPrefixes nd.nodeId env.resultFor (zip tys nd.src))
+      Right () => case target of
+        RustCall _ => checkPrefixes nd.nodeId env.resultFor (zip tys nd.src)
+        BuiltinCall _ => Right ()
     InstReturn => case (tys, returns) of
       ([], Nothing) => Right ()
       ([], Just TUnit) => Right ()

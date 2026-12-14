@@ -210,10 +210,10 @@ annotate marks fn = { nodes $= map adjust }
         case (mark idx, mark len) of
           (ix, Just (Transport loc)) =>
             if isNothing ix || ix == Just (Transport loc)
-              then (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstGuard GuardInBounds CrashPremiseFalse loc)).node
+              then (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashPremiseFalse loc)).node
               else nd
           (Just (Coordinate loc (Just _)), Nothing) =>
-            (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstGuard GuardInBounds CrashIndexOutOfBounds loc)).node
+            (mkStmtNode nd.nodeId nd.ty nd.home [idx, len] (InstGuard GuardInBounds CrashIndexOutOfBounds loc)).node
           _ => nd
       _ => nd
 

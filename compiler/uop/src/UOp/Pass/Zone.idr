@@ -84,19 +84,19 @@ recordScalarFactsST fuel nodes aliases u dbm = do
 
 export
 checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId ->
-                        (UOpId, GuardCondition UOpId) -> STDbm s -> ST s Bool
+                        GuardView UOpId k xs -> STDbm s -> ST s Bool
 checkGuardRedundantST fuel nodes aliases check dbm =
   case check of
-    (x, NonZeroInt) => do
+    Guarded x NonZeroInt _ => do
       mc <- getConstST fuel nodes aliases x
       let cOk = case mc of Just (CBits w _ raw) => maskBits w raw /= 0; _ => False
       ifST cOk (pure True) (impliesNonZeroDbm dbm x)
-    (i, SignedIndexBelow len) => do
+    Guarded i (SignedIndexBelow len) _ => do
       mi <- getSignedConstST fuel nodes aliases i
       ml <- getSignedConstST fuel nodes aliases len
       let cOk = case (mi, ml) of (Just si, Just sl) => si >= 0 && si < sl; _ => False
       ifST cOk (pure True) (impliesInBoundsDbm dbm i len)
-    (off, SignedSliceWithin cnt sz) => do
+    Guarded off (SignedSliceWithin cnt sz) _ => do
       mo <- getSignedConstST fuel nodes aliases off
       mc <- getSignedConstST fuel nodes aliases cnt
       ms <- getSignedConstST fuel nodes aliases sz
@@ -104,36 +104,36 @@ checkGuardRedundantST fuel nodes aliases check dbm =
                   (Just so, Just sc, Just ss) => so >= 0 && sc >= 0 && so <= ss && sc <= ss - so
                   _ => False
       ifST cOk (pure True) (impliesInRangeDbm dbm off cnt sz)
-    (x, FitsByte) => do
+    Guarded x FitsByte _ => do
       mx <- getSignedConstST fuel nodes aliases x
       let cOk = case mx of Just sx => sx >= 0 && sx < 256; _ => False
       ifST cOk (pure True) (impliesFitsByteDbm dbm x)
-    (x, FiniteDouble) => do
+    Guarded x FiniteDouble _ => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CF64 bits) => isFiniteF64Bits bits; _ => False)
-    (x, NonEmptyString) => do
+    Guarded x NonEmptyString _ => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CStr s) => s /= ""; _ => False)
     _ => pure False
 
 export
-recordGuardFactsST : UOpId -> (UOpId, GuardCondition UOpId) -> STDbm s -> ST s ()
+recordGuardFactsST : UOpId -> GuardView UOpId k xs -> STDbm s -> ST s ()
 recordGuardFactsST result check dbm =
   case check of
-    (x, NonZeroInt) => do
+    Guarded x NonZeroInt _ => do
       addNonZeroDbm dbm x
       addAliasDbm dbm result x
-    (i, SignedIndexBelow len) => do
+    Guarded i (SignedIndexBelow len) _ => do
       addGeConstDbm dbm i 0
       addVarDiffDbm dbm i len (-1)
       addAliasDbm dbm result i
-    (off, SignedSliceWithin cnt sz) => do
+    Guarded off (SignedSliceWithin cnt sz) _ => do
       addGeConstDbm dbm off 0
       addGeConstDbm dbm cnt 0
       addVarDiffDbm dbm off sz 0
       addVarDiffDbm dbm cnt sz 0
       addAliasDbm dbm result off
-    (x, FitsByte) => do
+    Guarded x FitsByte _ => do
       addGeConstDbm dbm x 0
       addLeConstDbm dbm x 255
       addAliasDbm dbm result x

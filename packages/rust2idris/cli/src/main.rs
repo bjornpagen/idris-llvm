@@ -64,7 +64,7 @@ fn print_usage() {
          USAGE:\n\
          \x20 rust2idris generate --manifest <RustImports.toml> --out <dir> [--host chez|native|both]\n\
          \x20 rust2idris inspect  --manifest <RustImports.toml> [--host chez|native|both]\n\
-         \x20 rust2idris verify   --out <dir>"
+         \x20 rust2idris verify   --out <dir> | --native-bindings <page-bytes> <dir>..."
     );
 }
 
@@ -414,29 +414,53 @@ fn published_files(dir: &Path) -> Result<Option<BTreeMap<String, String>>, Refus
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
-    let mut out_dir: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--out" && i + 1 < args.len() {
-            out_dir = Some(PathBuf::from(&args[i + 1]));
-            i += 2;
-        } else {
-            return Err(Refusal::new(
-                format!("unexpected argument `{}`", args[i]),
-                "rust2idris verify",
-                RefusalReason::InvalidManifest,
-                "usage: rust2idris verify --out <dir>",
-            ));
+    let usage = || Refusal::new(
+        "expected one publication or a target and ordered native providers",
+        "rust2idris verify",
+        RefusalReason::InvalidManifest,
+        "use --out <dir> or --native-bindings <page-bytes> <dir>...",
+    );
+    match args {
+        [opt, dir] if opt == "--out" => {
+            let receipt = verified(Path::new(dir))?;
+            println!(
+                "verified: {dir} (contract {}, {} artifacts matched byte for byte)",
+                receipt.contract_sha256,
+                receipt.artifacts.len()
+            );
         }
+        [opt, page, dirs @ ..] if opt == "--native-bindings" && !dirs.is_empty() => {
+            let page = page.parse::<u64>().map_err(|_| usage())?;
+            let mut bindings = Vec::with_capacity(dirs.len());
+            for dir in dirs {
+                let mut receipt = verified(Path::new(dir))?;
+                let actual = receipt.target.runtime.as_ref().map(|r| r.page_size_bytes);
+                receipt.artifacts.retain(|name, _| name.starts_with("native/src/"));
+                if !receipt.hosts_built.contains(&HostKind::NativeIdrisLlvm)
+                    || receipt.artifacts.is_empty() || actual != Some(page)
+                {
+                    return Err(Refusal::new(
+                        format!("expected a native binding for {page}-byte pages"),
+                        dir,
+                        RefusalReason::TargetMismatch,
+                        "select a native package and runtime matching the requested page size",
+                    ));
+                }
+                bindings.push((receipt.contract_sha256, receipt.artifacts));
+            }
+            // Source order controls resolution. Generated Idris bodies can
+            // change without changing the provider's interface or archive.
+            println!("{}", sha256_bytes(encode(&bindings)?.as_bytes()));
+            for (digest, _) in bindings {
+                println!("{digest}");
+            }
+        }
+        _ => return Err(usage()),
     }
-    let out_dir = out_dir.ok_or_else(|| {
-        Refusal::new(
-            "missing required `--out <dir>`",
-            "rust2idris verify",
-            RefusalReason::InvalidManifest,
-            "pass `--out path/to/published-dir`",
-        )
-    })?;
+    Ok(())
+}
+
+fn verified(out_dir: &Path) -> Result<ContractReceipt, Refusal> {
     let receipt_path = out_dir.join("receipt.json");
     let text = std::fs::read_to_string(&receipt_path).map_err(|e| {
         Refusal::new(
@@ -454,14 +478,8 @@ fn cmd_verify(args: &[String]) -> Result<(), Refusal> {
             "regenerate artifacts",
         )
     })?;
-    verify_artifacts_on_disk(&out_dir, &receipt)?;
-    println!(
-        "verified: {} (contract {}, {} artifacts matched byte for byte)",
-        out_dir.display(),
-        receipt.contract_sha256,
-        receipt.artifacts.len()
-    );
-    Ok(())
+    verify_artifacts_on_disk(out_dir, &receipt)?;
+    Ok(receipt)
 }
 
 fn verify_artifacts_on_disk(out_dir: &Path, receipt: &ContractReceipt) -> Result<(), Refusal> {

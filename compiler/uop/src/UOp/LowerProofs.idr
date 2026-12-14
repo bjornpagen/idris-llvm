@@ -465,8 +465,9 @@ mutual
       in stepComp s (stepLowerRegion r jEnv lEnv (ECons u vEnv)
                        stmtsRev k st1 s.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras body) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode t r ((lookupVar vEnv v) :: (lookupAllVars vEnv extras)) (InstGuard g cause loc) _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t ts v extras body {ok}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode t r ((lookupVar vEnv v) :: (lookupAllVars vEnv extras)) (InstGuard g cause loc)
+              {arity = guardOperands vEnv extras ok} _
               (allPhasesAllowed ph OpGuard Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) body _ p.inv1)
 
@@ -497,7 +498,7 @@ mutual
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode sym.ret r (lookupAllVars vEnv args) (InstExtCall sym.symId sym.name) _
+    let 0 p = stepAllocNode (builtinExtSym sym).ret r (lookupAllVars vEnv args) (InstExtCall (BuiltinCall sym)) _
               (allPhasesAllowed ph OpExtCall Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
@@ -605,8 +606,9 @@ mutual
               (allPhasesAllowed ph OpBarrier Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv cnt) (InstAlloc kind) _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k {valid}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv cnt) (InstAlloc kind)
+              {arity = allocOperands vEnv cnt valid} _
               (allPhasesAllowed ph OpAlloc Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 

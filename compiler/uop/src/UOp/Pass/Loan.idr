@@ -157,10 +157,10 @@ projection v u = case node v u of
 increment : View -> Cursor -> RegionNode -> Maybe (UOpId, UOpId)
 increment v c r = do
   let [add,d] = r.stmts | _ => Nothing
-  (_, [a,b], InstExtCall sid name) <- map viewNode (node v add) | _ => Nothing
+  (_, [a,b], InstExtCall (BuiltinCall SymBigAdd)) <- map viewNode (node v add) | _ => Nothing
   (_, [], InstConst (CBig 1)) <- map viewNode (node v b) | _ => Nothing
   (_, [x], InstDrop DropFull) <- map viewNode (node v d) | _ => Nothing
-  _ <- guard (resolveBuiltinSym sid name == Just SymBigAdd && a == x && elem x c.counters)
+  _ <- guard (a == x && elem x c.counters)
   pure (x, add)
 
 -- A finite acyclic spine has distinct, aligned cells. Even one per
@@ -264,7 +264,7 @@ closed m v c result n =
       InstCon s 0 FreshCell => n.home == c.empty && n.nodeId == c.exitCell &&
                        s == result && n.src == c.counters
       InstReturn => n.home == c.empty
-      InstExtCall sid name => resolveBuiltinSym sid name == Just SymBigAdd
+      InstExtCall (BuiltinCall SymBigAdd) => True
       InstDrop DropFull => case n.src of
         [x] => elem x c.counters
         _ => False

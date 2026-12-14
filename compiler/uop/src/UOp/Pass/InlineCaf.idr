@@ -160,15 +160,6 @@ computeInCycleBitsST edges = do
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
-isForkCall : UOpNode -> Bool
-isForkCall nd =
-  case nd.instr of
-    InstExtCall sid nm =>
-      case resolveBuiltinSym sid nm of
-        Just bs => (builtinExtSym bs).flags.isFork
-        Nothing => False
-    _ => False
-
 alreadyMemoized : FnGraph -> Bool
 alreadyMemoized fg =
   case fastRootRegion fg of
@@ -199,17 +190,11 @@ fnHasLocalImpure : FnGraph -> Bool
 fnHasLocalImpure fg = any nodeImpure fg.nodes
   where
     nodeImpure : UOpNode -> Bool
-    nodeImpure nd =
-      case nd.op of
-        OpApply    => True
-        OpExtCall  =>
-          case nd.instr of
-            InstExtCall sid nm =>
-              case resolveBuiltinSym sid nm of
-                Just bs => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
-                Nothing => True
-            _ => True
-        _ => False
+    nodeImpure nd = case nd.instr of
+      InstApply => True
+      InstExtCall (RustCall _) => True
+      InstExtCall (BuiltinCall bs) => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
+      _ => False
 
 wrapCaf : FnGraph -> FnGraph
 wrapCaf fg0 =
@@ -238,8 +223,7 @@ wrapCaf fg0 =
 public export
 memoizePureCafs : UIRModule -> (UIRModule, Nat)
 memoizePureCafs mod =
-  let (hasFork, hasCand) = scanQuick mod.fns False False
-  in if null mod.fns || hasFork || not hasCand then (mod, 0)
+  if not (any candidate mod.fns) then (mod, 0)
      else runST (\s => do
        let nFns      = length mod.fns
            fnNameMap = buildNameIdx 0 mod.fns smEmpty
@@ -369,12 +353,8 @@ memoizePureCafs mod =
          cnt  <- readSTRef cntRef
          pure ({ fns := fns' } mod, cnt)))
   where
-    scanQuick : List FnGraph -> Bool -> Bool -> (Bool, Bool)
-    scanQuick [] fw cand = (fw, cand)
-    scanQuick (fg :: rest) fw cand =
-      let fw1   = fw || any isForkCall fg.nodes
-          cand1 = cand || (null fg.params && fg.fnName /= mod.entryName && fg.retTy /= TUnit && not (null fg.regions))
-      in if fw1 then (True, cand1) else scanQuick rest fw1 cand1
+    candidate : FnGraph -> Bool
+    candidate fg = null fg.params && fg.fnName /= mod.entryName && fg.retTy /= TUnit && not (null fg.regions)
 
     buildNameIdx : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
     buildNameIdx _ [] acc = acc

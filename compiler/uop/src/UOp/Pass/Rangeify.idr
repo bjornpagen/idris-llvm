@@ -83,7 +83,6 @@ gpuScalarIsParamTy TChar        h = absurd h
 gpuScalarIsParamTy TBig         h = absurd h
 gpuScalarIsParamTy TStr         h = absurd h
 gpuScalarIsParamTy TBuilder     h = absurd h
-gpuScalarIsParamTy THandle      h = absurd h
 gpuScalarIsParamTy (TSum _)     h = absurd h
 gpuScalarIsParamTy (TProd _)    h = absurd h
 gpuScalarIsParamTy (TArray _ _) h = absurd h

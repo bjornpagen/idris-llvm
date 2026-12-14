@@ -176,7 +176,7 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
       Nothing => addAll True nd.src
     InstCall nm      => addCall nm
     InstTailCall nm  => addCall nm
-    InstExtCall sid nm => addByModes (externalModes sid nm (length nd.src))
+    InstExtCall target => addByModes (Just (externalModes target (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
       addByModes (map (BySignature . map argSpec . (.args)) mTrn)

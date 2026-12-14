@@ -47,10 +47,9 @@ public export
 isMustKeepStmt : CallPermissions -> Instruction -> Bool
 isMustKeepStmt permit ins = case ins of
   InstCall nm => not (canDiscard permit nm)
-  InstExtCall sid nm => case resolveBuiltinSym sid nm of
-    Nothing => True
-    Just b => let sym = builtinExtSym b
-              in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym || sym.flags.isFork
+  InstExtCall (RustCall _) => True
+  InstExtCall (BuiltinCall b) =>
+    let sym = builtinExtSym b in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym
   InstBarrier _ => True
   InstShuffle _ => True
   InstRange _ _ => True

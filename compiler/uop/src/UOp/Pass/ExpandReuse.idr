@@ -774,10 +774,7 @@ charge l before n = do
         (InstMemoDelay _ _, _) => Left (ErrUnverifiedCredit u "unlowered memo delay")
         (InstMemoForce _, _) => Left (ErrUnverifiedCredit u "unlowered memo force")
         (InstCall name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
-        (InstExtCall sid name, _) => do
-          Just modes <- pure (externalModes sid name (length n.src))
-            | Nothing => Left (ErrUnverifiedCredit u ("unknown external " ++ name))
-          produce <$> transfer l stable modes n
+        (InstExtCall target, _) => produce <$> transfer l stable (externalModes target (length n.src)) n
         (InstExchange _ _, _) => do
           Just (loans, v) <- pure (exchangeTransfer n.src)
             | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")

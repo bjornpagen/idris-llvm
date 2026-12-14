@@ -12,7 +12,7 @@ import UOp.Typed
 
 %default total
 
-||| Unknown callees and unresolved external names provide no evidence of purity.
+||| Unknown callees and Rust imports provide no evidence of purity.
 public export
 localEffects : Instruction -> Effects
 localEffects ins =
@@ -26,13 +26,10 @@ localEffects ins =
     InstCrash _ _      => effCrash
     InstMemoForce _    => allEffects
     InstApply          => allEffects
-    -- Drop returns unit. Without its operand, the release cannot be
-    -- distinguished from an effectful foreign destructor.
+    -- Release changes ownership even when no value is returned.
     InstDrop _         => allEffects
     InstCall _         => allEffects
     InstTailCall _     => allEffects
-    InstExtCall sid nm =>
-      case resolveBuiltinSym sid nm of
-        Just bs => (builtinExtSym bs).effects
-        Nothing => allEffects
+    InstExtCall (BuiltinCall bs) => (builtinExtSym bs).effects
+    InstExtCall (RustCall _) => allEffects
     _                  => pureEff

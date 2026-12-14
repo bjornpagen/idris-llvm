@@ -389,7 +389,6 @@ dmpPtrIsWordSized (TInt _ _)    p = absurd p
 dmpPtrIsWordSized TF64          p = absurd p
 dmpPtrIsWordSized TChar         p = absurd p
 dmpPtrIsWordSized TBuilder      p = absurd p
-dmpPtrIsWordSized THandle       p = absurd p
 dmpPtrIsWordSized (TProd _)     p = absurd p
 dmpPtrIsWordSized (THolePtr _)  p = absurd p
 dmpPtrIsWordSized TReuseTok     p = absurd p

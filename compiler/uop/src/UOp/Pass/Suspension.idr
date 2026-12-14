@@ -89,8 +89,9 @@ replace reg edit n = do
         pure ()) (do
         _ <- pushSTVec edit.extra (mkStmtNode v (TSum sid) h caps (InstCon sid cid FreshCell)).node
         insertST edit.before u [v])
-      let k = if caf && reg.staticCells then AllocCaf else AllocIORef
-      pure (Just (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k)).node)
+      let cell : (k : AllocKind) -> {auto 0 one : allocArity k = 1} -> UOpNode
+          cell k {one} = (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k) {arity = one}).node
+      pure (Just (if caf && reg.staticCells then cell AllocCaf else cell AllocIORef))
     (InstMemoForce loc, a, [ref]) => do
       Just ty <- closeType (closing reg) a | _ => pure Nothing
       family <- intern reg ty

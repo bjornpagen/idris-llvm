@@ -175,21 +175,11 @@ observeCalls m =
     pin : String -> SM.SortedMap String Uses -> SM.SortedMap String Uses
     pin name = use name (Seen 0 FixedABI True)
 
-    -- A shard callback may use a dispatcher without an explicit call.
-    callback : SM.SortedMap String Uses -> (Ty, OwnershipMode) -> SM.SortedMap String Uses
-    callback acc (TClosure cid, _) = pin (dispatchNameFor cid) acc
-    callback acc _ = acc
-
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
     recordUse owner acc n = case n.instr of
       InstCall name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
       InstTailCall name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
-      InstExtCall sid name =>
-        let fixed = pin name acc in
-        case resolveBuiltinSym sid name of
-          Nothing => fixed
-          Just sym => let abi = builtinExtSym sym in
-            if abi.flags.isFork then foldl callback fixed abi.params else fixed
+      InstExtCall target => pin (externalName target) acc
       _ => acc
 
     visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)

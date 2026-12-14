@@ -131,20 +131,8 @@ emitStrPut ctx partTy bVal partVal = do
 
 -- 2. External Call Lowering (`OpExtCall`)
 
-extRetAttrs : LayoutTable -> LlvmTy -> Ty -> Bool -> String
-extRetAttrs _    LVoid _  _       = ""
-extRetAttrs lays LPtr  ty isFresh =
-  let pf  = ptrFactsFor lays ty
-      nn  = isFresh || pf.nonNull
-      al  = if isFresh then max pf.align 8 else pf.align
-  in fmtAttrs
-       [ if isFresh then Just "noalias" else Nothing
-       , if nn then Just "nonnull" else Nothing
-       , if al > 1 then Just ("align " ++ show al) else Nothing
-       , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
-       ]
-extRetAttrs lays _ ty _ = valueAttrs lays ty
-
+-- Allocation is a possible cost of a call, not a proof that all
+-- results are disjoint. The return carries only its layout facts.
 buildExtParamSpecs : LayoutTable -> Bool -> List LlvmVal -> List (Ty, OwnershipMode) ->
                      List (LlvmTy, String)
 buildExtParamSpecs _ _ [] _ = []
@@ -203,62 +191,36 @@ emitRust fc nd key srcs =
       emitCallText ctx RetainFrame CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
 
 public export
-emitExtCall : EmitCtx s -> UOpNode -> Nat -> String -> List LlvmVal -> ST s LlvmVal
-emitExtCall ctx nd sid rawNm srcs =
-  let mBsym   = resolveBuiltinSym sid rawNm
-      mSym    = map builtinExtSym mBsym
-      symName = case mSym of Just s => s.name; Nothing => rawNm
-  in if isNothing mSym
-       then failEmitVal ctx "OpExtCall missing or invalid symbol binding"
-       else case (mBsym, srcs) of
-         (Just SymShardFork, _) => failEmitVal ctx
-           "Cannot emit SymShardFork because the runtime has no task launch ABI"
-         -- Ordinary handles are integer slot numbers. These operations
-         -- carry addresses in handle words, with pointers at the C boundary.
-         (Just SymArenaOpen, [size]) => do
-           fn <- declRt ctx.mod symName lPtr [lI64] EffDefault False False False
-           p <- emitCall ctx CCC lPtr fn [size]
-           emitCastInst ctx "ptrtoint" p lI64
-         (Just SymArenaClose, [handle]) => do
-           p <- emitCastInst ctx "inttoptr" handle lPtr
-           fn <- declRt ctx.mod symName lVoid [lPtr] EffDefault False False False
-           emitCall ctx CCC lVoid fn [p]
-         (Just SymMemrefCopy, [rank, stride, src, dst]) => do
-           fromPtr <- emitCastInst ctx "inttoptr" src lPtr
-           toPtr <- emitCastInst ctx "inttoptr" dst lPtr
-           fn <- declRt ctx.mod symName lVoid [lI64, lI32, lPtr, lPtr] EffDefault False False False
-           emitCall ctx CCC lVoid fn [rank, stride, fromPtr, toPtr]
-
-         (Just SymStrLength, [s]) => do
-           fnSym <- declStrLenRt ctx.mod symName
-           emitCall ctx CCC lI64 fnSym [s]
-         (Just SymStrBytesLength, [s]) => do
-           fnSym <- declStrLenRt ctx.mod symName
-           emitCall ctx CCC lI64 fnSym [s]
-         (Just SymStrFreeze, [b]) => do
-           c <- emitExtractValue ctx b 0 lPtr
-           n <- emitExtractValue ctx b 1 lI64
-           s <- emitExtractValue ctx b 2 lI64
-           fnSym <- declRt ctx.mod "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64] EffDefault False False False
-           emitCall ctx CCC lPtr fnSym [c, n, s]
-         (Just SymStrConcat, parts) => emitStrConcat ctx parts
-         (Just SymStrPutS, [b, v])  => emitStrPut ctx TStr b v
-         (Just SymStrPutC, [b, v])  => emitStrPut ctx TChar b v
-         (Just SymStrPutI, [b, v])  => emitStrPut ctx (TInt W64 Signed) b v
-         (Just SymStrPutU, [b, v])  => emitStrPut ctx (TInt W64 Unsigned) b v
-         (Just SymStrPutD, [b, v])  => emitStrPut ctx TF64 b v
-         (Just SymStrPutB, [b, v])  => emitStrPut ctx TBig b v
-         _ => do
-           let lays        = ctx.mod.layouts
-               returnsUnit = nd.ty == TUnit
-               cRetTy      = if returnsUnit then lVoid else llvmTy lays nd.ty
-               memEff      = maybe EffDefault (\s => toLlvmMemEff s.mem) mSym
-               noRet       = maybe False (\s => s.flags.noReturn) mSym
-               isCold      = maybe False (\s => s.flags.cold) mSym
-               isFresh     = maybe False (\s => s.allocates && not returnsUnit && cRetTy == lPtr) mSym
-               roPtr       = maybe False (\s => s.mem == MemRead || s.mem == MemArgMemRead) mSym
-               retAttrs    = extRetAttrs lays cRetTy nd.ty isFresh
-               pSpecs      = buildExtParamSpecs lays roPtr srcs (maybe [] (.params) mSym)
-           fnSym <- declRtFull ctx.mod symName cRetTy retAttrs pSpecs memEff noRet isCold ""
-           res   <- emitCall ctx CCC cRetTy fnSym srcs
-           pure (if returnsUnit then unitVal else res)
+emitExtCall : EmitCtx s -> UOpNode -> BuiltinSym -> List LlvmVal -> ST s LlvmVal
+emitExtCall ctx nd bs srcs =
+  let sym = builtinExtSym bs
+  in case (bs, srcs) of
+    (SymStrLength, [s]) => do
+      fnSym <- declStrLenRt ctx.mod sym.name
+      emitCall ctx CCC lI64 fnSym [s]
+    (SymStrBytesLength, [s]) => do
+      fnSym <- declStrLenRt ctx.mod sym.name
+      emitCall ctx CCC lI64 fnSym [s]
+    (SymStrFreeze, [b]) => do
+      c <- emitExtractValue ctx b 0 lPtr
+      n <- emitExtractValue ctx b 1 lI64
+      s <- emitExtractValue ctx b 2 lI64
+      fnSym <- declRt ctx.mod "idris_rt_str_freeze" lPtr [lPtr, lI64, lI64] EffDefault False False False
+      emitCall ctx CCC lPtr fnSym [c, n, s]
+    (SymStrConcat, parts) => emitStrConcat ctx parts
+    (SymStrPutS, [b, v])  => emitStrPut ctx TStr b v
+    (SymStrPutC, [b, v])  => emitStrPut ctx TChar b v
+    (SymStrPutI, [b, v])  => emitStrPut ctx (TInt W64 Signed) b v
+    (SymStrPutU, [b, v])  => emitStrPut ctx (TInt W64 Unsigned) b v
+    (SymStrPutD, [b, v])  => emitStrPut ctx TF64 b v
+    (SymStrPutB, [b, v])  => emitStrPut ctx TBig b v
+    _ => do
+      let lays        = ctx.mod.layouts
+          returnsUnit = nd.ty == TUnit
+          cRetTy      = if returnsUnit then lVoid else llvmTy lays nd.ty
+          roPtr       = sym.mem == MemRead || sym.mem == MemArgMemRead
+          retAttrs    = if returnsUnit then "" else valueAttrs lays nd.ty
+          pSpecs      = buildExtParamSpecs lays roPtr srcs sym.params
+      fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs (toLlvmMemEff sym.mem) (bs == SymExit) False ""
+      res   <- emitCall ctx CCC cRetTy fnSym srcs
+      pure (if returnsUnit then unitVal else res)

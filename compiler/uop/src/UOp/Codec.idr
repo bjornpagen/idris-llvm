@@ -77,7 +77,7 @@ showOperands (InstGuard g c l) = " " ++ guardKindName g ++ "!" ++ crashCauseName
 showOperands (InstCrash c l) = " " ++ crashCauseName c ++ "@" ++ show l
 showOperands (InstCall fn) = " @" ++ fn
 showOperands (InstTailCall fn) = " @" ++ fn
-showOperands (InstExtCall sid nm) = " @" ++ nm ++ "#" ++ show sid
+showOperands (InstExtCall target) = " @" ++ externalName target
 showOperands (InstJump r) = " r" ++ show r
 showOperands (InstSwitch arms defR) =
   " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)

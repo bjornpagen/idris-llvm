@@ -191,8 +191,8 @@ isBigAccum _ = True
 export
 accumInstr : AccumOp -> Instruction
 accumInstr (WordAccum _ _ alu _ _) = InstAlu alu
-accumInstr AccBigAdd = InstExtCall (symId SymBigAdd) (symName SymBigAdd)
-accumInstr AccBigMul = InstExtCall (symId SymBigMul) (symName SymBigMul)
+accumInstr AccBigAdd = InstExtCall (BuiltinCall SymBigAdd)
+accumInstr AccBigMul = InstExtCall (BuiltinCall SymBigMul)
 
 export
 accumTy : AccumOp -> Ty
@@ -214,8 +214,8 @@ accumIdentityConst AccBigMul = CBig 1
 
 export
 accumBigUsesBuiltinSym : (op : AccumOp) -> isBigAccum op = True ->
-                         Either (accumInstr op = InstExtCall (symId SymBigAdd) (symName SymBigAdd))
-                                (accumInstr op = InstExtCall (symId SymBigMul) (symName SymBigMul))
+                         Either (accumInstr op = InstExtCall (BuiltinCall SymBigAdd))
+                                (accumInstr op = InstExtCall (BuiltinCall SymBigMul))
 accumBigUsesBuiltinSym AccBigAdd _ = Left Refl
 accumBigUsesBuiltinSym AccBigMul _ = Right Refl
 accumBigUsesBuiltinSym (WordAccum _ _ _ _ _) h = absurd h
@@ -238,10 +238,8 @@ classifyAccumComb nd retTy = if nd.ty /= retTy then Nothing else
   where
     select : Ty -> (i : Instruction) -> (xs : List UOpId) -> (0 fits : Fits i xs) -> Maybe AccumOp
     select (TInt w s) (InstAlu alu) [_,_] fits = wordAccum w s alu fits
-    select TBig (InstExtCall sid nm) [_,_] _ = case resolveBuiltinSym sid nm of
-      Just SymBigAdd => Just AccBigAdd
-      Just SymBigMul => Just AccBigMul
-      _ => Nothing
+    select TBig (InstExtCall (BuiltinCall SymBigAdd)) [_,_] _ = Just AccBigAdd
+    select TBig (InstExtCall (BuiltinCall SymBigMul)) [_,_] _ = Just AccBigMul
     select _ _ _ _ = Nothing
 
 -- Exactly one operand is the recursive result. The other operand stays

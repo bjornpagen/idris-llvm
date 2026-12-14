@@ -37,8 +37,7 @@ public export
 isPureExtNode : UOpNode -> Bool
 isPureExtNode nd =
   case nd.instr of
-    InstExtCall sid nm =>
-      maybe False (extCanHashCons . builtinExtSym) (resolveBuiltinSym sid nm)
+    InstExtCall (BuiltinCall bs) => extCanHashCons (builtinExtSym bs)
     _ => False
 
 -- A home identifies scope, not execution time. Only an evaluated statement

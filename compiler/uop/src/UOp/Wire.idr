@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 13
+wireVersion = 14
 
 public export
 uirMagic : List Bits8
@@ -308,7 +308,6 @@ decodeTyAcc (tag :: rest) (Access rec) =
     5 => Right (TBig, Element rest (LTESucc reflexive))
     6 => Right (TStr, Element rest (LTESucc reflexive))
     7 => Right (TBuilder, Element rest (LTESucc reflexive))
-    8 => Right (THandle, Element rest (LTESucc reflexive))
     9 =>
       bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
       Right (TSum sid, Element r1 (LTESucc q))
@@ -499,7 +498,8 @@ encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: enc
 encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
 encodeFields (InstCall nm)          = encodeString nm
 encodeFields (InstTailCall nm)      = encodeString nm
-encodeFields (InstExtCall i nm)      = encodeNat i ++ encodeString nm
+encodeFields (InstExtCall (BuiltinCall s)) = encodeNat (S (symId s))
+encodeFields (InstExtCall (RustCall key)) = encodeNat Z ++ encodeString key
 encodeFields (InstJump r)           = encodeNat r
 encodeFields (InstSwitch arms d)    = encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
 encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeFormation m
@@ -553,7 +553,12 @@ decodeFields op rest = case op of
       Right (InstCrash c l, r2)
     OpCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstCall nm, r1)
     OpTailCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstTailCall nm, r1)
-    OpExtCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstExtCall i nm, r2)
+    OpExtCall => bindE (decodeNat rest) $ \(tag, r1) =>
+      case tag of
+        Z => bindE (decodeString r1) $ \(key, r2) => Right (InstExtCall (RustCall key), r2)
+        S i => case symFromId i of
+          Nothing => Left ("unknown runtime primitive #" ++ show i)
+          Just s => Right (InstExtCall (BuiltinCall s), r1)
     OpJump => bindE (decodeNat rest) $ \(r, r1) => Right (InstJump r, r1)
     OpSwitch =>
       bindE (decodeList (decodePair decodeInteger decodeNat) rest) $ \(arms, r1) =>

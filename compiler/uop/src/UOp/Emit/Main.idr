@@ -210,39 +210,59 @@ resolveLtoCacheDir LtoCacheDefault  = do
                Nothing => "/tmp"
   pure (Just (base ++ "/idris-llvm-lto-cache"))
 
-loadRust : HwTarget -> ToolchainPaths -> String -> String -> IO RustPackage
-loadRust hw tc cwd path = do
-  let dir = if isPrefixOf "/" path then path else cwd ++ "/" ++ path
-  Right _ <- runCommand "Rust package verification" Nothing
-    ["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify", "--out", dir]
+-- One verification covers the ordered providers. The binding key belongs
+-- to the compiler cache, never to a public name or a saved graph.
+public export
+record NativeBindings where
+  constructor MkNativeBindings
+  sourceKey : String
+  providers : List RustPackage
+  tools : ToolchainPaths
+
+loadRust : HwTarget -> ToolchainPaths -> List String -> IO NativeBindings
+loadRust hw tc paths = do
+  Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+  let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
+  Right ids <- runCommand "Rust package verification" Nothing
+    (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
+      "--native-bindings", show hw.pageBytes] ++ dirs)
     | Left msg => failExit msg
-  Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
-  either failExit pure (decodeRustPackage hw dir bs)
+  let (key :: digests) = words ids | [] => failExit "missing Rust binding key"
+  unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
+    failExit "invalid Rust binding receipt"
+  providers <- traverse load (zip dirs digests)
+  pure (MkNativeBindings key providers tc)
+  where
+    load : (String, String) -> IO RustPackage
+    load (dir, digest) = do
+      Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
+      pkg <- either failExit pure (decodeRustPackage hw dir bs)
+      unless (pkg.digest == digest) (failExit ("Rust contract changed at " ++ dir))
+      pure pkg
 
 public export
 record BuildInputs where
   constructor MkBuildInputs
   profile : TargetProfile
-  providers : List RustPackage
   leaves : RustRegistry
-  toolchain : Maybe ToolchainPaths
+  bindings : Maybe NativeBindings
 
 export
 loadInputs : CompileCli -> IO BuildInputs
 loadInputs cli = do
   let tp = resolveTargetProfile cli.targetId
   case cli.rustPackages of
-    [] => pure (MkBuildInputs tp [] noImports Nothing)
+    [] => pure (MkBuildInputs tp noImports Nothing)
     dirs => do
-      Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
       tc <- discoverToolchain
-      packages <- traverse (loadRust tp.hw tc cwd) dirs
-      Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
-      pure (MkBuildInputs tp packages imports (Just tc))
+      bindings <- loadRust tp.hw tc dirs
+      Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+      pure (MkBuildInputs tp imports (Just bindings))
 
 emitProgram : CompileCli -> (inputs : BuildInputs) -> Product -> PipelineResult inputs.leaves -> IO ()
-emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
-  let mod = emissionModule planned
+emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
+  let packages = maybe [] (.providers) bindings
+      mod = emissionModule planned
       layouts = emissionLayouts planned
   when cli.showStats $
     ignore (fPutStrLn stderr (show (pipelineStats planned)))
@@ -253,7 +273,7 @@ emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
-      tc <- maybe discoverToolchain pure tools >>= withGrant (cli.emit == EmitExe && tp.arch /= ArchWasm64)
+      tc <- maybe discoverToolchain (pure . (.tools)) bindings >>= withGrant (cli.emit == EmitExe && tp.arch /= ArchWasm64)
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath

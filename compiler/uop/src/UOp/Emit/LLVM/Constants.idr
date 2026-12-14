@@ -138,12 +138,11 @@ fnIsNoFree fg = go fg.nodes True
       InstTailCall _  => (False, False)
       InstApply         => (False, False)
       InstBarrier _     => go rest False
-      InstExtCall sid nm => case resolveBuiltinSym sid nm of
-        Nothing => (False, False)
-        Just bs =>
-          let s = builtinExtSym bs
-          in if s.mem == MemWrite then (False, False)
-             else go rest (ns && effectsToBits s.effects == 0)
+      InstExtCall (RustCall _) => (False, False)
+      InstExtCall (BuiltinCall bs) =>
+        let s = builtinExtSym bs in
+          if s.mem == MemWrite then (False, False)
+          else go rest (ns && effectsToBits s.effects == 0)
       _ => go rest ns
 
 -- A declaration cannot diverge. Executable backedges need a separate
@@ -153,11 +152,9 @@ localProgress : UOpNode -> Bool
 localProgress n = case n.instr of
   InstCall _ => False
   InstTailCall _ => False
-  InstExtCall sid nm => case resolveBuiltinSym sid nm of
-    Nothing => False
-    Just bs =>
-      let eff = (builtinExtSym bs).effects
-      in not (eff.diverge || eff.wait)
+  InstExtCall (RustCall _) => False
+  InstExtCall (BuiltinCall bs) =>
+    let eff = (builtinExtSym bs).effects in not (eff.diverge || eff.wait)
   _ => n.op /= OpApply
 
 public export

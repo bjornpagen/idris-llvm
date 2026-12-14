@@ -163,7 +163,6 @@ data Ty : Type where
   TBig      : Ty
   TStr      : Ty
   TBuilder  : Ty
-  THandle   : Ty
   TSum      : (sumId : Nat) -> Ty
   TProd     : List Ty -> Ty
   TArray    : (rank : Nat) -> Ty -> Ty
@@ -212,7 +211,6 @@ tyTag TChar        = 4
 tyTag TBig         = 5
 tyTag TStr         = 6
 tyTag TBuilder     = 7
-tyTag THandle      = 8
 tyTag (TSum _)     = 9
 tyTag (TProd _)    = 10
 tyTag (TArray _ _) = 11
@@ -271,7 +269,6 @@ decEqTy a b with (decNat (tyTag a) (tyTag b))
   decEqTy TBig TBig | Yes _ = Yes Refl
   decEqTy TStr TStr | Yes _ = Yes Refl
   decEqTy TBuilder TBuilder | Yes _ = Yes Refl
-  decEqTy THandle THandle | Yes _ = Yes Refl
   decEqTy (TSum a) (TSum b) | Yes _ =
     case decNat a b of
       Yes Refl => Yes Refl
@@ -358,7 +355,6 @@ showTy TChar = "char"
 showTy TBig = "big"
 showTy TStr = "str"
 showTy TBuilder = "builder"
-showTy THandle = "handle"
 showTy (TSum k) = "sum#" ++ show k
 showTy (TProd xs) = "prod(" ++ showTyList xs ++ ")"
 showTy (TArray r a) = "arr<" ++ show r ++ "," ++ showTy a ++ ">"
@@ -481,7 +477,6 @@ isUnboxedScalar TF8E5M2      = True
 isUnboxedScalar (TPacked4 _) = True
 isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
 isUnboxedScalar TChar        = True
-isUnboxedScalar THandle      = True
 isUnboxedScalar (THolePtr _) = True
 isUnboxedScalar TReuseTok    = True
 isUnboxedScalar _            = False
@@ -502,7 +497,6 @@ isManagedTy TF8E5M2      = False
 isManagedTy (TPacked4 _) = False
 isManagedTy (TVec _ a)   = isManagedTy a
 isManagedTy TChar        = False
-isManagedTy THandle      = False
 isManagedTy _            = True
 
 public export
@@ -640,7 +634,6 @@ inspectTy LocalOnly _ (TIORef _) _ = Nothing
 inspectTy LocalOnly _ (TIOArray _) _ = Nothing
 inspectTy LocalOnly _ (THolePtr _) _ = Nothing
 inspectTy LocalOnly _ TReuseTok _ = Nothing
-inspectTy LocalOnly _ THandle _ = Nothing
 inspectTy _ _ _ acc = Just acc
 
 inspectFields _ _ [] acc = Just acc

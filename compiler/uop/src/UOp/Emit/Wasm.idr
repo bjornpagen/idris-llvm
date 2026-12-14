@@ -133,22 +133,20 @@ signature ctx op = do
 -- linear memory. External primitives need an explicit freestanding ABI.
 checkNode : String -> UOpNode -> Either String ()
 checkNode fn n = case n.instr of
-  InstExtCall sid nm =>
-    case resolveBuiltinSym sid nm of
-      Just s => if elem s [SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail,
-                           SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp,
-                           SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat,
-                           SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS,
-                           SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB,
-                           SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd,
-                           SymBigPred, SymBigToInt, SymBigSub, SymBigMul,
-                           SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
-                           SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
-                           SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
-                           SymArenaOpen, SymArenaClose, SymMemrefCopy,
-                           SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
-                   then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
-      Nothing => refuse fn ("unknown runtime primitive " ++ nm)
+  InstExtCall (RustCall nm) => refuse fn ("native Rust import " ++ nm)
+  InstExtCall (BuiltinCall s) =>
+    if elem s [SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail,
+               SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp,
+               SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat,
+               SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS,
+               SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB,
+               SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd,
+               SymBigPred, SymBigToInt, SymBigSub, SymBigMul,
+               SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
+               SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
+               SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
+               SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
+       then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
   InstAlloc AllocCaf => refuse fn "CAF storage requires the native program lifetime"
   InstMemoDelay _ _ => refuse fn "memo delay after closure conversion"
   InstMemoForce _ => refuse fn "memo force after closure conversion"

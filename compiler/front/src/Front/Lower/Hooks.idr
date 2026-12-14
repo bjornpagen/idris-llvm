@@ -64,7 +64,7 @@ isDirectPrimIOHook h = case h of
 lowerRtCall : Bool -> LowerCallbacks -> FC -> Name -> BuiltinSym -> List (Term vars) ->
               LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerRtCall isIO cb fc fullN bs args lenv expTy b0 =
-  let argTys = builtinFrontArgTys bs
+  let argTys = map fst (builtinExtSym bs).params
       n      = length argTys in
   if length args < n then lowerPartialApp cb fc Func fullN n args lenv expTy b0
   else if isIO

@@ -121,7 +121,6 @@ mutual
   wireTyAccRoundtrip _ TBig rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TStr rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip _ TBuilder rest (Access _) = (LTESucc reflexive ** Refl)
-  wireTyAccRoundtrip _ THandle rest (Access _) = (LTESucc reflexive ** Refl)
   wireTyAccRoundtrip laws (TSum sid) rest (Access _) =
     let (q ** eqN) = wireNatBoundLaw laws sid rest
     in (LTESucc q ** rewrite eqN in Refl)
@@ -376,10 +375,13 @@ instructionRoundtrip laws (InstCrash c l) rest =
   rewrite wireLocRoundtrip laws l rest in Refl
 instructionRoundtrip laws (InstCall nm) rest = rewrite laws.strLaw nm rest in Refl
 instructionRoundtrip laws (InstTailCall nm) rest = rewrite laws.strLaw nm rest in Refl
-instructionRoundtrip laws (InstExtCall i nm) rest =
-  rewrite sym (appendAssociative (encodeNat i) (encodeString nm) rest) in
-  rewrite laws.natLaw i (encodeString nm ++ rest) in
-  rewrite laws.strLaw nm rest in Refl
+instructionRoundtrip laws (InstExtCall (BuiltinCall s)) rest =
+  rewrite laws.natLaw (S (symId s)) rest in
+  rewrite symIdRoundtrip s in Refl
+instructionRoundtrip laws (InstExtCall (RustCall key)) rest =
+  rewrite sym (appendAssociative (encodeNat Z) (encodeString key) rest) in
+  rewrite laws.natLaw Z (encodeString key ++ rest) in
+  rewrite laws.strLaw key rest in Refl
 instructionRoundtrip laws (InstJump r) rest = rewrite laws.natLaw r rest in Refl
 instructionRoundtrip laws (InstSwitch arms d) rest =
   rewrite sym (appendAssociative (encodeNat (length arms) ++ encodeListElems (encodePair encodeInteger encodeNat) arms) (encodeNat d) rest) in

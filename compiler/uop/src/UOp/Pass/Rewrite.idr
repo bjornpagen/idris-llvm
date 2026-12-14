@@ -116,10 +116,7 @@ collectConstValsST st (u :: us) = do
 tryFoldExtCallST : RwST s -> UOpNode -> ST s (Maybe ConstVal)
 tryFoldExtCallST st nd =
   case nd.instr of
-    InstExtCall extId extNm =>
-      case resolveBuiltinSym extId extNm of
-        Nothing => pure Nothing
-        Just bs => map (>>= foldBuiltinExtCallWithTy bs nd.ty) (collectConstValsST st nd.src)
+    InstExtCall (BuiltinCall bs) => map (>>= foldBuiltinExtCallWithTy bs nd.ty) (collectConstValsST st nd.src)
     _ => pure Nothing
 
 -- Unified CSE lookup/insertion + pure DAG resolution
@@ -243,11 +240,10 @@ mutual
 -- `SymStrConcat` flattening, constructor eta, and switch folding helpers
 
 export
-strConcat : UOpNode -> Maybe (Nat, String)
-strConcat nd =
-  case nd.instr of
-    InstExtCall sid nm => if resolveBuiltinSym sid nm == Just SymStrConcat then Just (sid, nm) else Nothing
-    _                  => Nothing
+strConcat : UOpNode -> Bool
+strConcat nd = case nd.instr of
+  InstExtCall (BuiltinCall SymStrConcat) => True
+  _ => False
 
 flattenAndMergeStrsST : RwST s -> RegionId -> List UOpId -> ST s (List UOpId)
 flattenAndMergeStrsST st home us = do
@@ -259,7 +255,7 @@ flattenAndMergeStrsST st home us = do
         case nd.instr of
           InstConst (CStr "") => pure ()
           _ =>
-            ifST (isJust (strConcat nd))
+            ifST (strConcat nd)
               (forEachST nd.src (\x => do _ <- pushSTVec flat x; pure ()))
               (do _ <- pushSTVec flat u; pure ())
       Nothing => do _ <- pushSTVec flat u; pure ())
@@ -347,19 +343,19 @@ mutual
             Just check <- pure (guardCondition kind nd1.src) | Nothing => pure (Just sid, sc1)
             used <- testBitST st.keepBinding sid
             red <- ifST used (pure False) (checkGuardRedundantST pFuel st.nodes st.aliases check dbm)
-            ifST red (do setAliasSt st sid (fst check); modifySTRef st.guardsRef S; pure (Nothing, sc1))
+            ifST red (do setAliasSt st sid check.subject; modifySTRef st.guardsRef S; pure (Nothing, sc1))
                      (do recordGuardFactsST sid check dbm; pure (Just sid, sc1))
           _ => pure (Just sid, sc1)
       OpExtCall => case strConcat nd1 of
-        Just (id, name) => do
+        True => do
           flat1 <- flattenAndMergeStrsST st curR nd1.src
           case flat1 of
             []       => do cid <- allocConstSt st curR (CStr ""); setAliasSt st sid cid; modifySTRef st.foldedRef S; pure (Nothing, sc1)
             [single] => do setAliasSt st sid single; modifySTRef st.foldedRef S; pure (Nothing, sc1)
             _ => ifST (flat1 == nd1.src) (pure (Just sid, sc1))
-                   (do insertNatMap st.nodes sid (mkStmtNode nd1.nodeId nd1.ty nd1.home flat1 (InstExtCall id name)).node
+                   (do insertNatMap st.nodes sid (mkStmtNode nd1.nodeId nd1.ty nd1.home flat1 (InstExtCall (BuiltinCall SymStrConcat))).node
                        modifySTRef st.foldedRef S; pure (Just sid, sc1))
-        Nothing => do
+        False => do
           mcv <- tryFoldExtCallST st nd1
           case mcv of
             Just cv => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc1)
@@ -444,7 +440,7 @@ rewriteFnWithPermissions hw tenv permit fg =
           -- checked binder of their extent, not just its integer value.
           case (nd.instr, nd.src) of
             (InstReset _, x :: _) => setBitST keep x
-            (InstExtCall sid _, us) => whenST (sid == rustImportId) (forEachST us (setBitST keep))
+            (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
             _ => pure ())
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
         args <- argumentTableST nCap fg.regions

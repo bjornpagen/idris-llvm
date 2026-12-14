@@ -131,7 +131,7 @@ mutual
     TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
     TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
     TVec n el => LVec n (llvmTy lays el)
-    TChar => lI32; TBig => lI64; THandle => lI64; TBuilder => lBuilderTy
+    TChar => lI32; TBig => lI64; TBuilder => lBuilderTy
     TSum sid => case findSum sid lays of
       Just si => case si.repr of
         SLZeroWord    => lI8
