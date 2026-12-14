@@ -437,7 +437,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
                 };
                 let _ = writeln!(
                     out,
-                    "    let Ok({binding}) = HOLD_{handle_name}.ticket(p{index}).wait() else {{ return 0 }};"
+                    "    let Ok(Some({binding})) = HOLD_{handle_name}.ticket(p{index}).wait() else {{ return 0 }};"
                 );
             }
         }
@@ -939,7 +939,7 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
         let mut task = task;
         match task.poll() {
             Ok(core::task::Poll::Pending) => { task.into_raw(); return 0; }
-            Ok(core::task::Poll::Ready(value)) => Ok(Some(value)),
+            Ok(core::task::Poll::Ready(winner)) => Ok(winner),
             Err(e) => Err(e),
         }
     }"#;
@@ -948,7 +948,7 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
     );
     for (entry, action) in [
         (Entry::Poll, poll),
-        (Entry::Wait, "task.wait().map(Some)"),
+        (Entry::Wait, "task.wait()"),
         (Entry::Request, &request),
         (Entry::Cancel, "task.cancel()"),
     ] {

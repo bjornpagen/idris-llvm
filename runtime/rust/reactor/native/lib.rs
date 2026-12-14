@@ -534,7 +534,7 @@ unsafe extern "C" fn idris_rt_reactor_step(
                 Ok(Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error))) => -error,
                 Err(error) => -error,
                 Ok(Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel)) => {
-                    if action == Action::Cancel { 0 } else { -libc::ECANCELED }
+                    if action == Action::Cancel { 0 } else { abi::CANCELLED }
                 }
                 Ok(Phase::Running) => fatal(),
             }
