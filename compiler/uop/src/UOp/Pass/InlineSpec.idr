@@ -173,9 +173,9 @@ observesParts st slot cid fields site = do
   let k = length (takeWhile (/= slot.formal) site.src)
   Just (TSum s, mode) <- pure (map argSpec (nthList k root.args)) | _ => pure False
   True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
-  Just arm <- pure (case (info.switchParamIdx, sw.instr) of
-    (Just i, InstSwitch arms fall) => if i == k then Just (dispatch (cast cid) arms fall) else Nothing
-    (Nothing, InstTailCall _ _) => if slot.mode == Borrow && length f.regions == 1 then Just f.root else Nothing
+  Just arm <- pure (case (info.switchInput, sw.instr) of
+    (TagOf i, InstSwitch arms fall) => if i == k then Just (dispatch (cast cid) arms fall) else Nothing
+    (OtherSwitch, InstTailCall _ _) => if slot.mode == Borrow && length f.regions == 1 then Just f.root else Nothing
     _ => Nothing) | Nothing => pure False
   Just plan <- canPeelArmST f arm k s cid fields (site.op == OpCall) True
     | Nothing => pure False
@@ -213,24 +213,11 @@ openValue st slot n uses = do
   ok <- allListST (observesParts st slot c n.src) slot.forwards
   pure $ if ok then Open (FieldsOf sid c ts) n.src else intact
 
-record Scope (0 s : Type) where
-  constructor Indexed
-  nodes : STTable s UOpNode
-  uses : STTable s Nat
-
-indexScope : FnGraph -> ST s (Scope s)
-indexScope f = do
-  ns <- loadNodeTblST f.nodes
-  counts <- newSTTable (definitionCapacity f)
-  forEachST f.nodes (\n => forEachST n.src (\u =>
-    modifyST counts u (\old => Just (S (fromMaybe 0 old)))))
-  pure (Indexed ns counts)
-
-argument : Planner s -> Scope s -> (Maybe Slot, UOpId) -> ST s Argument
+argument : Planner s -> CallScope s -> (Maybe Slot, UOpId) -> ST s Argument
 argument _ _ (Nothing, u) = pure (Pass u)
 argument st scope (Just slot, u) = do
   Just n <- lookupST scope.nodes u | Nothing => pure (Pass u)
-  uses <- lookupOrST scope.uses u 0
+  uses <- readIdTableOr scope.uses u 0
   openValue st slot n uses
 
 -- The worker set grows monotonically. A hit shares a complete ABI and
@@ -294,7 +281,7 @@ producerExits st slot f =
           mapStrictST (exit scope) ends
         _ => pure Nothing)
   where
-    exit : Scope s -> UOpNode -> ST s (Maybe ConstructorExit)
+    exit : CallScope s -> UOpNode -> ST s (Maybe ConstructorExit)
     exit scope ret = do
       a@(Open _ _) <- (case (ret.instr, ret.src) of
         (InstReturn, [v]) => argument st scope (Just slot, v)
@@ -313,19 +300,17 @@ record Transfer where
   before : Nat
   destination : Slot
 
-findProducer : Planner s -> Scope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
+findProducer : Planner s -> CallScope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
 findProducer st scope cal site prev = do
   SilentDrops <- pure st.cleanup | ObservableDrops => pure Nothing
-  Just first <- lookupST scope.nodes prev | Nothing => pure Nothing
-  InstCall _ name <- pure first.instr | _ => pure Nothing
+  Just (first, name) <- singleProducer scope site prev | Nothing => pure Nothing
   Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
-  Just 1 <- lookupST scope.uses prev | _ => pure Nothing
   let k = length (takeWhile (/= prev) site.src)
   Just (Just slot) <- pure (nthList k cal.slots) | _ => pure Nothing
   -- Routing exits as tail calls cannot extend a producer's borrow lifetime.
   Owned <- pure slot.mode | _ => pure Nothing
   let rest = removeAt k cal.body.params
-  ifST (first.flags /= 0 || first.home /= site.home || first.ty /= TSum slot.sumId ||
+  ifST (first.ty /= TSum slot.sumId ||
         name == cal.body.fnName || not (all (\(t, m) => m == Owned && movable st t) rest))
     (pure Nothing) (pure (Just (Via first i f k slot)))
 
@@ -362,32 +347,23 @@ fused st cal site args tr = do
   modifySTRef st.stats (\a => { dispatchesFused $= S } a)
   pure (Just (retargetCall site route.target.index route.target.name (tr.term.src ++ actuals extra), route.next))
 
-record Edits (0 s : Type) where
-  constructor Revisions
-  changes : STTable s UOpNode
-  removed : STBitSet s
-  changed : STRef s Bool
-
 -- Consume only the adjacent, single-use producers in the original region.
 -- Each transfer removes one statement. Generated code is never scanned
 -- for more sites and identical suffixes share the same continuation.
-visit : Planner s -> Scope s -> Edits s -> UOpNode -> Consumer -> List UOpId -> ST s ()
+visit : Planner s -> CallScope s -> CallEdits s -> UOpNode -> Consumer -> List UOpId -> ST s ()
 visit st scope edits site cal previous = do
   whenST (length site.src == length cal.slots) (do
-    let u = site.nodeId
     args <- mapListST (argument st scope) (zip cal.slots site.src)
     let direct = whenST (any (isJust . shape) args) (do
            Just w <- request st cal args | Nothing => pure ()
-           insertST edits.changes u (directCall site w args)
-           writeSTRef edits.changed True)
+           replaceCall edits (directCall site w args))
     case previous of
       [] => direct
       p :: rest => do
         Just tr <- findProducer st scope cal site p | Nothing => direct
         Just (fresh, next) <- fused st cal site args tr | Nothing => direct
         setBitST edits.removed p
-        insertST edits.changes u fresh
-        writeSTRef edits.changed True
+        replaceCall edits fresh
         whenJustST next (\c => visit st scope edits fresh c rest))
 
 planBody : Planner s -> FnGraph -> ST s FnGraph
@@ -395,33 +371,12 @@ planBody st f =
   ifST (not (any isCallNode f.nodes) || isGpuKernelFn f)
     (pure f) (do
       scope <- indexScope f
-      let cap = definitionCapacity f
-      changes <- newSTTable cap
-      removed <- newSTBitSet cap
-      changed <- newSTRef False
-      let edits = Revisions changes removed changed
-      forEachST f.regions (\r => scan scope edits (r.term :: reverse r.stmts))
-      touched <- readSTRef changed
-      ifST touched (do
-        let keep = \u => map not (testBitST removed u)
-        ns <- mapListST (\n => do
-          live <- keep n.nodeId
-          ifST live (lookupOrST changes n.nodeId n)
-                    (pure (mkUnitTombstoneNode n.nodeId n.home))) f.nodes
-        rs <- mapListST (\r => do
-          stmts <- filterListST keep r.stmts
-          pure (retainBindings r stmts)) f.regions
-        pure (conservativeDce ({ nodes := ns, regions := rs } f))) (pure f))
-  where
-    scan : Scope s -> Edits s -> List UOpId -> ST s ()
-    scan _ _ [] = pure ()
-    scan scope edits (u :: rest) = do
-      gone <- testBitST edits.removed u
-      unlessST gone (do
-        Just site <- lookupST scope.nodes u | Nothing => pure ()
+      edits <- callEdits f
+      visitCalls scope f (\site, rest => do
+        False <- testBitST edits.removed site.nodeId | True => pure ()
         Just cal <- consumerAt st site | Nothing => pure ()
         visit st scope edits site cal rest)
-      scan scope edits rest
+      map (maybe f conservativeDce) (editedCalls edits f))
 
 export
 planConstructorDemands : TypeEnv -> Demands -> Either String ConstructorPlan

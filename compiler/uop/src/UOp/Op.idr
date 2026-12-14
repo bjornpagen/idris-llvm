@@ -2063,6 +2063,8 @@ public export
 opMaxPhase : Op -> Phase
 opMaxPhase OpLambda     = PhPreDefunc
 opMaxPhase OpApply      = PhPreDefunc
+opMaxPhase OpMemoDelay  = PhPostArrays
+opMaxPhase OpMemoForce  = PhPostArrays
 opMaxPhase _            = PhPostFrames
 
 public export

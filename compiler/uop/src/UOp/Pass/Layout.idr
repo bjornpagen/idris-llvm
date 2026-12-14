@@ -752,6 +752,14 @@ public export
 refBytes : SlotLayout -> Nat
 refBytes slot = cellHeaderBytes + slot.slotStride
 
+-- Retaining these values cannot share an in-place descendant or
+-- postpone an effectful destructor.
+export
+immutableLeaf : Ty -> Bool
+immutableLeaf TBig = True
+immutableLeaf TStr = True
+immutableLeaf _ = False
+
 public export
 isHeapDmpPtrWithReprs : (Nat -> Maybe SumRepr) -> Ty -> Bool
 isHeapDmpPtrWithReprs rm t =

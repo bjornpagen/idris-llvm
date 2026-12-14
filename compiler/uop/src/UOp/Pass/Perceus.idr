@@ -1198,7 +1198,6 @@ indexSupply demands names links f = do
       -- External entries can rely only on their declared contract.
       let supplied = case r.kind of
             RgnFnBody => a.argMode == Unique || privateBoundary demands f.fnName
-            RgnMemo => True
             _ => isLabelKind r.kind
       unlessST (supplied && a.argMode /= Borrow) $
         refuse k a.argId (if a.argMode == Borrow then BorrowedInput else UnknownInput)
@@ -1253,10 +1252,6 @@ indexSupply demands names links f = do
         actuals r.rgnId (S k) xs
         forRangeST 0 (length xs) (\j => consNatMap links.fields k ((t,c,j),S k + j))
 
-      let local : RegionId -> ST s ()
-          local r = do
-            Just slot <- lookupNatMap sites r | Nothing => pure ()
-            actuals n.home slot n.src
       case n.instr of
         InstReset _ => whenJustST (head' n.src) $ \u => do
           Just (home,k) <- lookupNatMap origin u | _ => pure ()
@@ -1268,8 +1263,9 @@ indexSupply demands names links f = do
           cut <- ifST (once && not borrowed) (map Just (siteOf n.home u)) (pure Nothing)
           insertNatMap offers u (recordReset cut k g)
           intact n.home k u home
-        InstJump r => local r
-        InstMemoDelay _ r => local r
+        InstJump r => do
+          Just slot <- lookupNatMap sites r | Nothing => pure ()
+          actuals n.home slot n.src
         InstCall _ name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
         InstTailCall _ name => whenJustST (smLookup name names) (\dst => do
           actuals n.home dst.inputs n.src
@@ -1492,16 +1488,15 @@ runMemoryModule order mod layouts borrowCnt =
 ||| across a returned call would require a drop on the way back, turning a
 ||| constant-space recursion into a chain of live owners and frames.
 public export
-runMemoryPassWithStats : UIRModule -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassWithStats mod layouts =
+runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
+runMemoryPassWithStats demands layouts =
   -- Removing private slots and forwarding returns preserves the fixed
   -- boundaries. Borrow inference must respect the same external callers.
-  let demands = observeCalls mod
-      (order, stripped) = prepareCalls demands
+  let (order, stripped) = prepareCalls demands
       mod0 = exposeTailCalls order stripped
       (mod1, bCount) = runBorrowInference demands mod0 layouts
   in runMemoryModule order mod1 layouts bCount
 
 public export
-runMemoryPass : UIRModule -> LayoutTable -> UIRModule
-runMemoryPass mod layouts = Builtin.fst (runMemoryPassWithStats mod layouts)
+runMemoryPass : Demands -> LayoutTable -> UIRModule
+runMemoryPass demands layouts = Builtin.fst (runMemoryPassWithStats demands layouts)

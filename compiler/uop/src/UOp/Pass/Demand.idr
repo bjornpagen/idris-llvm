@@ -15,11 +15,78 @@ import UOp.Pass.DefuncGraph
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Types
 import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
+
+-- Local transformations work from one body at a time. Counts include
+-- repeated operands of a single instruction and uses in nested regions.
+public export
+record CallScope (0 s : Type) where
+  constructor Indexed
+  nodes : STTable s UOpNode
+  uses : STIdTable s Nat
+
+export
+indexScope : FnGraph -> ST s (CallScope s)
+indexScope f = do
+  ns <- loadNodeTblST f.nodes
+  counts <- countNodeUsesTableST (definitionCapacity f) f.nodes
+  pure (Indexed ns counts)
+
+-- The spine supplies the exact predecessor. No intervening statement
+-- may be crossed, including a call whose result is unused.
+export
+visitCalls : CallScope s -> FnGraph -> (UOpNode -> List UOpId -> ST s ()) -> ST s ()
+visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.stmts))
+  where
+    scan : List UOpId -> ST s ()
+    scan [] = pure ()
+    scan (u :: rest) = do
+      Just n <- lookupST scope.nodes u | Nothing => scan rest
+      whenST (isCallNode n) (act n rest)
+      scan rest
+
+export
+singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, String))
+singleProducer scope site u = do
+  Just first <- lookupST scope.nodes u | Nothing => pure Nothing
+  InstCall _ name <- pure first.instr | _ => pure Nothing
+  1 <- readIdTableOr scope.uses u 0 | _ => pure Nothing
+  pure (if first.flags == 0 && first.home == site.home then Just (first, name) else Nothing)
+
+public export
+record CallEdits (0 s : Type) where
+  constructor Revisions
+  changes : STTable s UOpNode
+  removed : STBitSet s
+  changed : STRef s Bool
+
+export
+callEdits : FnGraph -> ST s (CallEdits s)
+callEdits f = do
+  let cap = definitionCapacity f
+  pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
+
+export
+replaceCall : CallEdits s -> UOpNode -> ST s ()
+replaceCall edits n = do
+  insertST edits.changes n.nodeId n
+  writeSTRef edits.changed True
+
+export
+editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
+editedCalls edits f = do
+  True <- readSTRef edits.changed | False => pure Nothing
+  let keep = \u => map not (testBitST edits.removed u)
+  ns <- foldListST (\acc, n => do
+    True <- keep n.nodeId | False => pure acc
+    pure (!(lookupOrST edits.changes n.nodeId n) :: acc)) [] f.nodes
+  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
+  pure (Just ({ nodes := reverse ns, regions := rs } f))
 
 -- A projected field can borrow an owner with a different drop effect.
 -- Even another caller may change which side drops it when inference

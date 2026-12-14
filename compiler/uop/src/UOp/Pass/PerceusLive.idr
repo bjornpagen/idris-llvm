@@ -161,14 +161,12 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
   clearSTVec consVec; clearSTVec borVec
   case nd.instr of
     InstCon _ _ _       => addAll False nd.src
-    InstMemoDelay _ _   => addAll False nd.src
     InstReuse _ _ _     => case nd.src of (_ :: fs) => addAll False fs; [] => pure ()
     InstReset _         => case nd.src of
       cell :: projections => addRole False cell >> addAll True projections
       [] => pure ()
     InstDrop _          => addFirst False nd.src
     InstReturn          => addFirst False nd.src
-    InstMemoForce _     => addFirst True nd.src
     InstHole HoleFill   => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement
@@ -596,13 +594,6 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
                     whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))))
   where
-    -- A scope-wide transfer in another arm cannot justify retaining a
-    -- mutable child or a compound value with its own in-place descendants.
-    immutableLeaf : Ty -> Bool
-    immutableLeaf TBig = True
-    immutableLeaf TStr = True
-    immutableLeaf _ = False
-
     hasCandidateField : List UOpId -> ST s Bool
     hasCandidateField [] = pure False
     hasCandidateField (s :: ss) = do

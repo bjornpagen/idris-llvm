@@ -545,7 +545,7 @@ mutual
               (boolEqRestore (allowedInPhase ph OpApply) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k) st inv
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k {ok}) st inv
       with (allocUniform Owned capTys (enterIsolatedRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn ENil ENil pEnv [] body st1) proof eq2
@@ -557,12 +557,12 @@ mutual
             0 w = stepWrapRegionWith [[]] st.scopes st inv _ pIds (stepComp a b)
                   (Just r) RgnMemo stmts term
             0 p = stepAllocNode 0 (TMemo resTy) r (lookupAllVars vEnv caps) (InstMemoDelay isCaf st.nextRgn) _
-                  (allPhasesAllowed ph OpMemoDelay Refl Refl) w.inv1
+                  (boolEqRestore (allowedInPhase ph OpMemoDelay) ok) w.inv1
         in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoForce a thunk k) (MkBuildState u nr ns rs sc0) inv =
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SMemoForce a thunk k {ok}) (MkBuildState u nr ns rs sc0) inv =
     let 0 p = stepAllocNode 0 a r [(lookupVar vEnv thunk)] (InstMemoForce (MkLoc "" 0 0)) _
-              (allPhasesAllowed ph OpMemoForce Refl Refl) inv
+              (boolEqRestore (allowedInPhase ph OpMemoForce) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SArrayBuild {rank} result exts body k) st inv

@@ -60,9 +60,7 @@ public export popcount64 : Bits64 -> Nat
 popcount64 = cast . countBits64
 
 isSafeFlatStmt : UOpId -> UOpNode -> Bool
-isSafeFlatStmt xId nd = not (elem xId nd.src) && case nd.op of
-  OpReset => False; OpLambda => False
-  OpMemoDelay => False; OpArrayBuild => False; OpRange => False; OpReduce => False; OpArrayUpdate => False; _ => True
+isSafeFlatStmt xId nd = nd.op /= OpReset && not (elem xId nd.src) && null (childRegionsOfNode nd)
 
 collectMidPuresST : EditST s -> RegionId -> List UOpId -> ST s (List UOpNode)
 collectMidPuresST st curR seedIds = do
@@ -755,8 +753,8 @@ charge l before n = do
                  (Left (ErrUnverifiedCredit u "reuse mask lacks unchanged fields"))
           produce <$> foldlM (debit l) stable n.src
         (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
-        (InstMemoDelay _ _, _) => produce <$> foldlM (debit l) stable n.src
-        (InstMemoForce _, _) => Right (produce stable)
+        (InstMemoDelay _ _, _) => Left (ErrUnverifiedCredit u "unlowered memo delay")
+        (InstMemoForce _, _) => Left (ErrUnverifiedCredit u "unlowered memo force")
         (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
         (InstExtCall sid name, _) => do
           Just modes <- pure (externalModes sid name (length n.src))

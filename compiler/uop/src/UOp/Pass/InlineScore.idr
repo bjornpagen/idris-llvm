@@ -17,6 +17,9 @@ import UOp.Types
 %default total
 
 public export
+data SwitchInput = OtherSwitch | TagOf Nat | ForwardTo Nat String
+
+public export
 record FnInlineInfo where
   constructor MkFnInlineInfo
   hasSingleUseBlock : Bool
@@ -28,11 +31,11 @@ record FnInlineInfo where
   isTinyDelay       : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
-  switchParamIdx    : Maybe Nat
+  switchInput       : SwitchInput
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False Nothing
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False OtherSwitch
 
 uniqueParamAlwaysLiveAtExitST : STTable s UOpNode -> List RegionNode -> UOpId -> Nat -> ST s Bool
 uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
@@ -65,17 +68,39 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
   anyRet <- readSTRef retRef
   pure (ok && anyRet)
 
-findSwitchParamST : STTable s UOpNode -> RegionNode -> Maybe UOpNode -> ST s (Maybe Nat)
-findSwitchParamST _ _ Nothing = pure Nothing
-findSwitchParamST nm root (Just tn) =
-  case (tn.instr, tn.src) of
-    (InstSwitch _ _, [sc]) => do
-      -- Peeling a known arm may discard only the discriminant itself.
-      True <- pure (root.stmts == [sc] && null root.decls) | False => pure Nothing
-      Just sn <- lookupST nm sc | Nothing => pure Nothing
-      (InstTag, [p]) <- pure (sn.instr, sn.src) | _ => pure Nothing
-      pure (map fst (parameterAt root p))
-    _ => pure Nothing
+-- A forwarding switch chooses how to wrap one common call. Record its
+-- argument order before considering any substitution at a call site.
+classifySwitch : STTable s UOpNode -> RegionNode -> FnGraph -> Maybe UOpNode -> ST s SwitchInput
+classifySwitch nm root fg (Just (MkUOpNode _ _ _ _ [sc] (InstSwitch _ _))) = do
+  True <- pure (null root.decls) | False => pure OtherSwitch
+  case root.stmts of
+    [u] => do
+      True <- pure (u == sc) | False => pure OtherSwitch
+      Just (MkUOpNode _ _ _ _ [p] InstTag) <- lookupST nm sc | _ => pure OtherSwitch
+      pure (maybe OtherSwitch (TagOf . fst) (parameterAt root p))
+    [] => do
+      Just (k, _) <- pure (parameterAt root sc) | Nothing => pure OtherSwitch
+      True <- pure (all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args)
+        | False => pure OtherSwitch
+      Just (call :: more) <- mapStrictST arm (filter (\r => r.rgnId /= root.rgnId) fg.regions)
+        | _ => pure OtherSwitch
+      False <- pure (any (\n => n.nodeId /= root.term && elem sc n.src) fg.nodes) | True => pure OtherSwitch
+      pure (if all (== call) more then ForwardTo k (fst call) else OtherSwitch)
+    _ => pure OtherSwitch
+  where
+    arm : RegionNode -> ST s (Maybe (String, List UOpId))
+    arm r = do
+      True <- pure (r.parent == Just root.rgnId && null r.args && null r.decls) | False => pure Nothing
+      Just t <- lookupST nm r.term | Nothing => pure Nothing
+      case (r.stmts, t.instr) of
+        ([], InstTailCall _ name) => pure (Just (name, t.src))
+        (u :: us, InstReturn) => do
+          Just (MkUOpNode _ _ _ _ xs (InstCall _ name)) <- lookupST nm u | _ => pure Nothing
+          True <- allListST (\v => map (maybe False (\n => n.op == OpCon)) (lookupST nm v)) us
+            | False => pure Nothing
+          pure (Just (name, xs))
+        _ => pure Nothing
+classifySwitch _ _ _ _ = pure OtherSwitch
 
 public export
 classifyFnST : FnGraph -> ST s FnInlineInfo
@@ -159,7 +184,7 @@ classifyFnST fg =
           leafTinySw  = leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
-      swParamIdx <- findSwitchParamST nm root rt
+      swParamIdx <- classifySwitch nm root fg rt
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
                            tinyLam1 tinyDel hasMF hasExit swParamIdx)
 

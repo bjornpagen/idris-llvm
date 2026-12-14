@@ -310,9 +310,8 @@ editKnownTagST layouts st = inferKnownTagST layouts st.nodeMap st.argMap st.rgnM
 public export isFieldConsumeOp : UOpNode -> Bool
 isFieldConsumeOp nd = case nd.op of
   OpDrop => True; OpReset => True; OpReuse => True; OpCon => True
-  OpCall => True; OpTailCall => True; OpExtCall => True; OpApply => True
-  OpIsUnique => True; OpLambda => True; OpMemoDelay => True
-  OpExchange => True; OpArrayUpdate => True
+  OpCall => True; OpTailCall => True; OpExtCall => True
+  OpIsUnique => True; OpExchange => True; OpArrayUpdate => True
   OpHole => case nd.instr of InstHole HoleFill => True; _ => False
   _ => retainsInSlot nd.instr
 

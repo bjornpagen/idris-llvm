@@ -288,7 +288,7 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String ReturnLaw
 
-routeDirect : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeDirect : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
 routeDirect tenv demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
@@ -302,7 +302,7 @@ routeDirect tenv demands = do
     changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
     let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
     if null changes.obligations then pure Nothing
-      else pure (Just ({ fns $= map body } m, CheckedReturns changes.obligations))
+      else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
     safe t = not (isStrictlyLinearTy t || hasEffectfulDrop tenv t)
@@ -351,14 +351,15 @@ routeDirect tenv demands = do
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
 export
-routeResults : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeResults : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
 routeResults tenv demands = do
   -- Eliminating a constructor can shorten the lifetime of a projected
   -- owner, including one captured in a memo with a scalar result.
   SilentDrops <- pure (dropOrder tenv (computeDropMap tenv) (demandProgram demands))
     | ObservableDrops => Right Nothing
   Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
-  routed <- routeDirect tenv (observeCalls m)
-  let (out, CheckedReturns transfers) = fromMaybe (m, noDirectReturns) routed
+  let next = observeCalls m
+  routed <- routeDirect tenv next
+  let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
       laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
   pure (Just (out, CheckedReturns laws))

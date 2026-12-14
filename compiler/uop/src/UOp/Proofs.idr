@@ -1736,6 +1736,18 @@ arrayBuildOwnsInitialization :
 arrayBuildOwnsInitialization = (Refl, Refl, Refl, Refl, Refl)
 
 public export
+0 memoBeforeOwnership :
+  (allowedInPhase PhPostArrays OpMemoDelay = True, allowedInPhase PhPostArrays OpMemoForce = True)
+memoBeforeOwnership = (Refl, Refl)
+
+public export
+0 memoAbsentAfterOwnership :
+  (allowedInPhase PhPostMemory OpMemoDelay = False, allowedInPhase PhPostMemory OpMemoForce = False,
+   allowedInPhase PhPostTRMC OpMemoDelay = False, allowedInPhase PhPostTRMC OpMemoForce = False,
+   allowedInPhase PhPostFrames OpMemoDelay = False, allowedInPhase PhPostFrames OpMemoForce = False)
+memoAbsentAfterOwnership = (Refl, Refl, Refl, Refl, Refl, Refl)
+
+public export
 rcAbsentPreMemory : (allowedInPhase PhPostArrays OpDup      = False,
                      allowedInPhase PhPostArrays OpDrop     = False,
                      allowedInPhase PhPostArrays OpIsUnique = False,

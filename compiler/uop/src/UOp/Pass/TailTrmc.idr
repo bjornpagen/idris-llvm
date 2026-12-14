@@ -27,6 +27,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Destination
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
@@ -46,9 +47,21 @@ data TrmcPlan
   = TrmcSingleLoop  FnGraph
   | TrmcSplitWorker FnGraph FnGraph
 
--- In evaluation order, every binding after the call must wrap the
--- preceding result exactly once. Walk that suffix backwards starting at
--- the return. Neither a search depth nor a statement index is needed.
+destination : LayoutTable -> String -> Ty -> Nat -> UOpId -> UOpNode -> UOpNode -> Maybe TrmcArm
+destination layouts name ty arity top call con = do
+  InstCall _ callee <- Just call.instr | _ => Nothing
+  _ <- guard (callee == name && call.ty == ty && length call.src == arity)
+  InstCon sid cid 0 <- Just con.instr | _ => Nothing
+  _ <- guard (not (isStaticCellFlag con.flags) && con.ty == TSum sid)
+  i <- findStmtIdx call.nodeId con.src
+  mask <- destinationMask layouts sid cid i call.ty
+  let cell = {src := removeAt i con.src, instr := InstCon sid cid mask} con
+  pure (MkTrmcArm call top cell i)
+
+-- Each constructor wraps the preceding result once. A retain for an
+-- immutable projected field stays immediately before its construction.
+-- Only the recursive call moves. It cannot observe the count of a leaf
+-- and the retain cannot depend on the one-use result being replaced.
 findArm : LayoutTable -> STFnArena s -> STIdTable s Nat -> Nat ->
           RegionNode -> ST s (Maybe TrmcArm)
 findArm layouts arena uses arity rn = do
@@ -61,22 +74,22 @@ findArm layouts arena uses arity rn = do
     walk top outer (u :: us) = do
       Just n <- lookupNodeST arena u | Nothing => pure Nothing
       count <- readIdTableOr uses u 0
-      ifST (n.home /= rn.rgnId || count /= 1) (pure Nothing) $
-        case outer of
+      True <- pure (n.home == rn.rgnId) | False => pure Nothing
+      case (outer, n.instr, n.src, count) of
+        (Just parent, InstDup, [v], 0) => do
+          True <- pure (parent.op == OpCon && elem v parent.src) | False => pure Nothing
+          Just (MkUOpNode _ _ ty _ [p] (InstField _ _ _)) <- lookupNodeST arena v | _ => pure Nothing
+          Just owner <- lookupST arena.argMap p | Nothing => pure Nothing
+          ifST (owner.argMode == Borrow && immutableLeaf ty) (walk top outer us) (pure Nothing)
+        (_, _, _, 1) => case outer of
           Nothing => if u == top && n.ty == arena.retTy
                        then walk top (Just n) us else pure Nothing
           Just parent => case n.instr of
-            InstCall _ name => pure $ do
-              _ <- guard (name == arena.fnName && n.ty == arena.retTy && length n.src == arity)
-              InstCon sid cid 0 <- Just parent.instr | _ => Nothing
-              _ <- guard (not (isStaticCellFlag parent.flags) && parent.ty == TSum sid)
-              i <- findStmtIdx u parent.src
-              mask <- destinationMask layouts sid cid i n.ty
-              let cell = {src := removeAt i parent.src, instr := InstCon sid cid mask} parent
-              pure (MkTrmcArm n top cell i)
+            InstCall _ _ => pure (destination layouts arena.fnName arena.retTy arity top n parent)
             _ => case enclosingField layouts parent n of
               Just _ => walk top (Just n) us
               Nothing => pure Nothing
+        _ => pure Nothing
 
 record TrmcAnalysis (0 s : Type) where
   constructor MkTrmcAnalysis
@@ -240,6 +253,23 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
       rewriteWorkerExitST wArena origName workerName paramLen fg0.retTy rootParamId holeParamId rid)
   fgWorker <- compactFnArenaST wArena an.removed
   pure (fgEntry, fgWorker)
+
+-- Keeping the scrutinee just to recycle it across recursion can force
+-- an unbounded stack of saved owners. Prefer a loan when each result
+-- constructor immediately wraps a self call. This decision grants no
+-- rewrite rights. The counted suffix must still satisfy findArm.
+export
+freshResultsST : LayoutTable -> FnGraph -> Nat -> STTable s UOpNode -> STTable s RegionNode -> ST s Bool
+freshResultsST layouts fg arity nodes regions = allListST eligible fg.nodes
+  where
+    eligible : UOpNode -> ST s Bool
+    eligible n = if n.op /= OpCon || n.ty /= fg.retTy then pure True else do
+      Just r <- lookupST regions n.home | Nothing => pure False
+      Just (MkUOpNode _ _ _ _ [v] InstReturn) <- lookupST nodes r.term | _ => pure False
+      True <- pure (v == n.nodeId) | False => pure False
+      top :: prev :: _ <- pure (reverse r.stmts) | _ => pure False
+      Just call <- lookupST nodes prev | Nothing => pure False
+      pure (top == v && isJust (destination layouts fg.fnName fg.retTy arity v call n))
 
 -- 5. Public entry points
 

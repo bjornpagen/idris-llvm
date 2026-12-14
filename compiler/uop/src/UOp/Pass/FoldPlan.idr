@@ -6,6 +6,7 @@ module UOp.Pass.FoldPlan
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -51,22 +52,34 @@ relay sources f args = do
   actual <- traverse (\u => lookupAssoc u (zip root.params args)) t.src
   pure (g, actual)
 
--- The entire intermediate value has one reader. Adjacency matters even
--- when another intervening call ignores it, since that call can diverge.
+-- Discover adjacent sites on the spine, then allocate workers in the
+-- original node order. Most bodies have no call to a candidate observer.
 requests : Sources -> FnGraph -> List Request
-requests sources g = if isGpuKernelFn g then [] else mapMaybe site g.nodes
+requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.nodes of
+  [] => []
+  observers => runST (\s => do
+    scope <- indexScope {s} g
+    adjacent <- newSTBitSet (definitionCapacity g)
+    _ <- visitCalls scope g (\n, rest => case (n.src, rest) of
+      ([u], v :: _) => whenST (u == v) (setBitST adjacent n.nodeId)
+      _ => pure ())
+    sites <- mapListST (\(n, u, name, spec) => do
+      True <- testBitST adjacent n.nodeId | False => pure Nothing
+      Just (make, producer) <- singleProducer scope n u | Nothing => pure Nothing
+      pure (site n name spec make producer)) observers
+    pure (mapMaybe id sites))
   where
-    site : UOpNode -> Maybe Request
-    site read = do
+    reader : UOpNode -> Maybe (UOpNode, UOpId, String, FoldSpec)
+    reader read = do
       foldName <- directCallee read
       [u] <- pure read.src | _ => Nothing
+      guard (read.flags == 0)
       spec <- SM.lookup foldName sources.folds
-      make <- lookupNode u g.nodes
-      InstCall _ producer <- pure make.instr | _ => Nothing
-      guard (read.flags == 0 && make.flags == 0 && read.home == make.home &&
-             make.ty == TSum spec.sid && all (\n => n.nodeId == read.nodeId || not (elem u n.src)) g.nodes)
-      r <- lookupRegion make.home g.regions
-      guard (take 2 (dropWhile (/= u) (r.stmts ++ [r.term])) == [u, read.nodeId])
+      pure (read, u, foldName, spec)
+
+    site : UOpNode -> String -> FoldSpec -> UOpNode -> String -> Maybe Request
+    site read foldName spec make producer = do
+      guard (make.ty == TSum spec.sid)
       f <- SM.lookup producer sources.defs
       let (body, args) = fromMaybe (f, make.src) (relay sources f make.src)
       guard (body.retTy == make.ty && privateBoundary sources.scope producer &&
@@ -107,19 +120,14 @@ select sources req plan =
       guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
       summarizeProducer req.producer req.spec plan.next name
 
-apply : Sources -> (Plan, List (UOpId, UOpNode), List UOpId) -> Request ->
-        (Plan, List (UOpId, UOpNode), List UOpId)
-apply sources (plan, edits, erased) req =
-  let (next, Just w) = select sources req plan | (next, Nothing) => (next, edits, erased)
-      u = req.create.nodeId
-      v = req.observe.nodeId
-      r = req.create.home
-      call = if req.observe.op == OpTailCall
-               then (mkTermNode v 0 TUnit r req.args (InstTailCall w.idx w.name)).node
-               else (mkStmtNode v 0 req.spec.result r req.args (InstCall w.idx w.name)).node
+apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
+apply sources edits plan req = do
+  let (next, Just w) = select sources req plan | (next, Nothing) => pure next
       retire = foldl (\acc, nm => SM.insert nm Nothing acc) next.projected
                      (req.producer.fnName :: req.foldName :: mapMaybe directCallee [req.create])
-  in ({ projected := retire } next, (v, call) :: edits, u :: erased)
+  _ <- setBitST edits.removed req.create.nodeId
+  _ <- replaceCall edits (retargetCall req.observe w.idx w.name req.args)
+  pure ({ projected := retire } next)
 
 -- A worker inherits its producer's calls. A caller in the same cycle
 -- can enter the frame worker directly, leaving no call to the promised
@@ -130,11 +138,11 @@ rewriteCaller sources groups (plan, done) (g, sites) =
   let eligible = case SM.lookup g.fnName groups of
         Nothing => sites
         Just k => filter (\q => SM.lookup q.producer.fnName groups /= Just k) sites
-      (p, edits, removed) = foldl (apply sources) (plan, [], []) eligible
-      node = \n => if elem n.nodeId removed then Nothing else Just (fromMaybe n (lookupAssoc n.nodeId edits))
-      region = \r => retainBindings r (filter (\v => not (elem v removed)) r.stmts)
-      out = if null edits then g else normalizeDenseIds ({ nodes $= mapMaybe node, regions $= map region } g)
-  in (p, out :: done)
+  in if null eligible then (plan, g :: done) else runST (\s => do
+    edits <- callEdits {s} g
+    p <- foldListST (apply sources edits) plan eligible
+    changed <- editedCalls edits g
+    pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
 synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))

@@ -375,14 +375,16 @@ data Region : (0 tenv : TypeEnv) ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
   -- Lazy suspensions (isolated `gctx = []`)
-  SMemoDelay : (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
+  SMemoDelay : {auto 0 ok : allowedInPhase ph OpMemoDelay = True} ->
+               (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
                {auto 0 closed : memoCapturesOk isStaticCaf capTys = True} ->
                AllVars ctx capTys ->
                Region tenv sigs cenv ph [] [] capTys [] resTy ->
                Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftGuards gctx) retT ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SMemoForce : (resTy : Ty) -> Var ctx (TMemo resTy) ->
+  SMemoForce : {auto 0 ok : allowedInPhase ph OpMemoForce = True} ->
+               (resTy : Ty) -> Var ctx (TMemo resTy) ->
                Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
                Region tenv sigs cenv ph joins loops ctx gctx retT
 

@@ -233,7 +233,7 @@ verifyPromises (MkVerifiedModule m linked) =
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
-allocate : (imports : RustRegistry) -> UIRModule -> LayoutTable ->
+allocate : (imports : RustRegistry) -> Demands -> LayoutTable ->
            Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
 allocate imports selected layouts = do
   let (owned, stats) = runMemoryPassWithStats selected layouts
@@ -251,16 +251,18 @@ record MemoryPlan (0 imports : RustRegistry) where
   layouts : LayoutTable
   returns : DirectReturns
   counts : MemoryStats
-  0 selected : VerifiedModule PhPostArrays imports
-  maps : List (MapSite selected.mod)
-  0 allocated : allocate imports selected.mod layouts = Right (program, counts)
+  0 selected : Demands
+  0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns
+  maps : List (MapSite (demandProgram selected))
+  0 allocated : allocate imports selected layouts = Right (program, counts)
 
-bindMemory : (imports : RustRegistry) -> (selected : VerifiedModule PhPostArrays imports) ->
+bindMemory : (imports : RustRegistry) -> (selected : Demands) ->
+             (0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns) ->
              (lays : LayoutTable) -> DirectReturns -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
-bindMemory imports selected lays results n with (allocate imports selected.mod lays) proof ran
+bindMemory imports selected linked lays results n with (allocate imports selected lays) proof ran
   _ | Left e = Left e
   _ | Right (program, stats) =
-    Right (MkMemoryPlan program lays results stats selected (mapSites selected.mod) ran, n)
+    Right (MkMemoryPlan program lays results stats selected linked (mapSites (demandProgram selected)) ran, n)
 
 lowerMemory : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
               Either PipelineError (MemoryPlan imports, Nat)
@@ -268,18 +270,18 @@ lowerMemory target imports arrays = do
   let layouts = computeLayouts arrays.mod target
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
   let (promoted, n) = runStaticPromotion tenv arrays.mod
-  routed <- mapLeft ErrDirectResult (routeResults tenv (observeCalls promoted))
-  (selected, returns) <- case routed of
-    Nothing => do
-      direct <- checkStage "promotion(PostArrays)" PhPostArrays imports promoted
-      Right (direct, noDirectReturns)
-    Just (m, promises) => do
+  let original = observeCalls promoted
+  routed <- mapLeft ErrDirectResult (routeResults tenv original)
+  (stage, selected, returns) <- case routed of
+    Nothing => Right ("promotion(PostArrays)", original, noDirectReturns)
+    Just (selected, promises) => do
       when (any (hasUniqueSumParam . (.params)) promoted.fns) $
-        checkStage "original(PostMemory)" PhPostMemory imports (runMemoryPass promoted layouts)
+        checkStage "original(PostMemory)" PhPostMemory imports (runMemoryPass original layouts)
           >>= verifyPromises
-      direct <- checkStage "direct-results(PostArrays)" PhPostArrays imports m
-      Right (direct, promises)
-  bindMemory imports selected layouts returns n
+      Right ("direct-results(PostArrays)", selected, promises)
+  ok <- mapLeft (ErrVerifyStage stage)
+          (checkLinked PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns)
+  bindMemory imports selected ok layouts returns n
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
               Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats)
@@ -302,7 +304,7 @@ data Route : (0 m : UIRModule) -> (0 lays : LayoutTable) -> (input : UIRModule) 
             (0 ts : TailStats) -> (0 fs : FrameStats) ->
             (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) ->
             (0 framed : lowerFrames target imports plan = Right (MkVerifiedModule m linked, ts, fs)) ->
-            Route m plan.layouts plan.selected.mod
+            Route m plan.layouts (demandProgram plan.selected)
 
 -- Only the pipeline can couple resolved workers with the memory and frame
 -- transformations that produced their emission graph.

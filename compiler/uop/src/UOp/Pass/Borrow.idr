@@ -20,6 +20,7 @@ import UOp.Types
 import UOp.Wire
 import UOp.Pass.Demand
 import UOp.Pass.Layout
+import UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
 %default total
@@ -250,7 +251,6 @@ checkSrcUses env meta seen nd = case nd.instr of
   InstTailCall _ nm => direct nm
   InstExtCall sid nm => fixed (externalModes sid nm (length nd.src))
   InstJump target => jump target
-  InstMemoForce _ => pure ()
   InstReturn => forEachST nd.src (\u => candidate u (\gs => do
     d <- testBitST meta.destructed u
     unlessST d (enqueueClear env gs)))
@@ -342,6 +342,9 @@ buildBorrowEnv boundaries fns layouts = do
           whenJustST msi (\si => whenST (si.maxCellBytes > 0) $
             whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))
         _ => pure ())
+    whenJustST (case fg.retTy of TSum sid => Just sid; _ => Nothing) (\sid => do
+      True <- testBitST reuseSums sid | False => pure ()
+      whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (clearBitST reuseSums sid))
     mRoot <- lookupST rgnTbl fg.root
     slots <- newSTTable nCap
     -- Every declaration contributes its existing loans. Only private

@@ -51,6 +51,24 @@ preserveFieldOwners _ _ _ _ plan = pure plan
 
 data Expansion = Body Bool | Arm Nat RegionId PeelPlan
 
+-- Only the discriminant may be pending. In a verified graph every other
+-- non-recipe at this tail site is an already executed binding. Replacing
+-- the call by the switch demands the same closure at the same point.
+closesCycle : STInlineEnv s -> STTable s UOpNode -> Nat -> FnGraph -> FnGraph -> UOpNode -> SwitchInput -> ST s Bool
+closesCycle env nodes ci caller cal n (ForwardTo k name) = do
+  True <- pure (n.op == OpTailCall && name == caller.fnName) | False => pure False
+  SilentDrops <- pure env.disposal | _ => pure False
+  False <- testBitST env.retained ci | True => pure False
+  Just key <- pure (nthList k n.src) | Nothing => pure False
+  True <- pure (count (== key) n.src == 1) | False => pure False
+  Just root <- pure (fastRootRegion caller) | Nothing => pure False
+  False <- pure (any (\v => v.nodeId /= n.nodeId && directCallee v == Just cal.fnName) caller.nodes)
+    | True => pure False
+  allListST (\u => if u == key then pure True else do
+    Just v <- lookupST nodes u | Nothing => pure (isJust (parameterAt root u))
+    pure (not (floatingRecipe v))) n.src
+closesCycle _ _ _ _ _ _ _ = pure False
+
 -- Only an unshared complete body may retire its original function.
 wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Maybe Expansion
 wholeBody info cal count tail =
@@ -112,7 +130,7 @@ refresh scope removed g = do
 peel : STInlineEnv s -> BodyIndex s -> FnGraph -> FnGraph -> FnInlineInfo ->
        UOpNode -> Maybe KnownArm -> ST s (Maybe Expansion)
 peel env scope caller cal info site known = do
-  Just k <- pure info.switchParamIdx | Nothing => pure Nothing
+  TagOf k <- pure info.switchInput | _ => pure Nothing
   Just arg <- pure (nthList k site.src) | Nothing => pure Nothing
   Just (sid, cid, fields) <- case known of
     Just arm => pure (if arg == arm.operand then Just (arm.sumId, arm.ctorId, []) else Nothing)
@@ -171,7 +189,8 @@ visit env owner sweep arm u = do
     Just _ => peel env sweep.scope caller cal info n arm
     Nothing => case wholeBody info cal count tail of
       Just w => pure (Just w)
-      Nothing => peel env sweep.scope caller cal info n Nothing
+      Nothing => ifST !(closesCycle env sweep.scope.nodes ci caller cal n info.switchInput)
+                      (pure (Just (Body False))) (peel env sweep.scope caller cal info n Nothing)
     | Nothing => pure ()
   let label : Action
       label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
@@ -185,6 +204,11 @@ visit env owner sweep arm u = do
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
         out = {nodes := edit.kept ++ edit.added, regions := edit.blocks} caller
     retireOrDecST env ci retire edit.added
+    -- Once the cycle closes, do not copy the same switch into its
+    -- non-recursive entry. Its call count and graph remain authoritative.
+    case (info.switchInput, choice) of
+      (ForwardTo _ _, Body False) => deleteST env.infoTbl ci
+      _ => pure ()
     modifySTRef env.statsRef (\a => case choice of
       Arm _ _ _ => { armsPeeled $= S } a
       Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
@@ -296,7 +320,7 @@ supplies env components = do
             args <- mapListST value n.src
             whenST (any known args) (insertST inputs j args)))
         Just info <- lookupST env.infoTbl j | Nothing => pure ()
-        Just k <- pure info.switchParamIdx | Nothing => pure ()
+        TagOf k <- pure info.switchInput | _ => pure ()
         Just u <- pure (nthList k n.src) | Nothing => pure ()
         a <- lookupST ns u
         False <- pure (maybe False literal a) | True => pure ()
