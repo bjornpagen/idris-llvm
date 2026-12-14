@@ -25,18 +25,6 @@ indexFrom : Nat -> List a -> List (Nat, a)
 indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
 
-public export
-requireRemapST : STRef s (Maybe String) -> String -> STTable s Nat -> Nat -> ST s Nat
-requireRemapST errRef kind tbl x = do
-  mv <- lookupST tbl x
-  case mv of
-    Just y  => pure y
-    Nothing => do
-      prev <- readSTRef errRef
-      whenST (isNothing prev)
-        (writeSTRef errRef (Just ("stale " ++ kind ++ " handle #" ++ show x ++ " after remapping")))
-      pure x
-
 mutual
   public export
   rewriteClosureTyST : STTable s Nat -> Ty -> ST s Ty
@@ -258,40 +246,6 @@ finishFnBuildST b rootR = do
   rgs <- toListSTVec b.rgnsVec
   pure (MkFnGraph b.fnName b.fnRetTy rootR nds rgs)
 
-||| Remap a single node's ID, home region, operand IDs, and instruction child
-||| regions while checking every handle against `nMap`/`rMap`.
-public export
-remapNodeCheckedST : STRef s (Maybe String) -> STTable s Nat -> STTable s Nat ->
-                     UOpId -> UOpNode -> ST s UOpNode
-remapNodeCheckedST errRef nMap rMap newId nd = do
-  let reqN = requireRemapST errRef "node" nMap
-      reqR = requireRemapST errRef "region" rMap
-  h'    <- reqR nd.home
-  ss'   <- mapListST reqN nd.src
-  instr <- traverseInstrRegions reqR nd.instr
-  pure (MkUOpNode newId nd.flags nd.ty h' ss' instr)
-
-||| Rebuild declaration positions from the retained lexical spine.
-public export
-remapRegionCheckedST : STRef s (Maybe String) -> STTable s Nat -> STTable s Nat ->
-                       RegionId -> Maybe RegionId -> RegionKind ->
-                       (UOpId -> ST s Bool) -> RegionNode -> ST s RegionNode
-remapRegionCheckedST errRef nMap rMap newId par' knd' skipStmt rn = do
-  let reqN = requireRemapST errRef "node" nMap
-      reqR = requireRemapST errRef "region" rMap
-  Right items <- pure (orderedSpine rn)
-    | Left why => do writeSTRef errRef (Just why); pure rn
-  args <- mapListST (traverseBlockArg reqN) rn.args
-  stAcc <- newSTRef (the (List SpineItem) [])
-  forEachST items (\item => case item of
-    Declare r => do r' <- reqR r; modifySTRef stAcc (Declare r' ::)
-    Execute u => do
-      sk <- skipStmt u
-      unlessST sk (do u' <- reqN u; modifySTRef stAcc (Execute u' ::)))
-  tm' <- reqN rn.term
-  stRev <- readSTRef stAcc
-  pure (regionFromSpine newId par' knd' args (reverse stRev) tm')
-
 export
 numberValueST : STRef s Nat -> STTable s Nat -> UOpId -> ST s ()
 numberValueST next tbl old = do
@@ -306,48 +260,20 @@ public export
 compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
                           (UOpId -> ST s Bool) -> ST s (Either String FnGraph)
 compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
-  rMap <- newSTTable (regionCapacity fg)
-  nMap <- newSTTable (definitionCapacity fg)
-  errRef <- newSTRef (the (Maybe String) Nothing)
-  keptRgns <- newSTVec (length fg.regions)
-  keptNodes <- newSTVec (length fg.nodes)
-  nextR <- newSTRef (the Nat 0)
-  nextN <- newSTRef (the Nat 0)
-  forEachST fg.regions (\rn => do
-    rm <- testBitST rmRgnBits rn.rgnId
-    unlessST rm (do
-      forEachST rn.args (numberValueST nextN nMap . argId)
-      nid <- readSTRef nextR; insertST rMap rn.rgnId nid
-      _ <- pushSTVec keptRgns (nid, rn); writeSTRef nextR (S nid)))
-  forEachST fg.nodes (\nd => do
-    rm <- testBitST rmNodeBits nd.nodeId
-    unlessST rm (do
-      nid <- readSTRef nextN; insertST nMap nd.nodeId nid
-      _ <- pushSTVec keptNodes (nid, nd); writeSTRef nextN (S nid)))
-  kNodes <- toListSTVec keptNodes
-  kRgns  <- toListSTVec keptRgns
-  let reqR = requireRemapST errRef "region" rMap
-      skip : UOpId -> ST s Bool
-      skip u = do
-        removed <- testBitST rmNodeBits u
-        ifST removed (pure True) (unschedule u)
-  outNodes <- newSTVec (length kNodes)
-  forEachST kNodes (\(newId, nd) => do
-    nd' <- remapNodeCheckedST errRef nMap rMap newId nd
-    _ <- pushSTVec outNodes nd'; pure ())
-  outRgns <- newSTVec (length kRgns)
-  forEachST kRgns (\(newId, rn) => do
-    p' <- case rn.parent of
-            Nothing => pure Nothing
-            Just p  => map Just (reqR p)
-    rn' <- remapRegionCheckedST errRef nMap rMap newId p' rn.kind skip rn
-    _ <- pushSTVec outRgns rn'
-    pure ())
-  newRoot <- reqR fg.root
-  mErr <- readSTRef errRef
-  case mErr of
-    Just err => pure (Left ("compactFnGraph(" ++ fg.fnName ++ "): " ++ err))
-    Nothing  => do
-      nsOut <- toListSTVec outNodes
-      rsOut <- toListSTVec outRgns
-      pure (Right (MkFnGraph fg.fnName fg.retTy newRoot nsOut rsOut))
+  let ds = definitionsOf fg
+  nodes <- rankLive defId ds (idExtent defId ds 0) keep
+  regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0)
+                      (\r => map not (testBitST rmRgnBits r.rgnId))
+  Just out <- packGraphST fg nodes regions (expandStmtsST retain)
+    | Nothing => pure (Left ("compactFnGraph(" ++ fg.fnName ++ "): stale reference to removed definition or region"))
+  pure (Right out)
+  where
+    keep : Definition -> ST s Bool
+    keep (Argument r _) = map not (testBitST rmRgnBits r)
+    keep (Result n) = map not (testBitST rmNodeBits n.nodeId)
+
+    retain : UOpId -> ST s (List UOpId)
+    retain u = do
+      False <- testBitST rmNodeBits u | _ => pure []
+      skip <- unschedule u
+      pure (if skip then [] else [u])

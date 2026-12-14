@@ -125,51 +125,37 @@ liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec 
           clearST rMap; clearST nMap
           rIdxRef <- newSTRef (the Nat 0)
           nIdxRef <- newSTRef (the Nat 0)
+          forEachST subNodes (numberValueST nIdxRef nMap)
           forEachST subRgns (\oldR => do
             numberValueST rIdxRef rMap oldR
             mr <- lookupST st.rgnTbl oldR
             whenJustST mr (\rn => forEachST rn.args (numberValueST nIdxRef nMap . argId)))
-          forEachST subNodes (numberValueST nIdxRef nMap)
-          errRef <- newSTRef (the (Maybe String) Nothing)
-          let reqR = requireRemapST errRef "region" rMap
-              reqN = requireRemapST errRef "node" nMap
-          liftedRgnsVec <- newSTVec (length subRgns)
-          forEachST subRgns (\oldR => do
-            mrn <- lookupST st.rgnTbl oldR
-            whenJustST mrn (\rn => do
-              newId <- reqR oldR
-              par'  <- ifST (oldR == site.bodyRgn) (pure Nothing) (
-                         case rn.parent of
-                           Nothing => pure Nothing
-                           Just p  => map Just (reqR p))
-              let knd' = if oldR == site.bodyRgn then RgnFnBody else rn.kind
-              rn' <- remapRegionCheckedST errRef nMap rMap newId par' knd' (testBitST st.zeroCap) rn
-              _ <- pushSTVec liftedRgnsVec rn'; pure ()))
-          liftedNodesVec <- newSTVec (length subNodes)
-          forEachST subNodes (\oldU => do
-            mnd <- lookupST st.nodeTbl oldU
-            whenJustST mnd (\nd => do
-              newId <- reqN oldU
-              nd' <- remapNodeCheckedST errRef nMap rMap newId nd
-              _ <- pushSTVec liftedNodesVec nd'; pure ()))
-          mErr <- readSTRef errRef
-          case mErr of
-            Just err => pure (Left ("liftLambda(" ++ site.liftedName ++ "): " ++ err))
-            Nothing  => do
-              lRgns  <- toListSTVec liftedRgnsVec
-              lNodes <- toListSTVec liftedNodesVec
-              let liftedFn  = MkFnGraph site.liftedName fam.sig.retTy 0 lNodes lRgns
-                  isZeroCap = isNil site.capParams
-              -- Keep `nd.ty = TClosure cid` until Step 6 so Step 5 recognizes every OpApply.
-              mLam <- lookupST st.nodeTbl site.lamNodeId
-              whenJustST mLam (\lamNd =>
-                insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lamNd))
-              whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
-              forEachST subNodes (setBitST st.rmNodes)
-              forEachST subRgns  (setBitST st.rmRgns)
-              writeSTRef st.dirty True
-              insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
-              pure (Right liftedFn)
+          let retain : UOpId -> ST s (List UOpId)
+              retain u = do
+                gone <- testBitST st.zeroCap u
+                pure (if gone then [] else [u])
+              move : RegionId -> ST s (Maybe RegionNode)
+              move oldR = do
+                Just r <- lookupST st.rgnTbl oldR | _ => pure Nothing
+                let parent = if oldR == site.bodyRgn then {parent := Nothing, kind := RgnFnBody} r else r
+                expandStmtsST retain parent >>= relocateRegionST nMap rMap
+              bad = "liftLambda(" ++ site.liftedName ++ "): incomplete lexical relocation"
+          Just root <- lookupST rMap site.bodyRgn | _ => pure (Left bad)
+          Just lRgns <- mapStrictST move subRgns | _ => pure (Left bad)
+          Just lNodes <- mapStrictST (\u => do
+            Just nd <- lookupST st.nodeTbl u | _ => pure Nothing
+            relocateNodeST nMap rMap nd) subNodes | _ => pure (Left bad)
+          let liftedFn = MkFnGraph site.liftedName fam.sig.retTy root lNodes lRgns
+              isZeroCap = isNil site.capParams
+          -- Applications still use the source family until all lambdas are lifted.
+          Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
+          insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lam)
+          whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
+          forEachST subNodes (setBitST st.rmNodes)
+          forEachST subRgns (setBitST st.rmRgns)
+          writeSTRef st.dirty True
+          insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
+          pure (Right liftedFn)
         _ => pure (Left ("missing origin graph or closure family for site #" ++ show siteIdx))
 
 public export

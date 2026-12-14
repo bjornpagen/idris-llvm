@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Arm-peeling legality check (`canPeelArm`), region-cloning subgraph splicing
-||| (`spliceSubgraph`), and multi-region non-tail join splicing
-||| (`spliceCallWithJoin`) using O(1) `Linear.ST` remapping tables and bitsets.
+||| Inline one entry and its lexical children using an exact substitution.
+||| Exits of isolated value bodies stay local to their activation.
 module UOp.Pass.InlineClone
 
 import Data.Bits
@@ -107,21 +106,25 @@ canPeelArmST callee armR swParamIdx sid cid fields isCall forbidP0Use = do
               ifST ok (do acc <- toListSTVec accVec; pure (Just (MkPeelPlan acc subNodes subRgns))) (pure Nothing)))
     _ => pure Nothing
 
+-- At a continuation splice the original exit has already moved to the
+-- join. An ordinary tail splice retires it instead.
 public export
-canPeelArm : FnGraph -> RegionId -> Nat -> Nat -> Nat -> List UOpId -> Bool -> Bool ->
-             Maybe (List (UOpId, UOpId))
-canPeelArm callee armR swParamIdx sid cid fields isCall forbidP0Use =
-  map substitutions $ runST (\s => canPeelArmST {s} callee armR swParamIdx sid cid fields isCall forbidP0Use)
+data SpliceSite = ReplaceExit | MovedExit | BindAt Nat UOpId Ty
 
-data SpliceSite = SpliceTail | SpliceCall UOpId Ty
+-- Keep inserted occurrences separate until the call census consumes them.
+-- No splice needs a placeholder instruction to protect a numeric offset.
+public export
+record Splice where
+  constructor Insert
+  kept : List UOpNode
+  added : List UOpNode
+  blocks : List RegionNode
+  next : UOpId
 
-||| Checked subgraph splice returning `Nothing` if any callee `UOpId`/`RegionId`
-||| fails to map cleanly into `caller` (never leaking stale callee handles or
-||| fabricating `UOpId 0`/`TUnit` defaults).
 public export
 spliceSubgraphCheckedST : FnGraph -> FnGraph -> RegionId -> RegionId -> List UOpId ->
-                          List (UOpId, UOpId) -> Bool -> Nat -> Bool -> ST s (Maybe FnGraph)
-spliceSubgraphCheckedST caller callee curR entryR args fieldSubst isCall stmtPos killOldTerm = do
+                          List (UOpId, UOpId) -> SpliceSite -> ST s (Maybe Splice)
+spliceSubgraphCheckedST caller callee curR entryR args fieldSubst site = do
   let cRCap = regionCapacity callee
       cNCap = definitionCapacity callee
   cRM      <- loadRgnTblST callee.regions
@@ -133,159 +136,124 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst isCall stmtPos
     (Just cRoot, Just cEntry, Just callerR) =>
       ifST (length cRoot.args /= length args || (entryR /= callee.root && not (null cEntry.args)))
         (pure Nothing) (do
-        let mSite : Maybe SpliceSite
-            mSite = if not isCall then Just SpliceTail
-                    else do
-                      cid <- nthList stmtPos callerR.stmts
-                      cnd <- lookupNode cid caller.nodes
-                      Just (SpliceCall cid cnd.ty)
-        case mSite of
-          Nothing   => pure Nothing
-          Just site => do
-            cNM       <- loadNodeTblST callee.nodes
-            cChildren <- buildChildRgnTblST False callee.regions
-            subRgns   <- collectSubtreeRegionsST (S (length callee.regions)) cRCap cChildren entryR
-            rMap      <- newSTTable cRCap
-            insertST rMap entryR curR
-            nextRRef  <- newSTRef (regionCapacity caller)
-            addedRVec <- newSTVec (length subRgns)
-            forEachST subRgns (\cr =>
-              whenST (cr /= entryR) (do
-                mrn <- lookupST cRM cr
-                whenJustST mrn (\rn => do
-                  nr <- readSTRef nextRRef; writeSTRef nextRRef (S nr)
-                  insertST rMap cr nr
-                  _ <- pushSTVec addedRVec rn; pure ())))
-            addedRgns <- toListSTVec addedRVec
-            fSubstTbl <- newSTTable cNCap
-            nMap      <- newSTTable cNCap
-            forEachST fieldSubst (\(k, v) => do insertST fSubstTbl k v; insertST nMap k v)
-            forEachST (zip cRoot.params args) (\(k, v) => insertST nMap k v)
-            cByRgn      <- buildNodesByRgnTblST callee.nodes cRCap
-            subNodeList <- collectNodesInRgnsST subRgns cByRgn
-            cloneCBits  <- newSTBitSet cNCap
-            cloneCVec   <- newSTVec 8
-            unlessST (entryR == callee.root) (
-              forEachST subNodeList (\nd => do
-                mapped <- containsST nMap nd.nodeId
-                unlessST mapped (
-                  forEachST nd.src (\sv => do
-                    sMapped <- containsST nMap sv
-                    unlessST sMapped (do
-                      already <- testBitST cloneCBits sv
-                      unlessST already (do
-                        msn <- lookupST cNM sv
-                        whenJustST msn (\sn =>
-                          whenST (sn.home == callee.root && sn.op == OpConst) (do
-                            setBitST cloneCBits sv; _ <- pushSTVec cloneCVec sn; pure ()))))))))
-            cloneConstNodes <- toListSTVec cloneCVec
-            let candNodes   = cloneConstNodes ++ subNodeList
-                entryTermId = cEntry.term
-            mEntryTerm <- lookupST cNM entryTermId
-            let dropRet = isCall && maybe False (\tn => tn.op == OpReturn && length tn.src == 1) mEntryTerm
-            nextNRef    <- newSTRef (definitionCapacity caller)
-            forEachST addedRgns (\r => forEachST r.args (\a => do
-              i <- readSTRef nextNRef
-              insertST nMap a.argId i
-              writeSTRef nextNRef (S i)))
-            addedRawVec <- newSTVec (length candNodes)
-            cloneOkRef  <- newSTRef True
-            forEachST candNodes (\cn => do
-              ok <- readSTRef cloneOkRef
-              whenST ok (do
-                mapped <- containsST nMap cn.nodeId
-                unlessST (mapped || (dropRet && cn.nodeId == entryTermId)) (do
-                  nid      <- readSTRef nextNRef; writeSTRef nextNRef (S nid)
-                  isCC     <- testBitST cloneCBits cn.nodeId
-                  mNewHome <- ifST isCC (pure (Just curR)) (lookupST rMap cn.home)
-                  mInst    <- remapInstructionStrictST rMap cn.instr
-                  case (mNewHome, mInst) of
-                    (Just newHome, Just inst) =>
-                      let mNd : Maybe UOpNode
-                          mNd = case (site, cn.nodeId == entryTermId, inst) of
-                                  (SpliceCall _ callTy, True, InstTailCall idx nm) =>
-                                    Just (mkStmtNode nid (cn.flags .&. complement nfMustTail) callTy newHome cn.src (InstCall idx nm)).node
-                                  _ => rebuildNodeChecked nid cn.flags cn.ty newHome cn.src inst
-                      in case mNd of
-                           Just nd => do insertST nMap cn.nodeId nid; _ <- pushSTVec addedRawVec nd; pure ()
-                           Nothing => writeSTRef cloneOkRef False
-                    _ => writeSTRef cloneOkRef False)))
-            cloneOk <- readSTRef cloneOkRef
-            ifST (not cloneOk) (pure Nothing) (do
-              addedRaw    <- toListSTVec addedRawVec
-              mAddedNodes <- mapStrictST (\nd => do
-                mSs <- mapStrictST (lookupST nMap) nd.src
-                pure (map (\ss' => { src := ss' } nd) mSs)) addedRaw
-              let retain : RegionNode -> ST s RegionNode
-                  retain rn = ifST (null fieldSubst) (pure rn) $ do
-                    ss <- filterListST (\sv => map not (containsST fSubstTbl sv)) rn.stmts
-                    pure (retainBindings rn ss)
-              mFixedRgns <- mapStrictST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
-              entry <- retain cEntry
-              mEst0 <- mapStrictST (lookupST nMap) entry.stmts
-              mDecls <- mapStrictST (\(i, r) => map (map (\k => (i, k))) (lookupST rMap r)) entry.decls
-              case (mAddedNodes, mFixedRgns, mEst0, mDecls) of
-                (Just addedNodes, Just fixedRgns, Just est0, Just decls) =>
-                  case site of
-                    SpliceTail => do
-                      mNewTerm <- lookupST nMap entryTermId
-                      case mNewTerm of
-                        Nothing => pure Nothing
-                        Just newEntryTerm => do
-                          let oldTerm = callerR.term
-                              callerNodes1 = if killOldTerm
-                                then map (\nd => if nd.nodeId == oldTerm
-                                                   then mkUnitTombstoneNode oldTerm curR
-                                                   else nd) caller.nodes
-                                else caller.nodes
-                              rgs' = map (\rn => if rn.rgnId == curR
-                                                   then appendRegion rn ({ stmts := est0, decls := decls, term := newEntryTerm } entry)
-                                                   else rn) caller.regions ++ fixedRgns
-                          pure (Just ({ nodes := callerNodes1 ++ addedNodes, regions := rgs' } caller))
-                    SpliceCall callId _ => do
-                      mMappedRet <- ifST dropRet
-                        (case mEntryTerm of
-                           Just tn => case tn.src of
-                                        [v] => lookupST nMap v
-                                        _   => pure Nothing
-                           Nothing => pure Nothing)
-                        (lookupST nMap entryTermId)
-                      case mMappedRet of
-                        Nothing => pure Nothing
-                        Just mappedRet => do
-                          let est = if dropRet then est0 else est0 ++ [mappedRet]
-                              rewriteNd : UOpNode -> UOpNode
-                              rewriteNd nd =
-                                if nd.nodeId == callId then mkUnitTombstoneNode callId curR
-                                else { src := map (\s => if s == callId then mappedRet else s) nd.src } nd
-                              nds' = map rewriteNd caller.nodes ++ map rewriteNd addedNodes
-                              rgs' = map (\rn => if rn.rgnId == curR
-                                                   then spliceRegion stmtPos ({ stmts := est, decls := decls } entry) rn
-                                                   else rn) caller.regions ++ fixedRgns
-                          pure (Just ({ nodes := nds', regions := rgs' } caller))
-                _ => pure Nothing))
+        cNM       <- loadNodeTblST callee.nodes
+        cChildren <- buildChildRgnTblST False callee.regions
+        subRgns   <- collectSubtreeRegionsST (S (length callee.regions)) cRCap cChildren entryR
+        rMap      <- newSTTable cRCap
+        insertST rMap entryR curR
+        nextRRef  <- newSTRef (regionCapacity caller)
+        addedRVec <- newSTVec (length subRgns)
+        forEachST subRgns (\cr =>
+          whenST (cr /= entryR) (do
+            mrn <- lookupST cRM cr
+            whenJustST mrn (\rn => do
+              nr <- readSTRef nextRRef; writeSTRef nextRRef (S nr)
+              insertST rMap cr nr
+              _ <- pushSTVec addedRVec rn; pure ())))
+        addedRgns <- toListSTVec addedRVec
+        fSubstTbl <- newSTTable cNCap
+        nMap      <- newSTTable cNCap
+        forEachST fieldSubst (\(k, v) => do insertST fSubstTbl k v; insertST nMap k v)
+        forEachST (zip cRoot.params args) (\(k, v) => insertST nMap k v)
+        cByRgn      <- buildNodesByRgnTblST callee.nodes cRCap
+        subNodeList <- collectNodesInRgnsST subRgns cByRgn
+        cloneCBits  <- newSTBitSet cNCap
+        cloneCVec   <- newSTVec 8
+        unlessST (entryR == callee.root) (
+          forEachST subNodeList (\nd => do
+            mapped <- containsST nMap nd.nodeId
+            unlessST mapped (
+              forEachST nd.src (\sv => do
+                sMapped <- containsST nMap sv
+                unlessST sMapped (do
+                  already <- testBitST cloneCBits sv
+                  unlessST already (do
+                    msn <- lookupST cNM sv
+                    whenJustST msn (\sn =>
+                      whenST (sn.home == callee.root && sn.op == OpConst) (do
+                        setBitST cloneCBits sv; _ <- pushSTVec cloneCVec sn; pure ()))))))))
+        cloneConstNodes <- toListSTVec cloneCVec
+        let candNodes   = cloneConstNodes ++ subNodeList
+            entryTermId = cEntry.term
+        mEntryTerm <- lookupST cNM entryTermId
+        let binding = case site of BindAt _ _ _ => True; _ => False
+            dropRet = binding && maybe False (\tn => tn.op == OpReturn && length tn.src == 1) mEntryTerm
+        True <- pure (not binding || dropRet || maybe False (\t => t.op == OpTailCall) mEntryTerm)
+          | False => pure Nothing
+        nextNRef    <- newSTRef (definitionCapacity caller)
+        forEachST addedRgns (\r => forEachST r.args (\a => do
+          i <- readSTRef nextNRef
+          insertST nMap a.argId i
+          writeSTRef nextNRef (S i)))
+        -- Allocate all identities before mapping even one use. This
+        -- covers forward references without provisional source handles.
+        added <- newSTVec (length candNodes)
+        forEachST candNodes (\n => do
+          supplied <- containsST nMap n.nodeId
+          unlessST (supplied || (dropRet && n.nodeId == entryTermId)) $ do
+            i <- readSTRef nextNRef
+            writeSTRef nextNRef (S i)
+            insertST nMap n.nodeId i
+            _ <- pushSTVec added n
+            pure ())
+        let move : UOpNode -> ST s (Maybe UOpNode)
+            move n = do
+              imported <- testBitST cloneCBits n.nodeId
+              let src = if imported then {home := entryR} n else n
+              Just nd <- relocateNodeST nMap rMap src | Nothing => pure Nothing
+              pure $ Just $ case (site, n.nodeId == entryTermId, nd.instr) of
+                (BindAt _ _ ty, True, InstTailCall idx nm) =>
+                  (mkStmtNode nd.nodeId 0 ty nd.home nd.src (InstCall idx nm)).node
+                _ => nd
+        next <- readSTRef nextNRef
+        mAddedNodes <- toListSTVec added >>= mapStrictST move
+        let retain : RegionNode -> ST s RegionNode
+            retain rn = ifST (null fieldSubst) (pure rn) $ do
+              ss <- filterListST (\sv => map not (containsST fSubstTbl sv)) rn.stmts
+              pure (retainBindings rn ss)
+        mFixedRgns <- mapStrictST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
+        entry <- retain cEntry
+        mEst0 <- mapStrictST (lookupST nMap) entry.stmts
+        mDecls <- mapStrictST (\(i, r) => map (map (\k => (i, k))) (lookupST rMap r)) entry.decls
+        case (mAddedNodes, mFixedRgns, mEst0, mDecls) of
+          (Just addedNodes, Just fixedRgns, Just est0, Just decls) =>
+            case site of
+              BindAt stmtPos callId _ => do
+                mMappedRet <- ifST dropRet
+                  (case mEntryTerm of
+                     Just tn => case tn.src of
+                                  [v] => lookupST nMap v
+                                  _   => pure Nothing
+                     Nothing => pure Nothing)
+                  (lookupST nMap entryTermId)
+                case mMappedRet of
+                  Nothing => pure Nothing
+                  Just mappedRet => do
+                    let est = if dropRet then est0 else est0 ++ [mappedRet]
+                        rewriteNd : UOpNode -> UOpNode
+                        rewriteNd nd = { src := map (\x => if x == callId then mappedRet else x) nd.src } nd
+                        nds' = map rewriteNd (filter (\n => n.nodeId /= callId) caller.nodes)
+                        rgs' = map (\rn => if rn.rgnId == curR
+                                             then spliceRegion stmtPos ({ stmts := est, decls := decls } entry) rn
+                                             else rn) caller.regions ++ fixedRgns
+                    pure (Just (Insert nds' addedNodes rgs' next))
+              _ => do
+                Just term <- lookupST nMap entryTermId | _ => pure Nothing
+                let kept = case site of
+                      ReplaceExit => filter (\n => n.nodeId /= callerR.term) caller.nodes
+                      _ => caller.nodes
+                    body = { stmts := est0, decls := decls, term := term } entry
+                    rgs = map (\r => if r.rgnId == curR then appendRegion r body else r) caller.regions
+                pure (Just (Insert kept addedNodes (rgs ++ fixedRgns) next))
+          _ => pure Nothing)
     _ => pure Nothing
-
-||| Splice `callee`'s region subtree rooted at `entryR` into `caller` at `curR`.
-||| Uses O(1) `Linear.ST` strict `rMap`/`nMap` tables for region cloning & SSA remapping.
-public export
-spliceSubgraphST : FnGraph -> FnGraph -> RegionId -> RegionId -> List UOpId ->
-                   List (UOpId, UOpId) -> Bool -> Nat -> Bool -> ST s FnGraph
-spliceSubgraphST caller callee curR entryR args fieldSubst isCall stmtPos killOldTerm =
-  map (fromMaybe caller) (spliceSubgraphCheckedST caller callee curR entryR args fieldSubst isCall stmtPos killOldTerm)
-
-public export
-spliceSubgraph : FnGraph -> FnGraph -> RegionId -> RegionId -> List UOpId ->
-                 List (UOpId, UOpId) -> Bool -> Nat -> Bool -> FnGraph
-spliceSubgraph caller callee curR entryR args fieldSubst isCall stmtPos killOldTerm =
-  runST (\s => spliceSubgraphST {s} caller callee curR entryR args fieldSubst isCall stmtPos killOldTerm)
 
 ||| Splice a multi-region non-tail call by moving post-call statements and
 ||| dependent pure nodes into a fresh `RgnJoin` and rewriting spliced callee
 ||| `OpReturn` / `OpTailCall` terminators into `OpJump -> joinR`.
 public export
 spliceCallWithJoinST : FnGraph -> FnGraph -> RegionId -> Nat -> List UOpId ->
-                       RegionId -> List (UOpId, UOpId) -> ST s (Maybe FnGraph)
+                       RegionId -> List (UOpId, UOpId) -> ST s (Maybe Splice)
 spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
   case lookupRegion curR caller.regions of
     Nothing => pure Nothing
@@ -300,9 +268,8 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               -- (matches OpCall return ownership; never fabricates Unique, never borrows).
               jInit  = MkRegionNode joinR (Just curR) RgnJoin [MkBlockArg jParam callTy Owned]
                                     after.decls after.stmts callerR.term
-              nds4   = map (\nd =>
-                         if nd.nodeId == callId then mkUnitTombstoneNode callId curR
-                         else { src := map (\s => if s == callId then jParam else s) nd.src } nd) caller.nodes
+              nds4 = map (\n => {src := map (\x => if x == callId then jParam else x) n.src} n)
+                         (filter (\n => n.nodeId /= callId) caller.nodes)
               curRNodes = filter (\nd => nd.home == curR) nds4
           moved <- newSTBitSet (S jParam)
           setBitST moved jParam
@@ -330,46 +297,37 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
               ck <- testBitST childKids rn.rgnId
               pure (if ck && rn.parent == Just curR then { parent := Just joinR } rn else rn))) caller.regions
           let fg7 = { nodes := nds5, regions := rgs5 ++ [jInit] } caller
-              spliceBase = length fg7.nodes
-          mFg8 <- spliceSubgraphCheckedST fg7 callee curR entryR args fieldSubst False 0 False
-          case mFg8 of
-            Nothing  => pure Nothing
-            Just fg8 => do
-              let splicedNds = drop spliceBase fg8.nodes
-              let cap = definitionCapacity fg8
-              nodeUpds   <- newSTTable cap
-              extraCalls <- newSTVec 8
-              rgnAdds    <- newSTTable (regionCapacity fg8)
-              nextIdRef  <- newSTRef cap
-              chRef      <- newSTRef False
-              hasRAdds   <- newSTRef False
-              forEachST splicedNds (\nd => case nd.instr of
-                InstReturn => whenST (length nd.src == 1) (do
-                  insertST nodeUpds nd.nodeId (mkTermNode nd.nodeId 0 TUnit nd.home nd.src (InstJump joinR)).node
-                  writeSTRef chRef True)
-                InstTailCall idx nm => do
-                  nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
-                  let cFlags = nd.flags .&. complement nfMustTail
-                      callNd = (mkStmtNode nid cFlags callTy nd.home nd.src (InstCall idx nm)).node
-                      jmpNd  = (mkTermNode nd.nodeId 0 TUnit nd.home [nid] (InstJump joinR)).node
-                  insertST nodeUpds nd.nodeId jmpNd
-                  _ <- pushSTVec extraCalls callNd
-                  modifyST rgnAdds nd.home (\cur => Just (nid :: fromMaybe [] cur))
-                  writeSTRef chRef True; writeSTRef hasRAdds True
-                _ => pure ())
-              ch <- readSTRef chRef
-              ifST (not ch) (pure (Just fg8)) (do
-                extra <- toListSTVec extraCalls
-                nds'  <- mapListST (\nd => do mu <- lookupST nodeUpds nd.nodeId; pure (fromMaybe nd mu)) fg8.nodes
-                hra   <- readSTRef hasRAdds
-                rgs'  <- ifST (not hra) (pure fg8.regions) (
-                           mapListST (\rn => do
-                             ma <- lookupST rgnAdds rn.rgnId
-                             pure (case ma of Nothing => rn; Just adds => { stmts := rn.stmts ++ reverse adds } rn)) fg8.regions)
-                pure (Just ({ nodes := nds' ++ extra, regions := rgs' } fg8)))
-
-public export
-spliceCallWithJoin : FnGraph -> FnGraph -> RegionId -> Nat -> List UOpId ->
-                     RegionId -> List (UOpId, UOpId) -> FnGraph
-spliceCallWithJoin caller callee curR stmtPos args entryR fieldSubst =
-  runST (\s => map (fromMaybe caller) (spliceCallWithJoinST {s} caller callee curR stmtPos args entryR fieldSubst))
+          Just edit <- spliceSubgraphCheckedST fg7 callee curR entryR args fieldSubst MovedExit
+            | Nothing => pure Nothing
+          -- A return from a range, memo or reduction finishes that
+          -- activation. Only ordinary exits resume this continuation.
+          let limit = maxRgnCapI edit.blocks
+          children <- buildChildRgnTblST True edit.blocks
+          active <- collectSubtreeRegionsST (S (length edit.blocks)) limit children curR
+          here <- newSTBitSet limit
+          forEachST active (setBitST here)
+          next <- newSTRef edit.next
+          -- Each region has one exit, hence at most one added call.
+          calls <- newSTTable limit
+          extra <- newSTVec 8
+          let resume : UOpNode -> ST s UOpNode
+              resume n = do
+                True <- testBitST here n.home | False => pure n
+                let jump = \us => (mkTermNode n.nodeId 0 TUnit n.home us (InstJump joinR)).node
+                case n.instr of
+                  InstReturn => pure (jump n.src)
+                  InstTailCall i name => do
+                    u <- readSTRef next
+                    writeSTRef next (S u)
+                    insertST calls n.home u
+                    _ <- pushSTVec extra (mkStmtNode u 0 callTy n.home n.src (InstCall i name)).node
+                    pure (jump [u])
+                  _ => pure n
+          nodes <- mapListST resume edit.added
+          more <- toListSTVec extra
+          ifST (null more) (pure (Just ({added := nodes} edit))) $ do
+            fresh <- readSTRef next
+            blocks <- mapListST (\r => do
+              Just u <- lookupST calls r.rgnId | Nothing => pure r
+              pure ({stmts $= (++ [u])} r)) edit.blocks
+            pure (Just (Insert edit.kept (nodes ++ more) blocks fresh))

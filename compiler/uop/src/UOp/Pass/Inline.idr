@@ -103,9 +103,9 @@ record BodyIndex (0 s : Type) where
   nodes : STTable s UOpNode
   regions : STTable s RegionNode
 
-refresh : BodyIndex s -> FnGraph -> ST s ()
-refresh scope g = do
-  -- Splicing preserves every old id, including tombstones for removed sites.
+refresh : BodyIndex s -> UOpId -> FnGraph -> ST s ()
+refresh scope removed g = do
+  deleteST scope.nodes removed
   forEachST g.nodes (\n => insertST scope.nodes n.nodeId n)
   forEachST g.regions (\r => insertST scope.regions r.rgnId r)
 
@@ -126,18 +126,18 @@ peel env scope caller cal info site known = do
   plan <- preserveFieldOwners env caller site arg candidate
   pure (map (Arm cid r) plan)
 
-splice : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> Expansion -> ST s (Maybe FnGraph)
+splice : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> Expansion -> ST s (Maybe Splice)
 splice scope caller cal n expansion = do
   Just r <- lookupST scope.regions n.home | Nothing => pure Nothing
   let (entry, subst, joined) = case expansion of
-        Body _ => (cal.root, [], length cal.regions > 1 && not (any (\u => u.op == OpMemoDelay) cal.nodes))
+        Body _ => (cal.root, [], length cal.regions > 1)
         Arm _ arm p => (arm, p.substitutions, length p.armRegions > 1)
   case n.instr of
-    InstTailCall _ _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst False 0 True
+    InstTailCall _ _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst ReplaceExit
     InstCall _ _ => do
       Just i <- pure (findStmtIdx n.nodeId r.stmts) | Nothing => pure Nothing
       ifST joined (spliceCallWithJoinST caller cal n.home i n.src entry subst)
-                  (spliceSubgraphCheckedST caller cal n.home entry n.src subst True i True)
+                  (spliceSubgraphCheckedST caller cal n.home entry n.src subst (BindAt i n.nodeId n.ty))
     _ => pure Nothing
 
 -- A recursive edge can reappear after cleanup. Distinguish each known
@@ -181,9 +181,10 @@ visit env owner sweep arm u = do
   -- Every sibling in the snapshot sees the same history. Only a descendant
   -- exposed by this expansion can re-enter the action on a later sweep.
   whenST (leaf || isNothing (SM.lookup label sweep.prior)) (do
-    Just out <- splice sweep.scope caller cal n choice | Nothing => pure ()
+    Just edit <- splice sweep.scope caller cal n choice | Nothing => pure ()
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
-    retireOrDecST env ci retire (drop (length caller.nodes) out.nodes)
+        out = {nodes := edit.kept ++ edit.added, regions := edit.blocks} caller
+    retireOrDecST env ci retire edit.added
     modifySTRef env.statsRef (\a => case choice of
       Arm _ _ _ => { armsPeeled $= S } a
       Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
@@ -191,7 +192,7 @@ visit env owner sweep arm u = do
       (modifySTRef sweep.changed (\p => case p of Stable => FewerCalls; _ => p))
       (modifySTRef sweep.history (SM.insert label ()) >> writeSTRef sweep.changed Expanded)
     writeSTRef sweep.current out
-    refresh sweep.scope out)
+    refresh sweep.scope u out)
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.

@@ -15,7 +15,7 @@ import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Props
-import UOp.Pass.InlineUtil
+import UOp.Pass.InlineGraph
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Types
@@ -128,7 +128,7 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 public export
 dceAndCompactFn : CallPermissions -> FnGraph -> (FnGraph, Nat)
 dceAndCompactFn permit fg =
-  let definitions = concatMap (\r => map (Argument r.rgnId) r.args) fg.regions ++ map Result fg.nodes
+  let definitions = definitionsOf fg
       nodeIds = idExtent defId definitions 0
       regionIds = idExtent (.rgnId) fg.regions (S fg.root)
       nCap = nodeIds.extent
@@ -163,30 +163,17 @@ dceAndCompactFn permit fg =
                  pure True
                Nothing => pure False)
        let liveN = visitedSet nodeWL; liveR = visitedSet rgnWL
-       nodes <- rankLive defId definitions nodeIds liveN
-       regions <- rankLive (.rgnId) fg.regions regionIds liveR
-       let node = relocate nodes.ranks
-           region = relocate regions.ranks
-       newNodes <- foldListST (\acc, d => do
-         Result nd <- pure d | Argument _ _ => pure acc
-         nid <- node nd.nodeId; hm <- region nd.home
-         ss <- mapListST node nd.src
-         instr <- traverseInstrRegions region nd.instr
-         pure (MkUOpNode nid nd.flags nd.ty hm ss instr :: acc)) [] nodes.newest
-       newRgns <- mapReverseST (\rn => do
-         rid <- region rn.rgnId
-         par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (region p)
-         ps <- mapListST (traverseBlockArg node) rn.args
-         kept <- expandStmtsST (\u => do
-           live <- testBitST liveN u
-           ifST live (map singleton (node u)) (pure [])) rn
-         ds <- foldListST (\acc, (at, r) => do
-           live <- testBitST liveR r
-           ifST live (do r' <- region r; pure ((at, r') :: acc)) (pure acc)) [] kept.decls
-         tm <- node rn.term
-         pure (MkRegionNode rid par rn.kind ps (reverse ds) kept.stmts tm)) regions.newest
-       newRoot <- region fg.root
-       pure (MkFnGraph fg.fnName fg.retTy newRoot newNodes newRgns, minus (length definitions) nodes.count))
+       nodes <- rankLive defId definitions nodeIds (testBitST liveN . defId)
+       regions <- rankLive (.rgnId) fg.regions regionIds (testBitST liveR . rgnId)
+       Just out <- packGraphST fg nodes regions (trim liveN liveR)
+         | Nothing => pure (fg, 0)
+       pure (out, minus (length definitions) nodes.count))
+  where
+    trim : STBitSet s -> STBitSet s -> RegionNode -> ST s RegionNode
+    trim liveN liveR rn = do
+      kept <- expandStmtsST (\u => do yes <- testBitST liveN u; ifST yes (pure [u]) (pure [])) rn
+      ds <- foldListST (\acc, d => do yes <- testBitST liveR (snd d); ifST yes (pure (d :: acc)) (pure acc)) [] kept.decls
+      pure ({ decls := reverse ds } kept)
 
 -- Cold-branch constructor sinking backed by `STNatMap` + `STBitSet` + `STVec`
 

@@ -272,14 +272,6 @@ public export
 mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
 mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
 
-||| Role-checked node reconstruction for cloning/remapping passes.
-public export
-rebuildNodeChecked : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe UOpNode
-rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
-  _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleTerm  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq}).node
-
 public export
 addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->

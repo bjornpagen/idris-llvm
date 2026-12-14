@@ -9,7 +9,6 @@ import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
-import Data.So
 import Linear.ST
 import UOp.Arena
 import UOp.Types
@@ -174,67 +173,44 @@ idExtent key rows start = SizedIds (width start rows) (snd (bounds start rows))
 
 -- An ordinal is stored as the length of the surviving prefix through
 -- that element. Zero is the empty slot, including holes below the limit.
-export
-data Relocation : (0 s : Type) -> Type where
-  Ranked : {0 cap : Nat} -> STArray s cap Nat -> (limit : Nat) -> (0 fits : LTE limit cap) -> Relocation s
-
 public export
 record Survivors (0 s : Type) a where
   constructor Kept
-  ranks : Relocation s
+  ranks : STIdTable s Nat
   newest : List a
   count : Nat
   0 measured : count = length newest
 
-0 maxFits : (x, y : Nat) -> LTE x n -> LTE y n -> LTE (max x y) n
-maxFits x y left right with (x > y)
-  _ | True = left
-  _ | False = right
-
-||| Visit in encounter order. Packing in reverse lets the rewriting pass
-||| cons directly onto its result, even when edges refer to later rows.
+||| A width witness for the inventory bounds every scatter, regardless
+||| of the subset selected. Only live rows advance the output ordinal.
 export
-rankLive : (key : a -> Nat) -> (rows : List a) -> IdExtent key rows -> STBitSet s -> ST s (Survivors s a)
+rankLive : (key : a -> Nat) -> (rows : List a) -> IdExtent key rows ->
+           (a -> ST s Bool) -> ST s (Survivors s a)
 rankLive key rows (SizedIds widthN covers) live = do
-  slots <- newSTArray (max 4 widthN) Z
-  scan slots rows covers 0 LTEZero [] 0 Refl
+  slots <- newSTArray widthN Z
+  scan slots rows covers [] 0 Refl
   where
-    scan : STArray s (max 4 widthN) Nat -> (xs : List a) -> (0 within : All (\x => LT (key x) widthN) xs) ->
-           (hi : Nat) -> (0 fits : LTE hi (max 4 widthN)) ->
-           (rev : List a) -> (n : Nat) -> (0 exact : n = length rev) ->
-           ST s (Survivors s a)
-    scan slots [] _ hi fits rev n exact = pure (Kept (Ranked slots hi fits) rev n exact)
-    scan slots (x :: xs) (here :: rest) hi fits rev n exact = do
-      keep <- testBitST live (key x)
-      -- Only a live row contributes a rank, even for repeated keys.
-      case keep of
-        False => scan slots xs rest hi fits rev n exact
-        True => do
-          let 0 bound = transitive here (snd (maxBounds 4 widthN))
-          _ <- writeSTArray slots (key x) {ok = bound} (S n)
-          scan slots xs rest (max hi (S (key x))) (maxFits hi (S (key x)) fits bound)
-               (x :: rev) (S n) (cong S exact)
+    scan : STArray s widthN Nat -> (xs : List a) -> (0 within : All (\x => LT (key x) widthN) xs) ->
+           (rev : List a) -> (n : Nat) -> (0 exact : n = length rev) -> ST s (Survivors s a)
+    scan slots [] _ rev n exact = pure (Kept (MkSTIdTable widthN slots) rev n exact)
+    scan slots (x :: xs) (here :: rest) rev n exact = do
+      True <- live x | False => scan slots xs rest rev n exact
+      writeSTArray slots (key x) {ok = here} (S n)
+      scan slots xs rest (x :: rev) (S n) (cong S exact)
 
-decodeRank : Nat -> Nat -> Nat
-decodeRank old Z = old
-decodeRank _ (S index) = index
+decodeRank : Nat -> Maybe Nat
+decodeRank Z = Nothing
+decodeRank (S index) = Just index
 
-||| A retained element gets the ordinal of the next free position.
-||| The second traversal restores the original order of every prefix.
 export
-0 rankStep : (old : Nat) -> (x : a) -> (rev : List a) -> (n : Nat) ->
-             n = length rev ->
-             (decodeRank old (S n) = length rev, reverse (x :: rev) = reverse rev ++ [x])
-rankStep _ x rev _ exact = (exact, sym (revAppend [x] rev))
+0 rankStep : (x : a) -> (rev : List a) -> (n : Nat) -> n = length rev ->
+             (decodeRank (S n) = Just (length rev), reverse (x :: rev) = reverse rev ++ [x])
+rankStep x rev _ exact = (cong Just exact, sym (revAppend [x] rev))
 
-||| A reference without a definition must keep its original identity.
+-- An old number is never a substitute for a missing edge in the new graph.
 export
-relocate : Relocation s -> Nat -> ST s Nat
-relocate (Ranked slots hi fits) k with (k < hi) proof inRange
-  _ | True = do
-    encoded <- readSTArray slots k {ok = transitive (ltOpReflectsLT k hi (eqToSo inRange)) fits}
-    pure (decodeRank k encoded)
-  _ | False = pure k
+relocate : STIdTable s Nat -> Nat -> ST s (Maybe Nat)
+relocate slots k = map decodeRank (readIdTableOr slots k 0)
 
 -- 3. STWorklist: mode-indexed deduplicating worklist (STVec + STBitSet)
 

@@ -100,29 +100,18 @@ Applicative (STMaybe s) where
       Nothing => pure Nothing
       Just g  => map (map g) mx
 
+mapRevStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
+mapRevStrictST f = go []
+  where
+    go : List b -> List a -> ST s (Maybe (List b))
+    go rev [] = pure (Just rev)
+    go rev (x :: xs) = do
+      Just y <- f x | Nothing => pure Nothing
+      go (y :: rev) xs
+
 public export
 mapStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
-mapStrictST _ [] = pure (Just [])
-mapStrictST f xs = do
-  okRef <- newSTRef True
-  acc   <- newSTRef (the (List b) [])
-  forEachST xs (\x => do
-    ok <- readSTRef okRef
-    whenST ok (do
-      my <- f x
-      case my of
-        Just y  => modifySTRef acc (y ::)
-        Nothing => writeSTRef okRef False))
-  ok <- readSTRef okRef
-  ifST ok (do rev <- readSTRef acc; pure (Just (reverse rev))) (pure Nothing)
-
-||| Strict region-ID remapping over an instruction via `traverseInstrRegions`.
-||| Returns `Nothing` if any referenced `RegionId` is absent from `rm` so stale
-||| or out-of-subtree region handles can never leak into the destination graph.
-public export
-remapInstructionStrictST : STTable s RegionId -> Instruction -> ST s (Maybe Instruction)
-remapInstructionStrictST rm ins =
-  runSTMaybe (traverseInstrRegions (\r => MkSTMaybe (lookupST rm r)) ins)
+mapStrictST f xs = map (map reverse) (mapRevStrictST f xs)
 
 public export
 resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
@@ -225,32 +214,63 @@ findKnownConST rLim nm rm curR val = do
           Nothing         => pure Nothing
           Just (sid, cid) => pure (Just (sid, cid, if nd.op == OpCon then nd.src else [])))
 
--- Only complete relocations may construct a node or a region. The source
--- and destination graphs can reuse the same number for unrelated values.
+-- Cloning and compaction use the same partial substitution. A missing
+-- edge denies the entire edit, including when its old index is still live.
+Rename : Type -> Type
+Rename s = Nat -> ST s (Maybe Nat)
+
+renameNode : Rename s -> Rename s -> UOpNode -> ST s (Maybe UOpNode)
+renameNode value label n = do
+  Just u <- value n.nodeId | _ => pure Nothing
+  Just h <- label n.home | _ => pure Nothing
+  Just inputs <- mapStrictST value n.src | _ => pure Nothing
+  Just ins <- runSTMaybe (traverseInstrRegions (MkSTMaybe . label) n.instr) | _ => pure Nothing
+  pure (Just ({ nodeId := u, home := h, src := inputs, instr := ins } n))
+
+renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Maybe RegionNode)
+renameRegion value label r = do
+  Just i <- label r.rgnId | _ => pure Nothing
+  Just p <- runSTMaybe (traverse (MkSTMaybe . label) r.parent) | _ => pure Nothing
+  Just args <- mapStrictST (\a => map (map (\u => {argId := u} a)) (value a.argId)) r.args
+    | _ => pure Nothing
+  Just ds <- mapStrictST (\(j,x) => map (map (j,)) (label x)) r.decls | _ => pure Nothing
+  Just ss <- mapStrictST value r.stmts | _ => pure Nothing
+  Just t <- value r.term | _ => pure Nothing
+  pure (Just (MkRegionNode i p r.kind args ds ss t))
+
 export
 relocateNodeST : STTable s UOpId -> STTable s RegionId -> UOpNode -> ST s (Maybe UOpNode)
-relocateNodeST nMap rMap n = do
-  mId   <- lookupST nMap n.nodeId
-  mHm   <- lookupST rMap n.home
-  mSs   <- mapStrictST (lookupST nMap) n.src
-  mInst <- remapInstructionStrictST rMap n.instr
-  pure (case (mId, mHm, mSs, mInst) of
-          (Just id', Just hm', Just ss', Just inst) =>
-            rebuildNodeChecked id' n.flags n.ty hm' ss' inst
-          _ => Nothing)
+relocateNodeST ns rs = renameNode (lookupST ns) (lookupST rs)
 
 export
 relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Maybe RegionNode)
-relocateRegionST nMap rMap r =
-  let value : UOpId -> STMaybe s UOpId
-      value = \u => MkSTMaybe (lookupST nMap u)
-      label : RegionId -> STMaybe s RegionId
-      label = \k => MkSTMaybe (lookupST rMap k)
-      decl : (Nat, RegionId) -> STMaybe s (Nat, RegionId)
-      decl = \(i, k) => map (\j => (i, j)) (label k)
-  in runSTMaybe $ MkRegionNode <$> label r.rgnId <*> traverse label r.parent <*> pure r.kind
-           <*> traverse (traverseBlockArg value) r.args <*> traverse decl r.decls
-           <*> MkSTMaybe (mapStrictST (lookupST nMap) r.stmts) <*> value r.term
+relocateRegionST ns rs = renameRegion (lookupST ns) (lookupST rs)
+
+||| Instructions occupy the dense prefix. Block arguments follow, in
+||| region order. All consumers use the same enumeration, including DCE.
+export
+definitionsOf : FnGraph -> List Definition
+definitionsOf fg = foldr (\n, rest => Result n :: rest)
+  (concatMap (\r => map (Argument r.rgnId) r.args) fg.regions) fg.nodes
+
+export
+packGraphST : FnGraph -> Survivors s Definition -> Survivors s RegionNode ->
+              (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
+packGraphST fg ns rs trim = do
+  let value = relocate ns.ranks
+      label = relocate rs.ranks
+  Just root <- label fg.root | _ => pure Nothing
+  Just nodes <- move value label [] ns.newest | _ => pure Nothing
+  Just regions <- mapRevStrictST (\r => trim r >>= renameRegion value label) rs.newest
+    | _ => pure Nothing
+  pure (Just (MkFnGraph fg.fnName fg.retTy root nodes regions))
+  where
+    move : Rename s -> Rename s -> List UOpNode -> List Definition -> ST s (Maybe (List UOpNode))
+    move _ _ out [] = pure (Just out)
+    move v l out (Argument _ _ :: rest) = move v l out rest
+    move v l out (Result n :: rest) = do
+      Just m <- renameNode v l n | _ => pure Nothing
+      move v l (m :: out) rest
 
 public export
 normalizeDenseIds : FnGraph -> FnGraph
@@ -258,26 +278,10 @@ normalizeDenseIds fg =
   if isDense 0 fg.nodes && isDenseR 0 (length fg.nodes) fg.regions && fg.root < length fg.regions
     then fg
     else runST (\s => do
-      nMap <- newSTTable {s} (definitionCapacity fg)
-      rMap <- newSTTable (regionCapacity fg)
-      niRef <- newSTRef (the Nat 0)
-      forEachST fg.nodes (\nd => do i <- readSTRef niRef; insertST nMap nd.nodeId i; writeSTRef niRef (S i))
-      riRef <- newSTRef (the Nat 0)
-      forEachST fg.regions (\rn => do
-        i <- readSTRef riRef
-        insertST rMap rn.rgnId i
-        writeSTRef riRef (S i)
-        forEachST rn.args (\a => do
-          u <- readSTRef niRef
-          insertST nMap a.argId u
-          writeSTRef niRef (S u)))
-      mNds <- mapStrictST (relocateNodeST nMap rMap) fg.nodes
-      mRgs <- mapStrictST (relocateRegionST nMap rMap) fg.regions
-      mRoot <- lookupST rMap fg.root
-      pure (case (mNds, mRgs, mRoot) of
-              (Just nds', Just rgs', Just root') =>
-                MkFnGraph fg.fnName fg.retTy root' nds' rgs'
-              _ => fg))
+      let ds = definitionsOf fg
+      ns <- rankLive {s} defId ds (idExtent defId ds 0) (\_ => pure True)
+      rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0) (\_ => pure True)
+      map (fromMaybe fg) (packGraphST fg ns rs pure))
   where
     isDense : Nat -> List UOpNode -> Bool
     isDense _ [] = True
