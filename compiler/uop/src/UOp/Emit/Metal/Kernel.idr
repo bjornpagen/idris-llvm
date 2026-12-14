@@ -121,7 +121,7 @@ mutual
                         (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
                                           ++ fn ++ "(" ++ nameOf st valId ++ ", ushort(" ++ nameOf st laneId ++ "));") st))
           _ => Left "shuffle expects (val, laneOrMask)"
-      InstLoad _ =>
+      InstLoad =>
         case nd.src of
           [buf, ix] =>
             let vn = "v" ++ show nd.nodeId
@@ -129,7 +129,7 @@ mutual
                         (emitLine indent ("const " ++ (mslTyInfo nd.ty).name ++ " " ++ vn ++ " = "
                                           ++ nameOf st buf ++ "[" ++ nameOf st ix ++ "];") st))
           _ => Left "load expects (buf, idx)"
-      InstStore _ =>
+      InstStore =>
         case nd.src of
           [buf, ix, val] =>
             Right (emitLine indent (nameOf st buf ++ "[" ++ nameOf st ix ++ "] = " ++ nameOf st val ++ ";") st)

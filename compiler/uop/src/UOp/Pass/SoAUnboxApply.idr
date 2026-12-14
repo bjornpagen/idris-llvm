@@ -250,7 +250,7 @@ rewriteAllReadsST cols arrCols rs rw = do
     forEachST reqCols (\ci => case (listNth ci colArrs, listNth ci cols) of
       (Just cArr, Just cMeta) => do
         rid <- ifST ri.isLoad
-          (allocRwStmtST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) (InstLoad LoadBorrow))
+          (allocRwStmtST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstLoad)
           (allocRwStmtST rw ri.flags cMeta.scalarTy ri.home (cArr :: ri.idxSrcs) InstArrayIndex)
         insertNatMap readMap ci rid; _ <- pushSTVec rIdsVec rid; pure ()
       _ => pure ())
@@ -286,7 +286,7 @@ rewriteAllStoresST nodeMap bound fp rootCols ss rw = forEachST ss (\si => do
   forEachST (zip fp.columns rootCols) (\(c, cArr) => do
     (leafId, fIds) <- resolveLeafInStoreST nodeMap si.home bound si.valId c.fieldPath fp.tree rw
     forEachST fIds (\f => do _ <- pushSTVec exF f; pure ())
-    stId <- allocRwStmtST rw si.flags TUnit si.home [cArr, si.idxId, leafId] (InstStore StoreRaw)
+    stId <- allocRwStmtST rw si.flags TUnit si.home [cArr, si.idxId, leafId] InstStore
     _ <- pushSTVec stIds stId; pure ())
   ef <- toListSTVec exF; siL <- toListSTVec stIds
   insertNatMap rw.stmtRepls si.storeId (ef ++ siL); setBitST rw.deadNodes si.storeId)

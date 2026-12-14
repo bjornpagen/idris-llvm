@@ -472,8 +472,8 @@ mutual
       InstAlloc kind => case srcs of
         [n] => emitAlloc ctx nd kind n (checkArray fc) >>= bindVal fc uid
         _ => recordError ctx.mod "invalid allocation count"
-      InstLoad _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
-      InstStore _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
       InstArrayUpdate _ => emitArrayUpdate lowerSub fc nd srcs >> bindVal fc uid unitVal
       InstShuffle _ => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")

@@ -178,7 +178,6 @@ record LowerState where
   userMods    : List ModuleIdent
   inUserCode  : Bool
   inDecEqCore : Bool
-  bufCtor     : Maybe CtorInfo
   relParamMap : SortedMap RelevanceKey NatSet
   trustedMap  : NameMap Bool
   userCallFc  : Maybe FC
@@ -377,22 +376,6 @@ requireCtor loc sums sid cid = case lookup (cast sid) sums >>= Data.List.find (\
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
 mkNS segs = unsafeFoldNamespace . reverse <$> traverse intern segs
-
-||| Ensure the dedicated 1-ctor sum `(TBuffer, i64)` backing `Data.Buffer.Buffer`.
-public export
-ensureBufCtor : LowerM CtorInfo
-ensureBufCtor = do
-  st <- get LSt
-  case st.bufCtor of
-    Just ci => ok ci
-    Nothing => do
-      ns <- mkNS ["Data", "Buffer"]
-      bi <- intern "Buffer"
-      let sid = st.nextSum; nm = NS ns (UN (Basic bi))
-          ci = MkCtorInfo sid nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False
-          si = MkSumInfo sid nm [ci] False
-      put LSt ({ nextSum := S sid, sumInfos $= insert (cast sid) si, bufCtor := Just ci } st)
-      ok ci
 
 public export
 isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> Name -> Core Bool

@@ -281,12 +281,11 @@ data BuiltinSym
   | SymIoDirCurrent | SymIoDirChange | SymIoDirCreate | SymIoDirRemove
   | SymIoDirOpen | SymIoDirClose | SymIoDirEntry
   | SymIoEnvGet | SymIoEnvPair | SymIoEnvSet | SymIoEnvUnset
-  -- 91..108: Time, process, terminal, clocks, handles & IOArray
+  -- 91..107: Time, process, terminal, clocks, handles
   | SymIoSleep | SymIoUsleep | SymIoTime | SymIoPid
   | SymIoTermRaw | SymIoTermReset | SymIoTermCols | SymIoTermLines | SymIoErrno
   | SymIoClockMonotonic | SymIoClockUtc | SymIoClockProcess | SymIoClockThread
   | SymHandleString | SymIoHandleFree | SymHandleHoldsString | SymIoNProcessors
-  | SymIoArrayLen
   -- 109..115: String concatenation & typed builder append primitives
   | SymStrConcat
   | SymStrPutS | SymStrPutC | SymStrPutI | SymStrPutU | SymStrPutD | SymStrPutB
@@ -404,7 +403,6 @@ symId SymHandleString            = 104
 symId SymIoHandleFree            = 105
 symId SymHandleHoldsString       = 106
 symId SymIoNProcessors           = 107
-symId SymIoArrayLen              = 108
 symId SymStrConcat               = 109
 symId SymStrPutS                 = 110
 symId SymStrPutC                 = 111
@@ -528,7 +526,6 @@ symFromId 104 = Just SymHandleString
 symFromId 105 = Just SymIoHandleFree
 symFromId 106 = Just SymHandleHoldsString
 symFromId 107 = Just SymIoNProcessors
-symFromId 108 = Just SymIoArrayLen
 symFromId 109 = Just SymStrConcat
 symFromId 110 = Just SymStrPutS
 symFromId 111 = Just SymStrPutC
@@ -657,7 +654,6 @@ symIdRoundtrip SymHandleString            = Refl
 symIdRoundtrip SymIoHandleFree            = Refl
 symIdRoundtrip SymHandleHoldsString       = Refl
 symIdRoundtrip SymIoNProcessors           = Refl
-symIdRoundtrip SymIoArrayLen              = Refl
 symIdRoundtrip SymStrConcat               = Refl
 symIdRoundtrip SymStrPutS                 = Refl
 symIdRoundtrip SymStrPutC                 = Refl
@@ -856,7 +852,6 @@ builtinExtSym s@SymHandleString            = mkSym s "idris_rt_handle_string" [b
 builtinExtSym s@SymIoHandleFree            = ioW s "idris_rt_io_handle_free" [br THandle] TUnit
 builtinExtSym s@SymHandleHoldsString       = mkSym s "idris_rt_handle_holds_string" [br THandle] TBool pureEff MemRead False defaultExtFlags
 builtinExtSym s@SymIoNProcessors           = ioR s "idris_rt_io_n_processors" [] ti64
-builtinExtSym s@SymIoArrayLen              = stA s "idris_rt_ioarray_len" [br (TIOArray TUnit)] ti64
 builtinExtSym s@SymStrConcat               = mkSym s "idris_rt_str_concat" [] TStr pureEff MemNone True flFold
 builtinExtSym s@SymStrPutS                 = mkSym s "idris_rt_str_put_s_bld" [ow TBuilder, br TStr] TBuilder pureEff MemWrite True defaultExtFlags
 builtinExtSym s@SymStrPutC                 = mkSym s "idris_rt_str_put_c_bld" [ow TBuilder, br TChar] TBuilder pureEff MemWrite True defaultExtFlags
@@ -906,7 +901,6 @@ allBuiltinSyms =
   , SymIoTermRaw, SymIoTermReset, SymIoTermCols, SymIoTermLines, SymIoErrno
   , SymIoClockMonotonic, SymIoClockUtc, SymIoClockProcess, SymIoClockThread
   , SymHandleString, SymIoHandleFree, SymHandleHoldsString, SymIoNProcessors
-  , SymIoArrayLen
   , SymStrConcat
   , SymStrPutS, SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB
   , SymIoPipeOpen, SymIoPipeClose

@@ -389,8 +389,8 @@ instructionRoundtrip laws (InstReduce step r) rest {valid = Refl} =
   rewrite wireAcOpRoundtrip step.operation in rewrite laws.natLaw r rest in
   rewrite stepRoundtrip step in Refl
 instructionRoundtrip _ (InstAlloc ak) _ = rewrite wireAllocRoundtrip ak in Refl
-instructionRoundtrip _ (InstLoad lm) _ = rewrite wireLoadRoundtrip lm in Refl
-instructionRoundtrip _ (InstStore sm) _ = rewrite wireStoreRoundtrip sm in Refl
+instructionRoundtrip _ InstLoad _ = Refl
+instructionRoundtrip _ InstStore _ = Refl
 instructionRoundtrip laws (InstArrayUpdate r) rest = rewrite laws.natLaw r rest in Refl
 instructionRoundtrip _ (InstDrop dk) _ = rewrite wireDropRoundtrip dk in Refl
 instructionRoundtrip laws (InstReuse s c m) rest =

@@ -7,8 +7,8 @@
 
 use r2i_contract::native::{Entry, Leaf, Output};
 use r2i_contract::{
-    FutureOutput, GenericArgSpec, HandleFamily, NATIVE_BUFFER_HEADER_BYTES, ParamContract, Refusal,
-    ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
+    FutureOutput, GenericArgSpec, HandleFamily, ParamContract, Refusal, ReturnContract, ScalarTy,
+    SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
 
@@ -27,8 +27,11 @@ pub struct GeneratedRustCrate {
 pub fn contract_supports_no_std(contract: &SealedContract) -> bool {
     !contract.needs_owned_result()
         && contract.handles.iter().all(|h| h.owner_type.is_some())
-        && contract.operations.iter().all(|op| op.params.iter().all(|p|
-            !matches!(p, ParamContract::OwnedCopyMutSlice { .. })))
+        && contract.operations.iter().all(|op| {
+            op.params
+                .iter()
+                .all(|p| !matches!(p, ParamContract::OwnedCopyMutSlice { .. }))
+        })
 }
 
 fn sanitize_crate_ident(s: &str) -> String {
@@ -551,24 +554,6 @@ fn emit_adapter(contract: &SealedContract, target: AdapterTarget) -> String {
     let prefix_u64 = contract_prefix_u64(contract);
 
     out.push_str("use crate::r2i_core;\n");
-    if is_native
-        && contract.operations.iter().any(|op| {
-            matches!(op.returns, ReturnContract::Owner(_))
-                || op.params.iter().any(|p| {
-                    matches!(
-                        p,
-                        ParamContract::SharedByteSlice { .. }
-                            | ParamContract::SharedStr { .. }
-                            | ParamContract::OwnedCopyMutSlice { .. }
-                    )
-                })
-        })
-    {
-        let _ = writeln!(
-            &mut out,
-            "const R2I_BUFFER_HEADER_BYTES: usize = {NATIVE_BUFFER_HEADER_BYTES};"
-        );
-    }
     let _ = writeln!(
         &mut out,
         "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix_u64:#018x}u64\n}}\n",
@@ -577,7 +562,8 @@ fn emit_adapter(contract: &SealedContract, target: AdapterTarget) -> String {
 
     if contract.needs_owned_result() && !is_native {
         let prefix = contract.helper_prefix();
-        let _ = write!(out,
+        let _ = write!(
+            out,
             r#"use r2i_core::R2iOwnedResult as Owned;
 
 #[unsafe(no_mangle)]
@@ -714,26 +700,11 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 needs_unsafe = true;
                 ffi_params.push(format!("p{i}_ptr: *const u8"));
                 ffi_params.push(format!("p{i}_len: i64"));
-                // Native callers pass an object, Chez passes its payload and
-                // may supply a null address for an empty bytevector.
-                let (null, payload) = if is_native {
-                    (
-                        format!(
-                            "p{i}_ptr.is_null() || p{i}_len > isize::MAX as i64 - R2I_BUFFER_HEADER_BYTES as i64"
-                        ),
-                        format!("p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES)"),
-                    )
-                } else {
-                    (
-                        format!("(p{i}_len != 0 && p{i}_ptr.is_null())"),
-                        format!("p{i}_ptr"),
-                    )
-                };
                 conversions.push(format!(
-                    "    if p{i}_len < 0 || {null} {{ return {err_ret}; }}"
+                    "    if p{i}_len < 0 || (p{i}_len != 0 && p{i}_ptr.is_null()) {{ return {err_ret}; }}"
                 ));
                 conversions.push(format!(
-                    "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts({payload}, p{i}_len as usize) }} }};"
+                    "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr, p{i}_len as usize) }} }};"
                 ));
                 if matches!(p, ParamContract::SharedStr { .. }) {
                     conversions.push(format!(
@@ -846,7 +817,7 @@ pub unsafe extern "C" fn {symbol}(key: u64, out: *mut u8, bytes: i64) -> u64 {{
         Ok(None) => return 2,
         Err(e) => (3, e as u64),
     }};
-    unsafe {{ out.add(R2I_BUFFER_HEADER_BYTES).cast::<u64>().write_unaligned(payload.to_le()) }};
+    unsafe {{ out.cast::<u64>().write_unaligned(payload.to_le()) }};
     tag
 }}
 "#,
@@ -863,7 +834,7 @@ fn retain(handle: &str, reply: &str) -> String {
         let reply = {reply};
         match unsafe {{ r2i_core::HOLD_{handle}.start(core::future::ready(state)) }} {{
             Ok(next) => {{
-                unsafe {{ out.add(R2I_BUFFER_HEADER_BYTES + 8).cast::<u64>().write_unaligned(next.into_raw().to_le()) }};
+                unsafe {{ out.add(8).cast::<u64>().write_unaligned(next.into_raw().to_le()) }};
                 reply
             }}
             Err(error) => (3, error as u64),

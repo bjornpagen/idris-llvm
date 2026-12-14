@@ -196,22 +196,18 @@ emitAlloc ctx nd ak countVal require = do
       storesLen = hdrBytes >= 16
       eb = elemBytesForAlloc ctx.mod.layouts nd.ty
   safeCount <- case nd.ty of
-    TArray rank _ => do
-      -- An unsigned comparison also excludes every negative extent.
-      let limit = denseArrayLimit rank eb
-      valid <- emitICmp ctx "ule" countVal (ci64Signed limit)
-      require valid
-      pure countVal
     TIOArray _ => clampNonNeg countVal
     TBuffer    => clampNonNeg countVal
+    TIORef _   => pure (ci64 1)
     _          => pure countVal
+  -- Check the count before forming either the byte product or the total.
+  let limit = (9223372036854775807 - cast hdrBytes) `div` the Integer (cast eb)
+  valid <- emitICmp ctx "ule" safeCount (ci64Signed limit)
+  require valid
   case (ak == AllocLocal && not storesLen, asConstInt safeCount) of
     (True, Just n) =>
-      ifST (n >= 0)
-        (do let paySz = the Nat (cast n) * eb
-            localBuf <- emitEntryAlloca ctx "local.buf" (LArray (8 + paySz) lI8) 8
-            whenST (nd.ty == TBuffer) (do p8 <- gep8 ctx localBuf 8; emitMemSetZero ctx p8 (ci64 paySz) 8)
-            pure localBuf)
+      ifST (n >= 0 && n <= limit)
+        (emitEntryAlloca ctx "local.buf" (LArray (hdrBytes + the Nat (cast n) * eb) lI8) 8)
         (emitHeapAlloc ak hdrBytes storesLen eb safeCount)
     _ => emitHeapAlloc ak hdrBytes storesLen eb safeCount
   where
@@ -221,7 +217,7 @@ emitAlloc ctx nd ak countVal require = do
       Nothing => do neg <- emitICmp ctx "slt" v (ci64 0); emitSelect ctx neg (ci64 0) v
     emitHeapAlloc : AllocKind -> Nat -> Bool -> Nat -> LlvmVal -> ST s LlvmVal
     emitHeapAlloc ak hdrBytes storesLen eb safeCount = do
-      payload <- case nd.ty of TIORef _ => pure (ci64 eb); _ => emitBinOp ctx "mul" safeCount (ci64 eb)
+      payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
       totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
       cell <- emitAllocCell ctx totBytes
       let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
@@ -245,11 +241,9 @@ slotAddress ctx access = do
   let t = access.elementTy
       lays = ctx.mod.layouts
       stride = max (tyLayoutSize lays t) 1
-      align = case access.action of
-                ReadCell LoadUnalignedBytes => 1
-                WriteCell StoreUnalignedBytes _ => 1
-                _ => alignBytes (tyLayoutAlign lays t)
+      align = alignBytes (tyLayoutAlign lays t)
   case access.address of
+    ExtentOf obj => do p <- gep8 ctx obj 8; pure (p, 8)
     RefCell ref => do p <- gep8 ctx ref 8; pure (p, align)
     LinearSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
     IOSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TIOArray t)); pure (p, align)
@@ -267,8 +261,10 @@ emitBufferAccess fc nd srcs = do
   let t = access.elementTy
       lt = llvmTy ctx.mod.layouts t
   case access.action of
-    ReadCell _ => loadDecorated ctx lt t ptr 0 al False False
-    WriteCell _ val => do
+    ReadCell => case access.address of
+      ExtentOf _ => loadWithRange ctx lI64 ptr 0 al True 64 0 9223372036854775808
+      _ => loadDecorated ctx lt t ptr 0 al False False
+    WriteCell val => do
       ifST (isManagedTy t)
         (do emitDup ctx val t
             old <- loadAt ctx lt ptr 0 al

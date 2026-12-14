@@ -43,5 +43,5 @@ advance op output start retire wrap decode body = Action $ do
       | Cancelled => pure (End (EndedWith Cancelled))
       | NotAdmitted => pure (End (EndedWith NotAdmitted))
       | DriverError e => pure (End (EndedWith (DriverError e)))
-    next <- getBits64 output (receiptOffset + 8)
+    next <- getBits64 output 8
     pure (More item (wrap next output))

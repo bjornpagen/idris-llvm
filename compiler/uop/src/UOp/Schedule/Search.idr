@@ -987,7 +987,7 @@ parseSeededContraction fg =
                          (TBF16, _, _) => pure (mid, InputExact)
                          _ => Nothing
                      _ => Just (v, InputExact)
-      guard (ld.instr == InstLoad LoadBorrow && ld.home == kr)
+      guard (ld.instr == InstLoad && ld.home == kr)
       pure (ld, rnd)
 
     checkStaticGe : SM.SortedMap UOpId UOpNode -> UOpId -> UOpId -> Bool
@@ -1311,12 +1311,12 @@ parseSeededContraction fg =
           case (un.ty, un.instr, un.src) of
             (TInt W32 Signed, InstCast CastZExt, [srcId]) => do
               ld <- SM.lookup srcId nm
-              guard (ld.home == bodyRgn && ld.instr == InstLoad LoadBorrow && ld.ty == TInt W8 Unsigned)
+              guard (ld.home == bodyRgn && ld.instr == InstLoad && ld.ty == TInt W8 Unsigned)
               pure (ld, TInt W32 Signed)
-            (TInt W8 Unsigned, InstLoad LoadBorrow, _) => do
+            (TInt W8 Unsigned, InstLoad, _) => do
               guard (un.home == bodyRgn)
               pure (un, TInt W8 Unsigned)
-            (TInt W32 Signed, InstLoad LoadBorrow, _) => do
+            (TInt W32 Signed, InstLoad, _) => do
               guard (un.home == bodyRgn)
               pure (un, TInt W32 Signed)
             _ => Nothing
@@ -1674,7 +1674,7 @@ parseSeededContraction fg =
                         RegionNode -> RegionNode -> UOpId -> UOpId -> UOpId -> Ty ->
                         UOpNode -> Either ContractionReject (Nat, UOpId)
     verifyStage1Store nm rm rLim root rChunk mp pChunk cNumChunks reqTy stNd = do
-      let (InstStore StoreRaw, [bufId, ixId, _]) = (stNd.instr, stNd.src)
+      let (InstStore, [bufId, ixId, _]) = (stNd.instr, stNd.src)
             | _ => Left RejectNoOutputStore
       if stNd.home /= rChunk.rgnId then Left RejectNoOutputStore else Right ()
       let Just outSlot = bufferSlot root (Just Unique) reqTy bufId
@@ -1858,7 +1858,7 @@ parseSeededContraction fg =
             else Right ()
           let Just st = SM.lookup storeId nm | Nothing => Left RejectNoOutputStore
           let [outBufId, outIxId, stValId] = st.src | _ => Left RejectNoOutputStore
-          if st.instr /= InstStore StoreRaw || st.home /= rN.rgnId
+          if st.instr /= InstStore || st.home /= rN.rgnId
             then Left RejectNoOutputStore
             else Right ()
           outTy <- unwrapSingleStore nm rN.rgnId b.redId b.accTy stValId
@@ -1943,7 +1943,7 @@ parseSeededContraction fg =
             else Right ()
           let Just st = SM.lookup storeId nm | Nothing => Left RejectNoOutputStore
           let [outBufId, outIxId, stValId] = st.src | _ => Left RejectNoOutputStore
-          if st.instr /= InstStore StoreRaw || st.home /= rN.rgnId
+          if st.instr /= InstStore || st.home /= rN.rgnId
             then Left RejectNoOutputStore
             else Right ()
           (coreValId, outTy) <- unwrapGeGluStore nm rN.rgnId stValId
@@ -2299,7 +2299,7 @@ extractPackedContraction fg =
           | Nothing => Left (RejectMissingOperand "cyclic or incomplete reduction value")
     store <- case filter (\n => n.op == OpStore) fg.nodes of
                [s] =>
-                 if s.instr == InstStore StoreRaw
+                 if s.instr == InstStore
                     && rgnIsDescOf rm rLim s.home nbr
                     && not (rgnIsDescOf rm rLim s.home redR)
                    then Right s

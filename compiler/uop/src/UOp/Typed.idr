@@ -243,7 +243,7 @@ data BufTarget : List Ty -> Ty -> Type where
   BufLArray  : Var ctx (TLArray 1 a) -> Var ctx (TInt W64 Signed) -> BufTarget ctx a
   BufIOArray : Var ctx (TIOArray a) -> Var ctx (TInt W64 Signed) -> BufTarget ctx a
   BufIORef   : Var ctx (TIORef a) -> BufTarget ctx a
-  BufBytes   : Var ctx TBuffer -> Var ctx (TInt W64 Signed) -> BufTarget ctx (TInt W8 Unsigned)
+  BufBytes   : Var ctx TBuffer -> Var ctx (TInt W64 Signed) -> {auto 0 valid : isPrimScalarTy a = True} -> BufTarget ctx a
 
 public export
 scalarCast : Ty -> Ty -> Bool
@@ -419,11 +419,15 @@ data Region : (0 tenv : TypeEnv) ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SLoad : LoadMode -> (elemTy : Ty) -> BufTarget ctx elemTy ->
+  SExtent : Var ctx t -> {auto 0 stored : hasStoredExtent t = True} ->
+            Region tenv sigs cenv ph joins loops (TInt W64 Signed :: ctx) (shiftGuards gctx) retT ->
+            Region tenv sigs cenv ph joins loops ctx gctx retT
+
+  SLoad : (elemTy : Ty) -> BufTarget ctx elemTy ->
           Region tenv sigs cenv ph joins loops (elemTy :: ctx) (shiftGuards gctx) retT ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SStore : StoreMode -> BufTarget ctx valTy -> Var ctx valTy ->
+  SStore : BufTarget ctx valTy -> Var ctx valTy ->
            Region tenv sigs cenv ph joins loops ctx gctx retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 

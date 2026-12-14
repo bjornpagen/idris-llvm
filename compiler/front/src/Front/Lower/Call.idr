@@ -380,19 +380,19 @@ ioSignature word tys ret raw = do
 
 -- A prefix view can be shorter than the allocation. Pass precisely the
 -- witnessed extent after checking the empty range at that offset.
-rustArgs : Maybe CtorInfo -> Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
-rustArgs (Just ci) loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
+rustArgs : Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+rustArgs loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
   let (zero, b1) = emitConst (CBits W64 Signed 0) b
-  (raw, checked, b2) <- bufCheckRange ci loc buf n zero b1
-  (tail, b3) <- rustArgs (Just ci) loc ts us b2
-  Right (raw :: checked :: tail, b3)
-rustArgs _ loc (TBuffer :: _) _ _ =
+  (checked, b2) <- bufCheckRange loc buf n zero b1
+  (tail, b3) <- rustArgs loc ts us b2
+  Right (buf :: checked :: tail, b3)
+rustArgs loc (TBuffer :: _) _ _ =
   Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int64 length"))
-rustArgs buf loc (_ :: ts) (u :: us) b = do
-  (tail, b1) <- rustArgs buf loc ts us b
+rustArgs loc (_ :: ts) (u :: us) b = do
+  (tail, b1) <- rustArgs loc ts us b
   Right (u :: tail, b1)
-rustArgs _ _ [] [] b = Right ([], b)
-rustArgs _ loc _ _ _ =
+rustArgs _ [] [] b = Right ([], b)
+rustArgs loc _ _ _ =
   Left (ErrDiag (MkDiag RefForeign "unexpected Rust operand count" loc "use the declared import arity"))
 
 export
@@ -416,28 +416,24 @@ lowerRust cb fc decl args lenv expTy b = do
   let ExternDef arity = decl.definition | _ => mismatch
   True <- pure (arity == S n && length terms == n) | False => mismatch
   True <- ioSignature Int64Type types result decl.type | False => mismatch
-  bindL (if elem TBuffer types then map Just <$> ensureBufCtor else ok Nothing) $ \buf =>
-    let tys = case buf of
-                Just ci => map (\t => if t == TBuffer then TSum ci.ctorSum else t) types
-                Nothing => types
-        typed = zip terms tys
-        loc = crashLoc st fc
-        emit = \us, builder => do
-          (actual, next) <- rustArgs buf loc types us builder
-          emitImport loc st.rustImports leaf actual next
-    -- A PrimIO value captures its arguments now and invokes the leaf
-    -- inside the action. A supplied World is evaluated last, even though
-    -- the calling convention omits its representation.
-    in case (extra, expTy) of
-         ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
-           if h.argParams == [(TUnit, Owned)] && h.retTy == result
-             then lowerWithIOList cb fc lenv typed False expTy emit b
-             else mismatch
-         ([world], _) => if expTy /= result then mismatch else
-           bindL (lowerExprListH cb fc lenv typed b) $ \(us, b1) =>
-           bindL (cb.cbLowerExpr fc lenv world TUnit b1) $ \(_, b2) =>
-             pure (emit us b2)
-         _ => mismatch
+  let typed = zip terms types
+      loc = crashLoc st fc
+      emit = \us, builder => do
+        (actual, next) <- rustArgs loc types us builder
+        emitImport loc st.rustImports leaf actual next
+  -- A PrimIO value captures its arguments now and invokes the leaf
+  -- inside the action. A supplied World is evaluated last, even though
+  -- the calling convention omits its representation.
+  case (extra, expTy) of
+    ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
+      if h.argParams == [(TUnit, Owned)] && h.retTy == result
+        then lowerWithIOList cb fc lenv typed False expTy emit b
+        else mismatch
+    ([world], _) => if expTy /= result then mismatch else
+      bindL (lowerExprListH cb fc lenv typed b) $ \(us, b1) =>
+      bindL (cb.cbLowerExpr fc lenv world TUnit b1) $ \(_, b2) =>
+        pure (emit us b2)
+    _ => mismatch
 
 -- Only the two declared process services can cross this boundary. A
 -- same-named Idris function remains an ordinary definition.

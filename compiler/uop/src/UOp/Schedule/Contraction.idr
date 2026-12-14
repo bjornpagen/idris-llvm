@@ -306,7 +306,7 @@ counted fg parent n = do
 readAt : FnGraph -> Ty -> UOpId -> Either ContractionReject (Nat, UOpId)
 readAt fg ty id = do
   ld <- node fg id
-  let (InstLoad LoadBorrow, [src, ix]) = (ld.instr, ld.src)
+  let (InstLoad, [src, ix]) = (ld.instr, ld.src)
         | _ => Left (RejectMissingOperand "borrowed read")
   slot <- slotOf fg (TLArray 1 ty) Borrow src
   if ld.ty == ty then Right (slot, ix)
@@ -349,7 +349,7 @@ rowSource fg i col before value = case (before, col.body.stmts) of
 output : FnGraph -> UOpId -> Either ContractionReject (Nat, UOpId, UOpId)
 output fg id = do
   st <- node fg id
-  let (InstStore StoreRaw, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
+  let (InstStore, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
         | _ => Left RejectNoOutputStore
   slot <- slotOf fg (TLArray 1 TF32) Unique dst
   Right (slot, ix, val)
@@ -394,7 +394,7 @@ extractArray fg = do
   let (first :: following) = row.body.stmts | _ => Left RejectNoContractionNest
   head <- node fg first
   (before, inner, rest) <- case head.instr of
-    InstLoad LoadBorrow => do
+    InstLoad => do
       let (hi :: axis :: stores) = following | _ => Left RejectNoContractionNest
       loop <- node fg axis
       Right ([first, hi], loop, stores)

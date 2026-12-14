@@ -176,7 +176,7 @@ storeRange f = do
       subst = \u => fromMaybe u (SM.lookup u f.state.captures)
   [write] <- pure step.stmts | _ => Nothing
   store <- lookupNode write fg.nodes
-  (InstStore StoreRaw, [dest, at, _]) <- pure (store.instr, store.src) | _ => Nothing
+  (InstStore, [dest, at, _]) <- pure (store.instr, store.src) | _ => Nothing
   guard (at == iv)
   (_, output) <- SM.lookup dest f.state.captures >>= parameterAt root
   TIOArray _ <- pure output.argTy | _ => Nothing

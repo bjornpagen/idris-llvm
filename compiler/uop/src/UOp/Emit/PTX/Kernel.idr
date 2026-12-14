@@ -342,20 +342,18 @@ mutual
       InstBarrier ScopeDevice => Right (insn "membar.gl;" st)
       InstBarrier ScopeSystem => Right (insn "membar.sys;" st)
       InstShuffle sm => emitShuffleP ig nd sm st
-      InstLoad mode =>
+      InstLoad =>
         case nd.src of
           [buf, ix] => do
             elSc  <- parsePtxScalarTy nd.ty
             bufTy <- valueTyM ig buf
             ensure (isArrayTy bufTy && arrayElemTy bufTy == nd.ty)
               ("load buffer/element type mismatch at v" ++ show nd.nodeId)
-            ensure (mode /= LoadMaybeCell && not (mode == LoadUnalignedBytes && ptxScalarBytes elSc > 1))
-              ("unsupported load mode '" ++ loadModeName mode ++ "' in PTX at v" ++ show nd.nodeId)
             (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
             let (val, s2) = emitLoadScalarP elSc addr (if sh then ".shared" else ".global") s1
             Right (bindP nd.nodeId val s2)
           _ => Left "load expects [buf, idx] in PTX"
-      InstStore mode =>
+      InstStore =>
         case nd.src of
           [buf, ix, val] => do
             valTy <- valueTyM ig val
@@ -363,8 +361,6 @@ mutual
             elSc  <- parsePtxScalarTy valTy
             ensure (isArrayTy bufTy && arrayElemTy bufTy == valTy)
               ("store buffer/value type mismatch at v" ++ show nd.nodeId)
-            ensure (not (mode == StoreUnalignedBytes && ptxScalarBytes elSc > 1))
-              ("unsupported store mode '" ++ storeModeName mode ++ "' in PTX at v" ++ show nd.nodeId)
             (addr, sh, s1) <- emitIndexedAddrP ig buf [ix] elSc st
             valR <- lookupRegP s1 val
             Right (emitStoreScalarP elSc addr valR sh s1)

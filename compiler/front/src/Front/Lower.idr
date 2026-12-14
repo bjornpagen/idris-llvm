@@ -568,7 +568,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty NameMap.empty Nothing False doTrace Nothing 0 empty empty empty [] imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) True False empty NameMap.empty Nothing False doTrace Nothing 0 empty empty empty [] imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

@@ -397,8 +397,9 @@ rustOperands fc ((t, ext) :: ts) (u :: us) (v :: vs) = do
   Just actual <- lookupValueTy fc u | Nothing => pure Nothing
   let True = actual == t && llvmTy fc.emit.mod.layouts t == v.ty | False => pure Nothing
   Just (specs, args) <- rustOperands fc ts us vs | Nothing => pure Nothing
+  arg <- ifST (t == TBuffer) (gep8 fc.emit v (arrayHeaderBytes TBuffer)) (pure v)
   let a = rustAttr ext
-  pure (Just ((v.ty, a) :: specs, (showLlvmTy v.ty ++ " " ++ annotate a v.repr) :: args))
+  pure (Just ((v.ty, a) :: specs, (showLlvmTy v.ty ++ " " ++ annotate a arg.repr) :: args))
 rustOperands _ _ _ _ = pure Nothing
 
 export
@@ -443,8 +444,7 @@ emitExtCall ctx nd sid rawNm srcs =
            toPtr <- emitCastInst ctx "inttoptr" dst lPtr
            fn <- declRt ctx.mod symName lVoid [lI64, lI32, lPtr, lPtr] EffDefault False False False
            emitCall ctx CCC lVoid fn [rank, stride, fromPtr, toPtr]
-         (Just SymIoArrayLen, [arr]) =>
-           loadWithRange ctx lI64 arr 8 8 True 64 0 9223372036854775808
+
          (Just SymStrLength, [s]) => do
            fnSym <- declStrLenRt ctx.mod symName
            emitCall ctx CCC lI64 fnSym [s]

@@ -398,7 +398,7 @@ mutual
             Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle [(TUnit, Owned)] rTy) $ \h => ok (TClosure h.closId)
             Just STArrayData => headArg TIOArray
             Just STMut       => headArg TIORef
-            Just STBuffer    => map (TSum . (.ctorSum)) <$> ensureBufCtor
+            Just STBuffer    => ok TBuffer
             Just STOSClock   => ok (TInt W64 Signed)
             Just STHandle    => ok (TInt W64 Signed)
             Just STRefuseFinalizer =>

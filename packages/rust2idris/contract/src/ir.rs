@@ -13,7 +13,7 @@ use crate::extract_wire::{
 };
 use crate::manifest::{Driver, GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
 use crate::refusal::{Refusal, RefusalReason};
-use crate::{CONTRACT_SCHEMA_VERSION, NATIVE_BUFFER_HEADER_BYTES, PINNED_RUSTC_COMMIT};
+use crate::{CONTRACT_SCHEMA_VERSION, PINNED_RUSTC_COMMIT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -352,7 +352,6 @@ pub struct TargetProfile {
     pub data_layout: String,
     pub cpu: String,
     pub page_size_bytes: u64,
-    pub native_buffer_header_bytes: u64,
 }
 
 /// Checked, normalized, monomorphic operation bound to real `rustc` evidence.
@@ -461,7 +460,6 @@ pub struct NativeDescriptor {
     pub mem_access: MemAccess,
     pub can_hash_cons: bool,
     pub captures_pointers: bool,
-    pub buffer_header_bytes: u64,
     pub target_llvm: String,
     pub target_data_layout: String,
     pub local_frame: FrameObservation,
@@ -511,7 +509,6 @@ impl SealedContract {
             data_layout: probe.target_data_layout.clone(),
             cpu: cpu.to_owned(),
             page_size_bytes,
-            native_buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,
         };
 
         if probe.calls.len() != manifest.imports.len() {

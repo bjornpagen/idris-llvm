@@ -1661,17 +1661,6 @@ wireMemScopeRoundtrip ScopeDevice = Refl
 wireMemScopeRoundtrip ScopeSystem = Refl
 
 public export
-wireLoadRoundtrip : (l : LoadMode) -> loadModeFromCode (loadModeCode l) = Just l
-wireLoadRoundtrip LoadBorrow         = Refl
-wireLoadRoundtrip LoadMaybeCell      = Refl
-wireLoadRoundtrip LoadUnalignedBytes = Refl
-
-public export
-wireStoreRoundtrip : (s : StoreMode) -> storeModeFromCode (storeModeCode s) = Just s
-wireStoreRoundtrip StoreRaw            = Refl
-wireStoreRoundtrip StoreUnalignedBytes = Refl
-
-public export
 wireDropRoundtrip : (d : DropKind) -> dropKindFromCode (dropKindCode d) = Just d
 wireDropRoundtrip DropFull       = Refl
 wireDropRoundtrip DropUniqueDeep = Refl

@@ -95,7 +95,7 @@ matches hw t = hw.backend == BackendLLVM && hw.triple /= targetWasm64.triple &&
 
 export
 decodeRustPackage : HwTarget -> String -> List Bits8 -> Either String RustPackage
-decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 3 :: bytes) = do
+decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 4 :: bytes) = do
   (target, a) <- decodeString bytes
   unless (matches hw target) $ Left ("Rust target " ++ target ++ " does not match " ++ hw.triple)
   (digest, b) <- decodeString a
@@ -111,7 +111,7 @@ decodeRustPackage hw dir (0x52 :: 0x32 :: 0x49 :: 3 :: bytes) = do
   (reactor, f) <- decodeBool e
   (helpers, []) <- decodeList readHelper f | _ => Left "trailing Rust descriptor data"
   Right (MkRustPackage (dir ++ "/native/src") root digest (dir ++ "/native/" ++ lib) ops reactor helpers)
-decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v3"
+decodeRustPackage _ _ _ = Left "expected Rust2Idris binary descriptor v4"
 
 export
 rustLeaves : List RustPackage -> Either String RustRegistry

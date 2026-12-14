@@ -1106,7 +1106,7 @@ callsST g slots tailCC sameResult i f = do
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
       InstReset => forEachST nd.src release
-      InstStore _ => whenJustST (head' (reverse nd.src)) release
+      InstStore => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 
 -- The initiating caller drains synchronously. A pthread starts at worker

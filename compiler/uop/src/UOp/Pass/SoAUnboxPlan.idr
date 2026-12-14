@@ -317,12 +317,12 @@ checkCandidateST gi rootNd arrKind fp = do
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId False uNd.home idxs uNd.flags ls ds); pure ())
                       (writeSTRef okRef False)
-                  (InstLoad LoadBorrow, [base, idx]) =>
+                  (InstLoad, [base, idx]) =>
                     ifST (base == curArrId && isLinearKind arrKind && idx /= curArrId)
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId True uNd.home [idx] uNd.flags ls ds); pure ())
                       (writeSTRef okRef False)
-                  (InstStore StoreRaw, [base, idx, val]) =>
+                  (InstStore, [base, idx, val]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && isLinearKind arrKind && idx /= curArrId && val /= curArrId)
                       (do sOk <- allST (\col => canResolveStorePathST gi cap1 val col.fieldPath fp.tree) fp.columns
                           ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val uNd.flags); pure ()) (writeSTRef okRef False))

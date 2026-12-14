@@ -71,7 +71,7 @@ scoped : Operation -> Int -> IO Bits64 -> (Bits64 -> Buffer -> IO (Outcome b)) -
          ({0 s, k : Type} -> (1 t : Task s k Running a) -> LinearAction (Receipt s k a)) ->
          IO (Outcome b)
 scoped op bytes start decode body = do
-  Just output <- newBuffer (receiptOffset + bytes) | Nothing => pure NotAdmitted
+  Just output <- newBuffer bytes | Nothing => pure NotAdmitted
   key <- start
   if key == 0 then pure NotAdmitted else do
     Joined status <- execute (body {s = ()} {k = ()} (Live op key output))

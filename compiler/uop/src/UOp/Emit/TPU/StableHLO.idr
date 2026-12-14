@@ -914,7 +914,7 @@ parseTensorLoop fg nm r = do
   guard (unitReturn nm root && unitReturn nm row)
   st <- last' row.stmts >>= (\sid => SM.lookup sid nm)
   [output, dst, value] <- pure st.src | _ => Nothing
-  guard (st.home == rowR && st.instr == InstStore StoreRaw && dst == i)
+  guard (st.home == rowR && st.instr == InstStore && dst == i)
   -- Dropping the destination from the inputs turns it into a fresh
   -- tensor result. A borrowed parameter cannot supply that permission.
   (_, out) <- parameterAt root output
@@ -974,7 +974,7 @@ lowerRowReduce fg nm r red = do
     | _ => refuse fg.fnName RuleMalformedIr "reduction load must carry [buf, idx]" "index 2D input buffer"
   let readOk = buf == input && ld.ty == red.ty && ld.home == colR
                && denseIndex nm loop.index colsId j ix
-               && col.stmts == [u] && (ld.instr == InstLoad LoadBorrow || ld.instr == InstArrayIndex)
+               && col.stmts == [u] && (ld.instr == InstLoad || ld.instr == InstArrayIndex)
   if not readOk
     then refuse fg.fnName RuleMalformedIr
            "row reduction body must directly load input[row * cols + col]"
@@ -1007,7 +1007,7 @@ lowerBinaryMap fg nm r = do
   where
     isBodyRead : RegionId -> Ty -> UOpNode -> Bool
     isBodyRead rgn el nd =
-      nd.home == rgn && nd.ty == el && (nd.instr == InstLoad LoadBorrow || nd.instr == InstArrayIndex)
+      nd.home == rgn && nd.ty == el && (nd.instr == InstLoad || nd.instr == InstArrayIndex)
 
     validStmts : UOpNode -> UOpNode -> UOpId -> List UOpId -> Bool
     validStmts a b stId stmts =

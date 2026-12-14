@@ -77,7 +77,7 @@ barrierAlwaysKept _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
 partialValue : Instruction -> Bool
 partialValue (InstField _ _ _) = True
 partialValue (InstCast _) = True
-partialValue (InstLoad _) = True
+partialValue InstLoad = True
 partialValue (InstAlu op) = aluRequiresNonZero op
 partialValue _ = False
 

@@ -8,8 +8,8 @@
 
 use r2i_contract::native::{Call, Entry, Transport};
 use r2i_contract::{
-    HostKind, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, ParamContract, Refusal, ReturnContract,
-    ScalarTy, SealedContract, VerifiedOperation,
+    HostKind, NativeDescriptor, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
+    VerifiedOperation,
 };
 use std::fmt::Write as _;
 mod owner;
@@ -55,26 +55,14 @@ pub fn generate_chez_package(
     }))
 }
 
-/// Both runtime hosts use the same measured leaf functions. The Chez
-/// transport supplies the space occupied by the native buffer header.
+/// Both runtime hosts pass the payload address and its measured extent.
 pub fn generate_runtime_package(
     contract: &SealedContract,
     leaves: &[NativeDescriptor],
     host: HostKind,
 ) -> GeneratedIdrisPackage {
     let hosted = host == HostKind::StockChez;
-    let offset = if hosted {
-        NATIVE_BUFFER_HEADER_BYTES
-    } else {
-        0
-    };
     package(contract, if hosted { "Chez" } else { "Native" }, |s| {
-        if hosted && (needs_sized_buffers(contract) || needs_utf8_buf_helper(contract)) {
-            let _ = writeln!(
-                s,
-                "%foreign \"scheme,chez:(lambda (src n) (let ((b (make-bytevector (+ {offset} n)))) (bytevector-copy! src 0 b {offset} n) b))\"\nwithHeader : Buffer -> Int64 -> Buffer\n"
-            );
-        }
         for leaf in leaves {
             let prim = leaf.primitive();
             let ret = leaf.output().idris();
@@ -90,38 +78,16 @@ pub fn generate_runtime_package(
                         "%foreign \"scheme,chez:(lambda (key out n) (dynamic-wind (lambda () (lock-object out)) (lambda () ((foreign-procedure __collect_safe \\\"{symbol}\\\" (unsigned-64 u8* integer-64) unsigned-64) key out n)) (lambda () (unlock-object out))))\"\n{prim} : {sig}PrimIO {ret}\n"
                     );
                 } else {
-                    let wrap = !leaf.entry.writes_receipt()
-                        && args.iter().any(|a| matches!(a, Transport::Buffer));
-                    let name = if wrap {
-                        format!("linked_{prim}")
-                    } else {
-                        prim.clone()
-                    };
                     let _ = writeln!(
                         s,
-                        "%foreign \"C:{symbol},libidris2_support\"\n{name} : {sig}PrimIO {ret}\n"
+                        "%foreign \"C:{symbol},libidris2_support\"\n{prim} : {sig}PrimIO {ret}\n"
                     );
-                    if wrap {
-                        let pat: String = (0..args.len()).map(|i| format!(" a{i}")).collect();
-                        let params: String = args
-                            .iter()
-                            .enumerate()
-                            .map(|(i, t)| match t {
-                                Transport::Buffer => format!(" (withHeader a{i} a{})", i + 1),
-                                _ => format!(" a{i}"),
-                            })
-                            .collect();
-                        let _ = writeln!(
-                            s,
-                            "{prim} : {sig}PrimIO {ret}\n{prim}{pat} = {name}{params}\n"
-                        );
-                    }
                 }
             } else {
                 let _ = writeln!(s, "%extern {prim} : {sig}PrimIO {ret}\n");
             }
         }
-        owner::emit(s, contract, offset);
+        owner::emit(s, contract);
     })
 }
 

@@ -49,6 +49,7 @@ field fn TBool = Right Bit
 field fn (TInt w _) = Right (Word w)
 field fn TF64 = Right Real64
 field fn TStr = Right Text
+field fn TBuffer = Right Bytes
 field fn t = refuse fn ("unsupported wire type " ++ show t)
 
 payloadTy : String -> WireTag -> Either String Ty
@@ -65,6 +66,7 @@ payloadTy fn WBits32 = Right (TInt W32 Unsigned)
 payloadTy fn WBits64 = Right (TInt W64 Unsigned)
 payloadTy fn WDouble = Right TF64
 payloadTy fn WString = Right TStr
+payloadTy fn WBytes = Right TBuffer
 payloadTy fn _ = refuse fn "composite wire type"
 
 -- A library and its compiled bodies cross the filesystem together.
@@ -82,15 +84,6 @@ decodeLibrary hw bs = do
   pure (contract, source, m)
 
 checkField : LayoutTable -> String -> WireShape -> Ty -> Either String Field
-checkField tbl fn (Primitive WBytes) (TSum sid) = do
-  let mismatch = "expected a Data.Buffer.Buffer cell"
-  Just si <- pure (findSum sid tbl) | Nothing => refuse fn mismatch
-  SLSingle <- pure si.repr | _ => refuse fn mismatch
-  [ctor] <- pure si.ctors | _ => refuse fn mismatch
-  [raw, size] <- pure (ctorFields ctor) | _ => refuse fn mismatch
-  if ctorTotalBytes ctor == 24 && raw.logicalIdx == 0 && raw.ty == TBuffer && raw.byteOffset == 8 &&
-       size.logicalIdx == 1 && size.ty == TInt W64 Signed && size.byteOffset == 16
-    then Right Bytes else refuse fn mismatch
 checkField tbl fn (Primitive tag) ty = do
   expected <- payloadTy fn tag
   if ty == expected then field fn ty
@@ -152,7 +145,7 @@ checkNode fn n = case n.instr of
                            SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
                            SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
                            SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
-                           SymArenaOpen, SymArenaClose, SymMemrefCopy, SymIoArrayLen,
+                           SymArenaOpen, SymArenaClose, SymMemrefCopy,
                            SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
                    then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
       Nothing => refuse fn ("unknown runtime primitive " ++ nm)
@@ -160,7 +153,6 @@ checkNode fn n = case n.instr of
   _ => case n.ty of
     TChar => Right ()
     TBig => Right ()
-    TBuffer => Right ()
     TIOArray _ => Right ()
     TIORef _ => Right ()
     TArray _ _ => Right ()

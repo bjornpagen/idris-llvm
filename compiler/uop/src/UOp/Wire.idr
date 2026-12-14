@@ -27,7 +27,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 5
+wireVersion = 6
 
 public export
 uirMagic : List Bits8
@@ -508,8 +508,8 @@ encodeFields (InstArrayView rk)     = encodeNat rk
 encodeFields (InstRange ax r)       = axisKindCode ax :: encodeNat r
 encodeFields (InstReduce ac r)      = acOpCode ac.operation :: encodeNat r
 encodeFields (InstAlloc ak)         = [allocKindCode ak]
-encodeFields (InstLoad lm)          = [loadModeCode lm]
-encodeFields (InstStore sm)         = [storeModeCode sm]
+encodeFields InstLoad = []
+encodeFields InstStore = []
 encodeFields (InstArrayUpdate r)    = encodeNat r
 encodeFields (InstDrop dk)          = [dropKindCode dk]
 encodeFields (InstReuse s c m)      = encodeNat s ++ encodeNat c ++ encodeBits64LE m
@@ -577,8 +577,8 @@ decodeFields t op rest = case op of
         Just step => Right (InstReduce step r, r2)
         Nothing => Left "invalid reduction combiner for accumulator"
     OpAlloc => bindE (decodeTag "alloc" allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
-    OpLoad => bindE (decodeTag "load" loadModeFromCode rest) $ \(lm, r1) => Right (InstLoad lm, r1)
-    OpStore => bindE (decodeTag "store" storeModeFromCode rest) $ \(sm, r1) => Right (InstStore sm, r1)
+    OpLoad => Right (InstLoad, rest)
+    OpStore => Right (InstStore, rest)
     OpArrayUpdate => bindE (decodeNat rest) $ \(r, r1) => Right (InstArrayUpdate r, r1)
     OpDrop => bindE (decodeTag "drop" dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
     OpReuse =>

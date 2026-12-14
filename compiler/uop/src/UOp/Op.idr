@@ -1643,7 +1643,6 @@ allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
   (AllocBuffer, TBuffer) => True
   (AllocIORef, TIORef _) => True
   (AllocIOArray, TIOArray _) => True
-  (AllocLocal, TBuffer) => True
   (AllocBuffer, _) => False
   (AllocIORef, _) => False
   (AllocIOArray, _) => False
@@ -1756,54 +1755,12 @@ public export
 Show MemScope where
   show = memScopeName
 
+-- The immutable extent precedes the payload on these mutable objects.
 public export
-data LoadMode = LoadBorrow | LoadMaybeCell | LoadUnalignedBytes
-
-public export
-loadModeCode : LoadMode -> Bits8
-loadModeCode LoadBorrow         = 0
-loadModeCode LoadMaybeCell      = 1
-loadModeCode LoadUnalignedBytes = 2
-
-public export
-loadModeFromCode : Bits8 -> Maybe LoadMode
-loadModeFromCode 0 = Just LoadBorrow
-loadModeFromCode 1 = Just LoadMaybeCell
-loadModeFromCode 2 = Just LoadUnalignedBytes
-loadModeFromCode _ = Nothing
-
-public export
-Eq LoadMode where
-  a == b = loadModeCode a == loadModeCode b
-
-public export
-loadModeName : LoadMode -> String
-loadModeName LoadBorrow         = "borrow"
-loadModeName LoadMaybeCell      = "maybe_cell"
-loadModeName LoadUnalignedBytes = "unaligned"
-
-public export
-data StoreMode = StoreRaw | StoreUnalignedBytes
-
-public export
-storeModeCode : StoreMode -> Bits8
-storeModeCode StoreRaw            = 0
-storeModeCode StoreUnalignedBytes = 1
-
-public export
-storeModeFromCode : Bits8 -> Maybe StoreMode
-storeModeFromCode 0 = Just StoreRaw
-storeModeFromCode 1 = Just StoreUnalignedBytes
-storeModeFromCode _ = Nothing
-
-public export
-Eq StoreMode where
-  a == b = storeModeCode a == storeModeCode b
-
-public export
-storeModeName : StoreMode -> String
-storeModeName StoreRaw            = "raw"
-storeModeName StoreUnalignedBytes = "unaligned"
+hasStoredExtent : Ty -> Bool
+hasStoredExtent TBuffer = True
+hasStoredExtent (TIOArray _) = True
+hasStoredExtent _ = False
 
 public export
 data DropKind

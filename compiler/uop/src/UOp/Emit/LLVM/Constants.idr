@@ -66,15 +66,14 @@ isObjectArrayTy _              = False
 public export
 arrayHeaderBytes : Ty -> Nat
 arrayHeaderBytes (TArray rank _) = denseArrayHeader rank
-arrayHeaderBytes (TIOArray _) = 16
-arrayHeaderBytes ty           = if isObjectArrayTy ty then 16 else 8
+arrayHeaderBytes ty = if hasStoredExtent ty || isObjectArrayTy ty then 16 else 8
 
 public export
 ptrFactsFor : LayoutTable -> Ty -> PtrFacts
 ptrFactsFor lays ty = case ty of
   TStr         => MkPtrFacts True 8 24
   TMemo _      => MkPtrFacts True 8 24
-  TBuffer      => MkPtrFacts True 8 8
+  TBuffer      => MkPtrFacts True 8 (arrayHeaderBytes TBuffer)
   TIOArray _   => MkPtrFacts True 8 16
   TIORef el    => MkPtrFacts True 8 (8 + tyLayoutSize lays el)
   TArray _ el  => MkPtrFacts True (max (alignBytes (tyLayoutAlign lays el)) 1) 0

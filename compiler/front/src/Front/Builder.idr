@@ -616,24 +616,31 @@ export
 emitLoadRef : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitLoadRef loc ref b = do
   Just (TIORef ty) <- pure (tyOfNode b ref) | _ => Left (badOperand loc "expected a reference")
-  access loc (InstLoad LoadBorrow) ty [ref] b
+  access loc InstLoad ty [ref] b
+
+export
+emitExtent : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitExtent loc obj b = do
+  unless (maybe False hasStoredExtent (tyOfNode b obj)) $
+    Left (badOperand loc "expected a buffer or IO array with a stored extent")
+  access loc InstLoad ti64 [obj] b
 
 export
 emitLoadBytes : Loc -> Ty -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitLoadBytes loc ty buf off = access loc (InstLoad LoadUnalignedBytes) ty [buf, off]
+emitLoadBytes loc ty buf off = access loc InstLoad ty [buf, off]
 
 export
 emitStoreRef : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitStoreRef loc ref val = access loc (InstStore StoreRaw) TUnit [ref, val]
+emitStoreRef loc ref val = access loc InstStore TUnit [ref, val]
 
 export
 emitStoreBytes : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitStoreBytes loc buf off val = access loc (InstStore StoreUnalignedBytes) TUnit [buf, off, val]
+emitStoreBytes loc buf off val = access loc InstStore TUnit [buf, off, val]
 
 ||| Initialization loops use the same extent for allocation and iteration.
 export
 emitArrayFill : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitArrayFill loc arr idx val = access loc (InstStore StoreRaw) TUnit [arr, idx, val]
+emitArrayFill loc arr idx val = access loc InstStore TUnit [arr, idx, val]
 
 ||| A checked operation cannot carry its guarded offset into another region
 ||| or supply a different backing array for a subsequent store.
@@ -644,9 +651,9 @@ export
 emitArrayAccess : Loc -> UOpId -> UOpId -> ArrayAccess -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitArrayAccess loc arr i op b = do
   Just (TIOArray ty) <- pure (tyOfNode b arr) | _ => Left (badOperand loc "expected an IO array")
-  (len, b1) <- emitBuiltin loc SymIoArrayLen [arr] b
+  (len, b1) <- emitExtent loc arr b
   let check = \idx => emitGuardVal GuardInBounds CrashIndexOutOfBounds loc idx [len]
-      load = \idx => access loc (InstLoad LoadBorrow) ty [arr, idx]
+      load = \idx => access loc InstLoad ty [arr, idx]
   (x, b2) <- check i b1
   case op of
     ReadSlot => load x b2

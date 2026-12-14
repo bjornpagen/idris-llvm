@@ -25,68 +25,62 @@ import UOp.Types
 %default covering
 
 export
-bufCheckRange : CtorInfo -> Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, UOpId, FnBuilder)
-bufCheckRange ci loc bu off len b0 = do
-  (raw, b1) <- emitField loc ci 0 bu b0
-  (sz, b2)  <- emitField loc ci 1 bu b1
-  (okO, b3) <- emitGuardVal GuardInRange CrashByteRangeOutsideBuffer loc off [len, sz] b2
-  Right (raw, okO, b3)
+bufCheckRange : Loc -> UOpId -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+bufCheckRange loc bu off len b0 = do
+  (sz, b1) <- emitExtent loc bu b0
+  emitGuardVal GuardInRange CrashByteRangeOutsideBuffer loc off [len, sz] b1
 
-bufCheckFixed : CtorInfo -> Loc -> UOpId -> UOpId -> Integer -> FnBuilder -> Either FrontErr (UOpId, UOpId, FnBuilder)
-bufCheckFixed ci loc bu off nBytes b0 =
+bufCheckFixed : Loc -> UOpId -> UOpId -> Integer -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+bufCheckFixed loc bu off nBytes b0 =
   let (cnt, b1) = emitConst (CBits W64 Signed nBytes) b0
-  in bufCheckRange ci loc bu off cnt b1
+  in bufCheckRange loc bu off cnt b1
 
 public export
 lowerBufHook : LowerCallbacks -> FC -> BufHook -> List (Term vars) ->
                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerBufHook cb fc hook args lenv expTy b0 =
-  bindL ensureBufCtor $ \ci => do
+lowerBufHook cb fc hook args lenv expTy b0 = do
     st <- get LSt
     let loc = crashLoc st fc
-        bt  = TSum ci.ctorSum
     case (hook, args) of
       (BufSize, bTm :: _) =>
-        bindL (cb.cbLowerExpr fc lenv bTm bt b0) $ \(bUid, b1) =>
-          pure (emitField loc ci 1 bUid b1)
+        bindL (cb.cbLowerExpr fc lenv bTm TBuffer b0) $ \(bUid, b1) =>
+          pure (emitExtent loc bUid b1)
       (BufNew, szTm :: rest) =>
         lowerWithIOVect cb fc lenv [(szTm, ti64)] (not (isNil rest)) expTy
-          (\[s], b => do
-            (raw, ba) <- emitAllocStmt loc s TBuffer b
-            emitCon loc ci [raw, s] ba) b0
+          (\[s], b => emitAllocStmt loc s TBuffer b) b0
       (BufGet k, bTm :: oTm :: rest) =>
         let rawTy = case k of BSByte => TInt W8 Unsigned; _ => bufScalarTy k in
-        lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(bTm, TBuffer), (oTm, ti64)] (not (isNil rest)) expTy
           (\[bu, off], b => do
-            (raw, okO, ba) <- bufCheckFixed ci loc bu off (cast (bufScalarBytes k)) b
-            (val, bb) <- emitLoadBytes loc rawTy raw okO ba
+            (okO, ba) <- bufCheckFixed loc bu off (cast (bufScalarBytes k)) b
+            (val, bb) <- emitLoadBytes loc rawTy bu okO ba
             case k of BSByte => emitIntConvert loc W64 Signed val bb; _ => Right (val, bb)) b0
       (BufSet k, bTm :: oTm :: vTm :: rest) =>
-        lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64), (vTm, bufScalarTy k)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(bTm, TBuffer), (oTm, ti64), (vTm, bufScalarTy k)] (not (isNil rest)) expTy
           (\[bu, off, vu], b => do
-            (raw, okO, ba) <- bufCheckFixed ci loc bu off (cast (bufScalarBytes k)) b
+            (okO, ba) <- bufCheckFixed loc bu off (cast (bufScalarBytes k)) b
             (stV, bb) <- case k of BSByte => emitIntConvert loc W8 Unsigned vu ba; _ => Right (vu, ba)
-            emitStoreBytes loc raw okO stV bb) b0
+            emitStoreBytes loc bu okO stV bb) b0
       (BufCopy, sTm :: soTm :: lenTm :: dTm :: doTm :: rest) =>
-        lowerWithIOVect cb fc lenv [(sTm, bt), (soTm, ti64), (lenTm, ti64), (dTm, bt), (doTm, ti64)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(sTm, TBuffer), (soTm, ti64), (lenTm, ti64), (dTm, TBuffer), (doTm, ti64)] (not (isNil rest)) expTy
           (\[su, so, ln, du, dOff], b => do
-            (sRaw, okSo, ba) <- bufCheckRange ci loc su so ln b
-            (dRaw, okDo, bb) <- bufCheckRange ci loc du dOff ln ba
-            emitBuiltin loc SymIoBufferCopy [sRaw, okSo, ln, dRaw, okDo] bb) b0
+            (okSo, ba) <- bufCheckRange loc su so ln b
+            (okDo, bb) <- bufCheckRange loc du dOff ln ba
+            emitBuiltin loc SymIoBufferCopy [su, okSo, ln, du, okDo] bb) b0
       (BufSetString, bTm :: oTm :: sTm :: rest) =>
-        lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64), (sTm, TStr)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(bTm, TBuffer), (oTm, ti64), (sTm, TStr)] (not (isNil rest)) expTy
           (\[bu, off, su], b => do
             (blen, ba) <- emitBuiltin loc SymStrBytesLength [su] b
-            (raw, okO, bb) <- bufCheckRange ci loc bu off blen ba
-            emitBuiltin loc SymIoBufferSetString [raw, okO, su] bb) b0
+            (okO, bb) <- bufCheckRange loc bu off blen ba
+            emitBuiltin loc SymIoBufferSetString [bu, okO, su] bb) b0
       (BufGetString, bTm :: oTm :: lTm :: rest) =>
-        lowerWithIOVect cb fc lenv [(bTm, bt), (oTm, ti64), (lTm, ti64)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(bTm, TBuffer), (oTm, ti64), (lTm, ti64)] (not (isNil rest)) expTy
           (\[bu, off, ln], b => do
-            (raw, okO, ba) <- bufCheckRange ci loc bu off ln b
-            emitBuiltin loc SymIoBufferGetString [raw, okO, ln] ba) b0
+            (okO, ba) <- bufCheckRange loc bu off ln b
+            emitBuiltin loc SymIoBufferGetString [bu, okO, ln] ba) b0
       (BufFileIO sym, hTm :: bTm :: oTm :: mTm :: rest) =>
-        lowerWithIOVect cb fc lenv [(hTm, ti64), (bTm, bt), (oTm, ti64), (mTm, ti64)] (not (isNil rest)) expTy
+        lowerWithIOVect cb fc lenv [(hTm, ti64), (bTm, TBuffer), (oTm, ti64), (mTm, ti64)] (not (isNil rest)) expTy
           (\[hu, bu, off, mu], b => do
-            (raw, okO, ba) <- bufCheckRange ci loc bu off mu b
-            emitBuiltin loc sym [hu, raw, okO, mu] ba) b0
+            (okO, ba) <- bufCheckRange loc bu off mu b
+            emitBuiltin loc sym [hu, bu, okO, mu] ba) b0
       _ => failE (refuse RefPrimitive fc "buffer primitive received unexpected arity" "use Data.Buffer")

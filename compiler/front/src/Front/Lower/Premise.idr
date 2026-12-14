@@ -35,7 +35,7 @@ Vertex = (Nat, Maybe UOpId)
 
 -- Stored content does not justify an array's extent. An element recovers
 -- its own evidence only when it is loaded.
-data Route = Copy Vertex | StoreAt Vertex | LoadFrom Vertex | TagOf Vertex
+data Route = Copy Vertex | StoreAt Vertex | LoadFrom Vertex | MetadataOf Vertex
 
 Edges : Type
 Edges = SortedMap Vertex (List Route)
@@ -81,9 +81,10 @@ covering
 routes : Callers -> SortedMap Nat RegionNode -> Nat -> FnGraph -> Edges -> Edges
 routes callers roots fn fg start =
   let regions = fromList (map (\r => (r.rgnId, r)) fg.regions)
+      extents = foldDefinitions (\s, u, t => if hasStoredExtent t then Seen.insert u s else s) Seen.empty fg
       exits = fromMaybe [] (lookup fn callers)
       edges = foldl (\acc, v => link (fn, Nothing) v acc) start exits
-   in foldl (add regions) edges fg.nodes
+   in foldl (add regions extents) edges fg.nodes
   where
     here : UOpId -> Vertex
     here i = (fn, Just i)
@@ -106,8 +107,8 @@ routes callers roots fn fg start =
       Just r => link src (here r.term) acc
       Nothing => acc
 
-    add : SortedMap RegionId RegionNode -> Edges -> UOpNode -> Edges
-    add regions acc nd =
+    add : SortedMap RegionId RegionNode -> SortedSet UOpId -> Edges -> UOpNode -> Edges
+    add regions extents acc nd =
       let out = here nd.nodeId
           result : Vertex = (fn, Nothing)
        in case nd.instr of
@@ -127,13 +128,15 @@ routes callers roots fn fg start =
            Nothing => acc
            Just r => forward nd.src fn r.params (link out (here r.term) acc)
          InstTag => case nd.src of
-           [v] => insertWith (++) (here v) [TagOf out] acc
+           [v] => insertWith (++) (here v) [MetadataOf out] acc
            _ => acc
-         InstStore _ => case nd.src of
+         InstStore => case nd.src of
            [arr, _, val] => insertWith (++) (here val) [StoreAt (here arr)] acc
            _ => acc
-         InstLoad _ => case nd.src of
-           arr :: _ => insertWith (++) (here arr) [LoadFrom out] acc
+         InstLoad => case nd.src of
+           [arr, _] => insertWith (++) (here arr) [LoadFrom out] acc
+           [obj] => let route = if Seen.contains obj extents then MetadataOf else LoadFrom
+                    in insertWith (++) (here obj) [route out] acc
            _ => acc
          InstGuard GuardInBounds _ _ => acc
          _ => connect nd.src out acc
@@ -145,8 +148,8 @@ Marks = SortedMap Vertex (Maybe Origin)
 
 step : Maybe Origin -> Route -> Maybe (Vertex, Maybe Origin)
 step tag (Copy v) = Just (v, tag)
-step (Just (Stored _)) (TagOf _) = Nothing
-step tag (TagOf v) = Just (v, tag)
+step (Just (Stored _)) (MetadataOf _) = Nothing
+step tag (MetadataOf v) = Just (v, tag)
 step tag (StoreAt v) = Just (v, map Stored tag)
 step (Just (Stored src)) (LoadFrom v) = Just (v, Just src)
 step Nothing (LoadFrom v) = Just (v, Nothing)

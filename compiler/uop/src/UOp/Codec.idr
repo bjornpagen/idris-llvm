@@ -93,8 +93,8 @@ showOperands (InstArrayView rk) = " rank=" ++ show rk
 showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r
 showOperands (InstReduce step r) = " ." ++ acOpName step.operation ++ " r" ++ show r
 showOperands (InstAlloc ak) = " ." ++ allocKindName ak
-showOperands (InstLoad lm) = " ." ++ loadModeName lm
-showOperands (InstStore sm) = " ." ++ storeModeName sm
+showOperands InstLoad = ""
+showOperands InstStore = ""
 showOperands (InstArrayUpdate r) = " r" ++ show r
 showOperands (InstDrop dk) = " ." ++ dropKindName dk
 showOperands (InstReuse sid cid mask) = " sum#" ++ show sid ++ ".c" ++ show cid ++ " mask=" ++ show mask

@@ -282,11 +282,11 @@ emitBoolAnd r a b = do
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] (InstLoad LoadBorrow)
+emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] InstLoad
 
 export
 emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] (InstStore StoreRaw)
+emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] InstStore
 
 export
 emitRange : AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId

@@ -1108,7 +1108,7 @@ mutual
                      let (a, h1) = allocArray (replicate (cast sn) (VBits W64 Signed 0)) h
                      in evalStmts fuel prog fg rest (setVal nd (VArray a LinearStorage) env1) h1
               Right _ => Left (OutFault (FaultTypeError "alloc expects i64 count") h)
-          InstLoad _ =>
+          InstLoad =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VArray a LinearStorage, VBits W64 Signed idx], env1) =>
@@ -1128,7 +1128,7 @@ mutual
                   Just (ArrLive _ (SlotVal v :: _)) => evalStmts fuel prog fg rest (setVal nd v env1) h
                   _ => Left (OutFault (FaultUseAfterFree a) h)
               Right _ => Left (OutFault (FaultTypeError "load expects mutable target") h)
-          InstStore _ =>
+          InstStore =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VArray a LinearStorage, VBits W64 Signed idx, val], env1) =>

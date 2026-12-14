@@ -1251,7 +1251,7 @@ indexSupply demands names links f = do
   forEachST f.nodes $ \n => do
     let retained = case n.instr of
           InstDup => n.src
-          InstStore _ => n.src
+          InstStore => n.src
           InstExtCall _ _ => n.src
           _ => aliases n
     forEachST retained (expose (n.op == OpDup) n.home)

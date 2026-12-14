@@ -472,7 +472,7 @@ pub fn imports(
                 | (u8::from(f.has_tail_call) << 2),
         );
     }
-    let mut out = b"R2I\x03".to_vec();
+    let mut out = b"R2I\x04".to_vec();
     text(&mut out, &contract.target.llvm_target);
     text(&mut out, &contract.contract_sha256);
     text(&mut out, archive);

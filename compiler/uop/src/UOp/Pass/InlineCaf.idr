@@ -107,8 +107,7 @@ checkTableUses escaped calls fg = do
   where
     readsSlot : UOpNode -> Bool
     readsSlot nd = case nd.instr of
-      InstLoad _ => True
-      InstExtCall sid nm => case resolveBuiltinSym sid nm of Just SymIoArrayLen => True; _ => False
+      InstLoad => True
       _ => False
 
 isLoopKind : RegionKind -> Bool

@@ -732,7 +732,7 @@ charge l before n = do
         (InstHole _, _) => Right (produce stable)
         (InstFrameOp FrameFieldLoad _, _) =>
           if l.charges n.ty then Right (receive l u stable) else Right stable
-        (InstLoad _, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
+        (InstLoad, _) => Right ({freshLoad := if l.charges n.ty then Just u else Nothing} stable)
         (InstArrayBuild _ _, _) => Right (produce stable)
         (InstAlloc _, _) => Right (produce stable)
         (InstCast _, _) => Right (if n.ty == TBig then produce stable else stable)

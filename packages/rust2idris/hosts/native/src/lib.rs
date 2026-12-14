@@ -7,7 +7,7 @@
 use r2i_cargo::AdapterBuild;
 use r2i_contract::native::{Leaf, imports};
 use r2i_contract::{
-    EffectProfile, MemAccess, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, Refusal, RefusalReason,
+    EffectProfile, MemAccess, NativeDescriptor, Refusal, RefusalReason,
     WrapperVerifyReport,
 };
 use r2i_rust::{generate_native_leaf_crate, generate_native_staticlib_crate};
@@ -118,7 +118,6 @@ pub fn build_native_artifacts(
                 mem_access: MemAccess::MemWrite,
                 can_hash_cons: false,
                 captures_pointers: true,
-                buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,
                 target_llvm: contract.target.llvm_target.clone(),
                 target_data_layout: contract.target.data_layout.clone(),
                 local_frame,

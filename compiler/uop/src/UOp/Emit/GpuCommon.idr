@@ -1253,7 +1253,7 @@ footprints fg ig root scratch written launch partitioned =
       Just (rid, _, _) => if rid == fg.root then Point <$> value u
                           else Sweep <$> (SM.lookup rid counts >>= value)
       _ => case findNodeM ig u of
-        Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, _] (InstLoad LoadBorrow)) =>
+        Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, _] InstLoad) =>
           Gather <$> rootSlotM ig root Borrow src
         _ => Point <$> value u
 
@@ -1289,8 +1289,8 @@ footprints fg ig root scratch written launch partitioned =
     plan : SM.SortedMap RegionId UOpId -> UOpNode -> Maybe Footprint
     plan counts n = case (n.instr, n.src) of
       (InstArrayIndex, buf :: ix) => need (immutable counts buf ix)
-      (InstLoad _, [buf, ix]) => need (linear counts buf ix)
-      (InstStore _, [buf, ix, _]) =>
+      (InstLoad, [buf, ix]) => need (linear counts buf ix)
+      (InstStore, [buf, ix, _]) =>
         if partitioned && isJust (rootSlotM ig root Unique buf) then Nothing
         else need (linear counts buf ix)
       _ => Nothing
@@ -1316,7 +1316,7 @@ readOnlyStep ig root rid u = do
   n <- findNodeM ig u
   guard (n.home == rid)
   case (n.instr, n.src) of
-    (InstLoad LoadBorrow, [buf, _]) => map (const ()) (rootSlotM ig root Borrow buf)
+    (InstLoad, [buf, _]) => map (const ()) (rootSlotM ig root Borrow buf)
     (InstArrayView _, _) => borrowed u
     (InstArrayIndex, buf :: _) => borrowed buf
     _ => guard (opRole n.op == RolePure)
@@ -1328,7 +1328,7 @@ rowPost : IndexedGraph -> RegionNode -> RegionId -> (UOpId -> Bool) -> UOpId -> 
 rowPost ig root rid owns u = do
   n <- findNodeM ig u
   case (n.instr, n.src) of
-    (InstStore StoreRaw, [buf, ix, _]) => do
+    (InstStore, [buf, ix, _]) => do
       guard (n.home == rid && owns ix)
       map (const ()) (rootSlotM ig root Unique buf)
     _ => readOnlyStep ig root rid u
@@ -1778,7 +1778,7 @@ extractGpuKernelFromFn kernel = do
                  Maybe (SM.SortedMap Nat OutputWrites)
     writeSlots _ _ acc [] = Just acc
     writeSlots ig root acc (n :: ns) = case n.instr of
-      InstStore _ => do
+      InstStore => do
         [buf, ix, _] <- pure n.src | _ => Nothing
         case map (.instr) (findNodeM ig buf) of
           Just (InstAlloc _) => writeSlots ig root acc ns

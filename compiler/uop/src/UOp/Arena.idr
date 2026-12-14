@@ -58,8 +58,8 @@ data Instruction : Type where
   InstReduce : ScalarStep -> RegionId -> Instruction
   InstBarrier : MemScope -> Instruction
   InstAlloc : AllocKind -> Instruction
-  InstLoad : LoadMode -> Instruction
-  InstStore : StoreMode -> Instruction
+  InstLoad : Instruction
+  InstStore : Instruction
   InstExchange : MemScope -> CacheHint -> Instruction
   InstArrayUpdate : RegionId -> Instruction
   InstShuffle : ShuffleMode -> Instruction
@@ -99,8 +99,8 @@ instructionOp (InstRange _ _) = OpRange
 instructionOp (InstReduce _ _) = OpReduce
 instructionOp (InstBarrier _) = OpBarrier
 instructionOp (InstAlloc _) = OpAlloc
-instructionOp (InstLoad _) = OpLoad
-instructionOp (InstStore _) = OpStore
+instructionOp InstLoad = OpLoad
+instructionOp InstStore = OpStore
 instructionOp (InstExchange _ _) = OpExchange
 instructionOp (InstArrayUpdate _) = OpArrayUpdate
 instructionOp (InstShuffle _) = OpShuffle
@@ -146,8 +146,8 @@ Eq Instruction where
   InstArrayView a == InstArrayView b = a == b
   InstRange a1 r1 == InstRange a2 r2 = a1 == a2 && r1 == r2
   InstAlloc a == InstAlloc b = a == b
-  InstLoad a == InstLoad b = a == b
-  InstStore a == InstStore b = a == b
+  InstLoad == InstLoad = True
+  InstStore == InstStore = True
   InstArrayUpdate a == InstArrayUpdate b = a == b
   InstDrop a == InstDrop b = a == b
   InstReuse s1 c1 m1 == InstReuse s2 c2 m2 = s1 == s2 && c1 == c2 && m1 == m2
@@ -265,10 +265,10 @@ viewReduction nd = do
 -- The address determines whether an index is present and what it counts.
 -- Byte offsets have no element alignment, even for a word-sized primitive.
 public export
-data BufferAddress a = RefCell a | LinearSlot a a | IOSlot a a | ByteOffset a a
+data BufferAddress a = RefCell a | ExtentOf a | LinearSlot a a | IOSlot a a | ByteOffset a a
 
 public export
-data BufferAction a = ReadCell LoadMode | WriteCell StoreMode a | ExchangeCell MemScope CacheHint a
+data BufferAction a = ReadCell | WriteCell a | ExchangeCell MemScope CacheHint a
 
 export
 record BufferAccess (a : Type) where
@@ -305,16 +305,18 @@ viewBufferAccess ins result args = case args of
   (TIORef t, ref) :: rest => typed (RefCell ref) t rest
   (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
   (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
+  [(t, buf)] => guard (hasStoredExtent t && ins == InstLoad && result == TInt W64 Signed) $>
+                Access (ExtentOf buf) result ReadCell
   (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (ins, rest) of
-    (InstLoad m, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result (ReadCell m)
-    (InstStore m, [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell m v)
+    (InstLoad, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
+    (InstStore, [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
     _ => Nothing
   _ => Nothing
   where
     typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
     typed loc t rest = case (ins, rest) of
-      (InstLoad m, []) => guard (result == t) $> Access loc t (ReadCell m)
-      (InstStore m, [(u, v)]) => guard (result == TUnit && u == t) $> Access loc t (WriteCell m v)
+      (InstLoad, []) => guard (result == t) $> Access loc t ReadCell
+      (InstStore, [(u, v)]) => guard (result == TUnit && u == t) $> Access loc t (WriteCell v)
       (InstExchange sc ch, [(u, v)]) => guard (result == t && u == t) $> Access loc t (ExchangeCell sc ch v)
       _ => Nothing
 
@@ -1021,14 +1023,18 @@ mutual
         (u, st1) = allocNode 0 resTy r us (InstAlloc kind) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad mode elemTy target k) st =
-    let srcs = bufTargetSrcs vEnv target
-        (u, st1) = allocNode 0 elemTy r srcs (InstLoad mode) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtent obj k) st =
+    let (u, st1) = allocNode 0 (TInt W64 Signed) r [lookupVar vEnv obj] InstLoad st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore mode target val k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad elemTy target k) st =
+    let srcs = bufTargetSrcs vEnv target
+        (u, st1) = allocNode 0 elemTy r srcs InstLoad st
+    in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
+
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore target val k) st =
     let srcs = bufTargetSrcs vEnv target ++ [lookupVar vEnv val]
-        (u, st1) = allocNode 0 TUnit r srcs (InstStore mode) st
+        (u, st1) = allocNode 0 TUnit r srcs InstStore st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch a buf idx val k) st =
@@ -2142,8 +2148,8 @@ checkInstruction ph env returns nd tys = do
     InstAlloc kind =>
       if allocTypesOk kind tys nd.ty then Right ()
       else Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
-    InstLoad _ => checkAccess nd tys
-    InstStore _ => checkAccess nd tys
+    InstLoad => checkAccess nd tys
+    InstStore => checkAccess nd tys
     InstExchange _ _ => checkAccess nd tys
     InstArrayUpdate uR => do
       checkChild env nd.home RgnUpdateBody uR
