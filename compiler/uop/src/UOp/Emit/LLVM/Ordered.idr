@@ -115,11 +115,13 @@ dispatch ctx runner = do
   emitCondBr ctx present branch stop
   setInsertPoint ctx branch
   family <- loadAt ctx lI32 piece (pieceOffset FamilyId) 4
-  labels <- traverse (\job => do
+  labels <- mapListST (\job => do
     bb <- mkBB ctx "family"
     pure (job, bb)) (workers ctx.mod.dispatch)
   emitSwitch ctx family bad (map (\(job, bb) => (ci32 (workerABI job).mapId, bb)) labels)
   setInsertPoint ctx bad
+  fail <- declRt ctx.mod "idris_rt_panic" lVoid [] EffDefault True True False
+  _ <- emitCall ctx CCC lVoid fail []
   emitUnreachable ctx
   forEachST labels (\(job, bb) => do
     setInsertPoint ctx bb
