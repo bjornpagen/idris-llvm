@@ -17,7 +17,7 @@ mod readiness;
 use abi::{Action, Direction, Methods};
 use core::{ptr, sync::atomic::{AtomicU64, Ordering}};
 use platform::{Driver, Gate, fatal};
-use progress::Progress;
+use progress::{Activity, Completion, Progress, idris_rt_reactor_activity};
 use queue::{Links, Ring, Timers, LIVE, READY, ROUTE};
 
 type IoResult<T> = Result<T, i32>;
@@ -38,7 +38,6 @@ type Routes = Ring<ROUTE>;
 unsafe extern "C" {
     fn idris_rt_allocate(bytes: usize) -> *mut u8;
     fn idris_rt_release(base: *mut u8);
-    fn idris_rt_reactor_local() -> *mut u8;
     fn idris_rt_reactor_install(endpoint: *mut u8, finish: unsafe extern "C" fn());
 }
 
@@ -56,12 +55,29 @@ enum Phase {
     Ready,
 }
 
+// Only the task that started the operation may consume its result.
+// Suspension lends that right to the owner's completion queue.
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Owner,
+    Task(u64),
+    Suspended(u64),
+}
+
+fn claimant() -> Join {
+    match unsafe { (*idris_rt_reactor_activity()).task } {
+        0 => Join::Owner,
+        task => Join::Task(task),
+    }
+}
+
 struct Slot {
     links: [Links; 3],
     endpoint: *const Endpoint,
     key: u64,
     op: *const u8,
     phase: Phase,
+    join: Join,
     methods: &'static Methods,
     data: *mut u8,
     index: usize,
@@ -83,6 +99,9 @@ struct Owner {
     // futures need scheduler turns or a readiness wait.
     pending: usize,
     ready: Ring<READY>,
+    // Only a terminal operation uses these links for completion. It
+    // has already left the poll queue and cannot become runnable again.
+    completed: Ring<READY>,
     timers: Timers,
     drive: Drive,
     sleeping: bool,
@@ -98,7 +117,7 @@ fn route(key: u64) -> &'static Gate<Routes> {
 }
 
 fn local() -> *mut Endpoint {
-    unsafe { idris_rt_reactor_local().cast() }
+    unsafe { idris_rt_reactor_activity().as_ref() }.map_or(ptr::null_mut(), |a| a.endpoint.cast())
 }
 
 // Only the attached thread can close its own endpoint. No reference
@@ -133,6 +152,15 @@ impl Owner {
         self.ready.remove(slot);
         self.timers.remove(slot);
     }
+
+    fn request(&mut self, slot: *mut Slot) {
+        unsafe {
+            if (*slot).phase == Phase::Running {
+                (*slot).phase = Phase::Draining(Stop::Cancel);
+            }
+        }
+        self.notify(slot);
+    }
 }
 
 // Take the route before the endpoint, never the reverse. Foreign callers
@@ -145,11 +173,10 @@ fn notify(key: u64, cancel: Option<*const u8>) -> IoResult<()> {
                 if (*slot).op != op {
                     return Err(libc::EINVAL);
                 }
-                if (*slot).phase == Phase::Running {
-                    (*slot).phase = Phase::Draining(Stop::Cancel);
-                }
+                owner.request(slot);
+            } else {
+                owner.notify(slot);
             }
-            owner.notify(slot);
             Ok(())
         })
     })
@@ -170,12 +197,13 @@ fn start_owner() -> IoResult<*mut Endpoint> {
     unsafe {
         let endpoint = idris_rt_allocate(size_of::<Endpoint>()).cast::<Endpoint>();
         endpoint.write(Endpoint {
-            progress: Progress { turn, signal },
+            progress: Progress { turn, signal, watch, cancel, completed },
             owner: Gate::new(Owner {
                 driver,
                 live: Ring::EMPTY,
                 pending: 0,
                 ready: Ring::EMPTY,
+                completed: Ring::EMPTY,
                 timers: Timers::EMPTY,
                 drive: Drive::Idle,
                 sleeping: false,
@@ -210,6 +238,11 @@ unsafe extern "C" fn idris_rt_reactor_start(
         Err(error) => return error,
     };
     unsafe {
+        let join = claimant();
+        if let Join::Task(_) = join {
+            let active: *mut Activity = idris_rt_reactor_activity();
+            (*active).live += 1;
+        }
         let slot = idris_rt_allocate(bytes).cast::<Slot>();
         let base = slot.add(1).cast::<u8>();
         let data = base.add(base.addr().wrapping_neg() & methods.alignment_mask);
@@ -222,6 +255,7 @@ unsafe extern "C" fn idris_rt_reactor_start(
             methods,
             data,
             phase: Phase::Running,
+            join,
             index: usize::MAX,
             at: 0,
         });
@@ -262,6 +296,9 @@ unsafe fn pass(endpoint: &Endpoint, count: usize) {
                 owner.unschedule(slot);
                 owner.pending -= 1;
                 (*slot).phase = draining;
+                if matches!((*slot).join, Join::Suspended(_)) {
+                    owner.completed.push(slot);
+                }
                 draining != Phase::Ready
             });
             if cancel {
@@ -269,6 +306,56 @@ unsafe fn pass(endpoint: &Endpoint, count: usize) {
             }
         }
     }
+}
+
+// The scheduler holds the pool gate. Acquire route, then owner, exactly
+// as for a foreign wake. A prior poll may already have won the race.
+unsafe extern "C" fn watch(raw: *const Progress, task: u64, key: u64, abort: bool) -> bool {
+    route(key).with(|routes| unsafe {
+        let Some(slot) = routes.find(key) else { return false };
+        let endpoint = (*slot).endpoint;
+        if !ptr::eq(raw, endpoint.cast()) { return false; }
+        (*endpoint).with(|owner| {
+            if owner.idle().is_err() || (*slot).join != Join::Task(task) { return false; }
+            (*slot).join = Join::Suspended(task);
+            if matches!((*slot).phase, Phase::Ready | Phase::Stopped(_)) {
+                owner.completed.push(slot);
+            } else if abort {
+                owner.request(slot);
+            }
+            true
+        })
+    })
+}
+
+// Cancellation only queues owner-side destruction. A ready result wins
+// unchanged. No timer, socket readiness or additional provider poll is needed.
+unsafe extern "C" fn cancel(task: u64, key: u64) {
+    route(key).with(|routes| unsafe {
+        let Some(slot) = routes.find(key) else { fatal() };
+        (*(*slot).endpoint).with(|owner| {
+            if (*slot).join != Join::Suspended(task) { fatal() }
+            owner.request(slot);
+        });
+    });
+}
+
+// Only the owning pull loop consumes this queue. Check the scope interval
+// before returning a task to a dispatcher sharing the same host thread.
+unsafe extern "C" fn completed(raw: *const Progress, epoch: u64, issued: u32) -> Completion {
+    unsafe { &*raw.cast::<Endpoint>() }.with(|owner| unsafe {
+        let mut slot = owner.completed.head;
+        for _ in 0..owner.completed.len {
+            let Join::Suspended(task) = (*slot).join else { fatal() };
+            if task > epoch && task - epoch <= u64::from(issued) {
+                owner.completed.remove(slot);
+                (*slot).join = Join::Task(task);
+                return Completion { task, key: (*slot).key };
+            }
+            slot = (*slot).links[READY].next;
+        }
+        Completion::default()
+    })
 }
 
 // A scheduler notification may come before the owner reaches wait.
@@ -363,8 +450,41 @@ unsafe fn retire(endpoint: &Endpoint, slot: *mut Slot, phase: Phase, output: *mu
             ((*slot).methods.destroy)((*slot).data, phase == Phase::Ready, output);
         }
         endpoint.with(|owner| owner.live.remove(slot));
+        match (*slot).join {
+            Join::Owner => (),
+            Join::Task(_) => (*idris_rt_reactor_activity()).live -= 1,
+            Join::Suspended(_) => fatal(),
+        }
         idris_rt_release(slot.cast());
     }
+}
+
+// A managed host can raise after starting a provider but before handing
+// its key to the scheduler. Unwind only this activation's live rights.
+// The owner cannot poll concurrently. Unlink each route before dropping
+// either an unfinished future or an initialized, unconsumed output.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_reactor_discard(task: u64) -> bool {
+    let active = unsafe { idris_rt_reactor_activity() };
+    if active.is_null() || task == 0 || unsafe { (*active).task } != task { return false; }
+    if unsafe { (*active).live } == 0 { return true; }
+    let Some(endpoint) = (unsafe { local().as_ref() }) else { return false };
+    let Some((mut slot, count)) = endpoint.with(|owner| {
+        owner.idle().ok()?;
+        owner.drive = Drive::Busy;
+        Some((owner.live.head, owner.live.len))
+    }) else { return false };
+    for _ in 0..count {
+        let (next, phase) = endpoint.with(|_| unsafe {
+            ((*slot).links[LIVE].next, ((*slot).join == Join::Task(task)).then_some((*slot).phase))
+        });
+        if let Some(phase) = phase {
+            unsafe { retire(endpoint, slot, phase, ptr::null_mut()) };
+        }
+        slot = next;
+    }
+    endpoint.with(|owner| owner.drive = Drive::Idle);
+    unsafe { (*active).live == 0 }
 }
 
 #[unsafe(no_mangle)]
@@ -388,6 +508,9 @@ unsafe extern "C" fn idris_rt_reactor_step(
         }
         (*here).with(|owner| {
             owner.idle()?;
+            if (*slot).join != claimant() {
+                return Err(libc::EPERM);
+            }
             owner.drive = Drive::Busy;
             if action == Action::Cancel && (*slot).phase == Phase::Running {
                 (*slot).phase = Phase::Draining(Stop::Cancel);
@@ -408,10 +531,12 @@ unsafe extern "C" fn idris_rt_reactor_step(
             unsafe { retire(endpoint, slot, phase, output) };
             match result {
                 Ok(Phase::Ready) => 1,
-                Ok(Phase::Stopped(Stop::Driver(error))) => -error,
+                Ok(Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error))) => -error,
                 Err(error) => -error,
-                _ if action == Action::Cancel => 0,
-                _ => -libc::ECANCELED,
+                Ok(Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel)) => {
+                    if action == Action::Cancel { 0 } else { -libc::ECANCELED }
+                }
+                Ok(Phase::Running) => fatal(),
             }
         }
     };
@@ -425,7 +550,10 @@ unsafe extern "C" fn shutdown() {
     while let Some((slot, phase)) = endpoint.with(|owner| {
         owner.drive = Drive::Closing;
         let slot = owner.live.head;
-        if slot.is_null() { None } else { Some((slot, unsafe { (*slot).phase })) }
+        if slot.is_null() { return None; }
+        // Detaching a worker cannot substitute for an admitted task's join.
+        if unsafe { (*slot).join } != Join::Owner { fatal() }
+        Some((slot, unsafe { (*slot).phase }))
     }) {
         unsafe { retire(endpoint, slot, phase, ptr::null_mut()) };
     }

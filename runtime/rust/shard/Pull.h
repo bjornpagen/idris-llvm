@@ -44,9 +44,10 @@ typedef struct IdrisRtDescriptor {
   uint32_t family, home, flags, group;
 } IdrisRtDescriptor;
 
-// Reserve all task slots and receipt storage before admitting work. Submit
-// copies a descriptor and returns the unique assigned token. LOCAL fixes its
-// execution shard. Only the executing shard can attach children to a parent.
+// Reserve cumulative task and receipt counts for the entire scope. Only
+// bytes are reusable. Submit copies a descriptor and returns the unique
+// assigned token. LOCAL fixes its execution shard. Only the executing
+// shard can attach children to a parent.
 uint64_t idris_rt_shard_reserve(IdrisRtShard *, uint32_t tasks,
                                 uint32_t receipts, uint64_t bytes);
 uint64_t idris_rt_shard_reserve_groups(IdrisRtShard *, uint32_t tasks,
@@ -66,7 +67,19 @@ bool idris_rt_shard_pull(IdrisRtShard *, IdrisRtDescriptor *, bool wait);
 uint64_t idris_rt_shard_arm(IdrisRtShard *, uint64_t task);
 bool idris_rt_shard_wake(IdrisRtShardRuntime *, uint64_t task, uint64_t arm);
 bool idris_rt_shard_suspend(IdrisRtShard *, uint64_t task, uint64_t arm);
+// Managed dispatchers attach local memory before pulling. A future started
+// by a dynamic task belongs to its generation. Save the continuation before
+// lending its wait. On false the caller still owns the operation. On true
+// pull again and consume the operation's typed receipt on RESUME, even
+// after cancellation. Publication requires all such receipts.
+bool idris_rt_shard_await(IdrisRtShard *, uint64_t task, uint64_t future);
+// Exceptional unwind on the running worker only. Drop every live
+// operation owned by this activation, without touching another task's
+// join rights. Ordinary outcomes use the provider's typed collector.
+bool idris_rt_reactor_discard(uint64_t task);
 bool idris_rt_shard_join_children(IdrisRtShard *, uint64_t task);
+// Lend consumes a fresh receipt even for an empty loan. Repay only after
+// the last reader releases its storage. Adoption alone cannot refund it.
 uint64_t idris_rt_shard_lend(IdrisRtShard *, uint64_t task, uint64_t bytes);
 bool idris_rt_shard_repay(IdrisRtShardRuntime *, uint64_t receipt);
 bool idris_rt_shard_abort(IdrisRtShardRuntime *, uint64_t epoch);

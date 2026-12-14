@@ -8,6 +8,7 @@ import Concurrent.Parallel
 import Data.Nat
 import Data.Nat.Order
 import Control.Relation
+import Decidable.Equality
 
 %default total
 
@@ -82,3 +83,139 @@ export
 0 claimedOnce : (h : Run (Waiting w) (Published u v)) -> claims h = 1
 claimedOnce (Move h) = claimedOnce h
 claimedOnce (Claim h) = cong S (snd (oncePinned h))
+
+namespace Credit
+  ||| Each scope reserves two independent prefixes, one for tasks and
+  ||| one for receipts. The latter records the immutable charge at each
+  ||| index. Task tickets have zero byte charge. Returning either leaves
+  ||| its index spent for the rest of the scope.
+  public export
+  data History : (charge : Nat -> Nat) ->
+                 (limit, totalBytes, issued, available : Nat) -> List Nat -> Type where
+    Reserve : History charge limit totalBytes Z totalBytes []
+    Issue : LT n limit -> History charge limit totalBytes n (charge n + free) live ->
+            History charge limit totalBytes (S n) free (n :: live)
+    Refund : Return key live rest -> History charge limit totalBytes n free live ->
+             History charge limit totalBytes n (charge key + free) rest
+
+  public export
+  0 balance : (Nat -> Nat) -> Nat -> List Nat -> Nat
+  balance charge free [] = free
+  balance charge free (key :: live) = balance charge (charge key + free) live
+
+  0 swap : (x, y, z : Nat) -> x + (y + z) = y + (x + z)
+  swap x y z = trans (plusAssociative x y z)
+    (trans (cong (+ z) (plusCommutative x y)) (sym (plusAssociative y x z)))
+
+  0 restore : (charge : Nat -> Nat) -> (free : Nat) -> Return key live rest ->
+              balance charge free live = balance charge (charge key + free) rest
+  restore _ _ First = Refl
+  restore {key} charge free (Later {other, ys} receipt) =
+    trans (restore charge (charge other + free) receipt)
+          (cong (\n => balance charge n ys) (swap (charge key) (charge other) free))
+
+  ||| Even out-of-order repayments conserve the original byte grant.
+  ||| Once the live set is empty, the free balance is the full grant.
+  export
+  0 conserved : History charge limit totalBytes n free live ->
+                (LTE n limit, Issued n live, balance charge free live = totalBytes)
+  conserved Reserve = (LTEZero, Empty, Refl)
+  conserved (Issue fits prior) =
+    let (_, ledger, exact) = conserved prior in (fits, Older reflexive ledger, exact)
+  conserved (Refund receipt prior) =
+    let (bound, ledger, exact) = conserved prior in
+      (bound, returned ledger receipt, trans (sym (restore _ _ receipt)) exact)
+
+namespace Reactor
+  ||| The task generation includes its admission epoch. A suspended
+  ||| operation keeps its own key even when its slot is recycled.
+  public export
+  Address : Type
+  Address = (Nat, Nat)
+
+  public export
+  data Event = Notify | Resolve | Cancel | BreakDriver | Destroy | Take
+
+  public export
+  data Stage = Dropping | Returned | Taken
+
+  public export
+  data Result = Live | Decided Verdict Stage
+
+  public export
+  retire : Stage -> Event -> Stage
+  retire Dropping Destroy = Returned
+  retire Returned Take = Taken
+  retire phase _ = phase
+
+  ||| Owner events are linearized under one gate. A notification only
+  ||| enables polling. Destruction of a loser precedes the resume.
+  public export
+  advance : Result -> Event -> Result
+  advance Live Resolve = Decided Success Returned
+  advance Live Cancel = Decided Cancelled Dropping
+  advance Live BreakDriver = Decided Failure Dropping
+  advance Live _ = Live
+  advance (Decided v phase) event = Decided v (retire phase event)
+
+  public export
+  deliver : Address -> Result -> (Address, Event) -> Result
+  deliver here state (source, event) = case decEq here source of
+    Yes _ => advance state event
+    No _ => state
+
+  public export
+  drive : Address -> Result -> List (Address, Event) -> Result
+  drive here state [] = state
+  drive here state (event :: rest) = drive here (deliver here state event) rest
+
+  export
+  0 late : (here, old : Address) -> Not (here = old) ->
+           (state : Result) -> (event : Event) -> deliver here state (old, event) = state
+  late here old differ state event with (decEq here old)
+    _ | Yes same = void (differ same)
+    _ | No _ = Refl
+
+  ||| Once either completion, cancellation or a driver fault wins, no
+  ||| subsequent interleaving can change the outcome.
+  export
+  0 stable : (here : Address) -> (phase : Stage) -> (trace : List (Address, Event)) ->
+             (next ** drive here (Decided v phase) trace = Decided v next)
+  stable here phase [] = (phase ** Refl)
+  stable here phase ((source, event) :: rest) with (decEq here source)
+    _ | Yes _ = stable here (retire phase event) rest
+    _ | No _ = stable here phase rest
+
+  export
+  0 final : (here : Address) -> (trace : List (Address, Event)) ->
+            drive here (Decided v Taken) trace = Decided v Taken
+  final here [] = Refl
+  final here ((source, event) :: rest) with (decEq here source)
+    _ | Yes _ = final here rest
+    _ | No _ = final here rest
+
+  ||| Abort does not need another poll. The owner drops the loser, then
+  ||| the original claimant consumes the matching terminal receipt.
+  export
+  0 abortDrains : (here : Address) -> (rest : List (Address, Event)) ->
+                  drive here Live ((here, Cancel) :: (here, Destroy) :: (here, Take) :: rest)
+                    = Decided Cancelled Taken
+  abortDrains here rest with (decEq here here)
+    _ | Yes _ = final here rest
+    _ | No different = void (different Refl)
+
+  ||| A task can discharge a live lease only with the matching typed
+  ||| receipt. Publication uses the empty set, regardless of result.
+  public export
+  data Receipt : Nat -> Address -> Result -> List Nat -> List Nat -> Type where
+    Joined : Return key live rest -> Receipt task (task, key) (Decided v Taken) live rest
+
+  export
+  0 exact : Receipt task address result live rest ->
+            (fst address = task, length live = S (length rest))
+  exact (Joined reservation) = (Refl, cardinality reservation)
+
+  export
+  0 once : Issued next live -> Receipt task address result live rest ->
+           Receipt task address another rest more -> Void
+  once ledger (Joined first) (Joined second) = noRepeat ledger first second

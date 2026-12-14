@@ -119,7 +119,7 @@ pub(crate) unsafe fn initialise(limit: usize) -> bool {
 pub(crate) struct Local {
     pub(super) allocator: *mut c_void,
     pub(crate) frames: crate::frames::Stack,
-    pub(crate) reactor: *mut c_void,
+    pub(crate) activity: crate::start::Activity,
     pub(crate) stack_bytes: usize,
     pub(crate) io: crate::io::Table,
     #[cfg(target_os = "linux")]
@@ -151,7 +151,7 @@ unsafe fn attach() -> Result<(), i32> {
         ctx.write(Local {
             allocator,
             frames: crate::frames::EMPTY,
-            reactor: ptr::null_mut(),
+            activity: crate::start::Activity::default(),
             stack_bytes: 0,
             io: crate::io::Table::EMPTY,
             #[cfg(target_os = "linux")]
