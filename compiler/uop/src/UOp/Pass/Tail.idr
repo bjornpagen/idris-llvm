@@ -381,8 +381,9 @@ selectArmsST arena basis uses returns inventory arity = go Nothing
         Just (prior, arms) =>
           ifST (op == prior) (go (Just (prior, arm :: arms)) rs) (pure Nothing)
 
-finishAccumST : STFnArena s -> AccumOp -> UOpId -> RegionId -> UOpId -> Bool -> ST s UOpId
-finishAccumST arena op state rid val fromCall = do
+finishAccumST : Basis -> STFnArena s -> AccumOp -> UOpId -> RegionId -> UOpId -> Bool -> ST s UOpId
+finishAccumST (ObservedBase _) _ _ state _ _ _ = pure state
+finishAccumST CountedResult arena op state rid val fromCall = do
   nid <- allocFreshNodeIdST arena
   finalId <- appendCheckedNodeST arena (accumNode op nid rid state val)
   whenST (isBigAccum op) $ do
@@ -419,10 +420,7 @@ lowerAccumInFnST basis fg = do
     rewriteTermToJumpST arena arm.term arm.result arm.call.src lp.loopR
     setBitST changed arm.call.home
     setBitST removed arm.call.nodeId)
-  let finish = case basis of
-        CountedResult => finishAccumST arena op lp.loopStateId
-        ObservedBase _ => \_,_,_ => pure lp.loopStateId
-  rewriteStateLoopExitsST arena returns lp (testBitST changed) finish
+  rewriteStateLoopExitsST arena returns lp (testBitST changed) (finishAccumST basis arena op lp.loopStateId)
   result <- compactFnArenaST arena removed
   pure (Just (op, result))
 
