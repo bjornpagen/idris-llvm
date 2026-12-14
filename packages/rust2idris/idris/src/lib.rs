@@ -251,7 +251,8 @@ fn emit_transport_module(
             "%foreign \"C:r2i_res_status,{lib}\"\nprim__resStatus : AnyPtr -> PrimIO Int64\n\n\
              %foreign \"C:r2i_res_len,{lib}\"\nprim__resLen : AnyPtr -> PrimIO Int64\n\n\
              %foreign \"C:r2i_res_copy,{lib}\"\nprim__resCopy : AnyPtr -> Buffer -> Int64 -> PrimIO Int64\n\n\
-             %foreign \"C:r2i_res_scalar_i64,{lib}\"\nprim__resScalarI64 : AnyPtr -> PrimIO Int64\n\n\
+             %foreign \"C:r2i_res_scalar_u64,{lib}\"\nprim__resScalarBits : AnyPtr -> PrimIO Bits64\n\n\
+             %foreign \"C:r2i_res_scalar_f64,{lib}\"\nprim__resScalarDouble : AnyPtr -> PrimIO Double\n\n\
              %foreign \"C:r2i_res_take_handle,{lib}\"\nprim__resTakeHandle : AnyPtr -> PrimIO AnyPtr\n\n\
              %foreign \"C:r2i_res_free,{lib}\"\nprim__resFree : AnyPtr -> PrimIO ()\n"
         );
@@ -269,8 +270,12 @@ resCopy : AnyPtr -> Buffer -> Int64 -> IO Int64
 resCopy p b n = primIO (prim__resCopy p b n)
 
 export
-resScalarI64 : AnyPtr -> IO Int64
-resScalarI64 p = primIO (prim__resScalarI64 p)
+resScalarBits : AnyPtr -> IO Bits64
+resScalarBits p = primIO (prim__resScalarBits p)
+
+export
+resScalarDouble : AnyPtr -> IO Double
+resScalarDouble p = primIO (prim__resScalarDouble p)
 
 export
 resTakeHandle : AnyPtr -> IO AnyPtr
@@ -547,12 +552,23 @@ checkBoundedPrefix {n} bytes k status with (k < S n) proof ok
         s.push_str("maxI64Nat : Nat\nmaxI64Nat = 9223372036854775807\n\n");
     }
 
+    if needs_owned_result_ffi(contract) {
+        s.push_str(
+            r#"resultFailure : AnyPtr -> IO (Either BoundaryError (Either String a))
+resultFailure res = do
+  message <- Transport.extractResultString res
+  Transport.resFree res
+  pure (maybe (Left InvalidExtent) (Right . Left) message)
+
+"#,
+        );
+    }
     if contract.handles.iter().any(|h| h.owner_type.is_none()) {
         s.push_str(
             r#"||| Sealed completion receipt for a rank-2 scoped Rust-owned resource.
 export
 data Closed : (0 r : Type) -> Type -> Type where
-  MkClosed : a -> Closed r a
+  MkClosed : Either BoundaryError a -> Closed r a
 
 "#,
         );
@@ -564,7 +580,7 @@ data Closed : (0 r : Type) -> Type -> Type where
             );
             let _ = writeln!(
                 &mut s,
-                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  _ <- Transport.drop{} ptr\n  pure (MkClosed val)\n",
+                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  status <- Transport.drop{} ptr\n  pure (MkClosed (if status == 0 then Right val else Left NullOwner))\n",
                 h.name, h.name, h.name, h.name, h.name
             );
         }
@@ -842,13 +858,14 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
         }
         ReturnContract::OptionScalar(s) => {
             let _ = writeln!(out, "  r <- {raw_call}");
-            let decode = match s {
-                ScalarTy::Bool => "(r /= 0)",
-                _ => "(cast r)",
+            let (decode, failure) = match s {
+                ScalarTy::Bool => ("(r /= 0)", "InvalidExtent"),
+                ScalarTy::Usize => ("(cast r)", "LengthOverflow"),
+                _ => ("(cast r)", "InvalidExtent"),
             };
             let _ = writeln!(
                 out,
-                "  pure (if r == -1 then Right Nothing else if r < 0 then Left InvalidExtent else Right (Just {decode}))"
+                "  pure (if r == -1 then Right Nothing else if r < 0 then Left {failure} else Right (Just {decode}))"
             );
         }
         ReturnContract::OptionIndex { haystack_param } => {
@@ -869,94 +886,67 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
                 "  pure (checkBoundedPrefix sbuf{input_param} a{count_param} r)"
             );
         }
-        ReturnContract::OwnedCopyBytes { .. } | ReturnContract::OwnedBytes => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mBuf <- Transport.extractResultBuffer res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ case mBuf of\n\
-                 \x20       Just (b, len) => Right (len ** MkSized b)\n\
-                 \x20       Nothing => Left InvalidExtent\n",
-            );
-        }
-        ReturnContract::OwnedString => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mStr <- Transport.extractResultString res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ maybe (Left InvalidExtent) Right mStr\n",
-            );
-        }
-        ReturnContract::ResultOwnedBytes { .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     mBuf <- Transport.extractResultBuffer res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ case mBuf of\n\
-                 \x20       Just (b, len) => Right (Right (len ** MkSized b))\n\
-                 \x20       Nothing => Left InvalidExtent\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)\n",
-            );
-        }
-        ReturnContract::ResultOwnedString { .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     mStr <- Transport.extractResultString res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ maybe (Left InvalidExtent) (Right . Right) mStr\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)\n",
-            );
+        ReturnContract::OwnedCopyBytes { .. }
+        | ReturnContract::OwnedBytes
+        | ReturnContract::ResultOwnedBytes { .. } => emit_result(
+            out,
+            raw_call,
+            "extractResultBuffer",
+            if matches!(ret, ReturnContract::ResultOwnedBytes { .. }) {
+                "maybe (Left InvalidExtent) (\\(buf, len) => Right (Right (len ** MkSized buf))) value"
+            } else {
+                "maybe (Left InvalidExtent) (\\(buf, len) => Right (len ** MkSized buf)) value"
+            },
+            matches!(ret, ReturnContract::ResultOwnedBytes { .. }),
+        ),
+        ReturnContract::OwnedString | ReturnContract::ResultOwnedString { .. } => {
+            let fallible = matches!(ret, ReturnContract::ResultOwnedString { .. });
+            emit_result(
+                out,
+                raw_call,
+                "extractResultString",
+                if fallible {
+                    "maybe (Left InvalidExtent) (Right . Right) value"
+                } else {
+                    "maybe (Left InvalidExtent) Right value"
+                },
+                fallible,
+            )
         }
         ReturnContract::ResultScalar { ok, .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            let conv = match ok {
-                ScalarTy::Bool => "(v /= 0)",
-                _ => "(cast v)",
+            let (read, decode) = match ok {
+                ScalarTy::Bool => ("resScalarBits", "Right (Right (value /= 0))"),
+                ScalarTy::F32 | ScalarTy::F64 => ("resScalarDouble", "Right (Right value)"),
+                ScalarTy::U64 => ("resScalarBits", "Right (Right value)"),
+                _ => ("resScalarBits", "Right (Right (cast value))"),
             };
-            let _ = writeln!(
-                out,
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     v <- Transport.resScalarI64 res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure (Right (Right {conv}))\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)"
-            );
+            emit_result(out, raw_call, read, decode, true)
         }
         ReturnContract::Owner(_)
         | ReturnContract::OpaqueHandle { .. }
         | ReturnContract::ResultOpaqueHandle { .. } => {}
     }
+}
+
+fn emit_result(out: &mut String, call: &str, read: &str, decode: &str, fallible: bool) {
+    let on_error = if fallible {
+        "if st == 1 then resultFailure res else "
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        r#"  res <- {call}
+  st <- Transport.resStatus res
+  if st == 0
+    then do
+      value <- Transport.{read} res
+      Transport.resFree res
+      pure ({decode})
+    else {on_error}do
+      Transport.resFree res
+      pure (Left InvalidExtent)"#
+    );
 }
 
 fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, fallible: bool) {
@@ -967,11 +957,11 @@ fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, falli
     out.push_str(" ptr)\n");
     if fallible {
         out.push_str(
-            "      pure (Right (Right out))\n    else if st == 1\n      then do\n        mErr <- Transport.extractResultString res\n        Transport.resFree res\n        pure (Right (Left (fromMaybe \"rust error\" mErr)))\n      else do Transport.resFree res; pure (Left NullOwner)\n\n",
+            "      pure (map Right out)\n    else if st == 1\n      then resultFailure res\n      else do Transport.resFree res; pure (Left NullOwner)\n\n",
         );
     } else {
         out.push_str(
-            "      pure (Right out)\n    else do Transport.resFree res; pure (Left NullOwner)\n\n",
+            "      pure out\n    else do Transport.resFree res; pure (Left NullOwner)\n\n",
         );
     }
 }
