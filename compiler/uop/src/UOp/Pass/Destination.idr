@@ -1,0 +1,233 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+||| A TRMC destination is a single missing field in a fresh constructor.
+||| Its owner can move up a constructor chain before the next iteration.
+module UOp.Pass.Destination
+
+import Data.Bits
+import Data.Fin
+import Data.List
+import Data.Maybe
+import Data.SortedMap as SM
+import Linear.ST
+import UOp.Arena
+import UOp.ExtSym
+import UOp.Op
+import UOp.Types
+import UOp.Wire
+import UOp.Pass.Demand
+import UOp.Pass.InlineUtil
+import UOp.Pass.Layout
+import UOp.Pass.STTables
+import UOp.Pass.TailLoop
+
+%default total
+
+storedField : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe FieldSlot
+storedField layouts sid cid i ty = do
+  layout <- findSum sid layouts
+  ctor <- findCtor cid layout
+  slot <- findLogicalField i ctor
+  guard (slot.ty == ty && slot.byteSize /= 0)
+  pure slot
+
+-- An unchanged reuse field does not receive its operand. It cannot carry
+-- a newly constructed child, even when their types and sizes agree.
+export
+enclosingField : LayoutTable -> UOpNode -> UOpNode -> Maybe Nat
+enclosingField layouts cell child = do
+  (sid, cid, skip, fields) <- case (cell.instr, cell.src) of
+    (InstCon s c 0, fs) => Just (s, c, the Bits64 0, fs)
+    (InstReuse s c mask, _ :: fs) => Just (s, c, mask, fs)
+    _ => Nothing
+  guard (cell.ty == TSum sid && not (isStaticCellFlag cell.flags))
+  i <- findStmtIdx child.nodeId fields
+  guard (maybe True (\k => not (testBit skip k)) (natToFin i 64))
+  _ <- storedField layouts sid cid i child.ty
+  pure i
+
+export
+destinationMask : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe Bits64
+destinationMask layouts sid cid i ty = do
+  k <- natToFin i 64
+  _ <- storedField layouts sid cid i ty
+  pure (shiftL 1 k)
+
+-- A loop starts with its stack slot empty. Each iteration owns exactly
+-- one outstanding destination, initially the stack slot itself. A worker
+-- instead receives a private, partially built root and its outstanding
+-- destination together. Neither part may be observed by general code.
+data Scope = Entry | Local RegionId UOpId UOpId | Worker UOpId UOpId
+
+current : Scope -> Maybe UOpId
+current Entry = Nothing
+current (Local _ _ h) = Just h
+current (Worker _ h) = Just h
+
+ordinary : Scope -> List UOpId -> Bool
+ordinary Entry _ = True
+ordinary (Local _ root h) xs = not (elem root xs || elem h xs)
+ordinary (Worker root h) xs = not (elem root xs || elem h xs)
+
+-- A partial cell can only be wrapped by its next owner. Once passed to
+-- the previous destination, its field is the next one to forward.
+data Progress = Clear | Fresh UOpNode | Open UOpNode UOpId
+              | Advanced UOpId | Filled | Taken UOpId
+
+Check : Type -> Type
+Check = Either OwnershipError
+
+record Body where
+  constructor InBody
+  layouts : LayoutTable
+  graph : FnGraph
+  scope : Scope
+  nodes : DenseIndex (UOpNode, Nat)
+  workers : SM.SortedMap String Ty
+
+instruction : Body -> UOpId -> Check (UOpNode, Nat)
+instruction b u = maybe (Left (ErrUnverifiedCredit u "missing destination instruction")) Right
+                        (denseLookup u b.nodes)
+
+step : Body -> Bool -> Progress -> UOpId -> Check Progress
+step b active state u = do
+  (n, uses) <- instruction b u
+  let result = b.graph.retTy
+      safe = ordinary b.scope n.src
+      invalid : Check Progress
+      invalid = Left (ErrUnverifiedCredit u "invalid TRMC constructor or destination use")
+  case (state, n.instr, n.src) of
+    (Clear, InstCon _ _ mask, _) =>
+      if not safe then invalid else if mask == 0 then Right Clear
+      else if active && not (isStaticCellFlag n.flags) && uses == 2
+        then Right (Fresh n) else invalid
+    (Fresh cell, InstHole (HoleField i), [c]) => do
+      InstCon sid cid mask <- pure cell.instr | _ => invalid
+      if c == cell.nodeId && uses == 1 && n.ty == THolePtr result &&
+         cell.ty == TSum sid && destinationMask b.layouts sid cid i result == Just mask
+        then Right (Open cell u) else invalid
+    (_, InstHole HoleFill, [h, v]) => do
+      True <- pure (active && current b.scope == Just h && ordinary b.scope [v]) | False => invalid
+      case state of
+        Clear => Right Filled
+        Open cell next => if cell.nodeId == v then Right (Advanced next) else invalid
+        _ => Left (ErrDoubleHoleFillStatic h)
+    (Filled, InstHole HoleTake, [h]) => case b.scope of
+      Local _ root _ => if h == root && uses == 1 then Right (Taken u) else invalid
+      _ => invalid
+    (_, InstHole HoleTake, [h]) => Left (ErrPrematureHoleTake h)
+    (_, InstHole _, _) => invalid
+    _ => case state of
+      Clear => if safe then Right Clear else invalid
+      Open cell next =>
+        if safe && uses == 1 && isJust (enclosingField b.layouts n cell)
+          then Right (Open n next) else invalid
+      _ => invalid
+
+-- Switch arms are checked independently in the same incoming scope.
+-- Returning discharges a root. Only a back edge may keep it unfinished.
+finish : Body -> Bool -> Progress -> UOpNode -> Bool
+finish b active state t =
+  let clean = ordinary b.scope in
+  case (active, b.scope, t.instr, state, t.src) of
+    (True, Local _ _ _, InstReturn, Taken u, [v]) => u == v
+    (True, Worker root _, InstReturn, Filled, [v]) => root == v
+    (True, Local label _ h, InstJump dest, _, next :: rest) =>
+      dest == label && forwards h next && clean rest
+    (True, Worker root h, InstTailCall _ name, _, r :: next :: rest) =>
+      name == b.graph.fnName && r == root && forwards h next && clean rest
+    (True, Entry, InstTailCall _ name, Open cell field, r :: next :: rest) =>
+      SM.lookup name b.workers == Just b.graph.retTy && r == cell.nodeId && next == field
+    (_, _, InstSwitch _ _, Clear, _) => clean t.src
+    (_, _, InstCrash _ _, Clear, _) => clean t.src
+    (_, _, InstUnreachable _, Clear, _) => clean t.src
+    (False, _, _, Clear, _) => clean t.src
+    (_, Entry, _, Clear, _) => True
+    _ => False
+  where
+    forwards : UOpId -> UOpId -> Bool
+    forwards h next = case state of
+      Clear => h == next
+      Advanced dest => dest == next
+      _ => False
+
+isHole : Ty -> Bool
+isHole (THolePtr _) = True
+isHole _ = False
+
+worker : FnGraph -> Maybe (String, Ty)
+worker fg = do
+  root <- lookupRegion fg.root fg.regions
+  (r :: h :: _) <- Just root.args | _ => Nothing
+  guard (argSpec r == (fg.retTy, Owned) && argSpec h == (THolePtr fg.retTy, Owned))
+  pure (fg.fnName, fg.retTy)
+
+scopeOf : String -> FnGraph -> DenseIndex (UOpNode, Nat) -> Check Scope
+scopeOf entry fg nodes = do
+  Just root <- pure (lookupRegion fg.root fg.regions)
+    | Nothing => Left (ErrUnverifiedCredit fg.root "missing destination entry")
+  let invalid : Check Scope
+      invalid = Left (ErrUnverifiedCredit root.term "invalid TRMC entry or public worker")
+  case (root.stmts, root.decls, root.args) of
+    ([u], [(1, k)], _) => do
+      Just (n, _) <- pure (denseLookup u nodes) | Nothing => invalid
+      (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
+      Just (t, _) <- pure (denseLookup root.term nodes) | Nothing => invalid
+      (InstJump dest, x :: xs) <- pure (t.instr, t.src) | _ => invalid
+      Just loop <- pure (lookupRegion k fg.regions) | Nothing => invalid
+      h :: _ <- pure loop.args | _ => invalid
+      let scope = Local k u h.argId
+      if loop.kind == RgnLoop && k == dest && x == u && ordinary scope xs &&
+         argSpec h == (n.ty, Owned) then Right scope else invalid
+    (_, [], r :: h :: _) =>
+      if isJust (worker fg) then if exposedRoot entry fg then invalid else Right (Worker r.argId h.argId)
+      else Right Entry
+    (_, [], _) => Right Entry
+    _ => invalid
+
+inspect : LayoutTable -> String -> SM.SortedMap String Ty -> FnGraph -> Check ()
+inspect layouts entry workers fg = do
+  let (ns, regions) = runST (\s => do
+        uses <- countNodeUsesTableST {s} (definitionCapacity fg) fg.nodes
+        rs <- fromListNatMap (length fg.regions) (map (\r => (r.rgnId, r)) fg.regions)
+        returns <- computeFnRetRgnsST rs fg.regions (regionCapacity fg)
+        nodes <- mapListST (\n => do count <- readIdTableOr uses n.nodeId 0; pure (n, count)) fg.nodes
+        blocks <- mapListST (\r => do active <- testBitST returns r.rgnId; pure (r, active)) fg.regions
+        pure (denseFromKeyed (nodeId . fst) nodes, blocks))
+  scope <- scopeOf entry fg ns
+  let b = InBody layouts fg scope ns workers
+  foldlM (\_, n => case n.instr of
+    InstHole _ => Right ()
+    _ => if isHole n.ty || (floatingRecipe n && not (ordinary scope n.src))
+           then Left (ErrUnverifiedCredit n.nodeId "destination escapes its scope")
+           else Right ()) () fg.nodes
+  foldlM (block b) () regions
+  where
+    block : Body -> () -> (RegionNode, Bool) -> Check ()
+    block b _ (rn, active) = do
+      let bad = Left (ErrUnverifiedCredit rn.term "incomplete TRMC destination transfer")
+      False <- pure (any (\a => isHole a.argTy && current b.scope /= Just a.argId) rn.args)
+        | True => bad
+      if rn.rgnId == fg.root && not (null rn.decls) then Right () else do
+        True <- pure (null rn.decls) | False => bad
+        end <- foldlM (step b active) Clear rn.stmts
+        (t, _) <- instruction b rn.term
+        if finish b active end t then Right () else bad
+
+-- Structural and operand typing come from the linked graph. Check the
+-- residual linear protocol before any frame transformation hides edges.
+export
+verifyDestinations : LayoutTable -> UIRModule -> Either (String, OwnershipError) ()
+verifyDestinations layouts m =
+  let workers = SM.fromList (mapMaybe worker m.fns)
+  in foldlM (\_, g => if needs g then case inspect layouts m.entryName workers g of
+        Left err => Left (g.fnName, err)
+        Right () => Right ()
+      else Right ()) () m.fns
+  where
+    needs : FnGraph -> Bool
+    needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
+              any (\n => isHole n.ty || case n.instr of
+                InstCon _ _ mask => mask /= 0
+                InstHole _ => True
+                _ => False) g.nodes

@@ -5,8 +5,8 @@
 |||   earlier non-tail recursive calls remain strictly intact before constructor
 |||   allocation and only the last self-call in evaluation order becomes the
 |||   destination-passing `OpHole` hole.
-||| - Multi-constructor chains (`topId /= botId`), sibling non-recursive ctors,
-|||   and both fresh `OpCon` and FBIP `OpReuse` cells.
+||| - An uninitialized field is always in a fresh cell. Its enclosing cells
+|||   may be fresh or recycled.
 ||| - Two representation-driven lowering shapes (`TrmcPlan`):
 |||   * `TrmcSingleLoop`: 0 non-tail self-calls remain -> single-fn loop +
 |||     `HoleRoot`/`HoleField`/`HoleFill`/`HoleTake` + `OpJump`.
@@ -16,7 +16,6 @@
 |||     final TRMC spine runs in O(1) frame & stack space with zero stack allocas.
 module UOp.Pass.TailTrmc
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Linear.ST
@@ -27,7 +26,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
-import UOp.Pass.Borrow
+import UOp.Pass.Destination
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
@@ -35,282 +34,150 @@ import UOp.Pass.TailLoop
 %hide Prelude.(>>)
 %default total
 
--- Parsed TRMC boundary types (no boolean blindness, no downstream arg re-parsing)
-
-public export
-data TrmcBotKind
-  = BotCon   Nat Nat
-  | BotReuse Nat Nat Bits64 (Nat, Nat)
-
-public export
-Eq TrmcBotKind where
-  BotCon s1 c1      == BotCon s2 c2      = s1 == s2 && c1 == c2
-  BotReuse s1 c1 m1 a1 == BotReuse s2 c2 m2 a2 = s1 == s2 && c1 == c2 && m1 == m2 && a1 == a2
-  _                 == _                 = False
-
-public export
 record TrmcArm where
   constructor MkTrmcArm
-  rgnId        : RegionId
-  callId       : UOpId
-  callArgs     : List UOpId
-  topId        : UOpId
-  botId        : UOpId
-  holeFieldIdx : Nat
-  botKind      : TrmcBotKind
+  call : UOpNode
+  topId : UOpId
+  cell : UOpNode
+  field : Nat
 
 public export
 data TrmcPlan
   = TrmcSingleLoop  FnGraph
   | TrmcSplitWorker FnGraph FnGraph
 
--- Sum/layout table construction & constructor parsing
-
-listAtT : Nat -> List a -> Maybe a
-listAtT _     []        = Nothing
-listAtT Z     (x :: _)  = Just x
-listAtT (S k) (_ :: xs) = listAtT k xs
-
-public export
-buildSumTablesST : UIRModule -> LayoutTable ->
-                   ST s (STNatMap s (List (List Ty)), STNatMap s SumLayoutInfo)
-buildSumTablesST mod layouts = do
-  let sCap = max 4 (foldl (\m, (sid, _) => max m (S sid)) 0 mod.sums)
-  let lCap = max 4 (foldl (\m, si => max m (S si.sumId)) 0 layouts.sums)
-  cTbl <- newSTNatMap sCap
-  lTbl <- newSTNatMap lCap
-  forEachST mod.sums     (\(sid, cs) => insertNatMap cTbl sid cs)
-  forEachST layouts.sums (\si        => insertNatMap lTbl si.sumId si)
-  pure (cTbl, lTbl)
-
--- A reuse can enclose a recursive constructor even when it cannot hold the
--- destination itself. Only the latter needs a valid value until HoleFill.
-parseTrmcCtorNodeST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                      Maybe (Nat, Nat) -> UOpNode -> ST s (Maybe (Maybe TrmcBotKind, List UOpId, List Ty))
-parseTrmcCtorNodeST sumCtorsTbl sumLayoutTbl retAtom nd =
-  case (nd.instr, nd.src) of
-    (InstCon sid cid 0, fs) =>
-      ifST (isStaticCellFlag nd.flags) (pure Nothing) (validate sid cid (Just (BotCon sid cid)) fs)
-    (InstReuse sid cid mask, _ :: fs) =>
-      validate sid cid (map (BotReuse sid cid mask) retAtom) fs
-    _ => pure Nothing
+-- In evaluation order, every binding after the call must wrap the
+-- preceding result exactly once. Walk that suffix backwards starting at
+-- the return. Neither a search depth nor a statement index is needed.
+findArm : LayoutTable -> STFnArena s -> STIdTable s Nat -> Nat ->
+          RegionNode -> ST s (Maybe TrmcArm)
+findArm layouts arena uses arity rn = do
+  Just term <- lookupNodeST arena rn.term | Nothing => pure Nothing
+  (InstReturn, [top]) <- pure (term.instr, term.src) | _ => pure Nothing
+  walk top Nothing (reverse rn.stmts)
   where
-    validate : Nat -> Nat -> Maybe TrmcBotKind -> List UOpId -> ST s (Maybe (Maybe TrmcBotKind, List UOpId, List Ty))
-    validate sid cid bk fs = do
-      mCs <- lookupNatMap sumCtorsTbl sid
-      case mCs >>= listAtT cid of
-        Nothing => pure Nothing
-        Just fieldTys => do
-          mSl <- lookupNatMap sumLayoutTbl sid
-          let okLayout = case mSl of
-                Nothing => True
-                Just sl => sumKind sl /= ZeroWord && maybe True (not . ctorIsAtom) (findCtor cid sl)
-          pure (if okLayout then Just (bk, fs, fieldTys) else Nothing)
-
--- 1. Generalized per-region TRMC arm discovery (multi-branch + multi-ctor chains)
-
-record SearchEnv (0 s : Type) where
-  constructor MkSearchEnv
-  seCtors  : STNatMap s (List (List Ty))
-  seLayout : STNatMap s SumLayoutInfo
-  seAtom   : Maybe (Nat, Nat)
-  seArena  : STFnArena s
-  seFg     : FnGraph
-  seUses   : STIdTable s Nat
-  sePos    : STNatMap s Nat
-  seRn     : RegionNode
-  seTopId  : UOpId
-  seBest   : STRef s (Maybe (Nat, TrmcArm))
-  seWork   : STVec s (UOpId, Nat, List UOpId)
-
-checkSelfFieldST : SearchEnv s -> UOpId -> TrmcBotKind -> List UOpId ->
-                   Nat -> UOpId -> Ty -> ST s ()
-checkSelfFieldST env curId botKind chain fi fid fty =
-  whenST (fi < 64 && fty == env.seFg.retTy) $ do
-    Just fNd <- lookupNodeST env.seArena fid | Nothing => pure ()
-    case (fNd.op, fNd.arg) of
-      (OpCall, ArgCall _ nm) => do
-        fUses <- readIdTableOr env.seUses fid 0
-        whenST (nm == env.seFg.fnName && length fNd.src == length env.seFg.params
-                && fNd.home == env.seRn.rgnId && fUses == 1) $ do
-          Just cIdx <- lookupNatMap env.sePos fid | Nothing => pure ()
-          curBest <- readSTRef env.seBest
-          let better = maybe True (\(bIdx, _) => cIdx > bIdx) curBest
-          whenST better $ do
-            clean <- hasCleanTrailingGapST env.seArena.nodeMap env.seRn cIdx (\u => elem u chain)
-            whenST clean $
-              writeSTRef env.seBest (Just (cIdx, MkTrmcArm env.seRn.rgnId fid fNd.src env.seTopId curId fi botKind))
-      _ => pure ()
-
-enqueueChildCtorST : SearchEnv s -> Nat -> Nat -> List UOpId -> UOpId -> ST s ()
-enqueueChildCtorST env curIdx remDepth chain fid =
-  unlessST (elem fid chain) $ do
-    Just fNd <- lookupNodeST env.seArena fid | Nothing => pure ()
-    fUses <- readIdTableOr env.seUses fid 0
-    whenST (fNd.home == env.seRn.rgnId && fUses == 1) $ do
-      mChildP <- parseTrmcCtorNodeST env.seCtors env.seLayout env.seAtom fNd
-      whenST (isJust mChildP) $ do
-        Just nIdx <- lookupNatMap env.sePos fid | Nothing => pure ()
-        whenST (nIdx < curIdx) $ do
-          _ <- pushSTVec env.seWork (fid, minus remDepth 1, fid :: chain)
-          pure ()
-
-visitChainCtorST : SearchEnv s -> UOpId -> Nat -> List UOpId -> ST s ()
-visitChainCtorST env curId remDepth chain = do
-  Just curNd <- lookupNodeST env.seArena curId | Nothing => pure ()
-  Just (bot, fieldIds, ctorFieldTys) <- parseTrmcCtorNodeST env.seCtors env.seLayout env.seAtom curNd
-    | Nothing => pure ()
-  whenJustST bot (\botKind => do
-    fiRef <- newSTRef (the Nat 0)
-    forEachST (zip fieldIds ctorFieldTys) (\(fid, fty) => do
-      fi <- readSTRef fiRef
-      writeSTRef fiRef (S fi)
-      checkSelfFieldST env curId botKind chain fi fid fty))
-  whenST (remDepth > 0) $ do
-    Just curIdx <- lookupNatMap env.sePos curId | Nothing => pure ()
-    forEachST fieldIds (enqueueChildCtorST env curIdx remDepth chain)
-
-findTrmcArmInRegionST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                        Maybe (Nat, Nat) -> STFnArena s -> FnGraph -> STIdTable s Nat ->
-                        STBitSet s -> STNatMap s Nat -> RegionNode -> ST s (Maybe TrmcArm)
-findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena fg uses fnRetBS stmtPos rn = do
-  isFr <- testBitST fnRetBS rn.rgnId
-  ifST (not isFr || length rn.stmts < 2) (pure Nothing) $ do
-    Just termNd <- lookupNodeST arena rn.term | Nothing => pure Nothing
-    case (termNd.op, termNd.src) of
-      (OpReturn, [topId]) => do
-        Just topNd <- lookupNodeST arena topId | Nothing => pure Nothing
-        topUses <- readIdTableOr uses topId 0
-        mTopP   <- parseTrmcCtorNodeST sumCtorsTbl sumLayoutTbl retAtom topNd
-        ifST (isNothing mTopP || topNd.home /= rn.rgnId || topNd.ty /= fg.retTy || topUses /= 1)
-          (pure Nothing) $ do
-            idxRef <- newSTRef (the Nat 0)
-            forEachST rn.stmts (\sId => do
-              i <- readSTRef idxRef
-              writeSTRef idxRef (S i)
-              insertNatMap stmtPos sId i)
-            hasTop  <- containsNatMap stmtPos topId
-            bestRef <- newSTRef (the (Maybe (Nat, TrmcArm)) Nothing)
-            whenST hasTop $ do
-              work <- newSTVec 8
-              let env = MkSearchEnv sumCtorsTbl sumLayoutTbl retAtom arena fg uses stmtPos rn topId bestRef work
-              _ <- pushSTVec work (topId, the Nat 8, [topId])
-              whileFuelST 64 $ do
-                mItem <- popSTVec work
-                case mItem of
-                  Nothing => pure False
-                  Just (curId, remDepth, chain) => do
-                    visitChainCtorST env curId remDepth chain
-                    pure True
-            forEachST rn.stmts (deleteNatMap stmtPos)
-            mBest <- readSTRef bestRef
-            pure (map Builtin.snd mBest)
-      _ => pure Nothing
-
--- 2. Whole-function TRMC analysis & shared hole patching
+    walk : UOpId -> Maybe UOpNode -> List UOpId -> ST s (Maybe TrmcArm)
+    walk _ _ [] = pure Nothing
+    walk top outer (u :: us) = do
+      Just n <- lookupNodeST arena u | Nothing => pure Nothing
+      count <- readIdTableOr uses u 0
+      ifST (n.home /= rn.rgnId || count /= 1) (pure Nothing) $
+        case outer of
+          Nothing => if u == top && n.ty == arena.retTy
+                       then walk top (Just n) us else pure Nothing
+          Just parent => case n.instr of
+            InstCall _ name => pure $ do
+              _ <- guard (name == arena.fnName && n.ty == arena.retTy && length n.src == arity)
+              InstCon sid cid 0 <- Just parent.instr | _ => Nothing
+              _ <- guard (not (isStaticCellFlag parent.flags) && parent.ty == TSum sid)
+              i <- findStmtIdx u parent.src
+              mask <- destinationMask layouts sid cid i n.ty
+              let cell = {src := removeAt i parent.src, instr := InstCon sid cid mask} parent
+              pure (MkTrmcArm n top cell i)
+            _ => case enclosingField layouts parent n of
+              Just _ => walk top (Just n) us
+              Nothing => pure Nothing
 
 record TrmcAnalysis (0 s : Type) where
   constructor MkTrmcAnalysis
   body             : RegionNode
   arena            : STFnArena s
-  nCap             : Nat
+  removed          : STBitSet s
   fnRetBS          : STBitSet s
   armsVec          : STVec s TrmcArm
   armCnt           : Nat
   armRgnBS         : STBitSet s
   hasOtherSelfCall : Bool
 
-analyzeTrmcInFnST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                    FnGraph -> ST s (Maybe (TrmcAnalysis s))
-analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 =
+analyzeTrmcInFnST : LayoutTable -> FnGraph -> ST s (Maybe (TrmcAnalysis s))
+analyzeTrmcInFnST layouts fg0 =
   case fg0.retTy of
-    TSum retSid =>
-      ifST (isNil fg0.nodes || isNil fg0.regions || hasLoopBlockingOps fg0) (pure Nothing) $ do
-        retLayout <- lookupNatMap sumLayoutTbl retSid
-        let retAtom = map (\cl => (retSid, cl.ctorId)) (retLayout >>= \sl => find ctorIsAtom sl.ctors)
+    TSum _ =>
+      ifST (hasLoopBlockingOps fg0 || isGpuKernelFn fg0) (pure Nothing) $ do
         arena   <- loadFnArenaST fg0
         Just body <- lookupRegionST arena fg0.root | Nothing => pure Nothing
-        nCap0   <- readSTRef arena.nextNode
-        rCap0   <- readSTRef arena.nextRgn
-        let nCap = max 1 nCap0
-        let rCap = max 1 rCap0
+        let arity = length body.args
+        nCap <- readSTRef arena.nextNode
+        rCap <- readSTRef arena.nextRgn
         uses      <- countNodeUsesTableST nCap fg0.nodes
         fnRetBS   <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
-        stmtPos   <- newSTNatMap (max 4 nCap)
         armsVec   <- newSTVec 4
         armRgnBS  <- newSTBitSet rCap
         armCallBS <- newSTBitSet nCap
         forEachST fg0.regions (\rn => do
-          mArm <- findTrmcArmInRegionST sumCtorsTbl sumLayoutTbl retAtom arena fg0 uses fnRetBS stmtPos rn
-          whenJustST mArm (\arm => do
+          returns <- testBitST fnRetBS rn.rgnId
+          whenST returns $ do
+            Just arm <- findArm layouts arena uses arity rn | Nothing => pure ()
             _ <- pushSTVec armsVec arm
-            setBitST armRgnBS  arm.rgnId
-            setBitST armCallBS arm.callId))
+            setBitST armRgnBS rn.rgnId
+            setBitST armCallBS arm.call.nodeId)
         armCnt <- lenSTVec armsVec
         ifST (armCnt == 0) (pure Nothing) $ do
           otherRef <- newSTRef False
           forEachST fg0.nodes (\nd => do
             seen <- readSTRef otherRef
             unlessST seen $
-              case (nd.op, nd.arg) of
-                (OpCall, ArgCall _ nm) =>
+              case nd.instr of
+                InstCall _ nm =>
                   whenST (nm == fg0.fnName) $ do
                     isFr <- testBitST fnRetBS nd.home
                     isAr <- testBitST armCallBS nd.nodeId
                     whenST (isFr && not isAr) (writeSTRef otherRef True)
                 _ => pure ())
           hasOther <- readSTRef otherRef
-          pure (Just (MkTrmcAnalysis body arena nCap fnRetBS armsVec armCnt armRgnBS hasOther))
+          pure (Just (MkTrmcAnalysis body arena armCallBS fnRetBS armsVec armCnt armRgnBS hasOther))
     _ => pure Nothing
 
-patchBotCtorForHoleST : STFnArena s -> TrmcArm -> ST s ()
-patchBotCtorForHoleST arena arm = do
-  let bitMask : Bits64 = shiftL 1 (restrict 63 (cast arm.holeFieldIdx))
-  case arm.botKind of
-    BotCon sid cid => do
-      Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
-      putNodeST arena ({ src := removeAt arm.holeFieldIdx bNd.src, instr := InstCon sid cid bitMask } bNd)
-    BotReuse sid cid mask (retSid, tag) => do
-      phId <- appendFreshPureST arena 0 (TSum retSid) arm.rgnId [] (InstConst (CAtom retSid tag))
-      Just bNd <- lookupNodeST arena arm.botId | Nothing => pure ()
-      putNodeST arena ({ src := setNth (S arm.holeFieldIdx) phId bNd.src
-                       , instr := InstReuse sid cid (mask .&. complement bitMask) } bNd)
+data Route = Enter String | Worker String UOpId UOpId | Loop RegionId UOpId
 
-removeCallAndAppendST : STFnArena s -> RegionId -> UOpId -> List UOpId -> ST s (Maybe UOpId)
-removeCallAndAppendST arena rid callId extraStmts = do
-  Just rn <- lookupRegionST arena rid | Nothing => pure Nothing
-  let stmts1 = maybe rn.stmts (\cPos => removeAt cPos rn.stmts) (findStmtIdx callId rn.stmts)
-  putRegionST arena ({ stmts $= (++ extraStmts) } (retainBindings rn stmts1))
-  pure (Just rn.term)
+rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
+rewriteTermToTailCallST arena termId args callee = do
+  Just tn <- lookupNodeST arena termId | Nothing => pure ()
+  putNodeST arena (mkTermNode termId nfMustTail TUnit tn.home args (InstTailCall 0 callee)).node
 
--- 3. Strategy A: Single-function loop + `HoleRoot`/`HoleTake` (0 other non-tail calls)
+-- Take the field address while the fresh cell is still owned here.
+-- Every enclosing constructor consumes its child, right up to the fill.
+openArms : STFnArena s -> TrmcAnalysis s -> Route -> ST s ()
+openArms arena an route =
+  forRangeST 0 an.armCnt (\i => do
+    Just a <- readSTVec an.armsVec i | Nothing => pure ()
+    let rid = a.call.home
+    Just r <- lookupRegionST arena rid | Nothing => pure ()
+    putNodeST arena a.cell
+    dest <- appendFreshStmtST arena 0 (THolePtr arena.retTy) rid [a.cell.nodeId] (InstHole (HoleField a.field))
+    region <- expandStmtsST (\u => pure (if u == a.cell.nodeId then [u, dest] else [u])) r
+    let next = dest :: a.call.src
+    let fill = \slot => do
+          u <- appendFreshStmtST arena 0 TUnit rid [slot, a.topId] (InstHole HoleFill)
+          putRegionST arena ({stmts $= (++ [u])} region)
+    case route of
+      Enter name => do
+        putRegionST arena region
+        rewriteTermToTailCallST arena r.term (a.topId :: next) name
+      Worker name root slot => do
+        fill slot
+        rewriteTermToTailCallST arena r.term (root :: next) name
+      Loop target slot => do
+        fill slot
+        rewriteTermToJumpST arena r.term dest a.call.src target)
 
 lowerAnalyzedSingleLoopST : FnGraph -> TrmcAnalysis s -> ST s FnGraph
 lowerAnalyzedSingleLoopST fg0 an = do
-  let holeTy = THolePtr fg0.retTy
   lp <- wrapFnBodyInStateLoopST an.arena an.body (Destination fg0.retTy)
-  removedBS <- newSTBitSet an.nCap
-  forRangeST 0 an.armCnt (\i => do
-    Just arm <- readSTVec an.armsVec i | Nothing => pure ()
-    patchBotCtorForHoleST an.arena arm
-    fillId     <- appendFreshStmtST an.arena 0 TUnit arm.rgnId [lp.loopStateId, arm.topId] (InstHole HoleFill)
-    nextHoleId <- appendFreshStmtST an.arena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
-    mTermId    <- removeCallAndAppendST an.arena arm.rgnId arm.callId [fillId, nextHoleId]
-    whenJustST mTermId (\tid => rewriteTermToJumpST an.arena tid nextHoleId arm.callArgs lp.loopR)
-    setBitST removedBS arm.callId)
+  openArms an.arena an (Loop lp.loopR lp.loopStateId)
   rewriteStateLoopExitsST an.arena an.fnRetBS lp (testBitST an.armRgnBS) (\rid, val, _ => do
     fillId <- appendFreshStmtST an.arena 0 TUnit rid [lp.loopStateId, val] (InstHole HoleFill)
     takeId <- appendFreshStmtST an.arena 0 fg0.retTy rid [lp.initStateId] (InstHole HoleTake)
     Just rn <- lookupRegionST an.arena rid | Nothing => pure takeId
     putRegionST an.arena ({ stmts := rn.stmts ++ [fillId, takeId] } rn)
     pure takeId)
-  compactFnArenaST an.arena removedBS
+  compactFnArenaST an.arena an.removed
 
 -- 4. Strategy B: Zero-alloca peeled entry + `(root, curHole)` `__trmc` tail worker
 
 freshWorkerName : StrMap () -> String -> String
 freshWorkerName used base =
-  let stem = base ++ "__trmc" in case smLookup stem used of
+  let stem = "__trmc_" ++ base in case smLookup stem used of
     Nothing => stem
     Just _ => pick stem (size used)
   where
@@ -326,22 +193,17 @@ freshWorkerName used base =
       let name = stem ++ "_" ++ show (S n)
       in case smLookup name used of Nothing => name; Just _ => pick stem n
 
-rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
-rewriteTermToTailCallST arena termId args callee = do
-  Just tn <- lookupNodeST arena termId | Nothing => pure ()
-  putNodeST arena (mkTermNode termId nfMustTail TUnit tn.home args (InstTailCall 0 callee)).node
-
 rewriteWorkerExitST : STFnArena s -> String -> String -> Nat -> Ty ->
                       UOpId -> UOpId -> RegionId -> ST s ()
 rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holeParamId rid = do
   Just rn <- lookupRegionST wArena rid | Nothing => pure ()
   Just tc <- lookupNodeST wArena rn.term | Nothing => pure ()
-  case (tc.op, tc.src, tc.arg) of
-    (OpReturn, [v], _) => do
+  case (tc.instr, tc.src) of
+    (InstReturn, [v]) => do
       fillId <- appendFreshStmtST wArena 0 TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
       putNodeST wArena ({ src := [rootParamId] } tc)
-    (OpTailCall, tcSrc, ArgCall cid nm) =>
+    (InstTailCall cid nm, tcSrc) =>
       ifST (nm == origName && length tcSrc == paramLen)
         (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
         (do callId <- appendFreshStmtST wArena 0 retTy rid tcSrc (InstCall cid nm)
@@ -357,16 +219,8 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   let holeTy     = THolePtr fg0.retTy
   let paramLen   = length fg0.params
 
-  entryRemovedBS <- newSTBitSet an.nCap
-  forRangeST 0 an.armCnt (\i => do
-    Just arm <- readSTVec an.armsVec i | Nothing => pure ()
-    patchBotCtorForHoleST an.arena arm
-    h0Id    <- appendFreshStmtST an.arena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
-    mTermId <- removeCallAndAppendST an.arena arm.rgnId arm.callId [h0Id]
-    whenJustST mTermId (\tid =>
-      rewriteTermToTailCallST an.arena tid (arm.topId :: h0Id :: arm.callArgs) workerName)
-    setBitST entryRemovedBS arm.callId)
-  fgEntry <- compactFnArenaST an.arena entryRemovedBS
+  openArms an.arena an (Enter workerName)
+  fgEntry <- compactFnArenaST an.arena an.removed
 
   wArena <- loadFnArenaST ({ fnName := workerName } fg0)
   rootArg <- freshArgST wArena fg0.retTy Owned
@@ -375,16 +229,7 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   let rootParamId = rootArg.argId
       holeParamId = holeArg.argId
 
-  wRemovedBS <- newSTBitSet an.nCap
-  forRangeST 0 an.armCnt (\i => do
-    Just arm <- readSTVec an.armsVec i | Nothing => pure ()
-    patchBotCtorForHoleST wArena arm
-    fillId     <- appendFreshStmtST wArena 0 TUnit arm.rgnId [holeParamId, arm.topId] (InstHole HoleFill)
-    nextHoleId <- appendFreshStmtST wArena 0 holeTy arm.rgnId [arm.botId] (InstHole (HoleField arm.holeFieldIdx))
-    mTermId    <- removeCallAndAppendST wArena arm.rgnId arm.callId [fillId, nextHoleId]
-    whenJustST mTermId (\tid =>
-      rewriteTermToTailCallST wArena tid (rootParamId :: nextHoleId :: arm.callArgs) workerName)
-    setBitST wRemovedBS arm.callId)
+  openArms wArena an (Worker workerName rootParamId holeParamId)
 
   rLen <- lenSTVec wArena.rgnOrder
   forRangeST 0 rLen (\i => do
@@ -393,16 +238,15 @@ lowerAnalyzedSplitWorkerST usedNames fg0 an = do
     isFr  <- testBitST an.fnRetBS rid
     whenST (isFr && not isArm) $
       rewriteWorkerExitST wArena origName workerName paramLen fg0.retTy rootParamId holeParamId rid)
-  fgWorker <- compactFnArenaST wArena wRemovedBS
+  fgWorker <- compactFnArenaST wArena an.removed
   pure (fgEntry, fgWorker)
 
 -- 5. Public entry points
 
 public export
-lowerTrmcPlanInFnST : StrMap () -> STNatMap s (List (List Ty)) ->
-                      STNatMap s SumLayoutInfo -> FnGraph -> ST s (Maybe TrmcPlan)
-lowerTrmcPlanInFnST usedNames sumCtorsTbl sumLayoutTbl fg0 = do
-  Just an <- analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 | Nothing => pure Nothing
+lowerTrmcPlanInFnST : StrMap () -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
+lowerTrmcPlanInFnST usedNames layouts fg0 = do
+  Just an <- analyzeTrmcInFnST layouts fg0 | Nothing => pure Nothing
   ifST an.hasOtherSelfCall
     (do (fgE, fgW) <- lowerAnalyzedSplitWorkerST usedNames fg0 an
         pure (Just (TrmcSplitWorker fgE fgW)))
@@ -410,15 +254,7 @@ lowerTrmcPlanInFnST usedNames sumCtorsTbl sumLayoutTbl fg0 = do
         pure (Just (TrmcSingleLoop fg1)))
 
 public export
-lowerTrmcInFnST : STNatMap s (List (List Ty)) -> STNatMap s SumLayoutInfo ->
-                  FnGraph -> ST s (Maybe FnGraph)
-lowerTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 = do
-  Just an <- analyzeTrmcInFnST sumCtorsTbl sumLayoutTbl fg0 | Nothing => pure Nothing
-  fg1 <- lowerAnalyzedSingleLoopST fg0 an
-  pure (Just fg1)
-
-public export
-lowerTrmcInFn : UIRModule -> LayoutTable -> FnGraph -> Maybe FnGraph
-lowerTrmcInFn mod layouts fg0 = runST (\s => do
-  (cTbl, lTbl) <- buildSumTablesST {s} mod layouts
-  lowerTrmcInFnST cTbl lTbl fg0)
+lowerTrmcInFn : LayoutTable -> FnGraph -> Maybe FnGraph
+lowerTrmcInFn layouts fg0 = runST (\s => do
+  Just an <- analyzeTrmcInFnST {s} layouts fg0 | Nothing => pure Nothing
+  Just <$> lowerAnalyzedSingleLoopST fg0 an)

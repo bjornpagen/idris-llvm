@@ -66,12 +66,15 @@ buildFnSigMap (fg :: rest) acc =
 
 calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool
 calleeCompatibleMap sigMap callerRet callNd =
-  case callNd.arg of
-    ArgCall _ nm =>
-      case smLookup nm sigMap of
-        Just (callee, calleeArity) => callee.retTy == callerRet && length callNd.src == calleeArity
-        Nothing                       => False
+  case callNd.instr of
+    InstCall _ nm => compatible nm
+    InstTailCall _ nm => compatible nm
     _ => False
+  where
+    compatible : String -> Bool
+    compatible nm = case smLookup nm sigMap of
+      Just (callee, arity) => callee.retTy == callerRet && length callNd.src == arity
+      Nothing => False
 
 lastElem : List a -> Maybe a
 lastElem [] = Nothing
@@ -419,7 +422,6 @@ runTailPassWithStats mod1 layouts =
   let multiSccMap    = computeMultiFnSccSet mod1
       usedNames0     = foldl (\m, f => smInsert f.fnName () m) smEmpty mod1.fns
   in runST (\s => do
-    (cTbl, lTbl) <- buildSumTablesST {s} mod1 layouts
     usedRef <- newSTRef usedNames0
     outVec  <- newSTVec (max 4 (length mod1.fns))
     markedRef <- newSTRef (the Nat 0)
@@ -438,7 +440,7 @@ runTailPassWithStats mod1 layouts =
               Just fgA => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
               Nothing  => do _ <- pushSTVec outVec fg; pure ())
         (do used <- readSTRef usedRef
-            mPlan <- lowerTrmcPlanInFnST used cTbl lTbl fg
+            mPlan <- lowerTrmcPlanInFnST used layouts fg
             case mPlan of
               Just (TrmcSingleLoop fgT) => do
                 _ <- pushSTVec outVec fgT

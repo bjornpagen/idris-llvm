@@ -104,6 +104,7 @@ modules
   , UOp.Pass.Ordered
   , UOp.Pass.DropSpecTest
   , UOp.Pass.TailLoop
+  , UOp.Pass.Destination
   , UOp.Pass.TailTrmc
   , UOp.Pass.TailTrmcTest
   , UOp.Pass.Tail
