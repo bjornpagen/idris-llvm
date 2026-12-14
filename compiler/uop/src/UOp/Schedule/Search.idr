@@ -12,6 +12,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Typed
 import UOp.Types
 import UOp.Schedule.Spec
@@ -81,7 +82,7 @@ data ContractionForm : Type where
   FormOnlineVocabStage1 : (numChunksNode, chunkColsNode : UOpId) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
                           (rhsRead : ColumnRead) -> (mask : Maybe (Nat, ColumnRead)) ->
                           (partSumSlot : Nat) -> (partWSlot : Nat) ->
-                          (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> ContractionForm
+                          (partArgmaxSlot : Nat) -> (chunkContract : FpContract) -> ContractionForm
 
 public export
 Eq ContractionForm where
@@ -96,7 +97,7 @@ Show ContractionForm where
   show FormDenseSingle        = "dense-single"
   show (FormGateUpGeGlu n mh) =
     "gateup-geglu(upOff=v" ++ show n ++ maybe "" (\h => "=" ++ show h) mh ++ ")"
-  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg chunkFma) =
+  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg chunkContract) =
     "online-vocab-stage1(chunks=v" ++ show nc ++ ",chunkCols=v" ++ show cc
     ++ ",invT=p" ++ show invT
     ++ ",softcap=p" ++ show sc
@@ -105,7 +106,7 @@ Show ContractionForm where
     ++ ",sum=p" ++ show pSum
     ++ ",w=p" ++ show pW
     ++ ",argmax=p" ++ show pArg
-    ++ ",chunkFma=" ++ show chunkFma ++ ")"
+    ++ ",chunkContract=" ++ show chunkContract ++ ")"
 
 ||| Complete graph-verified contraction produced ONCE at the boundary by
 ||| `parseContractionGraph`. Carries the exact extent/stride node IDs proved
@@ -1547,7 +1548,7 @@ parseSeededContraction fg =
         else Right ()
       let chunkFpc = foldArithmetic step.permission
       if not (mayReassociate step.permission && chunkFpc.allowApproxMath)
-        then Left (RejectUnsupportedEpilogue "stage-1 chunk reductions require nfReduceReassoc and nfApproxMath")
+        then Left (RejectUnsupportedEpilogue "stage-1 chunk reductions require reassociation and approximate math")
         else Right ()
       if not (isDominatingPosInt nm rm rLim root.rgnId rChunk.rgnId chunkExt)
         then Left RejectNoContractionNest
@@ -1800,13 +1801,14 @@ parseSeededContraction fg =
       checkRegionAndNodeClosure nm root rM rChunk
         [ hdrMax.bodyRgn, hdrSum.bodyRgn, hdrW.bodyRgn, hdrArg.bodyRgn
         , pMax.prod.rk, pSum.prod.rk, pW.prod.rk, pArg.prod.rk ]
+      -- The shared dot and the online updates combine different expressions.
+      -- A relaxation on the updates cannot license it in the dot.
       let dotFpc = meetFpContract
                      (meetFpContract pMax.prod.fpContract pSum.prod.fpContract)
                      (meetFpContract pW.prod.fpContract   pArg.prod.fpContract)
           chkFpc = meetFpContract
                      (meetFpContract hdrMax.fpContract hdrSum.fpContract)
                      (meetFpContract hdrW.fpContract   hdrArg.fpContract)
-          fpc    = { allowApproxMath := chkFpc.allowApproxMath } dotFpc
           lhsOp = MkContractionOperand pMax.prod.lhsSlot AddrDirect (ReprDense pMax.prod.inTy False)
                     (MkAxisDep True False True False 0)
           rhsOp = MkContractionOperand pMax.prod.rhsSlot AddrDirect
@@ -1820,13 +1822,13 @@ parseSeededContraction fg =
                    (constNatHint nm (Just mExt) 1)
                    (constNatHint nm (Just pMax.vExt) 1)
                    (constNatHint nm (Just pMax.prod.kExt) 1)
-                   1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 epi fpc
+                   1 lhsOp rhsOp partMaxSlot outStrideSl TF32 TF32 epi dotFpc
           bodies = [pMax, pSum, pW, pArg]
           reach = \reads => if elem WholeChunks reads then WholeChunks else LogicalColumns
           rhs = reach (map (\p => p.prod.rhsRead) bodies)
           mask = map (\m => (fst m, reach (mapMaybe (map snd . maskSlot) bodies))) pMax.maskSlot
           form = FormOnlineVocabStage1 cNumChunks cChunkCols pMax.invTempSlot pMax.softcapSlot rhs mask
-                   partSumSlot partWSlot partArgmaxSlot chkFpc.allowFma
+                   partSumSlot partWSlot partArgmaxSlot chkFpc
       Right (MkVerifiedContraction desc mExt pMax.vExt pMax.prod.kExt
                pMax.prod.lhsAff.strideId (rhsStorageStride pMax.prod.kExt pMax.prod.rhsStorage)
                outStrideId form pMax.prod.rhsStorage pMax.prod.inRounding)

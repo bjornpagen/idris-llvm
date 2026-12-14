@@ -351,25 +351,6 @@ public export
   )
 sm86LimitsConsistent = (Refl, Refl, Refl, Refl)
 
-||| SFU permission belongs to the individual instruction.
-public export
-aluAllowsApprox : UOpNode -> Bool
-aluAllowsApprox nd = nd.op == OpAlu && (nd.flags .&. nfApproxMathFlag) /= 0
-
-public export
-data PtxSfuUse = NoApproxSfu | ExplicitApproxSfu
-
-public export
-Eq PtxSfuUse where
-  NoApproxSfu       == NoApproxSfu       = True
-  ExplicitApproxSfu == ExplicitApproxSfu = True
-  _                 == _                 = False
-
-public export
-Show PtxSfuUse where
-  show NoApproxSfu       = "no_sfu_approx"
-  show ExplicitApproxSfu = "explicit_sfu_approx"
-
 ||| Honest execution-rung status for a PTX artifact.
 ||| The pure-Idris PTX emitter emits `RungEmitted` ONLY; `RungAssembled`,
 ||| `RungLaunched`, `RungCompleted`, and `RungTimed` require external `ptxas`
@@ -577,7 +558,6 @@ record PtxBindingPlan where
   vectorAlignBytes   : Nat
   remainderMode      : PtxRemainderMode
   maxRegsPerThread   : Nat
-  sfuUse             : PtxSfuUse
   execStatus         : PtxExecRung
 
 public export
@@ -595,22 +575,21 @@ Eq PtxBindingPlan where
         && a.vectorAlignBytes == b.vectorAlignBytes
         && a.remainderMode == b.remainderMode
         && a.maxRegsPerThread == b.maxRegsPerThread
-        && a.sfuUse == b.sfuUse
         && a.execStatus == b.execStatus
 
 -- The chosen plan fixes reduction order and instruction family. Scalar
 -- multiply and add carry .rn, even for source graphs permitting contraction.
 -- Ampere consumes the exact stored halfwords and has unspecified rounding
 -- and subnormal treatment during matrix accumulation.
-formatPtxArithmetic : PtxRemainderMode -> PtxSfuUse -> String
-formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) sfu =
-  "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc," ++ show sfu ++ ")"
-formatPtxArithmetic mode sfu =
+formatPtxArithmetic : PtxRemainderMode -> String
+formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) =
+  "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
+formatPtxArithmetic mode =
   let order = case mode of
                 RemWarpLockstepMask => "warp_tree"
                 RemCtaWarpMask _ => "cta_tree"
                 _ => "strict_reduce_order"
-  in "arith=(scalar_add_mul_rn,no_fma_contract," ++ order ++ "," ++ show sfu ++ ") ptxas_req=--fmad=false"
+  in "arith=(scalar_add_mul_rn,no_fma_contract," ++ order ++ ",no_sfu_approx) ptxas_req=--fmad=false"
 
 public export
 formatPtxBindingPlan : PtxBindingPlan -> String
@@ -634,7 +613,7 @@ formatPtxBindingPlan bp =
                 ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
                 ++ " rem=" ++ show bp.remainderMode
                 ++ " reg_cap=" ++ show bp.maxRegsPerThread
-                ++ " " ++ formatPtxArithmetic bp.remainderMode bp.sfuUse
+                ++ " " ++ formatPtxArithmetic bp.remainderMode
       pLines = map (\p => "// @idris-ptx-param " ++ show p) bp.params
   in fastUnlines (hdrLine :: pLines)
 
@@ -656,11 +635,10 @@ record PtxState where
   emitted        : SS.SortedSet UOpId
   sharedBufs     : SS.SortedSet UOpId
   pendingJoins   : List PendingJoin
-  sfuUse         : PtxSfuUse
 
 public export
 initPtxState : PtxState
-initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SS.empty [] NoApproxSfu
+initPtxState = MkPtxState emptyRegBank 0 [] [] "" SM.empty SS.empty SS.empty []
 
 public export
 insn : String -> PtxState -> PtxState
@@ -1215,10 +1193,10 @@ validatePostEmitPtxState plan st = do
         else Right ()
 
 ||| Construct the structured `PtxBindingPlan` directly from the one checked
-||| `PtxLaunchPlan`, kernel parameter access metadata, and emitted SFU use.
+||| `PtxLaunchPlan` and kernel parameter access metadata.
 public export
-buildPtxBindingPlan : PtxLaunchPlan -> List KernelParam -> PtxSfuUse -> PtxBindingPlan
-buildPtxBindingPlan plan specParams sfu =
+buildPtxBindingPlan : PtxLaunchPlan -> List KernelParam -> PtxBindingPlan
+buildPtxBindingPlan plan specParams =
   let hdr          = plan.header
       blockThreads = hdr.blockX * hdr.blockY * hdr.blockZ
       warpsPerBlk  = max 1 (natCeilDiv blockThreads sm86Limits.warpSize)
@@ -1245,7 +1223,6 @@ buildPtxBindingPlan plan specParams sfu =
        plan.vectorAlignBytes
        plan.remainderMode
        regCap
-       sfu
        RungEmitted
   where
     mkOne : (PtxKernelParam, KernelParam) -> PtxParamBinding

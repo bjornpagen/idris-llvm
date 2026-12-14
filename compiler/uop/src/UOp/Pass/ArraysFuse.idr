@@ -54,7 +54,7 @@ loadArrST nCap fg = do
 indexDomainST : ArrST s -> STNatMap s UOpId -> UOpNode -> ST s ()
 indexDomainST st bounds n = case (n.instr, n.src) of
   (InstRange _ body, [ext]) => bind body [ext]
-  (InstReduce _ body, [ext, _]) => bind body [ext]
+  (InstReduce _ _ body, [ext, _]) => bind body [ext]
   (InstArrayBuild _ body, exts) => bind body exts
   (InstGuard g _ _, xs) => case guardCondition g xs of
     Just (_, SignedIndexBelow ext) => insertNatMap bounds n.nodeId ext

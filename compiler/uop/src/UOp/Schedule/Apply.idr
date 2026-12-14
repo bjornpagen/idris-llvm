@@ -210,8 +210,8 @@ fresh node = MkBuildM $ \st =>
   let nid = st.nextId
   in (nid, MkGraphAcc (S nid) (node nid :: st.nodesRev))
 
-emitNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
-emitNode fl ty r src ins = fresh $ \u => MkUOpNode u fl ty r src ins
+emitNode : Ty -> RegionId -> List UOpId -> Instruction -> BuildM UOpId
+emitNode ty r src ins = fresh $ \u => MkUOpNode u ty r src ins
 
 export
 blockParam : Ty -> OwnershipMode -> BuildM BlockArg
@@ -227,15 +227,15 @@ typedParam t mode = do
 
 export
 emitI64 : Integer -> RegionId -> BuildM UOpId
-emitI64 v r = emitNode 0 i64Ty r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
+emitI64 v r = emitNode i64Ty r [] (InstConst (CBits W64 Signed (maskBits W64 v)))
 
 export
 emitU64 : Integer -> RegionId -> BuildM UOpId
-emitU64 v r = emitNode 0 (TInt W64 Unsigned) r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
+emitU64 v r = emitNode (TInt W64 Unsigned) r [] (InstConst (CBits W64 Unsigned (maskBits W64 v)))
 
 export
 emitU32 : Integer -> RegionId -> BuildM UOpId
-emitU32 v r = emitNode 0 (TInt W32 Unsigned) r [] (InstConst (CBits W32 Unsigned (maskBits W32 v)))
+emitU32 v r = emitNode (TInt W32 Unsigned) r [] (InstConst (CBits W32 Unsigned (maskBits W32 v)))
 
 export
 extent : Nat -> RegionId -> BuildM (Operand (TInt W64 Signed))
@@ -243,7 +243,7 @@ extent n r = Result <$> emitI64 (cast n) r
 
 export
 int32 : Integer -> RegionId -> BuildM (Operand (TInt W32 Signed))
-int32 v r = Result <$> emitNode 0 i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
+int32 v r = Result <$> emitNode i32T r [] (InstConst (CBits W32 Signed (maskBits W32 v)))
 
 export
 reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
@@ -251,14 +251,14 @@ reductionIndex body = Counter <$> blockParam i64Ty Borrow
 
 export
 emitBool : Bool -> RegionId -> BuildM UOpId
-emitBool b r = emitNode 0 TBool r [] (InstConst (CBool b))
+emitBool b r = emitNode TBool r [] (InstConst (CBool b))
 
 export
 emitFloatBits : Ty -> Bits64 -> RegionId -> BuildM UOpId
-emitFloatBits TF64 bits r = emitNode 0 TF64 r [] (InstConst (CF64 bits))
+emitFloatBits TF64 bits r = emitNode TF64 r [] (InstConst (CF64 bits))
 emitFloatBits ty   bits r = do
-  c64 <- emitNode 0 TF64 r [] (InstConst (CF64 bits))
-  emitNode 0 ty r [c64] (InstCast CastNumNarrow)
+  c64 <- emitNode TF64 r [] (InstConst (CF64 bits))
+  emitNode ty r [c64] (InstCast CastNumNarrow)
 
 export
 floatValue : (t : Ty) -> {auto 0 flt : IsArithFloat t} -> Bits64 -> RegionId -> BuildM (Operand t)
@@ -266,20 +266,20 @@ floatValue t bits r = Result <$> emitFloatBits t bits r
 
 export
 emitZero : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} -> RegionId -> BuildM (Operand t)
-emitZero (TInt w s) r = Result <$> emitNode 0 (TInt w s) r [] (InstConst (CBits w s 0))
+emitZero (TInt w s) r = Result <$> emitNode (TInt w s) r [] (InstConst (CBits w s 0))
 emitZero t r = Result <$> emitFloatBits t f64PosZeroBits r
 
 export
 emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
-emitAlu op ty r srcs = emitNode 0 ty r srcs (InstAlu op)
+emitAlu op ty r srcs = emitNode ty r srcs (InstAlu op)
 
 export
 emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
-emitCast cop ty r src = emitNode 0 ty r [src] (InstCast cop)
+emitCast cop ty r src = emitNode ty r [src] (InstCast cop)
 
 export
 emitWhere : Ty -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitWhere ty r cond tVal fVal = emitNode 0 ty r [cond, tVal, fVal] InstWhere
+emitWhere ty r cond tVal fVal = emitNode ty r [cond, tVal, fVal] InstWhere
 
 export
 emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
@@ -289,23 +289,23 @@ emitBoolAnd r a b = do
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitLoad ty r buf ix = emitNode 0 ty r [buf, ix] InstLoad
+emitLoad ty r buf ix = emitNode ty r [buf, ix] InstLoad
 
 export
 emitStore : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-emitStore r buf ix val = emitNode 0 TUnit r [buf, ix, val] InstStore
+emitStore r buf ix val = emitNode TUnit r [buf, ix, val] InstStore
 
 export
 emitRange : AxisKind -> RegionId -> UOpId -> RegionId -> BuildM UOpId
-emitRange ax r ext bodyR = emitNode 0 TUnit r [ext] (InstRange ax bodyR)
+emitRange ax r ext bodyR = emitNode TUnit r [ext] (InstRange ax bodyR)
 
 emitReturn : RegionId -> UOpId -> BuildM UOpId
-emitReturn r val = emitNode 0 TUnit r [val] InstReturn
+emitReturn r val = emitNode TUnit r [val] InstReturn
 
 export
 emitUnitRet : RegionId -> BuildM UOpId
 emitUnitRet r = do
-  u <- emitNode 0 TUnit r [] (InstConst CUnit)
+  u <- emitNode TUnit r [] (InstConst CUnit)
   emitReturn r u
 
 export
@@ -329,12 +329,12 @@ loadValue t r buf ix = Result <$> emitLoad t r buf ix
 ||| Close the body and emit its parent together. The index belongs to this
 ||| body. Its return and the seed have one type, which determines the result.
 export
-emitReduce : Bits16 -> (ac : AcOp) -> {t : Ty} -> {auto 0 ok : ReduceTyping ac t} ->
+emitReduce : FpContract -> (ac : AcOp) -> {t : Ty} -> {auto 0 ok : ReduceTyping ac t} ->
              RegionId -> Operand (TInt W64 Signed) -> Operand t -> (body : RegionId) ->
              IndexParam body -> List UOpId -> Operand t -> BuildM (Operand t, RegionNode)
-emitReduce fl ac {t} {ok} parent count seed body ix stmts element = do
+emitReduce contract ac {t} {ok} parent count seed body ix stmts element = do
   ret <- emitReturn body element.ref
-  result <- fresh $ \u => mkReduction u fl ac t {ok} parent count.ref seed.ref body
+  result <- fresh $ \u => mkReduction u contract ac t {ok} parent count.ref seed.ref body
   pure (Result result, MkRegionNode body (Just parent) RgnReduceBody [ix.indexArg] [] stmts ret)
 
 -- Both matrix builders have exactly this loop nest and arithmetic.
@@ -354,7 +354,7 @@ gemmLoop t a b c rows cols inner = do
   bi <- emitAlu AluAdd i64Ty 3 [kN, j.argId]
   bv <- emitLoad t 3 b bi
   product <- aluValue (if isFloatTy t then AluFMul else AluMul) t 3 [av, bv]
-  (dot, body) <- emitReduce 0 AcAdd 2 inner seed 3 k [av, bv] product
+  (dot, body) <- emitReduce fpContractStrict AcAdd 2 inner seed 3 k [av, bv] product
   iN <- emitAlu AluMul i64Ty 2 [i.argId, cols]
   ci <- emitAlu AluAdd i64Ty 2 [iN, j.argId]
   store <- emitStore 2 c ci dot.ref
@@ -435,7 +435,7 @@ mkTwoPassReduceGraph nm t rows cols =
        j <- reductionIndex 2
        ix <- emitAlu AluAdd i64Ty 2 [row,j.counter]
        v <- loadValue t 2 x.argId ix
-       (largest, first) <- emitReduce 0 AcMax 1 n z 2 j [v.ref] v
+       (largest, first) <- emitReduce fpContractStrict AcMax 1 n z 2 j [v.ref] v
        k <- reductionIndex 3
        iy <- emitAlu AluAdd i64Ty 3 [row,k.counter]
        w <- emitLoad t 3 x.argId iy
@@ -443,7 +443,7 @@ mkTwoPassReduceGraph nm t rows cols =
                  then do d <- emitAlu AluFSub t 3 [w,largest.ref]
                          aluValue AluExp t 3 [d]
                  else aluValue AluSub t 3 [largest.ref,w]
-       (totalSum, second) <- emitReduce 0 AcAdd 1 n z 3 k [w] term
+       (totalSum, second) <- emitReduce fpContractStrict AcAdd 1 n z 3 k [w] term
        store <- emitStore 1 dst.argId i.argId totalSum.ref
        endI <- emitUnitRet 1
        outer <- emitRange AxisLoop 0 m 1

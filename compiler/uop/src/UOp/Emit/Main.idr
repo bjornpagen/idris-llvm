@@ -285,8 +285,7 @@ emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir progName actualOut tc False packages reactor
-          Right res <- runLlvmPipeline (emissionModule planned) plan
-                         (\x,y => llvmTy layouts x == llvmTy layouts y) shards drvOpts
+          Right res <- runLlvmPipeline (emissionModule planned) plan shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err

@@ -14,6 +14,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Search

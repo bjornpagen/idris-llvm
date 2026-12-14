@@ -27,13 +27,13 @@ bits get u = do
 binary : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe (AluOp, UOpId, UOpId)
 binary get u = do
   n <- get u
-  (InstAlu op, [x,y], 0) <- pure (n.instr,n.src,n.flags) | _ => Nothing
+  (InstAlu op, [x,y]) <- pure (n.instr,n.src) | _ => Nothing
   Just (op,x,y)
 
 unary : (UOpId -> Maybe UOpNode) -> AluOp -> UOpId -> Maybe UOpId
 unary get op u = do
   n <- get u
-  (InstAlu a, [x], 0) <- pure (n.instr,n.src,n.flags) | _ => Nothing
+  (InstAlu a, [x]) <- pure (n.instr,n.src) | _ => Nothing
   guard (a == op)
   Just x
 
@@ -180,7 +180,7 @@ export
 selectScalar : HwTarget -> (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) ->
                (UOpId -> UOpId) -> UOpNode -> UOpNode -> Maybe PeepExpr
 selectScalar hw ty get resolve orig n =
-  if n.flags /= 0 || not (floatingRecipe n) then Nothing else
+  if not (floatingRecipe n) then Nothing else
   case (algebra get n, tryPeepNodeWith get resolve get orig n) of
     (Nothing,Nothing) => Nothing
     (a,b) => snd (foldl choose (budget, Nothing) [a,b])

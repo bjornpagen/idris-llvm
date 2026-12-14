@@ -4,7 +4,6 @@
 module Array.Device.Graph
 
 import Array.ML.Ops
-import Data.Bits
 import Data.List
 import Data.Vect
 import UOp.Arena
@@ -183,8 +182,8 @@ pitch (S _) bound = pure bound
 ||| Output axes are independent. The inner reduction carries the user's
 ||| arithmetic permissions and the source seed rounded to the accumulator.
 export
-denseGraph : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> Bits16 -> Bits64 -> FnGraph
-denseGraph nm rows cols inner prec layout redFl seed =
+denseGraph : String -> RowExtent -> Nat -> Nat -> DensePrec -> RhsLayout -> FpContract -> Bits64 -> FnGraph
+denseGraph nm rows cols inner prec layout contract seed =
   let ps     = densePrecSpec prec
       inT    = floatTy ps.inDt
       accT   = floatTy ps.accDt
@@ -208,7 +207,7 @@ denseGraph nm rows cols inner prec layout redFl seed =
        aW   <- emitAccumOperand ps 3 aV
        bW   <- emitAccumOperand ps 3 bV
        pr   <- aluValue AluFMul (floatTy ps.accDt) 3 [aW, bW]
-       (red, dot) <- emitReduce redFl AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
+       (red, dot) <- emitReduce contract AcAdd {ok = ReduceFAdd {flt = floatProof ps.accDt}}
                           2 cK z0 3 pKi [aV, bV] pr
        outV <- if accT /= outT then emitCast CastNumNarrow outT 2 red.ref else pure red.ref
        iN   <- emitAlu AluMul i64T 2 [pI.argId, ldN]
@@ -225,7 +224,7 @@ denseGraph nm rows cols inner prec layout redFl seed =
 ||| Both consumers read the original backing. A transpose exchanges
 ||| coefficients, and a broadcast has a zero coefficient.
 public export
-data RowAction = Scale Bits64 | Sum Bits16 Bits64 (RowResult Bits64)
+data RowAction = Scale Bits64 | Sum FpContract Bits64 (RowResult Bits64)
 
 scaleInto : RegionId -> UOpId -> Bits64 -> UOpId -> UOpId -> BuildM UOpId
 scaleInto r dst bits index val = do
@@ -236,7 +235,7 @@ scaleInto r dst bits index val = do
 -- The writer closes over the result parameters of this signature.
 -- Every store consumes the same completed reduction directly.
 data RowBody = MapBody UOpId Bits64
-             | FoldBody Bits16 Bits64 (UOpId -> Operand TF32 -> BuildM (List UOpId))
+             | FoldBody FpContract Bits64 (UOpId -> Operand TF32 -> BuildM (List UOpId))
 
 export
 rowGraph : String -> RowExtent -> TensorBindingDesc -> RowAction -> FnGraph
@@ -245,16 +244,16 @@ rowGraph nm rows x action =
       out = (TLArray 1 TF32, Unique)
   in case action of
        Scale f => arrayKernel nm rows [src, out] $ \[buf, dst] => build buf (MapBody dst f)
-       Sum flags seed RawRows => arrayKernel nm rows [src, out] $ \[buf, dst] =>
-         build buf (FoldBody flags seed (\i, red => do
+       Sum contract seed RawRows => arrayKernel nm rows [src, out] $ \[buf, dst] =>
+         build buf (FoldBody contract seed (\i, red => do
            st <- emitStore 1 dst i red.ref
            pure [st]))
-       Sum flags seed (ScaledRows f) => arrayKernel nm rows [src, out] $ \[buf, dst] =>
-         build buf (FoldBody flags seed (\i, red => do
+       Sum contract seed (ScaledRows f) => arrayKernel nm rows [src, out] $ \[buf, dst] =>
+         build buf (FoldBody contract seed (\i, red => do
            st <- scaleInto 1 dst f i red.ref
            pure [st]))
-       Sum flags seed (BothRows f) => arrayKernel nm rows [src, out, out] $ \[buf, raw, dst] =>
-         build buf (FoldBody flags seed (\i, red => do
+       Sum contract seed (BothRows f) => arrayKernel nm rows [src, out, out] $ \[buf, raw, dst] =>
+         build buf (FoldBody contract seed (\i, red => do
            st <- emitStore 1 raw i red.ref
            scaled <- scaleInto 1 dst f i red.ref
            pure [st, scaled]))
@@ -281,9 +280,9 @@ rowGraph nm rows x action =
            ret <- emitUnitRet 2
            loop <- emitRange AxisGlobal 1 n.ref 2
            pure (the (List UOpId) [loop], MkRegionNode 2 (Just 1) RgnRangeBody [j.indexArg] [] [val.ref, store] ret)
-         FoldBody flags bits write => do
+         FoldBody contract bits write => do
            seed <- floatValue TF32 bits 1
-           (red, fold) <- emitReduce flags AcAdd 1 n seed 2 j [val.ref] val
+           (red, fold) <- emitReduce contract AcAdd 1 n seed 2 j [val.ref] val
            stores <- write i red
            pure (red.ref :: stores, fold)
        exit <- emitUnitRet 1
@@ -312,7 +311,7 @@ weightedGraph nm rows bits =
          x <- emitLoad TF32 2 samples idx
          term <- aluValue AluFMul TF32 2 [x, w]
          seed <- floatValue TF32 bits 1
-         (red, fold) <- emitReduce 0 AcAdd 1 count seed 2 j [idx, w, x] term
+         (red, fold) <- emitReduce fpContractStrict AcAdd 1 count seed 2 j [idx, w, x] term
          st <- emitStore 1 dst i red.ref
          exit <- emitUnitRet 1
          outer <- emitRange AxisGlobal 0 m 1

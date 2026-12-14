@@ -788,13 +788,13 @@ requireDotArith site True arith =
       "supply ArithFpContractReassoc"
     ArithFpExactOrder => reject RuleStrictFpOrder
       "an ordered dot forbids contraction and reassociation"
-      "enable both nfFpContract and nfReduceReassoc on the reduction"
+      "enable both FMA contraction and reassociation on the reduction"
     ArithFpContractOnly => reject RuleContractWithoutReassoc
       "the dot requires reduction reassociation"
-      "also enable nfReduceReassoc on the reduction"
+      "also enable reassociation on the reduction"
     ArithFpReassocOnly => reject RuleReassocWithoutContract
       "the dot requires multiply-add contraction"
-      "also enable nfFpContract on the reduction"
+      "also enable FMA contraction on the reduction"
     ArithFpContractReassoc => Right ArithFpContractReassoc
   where
     reject : TpuRefusalRule -> String -> String -> Either TpuEmitErr TpuArithContract

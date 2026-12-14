@@ -45,14 +45,14 @@ index g =
       blocks = denseFromKeyed (.rgnId) g.regions
       root = denseLookup g.root blocks
       keys = case root >>= (\r => denseLookup r.term nodes) of
-        Just (Result (MkUOpNode _ _ _ _ _ (InstSwitch arms _))) => SM.fromList arms
+        Just (Result (MkUOpNode _ _ _ _ (InstSwitch arms _))) => SM.fromList arms
         _ => SM.empty
   in Indexed g nodes blocks keys (length g.regions) (any usesOrigin g.nodes)
   where
     usesOrigin : UOpNode -> Bool
     usesOrigin n = case n.instr of
       InstReset (TakeFields _ _) => True
-      InstReuse _ _ mask => mask /= 0
+      InstReuse _ _ plan => reuseMask plan /= 0
       _ => False
 
 node : View -> UOpId -> Maybe UOpNode
@@ -74,7 +74,7 @@ literal g u i = do
 
 relative : View -> UOpId -> Nat -> UOpId -> Maybe ()
 relative g top amount p = do
-  MkUOpNode _ _ _ _ [x, k] (InstAlu AluSub) <- node g p | _ => Nothing
+  MkUOpNode _ _ _ [x, k] (InstAlu AluSub) <- node g p | _ => Nothing
   guard (x == top)
   literal g k amount
 

@@ -123,12 +123,12 @@ replace reg edit n = do
       v <- readSTRef edit.fresh
       writeSTRef edit.fresh (S v)
       ifST (isNil caps) (do
-        _ <- pushSTVec edit.extra (mkPureNode v 0 (TSum sid) h [] (InstConst (CAtom sid cid))).node
+        _ <- pushSTVec edit.extra (mkPureNode v (TSum sid) h [] (InstConst (CAtom sid cid))).node
         pure ()) (do
-        _ <- pushSTVec edit.extra (mkStmtNode v 0 (TSum sid) h caps (InstCon sid cid 0)).node
+        _ <- pushSTVec edit.extra (mkStmtNode v (TSum sid) h caps (InstCon sid cid FreshCell)).node
         insertST edit.before u [v])
       let k = if caf && reg.staticCells then AllocCaf else AllocIORef
-      pure (Just (mkStmtNode u 0 (TIORef (TSum sid)) h [v] (InstAlloc k)).node)
+      pure (Just (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k)).node)
     (InstMemoForce loc, a, [ref]) => do
       ty <- closeTy reg a
       family <- intern reg ty
@@ -136,11 +136,11 @@ replace reg edit n = do
       let t = S v
           g = S t
       writeSTRef edit.fresh (S g)
-      _ <- pushSTVec edit.extra (mkStmtNode v 0 (TSum family.sid) h [ref] InstLoad).node
-      _ <- pushSTVec edit.extra (mkStmtNode t 0 tagTy h [v] InstTag).node
-      _ <- pushSTVec edit.extra (mkStmtNode g 0 tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
+      _ <- pushSTVec edit.extra (mkStmtNode v (TSum family.sid) h [ref] InstLoad).node
+      _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
+      _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
       insertST edit.before u [v,t,g]
-      pure (Just (mkStmtNode u 0 ty h [ref,v,g] (InstCall family.entry (forceName family.sid))).node)
+      pure (Just (mkStmtNode u ty h [ref,v,g] (InstCall family.entry (forceName family.sid))).node)
     _ => do
       ty <- closeTy reg n.ty
       pure (Just ({ty := ty} n))
@@ -179,15 +179,15 @@ entryPoint f dispatch =
   let state = TSum f.sid
       answer = f.answer
       args = [MkBlockArg 0 (TIORef state) Borrow, MkBlockArg 1 state Owned, MkBlockArg 2 tagTy Owned]
-      nodes = [ (mkTermNode 3 0 TUnit 0 [2] (InstSwitch [(1,1)] 2)).node
-              , (mkStmtNode 4 0 answer 1 [1] (InstField f.sid 1 0)).node
-              , (mkTermNode 5 0 TUnit 1 [4] InstReturn).node
-              , (mkPureNode 6 0 state 2 [] (InstConst (CAtom f.sid 0))).node
-              , (mkStmtNode 7 0 TUnit 2 [0,6] InstStore).node
-              , (mkStmtNode 8 0 answer 2 [1] (InstCall dispatch.dispatchFnIdx dispatch.dispatchName)).node
-              , (mkStmtNode 9 0 state 2 [8] (InstCon f.sid 1 0)).node
-              , (mkStmtNode 10 0 TUnit 2 [0,9] InstStore).node
-              , (mkTermNode 11 0 TUnit 2 [8] InstReturn).node ]
+      nodes = [ (mkTermNode 3 TUnit 0 [2] (InstSwitch [(1,1)] 2)).node
+              , (mkStmtNode 4 answer 1 [1] (InstField f.sid 1 0)).node
+              , (mkTermNode 5 TUnit 1 [4] InstReturn).node
+              , (mkPureNode 6 state 2 [] (InstConst (CAtom f.sid 0))).node
+              , (mkStmtNode 7 TUnit 2 [0,6] InstStore).node
+              , (mkStmtNode 8 answer 2 [1] (InstCall dispatch.dispatchFnIdx dispatch.dispatchName)).node
+              , (mkStmtNode 9 state 2 [8] (InstCon f.sid 1 FreshCell)).node
+              , (mkStmtNode 10 TUnit 2 [0,9] InstStore).node
+              , (mkTermNode 11 TUnit 2 [8] InstReturn).node ]
       blocks = [ MkRegionNode 0 Nothing RgnFnBody args [] [] 3
                , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4] 5
                , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [7,8,9,10] 11 ]

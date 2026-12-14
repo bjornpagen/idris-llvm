@@ -5,10 +5,8 @@
 |||
 ||| Floating-point arithmetic defaults strictly to IEEE-754 `.rn` rounding
 ||| (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, `fma.rn`, `sqrt.rn`, `rcp.rn`).
-||| Hardware SFU `.approx` instructions (`ex2.approx.ftz.f32`, `lg2.approx.f32`,
-||| `rsqrt.approx.f32`, `sin.approx.f32`, `cos.approx.f32`) are NEVER emitted
-||| silently — they require the explicit `nfApproxMath` flag on the `OpAlu` node
-||| (neither `nfFpContract` nor `nfReduceReassoc` authorizes SFU approximations).
+||| Scalar arithmetic has no approximation permission. A reduction's
+||| arithmetic contract applies only to its own combining operations.
 module UOp.Emit.PTX.Alu
 
 import Data.List
@@ -24,13 +22,6 @@ import UOp.Typed
 import UOp.Types
 
 %default total
-
--- IEEE-754 binary64 constants for log2(e) and ln(2)
-log2eBits : Bits64
-log2eBits = 0x3FF71547652B82FE -- 1.4426950408889634
-
-ln2Bits : Bits64
-ln2Bits = 0x3FE62E42FEFA39EF   -- 0.6931471805599453
 
 emitShiftConstP : Width -> Signedness -> Bool -> String -> String -> Integer -> PtxState -> PtxState
 emitShiftConstP w s isLeft dst a0 c st0 =
@@ -136,16 +127,6 @@ emitEuclidP w isMod dst a0 a1 st0 =
                $ op3 ("div" ++ sSfx) q a0 safeB s11
        in canonIntP w Signed dst s12
 
-emitSfuF32P : UOpNode -> AluOp -> PtxFloatTy -> String -> (String -> PtxState -> PtxState) -> PtxState -> Either String PtxState
-emitSfuF32P nd aop ft dst body st0 =
-  if not (aluAllowsApprox nd) then
-    Left ("PTX strict IEEE arithmetic forbids approximate SFU '" ++ aluOpName aop
-          ++ "' at v" ++ show nd.nodeId
-          ++ " (requires explicit nfApproxMath flag; nfFpContract and nfReduceReassoc do not authorize SFU approximations)")
-  else case ft of
-    PF64 => Left ("PTX SFU transcendental '" ++ aluOpName aop ++ "' does not support f64")
-    _    => Right (canonFloatP ft dst (body dst ({ sfuUse := ExplicitApproxSfu } st0)))
-
 emitAluScalarP : IndexedGraph -> AluOp -> UOpNode -> PtxScalarTy -> List Ty -> List String ->
                  PtxState -> Either String PtxState
 emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
@@ -222,34 +203,10 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluCeil, PSFloat ft, [_], [a0]) =>
       let fs = if ft == PF64 then ".f64" else ".f32"
       in finish (op2 ("cvt.rpi" ++ fs ++ fs) dst a0 st1)
-    (AluExp2, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "ex2.approx.ftz.f32" d a0 s) st1)
-    (AluLog2, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "lg2.approx.f32" d a0 s) st1)
     (AluRsqrt, PSFloat ft, [_], [a0]) =>
-      if aluAllowsApprox nd && ft /= PF64 then
-        map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "rsqrt.approx.f32" d a0 s) st1)
-      else
-        -- Strict IEEE (or f64): compute `rcp.rn(sqrt.rn(x))` with zero `.approx`.
-        let fs = if ft == PF64 then ".f64" else ".f32"
-            (sq, s2) = allocS (ptxScalarRegClass (PSFloat ft)) st1
-        in finish (canonFloatP ft dst (op2 ("rcp.rn" ++ fs) dst sq (op2 ("sqrt.rn" ++ fs) sq a0 s2)))
-    (AluSin, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "sin.approx.f32" d a0 s) st1)
-    (AluCos, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) (emitSfuF32P nd aop ft dst (\d, s => op2 "cos.approx.f32" d a0 s) st1)
-    (AluTan, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) $ emitSfuF32P nd aop ft dst (\d, s =>
-        let (sn, s2) = rF32 s; (cs, s3) = rF32 s2
-        in op3 "div.rn.f32" d sn cs (op2 "cos.approx.f32" cs a0 (op2 "sin.approx.f32" sn a0 s3))) st1
-    (AluExp, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) $ emitSfuF32P nd aop ft dst (\d, s =>
-        let (sc, s2) = rF32 s
-        in op2 "ex2.approx.ftz.f32" d sc (op3 "mul.rn.f32" sc a0 (hexF32FromF64Bits log2eBits) s2)) st1
-    (AluLog, PSFloat ft, [_], [a0]) =>
-      map (bindP nd.nodeId dst) $ emitSfuF32P nd aop ft dst (\d, s =>
-        let (lg, s2) = rF32 s
-        in op3 "mul.rn.f32" d lg (hexF32FromF64Bits ln2Bits) (op2 "lg2.approx.f32" lg a0 s2)) st1
+      let fs = if ft == PF64 then ".f64" else ".f32"
+          (sq, s2) = allocS (ptxScalarRegClass (PSFloat ft)) st1
+      in finish (canonFloatP ft dst (op2 ("rcp.rn" ++ fs) dst sq (op2 ("sqrt.rn" ++ fs) sq a0 s2)))
     (AluASin, _, _, _) => Left "unsupported inverse trig ALU op in PTX: asin"
     (AluACos, _, _, _) => Left "unsupported inverse trig ALU op in PTX: acos"
     (AluATan, _, _, _) => Left "unsupported inverse trig ALU op in PTX: atan"
@@ -351,10 +308,6 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
       finish (canonFloatP ft dst (op3 ("mul.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1))
     (AluFDiv, PSFloat ft, [_, _], [a0, a1]) =>
       finish (canonFloatP ft dst (op3 ("div.rn" ++ (if ft == PF64 then ".f64" else ".f32")) dst a0 a1 st1))
-    (AluFPow, PSFloat ft, [_, _], [a0, a1]) =>
-      map (bindP nd.nodeId dst) $ emitSfuF32P nd aop ft dst (\d, s =>
-        let (lg, s2) = rF32 s; (pr, s3) = rF32 s2
-        in op2 "ex2.approx.ftz.f32" d pr (op3 "mul.rn.f32" pr a1 lg (op2 "lg2.approx.f32" lg a0 s3))) st1
     -- Comparisons (result is PSBool)
     (AluEq, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0
@@ -447,7 +400,7 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
                 (insn ("lop3.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ", " ++ show (cast {to = Nat} imm) ++ ";") st1))
     (AluPrmt, PSInt W32 _, [_, _, _], [a0, a1, a2]) =>
       finish (insn ("prmt.b32 " ++ dst ++ ", " ++ a0 ++ ", " ++ a1 ++ ", " ++ a2 ++ ";") st1)
-    _ => Left ("unsupported ALU op in PTX kernel: " ++ aluOpName aop)
+    _ => Left ("no strict PTX lowering for " ++ aluOpName aop ++ " at v" ++ show nd.nodeId)
 
 emitAluP : IndexedGraph -> UOpNode -> AluOp -> PtxState -> Either String PtxState
 emitAluP ig nd aop st0 = do

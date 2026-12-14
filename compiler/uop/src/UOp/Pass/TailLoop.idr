@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared tail-pass primitives in flat O(1) `Linear.ST` (`STTables`):
-||| `NF_MUST_TAIL`, `STFnArena` mutable graph builder,
+||| `STFnArena` mutable graph builder,
 ||| O(R) memoized region-chain bitsets, iterative Tarjan call-graph SCCs over
 ||| sparse adjacency lists, trailing-gap safety checks, state-loop
 ||| wrapping, and self-recursive `OpTailCall` -> a loop label with `OpJump` promotion.
@@ -105,25 +105,25 @@ freshArgST arena ty mode = do
   pure (MkBlockArg u ty mode)
 
 public export
-appendFreshPureST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+appendFreshPureST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                     {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
-appendFreshPureST arena flags ty home srcs ins {ok} = do
+appendFreshPureST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkPureNode nid flags ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkPureNode nid ty home srcs ins {ok})
 
 public export
-appendFreshStmtST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+appendFreshStmtST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                     {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
-appendFreshStmtST arena flags ty home srcs ins {ok} = do
+appendFreshStmtST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkStmtNode nid flags ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkStmtNode nid ty home srcs ins {ok})
 
 public export
-appendFreshTermST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+appendFreshTermST : STFnArena s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                     {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
-appendFreshTermST arena flags ty home srcs ins {ok} = do
+appendFreshTermST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkTermNode nid ty home srcs ins {ok})
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
@@ -285,6 +285,25 @@ computeFnRetRgnsST rgnMap rgns rCap =
     if isValueSubRgnKind rn.kind then RgnStopFalse
     else case rn.parent of Nothing => RgnStopTrue; Just _ => RgnFollowParent)
 
+-- Linked verification has checked actuals and region result types.
+-- A tail call in a value body returns to that body, so it still contributes
+-- a non-tail edge to its enclosing function's call graph.
+export
+forEachCallST : FnGraph -> (String -> Bool -> ST s ()) -> ST s ()
+forEachCallST fg visit = do
+  returning <- ifST (any (isValueSubRgnKind . (.kind)) fg.regions)
+    (do let cap = regionCapacity fg
+        regions <- newSTNatMap cap
+        forEachST fg.regions (\r => insertNatMap regions r.rgnId r)
+        map Just (computeFnRetRgnsST regions fg.regions cap))
+    (pure Nothing)
+  forEachST fg.nodes (\n => case n.instr of
+    InstCall _ name => visit name False
+    InstTailCall _ name => case returning of
+      Nothing => visit name True
+      Just exits => testBitST exits n.home >>= visit name
+    _ => pure ())
+
 public export
 computeInLoopRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> ST s (STBitSet s)
 computeInLoopRgnsST rgnMap rgns rCap =
@@ -339,7 +358,7 @@ enterLoopST arena body initial state = do
     u <- allocFreshNodeIdST arena
     pure ({argId := u} a)) body.args
   let actuals = map snd state ++ map argId args
-  jump <- appendFreshTermST arena 0 TUnit root actuals (InstJump body.rgnId)
+  jump <- appendFreshTermST arena TUnit root actuals (InstJump body.rgnId)
   rid <- appendFreshRootRegionST arena args [(length initial, body.rgnId)] initial jump
   putRegionST arena ({parent := Just rid, kind := RgnLoop, args := map fst state ++ body.args} body)
   writeSTRef arena.rootRef rid
@@ -352,10 +371,10 @@ wrapFnBodyInStateLoopST arena body seed = do
   (initStateId, stateTy, stateMode, initial) <- case seed of
     Destination result => do
       let hole = THolePtr result
-      u <- appendFreshStmtST arena 0 hole newRootR [] (InstHole HoleRoot)
+      u <- appendFreshStmtST arena hole newRootR [] (InstHole HoleRoot)
       pure (u, hole, Owned, [u])
     IdentityValue k mode => do
-      u <- appendFreshPureST arena 0 (constTy k) newRootR [] (InstConst k)
+      u <- appendFreshPureST arena (constTy k) newRootR [] (InstConst k)
       pure (u, constTy k, mode, [])
   state <- freshArgST arena stateTy stateMode
   root <- enterLoopST arena body initial [(state, initStateId)]
@@ -366,7 +385,7 @@ rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId ->
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
-    putNodeST arena (mkTermNode termId 0 TUnit tn.home (stateVal :: args) (InstJump loopR)).node)
+    putNodeST arena (mkTermNode termId TUnit tn.home (stateVal :: args) (InstJump loopR)).node)
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -393,11 +412,11 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
               (InstTailCall cid nm, tcSrc) =>
                 ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshStmtST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
+                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall cid nm)
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
-                      putNodeST arena (mkTermNode rn.term 0 TUnit rid [resId] InstReturn).node)
+                      putNodeST arena (mkTermNode rn.term TUnit rid [resId] InstReturn).node)
               _ => pure ()))))
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
@@ -451,32 +470,22 @@ computeCallGraphST mod = do
     u <- readSTRef fnIdxRef
     writeSTRef fnIdxRef (S u)
     unlessST (fg.fnName == "idris_main" || isGpuKernelFn fg) $ do
-      let rCap = regionCapacity fg
-      rMap <- newSTNatMap rCap
-      forEachST fg.regions (\rn => insertNatMap rMap rn.rgnId rn)
-      fnRetBS <- computeFnRetRgnsST rMap fg.regions rCap
-      forEachST fg.nodes (\nd => do
-        inRet <- testBitST fnRetBS nd.home
-        let edge = \ordinary, nm =>
-              whenJustST (smLookup nm nameMap) (\v => do
-                prev <- readIdTableOr seen v NoEdge
-                let hasEdge = case prev of
-                                TailFrom c => c == u
-                                NonTailFrom c => c == u
-                                NoEdge => False
-                    hasNonTail = case prev of
-                                   NonTailFrom c => c == u
-                                   _ => False
-                unlessST hasEdge (modifyIdTable adjTbl u (v ::))
-                ifST ordinary
-                  (unlessST hasNonTail $ do
-                    modifyIdTable ntTbl u (v ::)
-                    writeIdTable seen v (NonTailFrom u))
-                  (unlessST hasEdge (writeIdTable seen v (TailFrom u))))
-        whenST inRet $ case nd.instr of
-          InstCall _ nm => edge True nm
-          InstTailCall _ nm => edge False nm
-          _ => pure ()))
+      forEachCallST fg (\nm, tail =>
+        whenJustST (smLookup nm nameMap) (\v => do
+          prev <- readIdTableOr seen v NoEdge
+          let hasEdge = case prev of
+                          TailFrom c => c == u
+                          NonTailFrom c => c == u
+                          NoEdge => False
+              hasNonTail = case prev of
+                             NonTailFrom c => c == u
+                             _ => False
+          unlessST hasEdge (modifyIdTable adjTbl u (v ::))
+          ifST (not tail)
+            (unlessST hasNonTail $ do
+              modifyIdTable ntTbl u (v ::)
+              writeIdTable seen v (NonTailFrom u))
+            (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
   sccs <- strongComponentsST adjTbl
   pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
 
@@ -652,6 +661,6 @@ lowerSelfTailLoopInFn fg0 =
             whenJustST mRn (\rn => do
               mTn <- lookupNodeST arena rn.term
               whenJustST mTn (\tn =>
-                putNodeST arena (mkTermNode tn.nodeId 0 TUnit tn.home tn.src (InstJump body.rgnId)).node))))
+                putNodeST arena (mkTermNode tn.nodeId TUnit tn.home tn.src (InstJump body.rgnId)).node))))
         fgOut <- freezeFnArenaST arena
         pure (Just fgOut))

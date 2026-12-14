@@ -71,12 +71,12 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
 -- A forwarding switch chooses how to wrap one common call. Record its
 -- argument order before considering any substitution at a call site.
 classifySwitch : STTable s UOpNode -> RegionNode -> FnGraph -> Maybe UOpNode -> ST s SwitchInput
-classifySwitch nm root fg (Just (MkUOpNode _ _ _ _ [sc] (InstSwitch _ _))) = do
+classifySwitch nm root fg (Just (MkUOpNode _ _ _ [sc] (InstSwitch _ _))) = do
   True <- pure (null root.decls) | False => pure OtherSwitch
   case root.stmts of
     [u] => do
       True <- pure (u == sc) | False => pure OtherSwitch
-      Just (MkUOpNode _ _ _ _ [p] InstTag) <- lookupST nm sc | _ => pure OtherSwitch
+      Just (MkUOpNode _ _ _ [p] InstTag) <- lookupST nm sc | _ => pure OtherSwitch
       pure (maybe OtherSwitch (TagOf . fst) (parameterAt root p))
     [] => do
       Just (k, _) <- pure (parameterAt root sc) | Nothing => pure OtherSwitch
@@ -95,7 +95,7 @@ classifySwitch nm root fg (Just (MkUOpNode _ _ _ _ [sc] (InstSwitch _ _))) = do
       case (r.stmts, t.instr) of
         ([], InstTailCall _ name) => pure (Just (name, t.src))
         (u :: us, InstReturn) => do
-          Just (MkUOpNode _ _ _ _ xs (InstCall _ name)) <- lookupST nm u | _ => pure Nothing
+          Just (MkUOpNode _ _ _ xs (InstCall _ name)) <- lookupST nm u | _ => pure Nothing
           True <- allListST (\v => map (maybe False (\n => n.op == OpCon)) (lookupST nm v)) us
             | False => pure Nothing
           pure (Just (name, xs))

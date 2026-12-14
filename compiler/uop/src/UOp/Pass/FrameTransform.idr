@@ -214,16 +214,16 @@ bindFrameArgsST arena specs = do
 
 emitConstI64ST : STFnArena s -> RegionId -> Integer -> ST s UOpId
 emitConstI64ST arena r val =
-  appendFreshPureST arena 0 (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
+  appendFreshPureST arena (TInt W64 Signed) r [] (InstConst (CBits W64 Signed (maskBits W64 val)))
 
 public export
 emitConstUnitST : STFnArena s -> RegionId -> ST s UOpId
 emitConstUnitST arena r =
-  appendFreshPureST arena 0 TUnit r [] (InstConst CUnit)
+  appendFreshPureST arena TUnit r [] (InstConst CUnit)
 
 emitFrameOpST : STFnArena s -> RegionId -> Ty -> FrameKind -> Nat -> List UOpId -> ST s UOpId
 emitFrameOpST arena r ty fk bytesOrOff srcs =
-  appendFreshStmtST arena 0 ty r srcs (InstFrameOp fk bytesOrOff)
+  appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff)
 
 setSpineST : STFnArena s -> RegionId -> List UOpId -> ST s ()
 setSpineST arena r ids = do
@@ -233,12 +233,12 @@ setSpineST arena r ids = do
 emitSubI64ST : STFnArena s -> RegionId -> UOpId -> Nat -> ST s UOpId
 emitSubI64ST arena r lhs imm = do
   cId <- emitConstI64ST arena r (cast imm)
-  appendFreshPureST arena 0 (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
+  appendFreshPureST arena (TInt W64 Signed) r [lhs, cId] (InstAlu AluSub)
 
 public export
 emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
 emitFrameTailCallST arena r args callee =
-  appendFreshTermST arena nfMustTail TUnit r args (InstTailCall 0 callee)
+  appendFreshTermST arena TUnit r args (InstTailCall 0 callee)
 
 -- Cheap pure rematerialization predicate (avoids spilling trivial integer/select ops)
 
@@ -311,7 +311,7 @@ sentinel table t = do
   Just (ResultSlot t table row ok)
 
 emitEmptyST : STFnArena s -> Ty -> ST s UOpId
-emitEmptyST arena (TSum sid) = appendFreshPureST arena 0 (TSum sid) 0 [] (InstConst (CAtom sid 0))
+emitEmptyST arena (TSum sid) = appendFreshPureST arena (TSum sid) 0 [] (InstConst (CAtom sid 0))
 emitEmptyST arena _ = emitConstUnitST arena 0
 
 -- The sentinel belongs to the entry wrapper until its callee returns.
@@ -324,7 +324,7 @@ callWorkerST arena m args = do
   base <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush bytes []
   zero <- emitConstI64ST arena 0 0
   mark <- emitFrameOpST arena 0 TUnit FrameFieldStore sent.tagOff [base,zero]
-  call <- appendFreshStmtST arena 0 TUnit 0 args (InstCall 0 m.frName)
+  call <- appendFreshStmtST arena TUnit 0 args (InstCall 0 m.frName)
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do
@@ -788,7 +788,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   tailArgs <- case calleeMem.loopInit of
     Nothing => pure callArgs
     Just (iTy, iCv) => do
-      ic <- appendFreshPureST callerArena 0 iTy rgnId [] (InstConst iCv)
+      ic <- appendFreshPureST callerArena iTy rgnId [] (InstConst iCv)
       pure (ic :: callArgs)
   tcId <- emitFrameTailCallST callerArena rgnId tailArgs calleeMem.frName
   putRegionST callerArena ({ decls := [], stmts := keptFinal, term := tcId } rn)

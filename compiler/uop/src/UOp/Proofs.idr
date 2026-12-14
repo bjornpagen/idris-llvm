@@ -912,11 +912,11 @@ holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 ||| Structured region-executing statements invalidate cached heap reads identically
 ||| to `UOp.Pass.RewritePure.nodeInvalidatesHeapReads`.
 public export
-structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) ->
+structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) -> (fp : FpContract) ->
   (instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
    instInvalidatesHeapReads (InstRange AxisLoop r) = True,
-   instInvalidatesHeapReads (InstReduce step r)    = True)
-structuredRegionsInvalidateHeapReads _ _ = (Refl, Refl, Refl)
+   instInvalidatesHeapReads (InstReduce step fp r)    = True)
+structuredRegionsInvalidateHeapReads _ _ _ = (Refl, Refl, Refl)
 
 ||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
 ||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.

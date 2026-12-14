@@ -49,7 +49,7 @@ data Instruction : Type where
   InstWhere : Instruction
   InstGuard : GuardKind -> CrashCause -> Loc -> Instruction
   InstSwitch : List (Integer, RegionId) -> RegionId -> Instruction
-  InstCon : (sumId : Nat) -> (ctorId : Nat) -> (holeMask : Bits64) -> Instruction
+  InstCon : (sumId : Nat) -> (ctorId : Nat) -> Formation -> Instruction
   InstField : (sumId : Nat) -> (ctorId : Nat) -> (fieldIdx : Nat) -> Instruction
   InstTag : Instruction
   InstLambda : Nat -> RegionId -> Instruction
@@ -60,7 +60,7 @@ data Instruction : Type where
   InstArrayIndex : Instruction
   InstArrayView : Nat -> Instruction
   InstRange : AxisKind -> RegionId -> Instruction
-  InstReduce : ScalarStep -> RegionId -> Instruction
+  InstReduce : ScalarStep -> FpContract -> RegionId -> Instruction
   InstBarrier : MemScope -> Instruction
   InstAlloc : AllocKind -> Instruction
   InstLoad : Instruction
@@ -72,7 +72,7 @@ data Instruction : Type where
   InstDrop : DropKind -> Instruction
   InstIsUnique : Instruction
   InstReset : ResetMode -> Instruction
-  InstReuse : Nat -> Nat -> (unchangedMask : Bits64) -> Instruction
+  InstReuse : Nat -> Nat -> ReusePlan -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
   InstCall : Nat -> String -> Instruction
@@ -101,7 +101,7 @@ instructionOp (InstArrayBuild _ _) = OpArrayBuild
 instructionOp InstArrayIndex = OpArrayIndex
 instructionOp (InstArrayView _) = OpArrayView
 instructionOp (InstRange _ _) = OpRange
-instructionOp (InstReduce _ _) = OpReduce
+instructionOp (InstReduce _ _ _) = OpReduce
 instructionOp (InstBarrier _) = OpBarrier
 instructionOp (InstAlloc _) = OpAlloc
 instructionOp InstLoad = OpLoad
@@ -163,7 +163,7 @@ Eq Instruction where
   InstExchange s1 h1 == InstExchange s2 h2 = s1 == s2 && h1 == h2
   InstShuffle m1 == InstShuffle m2 = m1 == m2
   InstTailCall i1 n1 == InstTailCall i2 n2 = i1 == i2 && n1 == n2
-  InstReduce a r == InstReduce b s = r == s && a.operation == b.operation && a.stateTy == b.stateTy
+  InstReduce a x r == InstReduce b y s = r == s && x == y && a.operation == b.operation && a.stateTy == b.stateTy
   _ == _ = False
 
 -- Keep the key and the result of the edge action at their concrete
@@ -186,7 +186,7 @@ traverseRegionEdges f _ (InstMemoDelay caf r) = InstMemoDelay caf <$> f r
 traverseRegionEdges f _ (InstArrayBuild rank r) = InstArrayBuild rank <$> f r
 traverseRegionEdges f _ (InstArrayUpdate r) = InstArrayUpdate <$> f r
 traverseRegionEdges f _ (InstRange ax r) = InstRange ax <$> f r
-traverseRegionEdges f _ (InstReduce ac r) = InstReduce ac <$> f r
+traverseRegionEdges f _ (InstReduce ac fp r) = InstReduce ac fp <$> f r
 traverseRegionEdges _ _ i = pure i
 
 public export
@@ -201,7 +201,6 @@ public export
 record UOpNode where
   constructor MkUOpNode
   nodeId : UOpId
-  flags  : Bits16
   ty     : Ty
   home   : RegionId
   src    : List UOpId
@@ -218,10 +217,10 @@ childRegionsOfNode n = runConst (traverseRegionEdges (\r => MkConst [r]) pure n.
 ||| A reduction has exactly one extent, seed and element producer.
 ||| The accumulator result comes from the checked operation.
 export
-mkReduction : UOpId -> Bits16 -> (ac : AcOp) -> (t : Ty) ->
+mkReduction : UOpId -> FpContract -> (ac : AcOp) -> (t : Ty) ->
               {auto 0 ok : ReduceTyping ac t} -> RegionId -> UOpId -> UOpId -> RegionId -> UOpNode
-mkReduction u fl ac t {ok} home extent seed body =
-  MkUOpNode u fl t home [extent, seed] (InstReduce (MkScalarStep ac t ok) body)
+mkReduction u fp ac t {ok} home extent seed body =
+  MkUOpNode u t home [extent, seed] (InstReduce (MkScalarStep ac t ok) fp body)
 
 export
 record Reduction where
@@ -263,10 +262,10 @@ export
 export
 viewReduction : UOpNode -> Maybe Reduction
 viewReduction nd = do
-  InstReduce step body <- pure nd.instr | _ => Nothing
+  InstReduce step fp body <- pure nd.instr | _ => Nothing
   [ext, seed] <- pure nd.src | _ => Nothing
   guard (step.stateTy == nd.ty)
-  Just (MkReduction step ext seed body (foldPermission step nd.flags))
+  Just (MkReduction step ext seed body (foldPermission step fp))
 
 -- Once the access is checked, the address is borrowed and the replacement
 -- moves into the slot. The returned old value belongs to the caller.
@@ -299,39 +298,17 @@ public export
 (.op) n = instructionOp n.instr
 
 public export
-hasFlag : Bits16 -> Bits16 -> Bool
-hasFlag fl bit = (fl .&. bit) /= 0
-
-public export nfStaticCell : Bits16
-nfStaticCell = 1
-
-public export nfMustTail : Bits16
-nfMustTail = 2
-
-public export nfReuseKnownNonNull : Bits16
-nfReuseKnownNonNull = 1024
-
-public export nfReuseSameCtor : Bits16
-nfReuseSameCtor = 2048
-
-public export isStaticCellFlag : Bits16 -> Bool
-isStaticCellFlag fl = hasFlag fl nfStaticCell
-
-validFlags : Instruction -> Bits16 -> Bool
-validFlags _ 0 = True
-validFlags (InstCon _ _ 0) fl = fl == nfStaticCell
-validFlags (InstTailCall _ _) fl = fl == nfMustTail
-validFlags (InstReuse _ _ _) fl =
-  fl == nfReuseKnownNonNull || fl == (nfReuseKnownNonNull .|. nfReuseSameCtor)
-validFlags (InstReduce _ _) fl = encodeFpContract (parseFpContract fl) == fl
-validFlags _ _ = False
+isStaticCell : UOpNode -> Bool
+isStaticCell n = case n.instr of
+  InstCon _ _ StaticCell => True
+  _ => False
 
 ||| Only literals and closed, fully initialized static cells outlive the heap.
-public export isImmortalVal : UOpNode -> Bool
+public export
+isImmortalVal : UOpNode -> Bool
 isImmortalVal nd = case nd.instr of
   InstConst _ => True
-  InstCon _ _ 0 => isStaticCellFlag nd.flags
-  _ => False
+  _ => isStaticCell nd
 
 ||| Direct and tail transfers have the same callee identity.
 public export
@@ -370,7 +347,6 @@ foldOperandModes step acc modes (u :: us) = do
 public export
 Eq UOpNode where
   a == b = a.nodeId == b.nodeId
-        && a.flags  == b.flags
         && a.ty     == b.ty
         && a.home   == b.home
         && a.src    == b.src
@@ -587,22 +563,22 @@ record CheckedNode (role : OpRole) where
   0 roleMatches : opRole node.op = role
 
 public export
-mkPureNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+mkPureNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RolePure} -> CheckedNode RolePure
-mkPureNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
+mkPureNode nid ty home srcs ins {ok} =
+  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
 
 public export
-mkStmtNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+mkStmtNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> CheckedNode RoleStmt
-mkStmtNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
+mkStmtNode nid ty home srcs ins {ok} =
+  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
 
 public export
-mkTermNode : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+mkTermNode : UOpId -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
              {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> CheckedNode RoleTerm
-mkTermNode nid fl ty home srcs ins {ok} =
-  MkCheckedNode (MkUOpNode nid fl ty home srcs ins) ok
+mkTermNode nid ty home srcs ins {ok} =
+  MkCheckedNode (MkUOpNode nid ty home srcs ins) ok
 
 
 public export
@@ -688,10 +664,10 @@ indexAddress Nothing buf _ = Left ("buffer v" ++ show buf ++ " needs an explicit
 
 public export
 recipeNode : UOpId -> RegionId -> PureKey -> UOpNode
-recipeNode u r (PKConst c) = MkUOpNode u 0 (constTy c) r [] (InstConst c)
-recipeNode u r (PKAlu op t xs) = MkUOpNode u 0 t r xs (InstAlu op)
-recipeNode u r (PKCast op t x) = MkUOpNode u 0 t r [x] (InstCast op)
-recipeNode u r (PKWhere t c a b) = MkUOpNode u 0 t r [c,a,b] InstWhere
+recipeNode u r (PKConst c) = MkUOpNode u (constTy c) r [] (InstConst c)
+recipeNode u r (PKAlu op t xs) = MkUOpNode u t r xs (InstAlu op)
+recipeNode u r (PKCast op t x) = MkUOpNode u t r [x] (InstCast op)
+recipeNode u r (PKWhere t c a b) = MkUOpNode u t r [c,a,b] InstWhere
 
 public export
 ScopedTable : Type
@@ -766,9 +742,9 @@ finishRegionRestoreScopes : ScopedTable -> RegionNode -> BuildState -> BuildStat
 finishRegionRestoreScopes = finishRegionWithScopes
 
 public export
-allocNode : Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, BuildState)
-allocNode fl t r ss ins (MkBuildState nn nr ns rs sc) =
-  (nn, MkBuildState (S nn) nr (MkUOpNode nn fl t r ss ins :: ns) rs sc)
+allocNode : Ty -> RegionId -> List UOpId -> Instruction -> BuildState -> (UOpId, BuildState)
+allocNode t r ss ins (MkBuildState nn nr ns rs sc) =
+  (nn, MkBuildState (S nn) nr (MkUOpNode nn t r ss ins :: ns) rs sc)
 
 emitConsed : RegionId -> PureKey -> BuildState -> (UOpId, Bool, BuildState)
 emitConsed r key st = case lookupScope key st.scopes of
@@ -816,30 +792,30 @@ lowerBinding r env (EAluDiv op a v1 v2) st =
 lowerBinding r env (ECast {a} cop v resTy) st =
   let u = lookupVar env v
   in if scalarCast a resTy then emitConsed r (PKCast cop resTy u) st
-     else scheduledResult (allocNode 0 resTy r [u] (InstCast cop) st)
+     else scheduledResult (allocNode resTy r [u] (InstCast cop) st)
 lowerBinding r env (EWhere a vc vt vf) st =
   let c = lookupVar env vc
       t = lookupVar env vt
       f = lookupVar env vf
-  in if isManagedTy a then scheduledResult (allocNode 0 a r [c,t,f] InstWhere st)
+  in if isManagedTy a then scheduledResult (allocNode a r [c,t,f] InstWhere st)
      else emitConsed r (PKWhere a c t f) st
 lowerBinding r env (EFieldVal sid cid fidx fty v) st =
   let u = lookupVar env v
-  in scheduledResult (allocNode 0 fty r [u] (InstField sid cid fidx) st)
+  in scheduledResult (allocNode fty r [u] (InstField sid cid fidx) st)
 lowerBinding r env (ETag v) st =
   let u = lookupVar env v
-  in scheduledResult (allocNode 0 (TInt W32 Unsigned) r [u] InstTag st)
+  in scheduledResult (allocNode (TInt W32 Unsigned) r [u] InstTag st)
 lowerBinding r env (EArrayIndex a arr idxs) st =
   let ua = lookupVar env arr
       us = lookupVectVars env idxs
-  in scheduledResult (allocNode 0 a r (ua :: us) InstArrayIndex st)
+  in scheduledResult (allocNode a r (ua :: us) InstArrayIndex st)
 lowerBinding r env (EArrayView a arr outRank off exts strs) st =
   let ua = lookupVar env arr
       uo = lookupVar env off
       ue = lookupVectVars env exts
       us = lookupVectVars env strs
       allSrc = ua :: uo :: (ue ++ us)
-  in scheduledResult (allocNode 0 (TArray outRank a) r allSrc (InstArrayView outRank) st)
+  in scheduledResult (allocNode (TArray outRank a) r allSrc (InstArrayView outRank) st)
 
 public export
 instInvalidatesHeapReads : Instruction -> Bool
@@ -883,7 +859,7 @@ mutual
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SGuard g cause loc t _ v extras body) st =
     let uv = lookupVar vEnv v
         ue = lookupAllVars vEnv extras
-        (u, st1) = allocNode 0 t r (uv :: ue) (InstGuard g cause loc) st
+        (u, st1) = allocNode t r (uv :: ue) (InstGuard g cause loc) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) body st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SJoin jParams jBody cont) st =
@@ -898,43 +874,43 @@ mutual
         rNode = regionFromSpine lr (Just r) RgnLoop pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
         initIds = lookupAllVars vEnv inits
-        (termId, st5) = allocNode 0 TUnit r initIds (InstJump lr) st3
+        (termId, st5) = allocNode TUnit r initIds (InstJump lr) st3
     in (reverse (Declare lr :: stmtsRev), termId, st5)
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 resTy r us (InstCall (fnVarIdx fv) fnName) st
+        (u, st1) = allocNode resTy r us (InstCall (fnVarIdx fv) fnName) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 sym.ret r us (InstExtCall sym.symId sym.name) st
+        (u, st1) = allocNode sym.ret r us (InstExtCall sym.symId sym.name) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCon sid cid _ finits k) st =
     let us = lookupFieldInits vEnv finits
         hmask = holeMaskOf finits
-        (u, st1) = allocNode 0 (TSum sid) r us (InstCon sid cid hmask) st
+        (u, st1) = allocNode (TSum sid) r us (InstCon sid cid (formation hmask)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleRoot hty k) st =
-    let (u, st1) = allocNode 0 (THolePtr hty) r [] (InstHole HoleRoot) st
+    let (u, st1) = allocNode (THolePtr hty) r [] (InstHole HoleRoot) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleField _ _ fidx hty cell k) st =
     let uc = lookupVar vEnv cell
-        (u, st1) = allocNode 0 (THolePtr hty) r [uc] (InstHole (HoleField fidx)) st
+        (u, st1) = allocNode (THolePtr hty) r [uc] (InstHole (HoleField fidx)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleFill hp val k) st =
     let uh = lookupVar vEnv hp
         uv = lookupVar vEnv val
-        (u, st1) = allocNode 0 TUnit r [uh, uv] (InstHole HoleFill) st
+        (u, st1) = allocNode TUnit r [uh, uv] (InstHole HoleFill) st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SHoleTake a hp k) st =
     let uh = lookupVar vEnv hp
-        (u, st1) = allocNode 0 a r [uh] (InstHole HoleTake) st
+        (u, st1) = allocNode a r [uh] (InstHole HoleTake) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k) st =
@@ -945,13 +921,13 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody lamR ENil ENil pEnv [] body st1
         rNode = regionFromSpine lamR (Just r) RgnLambda pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode 0 (TClosure cid) r capIds (InstLambda cid lamR) st3
+        (u, st4) = allocNode (TClosure cid) r capIds (InstLambda cid lamR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SApply clos _ resTy args k) st =
     let uc = lookupVar vEnv clos
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 resTy r (uc :: us) InstApply st
+        (u, st1) = allocNode resTy r (uc :: us) InstApply st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoDelay resTy isCaf capTys caps body k) st =
@@ -962,12 +938,12 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody memoR ENil ENil pEnv [] body st1
         rNode = regionFromSpine memoR (Just r) RgnMemo pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode 0 (TMemo resTy) r capIds (InstMemoDelay isCaf memoR) st3
+        (u, st4) = allocNode (TMemo resTy) r capIds (InstMemoDelay isCaf memoR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SMemoForce a thunk k) st =
     let ut = lookupVar vEnv thunk
-        (u, st1) = allocNode 0 a r [ut] (InstMemoForce (MkLoc "" 0 0)) st
+        (u, st1) = allocNode a r [ut] (InstMemoForce (MkLoc "" 0 0)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild {rank} result exts body k) st =
@@ -978,41 +954,41 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody bR ENil ENil (appendEnv pEnv vEnv) [] body st1
         rNode = regionFromSpine bR (Just r) RgnArrayBody pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode 0 result r ue (InstArrayBuild rank bR) st3
+        (u, st4) = allocNode result r ue (InstArrayBuild rank bR) st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SRange axis ext body k) st =
     let ue = lookupVar vEnv ext
         (bR, st1) = buildSubRegionSpecs (Just r) RgnRangeBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st
-        (u, st2) = allocNode 0 TUnit r [ue] (InstRange axis bR) st1
+        (u, st2) = allocNode TUnit r [ue] (InstRange axis bR) st1
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReduce step arithmetic ext initV body k) st =
     let ue = lookupVar vEnv ext
         ui = lookupVar vEnv initV
         (bR, st1) = buildSubRegionSpecs (Just r) RgnReduceBody ENil ENil vEnv [(TInt W64 Signed, Borrow)] body st
-        (u, st2) = allocNode (encodeFpContract arithmetic) step.stateTy r [ue, ui] (InstReduce step bR) st1
+        (u, st2) = allocNode step.stateTy r [ue, ui] (InstReduce step arithmetic bR) st1
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st2
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
-    let (u, st1) = allocNode 0 TUnit r [] (InstBarrier sc) st
+    let (u, st1) = allocNode TUnit r [] (InstBarrier sc) st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k) st =
     let us = lookupAllVars vEnv cnt
-        (u, st1) = allocNode 0 resTy r us (InstAlloc kind) st
+        (u, st1) = allocNode resTy r us (InstAlloc kind) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLoad t args k) st =
-    let (u, st1) = allocNode 0 t r (lookupAllVars vEnv args) InstLoad st
+    let (u, st1) = allocNode t r (lookupAllVars vEnv args) InstLoad st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SStore args k) st =
-    let (u, st1) = allocNode 0 TUnit r (lookupAllVars vEnv args) InstStore st
+    let (u, st1) = allocNode TUnit r (lookupAllVars vEnv args) InstStore st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExchange sc ch t args k) st =
-    let (u, st1) = allocNode 0 t r (lookupAllVars vEnv args) (InstExchange sc ch) st
+    let (u, st1) = allocNode t r (lookupAllVars vEnv args) (InstExchange sc ch) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayUpdate a buf idx upd k) st =
@@ -1024,79 +1000,79 @@ mutual
         (bStmts, bTerm, st2) = lowerRegionBody uR ENil ENil pEnv [] upd st1
         rNode = regionFromSpine uR (Just r) RgnUpdateBody pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode 0 TUnit r [ub, ui] (InstArrayUpdate uR) st3
+        (u, st4) = allocNode TUnit r [ub, ui] (InstArrayUpdate uR) st3
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SShuffle mode valTy vv vl k) st =
     let uv = lookupVar vEnv vv
         ul = lookupVar vEnv vl
-        (u, st1) = allocNode 0 valTy r [uv, ul] (InstShuffle mode) st
+        (u, st1) = allocNode valTy r [uv, ul] (InstShuffle mode) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SDup v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode 0 TUnit r [uv] InstDup st
+        (u, st1) = allocNode TUnit r [uv] InstDup st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SDrop dk v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode 0 TUnit r [uv] (InstDrop dk) st
+        (u, st1) = allocNode TUnit r [uv] (InstDrop dk) st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SIsUnique v k) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode 0 TBool r [uv] InstIsUnique st
+        (u, st1) = allocNode TBool r [uv] InstIsUnique st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReset cell k) st =
     let uc = lookupVar vEnv cell
-        (u, st1) = allocNode 0 TReuseTok r [uc] (InstReset ReleaseFields) st
+        (u, st1) = allocNode TReuseTok r [uc] (InstReset ReleaseFields) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SReuse tok sid cid mask _ fields k) st =
     let ut = lookupVar vEnv tok
         us = lookupAllVars vEnv fields
-        (u, st1) = allocNode 0 (TSum sid) r (ut :: us) (InstReuse sid cid mask) st
+        (u, st1) = allocNode (TSum sid) r (ut :: us) (InstReuse sid cid (TryReuse mask)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 resTy r us (InstFrameOp fk bytesOrOff) st
+        (u, st1) = allocNode resTy r us (InstFrameOp fk bytesOrOff) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   -- Terminators
   lowerRegionBody r _ _ vEnv stmtsRev (TReturn v) st =
     let uv = lookupVar vEnv v
-        (u, st1) = allocNode 0 TUnit r [uv] InstReturn st
+        (u, st1) = allocNode TUnit r [uv] InstReturn st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r jEnv _ vEnv stmtsRev (TJumpJoin jv args) st =
     let jr = lookupJoin jEnv jv
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 TUnit r us (InstJump jr) st
+        (u, st1) = allocNode TUnit r us (InstJump jr) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ lEnv vEnv stmtsRev (TJumpLoop lv args) st =
     let lr = lookupLoop lEnv lv
         us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 TUnit r us (InstJump lr) st
+        (u, st1) = allocNode TUnit r us (InstJump lr) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (TSwitch scrut arms defArm) st =
     let us = lookupVar vEnv scrut
         (armPairs, st1) = lowerArms r jEnv lEnv vEnv arms st
         (defRgn, st2) = buildSubRegionSpecs (Just r) RgnSwitchArm jEnv lEnv vEnv [] defArm st1
-        (u, st3) = allocNode 0 TUnit r [us] (InstSwitch armPairs defRgn) st2
+        (u, st3) = allocNode TUnit r [us] (InstSwitch armPairs defRgn) st2
     in (reverse stmtsRev, u, st3)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TTailCall fv fnName args) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode 0 TUnit r us (InstTailCall (fnVarIdx fv) fnName) st
+        (u, st1) = allocNode TUnit r us (InstTailCall (fnVarIdx fv) fnName) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc mOp) st =
     let us = case mOp of Nothing => []; Just v => [lookupVar vEnv v]
-        (u, st1) = allocNode 0 TUnit r us (InstCrash cause loc) st
+        (u, st1) = allocNode TUnit r us (InstCrash cause loc) st
     in (reverse stmtsRev, u, st1)
 
   public export
@@ -1337,7 +1313,7 @@ valueBody seen nd = case nd.instr of
   InstMemoDelay _ body => case nd.ty of
     TMemo t => bindBody nd.nodeId body (MemoBody nd.nodeId t) seen
     _ => Left (ErrTypeMismatch nd.nodeId "memo needs a delayed result")
-  InstReduce step body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
+  InstReduce step _ body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
   InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit nd.nodeId) seen
   InstArrayBuild _ body => case arrayBuildOutput nd.ty of
     Just (rank, t) => bindBody nd.nodeId body (IndexBody rank t nd.nodeId) seen
@@ -2030,7 +2006,6 @@ export
 checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> Either VerifyError ()
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
-  unless (validFlags nd.instr nd.flags) (Left (ErrTypeMismatch nd.nodeId ("invalid flags for " ++ opName nd.op)))
   when (opRole nd.op == RoleTerm && nd.ty /= TUnit) (Left (ErrTypeMismatch nd.nodeId "control transfer cannot bind a result"))
   unless (length tys == length nd.src) (Left (ErrTypeMismatch nd.nodeId "operand count does not match source vector"))
   case nd.instr of
@@ -2064,9 +2039,9 @@ checkInstruction ph env returns nd tys = do
         _ => Left (ErrTypeMismatch nd.nodeId "switch expects 1 scrutinee")
       checkAll (\(_, ar) => checkChild env nd.home RgnSwitchArm ar) arms
       checkChild env nd.home RgnSwitchArm defR
-    InstCon sid cid hmask => do
-      if not (isStaticCellFlag nd.flags) then Right ()
-        else if hmask /= 0 then Left (ErrTypeMismatch nd.nodeId "static constructor has uninitialized fields")
+    InstCon sid cid kind => do
+      let hmask = holeMask kind
+      if kind /= StaticCell then Right ()
         else checkAll (\u => case env.resultFor u of
           Just src => if isImmortalVal src then Right ()
             else Left (ErrTypeMismatch nd.nodeId ("static constructor depends on dynamic v" ++ show u))
@@ -2135,7 +2110,7 @@ checkInstruction ph env returns nd tys = do
       if tys == [TInt W64 Signed] && nd.ty == TUnit
         then Right ()
         else Left (ErrTypeMismatch nd.nodeId "range expects i64 extent and unit result")
-    InstReduce _ _ => do
+    InstReduce _ _ _ => do
       Just red <- pure (viewReduction nd)
         | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid reduction step, arity or result")
       checkChild env nd.home RgnReduceBody red.bodyId
@@ -2181,11 +2156,13 @@ checkInstruction ph env returns nd tys = do
           if sid == s && isJust (env.fieldsFor sid cid) then Right ()
           else Left (ErrTypeMismatch nd.nodeId "unpack constructor does not belong to cell")
         _ => Left (ErrTypeMismatch nd.nodeId "invalid reset operands or result")
-    InstReuse sid cid _ =>
+    InstReuse sid cid plan =>
       case (tys, env.fieldsFor sid cid) of
         (TReuseTok :: fTys, Just expF) =>
-          if fTys == expF && nd.ty == TSum sid then Right ()
-          else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
+          if not (isJust (initializedTys (reuseMask plan) expF))
+            then Left (ErrTypeMismatch nd.nodeId "reuse mask exceeds constructor arity")
+            else if fTys == expF && nd.ty == TSum sid then Right ()
+            else Left (ErrTypeMismatch nd.nodeId "reuse field types mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "reuse expects (reuse_tok, fields...)")
     InstHole HoleRoot =>
       case nd.ty of

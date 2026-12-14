@@ -82,9 +82,12 @@ showOperands (InstJump r) = " r" ++ show r
 showOperands (InstSwitch arms defR) =
   " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)
   ++ "] default=>r" ++ show defR
-showOperands (InstCon sid cid hmask) =
+showOperands (InstCon sid cid kind) =
   " sum#" ++ show sid ++ ".c" ++ show cid
-  ++ (if hmask == 0 then "" else " holes=" ++ show hmask)
+  ++ case kind of
+       FreshCell => ""
+       StaticCell => " static"
+       OpenFields m _ => " holes=" ++ show m
 showOperands (InstField sid cid idx) = " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
 showOperands (InstLambda cid r) = " clos#" ++ show cid ++ " r" ++ show r
 showOperands (InstMemoDelay caf r) = (if caf then " caf r" else " r") ++ show r
@@ -92,13 +95,18 @@ showOperands (InstMemoForce l) = " @" ++ show l
 showOperands (InstArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
 showOperands (InstArrayView rk) = " rank=" ++ show rk
 showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r
-showOperands (InstReduce step r) = " ." ++ acOpName step.operation ++ " r" ++ show r
+showOperands (InstReduce step fp r) = " ." ++ acOpName step.operation ++ " " ++ fpContractName fp ++ " r" ++ show r
 showOperands (InstAlloc ak) = " ." ++ allocKindName ak
 showOperands InstLoad = ""
 showOperands InstStore = ""
 showOperands (InstArrayUpdate r) = " r" ++ show r
 showOperands (InstDrop dk) = " ." ++ dropKindName dk
-showOperands (InstReuse sid cid mask) = " sum#" ++ show sid ++ ".c" ++ show cid ++ " mask=" ++ show mask
+showOperands (InstReuse sid cid plan) =
+  " sum#" ++ show sid ++ ".c" ++ show cid
+  ++ case plan of
+       TryReuse m => " try mask=" ++ show m
+       RetagCell => " retag"
+       SameCtor m => " same_ctor mask=" ++ show m
 showOperands (InstHole hk) = " ." ++ holeKindName hk
 showOperands (InstFrameOp fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
 showOperands (InstBarrier sc) = " ." ++ memScopeName sc
@@ -108,24 +116,12 @@ showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
 showIds : List UOpId -> String
 showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
 
-showFlagBits : Bits16 -> String
-showFlagBits 0 = ""
-showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
-
 showBlockArg : BlockArg -> String
 showBlockArg a = "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
 
-showInstruction : Instruction -> Bits16 -> String
-showInstruction ins fl =
-  let (attr, other) = case ins of
-        InstCon _ _ _ => (if isStaticCellFlag fl then " static" else "", fl .&. complement nfStaticCell)
-        InstTailCall _ _ => (if (fl .&. nfMustTail) /= 0 then " musttail" else "", fl .&. complement nfMustTail)
-        _ => ("", fl)
-  in opName (instructionOp ins) ++ attr ++ showOperands ins ++ showFlagBits other
-
 printNode : UOpNode -> String
 printNode nd =
-  "    v" ++ show nd.nodeId ++ " = " ++ showInstruction nd.instr nd.flags
+  "    v" ++ show nd.nodeId ++ " = " ++ opName nd.op ++ showOperands nd.instr
   ++ (if isNil nd.src then "" else " (" ++ showIds nd.src ++ ")")
   ++ " : " ++ show nd.ty
 

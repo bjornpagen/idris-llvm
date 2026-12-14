@@ -71,11 +71,11 @@ sharedCalls weight g calls =
 -- an unknown function, or carrying an ownership effect is outside the grammar.
 closed : String -> UOpNode -> Bool
 closed name n = case n.instr of
-  InstCon _ _ 0 => n.flags == 0 || n.flags == nfStaticCell
-  InstCall _ self => self == name && n.flags == 0
-  InstAlu op => n.flags == 0 && elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
+  InstCon _ _ form => holeMask form == 0
+  InstCall _ self => self == name
+  InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
-  _ => n.flags == 0 && elem n.op [OpConst, OpReturn, OpSwitch]
+  _ => elem n.op [OpConst, OpReturn, OpSwitch]
 
 -- The emitter and the algebraic model use the same transition.
 applyAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,x : t) -> m t
@@ -135,7 +135,7 @@ affineLoop w sign g = runST (\s => do
       insertST coeff n.nodeId (bitAdd w a b)
     _ => pure ())
   root <- readSTRef arena.nextRgn
-  let literal = \r, x => appendFreshPureST arena 0 g.retTy r [] (InstConst (CBits w sign x))
+  let literal = \r, x => appendFreshPureST arena g.retTy r [] (InstConst (CBits w sign x))
   Just body <- lookupRegionST arena g.root | Nothing => pure Nothing
   one <- literal root 1
   zero <- literal root 0
@@ -148,8 +148,8 @@ affineLoop w sign g = runST (\s => do
   -- when k wraps to zero, since the recursive computation can diverge.
   Just _ <- mapStrictST (\r => do
     let home = r.rgnId
-        mul = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluMul)
-        add = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluAdd)
+        mul = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluMul)
+        add = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluAdd)
     unlessST (home == g.root) (putRegionST arena ({stmts := []} r))
     Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
     case (t.instr, t.src, r.stmts) of
@@ -164,10 +164,10 @@ affineLoop w sign g = runST (\s => do
             Just call <- lookupNodeST arena u | Nothing => pure Nothing
             Just k <- lookupST coeff v | Nothing => pure Nothing
             -- The original expression evaluated at x=0 is the offset c.
-            putNodeST arena (mkPureNode u 0 g.retTy home [] (InstConst (CBits w sign 0))).node
+            putNodeST arena (mkPureNode u g.retTy home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
             (scale, offset) <- composeAffine mul add a b factor v
-            putNodeST arena (mkTermNode r.term 0 TUnit home (scale :: offset :: call.src) (InstJump g.root)).node
+            putNodeST arena (mkTermNode r.term TUnit home (scale :: offset :: call.src) (InstJump g.root)).node
             pure (Just ())
           _ => pure Nothing
       _ => pure Nothing) g.regions | Nothing => pure Nothing
@@ -224,30 +224,28 @@ summarizeProducer g spec index name = do
             (Nat, List UOpNode) -> UOpNode -> Maybe (Nat, List UOpNode)
     lower whole defs selected (next, acc) n = do
       let emit = \node => Just (next, node :: acc)
-          constant = \u, x => (mkPureNode u 0 spec.result n.home [] (InstConst x)).node
+          constant = \u, x => (mkPureNode u spec.result n.home [] (InstConst x)).node
       case n.instr of
         InstConst (CAtom s c) => if not whole then emit n else do
           _ <- guard (s == spec.sid && c == spec.baseCtor)
           emit (constant n.nodeId spec.base)
         InstCall _ callee => if callee == g.fnName then do
-            _ <- guard (n.flags == 0)
-            emit (mkStmtNode n.nodeId 0 spec.result n.home n.src (InstCall index name)).node
+            emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall index name)).node
           else emit n
         InstTailCall _ callee => do
-          _ <- guard (callee == g.fnName && n.flags == 0)
+          _ <- guard (callee == g.fnName)
           emit ({ instr := InstTailCall index name } n)
         InstReturn => if whole then emit n else do
           [u] <- pure n.src | _ => Nothing
           a <- SM.lookup u defs
-          _ <- guard (n.flags == 0)
           case a.instr of
             InstConst (CAtom s c) => do
               _ <- guard (s == spec.sid && c == spec.baseCtor)
               pure (S next, { src := [next] } n :: constant next spec.base :: acc)
-            InstCon _ _ 0 => emit n
+            InstCon _ _ FreshCell => emit n
             _ => Nothing
-        InstCon s c 0 => if not (selected n) then emit n else do
-          _ <- guard (s == spec.sid && c == spec.stepCtor && (whole || n.flags == 0))
+        InstCon s c form => if not (selected n) then emit n else do
+          _ <- guard (s == spec.sid && c == spec.stepCtor && (form == FreshCell || (whole && form == StaticCell)))
           args <- traverse (\k => nthList k n.src) spec.slots
           -- Projecting away other fields must not hide a repeated
           -- reference to the same strict producer result.

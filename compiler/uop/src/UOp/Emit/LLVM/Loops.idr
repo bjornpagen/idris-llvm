@@ -114,7 +114,7 @@ emitCountedLoop fc bodyRgn ext dims tag axis lowerRgn onCond result = do
         setInsertPoint ctx bodyBB
         bindOrdinal fc iv (reverse rn.params) (reverse dims)
         insertNatMap fc.rgnEntryBB bodyRgn bodyBB
-        lowerRgn fc bodyRgn RMInlineExit (Just (latchBB, map Builtin.fst mYield))
+        lowerRgn fc bodyRgn (RMInlineExit (latchBB, map Builtin.fst mYield))
   setInsertPoint ctx latchBB
   whenJustST mYield (\(_, consume) => consume)
   ivNext   <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1)
@@ -189,7 +189,7 @@ emitArrayUpdate lowerRgn fc nd srcs = do
               [p0] => bindVal fc p0 oldVal
               _ => recordError ctx.mod "update body must bind the old element"
             insertNatMap fc.rgnEntryBB updRgn bodyBB
-            lowerRgn fc updRgn RMInlineExit (Just (afterBB, Just newPhiId))
+            lowerRgn fc updRgn (RMInlineExit (afterBB, Just newPhiId))
           setInsertPoint ctx afterBB
           storeAt ctx newPhiVal ptr 0 al
     _ => recordError ctx.mod "OpArrayUpdate requires buffer and index operands"

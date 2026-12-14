@@ -212,8 +212,8 @@ isCallNode = isJust . directCallee
 public export
 retargetCall : UOpNode -> Nat -> String -> List UOpId -> UOpNode
 retargetCall nd idx nm args = case nd.instr of
-  InstCall _ _     => (mkStmtNode nd.nodeId nd.flags nd.ty nd.home args (InstCall idx nm)).node
-  InstTailCall _ _ => (mkTermNode nd.nodeId nd.flags nd.ty nd.home args (InstTailCall idx nm)).node
+  InstCall _ _     => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall idx nm)).node
+  InstTailCall _ _ => (mkTermNode nd.nodeId nd.ty nd.home args (InstTailCall idx nm)).node
   _                => nd
 
 startsWithStr : String -> String -> Bool
@@ -250,7 +250,8 @@ public export
 matchConOrAtom : UOpNode -> Maybe (Nat, Nat)
 matchConOrAtom nd =
   case nd.instr of
-    InstCon sid cid mask => if mask == 0 then Just (sid, cid) else Nothing
+    InstCon sid cid (OpenFields _ _) => Nothing
+    InstCon sid cid _ => Just (sid, cid)
     InstConst (CAtom sid cid) => Just (sid, cid)
     _ => Nothing
 
@@ -270,24 +271,24 @@ switchConstKey nd = case nd.instr of
 ||| while preserving dense ID stability prior to DCE compaction.
 public export
 mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
-mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
+mkUnitTombstoneNode nid home = (mkPureNode nid TUnit home [] (InstConst CUnit)).node
 
 public export
-addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+addDenseStmtNode : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                    FnGraph -> (UOpId, FnGraph)
-addDenseStmtNode fl ty home src ins {ok} fg =
+addDenseStmtNode ty home src ins {ok} fg =
   let nid = definitionCapacity fg
-      nd  = (mkStmtNode nid fl ty home src ins {ok}).node
+      nd  = (mkStmtNode nid ty home src ins {ok}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
-addDenseTermNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+addDenseTermNode : Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                    {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
                    FnGraph -> (UOpId, FnGraph)
-addDenseTermNode fl ty home src ins {ok} fg =
+addDenseTermNode ty home src ins {ok} fg =
   let nid = definitionCapacity fg
-      nd  = (mkTermNode nid fl ty home src ins {ok}).node
+      nd  = (mkTermNode nid ty home src ins {ok}).node
   in (nid, { nodes := fg.nodes ++ [nd] } fg)
 
 public export
@@ -295,9 +296,8 @@ demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
     InstTailCall idx nm =>
-      let cFlags = tn.flags .&. complement nfMustTail
-          (cid, fg1) = addDenseStmtNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
-          tn' = (mkTermNode tn.nodeId 0 TUnit home [cid] InstReturn).node
+      let (cid, fg1) = addDenseStmtNode fg.retTy home tn.src (InstCall idx nm) fg
+          tn' = (mkTermNode tn.nodeId TUnit home [cid] InstReturn).node
           rgs' = case lookupRegion home fg1.regions of
                    Nothing => fg1.regions
                    Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions

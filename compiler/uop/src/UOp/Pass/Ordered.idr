@@ -106,7 +106,7 @@ data Flow : FnGraph -> Transport -> String -> Type where
          (0 rest : binding f tl = Just ([xs], InstField bId 1 1)) ->
          (0 invoke : binding f y = Just ([env,hd], InstCall i worker)) ->
          (0 recur : binding f ys = Just ([env,tl], InstCall j recurName)) ->
-         (0 build : binding f pair = Just ([y,ys], InstCon consId 1 0)) ->
+         (0 build : binding f pair = Just ([y,ys], InstCon consId 1 FreshCell)) ->
          (0 finish : binding f stepR.term = Just ([pair], InstReturn)) ->
          (0 types : [aId,bId,outId,consId] = [srcId,srcId,dst,dst]) ->
          (0 self : recurName = f.fnName) ->
@@ -125,7 +125,7 @@ record Shape (0 f : FnGraph) where
 closedBody : FnGraph -> List RegionId -> List UOpId -> Bool
 closedBody f blocks code =
   all (\r => elem r.rgnId blocks && null r.decls) f.regions &&
-  all (\n => n.flags == 0 && elem n.nodeId code) f.nodes
+  all (\n => elem n.nodeId code) f.nodes
 
 -- Linked verification supplies unique identities, operand types,
 -- callee signatures and dominance. Here every statement, use, branch and
@@ -153,7 +153,7 @@ listShape m f = do
   Read (InstField b 1 1) rest <- node f tl [xs] | _ => Nothing
   Read (InstCall _ worker) invoke <- node f y [env,hd] | _ => Nothing
   Read (InstCall _ recur) again <- node f ys [env,tl] | _ => Nothing
-  Read (InstCon target 1 0) build <- node f pair [y,ys] | _ => Nothing
+  Read (InstCon target 1 FreshCell) build <- node f pair [y,ys] | _ => Nothing
   Read InstReturn finish <- node f cons.term [pair] | _ => Nothing
   let Admit types = sameSlots [a,b,out,target] [i,i,o,o] | Decline => Nothing
   let Yes self = decEq recur f.fnName | No _ => Nothing
@@ -273,7 +273,7 @@ splitCalls (Just p) m defs f =
       Just 1 <- lookupST uses arg | _ => pure ()
       Just env <- lookupST nodes arg | _ => pure ()
       let Just (old, k) = case env.instr of
-            InstCon c k 0 => Just (c, k)
+            InstCon c k FreshCell => Just (c, k)
             InstConst (CAtom c k) => Just (c, k)
             _ => Nothing
           | Nothing => pure ()
@@ -286,7 +286,7 @@ splitCalls (Just p) m defs f =
       let idx :: _ = drop k fam.lambdaIndices | _ => pure ()
       Just lam <- lookupST p.lambdas idx | _ => pure ()
       let captures = map fst lam.capParams
-      whenST (call.flags == 0 && env.flags == 0 && shape.closure == old &&
+      whenST (shape.closure == old &&
               shape.worker == fam.dispatchName && lam.ctorId == k && all scalar captures) $ do
         sid <- map (p.firstSum +) (lenSTVec p.sums)
         i <- map (p.firstFn +) (lenSTVec p.extra)
@@ -375,7 +375,7 @@ arithmetic k with (registerOp k) proof allowed
   _ | True = Admit (Compute allowed)
 
 leaf : Nat -> (n : UOpNode) -> Admission (LocalStep n.instr)
-leaf cid (MkUOpNode _ 0 ty _ _ ins) = case ins of
+leaf cid (MkUOpNode _ ty _ _ ins) = case ins of
   InstConst _ => if scalar ty then Admit Literal else Decline
   InstAlu op => if scalar ty then arithmetic op else Decline
   InstField c 0 _ => if c == cid && scalar ty then Admit Field else Decline
@@ -384,7 +384,6 @@ leaf cid (MkUOpNode _ 0 ty _ _ ins) = case ins of
   InstSwitch _ _ => Admit Child
   InstReturn => Admit Done
   _ => Decline
-leaf _ _ = Decline
 
 registers : Nat -> (g : FnGraph) -> Admission (All (\n => LocalStep n.instr) g.nodes)
 registers env g =
@@ -415,8 +414,8 @@ retainAddressed m defs f = do
     InstReturn => Just f
     InstTailCall i name =>
       let y = definitionCapacity f
-          invoke = (mkStmtNode y 0 f.retTy f.root transfer.src (InstCall i name)).node
-          done = (mkTermNode transfer.nodeId 0 TUnit f.root [y] InstReturn).node
+          invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall i name)).node
+          done = (mkTermNode transfer.nodeId TUnit f.root [y] InstReturn).node
           body = map (\n => if n.nodeId == root.term then done else n) f.nodes
       in Just ({ nodes := body ++ [invoke], regions := [{ stmts := [y] } root] } f)
     _ => Nothing

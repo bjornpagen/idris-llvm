@@ -23,6 +23,7 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Request
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
@@ -284,10 +285,10 @@ data CheckedContractionKind : Type where
   CkGateUpGeGlu       : (rhsUpOff : Nat) -> CheckedContractionKind
   ||| Fused Stage-1 online vocabulary contraction over `numChunks` N-chunks writing
   ||| per-chunk partial `(max, sum, w, argmax)` outputs (`outBufSlot` holds `partMax`),
-  ||| carrying `chunkAllowFma` from the chunk reductions' `nfFpContract` permission.
+  ||| carrying the common arithmetic permissions of the chunk reductions.
   CkOnlineVocabStage1 : (numChunks, chunkCols : Nat) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
                         (maskSlot : Maybe Nat) -> (partSumSlot : Nat) -> (partWSlot : Nat) ->
-                        (partArgmaxSlot : Nat) -> (chunkAllowFma : Bool) -> CheckedContractionKind
+                        (partArgmaxSlot : Nat) -> (chunkContract : FpContract) -> CheckedContractionKind
 
 public export
 Eq CheckedContractionKind where
@@ -301,7 +302,7 @@ public export
 Show CheckedContractionKind where
   show CkDenseSingle         = "dense_single"
   show (CkGateUpGeGlu upOff) = "gate_up_geglu(off=" ++ show upOff ++ ")"
-  show (CkOnlineVocabStage1 nc cc it sc m ps pw pa fma) =
+  show (CkOnlineVocabStage1 nc cc it sc m ps pw pa chunkContract) =
     "online_vocab_stage1(chunks=" ++ show nc ++ ",chunkCols=" ++ show cc
     ++ ",invTemp=p" ++ show it
     ++ ",softcap=p" ++ show sc
@@ -309,7 +310,7 @@ Show CheckedContractionKind where
     ++ ",partSum=p" ++ show ps
     ++ ",partW=p" ++ show pw
     ++ ",partArgmax=p" ++ show pa
-    ++ ",chunkAllowFma=" ++ show fma ++ ")"
+    ++ ",chunkContract=" ++ show chunkContract ++ ")"
 
 ||| Boundary-checked GPU contraction carrying the verified `ContractionDesc`,
 ||| the legality-proved `ValidContractionSchedule hw desc` (erased `0` proofs,
@@ -1109,7 +1110,7 @@ footprints fg ig root scratch written launch partitioned =
     count : SM.SortedMap RegionId UOpId -> UOpNode -> SM.SortedMap RegionId UOpId
     count acc n = case (n.instr, n.src) of
       (InstRange _ rid, [e]) => SM.insert rid e acc
-      (InstReduce _ rid, [e, _]) => SM.insert rid e acc
+      (InstReduce _ _ rid, [e, _]) => SM.insert rid e acc
       _ => acc
 
     value : UOpId -> Maybe IndexValue
@@ -1135,7 +1136,7 @@ footprints fg ig root scratch written launch partitioned =
           Just (rid, _, _) => if rid == fg.root then Point <$> value u
                               else Sweep <$> (SM.lookup rid counts >>= value)
           _ => case findNodeM ig u of
-            Just (MkUOpNode _ _ (TInt W64 Signed) _ [src, pos] InstLoad) =>
+            Just (MkUOpNode _ (TInt W64 Signed) _ [src, pos] InstLoad) =>
               [| Gather (rootSlotM ig root Borrow src) (follow rest pos) |]
             _ => Point <$> value u
 
@@ -1357,14 +1358,14 @@ scheduleMma hw ig vc vs = do
         CheckedRhsBlockedN bn =>
           guard (natMod (cast upOff) bn == 0)
       pure (CkGateUpGeGlu (cast upOff))
-    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chkFma => do
+    FormOnlineVocabStage1 numChunksNd chunkColsNd invT scSl _ mask pSumSl pWSl pArgSl chunkContract => do
       nc <- constI64InMap ig.nodeMap numChunksNd
       cc <- constI64InMap ig.nodeMap chunkColsNd
       guard (nc <= cast maxGpuUint32 && ldC == nc)
       case rhsStor of
         CheckedRhsStrided tr ldB => guard (ldB >= (if tr then cast k else cast n))
         CheckedRhsBlockedN _     => pure ()
-      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chkFma)
+      pure (CkOnlineVocabStage1 (cast nc) (cast cc) invT scSl (map fst mask) pSumSl pWSl pArgSl chunkContract)
   let cols = case kind of
         CkOnlineVocabStage1 nc _ _ _ _ _ _ _ _ => nc
         _ => cast n

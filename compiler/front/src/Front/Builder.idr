@@ -362,18 +362,18 @@ terminal exit b =
     YieldValue u => do
       ty <- operandTypes b [u]
       unless (ty == [b.current.result]) $ Left (ErrSignature "return" [b.current.result] ty)
-      pure (mkTermNode uid 0 TUnit home [u] InstReturn).node
+      pure (mkTermNode uid TUnit home [u] InstReturn).node
     BranchOn u arms def => do
       [t] <- operandTypes b [u] | _ => Left (ErrMissingValue u)
       unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
-      pure (mkTermNode uid 0 TUnit home [u] (InstSwitch arms def)).node
+      pure (mkTermNode uid TUnit home [u] (InstSwitch arms def)).node
     TailTo info args => do
       checkedCall b info args b.current.result "tail call"
-      pure (mkTermNode uid 0 TUnit home args (InstTailCall info.fnIdx info.mangledName)).node
-    CrashAt cause loc => Right (mkTermNode uid 0 TUnit home [] (InstCrash cause loc)).node
+      pure (mkTermNode uid TUnit home args (InstTailCall info.fnIdx info.mangledName)).node
+    CrashAt cause loc => Right (mkTermNode uid TUnit home [] (InstCrash cause loc)).node
     CrashMessage loc u => do
       [TStr] <- operandTypes b [u] | ts => Left (ErrSignature "crash message" [TStr] ts)
-      pure (mkTermNode uid 0 TUnit home [u] (InstCrash CrashUserMessage loc)).node
+      pure (mkTermNode uid TUnit home [u] (InstCrash CrashUserMessage loc)).node
 
 seal : OpenRegion -> Maybe RegionId -> RegionKind -> UOpId -> RegionNode
 seal r parent kind term = MkRegionNode r.rgnId parent kind r.args [] (reverse r.stepsRev) term
@@ -419,7 +419,7 @@ emitPure key b =
 
 emitStmt : Instruction -> Ty -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
 emitStmt ins ty srcs b =
-  let nd = MkUOpNode b.nextNode 0 ty b.current.rgnId srcs ins
+  let nd = MkUOpNode b.nextNode ty b.current.rgnId srcs ins
   in define nd ({ stepsRev $= (b.nextNode ::) } b.current) b
 
 export
@@ -584,7 +584,7 @@ emitCon loc ci fields b = do
   unless (ts == ci.fieldTys) $ atSite loc (Left (ErrSignature (show ci.ctorName) ci.fieldTys ts))
   Right $ case fields of
     [] => emitConst (CAtom ci.ctorSum ci.ctorId) b
-    _  => emitStmt (InstCon ci.ctorSum ci.ctorId 0) (TSum ci.ctorSum) fields b
+    _  => emitStmt (InstCon ci.ctorSum ci.ctorId FreshCell) (TSum ci.ctorSum) fields b
 
 export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

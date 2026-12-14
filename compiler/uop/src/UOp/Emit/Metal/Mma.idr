@@ -144,7 +144,7 @@ record ParsedRhs where
   alignedB  : Bool
 
 ||| Closed FMA contraction mode for Stage-1 online vocabulary chunk reductions.
-||| Parsed once at the boundary from `CkOnlineVocabStage1`'s `chunkAllowFma`:
+||| The chunk contract controls the update expression.
 ||| - `FormBFmaAllowed`: emits hardware `fma(a, b, c)` in `idris_formb_*_fma`.
 ||| - `FormBFmaForbidden`: emits separate IEEE-754 `((a) * (b) + (c))` with
 |||   zero `fma(` in `idris_formb_*_plain`, guarded separately so FMA and
@@ -354,7 +354,7 @@ parseKindPlan spec tc m pC cEl accFmt =
          require (m.outStride >= m.cols) "Metal MMA output stride must cover matrix columns"
          outFmt <- parseOutFmt cEl
          Right (KindGateUpGeGlu upOff outFmt (natMod m.outStride 2 == 0))
-       CkOnlineVocabStage1 numChunks chunkCols invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkAllowFma => do
+       CkOnlineVocabStage1 numChunks chunkCols invTempSlot softcapSlot maskSlot partSumSlot partWSlot partArgmaxSlot chunkContract => do
          require (accFmt == AccF32)
            "Metal MMA AccExactF16 is only supported for dense single contractions (online vocab stage-1 requires FP32 accumulation)"
          require (numChunks > 0 && chunkCols > 0 && m.outStride == numChunks)
@@ -376,7 +376,7 @@ parseKindPlan spec tc m pC cEl accFmt =
              outSlots = [cIdx, partSumSlot, partWSlot, partArgmaxSlot]
          require (all (\o => not (elem o inSlots)) outSlots)
            "Metal online vocab stage-1 output buffers cannot alias input buffers"
-         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks chunkCols (formBFmaModeOf chunkAllowFma) pInvT pScap pMask pC pSum pW pArgmx))
+         Right (KindOnlineVocabStage1 (MkOnlineVocabStage1Plan numChunks chunkCols (formBFmaModeOf chunkContract.allowFma) pInvT pScap pMask pC pSum pW pArgmx))
 
 parseMetalMmaPlan : MetalEmitConfig -> GpuKernelSpec -> IndexedGraph -> CheckedContraction ->
                     Either String MetalMmaPlanInfo
@@ -1148,6 +1148,9 @@ mmaContractComment plan =
   ++ " out=" ++ show (outFmtOf plan.kindPlan)
   ++ " policy=" ++ show plan.accumPolicy
   ++ " contract=" ++ fpContractName plan.contr.desc.fpContract
+  ++ case plan.contr.kind of
+       CkOnlineVocabStage1 _ _ _ _ _ _ _ _ c => " chunk=" ++ fpContractName c
+       _ => ""
 
 export
 emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> MetalState -> Either String MetalState

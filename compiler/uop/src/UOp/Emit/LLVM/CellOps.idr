@@ -13,7 +13,6 @@ import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.DropSpec
 import UOp.Pass.STTables
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Shard
@@ -53,14 +52,14 @@ initCtorHeader ctx cell cl = do
 
 public export emitCon : EmitCtx s -> CellSource -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitCon ctx cells nd srcs = case nd.instr of
-  InstCon sid cid hmask => do
+  InstCon sid cid formation => do
     msi <- lookupSum ctx.mod sid
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
       Just (si, cl) => do
         -- Ownership has already excluded immortal cells from reference counting.
-        let static = isStaticCellFlag nd.flags
-        let True = not static || (hmask == 0 && length srcs == length (ctorFields cl) && all isConstVal srcs)
+        let static = isStaticCell nd
+        let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
           | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
         ifST (ctorIsAtom cl || sumKind si == ZeroWord)
           (emitAtomConstant ctx.mod sid cid)
@@ -71,36 +70,35 @@ emitCon ctx cells nd srcs = case nd.instr of
                    ReservedCell make raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
                      else failEmitVal ctx "unexpected allocation in reserved scan"
                  initCtorHeader ctx cell cl
-                 storeCtorFields ctx cell cl srcs hmask True
+                 storeCtorFields ctx cell cl srcs (holeMask formation) True
                  pure cell))
   _ => failEmitVal ctx ("expected constructor at v" ++ show nd.nodeId)
 
 public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitReuse ctx nd srcs = case (nd.instr, srcs) of
-  (InstReuse sid cid mask, tok :: fieldVals) => do
+  (InstReuse sid cid plan, tok :: fieldVals) => do
     msi <- lookupSum ctx.mod sid
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Reuse unknown sum/ctor layout"
-      Just (si, cl) =>
+      Just (si, cl) => do
+        let recycle = do
+              cell <- emitLaunderInvGroup ctx tok
+              unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
+              storeCtorFields ctx cell cl fieldVals (reuseMask plan) False
+              pure cell
         ifST (ctorIsAtom cl || sumKind si == ZeroWord)
           (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
               _ <- emitCall ctx CCC lVoid fn [tok]
               emitAtomConstant ctx.mod sid cid)
-          (ifST (hasFlag nd.flags nfReuseKnownNonNull)
-             (do recycled <- emitLaunderInvGroup ctx tok
-                 unlessST (hasFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
-                 storeCtorFields ctx recycled cl fieldVals mask False
-                 pure recycled)
-             (do hasTok <- emitICmp ctx "ne" tok nullPtr
-                 emitIfElseValue ctx hasTok "reuse"
-                   (do recycled <- emitLaunderInvGroup ctx tok
-                       unlessST (hasFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
-                       storeCtorFields ctx recycled cl fieldVals mask False
-                       pure recycled)
-                   (do fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                       initCtorHeader ctx fresh cl
-                       storeCtorFields ctx fresh cl fieldVals 0 False
-                       pure fresh)))
+          (ifST (needsToken plan) recycle $ do
+             hasTok <- emitICmp ctx "ne" tok nullPtr
+             emitIfElseValue ctx hasTok "reuse" recycle $ do
+               -- A missing token preserves no fields. Reuse operands include
+               -- every logical field, even those unchanged on the hot path.
+               fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+               initCtorHeader ctx fresh cl
+               storeCtorFields ctx fresh cl fieldVals 0 False
+               pure fresh)
   _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
 
 public export emitHole : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal

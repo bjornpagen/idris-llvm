@@ -9,7 +9,6 @@ import Data.Nat
 import UOp.Arena
 import UOp.Bits
 import public UOp.Op
-import public UOp.Pass.InlineUtil
 import UOp.TargetProofs
 import UOp.Types
 

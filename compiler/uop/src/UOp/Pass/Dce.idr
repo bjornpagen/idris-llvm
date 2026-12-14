@@ -28,7 +28,7 @@ public export
 0 applyNeverEliminable : (nd : UOpNode) ->
                          nd.instr = InstApply ->
                          canEliminate (nodeLocalEffects nd) = False
-applyNeverEliminable (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+applyNeverEliminable (MkUOpNode _ _ _ _ InstApply) Refl = Refl
 
 ||| A pass can consult a snapshot or decline to delete calls. There is no
 ||| callback for manufacturing an optimistic answer when information is absent.
@@ -56,7 +56,7 @@ isMustKeepStmt permit nd = case nd.instr of
   InstBarrier _ => True
   InstShuffle _ => True
   InstRange _ _ => True
-  InstReduce _ _ => True
+  InstReduce _ _ _ => True
   InstApply => True
   _ => retainsInSlot nd.instr || opWritesMemory nd.op || not (canEliminate (nodeLocalEffects nd))
 
@@ -64,13 +64,13 @@ public export
 0 applyAlwaysKept : (permit : CallPermissions) ->
                     (nd : UOpNode) -> nd.instr = InstApply ->
                     isMustKeepStmt permit nd = True
-applyAlwaysKept _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+applyAlwaysKept _ (MkUOpNode _ _ _ _ InstApply) Refl = Refl
 
 public export
 0 barrierAlwaysKept : (permit : CallPermissions) ->
                       (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
                       isMustKeepStmt permit nd = True
-barrierAlwaysKept _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+barrierAlwaysKept _ (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 -- Only jumps can close a cycle in a verified region tree. Even strictly
 -- descending jump IDs can cycle via intervening switch edges.
@@ -228,8 +228,8 @@ trySinkConST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat -> STNatMap s (L
                STNatMap s UOpNode -> STNatMap s RegionNode -> UOpId -> ST s Bool
 trySinkConST rFuel r seen depth users nTbl rTbl cid = do
   Just cnd <- lookupNatMap nTbl cid | Nothing => pure False
-  case (cnd.flags, cnd.instr) of
-    (0, InstCon _ _ 0) => do
+  case cnd.instr of
+    InstCon _ _ FreshCell => do
       us <- lookupNatMapOr users cid []
       Just lca <- computeLcaST rFuel r seen depth nTbl rTbl us | Nothing => pure False
       ifST (lca == r) (pure False) (do

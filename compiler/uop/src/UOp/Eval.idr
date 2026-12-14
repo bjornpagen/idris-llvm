@@ -300,10 +300,10 @@ allocCell sid cid fs h =
 
 -- Atoms have no payload, including when the target keeps a static tag
 -- header. Other closed constants get an address but no dynamic credit.
-construct : Bits16 -> Nat -> Nat -> List Val -> Heap -> (Val, Heap)
+construct : Formation -> Nat -> Nat -> List Val -> Heap -> (Val, Heap)
 construct _ sid cid [] h = (VAtom sid cid, h)
-construct flags sid cid fs h =
-  if isStaticCellFlag flags
+construct kind sid cid fs h =
+  if kind == StaticCell
      then let a = h.nextAddr
           in (VCell a, { nextAddr := S a, cells := (a, CellStatic sid cid fs) :: h.cells } h)
      else let (a, h1) = allocCell sid cid fs h in (VCell a, h1)
@@ -678,15 +678,16 @@ evalReset (TakeFields sid cid) (v :: _) h = do
   Right (tok, held)
 evalReset _ _ _ = Left (FaultTypeError "invalid reset operands")
 
-evalReuse : Bits16 -> Nat -> Nat -> Bits64 -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalReuse flags sid cid mask tok fs h = do
+evalReuse : Nat -> Nat -> ReusePlan -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
+evalReuse sid cid plan tok fs h = do
+  let mask = reuseMask plan
   fields : List Val <- case tok of
     VToken Nothing => do
-      when (hasFlag flags nfReuseKnownNonNull) (Left (FaultTypeError "reuse requires a held token"))
+      when (needsToken plan) (Left (FaultTypeError "reuse requires a held token"))
       Right fs
     VToken (Just a) => do
       (s, c, old) <- tokenPayload a h
-      when (mask /= 0 || hasFlag flags nfReuseSameCtor) $
+      when (mask /= 0 || keepsTag plan) $
         unless (s == sid && c == cid && length old == length fs)
           (Left (FaultTypeError "reuse constructor mismatch"))
       merge mask old fs
@@ -1310,12 +1311,12 @@ mutual
                   Right False =>
                     let hC = { traceRev := EvCrash cause loc :: h.traceRev } h
                     in Left (OutCrashed cause loc hC)
-          InstCon sid cid hmask =>
+          InstCon sid cid kind =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (inits, env1) =>
-                let (fields, h1) = expandConFields hmask 0 inits h
-                    (v, h2) = construct nd.flags sid cid fields h1
+                let (fields, h1) = expandConFields (holeMask kind) 0 inits h
+                    (v, h2) = construct kind sid cid fields h1
                 in evalStmts fuel prog fg rest (setVal nd v env1) h2
           InstHole HoleRoot =>
             let (ha, h1) = allocHole h
@@ -1401,7 +1402,7 @@ mutual
                                        (\_, _ => Right ()) ()
                 evalStmts fuel prog fg rest (setVal nd VUnit env1) h1
               Right _ => Left (OutFault (FaultTypeError "range expects i64 extent") h)
-          InstReduce step bodyR =>
+          InstReduce step _ bodyR =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right ([VBits W64 Signed n, seed], env1) => do
@@ -1479,11 +1480,11 @@ mutual
                 case evalReset mode vs h of
                   Left f => Left (OutFault f h)
                   Right (tok, h1) => evalStmts fuel prog fg rest (setVal nd tok env1) h1
-          InstReuse sid cid mask =>
+          InstReuse sid cid plan =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (tok :: fs, env1) =>
-                case evalReuse nd.flags sid cid mask tok fs h of
+                case evalReuse sid cid plan tok fs h of
                   Left f => Left (OutFault f h)
                   Right (v, h1) => evalStmts fuel prog fg rest (setVal nd v env1) h1
               Right ([], _) => Left (OutFault (FaultTypeError "reuse missing token") h)

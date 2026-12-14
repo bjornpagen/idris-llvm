@@ -423,7 +423,7 @@ checkMutableCycles entry trace fc sumInfos fns = do
           Just fields <- pure (traverse (\u => lookup (cast u) tys) nd.src)
             | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
           case (nd.instr, nd.ty) of
-            (InstCon s k 0, TSum _) =>
+            (InstCon s k FreshCell, TSum _) =>
               let direct = all (\(u,t) => not (closureField t) || lookup (cast u) closed == Just u) (zip nd.src fields)
                   add = \m => SortedMap.insert (s,k) (direct && SortedMap.lookup (s,k) m /= Just False) m
               in Right ({ closed $= map add } acc)

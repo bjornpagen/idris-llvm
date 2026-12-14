@@ -52,7 +52,7 @@ childBodyOf : UOpNode -> Maybe RegionId
 childBodyOf nd = case nd.instr of
   InstArrayBuild _ bR => Just bR
   InstRange _ bR => Just bR
-  InstReduce _ bR => Just bR
+  InstReduce _ _ bR => Just bR
   _ => Nothing
 
 export
@@ -389,7 +389,7 @@ discoverScopeRgnsST idx rootR = do
 
 reusableCon : UOpNode -> Maybe (Nat, Nat)
 reusableCon nd = case nd.instr of
-  InstCon sid ctor 0 => if isStaticCellFlag nd.flags then Nothing else Just (sid, ctor)
+  InstCon sid ctor FreshCell => Just (sid, ctor)
   _ => Nothing
 
 regionOutTargetsST : STNatMap s Definition -> RegionNode -> ST s (List RegionId)
@@ -426,7 +426,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
         -- A descendant rebuilding a record from its own fields can reuse
         -- that record even when the surrounding container has a different type.
         forEachST nd.src (\u => do
-          Just (MkUOpNode _ _ _ _ [v] (InstField s c _)) <- resultAtST idx.defs u | _ => pure ()
+          Just (MkUOpNode _ _ _ [v] (InstField s c _)) <- resultAtST idx.defs u | _ => pure ()
           whenST (s == sid && c == ctor) $ do
             Just home <- homeOfST idx v | Nothing => pure ()
             whenST (home /= r) (setBitST rebuilt v)))
@@ -499,7 +499,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves beyond promSet = d
               case order of
                 ObservableDrops => pure ()
                 SilentDrops => forEachST nd.src (\u => do
-                  Just (MkUOpNode _ _ (TSum _) _ _ (InstField _ _ _)) <- resultAtST idx.defs u | _ => pure ()
+                  Just (MkUOpNode _ (TSum _) _ _ (InstField _ _ _)) <- resultAtST idx.defs u | _ => pure ()
                   Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
                   -- Keep the earliest assembly after the final read of p.
                   Nothing <- local lastUse p | Just _ => pure ()
@@ -693,14 +693,14 @@ analyzePerceusScopeST calls idx scopeRoot = do
           -- Observe a crossing only at a later constructor in this same
           -- block. Sibling arms cannot supply this evidence.
           case (calls.cleanup, nd.instr) of
-            (SilentDrops, InstCon s c 0) => do
+            (SilentDrops, InstCon s c FreshCell) => do
               forEachST roles.consumed $ \v => do
                 Just [p] <- lookupST idx.baseViewContainers v | _ => pure ()
                 Just r <- lookupST packed p | Nothing => pure ()
                 whenST (r == nd.home) (setBitST beyond v)
               forEachST roles.consumed $ \v => do
                 insertST packed v nd.home
-                Just (MkUOpNode _ _ _ _ [p] (InstField t k _)) <- resultAtST idx.defs v | _ => pure ()
+                Just (MkUOpNode _ _ _ [p] (InstField t k _)) <- resultAtST idx.defs v | _ => pure ()
                 whenST (s == t && c == k) (insertST packed p nd.home)
             _ => pure ()
           insertST rolesTbl u roles)

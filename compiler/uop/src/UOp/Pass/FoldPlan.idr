@@ -47,7 +47,6 @@ relay sources f args = do
   guard (null root.stmts && all (isUnboxedScalar . fst) f.params)
   t <- lookupNode root.term f.nodes
   InstTailCall _ target <- pure t.instr | _ => Nothing
-  guard (t.flags == 0)
   g <- SM.lookup target sources.defs
   actual <- traverse (\u => lookupAssoc u (zip root.params args)) t.src
   pure (g, actual)
@@ -73,7 +72,6 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
     reader read = do
       foldName <- directCallee read
       [u] <- pure read.src | _ => Nothing
-      guard (read.flags == 0)
       spec <- SM.lookup foldName sources.folds
       pure (read, u, foldName, spec)
 

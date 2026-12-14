@@ -35,14 +35,15 @@ workerName = "__idris_worker"
 pullName = "__idris_pull"
 bodyName = "__idris_body"
 
-public export data ReturnMode = RMFnReturn | RMInlineExit
-public export data CallConv   = CCC | CCTail
+-- The LLVM exit carries its branch target and optional phi. The stack
+-- projection forgets those addresses but retains the continuation.
+public export data ReturnMode a = RMFnReturn | RMInlineExit a
+public export data CallConv = CCC | CCTail
 
 public export
-Eq ReturnMode where
-  RMFnReturn   == RMFnReturn   = True
-  RMInlineExit == RMInlineExit = True
-  _            == _            = False
+returnsToCaller : ReturnMode a -> Bool
+returnsToCaller RMFnReturn = True
+returnsToCaller (RMInlineExit _) = False
 
 public export
 Eq CallConv where
@@ -50,16 +51,30 @@ Eq CallConv where
   CCTail == CCTail = True
   _      == _      = False
 
--- A tail hint still retains the caller for stack accounting. Only an
--- actual musttail transfer shares its activation with the destination.
+-- The same transfer selects the LLVM call spelling and stack cost.
 public export
 data Transfer = RetainFrame | ReplaceFrame
 
 public export
-tailTransfer : Bits16 -> ReturnMode -> CallConv -> CallConv -> Bool -> Transfer
-tailTransfer flags RMFnReturn CCTail CCTail True =
-  if hasFlag flags nfMustTail then ReplaceFrame else RetainFrame
+tailTransfer : ReturnMode a -> CallConv -> CallConv -> Ty -> Ty -> Transfer
+tailTransfer RMFnReturn CCTail CCTail caller callee =
+  if caller == callee then ReplaceFrame else RetainFrame
 tailTransfer _ _ _ _ _ = RetainFrame
+
+export
+returnSite : Bool -> ReturnMode ()
+returnSite outer = if outer then RMFnReturn else RMInlineExit ()
+
+-- Erasing the continuation label and phi cannot change a frame decision.
+0 projectExit : (r : ReturnMode a) -> (src, dst : CallConv) -> (x, y : Ty) ->
+    tailTransfer r src dst x y =
+    tailTransfer (returnSite (returnsToCaller r)) src dst x y
+projectExit RMFnReturn CCC dst x y = Refl
+projectExit RMFnReturn CCTail CCC x y = Refl
+projectExit RMFnReturn CCTail CCTail x y with (x == y)
+  _ | True = Refl
+  _ | False = Refl
+projectExit (RMInlineExit _) src dst x y = Refl
 
 export
 linkedSlots : List FnGraph -> StrMap (Nat, Ty)
@@ -69,8 +84,9 @@ linkedSlots = go 0 smEmpty
     go _ acc [] = acc
     go i acc (f :: fs) = go (S i) (smInsert f.fnName (i, f.retTy) acc) fs
 
--- Use the same linked symbols and convention selection during emission
--- and stack analysis. Specialization IDs can precede compaction.
+-- Conventions belong to symbols. A continuation or a replaced worker
+-- body may mark a symbol too, but only the actual call site can discharge
+-- the frame. Always use final names since IDs can precede compaction.
 export
 markTailST : StrMap (Nat, Ty) -> UIRModule -> ST s (STBitSet s)
 markTailST index m = do
@@ -80,7 +96,7 @@ markTailST index m = do
     i <- readSTRef position
     writeSTRef position (S i)
     forEachST f.nodes (\n => case n.instr of
-      InstTailCall _ name => whenST (hasFlag n.flags nfMustTail) $
+      InstTailCall _ name =>
         whenJustST (smLookup name index) (\(j, ty) => whenST (ty == f.retTy) $ do
           setBitST bits i
           setBitST bits j)

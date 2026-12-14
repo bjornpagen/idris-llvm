@@ -30,7 +30,7 @@ isLinearKind (AKAlloc _ _) = True; isLinearKind _ = False
 public export
 record ViewInfo where
   constructor MkViewInfo
-  viewId, parentArr : UOpId; outRank : Nat; home : RegionId; tailSrcs : List UOpId; flags : Bits16
+  viewId, parentArr : UOpId; outRank : Nat; home : RegionId; tailSrcs : List UOpId
 
 public export
 record LeafProjection where
@@ -40,23 +40,23 @@ record LeafProjection where
 public export
 record ElemReadInfo where
   constructor MkElemReadInfo
-  readId, arrOrViewId : UOpId; isLoad : Bool; home : RegionId; idxSrcs : List UOpId; flags : Bits16
+  readId, arrOrViewId : UOpId; isLoad : Bool; home : RegionId; idxSrcs : List UOpId
   leaves : List LeafProjection; deadFields : List UOpId
 
 public export
 record StoreInfo where
   constructor MkStoreInfo
-  storeId : UOpId; home : RegionId; idxId, valId : UOpId; flags : Bits16
+  storeId : UOpId; home : RegionId; idxId, valId : UOpId
 
 public export
 record DropInfo where
   constructor MkDropInfo
-  dropId : UOpId; home : RegionId; dropKind : DropKind; flags : Bits16
+  dropId : UOpId; home : RegionId; dropKind : DropKind
 
 public export
 record DupInfo where
   constructor MkDupInfo
-  dupId : UOpId; home : RegionId; flags : Bits16
+  dupId : UOpId; home : RegionId
 
 ||| Parsed, escape-verified SoA transformation plan for one AoS root array.
 public export
@@ -139,14 +139,14 @@ canCloneWithoutConST gi bodyR startId = do
             case mbnd of
               Nothing => enq baseId
               Just bnd => case bnd.instr of
-                InstCon sid' 0 0 =>
+                InstCon sid' 0 FreshCell =>
                   ifST (sid == sid') (maybe (writeSTRef okRef False) enq (listNth fidx bnd.src)) (enq baseId)
                 _ => enq baseId
           (InstTag, [baseId]) => do
             mbnd <- lookupNatMap gi.nodeMap baseId
             case mbnd of
               Nothing => enq baseId
-              Just bnd => case bnd.instr of InstCon _ _ 0 => pure (); _ => enq baseId
+              Just bnd => case bnd.instr of InstCon _ _ FreshCell => pure (); _ => enq baseId
           _ => ifST (floatingRecipe nd) (forEachST nd.src enq) (writeSTRef okRef False))))
   readSTRef okRef
 
@@ -160,7 +160,7 @@ canResolveBodyPathST gi bodyR (S fuel) curId path@(f :: rest) curTree = do
   case mnd of
     Nothing => argumentPathST gi curId path curTree
     Just nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 0, args) => case curTree of
+      (InstCon sid 0 FreshCell, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => canResolveBodyPathST gi bodyR fuel childId rest subT
@@ -179,7 +179,7 @@ canResolveBodyPathST gi bodyR (S fuel) curId path@(f :: rest) curTree = do
         case mbnd of
           Nothing => project
           Just bnd => case bnd.instr of
-            InstCon sid' 0 0 =>
+            InstCon sid' 0 FreshCell =>
               ifST (sid == sid')
                 (maybe (pure False) (\fArg => canResolveBodyPathST gi bodyR fuel fArg path curTree) (listNth f0 bnd.src))
                 project
@@ -199,7 +199,7 @@ canResolveStorePathST gi (S fuel) curId path@(f :: rest) curTree = do
   case mnd of
     Nothing => argumentPathST gi curId path curTree
     Just nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 0, args) => case curTree of
+      (InstCon sid 0 FreshCell, args) => case curTree of
         FTSum sid' ts => ifST (sid == sid')
           (case (listNth f args, stepFieldList 0 f ts) of
             (Just childId, Just (_, subT)) => canResolveStorePathST gi fuel childId rest subT
@@ -216,7 +216,7 @@ bodyNodeClean : UOpId -> UOpId -> UOpNode -> Bool
 bodyNodeClean rootId termId bn =
   not (elem rootId bn.src) &&
   (bn.nodeId == termId || floatingRecipe bn || case bn.instr of
-    InstCon _ 0 0 => True
+    InstCon _ 0 FreshCell => True
     InstField _ 0 _ => True
     InstTag => True
     InstWhere => True
@@ -310,29 +310,29 @@ checkCandidateST gi rootNd arrKind fp = do
                   (InstArrayView outRk, base :: off :: tailRest) =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId (off :: tailRest)))
                       (do seen <- testBitST vis uId
-                          unlessST seen (do setBitST vis uId; _ <- pushSTVec views (MkViewInfo uId curArrId outRk uNd.home (off :: tailRest) uNd.flags); _ <- pushSTVec work uId; pure ()))
+                          unlessST seen (do setBitST vis uId; _ <- pushSTVec views (MkViewInfo uId curArrId outRk uNd.home (off :: tailRest)); _ <- pushSTVec work uId; pure ()))
                       (writeSTRef okRef False)
                   (InstArrayIndex, base :: idxs) =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId idxs))
                       (do mu <- checkElemUsesST gi uId fp.tree
-                          case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId False uNd.home idxs uNd.flags ls ds); pure ())
+                          case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId False uNd.home idxs ls ds); pure ())
                       (writeSTRef okRef False)
                   (InstLoad, [base, idx]) =>
                     ifST (base == curArrId && isLinearKind arrKind && idx /= curArrId)
                       (do mu <- checkElemUsesST gi uId fp.tree
-                          case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId True uNd.home [idx] uNd.flags ls ds); pure ())
+                          case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId True uNd.home [idx] ls ds); pure ())
                       (writeSTRef okRef False)
                   (InstStore, [base, idx, val]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && isLinearKind arrKind && idx /= curArrId && val /= curArrId)
                       (do sOk <- allST (\col => canResolveStorePathST gi cap1 val col.fieldPath fp.tree) fp.columns
-                          ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val uNd.flags); pure ()) (writeSTRef okRef False))
+                          ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val); pure ()) (writeSTRef okRef False))
                       (writeSTRef okRef False)
                   (InstDrop dk, [base]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && dk /= DropToken && dk /= DropMaybeToken)
-                      (do _ <- pushSTVec drops (MkDropInfo uId uNd.home dk uNd.flags); pure ()) (writeSTRef okRef False)
+                      (do _ <- pushSTVec drops (MkDropInfo uId uNd.home dk); pure ()) (writeSTRef okRef False)
                   (InstDup, [base]) =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId)
-                      (do _ <- pushSTVec dups (MkDupInfo uId uNd.home uNd.flags); pure ()) (writeSTRef okRef False)
+                      (do _ <- pushSTVec dups (MkDupInfo uId uNd.home); pure ()) (writeSTRef okRef False)
                   _ => writeSTRef okRef False))
           pure True))
   ok <- readSTRef okRef; h <- readSTRef qHead; len <- lenSTVec work

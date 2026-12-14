@@ -48,7 +48,7 @@ checkEtaFieldsST nm sid cid fvs = do
 
 export
 knownTag : UOpNode -> Nat -> UOpNode
-knownTag nd cid = (mkPureNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
+knownTag nd cid = (mkPureNode nd.nodeId (TInt W32 Unsigned) nd.home []
                     (InstConst (CBits W32 Unsigned (cast cid)))).node
 
 public export
@@ -81,8 +81,8 @@ foldLocalConFieldsST sumTbl fg0 =
           hasErRef  <- newSTRef False
           forEachST g.nodes (\nd => do
             etaBase <- case nd.instr of
-              InstCon sid cid 0 =>
-                ifST (nd.flags /= 0 || null nd.src) (pure Nothing) (do
+              InstCon sid cid FreshCell =>
+                ifST (null nd.src) (pure Nothing) (do
                   mcs <- lookupST sumTbl sid
                   case mcs >>= nthList cid of
                     Nothing => pure Nothing
@@ -98,7 +98,7 @@ foldLocalConFieldsST sumTbl fg0 =
                                   Just node => Just (Result node)
                             Just b <- pure def | Nothing => pure Nothing
                             let bHasMask = case mbnd of
-                                  Just node => case node.instr of InstCon _ _ m => m /= 0; _ => False
+                                  Just node => case node.instr of InstCon _ _ (OpenFields _ _) => True; _ => False
                                   _ => False
                             dom <- isRgnDescendantST rLim rm nd.home (defHome b)
                             pure (if defTy b == nd.ty && dom && not bHasMask then Just base else Nothing)))

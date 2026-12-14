@@ -84,7 +84,7 @@ buildsTable nd = case (nd.instr, nd.ty) of
 tableBuilderNode : UOpNode -> Bool
 tableBuilderNode nd = case nd.instr of
   InstArrayBuild _ _ => buildsTable nd
-  InstCon _ _ holes => holes == 0
+  InstCon _ _ form => holeMask form == 0
   _ => elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
                    OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
 
@@ -225,9 +225,9 @@ wrapCaf fg0 =
       mId     = definitionCapacity fg2
       fId     = S mId
       rId     = S fId
-      mNd     = (mkStmtNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0))).node
-      rNd     = (mkTermNode rId 0 TUnit newRoot [fId] InstReturn).node
+      mNd     = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
+      fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0))).node
+      rNd     = (mkTermNode rId TUnit newRoot [fId] InstReturn).node
       rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
                               then { parent := Just newRoot, kind := RgnMemo } rn

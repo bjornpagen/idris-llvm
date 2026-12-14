@@ -416,39 +416,42 @@ runtimeAttrs tp ref ty rest =
        else rest
 
 export
-emitCallText : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
-emitCallText ctx tp cc rt ret ref args =
-  let rhs = tp ++ "call " ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
+emitCallText : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
+emitCallText ctx transfer cc rt ret ref args =
+  let verb = case transfer of
+               ReplaceFrame => "musttail call "
+               RetainFrame => "call "
+      rhs = verb ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
             ++ "(" ++ fastJoinBy ", " args ++ ")"
   in case rt of
     LVoid => do emitLine ctx rhs; pure unitVal
     _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
 
 public export
-emitCallCore : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallCore ctx tp cc rt ref args =
+emitCallCore : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
+emitCallCore ctx transfer cc rt ref args =
   let attrs = runtimeAttrs ctx.mod.opts.target ref
-  in emitCallText ctx tp cc rt (attrs rt (showLlvmTy rt)) ref
+  in emitCallText ctx transfer cc rt (attrs rt (showLlvmTy rt)) ref
        (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args)
 
 public export
 emitCall : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCall ctx cc rt nm = emitCallCore ctx "" cc rt (llvmGlobalRef nm)
+emitCall ctx cc rt nm = emitCallCore ctx RetainFrame cc rt (llvmGlobalRef nm)
 
 public export
 emitCallRef : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallRef ctx cc rt ref = emitCallCore ctx "" cc rt ref
+emitCallRef ctx cc rt ref = emitCallCore ctx RetainFrame cc rt ref
 
 public export
 emitMustTailVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
 emitMustTailVoid ctx nm args = do
-  _ <- emitCallCore ctx "musttail " CCTail lVoid (llvmGlobalRef nm) args
+  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid (llvmGlobalRef nm) args
   emitRetVoid ctx
 
 public export
 emitMustTailIndirectVoid : EmitCtx s -> LlvmVal -> List LlvmVal -> ST s ()
 emitMustTailIndirectVoid ctx fp args = do
-  _ <- emitCallCore ctx "musttail " CCTail lVoid fp.repr args
+  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid fp.repr args
   emitRetVoid ctx
 
 public export

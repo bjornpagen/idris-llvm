@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Whole-program UOp module schema: function signatures, typed callee indices,
-||| and static `.rodata` cell declarations.
+||| Function signatures and typed callee indices.
 module UOp.Module
 
 import UOp.ExtSym
@@ -42,25 +41,3 @@ lookupFnSigByIdx : Nat -> List FnSig -> Maybe FnSig
 lookupFnSigByIdx _ [] = Nothing
 lookupFnSigByIdx Z (s :: _) = Just s
 lookupFnSigByIdx (S k) (_ :: ss) = lookupFnSigByIdx k ss
-
-||| Immutable `.rodata` static constant value (`rc == 0`, never mutated or freed).
-public export
-data StaticVal : Type where
-  SVUnit : StaticVal
-  SVBool : Bool -> StaticVal
-  SVBits : Integer -> StaticVal
-  SVF64  : Bits64 -> StaticVal
-  SVChar : Char -> StaticVal
-  SVBig  : Integer -> StaticVal
-  SVStr  : String -> StaticVal
-  SVAtom : (sumId : Nat) -> (ctorId : Nat) -> StaticVal
-  SVRef  : (staticId : Nat) -> StaticVal
-
-||| Static `.rodata` constructor cell entry.
-public export
-record StaticCell where
-  constructor MkStaticCell
-  staticId : Nat
-  sumId    : Nat
-  ctorId   : Nat
-  fields   : List StaticVal

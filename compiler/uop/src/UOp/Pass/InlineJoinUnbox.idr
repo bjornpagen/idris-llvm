@@ -39,7 +39,7 @@ visibleAtJoin nm rm path u start = do
   go path start
 
 -- Forward the same actual or split a known product. Only the edited
--- argument changes. Every surviving argument keeps its mode and flags.
+-- argument changes. Every surviving argument keeps its mode.
 export
 tryUnboxJoinParamST : Nat -> STTable s UOpNode -> STTable s BlockArg -> STTable s RegionNode ->
                       STBitSet s -> RegionId -> List RegionId -> FnGraph -> ST s (Maybe FnGraph)

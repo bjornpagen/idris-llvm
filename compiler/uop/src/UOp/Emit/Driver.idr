@@ -20,7 +20,6 @@ import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Pass.Ordered
-import UOp.Pass.InlineGraph
 import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
@@ -942,52 +941,29 @@ releaseGraph g groups = do
                   (connect g body next ReplaceFrame) (connect g body dest.full RetainFrame)
                 Nothing => connect g body dest.full RetainFrame)))))
 
--- Inline value regions return to their own continuation inside the
--- enclosing LLVM function. Every other region inherits its parent mode.
-scopesST : FnGraph -> ST s (Maybe (STNatMap s ReturnMode))
-scopesST f =
-  if not (any (isValueSubRgnKind . (.kind)) f.regions) then pure Nothing else do
-    regions <- loadRgnTblST f.regions
-    home <- newSTNatMap (regionCapacity f)
-    children <- buildChildRgnTblST False f.regions
-    todo <- newSTVec 8
-    insertNatMap home f.root RMFnReturn
-    _ <- pushSTVec todo f.root
-    whileFuelST (length f.regions) $ do
-      Just r <- popSTVec todo | Nothing => pure False
-      Just mode <- lookupNatMap home r | Nothing => pure False
-      kids <- lookupNatMapOr children r []
-      forEachST kids (\c => do
-        Just rn <- lookupNatMap regions c | Nothing => pure ()
-        insertNatMap home c (if isValueSubRgnKind rn.kind then RMInlineExit else mode)
-        _ <- pushSTVec todo c
-        pure ())
-      pure True
-    pure (Just home)
-
-callsST : StackGraph s -> StrMap (Nat, Ty) -> STBitSet s -> (Ty -> Ty -> Bool) ->
-          Nat -> FnGraph -> ST s ()
-callsST g slots tailCC sameResult i f = do
-  scopes <- scopesST f
+-- Only subtrees of a value-producing region return into a continuation.
+-- The same parent walk classifies these sites during tail lowering.
+callsST : StackGraph s -> StrMap (Nat, Ty) -> STBitSet s -> Nat -> FnGraph -> ST s ()
+callsST g slots tailCC i f = do
+  scopes <- ifST (any (isValueSubRgnKind . (.kind)) f.regions) (do
+    let cap = regionCapacity f
+    regions <- newSTNatMap cap
+    forEachST f.regions (\r => insertNatMap regions r.rgnId r)
+    Just <$> computeFnRetRgnsST regions f.regions cap) (pure Nothing)
   caller <- testBitST tailCC i
   defs <- newSTRef (the (Maybe (STNatMap s Definition)) Nothing)
   forEachST f.nodes (\nd => do
-    let atSite : ST s ReturnMode
-        atSite = case scopes of
-          Nothing => pure RMFnReturn
-          Just sc => do
-            Just here <- lookupNatMap sc (UOp.Arena.UOpNode.home nd)
-              | Nothing => do writeSTRef g.failed (Just ("missing stack owner in " ++ f.fnName))
-                              pure RMInlineExit
-            pure here
     let call = \name, isTail => case smLookup name slots of
           Nothing => writeSTRef g.failed (Just ("unresolved stack callee " ++ name))
           Just (j, ty) => do
-            mode <- atSite
             transfer <- ifST isTail (do
               callee <- testBitST tailCC j
-              pure (tailTransfer nd.flags mode (if caller then CCTail else CCC)
-                     (if callee then CCTail else CCC) (sameResult f.retTy ty))) (pure RetainFrame)
+              outer <- case scopes of
+                Nothing => pure True
+                Just bits => testBitST bits nd.home
+              pure (tailTransfer (returnSite outer)
+                     (if caller then CCTail else CCC) (if callee then CCTail else CCC)
+                     f.retTy ty)) (pure RetainFrame)
             connect g i j transfer
     let release = \x => do
           seen <- readSTRef defs
@@ -1033,9 +1009,9 @@ orderedRootsST rows jobs = do
   pure ()
 
 export
-planStack : TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays -> (Ty -> Ty -> Bool) ->
+planStack : TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
             Either String StackPlan
-planStack tp checked m plan sameResult = runST (\s => do
+planStack tp checked m plan = runST (\s => do
   let slots = linkedSlots m.fns
       jobs = if tp.arch == ArchWasm64 then [] else map workerABI (workers (planJobs plan))
       n = length m.fns
@@ -1069,7 +1045,7 @@ planStack tp checked m plan sameResult = runST (\s => do
     i <- readSTRef position
     writeSTRef position (S i)
     wrap <- testBitST wrappers i
-    ifST wrap (connect g i n RetainFrame) (callsST g slots tailCC sameResult i f))
+    ifST wrap (connect g i n RetainFrame) (callsST g slots tailCC i f))
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
   sealStackST tp roots rows)
 
@@ -1916,10 +1892,10 @@ taggedExecutable plan shards opts tmp = do
 -- output can already belong to the caller, even on a failed compilation.
 public export
 covering
-runLlvmPipeline : (mod : UIRModule) -> ShardPlan mod lays -> (Ty -> Ty -> Bool) ->
+runLlvmPipeline : (mod : UIRModule) -> ShardPlan mod lays ->
                   List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
-runLlvmPipeline mod jobs sameResult shards opts = do
-  Right plan <- pure (planStack opts.target opts.checkedRuntime mod jobs sameResult) | Left err => pure (Left err)
+runLlvmPipeline mod jobs shards opts = do
+  Right plan <- pure (planStack opts.target opts.checkedRuntime mod jobs) | Left err => pure (Left err)
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path

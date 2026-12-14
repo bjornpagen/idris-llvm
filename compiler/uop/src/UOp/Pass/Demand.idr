@@ -56,7 +56,7 @@ singleProducer scope site u = do
   Just first <- lookupST scope.nodes u | Nothing => pure Nothing
   InstCall _ name <- pure first.instr | _ => pure Nothing
   1 <- readIdTableOr scope.uses u 0 | _ => pure Nothing
-  pure (if first.flags == 0 && first.home == site.home then Just (first, name) else Nothing)
+  pure (if first.home == site.home then Just (first, name) else Nothing)
 
 public export
 record CallEdits (0 s : Type) where
@@ -259,12 +259,12 @@ checkWrapperUsesST tbl demands fg = do
     checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned) a.argTy))
   defs <- definitionTableST fg
   forEachST fg.nodes (\nd => do
-    let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of
-          (0, InstCall _ _, _)       => (True, True)
-          (0, InstTailCall _ _, _)   => (False, True)
-          (0, InstReturn, [_])       => (False, True)
-          (0, InstCon _ 0 0, [_])    => (True, False)
-          (0, InstField _ 0 0, [_])  => (False, True)
+    let (produces, consumes) = case (nd.instr, nd.src) of
+          (InstCall _ _, _)       => (True, True)
+          (InstTailCall _ _, _)   => (False, True)
+          (InstReturn, [_])       => (False, True)
+          (InstCon _ 0 FreshCell, [_])    => (True, False)
+          (InstField _ 0 0, [_])  => (False, True)
           _                          => (False, False)
     checkWrapperTyST tbl produces nd.ty
     unlessST consumes (forEachST nd.src (\u => do
@@ -295,7 +295,7 @@ unboxFnST tbl fg = do
           selected <- containsST tbl sid
           whenST selected (insertST subst u x >> setBitST removed u)
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 0, [x])   => alias sid nd.nodeId x
+      (InstCon sid 0 FreshCell, [x])   => alias sid nd.nodeId x
       (InstField sid 0 0, [x]) => alias sid nd.nodeId x
       _ => pure ())
     empty <- isEmptyST removed

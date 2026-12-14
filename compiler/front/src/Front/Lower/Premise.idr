@@ -188,7 +188,7 @@ source table (i, u, loc) =
        fg <- lookup i table
        case find ((== u) . nodeId) fg.nodes of
          Nothing => if any (elem u . (.params)) fg.regions then site else Nothing
-         Just (MkUOpNode _ _ _ _ _ (InstConst _)) => case filter (elem u . src) fg.nodes of
+         Just (MkUOpNode _ _ _ _ (InstConst _)) => case filter (elem u . src) fg.nodes of
            _ :: _ :: _ => Nothing
            _ => site
          Just _ => site

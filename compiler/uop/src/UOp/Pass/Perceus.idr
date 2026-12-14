@@ -259,10 +259,10 @@ record FnMutEnv (0 s : Type) where
 putResultST : FnMutEnv s -> UOpNode -> ST s ()
 putResultST env n = insertST env.defs n.nodeId (Result n)
 
-appendNodeST : FnMutEnv s -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
-appendNodeST env flags ty home srcs instr = do
+appendNodeST : FnMutEnv s -> Ty -> RegionId -> List UOpId -> Instruction -> ST s UOpId
+appendNodeST env ty home srcs instr = do
   nid <- readSTRef env.nextIdRef; writeSTRef env.nextIdRef (S nid)
-  let nd = MkUOpNode nid flags ty home srcs instr
+  let nd = MkUOpNode nid ty home srcs instr
   putResultST env nd; _ <- pushSTVec env.newNodesVec nd
   pure nid
 
@@ -270,14 +270,14 @@ emitDupST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
 emitDupST env home val outStmts = do
   ty <- map (map defTy) (lookupST env.defs val)
   whenJustST ty (\t => unlessST (isStrictlyLinearTy t) $ do
-    nid <- appendNodeST env 0 TUnit home [val] InstDup
+    nid <- appendNodeST env TUnit home [val] InstDup
     modifySTRef env.counters.dupsRef S; _ <- pushSTVec outStmts nid; pure ())
 
 emitDropST : FnMutEnv s -> RegionId -> UOpId -> STVec s UOpId -> ST s ()
 emitDropST env home val outStmts = do
   ty <- map (map defTy) (lookupST env.defs val)
   whenJustST ty (\t => do
-    nid <- appendNodeST env 0 TUnit home [val] (InstDrop (dropKindForTy t))
+    nid <- appendNodeST env TUnit home [val] (InstDrop (dropKindForTy t))
     modifySTRef env.counters.dropsRef S; _ <- pushSTVec outStmts nid; pure ())
 
 runPerceusForScopeST : CallFacts -> FnIndexST s -> FnMutEnv s -> RegionId -> ST s ()
@@ -444,10 +444,9 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 ifST demote
                   (do dropDeadKeepMask r owned (Just borAtTail)
                       putResultST env
-                        ({ instr := InstCall fn nm, ty := env.retTy,
-                           flags := termCopy.flags .&. complement nfMustTail } termCopy)
+                        ({ instr := InstCall fn nm, ty := env.retTy } termCopy)
                       _ <- pushSTVec outStmts rn.term
-                      retId <- appendNodeST env 0 TUnit r [rn.term] InstReturn
+                      retId <- appendNodeST env TUnit r [rn.term] InstReturn
                       dropDeadKeepMask r owned Nothing
                       stmts' <- toListSTVec outStmts
                       insertST env.rgnTbl r (insertBindings ({ term := retId } rn) stmts'))
@@ -507,8 +506,7 @@ dropReuseBytesWithInfoST env xNd xInfo rgnId = do
 
 conReuseBytesST : STTable s SumLayoutInfo -> UOpNode -> ST s (Maybe Nat)
 conReuseBytesST sumTbl conNd = case conNd.instr of
-  InstCon cSid cCid 0 =>
-    ifST (isStaticCellFlag conNd.flags) (pure Nothing) $ do
+  InstCon cSid cCid FreshCell => do
       mInfo <- lookupST sumTbl cSid
       pure (mInfo >>= flip cellBytes cCid)
   _ => pure Nothing
@@ -553,7 +551,7 @@ choose (c :: rest@(_ :: _)) =
 rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
 rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.instr of
   InstCon sid cid _ => do
-    putResultST env ({ instr := InstReuse sid cid mask, src := tokId :: conNd.src } conNd)
+    putResultST env ({ instr := InstReuse sid cid (TryReuse mask), src := tokId :: conNd.src } conNd)
     modifySTRef env.counters.reusesRef S
   _ => pure ()
 
@@ -600,7 +598,7 @@ pairSameRegionST env sumTbl rgnId = do
 switchArmTargetsST : FnMutEnv s -> RegionId -> ST s (List RegionId)
 switchArmTargetsST env rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure []
-  Just (MkUOpNode _ _ _ _ _ (InstSwitch arms defR)) <- resultAtST env.defs rn.term | _ => pure []
+  Just (MkUOpNode _ _ _ _ (InstSwitch arms defR)) <- resultAtST env.defs rn.term | _ => pure []
   pure (map fst (switchEntries arms defR))
 
 findBestConInArmST : FnMutEnv s -> STTable s SumLayoutInfo -> SumLayoutInfo -> Nat -> UOpId -> List UOpId -> ST s (Maybe Candidate)
@@ -682,7 +680,7 @@ pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec rgnId = do
                                 forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
                             (do mCrn <- lookupST env.rgnTbl cr
                                 whenJustST mCrn (\crn => do
-                                  dropTok <- appendNodeST env 0 TUnit cr [tokId] (InstDrop DropMaybeToken)
+                                  dropTok <- appendNodeST env TUnit cr [tokId] (InstDrop DropMaybeToken)
                                   modifySTRef env.counters.dropsRef S
                                   insertST env.rgnTbl cr (insertBindings crn (dropTok :: crn.stmts))))
                       pure True)))))
@@ -825,7 +823,7 @@ FieldKey = (Nat,Nat,Nat)
 -- logical fields after its token, including fields whose bytes stay put.
 fieldsOf : UOpNode -> Maybe (Nat,Nat,List UOpId)
 fieldsOf n = case (n.instr,n.src) of
-  (InstCon t c 0, args) => if isImmortalVal n then Nothing else Just (t,c,args)
+  (InstCon t c FreshCell, args) => Just (t,c,args)
   (InstReuse t c _, _ :: args) => Just (t,c,args)
   _ => Nothing
 
@@ -1078,7 +1076,7 @@ indexSupply demands names links f = do
                  ST s (List (UOpId,UOpId,FieldKey))
       ancestry [] _ acc = pure acc
       ancestry (_ :: rest) v acc = do
-        Just (MkUOpNode _ _ (TSum _) _ [parent] (InstField t c i)) <- lookupNatMap nodes v
+        Just (MkUOpNode _ (TSum _) _ [parent] (InstField t c i)) <- lookupNatMap nodes v
           | _ => pure acc
         ancestry rest parent ((parent,v,(t,c,i)) :: acc)
       sourceOf : UOpId -> List (UOpId,UOpId,FieldKey) -> UOpId

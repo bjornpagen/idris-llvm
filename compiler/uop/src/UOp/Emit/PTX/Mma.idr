@@ -109,7 +109,7 @@ parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either 
 parseAmperePlan spec ig m = do
   require (m.kind == CkDenseSingle && m.desc.epilogue == CEpiNone) "PTX MMA does not support fused epilogues"
   require (fpContractAllowsMma m.desc.fpContract)
-          "PTX Ampere MMA requires nfFpContract | nfReduceReassoc"
+          "PTX Ampere MMA requires FMA contraction and reduction reassociation"
   require (not m.rhsTrans && not (reprIsTransposed m.desc.lhs.repr)) "PTX MMA does not support transposed operands"
   require (m.desc.lhs.addr == AddrDirect && m.desc.rhs.addr == AddrDirect) "PTX MMA requires direct contiguous operands"
   require (m.desc.accTy == TF32 && m.desc.outTy == TF32) "PTX MMA requires FP32 accumulation and FP32 output"

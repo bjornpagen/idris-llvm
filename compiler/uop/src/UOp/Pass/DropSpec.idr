@@ -207,18 +207,18 @@ initEditST fg = do
 public export freshNodeIdST : EditST s -> ST s UOpId
 freshNodeIdST st = do nid <- readSTRef st.nextNode; writeSTRef st.nextNode (S nid); pure nid
 
-public export freshStmtNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+public export freshStmtNodeST : EditST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
-freshStmtNodeST st fl ty home srcs ins {ok} = do
+freshStmtNodeST st ty home srcs ins {ok} = do
   nid <- freshNodeIdST st
-  insertNode st (mkStmtNode nid fl ty home srcs ins {ok}).node
+  insertNode st (mkStmtNode nid ty home srcs ins {ok}).node
   pure nid
 
-public export freshTermNodeST : EditST s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+public export freshTermNodeST : EditST s -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
                                 {auto 0 ok : opRole (instructionOp ins) = RoleTerm} -> ST s UOpId
-freshTermNodeST st fl ty home srcs ins {ok} = do
+freshTermNodeST st ty home srcs ins {ok} = do
   nid <- freshNodeIdST st
-  insertNode st (mkTermNode nid fl ty home srcs ins {ok}).node
+  insertNode st (mkTermNode nid ty home srcs ins {ok}).node
   pure nid
 
 public export freshRgnIdST : EditST s -> ST s RegionId
@@ -373,13 +373,13 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
     v <- case found of
       Just u => pure u
       Nothing => do
-        u <- freshStmtNodeST st 0 sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx)
+        u <- freshStmtNodeST st sl.ty hotR [xId] (InstField kt.sumId kt.ctorId sl.logicalIdx)
         _ <- pushSTVec loads u
         pure u
-    drop <- freshStmtNodeST st 0 TUnit hotR [v] (InstDrop DropFull)
+    drop <- freshStmtNodeST st TUnit hotR [v] (InstDrop DropFull)
     _ <- pushSTVec drops drop
     pure v) slots
-  tok <- freshStmtNodeST st 0 TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
+  tok <- freshStmtNodeST st TReuseTok hotR (xId :: grants) (InstReset (TakeFields kt.sumId kt.ctorId))
   ls <- toListSTVec loads
   ds <- toListSTVec drops
   pure (tok, ls ++ (tok :: ds), length ds, length absorbed)
@@ -387,8 +387,8 @@ emitHotUnpackPrefixST layouts xId kt absorbed existing hotR st = do
 public export
 emitColdUnsharePrefixST : UOpId -> List FieldTransfer -> RegionId -> EditST s -> ST s (List UOpId)
 emitColdUnsharePrefixST xId absorbed coldR st = do
-  copies <- mapListST (\x => freshStmtNodeST st 0 TUnit coldR [x.projectionId] InstDup) absorbed
-  unshare <- freshStmtNodeST st 0 TUnit coldR [xId] (InstDrop DropUnshare)
+  copies <- mapListST (\x => freshStmtNodeST st TUnit coldR [x.projectionId] InstDup) absorbed
+  unshare <- freshStmtNodeST st TUnit coldR [xId] (InstDrop DropUnshare)
   pure (copies ++ [unshare])
 
 -- Traverse exactly the forward slice of floating users owned here.
@@ -478,7 +478,7 @@ planTailST st rn keep post param = do
 export
 moveTailToJoinST : TailPlan -> RegionId -> Maybe (UOpId, BlockArg) -> EditST s -> ST s ()
 moveTailToJoinST plan joinR param st = do
-  forEachST plan.moved (\n@(MkUOpNode _ _ _ _ _ _) =>
+  forEachST plan.moved (\n@(MkUOpNode _ _ _ _ _) =>
     relocateST st n ({ home := joinR } n) Refl Refl)
   forEachST plan.children (\rid => do
     mcr <- lookupNatMap st.rgnMap rid
@@ -535,15 +535,15 @@ applyDropSpecPlanST layouts rn plan st = do
   preKeep <- filterNotBitST absBits plan.preStmts
   existingF <- anchoredFieldsOfCellST st plan.cellId plan.knownTag preKeep
   joinR <- freshRgnIdST st; uniqR <- freshRgnIdST st; sharedR <- freshRgnIdST st
-  uniqNd <- freshStmtNodeST st 0 TBool curR [plan.cellId] InstIsUnique
+  uniqNd <- freshStmtNodeST st TBool curR [plan.cellId] InstIsUnique
   (tokId, hotPfx, deadCnt, savedCnt) <- emitHotUnpackPrefixST layouts plan.cellId plan.knownTag plan.absorbed existingF uniqR st
-  tokDrop <- freshStmtNodeST st 0 TUnit uniqR [tokId] (InstDrop DropToken)
-  jmpU <- freshTermNodeST st 0 TUnit uniqR [] (InstJump joinR)
+  tokDrop <- freshStmtNodeST st TUnit uniqR [tokId] (InstDrop DropToken)
+  jmpU <- freshTermNodeST st TUnit uniqR [] (InstJump joinR)
   putRgnST st (MkRegionNode uniqR (Just curR) RgnSwitchArm [] [] (hotPfx ++ [tokDrop]) jmpU)
   coldPfx <- emitColdUnsharePrefixST plan.cellId plan.absorbed sharedR st
-  jmpS <- freshTermNodeST st 0 TUnit sharedR [] (InstJump joinR)
+  jmpS <- freshTermNodeST st TUnit sharedR [] (InstJump joinR)
   putRgnST st (MkRegionNode sharedR (Just curR) RgnSwitchArm [] [] coldPfx jmpS)
-  swId <- freshTermNodeST st 0 TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
+  swId <- freshTermNodeST st TUnit curR [uniqNd] (InstSwitch [(1, uniqR)] sharedR)
   moveTailToJoinST plan.tail joinR Nothing st
   putRgnST st (branchAt rn plan.tail preKeep joinR uniqNd swId)
   delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))

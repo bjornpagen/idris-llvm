@@ -48,7 +48,7 @@ record OrderedFold where
   upper, one : UOpId
 
 -- Resolve a single entry, step and backedge together. The signed loop
--- comparison fixes the domain. Retain its exact operands and flags, even
+-- comparison fixes the domain. Retain its exact operands, even
 -- for inclusive bounds at which incrementing the index can wrap.
 domain : Instruction -> Instruction -> List UOpId ->
          Maybe (EndPoint, UOpId, UOpId, RegionId, RegionId)
@@ -148,7 +148,7 @@ serial f =
         if r.rgnId == h then { args := current, decls := [(0,e)] } r
         else if r.rgnId == e then { kind := RgnJoin, args := finals } r
         else r
-      stop = (mkTermNode jump 0 TUnit arm (map argId current) (InstJump e)).node
+      stop = (mkTermNode jump TUnit arm (map argId current) (InstJump e)).node
       edge = MkRegionNode arm (Just h) RgnSwitchArm [] [] [] jump
   in { nodes := map node g.nodes ++ [stop]
      , regions := map region g.regions ++ [edge] } g
@@ -195,8 +195,8 @@ storeRange f = do
       dead = foldl prune [step.term] [next, f.one]
       rewriteNode : UOpNode -> Maybe UOpNode
       rewriteNode n =
-        if n.nodeId == root.term then Just (mkPureNode root.term 0 TUnit bodyId [] (InstConst CUnit)).node
-        else if n.nodeId == step.term then Just (mkTermNode step.term 0 TUnit bodyId [root.term] InstReturn).node
+        if n.nodeId == root.term then Just (mkPureNode root.term TUnit bodyId [] (InstConst CUnit)).node
+        else if n.nodeId == step.term then Just (mkTermNode step.term TUnit bodyId [root.term] InstReturn).node
         else if n.home == headId || elem n.nodeId dead then Nothing
         else Just ({ home := if n.home == exitId then fg.root else n.home, src := map subst n.src } n)
       rewriteRegion : RegionNode -> Maybe RegionNode
@@ -208,7 +208,7 @@ storeRange f = do
           args := [{argMode := Borrow} f.state.index.binder] } step)
         else if r.parent == Just exitId then Just ({ parent := Just fg.root } r)
         else Just r
-      loop = (mkStmtNode decl 0 TUnit fg.root [f.upper] (InstRange AxisLoop bodyId)).node
+      loop = (mkStmtNode decl TUnit fg.root [f.upper] (InstRange AxisLoop bodyId)).node
   pure ({ nodes := mapMaybe rewriteNode fg.nodes ++ [loop], regions := mapMaybe rewriteRegion fg.regions } fg)
 
 -- Only a private function reached exclusively at index zero can discard

@@ -65,7 +65,7 @@ tryCollapseUniformJumpSwitchST nm ps rm rq fg = do
     Just (tgt, args) <- commonJump nm rm rn (switchEntries arms defR) Nothing | Nothing => pure ()
     -- Removing the switch also removes a use of its strict scrutinee.
     True <- readyValuesST nm ps cap (\_ => pure Nothing) sw.src | False => pure ()
-    let jmpNd = (mkTermNode rn.term 0 TUnit r args (InstJump tgt)).node
+    let jmpNd = (mkTermNode rn.term TUnit r args (InstJump tgt)).node
     writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg)))
   readSTRef resRef
 

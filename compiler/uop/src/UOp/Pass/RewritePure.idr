@@ -89,53 +89,53 @@ nodeOrdersMemory nd =
 
 public export
 0 applyInvalidatesHeapReads : (nd : UOpNode) -> nd.instr = InstApply -> nodeInvalidatesHeapReads nd = True
-applyInvalidatesHeapReads (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+applyInvalidatesHeapReads (MkUOpNode _ _ _ _ InstApply) Refl = Refl
 
 public export
 0 barrierInvalidatesHeapReads : (nd : UOpNode) -> (sc : MemScope) ->
                                 nd.instr = InstBarrier sc -> nodeInvalidatesHeapReads nd = True
-barrierInvalidatesHeapReads (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+barrierInvalidatesHeapReads (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 public export
 0 applyNeverHashCons : (nd : UOpNode) -> nd.instr = InstApply -> floatingRecipe nd = False
-applyNeverHashCons (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+applyNeverHashCons (MkUOpNode _ _ _ _ InstApply) Refl = Refl
 
 public export
 0 barrierNeverHashCons : (nd : UOpNode) -> (sc : MemScope) ->
                          nd.instr = InstBarrier sc -> floatingRecipe nd = False
-barrierNeverHashCons (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+barrierNeverHashCons (MkUOpNode _ _ _ _ (InstBarrier _)) _ Refl = Refl
 
 public export
 0 dupOrdersWithoutCacheFlush : (nd : UOpNode) -> nd.instr = InstDup ->
                                (nodeInvalidatesHeapReads nd = False, nodeOrdersMemory nd = True)
-dupOrdersWithoutCacheFlush (MkUOpNode _ _ _ _ _ InstDup) Refl = (Refl, Refl)
+dupOrdersWithoutCacheFlush (MkUOpNode _ _ _ _ InstDup) Refl = (Refl, Refl)
 
 -- Invariant-preserving flat graph edit helpers (no identity constructor aliases)
 
-||| Construct a constant node deriving `ty = constTy cv`, `flags = 0`, `src = []`.
+||| Construct a constant node deriving `ty = constTy cv`, `src = []`.
 public export
 mkConstNode : UOpId -> RegionId -> ConstVal -> UOpNode
-mkConstNode nid home cv = (mkPureNode nid 0 (constTy cv) home [] (InstConst cv)).node
+mkConstNode nid home cv = (mkPureNode nid (constTy cv) home [] (InstConst cv)).node
 
 public export
 withNodeSrc : List UOpId -> UOpNode -> UOpNode
-withNodeSrc ss (MkUOpNode nid fl ty hm _ ins) = MkUOpNode nid fl ty hm ss ins
+withNodeSrc ss (MkUOpNode nid ty hm _ ins) = MkUOpNode nid ty hm ss ins
 
 public export
 withNodeTy : Ty -> UOpNode -> UOpNode
-withNodeTy ty (MkUOpNode nid fl _ hm ss ins) = MkUOpNode nid fl ty hm ss ins
+withNodeTy ty (MkUOpNode nid _ hm ss ins) = MkUOpNode nid ty hm ss ins
 
 public export
 withNodeTyAndSrc : Ty -> List UOpId -> UOpNode -> UOpNode
-withNodeTyAndSrc ty ss (MkUOpNode nid fl _ hm _ ins) = MkUOpNode nid fl ty hm ss ins
+withNodeTyAndSrc ty ss (MkUOpNode nid _ hm _ ins) = MkUOpNode nid ty hm ss ins
 
 public export
 rehomeNode : RegionId -> UOpNode -> UOpNode
-rehomeNode hm (MkUOpNode nid fl ty _ ss ins) = MkUOpNode nid fl ty hm ss ins
+rehomeNode hm (MkUOpNode nid ty _ ss ins) = MkUOpNode nid ty hm ss ins
 
 public export
 rewriteNodeInstr : Instruction -> List UOpId -> UOpNode -> UOpNode
-rewriteNodeInstr ins ss (MkUOpNode nid fl ty hm _ _) = MkUOpNode nid fl ty hm ss ins
+rewriteNodeInstr ins ss (MkUOpNode nid ty hm _ _) = MkUOpNode nid ty hm ss ins
 
 public export
 reparentRegion : Maybe RegionId -> RegionNode -> RegionNode
@@ -496,13 +496,13 @@ mkZeroConst _          = SimpNone
 public export
 integerRoundTrip : CastOp -> Ty -> UOpNode -> Maybe UOpId
 integerRoundTrip CastTrunc (TInt _ _) inner =
-  case (inner.flags, inner.ty, inner.instr, inner.src) of
-    (0, TInt _ _, InstCast CastSExt, [x]) => Just x
-    (0, TInt _ _, InstCast CastZExt, [x]) => Just x
+  case (inner.ty, inner.instr, inner.src) of
+    (TInt _ _, InstCast CastSExt, [x]) => Just x
+    (TInt _ _, InstCast CastZExt, [x]) => Just x
     _                                     => Nothing
 integerRoundTrip CastNumNarrow (TInt _ _) inner =
-  case (inner.flags, inner.ty, inner.instr, inner.src) of
-    (0, TBig, InstCast CastNumWiden, [x]) => Just x
+  case (inner.ty, inner.instr, inner.src) of
+    (TBig, InstCast CastNumWiden, [x]) => Just x
     _                                     => Nothing
 integerRoundTrip _ _ _ = Nothing
 
@@ -535,8 +535,8 @@ trySimplifyPureWith getTy getNd resolve sc nd =
       let sameTy = getTy s0 == Just nd.ty
       in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
            then SimpAlias s0
-         else case (nd.flags, getNd s0 >>= integerRoundTrip cop nd.ty) of
-           (0, Just xRaw) =>
+         else case getNd s0 >>= integerRoundTrip cop nd.ty of
+           Just xRaw =>
              let x = resolve xRaw in case getTy x of
                Just ty => if ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
                _ => foldCastConst getC cop s0

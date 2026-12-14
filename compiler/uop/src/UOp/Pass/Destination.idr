@@ -39,10 +39,10 @@ export
 enclosingField : LayoutTable -> UOpNode -> UOpNode -> Maybe (Nat, List UOpId)
 enclosingField layouts cell child = do
   (sid, cid, skip, fields) <- case (cell.instr, cell.src) of
-    (InstCon s c 0, fs) => Just (s, c, the Bits64 0, fs)
-    (InstReuse s c mask, _ :: fs) => Just (s, c, mask, fs)
+    (InstCon s c FreshCell, fs) => Just (s, c, the Bits64 0, fs)
+    (InstReuse s c plan, _ :: fs) => Just (s, c, reuseMask plan, fs)
     _ => Nothing
-  guard (cell.ty == TSum sid && not (isStaticCellFlag cell.flags))
+  guard (cell.ty == TSum sid)
   i <- findStmtIdx child.nodeId fields
   guard (maybe True (\k => not (testBit skip k)) (natToFin i 64))
   _ <- storedField layouts sid cid i child.ty
@@ -115,12 +115,10 @@ step b active state u = do
       invalid : Check Progress
       invalid = Left (ErrUnverifiedCredit u "invalid TRMC constructor or destination use")
   case (state, n.instr, n.src) of
-    (Clear, InstCon _ _ mask, _) =>
-      if not safe then invalid else if mask == 0 then Right Clear
-      else if active && not (isStaticCellFlag n.flags) && uses == 2
-        then Right (Fresh n) else invalid
+    (Clear, InstCon _ _ (OpenFields _ _), _) =>
+      if safe && active && uses == 2 then Right (Fresh n) else invalid
     (Fresh cell, InstHole (HoleField i), [c]) => do
-      InstCon sid cid mask <- pure cell.instr | _ => invalid
+      InstCon sid cid (OpenFields mask _) <- pure cell.instr | _ => invalid
       THolePtr payload <- pure n.ty | _ => invalid
       if c == cell.nodeId && uses == 1 && (isJust b.handoff || payload == result) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
@@ -283,7 +281,7 @@ inspect layouts entry workers lifted fg = do
 needs : FnGraph -> Bool
 needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
           any (\n => isHole n.ty || case n.instr of
-            InstCon _ _ mask => mask /= 0
+            InstCon _ _ (OpenFields _ _) => True
             InstHole _ => True
             _ => False) g.nodes
 

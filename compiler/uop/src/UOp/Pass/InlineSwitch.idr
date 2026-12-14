@@ -139,12 +139,12 @@ ifConvertPureSwitchesST fg0 =
               merged <- mapListST (\(a, b, ty) =>
                 ifST (a == b) (pure a) (do
                   nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
-                  _ <- pushSTVec addedVec (mkPureNode nid 0 ty m.rgn.rgnId [m.cond, a, b] InstWhere).node
+                  _ <- pushSTVec addedVec (mkPureNode nid ty m.rgn.rgnId [m.cond, a, b] InstWhere).node
                   pure nid)) m.argSpecs
               added <- toListSTVec addedVec
               let newTerm = case m.termKind of
-                              ConvReturn   => (mkTermNode m.rgn.term 0 TUnit m.rgn.rgnId merged InstReturn).node
-                              ConvJump tgt => (mkTermNode m.rgn.term 0 TUnit m.rgn.rgnId merged (InstJump tgt)).node
+                              ConvReturn   => (mkTermNode m.rgn.term TUnit m.rgn.rgnId merged InstReturn).node
+                              ConvJump tgt => (mkTermNode m.rgn.term TUnit m.rgn.rgnId merged (InstJump tgt)).node
                   nds' = map (\nd =>
                            if nd.nodeId == m.rgn.term then newTerm
                            else if nd.nodeId == m.rT.term then mkUnitTombstoneNode m.rT.term m.rgn.rgnId
@@ -187,7 +187,7 @@ collapseBoolSwitchesST fg =
                     {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
         addPureNd ty r src ins {ok} = do
           nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
-          let nd = (mkPureNode nid 0 ty r src ins {ok}).node
+          let nd = (mkPureNode nid ty r src ins {ok}).node
           insertST nm nid nd; _ <- pushSTVec addedVec nd; pure nid
         pureBoolRet : RegionId -> ST s (Maybe Bool)
         pureBoolRet ar = do
@@ -276,7 +276,7 @@ collapseBoolSwitchesST fg =
             mRes     <- evalInt 5 rn.rgnId arms defR sc
             case mRes of
               Just resId => do
-                let retNd = (mkTermNode rn.term 0 TUnit rn.rgnId [resId] InstReturn).node
+                let retNd = (mkTermNode rn.term TUnit rn.rgnId [resId] InstReturn).node
                 insertST nm rn.term retNd; insertST upds rn.term retNd; writeSTRef anyCRef True
               Nothing => do
                 curLen <- lenSTVec addedVec

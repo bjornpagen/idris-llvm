@@ -116,11 +116,11 @@ buildEntryWrapperST m = do
   initArg <- case m.loopInit of
     Nothing => pure (the (List UOpId) [])
     Just (iTy, iCv) => do
-      ic <- appendFreshPureST arena 0 iTy 0 [] (InstConst iCv)
+      ic <- appendFreshPureST arena iTy 0 [] (InstConst iCv)
       pure [ic]
   paramIds <- bindFrameArgsST arena m.origParams
   (retVal, call, loads) <- callWorkerST arena m (initArg ++ paramIds)
-  retId <- appendFreshTermST arena 0 TUnit 0 [retVal] InstReturn
+  retId <- appendFreshTermST arena TUnit 0 [retVal] InstReturn
   mR0b  <- lookupRegionST arena 0
   whenJustST mR0b (\r0 => putRegionST arena ({ term := retId } r0))
   pure (!(freezeFnArenaST arena), call, loads)
@@ -169,7 +169,7 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
     _ <- pushSTVec evidence (initialActivation dfgArena.fnName rSent result vVal stores m.origName call loads)
     pure ())
   uConst  <- emitConstUnitST dfgArena rSent
-  sentRet <- appendFreshTermST dfgArena 0 TUnit rSent [uConst] InstReturn
+  sentRet <- appendFreshTermST dfgArena TUnit rSent [uConst] InstReturn
   mRs <- lookupRegionST dfgArena rSent
   whenJustST mRs (\rs => putRegionST dfgArena ({ term := sentRet } rs))
 
@@ -199,13 +199,13 @@ buildRetDispatcherST sccId rtIdx result fnsVec conts removedConts entries arms e
   contArms <- toListSTVec contArmsVec
 
   rDef  <- appendFreshChildRegionST dfgArena 0 RgnSwitchArm [] [] 0
-  failure <- appendFreshTermST dfgArena 0 TUnit rDef []
+  failure <- appendFreshTermST dfgArena TUnit rDef []
                (InstCrash CrashNoClauseMatched (MkLoc dfgArena.fnName 0 0))
   mRd   <- lookupRegionST dfgArena rDef
   whenJustST mRd (\rd => putRegionST dfgArena ({ term := failure } rd))
 
   let allArms = (0, rSent) :: contArms
-  swId <- appendFreshTermST dfgArena 0 TUnit 0 [dispatchTag top] (InstSwitch allArms rDef)
+  swId <- appendFreshTermST dfgArena TUnit 0 [dispatchTag top] (InstSwitch allArms rDef)
   mR0  <- lookupRegionST dfgArena 0
   whenJustST mR0 (\r0 => putRegionST dfgArena ({ term := swId } r0))
   pure (Built !(freezeFnArenaST dfgArena) !(readSTRef restored) [])
@@ -271,7 +271,7 @@ peelAccumLoopInPlaceST frFg =
             whenST (target == loopR) $ do
               inN <- testBitST inLoopNdBS nd.nodeId
               whenST inN $
-                putNodeST arena (mkTermNode nd.nodeId nfMustTail
+                putNodeST arena (mkTermNode nd.nodeId
                   TUnit nd.home nd.src (InstTailCall 0 frFg.fnName)).node)
           forEachST frFg.regions (\r => do
             inR <- testBitST inLoopRgnBS r.rgnId
@@ -307,20 +307,20 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
               retArg <- case tn.src of
                           (v :: _) => pure v
                           []       => emitConstUnitST arena rid
-              putNodeST arena (mkTermNode rn.term nfMustTail TUnit rid [retArg] (InstTailCall 0 retDisp)).node
+              putNodeST arena (mkTermNode rn.term TUnit rid [retArg] (InstTailCall 0 retDisp)).node
             InstTailCall fid nm =>
               case smLookup nm memMap of
                 Just callee => do
                   newSrc <- case callee.loopInit of
                     Nothing => pure tn.src
                     Just (iTy, iCv) => do
-                      ic <- appendFreshPureST arena 0 iTy rid [] (InstConst iCv)
+                      ic <- appendFreshPureST arena iTy rid [] (InstConst iCv)
                       pure (ic :: tn.src)
-                  putNodeST arena (mkTermNode tn.nodeId (tn.flags .|. nfMustTail)
+                  putNodeST arena (mkTermNode tn.nodeId
                     TUnit rid newSrc (InstTailCall 0 callee.frName)).node
                 Nothing =>
                   unlessST (nm == selfMem.frName) $ do
-                    putNodeST arena (mkStmtNode tn.nodeId (tn.flags .&. complement nfMustTail)
+                    putNodeST arena (mkStmtNode tn.nodeId
                       (resultType selfMem.result) rid tn.src (InstCall fid nm)).node
                     tcId <- emitFrameTailCallST arena rid [rn.term] retDisp
                     putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)

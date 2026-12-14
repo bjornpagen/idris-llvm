@@ -12,7 +12,6 @@ import Data.DPair
 import Data.List
 import Data.Nat
 import Data.String
-import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
@@ -27,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 8
+wireVersion = 9
 
 public export
 uirMagic : List Bits8
@@ -68,20 +67,6 @@ decodeBool : List Bits8 -> Either String (Bool, List Bits8)
 decodeBool (0 :: bs) = Right (False, bs)
 decodeBool (1 :: bs) = Right (True, bs)
 decodeBool _         = Left "invalid bool byte"
-
-export
-encodeBits16LE : Bits16 -> List Bits8
-encodeBits16LE v =
-  let b0 : Bits8 = cast (v .&. 0xFF)
-      b1 : Bits8 = cast ((v `div` 256) .&. 0xFF)
-  in [b0, b1]
-
-export
-decodeBits16LE : List Bits8 -> Either String (Bits16, List Bits8)
-decodeBits16LE (b0 :: b1 :: bs) =
-  let v : Bits16 = cast b0 + cast b1 * 256
-  in Right (v, bs)
-decodeBits16LE _ = Left "unexpected EOF reading u16"
 
 export
 encodeBits64LE : Bits64 -> List Bits8
@@ -479,6 +464,51 @@ decodeHoleKind bs =
     _ => Left ("unknown HoleKind tag " ++ show tag)
 
 public export
+encodeFormation : Formation -> List Bits8
+encodeFormation FreshCell = [0]
+encodeFormation StaticCell = [1]
+encodeFormation (OpenFields m _) = 2 :: encodeBits64LE m
+
+public export
+openFormation : Bits64 -> List Bits8 -> Either String (Formation, List Bits8)
+openFormation m rest with (m == 0) proof empty
+  _ | True = Left "empty field mask"
+  _ | False = Right (OpenFields m empty, rest)
+
+public export
+decodeFormation : List Bits8 -> Either String (Formation, List Bits8)
+decodeFormation (0 :: bs) = Right (FreshCell, bs)
+decodeFormation (1 :: bs) = Right (StaticCell, bs)
+decodeFormation (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest
+decodeFormation _ = Left "invalid constructor formation"
+
+public export
+encodeReusePlan : ReusePlan -> List Bits8
+encodeReusePlan (TryReuse m) = 0 :: encodeBits64LE m
+encodeReusePlan RetagCell = [1]
+encodeReusePlan (SameCtor m) = 2 :: encodeBits64LE m
+
+public export
+decodeReusePlan : List Bits8 -> Either String (ReusePlan, List Bits8)
+decodeReusePlan (0 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (TryReuse m, rest)
+decodeReusePlan (1 :: bs) = Right (RetagCell, bs)
+decodeReusePlan (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
+decodeReusePlan _ = Left "invalid reuse plan"
+
+public export
+fpCode : FpContract -> Bits8
+fpCode (MkFpContract a b c d e) =
+  (if a then 1 else 0) .|. (if b then 2 else 0) .|. (if c then 4 else 0) .|.
+  (if d then 8 else 0) .|. (if e then 16 else 0)
+
+public export
+fpFromCode : Bits8 -> Maybe FpContract
+fpFromCode b =
+  if b < 32 then Just (MkFpContract ((b .&. 1) /= 0) ((b .&. 2) /= 0)
+                                    ((b .&. 4) /= 0) ((b .&. 8) /= 0) ((b .&. 16) /= 0))
+            else Nothing
+
+public export
 encodeFields : Instruction -> List Bits8
 encodeFields InstWhere = []
 encodeFields InstTag = []
@@ -499,7 +529,7 @@ encodeFields (InstTailCall i nm)        = encodeNat i ++ encodeString nm
 encodeFields (InstExtCall i nm)      = encodeNat i ++ encodeString nm
 encodeFields (InstJump r)           = encodeNat r
 encodeFields (InstSwitch arms d)    = encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
-encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeBits64LE m
+encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeFormation m
 encodeFields (InstField s c f)      = encodeNat s ++ encodeNat c ++ encodeNat f
 encodeFields (InstLambda c r)       = encodeNat c ++ encodeNat r
 encodeFields (InstMemoDelay b r)    = encodeBool b ++ encodeNat r
@@ -507,13 +537,13 @@ encodeFields (InstMemoForce l)      = encodeLoc l
 encodeFields (InstArrayBuild rk r)  = encodeNat rk ++ encodeNat r
 encodeFields (InstArrayView rk)     = encodeNat rk
 encodeFields (InstRange ax r)       = axisKindCode ax :: encodeNat r
-encodeFields (InstReduce ac r)      = acOpCode ac.operation :: encodeNat r
+encodeFields (InstReduce ac fp r)   = acOpCode ac.operation :: fpCode fp :: encodeNat r
 encodeFields (InstAlloc ak)         = [allocKindCode ak]
 encodeFields InstLoad = []
 encodeFields InstStore = []
 encodeFields (InstArrayUpdate r)    = encodeNat r
 encodeFields (InstDrop dk)          = [dropKindCode dk]
-encodeFields (InstReuse s c m)      = encodeNat s ++ encodeNat c ++ encodeBits64LE m
+encodeFields (InstReuse s c m)      = encodeNat s ++ encodeNat c ++ encodeReusePlan m
 encodeFields (InstHole hk)          = encodeHoleKind hk
 encodeFields (InstFrameOp fk n)       = frameKindCode fk :: encodeNat n
 encodeFields (InstBarrier sc)       = [memScopeCode sc]
@@ -559,7 +589,7 @@ decodeFields t op rest = case op of
     OpCon =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
-      bindE (decodeBits64LE r2) $ \(m, r3) =>
+      bindE (decodeFormation r2) $ \(m, r3) =>
       Right (InstCon s c m, r3)
     OpField =>
       bindE (decodeNat rest) $ \(s, r1) =>
@@ -577,9 +607,10 @@ decodeFields t op rest = case op of
       Right (InstRange ax r, r2)
     OpReduce =>
       bindE (decodeTag "acop" acOpFromCode rest) $ \(ac, r1) =>
-      bindE (decodeNat r1) $ \(r, r2) =>
+      bindE (decodeTag "reduction arithmetic" fpFromCode r1) $ \(fp, more) =>
+      bindE (decodeNat more) $ \(r, r2) =>
       case scalarStep ac t of
-        Just step => Right (InstReduce step r, r2)
+        Just step => Right (InstReduce step fp r, r2)
         Nothing => Left "invalid reduction combiner for accumulator"
     OpAlloc => bindE (decodeTag "alloc" allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
     OpLoad => Right (InstLoad, rest)
@@ -589,7 +620,7 @@ decodeFields t op rest = case op of
     OpReuse =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
-      bindE (decodeBits64LE r2) $ \(m, r3) =>
+      bindE (decodeReusePlan r2) $ \(m, r3) =>
       Right (InstReuse s c m, r3)
     OpHole => bindE (decodeHoleKind rest) $ \(hk, r1) => Right (InstHole hk, r1)
     OpFrameOp =>
@@ -603,32 +634,11 @@ decodeFields t op rest = case op of
       Right (InstExchange sc ch, r2)
     OpShuffle => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
--- Ordinary instructions are a single tag. Only the annotated form pays
--- for a permission word. The escape cannot stand in for a retired opcode.
-public export
-encodeHead : Op -> Bits16 -> List Bits8
-encodeHead op fl = case decEq fl 0 of
-  Yes _ => [opCode op]
-  No _ => 255 :: opCode op :: encodeBits16LE fl
-
-public export
-decodeHead : List Bits8 -> Either String (Op, Bits16, List Bits8)
-decodeHead [] = Left "missing instruction"
-decodeHead (tag :: rest) = case opFromCode tag of
-  Just op => Right (op, 0, rest)
-  Nothing => if tag /= 255 then Left ("invalid op code " ++ show tag) else
-    bindE (decodeTag "op" opFromCode rest) $ \(op, fields) =>
-    bindE (decodeBits16LE fields) $ \(fl, more) =>
-    case decEq fl 0 of
-      Yes _ => Left "redundant instruction flag prefix"
-      No _ => Right (op, fl, more)
-
-
 public export
 encodeNode : UOpNode -> List Bits8
 encodeNode nd =
      encodeNat nd.nodeId
-  ++ encodeHead nd.op nd.flags
+  ++ [opCode nd.op]
   ++ encodeTy nd.ty
   ++ encodeNat nd.home
   ++ encodeList encodeNat nd.src
@@ -638,12 +648,12 @@ public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
 decodeNode bs =
   bindE (decodeNat bs) $ \(nid, r1) =>
-  bindE (decodeHead r1) $ \(op, fl, r3) =>
+  bindE (decodeTag "op" opFromCode r1) $ \(op, r3) =>
   bindE (decodeTy r3) $ \(t, r4) =>
   bindE (decodeNat r4) $ \(hm, r5) =>
   bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
   bindE (decodeFields t op r6) $ \(ins, r7) =>
-  Right (MkUOpNode nid fl t hm srcs ins, r7)
+  Right (MkUOpNode nid t hm srcs ins, r7)
 
 ||| The enclosing block and argument order determine home and slot.
 ||| The root's arguments are also the entire parameter signature.

@@ -64,8 +64,8 @@ producer g = do
     exit nm sid ret = do
       [v] <- pure ret.src | _ => Nothing
       con <- SM.lookup v nm
-      InstCon s cid 0 <- pure con.instr | _ => Nothing
-      guard (s == sid && con.flags == 0 && con.home == ret.home && not (null con.src))
+      InstCon s cid FreshCell <- pure con.instr | _ => Nothing
+      guard (s == sid && con.home == ret.home && not (null con.src))
       r <- lookupRegion ret.home g.regions
       guard (r.term == ret.nodeId && take 1 (reverse r.stmts) == [v])
       pure (Returns cid v ret.nodeId con.src)
@@ -203,7 +203,7 @@ lower tr = do
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
   InstCall idx nm <- pure tr.site.instr | _ => Left err
-  let jump = (mkTermNode tr.site.nodeId 0 TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
+  let jump = (mkTermNode tr.site.nodeId TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
   blocks <- traverse (move g err ren offset) tr.branches
   let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
                  regions := map (bind . fixRegion) g.regions } g
@@ -242,25 +242,23 @@ export
 checkDirectReturns : DirectReturns -> UIRModule -> Either String ()
 checkDirectReturns (CheckedReturns promised) m =
   if null promised then Right () else do
-    reached <- foldlM (\acc, f => foldlM (edge f.fnName) acc f.nodes) SM.empty m.fns
+    reached <- runST (\s => do
+      incoming <- newSTRef {s} (Right SM.empty)
+      forEachST m.fns (\f => forEachCallST f (\callee, tail =>
+        modifySTRef incoming (\state => state >>= visit f.fnName callee tail)))
+      readSTRef incoming)
     let seen = foldl collect SM.empty m.fns
     traverse_ (check seen reached) (SM.toList promised)
   where
-    edge : String -> SM.SortedMap String () -> UOpNode -> Either String (SM.SortedMap String ())
-    edge owner acc n = case n.instr of
-      InstCall _ callee => visit callee False
-      InstTailCall _ callee => visit callee (hasFlag n.flags nfMustTail)
-      _ => Right acc
-      where
-        visit : String -> Bool -> Either String (SM.SortedMap String ())
-        visit callee tail = case SM.lookup callee promised of
-          Nothing => Right acc
-          Just law =>
-            let next = if owner == callee then acc else SM.insert callee () acc
-            in case law of
-              ObserveAs _ _ => Right next
-              TransferFields _ =>
-                if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
+    visit : String -> String -> Bool -> SM.SortedMap String () -> Either String (SM.SortedMap String ())
+    visit owner callee tail acc = case SM.lookup callee promised of
+      Nothing => Right acc
+      Just law =>
+        let next = if owner == callee then acc else SM.insert callee () acc
+        in case law of
+          ObserveAs _ _ => Right next
+          TransferFields _ =>
+            if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
 
     collect : SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
     collect fs g = if isJust (SM.lookup g.fnName promised) then SM.insert g.fnName g fs else fs

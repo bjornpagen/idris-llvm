@@ -560,7 +560,6 @@ record FnCtx (0 s : Type) where
   emit         : EmitCtx s
   fg           : FnGraph
   fnCC         : CallConv
-  fnRetTy      : LlvmTy
   cells        : CellSource
   nodeCap      : Nat
   rgnCap       : Nat
@@ -915,5 +914,9 @@ addPhiIncoming ctx pid val predBB = do
 -- Structured loops use the enclosing region emitter.
 
 public export
+RegionExit : Type
+RegionExit = ReturnMode (BlockId, Maybe PhiId)
+
+public export
 LowerRegionFn : Type -> Type
-LowerRegionFn s = FnCtx s -> RegionId -> ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
+LowerRegionFn s = FnCtx s -> RegionId -> RegionExit -> ST s ()

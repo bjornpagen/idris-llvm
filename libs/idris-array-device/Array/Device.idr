@@ -8,7 +8,6 @@ import Array
 import Array.Core
 import Array.Device.Graph
 import public Array.ML
-import Data.Bits
 import Data.Buffer
 import Data.Fin
 import Data.List
@@ -33,16 +32,9 @@ import UOp.Types
 public export
 data RowBinding = StaticRows | RuntimeRows
 
-flags : ArithPolicy -> Bits16
-flags p = grant (allowsFmaContraction p) nfFpContractFlag
-      .|. grant (allowsReductionReassoc p) nfReduceReassocFlag
-      .|. grant (allowsScaleFactoring p) nfScaleFactorFlag
-      .|. grant (allowsApproxMath p) nfApproxMathFlag
-      .|. grant (allowsAccumWidening p) nfAllowAccWidenFlag
-  where
-    grant : Bool -> Bits16 -> Bits16
-    grant True bit = bit
-    grant False _ = 0
+arithmetic : ArithPolicy -> FpContract
+arithmetic p = MkFpContract (allowsFmaContraction p) (allowsReductionReassoc p)
+                            (allowsScaleFactoring p) (allowsApproxMath p) (allowsAccumWidening p)
 
 refuse : RefusalReason -> String -> String -> Either Refusal a
 refuse reason what advice = Left (MkRefusal what "Array.Device" reason advice)
@@ -101,10 +93,10 @@ lower mode p bits outputs = do
                 else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
                 else refuse UnsupportedShape b.slotName "Use a contiguous RHS or its transpose."
       if dense a
-        then Right (denseGraph p.planName (rows m) n k prec layout (flags p.arithPolicy) bits)
+        then Right (denseGraph p.planName (rows m) n k prec layout (arithmetic p.arithPolicy) bits)
         else refuse UnsupportedShape a.slotName "Use contiguous left-hand rows."
     (OpRowReduce ReduceSum m _ _ _, x :: _) =>
-      Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits outputs))
+      Right (rowGraph p.planName (rows m) x (Sum (arithmetic p.arithPolicy) bits outputs))
     (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
     (OpWeightedRows m _ _ _, _) => Right (weightedGraph p.planName (rows m) bits)
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."

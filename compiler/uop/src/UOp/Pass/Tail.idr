@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Tail-call marking (`NF_MUST_TAIL`), Tail Recursion Modulo Cons (TRMC via
+||| Tail-call promotion, Tail Recursion Modulo Cons (TRMC via
 ||| `OpHole` and a loop label), associative/commutative accumulator loop lowering
 ||| (`AccumLoop` over closed `AccumOp` + `BuiltinSym`, zero string comparisons),
 ||| and self-recursive `OpTailCall` -> a loop label with `OpJump` promotion in flat
@@ -54,7 +54,7 @@ Show TailStats where
         ++ ", trmc=" ++ show s.trmcLoopsLowered
         ++ ", accum=" ++ show s.accumLoopsLowered ++ "}"
 
--- 1. Trailing `Call + Return` -> `OpTailCall` promotion & `NF_MUST_TAIL` marking
+-- 1. Trailing `Call + Return` -> `OpTailCall` promotion
 
 buildFnSigMap : List FnGraph -> StrMap (FnGraph, Nat) -> StrMap (FnGraph, Nat)
 buildFnSigMap [] acc = acc
@@ -68,7 +68,6 @@ calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool
 calleeCompatibleMap sigMap callerRet callNd =
   case callNd.instr of
     InstCall _ nm => compatible nm
-    InstTailCall _ nm => compatible nm
     _ => False
   where
     compatible : String -> Bool
@@ -99,8 +98,9 @@ returnsValueST arena seen (_ :: rs) (InstJump j) = do
 returnsValueST _ _ _ _ = pure False
 
 markTailCallsInFnST : DropOrder -> StrMap (FnGraph, Nat) -> FnGraph -> ST s FnGraph
-markTailCallsInFnST order sigMap fg0 =
-  ifST (not (any (\n => n.op == OpCall || n.op == OpTailCall) fg0.nodes)) (pure fg0) $ do
+markTailCallsInFnST ObservableDrops _ fg = pure fg
+markTailCallsInFnST SilentDrops sigMap fg0 =
+  ifST (not (any (\n => n.op == OpCall) fg0.nodes)) (pure fg0) $ do
     arena   <- loadFnArenaST fg0
     nCap0   <- readSTRef arena.nextNode
     rCap0   <- readSTRef arena.nextRgn
@@ -118,11 +118,8 @@ markTailCallsInFnST order sigMap fg0 =
         whenJustST mRn (\rn => do
           mTerm <- lookupNodeST arena rn.term
           whenJustST mTerm (\termNd =>
-            case (order, termNd.op, termNd.src) of
-              (_, OpTailCall, _) =>
-                whenST (not (hasFlag termNd.flags nfMustTail) && calleeCompatibleMap sigMap fg0.retTy termNd) $ do
-                  putNodeST arena ({ flags := termNd.flags .|. nfMustTail } termNd)
-              (SilentDrops, _, [retVal]) => do
+            case termNd.src of
+              [retVal] => do
                 True <- returnsValueST arena seen fg0.regions termNd.instr | False => pure ()
                 uCnt <- readIdTableOr uses retVal 0
                 whenST (lastElem rn.stmts == Just retVal && uCnt == 1) $ do
@@ -132,8 +129,7 @@ markTailCallsInFnST order sigMap fg0 =
                       InstCall fid nm <- pure callNd.instr | _ => pure ()
                       putNodeST arena ({ ty := TUnit
                                        , src := callNd.src
-                                       , instr := InstTailCall fid nm
-                                       , flags := termNd.flags .|. nfMustTail } termNd)
+                                       , instr := InstTailCall fid nm } termNd)
                       setBitST removedBS retVal
                       writeSTRef hasRemRef True)
               _ => pure ())))
@@ -168,7 +164,7 @@ wordIdentity w s alu = do
     AluXor => Just AcXor
     _ => Nothing
   let step = MkScalarStep ac (TInt w s) ReduceInt
-  case mergeIdentity (foldPermission step 0) of
+  case mergeIdentity (foldPermission step fpContractStrict) of
     Just AddZero => Just 0
     Just NoBits  => Just 0
     Just MulOne  => Just 1
@@ -210,9 +206,9 @@ accumTy _ = TBig
 export
 accumNode : (op : AccumOp) -> UOpId -> RegionId -> UOpId -> UOpId ->
             CheckedNode (if isBigAccum op then RoleStmt else RolePure)
-accumNode (WordAccum w sign alu _ _) u r a b = mkPureNode u 0 (TInt w sign) r [a,b] (InstAlu alu)
-accumNode AccBigAdd u r a b = mkStmtNode u 0 TBig r [a,b] (accumInstr AccBigAdd)
-accumNode AccBigMul u r a b = mkStmtNode u 0 TBig r [a,b] (accumInstr AccBigMul)
+accumNode (WordAccum w sign alu _ _) u r a b = mkPureNode u (TInt w sign) r [a,b] (InstAlu alu)
+accumNode AccBigAdd u r a b = mkStmtNode u TBig r [a,b] (accumInstr AccBigAdd)
+accumNode AccBigMul u r a b = mkStmtNode u TBig r [a,b] (accumInstr AccBigMul)
 
 accumIdentityConst : AccumOp -> ConstVal
 accumIdentityConst (WordAccum w s _ bits _) = CBits w s bits
@@ -241,7 +237,7 @@ wordAccum w s alu with (wordIdentity w s alu) proof law
 export
 classifyAccumComb : UOpNode -> Ty -> Maybe AccumOp
 classifyAccumComb nd retTy =
-  if nd.ty /= retTy || length nd.src /= 2 || nd.flags /= 0 then Nothing
+  if nd.ty /= retTy || length nd.src /= 2 then Nothing
   else case (retTy, nd.instr) of
     (TInt w s, InstAlu alu) => wordAccum w s alu
     (TBig, InstExtCall sid nm) => case resolveBuiltinSym sid nm of
@@ -343,7 +339,7 @@ armST arena basis uses inventory arity r = do
   Just (call, release) <- suffixST arena basis op u r.stmts | Nothing => pure Nothing
   let InstCall _ name = call.instr | _ => pure Nothing
   count <- readIdTableOr uses call.nodeId 0
-  let True = name == arena.fnName && call.flags == 0 && call.home == r.rgnId && call.ty == arena.retTy &&
+  let True = name == arena.fnName && call.home == r.rgnId && call.ty == arena.retTy &&
              length call.src == arity && count == (if isJust release then 2 else 1)
       | False => pure Nothing
   Just (parent, edge) <- consumerST arena uses op top call.nodeId inventory | Nothing => pure Nothing
@@ -387,10 +383,10 @@ finishAccumST CountedResult arena op state rid val fromCall = do
   nid <- allocFreshNodeIdST arena
   finalId <- appendCheckedNodeST arena (accumNode op nid rid state val)
   whenST (isBigAccum op) $ do
-    dropAcc <- appendFreshStmtST arena 0 TUnit rid [state] (InstDrop DropFull)
+    dropAcc <- appendFreshStmtST arena TUnit rid [state] (InstDrop DropFull)
     value <- lookupNodeST arena val
     drops <- ifST (fromCall || not (maybe False isImmortalVal value))
-      (do dv <- appendFreshStmtST arena 0 TUnit rid [val] (InstDrop DropFull); pure [dv])
+      (do dv <- appendFreshStmtST arena TUnit rid [val] (InstDrop DropFull); pure [dv])
       (pure [])
     Just rn <- lookupRegionST arena rid | Nothing => pure ()
     putRegionST arena ({ stmts := rn.stmts ++ (finalId :: dropAcc :: drops) } rn)
@@ -455,8 +451,7 @@ runTailPassWithStats mod1 layouts =
     forEachST mod1.fns (\fg => do
       -- Count surviving transfers. A borrowed argument with a local owner
       -- may have required a continuation during reference counting.
-      modifySTRef markedRef (\acc => foldl (\k, n =>
-        if n.op == OpTailCall && hasFlag n.flags nfMustTail then S k else k) acc fg.nodes)
+      forEachCallST fg (\_, tail => whenST tail (modifySTRef markedRef S))
       let inMulti = isJust (smLookup fg.fnName multiSccMap)
       ifST inMulti
         (do mAcc <- lowerAccumInFnST CountedResult fg

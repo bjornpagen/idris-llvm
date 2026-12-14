@@ -4,7 +4,7 @@
 |||
 ||| Marks closed `OpCon` cells (zero holes, non-`in_place`-promised sum, not a
 ||| `Reset` target, and every operand either `OpConst` or an already-static `OpCon`)
-||| with `nfStaticCell` using flat `Linear.ST` bitsets and an O(N + E) Kahn worklist.
+||| with `StaticCell` using flat `Linear.ST` bitsets and an O(N + E) Kahn worklist.
 module UOp.Pass.StaticPromote
 
 import Data.Bits
@@ -21,12 +21,6 @@ import UOp.Pass.Borrow
 
 %hide Prelude.(>>)
 %default total
-
-||| Machine-checked invariant: OR-ing `nfStaticCell` (`1`) into any `Bits16` flag
-||| word sets bit 0, ensuring `isStaticCellFlag` is unconditionally true.
-public export
-setStaticFlag : Bits16 -> Bits16
-setStaticFlag fl = fl .|. nfStaticCell
 
 ||| A static cell is a closed constant expression. Traverse a cut's lexical
 ||| prefix backwards to close the needed set over its fields. The returned
@@ -113,7 +107,7 @@ promoteFnST pf fg =
           ifST (isImmortalVal nd)
             (setBitST known nd.nodeId)
             (case nd.instr of
-               InstCon _ _ 0 => do
+               InstCon _ _ FreshCell => do
                  ok <- tyPromFreeST pf nd.ty
                  whenST ok (do _ <- pushSTVec rawCands nd; pure ())
                _ => pure ())
@@ -173,7 +167,9 @@ promoteFnST pf fg =
         outNodes <- newSTVec (length fg.nodes)
         forEachST fg.nodes (\nd => do
           p <- testBitST promoted nd.nodeId
-          let nd' = if p then { flags := setStaticFlag nd.flags } nd else nd
+          let nd' = case (p, nd.instr) of
+                (True, InstCon s c FreshCell) => { instr := InstCon s c StaticCell } nd
+                _ => nd
           _ <- pushSTVec outNodes nd'
           pure ())
         nodes' <- toListSTVec outNodes

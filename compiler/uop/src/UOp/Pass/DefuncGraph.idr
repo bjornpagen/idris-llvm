@@ -123,7 +123,7 @@ retargetLambdaToClosureCtor : Nat -> Nat -> Bool -> UOpNode -> UOpNode
 retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
   if isZeroCap
     then rewriteNodeInstr (InstConst (CAtom sumId ctorId)) [] nd
-    else rewriteNodeInstr (InstCon sumId ctorId 0) nd.src nd
+    else rewriteNodeInstr (InstCon sumId ctorId FreshCell) nd.src nd
 
 ||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
@@ -135,7 +135,7 @@ rewriteApplyToCall dispIdx dispName nd =
 public export
 promoteReturnToTailCall : Nat -> String -> List UOpId -> UOpNode -> UOpNode
 promoteReturnToTailCall dispIdx dispName args nd =
-  (mkTermNode nd.nodeId nd.flags TUnit nd.home args (InstTailCall dispIdx dispName)).node
+  (mkTermNode nd.nodeId TUnit nd.home args (InstTailCall dispIdx dispName)).node
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
@@ -200,31 +200,31 @@ export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
 emitFieldST b h sid cid fidx fty cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkStmtNode nid 0 fty h [cell] (InstField sid cid fidx))
+  pushCheckedNodeST b (mkStmtNode nid fty h [cell] (InstField sid cid fidx))
 
 export
 emitTagST : FnBuildST s -> RegionId -> UOpId -> ST s UOpId
 emitTagST b h cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkStmtNode nid 0 (TInt W32 Unsigned) h [cell] InstTag)
+  pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
 emitTailCallTermST : FnBuildST s -> RegionId -> Nat -> String -> List UOpId -> ST s TermId
 emitTailCallTermST b h fnIdx fnNm args = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h args (InstTailCall fnIdx fnNm)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h args (InstTailCall fnIdx fnNm)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
 emitSwitchTermST b h scrut arms defR = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [scrut] (InstSwitch arms defR)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h [scrut] (InstSwitch arms defR)))
 
 export
 emitCrashTermST : FnBuildST s -> RegionId -> CrashCause -> Loc -> ST s TermId
 emitCrashTermST b h cause loc = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstCrash cause loc)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h [] (InstCrash cause loc)))
 
 export
 addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()

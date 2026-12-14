@@ -52,7 +52,7 @@ stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
     go [] (_ :: _) _ _ _ = Nothing
     go (_ :: ns) (u :: us) seen slots lits = do
       n <- lookupNode u g.nodes
-      guard (n.ty == g.retTy && n.flags == 0)
+      guard (n.ty == g.retTy)
       case (n.instr, n.src) of
         (InstConst k, []) => go ns us seen slots (Fixed k :: lits)
         (InstField s c i, [v]) => do
@@ -62,7 +62,7 @@ stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
           guard (name == g.fnName && n.home == arm.rgnId)
           fld <- lookupNode v g.nodes
           InstField s c i <- pure fld.instr | _ => Nothing
-          guard (s == sid && c == cid && fld.src == [arg] && fld.flags == 0 &&
+          guard (s == sid && c == cid && fld.src == [arg] &&
                  fld.home == arm.rgnId && not (elem i slots))
           go ns us (u :: v :: seen) (i :: slots) lits
         (_, [a,b]) => do
@@ -80,10 +80,10 @@ recognizeFold g = do
   [tag] <- pure root.stmts | _ => Nothing
   t <- lookupNode tag g.nodes
   InstTag <- pure t.instr | _ => Nothing
-  guard (t.src == [x] && t.flags == 0)
+  guard (t.src == [x])
   sw <- lookupNode root.term g.nodes
   InstSwitch arms fallback <- pure sw.instr | _ => Nothing
-  guard (sw.src == [tag] && sw.flags == 0)
+  guard (sw.src == [tag])
   let arm : Nat -> Maybe RegionNode
       arm i = lookupRegion (dispatch (cast i) arms fallback) g.regions
   a <- arm 0
@@ -105,5 +105,5 @@ recognizeFold g = do
       InstReturn <- pure t.instr | _ => Nothing
       [v] <- pure t.src | _ => Nothing
       n <- lookupNode v g.nodes
-      guard (n.ty == g.retTy && n.flags == 0 && t.flags == 0)
+      guard (n.ty == g.retTy)
       pure n

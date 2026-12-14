@@ -46,7 +46,7 @@ emitScan mod abi = case abi.invocation of
     let args = map (\(ty, _) => (llvmTy mod.layouts ty, "")) body.params
     _ <- emitHelperFn mod (scanName abi.mapId) lPtr "" (args ++ [(lPtr, "")]) CCC False False
       (\ctx, params => case reverse params of
-         ptr :: _ => emitFunctionBody ctx body CCC lPtr (ReservedCell make ptr)
+         ptr :: _ => emitFunctionBody ctx body CCC (ReservedCell make ptr)
          [] => recordError mod "scan lost its destination")
     pure ()
   _ => pure ()

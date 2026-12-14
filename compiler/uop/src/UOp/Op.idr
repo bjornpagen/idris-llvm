@@ -1342,50 +1342,61 @@ decideReduceTyping AcOr  TBool = Just ReduceOr
 decideReduceTyping AcXor TBool = Just ReduceXor
 decideReduceTyping _ _ = Nothing
 
--- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
--- Each bit grants one orthogonal relaxation; none implies another.
-
-||| Node flag bit 9 (`512`): FMA contraction ONLY.
-||| Does NOT authorize reduction reassociation, hardware MMA, group-scale
-||| factoring, approximate math, or accumulator widening.
+||| Only a fresh allocation can contain destinations. A zero mask has
+||| exactly one dynamic representation, so a closed cell needs no mask.
 public export
-nfFpContractFlag : Bits16
-nfFpContractFlag = 512
+data Formation : Type where
+  FreshCell : Formation
+  StaticCell : Formation
+  OpenFields : (bits : Bits64) -> (0 nonempty : (bits == 0) = False) -> Formation
 
-||| Node flag bit 12 (`4096`): associative reduction reordering ONLY.
-||| Does NOT authorize FMA contraction, hardware MMA, group-scale factoring,
-||| approximate math, or accumulator widening.
 public export
-nfReduceReassocFlag : Bits16
-nfReduceReassocFlag = 4096
+formation : Bits64 -> Formation
+formation bits with (bits == 0) proof isEmpty
+  _ | True = FreshCell
+  _ | False = OpenFields bits isEmpty
 
-||| Combined node flag (`512 .|. 4096 = 4608`): explicit FMA contraction and
-||| associative reduction reordering authorizing hardware MMA matching the
-||| exact declared `accTy`.
 public export
-nfRelaxedMmaFlag : Bits16
-nfRelaxedMmaFlag = nfFpContractFlag .|. nfReduceReassocFlag
+holeMask : Formation -> Bits64
+holeMask (OpenFields bits _) = bits
+holeMask _ = 0
 
-||| Node flag bit 13 (`8192`): explicit group-scale factoring permission.
 public export
-nfScaleFactorFlag : Bits16
-nfScaleFactorFlag = 8192
+Eq Formation where
+  FreshCell == FreshCell = True
+  StaticCell == StaticCell = True
+  OpenFields a _ == OpenFields b _ = a == b
+  _ == _ = False
 
-||| Node flag bit 14 (`16384`): explicit approximate transcendentals and
-||| online rescaling permission.
+||| A nullable reset can allocate instead. Once a token is known to be
+||| present, only the same constructor can preserve any stored fields.
 public export
-nfApproxMathFlag : Bits16
-nfApproxMathFlag = 16384
+data ReusePlan = TryReuse Bits64 | RetagCell | SameCtor Bits64
 
-||| Node flag bit 15 (`32768`): explicit `TF16 -> TF32` accumulator widening
-||| permission.
 public export
-nfAllowAccWidenFlag : Bits16
-nfAllowAccWidenFlag = 32768
+reuseMask : ReusePlan -> Bits64
+reuseMask (TryReuse bits) = bits
+reuseMask RetagCell = 0
+reuseMask (SameCtor bits) = bits
 
-||| Normalized floating-point arithmetic permission contract parsed once from
-||| `UOpNode.flags` (`Bits16`) at the graph boundary. Every permission bit is
-||| independent; hardware MMA requires both `allowFma` and `allowReassoc`.
+public export
+needsToken : ReusePlan -> Bool
+needsToken (TryReuse _) = False
+needsToken _ = True
+
+public export
+keepsTag : ReusePlan -> Bool
+keepsTag (SameCtor _) = True
+keepsTag _ = False
+
+public export
+Eq ReusePlan where
+  TryReuse a == TryReuse b = a == b
+  RetagCell == RetagCell = True
+  SameCtor a == SameCtor b = a == b
+  _ == _ = False
+
+||| Each relaxation is independent. MMA needs both contraction and reassociation.
 public export
 record FpContract where
   constructor MkFpContract
@@ -1406,25 +1417,6 @@ Eq FpContract where
 public export
 fpContractStrict : FpContract
 fpContractStrict = MkFpContract False False False False False
-
-public export
-encodeFpContract : FpContract -> Bits16
-encodeFpContract c =
-  (if c.allowFma then nfFpContractFlag else 0) .|.
-  (if c.allowReassoc then nfReduceReassocFlag else 0) .|.
-  (if c.allowScaleFactor then nfScaleFactorFlag else 0) .|.
-  (if c.allowApproxMath then nfApproxMathFlag else 0) .|.
-  (if c.allowAccWiden then nfAllowAccWidenFlag else 0)
-
-public export
-parseFpContract : Bits16 -> FpContract
-parseFpContract flags =
-  MkFpContract
-    ((flags .&. nfFpContractFlag) /= 0)
-    ((flags .&. nfReduceReassocFlag) /= 0)
-    ((flags .&. nfScaleFactorFlag) /= 0)
-    ((flags .&. nfApproxMathFlag) /= 0)
-    ((flags .&. nfAllowAccWidenFlag) /= 0)
 
 public export
 fpContractAllowsMma : FpContract -> Bool
@@ -1515,11 +1507,10 @@ integerIdentity AcOr  = NoBits
 integerIdentity AcXor = NoBits
 
 export
-foldPermission : ScalarStep -> Bits16 -> FoldPermission
-foldPermission (MkScalarStep ac (TInt _ _) _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
-foldPermission (MkScalarStep ac TBool _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
-foldPermission (MkScalarStep ac _ _) flags =
-  let c = parseFpContract flags in
+foldPermission : ScalarStep -> FpContract -> FoldPermission
+foldPermission (MkScalarStep ac (TInt _ _) _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac TBool _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac _ _) c =
   if c.allowReassoc then case ac of
     AcAdd => PaddedTree c NegativeZero
     AcMul => PaddedTree c MulOne

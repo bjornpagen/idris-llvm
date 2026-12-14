@@ -76,8 +76,8 @@ findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
     atParent : RegionId -> RegionId -> ST s (Maybe Nat)
     atParent pr cur = do
       Just parent <- regionAt pr | Nothing => pure Nothing
-      Just (MkUOpNode _ _ _ _ [sc] (InstSwitch arms defR)) <- nodeAt parent.term | _ => pure Nothing
-      Just (MkUOpNode _ _ _ _ [x] InstTag) <- nodeAt sc | _ => pure Nothing
+      Just (MkUOpNode _ _ _ [sc] (InstSwitch arms defR)) <- nodeAt parent.term | _ => pure Nothing
+      Just (MkUOpNode _ _ _ [x] InstTag) <- nodeAt sc | _ => pure Nothing
       ifST (x == val) (armCtorIdST si cur arms defR) (pure Nothing)
 
 ||| Tokens and destinations have a lifetime even when no automatic
@@ -337,7 +337,7 @@ buildBorrowEnv boundaries fns layouts = do
       case (nd.instr, nd.src) of
         (InstField _ _ _, s :: _) => setBitST destr s
         (InstTag, s :: _) => setBitST destr s
-        (InstCon sid cid 0, _) => unlessST (isStaticCellFlag nd.flags) $ do
+        (InstCon sid cid FreshCell, _) => do
           msi <- lookupST sumTbl sid
           whenJustST msi (\si => whenST (si.maxCellBytes > 0) $
             whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))

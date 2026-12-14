@@ -200,7 +200,7 @@ emitRust fc nd key srcs =
       let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
           ra = rustAttr ext
       fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
-      emitCallText ctx "" CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
+      emitCallText ctx RetainFrame CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
 
 public export
 emitExtCall : EmitCtx s -> UOpNode -> Nat -> String -> List LlvmVal -> ST s LlvmVal

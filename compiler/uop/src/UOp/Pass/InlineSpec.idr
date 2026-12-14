@@ -207,7 +207,7 @@ openValue st slot n uses = do
   Just (s, c) <- pure (matchConOrAtom n) | Nothing => pure intact
   Just cs <- lookupST st.sums sid | Nothing => pure intact
   Just ts <- pure (nthList c cs) | Nothing => pure intact
-  True <- pure (n.flags == 0 && sid == s && n.ty == TSum sid &&
+  True <- pure (not (isStaticCell n) && sid == s && n.ty == TSum sid &&
                 length n.src == length ts && (uses == 1 || null ts) && all (fieldAllowed st slot.mode) ts)
     | False => pure intact
   ok <- allListST (observesParts st slot c n.src) slot.forwards
@@ -258,8 +258,8 @@ tailResult st site = do
   [v] <- pure r.stmts | _ => Nothing
   Just ret <- pure (lookupNode r.term g.nodes) | Nothing => Nothing
   Just box <- pure (lookupNode v g.nodes) | Nothing => Nothing
-  InstCon _ _ 0 <- pure box.instr | _ => Nothing
-  True <- pure (privateBoundary st.demands name && site.flags == 0 && ret.instr == InstReturn &&
+  InstCon _ _ FreshCell <- pure box.instr | _ => Nothing
+  True <- pure (privateBoundary st.demands name && ret.instr == InstReturn &&
          ret.src == [v] && box.src == r.params && length r.params == length site.src &&
          all (\(t, mode) => mode /= Borrow && movable st t) g.params &&
          (not (hasUniqueSumParam g.params) || (classifyFn g).isLeafTiny1Rgn)) | False => Nothing

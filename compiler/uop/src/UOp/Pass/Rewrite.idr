@@ -129,20 +129,19 @@ cseOrKeepST layerR nd doFacts sc dbm st =
   let u = nd.nodeId
       keepSelf : ScopeStack -> ST s (Bool, UOpId, ScopeStack)
       keepSelf sc' = do whenST doFacts (recordFactsSt st dbm u); insertNatMap st.pureDone u (); pure (True, u, sc')
-  in ifST (nd.flags /= 0) (keepSelf sc)
-       (case lookupCse (dominatingScopesFor layerR sc) nd of
+  in case lookupCse (dominatingScopesFor layerR sc) nd of
           Just hit =>
             ifST (hit == u) (keepSelf sc) (do
               setAliasSt st u hit; insertNatMap st.pureDone u (); modifySTRef st.csedRef S; pure (False, hit, sc))
           Nothing =>
-            keepSelf (updateScopeLayer layerR (insertCseLayer nd) sc))
+            keepSelf (updateScopeLayer layerR (insertCseLayer nd) sc)
 
 -- The scalar planner uses only an operand and its immediate inputs.
 -- Preserve the old comparison edge until a remainder rewrite has been
 -- considered together with its use. Block arguments have types, no opcode.
 simplifyST : RwST s -> ScopeStack -> UOpNode -> UOpNode -> ST s SimplifyOutcome
 simplifyST st sc original n =
-  if n.flags /= 0 || isNil n.src then pure SimpNone else do
+  if isNil n.src then pure SimpNone else do
     defs <- newSTRef (the (List (UOpId, Either Ty UOpNode)) [])
     aliases <- newSTRef (zip original.src n.src)
     let capture : UOpId -> ST s (Maybe UOpNode)
@@ -227,9 +226,7 @@ mutual
                 let nd2 = rewriteNodeInstr newInstr rSrc2 nd1
                 insertNatMap st.nodes u nd2; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
                 recordFactsSt st dbm u
-                let sc3 = if nd2.flags == 0
-                            then updateScopeLayer nd2.home (insertCseLayer nd2) sc2
-                            else sc2
+                let sc3 = updateScopeLayer nd2.home (insertCseLayer nd2) sc2
                 pure (u, sc3)
               SimpNone => do
                 (_, resId, sc2) <- cseOrKeepST nd1.home nd1 True sc1 dbm st
@@ -286,14 +283,14 @@ flattenAndMergeStrsST st home us = do
 
 checkConEtaST : RwST s -> UOpNode -> ST s (Maybe UOpId)
 checkConEtaST st nd = do
-  let InstCon sid cid 0 = nd.instr | _ => pure Nothing
+  let InstCon sid cid FreshCell = nd.instr | _ => pure Nothing
   isRst <- testBitST st.keepBinding nd.nodeId
-  ifST (nd.flags /= 0 || isRst) (pure Nothing) (do
+  ifST isRst (pure Nothing) (do
     Just base <- matchFields sid cid 0 Nothing nd.src | Nothing => pure Nothing
     let Just fs = lookupCtorFields st.tenv sid cid | Nothing => pure Nothing
     ifST (null fs || length nd.src /= length fs) (pure Nothing) (do
       Just ty <- lookupValueTyST st.nodes st.args base | Nothing => pure Nothing
-      holed <- map (maybe False (\b => case b.instr of InstCon _ _ bm => bm /= 0; _ => False)) (lookupNatMap st.nodes base)
+      holed <- map (maybe False (\b => case b.instr of InstCon _ _ (OpenFields _ _) => True; _ => False)) (lookupNatMap st.nodes base)
       pure (if ty == nd.ty && not holed then Just base else Nothing)))
   where
     matchFields : Nat -> Nat -> Nat -> Maybe UOpId -> List UOpId -> ST s (Maybe UOpId)
@@ -367,7 +364,7 @@ mutual
           case mcv of
             Just cv => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc1)
             Nothing =>
-              ifST (isPureExtNode nd1 && nd1.flags == 0)
+              ifST (isPureExtNode nd1)
                 (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
                 (pure (Just sid, if nodeInvalidatesHeapReads nd1 then barrierHeapReads sc1 else sc1)))
       OpCon => do
@@ -378,7 +375,7 @@ mutual
             isRst <- testBitST st.keepBinding sid
             let sc2 = if isRst then sc1
                       else case nd1.instr of
-                        InstCon sId cId hm => updateScopeLayer curR (\l => { cons := insertOptMap sid (MkConInfo sid sId cId hm nd1.src) l.cons } l) sc1
+                        InstCon sId cId hm => updateScopeLayer curR (\l => { cons := insertOptMap sid (MkConInfo sid sId cId (UOp.Op.holeMask hm) nd1.src) l.cons } l) sc1
                         _ => sc1
             pure (Just sid, sc2)
       _ => do

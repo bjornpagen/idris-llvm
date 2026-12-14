@@ -156,7 +156,7 @@ emitModuleFn mod hasMainEntry idx = do
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
   withEmittedFnBuf mod hdr (\fb => case job of
     Just task => emitOrderedJob (MkEmitCtx mod fb) task
-    Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC retLlvm FreshCells)
+    Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC FreshCells)
   whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
