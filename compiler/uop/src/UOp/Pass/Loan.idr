@@ -5,7 +5,9 @@
 ||| in the loan. All counters start at zero and only increment locally.
 module UOp.Pass.Loan
 
+import Data.DPair
 import Data.List
+import Data.Nat
 import Data.List.Quantifiers
 import Data.Maybe
 import UOp.Arena
@@ -26,6 +28,7 @@ import UOp.Wire
 record Seed where
   constructor Seeded
   spine : Nat
+  selector : UOpNode
   body : FnGraph
 
 seed : UIRModule -> Nat -> Nat -> FnGraph -> Maybe Seed
@@ -38,18 +41,19 @@ seed m source result f = do
   Just [_] <- pure (lookup s m.sums) | _ => Nothing
   Just [fields@(_ :: _)] <- pure (lookup result m.sums) | _ => Nothing
   _ <- guard (all (== TBig) fields)
-  MkUOpNode _ 0 (TSum seq) _ [arg] (InstField _ 0 _) <- at xs | _ => Nothing
+  sel <- at xs
+  let MkUOpNode _ 0 (TSum seq) _ [arg] (InstField owner 0 _) = sel | _ => Nothing
   Just [[], [_, TSum next]] <- pure (lookup seq m.sums) | _ => Nothing
   MkUOpNode _ fl _ _ args (InstTailCall _ name) <- at root.term | _ => Nothing
   let z :: _ = args | _ => Nothing
-  _ <- guard (fl == nfMustTail && arg == x && seq == next &&
+  _ <- guard (fl == nfMustTail && owner == source && arg == x && seq == next &&
               args == map (const z) fields ++ [xs])
   MkUOpNode _ 0 _ _ [] (InstConst (CBig 0)) <- at z | _ => Nothing
   _ <- guard (all (\n => elem n.nodeId [xs,z,root.term]) f.nodes)
   g <- find (\g => g.fnName == name) m.fns
   _ <- guard (g.retTy == TSum result &&
               g.params == map (\ty => (ty,Owned)) fields ++ [(TSum seq,Borrow)])
-  pure (Seeded seq g)
+  pure (Seeded seq sel g)
   where
     at : Nat -> Maybe UOpNode
     at u = find (\n => n.nodeId == u) f.nodes
@@ -81,7 +85,7 @@ record Cursor where
   constructor Descend
   loop, empty : RegionId
   counters : List UOpId
-  rest : UOpId
+  rest, exitCell : UOpId
 
 -- The root transfers its parameters once, and the loop exits
 -- on Nil. All other exits are jumps; there are no other loops or joins.
@@ -107,7 +111,7 @@ enter start v result = do
   t <- find (\n => n.home == cons && n.src == [x] &&
                    n.instr == InstField start.spine 1 1) start.body.nodes
   _ <- guard (elem t.nodeId cell.stmts)
-  pure (Descend l nil fields t.nodeId)
+  pure (Descend l nil fields t.nodeId make)
 
 -- A missed optimization needs no refutation. A successful check returns
 -- the facts for every member. Only the decision survives erasure.
@@ -143,44 +147,79 @@ sameSlots xs ys with (xs == ys) proof eq
   _ | True = Admit (exactIds xs ys eq)
   _ | False = Decline
 
--- Entry, the unique header and the nil return are fixed by enter.
--- Linked switch edges enter strict children. Every other edge must
--- consume a cons and transfer the actual tail, even after an increment.
-data Move : (0 c : Cursor) -> List UOpId -> Instruction -> Type where
-  Child : Move c us (InstSwitch arms d)
-  Shorter : (0 newer : List UOpId) -> (0 transfer : l :: us = c.loop :: (newer ++ [c.rest])) ->
-            Move c us (InstJump l)
-
-data Progress : Seed -> View -> Cursor -> RegionNode -> Type where
-  Fixed : (0 at : elem r.rgnId [s.body.root,c.loop,c.empty] = True) -> Progress s v c r
-  Branch : (0 n : UOpNode) -> (0 seen : node v r.term = Just n) ->
-           (0 next : Move c n.src n.instr) -> Progress s v c r
-
 projection : View -> Nat -> Bool
 projection v u = case node v u of
   Just n => n.op == OpField || n.op == OpTag
   _ => False
 
--- An increment releases exactly one old private counter. Every other
--- arm only reads projections and transports the original counters.
-advance : View -> Cursor -> RegionNode -> Maybe (List UOpId)
-advance v c r =
-  if all (projection v) r.stmts then Just c.counters else do
-    let [add,d] = r.stmts | _ => Nothing
-    MkUOpNode _ _ _ _ [a,b] (InstExtCall sid name) <- node v add | _ => Nothing
-    MkUOpNode _ _ _ _ [] (InstConst (CBig 1)) <- node v b | _ => Nothing
-    MkUOpNode _ _ _ _ [x] (InstDrop DropFull) <- node v d | _ => Nothing
-    _ <- guard (resolveBuiltinSym sid name == Just SymBigAdd && a == x && elem x c.counters)
-    pure (map (\u => if u == x then add else u) c.counters)
+-- An increment releases exactly one old private counter. The other
+-- positions travel unchanged, even if the input record is shared.
+increment : View -> Cursor -> RegionNode -> Maybe (UOpId, UOpId)
+increment v c r = do
+  let [add,d] = r.stmts | _ => Nothing
+  MkUOpNode _ _ _ _ [a,b] (InstExtCall sid name) <- node v add | _ => Nothing
+  MkUOpNode _ _ _ _ [] (InstConst (CBig 1)) <- node v b | _ => Nothing
+  MkUOpNode _ _ _ _ [x] (InstDrop DropFull) <- node v d | _ => Nothing
+  _ <- guard (resolveBuiltinSym sid name == Just SymBigAdd && a == x && elem x c.counters)
+  pure (x, add)
 
-step : View -> (c : Cursor) -> RegionNode -> (n : UOpNode) -> Admission (Move c n.src n.instr)
-step v c r (MkUOpNode _ _ _ _ _ (InstSwitch _ _)) =
-  if all (projection v) r.stmts then Admit Child else Decline
+-- A finite acyclic spine has distinct, aligned cells. Even one per
+-- eight-byte slot in the entire 64-bit address space fits the positive
+-- tagged range. The induction starts at zero in seed. A step with no
+-- update only weakens the bound, a tick consumes one cell.
+0 doubleRoom : (slots : Nat) -> LT (S slots) (S slots + S slots)
+doubleRoom slots =
+  rewrite sym (plusSuccRightSucc slots slots) in LTESucc (LTESucc (lteAddRight slots))
+
+TickLimit : Type
+TickLimit = {count, used, slots : Nat} -> LTE count used -> LTE (S used) (S slots) ->
+            (LTE (S count) (S used), LT (S count) (S slots + S slots))
+
+0 tick : TickLimit
+tick {slots} bound room =
+  let next = LTESucc bound in
+  (next, transitive (LTESucc (transitive next room)) (doubleRoom slots))
+
+updated : UOpId -> UOpId -> List UOpId -> List UOpId
+updated x add = map (\u => if u == x then add else u)
+
+data Change : View -> Cursor -> RegionNode -> List UOpId -> Type where
+  Keep : (0 reads : all (projection v) r.stmts = True) -> Change v c r c.counters
+  Tick : (0 one : increment v c r = Just (x,add)) ->
+         (0 small : TickLimit) ->
+         Change v c r (updated x add c.counters)
+
+advance : (v : View) -> (c : Cursor) -> (r : RegionNode) -> Maybe (Subset (List UOpId) (Change v c r))
+advance v c r with (all (projection v) r.stmts) proof reads
+  _ | True = Just (Element c.counters (Keep reads))
+  _ | False with (increment v c r) proof one
+    _ | Nothing = Nothing
+    _ | Just (x,add) = Just (Element (updated x add c.counters) (Tick one tick))
+
+-- The entry, unique header and nil return are fixed by enter.
+-- Linked switch edges enter strict children. Every other edge must
+-- consume a cons and transfer its actual tail, even after a tick.
+data Move : View -> Cursor -> RegionNode -> List UOpId -> Instruction -> Type where
+  Child : (0 reads : all (projection v) r.stmts = True) -> Move v c r us (InstSwitch arms d)
+  Shorter : (0 newer : List UOpId) -> (0 update : Change v c r newer) ->
+            (0 transfer : l :: us = c.loop :: (newer ++ [c.rest])) ->
+            Move v c r us (InstJump l)
+
+data Progress : Seed -> View -> Cursor -> RegionNode -> Type where
+  Fixed : (0 at : elem r.rgnId [s.body.root,c.loop,c.empty] = True) -> Progress s v c r
+  Branch : (0 n : UOpNode) -> (0 seen : node v r.term = Just n) ->
+           (0 next : Move v c r n.src n.instr) -> Progress s v c r
+
+step : (v : View) -> (c : Cursor) -> (r : RegionNode) -> (n : UOpNode) ->
+       Admission (Move v c r n.src n.instr)
+step v c r (MkUOpNode _ _ _ _ _ (InstSwitch _ _)) with (all (projection v) r.stmts) proof reads
+  _ | True = Admit (Child reads)
+  _ | False = Decline
 step v c r (MkUOpNode _ _ _ _ us (InstJump l)) =
   case advance v c r of
     Nothing => Decline
-    Just next => case sameSlots (l :: us) (c.loop :: next ++ [c.rest]) of
-      Admit exact => Admit (Shorter next exact)
+    Just (Element next altered) => case sameSlots (l :: us) (c.loop :: next ++ [c.rest]) of
+      Admit exact => Admit (Shorter next altered exact)
       Decline => Decline
 step _ _ _ _ = Decline
 
@@ -223,7 +262,8 @@ closed m v c result n =
         _ => False
       InstSwitch _ _ => True
       InstJump l => l == c.loop
-      InstCon s 0 0 => n.home == c.empty && s == result
+      InstCon s 0 0 => n.home == c.empty && n.nodeId == c.exitCell &&
+                       s == result && n.src == c.counters
       InstReturn => n.home == c.empty
       InstExtCall sid name => resolveBuiltinSym sid name == Just SymBigAdd
       InstDrop DropFull => case n.src of
@@ -235,29 +275,49 @@ index : Seed -> View
 index start = Indexed (denseFromKeyed (.nodeId) start.body.nodes)
                       (denseFromKeyed (.rgnId) start.body.regions)
 
+-- Only an immediate or one reserved destination can cross the worker
+-- boundary. The latter denotes the exact projection, loop and exit cell.
+public export
+data Production = ByValue | IntoCell UOpNode FnGraph UOpId CtorLayout
+
+destination : LayoutTable -> Nat -> Cursor -> Maybe CtorLayout
+destination layouts result c = do
+  info <- findSum result layouts
+  cell <- findCtor 0 info
+  let CRPayload _ _ _ slots@(_ :: _) = cell.repr | _ => Nothing
+  _ <- guard (map (.ty) slots == map (const TBig) c.counters)
+  pure cell
+
 export
-data Scan : (0 m : UIRModule) -> (0 source, result : Nat) -> (0 f : FnGraph) -> Type where
-  Certified : (0 start : Seed) -> (0 v : View) -> (0 pos : Cursor) ->
+data Scan : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> (0 source, result : Nat) ->
+            (0 f : FnGraph) -> (whereTo : Production) -> Type where
+  Certified : {0 result : Nat} -> (0 start : Seed) -> (0 v : View) -> (0 pos : Cursor) ->
               (0 initial : seed m source result f = Just start) ->
               (0 indexed : index start = v) ->
               (0 descending : enter start v result = Just pos) ->
               (0 linear : All (Progress start v pos) start.body.regions) ->
               (0 pureOps : all (closed m v pos result) start.body.nodes = True) ->
-              Scan m source result f
+              (0 layout : destination layouts result pos = Just cell) ->
+              Scan m layouts source result f (IntoCell start.selector start.body pos.exitCell cell)
 
-certify : (m : UIRModule) -> (0 source : Nat) -> (result : Nat) -> (0 f : FnGraph) ->
-          (s : Seed) -> (0 start : seed m source result f = Just s) ->
-          (v : View) -> (0 exact : index s = v) -> Maybe (Scan m source result f)
-certify m source result f s start v exact with (enter s v result) proof down
+certify : (m : UIRModule) -> (layouts : LayoutTable) -> (0 source : Nat) -> (result : Nat) ->
+          (0 f : FnGraph) -> (s : Seed) -> (0 start : seed m source result f = Just s) ->
+          (v : View) -> (0 exact : index s = v) ->
+          Maybe (Subset Production (Scan m layouts source result f))
+certify m layouts source result f s start v exact with (enter s v result) proof down
   _ | Nothing = Nothing
   _ | Just pos with (each (ordered s v pos) s.body.regions)
     _ | Decline = Nothing
     _ | Admit progress with (all (closed m v pos result) s.body.nodes) proof pureOps
       _ | False = Nothing
-      _ | True = Just (Certified s v pos start exact down progress pureOps)
+      _ | True with (destination layouts result pos) proof layout
+        _ | Nothing = Nothing
+        _ | Just cell = Just (Element (IntoCell s.selector s.body pos.exitCell cell)
+                              (Certified s v pos start exact down progress pureOps layout))
 
 export
-scan : (m : UIRModule) -> (source, result : Nat) -> (f : FnGraph) -> Maybe (Scan m source result f)
-scan m source result f with (seed m source result f) proof start
+scan : (m : UIRModule) -> (layouts : LayoutTable) -> (source, result : Nat) -> (f : FnGraph) ->
+       Maybe (Subset Production (Scan m layouts source result f))
+scan m layouts source result f with (seed m source result f) proof start
   _ | Nothing = Nothing
-  _ | Just s = certify m source result f s start (index s) Refl
+  _ | Just s = certify m layouts source result f s start (index s) Refl

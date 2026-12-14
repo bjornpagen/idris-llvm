@@ -4,6 +4,7 @@
 ||| lowering. Only its verified route can supply a dispatch to emission.
 module UOp.Pass.Ordered
 
+import Data.DPair
 import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
@@ -17,8 +18,9 @@ import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
-import UOp.Pass.Loan
+import public UOp.Pass.Loan
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -261,7 +263,7 @@ splitCalls : Maybe (FamilySplits s) -> UIRModule -> STTable s FnGraph -> FnGraph
 splitCalls Nothing _ _ f = pure f
 splitCalls (Just p) m defs f =
   ifST (any (isJust . callSite) f.nodes)
-    (do nodes <- loadNodeTableST f.nodes
+    (do nodes <- loadNodeTblST f.nodes
         uses <- newSTTable (definitionCapacity f)
         forEachST f.nodes (\n => forEachST n.src (\u => modifyST uses u (Just . S . fromMaybe Z)))
         forEachST f.nodes (\n => whenJustST (callSite n) (split nodes uses n))
@@ -430,7 +432,7 @@ record Spine where
   item, link : FieldSlot
 
 public export
-data Invocation = OnList Spine Spine OwnershipMode OwnershipMode | OnHome OwnershipMode
+data Invocation = OnList Spine Spine OwnershipMode OwnershipMode Production | OnHome OwnershipMode
 
 public export
 record WorkerABI where
@@ -454,19 +456,19 @@ spine m layouts sid ty = do
 -- A worker never consumes the parent's capture or any managed input
 -- element. The invocation carries the actual post-lowering cleanup modes.
 abiFor : LayoutTable -> (m : UIRModule) -> MapSite input ->
-         Slot m.fns -> Slot m.fns -> Maybe WorkerABI
-abiFor layouts m site wrapper kernel = do
+         Slot m.fns -> Slot m.fns -> Production -> Maybe WorkerABI
+abiFor layouts m site wrapper kernel produce = do
   let f = wrapper.graph
   let g = kernel.graph
   let s = site.shape
   _ <- guard (matches m s g && all share g.params)
-  plan <- case (s.transport, f.params) of
-    (OrderedLists i o, [(TSum c, env), (TSum xs, mode)]) => do
+  plan <- case (s.transport, f.params, produce) of
+    (OrderedLists i o, [(TSum c, env), (TSum xs, mode)], _) => do
       _ <- guard (c == s.closure && xs == i && f.retTy == TSum o)
       src <- spine m layouts i s.source
       dst <- spine m layouts o s.result
-      pure (OnList src dst env mode)
-    (Addressed, [(TInt W32 Unsigned, _), (TSum c, env), (x, _)]) => do
+      pure (OnList src dst env mode produce)
+    (Addressed, [(TInt W32 Unsigned, _), (TSum c, env), (x, _)], ByValue) => do
       _ <- guard (c == s.closure && x == s.source && f.retTy == s.result)
       pure (OnHome env)
     _ => Nothing
@@ -476,35 +478,36 @@ abiFor layouts m site wrapper kernel = do
     share : (Ty, OwnershipMode) -> Bool
     share (ty, mode) = mode == Borrow || not (isTrackedLayoutTy ty layouts)
 
-data Kernel : (0 m : UIRModule) -> (0 env : Nat) -> (0 g : FnGraph) ->
-              (0 a, b : Ty) -> Type where
+data Kernel : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> (0 env : Nat) ->
+              (0 g : FnGraph) -> (0 a, b : Ty) -> (produce : Production) -> Type where
   Registers : (0 legal : scalar a && scalar b = True) ->
               (0 body : All (\n => LocalStep n.instr) g.nodes) ->
-              Kernel m env g a b
-  ReadOnly : (0 descent : Scan m x y g) -> Kernel m env g (TSum x) (TSum y)
+              Kernel m layouts env g a b ByValue
+  ReadOnly : (0 descent : Scan m layouts x y g produce) ->
+             Kernel m layouts env g (TSum x) (TSum y) produce
 
-admit : (m : UIRModule) -> (env : Nat) -> (g : FnGraph) ->
-        (a, b : Ty) -> Maybe (Kernel m env g a b)
-admit m env g (TSum x) (TSum y) = do
-  walk <- scan m x y g
-  pure (ReadOnly walk)
-admit m env g a b with (scalar a && scalar b) proof ok
+admit : (m : UIRModule) -> (layouts : LayoutTable) -> (env : Nat) -> (g : FnGraph) ->
+        (a, b : Ty) -> Maybe (Subset Production (Kernel m layouts env g a b))
+admit m layouts env g (TSum x) (TSum y) = do
+  Element p walk <- scan m layouts x y g
+  pure (Element p (ReadOnly walk))
+admit m layouts env g a b with (scalar a && scalar b) proof ok
   _ | False = Nothing
   _ | True = case registers env g of
     Decline => Nothing
-    Admit steps => Just (Registers ok steps)
+    Admit steps => Just (Element ByValue (Registers ok steps))
 
 export
 data OrderedJob : (0 m : UIRModule) -> (0 layouts : LayoutTable) ->
                   (0 accepts : UIRModule -> Type) -> Type where
-  Certified : (abi : WorkerABI) -> (0 origin : MapSite input) ->
+  Certified : {0 imports : RustRegistry} -> (abi : WorkerABI) -> (0 origin : MapSite input) ->
               (0 route : accepts input) ->
               (0 wrapper, kernel : Slot m.fns) ->
               (0 mapName : origin.name = wrapper.graph.fnName) ->
               (0 workerName : origin.shape.worker = kernel.graph.fnName) ->
-              (0 exact : abiFor layouts m origin wrapper kernel = Just abi) ->
-              (0 verified : LinkedProof PhPostFrames m.sums m.fns) ->
-              (0 work : Kernel m origin.shape.closure kernel.graph origin.shape.source origin.shape.result) ->
+              (0 exact : abiFor layouts m origin wrapper kernel produce = Just abi) ->
+              (0 verified : LinkedProof PhPostFrames imports m.sums m.fns) ->
+              (0 work : Kernel m layouts origin.shape.closure kernel.graph origin.shape.source origin.shape.result produce) ->
               OrderedJob m layouts accepts
 
 export
@@ -515,9 +518,9 @@ workerABI (Certified abi _ _ _ _ _ _ _ _ _) = abi
 -- Graph ordinals can change while lowering. Bind the actual callee of
 -- the selected operation and its parent to their verified final slots.
 export
-resolveJobs : {0 input : UIRModule} -> {0 accepts : UIRModule -> Type} ->
+resolveJobs : {0 imports : RustRegistry} -> {0 input : UIRModule} -> {0 accepts : UIRModule -> Type} ->
               (0 route : accepts input) -> List (MapSite input) -> (layouts : LayoutTable) -> (m : UIRModule) ->
-              (0 linked : LinkedProof PhPostFrames m.sums m.fns) -> List (OrderedJob m layouts accepts)
+              (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) -> List (OrderedJob m layouts accepts)
 resolveJobs _ [] _ _ _ = []
 resolveJobs route sites layouts m linked =
   let wanted = foldl (\acc, s => smInsert s.name () (smInsert s.shape.worker () acc)) smEmpty sites
@@ -534,11 +537,10 @@ resolveJobs route sites layouts m linked =
     certify : (site : MapSite input) -> (a, b : Slot m.fns) ->
               (0 left : site.name = a.graph.fnName) ->
               (0 right : site.shape.worker = b.graph.fnName) -> Maybe (OrderedJob m layouts accepts)
-    certify site a b left right with (abiFor layouts m site a b) proof ok
-      _ | Nothing = Nothing
-      _ | Just abi = do
-        work <- admit m site.shape.closure b.graph site.shape.source site.shape.result
-        pure (Certified abi site route a b left right ok linked work)
+    certify site a b left right = do
+      Element p work <- admit m layouts site.shape.closure b.graph site.shape.source site.shape.result
+      let Saw (Just abi) ok = observe (abiFor layouts m site a b p) | _ => Nothing
+      pure (Certified abi site route a b left right ok linked work)
 
     resolve : StrMap (Slot m.fns) -> MapSite input -> Maybe (OrderedJob m layouts accepts)
     resolve index site = do
