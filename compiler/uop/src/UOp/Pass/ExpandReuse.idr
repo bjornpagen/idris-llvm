@@ -430,38 +430,54 @@ projection : Definition -> Maybe SlotKey
 projection (Result (MkUOpNode _ _ _ _ [cell] (InstField sid cid fi))) = Just (cell,sid,cid,fi)
 projection _ = Nothing
 
--- Keep field credits keyed by logical slot unless exactly one binding
--- can name the field. A second projection is not another credit.
+-- A shallow reset gives one credit per logical slot. Bind it by name
+-- only when exactly one projection is available at this reset. Fields
+-- established in sibling arms cannot compete for that credit.
 record Grants where
   constructor GrantsFor
   tag : SM.SortedMap UOpId KnownTag
-  fields : SM.SortedMap SlotKey (Maybe UOpId)
+  fieldAt : UOpId -> SlotKey -> Maybe UOpId
 
-grantsFor : Maybe LayoutTable -> FnGraph -> Grants
-grantsFor Nothing _ = GrantsFor SM.empty SM.empty
+noGrants : Grants
+noGrants = GrantsFor SM.empty (\_, _ => Nothing)
+
+grantsFor : Maybe LayoutTable -> FnGraph -> Either OwnershipError Grants
+grantsFor Nothing _ = Right noGrants
 grantsFor (Just layouts) fg = case filter shallow fg.nodes of
-  [] => GrantsFor SM.empty SM.empty
-  resets => runST $ \s => do
-    let cap = definitionCapacity fg
-        height = regionCapacity fg
-    nodes <- fromListNatMap {s} cap (map (\n => (n.nodeId, n)) fg.nodes)
-    args <- argumentTableST cap fg.regions
-    blocks <- fromListNatMap height (map (\r => (r.rgnId, r)) fg.regions)
-    tags <- newSTRef SM.empty
-    forEachST resets $ \n => case n.src of
-      [x] => do
-        kt <- inferKnownTagST layouts nodes args blocks height n.home x
-        whenJustST kt (\k => modifySTRef tags (SM.insert n.nodeId k))
-      _ => pure ()
-    pure (GrantsFor !(readSTRef tags) (foldl field SM.empty fg.nodes))
+  [] => Right noGrants
+  resets => do
+    Right order <- pure (indexSchedule fg)
+      | Left e => Left (ErrUnverifiedCredit fg.root (show e))
+    let fields = foldl field SM.empty fg.nodes
+        visible : UOpId -> SlotKey -> Maybe UOpId
+        visible atId k = case filter (\v => establishedBefore order v atId)
+                                     (fromMaybe [] (SM.lookup k fields)) of
+          [v] => Just v
+          _ => Nothing
+    Right (GrantsFor (tagsFor resets) visible)
   where
     shallow : UOpNode -> Bool
     shallow n = n.op == OpReset && hasFlagBit n.flags nfShallowReset
 
-    field : SM.SortedMap SlotKey (Maybe UOpId) -> UOpNode -> SM.SortedMap SlotKey (Maybe UOpId)
+    field : SM.SortedMap SlotKey (List UOpId) -> UOpNode -> SM.SortedMap SlotKey (List UOpId)
     field t n = case projection (Result n) of
-      Just key => SM.insert key (if isNothing (SM.lookup key t) then Just n.nodeId else Nothing) t
+      Just key => SM.insert key (n.nodeId :: fromMaybe [] (SM.lookup key t)) t
       Nothing => t
+
+    tagsFor : List UOpNode -> SM.SortedMap UOpId KnownTag
+    tagsFor resets = runST $ \s => do
+      let cap = definitionCapacity fg
+          height = regionCapacity fg
+      nodes <- fromListNatMap {s} cap (map (\n => (n.nodeId, n)) fg.nodes)
+      args <- argumentTableST cap fg.regions
+      blocks <- fromListNatMap height (map (\r => (r.rgnId, r)) fg.regions)
+      tags <- newSTRef SM.empty
+      forEachST resets $ \n => case n.src of
+        [x] => do
+          kt <- inferKnownTagST layouts nodes args blocks height n.home x
+          whenJustST kt (\k => modifySTRef tags (SM.insert n.nodeId k))
+        _ => pure ()
+      readSTRef tags
 
 record Ledger where
   constructor Accounts
@@ -527,8 +543,8 @@ reset l n b cell = do
     Right (foldl give ({nonNull $= (n.nodeId ::)} tok) keys)
   where
     give : Balance -> SlotKey -> Balance
-    give s k = case SM.lookup k l.grants.fields of
-      Just (Just u) => grant u s
+    give s k = case l.grants.fieldAt n.nodeId k of
+      Just u => grant u s
       _ => {slots $= insCredit k} s
 
 -- A managed load lends only to its immediately following retain.
@@ -741,12 +757,13 @@ walk l depth headers rid entry seen = do
 
 checkBalance : ReadCheck -> (Ty -> Bool) -> Maybe LayoutTable -> SM.SortedMap String FnSig ->
                (fg : FnGraph) -> (0 ok : Destinations fg) -> Own (CallCredits fg)
-checkBalance reads managed layouts sigs fg ok =
+checkBalance reads managed layouts sigs fg ok = do
+  grants <- grantsFor layouts fg
   let defs = denseFromKeyed defId (map Result fg.nodes ++ concatMap (\r => map (Argument r.rgnId) r.args) fg.regions)
       ledger = Accounts defs (denseFromKeyed (.rgnId) fg.regions) (requiresCredit managed)
-                        reads (grantsFor layouts fg) sigs
-  in do seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
-        Right (Saved fg seen.sites)
+                        reads grants sigs
+  seen <- walk ledger (length fg.regions) [] fg.root emptyBalance (Visited SM.empty SM.empty)
+  Right (Saved fg seen.sites)
 
 export
 verifyPerceusWith : ReadCheck -> (Ty -> Bool) -> Phase -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()

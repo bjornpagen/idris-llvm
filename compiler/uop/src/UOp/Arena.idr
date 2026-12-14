@@ -1329,14 +1329,14 @@ nodeAt k nodes = case definitionAt k nodes of
 operandTypes : NodeMap -> List UOpId -> Either VerifyError (List Ty)
 operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (definitionAt u nodes))
 
-data BodySignature = TransferTarget RegionId Nat | IndexBody Nat Ty | UpdateBody UOpId | MemoBody UOpId Ty
+data BodySignature = TransferTarget RegionId Nat Nat | IndexBody Nat Ty UOpId | UpdateBody UOpId | MemoBody UOpId Ty
 
 Bodies : Type
 Bodies = SM.SortedMap RegionId BodySignature
 
 bodyResult : NodeMap -> BodySignature -> Maybe Ty
-bodyResult _ (TransferTarget _ _) = Nothing
-bodyResult _ (IndexBody _ t) = Just t
+bodyResult _ (TransferTarget _ _ _) = Nothing
+bodyResult _ (IndexBody _ t _) = Just t
 bodyResult _ (MemoBody _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
   b <- definitionAt buf nodes
@@ -1349,27 +1349,27 @@ bindBody u body sig seen = case SM.lookup body seen of
   Nothing => Right (SM.insert body sig seen)
 
 declarations : Bodies -> RegionNode -> Either VerifyError Bodies
-declarations seen r = go 0 r.decls seen
+declarations seen r = go 0 0 r.decls seen
   where
     size : Nat
     size = length r.stmts
 
-    go : Nat -> List (Nat, RegionId) -> Bodies -> Either VerifyError Bodies
-    go _ [] acc = Right acc
-    go prev ((pos, dest) :: ds) acc = do
+    go : Nat -> Nat -> List (Nat, RegionId) -> Bodies -> Either VerifyError Bodies
+    go _ _ [] acc = Right acc
+    go prev ordinal ((pos, dest) :: ds) acc = do
       unless (prev <= pos && pos <= size) (Left (ErrBadChildRegion r.rgnId dest))
-      more <- bindBody r.term dest (TransferTarget r.rgnId pos) acc
-      go pos ds more
+      more <- bindBody r.term dest (TransferTarget r.rgnId pos ordinal) acc
+      go pos (S ordinal) ds more
 
 valueBody : Bodies -> UOpNode -> Either VerifyError Bodies
 valueBody seen nd = case nd.instr of
   InstMemoDelay _ body => case nd.ty of
     TMemo t => bindBody nd.nodeId body (MemoBody nd.nodeId t) seen
     _ => Left (ErrTypeMismatch nd.nodeId "memo needs a delayed result")
-  InstReduce step body => bindBody nd.nodeId body (IndexBody 1 step.stateTy) seen
-  InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit) seen
+  InstReduce step body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
+  InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit nd.nodeId) seen
   InstArrayBuild _ body => case nd.ty of
-    TArray _ t => bindBody nd.nodeId body (IndexBody (length nd.src) t) seen
+    TArray _ t => bindBody nd.nodeId body (IndexBody (length nd.src) t nd.nodeId) seen
     _ => Left (ErrTypeMismatch nd.nodeId "array build needs an array result")
   InstArrayUpdate body => case nd.src of
     [buf, _] => bindBody nd.nodeId body (UpdateBody buf) seen
@@ -1461,22 +1461,20 @@ acyclicTransfers fg = isJust $ do
     remove (_, []) _ = Nothing
     remove (rows, out :: ready) _ = foldlM release (rows, ready) out
 
-buildStmtSet : List RegionNode -> SS.SortedSet UOpId -> Either VerifyError (SS.SortedSet UOpId)
-buildStmtSet [] acc = Right acc
-buildStmtSet (rn :: rs) acc = do
-  acc1 <- addList rn.stmts acc
-  buildStmtSet rs acc1
-  where
-    addList : List UOpId -> SS.SortedSet UOpId -> Either VerifyError (SS.SortedSet UOpId)
-    addList [] s = Right s
-    addList (u :: us) s =
-      if SS.contains u s
-        then Left (ErrDuplicateEffectfulStmt u)
-        else addList us (SS.insert u s)
+-- Bindings are numbered only within their owning block. This one index
+-- establishes uniqueness, distinguishes scheduled scalars from recipes,
+-- and supplies the lexical limits of statement-owned bodies.
+Positions : Type
+Positions = SM.SortedMap UOpId Nat
 
-buildPosMap : Nat -> List UOpId -> SM.SortedMap UOpId Nat -> SM.SortedMap UOpId Nat
-buildPosMap _ [] acc = acc
-buildPosMap idx (u :: us) acc = buildPosMap (S idx) us (SM.insert u idx acc)
+positions : List RegionNode -> Either VerifyError Positions
+positions = foldlM (\acc, r => add 0 acc r.stmts) SM.empty
+  where
+    add : Nat -> Positions -> List UOpId -> Either VerifyError Positions
+    add _ acc [] = Right acc
+    add i acc (u :: us) = case SM.lookup u acc of
+      Just _ => Left (ErrDuplicateEffectfulStmt u)
+      Nothing => add (S i) (SM.insert u i acc) us
 
 -- Dispatch compares mathematical values. Each key must have that same
 -- meaning after the emitter encodes it at the scrutinee's physical width.
@@ -1593,44 +1591,58 @@ isValueSubRgnKind _             = False
 
 -- A value body resets the jump environment and return contract. Its
 -- branches, joins and loops all inherit the same result destination.
+data Point = AtExit | AtBinding Nat | AtDeclaration Nat Nat
+
+before : Nat -> Point -> Bool
+before _ AtExit = True
+before i (AtBinding pos) = i < pos
+before i (AtDeclaration pos _) = i < pos
+
 record RegionScope where
   constructor InRegion
-  kind : RegionKind
-  path : List RegionId
+  here : RegionId
+  inherited : List (RegionId, Point)
   destination : RegionId
   returns : Maybe Ty
 
 Scopes : Type
 Scopes = SM.SortedMap RegionId RegionScope
 
--- Most operands are local. A strict fold would visit every ancestor.
-dominatesScope : RegionId -> RegionId -> RegionScope -> Bool
-dominatesScope root ancestor scope = ancestor == root || onPath scope.path
-  where
-    onPath : List RegionId -> Bool
-    onPath [] = False
-    onPath (r :: rs) = if r == ancestor then True else onPath rs
+-- Each edge freezes the parent environment at its actual entry point.
+-- Descendants of a closure or memo see only its explicit captures.
+visibleAt : RegionScope -> Point -> RegionId -> Maybe Point
+visibleAt scope site owner = if owner == scope.here then Just site
+                           else lookup owner scope.inherited
+
+entryPoint : Positions -> Maybe BodySignature -> Either VerifyError Point
+entryPoint _ (Just (TransferTarget _ pos ord)) = Right (AtDeclaration pos ord)
+entryPoint slots (Just (IndexBody _ _ u)) = case SM.lookup u slots of
+  Just pos => Right (AtBinding pos)
+  Nothing => Left (ErrTypeMismatch u "indexed body has no scheduled owner")
+entryPoint _ _ = Right AtExit
 
 checkAllReachesRoot : SM.SortedMap RegionId RegionNode -> Nat -> RegionId -> Ty ->
-                      NodeMap -> Bodies -> List RegionNode -> Either VerifyError Scopes
-checkAllReachesRoot rgnMap rgnCount root retTy nodes yields =
-  goAll (SM.insert root (InRegion RgnFnBody [root] root (Just retTy)) SM.empty)
+                      NodeMap -> Bodies -> Positions -> List RegionNode -> Either VerifyError Scopes
+checkAllReachesRoot rgnMap rgnCount root retTy nodes yields slots =
+  goAll (SM.insert root (InRegion root [] root (Just retTy)) SM.empty)
   where
-    extend : Scopes -> RegionScope -> List RegionNode -> Scopes
-    extend verified _ [] = verified
-    extend verified parent (rn :: rs) =
-      let path = rn.rgnId :: parent.path
+    extend : Scopes -> RegionScope -> List RegionNode -> Either VerifyError Scopes
+    extend verified _ [] = Right verified
+    extend verified parent (rn :: rs) = do
+      let sig = SM.lookup rn.rgnId yields
+      site <- entryPoint slots sig
+      let path = if isIsolatedKind rn.kind then [] else (parent.here, site) :: parent.inherited
           scope = if isValueSubRgnKind rn.kind
-                     then InRegion rn.kind path rn.rgnId (SM.lookup rn.rgnId yields >>= bodyResult nodes)
-                     else InRegion rn.kind path parent.destination parent.returns
-      in extend (SM.insert rn.rgnId scope verified) scope rs
+                     then InRegion rn.rgnId path rn.rgnId (sig >>= bodyResult nodes)
+                     else InRegion rn.rgnId path parent.destination parent.returns
+      extend (SM.insert rn.rgnId scope verified) scope rs
 
     walk : Nat -> Scopes -> SS.SortedSet RegionId -> List RegionNode -> RegionId ->
            Either VerifyError Scopes
     walk Z _ _ _ c = Left (ErrCyclicRegionTree c)
     walk (S k) verified seen trail c =
       case SM.lookup c verified of
-        Just parent => Right (extend verified parent trail)
+        Just parent => extend verified parent trail
         Nothing => if SS.contains c seen then Left (ErrCyclicRegionTree c)
           else case SM.lookup c rgnMap of
             Nothing => Left (ErrMissingRegion c)
@@ -1643,6 +1655,42 @@ checkAllReachesRoot rgnMap rgnCount root retTy nodes yields =
     goAll verified (rn :: rest) = do
       next <- walk (S rgnCount) verified SS.empty [] rn.rgnId
       goAll next rest
+
+-- These tables belong to one exact body. They witness placement and
+-- visibility only. Instruction types and ownership are checked separately.
+export
+data Schedule : (0 g : FnGraph) -> Type where
+  Scheduled : NodeMap -> SM.SortedMap RegionId RegionNode -> Positions -> Scopes -> Bodies -> Schedule g
+
+export
+indexSchedule : (g : FnGraph) -> Either VerifyError (Schedule g)
+indexSchedule fg = do
+  rgnMap  <- buildRgnMap fg.regions SM.empty
+  -- Root region must exist with parent = Nothing and kind = RgnFnBody
+  case SM.lookup fg.root rgnMap of
+    Nothing => Left (ErrMissingRegion fg.root)
+    Just rootRn =>
+      if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
+        then Right ()
+        else Left (ErrBadRootRegion fg.root)
+  (nodeMap, yields) <- buildNodeMap fg
+  let rgnCount = length fg.regions
+  slots <- positions fg.regions
+  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
+  Right (Scheduled nodeMap rgnMap slots scopes yields)
+
+-- Both endpoints must be bindings in the current graph. Sharing a home
+-- alone does not imply availability, even for projections of one field.
+export
+establishedBefore : Schedule g -> UOpId -> UOpId -> Bool
+establishedBefore (Scheduled nodes _ slots scopes _) binding use = isJust $ do
+  src <- nodeAt binding nodes
+  dst <- nodeAt use nodes
+  pos <- SM.lookup binding slots
+  site <- SM.lookup use slots
+  scope <- SM.lookup dst.home scopes
+  cut <- visibleAt scope (AtBinding site) src.home
+  guard (before pos cut)
 
 -- Shared single- and cross-function closure-family consistency checker
 
@@ -1846,27 +1894,12 @@ excludesZero PassedNonZero _ ok eq = ok eq
 excludesZero (SelectedArm cases def arm) ok eq Refl =
   UOp.Switch.apart (dispatch 0 cases def) arm ok eq
 
--- A guard proves both its result and the unchanged SSA operand. Stop at
--- the current demand, never at the floating recipe's lexical home.
-guardBefore : NodeMap -> UOpId -> (UOpNode -> Bool) -> List UOpId -> Bool
-guardBefore _ _ _ [] = False
-guardBefore nodes d stop (i :: rest) = case nodeAt i nodes of
-  Nothing => False
-  Just n => if stop n then False else
-    case n.instr of
-      InstGuard k _ _ => case guardCondition k n.src of
-        Just (v, NonZeroInt) => if i == d || v == d then nonzero PassedNonZero else later
-        _ => later
-      _ => later
-  where
-    later : Bool
-    later = guardBefore nodes d stop rest
-
+-- Guard scope ends at the exact binding or declaration where control
+-- leaves the parent. A declaration cannot capture a later statement.
 divisorReady : NodeMap -> SM.SortedMap RegionId RegionNode ->
-               RegionNode -> List RegionId -> UOpId -> UOpId -> Bool
-divisorReady nodes regions rn path use d =
-  literal || guardBefore nodes d (\n => n.nodeId == use) rn.stmts ||
-  inherited rn (drop 1 path)
+               RegionScope -> RegionNode -> Point -> UOpId -> Bool
+divisorReady nodes regions scope rn point d =
+  literal || prior 0 point rn.stmts || outer rn.rgnId scope.inherited
   where
     literal : Bool
     literal = case nodeAt d nodes of
@@ -1875,63 +1908,86 @@ divisorReady nodes regions rn path use d =
         _ => False
       Nothing => False
 
-    selected : RegionNode -> RegionNode -> Bool
-    selected child parent = case (child.kind, nodeAt parent.term nodes) of
-      (RgnSwitchArm, Just n) => case n.instr of
-        InstSwitch arms def => n.src == [d] && nonzero (SelectedArm arms def child.rgnId)
+    prior : Nat -> Point -> List UOpId -> Bool
+    prior _ _ [] = False
+    prior i stop (u :: us) = before i stop && case nodeAt u nodes of
+      Just n => case n.instr of
+        InstGuard GuardNonZero _ _ => (u == d || n.src == [d]) || prior (S i) stop us
+        _ => prior (S i) stop us
+      Nothing => False
+
+    selected : RegionId -> RegionNode -> Bool
+    selected child parent = case nodeAt parent.term nodes of
+      Just n => case n.instr of
+        InstSwitch arms def => n.src == [d] && nonzero (SelectedArm arms def child)
         _ => False
       _ => False
 
-    -- Iteration enters during an owning statement. Joins, loops and switch
-    -- arms transfer only after their parent's statements.
-    inherited : RegionNode -> List RegionId -> Bool
-    inherited _ [] = False
-    inherited child (p :: ps) = case SM.lookup p regions of
+    outer : RegionId -> List (RegionId, Point) -> Bool
+    outer _ [] = False
+    outer child ((p, stop) :: ps) = case SM.lookup p regions of
       Nothing => False
-      Just parent =>
-        let enters = \n => isValueSubRgnKind child.kind && elem child.rgnId (childRegionsOfNode n)
-        in not (isIsolatedKind child.kind) &&
-           (selected child parent || guardBefore nodes d enters parent.stmts || inherited parent ps)
+      Just parent => selected child parent || prior 0 stop parent.stmts || outer p ps
 
-isDivision : UOpNode -> Bool
-isDivision n = case n.instr of
-  InstAlu op => aluRequiresNonZero op
-  _ => False
-
--- In an activation the statements run in order. A first demand follows
--- its entire floating operand DAG. The accepted set is deliberately local
--- to this region. No branch, join or new loop iteration borrows it.
-checkDemands : NodeMap -> SM.SortedMap RegionId RegionNode -> Scopes ->
-               List UOpNode -> RegionNode -> Either VerifyError ()
-checkDemands nodes regions scopes inventory rn = do
-  Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
-  _ <- foldlM (demand scope) SS.empty (rn.stmts ++ [rn.term])
+-- Even a dead recipe must denote a finite expression. The same operand
+-- walk handles disconnected components and stops at established bindings.
+checkRecipeGraph : NodeMap -> Positions -> List UOpNode -> Either VerifyError ()
+checkRecipeGraph nodes slots inventory = do
+  _ <- foldlM root SS.empty inventory
   Right ()
   where
-    Queue : Type
-    Queue = (SS.SortedSet UOpId, List UOpId)
+    known : SS.SortedSet UOpId -> UOpId -> Bool
+    known seen u = SS.contains u seen || isJust (SM.lookup u slots) || isNothing (nodeAt u nodes)
 
-    -- Each ID is queued once. Each removal consumes one inventory entry.
-    push : Queue -> UOpId -> Queue
-    push q@(seen, pending) u =
-      if SS.contains u seen || isNothing (nodeAt u nodes) then q else (SS.insert u seen, u :: pending)
+    root : SS.SortedSet UOpId -> UOpNode -> Either VerifyError (SS.SortedSet UOpId)
+    root seen n = if floatingRecipe n then
+        foldRecipes inventory (\u => nodeAt u nodes) known ErrCyclicPureDag
+                    (\nd, prior => Right (SS.insert nd.nodeId prior)) [n.nodeId] seen
+      else Right seen
 
-    visit : RegionScope -> UOpId -> List UOpNode -> Queue -> Either VerifyError (SS.SortedSet UOpId)
-    visit _ _ _ (seen, []) = Right seen
-    visit _ _ [] (_, u :: _) = Left (ErrMissingNode u)
-    visit scope use (_ :: rest) (seen, u :: pending) = do
+-- Each entry has independent dynamic demands. A scheduled scalar is an
+-- established value, never a recipe to re-execute at its consumer.
+checkDemands : Phase -> NodeMap -> SM.SortedMap RegionId RegionNode ->
+               Positions -> RegionScope -> List UOpNode -> RegionNode -> Either VerifyError ()
+checkDemands ph nodes regions slots scope inventory rn = do
+  (_, seen) <- foldlM statement (0, SS.empty) rn.stmts
+  _ <- execute AtExit True seen rn.term
+  Right ()
+  where
+    Seen : Type
+    Seen = SS.SortedSet UOpId
+
+    ready : Point -> Seen -> UOpId -> Bool
+    ready point seen u = SS.contains u seen || case definitionAt u nodes of
+      Just (Argument _ _) => True
+      Just (Result n) => case SM.lookup u slots of
+        Nothing => False
+        Just pos => maybe False (before pos) (visibleAt scope point n.home)
+      Nothing => False
+
+    fetch : UOpId -> Maybe UOpNode
+    fetch u = if isJust (SM.lookup u slots) then Nothing else nodeAt u nodes
+
+    require : Point -> UOpId -> UOpNode -> Either VerifyError ()
+    require site use n = case (n.instr, n.src) of
+      (InstAlu op, [_, d]) =>
+        when (ph == PhPreDefunc && aluRequiresNonZero op && not (divisorReady nodes regions scope rn site d))
+          (Left (ErrTypeMismatch n.nodeId ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use)))
+      _ => Right ()
+
+    execute : Point -> Bool -> Seen -> UOpId -> Either VerifyError Seen
+    execute site terminal seen u = do
       Just n <- pure (nodeAt u nodes) | Nothing => Left (ErrMissingNode u)
-      case n.src of
-        [_, d] => if isDivision n && not (divisorReady nodes regions rn scope.path use d)
-          then Left (ErrTypeMismatch u ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use))
-          else Right ()
-        _ => Right ()
-      let next = if u == use || floatingRecipe n
-                    then foldl push (seen, pending) n.src else (seen, pending)
-      visit scope use rest next
+      unless (n.home == rn.rgnId) (Left (ErrTypeMismatch u ("wrong scheduled region r" ++ show rn.rgnId)))
+      unless (terminal == (opRole n.op == RoleTerm))
+             (Left (if terminal then ErrNonTerminatorAsTerm n.op u else ErrTerminatorInStmts n.op u))
+      live <- foldRecipes inventory fetch (ready site) (\v => ErrUseBeforeDef u v rn.rgnId)
+                        (\v, prev => require site u v $> SS.insert v.nodeId prev) n.src seen
+      require site u n
+      Right live
 
-    demand : RegionScope -> SS.SortedSet UOpId -> UOpId -> Either VerifyError (SS.SortedSet UOpId)
-    demand scope seen u = visit scope u inventory (SS.insert u seen, [u])
+    statement : (Nat, Seen) -> UOpId -> Either VerifyError (Nat, Seen)
+    statement (pos, seen) u = map (S pos,) (execute (AtBinding pos) False seen u)
 
 public export
 record InstructionEnv where
@@ -2151,7 +2207,9 @@ checkInstruction ph env returns nd tys = do
       ([], Just TUnit) => Right ()
       ([t], result) => unless (maybe True (== t) result) (Left (ErrTypeMismatch nd.nodeId "return type != region result"))
       _ => Left (ErrTypeMismatch nd.nodeId "return does not match region result")
-    InstJump _ => Right ()
+    InstJump toR => do
+      Just target <- pure (env.regionFor toR) | Nothing => Left (ErrMissingRegion toR)
+      unless (tys == map argTy target.args) (Left (ErrJumpArgMismatch nd.home toR))
     InstCrash _ _ => unless (null tys || tys == [TInt W64 Signed]) (Left (ErrTypeMismatch nd.nodeId "crash expects optional i64"))
     InstUnreachable _ => unless (null tys) (Left (ErrTypeMismatch nd.nodeId "unreachable takes no operands"))
 
@@ -2160,76 +2218,22 @@ checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
             SM.SortedMap Nat ClosFamState ->
             Either VerifyError (CheckedFn ph ix fg, SM.SortedMap Nat ClosFamState)
 checkFnAt ph ix fg families = do
-  -- 1. Parse flat arenas into O(log N) maps once while checking unique IDs
-  rgnMap  <- buildRgnMap fg.regions SM.empty
-  -- Root region must exist with parent = Nothing and kind = RgnFnBody
-  case SM.lookup fg.root rgnMap of
-    Nothing => Left (ErrMissingRegion fg.root)
-    Just rootRn =>
-      if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
-        then Right ()
-        else Left (ErrBadRootRegion fg.root)
-  (nodeMap, yields) <- buildNodeMap fg
+  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule fg
   let rgnCount = length fg.regions
-  let nodeCount = nodeMap.count
-  -- 2. Every region reaches root with zero cycles and zero orphans
-  scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields fg.regions
-  -- 3. Unique statements across all regions + every RoleStmt scheduled
-  stmtSet <- buildStmtSet fg.regions SS.empty
-  -- 4. Pure DAG acyclicity check (3-color DFS threading visited SortedSet -> O((|V|+|E|) log |V|))
-  _ <- checkAllPure nodeMap (S nodeCount) SS.empty fg.nodes
-  -- 5. Check every node (phase, scheduling, types, dominance, isolation, children)
+  checkRecipeGraph nodeMap slots fg.nodes
+  -- Check every node (phase, scheduling, types, dominance, isolation, children)
   let env = MkInstructionEnv ix.callees (ctorFieldsAt ix) ix.externals (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
-  checkAll (checkNode nodeMap env scopes stmtSet) fg.nodes
-  -- 6. Check every region (params, stmts causal order, terminator, jumps)
-  checkAll (checkRegion nodeMap rgnMap scopes yields) fg.regions
-  -- At input, before demand can be trimmed or the guard discharged by a zone.
-  if ph == PhPreDefunc && any isDivision fg.nodes
-    then checkAll (checkDemands nodeMap rgnMap scopes fg.nodes) fg.regions
-    else Right ()
-  -- 7. Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
+  checkAll (checkNode nodeMap env scopes slots) fg.nodes
+  -- Check every region (params, stmts causal order, terminator, jumps)
+  checkAll (checkRegion nodeMap rgnMap scopes yields slots) fg.regions
+  -- Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
   next <- checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
   Right (Checked, next)
   where
-    mutual
-      checkPureAcyclic : NodeMap -> Nat ->
-                         SS.SortedSet UOpId -> SS.SortedSet UOpId -> UOpId ->
-                         Either VerifyError (SS.SortedSet UOpId)
-      checkPureAcyclic _ Z _ _ u = Left (ErrCyclicPureDag u)
-      checkPureAcyclic nodeMap (S k) stack done u =
-        if SS.contains u done then Right done
-        else if SS.contains u stack then Left (ErrCyclicPureDag u)
-        else case definitionAt u nodeMap of
-          Nothing => Left (ErrMissingNode u)
-          Just (Argument _ _) => Right done
-          Just (Result nd) =>
-            if opRole nd.op /= RolePure then Right (SS.insert u done)
-            else do
-              done' <- checkPureList nodeMap k (SS.insert u stack) done nd.src
-              Right (SS.insert u done')
-
-      checkPureList : NodeMap -> Nat ->
-                      SS.SortedSet UOpId -> SS.SortedSet UOpId -> List UOpId ->
-                      Either VerifyError (SS.SortedSet UOpId)
-      checkPureList _ _ _ done [] = Right done
-      checkPureList nodeMap k stack done (u :: us) = do
-        done1 <- checkPureAcyclic nodeMap k stack done u
-        checkPureList nodeMap k stack done1 us
-
-      checkAllPure : NodeMap -> Nat ->
-                     SS.SortedSet UOpId -> List UOpNode ->
-                     Either VerifyError (SS.SortedSet UOpId)
-      checkAllPure _ _ done [] = Right done
-      checkAllPure nodeMap k done (nd :: ns) =
-        if opRole nd.op /= RolePure then checkAllPure nodeMap k done ns
-        else do
-          done1 <- checkPureAcyclic nodeMap k SS.empty done nd.nodeId
-          checkAllPure nodeMap k done1 ns
-
     checkNode : NodeMap -> InstructionEnv ->
-                Scopes -> SS.SortedSet UOpId -> UOpNode -> Either VerifyError ()
-    checkNode nodeMap env scopes stmtSet nd = do
-      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && not (SS.contains nd.nodeId stmtSet)
+                Scopes -> Positions -> UOpNode -> Either VerifyError ()
+    checkNode nodeMap env scopes slots nd = do
+      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (SM.lookup nd.nodeId slots)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
@@ -2240,81 +2244,43 @@ checkFnAt ph ix fg families = do
         operands _ [] = Right []
         operands scope (s :: rest) = do
           Just sn <- pure (definitionAt s nodeMap) | Nothing => Left (ErrMissingNode s)
-          if isIsolatedKind scope.kind && (defHome sn) /= nd.home
-            then Left (ErrIsolationBreach nd.home s)
-            else if dominatesScope fg.root (defHome sn) scope
-              then map (defTy sn ::) (operands scope rest)
-              else Left (ErrOperandNotDominating s (defHome sn) nd.home)
+          case visibleAt scope AtExit (defHome sn) of
+            Nothing => Left (ErrOperandNotDominating s (defHome sn) nd.home)
+            Just _ => map (defTy sn ::) (operands scope rest)
 
-    checkJump : NodeMap -> SM.SortedMap RegionId RegionNode ->
-                RegionScope -> RegionId -> List UOpId -> RegionId -> Either VerifyError ()
-    checkJump nodeMap rgnMap scope fromR argIds toR =
-      case SM.lookup toR rgnMap of
-        Nothing => Left (ErrMissingRegion toR)
-        Just target => do
-          case target.kind of
-            RgnJoin =>
-              if dominatesScope fg.root toR scope
-                then Left (ErrCyclicJoin fromR toR)
-                else if maybe False (\parent => dominatesScope fg.root parent scope) target.parent
-                  then Right ()
-                  else Left (ErrBadJumpTarget fromR toR)
-            RgnLoop =>
-              if dominatesScope fg.root toR scope || target.parent == Just fromR
-                then Right ()
-                else Left (ErrBadJumpTarget fromR toR)
-            _ => Left (ErrBadJumpTarget fromR toR)
-          argTs <- operandTypes nodeMap argIds
-          let parTs = map argTy target.args
-          if argTs == parTs
-            then Right ()
-            else Left (ErrJumpArgMismatch fromR toR)
-
-    -- Dominance and switch-arm facts depend on the scheduled region.
-    checkHome : RegionId -> UOpNode -> Either VerifyError ()
-    checkHome rid nd =
-      if nd.home == rid then Right ()
-      else Left (ErrTypeMismatch nd.nodeId ("scheduled in r" ++ show rid ++ " but belongs to r" ++ show nd.home))
-
-    checkCausalStmts : NodeMap -> RegionId ->
-                       SM.SortedMap UOpId Nat -> Nat -> List UOpId -> Either VerifyError ()
-    checkCausalStmts _ _ _ _ [] = Right ()
-    checkCausalStmts nodeMap rid stmtPos pos (u :: rest) =
-      case nodeAt u nodeMap of
-        Nothing => Left (ErrMissingNode u)
-        Just nd => do
-          checkHome rid nd
-          if opRole nd.op == RoleTerm
-            then Left (ErrTerminatorInStmts nd.op u)
-            else Right ()
-          checkAll (\s => checkOperandBefore rid stmtPos pos u s) nd.src
-          checkCausalStmts nodeMap rid stmtPos (S pos) rest
+    checkJump : SM.SortedMap RegionId RegionNode -> Scopes -> Bodies ->
+                RegionScope -> RegionId -> Either VerifyError ()
+    checkJump regions scopes bodies scope target = do
+      Just dest <- pure (SM.lookup target scopes) | Nothing => Left (ErrMissingRegion target)
+      Just rn <- pure (SM.lookup target regions) | Nothing => Left (ErrMissingRegion target)
+      unless (dest.destination == scope.destination) bad
+      case transferClass scope.here (scope.here :: map fst scope.inherited) rn of
+        Just EnterJoin => do
+          Just (TransferTarget parent _ slot) <- pure (SM.lookup target bodies) | _ => bad
+          case visibleAt scope AtExit parent of
+            Just AtExit => Right ()
+            Just (AtDeclaration _ ordinal) => unless (slot < ordinal) bad
+            _ => bad
+        Just EnterLoop => Right ()
+        Just RepeatLoop => Right ()
+        Nothing => bad
       where
-        checkOperandBefore : RegionId -> SM.SortedMap UOpId Nat -> Nat -> UOpId -> UOpId -> Either VerifyError ()
-        checkOperandBefore curR posMap usePos userId opId =
-          case definitionAt opId nodeMap of
-            Nothing => Left (ErrMissingNode opId)
-            Just sn =>
-              if (defHome sn) /= curR then Right ()
-              else case SM.lookup opId posMap of
-                Nothing => Right () -- param or pure node
-                Just defPos =>
-                  if defPos < usePos then Right ()
-                  else Left (ErrUseBeforeDef userId opId curR)
+        bad : Either VerifyError ()
+        bad = Left (ErrBadJumpTarget scope.here target)
 
     checkRegion : NodeMap -> SM.SortedMap RegionId RegionNode ->
-                  Scopes -> Bodies -> RegionNode -> Either VerifyError ()
-    checkRegion nodeMap rgnMap scopes bodies rn = do
+                  Scopes -> Bodies -> Positions -> RegionNode -> Either VerifyError ()
+    checkRegion nodeMap rgnMap scopes bodies slots rn = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
       checkAll (checkDeclaration rgnMap) rn.decls
       case SM.lookup rn.rgnId bodies of
-        Just (TransferTarget owner _) =>
+        Just (TransferTarget owner _ _) =>
           unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
         Just (MemoBody u _) => do
           Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
           captures <- operandTypes nodeMap alloc.src
           unless (captures == map argTy rn.args) (Left (ErrTypeMismatch u "memo capture signature mismatch"))
-        Just (IndexBody n _) => require (replicate n (TInt W64 Signed, Borrow))
+        Just (IndexBody n _ _) => require (replicate n (TInt W64 Signed, Borrow))
         Just (UpdateBody _) => case scope.returns of
           Just t => require [(t, Owned)]
           Nothing => Left (ErrTypeMismatch rn.term "update body needs a typed buffer")
@@ -2323,21 +2289,11 @@ checkFnAt ph ix fg families = do
           RgnSwitchArm => require []
           RgnLambda => Right ()
           _ => missingOwner
-      let stmtPos = buildPosMap 0 rn.stmts SM.empty
-      checkCausalStmts nodeMap rn.rgnId stmtPos 0 rn.stmts
-      case nodeAt rn.term nodeMap of
-        Nothing => Left (ErrMissingNode rn.term)
-        Just tn => do
-          checkHome rn.rgnId tn
-          if opRole tn.op /= RoleTerm
-            then Left (ErrNonTerminatorAsTerm tn.op rn.term)
-            else Right ()
-          case (tn.instr, scope.returns, tn.src) of
-            (InstJump toR, _, args) => do
-              Just target <- pure (SM.lookup toR scopes) | Nothing => Left (ErrMissingRegion toR)
-              if target.destination /= scope.destination then Left (ErrBadJumpTarget rn.rgnId toR)
-                else checkJump nodeMap rgnMap scope rn.rgnId args toR
-            _ => Right ()
+      checkDemands ph nodeMap rgnMap slots scope fg.nodes rn
+      Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
+      case tn.instr of
+        InstJump toR => checkJump rgnMap scopes bodies scope toR
+        _ => Right ()
       where
         missingOwner : Either VerifyError ()
         missingOwner = Left (ErrTypeMismatch rn.term ("unowned " ++ rgnKindName rn.kind ++ " region r" ++ show rn.rgnId))

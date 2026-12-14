@@ -1642,7 +1642,6 @@ allocTypesOk kind [TInt W64 Signed] result = case (kind, result) of
   (AllocBuffer, _) => False
   (AllocIORef, _) => False
   (AllocIOArray, _) => False
-  (_, TArray _ _) => True
   (_, TLArray _ _) => True
   _ => False
 allocTypesOk _ _ _ = False
