@@ -76,16 +76,17 @@ allocConstSt st home cv = do
   insertNatMap st.nodes cid (mkConstNode cid home cv)
   pure cid
 
-recordFactsSt : RwST s -> STDbm s -> UOpId -> ST s ()
-recordFactsSt st dbm u = do pF <- map S (readSTRef st.nextId); recordScalarFactsST pF st.nodes st.aliases u dbm
+recordFactsSt : RwST s -> GuardZone s -> UOpId -> ST s ()
+recordFactsSt _ Nothing _ = pure ()
+recordFactsSt st (Just dbm) u = do pF <- map S (readSTRef st.nextId); recordScalarFactsST pF st.nodes st.aliases u dbm
 
-foldToAliasST : RwST s -> STDbm s -> UOpId -> UOpId -> ST s UOpId
+foldToAliasST : RwST s -> GuardZone s -> UOpId -> UOpId -> ST s UOpId
 foldToAliasST st dbm u targetRaw = do
   target <- resolveSt st targetRaw
   setAliasSt st u target; insertNatMap st.pureDone u (); modifySTRef st.foldedRef S
   recordFactsSt st dbm target; pure target
 
-foldToConstST : RwST s -> STDbm s -> RegionId -> UOpId -> ConstVal -> ST s UOpId
+foldToConstST : RwST s -> GuardZone s -> RegionId -> UOpId -> ConstVal -> ST s UOpId
 foldToConstST st dbm home u cv = do
   cid <- allocConstSt st home cv
   setAliasSt st u cid; insertNatMap st.pureDone u (); insertNatMap st.pureDone cid ()
@@ -120,7 +121,7 @@ tryFoldExtCallST st nd =
 
 -- Unified CSE lookup/insertion + pure DAG resolution
 
-cseOrKeepST : RegionId -> UOpNode -> Bool -> ScopeStack -> STDbm s -> RwST s -> ST s (Bool, UOpId, ScopeStack)
+cseOrKeepST : RegionId -> UOpNode -> Bool -> ScopeStack -> GuardZone s -> RwST s -> ST s (Bool, UOpId, ScopeStack)
 cseOrKeepST layerR nd doFacts sc dbm st =
   let u = nd.nodeId
       keepSelf : ScopeStack -> ST s (Bool, UOpId, ScopeStack)
@@ -169,7 +170,7 @@ simplifyST st sc original n =
 
 -- No second graph, synthetic argument nodes, or speculative fresh IDs.
 -- The same scope used by ordinary expressions owns every selected node.
-materialize : RwST s -> RegionId -> STDbm s -> ScopeStack -> PureKey -> ST s (UOpId, ScopeStack)
+materialize : RwST s -> RegionId -> GuardZone s -> ScopeStack -> PureKey -> ST s (UOpId, ScopeStack)
 materialize st home dbm sc key = do
   u <- readSTRef st.nextId
   let v = recipeNode u home key
@@ -182,7 +183,7 @@ materialize st home dbm sc key = do
       recordFactsSt st dbm u
       pure (u,updateScopeLayer home (insertCseLayer v) sc)
 
-install : RwST s -> RegionId -> STDbm s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
+install : RwST s -> RegionId -> GuardZone s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
 install st _ _ sc (PVar u) = do v <- resolveSt st u; pure (v,sc)
 install st h db sc (PConst c) = materialize st h db sc (PKConst c)
 install st h db sc (PCast op ty x {scalar}) = do
@@ -197,13 +198,16 @@ install st h db sc (PBin op ty x y {two}) = do
   materialize st h db out (PKAlu op ty [u,v] {size = two})
 
 mutual
-  resolvePureST : Nat -> ScopeStack -> STDbm s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)
+  resolvePureST : Nat -> ScopeStack -> GuardZone s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)
   resolvePureST Z sc _ u st = do ru <- resolveSt st u; pure (ru, sc)
   resolvePureST (S fuel) sc dbm rawU st = do
     u <- resolveSt st rawU
     done <- containsNatMap st.pureDone u
     ifST done
-      (do ms <- lookupVarDbm dbm u; whenST (isNothing ms) (recordFactsSt st dbm u); pure (u, sc))
+      (do whenJustST dbm $ \z => do
+            ms <- lookupVarDbm z u
+            whenST (isNothing ms) (recordFactsSt st dbm u)
+          pure (u, sc))
       (do Just nd <- lookupNatMap st.nodes u | Nothing => pure (u, sc)
           ifST (not (floatingRecipe nd)) (pure (u, sc)) (do
             (rSrc, sc1) <- resolvePureListST fuel sc dbm nd.src st
@@ -229,7 +233,7 @@ mutual
                 out <- foldToAliasST st dbm u v
                 pure (out,sc2)))
 
-  resolvePureListST : Nat -> ScopeStack -> STDbm s -> (xs : List UOpId) -> RwST s -> ST s (Remap xs, ScopeStack)
+  resolvePureListST : Nat -> ScopeStack -> GuardZone s -> (xs : List UOpId) -> RwST s -> ST s (Remap xs, ScopeStack)
   resolvePureListST _ sc _ [] _ = pure (sameSrc [], sc)
   resolvePureListST fuel sc dbm (u :: us) st = do
     (u1, sc1) <- resolvePureST fuel sc dbm u st
@@ -318,7 +322,7 @@ finalizeRgnST rid rev term st = do
 -- Scoped forward region walk with O(1) `STDbm` scope rollback
 
 mutual
-  rewriteHeapReadST : RegionId -> UOpId -> UOpNode -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
+  rewriteHeapReadST : RegionId -> UOpId -> UOpNode -> ScopeStack -> GuardZone s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
   rewriteHeapReadST curR sid nd sc dbm st = do
     simp <- simplifyST st sc nd nd
     case simp of
@@ -326,7 +330,7 @@ mutual
       SimpConst cv      => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc)
       _ => do (kept, _, sc1) <- cseOrKeepST curR nd True sc dbm st; pure (if kept then Just sid else Nothing, sc1)
 
-  rewriteStmtST : Nat -> RegionId -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
+  rewriteStmtST : Nat -> RegionId -> UOpId -> ScopeStack -> GuardZone s -> RwST s -> ST s (Maybe UOpId, ScopeStack)
   rewriteStmtST rgnFuel curR sid sc dbm st = do
     Just nd <- lookupNatMap st.nodes sid | Nothing => pure (Nothing, sc)
     pFuel <- map S (readSTRef st.nextId)
@@ -383,13 +387,13 @@ mutual
         recordFactsSt st dbm sid
         pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1)
 
-  rewriteRegionTailST : Nat -> RegionId -> List SpineItem -> List SpineItem -> UOpId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
+  rewriteRegionTailST : Nat -> RegionId -> List SpineItem -> List SpineItem -> UOpId -> ScopeStack -> GuardZone s -> RwST s -> ST s ()
   rewriteRegionTailST Z curR rev rest termId _ _ st = finalizeRgnST curR (reverseOnto rev rest) termId st
   rewriteRegionTailST (S fuel) curR rev (Execute u :: rest) termId sc dbm st = do
     (kept, next) <- rewriteStmtST fuel curR u sc dbm st
     rewriteRegionTailST (S fuel) curR (maybe rev (\v => Execute v :: rev) kept) rest termId next dbm st
   rewriteRegionTailST (S fuel) curR rev (Declare child :: rest) termId sc dbm st = do
-    withDbmScope dbm (rewriteRegionST fuel child (barrierHeapReads sc) dbm st)
+    withChildRegionZoneST False dbm (\z => rewriteRegionST fuel child (barrierHeapReads sc) z st)
     rewriteRegionTailST (S fuel) curR (Declare child :: rev) rest termId sc dbm st
   rewriteRegionTailST (S rgnFuel) curR keptRev1 [] termId sc1 dbm st = do
     Just tn <- lookupNatMap st.nodes termId | Nothing => pure ()
@@ -417,7 +421,7 @@ mutual
               withSwitchEntryST pF st.nodes st.aliases dbm scrut scrutIsBool fact (rewriteRegionST rgnFuel armR sc2 dbm st))
       _ => finalizeRgnST curR keptRev1 termId st
 
-  rewriteRegionST : Nat -> RegionId -> ScopeStack -> STDbm s -> RwST s -> ST s ()
+  rewriteRegionST : Nat -> RegionId -> ScopeStack -> GuardZone s -> RwST s -> ST s ()
   rewriteRegionST Z _ _ _ _ = pure ()
   rewriteRegionST (S rgnFuel) curR sc dbm st = do
     Just rn <- lookupNatMap st.rgns curR | Nothing => pure ()
@@ -434,18 +438,19 @@ rewriteFnWithPermissions hw tenv permit fg =
         nodes <- newSTNatMap {s} nCap; rgns <- newSTNatMap rCap; aliases <- newSTNatMap nCap; pDone <- newSTNatMap nCap
         keep <- newSTBitSet nCap; nextRef <- newSTRef nCap
         fRef <- newSTRef (the Nat 0); cRef <- newSTRef (the Nat 0); gRef <- newSTRef (the Nat 0); sRef <- newSTRef (the Nat 0)
-        forEachST fg.nodes (\nd => do
+        need <- foldListST (\used,nd => do
           insertNatMap nodes nd.nodeId nd
           -- A reset observes constructor identity. Rust slices observe the
           -- checked binder of their extent, not just its integer value.
           case (nd.instr, nd.src) of
             (InstReset _, x :: _) => setBitST keep x
             (InstExtCall (RustCall _), us) => forEachST us (setBitST keep)
-            _ => pure ())
+            _ => pure ()
+          pure (used || usesBounds nd.instr)) False fg.nodes
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
         args <- argumentTableST nCap fg.regions
         let st = MkRwST hw tenv nodes args rgns rCap nextRef aliases keep pDone fRef cRef gRef sRef
-        dbm <- newSTDbm
+        dbm <- ifST need (map Just newSTDbm) (pure Nothing)
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes
         nodes' <- mapListST (\nd => do ss <- remapSrcM (resolveSt st) nd.src; pure (withNodeSrc nd ss)) rawNodes
