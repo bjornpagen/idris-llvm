@@ -107,9 +107,11 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 7 and the binary `R2I` revision 2 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+Contract version 8 and binary `R2I` revision 3 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
 
-A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. Read the structured argument and result descriptions. Rust's debug text is diagnostic only.
+Regenerate the provider and rebuild the client together when upgrading. The contract revision contributes to operation symbols. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
+
+A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. The compiler preserves the measured extension on both declarations and calls, including return values. Rust's debug text is diagnostic only.
 
 The native generator requires fixed, non-unwinding C calls. A shared slice is one operand whose transport consumes both a buffer object and a signed 64-bit extent. Each host uses the same scalar transport mapping. Concrete handle identities and their separate thread traits stay in the semantic contract. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
 
