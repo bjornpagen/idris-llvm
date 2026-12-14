@@ -7,10 +7,9 @@ import UOp.Types
 
 %default total
 
-public export sumReleaseName, sumReleaseChildName, sumSccStepName : Nat -> String
+public export sumReleaseName, sumReleaseChildName : Nat -> String
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid
 sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
-sumSccStepName      sid = "__idris_release_step_" ++ show sid
 
 -- These are precisely the sum boundaries crossed by a full drop.
 -- Containers are traversed inline. A sum starts its own release step.

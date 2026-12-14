@@ -139,7 +139,7 @@ step b active state u = do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
         Just region <- pure (lookupRegion n.home b.graph.regions) | Nothing => invalid
         if SM.lookup region.term row.saved == Just (root, cursor) then Right Clear else invalid
-    (Clear, InstCall _ name, r :: h :: rest) =>
+    (Clear, InstCall name, r :: h :: rest) =>
       if safe then Right Clear else do
         (Just row, Worker root cursor) <- pure (b.handoff, b.scope) | _ => invalid
         if row.wrapper == Just u && map fst row.exits == Just name &&
@@ -162,7 +162,7 @@ finish b active state t =
     (True, Worker root _, InstReturn, Filled, [v]) => root == v
     (True, Local label _ h, InstJump dest, _, next :: rest) =>
       dest == label && forwards h next && clean rest
-    (True, Worker root h, InstTailCall _ name, _, xs) =>
+    (True, Worker root h, InstTailCall name, _, xs) =>
       case (b.handoff, state, xs) of
         (Just row, Clear, _) => case SM.lookup t.nodeId row.saved of
           Just p => p == (root, h) && clean xs
@@ -170,7 +170,7 @@ finish b active state t =
         (Just row, Filled, [r]) => r == root && map snd row.exits == Just name
         _ => direct root h name xs
     (True, Worker _ _, InstReturn, Clear, _) => isJust (b.handoff >>= wrapper)
-    (True, Entry, InstTailCall _ name, Open cell field _, r :: next :: rest) =>
+    (True, Entry, InstTailCall name, Open cell field _, r :: next :: rest) =>
       SM.lookup name b.workers == Just cell.ty && r == cell.nodeId && next == field
     (_, _, InstSwitch _ _, Clear, _) => clean t.src
     (_, _, InstCrash _ _, Clear, _) => clean t.src

@@ -54,7 +54,7 @@ export
 singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, String))
 singleProducer scope site u = do
   Just first <- lookupST scope.nodes u | Nothing => pure Nothing
-  InstCall _ name <- pure first.instr | _ => pure Nothing
+  InstCall name <- pure first.instr | _ => pure Nothing
   1 <- readIdTableOr scope.uses u 0 | _ => pure Nothing
   pure (if first.home == site.home then Just (first, name) else Nothing)
 
@@ -197,8 +197,8 @@ observeCalls m =
 
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
     recordUse owner acc n = case n.instr of
-      InstCall _ name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
-      InstTailCall _ name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
+      InstCall name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
+      InstTailCall name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
       InstExtCall sid name =>
         let fixed = pin name acc in
         case resolveBuiltinSym sid name of
@@ -217,8 +217,8 @@ observeCalls m =
       where
         pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
         pinDispatch acc nd = case nd.instr of
-          InstCall _ name => use name (Seen 0 Retained True) acc
-          InstTailCall _ name => use name (Seen 0 Retained True) acc
+          InstCall name => use name (Seen 0 Retained True) acc
+          InstTailCall name => use name (Seen 0 Retained True) acc
           _ => acc
 
 -- A wrapper can disappear only when its entire use chain has a scalar
@@ -260,8 +260,8 @@ checkWrapperUsesST tbl demands fg = do
   defs <- definitionTableST fg
   forEachST fg.nodes (\nd => do
     let (produces, consumes) = case (nd.instr, nd.src) of
-          (InstCall _ _, _)       => (True, True)
-          (InstTailCall _ _, _)   => (False, True)
+          (InstCall _, _)       => (True, True)
+          (InstTailCall _, _)   => (False, True)
           (InstReturn, [_])       => (False, True)
           (InstCon _ 0 FreshCell, [_])    => (True, False)
           (InstField _ 0 0, [_])  => (False, True)

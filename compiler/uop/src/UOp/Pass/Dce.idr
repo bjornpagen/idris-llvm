@@ -48,7 +48,7 @@ canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
 public export
 isMustKeepStmt : CallPermissions -> UOpNode -> Bool
 isMustKeepStmt permit nd = case nd.instr of
-  InstCall _ nm => not (canDiscard permit nm)
+  InstCall nm => not (canDiscard permit nm)
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => True
     Just b => let sym = builtinExtSym b

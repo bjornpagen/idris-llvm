@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Top-level function specialization, entry wrapper assembly, and whole-module
-||| lowering into canonical 45-op `UOp.Wire.UIRModule`.
+||| lowering into canonical `UOp.Wire.UIRModule`.
 module Front.Lower
 
 import Algebra
@@ -249,7 +249,7 @@ mutual
                         Right fg  => do
                           st3 <- get LSt
                           put LSt ({ instances $= putSpec key (SpecResolved info)
-                                   , premiseSites $= sitesFor info.fnIdx builder
+                                   , premiseSites $= sitesFor builder
                                    , fnGraphs $= insert (cast info.fnIdx) fg } st3)
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
@@ -335,27 +335,6 @@ buildEntryWrapper fc mainInfo = do
                         ("entry point main returned closure with non-IO parameter signature " ++ show h.argParams)
                         "give main the type IO ()")
     _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (YieldValue uUnit, b2)
-
-verifyAllFns : Bool -> IntMap FnGraph -> RustRegistry -> UIRModule -> Either FrontErr ()
-verifyAllFns trace fnGraphs imports mod =
-  go (MkVerifyIndex (Specialized byId) (indexSums mod.sums) imports) 0 [] mod.fns
-  where
-    byId : Nat -> Maybe FnSig
-    byId fid =
-      let key = cast {to = Int} fid
-      in if cast key == fid then graphSignature <$> lookup key fnGraphs else Nothing
-
-    -- Pass the compiled index as a value. Specializing a partially applied
-    -- callback over its construction can rebuild every sum for each function.
-    go : VerifyIndex -> Nat -> List String -> List FnGraph -> Either FrontErr ()
-    go _ Z _ [] = Right ()
-    go _ n errs [] = Left (ErrIO ("internal verifier failed on " ++ show n ++ " fns:\n" ++ joinBy "\n" (reverse errs)))
-    go ix n errs (fg :: rest) = case verifyFnWith PhPreDefunc ix fg of
-      Right _ => go ix n errs rest
-      Left e => let details = if n < 10
-                      then ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs
-                      else errs
-                in go ix (S n) details rest
 
 ||| Only executable programs acquire the zero-argument IO wrapper. A library
 ||| keeps the concrete parameters and return of its checked operation.
@@ -584,9 +563,4 @@ lowerModule entry mainMod doTrace imports = do
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => do
-              let mod = MkUIRModule root allSums allFns
-              when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
-              case verifyAllFns doTrace stFin.fnGraphs imports mod of
-                Left err => failE err
-                Right () => ok mod
+            Right () => ok (MkUIRModule root allSums allFns)

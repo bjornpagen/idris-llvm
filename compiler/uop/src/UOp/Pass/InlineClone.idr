@@ -202,8 +202,8 @@ spliceSubgraphCheckedST caller callee curR entryR args fieldSubst site = do
               let src = if imported then {home := entryR} n else n
               Just nd <- relocateNodeST nMap rMap src | Nothing => pure Nothing
               pure $ Just $ case (site, n.nodeId == entryTermId, nd.instr) of
-                (BindAt _ _ ty, True, InstTailCall idx nm) =>
-                  (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall idx nm)).node
+                (BindAt _ _ ty, True, InstTailCall nm) =>
+                  (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm)).node
                 _ => nd
         next <- readSTRef nextNRef
         mAddedNodes <- toListSTVec added >>= mapStrictST move
@@ -316,11 +316,11 @@ spliceCallWithJoinST caller callee curR stmtPos args entryR fieldSubst =
                 let jump = \us => (mkTermNode n.nodeId TUnit n.home us (InstJump joinR)).node
                 case n.instr of
                   InstReturn => pure (jump n.src)
-                  InstTailCall i name => do
+                  InstTailCall name => do
                     u <- readSTRef next
                     writeSTRef next (S u)
                     insertST calls n.home u
-                    _ <- pushSTVec extra (mkStmtNode u callTy n.home n.src (InstCall i name)).node
+                    _ <- pushSTVec extra (mkStmtNode u callTy n.home n.src (InstCall name)).node
                     pure (jump [u])
                   _ => pure n
           nodes <- mapListST resume edit.added

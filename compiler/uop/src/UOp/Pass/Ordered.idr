@@ -86,11 +86,11 @@ block f r = find (\a => a.rgnId == r) f.regions
 data Flow : FnGraph -> Transport -> String -> Type where
   Tail : (0 entry : block f f.root = Just baseR) ->
          (0 inputs : baseR.params = [homeSlot,env,x]) -> (0 empty : baseR.stmts = []) ->
-         (0 invoke : binding f baseR.term = Just ([env,x], InstTailCall i worker)) ->
+         (0 invoke : binding f baseR.term = Just ([env,x], InstTailCall worker)) ->
          Flow f Addressed worker
   Direct : (0 entry : block f f.root = Just baseR) ->
            (0 inputs : baseR.params = [homeSlot,env,x]) -> (0 steps : baseR.stmts = [y]) ->
-           (0 invoke : binding f y = Just ([env,x], InstCall i worker)) ->
+           (0 invoke : binding f y = Just ([env,x], InstCall worker)) ->
            (0 finish : binding f baseR.term = Just ([y], InstReturn)) ->
            Flow f Addressed worker
   Each : (0 entry : block f f.root = Just baseR) ->
@@ -104,8 +104,8 @@ data Flow : FnGraph -> Transport -> String -> Type where
          (0 steps : stepR.stmts = [hd,tl,y,ys,pair]) ->
          (0 first : binding f hd = Just ([xs], InstField aId 1 0)) ->
          (0 rest : binding f tl = Just ([xs], InstField bId 1 1)) ->
-         (0 invoke : binding f y = Just ([env,hd], InstCall i worker)) ->
-         (0 recur : binding f ys = Just ([env,tl], InstCall j recurName)) ->
+         (0 invoke : binding f y = Just ([env,hd], InstCall worker)) ->
+         (0 recur : binding f ys = Just ([env,tl], InstCall recurName)) ->
          (0 build : binding f pair = Just ([y,ys], InstCon consId 1 FreshCell)) ->
          (0 finish : binding f stepR.term = Just ([pair], InstReturn)) ->
          (0 types : [aId,bId,outId,consId] = [srcId,srcId,dst,dst]) ->
@@ -151,8 +151,8 @@ listShape m f = do
   let Saw [hd,tl,y,ys,pair] steps = observe cons.stmts | _ => Nothing
   Read (InstField a 1 0) first <- node f hd [xs] | _ => Nothing
   Read (InstField b 1 1) rest <- node f tl [xs] | _ => Nothing
-  Read (InstCall _ worker) invoke <- node f y [env,hd] | _ => Nothing
-  Read (InstCall _ recur) again <- node f ys [env,tl] | _ => Nothing
+  Read (InstCall worker) invoke <- node f y [env,hd] | _ => Nothing
+  Read (InstCall recur) again <- node f ys [env,tl] | _ => Nothing
   Read (InstCon target 1 FreshCell) build <- node f pair [y,ys] | _ => Nothing
   Read InstReturn finish <- node f cons.term [pair] | _ => Nothing
   let Admit types = sameSlots [a,b,out,target] [i,i,o,o] | Decline => Nothing
@@ -183,11 +183,11 @@ addressedShape f = do
   _ <- guard (f.retTy == word)
   case observe root.stmts of
     Saw [] empty => do
-      Read (InstTailCall _ name) invoke <- node f root.term [env,x] | _ => Nothing
+      Read (InstTailCall name) invoke <- node f root.term [env,x] | _ => Nothing
       _ <- guard (name /= f.fnName && closedBody f [f.root] [root.term])
       pure (Ordered name cid Addressed word word (Tail entry inputs empty invoke))
     Saw [y] steps => do
-      Read (InstCall _ name) invoke <- node f y [env,x] | _ => Nothing
+      Read (InstCall name) invoke <- node f y [env,x] | _ => Nothing
       Read InstReturn finish <- node f root.term [y] | _ => Nothing
       _ <- guard (name /= f.fnName && closedBody f [f.root] [y,root.term])
       pure (Ordered name cid Addressed word word (Direct entry inputs steps invoke finish))
@@ -204,23 +204,24 @@ record FamilySplits (0 s : Type) where
   constructor Splits
   firstFn, firstSum : Nat
   families : STTable s ResolvedFamily
-  lambdas : STTable s LambdaSite
+  templates : StrMap FnGraph
   extra : STVec s FnGraph
   sums : STVec s (Nat, List (List Ty))
 
 export
-newSplits : UIRModule -> List ResolvedFamily -> STTable s LambdaSite -> ST s (Maybe (FamilySplits s))
-newSplits m fs lambdas =
-  ifST (any (\f => isMapRoot f.fnName || isAtRoot f.fnName) m.fns)
-    (do families <- newSTTable 4
-        forEachST fs (\fam => case fam.lambdaIndices of
-          _ :: _ :: _ => insertST families fam.sumId fam
-          _ => pure ())
-        extra <- newSTVec 2
-        sums <- newSTVec 1
-        let start = foldl (\n, p => max n (S (fst p))) 0 m.sums
-        pure (Just (Splits (length m.fns) start families lambdas extra sums)))
-    (pure Nothing)
+newSplits : UIRModule -> List ResolvedFamily -> ST s (Maybe (FamilySplits s))
+newSplits m fs =
+  let roots = filter (\f => isMapRoot f.fnName || isAtRoot f.fnName) m.fns
+  in ifST (isNil roots) (pure Nothing) $ do
+    families <- newSTTable 4
+    forEachST fs (\fam => case fam.sites of
+      _ :: _ :: _ => insertST families fam.sumId fam
+      _ => pure ())
+    extra <- newSTVec 2
+    sums <- newSTVec 1
+    let start = foldl (\n, p => max n (S (fst p))) 0 m.sums
+        templates = foldl (\acc, f => smInsert f.fnName f acc) smEmpty roots
+    pure (Just (Splits (length m.fns) start families templates extra sums))
 
 export
 finishSplits : Maybe (FamilySplits s) -> UIRModule -> ST s (UIRModule, Nat)
@@ -241,24 +242,22 @@ specialized f shape sid i worker =
 
     copy : UOpNode -> UOpNode
     copy n = case n.instr of
-      InstCall _ name =>
-        if name == f.fnName then rewriteApplyToCall i (rootFor shape.transport i) n
-        else rewriteApplyToCall (S i) worker n
-      InstTailCall _ _ => rewriteNodeInstr (InstTailCall (S i) worker) n.src n
+      InstCall name =>
+        if name == f.fnName then rewriteApplyToCall (rootFor shape.transport i) n
+        else rewriteApplyToCall worker n
+      InstTailCall _ => rewriteNodeInstr (InstTailCall worker) n.src n
       _ => withNodeTy (change n.ty) n
 
-callSite : UOpNode -> Maybe (Nat, String, UOpId)
-callSite n = case (n.instr, n.src) of
-  (InstTailCall i name, [arg, _]) => if isMapRoot name then Just (i, name, arg) else Nothing
-  (InstCall i name, [arg, _]) => if isMapRoot name then Just (i, name, arg) else Nothing
-  (InstTailCall i name, [_, arg, _]) => if isAtRoot name then Just (i, name, arg) else Nothing
-  (InstCall i name, [_, arg, _]) => if isAtRoot name then Just (i, name, arg) else Nothing
+callSite : UOpNode -> Maybe (String, UOpId)
+callSite n = case (directCallee n, n.src) of
+  (Just name, [arg, _]) => if isMapRoot name then Just (name, arg) else Nothing
+  (Just name, [_, arg, _]) => if isAtRoot name then Just (name, arg) else Nothing
   _ => Nothing
 
 export
-splitCalls : Maybe (FamilySplits s) -> UIRModule -> STTable s FnGraph -> FnGraph -> ST s FnGraph
-splitCalls Nothing _ _ f = pure f
-splitCalls (Just p) m defs f =
+splitCalls : Maybe (FamilySplits s) -> UIRModule -> FnGraph -> ST s FnGraph
+splitCalls Nothing _ f = pure f
+splitCalls (Just p) m f =
   ifST (any (isJust . callSite) f.nodes)
     (do nodes <- loadNodeTblST f.nodes
         uses <- newSTTable (definitionCapacity f)
@@ -268,8 +267,8 @@ splitCalls (Just p) m defs f =
         pure (withGraphNodes out f))
     (pure f)
   where
-    split : STTable s UOpNode -> STTable s Nat -> UOpNode -> (Nat, String, UOpId) -> ST s ()
-    split nodes uses call (target, callee, arg) = do
+    split : STTable s UOpNode -> STTable s Nat -> UOpNode -> (String, UOpId) -> ST s ()
+    split nodes uses call (callee, arg) = do
       Just 1 <- lookupST uses arg | _ => pure ()
       Just env <- lookupST nodes arg | _ => pure ()
       let Just (old, k) = case env.instr of
@@ -278,13 +277,9 @@ splitCalls (Just p) m defs f =
             _ => Nothing
           | Nothing => pure ()
       Just fam <- lookupST p.families old | _ => pure ()
-      Just template <- lookupST defs target | _ => pure ()
-      -- The linked callee is named. A stale slot cannot authorize a
-      -- different body's closure split after specialization.
-      let True = template.fnName == callee | False => pure ()
+      let Just template = smLookup callee p.templates | _ => pure ()
       let Just shape = recognize m template | _ => pure ()
-      let idx :: _ = drop k fam.lambdaIndices | _ => pure ()
-      Just lam <- lookupST p.lambdas idx | _ => pure ()
+      let lam :: _ = drop k fam.sites | _ => pure ()
       let captures = map fst lam.capParams
       whenST (shape.closure == old &&
               shape.worker == fam.dispatchName && lam.ctorId == k && all scalar captures) $ do
@@ -292,14 +287,13 @@ splitCalls (Just p) m defs f =
         i <- map (p.firstFn +) (lenSTVec p.extra)
         let worker = "__idris_apply_map_" ++ show i
         kernel <- buildDispatcherST
-          ({ sumId := sid, dispatchName := worker, lambdaIndices := [0] } fam) [{ctorId := 0} lam]
+          ({ sumId := sid, dispatchName := worker, sites := [{ctorId := 0} lam] } fam)
         _ <- pushSTVec p.sums (sid, [captures])
         _ <- pushSTVec p.extra (specialized template shape sid i worker)
         _ <- pushSTVec p.extra kernel
         let ctor = retargetLambdaToClosureCtor sid 0 (null captures) env
         insertST nodes arg (withNodeTy (TSum sid) ctor)
-        let op = if call.op == OpTailCall then InstTailCall else InstCall
-        insertST nodes call.nodeId (rewriteNodeInstr (op i (rootFor shape.transport i)) call.src call)
+        insertST nodes call.nodeId (retargetCall call (rootFor shape.transport i) call.src)
 
 -- A single forward traversal binds the ordinal to the actual function.
 -- Only the ordinal and graph survive erasure.
@@ -409,9 +403,9 @@ retainAddressed m defs f = do
   transfer <- find (\n => n.nodeId == root.term) f.nodes
   case transfer.instr of
     InstReturn => Just f
-    InstTailCall i name =>
+    InstTailCall name =>
       let y = definitionCapacity f
-          invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall i name)).node
+          invoke = (mkStmtNode y f.retTy f.root transfer.src (InstCall name)).node
           done = (mkTermNode transfer.nodeId TUnit f.root [y] InstReturn).node
           body = map (\n => if n.nodeId == root.term then done else n) f.nodes
       in Just ({ nodes := body ++ [invoke], regions := [{ stmts := [y] } root] } f)

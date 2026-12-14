@@ -883,7 +883,7 @@ sealStackST tp roots rows = do
 record Disposal where
   constructor Release
   full, children : Nat
-  step : Maybe (Nat, Nat)
+  step : Maybe Nat
 
 record StackGraph (0 s : Type) where
   constructor Graph
@@ -918,28 +918,16 @@ releaseGraph g groups = do
     forEachST group.members (\si => do
       full <- vertex g (sumReleaseName si.sumId)
       children <- vertex g (sumReleaseChildName si.sumId)
-      step <- case group.stepGroup of
-        Nothing => pure Nothing
-        Just c => do
-          body <- vertex g (sumSccStepName si.sumId)
-          connect g full body RetainFrame
-          whenJustST pop (\p => do connect g body p ReplaceFrame; connect g p body ReplaceFrame)
-          pure (Just (c,body))
-      insertNatMap g.sums si.sumId (Release full children step)))
+      whenJustST pop (\p => do connect g full p ReplaceFrame; connect g p full ReplaceFrame)
+      insertNatMap g.sums si.sumId (Release full children group.stepGroup)))
   forEachST groups (\group => forEachST group.members (\si => do
     Just node <- lookupNatMap g.sums si.sumId | Nothing => pure ()
     forEachST si.ctors (\ctor => forEachST (ctorFields ctor) (\slot =>
-      whenST (managedSlot slot) $ do
-        dropValue g node.children slot.ty
-        case node.step of
-          Nothing => dropValue g node.full slot.ty
-          Just (owner, body) => do
-            forEachST (releaseTargets slot.ty) (\sid => do
-              Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
-              case dest.step of
-                Just (other, next) => ifST (owner == other)
-                  (connect g body next ReplaceFrame) (connect g body dest.full RetainFrame)
-                Nothing => connect g body dest.full RetainFrame)))))
+      whenST (managedSlot slot) $ forEachST (releaseTargets slot.ty) (\sid => do
+        Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+        connect g node.children dest.full RetainFrame
+        let resume = isJust node.step && node.step == dest.step
+        connect g node.full dest.full (if resume then ReplaceFrame else RetainFrame))))))
 
 -- Only subtrees of a value-producing region return into a continuation.
 -- The same parent walk classifies these sites during tail lowering.
@@ -975,6 +963,7 @@ callsST g slots tailCC i f = do
               pure d
           Just arg <- lookupNatMap table x | Nothing => writeSTRef g.failed (Just "missing drop source")
           case (nd.instr, defTy arg) of
+            (InstStore, ty) => dropValue g i ty
             (op, TSum id) => do
               Just route <- lookupNatMap g.sums id | Nothing => pure ()
               -- An unpack can release fields inline instead of going
@@ -983,8 +972,8 @@ callsST g slots tailCC i f = do
               unlessST (op == InstReset ReleaseFields) (connect g i route.full RetainFrame)
             (_, ty) => dropValue g i ty
     case nd.instr of
-      InstCall _ name => call name False
-      InstTailCall _ name => call name True
+      InstCall name => call name False
+      InstTailCall name => call name True
       InstAlloc AllocCaf => whenJustST g.finalizer (\j => dropValue g j nd.ty)
       InstDrop DropFull => forEachST nd.src release
       InstDrop DropUniqueDeep => forEachST nd.src release
@@ -1309,6 +1298,12 @@ runtimeImport opts =
      then Just (opts.toolchain.runtimeDir ++ "/idris_rt.thin.o")
      else Nothing
 
+linkInputs : DriverOptions -> List String
+linkInputs opts =
+  let lib = if opts.checkedRuntime then "/libidris_rt_checked.a" else "/libidris_rt.a"
+  in map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
+     ++ [opts.toolchain.runtimeDir ++ lib] ++ maybe [] (\g => if g == "" then [] else [g]) opts.toolchain.gmpArchive
+
 ||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
 ||| incremental cache + lld everywhere (never mold).
 public export
@@ -1316,8 +1311,6 @@ linkExeArgs : DriverOptions -> List String -> String -> List String
 linkExeArgs opts progInputs builtInput =
   let tc     = opts.toolchain
       tp     = opts.target
-      rtLib  = tc.runtimeDir ++ (if opts.checkedRuntime then "/libidris_rt_checked.a" else "/libidris_rt.a")
-      gmpArg = maybe [] (\g => if g == "" then [] else [g]) tc.gmpArchive
       ltoLvl = if opts.optimize then "3" else "0"
       ltoArg = if opts.enableLto
                  then [ "-flto=thin"
@@ -1338,10 +1331,7 @@ linkExeArgs opts progInputs builtInput =
      ++ [cpuFlagsForTarget tp]
      ++ progInputs
      ++ [builtInput]
-     ++ map (.archive) opts.imports
-     ++ maybe [] pure (runtimeImport opts)
-     ++ [rtLib]
-     ++ gmpArg
+     ++ linkInputs opts
      ++ executableLayoutArgs tp
      ++ ["-o", opts.outputPath]
 
@@ -1351,7 +1341,6 @@ public export
 record EmittedShard where
   constructor MkEmittedShard
   shardIdx : Nat
-  fnNames  : List String
   llvmIr   : String
 
 hexNibble32 : Bits32 -> Char
@@ -1393,21 +1382,8 @@ mixStr128 h s = foldl (\acc, ch => mixWord128 acc (cast (ord ch))) (mixWord128 h
 hash128Hex : Hash128 -> String
 hash128Hex (MkHash128 a b c d) = hexBits32 a ++ hexBits32 b ++ hexBits32 c ++ hexBits32 d
 
-||| Serialize a `StackReport` with explicit start/end framing so a concurrent
-||| partial write can never be misread as valid cached metadata.
-public export
-formatStackSidecar : StackReport -> String
-formatStackSidecar r =
-  "v2 " ++ show r.maxFrameBytes ++ " " ++ show r.maxStackBytes ++ " end\n"
-
-public export
-parseStackSidecar : String -> Maybe StackReport
-parseStackSidecar txt =
-  case words (trim txt) of
-    ["v2", mfStr, msStr, "end"] => MkStackReport <$> parseDecNat mfStr <*> parseDecNat msStr
-    _ => Nothing
-
-||| Serialize per-CGU function frame sizes with explicit `v1`/`end` framing.
+-- Frame sizes are evidence about a complete backend invocation.
+-- Changes to a callee can change the frame in an unchanged importer.
 public export
 formatFrameMapSidecar : List (String, Nat) -> String
 formatFrameMapSidecar entries =
@@ -1424,20 +1400,12 @@ parseFrameMapSidecar txt =
     go [] _ = Nothing
     go (ln :: rs) acc =
       let t = trim ln
-      in if t == "end" then Just acc
+      in if t == "end" then (if isNil rs then Just acc else Nothing)
          else case words t of
            [nm, szStr] => case parseDecNat szStr of
                             Just sz => go rs (insertMaxStr nm sz acc)
                             Nothing => Nothing
            _ => Nothing
-
-mergeAbsentFrames : StrMap Nat -> StrMap Nat -> StrMap Nat
-mergeAbsentFrames fresh cached =
-  foldl (\acc, (k, v) =>
-           case smLookup k acc of
-             Just _  => acc
-             Nothing => smInsert k v acc)
-        fresh (smEntries cached)
 
 -- 7. IO Pipeline Execution (cleanly isolated at boundary)
 
@@ -1482,7 +1450,6 @@ runStep label = runCommand label Nothing
 record CguWork where
   constructor MkCguWork
   shardIdx  : Nat
-  fnNames   : List String
   rawLl     : String
   activeOut : String
   warnLog   : String
@@ -1491,7 +1458,7 @@ record CguWork where
 mkCguWork : String -> EmittedShard -> CguWork
 mkCguWork baseTmp sh =
   let pfx = baseTmp ++ ".cgu" ++ show sh.shardIdx
-  in MkCguWork sh.shardIdx sh.fnNames
+  in MkCguWork sh.shardIdx
        (pfx ++ ".ll")
        (pfx ++ ".o")
        (pfx ++ ".warn.log")
@@ -1525,7 +1492,7 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v2") tp.hw.triple
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v3") tp.hw.triple
             h1 = mixStr128 h0 tp.hw.cpuOrArch
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
@@ -1534,7 +1501,7 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
             base = mixWord128 h3 (cast tp.redZoneBytes)
             seed = if isNil opts.imports then base else
                      mixWord128 (mixWord128 base (cast opts.reactor.depth)) (cast opts.reactor.largest)
-            inputs = map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
+            inputs = (opts.toolchain.llvmDir ++ "/../provenance.json") :: linkInputs opts
         in FromSeed (hash128Hex seed) inputs
       else NoFingerprints
 
@@ -1567,21 +1534,13 @@ collectCguStackFrames jobs = go smEmpty (concatMap (\j => j.first :: j.rest) job
           | Left err => pure (Left err)
         go (mergeFrameSizes acc frames) steps
 
-covering
-loadStackSidecar : String -> String -> IO (Maybe StackReport)
-loadStackSidecar cacheDir wholeHex = do
-  let path = cacheDir ++ "/idris-stack-" ++ wholeHex ++ ".txt"
-  Right txt <- readFile path | Left _ => pure Nothing
-  pure (parseStackSidecar txt)
-
--- A ThinLTO hit produces no frame diagnostics. Both links and the stack
--- reports therefore share one directory per target and imported runtime.
+-- A partial ThinLTO hit emits no warning for reused code. Only a complete
+-- prior measurement of these inputs allows reads from the linker cache.
 record LinkCache where
-  constructor MkLinkCache
+  constructor Evidence
   directory : String
-  wholeHex : String
-  cguHashes : List (CguWork, String)
-  report : Maybe StackReport
+  sidecar : String
+  measured : Maybe (StrMap Nat)
 
 covering
 prepareLinkCache : DriverOptions -> List CguWork -> List String -> IO (Either String (Maybe LinkCache))
@@ -1592,68 +1551,27 @@ prepareLinkCache opts works keys = case (opts.ltoCacheDir, keys) of
     True <- pure (root /= "" && length works == length hashes && all valid keys)
       | False => pure (Left "invalid or incomplete codegen fingerprints")
     let dir = root ++ "/" ++ seed
+        file = "llvmcache-idris-" ++ key
     ensureDirExists dir
-    cached <- loadStackSidecar dir key
-    pure (Right (Just (MkLinkCache dir key (zip works hashes) cached)))
+    txt <- readFile (dir ++ "/" ++ file)
+    let cached = either (const Nothing) parseFrameMapSidecar txt
+    pure (Right (Just (Evidence dir file cached)))
   _ => pure (Left "unexpected compiler job result")
   where
     valid : String -> Bool
     valid value = length value == 32 && all (\c => isDigit c || (c >= 'a' && c <= 'f')) (unpack value)
 
+-- Fresh codegen uses the caller's empty working directory. LLD imports
+-- never depend on the bound because the bound is an ordinary data object.
 covering
-saveStackSidecar : String -> String -> StackReport -> IO ()
-saveStackSidecar cacheDir wholeHex report = do
-  let path = cacheDir ++ "/idris-stack-" ++ wholeHex ++ ".txt"
-  already <- exists path
-  if already
-    then pure ()
-    else ignore (writeFile path (formatStackSidecar report))
-
-covering
-mergeCachedCguFrames : String -> List (CguWork, String) -> StrMap Nat -> IO (StrMap Nat)
-mergeCachedCguFrames _ [] acc = pure acc
-mergeCachedCguFrames cacheDir ((_, cguHex) :: rest) acc = do
-  let path = cacheDir ++ "/idris-cgu-" ++ cguHex ++ ".txt"
-  Right txt <- readFile path | Left _ => mergeCachedCguFrames cacheDir rest acc
-  let acc' = case parseFrameMapSidecar txt of
-               Just cached => mergeAbsentFrames acc cached
-               Nothing     => acc
-  mergeCachedCguFrames cacheDir rest acc'
-
-buildLeafShardOwnerMap : List CguWork -> StrMap Nat
-buildLeafShardOwnerMap ws =
-  foldl (\m, w =>
-           if w.shardIdx == 0 then m
-           else foldl (\m', nm => smInsert nm w.shardIdx m') m w.fnNames)
-        smEmpty ws
-
-covering
-saveCguFrameSidecars : String -> List (CguWork, String) -> StrMap Nat -> IO ()
-saveCguFrameSidecars cacheDir pairs freshFrames =
-  let entries = smEntries freshFrames
-  in if isNil entries then pure ()
-     else
-       let leafOwner = buildLeafShardOwnerMap (map Builtin.fst pairs)
-       in go leafOwner entries pairs
-  where
-    shardEntriesFor : StrMap Nat -> Nat -> List (String, Nat) -> List (String, Nat)
-    shardEntriesFor leafOwner sid es =
-      filter (\(nm, _) => fromMaybe 0 (smLookup nm leafOwner) == sid) es
-
-    covering
-    go : StrMap Nat -> List (String, Nat) -> List (CguWork, String) -> IO ()
-    go _ _ [] = pure ()
-    go leafOwner es ((w, cguHex) :: rest) = do
-      let mine = shardEntriesFor leafOwner w.shardIdx es
-      if isNil mine
-        then go leafOwner es rest
-        else do
-          let path = cacheDir ++ "/idris-cgu-" ++ cguHex ++ ".txt"
-          already <- exists path
-          if already
-            then pure ()
-            else ignore (writeFile path (formatFrameMapSidecar mine))
-          go leafOwner es rest
+publishFrames : String -> LinkCache -> StrMap Nat -> IO ()
+publishFrames dir cache frames = do
+  Right () <- writeFile (dir ++ "/" ++ cache.sidecar) (formatFrameMapSidecar (smEntries frames))
+    | Left _ => pure ()
+  Right names <- listDir dir | Left _ => pure ()
+  let files = map (\nm => dir ++ "/" ++ nm) (filter (isPrefixOf "llvmcache-") names)
+  unless (isNil files) $
+    ignore (runStep "populate linker cache" (["/bin/mv", "-f", "--"] ++ files ++ [cache.directory ++ "/"]))
 
 -- Object and assembly output have the same import obligations as a linked
 -- executable. A wait can poll a child in another package. Closed, acyclic
@@ -1745,8 +1663,9 @@ compileWasm plan ir opts out tmp = do
 
 covering
 compileShards : StackPlan -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
-compileShards plan shards opts baseTmp = do
-  let tc       = opts.toolchain
+compileShards plan shards opts dir = do
+  let baseTmp  = dir ++ "/module"
+      tc       = opts.toolchain
       tp       = opts.target
       outPath  = if opts.outputPath == ""
                    then case opts.emit of
@@ -1773,68 +1692,39 @@ compileShards plan shards opts baseTmp = do
           cguOuts = map (.activeOut) works
       if opts.enableLto
         then do
-          -- Start with target call slots and imported frame contracts. LLVM
-          -- supplies local frame sizes when the native objects are written.
-          let staticReport = nativeStack opts plan smEmpty
-              staticPlan   = builtStackPlan tp staticReport.maxStackBytes staticReport.maxFrameBytes
-              initBuiltIr  = emitProgramBuiltIR tp progName staticReport.maxStackBytes staticReport.maxFrameBytes
-          Right () <- writeFile builtLl initBuiltIr
+          let built = \r => emitProgramBuiltIR tp progName r.maxStackBytes r.maxFrameBytes
+              bounds = \r => builtStackPlan tp r.maxStackBytes r.maxFrameBytes
+              object = emitObjArgs tc tp False builtLl builtObj
+              update = \r => do
+                Right () <- writeFile builtLl (built r)
+                  | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
+                runStep "clang(built.o)" object
+          let initial = nativeStack opts plan smEmpty
+          Right () <- writeFile builtLl (built initial)
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-          let builtJob = MkParallelJob "built.o" builtErr Nothing
-                           (Invoke (optThinBcArgs tc tp builtLl builtObj) Together) []
-              jobs     = map (buildCguJob opts') works ++ [builtJob]
-          Right keys <- runParallelJobs opts' jobs
-            | Left err => pure (Left err)
-          -- Optional bounded incremental ThinLTO cache + stack-report sidecar.
+          let jobs = map (buildCguJob opts') works ++
+                     [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
+          Right keys <- runParallelJobs opts' jobs | Left err => pure (Left err)
           Right cache <- prepareLinkCache opts' works keys | Left err => pure (Left err)
-          let linkOpts = { ltoCacheDir := map (.directory) cache } opts'
-              link = linkExeArgs linkOpts cguOuts builtObj
-              cached = cache >>= (.report)
-          -- If a cached stack report already knows a larger stack/frame bound
-          -- than the initial floor, update `built.o` before the single link.
-          let preReport = fromMaybe staticReport cached
-              prePlan   = builtStackPlan tp preReport.maxStackBytes preReport.maxFrameBytes
-          preBuiltRes <-
-            if prePlan /= staticPlan
-              then do
-                let preBuiltIr = emitProgramBuiltIR tp progName preReport.maxStackBytes preReport.maxFrameBytes
-                Right () <- writeFile builtLl preBuiltIr
-                  | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-                runStep "opt(built.o)" (optThinBcArgs tc tp builtLl builtObj)
-              else pure (Right "")
-          Right _ <- pure preBuiltRes
+          let prior = cache >>= (.measured)
+              before = maybe initial (nativeStack opts plan) prior
+              paths = map (\c => maybe dir (const c.directory) c.measured) cache
+              link = linkExeArgs ({ ltoCacheDir := paths } opts') cguOuts builtObj
+          Right _ <- (if bounds before == bounds initial then pure (Right "") else update before)
             | Left err => pure (Left err)
-          -- Single-pass parallel ThinLTO link; `lld` emits exact post-ThinLTO
-          -- `warn-stack-size` diagnostics straight to stderr for every compiled CGU.
-          Right linkOut <- runStep "clang(thinlto+lld)" link
+          Right log <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
+          let frames = mergeFrameSizes (fromMaybe smEmpty prior) (parseWarnStackSizes log)
+              final = nativeStack opts plan frames
+          Right () <- (if bounds before == bounds final then pure (Right ()) else do
+                         Right _ <- update final | Left err => pure (Left err)
+                         Right again <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
+                         let actual = nativeStack opts plan (mergeFrameSizes frames (parseWarnStackSizes again))
+                         pure (if bounds actual == bounds final then Right () else Left "stack plan changed while linking"))
             | Left err => pure (Left err)
-          finalReport <- case cached of
-            Just cachedRep => pure cachedRep
-            _ => do
-              let freshFrames = parseWarnStackSizes linkOut
-              mergedFrames <- case cache of
-                Just c => mergeCachedCguFrames c.directory c.cguHashes freshFrames
-                _ => pure freshFrames
-              let rep = nativeStack opts plan mergedFrames
-              case cache of
-                Just c => do
-                  saveStackSidecar c.directory c.wholeHex rep
-                  saveCguFrameSidecars c.directory c.cguHashes freshFrames
-                _ => pure ()
-              pure rep
-          let finalPlan = builtStackPlan tp finalReport.maxStackBytes finalReport.maxFrameBytes
-          relinkRes <-
-            if finalPlan /= prePlan
-              then do
-                let finalBuiltIr = emitProgramBuiltIR tp progName finalReport.maxStackBytes finalReport.maxFrameBytes
-                Right () <- writeFile builtLl finalBuiltIr
-                  | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
-                Right _ <- runStep "opt(built.o)" (optThinBcArgs tc tp builtLl builtObj)
-                  | Left err => pure (Left err)
-                -- Re-link hits 100% of CGU entries in `lld`'s ThinLTO cache.
-                runStep "clang(thinlto+lld)" link
-              else pure (Right "")
-          pure (MkDriverResult outPath finalReport <$ relinkRes)
+          case cache of
+            Just c => when (isNothing c.measured) (publishFrames dir c frames)
+            Nothing => pure ()
+          pure (Right (MkDriverResult outPath final))
         else do
           let jobs = map (buildCguJob opts') works
           Right [] <- runParallelJobs opts' jobs
@@ -1868,16 +1758,16 @@ taggedEntitlements =
 
 covering
 taggedExecutable : StackPlan -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
-taggedExecutable plan shards opts tmp = do
+taggedExecutable plan shards opts dir = do
   let dest = if opts.outputPath == "" then "a.out" else opts.outputPath
       name = if opts.programName == "" then basenameOf dest else opts.programName
-      image = tmp ++ ".image"
-      plist = tmp ++ ".plist"
+      image = dir ++ "/module.image"
+      plist = dir ++ "/module.plist"
       staged = { outputPath := image, programName := name } opts
   Left _ <- openDir dest
     | Right dir => do closeDir dir
                       pure (Left ("output is a directory: " ++ dest))
-  Right result <- compileShards plan shards staged tmp | Left err => pure (Left err)
+  Right result <- compileShards plan shards staged dir | Left err => pure (Left err)
   Right () <- writeFile plist taggedEntitlements | Left err => pure (Left (show err))
   Right _ <- runStep "sign tagged executable" ["/usr/bin/codesign", "--force", "--sign", "-",
                  "--timestamp=none", "--options", "runtime", "--entitlements", plist, image]
@@ -1899,10 +1789,9 @@ runLlvmPipeline mod jobs shards opts = do
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
-  let tmp = dir ++ "/module"
   result <- if opts.emit == EmitExe && taggedMac opts.target.targetId
-               then taggedExecutable plan shards opts tmp
-               else compileShards plan shards opts tmp
+               then taggedExecutable plan shards opts dir
+               else compileShards plan shards opts dir
   unless opts.keepTemps $ do
     Right files <- listDir dir
       | Left _ => pure ()

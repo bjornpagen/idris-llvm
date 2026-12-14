@@ -28,15 +28,12 @@ record Family (0 s : Type) where
   constructor Group
   sid : Nat
   answer : Ty
-  entry : Nat
-  sites : STVec s Nat
+  sites : STVec s LambdaSite
 
 record Registry (0 s : Type) where
   constructor RegistryOf
   base : Nat
-  first : Nat
   groups : STRef s (List (Ty, Family s))
-  allSites : STVec s LambdaSite
   sources : STTable s (OrigST s)
   staticCells : Bool
 
@@ -49,7 +46,7 @@ intern reg ty = do
   Nothing <- pure (lookup ty rows) | Just f => pure f
   let i = length rows
   fs <- newSTVec 4
-  let f = Group (reg.base + i) ty (reg.first + i + i) fs
+  let f = Group (reg.base + i) ty fs
   writeSTRef reg.groups ((ty,f) :: rows)
   pure f
 
@@ -80,11 +77,10 @@ replace reg edit n = do
       Just ty <- closeType (closing reg) a | _ => pure Nothing
       family <- intern reg ty
       let sid = family.sid
-      i <- lenSTVec reg.allSites
-      cid <- map (2 +) (pushSTVec family.sites i)
+      cid <- map (2 +) (lenSTVec family.sites)
       depth <- regionDepthST edit.limit edit.regions r
-      let name = "__idris_suspend_" ++ show i
-      _ <- pushSTVec reg.allSites (MkLambdaSite edit.source sid depth cid i u r name (map argSpec body.args))
+      let name = "__idris_suspend_" ++ show edit.source ++ "_" ++ show u
+      _ <- pushSTVec family.sites (MkLambdaSite edit.source sid depth cid u r name (map argSpec body.args))
       v <- readSTRef edit.fresh
       writeSTRef edit.fresh (S v)
       ifST (isNil caps) (do
@@ -105,7 +101,7 @@ replace reg edit n = do
       _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
       _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
       insertST edit.before u [v,t,g]
-      pure (Just (mkStmtNode u ty h [ref,v] (InstCall family.entry (forceName family.sid))).node)
+      pure (Just (mkStmtNode u ty h [ref,v] (InstCall (forceName family.sid))).node)
     _ => do
       Just ty <- closeType (closing reg) n.ty | _ => pure Nothing
       pure (Just ({ty := ty} n))
@@ -148,7 +144,7 @@ entryPoint f dispatch =
               , (mkTermNode 5 TUnit 1 [4] InstReturn).node
               , (mkPureNode 6 state 2 [] (InstConst (CAtom f.sid 0))).node
               , (mkStmtNode 7 TUnit 2 [0,6] InstStore).node
-              , (mkStmtNode 8 answer 2 [1] (InstCall dispatch.dispatchFnIdx dispatch.dispatchName)).node
+              , (mkStmtNode 8 answer 2 [1] (InstCall dispatch.dispatchName)).node
               , (mkStmtNode 9 state 2 [8] (InstCon f.sid 1 FreshCell)).node
               , (mkStmtNode 10 TUnit 2 [0,9] InstStore).node
               , (mkTermNode 11 TUnit 2 [8] InstReturn).node ]
@@ -162,40 +158,30 @@ entryPoint f dispatch =
 finish : Registry s -> List FnGraph -> List (Nat, List (List Ty)) -> String -> ST s (Either String UIRModule)
 finish reg originals sums main = do
   families <- map (map snd . reverse) (readSTRef reg.groups)
-  sites <- toListSTVec reg.allSites
-  let start = reg.first + 2 * length families
-  table <- newSTTable (length sites)
-  forEachST (indexFrom 0 sites) (\(i,site) => insertST table i ({liftedFnIdx := start + i} site))
-  lifted <- newSTTable (length sites)
+  entries <- mapListST (\f => do
+    arms <- toListSTVec f.sites
+    let sig = MkResolvedClosSig [] f.answer False
+    pure (f, MkResolvedFamily f.sid f.sid ("__idris_resume_" ++ show f.sid) sig arms)) families
   rmap <- newSTTable 32
   nmap <- newSTTable 64
   todo <- newSTVec 32
   regs <- newSTVec 32
   nodes <- newSTVec 64
-  Just _ <- mapStrictST (\i => do
-    Just site <- lookupST table i | _ => pure Nothing
+  let sites = concatMap (\(f, fam) => map (\site => (site, f.answer)) fam.sites) entries
+  Just impl <- mapStrictST (\(site, answer) => do
     Just src <- lookupST reg.sources site.fnIdx | _ => pure Nothing
-    Just fam <- pure (find (\g => g.sid == site.closId) families) | _ => pure Nothing
-    Right fn <- extractBodyST src site fam.answer rmap nmap todo regs nodes | _ => pure Nothing
-    insertST lifted i fn
-    pure (Just ())) (sortLiftOrder sites)
+    Right fn <- extractBodyST src site answer rmap nmap todo regs nodes | _ => pure Nothing
+    pure (Just fn)) (sortBy (\a, b => compareSites (fst a) (fst b)) sites)
     | Nothing => pure (Left "incomplete suspension body relocation")
-  Just impl <- mapStrictST (\(i,_) => lookupST lifted i) (indexFrom 0 sites)
-    | Nothing => pure (Left "missing suspension body")
   Just fs <- mapStrictST (\(i,fg) => do
     Just src <- lookupST reg.sources i | Nothing => pure (Just fg)
     Right out <- finalizeOrigST src | _ => pure Nothing
     pure (Just out)) (indexFrom 0 originals)
     | Nothing => pure (Left "a suspension still references a detached body")
-  Just groups <- mapStrictST (\f => do
-    ids <- toListSTVec f.sites
-    Just arms <- mapStrictST (lookupST table) ids | _ => pure Nothing
-    let shapes = map (map fst . capParams) arms
-    let sig = MkResolvedClosSig [] f.answer False
-        call = MkResolvedFamily f.sid f.sid (S f.entry) ("__idris_resume_" ++ show f.sid) sig ids
-    body <- buildDispatcherST call arms
-    pure (Just ((f.sid, [] :: [f.answer] :: shapes), [entryPoint f call, body]))) families
-    | Nothing => pure (Left "incomplete suspension family")
+  groups <- mapListST (\(f, call) => do
+    let shapes = map (map fst . capParams) call.sites
+    body <- buildDispatcherST call
+    pure ((f.sid, [] :: [f.answer] :: shapes), [entryPoint f call, body])) entries
   pure (Right (MkUIRModule main (sums ++ map fst groups) (fs ++ concatMap snd groups ++ impl)))
 
 export
@@ -203,9 +189,8 @@ closeSuspensions : Bool -> UIRModule -> Either String UIRModule
 closeSuspensions statics m = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
-  sites <- newSTVec 16
   sources <- newSTTable (length m.fns)
-  let reg = RegistryOf top (length m.fns) groups sites sources statics
+  let reg = RegistryOf top groups sources statics
   Just sums <- mapStrictST (closeSum (closing reg)) m.sums
     | _ => pure (Left "unresolved closure in suspension layout")
   Just fns <- mapStrictST (prepare reg) (indexFrom 0 m.fns)

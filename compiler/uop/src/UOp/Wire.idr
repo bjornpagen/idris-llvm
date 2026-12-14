@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 9
+wireVersion = 10
 
 public export
 uirMagic : List Bits8
@@ -524,8 +524,8 @@ encodeFields (InstAlu a)            = encodeAluOp a
 encodeFields (InstCast c)           = [castOpCode c]
 encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: encodeLoc l
 encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
-encodeFields (InstCall i nm)        = encodeNat i ++ encodeString nm
-encodeFields (InstTailCall i nm)        = encodeNat i ++ encodeString nm
+encodeFields (InstCall nm)          = encodeString nm
+encodeFields (InstTailCall nm)      = encodeString nm
 encodeFields (InstExtCall i nm)      = encodeNat i ++ encodeString nm
 encodeFields (InstJump r)           = encodeNat r
 encodeFields (InstSwitch arms d)    = encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
@@ -578,8 +578,8 @@ decodeFields t op rest = case op of
       bindE (decodeTag "crash" crashCauseFromCode rest) $ \(c, r1) =>
       bindE (decodeLoc r1) $ \(l, r2) =>
       Right (InstCrash c l, r2)
-    OpCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstCall i nm, r2)
-    OpTailCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstTailCall i nm, r2)
+    OpCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstCall nm, r1)
+    OpTailCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstTailCall nm, r1)
     OpExtCall => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (InstExtCall i nm, r2)
     OpJump => bindE (decodeNat rest) $ \(r, r1) => Right (InstJump r, r1)
     OpSwitch =>
@@ -776,9 +776,19 @@ decodeModule bytes =
     [] => Right (MkUIRModule entry sums fns)
     _  => Left "trailing bytes after UIRModule"
 
--- Validated boundary decoders: parse untrusted wire bytes and verify all
--- structural, phase, dominance, closure-signature, and type invariants once
--- at the boundary before graphs enter trusted middle-end/emitter clients.
+||| Linkage certifies the exact signatures and graph list. Entry selection
+||| is specific to an executable or library and is checked by admitSource.
+public export
+record VerifiedModule (0 ph : Phase) (0 imports : RustRegistry) where
+  constructor MkVerifiedModule
+  mod : UIRModule
+  0 linked : LinkedProof ph imports mod.sums mod.fns
+
+export
+verifyModule : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (VerifiedModule ph imports)
+verifyModule ph imports m = do
+  ok <- checkLinked ph imports m.sums m.fns
+  Right (MkVerifiedModule m ok)
 
 public export
 decodeVerifiedFn : Phase -> TypeEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
@@ -788,17 +798,54 @@ decodeVerifiedFn ph tenv sigs bs =
     Left err => Left (show err)
     Right vf => Right vf
 
-||| Cross-function closure-family consistency check over all functions in a
-||| `UIRModule` (merges `closId` arg types, return type, and explicit-param
-||| `OwnershipMode` compatibility across `m.fns`).
-public export
-verifyModuleClosures : UIRModule -> Either VerifyError ()
-verifyModuleClosures m = verifyFnClosures m.fns
+export
+decodeVerifiedModule : (ph : Phase) -> (imports : RustRegistry) -> List Bits8 ->
+                       Either String (VerifiedModule ph imports)
+decodeVerifiedModule ph imports bs = do
+  m <- decodeModule bs
+  Right checked <- pure (verifyModule ph imports m) | Left e => Left (show e)
+  Right checked
 
 public export
-decodeVerifiedModule : Phase -> List Bits8 -> Either String (UIRModule, List VerifiedFn)
-decodeVerifiedModule ph bs = do
-  m <- decodeModule bs
-  case checkLinked ph noImports m.sums m.fns of
-    Left err => Left (show err)
-    Right ok => Right (m, verifiedGraphs ph m.fns ok)
+data Product = ProgramImage | LibraryImage (List Bits8)
+
+||| Only programs enter through a nullary call. Libraries keep the parameter
+||| and result types of the first export, checked against the ABI at emission.
+export
+imageEntry : Product -> String -> (a -> List (Ty, OwnershipMode)) -> Maybe a -> Either String a
+imageEntry _ "" _ _ = Left "missing entry name"
+imageEntry _ name _ Nothing = Left ("missing entry function @" ++ name)
+imageEntry ProgramImage name params (Just fn) =
+  case params fn of
+    [] => Right fn
+    _ => Left ("program entry @" ++ name ++ " requires arguments")
+imageEntry (LibraryImage _) _ _ (Just fn) = Right fn
+
+||| Both lowering and replay use the actual import registry and the same
+||| function index for resolving the entry, calls and closure families.
+export
+data SourceGraph : (0 imports : RustRegistry) -> Type where
+  Admitted : Product -> String -> VerifiedModule PhPreDefunc imports -> SourceGraph imports
+
+export
+(.product) : SourceGraph imports -> Product
+(.product) (Admitted p _ _) = p
+
+export
+(.origin) : SourceGraph imports -> String
+(.origin) (Admitted _ name _) = name
+
+export
+(.input) : SourceGraph imports -> VerifiedModule PhPreDefunc imports
+(.input) (Admitted _ _ m) = m
+
+export
+admitSource : (imports : RustRegistry) -> Product -> String -> UIRModule ->
+              Either String (SourceGraph imports)
+admitSource imports product source m with (moduleVerifyIndex imports m.sums m.fns) proof indexed
+  _ | Left e = Left (show e)
+  _ | Right ix = do
+    _ <- imageEntry product m.entryName (.params) (signatureAt ix m.entryName)
+    Right linked <- pure (checkIndexed PhPreDefunc imports m.sums m.fns ix indexed)
+      | Left e => Left (show e)
+    Right (Admitted product source (MkVerifiedModule m linked))

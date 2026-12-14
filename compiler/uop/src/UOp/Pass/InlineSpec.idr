@@ -70,8 +70,8 @@ observe : String -> Nat -> UOpId -> Nat -> Observation -> UOpNode -> Observation
 observe _ _ _ _ Intact _ = Intact
 observe owner k p sid prior n =
   case n.instr of
-    InstCall _ name => edge name
-    InstTailCall _ name => edge name
+    InstCall name => edge name
+    InstTailCall name => edge name
     InstTag => if n.src == [p] then readParts else prior
     InstField s _ _ => if s == sid && n.src == [p] then readParts else other
     _ => other
@@ -175,7 +175,7 @@ observesParts st slot cid fields site = do
   True <- pure (s == slot.sumId && mode /= Unique) | False => pure False
   Just arm <- pure (case (info.switchInput, sw.instr) of
     (TagOf i, InstSwitch arms fall) => if i == k then Just (dispatch (cast cid) arms fall) else Nothing
-    (OtherSwitch, InstTailCall _ _) => if slot.mode == Borrow && length f.regions == 1 then Just f.root else Nothing
+    (OtherSwitch, InstTailCall _) => if slot.mode == Borrow && length f.regions == 1 then Just f.root else Nothing
     _ => Nothing) | Nothing => pure False
   Just plan <- canPeelArmST f arm k s cid fields (site.op == OpCall) True
     | Nothing => pure False
@@ -252,7 +252,7 @@ request st cal args = do
 -- is no body to inline and no expression to move across the transfer.
 tailResult : Planner s -> UOpNode -> Maybe UOpNode
 tailResult st site = do
-  InstTailCall _ name <- pure site.instr | _ => Nothing
+  InstTailCall name <- pure site.instr | _ => Nothing
   Just (_, g) <- pure (SM.lookup name st.originals) | Nothing => Nothing
   [r] <- pure g.regions | _ => Nothing
   [v] <- pure r.stmts | _ => Nothing
@@ -345,7 +345,7 @@ fused st cal site args tr = do
       writeSTRef st.routes (SM.insert key fresh known)
       pure fresh) | Nothing => pure Nothing
   modifySTRef st.stats (\a => { dispatchesFused $= S } a)
-  pure (Just (retargetCall site route.target.index route.target.name (tr.term.src ++ actuals extra), route.next))
+  pure (Just (retargetCall site route.target.name (tr.term.src ++ actuals extra), route.next))
 
 -- Consume only the adjacent, single-use producers in the original region.
 -- Each transfer removes one statement. Generated code is never scanned

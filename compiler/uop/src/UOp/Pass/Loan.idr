@@ -44,7 +44,7 @@ seed m source result f = do
   sel <- at xs
   let MkUOpNode _ (TSum seq) _ [arg] (InstField owner 0 _) = sel | _ => Nothing
   Just [[], [_, TSum next]] <- pure (lookup seq m.sums) | _ => Nothing
-  MkUOpNode _ _ _ args (InstTailCall _ name) <- at root.term | _ => Nothing
+  MkUOpNode _ _ _ args (InstTailCall name) <- at root.term | _ => Nothing
   let z :: _ = args | _ => Nothing
   _ <- guard (owner == source && arg == x && seq == next &&
               args == map (const z) fields ++ [xs])

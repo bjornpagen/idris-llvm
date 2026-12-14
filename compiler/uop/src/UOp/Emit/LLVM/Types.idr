@@ -601,6 +601,7 @@ record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) whe
   constructor MkSharedModMeta
   sumTbl      : STNatMap s SumLayoutInfo
   sumCap      : Nat
+  steps       : STNatMap s Nat
   unsizedCells : STNatMap s (UnsizedCells s)
   fnSigsByIdx : STVec s FnEmitSig
   fnSigByName : StrMap FnEmitSig
@@ -626,7 +627,19 @@ newSharedModMeta uir lays opts = do
           insertNatMap unsized sid (ReusedCtors cs)
     InstAlloc _ => case nd.ty of TSum sid => insertNatMap unsized sid RawSum; _ => pure ()
     _ => pure ()))
-  pure (MkSharedModMeta sumTbl sumCap unsized fnSigsByIdx fnSigByName scratch)
+  steps <- newSTNatMap sumCap
+  pure (MkSharedModMeta sumTbl sumCap steps unsized fnSigsByIdx fnSigByName scratch)
+
+-- Resolve the entire plan before the first shard can import a release.
+-- A recursive group owns one entry per sum, with initial depth zero.
+export
+indexSteps : STNatMap s Nat -> List ReleaseGroup -> ST s ()
+indexSteps steps groups = forEachST groups (\g =>
+  whenJustST g.stepGroup (\c => forEachST g.members (\si => insertNatMap steps si.sumId c)))
+
+export
+indexShards : SharedModMeta s wire lays -> List CguShard -> ST s ()
+indexShards meta units = forEachST units (indexSteps meta.steps . releases)
 
 public export
 newModCtxFromShared : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions ->
@@ -643,7 +656,6 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   atomPool <- newSTNatMap 16
   sumReleaseKnown <- newSTBitSet shared.sumCap
   sumReleaseChildDone <- newSTBitSet shared.sumCap
-  sumSccGroup <- newSTNatMap shared.sumCap
   cafGlobals <- newSTRef (smEmpty, [])
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
@@ -655,7 +667,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   pure (MkModCtx uir lays jobs opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
-          sumReleaseKnown sumReleaseChildDone sumSccGroup
+          sumReleaseKnown sumReleaseChildDone shared.steps
           cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
           uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
 

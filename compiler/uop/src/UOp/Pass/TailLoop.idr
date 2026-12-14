@@ -298,8 +298,8 @@ forEachCallST fg visit = do
         map Just (computeFnRetRgnsST regions fg.regions cap))
     (pure Nothing)
   forEachST fg.nodes (\n => case n.instr of
-    InstCall _ name => visit name False
-    InstTailCall _ name => case returning of
+    InstCall name => visit name False
+    InstTailCall name => case returning of
       Nothing => visit name True
       Just exits => testBitST exits n.home >>= visit name
     _ => pure ())
@@ -409,10 +409,10 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
                 resId <- finishVal rid v False
                 mTn <- lookupNodeST arena rn.term
                 whenJustST mTn (\tn => putNodeST arena ({ src := [resId] } tn))
-              (InstTailCall cid nm, tcSrc) =>
+              (InstTailCall nm, tcSrc) =>
                 ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall cid nm)
+                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall nm)
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
@@ -633,7 +633,7 @@ lowerSelfTailLoopInFn fg0 =
       bad <- readSTRef hasNonTailRef
       unlessST bad $
         case nd.instr of
-          InstCall _ nm =>
+          InstCall nm =>
             whenST (nm == fg0.fnName) $ do
               fr <- testBitST fnRetBS nd.home
               whenST fr (writeSTRef hasNonTailRef True)
@@ -647,7 +647,7 @@ lowerSelfTailLoopInFn fg0 =
           mTn <- lookupNodeST arena rn.term
           whenJustST mTn (\tn =>
             case tn.instr of
-              InstTailCall _ nm =>
+              InstTailCall nm =>
                 whenST (nm == fg0.fnName && length tn.src == paramLen)
                   (do _ <- pushSTVec selfTailVec rn.rgnId; pure ())
               _ => pure ()))

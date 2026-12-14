@@ -55,24 +55,20 @@ readBinaryFile path = do
   bs <- readBufBytes buf (sz - 1) []
   pure (Right bs)
 
-public export
-data Product = ProgramImage | LibraryImage (List Bits8)
+export
+targetProduct : TargetProfile -> SourceProduct
+targetProduct tp = case tp.arch of
+  ArchWasm64 => PublicLibrary
+  _ => MainProgram
 
-public export
-record SourceGraph where
-  constructor MkSourceGraph
-  product : Product
-  origin : String
-  graph : UIRModule
-
-request : TargetProfile -> List Bits8 -> Either String SourceGraph
-request tp bytes = case tp.arch of
-  ArchWasm64 => do
+request : TargetProfile -> (imports : RustRegistry) -> List Bits8 -> Either String (SourceGraph imports)
+request tp imports bytes = case targetProduct tp of
+  PublicLibrary => do
     (api, source, m) <- decodeLibrary tp.hw bytes
-    Right (MkSourceGraph (LibraryImage api) source m)
-  _ => do
+    admitSource imports (LibraryImage api) source m
+  MainProgram => do
     (source, m) <- decodeRequest tp.hw bytes
-    Right (MkSourceGraph ProgramImage source m)
+    admitSource imports ProgramImage source m
 
 export
 printModuleAscii : UIRModule -> String
@@ -274,7 +270,7 @@ emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
-          pure [MkEmittedShard 0 [] ir]
+          pure [MkEmittedShard 0 ir]
         ProgramImage => either failExit (pure . units) (emitLlvmShards
                           (emissionModule planned) (emissionLayouts planned) emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
@@ -301,20 +297,20 @@ emitProgram cli (MkBuildInputs tp packages imports tools) product planned = do
               Right s => putStr s
 
 export
-runModule : CompileCli -> BuildInputs -> SourceGraph -> IO ()
-runModule cli inputs (MkSourceGraph product source raw) = do
-  Right planned <- pure (runMiddleEnd inputs.profile.hw inputs.leaves raw)
+runModule : CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
+runModule cli inputs source = do
+  Right planned <- pure (runMiddleEnd inputs.profile.hw inputs.leaves source)
     | Left (ErrRefusal r) => do
-        ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
+        ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
         exitWith (ExitFailure 3)
     | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli inputs product planned
+  emitProgram cli inputs source.product planned
 
 export
 replay : CompileCli -> IO ()
 replay cli = do
   inputs <- loadInputs cli
   Right bytes <- readBinaryFile cli.inputPath | Left err => failExit err
-  Right source <- pure (request inputs.profile bytes)
+  Right source <- pure (request inputs.profile inputs.leaves bytes)
     | Left err => failExit ("decode failed: " ++ err)
   runModule cli inputs source

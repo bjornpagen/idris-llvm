@@ -50,7 +50,7 @@ record Worker where
 
 public export
 directCall : UOpNode -> Worker -> List Argument -> UOpNode
-directCall n w args = retargetCall n w.index w.name (actuals args)
+directCall n w args = retargetCall n w.name (actuals args)
 
 -- Keep each unchanged mode and slot attached to the corresponding formal.
 -- Opening a borrowed shell does not transfer ownership of its fields.
@@ -92,7 +92,7 @@ specializeST sums w f args = do
   let expand = \u => fromMaybe [u] (lookupAssoc u slots.expanded)
       change = \n => case directCallee n of
         Just name => if name == f.fnName
-                            then retargetCall n w.index w.name (concatMap expand n.src)
+                            then retargetCall n w.name (concatMap expand n.src)
                             else n
         _ => n
       entry = { args := slots.formals } (insertBindings root (slots.boxes ++ root.stmts))
@@ -125,7 +125,7 @@ routeExits w f output rest exits slot = do
         Nothing => n
         Just (result, target) =>
           let argv = take slot ids ++ actuals [result] ++ drop slot ids
-          in (mkTermNode n.nodeId TUnit n.home argv (InstTailCall target.index target.name)).node
+          in (mkTermNode n.nodeId TUnit n.home argv (InstTailCall target.name)).node
       g = MkFnGraph w.name output f.root (map change f.nodes)
                     (replaceRegion entry f.regions)
   pure (conservativeDce g)

@@ -17,36 +17,14 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-siteBefore : LambdaSite -> LambdaSite -> Bool
-siteBefore a b =
-  if a.depth /= b.depth then a.depth > b.depth
-  else if a.fnIdx /= b.fnIdx then a.fnIdx < b.fnIdx
-  else a.lamNodeId < b.lamNodeId
-
-mergeSites : List (Nat, LambdaSite) -> List (Nat, LambdaSite) -> List (Nat, LambdaSite)
-mergeSites [] ys = ys
-mergeSites xs [] = xs
-mergeSites (x :: xs) (y :: ys) =
-  if siteBefore (Builtin.snd x) (Builtin.snd y)
-    then x :: mergeSites xs (y :: ys)
-    else y :: mergeSites (x :: xs) ys
-
-mergePairs : List (List (Nat, LambdaSite)) -> List (List (Nat, LambdaSite))
-mergePairs (a :: b :: rest) = mergeSites a b :: mergePairs rest
-mergePairs xs               = xs
-
+-- Extract nested bodies before their enclosing body is detached.
 public export
-sortLiftOrder : List LambdaSite -> List Nat
-sortLiftOrder [] = []
-sortLiftOrder lams =
-  let runs = map (\x => [x]) (indexFrom 0 lams)
-  in map Builtin.fst (go (S (length runs)) runs)
-  where
-    go : Nat -> List (List (Nat, LambdaSite)) -> List (Nat, LambdaSite)
-    go _ []        = []
-    go _ [only]    = only
-    go Z (x :: _)  = x
-    go (S k) xs    = go k (mergePairs xs)
+compareSites : LambdaSite -> LambdaSite -> Ordering
+compareSites a b = case compare b.depth a.depth of
+  EQ => case compare a.fnIdx b.fnIdx of
+    EQ => compare a.lamNodeId b.lamNodeId
+    ord => ord
+  ord => ord
 
 public export
 record OrigST (0 s : Type) where
@@ -142,29 +120,20 @@ extractBodyST st site ty rMap nMap stk subRVec subNVec = do
   pure (Right (MkFnGraph site.liftedName ty root lNodes lRgns))
 
 public export
-liftOneLambdaST : Nat -> STTable s (OrigST s) -> STTable s LambdaSite -> STTable s ResolvedFamily ->
+liftOneLambdaST : STTable s (OrigST s) -> STTable s ResolvedFamily ->
                   STTable s RegionId -> STTable s UOpId -> STVec s RegionId -> STVec s RegionId ->
-                  STVec s UOpId -> Nat -> ST s (Either String FnGraph)
-liftOneLambdaST nextFnIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec siteIdx = do
-  mSite <- lookupST lamsTbl siteIdx
-  case mSite of
-    Nothing   => pure (Left ("missing lambda site #" ++ show siteIdx))
-    Just site => do
-      mSt  <- lookupST origTbl site.fnIdx
-      mFam <- lookupST famsTbl site.closId
-      case (mSt, mFam) of
-        (Just st, Just fam) => do
-          Right liftedFn <- extractBodyST st site fam.sig.retTy rMap nMap stk subRVec subNVec
-            | Left e => pure (Left e)
-          let isZeroCap = isNil site.capParams
-              bad = "missing lambda " ++ site.liftedName
-          -- Applications still use the source family until all lambdas are lifted.
-          Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
-          insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lam)
-          whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
-          insertST lamsTbl siteIdx ({ liftedFnIdx := nextFnIdx } site)
-          pure (Right liftedFn)
-        _ => pure (Left ("missing origin graph or closure family for site #" ++ show siteIdx))
+                  STVec s UOpId -> LambdaSite -> ST s (Either String FnGraph)
+liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site = do
+  let bad = "missing lambda " ++ site.liftedName
+  Just st <- lookupST origTbl site.fnIdx | _ => pure (Left bad)
+  Just fam <- lookupST famsTbl site.closId | _ => pure (Left bad)
+  Right liftedFn <- extractBodyST st site fam.sig.retTy rMap nMap stk subRVec subNVec
+    | Left e => pure (Left e)
+  let isZeroCap = isNil site.capParams
+  Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
+  insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lam)
+  whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
+  pure (Right liftedFn)
 
 public export
 finalizeOrigST : OrigST s -> ST s (Either String FnGraph)
@@ -184,8 +153,8 @@ finalizeOrigST st = do
 |||   to a `Unique` capture parameter; `Perceus.checkUniquenessPromises` (RO)
 |||   enforces exclusivity dynamically across `OpField` -> `closP`.
 public export
-buildDispatcherST : ResolvedFamily -> List LambdaSite -> ST s FnGraph
-buildDispatcherST fam sites = do
+buildDispatcherST : ResolvedFamily -> ST s FnGraph
+buildDispatcherST fam = do
   b <- newFnBuildST fam.dispatchName fam.sig.retTy
   clos <- emitArgST b (TSum fam.sumId, Owned)
   args <- mapListST (emitArgST b) fam.sig.argParams
@@ -201,18 +170,18 @@ buildDispatcherST fam sites = do
           fid <- emitFieldST b rid fam.sumId site.ctorId fi ct closP
           _ <- pushSTVec fIdsVec fid; pure ())
         fIds <- toListSTVec fIdsVec
-        tcId <- emitTailCallTermST b rid site.liftedFnIdx site.liftedName (argPs ++ fIds)
+        tcId <- emitTailCallTermST b rid site.liftedName (argPs ++ fIds)
         pure (fIds, tcId)
       finishCrashRoot : ST s FnGraph
       finishCrashRoot = do
         crId <- emitCrashTermST b 0 CrashNoClauseMatched (MkLoc "" 0 0)
         addRootRegionST b 0 rootPs [] crId
         finishFnBuildST b 0
-  case sites of
+  case fam.sites of
     [] => finishCrashRoot
     -- Only the complete singleton layout has no alternative. A single
     -- pending arm of a suspension follows the running and cached states.
-    [site@(MkLambdaSite _ _ _ 0 _ _ _ _ _)] => do
+    [site@(MkLambdaSite _ _ _ 0 _ _ _ _)] => do
       (stmts, termId) <- emitArm 0 site
       addRootRegionST b 0 rootPs stmts termId
       finishFnBuildST b 0
@@ -221,7 +190,7 @@ buildDispatcherST fam sites = do
       arms <- mapListST (\site => do
         armId <- allocRegionIdST b
         (stmts, termId) <- emitArm armId site
-        pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) sites
+        pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) fam.sites
       defId <- allocRegionIdST b
       miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
       swId <- emitSwitchTermST b 0 tagId (map (\(key,r,_,_) => (key,r)) arms) defId

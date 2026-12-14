@@ -318,7 +318,7 @@ data Region : (0 tenv : TypeEnv) ->
           (body : Region tenv sigs cenv ph joins (map Builtin.fst lParams :: loops) (map Builtin.fst lParams ++ ctx) (shiftGuardsBy (length lParams) gctx) retT) ->
           Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  SCall : {0 sig : FnSig} -> FnVar sigs sig ->
+  SCall : {0 sig : FnSig} -> (0 member : FnVar sigs sig) ->
           (fnName : String) -> {auto 0 nmOk : fnName = sig.fnName} ->
           (resTy : Ty) -> {auto 0 retOk : resTy = sig.retTy} ->
           AllVars ctx (map Builtin.fst sig.params) ->
@@ -495,7 +495,7 @@ data Region : (0 tenv : TypeEnv) ->
             (defArm : Region tenv sigs cenv ph joins loops ctx gctx retT) ->
             Region tenv sigs cenv ph joins loops ctx gctx retT
 
-  TTailCall : {0 sig : FnSig} -> FnVar sigs sig ->
+  TTailCall : {0 sig : FnSig} -> (0 member : FnVar sigs sig) ->
               (fnName : String) -> {auto 0 nmOk : fnName = sig.fnName} ->
               {auto 0 retOk : sig.retTy = retT} ->
               AllVars ctx (map Builtin.fst sig.params) ->

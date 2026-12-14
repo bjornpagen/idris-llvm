@@ -245,8 +245,8 @@ rememberResult : Origin -> FnBuilder -> FnBuilder
 rememberResult site b = remember site b.nextNode b
 
 export
-sitesFor : Nat -> FnBuilder -> Sites -> Sites
-sitesFor fn b sites = foldl (\acc, (u, site) => (fn, u, site) :: acc) sites b.origins
+sitesFor : FnBuilder -> Sites -> Sites
+sitesFor b sites = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) sites b.origins
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.
@@ -352,9 +352,8 @@ checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> String -> Either Region
 checkedCall b info ids ret kind = do
   ts <- operandTypes b ids
   let sig = MkFnSig info.mangledName info.paramTys info.retTy
-      targets = Specialized (\i => if i == info.fnIdx then Just sig else Nothing)
   either (Left . ErrBinding . show) Right
-    (checkCall targets b.nextNode info.fnIdx info.mangledName ts (Just ret) kind)
+    (checkSignature b.nextNode sig ts (Just ret) kind)
 
 terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
 terminal exit b =
@@ -369,7 +368,7 @@ terminal exit b =
       pure (mkTermNode uid TUnit home [u] (InstSwitch arms def)).node
     TailTo info args => do
       checkedCall b info args b.current.result "tail call"
-      pure (mkTermNode uid TUnit home args (InstTailCall info.fnIdx info.mangledName)).node
+      pure (mkTermNode uid TUnit home args (InstTailCall info.mangledName)).node
     CrashAt cause loc => crash cause loc []
     CrashMessage loc u => crash CrashUserMessage loc [u]
   where
@@ -594,7 +593,7 @@ export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCall loc info args b = do
   atSite loc (checkedCall b info args info.retTy "call")
-  pure (emitStmt (InstCall info.fnIdx info.mangledName) info.retTy args b)
+  pure (emitStmt (InstCall info.mangledName) info.retTy args b)
 
 emitExternal : Loc -> RustRegistry -> Nat -> String -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)

@@ -132,7 +132,7 @@ inferLambdaRetST fnRets limit nm rm rgns bodyRgn = do
                     Just rvNd => modifySTRef evRef (\ev => mergeLambdaRet ev (defTy rvNd))
                     Nothing   => writeSTRef evRef (LamRetConflict ("missing return operand v" ++ show rv))
                 _ => writeSTRef evRef (LamRetConflict ("return v" ++ show term.nodeId ++ " has >1 operand"))
-            InstTailCall _ nmS =>
+            InstTailCall nmS =>
               case smLookup nmS fnRets of
                 Just rt => modifySTRef evRef (\ev => mergeLambdaRet ev rt)
                 Nothing => writeSTRef evRef (LamRetConflict ("lambda tail-calls unknown callee @" ++ nmS))
@@ -177,8 +177,7 @@ collectPlan : UIRModule -> DefuncPlan
 collectPlan mod = runST (\s => do
   let origCnt = length mod.fns
       fnRets  = buildFnRetMap mod.fns
-  lamsVec      <- newSTVec {s} 16
-  famTbl       <- newSTTable 16
+  famTbl       <- newSTTable {s} 16
   famCntTbl    <- newSTTable 16
   closIdTbl    <- newSTTable 16
   extraErrsRef <- newSTRef (the (List (Nat, String)) [])
@@ -204,18 +203,17 @@ collectPlan mod = runST (\s => do
                 dep <- regionDepthST rLim rm bodyRgn
                 mc  <- lookupST famCntTbl cid
                 let curCtorId = fromMaybe 0 mc
-                    site = MkLambdaSite fnIdx cid dep curCtorId 0 nd.nodeId bodyRgn
+                    site = MkLambdaSite fnIdx cid dep curCtorId nd.nodeId bodyRgn
                              ("__idris_lam_" ++ show fnIdx ++ "_" ++ show nd.nodeId)
                              capPs
                     capHasUniq = any (\(_, m) => m == Unique) capPs
-                lamIdx <- pushSTVec lamsVec site
                 insertST famCntTbl cid (S curCtorId)
                 insertST closIdTbl cid ()
                 mfam <- lookupST famTbl cid
                 let fam0 = fromMaybe (defaultFamily cid) mfam
                     fam' = { contract         := observeLambdaContract fam0.contract argPs mRet
                            , hasUniqueCapture := fam0.hasUniqueCapture || capHasUniq
-                           , lambdaIndices    := lamIdx :: fam0.lambdaIndices
+                           , sites            := site :: fam0.sites
                            } fam0
                 insertST famTbl cid fam'
           InstApply => do
@@ -239,7 +237,6 @@ collectPlan mod = runST (\s => do
                             insertST famTbl cid fam'
                       other => modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " closure operand has non-closure type " ++ show other) ::)
           _ => pure ())))
-  allLams     <- toListSTVec lamsVec
   sortedPairs <- toListST closIdTbl
   extraErrs   <- map reverse (readSTRef extraErrsRef)
   let sortedIds = map Builtin.fst sortedPairs
@@ -247,6 +244,6 @@ collectPlan mod = runST (\s => do
   families <- mapListST (\(sid,cid) => do
     mfam <- lookupST famTbl cid
     let fam = fromMaybe (defaultFamily cid) mfam
-    pure ({sumId := sid, lambdaIndices := reverse fam.lambdaIndices} fam))
+    pure ({sumId := sid, sites := reverse fam.sites} fam))
     (indexFrom nextSum sortedIds)
-  pure (MkDefuncPlan origCnt allLams families extraErrs))
+  pure (MkDefuncPlan origCnt families extraErrs))

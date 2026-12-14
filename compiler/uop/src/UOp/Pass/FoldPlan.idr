@@ -46,7 +46,7 @@ relay sources f args = do
   [root] <- pure f.regions | _ => Nothing
   guard (null root.stmts && all (isUnboxedScalar . fst) f.params)
   t <- lookupNode root.term f.nodes
-  InstTailCall _ target <- pure t.instr | _ => Nothing
+  InstTailCall target <- pure t.instr | _ => Nothing
   g <- SM.lookup target sources.defs
   actual <- traverse (\u => lookupAssoc u (zip root.params args)) t.src
   pure (g, actual)
@@ -85,21 +85,16 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
              all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) body.params)
       pure (Fuse body args make read foldName spec)
 
-record Worker where
-  constructor WorkerAt
-  idx : Nat
-  name : String
-
 record Plan where
   constructor Workers
   next : Nat
-  cache : SM.SortedMap (String,String) (Maybe Worker)
+  cache : SM.SortedMap (String,String) (Maybe String)
   generated : List FnGraph
   projected : SM.SortedMap String (Maybe (Ty, FoldForm))
 
 -- Only original observation edges are candidates. Each producer and
 -- observer pair gets at most one worker, including across different callers.
-select : Sources -> Request -> Plan -> (Plan, Maybe Worker)
+select : Sources -> Request -> Plan -> (Plan, Maybe String)
 select sources req plan =
   let key = (req.producer.fnName, req.foldName)
       save = \w => SM.insert key w plan.cache
@@ -109,14 +104,14 @@ select sources req plan =
     Nothing => case build name of
       Nothing => ({ cache := save Nothing } plan, Nothing)
       Just (body, form) =>
-        let w = Just (WorkerAt plan.next name)
+        let w = Just name
             projected = SM.insert name (Just (req.spec.result, form)) plan.projected
         in (Workers (S plan.next) (save w) (body :: plan.generated) projected, w)
   where
     build : String -> Maybe (FnGraph, FoldForm)
     build name = do
       guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
-      summarizeProducer req.producer req.spec plan.next name
+      summarizeProducer req.producer req.spec name
 
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do
@@ -124,7 +119,7 @@ apply sources edits plan req = do
       retire = foldl (\acc, nm => SM.insert nm Nothing acc) next.projected
                      (req.producer.fnName :: req.foldName :: mapMaybe directCallee [req.create])
   _ <- setBitST edits.removed req.create.nodeId
-  _ <- replaceCall edits (retargetCall req.observe w.idx w.name req.args)
+  _ <- replaceCall edits (retargetCall req.observe w req.args)
   pure ({ projected := retire } next)
 
 -- A worker inherits its producer's calls. A caller in the same cycle
@@ -143,8 +138,8 @@ rewriteCaller sources groups (plan, done) (g, sites) =
     pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
-synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
-synthesizeFolds tenv demands = do
+synthesizeFolds : TypeEnv -> SM.SortedMap Nat Bool -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
+synthesizeFolds tenv drops demands = do
   let m = demandProgram demands
       folds = SM.fromList (mapMaybe observer m.fns)
   guard (not (null folds))
@@ -167,7 +162,7 @@ synthesizeFolds tenv demands = do
       guard (privateBoundary demands g.fnName)
       meta <- lookupSum spec.sid tenv.sums
       guard (length meta.ctors == 2 && nthList spec.baseCtor meta.ctors == Just [] &&
-             not (hasEffectfulDrop tenv (TSum spec.sid)))
+             not (hasEffectfulDropWithMap tenv drops (TSum spec.sid)))
       fields <- nthList spec.stepCtor meta.ctors
       guard (all (\i => nthList i fields == Just (TSum spec.sid)) spec.slots)
       case spec.weight of

@@ -1511,7 +1511,7 @@ mutual
                     let hE = { traceRev := EvExit code :: h.traceRev } h
                     in Left (OutExited code hE)
                   Right (Right (v, h1)) => evalStmts fuel prog fg rest (setVal nd v env1) h1
-          InstCall _ calleeNm =>
+          InstCall calleeNm =>
             case (lookupFnGraph calleeNm prog, demandVals nodeBound fg nd.src env h) of
               (Nothing, _) => Left (OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h)
               (_, Left f) => Left (OutFault f h)
@@ -1568,7 +1568,7 @@ mutual
                   Just k => evalRegion fuel prog fg (dispatch k arms defR) [] env1 h
                   Nothing => OutFault (FaultTypeError "switch expects int/bool/char") h
               Right _ => OutFault (FaultTypeError "switch expects int/bool/char") h
-          InstTailCall _ calleeNm =>
+          InstTailCall calleeNm =>
             case (lookupFnGraph calleeNm prog, demandVals nodeBound fg tn.src env h) of
               (Nothing, _) => OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h
               (_, Left f) => OutFault f h

@@ -134,8 +134,8 @@ fnIsNoFree fg = go fg.nodes True
       InstStore         => (False, False)
       InstReset _       => (False, False)
       InstReuse _ _ _   => (False, False)
-      InstCall _ _      => (False, False)
-      InstTailCall _ _  => (False, False)
+      InstCall _      => (False, False)
+      InstTailCall _  => (False, False)
       InstApply         => (False, False)
       InstBarrier _     => go rest False
       InstExtCall sid nm => case resolveBuiltinSym sid nm of
@@ -151,8 +151,8 @@ fnIsNoFree fg = go fg.nodes True
 export
 localProgress : UOpNode -> Bool
 localProgress n = case n.instr of
-  InstCall _ _ => False
-  InstTailCall _ _ => False
+  InstCall _ => False
+  InstTailCall _ => False
   InstExtCall sid nm => case resolveBuiltinSym sid nm of
     Nothing => False
     Just bs =>

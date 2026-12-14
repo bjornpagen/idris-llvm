@@ -491,7 +491,7 @@ mutual
         in stepComp w p
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv args) (InstCall (fnVarIdx fv) fnName) _
+    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv args) (InstCall fnName) _
               (allPhasesAllowed ph OpCall Refl Refl) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
@@ -695,7 +695,7 @@ mutual
         in stepComp w p
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (TTailCall fv fnName args) (MkBuildState _ _ _ _ _) inv =
-    stepAllocNode TUnit r (lookupAllVars vEnv args) (InstTailCall (fnVarIdx fv) fnName) _ (allPhasesAllowed ph OpTailCall Refl Refl) inv
+    stepAllocNode TUnit r (lookupAllVars vEnv args) (InstTailCall fnName) _ (allPhasesAllowed ph OpTailCall Refl Refl) inv
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (TCrash cause loc args) (MkBuildState _ _ _ _ _) inv =
     stepAllocNode TUnit r (lookupAllVars vEnv args) (InstCrash cause loc) _ (allPhasesAllowed ph OpCrash Refl Refl) inv

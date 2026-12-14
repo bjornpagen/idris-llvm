@@ -279,8 +279,8 @@ collectExternalCallees names seen myShard entries = do
     calls : List UOpNode -> ST s ()
     calls [] = pure ()
     calls (nd :: ns) = case nd.instr of
-      InstCall _ nm => do use nm; calls ns
-      InstTailCall _ nm => do use nm; calls ns
+      InstCall nm => do use nm; calls ns
+      InstTailCall nm => do use nm; calls ns
       _ => calls ns
 
 -- 4. Deterministic LPT Partitioning in Flat Linear.ST

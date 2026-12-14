@@ -23,6 +23,7 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
+import UOp.Typed
 import UOp.Wire
 import UOp.Pass.Demand
 import UOp.Pass.ExpandReuse
@@ -167,7 +168,7 @@ verifyTransfersAt pins reads sigs fg =
       InstJump bid => case denseLookup bid blocks of
         Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
         Just target => transfer n (BySignature (map argSpec target.args))
-      InstTailCall _ name => case Data.SortedMap.lookup name sigs of
+      InstTailCall name => case Data.SortedMap.lookup name sigs of
         Nothing => Left (ErrUseAfterConsume n.nodeId)
         Just sig => transfer n (BySignature sig.params)
       _ => Right ()
@@ -436,7 +437,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 consumeWithPred r termRoles owned (\_ => pure False)
                 dropDeadKeepMask r owned Nothing
                 stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts')
-              InstTailCall fn nm => do
+              InstTailCall nm => do
                 clearAllST borAtTail
                 forEachST termRoles.borrowed (markLiveIntoST idx sc borAtTail markStk)
                 demote <- intersectsST owned borAtTail
@@ -444,7 +445,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                 ifST demote
                   (do dropDeadKeepMask r owned (Just borAtTail)
                       putResultST env
-                        ({ instr := InstCall fn nm, ty := env.retTy } termCopy)
+                        ({ instr := InstCall nm, ty := env.retTy } termCopy)
                       _ <- pushSTVec outStmts rn.term
                       retId <- appendNodeST env TUnit r [rn.term] InstReturn
                       dropDeadKeepMask r owned Nothing
@@ -774,8 +775,8 @@ prepareCalls demands =
   where
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
     stripNode sm nd = case nd.instr of
-      InstCall _ nm => strip nm
-      InstTailCall _ nm => strip nm
+      InstCall nm => strip nm
+      InstTailCall nm => strip nm
       _ => nd
       where
         strip : String -> UOpNode
@@ -815,6 +816,7 @@ Show UniquenessRefusal where
 record Endpoint where
   constructor Site
   result, inputs : Nat
+  internal : Bool
 
 FieldKey : Type
 FieldKey = (Nat,Nat,Nat)
@@ -845,12 +847,13 @@ data Exposure = Anywhere | Choice RegionId RegionId Exposure
 record Offers where
   constructor Group
   direct : List Nat
+  directPath : Exposure
   beforeCut : List (Exposure,Nat)
   afterCut : List Nat
   cut : Maybe (Exposure,Nat)
 
 addDirect : Nat -> Offers -> Offers
-addDirect slot g = { direct $= (slot ::) } g
+addDirect slot g = { direct $= (slot ::), directPath := Anywhere } g
 
 data Retirement = ReturnedCell | ResetCell
 
@@ -879,8 +882,10 @@ extra k n = case fieldsOf n of
   Just (_,_,xs) => S (k + length xs)
   Nothing => if isNil (aliases n) then k else S k
 
-indexSlots : List FnGraph -> (StrMap Endpoint, Nat)
-indexSlots = foldl enter (smEmpty, 0)
+-- Derive each boundary once from the final linked module. No scan of
+-- another function is needed while building the local supply graph.
+indexSlots : Demands -> (StrMap Endpoint, Nat)
+indexSlots demands = foldl enter (smEmpty, 0) (demandProgram demands).fns
   where
     enter : (StrMap Endpoint, Nat) -> FnGraph -> (StrMap Endpoint, Nat)
     enter (names, next) f =
@@ -888,7 +893,7 @@ indexSlots = foldl enter (smEmpty, 0)
               (if f.root == r.rgnId then pos else start, pos + length r.args))
               (S next, S next) f.regions
           limit = foldl extra end f.nodes
-      in (smInsert f.fnName (Site next args) names, limit)
+      in (smInsert f.fnName (Site next args (privateBoundary demands f.fnName)) names, limit)
 
 -- A single activation assigns at most one successor to each switch.
 -- Jumps into a join do not assign a switch. Two successive switches
@@ -980,19 +985,19 @@ common _ _ = CoversBoth Anywhere (\_ => OpenPath) (\_ => OpenPath)
 -- A second retirement can represent the same obligation only on
 -- disjoint paths. A common prefix never loses an incoming visit.
 recordReset : Maybe Exposure -> Nat -> Offers -> Offers
-recordReset (Just path) k (Group d b a Nothing) = Group d b a (Just (path,k))
-recordReset (Just path) k g@(Group d b a (Just (prior,h))) =
+recordReset (Just path) k (Group d p b a Nothing) = Group d p b a (Just (path,k))
+recordReset (Just path) k g@(Group d p b a (Just (prior,h))) =
   case overlap path prior of
     Possible => addDirect k g
-    Apart _ => if k == h then Group d b a (Just ((common path prior).broad,k))
+    Apart _ => if k == h then Group d p b a (Just ((common path prior).broad,k))
                          else addDirect k g
 recordReset Nothing k g = addDirect k g
 
 -- If both operations can execute in a single activation, recording
 -- another retirement always preserves it as a direct use.
 0 repeated : (x,y : Exposure) -> (k,h : Nat) -> Visits x trace -> Visits y trace ->
-             recordReset (Just x) k (Group d b a (Just (y,h))) =
-             Group (k :: d) b a (Just (y,h))
+             recordReset (Just x) k (Group d p b a (Just (y,h))) =
+             Group (k :: d) Anywhere b a (Just (y,h))
 repeated x y k h left right = rewrite coVisited x y left right in Refl
 
 unionSite : Exposure -> Maybe Exposure -> Maybe Exposure
@@ -1046,8 +1051,8 @@ noSibling r path absent with (history r path)
   _ | Earlier present = absurd (absent present)
   _ | Unavailable = Refl
 
-indexSupply : Demands -> StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
-indexSupply demands names links f = do
+indexSupply : StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
+indexSupply names links f = do
   Just fn <- pure (smLookup f.fnName names) | Nothing => pure ()
   let cap = definitionCapacity f
       height = regionCapacity f
@@ -1140,7 +1145,7 @@ indexSupply demands names links f = do
           Apart _ => pure ()
           Possible => refuse dst root SharedRoot
       readUses : UOpId -> ST s Offers
-      readUses u = lookupNatMapOr offers u (Group [] [] [] Nothing)
+      readUses u = lookupNatMapOr offers u (Group [] Anywhere [] [] Nothing)
       pending : RegionId -> Nat -> UOpId -> Offers -> ST s Offers
       pending r dst p g = do
         path <- siteOf r p
@@ -1155,7 +1160,14 @@ indexSupply demands names links f = do
           ReturnedCell => pending from dst p g
       offer : RegionId -> Nat -> UOpId -> ST s ()
       offer r dst u = do
-        insertNatMap offers u (addDirect dst !(readUses u))
+        -- Only a single direct offer in a non-reentrant scope can
+        -- exclude a sibling projection. A second offer or any unproven
+        -- retirement widens the path permanently.
+        g <- readUses u
+        path <- ifST (isNil g.direct)
+                  (ifST !(dominates f.root r) (siteOf r u) (pure Anywhere))
+                  (pure Anywhere)
+        insertNatMap offers u ({ direct := dst :: g.direct, directPath := path } g)
         edges <- ancestry f.nodes u []
         let root = sourceOf u edges
         forEachST edges $ \(p,_) => do
@@ -1187,7 +1199,7 @@ indexSupply demands names links f = do
       writeSTRef next (S k)
       let TSum t = a.argTy | _ => pure ()
       insertNatMap origin a.argId (r.rgnId,k)
-      whenST (r.kind == RgnFnBody && not (privateBoundary demands f.fnName)) $
+      whenST (r.kind == RgnFnBody && not (fn.internal)) $
         modifySTRef links.boundaries ((t,k) ::)
       whenST (a.argMode == Borrow) (setBitST links.loans k)
       whenST (a.argMode == Unique) $ do
@@ -1195,7 +1207,7 @@ indexSupply demands names links f = do
         pure ()
       -- External entries can rely only on their declared contract.
       let supplied = case r.kind of
-            RgnFnBody => a.argMode == Unique || privateBoundary demands f.fnName
+            RgnFnBody => a.argMode == Unique || fn.internal
             _ => isLabelKind r.kind
       unlessST (supplied && a.argMode /= Borrow) $
         refuse k a.argId (if a.argMode == Borrow then BorrowedInput else UnknownInput)
@@ -1203,7 +1215,7 @@ indexSupply demands names links f = do
     let TSum _ = n.ty | _ => pure ()
     let add = \k => insertNatMap origin n.nodeId (n.home,k)
     case (n.instr,n.src) of
-      (InstCall _ name, _) => whenJustST (smLookup name names) (add . (.result))
+      (InstCall name, _) => whenJustST (smLookup name names) (add . (.result))
       (InstField t c i, [parent]) => do
         old <- readSTRef paths
         let key = (parent,c,i)
@@ -1264,8 +1276,8 @@ indexSupply demands names links f = do
         InstJump r => do
           Just slot <- lookupNatMap sites r | Nothing => pure ()
           actuals n.home slot n.src
-        InstCall _ name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
-        InstTailCall _ name => whenJustST (smLookup name names) (\dst => do
+        InstCall name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
+        InstTailCall name => whenJustST (smLookup name names) (\dst => do
           actuals n.home dst.inputs n.src
           exits <- testBitST returns n.home
           whenST exits (link fn.result dst.result))
@@ -1278,9 +1290,9 @@ indexSupply demands names links f = do
 
   groups <- readSTRef links.uses
   writeSTRef links.uses !(foldNatMap (\acc, v, g => case g of
-      Group [] _ _ Nothing => acc
-      Group [] [] _ _ => acc
-      Group [_] [] [] Nothing => acc
+      Group [] _ _ _ Nothing => acc
+      Group [] _ [] _ _ => acc
+      Group [_] _ [] [] Nothing => acc
       _ => (f.fnName,v,g) :: acc) groups offers)
 
 -- Preserve the actual loan occurrence for the rejection diagnostic.
@@ -1301,13 +1313,16 @@ closeLoans links = do
       _ <- pushWorklist links.retains a
       pure ()
   groups <- readSTRef links.uses
-  forEachST groups $ \(name,v,Group direct priorUses later cut) => do
+  forEachST groups $ \(name,v,Group direct directPath priorUses later cut) => do
     -- Compare actual switch sites only after seeing every sibling.
     -- A projection before retirement may overlap a later reset.
-    -- Neither timing nor separation exempts a direct use.
+    -- With no reset, a projection can only compete with a direct
+    -- offer on a path that visits both. Ambiguity retains pressure.
     let classify : (List Nat,List Nat) -> (Exposure,Nat) -> (List Nat,List Nat)
         classify (xs,ys) (path,k) = case cut of
-          Nothing => (xs,k :: ys)
+          Nothing => case overlap path directPath of
+            Apart _ => (xs,ys)
+            Possible => (xs,k :: ys)
           Just (whereCut,_) => case overlap path whereCut of
             Apart _ => (xs,k :: ys)
             Possible => (k :: xs,ys)
@@ -1397,8 +1412,7 @@ checkUniquenessPromises : (m : UIRModule) ->
                           Either UniquenessRefusal ()
 checkUniquenessPromises m _ =
   if not (any (hasUniqueSumParam . (.params)) m.fns) then Right ()
-  else let demands = observeCalls m in runST $ \s => do
-    let (names, size) = indexSlots m.fns
+  else let (names, size) = indexSlots (observeCalls m) in runST $ \s => do
     up <- newSTNatMap {s} size
     down <- newSTNatMap size
     lost <- newSTNatMap size
@@ -1411,7 +1425,7 @@ checkUniquenessPromises m _ =
     fields <- newSTNatMap size
     outside <- newSTRef []
     let links = Links up down lost starts ends retains loans uses selected fields outside
-    forEachST m.fns (indexSupply demands names links)
+    forEachST m.fns (indexSupply names links)
     closeLoans links
     spread starts down
     spread ends up
@@ -1468,32 +1482,106 @@ runPerceusOnFnST calls sumTbl counters fg =
     runReusePairingOnEnvST env sumTbl (map (.rgnId) fg.regions)
     materializeFnST fg idx.defs idx.rgnTbl newVec
 
-runMemoryModule : DropOrder -> UIRModule -> LayoutTable -> Nat -> (UIRModule, MemoryStats)
-runMemoryModule order mod layouts borrowCnt =
+-- Preparation reaches a separate fixed point on each module. A physical
+-- body depends only on its exact prepared graph, the common layouts and
+-- disposal order, and the modes of every direct call it makes. Eq ConstVal
+-- compares represented words, so also check the original integer bits.
+sameInputs : CallFacts -> CallFacts -> FnGraph -> FnGraph -> FnGraph -> Bool
+sameInputs earlier current f g result = case (earlier.cleanup, current.cleanup) of
+  (SilentDrops, SilentDrops) =>
+    result.fnName == f.fnName && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
+  _ => False
+  where
+    same : UOpNode -> UOpNode -> Bool
+    same x y = case directCallee x of
+      Just name => case smLookup name earlier.modes of
+        Just ps => smLookup name current.modes == Just ps
+        Nothing => False
+      Nothing => case (x.instr, y.instr) of
+        (InstConst (CBits _ _ a), InstConst (CBits _ _ b)) => a == b
+        _ => True
+
+    agree : List UOpNode -> List UOpNode -> Bool
+    agree [] [] = True
+    agree (x :: xs) (y :: ys) = x == y && same x y && agree xs ys
+    agree _ _ = False
+
+record CompletedRows where
+  constructor Finished
+  facts : CallFacts
+  rows : StrMap (FnGraph, FnGraph)
+
+-- The sole reusable body is the result at this name in the selected run.
+-- Only the proofs of lookup and input agreement erase.
+data RowPlan : (0 source : Maybe CompletedRows) -> (0 calls : CallFacts) -> (0 f : FnGraph) -> Type where
+  Fresh : RowPlan source calls f
+  Shared : (0 g : FnGraph) -> (body : FnGraph) ->
+           (0 found : smLookup f.fnName sel.rows = Just (g, body)) ->
+           (0 exact : sameInputs calls sel.facts f g body = True) ->
+           RowPlan (Just sel) calls f
+
+chooseRow : (source : Maybe CompletedRows) -> (calls : CallFacts) -> (f : FnGraph) -> RowPlan source calls f
+chooseRow Nothing _ _ = Fresh
+chooseRow (Just sel) calls f with (smLookup f.fnName sel.rows) proof found
+  _ | Nothing = Fresh
+  _ | Just (g, body) with (sameInputs calls sel.facts f g body) proof same
+    _ | False = Fresh
+    _ | True = Shared g body found same
+
+runMemoryModule : CallFacts -> UIRModule -> LayoutTable -> Nat -> Maybe CompletedRows ->
+                  (UIRModule, MemoryStats)
+runMemoryModule calls mod layouts borrowCnt reuse =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
   else runST (\s => do
     (sumTbl, _) <- buildSumLayoutTblST {s} layouts
     counters <- newMemCounters zeroMemoryStats
-    let calls = Calls (buildFnParamsMap mod) order
     outFns <- newSTVec (length mod.fns)
     forEachST mod.fns (\fg => do
-      fg' <- runPerceusOnFnST calls sumTbl counters fg
+      fg' <- case chooseRow reuse calls fg of
+        Shared _ done _ _ => pure done
+        Fresh => runPerceusOnFnST calls sumTbl counters fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))
 
-||| Expose tail transfers before choosing ownership. Borrowing a fresh value
-||| across a returned call would require a drop on the way back, turning a
-||| constant-space recursion into a chain of live owners and frames.
-public export
-runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassWithStats demands layouts =
-  -- Removing private slots and forwarding returns preserves the fixed
-  -- boundaries. Borrow inference must respect the same external callers.
+-- Borrowing a fresh value across a returned call would require a drop
+-- on the way back. Expose tail transfers before choosing ownership.
+preparedCalls : Demands -> LayoutTable -> (CallFacts, UIRModule, Nat)
+preparedCalls demands layouts =
   let (order, stripped) = prepareCalls demands
       mod0 = exposeTailCalls order stripped
       (mod1, bCount) = runBorrowInference demands mod0 layouts
-  in runMemoryModule order mod1 layouts bCount
+  in (Calls (buildFnParamsMap mod1) order, mod1, bCount)
+
+-- Keep the input and its actual result together only while discharging
+-- the original promise. Stats always come from the selected module.
+export
+data MemoryRun : (0 layouts : LayoutTable) -> Type where
+  Rows : (calls : CallFacts) -> (source : UIRModule) -> (0 count : Nat) ->
+         (result : (UIRModule, MemoryStats)) ->
+         (0 produced : runMemoryModule calls source layouts count Nothing = result) ->
+         MemoryRun layouts
+
+export
+allocateRows : Demands -> (layouts : LayoutTable) -> MemoryRun layouts
+allocateRows demands layouts =
+  let (calls, source, count) = preparedCalls demands layouts in
+  Rows calls source count (runMemoryModule calls source layouts count Nothing) Refl
+
+export
+memoryOutput : MemoryRun layouts -> (UIRModule, MemoryStats)
+memoryOutput (Rows _ _ _ result _) = result
+
+export
+originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
+originalMemory demands layouts (Rows current source _ (owned, _) _) =
+  let (earlier, original, count) = preparedCalls demands layouts
+      rows = foldl (\acc, (g, f) => smInsert g.fnName (g, f) acc) smEmpty (zip source.fns owned.fns)
+  in fst (runMemoryModule earlier original layouts count (Just (Finished current rows)))
+
+public export
+runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
+runMemoryPassWithStats demands layouts = memoryOutput (allocateRows demands layouts)
 
 public export
 runMemoryPass : Demands -> LayoutTable -> UIRModule

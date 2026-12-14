@@ -86,8 +86,8 @@ transfers ws es g =
   where
     site : UOpNode -> Maybe (UOpNode, String, Dispatch)
     site n = case n.instr of
-      InstCall _ name => map (\d => (n, name, d)) (SM.lookup name ws)
-      InstTailCall _ name => map (\d => (n, name, d)) (SM.lookup name ws)
+      InstCall name => map (\d => (n, name, d)) (SM.lookup name ws)
+      InstTailCall name => map (\d => (n, name, d)) (SM.lookup name ws)
       _ => Nothing
 
 -- The worklist deduplicates at insertion. Independently check closure

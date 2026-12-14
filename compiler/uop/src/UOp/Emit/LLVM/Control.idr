@@ -359,8 +359,6 @@ emitChoice fc scrut arms defR = do
       resolve w d rest ((makeMaskedIntConst w k, bb) :: acc)
 
 resolveCallee : ModCtx s -> String -> ST s (Maybe FnEmitSig)
--- Linked calls use the verified name. A specialization ID need not equal
--- the function's position after compaction and partitioning.
 resolveCallee mod nm = case smLookup nm mod.fnSigByName of
   Just sig => pure (Just sig)
   Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
@@ -409,10 +407,10 @@ mutual
         [] => emitExitVal ctx retMode unitVal
         [rv] => emitExitVal ctx retMode rv
         _ => recordError ctx.mod "invalid return arity"
-      InstCall _ name => do
+      InstCall name => do
         Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
         emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
-      InstTailCall _ name => do
+      InstTailCall name => do
         Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
         let transfer = tailTransfer retMode fc.fnCC sig.cc fc.fg.retTy sig.graph.retTy
         res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs

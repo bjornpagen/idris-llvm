@@ -127,7 +127,7 @@ route gs a = do
     Sentinel => do
       base :: mark :: call :: rest <- pure home.stmts | _ => Nothing
       pop :: loads <- pure (reverse rest) | _ => Nothing
-      InstCall _ _ <- pure site.instr | _ => Nothing
+      InstCall _ <- pure site.instr | _ => Nothing
       guard (a.tag == 0 && call == site.nodeId && reverse loads == a.loads &&
              a.stores == arm.stmts && a.actuals == map (const ret.argId) a.stores &&
              caller.graph.retTy == ret.argTy && out.op == OpReturn)
@@ -157,7 +157,7 @@ route gs a = do
 
     bind : Continuation -> UOpNode -> BlockArg -> Maybe (List UOpId)
     bind (Continue target) out ret = do
-      InstTailCall _ name <- pure out.instr | _ => Nothing
+      InstTailCall name <- pure out.instr | _ => Nothing
       fn <- SM.lookup target gs
       args <- root fn
       guard (target == name && out.src == a.loads ++ [ret.argId] &&
@@ -233,7 +233,7 @@ target graphs a = do
   g <- SM.lookup a.caller graphs
   _ <- workerPair g.graph
   n <- node g a.site
-  InstCall _ name <- pure n.instr | _ => Nothing
+  InstCall name <- pure n.instr | _ => Nothing
   pure (a.caller, name, a.dispatch)
 
 destinations : Targets -> Activation -> Route -> Claims -> Check Claims

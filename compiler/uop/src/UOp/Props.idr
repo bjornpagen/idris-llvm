@@ -29,8 +29,8 @@ nodeLocalEffects nd =
     -- Drop returns unit. Without its operand, the release cannot be
     -- distinguished from an effectful foreign destructor.
     InstDrop _         => allEffects
-    InstCall _ _       => allEffects
-    InstTailCall _ _   => allEffects
+    InstCall _         => allEffects
+    InstTailCall _     => allEffects
     InstExtCall sid nm =>
       case resolveBuiltinSym sid nm of
         Just bs => (builtinExtSym bs).effects

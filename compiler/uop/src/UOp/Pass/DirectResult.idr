@@ -58,7 +58,7 @@ producer g = do
   where
     recur : UOpNode -> Bool
     recur n = case n.instr of
-      InstTailCall _ name => name == g.fnName
+      InstTailCall name => name == g.fnName
       _ => False
     exit : SM.SortedMap UOpId UOpNode -> Nat -> UOpNode -> Maybe Exit
     exit nm sid ret = do
@@ -92,7 +92,7 @@ record Transfer where
 simpleEnd : UOpNode -> Bool
 simpleEnd n = case n.instr of
   InstReturn => True
-  InstTailCall _ _ => True
+  InstTailCall _ => True
   InstCrash _ _ => True
   _ => False
 
@@ -202,8 +202,8 @@ lower tr = do
       bind = \r => if r.rgnId == g.root
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
-  InstCall idx nm <- pure tr.site.instr | _ => Left err
-  let jump = (mkTermNode tr.site.nodeId TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
+  InstCall nm <- pure tr.site.instr | _ => Left err
+  let jump = (mkTermNode tr.site.nodeId TUnit tr.start.root (tr.site.src ++ args) (InstTailCall nm)).node
   blocks <- traverse (move g err ren offset) tr.branches
   let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
                  regions := map (bind . fixRegion) g.regions } g
@@ -286,8 +286,8 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String ReturnLaw
 
-routeDirect : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
-routeDirect tenv demands = do
+routeDirect : TypeEnv -> SM.SortedMap Nat Bool -> Demands -> Either String (Maybe (Demands, DirectReturns))
+routeDirect tenv drops demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
@@ -303,7 +303,7 @@ routeDirect tenv demands = do
       else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
-    safe t = not (isStrictlyLinearTy t || hasEffectfulDrop tenv t)
+    safe t = not (isStrictlyLinearTy t || hasEffectfulDropWithMap tenv drops t)
 
     candidate : FnGraph -> Maybe (String, Producer)
     candidate f = do
@@ -314,7 +314,7 @@ routeDirect tenv demands = do
 
     siteAt : SM.SortedMap String Producer -> Changes -> FnGraph -> UOpNode -> Maybe Transfer
     siteAt workers done g n = do
-      InstCall _ name <- pure n.instr | _ => Nothing
+      InstCall name <- pure n.instr | _ => Nothing
       guard (isNothing (SM.lookup name done.bodies))
       p <- SM.lookup name workers
       guard (n.ty == p.body.retTy && n.ty /= g.retTy && safe n.ty)
@@ -330,7 +330,7 @@ routeDirect tenv demands = do
           Nothing => Right done
           Just root => do
             let calls = filter (\n => case n.instr of
-                     InstCall _ j => n.home == g.root && isJust (SM.lookup j workers)
+                     InstCall j => n.home == g.root && isJust (SM.lookup j workers)
                      _ => False) g.nodes
             if null calls then Right done else do
               let visit = \acc, u => case lookupNode u calls of
@@ -353,11 +353,12 @@ routeResults : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturn
 routeResults tenv demands = do
   -- Eliminating a constructor can shorten the lifetime of a projected
   -- owner, including one captured in a memo with a scalar result.
-  SilentDrops <- pure (dropOrder tenv (computeDropMap tenv) (demandProgram demands))
+  let drops = computeDropMap tenv
+  SilentDrops <- pure (dropOrder tenv drops (demandProgram demands))
     | ObservableDrops => Right Nothing
-  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
+  Just (m, observed) <- pure (synthesizeFolds tenv drops demands) | Nothing => routeDirect tenv drops demands
   let next = observeCalls m
-  routed <- routeDirect tenv next
+  routed <- routeDirect tenv drops next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
       laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
   pure (Just (out, CheckedReturns laws))

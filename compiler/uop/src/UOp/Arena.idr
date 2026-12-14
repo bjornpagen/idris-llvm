@@ -75,8 +75,8 @@ data Instruction : Type where
   InstReuse : Nat -> Nat -> ReusePlan -> Instruction
   InstHole : HoleKind -> Instruction
   InstFrameOp : FrameKind -> Nat -> Instruction
-  InstCall : Nat -> String -> Instruction
-  InstTailCall : Nat -> String -> Instruction
+  InstCall : String -> Instruction
+  InstTailCall : String -> Instruction
   InstExtCall : Nat -> String -> Instruction
   InstReturn : Instruction
   InstJump : RegionId -> Instruction
@@ -116,8 +116,8 @@ instructionOp (InstReset _) = OpReset
 instructionOp (InstReuse _ _ _) = OpReuse
 instructionOp (InstHole _) = OpHole
 instructionOp (InstFrameOp _ _) = OpFrameOp
-instructionOp (InstCall _ _) = OpCall
-instructionOp (InstTailCall _ _) = OpTailCall
+instructionOp (InstCall _) = OpCall
+instructionOp (InstTailCall _) = OpTailCall
 instructionOp (InstExtCall _ _) = OpExtCall
 instructionOp InstReturn = OpReturn
 instructionOp (InstJump _) = OpJump
@@ -139,7 +139,7 @@ Eq Instruction where
   InstCast a == InstCast b = a == b
   InstGuard g1 c1 l1 == InstGuard g2 c2 l2 = g1 == g2 && c1 == c2 && l1 == l2
   InstCrash c1 l1 == InstCrash c2 l2 = c1 == c2 && l1 == l2
-  InstCall i1 n1 == InstCall i2 n2 = i1 == i2 && n1 == n2
+  InstCall n1 == InstCall n2 = n1 == n2
   InstExtCall i1 n1 == InstExtCall i2 n2 = i1 == i2 && n1 == n2
   InstJump a == InstJump b = a == b
   InstSwitch a1 d1 == InstSwitch a2 d2 = a1 == a2 && d1 == d2
@@ -162,7 +162,7 @@ Eq Instruction where
   InstBarrier s1 == InstBarrier s2 = s1 == s2
   InstExchange s1 h1 == InstExchange s2 h2 = s1 == s2 && h1 == h2
   InstShuffle m1 == InstShuffle m2 = m1 == m2
-  InstTailCall i1 n1 == InstTailCall i2 n2 = i1 == i2 && n1 == n2
+  InstTailCall n1 == InstTailCall n2 = n1 == n2
   InstReduce a x r == InstReduce b y s = r == s && x == y && a.operation == b.operation && a.stateTy == b.stateTy
   _ == _ = False
 
@@ -314,8 +314,8 @@ isImmortalVal nd = case nd.instr of
 public export
 directCallee : UOpNode -> Maybe String
 directCallee n = case n.instr of
-  InstCall _ name => Just name
-  InstTailCall _ name => Just name
+  InstCall name => Just name
+  InstTailCall name => Just name
   _ => Nothing
 
 -- A call declares its parameters in the signature, a jump at the target.
@@ -879,7 +879,7 @@ mutual
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SCall fv fnName resTy args k) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode resTy r us (InstCall (fnVarIdx fv) fnName) st
+        (u, st1) = allocNode resTy r us (InstCall fnName) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SExtCall sym args k) st =
@@ -1067,7 +1067,7 @@ mutual
 
   lowerRegionBody r _ _ vEnv stmtsRev (TTailCall fv fnName args) st =
     let us = lookupAllVars vEnv args
-        (u, st1) = allocNode TUnit r us (InstTailCall (fnVarIdx fv) fnName) st
+        (u, st1) = allocNode TUnit r us (InstTailCall fnName) st
     in (reverse stmtsRev, u, st1)
 
   lowerRegionBody r _ _ vEnv stmtsRev (TCrash cause loc args) st =
@@ -1455,16 +1455,12 @@ isIsolatedKind RgnLambda     = True
 isIsolatedKind RgnMemo       = True
 isIsolatedKind _             = False
 
--- Specialization assigns both a slot and a name. Graph transforms preserve
--- names, but may reorder functions or synthesize calls without a slot.
--- Only a standalone graph may have callees outside its signature table.
+-- Reordering or filtering declarations cannot change the target of a call.
 public export
-data Callees
-  = Specialized (Nat -> Maybe FnSig)
-  | Linked (SM.SortedMap String FnSig)
-  | Standalone (SM.SortedMap String FnSig)
+Callees : Type
+Callees = SM.SortedMap String FnSig
 
-public export
+export
 record VerifyIndex where
   constructor MkVerifyIndex
   callees : Callees
@@ -1480,16 +1476,16 @@ public export
 indexSignatures : List FnSig -> SM.SortedMap String FnSig
 indexSignatures = foldl (\m, sig => SM.insert sig.fnName sig m) SM.empty . reverse
 
-public export
-indexSums : List (Nat, List (List Ty)) -> SM.SortedMap Nat (List (List Ty))
-indexSums = foldl (\m, (sid, cs) => SM.insert sid cs m) SM.empty . reverse
+export
+signatureAt : VerifyIndex -> String -> Maybe FnSig
+signatureAt ix name = SM.lookup name ix.callees
 
-||| A linked signature table is unambiguous before any call can consult it.
-moduleVerifyIndex : RustRegistry -> List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
-moduleVerifyIndex imports sums fns = do
+buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> (a -> FnSig) -> List a ->
+             Either VerifyError VerifyIndex
+buildIndex imports sums signature decls = do
   fields <- buildSums SM.empty sums
-  sigs <- buildSigs SM.empty fns
-  Right (MkVerifyIndex (Linked sigs) fields imports)
+  sigs <- buildSigs SM.empty decls
+  Right (MkVerifyIndex sigs fields imports)
   where
     buildSums : SM.SortedMap Nat (List (List Ty)) -> List (Nat, List (List Ty)) ->
                 Either VerifyError (SM.SortedMap Nat (List (List Ty)))
@@ -1498,33 +1494,33 @@ moduleVerifyIndex imports sums fns = do
       Just _  => Left (ErrDuplicateSum sid)
       Nothing => buildSums (SM.insert sid cs acc) rest
 
-    buildSigs : SM.SortedMap String FnSig -> List FnGraph ->
+    buildSigs : SM.SortedMap String FnSig -> List a ->
                 Either VerifyError (SM.SortedMap String FnSig)
     buildSigs acc [] = Right acc
-    buildSigs acc (fg :: rest) = case SM.lookup fg.fnName acc of
-      Just _  => Left (ErrDuplicateFunction fg.fnName)
-      Nothing => buildSigs (SM.insert fg.fnName (graphSignature fg) acc) rest
+    buildSigs acc (d :: rest) =
+      let sig = signature d in case SM.lookup sig.fnName acc of
+        Just _ => Left (ErrDuplicateFunction sig.fnName)
+        Nothing => buildSigs (SM.insert sig.fnName sig acc) rest
+
+||| No two signatures or sum definitions can shadow one another.
+export
+moduleVerifyIndex : RustRegistry -> List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
+moduleVerifyIndex imports sums = buildIndex imports sums graphSignature
 
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
 ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
 
 export
-checkCall : Callees -> UOpId -> Nat -> String -> List Ty -> Maybe Ty -> String -> Either VerifyError ()
-checkCall targets uid fid nm tys mRet kind = case targets of
-  Specialized byId => case byId fid of
-    Just sig => if sig.fnName == nm then check sig
-                else Left (ErrTypeMismatch uid ("callee #" ++ show fid ++ " does not match @" ++ nm))
-    Nothing => Left (ErrTypeMismatch uid ("unknown callee #" ++ show fid ++ " @" ++ nm))
-  Linked table => case SM.lookup nm table of
-    Just sig => check sig
-    Nothing => Left (ErrTypeMismatch uid ("unknown callee @" ++ nm))
-  Standalone table => maybe (Right ()) check (SM.lookup nm table)
-  where
-    check : FnSig -> Either VerifyError ()
-    check sig =
-      let retOk = case mRet of Nothing => True; Just r => r == sig.retTy
-      in if tys == map Builtin.fst sig.params && retOk then Right ()
-         else Left (ErrTypeMismatch uid (kind ++ " @" ++ nm ++ " signature mismatch"))
+checkSignature : UOpId -> FnSig -> List Ty -> Maybe Ty -> String -> Either VerifyError ()
+checkSignature uid sig tys mRet kind =
+  let retOk = case mRet of Nothing => True; Just r => r == sig.retTy
+  in if tys == map Builtin.fst sig.params && retOk then Right ()
+     else Left (ErrTypeMismatch uid (kind ++ " @" ++ sig.fnName ++ " signature mismatch"))
+
+checkCall : Callees -> UOpId -> String -> List Ty -> Maybe Ty -> String -> Either VerifyError ()
+checkCall targets uid nm tys mRet kind = case SM.lookup nm targets of
+  Just sig => checkSignature uid sig tys mRet kind
+  Nothing => Left (ErrTypeMismatch uid ("unknown callee @" ++ nm))
 
 public export
 isValueSubRgnKind : RegionKind -> Bool
@@ -1631,12 +1627,6 @@ indexSchedule fg = do
 ClosFamState : Type
 ClosFamState = (List Ty, Maybe (List OwnershipMode), Maybe Ty)
 
-lookupCalleeRetFrom : Callees -> Nat -> String -> Maybe Ty
-lookupCalleeRetFrom callees fid nm = case callees of
-  Specialized byId => map (.retTy) (byId fid)
-  Linked table     => map (.retTy) (SM.lookup nm table)
-  Standalone table => map (.retTy) (SM.lookup nm table)
-
 buildChildRgnMapFor : List RegionNode -> SM.SortedMap RegionId (List RegionNode)
 buildChildRgnMapFor = foldl addChild SM.empty
   where
@@ -1701,7 +1691,7 @@ inferLambdaRetWith callees nodeMap rgnMap childMap rgnCount cid lamR =
             Nothing   => Left (ErrMissingNode rv)
             Just rvNd => Right (Just (defTy rvNd))
           _ => Left (ErrTypeMismatch tn.nodeId "return expects 0 or 1 val")
-        InstTailCall fid nm => Right (lookupCalleeRetFrom callees fid nm)
+        InstTailCall nm => Right (map (.retTy) (SM.lookup nm callees))
         _ => Right Nothing
 
     walk : Nat -> List RegionNode -> Maybe Ty -> Either VerifyError (Maybe Ty)
@@ -1764,41 +1754,6 @@ checkFnClosuresWith callees fg nodeMap rgnMap rgnCount cmap0 =
             go childMap cmap1 rest
           _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
       _ => go childMap cmap rest
-
-||| Cross-function closure-family consistency check across all functions in a
-||| module: merges every `closId`'s runtime arg types, return type, and
-||| explicit-parameter `OwnershipMode` compatibility (`Unique` vs `Owned`/`Borrow`).
-public export
-verifyFnClosures : List FnGraph -> Either VerifyError ()
-verifyFnClosures fns =
-  let callees = Linked (indexSignatures (map graphSignature fns))
-  in go callees SM.empty fns
-  where
-    go : Callees -> SM.SortedMap Nat ClosFamState -> List FnGraph -> Either VerifyError ()
-    go _ _ [] = Right ()
-    go callees cmap (fg :: rest) =
-      if not (hasClosNodeIn fg.nodes) then go callees cmap rest
-      else case (buildRgnMap fg.regions SM.empty, buildNodeMap fg) of
-        (Left e, _) => Left (ErrInFunction fg.fnName e)
-        (_, Left e) => Left (ErrInFunction fg.fnName e)
-        (Right rgnMap, Right (nodeMap, _)) =>
-          case checkFnClosuresWith callees fg nodeMap rgnMap (length fg.regions) cmap of
-            Left e      => Left (ErrInFunction fg.fnName e)
-            Right cmap1 => go callees cmap1 rest
-
-||| Only the verifier can certify this exact graph against this index.
-export
-data CheckedFn : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fg : FnGraph) -> Type where
-  Checked : CheckedFn ph ix fg
-
-||| Standalone clients retain the graph without retaining the whole index.
-public export
-record VerifiedFn where
-  constructor MkVerifiedFn
-  verifiedPhase : Phase
-  graph         : FnGraph
-  0 index       : VerifyIndex
-  0 checked     : CheckedFn verifiedPhase index graph
 
 -- The guard is an ordered source event. A floating integer division is
 -- defined only where its divisor is known nonzero. An unchecked demand
@@ -2185,9 +2140,9 @@ checkInstruction ph env returns nd tys = do
     InstFrameOp fk n =>
       unless (frameSignature fk n nd.ty tys)
         (Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature")))
-    InstCall fid nm => checkCall env.called nd.nodeId fid nm tys (Just nd.ty) "call"
-    InstTailCall fid nm =>
-      checkCall env.called nd.nodeId fid nm tys returns "tail_call"
+    InstCall nm => checkCall env.called nd.nodeId nm tys (Just nd.ty) "call"
+    InstTailCall nm =>
+      checkCall env.called nd.nodeId nm tys returns "tail_call"
     InstExtCall sid nm => case checkExternal env.registry sid nm tys nd.ty of
       Left msg => Left (ErrTypeMismatch nd.nodeId msg)
       Right () => when (sid == rustImportId) (checkPrefixes nd.nodeId env.resultFor (zip tys nd.src))
@@ -2205,7 +2160,7 @@ checkInstruction ph env returns nd tys = do
 ||| Complete independent structural + type verifier for flat arena graphs.
 checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
             SM.SortedMap Nat ClosFamState ->
-            Either VerifyError (CheckedFn ph ix fg, SM.SortedMap Nat ClosFamState)
+            Either VerifyError (SM.SortedMap Nat ClosFamState)
 checkFnAt ph ix fg families = do
   (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule fg
   let rgnCount = length fg.regions
@@ -2216,8 +2171,7 @@ checkFnAt ph ix fg families = do
   -- Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap scopes yields slots) fg.regions
   -- Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
-  next <- checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
-  Right (Checked, next)
+  checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
   where
     checkNode : NodeMap -> InstructionEnv ->
                 Scopes -> Positions -> UOpNode -> Either VerifyError ()
@@ -2305,58 +2259,58 @@ checkFnAt ph ix fg families = do
 
 ||| A linked check uses one table for all calls and threads one closure
 ||| contract per family across the module. Node and region maps stay local.
-data AllVerifiedAt : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (0 fns : List FnGraph) -> Type where
-  AVNil  : AllVerifiedAt ph ix []
-  AVCons : (0 ok : CheckedFn ph ix fg) -> (0 rest : AllVerifiedAt ph ix gs) ->
-           AllVerifiedAt ph ix (fg :: gs)
+checkFunctions : Phase -> VerifyIndex -> SM.SortedMap Nat ClosFamState -> List FnGraph ->
+                 Either VerifyError ()
+checkFunctions _ _ _ [] = Right ()
+checkFunctions ph ix families (fg :: rest) = case checkFnAt ph ix fg families of
+  Left err => Left (ErrInFunction fg.fnName err)
+  Right next => checkFunctions ph ix next rest
 
+-- The receipt fixes the entire stateful walk, including the order in which
+-- closure signatures were established. No list of witnesses is allocated.
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : List (Nat, List (List Ty))) ->
                    (0 fns : List FnGraph) -> Type where
   MkLinkedProof : {0 sums : List (Nat, List (List Ty))} -> (0 ix : VerifyIndex) ->
                   (0 indexed : moduleVerifyIndex imports sums fns = Right ix) ->
-                  (0 checks : AllVerifiedAt ph ix fns) -> LinkedProof ph imports sums fns
+                  (0 checks : checkFunctions ph ix SM.empty fns = Right ()) ->
+                  LinkedProof ph imports sums fns
 
-checkFunctions : (ph : Phase) -> (ix : VerifyIndex) -> SM.SortedMap Nat ClosFamState ->
-                 (fns : List FnGraph) -> Either VerifyError (AllVerifiedAt ph ix fns)
-checkFunctions _ _ _ [] = Right AVNil
-checkFunctions ph ix families (fg :: rest) = do
-  Right (here, next) <- pure (checkFnAt ph ix fg families)
-    | Left err => Left (ErrInFunction fg.fnName err)
-  there <- checkFunctions ph ix next rest
-  Right (AVCons here there)
+export
+checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (sums : List (Nat, List (List Ty))) ->
+               (fns : List FnGraph) -> (ix : VerifyIndex) ->
+               (0 indexed : moduleVerifyIndex imports sums fns = Right ix) ->
+               Either VerifyError (LinkedProof ph imports sums fns)
+checkIndexed ph imports sums fns ix indexed with (checkFunctions ph ix SM.empty fns) proof checks
+  _ | Left err = Left err
+  _ | Right () = Right (MkLinkedProof ix indexed checks)
 
 export
 checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (sums : List (Nat, List (List Ty))) -> (fns : List FnGraph) ->
               Either VerifyError (LinkedProof ph imports sums fns)
 checkLinked ph imports sums fns with (moduleVerifyIndex imports sums fns) proof eq
   _ | Left err = Left err
-  _ | Right ix = do
-    checks <- checkFunctions ph ix SM.empty fns
-    Right (MkLinkedProof ix eq checks)
-
-||| Only wire clients requesting individual wrappers pay for the list.
-export
-verifiedGraphs : {0 sums : List (Nat, List (List Ty))} ->
-                 (ph : Phase) -> (fns : List FnGraph) ->
-                 (0 ok : LinkedProof ph imports sums fns) -> List VerifiedFn
-verifiedGraphs ph fns (MkLinkedProof ix _ checks) = collect fns checks
-  where
-    collect : (gs : List FnGraph) -> (0 proofs : AllVerifiedAt ph ix gs) -> List VerifiedFn
-    collect [] AVNil = []
-    collect (g :: gs) (AVCons cert rest) = MkVerifiedFn ph g ix cert :: collect gs rest
+  _ | Right ix = checkIndexed ph imports sums fns ix eq
 
 export
-verifyFnWith : Phase -> VerifyIndex -> FnGraph -> Either VerifyError VerifiedFn
-verifyFnWith ph ix fg = do
-  (ok, _) <- checkFnAt ph ix fg SM.empty
-  Right (MkVerifiedFn ph fg ix ok)
+data VerifiedFn : Type where
+  MkVerifiedFn : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (fg : FnGraph) ->
+                 (0 checked : checkFunctions ph ix SM.empty [fg] = Right ()) -> VerifiedFn
 
-public export
+export
+(.graph) : VerifiedFn -> FnGraph
+(.graph) (MkVerifiedFn _ _ fg _) = fg
+
+export
 verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
-verifyFn ph tenv sigs =
-  verifyFnWith ph (MkVerifyIndex (Standalone (indexSignatures sigs))
-                      (indexSums (map (\sm => (sm.sumId, sm.ctors)) tenv.sums)) noImports)
+verifyFn ph tenv sigs fg = do
+  ix <- buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) id sigs
+  single ix
+  where
+    single : VerifyIndex -> Either VerifyError VerifiedFn
+    single ix with (checkFunctions ph ix SM.empty [fg]) proof ok
+      _ | Left err = Left err
+      _ | Right () = Right (MkVerifiedFn ph ix fg ok)
 
 -- Post-Memory Perceus Linear Ownership & Capability Checker
 

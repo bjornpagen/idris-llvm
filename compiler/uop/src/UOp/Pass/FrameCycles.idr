@@ -272,7 +272,7 @@ peelAccumLoopInPlaceST frFg =
               inN <- testBitST inLoopNdBS nd.nodeId
               whenST inN $
                 putNodeST arena (mkTermNode nd.nodeId
-                  TUnit nd.home nd.src (InstTailCall 0 frFg.fnName)).node)
+                  TUnit nd.home nd.src (InstTailCall frFg.fnName)).node)
           forEachST frFg.regions (\r => do
             inR <- testBitST inLoopRgnBS r.rgnId
             ifST inR
@@ -307,8 +307,8 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
               retArg <- case tn.src of
                           (v :: _) => pure v
                           []       => emitConstUnitST arena rid
-              putNodeST arena (mkTermNode rn.term TUnit rid [retArg] (InstTailCall 0 retDisp)).node
-            InstTailCall fid nm =>
+              putNodeST arena (mkTermNode rn.term TUnit rid [retArg] (InstTailCall retDisp)).node
+            InstTailCall nm =>
               case smLookup nm memMap of
                 Just callee => do
                   newSrc <- case callee.loopInit of
@@ -317,11 +317,11 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
                       ic <- appendFreshPureST arena iTy rid [] (InstConst iCv)
                       pure (ic :: tn.src)
                   putNodeST arena (mkTermNode tn.nodeId
-                    TUnit rid newSrc (InstTailCall 0 callee.frName)).node
+                    TUnit rid newSrc (InstTailCall callee.frName)).node
                 Nothing =>
                   unlessST (nm == selfMem.frName) $ do
                     putNodeST arena (mkStmtNode tn.nodeId
-                      (resultType selfMem.result) rid tn.src (InstCall fid nm)).node
+                      (resultType selfMem.result) rid tn.src (InstCall nm)).node
                     tcId <- emitFrameTailCallST arena rid [rn.term] retDisp
                     putRegionST arena ({ stmts := rn.stmts ++ [rn.term], term := tcId } rn)
             _ => pure ())))
@@ -332,7 +332,7 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
 -- planner: a split preserves the IDs of all preceding statements.
 inCycle : StrMap SccMember -> UOpNode -> Bool
 inCycle members n = case n.instr of
-  InstCall _ fn => isJust (smLookup fn members)
+  InstCall fn => isJust (smLookup fn members)
   _ => False
 
 splitOrderST : StrMap SccMember -> FnGraph -> ST s (List UOpId)

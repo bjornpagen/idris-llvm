@@ -239,23 +239,7 @@ reachableST fnCnt table names live = do
     True <- isVisited live i | False => pure ()
     mfg <- lookupST table i
     whenJustST mfg (\fg => do _ <- pushSTVec liveVec fg; pure ()))
-  liveFns <- toListSTVec liveVec
-  count <- lenSTVec liveVec
-  ifST (count == fnCnt) (pure liveFns) (do
-    let nameMap = buildNameMap 0 liveFns smEmpty
-        reidx   = map (\fg =>
-                    { nodes := map (\nd =>
-                        case directCallee nd of
-                          Just nm =>
-                            case smLookup nm nameMap of
-                              Just ni => retargetCall nd ni nm nd.src
-                              Nothing => nd
-                          _ => nd) fg.nodes } fg) liveFns
-    pure reidx)
-  where
-    buildNameMap : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
-    buildNameMap _ [] acc = acc
-    buildNameMap i (f :: fs) acc = buildNameMap (S i) fs (smInsert f.fnName i acc)
+  toListSTVec liveVec
 
 public export
 compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule

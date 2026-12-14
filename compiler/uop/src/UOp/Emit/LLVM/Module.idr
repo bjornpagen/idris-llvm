@@ -164,11 +164,12 @@ emitModuleFn mod hasMainEntry idx = do
 emitShardST : ModCtx s -> Bool -> CguShard -> ST s ()
 emitShardST base hasSharedPop shard = do
   let mod = { shardRole := shard.role } base
-      mEntry  = if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf || mod.uir.entryName == "" then Nothing
-                else smLookup mod.uir.entryName mod.fnSigByName
-      hasMain = case mEntry of
-                  Just ef => mod.opts.target.arch /= ArchWasm64 && isNil ef.graph.params
-                  Nothing => False
+      hasMain = not mod.opts.emitNvptxIr && mod.shardRole /= ShardMultiLeaf && mod.opts.target.arch /= ArchWasm64
+      name = mod.uir.entryName
+  Right mEntry <- pure (if hasMain
+    then Just <$> imageEntry ProgramImage name (\ef => ef.graph.params) (smLookup name mod.fnSigByName)
+    else Right Nothing)
+    | Left err => recordError mod err
   emitSumReleases mod hasSharedPop shard.releases
   whenST (mod.shardRole /= ShardMultiLeaf) (emitOrderedDomain mod)
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
@@ -177,13 +178,14 @@ emitShardST base hasSharedPop shard = do
     unlessST err (emitModuleFn mod hasMain idx))
   err <- hasError mod
   unlessST err $ whenJustST mEntry (\ef =>
-    whenST hasMain (emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy))
+    emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy)
 
 public export
 emitAllST : ModCtx s -> ST s ()
 emitAllST mod =
   let sh = singleUnit mod.uir (releaseGroups mod.layouts mod.opts)
-  in emitShardST mod (any needsSharedPop sh.releases) sh
+  in do indexSteps mod.sumSccGroup sh.releases
+        emitShardST mod (any needsSharedPop sh.releases) sh
 
 -- 3. Canonical Linear-Time LLVM 24 `.ll` Module Rendering (`fastConcat`)
 
@@ -271,15 +273,6 @@ renderModuleST mod =
   let srcName = if mod.opts.programName == "" then "idris_module" else mod.opts.programName
   in renderModuleWithNameST mod srcName
 
--- The cache needs the names of generated release functions in the
--- same unit as the corresponding definitions.
-releaseNames : ReleaseGroup -> List String
-releaseNames g = concatMap names g.members
-  where
-    names : SumLayoutInfo -> List String
-    names si = sumReleaseName si.sumId ::
-      (if isJust g.stepGroup then [sumSccStepName si.sumId] else [])
-
 ||| Each result occupies exactly its position in the chosen plan.
 public export
 record Emission (0 plan : List CguShard) where
@@ -299,14 +292,14 @@ emitOrdered (sh :: rest) render = do
       pure $ case following of
         Left err => Left err
         Right (Emitted units order) =>
-          let names = map (\(_, fg) => fg.fnName) sh.fnEntries ++ concatMap releaseNames sh.releases
-          in Right (Emitted (MkEmittedShard sh.shardIdx names ir :: units) (cong (sh.shardIdx ::) order))
+          Right (Emitted (MkEmittedShard sh.shardIdx ir :: units) (cong (sh.shardIdx ::) order))
 
 public export
 emitLlvmShards : (uir : UIRModule) -> (tbl : LayoutTable) -> LlvmEmitOptions -> (plan : ShardPlan uir tbl) ->
                  Either String (Emission (codeUnits plan))
 emitLlvmShards uir tbl opts plan = runST (\s => do
   shared <- newSharedModMeta {s} uir tbl opts
+  indexShards shared (codeUnits plan)
   let hasSharedPop = any (any needsSharedPop . releases) (codeUnits plan)
       baseSrc = if opts.programName == "" then "idris_module" else opts.programName
   emitOrdered (codeUnits plan) (\shard => do

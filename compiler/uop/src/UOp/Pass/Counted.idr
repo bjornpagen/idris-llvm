@@ -218,8 +218,8 @@ Origins = SM.SortedMap String (Nat, FnGraph)
 
 recordStart : FnGraph -> Origins -> UOpNode -> Origins
 recordStart caller plans call = case call.instr of
-  InstCall _ name => enter name
-  InstTailCall _ name => enter name
+  InstCall name => enter name
+  InstTailCall name => enter name
   _ => plans
   where
     enter : String -> Origins

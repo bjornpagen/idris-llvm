@@ -247,8 +247,8 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
 -- A direct call depends on the evolving mode of its callee slot.
 checkSrcUses : BorrowEnv s -> FnBorrowMeta s -> STBitSet s -> UOpNode -> ST s ()
 checkSrcUses env meta seen nd = case nd.instr of
-  InstCall _ nm => direct nm
-  InstTailCall _ nm => direct nm
+  InstCall nm => direct nm
+  InstTailCall nm => direct nm
   InstExtCall sid nm => fixed (externalModes sid nm (length nd.src))
   InstJump target => jump target
   InstReturn => forEachST nd.src (\u => candidate u (\gs => do
@@ -406,7 +406,7 @@ runBorrowInference boundaries mod layouts =
       whenJustST mMeta (\meta => do
         vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16; reached <- newSTVec 8
         forEachST meta.fg.nodes (\nd => case nd.instr of
-          InstTailCall _ calleeNm => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
+          InstTailCall calleeNm => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
             mCallee <- readSTVec env.fnMetas cfi
             whenJustST mCallee (\cMeta => checkTailCallArgs env meta cMeta vis dirty stk reached 0 nd.src))
           _ => pure ())

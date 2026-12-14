@@ -67,7 +67,7 @@ buildFnSigMap (fg :: rest) acc =
 calleeCompatibleMap : StrMap (FnGraph, Nat) -> Ty -> UOpNode -> Bool
 calleeCompatibleMap sigMap callerRet callNd =
   case callNd.instr of
-    InstCall _ nm => compatible nm
+    InstCall nm => compatible nm
     _ => False
   where
     compatible : String -> Bool
@@ -126,10 +126,10 @@ markTailCallsInFnST SilentDrops sigMap fg0 =
                   mCall <- lookupNodeST arena retVal
                   whenJustST mCall (\callNd =>
                     whenST (calleeCompatibleMap sigMap fg0.retTy callNd) $ do
-                      InstCall fid nm <- pure callNd.instr | _ => pure ()
+                      InstCall nm <- pure callNd.instr | _ => pure ()
                       putNodeST arena ({ ty := TUnit
                                        , src := callNd.src
-                                       , instr := InstTailCall fid nm } termNd)
+                                       , instr := InstTailCall nm } termNd)
                       setBitST removedBS retVal
                       writeSTRef hasRemRef True)
               _ => pure ())))
@@ -352,7 +352,7 @@ armST arena basis uses inventory arity r = do
   let True = top.home == r.rgnId | False => pure Nothing
   let Just op = classifyAccumComb top arena.retTy | Nothing => pure Nothing
   Just (call, release) <- suffixST arena uses basis op u r.stmts | Nothing => pure Nothing
-  let InstCall _ name = call.instr | _ => pure Nothing
+  let InstCall name = call.instr | _ => pure Nothing
   count <- readIdTableOr uses call.nodeId 0
   let True = name == arena.fnName && call.home == r.rgnId && call.ty == arena.retTy &&
              length call.src == arity && count == (if isJust release then 2 else 1)
@@ -373,7 +373,7 @@ selectArmsST arena basis uses returns inventory arity = go Nothing
         Just t <- lookupNodeST arena r.term | Nothing => pure False
         case t.instr of
           InstSwitch _ _ => pure True
-          InstTailCall _ name => pure (name == arena.fnName && length t.src == arity)
+          InstTailCall name => pure (name == arena.fnName && length t.src == arity)
           InstReturn => do
             [v] <- pure t.src | _ => pure False
             Just n <- lookupNodeST arena v | Nothing => pure False

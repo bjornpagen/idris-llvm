@@ -194,7 +194,6 @@ record LambdaSite where
   closId      : Nat
   depth       : Nat
   ctorId      : Nat
-  liftedFnIdx : Nat
   lamNodeId   : UOpId
   bodyRgn     : RegionId
   liftedName  : String
@@ -208,23 +207,21 @@ record ClosFamily where
   dispatchName     : String
   contract         : FamilyContract
   hasUniqueCapture : Bool
-  lambdaIndices    : List Nat
+  sites            : List LambdaSite
 
 public export
 record ResolvedFamily where
   constructor MkResolvedFamily
   closId        : Nat
   sumId         : Nat
-  dispatchFnIdx : Nat
   dispatchName  : String
   sig           : ResolvedClosSig
-  lambdaIndices : List Nat
+  sites         : List LambdaSite
 
 public export
 record DefuncPlan where
   constructor MkDefuncPlan
   origFnCount   : Nat
-  allLambdas    : List LambdaSite
   families      : List ClosFamily
   extraErrors   : List (Nat, String)
 
@@ -235,16 +232,16 @@ defaultFamily cid = MkClosFamily cid 0 ("__idris_apply_clos_" ++ show cid) FamUn
 public export
 validateDefuncPlan : DefuncPlan -> Either (List (Nat, String)) (List ResolvedFamily)
 validateDefuncPlan plan =
-  let (errs, resolved) = go (plan.origFnCount + length plan.allLambdas) plan.families [] []
+  let (errs, resolved) = go plan.families [] []
       allErrs = plan.extraErrors ++ reverse errs
   in case allErrs of
        [] => Right (reverse resolved)
        es => Left es
   where
-    go : Nat -> List ClosFamily -> List (Nat, String) -> List ResolvedFamily ->
+    go : List ClosFamily -> List (Nat, String) -> List ResolvedFamily ->
          (List (Nat, String), List ResolvedFamily)
-    go _ [] errs acc = (errs, acc)
-    go slot (fam :: rest) errs acc =
+    go [] errs acc = (errs, acc)
+    go (fam :: rest) errs acc =
       case resolveFamilyContract fam.contract fam.hasUniqueCapture of
-        Left msg  => go (S slot) rest ((fam.closId, msg) :: errs) acc
-        Right sig => go (S slot) rest errs (MkResolvedFamily fam.closId fam.sumId slot fam.dispatchName sig fam.lambdaIndices :: acc)
+        Left msg  => go rest ((fam.closId, msg) :: errs) acc
+        Right sig => go rest errs (MkResolvedFamily fam.closId fam.sumId fam.dispatchName sig fam.sites :: acc)

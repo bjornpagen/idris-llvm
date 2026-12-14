@@ -238,7 +238,7 @@ emitSubI64ST arena r lhs imm = do
 public export
 emitFrameTailCallST : STFnArena s -> RegionId -> List UOpId -> String -> ST s UOpId
 emitFrameTailCallST arena r args callee =
-  appendFreshTermST arena TUnit r args (InstTailCall 0 callee)
+  appendFreshTermST arena TUnit r args (InstTailCall callee)
 
 -- Cheap pure rematerialization predicate (avoids spilling trivial integer/select ops)
 
@@ -324,7 +324,7 @@ callWorkerST arena m args = do
   base <- emitFrameOpST arena 0 (TInt W64 Signed) FramePush bytes []
   zero <- emitConstI64ST arena 0 0
   mark <- emitFrameOpST arena 0 TUnit FrameFieldStore sent.tagOff [base,zero]
-  call <- appendFreshStmtST arena TUnit 0 args (InstCall 0 m.frName)
+  call <- appendFreshStmtST arena TUnit 0 args (InstCall m.frName)
   (result, loads) <- case sent.saved of
     [] => do v <- emitEmptyST arena m.result.resultTy; pure (v, [])
     slot :: _ => do
@@ -529,7 +529,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   rCap <- readSTRef callerArena.nextRgn
   let stale = pure (Left (fg0.fnName ++ ": missing recursive call v" ++ show site))
   Just callNd <- lookupNodeST callerArena site | Nothing => stale
-  let InstCall _ name = callNd.instr | _ => stale
+  let InstCall name = callNd.instr | _ => stale
   let Just calleeMem = smLookup name memMap | Nothing => stale
   Just rn <- lookupRegionST callerArena callNd.home | Nothing => stale
   let Just foundSi = findStmtIdx site rn.stmts | Nothing => stale

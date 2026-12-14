@@ -72,7 +72,7 @@ sharedCalls weight g calls =
 closed : String -> UOpNode -> Bool
 closed name n = case n.instr of
   InstCon _ _ form => holeMask form == 0
-  InstCall _ self => self == name
+  InstCall self => self == name
   InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
   _ => elem n.op [OpConst, OpReturn, OpSwitch]
@@ -128,7 +128,7 @@ affineLoop w sign g = runST (\s => do
   coeff <- newSTTable (definitionCapacity g)
   forEachST g.nodes (\n => case (n.instr, n.src) of
     (InstConst _, _) => insertST coeff n.nodeId (the Integer 0)
-    (InstCall _ _, _) => insertST coeff n.nodeId 1
+    (InstCall _, _) => insertST coeff n.nodeId 1
     (InstAlu AluAdd, [u,v]) => do
       Just a <- lookupST coeff u | Nothing => pure ()
       Just b <- lookupST coeff v | Nothing => pure ()
@@ -179,8 +179,8 @@ public export
 data FoldForm = ScalarWorker | ClosedLoop
 
 export
-summarizeProducer : FnGraph -> FoldSpec -> Nat -> String -> Maybe (FnGraph, FoldForm)
-summarizeProducer g spec index name = do
+summarizeProducer : FnGraph -> FoldSpec -> String -> Maybe (FnGraph, FoldForm)
+summarizeProducer g spec name = do
   root <- fastRootRegion g
   _ <- guard (g.retTy == TSum spec.sid &&
          all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args)) g.regions)
@@ -229,12 +229,12 @@ summarizeProducer g spec index name = do
         InstConst (CAtom s c) => if not whole then emit n else do
           _ <- guard (s == spec.sid && c == spec.baseCtor)
           emit (constant n.nodeId spec.base)
-        InstCall _ callee => if callee == g.fnName then do
-            emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall index name)).node
+        InstCall callee => if callee == g.fnName then do
+            emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall name)).node
           else emit n
-        InstTailCall _ callee => do
+        InstTailCall callee => do
           _ <- guard (callee == g.fnName)
-          emit ({ instr := InstTailCall index name } n)
+          emit ({ instr := InstTailCall name } n)
         InstReturn => if whole then emit n else do
           [u] <- pure n.src | _ => Nothing
           a <- SM.lookup u defs

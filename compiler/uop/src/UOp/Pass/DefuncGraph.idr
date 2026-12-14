@@ -197,15 +197,15 @@ retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
 
 ||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
-rewriteApplyToCall : Nat -> String -> UOpNode -> UOpNode
-rewriteApplyToCall dispIdx dispName nd =
-  rewriteNodeInstr (InstCall dispIdx dispName) nd.src nd
+rewriteApplyToCall : String -> UOpNode -> UOpNode
+rewriteApplyToCall dispName nd =
+  rewriteNodeInstr (InstCall dispName) nd.src nd
 
 ||| Promote an `OpReturn` terminator into an `OpTailCall` to the dispatcher.
 public export
-promoteReturnToTailCall : Nat -> String -> List UOpId -> UOpNode -> UOpNode
-promoteReturnToTailCall dispIdx dispName args nd =
-  (mkTermNode nd.nodeId TUnit nd.home args (InstTailCall dispIdx dispName)).node
+promoteReturnToTailCall : String -> List UOpId -> UOpNode -> UOpNode
+promoteReturnToTailCall dispName args nd =
+  (mkTermNode nd.nodeId TUnit nd.home args (InstTailCall dispName)).node
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
@@ -279,10 +279,10 @@ emitTagST b h cell = do
   pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
-emitTailCallTermST : FnBuildST s -> RegionId -> Nat -> String -> List UOpId -> ST s TermId
-emitTailCallTermST b h fnIdx fnNm args = do
+emitTailCallTermST : FnBuildST s -> RegionId -> String -> List UOpId -> ST s TermId
+emitTailCallTermST b h fnNm args = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h args (InstTailCall fnIdx fnNm)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid TUnit h args (InstTailCall fnNm)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId

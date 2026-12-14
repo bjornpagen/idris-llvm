@@ -766,7 +766,7 @@ charge l before n = do
         (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
         (InstMemoDelay _ _, _) => Left (ErrUnverifiedCredit u "unlowered memo delay")
         (InstMemoForce _, _) => Left (ErrUnverifiedCredit u "unlowered memo force")
-        (InstCall _ name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
+        (InstCall name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
         (InstExtCall sid name, _) => do
           Just modes <- pure (externalModes sid name (length n.src))
             | Nothing => Left (ErrUnverifiedCredit u ("unknown external " ++ name))
@@ -887,7 +887,7 @@ walk l depth headers rid entry seen = do
               rest <- foldlM (debit l) end t.src
               _ <- discharge t rest
               Right next
-            (InstTailCall _ name, _) => do
+            (InstTailCall name, _) => do
               modes <- callModes l t.nodeId name
               rest <- transfer l end modes t
               _ <- discharge t rest

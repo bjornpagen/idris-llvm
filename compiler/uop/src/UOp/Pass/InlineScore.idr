@@ -93,9 +93,9 @@ classifySwitch nm root fg (Just (MkUOpNode _ _ _ [sc] (InstSwitch _ _))) = do
       True <- pure (r.parent == Just root.rgnId && null r.args && null r.decls) | False => pure Nothing
       Just t <- lookupST nm r.term | Nothing => pure Nothing
       case (r.stmts, t.instr) of
-        ([], InstTailCall _ name) => pure (Just (name, t.src))
+        ([], InstTailCall name) => pure (Just (name, t.src))
         (u :: us, InstReturn) => do
-          Just (MkUOpNode _ _ _ xs (InstCall _ name)) <- lookupST nm u | _ => pure Nothing
+          Just (MkUOpNode _ _ _ xs (InstCall name)) <- lookupST nm u | _ => pure Nothing
           True <- allListST (\v => map (maybe False (\n => n.op == OpCon)) (lookupST nm v)) us
             | False => pure Nothing
           pure (Just (name, xs))

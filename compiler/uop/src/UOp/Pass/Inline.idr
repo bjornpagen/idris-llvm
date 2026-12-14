@@ -151,8 +151,8 @@ splice scope caller cal n expansion = do
         Body _ => (cal.root, [], length cal.regions > 1)
         Arm _ arm p => (arm, p.substitutions, length p.armRegions > 1)
   case n.instr of
-    InstTailCall _ _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst ReplaceExit
-    InstCall _ _ => do
+    InstTailCall _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst ReplaceExit
+    InstCall _ => do
       Just i <- pure (findStmtIdx n.nodeId r.stmts) | Nothing => pure Nothing
       ifST joined (spliceCallWithJoinST caller cal n.home i n.src entry subst)
                   (spliceSubgraphCheckedST caller cal n.home entry n.src subst (BindAt i n.nodeId n.ty))

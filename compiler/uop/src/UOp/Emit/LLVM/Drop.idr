@@ -29,14 +29,17 @@ import UOp.Emit.LLVM.Shard
 -- first uses need one hidden import, including calls inside generated helpers.
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
 callSumRelease ctx sid val = do
+  stepped <- containsNatMap ctx.mod.sumSccGroup sid
   let nm = sumReleaseName sid
+      cc = if stepped then CCTail else CCC
   whenST (ctx.mod.shardRole /= ShardSingle) $ do
     done <- testBitST ctx.mod.sumReleaseKnown sid
     unlessST done $ do
       setBitST ctx.mod.sumReleaseKnown sid
-      _ <- declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind cold" lVoid [(lPtr, cellArgAttrs 8)] True CCC)
+      let args = (lPtr, cellArgAttrs 8) :: (if stepped then [(lI64, "")] else [])
+      _ <- declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind" lVoid args True cc)
       pure ()
-  _ <- emitCall ctx CCC lVoid nm [val]
+  _ <- emitCall ctx cc lVoid nm (if stepped then [val, ci64 0] else [val])
   pure ()
 
 -- Charge the same region weight as fnWeight for each constructor arm and
@@ -249,7 +252,7 @@ record PendingRelease where
   step : Step LlvmVal
 
 resume : EmitCtx s -> Step LlvmVal -> List LlvmVal -> ST s ()
-resume ctx (Fixed sid) = emitMustTailVoid ctx (sumSccStepName sid)
+resume ctx (Fixed sid) = emitMustTailVoid ctx (sumReleaseName sid)
 resume ctx (Stored fp) = emitMustTailIndirectVoid ctx fp
 
 pushRelease : EmitCtx s -> PendingRelease -> ST s ()
@@ -302,7 +305,7 @@ cursorFor ctx shape cache = do
 
 emitSumSccStep : ModCtx s -> Nat -> Step () -> SumLayoutInfo -> ST s ()
 emitSumSccStep mod myGrp shape si = do
-  _ <- emitHelperFn mod (sumSccStepName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
+  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
     case args of [c, p] => emitStepBody ctx c p; _ => emitRetVoid ctx)
   pure ()
   where
@@ -321,7 +324,7 @@ emitSumSccStep mod myGrp shape si = do
               more <- emitBinOpFlags ctx "add" "nuw" old (ci64 1)
               storeAt ctx more npS 0 0
             storeAt ctx cell ncS 0 0
-            _ <- mapStored nsS (\slot => storeAt ctx (mkConst lPtr (llvmGlobalRef (sumSccStepName sid))) slot 0 0)
+            _ <- mapStored nsS (\slot => storeAt ctx (mkConst lPtr (llvmGlobalRef (sumReleaseName sid))) slot 0 0)
             pure ())
         (callSumRelease ctx sid cell)
 
@@ -373,29 +376,23 @@ emitSumSccStep mod myGrp shape si = do
             has <- emitICmp ctx "ne" nc nullPtr
             tailOrPop has ns nc np)
 
-emitSumRelease : ModCtx s -> Maybe Nat -> SumLayoutInfo -> ST s ()
-emitSumRelease mod groupId si = do
+emitSumRelease : ModCtx s -> SumLayoutInfo -> ST s ()
+emitSumRelease mod si = do
   _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
-    [cell] => case groupId of
-      Just _ => do
-        _ <- emitCall ctx CCTail lVoid (sumSccStepName si.sumId) [cell, ci64 0]
-        emitRetVoid ctx
-      Nothing => do
-        defBB <- mkBB ctx "def"
-        emitSumCtorFieldSwitch ctx cell si "rel.c" defBB (\cl => do
-          forEachManagedField ctx cell cl (\slot, fv => emitDropOfTy ctx fv slot.ty DropFull)
-          freeSumCell ctx cell si.sumId cl
-          emitRetVoid ctx)
-        setInsertPoint ctx defBB; freeTokCall ctx cell; emitRetVoid ctx
+    [cell] => do
+      defBB <- mkBB ctx "def"
+      emitSumCtorFieldSwitch ctx cell si "rel.c" defBB (\cl => do
+        forEachManagedField ctx cell cl (\slot, fv => emitDropOfTy ctx fv slot.ty DropFull)
+        freeSumCell ctx cell si.sumId cl
+        emitRetVoid ctx)
+      setInsertPoint ctx defBB; freeTokCall ctx cell; emitRetVoid ctx
     _ => emitRetVoid ctx)
   pure ()
 
 public export
 emitSumReleases : ModCtx s -> Bool -> List ReleaseGroup -> ST s ()
 emitSumReleases mod hasSharedPop groups = do
-  forEachST groups (\g => forEachST g.members (\si => do
-    setBitST mod.sumReleaseKnown si.sumId
-    whenJustST g.stepGroup (insertNatMap mod.sumSccGroup si.sumId)))
+  forEachST groups (\g => forEachST g.members (setBitST mod.sumReleaseKnown . sumId))
   let defs = case mod.shardRole of
                ShardSingle => mod
                _ => { helperVis := VisHidden } mod
@@ -404,9 +401,9 @@ emitSumReleases mod hasSharedPop groups = do
       _ <- declareHiddenExtern mod (MkExternDecl sccPopName "" "nounwind" lVoid [(lPtr, ""), (lI64, "")] True CCTail)
       pure ()
     _ => whenST hasSharedPop (emitSccPop defs)
-  forEachST groups (\g => do
-    forEachST g.members (emitSumRelease defs g.stepGroup)
-    whenJustST g.stepGroup (\groupId => forEachST g.members (emitSumSccStep mod groupId (stepShape g))))
+  forEachST groups (\g => case g.stepGroup of
+    Nothing => forEachST g.members (emitSumRelease defs)
+    Just c => forEachST g.members (emitSumSccStep defs c (stepShape g)))
 
 public export emitReset : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitReset = emitResetWith ensureSumReleaseChildrenHelper

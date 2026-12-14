@@ -58,7 +58,7 @@ stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
         (InstField s c i, [v]) => do
           guard (s == sid && c == cid && v == arg && n.home == arm.rgnId)
           go ns us (u :: seen) slots (Payload i :: lits)
-        (InstCall _ name, [v]) => do
+        (InstCall name, [v]) => do
           guard (name == g.fnName && n.home == arm.rgnId)
           fld <- lookupNode v g.nodes
           InstField s c i <- pure fld.instr | _ => Nothing

@@ -46,7 +46,7 @@ rewriteBody families fg =
           let TClosure cid = defTy d | _ => pure Nothing
           Just fam <- lookupST families cid | _ => pure Nothing
           _ <- pushSTVec ids nd.nodeId
-          pure (Just (rewriteApplyToCall fam.dispatchFnIdx fam.dispatchName body))
+          pure (Just (rewriteApplyToCall fam.dispatchName body))
         _ => pure (Just body)) fg.nodes | _ => pure Nothing
     used <- toListSTVec ids
     pure (Just (MkFnGraph fg.fnName ret fg.root nodes rs, used))
@@ -56,8 +56,8 @@ lastOpt []        = Nothing
 lastOpt [x]       = Just x
 lastOpt (_ :: xs) = lastOpt xs
 
-promoteTailAppliesFnST : STTable s FnGraph -> List UOpId -> FnGraph -> ST s (Either String FnGraph)
-promoteTailAppliesFnST allFnsTbl dispIds fg =
+promoteTailAppliesFnST : List UOpId -> FnGraph -> ST s (Either String FnGraph)
+promoteTailAppliesFnST dispIds fg =
   ifST (isNil dispIds) (pure (Right fg)) (do
     let nCap = definitionCapacity fg
         rLim = S (length fg.regions)
@@ -79,11 +79,9 @@ promoteTailAppliesFnST allFnsTbl dispIds fg =
       whenST retR (do
         Just term <- lookupST nm rn.term | Nothing => pure ()
         Just call <- lookupST nm cid | Nothing => pure ()
-        InstCall idx name <- pure call.instr | _ => pure ()
-        Just disp <- lookupST allFnsTbl idx | Nothing => pure ()
-        whenST (term.op == OpReturn && term.src == [cid] &&
-                disp.retTy == fg.retTy && length call.src == length disp.params) (do
-          insertST upds term.nodeId (promoteReturnToTailCall idx name call.src term)
+        InstCall name <- pure call.instr | _ => pure ()
+        whenST (term.op == OpReturn && term.src == [cid] && call.ty == fg.retTy) (do
+          insertST upds term.nodeId (promoteReturnToTailCall name call.src term)
           setBitST rmBits cid
           writeSTRef promRef True)))
     prom <- readSTRef promRef
@@ -111,14 +109,10 @@ defunctionalizeModuleChecked mod0 =
              errsRef <- newSTRef {s} (the (List (Nat, String)) [])
              -- Only source graphs that supply a lifted lambda need mutable indices.
              origins <- newSTBitSet plan.origFnCount
-             lamsTbl <- newSTTable (length plan.allLambdas)
+             let sites = concatMap (.sites) resolvedFams
+             forEachST sites (\ls => setBitST origins ls.fnIdx)
              idxRef <- newSTRef (the Nat 0)
-             forEachST plan.allLambdas (\ls => do
-               i <- readSTRef idxRef; writeSTRef idxRef (S i)
-               setBitST origins ls.fnIdx
-               insertST lamsTbl i ls)
              origTbl <- newSTTable plan.origFnCount
-             writeSTRef idxRef 0
              forEachST mod1.fns (\fg => do
                i <- readSTRef idxRef; writeSTRef idxRef (S i)
                needed <- testBitST origins i
@@ -127,16 +121,12 @@ defunctionalizeModuleChecked mod0 =
              forEachST resolvedFams (\f => insertST famsTbl f.closId f)
              rMap <- newSTTable 32; nMap <- newSTTable 64
              stk <- newSTVec 32; subRVec <- newSTVec 32; subNVec <- newSTVec 64
-             liftedVec <- newSTVec (length plan.allLambdas)
-             nextFnRef <- newSTRef plan.origFnCount
-             forEachST (sortLiftOrder plan.allLambdas) (\siteIdx => do
-               nIdx <- readSTRef nextFnRef
-               res <- liftOneLambdaST nIdx origTbl lamsTbl famsTbl rMap nMap stk subRVec subNVec siteIdx
+             liftedVec <- newSTVec (length sites)
+             forEachST (sortBy compareSites sites) (\site => do
+               res <- liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site
                case res of
-                 Left err => modifySTRef errsRef ((siteIdx, err) ::)
-                 Right lfn => do
-                   writeSTRef nextFnRef (S nIdx)
-                   _ <- pushSTVec liftedVec lfn; pure ())
+                 Left err => modifySTRef errsRef ((site.closId, err) ::)
+                 Right lfn => do _ <- pushSTVec liftedVec lfn; pure ())
              origOutVec <- newSTVec plan.origFnCount
              writeSTRef idxRef 0
              forEachST mod1.fns (\fg => do
@@ -151,33 +141,25 @@ defunctionalizeModuleChecked mod0 =
              compOrigs <- toListSTVec origOutVec
              liftedFns <- toListSTVec liftedVec
              let fnsAfterLift = compOrigs ++ liftedFns
-             -- Use each family's actual sites for both the environment
-             -- layout and the dispatcher. A missing site is never nullary.
-             Just groups <- mapStrictST (\fam => do
-               Just sites <- mapStrictST (lookupST lamsTbl) fam.lambdaIndices | _ => pure Nothing
-               body <- buildDispatcherST fam sites
-               pure (Just ((fam.sumId, map (map fst . capParams) sites), body))) resolvedFams
-               | _ => pure (Left [(0, "incomplete closure family")])
+             groups <- mapListST (\fam => do
+               body <- buildDispatcherST fam
+               pure ((fam.sumId, map (map fst . capParams) fam.sites), body)) resolvedFams
              let (newSums, dispFns) = unzip groups
              Just sumsTyped <- mapStrictST (closeSum (Dispatch famsTbl)) (mod1.sums ++ newSums)
                | _ => pure (Left [(0, "unbound family in constructor signature")])
              Just bodies <- mapStrictST (rewriteBody famsTbl) (fnsAfterLift ++ dispFns)
                | _ => pure (Left [(0, "unbound closure or application")])
              let fnsTyped = map fst bodies
-             allFnsTbl <- newSTTable (length fnsTyped)
-             fIdxRef <- newSTRef (the Nat 0)
-             forEachST fnsTyped (\fg => do
-               i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i); insertST allFnsTbl i fg)
              promVec <- newSTVec (length fnsTyped)
              let typed = MkUIRModule mod1.entryName sumsTyped fnsTyped
-             splits <- newSplits typed resolvedFams lamsTbl
-             writeSTRef fIdxRef 0
+             splits <- newSplits typed resolvedFams
+             writeSTRef idxRef 0
              forEachST bodies (\(fg, ds) => do
-               i <- readSTRef fIdxRef; writeSTRef fIdxRef (S i)
-               res <- promoteTailAppliesFnST allFnsTbl ds fg
+               i <- readSTRef idxRef; writeSTRef idxRef (S i)
+               res <- promoteTailAppliesFnST ds fg
                case res of
                  Left err  => modifySTRef errsRef ((i, err) ::)
-                 Right fg' => do body <- splitCalls splits typed allFnsTbl fg'
+                 Right fg' => do body <- splitCalls splits typed fg'
                                  _ <- pushSTVec promVec body; pure ())
              errs <- map reverse (readSTRef errsRef)
              case errs of

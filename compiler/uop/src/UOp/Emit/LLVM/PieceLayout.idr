@@ -86,7 +86,7 @@ linkedSlots = go 0 smEmpty
 
 -- Conventions belong to symbols. A continuation or a replaced worker
 -- body may mark a symbol too, but only the actual call site can discharge
--- the frame. Always use final names since IDs can precede compaction.
+-- the frame.
 export
 markTailST : StrMap (Nat, Ty) -> UIRModule -> ST s (STBitSet s)
 markTailST index m = do
@@ -96,7 +96,7 @@ markTailST index m = do
     i <- readSTRef position
     writeSTRef position (S i)
     forEachST f.nodes (\n => case n.instr of
-      InstTailCall _ name =>
+      InstTailCall name =>
         whenJustST (smLookup name index) (\(j, ty) => whenST (ty == f.retTy) $ do
           setBitST bits i
           setBitST bits j)

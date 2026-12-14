@@ -42,23 +42,6 @@ import public UOp.Pass.FrameCycles
 
 %default total
 
-||| The graph list, sum definitions and linked verifier index are fixed
-||| together. Only the module survives at runtime.
-export
-data VerifiedModule : (0 ph : Phase) -> (0 imports : RustRegistry) -> Type where
-  MkVerifiedModule : (m : UIRModule) -> (0 ok : LinkedProof ph imports m.sums m.fns) ->
-                     VerifiedModule ph imports
-
-export
-(.mod) : VerifiedModule ph imports -> UIRModule
-(.mod) (MkVerifiedModule m _) = m
-
-export
-verifyModule : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (VerifiedModule ph imports)
-verifyModule ph imports m = do
-  ok <- checkLinked ph imports m.sums m.fns
-  Right (MkVerifiedModule m ok)
-
 checkFunctions : (SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
                  UIRModule -> Either OwnershipError ()
 checkFunctions check m =
@@ -200,12 +183,16 @@ realize imports ds (Planned target p _) = do
   scheduled <- checkStage "arrays(PostArrays)" PhPostArrays imports arrays
   Right (Scheduled target scheduled ds stats counts)
 
-export
-prepareArrays : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either PipelineError (ArrayProgram imports)
-prepareArrays target imports raw = do
-  input <- checkStage "input(PreDefunc)" PhPreDefunc imports raw
+scheduleInput : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports ->
+                Either PipelineError (ArrayProgram imports)
+scheduleInput target imports input = do
   (closed, ds) <- closeFunctions imports input
   search target imports closed >>= realize imports ds
+
+export
+prepareArrays : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either PipelineError (ArrayProgram imports)
+prepareArrays target imports raw =
+  checkStage "input(PreDefunc)" PhPreDefunc imports raw >>= scheduleInput target imports
 
 rewriteFunctions : (imports : RustRegistry) -> ArrayProgram imports ->
                    Either PipelineError (VerifiedModule PhPostArrays imports, RewriteStats, Nat, StrWriterStats)
@@ -233,10 +220,14 @@ verifyPromises (MkVerifiedModule m linked) =
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
-allocate : (imports : RustRegistry) -> Demands -> LayoutTable ->
+allocate : (imports : RustRegistry) -> Maybe Demands -> Demands -> LayoutTable ->
            Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
-allocate imports selected layouts = do
-  let (owned, stats) = runMemoryPassWithStats selected layouts
+allocate imports original selected layouts = do
+  let rows = allocateRows selected layouts
+  traverse_ (\source =>
+    checkStage "original(PostMemory)" PhPostMemory imports (originalMemory source layouts rows)
+      >>= verifyPromises) original
+  let (owned, stats) = memoryOutput rows
   checked <- checkStage "memory(PostMemory)" PhPostMemory imports owned
   _ <- verifyPromises checked
   _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus PhPostMemory layouts checked.mod)
@@ -254,15 +245,16 @@ record MemoryPlan (0 imports : RustRegistry) where
   0 selected : Demands
   0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns
   maps : List (MapSite (demandProgram selected))
-  0 allocated : allocate imports selected layouts = Right (program, counts)
+  0 original : Maybe Demands
+  0 allocated : allocate imports original selected layouts = Right (program, counts)
 
 bindMemory : (imports : RustRegistry) -> (selected : Demands) ->
              (0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns) ->
-             (lays : LayoutTable) -> DirectReturns -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
-bindMemory imports selected linked lays results n with (allocate imports selected lays) proof ran
+             Maybe Demands -> (lays : LayoutTable) -> DirectReturns -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
+bindMemory imports selected linked original lays results n with (allocate imports original selected lays) proof ran
   _ | Left e = Left e
   _ | Right (program, stats) =
-    Right (MkMemoryPlan program lays results stats selected linked (mapSites (demandProgram selected)) ran, n)
+    Right (MkMemoryPlan program lays results stats selected linked (mapSites (demandProgram selected)) original ran, n)
 
 lowerMemory : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
               Either PipelineError (MemoryPlan imports, Nat)
@@ -272,16 +264,14 @@ lowerMemory target imports arrays = do
   let (promoted, n) = runStaticPromotion tenv arrays.mod
   let original = observeCalls promoted
   routed <- mapLeft ErrDirectResult (routeResults tenv original)
-  (stage, selected, returns) <- case routed of
-    Nothing => Right ("promotion(PostArrays)", original, noDirectReturns)
-    Just (selected, promises) => do
-      when (any (hasUniqueSumParam . (.params)) promoted.fns) $
-        checkStage "original(PostMemory)" PhPostMemory imports (runMemoryPass original layouts)
-          >>= verifyPromises
-      Right ("direct-results(PostArrays)", selected, promises)
+  let (stage, selected, returns, preceding) = case routed of
+        Nothing => ("promotion(PostArrays)", original, noDirectReturns, Nothing)
+        Just (next, promises) =>
+          let before = if any (hasUniqueSumParam . (.params)) promoted.fns then Just original else Nothing
+          in ("direct-results(PostArrays)", next, promises, before)
   ok <- mapLeft (ErrVerifyStage stage)
           (checkLinked PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns)
-  bindMemory imports selected ok layouts returns n
+  bindMemory imports selected ok preceding layouts returns n
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
               Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats)
@@ -343,9 +333,9 @@ memoryProgram : PreparedProgram imports -> VerifiedModule PhPostMemory imports
 memoryProgram (Prepared _ _ plan _ _ _ _ _ _) = plan.program
 
 export
-prepareMiddleEnd : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either PipelineError (PreparedProgram imports)
-prepareMiddleEnd target imports raw = do
-  p <- prepareArrays target imports raw
+prepareMiddleEnd : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (PreparedProgram imports)
+prepareMiddleEnd target imports source = do
+  p <- scheduleInput target imports source.input
   (rewritten, rs, n, sw) <- rewriteFunctions imports p
   (plan, promoted) <- lowerMemory p.hardware imports rewritten
   let is1 = { cafsMemoized $= (+ n) } p.counts
@@ -362,8 +352,8 @@ finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted) with (l
     in Right (MkPipelineResult plan.layouts frames stats (BoundWorkers jobs))
 
 export
-runMiddleEnd : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either PipelineError (PipelineResult imports)
-runMiddleEnd target imports raw = prepareMiddleEnd target imports raw >>= finishMiddleEnd
+runMiddleEnd : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (PipelineResult imports)
+runMiddleEnd target imports source = prepareMiddleEnd target imports source >>= finishMiddleEnd
 
 export
 emissionModule : PipelineResult imports -> UIRModule

@@ -49,7 +49,7 @@ data TrmcPlan
 
 destination : LayoutTable -> String -> Ty -> Nat -> UOpId -> UOpNode -> UOpNode -> Maybe TrmcArm
 destination layouts name ty arity top call con = do
-  InstCall _ callee <- Just call.instr | _ => Nothing
+  InstCall callee <- Just call.instr | _ => Nothing
   _ <- guard (callee == name && call.ty == ty && length call.src == arity)
   InstCon sid cid FreshCell <- Just con.instr | _ => Nothing
   _ <- guard (con.ty == TSum sid)
@@ -85,7 +85,7 @@ findArm layouts arena uses arity rn = do
           Nothing => if u == top && n.ty == arena.retTy
                        then walk top (Just n) us else pure Nothing
           Just parent => case n.instr of
-            InstCall _ _ => pure (destination layouts arena.fnName arena.retTy arity top n parent)
+            InstCall _ => pure (destination layouts arena.fnName arena.retTy arity top n parent)
             _ => case enclosingField layouts parent n of
               Just _ => walk top (Just n) us
               Nothing => pure Nothing
@@ -131,7 +131,7 @@ analyzeTrmcInFnST layouts fg0 =
             seen <- readSTRef otherRef
             unlessST seen $
               case nd.instr of
-                InstCall _ nm =>
+                InstCall nm =>
                   whenST (nm == fg0.fnName) $ do
                     isFr <- testBitST fnRetBS nd.home
                     isAr <- testBitST armCallBS nd.nodeId
@@ -146,7 +146,7 @@ data Route = Enter String | Worker String UOpId UOpId | Loop RegionId UOpId
 rewriteTermToTailCallST : STFnArena s -> UOpId -> List UOpId -> String -> ST s ()
 rewriteTermToTailCallST arena termId args callee = do
   Just tn <- lookupNodeST arena termId | Nothing => pure ()
-  putNodeST arena (mkTermNode termId TUnit tn.home args (InstTailCall 0 callee)).node
+  putNodeST arena (mkTermNode termId TUnit tn.home args (InstTailCall callee)).node
 
 -- Take the field address while the fresh cell is still owned here.
 -- Every enclosing constructor consumes its child, right up to the fill.
@@ -216,10 +216,10 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
       fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, v] (InstHole HoleFill)
       putRegionST wArena ({ stmts := rn.stmts ++ [fillId] } rn)
       putNodeST wArena ({ src := [rootParamId] } tc)
-    (InstTailCall cid nm, tcSrc) =>
+    (InstTailCall nm, tcSrc) =>
       ifST (nm == origName && length tcSrc == paramLen)
         (rewriteTermToTailCallST wArena rn.term (rootParamId :: holeParamId :: tcSrc) workerName)
-        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall cid nm)
+        (do callId <- appendFreshStmtST wArena retTy rid tcSrc (InstCall nm)
             fillId <- appendFreshStmtST wArena TUnit rid [holeParamId, callId] (InstHole HoleFill)
             putRegionST wArena ({ stmts := rn.stmts ++ [callId, fillId] } rn)
             putNodeST wArena (mkTermNode rn.term TUnit rid [rootParamId] InstReturn).node)
