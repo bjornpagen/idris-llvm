@@ -12,7 +12,6 @@ import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
-import Data.String
 import Data.SortedMap
 import Data.SortedMap.Dependent as DM
 import Decidable.Equality
@@ -97,6 +96,18 @@ checkReads path source seen (u :: us) with (source u) proof origin
         ReadOK done rest <- checkReads path source (DM.insert u (Proven (Loan origin roots)) parents) us
         Right (ReadOK done (Loan origin roots :: rest))
 
+backingAt : DenseIndex Backing -> (UOpId -> Bool) -> UOpId -> Backing
+backingAt defs credit u = case denseLookup u defs of
+  Nothing => Spent
+  Just Pinned => Pinned
+  Just support => if credit u then Pinned else support
+
+-- Pass the built index to a separate worker. Placing the index under
+-- an eta-expanded callback would rebuild the graph at every statement.
+readFrom : List UOpNode -> DenseIndex Backing -> ReadCheck
+readFrom path defs credit us =
+  map (const ()) (checkReads path (backingAt defs credit) DM.empty us)
+
 ||| Build one definition index per graph. The count checker supplies
 ||| current credits on each read, including unpacked slots and loads.
 export
@@ -108,7 +119,7 @@ prepareReads managed fg =
         forEachST fg.nodes (\n => writeSTArrayNat slots n.nodeId (Just (stmt n)))
         forEachST fg.regions (\r => forEachST r.args (\a => writeSTArrayNat slots a.argId (Just (arg a))))
         pure (MkDenseIndex !(freezeSTArray slots)))
-  in \credit, us => map (const ()) (checkReads fg.nodes (at definitions credit) DM.empty us)
+  in readFrom fg.nodes definitions
   where
     arg : BlockArg -> Backing
     arg a = if a.argMode == Borrow || not (requiresCredit managed a.argTy) then Pinned else Spent
@@ -116,12 +127,6 @@ prepareReads managed fg =
     stmt : UOpNode -> Backing
     stmt n = if isImmortalVal n || not (requiresCredit managed n.ty) then Pinned
              else case loanParents n of [] => Spent; v :: vs => Through v vs
-
-    at : DenseIndex Backing -> (UOpId -> Bool) -> UOpId -> Backing
-    at defs credit u = case denseLookup u defs of
-      Nothing => Spent
-      Just Pinned => Pinned
-      Just support => if credit u then Pinned else support
 
 ||| A jump reads its entire actual vector in the old environment.
 ||| A Borrow slot must outlive every local credit that could move or
@@ -506,15 +511,15 @@ buildReuseTableST sumTbl sumCap layouts = do
   pure tbl
 
 reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> UOpNode -> ST s Bits64
-reuseUnchangedMaskST defs deadId conNd = case conNd.arg of ArgCon sid cid _ => go sid cid 0 conNd.src 0; _ => pure 0
+reuseUnchangedMaskST defs deadId conNd = case conNd.instr of InstCon sid cid _ => go sid cid 0 conNd.src 0; _ => pure 0
   where
     go : Nat -> Nat -> Nat -> List UOpId -> Bits64 -> ST s Bits64
     go _ _ _ [] acc = pure acc
     go sid cid idx (fId :: rest) acc = ifST (idx >= 64) (pure acc) $ do
       mFnd <- resultAtST defs fId
       let bit : Bits64 = case mFnd of
-            Just fnd => case (fnd.op, fnd.arg, fnd.src) of
-              (OpField, ArgField fsid fcid fidx, [cell]) =>
+            Just fnd => case (fnd.instr, fnd.src) of
+              (InstField fsid fcid fidx, [cell]) =>
                 if cell == deadId && fsid == sid && fcid == cid && fidx == idx
                   then prim__shl_Bits64 1 (cast (cast {to = Integer} idx)) else 0
               _ => 0
@@ -535,15 +540,15 @@ dropReuseBytesWithInfoST env xNd xInfo rgnId = do
   case mCid of Just knownCid => lookupST xInfo.ctorSizes knownCid; Nothing => pure xInfo.uniformNonAtomBytes
 
 conReuseBytesST : STTable s (SumReuseInfoST s) -> UOpNode -> ST s (Maybe Nat)
-conReuseBytesST reuseTbl conNd = case (conNd.op, conNd.arg) of
-  (OpCon, ArgCon cSid cCid 0) =>
+conReuseBytesST reuseTbl conNd = case conNd.instr of
+  InstCon cSid cCid 0 =>
     ifST (isStaticCellFlag conNd.flags) (pure Nothing) $ do
       mInfo <- lookupST reuseTbl cSid
       case mInfo of Just cInfo => lookupST cInfo.ctorSizes cCid; Nothing => pure Nothing
   _ => pure Nothing
 
 isFullDropNode : UOpNode -> Maybe UOpId
-isFullDropNode nd = case (nd.op, nd.arg, nd.src) of (OpDrop, ArgDrop DropFull, [x]) => Just x; _ => Nothing
+isFullDropNode nd = case (nd.instr, nd.src) of (InstDrop DropFull, [x]) => Just x; _ => Nothing
 
 turnDropToResetST : FnMutEnv s -> UOpNode -> ST s ()
 turnDropToResetST env dropNd = do
@@ -580,8 +585,8 @@ choose (c :: rest@(_ :: _)) =
       if score >= snd old then (new, score) else old
 
 rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
-rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.arg of
-  ArgCon sid cid _ => do
+rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.instr of
+  InstCon sid cid _ => do
     putResultST env ({ instr := InstReuse sid cid mask, src := tokId :: conNd.src } conNd)
     modifySTRef env.counters.reusesRef S
   _ => pure ()
@@ -804,11 +809,15 @@ prepareCalls demands =
     pure ({ fns := fns' } mod)))
   where
     stripNode : StrMap (Nat, List Bool) -> UOpNode -> UOpNode
-    stripNode sm nd = case nd.arg of
-      ArgCall _ nm => case smLookup nm sm of
-        Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
-        Nothing => nd
+    stripNode sm nd = case nd.instr of
+      InstCall _ nm => strip nm
+      InstTailCall _ nm => strip nm
       _ => nd
+      where
+        strip : String -> UOpNode
+        strip nm = case smLookup nm sm of
+          Just (kLen, keep) => if length nd.src == kLen then { src := filterByMask keep nd.src } nd else nd
+          Nothing => nd
 
 public export
 eliminateDeadParams : UIRModule -> UIRModule
@@ -835,262 +844,231 @@ public export
 Show UniquenessRefusal where
   show = uniquenessDiagnostic "<module>"
 
-demangleIdrisFn : String -> String
-demangleIdrisFn raw = pack (map (\c => if c == '_' then '.' else c) (stripLastFnSuffix (stripIdrPrefix (unpack raw))))
+-- A binding or function result has one slot regardless of the number
+-- of predecessors. A dynamic constructor or successful reuse starts a
+-- lifetime. An unknown producer, including a field of an otherwise
+-- unshared parent, confers no right to mutate the result.
+record Endpoint where
+  constructor Site
+  result, inputs : Nat
+
+data Origin = Fresh | FromSlot Nat
+
+record Supply (0 s : Type) where
+  constructor Links
+  upstream, downstream : STNatMap s (List Nat)
+  lost : STBitSet s
+  promised, recycled, retains : STWorklist s VisitOnce
+  loans : STBitSet s
+  uses : STRef s (List (List Nat))
+
+-- A selector can expose either input under another identity.
+aliases : UOpNode -> List UOpId
+aliases n = case n.ty of
+  TSum _ => case n.instr of
+    InstWhere => loanParents n
+    InstGuard _ _ _ => loanParents n
+    _ => []
+  _ => []
+
+indexSlots : List FnGraph -> (StrMap Endpoint, Nat)
+indexSlots = foldl enter (smEmpty, 0)
   where
-    stripIdrPrefix : List Char -> List Char
-    stripIdrPrefix ('i' :: 'd' :: 'r' :: '_' :: rest) = rest
-    stripIdrPrefix cs = cs
+    enter : (StrMap Endpoint, Nat) -> FnGraph -> (StrMap Endpoint, Nat)
+    enter (names, next) f =
+      let (args, end) = foldl (\(start, pos), r =>
+              (if f.root == r.rgnId then pos else start, pos + length r.args))
+              (S next, S next) f.regions
+          limit = foldl (\k, n => if isNil (aliases n) then k else S k) end f.nodes
+      in (smInsert f.fnName (Site next args) names, limit)
 
-    stripLastFnSuffix : List Char -> List Char
-    stripLastFnSuffix cs = maybe cs reverse (findLastCut [] Nothing cs)
-      where
-        findLastCut : List Char -> Maybe (List Char) -> List Char -> Maybe (List Char)
-        findLastCut _ lastHit [] = lastHit
-        findLastCut accRev _ ('_' :: '_' :: 'f' :: rest) = findLastCut ('_' :: accRev) (Just accRev) ('_' :: 'f' :: rest)
-        findLastCut accRev lastHit (c :: rest) = findLastCut (c :: accRev) lastHit rest
+-- Switch alternatives immediately under a definition's home are
+-- mutually exclusive for one lifetime. Repeating that home binds a
+-- new value. A split inside a nested loop cannot establish this fact.
+data Exposure = Anywhere | Choice RegionId
 
-record UniqFnIdxST (0 s : Type) where
-  constructor MkUniqFnIdxST
-  fg        : FnGraph
-  pOff, pLen, rgnCount : Nat
-  nodeTbl   : STTable s UOpNode
-  rgnTbl    : STTable s RegionNode
-  mRoot     : Maybe RegionNode
-  paramSlot : STTable s Nat
-  dupVals   : STBitSet s
+data Conflict : Exposure -> Exposure -> Type where
+  Possible : Conflict x y
+  Apart : (0 distinct : (a == b) = False) -> Conflict (Choice a) (Choice b)
 
-hasPrecedingDupRevST : STTable s UOpNode -> List UOpId -> UOpId -> ST s Bool
-hasPrecedingDupRevST _ [] _ = pure False
-hasPrecedingDupRevST nodeTbl (sid :: rest) val = do
-  mNd <- lookupST nodeTbl sid
-  case mNd of
-    Nothing => pure False
-    Just nd => ifST (nd.op /= OpDup) (pure False) $ case nd.src of
-      (s :: _) => ifST (s == val) (pure True) (hasPrecedingDupRevST nodeTbl rest val)
-      []       => hasPrecedingDupRevST nodeTbl rest val
+overlap : (x, y : Exposure) -> Conflict x y
+overlap (Choice a) (Choice b) with (a == b) proof eq
+  _ | False = Apart eq
+  _ | True = Possible
+overlap _ _ = Possible
 
--- A field chain visits a strict ancestor of the current definition at
--- each step. Its length is bounded by the definitions of this graph.
-peelFieldsST : List UOpNode -> STTable s UOpNode -> UOpId -> ST s UOpId
-peelFieldsST [] _ u = pure u
-peelFieldsST (_ :: k) nodeTbl u = do
-  mNd <- lookupST nodeTbl u
-  case mNd of Just nd => (case (nd.op, nd.src) of (OpField, s :: _) => peelFieldsST k nodeTbl s; _ => pure u); Nothing => pure u
+under : STNatMap s RegionNode -> List RegionNode -> RegionId -> RegionId -> ST s Exposure
+under _ [] _ _ = pure Anywhere
+under blocks (_ :: rest) home use = do
+  Just r <- lookupNatMap blocks use | Nothing => pure Anywhere
+  let Just p = r.parent | Nothing => pure Anywhere
+  ifST (home == use) (pure Anywhere) $
+    ifST (home == p)
+      (pure (if r.kind == RgnSwitchArm then Choice use else Anywhere))
+      (under blocks rest home p)
 
-listAtU : Nat -> List a -> Maybe a
-listAtU _ [] = Nothing
-listAtU Z (x :: _) = Just x
-listAtU (S k) (_ :: xs) = listAtU k xs
+indexSupply : Demands -> StrMap Endpoint -> Supply s -> FnGraph -> ST s ()
+indexSupply demands names links f = do
+  Just fn <- pure (smLookup f.fnName names) | Nothing => pure ()
+  let cap = definitionCapacity f
+      height = regionCapacity f
+  blocks <- fromListNatMap height (map (\r => (r.rgnId,r)) f.regions)
+  returns <- computeFnRetRgnsST blocks f.regions height
+  sites <- newSTNatMap height
+  origin <- newSTNatMap {a = (RegionId,Origin)} cap
+  offers <- newSTNatMap cap
+  copies <- newSTNatMap {a = Exposure} cap
+  next <- newSTRef (S fn.result)
+  let link : Nat -> Nat -> ST s ()
+      link dst k = consNatMap links.upstream dst k >> consNatMap links.downstream k dst
+      -- A transferred extra credit can persist inside a different
+      -- object even after the local count returns to one.
+      expose : RegionId -> UOpId -> ST s ()
+      expose r u = do
+        Just (home, source) <- lookupNatMap origin u | Nothing => pure ()
+        case source of
+          Fresh => pure ()
+          FromSlot k => do
+            True <- testBitST links.loans k | False => pure ()
+            _ <- pushWorklist links.retains k
+            pure ()
+        site <- under blocks f.regions home r
+        modifyNatMap copies u (\prev => Just (maybe site (const Anywhere) prev))
+      offer : RegionId -> Nat -> UOpId -> ST s ()
+      offer r dst u = do
+        Just (home, source) <- lookupNatMap origin u | Nothing => setBitST links.lost dst
+        consNatMap offers u dst
+        case source of Fresh => pure (); FromSlot k => link dst k
+        Just threat <- lookupNatMap copies u | Nothing => pure ()
+        use <- under blocks f.regions home r
+        case overlap threat use of
+          Apart _ => pure ()
+          Possible => setBitST links.lost dst
+      actuals : RegionId -> Nat -> List UOpId -> ST s ()
+      actuals _ _ [] = pure ()
+      actuals r dst (u :: us) = offer r dst u >> actuals r (S dst) us
+  forEachST f.regions $ \r => do
+    pos <- readSTRef next
+    insertNatMap sites r.rgnId pos
+    forEachST r.args $ \a => do
+      k <- readSTRef next
+      writeSTRef next (S k)
+      let TSum _ = a.argTy | _ => pure ()
+      insertNatMap origin a.argId (r.rgnId, FromSlot k)
+      whenST (a.argMode == Borrow) (setBitST links.loans k)
+      whenST (a.argMode == Unique) $ do
+        _ <- pushWorklist links.promised k
+        pure ()
+      -- External entries can rely only on their declared contract.
+      let supplied = case r.kind of
+            RgnFnBody => a.argMode == Unique || privateBoundary demands f.fnName
+            RgnMemo => True
+            _ => isLabelKind r.kind
+      unlessST (supplied && a.argMode /= Borrow) (setBitST links.lost k)
+  forEachST f.nodes $ \n => do
+    let TSum _ = n.ty | _ => pure ()
+    let add = \src => insertNatMap origin n.nodeId (n.home, src)
+    case n.instr of
+      InstCon _ _ 0 => unlessST (isImmortalVal n) (add Fresh)
+      InstReuse _ _ _ => add Fresh
+      InstCall _ name => whenJustST (smLookup name names) (add . FromSlot . (.result))
+      _ => unlessST (isNil (aliases n)) $ do
+        k <- readSTRef next
+        writeSTRef next (S k)
+        add (FromSlot k)
+        setBitST links.lost k
+  -- A managed store retains its replacement inside the slot. Exchange
+  -- moves the replacement instead. Foreign borrowers may keep a copy.
+  forEachST f.nodes $ \n => do
+    let retained = case n.instr of
+          InstDup => n.src
+          InstStore _ => n.src
+          InstExtCall _ _ => n.src
+          _ => aliases n
+    forEachST retained (expose n.home)
+  forEachST f.nodes $ \n => do
+    let local : RegionId -> ST s ()
+        local r = do
+          Just slot <- lookupNatMap sites r | Nothing => pure ()
+          actuals n.home slot n.src
+    case n.instr of
+      InstReset => forEachST n.src $ \u => do
+        Just (_,FromSlot k) <- lookupNatMap origin u | _ => pure ()
+        _ <- pushWorklist links.recycled k
+        offer n.home k u
+      InstJump r => local r
+      InstMemoDelay _ r => local r
+      InstCall _ name => whenJustST (smLookup name names) (\dst => actuals n.home dst.inputs n.src)
+      InstTailCall _ name => whenJustST (smLookup name names) (\dst => do
+        actuals n.home dst.inputs n.src
+        exits <- testBitST returns n.home
+        whenST exits (link fn.result dst.result))
+      InstReturn => do
+        exits <- testBitST returns n.home
+        whenST exits (forEachST n.src (offer n.home fn.result))
+      _ => unlessST (isNil (aliases n)) $ do
+        Just (_,FromSlot k) <- lookupNatMap origin n.nodeId | _ => pure ()
+        forEachST (aliases n) (offer n.home k)
 
-||| Total interprocedural uniqueness-promise verifier. Refuses any call or
-||| suspension capture that passes a shared value to an in-place rebuilding parameter.
+  groups <- valuesNatMap offers
+  forEachST groups $ \xs => case xs of
+    _ :: _ :: _ => modifySTRef links.uses (xs ::)
+    _ => pure ()
+
+-- A borrower may retain a reference inside a different result. Trace
+-- that possibility through intervening forwarding loans. Count each
+-- group of actual uses once, even with many loans of the same object.
+closeLoans : Supply s -> ST s ()
+closeLoans links = do
+  drainVisitOnce links.retains $ \k => do
+    sources <- lookupNatMapOr links.upstream k []
+    forEachST sources $ \a => do
+      True <- testBitST links.loans a | False => pure ()
+      _ <- pushWorklist links.retains a
+      pure ()
+  groups <- readSTRef links.uses
+  forEachST groups $ \xs => do
+    retained <- anyInBitSetST (visitedSet links.retains) xs
+    whenST retained (forEachST xs (setBitST links.lost))
+
+spread : STWorklist s VisitOnce -> STNatMap s (List Nat) -> ST s ()
+spread jobs edges = drainVisitOnce jobs (\u => lookupNatMapOr edges u [] >>= pushAllWorklist jobs)
+
+||| The count verifier proves the actual credit is live. Require also
+||| that its provenance is exclusive and every route to a promised
+||| reset preserves that exclusivity, independently of schedule order.
 public export
 checkUniquenessPromises : UIRModule -> Either UniquenessRefusal ()
-checkUniquenessPromises mod =
-  if isNil mod.fns then Right ()
-  else runST (\s => do
-    let (fnMap, totP) = indexFnSlots mod.fns 0 smEmpty 0
-    reqUniq <- newSTBitSet {s} totP; offRef <- newSTRef (the Nat 0)
-    forEachST mod.fns (\fg => do
-      pOff <- readSTRef offRef; writeSTRef offRef (pOff + length fg.params)
-      whenST (hasUniqueSumParam fg.params) $
-        whenJustST (lookupRegion fg.root fg.regions) (\root => do
-          resets <- newSTBitSet (definitionCapacity fg)
-          forEachST fg.nodes (\nd => case (nd.op, nd.src) of (OpReset, x :: _) => setBitST resets x; _ => pure ())
-          seedParams reqUniq resets pOff fg.params root.params))
-    empty0 <- isEmptyST reqUniq
-    ifST empty0 (pure (Right ())) $ do
-      ufns <- newSTVec (length mod.fns); writeSTRef offRef 0
-      forEachST mod.fns (\fg => do
-        pOff <- readSTRef offRef
-        let pLen = length fg.params
-        writeSTRef offRef (pOff + pLen)
-        let nCap = definitionCapacity fg
-        nTbl <- newSTTable nCap; rTbl <- newSTTable (regionCapacity fg)
-        dups <- newSTBitSet nCap; pSlot <- newSTTable nCap
-        forEachST fg.nodes (\nd => do
-          insertST nTbl nd.nodeId nd
-          case (nd.op, nd.src) of (OpDup, x :: _) => setBitST dups x; _ => pure ())
-        forEachST fg.regions (\rn => insertST rTbl rn.rgnId rn)
-        mRoot <- lookupST rTbl fg.root
-        whenJustST mRoot (\rt => do
-          iRef <- newSTRef (the Nat 0)
-          forEachST rt.params (\p => do i <- readSTRef iRef; writeSTRef iRef (S i); insertST pSlot p i))
-        _ <- pushSTVec ufns (MkUniqFnIdxST fg pOff pLen (length fg.regions) nTbl rTbl mRoot pSlot dups); pure ())
-      nFns <- lenSTVec ufns
-      let reqArgsOf : UOpNode -> ST s (List UOpId)
-          reqArgsOf cnd = case cnd.arg of
-            ArgCall _ nm => case smLookup nm fnMap of Just (cOff, cLen) => collectReqArgs reqUniq cOff cLen 0 cnd.src; Nothing => pure []
-            _ => pure []
-      chRef <- newSTRef False
-      whileFuelST (S totP) $ do
-        writeSTRef chRef False
-        forRangeST 0 nFns (\fi => do
-          mU <- readSTVec ufns fi
-          whenJustST mU (\ufn => whenJustST ufn.mRoot (\_ =>
-            forEachST ufn.fg.regions (\rn => do
-              let propArg : List UOpId -> UOpId -> ST s ()
-                  propArg revPrev arg = do
-                    rootSrc <- peelFieldsST ufn.fg.nodes ufn.nodeTbl arg
-                    hasD <- hasPrecedingDupRevST ufn.nodeTbl revPrev rootSrc
-                    unlessST hasD $ do
-                      mPi <- lookupST ufn.paramSlot rootSrc
-                      whenJustST mPi (\pi => whenST (pi < ufn.pLen) $ do
-                        let gs = ufn.pOff + pi
-                        already <- testBitST reqUniq gs
-                        unlessST already (setBitST reqUniq gs >> writeSTRef chRef True))
-              revRef <- newSTRef (the (List UOpId) [])
-              forEachST rn.stmts (\sid => do
-                revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
-                whenJustST mNd (\nd => whenST (nd.op == OpCall) (do args <- reqArgsOf nd; forEachST args (propArg revPrev)))
-                writeSTRef revRef (sid :: revPrev))
-              mTn <- lookupST ufn.nodeTbl rn.term
-              whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
-                revAll <- readSTRef revRef; args <- reqArgsOf tn; forEachST args (propArg revAll))))))
-        readSTRef chRef
-      errRef <- newSTRef (the (Maybe UniquenessRefusal) Nothing)
-      let failIfNone : UniquenessRefusal -> ST s ()
-          failIfNone ref = do e <- readSTRef errRef; whenST (isNothing e) (writeSTRef errRef (Just ref))
-      let isExclUnpacked : UniqFnIdxST s -> RegionId -> UOpId -> ST s Bool
-          isExclUnpacked ufn rgnId startCur = go ufn.fg.nodes startCur
-            where
-              go : List UOpNode -> UOpId -> ST s Bool
-              go [] _ = pure False
-              go (_ :: step) cur = do
-                mNd <- lookupST ufn.nodeTbl cur
-                case mNd of
-                  Nothing => pure False
-                  Just nd => case (nd.op, nd.arg, nd.src) of
-                    (OpField, ArgField _ cid fidx, parent :: _) =>
-                      let reads = length (filter (\u => case (u.op, u.arg, u.src) of
-                                    (OpField, ArgField _ ucid ufidx, up :: _) => up == parent && ucid == cid && ufidx == fidx
-                                    _ => False) ufn.fg.nodes)
-                      in ifST (reads > 1) (pure False) $ do
-                           mPnd <- lookupST ufn.nodeTbl parent; mPi <- lookupST ufn.paramSlot parent
-                           uniqP <- case mPi of
-                             Nothing => pure False
-                             Just sl => case listAtU sl ufn.fg.params of
-                               Just (_, Unique) => pure True
-                               _ => ifST (sl < ufn.pLen) (testBitST reqUniq (ufn.pOff + sl)) (pure False)
-                           anyDup <- testBitST ufn.dupVals parent
-                           ifST ((uniqP || maybe False (\p => p.op == OpCall || p.op == OpCon) mPnd) && not anyDup) (pure True) $ do
-                             exclByReset <- case mPi of
-                               Nothing => pure False
-                               Just sl => do
-                                 rq <- ifST (sl < ufn.pLen) (testBitST reqUniq (ufn.pOff + sl)) (pure False)
-                                 ifST (not rq) (pure False) $
-                                   anyScopeAncestorST ufn.rgnCount ufn.rgnTbl rgnId True (\a => anyResetOf ufn.nodeTbl parent a.stmts)
-                             ifST exclByReset (pure True) (go step parent)
-                    _ => pure False
-      let memoCapReqUniq : UniqFnIdxST s -> RegionId -> UOpId -> ST s Bool
-          memoCapReqUniq ufn memoR capParam = do
-            hitRef <- newSTRef False
-            forEachST ufn.fg.regions (\rn => do
-              h <- readSTRef hitRef
-              unlessST h $ do
-                inMemo <- anyScopeAncestorST ufn.rgnCount ufn.rgnTbl rn.rgnId True (\a => pure (a.rgnId == memoR))
-                whenST inMemo $ do
-                  revRef <- newSTRef (the (List UOpId) [])
-                  forEachST rn.stmts (\sid => do
-                    h2 <- readSTRef hitRef
-                    unlessST h2 $ do
-                      revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
-                      whenJustST mNd (\nd => whenST (nd.op == OpCall) $ do
-                        args <- reqArgsOf nd
-                        forEachST args (\arg => whenST (arg == capParam) $ do
-                          hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev capParam; unlessST hd (writeSTRef hitRef True)))
-                      writeSTRef revRef (sid :: revPrev))
-                  h3 <- readSTRef hitRef
-                  unlessST h3 $ do
-                    mTn <- lookupST ufn.nodeTbl rn.term
-                    whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
-                      revAll <- readSTRef revRef; args <- reqArgsOf tn
-                      forEachST args (\arg => whenST (arg == capParam) $ do
-                        hd <- hasPrecedingDupRevST ufn.nodeTbl revAll capParam; unlessST hd (writeSTRef hitRef True))))
-            readSTRef hitRef
-      let checkCallNode : UniqFnIdxST s -> RegionNode -> List UOpId -> UOpNode -> ST s ()
-          checkCallNode ufn rn revPrev cnd = case cnd.arg of
-            ArgCall _ rawCallee => do
-              args <- reqArgsOf cnd
-              forEachST args (\arg => do
-                e <- readSTRef errRef
-                whenST (isNothing e) $ do
-                  hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev arg
-                  whenST hd $ do
-                    ex <- isExclUnpacked ufn rn.rgnId arg
-                    unlessST ex $ do
-                      let callee = demangleIdrisFn rawCallee
-                      failIfNone (MkUniquenessRefusal
-                        ("shared argument passed to in-place parameter of " ++ callee)
-                        ("pass an unshared linear value to " ++ callee)))
-            _ => pure ()
-      forRangeST 0 nFns (\fi => do
-        e0 <- readSTRef errRef
-        whenST (isNothing e0) $ do
-          mU <- readSTVec ufns fi
-          whenJustST mU (\ufn =>
-            forEachST ufn.fg.regions (\rn => do
-              e1 <- readSTRef errRef
-              whenST (isNothing e1) $ do
-                revRef <- newSTRef (the (List UOpId) [])
-                forEachST rn.stmts (\sid => do
-                  e2 <- readSTRef errRef
-                  whenST (isNothing e2) $ do
-                    revPrev <- readSTRef revRef; mNd <- lookupST ufn.nodeTbl sid
-                    whenJustST mNd (\nd => case nd.op of
-                      OpCall => checkCallNode ufn rn revPrev nd
-                      OpMemoDelay => case nd.arg of
-                        ArgMemoDelay _ memoR => do
-                          mMr <- lookupST ufn.rgnTbl memoR
-                          whenJustST mMr (\mr =>
-                            forEachST (zip nd.src mr.params) (\(arg, capParam) => do
-                              e3 <- readSTRef errRef
-                              whenST (isNothing e3) $ do
-                                hd <- hasPrecedingDupRevST ufn.nodeTbl revPrev arg
-                                whenST hd $ do
-                                  rq <- memoCapReqUniq ufn mr.rgnId capParam
-                                  whenST rq $ failIfNone (MkUniquenessRefusal
-                                    "shared value captured into a suspension that rebuilds it in place"
-                                    "finish reading the value before capturing it into a suspension")))
-                        _ => pure ()
-                      _ => pure ())
-                    writeSTRef revRef (sid :: revPrev))
-                e4 <- readSTRef errRef
-                whenST (isNothing e4) $ do
-                  mTn <- lookupST ufn.nodeTbl rn.term
-                  whenJustST mTn (\tn => whenST (tn.op == OpTailCall) $ do
-                    revAll <- readSTRef revRef; checkCallNode ufn rn revAll tn))))
-      map (maybe (Right ()) Left) (readSTRef errRef))
-  where
-    indexFnSlots : List FnGraph -> Nat -> StrMap (Nat, Nat) -> Nat -> (StrMap (Nat, Nat), Nat)
-    indexFnSlots [] _ m tot = (m, tot)
-    indexFnSlots (fg :: rest) off m tot =
-      let pLen = length fg.params
-      in indexFnSlots rest (off + pLen) (maybe (smInsert fg.fnName (off, pLen) m) (const m) (smLookup fg.fnName m)) (tot + pLen)
-
-    seedParams : STBitSet s -> STBitSet s -> Nat -> List (Ty, OwnershipMode) -> List UOpId -> ST s ()
-    seedParams _ _ _ [] _ = pure ()
-    seedParams _ _ _ _ [] = pure ()
-    seedParams reqUniq resets gs ((ty, mode) :: ps) (pId :: pids) = do
-      case (mode, ty) of
-        (Unique, TSum _) => do r <- testBitST resets pId; whenST r (setBitST reqUniq gs)
-        _                => pure ()
-      seedParams reqUniq resets (S gs) ps pids
-
-    collectReqArgs : STBitSet s -> Nat -> Nat -> Nat -> List UOpId -> ST s (List UOpId)
-    collectReqArgs _ _ _ _ [] = pure []
-    collectReqArgs reqUniq cOff cLen idx (a :: as) =
-      ifST (idx >= cLen) (pure []) $ do
-        r <- testBitST reqUniq (cOff + idx); rest <- collectReqArgs reqUniq cOff cLen (S idx) as
-        pure (if r then a :: rest else rest)
-
-    anyResetOf : STTable s UOpNode -> UOpId -> List UOpId -> ST s Bool
-    anyResetOf _ _ [] = pure False
-    anyResetOf nodeTbl target (sid :: rest) = do
-      mS <- lookupST nodeTbl sid
-      let hit = case mS of Just nd => (case (nd.op, nd.src) of (OpReset, x :: _) => x == target; _ => False); Nothing => False
-      ifST hit (pure True) (anyResetOf nodeTbl target rest)
+checkUniquenessPromises m =
+  if not (any (hasUniqueSumParam . (.params)) m.fns) then Right ()
+  else runST $ \s => do
+    let (names, size) = indexSlots m.fns
+    up <- newSTNatMap {s} size
+    down <- newSTNatMap size
+    lost <- newSTBitSet size
+    starts <- newVisitWorklist size
+    ends <- newVisitWorklist size
+    retains <- newVisitWorklist size
+    loans <- newSTBitSet size
+    uses <- newSTRef []
+    let links = Links up down lost starts ends retains loans uses
+    forEachST m.fns (indexSupply (observeCalls m) names links)
+    closeLoans links
+    spread starts down
+    spread ends up
+    -- The intersection contains precisely the slots on a route from
+    -- a promised input to a reset. Every supplier owes that same right.
+    required <- newVisitWorklist size
+    forEachBitST (visitedSet starts) $ \k => do
+      True <- isVisited ends k | False => pure ()
+      _ <- pushWorklist required k
+      pure ()
+    spread required up
+    bad <- intersectsST (visitedSet required) lost
+    pure $ if bad then Left (MkUniquenessRefusal
+             "cannot establish exclusive ownership at an in-place handoff"
+             "transfer the sole owner without retaining aliases")
+           else Right ()
 
 -- 5. Top-level memory pass orchestration
 

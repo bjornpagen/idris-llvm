@@ -48,11 +48,11 @@ buildFnParamsMap mod = go mod.fns smEmpty
 
 public export
 childBodyOf : UOpNode -> Maybe RegionId
-childBodyOf nd = case (nd.op, nd.arg) of
-  (OpArrayBuild, ArgArrayBuild _ bR) => Just bR
-  (OpRange,      ArgRange _ bR)      => Just bR
-  (OpReduce,     ArgReduce _ bR)     => Just bR
-  _                                  => Nothing
+childBodyOf nd = case nd.instr of
+  InstArrayBuild _ bR => Just bR
+  InstRange _ bR => Just bR
+  InstReduce _ bR => Just bR
+  _ => Nothing
 
 export
 resultAtST : STNatMap s Definition -> UOpId -> ST s (Maybe UOpNode)
@@ -356,9 +356,9 @@ computeTermLiveIntoST idx sc live stk rn = do
   clearAllST live
   mTn <- resultAtST idx.defs rn.term
   whenJustST mTn (\tn => do
-    case (tn.op, tn.arg) of
-      (OpSwitch, ArgSwitch arms defR) => forEachST (switchEntries arms defR) (unionRgn . fst)
-      (OpJump,   ArgJump targetR)     => unionChildMinusParamsIntoST idx sc targetR live
+    case tn.instr of
+      InstSwitch arms defR => forEachST (switchEntries arms defR) (unionRgn . fst)
+      InstJump targetR => unionChildMinusParamsIntoST idx sc targetR live
       _ => pure ()
     roles <- scopeRolesST sc rn.term
     markRolesIntoST idx sc live stk roles)
@@ -396,9 +396,9 @@ regionOutTargetsST defs rn = do
   out <- newSTVec 8
   forEachST rn.stmts (\s => do mSn <- resultAtST defs s; whenJustST (mSn >>= childBodyOf) (\bR => do _ <- pushSTVec out bR; pure ()))
   mTn <- resultAtST defs rn.term
-  whenJustST mTn (\tn => case (tn.op, tn.arg) of
-    (OpJump,   ArgJump tR)          => do _ <- pushSTVec out tR; pure ()
-    (OpSwitch, ArgSwitch arms defR) => forEachST (switchEntries arms defR) (\(t, _) => do _ <- pushSTVec out t; pure ())
+  whenJustST mTn (\tn => case tn.instr of
+    InstJump tR => do _ <- pushSTVec out tR; pure ()
+    InstSwitch arms defR => forEachST (switchEntries arms defR) (\(t, _) => do _ <- pushSTVec out t; pure ())
     _                               => pure ())
   toListSTVec out
 
@@ -593,9 +593,9 @@ computeLiveInFixpointST idx sc = do
               modifySTRef edges S
       forEachST rn.stmts (\sid => do mSn <- resultAtST idx.defs sid; whenJustST (mSn >>= childBodyOf) addPred)
       mTn <- resultAtST idx.defs rn.term
-      whenJustST mTn (\tn => case (tn.op, tn.arg) of
-        (OpSwitch, ArgSwitch arms defR) => forEachST (switchEntries arms defR) (addPred . fst)
-        (OpJump,   ArgJump targetR)     => addPred targetR
+      whenJustST mTn (\tn => case tn.instr of
+        InstSwitch arms defR => forEachST (switchEntries arms defR) (addPred . fst)
+        InstJump targetR => addPred targetR
         _                               => pure ())))
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32
   -- A pop spends either the initial region visit or a new live bit

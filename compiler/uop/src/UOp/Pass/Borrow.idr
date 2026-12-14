@@ -321,10 +321,10 @@ buildBorrowEnv boundaries fns layouts = do
     forEachST fg.regions (\rn => insertST rgnTbl rn.rgnId rn)
     forEachST fg.nodes (\nd => do
       insertST nodeTbl nd.nodeId nd
-      case (nd.op, nd.arg, nd.src) of
-        (OpField, _, s :: _) => setBitST destr s
-        (OpTag,   _, s :: _) => setBitST destr s
-        (OpCon, ArgCon sid cid 0, _) => unlessST (isStaticCellFlag nd.flags) $ do
+      case (nd.instr, nd.src) of
+        (InstField _ _ _, s :: _) => setBitST destr s
+        (InstTag, s :: _) => setBitST destr s
+        (InstCon sid cid 0, _) => unlessST (isStaticCellFlag nd.flags) $ do
           msi <- lookupST sumTbl sid
           whenJustST msi (\si => whenST (si.maxCellBytes > 0) $
             whenJustST (findCtor cid si) (\c => whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (setBitST reuseSums sid)))
@@ -389,8 +389,8 @@ runBorrowInference boundaries mod layouts =
       mMeta <- readSTVec env.fnMetas fi
       whenJustST mMeta (\meta => do
         vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16; reached <- newSTVec 8
-        forEachST meta.fg.nodes (\nd => case (nd.op, nd.arg) of
-          (OpTailCall, ArgCall _ calleeNm) => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
+        forEachST meta.fg.nodes (\nd => case nd.instr of
+          InstTailCall _ calleeNm => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
             mCallee <- readSTVec env.fnMetas cfi
             whenJustST mCallee (\cMeta => checkTailCallArgs env meta cMeta vis dirty stk reached 0 nd.src))
           _ => pure ())
