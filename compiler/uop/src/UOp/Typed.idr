@@ -98,6 +98,86 @@ public export
 Eq ConstVal where
   (==) = eqConstVal
 
+public export
+canonicalBits : Width -> Signedness -> Integer -> ConstVal
+canonicalBits w s raw = CBits w s (interpBits w s raw)
+
+-- Numeric equality differs from literal identity for signed zero and NaNs.
+numericF64Eq : Bits64 -> Bits64 -> Bool
+numericF64Eq a b =
+  let x = a .&. doubleMagMask
+      y = b .&. doubleMagMask in
+  x <= doubleExpMask && y <= doubleExpMask && (a == b || (x == 0 && y == 0))
+
+||| The evaluator and both folders use the same represented operands.
+||| No ALU result can pick its width or signedness from an expected type.
+public export
+evalAluConst : AluOp -> List ConstVal -> Maybe ConstVal
+evalAluConst AluFNeg [CF64 bits] = Just (CF64 (xor bits doubleSignBit))
+evalAluConst AluFEq [CF64 a, CF64 b] = Just (CBool (numericF64Eq a b))
+evalAluConst AluFNe [CF64 a, CF64 b] = Just (CBool (not (numericF64Eq a b)))
+evalAluConst AluNot [CBool b] = Just (CBool (not b))
+evalAluConst AluNeg [CBits w s a] = Just (canonicalBits w s (bitNeg w a))
+evalAluConst AluBitNot [CBits w s a] = Just (canonicalBits w s (bitNot w a))
+evalAluConst AluPopcnt [CBits w s a] = Just (canonicalBits w s (bitPopcnt w a))
+evalAluConst AluClz [CBits w s a] = Just (canonicalBits w s (bitClz w a))
+evalAluConst AluCtz [CBits w s a] = Just (canonicalBits w s (bitCtz w a))
+evalAluConst AluBswap [CBits w s a] = Just (canonicalBits w s (bitBswap w a))
+evalAluConst AluEq [CBool a, CBool b] = Just (CBool (a == b))
+evalAluConst AluNe [CBool a, CBool b] = Just (CBool (a /= b))
+evalAluConst AluEq [CChar a, CChar b] = Just (CBool (a == b))
+evalAluConst AluNe [CChar a, CChar b] = Just (CBool (a /= b))
+evalAluConst (AluLop3 imm) [CBits w s a, CBits w2 _ b, CBits w3 _ c] =
+  if w == w2 && w == w3 then Just (canonicalBits w s (bitLop3 w imm a b c)) else Nothing
+evalAluConst AluPrmt [CBits W32 s a, CBits W32 _ b, CBits W32 _ sel] =
+  Just (canonicalBits W32 s (bitPrmt a b sel))
+evalAluConst aop [CBits w s a, CBits w2 _ b] =
+  if w /= w2 then Nothing
+  else case aop of
+    AluAdd       => Just (canonicalBits w s (bitAdd w a b))
+    AluSub       => Just (canonicalBits w s (bitSub w a b))
+    AluMul       => Just (canonicalBits w s (bitMul w a b))
+    AluAnd       => Just (canonicalBits w s (bitAnd w a b))
+    AluOr        => Just (canonicalBits w s (bitOr w a b))
+    AluXor       => Just (canonicalBits w s (bitXor w a b))
+    AluRotl      => Just (canonicalBits w s (bitRotl w a b))
+    AluMulHi     => Just (canonicalBits w s (bitMulHi w s a b))
+    AluShlS      => Just (canonicalBits w Signed (bitShl w Signed a b))
+    AluShlU      => Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
+    AluShrS      => Just (canonicalBits w Signed (bitShr w Signed a b))
+    AluShrU      => Just (canonicalBits w Unsigned (bitShr w Unsigned a b))
+    AluUDiv      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitUDiv w a b))
+    AluURem      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitURem w a b))
+    AluEuclidDiv => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidDiv w a b))
+    AluEuclidMod => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidMod w a b))
+    AluEq        => Just (CBool (bitEq w a b))
+    AluNe        => Just (CBool (not (bitEq w a b)))
+    AluSLt       => Just (CBool (bitSLt w a b))
+    AluSLe       => Just (CBool (bitSLe w a b))
+    AluULt       => Just (CBool (bitULt w a b))
+    AluULe       => Just (CBool (bitULe w a b))
+    AluMin       => Just (canonicalBits w s (bitMin w s a b))
+    AluMax       => Just (canonicalBits w s (bitMax w s a b))
+    _            => Nothing
+evalAluConst _ _ = Nothing
+
+public export
+evalCastConst : CastOp -> Ty -> ConstVal -> Maybe ConstVal
+evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castZExtBits w1 w2 a))
+evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castSExtBits w1 w2 a))
+evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castTruncBits w1 w2 a))
+evalCastConst CastBitcast (TInt w2 s2) (CBits w1 _ a) =
+  if w1 == w2 then Just (canonicalBits w2 s2 a) else Nothing
+evalCastConst CastBitcast TF64 (CBits W64 _ a) = Just (CF64 (cast (maskBits W64 a)))
+evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (canonicalBits W64 s2 (cast bits))
+evalCastConst CastNumNarrow TChar (CBits w s a) = Just (CChar (chr (cast (intToCharCode w s a))))
+evalCastConst CastBitcast (TInt W32 Unsigned) (CChar c) = Just (canonicalBits W32 Unsigned (cast (ord c)))
+evalCastConst CastNumWiden TBig (CBits w s a) = Just (CBig (interpBits w s a))
+evalCastConst CastNumNarrow (TInt w s) (CBig n) = Just (canonicalBits w s n)
+evalCastConst CastFPToUI (TInt w Unsigned) (CF64 b) = map (canonicalBits w Unsigned) (finiteF64ToBits w b)
+evalCastConst CastFPToSI (TInt w Signed) (CF64 b) = map (canonicalBits w Signed) (finiteF64ToBits w b)
+evalCastConst _ _ _ = Nothing
+
 ||| Well-scoped de Bruijn variable index into a lexical value context.
 public export
 data Var : List Ty -> Ty -> Type where

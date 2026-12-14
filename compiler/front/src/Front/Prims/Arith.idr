@@ -27,22 +27,7 @@ boolToInt64 loc cond b0 =
 
 public export
 emitIntToChar : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
-emitIntToChar loc x b0 = do
-  (w64, b1) <- emitIntConvert loc W64 Unsigned x b0
-  let (loMax, b2) = emitConst (CBits W64 Unsigned 0xD7FF) b1
-      (hiMin, b3) = emitConst (CBits W64 Unsigned 0xE000) b2
-      (hiMax, b4) = emitConst (CBits W64 Unsigned 0x10FFFF) b3
-  (c1, b5) <- emitPrimAlu loc AluULe TBool [w64, loMax] b4
-  (c2, b6) <- emitPrimAlu loc AluULe TBool [hiMin, w64] b5
-  (c3, b7) <- emitPrimAlu loc AluULe TBool [w64, hiMax] b6
-  let (cT, b8) = emitConst (CBool True) b7
-      (cF, b9) = emitConst (CBool False) b8
-  (hi, b10) <- emitWhere loc c2 c3 cF b9
-  (ok, b11) <- emitWhere loc c1 cT hi b10
-  (u32, b12) <- emitCast loc CastTrunc (TInt W32 Unsigned) w64 b11
-  let (z32, b13) = emitConst (CBits W32 Unsigned 0) b12
-  (sel, b14) <- emitWhere loc ok u32 z32 b13
-  emitCast loc CastBitcast TChar sel b14
+emitIntToChar loc x b = emitCast loc CastNumNarrow TChar x b
 
 public export
 emitStrPutPart : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

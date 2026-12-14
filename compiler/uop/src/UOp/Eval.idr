@@ -747,64 +747,31 @@ constToVal (CBig n)        = VBig n
 constToVal (CStr s)        = VStr s
 constToVal (CAtom sid cid) = VAtom sid cid
 
-f64EqBits : Bits64 -> Bits64 -> Bool
-f64EqBits a b =
-  let isNan : Bits64 -> Bool
-      isNan x = (x .&. doubleMagMask) > doubleExpMask
-      bothZero = (a .&. doubleMagMask) == 0 && (b .&. doubleMagMask) == 0
-  in not (isNan a) && not (isNan b) && (a == b || bothZero)
+-- A literal is one scalar operand, never a borrowed cell or a token.
+literal : Val -> Maybe ConstVal
+literal (VBits w s raw) = Just (CBits w s raw)
+literal (VBool b) = Just (CBool b)
+literal (VChar c) = Just (CChar c)
+literal (VBig n) = Just (CBig n)
+literal (VF64 b) = Just (CF64 b)
+literal _ = Nothing
+
+public export
+literalAlu : AluOp -> List Val -> Maybe ConstVal
+literalAlu op vs = traverse literal vs >>= evalAluConst op
+
+aluFault : AluOp -> List Val -> MachineFault
+aluFault op [_, VBits w _ b] =
+  if aluRequiresNonZero op && maskBits w b == 0
+    then FaultTypeError ("unguarded " ++ show op ++ " by zero")
+    else FaultTypeError ("invalid operands for " ++ show op)
+aluFault op _ = FaultTypeError ("unsupported alu op/operands: " ++ show op)
 
 public export
 evalAlu : AluOp -> List Val -> Either MachineFault Val
-evalAlu AluNeg [VBits w s a] = Right (VBits w s (bitNeg w a))
-evalAlu AluBitNot [VBits w s a] = Right (VBits w s (bitNot w a))
-evalAlu AluNot [VBool b] = Right (VBool (not b))
-evalAlu AluFNeg [VF64 b] = Right (VF64 (xor b doubleSignBit))
-evalAlu AluPopcnt [VBits w s a] = Right (VBits w s (bitPopcnt w a))
-evalAlu AluClz [VBits w s a] = Right (VBits w s (bitClz w a))
-evalAlu AluCtz [VBits w s a] = Right (VBits w s (bitCtz w a))
-evalAlu AluBswap [VBits w s a] = Right (VBits w s (bitBswap w a))
-evalAlu AluAdd [VBits w s a, VBits _ _ b] = Right (VBits w s (bitAdd w a b))
-evalAlu AluSub [VBits w s a, VBits _ _ b] = Right (VBits w s (bitSub w a b))
-evalAlu AluMul [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMul w a b))
-evalAlu AluAnd [VBits w s a, VBits _ _ b] = Right (VBits w s (bitAnd w a b))
-evalAlu AluOr  [VBits w s a, VBits _ _ b] = Right (VBits w s (bitOr w a b))
-evalAlu AluXor [VBits w s a, VBits _ _ b] = Right (VBits w s (bitXor w a b))
-evalAlu AluRotl [VBits w s a, VBits _ _ b] = Right (VBits w s (bitRotl w a b))
-evalAlu AluMulHi [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMulHi w s a b))
-evalAlu (AluLop3 imm) [VBits w s a, VBits _ _ b, VBits _ _ c] = Right (VBits w s (bitLop3 w imm a b c))
-evalAlu AluPrmt [VBits W32 s a, VBits W32 _ b, VBits W32 _ sel] = Right (VBits W32 s (bitPrmt a b sel))
-evalAlu AluShlS [VBits w Signed a, VBits _ Signed b] = Right (VBits w Signed (bitShl w Signed a b))
-evalAlu AluShlU [VBits w Unsigned a, VBits _ Unsigned b] = Right (VBits w Unsigned (bitShl w Unsigned a b))
-evalAlu AluShrS [VBits w Signed a, VBits _ Signed b] = Right (VBits w Signed (bitShr w Signed a b))
-evalAlu AluShrU [VBits w Unsigned a, VBits _ Unsigned b] = Right (VBits w Unsigned (bitShr w Unsigned a b))
-evalAlu AluUDiv [VBits w Unsigned a, VBits _ Unsigned b] =
-  if maskBits w b == 0 then Left (FaultTypeError "unguarded udiv by zero")
-  else Right (VBits w Unsigned (bitUDiv w a b))
-evalAlu AluURem [VBits w Unsigned a, VBits _ Unsigned b] =
-  if maskBits w b == 0 then Left (FaultTypeError "unguarded urem by zero")
-  else Right (VBits w Unsigned (bitURem w a b))
-evalAlu AluEuclidDiv [VBits w Signed a, VBits _ Signed b] =
-  if maskBits w b == 0 then Left (FaultTypeError "unguarded ediv by zero")
-  else Right (VBits w Signed (bitEuclidDiv w a b))
-evalAlu AluEuclidMod [VBits w Signed a, VBits _ Signed b] =
-  if maskBits w b == 0 then Left (FaultTypeError "unguarded emod by zero")
-  else Right (VBits w Signed (bitEuclidMod w a b))
-evalAlu AluEq [VBits w _ a, VBits _ _ b] = Right (VBool (bitEq w a b))
-evalAlu AluEq [VBool a, VBool b] = Right (VBool (a == b))
-evalAlu AluEq [VChar a, VChar b] = Right (VBool (a == b))
-evalAlu AluNe [VBits w _ a, VBits _ _ b] = Right (VBool (not (bitEq w a b)))
-evalAlu AluNe [VBool a, VBool b] = Right (VBool (a /= b))
-evalAlu AluNe [VChar a, VChar b] = Right (VBool (a /= b))
-evalAlu AluSLt [VBits w _ a, VBits _ _ b] = Right (VBool (bitSLt w a b))
-evalAlu AluSLe [VBits w _ a, VBits _ _ b] = Right (VBool (bitSLe w a b))
-evalAlu AluULt [VBits w _ a, VBits _ _ b] = Right (VBool (bitULt w a b))
-evalAlu AluULe [VBits w _ a, VBits _ _ b] = Right (VBool (bitULe w a b))
-evalAlu AluMin [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMin w s a b))
-evalAlu AluMax [VBits w s a, VBits _ _ b] = Right (VBits w s (bitMax w s a b))
-evalAlu AluFEq [VF64 a, VF64 b] = Right (VBool (f64EqBits a b))
-evalAlu AluFNe [VF64 a, VF64 b] = Right (VBool (not (f64EqBits a b)))
-evalAlu op _ = Left (FaultTypeError ("unsupported alu op/operands: " ++ show op))
+evalAlu op vs = case literalAlu op vs of
+  Just c => Right (constToVal c)
+  Nothing => Left (aluFault op vs)
 
 -- Storage moves the exact payload, including signed zeros and NaN bits.
 scalarStorage : Ty -> Maybe (Nat, Integer -> Val)
@@ -826,32 +793,27 @@ scalarBits (VBF16 x) = Just (TBF16, cast x)
 scalarBits _ = Nothing
 
 public export
-evalCast : CastOp -> Ty -> Val -> Either MachineFault Val
-evalCast CastZExt (TInt w2 s2) (VBits w1 _ a) =
-  if widthBits w1 < widthBits w2 then Right (VBits w2 s2 (castZExtBits w1 w2 a))
-  else Left (FaultTypeError "zext requires strictly wider destination")
-evalCast CastSExt (TInt w2 s2) (VBits w1 _ a) =
-  if widthBits w1 < widthBits w2 then Right (VBits w2 s2 (castSExtBits w1 w2 a))
-  else Left (FaultTypeError "sext requires strictly wider destination")
-evalCast CastTrunc (TInt w2 s2) (VBits w1 _ a) =
-  if widthBits w2 < widthBits w1 then Right (VBits w2 s2 (castTruncBits w1 w2 a))
-  else Left (FaultTypeError "trunc requires strictly narrower destination")
-evalCast CastBitcast TChar (VBits W32 Unsigned a) = Right (VChar (chr (cast (maskBits W32 a))))
-evalCast CastBitcast (TInt W32 Unsigned) (VChar c) = Right (VBits W32 Unsigned (maskBits W32 (cast (ord c))))
-evalCast CastBitcast dst v = case (scalarBits v, scalarStorage dst) of
+literalCast : CastOp -> Ty -> Val -> Maybe ConstVal
+literalCast op dst v = do
+  c <- literal v
+  if castTypesOk op (constTy c) dst then evalCastConst op dst c else Nothing
+
+-- Storage-only floating formats have an exact encoding but no literal.
+storageCast : CastOp -> Ty -> Val -> Either MachineFault Val
+storageCast CastBitcast dst v = case (scalarBits v, scalarStorage dst) of
   (Just (src, raw), Just (_, decode)) =>
-    if canBitcastBool src dst then Right (decode raw)
+    if castTypesOk CastBitcast src dst then Right (decode raw)
     else Left (FaultTypeError "bitcast width mismatch")
   _ => Left (FaultTypeError "invalid scalar bitcast")
-evalCast CastNumWiden TBig (VBits w s a) = Right (VBig (interpBits w s a))
-evalCast CastNumNarrow (TInt w s) (VBig n) = Right (VBits w s (maskBits w n))
-evalCast cop (TInt w s) (VF64 bits) =
-  if castNeedsFinite cop && castTypesOk cop TF64 (TInt w s)
-    then case finiteF64ToBits w bits of
-      Just raw => Right (VBits w s raw)
-      Nothing => Left (FaultTypeError "nonfinite integer conversion")
-    else Left (FaultTypeError ("invalid cast: " ++ show cop))
-evalCast cop _ _ = Left (FaultTypeError ("invalid cast: " ++ show cop))
+storageCast op _ _ =
+  Left (FaultTypeError (if castNeedsFinite op then "nonfinite integer conversion"
+                        else "invalid cast: " ++ show op))
+
+public export
+evalCast : CastOp -> Ty -> Val -> Either MachineFault Val
+evalCast op dst v = case literalCast op dst v of
+  Just c => Right (constToVal c)
+  Nothing => storageCast op dst v
 
 ||| Exhaustive guard condition check over all 8 `GuardKind`s (zero unsound `_ = True`).
 public export

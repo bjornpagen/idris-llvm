@@ -296,10 +296,6 @@ barrierClearsAllCons (MkScopeLayer _ False _ _ _ :: ls) u = barrierClearsAllCons
 
 -- Exact constant folding for ALU, Cast, and typed BuiltinSym calls
 
-public export
-canonicalBits : Width -> Signedness -> Integer -> ConstVal
-canonicalBits w s raw = CBits w s (interpBits w s raw)
-
 ||| UTF-8 byte width of a Unicode scalar value (shared by `SymStrScalarBytes` and `SymStrBytesLength`).
 public export
 utf8ScalarBytes : Char -> Nat
@@ -315,78 +311,7 @@ public export
 utf8ByteLength : String -> Nat
 utf8ByteLength s = foldl (\acc, c => acc + utf8ScalarBytes c) 0 (unpack s)
 
-public export
-evalAluConst : AluOp -> Ty -> List ConstVal -> Maybe ConstVal
-evalAluConst AluFNeg TF64 [CF64 bits] = Just (CF64 (xor bits doubleSignBit))
-evalAluConst AluNot TBool [CBool b] = Just (CBool (not b))
-evalAluConst AluNeg (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitNeg w a)) else Nothing
-evalAluConst AluBitNot (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitNot w a)) else Nothing
-evalAluConst AluPopcnt (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitPopcnt w a)) else Nothing
-evalAluConst AluClz (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitClz w a)) else Nothing
-evalAluConst AluCtz (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitCtz w a)) else Nothing
-evalAluConst AluBswap (TInt w s) [CBits w1 _ a] =
-  if w == w1 then Just (canonicalBits w s (bitBswap w a)) else Nothing
-evalAluConst AluEq TBool [CBool a, CBool b] = Just (CBool (a == b))
-evalAluConst AluNe TBool [CBool a, CBool b] = Just (CBool (a /= b))
-evalAluConst AluEq TBool [CChar a, CChar b] = Just (CBool (a == b))
-evalAluConst AluNe TBool [CChar a, CChar b] = Just (CBool (a /= b))
-evalAluConst (AluLop3 imm) (TInt w s) [CBits w1 _ a, CBits w2 _ b, CBits w3 _ c] =
-  if w == w1 && w == w2 && w == w3 then Just (canonicalBits w s (bitLop3 w imm a b c)) else Nothing
-evalAluConst AluPrmt (TInt W32 s) [CBits W32 _ a, CBits W32 _ b, CBits W32 _ sel] =
-  Just (canonicalBits W32 s (bitPrmt a b sel))
-evalAluConst aop _ [CBits w s a, CBits w2 _ b] =
-  if w /= w2 then Nothing
-  else case aop of
-    AluAdd       => Just (canonicalBits w s (bitAdd w a b))
-    AluSub       => Just (canonicalBits w s (bitSub w a b))
-    AluMul       => Just (canonicalBits w s (bitMul w a b))
-    AluAnd       => Just (canonicalBits w s (bitAnd w a b))
-    AluOr        => Just (canonicalBits w s (bitOr w a b))
-    AluXor       => Just (canonicalBits w s (bitXor w a b))
-    AluRotl      => Just (canonicalBits w s (bitRotl w a b))
-    AluMulHi     => Just (canonicalBits w s (bitMulHi w s a b))
-    AluShlS      => Just (canonicalBits w Signed (bitShl w Signed a b))
-    AluShlU      => Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
-    AluShrS      => Just (canonicalBits w Signed (bitShr w Signed a b))
-    AluShrU      => Just (canonicalBits w Unsigned (bitShr w Unsigned a b))
-    AluUDiv      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitUDiv w a b))
-    AluURem      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitURem w a b))
-    AluEuclidDiv => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidDiv w a b))
-    AluEuclidMod => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidMod w a b))
-    AluEq        => Just (CBool (bitEq w a b))
-    AluNe        => Just (CBool (not (bitEq w a b)))
-    AluSLt       => Just (CBool (bitSLt w a b))
-    AluSLe       => Just (CBool (bitSLe w a b))
-    AluULt       => Just (CBool (bitULt w a b))
-    AluULe       => Just (CBool (bitULe w a b))
-    AluMin       => Just (canonicalBits w s (bitMin w s a b))
-    AluMax       => Just (canonicalBits w s (bitMax w s a b))
-    _            => Nothing
-evalAluConst _ _ _ = Nothing
-
-public export
-evalCastConst : CastOp -> Ty -> ConstVal -> Maybe ConstVal
-evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castZExtBits w1 w2 a))
-evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castSExtBits w1 w2 a))
-evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castTruncBits w1 w2 a))
-evalCastConst CastBitcast (TInt w2 s2) (CBits w1 _ a) =
-  if w1 == w2 then Just (canonicalBits w2 s2 a) else Nothing
-evalCastConst CastBitcast TF64 (CBits W64 _ a) = Just (CF64 (cast (maskBits W64 a)))
-evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (canonicalBits W64 s2 (cast bits))
-evalCastConst CastBitcast TChar (CBits W32 _ a) =
-  let u = maskBits W32 a
-  in if isUnicodeScalar64 u then Just (CChar (chr (cast u))) else Nothing
-evalCastConst CastBitcast (TInt W32 Unsigned) (CChar c) = Just (canonicalBits W32 Unsigned (cast (ord c)))
-evalCastConst CastNumWiden TBig (CBits w s a) = Just (CBig (interpBits w s a))
-evalCastConst CastNumNarrow (TInt w s) (CBig n) = Just (canonicalBits w s n)
-evalCastConst _ _ _ = Nothing
-
-||| Pure typed constant folding over the closed `BuiltinSym` ADT (ZERO strings!).
+||| Constant folding of pure operations with a known builtin identity.
 public export
 foldBuiltinExtCallWithTy : BuiltinSym -> Ty -> List ConstVal -> Maybe ConstVal
 foldBuiltinExtCallWithTy SymNatFromBig _ [CBig n] = Just (CBig (if n < 0 then 0 else n))
@@ -499,7 +424,7 @@ trySimplifyPureWith getTy getNd resolve sc nd =
     (InstAlu aop, srcs) =>
       case allConsts getC srcs of
         Just cvals@(_ :: _) =>
-          case evalAluConst aop nd.ty cvals of
+          case evalAluConst aop cvals of
             Just cv => SimpConst cv
             Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
         _ => tryAluAlgebra getC isUnaryAlu aop srcs

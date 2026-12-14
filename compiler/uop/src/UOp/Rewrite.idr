@@ -88,39 +88,20 @@ lookupKnown : KnownConst ctx -> Var ctx t -> Maybe ConstVal
 lookupKnown (KCCons mc _) Here      = mc
 lookupKnown (KCCons _ ks) (There v) = lookupKnown ks v
 
-||| Convert a canonical runtime scalar value back into a `ConstVal`, requiring
-||| an exact bitmask witness on integers so `constToVal` is a provable left-inverse.
-public export
-valToConst : Val -> Maybe ConstVal
-valToConst (VBits w s n) =
-  case decEq (maskBits w n) n of
-    Yes _ => Just (CBits w s n)
-    No  _ => Nothing
-valToConst (VBool b)   = Just (CBool b)
-valToConst (VChar ch)  = Just (CChar ch)
-valToConst (VBig n)    = Just (CBig n)
-valToConst (VF64 bits) = Just (CF64 bits)
-valToConst _           = Nothing
-
-public export
-rightValToConst : Either MachineFault Val -> Maybe ConstVal
-rightValToConst (Right v) = valToConst v
-rightValToConst (Left _)  = Nothing
-
 ||| Fold `EAluUnary`, `EAluBin`, `EAluDiv`, `ECast`, and `EWhere` when operands are known constants.
 public export
 constFoldExpr : KnownConst ctx -> Binding tenv ctx gctx t -> Maybe ConstVal
 constFoldExpr _ (EConst c) = Just c
 constFoldExpr kc (EAluUnary op v _) =
-  bindM (lookupKnown kc v) (\c => rightValToConst (evalAlu op [constToVal c]))
+  bindM (lookupKnown kc v) (\c => literalAlu op [constToVal c])
 constFoldExpr kc (EAluBin op v1 v2 _) =
   bindM (lookupKnown kc v1) (\c1 =>
-  bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
+  bindM (lookupKnown kc v2) (\c2 => literalAlu op [constToVal c1, constToVal c2]))
 constFoldExpr kc (EAluDiv op _ v1 v2) =
   bindM (lookupKnown kc v1) (\c1 =>
-  bindM (lookupKnown kc v2) (\c2 => rightValToConst (evalAlu op [constToVal c1, constToVal c2])))
+  bindM (lookupKnown kc v2) (\c2 => literalAlu op [constToVal c1, constToVal c2]))
 constFoldExpr kc (ECast cop v resTy) =
-  bindM (lookupKnown kc v) (\c => rightValToConst (evalCast cop resTy (constToVal c)))
+  bindM (lookupKnown kc v) (\c => literalCast cop resTy (constToVal c))
 constFoldExpr kc (EWhere _ vc vt vf) =
   bindM (lookupKnown kc vc) (\c =>
     case c of

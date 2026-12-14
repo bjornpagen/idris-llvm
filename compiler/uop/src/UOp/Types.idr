@@ -438,29 +438,7 @@ data CanBitcast : Ty -> Ty -> Type where
   BitcastF8E5M2I8   : CanBitcast TF8E5M2 (TInt W8 s)
   BitcastI8Packed4  : CanBitcast (TInt W8 s) (TPacked4 k)
   BitcastPacked4I8  : CanBitcast (TPacked4 k) (TInt W8 s)
-  BitcastU32Char    : CanBitcast (TInt W32 Unsigned) TChar
   BitcastCharU32    : CanBitcast TChar (TInt W32 Unsigned)
-
-public export
-canBitcastBool : Ty -> Ty -> Bool
-canBitcastBool (TInt w1 _) (TInt w2 _) = w1 == w2
-canBitcastBool (TInt W64 _) TF64 = True
-canBitcastBool TF64 (TInt W64 _) = True
-canBitcastBool (TInt W32 _) TF32 = True
-canBitcastBool TF32 (TInt W32 _) = True
-canBitcastBool (TInt W16 _) TF16 = True
-canBitcastBool TF16 (TInt W16 _) = True
-canBitcastBool (TInt W16 _) TBF16 = True
-canBitcastBool TBF16 (TInt W16 _) = True
-canBitcastBool (TInt W8 _) TF8E4M3 = True
-canBitcastBool TF8E4M3 (TInt W8 _) = True
-canBitcastBool (TInt W8 _) TF8E5M2 = True
-canBitcastBool TF8E5M2 (TInt W8 _) = True
-canBitcastBool (TInt W8 _) (TPacked4 _) = True
-canBitcastBool (TPacked4 _) (TInt W8 _) = True
-canBitcastBool (TInt W32 Unsigned) TChar = True
-canBitcastBool TChar (TInt W32 Unsigned) = True
-canBitcastBool _ _ = False
 
 ||| Whether values of a type carry no runtime heap count (unboxed scalars/atoms).
 public export

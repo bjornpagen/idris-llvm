@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 14
+wireVersion = 15
 
 public export
 uirMagic : List Bits8
@@ -179,7 +179,7 @@ export
 decodeChar : List Bits8 -> Either String (Char, List Bits8)
 decodeChar bs =
   bindE (decodeNat bs) $ \(cp, rest) =>
-  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)
+  if not (isUnicodeScalar (cast cp))
     then Left ("invalid Unicode scalar value: " ++ show cp)
     else Right (chr (cast cp), rest)
 

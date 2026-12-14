@@ -430,11 +430,22 @@ emitCast fc nd srcVal = do
             fn <- declRt ctx.mod (if s then "idris_rt_big_from_int_s" else "idris_rt_big_from_int_u") lI64 [lI64] EffDefault False False False
             emitCall ctx CCC lI64 fn [w64])
         (emitCastInst ctx "fpext" srcVal dst)
-    InstCast CastNumNarrow =>
-      ifST (srcTy == TBig)
-        (do fn <- declRt ctx.mod "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
-            v64 <- emitCall ctx CCC lI64 fn [srcVal]; emitCastInst ctx "trunc" v64 dst)
-        (emitCastInst ctx "fptrunc" srcVal dst)
+    InstCast CastNumNarrow => case (srcTy, nd.ty) of
+      (TInt _ sign, TChar) => do
+        -- Check before truncating. A negative integer sign-extends above
+        -- the unsigned limit, as does any nonzero discarded high word.
+        x <- emitCastInst ctx (if sign == Signed then "sext" else "zext") srcVal lI64
+        inRange <- emitICmp ctx "ult" x (mkConstInt 64 unicodeLimit)
+        delta <- emitBinOp ctx "sub" x (mkConstInt 64 surrogateStart)
+        scalar <- emitICmp ctx "uge" delta (mkConstInt 64 (surrogateEnd - surrogateStart))
+        ok <- emitBinOp ctx "and" inRange scalar
+        raw <- emitCastInst ctx "trunc" x dst
+        emitSelect ctx ok raw (ci32 0)
+      (TBig, _) => do
+        fn <- declRt ctx.mod "idris_rt_big_to_int" lI64 [lI64] EffReadOnly False False False
+        v64 <- emitCall ctx CCC lI64 fn [srcVal]
+        emitCastInst ctx "trunc" v64 dst
+      _ => emitCastInst ctx "fptrunc" srcVal dst
     _ => failEmitVal ctx ("expected cast at v" ++ show nd.nodeId)
   where
     -- Conversion truncates, then wraps. LLVM's fptosi and fptoui are

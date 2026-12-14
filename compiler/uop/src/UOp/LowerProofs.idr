@@ -869,29 +869,6 @@ lookupKnownSound (KMUnknown rest) (There v) prf = lookupKnownSound rest v prf
 lookupKnownSound (KMKnown _ rest) (There v) prf = lookupKnownSound rest v prf
 
 public export
-valToConstSound : (v : Val) -> (c : ConstVal) -> valToConst v = Just c -> constToVal c = v
-valToConstSound (VBits w s n) c prf with (decEq (maskBits w n) n)
-  valToConstSound (VBits w s n) (CBits w s n) Refl | Yes eq = rewrite eq in Refl
-  valToConstSound (VBits w s n) _ prf              | No  _  = absurd prf
-valToConstSound (VBool b) (CBool b) Refl = Refl
-valToConstSound (VChar ch) (CChar ch) Refl = Refl
-valToConstSound (VBig n) (CBig n) Refl = Refl
-valToConstSound (VF64 bits) (CF64 bits) Refl = Refl
-valToConstSound VUnit _ prf = absurd prf
-valToConstSound (VStr _) _ prf = absurd prf
-valToConstSound (VBuilder _) _ prf = absurd prf
-valToConstSound (VAtom _ _) _ prf = absurd prf
-valToConstSound (VCell _) _ prf = absurd prf
-valToConstSound (VToken _) _ prf = absurd prf
-valToConstSound (VHole _) _ prf = absurd prf
-valToConstSound (VArray _ _) _ prf = absurd prf
-valToConstSound (VF32 _) _ prf = absurd prf
-valToConstSound (VF16 _) _ prf = absurd prf
-valToConstSound (VBF16 _) _ prf = absurd prf
-valToConstSound (VClosure _ _) _ prf = absurd prf
-valToConstSound (VMemo _) _ prf = absurd prf
-
-public export
 bindMJust : (mx : Maybe a) -> (f : a -> Maybe b) -> bindM mx f = Just y ->
             (x : a ** (mx = Just x, f x = Just y))
 bindMJust Nothing  _ prf = absurd prf
@@ -902,11 +879,14 @@ justInj : Just x = Just y -> x = y
 justInj Refl = Refl
 
 public export
-evalResValToConst : (res : Either MachineFault Val) -> (c : ConstVal) ->
-                    rightValToConst res = Just c ->
-                    res = Right (constToVal c)
-evalResValToConst (Left _)   _ p = absurd p
-evalResValToConst (Right v') c p = cong Right (sym (valToConstSound v' c p))
+0 literalAluSound : (op : AluOp) -> (vs : List Val) ->
+                    literalAlu op vs = Just c -> evalAlu op vs = Right (constToVal c)
+literalAluSound op vs ok = rewrite ok in Refl
+
+public export
+0 literalCastSound : (op : CastOp) -> (dst : Ty) -> (v : Val) ->
+                     literalCast op dst v = Just c -> evalCast op dst v = Right (constToVal c)
+literalCastSound op dst v ok = rewrite ok in Refl
 
 ||| Universal constant-folding semantic soundness theorem over all `Binding`s.
 public export
@@ -919,25 +899,25 @@ constFoldExprSound _ (EConst c) _ Refl = Refl
 constFoldExprSound {kc} {c} km (EAluUnary op v _) _ prf =
   let (cv ** (lkEq, step1)) = bindMJust (lookupKnown kc v) _ prf
       vEq = lookupKnownSound km v lkEq
-  in rewrite vEq in evalResValToConst (evalAlu op [constToVal cv]) c step1
+  in rewrite vEq in literalAluSound op [constToVal cv] step1
 constFoldExprSound {kc} {c} km (EAluBin op v1 v2 _) _ prf =
   let (c1 ** (lk1, step1)) = bindMJust (lookupKnown kc v1) _ prf
       (c2 ** (lk2, step2)) = bindMJust (lookupKnown kc v2) _ step1
       v1Eq = lookupKnownSound km v1 lk1
       v2Eq = lookupKnownSound km v2 lk2
   in rewrite v1Eq in rewrite v2Eq in
-     evalResValToConst (evalAlu op [constToVal c1, constToVal c2]) c step2
+     literalAluSound op [constToVal c1, constToVal c2] step2
 constFoldExprSound {kc} {c} km (EAluDiv op _ v1 v2) _ prf =
   let (c1 ** (lk1, step1)) = bindMJust (lookupKnown kc v1) _ prf
       (c2 ** (lk2, step2)) = bindMJust (lookupKnown kc v2) _ step1
       v1Eq = lookupKnownSound km v1 lk1
       v2Eq = lookupKnownSound km v2 lk2
   in rewrite v1Eq in rewrite v2Eq in
-     evalResValToConst (evalAlu op [constToVal c1, constToVal c2]) c step2
+     literalAluSound op [constToVal c1, constToVal c2] step2
 constFoldExprSound {kc} {c} km (ECast cop v resTy) _ prf =
   let (cv ** (lkEq, step1)) = bindMJust (lookupKnown kc v) _ prf
       vEq = lookupKnownSound km v lkEq
-  in rewrite vEq in evalResValToConst (evalCast cop resTy (constToVal cv)) c step1
+  in rewrite vEq in literalCastSound cop resTy (constToVal cv) step1
 constFoldExprSound {kc} km (EWhere _ vc vt vf) _ prf =
   let (cc ** (lkC, step1)) = bindMJust (lookupKnown kc vc) _ prf
       vcEq = lookupKnownSound km vc lkC

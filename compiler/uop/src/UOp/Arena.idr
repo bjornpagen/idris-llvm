@@ -1681,7 +1681,7 @@ checkSwitchKeys u ty seen ((k, _) :: ks) =
     represents : Ty -> Integer -> Bool
     represents TBool x = x == 0 || x == 1
     represents (TInt w s) x = interpBits w s x == x
-    represents TChar x = maskBits W32 x == x && isUnicodeScalar64 x
+    represents TChar x = isUnicodeScalar x
     represents _ _ = False
 
 -- A TRMC destination omits exactly its masked operands. Once the mask

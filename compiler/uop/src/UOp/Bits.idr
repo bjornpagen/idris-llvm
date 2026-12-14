@@ -459,21 +459,22 @@ public export
 castTruncBits : Width -> Width -> Integer -> Integer
 castTruncBits fromW toW a = maskBits toW (maskBits fromW a)
 
--- Unicode scalar conversion matching runtime/Numeric/Inline.h
+-- Code points in the surrogate interval have no character value.
+public export
+unicodeLimit, surrogateStart, surrogateEnd : Integer
+unicodeLimit = 0x110000
+surrogateStart = 0xD800
+surrogateEnd = 0xE000
 
 public export
-isUnicodeScalar64 : Integer -> Bool
-isUnicodeScalar64 u64 =
-  let u = maskBits W64 u64
-  in u <= 0xD7FF || (u >= 0xE000 && u <= 0x10FFFF)
+isUnicodeScalar : Integer -> Bool
+isUnicodeScalar u =
+  u >= 0 && u < unicodeLimit && (u < surrogateStart || u >= surrogateEnd)
 
 public export
 intToCharCode : Width -> Signedness -> Integer -> Integer
 intToCharCode w s raw =
-  let wide = case s of
-               Signed   => castSExtBits w W64 raw
-               Unsigned => castZExtBits w W64 raw
-  in if isUnicodeScalar64 wide then maskBits W32 wide else 0
+  let u = interpBits w s raw in if isUnicodeScalar u then u else 0
 
 -- Text sign predicate and IEEE-754 binary64 bit tests matching Inline.h
 

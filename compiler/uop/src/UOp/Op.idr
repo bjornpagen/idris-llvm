@@ -1069,6 +1069,7 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
   CTNumWidenFloat  : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank a < floatRank b = True} ->
                      CastTyping CastNumWiden a b
+  CTIntChar        : CastTyping CastNumNarrow (TInt w s) TChar
   CTNumNarrow      : CastTyping CastNumNarrow TBig (TInt w s)
   CTNumNarrowFloat : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank b < floatRank a = True} ->
@@ -1094,7 +1095,6 @@ decideBitcast (TInt W8 _) TF8E5M2 = Just BitcastI8F8E5M2
 decideBitcast TF8E5M2 (TInt W8 _) = Just BitcastF8E5M2I8
 decideBitcast (TInt W8 _) (TPacked4 _) = Just BitcastI8Packed4
 decideBitcast (TPacked4 _) (TInt W8 _) = Just BitcastPacked4I8
-decideBitcast (TInt W32 Unsigned) TChar = Just BitcastU32Char
 decideBitcast TChar (TInt W32 Unsigned) = Just BitcastCharU32
 decideBitcast _ _ = Nothing
 
@@ -1155,6 +1155,11 @@ decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
 decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
 decideBigDst _            _          = Nothing
 
+public export
+decideCharDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TChar)
+decideCharDst CastNumNarrow (TInt _ _) = Just CTIntChar
+decideCharDst _ _ = Nothing
+
 ||| Single-source decision procedure for `CastTyping`.
 ||| Dispatches on the destination type first so capability types (`TReuseTok`,
 ||| `THolePtr _`) reject every cast in one definitional step (`Refl`).
@@ -1168,7 +1173,7 @@ decideCastTyping cop a TBF16        = decideArithFloatDst AFBF16 cop a
 decideCastTyping cop a TF8E4M3      = decideBitcastOnly cop a TF8E4M3
 decideCastTyping cop a TF8E5M2      = decideBitcastOnly cop a TF8E5M2
 decideCastTyping cop a (TPacked4 k) = decideBitcastOnly cop a (TPacked4 k)
-decideCastTyping cop a TChar        = decideBitcastOnly cop a TChar
+decideCastTyping cop a TChar        = decideCharDst cop a
 decideCastTyping cop a TBig         = decideBigDst cop a
 decideCastTyping _   _ _            = Nothing
 

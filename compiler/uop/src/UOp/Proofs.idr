@@ -232,7 +232,6 @@ castTypingSound (CTBitcast bc) = go bc
     go BitcastF8E5M2I8      = Refl
     go BitcastI8Packed4     = Refl
     go BitcastPacked4I8     = Refl
-    go BitcastU32Char       = Refl
     go BitcastCharU32       = Refl
 castTypingSound CTNumWiden = Refl
 castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
@@ -243,6 +242,7 @@ castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
   rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in Refl
 castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
   rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in Refl
+castTypingSound CTIntChar = Refl
 castTypingSound CTNumNarrow = Refl
 castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
   rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in Refl
