@@ -59,6 +59,7 @@ tagTy = TInt W32 Unsigned
 record Rewrite (0 s : Type) where
   constructor Editing
   source : Nat
+  root : RegionId
   regions : STTable s RegionNode
   limit : Nat
   fresh : STRef s Nat
@@ -78,7 +79,7 @@ replace reg edit n = do
       family <- intern reg ty
       let sid = family.sid
       cid <- map (2 +) (lenSTVec family.sites)
-      depth <- regionDepthST edit.limit edit.regions r
+      Just depth <- regionDepthST edit.limit edit.regions edit.root r | _ => pure Nothing
       let name = "__idris_suspend_" ++ show edit.source ++ "_" ++ show u
       _ <- pushSTVec family.sites (MkLambdaSite edit.source sid depth cid u r name (map argSpec body.args))
       v <- readSTRef edit.fresh
@@ -118,7 +119,7 @@ prepare reg (i, f) =
       next <- newSTRef cap
       edits <- newSTTable cap
       extras <- newSTVec 8
-      let edit = Editing i rm (S (length rows)) next edits extras
+      let edit = Editing i f.root rm (length rows) next edits extras
       Just ns <- mapStrictST (replace reg edit) f.nodes | Nothing => pure Nothing
       added <- toListSTVec edit.extra
       rs <- mapListST (expandStmtsST (\u => do
@@ -160,7 +161,7 @@ finish reg originals sums main = do
   families <- map (map snd . reverse) (readSTRef reg.groups)
   entries <- mapListST (\f => do
     arms <- toListSTVec f.sites
-    let sig = MkResolvedClosSig [] f.answer False
+    let sig = MkClosSig [] f.answer
     pure (f, MkResolvedFamily f.sid f.sid ("__idris_resume_" ++ show f.sid) sig arms)) families
   rmap <- newSTTable 32
   nmap <- newSTTable 64
@@ -182,7 +183,7 @@ finish reg originals sums main = do
     let shapes = map (map fst . capParams) call.sites
     body <- buildDispatcherST call
     pure ((f.sid, [] :: [f.answer] :: shapes), [entryPoint f call, body])) entries
-  pure (Right (MkUIRModule main (sums ++ map fst groups) (fs ++ concatMap snd groups ++ impl)))
+  pure (Right (MkUIRModule main (sums ++ map fst groups) [] (fs ++ concatMap snd groups ++ impl)))
 
 export
 closeSuspensions : Bool -> UIRModule -> Either String UIRModule

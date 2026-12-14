@@ -394,17 +394,69 @@ prepareStatic env = prepareStaticGo 0 env
 -- a value from values. This covers dictionaries and eta-reduced aliases.
 data Formation = PartialFn | ReadyData | Executes
 
+total
+opaque : List Name -> Name -> Bool
+opaque seen n = elem n seen || isJust (classifyKnownFn n) || isJust (rewriteKind n)
+
+total
+runtimeField : Nat -> Term vs -> Bool
+runtimeField Z (Bind _ _ (Pi _ rig _ _) _) = not (isErased rig)
+runtimeField (S n) (Bind _ _ (Pi {}) sc) = runtimeField n sc
+runtimeField _ _ = False
+
 mutual
-  formation : {auto c : Ref Ctxt Defs} -> List Name -> GlobalDef -> Nat -> Core Formation
-  formation seen def n = do
+  -- Only the prefix has been checked to consist of values. Further
+  -- applications contribute arity, never evidence for a case split.
+  formation : {auto c : Ref Ctxt Defs} -> List Name -> GlobalDef ->
+              List (Term vs) -> Nat -> Core Formation
+  formation seen def known extra = do
     PMDef _ params source <- pure def.definition | _ => pure Executes
     let name = def.fullname
+        n = length known + extra
+        rest = minus n (length params)
     if n < length params then pure PartialFn
-      else if elem name seen || isJust (classifyKnownFn name) || isJust (rewriteKind name)
-        then pure Executes
+      else if opaque seen name then pure Executes
         else walkTree source (\leaf, tree => case tree of
-          STerm _ rhs => formedTerm (name :: seen) (minus n (length params)) !(leafTerm leaf rhs)
+          STerm _ rhs => formedTerm (name :: seen) rest !(leafTerm leaf rhs)
+          Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
+            val :: _ <- pure (drop i known) | [] => pure Executes
+            True <- pure (runtimeField i def.type) | False => pure Executes
+            let (Local _ _ j _, args) = unwindApp !(leafTerm leaf rhs) | _ => pure Executes
+            True <- pure (j < length fields && all localArg args) | False => pure Executes
+            project (name :: seen) cn (length fields) j (length args + rest) val
           _ => pure Executes)
+    where
+      localArg : Term xs -> Bool
+      localArg (Local {}) = True
+      localArg _ = False
+
+  -- A method projection is a value only if the exact field in this
+  -- already-checked constructor still forms a value after application.
+  project : {auto c : Ref Ctxt Defs} -> List Name -> Name -> Nat -> Nat -> Nat ->
+            Term vs -> Core Formation
+  project seen cn ar j extra val = case unwindApp val of
+    (Ref _ Func fn, xs) => do
+      defs <- get Ctxt
+      Just d <- lookupCtxtExact !(toFullNames fn) defs.gamma | Nothing => pure Executes
+      PMDef _ ps tree <- pure d.definition | _ => pure Executes
+      if length xs /= length ps || opaque seen d.fullname then pure Executes
+        else walkTree tree (\leaf, t => case t of
+          STerm _ rhs => field (d.fullname :: seen) !(leafTerm leaf rhs)
+          _ => pure Executes)
+    _ => field seen val
+    where
+      field : List Name -> Term xs -> Core Formation
+      field visited t = do
+        let (Ref _ (DataCon tag size) actual, fields) = unwindApp t | _ => pure Executes
+        True <- pure (ar == size && ar == length fields) | False => pure Executes
+        full <- toFullNames actual
+        True <- pure (full == !(toFullNames cn)) | False => pure Executes
+        defs <- get Ctxt
+        Just d <- lookupCtxtExact full defs.gamma | Nothing => pure Executes
+        DCon tag' size' _ <- pure d.definition | _ => pure Executes
+        True <- pure (tag == tag' && ar == size' && runtimeField j d.type) | False => pure Executes
+        f :: _ <- pure (drop j fields) | [] => pure Executes
+        formedTerm visited extra f
 
   formedTerm : {auto c : Ref Ctxt Defs} -> List Name -> Nat -> Term vs -> Core Formation
   formedTerm seen extra t = case unwindApp t of
@@ -413,12 +465,16 @@ mutual
       full <- toFullNames n
       Just def <- lookupCtxtExact full defs.gamma | Nothing => pure Executes
       True <- inertArgs (valueField seen) full args | False => pure Executes
-      formation seen def (length args + extra)
+      formation seen def args extra
     (Ref _ (DataCon _ ar) n, args) => do
-      if extra /= 0 || length args /= ar then pure Executes
-        else do
-          True <- inertArgs (valueField seen) n args | False => pure Executes
-          pure ReadyData
+      True <- inertArgs (valueField seen) n args | False => pure Executes
+      pure $ case compare (length args + extra) ar of
+        LT => PartialFn
+        EQ => ReadyData
+        GT => Executes
+    (Bind _ _ (Lam {}) body, []) => case extra of
+      Z => pure PartialFn
+      S k => formedTerm seen k body
     (Local {}, []) => pure (if extra == 0 then ReadyData else Executes)
     _ => do ready <- inertField 0 LNil t
             pure (if extra == 0 && ready then ReadyData else Executes)
@@ -427,12 +483,6 @@ mutual
   valueField seen t = do
     Executes <- formedTerm seen 0 t | _ => pure True
     pure False
-
-total
-remainingPi : Nat -> Term vars -> Bool
-remainingPi Z (Bind _ _ (Pi {}) _) = True
-remainingPi (S n) (Bind _ _ (Pi {}) sc) = remainingPi n sc
-remainingPi _ _ = False
 
 -- Arguments of a partial application become values before the remaining
 -- arguments arrive. Nest the pending computations in source order. Each
@@ -454,15 +504,19 @@ bindSupplied fc (Compute x a ty rest) =
 partialView : {auto c : Ref Ctxt Defs} ->
               Term vars -> Core (Maybe (Nat, ClosedTerm, Term vars, List (Term vars)))
 partialView tm = do
-  let (head@(Ref _ Func n), args) = unwindApp tm | _ => pure Nothing
+  let (head@(Ref _ nt n), args) = unwindApp tm | _ => pure Nothing
+  let supplied = length args
+  let True = case nt of Func => True; DataCon _ ar => supplied < ar; _ => False
+    | False => pure Nothing
   defs <- get Ctxt
   Just def <- lookupCtxtExact !(toFullNames n) defs.gamma | Nothing => pure Nothing
-  PMDef _ params _ <- pure def.definition | _ => pure Nothing
-  if length args >= length params && not (remainingPi (length args) def.type)
-    then pure Nothing
-    else do
-      PartialFn <- formation [] def (length args) | _ => pure Nothing
+  case (nt, def.definition) of
+    (DataCon tag ar, DCon tag' ar' _) =>
+      pure (if tag == tag' && ar == ar' then Just (application def head args) else Nothing)
+    (Func, PMDef {}) => do
+      PartialFn <- formation [] def (the (List ClosedTerm) []) supplied | _ => pure Nothing
       pure (Just (application def head args))
+    _ => pure Nothing
   where
     application : GlobalDef -> Term vars -> List (Term vars) ->
                   (Nat, ClosedTerm, Term vars, List (Term vars))

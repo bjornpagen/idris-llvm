@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 12
+wireVersion = 13
 
 public export
 uirMagic : List Bits8
@@ -643,20 +643,41 @@ decodeNode bs =
   bindE (decodeResult ins r5) $ \(ty, r6) =>
   bindE (readNode nid ty hm srcs ins) $ \nd => Right (nd, r6)
 
+public export
+encodeParameter : (Ty, OwnershipMode) -> List Bits8
+encodeParameter (t, m) = encodeTy t ++ [ownershipCode m]
+
+public export
+decodeParameter : List Bits8 -> Either String ((Ty, OwnershipMode), List Bits8)
+decodeParameter bs =
+  bindE (decodeTy bs) $ \(ty, r) =>
+  bindE (decodeTag "ownership" ownershipFromCode r) $ \(mode, rest) =>
+  Right ((ty, mode), rest)
+
+public export
+encodeClosSig : ClosSig -> List Bits8
+encodeClosSig sig = encodeList encodeParameter sig.argParams ++ encodeTy sig.resTy
+
+public export
+decodeClosSig : List Bits8 -> Either String (ClosSig, List Bits8)
+decodeClosSig bs =
+  bindE (decodeList decodeParameter bs) $ \(ps, r) =>
+  bindE (decodeTy r) $ \(ty, rest) =>
+  Right (MkClosSig ps ty, rest)
+
 ||| The enclosing block and argument order determine home and slot.
 ||| The root's arguments are also the entire parameter signature.
 public export
 encodeBlockArg : BlockArg -> List Bits8
 encodeBlockArg (MkBlockArg arg ty mode) =
-  encodeNat arg ++ encodeTy ty ++ [ownershipCode mode]
+  encodeNat arg ++ encodeParameter (ty, mode)
 
 public export
 decodeBlockArg : List Bits8 -> Either String (BlockArg, List Bits8)
 decodeBlockArg bs =
   bindE (decodeNat bs) $ \(arg, r1) =>
-  bindE (decodeTy r1) $ \(ty, r2) =>
-  bindE (decodeTag "ownership" ownershipFromCode r2) $ \(mode, r3) =>
-  Right (MkBlockArg arg ty mode, r3)
+  bindE (decodeParameter r1) $ \((ty, mode), r2) =>
+  Right (MkBlockArg arg ty mode, r2)
 
 public export
 encodeRegion : RegionNode -> List Bits8
@@ -720,17 +741,6 @@ uirModMagic : List Bits8
 uirModMagic = [0x55, 0x49, 0x52, 0x4D, wireVersion]
 
 public export
-record UIRModule where
-  constructor MkUIRModule
-  entryName : String
-  sums      : List (Nat, List (List Ty))
-  fns       : List FnGraph
-
-public export
-Eq UIRModule where
-  a == b = a.entryName == b.entryName && a.sums == b.sums && a.fns == b.fns
-
-public export
 encodeSumDecl : (Nat, List (List Ty)) -> List Bits8
 encodeSumDecl = encodePair encodeNat (encodeList (encodeList encodeTy))
 
@@ -746,6 +756,7 @@ encodeModuleHeader m bodies =
      uirModMagic
   ++ encodeString m.entryName
   ++ encodeList encodeSumDecl m.sums
+  ++ encodeList encodeClosSig m.closures
   ++ encodeNat (length m.fns)
   ++ bodies
 
@@ -759,9 +770,10 @@ decodeModule bytes =
   bindE (readWirePrefix "invalid UIRM magic or version" uirModMagic bytes) $ \rest =>
   bindE (decodeString rest) $ \(entry, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
-  bindE (decodeList decodeFnBody r2) $ \(fns, trailing) =>
+  bindE (decodeList decodeClosSig r2) $ \(families, r3) =>
+  bindE (decodeList decodeFnBody r3) $ \(fns, trailing) =>
   case trailing of
-    [] => Right (MkUIRModule entry sums fns)
+    [] => Right (MkUIRModule entry sums families fns)
     _  => Left "trailing bytes after UIRModule"
 
 ||| Linkage certifies the exact signatures and graph list. Entry selection
@@ -770,19 +782,19 @@ public export
 record VerifiedModule (0 ph : Phase) (0 imports : RustRegistry) where
   constructor MkVerifiedModule
   mod : UIRModule
-  0 linked : LinkedProof ph imports mod.sums mod.fns
+  0 linked : LinkedProof ph imports mod
 
 export
 verifyModule : (ph : Phase) -> (imports : RustRegistry) -> UIRModule -> Either VerifyError (VerifiedModule ph imports)
 verifyModule ph imports m = do
-  ok <- checkLinked ph imports m.sums m.fns
+  ok <- checkLinked ph imports m
   Right (MkVerifiedModule m ok)
 
 public export
-decodeVerifiedFn : Phase -> TypeEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
-decodeVerifiedFn ph tenv sigs bs =
+decodeVerifiedFn : Phase -> TypeEnv -> ClosEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
+decodeVerifiedFn ph tenv closures sigs bs =
   bindE (decodeFn bs) $ \fg =>
-  case verifyFn ph tenv sigs fg of
+  case verifyFn ph tenv closures sigs fg of
     Left err => Left (show err)
     Right vf => Right vf
 
@@ -830,10 +842,10 @@ export
 export
 admitSource : (imports : RustRegistry) -> Product -> String -> UIRModule ->
               Either String (SourceGraph imports)
-admitSource imports product source m with (moduleVerifyIndex imports m.sums m.fns) proof indexed
+admitSource imports product source m with (moduleVerifyIndex imports m) proof indexed
   _ | Left e = Left (show e)
   _ | Right ix = do
     _ <- imageEntry product m.entryName (.params) (signatureAt ix m.entryName)
-    Right linked <- pure (checkIndexed PhPreDefunc imports m.sums m.fns ix indexed)
+    Right linked <- pure (checkIndexed PhPreDefunc imports m ix indexed)
       | Left e => Left (show e)
     Right (Admitted product source (MkVerifiedModule m linked))

@@ -172,7 +172,7 @@ wordIdentity w s alu = do
 export
 data AccumOp : Type where
   WordAccum : (w : Width) -> (s : Signedness) -> (alu : AluOp) -> (bits : Integer) ->
-              (0 valid : wordIdentity w s alu = Just bits) -> AccumOp
+              (0 valid : wordIdentity w s alu = Just bits) -> {0 binary : aluArity alu = 2} -> AccumOp
   AccBigAdd : AccumOp
   AccBigMul : AccumOp
 
@@ -202,7 +202,8 @@ accumTy _ = TBig
 export
 accumNode : (op : AccumOp) -> UOpId -> RegionId -> UOpId -> UOpId ->
             CheckedNode (if isBigAccum op then RoleStmt else RolePure)
-accumNode (WordAccum w sign alu _ _) u r a b = mkPureNode u (TInt w sign) r [a,b] (InstAlu alu)
+accumNode (WordAccum w sign alu _ _ {binary}) u r a b =
+  mkPureNode u (TInt w sign) r [a,b] (InstAlu alu) {arity = binary}
 accumNode AccBigAdd u r a b = mkStmtNode u TBig r [a,b] (accumInstr AccBigAdd)
 accumNode AccBigMul u r a b = mkStmtNode u TBig r [a,b] (accumInstr AccBigMul)
 
@@ -225,22 +226,23 @@ accumIdentityTy (WordAccum _ _ _ _ _) = Refl
 accumIdentityTy AccBigAdd = Refl
 accumIdentityTy AccBigMul = Refl
 
-wordAccum : Width -> Signedness -> AluOp -> Maybe AccumOp
-wordAccum w s alu with (wordIdentity w s alu) proof law
-  _ | Just bits = Just (WordAccum w s alu bits law)
+wordAccum : Width -> Signedness -> (alu : AluOp) -> (0 binary : aluArity alu = 2) -> Maybe AccumOp
+wordAccum w s alu binary with (wordIdentity w s alu) proof law
+  _ | Just bits = Just (WordAccum w s alu bits law {binary})
   _ | Nothing = Nothing
 
 export
 classifyAccumComb : UOpNode -> Ty -> Maybe AccumOp
-classifyAccumComb nd retTy =
-  if nd.ty /= retTy || length nd.src /= 2 then Nothing
-  else case (retTy, nd.instr) of
-    (TInt w s, InstAlu alu) => wordAccum w s alu
-    (TBig, InstExtCall sid nm) => case resolveBuiltinSym sid nm of
+classifyAccumComb nd retTy = if nd.ty /= retTy then Nothing else
+  select retTy nd.instr nd.src (fixedArity nd)
+  where
+    select : Ty -> (i : Instruction) -> (xs : List UOpId) -> (0 fits : Fits i xs) -> Maybe AccumOp
+    select (TInt w s) (InstAlu alu) [_,_] fits = wordAccum w s alu fits
+    select TBig (InstExtCall sid nm) [_,_] _ = case resolveBuiltinSym sid nm of
       Just SymBigAdd => Just AccBigAdd
       Just SymBigMul => Just AccBigMul
       _ => Nothing
-    _ => Nothing
+    select _ _ _ _ = Nothing
 
 -- Exactly one operand is the recursive result. The other operand stays
 -- in its original position as the loop substitutes the pending state.

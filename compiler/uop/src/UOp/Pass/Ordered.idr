@@ -493,7 +493,7 @@ data OrderedJob : (0 m : UIRModule) -> (0 layouts : LayoutTable) ->
               (0 mapName : origin.name = wrapper.graph.fnName) ->
               (0 workerName : origin.shape.worker = kernel.graph.fnName) ->
               (0 exact : abiFor layouts m origin wrapper kernel produce = Just abi) ->
-              (0 verified : LinkedProof PhPostFrames imports m.sums m.fns) ->
+              (0 verified : LinkedProof PhPostFrames imports m) ->
               (0 work : Kernel m layouts origin.shape.closure kernel.graph origin.shape.source origin.shape.result produce) ->
               OrderedJob m layouts accepts
 
@@ -507,7 +507,7 @@ workerABI (Certified abi _ _ _ _ _ _ _ _ _) = abi
 export
 resolveJobs : {0 imports : RustRegistry} -> {0 input : UIRModule} -> {0 accepts : UIRModule -> Type} ->
               (0 route : accepts input) -> List (MapSite input) -> (layouts : LayoutTable) -> (m : UIRModule) ->
-              (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) -> List (OrderedJob m layouts accepts)
+              (0 linked : LinkedProof PhPostFrames imports m) -> List (OrderedJob m layouts accepts)
 resolveJobs _ [] _ _ _ = []
 resolveJobs route sites layouts m linked =
   let wanted = foldl (\acc, s => smInsert s.name () (smInsert s.shape.worker () acc)) smEmpty sites

@@ -177,7 +177,7 @@ observeCalls m =
 
     -- A shard callback may use a dispatcher without an explicit call.
     callback : SM.SortedMap String Uses -> (Ty, OwnershipMode) -> SM.SortedMap String Uses
-    callback acc (TClosure cid, _) = pin (defaultFamily cid).dispatchName acc
+    callback acc (TClosure cid, _) = pin (dispatchNameFor cid) acc
     callback acc _ = acc
 
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses

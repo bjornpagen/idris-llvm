@@ -731,6 +731,17 @@ insertMaxStr k v m =
     Just old => smInsert k (maxOf old v) m
     Nothing  => smInsert k v m
 
+-- ThinLTO promotes local names across code units. Keep each exact row
+-- and charge the original symbol for the largest of its promoted copies.
+recordFrame : String -> Nat -> StrMap Nat -> StrMap Nat
+recordFrame name bytes rows =
+  let exact = insertMaxStr name bytes rows in
+  case break (== '.') (reverse (unpack name)) of
+    (d :: ds, '.' :: 'm' :: 'v' :: 'l' :: 'l' :: '.' :: base) =>
+      if isDigit d && all isDigit ds && not (isNil base)
+        then insertMaxStr (pack (reverse base)) bytes exact else exact
+    _ => exact
+
 smEntries : StrMap v -> List (String, v)
 smEntries m = go m []
   where
@@ -779,7 +790,7 @@ parseReadobjStackSizes txt = fst (foldl step (smEmpty, []) (lines txt))
            Just rhs =>
              case parseHexNat rhs <|> parseDecNat rhs of
                Just sz =>
-                 let acc' = foldl (\m, fn => insertMaxStr fn sz (insertMaxStr (stripMachOPrefix fn) sz m)) acc curFns
+                 let acc' = foldl (\m, fn => recordFrame fn sz (recordFrame (stripMachOPrefix fn) sz m)) acc curFns
                  in (acc', [])
                Nothing => (acc, [])
            Nothing => (acc, curFns)
@@ -819,7 +830,7 @@ parseWarnStackSizes txt = foldl step smEmpty (lines txt)
                       Just afterFn =>
                         let fnNm = pack (fst (break (== '\'') afterFn))
                         in if fnNm == "" then acc
-                           else insertMaxStr fnNm sz acc
+                           else recordFrame fnNm sz acc
 
 public export
 record StackReport where
@@ -834,9 +845,55 @@ public export
 Show StackReport where
   show r = "maxFrame=" ++ show r.maxFrameBytes ++ "B maxStack=" ++ show r.maxStackBytes ++ "B"
 
+-- tailcc moves the argument area on a replacement. The anchor is just
+-- above the incoming arguments, including padding. The saved PC on x86
+-- is charged by the ordinary caller and stays constant on a replacement.
+returnSlot : TargetProfile -> Nat
+returnSlot tp = if tp.arch == ArchX86_64 then wordBytes else 0
+
+-- Both scalar register banks cover this prefix. After the first aggregate
+-- a bank may have been exhausted by a consecutive group. Allow every
+-- remaining value on the stack. A builder is four machine words.
+scalarArg : Ty -> Bool
+scalarArg (TProd (_ :: _)) = False
+scalarArg TBuilder = False
+scalarArg (TVec _ _) = False
+scalarArg _ = True
+
+-- A fixed vector can be split, widened or scalarized. Allow each lane
+-- one native vector slot and up to another slot of alignment padding.
+mutual
+  argumentBytes : Nat -> Ty -> Nat
+  argumentBytes v (TProd (t :: ts)) = argumentBytes v t + fieldBytes v ts
+  argumentBytes v (TVec n _) = n * (v + v)
+  argumentBytes _ TBuilder = builderBytes
+  argumentBytes _ _ = wordBytes
+
+  fieldBytes : Nat -> List Ty -> Nat
+  fieldBytes v [] = 0
+  fieldBytes v (t :: ts) = argumentBytes v t + fieldBytes v ts
+
+-- Reserve ordinary arguments too. A caller may adjust its stack at
+-- the call site instead of reserving a fixed outgoing area at entry.
+incomingArea : TargetProfile -> CallConv -> Ty -> List (Ty, OwnershipMode) -> Nat
+incomingArea tp cc result args =
+  let registers : Nat = case tp.arch of ArchArm64 => 8; ArchX86_64 => 6; _ => 0
+      slot = if cc == CCTail then returnSlot tp else 0
+      simd = if tp.arch == ArchX86_64 then divNatNZ tp.hw.vectorBits 8 ItIsSucc else 16
+      raw = if scalarArg result then spilled simd registers args
+            else wordBytes + spilled simd 0 args
+  in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
+  where
+    spilled : Nat -> Nat -> List (Ty, OwnershipMode) -> Nat
+    spilled v k [] = 0
+    spilled v (S k) ((t,_) :: rest) =
+      if scalarArg t then spilled v k rest else argumentBytes v t + spilled v 0 rest
+    spilled v Z ((t,_) :: rest) = argumentBytes v t + spilled v 0 rest
+
 record StackActivation where
   constructor Calls
   symbol : String
+  incoming : Nat
   edges : List (Nat, Transfer)
 
 -- A release SCC already has a single depth. Keep each member's retained
@@ -904,7 +961,7 @@ connect : StackGraph s -> Nat -> Nat -> Transfer -> ST s ()
 connect g i j how = do
   Just (caller :: rest) <- readSTVec g.rows i
     | _ => writeSTRef g.failed (Just "missing stack caller")
-  _ <- replaceSTVec g.rows i (Calls caller.symbol ((j,how) :: caller.edges) :: rest)
+  _ <- replaceSTVec g.rows i ({ edges := (j,how) :: caller.edges } caller :: rest)
   pure ()
 
 dropValue : StackGraph s -> Nat -> Ty -> ST s ()
@@ -915,17 +972,17 @@ dropValue g i ty = forEachST (releaseTargets ty) (\sid => do
 -- Each full-release group is already maximal under musttail. Its pop
 -- replaces the current frame and resumes within this same group. A reset
 -- retains the child helper even when it calls back into that group.
-releaseGraph : StackGraph s -> List ReleaseGroup -> ST s ()
-releaseGraph g groups = do
+releaseGraph : Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
+releaseGraph tailBase g groups = do
   forEachST groups (\group => do
-    full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName []] else [])
+    full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
     forEachST group.members (\si => do
-      children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) []]
+      children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) 0 []]
       insertNatMap g.sums si.sumId (Release full children group.stepGroup)))
   forEachST groups (\group => forEachST group.members (\si => do
     Just node <- lookupNatMap g.sums si.sumId | Nothing => writeSTRef g.failed (Just "missing release entry")
     Just peers <- readSTVec g.rows node.full | Nothing => writeSTRef g.failed (Just "missing release group")
-    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) [] :: peers)
+    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) (if isJust node.step then tailBase else 0) [] :: peers)
     eachReleaseTarget si (\sid => do
       Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
       connect g node.children dest.full RetainFrame
@@ -984,18 +1041,21 @@ callsST g slots tailCC i f = do
 
 -- The initiating caller drains synchronously. A pthread starts at worker
 -- instead. Both use the same pull switch and the same allocated stack size.
-orderedRootsST : Vertices s -> List WorkerABI -> ST s ()
-orderedRootsST _ [] = pure ()
-orderedRootsST rows jobs = do
-  pull <- pushSTVec rows [Calls pullName []]
-  _ <- pushSTVec rows [Calls workerName [(pull, RetainFrame)]]
+orderedRootsST : TargetProfile -> Vertices s -> List WorkerABI -> ST s ()
+orderedRootsST _ _ [] = pure ()
+orderedRootsST tp rows jobs = do
+  pull <- pushSTVec rows [Calls pullName 0 []]
+  _ <- pushSTVec rows [Calls workerName 0 [(pull, RetainFrame)]]
   targets <- mapListST (\abi => do
     dest <- case abi.invocation of
-      OnList _ _ _ _ (IntoCell _ _ _ _) => pushSTVec rows [Calls (scanName abi.mapId) []]
+      OnList _ _ _ _ (IntoCell _ body _ _) => do
+        -- A scan takes the worker arguments followed by the output cell.
+        let area = incomingArea tp CCC body.retTy (body.params ++ [(body.retTy, Borrow)])
+        pushSTVec rows [Calls (scanName abi.mapId) area []]
       OnList _ _ _ _ ByValue => pure abi.workerId
       OnHome _ => pure abi.workerId
     pure (dest, RetainFrame)) jobs
-  _ <- replaceSTVec rows pull [Calls pullName targets]
+  _ <- replaceSTVec rows pull [Calls pullName 0 targets]
   pure ()
 
 export
@@ -1009,21 +1069,26 @@ planStack tp checked m plan = runST (\s => do
   wrappers <- newSTBitSet n
   forEachST jobs (\abi => setBitST wrappers abi.mapId)
   rows <- newSTVec (n + length jobs + 3)
-  forEachST m.fns (\f => do _ <- pushSTVec rows [Calls f.fnName []]; pure ())
-  orderedRootsST rows jobs
+  forEachST m.fns (\f => do
+    i <- lenSTVec rows
+    tail <- testBitST tailCC i
+    let incoming = incomingArea tp (if tail then CCTail else CCC) f.retTy f.params
+    _ <- pushSTVec rows [Calls f.fnName incoming []]
+    pure ())
+  orderedRootsST tp rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
   root <- case entry of
     Nothing => pure Nothing
     Just (i,ty) => do
-      body <- pushSTVec rows [Calls bodyName [(i, RetainFrame)]]
+      body <- pushSTVec rows [Calls bodyName 0 [(i, RetainFrame)]]
       pure (Just (body,ty))
   finalizer <- ifST checked
-    (Just <$> pushSTVec rows [Calls "__idris_release_cells" []]) (pure Nothing)
+    (Just <$> pushSTVec rows [Calls "__idris_release_cells" 0 []]) (pure Nothing)
   roots <- lenSTVec rows
   g <- Graph rows finalizer <$> newSTNatMap (length m.sums) <*> newSTRef Nothing
-  releaseGraph g groups
+  releaseGraph (returnSlot tp) g groups
   whenJustST root (\(body,ty) => dropValue g body ty)
   forEachST jobs (\abi => case abi.invocation of
     OnHome mode => whenST (mode /= Borrow) (dropValue g abi.mapId abi.captures)
@@ -1038,11 +1103,6 @@ planStack tp checked m plan = runST (\s => do
     ifST wrap (connect g i n RetainFrame) (callsST g slots tailCC i f))
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
   sealStackST tp roots rows)
-
--- At an ordinary call the caller stays live. At a replacement the caller
--- has already unwound, so either frame can set the peak, never their sum.
-returnSlot : TargetProfile -> Nat
-returnSlot tp = if tp.arch == ArchX86_64 then 8 else 0
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
@@ -1064,11 +1124,7 @@ coversBoth (S a) (S b) with (coversBoth a b)
 0 underCall : (t : Transfer) -> (f, slot : Nat) -> LTE a b ->
               LTE (edgeDemand t f slot a) (edgeDemand t f slot b)
 underCall ReplaceFrame _ _ le = le
-underCall RetainFrame f slot le = under (f + slot) le
-  where
-    0 under : (n : Nat) -> LTE x y -> LTE (n+x) (n+y)
-    under Z ok = ok
-    under (S n) ok = LTESucc (under n ok)
+underCall RetainFrame _ _ le = plusLteMonotone reflexive le
 
 export
 0 coversEdge : {0 actual : Nat} -> (t : Transfer) -> (f, slot, best, k : Nat) -> LTE actual k ->
@@ -1077,6 +1133,28 @@ export
 coversEdge t f slot best k ok =
   let (next, old) = coversBoth (edgeDemand t f slot k) best
   in (old, transitive (underCall t f slot ok) next)
+
+-- A point reached after any finite sequence of transfers. The anchor
+-- precedes incoming arguments. Only an ordinary call advances it.
+data StackPoint : Nat -> Nat -> Nat -> Type where
+  InFrame : LTE a area -> LTE l localCap -> LTE (area + localCap) k ->
+            StackPoint p k (p + (a + l))
+  Retarget : LTE (edgeDemand ReplaceFrame 0 0 kNext) k ->
+             StackPoint p kNext h -> StackPoint p k h
+  Descend : LTE a area -> LTE l localCap -> LTE s slotCap ->
+            LTE (edgeDemand RetainFrame (area + localCap) slotCap kNext) k ->
+            StackPoint (p + (a + l + s)) kNext h -> StackPoint p k h
+
+0 coversPoint : StackPoint p k h -> LTE h (p + k)
+coversPoint (InFrame args local row) =
+  plusLteMonotone reflexive (transitive (plusLteMonotone args local) row)
+coversPoint (Retarget edge rest) =
+  transitive (coversPoint rest) (plusLteMonotone reflexive edge)
+coversPoint {p} (Descend {a,l,s,kNext} args local ret edge rest) =
+  let charged = plusLteMonotone (plusLteMonotone args local) ret
+      below = transitive (plusLteMonotone charged reflexive) edge
+  in transitive (coversPoint rest)
+       (rewrite sym (plusAssociative p (a + l + s) kNext) in plusLteMonotone reflexive below)
 
 -- Fusing an unpack can call a child directly. In a stepped component
 -- the child already has its parent's depth. Across components the full
@@ -1102,7 +1180,7 @@ computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
   forEachST parts (\group => do
     best <- newSTRef (the Nat 0)
     forEachST group.frames (\row => do
-      let size = fromMaybe 0 (smLookup row.symbol frames)
+      let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
       modifySTRef best (maxOf size)
       forEachST row.edges (\(v, transfer) => do
         downstream <- readIdTableOr depths v 0
@@ -1403,7 +1481,7 @@ hash128Hex (MkHash128 a b c d) = hexBits32 a ++ hexBits32 b ++ hexBits32 c ++ he
 public export
 formatFrameMapSidecar : List (String, Nat) -> String
 formatFrameMapSidecar entries =
-  unlines ("v1" :: map (\(nm, sz) => nm ++ " " ++ show sz) entries ++ ["end"])
+  fastConcat ("v1\n" :: map (\(nm, sz) => nm ++ " " ++ show sz ++ "\n") entries ++ ["end\n"])
 
 public export
 parseFrameMapSidecar : String -> Maybe (StrMap Nat)
@@ -1508,7 +1586,7 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v4") tp.hw.triple
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v5") tp.hw.triple
             h1 = mixStr128 h0 tp.hw.cpuOrArch
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)

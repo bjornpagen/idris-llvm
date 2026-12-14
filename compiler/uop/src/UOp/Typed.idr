@@ -136,6 +136,18 @@ lookupAllVars : Env ctx v -> AllVars ctx ts -> List v
 lookupAllVars _   NilV         = []
 lookupAllVars env (ConsV x xs) = lookupVar env x :: lookupAllVars env xs
 
+public export
+0 lookupCount : (env : Env ctx v) -> (args : AllVars ctx ts) ->
+                length ts = length (lookupAllVars env args)
+lookupCount _ NilV = Refl
+lookupCount env (ConsV _ xs) = cong S (lookupCount env xs)
+
+public export
+0 frameOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
+                  frameSignature kind off ty ts = True -> frameArity kind = length (lookupAllVars env args)
+frameOperands {kind} {off} {ty} {ts} env args valid =
+  trans (frameArityOf (frameAccess frameAddress kind off ty ts) valid) (lookupCount env args)
+
 ||| Only destination slots need a bit in the TRMC mask. Fully initialized
 ||| fields can extend past it without imposing a constructor arity limit.
 public export
@@ -163,6 +175,17 @@ public export
 lookupVectVars : Env ctx v -> Vect n (Var ctx t) -> List v
 lookupVectVars _   []        = []
 lookupVectVars env (x :: xs) = lookupVar env x :: lookupVectVars env xs
+
+public export
+0 extentCount : (env : Env ctx v) -> (xs : Vect n (Var ctx t)) -> n = length (lookupVectVars env xs)
+extentCount _ [] = Refl
+extentCount env (_ :: xs) = cong S (extentCount env xs)
+
+public export
+0 viewCount : (env : Env ctx v) -> (xs : Vect m (Var ctx t)) -> (ys : Vect n (Var ctx t)) ->
+              m + n = length (lookupVectVars env xs ++ lookupVectVars env ys)
+viewCount env [] ys = extentCount env ys
+viewCount env (_ :: xs) ys = cong S (viewCount env xs ys)
 
 ||| Well-scoped index into the stack of dominating acyclic `JOIN` points.
 public export
@@ -216,25 +239,24 @@ unshiftGuardElem {gctx = (_, _) :: _} (There e) = There (unshiftGuardElem e)
 public export
 record ClosSig where
   constructor MkClosSig
-  argTys : List Ty
+  argParams : List (Ty, OwnershipMode)
   resTy  : Ty
 
 public export
 Eq ClosSig where
-  a == b = a.argTys == b.argTys && a.resTy == b.resTy
+  a == b = a.argParams == b.argParams && a.resTy == b.resTy
 
 public export
 Show ClosSig where
-  show s = "(" ++ show s.argTys ++ ") -> " ++ show s.resTy
+  show s = "(" ++ show s.argParams ++ ") -> " ++ show s.resTy
 
 public export
 ClosEnv : Type
-ClosEnv = List (Nat, ClosSig)
+ClosEnv = List ClosSig
 
 public export
 lookupClosSig : ClosEnv -> Nat -> Maybe ClosSig
-lookupClosSig [] _ = Nothing
-lookupClosSig ((k, s) :: rest) cid = if k == cid then Just s else lookupClosSig rest cid
+lookupClosSig env cid = listNth cid env
 
 public export
 scalarCast : Ty -> Ty -> Bool
@@ -360,17 +382,17 @@ data Region : (0 tenv : TypeEnv) ->
 
   -- Pre-Defunc closures (bound to a single canonical signature in `cenv`; isolated `gctx = []`)
   SLambda : {auto 0 ok : allowedInPhase ph OpLambda = True} ->
-            (closId : Nat) -> (capTys : List Ty) -> (argTys : List Ty) -> (resTy : Ty) ->
-            {auto 0 sigOk : lookupClosSig cenv closId = Just (MkClosSig argTys resTy)} ->
+            (closId : Nat) -> (capTys : List Ty) -> (argPs : List (Ty, OwnershipMode)) -> (resTy : Ty) ->
+            {auto 0 sigOk : lookupClosSig cenv closId = Just (MkClosSig argPs resTy)} ->
             AllVars ctx capTys ->
-            Region tenv sigs cenv ph [] [] (argTys ++ capTys) [] resTy ->
+            Region tenv sigs cenv ph [] [] (map Builtin.fst (argPs ++ map (\t => (t, Owned)) capTys)) [] resTy ->
             Region tenv sigs cenv ph joins loops (TClosure closId :: ctx) (shiftGuards gctx) retT ->
             Region tenv sigs cenv ph joins loops ctx gctx retT
 
   SApply : {auto 0 ok : allowedInPhase ph OpApply = True} ->
-           Var ctx (TClosure cid) -> (argTys : List Ty) -> (resTy : Ty) ->
-           {auto 0 sigOk : lookupClosSig cenv cid = Just (MkClosSig argTys resTy)} ->
-           AllVars ctx argTys ->
+           Var ctx (TClosure cid) -> (argPs : List (Ty, OwnershipMode)) -> (resTy : Ty) ->
+           {auto 0 sigOk : lookupClosSig cenv cid = Just (MkClosSig argPs resTy)} ->
+           AllVars ctx (map Builtin.fst argPs) ->
            Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
            Region tenv sigs cenv ph joins loops ctx gctx retT
 

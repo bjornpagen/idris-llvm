@@ -287,7 +287,7 @@ inherit g args vs = do
 supplies : STInlineEnv s -> List (List Nat) -> ST s (List (Nat, Sites))
 supplies env components = do
   fs <- toListST env.fnsTbl
-  let d = observeCalls (MkUIRModule env.entryName env.sums (map snd fs))
+  let d = observeCalls (MkUIRModule env.entryName env.sums [] (map snd fs))
   inputs <- newSTTable env.fnCount
   work <- newSTRef (the (List (Nat, Sites)) [])
   forEachST (reverse components) (\group => forEachST group (\i => do

@@ -615,7 +615,7 @@ lookupFieldTy env sid cid fidx =
 -- Nothing stops at the first obstruction. Just carries a visited set,
 -- the dependency list for promotion, or unit for closed-type admission.
 public export
-data Reachability = Undeclared | LocalOnly | PromisedCell
+data Reachability = Undeclared (Nat -> Bool) | LocalOnly | PromisedCell
 
 public export
 inspectTy : Reachability -> (Nat -> a -> Maybe a) -> Ty -> a -> Maybe a
@@ -629,9 +629,12 @@ inspectTy PromisedCell _ (TLArray _ _) _ = Nothing
 inspectTy k visit (TLArray _ t) acc = inspectTy k visit t acc
 inspectTy k visit (TVec _ t) acc = inspectTy k visit t acc
 inspectTy k visit (TMemo t) acc = inspectTy k visit t acc
-inspectTy Undeclared visit (TIORef t) acc = inspectTy Undeclared visit t acc
-inspectTy Undeclared visit (TIOArray t) acc = inspectTy Undeclared visit t acc
-inspectTy Undeclared visit (THolePtr t) acc = inspectTy Undeclared visit t acc
+inspectTy (Undeclared known) visit (TIORef t) acc = inspectTy (Undeclared known) visit t acc
+inspectTy (Undeclared known) visit (TIOArray t) acc = inspectTy (Undeclared known) visit t acc
+inspectTy (Undeclared known) visit (THolePtr t) acc = inspectTy (Undeclared known) visit t acc
+inspectTy (Undeclared known) _ (TClosure cid) acc = if known cid then Just acc else Nothing
+inspectTy LocalOnly _ (TClosure _) _ = Nothing
+inspectTy PromisedCell _ (TClosure _) _ = Nothing
 inspectTy LocalOnly _ TBuffer _ = Nothing
 inspectTy LocalOnly _ (TIORef _) _ = Nothing
 inspectTy LocalOnly _ (TIOArray _) _ = Nothing

@@ -11,13 +11,14 @@ import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
 import UOp.Pass.Ordered
+import UOp.Pass.Perceus
 import UOp.Pass.STTables
+import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
@@ -37,76 +38,59 @@ rewriteBody families fg =
       pure (Just (withNodeTyAndSrc ty nd (sameSrc nd.src)))) fg.nodes | _ => pure Nothing
     pure (Just (MkFnGraph fg.fnName ret fg.root nodes rs))
 
--- Main entrypoints
+-- Lift inside-out. A failed extraction cannot be skipped because later
+-- sites already refer to this exact function and constructor ordinal.
+liftAll : STTable s ResolvedFamily -> List LambdaSite -> List FnGraph ->
+          ST s (Either DefuncError (List FnGraph))
+liftAll families sites originals = do
+  let indexed = indexFrom 0 originals
+  sources <- newSTTable (length originals)
+  forEachST indexed (\(i, fg) => whenST (any (\n => n.op == OpLambda) fg.nodes) $ do
+    source <- mkOrigST fg
+    insertST sources i source)
+  regions <- newSTTable 32
+  nodes <- newSTTable 64
+  stack <- newSTVec 32
+  rs <- newSTVec 32
+  ns <- newSTVec 64
+  Right lifted <- mapCheckedST (\site => do
+    Right fn <- liftOneLambdaST sources families regions nodes stack rs ns site
+      | Left e => pure (Left (InvalidFamily site.closId e))
+    pure (Right fn)) (sortBy compareSites sites) | Left e => pure (Left e)
+  Right fns <- mapCheckedST (\(i, fg) => do
+    Just src <- lookupST sources i | _ => pure (Right fg)
+    Right out <- finalizeOrigST src | Left e => pure (Left (InvalidBody fg.fnName e))
+    pure (Right out)) indexed | Left e => pure (Left e)
+  pure (Right (fns ++ lifted))
 
-||| Defunctionalize every closure (`OpLambda`, `OpApply`, `TClosure`) in `mod`,
-||| rejecting any closure-family contract conflict or stale remapped handle with
-||| structured diagnostics instead of guessing from the first observation.
-public export
-defunctionalizeModuleChecked : UIRModule -> Either (List (Nat, String)) (UIRModule, DefuncStats)
-defunctionalizeModuleChecked mod0 =
-  let plan = collectPlan mod0
-      mod1 = { fns := plan.originals } mod0
-      origFnCount = length plan.originals
-  in case validateDefuncPlan plan of
-       Left errs => Left errs
-       Right resolvedFams =>
-         if isNil resolvedFams
-           then Right (mod1, emptyDefuncStats)
-           else runST (\s => do
-             errsRef <- newSTRef {s} (the (List (Nat, String)) [])
-             -- Only source graphs that supply a lifted lambda need mutable indices.
-             origins <- newSTBitSet origFnCount
-             let sites = concatMap (.sites) resolvedFams
-             forEachST sites (\ls => setBitST origins ls.fnIdx)
-             idxRef <- newSTRef (the Nat 0)
-             origTbl <- newSTTable origFnCount
-             forEachST mod1.fns (\fg => do
-               i <- readSTRef idxRef; writeSTRef idxRef (S i)
-               needed <- testBitST origins i
-               whenST needed (do ost <- mkOrigST fg; insertST origTbl i ost))
-             famsTbl <- newSTTable (length resolvedFams)
-             forEachST resolvedFams (\f => insertST famsTbl f.closId f)
-             rMap <- newSTTable 32; nMap <- newSTTable 64
-             stk <- newSTVec 32; subRVec <- newSTVec 32; subNVec <- newSTVec 64
-             liftedVec <- newSTVec (length sites)
-             forEachST (sortBy compareSites sites) (\site => do
-               res <- liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site
-               case res of
-                 Left err => modifySTRef errsRef ((site.closId, err) ::)
-                 Right lfn => do _ <- pushSTVec liftedVec lfn; pure ())
-             origOutVec <- newSTVec origFnCount
-             writeSTRef idxRef 0
-             forEachST mod1.fns (\fg => do
-               i <- readSTRef idxRef; writeSTRef idxRef (S i)
-               mOst <- lookupST origTbl i
-               res <- case mOst of
-                        Nothing  => pure (Right fg)
-                        Just ost => finalizeOrigST ost
-               case res of
-                 Left err  => modifySTRef errsRef ((i, err) ::)
-                 Right fg' => do _ <- pushSTVec origOutVec fg'; pure ())
-             compOrigs <- toListSTVec origOutVec
-             liftedFns <- toListSTVec liftedVec
-             let fnsAfterLift = compOrigs ++ liftedFns
-             groups <- mapListST (\fam => do
-               body <- buildDispatcherST fam
-               pure ((fam.sumId, map (map fst . capParams) fam.sites), body)) resolvedFams
-             let (newSums, dispFns) = unzip groups
-             Just sumsTyped <- mapStrictST (closeSum (Dispatch famsTbl)) (mod1.sums ++ newSums)
-               | _ => pure (Left [(0, "unbound family in constructor signature")])
-             Just fnsTyped <- mapStrictST (rewriteBody famsTbl) (fnsAfterLift ++ dispFns)
-               | _ => pure (Left [(0, "unbound closure or application")])
-             let typed = MkUIRModule mod1.entryName sumsTyped fnsTyped
-             splits <- newSplits typed resolvedFams
-             specialized <- case splits of
-               Nothing => pure typed.fns
-               Just _ => mapListST (splitCalls splits typed) typed.fns
-             errs <- map reverse (readSTRef errsRef)
-             case errs of
-               (_ :: _) => pure (Left errs)
-               [] => do
-                 let lamCnt = length liftedFns
-                     made = length groups
-                 (output, n) <- finishSplits splits ({ fns := specialized } typed)
-                 pure (Right (output, MkDefuncStats lamCnt plan.applications (made + n) (made + n))))
+-- Admission fixes the full closure table before the direct-parameter
+-- projection. That projection changes neither lambda nor apply signatures.
+-- Every family has a layout. Only an application needs a dispatcher.
+export
+defunctionalizeModuleChecked : VerifiedModule PhPreDefunc imports ->
+                              Either DefuncError (UIRModule, DefuncStats)
+defunctionalizeModuleChecked input = runST (\s => do
+  let m = eliminateDeadParams input.mod
+  Right (originals, rows) <- collectPlan {s} m | Left err => pure (Left err)
+  ifST (null rows) (pure (Right ({ fns := originals } m, emptyDefuncStats))) $ do
+    let families = map fst rows
+        sites = concatMap (.sites) families
+        calls = foldl (\n, (_, count) => n + count) 0 rows
+        needed = mapMaybe (\(fam, count) => if count == 0 then Nothing else Just fam) rows
+        layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
+    table <- newSTTable (length families)
+    forEachST families (\fam => insertST table fam.closId fam)
+    Right lifted <- liftAll table sites originals | Left err => pure (Left err)
+    workers <- mapListST buildDispatcherST needed
+    Just sums <- mapStrictST (closeSum (Dispatch table)) (m.sums ++ layouts)
+      | _ => pure (Left (InvalidLayout "unbound family in constructor signature"))
+    Right fs <- mapCheckedST (\f => do
+      Just graph <- rewriteBody table f | _ => pure (Left (InvalidBody f.fnName "unbound closure"))
+      pure (Right graph)) (lifted ++ workers) | Left err => pure (Left err)
+    let typed = MkUIRModule m.entryName sums [] fs
+    splits <- newSplits typed needed
+    specialized <- case splits of
+      Nothing => pure fs
+      Just _ => mapListST (splitCalls splits typed) fs
+    (output, n) <- finishSplits splits ({ fns := specialized } typed)
+    pure (Right (output, MkDefuncStats (length sites) calls (length layouts + n) (length workers + n))))

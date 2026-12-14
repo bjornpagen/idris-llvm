@@ -580,7 +580,7 @@ kernelForm (MkVerifiedKernel _ _ form) = form
 export
 verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
 verifyKernel target fg = do
-  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [fg]))
+  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [] [fg]))
     | Left err => Left (fg.fnName ++ ": " ++ show err)
   let [entry] = (arrayModule plan).fns
     | _ => Left (fg.fnName ++ ": device entry must be closed after planning")

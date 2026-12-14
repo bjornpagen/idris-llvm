@@ -65,7 +65,7 @@ verifyModulePerceus ph layouts =
 public export
 data PipelineError
   = ErrVerifyStage String VerifyError
-  | ErrDefunc (List (Nat, String))
+  | ErrDefunc DefuncError
   | ErrSuspension String
   | ErrDemand String
   | ErrDirectResult String
@@ -132,7 +132,7 @@ closeFunctions : (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports 
                  Either PipelineError (VerifiedModule PhPostDefunc imports, DefuncStats)
 closeFunctions imports input = do
   -- Strip unused direct-call operands before turning captures into fields.
-  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked (eliminateDeadParams input.mod))
+  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input)
   verified <- checkStage "defunc(PostDefunc)" PhPostDefunc imports closed
   Right (verified, stats)
 
@@ -140,7 +140,7 @@ closeFunctions imports input = do
 -- No later pass can be called with the closed graph in place of the plan.
 data PlannedProgram : (0 imports : RustRegistry) -> Type where
   Planned : HwTarget -> (p : ConstructorPlan) ->
-            (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p).sums (plannedConstructors p).fns) ->
+            (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) ->
             PlannedProgram imports
 
 search : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostDefunc imports ->
@@ -150,7 +150,7 @@ search target imports closed = do
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
   p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
   ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
-          (checkLinked PhPostDefunc imports (plannedConstructors p).sums (plannedConstructors p).fns)
+          (checkLinked PhPostDefunc imports (plannedConstructors p))
   Right (Planned target p ok)
 
 ||| The common handoff for closed array code. Keep the original affine
@@ -243,13 +243,13 @@ record MemoryPlan (0 imports : RustRegistry) where
   returns : DirectReturns
   counts : MemoryStats
   0 selected : Demands
-  0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns
+  0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
   maps : List (MapSite (demandProgram selected))
   0 original : Maybe Demands
   0 allocated : allocate imports original selected layouts = Right (program, counts)
 
 bindMemory : (imports : RustRegistry) -> (selected : Demands) ->
-             (0 linked : LinkedProof PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns) ->
+             (0 linked : LinkedProof PhPostArrays imports (demandProgram selected)) ->
              Maybe Demands -> (lays : LayoutTable) -> DirectReturns -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
 bindMemory imports selected linked original lays results n with (allocate imports original selected lays) proof ran
   _ | Left e = Left e
@@ -270,7 +270,7 @@ lowerMemory target imports arrays = do
           let before = if any (hasUniqueSumParam . (.params)) promoted.fns then Just original else Nothing
           in ("direct-results(PostArrays)", next, promises, before)
   ok <- mapLeft (ErrVerifyStage stage)
-          (checkLinked PhPostArrays imports (demandProgram selected).sums (demandProgram selected).fns)
+          (checkLinked PhPostArrays imports (demandProgram selected))
   bindMemory imports selected ok preceding layouts returns n
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
@@ -280,7 +280,7 @@ lowerFrames target imports plan = do
   counted <- checkStage "tail+counted(PostTRMC)" PhPostTRMC imports (lowerCountedLoops target loops)
   credits <- checkOwnership plan.layouts counted
   (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted.mod plan.layouts credits)
-  linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames.sums frames.fns)
+  linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
   let verified = MkVerifiedModule frames linked
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
@@ -292,7 +292,7 @@ export
 data Route : (0 m : UIRModule) -> (0 lays : LayoutTable) -> (input : UIRModule) -> Type where
   Lowered : {0 imports : RustRegistry} -> (0 plan : MemoryPlan imports) -> (0 target : HwTarget) ->
             (0 ts : TailStats) -> (0 fs : FrameStats) ->
-            (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) ->
+            (0 linked : LinkedProof PhPostFrames imports m) ->
             (0 framed : lowerFrames target imports plan = Right (MkVerifiedModule m linked, ts, fs)) ->
             Route m plan.layouts (demandProgram plan.selected)
 

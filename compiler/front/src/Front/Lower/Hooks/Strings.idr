@@ -212,8 +212,8 @@ ensureIdx1DFn loc arrSid elTy = ensureSynthFn ("__idr_Array_idx1d[" ++ show arrS
 
 ensureNatDecEqFn : FC -> Nat -> List Ty -> List Ty -> LowerM (Maybe FnInfo)
 ensureNatDecEqFn fc decSid [TSum eqSid] [TClosure noCid] =
-  bindL (requireClosHandle fc noCid) $ \noH => case noH.argParams of
-    [_] => map Just <$> ensureSynthFn ("__idr_nat_deceq[" ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]")
+  bindL (requireClosHandle fc noCid) $ \noH => case noH.closBinder of
+    RuntimeBinder {} => map Just <$> ensureSynthFn ("__idr_nat_deceq[" ++ show decSid ++ "," ++ show eqSid ++ "," ++ show noCid ++ "]")
       "nat_deceq" [(TBig, Borrow), (TBig, Borrow)] (TSum decSid) (\sums, _, [aP, bP], b0 => do
         (isEq, b1) <- natCmpZero (fcToLoc fc) AluEq aP bP b0
         (yesA, b2) <- switchArm b1 (\ba => do
@@ -224,7 +224,7 @@ ensureNatDecEqFn fc decSid [TSum eqSid] [TClosure noCid] =
           (nl, bb2) <- finishBody (fcToLoc fc) (CrashAt CrashPremiseFalse (fcToLoc fc), bl0)
           yield (construct (fcToLoc fc) sums decSid 1 [nl] bb2))
         finishRootE (BranchOn isEq [(1, yesA)] noA, b3))
-    _ => ok Nothing
+    ErasedBinder => ok Nothing
 ensureNatDecEqFn _ _ _ _ = ok Nothing
 
 emitNatDecEq : LowerCallbacks -> FC -> Nat -> Term vars -> Term vars -> LocalEnv vars -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))

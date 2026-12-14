@@ -19,9 +19,17 @@ import public UOp.Pass.SoAUnboxTypes
 
 -- 1. Parsed Rewrite Plan Representations
 
+-- Keep the node's existing count proof when decomposing its operands.
+data Inputs : Type where
+  FromNode : (i : Instruction) -> (xs : List UOpId) -> (0 exact : Fits i xs) -> Inputs
+
+inputs : UOpNode -> Inputs
+inputs n = FromNode n.instr n.src (fixedArity n)
+
 public export
 data ArrayKind : Type where
-  AKBuild : (rank : Nat) -> (body : RegionNode) -> (retVal : UOpId) -> (exts : List UOpId) -> ArrayKind
+  AKBuild : (rank : Nat) -> (body : RegionNode) -> (retVal : UOpId) -> (exts : List UOpId) ->
+            (0 exact : rank = length exts) -> ArrayKind
   AKAlloc : (allocKind : AllocKind) -> (countId : UOpId) -> ArrayKind
 
 public export isLinearKind : ArrayKind -> Bool
@@ -31,6 +39,7 @@ public export
 record ViewInfo where
   constructor MkViewInfo
   viewId, parentArr : UOpId; outRank : Nat; home : RegionId; tailSrcs : List UOpId
+  0 exact : S (S (outRank + outRank)) = S (length tailSrcs)
 
 public export
 record LeafProjection where
@@ -223,9 +232,9 @@ bodyNodeClean rootId termId bn =
     _ => False)
 
 classifyRootCandidateST : List (Nat, List (List Ty)) -> STGraphIndex s -> UOpNode -> ST s (Maybe (ArrayKind, FlatProduct))
-classifyRootCandidateST sums gi nd = case (nd.instr, nd.ty) of
-  (InstArrayBuild rank bodyR, TArray rk elemTy) =>
-    ifST (rank /= rk || length nd.src /= rank) (pure Nothing) (case classifyFlatProduct sums elemTy of
+classifyRootCandidateST sums gi nd = case (inputs nd, nd.ty) of
+  (FromNode (InstArrayBuild rank bodyR) exts exact, TArray rk elemTy) =>
+    ifST (rank /= rk) (pure Nothing) (case classifyFlatProduct sums elemTy of
       Nothing => pure Nothing
       Just fp => do
         mBody <- lookupNatMap gi.rgnMap bodyR
@@ -242,12 +251,12 @@ classifyRootCandidateST sums gi nd = case (nd.instr, nd.ty) of
                         bNodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
                         ifST (not (all (bodyNodeClean nd.nodeId bodyRn.term) bNodes)) (pure Nothing) (do
                           ok <- allST (\col => canResolveBodyPathST gi bodyR (S gi.nodeCap) retVal col.fieldPath fp.tree) fp.columns
-                          pure (if ok then Just (AKBuild rank bodyRn retVal nd.src, fp) else Nothing))
+                          pure (if ok then Just (AKBuild rank bodyRn retVal exts exact, fp) else Nothing))
                       _ => pure Nothing
                     Nothing => pure Nothing))
-  (InstAlloc ak, TLArray 1 elemTy) =>
+  (FromNode (InstAlloc ak) [cntId] _, TLArray 1 elemTy) =>
     if not (isSoAAllocKind ak) then pure Nothing
-    else case nd.src of [cntId] => pure (map (\fp => (AKAlloc ak cntId, fp)) (classifyFlatProduct sums elemTy)); _ => pure Nothing
+    else pure (map (\fp => (AKAlloc ak cntId, fp)) (classifyFlatProduct sums elemTy))
   _ => pure Nothing
 
 public export isRawFlatProductArrayNode : List (Nat, List (List Ty)) -> UOpNode -> Bool
@@ -306,31 +315,31 @@ checkCandidateST gi rootNd arrKind fp = do
               muNd <- lookupNatMap gi.nodeMap uId
               case muNd of
                 Nothing => writeSTRef okRef False
-                Just uNd => case (uNd.instr, uNd.src) of
-                  (InstArrayView outRk, base :: off :: tailRest) =>
+                Just uNd => case inputs uNd of
+                  FromNode (InstArrayView outRk) (base :: off :: tailRest) exact =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId (off :: tailRest)))
                       (do seen <- testBitST vis uId
-                          unlessST seen (do setBitST vis uId; _ <- pushSTVec views (MkViewInfo uId curArrId outRk uNd.home (off :: tailRest)); _ <- pushSTVec work uId; pure ()))
+                          unlessST seen (do setBitST vis uId; _ <- pushSTVec views (MkViewInfo uId curArrId outRk uNd.home (off :: tailRest) exact); _ <- pushSTVec work uId; pure ()))
                       (writeSTRef okRef False)
-                  (InstArrayIndex, base :: idxs) =>
+                  FromNode InstArrayIndex (base :: idxs) _ =>
                     ifST (base == curArrId && not (isLinearKind arrKind) && not (elem curArrId idxs))
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId False uNd.home idxs ls ds); pure ())
                       (writeSTRef okRef False)
-                  (InstLoad, [base, idx]) =>
+                  FromNode InstLoad [base, idx] _ =>
                     ifST (base == curArrId && isLinearKind arrKind && idx /= curArrId)
                       (do mu <- checkElemUsesST gi uId fp.tree
                           case mu of Nothing => writeSTRef okRef False; Just (ls, ds) => do _ <- pushSTVec reads (MkElemReadInfo uId curArrId True uNd.home [idx] ls ds); pure ())
                       (writeSTRef okRef False)
-                  (InstStore, [base, idx, val]) =>
+                  FromNode InstStore [base, idx, val] _ =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && isLinearKind arrKind && idx /= curArrId && val /= curArrId)
                       (do sOk <- allST (\col => canResolveStorePathST gi cap1 val col.fieldPath fp.tree) fp.columns
                           ifST sOk (do _ <- pushSTVec stores (MkStoreInfo uId uNd.home idx val); pure ()) (writeSTRef okRef False))
                       (writeSTRef okRef False)
-                  (InstDrop dk, [base]) =>
+                  FromNode (InstDrop dk) [base] _ =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId && dk /= DropToken && dk /= DropMaybeToken)
                       (do _ <- pushSTVec drops (MkDropInfo uId uNd.home dk); pure ()) (writeSTRef okRef False)
-                  (InstDup, [base]) =>
+                  FromNode InstDup [base] _ =>
                     ifST (base == curArrId && curArrId == rootNd.nodeId)
                       (do _ <- pushSTVec dups (MkDupInfo uId uNd.home); pure ()) (writeSTRef okRef False)
                   _ => writeSTRef okRef False))

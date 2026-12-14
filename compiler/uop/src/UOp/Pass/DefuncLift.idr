@@ -38,7 +38,6 @@ record OrigST (0 s : Type) where
   rmNodes    : STBitSet s
   rmRgns     : STBitSet s
   zeroCap    : STBitSet s
-  dirty      : STRef s Bool
 
 public export
 mkOrigST : FnGraph -> ST s (OrigST s)
@@ -54,22 +53,24 @@ mkOrigST fg = do
   forEachST (reverse fg.nodes) (\nd =>
     modifyST br nd.home (\cur => Just (nd.nodeId :: fromMaybe [] cur)))
   rmN <- newSTBitSet nCap; rmR <- newSTBitSet rCap; zc <- newSTBitSet nCap
-  drt <- newSTRef False
-  pure (MkOrigST fg nt rt ct br (S (length fg.regions)) rmN rmR zc drt)
+  pure (MkOrigST fg nt rt ct br (length fg.regions) rmN rmR zc)
 
-collectLiveSubtreeST : OrigST s -> RegionId -> STBitSet s -> STVec s RegionId ->
+-- Every region has one lexical parent. Marking detached regions during
+-- collection excludes both earlier nested lifts and duplicate visits.
+-- A failed relocation aborts the entire transformation.
+collectLiveSubtreeST : OrigST s -> RegionId -> STVec s RegionId ->
                        STVec s RegionId -> ST s (List RegionId)
-collectLiveSubtreeST st rootR vis stk out = do
-  clearAllST vis; clearSTVec stk; clearSTVec out
+collectLiveSubtreeST st rootR stk out = do
+  clearSTVec stk; clearSTVec out
   _ <- pushSTVec stk rootR
   whileFuelST st.rgnLimit (do
     mr <- popSTVec stk
     case mr of
       Nothing => pure False
       Just r  => do
-        seen <- testBitST vis r
+        seen <- testBitST st.rmRgns r
         unlessST seen (do
-          setBitST vis r
+          setBitST st.rmRgns r
           _ <- pushSTVec out r
           mkids <- lookupST st.childTbl r
           forEachST (reverse (fromMaybe [] mkids)) (\c => do
@@ -82,8 +83,7 @@ export
 extractBodyST : OrigST s -> LambdaSite -> Ty -> STTable s RegionId -> STTable s UOpId ->
                 STVec s RegionId -> STVec s RegionId -> STVec s UOpId -> ST s (Either String FnGraph)
 extractBodyST st site ty rMap nMap stk subRVec subNVec = do
-  vis <- newSTBitSet (regionCapacity st.graph)
-  subRgns <- collectLiveSubtreeST st site.bodyRgn vis stk subRVec
+  subRgns <- collectLiveSubtreeST st site.bodyRgn stk subRVec
   clearSTVec subNVec
   forEachST subRgns (\r => do
     mus <- lookupST st.nodesByRgn r
@@ -115,8 +115,6 @@ extractBodyST st site ty rMap nMap stk subRVec subNVec = do
     Just nd <- lookupST st.nodeTbl u | _ => pure Nothing
     relocateNodeST nMap rMap nd) subNodes | _ => pure (Left bad)
   forEachST subNodes (setBitST st.rmNodes)
-  forEachST subRgns (setBitST st.rmRgns)
-  writeSTRef st.dirty True
   pure (Right (MkFnGraph site.liftedName ty root lNodes lRgns))
 
 public export
@@ -127,7 +125,7 @@ liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site = do
   let bad = "missing lambda " ++ site.liftedName
   Just st <- lookupST origTbl site.fnIdx | _ => pure (Left bad)
   Just fam <- lookupST famsTbl site.closId | _ => pure (Left bad)
-  Right liftedFn <- extractBodyST st site fam.sig.retTy rMap nMap stk subRVec subNVec
+  Right liftedFn <- extractBodyST st site fam.sig.resTy rMap nMap stk subRVec subNVec
     | Left e => pure (Left e)
   let isZeroCap = isNil site.capParams
   Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
@@ -138,24 +136,16 @@ liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site = do
 public export
 finalizeOrigST : OrigST s -> ST s (Either String FnGraph)
 finalizeOrigST st = do
-  d <- readSTRef st.dirty
-  ifST (not d) (pure (Right st.graph)) (do
-    nds' <- mapListST (\nd => do mv <- lookupST st.nodeTbl nd.nodeId; pure (fromMaybe nd mv)) st.graph.nodes
-    compactFnGraphCheckedST (withGraphNodes nds' st.graph) st.rmNodes st.rmRgns (testBitST st.zeroCap))
+  Just nodes <- mapStrictST (lookupST st.nodeTbl . (.nodeId)) st.graph.nodes
+    | _ => pure (Left ("lost a definition in @" ++ st.graph.fnName))
+  compactFnGraphCheckedST (withGraphNodes nodes st.graph) st.rmNodes st.rmRgns (testBitST st.zeroCap)
 
-||| Synthesize `__idris_apply_clos_<cid>` from a validated `ResolvedFamily`.
-|||
-||| Linear forwarding invariants:
-||| - Explicit parameters preserve `fam.sig.argParams` (`Borrow`, `Owned`, or
-|||   shared `Unique`) verbatim — never clobbering declared modes to `Owned`.
-||| - The closure environment parameter `closP` (slot 0) is ALWAYS `Owned`,
-|||   NEVER fabricating `Unique` even when an arm unpacks a capture forwarded
-|||   to a `Unique` capture parameter; `Perceus.checkUniquenessPromises` (RO)
-|||   enforces exclusivity dynamically across `OpField` -> `closP`.
+||| Pass the owned environment separately from the declared arguments.
+||| Forward every declared ownership mode unchanged.
 public export
 buildDispatcherST : ResolvedFamily -> ST s FnGraph
 buildDispatcherST fam = do
-  b <- newFnBuildST fam.dispatchName fam.sig.retTy
+  b <- newFnBuildST fam.dispatchName fam.sig.resTy
   clos <- emitArgST b (TSum fam.sumId, Owned)
   args <- mapListST (emitArgST b) fam.sig.argParams
   let rootPs = clos :: args

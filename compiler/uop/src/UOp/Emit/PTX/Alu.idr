@@ -344,7 +344,7 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
 emitAluP : IndexedGraph -> UOpNode -> AluOp -> PtxState -> Either String PtxState
 emitAluP ig nd aop st0 = do
       srcTys <- traverse (valueTyM ig) nd.src
-      if length srcTys /= aluArity aop || not (aluTypesOk aop srcTys nd.ty)
+      if not (aluTypesOk aop srcTys nd.ty)
         then Left ("malformed/ill-typed ALU op '" ++ aluOpName aop ++ "' at v" ++ show nd.nodeId)
         else do
           resSc   <- parsePtxScalarTy nd.ty

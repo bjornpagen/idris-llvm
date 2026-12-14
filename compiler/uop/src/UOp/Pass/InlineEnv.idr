@@ -245,7 +245,7 @@ compactLiveFunctionsST : STInlineEnv s -> ST s UIRModule
 compactLiveFunctionsST env = do
   live <- rootWorklist env env.fnCount
   fns <- reachableST env.fnCount env.fnsTbl env.fnByName live
-  pure (MkUIRModule env.entryName env.sums fns)
+  pure (MkUIRModule env.entryName env.sums [] fns)
 
 -- A result rewrite may retire only its private participants. Every
 -- other original body stays a root, including detached proof obligations.

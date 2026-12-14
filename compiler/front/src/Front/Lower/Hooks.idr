@@ -134,8 +134,8 @@ lowerExternalHook cb fc HookExitWith fullN args lenv expTy b0 =
         let ecTy = TSum ecSid; loc = fcToLoc fc
         bindL (cb.cbLowerExpr fc lenv ecTm ecTy b0) $ \(ecU, b1) =>
           bindL (pure (enterLambda loc closH [(ecU, ecTy)] b1)) $ \(pIds, b2) =>
-          case (closH.argParams, pIds) of
-            ([(TUnit, _)], [_, ecP]) => pure $ do
+          case (closH.closBinder, pIds) of
+            (RuntimeBinder TUnit _, [_, ecP]) => pure $ do
               ci <- requireCtor loc st.sumInfos ecSid 1
               (tagU, b3) <- emitTag loc ecP b2
               let (z8, ba1) = emitConst (CBits W8 Unsigned 0) (enterArm b3)

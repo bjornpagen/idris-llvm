@@ -14,7 +14,7 @@ import UOp.Bits
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
+import UOp.Arena
 
 %default total
 

@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Defunctionalization analysis in `Linear.ST`: Step 1 dead-capture pruning
-||| and Step 2 lambda/apply/closure collection & deterministic closed-sum
-||| allocation using flat O(1) `STTable`, `STBitSet`, and `STVec`.
+||| Close applications against the admitted signatures and collect
+||| environments in declaration and source order.
 module UOp.Pass.DefuncCollect
 
 import Data.List
@@ -13,239 +12,125 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncTypes
 import public UOp.Pass.DefuncGraph
-import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- Step 1: Dead capture pruning (in-place fixpoint in `Linear.ST`)
+target : UOpNode -> Maybe RegionId
+target nd = case nd.instr of
+  InstLambda _ r => Just r
+  InstMemoDelay _ r => Just r
+  _ => Nothing
 
-totalCaptureEdges : FnGraph -> Nat
-totalCaptureEdges fg = go fg.nodes 0
+-- A capture is used precisely when its isolated parameter is read.
+-- Forwarding through another environment adds a backwards edge. Other
+-- operands seed demand, including every eager computation in the parent.
+-- Single ownership of each body gives at most one edge per parameter.
+liveCaptures : FnGraph -> STTable s RegionNode -> ST s (Maybe (STWorklist s VisitOnce))
+liveCaptures fg regions =
+  if not (any (\n => not (null n.src) && isJust (target n)) fg.nodes)
+    then pure Nothing
+    else do
+      let cap = definitionCapacity fg
+      live <- newVisitWorklist cap
+      edges <- newSTTable cap
+      forEachST fg.nodes (\n => case target n of
+        Nothing => pushAllWorklist live n.src
+        Just r => do
+          Just br <- lookupST regions r | _ => pure ()
+          let caps = drop (minus (length br.args) (length n.src)) br.args
+          forEachST (zip caps n.src) (\(a, u) => insertST edges a.argId u))
+      drainVisitOnce live (\u => do
+        Just source <- lookupST edges u | _ => pure ()
+        _ <- pushWorklist live source
+        pure ())
+      pure (Just live)
+
+-- Project the same slots from the instruction and the body. Do not
+-- move the computations producing the captured operands, even if a
+-- slot dies. The checked declaration fixes the formal prefix.
+project : STTable s RegionNode -> Maybe (STWorklist s VisitOnce) ->
+          UOpNode -> RegionId -> Nat -> ST s (Maybe (UOpNode, List BlockArg))
+project regions live n r arity = do
+  Just body <- lookupST regions r | _ => pure Nothing
+  let (params, caps) = splitAtN arity body.args
+  if length params /= arity || length caps /= length n.src then pure Nothing
+    else case live of
+      Nothing => pure (Just (n, caps))
+      Just demand => do
+        kept <- filterListST (\(_, a) => isVisited demand a.argId) (zip n.src caps)
+        if length kept == length caps then pure (Just (n, caps))
+          else do
+            let (xs, ps) = unzip kept
+            insertST regions r ({args := params ++ ps} body)
+            pure (Just (pruneCaptureNode xs n, ps))
+
+record FamilyRow where
+  constructor Row
+  family : ResolvedFamily
+  nextTag : Nat
+  calls : Nat
+
+collectFn : STTable s FamilyRow -> (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
+collectFn families (i, fg) =
+  if not (any (\n => n.op == OpApply || isJust (target n)) fg.nodes)
+    then pure (Right fg)
+    else do
+      regions <- loadRgnTblST fg.regions
+      live <- liveCaptures fg regions
+      defs <- definitionTableST fg
+      let limit = length fg.regions
+      Right nodes <- mapCheckedST (collect regions limit live defs) fg.nodes
+        | Left err => pure (Left err)
+      case live of
+        Nothing => pure (Right (withGraphNodes nodes fg))
+        Just _ => do
+          Just rs <- mapStrictST (lookupST regions . (.rgnId)) fg.regions
+            | _ => pure (Left (InvalidBody fg.fnName "missing captured region"))
+          pure (Right (withGraphBody nodes rs fg))
   where
-    go : List UOpNode -> Nat -> Nat
-    go [] acc = acc
-    go (nd :: rest) acc =
-      if nd.op == OpLambda || nd.op == OpMemoDelay
-        then go rest (acc + length nd.src)
-        else go rest acc
+    collect : STTable s RegionNode -> Nat -> Maybe (STWorklist s VisitOnce) ->
+              STTable s Definition -> UOpNode -> ST s (Either DefuncError UOpNode)
+    collect regions limit live defs nd =
+      let bad : String -> ST s (Either DefuncError UOpNode)
+          bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
+      case nd.instr of
+        InstLambda cid r => do
+          Just row <- lookupST families cid | _ => pure (Left (InvalidFamily cid "undeclared lambda"))
+          Just (out, ps) <- project regions live nd r (length row.family.sig.argParams)
+            | _ => bad "lost lambda capture slots"
+          Just depth <- regionDepthST limit regions fg.root r
+            | _ => bad "lambda body has no path to the root"
+          let name = "__idris_lam_" ++ show i ++ "_" ++ show nd.nodeId
+              site = MkLambdaSite i cid depth row.nextTag nd.nodeId r name (map argSpec ps)
+          insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
+          pure (Right out)
+        InstMemoDelay _ r => do
+          Just (out, _) <- project regions live nd r 0 | _ => bad "lost delay capture slots"
+          pure (Right out)
+        -- Resolve the family before moving the body or replacing its
+        -- producer by a constructor. The admitted apply fixes all types.
+        InstApply => do
+          let u :: _ = nd.src | [] => bad "has no closure operand"
+          Just value <- lookupST defs u | _ => bad ("lost operand v" ++ show u)
+          let TClosure cid = defTy value | _ => bad "lost closure type"
+          Just row <- lookupST families cid | _ => pure (Left (InvalidFamily cid "undeclared application"))
+          insertST families cid ({ calls $= S } row)
+          pure (Right (rewriteApplyToCall row.family.dispatchName nd))
+        _ => pure (Right nd)
 
-targetCapRegion : UOpNode -> Maybe RegionId
-targetCapRegion nd =
-  case nd.instr of
-    InstLambda _ brId    => Just brId
-    InstMemoDelay _ brId => Just brId
-    _                    => Nothing
-
-public export
-pruneDeadCapturesFn : FnGraph -> FnGraph
-pruneDeadCapturesFn fg =
-  let edges = totalCaptureEdges fg
-  in if edges == 0 then fg
-     else runST (\s => do
-       rgnTbl <- loadRgnTblST {s} fg.regions
-       used <- newSTBitSet (definitionCapacity fg)
-       nodes <- newSTRef fg.nodes
-       changed <- newSTRef False
-       -- Each changing iteration removes at least one capture edge.
-       whileFuelST edges (do
-         cur <- readSTRef nodes
-         clearAllST used
-         forEachST cur (\nd => forEachST nd.src (setBitST used))
-         step <- newSTRef False
-         next <- mapListST (\nd => do
-           Just body <- pure (targetCapRegion nd) | Nothing => pure nd
-           Just br <- lookupST rgnTbl body | Nothing => pure nd
-           let nSrc = length nd.src
-               nPar = length br.args
-           ifST (nSrc == 0 || nPar < nSrc || (nd.op == OpMemoDelay && nPar /= nSrc)) (pure nd) $ do
-             let (args, captures) = splitAtN (minus nPar nSrc) br.args
-             live <- filterListST (\(_, a) => testBitST used a.argId) (zip nd.src captures)
-             ifST (length live == nSrc) (pure nd) $ do
-               insertST rgnTbl body ({ args := args ++ map Builtin.snd live } br)
-               writeSTRef step True
-               pure (pruneCaptureNode (map Builtin.fst live) nd)) cur
-         didChange <- readSTRef step
-         whenST didChange (do writeSTRef changed True; writeSTRef nodes next)
-         pure didChange)
-       didAny <- readSTRef changed
-       ifST (not didAny) (pure fg) (do
-         finalNodes <- readSTRef nodes
-         finalRgns <- mapListST (\r => map (fromMaybe r) (lookupST rgnTbl r.rgnId)) fg.regions
-         pure (withGraphBody finalNodes finalRgns fg)))
-
--- Step 2: Lambda/Apply/TClosure collection & verified closure-family contracts
-
-fnHasLamOrApply : FnGraph -> Bool
-fnHasLamOrApply fg = any (\nd => nd.op == OpLambda || nd.op == OpApply) fg.nodes
-
-buildFnRetMap : List FnGraph -> StrMap Ty
-buildFnRetMap = foldl (\acc, fg => smInsert fg.fnName fg.retTy acc) smEmpty
-
-mutual
-  markClosIdsTyST : STTable s () -> Ty -> ST s ()
-  markClosIdsTyST tbl (TClosure cid) = insertST tbl cid ()
-  markClosIdsTyST tbl (TProd xs)     = markClosIdsListST tbl xs
-  markClosIdsTyST tbl (TArray _ a)   = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (TLArray _ a)  = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (TIORef a)     = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (TIOArray a)   = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (TMemo a)      = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (THolePtr a)   = markClosIdsTyST tbl a
-  markClosIdsTyST tbl (TVec _ a)     = markClosIdsTyST tbl a
-  markClosIdsTyST _   _              = pure ()
-
-  markClosIdsListST : STTable s () -> List Ty -> ST s ()
-  markClosIdsListST _   []        = pure ()
-  markClosIdsListST tbl (t :: ts) = do markClosIdsTyST tbl t; markClosIdsListST tbl ts
-
-lookupNodeTysST : STTable s Definition -> List UOpId -> ST s (Either String (List Ty))
-lookupNodeTysST _ [] = pure (Right [])
-lookupNodeTysST nm (u :: us) = do
-  mnd <- lookupST nm u
-  case mnd of
-    Nothing => pure (Left ("missing operand node v" ++ show u))
-    Just nd => do
-      rest <- lookupNodeTysST nm us
-      pure (map (defTy nd ::) rest)
-
-inferLambdaRetST : StrMap Ty -> Nat -> STTable s Definition -> STTable s RegionNode ->
-                   List RegionNode -> RegionId -> ST s LambdaRetEvidence
-inferLambdaRetST fnRets limit nm rm rgns bodyRgn = do
-  evRef <- newSTRef LamRetDiverges
-  forEachST rgns (\rn => do
-    inBody <- inSameValueBodyST limit rm bodyRgn rn.rgnId
-    whenST inBody (do
-      mTerm <- lookupST nm rn.term
-      case mTerm of
-        Just (Result term) =>
-          case term.instr of
-            InstReturn =>
-              case term.src of
-                []   => modifySTRef evRef (\ev => mergeLambdaRet ev TUnit)
-                [rv] => do
-                  mrv <- lookupST nm rv
-                  case mrv of
-                    Just rvNd => modifySTRef evRef (\ev => mergeLambdaRet ev (defTy rvNd))
-                    Nothing   => writeSTRef evRef (LamRetConflict ("missing return operand v" ++ show rv))
-                _ => writeSTRef evRef (LamRetConflict ("return v" ++ show term.nodeId ++ " has >1 operand"))
-            InstTailCall nmS =>
-              case smLookup nmS fnRets of
-                Just rt => modifySTRef evRef (\ev => mergeLambdaRet ev rt)
-                Nothing => writeSTRef evRef (LamRetConflict ("lambda tail-calls unknown callee @" ++ nmS))
-            _ => pure ()
-        _ => writeSTRef evRef (LamRetConflict ("missing terminator v" ++ show rn.term ++ " in r" ++ show rn.rgnId))))
-  readSTRef evRef
-
-recordFamConflictST : STTable s ClosFamily -> STTable s () -> Nat -> String -> ST s ()
-recordFamConflictST famTbl closIdTbl cid msg = do
-  insertST closIdTbl cid ()
-  mfam <- lookupST famTbl cid
-  let fam0 = fromMaybe (defaultFamily cid) mfam
-  insertST famTbl cid ({ contract := recordFamilyConflict fam0.contract msg } fam0)
-
-validateLambdaSiteST : StrMap Ty -> Nat -> STTable s Definition -> STTable s RegionNode ->
-                       List RegionNode -> UOpNode -> Nat -> RegionId ->
-                       ST s (Either String (List (Ty, OwnershipMode), List (Ty, OwnershipMode), Maybe Ty))
-validateLambdaSiteST fnRets rLim nm rm rgns nd cid bodyRgn =
-  ifST (nd.ty /= TClosure cid)
-    (pure (Left ("lambda v" ++ show nd.nodeId ++ " result type " ++ show nd.ty ++ " /= TClosure " ++ show cid))) $ do
-    Just br <- lookupST rm bodyRgn
-      | Nothing => pure (Left ("lambda v" ++ show nd.nodeId ++ " missing body region r" ++ show bodyRgn))
-    ifST (br.kind /= RgnLambda)
-      (pure (Left ("lambda v" ++ show nd.nodeId ++ " body r" ++ show bodyRgn ++ " is not RgnLambda"))) $ do
-      let nSrc = length nd.src
-          nPar = length br.args
-      ifST (nPar < nSrc)
-        (pure (Left ("lambda v" ++ show nd.nodeId ++ " has " ++ show nSrc ++ " captures > " ++ show nPar ++ " body params"))) $ do
-        Right srcCapTys <- lookupNodeTysST nm nd.src | Left err => pure (Left err)
-        let (argPs, capPs) = splitAtN (minus nPar nSrc) (map argSpec br.args)
-        ifST (srcCapTys /= map Builtin.fst capPs)
-          (pure (Left ("lambda v" ++ show nd.nodeId ++ " capture types " ++ show srcCapTys
-                    ++ " /= body capture params " ++ show (map Builtin.fst capPs)))) $ do
-          retEv <- inferLambdaRetST fnRets (S rLim) nm rm rgns bodyRgn
-          pure $ case retEv of
-            LamRetConflict err => Left err
-            LamRetAgreed rt    => Right (argPs, capPs, Just rt)
-            LamRetDiverges     => Right (argPs, capPs, Nothing)
-
-public export
-collectPlan : UIRModule -> DefuncPlan
-collectPlan mod = runST (\s => do
-  let fnRets = buildFnRetMap mod.fns
-  calls <- newSTRef {s} (the Nat 0)
-  famTbl       <- newSTTable {s} 16
-  famCntTbl    <- newSTTable 16
-  closIdTbl    <- newSTTable 16
-  extraErrsRef <- newSTRef (the (List (Nat, String)) [])
-  fnIdxRef     <- newSTRef (the Nat 0)
-  forEachST mod.sums (\(_, cs) => forEachST cs (markClosIdsListST closIdTbl))
-  originals <- mapListST (\fn => do
-    let fg = pruneDeadCapturesFn fn
-    fnIdx <- readSTRef fnIdxRef
-    writeSTRef fnIdxRef (S fnIdx)
-    markClosIdsTyST closIdTbl fg.retTy
-    forEachST fg.regions (\r => forEachST r.args (markClosIdsTyST closIdTbl . argTy))
-    forEachST fg.nodes (\nd => markClosIdsTyST closIdTbl nd.ty)
-    ifST (not (fnHasLamOrApply fg)) (pure fg) $ do
-      nm <- definitionTableST fg
-      rm <- loadRgnTblST fg.regions
-      let rLim = length fg.regions
-      nodes <- mapListST (\nd =>
-        case nd.instr of
-          InstLambda cid bodyRgn => do
-            res <- validateLambdaSiteST fnRets rLim nm rm fg.regions nd cid bodyRgn
-            case res of
-              Left err => recordFamConflictST famTbl closIdTbl cid err
-              Right (argPs, capPs, mRet) => do
-                dep <- regionDepthST rLim rm bodyRgn
-                mc  <- lookupST famCntTbl cid
-                let curCtorId = fromMaybe 0 mc
-                    site = MkLambdaSite fnIdx cid dep curCtorId nd.nodeId bodyRgn
-                             ("__idris_lam_" ++ show fnIdx ++ "_" ++ show nd.nodeId)
-                             capPs
-                    capHasUniq = any (\(_, m) => m == Unique) capPs
-                insertST famCntTbl cid (S curCtorId)
-                insertST closIdTbl cid ()
-                mfam <- lookupST famTbl cid
-                let fam0 = fromMaybe (defaultFamily cid) mfam
-                    fam' = { contract         := observeLambdaContract fam0.contract argPs mRet
-                           , hasUniqueCapture := fam0.hasUniqueCapture || capHasUniq
-                           , sites            := site :: fam0.sites
-                           } fam0
-                insertST famTbl cid fam'
-            pure nd
-          -- Resolve the callee while this scope still contains the closure.
-          -- Lifting moves this call with its body, without a second lookup on
-          -- the rewritten constructor or a separate table of apply sites.
-          InstApply => do
-            let reject = \msg => do
-                  modifySTRef extraErrsRef ((0, "apply v" ++ show nd.nodeId ++ " in @" ++ fg.fnName ++ msg) ::)
-                  pure nd
-            let closU :: argUs = nd.src | [] => reject " has no closure operand"
-            Just cn <- lookupST nm closU | _ => reject (" missing closure v" ++ show closU)
-            let TClosure cid = defTy cn | other => reject (" non-closure operand " ++ show other)
-            Right aTys <- lookupNodeTysST nm argUs
-              | Left err => do recordFamConflictST famTbl closIdTbl cid err; pure nd
-            insertST closIdTbl cid ()
-            mfam <- lookupST famTbl cid
-            let fam = fromMaybe (defaultFamily cid) mfam
-            insertST famTbl cid ({ contract $= \c => observeApplyContract c aTys nd.ty } fam)
-            modifySTRef calls S
-            pure (rewriteApplyToCall fam.dispatchName nd)
-          _ => pure nd) fg.nodes
-      pure (withGraphNodes nodes fg)) mod.fns
-  sortedPairs <- toListST closIdTbl
-  extraErrs   <- map reverse (readSTRef extraErrsRef)
-  let sortedIds = map Builtin.fst sortedPairs
-  let nextSum = foldl (\n, (sid, _) => max n (S sid)) 0 mod.sums
-  families <- mapListST (\(sid,cid) => do
-    mfam <- lookupST famTbl cid
-    let fam = fromMaybe (defaultFamily cid) mfam
-    pure ({sumId := sid, sites := reverse fam.sites} fam))
-    (indexFrom nextSum sortedIds)
-  count <- readSTRef calls
-  pure (MkDefuncPlan originals count families extraErrs))
+export
+collectPlan : UIRModule -> ST s (Either DefuncError (List FnGraph, List (ResolvedFamily, Nat)))
+collectPlan m = do
+  let start = foldl (\n, (sid, _) => max n (S sid)) 0 m.sums
+  families <- newSTTable (length m.closures)
+  forEachST (indexFrom 0 m.closures) (\(cid, sig) => do
+    let fam = MkResolvedFamily cid (start + cid) (dispatchNameFor cid) sig []
+    insertST families cid (Row fam 0 0))
+  Right originals <- mapCheckedST (collectFn families) (indexFrom 0 m.fns)
+    | Left e => pure (Left e)
+  rows <- valuesNatMap families
+  pure (Right (originals, map (\row => ({sites $= reverse} row.family, row.calls)) rows))

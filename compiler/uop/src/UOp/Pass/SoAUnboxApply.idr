@@ -172,9 +172,9 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
       forEachST fChain (\fi => do _ <- pushSTVec extraFields fi; pure ())
       pure leafId
 
-buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> Nat -> RegionNode ->
-                         UOpId -> List UOpId -> FlatTree -> SoAColumn -> RwST s -> ST s UOpId
-buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts rootTree col rw = do
+buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> (rank : Nat) -> RegionNode ->
+                         UOpId -> (exts : List UOpId) -> (0 exact : rank = length exts) -> FlatTree -> SoAColumn -> RwST s -> ST s UOpId
+buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts exact rootTree col rw = do
   newR <- allocRwRgnIdST rw
   cmap <- newSTNatMap gi.nodeCap
   args <- mapListST (traverseBlockArg (\u => do
@@ -194,16 +194,16 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts rootTree co
   baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
   termId <- allocRwTermST rw newR [leafId] InstReturn
   _ <- pushSTVec rw.newRgns (MkRegionNode newR (Just homeRgn) RgnArrayBody args [] (baseStmts ++ exF) termId)
-  allocRwStmtST rw (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR)
+  allocRwStmtST rw (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR) {arity = exact}
 
 -- 3. Column Root, View, Read, Store, Drop & Dup Rewriters
 
 emitRootColumnsST : STGraphIndex s -> Nat -> SoAPlan -> RwST s -> ST s (List UOpId)
 emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
-  AKBuild rank body retVal exts => do
+  AKBuild rank body retVal exts exact => do
     cVec <- newSTVec (length plan.product.columns)
     forEachST plan.product.columns (\c => do
-      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank body retVal exts plan.product.tree c rw
+      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank body retVal exts exact plan.product.tree c rw
       _ <- pushSTVec cVec cid; pure ())
     colIds <- toListSTVec cVec
     bNodes <- lookupNatMapOr gi.rgnNodesMap body.rgnId []
@@ -223,7 +223,7 @@ emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
   parentCols <- lookupNatMapOr arrCols vi.parentArr []
   vVec <- newSTVec (length cols)
   forEachST (zip cols parentCols) (\(c, p) => do
-    vid <- allocRwStmtST rw (TArray vi.outRank c.scalarTy) vi.home (p :: vi.tailSrcs) (InstArrayView vi.outRank)
+    vid <- allocRwStmtST rw (TArray vi.outRank c.scalarTy) vi.home (p :: vi.tailSrcs) (InstArrayView vi.outRank) {arity = vi.exact}
     _ <- pushSTVec vVec vid; pure ())
   viewCols <- toListSTVec vVec
   setBitST rw.deadNodes vi.viewId; insertNatMap rw.stmtRepls vi.viewId viewCols; insertNatMap arrCols vi.viewId viewCols)

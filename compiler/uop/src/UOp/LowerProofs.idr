@@ -327,12 +327,12 @@ stepEmitConsed r k (MkBuildState nn nr ns rs sc) inv =
                    (e : Binding tenv ctx gctx t) -> (st : BuildState) -> BuildInv ph st ->
                    StepPost ph st (snd (snd (lowerBinding r env e st)))
 stepLowerBinding r _ (EConst c) st inv = stepEmitConsed r (PKConst c) st inv
-stepLowerBinding r env (EAluUnary op v res) st inv =
-  stepEmitConsed r (PKAlu op res [lookupVar env v]) st inv
-stepLowerBinding r env (EAluBin op a b res) st inv =
-  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b]) st inv
-stepLowerBinding r env (EAluDiv op res a b) st inv =
-  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b]) st inv
+stepLowerBinding r env (EAluUnary op v res {tyOk}) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env v] {size = typedArity (ATUnary tyOk)}) st inv
+stepLowerBinding r env (EAluBin op a b res {tyOk}) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b] {size = typedArity (ATBin tyOk)}) st inv
+stepLowerBinding r env (EAluDiv op res a b {tyOk}) st inv =
+  stepEmitConsed r (PKAlu op res [lookupVar env a, lookupVar env b] {size = typedArity (ATDiv tyOk)}) st inv
 stepLowerBinding r env (ECast {a} op v res) (MkBuildState nn nr ns rs sc) inv with (scalarCast a res)
   _ | True = stepEmitConsed r (PKCast op res (lookupVar env v)) (MkBuildState nn nr ns rs sc) inv
   _ | False = stepAllocNode res r [lookupVar env v] (InstCast op) (MkBuildState nn nr ns rs sc)
@@ -350,7 +350,8 @@ stepLowerBinding r env (EArrayIndex a arr ix) (MkBuildState nn nr ns rs sc) inv 
     (allPhasesAllowed ph OpArrayIndex Refl Refl) inv
 stepLowerBinding r env (EArrayView a arr k off sizes strides) (MkBuildState nn nr ns rs sc) inv =
   stepAllocNode (TArray k a) r (lookupVar env arr :: lookupVar env off ::
-    (lookupVectVars env sizes ++ lookupVectVars env strides)) (InstArrayView k) (MkBuildState nn nr ns rs sc)
+    (lookupVectVars env sizes ++ lookupVectVars env strides)) (InstArrayView k)
+    {arity = cong S (cong S (viewCount env sizes strides))} (MkBuildState nn nr ns rs sc)
     (allPhasesAllowed ph OpArrayView Refl Refl) inv
 
 -- A block argument consumes a fresh value ID without emitting an instruction.
@@ -525,13 +526,13 @@ mutual
               (boolEqRestore (allowedInPhase ph OpHole) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k {ok}) st inv
-      with (allocUniform Owned (argTys ++ capTys) (enterIsolatedRegionState st)) proof eq1
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argPs _ caps body k {ok}) st inv
+      with (allocParamsEnv (argPs ++ map (\t => (t, Owned)) capTys) (enterIsolatedRegionState st)) proof eq1
     _ | (pIds, pEnv, st1)
         with (lowerRegionBody st.nextRgn ENil ENil pEnv [] body st1) proof eq2
       _ | (stmts, term, MkBuildState u nr ns rs sc0) =
         let 0 a : Progress ph (enterIsolatedRegionState st) st1 (\stack => pending pIds stack) = givenArgs {env = pEnv} eq1 $
-                stepAllocUniform Owned (argTys ++ capTys) (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
+                stepAllocParamsEnv (argPs ++ map (\t => (t, Owned)) capTys) (enterIsolatedRegionState st) (stepEnterIsolatedRgn st inv)
             0 b : StepPost ph st1 (MkBuildState u nr ns rs sc0) = rewrite sym (tripleTrd eq2) in
                 stepLowerRegion st.nextRgn ENil ENil pEnv [] body st1 a.inv1
             0 w = stepWrapRegionWith [[]] st.scopes st inv _ pIds (stepComp a b)
@@ -576,7 +577,8 @@ mutual
                 stepLowerRegion st.nextRgn ENil ENil (appendEnv pEnv vEnv) [] body st1 a.inv1
             0 w = stepWrapRegionWith (pushScope st.scopes) st.scopes st inv _ pIds (stepComp a b)
                   (Just r) RgnArrayBody stmts term
-            0 p = stepAllocNode result r (lookupVectVars vEnv exts) (InstArrayBuild rank st.nextRgn) _
+            0 p = stepAllocNode result r (lookupVectVars vEnv exts) (InstArrayBuild rank st.nextRgn)
+                  {arity = extentCount vEnv exts} _
                   (allPhasesAllowed ph OpArrayBuild Refl Refl) w.inv1
         in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
@@ -667,8 +669,9 @@ mutual
               (boolEqRestore (allowedInPhase ph OpReuse) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k {ok}) (MkBuildState u nr ns rs sc0) inv =
-    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff) _
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k {ok} {valid}) (MkBuildState u nr ns rs sc0) inv =
+    let 0 p = stepAllocNode resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff)
+              {arity = frameOperands vEnv args valid} _
               (boolEqRestore (allowedInPhase ph OpFrameOp) ok) inv
     in stepComp p (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k _ p.inv1)
 

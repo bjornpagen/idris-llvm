@@ -150,31 +150,6 @@ Show OwnershipMode where
   show Owned  = "own"
   show Unique = "uniq"
 
-||| A dispatcher owns a mixed Borrow/Owned argument and drops it on the
-||| borrowing arm. Only unanimous alternatives can require exclusivity.
-public export
-mergeArgMode : OwnershipMode -> OwnershipMode -> Either String OwnershipMode
-mergeArgMode Borrow Borrow = Right Borrow
-mergeArgMode Owned  Owned  = Right Owned
-mergeArgMode Unique Unique = Right Unique
-mergeArgMode Owned  Borrow = Right Owned
-mergeArgMode Borrow Owned  = Right Owned
-mergeArgMode Unique other  = Left ("conflicting explicit parameter ownership mode: Unique vs " ++ show other)
-mergeArgMode other  Unique = Left ("conflicting explicit parameter ownership mode: " ++ show other ++ " vs Unique")
-
-public export
-0 mergeArgModeNeverFabricatesUnique :
-    (m1, m2 : OwnershipMode) -> mergeArgMode m1 m2 = Right Unique -> (m1 = Unique, m2 = Unique)
-mergeArgModeNeverFabricatesUnique Unique Unique Refl = (Refl, Refl)
-mergeArgModeNeverFabricatesUnique Borrow Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Borrow Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Unique Borrow Refl impossible
-mergeArgModeNeverFabricatesUnique Unique Owned  Refl impossible
-mergeArgModeNeverFabricatesUnique Borrow Unique Refl impossible
-mergeArgModeNeverFabricatesUnique Owned  Unique Refl impossible
-
 public export
 ownershipCode : OwnershipMode -> Bits8
 ownershipCode Borrow = 0

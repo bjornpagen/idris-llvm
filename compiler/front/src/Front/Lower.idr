@@ -193,9 +193,9 @@ mutual
               bindL (case (execIO, rawRetTy) of
                        (True, TClosure cid) =>
                          bindL (requireClosHandle fc cid) $ \h =>
-                           case h.argParams of
-                             [(TUnit, Owned)] => ok (True, h.retTy)
-                             _                => ok (False, rawRetTy)
+                           case h.closBinder of
+                             RuntimeBinder TUnit Owned => ok (True, h.retTy)
+                             _ => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
               if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs lenv args else do
               let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
@@ -326,8 +326,8 @@ buildEntryWrapper fc mainInfo = do
     TUnit => finishRootM (YieldValue mUid, b1)
     TClosure cid =>
       bindL (requireClosHandle fc cid) $ \h =>
-        case h.argParams of
-          [(TUnit, Owned)] =>
+        case h.closBinder of
+          RuntimeBinder TUnit Owned =>
             let (wUid, b2) = emitConst CUnit b1 in
             bindL (emitApplyHandleM fc h mUid [wUid] b2) $ \(_, b3) =>
               finishRootM (YieldValue wUid, b3)
@@ -558,9 +558,11 @@ lowerModule entry mainMod doTrace imports = do
         Right () <- auditAfterLower mainMod mainDef | Left err => failE err
         do
           stFin <- get LSt
+          Just signatures <- pure (closureSignatures stFin.closTable)
+            | Nothing => failE (ErrIO "closure registry lost its declaration order")
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
               allFns  = attribute stFin.premiseSites (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => ok (MkUIRModule root allSums allFns)
+            Right () => ok (MkUIRModule root allSums signatures allFns)

@@ -171,17 +171,17 @@ mutual
                bindL (if domPoly then ok False else isStaticDomain closedDom) $ \statDom =>
                  if statDom then lowerExpr cb fc (LCons VErased lenv) sc expTy b0 else badExpTy
 
-      domain : Core (Either FrontErr (List (Ty, OwnershipMode)))
-      domain = if isErased rig then ok [] else
+      domain : Core (Either FrontErr ClosBinder)
+      domain = if isErased rig then ok ErasedBinder else
         bindL (lowerTypeTerm fc (substStaticEnv lenv domTm)) $ \argTy =>
-          ok [(argTy, paramOwnership rig argTy)]
+          ok (RuntimeBinder argTy (paramOwnership rig argTy))
 
-      findUnionClos : List CtorInfo -> List (Ty, OwnershipMode) -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
+      findUnionClos : List CtorInfo -> ClosBinder -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
       findUnionClos [] _ = ok Nothing
       findUnionClos (ci :: rs) params = case ci.fieldTys of
         [TClosure cid] =>
           bindL (requireClosHandle fc cid) $ \h =>
-            if h.argParams == params then ok (Just (ci, h)) else findUnionClos rs params
+            if h.closBinder == params then ok (Just (ci, h)) else findUnionClos rs params
         _ => findUnionClos rs params
 
       buildLam : ClosHandle -> Core (Either FrontErr (UOpId, FnBuilder))
@@ -193,9 +193,9 @@ mutual
                 let inner = LCons {x} arg (remapCapsEnv caps ids lenv) in
                 bindL (cb.cbLowerTail fc inner sc (TargetSubReturn h.retTy) b1) $ \term =>
                   pure (finishBody (fcToLoc fc) term)
-          in case (isErased rig, h.argTys, pIds) of
-            (True, [], ids) => body VErased ids
-            (False, [ty], u :: ids) => body (VRuntime u ty) ids
+          in case (isErased rig, h.closBinder, pIds) of
+            (True, ErasedBinder, ids) => body VErased ids
+            (False, RuntimeBinder ty _, u :: ids) => body (VRuntime u ty) ids
             _ => failE (refuse RefType fc "lambda multiplicity disagrees with closure signature"
                           "preserve the erased and runtime binders of the declared function type")
 

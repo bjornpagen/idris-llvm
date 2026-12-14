@@ -316,7 +316,7 @@ standalone g with (needs g) proof none
 -- residual linear protocol before any frame transformation hides edges.
 export
 verifyDestinations : {0 p : FnGraph -> Type} -> LayoutTable -> (m : UIRModule) ->
-                     (0 linked : LinkedProof ph imports m.sums m.fns) ->
+                     (0 linked : LinkedProof ph imports m) ->
                      ((g : FnGraph) -> Destinations g -> Either OwnershipError (p g)) ->
                      Either (String, OwnershipError) (All p m.fns)
 verifyDestinations layouts m linked check =

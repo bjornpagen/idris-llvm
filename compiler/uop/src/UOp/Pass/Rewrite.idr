@@ -186,23 +186,19 @@ materialize st home dbm sc key = do
       recordFactsSt st dbm u
       pure (u,updateScopeLayer home (insertCseLayer v) sc)
 
-mutual
-  install : RwST s -> RegionId -> STDbm s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
-  install st _ _ sc (PVar u) = do v <- resolveSt st u; pure (v,sc)
-  install st h db sc (PConst _ c) = materialize st h db sc (PKConst c)
-  install st h db sc (PCast op ty x) = do
-    (u,next) <- install st h db sc x
-    materialize st h db next (PKCast op ty u)
-  install st h db sc (PAlu op ty xs) = do
-    (us,next) <- installList st h db sc xs
-    materialize st h db next (PKAlu op ty us)
-
-  installList : RwST s -> RegionId -> STDbm s -> ScopeStack -> List PeepExpr -> ST s (List UOpId, ScopeStack)
-  installList _ _ _ sc [] = pure ([],sc)
-  installList st h db sc (x :: xs) = do
-    (u,next) <- install st h db sc x
-    (us,out) <- installList st h db next xs
-    pure (u :: us,out)
+install : RwST s -> RegionId -> STDbm s -> ScopeStack -> PeepExpr -> ST s (UOpId, ScopeStack)
+install st _ _ sc (PVar u) = do v <- resolveSt st u; pure (v,sc)
+install st h db sc (PConst c) = materialize st h db sc (PKConst c)
+install st h db sc (PCast op ty x) = do
+  (u,next) <- install st h db sc x
+  materialize st h db next (PKCast op ty u)
+install st h db sc (PUnary op ty x {one}) = do
+  (u,next) <- install st h db sc x
+  materialize st h db next (PKAlu op ty [u] {size = one})
+install st h db sc (PBin op ty x y {two}) = do
+  (u,next) <- install st h db sc x
+  (v,out) <- install st h db next y
+  materialize st h db out (PKAlu op ty [u,v] {size = two})
 
 mutual
   resolvePureST : Nat -> ScopeStack -> STDbm s -> UOpId -> RwST s -> ST s (UOpId, ScopeStack)

@@ -119,47 +119,31 @@ closeSum env (sid, cs) = do
     pure (Just ts)) cs | _ => pure Nothing
   pure (Just (sid,rows))
 
-public export
-regionDepthST : Nat -> STTable s RegionNode -> RegionId -> ST s Nat
-regionDepthST limit rm start = do
-  mr <- lookupST rm start
-  case mr of
-    Nothing => pure 0
-    Just rn => do
-      curRef <- newSTRef rn.parent
-      accRef <- newSTRef (the Nat 0)
-      whileFuelST limit (do
-        mp <- readSTRef curRef
-        case mp of
-          Nothing => pure False
-          Just p  => do
-            modifySTRef accRef S
-            mpn <- lookupST rm p
-            case mpn of
-              Nothing => do writeSTRef curRef Nothing; pure False
-              Just pn => do writeSTRef curRef pn.parent; pure True)
-      readSTRef accRef
+||| A lift must reach this function's root. The containing region count
+||| bounds a simple parent path. A cycle or an absent parent is an error.
+export
+regionDepthST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s (Maybe Nat)
+regionDepthST limit rm root = walk limit 0
+  where
+    walk : Nat -> Nat -> RegionId -> ST s (Maybe Nat)
+    walk Z _ _ = pure Nothing
+    walk (S fuel) depth r = do
+      Just row <- lookupST rm r | Nothing => pure Nothing
+      case row.parent of
+        Nothing => pure (if r == root && row.kind == RgnFnBody then Just depth else Nothing)
+        Just parent => walk fuel (S depth) parent
 
-public export
-inSameValueBodyST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
-inSameValueBodyST limit rm bodyRgn start = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just cur =>
-        ifST (cur == bodyRgn)
-          (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-          (do mrn <- lookupST rm cur
-              case mrn of
-                Nothing => do writeSTRef curRef Nothing; pure False
-                Just cr =>
-                  ifST (isValueSubRgnKind cr.kind)
-                    (do writeSTRef curRef Nothing; pure False)
-                    (do writeSTRef curRef cr.parent; pure (isJust cr.parent))))
-  readSTRef resRef
+||| Abort on the first failed edit. A missing body never shifts a later
+||| function or constructor into the failed slot.
+export
+mapCheckedST : (a -> ST s (Either e b)) -> List a -> ST s (Either e (List b))
+mapCheckedST f = go []
+  where
+    go : List b -> List a -> ST s (Either e (List b))
+    go rev [] = pure (Right (reverse rev))
+    go rev (x :: xs) = do
+      Right y <- f x | Left err => pure (Left err)
+      go (y :: rev) xs
 
 -- Domain-specific node rewrite helpers & checked `FnBuildST` graph builder
 

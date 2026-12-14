@@ -5,6 +5,7 @@
 module UOp.Request
 
 import UOp.TargetProofs
+import UOp.Arena
 import UOp.Wire
 
 %default total

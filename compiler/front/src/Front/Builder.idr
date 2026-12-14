@@ -67,65 +67,64 @@ mutual
   compareTyList (_ :: _)  []        = GT
   compareTyList (x :: xs) (y :: ys) = case compareTy x y of EQ => compareTyList xs ys; o => o
 
-compareParamList : List (Ty, OwnershipMode) -> List (Ty, OwnershipMode) -> Ordering
-compareParamList []        []        = EQ
-compareParamList []        (_ :: _)  = LT
-compareParamList (_ :: _)  []        = GT
-compareParamList ((t1, m1) :: xs) ((t2, m2) :: ys) =
-  case compareTy t1 t2 of
-    EQ => case compareMode m1 m2 of
-            EQ => compareParamList xs ys
-            o  => o
-    o  => o
-
-||| Structural key for closure family signatures including per-parameter
-||| ownership modes, preventing linear vs unrestricted closure family collisions.
+||| Each application consumes one source argument. Only a runtime
+||| binder contributes an operand to the closure calling convention.
 public export
+data ClosBinder = ErasedBinder | RuntimeBinder Ty OwnershipMode
+
+public export
+Eq ClosBinder where
+  ErasedBinder == ErasedBinder = True
+  RuntimeBinder t m == RuntimeBinder u n = t == u && m == n
+  _ == _ = False
+
+Ord ClosBinder where
+  compare ErasedBinder ErasedBinder = EQ
+  compare ErasedBinder (RuntimeBinder {}) = LT
+  compare (RuntimeBinder {}) ErasedBinder = GT
+  compare (RuntimeBinder t m) (RuntimeBinder u n) = case compareTy t u of
+    EQ => compareMode m n
+    o => o
+
 record ClosSigKey where
   constructor MkClosSigKey
-  sigParams : List (Ty, OwnershipMode)
+  sigBinder : ClosBinder
   sigRet    : Ty
 
-public export
 Eq ClosSigKey where
-  a == b = a.sigParams == b.sigParams && a.sigRet == b.sigRet
+  a == b = a.sigBinder == b.sigBinder && a.sigRet == b.sigRet
 
-public export
 Ord ClosSigKey where
-  compare a b = case compareParamList a.sigParams b.sigParams of
+  compare a b = case compare a.sigBinder b.sigBinder of
     EQ => compareTy a.sigRet b.sigRet
     o  => o
 
-||| Sealed verified closure family handle pairing a closure ID with its
-||| registered parameter signature `(Ty, OwnershipMode)` and return type.
-||| Its constructor is private to `Front.Builder` and minted exclusively via `ClosTable`.
+||| Only the registry can pair a family ID with its signature.
 export
 data ClosHandle : Type where
-  MkClosHandle : Nat -> List (Ty, OwnershipMode) -> Ty -> ClosHandle
+  MkClosHandle : Nat -> ClosSigKey -> ClosHandle
 
 export
 (.closId) : ClosHandle -> Nat
-(.closId) (MkClosHandle cid _ _) = cid
+(.closId) (MkClosHandle cid _) = cid
+
+export
+(.closBinder) : ClosHandle -> ClosBinder
+(.closBinder) (MkClosHandle _ k) = k.sigBinder
 
 export
 (.argParams) : ClosHandle -> List (Ty, OwnershipMode)
-(.argParams) (MkClosHandle _ ps _) = ps
-
-export
-(.argTys) : ClosHandle -> List Ty
-(.argTys) (MkClosHandle _ ps _) = map Builtin.fst ps
-
-export
-(.argModes) : ClosHandle -> List OwnershipMode
-(.argModes) (MkClosHandle _ ps _) = map Builtin.snd ps
+(.argParams) h = case h.closBinder of
+  ErasedBinder => []
+  RuntimeBinder t m => [(t, m)]
 
 export
 (.retTy) : ClosHandle -> Ty
-(.retTy) (MkClosHandle _ _ r) = r
+(.retTy) (MkClosHandle _ k) = k.sigRet
 
 export
 Eq ClosHandle where
-  a == b = a.closId == b.closId && a.argParams == b.argParams && a.retTy == b.retTy
+  MkClosHandle i a == MkClosHandle j b = i == j && a == b
 
 ||| Sealed bidirectional closure-family registry guaranteeing every `ClosHandle`
 ||| corresponds to a unique registered `(argParams, retTy)` signature.
@@ -141,13 +140,13 @@ emptyClosTable : ClosTable
 emptyClosTable = MkClosTable 0 SortedMap.empty IntMap.empty
 
 export
-mintClosHandle : List (Ty, OwnershipMode) -> Ty -> ClosTable -> (ClosHandle, ClosTable)
-mintClosHandle argParams retTy tbl =
-  let key = MkClosSigKey argParams retTy in
+mintClosHandle : ClosBinder -> Ty -> ClosTable -> (ClosHandle, ClosTable)
+mintClosHandle arg retTy tbl =
+  let key = MkClosSigKey arg retTy in
   case SortedMap.lookup key tbl.closIdMap of
     Just h  => (h, tbl)
     Nothing =>
-      let h = MkClosHandle tbl.nextClos argParams retTy
+      let h = MkClosHandle tbl.nextClos key
       in (h, { nextClos  := S h.closId
              , closIdMap $= SortedMap.insert key h
              , closSigs  $= IntMap.insert (cast h.closId) h } tbl)
@@ -155,6 +154,18 @@ mintClosHandle argParams retTy tbl =
 export
 lookupClosHandle : Nat -> ClosTable -> Maybe ClosHandle
 lookupClosHandle cid tbl = IntMap.lookup (cast cid) tbl.closSigs
+
+||| Emit each registered family once, in ascending family ID order.
+export
+closureSignatures : ClosTable -> Maybe ClosEnv
+closureSignatures tbl = collect 0 (IntMap.values tbl.closSigs) []
+  where
+    collect : Nat -> List ClosHandle -> ClosEnv -> Maybe ClosEnv
+    collect next [] acc = if next == tbl.nextClos then Just (reverse acc) else Nothing
+    collect next (h :: hs) acc =
+      if h.closId == next
+         then collect (S next) hs (MkClosSig h.argParams h.retTy :: acc)
+         else Nothing
 
 ||| A specialization reserves its complete signature before lowering the
 ||| body. Recursive and ordinary calls both use that reservation.
@@ -495,21 +506,34 @@ emitGuardVal kind cause loc val extras b = do
   v <- resolveOperand loc b val
   guardValue kind cause loc v extras b
 
+data Operands : (0 ids : List UOpId) -> Type where
+  Resolved : (vs : List LocalDef) -> (0 same : length (map Front.Builder.bindingTy vs) = length ids) -> Operands ids
+
+operands : Loc -> FnBuilder -> (xs : List UOpId) -> Either FrontErr (Operands xs)
+operands _ _ [] = Right (Resolved [] Refl)
+operands loc b (x :: xs) = do
+  v <- resolveOperand loc b x
+  Resolved vs same <- operands loc b xs
+  Right (Resolved (v :: vs) (cong S same))
+
 ||| Dynamic primitives and clock projections use one typing decision.
 ||| Only the division alternative needs evidence about its second operand.
 export
 emitPrimAlu : Loc -> AluOp -> Ty -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitPrimAlu loc op ty ids b = do
-  vals <- traverse (resolveOperand loc b) ids
-  let ts = map bindingTy vals
-  case decideAluTyping op ts ty of
-    Nothing => Left (badOperand loc ("invalid " ++ aluOpName op ++ " on " ++ show ts ++ " returning " ++ show ty))
-    Just (ATDiv _) => case vals of
-      [x, y] => do
-        (rhs, b1) <- guardValue GuardNonZero CrashDivisionByZero loc y [] b
-        Right (emitPure (PKAlu op ty [bindingId x, rhs]) b1)
-      _ => Left (badOperand loc "integer division requires two operands")
-    Just _ => Right (emitPure (PKAlu op ty ids) b)
+  Resolved vals same <- operands loc b ids
+  checked vals (map bindingTy vals) same
+  where
+    checked : List LocalDef -> (ts : List Ty) -> (0 size : length ts = length ids) ->
+              Either FrontErr (UOpId, FnBuilder)
+    checked vs ts size = case decideAluTyping op ts ty of
+      Nothing => Left (badOperand loc ("invalid " ++ aluOpName op ++ " on " ++ show ts ++ " returning " ++ show ty))
+      Just (ATDiv law) => case vs of
+        [x, y] => do
+          (rhs, b1) <- guardValue GuardNonZero CrashDivisionByZero loc y [] b
+          Right (emitPure (PKAlu op ty [bindingId x, rhs] {size = typedArity (ATDiv law)}) b1)
+        _ => Left (badOperand loc "integer division requires two operands")
+      Just law => Right (emitPure (PKAlu op ty ids {size = trans (typedArity law) size}) b)
 
 castValue : Loc -> CastOp -> Ty -> LocalDef -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 castValue loc cop dstTy v b = do
@@ -694,7 +718,7 @@ export
 emitApplyHandle : ClosHandle -> UOpId -> List UOpId -> FnBuilder -> Either RegionError (UOpId, FnBuilder)
 emitApplyHandle h clos args b = do
   let ids = clos :: args
-      expected = TClosure h.closId :: h.argTys
+      expected = TClosure h.closId :: map Builtin.fst h.argParams
       ty = h.retTy
   checkOperands b ids expected ("closure application #" ++ show h.closId)
   pure (emitStmt InstApply ty ids b)

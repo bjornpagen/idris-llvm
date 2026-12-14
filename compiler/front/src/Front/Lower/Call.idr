@@ -176,10 +176,9 @@ applyClosureArgs cb fc lenv uid ty@(TClosure cid) (a :: rest) b =
     let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
         apply xs start = bindL (emitApplyHandleM fc h uid xs start) $ \(next, done) =>
                            applyClosureArgs cb fc lenv next h.retTy rest done
-    in case h.argTys of
-      [] => apply [] b
-      [dom] => bindL (cb.cbLowerExpr fc lenv a dom b) $ \(u, next) => apply [u] next
-      _ => invalidApplication fc ty
+    in case h.closBinder of
+      ErasedBinder => apply [] b
+      RuntimeBinder dom _ => bindL (cb.cbLowerExpr fc lenv a dom b) $ \(u, next) => apply [u] next
 applyClosureArgs _ fc _ _ ty (_ :: _) _ = invalidApplication fc ty
 
 public export
@@ -355,7 +354,7 @@ lowerRust cb fc decl args lenv expTy b = do
   -- the calling convention omits its representation.
   case (extra, expTy) of
     ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
-      if h.argParams == [(TUnit, Owned)] && h.retTy == result
+      if h.closBinder == RuntimeBinder TUnit Owned && h.retTy == result
         then lowerWithIOList cb fc lenv typed False expTy emit b
         else mismatch
     ([world], _) => if expTy /= result then mismatch else

@@ -40,10 +40,21 @@ unary get op u = do
 exactPow2 : Width -> Integer -> Maybe Nat
 exactPow2 w v = if v > 1 && v < widthMod w && bitAnd w v (v - 1) == 0
                    then Just (countTrailingZeros w v) else Nothing
-invertCmp : AluOp -> Maybe (AluOp, Bool)
-invertCmp AluEq = Just (AluNe, False); invertCmp AluNe = Just (AluEq, False); invertCmp AluSLt = Just (AluSLe, True); invertCmp AluSLe = Just (AluSLt, True); invertCmp AluULt = Just (AluULe, True); invertCmp AluULe = Just (AluULt, True); invertCmp _ = Nothing
+invertCmp : AluOp -> PeepExpr -> PeepExpr -> Maybe PeepExpr
+invertCmp AluEq  a b = Just (PBin AluNe TBool a b)
+invertCmp AluNe  a b = Just (PBin AluEq TBool a b)
+invertCmp AluSLt a b = Just (PBin AluSLe TBool b a)
+invertCmp AluSLe a b = Just (PBin AluSLt TBool b a)
+invertCmp AluULt a b = Just (PBin AluULe TBool b a)
+invertCmp AluULe a b = Just (PBin AluULt TBool b a)
+invertCmp _ _ _ = Nothing
 
-data AssocRes = ARNone | ARSelf | ARConst Integer | ARBin AluOp Integer
+data AssocRes : Type where
+  ARNone : AssocRes
+  ARSelf : AssocRes
+  ARConst : Integer -> AssocRes
+  ARBin : (op : AluOp) -> Integer -> {auto 0 two : aluArity op = 2} -> AssocRes
+
 combineAssoc : Width -> AluOp -> AluOp -> Integer -> Integer -> AssocRes
 combineAssoc w op1 op2 c1 c2 = case (op1, op2) of
   (AluAdd, AluAdd) => let c = bitAdd w c1 c2 in if c == 0 then ARSelf else ARBin AluAdd c
@@ -64,17 +75,18 @@ multiply w s x raw =
   let t = TInt w s
       u = maskBits w raw
       v = PVar x
-      shift = \k => pBin (if s == Signed then AluShlS else AluShlU) t v (pBits w s (cast k))
+      shift = \k => let amount = pBits w s (cast k)
+                    in if s == Signed then PBin AluShlS t v amount else PBin AluShlU t v amount
   in if u == 0 then pBits w s 0 else if u == 1 then v
-     else if u == 2 then pBin AluAdd t v v
-     else if u == widthMod w - 1 then PAlu AluNeg t [v]
+     else if u == 2 then PBin AluAdd t v v
+     else if u == widthMod w - 1 then PUnary AluNeg t v
      else case exactPow2 w u of
        Just k => shift k
        Nothing => case exactPow2 w (u - 1) of
-         Just k => pBin AluAdd t (shift k) v
+         Just k => PBin AluAdd t (shift k) v
          Nothing => case exactPow2 w (u + 1) of
-           Just k => pBin AluSub t (shift k) v
-           Nothing => pBin AluMul t v (pBits w s u)
+           Just k => PBin AluSub t (shift k) v
+           Nothing => PBin AluMul t v (pBits w s u)
 
 associate : (UOpId -> Maybe UOpNode) -> Width -> Signedness -> AluOp -> UOpId -> UOpId -> Maybe PeepExpr
 associate get w s op x y = do
@@ -92,7 +104,7 @@ associate get w s op x y = do
         ARSelf => Just (PVar base)
         ARConst c => Just (pBits w s c)
         ARBin AluMul c => Just (multiply w s base c)
-        ARBin o c => Just (pBin o (TInt w s) (PVar base) (pBits w s c))
+        ARBin o c {two} => Just (PBin o (TInt w s) (PVar base) (pBits w s c) {two})
 
 cancel : (UOpId -> Maybe UOpNode) -> AluOp -> UOpId -> UOpId -> Maybe PeepExpr
 cancel get op x y = do
@@ -110,22 +122,21 @@ algebra : (UOpId -> Maybe UOpNode) -> UOpNode -> Maybe PeepExpr
 algebra get n = case (n.instr,n.src,n.ty) of
   (InstAlu AluNot,[u],TBool) => do
     (op,a,b) <- binary get u
-    (inv,swap) <- invertCmp op
-    Just (PAlu inv TBool (map PVar (if swap then [b,a] else [a,b])))
+    invertCmp op (PVar a) (PVar b)
   (InstAlu op,[x,y],TInt w s) =>
     let neg = unary get AluNeg
         deMorgan = \dual => do
           a <- unary get AluBitNot x
           b <- unary get AluBitNot y
-          Just (PAlu AluBitNot n.ty [pBin dual n.ty (PVar a) (PVar b)])
+          Just (PUnary AluBitNot n.ty (dual (PVar a) (PVar b)))
     in cancel get op x y <|> (if op == AluSub then Nothing else cancel get op y x) <|>
        associate get w s op x y <|> case op of
          AluAdd => if neg x == Just y || neg y == Just x then Just (pBits w s 0) else Nothing
-         AluSub => map (pBin AluAdd n.ty (PVar x) . PVar) (neg y)
+         AluSub => map (PBin AluAdd n.ty (PVar x) . PVar) (neg y)
          AluMul => multiply w s x <$> bits get y
-         AluAnd => deMorgan AluOr
-         AluOr => deMorgan AluAnd
-         AluXor => guard (bits get y == Just (widthMod w - 1)) $> PAlu AluBitNot n.ty [PVar x]
+         AluAnd => deMorgan (PBin AluOr n.ty)
+         AluOr => deMorgan (PBin AluAnd n.ty)
+         AluXor => guard (bits get y == Just (widthMod w - 1)) $> PUnary AluBitNot n.ty (PVar x)
          _ => Nothing
   (InstWhere,[c,t,f],TInt w s) => do
     (cmp,x,k) <- binary get c
@@ -156,25 +167,25 @@ price t (InstAlu op) = case op of
   _ => if aluRequiresNonZero op then 18 else 1
 price _ _ = 1
 
-mutual
-  weigh : HwTarget -> (UOpId -> Maybe Ty) -> PeepExpr -> Maybe (Ty,Nat)
-  weigh _ ty (PVar u) = map (\t => (t,0)) (ty u)
-  weigh _ _ (PConst t cv) = guard (t == constTy cv && not (isManagedTy t)) $> (t,0)
-  weigh hw ty (PCast op t e) = do
-    (a,c) <- weigh hw ty e
-    guard (not (isManagedTy t || isManagedTy a) && castTypesOk op a t)
-    Just (t,S c)
-  weigh hw ty (PAlu op t es) = do
-    (ts,c) <- weighAll hw ty es
-    guard (not (aluRequiresNonZero op) && aluTypesOk op ts t)
-    Just (t,c + price hw (InstAlu op))
+weighOp : HwTarget -> AluOp -> Ty -> List Ty -> Nat -> Maybe (Ty, Nat)
+weighOp hw op t ts c = do
+  guard (not (aluRequiresNonZero op) && aluTypesOk op ts t)
+  Just (t,c + price hw (InstAlu op))
 
-  weighAll : HwTarget -> (UOpId -> Maybe Ty) -> List PeepExpr -> Maybe (List Ty,Nat)
-  weighAll _ _ [] = Just ([],0)
-  weighAll hw ty (e :: es) = do
-    (t,c) <- weigh hw ty e
-    (ts,d) <- weighAll hw ty es
-    Just (t :: ts,c + d)
+weigh : HwTarget -> (UOpId -> Maybe Ty) -> PeepExpr -> Maybe (Ty,Nat)
+weigh _ ty (PVar u) = map (\t => (t,0)) (ty u)
+weigh _ _ (PConst cv) = let t = constTy cv in guard (not (isManagedTy t)) $> (t,0)
+weigh hw ty (PCast op t e) = do
+  (a,c) <- weigh hw ty e
+  guard (not (isManagedTy t || isManagedTy a) && castTypesOk op a t)
+  Just (t,S c)
+weigh hw ty (PUnary op t x) = do
+  (a,c) <- weigh hw ty x
+  weighOp hw op t [a] c
+weigh hw ty (PBin op t x y) = do
+  (a,c) <- weigh hw ty x
+  (b,d) <- weigh hw ty y
+  weighOp hw op t [a,b] (c+d)
 
 export
 selectScalar : HwTarget -> (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) ->

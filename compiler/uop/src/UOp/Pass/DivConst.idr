@@ -152,51 +152,56 @@ evalEuclidModPlan w (EModFastMod64 m64 absD) a =
 evalEuclidModPlan w (EModViaDiv dp absD) a = bitSub w a (bitMul w (evalEuclidDivPlan w dp a) absD)
 
 -- 5. Pure UOp peephole transformer (DivConst + Minotaur/Hydra branchless idioms)
-public export data PeepExpr = PVar UOpId | PConst Ty ConstVal | PAlu AluOp Ty (List PeepExpr) | PCast CastOp Ty PeepExpr
+public export
+data PeepExpr : Type where
+  PVar : UOpId -> PeepExpr
+  PConst : ConstVal -> PeepExpr
+  PUnary : (op : AluOp) -> Ty -> PeepExpr -> {auto 0 one : aluArity op = 1} -> PeepExpr
+  PBin : (op : AluOp) -> {auto 0 two : aluArity op = 2} -> Ty -> PeepExpr -> PeepExpr -> PeepExpr
+  PCast : CastOp -> Ty -> PeepExpr -> PeepExpr
 
 widenW : Width -> Maybe Width; widenW W8 = Just W16; widenW W16 = Just W32; widenW W32 = Just W64; widenW W64 = Nothing
 
 public export
 pBits : Width -> Signedness -> Integer -> PeepExpr
-pBits w s r = PConst (TInt w s) (CBits w s (interpBits w s r))
-
-public export
-pBin : AluOp -> Ty -> PeepExpr -> PeepExpr -> PeepExpr
-pBin o t a b = PAlu o t [a, b]
+pBits w s r = PConst (CBits w s (interpBits w s r))
 
 peepMulHiU : Width -> PeepExpr -> Integer -> Maybe PeepExpr
 peepMulHiU w x m = map (\w2 => let t2 = TInt w2 Unsigned in
-  PCast CastTrunc (TInt w Unsigned) (pBin AluShrU t2 (pBin AluMul t2 (PCast CastZExt t2 x) (pBits w2 Unsigned m)) (pBits w2 Unsigned (cast (widthBits w))))) (widenW w)
+  PCast CastTrunc (TInt w Unsigned) (PBin AluShrU t2 (PBin AluMul t2 (PCast CastZExt t2 x) (pBits w2 Unsigned m)) (pBits w2 Unsigned (cast (widthBits w))))) (widenW w)
 
 peepUDiv : Width -> PeepExpr -> UDivPlan -> Maybe PeepExpr
 peepUDiv _ x UDivId                  = Just x
-peepUDiv w x (UDivShift k)           = Just (pBin AluShrU (TInt w Unsigned) x (pBits w Unsigned (cast k)))
-peepUDiv w x (UDivFastMul m s)       = map (\h => pBin AluShrU (TInt w Unsigned) h (pBits w Unsigned (cast s))) (peepMulHiU w x m)
-peepUDiv w x (UDivPreShiftMul k m s) = map (\h => pBin AluShrU (TInt w Unsigned) h (pBits w Unsigned (cast s))) (peepMulHiU w (pBin AluShrU (TInt w Unsigned) x (pBits w Unsigned (cast k))) m)
+peepUDiv w x (UDivShift k)           = Just (PBin AluShrU (TInt w Unsigned) x (pBits w Unsigned (cast k)))
+peepUDiv w x (UDivFastMul m s)       = map (\h => PBin AluShrU (TInt w Unsigned) h (pBits w Unsigned (cast s))) (peepMulHiU w x m)
+peepUDiv w x (UDivPreShiftMul k m s) = map (\h => PBin AluShrU (TInt w Unsigned) h (pBits w Unsigned (cast s))) (peepMulHiU w (PBin AluShrU (TInt w Unsigned) x (pBits w Unsigned (cast k))) m)
 peepUDiv w x (UDivFullGM m s)        = map (\t => let u = TInt w Unsigned in
-  pBin AluShrU u (pBin AluAdd u t (pBin AluShrU u (pBin AluSub u x t) (pBits w Unsigned 1))) (pBits w Unsigned (cast s))) (peepMulHiU w x m)
+  PBin AluShrU u (PBin AluAdd u t (PBin AluShrU u (PBin AluSub u x t) (pBits w Unsigned 1))) (pBits w Unsigned (cast s))) (peepMulHiU w x m)
 
 peepEuclidDiv : Width -> PeepExpr -> EuclidDivPlan -> Maybe PeepExpr
 peepEuclidDiv _ a EDivId              = Just a
-peepEuclidDiv w a EDivNeg             = Just (PAlu AluNeg (TInt w Signed) [a])
-peepEuclidDiv w a (EDivShrS k)        = Just (pBin AluShrS (TInt w Signed) a (pBits w Signed (cast k)))
-peepEuclidDiv w a (EDivNegShrS k)     = Just (PAlu AluNeg (TInt w Signed) [pBin AluShrS (TInt w Signed) a (pBits w Signed (cast k))])
+peepEuclidDiv w a EDivNeg             = Just (PUnary AluNeg (TInt w Signed) a)
+peepEuclidDiv w a (EDivShrS k)        = Just (PBin AluShrS (TInt w Signed) a (pBits w Signed (cast k)))
+peepEuclidDiv w a (EDivNegShrS k)     = Just (PUnary AluNeg (TInt w Signed) (PBin AluShrS (TInt w Signed) a (pBits w Signed (cast k))))
 peepEuclidDiv w a EDivIntMin          = let s = TInt w Signed; u = TInt w Unsigned in
-  Just (PCast CastBitcast s (pBin AluShrU u (PCast CastBitcast u a) (pBits w Unsigned (cast (minus (widthBits w) 1)))))
-peepEuclidDiv w a (EDivXorMul ng m sh) = let sT = TInt w Signed; uT = TInt w Unsigned; s = pBin AluShrS sT a (pBits w Signed (cast (minus (widthBits w) 1))) in
-  map (\h => let q = pBin AluXor sT (PCast CastBitcast sT (pBin AluShrU uT h (pBits w Unsigned (cast sh)))) s
-             in if ng then PAlu AluNeg sT [q] else q) (peepMulHiU w (PCast CastBitcast uT (pBin AluXor sT a s)) m)
+  Just (PCast CastBitcast s (PBin AluShrU u (PCast CastBitcast u a) (pBits w Unsigned (cast (minus (widthBits w) 1)))))
+peepEuclidDiv w a (EDivXorMul ng m sh) = let sT = TInt w Signed; uT = TInt w Unsigned; s = PBin AluShrS sT a (pBits w Signed (cast (minus (widthBits w) 1))) in
+  map (\h => let q = PBin AluXor sT (PCast CastBitcast sT (PBin AluShrU uT h (pBits w Unsigned (cast sh)))) s
+             in if ng then PUnary AluNeg sT q else q) (peepMulHiU w (PCast CastBitcast uT (PBin AluXor sT a s)) m)
 
 peepDivisible : Width -> Bool -> PeepExpr -> DivisibilityPlan -> PeepExpr
-peepDivisible _ eqZ _ DivAlways = PConst TBool (CBool eqZ)
-peepDivisible w eqZ x (DivMaskZero mask) = pBin (if eqZ then AluEq else AluNe) TBool (pBin AluAnd (TInt w Unsigned) x (pBits w Unsigned mask)) (pBits w Unsigned 0)
+peepDivisible _ eqZ _ DivAlways = PConst (CBool eqZ)
+peepDivisible w eqZ x (DivMaskZero mask) =
+  let bits = PBin AluAnd (TInt w Unsigned) x (pBits w Unsigned mask)
+      zero = pBits w Unsigned 0
+  in if eqZ then PBin AluEq TBool bits zero else PBin AluNe TBool bits zero
 peepDivisible w eqZ x (DivModInvOdd dInv qMax) =
-  let p = pBin AluMul (TInt w Unsigned) x (pBits w Unsigned dInv); q = pBits w Unsigned qMax
-  in if eqZ then pBin AluULe TBool p q else pBin AluULt TBool q p
+  let p = PBin AluMul (TInt w Unsigned) x (pBits w Unsigned dInv); q = pBits w Unsigned qMax
+  in if eqZ then PBin AluULe TBool p q else PBin AluULt TBool q p
 peepDivisible w eqZ x (DivModInvEven k dInv qMax) =
-  let u = TInt w Unsigned; p = pBin AluMul u x (pBits w Unsigned dInv); q = pBits w Unsigned qMax
-      r = pBin AluOr u (pBin AluShrU u p (pBits w Unsigned (cast k))) (pBin AluShlU u p (pBits w Unsigned (cast (minus (widthBits w) k))))
-  in if eqZ then pBin AluULe TBool r q else pBin AluULt TBool q r
+  let u = TInt w Unsigned; p = PBin AluMul u x (pBits w Unsigned dInv); q = pBits w Unsigned qMax
+      r = PBin AluOr u (PBin AluShrU u p (pBits w Unsigned (cast k))) (PBin AluShlU u p (pBits w Unsigned (cast (minus (widthBits w) k))))
+  in if eqZ then PBin AluULe TBool r q else PBin AluULt TBool q r
 
 -- Branchless boundary parsers & peephole rules
 data BoundDir = BLo | BHi
@@ -236,13 +241,13 @@ tryRangeCheck a b =
     build loB hiB =
       let w = loB.width; vs = loB.varSign; cs = loB.cmpSign; ty = TInt w vs
           maxD = case cs of Signed => widthSignBit w - 1; Unsigned => widthMod w - 1
-      in if loB.strict && loB.bound >= maxD then Just (PConst TBool (CBool False))
+      in if loB.strict && loB.bound >= maxD then Just (PConst (CBool False))
          else let lo = if loB.strict then loB.bound + 1 else loB.bound; hi = hiB.bound
-                  sh = if maskBits w lo == 0 then PVar loB.varId else pBin AluSub ty (PVar loB.varId) (pBits w vs lo)
-              in if hiB.strict then if lo >= hi then Just (PConst TBool (CBool False)) else Just (pBin AluULt TBool sh (pBits w vs (bitSub w hi lo)))
-                 else if lo > hi then Just (PConst TBool (CBool False))
-                 else if lo == hi then Just (pBin AluEq TBool (PVar loB.varId) (pBits w vs lo))
-                 else let sp = bitSub w hi lo in Just (if sp == widthMod w - 1 then PConst TBool (CBool True) else pBin AluULe TBool sh (pBits w vs sp))
+                  sh = if maskBits w lo == 0 then PVar loB.varId else PBin AluSub ty (PVar loB.varId) (pBits w vs lo)
+              in if hiB.strict then if lo >= hi then Just (PConst (CBool False)) else Just (PBin AluULt TBool sh (pBits w vs (bitSub w hi lo)))
+                 else if lo > hi then Just (PConst (CBool False))
+                 else if lo == hi then Just (PBin AluEq TBool (PVar loB.varId) (pBits w vs lo))
+                 else let sp = bitSub w hi lo in Just (if sp == widthMod w - 1 then PConst (CBool True) else PBin AluULe TBool sh (pBits w vs sp))
 
 tryBitMaskSelect : (UOpId -> Maybe UOpNode) -> Ty -> UOpId -> UOpId -> Maybe PeepExpr
 tryBitMaskSelect g ty l r = case (g l, g r) of
@@ -253,7 +258,7 @@ tryBitMaskSelect g ty l r = case (g l, g r) of
           let pair : (UOpId, UOpId) -> (UOpId, UOpId) -> Maybe PeepExpr
               pair (x1, x2) (y1, y2) =
                 let mk : UOpId -> UOpId -> UOpId -> PeepExpr
-                    mk a b m = pBin AluXor ty (PVar b) (pBin AluAnd ty (pBin AluXor ty (PVar a) (PVar b)) (PVar m))
+                    mk a b m = PBin AluXor ty (PVar b) (PBin AluAnd ty (PBin AluXor ty (PVar a) (PVar b)) (PVar m))
                 in if isOpSrc g y2 AluBitNot [x2] then Just (mk x1 y1 x2) else if isOpSrc g y1 AluBitNot [x2] then Just (mk x1 y2 x2)
                    else if isOpSrc g y2 AluBitNot [x1] then Just (mk x2 y1 x1) else if isOpSrc g y1 AluBitNot [x1] then Just (mk x2 y2 x1)
                    else Nothing
@@ -280,8 +285,8 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
       guard (aluRequiresNonZero op)
       (dw, ds, d) <- getIntC g y
       guard (dw == w && ds == s)
-      let rem = \q, k => pBin AluSub nd.ty (PVar x) (pBin AluMul nd.ty q (pBits w s k))
-          mask = \k => pBin AluAnd nd.ty (PVar x) (pBits w s (k - 1))
+      let rem = \q, k => PBin AluSub nd.ty (PVar x) (PBin AluMul nd.ty q (pBits w s k))
+          mask = \k => PBin AluAnd nd.ty (PVar x) (pBits w s (k - 1))
       case (op, s) of
         (AluUDiv, Unsigned) => planUDivConst w d (widthMod w - 1) >>= peepUDiv w (PVar x)
         (AluURem, Unsigned) => do
@@ -320,11 +325,11 @@ tryPeepNodeWith gO res g ndOrig nd = case (nd.instr, nd.ty, nd.src) of
         guard (op == AluSLt || op == AluSLe)
         v <- (guard (zero y && f == x && isOpSrc g t AluNeg [x]) $> PVar x) <|>
              (guard (zero x && t == y && isOpSrc g f AluNeg [y]) $> PVar y)
-        let sign = pBin AluShrS nd.ty v (pBits w s (cast (minus (widthBits w) 1)))
-        pure (pBin AluSub nd.ty (pBin AluXor nd.ty v sign) sign)
+        let sign = PBin AluShrS nd.ty v (pBits w s (cast (minus (widthBits w) 1)))
+        pure (PBin AluSub nd.ty (PBin AluXor nd.ty v sign) sign)
       Unsigned => do
         guard (op == AluULt || op == AluULe)
         (a,b) <- (guard (zero t && isOpSrc g f AluSub [x,y]) $> (x,y)) <|>
                  (guard (zero f && isOpSrc g t AluSub [y,x]) $> (y,x))
-        pure (pBin AluSub nd.ty (pBin AluMax nd.ty (PVar a) (PVar b)) (PVar b))
+        pure (PBin AluSub nd.ty (PBin AluMax nd.ty (PVar a) (PVar b)) (PVar b))
   _ => Nothing

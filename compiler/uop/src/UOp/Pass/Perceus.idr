@@ -1412,7 +1412,7 @@ refusal names fs k why =
 ||| reset preserves that exclusivity, independently of schedule order.
 public export
 checkUniquenessPromises : (m : UIRModule) ->
-                          (0 linked : LinkedProof PhPostMemory imports m.sums m.fns) ->
+                          (0 linked : LinkedProof PhPostMemory imports m) ->
                           Either UniquenessRefusal ()
 checkUniquenessPromises m _ =
   if not (any (hasUniqueSumParam . (.params)) m.fns) then Right ()

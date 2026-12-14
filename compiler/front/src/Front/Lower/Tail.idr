@@ -200,7 +200,7 @@ mutual
         if isTrivialLazy tm then ok (LBDelayed (TForce fc LLazy tm), b0)
         else case tgt of
           TargetIOReturn innerTy =>
-            bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+            bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
             bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) =>
               ok (LBEager mUid (Just h), b1)
           _ =>
@@ -224,7 +224,7 @@ mutual
   lowerExecFallback : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                       LowerM (ExecOut m)
   lowerExecFallback m cb fc lenv tm innerTy b0 =
-    bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+    bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
     bindL (cb.cbLowerExpr fc lenv tm (TClosure h.closId) b0) $ \(actU, b1) =>
       let (wU, b2) = emitConst CUnit b1
       in map (finishExec m) <$> emitApplyHandleM fc h actU [wU] b2
@@ -289,7 +289,7 @@ mutual
                 if isTrivialLazy delayK
                   then bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b0) $ \(_, b1) =>
                          lowerExecMode m cb callFc lenv (TForce callFc LLazy delayK) innerTy b1
-                  else bindL (ensureClosHandle [(TUnit, Owned)] innerTy) $ \h =>
+                  else bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
                        bindL (cb.cbLowerExpr callFc lenv delayK (TMemo (TClosure h.closId)) b0) $ \(dUid, b1) =>
                        bindL (lowerExecMode ExecVal cb callFc lenv act TUnit b1) $ \(_, b2) => do
                          st <- get LSt

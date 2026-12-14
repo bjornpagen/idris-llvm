@@ -378,16 +378,15 @@ mutual
           if poly then map TSum <$> ensurePolySum fc ty
           else let cod0 = subst (Erased fc Placeholder) cod in
                -- An erased binder takes a source argument but no SSA operand.
-               -- The empty domain survives any transfer of the closure itself.
                if isErased rig
                  then bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                      bindL (ensureClosHandle [] retTy) $ \h => ok (TClosure h.closId)
+                      bindL (ensureClosHandle ErasedBinder retTy) $ \h => ok (TClosure h.closId)
                else bindL (isPolyPi dom) $ \domPoly =>
                     bindL (if domPoly then ok False else isStaticDomain dom) $ \stat =>
                       if stat then lowerTypeTerm fc cod0
                       else bindL (lowerTypeTerm fc dom) $ \domTy =>
                            bindL (lowerTypeTerm fc cod0) $ \retTy =>
-                           bindL (ensureClosHandle [(domTy, paramOwnership rig domTy)] retTy) $ \h => ok (TClosure h.closId)
+                           bindL (ensureClosHandle (RuntimeBinder domTy (paramOwnership rig domTy)) retTy) $ \h => ok (TClosure h.closId)
       _ => case unwindApp ty of
         (Ref _ (TyCon _) tn, args) => do
           fullN <- toFullNames tn
@@ -399,7 +398,7 @@ mutual
             Just STNat       => ok TBig
             Just STFin       => ok TBig
             Just STIORes     => headArg id
-            Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle [(TUnit, Owned)] rTy) $ \h => ok (TClosure h.closId)
+            Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (TClosure h.closId)
             Just STArrayData => headArg TIOArray
             Just STMut       => headArg TIORef
             Just STBuffer    => ok TBuffer

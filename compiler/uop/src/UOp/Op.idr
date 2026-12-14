@@ -697,6 +697,81 @@ data AluTyping : AluOp -> List Ty -> Ty -> Type where
   ATDiv     : AluDivTyping op a -> AluTyping op [a, a] a
   ATTernary : AluTernaryTyping op a b c r -> AluTyping op [a, b, c] r
 
+||| A successful type derivation already establishes the recipe spine.
+public export
+0 typedArity : AluTyping op args r -> aluArity op = length args
+typedArity (ATUnary AUTNeg) = Refl
+typedArity (ATUnary AUTBitNot) = Refl
+typedArity (ATUnary AUTNot) = Refl
+typedArity (ATUnary AUTFNeg) = Refl
+typedArity (ATUnary AUTSqrt) = Refl
+typedArity (ATUnary AUTSin) = Refl
+typedArity (ATUnary AUTCos) = Refl
+typedArity (ATUnary AUTTan) = Refl
+typedArity (ATUnary AUTASin) = Refl
+typedArity (ATUnary AUTACos) = Refl
+typedArity (ATUnary AUTATan) = Refl
+typedArity (ATUnary AUTExp) = Refl
+typedArity (ATUnary AUTLog) = Refl
+typedArity (ATUnary AUTFloor) = Refl
+typedArity (ATUnary AUTCeil) = Refl
+typedArity (ATUnary AUTRecip) = Refl
+typedArity (ATUnary AUTPopcnt) = Refl
+typedArity (ATUnary AUTClz) = Refl
+typedArity (ATUnary AUTCtz) = Refl
+typedArity (ATUnary AUTBswap) = Refl
+typedArity (ATUnary AUTExp2) = Refl
+typedArity (ATUnary AUTLog2) = Refl
+typedArity (ATUnary AUTRsqrt) = Refl
+typedArity (ATUnary AUTSplat) = Refl
+typedArity (ATBin ABTAdd) = Refl
+typedArity (ATBin ABTSub) = Refl
+typedArity (ATBin ABTMul) = Refl
+typedArity (ATBin ABTAnd) = Refl
+typedArity (ATBin ABTOr) = Refl
+typedArity (ATBin ABTXor) = Refl
+typedArity (ATBin ABTShlS) = Refl
+typedArity (ATBin ABTShlU) = Refl
+typedArity (ATBin ABTShrS) = Refl
+typedArity (ATBin ABTShrU) = Refl
+typedArity (ATBin ABTMin) = Refl
+typedArity (ATBin ABTMinFloat) = Refl
+typedArity (ATBin ABTMax) = Refl
+typedArity (ATBin ABTMaxFloat) = Refl
+typedArity (ATBin ABTRotl) = Refl
+typedArity (ATBin ABTMulHi) = Refl
+typedArity (ATBin ABTFAdd) = Refl
+typedArity (ATBin ABTFSub) = Refl
+typedArity (ATBin ABTFMul) = Refl
+typedArity (ATBin ABTFDiv) = Refl
+typedArity (ATBin ABTFPow) = Refl
+typedArity (ATBin ABTEqInt) = Refl
+typedArity (ATBin ABTEqBool) = Refl
+typedArity (ATBin ABTEqChar) = Refl
+typedArity (ATBin ABTNeInt) = Refl
+typedArity (ATBin ABTNeBool) = Refl
+typedArity (ATBin ABTNeChar) = Refl
+typedArity (ATBin ABTSLt) = Refl
+typedArity (ATBin ABTSLe) = Refl
+typedArity (ATBin ABTULt) = Refl
+typedArity (ATBin ABTULe) = Refl
+typedArity (ATBin ABTFEq) = Refl
+typedArity (ATBin ABTFNe) = Refl
+typedArity (ATBin ABTFLt) = Refl
+typedArity (ATBin ABTFLe) = Refl
+typedArity (ATBin ABTLut4) = Refl
+typedArity (ATBin ABTExtract) = Refl
+typedArity (ATBin ABTZipLo) = Refl
+typedArity (ATBin ABTZipHi) = Refl
+typedArity (ATDiv ADTUDiv) = Refl
+typedArity (ATDiv ADTURem) = Refl
+typedArity (ATDiv ADTEuclidDiv) = Refl
+typedArity (ATDiv ADTEuclidMod) = Refl
+typedArity (ATTernary ATTFma) = Refl
+typedArity (ATTernary ATTLop3) = Refl
+typedArity (ATTernary ATTPrmt) = Refl
+typedArity (ATTernary ATTInsert) = Refl
+
 public export
 decideUnaryInt : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
                  (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
@@ -1970,15 +2045,22 @@ frameKindName FrameFieldStore = "fstore"
 -- Frames use signed 64-bit byte addresses. Decode the wire operands once
 -- per consumer, keeping the checked address separate from the payload.
 public export
-data FrameAccess : Type -> Type -> Type where
-  FrameEnter  : Nat -> FrameAccess p a
-  FrameCursor : FrameAccess p a
-  FrameLeave  : Nat -> FrameAccess p a
-  FrameRead   : p -> Nat -> FrameAccess p a
-  FrameWrite  : p -> Nat -> a -> FrameAccess p a
+frameArity : FrameKind -> Nat
+frameArity FrameFieldLoad = 1
+frameArity FrameFieldStore = 2
+frameArity _ = 0
 
 public export
-frameAccess : (a -> Maybe p) -> FrameKind -> Nat -> Ty -> List a -> Maybe (FrameAccess p a)
+data FrameAccess : Type -> (a : Type) -> (0 kind : FrameKind) -> (0 xs : List a) -> Type where
+  FrameEnter  : Nat -> FrameAccess p a FramePush []
+  FrameCursor : FrameAccess p a FrameTop []
+  FrameLeave  : Nat -> FrameAccess p a FramePop []
+  FrameRead   : p -> Nat -> FrameAccess p a FrameFieldLoad [base]
+  FrameWrite  : p -> Nat -> a -> FrameAccess p a FrameFieldStore [base, value]
+
+public export
+frameAccess : (a -> Maybe p) -> (kind : FrameKind) -> Nat -> Ty -> (xs : List a) ->
+              Maybe (FrameAccess p a kind xs)
 frameAccess _ FramePush n (TInt W64 Signed) [] = Just (FrameEnter n)
 frameAccess _ FrameTop 0 (TInt W64 Signed) [] = Just FrameCursor
 frameAccess _ FramePop n TUnit [] = Just (FrameLeave n)
@@ -1987,12 +2069,23 @@ frameAccess addr FrameFieldStore off TUnit [b, v] = map (\p => FrameWrite p off 
 frameAccess _ _ _ _ _ = Nothing
 
 public export
+frameAddress : Ty -> Maybe ()
+frameAddress (TInt W64 Signed) = Just ()
+frameAddress _ = Nothing
+
+public export
 frameSignature : FrameKind -> Nat -> Ty -> List Ty -> Bool
-frameSignature kind off result operands = maybe False (const True) (frameAccess addr kind off result operands)
-  where
-    addr : Ty -> Maybe ()
-    addr (TInt W64 Signed) = Just ()
-    addr _ = Nothing
+frameSignature kind off result operands = isJust (frameAccess frameAddress kind off result operands)
+
+public export
+0 frameArityOf : (access : Maybe (FrameAccess p a kind xs)) -> isJust access = True ->
+                 frameArity kind = length xs
+frameArityOf (Just (FrameEnter _)) _ = Refl
+frameArityOf (Just FrameCursor) _ = Refl
+frameArityOf (Just (FrameLeave _)) _ = Refl
+frameArityOf (Just (FrameRead _ _)) _ = Refl
+frameArityOf (Just (FrameWrite _ _ _)) _ = Refl
+frameArityOf Nothing Refl impossible
 
 public export
 data RegionKind

@@ -273,8 +273,9 @@ emitZero (TInt w s) r = Result <$> emitRecipe r (PKConst (CBits w s 0))
 emitZero t r = Result <$> emitFloatBits t f64PosZeroBits r
 
 export
-emitAlu : AluOp -> Ty -> RegionId -> List UOpId -> BuildM UOpId
-emitAlu op ty r srcs = emitRecipe r (PKAlu op ty srcs)
+emitAlu : (op : AluOp) -> Ty -> RegionId -> (xs : List UOpId) ->
+          {auto 0 size : aluArity op = length xs} -> BuildM UOpId
+emitAlu op ty r srcs {size} = emitRecipe r (PKAlu op ty srcs {size})
 
 export
 emitCast : CastOp -> Ty -> RegionId -> UOpId -> BuildM UOpId
@@ -318,8 +319,9 @@ buildFnGraph nm retT body =
   in MkFnGraph nm retT 0 ns rgns
 
 export
-aluValue : AluOp -> (t : Ty) -> RegionId -> List UOpId -> BuildM (Operand t)
-aluValue op t r src = Result <$> emitAlu op t r src
+aluValue : (op : AluOp) -> (t : Ty) -> RegionId -> (xs : List UOpId) ->
+           {auto 0 size : aluArity op = length xs} -> BuildM (Operand t)
+aluValue op t r src {size} = Result <$> emitAlu op t r src {size}
 
 export
 whereValue : (t : Ty) -> RegionId -> UOpId -> UOpId -> UOpId -> BuildM (Operand t)
@@ -356,7 +358,7 @@ gemmLoop t a b c rows cols inner = do
   kN <- emitAlu AluMul i64Ty 3 [k.counter, cols]
   bi <- emitAlu AluAdd i64Ty 3 [kN, j.argId]
   bv <- emitLoad t 3 b bi
-  product <- aluValue (if isFloatTy t then AluFMul else AluMul) t 3 [av, bv]
+  product <- if isFloatTy t then aluValue AluFMul t 3 [av, bv] else aluValue AluMul t 3 [av, bv]
   (dot, body) <- emitReduce fpContractStrict AcAdd 2 inner seed 3 k [av, bv] product
   iN <- emitAlu AluMul i64Ty 2 [i.argId, cols]
   ci <- emitAlu AluAdd i64Ty 2 [iN, j.argId]
@@ -407,7 +409,7 @@ mkGemmBiasReluGraph nm t m n k =
        ci <- emitAlu AluAdd i64Ty 5 [row, j.argId]
        cv <- emitLoad t 5 c.argId ci
        bv <- emitLoad t 5 bias.argId j.argId
-       sum <- emitAlu (if isFloatTy t then AluFAdd else AluAdd) t 5 [cv, bv]
+       sum <- if isFloatTy t then emitAlu AluFAdd t 5 [cv, bv] else emitAlu AluAdd t 5 [cv, bv]
        z <- emitZero t 5
        relu <- emitAlu AluMax t 5 [sum, z.ref]
        store <- emitStore 5 c.argId ci relu

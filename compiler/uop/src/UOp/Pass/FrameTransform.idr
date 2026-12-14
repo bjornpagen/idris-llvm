@@ -222,9 +222,10 @@ emitConstUnitST arena r =
   appendFreshPureST arena TUnit r [] (InstConst CUnit)
 
 emitFrameOpST : STFnArena s -> RegionId -> (ty : Ty) -> (fk : FrameKind) -> (field : Nat) ->
-                List UOpId -> {auto 0 result : Concludes (InstFrameOp fk field) ty} -> ST s UOpId
-emitFrameOpST arena r ty fk bytesOrOff srcs =
-  appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff)
+                (xs : List UOpId) -> {auto 0 arity : frameArity fk = length xs} ->
+                {auto 0 result : Concludes (InstFrameOp fk field) ty} -> ST s UOpId
+emitFrameOpST arena r ty fk bytesOrOff srcs {arity} =
+  appendFreshStmtST arena ty r srcs (InstFrameOp fk bytesOrOff) {arity}
 
 setSpineST : STFnArena s -> RegionId -> List UOpId -> ST s ()
 setSpineST arena r ids = do

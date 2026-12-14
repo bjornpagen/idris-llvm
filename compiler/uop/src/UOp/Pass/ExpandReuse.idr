@@ -967,7 +967,7 @@ export
 verifySpecializations : ((Ty -> Bool) -> FnGraph -> ReadCheck) ->
                         ((UOpNode -> UOpId -> Bool) -> ReadCheck -> SM.SortedMap String FnSig -> FnGraph -> Either OwnershipError ()) ->
                         LayoutTable -> (m : UIRModule) ->
-                        (0 linked : LinkedProof ph imports m.sums m.fns) ->
+                        (0 linked : LinkedProof ph imports m) ->
                         Either (String, OwnershipError) (Counted m)
 verifySpecializations prepare transfers layouts m linked =
   let sigs = indexSignatures (map graphSignature m.fns)

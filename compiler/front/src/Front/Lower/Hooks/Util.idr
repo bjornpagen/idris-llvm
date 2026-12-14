@@ -183,8 +183,8 @@ wrapIOActionVect fc capArgs hasWorld expTy emitAct b0 =
     (False, TClosure cid) =>
       bindL (requireClosHandle fc cid) $ \h =>
         bindL (pure (enterLambda (fcToLoc fc) h (toList capArgs) b0)) $ \(pIds, b1) =>
-          case (h.argParams, zipVectList capArgs (drop 1 pIds)) of
-            ([(TUnit, _)], Just capParams) => pure $ do
+          case (h.closBinder, zipVectList capArgs (drop 1 pIds)) of
+            (RuntimeBinder TUnit _, Just capParams) => pure $ do
               (resUid, b2) <- emitAct capParams b1
               finishBody (fcToLoc fc) (YieldValue resUid, b2)
             _ => failE (refuse RefType fc "IO action signature mismatch" "expect one world argument and the captured values")

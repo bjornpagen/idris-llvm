@@ -213,6 +213,10 @@ pick _ (Just fixed) = fixed
 public export
 operandCount : Instruction -> Maybe Nat
 operandCount (InstConst _) = Just 0
+operandCount (InstAlu op) = Just (aluArity op)
+operandCount (InstFrameOp fk _) = Just (frameArity fk)
+operandCount (InstArrayBuild rank _) = Just rank
+operandCount (InstArrayView rank) = Just (S (S (rank + rank)))
 operandCount (InstCast _) = Just 1
 operandCount InstWhere = Just 3
 operandCount (InstSwitch _ _) = Just 1
@@ -732,6 +736,21 @@ Eq FnGraph where
         && a.nodes   == b.nodes
         && a.regions == b.regions
 
+||| A closure ID is a slot in the source module's signature table.
+||| Only modules before defunctionalization may carry these declarations.
+public export
+record UIRModule where
+  constructor MkUIRModule
+  entryName : String
+  sums      : List (Nat, List (List Ty))
+  closures  : ClosEnv
+  fns       : List FnGraph
+
+public export
+Eq UIRModule where
+  a == b = a.entryName == b.entryName && a.sums == b.sums &&
+           a.closures == b.closures && a.fns == b.fns
+
 ||| The role of a constructed instruction follows from its constructor.
 public export
 record CheckedNode (role : OpRole) where
@@ -776,7 +795,8 @@ regionFromSpine rid par kind ps items tm =
 public export
 data PureKey : Type where
   PKConst      : ConstVal -> PureKey
-  PKAlu        : AluOp -> Ty -> List UOpId -> PureKey
+  PKAlu        : (op : AluOp) -> Ty -> (xs : List UOpId) ->
+                 {auto 0 size : aluArity op = length xs} -> PureKey
   PKCast       : CastOp -> Ty -> UOpId -> PureKey
   PKWhere      : Ty -> UOpId -> UOpId -> UOpId -> PureKey
 
@@ -853,7 +873,7 @@ indexAddress Nothing buf _ = Left ("buffer v" ++ show buf ++ " needs an explicit
 public export
 recipeNode : UOpId -> RegionId -> PureKey -> UOpNode
 recipeNode u r (PKConst c) = allocatedNode u (constTy c) r [] (InstConst c)
-recipeNode u r (PKAlu op t xs) = allocatedNode u t r xs (InstAlu op)
+recipeNode u r (PKAlu op t xs {size}) = allocatedNode u t r xs (InstAlu op) {arity = size}
 recipeNode u r (PKCast op t x) = allocatedNode u t r [x] (InstCast op)
 recipeNode u r (PKWhere t c a b) = allocatedNode u t r [c,a,b] InstWhere
 
@@ -967,17 +987,17 @@ public export
 lowerBinding : RegionId -> Env ctx UOpId -> Binding tenv ctx gctx t -> BuildState -> (UOpId, Bool, BuildState)
 lowerBinding r _ (EConst c) st =
   emitConsed r (PKConst c) st
-lowerBinding r env (EAluUnary op v resTy) st =
+lowerBinding r env (EAluUnary op v resTy {tyOk}) st =
   let u = lookupVar env v
-  in emitConsed r (PKAlu op resTy [u]) st
-lowerBinding r env (EAluBin op v1 v2 resTy) st =
+  in emitConsed r (PKAlu op resTy [u] {size = typedArity (ATUnary tyOk)}) st
+lowerBinding r env (EAluBin op v1 v2 resTy {tyOk}) st =
   let u1 = lookupVar env v1
       u2 = lookupVar env v2
-  in emitConsed r (PKAlu op resTy [u1, u2]) st
-lowerBinding r env (EAluDiv op a v1 v2) st =
+  in emitConsed r (PKAlu op resTy [u1, u2] {size = typedArity (ATBin tyOk)}) st
+lowerBinding r env (EAluDiv op a v1 v2 {tyOk}) st =
   let u1 = lookupVar env v1
       u2 = lookupVar env v2
-  in emitConsed r (PKAlu op a [u1, u2]) st
+  in emitConsed r (PKAlu op a [u1, u2] {size = typedArity (ATDiv tyOk)}) st
 lowerBinding r env (ECast {a} cop v resTy) st =
   let u = lookupVar env v
   in if scalarCast a resTy then emitConsed r (PKCast cop resTy u) st
@@ -999,12 +1019,9 @@ lowerBinding r env (EArrayIndex a arr idxs) st =
       us = lookupVectVars env idxs
   in scheduledResult (allocNode a r (ua :: us) InstArrayIndex st)
 lowerBinding r env (EArrayView a arr outRank off exts strs) st =
-  let ua = lookupVar env arr
-      uo = lookupVar env off
-      ue = lookupVectVars env exts
-      us = lookupVectVars env strs
-      allSrc = ua :: uo :: (ue ++ us)
-  in scheduledResult (allocNode (TArray outRank a) r allSrc (InstArrayView outRank) st)
+  scheduledResult (allocNode (TArray outRank a) r (lookupVar env arr :: lookupVar env off ::
+    (lookupVectVars env exts ++ lookupVectVars env strs)) (InstArrayView outRank)
+    {arity = cong S (cong S (viewCount env exts strs))} st)
 
 public export
 instInvalidatesHeapReads : Instruction -> Bool
@@ -1102,11 +1119,11 @@ mutual
         (u, st1) = allocNode a r [uh] (InstHole HoleTake) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argTys _ caps body k) st =
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SLambda cid capTys argPs _ caps body k) st =
     let capIds = lookupAllVars vEnv caps
         lamR = st.nextRgn
         st0 = enterIsolatedRegionState st
-        (pIds, pEnv, st1) = allocUniform Owned (argTys ++ capTys) st0
+        (pIds, pEnv, st1) = allocParamsEnv (argPs ++ map (\t => (t, Owned)) capTys) st0
         (bStmts, bTerm, st2) = lowerRegionBody lamR ENil ENil pEnv [] body st1
         rNode = regionFromSpine lamR (Just r) RgnLambda pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
@@ -1136,14 +1153,14 @@ mutual
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SArrayBuild {rank} result exts body k) st =
-    let ue = lookupVectVars vEnv exts
-        bR = st.nextRgn
+    let bR = st.nextRgn
         st0 = enterRegionState st
         (pIds, pEnv, st1) = allocUniform Borrow (repeatTy rank (TInt W64 Signed)) st0
         (bStmts, bTerm, st2) = lowerRegionBody bR ENil ENil (appendEnv pEnv vEnv) [] body st1
         rNode = regionFromSpine bR (Just r) RgnArrayBody pIds bStmts bTerm
         st3 = finishRegionRestoreScopes st.scopes rNode st2
-        (u, st4) = allocNode result r ue (InstArrayBuild rank bR) st3
+        (u, st4) = allocNode result r (lookupVectVars vEnv exts) (InstArrayBuild rank bR)
+                              {arity = extentCount vEnv exts} st3
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st4
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SRange axis ext body k) st =
@@ -1224,9 +1241,9 @@ mutual
         (u, st1) = allocNode (TSum sid) r (ut :: us) (InstReuse sid cid (TryReuse mask)) st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k) st =
-    let us = lookupAllVars vEnv args
-        (u, st1) = allocNode resTy r us (InstFrameOp fk bytesOrOff) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SFrameOp fk bytesOrOff resTy args k {valid}) st =
+    let (u, st1) = allocNode resTy r (lookupAllVars vEnv args) (InstFrameOp fk bytesOrOff)
+                              {arity = frameOperands vEnv args valid} st
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st1
 
   -- Terminators
@@ -1335,6 +1352,7 @@ data VerifyError
   | ErrDuplicateFunction String
   | ErrDuplicateSum Nat
   | ErrOpenType Ty
+  | ErrResidualClosures
   | ErrMissingRegion RegionId
   | ErrMissingNode UOpId
   | ErrDuplicateNodeId UOpId
@@ -1364,6 +1382,7 @@ public export
 Eq VerifyError where
   ErrInFunction f a == ErrInFunction g b = f == g && a == b
   ErrDuplicateFunction f == ErrDuplicateFunction g = f == g
+  ErrResidualClosures == ErrResidualClosures = True
   ErrOpenType a == ErrOpenType b = a == b
   ErrDuplicateSum a == ErrDuplicateSum b = a == b
   ErrMissingRegion a == ErrMissingRegion b = a == b
@@ -1396,7 +1415,8 @@ public export
 Show VerifyError where
   show (ErrInFunction fn err) = "@" ++ fn ++ ": " ++ show err
   show (ErrDuplicateFunction fn) = "duplicate function name @" ++ fn ++ " in UIRModule"
-  show (ErrOpenType t) = "undeclared sum in " ++ show t
+  show ErrResidualClosures = "closure declarations after defunctionalization"
+  show (ErrOpenType t) = "undeclared sum or closure in " ++ show t
   show (ErrDuplicateSum sid) = "duplicate sumId #" ++ show sid ++ " in UIRModule"
   show (ErrMissingRegion r) = "missing region r" ++ show r
   show (ErrMissingNode u) = "missing node v" ++ show u
@@ -1468,7 +1488,10 @@ nodeAt k nodes = case definitionAt k nodes of
 operandTypes : NodeMap -> List UOpId -> Either VerifyError (List Ty)
 operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (definitionAt u nodes))
 
-data BodySignature = TransferTarget RegionId Nat Nat | IndexBody Nat Ty UOpId | UpdateBody UOpId | MemoBody UOpId Ty
+ClosureTable : Type
+ClosureTable = SM.SortedMap Nat ClosSig
+
+data BodySignature = TransferTarget RegionId Nat Nat | IndexBody Nat Ty UOpId | UpdateBody UOpId | CapturedBody UOpId (List (Ty, OwnershipMode)) Ty
 
 Bodies : Type
 Bodies = SM.SortedMap RegionId BodySignature
@@ -1476,7 +1499,7 @@ Bodies = SM.SortedMap RegionId BodySignature
 bodyResult : NodeMap -> BodySignature -> Maybe Ty
 bodyResult _ (TransferTarget _ _ _) = Nothing
 bodyResult _ (IndexBody _ t _) = Just t
-bodyResult _ (MemoBody _ t) = Just t
+bodyResult _ (CapturedBody _ _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
   b <- definitionAt buf nodes
   TLArray 1 t <- pure (defTy b) | _ => Nothing
@@ -1500,10 +1523,13 @@ declarations seen r = go 0 0 r.decls seen
       more <- bindBody r.term dest (TransferTarget r.rgnId pos ordinal) acc
       go pos (S ordinal) ds more
 
-valueBody : Bodies -> UOpNode -> Either VerifyError Bodies
-valueBody seen nd = case nd.instr of
+valueBody : ClosureTable -> Bodies -> UOpNode -> Either VerifyError Bodies
+valueBody families seen nd = case nd.instr of
+  InstLambda cid body => case SM.lookup cid families of
+    Nothing => Left (ErrClosureSigMismatch nd.nodeId cid "undeclared lambda")
+    Just sig => bindBody nd.nodeId body (CapturedBody nd.nodeId sig.argParams sig.resTy) seen
   InstMemoDelay _ body => case nd.ty of
-    TMemo t => bindBody nd.nodeId body (MemoBody nd.nodeId t) seen
+    TMemo t => bindBody nd.nodeId body (CapturedBody nd.nodeId [] t) seen
     _ => Left (ErrTypeMismatch nd.nodeId "memo needs a delayed result")
   InstReduce step _ body => bindBody nd.nodeId body (IndexBody 1 step.stateTy nd.nodeId) seen
   InstRange _ body => bindBody nd.nodeId body (IndexBody 1 TUnit nd.nodeId) seen
@@ -1515,13 +1541,10 @@ valueBody seen nd = case nd.instr of
     _ => Left (ErrTypeMismatch nd.nodeId "array update needs a buffer and index")
   _ => Right seen
 
-buildNodeMap : FnGraph -> Either VerifyError (NodeMap, Bodies)
-buildNodeMap fg = do
+buildNodeMap : FnGraph -> Either VerifyError NodeMap
+buildNodeMap fg =
   let n = foldl (\k, r => k + length r.args) (length fg.nodes) fg.regions
-  nodes <- unrestricted (LArray.withArray [<n] Nothing (fill n fg.nodes fg.regions [] SM.empty))
-  labels <- foldlM declarations SM.empty fg.regions
-  bodies <- foldlM valueBody labels fg.nodes
-  pure (nodes, bodies)
+  in unrestricted (LArray.withArray [<n] Nothing (fill n fg.nodes fg.regions [] SM.empty))
   where
     fill : (n : Nat) -> List UOpNode -> List RegionNode -> List Definition ->
            SM.SortedMap UOpId Definition -> (1 arr : LArray [<n] (Maybe Definition)) ->
@@ -1561,7 +1584,7 @@ TransferRows = SM.SortedMap RegionId (Nat, List RegionId)
 export
 acyclicTransfers : FnGraph -> Bool
 acyclicTransfers fg = isJust $ do
-  Right (nodes, _) <- pure (buildNodeMap fg) | _ => Nothing
+  Right nodes <- pure (buildNodeMap fg) | _ => Nothing
   rows <- foldlM (schedule nodes) SM.empty fg.regions
   counted <- foldlM (\acc, (_, (_, out)) => foldlM incoming acc out) rows (SM.toList rows)
   let ready = mapMaybe (\(_, (n, out)) => if n == 0 then Just out else Nothing) (SM.toList counted)
@@ -1657,6 +1680,7 @@ record VerifyIndex where
   constructor MkVerifyIndex
   callees : Callees
   sumFields : SM.SortedMap Nat (List (List Ty))
+  families : ClosureTable
   externals : RustRegistry
 
 public export
@@ -1672,25 +1696,36 @@ export
 signatureAt : VerifyIndex -> String -> Maybe FnSig
 signatureAt ix name = SM.lookup name ix.callees
 
--- Close each declaration against the complete table. Mutual references
--- are legal and a sum edge needs just one lookup, even on a cycle.
-closedTy : SM.SortedMap Nat (List (List Ty)) -> Ty -> Either VerifyError ()
-closedTy fields t = case inspectTy Undeclared declared t () of
+indexClosures : Nat -> ClosEnv -> ClosureTable -> ClosureTable
+indexClosures i [] table = table
+indexClosures i (sig :: rest) table = indexClosures (S i) rest (SM.insert i sig table)
+
+-- Close every declaration against the complete tables. An edge needs
+-- only one lookup even in mutually recursive storage and call families.
+declaredTy : VerifyIndex -> Ty -> Either VerifyError ()
+declaredTy ix t = case inspectTy (Undeclared known) declared t () of
   Just () => Right ()
   Nothing => Left (ErrOpenType t)
   where
+    known : Nat -> Bool
+    known cid = isJust (SM.lookup cid ix.families)
+
     declared : Nat -> () -> Maybe ()
-    declared sid _ = case SM.lookup sid fields of
+    declared sid _ = case SM.lookup sid ix.sumFields of
       Just _ => Just ()
       Nothing => Nothing
 
-buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> (a -> FnSig) -> List a ->
+buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> (a -> FnSig) -> List a ->
              Either VerifyError VerifyIndex
-buildIndex imports sums signature decls = do
+buildIndex imports sums closures signature decls = do
   fields <- buildSums SM.empty sums
-  checkAll (checkAll (checkAll (closedTy fields)) . snd) sums
   sigs <- buildSigs SM.empty decls
-  Right (MkVerifyIndex sigs fields imports)
+  let ix = MkVerifyIndex sigs fields (indexClosures 0 closures SM.empty) imports
+  checkAll (checkAll (checkAll (declaredTy ix)) . snd) sums
+  checkAll (\sig => do
+    declaredTy ix sig.resTy
+    checkAll (declaredTy ix . fst) sig.argParams) closures
+  Right ix
   where
     buildSums : SM.SortedMap Nat (List (List Ty)) -> List (Nat, List (List Ty)) ->
                 Either VerifyError (SM.SortedMap Nat (List (List Ty)))
@@ -1709,8 +1744,8 @@ buildIndex imports sums signature decls = do
 
 ||| No two signatures or sum definitions can shadow one another.
 export
-moduleVerifyIndex : RustRegistry -> List (Nat, List (List Ty)) -> List FnGraph -> Either VerifyError VerifyIndex
-moduleVerifyIndex imports sums = buildIndex imports sums graphSignature
+moduleVerifyIndex : RustRegistry -> UIRModule -> Either VerifyError VerifyIndex
+moduleVerifyIndex imports m = buildIndex imports m.sums m.closures graphSignature m.fns
 
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
 ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
@@ -1811,8 +1846,8 @@ data Schedule : (0 g : FnGraph) -> Type where
   Scheduled : NodeMap -> SM.SortedMap RegionId RegionNode -> Positions -> Scopes -> Bodies -> Schedule g
 
 export
-indexSchedule : (g : FnGraph) -> Either VerifyError (Schedule g)
-indexSchedule fg = do
+indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (Schedule g)
+indexSchedule families fg = do
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
   case SM.lookup fg.root rgnMap of
@@ -1821,144 +1856,13 @@ indexSchedule fg = do
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
         then Right ()
         else Left (ErrBadRootRegion fg.root)
-  (nodeMap, yields) <- buildNodeMap fg
+  nodeMap <- buildNodeMap fg
+  labels <- foldlM declarations SM.empty fg.regions
+  yields <- foldlM (valueBody families) labels fg.nodes
   let rgnCount = length fg.regions
   slots <- positions fg.regions
   scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
   Right (Scheduled nodeMap rgnMap slots scopes yields)
-
--- Shared single- and cross-function closure-family consistency checker
-
-ClosFamState : Type
-ClosFamState = (List Ty, Maybe (List OwnershipMode), Maybe Ty)
-
-buildChildRgnMapFor : List RegionNode -> SM.SortedMap RegionId (List RegionNode)
-buildChildRgnMapFor = foldl addChild SM.empty
-  where
-    addChild : SM.SortedMap RegionId (List RegionNode) -> RegionNode ->
-               SM.SortedMap RegionId (List RegionNode)
-    addChild m rn = case rn.parent of
-      Nothing => m
-      Just p  => SM.insert p (rn :: fromMaybe [] (SM.lookup p m)) m
-
-mergeClosRetTy : UOpId -> Nat -> Maybe Ty -> Maybe Ty -> Either VerifyError (Maybe Ty)
-mergeClosRetTy _   _   Nothing   r2        = Right r2
-mergeClosRetTy _   _   (Just r1) Nothing   = Right (Just r1)
-mergeClosRetTy uid cid (Just r1) (Just r2) =
-  if r1 == r2 then Right (Just r1)
-  else Left (ErrClosureSigMismatch uid cid
-         ("return type " ++ show r2 ++ " disagrees with " ++ show r1))
-
-mergeClosModesList : UOpId -> Nat -> List OwnershipMode -> List OwnershipMode -> Either VerifyError (List OwnershipMode)
-mergeClosModesList _   _   []        []        = Right []
-mergeClosModesList uid cid (m1 :: a) (m2 :: b) =
-  case mergeArgMode m1 m2 of
-    Left msg => Left (ErrClosureSigMismatch uid cid msg)
-    Right m  => map (m ::) (mergeClosModesList uid cid a b)
-mergeClosModesList uid cid _         _         =
-  Left (ErrClosureSigMismatch uid cid "closure explicit param mode arity mismatch")
-
-mergeClosModes : UOpId -> Nat -> Maybe (List OwnershipMode) -> Maybe (List OwnershipMode) ->
-                 Either VerifyError (Maybe (List OwnershipMode))
-mergeClosModes _   _   Nothing   ms2       = Right ms2
-mergeClosModes _   _   (Just ms1) Nothing  = Right (Just ms1)
-mergeClosModes uid cid (Just ms1) (Just ms2) = map Just (mergeClosModesList uid cid ms1 ms2)
-
-mergeClosFamily : UOpId -> Nat -> List Ty -> Maybe (List OwnershipMode) -> Maybe Ty ->
-                  SM.SortedMap Nat ClosFamState -> Either VerifyError (SM.SortedMap Nat ClosFamState)
-mergeClosFamily uid cid argTys mModes mRet cmap =
-  case SM.lookup cid cmap of
-    Nothing => Right (SM.insert cid (argTys, mModes, mRet) cmap)
-    Just (prevArgs, prevModes, prevRet) =>
-      if prevArgs /= argTys
-        then Left (ErrClosureSigMismatch uid cid
-               ("arg types " ++ show argTys ++ " disagree with " ++ show prevArgs))
-        else do
-          modes' <- mergeClosModes uid cid prevModes mModes
-          ret'   <- mergeClosRetTy uid cid prevRet mRet
-          Right (SM.insert cid (prevArgs, modes', ret') cmap)
-
-inferLambdaRetWith : Callees -> NodeMap -> SM.SortedMap RegionId RegionNode ->
-                     SM.SortedMap RegionId (List RegionNode) -> Nat -> Nat -> RegionId ->
-                     Either VerifyError (Maybe Ty)
-inferLambdaRetWith callees nodeMap rgnMap childMap rgnCount cid lamR =
-  case SM.lookup lamR rgnMap of
-    Nothing    => Left (ErrMissingRegion lamR)
-    Just lamRn => walk (S rgnCount) [lamRn] Nothing
-  where
-    termRet : RegionNode -> Either VerifyError (Maybe Ty)
-    termRet rn = case nodeAt rn.term nodeMap of
-      Nothing => Left (ErrMissingNode rn.term)
-      Just tn => case tn.instr of
-        InstReturn => case tn.src of
-          []   => Right (Just TUnit)
-          [rv] => case definitionAt rv nodeMap of
-            Nothing   => Left (ErrMissingNode rv)
-            Just rvNd => Right (Just (defTy rvNd))
-          _ => Left (ErrTypeMismatch tn.nodeId "return expects 0 or 1 val")
-        InstTailCall nm => Right (map (.retTy) (SM.lookup nm callees))
-        _ => Right Nothing
-
-    walk : Nat -> List RegionNode -> Maybe Ty -> Either VerifyError (Maybe Ty)
-    walk _     []          acc = Right acc
-    walk Z     _           acc = Right acc
-    walk (S k) (rn :: stk) acc = do
-      rTy  <- termRet rn
-      acc1 <- mergeClosRetTy rn.term cid acc rTy
-      let kids = filter (\c => not (isValueSubRgnKind c.kind))
-                   (fromMaybe [] (SM.lookup rn.rgnId childMap))
-      walk k (kids ++ stk) acc1
-
-hasClosNodeIn : List UOpNode -> Bool
-hasClosNodeIn [] = False
-hasClosNodeIn (nd :: ns) = case nd.instr of
-  InstLambda _ _ => True
-  InstApply      => True
-  _              => hasClosNodeIn ns
-
-checkFnClosuresWith : Callees -> FnGraph -> NodeMap ->
-                      SM.SortedMap RegionId RegionNode -> Nat ->
-                      SM.SortedMap Nat ClosFamState ->
-                      Either VerifyError (SM.SortedMap Nat ClosFamState)
-checkFnClosuresWith callees fg nodeMap rgnMap rgnCount cmap0 =
-  if not (hasClosNodeIn fg.nodes) then Right cmap0
-  else go (buildChildRgnMapFor fg.regions) cmap0 fg.nodes
-  where
-    go : SM.SortedMap RegionId (List RegionNode) -> SM.SortedMap Nat ClosFamState ->
-         List UOpNode -> Either VerifyError (SM.SortedMap Nat ClosFamState)
-    go _ cmap [] = Right cmap
-    go childMap cmap (nd :: rest) = case nd.instr of
-      InstLambda cid lamR => do
-        lamRn <- case SM.lookup lamR rgnMap of
-          Nothing => Left (ErrMissingRegion lamR)
-          Just r  => Right r
-        let parSpecs = map argSpec lamRn.args
-        capTys   <- operandTypes nodeMap nd.src
-        let nPar = length parSpecs
-        let nCap = length capTys
-        if nPar < nCap
-          then Left (ErrClosureSigMismatch nd.nodeId cid
-                 ("lambda region r" ++ show lamR ++ " has fewer params than captures"))
-          else Right ()
-        let (argSpecs, trailingCapSpecs) = splitAt (minus nPar nCap) parSpecs
-        let argTys       = map Builtin.fst argSpecs
-        let argModes     = map Builtin.snd argSpecs
-        let trailingCaps = map Builtin.fst trailingCapSpecs
-        if trailingCaps /= capTys
-          then Left (ErrClosureSigMismatch nd.nodeId cid
-                 ("lambda capture types " ++ show capTys ++ " do not match region params " ++ show trailingCaps))
-          else Right ()
-        mRet  <- inferLambdaRetWith callees nodeMap rgnMap childMap rgnCount cid lamR
-        cmap1 <- mergeClosFamily nd.nodeId cid argTys (Just argModes) mRet cmap
-        go childMap cmap1 rest
-      InstApply => do
-        tys <- operandTypes nodeMap nd.src
-        case tys of
-          (TClosure cid :: argTys) => do
-            cmap1 <- mergeClosFamily nd.nodeId cid argTys Nothing (Just nd.ty) cmap
-            go childMap cmap1 rest
-          _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
-      _ => go childMap cmap rest
 
 -- The guard is an ordered source event. A floating integer division is
 -- defined only where its divisor is known nonzero. An unchecked demand
@@ -2100,6 +2004,7 @@ public export
 record InstructionEnv where
   constructor MkInstructionEnv
   called : Callees
+  knownFamilies : ClosureTable
   fieldsFor : Nat -> Nat -> Maybe (List Ty)
   registry : RustRegistry
   resultFor : UOpId -> Maybe UOpNode
@@ -2166,13 +2071,10 @@ checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> 
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
   case nd.instr of
-    InstConst c =>
-      if not (isNil tys) then Left (ErrTypeMismatch nd.nodeId "const takes no operands")
-      else case c of
-        CAtom sid cid => case env.fieldsFor sid cid of
-          Just [] => Right ()
-          _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
-        _ => Right ()
+    InstConst (CAtom sid cid) => case env.fieldsFor sid cid of
+      Just [] => Right ()
+      _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
+    InstConst _ => Right ()
     InstAlu aop =>
       if aluTypesOk aop tys nd.ty then Right ()
       else Left (ErrTypeMismatch nd.nodeId ("bad alu types for " ++ show aop))
@@ -2230,7 +2132,10 @@ checkInstruction ph env returns nd tys = do
     InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
     InstApply =>
       case tys of
-        (TClosure _ :: _) => Right ()
+        (TClosure cid :: args) => case SM.lookup cid env.knownFamilies of
+          Nothing => Left (ErrClosureSigMismatch nd.nodeId cid "undeclared application")
+          Just sig => unless (args == map fst sig.argParams && nd.ty == sig.resTy)
+                         (Left (ErrClosureSigMismatch nd.nodeId cid "application differs from declaration"))
         _ => Left (ErrTypeMismatch nd.nodeId "apply expects closure")
     InstMemoDelay caf memoR => do
       checkChild env nd.home RgnMemo memoR
@@ -2244,7 +2149,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnArrayBody bR
       Just (rank, _) <- pure (arrayBuildOutput nd.ty)
         | Nothing => Left (ErrTypeMismatch nd.nodeId "invalid array_build result")
-      unless (rk == rank && length tys == rk && all (== TInt W64 Signed) tys)
+      unless (rk == rank && all (== TInt W64 Signed) tys)
         (Left (ErrTypeMismatch nd.nodeId "array_build rank/extents mismatch"))
     InstArrayIndex =>
       case tys of
@@ -2255,7 +2160,7 @@ checkInstruction ph env returns nd tys = do
     InstArrayView outRk =>
       case (tys, nd.ty) of
         (TArray _ elemT :: rest, TArray outRk' elemT') =>
-          if outRk == outRk' && elemT == elemT' && slotElementOk MoveSlot elemT && length rest == S (outRk + outRk) && all (== TInt W64 Signed) rest
+          if outRk == outRk' && elemT == elemT' && slotElementOk MoveSlot elemT && all (== TInt W64 Signed) rest
             then Right ()
             else Left (ErrTypeMismatch nd.nodeId "array_view rank/stride mismatch")
         _ => Left (ErrTypeMismatch nd.nodeId "array_view type mismatch")
@@ -2270,7 +2175,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnReduceBody red.bodyId
       if tys == [TInt W64 Signed, red.accTy] then Right ()
          else Left (ErrTypeMismatch nd.nodeId "reduce expects (i64, acc)")
-    InstBarrier _ => unless (null tys) (Left (ErrTypeMismatch nd.nodeId "barrier takes no operands and returns unit"))
+    InstBarrier _ => Right ()
     InstAlloc kind => do
       unless (allocTypesOk kind tys nd.ty) $
         Left (ErrTypeMismatch nd.nodeId ("invalid allocation " ++ allocKindName kind ++ " " ++ show tys ++ " -> " ++ show nd.ty))
@@ -2293,14 +2198,12 @@ checkInstruction ph env returns nd tys = do
         [valT, TInt _ _] =>
           if nd.ty == valT then Right () else Left (ErrTypeMismatch nd.nodeId "shuffle result type must match value")
         _ => Left (ErrTypeMismatch nd.nodeId "shuffle expects (val, laneOrMask)")
-    InstDup => unless (length tys == 1) (Left (ErrTypeMismatch nd.nodeId "dup expects one operand"))
+    InstDup => Right ()
     InstDrop dk =>
       case dropInputError dk tys of
         Nothing => Right ()
         Just why => Left (ErrTypeMismatch nd.nodeId why)
-    InstIsUnique =>
-      if length tys == 1 then Right ()
-      else Left (ErrTypeMismatch nd.nodeId "is_unique expects 1 arg -> bool")
+    InstIsUnique => Right ()
     InstReset mode =>
       case (mode, tys) of
         (ReleaseFields, [TSum _]) => Right ()
@@ -2355,26 +2258,21 @@ checkInstruction ph env returns nd tys = do
       (Left (ErrTypeMismatch nd.nodeId ("invalid operand for " ++ crashCauseName cause)))
 
 ||| Complete independent structural + type verifier for flat arena graphs.
-checkFnAt : (ph : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
-            SM.SortedMap Nat ClosFamState ->
-            Either VerifyError (SM.SortedMap Nat ClosFamState)
-checkFnAt ph ix fg families = do
-  closedTy ix.sumFields fg.retTy
-  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule fg
-  let rgnCount = length fg.regions
+checkFnAt : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
+checkFnAt ph ix fg = do
+  declaredTy ix fg.retTy
+  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg
   checkRecipeGraph nodeMap slots fg.nodes
   -- Check every node (phase, scheduling, types, dominance, isolation, children)
-  let env = MkInstructionEnv ix.callees (ctorFieldsAt ix) ix.externals (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
+  let env = MkInstructionEnv ix.callees ix.families (ctorFieldsAt ix) ix.externals (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
   checkAll (checkNode nodeMap env scopes slots) fg.nodes
   -- Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap scopes yields slots) fg.regions
-  -- Check closure-family signature & mode consistency across all OpLambda & OpApply nodes
-  checkFnClosuresWith ix.callees fg nodeMap rgnMap rgnCount families
   where
     checkNode : NodeMap -> InstructionEnv ->
                 Scopes -> Positions -> UOpNode -> Either VerifyError ()
     checkNode nodeMap env scopes slots nd = do
-      closedTy ix.sumFields nd.ty
+      declaredTy ix nd.ty
       if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (SM.lookup nd.nodeId slots)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
@@ -2420,15 +2318,15 @@ checkFnAt ph ix fg families = do
                   Scopes -> Bodies -> Positions -> RegionNode -> Either VerifyError ()
     checkRegion nodeMap rgnMap scopes bodies slots rn = do
       Just scope <- pure (SM.lookup rn.rgnId scopes) | Nothing => Left (ErrMissingRegion rn.rgnId)
-      checkAll (closedTy ix.sumFields . argTy) rn.args
+      checkAll (declaredTy ix . argTy) rn.args
       checkAll (checkDeclaration rgnMap) rn.decls
       case SM.lookup rn.rgnId bodies of
         Just (TransferTarget owner _ _) =>
           unless (rn.parent == Just owner && isLabelKind rn.kind) missingOwner
-        Just (MemoBody u _) => do
+        Just (CapturedBody u ps _) => do
           Just alloc <- pure (nodeAt u nodeMap) | Nothing => Left (ErrMissingNode u)
           captures <- operandTypes nodeMap alloc.src
-          unless (captures == map argTy rn.args) (Left (ErrTypeMismatch u "memo capture signature mismatch"))
+          require (ps ++ map (\t => (t, Owned)) captures)
         Just (IndexBody n _ _) => require (replicate n (TInt W64 Signed, Borrow))
         Just (UpdateBody _) => case scope.returns of
           Just t => require [(t, Owned)]
@@ -2436,7 +2334,6 @@ checkFnAt ph ix fg families = do
         Nothing => case rn.kind of
           RgnFnBody => unless (rn.rgnId == fg.root) (Left (ErrBadRootRegion rn.rgnId))
           RgnSwitchArm => require []
-          RgnLambda => Right ()
           _ => missingOwner
       checkDemands nodeMap rgnMap slots scope fg.nodes rn
       Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
@@ -2457,64 +2354,64 @@ checkFnAt ph ix fg families = do
           Just child => unless (child.parent == Just rn.rgnId && isLabelKind child.kind)
                           (Left (ErrBadChildRegion rn.rgnId dest))
 
-||| A linked check uses one table for all calls and threads one closure
-||| contract per family across the module. Node and region maps stay local.
-checkFunctions : Phase -> VerifyIndex -> SM.SortedMap Nat ClosFamState -> List FnGraph ->
-                 Either VerifyError ()
-checkFunctions _ _ _ [] = Right ()
-checkFunctions ph ix families (fg :: rest) = case checkFnAt ph ix fg families of
+-- Each definition is checked in the same declaration environment.
+checkFunctions : Phase -> VerifyIndex -> List FnGraph -> Either VerifyError ()
+checkFunctions _ _ [] = Right ()
+checkFunctions ph ix (fg :: rest) = case checkFnAt ph ix fg of
   Left err => Left (ErrInFunction fg.fnName err)
-  Right next => checkFunctions ph ix next rest
+  Right () => checkFunctions ph ix rest
 
--- The receipt fixes the entire stateful walk, including the order in which
--- closure signatures were established. No list of witnesses is allocated.
-export
-data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 sums : List (Nat, List (List Ty))) ->
-                   (0 fns : List FnGraph) -> Type where
-  MkLinkedProof : {0 sums : List (Nat, List (List Ty))} -> (0 ix : VerifyIndex) ->
-                  (0 indexed : moduleVerifyIndex imports sums fns = Right ix) ->
-                  (0 checks : checkFunctions ph ix SM.empty fns = Right ()) ->
-                  LinkedProof ph imports sums fns
+checkProgram : Phase -> VerifyIndex -> UIRModule -> Either VerifyError ()
+checkProgram ph ix m = do
+  unless (allowedInPhase ph OpLambda || isNil m.closures) (Left ErrResidualClosures)
+  checkFunctions ph ix m.fns
 
 export
-checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (sums : List (Nat, List (List Ty))) ->
-               (fns : List FnGraph) -> (ix : VerifyIndex) ->
-               (0 indexed : moduleVerifyIndex imports sums fns = Right ix) ->
-               Either VerifyError (LinkedProof ph imports sums fns)
-checkIndexed ph imports sums fns ix indexed with (checkFunctions ph ix SM.empty fns) proof checks
+data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
+  MkLinkedProof : (0 ix : VerifyIndex) ->
+                  (0 indexed : moduleVerifyIndex imports m = Right ix) ->
+                  (0 checks : checkProgram ph ix m = Right ()) ->
+                  LinkedProof ph imports m
+
+export
+checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
+               (0 indexed : moduleVerifyIndex imports m = Right ix) ->
+               Either VerifyError (LinkedProof ph imports m)
+checkIndexed ph imports m ix indexed with (checkProgram ph ix m) proof checks
   _ | Left err = Left err
   _ | Right () = Right (MkLinkedProof ix indexed checks)
 
 export
-checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (sums : List (Nat, List (List Ty))) -> (fns : List FnGraph) ->
-              Either VerifyError (LinkedProof ph imports sums fns)
-checkLinked ph imports sums fns with (moduleVerifyIndex imports sums fns) proof eq
+checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
+              Either VerifyError (LinkedProof ph imports m)
+checkLinked ph imports m with (moduleVerifyIndex imports m) proof eq
   _ | Left err = Left err
-  _ | Right ix = checkIndexed ph imports sums fns ix eq
+  _ | Right ix = checkIndexed ph imports m ix eq
 
 export
 data VerifiedFn : Type where
   MkVerifiedFn : (0 ph : Phase) -> (0 ix : VerifyIndex) -> (fg : FnGraph) ->
-                 (0 checked : checkFunctions ph ix SM.empty [fg] = Right ()) -> VerifiedFn
+                 (0 checked : checkFunctions ph ix [fg] = Right ()) -> VerifiedFn
 
 export
 (.graph) : VerifiedFn -> FnGraph
 (.graph) (MkVerifiedFn _ _ fg _) = fg
 
 export
-verifyFn : Phase -> TypeEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
-verifyFn ph tenv sigs fg = do
-  ix <- buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) id sigs
+verifyFn : Phase -> TypeEnv -> ClosEnv -> List FnSig -> FnGraph -> Either VerifyError VerifiedFn
+verifyFn ph tenv closures sigs fg = do
+  unless (allowedInPhase ph OpLambda || isNil closures) (Left ErrResidualClosures)
+  ix <- buildIndex noImports (map (\sm => (sm.sumId, sm.ctors)) tenv.sums) closures id sigs
   checkAll (\sig => do
-    closedTy ix.sumFields sig.retTy
-    checkAll (closedTy ix.sumFields . fst) sig.params) sigs
+    declaredTy ix sig.retTy
+    checkAll (declaredTy ix . fst) sig.params) sigs
   case signatureAt ix fg.fnName of
     Just sig => unless (sig == graphSignature fg) (Left (ErrDuplicateFunction fg.fnName))
     Nothing => Right ()
   single ix
   where
     single : VerifyIndex -> Either VerifyError VerifiedFn
-    single ix with (checkFunctions ph ix SM.empty [fg]) proof ok
+    single ix with (checkFunctions ph ix [fg]) proof ok
       _ | Left err = Left err
       _ | Right () = Right (MkVerifiedFn ph ix fg ok)
 

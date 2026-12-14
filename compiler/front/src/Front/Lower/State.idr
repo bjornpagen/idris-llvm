@@ -343,12 +343,12 @@ normaliseHead rawTy = do
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
 
-||| Mint or retrieve the verified closure family handle for `(argParams, retTy)`.
+||| Mint or retrieve the family for one source binder and its result.
 public export
-ensureClosHandle : List (Ty, OwnershipMode) -> Ty -> LowerM ClosHandle
-ensureClosHandle argParams retTy = do
+ensureClosHandle : ClosBinder -> Ty -> LowerM ClosHandle
+ensureClosHandle arg retTy = do
   st <- get LSt
-  let (h, tbl') = mintClosHandle argParams retTy st.closTable
+  let (h, tbl') = mintClosHandle arg retTy st.closTable
   put LSt ({ closTable := tbl' } st)
   ok h
 

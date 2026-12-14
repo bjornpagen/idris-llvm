@@ -335,7 +335,7 @@ participating a = a.caller :: a.dispatch :: case a.continuation of
 
 export
 verifyFrameCredits : (layouts : LayoutTable) -> Counted originalGraph -> (m : UIRModule) ->
-                     (0 linked : LinkedProof PhPostFrames imports m.sums m.fns) ->
+                     (0 linked : LinkedProof PhPostFrames imports m) ->
                      FrameLoans m layouts -> Either OwnershipError ()
 verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
