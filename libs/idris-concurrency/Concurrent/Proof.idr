@@ -7,6 +7,7 @@ import Concurrent.Task
 import Concurrent.Parallel
 import Data.Nat
 import Data.Nat.Order
+import Data.Maybe
 import Control.Relation
 import Decidable.Equality
 
@@ -219,3 +220,49 @@ namespace Reactor
   0 once : Issued next live -> Receipt task address result live rest ->
            Receipt task address another rest more -> Void
   once ledger (Joined first) (Joined second) = noRepeat ledger first second
+
+  ||| Left n represents -(n+1) on the owner ABI. Only a pending poll
+  ||| can return zero. A cancellation request never collects a receipt.
+  public export
+  0 collectionCode : Maybe Verdict -> Nat -> Either Nat Nat
+  collectionCode Nothing _ = Right 0
+  collectionCode (Just Success) _ = Right 1
+  collectionCode (Just Cancelled) _ = Right 2
+  collectionCode (Just Failure) err = Left err
+
+  0 meaning : Either Nat Nat -> Maybe (Maybe Verdict)
+  meaning (Left _) = Just (Just Failure)
+  meaning (Right 0) = Just Nothing
+  meaning (Right 1) = Just (Just Success)
+  meaning (Right 2) = Just (Just Cancelled)
+  meaning _ = Nothing
+
+  0 preserves : (v : Maybe Verdict) -> (e : Nat) -> meaning (collectionCode v e) = Just v
+  preserves Nothing _ = Refl
+  preserves (Just Success) _ = Refl
+  preserves (Just Failure) _ = Refl
+  preserves (Just Cancelled) _ = Refl
+
+  ||| A code identifies one outcome even when the error number varies.
+  export
+  0 unambiguous : (x,y : Maybe Verdict) -> (a,b : Nat) ->
+                  collectionCode x a = collectionCode y b -> x = y
+  unambiguous x y a b eq =
+    injective (trans (sym (preserves x a)) (trans (cong meaning eq) (preserves y b)))
+
+  ||| Collection consumes one live right at its exact generation. The
+  ||| receipt cannot be mistaken for pending or altered by late events.
+  export
+  0 collected : (here : Address) -> (v : Verdict) -> (err : Nat) ->
+                (trace : List (Address, Event)) ->
+                Receipt task here (Decided v Taken) live rest ->
+                (fst here = task, length live = S (length rest),
+                 drive here (Decided v Taken) trace = Decided v Taken,
+                 Not (collectionCode (Just v) err = Right 0))
+  collected here v err trace receipt =
+    let (taskKey, count) = exact receipt in
+        (taskKey, count, final here trace, terminal)
+    where
+      terminal : collectionCode (Just v) err = Right 0 -> Void
+      terminal eq = case unambiguous (Just v) Nothing err 0 eq of
+        Refl impossible
