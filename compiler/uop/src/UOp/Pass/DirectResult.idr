@@ -295,10 +295,10 @@ routeDirect tenv demands = do
   if null workers then pure Nothing else do
     -- Frame splitting renames workers and converts outgoing transfers into
     -- calls that resume a return dispatcher. Neither endpoint may be split.
-    let names = nonTailSccNames (const True) m
-        framed = SM.fromList (map (\nm => (nm, ())) names)
+    let groups = nonTailGroups (const True) m
+        framed = SM.fromList groups
         eligible = \g => isNothing (SM.lookup g.fnName framed) && not (isGpuKernelFn g)
-        direct = foldl (\ws, nm => SM.delete nm ws) workers names
+        direct = foldl (\ws, (nm, _) => SM.delete nm ws) workers groups
     changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
     let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
     if null changes.obligations then pure Nothing

@@ -584,31 +584,28 @@ sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
 sccHasIntraNonTail info scc =
   any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
 
-||| A non-tail edge within a recursive component requires a frame dispatcher.
-||| Self recursion is handled separately when planning TRMC.
+||| A frame dispatcher replaces edges internal to a non-tail cycle.
+||| The representative identifies a component only on this input graph.
 public export
-nonTailSccNames : (List Nat -> Bool) -> UIRModule -> List String
-nonTailSccNames includeScc mod = runST (\s => do
+nonTailGroups : (List Nat -> Bool) -> UIRModule -> List (String, Nat)
+nonTailGroups includeScc mod = runST (\s => do
   cg <- computeCallGraphST {s} mod
   scratchBS <- newSTBitSet (max 1 cg.nFns)
-  framed    <- newSTBitSet (max 1 cg.nFns)
-  forEachST cg.sccs (\scc =>
+  names <- fromListSTVec (map (.fnName) mod.fns)
+  out <- newSTVec 4
+  forEachST cg.sccs (\scc => do
+    k :: _ <- pure scc | [] => pure ()
     whenST (includeScc scc) $ do
-      hasNt <- sccHasIntraNonTailST cg scratchBS scc
-      whenST hasNt (forEachST scc (setBitST framed)))
-  outRef <- newSTRef (the (List String) [])
-  idxRef <- newSTRef (the Nat 0)
-  forEachST mod.fns (\fg => do
-    i <- readSTRef idxRef
-    writeSTRef idxRef (S i)
-    inM <- testBitST framed i
-    whenST inM (modifySTRef outRef (fg.fnName ::)))
-  rev <- readSTRef outRef
-  pure (reverse rev))
+      True <- sccHasIntraNonTailST cg scratchBS scc | False => pure ()
+      forEachST scc (\i => do
+        Just name <- readSTVec names i | Nothing => pure ()
+        _ <- pushSTVec out (name, k)
+        pure ()))
+  toListSTVec out)
 
 public export
 computeMultiFnSccSet : UIRModule -> StrMap ()
-computeMultiFnSccSet mod = foldl (\m, nm => smInsert nm () m) smEmpty (nonTailSccNames (\scc => length scc > 1) mod)
+computeMultiFnSccSet mod = foldl (\m, (nm, _) => smInsert nm () m) smEmpty (nonTailGroups (\scc => length scc > 1) mod)
 
 -- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
 

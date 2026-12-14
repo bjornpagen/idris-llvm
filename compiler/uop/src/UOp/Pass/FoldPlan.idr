@@ -16,6 +16,7 @@ import public UOp.Pass.FoldWorker
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
+import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
@@ -120,9 +121,16 @@ apply sources (plan, edits, erased) req =
                      (req.producer.fnName :: req.foldName :: mapMaybe directCallee [req.create])
   in ({ projected := retire } next, (v, call) :: edits, u :: erased)
 
-rewriteCaller : Sources -> (Plan, List FnGraph) -> FnGraph -> (Plan, List FnGraph)
-rewriteCaller sources (plan, done) g =
-  let (p, edits, removed) = foldl (apply sources) (plan, [], []) (requests sources g)
+-- A worker inherits its producer's calls. A caller in the same cycle
+-- can enter the frame worker directly, leaving no call to the promised
+-- scalar entry. Keep such a call intact even on a worker cache hit.
+rewriteCaller : Sources -> SM.SortedMap String Nat -> (Plan, List FnGraph) ->
+                (FnGraph, List Request) -> (Plan, List FnGraph)
+rewriteCaller sources groups (plan, done) (g, sites) =
+  let eligible = case SM.lookup g.fnName groups of
+        Nothing => sites
+        Just k => filter (\q => SM.lookup q.producer.fnName groups /= Just k) sites
+      (p, edits, removed) = foldl (apply sources) (plan, [], []) eligible
       node = \n => if elem n.nodeId removed then Nothing else Just (fromMaybe n (lookupAssoc n.nodeId edits))
       region = \r => retainBindings r (filter (\v => not (elem v removed)) r.stmts)
       out = if null edits then g else normalizeDenseIds ({ nodes $= mapMaybe node, regions $= map region } g)
@@ -135,7 +143,10 @@ synthesizeFolds tenv demands = do
       folds = SM.fromList (mapMaybe observer m.fns)
   guard (not (null folds))
   let sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
-      (plan, bodies) = foldl (rewriteCaller sources) (Workers (length m.fns) SM.empty [] SM.empty, []) m.fns
+      sites = map (\g => (g, requests sources g)) m.fns
+  guard (any (not . null . snd) sites)
+  let groups = SM.fromList (nonTailGroups (const True) m)
+      (plan, bodies) = foldl (rewriteCaller sources groups) (Workers (length m.fns) SM.empty [] SM.empty, []) sites
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies } m
       live = retireDetached demands (\nm => isJust (SM.lookup nm plan.projected)) all
