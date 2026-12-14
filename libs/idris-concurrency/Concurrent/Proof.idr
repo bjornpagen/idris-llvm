@@ -266,3 +266,46 @@ namespace Reactor
       terminal : collectionCode (Just v) err = Right 0 -> Void
       terminal eq = case unambiguous (Just v) Nothing err 0 eq of
         Refl impossible
+
+namespace Children
+  ||| Direct uncompleted children, newest first. The parent's own ticket
+  ||| is the oldest entry. Deleting a child never spends the parent.
+  0 younger : (live : List Nat) -> Issued next (live ++ [parent]) ->
+              LT parent next
+  younger [] (Older bound _) = bound
+  younger (_ :: more) (Older bound earlier) =
+    transitive (younger more earlier) (lteSuccLeft bound)
+
+  0 aboveParent : Return child live rest ->
+                  Return child (live ++ [parent]) (rest ++ [parent])
+  aboveParent First = First
+  aboveParent (Later remove) = Later (aboveParent remove)
+
+  ||| Any child that can unblock a join has a strictly later ticket.
+  ||| This rank concerns only child joins, never arbitrary external events.
+  export
+  0 laterTicket : Return child live rest -> Issued next (live ++ [parent]) ->
+                  LT parent child
+  laterTicket {rest} First (Older _ earlier) = younger rest earlier
+  laterTicket (Later remove) (Older _ earlier) = laterTicket remove earlier
+
+  ||| Count and identity move together at child publication. In particular
+  ||| the last child leaves zero, even when a reader is still outstanding.
+  export
+  0 published : Return child live rest -> Issued next (live ++ [parent]) ->
+                (Issued next (rest ++ [parent]), length live = S (length rest),
+                 (more : List Nat) -> Return child rest more -> Void)
+  published remove prior =
+    let took = aboveParent {parent} remove
+        remaining = returned prior took in
+      (remaining, cardinality remove,
+       \_, again => noRepeat prior took (aboveParent again))
+
+  ||| A nonzero count has a live witness. Loan and future receipts have
+  ||| separate ledgers and cannot supply a witness for this wait.
+  export
+  0 park : (live : List Nat) -> Issued next (live ++ [parent]) ->
+           Either (length live = Z)
+                  (child ** rest ** (Return child live rest, LT parent child))
+  park [] _ = Left Refl
+  park (child :: rest) prior = Right (child ** rest ** (First, laterTicket First prior))

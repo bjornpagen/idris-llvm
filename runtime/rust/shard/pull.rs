@@ -52,7 +52,7 @@ enum Phase {
     Running(Wake),
     Waiting(u64),
     Suspended(NonNull<Progress>, u64),
-    Joining,
+    JoiningChildren,
     Published { status: u32, result: u64 },
 }
 
@@ -351,8 +351,10 @@ impl Scope {
         rt.notify_worker(unsafe { (*task).owner });
     }
 
-    fn settle(&self, rt: &Runtime, task: *mut Task) {
-        if unsafe { (*task).phase == Phase::Joining && (*task).children == 0 && (*task).loans == 0 } {
+    // A continuation may hold the only right to repay a loan. Wait for
+    // child publication here, and require all loans back at publication.
+    fn resume_after_children(&self, rt: &Runtime, task: *mut Task) {
+        if unsafe { (*task).phase == Phase::JoiningChildren && (*task).children == 0 } {
             self.resume(rt, task);
         }
     }
@@ -574,9 +576,9 @@ unsafe fn park(h: *mut Shard, token: u64, arm: Option<u64>) -> bool {
     let task = unsafe { &mut *t };
     match (arm, task.phase) {
         (None, Phase::Running(Wake::Quiet)) => {
-            task.phase = Phase::Joining;
+            task.phase = Phase::JoiningChildren;
             s.leave(rt, task);
-            s.settle(rt, t);
+            s.resume_after_children(rt, t);
         }
         (Some(key), Phase::Running(wake)) if wake == Wake::Armed(key) || wake == Wake::Fired(key) => {
             task.phase = Phase::Waiting(key);
@@ -643,7 +645,6 @@ pub unsafe extern "C" fn idris_rt_shard_repay(raw: *mut Runtime, receipt: u64) -
     let t = loan.task.as_ptr();
     s.available += loan.bytes;
     unsafe { (*t).loans -= 1 };
-    s.settle(rt, t);
     true
 }
 
@@ -694,7 +695,7 @@ pub unsafe extern "C" fn idris_rt_shard_publish(h: *mut Shard, token: u64, statu
     task.phase = Phase::Published { status, result };
     if let Some(parent) = s.tasks.get(task.job.parent) {
         unsafe { (*parent).children -= 1; }
-        s.settle(rt, parent);
+        s.resume_after_children(rt, parent);
     }
     s.remaining -= 1;
     if s.remaining == 0 { rt.notify_worker(0); }

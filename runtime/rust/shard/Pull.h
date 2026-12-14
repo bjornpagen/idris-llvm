@@ -77,6 +77,8 @@ bool idris_rt_shard_await(IdrisRtShard *, uint64_t task, uint64_t future);
 // operation owned by this activation, without touching another task's
 // join rights. Ordinary outcomes use the provider's typed collector.
 bool idris_rt_reactor_discard(uint64_t task);
+// Resume when every child has published. A child join makes no claim
+// about independent readers. Publication still requires every repayment.
 bool idris_rt_shard_join_children(IdrisRtShard *, uint64_t task);
 // Lend consumes a fresh receipt even for an empty loan. Repay only after
 // the last reader releases its storage. Adoption alone cannot refund it.
