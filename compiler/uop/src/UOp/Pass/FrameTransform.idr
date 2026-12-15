@@ -27,11 +27,14 @@ import UOp.Pass.TailLoop
 %hide Prelude.(>>)
 %default total
 
--- A singleton is reconstructible. An empty sum has no atom, so preserve
--- its SSA byte when spilling and restoring a continuation.
+-- Only a nullary singleton can be reconstructed by CAtom. The empty
+-- type and products of Unit keep their SSA byte across a suspension.
 frameSizeAlign : LayoutTable -> Ty -> SizeAlign
 frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
-  Just si => if isNil si.ctors then MkSizeAlign 1 A1 else sumReprSizeAlign si.repr
+  Just si => case (si.repr, si.ctors) of
+    (SLZeroWord, [MkCtorLayout _ (CRAtomZero Z)]) => MkSizeAlign 0 A1
+    (SLZeroWord, _) => MkSizeAlign 1 A1
+    _ => sumReprSizeAlign si.repr
   Nothing => MkSizeAlign wordBytes A8)
 
 public export
