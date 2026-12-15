@@ -21,6 +21,7 @@ import Front.Diag
 import Front.Holes
 import Front.Lower
 import Front.Lower.Audit
+import Front.Lower.Call
 import Idris.Error
 import Idris.ModTree
 import Idris.Package
@@ -66,16 +67,16 @@ send bytes = do
 
 -- Keep only the current wire record as a list. Grow one packed buffer
 -- before opening the file so allocation errors leave the destination alone.
-writeModule : HwTarget -> String -> SourceGraph -> IO (Either String ())
-writeModule hw path (MkSourceGraph product source mod) = do
-  let request = encodeRequestHeader hw source mod
-  let header = case product of
+writeModule : {0 imports : RustRegistry} -> HwTarget -> String -> SourceGraph imports -> IO (Either String ())
+writeModule hw path source = do
+  let request = encodeRequestHeader hw source.origin source.input.mod
+  let header = case source.product of
         ProgramImage => request
         LibraryImage image => libraryMagic ++ encodeNat (length image) ++ image ++ request
   let size = cast {to = Int} (length header)
   Just buf <- newBuffer size | Nothing => failed size
   fillBuf buf 0 header
-  writeFns buf size size mod.fns
+  writeFns buf size size source.input.mod.fns
   where
     failed : Int -> IO (Either String ())
     failed n = pure (Left ("failed to allocate " ++ show n ++ "-byte output buffer"))
@@ -152,12 +153,18 @@ compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
   buildAll [(root, file)]
 
 rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
-rustBindings cfg inputs = traverse_ buildBinding inputs.providers
+rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
+  -- A restored provider can have an older timestamp than the application
+  -- or its generated TTCs. Keep both under the same verified source key.
+  dirs <- getDirs
+  when (isNothing dirs.output_dir) $ setOutputDir (Just (dirs.build_dir </> "exec"))
+  setBuildDir (dirs.build_dir </> "bindings" </> native.sourceKey)
+  traverse_ buildBinding native.providers
   where
     buildBinding : RustPackage -> Core ()
     buildBinding pkg = do
       dirs <- getDirs
-      let dir = dirs.build_dir </> "rust" </> pkg.digest
+      let dir = rustBuildDir dirs.build_dir pkg.digest
       compileBinding cfg dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 
@@ -217,9 +224,21 @@ checkInterface cfg inputs input = withSession (defaultOpts ErrorLvl) $ do
       send (diagnostic origin (fromMaybe EmptyFC (getErrorLoc err)) msg)
       pure (Left (ErrIO msg)))
 
-compileFile : SourceOptions -> BuildInputs -> SourceProduct -> String -> String -> Core (Either FrontErr SourceGraph)
+checkProduct : SourceProduct -> SourceProduct -> String -> Either FrontErr ()
+checkProduct PublicLibrary MainProgram path =
+  Left (ErrDiag (MkDiag RefLibrary "the selected target has no public library ABI" (MkLoc path 1 1)
+                 "use --target=wasm64-unknown-unknown with --library"))
+checkProduct MainProgram PublicLibrary path =
+  Left (ErrDiag (MkDiag RefProgram "wasm64 requires public operations" (MkLoc path 1 1)
+                 "compile a library with --library or select a native target"))
+checkProduct _ _ _ = Right ()
+
+compileFile : SourceOptions -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
+              Core (Either FrontErr (SourceGraph inputs.leaves))
 compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts ErrorLvl) $
   catch (do
+    Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
+      | Left err => pure (Left err)
     mainMod <- prepare cfg inputPath
     setBuildDir buildDir
     rustBindings cfg inputs
@@ -233,13 +252,15 @@ compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts Err
         Idris.ModTree.buildMain mainMod inputPath []
         pure (Program, ProgramImage)
     Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves | Left ferr => pure (Left ferr)
-    pure (Right (MkSourceGraph image inputPath mod)))
+    Right source <- pure (admitSource inputs.leaves image inputPath mod)
+      | Left err => pure (Left (ErrIO err))
+    pure (Right source))
     (\err => Left <$> errorToRefusal cfg err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
-compilePackage : SourceOptions -> PackageAction -> String -> BuildInputs ->
-                 Core (Either FrontErr (Maybe (String, SourceGraph), Core ()))
+compilePackage : SourceOptions -> PackageAction -> String -> (inputs : BuildInputs) ->
+                 Core (Either FrontErr (Maybe (String, SourceGraph inputs.leaves), Core ()))
 compilePackage cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
   catch (withCtxt $ do
     configureInput cfg
@@ -252,7 +273,9 @@ compilePackage cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
       Just app => do
         Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
           | Left ferr => pure (Left ferr)
-        pure (Right (Just (app.destination, MkSourceGraph ProgramImage app.sourceFile mod), publish)))
+        Right source <- pure (admitSource inputs.leaves ProgramImage app.sourceFile mod)
+          | Left err => pure (Left (ErrIO err))
+        pure (Right (Just (app.destination, source), publish)))
     (\err => do
       msg <- Idris.Error.errorText err
       pure (Left (ErrIO ("package build failed: " ++ msg))))
@@ -290,7 +313,7 @@ runCoreAction act fmtErr errCode =
       Right result => pure result
       Left ferr => ignore (fPutStrLn stderr (formatFrontErr ferr)) >> exitWith (frontErrExit ferr))
 
-save : HwTarget -> SourceGraph -> String -> IO ()
+save : {0 imports : RustRegistry} -> HwTarget -> SourceGraph imports -> String -> IO ()
 save hw source path = do
   Right () <- writeModule hw path source | Left err => failExit err
   pure ()
@@ -303,7 +326,7 @@ buildSource cfg product delivery cli inputs path = do
   source <- runCoreAction (compileFile cfg inputs product path buildDir)
     (\err => "unsupported (elaboration): checker error at " ++ show (getErrorLoc err)) (ExitFailure 3)
   True <- changeDir cwd | False => failExit "cannot return to the output directory"
-  when cfg.dumpUir $ putStr (printModuleAscii source.graph)
+  when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
   case delivery of
     RequestOnly => save inputs.profile.hw source cli.outputPath
     GenerateCode capture => do
@@ -322,7 +345,7 @@ main = do
       inputs <- loadInputs cli
       (program, publish) <- runCoreAction (compilePackage cfg cmd cli.inputPath inputs) packageError (ExitFailure 1)
       for_ program $ \(out, source) => do
-        when cfg.dumpUir $ putStr (printModuleAscii source.graph)
+        when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
         runModule ({ outputPath := out } cli) inputs source
       runCoreAction (Right <$> publish) packageError (ExitFailure 1)
     Right (ActSource opts command cli) => do

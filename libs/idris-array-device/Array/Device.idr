@@ -8,7 +8,6 @@ import Array
 import Array.Core
 import Array.Device.Graph
 import public Array.ML
-import Data.Bits
 import Data.Buffer
 import Data.Fin
 import Data.List
@@ -16,6 +15,7 @@ import Data.Nat
 import Data.String
 import System.File
 import UOp.Arena
+import UOp.Bits
 import UOp.Op
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Metal
@@ -32,16 +32,9 @@ import UOp.Types
 public export
 data RowBinding = StaticRows | RuntimeRows
 
-flags : ArithPolicy -> Bits16
-flags p = grant (allowsFmaContraction p) nfFpContractFlag
-      .|. grant (allowsReductionReassoc p) nfReduceReassocFlag
-      .|. grant (allowsScaleFactoring p) nfScaleFactorFlag
-      .|. grant (allowsApproxMath p) nfApproxMathFlag
-      .|. grant (allowsAccumWidening p) nfAllowAccWidenFlag
-  where
-    grant : Bool -> Bits16 -> Bits16
-    grant True bit = bit
-    grant False _ = 0
+arithmetic : ArithPolicy -> FpContract
+arithmetic p = MkFpContract (allowsFmaContraction p) (allowsReductionReassoc p)
+                            (allowsScaleFactoring p) (allowsApproxMath p) (allowsAccumWidening p)
 
 refuse : RefusalReason -> String -> String -> Either Refusal a
 refuse reason what advice = Left (MkRefusal what "Array.Device" reason advice)
@@ -50,25 +43,39 @@ compiled : Either String a -> Either Refusal a
 compiled (Left err) = refuse CompileError err "Check the kernel's shape, addressing and arithmetic contract."
 compiled (Right x) = Right x
 
--- At binding time even a dynamic row count is concrete. Check its full
--- address range against the actual backing before passing it to a kernel.
-checkView : DType -> TensorBindingDesc -> Either Refusal ()
-checkView storage b =
+dense : TensorBindingDesc -> Bool
+dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1
+
+-- The packed vector determines input capacity. Two views of one read-only
+-- input can name the same vector. Each anonymous output gets fresh storage.
+checkView : List Input -> DType -> TensorBindingDesc -> Either Refusal ()
+checkView sources storage b = do
   let expected = case b.role of
         RoleOutput => F32
         RoleIndices => I64
         RoleOffsets => I64
         _ => storage
-  in if b.dtype /= expected || b.packing /= KeepStrided
+  if b.dtype /= expected || b.packing /= KeepStrided
     then refuse UnsupportedArithContract b.slotName "Supply unpacked storage matching the declared element type."
-    else if any (> 9223372036854775807) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes]
-      then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
-      else if storageSpan b.rows b.cols b.rowStride b.colStride b.offset > b.backingElems
-        then refuse InvalidBounds b.slotName "Supply backing storage covering every element of the view."
-        else Right ()
-
-dense : TensorBindingDesc -> Bool
-dense x = x.offset == 0 && x.rowStride == x.cols && x.colStride == 1
+    else Right ()
+  capacity <- case b.role of
+    RoleOutput => do
+      if b.backingId == 0 && b.placement == CallerOutput && dense b
+        then Right (b.rows * b.cols)
+        else refuse InvalidBounds b.slotName "Use a fresh, contiguous result per output."
+    _ => do
+      let Just (Backing _ fmt xs) = find (\x => identity x == b.backingId) sources
+            | Nothing => refuse InvalidBounds b.slotName "Supply the referenced input backing."
+          [<n] = shape xs
+      if elementType fmt == b.dtype
+        then Right n
+        else refuse UnsupportedArithContract b.slotName "Match input encoding to the view."
+  if any (> 9223372036854775807) [b.rows, b.cols, b.offset, b.rowStride, b.colStride, b.backingBytes]
+    then refuse InvalidBounds b.slotName "Use dimensions and byte addresses representable by i64."
+    else if capacity /= b.backingElems || capacity * dtypeBytes b.dtype /= b.backingBytes
+         || storageSpan b.rows b.cols b.rowStride b.colStride b.offset > capacity
+      then refuse InvalidBounds b.slotName "Supply backing storage covering every element of the view."
+      else Right ()
 
 lower : RowBinding -> ExecutionPlanDesc -> Bits64 -> RowResult Bits64 -> Either Refusal FnGraph
 lower mode p bits outputs = do
@@ -77,7 +84,6 @@ lower mode p bits outputs = do
     F16 => Right PrecF16F32
     BF16 => Right PrecBF16F32
     _ => refuse UnsupportedArithContract p.planName "Use F32 accumulation over F32, F16 or BF16."
-  traverse_ (checkView p.precision.storageDType) p.bindings
   let rows = case mode of
                StaticRows => FixedRows
                RuntimeRows => const ArgumentRows
@@ -87,19 +93,15 @@ lower mode p bits outputs = do
                 else if b.offset == 0 && b.rowStride == 1 && b.colStride == k then Right RhsTransposed
                 else refuse UnsupportedShape b.slotName "Use a contiguous RHS or its transpose."
       if dense a
-        then Right (denseGraph p.planName (rows m) n k prec layout (flags p.arithPolicy) bits)
+        then Right (denseGraph p.planName (rows m) n k prec layout (arithmetic p.arithPolicy) bits)
         else refuse UnsupportedShape a.slotName "Use contiguous left-hand rows."
     (OpRowReduce ReduceSum m _ _ _, x :: _) =>
-      Right (rowGraph p.planName (rows m) x (Sum (flags p.arithPolicy) bits outputs))
+      Right (rowGraph p.planName (rows m) x (Sum (arithmetic p.arithPolicy) bits outputs))
     (OpScale m _ _, [x, _]) => Right (rowGraph p.planName (rows m) x (Scale bits))
     (OpWeightedRows m _ _ _, _) => Right (weightedGraph p.planName (rows m) bits)
     _ => refuse UnsupportedShape p.planName "Use a projection, row sum, weighted rows or scale."
 
-record Product where
-  constructor Emitted
-  suffix : String
-  code : String
-  metadata : String
+data Product = Emitted String String String | NoLaunch String
 
 tripleJson : (Nat, Nat, Nat) -> String
 tripleJson (x, y, z) = "[" ++ joinBy "," [show x, show y, show z] ++ "]"
@@ -109,54 +111,90 @@ launchJson DispatchEmpty = "\"empty\":true"
 launchJson (DispatchRun x y z a b c) =
   "\"grid\":" ++ tripleJson (x,y,z) ++ ",\"block\":" ++ tripleJson (a,b,c)
 
--- Only the selected backend plans the kernel, including its precise target.
-emit : ExecutionPlanDesc -> List Nat -> FnGraph -> Either Refusal Product
-emit p args fg =
-  let lookupArg = argument (length p.bindings) args
-      gpu : HwTarget -> Either Refusal GpuKernelSpec
-      gpu = \hw => do
-        verified <- compiled (verifyKernel hw fg)
-        let Just spec = extractGpuKernelFromFn verified
-              | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
-        Right spec
-  in case p.target of
-    TargetCpuNative => do
-      let hw = targetHardware (resolveHost TgtHost)
-      verified <- compiled (verifyKernel hw fg)
-      ir <- compiled (emitArrayModule verified)
-      Right (Emitted "ll" ir ("\"profile\":" ++ show hw.name))
-    TargetMetalApple => do
-      let hw = targetHardware TgtMetalM2
-      spec <- gpu hw
-      grid <- case evalLaunchGrid spec lookupArg of
-        Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
-        Right g => Right g
+-- Keep the actual ABI order, including runtime extents. The CPU worker
+-- emits byte-aligned accesses. Metal matrix tiles can load scalar pairs.
+metalAlignment : GpuKernelSpec -> KernelParam -> Nat
+metalAlignment spec slot =
+  let lanes : Nat = if spec.usesTensorMma && isArrayTy slot.ty then 2 else 1
+  in lanes * deviceStride (arrayElemTy slot.ty)
+
+executable : List LaunchArg -> List Nat -> String -> String -> String -> Either Refusal Product
+executable slots alignment ext code fields =
+  if length alignment == length slots && all (> 0) alignment
+    then Right (Emitted ext code ("\"alignBytes\":" ++ show alignment ++ "," ++ fields))
+    else refuse CompileError "unsupported binding layout" "Supply an alignment for every argument."
+
+gpuProduct : {0 kernel : VerifiedKernel} -> (bindings : List LaunchArg) ->
+             BoundLaunch kernel bindings -> Either Refusal Product
+gpuProduct bindings (Submitted spec grid _ _) =
+  case spec.profile of
+    HwMetalM2Max => do
+      let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
       msl <- compiled (emitMetal [spec])
-      Right (Emitted "metal" msl
-        ("\"profile\":\"metal-m2\",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid))
-    TargetNvidiaSm86 => do
-      spec <- gpu targetPtxSm86
-      grid <- case evalPtxLaunchGrid spec lookupArg of
-        Left err => refuse InvalidBounds err "Supply a representable sm_86 launch extent."
-        Right DispatchEmpty => refuse UnsupportedShape "empty PTX launch" "No threads are required. Omit dispatch."
-        Right g => Right g
+      let width = (hwProfileFor spec.profile).warpWidth
+      executable bindings (map (metalAlignment spec) spec.params) "metal" msl
+        ("\"profile\":\"metal-m2\",\"simdWidth\":" ++ show width
+         ++ ",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
+    HwPtxSm86 => do
+      let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "sm_86")
       ptx <- compiled (emitPTX [spec])
       let [plan] = ptx.bindingPlans
-            | _ => refuse CompileError fg.fnName "Expected one PTX entry."
-      Right (Emitted "ptx" ptx.ptxSource
-        ("\"profile\":\"sm_86\",\"scratch\":" ++ show (plan.staticSharedBytes + plan.dynamicSharedBytes)
-         ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid))
-    TargetTpuStableHlo => do
-      verified <- compiled (verifyKernel (targetHardware TgtTpuV7) fg)
-      case lowerUOpWithBindingPlan verified [] of
+            | _ => refuse CompileError spec.name "Expected one PTX entry."
+      executable bindings (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
+        ("\"profile\":\"sm_86\",\"scratch\":" ++ show plan.staticSharedBytes
+         ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
+    _ => refuse UnsupportedTarget spec.name "Select an available device profile."
+
+deviceTarget : DeviceTarget -> HwTarget
+deviceTarget TargetCpuNative = targetHardware (resolveHost TgtHost)
+deviceTarget TargetMetalApple = targetHardware TgtMetalM2
+deviceTarget TargetNvidiaSm86 = targetPtxSm86
+deviceTarget TargetTpuStableHlo = targetHardware TgtTpuV7
+
+emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
+emit p sources args fg = do
+  verified <- compiled (verifyKernel (deviceTarget p.target) fg)
+  let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
+  buffers <- bind fresh p.bindings
+  let bindings = buffers ++ map (IntArg W64 Signed . cast) args
+      hw = kernelTarget verified
+  case p.target of
+    TargetCpuNative => do
+      ir <- compiled (emitArrayModule verified bindings)
+      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show hw.name)
+    TargetTpuStableHlo =>
+      case lowerBoundRows verified bindings of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
-        Right hlo => Right (Emitted "mlir" hlo.stableHloText
-          ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.argBindings)
-            ++ ",\"resultShapes\":" ++ show (map (.physicalShape) hlo.bindingPlan.outBindings)))
+        Right hlo =>
+          let inputs = hlo.bindingPlan.argBindings
+              outputs = hlo.bindingPlan.outBindings
+          in executable bindings (map (.alignBytes) (inputs ++ outputs)) pjrtFormat hlo.stableHloText
+               ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) inputs)
+                ++ ",\"resultShapes\":" ++ show (map (.physicalShape) outputs))
+    _ => case bindLaunch verified bindings of
+      Left (ErrNoSchedule name) => refuse UnsupportedTarget name "The graph has no legal device launch."
+      Left err => refuse InvalidBounds (show err) "Supply representable launch extents and matching storage."
+      Right receipt => gpuProduct bindings receipt
   where
-    argument : Nat -> List Nat -> Nat -> Maybe Integer
-    argument slot [n] i = if slot == i then Just (cast n) else Nothing
-    argument _ _ _ = Nothing
+    binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
+    binding fresh b = do
+      let False = b.dtype == I64 | True => do
+        let Just (Backing key Index64 xs) = find (\x => identity x == b.backingId) sources
+              | _ => refuse InvalidBounds b.slotName "Bind the checked index vector."
+        Right (IndexArg key xs)
+      t <- case b.dtype of
+        F32 => Right TF32
+        F16 => Right TF16
+        BF16 => Right TBF16
+        _ => refuse UnsupportedArithContract b.slotName "Use a supported device element type."
+      let (key, access) = case b.role of
+            RoleOutput => (fresh, ParamReadWrite)
+            _ => (b.backingId, ParamReadOnly)
+      Right (BufferArg key access (TLArray 1 t) b.backingBytes)
+
+    bind : Nat -> List TensorBindingDesc -> Either Refusal (List LaunchArg)
+    bind _ [] = Right []
+    bind fresh (b :: bs) = [| binding fresh b :: bind (S fresh) bs |]
 
 payload : Buffer -> Double -> IO Bits64
 payload scratch value = do
@@ -212,6 +250,11 @@ compileArray dir target mode call = do
       args : List Nat = case mode of
         StaticRows => []
         RuntimeRows => [rows]
+  let True = length (nub (map identity sources)) == length sources
+        | False => pure (refuse InvalidBounds "ambiguous allocation identity"
+                           "Use Gram for tied storage or assign distinct backing identities.")
+  let Right () = traverse_ (checkView sources p.precision.storageDType) p.bindings
+        | Left err => pure (Left err)
   Just scratch <- newBuffer 8
     | Nothing => pure (refuse CompileError "scalar conversion" "Provide an eight-byte scratch buffer.")
   bits <- payload scratch literal
@@ -220,14 +263,14 @@ compileArray dir target mode call = do
     ScaledRows f => ScaledRows <$> payload scratch f
     BothRows f => BothRows <$> payload scratch f
   let Right kernel = lower mode p bits outputs | Left err => pure (Left err)
-  let Right artifact = emit p args kernel | Left err => pure (Left err)
-  if length (nub (map identity sources)) /= length sources
-    then pure (refuse InvalidBounds "ambiguous allocation identity"
-                 "Use Gram for tied storage or assign distinct backing identities.")
-    else do
+  let Right artifact = emit p sources args kernel | Left err => pure (Left err)
+  let publish = \metadata => writeText (dir ++ "/plan.json")
+        ("{\"operation\":" ++ renderPlanJson p ++ ",\"args\":" ++ show args ++ "," ++ metadata ++ "}\n")
+  case artifact of
+    NoLaunch profile => publish ("\"profile\":" ++ show profile ++ "," ++ launchJson DispatchEmpty)
+    Emitted suffix code metadata => do
       written <- traverse (writeInput scratch dir) sources
       let Right _ = sequence written | Left err => pure (Left err)
-      Right () <- writeText (dir ++ "/kernel." ++ artifact.suffix) artifact.code
+      Right () <- writeText (dir ++ "/kernel." ++ suffix) code
         | Left err => pure (Left err)
-      writeText (dir ++ "/plan.json")
-        ("{\"operation\":" ++ renderPlanJson p ++ ",\"args\":" ++ show args ++ "," ++ artifact.metadata ++ "}\n")
+      publish metadata

@@ -9,7 +9,6 @@ import Data.Nat
 import UOp.Arena
 import UOp.Bits
 import public UOp.Op
-import public UOp.Pass.InlineUtil
 import UOp.TargetProofs
 import UOp.Types
 
@@ -73,6 +72,55 @@ isGpuBackend BackendMetal = True
 isGpuBackend BackendPTX   = True
 isGpuBackend BackendLLVM  = False
 
+||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
+||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
+public export
+record Sm86Limits where
+  constructor MkSm86Limits
+  archName              : String
+  ptxVersion            : String
+  warpSize              : Nat
+  maxGridX              : Nat
+  maxGridYZ             : Nat
+  maxBlockXY            : Nat
+  maxBlockZ             : Nat
+  maxThreadsPerBlock    : Nat
+  maxThreadsPerSm       : Nat
+  maxWarpsPerSm         : Nat
+  regsPerSm             : Nat
+  maxRegsPerThread      : Nat
+  maxStaticSharedBytes  : Nat
+  sharedAlignBytes      : Nat
+
+public export
+sm86Limits : Sm86Limits
+sm86Limits = MkSm86Limits
+  targetPtxSm86.cpuOrArch
+  "8.0"
+  targetPtxSm86.warpWidth
+  2147483647  -- max grid.x (2^31 - 1)
+  65535       -- max grid.y / grid.z
+  1024        -- max block.x / block.y
+  64          -- max block.z
+  1024        -- max threads per block
+  1536        -- max resident threads per SM on GA102 sm_86
+  48          -- max resident warps per SM (48 * 32 = 1536)
+  65536       -- 32-bit registers per SM
+  255         -- max 32-bit registers per thread
+  49152       -- 48 KiB static `.shared` limit without dynamic opt-in
+  16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
+
+||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
+public export
+0 sm86LimitsConsistent :
+  ( UOp.Schedule.Spec.sm86Limits.maxWarpsPerSm * UOp.Schedule.Spec.sm86Limits.warpSize
+      = UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm
+  , (UOp.Schedule.Spec.sm86Limits.maxThreadsPerBlock <= UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm) = True
+  , (UOp.Schedule.Spec.sm86Limits.maxRegsPerThread * UOp.Schedule.Spec.sm86Limits.warpSize
+      <= UOp.Schedule.Spec.sm86Limits.regsPerSm) = True
+  )
+sm86LimitsConsistent = (Refl, Refl, Refl)
+
 ||| The concrete target determines shared memory, warp width, MMA geometry,
 ||| vector width and async-copy capability. The model supplies cost estimates.
 public export
@@ -131,9 +179,13 @@ mkProfile : HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat ->
 mkProfile t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
   let hasTc = t.mmaM > 0 && t.mmaN > 0 && t.mmaK > 0
       simdB = natDiv t.vectorBits 8
+      -- PTX emits static declarations only. The per-SM capacity is
+      -- available for occupancy estimates, never as a block budget.
+      shared = if hid == HwPtxSm86 then min t.sharedMemBytes sm86Limits.maxStaticSharedBytes
+               else t.sharedMemBytes
   in MkHwProfile
        hid t fp32 fp16 bw
-       t.sharedMemBytes maxTh t.warpWidth maxRegs banks 4
+       shared maxTh t.warpWidth maxRegs banks 4
        sms warpsSm l2Bytes launchNs
        t.hasAsyncCopy hasTc simdB
        t.mmaM t.mmaN t.mmaK (isGpuBackend t.backend)
@@ -143,7 +195,9 @@ profileFor : HwTarget -> HwId -> HwProfile
 profileFor t HwAppleM6    = mkProfile t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
 profileFor t HwAmdZen3    = mkProfile t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
 profileFor t HwMetalM6    = mkProfile t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
-profileFor t HwPtxSm86    = mkProfile t HwPtxSm86    35580 71000 936 1024 255 32 82 48 6291456  6000
+profileFor t HwPtxSm86    = mkProfile t HwPtxSm86 35580 71000 936
+                              sm86Limits.maxThreadsPerBlock sm86Limits.maxRegsPerThread
+                              32 82 sm86Limits.maxWarpsPerSm 6291456 6000
 profileFor t HwMetalM2Max = mkProfile t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
 
 public export
@@ -152,54 +206,15 @@ hwProfileFor hid = profileFor (hwTargetOf hid) hid
 
 ||| Targets without a dedicated cost model share the backend's estimates.
 public export
+profileId : HwTarget -> HwId
+profileId t = case t.backend of
+  BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
+  BackendPTX   => HwPtxSm86
+  BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
+
+public export
 hwProfileForTarget : HwTarget -> HwProfile
-hwProfileForTarget t =
-  profileFor t $ case t.backend of
-    BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
-    BackendPTX   => HwPtxSm86
-    BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
-
-public export
-data KernelKind
-  = KGemm
-  | KGemvBatch1
-  | KGemmBiasRelu
-  | KOnlineSoftmax
-  | KLayerNorm
-  | KFlashAttentionTile
-
-public export
-allKernelKinds : List KernelKind
-allKernelKinds =
-  [ KGemm
-  , KGemvBatch1
-  , KGemmBiasRelu
-  , KOnlineSoftmax
-  , KLayerNorm
-  , KFlashAttentionTile
-  ]
-
-public export
-kernelKindCode : KernelKind -> Nat
-kernelKindCode KGemm               = 0
-kernelKindCode KGemvBatch1         = 1
-kernelKindCode KGemmBiasRelu       = 2
-kernelKindCode KOnlineSoftmax      = 3
-kernelKindCode KLayerNorm          = 4
-kernelKindCode KFlashAttentionTile = 5
-
-public export
-Eq KernelKind where
-  a == b = kernelKindCode a == kernelKindCode b
-
-public export
-Show KernelKind where
-  show KGemm               = "GEMM(1024x1024x1024,f16)"
-  show KGemvBatch1         = "GEMV-b1(1x4096x4096,f16)"
-  show KGemmBiasRelu       = "GEMM+Bias+ReLU(512^3,f16)"
-  show KOnlineSoftmax      = "Online-Softmax(64x4096,f32)"
-  show KLayerNorm          = "LayerNorm(64x4096,f32)"
-  show KFlashAttentionTile = "FlashAttn-Tile(16x16x1024x64,f16)"
+hwProfileForTarget t = profileFor t (profileId t)
 
 public export
 tyElemBytes : Ty -> Nat
@@ -249,174 +264,153 @@ resolveMmaAccumPolicy TF32 _ = Just AccExactF32
 resolveMmaAccumPolicy TF16 c = Just (if c.allowAccWiden then AccWidenedF16ToF32 else AccExactF16)
 resolveMmaAccumPolicy _    _ = Nothing
 
-||| Independent scale storage representation for block-quantized operands.
-||| Explicitly prices byte scales (`ScaleF8E4M3` = 0.5625 B/wt for g=16) vs
-||| FP32 scales (`ScaleF32` = 0.75 B/wt for g=16).
+||| Explicit MMA input rounding contract for hardware matrix tiles.
+||| - `InputExact`: preserves exact input precision (`F32`, `F16`, or exact
+|||   `BF16 -> F32` widen).
+||| - `InputViaF16`: selected ONLY when the UOp graph explicitly casts
+|||   `TBF16 -> TF32 -> TF16 -> TF32` inside the reduction (never silently
+|||   aliases BF16 to FP16).
 public export
-data ScaleEncoding
-  = ScaleNone
-  | ScaleF32     Nat        -- param slot of FP32 group scale array
-  | ScaleF8E4M3  Nat        -- param slot of packed E4M3FN byte scale array (1B/16 wts)
-  | ScaleBF16    Nat        -- param slot of BF16 group scale array
+data MmaInputRounding
+  = InputExact
+  | InputViaF16
 
 public export
-Eq ScaleEncoding where
-  ScaleNone     == ScaleNone     = True
-  ScaleF32 a    == ScaleF32 b    = a == b
-  ScaleF8E4M3 a == ScaleF8E4M3 b = a == b
-  ScaleBF16 a   == ScaleBF16 b   = a == b
-  _             == _             = False
+Eq MmaInputRounding where
+  InputExact  == InputExact  = True
+  InputViaF16 == InputViaF16 = True
+  _           == _           = False
 
 public export
-scaleBufSlotOf : ScaleEncoding -> Maybe Nat
-scaleBufSlotOf ScaleNone       = Nothing
-scaleBufSlotOf (ScaleF32 s)    = Just s
-scaleBufSlotOf (ScaleF8E4M3 s) = Just s
-scaleBufSlotOf (ScaleBF16 s)   = Just s
+Show MmaInputRounding where
+  show InputExact  = "InputExact"
+  show InputViaF16 = "InputViaF16"
+
+||| Closed physical storage layout of a verified contraction's RHS matrix.
+||| - `RhsStrided False ldB`: row-major `B[k * ldB + j]`.
+||| - `RhsStrided True  ldB`: transposed `B[j * ldB + k]`.
+||| - `RhsBlockedN bn`: tile-blocked `B_blk[(j / bn) * (K * bn) + k * bn + (j % bn)]`
+|||   with `bn` in `{32, 64, 128}`.
+public export
+data RhsStorage pitch
+  = RhsStrided Bool pitch
+  | RhsBlockedN Nat
 
 public export
-scaleElemBytes : ScaleEncoding -> Nat
-scaleElemBytes ScaleNone       = 0
-scaleElemBytes (ScaleF32 _)    = 4
-scaleElemBytes (ScaleF8E4M3 _) = 1
-scaleElemBytes (ScaleBF16 _)   = 2
-
-||| Independent addressing description for one contraction operand.
-||| Contiguous axes (`AddrDirect`) carry zero indirection fields or overhead.
-public export
-data AddrMode
-  = AddrDirect
-  | AddrRowIndexed   Nat              -- idxBufSlot: row = idx[m] (left-indexed gather)
-  | AddrGroupIndexed Nat Nat Nat (Maybe Nat)
-    -- (tileDescBufSlot, tokOrderBufSlot, expertStrideSlot, slotWeightBufSlot)
-    -- Active-expert tile table skips empty segments in one launch & reuses permutation.
+Eq pitch => Eq (RhsStorage pitch) where
+  RhsStrided t1 l1 == RhsStrided t2 l2 = t1 == t2 && l1 == l2
+  RhsBlockedN b1   == RhsBlockedN b2   = b1 == b2
+  _                == _                = False
 
 public export
-Eq AddrMode where
-  AddrDirect                 == AddrDirect                 = True
-  AddrRowIndexed a           == AddrRowIndexed b           = a == b
-  AddrGroupIndexed a b c d   == AddrGroupIndexed e f g h   = a == e && b == f && c == g && d == h
-  _                          == _                          = False
+Show pitch => Show (RhsStorage pitch) where
+  show (RhsStrided False ldB) = "strided(ld=" ++ show ldB ++ ")"
+  show (RhsStrided True  ldB) = "strided-t(ld=" ++ show ldB ++ ")"
+  show (RhsBlockedN bn)       = "blocked-n(bn=" ++ show bn ++ ")"
 
-||| Independent storage/decoding layout for one contraction operand.
+||| Masking a logit after the dot leaves its operand reads eager. Only
+||| clipping the address itself limits those reads to logical columns.
 public export
-data OperandRepr
-  = ReprDense   Ty Bool                                          -- elemTy, transposed (row-major [N,K] if True)
-  | ReprPacked4 Packed4Kind ScaleEncoding Nat (Maybe Nat) Bool   -- fmt, scale, groupSize, globalScaleSlot, transposed
+data ColumnRead = LogicalColumns | WholeChunks
 
 public export
-Eq OperandRepr where
-  ReprDense t1 tr1                == ReprDense t2 tr2                = t1 == t2 && tr1 == tr2
-  ReprPacked4 f1 s1 g1 gs1 tr1    == ReprPacked4 f2 s2 g2 gs2 tr2    =
-    f1 == f2 && s1 == s2 && g1 == g2 && gs1 == gs2 && tr1 == tr2
-  _                               == _                               = False
+Eq ColumnRead where
+  LogicalColumns == LogicalColumns = True
+  WholeChunks == WholeChunks = True
+  _ == _ = False
 
 public export
-isPackedRepr : OperandRepr -> Bool
-isPackedRepr (ReprPacked4 _ _ _ _ _) = True
-isPackedRepr (ReprDense _ _)         = False
+Show ColumnRead where
+  show LogicalColumns = "logical"
+  show WholeChunks = "chunks"
 
-||| Element type of a dense or packed operand representation.
+||| Closed structural form of a graph-verified contraction.
+||| Every variant carries only the facts meaningful to that form.
 public export
-reprElemTy : OperandRepr -> Ty
-reprElemTy (ReprDense ty _)          = ty
-reprElemTy (ReprPacked4 fmt _ _ _ _) = TPacked4 fmt
-
-||| True iff the operand is stored transposed (`[N, K]` row-major for RHS).
-public export
-reprIsTransposed : OperandRepr -> Bool
-reprIsTransposed (ReprDense _ tr)         = tr
-reprIsTransposed (ReprPacked4 _ _ _ _ tr) = tr
-
-||| Packed rows round up to whole 32-bit words and whole group scales
-||| independently, including the final partial group.
-public export
-reprRowBytes : Nat -> OperandRepr -> Nat
-reprRowBytes k (ReprDense ty _) = k * tyElemBytes ty
-reprRowBytes k (ReprPacked4 _ sc g _ _) =
-  4 * natCeilDiv k 8 + scaleElemBytes sc * natCeilDiv k (max 1 g)
-
-||| SSA axis-dependency summary for an operand's address expression.
-||| Determines legality of hoisting & tile-level reuse across M, N, K, and scale group.
-public export
-record AxisDep where
-  constructor MkAxisDep
-  depM      : Bool
-  depN      : Bool
-  depK      : Bool
-  depGroup  : Bool
-  kDivShift : Nat  -- 0 for dense/packed word, 1 for 16-elem group scale (kw >> 1)
+data ContractionForm : Type where
+  FormDenseSingle : ContractionForm
+  FormGateUpGeGlu : (rhsUpOffNode : UOpId) -> ContractionForm
+  FormOnlineVocabStage1 : (numChunksNode, chunkColsNode : UOpId) -> (invTempSlot : Nat) -> (softcapSlot : Nat) ->
+                          (rhsRead : ColumnRead) -> (mask : Maybe (Nat, ColumnRead)) ->
+                          (partSumSlot : Nat) -> (partWSlot : Nat) ->
+                          (partArgmaxSlot : Nat) -> (chunkContract : FpContract) -> ContractionForm
 
 public export
-Eq AxisDep where
-  a == b = a.depM == b.depM && a.depN == b.depN && a.depK == b.depK
-        && a.depGroup == b.depGroup && a.kDivShift == b.kDivShift
+Eq ContractionForm where
+  FormDenseSingle       == FormDenseSingle       = True
+  FormGateUpGeGlu n1 == FormGateUpGeGlu n2 = n1 == n2
+  FormOnlineVocabStage1 c1 w1 t1 s1 r1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 w2 t2 s2 r2 m2 ps2 pw2 pa2 f2 =
+    c1 == c2 && w1 == w2 && t1 == t2 && s1 == s2 && r1 == r2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
+  _                     == _                     = False
 
 public export
-record ContractionOperand where
-  constructor MkContractionOperand
-  bufSlot : Nat
-  addr    : AddrMode
-  repr    : OperandRepr
-  dep     : AxisDep
+Show ContractionForm where
+  show FormDenseSingle        = "dense-single"
+  show (FormGateUpGeGlu n) =
+    "gateup-geglu(upOff=v" ++ show n ++ ")"
+  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg chunkContract) =
+    "online-vocab-stage1(chunks=v" ++ show nc ++ ",chunkCols=v" ++ show cc
+    ++ ",invT=p" ++ show invT
+    ++ ",softcap=p" ++ show sc
+    ++ ",rhs=" ++ show rhs
+    ++ maybe "" (\(m, read) => ",mask=p" ++ show m ++ "/" ++ show read) msk
+    ++ ",sum=p" ++ show pSum
+    ++ ",w=p" ++ show pW
+    ++ ",argmax=p" ++ show pArg
+    ++ ",chunkContract=" ++ show chunkContract ++ ")"
 
-public export
-Eq ContractionOperand where
-  a == b = a.bufSlot == b.bufSlot && a.addr == b.addr && a.repr == b.repr && a.dep == b.dep
-
-||| Closed epilogue descriptor attached to a contraction.
-public export
-data ContractionEpilogue
-  = CEpiNone
-  | CEpiGeGluHalf                                                -- gate = out[:, :N/2], up = out[:, N/2:], gelu_tanh(gate) * up
-  | CEpiSoftcapOnlineVocab Nat Nat Nat Nat (Maybe Nat)           -- softcapSlot, tempSlot, outEntSlot, outArgmaxSlot, outSoftEmbSlot
-  | CEpiUOpNodes (List UOpId) (Maybe UOpId)                      -- verified pure UOp epilogue nodes + stored root
-
-public export
-Eq ContractionEpilogue where
-  CEpiNone                        == CEpiNone                        = True
-  CEpiGeGluHalf                   == CEpiGeGluHalf                   = True
-  CEpiSoftcapOnlineVocab a b c d e == CEpiSoftcapOnlineVocab f g h i j = a == f && b == g && c == h && d == i && e == j
-  CEpiUOpNodes ns1 s1             == CEpiUOpNodes ns2 s2             = ns1 == ns2 && s1 == s2
-  _                               == _                               = False
-
-||| Extent IDs supply loop bounds. The three hints are cost estimates only.
+||| These slots, extents and pitches come from the same matched product.
+||| Both reads have the same element type and input rounding. Only the
+||| three hints used to rank schedules may stand in for dynamic extents.
 public export
 record ContractionDesc where
   constructor MkContractionDesc
-  mExtent       : Maybe UOpId
-  nExtent       : Maybe UOpId
-  kExtent       : Maybe UOpId       -- loop trip count (words if packed, elems if dense)
-  rowOffSlot    : Maybe Nat         -- optional starting row offset param (for CPU shard slices)
-  mParam        : Maybe UOpId
-  nParam        : Maybe UOpId
-  kParam        : Maybe UOpId
-  redNode       : Maybe UOpId
-  mHint         : Nat
-  nHint         : Nat
-  kElemsHint    : Nat               -- logical K elements (e.g. nWords * 8 for packed4)
-  kElemsPerIter : Nat               -- 1 for dense, 8 for Bits32-packed 4-bit
-  lhs           : ContractionOperand
-  rhs           : ContractionOperand
-  outBufSlot    : Nat
-  outStrideSlot : Maybe Nat         -- optional leading dimension N stride slot (if distinct from nExtent)
-  outTy         : Ty
-  accTy         : Ty
-  epilogue      : ContractionEpilogue
-  fpContract    : FpContract
+  mExtent, nExtent, kExtent : UOpId
+  lhsStride, outStride : UOpId
+  rhsStorage : RhsStorage UOpId
+  rowOffSlot : Maybe Nat
+  mHint, nHint, kElemsHint : Nat
+  lhsSlot, rhsSlot, outBufSlot : Nat
+  inputTy, outTy, accTy : Ty
+  inputRounding : MmaInputRounding
+  form : ContractionForm
+  fpContract : FpContract
+
+||| The fragment conversion selects arithmetic and register width. In
+||| particular, widening BF16 is different from rounding it through F16.
+public export
+data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native
 
 public export
-Eq ContractionDesc where
-  a == b = a.mExtent == b.mExtent && a.nExtent == b.nExtent && a.kExtent == b.kExtent
-        && a.rowOffSlot == b.rowOffSlot && a.mParam == b.mParam && a.nParam == b.nParam
-        && a.kParam == b.kParam && a.redNode == b.redNode
-        && a.mHint == b.mHint && a.nHint == b.nHint && a.kElemsHint == b.kElemsHint
-        && a.kElemsPerIter == b.kElemsPerIter
-        && a.lhs == b.lhs && a.rhs == b.rhs
-        && a.outBufSlot == b.outBufSlot && a.outStrideSlot == b.outStrideSlot
-        && a.outTy == b.outTy && a.accTy == b.accTy
-        && a.epilogue == b.epilogue
-        && a.fpContract == b.fpContract
+Eq MmaInputFmt where
+  FmtF32        == FmtF32        = True
+  FmtF16        == FmtF16        = True
+  FmtBf16Widen  == FmtBf16Widen  = True
+  FmtBf16ViaF16 == FmtBf16ViaF16 = True
+  FmtBf16Native == FmtBf16Native = True
+  _             == _             = False
+
+public export
+Show MmaInputFmt where
+  show FmtF32        = "f32"
+  show FmtF16        = "f16"
+  show FmtBf16Widen  = "bf16_widen"
+  show FmtBf16ViaF16 = "bf16_via_f16"
+  show FmtBf16Native = "bf16_native"
+
+public export
+mmaFragment : HwId -> ContractionDesc -> Maybe MmaInputFmt
+mmaFragment hw d = case (hw, d.inputRounding, d.inputTy) of
+  (HwAppleM6, _, _) => Nothing
+  (HwAmdZen3, _, _) => Nothing
+  (_, InputExact, TF16) => Just FmtF16
+  (HwPtxSm86, InputExact, TBF16) => Just FmtBf16Native
+  (HwPtxSm86, _, _) => Nothing
+  (_, InputExact, TF32) => Just FmtF32
+  (HwMetalM6, InputExact, TBF16) => Just FmtBf16Native
+  (HwMetalM2Max, InputExact, TBF16) => Just FmtBf16Widen
+  (HwMetalM2Max, InputViaF16, TBF16) => Just FmtBf16ViaF16
+  _ => Nothing
 
 ||| Closed backend execution tile strategy chosen by the scheduler for a `ContractionDesc`.
 public export
@@ -464,11 +458,8 @@ record ContractionSchedule where
   pipelineStages   : Nat    -- 1 (Metal/exact) or 2..4 (PTX cp.async)
   useXorSwizzle    : Bool
   tileKind         : ContractionTileKind
-  factorGroupScale : Bool   -- requires explicit scale movement permission
   sharedBytes      : Nat
   regsPerThread    : Nat
-  estDecodeOps     : Nat
-  estBytesMoved    : Nat
 
 public export
 Eq ContractionSchedule where
@@ -478,7 +469,6 @@ Eq ContractionSchedule where
         && a.stageLhsSmem == b.stageLhsSmem && a.stageRhsSmem == b.stageRhsSmem
         && a.smemPadElems == b.smemPadElems && a.pipelineStages == b.pipelineStages
         && a.useXorSwizzle == b.useXorSwizzle && a.tileKind == b.tileKind
-        && a.factorGroupScale == b.factorGroupScale
         && a.sharedBytes == b.sharedBytes && a.regsPerThread == b.regsPerThread
 
 public export
@@ -487,8 +477,7 @@ Show ContractionSchedule where
         ++ ", th=" ++ show s.threadsX ++ "x" ++ show s.threadsY
         ++ ", sg=" ++ show s.sgM ++ "x" ++ show s.sgN
         ++ ", smem=" ++ show s.sharedBytes ++ "B"
-        ++ ", regs=" ++ show s.regsPerThread
-        ++ (if s.factorGroupScale then ", factorScale" else "") ++ ")"
+        ++ ", regs=" ++ show s.regsPerThread ++ ")"
 
 ||| Explicit rejection reason when a `FnGraph` cannot be parsed as a sound contraction.
 ||| Prevents silent dropping of reachable indices, scales, masks, or side outputs.
@@ -519,109 +508,6 @@ Show ContractionReject where
   show (RejectMissingOperand which)  = "could not resolve " ++ which ++ " operand from backward slice"
   show (RejectUnaccountedLoad slot)  = "reachable load from param slot p" ++ show slot ++ " is unaccounted for in contraction descriptor"
   show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s
-
-||| Explicit MMA input rounding contract for hardware matrix tiles.
-||| - `InputExact`: preserves exact input precision (`F32`, `F16`, or exact
-|||   `BF16 -> F32` widen).
-||| - `InputViaF16`: selected ONLY when the UOp graph explicitly casts
-|||   `TBF16 -> TF32 -> TF16 -> TF32` inside the reduction (never silently
-|||   aliases BF16 to FP16).
-public export
-data MmaInputRounding
-  = InputExact
-  | InputViaF16
-
-public export
-Eq MmaInputRounding where
-  InputExact  == InputExact  = True
-  InputViaF16 == InputViaF16 = True
-  _           == _           = False
-
-public export
-Show MmaInputRounding where
-  show InputExact  = "InputExact"
-  show InputViaF16 = "InputViaF16"
-
-||| Closed storage layout for contraction weight matrices.
-||| - `WLayoutRowMajor`: standard `[K, N]` row-major layout.
-||| - `WLayoutTransposed`: `[N, K]` row-major layout with contiguous `K`.
-||| - `WLayoutBlockedN bn`: N-blocked packed layout with block width `bn`.
-public export
-data WeightStorageLayout
-  = WLayoutRowMajor
-  | WLayoutTransposed
-  | WLayoutBlockedN Nat
-
-public export
-Eq WeightStorageLayout where
-  WLayoutRowMajor   == WLayoutRowMajor   = True
-  WLayoutTransposed == WLayoutTransposed = True
-  WLayoutBlockedN a == WLayoutBlockedN b = a == b
-  _                 == _                 = False
-
-public export
-Show WeightStorageLayout where
-  show WLayoutRowMajor      = "RowMajor"
-  show WLayoutTransposed    = "Transposed"
-  show (WLayoutBlockedN bn) = "BlockedN(" ++ show bn ++ ")"
-
-||| Weight-buffer lifetime metadata governing whether layout repacking amortizes
-||| and whether persistent extra memory must be retained.
-public export
-record LayoutLifetime where
-  constructor MkLayoutLifetime
-  reuseCount      : Nat
-  isTiedEmbedding : Bool
-  canDropOriginal : Bool
-
-public export
-Eq LayoutLifetime where
-  a == b = a.reuseCount == b.reuseCount
-        && a.isTiedEmbedding == b.isTiedEmbedding
-        && a.canDropOriginal == b.canDropOriginal
-
-public export
-Show LayoutLifetime where
-  show l = "LayoutLifetime(reuse=" ++ show l.reuseCount
-        ++ ", tied=" ++ show l.isTiedEmbedding
-        ++ ", dropOrig=" ++ show l.canDropOriginal ++ ")"
-
-||| Selected weight storage layout paired with its packing footprint, persistent
-||| extra bytes, and amortized pack + GEMM time estimate.
-public export
-record WeightLayoutChoice where
-  constructor MkWeightLayoutChoice
-  layout               : WeightStorageLayout
-  packBytes            : Nat
-  persistentExtraBytes : Nat
-  packEstNs            : Nat
-  amortizedPackNs      : Nat
-  gemmEstNs            : Nat
-  totalAmortizedNs     : Nat
-  reuseCount           : Nat
-
-public export
-Eq WeightLayoutChoice where
-  a == b = a.layout == b.layout
-        && a.packBytes == b.packBytes
-        && a.persistentExtraBytes == b.persistentExtraBytes
-        && a.packEstNs == b.packEstNs
-        && a.amortizedPackNs == b.amortizedPackNs
-        && a.gemmEstNs == b.gemmEstNs
-        && a.totalAmortizedNs == b.totalAmortizedNs
-        && a.reuseCount == b.reuseCount
-
-public export
-Show WeightLayoutChoice where
-  show c = show c.layout
-        ++ "(pack=" ++ show c.packBytes ++ "B"
-        ++ ", extra=" ++ show c.persistentExtraBytes ++ "B"
-        ++ ", packNs=" ++ show c.packEstNs
-        ++ ", amortPackNs=" ++ show c.amortizedPackNs
-        ++ ", gemmNs=" ++ show c.gemmEstNs
-        ++ ", totalNs=" ++ show c.totalAmortizedNs
-        ++ ", reuse=" ++ show c.reuseCount ++ ")"
-
 
 ||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
 ||| Shared as a single source of truth by `UOp.Schedule.Search` (constant DAG

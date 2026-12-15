@@ -7,7 +7,6 @@ module UOp.Pass.STOctagonTest
 import Data.List
 import Data.Maybe
 import Linear.ST
-import System
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -16,6 +15,8 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.STOctagon
 import UOp.Pass.DivConst
+import UOp.Pass.Rewrite
+import UOp.TargetProofs
 
 %hide Prelude.(>>)
 %default total
@@ -269,9 +270,12 @@ evalPureFn fg args = do
     go : Nat -> UOpId -> Maybe PVal
     go Z _ = Nothing
     go (S f) u = do
-      nd <- lookupNode u fg.nodes
+      Just nd <- pure (lookupNode u fg.nodes)
+        | Nothing => do
+          root <- fastRootRegion fg
+          (idx, _) <- parameterAt root u
+          getArg idx args
       case (nd.instr, nd.src) of
-        (InstParam idx _, _) => getArg idx args
         (InstConst (CBits w s r), _) => Just (PInt w s (maskBits w r))
         (InstConst (CBool b), _) => Just (PBool b)
         (InstCast cop, [s0]) => case go f s0 of
@@ -302,11 +306,23 @@ evalPureFn fg args = do
 
 mkFn : List Ty -> Ty -> List UOpNode -> UOpId -> FnGraph
 mkFn ps ret ns resId =
-  let pNodes = goP 0 ps; retId = S (foldl (\m, n => max m n.nodeId) (length ps) ns)
-  in MkFnGraph "t" (map (\t => (t, Owned)) ps) ret 0 (pNodes ++ ns ++ [MkUOpNode retId 0 TUnit 0 [resId] InstReturn])
-       [MkRegionNode 0 Nothing RgnFnBody (map (.nodeId) pNodes) [] retId]
+  let retId = S (foldl (\m, n => max m n.nodeId) (length ps) ns)
+  in MkFnGraph "t" ret 0 (ns ++ [(mkTermNode retId 0 [resId] InstReturn).node])
+       [MkRegionNode 0 Nothing RgnFnBody (goP 0 ps) [] [] retId]
   where
-    goP : Nat -> List Ty -> List UOpNode; goP _ [] = []; goP i (t :: ts) = MkUOpNode i 0 t 0 [] (InstParam i Owned) :: goP (S i) ts
+    goP : Nat -> List Ty -> List BlockArg
+    goP _ [] = []
+    goP i (t :: ts) = MkBlockArg i t Owned :: goP (S i) ts
+
+rewriteScalar : FnGraph -> Either String FnGraph
+rewriteScalar f = do
+  let input = MkUIRModule f.fnName [] [] [f]
+  Right _ <- pure (checkLinked PhPreDefunc noImports input) | Left err => Left (show err)
+  let (output, _) = rewriteModuleWithStats targetAppleHost input
+  Right _ <- pure (checkLinked PhPreDefunc noImports output) | Left err => Left (show err)
+  case output.fns of
+    [g] => Right g
+    _ => Left "scalar rewrite lost the sole definition"
 
 reachAny : (UOpNode -> Bool) -> FnGraph -> Bool
 reachAny p fg = case lookupRegion fg.root fg.regions of
@@ -317,48 +333,64 @@ reachAny p fg = case lookupRegion fg.root fg.regions of
 sameEval : FnGraph -> FnGraph -> List (List PVal) -> Bool
 sameEval orig opt inputs = allL (\xs => evalPureFn orig xs == evalPureFn opt xs && isJust (evalPureFn opt xs)) inputs
 
+-- The scalar selector can decline an expensive replacement. Check
+-- recognition at the returned expression independently of that price.
+recognized : FnGraph -> Bool
+recognized g = isJust $ do
+  let node = \u => lookupNode u g.nodes
+  root <- fastRootRegion g
+  term <- node root.term
+  [u] <- pure term.src | _ => Nothing
+  n <- node u
+  tryPeepNodeWith node id node n n
+
 testDivConstPeepholes : Either String String
-testDivConstPeepholes =
+testDivConstPeepholes = do
   let i64 = TInt W64 Signed; u64 = TInt W64 Unsigned; i32 = TInt W32 Signed; u32 = TInt W32 Unsigned
-      cN : UOpId -> Ty -> ConstVal -> UOpNode; cN i t v = MkUOpNode i 0 t 0 [] (InstConst v)
-      aN : UOpId -> AluOp -> Ty -> List UOpId -> UOpNode; aN i o t ss = MkUOpNode i 0 t 0 ss (InstAlu o)
+      cN : UOpId -> ConstVal -> UOpNode
+      cN i v = bindNode i (constTy v) 0 [] (InstConst v)
+      aN : UOpId -> (o : AluOp) -> Ty -> (ss : List UOpId) -> {auto 0 arity : Fits (InstAlu o) ss} -> UOpNode
+      aN i o t ss = bindNode i t 0 ss (InstAlu o)
       hasA : AluOp -> FnGraph -> Bool; hasA a = reachAny (\n => n.instr == InstAlu a)
       hasW : FnGraph -> Bool; hasW = reachAny (\n => n.instr == InstWhere)
-      fU32 = mkFn [u32] u32 [cN 1 u32 (CBits W32 Unsigned 7), aN 2 AluUDiv u32 [0, 1]] 2
-      fE32 = mkFn [i32] i32 [cN 1 i32 (CBits W32 Signed (-7)), aN 2 AluEuclidDiv i32 [0, 1]] 2
-      fM64 = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed (negate (widthSignBit W64))), aN 2 AluEuclidMod i64 [0, 1]] 2
-      fD64 = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed (-8)), aN 2 AluEuclidDiv i64 [0, 1]] 2
-      fDiv7  = mkFn [u64] TBool [cN 1 u64 (CBits W64 Unsigned 7), aN 2 AluURem u64 [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
-      fDiv12 = mkFn [u64] TBool [cN 1 u64 (CBits W64 Unsigned 12), aN 2 AluURem u64 [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluNe TBool [2, 3]] 4
-      fDiv32 = mkFn [u32] TBool [cN 1 u32 (CBits W32 Unsigned 7), aN 2 AluURem u32 [0, 1], cN 3 u32 (CBits W32 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
-      fRng = mkFn [i64] TBool [cN 1 i64 (CBits W64 Signed (-10)), cN 2 i64 (CBits W64 Signed 10), aN 3 AluSLe TBool [1, 0], aN 4 AluSLt TBool [0, 2], cN 5 TBool (CBool False), MkUOpNode 6 0 TBool 0 [3, 4, 5] InstWhere] 6
-      fAbs = mkFn [i64] i64 [cN 1 i64 (CBits W64 Signed 0), aN 2 AluSLt TBool [0, 1], aN 3 AluNeg i64 [0], MkUOpNode 4 0 i64 0 [2, 3, 0] InstWhere] 4
-      fMon = mkFn [u64, u64] u64 [aN 2 AluULt TBool [0, 1], cN 3 u64 (CBits W64 Unsigned 0), aN 4 AluSub u64 [0, 1], MkUOpNode 5 0 u64 0 [2, 3, 4] InstWhere] 5
+      fU32 = mkFn [u32] u32 [cN 1 (CBits W32 Unsigned 7), aN 2 AluUDiv u32 [0, 1]] 2
+      fE32 = mkFn [i32] i32 [cN 1 (CBits W32 Signed (-7)), aN 2 AluEuclidDiv i32 [0, 1]] 2
+      fM64 = mkFn [i64] i64 [cN 1 (CBits W64 Signed (negate (widthSignBit W64))), aN 2 AluEuclidMod i64 [0, 1]] 2
+      fD64 = mkFn [i64] i64 [cN 1 (CBits W64 Signed (-8)), aN 2 AluEuclidDiv i64 [0, 1]] 2
+      fDiv7  = mkFn [u64] TBool [cN 1 (CBits W64 Unsigned 7), aN 2 AluURem u64 [0, 1], cN 3 (CBits W64 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
+      fDiv12 = mkFn [u64] TBool [cN 1 (CBits W64 Unsigned 12), aN 2 AluURem u64 [0, 1], cN 3 (CBits W64 Unsigned 0), aN 4 AluNe TBool [2, 3]] 4
+      fDiv32 = mkFn [u32] TBool [cN 1 (CBits W32 Unsigned 7), aN 2 AluURem u32 [0, 1], cN 3 (CBits W32 Unsigned 0), aN 4 AluEq TBool [2, 3]] 4
+      fRng = mkFn [i64] TBool [cN 1 (CBits W64 Signed (-10)), cN 2 (CBits W64 Signed 10), aN 3 AluSLe TBool [1, 0], aN 4 AluSLt TBool [0, 2], cN 5 (CBool False), bindNode 6 TBool 0 [3, 4, 5] InstWhere] 6
+      fAbs = mkFn [i64] i64 [cN 1 (CBits W64 Signed 0), aN 2 AluSLt TBool [0, 1], aN 3 AluNeg i64 [0], bindNode 4 i64 0 [2, 3, 0] InstWhere] 4
+      fMon = mkFn [u64, u64] u64 [aN 2 AluULt TBool [0, 1], cN 3 (CBits W64 Unsigned 0), aN 4 AluSub u64 [0, 1], bindNode 5 u64 0 [2, 3, 4] InstWhere] 5
       fSel = mkFn [u64, u64, u64] u64 [aN 3 AluAnd u64 [0, 2], aN 4 AluBitNot u64 [2], aN 5 AluAnd u64 [1, 4], aN 6 AluOr u64 [3, 5]] 6
-      oU32 = rewriteDivConstFn fU32; oE32 = rewriteDivConstFn fE32; oM64 = rewriteDivConstFn fM64; oD64 = rewriteDivConstFn fD64
-      oDiv7 = rewriteDivConstFn fDiv7; oDiv12 = rewriteDivConstFn fDiv12; oDiv32 = rewriteDivConstFn fDiv32
-      oRng = rewriteDivConstFn fRng; oAbs = rewriteDivConstFn fAbs; oMon = rewriteDivConstFn fMon; oSel = rewriteDivConstFn fSel
+  oU32 <- rewriteScalar fU32; oE32 <- rewriteScalar fE32; oM64 <- rewriteScalar fM64; oD64 <- rewriteScalar fD64
+  oDiv7 <- rewriteScalar fDiv7; oDiv12 <- rewriteScalar fDiv12; oDiv32 <- rewriteScalar fDiv32
+  oRng <- rewriteScalar fRng; oAbs <- rewriteScalar fAbs; oMon <- rewriteScalar fMon; oSel <- rewriteScalar fSel
+  let
       s64Vs = map (\x => [PInt W64 Signed x]) [0, 1, -1, -11, -10, -9, 9, 10, 11, -8, -16, -7, -9, negate (widthSignBit W64), widthSignBit W64 - 1]
       u64Vs = map (\x => [PInt W64 Unsigned x]) [0, 1, 6, 7, 8, 12, 14, 24, 25, widthMod W64 - 1]
       u32Vs = map (\x => [PInt W32 Unsigned x]) [0, 1, 6, 7, 8, 14, 251, 252, widthMod W32 - 1]
       i32Vs = map (\x => [PInt W32 Signed x]) [0, 1, -1, -7, -14, -8, -6, 7, 14, negate (widthSignBit W32), widthSignBit W32 - 1]
       monVs = [[PInt W64 Unsigned 0, PInt W64 Unsigned 0], [PInt W64 Unsigned 3, PInt W64 Unsigned 10], [PInt W64 Unsigned 10, PInt W64 Unsigned 3], [PInt W64 Unsigned (widthMod W64 - 1), PInt W64 Unsigned 1]]
       selVs = [[PInt W64 Unsigned 0x123456789abcdef0, PInt W64 Unsigned 0xfedcba9876543210, PInt W64 Unsigned 0x0f0f0f0f0f0f0f0f]]
-      ok = not (hasA AluUDiv oU32) && sameEval fU32 oU32 u32Vs && not (hasA AluEuclidDiv oE32) && sameEval fE32 oE32 i32Vs
-        && not (hasA AluEuclidMod oM64) && sameEval fM64 oM64 s64Vs && not (hasA AluEuclidDiv oD64) && sameEval fD64 oD64 s64Vs
-        && not (hasA AluURem oDiv7) && sameEval fDiv7 oDiv7 u64Vs && not (hasA AluURem oDiv12) && sameEval fDiv12 oDiv12 u64Vs
-        && not (hasA AluURem oDiv32) && not (hasA AluSub oDiv32) && sameEval fDiv32 oDiv32 u32Vs
-        && not (hasW oRng) && sameEval fRng oRng s64Vs && not (hasW oAbs) && sameEval fAbs oAbs s64Vs
-        && not (hasW oMon) && sameEval fMon oMon monVs && not (hasA AluOr oSel) && sameEval fSel oSel selVs
-  in if ok then Right "PASS: DivConst pure UOp peepholes (div/mod, divisibility, range, abs, monus, mask-select)"
-           else Left "FAIL: DivConst pure UOp peepholes"
+      cases = [("udiv", hasA AluUDiv oU32, sameEval fU32 oU32 u32Vs)
+              ,("ediv32", hasA AluEuclidDiv oE32, sameEval fE32 oE32 i32Vs)
+              ,("emod", hasA AluEuclidMod oM64, sameEval fM64 oM64 s64Vs)
+              ,("ediv64", hasA AluEuclidDiv oD64, sameEval fD64 oD64 s64Vs)
+              ,("divisible7", hasA AluURem oDiv7, sameEval fDiv7 oDiv7 u64Vs)
+              ,("divisible12", hasA AluURem oDiv12, sameEval fDiv12 oDiv12 u64Vs)
+              ,("divisible32", hasA AluURem oDiv32 || hasA AluSub oDiv32, sameEval fDiv32 oDiv32 u32Vs)
+              ,("range", hasW oRng, sameEval fRng oRng s64Vs)
+              ,("abs", not (recognized fAbs), sameEval fAbs oAbs s64Vs)
+              ,("monus", hasW oMon, sameEval fMon oMon monVs)
+              ,("mask-select", not (recognized fSel), sameEval fSel oSel selVs)]
+  case filter (\(_, missed, same) => missed || not same) cases of
+    [] => Right "PASS: DivConst pure UOp peepholes (div/mod, divisibility, range, abs, monus, mask-select)"
+    failures => Left ("FAIL: DivConst (case, missed, same result): " ++ show failures)
 
-report : List (Either String String) -> Bool -> IO Bool
-report [] ok = pure ok
-report (Right msg :: rest) ok = do _ <- putStrLn msg; report rest ok
-report (Left  msg :: rest) _  = do _ <- putStrLn msg; report rest False
-
-export main : IO ()
-main = do
-  ok <- report [testOctParityAndScopes, testOctSymbolicBounds, testOctDiffOracle, testDivConstExact, testDivConstPeepholes] True
-  if ok then putStrLn "ALL STOctagon + DivConst TESTS PASSED" else exitFailure
+export
+runOctagonSuite : Either String (List String)
+runOctagonSuite = sequence
+  [testOctParityAndScopes, testOctSymbolicBounds, testOctDiffOracle,
+   testDivConstExact, testDivConstPeepholes]

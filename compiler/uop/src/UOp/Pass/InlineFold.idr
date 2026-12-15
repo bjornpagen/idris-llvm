@@ -6,14 +6,15 @@ module UOp.Pass.InlineFold
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Pass.STTables
 import UOp.Bits
 import UOp.Op
 import UOp.Pass.InlineGraph
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -32,8 +33,8 @@ checkEtaFieldsST nm sid cid fvs = do
       mf <- lookupST nm fv
       case mf of
         Just fnd =>
-          case (fnd.op, fnd.arg, fnd.src) of
-            (OpField, ArgField s c f, [cand]) =>
+          case (fnd.instr, fnd.src) of
+            (InstField s c f, [cand]) =>
               ifST (s == sid && c == cid && f == fi) (do
                 mb <- readSTRef baseRef
                 case mb of
@@ -47,19 +48,20 @@ checkEtaFieldsST nm sid cid fvs = do
 
 export
 knownTag : UOpNode -> Nat -> UOpNode
-knownTag nd cid = (mkPureNode nd.nodeId 0 (TInt W32 Unsigned) nd.home []
+knownTag nd cid = (mkPureNode nd.nodeId (TInt W32 Unsigned) nd.home []
                     (InstConst (CBits W32 Unsigned (cast cid)))).node
 
 public export
-foldLocalConFieldsST : STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Bool)
+foldLocalConFieldsST : ConstructorRows -> FnGraph -> ST s (FnGraph, Bool)
 foldLocalConFieldsST sumTbl fg0 =
   ifST (any (\nd => nd.op == OpReset || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
         || not (any (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
     (pure (fg0, False))
     (do gRef    <- newSTRef fg0
         anyPRef <- newSTRef False
-        let nCap = maxNodeCapI fg0.nodes
-            rCap = maxRgnCapI fg0.regions
+        let nCap = definitionCapacity fg0
+            rCap = regionCapacity fg0
+            args = indexArgs fg0.regions
         nm      <- newSTTable nCap
         rm      <- newSTTable rCap
         subst   <- newSTTable nCap
@@ -68,6 +70,7 @@ foldLocalConFieldsST sumTbl fg0 =
         erased  <- newSTBitSet nCap
         whileFuelST (S (length fg0.nodes)) (do
           g <- readSTRef gRef
+          fields <- newSTTable nCap
           clearST nm; clearST rm; clearST subst; clearST tConsts
           clearAllST killed; clearAllST erased
           forEachST g.nodes (\nd => insertST nm nd.nodeId nd)
@@ -78,11 +81,10 @@ foldLocalConFieldsST sumTbl fg0 =
           hasSubRef <- newSTRef False
           hasErRef  <- newSTRef False
           forEachST g.nodes (\nd => do
-            etaBase <- case (nd.op, nd.arg) of
-              (OpCon, ArgCon sid cid 0) =>
-                ifST (nd.flags /= 0 || null nd.src) (pure Nothing) (do
-                  mcs <- lookupST sumTbl sid
-                  case mcs >>= nthList cid of
+            etaBase <- case nd.instr of
+              InstCon sid cid FreshCell =>
+                ifST (null nd.src) (pure Nothing) (do
+                  case fieldsAt sumTbl sid cid of
                     Nothing => pure Nothing
                     Just ctorTys =>
                       ifST (length ctorTys /= length nd.src) (pure Nothing) (do
@@ -91,14 +93,15 @@ foldLocalConFieldsST sumTbl fg0 =
                           Nothing => pure Nothing
                           Just base => do
                             mbnd <- lookupST nm base
-                            case mbnd of
-                              Nothing => pure Nothing
-                              Just bnd => do
-                                let bHasMask = case (bnd.op, bnd.arg) of
-                                                 (OpCon, ArgCon _ _ m) => m /= 0
-                                                 _ => False
-                                dom <- isRgnDescendantST rLim rm nd.home bnd.home
-                                pure (if bnd.ty == nd.ty && dom && not bHasMask then Just base else Nothing)))
+                            let def = case mbnd of
+                                  Nothing => map (\(r, _, a) => Argument r a) (SM.lookup base args)
+                                  Just node => Just (Result node)
+                            Just b <- pure def | Nothing => pure Nothing
+                            let bHasMask = case mbnd of
+                                  Just node => case node.instr of InstCon _ _ (OpenFields _ _) => True; _ => False
+                                  _ => False
+                            dom <- isRgnDescendantST rLim rm nd.home (defHome b)
+                            pure (if defTy b == nd.ty && dom && not bHasMask then Just base else Nothing)))
               _ => pure Nothing
             case etaBase of
               Just base => do
@@ -109,10 +112,16 @@ foldLocalConFieldsST sumTbl fg0 =
                 case (nd.op, nd.src) of
                   (OpField, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
-                    case (nd.arg, kc) of
-                      (ArgField asid acid afi, Just (sid, cid, flds)) =>
-                        whenST (sid == asid && cid == acid) (
-                          whenJustST (nthList afi flds) (\rep => do
+                    case (nd.instr, kc) of
+                      (InstField asid acid afi, Just (sid, cid, flds)) =>
+                        whenST (sid == asid && cid == acid) (do
+                          row <- lookupST fields src0 >>= \case
+                            Just row => pure row
+                            Nothing => do
+                              let row = slotsOf flds
+                              insertST fields src0 row
+                              pure row
+                          whenJustST (slotAt afi row) (\rep => do
                             insertST subst nd.nodeId rep; writeSTRef hasSubRef True
                             setBitST killed nd.nodeId; setBitST erased nd.nodeId; writeSTRef hasErRef True
                             writeSTRef progRef True))
@@ -137,12 +146,12 @@ foldLocalConFieldsST sumTbl fg0 =
                   Just cNd => pure cNd
                   Nothing  =>
                     ifST hasSub
-                      (do ss' <- mapListST (resolveSubstST nLim subst) nd.src; pure ({ src := ss' } nd))
+                      (do ss' <- remapSrcM (resolveSubstST nLim subst) nd.src; pure (withNodeSrc nd ss'))
                       (pure nd))) g.nodes
             rgs' <- ifST (not hasEr) (pure g.regions) (
                       mapListST (\rn => do
                         st' <- filterListST (\u => do e <- testBitST erased u; pure (not e)) rn.stmts
-                        pure ({ stmts := st' } rn)) g.regions)
+                        pure (retainBindings rn st')) g.regions)
             writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
             pure True))
         gOut <- readSTRef gRef; anyP <- readSTRef anyPRef
@@ -150,21 +159,14 @@ foldLocalConFieldsST sumTbl fg0 =
 
 -- 2. Constant switch folding
 
-constKey : UOpNode -> Maybe Integer
-constKey sc =
-  case (sc.op, sc.arg) of
-    (OpConst, ArgConst (CBits w s raw)) => Just (if s == Signed then toSigned w raw else raw)
-    (OpConst, ArgConst (CBool b))       => Just (if b then 1 else 0)
-    _ => Nothing
-
 public export
 foldConstSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 foldConstSwitchesST fg0 =
   ifST (not (any (\nd => nd.op == OpSwitch) fg0.nodes)) (pure (fg0, False)) (do
     gRef    <- newSTRef fg0
     anyCRef <- newSTRef False
-    nm      <- newSTTable (maxNodeCapI fg0.nodes)
-    rm      <- newSTTable (maxRgnCapI fg0.regions)
+    nm      <- newSTTable (definitionCapacity fg0)
+    rm      <- newSTTable (regionCapacity fg0)
     whileFuelST (S (length fg0.regions)) (do
       g <- readSTRef gRef
       clearST nm; clearST rm
@@ -179,11 +181,11 @@ foldConstSwitchesST fg0 =
             case (sw.instr, sw.src) of
               (InstSwitch arms defR, [scId]) => do
                 msc <- lookupST nm scId
-                whenJustST (msc >>= constKey) (\kv => do
-                  let chosen = lookupSwitchArm arms defR kv
+                whenJustST (msc >>= switchConstKey) (\kv => do
+                  let chosen = dispatch kv arms defR
                   whenST (chosen /= rn.rgnId && chosen /= g.root) (do
                     mcr <- lookupST rm chosen
-                    whenJustST mcr (\cr => whenST (null cr.params) (writeSTRef foundRef (Just (rn, cr))))))
+                    whenJustST mcr (\cr => whenST (null cr.args) (writeSTRef foundRef (Just (rn, cr))))))
               _ => pure ())))
       mf <- readSTRef foundRef
       case mf of
@@ -192,9 +194,9 @@ foldConstSwitchesST fg0 =
           let chosen = cr.rgnId
               nds' = map (\nd =>
                        if nd.nodeId == rn.term then mkUnitTombstoneNode nd.nodeId rn.rgnId
-                       else if nd.home == chosen then { home := rn.rgnId } nd
+                       else if nd.home == chosen then rehomeNode rn.rgnId nd
                        else nd) g.nodes
-              rn'  = { stmts := rn.stmts ++ cr.stmts, term := cr.term } rn
+              rn'  = appendRegion rn cr
               rgs' = mapMaybe (\r =>
                        if r.rgnId == chosen then Nothing
                        else if r.rgnId == rn.rgnId then Just rn'

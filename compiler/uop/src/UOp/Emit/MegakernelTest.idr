@@ -4,8 +4,8 @@
 ||| - Erased compile-time theorem bundle (`megaSpecsConsistent`, `disjointNoCommonPoint`,
 |||   `nonConflictingSafeAt`, `metalEdgeForbidsSpin`, `metalAllEdgesForbidSpin`)
 ||| - Realistic 64-layer MoE decode megakernel across all 3 compute targets:
-|||   * `MegaPtxSm86` (2x RTX 3090 NVLink): BOTH phase-overlay AND Hazy Research
-|||     6x16 KiB = 96 KiB paged SMEM ring + Controller/Loader/Consumer/Storer warp split
+|||   * MegaPtxSm86 with a phase overlay and a six-stage static SMEM ring,
+|||     plus the Controller/Loader/Consumer/Storer warp split
 |||   * `MegaTpuV7` (Ironwood `TPU7x`: 2 TensorCores + 4 SparseCores, 64 MiB VMEM/TC,
 |||     256x256 FP8 MXU, (8, 128) tile alignment, 1.2 TB/s 3D-torus ICI, Push/Pull SC)
 |||   * `MegaMetalM6` (Apple M6 single-encoded ICB / Metal 4 graph, 32 KiB TG SRAM)
@@ -33,8 +33,8 @@ import UOp.Schedule.Spec
 public export
 0 megakernelProofBundle :
   ( ( (megaSpec MegaPtxSm86).maxPersistentUnits = (hwProfileFor HwPtxSm86).smCount
-    , LTE (megaSpec MegaPtxSm86).scratchCeilingBytes (hwProfileFor HwPtxSm86).maxSharedBytes
-    , LTE (pagedRingBytes (SmemPagedRing 6 16384)) (megaSpec MegaPtxSm86).scratchCeilingBytes
+    , (megaSpec MegaPtxSm86).scratchCeilingBytes = (hwProfileFor HwPtxSm86).maxSharedBytes
+    , pagedRingBytes (SmemPagedRing 6 8192) = (megaSpec MegaPtxSm86).scratchCeilingBytes
     , (megaSpec MegaMetalM6).scratchCeilingBytes = (hwProfileFor HwMetalM6).maxSharedBytes
     , (megaSpec MegaMetalM6).allowsCrossGroupSpin = False
     , (megaSpec MegaTpuV7).maxPersistentUnits = 2
@@ -132,26 +132,25 @@ fourRoleAmpereSplit = MkWarpRoleSplit 1 2 4 1
 ||| phase-overlaid `smem_union` mode:
 ||| - 82 persistent CTAs (1/SM), 256 threads (1 ctrl + 2 load + 4 cons + 1 store),
 |||   .maxnreg 255 (256 * 255 = 65,280 <= 65,536 regs/SM), 3-stage cp.async ring, 2 NVLink peers.
-||| - 12 scratchpad slices across 8 fused phases (`[0, 10)`), totaling 348,160 B (340 KiB)
-|||   naively — overlaid onto ONE `smem_union` of 81,920 B (80 KiB <= 99 KiB), 4.25x smaller!
+||| - Twelve allocations totaling 170 KiB share a 40 KiB phase overlay.
 ptx64LayerMoeOverlayPlan : MegakernelPlan MegaPtxSm86
 ptx64LayerMoeOverlayPlan =
   MkMegakernelPlan
     "moe-64L-decode-rtx3090x2-overlay"
     64
     (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 SmemPhaseOverlay 3 2)
-    [ MkScratchReq 0  PhaseRmsNorm         0 1  16384 128
-    , MkScratchReq 1  PhaseRmsNorm         0 1   4096  64
-    , MkScratchReq 2  PhaseQkvProj         1 2  49152 128
-    , MkScratchReq 3  PhaseQkvProj         1 2  24576 128
-    , MkScratchReq 4  PhaseAttention       2 4  49152 128
-    , MkScratchReq 5  PhaseAttention       2 4  32768 128
-    , MkScratchReq 6  PhaseOutProj         4 5  49152 128
-    , MkScratchReq 7  PhaseAllReduceNvlink 5 6  16384 128
-    , MkScratchReq 8  PhaseRouterDense     6 7   8192  64
-    , MkScratchReq 9  PhaseMoeExperts      7 9  49152 128
-    , MkScratchReq 10 PhaseMoeExperts      7 9  32768 128
-    , MkScratchReq 11 PhaseResidualAdd     9 10 16384 128
+    [ MkScratchReq 0  PhaseRmsNorm         0 1   8192 128
+    , MkScratchReq 1  PhaseRmsNorm         0 1   2048  64
+    , MkScratchReq 2  PhaseQkvProj         1 2  24576 128
+    , MkScratchReq 3  PhaseQkvProj         1 2  12288 128
+    , MkScratchReq 4  PhaseAttention       2 4  24576 128
+    , MkScratchReq 5  PhaseAttention       2 4  16384 128
+    , MkScratchReq 6  PhaseOutProj         4 5  24576 128
+    , MkScratchReq 7  PhaseAllReduceNvlink 5 6   8192 128
+    , MkScratchReq 8  PhaseRouterDense     6 7   4096  64
+    , MkScratchReq 9  PhaseMoeExperts      7 9  24576 128
+    , MkScratchReq 10 PhaseMoeExperts      7 9  16384 128
+    , MkScratchReq 11 PhaseResidualAdd     9 10  8192 128
     ]
     [ StageRingEdge 0 3 ScopeGroup
     , TileScoreboardEdge 1 4 ScopeDevice OrdRelease OrdAcquire
@@ -186,16 +185,14 @@ ptx64LayerMoeOverlayPlan =
     , ActDrain 0 1 9
     ]
 
-||| Hazy Research ("No Bubbles") 6x16 KiB = 96 KiB paged SMEM ring buffer mode on RTX 3090:
-||| - 98,304 B paged ring + 2,048 B overlaid controller/reduction control scratch =
-|||   100,352 B <= 101,376 B (99 KiB ceiling)!
-||| - Drives 6-stage `cp.async` paged ring + `.gpu` scoreboard + `.sys` NVLink epoch.
+||| Six 7,680-byte pages leave 3 KiB available for phase-overlaid scratch.
+||| This plan needs 2 KiB of that space for the controller and reduction.
 ptx64LayerMoePagedRingPlan : MegakernelPlan MegaPtxSm86
 ptx64LayerMoePagedRingPlan =
   MkMegakernelPlan
-    "moe-64L-decode-rtx3090x2-paged6x16k"
+    "moe-64L-decode-rtx3090x2-paged6x7680"
     64
-    (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 6 16384) 6 2)
+    (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 6 7680) 6 2)
     [ MkScratchReq 0 PhaseRmsNorm         0 1 2048 128
     , MkScratchReq 1 PhaseQkvProj         1 2 1024 128
     , MkScratchReq 2 PhaseAttention       2 4 2048 128
@@ -316,7 +313,7 @@ runThreeTargetMoeTests : Either String (List String)
 runThreeTargetMoeTests = do
   vmPtxOv   <- assertOk "plan 64L MoE on ptx-sm86 (phase overlay + 4-role warp split)"
                  (planMegakernel ptx64LayerMoeOverlayPlan)
-  vmPtxRing <- assertOk "plan 64L MoE on ptx-sm86 (Hazy 6x16 KiB paged SMEM ring + 4-role split)"
+  vmPtxRing <- assertOk "plan 64L MoE on ptx-sm86 (six-stage static SMEM ring + 4-role split)"
                  (planMegakernel ptx64LayerMoePagedRingPlan)
   vmTpu     <- assertOk "plan 64L MoE on tpu-v7 (Ironwood TPU7x 2TC+4SC+256x256 MXU+ICI+Push/Pull)"
                  (planMegakernel tpuV764LayerMoePlan)
@@ -325,12 +322,12 @@ runThreeTargetMoeTests = do
 
   p1 <- assertTrue "ptx-sm86 phase-overlay passes independent brute-force oracle"
           (oracleVerifyOverlay MegaPtxSm86 vmPtxOv.overlay)
-  p2 <- assertTrue "ptx-sm86 overlay peak <= 99 KiB and >= 3.5x smaller than naive sum"
-          (vmPtxOv.overlay.peakBytes <= 101376 && overlayCompressionX100 vmPtxOv.overlay >= 350)
-  p3 <- assertTrue "ptx-sm86 6x16 KiB paged ring + control overlay <= 99 KiB (100,352 <= 101,376 B)"
-          (reservedScratchBytes vmPtxRing.execModel == 98304
-           && totalScratchBytes vmPtxRing == 100352
-           && totalScratchBytes vmPtxRing <= 101376
+  p2 <- assertTrue "ptx-sm86 overlay peak <= 48 KiB and >= 3.5x smaller than naive sum"
+          (vmPtxOv.overlay.peakBytes <= 49152 && overlayCompressionX100 vmPtxOv.overlay >= 350)
+  p3 <- assertTrue "ptx-sm86 45 KiB paged ring plus 2 KiB control overlay fits static shared memory"
+          (reservedScratchBytes vmPtxRing.execModel == 46080
+           && totalScratchBytes vmPtxRing == 48128
+           && totalScratchBytes vmPtxRing <= 49152
            && oracleVerifyOverlay MegaPtxSm86 vmPtxRing.overlay)
 
   t1 <- assertTrue "tpu-v7 Ironwood overlay passes independent brute-force oracle"
@@ -406,21 +403,21 @@ runNegativeTests = do
             [ActIssue 0 0 1, ActWaitWrite 0 0 2, ActDrain 0 0 3])
 
   -- 3. Scratchpad ceiling & paged-ring overflows on all 3 targets
-  n7 <- assertErr "reject smem overflow > 99 KiB (106,496 B > 101,376 B) on ptx-sm86"
-          (ErrScratchOverflow MegaPtxSm86 106496 101376)
+  n7 <- assertErr "reject two individually valid tiles exceeding static PTX shared memory"
+          (ErrScratchOverflow MegaPtxSm86 53248 49152)
           (allocateScratchOverlay MegaPtxSm86
-            [ MkScratchReq 0 PhaseAttention 0 2 65536 128
-            , MkScratchReq 1 PhaseAttention 0 2 40960 128
+            [ MkScratchReq 0 PhaseAttention 0 2 32768 128
+            , MkScratchReq 1 PhaseAttention 0 2 20480 128
             ])
 
-  n8 <- assertErr "reject 7x16 KiB paged SMEM ring > 99 KiB on ptx-sm86"
-          (ErrBadPagedRing 7 16384 101376)
-          (checkExecModel (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 7 16384) 6 2))
+  n8 <- assertErr "reject 6x16 KiB paged ring without dynamic SMEM opt-in"
+          (ErrBadPagedRing 6 16384 49152)
+          (checkExecModel (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 6 16384) 6 2))
 
-  n9 <- assertErr "reject 6x16 KiB paged ring + 4 KiB control overlay > 99 KiB (102,400 > 101,376 B)"
-          (ErrScratchOverflow MegaPtxSm86 102400 101376)
+  n9 <- assertErr "reject 45 KiB paged ring plus 4 KiB control overlay above the static limit"
+          (ErrScratchOverflow MegaPtxSm86 50176 49152)
           (planMegakernel (MkMegakernelPlan "bad-paged-plus-overlay" 1
-            (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 6 16384) 6 2)
+            (ExecPtxSm86 82 256 fourRoleAmpereSplit 255 (SmemPagedRing 6 7680) 6 2)
             [MkScratchReq 0 PhaseRmsNorm 0 1 4096 128]
             [StageRingEdge 0 6 ScopeGroup]
             [ActIssue 0 0 0, ActWait 0 0 0, ActDrain 0 0 0]))

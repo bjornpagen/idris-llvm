@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Exact canonical binary `.uir` wire codec (magic `UIR\x01`).
+||| Canonical binary UIR codec with structural block arguments.
 |||
 ||| Defines the byte-level interchange contract between `compiler/front/` and
 ||| `compiler/uop/`, with total encoder/decoder pairs for every IR entity.
@@ -23,9 +23,21 @@ import UOp.Types
 
 %default total
 
+||| A function body has the same layout in every enclosing container.
+public export
+wireVersion : Bits8
+wireVersion = 16
+
 public export
 uirMagic : List Bits8
-uirMagic = [0x55, 0x49, 0x52, 0x01] -- "UIR\x01"
+uirMagic = [0x55, 0x49, 0x52, wireVersion]
+
+public export
+readWirePrefix : String -> List Bits8 -> List Bits8 -> Either String (List Bits8)
+readWirePrefix _ [] bytes = Right bytes
+readWirePrefix err (_ :: _) [] = Left err
+readWirePrefix err (x :: xs) (b :: bs) =
+  if x == b then readWirePrefix err xs bs else Left err
 
 ||| Definitional `Either` bind so structural codec round-trip proofs reduce
 ||| directly without dictionary-passing overhead.
@@ -57,20 +69,6 @@ decodeBool (1 :: bs) = Right (True, bs)
 decodeBool _         = Left "invalid bool byte"
 
 export
-encodeBits16LE : Bits16 -> List Bits8
-encodeBits16LE v =
-  let b0 : Bits8 = cast (v .&. 0xFF)
-      b1 : Bits8 = cast ((v `div` 256) .&. 0xFF)
-  in [b0, b1]
-
-export
-decodeBits16LE : List Bits8 -> Either String (Bits16, List Bits8)
-decodeBits16LE (b0 :: b1 :: bs) =
-  let v : Bits16 = cast b0 + cast b1 * 256
-  in Right (v, bs)
-decodeBits16LE _ = Left "unexpected EOF reading u16"
-
-export
 encodeBits64LE : Bits64 -> List Bits8
 encodeBits64LE v = go 8 (cast {to = Integer} v)
   where
@@ -99,24 +97,16 @@ encodeIntegerMag (S k) n =
   if n == 0 then []
   else cast (n `mod` 256) :: encodeIntegerMag k (n `div` 256)
 
-magBytesCount : Integer -> Nat
-magBytesCount n = if n <= 0 then 0 else go 1024 n
-  where
-    go : Nat -> Integer -> Nat
-    go Z _ = 0
-    go (S k) x = if x == 0 then 0 else S (go k (x `div` 256))
-
-||| Canonical unsigned LEB128 encoding for `Nat` (1 byte for 0..127, arbitrary precision).
+-- Each nonzero quotient is strictly smaller than the input. Use that
+-- value as a structural bound, consuming one step per output byte.
 export
 encodeNat : Nat -> List Bits8
-encodeNat n = go 1024 (cast {to = Integer} n)
+encodeNat n = go n (cast n)
   where
     go : Nat -> Integer -> List Bits8
-    go Z x = [cast (x `mod` 128)]
-    go (S k) x =
-      let lo : Bits8 = cast (x `mod` 128)
-          hi = x `div` 128
-      in if hi == 0 then [lo] else (lo .|. 0x80) :: go k hi
+    go Z _ = [0]
+    go (S k) x = if x < 128 then [cast x]
+                 else (cast (x `mod` 128) .|. 0x80) :: go k (x `div` 128)
 
 decodeNatGo : Integer -> Integer -> List Bits8 -> Either String (Nat, List Bits8)
 decodeNatGo _ _ [] = Left "unexpected EOF reading uleb128"
@@ -164,9 +154,8 @@ encodeInteger : Integer -> List Bits8
 encodeInteger x =
   let neg = x < 0
       mag = abs x
-      cnt = magBytesCount mag
-      bs  = encodeIntegerMag cnt mag
-  in encodeBool neg ++ encodeNat cnt ++ bs
+      bs = encodeIntegerMag (cast mag) mag
+  in encodeBool neg ++ encodeNat (length bs) ++ bs
 
 export
 decodeInteger : List Bits8 -> Either String (Integer, List Bits8)
@@ -190,7 +179,7 @@ export
 decodeChar : List Bits8 -> Either String (Char, List Bits8)
 decodeChar bs =
   bindE (decodeNat bs) $ \(cp, rest) =>
-  if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)
+  if not (isUnicodeScalar (cast cp))
     then Left ("invalid Unicode scalar value: " ++ show cp)
     else Right (chr (cast cp), rest)
 
@@ -269,34 +258,19 @@ encodeTy : Ty -> List Bits8
 public export
 encodeTyElems : List Ty -> List Bits8
 
-encodeTy TUnit         = [0]
-encodeTy TBool         = [1]
-encodeTy (TInt w s)    = [2, widthCode w, signedCode s]
-encodeTy TF64          = [3]
-encodeTy TChar         = [4]
-encodeTy TBig          = [5]
-encodeTy TStr          = [6]
-encodeTy TBuilder      = [7]
-encodeTy THandle       = [8]
-encodeTy (TSum k)      = 9 :: encodeNat k
-encodeTy (TProd xs)    = 10 :: encodeNat (length xs) ++ encodeTyElems xs
-encodeTy (TArray r a)  = 11 :: encodeNat r ++ encodeTy a
-encodeTy (TLArray r a) = 12 :: encodeNat r ++ encodeTy a
-encodeTy TBuffer       = [13]
-encodeTy (TIORef a)    = 14 :: encodeTy a
-encodeTy (TIOArray a)  = 15 :: encodeTy a
-encodeTy (TClosure k)  = 16 :: encodeNat k
-encodeTy (TMemo a)     = 17 :: encodeTy a
-encodeTy (THolePtr a)  = 18 :: encodeTy a
-encodeTy TReuseTok     = [19]
-encodeTy (TForeign k)  = 20 :: encodeNat k
-encodeTy TF32          = [21]
-encodeTy TF16          = [22]
-encodeTy TBF16         = [23]
-encodeTy TF8E4M3       = [24]
-encodeTy TF8E5M2       = [25]
-encodeTy (TPacked4 k)  = [26, packed4Code k]
-encodeTy (TVec n a)    = 27 :: encodeNat n ++ encodeTy a
+encodeTy t@(TInt w s) = cast (tyTag t) :: [widthCode w, signedCode s]
+encodeTy t@(TSum k) = cast (tyTag t) :: encodeNat k
+encodeTy t@(TProd xs) = cast (tyTag t) :: encodeNat (length xs) ++ encodeTyElems xs
+encodeTy t@(TArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
+encodeTy t@(TLArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
+encodeTy t@(TIORef a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TIOArray a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TClosure k) = cast (tyTag t) :: encodeNat k
+encodeTy t@(TMemo a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(THolePtr a) = cast (tyTag t) :: encodeTy a
+encodeTy t@(TPacked4 k) = cast (tyTag t) :: [packed4Code k]
+encodeTy t@(TVec n a) = cast (tyTag t) :: encodeNat n ++ encodeTy a
+encodeTy t = [cast (tyTag t)]
 
 encodeTyElems []        = []
 encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
@@ -334,7 +308,6 @@ decodeTyAcc (tag :: rest) (Access rec) =
     5 => Right (TBig, Element rest (LTESucc reflexive))
     6 => Right (TStr, Element rest (LTESucc reflexive))
     7 => Right (TBuilder, Element rest (LTESucc reflexive))
-    8 => Right (THandle, Element rest (LTESucc reflexive))
     9 =>
       bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
       Right (TSum sid, Element r1 (LTESucc q))
@@ -367,9 +340,6 @@ decodeTyAcc (tag :: rest) (Access rec) =
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (THolePtr el, Element r1 (lteSuccRight p1))
     19 => Right (TReuseTok, Element rest (LTESucc reflexive))
-    20 =>
-      bindE (decodeNatBound rest) $ \(fid, Element r1 q) =>
-      Right (TForeign fid, Element r1 (LTESucc q))
     21 => Right (TF32, Element rest (LTESucc reflexive))
     22 => Right (TF16, Element rest (LTESucc reflexive))
     23 => Right (TBF16, Element rest (LTESucc reflexive))
@@ -400,7 +370,7 @@ decodeTy bs =
   bindE (decodeTyAcc bs (sizeAccessible bs)) $ \(t, Element r _) =>
   Right (t, r)
 
--- Loc, ConstVal, HoleKind, ArgPayload
+-- Loc, ConstVal, HoleKind, instruction fields
 
 public export
 encodeLoc : Loc -> List Bits8
@@ -424,8 +394,6 @@ encodeConst (CChar c)     = 4 :: encodeChar c
 encodeConst (CBig n)      = 5 :: encodeInteger n
 encodeConst (CStr s)      = 6 :: encodeString s
 encodeConst (CAtom s c)   = 7 :: encodeNat s ++ encodeNat c
-encodeConst CEmptyBuilder = [8]
-encodeConst CNullToken    = [9]
 
 public export
 decodeConst : List Bits8 -> Either String (ConstVal, List Bits8)
@@ -447,8 +415,6 @@ decodeConst bs =
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       Right (CAtom s c, r2)
-    8 => Right (CEmptyBuilder, rest)
-    9 => Right (CNullToken, rest)
     _ => Left ("unknown ConstVal tag " ++ show tag)
 
 public export
@@ -470,198 +436,253 @@ decodeHoleKind bs =
     _ => Left ("unknown HoleKind tag " ++ show tag)
 
 public export
-encodeArg : ArgPayload -> List Bits8
-encodeArg ArgNone               = [0]
-encodeArg (ArgConst c)          = 1 :: encodeConst c
-encodeArg (ArgParamSlot i m)    = 2 :: encodeNat i ++ [ownershipCode m]
-encodeArg (ArgAlu a)            = 3 :: encodeAluOp a
-encodeArg (ArgCast c)           = [4, castOpCode c]
-encodeArg (ArgGuard g c l)      = 5 :: guardKindCode g :: crashCauseCode c :: encodeLoc l
-encodeArg (ArgCrash c l)        = 6 :: crashCauseCode c :: encodeLoc l
-encodeArg (ArgUnreachable b)    = 7 :: encodeBool b
-encodeArg (ArgCall i nm)        = 8 :: encodeNat i ++ encodeString nm
-encodeArg (ArgExtSym i nm)      = 9 :: encodeNat i ++ encodeString nm
-encodeArg (ArgRegion r)         = 10 :: encodeNat r
-encodeArg (ArgJump r)           = 11 :: encodeNat r
-encodeArg (ArgSwitch arms d)    = 12 :: encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
-encodeArg (ArgWait r c)         = 13 :: encodeNat r ++ encodeNat c
-encodeArg (ArgCon s c m)        = 14 :: encodeNat s ++ encodeNat c ++ encodeBits64LE m
-encodeArg (ArgField s c f)      = 15 :: encodeNat s ++ encodeNat c ++ encodeNat f
-encodeArg (ArgLambda c r)       = 16 :: encodeNat c ++ encodeNat r
-encodeArg (ArgMemoDelay b r)    = 17 :: encodeBool b ++ encodeNat r
-encodeArg (ArgMemoForce m l)    = 18 :: memoModeCode m :: encodeLoc l
-encodeArg (ArgArrayBuild rk r)  = 19 :: encodeNat rk ++ encodeNat r
-encodeArg (ArgArrayView rk)     = 20 :: encodeNat rk
-encodeArg (ArgRange ax r)       = 21 :: axisKindCode ax :: encodeNat r
-encodeArg (ArgReduce ac r)      = 22 :: acOpCode ac :: encodeNat r
-encodeArg (ArgAlloc ak)         = [23, allocKindCode ak]
-encodeArg (ArgLoad lm)          = [24, loadModeCode lm]
-encodeArg (ArgStore sm)         = [25, storeModeCode sm]
-encodeArg (ArgArrayUpdate r)    = 26 :: encodeNat r
-encodeArg (ArgDrop dk)          = [27, dropKindCode dk]
-encodeArg (ArgReuse s c m)      = 28 :: encodeNat s ++ encodeNat c ++ encodeBits64LE m
-encodeArg (ArgHole hk)          = 29 :: encodeHoleKind hk
-encodeArg (ArgFrame fk n)       = 30 :: frameKindCode fk :: encodeNat n
-encodeArg (ArgBarrier sc)       = [31, memScopeCode sc]
-encodeArg (ArgAtomic sc ch)     = [32, memScopeCode sc, cacheHintCode ch]
-encodeArg (ArgShuffle sm)       = [34, shuffleModeCode sm]
-encodeArg (ArgAsyncCopy ak)     = [35, asyncCopyKindCode ak]
+encodeFormation : Formation -> List Bits8
+encodeFormation FreshCell = [0]
+encodeFormation StaticCell = [1]
+encodeFormation (OpenFields m _) = 2 :: encodeBits64LE m
 
 public export
-decodeArg : List Bits8 -> Either String (ArgPayload, List Bits8)
-decodeArg bs =
-  bindE (decodeByte bs) $ \(tag, rest) =>
-  case tag of
-    0  => Right (ArgNone, rest)
-    1  => bindE (decodeConst rest) $ \(c, r1) => Right (ArgConst c, r1)
-    2  =>
-      bindE (decodeNat rest) $ \(i, r1) =>
-      bindE (decodeTag "ownership" ownershipFromCode r1) $ \(m, r2) =>
-      Right (ArgParamSlot i m, r2)
-    3  => bindE (decodeAluOp rest) $ \(a, r1) => Right (ArgAlu a, r1)
-    4  => bindE (decodeTag "cast" castOpFromCode rest) $ \(c, r1) => Right (ArgCast c, r1)
-    5  =>
+openFormation : Bits64 -> List Bits8 -> Either String (Formation, List Bits8)
+openFormation m rest with (m == 0) proof empty
+  _ | True = Left "empty field mask"
+  _ | False = Right (OpenFields m empty, rest)
+
+public export
+decodeFormation : List Bits8 -> Either String (Formation, List Bits8)
+decodeFormation (0 :: bs) = Right (FreshCell, bs)
+decodeFormation (1 :: bs) = Right (StaticCell, bs)
+decodeFormation (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest
+decodeFormation _ = Left "invalid constructor formation"
+
+public export
+encodeReusePlan : ReusePlan -> List Bits8
+encodeReusePlan (TryReuse m) = 0 :: encodeBits64LE m
+encodeReusePlan RetagCell = [1]
+encodeReusePlan (SameCtor m) = 2 :: encodeBits64LE m
+
+public export
+decodeReusePlan : List Bits8 -> Either String (ReusePlan, List Bits8)
+decodeReusePlan (0 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (TryReuse m, rest)
+decodeReusePlan (1 :: bs) = Right (RetagCell, bs)
+decodeReusePlan (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
+decodeReusePlan _ = Left "invalid reuse plan"
+
+public export
+fpCode : FpContract -> Bits8
+fpCode (MkFpContract a b c d e) =
+  (if a then 1 else 0) .|. (if b then 2 else 0) .|. (if c then 4 else 0) .|.
+  (if d then 8 else 0) .|. (if e then 16 else 0)
+
+public export
+fpFromCode : Bits8 -> Maybe FpContract
+fpFromCode b =
+  if b < 32 then Just (MkFpContract ((b .&. 1) /= 0) ((b .&. 2) /= 0)
+                                    ((b .&. 4) /= 0) ((b .&. 8) /= 0) ((b .&. 16) /= 0))
+            else Nothing
+
+public export
+encodeFields : Instruction -> List Bits8
+encodeFields InstWhere = []
+encodeFields InstTag = []
+encodeFields InstApply = []
+encodeFields InstArrayIndex = []
+encodeFields InstDup = []
+encodeFields InstIsUnique = []
+encodeFields (InstReset ReleaseFields) = [0]
+encodeFields (InstReset (TakeFields s c)) = 1 :: (encodeNat s ++ encodeNat c)
+encodeFields InstReturn = []
+encodeFields (InstConst c)          = encodeConst c
+encodeFields (InstAlu a)            = encodeAluOp a
+encodeFields (InstCast c)           = [castOpCode c]
+encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: encodeLoc l
+encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
+encodeFields (InstCall nm)          = encodeString nm
+encodeFields (InstTailCall nm)      = encodeString nm
+encodeFields (InstExtCall (BuiltinCall s)) = encodeNat (S (symId s))
+encodeFields (InstExtCall (RustCall key)) = encodeNat Z ++ encodeString key
+encodeFields (InstJump r)           = encodeNat r
+encodeFields (InstSwitch arms d)    = encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
+encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeFormation m
+encodeFields (InstField s c f)      = encodeNat s ++ encodeNat c ++ encodeNat f
+encodeFields (InstLambda c r)       = encodeNat c ++ encodeNat r
+encodeFields (InstMemoDelay b r)    = encodeBool b ++ encodeNat r
+encodeFields (InstMemoForce l)      = encodeLoc l
+encodeFields (InstArrayBuild rk r)  = encodeNat rk ++ encodeNat r
+encodeFields (InstArrayView rk)     = encodeNat rk
+encodeFields (InstRange ax r)       = axisKindCode ax :: encodeNat r
+encodeFields (InstReduce ac fp r)   = acOpCode ac.operation :: fpCode fp :: (encodeTy ac.stateTy ++ encodeNat r)
+encodeFields (InstAlloc ak)         = [allocKindCode ak]
+encodeFields InstLoad = []
+encodeFields InstStore = []
+encodeFields (InstArrayUpdate r)    = encodeNat r
+encodeFields (InstDrop dk)          = [dropKindCode dk]
+encodeFields (InstReuse s c m)      = encodeNat s ++ encodeNat c ++ encodeReusePlan m
+encodeFields (InstHole hk)          = encodeHoleKind hk
+encodeFields (InstFrameOp fk n)       = frameKindCode fk :: encodeNat n
+encodeFields (InstBarrier sc)       = [memScopeCode sc]
+encodeFields (InstExchange sc ch)     = [memScopeCode sc, cacheHintCode ch]
+encodeFields (InstShuffle sm)       = [shuffleModeCode sm]
+
+public export
+decodeFields : Op -> List Bits8 -> Either String (Instruction, List Bits8)
+decodeFields op rest = case op of
+    OpWhere => Right (InstWhere, rest)
+    OpTag => Right (InstTag, rest)
+    OpApply => Right (InstApply, rest)
+    OpArrayIndex => Right (InstArrayIndex, rest)
+    OpDup => Right (InstDup, rest)
+    OpIsUnique => Right (InstIsUnique, rest)
+    OpReset => case rest of
+      0 :: r => Right (InstReset ReleaseFields, r)
+      1 :: r => bindE (decodeNat r) $ \(s, r1) =>
+                bindE (decodeNat r1) $ \(c, r2) =>
+                Right (InstReset (TakeFields s c), r2)
+      _ => Left "invalid reset disposition"
+    OpReturn => Right (InstReturn, rest)
+    OpConst => bindE (decodeConst rest) $ \(c, r1) => Right (InstConst c, r1)
+    OpAlu => bindE (decodeAluOp rest) $ \(a, r1) => Right (InstAlu a, r1)
+    OpCast => bindE (decodeTag "cast" castOpFromCode rest) $ \(c, r1) => Right (InstCast c, r1)
+    OpGuard =>
       bindE (decodeTag "guard" guardKindFromCode rest) $ \(g, r1) =>
       bindE (decodeTag "crash" crashCauseFromCode r1) $ \(c, r2) =>
       bindE (decodeLoc r2) $ \(l, r3) =>
-      Right (ArgGuard g c l, r3)
-    6  =>
+      Right (InstGuard g c l, r3)
+    OpCrash =>
       bindE (decodeTag "crash" crashCauseFromCode rest) $ \(c, r1) =>
       bindE (decodeLoc r1) $ \(l, r2) =>
-      Right (ArgCrash c l, r2)
-    7  => bindE (decodeBool rest) $ \(b, r1) => Right (ArgUnreachable b, r1)
-    8  => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (ArgCall i nm, r2)
-    9  => bindE (decodeNat rest) $ \(i, r1) => bindE (decodeString r1) $ \(nm, r2) => Right (ArgExtSym i nm, r2)
-    10 => bindE (decodeNat rest) $ \(r, r1) => Right (ArgRegion r, r1)
-    11 => bindE (decodeNat rest) $ \(r, r1) => Right (ArgJump r, r1)
-    12 =>
+      Right (InstCrash c l, r2)
+    OpCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstCall nm, r1)
+    OpTailCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstTailCall nm, r1)
+    OpExtCall => bindE (decodeNat rest) $ \(tag, r1) =>
+      case tag of
+        Z => bindE (decodeString r1) $ \(key, r2) => Right (InstExtCall (RustCall key), r2)
+        S i => case symFromId i of
+          Nothing => Left ("unknown runtime primitive #" ++ show i)
+          Just s => Right (InstExtCall (BuiltinCall s), r1)
+    OpJump => bindE (decodeNat rest) $ \(r, r1) => Right (InstJump r, r1)
+    OpSwitch =>
       bindE (decodeList (decodePair decodeInteger decodeNat) rest) $ \(arms, r1) =>
       bindE (decodeNat r1) $ \(d, r2) =>
-      Right (ArgSwitch arms d, r2)
-    13 => bindE (decodeNat rest) $ \(r, r1) => bindE (decodeNat r1) $ \(c, r2) => Right (ArgWait r c, r2)
-    14 =>
+      Right (InstSwitch arms d, r2)
+    OpCon =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
-      bindE (decodeBits64LE r2) $ \(m, r3) =>
-      Right (ArgCon s c m, r3)
-    15 =>
+      bindE (decodeFormation r2) $ \(m, r3) =>
+      Right (InstCon s c m, r3)
+    OpField =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       bindE (decodeNat r2) $ \(f, r3) =>
-      Right (ArgField s c f, r3)
-    16 => bindE (decodeNat rest) $ \(c, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgLambda c r, r2)
-    17 => bindE (decodeBool rest) $ \(b, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgMemoDelay b r, r2)
-    18 => bindE (decodeTag "memo" memoModeFromCode rest) $ \(m, r1) =>
-          bindE (decodeLoc r1) $ \(l, r2) => Right (ArgMemoForce m l, r2)
-    19 => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (ArgArrayBuild rk r, r2)
-    20 => bindE (decodeNat rest) $ \(rk, r1) => Right (ArgArrayView rk, r1)
-    21 =>
+      Right (InstField s c f, r3)
+    OpLambda => bindE (decodeNat rest) $ \(c, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstLambda c r, r2)
+    OpMemoDelay => bindE (decodeBool rest) $ \(b, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstMemoDelay b r, r2)
+    OpMemoForce => bindE (decodeLoc rest) $ \(l, r1) => Right (InstMemoForce l, r1)
+    OpArrayBuild => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstArrayBuild rk r, r2)
+    OpArrayView => bindE (decodeNat rest) $ \(rk, r1) => Right (InstArrayView rk, r1)
+    OpRange =>
       bindE (decodeTag "axis" axisKindFromCode rest) $ \(ax, r1) =>
       bindE (decodeNat r1) $ \(r, r2) =>
-      Right (ArgRange ax r, r2)
-    22 =>
+      Right (InstRange ax r, r2)
+    OpReduce =>
       bindE (decodeTag "acop" acOpFromCode rest) $ \(ac, r1) =>
-      bindE (decodeNat r1) $ \(r, r2) =>
-      Right (ArgReduce ac r, r2)
-    23 => bindE (decodeTag "alloc" allocKindFromCode rest) $ \(ak, r1) => Right (ArgAlloc ak, r1)
-    24 => bindE (decodeTag "load" loadModeFromCode rest) $ \(lm, r1) => Right (ArgLoad lm, r1)
-    25 => bindE (decodeTag "store" storeModeFromCode rest) $ \(sm, r1) => Right (ArgStore sm, r1)
-    26 => bindE (decodeNat rest) $ \(r, r1) => Right (ArgArrayUpdate r, r1)
-    27 => bindE (decodeTag "drop" dropKindFromCode rest) $ \(dk, r1) => Right (ArgDrop dk, r1)
-    28 =>
+      bindE (decodeTag "reduction arithmetic" fpFromCode r1) $ \(fp, more) =>
+      bindE (decodeTy more) $ \(t, tail) =>
+      bindE (decodeNat tail) $ \(r, r2) =>
+      case scalarStep ac t of
+        Just step => Right (InstReduce step fp r, r2)
+        Nothing => Left "invalid reduction combiner for accumulator"
+    OpAlloc => bindE (decodeTag "alloc" allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
+    OpLoad => Right (InstLoad, rest)
+    OpStore => Right (InstStore, rest)
+    OpArrayUpdate => bindE (decodeNat rest) $ \(r, r1) => Right (InstArrayUpdate r, r1)
+    OpDrop => bindE (decodeTag "drop" dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
+    OpReuse =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
-      bindE (decodeBits64LE r2) $ \(m, r3) =>
-      Right (ArgReuse s c m, r3)
-    29 => bindE (decodeHoleKind rest) $ \(hk, r1) => Right (ArgHole hk, r1)
-    30 =>
+      bindE (decodeReusePlan r2) $ \(m, r3) =>
+      Right (InstReuse s c m, r3)
+    OpHole => bindE (decodeHoleKind rest) $ \(hk, r1) => Right (InstHole hk, r1)
+    OpFrameOp =>
       bindE (decodeTag "frame" frameKindFromCode rest) $ \(fk, r1) =>
       bindE (decodeNat r1) $ \(n, r2) =>
-      Right (ArgFrame fk n, r2)
-    31 => bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) => Right (ArgBarrier sc, r1)
-    32 =>
+      Right (InstFrameOp fk n, r2)
+    OpBarrier => bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) => Right (InstBarrier sc, r1)
+    OpExchange =>
       bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) =>
       bindE (decodeTag "cache" cacheHintFromCode r1) $ \(ch, r2) =>
-      Right (ArgAtomic sc ch, r2)
-    34 => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (ArgShuffle sm, r1)
-    35 => bindE (decodeTag "async_copy" asyncCopyKindFromCode rest) $ \(ak, r1) => Right (ArgAsyncCopy ak, r1)
-    _  => Left ("unknown ArgPayload tag " ++ show tag)
+      Right (InstExchange sc ch, r2)
+    OpShuffle => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
--- UOpNode, RegionNode, FnGraph
+-- Decode the payload before deciding if a result annotation exists.
+-- A constructor already names its sum and a reduction carries its step.
+public export
+encodeResult : UOpNode -> List Bits8
+encodeResult nd = case intrinsicResult nd.instr of
+  Just _ => []
+  Nothing => encodeTy nd.ty
+
+public export
+decodeResult : Instruction -> List Bits8 -> Either String (Ty, List Bits8)
+decodeResult ins rest = case intrinsicResult ins of
+  Just ty => Right (ty, rest)
+  Nothing => decodeTy rest
 
 public export
 encodeNode : UOpNode -> List Bits8
 encodeNode nd =
      encodeNat nd.nodeId
   ++ [opCode nd.op]
-  ++ encodeBits16LE nd.flags
-  ++ encodeTy nd.ty
   ++ encodeNat nd.home
   ++ encodeList encodeNat nd.src
-  ++ encodeArg nd.arg
-
-public export
-decodeInstruction : Ty -> Op -> ArgPayload -> Either String Instruction
-decodeInstruction _ OpConst (ArgConst x0) = Right (InstConst x0)
-decodeInstruction _ OpParam (ArgParamSlot x0 x1) = Right (InstParam x0 x1)
-decodeInstruction _ OpAlu (ArgAlu x0) = Right (InstAlu x0)
-decodeInstruction _ OpCast (ArgCast x0) = Right (InstCast x0)
-decodeInstruction _ OpWhere ArgNone = Right InstWhere
-decodeInstruction _ OpGuard (ArgGuard x0 x1 x2) = Right (InstGuard x0 x1 x2)
-decodeInstruction _ OpJoin (ArgRegion x0) = Right (InstJoin x0)
-decodeInstruction _ OpLoop (ArgRegion x0) = Right (InstLoop x0)
-decodeInstruction _ OpSwitch (ArgSwitch x0 x1) = Right (InstSwitch x0 x1)
-decodeInstruction _ OpWait (ArgWait x0 x1) = Right (InstWait x0 x1)
-decodeInstruction _ OpCon (ArgCon x0 x1 x2) = Right (InstCon x0 x1 x2)
-decodeInstruction _ OpField (ArgField x0 x1 x2) = Right (InstField x0 x1 x2)
-decodeInstruction _ OpTag ArgNone = Right InstTag
-decodeInstruction _ OpLambda (ArgLambda x0 x1) = Right (InstLambda x0 x1)
-decodeInstruction _ OpApply ArgNone = Right InstApply
-decodeInstruction _ OpMemoDelay (ArgMemoDelay x0 x1) = Right (InstMemoDelay x0 x1)
-decodeInstruction _ OpMemoForce (ArgMemoForce x0 x1) = Right (InstMemoForce x0 x1)
-decodeInstruction _ OpArrayBuild (ArgArrayBuild x0 x1) = Right (InstArrayBuild x0 x1)
-decodeInstruction _ OpArrayIndex ArgNone = Right InstArrayIndex
-decodeInstruction _ OpArrayView (ArgArrayView x0) = Right (InstArrayView x0)
-decodeInstruction _ OpRange (ArgRange x0 x1) = Right (InstRange x0 x1)
-decodeInstruction t OpReduce (ArgReduce ac body) = case scalarStep ac t of
-  Just step => Right (InstReduce step body)
-  Nothing => Left "invalid reduction combiner for accumulator"
-decodeInstruction _ OpBarrier (ArgBarrier x0) = Right (InstBarrier x0)
-decodeInstruction _ OpAlloc (ArgAlloc x0) = Right (InstAlloc x0)
-decodeInstruction _ OpLoad (ArgLoad x0) = Right (InstLoad x0)
-decodeInstruction _ OpStore (ArgStore x0) = Right (InstStore x0)
-decodeInstruction _ OpExchange (ArgAtomic x0 x1) = Right (InstExchange x0 x1)
-decodeInstruction _ OpArrayUpdate (ArgArrayUpdate x0) = Right (InstArrayUpdate x0)
-decodeInstruction _ OpShuffle (ArgShuffle x0) = Right (InstShuffle x0)
-decodeInstruction _ OpAsyncCopy (ArgAsyncCopy x0) = Right (InstAsyncCopy x0)
-decodeInstruction _ OpDup ArgNone = Right InstDup
-decodeInstruction _ OpDrop (ArgDrop x0) = Right (InstDrop x0)
-decodeInstruction _ OpIsUnique ArgNone = Right InstIsUnique
-decodeInstruction _ OpReset ArgNone = Right InstReset
-decodeInstruction _ OpReuse (ArgReuse x0 x1 x2) = Right (InstReuse x0 x1 x2)
-decodeInstruction _ OpHole (ArgHole x0) = Right (InstHole x0)
-decodeInstruction _ OpFrameOp (ArgFrame x0 x1) = Right (InstFrameOp x0 x1)
-decodeInstruction _ OpCall (ArgCall x0 x1) = Right (InstCall x0 x1)
-decodeInstruction _ OpTailCall (ArgCall x0 x1) = Right (InstTailCall x0 x1)
-decodeInstruction _ OpExtCall (ArgExtSym x0 x1) = Right (InstExtCall x0 x1)
-decodeInstruction _ OpReturn ArgNone = Right InstReturn
-decodeInstruction _ OpJump (ArgJump x0) = Right (InstJump x0)
-decodeInstruction _ OpCrash (ArgCrash x0 x1) = Right (InstCrash x0 x1)
-decodeInstruction _ OpUnreachable (ArgUnreachable x0) = Right (InstUnreachable x0)
-decodeInstruction _ o _ = Left ("mismatched argument for " ++ show o)
+  ++ encodeFields nd.instr
+  ++ encodeResult nd
 
 public export
 decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
 decodeNode bs =
   bindE (decodeNat bs) $ \(nid, r1) =>
   bindE (decodeTag "op" opFromCode r1) $ \(op, r2) =>
-  bindE (decodeBits16LE r2) $ \(fl, r3) =>
-  bindE (decodeTy r3) $ \(t, r4) =>
-  bindE (decodeNat r4) $ \(hm, r5) =>
-  bindE (decodeList decodeNat r5) $ \(srcs, r6) =>
-  bindE (decodeArg r6) $ \(a, r7) =>
-  bindE (decodeInstruction t op a) $ \ins =>
-  Right (MkUOpNode nid fl t hm srcs ins, r7)
+  bindE (decodeNat r2) $ \(hm, r3) =>
+  bindE (decodeList decodeNat r3) $ \(srcs, r4) =>
+  bindE (decodeFields op r4) $ \(ins, r5) =>
+  bindE (decodeResult ins r5) $ \(ty, r6) =>
+  bindE (readNode nid ty hm srcs ins) $ \nd => Right (nd, r6)
+
+public export
+encodeParameter : (Ty, OwnershipMode) -> List Bits8
+encodeParameter (t, m) = encodeTy t ++ [ownershipCode m]
+
+public export
+decodeParameter : List Bits8 -> Either String ((Ty, OwnershipMode), List Bits8)
+decodeParameter bs =
+  bindE (decodeTy bs) $ \(ty, r) =>
+  bindE (decodeTag "ownership" ownershipFromCode r) $ \(mode, rest) =>
+  Right ((ty, mode), rest)
+
+public export
+encodeClosSig : ClosSig -> List Bits8
+encodeClosSig sig = encodeList encodeParameter sig.argParams ++ encodeTy sig.resTy
+
+public export
+decodeClosSig : List Bits8 -> Either String (ClosSig, List Bits8)
+decodeClosSig bs =
+  bindE (decodeList decodeParameter bs) $ \(ps, r) =>
+  bindE (decodeTy r) $ \(ty, rest) =>
+  Right (MkClosSig ps ty, rest)
+
+||| The enclosing block and argument order determine home and slot.
+||| The root's arguments are also the entire parameter signature.
+public export
+encodeBlockArg : BlockArg -> List Bits8
+encodeBlockArg (MkBlockArg arg ty mode) =
+  encodeNat arg ++ encodeParameter (ty, mode)
+
+public export
+decodeBlockArg : List Bits8 -> Either String (BlockArg, List Bits8)
+decodeBlockArg bs =
+  bindE (decodeNat bs) $ \(arg, r1) =>
+  bindE (decodeParameter r1) $ \((ty, mode), r2) =>
+  Right (MkBlockArg arg ty mode, r2)
 
 public export
 encodeRegion : RegionNode -> List Bits8
@@ -669,7 +690,8 @@ encodeRegion rn =
      encodeNat rn.rgnId
   ++ encodeMaybe encodeNat rn.parent
   ++ [rgnKindCode rn.kind]
-  ++ encodeList encodeNat rn.params
+  ++ encodeList encodeBlockArg rn.args
+  ++ encodeList (encodePair encodeNat encodeNat) rn.decls
   ++ encodeList encodeNat rn.stmts
   ++ encodeNat rn.term
 
@@ -679,16 +701,16 @@ decodeRegion bs =
   bindE (decodeNat bs) $ \(rid, r1) =>
   bindE (decodeMaybe decodeNat r1) $ \(par, r2) =>
   bindE (decodeTag "rgn_kind" rgnKindFromCode r2) $ \(knd, r3) =>
-  bindE (decodeList decodeNat r3) $ \(ps, r4) =>
-  bindE (decodeList decodeNat r4) $ \(ss, r5) =>
-  bindE (decodeNat r5) $ \(tm, r6) =>
-  Right (MkRegionNode rid par knd ps ss tm, r6)
+  bindE (decodeList decodeBlockArg r3) $ \(args, r4) =>
+  bindE (decodeList (decodePair decodeNat decodeNat) r4) $ \(decls, r5) =>
+  bindE (decodeList decodeNat r5) $ \(ss, r6) =>
+  bindE (decodeNat r6) $ \(tm, r7) =>
+  Right (MkRegionNode rid par knd args decls ss tm, r7)
 
 public export
 encodeFnBody : FnGraph -> List Bits8
 encodeFnBody fg =
      encodeString fg.fnName
-  ++ encodeList (encodePair encodeTy (\m => [ownershipCode m])) fg.params
   ++ encodeTy fg.retTy
   ++ encodeNat fg.root
   ++ encodeList encodeNode fg.nodes
@@ -698,12 +720,11 @@ public export
 decodeFnBody : List Bits8 -> Either String (FnGraph, List Bits8)
 decodeFnBody bs =
   bindE (decodeString bs) $ \(nm, r1) =>
-  bindE (decodeList (decodePair decodeTy (decodeTag "ownership" ownershipFromCode)) r1) $ \(ps, r2) =>
-  bindE (decodeTy r2) $ \(rt, r3) =>
-  bindE (decodeNat r3) $ \(root, r4) =>
-  bindE (decodeList decodeNode r4) $ \(nds, r5) =>
-  bindE (decodeList decodeRegion r5) $ \(rgs, r6) =>
-  Right (MkFnGraph nm ps rt root nds rgs, r6)
+  bindE (decodeTy r1) $ \(rt, r2) =>
+  bindE (decodeNat r2) $ \(root, r3) =>
+  bindE (decodeList decodeNode r3) $ \(nds, r4) =>
+  bindE (decodeList decodeRegion r4) $ \(rgs, r5) =>
+  Right (MkFnGraph nm rt root nds rgs, r5)
 
 public export
 encodeFn : FnGraph -> List Bits8
@@ -711,29 +732,18 @@ encodeFn fg = uirMagic ++ encodeFnBody fg
 
 public export
 decodeFn : List Bits8 -> Either String FnGraph
-decodeFn (0x55 :: 0x49 :: 0x52 :: 0x01 :: rest) =
+decodeFn bytes =
+  bindE (readWirePrefix "invalid UIR magic or version" uirMagic bytes) $ \rest =>
   bindE (decodeFnBody rest) $ \(fg, trailing) =>
   case trailing of
     [] => Right fg
     _  => Left "trailing bytes after FnGraph"
-decodeFn _ = Left "bad UIR magic header"
 
-||| Canonical module-level `.uir` binary container (`"UIRM"`, version 1) shared
+||| Canonical module-level `.uir` binary container (`"UIRM"`) shared
 ||| between `compiler/front/` and `compiler/uop/`.
 public export
 uirModMagic : List Bits8
-uirModMagic = [0x55, 0x49, 0x52, 0x4D, 0x01]
-
-public export
-record UIRModule where
-  constructor MkUIRModule
-  entryName : String
-  sums      : List (Nat, List (List Ty))
-  fns       : List FnGraph
-
-public export
-Eq UIRModule where
-  a == b = a.entryName == b.entryName && a.sums == b.sums && a.fns == b.fns
+uirModMagic = [0x55, 0x49, 0x52, 0x4D, wireVersion]
 
 public export
 encodeSumDecl : (Nat, List (List Ty)) -> List Bits8
@@ -751,6 +761,7 @@ encodeModuleHeader m bodies =
      uirModMagic
   ++ encodeString m.entryName
   ++ encodeList encodeSumDecl m.sums
+  ++ encodeList encodeClosSig m.closures
   ++ encodeNat (length m.fns)
   ++ bodies
 
@@ -760,38 +771,28 @@ encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 
 public export
 decodeModule : List Bits8 -> Either String UIRModule
-decodeModule (0x55 :: 0x49 :: 0x52 :: 0x4D :: 0x01 :: rest) =
+decodeModule bytes =
+  bindE (readWirePrefix "invalid UIRM magic or version" uirModMagic bytes) $ \rest =>
   bindE (decodeString rest) $ \(entry, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
-  bindE (decodeList decodeFnBody r2) $ \(fns, trailing) =>
+  bindE (decodeList decodeClosSig r2) $ \(families, r3) =>
+  bindE (decodeList decodeFnBody r3) $ \(fns, trailing) =>
   case trailing of
-    [] => Right (MkUIRModule entry sums fns)
+    [] => Right (MkUIRModule entry sums families fns)
     _  => Left "trailing bytes after UIRModule"
-decodeModule _ = Left "bad UIRM magic header"
-
--- Validated boundary decoders: parse untrusted wire bytes and verify all
--- structural, phase, dominance, closure-signature, and type invariants once
--- at the boundary before graphs enter trusted middle-end/emitter clients.
 
 public export
-decodeVerifiedFn : Phase -> TypeEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
-decodeVerifiedFn ph tenv sigs bs =
+decodeVerifiedFn : Phase -> TypeEnv -> ClosEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
+decodeVerifiedFn ph tenv closures sigs bs =
   bindE (decodeFn bs) $ \fg =>
-  case verifyFn ph tenv sigs fg of
+  case verifyFn ph tenv closures sigs fg of
     Left err => Left (show err)
     Right vf => Right vf
 
-||| Cross-function closure-family consistency check over all functions in a
-||| `UIRModule` (merges `closId` arg types, return type, and explicit-param
-||| `OwnershipMode` compatibility across `m.fns`).
-public export
-verifyModuleClosures : UIRModule -> Either VerifyError ()
-verifyModuleClosures m = verifyFnClosures m.fns
-
-public export
-decodeVerifiedModule : Phase -> List Bits8 -> Either String (UIRModule, List VerifiedFn)
-decodeVerifiedModule ph bs = do
+export
+decodeVerifiedModule : (ph : Phase) -> (imports : RustRegistry) -> List Bits8 ->
+                       Either String (VerifiedModule ph imports)
+decodeVerifiedModule ph imports bs = do
   m <- decodeModule bs
-  case checkLinked ph m.sums m.fns of
-    Left err => Left (show err)
-    Right ok => Right (m, verifiedGraphs ph m.fns ok)
+  Right checked <- pure (verifyModule ph imports m) | Left e => Left (show e)
+  Right checked

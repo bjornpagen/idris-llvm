@@ -6,6 +6,7 @@ module TTImp.Elab.Check
 -- reading and writing elaboration state
 
 import Core.Env
+import Core.Normalise
 import Core.Unify
 import Core.Value
 
@@ -28,6 +29,21 @@ import Libraries.Data.VarSet
 
 public export
 data ElabMode = InType | InLHS RigCount | InExpr | InTransform
+
+-- Reading a pattern needs its constructors. A type can compute during
+-- conversion. A live application must keep the formation of the dictionary
+-- and the invocation of its method, even if readback would give a constant.
+export total
+readLiteralAt : ElabMode -> Term vs -> (LiteralSite -> Core (Term vs)) -> Core (Term vs)
+readLiteralAt (InLHS _) _ read = read OnLeftHandSide
+readLiteralAt InType _ read = read InTerm
+readLiteralAt InExpr tm _ = pure tm
+readLiteralAt InTransform tm _ = pure tm
+
+export total
+0 preservesApplication : (tm : Term vs) -> (read : LiteralSite -> Core (Term vs)) ->
+                         readLiteralAt InExpr tm read = pure tm
+preservesApplication _ _ = Refl
 
 export
 isLHS : ElabMode -> Maybe RigCount

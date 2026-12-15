@@ -14,17 +14,6 @@ import UOp.Types
 %default total
 
 
-||| Runtime-free witness lifting an O(1) boolean decision to an erased (`0`) proof.
-public export
-data BoolDec : Bool -> Type where
-  IsTrue  : (0 prf : b = True)  -> BoolDec b
-  IsFalse : (0 prf : b = False) -> BoolDec b
-
-public export
-decideBool : (b : Bool) -> BoolDec b
-decideBool True  = IsTrue Refl
-decideBool False = IsFalse Refl
-
 public export
 0 lteBoolSound : (a, b : Nat) -> (a <= b) = True -> LTE a b
 lteBoolSound Z     _     _ = LTEZero
@@ -83,7 +72,7 @@ Show LegalErr where
   show ErrDoubleBufferNeedsShared = "multiple pipeline stages require shared storage"
   show ErrTensorCoreUnsupported = "tensor core MMA unsupported on target"
   show ErrKernelNotMmaCompatible = "kernel shape does not support MMA"
-  show ErrFpContractRequired = "matrix operation or scale movement lacks arithmetic permission"
+  show ErrFpContractRequired = "matrix operation lacks arithmetic permission"
   show (ErrContractionGeometry kind x y) = "invalid " ++ show kind ++ " launch geometry for " ++ show x ++ "x" ++ show y ++ " threads"
 
 
@@ -166,44 +155,56 @@ xorSwizzleBankFree row c1 c2 eq =
   trans (sym (xorSwizzleInv row c1))
     (trans (cong (xorBank row) eq) (xorSwizzleInv row c2))
 
--- Matrix hardware changes contraction and summation order. Moving
--- a scale out of that sum needs its own independent permission.
+-- Matrix hardware changes contraction and summation order.
 public export
 contractionFpLegal : FpContract -> ContractionSchedule -> Bool
-contractionFpLegal fp sched =
-  (not (isMmaTileKind sched.tileKind) || fpContractAllowsMma fp) &&
-  (not sched.factorGroupScale || (fpContractAllowsMma fp && fp.allowScaleFactor))
+contractionFpLegal fp sched = not (isMmaTileKind sched.tileKind) || fpContractAllowsMma fp
 
--- Ampere stages native halves. Metal stages half for two f16 inputs,
--- but a Metal tier without native bf16 expands those inputs to float.
+-- Staging, register pressure and throughput all depend on the fragment
+-- width. Transposing a matrix never changes its arithmetic precision.
 public export
-mmaInputBytes : ContractionDesc -> ContractionTileKind -> Nat
-mmaInputBytes _ TileAmpereMma = 2
-mmaInputBytes desc TileSimdgroupMma =
-  if desc.lhs.repr == ReprDense TF16 False && desc.rhs.repr == desc.lhs.repr then 2 else 4
-mmaInputBytes _ _ = 0
+mmaInputBytes : HwProfile -> ContractionDesc -> ContractionTileKind -> Nat
+mmaInputBytes hw desc kind =
+  if isMmaTileKind kind then case mmaFragment hw.hwId desc of
+    Just FmtF32 => 4
+    Just FmtBf16Widen => 4
+    Just _ => 2
+    Nothing => 0
+  else 0
+
+mergeStride : ContractionTileKind -> ContractionForm -> Nat
+mergeStride TileSimdgroupMma (FormOnlineVocabStage1 {}) =
+  3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed)
+mergeStride _ _ = 0
+
+stagedBytes : Bool -> Nat -> Nat -> Nat -> Nat -> Nat
+stagedBytes False _ _ _ _ = 0
+stagedBytes True rows width pad bytes = rows * (width + pad) * bytes
 
 public export
-contractionSharedBytes : ContractionDesc -> ContractionSchedule -> Nat
-contractionSharedBytes desc sched =
-  let elemB = mmaInputBytes desc sched.tileKind
-      lhsB  = if sched.stageLhsSmem then sched.tileM * (sched.tileK + sched.smemPadElems) * elemB else 0
-      rhsB  = if sched.stageRhsSmem then sched.tileK * (sched.tileN + sched.smemPadElems) * elemB else 0
+stageBytes : Nat -> ContractionSchedule -> (Nat, Nat)
+stageBytes width s =
+  (stagedBytes s.stageLhsSmem s.tileM s.tileK s.smemPadElems width,
+   stagedBytes s.stageRhsSmem s.tileK s.tileN s.smemPadElems width)
+
+public export
+contractionSharedBytes : HwProfile -> ContractionDesc -> ContractionSchedule -> Nat
+contractionSharedBytes hw desc sched =
+  let (lhsB, rhsB) = stageBytes (mmaInputBytes hw desc sched.tileKind) sched
       -- Each column simdgroup contributes three floats and one index per
       -- row. Row simdgroups divide those rows between them.
-      mergeB = case (sched.tileKind, desc.epilogue) of
-        (TileSimdgroupMma, CEpiSoftcapOnlineVocab {}) =>
-          sched.tileM * sched.sgN * (3 * tyElemBytes TF32 + tyElemBytes (TInt W32 Signed))
-        _ => 0
+      mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.form
   in (lhsB + rhsB) * max 1 sched.pipelineStages + mergeB
 
 -- MMA assigns whole warps to subtiles. Scalar kernels use a thread per output.
+public export
 contractionGeometry : HwProfile -> ContractionSchedule -> Bool
 contractionGeometry hw s =
   let staged = s.stageLhsSmem || s.stageRhsSmem
       divides : Nat -> Nat -> Bool
       divides d n = d > 0 && natMod n d == 0
-      mma = hw.isGpu && s.threadsX * s.threadsY == s.sgM * s.sgN * hw.warpWidth
+      mma = hw.isGpu && s.tileM > 0 && s.tileN > 0 && s.tileK > 0
+            && s.threadsX * s.threadsY == s.sgM * s.sgN * hw.warpWidth
             && divides (s.sgM * hw.mmaM) s.tileM && divides (s.sgN * hw.mmaN) s.tileN
             && divides hw.mmaK s.tileK
   in case s.tileKind of
@@ -216,6 +217,8 @@ public export
 record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) where
   constructor MkValidContractionSchedule
   sched           : ContractionSchedule
+  0 geometry      : contractionGeometry hw sched = True
+  0 staging       : sched.sharedBytes = contractionSharedBytes hw desc sched
   0 fitsShared    : LTE sched.sharedBytes hw.maxSharedBytes
   0 fitsThreads   : LTE (sched.threadsX * sched.threadsY) hw.maxThreadsPerGroup
   0 fitsRegs      : LTE sched.regsPerThread hw.maxRegsPerThread
@@ -223,62 +226,50 @@ record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) wh
   0 warpAligned   : (hw.warpWidth > 1) = True -> natMod (sched.threadsX * sched.threadsY) hw.warpWidth = 0
   0 permissionsSound   : contractionFpLegal desc.fpContract sched = True
 
-public export
+0 trueNotFalse : True = False -> Void
+trueNotFalse Refl impossible
+
+threads : ContractionSchedule -> Nat
+threads sched = sched.threadsX * sched.threadsY
+
+admit : (hw : HwProfile) -> (desc : ContractionDesc) -> (sched : ContractionSchedule) ->
+        (0 bytes : sched.sharedBytes = contractionSharedBytes hw desc sched) ->
+        Either LegalErr (ValidContractionSchedule hw desc)
+admit hw desc sched bytes = do
+  let staged = sched.stageLhsSmem || sched.stageRhsSmem
+      badGeometry = ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY
+  when (sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0) (Left (ErrBadTileFactor 0))
+  when (isMmaTileKind sched.tileKind && (not hw.supportsTensorCore || mmaInputBytes hw desc sched.tileKind == 0))
+       (Left ErrTensorCoreUnsupported)
+  when (not hw.isGpu && staged) (Left ErrSharedUnsupported)
+  when (sched.pipelineStages == 0 || sched.pipelineStages > 4)
+       (Left (ErrBadPipelineStages sched.pipelineStages))
+  when (sched.pipelineStages > 1 && not staged) (Left ErrDoubleBufferNeedsShared)
+  when (sched.pipelineStages > 1 && (not hw.supportsCpAsync || sched.tileKind /= TileAmpereMma))
+       (Left ErrCpAsyncUnsupported)
+  let IsTrue geom = decideBool (contractionGeometry hw sched) | IsFalse _ => Left badGeometry
+      IsTrue fpOk = decideBool (contractionFpLegal desc.fpContract sched) | IsFalse _ => Left ErrFpContractRequired
+      IsTrue shOk = decideBool (sched.sharedBytes <= hw.maxSharedBytes)
+        | IsFalse _ => Left (ErrSharedOverflow sched.sharedBytes hw.maxSharedBytes)
+      IsTrue thOk = decideBool (threads sched <= hw.maxThreadsPerGroup)
+        | IsFalse _ => Left (ErrThreadsOverflow (threads sched) hw.maxThreadsPerGroup)
+      IsTrue posOk = decideBool (1 <= threads sched)
+        | IsFalse _ => Left (ErrThreadsOverflow 0 hw.maxThreadsPerGroup)
+      IsTrue regOk = decideBool (sched.regsPerThread <= hw.maxRegsPerThread)
+        | IsFalse _ => Left (ErrRegsOverflow sched.regsPerThread hw.maxRegsPerThread)
+      accepted : (0 alignment : (hw.warpWidth > 1) = True -> natMod (threads sched) hw.warpWidth = 0) ->
+                 Either LegalErr (ValidContractionSchedule hw desc)
+      accepted = \ok => Right (MkValidContractionSchedule sched geom bytes
+                               (lteBoolSound _ _ shOk) (lteBoolSound _ _ thOk)
+                               (lteBoolSound _ _ regOk) (lteBoolSound _ _ posOk) ok fpOk)
+  case decideBool (hw.warpWidth > 1) of
+    IsFalse noWarp => accepted (\h => void (trueNotFalse (trans (sym h) noWarp)))
+    IsTrue _ => case decideBool (natMod (threads sched) hw.warpWidth == 0) of
+      IsFalse _ => Left (ErrWarpMisaligned (threads sched) hw.warpWidth)
+      IsTrue wOk => accepted (\_ => natEqZeroSound _ wOk)
+
+export
 checkContractionSchedule : (hw : HwProfile) -> (desc : ContractionDesc) -> ContractionSchedule ->
                            Either LegalErr (ValidContractionSchedule hw desc)
-checkContractionSchedule hw desc s0 =
-  let shB    = contractionSharedBytes desc s0
-      sched  = { sharedBytes := shB } s0
-  in if sched.tileM == 0 || sched.tileN == 0 || sched.tileK == 0 then
-       Left (ErrBadTileFactor 0)
-     else if isMmaTileKind sched.tileKind && not hw.supportsTensorCore then
-       Left ErrTensorCoreUnsupported
-     else if not hw.isGpu && (sched.stageLhsSmem || sched.stageRhsSmem) then
-       Left ErrSharedUnsupported
-     else if sched.pipelineStages == 0 || sched.pipelineStages > 4 then
-       Left (ErrBadPipelineStages sched.pipelineStages)
-     else if sched.pipelineStages > 1 && not (sched.stageLhsSmem || sched.stageRhsSmem) then
-       Left ErrDoubleBufferNeedsShared
-     else if sched.pipelineStages > 1 && (not hw.supportsCpAsync || sched.tileKind /= TileAmpereMma) then
-       Left ErrCpAsyncUnsupported
-     else if desc.kElemsPerIter == 0 || natMod sched.tileK desc.kElemsPerIter /= 0
-             || not (contractionGeometry hw sched) then
-       Left (ErrContractionGeometry sched.tileKind sched.threadsX sched.threadsY)
-     else case decideBool (contractionFpLegal desc.fpContract sched) of
-       IsFalse _ => Left ErrFpContractRequired
-       IsTrue fpOk =>
-         case decideBool (sched.sharedBytes <= hw.maxSharedBytes) of
-           IsFalse _ => Left (ErrSharedOverflow sched.sharedBytes hw.maxSharedBytes)
-           IsTrue shOk =>
-             case decideBool (sched.threadsX * sched.threadsY <= hw.maxThreadsPerGroup) of
-               IsFalse _ => Left (ErrThreadsOverflow (sched.threadsX * sched.threadsY) hw.maxThreadsPerGroup)
-               IsTrue thOk =>
-                 case decideBool (1 <= sched.threadsX * sched.threadsY) of
-                   IsFalse _ => Left (ErrThreadsOverflow 0 hw.maxThreadsPerGroup)
-                   IsTrue posOk =>
-                     case decideBool (sched.regsPerThread <= hw.maxRegsPerThread) of
-                       IsFalse _ => Left (ErrRegsOverflow sched.regsPerThread hw.maxRegsPerThread)
-                       IsTrue regOk =>
-                         case decideBool (hw.warpWidth > 1) of
-                           IsFalse noWarp =>
-                             Right (MkValidContractionSchedule sched
-                               (lteBoolSound _ _ shOk)
-                               (lteBoolSound _ _ thOk)
-                               (lteBoolSound _ _ regOk)
-                               (lteBoolSound _ _ posOk)
-                               (\h => void (trueNotFalse (trans (sym h) noWarp)))
-                               fpOk)
-                           IsTrue _ =>
-                             case decideBool (natMod (sched.threadsX * sched.threadsY) hw.warpWidth == 0) of
-                               IsFalse _ => Left (ErrWarpMisaligned (sched.threadsX * sched.threadsY) hw.warpWidth)
-                               IsTrue wOk =>
-                                 Right (MkValidContractionSchedule sched
-                                   (lteBoolSound _ _ shOk)
-                                   (lteBoolSound _ _ thOk)
-                                   (lteBoolSound _ _ regOk)
-                                   (lteBoolSound _ _ posOk)
-                                   (\_ => natEqZeroSound _ wOk)
-                                   fpOk)
-  where
-    0 trueNotFalse : True = False -> Void
-    trueNotFalse Refl impossible
+checkContractionSchedule hw desc s@(MkContractionSchedule {}) =
+  admit hw desc ({ sharedBytes := contractionSharedBytes hw desc s } s) Refl

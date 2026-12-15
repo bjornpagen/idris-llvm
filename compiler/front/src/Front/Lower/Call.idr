@@ -4,20 +4,26 @@
 module Front.Lower.Call
 
 import Algebra
+import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Directory
 import Core.FC
 import Core.Name
 import Core.Name.Ident
+import Core.Name.Namespace
 import Core.Name.Scoped
+import Core.Options
 import Core.TT
 import Core.TT.Binder
 import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
+import Core.TT.Var
 import Data.List
 import Data.Maybe
 import Data.String
+import Data.Vect
 import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
@@ -27,6 +33,7 @@ import Front.Lower.Hooks
 import Front.Lower.Hooks.Buffer
 import Front.Lower.Hooks.Strings
 import Front.Lower.Hooks.Util
+import Front.Lower.Refine
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
@@ -35,12 +42,12 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import Libraries.Utils.Path
 import Data.SortedMap
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -73,7 +80,7 @@ coerceUnionVal fc uid actTy expTy b0 =
         Just es =>
           if es.isUnion
             then case unionMember actTy es of
-                   Just ci => ok (emitCon expSid ci.ctorId (if actTy == TUnit then [] else [uid]) b0)
+                   Just ci => pure (emitCon (fcToLoc fc) ci (if actTy == TUnit then [] else [uid]) b0)
                    Nothing => tryProject
             else tryProject
         Nothing => tryProject
@@ -91,21 +98,11 @@ coerceUnionVal fc uid actTy expTy b0 =
           Just as =>
             if as.isUnion
               then case unionMember expTy as of
-                     Just ci => ok (emitField actSid ci.ctorId 0 expTy uid b0)
+                     Just ci => pure (projectIndexed (fcToLoc fc) as ci 0 uid b0)
                      Nothing => mismatch
               else mismatch
           Nothing => mismatch
       _ => mismatch
-
-public export
-lowerRtArgList : LowerCallbacks -> FC -> LocalEnv vars -> List (RtArg vars) -> FnBuilder ->
-                 LowerM (List UOpId, FnBuilder)
-lowerRtArgList _ _ _ [] b = ok ([], b)
-lowerRtArgList cb fc lenv (RtVal u :: rest) b0 =
-  bindL (lowerRtArgList cb fc lenv rest b0) $ \(us, b1) => ok (u :: us, b1)
-lowerRtArgList cb fc lenv (RtExpr t ty :: rest) b0 =
-  bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
-  bindL (lowerRtArgList cb fc lenv rest b1) $ \(us, b2) => ok (u :: us, b2)
 
 ||| Classify and lower a `Let`/`PLet`/beta-reduced `Lam` argument into a `LocalVal`.
 public export
@@ -114,155 +111,88 @@ bindLocalArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars ->
 bindLocalArg cb fc lenv rig val ty b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
   else let closedTy = substStaticEnv lenv ty in
-       bindL (isStaticDomain closedTy) $ \stat => do
-         prepVal <- if stat then prepareStatic lenv val else pure val
-         hasRt <- hasRuntimeArg lenv prepVal
-         if stat && not hasRt
-           then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm (substStaticEnv lenv prepVal)
-           else if stat
-             then let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal in
-                  if isNil caps
-                    then (\sVal => Right (VStatic sVal, b0)) <$> normaliseTypeTerm cTm
-                    else ok (VStaticCap cTm caps, b0)
-             else bindL (lowerTypeTerm fc closedTy) $ \vTy =>
-                  bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
-                  bindL (closMaskFor vTy closedTy) $ \vMask => ok (VRuntime vUid vTy vMask, b1)
+       bindL (bindStaticArg cb fc lenv rig closedTy val b0) $ \case
+         Just result => ok result
+         Nothing => bindL (lowerTypeTerm fc closedTy) $ \vTy =>
+                    bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
+                      ok (VRuntime vUid vTy, b1)
 
-closArity : FC -> Ty -> LowerM Nat
-closArity fc (TClosure cid) =
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [_] => map S <$> closArity fc h.retTy
-    _   => ok 0
-closArity _ _ = ok 0
+-- A family can store a function that computes between any two binders.
+-- Specialize just the next application, even when its input is erased.
+polyArgument : FC -> ClosedTerm -> Term vars -> LocalEnv vars ->
+               LowerM (Either ClosedTerm (Ty, OwnershipMode), ClosedTerm)
+polyArgument fc rawTy a lenv = do
+  Bind _ _ (Pi _ rig _ dom) cod <- normaliseHead rawTy
+    | _ => failE (refuse RefType fc "expected a polymorphic function binder"
+                    "supply exactly the parameters of the function or closure")
+  Right stat <- (if isErased rig then ok True else specializeArg lenv rig dom a) | Left e => failE e
+  known <- if isErased rig then pure True else if stat then not <$> hasRuntimeArg lenv a else pure False
+  if known
+    then do
+      actual <- (if isErased rig then normaliseTypeTerm else closedActual dom) (substStaticEnv lenv a)
+      ok (Left actual, subst actual cod)
+    else bindL (lowerParameter fc rig dom) $ \arg =>
+           ok (Right arg, subst (Erased fc Placeholder) cod)
 
-isErasedTerm : LocalEnv vars -> Term vars -> Bool
-isErasedTerm _ (Erased _ _)          = True
-isErasedTerm _ (TType _ _)           = True
-isErasedTerm lenv (Local _ _ idx p)  = case lookupLocal idx lenv p of VErased => True; VStatic _ => True; _ => False
-isErasedTerm _ _                     = False
-
-applyOneClos : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Nat -> Term vars ->
-               FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyOneClos cb fc lenv curUid cid a b0 =
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [argTy] =>
-      bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-      bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
-        ok (nextUid, h.retTy, b2)
-    _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
-                  "ensure higher-order applications are monomorphic")
-
-partitionPolyArgs : FC -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
-                    LowerM (List (Either ClosedTerm Ty), List (Term vars, Ty), ClosedTerm, List (Term vars))
-partitionPolyArgs _ rawTy [] _ = ok ([], [], rawTy, [])
-partitionPolyArgs fc rawTy (a :: as) lenv = do
-  ty <- normaliseHead rawTy
-  case ty of
-    Bind _ _ (Pi _ rig _ dom) cod =>
-      let ph = Erased fc Placeholder in
-      if isErased rig
-        then do
-          sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-          bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
-            ok (Left sArg :: sp, rts, ret, ex)
-        else bindL (isPolyPi dom) $ \dp =>
-             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
-               hasRt <- if stat then hasRuntimeArg lenv a else pure True
-               if stat && not hasRt
-                 then do
-                   sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                   bindL (partitionPolyArgs fc (subst sArg cod) as lenv) $ \(sp, rts, ret, ex) =>
-                     ok (Left sArg :: sp, rts, ret, ex)
-                 else bindL (lowerTypeTerm fc dom) $ \domTy =>
-                      bindL (partitionPolyArgs fc (subst ph cod) as lenv) $ \(sp, rts, ret, ex) =>
-                        ok (Right domTy :: sp, (a, domTy) :: rts, ret, ex)
-    _ => ok ([], [], ty, a :: as)
+invalidApplication : FC -> Ty -> Core (Either FrontErr a)
+invalidApplication fc t = failE (refuse RefType fc ("unexpected application of " ++ show t)
+                             "supply exactly the parameters of the function or closure")
 
 public export
-applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> Maybe ClosedTerm ->
+applyClosureArgs : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty ->
                    List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyClosureArgs _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
-applyClosureArgs cb fc lenv curUid curTy@(TSum sid) _ args@(_ :: _) b0 = do
+applyClosureArgs _ _ _ curUid curTy [] b = ok (curUid, curTy, b)
+applyClosureArgs cb fc lenv curUid curTy@(TSum sid) (a :: rest) b0 = do
   st <- get LSt
   case lookup (cast sid) st.polyTys of
-    Nothing     => ok (curUid, curTy, b0)
+    Nothing     => invalidApplication fc curTy
     Just polyTy =>
-      bindL (partitionPolyArgs fc polyTy args lenv) $ \(argSpecs, rtExprs, remRetTy, extraArgs) =>
+      bindL (polyArgument fc polyTy a lenv) $ \(arg, remRetTy) =>
       bindL (lowerTypeTerm fc remRetTy) $ \retTy => do
         st1 <- get LSt
-        let key = (sid, map (either (Left . termKey) Right) argSpecs, retTy)
+        let key : ApplyKey
+            key = (sid, either (Left . termKey) (\(t,m) => Right (t, ownershipCode m)) arg, retTy)
         site <- case SortedMap.lookup key st1.polySites of
           Just s  => pure s
           Nothing => do
             let fnIdx = st1.nextFn
                 nm    = "__idris_poly_apply_" ++ show sid ++ "__f" ++ show fnIdx
-                s     = MkPolyApplySite fnIdx nm sid fc argSpecs retTy 0
+                params = (TSum sid, Owned) :: either (const []) singleton arg
+                s     = MkPolyApplySite (MkFnInfo fnIdx nm params retTy) sid fc (map fst arg) 0
             put LSt ({ nextFn := S fnIdx, polySites $= insert key s } st1)
             pure s
-        bindL (lowerExprListH cb fc lenv rtExprs b0) $ \(rtUids, b1) =>
-          let (resUid, b2) = emitCall site.paFnIdx site.paName retTy (curUid :: rtUids) b1 in
-          if isNil extraArgs then ok (resUid, retTy, b2)
-          else applyClosureArgs cb fc lenv resUid retTy (Just remRetTy) extraArgs b2
-applyClosureArgs cb fc lenv curUid curTy (Just rawRet) (a :: as) b0 = do
-  retTy0 <- normaliseHead rawRet
-  case retTy0 of
-    Bind _ _ (Pi _ rig _ dom) cod =>
-      if isErased rig
-        then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                applyClosureArgs cb fc lenv curUid curTy (Just (subst sArg cod)) as b0
-        else bindL (isPolyPi dom) $ \dp =>
-             bindL (if dp then ok False else isStaticDomain dom) $ \stat => do
-               hasRt <- hasRuntimeArg lenv a
-               if stat && not hasRt
-                 then do sArg <- normaliseTypeTerm (substStaticEnv lenv a)
-                         applyClosureArgs cb fc lenv curUid curTy (Just (subst sArg cod)) as b0
-                 else step (Just (subst (Erased fc Placeholder) cod))
-    _ => step Nothing
-  where
-    step : Maybe ClosedTerm -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
-    step nextRet = case curTy of
-      TClosure cid => bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
-                        applyClosureArgs cb fc lenv nu rt nextRet as b1
-      _            => applyClosureArgs cb fc lenv curUid curTy nextRet as b0
-applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing (a :: as) b0 =
-  bindL (closArity fc (TClosure cid)) $ \cAr =>
-  bindL (requireClosHandle fc cid) $ \h => case h.argTys of
-    [argTy] =>
-      if isErasedTerm lenv a && (argTy /= TUnit || length (a :: as) > cAr)
-        then applyClosureArgs cb fc lenv curUid (TClosure cid) Nothing as b0
-        else bindL (cb.cbLowerExpr fc lenv a argTy b0) $ \(aUid, b1) =>
-             bindL (emitApplyHandleM fc h curUid [aUid] b1) $ \(nextUid, b2) =>
-               applyClosureArgs cb fc lenv nextUid h.retTy Nothing as b2
-    _ => failE (refuse RefUnsupported fc "closure signature arity mismatch in application"
-                  "ensure higher-order applications are monomorphic")
-applyClosureArgs _ _ _ curUid curTy Nothing (_ :: _) b0 = ok (curUid, curTy, b0)
+        let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
+            apply xs b = bindL (pure (emitCall (fcToLoc fc) site.function (curUid :: xs) b)) $ \(u, next) =>
+                           applyClosureArgs cb fc lenv u retTy rest next
+        case arg of
+          Left _ => apply [] b0
+          Right (dom, _) => bindL (cb.cbLowerExpr fc lenv a dom b0) $ \(u, next) => apply [u] next
+applyClosureArgs cb fc lenv uid ty@(TClosure cid) (a :: rest) b =
+  bindL (requireClosHandle fc cid) $ \h =>
+    let apply : List UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, Ty, FnBuilder))
+        apply xs start = bindL (emitApplyHandleM fc h uid xs start) $ \(next, done) =>
+                           applyClosureArgs cb fc lenv next h.retTy rest done
+    in case h.closBinder of
+      ErasedBinder => apply [] b
+      RuntimeBinder dom _ => bindL (cb.cbLowerExpr fc lenv a dom b) $ \(u, next) => apply [u] next
+applyClosureArgs _ fc _ _ ty (_ :: _) _ = invalidApplication fc ty
 
-public export
-applyClosureMasked : LowerCallbacks -> FC -> LocalEnv vars -> UOpId -> Ty -> List Bool ->
-                     List (Term vars) -> FnBuilder -> LowerM (UOpId, Ty, FnBuilder)
-applyClosureMasked _ _ _ curUid curTy _ [] b = ok (curUid, curTy, b)
-applyClosureMasked cb fc lenv curUid curTy [] args b = applyClosureArgs cb fc lenv curUid curTy Nothing args b
-applyClosureMasked cb fc lenv curUid curTy (True :: ms) (_ :: as) b =
-  applyClosureMasked cb fc lenv curUid curTy ms as b
-applyClosureMasked cb fc lenv curUid (TClosure cid) (False :: ms) (a :: as) b0 =
-  bindL (applyOneClos cb fc lenv curUid cid a b0) $ \(nu, rt, b1) =>
-    applyClosureMasked cb fc lenv nu rt ms as b1
-applyClosureMasked _ _ _ curUid curTy (False :: _) (_ :: _) b0 = ok (curUid, curTy, b0)
-
-public export
-lowerDataCon : LowerCallbacks -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
-               Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
-  fullN <- toFullNames dconName
+-- Classify once before a possible union injection. The same declaration
+-- and argument vector determine the inner representation.
+lowerNamedCon : LowerCallbacks -> FC -> (name : Name) -> (kind : Maybe KnownDataCon) ->
+                (0 origin : classifyDataCon name = kind) -> Int -> Nat ->
+                List (Term vars) -> LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
   let emitConstCoerce : ConstVal -> Ty -> Core (Either FrontErr (UOpId, FnBuilder))
       emitConstCoerce cv ty = let (u, b1) = emitConst cv b0 in coerceUnionVal fc u ty expTy b1
       succOf : Term vars -> Core (Either FrontErr (UOpId, FnBuilder))
       succOf nTm = bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-        let (one, b2) = emitConst (CBig 1) b1; (res, b3) = emitCoreExt symBigAdd [nU, one] b2
-        in coerceUnionVal fc res TBig expTy b3
+        let (one, b2) = emitConst (CBig 1) b1 in
+        bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [nU, one] b2)) $ \(res, b3) =>
+          coerceUnionVal fc res TBig expTy b3
       partialCtor : Core (Either FrontErr (UOpId, FnBuilder))
       partialCtor = lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
-  case classifyDataCon fullN of
+  case kind of
     Just DCMkUnit  => emitConstCoerce CUnit TUnit
     Just DCFalse   => emitConstCoerce (CBool False) TBool
     Just DCTrue    => emitConstCoerce (CBool True) TBool
@@ -270,7 +200,10 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
     Just DCFZ      => emitConstCoerce (CBig 0) TBig
     Just DCS       => case args of [nTm] => succOf nTm; _ => partialCtor
     Just DCFS      => case args of [_, nTm] => succOf nTm; _ => partialCtor
-    Just DCMkIORes => case args of [_, valTm, _] => cb.cbLowerExpr fc lenv valTm expTy b0; _ => partialCtor
+    Just DCMkIORes => case args of
+      [_, value, world] => lowerWithIOVect cb fc lenv [(value, expTy)] [world] expTy
+                             (\xs, done => Right (head xs, done)) b0
+      _ => partialCtor
     Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => partialCtor
     _ => if length args < arity then partialCtor
          else case expTy of
@@ -287,8 +220,8 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                        bindL (lowerTypeTerm fc result) $ \innerTy =>
                          case (innerTy, unionMember innerTy sinfo) of
                            (TSum _, Just uci) =>
-                             bindL (lowerDataCon cb fc dconName tag arity args lenv innerTy b0) $ \(innerU, b1) =>
-                               ok (emitCon sid uci.ctorId [innerU] b1)
+                             bindL (lowerNamedCon cb fc fullN kind origin tag arity args lenv innerTy b0) $ \(innerU, b1) =>
+                               pure (emitCon (fcToLoc fc) uci [innerU] b1)
                            _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
                                         "ensure the constructor has a concrete result type")
                    else case find (\ci => ci.ctorName == fullN && not ci.isImpossible) sinfo.ctors of
@@ -297,7 +230,7 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
                          | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
                                         "check the constructor arguments and erased parameters")
                        bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
-                         ok (emitCon sid ci.ctorId fUids b1)
+                         pure (emitCon (fcToLoc fc) ci fUids b1)
                      Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
                                          "check constructor declaration and type arguments")
            TUnit => do
@@ -305,83 +238,189 @@ lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
              case !(lookupCtxtExact fullN defs.gamma) of
                Just cdef =>
                  bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, rtTerms, _) =>
-                 bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(_, b1) =>
+                 bindL (lowerRtArgList cb fc rtTerms b0) $ \(_, b1) =>
                    ok (emitConst CUnit b1)
-               Nothing => ok (emitConst CUnit b0)
+               Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN)
+                                    "import its declaration so every live argument can be evaluated")
            _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
                              "ensure constructor applications have concrete algebraic data types")
+
+-- Removing the token from the representation still schedules the
+-- expression that produces it, including when the payload is unused.
+total
+0 receiptOrder : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                 {auto ls : Ref LSt LowerState} ->
+                 (cb : LowerCallbacks) -> (fc : FC) -> (name : Name) ->
+                 (0 isReceipt : classifyDataCon name = Just DCMkIORes) -> (tag : Int) -> (arity : Nat) ->
+                 (a, value, world : Term vs) -> (env : LocalEnv vs) -> (ty : Ty) -> (b : FnBuilder) ->
+                 lowerNamedCon cb fc name (Just DCMkIORes) isReceipt tag arity [a, value, world] env ty b =
+                 lowerWithIOVect cb fc env [(value,ty)] [world] ty (\xs, done => Right (head xs, done)) b
+receiptOrder _ _ _ _ _ _ _ _ _ _ _ _ = Refl
+
+public export
+lowerDataCon : LowerCallbacks -> FC -> Name -> Int -> Nat -> List (Term vars) -> LocalEnv vars ->
+               Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
+lowerDataCon cb fc dconName tag arity args lenv expTy b0 = do
+  fullN <- toFullNames dconName
+  lowerNamedCon cb fc fullN (classifyDataCon fullN) Refl tag arity args lenv expTy b0
+
+
+-- Evaluate the declared operand even when the result is discarded.
+-- Additional actuals apply only to the computed result, in source order.
+suppliedResult : LowerCallbacks -> FC -> LocalEnv vars ->
+                 (Term vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)) ->
+                 Term vars -> Term vars -> List (Term vars) -> Ty -> FnBuilder ->
+                 LowerM (UOpId, FnBuilder)
+suppliedResult cb fc lenv evaluate tyTm value extra expTy b0 =
+  bindL (lowerTypeTerm fc (substStaticEnv lenv tyTm)) $ \source =>
+  bindL (evaluate value source b0) $ \(u, paid) =>
+  bindL (applyClosureArgs cb fc lenv u source extra paid) $ \(v, ty, done) =>
+    coerceUnionVal fc v ty expTy done
 
 lowerPrimApp : LowerCallbacks -> FC -> Name -> {arity : Nat} -> PrimFn arity -> List (Term vars) ->
                LocalEnv vars -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 lowerPrimApp cb fc fullN {arity} pfn args lenv expTy b0 = case pfn of
   BelieveMe => do
     st <- get LSt
-    if isUserSite st.userMods st.inUserCode fc
+    if isUserSite st.userMods st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
       then failE (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset" "remove believe_me from the program")
-      else if expTy == TUnit then ok (emitConst CUnit b0)
-      else case reverse args of (v :: _) => cb.cbLowerExpr fc lenv v expTy b0; [] => ok (emitConst CUnit b0)
+      else case args of
+        sourceTm :: _ :: value :: extra =>
+          suppliedResult cb fc lenv (cb.cbLowerExpr fc lenv) sourceTm value extra expTy b0
+        _ => lowerPartialApp cb fc Func fullN arity args lenv expTy b0
   Crash => failE (refuse RefUnsupported fc "prim__crash in non-tail position" "place prim__crash in tail position")
   _ => if length args < arity
          then lowerPartialApp cb fc Func fullN arity args lenv expTy b0
          else bindL (lowerExprListH cb fc lenv (zip args (primArgTys pfn)) b0) $ \(aUids, b1) =>
                 bindL (pure (lowerPrimValue fc pfn aUids b1)) $ \(u, b2) =>
-                  coerceUnionVal fc u (fromMaybe expTy (tyOfNode b2 u)) expTy b2
+                bindL (pure (operandTy (fcToLoc fc) b2 u)) $ \ty =>
+                  coerceUnionVal fc u ty expTy b2
 
--- Match the elaborated declaration, including its World binder. An
--- external name on its own never authorizes a calling convention.
-rustType : {auto c : Ref Ctxt Defs} -> Ty -> ClosedTerm -> Core Bool
-rustType expected raw = do
+-- The checker remembers which TTC actually supplied a module. A package
+-- earlier on the search path can declare the same name and telescope.
+export total
+rustBuildDir : String -> String -> String
+rustBuildDir build digest = build </> "rust" </> digest
+
+rustOrigin : {auto c : Ref Ctxt Defs} -> GlobalDef -> RustLeaf -> Core Bool
+rustOrigin def leaf = do
+  let NS ns (UN (Basic prim)) = def.fullname | _ => pure False
+  let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
+  True <- pure (nsAsModuleIdent ns == source) | False => pure False
+  Right (MkCheckedFile (OnDisk _) (InPackage pkg) _) <- nsToPath def.location source
+    | _ => pure False
+  dirs <- getDirs
+  pure (pkg.dir == (rustBuildDir dirs.build_dir leaf.contractDigest </> "ttc") &&
+        leaf.primitive == pkg.name ++ ".Internal.Native." ++ prim.text)
+
+-- Int and Int64 share a machine representation. Process services declare
+-- Int and generated Rust transports declare Int64, including each extent.
+ioType : {auto c : Ref Ctxt Defs} -> PrimType -> Ty -> ClosedTerm -> Core Bool
+ioType word expected raw = do
   case !(normaliseHead raw) of
-    PrimVal _ (PrT pt) => pure (expected /= TUnit && primTypeToTy pt == expected)
+    PrimVal _ (PrT pt) => pure (if expected == ti64 then pt == word
+                                else expected /= TUnit && primTypeToTy pt == expected)
     Ref _ (TyCon _) n => do
       let cls = classifyTyConName !(toFullNames n)
       pure ((expected == TBuffer && cls == Just STBuffer) || (expected == TUnit && cls == Just STUnit))
     _ => pure False
 
-rustSignature : {auto c : Ref Ctxt Defs} -> List Ty -> Ty -> ClosedTerm -> Core Bool
-rustSignature tys ret raw = do
-  Bind fc _ (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure False
-  let rest = subst (Erased fc Placeholder) cod
+ioResult : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> ClosedTerm -> Core (Maybe ClosedTerm)
+ioResult word tys raw = do
+  Bind _ _ (Pi _ rig Explicit dom) cod <- normaliseHead raw | _ => pure Nothing
+  let Just rest = shrink cod (Drop Refl) | _ => pure Nothing
   case tys of
-    t :: ts => if not (isErased rig) && !(rustType t dom)
-                 then rustSignature ts ret rest else pure False
+    t :: ts => if rig == top && !(ioType word t dom)
+                 then ioResult word ts rest else pure Nothing
     [] => do
-      PrimVal _ (PrT WorldType) <- normaliseHead dom | _ => pure False
-      let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure False
-      if classifyTyConName !(toFullNames io) == Just STIORes then rustType ret inner else pure False
+      True <- pure (isLinear rig) | False => pure Nothing
+      PrimVal _ (PrT WorldType) <- normaliseHead dom | _ => pure Nothing
+      let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure Nothing
+      pure (if classifyTyConName !(toFullNames io) == Just STIORes then Just inner else Nothing)
+
+ioSignature : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> Ty -> ClosedTerm -> Core Bool
+ioSignature word tys ret raw = do
+  Just inner <- ioResult word tys raw | Nothing => pure False
+  ioType word ret inner
+
+-- Never adapt an arbitrary action by its type. Only a direct primitive
+-- application under the checked coercion wrapper can end in EXIT.
+exitOperand : {auto c : Ref Ctxt Defs} -> Name -> LocalEnv vars -> List (Term vars) ->
+              Core (Maybe (FC, Name, Term vars))
+exitOperand fn env [target, source, App loc (Ref _ Func prim) code] = do
+  name <- toFullNames prim
+  Just (FnHook HookExit) <- pure (classifyKnownFn name) | _ => pure Nothing
+  defs <- get Ctxt
+  Just def <- lookupCtxtExact name defs.gamma | Nothing => pure Nothing
+  let ForeignDef _ _ = def.definition | _ => pure Nothing
+  True <- ioSignature IntType [ti64] TUnit def.type | _ => pure Nothing
+  True <- ioSignature IntType [] TUnit (substStaticEnv env source) | _ => pure Nothing
+  Just _ <- ioResult IntType [] (substStaticEnv env target) | _ => pure Nothing
+  Just wrapper <- lookupCtxtExact fn defs.gamma | Nothing => pure Nothing
+  let PMDef _ [_,_,_] body = wrapper.definition | _ => pure Nothing
+  walkTree body $ \leaf, tree => case tree of
+    STerm _ rhs => do
+      let (Ref _ Func p, [Local _ _ 1 _, Local _ _ 0 _, Local _ _ 2 _]) = unwindApp !(leafTerm leaf rhs)
+        | _ => pure Nothing
+      Just (Builtin BelieveMe) <- lookupDefExact !(toFullNames p) defs.gamma | _ => pure Nothing
+      pure (Just (loc, name, code))
+    _ => pure Nothing
+exitOperand _ _ _ = pure Nothing
 
 -- A prefix view can be shorter than the allocation. Pass precisely the
 -- witnessed extent after checking the empty range at that offset.
-rustArgs : Nat -> Loc -> List Ty -> List UOpId -> FnBuilder -> (List UOpId, FnBuilder)
-rustArgs sid loc (TBuffer :: _ :: ts) (buf :: n :: us) b =
-  let (zero, b1) = emitConst (CBits W64 Signed 0) b
-      (raw, checked, b2) = bufCheckRange sid loc buf n zero b1
-      (tail, b3) = rustArgs sid loc ts us b2
-  in (raw :: checked :: tail, b3)
-rustArgs sid loc (_ :: ts) (u :: us) b =
-  let (tail, b1) = rustArgs sid loc ts us b in (u :: tail, b1)
-rustArgs _ _ _ _ b = ([], b)
+rustArgs : Loc -> List Ty -> List UOpId -> FnBuilder -> Either FrontErr (List UOpId, FnBuilder)
+rustArgs loc (TBuffer :: TInt W64 Signed :: ts) (buf :: n :: us) b = do
+  (checked, b2) <- if establishedPrefix b buf n then Right (n, b)
+                     else let (zero, b1) = emitConst (CBits W64 Signed 0) b in
+                            bufCheckRange loc buf n zero b1
+  (tail, b3) <- rustArgs loc ts us b2
+  Right (buf :: checked :: tail, b3)
+rustArgs loc (TBuffer :: _) _ _ =
+  Left (ErrDiag (MkDiag RefForeign "missing Rust buffer extent" loc "supply a buffer followed by its Int64 length"))
+rustArgs loc (_ :: ts) (u :: us) b = do
+  (tail, b1) <- rustArgs loc ts us b
+  Right (u :: tail, b1)
+rustArgs _ [] [] b = Right ([], b)
+rustArgs loc _ _ _ =
+  Left (ErrDiag (MkDiag RefForeign "unexpected Rust operand count" loc "use the declared import arity"))
 
 export
-lowerRust : LowerCallbacks -> FC -> Name -> ClosedTerm -> List (Term vars) -> LocalEnv vars ->
+lowerRust : LowerCallbacks -> FC -> GlobalDef -> List (Term vars) -> LocalEnv vars ->
             Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerRust cb fc name decl args lenv expTy b = do
+lowerRust cb fc decl args lenv expTy b = do
   st <- get LSt
-  Just leaf <- pure (find (\op => op.primitive == show name) st.rustImports)
-    | Nothing => failE (refuse RefForeign fc ("extern function " ++ show name ++ " is forbidden")
+  let name = show decl.fullname
+  Just leaf <- pure (resolvePrimitive st.rustImports name)
+    | Nothing => failE (refuse RefForeign fc ("extern function " ++ name ++ " is forbidden")
                           "use a generated Rust import with --rust-package")
-  let n = length leaf.operands
-      world = length args == S n
-  matches <- rustSignature leaf.operands leaf.result decl
-  if not matches || (length args /= n && not world) || (world && expTy /= leaf.result)
-    then failE (refuse RefForeign fc ("Rust signature mismatch for " ++ show name)
-                 "use the generated primitive at its declared type and arity")
-    else bindL (if elem TBuffer leaf.operands then ensureBufSumId else ok 0) $ \sid =>
-      let tys = map (\t => if t == TBuffer then TSum sid else t) leaf.operands
-          emit = \us, builder =>
-            let (actual, next) = rustArgs sid (crashLoc st fc) leaf.operands us builder
-            in emitExtCall rustImportId leaf.callKey leaf.result actual next
-      in lowerWithIOList cb fc lenv (zip args tys) world expTy emit b
+  True <- rustOrigin decl leaf
+    | False => failE (refuse RefForeign fc ("Rust binding origin mismatch for " ++ name)
+                        "import the generated module from the selected Rust package")
+  let types = leaf.operands
+      result = leaf.result
+      n = length types
+      mismatch = failE (refuse RefForeign fc ("Rust signature mismatch for " ++ name)
+                           "use the generated primitive at its declared type and arity")
+  let ExternDef arity = decl.definition | _ => mismatch
+  True <- pure (arity == S n) | False => mismatch
+  True <- ioSignature Int64Type types result decl.type | False => mismatch
+  let Saturated typed extra _ _ = supplied types args
+    | PartialArgs _ => lowerPartialApp cb fc Func decl.fullname n args lenv expTy b
+  let loc = crashLoc st fc
+      emit = \us, builder => do
+        (actual, next) <- rustArgs loc types us builder
+        emitImport loc st.rustImports leaf actual next
+  -- A PrimIO value captures its arguments now and invokes the leaf
+  -- inside the action. A supplied World is evaluated last, even though
+  -- the calling convention omits its representation.
+  case (extra, expTy) of
+    ([], TClosure cid) => bindL (requireClosHandle fc cid) $ \h =>
+      if h.closBinder == RuntimeBinder TUnit Owned && h.retTy == result
+        then lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b
+        else mismatch
+    ([_], _) => if expTy == result then lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b else mismatch
+    _ => mismatch
 
 -- Only the two declared process services can cross this boundary. A
 -- same-named Idris function remains an ordinary definition.
@@ -392,7 +431,7 @@ lowerForeign cb fc name conventions decl args lenv expTy b = do
   let Just sym = service name | _ => forbidden
   let abi = builtinExtSym sym
   let tys = map fst abi.params
-  if elem ("idris-llvm:" ++ abi.name) conventions && !(rustSignature tys abi.ret decl)
+  if elem ("idris-llvm:" ++ abi.name) conventions && !(ioSignature IntType tys abi.ret decl)
     then lowerExternalHook cb fc (HookDirectRt sym) name args lenv expTy b
     else forbidden
   where
@@ -418,7 +457,29 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
   let userLoc = pickCallFc st callFc refFc
       fc      = if refFc == EmptyFC then callFc else refFc
   case classifyKnownFn fullN of
-    Just (FnHook hook) => lowerExternalHook cb (if hookUsesRefFc hook then fc else userLoc) hook fullN args lenv expTy b0
+    -- A trusted wrapper is an ordinary definition. Its result can be a
+    -- function, and the last actual can belong to that returned function.
+    Just FnCoercion =>
+      if isUserSite st.userMods st.activeFn.inUserCode fc || st.activeFn.inDecEqCore
+        then failE (refuse RefEscapeHatch fc ("escape hatch " ++ show fullN ++ " is forbidden in the strict subset")
+                      "remove unchecked casts and linearity overrides")
+        else case (expTy, !(exitOperand fullN lenv args)) of
+          (TClosure _, Just (loc, name, code)) => lowerExternalHook cb loc HookExit name [code] lenv expTy b0
+          _ => dispatchRegular fullN fc
+    Just FnAssertion =>
+      if isUserSite st.userMods st.activeFn.inUserCode fc
+        then failE (refuse RefEscapeHatch fc (show fullN ++ " is forbidden in user code")
+                      ("prove termination structurally instead of using " ++ show fullN))
+        else dispatchRegular fullN fc
+    Just FnUnsafePerformIO =>
+      if isUserSite st.userMods st.activeFn.inUserCode fc
+        then failE (refuse RefLibrary fc "PrimIO.unsafePerformIO is forbidden in the strict subset"
+                      "keep IO actions inside IO instead of escaping with unsafePerformIO")
+        else case args of
+          tyTm :: act :: extra =>
+            suppliedResult cb fc lenv (cb.cbLowerExecIO fc lenv) tyTm act extra expTy b0
+          _ => lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
+    Just (FnHook hook) => lowerExternalHook cb userLoc hook fullN args lenv expTy b0
     Just (FnDecEq dk)  => bindL (tryLowerNatDecEq cb userLoc dk fullN args lenv expTy b0) $ \case
                             Just r  => ok r
                             Nothing => dispatchRegular fullN userLoc
@@ -432,7 +493,7 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
       case gdef.definition of
         Builtin pfn    => lowerPrimApp cb fc fullN pfn args lenv expTy b0
         ForeignDef _ cs => lowerForeign cb fc fullN cs gdef.type args lenv expTy b0
-        ExternDef _    => lowerRust cb fc fullN gdef.type args lenv expTy b0
+        ExternDef _    => lowerRust cb fc gdef args lenv expTy b0
         PMDef _ pmArgs _ =>
           let ar = length pmArgs in
           if length args < ar
@@ -442,29 +503,29 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                   rwTargetTy : RewriteKind -> ClosedTerm -> ClosedTerm
                   rwTargetTy RwImpl    fallback = case callArgs of (_ :: xTm :: _ :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv xTm); _ => fallback
                   rwTargetTy RwReplace fallback = case callArgs of (_ :: _ :: yTm :: pTm :: _ :: _ :: _) => App fc (substStaticEnv lenv pTm) (substStaticEnv lenv yTm); _ => fallback
-                  callMono : Maybe RewriteKind -> List StaticArg -> List (RtArg vars) -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
+                  callMono : Maybe RewriteKind -> List StaticArg -> List RtArg -> ClosedTerm -> Core (Either FrontErr (UOpId, FnBuilder))
                   callMono mUntrustedRw sArgs rtTerms retT =
                     bindL (cb.cbEnsureFn fc fullN sArgs lenv callArgs) $ \fnInfo =>
-                    bindL (lowerRtArgList cb fc lenv rtTerms b0) $ \(aUids, raw) => do
+                    bindL (lowerRtArgList cb fc rtTerms b0) $ \(aUids, raw) => do
                       b1 <- case mUntrustedRw of
                               Just _ => do
                                 st <- get LSt
                                 pure (if fnInfo.retTy /= TBig && isUserFC st.userMods fc
                                         then rememberResult (Transport (fcToLoc fc)) raw else raw)
                               Nothing => noteTransport gdef callArgs lenv raw
-                      let (resUid, b2) = emitCall fnInfo.fnIdx fnInfo.mangledName fnInfo.retTy aUids b1
-                          checked = case mUntrustedRw of
+                      Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids b1) | Left err => failE err
+                      let checked = case mUntrustedRw of
                                       Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
                                       Nothing  => ok (resUid, b2)
                       bindL checked $ \(chkUid, b3) =>
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
-                           else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy (Just retT) extraArgs b3) $ \(appUid, appTy, b4) =>
+                           else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy extraArgs b3) $ \(appUid, appTy, b4) =>
                                   coerceUnionVal fc appUid appTy expTy b4
               in do
                 mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
-                bindL (partitionCallArgs fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
-                  if isNil rtTerms && not (isNil extraArgs)
-                    then case !(tryUnfoldStaticApp fc fullN callArgs lenv) of
+                bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
+                  if not (isNil extraArgs)
+                    then case !(tryUnfoldStaticApp gdef rtTerms callArgs lenv) of
                            Just unfolded => cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0
                            Nothing       => callMono mUntrustedRw sArgs rtTerms retT
                     else callMono mUntrustedRw sArgs rtTerms retT

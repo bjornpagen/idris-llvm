@@ -23,6 +23,7 @@ import Data.String
 import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
+import Front.Prims.Types
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -33,21 +34,10 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
 %default covering
-
-public export
-record CtorInfo where
-  constructor MkCtorInfo
-  ctorName     : Name
-  ctorId       : Nat
-  arity        : Nat
-  erasedPos    : List Bool
-  fieldTys     : List Ty
-  isImpossible : Bool
 
 public export
 record SumInfo where
@@ -56,14 +46,6 @@ record SumInfo where
   tyName  : Name
   ctors   : List CtorInfo
   isUnion : Bool
-
-public export
-record FnInfo where
-  constructor MkFnInfo
-  fnIdx       : Nat
-  mangledName : String
-  paramTys    : List (Ty, OwnershipMode)
-  retTy       : Ty
 
 ||| Explicit lifecycle state of a specialized or synthetic function entry.
 ||| Pending entries let recursive calls bind to the registered signature without
@@ -77,6 +59,7 @@ data SpecStatus
 public export
 data StaticArg
   = SAErased
+  | SAUnbound
   | SARuntime (Maybe ClosedTerm)
   | SAStatic ClosedTerm
   | SACap ClosedTerm (List Ty)
@@ -91,6 +74,7 @@ Operand = (String, List Ty, List KeyNode)
 public export
 operand : StaticArg -> Operand
 operand SAErased = ("erased", [], [])
+operand SAUnbound = ("unbound", [], [])
 operand (SARuntime Nothing) = ("runtime", [], [])
 operand (SARuntime (Just t)) = ("singleton", [], termKey t)
 operand (SAStatic t) = ("static", [], termKey t)
@@ -129,7 +113,7 @@ SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
 
 public export
 ApplyKey : Type
-ApplyKey = (Nat, List (Either (List KeyNode) Ty), Ty)
+ApplyKey = (Nat, Either (List KeyNode) (Ty, Bits8), Ty)
 
 export
 lookupSpec : SpecKey -> Specializations -> Maybe SpecStatus
@@ -144,28 +128,26 @@ putSpec (n, key) status table =
 public export
 data ParamClass
   = PStatic ClosedTerm
+  | PUnbound
   | PStaticCap ClosedTerm (List Ty)
   | PErased
-  | PRuntime Ty OwnershipMode (List Bool) (Maybe ClosedTerm)
+  | PRuntime Ty OwnershipMode (Maybe ClosedTerm)
 
 public export
 record PolyMember where
   constructor MkPolyMember
-  pmCtorId : Nat
+  pmCtor   : CtorInfo
   pmCapTm  : ClosedTerm
   pmCapKey : List KeyNode
-  pmCapTys : List Ty
   pmFc     : FC
 
 public export
 record PolyApplySite where
   constructor MkPolyApplySite
-  paFnIdx    : Nat
-  paName     : String
+  function   : FnInfo
   paPolySid  : Nat
   paFc       : FC
-  paArgSpecs : List (Either ClosedTerm Ty)
-  paRetTy    : Ty
+  paArgument : Either ClosedTerm Ty
   paDoneCnt  : Nat
 
 public export
@@ -179,6 +161,18 @@ record ArgGrowth where
 public export
 SpecStack : Type
 SpecStack = NameMap (List (List ArgGrowth))
+
+-- Pattern matching and primitive admission consult the same lexical
+-- function, whether it is named or exposed inside a selector.
+public export
+record FnScope where
+  constructor MkFnScope
+  inUserCode  : Bool
+  inDecEqCore : Bool
+  userCallFc  : Maybe FC
+  inCovering  : Bool
+  curFnTy     : Maybe ClosedTerm
+  curFnArity  : Nat
 
 public export
 record LowerState where
@@ -195,21 +189,15 @@ record LowerState where
   fnGraphs    : IntMap FnGraph
   specStack   : SpecStack
   userMods    : List ModuleIdent
-  inUserCode  : Bool
-  inDecEqCore : Bool
-  bufSumId    : Maybe Nat
+  activeFn    : FnScope
   relParamMap : SortedMap RelevanceKey NatSet
   trustedMap  : NameMap Bool
-  userCallFc  : Maybe FC
-  inCovering  : Bool
-  traceLower       : Bool
-  curFnTy          : Maybe ClosedTerm
-  curFnArity       : Nat
+  traceLower  : Bool
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
-  premiseSites     : Sites
-  rustImports      : List RustLeaf
+  premiseSites     : IntMap Sites
+  rustImports      : RustRegistry
 
 public export
 data LSt : Type where
@@ -256,13 +244,6 @@ finishRootM end = case finishRoot end of
   Right fg => ok fg
   Left err => failE (ErrIO ("internal builder error: " ++ show err))
 
-||| Declared parameter ownership forwarded from Idris QTT multiplicity:
-||| quantity-1 (`isLinear`) on a managed type becomes `Unique`; unmanaged
-||| scalars (such as `%World`/`TUnit`) and unrestricted parameters are `Owned`.
-public export total
-paramOwnership : RigCount -> Ty -> OwnershipMode
-paramOwnership rig ty = if isLinear rig && isManagedTy ty then Unique else Owned
-
 public export
 emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
 emitApplyHandleM fc h clos args b = case emitApplyHandle h clos args b of
@@ -281,6 +262,7 @@ mangleIdent s = pack (map (\c => if isAlphaNum c || c == '_' then c else '_') (u
 public export total
 staticArgSize : StaticArg -> Nat
 staticArgSize SAErased      = 0
+staticArgSize SAUnbound     = 0
 staticArgSize (SARuntime _) = 0
 staticArgSize (SAStatic tm) = termSize tm
 staticArgSize (SACap tm _)  = termSize tm
@@ -343,12 +325,16 @@ unfoldPiSpine env tm = do
     _ => pure t
 
 public export
-normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
-normaliseFullTerm tm = do
+normaliseIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+normaliseIn env tm = do
   defs <- get Ctxt
   tmR <- toResolvedNames tm
-  v <- nfOpts withAll defs Env.empty tmR
-  quote (clearDefs defs) Env.empty v >>= toFullNames
+  v <- nfOpts withAll defs env tmR
+  quote (clearDefs defs) env v >>= toFullNames
+
+public export
+normaliseFullTerm : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm
+normaliseFullTerm = normaliseIn Env.empty
 
 ||| Normalise a closed type term and unfold a stuck `Func` head when present.
 public export
@@ -362,12 +348,12 @@ normaliseHead rawTy = do
     Ref _ Func _ => normaliseFullTerm ty0
     _            => pure ty0
 
-||| Mint or retrieve the verified closure family handle for `(argParams, retTy)`.
+||| Mint or retrieve the family for one source binder and its result.
 public export
-ensureClosHandle : List (Ty, OwnershipMode) -> Ty -> LowerM ClosHandle
-ensureClosHandle argParams retTy = do
+ensureClosHandle : ClosBinder -> Ty -> LowerM ClosHandle
+ensureClosHandle arg retTy = do
   st <- get LSt
-  let (h, tbl') = mintClosHandle argParams retTy st.closTable
+  let (h, tbl') = mintClosHandle arg retTy st.closTable
   put LSt ({ closTable := tbl' } st)
   ok h
 
@@ -385,24 +371,16 @@ public export
 lookupSumInfo : Nat -> LowerM (Maybe SumInfo)
 lookupSumInfo sid = ok . lookup (cast sid) . (.sumInfos) =<< get LSt
 
+public export total
+requireCtor : Loc -> IntMap SumInfo -> Nat -> Nat -> Either FrontErr CtorInfo
+requireCtor loc sums sid cid = case lookup (cast sid) sums >>= Data.List.find (\ci => ci.ctorId == cid) . (.ctors) of
+  Just ci => Right ci
+  Nothing => Left (ErrDiag (MkDiag RefType ("missing constructor " ++ show cid ++ " of sum#" ++ show sid)
+                             loc "check the generated constructor layout"))
+
 public export
 mkNS : {auto c : Ref Ctxt Defs} -> List String -> Core Namespace
 mkNS segs = unsafeFoldNamespace . reverse <$> traverse intern segs
-
-||| Ensure the dedicated 1-ctor sum `(TBuffer, i64)` backing `Data.Buffer.Buffer`.
-public export
-ensureBufSumId : LowerM Nat
-ensureBufSumId = do
-  st <- get LSt
-  case st.bufSumId of
-    Just sid => ok sid
-    Nothing => do
-      ns <- mkNS ["Data", "Buffer"]
-      bi <- intern "Buffer"
-      let sid = st.nextSum; nm = NS ns (UN (Basic bi))
-          si  = MkSumInfo sid nm [MkCtorInfo nm 0 2 [False, False] [TBuffer, TInt W64 Signed] False] False
-      put LSt ({ nextSum := S sid, sumInfos $= insert (cast sid) si, bufSumId := Just sid } st)
-      ok sid
 
 public export
 isInterfaceTyCon : {auto s : Ref Syn SyntaxInfo} -> Name -> Core Bool
@@ -421,17 +399,32 @@ public export total
 isUserFC : List ModuleIdent -> FC -> Bool
 isUserFC umods = isUserSite umods False
 
+isDecEqCoreNS : Name -> Bool
+isDecEqCoreNS n = case nameNS n of [c, b, a] => a.text == "Decidable" && b.text == "Equality" && c.text == "Core"; _ => False
+
+export total
+isFromEqEscape : Name -> Bool
+isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b.text == "Equality" && go fullN; _ => False
+  where
+    go : Name -> Bool
+    go (NS _ n) = go n; go (Nested _ n) = go n
+    go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
+
+export
+sourceAt : LowerState -> FC -> GlobalDef -> (Bool, Maybe FC)
+sourceAt st fc def =
+  let user = isUserFC st.userMods def.location in
+  (user, if user then Nothing else if isUserFC st.userMods fc then Just fc else st.activeFn.userCallFc)
+
+export
+functionScope : Name -> GlobalDef -> (Bool, Maybe FC) -> ClosedTerm -> Nat -> FnScope
+functionScope n def (user, call) ty arity =
+  let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
+  in MkFnScope user (isDecEqCoreNS n) call coveringFn (Just ty) arity
+
 public export total
 pickCallFc : LowerState -> FC -> FC -> FC
 pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
-
-public export
-tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
-tryUnfoldStaticApp fc fullN callArgs lenv = do
-  let staticApp = foldl (\acc, a => App fc acc (substStaticEnv lenv a)) (Ref fc Func fullN) callArgs
-  unfolded <- normaliseFullTerm staticApp
-  let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
-  pure (if progressed then Just unfolded else Nothing)
 
 -- Drop the root so transparent wrappers do not count as growth. Node
 -- boundaries prevent a name or literal from matching another's spelling.
@@ -482,4 +475,4 @@ isTrustedTotal gdef =
 public export
 crashLoc : LowerState -> FC -> Loc
 crashLoc st fc =
-  if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.userCallFc) else fcToLoc fc
+  if not (isUserFC st.userMods fc) then fcToLoc (fromMaybe fc st.activeFn.userCallFc) else fcToLoc fc

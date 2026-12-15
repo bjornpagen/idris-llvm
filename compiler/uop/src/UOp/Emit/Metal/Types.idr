@@ -114,25 +114,46 @@ mslIdentity pad t =
                 32 => "(-2147483647 - 1)"
                 _  => "(-9223372036854775807l - 1l)"
 
-public export
-mslCombine : AcOp -> String -> String -> String
-mslCombine AcAdd a b = "(" ++ a ++ " + " ++ b ++ ")"
-mslCombine AcMul a b = "(" ++ a ++ " * " ++ b ++ ")"
-mslCombine AcMin a b = "min(" ++ a ++ ", " ++ b ++ ")"
-mslCombine AcMax a b = "max(" ++ a ++ ", " ++ b ++ ")"
-mslCombine AcAnd a b = "(" ++ a ++ " & " ++ b ++ ")"
-mslCombine AcOr  a b = "(" ++ a ++ " | " ++ b ++ ")"
-mslCombine AcXor a b = "(" ++ a ++ " ^ " ++ b ++ ")"
+-- Integer operations wrap at their declared width. Use unsigned arithmetic
+-- at least as wide as uint so narrow operands cannot promote to signed int.
+export
+mslWrap : Ty -> ((String -> String) -> String) -> String
+mslWrap ty@(TInt w s) expr =
+  let word = if w == W64 then "ulong" else "uint"
+      raw = expr (\a => word ++ "(" ++ a ++ ")")
+      bits = case w of
+        W8 => "uchar(" ++ raw ++ ")"
+        W16 => "ushort(" ++ raw ++ ")"
+        _ => raw
+  in if s == Signed then "as_type<" ++ (mslTyInfo ty).name ++ ">(" ++ bits ++ ")" else bits
+mslWrap _ expr = expr id
 
-public export
-mslSimdFn : AcOp -> String
-mslSimdFn AcAdd = "simd_sum"
-mslSimdFn AcMul = "simd_product"
-mslSimdFn AcMin = "simd_min"
-mslSimdFn AcMax = "simd_max"
-mslSimdFn AcAnd = "simd_and"
-mslSimdFn AcOr  = "simd_or"
-mslSimdFn AcXor = "simd_xor"
+export
+mslArithmetic : Ty -> String -> String -> String -> String
+mslArithmetic ty op a b =
+  mslWrap ty $ \word => "(" ++ word a ++ " " ++ op ++ " " ++ word b ++ ")"
+
+export
+mslCombine : ScalarStep -> String -> String -> String
+mslCombine step a b = case step.operation of
+  AcAdd => mslArithmetic step.stateTy "+" a b
+  AcMul => mslArithmetic step.stateTy "*" a b
+  AcMin => "min(" ++ a ++ ", " ++ b ++ ")"
+  AcMax => "max(" ++ a ++ ", " ++ b ++ ")"
+  AcAnd => "(" ++ a ++ " & " ++ b ++ ")"
+  AcOr  => "(" ++ a ++ " | " ++ b ++ ")"
+  AcXor => "(" ++ a ++ " ^ " ++ b ++ ")"
+
+export
+mslSimd : ScalarStep -> String -> String
+mslSimd step a = case step.operation of
+  AcAdd => mslWrap step.stateTy $ \word => "simd_sum(" ++ word a ++ ")"
+  AcMul => mslWrap step.stateTy $ \word => "simd_product(" ++ word a ++ ")"
+  AcMin => "simd_min(" ++ a ++ ")"
+  AcMax => "simd_max(" ++ a ++ ")"
+  AcAnd => "simd_and(" ++ a ++ ")"
+  AcOr  => "simd_or(" ++ a ++ ")"
+  AcXor => "simd_xor(" ++ a ++ ")"
 
 public export
 formatConstLit : ConstVal -> Ty -> String
@@ -164,7 +185,7 @@ metalPrecision ig fg =
   case find invalid fg.nodes of
     Just n => Left ("Metal cannot preserve the precision of v" ++ show n.nodeId
                     ++ " (" ++ show n.ty ++ ") in " ++ fg.fnName)
-    Nothing => Right ()
+    Nothing => traverse_ (traverse_ checkArg . (.args)) fg.regions
   where
     representable : Ty -> Bool
     representable TF64 = False
@@ -175,6 +196,10 @@ metalPrecision ig fg =
     representable (TLArray _ el) = representable el
     representable _ = True
 
+    checkArg : BlockArg -> Either String ()
+    checkArg arg = if representable arg.argTy then Right ()
+                   else Left ("Metal cannot preserve the precision of argument v" ++ show arg.argId)
+
     invalid : UOpNode -> Bool
     invalid n = case n.instr of
       InstConst (CF64 _) => False
@@ -182,7 +207,7 @@ metalPrecision ig fg =
       where
         badSource : UOpNode -> UOpId -> Bool
         badSource user u = case findNodeM ig u of
-          Nothing => True
+          Nothing => isNothing (findValueTyM ig u)
           Just source => case source.instr of
             InstConst (CF64 bits) =>
               let exp = (bits `shiftR` 52) .&. 0x7FF
@@ -212,40 +237,39 @@ Eq TileRasterOrder where
   RasterSerpentineM a == RasterSerpentineM b = a == b
   _                   == _                   = False
 
-||| Closed MMA lowering plan pairing each backend mode strictly with the
-||| parameters meaningful to it.
+||| A cooperative tensor always targets the newer Metal profile. Its
+||| source headers and the instruction selector consume this same choice.
 public export
 data MetalMmaPlan
-  = PlanSimdgroup TileRasterOrder
+  = PlanSimdgroup MetalTier TileRasterOrder
   | PlanMetal4Coop TileRasterOrder
 
 public export
 Eq MetalMmaPlan where
-  PlanSimdgroup r1  == PlanSimdgroup r2  = r1 == r2
+  PlanSimdgroup a r1 == PlanSimdgroup b r2 = a == b && r1 == r2
   PlanMetal4Coop r1 == PlanMetal4Coop r2 = r1 == r2
   _                 == _                 = False
 
 public export
 record MetalEmitConfig where
   constructor MkMetalEmitConfig
-  tier          : MetalTier
   mmaPlan       : MetalMmaPlan
   emitResidency : Bool
 
 public export
 defaultMetalM2Config : MetalEmitConfig
 defaultMetalM2Config =
-  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup RasterLinear) False
+  MkMetalEmitConfig (PlanSimdgroup GpuMetalM2 RasterLinear) False
 
 public export
 defaultMetalM6Config : MetalEmitConfig
 defaultMetalM6Config =
-  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup (RasterSerpentineM 31)) True
+  MkMetalEmitConfig (PlanSimdgroup GpuMetalM6 (RasterSerpentineM 31)) True
 
 public export
 metal4CoopTensorConfig : MetalEmitConfig
 metal4CoopTensorConfig =
-  MkMetalEmitConfig GpuMetalM6 (PlanMetal4Coop RasterLinear) True
+  MkMetalEmitConfig (PlanMetal4Coop RasterLinear) True
 
 public export
 record MetalState where
@@ -253,12 +277,11 @@ record MetalState where
   linesRev      : List String
   varMap        : SM.SortedMap UOpId String
   emitted       : SS.SortedSet UOpId
-  views         : SM.SortedMap UOpId ArrayViewInfo
-  pendingJoins  : List RegionId
+  pendingJoins  : List PendingJoin
 
 public export
 initMetalState : MetalState
-initMetalState = MkMetalState [] SM.empty SS.empty SM.empty []
+initMetalState = MkMetalState [] SM.empty SS.empty []
 
 public export
 indentStr : Nat -> String
@@ -280,7 +303,7 @@ bindVar u nm st =
   , emitted := SS.insert u st.emitted } st
 
 public export
-paramAt : GpuKernelSpec -> Nat -> Either String GpuKernelParam
+paramAt : GpuKernelSpec -> Nat -> Either String KernelParam
 paramAt spec idx = case listNth idx spec.params of
   Just param => Right param
   Nothing    => Left ("missing parameter " ++ show idx ++ " in Metal kernel " ++ spec.name)
@@ -304,6 +327,13 @@ formatCommaArgs []        = []
 formatCommaArgs [a]       = ["    " ++ a ++ ") {"]
 formatCommaArgs (a :: as) = ("    " ++ a ++ ",") :: formatCommaArgs as
 
+export
+usesGrid2 : GpuKernelSpec -> Bool
+usesGrid2 spec = case spec.launch of
+  MapTiledMma {} => True
+  MapElement2D {} => True
+  _ => False
+
 public export
 emitSignature : GpuKernelSpec -> IndexedGraph -> Bool -> MetalState -> MetalState
 emitSignature spec ig includeGridSize st0 =
@@ -313,7 +343,7 @@ emitSignature spec ig includeGridSize st0 =
                   then ["device " ++ (mslTyInfo spec.body.retTy).name
                         ++ "* out_result [[buffer(" ++ show nextSlot ++ ")]]"]
                   else []
-      sfx = if ig.use2D then "2" else ""
+      sfx = if usesGrid2 spec then "2" else ""
       baseCoords : List (String, String) =
         [ ("gid", "thread_position_in_grid")
         , ("lid", "thread_position_in_threadgroup")
@@ -329,7 +359,7 @@ emitSignature spec ig includeGridSize st0 =
       allArgs = pArgs ++ impArgs ++ cArgs ++ sgArgs
   in emitLines 0 (formatCommaArgs allArgs) st2
   where
-    mkParamArgs : Nat -> List GpuKernelParam -> (List String, Nat)
+    mkParamArgs : Nat -> List KernelParam -> (List String, Nat)
     mkParamArgs idx [] = ([], idx)
     mkParamArgs idx (p :: ps) =
       let isBuf = isArrayTy p.ty
@@ -339,30 +369,22 @@ emitSignature spec ig includeGridSize st0 =
           (rest, endI) = mkParamArgs (S idx) ps
       in (arg :: rest, endI)
 
-public export
-emitHoistedLocalAllocs : List SharedBuffer -> MetalState -> MetalState
-emitHoistedLocalAllocs bs st0 = foldl step st0 bs
-  where
-    step : MetalState -> SharedBuffer -> MetalState
-    step st b =
-      let sn = "s" ++ show b.node
-          decl = "threadgroup " ++ (mslTyInfo b.ty).name ++ " " ++ sn ++ "[" ++ show b.count ++ "];"
-      in bindVar b.node sn (emitLine 1 decl st)
+-- Per-lane arrays are initialized at the lexical allocation site.
+-- Published tiles have a checked writer for every visible cell.
+export
+allocateScratch : SharedBuffer -> Nat -> MetalState -> Either String MetalState
+allocateScratch b indent st = do
+  let sn = "s" ++ show b.node
+      arr = (mslTyInfo b.ty).name ++ " " ++ sn ++ "[" ++ show b.count ++ "]"
+  decl <- case b.space of
+    LanePrivate => Right ("thread " ++ arr ++ " = {};")
+    BlockTile => Right ("threadgroup " ++ arr ++ ";")
+    LaneSlices _ => Left "PTX scratch layout in Metal"
+  pure (bindVar b.node sn (emitLine indent decl st))
 
 public export
 bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState
 bindRootParams spec ig st0 =
   case findRgnM ig spec.body.root of
     Nothing => st0
-    Just rr => foldl step st0 rr.params
-  where
-    step : MetalState -> UOpId -> MetalState
-    step st pid =
-      case findNodeM ig pid of
-        Just pn => case pn.arg of
-          ArgParamSlot sl _ =>
-            case listNth sl spec.params of
-              Just p  => bindVar pid p.name st
-              Nothing => st
-          _ => st
-        Nothing => st
+    Just rr => foldl (\s, (a, p) => bindVar a.argId p.name s) st0 (zip rr.args spec.params)

@@ -9,44 +9,31 @@ import Linear.ST
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Emit.LLVM.Types
+import public UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Constants
 
 %hide Prelude.(>>)
 %default total
 
--- 1. Heap-Cell Allocator, Free, Niche Tests, Managed Fields & Memo Teardown ABI
-
-public export memoPayloadOffset : LlvmEmitOptions -> Nat
-memoPayloadOffset opts = if opts.checkedRuntime then 40 else 24
-
--- Unboxed sums own no heap cell. A zero-width slot can sit at the end
--- of the allocation and has no byte to load.
-public export
-managedSlot : FieldSlot -> Bool
-managedSlot slot = slot.byteSize /= 0 && case slot.ty of
-  TSum _ => slot.isDmpPtr
-  _ => isManagedTy slot.ty
-
-public export sumNeedsReleaseHelper : SumLayoutInfo -> Bool
-sumNeedsReleaseHelper si = any (any managedSlot . ctorFields) si.ctors
+-- 1. Heap-cell allocation, niches and managed fields
 
 public export emitIsHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsHeapCell ctx cell si = case si.repr of
-  SLPtrNiche _ fn nc =>
-    if fn == 0 && nc == 1
+  SLPtrNiche u n =>
+    let limit = atomLimit u n in if limit == 1
       then emitICmp ctx "ne" cell nullPtr
-      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 (fn + nc))
+      else do ai <- emitCastInst ctx "ptrtoint" cell lI64; emitICmp ctx "uge" ai (ci64 limit)
   _ => pure (boolVal True)
 
 public export emitOnSumHeap : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> String -> ST s () -> ST s ()
 emitOnSumHeap ctx cell (Just si) tag body = case si.repr of
-  SLPtrNiche _ _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
+  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfTrue ctx c tag body
   _ => body
 emitOnSumHeap _ _ Nothing _ body = body
 
 public export emitOnSumHeapValue : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> LlvmVal -> String -> ST s LlvmVal -> ST s LlvmVal
 emitOnSumHeapValue ctx cell (Just si) ev tag fn = case si.repr of
-  SLPtrNiche _ _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
+  SLPtrNiche _ _ => do c <- emitIsHeapCell ctx cell si; emitIfValue ctx c ev tag fn
   _ => fn
 emitOnSumHeapValue _ _ Nothing _ _ fn = fn
 
@@ -94,40 +81,6 @@ emitFreeSized ctx c bs = do
   fn <- declFreeRt ctx.mod "idris_rt_free_sized" [lPtr, lI64] True
   _ <- emitCall ctx CCC lVoid fn [c, ci64 bs]
   pure ()
-
-public export emitCallMemoDrop : EmitCtx s -> LlvmVal -> ST s ()
-emitCallMemoDrop ctx c = do
-  fp <- loadAt ctx lPtr c 16 0
-  _ <- emitIndirectCall ctx CCC lVoid fp [c]
-  pure ()
-
-public export ensureLiveMemoHead : ModCtx s -> ST s String
-ensureLiveMemoHead mod = do
-  done <- readSTRef mod.liveMemoHeadRef
-  unlessST done $ do
-    addGlobal mod "@__idris_live_memos = internal global ptr null, align 8"
-    writeSTRef mod.liveMemoHeadRef True
-  pure "__idris_live_memos"
-
-public export ensureMemoUntrackFn : ModCtx s -> ST s String
-ensureMemoUntrackFn mod = do
-  done <- readSTRef mod.memoUntrackDoneRef
-  unlessST done $ do
-    writeSTRef mod.memoUntrackDoneRef True
-    _ <- emitHelperFn mod "__idris_memo_untrack" lVoid "" [(lPtr, "")] CCC False False (\subCtx, args => case args of
-      [cell] => do
-        hGv <- ensureLiveMemoHead mod
-        let hp = mkConst lPtr (llvmGlobalRef hGv)
-        prev <- loadAt subCtx lPtr cell 24 0; next <- loadAt subCtx lPtr cell 32 0
-        hasP <- emitICmp subCtx "ne" prev nullPtr
-        emitIfElse subCtx hasP "mu.p" (storeAt subCtx next prev 32 0)
-          (do ch <- loadAt subCtx lPtr hp 0 0; ih <- emitICmp subCtx "eq" ch cell; emitIfTrue subCtx ih "mu.h" (storeAt subCtx next hp 0 0))
-        hasN <- emitICmp subCtx "ne" next nullPtr
-        emitIfTrue subCtx hasN "mu.n" (storeAt subCtx prev next 24 0)
-        storeAt subCtx nullPtr cell 24 0; storeAt subCtx nullPtr cell 32 0; emitRetVoid subCtx
-      _ => emitRetVoid subCtx)
-    pure ()
-  pure "__idris_memo_untrack"
 
 -- 2. Inline Perceus RC Fast Paths & Op::Dup / Op::IsUnique / Op::Reset
 
@@ -218,8 +171,7 @@ mutual
                 p <- emitCastInst ctx "inttoptr" val lPtr
                 emitAdjustCountFast ctx p True)
       TSum sid => do
-        msi <- lookupSum ctx.mod sid
-        whenJustST msi (\si =>
+        whenJustST (findSum sid ctx.mod.layouts) (\si =>
           whenST (si.maxCellBytes > 0) $
             emitOnSumHeap ctx val (Just si) "dup" (emitAdjustCountFast ctx val True))
       _ =>
@@ -240,9 +192,8 @@ mutual
 
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
-emitIsUnique ctx val (TSum sid) = do
-  msi <- lookupSum ctx.mod sid
-  case msi of
+emitIsUnique ctx val (TSum sid) =
+  case findSum sid ctx.mod.layouts of
     Just si => ifST (si.maxCellBytes == 0) (pure (boolVal False))
                  (emitOnSumHeapValue ctx val (Just si) (boolVal False) "uniq" (emitIsUniqueFast ctx val))
     Nothing => pure (boolVal False)
@@ -252,9 +203,9 @@ emitIsUnique ctx val _ = emitIsUniqueFast ctx val
 public export
 emitResetWith : (ModCtx s -> SumLayoutInfo -> ST s String) -> EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitResetWith ensureRelChildren ctx cell ty = do
-  msi <- case ty of
-           TSum sid => lookupSum ctx.mod sid
-           _        => pure Nothing
+  let msi = case ty of
+              TSum sid => findSum sid ctx.mod.layouts
+              _        => Nothing
   case msi of
     Just si => ifST (si.maxCellBytes == 0) (pure nullPtr) (goReset msi)
     Nothing => goReset Nothing

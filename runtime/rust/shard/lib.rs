@@ -282,6 +282,7 @@ struct Counters {
 #[repr(align(128))]
 struct Slot {
     handle: UnsafeCell<Shard>,
+    service: UnsafeCell<MaybeUninit<ordered::Exchange>>,
     thread: UnsafeCell<pthread_t>,
     attached: UnsafeCell<bool>,
     #[cfg(target_os = "linux")]
@@ -360,7 +361,6 @@ pub struct Runtime {
     slots: *mut Slot,
     words: *mut Line<AtomicU64>,
     local_scope: *mut u8,
-    service: UnsafeCell<MaybeUninit<ordered::Exchange>>,
     #[cfg(target_os = "linux")]
     lease: Option<topology::Lease>,
     cancelled: Line<AtomicBool>,

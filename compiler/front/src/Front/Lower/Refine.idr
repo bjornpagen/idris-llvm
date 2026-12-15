@@ -45,21 +45,20 @@ constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
 ||| Project all non-erased fields of a matched constructor arm, keeping
 ||| constructor ID, erased positions, and field types tied to `CtorInfo`.
-||| Returns `Nothing` if `erasedPos` and `fieldTys` disagree instead of fabricating `VErased`.
 public export total
-bindConFields : Nat -> CtorInfo -> UOpId -> FnBuilder -> Maybe (List LocalVal, FnBuilder)
-bindConFields sid ci scrut = go ci.erasedPos ci.fieldTys 0
+bindConFields : FC -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (List LocalVal, FnBuilder)
+bindConFields fc ci scrut b = do
+  (fields, b1) <- emitFields (fcToLoc fc) ci scrut b
+  Just vals <- pure (go ci.erasedPos fields)
+    | Nothing => Left (refuse RefType fc ("constructor " ++ show ci.ctorName ++ " field layout mismatch in sum#" ++ show ci.ctorSum)
+                         "report this internal constructor layout mismatch")
+  Right (vals, b1)
   where
-    go : List Bool -> List Ty -> Nat -> FnBuilder -> Maybe (List LocalVal, FnBuilder)
-    go [] [] _ b = Just ([], b)
-    go (True :: es) tys fidx b0 = do
-      (rest, b1) <- go es tys fidx b0
-      Just (VErased :: rest, b1)
-    go (False :: es) (fty :: tys) fidx b0 = do
-      let (fUid, b1) = emitField sid ci.ctorId fidx fty scrut b0
-      (rest, b2) <- go es tys (S fidx) b1
-      Just (vRt fUid fty :: rest, b2)
-    go _ _ _ _ = Nothing
+    go : List Bool -> List (UOpId, Ty) -> Maybe (List LocalVal)
+    go [] [] = Just []
+    go (True :: es) fields = (VErased ::) <$> go es fields
+    go (False :: es) ((u, t) :: fields) = (VRuntime u t ::) <$> go es fields
+    go _ _ = Nothing
 
 public export total
 findDefault : List (CaseAlt' t vars) -> Maybe (CaseTree' t vars)
@@ -81,16 +80,16 @@ hasBoundRef (Erased _ (Dotted p)) = hasBoundRef p
 hasBoundRef _                     = False
 
 public export total
-emitPredN : Nat -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitPredN Z     u b = (u, b)
-emitPredN (S d) u b = let (p, b1) = emitBuiltin SymBigPred [u] b in emitPredN d p b1
+emitPredN : FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitPredN fc Z     u b = Right (u, b)
+emitPredN fc (S d) u b = emitBuiltin (fcToLoc fc) SymBigPred [u] b >>= uncurry (emitPredN fc d)
 
 public export
 emitUnmatchedCrash : FC -> FnBuilder -> LowerM RegionEnd
 emitUnmatchedCrash fc b = do
   st <- get LSt
-  let cause = if st.inCovering then CrashPremiseFalse else CrashNoClauseMatched
-  ok (InstCrash cause (crashLoc st fc), [], b)
+  let cause = if st.activeFn.inCovering then CrashPremiseFalse else CrashNoClauseMatched
+  ok (CrashAt cause (crashLoc st fc), b)
 
 ||| Check whether a constructor's return-type indices are compatible with a closed scrutinee type.
 public export
@@ -172,11 +171,11 @@ hasEmptyErasedWitness : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerStat
                         LocalEnv vars -> Core Bool
 hasEmptyErasedWitness lenv = do
   st <- get LSt
-  case st.curFnTy of
+  case st.activeFn.curFnTy of
     Nothing => pure False
     Just fnTy =>
       let ss = localSubsts lenv
-          pVals = drop (minus (length ss) st.curFnArity) ss
+          pVals = drop (minus (length ss) st.activeFn.curFnArity) ss
       in walkTele fnTy pVals
   where
     isPlaceholder : ClosedTerm -> Bool
@@ -222,23 +221,38 @@ equalRefinement pairs ((ri, u, t) :: rs) p@(outIdx, bPos, Z) =
   else equalRefinement pairs rs p
 equalRefinement _ _ _ = Nothing
 
+-- A type index can identify a constructor on a different runtime
+-- value from the one just matched. Establish the layout on the cell
+-- actually projected, including closed type-family results.
+export
+projectIndexed : Loc -> SumInfo -> CtorInfo -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+projectIndexed loc info ci slot cell b = case info.ctors of
+  [_] => emitField loc ci slot cell b
+  _ => do
+    (actual, next) <- emitTag loc cell b
+    let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
+    (_, checked) <- emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
+    emitField loc ci slot cell checked
+
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
 refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
-                   Name -> List LocalVal -> FnBuilder -> Core (Maybe (LocalEnv vars, List LocalVal, List (Nat,Nat), FnBuilder))
+                   Name -> List LocalVal -> FnBuilder -> Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat,Nat), FnBuilder)))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   defs <- get Ctxt
-  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure (Just (lenv, fVals, [], bIn))
+  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => ok (Just (lenv, fVals, [], bIn))
   cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
-  True <- ctorIndexCompat cTy closedScrut0 | False => pure Nothing
+  True <- ctorIndexCompat cTy closedScrut0 | False => ok Nothing
   let stBinds = collectCtorStaticBinds cTy closedScrut0 ++ collectCtorStaticBinds cTy rawScrut
   let fillStatic : Nat -> List LocalVal -> List LocalVal
       fillStatic _ []              = []
       fillStatic i (VErased :: rs) = maybe VErased VStatic (lookup i stBinds) :: fillStatic (S i) rs
+      fillStatic i (VRuntime u TUnit :: rs) =
+        maybe (VRuntime u TUnit) (VRefined u TUnit) (lookup i stBinds) :: fillStatic (S i) rs
       fillStatic i (v :: rs)       = v :: fillStatic (S i) rs
   let fVals' = fillStatic 0 fVals
   normScrut0 <- normaliseTypeTerm (closeWithIndexRefs fc lenv scrutTyTerm)
@@ -251,51 +265,52 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
     _ => pure normScrut0
   let pairs  = collectCtorRefinements cTy normScrut ++ collectCtorRefinements cTy scrutTyTerm
       rtVars = collectRuntimeVars lenv
-      buildFromFields : List (Nat, Nat, Nat) -> FnBuilder -> (List (Nat, UOpId, Ty), FnBuilder)
-      buildFromFields [] b = ([], b)
-      buildFromFields ((outIdx, bPos, d) :: ps) b =
-        let (rest, b1) = buildFromFields ps b in
-        case getAt bPos fVals >>= rtValOf of
-          Just (u, t) =>
-            if d == 0 then ((outIdx, u, t) :: rest, b1)
-            else if t == TBig then let (pu, b2) = emitPredN d u b1 in ((outIdx, pu, TBig) :: rest, b2)
-            else (rest, b1)
-          Nothing => (rest, b1)
-  let (fromFields, bOut) = buildFromFields pairs bIn
+      buildFromFields : List (Nat, Nat, Nat) -> FnBuilder -> Either FrontErr (List (Nat, UOpId, Ty), FnBuilder)
+      buildFromFields [] b = Right ([], b)
+      buildFromFields ((outIdx, bPos, d) :: ps) b = do
+        (rest, b1) <- buildFromFields ps b
+        case (d, getAt bPos fVals >>= rtValOf) of
+          (Z, Just (u, t)) => Right ((outIdx, u, t) :: rest, b1)
+          (_, Just (u, TBig)) => do
+            (pu, b2) <- emitPredN fc d u b1
+            Right ((outIdx, pu, TBig) :: rest, b2)
+          _ => Right (rest, b1)
+  Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
   let known = fromFields ++ mapMaybe (equalRefinement pairs rtVars) pairs
   let exts = collectCtorExtractions cTy normScrut ++ collectCtorExtractions cTy scrutTyTerm
-  let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (List (Nat, UOpId, Ty), FnBuilder)
-      resolveExtract [] b = pure ([], b)
+  let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (Either FrontErr (List (Nat, UOpId, Ty), FnBuilder))
+      resolveExtract [] b = ok ([], b)
       resolveExtract ((outIdx, bPos, d) :: ps) b = do
-        (rest, b1) <- resolveExtract ps b
+        Right (rest, b1) <- resolveExtract ps b | Left err => failE err
         if d /= 0 || isJust (lookup outIdx known)
-          then pure (rest, b1)
+          then ok (rest, b1)
           else case find (\(ri, bp, _, _, _) => bp == bPos && isJust (lookup ri rtVars)) exts of
-          Nothing => pure (rest, b1)
+          Nothing => ok (rest, b1)
           Just (rtIdx, _, cn, argIdx, nCArgs) =>
             case lookup rtIdx rtVars of
               Just (u, TSum sid) => do
                 fullCn <- toFullNames cn
                 st <- get LSt
-                let Just sinfo = lookup (cast sid) st.sumInfos | Nothing => pure (rest, b1)
+                let Just sinfo = lookup (cast sid) st.sumInfos | Nothing => ok (rest, b1)
                 case find (\ci => ci.ctorName == fullCn) sinfo.ctors of
                   Just ci =>
                     let trimE    = drop (minus (length ci.erasedPos) nCArgs) ci.erasedPos
                         rtBefore = length (filter not (take argIdx trimE))
                     in case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
                          (Just False, Just fTy) =>
-                           let (fUid, b2) = emitField sid ci.ctorId rtBefore fTy u b1
-                           in pure ((outIdx, fUid, fTy) :: rest, b2)
-                         _ => pure (rest, b1)
-                  Nothing => pure (rest, b1)
+                           bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) =>
+                             ok ((outIdx, fUid, fTy) :: rest, b2)
+                         _ => ok (rest, b1)
+                  Nothing => ok (rest, b1)
               Just (u, TBig) => do
                 fullCn <- toFullNames cn
                 case knownRoot (dropAllNS fullCn) of
-                  Just KS => let (pu, b2) = emitBuiltin SymBigPred [u] b1 in pure ((outIdx, pu, TBig) :: rest, b2)
-                  _       => pure (rest, b1)
-              _ => pure (rest, b1)
-  (fromExt, bOut2) <- resolveExtract pairs bOut
-  pure (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', indexLinks cTy normScrut, bOut2))
+                  Just KS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) =>
+                               ok ((outIdx, pu, TBig) :: rest, b2)
+                  _       => ok (rest, b1)
+              _ => ok (rest, b1)
+  bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
+    ok (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', indexLinks cTy normScrut, bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
 quoteClosedArg (_, cl) = do

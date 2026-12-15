@@ -13,6 +13,11 @@ pub extern "C" fn idris_rt_shard_host_abi() -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
+    // Register the executing thread before its first claim. Opening the
+    // readiness driver itself remains conditional on a future being started.
+    if unsafe { super::ordered::idris_rt_reactor_attach() } != 0 {
+        return null_mut();
+    }
     let request = Request { workers, ..Request::default() };
     admission::start(request, Hooks::default(), Launch::Hosted)
         .map_or(null_mut(), |(rt, _)| rt)
@@ -44,6 +49,7 @@ pub unsafe extern "C" fn idris_rt_shard_host_attach(raw: *mut Runtime, id: u32) 
     #[cfg(target_vendor = "apple")]
     let ok = true;
     let handle = slot.handle.get();
+    let ok = ok && unsafe { super::ordered::idris_rt_reactor_attach() } == 0;
     if unsafe { idris_rt_shard_ready(handle, ok) } {
         handle
     } else {

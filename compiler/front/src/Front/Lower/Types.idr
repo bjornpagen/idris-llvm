@@ -33,8 +33,17 @@ import UOp.Types
 
 %default covering
 
-||| Decide whether a parameter domain is compile-time static (universe, interface
-||| dictionary, tuple of interface dictionaries, or rank-2 function over them).
+public export
+returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
+returnsType (TType _ _)                = pure True
+returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
+returnsType rawTm = case fst (unwindApp rawTm) of
+  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
+    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
+  _ => pure False
+
+||| Function-valued arguments are strict even when application specializes
+||| a type parameter. Only a function returning a type stays static.
 public export
 isStaticDomain : ClosedTerm -> LowerM Bool
 isStaticDomain rawDom = do
@@ -42,15 +51,7 @@ isStaticDomain rawDom = do
   case dom of
     TType _ _  => ok True
     Erased _ _ => ok True
-    Bind _ _ (Pi _ rig _ d) cod => do
-      -- An erased binder whose domain became `Erased` (placeholder) does not
-      -- make a runtime function type into a static domain.
-      dNorm <- normaliseHead d
-      let erasedPh = isErased rig && (case dNorm of Erased _ _ => True; _ => False)
-      if erasedPh
-        then isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
-        else bindL (isStaticDomain dNorm) $ \sd =>
-               if sd then ok True else isStaticDomain (subst (Erased EmptyFC Placeholder) cod)
+    Bind _ _ (Pi {}) _ => ok !(returnsType dom)
     _ => case unwindApp dom of
       (Ref _ (TyCon _) tn, args) => do
         fullN <- toFullNames tn
@@ -69,13 +70,13 @@ mutual
   hasRuntimeArg : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> Term vars -> Core Bool
   hasRuntimeArg lenv (Local _ _ idx p) =
     pure $ case lookupLocal idx lenv p of
-             VRuntime _ _ _    => True
+             VRuntime _ _    => True
              VRefined _ _ _    => True
              VStaticCap _ caps => not (isNil caps)
              _                 => False
   hasRuntimeArg lenv (Bind _ _ (Lam {}) sc)           = hasRuntimeArg (LCons VErased lenv) sc
-  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet False lenv rig val sc
-  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet True lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (Let _ rig val _) sc)  = checkLet lenv rig val sc
+  hasRuntimeArg lenv (Bind _ _ (PLet _ rig val _) sc) = checkLet lenv rig val sc
   hasRuntimeArg lenv (As _ _ _ p)                     = hasRuntimeArg lenv p
   hasRuntimeArg lenv (TDelay _ _ _ a)                 = hasRuntimeArg lenv a
   hasRuntimeArg lenv (TForce _ _ t)                   = hasRuntimeArg lenv t
@@ -115,9 +116,9 @@ mutual
         walkPiArgs gdef.type xs
   hasRuntimeArg _ _ = pure False
 
-  checkLet : {auto c : Ref Ctxt Defs} -> Bool -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
-  checkLet isPatternLet lenv rig val sc =
-    if isErased rig || (isPatternLet && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc)))
+  checkLet : {auto c : Ref Ctxt Defs} -> LocalEnv vars -> RigCount -> Term vars -> Term (x :: vars) -> Core Bool
+  checkLet lenv rig val sc =
+    if isErased rig
       then hasRuntimeArg (LCons VErased lenv) sc
       else do
         vRt <- hasRuntimeArg lenv val
@@ -165,15 +166,6 @@ ctorErasedFlags (S k) rawTy = do
     Bind _ _ (Pi _ rig _ _) sc =>
       (isErased rig ::) <$> ctorErasedFlags k (subst (Erased EmptyFC Placeholder) sc)
     _ => pure (replicate (S k) False)
-
-public export
-returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-returnsType (TType _ _)                = pure True
-returnsType (Bind _ _ (Pi {}) sc)      = returnsType (subst (Erased EmptyFC Placeholder) sc)
-returnsType rawTm = case fst (unwindApp rawTm) of
-  Ref _ Func _ => case !(normaliseTypeTerm rawTm) of
-    TType _ _ => pure True; Bind _ _ (Pi {}) sc => returnsType (subst (Erased EmptyFC Placeholder) sc); _ => pure False
-  _ => pure False
 
 mkComposeLam : {0 vs : Scope} -> FC -> Term vs -> Term vs -> Term vs
 mkComposeLam afc f g =
@@ -305,18 +297,11 @@ mutual
               _ => pure tm
           _ => pure tm
       Bind fc x b@(Pi bfc rig info dom) sc =>
-        if isErased rig
-          then if unfoldPriv
-                 then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-                 else do
-                   dom' <- maskIndicesClosed unfoldPriv dom
-                   Bind fc x (Pi bfc rig info dom') <$> maskIndicesDeep (b :: Env.empty) sc
-          else do
-            dom' <- maskIndicesClosed unfoldPriv dom
-            sc'  <- if NatSet.elem 0 (freeIndicesSet 0 sc)
-                      then maskIndicesDeep (b :: Env.empty) sc
-                      else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-            pure (Bind fc x (Pi bfc rig info dom') sc')
+        do dom' <- maskIndicesClosed unfoldPriv dom
+           sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
+                    then maskIndicesDeep (b :: Env.empty) sc
+                    else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
+           pure (Bind fc x (Pi bfc rig info dom') sc')
       Bind fc x b@(Lam bfc rig info _) sc =>
         let r' = if unfoldPriv then top else rig in
         case sc of

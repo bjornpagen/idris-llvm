@@ -22,6 +22,7 @@ import Data.Fin.Split
 import Data.IOArray.Prims
 import Data.Nat
 import Data.So
+import Data.Singleton
 import Linear.Notation
 
 %default total
@@ -1067,6 +1068,12 @@ namespace LArray
   shape : (1 _ : LArray s a) -> Res (Extents s) (const (LArray s a))
   shape (LEmpty e empty) = e # LEmpty e empty
   shape (LStored e slots) = e # LStored e slots
+
+  ||| Read just the innermost length, keeping the extents in the array.
+  export
+  lastExtent : (1 _ : LArray (f :< n) a) -> Res (Singleton n) (const (LArray (f :< n) a))
+  lastExtent (LEmpty e@(_ :< n) empty) = Val n # LEmpty e empty
+  lastExtent (LStored e@(_ :< n) slots) = Val n # LStored e slots
 
   ||| A fresh linear array `k` positions longer on the last axis: the old
   ||| elements at their indices and `v` in every new slot. The old array

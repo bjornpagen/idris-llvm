@@ -44,11 +44,13 @@ sh "$work/wake/upstream/with-package.sh" build/exec/wake-host
 cd "$project"
 ```
 
-The four output lines are `pending`, `-7`, `42` and `cancelled`. The [selection](examples/wake/project/RustImports.toml) specifies `driver = "owner"` per future. The selection is a promise by the adapter author that polling and cleanup are nonblocking, use the program's driver, never reenter dispatch and end all outstanding access on drop. Rust's trait solver cannot establish those properties or eventual progress.
+The generator follows the locked Cargo graph to the reactor crate. When a dependency already selects the reactor, keep its manifest and Rust sources in sync with the generator checkout. A direct dependency may use a local Cargo alias.
 
-Rustc projects `Future::Output` on the selected concrete result. The generated outer future must be `'static`. The adapter takes scalars by value. It snapshots `&[u8]` and `&str` into the runtime heap during admission, so the caller can change a source buffer while the operation is pending. The provider borrows the snapshot from inside the pinned future. Local futures can be `!Send` and `!Unpin`.
+The four output lines are `pending`, `-7`, `42` and `cancelled`. The [selection](examples/wake/project/RustImports.toml) specifies `driver = "owner"` per future. The selection is a promise by the adapter author that construction, polling and cleanup are nonblocking, use the program's driver, never reenter dispatch and end all outstanding access on drop. Rust's trait solver cannot establish those properties or eventual progress.
 
-Results include unit, booleans, integers up to 64 bits, floats and `Result<T, i32>` over those values. The status and the eight-byte payload occupy distinct locations. An unsigned maximum cannot collide with a driver error. An owner result of type `usize` uses `Bits64`. Chez links the verified provider into one `libidris2_support` image with the reactor and heap. A blocking wait pins its result buffer for the duration of the collection-safe foreign call. The same reactor drives polling, notification and retirement on both hosts.
+Rustc projects `Future::Output` on the selected concrete result. The generated outer future must be `'static`. The adapter takes scalars by value. It snapshots `&[u8]` and `&str` into the runtime heap during admission, so the caller can change a source buffer while the operation is pending. The provider borrows the snapshot from inside the pinned future. The first poll invokes the Rust function once, including any work it performs before returning a future. Driving another task on the owner can trigger that poll. Refusal or cancellation before the first poll skips the call. Dropping captured inputs or a transferred receiver can still run destructors. Local futures can be `!Send` and `!Unpin`.
+
+Results include unit, booleans, integers up to 64 bits, floats and `Result<T, i32>` over those values. A collection call returns its status separately from the eight-byte payload at offset zero. A retained owner uses a second eight-byte slot for the next generation. An unsigned maximum cannot collide with a driver error. An owner result of type `usize` uses `Bits64`. Chez links the verified provider into one `libidris2_support` image with the reactor and heap. A blocking wait pins its result buffer for the duration of the collection-safe foreign call. The same reactor drives polling, notification and retirement on both hosts.
 
 Use `delayValue` to wait directly. Use `withDelayValue` to run a linear continuation that consumes a scoped task and returns its matching receipt. `poll` returns either a replacement running task or a draining task. `requestCancel` enters draining and `join` collects the outcome after cleanup. A committed result wins a later cancellation. The final `Outcome` distinguishes `Completed` (including application errors), `Cancelled`, `NotAdmitted` and `DriverError`. These are normal-return guarantees. A process crash can interrupt cleanup.
 
@@ -68,8 +70,8 @@ The search client reads a file and prints the position of its first zero byte.
 
 ```sh
 selection="$PWD/examples/search/project/RustImports.toml"
-"$cli" inspect --manifest "$selection"
-"$cli" generate --manifest "$selection" --out "$work/package" --host both
+"$cli" inspect --host chez --manifest "$selection"
+"$cli" generate --manifest "$selection" --out "$work/package" --host chez
 "$cli" verify --out "$work/package"
 cp examples/search/Main.idr "$work/"
 cd "$work"
@@ -95,7 +97,7 @@ The selection names `memchr::memchr` and requests an index in its second argumen
 
 An optional byte count limits the search to a prefix. The second import, [`byte_windows::prefix`](examples/search/project/slices/src/lib.rs), returns `Option<&[u8]>`. The extractor checks which input supplies the lifetime. That alone cannot prove the slice starts at byte zero. The core checks the range for a nonempty prefix and returns only its length. An empty prefix retains the owner and exposes no bytes. The Idris result is `IO (Either BoundaryError (Maybe (Window n k)))`. An oversized request returns `Right Nothing` when the count fits the transport. The erased bound lets `windowBytes` expose a `SizedBuffer k` to `findByte` using the existing buffer. No Rust reference survives the call.
 
-The native archive expects a borrowed buffer object and its byte count. The Chez adapter sees a data pointer. These addresses differ by the native buffer header. The synchronous search call creates no task and uses no reactor.
+Both hosts pass a pointer to the first byte and a signed 64-bit byte count. An empty slice has length zero and the adapter reads no bytes. Synchronous search borrows the selected prefix directly, creates no task and uses no reactor.
 
 ## A scoped Rust owner on Chez
 
@@ -107,11 +109,15 @@ The importer pairs methods with constructors by the concrete Rust type identity,
 
 ## What a native descriptor means
 
-Contract version 7 and the binary `R2I` revision 2 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
+Contract version 11 and binary `R2I` revision 5 record the ABI from the rustc invocation that builds each adapter. Native and owner imports require a freestanding dependency graph. Rust LTO composes the selected code and core into a single module. A small scalar wrapper can inline into its Idris caller. A larger slice operation may retain a direct call. The runtime owns panic handling, allocation and CPU initialization. The import archive excludes Rust's bundled compiler-builtins.
 
-A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. Read the structured argument and result descriptions. Rust's debug text is diagnostic only.
+`inspect` and `generate` default to `--host both`. For native providers and owner jobs, set `IDRIS_LLVM_RUNTIME_DIR` to the runtime from `./dev build`. Cargo resolves the consumer offline with its lockfile, then compiles the probe and providers for the same explicit target. The contract digest covers the runtime's Rust triple, CPU, feature changes and page size from `rust-target`. Verifying a package with native imports requires that same profile. Direct `--host chez` packages work without the native runtime.
 
-The native generator requires fixed, non-unwinding C calls. A shared slice is one operand whose transport consumes both a buffer object and a signed 64-bit extent. Each host uses the same scalar transport mapping. Concrete handle identities and their separate thread traits stay in the semantic contract. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
+Regenerate the provider and rebuild the client together when upgrading. The public `verifyLoadedContract` call reads the leading 64 bits. The linker uses the full contract identity. Every exported name includes the full contract digest, including destructors and result helpers. Each descriptor carries one local name from which the compiler derives the Idris declaration and linker symbol. The reactor's collection entry point returns a distinct cancelled outcome for poll, wait and cancel. A request to cancel can still lose to a completed result. An error while collecting a receipt is a separate driver failure.
+
+A direct scalar carries its target-specific calling convention. For example, `ZeroExt8` requires `i8 zeroext` at an LLVM argument site. The compiler preserves the measured extension on both declarations and calls, including return values. Rust's debug text is diagnostic only.
+
+The native generator requires fixed, non-unwinding C calls. A shared slice stays one operand until the host supplies its data address and checked extent. Each host uses the same scalar transport mapping. Concrete handle identities and their separate thread traits stay in the semantic contract. The selection file still uses syntax version 1. Regenerate packages made with earlier contracts.
 
 The compiler reads `native/imports.r2i`. It binds the target, digest, archive basename and Idris module to the checked primitive names, symbols and scalar transports. Each wrapper carries a frame observation. The footer records reactor use and every private machine frame, including poll and drop callbacks. Frame sizes are measured after LLVM inserts prologues and epilogues. The importer checks the composed call graph for cycles, indirect calls and reentry, compares it with the machine functions and checks external symbols before and after lowering. The final driver accounts for the target and link-time observations. The JSON files are build evidence. The receipt detects changes to the published files and assumes a trusted generator and package directory.
 

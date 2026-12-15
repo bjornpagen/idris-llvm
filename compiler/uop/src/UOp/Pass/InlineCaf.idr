@@ -4,12 +4,11 @@
 ||| (`memoizePureCafs`) backed by flat O(1) `Linear.ST` tables and bitsets.
 module UOp.Pass.InlineCaf
 
-import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
@@ -20,24 +19,25 @@ import UOp.Pass.TailLoop
 import UOp.Props
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- Fresh array storage is zero-filled. A scalar or a compact enumeration
--- has a valid zero value even before a builder initializes the slot.
-tableElement : STTable s (List (List Ty)) -> Ty -> ST s Bool
-tableElement sums (TSum sid) = do
-  Just ctors <- lookupST sums sid | Nothing => pure False
-  case classifySum ctors of
-    SLPureEnum _ => pure True
-    _ => pure False
-tableElement _ el = pure (isPrimScalarTy el || el == TChar)
+-- Both the module inventory and each CAF's reachable subset are keyed
+-- by logical sum names, which need not be declaration ordinals.
+CafSums : Type
+CafSums = KeyIndex (Nat, List (List Ty))
 
-isPureCafRetTyST : STTable s (List (List Ty)) -> Nat -> Bool -> Ty -> ST s Bool
+-- Only cache tables whose element reads cannot expose a shared owner.
+tableElement : CafSums -> Ty -> Bool
+tableElement sums (TSum sid) = case map (classifySum . snd) (lookupKey sid sums) of
+  Just (SLPureEnum _) => True
+  _ => False
+tableElement _ el = isPrimScalarTy el || el == TChar
+
+isPureCafRetTyST : CafSums -> Nat -> Bool -> Ty -> ST s Bool
 isPureCafRetTyST sumTbl bound readOnly rootTy = do
-  seen <- newSTTable 16
+  seen <- newSTRef (the (SS.SortedSet Nat) SS.empty)
   stk  <- newSTVec 16
   _    <- pushSTVec stk rootTy
   okRef <- newSTRef True
@@ -50,18 +50,16 @@ isPureCafRetTyST sumTbl bound readOnly rootTy = do
         Just t  =>
           case t of
             TSum sid => do
-              mcs <- lookupST sumTbl sid
-              case mcs of
+              case lookupKey sid sumTbl of
                 Nothing    => do writeSTRef okRef False; pure False
-                Just ctors => do
-                  was <- containsST seen sid
-                  unlessST was (do
-                    insertST seen sid ()
+                Just (_, ctors) => do
+                  visited <- readSTRef seen
+                  unlessST (SS.contains sid visited) (do
+                    writeSTRef seen (SS.insert sid visited)
                     forEachST ctors (\fs => forEachST fs (\ft => do _ <- pushSTVec stk ft; pure ())))
                   pure True
-            TIOArray el => do
-              scalar <- ifST readOnly (tableElement sumTbl el) (pure False)
-              ifST scalar (pure True) (do writeSTRef okRef False; pure False)
+            TIOArray el => ifST (readOnly && tableElement sumTbl el)
+                                (pure True) (do writeSTRef okRef False; pure False)
             TProd es => do forEachST es (\et => do _ <- pushSTVec stk et; pure ()); pure True
             TMemo a  => do _ <- pushSTVec stk a; pure True
             TBool    => pure True
@@ -77,22 +75,28 @@ isPureCafRetTyST sumTbl bound readOnly rootTy = do
   ok   <- readSTRef okRef
   pure (ok && left == 0)
 
+buildsTable : UOpNode -> Bool
+buildsTable nd = case (nd.instr, nd.ty) of
+  (InstArrayBuild 1 _, TIOArray _) => True
+  _ => False
+
 -- A closed builder has no input heap. Restrict the entire call graph to
 -- value computation and initialization of freshly allocated storage.
 tableBuilderNode : UOpNode -> Bool
 tableBuilderNode nd = case nd.instr of
-  InstAlloc AllocIOArray => case nd.ty of TIOArray _ => True; _ => False
-  InstCon _ _ holes => holes == 0
-  _ => elem nd.op [OpParam, OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
-                   OpJoin, OpLoop, OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
+  InstArrayBuild _ _ => buildsTable nd
+  InstCon _ _ form => holeMask form == 0
+  _ => elem nd.op [OpConst, OpAlu, OpCast, OpWhere, OpField, OpTag,
+                   OpJump, OpSwitch, OpCall, OpTailCall, OpReturn, OpStore]
 
 -- Only tag inspection and projection followed by indexing or length are
 -- observations. A tail call, a forwarded alias or any other use disqualifies
 -- the producer globally, including when it has another read-only caller.
-checkTableUses : STBitSet s -> List (Nat, UOpId) -> List UOpNode -> ST s ()
+checkTableUses : STBitSet s -> List (Nat, UOpId) -> FnGraph -> ST s ()
 checkTableUses _ [] _ = pure ()
-checkTableUses escaped calls nodes = do
-  let cap = maxNodeCapI nodes
+checkTableUses escaped calls fg = do
+  let cap = definitionCapacity fg
+      nodes = fg.nodes
   badSlots <- newSTBitSet cap
   badRoots <- newSTBitSet cap
   forEachST nodes (\nd => unlessST (readsSlot nd) (forEachST nd.src (setBitST badSlots)))
@@ -108,8 +112,7 @@ checkTableUses escaped calls nodes = do
   where
     readsSlot : UOpNode -> Bool
     readsSlot nd = case nd.instr of
-      InstLoad _ => True
-      InstExtCall sid nm => case resolveBuiltinSym sid nm of Just SymIoArrayLen => True; _ => False
+      InstLoad => True
       _ => False
 
 isLoopKind : RegionKind -> Bool
@@ -121,7 +124,7 @@ isLoopKind _             = False
 
 buildInLoopRgnBitsST : FnGraph -> ST s (STBitSet s)
 buildInLoopRgnBitsST fg = do
-  let rCap = maxRgnCapI fg.regions
+  let rCap = regionCapacity fg
       rLim = S (length fg.regions)
   rm     <- loadRgnTblST fg.regions
   inLoop <- newSTBitSet rCap
@@ -158,61 +161,37 @@ computeInCycleBitsST edges = do
       _ => forEachST component (setBitST inCycle))
   pure inCycle
 
-isWaitOrFork : UOpNode -> Bool
-isWaitOrFork nd =
-  nd.op == OpWait ||
-  case (nd.op, nd.arg) of
-    (OpExtCall, ArgExtSym sid nm) =>
-      case resolveBuiltinSym sid nm of
-        Just bs => (builtinExtSym bs).flags.isFork
-        Nothing => False
-    _ => False
-
-alreadyMemoized : FnGraph -> Bool
-alreadyMemoized fg =
-  case fastRootRegion fg of
-    Just rr =>
-      case rr.stmts of
-        [s0, s1] =>
-          case (lookupNode s0 fg.nodes, lookupNode s1 fg.nodes) of
-            (Just n0, Just n1) =>
-              case (n0.op, n0.arg, n1.op) of
-                (OpMemoDelay, ArgMemoDelay True _, OpMemoForce) => True
-                _ => False
-            _ => False
-        _ => False
-    Nothing => False
+freshNullary : FnGraph -> Bool
+freshNullary fg = case fastRootRegion fg of
+  Nothing => False
+  Just rr => null rr.args && case rr.stmts of
+    [s0, s1] => case (lookupNode s0 fg.nodes, lookupNode s1 fg.nodes) of
+      (Just n0, Just n1) => case (n0.instr, n1.op) of
+        (InstMemoDelay True _, OpMemoForce) => False
+        _ => True
+      _ => True
+    _ => True
 
 cafBodyOk : Bool -> FnGraph -> Bool
 cafBodyOk table fg =
-  let bad = any (\nd =>
-              (nd.flags .&. nfGpuKernelBit) /= 0 ||
-              (isBlockOp nd.op && nd.op /= OpMemoDelay && nd.op /= OpLoop
-                && not (table && nd.instr == InstAlloc AllocIOArray)) ||
+  let bad = isGpuKernelFn fg || any (\nd =>
+              (isBlockOp nd.op && nd.op /= OpMemoDelay
+                && not (table && buildsTable nd)) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
-              nd.op == OpBarrier || nd.op == OpShuffle || nd.op == OpAsyncCopy) fg.nodes
-      work = any (\nd =>
-              nd.op == OpCall || nd.op == OpTailCall || nd.op == OpLoop ||
-              nd.op == OpExtCall) fg.nodes
+              nd.op == OpBarrier || nd.op == OpShuffle) fg.nodes
+      work = any (\r => r.kind == RgnLoop) fg.regions ||
+             any (\nd => isCallNode nd || nd.op == OpExtCall) fg.nodes
   in not bad && work
 
-fnHasLocalImpure : TypeEnv -> FnGraph -> Bool
-fnHasLocalImpure tenv fg = any nodeImpure fg.nodes
+fnHasLocalImpure : FnGraph -> Bool
+fnHasLocalImpure fg = any nodeImpure fg.nodes
   where
     nodeImpure : UOpNode -> Bool
-    nodeImpure nd =
-      case nd.op of
-        OpWait     => True
-        OpApply    => True
-        OpDrop     => hasEffectfulDrop tenv nd.ty
-        OpExtCall  =>
-          case nd.arg of
-            ArgExtSym sid nm =>
-              case resolveBuiltinSym sid nm of
-                Just bs => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
-                Nothing => True
-            _ => True
-        _ => False
+    nodeImpure nd = case nd.instr of
+      InstApply => True
+      InstExtCall (RustCall _) => True
+      InstExtCall (BuiltinCall bs) => let e = (builtinExtSym bs).effects in e.io || e.exit || e.wait
+      _ => False
 
 wrapCaf : FnGraph -> FnGraph
 wrapCaf fg0 =
@@ -223,31 +202,30 @@ wrapCaf fg0 =
                   case lookupRegion r g.regions >>= (\rn => lookupNode rn.term g.nodes) of
                     Just tn => demoteTailCall tn r g
                     Nothing => g) fg1 sub
-      newRoot = maxRgnCapI fg2.regions
-      mId     = maxNodeCapI fg2.nodes
+      newRoot = regionCapacity fg2
+      mId     = definitionCapacity fg2
       fId     = S mId
       rId     = S fId
-      mNd     = (mkStmtNode mId 0 (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
-      fNd     = (mkStmtNode fId 0 fg2.retTy newRoot [mId] (InstMemoForce MemoShared (MkLoc "" 0 0))).node
-      rNd     = (mkTermNode rId 0 TUnit newRoot [fId] InstReturn).node
-      rootRgn = mkRootRegion newRoot [] [mId, fId] rId
+      mNd     = (mkStmtNode mId (TMemo fg2.retTy) newRoot [] (InstMemoDelay True oldRoot)).node
+      fNd     = (mkStmtNode fId fg2.retTy newRoot [mId] (InstMemoForce (MkLoc "" 0 0)) {result = Refl}).node
+      rNd     = (mkTermNode rId newRoot [fId] InstReturn).node
+      rootRgn = MkRegionNode newRoot Nothing RgnFnBody [] [] [mId, fId] rId
       rgs'    = map (\rn => if rn.rgnId == oldRoot
-                              then mkChildRegion rn.rgnId newRoot RgnMemo rn.params rn.stmts rn.term
+                              then { parent := Just newRoot, kind := RgnMemo } rn
                               else rn) fg2.regions ++ [rootRgn]
   in { root := newRoot, nodes := fg2.nodes ++ [mNd, fNd, rNd], regions := rgs' } fg2
 
 ||| Wrap pure multi-call / in-loop 0-parameter work-doing CAFs in a shared
-||| `OpMemoDelay True` + `OpMemoForce MemoShared` thunk.
+||| `OpMemoDelay True` + `OpMemoForce` thunk.
 public export
-memoizePureCafs : TypeEnv -> UIRModule -> (UIRModule, Nat)
-memoizePureCafs tenv mod =
-  let (hasForkOrWait, hasCand) = scanQuick mod.fns False False
-  in if null mod.fns || hasForkOrWait || not hasCand then (mod, 0)
+memoizePureCafs : UIRModule -> (UIRModule, Nat)
+memoizePureCafs mod =
+  if not (any candidate mod.fns) then (mod, 0)
      else runST (\s => do
        let nFns      = length mod.fns
            fnNameMap = buildNameIdx 0 mod.fns smEmpty
            uniqTys   : List Ty
-           uniqTys   = concatMap (\fg => mapMaybe (\(t, m) => if m == Unique then Just t else Nothing) fg.params) mod.fns
+           uniqTys   = concatMap (\fg => maybe [] (mapMaybe uniqueTy) fg.rootArgs) mod.fns
            sumBound  = S (length mod.sums * 8 + 32)
        edges     <- newSTIdTable {s} nFns (the (List Nat) [])
        callSites <- newSTArray nFns (the Nat 0)
@@ -258,7 +236,7 @@ memoizePureCafs tenv mod =
        forEachST mod.fns (\fg => do
          u <- readSTRef uIdxRef; writeSTRef uIdxRef (S u)
          case fg.retTy of
-           TSum _ => whenST (isNil fg.params && any (\nd => nd.instr == InstAlloc AllocIOArray) fg.nodes)
+           TSum _ => whenST (maybe False isNil fg.rootArgs && any buildsTable fg.nodes)
                        (setBitST tableRoots u)
            _ => pure ())
        writeSTRef uIdxRef 0
@@ -269,8 +247,8 @@ memoizePureCafs tenv mod =
          tableCalls <- newSTRef (the (List (Nat, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (
-             case nd.arg of
-               ArgCall _ nm =>
+             case directCallee nd of
+               Just nm =>
                  whenJustST (smLookup nm fnNameMap) (\ci => do
                    _ <- pushSTVec tgtsVec ci
                    modifySTArrayNat callSites ci S
@@ -283,7 +261,7 @@ memoizePureCafs tenv mod =
                    whenST inL (setBitST inLoop ci))
                _ => pure ()))
          calls <- readSTRef tableCalls
-         checkTableUses escaped calls fg.nodes
+         checkTableUses escaped calls fg
          tgts <- toListSTVec tgtsVec
          writeIdTable edges u tgts)
        inCycle  <- computeInCycleBitsST edges
@@ -306,11 +284,11 @@ memoizePureCafs tenv mod =
                seen <- testBitST mayMulti v
                unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ()))
              pure True)
-       sumTbl <- buildSumCtorsTblST mod.sums
-       let syntacticCafOk : Nat -> FnGraph -> ST s Bool
+       let sumTbl = keyIndex fst mod.sums
+           syntacticCafOk : Nat -> FnGraph -> ST s Bool
            syntacticCafOk fi fg =
-             ifST (not (null fg.params) || fg.fnName == mod.entryName || fg.retTy == TUnit
-                   || null fg.regions || alreadyMemoized fg || elem fg.retTy uniqTys)
+             ifST (fg.fnName == mod.entryName || fg.retTy == TUnit
+                   || not (freshNullary fg) || elem fg.retTy uniqTys)
                (pure False) $ do
                  table <- testBitST tableRoots fi
                  bad <- testBitST escaped fi
@@ -332,7 +310,7 @@ memoizePureCafs tenv mod =
          forEachST mod.fns (\fg => do
            i <- readSTRef liRef; writeSTRef liRef (S i)
            unlessST (all tableBuilderNode fg.nodes) (setBitST notBuilder i)
-           whenST (fnHasLocalImpure tenv fg) (setBitST localImp i))
+           whenST (fnHasLocalImpure fg) (setBitST localImp i))
          vis <- newSTBitSet nFns
          stk <- newSTVec nFns
          let reachesImpure : Nat -> ST s Bool
@@ -363,7 +341,7 @@ memoizePureCafs tenv mod =
          forEachST mod.fns (\fg => do
            fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
            sOk <- syntacticCafOk fi fg
-           canCaf <- ifST (not sOk || hasEffectfulDrop tenv fg.retTy) (pure False) (do
+           canCaf <- ifST (not sOk) (pure False) (do
                        imp <- reachesImpure fi; pure (not imp))
            ifST canCaf
              (do _ <- pushSTVec outFns (wrapCaf fg); modifySTRef cntRef S)
@@ -372,12 +350,11 @@ memoizePureCafs tenv mod =
          cnt  <- readSTRef cntRef
          pure ({ fns := fns' } mod, cnt)))
   where
-    scanQuick : List FnGraph -> Bool -> Bool -> (Bool, Bool)
-    scanQuick [] fw cand = (fw, cand)
-    scanQuick (fg :: rest) fw cand =
-      let fw1   = fw || any isWaitOrFork fg.nodes
-          cand1 = cand || (null fg.params && fg.fnName /= mod.entryName && fg.retTy /= TUnit && not (null fg.regions))
-      in if fw1 then (True, cand1) else scanQuick rest fw1 cand1
+    uniqueTy : BlockArg -> Maybe Ty
+    uniqueTy a = if a.argMode == Unique then Just a.argTy else Nothing
+
+    candidate : FnGraph -> Bool
+    candidate fg = fg.fnName /= mod.entryName && fg.retTy /= TUnit && maybe False null fg.rootArgs
 
     buildNameIdx : Nat -> List FnGraph -> StrMap Nat -> StrMap Nat
     buildNameIdx _ [] acc = acc

@@ -166,6 +166,7 @@ dependencies = [
 name = "r2i-rust"
 version = "0.1.0"
 dependencies = [
+ "r2i-cargo",
  "r2i-contract",
 ]
 

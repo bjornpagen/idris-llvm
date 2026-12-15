@@ -13,7 +13,7 @@ use crate::extract_wire::{
 };
 use crate::manifest::{Driver, GenericArgSpec, ImportSpec, Manifest, ResultAnnotation};
 use crate::refusal::{Refusal, RefusalReason};
-use crate::{CONTRACT_SCHEMA_VERSION, NATIVE_BUFFER_HEADER_BYTES, PINNED_RUSTC_COMMIT};
+use crate::{CONTRACT_SCHEMA_VERSION, PINNED_RUSTC_COMMIT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -350,18 +350,26 @@ pub struct TargetProfile {
     pub rust_triple: String,
     pub llvm_target: String,
     pub data_layout: String,
+    pub runtime: Option<RuntimeProfile>,
+}
+
+/// A standalone stock package does not link the native runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProfile {
     pub cpu: String,
+    pub features: String,
     pub page_size_bytes: u64,
-    pub native_buffer_header_bytes: u64,
+}
+
+impl RuntimeProfile {
+    pub fn matches(profile: Option<&Self>, cpu: &str, features: &str) -> bool {
+        profile.map_or(("", ""), |p| (p.cpu.as_str(), p.features.as_str())) == (cpu, features)
+    }
 }
 
 /// Checked, normalized, monomorphic operation bound to real `rustc` evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedOperation {
-    /// Deterministic content hash of this operation's semantic contract (never selection-order index).
-    pub op_hash: String,
-    /// Stable private C ABI symbol name exported by generated Rust adapters (`r2i_<hash12>_<as>`).
-    pub symbol_name: String,
     /// Public Idris identifier requested by `as`.
     pub as_name: String,
     /// Callable public Rust route from the consumer crate (NEVER `tcx.def_path_str`).
@@ -411,7 +419,6 @@ pub struct HandleFamily {
     pub name: String,
     pub type_id: String,
     pub is_sync: bool,
-    pub drop_symbol: String,
     pub is_send: bool,
     pub needs_drop: bool,
     /// An inherent constructor names its concrete type in Rust source.
@@ -452,7 +459,6 @@ pub struct FrameObservation {
 pub struct NativeDescriptor {
     pub entry: crate::native::Entry,
     pub contract_sha256: String,
-    pub op_hash: String,
     pub symbol_name: String,
     pub idris_name: String,
     pub operands: Vec<NativeOperand>,
@@ -461,7 +467,6 @@ pub struct NativeDescriptor {
     pub mem_access: MemAccess,
     pub can_hash_cons: bool,
     pub captures_pointers: bool,
-    pub buffer_header_bytes: u64,
     pub target_llvm: String,
     pub target_data_layout: String,
     pub local_frame: FrameObservation,
@@ -488,8 +493,7 @@ impl SealedContract {
         manifest: &Manifest,
         probe: &ProbeReport,
         rust_triple: &str,
-        cpu: &str,
-        page_size_bytes: u64,
+        runtime: Option<RuntimeProfile>,
         cargo_lock_sha256: String,
         manifest_sha256: String,
     ) -> Result<Self, Refusal> {
@@ -505,48 +509,57 @@ impl SealedContract {
             ));
         }
 
+        if !RuntimeProfile::matches(runtime.as_ref(), &probe.cpu, &probe.features) {
+            return Err(Refusal::new(
+                format!("probe used cpu={} features={}", probe.cpu, probe.features),
+                &manifest.module,
+                RefusalReason::TargetMismatch,
+                "compile with the selected runtime profile",
+            ));
+        }
         let target = TargetProfile {
             rust_triple: rust_triple.to_owned(),
             llvm_target: probe.target_llvm.clone(),
             data_layout: probe.target_data_layout.clone(),
-            cpu: cpu.to_owned(),
-            page_size_bytes,
-            native_buffer_header_bytes: NATIVE_BUFFER_HEADER_BYTES,
+            runtime,
         };
 
-        let mut call_map: BTreeMap<&str, &ExtractedCall> = BTreeMap::new();
-        for c in &probe.calls {
-            call_map.insert(c.as_name.as_str(), c);
+        if probe.calls.len() != manifest.imports.len() {
+            return Err(Refusal::new(
+                "resolved calls do not cover the selected imports exactly",
+                &manifest.module,
+                RefusalReason::BuildFailed,
+                "regenerate the probe for this import manifest",
+            ));
         }
 
         let mut handles_by_name: BTreeMap<String, HandleFamily> = BTreeMap::new();
         let mut operations = Vec::with_capacity(manifest.imports.len());
 
-        for spec in &manifest.imports {
-            let extracted = call_map.get(spec.as_name.as_str()).ok_or_else(|| {
-                Refusal::new(
-                    format!(
-                        "checked probe report is missing resolved call for `{}` ({})",
-                        spec.as_name, spec.path
-                    ),
+        for (index, (spec, extracted)) in manifest.imports.iter().zip(&probe.calls).enumerate() {
+            if extracted.probe_fn != spec.probe_name(index)
+                || extracted.as_name != spec.as_name
+                || extracted.public_path != spec.path
+                || extracted
+                    .params
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| p.index != i)
+            {
+                return Err(Refusal::new(
+                    "resolved call or parameter order differs from the selected import",
                     format!("import {}", spec.as_name),
                     RefusalReason::BuildFailed,
-                    "re-run rust2idris extraction cleanly against the consumer Cargo workspace",
-                )
-            })?;
+                    "regenerate the probe for this import manifest",
+                ));
+            }
 
-            let op = verify_operation(
-                &manifest.module,
-                spec,
-                extracted,
-                &target,
-                &mut handles_by_name,
-            )?;
+            let op = verify_operation(spec, extracted, &mut handles_by_name)?;
             operations.push(op);
         }
 
         // Constructors and their methods may appear in either order.
-        for op in &operations {
+        for (spec, op) in manifest.imports.iter().zip(&operations) {
             let mut has_receiver = false;
             for p in &op.params {
                 if let ParamContract::OpaqueHandle {
@@ -585,6 +598,14 @@ impl SealedContract {
                     has_receiver = true;
                 }
             }
+            if !has_receiver && spec.handle.is_some() {
+                return Err(Refusal::new(
+                    "handle annotation has no resource receiver",
+                    &op.as_name,
+                    RefusalReason::InvalidResultAnnotation,
+                    "use handle only on a method borrowing its registered family",
+                ));
+            }
         }
         let handles: Vec<HandleFamily> = handles_by_name.into_values().collect();
         let mut contract = Self {
@@ -603,6 +624,7 @@ impl SealedContract {
         };
 
         contract.contract_sha256 = contract.digest()?;
+        contract.validate_names()?;
         Ok(contract)
     }
 
@@ -682,10 +704,8 @@ fn resolve_label_to_index(
 }
 
 fn verify_operation(
-    module: &str,
     spec: &ImportSpec,
     ex: &ExtractedCall,
-    target: &TargetProfile,
     handles: &mut BTreeMap<String, HandleFamily>,
 ) -> Result<VerifiedOperation, Refusal> {
     let loc = format!("import {} ({})", spec.as_name, spec.path);
@@ -830,24 +850,7 @@ fn verify_operation(
 
     let (returns, borrow_origin) = classify_return(spec, ex, &params, handles, &loc)?;
 
-    // Distinct public entries need distinct operation markers even if two
-    // selections happen to call the same Rust monomorphization.
-    let op_seed = format!(
-        "v{CONTRACT_SCHEMA_VERSION}|{module}.{}|{}|{}|{}|{}|{:?}|{:?}",
-        spec.as_name,
-        ex.def_path_hash,
-        spec.public_path_key(),
-        target.rust_triple,
-        target.data_layout,
-        params,
-        returns
-    );
-    let op_hash = sha256_str(&op_seed);
-    let symbol_name = format!("r2i_{}_{}", &op_hash[..12], spec.as_name);
-
     Ok(VerifiedOperation {
-        op_hash,
-        symbol_name,
         as_name: spec.as_name.clone(),
         public_path: spec.path.clone(),
         resolved_crate: ex.resolved_crate.clone(),
@@ -867,6 +870,24 @@ fn verify_operation(
 impl ImportSpec {
     fn public_path_key(&self) -> String {
         format!("{}|{:?}|{:?}", self.path, self.self_type, self.args)
+    }
+
+    pub fn probe_name(&self, index: usize) -> String {
+        format!(
+            "__r2i_probe_{index}_{}",
+            sha256_str(&self.public_path_key())
+        )
+    }
+
+    /// Only the checked probe establishes whether this candidate spelling
+    /// names the exact resource produced by the selected constructor.
+    pub fn open_type(&self) -> Option<&str> {
+        if self.driver != Driver::Owner || !matches!(self.result, ResultAnnotation::Handle { .. }) {
+            return None;
+        }
+        self.self_type
+            .as_deref()
+            .or_else(|| self.path.rsplit_once("::").map(|p| p.0))
     }
 }
 
@@ -890,8 +911,8 @@ fn validate_future(
     let receiver = params
         .iter()
         .any(|p| matches!(p, ParamContract::OpaqueHandle { .. }));
-    if receiver != spec.handle.is_some() || !matches!(spec.result, ResultAnnotation::Ordinary) {
-        return Err(reject("a method must name its borrowed handle family"));
+    if !matches!(spec.result, ResultAnnotation::Ordinary) {
+        return Err(reject("a future requires an owner result"));
     }
     let scalar = |ty: &ExtractedTy| match ty {
         ExtractedTy::Scalar(s) => Ok(*s),
@@ -1029,7 +1050,17 @@ fn classify_return(
             }
         }
         ResultAnnotation::OwnedCopy { input_label } => {
-            let i_idx = resolve_label_to_index(input_label, ex, &format!("{loc}, result"))?;
+            let Some(i_idx) = params
+                .iter()
+                .position(|p| matches!(p, ParamContract::OwnedCopyMutSlice { .. }))
+            else {
+                return Err(Refusal::new(
+                    format!("owned-copy parameter `{input_label}` is not `&mut [u8]`"),
+                    loc,
+                    RefusalReason::InvalidResultAnnotation,
+                    "name the mutable byte slice receiving the owned copy",
+                ));
+            };
             if !matches!(ex.return_ty, ExtractedTy::Unit) {
                 return Err(Refusal::new(
                     format!(
@@ -1050,17 +1081,9 @@ fn classify_return(
             let (result, owner_type) = match (&ex.return_ty, spec.driver) {
                 (ExtractedTy::Future(output), Driver::Owner)
                     if spec.handle.is_none()
-                        && matches!(
-                            output.as_ref(),
-                            ExtractedTy::OpaqueAdt { .. } | ExtractedTy::Result { .. }
-                        )
                         && !matches!(output.as_ref(), ExtractedTy::Result { err, .. } if **err != ExtractedTy::Scalar(ScalarTy::I32)) =>
                 {
-                    let receiver = spec
-                        .self_type
-                        .as_deref()
-                        .or_else(|| spec.path.rsplit_once("::").map(|p| p.0));
-                    (output.as_ref(), receiver.map(str::to_owned))
+                    (output.as_ref(), spec.open_type().map(str::to_owned))
                 }
                 (_, Driver::Owner) => {
                     return Err(Refusal::new(
@@ -1092,15 +1115,19 @@ fn classify_return(
                     "construct an owned resource or a Result containing one",
                 ));
             };
-            let drop_hash = sha256_str(&format!("drop|{name}|{type_id}"));
+            if spec.driver == Driver::Owner
+                && (owner_type.is_none() || ex.owner_type_id.as_ref() != Some(type_id))
+            {
+                return Err(Refusal::new(
+                    "async constructor does not establish the selected Rust owner type",
+                    loc,
+                    RefusalReason::UnsupportedAsync,
+                    "select an associated constructor returning its own static resource type",
+                ));
+            }
             let family = HandleFamily {
                 name: name.clone(),
                 type_id: type_id.clone(),
-                drop_symbol: format!(
-                    "r2i_drop_{}_{}",
-                    &drop_hash[..12],
-                    name.to_ascii_lowercase()
-                ),
                 is_send: *is_send,
                 is_sync: *is_sync,
                 needs_drop: *needs_drop,

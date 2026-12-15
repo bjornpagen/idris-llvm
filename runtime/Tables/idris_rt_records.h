@@ -70,43 +70,17 @@ typedef struct idris_rt_bignum {
   // then, in the same memory: the limbs, least significant first
 } idris_rt_bignum;
 
-// An array cell whose element holds no reference, the memory behind every
-// memref of such elements: the header (tag 0), then the elements, each laid
-// out as idr-lower lays out a cell's fields, every one in place whatever
-// its size. An IORef is a cell of one element, and a byte array (a
-// Data.Buffer) is one of bytes. The cell holds no fact of its elements:
-// their size is their type's, and their number its memref's descriptor's
-// (idris_rt_memref), which may view part of a cell; its release frees it
-// and reads nothing in it. The cell's maker writes every element whole
-// before anything reads it.
+// Byte I/O uses this Data.Buffer prefix. Buffers and IO arrays store
+// their element count at byte 8 and their payload at byte 16.
 //
-// A constant array is one static cell laid out as every other: a persistent
-// header (count 0), then its data, of elements that hold no reference. No
-// entry point writes a header whose count is 0, so the whole cell may be
-// read-only.
+// Dense arrays also store the count at byte 8. Above rank one, a word
+// per axis follows the count before the elements. Linear arrays store a
+// count only for managed elements, which final release must visit.
+// An IORef stores its single value directly at byte 8.
 typedef struct idris_rt_array {
-  // the header every heap object starts with
   idris_rt_header header;
-  // then, in the same memory: the elements
-} idris_rt_array;
-
-// An array cell whose element holds a reference, an object slot: the
-// header (tag 0), the number of elements the cell holds, then the elements,
-// laid out as an array cell's (idris_rt_array). The length is the cell's
-// own: written once, when the cell is made, and read only by the cell's
-// release, which gives up every element's references when the cell dies,
-// since a memref may view part of a cell and so no descriptor says how many
-// it holds. The cell's maker writes every element whole before anything
-// reads, releases or frees it; from then on every object slot of every
-// element holds NULL, an odd word or a counted reference for as long as the
-// cell lives.
-typedef struct idris_rt_object_array {
-  // the header every heap object starts with
-  idris_rt_header header;
-  // the number of elements the cell holds
   uint64_t length;
-  // then, in the same memory: the elements
-} idris_rt_object_array;
+} idris_rt_array;
 
 // A text of the program's static data, which the runtime only writes out:
 // a source file's name or a function's in a crash site, shared by every

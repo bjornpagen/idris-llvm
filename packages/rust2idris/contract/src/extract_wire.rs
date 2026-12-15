@@ -34,6 +34,8 @@ pub struct ProbeItemRequest {
 /// Complete report emitted by the extractor on successful compilation of the probe crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeReport {
+    pub cpu: String,
+    pub features: String,
     pub has_panic_impl: bool,
     pub rustc_version: String,
     pub target_llvm: String,
@@ -52,6 +54,9 @@ pub struct ExtractedCall {
     pub diagnostic_def_path: String,
     /// Stable per-definition hash (`tcx.def_path_hash`), never a session-local `DefId`.
     pub def_path_hash: String,
+    /// Present only after rustc matches the nameable owner type with the
+    /// normalized successful output of the selected future.
+    pub owner_type_id: Option<String>,
     pub is_unsafe: bool,
     pub params: Vec<ExtractedParam>,
     pub return_ty: ExtractedTy,
@@ -151,6 +156,8 @@ pub enum Passing {
     Direct(ScalarTy, Extension),
     ConstBytes,
     MutBytes,
+    ConstVoid,
+    MutVoid,
     Other,
 }
 
@@ -167,6 +174,8 @@ pub struct ExtractedArgAbi {
 /// Wrapper ABI verification report collected by compiling the generated wrapper crate itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrapperVerifyReport {
+    pub cpu: String,
+    pub features: String,
     pub rustc_version: String,
     pub target_llvm: String,
     pub target_data_layout: String,

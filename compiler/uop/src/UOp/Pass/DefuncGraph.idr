@@ -4,6 +4,7 @@
 ||| closure-type / region-ID remapping primitives for `UOp.Pass.Defunc`.
 module UOp.Pass.DefuncGraph
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Linear.ST
@@ -12,7 +13,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.DefuncTypes
-import public UOp.Pass.InlineUtil
+import public UOp.Pass.InlineGraph
 import public UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
@@ -21,201 +22,153 @@ import UOp.Types
 %default total
 
 public export
-isValueSubRegion : RegionKind -> Bool
-isValueSubRegion RgnLambda     = True
-isValueSubRegion RgnMemo       = True
-isValueSubRegion RgnArrayBody  = True
-isValueSubRegion RgnRangeBody  = True
-isValueSubRegion RgnReduceBody = True
-isValueSubRegion RgnUpdateBody = True
-isValueSubRegion _             = False
-
-public export
-zipPairs : List a -> List b -> List (a, b)
-zipPairs [] _ = []
-zipPairs _ [] = []
-zipPairs (x :: xs) (y :: ys) = (x, y) :: zipPairs xs ys
-
-public export
-takeNat : Nat -> List a -> List a
-takeNat Z     _         = []
-takeNat _     []        = []
-takeNat (S k) (x :: xs) = x :: takeNat k xs
-
-public export
-dropNat : Nat -> List a -> List a
-dropNat Z     xs        = xs
-dropNat _     []        = []
-dropNat (S k) (_ :: xs) = dropNat k xs
-
-public export
 indexFrom : Nat -> List a -> List (Nat, a)
 indexFrom _ []        = []
 indexFrom i (x :: xs) = (i, x) :: indexFrom (S i) xs
 
+-- Both conversions run this traversal. A successful return carries
+-- the postcondition of the actual table lookup, not of a model map.
 public export
-maxNodeCap : List UOpNode -> Nat
-maxNodeCap = foldl (\m, nd => max m (S nd.nodeId)) 0
+data Closing : Type -> CloseStage -> Type where
+  Dispatch : STTable s ResolvedFamily -> Closing s Functions
+  Suspend : (Ty -> ST s Nat) -> Closing s Suspensions
 
-public export
-maxRgnCap : List RegionNode -> Nat
-maxRgnCap = foldl (\m, rn => max m (S rn.rgnId)) 0
-
-public export
-requireRemapST : STRef s (Maybe String) -> String -> STTable s Nat -> Nat -> ST s Nat
-requireRemapST errRef kind tbl x = do
-  mv <- lookupST tbl x
-  case mv of
-    Just y  => pure y
-    Nothing => do
-      prev <- readSTRef errRef
-      whenST (isNothing prev)
-        (writeSTRef errRef (Just ("stale " ++ kind ++ " handle #" ++ show x ++ " after remapping")))
-      pure x
-
-public export
-loadNodeTableST : List UOpNode -> ST s (STTable s UOpNode)
-loadNodeTableST nds = do
-  tbl <- newSTTable (maxNodeCap nds)
-  forEachST nds (\nd => insertST tbl nd.nodeId nd)
-  pure tbl
-
-public export
-loadRgnTableST : List RegionNode -> ST s (STTable s RegionNode)
-loadRgnTableST rgns = do
-  tbl <- newSTTable (maxRgnCap rgns)
-  forEachST rgns (\rn => insertST tbl rn.rgnId rn)
-  pure tbl
+Closed : CloseStage -> Type
+Closed k = Subset Ty (\t => closedTy k t = True)
 
 mutual
-  public export
-  rewriteClosureTyST : STTable s Nat -> Ty -> ST s Ty
-  rewriteClosureTyST c2s t =
-    ifST (not (tyHasClosure t)) (pure t) $
-      case t of
-        TClosure cid => do ms <- lookupST c2s cid; pure (case ms of Just sid => TSum sid; Nothing => TClosure cid)
-        TProd xs     => do xs' <- rewriteClosureTyListST c2s xs; pure (TProd xs')
-        TArray r a   => do a' <- rewriteClosureTyST c2s a; pure (TArray r a')
-        TLArray r a  => do a' <- rewriteClosureTyST c2s a; pure (TLArray r a')
-        TIORef a     => do a' <- rewriteClosureTyST c2s a; pure (TIORef a')
-        TIOArray a   => do a' <- rewriteClosureTyST c2s a; pure (TIOArray a')
-        TMemo a      => do a' <- rewriteClosureTyST c2s a; pure (TMemo a')
-        THolePtr a   => do a' <- rewriteClosureTyST c2s a; pure (THolePtr a')
-        TVec n a     => do a' <- rewriteClosureTyST c2s a; pure (TVec n a')
-        other        => pure other
+  convert : Closing s k -> Ty -> ST s (Maybe (Closed k))
+  convert (Dispatch families) (TClosure cid) = do
+    Just fam <- lookupST families cid | _ => pure Nothing
+    pure (Just (Element (TSum fam.sumId) Refl))
+  convert (Suspend _) (TClosure _) = pure Nothing
+  convert env@(Dispatch _) (TMemo t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TMemo a) ok))
+  convert env@(Suspend family) (TMemo t) = do
+    Just (Element a _) <- convert env t | _ => pure Nothing
+    sid <- family a
+    pure (Just (Element (TIORef (TSum sid)) Refl))
+  convert env (TProd ts) = do
+    Just (Element xs ok) <- convertList env ts | _ => pure Nothing
+    pure (Just (Element (TProd xs) ok))
+  convert env (TArray r t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TArray r a) ok))
+  convert env (TLArray r t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TLArray r a) ok))
+  convert env (TIORef t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TIORef a) ok))
+  convert env (TIOArray t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TIOArray a) ok))
+  convert env (TVec n t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (TVec n a) ok))
+  convert env (THolePtr t) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    pure (Just (Element (THolePtr a) ok))
+  convert _ t@TUnit = pure (Just (Element t Refl))
+  convert _ t@TBool = pure (Just (Element t Refl))
+  convert _ t@(TInt _ _) = pure (Just (Element t Refl))
+  convert _ t@TF64 = pure (Just (Element t Refl))
+  convert _ t@TChar = pure (Just (Element t Refl))
+  convert _ t@TBig = pure (Just (Element t Refl))
+  convert _ t@TStr = pure (Just (Element t Refl))
+  convert _ t@TBuilder = pure (Just (Element t Refl))
+  convert _ t@(TSum _) = pure (Just (Element t Refl))
+  convert _ t@TBuffer = pure (Just (Element t Refl))
+  convert _ t@TReuseTok = pure (Just (Element t Refl))
+  convert _ t@TF32 = pure (Just (Element t Refl))
+  convert _ t@TF16 = pure (Just (Element t Refl))
+  convert _ t@TBF16 = pure (Just (Element t Refl))
+  convert _ t@TF8E4M3 = pure (Just (Element t Refl))
+  convert _ t@TF8E5M2 = pure (Just (Element t Refl))
+  convert _ t@(TPacked4 _) = pure (Just (Element t Refl))
 
-  public export
-  rewriteClosureTyListST : STTable s Nat -> List Ty -> ST s (List Ty)
-  rewriteClosureTyListST _ [] = pure []
-  rewriteClosureTyListST c2s (t :: ts) = do
-    t' <- rewriteClosureTyST c2s t
-    ts' <- rewriteClosureTyListST c2s ts
-    pure (t' :: ts')
+  convertList : Closing s k -> List Ty ->
+                ST s (Maybe (Subset (List Ty) (\ts => closedTys k ts = True)))
+  convertList env [] = pure (Just (Element [] Refl))
+  convertList env (t :: ts) = do
+    Just (Element a ok) <- convert env t | _ => pure Nothing
+    Just (Element rest good) <- convertList env ts | _ => pure Nothing
+    pure (Just (Element (a :: rest) (rewrite ok in good)))
 
-public export
-regionDepthST : Nat -> STTable s RegionNode -> RegionId -> ST s Nat
-regionDepthST limit rm start = do
-  mr <- lookupST rm start
-  case mr of
-    Nothing => pure 0
-    Just rn => do
-      curRef <- newSTRef rn.parent
-      accRef <- newSTRef (the Nat 0)
-      whileFuelST limit (do
-        mp <- readSTRef curRef
-        case mp of
-          Nothing => pure False
-          Just p  => do
-            modifySTRef accRef S
-            mpn <- lookupST rm p
-            case mpn of
-              Nothing => do writeSTRef curRef Nothing; pure False
-              Just pn => do writeSTRef curRef pn.parent; pure True)
-      readSTRef accRef
+export
+closeType : Closing s k -> Ty -> ST s (Maybe Ty)
+closeType env ty = do
+  Just (Element t _) <- convert env ty | _ => pure Nothing
+  pure (Just t)
 
-public export
-isFnReturningRegionST : Nat -> RegionId -> STTable s RegionNode -> RegionId -> ST s Bool
-isFnReturningRegionST limit rootR rm start = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just r  => do
-        mrn <- lookupST rm r
-        case mrn of
-          Nothing => do writeSTRef curRef Nothing; pure False
-          Just rn =>
-            ifST (isValueSubRegion rn.kind)
-              (do writeSTRef curRef Nothing; pure False)
-              (ifST (r == rootR)
-                (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-                (do writeSTRef curRef rn.parent; pure (isJust rn.parent))))
-  readSTRef resRef
+export
+closeRegions : Closing s k -> List RegionNode -> ST s (Maybe (List RegionNode))
+closeRegions env = mapStrictST (\r => do
+  Just args <- mapStrictST (\a => do
+    Just t <- closeType env a.argTy | _ => pure Nothing
+    pure (Just ({argTy := t} a))) r.args | _ => pure Nothing
+  pure (Just ({args := args} r)))
 
-public export
-inSameValueBodyST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
-inSameValueBodyST limit rm bodyRgn start = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mr <- readSTRef curRef
-    case mr of
-      Nothing => pure False
-      Just cur =>
-        ifST (cur == bodyRgn)
-          (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False)
-          (do mrn <- lookupST rm cur
-              case mrn of
-                Nothing => do writeSTRef curRef Nothing; pure False
-                Just cr =>
-                  ifST (isValueSubRegion cr.kind)
-                    (do writeSTRef curRef Nothing; pure False)
-                    (do writeSTRef curRef cr.parent; pure (isJust cr.parent))))
-  readSTRef resRef
+export
+closeSum : Closing s k -> (Nat, List (List Ty)) -> ST s (Maybe (Nat, List (List Ty)))
+closeSum env (sid, cs) = do
+  Just rows <- mapStrictST (\fields => do
+    Just (Element ts _) <- convertList env fields | _ => pure Nothing
+    pure (Just ts)) cs | _ => pure Nothing
+  pure (Just (sid,rows))
+
+||| A lift must reach this function's root. The containing region count
+||| bounds a simple parent path. A cycle or an absent parent is an error.
+export
+regionDepthST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s (Maybe Nat)
+regionDepthST limit rm root = walk limit 0
+  where
+    walk : Nat -> Nat -> RegionId -> ST s (Maybe Nat)
+    walk Z _ _ = pure Nothing
+    walk (S fuel) depth r = do
+      Just row <- lookupST rm r | Nothing => pure Nothing
+      case row.parent of
+        Nothing => pure (if r == root && row.kind == RgnFnBody then Just depth else Nothing)
+        Just parent => walk fuel (S depth) parent
+
+||| Abort on the first failed edit. A missing body never shifts a later
+||| function or constructor into the failed slot.
+export
+mapCheckedST : (a -> ST s (Either e b)) -> List a -> ST s (Either e (List b))
+mapCheckedST f = go []
+  where
+    go : List b -> List a -> ST s (Either e (List b))
+    go rev [] = pure (Right (reverse rev))
+    go rev (x :: xs) = do
+      Right y <- f x | Left err => pure (Left err)
+      go (y :: rev) xs
 
 -- Domain-specific node rewrite helpers & checked `FnBuildST` graph builder
 
-||| Rewrite a lifted `OpLambda` into its closure-sum constructor (`CAtom` for
-||| zero-capture lambdas, `InstCon` for capturing lambdas), keeping `nd.ty`
-||| as `TClosure cid` until global type rewriting.
+||| Close the instruction and its result at the same time.
 public export
 retargetLambdaToClosureCtor : Nat -> Nat -> Bool -> UOpNode -> UOpNode
 retargetLambdaToClosureCtor sumId ctorId isZeroCap nd =
   if isZeroCap
-    then rewriteNodeInstr (InstConst (CAtom sumId ctorId)) [] nd
-    else rewriteNodeInstr (InstCon sumId ctorId 0) nd.src nd
+    then recipeNode nd.nodeId nd.home (PKConst (CAtom sumId ctorId))
+    else (mkStmtNode nd.nodeId (TSum sumId) nd.home nd.src (InstCon sumId ctorId FreshCell)).node
 
 ||| Rewrite an `OpApply` node into a direct call to its closure family's dispatcher.
 public export
-rewriteApplyToCall : Nat -> String -> UOpNode -> UOpNode
-rewriteApplyToCall dispIdx dispName nd =
-  rewriteNodeInstr (InstCall dispIdx dispName) nd.src nd
-
-||| Promote an `OpReturn` terminator into an `OpTailCall` to the dispatcher.
-public export
-promoteReturnToTailCall : Nat -> String -> List UOpId -> UOpNode -> UOpNode
-promoteReturnToTailCall dispIdx dispName args nd =
-  (mkTermNode nd.nodeId nd.flags TUnit nd.home args (InstTailCall dispIdx dispName)).node
-
-||| Renumber a surviving `OpParam` slot while preserving its exact `OwnershipMode`.
-public export
-renumberParamSlot : Nat -> UOpNode -> UOpNode
-renumberParamSlot idx nd =
-  case nd.instr of
-    InstParam _ m => rewriteNodeInstr (InstParam idx m) nd.src nd
-    _             => nd
+rewriteApplyToCall : String -> UOpNode -> UOpNode
+rewriteApplyToCall dispName nd =
+  (mkStmtNode nd.nodeId nd.ty nd.home nd.src (InstCall dispName)).node
 
 ||| Update a capture-bearing `OpLambda` or `OpMemoDelay` after dead-capture pruning.
 public export
 pruneCaptureNode : List UOpId -> UOpNode -> UOpNode
 pruneCaptureNode liveSrc nd =
   -- A captured suspension stays per-allocation even when its last field dies.
-  let ins = case nd.instr of
-              InstMemoDelay caf r => InstMemoDelay (caf && isNil nd.src) r
-              other => other
-  in rewriteNodeInstr ins liveSrc nd
+  case nd.instr of
+    InstMemoDelay caf r => (mkStmtNode nd.nodeId nd.ty nd.home liveSrc (InstMemoDelay (caf && isNil nd.src) r)).node
+    InstLambda cid r => (mkStmtNode nd.nodeId (TClosure cid) nd.home liveSrc (InstLambda cid r)).node
+    _ => nd
 
 ||| Terminator node handle minted exclusively by terminator emitters on `FnBuildST`,
 ||| making non-terminator region terminators unrepresentable during synthesis.
@@ -227,7 +180,6 @@ export
 record FnBuildST (0 s : Type) where
   constructor MkFnBuildST
   fnName   : String
-  fnParams : List (Ty, OwnershipMode)
   fnRetTy  : Ty
   nextN    : STRef s UOpId
   nextR    : STRef s RegionId
@@ -235,13 +187,13 @@ record FnBuildST (0 s : Type) where
   rgnsVec  : STVec s RegionNode
 
 export
-newFnBuildST : String -> List (Ty, OwnershipMode) -> Ty -> ST s (FnBuildST s)
-newFnBuildST nm ps rt = do
+newFnBuildST : String -> Ty -> ST s (FnBuildST s)
+newFnBuildST nm rt = do
   nn <- newSTRef (the UOpId 0)
   nr <- newSTRef (the RegionId 1)
   nv <- newSTVec 16
   rv <- newSTVec 8
-  pure (MkFnBuildST nm ps rt nn nr nv rv)
+  pure (MkFnBuildST nm rt nn nr nv rv)
 
 export
 allocRegionIdST : FnBuildST s -> ST s RegionId
@@ -262,58 +214,52 @@ pushCheckedNodeST b cn = do
   pure cn.node.nodeId
 
 export
-emitParamST : FnBuildST s -> RegionId -> Nat -> Ty -> OwnershipMode -> ST s UOpId
-emitParamST b h slot t m = do
+emitArgST : FnBuildST s -> (Ty, OwnershipMode) -> ST s BlockArg
+emitArgST b (t, m) = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkParamNode nid t h slot m)
+  pure (MkBlockArg nid t m)
 
 export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
 emitFieldST b h sid cid fidx fty cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkPureNode nid 0 fty h [cell] (InstField sid cid fidx))
+  pushCheckedNodeST b (mkStmtNode nid fty h [cell] (InstField sid cid fidx))
 
 export
 emitTagST : FnBuildST s -> RegionId -> UOpId -> ST s UOpId
 emitTagST b h cell = do
   nid <- allocNodeIdST b
-  pushCheckedNodeST b (mkPureNode nid 0 (TInt W32 Unsigned) h [cell] InstTag)
+  pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
-emitTailCallTermST : FnBuildST s -> RegionId -> Nat -> String -> List UOpId -> ST s TermId
-emitTailCallTermST b h fnIdx fnNm args = do
+emitTailCallTermST : FnBuildST s -> RegionId -> String -> List UOpId -> ST s TermId
+emitTailCallTermST b h fnNm args = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h args (InstTailCall fnIdx fnNm)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fnNm)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
 emitSwitchTermST b h scrut arms defR = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [scrut] (InstSwitch arms defR)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [scrut] (InstSwitch arms defR)))
 
 export
 emitCrashTermST : FnBuildST s -> RegionId -> CrashCause -> Loc -> ST s TermId
 emitCrashTermST b h cause loc = do
   nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstCrash cause loc)))
+  map MkTermId (pushCheckedNodeST b (mkTermNode nid h [] (InstCrash cause loc)))
 
 export
-emitUnreachableTermST : FnBuildST s -> RegionId -> ST s TermId
-emitUnreachableTermST b h = do
-  nid <- allocNodeIdST b
-  map MkTermId (pushCheckedNodeST b (mkTermNode nid 0 TUnit h [] (InstUnreachable True)))
-
-export
-addRootRegionST : FnBuildST s -> RegionId -> List UOpId -> List UOpId -> TermId -> ST s ()
+addRootRegionST : FnBuildST s -> RegionId -> List BlockArg -> List UOpId -> TermId -> ST s ()
 addRootRegionST b rid ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (mkRootRegion rid ps ss tm)
+  _ <- pushSTVec b.rgnsVec (MkRegionNode rid Nothing RgnFnBody ps [] ss tm)
   pure ()
 
 export
 addChildRegionST : FnBuildST s -> RegionId -> RegionId -> RegionKind ->
-                   List UOpId -> List UOpId -> TermId -> ST s ()
+                   List BlockArg -> List UOpId -> TermId -> ST s ()
 addChildRegionST b rid par knd ps ss (MkTermId tm) = do
-  _ <- pushSTVec b.rgnsVec (mkChildRegion rid par knd ps ss tm)
+  _ <- pushSTVec b.rgnsVec (MkRegionNode rid (Just par) knd ps [] ss tm)
   pure ()
 
 export
@@ -321,87 +267,36 @@ finishFnBuildST : FnBuildST s -> RegionId -> ST s FnGraph
 finishFnBuildST b rootR = do
   nds <- toListSTVec b.nodesVec
   rgs <- toListSTVec b.rgnsVec
-  pure (MkFnGraph b.fnName b.fnParams b.fnRetTy rootR nds rgs)
+  pure (MkFnGraph b.fnName b.fnRetTy rootR nds rgs)
 
-||| Remap a single node's ID, home region, operand IDs, and instruction child
-||| regions while checking every handle against `nMap`/`rMap`.
-public export
-remapNodeCheckedST : STRef s (Maybe String) -> STTable s Nat -> STTable s Nat ->
-                     UOpId -> UOpNode -> ST s UOpNode
-remapNodeCheckedST errRef nMap rMap newId nd = do
-  let reqN = requireRemapST errRef "node" nMap
-      reqR = requireRemapST errRef "region" rMap
-  h'    <- reqR nd.home
-  ss'   <- mapListST reqN nd.src
-  instr <- traverseInstrRegions reqR nd.instr
-  pure (MkUOpNode newId nd.flags nd.ty h' ss' instr)
-
-||| Remap a single region's ID, parent, surviving params, surviving statements,
-||| and terminator while checking every handle against `nMap`/`rMap`.
-public export
-remapRegionCheckedST : STRef s (Maybe String) -> STTable s Nat -> STTable s Nat ->
-                       RegionId -> Maybe RegionId -> RegionKind ->
-                       (UOpId -> ST s Bool) -> (UOpId -> ST s Bool) ->
-                       RegionNode -> ST s RegionNode
-remapRegionCheckedST errRef nMap rMap newId par' knd' skipParam skipStmt rn = do
-  let reqN = requireRemapST errRef "node" nMap
-  psAcc <- newSTRef (the (List UOpId) [])
-  forEachST rn.params (\u => do
-    sk <- skipParam u
-    unlessST sk (do u' <- reqN u; modifySTRef psAcc (u' ::)))
-  stAcc <- newSTRef (the (List UOpId) [])
-  forEachST rn.stmts (\u => do
-    sk <- skipStmt u
-    unlessST sk (do u' <- reqN u; modifySTRef stAcc (u' ::)))
-  tm' <- reqN rn.term
-  psRev <- readSTRef psAcc
-  stRev <- readSTRef stAcc
-  pure (MkRegionNode newId par' knd' (reverse psRev) (reverse stRev) tm')
+export
+numberValueST : STRef s Nat -> STTable s Nat -> UOpId -> ST s ()
+numberValueST next tbl old = do
+  i <- readSTRef next
+  insertST tbl old i
+  writeSTRef next (S i)
 
 ||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
 ||| verifying that no surviving node, region, instruction, or root references
 ||| a removed/stale node or region handle.
 public export
-compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s -> ST s (Either String FnGraph)
-compactFnGraphCheckedST fg rmNodeBits rmRgnBits = do
-  rMap <- newSTTable (maxRgnCap fg.regions)
-  nMap <- newSTTable (maxNodeCap fg.nodes)
-  errRef <- newSTRef (the (Maybe String) Nothing)
-  keptRgns <- newSTVec (length fg.regions)
-  keptNodes <- newSTVec (length fg.nodes)
-  nextR <- newSTRef (the Nat 0)
-  nextN <- newSTRef (the Nat 0)
-  forEachST fg.regions (\rn => do
-    rm <- testBitST rmRgnBits rn.rgnId
-    unlessST rm (do
-      nid <- readSTRef nextR; insertST rMap rn.rgnId nid
-      _ <- pushSTVec keptRgns (nid, rn); writeSTRef nextR (S nid)))
-  forEachST fg.nodes (\nd => do
-    rm <- testBitST rmNodeBits nd.nodeId
-    unlessST rm (do
-      nid <- readSTRef nextN; insertST nMap nd.nodeId nid
-      _ <- pushSTVec keptNodes (nid, nd); writeSTRef nextN (S nid)))
-  kNodes <- toListSTVec keptNodes
-  kRgns  <- toListSTVec keptRgns
-  let reqR = requireRemapST errRef "region" rMap
-      isRm = testBitST rmNodeBits
-  outNodes <- newSTVec (length kNodes)
-  forEachST kNodes (\(newId, nd) => do
-    nd' <- remapNodeCheckedST errRef nMap rMap newId nd
-    _ <- pushSTVec outNodes nd'; pure ())
-  outRgns <- newSTVec (length kRgns)
-  forEachST kRgns (\(newId, rn) => do
-    p' <- case rn.parent of
-            Nothing => pure Nothing
-            Just p  => map Just (reqR p)
-    rn' <- remapRegionCheckedST errRef nMap rMap newId p' rn.kind isRm isRm rn
-    _ <- pushSTVec outRgns rn'
-    pure ())
-  newRoot <- reqR fg.root
-  mErr <- readSTRef errRef
-  case mErr of
-    Just err => pure (Left ("compactFnGraph(" ++ fg.fnName ++ "): " ++ err))
-    Nothing  => do
-      nsOut <- toListSTVec outNodes
-      rsOut <- toListSTVec outRgns
-      pure (Right (MkFnGraph fg.fnName fg.params fg.retTy newRoot nsOut rsOut))
+compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
+                          (UOpId -> ST s Bool) -> ST s (Either String FnGraph)
+compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
+  let ds = definitionsOf fg
+  nodes <- rankLive defId ds (idExtent defId ds 0) keep
+  regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0)
+                      (\r => map not (testBitST rmRgnBits r.rgnId))
+  Just out <- packGraphST fg nodes regions (expandStmtsST retain)
+    | Nothing => pure (Left ("compactFnGraph(" ++ fg.fnName ++ "): stale reference to removed definition or region"))
+  pure (Right out)
+  where
+    keep : Definition -> ST s Bool
+    keep (Argument r _) = map not (testBitST rmRgnBits r)
+    keep (Result n) = map not (testBitST rmNodeBits n.nodeId)
+
+    retain : UOpId -> ST s (List UOpId)
+    retain u = do
+      False <- testBitST rmNodeBits u | _ => pure []
+      skip <- unschedule u
+      pure (if skip then [] else [u])

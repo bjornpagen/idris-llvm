@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Top-level function specialization, entry wrapper assembly, and whole-module
-||| lowering into canonical 45-op `UOp.Wire.UIRModule`.
+||| lowering into canonical `UOp.Arena.UIRModule`.
 module Front.Lower
 
 import Algebra
@@ -48,10 +48,8 @@ import UOp.Contract
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
-import UOp.Rust
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default covering
 
@@ -66,29 +64,10 @@ isCrashCapableLib fullN gdef =
     ([c, b, a], _) => a.text == "Control" && b.text == "Monad" && c.text == "Identity"
     _ => False
 
-isDecEqCoreNS : Name -> Bool
-isDecEqCoreNS n = case nameNS n of [c, b, a] => a.text == "Decidable" && b.text == "Equality" && c.text == "Core"; _ => False
-
-isFromEqEscape : Name -> Bool
-isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b.text == "Equality" && go fullN; _ => False
-  where
-    go : Name -> Bool
-    go (NS _ n) = go n; go (Nested _ n) = go n
-    go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
-
 isPrimEqTy : Ty -> Bool
 isPrimEqTy (TInt _ _) = True; isPrimEqTy TF64 = True; isPrimEqTy TChar = True
 isPrimEqTy TStr = True;       isPrimEqTy TBig = True; isPrimEqTy TBool = True
 isPrimEqTy _ = False
-
-record FnScopeSave where
-  constructor MkFnScopeSave
-  sInUser : Bool
-  sDecEqC : Bool
-  sCallFc : Maybe FC
-  sCov    : Bool
-  sFnTy   : Maybe ClosedTerm
-  sFnAr   : Nat
 
 record FnLookupRes where
   constructor MkFnLookupRes
@@ -111,8 +90,8 @@ describeGrowth : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> {
                  Nat -> StaticArg -> StaticArg -> Core String
 describeGrowth nm ty sas env args slot prev next = do
   st <- get LSt
-  let params = maybe [] names st.curFnTy
-      inner = minus (envSize env).size st.curFnArity
+  let params = maybe [] names st.activeFn.curFnTy
+      inner = minus (envSize env).size st.activeFn.curFnArity
       localName : Nat -> LocalVal -> ClosedTerm
       localName i _ =
         let name = if i < inner then Nothing else getAt (minus i inner) params
@@ -135,13 +114,11 @@ describeGrowth nm ty sas env args slot prev next = do
       _ => ""
     rankChange _ _ = ""
 
--- A matching spelling in a project, a shadow package or a build directory
--- is an ordinary function. The installed origin only selects a candidate.
--- Defunctionalization still checks the recursion and the complete worker.
+-- Only an explicit home address comes from the library. Traversals
+-- carry their own operand and recursion evidence after specialization.
 scheduledRoot : {auto c : Ref Ctxt Defs} -> Name -> FC -> Nat -> Core (Maybe String)
 scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
   let Just symbol = (case (show nm, show source) of
-        ("Concurrent.Parallel.mapOrdered", "Concurrent.Parallel") => Just (mapRoot i)
         ("Concurrent.Sharded.at", "Concurrent.Sharded") => Just (atRoot i)
         _ => Nothing)
     | _ => pure Nothing
@@ -150,6 +127,17 @@ scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
   installed <- libInstallDirectory "idris-concurrency-0.1.0"
   pure (if pkg.name == "idris-concurrency" && pkg.dir == installed then Just symbol else Nothing)
 scheduledRoot _ _ _ = pure Nothing
+
+-- An expanded dispatcher can reuse an old node number for a different
+-- application. Publish the finished graph and replace its origins together.
+installBody : FnInfo -> FnBuilder -> FnGraph -> LowerState -> LowerState
+installBody info builder graph st =
+  let key : Int = cast info.fnIdx
+      recordSites : IntMap Sites -> IntMap Sites
+      recordSites = case sitesFor builder of
+        [] => IntMap.delete key
+        sites => IntMap.insert key sites
+   in { fnGraphs $= IntMap.insert key graph, premiseSites $= recordSites } st
 
 mutual
   cbs : LowerCallbacks
@@ -169,8 +157,7 @@ mutual
     let inputs = map (\a => (a, operand a)) staticArgs
     MkFnLookupRes fnInUser effUserFc key mHit curStack <- do
       st <- get LSt
-      let inU = isUserFC st.userMods gdef.location
-          uFc = if inU then Nothing else if isUserFC st.userMods fc then Just fc else st.userCallFc
+      let (inU, uFc) = sourceAt st fc gdef
           site = do u <- uFc
                     guard (isCrashCapableLib fullN gdef)
                     let MkLoc file line col = fcToLoc u
@@ -187,18 +174,19 @@ mutual
           rejectSpec key (refuse RefPolymorphism (fromMaybe fc effUserFc) msg
                             "keep recursive type arguments stable and pass changing state as runtime data")
         Right active => case gdef.definition of
-          PMDef _ pmArgs body =>
-            bindL (classifyFnParams fc (length pmArgs) gdef.type staticArgs) $ \(pClasses, retTyTerm) =>
+          PMDef _ original source =>
+            bindL (classifyFnParams fc (length original) gdef.type staticArgs) $ \(ps, retTyTerm) =>
+              bindL (projectBody fc original gdef.type source ps) $ \(pmArgs ** (fnTy, pClasses, body)) =>
               bindL (lowerTypeTerm fc retTyTerm) $ \rawRetTy =>
               bindL (case (execIO, rawRetTy) of
                        (True, TClosure cid) =>
                          bindL (requireClosHandle fc cid) $ \h =>
-                           case h.argParams of
-                             [(TUnit, Owned)] => ok (True, h.retTy)
-                             _                => ok (False, rawRetTy)
+                           case h.closBinder of
+                             RuntimeBinder TUnit Owned => ok (True, h.retTy)
+                             _ => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
               if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs lenv args else do
-              let rtParams = concatMap (\case PRuntime t m _ _ => [(t, m)]
+              let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
                                               PStaticCap _ ts => map (\t => (t, Owned)) ts
                                               _ => []) pClasses
                   badFromEq = isFromEqEscape fullN
@@ -208,7 +196,7 @@ mutual
                        "Decidable.Equality.FromEq reaches Builtin.believe_me on a non-primitive type"
                        "define DecEq by pattern matching instead of FromEq")
                 else do
-                  let isCov = case gdef.totality.isCovering of IsCovering => True; _ => False
+                  let current = functionScope fullN gdef (fnInUser, effUserFc) fnTy (length pmArgs)
                   (info, saved) <- do
                     st1 <- get LSt
                     candidate <- if isIOFn || fnInUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
@@ -217,40 +205,33 @@ mutual
                           Just sym => sym
                           Nothing => "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
                         fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
-                        prev    = MkFnScopeSave st1.inUserCode st1.inDecEqCore st1.userCallFc st1.inCovering st1.curFnTy st1.curFnArity
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))
                     put LSt ({ nextFn := S fnIdx, instances $= putSpec key (SpecPending fnInfo)
-                             , specStack := active, inUserCode := fnInUser
-                             , inDecEqCore := isDecEqCoreNS fullN, userCallFc := effUserFc, inCovering := isCov
-                             , curFnTy := Just gdef.type, curFnArity := length pmArgs
+                             , specStack := active, activeFn := current
                              } st1)
-                    pure (fnInfo, prev)
+                    pure (fnInfo, st1.activeFn)
                   let (paramUids, b0) = initFnBuilder info.mangledName rtParams retTy
                       bodyFc = if gdef.location == EmptyFC then fc else gdef.location
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
-                    walkTree body (\leaf, tree =>
+                    walkProjected body (\leaf, tree =>
                       lowerTree cbs bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
-                  put LSt ({ specStack := curStack, inUserCode := saved.sInUser
-                           , inDecEqCore := saved.sDecEqC, userCallFc := saved.sCallFc, inCovering := saved.sCov
-                           , curFnTy := saved.sFnTy, curFnArity := saved.sFnAr
-                           } st2)
+                  put LSt ({ specStack := curStack, activeFn := saved } st2)
                   case res of
                     Left err => do
                       when st2.traceLower $
                         coreLift (ignore $ fPutStrLn stderr ("[trace] while lowering " ++ info.mangledName ++
                           " parameters=" ++ show pmArgs ++ " runtime=" ++ show rtParams ++ " at " ++ show fc))
                       rejectSpec key err
-                    Right term@(_, _, builder) => do
+                    Right term@(_, builder) => do
                       case finishRoot term of
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
                           st3 <- get LSt
-                          put LSt ({ instances $= putSpec key (SpecResolved info)
-                                   , premiseSites $= sitesFor info.fnIdx builder
-                                   , fnGraphs $= insert (cast info.fnIdx) fg } st3)
+                          put LSt (installBody info builder fg
+                            ({ instances $= putSpec key (SpecResolved info) } st3))
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
@@ -261,63 +242,47 @@ mutual
           _              => rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
-  feedPolyArgs : {0 vs : Scope} -> FC -> LocalEnv vs -> Term vs ->
-                 List (Either ClosedTerm Ty) -> List UOpId -> List (Term vs) ->
-                 ({0 ws : Scope} -> LocalEnv ws -> Term ws -> List (Term ws) -> Core (Either FrontErr r)) ->
-                 Core (Either FrontErr r)
-  feedPolyArgs _ env body [] _ acc k = k env body (reverse acc)
-  feedPolyArgs fc env body (Left sArg :: sp) rts acc k =
-    feedPolyArgs fc env body sp rts (weakenClosed env sArg :: acc) k
-  feedPolyArgs fc env body (Right rtTy :: sp) (u :: rts) acc k =
-    let nm = MN (known Kx) 0 in
-    feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (vRt u rtTy) env) (weaken body) sp rts
-      (Local fc Nothing 0 First :: map weaken acc) k
-  feedPolyArgs fc env body (Right _ :: sp) [] acc k = feedPolyArgs fc env body sp [] acc k
-
   lowerPolySite : ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
   lowerPolySite key site mems = do
-    let rtTys = mapMaybe (\case Right t => Just t; Left _ => Nothing) site.paArgSpecs
-        params = (TSum site.paPolySid, Owned) :: map (\t => (t, Owned)) rtTys
-        (pIds, b0) = initFnBuilder site.paName params site.paRetTy
-        polyUid = fromMaybe 0 (getAt 0 pIds)
-        rtUids  = drop 1 pIds
-        (tagUid, b1) = emitTag polyUid b0
+    let info = site.function
+    let (polyUid :: rtUids, b0) = initFnBuilder info.mangledName info.paramTys info.retTy
+      | _ => failE (ErrIO ("missing closure argument for " ++ info.mangledName))
+    Right (tagUid, b1) <- pure (emitTag (fcToLoc site.paFc) polyUid b0) | Left err => failE err
     st0 <- get LSt
     put LSt ({ polySites $= insert key ({ paDoneCnt := length mems } site) } st0)
     bindL (buildArms polyUid rtUids mems b1) $ \(arms, b2) =>
-      let (_, _, bd0) = enterSubRegion RgnSwitchArm [] b2 in
-      bindL (finishSubRegionM (InstCrash CrashPremiseFalse (fcToLoc site.paFc), [], bd0)) $ \(defArm, b3) =>
-      bindL (finishRootM (InstSwitch arms defArm, [tagUid], b3)) $ \fg => do
+      bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
+      bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
         st1 <- get LSt
-        put LSt ({ fnGraphs $= insert (cast site.paFnIdx) fg } st1)
+        put LSt (installBody info b3 fg st1)
         ok ()
     where
-      projCaps : UOpId -> Nat -> Nat -> List Ty -> FnBuilder -> (List (UOpId, Ty), FnBuilder)
-      projCaps _ _ _ [] b = ([], b)
-      projCaps pUid cid idx (t :: ts) b =
-        let (u, b1) = emitField site.paPolySid cid idx t pUid b
-            (rs, b2) = projCaps pUid cid (S idx) ts b1
-        in ((u, t) :: rs, b2)
-
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
                   Core (Either FrontErr (List (Integer, RegionId), FnBuilder))
       buildArms _ _ [] b = ok ([], b)
       buildArms pUid rtUids (m :: ms) b =
-        let (_, _, ba0) = enterSubRegion RgnSwitchArm [] b
-            (capVals, ba1) = projCaps pUid m.pmCtorId 0 m.pmCapTys ba0 in
+        bindL (pure (emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b))) $ \(capVals, ba1) =>
         peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
-          feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
-            bindL (lowerTail cbs m.pmFc armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
-                             (TargetReturn site.paRetTy) ba1) $ \term =>
+          let target = TargetReturn site.function.retTy
+              invoke = case (site.paArgument, rtUids) of
+                (Left arg, []) =>
+                  lowerTail cbs m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
+                (Right ty, [u]) =>
+                  let nm = MN (known Kx) 0
+                      env = LCons {x = nm} (VRuntime u ty) capEnv
+                  in lowerTail cbs m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
+                _ => failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
+                              "supply one operand for a runtime parameter")
+          in bindL invoke $ \term =>
             bindL (finishSubRegionM term) $ \(armR, ba3) =>
-            bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtorId, armR) :: rest, bFin)
+            bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
   lowerPendingPolySites : LowerM ()
   lowerPendingPolySites = do
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
-          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.paFnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
+          in s.paDoneCnt /= cnt || isNothing (lookup (cast s.function.fnIdx) st.fnGraphs)) (SortedMap.toList st.polySites)
     case pending of
       [] => ok ()
       ((k, s) :: _) =>
@@ -325,46 +290,30 @@ mutual
         bindL (lowerPolySite k s mems) $ \() => lowerPendingPolySites
 
 buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
-buildEntryWrapper fc mainInfo =
+buildEntryWrapper fc mainInfo = do
+  let [] = mainInfo.paramTys
+    | _ => failE (refuse RefProgram fc "entry point main requires runtime arguments"
+                     "define main as an IO action with no parameters")
   let (_, b0) = initFnBuilder "idris_main" [] TUnit
-      (callArgs, b0a) : (List UOpId, FnBuilder) = case mainInfo.paramTys of
-        [] => ([], b0)
-        _  => let (u, ba) = emitConst CUnit b0 in (replicate (length mainInfo.paramTys) u, ba)
-      (mUid, b1) = emitCall mainInfo.fnIdx mainInfo.mangledName mainInfo.retTy callArgs b0a
-  in case mainInfo.retTy of
-    TUnit => finishRootM (InstReturn, [mUid], b1)
+  Right (mUid, b1) <- pure (emitCall (fcToLoc fc) mainInfo [] b0) | Left err => failE err
+  case mainInfo.retTy of
+    TUnit => finishRootM (YieldValue mUid, b1)
     TClosure cid =>
       bindL (requireClosHandle fc cid) $ \h =>
-        case h.argParams of
-          [(TUnit, Owned)] =>
+        case h.closBinder of
+          RuntimeBinder TUnit Owned =>
             let (wUid, b2) = emitConst CUnit b1 in
             bindL (emitApplyHandleM fc h mUid [wUid] b2) $ \(_, b3) =>
-              finishRootM (InstReturn, [wUid], b3)
+              finishRootM (YieldValue wUid, b3)
           _ => failE (refuse RefProgram fc
                         ("entry point main returned closure with non-IO parameter signature " ++ show h.argParams)
                         "give main the type IO ()")
-    _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (InstReturn, [uUnit], b2)
+    _ => let (uUnit, b2) = emitConst CUnit b1 in finishRootM (YieldValue uUnit, b2)
 
-verifyAllFns : Bool -> IntMap FnGraph -> UIRModule -> Either FrontErr ()
-verifyAllFns trace fnGraphs mod =
-  go (MkVerifyIndex (Specialized byId) (indexSums mod.sums)) 0 [] mod.fns
-  where
-    byId : Nat -> Maybe FnSig
-    byId fid =
-      let key = cast {to = Int} fid
-      in if cast key == fid then graphSignature <$> lookup key fnGraphs else Nothing
-
-    -- Pass the compiled index as a value. Specializing a partially applied
-    -- callback over its construction can rebuild every sum for each function.
-    go : VerifyIndex -> Nat -> List String -> List FnGraph -> Either FrontErr ()
-    go _ Z _ [] = Right ()
-    go _ n errs [] = Left (ErrIO ("internal verifier failed on " ++ show n ++ " fns:\n" ++ joinBy "\n" (reverse errs)))
-    go ix n errs (fg :: rest) = case verifyFnWith PhPreDefunc ix fg of
-      Right _ => go ix n errs rest
-      Left e => let details = if n < 10
-                      then ("@" ++ fg.fnName ++ ": " ++ show e ++ if trace then "\n" ++ show fg else "") :: errs
-                      else errs
-                in go ix (S n) details rest
+||| Only executable programs acquire the zero-argument IO wrapper. A library
+||| keeps the concrete parameters and return of its checked operation.
+public export
+data Entry = Program | Library Name (List Name)
 
 -- A suspended memo owns its environment until it owns its result.
 -- Both states are possible at a store, even when the result is scalar.
@@ -372,12 +321,30 @@ record Captures where
   constructor MkCaptures
   closures : IntMap (List Ty)
   delays : SortedMap Ty (List Ty)
+  -- A constructor loses its closure edges only if every occurrence stores
+  -- literal, empty environments. A parameter or a projection loses that
+  -- evidence, even if another allocation stores a lambda of the same type.
+  closed : Maybe (SortedMap (Nat, Nat) Bool)
+
+closureField : Ty -> Bool
+closureField (TClosure _) = True
+closureField _ = False
+
+-- Only scalar values and the runtime's leaf objects cannot supply new
+-- functional data. Unknown external products open the constructor set.
+leafResult : Ty -> Bool
+leafResult TBig = True
+leafResult TStr = True
+leafResult TBuilder = True
+leafResult TBuffer = True
+leafResult t = not (isManagedTy t)
 
 ||| Reject any reference cycle crossing a mutable cell (`IORef` / `IOArray`).
-checkMutableCycles : Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
-checkMutableCycles trace fc sumInfos fns = do
-  caps <- foldlM collectFn (MkCaptures empty empty) fns
-  let fromFns = foldl (\acc, fg => foldl (\a, n => mutParts a n.ty) acc fg.nodes) (Seen.empty, []) fns
+checkMutableCycles : Entry -> Bool -> FC -> IntMap SumInfo -> List FnGraph -> Either FrontErr ()
+checkMutableCycles entry trace fc sumInfos fns = do
+  let origin = case entry of Program => Just SortedMap.empty; Library {} => Nothing
+  caps <- foldlM collectFn (MkCaptures empty empty origin) fns
+  let fromFns = foldl (foldDefinitions (\a, _, t => mutParts a t)) (Seen.empty, []) fns
       (_, roots) = foldl (\acc, si => foldl (\a, c => foldl mutParts a c.fieldTys) acc si.ctors)
                          fromFns (values sumInfos)
   checkRoots caps (reverse roots)
@@ -386,20 +353,35 @@ checkMutableCycles trace fc sumInfos fns = do
     collectFn acc fg = case filter hasEnv fg.nodes of
       [] => Right acc
       envs =>
-        let tys = foldl (\m, n => insert (cast n.nodeId) n.ty m) empty fg.nodes
-        in foldlM (collect tys) acc envs
+        let tys = foldDefinitions (\m, u, t => insert (cast u) t m) empty fg
+            closed = foldl recordLambda IntMap.empty envs
+        in foldlM (collect tys closed) acc envs
       where
+        recordLambda : IntMap UOpId -> UOpNode -> IntMap UOpId
+        recordLambda m nd = case nd.instr of
+          InstLambda {} => if isNil nd.src then insert (cast nd.nodeId) nd.nodeId m else m
+          _ => m
+
         hasEnv : UOpNode -> Bool
         hasEnv nd = case nd.instr of
           InstLambda {} => True
           InstMemoDelay {} => True
+          InstCon sid _ _ => isJust acc.closed && maybe False (any (any closureField . (.fieldTys)) . (.ctors)) (lookup (cast sid) sumInfos)
+          InstExtCall {} => not (leafResult nd.ty)
+          InstReuse {} => True
           _ => False
 
-        collect : IntMap Ty -> Captures -> UOpNode -> Either FrontErr Captures
-        collect tys acc nd = do
+        collect : IntMap Ty -> IntMap UOpId -> Captures -> UOpNode -> Either FrontErr Captures
+        collect tys closed acc nd = do
           Just fields <- pure (traverse (\u => lookup (cast u) tys) nd.src)
             | Nothing => Left (ErrIO ("unknown capture in " ++ fg.fnName))
           case (nd.instr, nd.ty) of
+            (InstCon s k FreshCell, TSum _) =>
+              let direct = all (\(u,t) => not (closureField t) || lookup (cast u) closed == Just u) (zip nd.src fields)
+                  add = \m => SortedMap.insert (s,k) (direct && SortedMap.lookup (s,k) m /= Just False) m
+              in Right ({ closed $= map add } acc)
+            (InstExtCall {}, _) => Right ({ closed := Nothing } acc)
+            (InstReuse {}, _) => Right ({ closed := Nothing } acc)
             (InstLambda cid _, TClosure sig) =>
               if cid /= sig then Left (ErrIO ("wrong closure signature in " ++ fg.fnName))
               else Right ({ closures $= IntMap.insertWith (++) (cast cid) fields } acc)
@@ -429,8 +411,13 @@ checkMutableCycles trace fc sumInfos fns = do
     addCell acc@(seen, roots) t e =
       if Seen.contains t seen then acc else mutParts (Seen.insert t seen, t :: roots) e
 
+    kept : Captures -> CtorInfo -> List Ty
+    kept cc ci = case cc.closed >>= SortedMap.lookup (ci.ctorSum, ci.ctorId) of
+      Just True => filter (not . closureField) ci.fieldTys
+      _ => ci.fieldTys
+
     tyChildren : Captures -> Ty -> List Ty
-    tyChildren _  (TSum sid)     = maybe [] (concatMap (.fieldTys) . (.ctors)) (lookup (cast sid) sumInfos)
+    tyChildren cc (TSum sid)     = maybe [] (concatMap (kept cc) . (.ctors)) (lookup (cast sid) sumInfos)
     tyChildren cc (TClosure cid) = fromMaybe [] (lookup (cast cid) cc.closures)
     tyChildren cc (TMemo e) = e :: fromMaybe [] (lookup e cc.delays)
     tyChildren _ t = parts t
@@ -472,11 +459,6 @@ findMain _ [] = pure Nothing
 findMain defs (cand :: rest) =
   maybe (findMain defs rest) (\gd => pure (Just (cand, gd))) !(lookupCtxtExact cand defs.gamma)
 
-||| Only executable programs acquire the zero-argument IO wrapper. A library
-||| keeps the concrete parameters and return of its checked operation.
-public export
-data Entry = Program | Library Name (List Name)
-
 -- A definition may bind fewer arguments on its left side than its
 -- signature declares. Apply the remaining argument groups inside the
 -- wrapper so no closure ever crosses the wire.
@@ -487,7 +469,7 @@ resultGroups fc (TClosure cid) =
 resultGroups _ ty = ok ([], ty)
 
 finishExport : FC -> List ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM FnGraph
-finishExport _ [] value [] b = finishRootM (InstReturn, [value], b)
+finishExport _ [] value [] b = finishRootM (YieldValue value, b)
 finishExport _ [] _ _ _ = failE (ErrIO "unused library parameters")
 finishExport fc (h :: rest) value args b =
   let (xs, more) = splitAt (length h.argParams) args in
@@ -500,8 +482,8 @@ exportWrapper fc i info =
     let params = map (\(t, _) => (t, Owned)) (info.paramTys ++ concatMap (.argParams) groups)
         (args, b0) = initFnBuilder (libraryRoot i) params ret
         (direct, trailing) = splitAt (length info.paramTys) args
-        (value, b1) = emitCall info.fnIdx info.mangledName info.retTy direct b0
-    in finishExport fc groups value trailing b1
+    in bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
+       finishExport fc groups value trailing b1
 
 otherExports : FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
 otherExports _ _ [] acc = ok (reverse acc)
@@ -519,7 +501,7 @@ entryFunction (Library _ rest) fc info =
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> List RustLeaf -> Core (Either FrontErr UIRModule)
+              Entry -> ModuleIdent -> Bool -> RustRegistry -> Core (Either FrontErr UIRModule)
 lowerModule entry mainMod doTrace imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
@@ -539,7 +521,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) True False Nothing empty NameMap.empty Nothing False doTrace Nothing 0 empty empty empty [] imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty empty imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
@@ -550,14 +532,11 @@ lowerModule entry mainMod doTrace imports = do
         Right () <- auditAfterLower mainMod mainDef | Left err => failE err
         do
           stFin <- get LSt
+          Just signatures <- pure (closureSignatures stFin.closTable)
+            | Nothing => failE (ErrIO "closure registry lost its declaration order")
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = attribute stFin.premiseSites (values stFin.fnGraphs ++ wrappers)
+              allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
-          case checkMutableCycles doTrace mainDef.location stFin.sumInfos allFns of
+          case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err
-            Right () => do
-              let mod = MkUIRModule root allSums allFns
-              when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] verifying module")
-              case verifyAllFns doTrace stFin.fnGraphs mod of
-                Left err => failE err
-                Right () => ok mod
+            Right () => ok (MkUIRModule root allSums signatures allFns)

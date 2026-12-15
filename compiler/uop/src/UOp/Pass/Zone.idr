@@ -37,7 +37,7 @@ getConstST fuel nodes aliases u = do
   ru <- resolveAliasST fuel aliases u
   mnd <- lookupNatMap nodes ru
   pure (case mnd of
-          Just nd => case (nd.op, nd.arg) of (OpConst, ArgConst cv) => Just cv; _ => Nothing
+          Just nd => case nd.instr of InstConst cv => Just cv; _ => Nothing
           Nothing => Nothing)
 
 getSignedConstST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> ST s (Maybe Integer)
@@ -45,10 +45,20 @@ getSignedConstST fuel nodes aliases u = do
   mc <- getConstST fuel nodes aliases u
   pure (case mc of Just (CBits w _ raw) => Just (toSigned w raw); _ => Nothing)
 
-isZeroConstST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> ST s Bool
-isZeroConstST fuel nodes aliases u = do
-  mc <- getConstST fuel nodes aliases u
-  pure (case mc of Just (CBits w _ raw) => maskBits w raw == 0; _ => False)
+-- Bounds checks have a local consumer for difference constraints.
+-- Partial scalar operations instead require an established operand in
+-- the graph passed to the next phase. A temporary zone cannot be that
+-- operand, even if the operation would succeed on the current path.
+public export
+GuardZone : Type -> Type
+GuardZone s = Maybe (STDbm s)
+
+export
+usesBounds : Instruction -> Bool
+usesBounds (InstGuard GuardInBounds _ _) = True
+usesBounds (InstGuard GuardInRange _ _) = True
+usesBounds (InstGuard GuardFitsByte _ _) = True
+usesBounds _ = False
 
 -- Scalar fact extraction, guard checking/recording, and boolean branch refinement
 
@@ -59,16 +69,16 @@ recordScalarFactsST fuel nodes aliases u dbm = do
   case mnd of
     Nothing => pure ()
     Just nd =>
-      case (nd.op, nd.arg, nd.src) of
-        (OpConst, ArgConst (CBits w Signed raw), _) =>
+      case (nd.instr, nd.src) of
+        (InstConst (CBits w Signed raw), _) =>
           addEqIntegerDbm dbm u (toSigned w raw)
-        (OpConst, ArgConst (CBits w Unsigned raw), _) =>
+        (InstConst (CBits w Unsigned raw), _) =>
           addEqIntegerDbm dbm u (maskBits w raw)
-        (OpConst, ArgConst (CBool b), _) =>
+        (InstConst (CBool b), _) =>
           addEqConstDbm dbm u (if b then 1 else 0)
-        (OpConst, ArgConst (CChar c), _) =>
+        (InstConst (CChar c), _) =>
           addEqConstDbm dbm u (cast (ord c))
-        (OpCast, ArgCast CastZExt, [s0Raw]) => do
+        (InstCast CastZExt, [s0Raw]) => do
           s0 <- resolveAliasST fuel aliases s0Raw
           msn <- lookupNatMap nodes s0
           case msn of
@@ -84,62 +94,61 @@ recordScalarFactsST fuel nodes aliases u dbm = do
 
 export
 checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId ->
-                        (UOpId, GuardCondition UOpId) -> STDbm s -> ST s Bool
+                        GuardView UOpId k xs -> GuardZone s -> ST s Bool
 checkGuardRedundantST fuel nodes aliases check dbm =
   case check of
-    (x, NonZeroInt) => do
-      mc <- getConstST fuel nodes aliases x
-      let cOk = case mc of Just (CBits w _ raw) => maskBits w raw /= 0; _ => False
-      ifST cOk (pure True) (impliesNonZeroDbm dbm x)
-    (i, SignedIndexBelow len) => do
+    Guarded x NonZeroInt _ => established GuardNonZero x
+    Guarded x FiniteDouble _ => established GuardFinite x
+    Guarded i (SignedIndexBelow len) _ => do
       mi <- getSignedConstST fuel nodes aliases i
       ml <- getSignedConstST fuel nodes aliases len
       let cOk = case (mi, ml) of (Just si, Just sl) => si >= 0 && si < sl; _ => False
-      ifST cOk (pure True) (impliesInBoundsDbm dbm i len)
-    (off, SignedSliceWithin cnt sz) => do
+      ifST cOk (pure True) (bounds (\z => impliesInBoundsDbm z i len))
+    Guarded off (SignedSliceWithin cnt sz) _ => do
       mo <- getSignedConstST fuel nodes aliases off
       mc <- getSignedConstST fuel nodes aliases cnt
       ms <- getSignedConstST fuel nodes aliases sz
       let cOk = case (mo, mc, ms) of
                   (Just so, Just sc, Just ss) => so >= 0 && sc >= 0 && so <= ss && sc <= ss - so
                   _ => False
-      ifST cOk (pure True) (impliesInRangeDbm dbm off cnt sz)
-    (x, FitsByte) => do
+      ifST cOk (pure True) (bounds (\z => impliesInRangeDbm z off cnt sz))
+    Guarded x FitsByte _ => do
       mx <- getSignedConstST fuel nodes aliases x
       let cOk = case mx of Just sx => sx >= 0 && sx < 256; _ => False
-      ifST cOk (pure True) (impliesFitsByteDbm dbm x)
-    (x, FiniteDouble) => do
-      mc <- getConstST fuel nodes aliases x
-      pure (case mc of Just (CF64 bits) => isFiniteF64Bits bits; _ => False)
-    (x, NonEmptyString) => do
+      ifST cOk (pure True) (bounds (\z => impliesFitsByteDbm z x))
+    Guarded x NonEmptyString _ => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CStr s) => s /= ""; _ => False)
     _ => pure False
+  where
+    established : GuardKind -> UOpId -> ST s Bool
+    established kind x = map (maybe False (establishesUnary kind)) (lookupNatMap nodes x)
+
+    bounds : (STDbm s -> ST s Bool) -> ST s Bool
+    bounds query = maybe (pure False) query dbm
 
 export
-recordGuardFactsST : UOpId -> (UOpId, GuardCondition UOpId) -> STDbm s -> ST s ()
-recordGuardFactsST result check dbm =
+recordGuardFactsST : UOpId -> GuardView UOpId k xs -> GuardZone s -> ST s ()
+recordGuardFactsST _ _ Nothing = pure ()
+recordGuardFactsST result check (Just dbm) =
   case check of
-    (x, NonZeroInt) => do
-      addNonZeroDbm dbm x
-      addAliasDbm dbm result x
-    (i, SignedIndexBelow len) => do
+    Guarded x NonZeroInt _ => addAliasDbm dbm result x
+    Guarded i (SignedIndexBelow len) _ => do
       addGeConstDbm dbm i 0
       addVarDiffDbm dbm i len (-1)
       addAliasDbm dbm result i
-    (off, SignedSliceWithin cnt sz) => do
+    Guarded off (SignedSliceWithin cnt sz) _ => do
       addGeConstDbm dbm off 0
       addGeConstDbm dbm cnt 0
       addVarDiffDbm dbm off sz 0
       addVarDiffDbm dbm cnt sz 0
       addAliasDbm dbm result off
-    (x, FitsByte) => do
+    Guarded x FitsByte _ => do
       addGeConstDbm dbm x 0
       addLeConstDbm dbm x 255
       addAliasDbm dbm result x
     _ => pure ()
 
-export
 refineBoolST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> Bool -> STDbm s -> ST s ()
 refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut startVal
   where
@@ -150,11 +159,11 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
       case msn of
         Nothing => pure ()
         Just sn =>
-          case (sn.op, sn.arg, sn.src) of
-            (OpAlu, ArgAlu AluNot, [inner]) => do
+          case (sn.instr, sn.src) of
+            (InstAlu AluNot, [inner]) => do
               rIn <- resolveAliasST fuel aliases inner
               go k rIn (not val)
-            (OpAlu, ArgAlu aop, [aRaw, bRaw]) => do
+            (InstAlu aop, [aRaw, bRaw]) => do
               a <- resolveAliasST fuel aliases aRaw
               b <- resolveAliasST fuel aliases bRaw
               man <- lookupNatMap nodes a
@@ -175,18 +184,8 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
                                  ms <- getSignedConstST fuel nodes aliases b
                                  pure (case ms of Just sb => sb >= 0; Nothing => False))
                         whenST bNN (do addGeConstDbm dbm a 0; addVarDiffDbm dbm a b (-1)))
-                    AluEq =>
-                      ifST val (addAliasDbm dbm a b) (do
-                        zb <- isZeroConstST fuel nodes aliases b
-                        whenST zb (addNonZeroDbm dbm a)
-                        za <- isZeroConstST fuel nodes aliases a
-                        whenST za (addNonZeroDbm dbm b))
-                    AluNe =>
-                      ifST (not val) (addAliasDbm dbm a b) (do
-                        zb <- isZeroConstST fuel nodes aliases b
-                        whenST zb (addNonZeroDbm dbm a)
-                        za <- isZeroConstST fuel nodes aliases a
-                        whenST za (addNonZeroDbm dbm b))
+                    AluEq => whenST val (addAliasDbm dbm a b)
+                    AluNe => unlessST val (addAliasDbm dbm a b)
                     _ => pure ()
                 _ => pure ()
             _ => pure ()
@@ -194,33 +193,24 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
 -- Scoped region zone transitions backed by O(1) `snapshotDbm` / `rollbackDbm`
 
 export
-withSwitchArmZoneST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> STDbm s ->
-                      UOpId -> Bool -> Integer -> ST s a -> ST s a
-withSwitchArmZoneST fuel nodes aliases dbm scrut scrutIsBool key act =
+withSwitchEntryST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> GuardZone s ->
+                    UOpId -> Bool -> SwitchFact -> ST s a -> ST s a
+withSwitchEntryST _ _ _ Nothing _ _ _ act = act
+withSwitchEntryST fuel nodes aliases (Just dbm) scrut scrutIsBool fact act =
   withDbmScope dbm (do
-    addEqIntegerDbm dbm scrut key
-    whenST scrutIsBool (refineBoolST fuel nodes aliases scrut (key /= 0) dbm)
+    let refine = \b => whenST scrutIsBool (refineBoolST fuel nodes aliases scrut b dbm)
+    case fact of
+      SoleKey key => do addEqIntegerDbm dbm scrut key
+                        refine (key /= 0)
+      ExcludesZero => refine True
+      ExcludesOne => refine False
+      AnyKey => pure ()
     act)
 
-hasZeroArmKey : List (Integer, RegionId) -> Bool
-hasZeroArmKey [] = False
-hasZeroArmKey ((k, _) :: rest) = k == 0 || hasZeroArmKey rest
-
+-- Only lexical children inherit the zone. Changes are local to the
+-- child, including each separate iteration of a loop.
 export
-withSwitchDefaultZoneST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> STDbm s ->
-                          UOpId -> Bool -> List (Integer, RegionId) -> ST s a -> ST s a
-withSwitchDefaultZoneST fuel nodes aliases dbm scrut scrutIsBool arms act =
-  withDbmScope dbm (do
-    whenST (hasZeroArmKey arms) (addNonZeroDbm dbm scrut)
-    whenST scrutIsBool (case arms of
-      [(k, _)] => refineBoolST fuel nodes aliases scrut (k == 0) dbm
-      _        => pure ())
-    act)
-
-||| Enter a child region (`Loop`, `Join`, `ArrayBuild`, `Range`, `Reduce`, `Wait`,
-||| or isolated `Lambda`/`MemoDelay`/`ArrayUpdate`). Non-isolated children inherit
-||| the outer DBM under O(1) snapshot/rollback; isolated children start fresh.
-export
-withChildRegionZoneST : Bool -> STDbm s -> (STDbm s -> ST s a) -> ST s a
-withChildRegionZoneST True  _   k = do isoDbm <- newSTDbm; k isoDbm
-withChildRegionZoneST False dbm k = withDbmScope dbm (k dbm)
+withChildRegionZoneST : Bool -> GuardZone s -> (GuardZone s -> ST s a) -> ST s a
+withChildRegionZoneST _ Nothing k = k Nothing
+withChildRegionZoneST True (Just _) k = do child <- newSTDbm; k (Just child)
+withChildRegionZoneST False zone@(Just dbm) k = withDbmScope dbm (k zone)

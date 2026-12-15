@@ -60,18 +60,25 @@ impl Runtime {
         unsafe { &(*self.words.add((id / 64) as usize)).0 }
     }
 
+    // Quotient/remainder partitioning puts every empty lane at the end.
+    // Only this prefix belongs to the current generation.
+    fn active_lanes(&self, total: u64) -> u32 {
+        total.min(self.count.into()) as u32
+    }
+
     // Only the exclusive dispatcher writes ones. A claimant clears a bit
     // exactly once, on taking the last interval in that lane. The bitmap
     // can be stale-positive. Completion is determined by the join.
-    pub(super) fn prepare(&self, total: u64) {
-        for i in 0..self.count {
+    pub(super) fn prepare(&self, total: u64) -> u32 {
+        let active = self.active_lanes(total);
+        for i in 0..active {
             self.slot(i).cursor.0.store(0, Relaxed);
         }
-        let active = total.min(self.count.into()) as u32;
-        for i in (0..self.count).step_by(64) {
+        for i in (0..active).step_by(64) {
             let bits = active.saturating_sub(i).min(64);
             self.available(i).store(u64::MAX.checked_shr(64 - bits).unwrap_or(0), Relaxed);
         }
+        active
     }
 
     // Successful claims are disjoint. Exhaustion is permanent until the
@@ -97,16 +104,20 @@ impl Runtime {
     }
 
     pub(super) fn claim(&self, total: u64, id: u32, lane: &mut u32) -> Option<Range<u64>> {
-        if let Some(range) = self.take(total, *lane) {
+        let active = self.active_lanes(total);
+        // A late or spurious wake can still steal from an active victim.
+        // Its own old cursor and the inactive bitmap words remain untouched.
+        if *lane < active && let Some(range) = self.take(total, *lane) {
             return Some(range);
         }
         let mut found = None;
         self.slot(id).locality.peers(id, self.count, |span| {
             let mut first = span.start;
-            while first < span.end {
+            let end = span.end.min(active);
+            while first < end {
                 let base = first & !63;
                 let mut bits = self.available(first).load(Relaxed) & (u64::MAX << (first - base));
-                first = base.saturating_add(64).min(span.end);
+                first = base.saturating_add(64).min(end);
                 while bits != 0 {
                     let victim = base + bits.trailing_zeros();
                     if victim >= first {

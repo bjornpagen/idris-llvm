@@ -13,6 +13,7 @@ import TTImp.Elab.Check
 import TTImp.Elab.Dot
 import TTImp.TTImp
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 
@@ -739,6 +740,46 @@ mutual
            then pure res
            else registerDot rig env fc UnderAppliedCon (fst res) (snd res)
 
+-- Normalising holes can contract a beta redex before strict lowering
+-- sees its actuals. Name the function with a typed let at live calls.
+total
+heldHead : FC -> Name -> (q : RigCount) -> (0 live : isErased q = False) ->
+           Term vs -> Term vs -> Term vs
+heldHead fc n q live fn ty = Bind fc n (Let fc q fn ty) (Local fc (Just True) 0 First)
+
+-- Conversion can look through that let only along a spine of literal
+-- arguments. Each step preserves the actual and its source location.
+data LiteralStep : Name -> Term vs -> Term vs -> Type where
+  Untouched : LiteralStep n t t
+  HeadOnly : (0 same : (n == k) = True) ->
+             LiteralStep n (Bind atBind k (Let bc q rhs ty) (Local lc b Z p)) rhs
+  ConstantArg : LiteralStep n f g ->
+                LiteralStep n (App atCall f (PrimVal atArg v)) (App atCall g (PrimVal atArg v))
+  UniverseArg : LiteralStep n f g ->
+                LiteralStep n (App atCall f (TType atArg u)) (App atCall g (TType atArg u))
+
+total
+literalSpine : (n : Name) -> (t : Term vs) -> Subset (Term vs) (LiteralStep n t)
+literalSpine n (App fc f (PrimVal atArg v)) =
+  let Element g kept = literalSpine n f in Element (App fc g (PrimVal atArg v)) (ConstantArg kept)
+literalSpine n (App fc f (TType atArg u)) =
+  let Element g kept = literalSpine n f in Element (App fc g (TType atArg u)) (UniverseArg kept)
+literalSpine n (Bind fc k (Let bc q f ty) (Local lc b Z p)) with (n == k) proof same
+  _ | True = Element f (HeadOnly same)
+  _ | False = Element (Bind fc k (Let bc q f ty) (Local lc b Z p)) Untouched
+literalSpine _ tm = Element tm Untouched
+
+applicationHead : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                  ElabMode -> RigCount -> FC -> Term vs -> Glued vs ->
+                  Core (Term vs, Term vs -> Term vs)
+applicationHead InExpr q fc fn ty with (isErased q) proof erasedArg
+  _ | True = pure (fn, id)
+  _ | False = do
+    name <- genName (known Karg)
+    pure (heldHead fc name q erasedArg fn !(getTerm ty),
+          \t => let Element r _ = literalSpine name t in r)
+applicationHead _ _ _ fn _ = pure (fn, id)
+
 export
 checkApp : {vars : _} ->
            {auto c : Ref Ctxt Defs} ->
@@ -785,22 +826,14 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
            !(checkAppWith rig elabinfo nest env fc ntm nty (Just fn, arglen) expargs autoargs namedargs False exp)
   where
 
-    -- An application of a primitive conversion (fromInteger etc) to a
-    -- constant, a literal, takes its one form where its type writes its
-    -- values as the literal is (`Normalise.normalisePrims`).
     normalisePrims : {vs : _} ->
                      List Name -> Env Term vs ->
                      (Term vs, Glued vs) ->
                      Core (Term vs, Glued vs)
-    normalisePrims prims env res
-        = do tm <- Normalise.normalisePrims (siteOf (elabMode elabinfo))
-                                            isIPrimVal
-                                            prims n expargs (fst res) env
-             pure (fromMaybe (fst res) tm, snd res)
-      where
-        siteOf : ElabMode -> LiteralSite
-        siteOf (InLHS _) = OnLeftHandSide
-        siteOf _ = InTerm
+    normalisePrims prims env (tm, ty) = do
+      result <- readLiteralAt (elabMode elabinfo) tm $ \site =>
+        fromMaybe tm <$> Normalise.normalisePrims site isIPrimVal prims n expargs tm env
+      pure (result, ty)
 
     updateElabInfo : List Name -> ElabMode -> Name ->
                      List RawImp -> ElabInfo -> Core ElabInfo
@@ -816,4 +849,6 @@ checkApp rig elabinfo nest env fc (IVar fc' n) expargs autoargs namedargs exp
 checkApp rig elabinfo nest env fc fn expargs autoargs namedargs exp
    = do (fntm, fnty_in) <- checkImp rig elabinfo nest env fn Nothing
         fnty <- getNF fnty_in
-        checkAppWith rig elabinfo nest env fc fntm fnty (Nothing, 0) expargs autoargs namedargs False exp
+        (head, settle) <- applicationHead (elabMode elabinfo) rig fc fntm fnty_in
+        (tm, ty) <- checkAppWith rig elabinfo nest env fc head fnty (Nothing, 0) expargs autoargs namedargs False exp
+        pure (settle tm, ty)

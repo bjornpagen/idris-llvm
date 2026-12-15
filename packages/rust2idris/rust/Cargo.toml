@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 r2i-contract.workspace = true
+r2i-cargo.workspace = true

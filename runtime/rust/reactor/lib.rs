@@ -31,7 +31,7 @@ unsafe extern "C" {
         source: *const u8,
         key: *mut u64,
     ) -> i32;
-    fn idris_rt_reactor_step(op: *const u8, key: u64, action: Action, output: *mut u8) -> i32;
+    fn idris_rt_reactor_collect(op: *const u8, key: u64, action: Action, output: *mut u8) -> i32;
     fn idris_rt_reactor_wake(key: u64);
     fn idris_rt_panic() -> !;
 }
@@ -184,7 +184,7 @@ impl<T: 'static> Operation<T> {
     #[inline]
     pub fn request_cancel(&'static self, key: u64) -> Result<(), i32> {
         let status = unsafe {
-            idris_rt_reactor_step(
+            idris_rt_reactor_collect(
                 self.identity.as_ptr(),
                 key,
                 Action::Request,
@@ -209,47 +209,51 @@ impl<T> Ticket<T> {
     }
 
     #[inline]
-    fn step(&mut self, action: Action) -> Result<Option<T>, i32> {
+    fn collect(&mut self, action: Action) -> Result<Poll<Option<T>>, i32> {
         let mut output = MaybeUninit::<T>::uninit();
         let status = unsafe {
-            idris_rt_reactor_step(
+            idris_rt_reactor_collect(
                 self.op.identity.as_ptr(),
                 self.key,
                 action,
                 output.as_mut_ptr().cast(),
             )
         };
-        if status != 0 || action != Action::Poll {
-            self.key = 0;
+        if status == 0 && action == Action::Poll {
+            return Ok(Poll::Pending);
         }
+        self.key = 0;
         match status {
-            1 => Ok(Some(unsafe { output.assume_init() })),
-            0 => Ok(None),
-            error => Err(-error),
+            1 => Ok(Poll::Ready(Some(unsafe { output.assume_init() }))),
+            abi::CANCELLED => Ok(Poll::Ready(None)),
+            error if error < 0 => Err(-error),
+            _ => unsafe { idris_rt_panic() },
         }
     }
 
     #[inline]
-    pub fn poll(&mut self) -> Result<Poll<T>, i32> {
-        Ok(match self.step(Action::Poll)? {
-            Some(value) => Poll::Ready(value),
-            None => Poll::Pending,
-        })
+    pub fn poll(&mut self) -> Result<Poll<Option<T>>, i32> {
+        self.collect(Action::Poll)
     }
 
     #[inline]
-    pub fn wait(mut self) -> Result<T, i32> {
-        match self.step(Action::Wait)? {
-            Some(value) => Ok(value),
-            // A wait status must be terminal even across a separate link.
-            None => unsafe { idris_rt_panic() },
+    fn join(mut self, action: Action) -> Result<Option<T>, i32> {
+        match self.collect(action)? {
+            Poll::Ready(winner) => Ok(winner),
+            Poll::Pending => unsafe { idris_rt_panic() },
         }
+    }
+
+    /// None is a committed cancellation, never a driver error.
+    #[inline]
+    pub fn wait(self) -> Result<Option<T>, i32> {
+        self.join(Action::Wait)
     }
 
     /// A committed result wins over a later cancellation.
     #[inline]
-    pub fn cancel(mut self) -> Result<Option<T>, i32> {
-        self.step(Action::Cancel)
+    pub fn cancel(self) -> Result<Option<T>, i32> {
+        self.join(Action::Cancel)
     }
 }
 
@@ -258,7 +262,7 @@ impl<T> Drop for Ticket<T> {
     fn drop(&mut self) {
         if self.key != 0 {
             unsafe {
-                idris_rt_reactor_step(
+                idris_rt_reactor_collect(
                     self.op.identity.as_ptr(),
                     self.key,
                     Action::Cancel,

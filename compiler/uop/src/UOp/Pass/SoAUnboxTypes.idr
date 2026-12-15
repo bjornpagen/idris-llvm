@@ -11,7 +11,6 @@ import Data.Nat
 import UOp.Arena
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -142,13 +141,13 @@ soaScalarIsUnboxed TF8E4M3 _ = Refl; soaScalarIsUnboxed TF8E5M2 _ = Refl; soaSca
 soaScalarIsUnboxed (TVec _ _) h = absurd h
 soaScalarIsUnboxed TUnit h = absurd h; soaScalarIsUnboxed TChar h = absurd h
 soaScalarIsUnboxed TBig h = absurd h; soaScalarIsUnboxed TStr h = absurd h
-soaScalarIsUnboxed TBuilder h = absurd h; soaScalarIsUnboxed THandle h = absurd h
+soaScalarIsUnboxed TBuilder h = absurd h
 soaScalarIsUnboxed (TSum _) h = absurd h; soaScalarIsUnboxed (TProd _) h = absurd h
 soaScalarIsUnboxed (TArray _ _) h = absurd h; soaScalarIsUnboxed (TLArray _ _) h = absurd h
 soaScalarIsUnboxed TBuffer h = absurd h; soaScalarIsUnboxed (TIORef _) h = absurd h
 soaScalarIsUnboxed (TIOArray _) h = absurd h; soaScalarIsUnboxed (TClosure _) h = absurd h
 soaScalarIsUnboxed (TMemo _) h = absurd h; soaScalarIsUnboxed (THolePtr _) h = absurd h
-soaScalarIsUnboxed TReuseTok h = absurd h; soaScalarIsUnboxed (TForeign _) h = absurd h
+soaScalarIsUnboxed TReuseTok h = absurd h
 
 ||| Every SoA column scalar requires zero Perceus RC traffic per element.
 public export
@@ -160,13 +159,13 @@ soaScalarIsNotManaged TF8E4M3 _ = Refl; soaScalarIsNotManaged TF8E5M2 _ = Refl; 
 soaScalarIsNotManaged (TVec _ _) h = absurd h
 soaScalarIsNotManaged TUnit h = absurd h; soaScalarIsNotManaged TChar h = absurd h
 soaScalarIsNotManaged TBig h = absurd h; soaScalarIsNotManaged TStr h = absurd h
-soaScalarIsNotManaged TBuilder h = absurd h; soaScalarIsNotManaged THandle h = absurd h
+soaScalarIsNotManaged TBuilder h = absurd h
 soaScalarIsNotManaged (TSum _) h = absurd h; soaScalarIsNotManaged (TProd _) h = absurd h
 soaScalarIsNotManaged (TArray _ _) h = absurd h; soaScalarIsNotManaged (TLArray _ _) h = absurd h
 soaScalarIsNotManaged TBuffer h = absurd h; soaScalarIsNotManaged (TIORef _) h = absurd h
 soaScalarIsNotManaged (TIOArray _) h = absurd h; soaScalarIsNotManaged (TClosure _) h = absurd h
 soaScalarIsNotManaged (TMemo _) h = absurd h; soaScalarIsNotManaged (THolePtr _) h = absurd h
-soaScalarIsNotManaged TReuseTok h = absurd h; soaScalarIsNotManaged (TForeign _) h = absurd h
+soaScalarIsNotManaged TReuseTok h = absurd h
 
 ||| Every SoA column scalar is automatically GPU/SIMD kernel-admissible.
 public export
@@ -178,13 +177,13 @@ soaScalarIsGpuScalar TF8E4M3 _ = Refl; soaScalarIsGpuScalar TF8E5M2 _ = Refl; so
 soaScalarIsGpuScalar (TVec _ _) h = absurd h
 soaScalarIsGpuScalar TUnit h = absurd h; soaScalarIsGpuScalar TChar h = absurd h
 soaScalarIsGpuScalar TBig h = absurd h; soaScalarIsGpuScalar TStr h = absurd h
-soaScalarIsGpuScalar TBuilder h = absurd h; soaScalarIsGpuScalar THandle h = absurd h
+soaScalarIsGpuScalar TBuilder h = absurd h
 soaScalarIsGpuScalar (TSum _) h = absurd h; soaScalarIsGpuScalar (TProd _) h = absurd h
 soaScalarIsGpuScalar (TArray _ _) h = absurd h; soaScalarIsGpuScalar (TLArray _ _) h = absurd h
 soaScalarIsGpuScalar TBuffer h = absurd h; soaScalarIsGpuScalar (TIORef _) h = absurd h
 soaScalarIsGpuScalar (TIOArray _) h = absurd h; soaScalarIsGpuScalar (TClosure _) h = absurd h
 soaScalarIsGpuScalar (TMemo _) h = absurd h; soaScalarIsGpuScalar (THolePtr _) h = absurd h
-soaScalarIsGpuScalar TReuseTok h = absurd h; soaScalarIsGpuScalar (TForeign _) h = absurd h
+soaScalarIsGpuScalar TReuseTok h = absurd h
 
 ||| Every flattened `SoAColumn` yields a valid GPU/SIMD array element type.
 public export

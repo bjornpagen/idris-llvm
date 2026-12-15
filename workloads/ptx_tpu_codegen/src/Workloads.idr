@@ -169,12 +169,12 @@ mkDenseContractionGraph name inTy accTy m n k allowContract swapInputSlots =
       (iK,    b14) = addN 0 (TInt W64 Signed) rK [] (InstParam 0 Borrow) b13
       -- Reduce body (rK): load A[m*K + k], load B[k*N + n], widen if needed, multiply
       (ia,    b15) = idx2D rK iM cK iK b14
-      (ldA,   b16) = addN 0 inTy rK [pA, ia] (InstLoad LoadBorrow) b15
+      (ldA,   b16) = addN 0 inTy rK [pA, ia] InstLoad b15
       (valA,  b17) = if inTy == accTy
                        then (ldA, b16)
                        else addN 0 accTy rK [ldA] (InstCast CastNumWiden) b16
       (ib,    b18) = idx2D rK iK cN iN b17
-      (ldB,   b19) = addN 0 inTy rK [pB, ib] (InstLoad LoadBorrow) b18
+      (ldB,   b19) = addN 0 inTy rK [pB, ib] InstLoad b18
       (valB,  b20) = if inTy == accTy
                        then (ldB, b19)
                        else addN 0 accTy rK [ldB] (InstCast CastNumWiden) b19
@@ -186,7 +186,7 @@ mkDenseContractionGraph name inTy accTy m n k allowContract swapInputSlots =
       redFl        = if allowContract then nfFpContract else 0
       (redId, b24) = addN redFl accTy rN [cK, cZero] (InstReduce AcAdd rK) b23
       (ic,    b25) = idx2D rN iM cN iN b24
-      (stC,   b26) = addN 0 TUnit rN [pOut, ic, redId] (InstStore StoreRaw) b25
+      (stC,   b26) = addN 0 TUnit rN [pOut, ic, redId] InstStore b25
       (retN,  b27) = addN 0 TUnit rN [cUnit] InstReturn b26
       b28          = finishRgn rN (Just rM) RgnRangeBody [iN] [redId, stC] retN b27
       -- Outer spatial range body (rM)
@@ -225,13 +225,13 @@ mkRowReduceGraph name elemTy ac seedBits rows cols allowContract =
       (iCol,  b10) = addN 0 (TInt W64 Signed) rCol [] (InstParam 0 Borrow) b9
       -- Reduce body (rCol): load X[row * cols + col]
       (ix,    b11) = idx2D rCol iRow cCols iCol b10
-      (ldX,   b12) = addN 0 elemTy rCol [pX, ix] (InstLoad LoadBorrow) b11
+      (ldX,   b12) = addN 0 elemTy rCol [pX, ix] InstLoad b11
       (retC,  b13) = addN 0 TUnit rCol [ldX] InstReturn b12
       b14          = finishRgn rCol (Just rRow) RgnReduceBody [iCol] [ldX] retC b13
       -- Row range body (rRow): reduce + store Out[row]
       redFl        = if allowContract then nfFpContract else 0
       (redId, b15) = addN redFl elemTy rRow [cCols, cSeed] (InstReduce ac rCol) b14
-      (stOut, b16) = addN 0 TUnit rRow [pOut, iRow, redId] (InstStore StoreRaw) b15
+      (stOut, b16) = addN 0 TUnit rRow [pOut, iRow, redId] InstStore b15
       (retRw, b17) = addN 0 TUnit rRow [cUnit] InstReturn b16
       b18          = finishRgn rRow (Just rRoot) RgnRangeBody [iRow] [redId, stOut] retRw b17
       -- Root region
@@ -282,32 +282,32 @@ mkIndexedPacked4Graph name scaleTy m n kWords =
       (iN,    b19) = addN 0 (TInt W64 Signed) rN [] (InstParam 0 Borrow) b18
       (iK,    b20) = addN 0 (TInt W64 Signed) rK [] (InstParam 0 Borrow) b19
       -- Outer M-loop gathers row index: rowIdx = pIdx[iM]
-      (rowIx, b21) = addN 0 (TInt W64 Signed) rM [pIdx, iM] (InstLoad LoadBorrow) b20
+      (rowIx, b21) = addN 0 (TInt W64 Signed) rM [pIdx, iM] InstLoad b20
       -- Reduce body (rK):
       -- 1) packed word load pW[rowIdx * kWords + iK] + nibble shift/mask unpack
       (wIx,   b22) = idx2D rK rowIx cKW iK b21
-      (wWord, b23) = addN 0 (TInt W32 Unsigned) rK [pW, wIx] (InstLoad LoadBorrow) b22
+      (wWord, b23) = addN 0 (TInt W32 Unsigned) rK [pW, wIx] InstLoad b22
       (wShr,  b24) = addN 0 (TInt W32 Unsigned) rK [wWord, cSh0] (InstAlu AluShrU) b23
       (wNib,  b25) = addN 0 (TInt W32 Unsigned) rK [wShr, cMsk] (InstAlu AluAnd) b24
       (wF32,  b26) = addN 0 TF32 rK [wNib] (InstCast CastUIToFP) b25
       -- 2) group scale load pSc[rowIdx * kScales + (iK >> 1)]
       (grpK,  b27) = addN 0 (TInt W64 Signed) rK [iK, cSh1] (InstAlu AluShrS) b26
       (scIx,  b28) = idx2D rK rowIx cKS grpK b27
-      (scRaw, b29) = addN 0 scaleTy rK [pSc, scIx] (InstLoad LoadBorrow) b28
+      (scRaw, b29) = addN 0 scaleTy rK [pSc, scIx] InstLoad b28
       (scF32, b30) = if scaleTy == TF32
                        then (scRaw, b29)
                        else addN 0 TF32 rK [scRaw] (InstCast CastNumWiden) b29
       (wSc,   b31) = addN 0 TF32 rK [wF32, scF32] (InstAlu AluFMul) b30
       -- 3) dense RHS load pRhs[iK * N + iN]
       (rIx,   b32) = idx2D rK iK cN iN b31
-      (rhsV,  b33) = addN 0 TF32 rK [pRhs, rIx] (InstLoad LoadBorrow) b32
+      (rhsV,  b33) = addN 0 TF32 rK [pRhs, rIx] InstLoad b32
       (prod,  b34) = addN 0 TF32 rK [wSc, rhsV] (InstAlu AluFMul) b33
       (retK,  b35) = addN 0 TUnit rK [prod] InstReturn b34
       b36          = finishRgn rK (Just rN) RgnReduceBody [iK] [wWord, scRaw, rhsV] retK b35
       -- Inner N-loop: reduce + store pOut[iM * N + iN]
       (redId, b37) = addN nfFpContract TF32 rN [cKW, cZero] (InstReduce AcAdd rK) b36
       (outIx, b38) = idx2D rN iM cN iN b37
-      (stOut, b39) = addN 0 TUnit rN [pOut, outIx, redId] (InstStore StoreRaw) b38
+      (stOut, b39) = addN 0 TUnit rN [pOut, outIx, redId] InstStore b38
       (retN,  b40) = addN 0 TUnit rN [cUnit] InstReturn b39
       b41          = finishRgn rN (Just rM) RgnRangeBody [iN] [redId, stOut] retN b40
       -- Outer M-loop: gather rowIx, then N-range
@@ -343,11 +343,11 @@ mkFNeEdgeGraph name n =
       (cOne,  b7)  = constFloatSeed rRoot TF32 0x3FF0000000000000 b6
       (cZero, b8)  = constFloatSeed rRoot TF32 f64PosZeroBits b7
       (iI,    b9)  = addN 0 (TInt W64 Signed) rI [] (InstParam 0 Borrow) b8
-      (vA,    b10) = addN 0 TF32 rI [pA, iI] (InstLoad LoadBorrow) b9
-      (vB,    b11) = addN 0 TF32 rI [pB, iI] (InstLoad LoadBorrow) b10
+      (vA,    b10) = addN 0 TF32 rI [pA, iI] InstLoad b9
+      (vB,    b11) = addN 0 TF32 rI [pB, iI] InstLoad b10
       (cmp,   b12) = addN 0 TBool rI [vA, vB] (InstAlu AluFNe) b11
       (sel,   b13) = addN 0 TF32 rI [cmp, cOne, cZero] InstWhere b12
-      (stO,   b14) = addN 0 TUnit rI [pOut, iI, sel] (InstStore StoreRaw) b13
+      (stO,   b14) = addN 0 TUnit rI [pOut, iI, sel] InstStore b13
       (retI,  b15) = addN 0 TUnit rI [cUnit] InstReturn b14
       b16          = finishRgn rI (Just rRoot) RgnRangeBody [iI] [vA, vB, stO] retI b15
       (rng,   b17) = addN 0 TUnit rRoot [cN] (InstRange AxisGlobal rI) b16
@@ -369,8 +369,8 @@ mkCastsEdgeGraph name n =
       (cN,    b5)  = constI64 rRoot (cast n) b4
       (cUnit, b6)  = constUnit rRoot b5
       (iI,    b7)  = addN 0 (TInt W64 Signed) rI [] (InstParam 0 Borrow) b6
-      (vU32,  b8)  = addN 0 (TInt W32 Unsigned) rI [pU32, iI] (InstLoad LoadBorrow) b7
-      (vI32,  b9)  = addN 0 (TInt W32 Signed)   rI [pI32, iI] (InstLoad LoadBorrow) b8
+      (vU32,  b8)  = addN 0 (TInt W32 Unsigned) rI [pU32, iI] InstLoad b7
+      (vI32,  b9)  = addN 0 (TInt W32 Signed)   rI [pI32, iI] InstLoad b8
       (vU64,  b10) = addN 0 (TInt W64 Unsigned) rI [vU32] (InstCast CastZExt) b9
       (vI64,  b11) = addN 0 (TInt W64 Signed)   rI [vI32] (InstCast CastSExt) b10
       (fI64,  b12) = addN 0 TF32 rI [vI64] (InstCast CastSIToFP) b11
@@ -382,7 +382,7 @@ mkCastsEdgeGraph name n =
       (fBack, b18) = addN 0 TF32 rI [d64] (InstCast CastNumNarrow) b17
       (i64B,  b19) = addN 0 (TInt W64 Signed) rI [fBack] (InstCast CastFPToSI) b18
       (i32O,  b20) = addN 0 (TInt W32 Signed) rI [i64B] (InstCast CastTrunc) b19
-      (stO,   b21) = addN 0 TUnit rI [pOut, iI, i32O] (InstStore StoreRaw) b20
+      (stO,   b21) = addN 0 TUnit rI [pOut, iI, i32O] InstStore b20
       (retI,  b22) = addN 0 TUnit rI [cUnit] InstReturn b21
       b23          = finishRgn rI (Just rRoot) RgnRangeBody [iI] [vU32, vI32, stO] retI b22
       (rng,   b24) = addN 0 TUnit rRoot [cN] (InstRange AxisGlobal rI) b23
@@ -409,8 +409,8 @@ mkBitops64EdgeGraph name n =
       (c2s,   b7)  = constI64 rRoot 2 b6
       (cUnit, b8)  = constUnit rRoot b7
       (iI,    b9)  = addN 0 (TInt W64 Signed) rI [] (InstParam 0 Borrow) b8
-      (xU64,  b10) = addN 0 (TInt W64 Unsigned) rI [pU64, iI] (InstLoad LoadBorrow) b9
-      (xI64,  b11) = addN 0 (TInt W64 Signed)   rI [pI64, iI] (InstLoad LoadBorrow) b10
+      (xU64,  b10) = addN 0 (TInt W64 Unsigned) rI [pU64, iI] InstLoad b9
+      (xI64,  b11) = addN 0 (TInt W64 Signed)   rI [pI64, iI] InstLoad b10
       (pc,    b12) = addN 0 (TInt W64 Unsigned) rI [xU64] (InstAlu AluPopcnt) b11
       (lz,    b13) = addN 0 (TInt W64 Unsigned) rI [xU64] (InstAlu AluClz) b12
       (tz,    b14) = addN 0 (TInt W64 Unsigned) rI [xU64] (InstAlu AluCtz) b13
@@ -421,7 +421,7 @@ mkBitops64EdgeGraph name n =
       (u2,    b19) = addN 0 (TInt W64 Unsigned) rI [u1, tz] (InstAlu AluAdd) b18
       (u2s,   b20) = addN 0 (TInt W64 Signed)   rI [u2] (InstCast CastBitcast) b19
       (res,   b21) = addN 0 (TInt W64 Signed)   rI [u2s, srs] (InstAlu AluAdd) b20
-      (stO,   b22) = addN 0 TUnit rI [pOut, iI, res] (InstStore StoreRaw) b21
+      (stO,   b22) = addN 0 TUnit rI [pOut, iI, res] InstStore b21
       (retI,  b23) = addN 0 TUnit rI [cUnit] InstReturn b22
       b24          = finishRgn rI (Just rRoot) RgnRangeBody [iI] [xU64, xI64, stO] retI b23
       (rng,   b25) = addN 0 TUnit rRoot [cN] (InstRange AxisGlobal rI) b24

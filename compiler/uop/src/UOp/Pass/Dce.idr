@@ -2,159 +2,116 @@
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Effect-gated `STWorklist` (`VisitOnce`) reachability DCE, O(1) `STNatMap` /
 ||| `STBitSet` dense compaction, cold-branch `OpCon` sinking (`sinkConToUses`),
-||| interprocedural effects and conservative call ordering.
+||| local call permissions and conservative call ordering.
 module UOp.Pass.Dce
 
 import Data.List
 import Data.Maybe
+import Data.List.Quantifiers
 import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
+import UOp.Props
+import UOp.Pass.InlineGraph
 import UOp.Pass.RewritePure
 import UOp.Pass.STTables
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- Fast O(1) local effect row via closed `Instruction` + `BuiltinSym`
-
-||| O(1) local 5-bit effect row matching `UOp.Props.nodeLocalEffects`, resolving
-||| `OpExtCall` via `resolveBuiltinSym` and treating unknown `OpApply` targets
-||| conservatively as `allEffects`.
 public export
-fastNodeLocalEffects : TypeEnv -> (String -> Effects) -> UOpNode -> Effects
-fastNodeLocalEffects tenv fnEff nd =
-  case nd.instr of
-    InstGuard _ _ _    => effCrash
-    InstCrash _ _      => effCrash
-    InstLoop _         => effDiverge
-    InstWait _ _       => effWait
-    InstMemoForce _ _  => joinEff effCrash effDiverge
-    InstApply          => allEffects
-    InstDrop _         => if hasEffectfulDrop tenv nd.ty then effIO else pureEff
-    InstCall _ nm      => fnEff nm
-    InstTailCall _ nm  => fnEff nm
-    InstExtCall sid nm =>
-      case resolveBuiltinSym sid nm of
-        Just bs => (builtinExtSym bs).effects
-        Nothing => allEffects
-    _                  => pureEff
+0 applyNeverEliminable : canEliminate (localEffects InstApply) = False
+applyNeverEliminable = Refl
 
+||| A pass can consult a snapshot or decline to delete calls. There is no
+||| callback for manufacturing an optimistic answer when information is absent.
+export
+data CallPermissions = Snapshot (SortedMap String Bool)
+
+export
+noCallPermissions : CallPermissions
+noCallPermissions = Snapshot empty
+
+export
+canDiscard : CallPermissions -> String -> Bool
+canDiscard (Snapshot table) name = fromMaybe False (lookup name table)
+
+-- A callee summary controls only a direct call. Local effects and the
+-- statement's own operation determine every other keep decision.
 public export
-0 applyNeverEliminable : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (nd : UOpNode) ->
-                         nd.instr = InstApply ->
-                         canEliminate (fastNodeLocalEffects tenv fnEff nd) = False
-applyNeverEliminable _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
-
-indexFns : Nat -> List FnGraph -> List (Nat, FnGraph)
-indexFns _ [] = []
-indexFns i (fg :: rest) = (i, fg) :: indexFns (S i) rest
-
-buildNameIndex : List (Nat, FnGraph) -> SortedMap String Nat
-buildNameIndex = foldl (\m, (i, fg) => insert fg.fnName i m) empty
-
--- A caller's nodes are contiguous, so its first edge stays at the head
--- of each callee's reverse list until the next function.
-addRevEdgeST : STIdTable s (List Nat) -> Nat -> Nat -> ST s ()
-addRevEdgeST revCallers caller callee =
-  whenST (callee /= caller) $ do
-    callers <- readIdTableOr revCallers callee []
-    let seen = case callers of
-                 c :: _ => c == caller
-                 [] => False
-    unlessST seen (writeIdTable revCallers callee (caller :: callers))
-
--- O(V + E) reverse-worklist interprocedural effects
-
-||| Exact interprocedural 5-bit effect fixpoint via `STWorklist Requeue` over
-||| dense function indices, returning `SortedMap String Effects`.
-public export
-computeFnEffectsMap : TypeEnv -> List FnGraph -> SortedMap String Effects
-computeFnEffectsMap _ [] = empty
-computeFnEffectsMap tenv fns =
-  let indexed = indexFns 0 fns; nFns = length indexed; nameToIdx = buildNameIndex indexed
-  in runST (\s => do
-       effTbl <- newSTIdTable {s} nFns pureEff; revCallers <- newSTIdTable nFns (the (List Nat) [])
-       wl <- newSTWorklist nFns; locRef <- newSTRef pureEff
-       forEachST indexed (\(i, fg) => do
-         writeSTRef locRef pureEff
-         forEachST fg.nodes (\nd =>
-           case nd.instr of
-             InstCall _ nm     => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
-             InstTailCall _ nm => whenJustST (lookup nm nameToIdx) (addRevEdgeST revCallers i)
-             _ => let e = fastNodeLocalEffects tenv (\_ => pureEff) nd
-                  in unlessST (canEliminate e) (modifySTRef locRef (\cur => joinEff cur e)))
-         loc <- readSTRef locRef
-         unlessST (canEliminate loc) (do writeIdTable effTbl i loc; _ <- pushWorklist wl i; pure ()))
-       drainWorklist (6 * nFns) wl (\v => do
-         ev <- readIdTableOr effTbl v pureEff; cs <- readIdTableOr revCallers v []
-         forEachST cs (\u => do
-           eu <- readIdTableOr effTbl u pureEff
-           let merged = joinEff eu ev
-           whenST (merged /= eu) (do writeIdTable effTbl u merged; _ <- pushWorklist wl u; pure ())))
-       outRef <- newSTRef (the (SortedMap String Effects) empty)
-       forEachST indexed (\(i, fg) => do e <- readIdTableOr effTbl i pureEff; modifySTRef outRef (insert fg.fnName e))
-       readSTRef outRef)
-
-||| Per-function ordering summary used by callers for deletion and motion.
-||| Uses `nodeOrdersMemory` so read-only external calls do not falsely claim a
-||| write while every direct call, tail call, `OpApply`, `OpBarrier`, loop/region
-||| statement, and memory/RC write conservatively orders its caller (including
-||| recursive cycles whose local effect row stays empty).
-public export
-computeFnWritesMemMap : List FnGraph -> SortedMap String Bool
-computeFnWritesMemMap = foldl (\m, fg => insert fg.fnName (any nodeOrdersMemory fg.nodes) m) empty
-
--- Effect-gated reachability DCE & O(N + R) dense ID compaction in `Linear.ST`
-
-||| Permission-to-erase axis: true iff `nd` MUST be kept live by DCE even when
-||| its SSA result has zero uses. Strictly distinct from cache flush
-||| (`nodeInvalidatesHeapReads`) and ordering (`nodeOrdersMemory`):
-||| 1. Under eager evaluation, any observable effect (`IO|CRASH|DIVERGE|EXIT|WAIT`)
-|||    keeps the statement (`not (canEliminate eff)`).
-||| 2. Even with `pureEff`, writes/RC/sync/hardware/region-body statements stay live,
-|||    while `OpCall` and `OpExtCall` refine against callee/symbol write summaries.
-public export
-isMustKeepStmt : TypeEnv -> (String -> Effects) -> (String -> Bool) -> UOpNode -> Bool
-isMustKeepStmt tenv fnEff fnWrites nd =
-  if not (canEliminate (fastNodeLocalEffects tenv fnEff nd)) then True
-  else case nd.instr of
-    InstCall _ nm      => fnWrites nm
-    InstExtCall sid nm => extSymWritesMemory sid nm
-    InstBarrier _      => True
-    InstShuffle _      => True
-    InstArrayBuild _ _ => True
-    InstRange _ _      => True
-    InstReduce _ _     => True
-    InstApply          => True
-    _                  => opWritesMemory nd.op
+isMustKeepStmt : CallPermissions -> Instruction -> Bool
+isMustKeepStmt permit ins = case ins of
+  InstCall nm => not (canDiscard permit nm)
+  InstExtCall (RustCall _) => True
+  InstExtCall (BuiltinCall b) =>
+    let sym = builtinExtSym b in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym
+  InstBarrier _ => True
+  InstShuffle _ => True
+  InstRange _ _ => True
+  InstReduce _ _ _ => True
+  InstApply => True
+  _ => retainsInSlot ins || opWritesMemory (instructionOp ins) || not (canEliminate (localEffects ins))
 
 public export
-0 applyAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
-                    (nd : UOpNode) -> nd.instr = InstApply ->
-                    isMustKeepStmt tenv fnEff fnWrites nd = True
-applyAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ InstApply) Refl = Refl
+0 applyAlwaysKept : (permit : CallPermissions) -> isMustKeepStmt permit InstApply = True
+applyAlwaysKept _ = Refl
 
 public export
-0 barrierAlwaysKept : (tenv : TypeEnv) -> (fnEff : String -> Effects) -> (fnWrites : String -> Bool) ->
-                      (nd : UOpNode) -> (sc : MemScope) -> nd.instr = InstBarrier sc ->
-                      isMustKeepStmt tenv fnEff fnWrites nd = True
-barrierAlwaysKept _ _ _ (MkUOpNode _ _ _ _ _ (InstBarrier _)) _ Refl = Refl
+0 barrierAlwaysKept : (permit : CallPermissions) -> (sc : MemScope) ->
+                      isMustKeepStmt permit (InstBarrier sc) = True
+barrierAlwaysKept _ _ = Refl
 
-mapReverseST : (a -> ST s b) -> List a -> ST s (List b)
-mapReverseST _ [] = pure []
-mapReverseST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  readSTRef acc
+-- Only jumps can close a cycle in a verified region tree. Even strictly
+-- descending jump IDs can cycle via intervening switch edges.
+partialValue : Instruction -> Bool
+partialValue (InstField _ _ _) = True
+partialValue (InstCast _) = True
+partialValue InstLoad = True
+partialValue (InstAlu op) = aluRequiresNonZero op
+partialValue _ = False
 
-mapListDceST : (a -> ST s b) -> List a -> ST s (List b)
-mapListDceST f xs = map reverse (mapReverseST f xs)
+scanBody : FnGraph -> Bool -> List UOpNode -> Bool
+scanBody fg jumped [] = not jumped || acyclicTransfers fg
+scanBody fg jumped (n :: ns) =
+  not (isMustKeepStmt noCallPermissions n.instr) &&
+  (not (partialValue n.instr) && scanBody fg (jumped || n.op == OpJump) ns)
+
+-- Wrapping a mandatory operation in an unused call cannot hide it.
+0 coversBody : (fg : FnGraph) -> (jumped : Bool) ->
+               (ns : List UOpNode) -> scanBody fg jumped ns = True ->
+               All (\n => (isMustKeepStmt UOp.Pass.Dce.noCallPermissions n.instr = False,
+                             partialValue n.instr = False)) ns
+coversBody fg jumped [] yes = []
+coversBody fg jumped (n :: ns) yes =
+  let (keep, ok, rest) = unpack (isMustKeepStmt noCallPermissions n.instr) (partialValue n.instr)
+                                  (scanBody fg (jumped || n.op == OpJump) ns) yes
+  in (keep, ok) :: coversBody fg (jumped || n.op == OpJump) ns rest
+  where
+    0 unpack : (k, p, r : Bool) -> (not k && (not p && r)) = True ->
+               (k = False, p = False, r = True)
+    unpack False False True Refl = (Refl, Refl, Refl)
+    unpack True _ _ Refl impossible
+    unpack False True _ Refl impossible
+    unpack False False False Refl impossible
+
+export
+callPermissions : List FnGraph -> CallPermissions
+callPermissions fns =
+  Snapshot (foldl (\acc, f => insert f.fnName (scanBody f False f.nodes) acc) empty fns)
+
+-- The call table is also the occupied name set. Generated workers have
+-- no discard permission from the source module.
+export
+nameOccupied : CallPermissions -> String -> Bool
+nameOccupied (Snapshot table) name = isJust (lookup name table)
+
+export
+reserveWorker : String -> CallPermissions -> CallPermissions
+reserveWorker name (Snapshot table) = Snapshot (insert name False table)
 
 pushIfInTbl : STNatMap s a -> STWorklist s VisitOnce -> Nat -> ST s ()
 pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWorklist wl k; pure ())
@@ -162,20 +119,16 @@ pushIfInTbl tbl wl k = do ok <- containsNatMap tbl k; whenST ok (do _ <- pushWor
 ||| Remove unreachable/pure-dead nodes & regions and compact surviving IDs densely.
 ||| Single-pass `STWorklist VisitOnce` BFS visits each live node & region at most once.
 public export
-dceAndCompactFn : TypeEnv -> (String -> Effects) -> (String -> Bool) -> FnGraph -> (FnGraph, Nat)
-dceAndCompactFn tenv fnEff fnWrites fg =
-  let nodeIds = idExtent (.nodeId) fg.nodes 0
+dceAndCompactFn : CallPermissions -> FnGraph -> (FnGraph, Nat)
+dceAndCompactFn permit fg =
+  let definitions = definitionsOf fg
+      nodeIds = idExtent defId definitions 0
       regionIds = idExtent (.rgnId) fg.regions (S fg.root)
       nCap = nodeIds.extent
       rCap = regionIds.extent
   in runST (\s => do
-       nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap; rgnDefStmt <- newSTNatMap rCap
-       forEachST fg.nodes (\nd => do
-         insertNatMap nodeTbl nd.nodeId nd
-         case nd.instr of
-           InstJoin jr => insertNatMap rgnDefStmt jr nd.nodeId
-           InstLoop lr => insertNatMap rgnDefStmt lr nd.nodeId
-           _           => pure ())
+       nodeTbl <- newSTNatMap {s} nCap; rgnTbl <- newSTNatMap rCap
+       forEachST definitions (\d => insertNatMap nodeTbl (defId d) d)
        forEachST fg.regions (\rn => insertNatMap rgnTbl rn.rgnId rn)
        nodeWL <- newVisitWorklist nCap; rgnWL <- newVisitWorklist rCap
        pushIfInTbl rgnTbl rgnWL fg.root
@@ -183,50 +136,37 @@ dceAndCompactFn tenv fnEff fnWrites fg =
          mr <- popVisitOnce rgnWL
          case mr of
            Just r => do
-             mdef <- lookupNatMap rgnDefStmt r; whenJustST mdef (pushIfInTbl nodeTbl nodeWL)
              mrn <- lookupNatMap rgnTbl r
              whenJustST mrn (\rn => do
-               forEachST rn.params (pushIfInTbl nodeTbl nodeWL)
+               -- A reachable block retains its full incoming signature.
+               -- Only transfers, never declarations, activate another block.
+               forEachST rn.args (pushIfInTbl nodeTbl nodeWL . argId)
                pushIfInTbl nodeTbl nodeWL rn.term
                forEachST rn.stmts (\sId => do
-                 mnd <- lookupNatMap nodeTbl sId
-                 whenJustST mnd (\nd =>
-                   case nd.op of
-                     OpJoin => pure (); OpLoop => pure ()
-                     _ => whenST (isMustKeepStmt tenv fnEff fnWrites nd) (do _ <- pushWorklist nodeWL sId; pure ()))))
+                 Just (Result nd) <- lookupNatMap nodeTbl sId | _ => pure ()
+                 whenST (isMustKeepStmt permit nd.instr) (do _ <- pushWorklist nodeWL sId; pure ())))
              pure True
            Nothing => do
              mn <- popVisitOnce nodeWL
              case mn of
                Just u => do
-                 mnd <- lookupNatMap nodeTbl u
-                 whenJustST mnd (\nd => do
-                   forEachST nd.src (pushIfInTbl nodeTbl nodeWL)
-                   forEachST (nodeRefRegions nd) (pushIfInTbl rgnTbl rgnWL))
+                 Just (Result nd) <- lookupNatMap nodeTbl u | _ => pure True
+                 forEachST nd.src (pushIfInTbl nodeTbl nodeWL)
+                 forEachST (nodeRefRegions nd) (pushIfInTbl rgnTbl rgnWL)
                  pure True
                Nothing => pure False)
        let liveN = visitedSet nodeWL; liveR = visitedSet rgnWL
-       nodes <- rankLive (.nodeId) fg.nodes nodeIds liveN
-       regions <- rankLive (.rgnId) fg.regions regionIds liveR
-       let node = relocate nodes.ranks
-           region = relocate regions.ranks
-       newNodes <- mapReverseST (\nd => do
-         nid <- node nd.nodeId; hm <- region nd.home
-         ss <- mapListDceST node nd.src
-         instr <- traverseInstrRegions region nd.instr
-         pure (MkUOpNode nid nd.flags nd.ty hm ss instr)) nodes.newest
-       newRgns <- mapReverseST (\rn => do
-         rid <- region rn.rgnId
-         par <- case rn.parent of Nothing => pure Nothing; Just p => map Just (region p)
-         ps <- mapListDceST node rn.params
-         stRev <- newSTRef (the (List UOpId) [])
-         forEachST rn.stmts (\sId => do
-           alive <- testBitST liveN sId
-           whenST alive (do s' <- node sId; modifySTRef stRev (s' ::)))
-         ss <- map reverse (readSTRef stRev); tm <- node rn.term
-         pure (MkRegionNode rid par rn.kind ps ss tm)) regions.newest
-       newRoot <- region fg.root
-       pure (MkFnGraph fg.fnName fg.params fg.retTy newRoot newNodes newRgns, minus (length fg.nodes) nodes.count))
+       nodes <- rankLive defId definitions nodeIds (testBitST liveN . defId)
+       regions <- rankLive (.rgnId) fg.regions regionIds (testBitST liveR . rgnId)
+       Just out <- packGraphST fg nodes regions (trim liveN liveR)
+         | Nothing => pure (fg, 0)
+       pure (out, minus (length definitions) nodes.count))
+  where
+    trim : STBitSet s -> STBitSet s -> RegionNode -> ST s RegionNode
+    trim liveN liveR rn = do
+      kept <- expandStmtsST (\u => do yes <- testBitST liveN u; ifST yes (pure [u]) (pure [])) rn
+      ds <- foldListST (\acc, d => do yes <- testBitST liveR (snd d); ifST yes (pure (d :: acc)) (pure acc)) [] kept.decls
+      pure ({ decls := reverse ds } kept)
 
 -- Cold-branch constructor sinking backed by `STNatMap` + `STBitSet` + `STVec`
 
@@ -281,8 +221,8 @@ trySinkConST : Nat -> RegionId -> STBitSet s -> STIdTable s Nat -> STNatMap s (L
                STNatMap s UOpNode -> STNatMap s RegionNode -> UOpId -> ST s Bool
 trySinkConST rFuel r seen depth users nTbl rTbl cid = do
   Just cnd <- lookupNatMap nTbl cid | Nothing => pure False
-  case (cnd.flags, cnd.instr) of
-    (0, InstCon _ _ 0) => do
+  case cnd.instr of
+    InstCon _ _ FreshCell => do
       us <- lookupNatMapOr users cid []
       Just lca <- computeLcaST rFuel r seen depth nTbl rTbl us | Nothing => pure False
       ifST (lca == r) (pure False) (do
@@ -291,7 +231,7 @@ trySinkConST rFuel r seen depth users nTbl rTbl cid = do
         ifST (dst == r) (pure False) (do
           Just drn <- lookupNatMap rTbl dst | Nothing => pure False
           insertNatMap nTbl cid (rehomeNode dst cnd)
-          insertNatMap rTbl dst (withRegionStmts (cid :: drn.stmts) drn)
+          insertNatMap rTbl dst (insertBindings drn (cid :: drn.stmts))
           pure True))
     _ => pure False
 
@@ -302,8 +242,8 @@ sinkConToUses : FnGraph -> FnGraph
 sinkConToUses fg =
   if length fg.regions < 2 || null fg.nodes || any (\nd => isMemOrHoleOp nd.op) fg.nodes then fg
   else
-    let nCap = foldl (\m, n => max m (S n.nodeId)) 0 fg.nodes
-        rCap = foldl (\m, r => max m (S r.rgnId)) (S fg.root) fg.regions
+    let nCap = definitionCapacity fg
+        rCap = regionCapacity fg
         rFuel = S (length fg.regions)
     in runST (\s => do
          nTbl <- newSTNatMap {s} nCap; rTbl <- newSTNatMap rCap; users <- newSTNatMap nCap; children <- newSTNatMap rCap
@@ -336,6 +276,6 @@ sinkConToUses fg =
                    unlessST sunk (modifySTRef keptRef (cid ::)))
                  kept <- readSTRef keptRef
                  mrnNow <- lookupNatMap rTbl r
-                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r (withRegionStmts kept rnNow)))))
+                 whenJustST mrnNow (\rnNow => insertNatMap rTbl r (retainBindings rnNow kept)))))
            ns' <- valuesNatMap nTbl; rs' <- valuesNatMap rTbl
            pure (withGraphBody ns' rs' fg)))

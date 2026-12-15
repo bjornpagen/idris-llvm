@@ -12,6 +12,11 @@ pub(crate) struct Methods {
     pub destroy: unsafe extern "C" fn(*mut u8, bool, *mut u8),
 }
 
+// Every collector reports the same terminal cancellation. Zero means
+// pending for a poll or acknowledgement for a separate request. Driver
+// errors are negative, including an operating system cancellation.
+pub(crate) const CANCELLED: i32 = 2;
+
 #[repr(u8)]
 #[derive(PartialEq, Clone, Copy)]
 pub enum Action {

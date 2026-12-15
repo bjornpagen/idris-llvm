@@ -38,7 +38,7 @@ fn external(name: &str) -> bool {
             | "idris_rt_release"
             | "idris_rt_reactor_start"
             | "idris_rt_reactor_attach"
-            | "idris_rt_reactor_step"
+            | "idris_rt_reactor_collect"
             | "idris_rt_reactor_wake"
             | "idris_rt_reactor_adopt"
             | "idris_rt_reactor_connect"
@@ -126,7 +126,9 @@ fn graph(text: &str, frames: &Frames, exports: &Exports) -> Result<(), Refusal> 
             // start another task or reenter dispatch through another export.
             let allowed = match callee {
                 "idris_rt_allocate" => matches!(exports.get(caller), Some(Entry::Start)),
-                "idris_rt_reactor_start" | "idris_rt_reactor_attach" | "idris_rt_reactor_step" => {
+                "idris_rt_reactor_start"
+                | "idris_rt_reactor_attach"
+                | "idris_rt_reactor_collect" => {
                     matches!(
                         exports.get(caller),
                         Some(
@@ -223,11 +225,15 @@ pub(super) fn inspect(
         .ok_or_else(|| reject("unknown native stack alignment", &target.data_layout))?
         / 8;
     let reactor = symbols(llvm, bc, prefix, &exports)?;
+    let runtime = target
+        .runtime
+        .as_ref()
+        .ok_or_else(|| reject("missing runtime profile", &target.llvm_target))?;
     let llc = |mode: &str, output: &Path| {
         run(Command::new(llvm.join("llc"))
             .arg("-O3")
             .arg(format!("-mtriple={}", target.llvm_target))
-            .arg(format!("-mcpu={}", target.cpu))
+            .arg(format!("-mcpu={}", runtime.cpu))
             .arg(mode)
             .arg(bc)
             .arg("-o")

@@ -14,6 +14,8 @@
 (define shard:shutdown (foreign-procedure __collect_safe "idris_rt_shard_shutdown" (void* void* void*) void))
 (define shard:submit-all (foreign-procedure "idris_rt_shard_submit_all" (void* unsigned-64 unsigned-32 unsigned-64 unsigned-64) unsigned-64))
 (define shard:pull (foreign-procedure __collect_safe "idris_rt_shard_pull" (void* void* unsigned-8) unsigned-8))
+(define shard:await (foreign-procedure "idris_rt_shard_await" (void* unsigned-64 unsigned-64) unsigned-8))
+(define shard:discard (foreign-procedure "idris_rt_reactor_discard" (unsigned-64) unsigned-8))
 (define shard:publish (foreign-procedure "idris_rt_shard_publish" (void* unsigned-64 unsigned-32 unsigned-64) unsigned-8))
 (define shard:release (foreign-procedure "idris_rt_shard_release" (void* unsigned-64) unsigned-8))
 
@@ -21,6 +23,10 @@
   (fields runtime width primary scratch lock done (mutable live) (mutable roots)))
 (define-record-type shard:roots
   (fields transform input answers length extra))
+;; A closed provider call keeps its typed collection leaf and numeric key
+;; in the Scheme root. Only its pinned worker can enter or resume it.
+(define-record-type shard:operation
+  (fields start collect (mutable key)))
 (define shard:current (make-thread-parameter #f))
 (define shard:worker (make-thread-parameter #f))
 (define shard:program (make-thread-parameter #f))
@@ -28,6 +34,27 @@
 (define (shard:check result operation)
   (when (zero? result)
     (error operation "shard runtime refused the transition")))
+
+;; The generated cancel-and-join leaf preserves a committed result. After
+;; RESUME the winner is already fixed, including cancellation or driver
+;; failure. Refused registration still leaves the caller a live ticket.
+(define (shard:invoke self descriptor ticket operation value)
+  (define (answer x) (cons #t (vector x)))
+  (let ([flags (foreign-ref 'unsigned-32 descriptor 40)]
+        [collect (shard:operation-collect operation)])
+    (cond
+      [(logtest 4 flags) (answer (collect (shard:operation-key operation)))]
+      [(logtest 2 flags) (answer 'withdrawn)]
+      [else
+        (let ([key ((shard:operation-start operation) value)])
+          (cond
+            [(zero? key) (answer 'not-admitted)]
+            [else
+              (shard:operation-key-set! operation key)
+              (when (zero? (shard:await self ticket key))
+                (collect key)
+                (error 'shard:invoke "foreign operation or stale generation"))
+              #f]))])))
 
 ;; A range has one claimant. It builds a private vector and inserts exactly
 ;; one answer in the registry. Failures are re-raised in input order.
@@ -43,13 +70,19 @@
          [input (shard:roots-input roots)]
          [transform (shard:roots-transform roots)]
          [answer
-          (guard (failure [else (cons #f failure)])
-            (let ([output (make-vector (- end first))])
-              (do ([i first (+ 1 i)]) ((= i end) (cons #t output))
-                (vector-set! output (- i first) (transform (vector-ref input i))))))])
-    (with-mutex lock
-      (vector-set! (shard:roots-answers roots) index answer))
-    (shard:check (shard:publish self ticket 0 0) 'shard:publish)))
+          (guard (failure [else
+                  (when (shard:operation? transform)
+                    (shard:check (shard:discard ticket) 'shard:discard))
+                  (cons #f failure)])
+            (if (shard:operation? transform)
+                (shard:invoke self descriptor ticket transform (vector-ref input first))
+                (let ([output (make-vector (- end first))])
+                  (do ([i first (+ 1 i)]) ((= i end) (cons #t output))
+                    (vector-set! output (- i first) (transform (vector-ref input i)))))))])
+    (when answer
+      (with-mutex lock
+        (vector-set! (shard:roots-answers roots) index answer))
+      (shard:check (shard:publish self ticket 0 0) 'shard:publish))))
 
 (define (shard:drive domain self descriptor)
   (parameterize ([shard:worker #t])
@@ -171,6 +204,8 @@
 (define shard:reserve (foreign-procedure "idris_rt_shard_reserve" (void* unsigned-32 unsigned-32 unsigned-64) unsigned-64))
 (define shard:submit (foreign-procedure "idris_rt_shard_submit" (void* unsigned-64 void*) unsigned-64))
 (define (shard:submit-at domain home transform value)
+  (unless (< -1 home (shard:domain-width domain))
+    (error 'shard:submit-at "no physical grant for this home" home))
   (let* ([primary (shard:domain-primary domain)]
          [lock (shard:domain-lock domain)]
          [descriptor (shard:domain-scratch domain)]
@@ -190,6 +225,9 @@
       (with-mutex lock (shard:domain-roots-set! domain #f)))
     (let ([result (vector-ref answer 0)])
       (if (car result) (vector-ref (cdr result) 0) (raise (cdr result))))))
+
+(define (shard:await-at domain home start collect value)
+  (shard:submit-at domain home (make-shard:operation start collect 0) value))
 
 ;; The compiler has proved a pure register operation. Idris already selected
 ;; the service slot and writes this result back to that same logical home.

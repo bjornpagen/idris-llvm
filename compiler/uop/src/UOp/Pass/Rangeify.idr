@@ -11,24 +11,9 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import public UOp.Pass.ArraysFuse
 
 %default total
-
--- Flags set by explicit graph builders and schedule application.
-
-public export
-nfGpuKernel : Bits16
-nfGpuKernel = 4
-
-public export
-nfAsyncCopy : Bits16
-nfAsyncCopy = 64
-
-public export
-nfTensorMma : Bits16
-nfTensorMma = 128
 
 -- Region ancestry for schedule application
 
@@ -67,7 +52,7 @@ public export
 isFnGpuAdmissible : FnGraph -> Bool
 isFnGpuAdmissible fg =
   if isNil fg.nodes || isNil fg.regions || not (isGpuParamTy fg.retTy) then False
-  else all (\(t, _) => isGpuParamTy t) fg.params
+  else all (\r => all (isGpuParamTy . argTy) r.args) fg.regions
        && all nodeGpuOk fg.nodes
   where
     nodeGpuOk : UOpNode -> Bool
@@ -75,11 +60,9 @@ isFnGpuAdmissible fg =
       gpuOpAllowed n.op
       && isGpuParamTy n.ty
       && (n.op /= OpConst || isGpuScalarTy n.ty)
-      && (case (n.op, n.arg) of
-            (OpAlloc, ArgAlloc AllocLocal)  => True
-            (OpAlloc, ArgAlloc AllocShared) => True
-            (OpAlloc, _)                    => False
-            _                              => True)
+      && (case n.instr of
+            InstAlloc a => a == AllocLocal || a == AllocShared
+            _ => True)
 
 ||| Machine-checked invariant: every GPU scalar type is automatically a valid GPU parameter type.
 public export
@@ -99,7 +82,6 @@ gpuScalarIsParamTy TChar        h = absurd h
 gpuScalarIsParamTy TBig         h = absurd h
 gpuScalarIsParamTy TStr         h = absurd h
 gpuScalarIsParamTy TBuilder     h = absurd h
-gpuScalarIsParamTy THandle      h = absurd h
 gpuScalarIsParamTy (TSum _)     h = absurd h
 gpuScalarIsParamTy (TProd _)    h = absurd h
 gpuScalarIsParamTy (TArray _ _) h = absurd h
@@ -111,7 +93,6 @@ gpuScalarIsParamTy (TClosure _) h = absurd h
 gpuScalarIsParamTy (TMemo _)    h = absurd h
 gpuScalarIsParamTy (THolePtr _) h = absurd h
 gpuScalarIsParamTy TReuseTok    h = absurd h
-gpuScalarIsParamTy (TForeign _) h = absurd h
 
 addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
 addArraysStats a b = MkArraysStats

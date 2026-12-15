@@ -22,6 +22,10 @@ record Effects where
   wait    : Bool
 
 public export
+allEffects : Effects
+allEffects = MkEffects True True True True True
+
+public export
 Eq Effects where
   a == b = a.io == b.io
         && a.crash == b.crash

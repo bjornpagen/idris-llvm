@@ -3,7 +3,6 @@
 ||| Whole-program observations shared by specialization and return routing.
 module UOp.Pass.Demand
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -15,23 +14,78 @@ import UOp.Op
 import UOp.Pass.DefuncGraph
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
+import UOp.Pass.STTables
+import UOp.Pass.TailLoop
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- A projected field can borrow an owner with a different drop effect.
--- Even another caller may change which side drops it when inference
--- links their modes. Include captured values hidden by a memo's result.
+-- Local transformations work from one body at a time. Counts include
+-- repeated operands of a single instruction and uses in nested regions.
 public export
-data DropOrder = SilentDrops | ObservableDrops
+record CallScope (0 s : Type) where
+  constructor Indexed
+  nodes : STTable s UOpNode
+  uses : STIdTable s Nat
 
 export
-dropOrder : TypeEnv -> SM.SortedMap Nat Bool -> UIRModule -> DropOrder
-dropOrder env drops m =
-  if any (\f => any (hasEffectfulDropWithMap env drops . (.ty)) f.nodes) m.fns
-     then ObservableDrops else SilentDrops
+indexScope : FnGraph -> ST s (CallScope s)
+indexScope f = do
+  ns <- loadNodeTblST f.nodes
+  counts <- countNodeUsesTableST (definitionCapacity f) f.nodes
+  pure (Indexed ns counts)
+
+-- The spine supplies the exact predecessor. No intervening statement
+-- may be crossed, including a call whose result is unused.
+export
+visitCalls : CallScope s -> FnGraph -> (UOpNode -> List UOpId -> ST s ()) -> ST s ()
+visitCalls scope f act = forEachST f.regions (\r => scan (r.term :: reverse r.stmts))
+  where
+    scan : List UOpId -> ST s ()
+    scan [] = pure ()
+    scan (u :: rest) = do
+      Just n <- lookupST scope.nodes u | Nothing => scan rest
+      whenST (isCallNode n) (act n rest)
+      scan rest
+
+export
+singleProducer : CallScope s -> UOpNode -> UOpId -> ST s (Maybe (UOpNode, String))
+singleProducer scope site u = do
+  Just first <- lookupST scope.nodes u | Nothing => pure Nothing
+  InstCall name <- pure first.instr | _ => pure Nothing
+  1 <- readIdTableOr scope.uses u 0 | _ => pure Nothing
+  pure (if first.home == site.home then Just (first, name) else Nothing)
+
+public export
+record CallEdits (0 s : Type) where
+  constructor Revisions
+  changes : STTable s UOpNode
+  removed : STBitSet s
+  changed : STRef s Bool
+
+export
+callEdits : FnGraph -> ST s (CallEdits s)
+callEdits f = do
+  let cap = definitionCapacity f
+  pure (Revisions !(newSTTable cap) !(newSTBitSet cap) !(newSTRef False))
+
+export
+replaceCall : CallEdits s -> UOpNode -> ST s ()
+replaceCall edits n = do
+  insertST edits.changes n.nodeId n
+  writeSTRef edits.changed True
+
+export
+editedCalls : CallEdits s -> FnGraph -> ST s (Maybe FnGraph)
+editedCalls edits f = do
+  True <- readSTRef edits.changed | False => pure Nothing
+  let keep = \u => map not (testBitST edits.removed u)
+  ns <- foldListST (\acc, n => do
+    True <- keep n.nodeId | False => pure acc
+    pure (!(lookupOrST edits.changes n.nodeId n) :: acc)) [] f.nodes
+  rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
+  pure (Just ({ nodes := reverse ns, regions := rs } f))
 
 -- The compiler calls a retained leaf through a known signature. Its
 -- parameters must survive even when unused, but their ownership can
@@ -85,10 +139,13 @@ canStripParams (Observed _ uses) name = case SM.lookup name uses of
 
 -- A reset of a Unique sum seeds both retention and the in-place proof.
 export
-hasUniqueSumParam : List (Ty, OwnershipMode) -> Bool
-hasUniqueSumParam [] = False
-hasUniqueSumParam ((TSum _, Unique) :: _) = True
-hasUniqueSumParam (_ :: rest) = hasUniqueSumParam rest
+uniqueSumArg : BlockArg -> Bool
+uniqueSumArg (MkBlockArg _ (TSum _) Unique) = True
+uniqueSumArg _ = False
+
+export
+hasUniqueSumParam : FnGraph -> Bool
+hasUniqueSumParam g = any (any uniqueSumArg . (.args)) g.regions
 
 export
 soleConsumer : Demands -> String -> Bool
@@ -99,8 +156,55 @@ soleConsumer (Observed _ uses) name = case SM.lookup name uses of
 public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
-                      isMapRoot f.fnName || isAtRoot f.fnName ||
-                      any (\n => (n.flags .&. nfGpuKernelBit) /= 0) f.nodes
+                      isAtRoot f.fnName || isGpuKernelFn f
+
+-- Preserve the predicate call until its operand flow can be checked.
+-- A traversal may still have a separate terminal switch before closure
+-- lowering. Its signature alone never authorizes worker execution.
+export
+searchCandidate : FnGraph -> Bool
+searchCandidate f = case f.retTy of
+  TBig => case f.params of
+    [(TBig, _), (TSum _, _)] => step
+    [_, (TBig, _), (TSum _, _)] => step
+    [_, (TBig, _), (TBig, _), (TSum _, _)] => step
+    _ => False
+  _ => False
+  where
+    step : Bool
+    step = case fastRootRegion f of
+      Just root => case root.stmts of
+        [_] => any (\n => (n.op == OpCall || n.op == OpApply) && n.ty == TBool) f.nodes &&
+               any (\n => n.op == OpTailCall) f.nodes
+        _ => False
+      _ => False
+
+-- Preserve a single recursion through the two fields of a cons. Other
+-- recursion, including accumulators, remains available for contraction.
+export
+mapCandidate : FnGraph -> Bool
+mapCandidate f = case f.retTy of
+  TSum _ => case f.params of
+    [(TSum _, _)] => builds
+    [_, (TSum _, _)] => builds
+    _ => False
+  _ => False
+  where
+    self : UOpNode -> Bool
+    self n = case n.instr of
+      InstCall name => name == f.fnName
+      _ => False
+
+    builds : Bool
+    builds = case f.regions of
+      [_,_,_] => any self f.nodes && any (\r => case r.stmts of
+                  [_,_,_,_,_] => True
+                  _ => False) f.regions
+      _ => False
+
+export
+placementCandidate : FnGraph -> Bool
+placementCandidate f = isAtRoot f.fnName || searchCandidate f || mapCandidate f
 
 -- Every decision uses names, never node ids that compaction could renumber.
 -- Recompute after topology changes. A retained interface can never become
@@ -121,35 +225,28 @@ observeCalls m =
     pin : String -> SM.SortedMap String Uses -> SM.SortedMap String Uses
     pin name = use name (Seen 0 FixedABI True)
 
-    -- A shard callback may use a dispatcher without an explicit call.
-    callback : SM.SortedMap String Uses -> (Ty, OwnershipMode) -> SM.SortedMap String Uses
-    callback acc (TClosure cid, _) = pin (defaultFamily cid).dispatchName acc
-    callback acc _ = acc
-
     recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
     recordUse owner acc n = case n.instr of
-      InstCall _ name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
-      InstTailCall _ name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
-      InstExtCall sid name =>
-        let fixed = pin name acc in
-        case resolveBuiltinSym sid name of
-          Nothing => fixed
-          Just sym => let abi = builtinExtSym sym in
-            if abi.flags.isFork then foldl callback fixed abi.params else fixed
+      InstCall name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
+      InstTailCall name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
+      InstExtCall target => pin (externalName target) acc
       _ => acc
 
     visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
     visit (found, acc) f =
-      let next = if exposedRoot m.entryName f then pin f.fnName acc else acc
+      let scheduled = placementCandidate f
+          next = if exposedRoot m.entryName f then pin f.fnName acc
+                 else if scheduled then use f.fnName (Seen 0 Retained True) acc else acc
           -- A closed dispatcher's call is explicit. Only after inference
           -- and leaf verification can it become a placement.
-          fixed = if isMapRoot f.fnName || isAtRoot f.fnName then foldl pinDispatch next f.nodes else next
+          fixed = if scheduled then foldl pinDispatch next f.nodes else next
       in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) fixed f.nodes)
       where
         pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
         pinDispatch acc nd = case nd.instr of
-          InstCall _ name => use name (Seen 0 Retained True) acc
-          InstTailCall _ name => use name (Seen 0 Retained True) acc
+          InstCall name => if f.retTy == TBig && nd.ty /= TBool then acc
+                             else use name (Seen 0 Retained True) acc
+          InstTailCall name => use name (Seen 0 Retained True) acc
           _ => acc
 
 -- A wrapper can disappear only when its entire use chain has a scalar
@@ -163,9 +260,14 @@ scalarWrapper (sid, [[t]]) = case t of
   _        => Nothing
 scalarWrapper _ = Nothing
 
+-- Only candidates occupy storage. Analysis can remove entries, and
+-- rewriting reads the same final selection for every signature and use.
+Wrappers : Type
+Wrappers = SM.SortedMap Nat Ty
+
 mutual
-  checkWrapperTyST : STTable s Ty -> Bool -> Ty -> ST s ()
-  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (deleteST tbl sid)
+  checkWrapperTyST : STRef s Wrappers -> Bool -> Ty -> ST s ()
+  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (modifySTRef tbl (SM.delete sid))
   checkWrapperTyST tbl _ (TProd ts) = excludeStoredST tbl ts
   checkWrapperTyST tbl _ (TArray _ t) = checkWrapperTyST tbl False t
   checkWrapperTyST tbl _ (TLArray _ t) = checkWrapperTyST tbl False t
@@ -176,63 +278,65 @@ mutual
   checkWrapperTyST tbl _ (TVec _ t) = checkWrapperTyST tbl False t
   checkWrapperTyST _ _ _ = pure ()
 
-  excludeStoredST : STTable s Ty -> List Ty -> ST s ()
+  excludeStoredST : STRef s Wrappers -> List Ty -> ST s ()
   excludeStoredST _ [] = pure ()
   excludeStoredST tbl (t :: ts) = checkWrapperTyST tbl False t >> excludeStoredST tbl ts
 
 -- Calls transport a wrapper in either direction. Only construction and the
 -- matching projection introduce or inspect it. Other operations retain the box.
-checkWrapperUsesST : STTable s Ty -> Demands -> FnGraph -> ST s ()
+checkWrapperUsesST : STRef s Wrappers -> Demands -> FnGraph -> ST s ()
 checkWrapperUsesST tbl demands fg = do
   let internal = privateBoundary demands fg.fnName
   checkWrapperTyST tbl internal fg.retTy
-  forEachST fg.params (\(t, m) => checkWrapperTyST tbl (internal && m == Owned) t)
-  nodes <- loadNodeTableST fg.nodes
+  forEachST fg.regions (\r => forEachST r.args (\a =>
+    checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned) a.argTy))
+  defs <- definitionTableST fg
   forEachST fg.nodes (\nd => do
-    let (produces, consumes) = case (nd.flags, nd.instr, nd.src) of
-          (0, InstParam _ Owned, []) => (nd.home == fg.root, False)
-          (0, InstCall _ _, _)       => (True, True)
-          (0, InstTailCall _ _, _)   => (False, True)
-          (0, InstReturn, [_])       => (False, True)
-          (0, InstCon _ 0 0, [_])    => (True, False)
-          (0, InstField _ 0 0, [_])  => (False, True)
+    let (produces, consumes) = case (nd.instr, nd.src) of
+          (InstCall _, _)       => (True, True)
+          (InstTailCall _, _)   => (False, True)
+          (InstReturn, [_])       => (False, True)
+          (InstCon _ 0 FreshCell, [_])    => (True, False)
+          (InstField _ 0 0, [_])  => (False, True)
           _                          => (False, False)
     checkWrapperTyST tbl produces nd.ty
     unlessST consumes (forEachST nd.src (\u => do
-      Just src <- lookupST nodes u | Nothing => pure ()
-      case src.ty of TSum sid => deleteST tbl sid; _ => pure ())))
+      Just src <- lookupST defs u | Nothing => pure ()
+      case defTy src of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ())))
 
-scalarTyST : STTable s Ty -> Ty -> ST s Ty
-scalarTyST tbl t@(TSum sid) = map (fromMaybe t) (lookupST tbl sid)
-scalarTyST _ t = pure t
+scalarTy : Wrappers -> Ty -> Ty
+scalarTy tbl t@(TSum sid) = fromMaybe t (SM.lookup sid tbl)
+scalarTy _ t = t
 
-unboxFnST : STTable s Ty -> FnGraph -> ST s (Either String FnGraph)
+unboxFnST : Wrappers -> FnGraph -> ST s (Either String FnGraph)
 unboxFnST tbl fg = do
-  ret <- scalarTyST tbl fg.retTy
-  ps <- mapListST (\(t, m) => do t' <- scalarTyST tbl t; pure (t', m)) fg.params
-  let typed = withGraphSig ps ret fg
-  uses <- anyListST (\nd => case nd.ty of TSum sid => containsST tbl sid; _ => pure False) fg.nodes
+  let selected = \sid => isJust (SM.lookup sid tbl)
+      narrow : RegionNode -> RegionNode
+      narrow r = if r.rgnId /= fg.root then r
+                   else { args $= map (\a => { argTy $= scalarTy tbl } a) } r
+      typed = { retTy $= scalarTy tbl, regions $= map narrow } fg
+      uses = any (\nd => case (nd.instr, nd.ty) of
+        (InstField sid 0 0, _) => selected sid
+        (_, TSum sid) => selected sid
+        _ => False) fg.nodes
   ifST (not uses) (pure (Right typed)) (do
-    let cap = maxNodeCap fg.nodes
+    let cap = definitionCapacity fg
     subst <- newSTTable cap
     removed <- newSTBitSet cap
     let alias : Nat -> UOpId -> UOpId -> ST s ()
-        alias sid u x = do
-          selected <- containsST tbl sid
-          whenST selected (insertST subst u x >> setBitST removed u)
+        alias sid u x = whenST (selected sid) (insertST subst u x >> setBitST removed u)
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 0, [x])   => alias sid nd.nodeId x
+      (InstCon sid 0 FreshCell, [x])   => alias sid nd.nodeId x
       (InstField sid 0 0, [x]) => alias sid nd.nodeId x
       _ => pure ())
     empty <- isEmptyST removed
     nds <- mapListST (\nd => do
-      ty <- scalarTyST tbl nd.ty
-      ss <- ifST empty (pure nd.src) (mapListST (resolveSubstST cap subst) nd.src)
-      pure (withNodeTyAndSrc ty ss nd)) fg.nodes
-    let out = withGraphNodes nds typed
+      ss <- ifST empty (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src)
+      pure (withNodeTyAndSrc (scalarTy tbl nd.ty) nd ss)) fg.nodes
+    let out = { nodes := nds } typed
     ifST empty (pure (Right out)) (do
-      keepRegions <- newSTBitSet (maxRgnCap fg.regions)
-      compactFnGraphCheckedST out removed keepRegions))
+      keepRegions <- newSTBitSet (regionCapacity fg)
+      compactFnGraphCheckedST out removed keepRegions (const (pure False))))
 
 ||| Discover both use multiplicity and the required observations before
 ||| stripping a box. Aliasing projections cannot add or remove call edges.
@@ -243,14 +347,13 @@ discoverDemands m =
   case mapMaybe scalarWrapper m.sums of
     [] => Right d
     candidates => runST (\s => do
-      tbl <- newSTTable {s} (length candidates)
-      forEachST candidates (\(sid, t) => insertST tbl sid t)
+      tbl <- newSTRef {s} (SM.fromList candidates)
       forEachST m.sums (\(_, cs) => forEachST cs (excludeStoredST tbl))
       forEachST m.fns (checkWrapperUsesST tbl d)
-      active <- anyListST (\(sid, _) => containsST tbl sid) candidates
-      ifST active (go tbl d [] m.fns) (pure (Right d)))
+      active <- readSTRef tbl
+      ifST (null active) (pure (Right d)) (go active d [] m.fns))
   where
-    go : STTable s Ty -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
+    go : Wrappers -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
     go _ (Observed mod uses) acc [] = pure (Right (Observed ({ fns := reverse acc } mod) uses))
     go tbl d acc (fg :: rest) = do
       Right fg' <- unboxFnST tbl fg | Left err => pure (Left err)

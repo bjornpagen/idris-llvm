@@ -459,21 +459,22 @@ public export
 castTruncBits : Width -> Width -> Integer -> Integer
 castTruncBits fromW toW a = maskBits toW (maskBits fromW a)
 
--- Unicode scalar conversion matching runtime/Numeric/Inline.h
+-- Code points in the surrogate interval have no character value.
+public export
+unicodeLimit, surrogateStart, surrogateEnd : Integer
+unicodeLimit = 0x110000
+surrogateStart = 0xD800
+surrogateEnd = 0xE000
 
 public export
-isUnicodeScalar64 : Integer -> Bool
-isUnicodeScalar64 u64 =
-  let u = maskBits W64 u64
-  in u <= 0xD7FF || (u >= 0xE000 && u <= 0x10FFFF)
+isUnicodeScalar : Integer -> Bool
+isUnicodeScalar u =
+  u >= 0 && u < unicodeLimit && (u < surrogateStart || u >= surrogateEnd)
 
 public export
 intToCharCode : Width -> Signedness -> Integer -> Integer
 intToCharCode w s raw =
-  let wide = case s of
-               Signed   => castSExtBits w W64 raw
-               Unsigned => castZExtBits w W64 raw
-  in if isUnicodeScalar64 wide then maskBits W32 wide else 0
+  let u = interpBits w s raw in if isUnicodeScalar u then u else 0
 
 -- Text sign predicate and IEEE-754 binary64 bit tests matching Inline.h
 
@@ -498,6 +499,18 @@ doubleSignBit = 0x8000000000000000
 public export
 isFiniteF64Bits : Bits64 -> Bool
 isFiniteF64Bits b = (b .&. doubleExpMask) /= doubleExpMask
+
+||| Truncate the unsigned magnitude before applying the sign and wrapping.
+||| The significand is positive even as a signed word, so a negative
+||| exponent shifts in zeros. For subnormals the entire word shifts out.
+public export
+finiteF64ToBits : Width -> Bits64 -> Maybe Integer
+finiteF64ToBits w bits =
+  if not (isFiniteF64Bits bits) then Nothing
+  else let power : Integer = cast (shiftR (bits .&. doubleExpMask) 52) - 1075
+           significand = (bits .&. 0x000fffffffffffff) .|. 0x0010000000000000
+           magnitude = bitShl W64 Signed (cast significand) power
+       in Just (if bits .&. doubleSignBit == 0 then maskBits w magnitude else bitNeg w magnitude)
 
 ||| True iff IEEE-754 binary64 decimal text begins with '-' (sign set and not NaN).
 public export

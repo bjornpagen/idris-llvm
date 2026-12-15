@@ -41,15 +41,14 @@ dispatchName name =
 
 -- Every partition sees the original argument table. A dynamic extent
 -- can also be a stride or a reduction bound, so it keeps its full value.
-abiParams : Nat -> List CpuBinding -> List String
+abiParams : Nat -> List KernelParam -> List String
 abiParams _ [] = []
 abiParams i (role :: rest) =
   let x = arg i
       slot = "  " ++ x ++ ".slot = getelementptr ptr, ptr %args, i64 " ++ show i
       pointer = \name => "  " ++ name ++ " = load ptr, ptr " ++ x ++ ".slot, align 1"
-      loadSlot = case role of
-        SharedExtent => [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
-        _ => [pointer x]
+      loadSlot = if isArrayTy role.ty then [pointer x]
+                   else [pointer (x ++ ".ref"), "  " ++ x ++ " = load i64, ptr " ++ x ++ ".ref, align 1"]
   in slot :: (loadSlot ++ abiParams (S i) rest)
 
 -- Each block starts at the first unprocessed index. Checking remaining
@@ -209,14 +208,14 @@ block part op i height tag j lanes =
       offsets = [0..minus height 1]
       rows = map (\r => v ++ ".r" ++ show r) offsets
       origins = zipWith (\r, off => "  " ++ r ++ " = add i64 " ++ i ++ ", " ++ show off) rows offsets
-      rhs = if reprIsTransposed op.desc.rhs.repr
-              then readLanes op.input lanes b op.desc.rhs.bufSlot j op.rhsPitch k
-              else readOperand op.input lanes b op.desc.rhs.bufSlot k (bound op.rhsPitch) j
+      rhs = if op.rhsTransposed
+              then readLanes op.input lanes b op.desc.rhsSlot j op.rhsPitch k
+              else readOperand op.input lanes b op.desc.rhsSlot k (bound op.rhsPitch) j
       term : String -> List String
       term = \r =>
         let a = r ++ ".lhs"
             (splat, x) = broadcast lanes a in
-        readOperand op.input 1 a op.desc.lhs.bufSlot r (bound op.lhsPitch) k ++ splat ++
+        readOperand op.input 1 a op.desc.lhsSlot r (bound op.lhsPitch) k ++ splat ++
         ["  " ++ r ++ ".acc.term = fmul " ++ ty ++ " " ++ x ++ ", " ++ b]
       write = \r => writeResult op lanes part r j
   in origins ++ reduce (tag ++ ".k") (bound op.inner) ty seed (map (++ ".acc") rows)
@@ -299,11 +298,11 @@ arrayBody hw part action =
 ||| The caller supplies in-range views and fresh outputs. Disjoint calls
 ||| satisfy 0 <= begin <= end <= rows and share only immutable reads.
 export
-emitCpuContraction : VerifiedKernel -> Either String String
-emitCpuContraction verified = do
+emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either String String
+emitCpuContraction verified args = do
   let hw = hwProfileForTarget (kernelTarget verified)
       fg = verified.graph
-  kernel <- planCpuKernel verified
+  kernel <- planCpuKernel verified args
   name <- dispatchName fg.fnName
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of

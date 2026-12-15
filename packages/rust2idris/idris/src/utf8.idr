@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-export
 stringToUtf8Buf : String -> IO (Maybe (Buffer, Int64))
 stringToUtf8Buf str = do
   let n = stringByteLength str

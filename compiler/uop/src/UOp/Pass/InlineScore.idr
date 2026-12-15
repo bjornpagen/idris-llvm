@@ -17,6 +17,9 @@ import UOp.Types
 %default total
 
 public export
+data SwitchInput = OtherSwitch | TagOf Nat UOpId | ForwardTo Nat String
+
+public export
 record FnInlineInfo where
   constructor MkFnInlineInfo
   hasSingleUseBlock : Bool
@@ -28,11 +31,11 @@ record FnInlineInfo where
   isTinyDelay       : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
-  switchParamIdx    : Maybe Nat
+  switchInput       : SwitchInput
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False Nothing
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False OtherSwitch
 
 uniqueParamAlwaysLiveAtExitST : STTable s UOpNode -> List RegionNode -> UOpId -> Nat -> ST s Bool
 uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
@@ -45,7 +48,6 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
       whenJustST mt (\tn =>
         case tn.op of
           OpCrash       => pure ()
-          OpUnreachable => pure ()
           OpSwitch      => pure ()
           OpJump        => pure ()
           OpReturn      =>
@@ -55,8 +57,8 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
                   mrv <- lookupST nm rv
                   case mrv of
                     Just rnd =>
-                      case (rnd.op, rnd.arg) of
-                        (OpCon, ArgCon s _ _) =>
+                      case rnd.instr of
+                        InstCon s _ _ =>
                           ifST (s /= pSumId && elem pId rnd.src) (writeSTRef retRef True) (writeSTRef okRef False)
                         _ => writeSTRef okRef False
                     Nothing => writeSTRef okRef False)
@@ -66,24 +68,42 @@ uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
   anyRet <- readSTRef retRef
   pure (ok && anyRet)
 
-findIdxOf : UOpId -> Nat -> List UOpId -> Maybe Nat
-findIdxOf _ _ [] = Nothing
-findIdxOf u i (x :: xs) = if x == u then Just i else findIdxOf u (S i) xs
-
-findSwitchParamST : STTable s UOpNode -> RegionNode -> Maybe UOpNode -> ST s (Maybe Nat)
-findSwitchParamST _ _ Nothing = pure Nothing
-findSwitchParamST nm root (Just tn) =
-  case (tn.op, tn.arg, tn.src) of
-    (OpSwitch, ArgSwitch _ _, [sc]) => do
-      pureSt <- allListST (\s => do mn <- lookupST nm s; pure (maybe False (\n => opRole n.op == RolePure) mn)) root.stmts
-      ifST (not pureSt) (pure Nothing) (do
-        msn <- lookupST nm sc
-        pure (case msn of
-                Just sn => case (sn.op, sn.src) of
-                             (OpTag, [p]) => findIdxOf p 0 root.params
-                             _            => Nothing
-                Nothing => Nothing))
-    _ => pure Nothing
+-- A forwarding switch chooses how to wrap one common call. Record its
+-- argument order before considering any substitution at a call site.
+classifySwitch : STTable s UOpNode -> RegionNode -> FnGraph -> Maybe UOpNode -> ST s SwitchInput
+classifySwitch nm root fg (Just term) = do
+  let ([sc], InstSwitch _ _) = (term.src, term.instr) | _ => pure OtherSwitch
+  True <- pure (null root.decls) | False => pure OtherSwitch
+  case root.stmts of
+    [u] => do
+      True <- pure (u == sc) | False => pure OtherSwitch
+      Just candidate <- lookupST nm sc | Nothing => pure OtherSwitch
+      let (_, [p], InstTag) = viewNode candidate | _ => pure OtherSwitch
+      pure (maybe OtherSwitch (\(k, _) => TagOf k p) (parameterAt root p))
+    [] => do
+      Just (k, _) <- pure (parameterAt root sc) | Nothing => pure OtherSwitch
+      True <- pure (all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args)
+        | False => pure OtherSwitch
+      Just (call :: more) <- mapStrictST arm (filter (\r => r.rgnId /= root.rgnId) fg.regions)
+        | _ => pure OtherSwitch
+      False <- pure (any (\n => n.nodeId /= root.term && elem sc n.src) fg.nodes) | True => pure OtherSwitch
+      pure (if all (== call) more then ForwardTo k (fst call) else OtherSwitch)
+    _ => pure OtherSwitch
+  where
+    arm : RegionNode -> ST s (Maybe (String, List UOpId))
+    arm r = do
+      True <- pure (r.parent == Just root.rgnId && null r.args && null r.decls) | False => pure Nothing
+      Just t <- lookupST nm r.term | Nothing => pure Nothing
+      case (r.stmts, t.instr) of
+        ([], InstTailCall name) => pure (Just (name, t.src))
+        (u :: us, InstReturn) => do
+          Just candidate <- lookupST nm u | Nothing => pure Nothing
+          let (_, xs, InstCall name) = viewNode candidate | _ => pure Nothing
+          True <- allListST (\v => map (maybe False (\n => n.op == OpCon)) (lookupST nm v)) us
+            | False => pure Nothing
+          pure (Just (name, xs))
+        _ => pure Nothing
+classifySwitch _ _ _ Nothing = pure OtherSwitch
 
 public export
 classifyFnST : FnGraph -> ST s FnInlineInfo
@@ -91,16 +111,17 @@ classifyFnST fg =
   case fastRootRegion fg of
     Nothing => pure emptyInlineInfo
     Just root => do
-      nm          <- newSTTable (maxNodeCapI fg.nodes)
+      let loop = any (\r => r.kind == RgnLoop) fg.regions
+      nm          <- newSTTable (definitionCapacity fg)
       suBlockRef  <- newSTRef False
       mfRef       <- newSTRef False
       exitRef     <- newSTRef False
-      joinRef     <- newSTRef False
-      anyBlockRef <- newSTRef False
-      leafOkRef   <- newSTRef True
+      joinRef     <- newSTRef (any (\r => r.kind == RgnJoin) fg.regions)
+      anyBlockRef <- newSTRef loop
+      leafOkRef   <- newSTRef (not loop)
       ncdCntRef   <- newSTRef (the Nat 0)
-      delOthRef   <- newSTRef False
-      nNodesRef   <- newSTRef (the Nat 0)
+      delOthRef   <- newSTRef loop
+      nNodesRef   <- newSTRef (foldl (\n, r => n + length r.args + length r.decls) 0 fg.regions)
       forEachST fg.nodes (\nd => do
         insertST nm nd.nodeId nd
         modifySTRef nNodesRef S
@@ -108,17 +129,17 @@ classifyFnST fg =
             blk = isBlockOp op
             nonLeaf = blk || op == OpCall || op == OpTailCall ||
                       (op == OpCrash &&
-                        case nd.arg of
-                          ArgCrash CrashPremiseFalse _ => False
+                        case nd.instr of
+                          InstCrash CrashPremiseFalse _ => False
                           _ => True)
-            isNCD = case (op, nd.arg) of
-                      (OpMemoDelay, ArgMemoDelay False _) => True
+            isNCD = case nd.instr of
+                      InstMemoDelay False _ => True
                       _ => False
         whenST (op == OpDup || op == OpDrop || op == OpReset || op == OpReuse || isNoClauseCrash nd)
           (writeSTRef suBlockRef True)
         whenST (op == OpMemoForce) (writeSTRef mfRef True)
         whenST (op == OpReturn || op == OpTailCall) (writeSTRef exitRef True)
-        whenST (op == OpJoin || op == OpJump) (writeSTRef joinRef True)
+        whenST (op == OpJump) (writeSTRef joinRef True)
         whenST blk (writeSTRef anyBlockRef True)
         whenST nonLeaf (writeSTRef leafOkRef False)
         whenST isNCD (modifySTRef ncdCntRef S)
@@ -128,15 +149,11 @@ classifyFnST fg =
       let helper = isHelperName fg.fnName
           nRgns  = length fg.regions
       rebuildsRef <- newSTRef False
-      piRef       <- newSTRef (the Nat 0)
-      forEachST fg.params (\(ty, mode) => do
-        pi <- readSTRef piRef; writeSTRef piRef (S pi)
-        case (mode, ty) of
+      forEachST root.args (\a =>
+        case (a.argMode, a.argTy) of
           (Unique, TSum sid) => do
             liveLeaf <- ifST (not leafOk) (pure False) (
-              case nthList pi root.params of
-                Just pid => uniqueParamAlwaysLiveAtExitST nm fg.regions pid sid
-                Nothing  => pure False)
+              uniqueParamAlwaysLiveAtExitST nm fg.regions a.argId sid)
             unlessST liveLeaf (do
               writeSTRef rebuildsRef True
               unlessST (helper && nRgns <= 12 && nNodes <= 120) (writeSTRef suBlockRef True))
@@ -166,11 +183,11 @@ classifyFnST fg =
           tinyLam1   = ok1Rgn && ret1 && isLamHelperName fg.fnName && length root.stmts <= 4
           tinyDel    = not hasSuBlock && not delOth && ncdCnt == 1 && nRgns == 2 && nNodes <= 12
                        && (case rv0 of Just r => r.op == OpMemoDelay; Nothing => False)
-          noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.params) fg.regions
+          noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
           leafTinySw  = leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
-      swParamIdx <- findSwitchParamST nm root rt
+      swParamIdx <- classifySwitch nm root fg rt
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
                            tinyLam1 tinyDel hasMF hasExit swParamIdx)
 

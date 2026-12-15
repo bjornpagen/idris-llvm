@@ -3,17 +3,13 @@
 
 //! Idris 2 code generator for stock Chez and sealed native imports.
 //!
-//! Emits two strictly separated modules per [`SealedContract`]:
-//! - `<Module>.Internal.Chez` — private `%foreign "C:..."` transport using `Int64`/`Bits8`/`Buffer`/`AnyPtr`
-//!   (never 32-bit `Int`).
-//! - `<Module>` — `%default total`, zero `believe_me`, zero raw pointers/FFI, reflected `<` bounds proofs
-//!   (`Fin n`, live `Window n k`, `before`), typed `BoundaryError` vs domain absence/errors, and sealed
-//!   linear continuations for Rust-owned opaque handles.
+//! Keep primitive transports beside their checked wrappers. Public imports
+//! expose only the typed bindings, never a caller-selected pointer or extent.
 
-use r2i_contract::native::{Entry, Transport};
+use r2i_contract::native::{Entry, Leaf, Transport};
 use r2i_contract::{
-    HandleFamily, HostKind, NATIVE_BUFFER_HEADER_BYTES, NativeDescriptor, ParamContract, Refusal,
-    ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
+    HostKind, NativeDescriptor, ParamContract, Refusal, ReturnContract, ScalarTy, SealedContract,
+    VerifiedOperation,
 };
 use std::fmt::Write as _;
 mod owner;
@@ -54,45 +50,23 @@ pub fn generate_chez_package(
     contract: &SealedContract,
     dylib_stem: &str,
 ) -> Result<GeneratedIdrisPackage, Refusal> {
-    Ok(package(contract, "Chez", |name| {
-        emit_transport_module(contract, name, dylib_stem)
+    Ok(package(contract, "Chez", |s| {
+        emit_transport_module(s, contract, dylib_stem)
     }))
 }
 
-/// Both runtime hosts use the same measured leaf functions. The Chez
-/// transport supplies the space occupied by the native buffer header.
+/// Both runtime hosts pass the payload address and its measured extent.
 pub fn generate_runtime_package(
     contract: &SealedContract,
     leaves: &[NativeDescriptor],
     host: HostKind,
 ) -> GeneratedIdrisPackage {
     let hosted = host == HostKind::StockChez;
-    let offset = if hosted {
-        NATIVE_BUFFER_HEADER_BYTES
-    } else {
-        0
-    };
-    package(contract, if hosted { "Chez" } else { "Native" }, |name| {
-        let mut s = format!("module {name}\n\n");
-        if needs_utf8_buf_helper(contract) {
-            s.push_str("import Data.Buffer\nimport Data.String\n");
-        } else if needs_sized_buffers(contract) || owner::present(contract) {
-            s.push_str("import Data.Buffer\n");
-        }
-        s.push_str("\n%default total\n\n");
-        emit_utf8_helper(&mut s, contract);
-        if hosted && (needs_sized_buffers(contract) || needs_utf8_buf_helper(contract)) {
-            let _ = writeln!(
-                s,
-                "%foreign \"scheme,chez:(lambda (src n) (let ((b (make-bytevector (+ {offset} n)))) (bytevector-copy! src 0 b {offset} n) b))\"\nwithHeader : Buffer -> Int64 -> Buffer\n"
-            );
-        }
+    package(contract, if hosted { "Chez" } else { "Native" }, |s| {
         for leaf in leaves {
             let prim = leaf.primitive();
             let ret = leaf.output().idris();
-            let args = leaf.args();
-            let sig: String = args.iter().map(|t| format!("{} -> ", t.idris())).collect();
-            let pat: String = (0..args.len()).map(|i| format!(" a{i}")).collect();
+            let sig = binders(leaf.args());
             if hosted {
                 let symbol = &leaf.symbol_name;
                 if leaf.entry == Entry::Wait {
@@ -103,62 +77,34 @@ pub fn generate_runtime_package(
                         "%foreign \"scheme,chez:(lambda (key out n) (dynamic-wind (lambda () (lock-object out)) (lambda () ((foreign-procedure __collect_safe \\\"{symbol}\\\" (unsigned-64 u8* integer-64) unsigned-64) key out n)) (lambda () (unlock-object out))))\"\n{prim} : {sig}PrimIO {ret}\n"
                     );
                 } else {
-                    let wrap = !leaf.entry.writes_receipt()
-                        && args.iter().any(|a| matches!(a, Transport::Buffer));
-                    let name = if wrap {
-                        format!("linked_{prim}")
-                    } else {
-                        prim.clone()
-                    };
                     let _ = writeln!(
                         s,
-                        "%foreign \"C:{symbol},libidris2_support\"\n{name} : {sig}PrimIO {ret}\n"
+                        "%foreign \"C:{symbol},libidris2_support\"\n{prim} : {sig}PrimIO {ret}\n"
                     );
-                    if wrap {
-                        let params: String = args
-                            .iter()
-                            .enumerate()
-                            .map(|(i, t)| match t {
-                                Transport::Buffer => format!(" (withHeader a{i} a{})", i + 1),
-                                _ => format!(" a{i}"),
-                            })
-                            .collect();
-                        let _ = writeln!(
-                            s,
-                            "{prim} : {sig}PrimIO {ret}\n{prim}{pat} = {name}{params}\n"
-                        );
-                    }
                 }
             } else {
                 let _ = writeln!(s, "%extern {prim} : {sig}PrimIO {ret}\n");
             }
-            let raw = match leaf.entry {
-                Entry::Digest => leaf.idris_name.clone(),
-                Entry::Direct => format!("raw_{}", leaf.idris_name),
-                _ => continue,
-            };
-            let _ = writeln!(
-                s,
-                "export\n{raw} : {sig}IO {ret}\n{raw}{pat} = primIO ({prim}{pat})\n"
-            );
         }
-        owner::emit(&mut s, contract, offset);
-        s
+        owner::emit(s, contract);
     })
 }
 
 fn package(
     contract: &SealedContract,
     host: &str,
-    generate: impl FnOnce(&str) -> String,
+    generate: impl FnOnce(&mut String),
 ) -> GeneratedIdrisPackage {
     let mod_path = contract.module.replace('.', "/");
     let public_module_relpath = format!("src/{mod_path}.idr");
     let transport_module_name = format!("{}.Internal.{host}", contract.module);
     let transport_module_relpath = format!("src/{mod_path}/Internal/{host}.idr");
 
-    let transport_module_source = generate(&transport_module_name);
-    let public_module_source = emit_public_module(contract, &transport_module_name);
+    let transport_module_source = emit_bindings(contract, &transport_module_name, generate);
+    let public_module_source = format!(
+        "module {0}\n\nimport public {transport_module_name} as {0}\n",
+        contract.module
+    );
 
     let ipkg = format!(
         "package {}\nversion = 0.1.0\nopts = \"--total -Werror\"\ndepends = base\nsourcedir = \"src\"\nmodules = {}, {}\n",
@@ -197,22 +143,6 @@ fn needs_sized_buffers(contract: &SealedContract) -> bool {
     })
 }
 
-fn needs_owned_result_ffi(contract: &SealedContract) -> bool {
-    contract.operations.iter().any(|op| {
-        matches!(
-            op.returns,
-            ReturnContract::OwnedCopyBytes { .. }
-                | ReturnContract::OwnedBytes
-                | ReturnContract::OwnedString
-                | ReturnContract::ResultOwnedBytes { .. }
-                | ReturnContract::ResultOwnedString { .. }
-                | ReturnContract::ResultScalar { .. }
-                | ReturnContract::OpaqueHandle { .. }
-                | ReturnContract::ResultOpaqueHandle { .. }
-        )
-    })
-}
-
 fn emit_utf8_helper(s: &mut String, contract: &SealedContract) {
     if needs_utf8_buf_helper(contract) {
         s.push_str(include_str!("utf8.idr"));
@@ -220,181 +150,61 @@ fn emit_utf8_helper(s: &mut String, contract: &SealedContract) {
     }
 }
 
-fn emit_transport_module(
-    contract: &SealedContract,
-    transport_mod: &str,
-    dylib_stem: &str,
-) -> String {
+fn emit_transport_module(s: &mut String, contract: &SealedContract, dylib_stem: &str) {
     let lib = format!("lib{dylib_stem}");
-    let mut s = String::new();
-    let _ = writeln!(
-        &mut s,
-        "-- Generated private Chez transport by rust2idris (contract {})\nmodule {transport_mod}\n",
-        contract.contract_sha256
-    );
-    s.push_str("import Data.Buffer\n");
-    s.push_str("import Data.String\n");
-    s.push_str("import System.FFI\n\n");
-    s.push_str("%default total\n\n");
-
-    let _ = writeln!(
-        &mut s,
-        "%foreign \"C:r2i_contract_digest_prefix,{lib}\"\nprim__contractDigestPrefix : PrimIO Bits64\n"
-    );
-    s.push_str("export\ncontractDigestPrefix : IO Bits64\ncontractDigestPrefix = primIO prim__contractDigestPrefix\n\n");
-
-    emit_utf8_helper(&mut s, contract);
-
-    if needs_owned_result_ffi(contract) {
-        let _ = writeln!(
-            &mut s,
-            "%foreign \"C:r2i_res_status,{lib}\"\nprim__resStatus : AnyPtr -> PrimIO Int64\n\n\
-             %foreign \"C:r2i_res_len,{lib}\"\nprim__resLen : AnyPtr -> PrimIO Int64\n\n\
-             %foreign \"C:r2i_res_copy,{lib}\"\nprim__resCopy : AnyPtr -> Buffer -> Int64 -> PrimIO Int64\n\n\
-             %foreign \"C:r2i_res_scalar_i64,{lib}\"\nprim__resScalarI64 : AnyPtr -> PrimIO Int64\n\n\
-             %foreign \"C:r2i_res_take_handle,{lib}\"\nprim__resTakeHandle : AnyPtr -> PrimIO AnyPtr\n\n\
-             %foreign \"C:r2i_res_free,{lib}\"\nprim__resFree : AnyPtr -> PrimIO ()\n"
-        );
+    for call in contract.chez_calls() {
+        emit_ffi(s, call, &lib);
+    }
+    if contract.needs_owned_result() {
         s.push_str(
-            r#"export
-resStatus : AnyPtr -> IO Int64
-resStatus p = primIO (prim__resStatus p)
-
-export
-resLen : AnyPtr -> IO Int64
-resLen p = primIO (prim__resLen p)
-
-export
-resCopy : AnyPtr -> Buffer -> Int64 -> IO Int64
-resCopy p b n = primIO (prim__resCopy p b n)
-
-export
-resScalarI64 : AnyPtr -> IO Int64
-resScalarI64 p = primIO (prim__resScalarI64 p)
-
-export
-resTakeHandle : AnyPtr -> IO AnyPtr
-resTakeHandle p = primIO (prim__resTakeHandle p)
-
-export
-resFree : AnyPtr -> IO ()
-resFree p = primIO (prim__resFree p)
-
-||| Extract bytes from a Rust `R2iOwnedResult` into an Idris `Buffer` (does not free `p`).
-export
+            r#"||| Extract bytes from a Rust `R2iOwnedResult` into an Idris `Buffer` (does not free `p`).
 extractResultBuffer : AnyPtr -> IO (Maybe (Buffer, Nat))
 extractResultBuffer p = do
-  n <- resLen p
-  if n < 0 || n > 2147483647
-    then pure Nothing
-    else do
-      let nInt : Int = cast n
-      Just b <- newBuffer nInt | Nothing => pure Nothing
-      if n == 0
-        then pure (Just (b, 0))
-        else do
-          copied <- resCopy p b n
-          if copied == n then pure (Just (b, cast n)) else pure Nothing
+  n <- primIO (prim__resLen p)
+  Just b <- newBuffer (cast n) | Nothing => pure Nothing
+  copied <- primIO (prim__resCopy p b n)
+  pure (if copied == n then Just (b, cast n) else Nothing)
 
 ||| Extract UTF-8 text from a Rust `R2iOwnedResult` (does not free `p`).
-export
 extractResultString : AnyPtr -> IO (Maybe String)
 extractResultString p = do
   Just (b, len) <- extractResultBuffer p | Nothing => pure Nothing
-  if len == 0 then pure (Just "") else Just <$> getString b 0 (cast len)
+  Just <$> getString b 0 (cast len)
 
 "#,
         );
     }
-
-    for h in &contract.handles {
-        emit_handle_drop_ffi(&mut s, h, &lib);
-    }
-
-    for op in &contract.operations {
-        emit_op_ffi(&mut s, op, &lib);
-    }
-
-    s
 }
 
-fn emit_handle_drop_ffi(out: &mut String, h: &HandleFamily, lib: &str) {
-    let prim_nm = format!("prim__drop{}", h.name);
-    let fn_nm = format!("drop{}", h.name);
+fn binders(args: impl IntoIterator<Item = Transport>) -> String {
+    let mut sig = String::new();
+    for a in args {
+        let _ = write!(sig, "{} -> ", a.idris_binders());
+    }
+    sig
+}
+
+fn emit_ffi(out: &mut String, call: Leaf, lib: &str) {
+    let sig = binders(call.args);
     let _ = writeln!(
         out,
-        "%foreign \"C:{},{lib}\"\n{prim_nm} : AnyPtr -> PrimIO Int64\n\nexport\n{fn_nm} : AnyPtr -> IO Int64\n{fn_nm} p = primIO ({prim_nm} p)\n",
-        h.drop_symbol
+        "%foreign \"C:{},{lib}\"\nprim__{} : {sig}PrimIO {}\n",
+        call.symbol,
+        call.idris,
+        call.result.idris()
     );
 }
 
-fn emit_op_ffi(out: &mut String, op: &VerifiedOperation, lib: &str) {
-    let mut ffi_arg_tys = Vec::new();
-    let mut arg_names = Vec::new();
-    for p in &op.params {
-        let i = p.index();
-        match p {
-            ParamContract::Scalar { ty, .. } => {
-                ffi_arg_tys.push(ty.transport().idris_name());
-                arg_names.push(format!("a{i}"));
-            }
-            ParamContract::SharedByteSlice { .. }
-            | ParamContract::SharedStr { .. }
-            | ParamContract::OwnedCopyMutSlice { .. } => {
-                ffi_arg_tys.push("Buffer");
-                ffi_arg_tys.push("Int64");
-                arg_names.push(format!("b{i}"));
-                arg_names.push(format!("n{i}"));
-            }
-            ParamContract::OpaqueHandle { .. } => {
-                ffi_arg_tys.push("AnyPtr");
-                arg_names.push(format!("h{i}"));
-            }
-        }
-    }
-    let ret_ty = match &op.returns {
-        ReturnContract::Unit => "()",
-        ReturnContract::Scalar(ScalarTy::Bool) => "Bits8",
-        ReturnContract::Scalar(ScalarTy::Usize | ScalarTy::Isize) => "Int64",
-        ReturnContract::Scalar(s) => s.transport().idris_name(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "Int64",
-        _ => "AnyPtr",
-    };
-
-    let sig = if ffi_arg_tys.is_empty() {
-        format!("PrimIO {ret_ty}")
-    } else {
-        format!("{} -> PrimIO {ret_ty}", ffi_arg_tys.join(" -> "))
-    };
-    let io_sig = if ffi_arg_tys.is_empty() {
-        format!("IO {ret_ty}")
-    } else {
-        format!("{} -> IO {ret_ty}", ffi_arg_tys.join(" -> "))
-    };
-    let prim_nm = format!("prim__{}", op.as_name);
-    let raw_nm = format!("raw_{}", op.as_name);
-    let args_pat = arg_names.join(" ");
-    let call_rhs = if arg_names.is_empty() {
-        format!("primIO {prim_nm}")
-    } else {
-        format!("primIO ({prim_nm} {args_pat})")
-    };
-
-    let _ = writeln!(
-        out,
-        "%foreign \"C:{},{lib}\"\n{prim_nm} : {sig}\n\nexport\n{raw_nm} : {io_sig}\n{raw_nm} {args_pat} = {call_rhs}\n",
-        op.symbol_name
-    );
-}
-
-fn emit_public_module(contract: &SealedContract, transport_mod: &str) -> String {
+fn emit_bindings(
+    contract: &SealedContract,
+    transport_mod: &str,
+    generate: impl FnOnce(&mut String),
+) -> String {
     let mut s = String::new();
     let _ = writeln!(
         &mut s,
-        "-- Generated public Rust2Idris binding module\n-- Contract SHA-256: {}\n-- Pinned rustc: {}\nmodule {}\n",
-        contract.contract_sha256, contract.rustc_version, contract.module
+        "-- Generated Rust2Idris binding module\n-- Contract SHA-256: {}\n-- Pinned rustc: {}\nmodule {}\n",
+        contract.contract_sha256, contract.rustc_version, transport_mod
     );
     let sized = needs_sized_buffers(contract);
     let checked_length = contract.operations.iter().any(|op| {
@@ -412,31 +222,37 @@ fn emit_public_module(contract: &SealedContract, transport_mod: &str) -> String 
     let boundary = sized
         || checked_length
         || needs_utf8_buf_helper(contract)
-        || needs_owned_result_ffi(contract)
+        || contract.needs_owned_result()
         || contract.operations.iter().any(|op| {
             matches!(
                 op.returns,
                 ReturnContract::OptionScalar(_) | ReturnContract::Scalar(ScalarTy::Usize)
             )
         });
+    if sized
+        || contract.uses_driver()
+        || contract.needs_owned_result()
+        || needs_utf8_buf_helper(contract)
+    {
+        s.push_str("import Data.Buffer\n");
+    }
+    if needs_utf8_buf_helper(contract) {
+        s.push_str("import Data.String\n");
+    }
     if sized {
-        s.push_str("import Data.Buffer\nimport Data.Fin\nimport Data.Nat\nimport Data.So\n");
+        s.push_str("import Data.Fin\nimport Data.Nat\nimport Data.So\n");
     }
     if boundary {
         s.push_str("import Data.Maybe\n");
     }
-    if needs_owned_result_ffi(contract) {
+    if contract.needs_owned_result() {
         s.push_str("import System.FFI\n");
     }
-    let visibility = if owner::present(contract) {
-        "public "
-    } else {
-        ""
-    };
-    let _ = writeln!(&mut s, "import {visibility}{transport_mod} as Transport\n");
-    s.push_str("%default total\n\n");
+    s.push_str("\n%default total\n\n");
+    emit_utf8_helper(&mut s, contract);
+    generate(&mut s);
 
-    let expected_prefix = u64::from_str_radix(&contract.contract_sha256[..16], 16).unwrap_or(0);
+    let expected_prefix = contract.digest_literal();
     let _ = writeln!(
         &mut s,
         "public export\ncontractSha256 : String\ncontractSha256 = \"{}\"\n",
@@ -444,7 +260,7 @@ fn emit_public_module(contract: &SealedContract, transport_mod: &str) -> String 
     );
     let _ = writeln!(
         &mut s,
-        "export\nverifyLoadedContract : IO Bool\nverifyLoadedContract = map (== {expected_prefix}) Transport.contractDigestPrefix\n"
+        "export\nverifyLoadedContract : IO Bool\nverifyLoadedContract = map (== {expected_prefix}) (primIO prim__contractDigestPrefix)\n"
     );
 
     if boundary {
@@ -547,12 +363,23 @@ checkBoundedPrefix {n} bytes k status with (k < S n) proof ok
         s.push_str("maxI64Nat : Nat\nmaxI64Nat = 9223372036854775807\n\n");
     }
 
+    if contract.needs_owned_result() {
+        s.push_str(
+            r#"resultFailure : AnyPtr -> IO (Either BoundaryError (Either String a))
+resultFailure res = do
+  message <- extractResultString res
+  _ <- primIO (prim__resFree res)
+  pure (maybe (Left InvalidExtent) (Right . Left) message)
+
+"#,
+        );
+    }
     if contract.handles.iter().any(|h| h.owner_type.is_none()) {
         s.push_str(
             r#"||| Sealed completion receipt for a rank-2 scoped Rust-owned resource.
 export
 data Closed : (0 r : Type) -> Type -> Type where
-  MkClosed : a -> Closed r a
+  MkClosed : Either BoundaryError a -> Closed r a
 
 "#,
         );
@@ -564,8 +391,8 @@ data Closed : (0 r : Type) -> Type -> Type where
             );
             let _ = writeln!(
                 &mut s,
-                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  _ <- Transport.drop{} ptr\n  pure (MkClosed val)\n",
-                h.name, h.name, h.name, h.name, h.name
+                "export\nfinish{} : (1 h : {} r) -> a -> IO (Closed r a)\nfinish{} (Mk{} ptr) val = do\n  status <- primIO (prim__resFree ptr)\n  pure (MkClosed (if status == 0 then Right val else Left NullOwner))\n",
+                h.name, h.name, h.name, h.name
             );
         }
     }
@@ -637,7 +464,7 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
                 sig_args.push("String".to_owned());
                 pat_args.push(format!("str{i}"));
                 prep_lines.push(format!(
-                    "  Just (sbuf{i}, slen{i}) <- Transport.stringToUtf8Buf str{i} | Nothing => pure (Left NullOwner)"
+                    "  Just (sbuf{i}, slen{i}) <- stringToUtf8Buf str{i} | Nothing => pure (Left NullOwner)"
                 ));
                 raw_call_args.push(format!("sbuf{i}"));
                 raw_call_args.push(format!("slen{i}"));
@@ -719,11 +546,7 @@ fn emit_public_op(out: &mut String, op: &VerifiedOperation) {
         .collect();
     let full_pat = [imp_pats, pat_args].concat().join(" ");
 
-    let raw_call = if raw_call_args.is_empty() {
-        format!("Transport.raw_{}", op.as_name)
-    } else {
-        format!("Transport.raw_{} {}", op.as_name, raw_call_args.join(" "))
-    };
+    let raw_call = format!("primIO (prim__{} {})", op.as_name, raw_call_args.join(" "));
 
     let mut indent = if let Some(handle) = borrowed_handle {
         let _ = writeln!(
@@ -842,13 +665,14 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
         }
         ReturnContract::OptionScalar(s) => {
             let _ = writeln!(out, "  r <- {raw_call}");
-            let decode = match s {
-                ScalarTy::Bool => "(r /= 0)",
-                _ => "(cast r)",
+            let (decode, failure) = match s {
+                ScalarTy::Bool => ("(r /= 0)", "InvalidExtent"),
+                ScalarTy::Usize => ("(cast r)", "LengthOverflow"),
+                _ => ("(cast r)", "InvalidExtent"),
             };
             let _ = writeln!(
                 out,
-                "  pure (if r == -1 then Right Nothing else if r < 0 then Left InvalidExtent else Right (Just {decode}))"
+                "  pure (if r == -1 then Right Nothing else if r < 0 then Left {failure} else Right (Just {decode}))"
             );
         }
         ReturnContract::OptionIndex { haystack_param } => {
@@ -869,89 +693,49 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
                 "  pure (checkBoundedPrefix sbuf{input_param} a{count_param} r)"
             );
         }
-        ReturnContract::OwnedCopyBytes { .. } | ReturnContract::OwnedBytes => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mBuf <- Transport.extractResultBuffer res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ case mBuf of\n\
-                 \x20       Just (b, len) => Right (len ** MkSized b)\n\
-                 \x20       Nothing => Left InvalidExtent\n",
-            );
-        }
-        ReturnContract::OwnedString => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st /= 0\n\
-                 \x20   then do Transport.resFree res; pure (Left InvalidExtent)\n\
-                 \x20   else do\n\
-                 \x20     mStr <- Transport.extractResultString res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ maybe (Left InvalidExtent) Right mStr\n",
-            );
-        }
-        ReturnContract::ResultOwnedBytes { .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     mBuf <- Transport.extractResultBuffer res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ case mBuf of\n\
-                 \x20       Just (b, len) => Right (Right (len ** MkSized b))\n\
-                 \x20       Nothing => Left InvalidExtent\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)\n",
-            );
-        }
-        ReturnContract::ResultOwnedString { .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            out.push_str(
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     mStr <- Transport.extractResultString res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure $ maybe (Left InvalidExtent) (Right . Right) mStr\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)\n",
-            );
+        ReturnContract::OwnedCopyBytes { .. }
+        | ReturnContract::OwnedBytes
+        | ReturnContract::ResultOwnedBytes { .. } => emit_result(
+            out,
+            raw_call,
+            "extractResultBuffer res",
+            if matches!(ret, ReturnContract::ResultOwnedBytes { .. }) {
+                "maybe (Left InvalidExtent) (\\(buf, len) => Right (Right (len ** MkSized buf))) value"
+            } else {
+                "maybe (Left InvalidExtent) (\\(buf, len) => Right (len ** MkSized buf)) value"
+            },
+            matches!(ret, ReturnContract::ResultOwnedBytes { .. }),
+        ),
+        ReturnContract::OwnedString | ReturnContract::ResultOwnedString { .. } => {
+            let fallible = matches!(ret, ReturnContract::ResultOwnedString { .. });
+            emit_result(
+                out,
+                raw_call,
+                "extractResultString res",
+                if fallible {
+                    "maybe (Left InvalidExtent) (Right . Right) value"
+                } else {
+                    "maybe (Left InvalidExtent) Right value"
+                },
+                fallible,
+            )
         }
         ReturnContract::ResultScalar { ok, .. } => {
-            let _ = writeln!(out, "  res <- {raw_call}");
-            let conv = match ok {
-                ScalarTy::Bool => "(v /= 0)",
-                _ => "(cast v)",
+            let (read, decode) = match ok {
+                ScalarTy::Bool => (
+                    "primIO (prim__resScalarBits res)",
+                    "Right (Right (value /= 0))",
+                ),
+                ScalarTy::F32 | ScalarTy::F64 => {
+                    ("primIO (prim__resScalarDouble res)", "Right (Right value)")
+                }
+                ScalarTy::U64 => ("primIO (prim__resScalarBits res)", "Right (Right value)"),
+                _ => (
+                    "primIO (prim__resScalarBits res)",
+                    "Right (Right (cast value))",
+                ),
             };
-            let _ = writeln!(
-                out,
-                "  st <- Transport.resStatus res\n\
-                 \x20 if st == 0\n\
-                 \x20   then do\n\
-                 \x20     v <- Transport.resScalarI64 res\n\
-                 \x20     Transport.resFree res\n\
-                 \x20     pure (Right (Right {conv}))\n\
-                 \x20   else if st == 1\n\
-                 \x20     then do\n\
-                 \x20       mErr <- Transport.extractResultString res\n\
-                 \x20       Transport.resFree res\n\
-                 \x20       pure (Right (Left (fromMaybe \"rust error\" mErr)))\n\
-                 \x20     else do Transport.resFree res; pure (Left InvalidExtent)"
-            );
+            emit_result(out, raw_call, read, decode, true)
         }
         ReturnContract::Owner(_)
         | ReturnContract::OpaqueHandle { .. }
@@ -959,19 +743,43 @@ fn emit_public_return_body(out: &mut String, ret: &ReturnContract, raw_call: &st
     }
 }
 
-fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, fallible: bool) {
-    let _ = writeln!(out, "  res <- {raw_call}");
-    out.push_str("  st <- Transport.resStatus res\n");
-    out.push_str("  if st == 0\n    then do\n      ptr <- Transport.resTakeHandle res\n      Transport.resFree res\n      MkClosed out <- body {r = ()} (Mk");
-    out.push_str(handle_name);
-    out.push_str(" ptr)\n");
-    if fallible {
-        out.push_str(
-            "      pure (Right (Right out))\n    else if st == 1\n      then do\n        mErr <- Transport.extractResultString res\n        Transport.resFree res\n        pure (Right (Left (fromMaybe \"rust error\" mErr)))\n      else do Transport.resFree res; pure (Left NullOwner)\n\n",
-        );
+fn emit_result(out: &mut String, call: &str, read: &str, decode: &str, fallible: bool) {
+    let on_error = if fallible {
+        "if st == 1 then resultFailure res else "
     } else {
-        out.push_str(
-            "      pure (Right out)\n    else do Transport.resFree res; pure (Left NullOwner)\n\n",
-        );
-    }
+        ""
+    };
+    let _ = writeln!(
+        out,
+        r#"  res <- {call}
+  st <- primIO (prim__resStatus res)
+  if st == 0
+    then do
+      value <- {read}
+      _ <- primIO (prim__resFree res)
+      pure ({decode})
+    else {on_error}do
+      _ <- primIO (prim__resFree res)
+      pure (Left InvalidExtent)"#
+    );
+}
+
+fn emit_handle_result(out: &mut String, raw_call: &str, handle_name: &str, fallible: bool) {
+    let (success, failure) = if fallible {
+        ("(map Right out)", "if st == 1 then resultFailure res else ")
+    } else {
+        ("out", "")
+    };
+    let _ = writeln!(
+        out,
+        r#"  res <- {raw_call}
+  st <- primIO (prim__resStatus res)
+  if st == 2
+    then do
+      MkClosed out <- body {{r = ()}} (Mk{handle_name} res)
+      pure {success}
+    else {failure}do
+      _ <- primIO (prim__resFree res)
+      pure (Left NullOwner)"#
+    );
 }

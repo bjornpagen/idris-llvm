@@ -1,229 +1,177 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Non-escaping single-use `OpMemoDelay` inlining (`inlineNonEscapingMemos`)
-||| backed by flat O(1) `Linear.ST` tables and bitsets (100% total).
+||| Turn local delays into ordinary control at their actual demand.
 module UOp.Pass.InlineMemo
 
 import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
+import UOp.Pass.STTables
 import UOp.Op
 import UOp.Pass.InlineGraph
-import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
 %default total
 
-data MemoInlineMode
-  = MemoTailReturn
-  | MemoSingleVal UOpId
-  | MemoJumpTo RegionId
+record Sites (0 s : Type) where
+  constructor Indexed
+  graph : FnGraph
+  nodes : STTable s UOpNode
+  blocks : STTable s RegionNode
+  uses : STTable s (List UOpId)
+  dag : Lazy Bool
 
-isNonCafMemoDelay : UOpNode -> Bool
-isNonCafMemoDelay nd =
-  case (nd.op, nd.arg) of
-    (OpMemoDelay, ArgMemoDelay False _) => True
-    _ => False
+record Demand where
+  constructor ForceAt
+  force : UOpNode
+  region : RegionNode
+  position : Nat
+  exit : Maybe Instruction
 
-canAscendToST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s Bool
-canAscendToST limit rm start tgt = do
-  curRef <- newSTRef (Just start)
-  resRef <- newSTRef False
-  whileFuelST limit (do
-    mc <- readSTRef curRef
-    case mc of
-      Nothing  => pure False
-      Just cur =>
-        ifST (cur == tgt) (do writeSTRef resRef True; writeSTRef curRef Nothing; pure False) (do
-          mrn <- lookupST rm cur
-          case mrn of
-            Nothing => do writeSTRef curRef Nothing; pure False
-            Just rn =>
-              ifST (rn.kind == RgnSwitchArm || rn.kind == RgnJoin)
-                (do writeSTRef curRef rn.parent; pure (isJust rn.parent))
-                (do writeSTRef curRef Nothing; pure False)))
-  readSTRef resRef
+-- The force must execute in the allocation's activation. A single
+-- nonterminal site can still be revisited through a join or loop.
+path : Sites s -> RegionId -> Bool -> List RegionNode -> RegionId -> ST s Bool
+path ix owner terminal [] r = pure (owner == r)
+path ix owner terminal (_ :: more) r = if owner == r then pure True else do
+  Just rn <- lookupST ix.blocks r | Nothing => pure False
+  Just p <- pure rn.parent | Nothing => pure False
+  if rn.kind == RgnSwitchArm || (rn.kind == RgnJoin && (terminal || ix.dag))
+    then path ix owner terminal more p
+    else pure False
 
-hasSharedCapBetweenST : STTable s UOpNode -> List UOpId -> List UOpId -> Nat -> Nat -> ST s Bool
-hasSharedCapBetweenST nm caps stmts si fi = do
-  let between = take (minus fi (S si)) (drop (S si) stmts)
-  anyListST (\cap => do
-    mcnd <- lookupST nm cap
-    ifST (maybe False (\cnd => isManagedValueTy cnd.ty) mcnd)
-      (anyListST (\sv => do ms <- lookupST nm sv; pure (maybe False (\sn => elem cap sn.src) ms)) between)
-      (pure False)) caps
+site : Sites s -> UOpNode -> UOpId -> ST s (Maybe Demand)
+site ix delay u = do
+  Just n <- lookupST ix.nodes u | Nothing => pure Nothing
+  True <- pure (n.op == OpMemoForce && n.src == [delay.nodeId]) | False => pure Nothing
+  Just r <- lookupST ix.blocks n.home | Nothing => pure Nothing
+  Just i <- pure (findStmtIdx u r.stmts) | Nothing => pure Nothing
+  Just t <- lookupST ix.nodes r.term | Nothing => pure Nothing
+  users <- lookupST ix.uses u
+  let exit = if S i == length r.stmts && users == Just [r.term] && t.src == [u]
+               then Just t.instr else Nothing
+  True <- path ix delay.home (exit == Just InstReturn) ix.graph.regions n.home | False => pure Nothing
+  pure (Just (ForceAt n r i exit))
 
-tryOneMemoST : FnGraph -> Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode ->
-               STTable s (Nat, UOpId) -> RegionId -> Nat -> UOpId -> ST s (Maybe FnGraph)
-tryOneMemoST g rLim rCap nm rm useTbl mR si mId = do
-  mmNd <- lookupST nm mId
-  case mmNd of
-    Nothing  => pure Nothing
-    Just mNd =>
-      case (mNd.op, mNd.arg) of
-        (OpMemoDelay, ArgMemoDelay False memoR) => do
-          mUse <- lookupST useTbl mId
-          case mUse of
-            Just (1, fId) => do
-              mfNd <- lookupST nm fId
-              case mfNd of
-                Just fNd =>
-                  case (fNd.op, fNd.src) of
-                    (OpMemoForce, [fArg]) =>
-                      ifST (fArg /= mId || memoR == fNd.home || memoR == mR || memoR == g.root) (pure Nothing) (do
-                        mMemoRn <- lookupST rm memoR; mFRn <- lookupST rm fNd.home
-                        case (mMemoRn, mFRn) of
-                          (Just memoRn, Just fRn) =>
-                            ifST (length memoRn.params /= length mNd.src) (pure Nothing) (
-                              case findStmtIdx fNd.nodeId fRn.stmts of
-                                Nothing => pure Nothing
-                                Just fi =>
-                                  ifST (fNd.home == mR && fi <= si) (pure Nothing) (do
-                                    shared <- ifST (fNd.home == mR && fi > S si)
-                                                (hasSharedCapBetweenST nm mNd.src fRn.stmts si fi)
-                                                (pure False)
-                                    ifST shared (pure Nothing) (do
-                                      asc <- canAscendToST rLim rm fNd.home mR
-                                      ifST (not asc) (pure Nothing) (do
-                                        cMapAll <- buildChildRgnTblST False g.regions
-                                        subRgns <- collectSubtreeRegionsST rLim rCap cMapAll memoR
-                                        subBits <- newSTBitSet rCap
-                                        forEachST subRgns (setBitST subBits)
-                                        hasTC <- anyListST (\nd =>
-                                          ifST (nd.op == OpTailCall) (testBitST subBits nd.home) (pure False)) g.nodes
-                                        ifST hasTC (pure Nothing) (do
-                                          mfUse   <- lookupST useTbl fNd.nodeId
-                                          fTermNd <- lookupST nm fRn.term
-                                          mTermNd <- lookupST nm memoRn.term
-                                          let fUses      = maybe 0 Builtin.fst mfUse
-                                              termTakesF = (S fi == length fRn.stmts) && fUses == 1
-                                                           && maybe False (\t => t.src == [fNd.nodeId]) fTermNd
-                                              mSingleRet : Maybe UOpId
-                                              mSingleRet = if length subRgns == 1
-                                                             then case mTermNd of
-                                                               Just mt => case (mt.instr, mt.src) of
-                                                                            (InstReturn, [v]) => Just v
-                                                                            _                 => Nothing
-                                                               Nothing => Nothing
-                                                             else Nothing
-                                              mMode : Maybe MemoInlineMode
-                                              mMode = case (termTakesF, fTermNd) of
-                                                (True, Just ft) => case ft.instr of
-                                                  InstReturn => Just MemoTailReturn
-                                                  InstJump j => Just (maybe (MemoJumpTo j) MemoSingleVal mSingleRet)
-                                                  _          => map MemoSingleVal mSingleRet
-                                                _ => map MemoSingleVal mSingleRet
-                                          case mMode of
-                                            Nothing   => pure Nothing
-                                            Just mode => do
-                                              inRetBits <- newSTBitSet rCap
-                                              case mode of
-                                                MemoJumpTo _ => do
-                                                  cMapNest <- buildChildRgnTblST True g.regions
-                                                  retRgns  <- collectSubtreeRegionsST rLim rCap cMapNest memoR
-                                                  forEachST retRgns (setBitST inRetBits)
-                                                _ => pure ()
-                                              let nCap = maxNodeCapI g.nodes
-                                              pSubTbl <- newSTTable nCap
-                                              forEachST (zip memoRn.params mNd.src) (\(p, a) => insertST pSubTbl p a)
-                                              let replacesTerm : Bool
-                                                  replacesTerm = case mode of
-                                                    MemoSingleVal _ => False
-                                                    _               => True
-                                              mRetVal : Maybe UOpId <- case mode of
-                                                MemoSingleVal rawRet => map Just (lookupOrST pSubTbl rawRet rawRet)
-                                                _                    => pure Nothing
-                                              killBits <- newSTBitSet nCap
-                                              setBitST killBits fNd.nodeId; setBitST killBits mId
-                                              forEachST memoRn.params (setBitST killBits)
-                                              setBitST killBits (if replacesTerm then fRn.term else memoRn.term)
-                                              nds1 <- mapListST (\nd => do
-                                                k <- testBitST killBits nd.nodeId
-                                                ifST k (pure (mkUnitTombstoneNode nd.nodeId (if nd.home == memoR then fNd.home else nd.home))) (do
-                                                  inSub <- testBitST subBits nd.home
-                                                  nd1 <- ifST (not inSub) (pure nd) (do
-                                                    s1 <- mapListST (\sv => lookupOrST pSubTbl sv sv) nd.src
-                                                    let n1 = { src := s1 } nd
-                                                    n2 <- case mode of
-                                                      MemoJumpTo jumpTgt =>
-                                                        ifST (n1.op == OpReturn && length n1.src == 1) (do
-                                                          inRet <- testBitST inRetBits nd.home
-                                                          pure (if inRet
-                                                                  then (mkTermNode n1.nodeId 0 TUnit n1.home n1.src (InstJump jumpTgt)).node
-                                                                  else n1))
-                                                          (pure n1)
-                                                      _ => pure n1
-                                                    isP <- containsST pSubTbl n2.nodeId
-                                                    pure (if n2.home == memoR && not isP then { home := fNd.home } n2 else n2))
-                                                  pure (case mRetVal of
-                                                          Just retVal =>
-                                                            { src := map (\sv => if sv == fNd.nodeId then retVal else sv) nd1.src } nd1
-                                                          Nothing => nd1))) g.nodes
-                                              let rgs1 = mapMaybe (\rn =>
-                                                    if rn.rgnId == memoR then Nothing
-                                                    else
-                                                      let rn0 = if rn.parent == Just memoR then { parent := Just fNd.home } rn else rn
-                                                          rn1 = if rn0.rgnId == fNd.home
-                                                                  then { stmts := spliceReplace fi memoRn.stmts rn0.stmts
-                                                                       , term  := if replacesTerm then memoRn.term else rn0.term } rn0
-                                                                  else rn0
-                                                      in Just (if rn1.rgnId == mR then { stmts := filter (/= mId) rn1.stmts } rn1 else rn1)) g.regions
-                                              pure (Just ({ nodes := nds1, regions := rgs1 } g)))))))
-                          _ => pure Nothing)
-                    _ => pure Nothing
-                Nothing => pure Nothing
-            _ => pure Nothing
-        _ => pure Nothing
+-- Every possible observation returns immediately from the same activation.
+-- Replace the allocation by a declaration, making the old capture vector
+-- the jump arguments. A path that never forces the delay never enters it.
+returnJoin : Sites s -> UOpNode -> RegionNode -> List Demand -> ST s (Maybe FnGraph)
+returnJoin ix delay body demands = do
+  Just owner <- lookupST ix.blocks delay.home | Nothing => pure Nothing
+  Right items <- pure (orderedSpine owner) | Left _ => pure Nothing
+  let declared = withSpine owner (map declare items)
+  exits <- newSTBitSet (regionCapacity ix.graph)
+  killed <- newSTBitSet (definitionCapacity ix.graph)
+  setBitST killed delay.nodeId
+  forEachST demands (\d => do
+    setBitST exits d.region.rgnId
+    setBitST killed d.force.nodeId)
+  kept <- filterListST (\n => map not (testBitST killed n.nodeId)) ix.graph.nodes
+  nodes <- mapListST (\n => do
+    True <- pure (n.op == OpReturn) | False => pure n
+    True <- testBitST exits n.home | False => pure n
+    pure (mkTermNode n.nodeId n.home delay.src (InstJump body.rgnId)).node) kept
+  regions <- mapListST (\r => do
+    let here = if r.rgnId == delay.home then declared else r
+    True <- testBitST exits r.rgnId | False => pure (if r.rgnId == body.rgnId then {kind := RgnJoin} r else here)
+    pure (retainBindings here (take (minus (length here.stmts) 1) here.stmts))) ix.graph.regions
+  pure (Just ({nodes := nodes, regions := regions} ix.graph))
+  where
+    declare : SpineItem -> SpineItem
+    declare (Execute u) = if u == delay.nodeId then Declare body.rgnId else Execute u
+    declare d = d
 
-||| Inline single-use non-CAF `OpMemoDelay` directly into its single
-||| `OpMemoForce` when no intervening use of a managed capture exists and the
-||| memo body has no `OpTailCall`.
-public export
+-- A single demand with further work can splice a value, or send each
+-- return of the body to the original continuation. Nested bodies retain
+-- their own exits. No capture may be borrowed across an intervening use.
+splice : Sites s -> UOpNode -> RegionNode -> Demand -> ST s (Maybe FnGraph)
+splice ix delay body d = do
+  let g = ix.graph
+      host = d.region
+      cap = regionCapacity g
+      captures = zip body.args delay.src
+  Just owner <- lookupST ix.blocks delay.home | Nothing => pure Nothing
+  Just i <- pure (findStmtIdx delay.nodeId owner.stmts) | Nothing => pure Nothing
+  free <- if host.rgnId /= owner.rgnId then pure True else do
+    let between = take (minus d.position (S i)) (drop (S i) host.stmts)
+    allListST (\(a,v) => if independentValue a.argTy then pure True else
+      allListST (\u => do Just n <- lookupST ix.nodes u | Nothing => pure False
+                          pure (not (elem v n.src))) between) captures
+  True <- pure free | False => pure Nothing
+  kids <- buildChildRgnTblST False g.regions
+  sub <- collectSubtreeRegionsST (S (length g.regions)) cap kids body.rgnId
+  inside <- newSTBitSet cap
+  forEachST sub (setBitST inside)
+  False <- anyListST (\n => if n.op == OpTailCall then testBitST inside n.home else pure False) g.nodes
+    | True => pure Nothing
+  subst <- newSTTable (definitionCapacity g)
+  forEachST captures (\(a,v) => insertST subst a.argId v)
+  Just t <- lookupST ix.nodes body.term | Nothing => pure Nothing
+  let result = case (sub, t.instr, t.src) of
+        ([_], InstReturn, [v]) => Just v
+        _ => Nothing
+  let target = case d.exit of Just (InstJump j) => Just j; _ => Nothing
+  returns <- newSTBitSet cap
+  case result of
+    Just v => insertST subst d.force.nodeId !(lookupOrST subst v v)
+    Nothing => do
+      inner <- buildChildRgnTblST True g.regions
+      rs <- collectSubtreeRegionsST (S (length g.regions)) cap inner body.rgnId
+      forEachST rs (setBitST returns)
+  True <- pure (isJust result || isJust target) | False => pure Nothing
+  let killed = [delay.nodeId, d.force.nodeId, if isJust result then body.term else host.term]
+      replace = \r => if r == body.rgnId then host.rgnId else r
+  nodes <- mapListST (\n => do
+    inputs <- remapSrcM (\u => lookupOrST subst u u) n.src
+    let updated = relabelNode n.nodeId (replace n.home) n inputs
+    Just j <- pure target | Nothing => pure updated
+    True <- testBitST returns n.home | False => pure updated
+    pure (if n.op == OpReturn then (mkTermNode n.nodeId updated.home updated.src (InstJump j)).node
+                              else updated)) (filter (\n => not (elem n.nodeId killed)) g.nodes)
+  let regions = map (\r =>
+        let moved = {parent $= map replace} r
+            linked = if r.rgnId == host.rgnId then spliceRegion d.position body moved else moved
+            done = if r.rgnId == host.rgnId && isNothing result then {term := body.term} linked else linked
+        in if r.rgnId == owner.rgnId then retainBindings done (filter (/= delay.nodeId) done.stmts) else done)
+        (filter (\r => r.rgnId /= body.rgnId) g.regions)
+  pure (Just ({nodes := nodes, regions := regions} g))
+
+tryDelay : Sites s -> UOpNode -> ST s (Maybe FnGraph)
+tryDelay ix delay = do
+  InstMemoDelay False r <- pure delay.instr | _ => pure Nothing
+  Just body <- lookupST ix.blocks r | Nothing => pure Nothing
+  True <- pure (length body.args == length delay.src && not (any (isStrictlyLinearTy . argTy) body.args))
+    | False => pure Nothing
+  Just users <- lookupST ix.uses delay.nodeId | Nothing => pure Nothing
+  Just ds <- mapStrictST (site ix delay) users | Nothing => pure Nothing
+  if all (\d => d.exit == Just InstReturn) ds then returnJoin ix delay body ds
+    else case ds of [one] => splice ix delay body one; _ => pure Nothing
+
+-- Any rewrite removes one actual delay and introduces none. Index every
+-- occurrence, including operands in unscheduled or currently dead code.
+export
 inlineNonEscapingMemosST : FnGraph -> ST s (FnGraph, Nat)
-inlineNonEscapingMemosST fg0 =
-  ifST (null fg0.regions || not (any isNonCafMemoDelay fg0.nodes)) (pure (fg0, 0)) (do
-    let fg1 = normalizeDenseIds fg0
-    gRef   <- newSTRef fg1
-    cntRef <- newSTRef (the Nat 0)
-    whileFuelST (S (length fg1.nodes)) (do
-      g <- readSTRef gRef
-      ifST (not (any isNonCafMemoDelay g.nodes)) (pure False) (do
-        let rLim = S (length g.regions)
-            rCap = maxRgnCapI g.regions
-            nCap = maxNodeCapI g.nodes
-        nm        <- loadNodeTblST g.nodes
-        rm        <- loadRgnTblST g.regions
-        reach     <- collectReachableRegionsST rLim rCap nm rm g.root
-        reachBits <- newSTBitSet rCap
-        forEachST reach (setBitST reachBits)
-        useTbl    <- newSTTable nCap
-        forEachST g.nodes (\nd => do
-          inR <- testBitST reachBits nd.home
-          whenST inR (forEachST nd.src (\sv =>
-            modifyST useTbl sv (\cur => Just (case cur of Nothing => (1, nd.nodeId); Just (c, _) => (S c, nd.nodeId))))))
-        stepRef <- newSTRef (the (Maybe FnGraph) Nothing)
-        forEachST reach (\r => do
-          done <- readSTRef stepRef
-          whenST (isNothing done) (do
-            mrn <- lookupST rm r
-            whenJustST mrn (\rn => do
-              siRef <- newSTRef (the Nat 0)
-              forEachST rn.stmts (\sv => do
-                doneS <- readSTRef stepRef
-                si    <- readSTRef siRef; writeSTRef siRef (S si)
-                whenST (isNothing doneS) (do
-                  mRes <- tryOneMemoST g rLim rCap nm rm useTbl r si sv
-                  whenJustST mRes (\g' => writeSTRef stepRef (Just g')))))))
-        mStep <- readSTRef stepRef
-        case mStep of
-          Just g' => do writeSTRef gRef g'; modifySTRef cntRef S; pure True
-          Nothing => pure False))
-    gOut <- readSTRef gRef; cnt <- readSTRef cntRef
-    pure (gOut, cnt))
+inlineNonEscapingMemosST g = go (filter localDelay g.nodes) g 0
+  where
+    localDelay : UOpNode -> Bool
+    localDelay n = case n.instr of InstMemoDelay False _ => True; _ => False
 
-public export
-inlineNonEscapingMemos : FnGraph -> (FnGraph, Nat)
-inlineNonEscapingMemos fg = runST (\s => inlineNonEscapingMemosST {s} fg)
+    first : Sites s -> List UOpNode -> ST s (Maybe FnGraph)
+    first _ [] = pure Nothing
+    first ix (n :: ns) = do
+      Nothing <- tryDelay ix n | Just changed => pure (Just changed)
+      first ix ns
+
+    go : List UOpNode -> FnGraph -> Nat -> ST s (FnGraph, Nat)
+    go [] f k = pure (f,k)
+    go (_ :: rest) f k = do
+      nm <- loadNodeTblST f.nodes
+      rm <- loadRgnTblST f.regions
+      uses <- newSTTable (definitionCapacity f)
+      forEachST f.nodes (\n => forEachST n.src (\u =>
+        modifyST uses u (\prior => Just (n.nodeId :: fromMaybe [] prior))))
+      let ix = Indexed f nm rm uses (delay (acyclicTransfers f))
+      Just changed <- first ix (filter localDelay f.nodes) | Nothing => pure (f,k)
+      go rest changed (S k)

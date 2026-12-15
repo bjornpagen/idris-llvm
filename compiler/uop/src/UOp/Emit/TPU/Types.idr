@@ -106,13 +106,6 @@ tpuDTypeIsFloat TpuI4Packed = False
 tpuDTypeIsFloat TpuS64      = False
 tpuDTypeIsFloat TpuU32      = False
 
-public export
-tpuDTypeIsMxuInput : TpuDType -> Bool
-tpuDTypeIsMxuInput TpuF8E4M3FN = True
-tpuDTypeIsMxuInput TpuF8E5M2   = True
-tpuDTypeIsMxuInput TpuBF16     = True
-tpuDTypeIsMxuInput _           = False
-
 ||| Exact storage footprint in bytes (accounts for 2-elements-per-byte `TpuI4Packed`).
 public export
 tpuTensorBytes : (elems : Nat) -> TpuDType -> Nat
@@ -326,10 +319,6 @@ Eq VmemRef where
         && a.rows == b.rows && a.cols == b.cols
         && a.dtype == b.dtype && a.span == b.span && a.phase == b.phase
 
-public export
-vmemRefBytes : VmemRef -> Nat
-vmemRefBytes v = tpuTensorBytes (v.rows * v.cols) v.dtype
-
 ||| Parse and mint an `(8, 128)`-aligned `VmemRef` once at the boundary.
 public export
 mkVmemRef : (refId : Nat) -> (name : String) -> (rows, cols : Nat) ->
@@ -393,17 +382,6 @@ data IciCollective : Type where
                           (channelId : Nat) -> IciCollective
   CollRemoteRdma        : (axis : IciAxis) -> (srcChip : Nat) -> (dstChip : Nat) ->
                           (sendSem : SemId) -> (recvSem : SemId) -> IciCollective
-
-||| Typed async DMA transfer op (HBM <-> VMEM or cross-chip ICI RDMA).
-public export
-data DmaOp : Type where
-  DmaHbmToVmem : (src : HbmRef) -> (rowIdx : String) -> (colIdx : String) ->
-                 (dst : VmemRef) -> (sem : SemId) -> DmaOp
-  DmaVmemToHbm : (src : VmemRef) -> (dst : HbmRef) -> (rowIdx : String) -> (colIdx : String) ->
-                 (sem : SemId) -> DmaOp
-  DmaIciRemote : (src : VmemRef) -> (dst : VmemRef) -> (axis : IciAxis) ->
-                 (targetChip : Nat) -> (sendSem : SemId) -> (recvSem : SemId) -> DmaOp
-  DmaWait      : (hbm : HbmRef) -> (vmem : VmemRef) -> (sem : SemId) -> DmaOp
 
 ||| Auxiliary SparseCore (4 per Ironwood chip) irregular ops carrying asymmetric
 ||| Push (`pushSrcSem` + receiver `pushWriteSem`) vs Pull (`pullSem`) semaphores.
@@ -788,73 +766,23 @@ requireDotArith site True arith =
       "supply ArithFpContractReassoc"
     ArithFpExactOrder => reject RuleStrictFpOrder
       "an ordered dot forbids contraction and reassociation"
-      "enable both nfFpContract and nfReduceReassoc on the reduction"
+      "enable both FMA contraction and reassociation on the reduction"
     ArithFpContractOnly => reject RuleContractWithoutReassoc
       "the dot requires reduction reassociation"
-      "also enable nfReduceReassoc on the reduction"
+      "also enable reassociation on the reduction"
     ArithFpReassocOnly => reject RuleReassocWithoutContract
       "the dot requires multiply-add contraction"
-      "also enable nfFpContract on the reduction"
+      "also enable FMA contraction on the reduction"
     ArithFpContractReassoc => Right ArithFpContractReassoc
   where
     reject : TpuRefusalRule -> String -> String -> Either TpuEmitErr TpuArithContract
     reject rule what guidance = Left (ErrUnsupported (MkTpuRefusal what site rule guidance))
 
-||| Explicit serialized program format emitted by the pure Idris StableHLO backend.
-||| Portable VHLO bytecode is intentionally omitted until a true VHLO serializer exists,
-||| making mislabeling plain MLIR text as VHLO unrepresentable.
-public export
-data TpuProgramFormat = FormatStableHloTextV1
-
-public export
-Eq TpuProgramFormat where
-  FormatStableHloTextV1 == FormatStableHloTextV1 = True
-
-public export
-tpuProgramFormatId : TpuProgramFormat -> String
-tpuProgramFormatId FormatStableHloTextV1 = "stablehlo-text-v1"
-
-public export
-tpuPjrtFormatName : TpuProgramFormat -> String
-tpuPjrtFormatName FormatStableHloTextV1 = "mlir"
-
-public export
-Show TpuProgramFormat where
-  show = tpuProgramFormatId
-
-||| Closed execution-rung evidence status. Pure emitters ONLY produce `RungEmitted`;
-||| higher rungs require live PJRT plugin/device evidence from `runtime/Tpu/Pjrt.cc`.
-public export
-data TpuExecRung
-  = RungEmitted
-  | RungPjrtAccepted
-  | RungPjrtLaunched
-  | RungPjrtCompleted
-  | RungPjrtTimed
-
-public export
-tpuExecRungCode : TpuExecRung -> Nat
-tpuExecRungCode RungEmitted       = 0
-tpuExecRungCode RungPjrtAccepted  = 1
-tpuExecRungCode RungPjrtLaunched  = 2
-tpuExecRungCode RungPjrtCompleted = 3
-tpuExecRungCode RungPjrtTimed     = 4
-
-public export
-Eq TpuExecRung where
-  a == b = tpuExecRungCode a == tpuExecRungCode b
-
-public export
-tpuExecRungName : TpuExecRung -> String
-tpuExecRungName RungEmitted       = "emitted"
-tpuExecRungName RungPjrtAccepted  = "accepted"
-tpuExecRungName RungPjrtLaunched  = "launched"
-tpuExecRungName RungPjrtCompleted = "completed"
-tpuExecRungName RungPjrtTimed     = "timed"
-
-public export
-Show TpuExecRung where
-  show = tpuExecRungName
+||| StableHLO text uses PJRT's MLIR format. Only the target runtime
+||| can report acceptance, launch or completion.
+export
+pjrtFormat : String
+pjrtFormat = "mlir"
 
 ||| Closed argument/buffer ownership role in a TPU device binding plan.
 public export
@@ -952,29 +880,21 @@ record TpuBindingPlan where
   constructor MkTpuBindingPlan
   moduleName    : String
   entryFunction : String
-  programFormat : TpuProgramFormat
-  pjrtFormat    : String
-  execRung      : TpuExecRung
   arithContract : TpuArithContract
   numPartitions : Nat
   numReplicas   : Nat
   argBindings   : List TpuArgBinding
   outBindings   : List TpuArgBinding
-  mxuPolicyNote : String
 
 public export
 Eq TpuBindingPlan where
   a == b = a.moduleName == b.moduleName
         && a.entryFunction == b.entryFunction
-        && a.programFormat == b.programFormat
-        && a.pjrtFormat == b.pjrtFormat
-        && a.execRung == b.execRung
         && a.arithContract == b.arithContract
         && a.numPartitions == b.numPartitions
         && a.numReplicas == b.numReplicas
         && a.argBindings == b.argBindings
         && a.outBindings == b.outBindings
-        && a.mxuPolicyNote == b.mxuPolicyNote
 
 ||| Default generation-agnostic MXU policy description for `TpuBindingPlan`.
 public export
@@ -982,7 +902,7 @@ defaultTpuMxuPolicyNote : String
 defaultTpuMxuPolicyNote =
   "MXU geometry varies across TPU generations (128x128 on v4/v5, 256x256 2x2 sub-tiles on v6e/v7); StableHLO preserves exact logical extents without hardcoded padding and relies on XLA target lowering for MXU padding/masking."
 
-||| Combined StableHLO text artifact and device binding plan (`execRung = RungEmitted`).
+||| Combined StableHLO text artifact and device binding plan.
 public export
 record TpuEmitArtifact where
   constructor MkTpuEmitArtifact
@@ -1018,13 +938,13 @@ emitTpuBindingPlan p =
         [ "tpu_binding_plan_v1"
         , "module=" ++ p.moduleName
         , "entry=" ++ p.entryFunction
-        , "program_format=" ++ tpuProgramFormatId p.programFormat
-        , "pjrt_format=" ++ p.pjrtFormat
-        , "execution_rung=" ++ show p.execRung
+        , "program_format=stablehlo-text-v1"
+        , "pjrt_format=" ++ pjrtFormat
+        , "execution_rung=emitted"
         , "arith_contract=" ++ show p.arithContract
         , "num_partitions=" ++ show p.numPartitions
         , "num_replicas=" ++ show p.numReplicas
-        , "mxu_policy=\"" ++ p.mxuPolicyNote ++ "\""
+        , "mxu_policy=\"" ++ defaultTpuMxuPolicyNote ++ "\""
         ]
       ins  = map (formatBindingLine "arg") p.argBindings
       outs = map (formatBindingLine "out") p.outBindings

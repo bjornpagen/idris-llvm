@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared tail-pass primitives in flat O(1) `Linear.ST` (`STTables`):
-||| `NF_MUST_TAIL` / `NF_TRMC_LOOP` flags, `STFnArena` mutable graph builder,
+||| `STFnArena` mutable graph builder,
 ||| O(R) memoized region-chain bitsets, iterative Tarjan call-graph SCCs over
 ||| sparse adjacency lists, trailing-gap safety checks, state-loop
-||| wrapping, and self-recursive `OpTailCall` -> `OpLoop` + `OpJump` promotion.
+||| wrapping, and self-recursive `OpTailCall` -> a loop label with `OpJump` promotion.
 module UOp.Pass.TailLoop
 
 import Data.Bits
@@ -17,8 +17,6 @@ import UOp.Module
 import UOp.Op
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
-import UOp.Pass.Borrow
 import public UOp.Pass.InlineUtil
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
@@ -27,71 +25,16 @@ import UOp.Pass.STTables
 %hide Prelude.(>>)
 %default total
 
--- Canonical UOpNode bit flags
-
-public export
-nfMustTail : Bits16
-nfMustTail = 2
-
-public export
-nfTrmcLoop : Bits16
-nfTrmcLoop = 8
-
-public export
-hasFlag : Bits16 -> Bits16 -> Bool
-hasFlag fl bit = (fl .&. bit) /= 0
-
--- Basic flat arena & list helpers (preserved for external callers)
-
-public export
-nextNodeIdT : FnGraph -> UOpId
-nextNodeIdT fg = go 0 fg.nodes
-  where
-    go : Nat -> List UOpNode -> Nat
-    go acc [] = acc
-    go acc (n :: ns) = go (max acc (S n.nodeId)) ns
-
-public export
-nextRegionIdT : FnGraph -> RegionId
-nextRegionIdT fg = go 0 fg.regions
-  where
-    go : Nat -> List RegionNode -> Nat
-    go acc [] = acc
-    go acc (r :: rs) = go (max acc (S r.rgnId)) rs
-
-
-public export
-insertAfterIdx : Nat -> a -> List a -> List a
-insertAfterIdx _ v [] = [v]
-insertAfterIdx Z v (x :: xs) = x :: v :: xs
-insertAfterIdx (S k) v (x :: xs) = x :: insertAfterIdx k v xs
-
-public export
-dropPrefixN : Nat -> List a -> List a
-dropPrefixN Z xs = xs
-dropPrefixN _ [] = []
-dropPrefixN (S k) (_ :: xs) = dropPrefixN k xs
-
-public export
-isValueSubRegionKind : RegionKind -> Bool
-isValueSubRegionKind RgnLambda     = True
-isValueSubRegionKind RgnMemo       = True
-isValueSubRegionKind RgnArrayBody  = True
-isValueSubRegionKind RgnRangeBody  = True
-isValueSubRegionKind RgnReduceBody = True
-isValueSubRegionKind RgnUpdateBody = True
-isValueSubRegionKind _             = False
-
 -- Mutable O(1) FnGraph editor (`STFnArena`)
 
 public export
 record STFnArena (0 s : Type) where
   constructor MkSTFnArena
   fnName    : String
-  paramsRef : STRef s (List (Ty, OwnershipMode))
   retTy     : Ty
   rootRef   : STRef s RegionId
   nodeMap   : STNatMap s UOpNode
+  argMap    : STNatMap s BlockArg
   nodeOrder : STVec s UOpId
   rgnMap    : STNatMap s RegionNode
   rgnOrder  : STVec s RegionId
@@ -101,7 +44,7 @@ record STFnArena (0 s : Type) where
 public export
 newEmptyFnArenaST : String -> Ty -> Nat -> Nat -> ST s (STFnArena s)
 newEmptyFnArenaST name rTy initNCap initRCap = do
-  pRef  <- newSTRef (the (List (Ty, OwnershipMode)) [])
+  aMap  <- newSTNatMap 4
   rtRef <- newSTRef (the RegionId 0)
   nMap  <- newSTNatMap (max 4 initNCap)
   nOrd  <- newSTVec (max 4 initNCap)
@@ -109,24 +52,21 @@ newEmptyFnArenaST name rTy initNCap initRCap = do
   rOrd  <- newSTVec (max 4 initRCap)
   nxtN  <- newSTRef (the UOpId 0)
   nxtR  <- newSTRef (the RegionId 1)
-  let root0 = mkRootRegion 0 [] [] 0
-  insertNatMap rMap 0 root0
-  _ <- pushSTVec rOrd 0
-  pure (MkSTFnArena name pRef rTy rtRef nMap nOrd rMap rOrd nxtN nxtR)
+  pure (MkSTFnArena name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
 loadFnArenaST : FnGraph -> ST s (STFnArena s)
 loadFnArenaST fg = do
-  let nCap = max 4 (nextNodeIdT fg)
-  let rCap = max 4 (nextRegionIdT fg)
-  pRef  <- newSTRef fg.params
+  let nCap = definitionCapacity fg
+  let rCap = regionCapacity fg
+  aMap  <- argumentTableST (max 4 (length fg.regions)) fg.regions
   rtRef <- newSTRef fg.root
   nMap  <- newSTNatMap nCap
   nOrd  <- newSTVec (max 4 (length fg.nodes))
   rMap  <- newSTNatMap rCap
   rOrd  <- newSTVec (max 4 (length fg.regions))
-  nxtN  <- newSTRef (nextNodeIdT fg)
-  nxtR  <- newSTRef (nextRegionIdT fg)
+  nxtN  <- newSTRef nCap
+  nxtR  <- newSTRef rCap
   forEachST fg.nodes (\nd => do
     insertNatMap nMap nd.nodeId nd
     _ <- pushSTVec nOrd nd.nodeId
@@ -135,7 +75,7 @@ loadFnArenaST fg = do
     insertNatMap rMap rn.rgnId rn
     _ <- pushSTVec rOrd rn.rgnId
     pure ())
-  pure (MkSTFnArena fg.fnName pRef fg.retTy rtRef nMap nOrd rMap rOrd nxtN nxtR)
+  pure (MkSTFnArena fg.fnName fg.retTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
 allocFreshNodeIdST : STFnArena s -> ST s UOpId
@@ -152,51 +92,37 @@ appendCheckedNodeST arena cn = do
   _ <- pushSTVec arena.nodeOrder nd.nodeId
   pure nd.nodeId
 
+-- Argument and statement results share one value namespace. Binding
+-- the argument to a region fixes its slot, including after a prepend.
 public export
-appendFreshParamST : STFnArena s -> Ty -> RegionId -> Nat -> OwnershipMode -> ST s UOpId
-appendFreshParamST arena ty home slot mode = do
-  nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkParamNode nid ty home slot mode)
+freshArgST : STFnArena s -> Ty -> OwnershipMode -> ST s BlockArg
+freshArgST arena ty mode = do
+  u <- allocFreshNodeIdST arena
+  pure (MkBlockArg u ty mode)
 
 public export
-appendFreshPureST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RolePure} -> ST s UOpId
-appendFreshPureST arena flags ty home srcs ins {ok} = do
+appendFreshPureST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
+                    {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
+appendFreshPureST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkPureNode nid flags ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkPureNode nid ty home srcs ins {ok})
 
 public export
-appendFreshStmtST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} -> ST s UOpId
-appendFreshStmtST arena flags ty home srcs ins {ok} = do
+appendFreshStmtST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
+                    {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
+                    {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
+appendFreshStmtST arena ty home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkStmtNode nid flags ty home srcs ins {ok})
+  appendCheckedNodeST arena (mkStmtNode nid ty home srcs ins {ok})
 
 public export
-appendFreshTermST : STFnArena s -> Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
+appendFreshTermST : STFnArena s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                     {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                    {auto 0 trOk : InstTrustedUnreachable ins} -> ST s UOpId
-appendFreshTermST arena flags ty home srcs ins {ok} {trOk} = do
+                    {auto 0 arity : Fits ins xs} -> ST s UOpId
+appendFreshTermST arena home srcs ins {ok} = do
   nid <- allocFreshNodeIdST arena
-  appendCheckedNodeST arena (mkTermNode nid flags ty home srcs ins {ok} {trOk})
-
-public export
-appendFreshRootRegionST : STFnArena s -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
-appendFreshRootRegionST arena params stmts term = do
-  rid <- readSTRef arena.nextRgn
-  writeSTRef arena.nextRgn (S rid)
-  insertNatMap arena.rgnMap rid (mkRootRegion rid params stmts term)
-  _ <- pushSTVec arena.rgnOrder rid
-  pure rid
-
-public export
-appendFreshChildRegionST : STFnArena s -> RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> ST s RegionId
-appendFreshChildRegionST arena par kind params stmts term = do
-  rid <- readSTRef arena.nextRgn
-  writeSTRef arena.nextRgn (S rid)
-  insertNatMap arena.rgnMap rid (mkChildRegion rid par kind params stmts term)
-  _ <- pushSTVec arena.rgnOrder rid
-  pure rid
+  appendCheckedNodeST arena (mkTermNode nid home srcs ins {ok})
 
 public export
 lookupNodeST : STFnArena s -> UOpId -> ST s (Maybe UOpNode)
@@ -216,15 +142,32 @@ putNodeST arena nd = do
     nxt <- readSTRef arena.nextNode
     whenST (S nd.nodeId > nxt) (writeSTRef arena.nextNode (S nd.nodeId))
 
+unbindArgsST : STFnArena s -> RegionNode -> ST s ()
+unbindArgsST arena rn = forEachST rn.args (deleteNatMap arena.argMap . argId)
+
 public export
 putRegionST : STFnArena s -> RegionNode -> ST s ()
 putRegionST arena rn = do
-  has <- containsNatMap arena.rgnMap rn.rgnId
+  prev <- lookupRegionST arena rn.rgnId
+  case prev of
+    Just old => unbindArgsST arena old
+    Nothing => do
+      _ <- pushSTVec arena.rgnOrder rn.rgnId
+      nxt <- readSTRef arena.nextRgn
+      whenST (S rn.rgnId > nxt) (writeSTRef arena.nextRgn (S rn.rgnId))
   insertNatMap arena.rgnMap rn.rgnId rn
-  unlessST has $ do
-    _ <- pushSTVec arena.rgnOrder rn.rgnId
-    nxt <- readSTRef arena.nextRgn
-    whenST (S rn.rgnId > nxt) (writeSTRef arena.nextRgn (S rn.rgnId))
+  forEachST rn.args (\a => do
+    insertNatMap arena.argMap a.argId a
+    nxt <- readSTRef arena.nextNode
+    whenST (S a.argId > nxt) (writeSTRef arena.nextNode (S a.argId)))
+
+public export
+appendFreshRootRegionST : STFnArena s -> List BlockArg -> List (Nat, RegionId) ->
+                          List UOpId -> UOpId -> ST s RegionId
+appendFreshRootRegionST arena args decls stmts term = do
+  rid <- readSTRef arena.nextRgn
+  putRegionST arena (MkRegionNode rid Nothing RgnFnBody args decls stmts term)
+  pure rid
 
 public export
 deleteNodeST : STFnArena s -> UOpId -> ST s ()
@@ -232,12 +175,14 @@ deleteNodeST arena = deleteNatMap arena.nodeMap
 
 public export
 deleteRegionST : STFnArena s -> RegionId -> ST s ()
-deleteRegionST arena = deleteNatMap arena.rgnMap
+deleteRegionST arena rid = do
+  old <- lookupRegionST arena rid
+  whenJustST old (unbindArgsST arena)
+  deleteNatMap arena.rgnMap rid
 
 public export
 freezeFnArenaST : STFnArena s -> ST s FnGraph
 freezeFnArenaST arena = do
-  ps   <- readSTRef arena.paramsRef
   rt   <- readSTRef arena.rootRef
   nLen <- lenSTVec arena.nodeOrder
   nOut <- newSTVec nLen
@@ -255,7 +200,7 @@ freezeFnArenaST arena = do
       whenJustST mRn (\rn => do _ <- pushSTVec rOut rn; pure ())))
   nds  <- toListSTVec nOut
   rgns <- toListSTVec rOut
-  pure (MkFnGraph arena.fnName ps arena.retTy rt nds rgns)
+  pure (MkFnGraph arena.fnName arena.retTy rt nds rgns)
 
 public export
 compactFnArenaST : STFnArena s -> STBitSet s -> ST s FnGraph
@@ -267,7 +212,7 @@ compactFnArenaST arena removedBS = do
   nodes <- filterListST (kept . (.nodeId)) fg.nodes
   regions <- mapListST (\rn => do
     stmts <- filterListST kept rn.stmts
-    pure ({ stmts := stmts } rn)) fg.regions
+    pure (retainBindings rn stmts)) fg.regions
   pure (normalizeDenseIds ({ nodes := nodes, regions := regions } fg))
 
 -- Unified O(R) memoized region-chain bitset evaluator
@@ -328,8 +273,27 @@ public export
 computeFnRetRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> ST s (STBitSet s)
 computeFnRetRgnsST rgnMap rgns rCap =
   computeRgnPredSetST rgnMap rgns rCap (\rn =>
-    if isValueSubRegionKind rn.kind then RgnStopFalse
+    if isValueSubRgnKind rn.kind then RgnStopFalse
     else case rn.parent of Nothing => RgnStopTrue; Just _ => RgnFollowParent)
+
+-- Linked verification has checked actuals and region result types.
+-- A tail call in a value body returns to that body, so it still contributes
+-- a non-tail edge to its enclosing function's call graph.
+export
+forEachCallST : FnGraph -> (String -> Bool -> ST s ()) -> ST s ()
+forEachCallST fg visit = do
+  returning <- ifST (any (isValueSubRgnKind . (.kind)) fg.regions)
+    (do let cap = regionCapacity fg
+        regions <- newSTNatMap cap
+        forEachST fg.regions (\r => insertNatMap regions r.rgnId r)
+        map Just (computeFnRetRgnsST regions fg.regions cap))
+    (pure Nothing)
+  forEachST fg.nodes (\n => case n.instr of
+    InstCall name => visit name False
+    InstTailCall name => case returning of
+      Nothing => visit name True
+      Just exits => testBitST exits n.home >>= visit name
+    _ => pure ())
 
 public export
 computeInLoopRgnsST : STNatMap s RegionNode -> List RegionNode -> Nat -> ST s (STBitSet s)
@@ -354,77 +318,10 @@ countNodeUsesTableST nCap nodes = do
   forEachST nodes (\nd => forEachST nd.src (\u => modifyIdTable tbl u S))
   pure tbl
 
--- Trailing-gap reordering safety checks (for TRMC & AccumLoop) in O(N + E)
-
-isBorrowParamAt : Nat -> List (Ty, OwnershipMode) -> Bool
-isBorrowParamAt _ [] = False
-isBorrowParamAt Z ((_, Borrow) :: _) = True
-isBorrowParamAt Z _ = False
-isBorrowParamAt (S k) (_ :: ps) = isBorrowParamAt k ps
-
-public export
-collectUnsafeDropTargetsST : STNatMap s UOpNode -> Nat -> List (Ty, OwnershipMode) -> UOpNode -> ST s (STBitSet s)
-collectUnsafeDropTargetsST nodeMap nCap fnParams callNd = do
-  let cap = max 1 nCap
-  unsafeBS <- newSTBitSet cap
-  wl       <- newVisitWorklist cap
-  idxRef   <- newSTRef (the Nat 0)
-  forEachST callNd.src (\u => do
-    idx <- readSTRef idxRef
-    writeSTRef idxRef (S idx)
-    setBitST unsafeBS u
-    whenST (isBorrowParamAt idx fnParams) (do _ <- pushWorklist wl u; pure ()))
-  drainVisitOnce wl (\cur => do
-    mNd <- lookupNatMap nodeMap cur
-    whenJustST mNd (\nd =>
-      case (nd.op, nd.src) of
-        (OpField,      s :: _)    => do setBitST unsafeBS s; _ <- pushWorklist wl s; pure ()
-        (OpLoad,       s :: _)    => do setBitST unsafeBS s; _ <- pushWorklist wl s; pure ()
-        (OpArrayIndex, s :: _)    => do setBitST unsafeBS s; _ <- pushWorklist wl s; pure ()
-        (OpArrayView,  s :: _)    => do setBitST unsafeBS s; _ <- pushWorklist wl s; pure ()
-        (OpGuard,      s :: _)    => do setBitST unsafeBS s; _ <- pushWorklist wl s; pure ()
-        (OpWhere,      [_, t, f]) => do
-          setBitST unsafeBS t; _ <- pushWorklist wl t
-          setBitST unsafeBS f; _ <- pushWorklist wl f
-          pure ()
-        _ => pure ()))
-  pure unsafeBS
-
-public export
-isSafeReorderedStmtST : Maybe UOpNode -> STBitSet s -> ST s Bool
-isSafeReorderedStmtST Nothing _ = pure False
-isSafeReorderedStmtST (Just mid) unsafeBS =
-  ifST (not (opMayHaveEffect mid.op) || mid.op == OpDup || mid.op == OpCon || mid.op == OpReuse)
-    (pure True)
-    (case (mid.op, mid.src) of
-       (OpDrop,  [x]) => do u <- testBitST unsafeBS x; pure (not u)
-       (OpReset, [x]) => do u <- testBitST unsafeBS x; pure (not u)
-       _              => pure False)
-
-public export
-hasCleanTrailingGapST : STNatMap s UOpNode -> Nat -> List (Ty, OwnershipMode) ->
-                        RegionNode -> Nat -> UOpId -> (UOpId -> Bool) -> ST s Bool
-hasCleanTrailingGapST nodeMap nCap fnParams rn callStmtIdx callId skipPred = do
-  mCall <- lookupNatMap nodeMap callId
-  case mCall of
-    Nothing => pure False
-    Just callNd => do
-      unsafeBS <- collectUnsafeDropTargetsST nodeMap nCap fnParams callNd
-      let trailing = dropPrefixN (S callStmtIdx) rn.stmts
-      okRef <- newSTRef True
-      forEachST trailing (\sid => do
-        ok <- readSTRef okRef
-        whenST (ok && not (skipPred sid)) $ do
-          mNd <- lookupNatMap nodeMap sid
-          safe <- isSafeReorderedStmtST mNd unsafeBS
-          unlessST safe (writeSTRef okRef False))
-      readSTRef okRef
-
 public export
 hasLoopBlockingOps : FnGraph -> Bool
 hasLoopBlockingOps fg =
-  any (\nd => hasFlag nd.flags nfTrmcLoop
-           || nd.op == OpLoop || nd.op == OpJoin || nd.op == OpWait || nd.op == OpHole) fg.nodes
+  any (not . null . decls) fg.regions || any (\nd => nd.op == OpHole) fg.nodes
 
 -- State-loop wrapping shared by TRMC & AccumLoop (in STFnArena)
 
@@ -435,66 +332,51 @@ record StateLoopInfo where
   loopR       : RegionId
   initStateId : UOpId
   loopStateId : UOpId
+  entryArity  : Nat
 
 -- Destination holes introduce a statement. A constant accumulator does
 -- not. The seed fixes the instruction, type and entry placement together.
 public export
 data LoopSeed = Destination Ty | IdentityValue ConstVal OwnershipMode
 
+-- The original arguments become loop arguments without changing IDs.
+-- Only the entry jump transfers the initial values.
 public export
-wrapFnBodyInStateLoopST : STFnArena s -> LoopSeed -> ST s StateLoopInfo
-wrapFnBodyInStateLoopST arena seed = do
-  loopR <- readSTRef arena.rootRef
+enterLoopST : STFnArena s -> RegionNode -> List UOpId -> List (BlockArg, UOpId) -> ST s RegionId
+enterLoopST arena body initial state = do
+  root <- readSTRef arena.nextRgn
+  args <- mapListST (\a => do
+    u <- allocFreshNodeIdST arena
+    pure ({argId := u} a)) body.args
+  let actuals = map snd state ++ map argId args
+  jump <- appendFreshTermST arena root actuals (InstJump body.rgnId)
+  rid <- appendFreshRootRegionST arena args [(length initial, body.rgnId)] initial jump
+  putRegionST arena ({parent := Just rid, kind := RgnLoop, args := map fst state ++ body.args} body)
+  writeSTRef arena.rootRef rid
+  pure rid
+
+public export
+wrapFnBodyInStateLoopST : STFnArena s -> RegionNode -> LoopSeed -> ST s StateLoopInfo
+wrapFnBodyInStateLoopST arena body seed = do
   newRootR <- readSTRef arena.nextRgn
-  writeSTRef arena.nextRgn (S newRootR)
   (initStateId, stateTy, stateMode, initial) <- case seed of
     Destination result => do
       let hole = THolePtr result
-      u <- appendFreshStmtST arena 0 hole newRootR [] (InstHole HoleRoot)
+      u <- appendFreshStmtST arena hole newRootR [] (InstHole HoleRoot)
       pure (u, hole, Owned, [u])
     IdentityValue k mode => do
-      u <- appendFreshPureST arena 0 (constTy k) newRootR [] (InstConst k)
+      u <- appendFreshPureST arena (constTy k) newRootR [] (InstConst k)
       pure (u, constTy k, mode, [])
-  ps <- readSTRef arena.paramsRef
-  entryParamsVec <- newSTVec (max 4 (length ps))
-  idxRef <- newSTRef (the Nat 0)
-  forEachST ps (\(ty, mode) => do
-    idx <- readSTRef idxRef
-    writeSTRef idxRef (S idx)
-    pid <- appendFreshParamST arena ty newRootR idx mode
-    _ <- pushSTVec entryParamsVec pid
-    pure ())
-  entryParams <- toListSTVec entryParamsVec
-  let initArgs = initStateId :: entryParams
-  loopOpId <- appendFreshStmtST arena nfTrmcLoop TUnit newRootR initArgs (InstLoop loopR)
-  jumpId   <- appendFreshTermST arena 0 TUnit newRootR initArgs (InstJump loopR)
-  let entryRn = mkRootRegion newRootR entryParams (initial ++ [loopOpId]) jumpId
-  loopStateId <- appendFreshParamST arena stateTy loopR 0 stateMode
-  mLoopRn <- lookupRegionST arena loopR
-  whenJustST mLoopRn (\loopRn => do
-    sIdxRef <- newSTRef (the Nat 1)
-    forEachST loopRn.params (\pid => do
-      sIdx <- readSTRef sIdxRef
-      writeSTRef sIdxRef (S sIdx)
-      mPn <- lookupNodeST arena pid
-      whenJustST mPn (\pn =>
-        case pn.arg of
-          ArgParamSlot _ m => putNodeST arena ({ instr := InstParam sIdx m } pn)
-          _                => pure ()))
-    putRegionST arena ({ parent := Just newRootR
-                       , kind   := RgnLoop
-                       , params := loopStateId :: loopRn.params } loopRn))
-  insertNatMap arena.rgnMap newRootR entryRn
-  _ <- pushSTVec arena.rgnOrder newRootR
-  writeSTRef arena.rootRef newRootR
-  pure (MkStateLoopInfo newRootR loopR initStateId loopStateId)
+  state <- freshArgST arena stateTy stateMode
+  root <- enterLoopST arena body initial [(state, initStateId)]
+  pure (MkStateLoopInfo root body.rgnId initStateId state.argId (length body.args))
 
 public export
 rewriteTermToJumpST : STFnArena s -> UOpId -> UOpId -> List UOpId -> RegionId -> ST s ()
 rewriteTermToJumpST arena termId stateVal args loopR = do
   mTn <- lookupNodeST arena termId
   whenJustST mTn (\tn =>
-    putNodeST arena (mkTermNode termId 0 TUnit tn.home (stateVal :: args) (InstJump loopR)).node)
+    putNodeST arena (mkTermNode termId tn.home (stateVal :: args) (InstJump loopR)).node)
 
 public export
 rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
@@ -502,8 +384,6 @@ rewriteStateLoopExitsST : STFnArena s -> STBitSet s -> StateLoopInfo ->
                           (RegionId -> UOpId -> Bool -> ST s UOpId) -> ST s ()
 rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
   rLen <- lenSTVec arena.rgnOrder
-  ps   <- readSTRef arena.paramsRef
-  let paramLen = length ps
   forRangeST 0 rLen (\i => do
     mRid <- readSTVec arena.rgnOrder i
     whenJustST mRid (\rid => do
@@ -515,29 +395,21 @@ rewriteStateLoopExitsST arena fnRetBS lp skipRgn finishVal = do
         whenJustST mRn (\rn => do
           mTc <- lookupNodeST arena rn.term
           whenJustST mTc (\tc =>
-            case (tc.op, tc.src, tc.arg) of
-              (OpReturn, [v], _) => do
+            case (tc.instr, tc.src) of
+              (InstReturn, [v]) => do
                 resId <- finishVal rid v False
-                mTn <- lookupNodeST arena rn.term
-                whenJustST mTn (\tn => putNodeST arena ({ src := [resId] } tn))
-              (OpTailCall, tcSrc, ArgCall cid nm) =>
-                ifST (nm == arena.fnName && length tcSrc == paramLen)
+                putNodeST arena (mkTermNode tc.nodeId tc.home [resId] InstReturn).node
+              (InstTailCall nm, tcSrc) =>
+                ifST (nm == arena.fnName && length tcSrc == lp.entryArity)
                   (rewriteTermToJumpST arena rn.term lp.loopStateId tcSrc lp.loopR)
-                  (do callId <- appendFreshStmtST arena 0 arena.retTy rid tcSrc (InstCall cid nm)
+                  (do callId <- appendFreshStmtST arena arena.retTy rid tcSrc (InstCall nm) {result = Refl}
                       mRn1 <- lookupRegionST arena rid
                       whenJustST mRn1 (\rn1 => putRegionST arena ({ stmts := rn1.stmts ++ [callId] } rn1))
                       resId <- finishVal rid callId True
-                      putNodeST arena (mkTermNode rn.term 0 TUnit rid [resId] InstReturn).node)
+                      putNodeST arena (mkTermNode rn.term rid [resId] InstReturn).node)
               _ => pure ()))))
 
 -- Interprocedural call-graph Iterative Tarjan SCC in Linear.ST
-
-gpuKernelFlagBit : Bits16
-gpuKernelFlagBit = 4
-
-public export
-isGpuKernelFn : FnGraph -> Bool
-isGpuKernelFn fg = any (\nd => hasFlag nd.flags gpuKernelFlagBit) fg.nodes
 
 public export
 record CallGraphInfo where
@@ -555,6 +427,8 @@ public export
 record STCallGraph (0 s : Type) where
   constructor MkSTCallGraph
   nFns   : Nat
+  fnIndices : StrMap Nat
+  tailTransfers : Nat
   adjTbl : STIdTable s (List Nat)
   ntTbl  : STIdTable s (List Nat)
   sccs   : List (List Nat)
@@ -584,37 +458,33 @@ computeCallGraphST mod = do
   adjTbl   <- newSTIdTable nFns (the (List Nat) [])
   ntTbl    <- newSTIdTable nFns (the (List Nat) [])
   fnIdxRef <- newSTRef (the Nat 0)
+  marked   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     u <- readSTRef fnIdxRef
     writeSTRef fnIdxRef (S u)
-    unlessST (fg.fnName == "idris_main" || isGpuKernelFn fg) $ do
-      let rCap = max 1 (nextRegionIdT fg)
-      rMap <- newSTNatMap rCap
-      forEachST fg.regions (\rn => insertNatMap rMap rn.rgnId rn)
-      fnRetBS <- computeFnRetRgnsST rMap fg.regions rCap
-      forEachST fg.nodes (\nd => do
-        inRet <- testBitST fnRetBS nd.home
-        whenST inRet $
-          case nd.arg of
-            ArgCall _ nm =>
-              whenJustST (smLookup nm nameMap) (\v => do
-                prev <- readIdTableOr seen v NoEdge
-                let hasEdge = case prev of
-                                TailFrom c => c == u
-                                NonTailFrom c => c == u
-                                NoEdge => False
-                    hasNonTail = case prev of
-                                   NonTailFrom c => c == u
-                                   _ => False
-                unlessST hasEdge (modifyIdTable adjTbl u (v ::))
-                ifST (nd.op == OpCall)
-                  (unlessST hasNonTail $ do
-                    modifyIdTable ntTbl u (v ::)
-                    writeIdTable seen v (NonTailFrom u))
-                  (unlessST hasEdge (writeIdTable seen v (TailFrom u))))
-            _ => pure ()))
+    let internal = not (fg.fnName == "idris_main" || isGpuKernelFn fg)
+    -- Count actual transfers before projecting the internal graph and
+    -- merging repeated edges. A value body returns to its enclosing call.
+    forEachCallST fg (\nm, tail => do
+      whenST tail (modifySTRef marked S)
+      whenST internal $
+        whenJustST (smLookup nm nameMap) (\v => do
+          prev <- readIdTableOr seen v NoEdge
+          let hasEdge = case prev of
+                          TailFrom c => c == u
+                          NonTailFrom c => c == u
+                          NoEdge => False
+              hasNonTail = case prev of
+                             NonTailFrom c => c == u
+                             _ => False
+          unlessST hasEdge (modifyIdTable adjTbl u (v ::))
+          ifST (not tail)
+            (unlessST hasNonTail $ do
+              modifyIdTable ntTbl u (v ::)
+              writeIdTable seen v (NonTailFrom u))
+            (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
   sccs <- strongComponentsST adjTbl
-  pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
+  pure (MkSTCallGraph nFns nameMap !(readSTRef marked) adjTbl ntTbl sccs)
 
 strongComponentsST adjTbl = do
   let nFns = idTableCap adjTbl
@@ -707,6 +577,14 @@ sccHasIntraNonTailST cg scratchBS scc = do
   forEachST scc (clearBitST scratchBS)
   readSTRef hitRef
 
+export
+forSuspendingST : STCallGraph s -> (List Nat -> ST s ()) -> ST s ()
+forSuspendingST cg visit = do
+  scratch <- newSTBitSet (max 1 cg.nFns)
+  forEachST cg.sccs (\scc => do
+    True <- sccHasIntraNonTailST cg scratch scc | False => pure ()
+    visit scc)
+
 public export
 computeCallGraphSccs : UIRModule -> CallGraphInfo
 computeCallGraphSccs mod = runST (\s => do
@@ -720,33 +598,23 @@ sccHasIntraNonTail : CallGraphInfo -> List Nat -> Bool
 sccHasIntraNonTail info scc =
   any (\u => any (\v => elem v scc) (lookupNatAdj u info.nonTailAdj)) scc
 
-||| A non-tail edge within a recursive component requires a frame dispatcher.
-||| Self recursion is handled separately when planning TRMC.
+||| A frame dispatcher replaces edges internal to a non-tail cycle.
+||| The representative identifies a component only on this input graph.
 public export
-nonTailSccNames : (List Nat -> Bool) -> UIRModule -> List String
-nonTailSccNames includeScc mod = runST (\s => do
+nonTailGroups : UIRModule -> List (String, Nat)
+nonTailGroups mod = runST (\s => do
   cg <- computeCallGraphST {s} mod
-  scratchBS <- newSTBitSet (max 1 cg.nFns)
-  framed    <- newSTBitSet (max 1 cg.nFns)
-  forEachST cg.sccs (\scc =>
-    whenST (includeScc scc) $ do
-      hasNt <- sccHasIntraNonTailST cg scratchBS scc
-      whenST hasNt (forEachST scc (setBitST framed)))
-  outRef <- newSTRef (the (List String) [])
-  idxRef <- newSTRef (the Nat 0)
-  forEachST mod.fns (\fg => do
-    i <- readSTRef idxRef
-    writeSTRef idxRef (S i)
-    inM <- testBitST framed i
-    whenST inM (modifySTRef outRef (fg.fnName ::)))
-  rev <- readSTRef outRef
-  pure (reverse rev))
+  names <- fromListSTVec (map (.fnName) mod.fns)
+  out <- newSTVec 4
+  forSuspendingST cg (\scc => do
+    k :: _ <- pure scc | [] => pure ()
+    forEachST scc (\i => do
+      Just name <- readSTVec names i | Nothing => pure ()
+      _ <- pushSTVec out (name, k)
+      pure ()))
+  toListSTVec out)
 
-public export
-computeMultiFnSccSet : UIRModule -> StrMap ()
-computeMultiFnSccSet mod = foldl (\m, nm => smInsert nm () m) smEmpty (nonTailSccNames (\scc => length scc > 1) mod)
-
--- Pure self-recursive `OpTailCall` -> `OpLoop` + `OpJump` promotion
+-- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
 
 public export
 lowerSelfTailLoopInFn : FnGraph -> Maybe FnGraph
@@ -756,13 +624,14 @@ lowerSelfTailLoopInFn fg0 =
     arena   <- loadFnArenaST {s} fg0
     rCap    <- readSTRef arena.nextRgn
     fnRetBS <- computeFnRetRgnsST arena.rgnMap fg0.regions rCap
-    let paramLen = length fg0.params
+    Just body <- lookupRegionST arena fg0.root | Nothing => pure Nothing
+    let paramLen = length body.args
     hasNonTailRef <- newSTRef False
     forEachST fg0.nodes (\nd => do
       bad <- readSTRef hasNonTailRef
       unlessST bad $
-        case (nd.op, nd.arg) of
-          (OpCall, ArgCall _ nm) =>
+        case nd.instr of
+          InstCall nm =>
             whenST (nm == fg0.fnName) $ do
               fr <- testBitST fnRetBS nd.home
               whenST fr (writeSTRef hasNonTailRef True)
@@ -775,34 +644,14 @@ lowerSelfTailLoopInFn fg0 =
         whenST fr $ do
           mTn <- lookupNodeST arena rn.term
           whenJustST mTn (\tn =>
-            case (tn.op, tn.arg) of
-              (OpTailCall, ArgCall _ nm) =>
+            case tn.instr of
+              InstTailCall nm =>
                 whenST (nm == fg0.fnName && length tn.src == paramLen)
                   (do _ <- pushSTVec selfTailVec rn.rgnId; pure ())
               _ => pure ()))
       stCnt <- lenSTVec selfTailVec
       ifST (stCnt == 0) (pure Nothing) $ do
-        loopR <- readSTRef arena.rootRef
-        newRootR <- readSTRef arena.nextRgn
-        writeSTRef arena.nextRgn (S newRootR)
-        entryParamsVec <- newSTVec (max 4 paramLen)
-        idxRef <- newSTRef (the Nat 0)
-        forEachST fg0.params (\(ty, mode) => do
-          idx <- readSTRef idxRef
-          writeSTRef idxRef (S idx)
-          pid <- appendFreshParamST arena ty newRootR idx mode
-          _ <- pushSTVec entryParamsVec pid
-          pure ())
-        entryParams <- toListSTVec entryParamsVec
-        loopOpId <- appendFreshStmtST arena nfTrmcLoop TUnit newRootR entryParams (InstLoop loopR)
-        jumpId   <- appendFreshTermST arena 0 TUnit newRootR entryParams (InstJump loopR)
-        let entryRn = mkRootRegion newRootR entryParams [loopOpId] jumpId
-        mLoopRn <- lookupRegionST arena loopR
-        whenJustST mLoopRn (\loopRn =>
-          putRegionST arena ({ parent := Just newRootR, kind := RgnLoop } loopRn))
-        insertNatMap arena.rgnMap newRootR entryRn
-        _ <- pushSTVec arena.rgnOrder newRootR
-        writeSTRef arena.rootRef newRootR
+        _ <- enterLoopST arena body [] []
         forRangeST 0 stCnt (\i => do
           mRid <- readSTVec selfTailVec i
           whenJustST mRid (\rid => do
@@ -810,6 +659,6 @@ lowerSelfTailLoopInFn fg0 =
             whenJustST mRn (\rn => do
               mTn <- lookupNodeST arena rn.term
               whenJustST mTn (\tn =>
-                putNodeST arena (mkTermNode tn.nodeId 0 TUnit tn.home tn.src (InstJump loopR)).node))))
+                putNodeST arena (mkTermNode tn.nodeId tn.home tn.src (InstJump body.rgnId)).node))))
         fgOut <- freezeFnArenaST arena
         pure (Just fgOut))

@@ -21,6 +21,7 @@ import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Wasm
+import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
@@ -29,7 +30,6 @@ import UOp.Request
 import UOp.Rust
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %default covering
 
@@ -54,24 +54,20 @@ readBinaryFile path = do
   bs <- readBufBytes buf (sz - 1) []
   pure (Right bs)
 
-public export
-data Product = ProgramImage | LibraryImage (List Bits8)
+export
+targetProduct : TargetProfile -> SourceProduct
+targetProduct tp = case tp.arch of
+  ArchWasm64 => PublicLibrary
+  _ => MainProgram
 
-public export
-record SourceGraph where
-  constructor MkSourceGraph
-  product : Product
-  origin : String
-  graph : UIRModule
-
-request : TargetProfile -> List Bits8 -> Either String SourceGraph
-request tp bytes = case tp.arch of
-  ArchWasm64 => do
+request : TargetProfile -> (imports : RustRegistry) -> List Bits8 -> Either String (SourceGraph imports)
+request tp imports bytes = case targetProduct tp of
+  PublicLibrary => do
     (api, source, m) <- decodeLibrary tp.hw bytes
-    Right (MkSourceGraph (LibraryImage api) source m)
-  _ => do
+    admitSource imports (LibraryImage api) source m
+  MainProgram => do
     (source, m) <- decodeRequest tp.hw bytes
-    Right (MkSourceGraph ProgramImage source m)
+    admitSource imports ProgramImage source m
 
 export
 printModuleAscii : UIRModule -> String
@@ -153,14 +149,20 @@ discoverRuntimeDir root = do
           okRel <- complete relDir
           pure (if okRel then relDir else devDir)
 
-discoverToolchain : Bool -> IO ToolchainPaths
-discoverToolchain needsGrant = do
+discoverToolchain : IO ToolchainPaths
+discoverToolchain = do
   root  <- discoverRoot
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  grant <- if needsGrant then discoverGrant >>= either failExit pure else pure (PrimaryPlus 0)
-  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) grant)
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) (PrimaryPlus 0))
+
+-- Verifying a provider needs the chosen runtime, never a link grant.
+withGrant : Bool -> ToolchainPaths -> IO ToolchainPaths
+withGrant False tc = pure tc
+withGrant True tc = do
+  grant <- discoverGrant >>= either failExit pure
+  pure ({ grant := grant } tc)
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
@@ -185,9 +187,9 @@ runQuery QueryHelp _ = putStr usageText
 runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (resolveTargetProfile tid))
 runQuery QueryTargetTriple tid = putStrLn (resolveTargetProfile tid).hw.triple
 runQuery QueryLinkFlags tid = do
-  tc <- discoverToolchain ((resolveTargetProfile tid).arch /= ArchWasm64)
-  let tp     = resolveTargetProfile tid
-      gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
+  let tp = resolveTargetProfile tid
+  tc <- discoverToolchain >>= withGrant (tp.arch /= ArchWasm64)
+  let gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
 
 trimTrailingSlashes : String -> String
@@ -207,32 +209,59 @@ resolveLtoCacheDir LtoCacheDefault  = do
                Nothing => "/tmp"
   pure (Just (base ++ "/idris-llvm-lto-cache"))
 
-loadRust : HwTarget -> String -> IO RustPackage
-loadRust hw path = do
+-- One verification covers the ordered providers. The binding key belongs
+-- to the compiler cache, never to a public name or a saved graph.
+public export
+record NativeBindings where
+  constructor MkNativeBindings
+  sourceKey : String
+  providers : List RustPackage
+  tools : ToolchainPaths
+
+loadRust : HwTarget -> ToolchainPaths -> List String -> IO NativeBindings
+loadRust hw tc paths = do
   Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
-  let dir = if isPrefixOf "/" path then path else cwd ++ "/" ++ path
-  Right _ <- verifyRustPackage dir | Left msg => failExit msg
-  Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
-  either failExit pure (decodeRustPackage hw dir bs)
+  let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
+  Right ids <- runCommand "Rust package verification" Nothing
+    (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
+      "--native-bindings", show hw.pageBytes] ++ dirs)
+    | Left msg => failExit msg
+  let (key :: digests) = words ids | [] => failExit "missing Rust binding key"
+  unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
+    failExit "invalid Rust binding receipt"
+  providers <- traverse load (zip dirs digests)
+  pure (MkNativeBindings key providers tc)
+  where
+    load : (String, String) -> IO RustPackage
+    load (dir, digest) = do
+      Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
+      pkg <- either failExit pure (decodeRustPackage hw dir bs)
+      unless (pkg.digest == digest) (failExit ("Rust contract changed at " ++ dir))
+      pure pkg
 
 public export
 record BuildInputs where
   constructor MkBuildInputs
   profile : TargetProfile
-  providers : List RustPackage
-  leaves : List RustLeaf
+  leaves : RustRegistry
+  bindings : Maybe NativeBindings
 
 export
 loadInputs : CompileCli -> IO BuildInputs
 loadInputs cli = do
   let tp = resolveTargetProfile cli.targetId
-  packages <- traverse (loadRust tp.hw) cli.rustPackages
-  Right imports <- pure (rustLeaves packages) | Left msg => failExit msg
-  pure (MkBuildInputs tp packages imports)
+  case cli.rustPackages of
+    [] => pure (MkBuildInputs tp noImports Nothing)
+    dirs => do
+      tc <- discoverToolchain
+      bindings <- loadRust tp.hw tc dirs
+      Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+      pure (MkBuildInputs tp imports (Just bindings))
 
-emitProgram : CompileCli -> TargetProfile -> List RustPackage -> List RustLeaf -> Product -> PipelineResult -> IO ()
-emitProgram cli tp packages imports product planned = do
-  let mod = emissionModule planned
+emitProgram : CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
+emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
+  let packages = maybe [] (.providers) bindings
+      mod = emissionModule planned
       layouts = emissionLayouts planned
   when cli.showStats $
     ignore (fPutStrLn stderr (show (pipelineStats planned)))
@@ -243,24 +272,26 @@ emitProgram cli tp packages imports product planned = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
-      tc <- discoverToolchain (cli.emit == EmitExe && tp.arch /= ArchWasm64)
+      tc <- maybe discoverToolchain (pure . (.tools)) bindings >>= withGrant (cli.emit == EmitExe && tp.arch /= ArchWasm64)
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
           jobs        = case cli.placement of
-                          SingleShard => []
+                          SingleShard => serial
                           AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          (tp.hw.backend == BackendPTX) progName imports jobs
+                          (tp.hw.backend == BackendPTX) progName imports
           forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
-          plan        = partitionModule mod (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
+          plan        = partitionModule (emissionModule planned) (emissionLayouts planned)
+                          (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
       shards <- case product of
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
             | Left err => failExit err
-          pure [MkEmittedShard 0 [] ir]
-        ProgramImage => either failExit (pure . units) (emitLlvmShards mod layouts emitOpts plan)
+          pure [MkEmittedShard 0 ir]
+        ProgramImage => either failExit (pure . units) (emitLlvmShards
+                          (emissionModule planned) (emissionLayouts planned) emitOpts plan)
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, first :: _) => putStr first.llvmIr
         _ => do
@@ -269,13 +300,13 @@ emitProgram cli tp packages imports product planned = do
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir progName actualOut tc False packages reactor
-          Right res <- runLlvmPipeline mod shards drvOpts
+          Right res <- runLlvmPipeline (emissionModule planned) plan shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show plan.cguCount
+                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show (length (codeUnits plan))
                      ++ (if tp.arch == ArchWasm64 then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut
@@ -285,20 +316,20 @@ emitProgram cli tp packages imports product planned = do
               Right s => putStr s
 
 export
-runModule : CompileCli -> BuildInputs -> SourceGraph -> IO ()
-runModule cli (MkBuildInputs tp packages imports) (MkSourceGraph product source raw) = do
-  Right planned <- pure (runMiddleEnd tp.hw raw)
+runModule : CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
+runModule cli inputs source = do
+  Right planned <- pure (runMiddleEnd inputs.profile.hw inputs.leaves source)
     | Left (ErrRefusal r) => do
-        ignore (fPutStrLn stderr (uniquenessDiagnostic source r))
+        ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
         exitWith (ExitFailure 3)
     | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli tp packages imports product planned
+  emitProgram cli inputs source.product planned
 
 export
 replay : CompileCli -> IO ()
 replay cli = do
   inputs <- loadInputs cli
   Right bytes <- readBinaryFile cli.inputPath | Left err => failExit err
-  Right source <- pure (request inputs.profile bytes)
+  Right source <- pure (request inputs.profile inputs.leaves bytes)
     | Left err => failExit ("decode failed: " ++ err)
   runModule cli inputs source

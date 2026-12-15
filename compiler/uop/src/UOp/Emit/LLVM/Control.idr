@@ -1,9 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Function and structured region lowering in flat `Linear.ST`: O(1) pure-value
-||| materialization, fused unique/shared unpack optimization, O(R) BFS region
-||| ordering, exhaustive 45-op dispatch, `tailcc` + `musttail`, `OpGuard`, and
-||| demangled crash diagnostics.
+||| Ordered region lowering, local scalar materialization and typed transfers.
 module UOp.Emit.LLVM.Control
 
 import Data.Bits
@@ -24,8 +21,7 @@ import UOp.Emit.LLVM.MemoStr
 import UOp.Emit.LLVM.Loops
 import UOp.ExtSym
 import UOp.Op
-import UOp.Pass.Borrow
-import UOp.Pass.DropSpec
+import UOp.Pass.ExpandReuse
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Typed
@@ -33,18 +29,6 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
-
--- 1. Sub-region Classification & Crash Name/Location Formatting
-
-public export
-isInlineSubRegionKind : RegionKind -> Bool
-isInlineSubRegionKind RgnRangeBody  = True
-isInlineSubRegionKind RgnReduceBody = True
-isInlineSubRegionKind RgnUpdateBody = True
-isInlineSubRegionKind RgnArrayBody  = True
-isInlineSubRegionKind RgnLambda     = True
-isInlineSubRegionKind RgnMemo       = True
-isInlineSubRegionKind _             = False
 
 public export
 formatCrashLoc : Loc -> String
@@ -118,29 +102,28 @@ demangleCrashFnName fnName =
       in pack (modOut ++ blkOut ++ body3)
     _ => fnName
 
-public export
-emitCrashCall : EmitCrashFn s
-emitCrashCall fc cause loc srcs = do
+emitCrashCall : FnCtx s -> Loc -> CrashPayload LlvmVal -> ST s ()
+emitCrashCall fc loc payload = do
   let ctx = fc.emit
   fnTxt <- internTextConstant ctx.mod (demangleCrashFnName fc.fg.fnName)
   plTxt <- internTextConstant ctx.mod (formatCrashLoc loc)
-  let cCode = ci32 (cast (crashCauseCode cause))
-  case (cause, srcs) of
-    (CrashUserMessage, s0 :: _) => do
+  let code = \cause => ci32 (cast (crashCauseCode cause))
+  case payload of
+    UserMessage msg => do
       sym <- declRt ctx.mod "idris_rt_crash_message_at" lVoid [lPtr, lPtr, lPtr] EffDefault True True False
-      _   <- emitCall ctx CCC lVoid sym [s0, fnTxt, plTxt]
+      _   <- emitCall ctx CCC lVoid sym [msg, fnTxt, plTxt]
       pure ()
-    (CrashExitStatusOutOfRange, s0 :: _) => do
-      op64 <- ifST (s0.ty == lI64) (pure s0) (emitCastInst ctx "sext" s0 lI64)
-      sym  <- declRt ctx.mod "idris_rt_crash_operand_at" lVoid [lI32, lI64, lPtr, lPtr] EffDefault True True False
-      _    <- emitCall ctx CCC lVoid sym [cCode, op64, fnTxt, plTxt]
+    ExitStatus n => do
+      sym <- declRt ctx.mod "idris_rt_crash_operand_at" lVoid [lI32, lI64, lPtr, lPtr] EffDefault True True False
+      _   <- emitCall ctx CCC lVoid sym [code CrashExitStatusOutOfRange, n, fnTxt, plTxt]
       pure ()
-    _ => do
+    BareCrash cause => do
       sym <- declRt ctx.mod "idris_rt_crash_at" lVoid [lI32, lPtr, lPtr] EffDefault True True False
-      _   <- emitCall ctx CCC lVoid sym [cCode, fnTxt, plTxt]
+      _   <- emitCall ctx CCC lVoid sym [code cause, fnTxt, plTxt]
       pure ()
 
--- 2. Fuel-Free O(1) Pure Operand Materialization (bounded structurally by fg.nodes)
+-- A recipe first demanded in one switch arm need not dominate another.
+-- Only ordered bindings and block arguments outlive the emitting block.
 
 materializeGo : List UOpNode -> FnCtx s -> UOpId -> ST s LlvmVal
 materializeListGo : List UOpNode -> FnCtx s -> List UOpId -> ST s (List LlvmVal)
@@ -153,13 +136,15 @@ materializeGo bound fc uid = do
       mnd <- lookupNatMap fc.nodeMap uid
       case mnd of
         Nothing => failEmitVal fc.emit ("missing UOpId v" ++ show uid)
-        Just nd =>
-          case bound of
+        Just nd => if not (floatingRecipe nd)
+          then failEmitVal fc.emit ("unbound ordered operand v" ++ show uid)
+          else case bound of
             []        => failEmitVal fc.emit ("cyclic pure operand DAG at v" ++ show uid)
             (_ :: b') => do
               srcVals <- materializeListGo b' fc nd.src
-              val     <- emitPureNodeWith emitExtCall fc nd srcVals
-              bindVal fc uid val
+              val     <- emitScalar fc nd srcVals
+              _ <- pushSTVec fc.recipes uid
+              insertNatMap fc.vals uid val
               pure val
 
 materializeListGo _ _ [] = pure []
@@ -174,24 +159,35 @@ materializeVal fc uid = materializeGo fc.fg.nodes fc uid
 
 public export
 materializeSrcs : FnCtx s -> UOpNode -> ST s (List LlvmVal)
-materializeSrcs fc nd = materializeListGo fc.fg.nodes fc nd.src
+materializeSrcs fc nd = case nd.instr of
+  InstArrayView _ => pure []
+  InstArrayIndex => pure []
+  _ => materializeListGo fc.fg.nodes fc nd.src
 
--- 3. OpGuard Emission (all 8 GuardKinds returning witnessed srcs[0])
+-- 3. OpGuard Emission (checks return their first operand)
+
+requireCondition : FnCtx s -> Loc -> CrashPayload LlvmVal -> LlvmVal -> ST s ()
+requireCondition fc loc payload cond = do
+  let ctx = fc.emit
+  failBB <- mkBB ctx "guard.fail"
+  okBB <- mkBB ctx "guard.ok"
+  emitCondBr ctx cond okBB failBB
+  setInsertPoint ctx failBB
+  emitCrashCall fc loc payload
+  emitUnreachable ctx
+  setInsertPoint ctx okBB
+
+checkArray : FnCtx s -> LlvmVal -> ST s ()
+checkArray fc = requireCondition fc (MkLoc fc.fg.fnName 0 0) (BareCrash CrashIndexOutOfBounds)
 
 emitGuard : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitGuard fc nd srcs = do
   let ctx = fc.emit
   InstGuard kind cc loc <- pure nd.instr | _ => failEmitVal ctx "expected guard instruction"
-  Just (value, check) <- pure (guardCondition kind srcs)
+  Just (Guarded value check _) <- pure (guardCondition kind srcs)
     | Nothing => failEmitVal ctx ("invalid operands for " ++ show kind)
   cond <- buildGuardCond ctx value check
-  failBB <- mkBB ctx "guard.fail"
-  okBB <- mkBB ctx "guard.ok"
-  emitCondBr ctx cond okBB failBB
-  setInsertPoint ctx failBB
-  emitCrashCall fc cc loc srcs
-  emitUnreachable ctx
-  setInsertPoint ctx okBB
+  requireCondition fc loc (guardFailure cc value) cond
   pure value
   where
     buildGuardCond : EmitCtx s -> LlvmVal -> GuardCondition LlvmVal -> ST s LlvmVal
@@ -222,26 +218,23 @@ emitGuard fc nd srcs = do
       masked <- emitBinOp ctx "and" bits inf
       emitICmp ctx "ne" masked inf
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
-    buildGuardCond ctx _ (HoldsString _ _) =
-      failEmitVal ctx "holds_str on a buffer slice has no LLVM implementation"
-    buildGuardCond ctx v0 (DistinctFrom v1) = emitICmp ctx "ne" v0 v1
+    buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
 
--- 4. Exhaustive 45-Op Direct Dispatch, Fused Unpack & O(R) Region-Tree Lowering
+-- Fused unpack and region lowering
 
 record FieldDupInfo where
   constructor MkFieldDupInfo
   dupId      : UOpId
   logicalIdx : Nat
   fieldId    : UOpId
+  fieldTy    : Ty
 
 asFieldNodeST : STNatMap s UOpNode -> UOpId -> ST s (Maybe (UOpId, Nat, Nat, Nat, Ty))
 asFieldNodeST nmap uid = do
-  mnd <- lookupNatMap nmap uid
-  pure $ case mnd of
-    Just nd => case (nd.op, nd.src, nd.arg) of
-      (OpField, [xId], ArgField sid cid fidx) => Just (xId, sid, cid, fidx, nd.ty)
-      _ => Nothing
-    Nothing => Nothing
+  Just n <- lookupNatMap nmap uid | Nothing => pure Nothing
+  pure $ case viewNode n of
+    (ty, [xId], InstField sid cid fidx) => Just (xId, sid, cid, fidx, ty)
+    _ => Nothing
 
 data UnpackPlan
   = NoUnpack
@@ -255,8 +248,8 @@ scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
   case mnd of
     Nothing => pure NoUnpack
     Just nd =>
-      let isEndReset = nd.op == OpReset && not (hasNodeFlag nd.flags nfShallowReset) && nd.src == [xId]
-          isEndDrop  = nd.op == OpDrop && nd.arg == ArgDrop DropFull && nd.src == [xId]
+      let isEndReset = nd.instr == InstReset ReleaseFields && nd.src == [xId]
+          isEndDrop  = nd.instr == InstDrop DropFull && nd.src == [xId]
       in if isEndReset || isEndDrop then
            if isNil fdupsRev then pure NoUnpack
            else pure (MkUnpackPlan (reverse preRev) (reverse fdupsRev) sid isEndReset rest)
@@ -267,11 +260,11 @@ scanFusedUnpackST nmap xId sumId ctorId (sid :: rest) preRev fdupsRev = do
                case mf of
                  Just (vx, vs, vc, vf, vty) =>
                    if vx == xId && vs == sumId && vc == ctorId && isManagedTy vty
-                     then scanFusedUnpackST nmap xId sumId ctorId rest preRev (MkFieldDupInfo sid vf v :: fdupsRev)
+                     then scanFusedUnpackST nmap xId sumId ctorId rest preRev (MkFieldDupInfo sid vf v vty :: fdupsRev)
                      else scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
                  Nothing => scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
            _ =>
-             if opRole nd.op == RolePure || nd.op == OpCon
+             if nd.op == OpField || floatingRecipe nd
                then scanFusedUnpackST nmap xId sumId ctorId rest (sid :: preRev) fdupsRev
                else pure NoUnpack
 
@@ -292,7 +285,7 @@ findUnpackCandidateST fc stmts@(s0 :: _) = do
     Nothing => pure Nothing
     Just (xId, sumId, ctorId, _, _) => do
       Just start <- lookupNatMap fc.nodeMap s0 | Nothing => pure Nothing
-      Just kt <- inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.rgnMap fc.rgnCap start.home xId
+      Just kt <- inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.argMap fc.rgnMap fc.rgnCap start.home xId
         | Nothing => pure Nothing
       let True = kt.sumId == sumId && kt.ctorId == ctorId | False => pure Nothing
       plan <- scanFusedUnpackST fc.nodeMap xId sumId ctorId stmts [] []
@@ -304,10 +297,9 @@ repeatDup : EmitCtx s -> Nat -> LlvmVal -> Ty -> ST s ()
 repeatDup _   Z     _ _ = pure ()
 repeatDup ctx (S k) v t = do emitDup ctx v t; repeatDup ctx k v t
 
-emitExitVal : EmitCtx s -> ReturnMode -> Maybe (BlockId, Maybe PhiId) -> LlvmVal -> ST s ()
-emitExitVal ctx RMFnReturn   _       rv = emitRet ctx rv
-emitExitVal ctx RMInlineExit Nothing rv = emitRet ctx rv
-emitExitVal ctx RMInlineExit (Just (exitBB, mPhi)) rv = do
+emitExitVal : EmitCtx s -> RegionExit -> LlvmVal -> ST s ()
+emitExitVal ctx RMFnReturn rv = emitRet ctx rv
+emitExitVal ctx (RMInlineExit (exitBB, mPhi)) rv = do
   cur <- getInsertBlock ctx
   whenJustST mPhi (\pid => addPhiIncoming ctx pid rv cur)
   emitBr ctx exitBB
@@ -337,216 +329,170 @@ wirePhiArgs ctx (pid :: ps) (v :: vs) predBB = do
   wirePhiArgs ctx ps vs predBB
 wirePhiArgs ctx _ _ _ = recordError ctx.mod "OpJump arg count mismatch"
 
-resolveCallee : ModCtx s -> ArgPayload -> ST s (Maybe FnEmitSig)
--- Linked calls use the verified name. A specialization ID need not equal
--- the function's position after compaction and partitioning.
-resolveCallee mod (ArgCall _ nm) = case smLookup nm mod.fnSigByName of
+-- All three verified transfers send the same simultaneous tuple. Only
+-- declared labels have a phi row, including the empty tuple.
+emitTransfer : FnCtx s -> RegionId -> List LlvmVal -> ST s ()
+emitTransfer fc dest values = do
+  Just phis <- lookupNatMap fc.rgnPhis dest
+    | Nothing => recordError fc.emit.mod ("undeclared transfer target r" ++ show dest)
+  Just block <- lookupNatMap fc.rgnEntryBB dest
+    | Nothing => recordError fc.emit.mod ("missing transfer block r" ++ show dest)
+  from <- getInsertBlock fc.emit
+  wirePhiArgs fc.emit phis values from
+  emitBr fc.emit block
+
+emitChoice : FnCtx s -> LlvmVal -> List (Integer, RegionId) -> RegionId -> ST s ()
+emitChoice fc scrut arms defR = do
+  Just bw <- pure (llvmIntBits scrut.ty)
+    | Nothing => recordError fc.emit.mod "non-integer switch"
+  Just dest <- lookupNatMap fc.rgnEntryBB defR
+    | Nothing => recordError fc.emit.mod "missing switch default"
+  resolve bw dest arms []
+  where
+    resolve : Nat -> BlockId -> List (Integer, RegionId) -> List (LlvmVal, BlockId) -> ST s ()
+    resolve _ d [] acc = emitSwitch fc.emit scrut d (reverse acc)
+    resolve w d ((k, r) :: rest) acc = do
+      Just bb <- lookupNatMap fc.rgnEntryBB r
+        | Nothing => recordError fc.emit.mod ("missing switch arm r" ++ show r)
+      resolve w d rest ((makeMaskedIntConst w k, bb) :: acc)
+
+resolveCallee : ModCtx s -> String -> ST s (Maybe FnEmitSig)
+resolveCallee mod nm = case smLookup nm mod.fnSigByName of
   Just sig => pure (Just sig)
   Nothing  => do recordError mod ("call unknown callee '" ++ nm ++ "'"); pure Nothing
-resolveCallee mod _ = do recordError mod "call node missing ArgCall payload"; pure Nothing
 
--- The shallow reset must immediately follow a successful uniqueness check.
--- Only field projections can intervene without changing the reference count.
+-- The ownership verifier already established the probe and payload.
+-- A token carried through a frame may no longer name a local reset.
 knownTokenCell : FnCtx s -> UOpNode -> ST s (Maybe KnownTag)
 knownTokenCell fc nd = case (nd.instr, nd.src) of
   (InstDrop DropToken, [tok]) => do
-    Just (MkUOpNode _ flags TReuseTok home [cell] InstReset) <- lookupNatMap fc.nodeMap tok
-      | _ => pure Nothing
-    let True = hasNodeFlag flags nfShallowReset | False => pure Nothing
-    Just arm <- lookupNatMap fc.rgnMap home | Nothing => pure Nothing
-    let Just parent = arm.parent | Nothing => pure Nothing
-    Just owner <- lookupNatMap fc.rgnMap parent | Nothing => pure Nothing
-    Just (MkUOpNode _ _ _ _ [sc] (InstSwitch [(k, yes)] no)) <- lookupNatMap fc.nodeMap owner.term
-      | _ => pure Nothing
-    let lastId :: _ = reverse owner.stmts | [] => pure Nothing
-    let True = k == 1 && yes == home && no /= home && lastId == sc | False => pure Nothing
-    Just (MkUOpNode _ _ TBool _ [x] InstIsUnique) <- lookupNatMap fc.nodeMap sc | _ => pure Nothing
-    let True = x == cell | False => pure Nothing
-    True <- fieldsBefore tok arm.stmts | False => pure Nothing
-    inferKnownTagST fc.emit.mod.layouts fc.nodeMap fc.rgnMap fc.rgnCap home cell
+    Just n <- lookupNatMap fc.nodeMap tok | Nothing => pure Nothing
+    let InstReset (TakeFields s c) = n.instr | _ => pure Nothing
+    pure (mkKnownTag fc.emit.mod.layouts s c)
   _ => pure Nothing
-  where
-    fieldsBefore : UOpId -> List UOpId -> ST s Bool
-    fieldsBefore _ [] = pure False
-    fieldsBefore tok (uid :: rest) = ifST (uid == tok) (pure True) $ do
-      Just nd <- lookupNatMap fc.nodeMap uid | Nothing => pure False
-      ifST (nd.op == OpField) (fieldsBefore tok rest) (pure False)
 
 firstSrcWithTy : FnCtx s -> UOpNode -> List LlvmVal -> ST s (Maybe (LlvmVal, Ty))
 firstSrcWithTy fc nd srcs =
   case (nd.src, srcs) of
     (id0 :: _, v0 :: _) => do
-      mn0 <- lookupNatMap fc.nodeMap id0
-      case mn0 of
-        Just n0 => pure (Just (v0, n0.ty))
-        Nothing => do recordError fc.emit.mod ("missing source node v" ++ show id0); pure Nothing
+      Just ty <- lookupValueTy fc id0
+        | Nothing => do recordError fc.emit.mod ("missing source value v" ++ show id0); pure Nothing
+      pure (Just (v0, ty))
     _ => do recordError fc.emit.mod ("op " ++ show nd.op ++ " requires source operand"); pure Nothing
 
 mutual
   emitNodeWith : List RegionNode -> FnCtx s -> UOpId ->
-                 ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-  emitNodeWith remRgns fc uid retMode inlineExit = do
+                 RegionExit -> ST s ()
+  emitNodeWith remRgns fc uid retMode = do
     let ctx = fc.emit
-    mnd <- lookupNatMap fc.nodeMap uid
-    case mnd of
-      Nothing => recordError ctx.mod ("missing UOpNode v" ++ show uid)
-      Just nd =>
-        ifST (opRole nd.op == RolePure)
-          (do mv <- lookupNatMap fc.vals uid
-              whenST (isNothing mv) (do _ <- materializeVal fc uid; pure ()))
-          (do srcs <- materializeSrcs fc nd
-              let lowerSub : LowerRegionFn s
-                  lowerSub = case remRgns of
-                               []        => \c, _, _, _ => recordError c.emit.mod "nested inline region depth exceeded region count"
-                               (_ :: r') => lowerRegionTreeWith r'
-              case nd.op of
-                OpParam => pure ()
-                OpJoin  => bindVal fc uid unitVal
-                OpLoop  => bindVal fc uid unitVal
-                OpJump  => do
-                  let dstRgn = case nd.arg of ArgJump r => r; _ => 0
-                  mDst <- lookupNatMap fc.rgnEntryBB dstRgn
-                  case mDst of
-                    Nothing => recordError ctx.mod "OpJump targets unknown region"
-                    Just dstBB => do
-                      cur <- getInsertBlock ctx
-                      mPhis <- lookupNatMap fc.rgnPhis dstRgn
-                      whenJustST mPhis (\phis => wirePhiArgs ctx phis srcs cur)
-                      emitBr ctx dstBB
-                OpSwitch => do
-                  let (arms, defRgn) = case nd.arg of ArgSwitch as d => (as, d); _ => ([], 0)
-                  mDef <- lookupNatMap fc.rgnEntryBB defRgn
-                  case (mDef, srcs) of
-                    (Nothing, _) => recordError ctx.mod "OpSwitch missing default region"
-                    (_, [])      => recordError ctx.mod "OpSwitch missing scrutinee"
-                    (Just defBB, scrut :: _) => do
-                      let bw = fromMaybe 32 (llvmIntBits scrut.ty)
-                      armPairs <- mapListST (\(k, tgtR) => do
-                                    mb <- lookupNatMap fc.rgnEntryBB tgtR
-                                    case mb of
-                                      Just b  => pure (makeMaskedIntConst bw k, b)
-                                      Nothing => do recordError ctx.mod "OpSwitch missing arm region"; pure (makeMaskedIntConst bw k, defBB)) arms
-                      emitSwitch ctx scrut defBB armPairs
-                OpReturn => do
-                  let rv = case srcs of (s0 :: _) => s0; [] => unitVal
-                  emitExitVal ctx retMode inlineExit rv
-                OpCall => do
-                  mSig <- resolveCallee ctx.mod nd.arg
-                  whenJustST mSig (\sig => do
-                    res <- emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs
-                    bindVal fc uid res)
-                OpTailCall => do
-                  mSig <- resolveCallee ctx.mod nd.arg
-                  whenJustST mSig (\sig => do
-                    let canMust = hasNodeFlag nd.flags nfMustTail
-                               && retMode == RMFnReturn
-                               && fc.fnCC == CCTail
-                               && sig.cc == CCTail
-                               && sig.retTy == fc.fnRetTy
-                        tPrefix = if canMust then "musttail " else "tail "
-                    res <- emitCallCore ctx tPrefix sig.cc sig.retTy sig.globalRef srcs
-                    emitExitVal ctx retMode inlineExit res)
-                OpGuard => do
-                  v <- emitGuard fc nd srcs
-                  bindVal fc uid v
-                OpCrash => do
-                  let (cc, loc) = case nd.arg of ArgCrash c l => (c, l); _ => (CrashNoClauseMatched, MkLoc "" 0 0)
-                  emitCrashCall fc cc loc srcs
-                  emitUnreachable ctx
-                OpUnreachable => emitUnreachable ctx
-                OpWait => recordError ctx.mod (fc.fg.fnName ++
-                  " cannot emit OpWait because the runtime has no task completion ABI")
-                OpCon => do
-                  v <- emitCon ctx nd srcs
-                  bindVal fc uid v
-                OpLambda => recordError ctx.mod "EmitLLVM requires Defunc pass before OpLambda/OpApply"
-                OpApply  => recordError ctx.mod "EmitLLVM requires Defunc pass before OpLambda/OpApply"
-                OpMemoDelay => do
-                  v <- emitMemoDelay lowerSub fc nd srcs
-                  bindVal fc uid v
-                OpMemoForce => case srcs of
-                  (v0 :: _) => do v <- emitMemoForce emitCrashCall fc nd v0; bindVal fc uid v
-                  []        => recordError ctx.mod "OpMemoForce missing thunk"
-                -- A scalar has one element and no index. Higher ranks need
-                -- nested ranges to bind every index in the builder body.
-                OpArrayBuild => case (nd.arg, nd.ty, srcs) of
-                  (ArgArrayBuild 0 r, TArray 0 _, []) =>
-                    emitArrayBuild lowerSub fc nd.ty r (ci64 1) >>= bindVal fc uid
-                  (ArgArrayBuild 1 r, TArray 1 _, [extent]) =>
-                    emitArrayBuild lowerSub fc nd.ty r extent >>= bindVal fc uid
-                  _ => recordError ctx.mod "OpArrayBuild requires matching scalar or vector extents after Rangeify"
-                OpRange => case (nd.instr, srcs) of
-                  (InstRange axis body, [ext]) => do
-                    emitRange lowerSub fc axis body ext
-                    bindVal fc uid unitVal
-                  _ => recordError ctx.mod "range requires one extent and an axis"
-                OpReduce => case (viewReduction nd, srcs) of
-                  (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
-                  _ => recordError ctx.mod "invalid reduction step, extent or seed"
-                OpBarrier => do
-                  case nd.arg of
-                    ArgBarrier ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
-                    _                      => emitLine ctx "fence seq_cst"
-                  bindVal fc uid unitVal
-                OpAlloc => case srcs of
-                  (v0 :: _) => do v <- emitAlloc ctx nd v0; bindVal fc uid v
-                  []        => recordError ctx.mod "OpAlloc missing count"
-                OpLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
-                OpStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
-                OpExchange => emitBufferAccess fc nd srcs >>= bindVal fc uid
-                OpArrayUpdate => do
-                  emitArrayUpdate lowerSub fc nd srcs
-                  bindVal fc uid unitVal
-                OpShuffle => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")
-                OpAsyncCopy => recordError ctx.mod (fc.fg.fnName ++ ": asynchronous device copy cannot lower to a CPU handle")
-                OpDup => do
-                  ms <- firstSrcWithTy fc nd srcs
-                  whenJustST ms (\(s0, t0) => do emitDup ctx s0 t0; bindVal fc uid unitVal)
-                OpDrop => do
-                  ms <- firstSrcWithTy fc nd srcs
-                  let dk = case nd.arg of ArgDrop d => d; _ => DropFull
-                  whenJustST ms (\(s0, t0) => do
-                    tag <- knownTokenCell fc nd
-                    case tag of
-                      Just kt => freeSumCell ctx s0 kt.sumId kt.ctor
-                      Nothing => emitDropOfTy ctx s0 t0 dk
-                    bindVal fc uid unitVal)
-                OpIsUnique => do
-                  ms <- firstSrcWithTy fc nd srcs
-                  whenJustST ms (\(s0, t0) => do v <- emitIsUnique ctx s0 t0; bindVal fc uid v)
-                OpReset => do
-                  ms <- firstSrcWithTy fc nd srcs
-                  whenJustST ms (\(s0, t0) => do
-                    v <- ifST (hasNodeFlag nd.flags nfShallowReset) (pure s0) (emitReset ctx s0 t0)
-                    bindVal fc uid v)
-                OpReuse => do
-                  v <- emitReuse ctx nd srcs
-                  bindVal fc uid v
-                OpHole => do
-                  v <- emitHole fc nd srcs
-                  bindVal fc uid v
-                OpFrameOp => do
-                  v <- emitFrameOp ctx nd srcs
-                  bindVal fc uid v
-                OpExtCall => do
-                  v <- case nd.arg of
-                    ArgExtSym sid key => if sid == rustImportId then emitRust fc nd key srcs
-                                         else emitExtCall ctx nd srcs
-                    _ => failEmitVal ctx "missing external symbol"
-                  bindVal fc uid v
-                _ => recordError ctx.mod ("unhandled Op in EmitLLVM: " ++ show nd.op))
+    Just nd <- lookupNatMap fc.nodeMap uid
+      | Nothing => recordError ctx.mod ("missing instruction v" ++ show uid)
+    srcs <- materializeSrcs fc nd
+    let lowerSub : LowerRegionFn s
+        lowerSub = case remRgns of
+          [] => \c, _, _ => recordError c.emit.mod "nested inline region depth exceeded region count"
+          _ :: rest => lowerRegionTreeWith rest
+    case nd.instr of
+      InstConst _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstAlu _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstCast _ => emitScalar fc nd srcs >>= bindVal fc uid
+      InstWhere => emitScalar fc nd srcs >>= bindVal fc uid
+      InstJump dest => emitTransfer fc dest srcs
+      InstSwitch arms d => case srcs of
+        [v] => emitChoice fc v arms d
+        _ => recordError ctx.mod "invalid switch"
+      InstReturn => case srcs of
+        [] => emitExitVal ctx retMode unitVal
+        [rv] => emitExitVal ctx retMode rv
+        _ => recordError ctx.mod "invalid return arity"
+      InstCall name => do
+        Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
+        emitCallRef ctx sig.cc sig.retTy sig.globalRef srcs >>= bindVal fc uid
+      InstTailCall name => do
+        Just sig <- resolveCallee ctx.mod name | Nothing => pure ()
+        let transfer = tailTransfer retMode fc.fnCC sig.cc fc.fg.retTy sig.graph.retTy
+        res <- emitCallCore ctx transfer sig.cc sig.retTy sig.globalRef srcs
+        emitExitVal ctx retMode res
+      InstGuard _ _ _ => emitGuard fc nd srcs >>= bindVal fc uid
+      InstCrash cc loc => case crashPayload cc srcs of
+        Nothing => recordError ctx.mod "invalid crash operands"
+        Just payload => emitCrashCall fc loc payload >> emitUnreachable ctx
+      InstField _ _ _ => case srcs of
+        [cell] => emitField ctx nd cell >>= bindVal fc uid
+        _ => recordError ctx.mod "invalid field projection"
+      InstTag => case srcs of
+        [cell] => emitTag fc nd cell >>= bindVal fc uid
+        _ => recordError ctx.mod "invalid tag projection"
+      InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
+      InstArrayView _ => emitArrayView fc nd
+      InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= bindVal fc uid
+      InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
+      InstApply => recordError ctx.mod "apply after defunctionalization"
+      InstMemoDelay _ _ => recordError ctx.mod "memo delay after closure conversion"
+      InstMemoForce _ => recordError ctx.mod "memo force after closure conversion"
+      InstArrayBuild _ body => emitArrayBuild lowerSub fc nd body srcs (checkArray fc) >>= bindVal fc uid
+      InstRange axis body => case srcs of
+        [ext] => emitRange lowerSub fc axis body ext >> bindVal fc uid unitVal
+        _ => recordError ctx.mod "range requires one extent"
+      InstReduce _ _ _ => case (viewReduction nd, srcs) of
+        (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
+        _ => recordError ctx.mod "invalid reduction step, extent or seed"
+      InstBarrier scope => do
+        case scope of
+          ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
+          _ => emitLine ctx "fence seq_cst"
+        bindVal fc uid unitVal
+      InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
+      InstAlloc _ => case srcs of
+        [input] => emitAlloc fc nd input (checkArray fc) >>= bindVal fc uid
+        _ => recordError ctx.mod "invalid allocation operands"
+      InstLoad => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstStore => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstExchange _ _ => emitBufferAccess fc nd srcs >>= bindVal fc uid
+      InstArrayUpdate _ => emitArrayUpdate lowerSub fc nd srcs >> bindVal fc uid unitVal
+      InstShuffle _ => recordError ctx.mod (fc.fg.fnName ++ ": shuffle requires a device lane group")
+      InstDup => do
+        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+        emitDup ctx v ty >> bindVal fc uid unitVal
+      InstDrop dk => case fc.cells of
+        -- The only release in the scan is the old immediate at a tick.
+        ReservedCell {} => bindVal fc uid unitVal
+        FreshCells => do
+          Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+          tag <- knownTokenCell fc nd
+          case tag of
+            Just kt => freeSumCell ctx v kt.sumId kt.ctor
+            Nothing => emitDropOfTy ctx v ty dk
+          bindVal fc uid unitVal
+      InstIsUnique => do
+        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+        emitIsUnique ctx v ty >>= bindVal fc uid
+      InstReset mode => do
+        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+        case mode of
+          TakeFields _ _ => bindVal fc uid v
+          ReleaseFields => emitReset ctx v ty >>= bindVal fc uid
+      InstReuse _ _ _ => emitReuse ctx nd srcs >>= bindVal fc uid
+      InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
+      InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
+      InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
+      InstExtCall (BuiltinCall sym) => case fc.cells of
+        FreshCells => emitExtCall ctx nd sym srcs >>= bindVal fc uid
+        ReservedCell {} => case (sym, srcs) of
+          (SymBigAdd, [v,_]) => emitBinOp ctx "add" v (ci64 2) >>= bindVal fc uid
+          _ => recordError ctx.mod "unexpected builtin in reserved scan"
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
-                  ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-  emitStmtsList _ _ [] _ _ _ = pure ()
-  emitStmtsList _ _ _ [] _ _ = pure ()
-  emitStmtsList remRgns fc (_ :: step') stmts@(sid :: rest) retMode inlineExit = do
+                  RegionExit -> ST s ()
+  emitStmtsList _ _ [] _ _ = pure ()
+  emitStmtsList _ _ _ [] _ = pure ()
+  emitStmtsList remRgns fc (_ :: step') stmts@(sid :: rest) retMode = do
     let ctx = fc.emit
     mCand <- findUnpackCandidateST fc stmts
     case mCand of
       Just (xId, kt, MkUnpackPlan preStmts fdups endUid isReset tailStmts) => do
         let cl = kt.ctor
-        emitPlainStmts remRgns fc preStmts retMode inlineExit
+        emitPlainStmts remRgns fc preStmts retMode
         xVal  <- materializeVal fc xId
         fVals <- mapListST (\fd => do v <- materializeVal fc fd.fieldId; pure (fd, v)) fdups
         let nFields = max 4 (length (ctorFields cl))
@@ -563,7 +509,9 @@ mutual
                   cnt <- lookupNatMapOr dupCnt slot.logicalIdx 0
                   ifST (cnt > 1)
                     (do mrv <- lookupNatMap repVal slot.logicalIdx
-                        whenJustST mrv (\rv => repeatDup ctx (minus cnt 1) rv slot.ty))
+                        case mrv of
+                          Just rv => repeatDup ctx (minus cnt 1) rv slot.ty
+                          Nothing => recordError ctx.mod "missing projected field")
                     (whenST (cnt == 0) $ do
                       fv <- loadDecorated ctx (llvmTy ctx.mod.layouts slot.ty) slot.ty xVal slot.byteOffset
                               (max (alignBytes slot.align) 1) False True
@@ -571,9 +519,7 @@ mutual
               unlessST isReset (freeSumCell ctx xVal kt.sumId cl)
             onShared : ST s ()
             onShared = do
-              forEachST fVals (\(fd, v) => do
-                mfn <- lookupNatMap fc.nodeMap fd.fieldId
-                whenJustST mfn (\fn => emitDup ctx v fn.ty))
+              forEachST fVals (\(fd, v) => emitDup ctx v fd.fieldTy)
               emitUnshareFast ctx xVal
         isUniq <- emitIsUniqueFast ctx xVal
         ifST isReset
@@ -582,19 +528,37 @@ mutual
           (do emitIfElse ctx isUniq "unpk" onUniq onShared
               bindVal fc endUid unitVal)
         forEachST fdups (\fd => bindVal fc fd.dupId unitVal)
-        emitStmtsList remRgns fc step' tailStmts retMode inlineExit
+        emitStmtsList remRgns fc step' tailStmts retMode
       _ => do
-        emitNodeWith remRgns fc sid retMode inlineExit
-        emitStmtsList remRgns fc step' rest retMode inlineExit
+        emitNodeWith remRgns fc sid retMode
+        emitStmtsList remRgns fc step' rest retMode
 
   emitPlainStmts : List RegionNode -> FnCtx s -> List UOpId ->
-                   ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-  emitPlainStmts _ _ [] _ _ = pure ()
-  emitPlainStmts remRgns fc (s :: ss) retMode inlineExit = do
-    emitNodeWith remRgns fc s retMode inlineExit
-    emitPlainStmts remRgns fc ss retMode inlineExit
+                   RegionExit -> ST s ()
+  emitPlainStmts _ _ [] _ = pure ()
+  emitPlainStmts remRgns fc (s :: ss) retMode = do
+    emitNodeWith remRgns fc s retMode
+    emitPlainStmts remRgns fc ss retMode
 
-  setupRegionBlocks : FnCtx s -> RegionId -> ReturnMode -> List RegionId -> ST s ()
+  -- A declaration is a lexical cut. Never move a retain across a cut
+  -- while fusing an unpack, even though it emits no machine instruction.
+  emitSpine : List RegionNode -> FnCtx s -> RegionNode ->
+              RegionExit -> ST s ()
+  emitSpine remRgns fc rn retMode = case rn.decls of
+    [] => flush rn.stmts
+    _ => case orderedSpine rn of
+      Left err => recordError fc.emit.mod err
+      Right items => runs [] items
+    where
+      flush : List UOpId -> ST s ()
+      flush us = emitStmtsList remRgns fc us us retMode
+
+      runs : List UOpId -> List SpineItem -> ST s ()
+      runs acc [] = flush (reverse acc)
+      runs acc (Execute u :: rest) = runs (u :: acc) rest
+      runs acc (Declare _ :: rest) = flush (reverse acc) >> runs [] rest
+
+  setupRegionBlocks : FnCtx s -> RegionId -> RegionExit -> List RegionId -> ST s ()
   setupRegionBlocks _ _ _ [] = pure ()
   setupRegionBlocks fc treeRoot retMode (rid :: rest) = do
     let ctx  = fc.emit
@@ -603,44 +567,44 @@ mutual
     case mrn of
       Nothing => recordError ctx.mod ("missing region r" ++ show rid)
       Just rn => do
-        let isInlineRoot = rid == treeRoot && retMode == RMInlineExit
+        let isInlineRoot = rid == treeRoot && not (returnsToCaller retMode)
         mExist <- lookupNatMap fc.rgnEntryBB rid
         bid <- case (isInlineRoot, mExist) of
                  (True, Just existing) => pure existing
                  _                     =>
-                   ifST (rid == fc.fg.root && retMode == RMFnReturn)
+                   ifST (rid == fc.fg.root && returnsToCaller retMode)
                      (pure 0)
                      (mkBB ctx ("r" ++ show rid))
         insertNatMap fc.rgnEntryBB rid bid
-        ifST (rid == fc.fg.root && retMode == RMFnReturn)
-          (bindFnParams lays 0 rn.params)
-          (unlessST isInlineRoot $ do
-             phis <- createRegionPhis ctx lays bid rn.params []
+        ifST (rid == fc.fg.root && returnsToCaller retMode)
+          (bindFnParams lays 0 rn.args)
+          (whenST (isLabelKind rn.kind) $ do
+             phis <- createRegionPhis ctx lays bid rn.args []
              insertNatMap fc.rgnPhis rid phis)
         setupRegionBlocks fc treeRoot retMode rest
     where
-      bindFnParams : LayoutTable -> Nat -> List UOpId -> ST s ()
+      bindFnParams : LayoutTable -> Nat -> List BlockArg -> ST s ()
       bindFnParams _ _ [] = pure ()
-      bindFnParams t i (pid :: ps) = do
-        mpn <- lookupNatMap fc.nodeMap pid
-        whenJustST mpn (\pn => bindVal fc pid (mkReg (llvmTy t pn.ty) ("%arg" ++ show i)))
+      bindFnParams t i (a :: ps) = do
+        -- The reserved helper takes just the spine and output. Bind its
+        -- preceding counters locally to tagged zero, as in the adapter.
+        let value = case fc.cells of
+              FreshCells => mkReg (llvmTy t a.argTy) ("%arg" ++ show i)
+              ReservedCell _ items _ => if null ps then items else ci64 1
+        bindVal fc a.argId value
         bindFnParams t (S i) ps
 
-      createRegionPhis : EmitCtx s -> LayoutTable -> BlockId -> List UOpId -> List PhiId -> ST s (List PhiId)
+      createRegionPhis : EmitCtx s -> LayoutTable -> BlockId -> List BlockArg -> List PhiId -> ST s (List PhiId)
       createRegionPhis _ _ _ [] acc = pure (reverse acc)
-      createRegionPhis ctx t b (pid :: ps) acc = do
-        mpn <- lookupNatMap fc.nodeMap pid
-        case mpn of
-          Nothing => do recordError ctx.mod ("missing region param v" ++ show pid); pure (reverse acc)
-          Just pn => do
-            (phiId, phiVal) <- createPhiIn ctx b (llvmTy t pn.ty) ("v" ++ show pid)
-            bindVal fc pid phiVal
-            createRegionPhis ctx t b ps (phiId :: acc)
+      createRegionPhis ctx t b (a :: ps) acc = do
+        (phiId, phiVal) <- createPhiIn ctx b (llvmTy t a.argTy) ("v" ++ show a.argId)
+        bindVal fc a.argId phiVal
+        createRegionPhis ctx t b ps (phiId :: acc)
 
   emitRegionBodies : List RegionNode -> FnCtx s -> List RegionId ->
-                     ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-  emitRegionBodies _ _ [] _ _ = pure ()
-  emitRegionBodies remRgns fc (rid :: rest) retMode inlineExit = do
+                     RegionExit -> ST s ()
+  emitRegionBodies _ _ [] _ = pure ()
+  emitRegionBodies remRgns fc (rid :: rest) retMode = do
     let ctx = fc.emit
     err <- hasError ctx.mod
     unlessST err $ do
@@ -651,62 +615,55 @@ mutual
         (_, Nothing) => recordError ctx.mod ("missing block for region r" ++ show rid)
         (Just rn, Just bid) => do
           setInsertPoint ctx bid
-          emitStmtsList remRgns fc rn.stmts rn.stmts retMode inlineExit
-          mpures <- lookupNatMap fc.pureByRegion rid
-          whenJustST mpures (\psRev => forEachST (reverse psRev) (\pid => do _ <- materializeVal fc pid; pure ()))
-          mTerm <- lookupNatMap fc.nodeMap rn.term
-          case mTerm of
-            Just _  => emitNodeWith remRgns fc rn.term retMode inlineExit
-            Nothing => do
-              hasT <- hasTerminator ctx
-              unlessST hasT (emitUnreachable ctx)
-          emitRegionBodies remRgns fc rest retMode inlineExit
+          mark <- lenSTVec fc.recipes
+          emitSpine remRgns fc rn retMode
+          emitNodeWith remRgns fc rn.term retMode
+          end <- lenSTVec fc.recipes
+          forRangeST mark end (\_ => do
+            u <- popSTVec fc.recipes
+            whenJustST u (deleteNatMap fc.vals))
+          emitRegionBodies remRgns fc rest retMode
 
   lowerRegionTreeWith : List RegionNode -> FnCtx s -> RegionId ->
-                        ReturnMode -> Maybe (BlockId, Maybe PhiId) -> ST s ()
-  lowerRegionTreeWith remRgns fc treeRoot retMode inlineExit = do
+                        RegionExit -> ST s ()
+  lowerRegionTreeWith remRgns fc treeRoot retMode = do
     mr <- lookupNatMap fc.rgnMap treeRoot
     case mr of
       Nothing => recordError fc.emit.mod ("missing region r" ++ show treeRoot)
       Just _  => do
         order <- bfsRegionOrderST fc treeRoot
         setupRegionBlocks fc treeRoot retMode order
-        emitRegionBodies remRgns fc order retMode inlineExit
+        emitRegionBodies remRgns fc order retMode
 
 public export
 lowerRegionTree : LowerRegionFn s
-lowerRegionTree fc treeRoot retMode inlineExit =
-  lowerRegionTreeWith fc.fg.regions fc treeRoot retMode inlineExit
+lowerRegionTree fc treeRoot retMode =
+  lowerRegionTreeWith fc.fg.regions fc treeRoot retMode
 
 ||| Lower a complete `FnGraph` into the active `EmitCtx` reusing module `FnScratch` tables.
 public export
-emitFunctionBody : EmitCtx s -> FnGraph -> CallConv -> LlvmTy -> ST s ()
-emitFunctionBody ctx fg fnCC retLlvmTy = do
+emitFunctionBody : EmitCtx s -> (fg : FnGraph) -> CallConv -> CellSource fg -> ST s ()
+emitFunctionBody ctx fg fnCC cells = do
   let sc      = ctx.mod.scratch
-      nodeCap = maxNodeCap fg.nodes 1
-      rgnCap  = maxRgnCap fg.regions 1
+      nodeCap = definitionCapacity fg
+      rgnCap  = regionCapacity fg
   clearNatMap sc.nodeMap
   forEachST fg.nodes (\n => insertNatMap sc.nodeMap n.nodeId n)
+  clearNatMap sc.argMap
   clearNatMap sc.rgnMap
   clearNatMap sc.bfsChildMap
-  sb0 <- readSTRef sc.stmtBitsRef
-  stmtBits <- ifST (bitSetCap sb0 >= nodeCap)
-                (do clearAllST sb0; pure sb0)
-                (do sb1 <- newSTBitSet (max nodeCap (bitSetCap sb0 * 2)); writeSTRef sc.stmtBitsRef sb1; pure sb1)
+  clearNatMap sc.views
   forEachST fg.regions (\r => do
     insertNatMap sc.rgnMap r.rgnId r
-    whenJustST r.parent (\p =>
-      unlessST (isInlineSubRegionKind r.kind) (consNatMap sc.bfsChildMap p r.rgnId))
-    forEachST r.stmts (setBitST stmtBits))
-  clearNatMap sc.pureByRegion
-  forEachST fg.nodes (\nd =>
-    whenST (opRole nd.op == RolePure) $ do
-      isStmt <- testBitST stmtBits nd.nodeId
-      unlessST isStmt (consNatMap sc.pureByRegion nd.home nd.nodeId))
+    forEachST r.args (\a => insertNatMap sc.argMap a.argId a)
+    forEachST r.decls (\(_, id) => consNatMap sc.bfsChildMap r.rgnId id)
+    whenST (r.kind == RgnSwitchArm) $
+      whenJustST r.parent (\p => consNatMap sc.bfsChildMap p r.rgnId))
+  clearSTVec sc.recipes
   clearNatMap sc.vals
   clearSTVec sc.valTrail
   writeSTRef sc.scopeDepth 0
   clearNatMap sc.rgnEntryBB
   clearNatMap sc.rgnPhis
-  let fc0 = MkFnCtx ctx fg fnCC retLlvmTy nodeCap rgnCap sc.nodeMap sc.rgnMap sc.pureByRegion sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis
-  lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn Nothing
+  let fc0 = MkFnCtx ctx fg fnCC cells nodeCap rgnCap sc.nodeMap sc.argMap sc.rgnMap sc.recipes sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis
+  lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn

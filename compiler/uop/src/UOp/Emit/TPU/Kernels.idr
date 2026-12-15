@@ -23,6 +23,7 @@ import UOp.Emit.TPU.Types
 import UOp.Proof.TpuV7
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
+import UOp.Types
 
 %default total
 

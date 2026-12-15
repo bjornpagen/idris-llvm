@@ -20,6 +20,7 @@ modules
   , UOp.Module
   , UOp.Op
   , UOp.Typed
+  , UOp.Switch
   , UOp.Arena
   , UOp.Wire
   , UOp.Contract
@@ -54,13 +55,13 @@ modules
   , UOp.Pass.STTables
   , UOp.Pass.STDbm
   , UOp.Pass.STOctagon
-  , UOp.Pass.STTablesTest
   , UOp.Pass.STOctagonTest
   , UOp.Pass.Layout
   , UOp.Pass.DefuncTypes
   , UOp.Pass.DefuncGraph
   , UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect
+  , UOp.Pass.Suspension
   , UOp.Pass.Defunc
   , UOp.Pass.InlineUtil
   , UOp.Pass.InlineGraph
@@ -103,6 +104,7 @@ modules
   , UOp.Pass.Ordered
   , UOp.Pass.DropSpecTest
   , UOp.Pass.TailLoop
+  , UOp.Pass.Destination
   , UOp.Pass.TailTrmc
   , UOp.Pass.TailTrmcTest
   , UOp.Pass.Tail
@@ -113,12 +115,15 @@ modules
   , UOp.Pass.Counted
   , UOp.Pass.FrameTransform
   , UOp.Pass.FrameCycles
+  , UOp.Pass.FrameCredits
   , UOp.Pass.Pipeline
   , UOp.Pass.TestOpt
   , UOp.Pass.TestInline
   , UOp.Pass.TestPipe
   , UOp.Pass.Test
   , UOp.Emit.Analysis
+  , UOp.Emit.LLVM.PieceLayout
+  , UOp.Emit.LLVM.Release
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.Driver
   , UOp.Emit.CpuMicrokernel

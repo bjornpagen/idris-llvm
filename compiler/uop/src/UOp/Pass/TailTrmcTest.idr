@@ -1,27 +1,12 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Contract & differential `UOp.Eval` verification suite for Generalized TRMC
-||| (`UOp.Pass.TailTrmc` + `UOp.Pass.Tail` + `UOp.Pass.FrameCycles`):
-||| - Binary tree `map_tree` (left-heavy, right-heavy, balanced, + 25 PRNG trees):
-|||   single-fn `lowerTrmcInFn` AND split-worker `runTailPassWithStats` ->
-|||   `runFrameCyclePlanningWithStats` (`verifyFn`, `verifyPerceus`, exact Eval
-|||   parity, 0 leaks, 0 non-tail cycles, zero-alloca `__trmc` worker).
-||| - In-order side-effect preservation (`map_tree_io` stdout trace parity).
-||| - Binary search tree `insert_bst` (mixed hole indices 0 and 2 -> single loop).
-||| - Multi-ctor chains (`topId /= botId`) + sibling non-recursive ctors.
-||| - FBIP `OpReuse` TRMC (unchanged-field bitmask preservation + hole bit clear).
-||| - 4-way mixed switch (base / pure self-tail / unary TRMC / binary TRMC) + idempotence.
-||| - Effectful / aliasing / multi-use negative tests (IO after call, Guard after
-|||   call, unsafe borrow Drop after call, duplicate call use -> rejected).
+||| Destination passing, frame credits and observable effects on trees.
 module UOp.Pass.TailTrmcTest
 
-import Data.Bits
 import Data.List
 import Data.Maybe
-import System
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.Driver
 import UOp.Eval
 import UOp.ExtSym
 import UOp.Module
@@ -29,717 +14,413 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
+import UOp.Pass.ExpandReuse
+import UOp.Pass.FrameCredits
 import UOp.Pass.FrameCycles
 import UOp.Pass.Layout
-import UOp.Pass.Pipeline
-import UOp.Pass.Rewrite
 import UOp.Pass.Tail
+import UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
 
 %default total
+%hide Prelude.count
 
--- 1. Oracle, verifier, builder, and tree-model helpers
+expect : (Eq a, Show a) => String -> a -> a -> Either String ()
+expect label wanted got =
+  if wanted == got then Right ()
+  else Left (label ++ " expected " ++ show wanted ++ ", got " ++ show got)
 
-rn : RegionId -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> RegionNode
-rn = MkRegionNode
+checked : Show e => String -> Either e a -> Either String a
+checked _ (Right x) = Right x
+checked label (Left e) = Left (label ++ " failed with " ++ show e)
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl exp act =
-  if exp == act then Right ("PASS: " ++ lbl)
-  else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show exp ++ "\n  actual:   " ++ show act)
+i64 : Ty
+i64 = TInt W64 Signed
 
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _   (Right x) = Right x
-assertOk lbl (Left e)  = Left ("FAIL: " ++ lbl ++ " -> " ++ show e)
+tree : Ty
+tree = TSum 1
 
-hasResidualNonTailCycle : UIRModule -> Bool
-hasResidualNonTailCycle md =
-  let cg = computeCallGraphSccs md
-  in any (sccHasIntraNonTail cg) cg.sccs
+-- The wrapper is a distinct sum. A hole in it has a different type from its owner.
+trees : List (Nat, List (List Ty))
+trees = [(1, [[], [tree,i64,tree], [tree], [i64,tree], [TSum 2], [tree,tree,TSum 2]]),
+         (2, [[tree], [i64]])]
 
-countOp : Op -> FnGraph -> Nat
-countOp o fg = length (filter (\n => n.op == o) fg.nodes)
+data Tree = Leaf | Node Tree Integer Tree | Skip Tree | Unary Integer Tree
+          | Wrapped Tree | PairWrap Tree Tree Integer
 
-countHoleKind : HoleKind -> FnGraph -> Nat
-countHoleKind hk fg =
-  length (filter (\n => n.instr == InstHole hk) fg.nodes)
+Eq Tree where
+  Leaf == Leaf = True
+  Node a x b == Node p y q = a == p && x == y && b == q
+  Skip a == Skip b = a == b
+  Unary x a == Unary y b = x == y && a == b
+  Wrapped a == Wrapped b = a == b
+  PairWrap a b x == PairWrap p q y = a == p && b == q && x == y
+  _ == _ = False
 
-countHoleField : FnGraph -> Nat
-countHoleField fg =
-  length (filter (\n => case n.instr of InstHole (HoleField _) => True; _ => False) fg.nodes)
+Show Tree where
+  show Leaf = "."
+  show (Node l x r) = "(" ++ show l ++ " " ++ show x ++ " " ++ show r ++ ")"
+  show (Skip t) = "skip " ++ show t
+  show (Unary x t) = "unary " ++ show x ++ " " ++ show t
+  show (Wrapped t) = "wrap " ++ show t
+  show (PairWrap l r x) = "pair " ++ show l ++ " " ++ show r ++ " " ++ show x
 
-findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = go m.fns
+integer : Integer -> Val
+integer x = VBits W64 Signed (maskBits W64 x)
+
+cell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
+cell s c fields h = let (a,h1) = allocCell s c fields h in (VCell a, h1)
+
+encode : Tree -> Heap -> (Val, Heap)
+encode Leaf h = (VAtom 1 0,h)
+encode (Node l x r) h =
+  let (a,h1) = encode l h
+      (b,h2) = encode r h1
+  in cell 1 1 [a,integer x,b] h2
+encode (Skip t) h = let (a,h1) = encode t h in cell 1 2 [a] h1
+encode (Unary x t) h = let (a,h1) = encode t h in cell 1 3 [integer x,a] h1
+encode (Wrapped t) h =
+  let (a,h1) = encode t h
+      (b,h2) = cell 2 0 [a] h1
+  in cell 1 4 [b] h2
+encode (PairWrap l r x) h =
+  let (a,h1) = encode l h
+      (b,h2) = encode r h1
+      (c,h3) = cell 2 1 [integer x] h2
+  in cell 1 5 [a,b,c] h3
+
+resolve : Heap -> Val -> Either String Val
+resolve h (VHole a) = checked "read initialized destination" (peekHole a h)
+resolve _ v = Right v
+
+decode : Nat -> Heap -> Val -> Either String Tree
+decode Z _ _ = Left "cyclic tree"
+decode (S n) h v = do
+  value <- resolve h v
+  case value of
+    VAtom 1 0 => Right Leaf
+    VCell a => case lookup a h.cells of
+      Just (CellLive _ 1 1 [l,VBits W64 Signed x,r]) =>
+        Node <$> decode n h l <*> pure (interpBits W64 Signed x) <*> decode n h r
+      Just (CellLive _ 1 2 [x]) => Skip <$> decode n h x
+      Just (CellLive _ 1 3 [VBits W64 Signed x,r]) =>
+        Unary (interpBits W64 Signed x) <$> decode n h r
+      Just (CellLive _ 1 4 [VCell b]) => case lookup b h.cells of
+        Just (CellLive _ 2 0 [x]) => Wrapped <$> decode n h x
+        _ => Left "missing wrapped subtree"
+      Just (CellLive _ 1 5 [l,r,VCell b]) => case lookup b h.cells of
+        Just (CellLive _ 2 1 [VBits W64 Signed x]) =>
+          PairWrap <$> decode n h l <*> decode n h r <*> pure (interpBits W64 Signed x)
+        _ => Left "missing sibling tag"
+      _ => Left ("invalid tree cell " ++ show a)
+    _ => Left ("invalid tree " ++ show value)
+
+shapes : Bool -> Nat -> List Tree
+shapes _ Z = [Leaf]
+shapes mixed (S k) =
+  let smaller = shapes mixed k
+      nodes = [Node l (cast k - 1) r | l <- smaller, r <- smaller]
+      unary = if mixed then map Skip smaller ++ map (Unary 13) smaller else []
+  in Leaf :: nodes ++ unary
+
+heavy : Bool -> Nat -> Tree
+heavy _ Z = Leaf
+heavy left (S n) = let child = heavy left n in
+  if left then Node child (cast n) Leaf else Node Leaf (cast n) child
+
+full : Nat -> Integer -> Tree
+full Z _ = Leaf
+full (S n) x = Node (full n (2*x)) x (full n (2*x+1))
+
+examples : List Tree
+examples = heavy True 12 :: heavy False 12 :: full 4 1 :: shapes False 3
+
+mapTree : Tree -> Tree
+mapTree (Node l x r) = Node (mapTree l) (x+1) (mapTree r)
+mapTree (Skip t) = mapTree t
+mapTree (Unary x t) = Unary (x+10) (mapTree t)
+mapTree _ = Leaf
+
+wrapTree : Tree -> Tree
+wrapTree (Node l x r) = PairWrap (wrapTree l) (Wrapped (wrapTree r)) x
+wrapTree _ = Leaf
+
+recycledTree : Tree -> Tree
+recycledTree (Node l x r) = Node (recycledTree l) x (Unary x (recycledTree r))
+recycledTree _ = Leaf
+
+inorder : Tree -> String
+inorder (Node l x r) = inorder l ++ show x ++ "," ++ inorder r
+inorder _ = ""
+
+insertKey : Integer -> Tree -> Tree
+insertKey key (Node l x r) =
+  if key < x then Node (insertKey key l) x r
+  else if x < key then Node l x (insertKey key r) else Node l x r
+insertKey key _ = Node Leaf key Leaf
+
+arm : RegionId -> RegionId -> List UOpId -> UOpId -> RegionNode
+arm id parent = MkRegionNode id (Just parent) RgnSwitchArm [] []
+
+ret : UOpId -> RegionId -> UOpId -> UOpNode
+ret u r v = (mkTermNode u r [v] InstReturn).node
+
+switch : UOpId -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> UOpNode
+switch u r v keys other = (mkTermNode u r [v] (InstSwitch keys other)).node
+
+tag : UOpId -> UOpId -> UOpNode
+tag u v = bindNode u (TInt W32 Unsigned) 0 [v] InstTag
+
+field : UOpId -> Ty -> RegionId -> UOpId -> Nat -> Nat -> UOpNode
+field u t r base cid ix = bindNode u t r [base] (InstField 1 cid ix)
+
+node : UOpId -> RegionId -> UOpId -> UOpId -> UOpId -> UOpNode
+node u r l x y = bindNode u (TSum 1) r [l,x,y] (InstCon 1 1 FreshCell)
+
+inc : RegionId -> UOpId -> UOpId -> UOpId -> Integer -> List UOpNode
+inc r x c y n = [recipeNode c r (PKConst (CBits W64 Signed n)), recipeNode y r (PKAlu AluAdd i64 [x,c])]
+
+call : UOpId -> RegionId -> UOpId -> UOpNode
+call u r v = bindNode u tree r [v] (InstCall "walk")
+
+-- A single shared input graph varies only the statements at the recursive cut.
+data Walk = MapNodes | PrintNodes | WrapNodes | Mixed | Recycle Bits64 | RecycleOuter
+          | LateSibling | LateIO | LateGuard | LateDrop | Duplicate
+
+wrapNodes : List UOpNode
+wrapNodes =
+  [call 8 2 5, call 9 2 7, bindNode 10 (TSum 2) 2 [9] (InstCon 2 0 FreshCell),
+   bindNode 11 (TSum 1) 2 [10] (InstCon 1 4 FreshCell),
+   bindNode 12 (TSum 2) 2 [6] (InstCon 2 1 FreshCell),
+   bindNode 13 (TSum 1) 2 [8,11,12] (InstCon 1 5 FreshCell)]
+
+resetInput : List UOpNode
+resetInput =
+  [bindNode 8 TUnit 2 [5] InstDup, bindNode 9 TUnit 2 [7] InstDup,
+   bindNode 10 TReuseTok 2 [0] (InstReset ReleaseFields), call 11 2 5, call 12 2 7]
+
+suffix : Walk -> (List UOpNode, List UOpId, UOpId)
+suffix PrintNodes =
+  (inc 2 6 12 13 1 ++ [call 8 2 5, bindNode 9 TUnit 2 [6] (InstExtCall (BuiltinCall SymIoPutS)),
+    recipeNode 10 2 (PKConst (CStr ",")), bindNode 11 TUnit 2 [10] (InstExtCall (BuiltinCall SymIoPutStr)),
+    call 14 2 7, node 15 2 8 13 14], [8,9,11,14,15],15)
+suffix WrapNodes = (wrapNodes,[8,12,9,10,11,13],13)
+suffix LateSibling = (wrapNodes,[8,9,10,11,12,13],13)
+suffix (Recycle mask) =
+  (resetInput ++ [bindNode 13 (TSum 1) 2 [10,11,6,12] (InstReuse 1 1 (TryReuse mask))],
+   [8,9,10,11,12,13],13)
+suffix RecycleOuter =
+  (resetInput ++ [bindNode 13 (TSum 1) 2 [6,12] (InstCon 1 3 FreshCell),
+   bindNode 14 (TSum 1) 2 [10,11,6,13] (InstReuse 1 1 (TryReuse 2))], [8,9,10,11,12,13,14],14)
+suffix LateIO =
+  ([call 8 2 5, call 9 2 7, bindNode 10 TUnit 2 [6] (InstExtCall (BuiltinCall SymIoPutS)),
+    node 11 2 8 6 9], [8,9,10,11],11)
+suffix LateGuard =
+  ([call 8 2 7, bindNode 9 i64 2 [6] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "walk" 1 1)),
+    node 10 2 5 9 8], [8,9,10],10)
+suffix LateDrop = ([call 8 2 7, bindNode 9 TUnit 2 [0] (InstDrop DropFull), node 10 2 5 6 8], [8,9,10],10)
+suffix Duplicate = ([call 8 2 7, node 9 2 8 6 8], [8,9],9)
+suffix _ = (inc 2 6 9 10 1 ++ [call 8 2 5, call 11 2 7, node 12 2 8 10 11], [8,11,12],12)
+
+walk : Walk -> UIRModule
+walk which =
+  let (ns,spine,out) = suffix which
+      mode = case which of
+        Recycle _ => Owned
+        RecycleOuter => Owned
+        _ => Borrow
+      (extra,leaf) = the (List UOpNode, List UOpId) $ case mode of
+        Owned => ([bindNode 16 TUnit 1 [0] (InstDrop DropFull)], [16])
+        _ => ([], [])
+      (keys,arms,regions) = the (List (Integer,RegionId), List UOpNode, List RegionNode) $ case which of
+        Mixed => ([(1,2),(2,3),(3,4)],
+          [field 17 tree 3 0 2 0, (mkTermNode 18 3 [17] (InstTailCall "walk")).node,
+           field 19 i64 4 0 3 0, field 20 tree 4 0 3 1] ++ inc 4 19 21 22 10 ++
+          [call 23 4 20, bindNode 24 (TSum 1) 4 [22,23] (InstCon 1 3 FreshCell), ret 25 4 24],
+          [arm 3 0 [17] 18, arm 4 0 [19,20,23,24] 25])
+        _ => ([(1,2)], [], [])
+      graph = MkFnGraph "walk" tree 0
+        ([tag 1 0, switch 2 0 1 keys 1, recipeNode 3 1 (PKConst (CAtom 1 0)), ret 4 1 3,
+          field 5 tree 2 0 1 0, field 6 i64 2 0 1 1, field 7 tree 2 0 1 2]
+          ++ extra ++ ns ++ [ret 26 2 out] ++ arms)
+        ([MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 tree mode] [] [1] 2,
+          arm 1 0 leaf 4, arm 2 0 ([5,6,7] ++ spine) 26] ++ regions)
+  in MkUIRModule "walk" trees [] [graph]
+
+-- Retain the unchanged subtree before the recursive call.
+insertTree : UIRModule
+insertTree = MkUIRModule "insert" trees [] [MkFnGraph "insert" tree 0
+  [tag 2 1, switch 3 0 2 [(1,2)] 1,
+   recipeNode 4 1 (PKConst (CAtom 1 0)), node 5 1 4 0 4, ret 6 1 5,
+   field 7 tree 2 1 1 0, field 8 i64 2 1 1 1, field 9 tree 2 1 1 2,
+   recipeNode 10 2 (PKAlu AluSLt TBool [0,8]), switch 11 2 10 [(1,3)] 4,
+   bindNode 12 tree 3 [0,7] (InstCall "insert"), bindNode 13 TUnit 3 [9] InstDup,
+   node 14 3 12 8 9, ret 15 3 14,
+   recipeNode 16 4 (PKAlu AluSLt TBool [8,0]), switch 17 4 16 [(1,5)] 6,
+   bindNode 18 tree 5 [0,9] (InstCall "insert"), bindNode 19 TUnit 5 [7] InstDup,
+   node 20 5 7 8 18, ret 21 5 20,
+   bindNode 22 TUnit 6 [7] InstDup, bindNode 23 TUnit 6 [9] InstDup,
+   node 24 6 7 8 9, ret 25 6 24]
+  [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64 Borrow, MkBlockArg 1 tree Borrow] [] [2] 3,
+   arm 1 0 [5] 6, arm 2 0 [7,8,9] 11, arm 3 2 [13,12,14] 15, arm 4 2 [] 17,
+   arm 5 4 [19,18,20] 21, arm 6 4 [22,23,24] 25]]
+
+entry : UIRModule -> Either String FnGraph
+entry m = maybe (Left "no entry") Right (find (\f => f.fnName == m.entryName) m.fns)
+
+evaluate : UIRModule -> List Val -> Heap -> Either String (Val, Heap)
+evaluate m args h = do
+  f <- entry m
+  case runFn 20000 m.fns f args h of
+    OutReturned v h1 => Right (v,h1)
+    OutFault e _ => Left (show e)
+    OutExited n _ => Left ("exit " ++ show n)
+    OutCrashed e _ _ => Left (show e)
+
+checkTree : String -> UIRModule -> (Tree -> Tree) -> (Tree -> String) -> Tree -> Either String ()
+checkTree label m expected output t = do
+  let (arg,h) = encode t emptyHeap
+  (val,h1) <- evaluate m [arg] h
+  actual <- decode 200 h1 val
+  expect label (expected t) actual
+  let stdout = concatMap (\e => case e of EvStdout s => s; _ => "") (reverse h1.traceRev)
+  expect (label ++ " stdout") (output t) stdout
+  h2 <- checked "drop output" (dropVal DropFull val h1)
+  f <- entry m
+  h3 <- case f.params of
+    [(_,Borrow)] => checked "drop input" (dropVal DropFull arg h2)
+    [(_,Owned)] => Right h2
+    _ => Left "unexpected tree calling convention"
+  expect (label ++ " live cells") 0 h3.liveAllocCount
+
+checkInsert : UIRModule -> Either String ()
+checkInsert m = go [5,2,8,1,3,7,9,4,6,8,2] Leaf (VAtom 1 0) emptyHeap
   where
-    go : List FnGraph -> Either String FnGraph
-    go [] = Left ("missing function " ++ nm)
-    go (fg :: rest) = if fg.fnName == nm then Right fg else go rest
+    go : List Integer -> Tree -> Val -> Heap -> Either String ()
+    go [] _ current h = do
+      done <- checked "drop final tree" (dropVal DropFull current h)
+      expect "insertion live cells" 0 done.liveAllocCount
+    go (k :: ks) expected current h = do
+      (next,h1) <- evaluate m [integer k,current] h
+      h2 <- checked "drop old tree" (dropVal DropFull current h1)
+      actual <- decode 200 h2 next
+      expect "insert" (insertKey k expected) actual
+      go ks actual next h2
 
-evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
-evalFn m fnNm args h = do
-  fg <- findFn fnNm m
-  case runFn 20000 m.fns fg args h of
-    OutReturned v h1 => Right (v, h1)
-    OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
-    OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
-    OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
+count : (UOpNode -> Bool) -> FnGraph -> Nat
+count p g = length (filter p g.nodes)
 
-i64Ty : Ty
-i64Ty = TInt W64 Signed
+holes : HoleKind -> FnGraph -> Nat
+holes k = count (\n => n.instr == InstHole k)
 
-u32Ty : Ty
-u32Ty = TInt W32 Unsigned
+loops : FnGraph -> Nat
+loops g = length (filter (\r => r.kind == RgnLoop) g.regions)
 
-treeTy : Ty
-treeTy = TSum 1
+-- Every suspension must be justified by the credits for this exact graph.
+framed : Nat -> UIRModule -> Either String UIRModule
+framed cycles m = do
+  let layouts = computeLayouts m targetAppleM6
+  linked <- checked "post TRMC" (checkLinked PhPostTRMC noImports m)
+  paid <- checked "destination and credit" (verifySpecializations layouts m linked)
+  (output ** (stats,loans)) <- runFrameCyclePlanningWithStats m layouts paid
+  after <- checked "post frames" (checkLinked PhPostFrames noImports output)
+  _ <- checked "frame ownership" (verifyFrameCredits layouts paid output after loans)
+  let cg = computeCallGraphSccs output
+  expect "frame cycles" cycles stats.frameCyclesFound
+  expect "frame operations" True (stats.frameOpsMarked >= 2 * cycles)
+  expect "residual non-tail cycles" False (any (sccHasIntraNonTail cg) cg.sccs)
+  Right output
 
-wrapTy : Ty
-wrapTy = TSum 2
+lower : UIRModule -> Either String UIRModule
+lower m = do
+  let layouts = computeLayouts m targetAppleM6
+  linked <- checked "post memory" (checkLinked PhPostMemory noImports m)
+  _ <- checked "source ownership" (verifyModulePerceus layouts m linked)
+  let (result, stats) = runTailPassWithStats m layouts
+  expect "one TRMC plan" 1 stats.trmcLoopsLowered
+  Right result
 
--- Sum 1 (Tree): 0=Leaf, 1=Node(l, x, r), 2=Skip(t), 3=Unary(x, r), 4=Wrapped(w), 5=PairWrap(l, w, tag)
--- Sum 2 (Wrap): 0=Box(t), 1=Tag(x)
-treeSums : List (Nat, List (List Ty))
-treeSums =
-  [ (1, [[], [treeTy, i64Ty, treeTy], [treeTy], [i64Ty, treeTy], [wrapTy], [treeTy, treeTy, wrapTy]])
-  , (2, [[treeTy], [i64Ty]])
-  ]
-
-data SpecTree
-  = SLeaf
-  | SNode SpecTree Integer SpecTree
-  | SSkip SpecTree
-  | SUnary Integer SpecTree
-  | SWrap SpecTree
-  | SPairWrap SpecTree SpecTree Integer
-
-Eq SpecTree where
-  SLeaf              == SLeaf              = True
-  SNode l1 x1 r1     == SNode l2 x2 r2     = x1 == x2 && l1 == l2 && r1 == r2
-  SSkip a            == SSkip b            = a == b
-  SUnary x1 r1       == SUnary x2 r2       = x1 == x2 && r1 == r2
-  SWrap a            == SWrap b            = a == b
-  SPairWrap l1 r1 x1 == SPairWrap l2 r2 x2 = x1 == x2 && l1 == l2 && r1 == r2
-  _                  == _                  = False
-
-Show SpecTree where
-  show SLeaf             = "L"
-  show (SNode l x r)     = "N(" ++ show l ++ "," ++ show x ++ "," ++ show r ++ ")"
-  show (SSkip t)         = "S(" ++ show t ++ ")"
-  show (SUnary x r)      = "U(" ++ show x ++ "," ++ show r ++ ")"
-  show (SWrap t)         = "W(" ++ show t ++ ")"
-  show (SPairWrap l r x) = "PW(" ++ show l ++ "," ++ show r ++ "," ++ show x ++ ")"
-
-buildTreeHeap : SpecTree -> Heap -> (Val, Heap)
-buildTreeHeap SLeaf h = (VAtom 1 0, h)
-buildTreeHeap (SNode l x r) h =
-  let (vl, h1) = buildTreeHeap l h
-      (vr, h2) = buildTreeHeap r h1
-      (a, h3)  = allocCell 1 1 [vl, VBits W64 Signed (maskBits W64 x), vr] h2
-  in (VCell a, h3)
-buildTreeHeap (SSkip t) h =
-  let (vt, h1) = buildTreeHeap t h
-      (a, h2)  = allocCell 1 2 [vt] h1
-  in (VCell a, h2)
-buildTreeHeap (SUnary x r) h =
-  let (vr, h1) = buildTreeHeap r h
-      (a, h2)  = allocCell 1 3 [VBits W64 Signed (maskBits W64 x), vr] h1
-  in (VCell a, h2)
-buildTreeHeap (SWrap t) h =
-  let (vt, h1) = buildTreeHeap t h
-      (wa, h2) = allocCell 2 0 [vt] h1
-      (a, h3)  = allocCell 1 4 [VCell wa] h2
-  in (VCell a, h3)
-buildTreeHeap (SPairWrap l r x) h =
-  let (vl, h1) = buildTreeHeap l h
-      (vr, h2) = buildTreeHeap r h1
-      (ta, h3) = allocCell 2 1 [VBits W64 Signed (maskBits W64 x)] h2
-      (a, h4)  = allocCell 1 5 [vl, vr, VCell ta] h3
-  in (VCell a, h4)
-
-resolveHoleOrVal : Heap -> Val -> Either String Val
-resolveHoleOrVal h (VHole ha) = assertOk "peekHole" (peekHole ha h)
-resolveHoleOrVal _ v          = Right v
-
-readTreeVal : Nat -> Heap -> Val -> Either String SpecTree
-readTreeVal Z _ _ = Left "readTreeVal depth exceeded"
-readTreeVal (S _) _ (VAtom 1 0) = Right SLeaf
-readTreeVal (S k) h (VCell a) =
-  case lookup a h.cells of
-    Just (CellLive _ 1 1 [fl, VBits W64 Signed x, fr]) => do
-      vl <- resolveHoleOrVal h fl
-      vr <- resolveHoleOrVal h fr
-      sl <- readTreeVal k h vl
-      sr <- readTreeVal k h vr
-      Right (SNode sl (interpBits W64 Signed x) sr)
-    Just (CellLive _ 1 2 [ft]) => do
-      vt <- resolveHoleOrVal h ft
-      st <- readTreeVal k h vt
-      Right (SSkip st)
-    Just (CellLive _ 1 3 [VBits W64 Signed x, fr]) => do
-      vr <- resolveHoleOrVal h fr
-      sr <- readTreeVal k h vr
-      Right (SUnary (interpBits W64 Signed x) sr)
-    Just (CellLive _ 1 4 [fw]) => do
-      vw <- resolveHoleOrVal h fw
-      case vw of
-        VCell wa => case lookup wa h.cells of
-          Just (CellLive _ 2 0 [ft]) => do
-            vt <- resolveHoleOrVal h ft
-            st <- readTreeVal k h vt
-            Right (SWrap st)
-          _ => Left ("unexpected wrap cell@" ++ show wa)
-        _ => Left ("expected wrap cell, got " ++ show vw)
-    Just (CellLive _ 1 5 [fl, fr, ft]) => do
-      vl <- resolveHoleOrVal h fl
-      vr <- resolveHoleOrVal h fr
-      vt <- resolveHoleOrVal h ft
-      sl <- readTreeVal k h vl
-      sr <- readTreeVal k h vr
-      case vt of
-        VCell ta => case lookup ta h.cells of
-          Just (CellLive _ 2 1 [VBits W64 Signed x]) => Right (SPairWrap sl sr (interpBits W64 Signed x))
-          _ => Left ("unexpected tag cell@" ++ show ta)
-        _ => Left ("expected tag cell, got " ++ show vt)
-    _ => Left ("unexpected tree cell@" ++ show a)
-readTreeVal _ _ v = Left ("unexpected tree val: " ++ show v)
-
--- Deterministic tree shapes & PRNG generator (testing-by-search)
-
-mkLeftHeavy : Nat -> SpecTree
-mkLeftHeavy Z     = SLeaf
-mkLeftHeavy (S k) = SNode (mkLeftHeavy k) (cast (S k)) SLeaf
-
-mkRightHeavy : Nat -> SpecTree
-mkRightHeavy Z     = SLeaf
-mkRightHeavy (S k) = SNode SLeaf (cast (S k)) (mkRightHeavy k)
-
-mkBalanced : Nat -> Integer -> SpecTree
-mkBalanced Z     _ = SLeaf
-mkBalanced (S k) v = SNode (mkBalanced k (2 * v)) v (mkBalanced k (2 * v + 1))
-
-nextSeed : Bits64 -> Bits64
-nextSeed s = s * 6364136223846793005 + 1442695040888963407
-
-genBinTree : Nat -> Bits64 -> (SpecTree, Bits64)
-genBinTree Z     s = (SLeaf, s)
-genBinTree (S d) s =
-  let s1 = nextSeed s
-      k  = prim__and_Bits64 (prim__shr_Bits64 s1 16) 7
-  in if k < 2
-       then (SLeaf, s1)
-       else
-         let val : Integer = cast (prim__and_Bits64 (prim__shr_Bits64 s1 24) 63)
-             (l, s2) = genBinTree d s1
-             (r, s3) = genBinTree d s2
-         in (SNode l val r, s3)
-
-genMixedTree : Nat -> Bits64 -> (SpecTree, Bits64)
-genMixedTree Z     s = (SLeaf, s)
-genMixedTree (S d) s =
-  let s1 = nextSeed s
-      k  = prim__and_Bits64 (prim__shr_Bits64 s1 16) 7
-      val : Integer = cast (prim__and_Bits64 (prim__shr_Bits64 s1 24) 31)
-  in if k == 0 then (SLeaf, s1)
-     else if k == 1 then let (t, s2) = genMixedTree d s1 in (SSkip t, s2)
-     else if k == 2 then let (r, s2) = genMixedTree d s1 in (SUnary val r, s2)
-     else let (l, s2) = genMixedTree d s1
-              (r, s3) = genMixedTree d s2
-          in (SNode l val r, s3)
-
-traceStdout : Heap -> String
-traceStdout h = concatMap (\ev => case ev of EvStdout s => s; _ => "") (reverse h.traceRev)
-
-extCall : BuiltinSym -> Instruction
-extCall bs = InstExtCall (symId bs) (symName bs)
-
-loc0 : Loc
-loc0 = MkLoc "TailTrmcTest.idr" 1 1
-
--- 2. Test fixtures (binary trees, BST, multi-ctor chains, OpReuse, mixed switch, negatives)
-
--- Fixture 1: map_tree(t : Borrow Tree) -> Tree
---   Leaf        => Leaf
---   Node l x r  => Node (map_tree l) (x + 1) (map_tree r)
-mkMapTreeMod : UIRModule
-mkMapTreeMod =
-  let fg = MkFnGraph "map_tree" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        -- Arm 1: Leaf
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        -- Arm 2: Node l x r
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "map_tree")
-        , MkUOpNode 9 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , MkUOpNode 10 0 i64Ty 2 [6, 9] (InstAlu AluAdd)
-        , MkUOpNode 11 0 treeTy 2 [7] (InstCall 0 "map_tree")
-        , MkUOpNode 12 0 treeTy 2 [8, 10, 11] (InstCon 1 1 0)
-        , MkUOpNode 13 0 TUnit 2 [12] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                 2
-        , rn 1 (Just 0) RgnSwitchArm []  []                  4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 11, 12] 13 ]
-  in MkUIRModule "map_tree" treeSums [fg]
-
--- Fixture 2: map_tree_io(t : Borrow Tree) -> Tree
---   Node l x r => let l' = map_tree_io l; _ = putS x; r' = map_tree_io r in Node l' (x + 1) r'
---   (IO BEFORE final self-call: MUST succeed and preserve exact in-order stdout trace!)
-mkMapTreeIoMod : UIRModule
-mkMapTreeIoMod =
-  let fg = MkFnGraph "map_tree_io" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "map_tree_io")
-        , MkUOpNode 9 0 TUnit 2 [6] (extCall SymIoPutS)
-        , MkUOpNode 10 0 TStr 2 [] (InstConst (CStr ","))
-        , MkUOpNode 11 0 TUnit 2 [10] (extCall SymIoPutStr)
-        , MkUOpNode 12 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , MkUOpNode 13 0 i64Ty 2 [6, 12] (InstAlu AluAdd)
-        , MkUOpNode 14 0 treeTy 2 [7] (InstCall 0 "map_tree_io")
-        , MkUOpNode 15 0 treeTy 2 [8, 13, 14] (InstCon 1 1 0)
-        , MkUOpNode 16 0 TUnit 2 [15] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                        2
-        , rn 1 (Just 0) RgnSwitchArm []  []                         4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 9, 11, 14, 15] 16 ]
-  in MkUIRModule "map_tree_io" treeSums [fg]
-
--- Fixture 3: insert_bst(k : i64, t : Borrow Tree) -> Tree
---   Leaf => Node Leaf k Leaf
---   Node l x r => if k < x then Node (insert_bst k l) x r (hole=0)
---                 else if x < k then Node l x (insert_bst k r) (hole=2)
---                 else Node l x r
-mkInsertBstMod : UIRModule
-mkInsertBstMod =
-  let fg = MkFnGraph "insert_bst" [(i64Ty, Borrow), (treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 i64Ty 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 treeTy 0 [] (InstParam 1 Borrow)
-        , MkUOpNode 2 0 u32Ty 0 [1] InstTag
-        , MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1)] 2)
-        -- Arm 1: Leaf -> Node Leaf k Leaf
-        , MkUOpNode 4 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 5 0 treeTy 1 [4, 0, 4] (InstCon 1 1 0)
-        , MkUOpNode 6 0 TUnit 1 [5] InstReturn
-        -- Arm 2: Node l x r
-        , MkUOpNode 7 0 treeTy 2 [1] (InstField 1 1 0)
-        , MkUOpNode 8 0 i64Ty 2 [1] (InstField 1 1 1)
-        , MkUOpNode 9 0 treeTy 2 [1] (InstField 1 1 2)
-        , MkUOpNode 10 0 TBool 2 [0, 8] (InstAlu AluSLt) -- k < x
-        , MkUOpNode 11 0 TUnit 2 [10] (InstSwitch [(1, 3)] 4)
-        -- Arm 3: k < x -> Node (insert_bst k l) x r (holeFieldIdx = 0!)
-        , MkUOpNode 12 0 treeTy 3 [0, 7] (InstCall 0 "insert_bst")
-        , MkUOpNode 13 0 TUnit 3 [9] InstDup -- share unchanged right subtree `r`
-        , MkUOpNode 14 0 treeTy 3 [12, 8, 9] (InstCon 1 1 0)
-        , MkUOpNode 15 0 TUnit 3 [14] InstReturn
-        -- Arm 4: check x < k
-        , MkUOpNode 16 0 TBool 4 [8, 0] (InstAlu AluSLt) -- x < k
-        , MkUOpNode 17 0 TUnit 4 [16] (InstSwitch [(1, 5)] 6)
-        -- Arm 5: x < k -> Node l x (insert_bst k r) (holeFieldIdx = 2!)
-        , MkUOpNode 18 0 treeTy 5 [0, 9] (InstCall 0 "insert_bst")
-        , MkUOpNode 19 0 TUnit 5 [7] InstDup -- share unchanged left subtree `l`
-        , MkUOpNode 20 0 treeTy 5 [7, 8, 18] (InstCon 1 1 0)
-        , MkUOpNode 21 0 TUnit 5 [20] InstReturn
-        -- Arm 6: k == x -> rebuild Node l x r (base exit)
-        , MkUOpNode 22 0 TUnit 6 [7] InstDup
-        , MkUOpNode 23 0 TUnit 6 [9] InstDup
-        , MkUOpNode 24 0 treeTy 6 [7, 8, 9] (InstCon 1 1 0)
-        , MkUOpNode 25 0 TUnit 6 [24] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0, 1] [2]           3
-        , rn 1 (Just 0) RgnSwitchArm []     [5]           6
-        , rn 2 (Just 0) RgnSwitchArm []     [7, 8, 9]     11
-        , rn 3 (Just 2) RgnSwitchArm []     [12, 13, 14]  15
-        , rn 4 (Just 2) RgnSwitchArm []     []            17
-        , rn 5 (Just 4) RgnSwitchArm []     [18, 19, 20]  21
-        , rn 6 (Just 4) RgnSwitchArm []     [22, 23, 24]  25 ]
-  in MkUIRModule "insert_bst" treeSums [fg]
-
--- Fixture 4: Multi-ctor chain (`topId /= botId`) + sibling non-recursive ctor + earlier self-call!
---   Leaf       => Leaf
---   Node l x r => let l' = wrap_chain l
---                     r' = wrap_chain r
---                     b  = Box r'         -- botId (Sum 2, ctor 0)
---                     w  = Wrapped b      -- midId (Sum 1, ctor 4)
---                     t  = Tag x          -- later sibling non-recursive OpCon!
---                 in Node l' x w          -- topId (Sum 1, ctor 1), chain = [b, w, top]
-mkMultiCtorTreeMod : UIRModule
-mkMultiCtorTreeMod =
-  let fg = MkFnGraph "wrap_chain" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "wrap_chain")
-        , MkUOpNode 9 0 treeTy 2 [7] (InstCall 0 "wrap_chain")
-        , MkUOpNode 10 0 wrapTy 2 [9] (InstCon 2 0 0)         -- botId: Box(r')
-        , MkUOpNode 11 0 treeTy 2 [10] (InstCon 1 4 0)        -- midId: Wrapped(Box(r'))
-        , MkUOpNode 12 0 wrapTy 2 [6] (InstCon 2 1 0)         -- sibling non-rec Tag(x) built AFTER midId
-        , MkUOpNode 13 0 treeTy 2 [8, 11, 12] (InstCon 1 5 0) -- topId: PairWrap(l', Wrapped(Box(r')), Tag(x))
-        , MkUOpNode 14 0 TUnit 2 [13] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                        2
-        , rn 1 (Just 0) RgnSwitchArm []  []                         4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 9, 10, 11, 12, 13] 14 ]
-  in MkUIRModule "wrap_chain" treeSums [fg]
-
--- Fixture 5: FBIP `OpReuse` binary tree TRMC (`map_tree_reuse`, post-Perceus with unchangedMask=6: bits 1&2)
---   Owned Tree: `x` (bit 1) is unchanged, `r'` (bit 2) becomes the TRMC hole so mask MUST become `6 & ~4 = 2`!
-mkMapTreeReuseMod : UIRModule
-mkMapTreeReuseMod =
-  let fg = MkFnGraph "map_tree_reuse" [(treeTy, Owned)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Owned)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        -- Arm 1: Leaf (drop owned atom param, return Leaf)
-        , MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
-        , MkUOpNode 4 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 5 0 TUnit 1 [4] InstReturn
-        -- Arm 2: Node l x r -> dup l, dup r, tok = reset t, l' = map l, r' = map r, reuse(mask=6) tok Node(l', x, r')
-        , MkUOpNode 6 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 7 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 8 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 9 0 TUnit 2 [6] InstDup
-        , MkUOpNode 10 0 TUnit 2 [8] InstDup
-        , MkUOpNode 11 0 TReuseTok 2 [0] InstReset
-        , MkUOpNode 12 0 treeTy 2 [6] (InstCall 0 "map_tree_reuse")
-        , MkUOpNode 13 0 treeTy 2 [8] (InstCall 0 "map_tree_reuse")
-        , MkUOpNode 14 0 treeTy 2 [11, 12, 7, 13] (InstReuse 1 1 6) -- bit1 (x) + bit2 (r') set
-        , MkUOpNode 15 0 TUnit 2 [14] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                               2
-        , rn 1 (Just 0) RgnSwitchArm []  [3]                               5
-        , rn 2 (Just 0) RgnSwitchArm []  [6, 7, 8, 9, 10, 11, 12, 13, 14]  15 ]
-  in MkUIRModule "map_tree_reuse" treeSums [fg]
-
--- Fixture 6: 4-way mixed switch (Leaf base, Skip pure self-tail, Unary TRMC, Node binary TRMC)
-mkMixedSwitchMod : UIRModule
-mkMixedSwitchMod =
-  let fg = MkFnGraph "mixed_tree" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1), (2, 2), (3, 3)] 4)
-        -- Arm 1: Leaf -> return Leaf (base case)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        -- Arm 2: Skip t -> pure self-tail call mixed_tree(t)
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 2 0)
-        , MkUOpNode 6 0 TUnit 2 [5] (InstTailCall 0 "mixed_tree")
-        -- Arm 3: Unary x r -> Unary (x + 10) (mixed_tree r) (single-child TRMC, hole=1)
-        , MkUOpNode 7 0 i64Ty 3 [0] (InstField 1 3 0)
-        , MkUOpNode 8 0 treeTy 3 [0] (InstField 1 3 1)
-        , MkUOpNode 9 0 i64Ty 3 [] (InstConst (CBits W64 Signed 10))
-        , MkUOpNode 10 0 i64Ty 3 [7, 9] (InstAlu AluAdd)
-        , MkUOpNode 11 0 treeTy 3 [8] (InstCall 0 "mixed_tree")
-        , MkUOpNode 12 0 treeTy 3 [10, 11] (InstCon 1 3 0)
-        , MkUOpNode 13 0 TUnit 3 [12] InstReturn
-        -- Arm 4: Node l x r -> Node (mixed_tree l) (x + 1) (mixed_tree r) (binary TRMC, hole=2)
-        , MkUOpNode 14 0 treeTy 4 [0] (InstField 1 1 0)
-        , MkUOpNode 15 0 i64Ty 4 [0] (InstField 1 1 1)
-        , MkUOpNode 16 0 treeTy 4 [0] (InstField 1 1 2)
-        , MkUOpNode 17 0 treeTy 4 [14] (InstCall 0 "mixed_tree")
-        , MkUOpNode 18 0 i64Ty 4 [] (InstConst (CBits W64 Signed 1))
-        , MkUOpNode 19 0 i64Ty 4 [15, 18] (InstAlu AluAdd)
-        , MkUOpNode 20 0 treeTy 4 [16] (InstCall 0 "mixed_tree")
-        , MkUOpNode 21 0 treeTy 4 [17, 19, 20] (InstCon 1 1 0)
-        , MkUOpNode 22 0 TUnit 4 [21] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                     2
-        , rn 1 (Just 0) RgnSwitchArm []  []                      4
-        , rn 2 (Just 0) RgnSwitchArm []  [5]                     6
-        , rn 3 (Just 0) RgnSwitchArm []  [7, 8, 11, 12]          13
-        , rn 4 (Just 0) RgnSwitchArm []  [14, 15, 16, 17, 20, 21] 22 ]
-  in MkUIRModule "mixed_tree" treeSums [fg]
-
--- Negative Fixture A: effectful IO call AFTER the recursive call -> MUST NOT TRMC!
-mkNegIoAfterMod : UIRModule
-mkNegIoAfterMod =
-  let fg = MkFnGraph "neg_io_after" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [5] (InstCall 0 "neg_io_after")
-        , MkUOpNode 9 0 treeTy 2 [7] (InstCall 0 "neg_io_after")
-        , MkUOpNode 10 0 TUnit 2 [6] (extCall SymIoPutS) -- EFFECTFUL IO AFTER r'!
-        , MkUOpNode 11 0 treeTy 2 [8, 6, 9] (InstCon 1 1 0)
-        , MkUOpNode 12 0 TUnit 2 [11] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                     2
-        , rn 1 (Just 0) RgnSwitchArm []  []                      4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 9, 10, 11] 12 ]
-  in MkUIRModule "neg_io_after" treeSums [fg]
-
--- Negative Fixture B: OpGuard (may crash) AFTER recursive call -> MUST NOT TRMC!
-mkNegGuardAfterMod : UIRModule
-mkNegGuardAfterMod =
-  let fg = MkFnGraph "neg_guard_after" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [7] (InstCall 0 "neg_guard_after")
-        , MkUOpNode 9 0 i64Ty 2 [6] (InstGuard GuardNonZero CrashDivisionByZero loc0)
-        , MkUOpNode 10 0 treeTy 2 [5, 9, 8] (InstCon 1 1 0)
-        , MkUOpNode 11 0 TUnit 2 [10] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                2
-        , rn 1 (Just 0) RgnSwitchArm []  []                 4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 9, 10] 11 ]
-  in MkUIRModule "neg_guard_after" treeSums [fg]
-
--- Negative Fixture C: Unsafe `OpDrop` of borrowed parent cell AFTER recursive call -> MUST NOT TRMC!
-mkNegUnsafeDropMod : UIRModule
-mkNegUnsafeDropMod =
-  let fg = MkFnGraph "neg_unsafe_drop" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 treeTy 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 7 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 8 0 treeTy 2 [7] (InstCall 0 "neg_unsafe_drop")
-        , MkUOpNode 9 0 TUnit 2 [0] (InstDrop DropFull) -- drops parent of borrowed `7`!
-        , MkUOpNode 10 0 treeTy 2 [5, 6, 8] (InstCon 1 1 0)
-        , MkUOpNode 11 0 TUnit 2 [10] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]                2
-        , rn 1 (Just 0) RgnSwitchArm []  []                 4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8, 9, 10] 11 ]
-  in MkUIRModule "neg_unsafe_drop" treeSums [fg]
-
--- Negative Fixture D: Duplicate use of recursive result `Node r' x r'` -> MUST NOT TRMC!
-mkNegDupUseMod : UIRModule
-mkNegDupUseMod =
-  let fg = MkFnGraph "neg_dup_use" [(treeTy, Borrow)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Borrow)
-        , MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 3 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn
-        , MkUOpNode 5 0 i64Ty 2 [0] (InstField 1 1 1)
-        , MkUOpNode 6 0 treeTy 2 [0] (InstField 1 1 2)
-        , MkUOpNode 7 0 treeTy 2 [6] (InstCall 0 "neg_dup_use")
-        , MkUOpNode 8 0 treeTy 2 [7, 5, 7] (InstCon 1 1 0) -- `7` used TWICE!
-        , MkUOpNode 9 0 TUnit 2 [8] InstReturn
-        ]
-        [ rn 0 Nothing  RgnFnBody    [0] [1]        2
-        , rn 1 (Just 0) RgnSwitchArm []  []         4
-        , rn 2 (Just 0) RgnSwitchArm []  [5, 6, 7, 8] 9 ]
-  in MkUIRModule "neg_dup_use" treeSums [fg]
-
--- 3. Differential oracle helpers
-
-checkTreeParity : String -> UIRModule -> UIRModule -> String -> SpecTree -> Either String ()
-checkTreeParity lbl modPre modPost fnNm tree = do
-  let (inV, h0) = buildTreeHeap tree emptyHeap
-  (vPre,  hPre)  <- evalFn modPre  fnNm [inV] h0
-  (vPost, hPost) <- evalFn modPost fnNm [inV] h0
-  tPre  <- readTreeVal 200 hPre  vPre
-  tPost <- readTreeVal 200 hPost vPost
-  _ <- assertEq (lbl ++ " tree value parity") tPre tPost
-  _ <- assertEq (lbl ++ " stdout trace parity") (traceStdout hPre) (traceStdout hPost)
-  hD1 <- assertOk (lbl ++ " drop post output") (dropVal DropFull vPost hPost)
-  hD2 <- assertOk (lbl ++ " drop post input")  (dropVal DropFull inV   hD1)
-  _ <- assertEq (lbl ++ " 0 heap leaks") 0 hD2.liveAllocCount
-  Right ()
-
-checkRandomTrees : String -> (Nat -> Bits64 -> (SpecTree, Bits64)) ->
-                   UIRModule -> UIRModule -> String -> Nat -> Bits64 -> Either String ()
-checkRandomTrees _ _ _ _ _ Z _ = Right ()
-checkRandomTrees lbl gen modPre modPost fnNm (S k) seed = do
-  let (tr, seed') = gen 5 seed
-  checkTreeParity (lbl ++ "#" ++ show k) modPre modPost fnNm tr
-  checkRandomTrees lbl gen modPre modPost fnNm k seed'
-
--- 4. Full contract & differential suite
+reject : Walk -> Either String ()
+reject kind = do
+  let m = walk kind
+      layouts = computeLayouts m targetAppleM6
+      (_,stats) = runTailPassWithStats m layouts
+  f <- entry m
+  expect "unsafe single destination" True (isNothing (lowerTrmcInFn layouts f))
+  expect "unsafe split destination" 0 stats.trmcLoopsLowered
 
 public export
 runTailTrmcSuite : Either String (List String)
 runTailTrmcSuite = do
-  -- Test 1: Binary tree `map_tree` — BOTH single-fn `lowerTrmcInFn` AND split-worker `runTailPassWithStats` + `FrameCycles`
-  let mMap = mkMapTreeMod
-  let ltMap = computeLayouts mMap targetAppleM6
-  fgMap0 <- findFn "map_tree" mMap
-  -- 1a. Single-fn `lowerTrmcInFn` on binary tree: right call -> OpLoop+OpHole, left call stays intact!
-  fgMapSingle <- case lowerTrmcInFn mMap ltMap fgMap0 of
-                   Just g  => Right g
-                   Nothing => Left "FAIL: lowerTrmcInFn returned Nothing on binary map_tree"
-  let mMapSingle = { fns := [fgMapSingle] } mMap
-  _ <- assertOk "verify map_tree single-fn TRMC (PhPostTRMC)" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mMapSingle)
-  _ <- assertOk "verify map_tree single-fn TRMC (PhPostFrames)" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMapSingle)
-  t1a <- assertEq "map_tree single-fn TRMC: 1 OpLoop, 1 left OpCall kept, right OpCall -> HoleRoot/Fill/Field/Take"
-           [1, 1, 1, 2, 1, 1]
-           [countOp OpLoop fgMapSingle, countOp OpCall fgMapSingle,
-            countHoleKind HoleRoot fgMapSingle, countHoleKind HoleFill fgMapSingle,
-            countHoleField fgMapSingle, countHoleKind HoleTake fgMapSingle]
-  checkTreeParity "map_tree single-fn leaf"        mMap mMapSingle "map_tree" SLeaf
-  checkTreeParity "map_tree single-fn left-heavy"  mMap mMapSingle "map_tree" (mkLeftHeavy 12)
-  checkTreeParity "map_tree single-fn right-heavy" mMap mMapSingle "map_tree" (mkRightHeavy 12)
-  checkTreeParity "map_tree single-fn balanced"    mMap mMapSingle "map_tree" (mkBalanced 4 1)
+  let source = walk MapNodes
+      layouts = computeLayouts source targetAppleM6
+  f <- entry source
+  Just g <- pure (lowerTrmcInFn layouts f) | Nothing => Left "missing single loop"
+  let one = { fns := [g] } source
+  _ <- checked "single loop" (verifyModule PhPostTRMC noImports one)
+  _ <- checked "single loop post frames" (verifyModule PhPostFrames noImports one)
+  expect "single loop, left call and right destination" [1,1,1,2,1,1]
+    [loops g, count (\n => n.op == OpCall) g, holes HoleRoot g, holes HoleFill g,
+     holes (HoleField 2) g, holes HoleTake g]
+  traverse_ (checkTree "single loop" one mapTree (const "")) examples
 
-  -- 1b. Whole-module `runTailPassWithStats` -> `TrmcSplitWorker` (`map_tree` + `map_tree__trmc`)
-  let (mMapTail, stMapTail) = runTailPassWithStats mMap ltMap
-  _ <- assertOk "verify map_tree split-worker (PhPostTRMC)" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mMapTail)
-  _ <- assertOk "verify map_tree split-worker (PhPostFrames)" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMapTail)
-  fgMapE <- findFn "map_tree" mMapTail
-  fgMapW <- findFn "map_tree__trmc" mMapTail
-  t1b <- assertEq "map_tree split-worker: 0 HoleRoot/HoleTake, 1 left OpCall each, musttail __trmc"
-           ([1, 2], [0, 0, 1, 1, 1], [0, 0, 1, 2, 1, 1])
-           ([stMapTail.trmcLoopsLowered, length mMapTail.fns],
-            [countHoleKind HoleRoot fgMapE, countHoleKind HoleTake fgMapE,
-             countOp OpCall fgMapE, countHoleField fgMapE, countOp OpTailCall fgMapE],
-            [countHoleKind HoleRoot fgMapW, countHoleKind HoleTake fgMapW,
-             countOp OpCall fgMapW, countHoleKind HoleFill fgMapW,
-             countHoleField fgMapW, countOp OpTailCall fgMapW])
-  checkTreeParity "map_tree split leaf"        mMap mMapTail "map_tree" SLeaf
-  checkTreeParity "map_tree split left-heavy"  mMap mMapTail "map_tree" (mkLeftHeavy 12)
-  checkTreeParity "map_tree split right-heavy" mMap mMapTail "map_tree" (mkRightHeavy 12)
-  checkTreeParity "map_tree split balanced"    mMap mMapTail "map_tree" (mkBalanced 4 1)
-  checkRandomTrees "map_tree prng" genBinTree  mMap mMapTail "map_tree" 25 0x123456789ABCDEF
+  split <- lower source
+  e <- entry split
+  [w] <- pure (filter (\g => g.fnName /= split.entryName) split.fns)
+    | _ => Left "expected exactly one split worker"
+  for_ [e,w] $ \f => expect "left call retained and right branch transferred" [0,0,1,1,1]
+    [holes HoleRoot f, holes HoleTake f, count (\n => n.op == OpCall) f,
+     holes (HoleField 2) f, count (\n => n.instr == InstTailCall w.fnName) f]
+  expect "two worker exits fill" 2 (holes HoleFill w)
+  traverse_ (checkTree "split" split mapTree (const "")) examples
+  frames <- framed 1 split
+  let calls = count (\n => n.op == OpCall)
+      entries = map (.fnName) split.fns
+      (wrappers, workers) = partition (\g => elem g.fnName entries) frames.fns
+  expect "one sentinel entry per source function" [1,1] (map calls wrappers)
+  expect "all recursive calls framed" 0 (sum (map calls workers))
 
-  -- 1c. `FrameCycles` interaction on `map_tree` + `map_tree__trmc`:
-  --     Left-child non-tail call is frame-stacked (`frameCyclesFound == 1`, 0 non-tail cycles!),
-  --     while right-spine TRMC remains `OpTailCall` to `map_tree__trmc__fr` (zero frames!).
-  (mMapFr, stMapFr) <- runFrameCyclePlanningWithStats mMapTail ltMap
-  _ <- assertOk "verify map_tree post-Frames (PhPostFrames)" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMapFr)
-  fgMapFrE <- findFn "map_tree__fr" mMapFr
-  fgMapFrW <- findFn "map_tree__trmc__fr" mMapFr
-  t1c <- assertEq "map_tree post-Frames: SCC lowered, 0 OpCall in __fr workers, 0 residual non-tail cycles"
-           (1, True, 0, 0, False)
-           (stMapFr.frameCyclesFound, stMapFr.frameOpsMarked >= 2,
-            countOp OpCall fgMapFrE, countOp OpCall fgMapFrW, hasResidualNonTailCycle mMapFr)
+  io <- lower (walk PrintNodes)
+  _ <- framed 1 io
+  traverse_ (checkTree "in-order" io mapTree inorder) examples
 
-  -- Test 2: Side-effect order preservation (`map_tree_io`: IO between left & right calls)
-  let mIo = mkMapTreeIoMod
-  let ltIo = computeLayouts mIo targetAppleM6
-  let (mIoTail, stIo) = runTailPassWithStats mIo ltIo
-  _ <- assertOk "verify map_tree_io post-Tail" (UOp.Pass.Pipeline.verifyModule PhPostFrames mIoTail)
-  checkTreeParity "map_tree_io balanced"    mIo mIoTail "map_tree_io" (mkBalanced 3 1)
-  checkTreeParity "map_tree_io right-heavy" mIo mIoTail "map_tree_io" (mkRightHeavy 8)
-  checkTreeParity "map_tree_io left-heavy"  mIo mIoTail "map_tree_io" (mkLeftHeavy 8)
-  t2 <- assertEq "map_tree_io: TRMC lowered & exact in-order stdout trace preserved" 1 stIo.trmcLoopsLowered
+  insert <- lower insertTree
+  _ <- framed 0 insert
+  bst <- entry insert
+  expect "one loop with left and right destinations" [1,1,1,1,0]
+    [length insert.fns, loops bst, holes (HoleField 0) bst, holes (HoleField 2) bst, count (\n => n.op == OpCall) bst]
+  checkInsert insertTree
+  checkInsert insert
 
-  -- Test 3: Binary search tree `insert_bst` (single-spine multi-branch with hole=0 & hole=2)
-  let mBst = mkInsertBstMod
-  let ltBst = computeLayouts mBst targetAppleM6
-  let (mBstTail, stBst) = runTailPassWithStats mBst ltBst
-  (mBstFr, stBstFr) <- runFrameCyclePlanningWithStats mBstTail ltBst
-  _ <- assertOk "verify insert_bst post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mBstFr)
-  fgBst <- findFn "insert_bst" mBstTail
-  t3a <- assertEq "insert_bst: single-fn TRMC OpLoop (hole=0 & hole=2), 0 OpCall, 0 FrameCycles"
-           [1, 1, 1, 0, 2, 0]
-           [stBst.trmcLoopsLowered, length mBstTail.fns, countOp OpLoop fgBst,
-            countOp OpCall fgBst, countHoleField fgBst, stBstFr.frameCyclesFound]
-  let insertAll : UIRModule -> List Integer -> Either String (SpecTree, Nat)
-      insertAll md ks = go ks (VAtom 1 0) emptyHeap
-        where
-          go : List Integer -> Val -> Heap -> Either String (SpecTree, Nat)
-          go [] cur h = do
-            tr <- readTreeVal 200 h cur
-            h1 <- assertOk "drop bst" (dropVal DropFull cur h)
-            Right (tr, h1.liveAllocCount)
-          go (k :: rest) cur h = do
-            (nxt, h1) <- evalFn md "insert_bst" [VBits W64 Signed (maskBits W64 k), cur] h
-            h2 <- assertOk "drop old bst" (dropVal DropFull cur h1)
-            go rest nxt h2
-  let keys : List Integer = [5, 2, 8, 1, 3, 7, 9, 4, 6, 8, 2]
-  (bstPre,  leaksPre)  <- insertAll mBst     keys
-  (bstPost, leaksPost) <- insertAll mBstTail keys
-  t3b <- assertEq "insert_bst differential Eval parity & 0 leaks" (bstPre, 0, 0) (bstPost, leaksPre, leaksPost)
+  wrapped <- lower (walk WrapNodes)
+  _ <- framed 1 wrapped
+  traverse_ (checkTree "nested constructors" wrapped wrapTree (const "")) examples
 
-  -- Test 4: Multi-ctor chain (`topId /= botId`) + sibling non-recursive ctor + earlier self-call
-  let mChain = mkMultiCtorTreeMod
-  let ltChain = computeLayouts mChain targetAppleM6
-  let (mChainTail, stChain) = runTailPassWithStats mChain ltChain
-  (mChainFr, stChainFr) <- runFrameCyclePlanningWithStats mChainTail ltChain
-  _ <- assertOk "verify wrap_chain post-Tail" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mChainTail)
-  _ <- assertOk "verify wrap_chain post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mChainFr)
-  checkTreeParity "wrap_chain balanced"    mChain mChainTail "wrap_chain" (mkBalanced 3 1)
-  checkTreeParity "wrap_chain right-heavy" mChain mChainTail "wrap_chain" (mkRightHeavy 6)
-  checkTreeParity "wrap_chain left-heavy"  mChain mChainTail "wrap_chain" (mkLeftHeavy 6)
-  t4 <- assertEq "wrap_chain multi-ctor TRMC + FrameCycles: lowered, 0 residual cycles, exact parity"
-          (1, 1, False) (stChain.trmcLoopsLowered, stChainFr.frameCyclesFound, hasResidualNonTailCycle mChainFr)
+  recycled <- lower (walk RecycleOuter)
+  _ <- framed 1 recycled
+  traverse_ (checkTree "recycled parent" recycled recycledTree (const "")) examples
+  expect "split recycled parent" 2 (length recycled.fns)
+  for_ recycled.fns $ \fg => do
+    expect "unchanged scalar preserved" 1 (count (\n => n.instr == InstReuse 1 1 (TryReuse 2)) fg)
+    expect "fresh unary hole" 1 (holes (HoleField 1) fg)
 
-  -- Test 5: FBIP `OpReuse` binary-tree TRMC (unchanged bit 1 kept, hole bit 2 cleared, Perceus + Frames valid!)
-  let mReuse = mkMapTreeReuseMod
-  let ltReuse = computeLayouts mReuse targetAppleM6
-  _ <- assertOk "verify map_tree_reuse input Perceus" (UOp.Pass.Pipeline.verifyModulePerceusStrict PhPostMemory mReuse)
-  let (mReuseTail, stReuse) = runTailPassWithStats mReuse ltReuse
-  _ <- assertOk "verify map_tree_reuse post-Tail (PhPostMemory)" (UOp.Pass.Pipeline.verifyModule PhPostMemory mReuseTail)
-  _ <- assertOk "verify map_tree_reuse post-Tail Perceus" (UOp.Pass.Pipeline.verifyModulePerceusStrict PhPostMemory mReuseTail)
-  fgReuseE <- findFn "map_tree_reuse" mReuseTail
-  fgReuseW <- findFn "map_tree_reuse__trmc" mReuseTail
-  let reuseMasksE = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseE.nodes
-  let reuseMasksW = mapMaybe (\n => case n.instr of InstReuse _ _ m => Just m; _ => Nothing) fgReuseW.nodes
-  (mReuseFr, stReuseFr) <- runFrameCyclePlanningWithStats mReuseTail ltReuse
-  _ <- assertOk "verify map_tree_reuse post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mReuseFr)
-  t5 <- assertEq "map_tree_reuse FBIP TRMC: OpReuse preserved, unchanged mask 6->2, Perceus+Frames PASS, 0 residual cycles"
-          (1, [2], [2], 1, False)
-          (stReuse.trmcLoopsLowered, reuseMasksE, reuseMasksW, stReuseFr.frameCyclesFound, hasResidualNonTailCycle mReuseFr)
-
-  -- Test 6: 4-way mixed switch (base / pure self-tail / unary TRMC / binary TRMC) + idempotence
-  let mMix = mkMixedSwitchMod
-  let ltMix = computeLayouts mMix targetAppleM6
-  let (mMixTail, stMix) = runTailPassWithStats mMix ltMix
-  let (mMixIdem, stMixIdem) = runTailPassWithStats mMixTail ltMix
-  (mMixFr, stMixFr) <- runFrameCyclePlanningWithStats mMixTail ltMix
-  _ <- assertOk "verify mixed_tree post-Tail" (UOp.Pass.Pipeline.verifyModule PhPostTRMC mMixTail)
-  _ <- assertOk "verify mixed_tree post-Frames" (UOp.Pass.Pipeline.verifyModule PhPostFrames mMixFr)
-  checkRandomTrees "mixed_tree prng" genMixedTree mMix mMixTail "mixed_tree" 20 0xCAFEBABE0001
-  t6 <- assertEq "mixed_tree 4-way switch + idempotence + FrameCycles 0 residual cycles"
-          (1, 0, True, 1, False)
-          (stMix.trmcLoopsLowered, stMixIdem.trmcLoopsLowered, mMixTail == mMixIdem,
-           stMixFr.frameCyclesFound, hasResidualNonTailCycle mMixFr)
-
-  -- Test 7: Effectful / unsafe / multi-use negative tests (MUST NOT be turned into TRMC!)
-  let negCheck : String -> UIRModule -> Either String Nat
-      negCheck nm md = do
-        let lt = computeLayouts md targetAppleM6
-        fg <- findFn nm md
-        let singleRes = lowerTrmcInFn md lt fg
-        let (_, st) = runTailPassWithStats md lt
-        _ <- assertEq ("negative " ++ nm ++ " lowerTrmcInFn == Nothing") True (isNothing singleRes)
-        Right st.trmcLoopsLowered
-  nIo    <- negCheck "neg_io_after"    mkNegIoAfterMod
-  nGuard <- negCheck "neg_guard_after" mkNegGuardAfterMod
-  nDrop  <- negCheck "neg_unsafe_drop" mkNegUnsafeDropMod
-  nDup   <- negCheck "neg_dup_use"     mkNegDupUseMod
-  t7 <- assertEq "all 4 negative guards reject TRMC (IO-after, Guard-after, UnsafeDrop, DupUse)"
-          [0, 0, 0, 0] [nIo, nGuard, nDrop, nDup]
-
-  Right [t1a, t1b, t1c, t2, t3a, t3b, t4, t5, t6, t7]
-
-main : IO ()
-main =
-  case runTailTrmcSuite of
-    Left err => do
-      putStrLn err
-      exitFailure
-    Right msgs => do
-      traverse_ putStrLn msgs
-      putStrLn ("ALL " ++ show (length msgs) ++ " GENERALIZED TRMC CHECKS PASSED")
+  mixed <- lower (walk Mixed)
+  _ <- framed 1 mixed
+  let (again, stats) = runTailPassWithStats mixed layouts
+  expect "idempotent destination selection" (True,0) (again == mixed,stats.trmcLoopsLowered)
+  traverse_ (checkTree "mixed arms" mixed mapTree (const "")) (shapes True 3)
+  traverse_ reject [LateIO,LateGuard,LateDrop,Duplicate,LateSibling,Recycle 2]
+  -- The recursive result replaces the right subtree. Only the payload
+  -- is unchanged, even if the allocator happens to return the same address.
+  let valid = walk (Recycle 2)
+      stale = walk (Recycle 6)
+  good <- checked "valid reuse shape" (checkLinked PhPostMemory noImports valid)
+  _ <- checked "valid unchanged scalar" (verifyModulePerceus layouts valid good)
+  shape <- checked "reuse mask shape" (checkLinked PhPostMemory noImports stale)
+  Left (ErrOwnershipInFunction _ (ErrUnverifiedCredit _ _)) <- pure (verifyModulePerceus layouts stale shape)
+    | Left err => Left ("wrong reuse refusal " ++ show err)
+    | Right _ => Left "accepted a replaced subtree as unchanged"
+  Right ["PASS: single loop and split worker destinations", "PASS: frame credits and call cycles",
+         "PASS: in-order IO and exact tree values", "PASS: insertion with two hole indices",
+         "PASS: nested and recycled parents", "PASS: mixed arms and repeated lowering",
+         "PASS: reject observable, duplicated and recycled hole candidates"]

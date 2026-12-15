@@ -1,14 +1,41 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-//! The lowering checks each Data.Buffer range. Payload bytes follow the
-//! count and tag, with no alignment requirement for an individual slice.
+//! A Data.Buffer owns one cell. Its length is fixed at construction and
+//! only the bytes after it are mutable. Lowering checks each range.
 
 use super::Header;
 use crate::strings::{self, Str};
 use core::ptr;
 
+#[repr(C)]
+pub(crate) struct Buffer {
+    header: Header,
+    length: usize,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Buffer, length) == 8);
+    assert!(size_of::<Buffer>() == 16);
+    assert!(align_of::<Buffer>() == 8);
+};
+
 pub(crate) unsafe fn bytes(cell: *mut u8, offset: i64) -> *mut u8 {
-    unsafe { cell.add(size_of::<Header>() + offset as usize) }
+    unsafe { cell.add(size_of::<Buffer>() + offset as usize) }
+}
+
+#[cfg(target_arch = "wasm64")]
+impl Buffer {
+    // The call region has already reserved the complete header and tail.
+    pub(crate) unsafe fn init(cell: *mut Self, source: *const u8, length: usize) {
+        unsafe {
+            cell.write(Self { header: Header { count: 1, info: 0 }, length });
+            ptr::copy_nonoverlapping(source, bytes(cell.cast(), 0), length);
+        }
+    }
+
+    pub(crate) unsafe fn payload<'a>(cell: *const Self) -> &'a [u8] {
+        unsafe { core::slice::from_raw_parts(cell.add(1).cast(), (*cell).length) }
+    }
 }
 
 #[unsafe(no_mangle)]

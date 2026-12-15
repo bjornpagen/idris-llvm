@@ -1,11 +1,10 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed 44-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
+||| Closed 38-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
 ||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
 |||
-||| Every `RolePure` opcode is unconditionally pure, total, non-allocating, and
-||| non-mutable-reading (`OpField` is strictly pure; TRMC holes live under
-||| `OpHole`; `TReuseTok` is minted exclusively by `OpReset`).
+||| Scalar families require a defined operand at admission before interning.
+||| `OpHole` handles TRMC destinations. Only `OpReset` mints `TReuseTok`.
 module UOp.Op
 
 import Data.Bits
@@ -17,18 +16,15 @@ import UOp.Types
 
 %default total
 
-||| Closed 44-op opcode set (hard cap <= 45).
+||| Closed 38-op opcode set (hard cap <= 45).
 public export
 data Op
-  -- Group 1: Values & Pure Scalar (5)
+  -- Group 1: Values & Pure Scalar (4)
   = OpConst
-  | OpParam
   | OpAlu
   | OpCast
   | OpWhere
-  -- Group 2: Structured Regions, Control & Guards (11)
-  | OpJoin
-  | OpLoop
+  -- Group 2: Structured Regions, Control & Guards (7)
   | OpJump
   | OpSwitch
   | OpReturn
@@ -36,8 +32,6 @@ data Op
   | OpTailCall
   | OpGuard
   | OpCrash
-  | OpUnreachable
-  | OpWait
   -- Group 3: ADTs, Closures & Suspensions (7)
   | OpCon
   | OpField
@@ -46,7 +40,7 @@ data Op
   | OpApply
   | OpMemoDelay
   | OpMemoForce
-  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (13)
+  -- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
   | OpArrayBuild
   | OpArrayIndex
   | OpArrayView
@@ -59,7 +53,6 @@ data Op
   | OpExchange
   | OpArrayUpdate
   | OpShuffle
-  | OpAsyncCopy
   -- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
   | OpDup
   | OpDrop
@@ -68,18 +61,15 @@ data Op
   | OpReuse
   | OpHole
   | OpFrameOp
-  -- Group 6: Unified Runtime / Foreign / Shard-Fork Call (1)
+  -- Group 6: Builtin or Rust call (1)
   | OpExtCall
 
 public export
 opCode : Op -> Bits8
 opCode OpConst       = 0
-opCode OpParam       = 1
 opCode OpAlu         = 2
 opCode OpCast        = 3
 opCode OpWhere       = 4
-opCode OpJoin        = 5
-opCode OpLoop        = 6
 opCode OpJump        = 7
 opCode OpSwitch      = 8
 opCode OpReturn      = 9
@@ -87,8 +77,6 @@ opCode OpCall        = 10
 opCode OpTailCall    = 11
 opCode OpGuard       = 12
 opCode OpCrash       = 13
-opCode OpUnreachable = 14
-opCode OpWait        = 15
 opCode OpCon         = 16
 opCode OpField       = 17
 opCode OpTag         = 18
@@ -108,7 +96,6 @@ opCode OpStore       = 31
 opCode OpExchange    = 32
 opCode OpArrayUpdate = 34
 opCode OpShuffle     = 35
-opCode OpAsyncCopy   = 36
 opCode OpDup         = 37
 opCode OpDrop        = 38
 opCode OpIsUnique    = 39
@@ -121,12 +108,9 @@ opCode OpExtCall     = 44
 public export
 opFromCode : Bits8 -> Maybe Op
 opFromCode 0  = Just OpConst
-opFromCode 1  = Just OpParam
 opFromCode 2  = Just OpAlu
 opFromCode 3  = Just OpCast
 opFromCode 4  = Just OpWhere
-opFromCode 5  = Just OpJoin
-opFromCode 6  = Just OpLoop
 opFromCode 7  = Just OpJump
 opFromCode 8  = Just OpSwitch
 opFromCode 9  = Just OpReturn
@@ -134,8 +118,6 @@ opFromCode 10 = Just OpCall
 opFromCode 11 = Just OpTailCall
 opFromCode 12 = Just OpGuard
 opFromCode 13 = Just OpCrash
-opFromCode 14 = Just OpUnreachable
-opFromCode 15 = Just OpWait
 opFromCode 16 = Just OpCon
 opFromCode 17 = Just OpField
 opFromCode 18 = Just OpTag
@@ -155,7 +137,6 @@ opFromCode 31 = Just OpStore
 opFromCode 32 = Just OpExchange
 opFromCode 34 = Just OpArrayUpdate
 opFromCode 35 = Just OpShuffle
-opFromCode 36 = Just OpAsyncCopy
 opFromCode 37 = Just OpDup
 opFromCode 38 = Just OpDrop
 opFromCode 39 = Just OpIsUnique
@@ -173,12 +154,9 @@ Eq Op where
 public export
 opName : Op -> String
 opName OpConst       = "const"
-opName OpParam       = "param"
 opName OpAlu         = "alu"
 opName OpCast        = "cast"
 opName OpWhere       = "where"
-opName OpJoin        = "join"
-opName OpLoop        = "loop"
 opName OpJump        = "jump"
 opName OpSwitch      = "switch"
 opName OpReturn      = "return"
@@ -186,8 +164,6 @@ opName OpCall        = "call"
 opName OpTailCall    = "tail_call"
 opName OpGuard       = "guard"
 opName OpCrash       = "crash"
-opName OpUnreachable = "unreachable"
-opName OpWait        = "wait"
 opName OpCon         = "con"
 opName OpField       = "field"
 opName OpTag         = "tag"
@@ -207,7 +183,6 @@ opName OpStore       = "store"
 opName OpExchange    = "exchange"
 opName OpArrayUpdate = "array_update"
 opName OpShuffle     = "shuffle"
-opName OpAsyncCopy   = "async_copy"
 opName OpDup         = "dup"
 opName OpDrop        = "drop"
 opName OpIsUnique    = "is_unique"
@@ -222,66 +197,22 @@ Show Op where
   show = opName
 
 public export
-parseOpName : String -> Maybe Op
-parseOpName "const"        = Just OpConst
-parseOpName "param"        = Just OpParam
-parseOpName "alu"          = Just OpAlu
-parseOpName "cast"         = Just OpCast
-parseOpName "where"        = Just OpWhere
-parseOpName "join"         = Just OpJoin
-parseOpName "loop"         = Just OpLoop
-parseOpName "jump"         = Just OpJump
-parseOpName "switch"       = Just OpSwitch
-parseOpName "return"       = Just OpReturn
-parseOpName "call"         = Just OpCall
-parseOpName "tail_call"    = Just OpTailCall
-parseOpName "guard"        = Just OpGuard
-parseOpName "crash"        = Just OpCrash
-parseOpName "unreachable"  = Just OpUnreachable
-parseOpName "wait"         = Just OpWait
-parseOpName "con"          = Just OpCon
-parseOpName "field"        = Just OpField
-parseOpName "tag"          = Just OpTag
-parseOpName "lambda"       = Just OpLambda
-parseOpName "apply"        = Just OpApply
-parseOpName "memo_delay"   = Just OpMemoDelay
-parseOpName "memo_force"   = Just OpMemoForce
-parseOpName "array_build"  = Just OpArrayBuild
-parseOpName "array_index"  = Just OpArrayIndex
-parseOpName "array_view"   = Just OpArrayView
-parseOpName "range"        = Just OpRange
-parseOpName "reduce"       = Just OpReduce
-parseOpName "barrier"      = Just OpBarrier
-parseOpName "alloc"        = Just OpAlloc
-parseOpName "load"         = Just OpLoad
-parseOpName "store"        = Just OpStore
-parseOpName "exchange"     = Just OpExchange
-parseOpName "array_update" = Just OpArrayUpdate
-parseOpName "shuffle"      = Just OpShuffle
-parseOpName "async_copy"   = Just OpAsyncCopy
-parseOpName "dup"          = Just OpDup
-parseOpName "drop"         = Just OpDrop
-parseOpName "is_unique"    = Just OpIsUnique
-parseOpName "reset"        = Just OpReset
-parseOpName "reuse"        = Just OpReuse
-parseOpName "hole"         = Just OpHole
-parseOpName "frame_op"     = Just OpFrameOp
-parseOpName "ext_call"     = Just OpExtCall
-parseOpName _              = Nothing
-
-public export
 allOps : List Op
 allOps =
-  [ OpConst, OpParam, OpAlu, OpCast, OpWhere
-  , OpJoin, OpLoop, OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
-  , OpGuard, OpCrash, OpUnreachable, OpWait
+  [ OpConst, OpAlu, OpCast, OpWhere
+  , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
+  , OpGuard, OpCrash
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
   , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
   , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
-  , OpShuffle, OpAsyncCopy
+  , OpShuffle
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
   , OpExtCall
   ]
+
+public export
+parseOpName : String -> Maybe Op
+parseOpName name = find (\o => opName o == name) allOps
 
 -- Exhaustive sub-opcode enums with single-source binary codes and ASCII names
 
@@ -610,7 +541,7 @@ decBoolTrue False = Nothing
 ||| Primitive numeric or boolean scalar elements eligible for SIMD vector ALU
 ||| (`AluSplat`, `AluExtract`, `AluInsert`, `AluZipLo`, `AluZipHi`) and raw
 ||| `TBuffer` byte-buffer loads/stores. Excludes linear capabilities (`TReuseTok`,
-||| `THolePtr`), nested `TVec`, `TUnit`, `THandle`, `TChar`, and heap types.
+||| `THolePtr`), nested `TVec`, `TUnit`, `TChar`, and heap types.
 public export
 data IsPrimScalar : Ty -> Type where
   PSInt   : IsPrimScalar (TInt w s)
@@ -727,6 +658,81 @@ data AluTyping : AluOp -> List Ty -> Ty -> Type where
   ATBin     : AluBinTyping op a b r -> AluTyping op [a, b] r
   ATDiv     : AluDivTyping op a -> AluTyping op [a, a] a
   ATTernary : AluTernaryTyping op a b c r -> AluTyping op [a, b, c] r
+
+||| A successful type derivation already establishes the recipe spine.
+public export
+0 typedArity : AluTyping op args r -> aluArity op = length args
+typedArity (ATUnary AUTNeg) = Refl
+typedArity (ATUnary AUTBitNot) = Refl
+typedArity (ATUnary AUTNot) = Refl
+typedArity (ATUnary AUTFNeg) = Refl
+typedArity (ATUnary AUTSqrt) = Refl
+typedArity (ATUnary AUTSin) = Refl
+typedArity (ATUnary AUTCos) = Refl
+typedArity (ATUnary AUTTan) = Refl
+typedArity (ATUnary AUTASin) = Refl
+typedArity (ATUnary AUTACos) = Refl
+typedArity (ATUnary AUTATan) = Refl
+typedArity (ATUnary AUTExp) = Refl
+typedArity (ATUnary AUTLog) = Refl
+typedArity (ATUnary AUTFloor) = Refl
+typedArity (ATUnary AUTCeil) = Refl
+typedArity (ATUnary AUTRecip) = Refl
+typedArity (ATUnary AUTPopcnt) = Refl
+typedArity (ATUnary AUTClz) = Refl
+typedArity (ATUnary AUTCtz) = Refl
+typedArity (ATUnary AUTBswap) = Refl
+typedArity (ATUnary AUTExp2) = Refl
+typedArity (ATUnary AUTLog2) = Refl
+typedArity (ATUnary AUTRsqrt) = Refl
+typedArity (ATUnary AUTSplat) = Refl
+typedArity (ATBin ABTAdd) = Refl
+typedArity (ATBin ABTSub) = Refl
+typedArity (ATBin ABTMul) = Refl
+typedArity (ATBin ABTAnd) = Refl
+typedArity (ATBin ABTOr) = Refl
+typedArity (ATBin ABTXor) = Refl
+typedArity (ATBin ABTShlS) = Refl
+typedArity (ATBin ABTShlU) = Refl
+typedArity (ATBin ABTShrS) = Refl
+typedArity (ATBin ABTShrU) = Refl
+typedArity (ATBin ABTMin) = Refl
+typedArity (ATBin ABTMinFloat) = Refl
+typedArity (ATBin ABTMax) = Refl
+typedArity (ATBin ABTMaxFloat) = Refl
+typedArity (ATBin ABTRotl) = Refl
+typedArity (ATBin ABTMulHi) = Refl
+typedArity (ATBin ABTFAdd) = Refl
+typedArity (ATBin ABTFSub) = Refl
+typedArity (ATBin ABTFMul) = Refl
+typedArity (ATBin ABTFDiv) = Refl
+typedArity (ATBin ABTFPow) = Refl
+typedArity (ATBin ABTEqInt) = Refl
+typedArity (ATBin ABTEqBool) = Refl
+typedArity (ATBin ABTEqChar) = Refl
+typedArity (ATBin ABTNeInt) = Refl
+typedArity (ATBin ABTNeBool) = Refl
+typedArity (ATBin ABTNeChar) = Refl
+typedArity (ATBin ABTSLt) = Refl
+typedArity (ATBin ABTSLe) = Refl
+typedArity (ATBin ABTULt) = Refl
+typedArity (ATBin ABTULe) = Refl
+typedArity (ATBin ABTFEq) = Refl
+typedArity (ATBin ABTFNe) = Refl
+typedArity (ATBin ABTFLt) = Refl
+typedArity (ATBin ABTFLe) = Refl
+typedArity (ATBin ABTLut4) = Refl
+typedArity (ATBin ABTExtract) = Refl
+typedArity (ATBin ABTZipLo) = Refl
+typedArity (ATBin ABTZipHi) = Refl
+typedArity (ATDiv ADTUDiv) = Refl
+typedArity (ATDiv ADTURem) = Refl
+typedArity (ATDiv ADTEuclidDiv) = Refl
+typedArity (ATDiv ADTEuclidMod) = Refl
+typedArity (ATTernary ATTFma) = Refl
+typedArity (ATTernary ATTLop3) = Refl
+typedArity (ATTernary ATTPrmt) = Refl
+typedArity (ATTernary ATTInsert) = Refl
 
 public export
 decideUnaryInt : (op : AluOp) -> ({w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
@@ -945,6 +951,12 @@ data CastOp
   | CastBitcast | CastNumWiden | CastNumNarrow
 
 public export
+castNeedsFinite : CastOp -> Bool
+castNeedsFinite CastFPToSI = True
+castNeedsFinite CastFPToUI = True
+castNeedsFinite _ = False
+
+public export
 castOpCode : CastOp -> Bits8
 castOpCode CastZExt      = 0
 castOpCode CastSExt      = 1
@@ -993,8 +1005,8 @@ Show CastOp where
   show = castOpName
 
 ||| Strictly typed scalar/numeric casts (single source of truth for `Typed` and `Arena.verifyFn`).
-||| By construction, NO `CastOp` can ever target `TReuseTok`, `THolePtr`, or any
-||| heap-managed type (forging capabilities via cast is unrepresentable).
+||| The only managed result is a fresh BigInt. Conversions cannot forge
+||| a token, hole or alias of another managed input.
 ||| Floating-point conversions admit `IsArithFloat` (`TF16`, `TBF16`, `TF32`, `TF64`),
 ||| matching LLVM `sitofp`/`uitofp`/`fptosi`/`fptoui`/`fpext`/`fptrunc`; packed FP8
 ||| storage bytes (`TF8E4M3`, `TF8E5M2`) convert only via `CastBitcast`.
@@ -1019,6 +1031,7 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
   CTNumWidenFloat  : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank a < floatRank b = True} ->
                      CastTyping CastNumWiden a b
+  CTIntChar        : CastTyping CastNumNarrow (TInt w s) TChar
   CTNumNarrow      : CastTyping CastNumNarrow TBig (TInt w s)
   CTNumNarrowFloat : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank b < floatRank a = True} ->
@@ -1044,7 +1057,6 @@ decideBitcast (TInt W8 _) TF8E5M2 = Just BitcastI8F8E5M2
 decideBitcast TF8E5M2 (TInt W8 _) = Just BitcastF8E5M2I8
 decideBitcast (TInt W8 _) (TPacked4 _) = Just BitcastI8Packed4
 decideBitcast (TPacked4 _) (TInt W8 _) = Just BitcastPacked4I8
-decideBitcast (TInt W32 Unsigned) TChar = Just BitcastU32Char
 decideBitcast TChar (TInt W32 Unsigned) = Just BitcastCharU32
 decideBitcast _ _ = Nothing
 
@@ -1105,6 +1117,11 @@ decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
 decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
 decideBigDst _            _          = Nothing
 
+public export
+decideCharDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TChar)
+decideCharDst CastNumNarrow (TInt _ _) = Just CTIntChar
+decideCharDst _ _ = Nothing
+
 ||| Single-source decision procedure for `CastTyping`.
 ||| Dispatches on the destination type first so capability types (`TReuseTok`,
 ||| `THolePtr _`) reject every cast in one definitional step (`Refl`).
@@ -1118,7 +1135,7 @@ decideCastTyping cop a TBF16        = decideArithFloatDst AFBF16 cop a
 decideCastTyping cop a TF8E4M3      = decideBitcastOnly cop a TF8E4M3
 decideCastTyping cop a TF8E5M2      = decideBitcastOnly cop a TF8E5M2
 decideCastTyping cop a (TPacked4 k) = decideBitcastOnly cop a (TPacked4 k)
-decideCastTyping cop a TChar        = decideBitcastOnly cop a TChar
+decideCastTyping cop a TChar        = decideCharDst cop a
 decideCastTyping cop a TBig         = decideBigDst cop a
 decideCastTyping _   _ _            = Nothing
 
@@ -1137,8 +1154,7 @@ data GuardKind
   | GuardNonEmpty
   | GuardFinite
   | GuardFitsByte
-  | GuardHoldsString
-  | GuardDistinctBuf
+  | GuardTag
 
 public export
 guardKindCode : GuardKind -> Bits8
@@ -1148,8 +1164,7 @@ guardKindCode GuardInRange     = 2
 guardKindCode GuardNonEmpty    = 3
 guardKindCode GuardFinite      = 4
 guardKindCode GuardFitsByte    = 5
-guardKindCode GuardHoldsString = 6
-guardKindCode GuardDistinctBuf = 7
+guardKindCode GuardTag         = 8
 
 public export
 guardKindFromCode : Bits8 -> Maybe GuardKind
@@ -1159,8 +1174,7 @@ guardKindFromCode 2 = Just GuardInRange
 guardKindFromCode 3 = Just GuardNonEmpty
 guardKindFromCode 4 = Just GuardFinite
 guardKindFromCode 5 = Just GuardFitsByte
-guardKindFromCode 6 = Just GuardHoldsString
-guardKindFromCode 7 = Just GuardDistinctBuf
+guardKindFromCode 8 = Just GuardTag
 guardKindFromCode _ = Nothing
 
 public export
@@ -1175,8 +1189,7 @@ guardKindName GuardInRange     = "in_range"
 guardKindName GuardNonEmpty    = "nonempty"
 guardKindName GuardFinite      = "finite"
 guardKindName GuardFitsByte    = "fits_byte"
-guardKindName GuardHoldsString = "holds_str"
-guardKindName GuardDistinctBuf = "distinct_buf"
+guardKindName GuardTag         = "tag"
 
 public export
 Show GuardKind where
@@ -1193,33 +1206,32 @@ data GuardCondition a
   | NonEmptyString
   | FiniteDouble
   | FitsByte
-  | HoldsString a a
-  | DistinctFrom a
+  | MatchesTag a
 
 public export
-guardCondition : GuardKind -> List a -> Maybe (a, GuardCondition a)
-guardCondition GuardNonZero     [x]             = Just (x, NonZeroInt)
-guardCondition GuardInBounds    [i, len]        = Just (i, SignedIndexBelow len)
-guardCondition GuardInRange     [off, cnt, sz]  = Just (off, SignedSliceWithin cnt sz)
-guardCondition GuardNonEmpty    [s]             = Just (s, NonEmptyString)
-guardCondition GuardFinite      [x]             = Just (x, FiniteDouble)
-guardCondition GuardFitsByte    [x]             = Just (x, FitsByte)
-guardCondition GuardHoldsString [buf, off, len] = Just (buf, HoldsString off len)
-guardCondition GuardDistinctBuf [x, y]          = Just (x, DistinctFrom y)
+guardArity : GuardKind -> Nat
+guardArity GuardInBounds = 2
+guardArity GuardInRange = 3
+guardArity GuardTag = 2
+guardArity _ = 1
+
+public export
+record GuardView (a : Type) (0 kind : GuardKind) (0 xs : List a) where
+  constructor Guarded
+  subject : a
+  condition : GuardCondition a
+  0 exact : guardArity kind = length xs
+
+public export
+guardCondition : (k : GuardKind) -> (xs : List a) -> Maybe (GuardView a k xs)
+guardCondition GuardNonZero     [x]             = Just (Guarded x NonZeroInt Refl)
+guardCondition GuardInBounds    [i, len]        = Just (Guarded i (SignedIndexBelow len) Refl)
+guardCondition GuardInRange     [off, cnt, sz]  = Just (Guarded off (SignedSliceWithin cnt sz) Refl)
+guardCondition GuardNonEmpty    [s]             = Just (Guarded s NonEmptyString Refl)
+guardCondition GuardFinite      [x]             = Just (Guarded x FiniteDouble Refl)
+guardCondition GuardFitsByte    [x]             = Just (Guarded x FitsByte Refl)
+guardCondition GuardTag         [t, expected]   = Just (Guarded t (MatchesTag expected) Refl)
 guardCondition _ _ = Nothing
-
-public export
-guardTypesOk : GuardKind -> List Ty -> Ty -> Bool
-guardTypesOk g ts result = case (guardCondition g ts, result) of
-  (Just (TInt w s, NonZeroInt), TInt w' s') => w == w' && s == s'
-  (Just (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed)), TInt W64 Signed) => True
-  (Just (TStr, NonEmptyString), TStr) => True
-  (Just (TF64, FiniteDouble), TF64) => True
-  (Just (TInt W64 Signed, FitsByte), TInt W64 Signed) => True
-  (Just (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed)), TBuffer) => True
-  (Just (TBuffer, DistinctFrom TBuffer), TBuffer) => True
-  _ => False
 
 public export
 data CrashCause
@@ -1236,6 +1248,60 @@ data CrashCause
   | CrashExitStatusOutOfRange
   | CrashPremiseFalse
   | CrashUserMessage
+
+-- Direct crashes have exactly zero or one operand. A failed guard can
+-- report its first input, but never its other bounds or backing values.
+public export
+data CrashPayload a = BareCrash CrashCause | UserMessage a | ExitStatus a
+
+public export
+guardFailure : CrashCause -> a -> CrashPayload a
+guardFailure CrashUserMessage v = UserMessage v
+guardFailure CrashExitStatusOutOfRange v = ExitStatus v
+guardFailure cause _ = BareCrash cause
+
+public export
+crashPayload : CrashCause -> List a -> Maybe (CrashPayload a)
+crashPayload cause [] = Just (BareCrash cause)
+crashPayload cause [v] = case guardFailure cause v of
+  BareCrash _ => Nothing
+  payload => Just payload
+crashPayload _ _ = Nothing
+
+public export
+payloadOk : CrashPayload Ty -> Bool
+payloadOk (BareCrash _) = True
+payloadOk (UserMessage ty) = ty == TStr
+payloadOk (ExitStatus ty) = ty == TInt W64 Signed
+
+public export
+crashTypesOk : CrashCause -> List Ty -> Bool
+crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
+
+public export
+guardTyping : (k : GuardKind) -> CrashCause -> (ts : List Ty) -> Ty -> Maybe (GuardView Ty k ts)
+guardTyping k cause ts result = do
+  guard (payloadOk (guardFailure cause result))
+  view <- guardCondition k ts
+  guard $ case (view.subject, view.condition, result) of
+    (TInt w s, NonZeroInt, TInt w' s') => w == w' && s == s'
+    (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed), TInt W64 Signed) => True
+    (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed), TInt W64 Signed) => True
+    (TStr, NonEmptyString, TStr) => True
+    (TF64, FiniteDouble, TF64) => True
+    (TInt W64 Signed, FitsByte, TInt W64 Signed) => True
+    (TInt W32 Unsigned, MatchesTag (TInt W32 Unsigned), TInt W32 Unsigned) => True
+    _ => False
+  Just view
+
+public export
+guardTypesOk : GuardKind -> CrashCause -> List Ty -> Ty -> Bool
+guardTypesOk g cause ts t = isJust (guardTyping g cause ts t)
+
+public export
+0 guardWidth : (view : Maybe (GuardView a k xs)) -> isJust view = True -> guardArity k = length xs
+guardWidth (Just view) _ = view.exact
+guardWidth Nothing Refl impossible
 
 public export
 crashCauseCode : CrashCause -> Bits8
@@ -1295,29 +1361,6 @@ Show CrashCause where
   show = crashCauseName
 
 -- Remaining closed sub-enums (single-source codes & names)
-
-public export
-data MemoMode = MemoShared | MemoConsume
-
-public export
-memoModeCode : MemoMode -> Bits8
-memoModeCode MemoShared  = 0
-memoModeCode MemoConsume = 1
-
-public export
-memoModeFromCode : Bits8 -> Maybe MemoMode
-memoModeFromCode 0 = Just MemoShared
-memoModeFromCode 1 = Just MemoConsume
-memoModeFromCode _ = Nothing
-
-public export
-Eq MemoMode where
-  a == b = memoModeCode a == memoModeCode b
-
-public export
-memoModeName : MemoMode -> String
-memoModeName MemoShared  = "shared"
-memoModeName MemoConsume = "consume"
 
 public export
 data AxisKind
@@ -1390,50 +1433,61 @@ decideReduceTyping AcOr  TBool = Just ReduceOr
 decideReduceTyping AcXor TBool = Just ReduceXor
 decideReduceTyping _ _ = Nothing
 
--- Canonical zero-collision Bits16 NodeFlags arithmetic permission constants.
--- Each bit grants one orthogonal relaxation; none implies another.
-
-||| Node flag bit 9 (`512`): FMA contraction ONLY.
-||| Does NOT authorize reduction reassociation, hardware MMA, group-scale
-||| factoring, approximate math, or accumulator widening.
+||| Only a fresh allocation can contain destinations. A zero mask has
+||| exactly one dynamic representation, so a closed cell needs no mask.
 public export
-nfFpContractFlag : Bits16
-nfFpContractFlag = 512
+data Formation : Type where
+  FreshCell : Formation
+  StaticCell : Formation
+  OpenFields : (bits : Bits64) -> (0 nonempty : (bits == 0) = False) -> Formation
 
-||| Node flag bit 12 (`4096`): associative reduction reordering ONLY.
-||| Does NOT authorize FMA contraction, hardware MMA, group-scale factoring,
-||| approximate math, or accumulator widening.
 public export
-nfReduceReassocFlag : Bits16
-nfReduceReassocFlag = 4096
+formation : Bits64 -> Formation
+formation bits with (bits == 0) proof isEmpty
+  _ | True = FreshCell
+  _ | False = OpenFields bits isEmpty
 
-||| Combined node flag (`512 .|. 4096 = 4608`): explicit FMA contraction and
-||| associative reduction reordering authorizing hardware MMA matching the
-||| exact declared `accTy`.
 public export
-nfRelaxedMmaFlag : Bits16
-nfRelaxedMmaFlag = nfFpContractFlag .|. nfReduceReassocFlag
+holeMask : Formation -> Bits64
+holeMask (OpenFields bits _) = bits
+holeMask _ = 0
 
-||| Node flag bit 13 (`8192`): explicit group-scale factoring permission.
 public export
-nfScaleFactorFlag : Bits16
-nfScaleFactorFlag = 8192
+Eq Formation where
+  FreshCell == FreshCell = True
+  StaticCell == StaticCell = True
+  OpenFields a _ == OpenFields b _ = a == b
+  _ == _ = False
 
-||| Node flag bit 14 (`16384`): explicit approximate transcendentals and
-||| online rescaling permission.
+||| A nullable reset can allocate instead. Once a token is known to be
+||| present, only the same constructor can preserve any stored fields.
 public export
-nfApproxMathFlag : Bits16
-nfApproxMathFlag = 16384
+data ReusePlan = TryReuse Bits64 | RetagCell | SameCtor Bits64
 
-||| Node flag bit 15 (`32768`): explicit `TF16 -> TF32` accumulator widening
-||| permission.
 public export
-nfAllowAccWidenFlag : Bits16
-nfAllowAccWidenFlag = 32768
+reuseMask : ReusePlan -> Bits64
+reuseMask (TryReuse bits) = bits
+reuseMask RetagCell = 0
+reuseMask (SameCtor bits) = bits
 
-||| Normalized floating-point arithmetic permission contract parsed once from
-||| `UOpNode.flags` (`Bits16`) at the graph boundary. Every permission bit is
-||| independent; hardware MMA requires both `allowFma` and `allowReassoc`.
+public export
+needsToken : ReusePlan -> Bool
+needsToken (TryReuse _) = False
+needsToken _ = True
+
+public export
+keepsTag : ReusePlan -> Bool
+keepsTag (SameCtor _) = True
+keepsTag _ = False
+
+public export
+Eq ReusePlan where
+  TryReuse a == TryReuse b = a == b
+  RetagCell == RetagCell = True
+  SameCtor a == SameCtor b = a == b
+  _ == _ = False
+
+||| Each relaxation is independent. MMA needs both contraction and reassociation.
 public export
 record FpContract where
   constructor MkFpContract
@@ -1454,25 +1508,6 @@ Eq FpContract where
 public export
 fpContractStrict : FpContract
 fpContractStrict = MkFpContract False False False False False
-
-public export
-encodeFpContract : FpContract -> Bits16
-encodeFpContract c =
-  (if c.allowFma then nfFpContractFlag else 0) .|.
-  (if c.allowReassoc then nfReduceReassocFlag else 0) .|.
-  (if c.allowScaleFactor then nfScaleFactorFlag else 0) .|.
-  (if c.allowApproxMath then nfApproxMathFlag else 0) .|.
-  (if c.allowAccWiden then nfAllowAccWidenFlag else 0)
-
-public export
-parseFpContract : Bits16 -> FpContract
-parseFpContract flags =
-  MkFpContract
-    ((flags .&. nfFpContractFlag) /= 0)
-    ((flags .&. nfReduceReassocFlag) /= 0)
-    ((flags .&. nfScaleFactorFlag) /= 0)
-    ((flags .&. nfApproxMathFlag) /= 0)
-    ((flags .&. nfAllowAccWidenFlag) /= 0)
 
 public export
 fpContractAllowsMma : FpContract -> Bool
@@ -1563,11 +1598,10 @@ integerIdentity AcOr  = NoBits
 integerIdentity AcXor = NoBits
 
 export
-foldPermission : ScalarStep -> Bits16 -> FoldPermission
-foldPermission (MkScalarStep ac (TInt _ _) _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
-foldPermission (MkScalarStep ac TBool _) flags = PaddedTree (parseFpContract flags) (integerIdentity ac)
-foldPermission (MkScalarStep ac _ _) flags =
-  let c = parseFpContract flags in
+foldPermission : ScalarStep -> FpContract -> FoldPermission
+foldPermission (MkScalarStep ac (TInt _ _) _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac TBool _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac _ _) c =
   if c.allowReassoc then case ac of
     AcAdd => PaddedTree c NegativeZero
     AcMul => PaddedTree c MulOne
@@ -1612,8 +1646,8 @@ acOpName AcXor = "xor"
 public export
 data AllocKind
   = AllocHeapUncounted | AllocHeapObject | AllocBuffer
-  | AllocIORef | AllocIOArray | AllocArena | AllocLocal
-  | AllocShared | AllocPeer
+  | AllocIORef | AllocArena | AllocLocal
+  | AllocShared | AllocPeer | AllocBuilder | AllocCaf
 
 public export
 allocKindCode : AllocKind -> Bits8
@@ -1621,11 +1655,12 @@ allocKindCode AllocHeapUncounted = 0
 allocKindCode AllocHeapObject    = 1
 allocKindCode AllocBuffer        = 2
 allocKindCode AllocIORef         = 3
-allocKindCode AllocIOArray       = 4
 allocKindCode AllocArena         = 5
 allocKindCode AllocLocal         = 6
 allocKindCode AllocShared        = 7
 allocKindCode AllocPeer          = 8
+allocKindCode AllocBuilder       = 9
+allocKindCode AllocCaf           = 10
 
 public export
 allocKindFromCode : Bits8 -> Maybe AllocKind
@@ -1633,11 +1668,12 @@ allocKindFromCode 0 = Just AllocHeapUncounted
 allocKindFromCode 1 = Just AllocHeapObject
 allocKindFromCode 2 = Just AllocBuffer
 allocKindFromCode 3 = Just AllocIORef
-allocKindFromCode 4 = Just AllocIOArray
 allocKindFromCode 5 = Just AllocArena
 allocKindFromCode 6 = Just AllocLocal
 allocKindFromCode 7 = Just AllocShared
 allocKindFromCode 8 = Just AllocPeer
+allocKindFromCode 9 = Just AllocBuilder
+allocKindFromCode 10 = Just AllocCaf
 allocKindFromCode _ = Nothing
 
 public export
@@ -1650,13 +1686,97 @@ allocKindName AllocHeapUncounted = "heap_raw"
 allocKindName AllocHeapObject    = "heap_obj"
 allocKindName AllocBuffer        = "buffer"
 allocKindName AllocIORef         = "ioref"
-allocKindName AllocIOArray       = "ioarr"
 allocKindName AllocArena         = "arena"
 allocKindName AllocLocal         = "local"
 allocKindName AllocShared        = "shared"
 allocKindName AllocPeer          = "peer"
+allocKindName AllocBuilder       = "builder"
+allocKindName AllocCaf           = "caf"
 
--- Hardware-aligned Shuffle, AsyncCopy, CacheHint, and MemScope sub-enums
+-- An exchange moves the sole owner. A read or a retaining write must
+-- allow the caller and the slot to own the same value simultaneously.
+public export
+data SlotTransfer = MoveSlot | RetainSlot
+
+-- A slot cannot outlive a transient hole or reuse token. A counted array
+-- owns its elements independently of how its address is passed around.
+public export
+slotElementOk : SlotTransfer -> Ty -> Bool
+slotElementOk _ TReuseTok = False
+slotElementOk _ (THolePtr _) = False
+slotElementOk _ (TIORef t) = slotElementOk RetainSlot t
+slotElementOk _ (TArray _ t) = slotElementOk MoveSlot t
+slotElementOk _ (TLArray _ t) = slotElementOk MoveSlot t
+slotElementOk _ (TIOArray t) = slotElementOk MoveSlot t
+slotElementOk _ (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+slotElementOk mode (TProd ts) = fields ts
+  where
+    fields : List Ty -> Bool
+    fields [] = True
+    fields (t :: rest) = slotElementOk mode t && fields rest
+slotElementOk MoveSlot _ = True
+slotElementOk RetainSlot t = not (isStrictlyLinearTy t)
+
+-- A count alone can create only zero-initialized plain data. Handles,
+-- managed owners and transient capabilities require a real producer.
+public export
+zeroSlotTy : Ty -> Bool
+zeroSlotTy TUnit = True
+zeroSlotTy TChar = True
+zeroSlotTy TF8E4M3 = True
+zeroSlotTy TF8E5M2 = True
+zeroSlotTy (TPacked4 _) = True
+zeroSlotTy t@(TVec _ _) = slotElementOk MoveSlot t
+zeroSlotTy t = isPrimScalarTy t
+
+-- All other arrays publish only after one value per coordinate has
+-- moved into place. Mutable indexing has a single signed coordinate.
+public export
+arrayBuildOutput : Ty -> Maybe (Nat, Ty)
+arrayBuildOutput (TArray rank t) = guard (slotElementOk MoveSlot t) $> (rank, t)
+arrayBuildOutput (TIOArray t) = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput (TLArray 1 t) = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput _ = Nothing
+
+-- Derive the exact telescope from the result. The typed constructor can
+-- use it directly, without reducing the runtime equality decision on Ty.
+public export
+allocArity : AllocKind -> Nat
+allocArity kind = if kind == AllocBuilder then 0 else 1
+
+public export
+allocationOperand : AllocKind -> Ty -> Maybe Ty
+allocationOperand AllocBuilder _ = Nothing
+allocationOperand AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> t
+allocationOperand AllocCaf (TIORef t@(TSum _)) = Just t
+allocationOperand AllocBuffer TBuffer = Just (TInt W64 Signed)
+allocationOperand AllocIORef _ = Nothing
+allocationOperand AllocCaf _ = Nothing
+allocationOperand AllocBuffer _ = Nothing
+allocationOperand _ (TLArray _ t) = guard (zeroSlotTy t) $> TInt W64 Signed
+allocationOperand _ _ = Nothing
+
+public export
+allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
+allocationInputs kind ty = if kind == AllocBuilder then guard (ty == TBuilder) $> []
+                           else map (\t => [t]) (allocationOperand kind ty)
+
+public export
+0 allocationWidth : (kind : AllocKind) -> (ty : Ty) -> allocationInputs kind ty = Just ts ->
+                    allocArity kind = length ts
+allocationWidth kind ty ok with (kind == AllocBuilder)
+  _ | True with (ty == TBuilder)
+    _ | True = case ok of Refl => Refl
+    _ | False = case ok of Refl impossible
+  _ | False with (allocationOperand kind ty)
+    _ | Just _ = case ok of Refl => Refl
+    _ | Nothing = case ok of Refl impossible
+
+public export
+allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
+allocTypesOk kind args result = allocationInputs kind result == Just args
+
+-- Hardware-aligned Shuffle, CacheHint, and MemScope sub-enums
 
 public export
 data ShuffleMode
@@ -1694,43 +1814,6 @@ shuffleModeName ShflBroadcast = "broadcast"
 public export
 Show ShuffleMode where
   show = shuffleModeName
-
-public export
-data AsyncCopyKind
-  = CopyGlobalToShared | CopyTma2D | CopyVmemDma | CopyIciSend | CopyPeerStore
-
-public export
-asyncCopyKindCode : AsyncCopyKind -> Bits8
-asyncCopyKindCode CopyGlobalToShared = 0
-asyncCopyKindCode CopyTma2D          = 1
-asyncCopyKindCode CopyVmemDma        = 2
-asyncCopyKindCode CopyIciSend        = 3
-asyncCopyKindCode CopyPeerStore      = 4
-
-public export
-asyncCopyKindFromCode : Bits8 -> Maybe AsyncCopyKind
-asyncCopyKindFromCode 0 = Just CopyGlobalToShared
-asyncCopyKindFromCode 1 = Just CopyTma2D
-asyncCopyKindFromCode 2 = Just CopyVmemDma
-asyncCopyKindFromCode 3 = Just CopyIciSend
-asyncCopyKindFromCode 4 = Just CopyPeerStore
-asyncCopyKindFromCode _ = Nothing
-
-public export
-Eq AsyncCopyKind where
-  a == b = asyncCopyKindCode a == asyncCopyKindCode b
-
-public export
-asyncCopyKindName : AsyncCopyKind -> String
-asyncCopyKindName CopyGlobalToShared = "g2s"
-asyncCopyKindName CopyTma2D          = "tma2d"
-asyncCopyKindName CopyVmemDma        = "vmem_dma"
-asyncCopyKindName CopyIciSend        = "ici_send"
-asyncCopyKindName CopyPeerStore      = "peer_store"
-
-public export
-Show AsyncCopyKind where
-  show = asyncCopyKindName
 
 public export
 data CacheHint = CacheDefault | CacheStreaming | CachePersist
@@ -1798,54 +1881,73 @@ public export
 Show MemScope where
   show = memScopeName
 
+-- The immutable extent precedes the payload on these mutable objects.
 public export
-data LoadMode = LoadBorrow | LoadMaybeCell | LoadUnalignedBytes
+hasStoredExtent : Ty -> Bool
+hasStoredExtent TBuffer = True
+hasStoredExtent (TIOArray _) = True
+hasStoredExtent _ = False
+
+-- The address determines whether an index is present and what it counts.
+-- Byte offsets have no element alignment, even for a word-sized primitive.
+public export
+data BufferAddress a = RefCell a | ExtentOf a | LinearSlot a a | IOSlot a a | ByteOffset a a
 
 public export
-loadModeCode : LoadMode -> Bits8
-loadModeCode LoadBorrow         = 0
-loadModeCode LoadMaybeCell      = 1
-loadModeCode LoadUnalignedBytes = 2
+data BufferAction a = ReadCell | WriteCell a | ExchangeCell MemScope CacheHint a
+
+export
+record BufferAccess (a : Type) where
+  constructor Access
+  location : BufferAddress a
+  element : Ty
+  operation : BufferAction a
+
+export
+(.address) : BufferAccess a -> BufferAddress a
+(.address) b = b.location
+
+export
+(.elementTy) : BufferAccess a -> Ty
+(.elementTy) b = b.element
+
+export
+(.action) : BufferAccess a -> BufferAction a
+(.action) b = b.operation
+
+-- Typed operands and dynamic values share one access decoder. Only
+-- an exchange moves a slot. The other operations must admit retention.
+public export
+decodeSlotAccess : BufferAction () -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+decodeSlotAccess op result args = case args of
+  (TIORef t, ref) :: rest => typed (RefCell ref) t rest
+  (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
+  (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
+  [(t, buf)] => case op of
+    ReadCell => guard (hasStoredExtent t && result == TInt W64 Signed) $> Access (ExtentOf buf) result ReadCell
+    _ => Nothing
+  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (op, rest) of
+    (ReadCell, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
+    (WriteCell (), [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
+    _ => Nothing
+  _ => Nothing
+  where
+    typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
+    typed loc t rest = case (op, rest) of
+      (ReadCell, []) => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
+      (WriteCell (), [(u, v)]) => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
+      (ExchangeCell sc ch (), [(u, v)]) => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
+      _ => Nothing
 
 public export
-loadModeFromCode : Bits8 -> Maybe LoadMode
-loadModeFromCode 0 = Just LoadBorrow
-loadModeFromCode 1 = Just LoadMaybeCell
-loadModeFromCode 2 = Just LoadUnalignedBytes
-loadModeFromCode _ = Nothing
+0 slotSignature : BufferAction () -> Ty -> List Ty -> Bool
+slotSignature op result args = maybe False (const True) (decodeSlotAccess op result (map (, ()) args))
 
+-- A closed suspension may still allocate a fresh memo on each execution.
 public export
-Eq LoadMode where
-  a == b = loadModeCode a == loadModeCode b
-
-public export
-loadModeName : LoadMode -> String
-loadModeName LoadBorrow         = "borrow"
-loadModeName LoadMaybeCell      = "maybe_cell"
-loadModeName LoadUnalignedBytes = "unaligned"
-
-public export
-data StoreMode = StoreRaw | StoreUnalignedBytes
-
-public export
-storeModeCode : StoreMode -> Bits8
-storeModeCode StoreRaw            = 0
-storeModeCode StoreUnalignedBytes = 1
-
-public export
-storeModeFromCode : Bits8 -> Maybe StoreMode
-storeModeFromCode 0 = Just StoreRaw
-storeModeFromCode 1 = Just StoreUnalignedBytes
-storeModeFromCode _ = Nothing
-
-public export
-Eq StoreMode where
-  a == b = storeModeCode a == storeModeCode b
-
-public export
-storeModeName : StoreMode -> String
-storeModeName StoreRaw            = "raw"
-storeModeName StoreUnalignedBytes = "unaligned"
+memoCapturesOk : Bool -> List Ty -> Bool
+memoCapturesOk True ts = null ts
+memoCapturesOk False _ = True
 
 public export
 data DropKind
@@ -1879,6 +1981,15 @@ dropKindName DropUniqueDeep = "unique"
 dropKindName DropUnshare    = "unshare"
 dropKindName DropToken      = "token"
 dropKindName DropMaybeToken = "maybe_token"
+
+public export
+dropInputError : DropKind -> List Ty -> Maybe String
+dropInputError DropToken [TReuseTok] = Nothing
+dropInputError DropMaybeToken [TReuseTok] = Nothing
+dropInputError DropToken _ = Just "drop.token expects reuse_tok"
+dropInputError DropMaybeToken _ = Just "drop.maybe_token expects reuse_tok"
+dropInputError _ [_] = Nothing
+dropInputError _ _ = Just "drop expects 1 arg"
 
 ||| Linear TRMC destination hole sub-operations (eliminating `CHole`,
 ||| `FieldHoleAddr`, and dummy index 0 on `Load`/`Store`).
@@ -1937,11 +2048,56 @@ frameKindName FramePop        = "pop"
 frameKindName FrameFieldLoad  = "fload"
 frameKindName FrameFieldStore = "fstore"
 
+-- Frames use signed 64-bit byte addresses. Decode the wire operands once
+-- per consumer, keeping the checked address separate from the payload.
+public export
+frameArity : FrameKind -> Nat
+frameArity FrameFieldLoad = 1
+frameArity FrameFieldStore = 2
+frameArity _ = 0
+
+public export
+data FrameAccess : Type -> (a : Type) -> (0 kind : FrameKind) -> (0 xs : List a) -> Type where
+  FrameEnter  : Nat -> FrameAccess p a FramePush []
+  FrameCursor : FrameAccess p a FrameTop []
+  FrameLeave  : Nat -> FrameAccess p a FramePop []
+  FrameRead   : p -> Nat -> FrameAccess p a FrameFieldLoad [base]
+  FrameWrite  : p -> Nat -> a -> FrameAccess p a FrameFieldStore [base, value]
+
+public export
+frameAccess : (a -> Maybe p) -> (kind : FrameKind) -> Nat -> Ty -> (xs : List a) ->
+              Maybe (FrameAccess p a kind xs)
+frameAccess _ FramePush n (TInt W64 Signed) [] = Just (FrameEnter n)
+frameAccess _ FrameTop 0 (TInt W64 Signed) [] = Just FrameCursor
+frameAccess _ FramePop n TUnit [] = Just (FrameLeave n)
+frameAccess addr FrameFieldLoad off _ [b] = map (\p => FrameRead p off) (addr b)
+frameAccess addr FrameFieldStore off TUnit [b, v] = map (\p => FrameWrite p off v) (addr b)
+frameAccess _ _ _ _ _ = Nothing
+
+public export
+frameAddress : Ty -> Maybe ()
+frameAddress (TInt W64 Signed) = Just ()
+frameAddress _ = Nothing
+
+public export
+frameSignature : FrameKind -> Nat -> Ty -> List Ty -> Bool
+frameSignature kind off result operands = isJust (frameAccess frameAddress kind off result operands)
+
+public export
+0 frameArityOf : (access : Maybe (FrameAccess p a kind xs)) -> isJust access = True ->
+                 frameArity kind = length xs
+frameArityOf (Just (FrameEnter _)) _ = Refl
+frameArityOf (Just FrameCursor) _ = Refl
+frameArityOf (Just (FrameLeave _)) _ = Refl
+frameArityOf (Just (FrameRead _ _)) _ = Refl
+frameArityOf (Just (FrameWrite _ _ _)) _ = Refl
+frameArityOf Nothing Refl impossible
+
 public export
 data RegionKind
   = RgnFnBody | RgnJoin | RgnLoop | RgnSwitchArm
   | RgnLambda | RgnMemo | RgnArrayBody | RgnRangeBody
-  | RgnReduceBody | RgnUpdateBody | RgnWaitResume | RgnWaitCancel
+  | RgnReduceBody | RgnUpdateBody
 
 public export
 rgnKindCode : RegionKind -> Bits8
@@ -1955,8 +2111,6 @@ rgnKindCode RgnArrayBody  = 6
 rgnKindCode RgnRangeBody  = 7
 rgnKindCode RgnReduceBody = 8
 rgnKindCode RgnUpdateBody = 9
-rgnKindCode RgnWaitResume = 10
-rgnKindCode RgnWaitCancel = 11
 
 public export
 rgnKindFromCode : Bits8 -> Maybe RegionKind
@@ -1970,8 +2124,6 @@ rgnKindFromCode 6  = Just RgnArrayBody
 rgnKindFromCode 7  = Just RgnRangeBody
 rgnKindFromCode 8  = Just RgnReduceBody
 rgnKindFromCode 9  = Just RgnUpdateBody
-rgnKindFromCode 10 = Just RgnWaitResume
-rgnKindFromCode 11 = Just RgnWaitCancel
 rgnKindFromCode _  = Nothing
 
 public export
@@ -1990,8 +2142,6 @@ rgnKindName RgnArrayBody  = "arr"
 rgnKindName RgnRangeBody  = "range"
 rgnKindName RgnReduceBody = "reduce"
 rgnKindName RgnUpdateBody = "upd"
-rgnKindName RgnWaitResume = "resume"
-rgnKindName RgnWaitCancel = "cancel"
 
 -- Monotonic compilation pipeline phases
 
@@ -2032,7 +2182,8 @@ public export
 opMaxPhase : Op -> Phase
 opMaxPhase OpLambda     = PhPreDefunc
 opMaxPhase OpApply      = PhPreDefunc
-opMaxPhase OpArrayBuild = PhPostDefunc
+opMaxPhase OpMemoDelay  = PhPostArrays
+opMaxPhase OpMemoForce  = PhPostArrays
 opMaxPhase _            = PhPostFrames
 
 public export
@@ -2043,37 +2194,29 @@ allowedInPhase ph o =
 -- Zero-exception structural roles & side-effect classification
 
 public export
-data OpRole = RoleParam | RolePure | RoleStmt | RoleTerm
+data OpRole = RolePure | RoleStmt | RoleTerm
 
 public export
 Eq OpRole where
-  RoleParam == RoleParam = True
   RolePure  == RolePure  = True
   RoleStmt  == RoleStmt  = True
   RoleTerm  == RoleTerm  = True
   _         == _         = False
 
 ||| Exact structural role of each op.
-||| Every `RolePure` op is unconditionally pure, total, and hash-consable
-||| (with zero sub-mode exceptions).
+||| RolePure families have scalar recipes. Eligibility also depends on
+||| the result type and on established demands at the actual use.
 public export
 opRole : Op -> OpRole
-opRole OpParam       = RoleParam
 opRole OpConst       = RolePure
 opRole OpAlu         = RolePure
 opRole OpCast        = RolePure
 opRole OpWhere       = RolePure
-opRole OpField       = RolePure
-opRole OpTag         = RolePure
-opRole OpArrayIndex  = RolePure
-opRole OpArrayView   = RolePure
 opRole OpJump        = RoleTerm
 opRole OpSwitch      = RoleTerm
 opRole OpReturn      = RoleTerm
 opRole OpTailCall    = RoleTerm
 opRole OpCrash       = RoleTerm
-opRole OpUnreachable = RoleTerm
-opRole OpWait        = RoleTerm
 opRole _             = RoleStmt
 
 public export
@@ -2097,7 +2240,6 @@ opReadsMutable OpHole        = True
 opReadsMutable OpMemoForce   = True
 opReadsMutable OpFrameOp     = True
 opReadsMutable OpExchange    = True
-opReadsMutable OpAsyncCopy   = True
 opReadsMutable OpArrayUpdate = True
 opReadsMutable OpCall        = True
 opReadsMutable OpTailCall    = True
@@ -2108,7 +2250,6 @@ public export
 opWritesMemory : Op -> Bool
 opWritesMemory OpStore       = True
 opWritesMemory OpExchange    = True
-opWritesMemory OpAsyncCopy   = True
 opWritesMemory OpArrayUpdate = True
 opWritesMemory OpDup         = True
 opWritesMemory OpDrop        = True
@@ -2123,14 +2264,9 @@ opWritesMemory OpApply       = True
 opWritesMemory OpExtCall     = True
 opWritesMemory _             = False
 
-||| Single-source op-level heap-read cache invalidation law: true iff executing
-||| `o` may mutate heap memory/RC, execute a structured loop/kernel body that
-||| can mutate memory, or act as a memory synchronization barrier, requiring
-||| cached pure heap reads (`FIELD`/`TAG`/`ARRAY_INDEX`) to be evicted.
-||| Distinct from `opMayHaveEffect` / 5-bit `Effects` (DCE/motion).
+||| An intervening write or synchronization can invalidate a preceding read.
 public export
 opInvalidatesHeapReads : Op -> Bool
-opInvalidatesHeapReads OpLoop       = True
 opInvalidatesHeapReads OpArrayBuild = True
 opInvalidatesHeapReads OpRange      = True
 opInvalidatesHeapReads OpReduce     = True
@@ -2140,13 +2276,11 @@ opInvalidatesHeapReads o            = opWritesMemory o
 public export
 opMayHaveEffect : Op -> Bool
 opMayHaveEffect OpConst      = False
-opMayHaveEffect OpParam      = False
 opMayHaveEffect OpAlu        = False
 opMayHaveEffect OpCast       = False
 opMayHaveEffect OpWhere      = False
 opMayHaveEffect OpField      = False
 opMayHaveEffect OpTag        = False
-opMayHaveEffect OpArrayIndex = False
 opMayHaveEffect OpArrayView  = False
 opMayHaveEffect _            = True
 

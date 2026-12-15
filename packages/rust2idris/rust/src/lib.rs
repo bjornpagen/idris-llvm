@@ -5,201 +5,113 @@
 //! host-specific adapters for stock Idris 2 on Chez (`cdylib`) and native
 //! `idris-llvm` (`rlib` leaf + single top-level `staticlib`).
 
-use r2i_contract::native::{Entry, Leaf};
+use r2i_cargo::AdapterBuild;
+use r2i_contract::native::{Entry, Leaf, Output};
 use r2i_contract::{
-    FutureOutput, GenericArgSpec, HandleFamily, NATIVE_BUFFER_HEADER_BYTES, ParamContract, Refusal,
-    ReturnContract, ScalarTy, SealedContract, VerifiedOperation,
+    FutureOutput, HostKind, ParamContract, Refusal, ReturnContract, ScalarTy,
+    SealedContract, VerifiedOperation,
 };
 use std::fmt::Write as _;
+use std::path::Path;
 
-#[derive(Debug, Clone)]
-pub struct GeneratedRustCrate {
-    pub cargo_toml: String,
-    pub core_rs: String,
-    pub adapter_rs: String,
-    pub lib_rs: String,
-    pub crate_name: String,
-    pub lib_stem: String,
+fn write_crate(
+    dir: &Path,
+    lock: &Path,
+    manifest: &str,
+    lib: &str,
+    extra: &[(&str, String)],
+) -> Result<(), Refusal> {
+    let failed = |e: std::io::Error| Refusal::new(
+        e.to_string(),
+        dir.display().to_string(),
+        r2i_contract::RefusalReason::BuildFailed,
+        "check the consumer lockfile and output directory",
+    );
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(failed)?;
+    std::fs::write(dir.join("Cargo.toml"), manifest).map_err(failed)?;
+    std::fs::copy(lock, dir.join("Cargo.lock")).map_err(failed)?;
+    std::fs::write(src.join("lib.rs"), lib).map_err(failed)?;
+    for (name, text) in extra {
+        std::fs::write(src.join(name), text).map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// True when the entire contract uses only `core`-compatible scalars and shared
 /// byte slices, requiring zero `std` allocation or panic machinery in native leaves.
 pub fn contract_supports_no_std(contract: &SealedContract) -> bool {
-    if contract.handles.iter().any(|h| h.owner_type.is_none()) {
-        return false;
-    }
-    contract.operations.iter().all(|op| {
-        let params_ok = op.params.iter().all(|p| {
-            matches!(
-                p,
-                ParamContract::Scalar { .. }
-                    | ParamContract::SharedByteSlice { .. }
-                    | ParamContract::SharedStr { .. }
-                    | ParamContract::OpaqueHandle { .. }
-            )
-        });
-        let ret_ok = matches!(
-            op.returns,
-            ReturnContract::Owner(_)
-                | ReturnContract::Unit
-                | ReturnContract::Scalar(_)
-                | ReturnContract::OptionScalar(_)
-                | ReturnContract::OptionIndex { .. }
-                | ReturnContract::OptionPrefix { .. }
-        );
-        params_ok && ret_ok
-    })
+    !contract.needs_owned_result()
+        && contract.handles.iter().all(|h| h.owner_type.is_some())
+        && contract.operations.iter().all(|op| {
+            op.params
+                .iter()
+                .all(|p| !matches!(p, ParamContract::OwnedCopyMutSlice { .. }))
+        })
 }
 
-pub fn contract_needs_owned_result_runtime(contract: &SealedContract) -> bool {
-    contract.operations.iter().any(|op| {
-        matches!(
-            op.returns,
-            ReturnContract::OwnedCopyBytes { .. }
-                | ReturnContract::OwnedBytes
-                | ReturnContract::OwnedString
-                | ReturnContract::ResultOwnedBytes { .. }
-                | ReturnContract::ResultOwnedString { .. }
-                | ReturnContract::ResultScalar { .. }
-                | ReturnContract::OpaqueHandle { .. }
-                | ReturnContract::ResultOpaqueHandle { .. }
-        )
-    })
+fn crate_manifest(stem: &str, kind: &str, deps: &str) -> String {
+    format!(
+        "[workspace]\n\n[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"{stem}\"\ncrate-type = [\"{kind}\"]\n\n{deps}\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n"
+    )
 }
 
-fn sanitize_crate_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push('_');
+/// Owners use the native leaf on either host. The selected operations
+/// determine the entry protocol independently of the Cargo artifact.
+pub fn generate_adapter(
+    build: &AdapterBuild<'_>,
+    host: HostKind,
+    dir: &Path,
+) -> Result<String, Refusal> {
+    let contract = build.contract;
+    let inputs = build.consumer;
+    let (suffix, kind, attr) = match host {
+        HostKind::StockChez => ("_r2i", "cdylib", ""),
+        HostKind::NativeIdrisLlvm => {
+            if contract.has_panic_impl || !contract_supports_no_std(contract) {
+                return Err(Refusal::new(
+                    "the native runtime owns the allocator and panic policy",
+                    &contract.module,
+                    r2i_contract::RefusalReason::AbiMismatch,
+                    "use a freestanding package with core-only transport, or select the Chez host",
+                ));
+            }
+            ("_r2i_leaf", "rlib", "#![no_std]\n")
         }
-    }
-    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        out.insert_str(0, "r2i_");
-    }
-    out
-}
-
-fn call_expr(op: &VerifiedOperation) -> String {
-    let suffix = if op.generic_args.is_empty() {
-        String::new()
-    } else {
-        let items: Vec<String> = op
-            .generic_args
-            .iter()
-            .map(|a| match a {
-                GenericArgSpec::Type(t) => t.clone(),
-                GenericArgSpec::Const(n) => n.to_string(),
-            })
-            .collect();
-        format!("::<{}>", items.join(", "))
     };
-    if let Some(ref st) = op.self_type
-        && let Some((tr, meth)) = op.public_path.rsplit_once("::")
-    {
-        return format!("<{st} as {tr}>::{meth}{suffix}");
+    let stem = format!("{}{suffix}", contract.package_name.replace('-', "_"));
+    let mut cargo_toml = crate_manifest(&stem, kind, &inputs.dependencies_toml);
+    if let Some(dep) = inputs.driver.as_ref().and_then(|driver| driver.dependency.as_ref()) {
+        cargo_toml.push_str(dep);
     }
-    format!("{}{suffix}", op.public_path)
-}
-
-fn contract_prefix_u64(contract: &SealedContract) -> u64 {
-    u64::from_str_radix(&contract.contract_sha256[..16], 16).unwrap_or(0)
-}
-
-/// Generate the Stock Idris 2 on Chez `cdylib` Rust wrapper crate.
-pub fn generate_chez_crate(
-    contract: &SealedContract,
-    deps: &str,
-) -> Result<GeneratedRustCrate, Refusal> {
-    let stem = format!("{}_r2i", sanitize_crate_ident(&contract.package_name));
-    let cargo_toml = format!(
-        "[workspace]\n\n[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"{stem}\"\ncrate-type = [\"cdylib\"]\n\n{deps}\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n"
-    );
-    let core_rs = emit_common_core(contract, false);
-    let adapter_rs = emit_adapter(contract, AdapterTarget::Chez);
+    let mut core = String::new();
+    let driver = inputs.driver.as_ref().map_or("", |driver| driver.name.as_str());
+    emit_common_core(&mut core, contract, driver);
     let lib_rs = format!(
-        "// Generated by rust2idris (contract {})\nmod r2i_core;\nmod adapter;\npub use adapter::*;\n",
+        "{attr}// Generated by rust2idris (contract {})\nmod r2i_core;\nmod adapter;\npub use adapter::*;\n",
         contract.contract_sha256
     );
-    Ok(GeneratedRustCrate {
-        cargo_toml,
-        core_rs,
-        adapter_rs,
-        lib_rs,
-        crate_name: stem.clone(),
-        lib_stem: stem,
-    })
-}
-
-/// Generate the Native `idris-llvm` leaf `rlib` crate (NEVER defines `#[panic_handler]`).
-pub fn generate_native_leaf_crate(
-    contract: &SealedContract,
-    deps: &str,
-) -> Result<GeneratedRustCrate, Refusal> {
-    if contract.has_panic_impl || !contract_supports_no_std(contract) {
-        return Err(Refusal::new(
-            "the native runtime owns the allocator and panic policy",
-            &contract.module,
-            r2i_contract::RefusalReason::AbiMismatch,
-            "use a freestanding package with core-only transport, or select the Chez host",
-        ));
-    }
-    let stem = format!("{}_r2i_leaf", sanitize_crate_ident(&contract.package_name));
-    let mut cargo_toml = format!(
-        "[workspace]\n\n[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"{stem}\"\ncrate-type = [\"rlib\"]\n\n{deps}\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n"
-    );
-    if contract
-        .operations
-        .iter()
-        .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
-    {
-        let reactor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../runtime/rust/reactor")
-            .canonicalize()
-            .map_err(|e| {
-                Refusal::new(
-                    e.to_string(),
-                    "Rust owner driver",
-                    r2i_contract::RefusalReason::BuildFailed,
-                    "generate inside the idris-llvm repository",
-                )
-            })?;
-        let _ = writeln!(
-            cargo_toml,
-            "\n[dependencies.r2i_driver]\npackage = \"idris-rt-reactor\"\npath = {reactor:?}"
-        );
-    }
-    let core_rs = emit_common_core(contract, true);
-    let adapter_rs = emit_adapter(contract, AdapterTarget::Native);
-    let lib_rs = format!(
-        "#![no_std]\n// Generated native leaf by rust2idris (contract {})\nmod r2i_core;\nmod adapter;\npub use adapter::*;\n",
-        contract.contract_sha256
-    );
-    Ok(GeneratedRustCrate {
-        cargo_toml,
-        core_rs,
-        adapter_rs,
-        lib_rs,
-        crate_name: stem.clone(),
-        lib_stem: stem,
-    })
+    write_crate(dir, &inputs.cargo_lock, &cargo_toml, &lib_rs, &[
+        ("r2i_core.rs", core),
+        ("adapter.rs", emit_adapter(contract)),
+    ])?;
+    Ok(stem)
 }
 
 /// Compose core and the user graph into one unit. The executable's runtime
 /// provides the only panic implementation.
 pub fn generate_native_staticlib_crate(
-    contract: &SealedContract,
+    build: &AdapterBuild<'_>,
     leaf_crate_name: &str,
-) -> Result<GeneratedRustCrate, Refusal> {
+    dir: &Path,
+) -> Result<String, Refusal> {
+    let contract = build.contract;
     let stem = format!(
         "{}_r2i_native",
-        sanitize_crate_ident(&contract.package_name)
+        contract.package_name.replace('-', "_")
     );
-    let cargo_toml = format!(
-        "[workspace]\n\n[package]\nname = \"{stem}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"{stem}\"\ncrate-type = [\"staticlib\"]\n\n[dependencies]\n{leaf_crate_name} = {{ path = \"../leaf\" }}\n\n[profile.release]\npanic = \"abort\"\ncodegen-units = 1\n",
-    );
+    let deps = format!("[dependencies]\n{leaf_crate_name} = {{ path = \"../leaf\" }}");
+    let cargo_toml = crate_manifest(&stem, "staticlib", &deps);
     let lib_rs = format!(
         r#"#![no_std]
 pub use {leaf_crate_name}::*;
@@ -212,113 +124,48 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {{
 }}
 "#
     );
-    Ok(GeneratedRustCrate {
-        cargo_toml,
-        core_rs: String::new(),
-        adapter_rs: String::new(),
-        lib_rs,
-        crate_name: stem.clone(),
-        lib_stem: stem,
-    })
+    write_crate(dir, &build.consumer.cargo_lock, &cargo_toml, &lib_rs, &[])?;
+    Ok(stem)
 }
 
-#[derive(Clone, Copy)]
-enum AdapterTarget {
-    Chez,
-    Native,
-}
-
-fn emit_common_core(contract: &SealedContract, no_std: bool) -> String {
-    let mut s = String::new();
+fn emit_common_core(s: &mut String, contract: &SealedContract, driver: &str) {
     s.push_str("// Shared checked Rust core consuming real Rust slices and handles.\n");
     s.push_str("const _: () = assert!(usize::BITS == 64);\n\n");
 
-    let needs_res = contract_needs_owned_result_runtime(contract);
-    if needs_res && !no_std {
+    if contract.needs_owned_result() {
         s.push_str(
-            r#"#[repr(C)]
-struct Handle(Box<dyn std::any::Any>);
-
-#[allow(dead_code)]
-fn wrap_handle<T: 'static>(val: T) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Handle(Box::new(val)))).cast()
-}
-
-#[allow(dead_code)]
+            r#"#[allow(dead_code)]
 unsafe fn with_handle_ref<T: 'static, R>(
     raw: *const core::ffi::c_void,
     f: impl FnOnce(&T) -> R,
 ) -> R {
     // The caller supplies one live handle. Only Rust can recover its type.
-    let owner = unsafe { raw.cast::<Handle>().as_ref() }.expect("missing handle");
-    f(owner.0.downcast_ref::<T>().expect("wrong handle type"))
+    let Some(R2iOwnedResult::Owner(owner)) = (unsafe { raw.cast::<R2iOwnedResult>().as_ref() })
+        else { panic!("missing handle") };
+    f(owner.downcast_ref::<T>().expect("wrong handle type"))
 }
 
+// A retained handle keeps the same result allocation until scope exit.
 #[allow(dead_code)]
-pub(crate) unsafe fn drop_handle(raw: *mut core::ffi::c_void) -> i64 {
-    if raw.is_null() {
-        return -2;
-    }
-    unsafe { drop(Box::from_raw(raw.cast::<Handle>())); }
-    0
-}
-
-pub(crate) struct R2iOwnedResult {
-    pub(crate) status: i64,
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) scalar_i64: i64,
-    pub(crate) handle: *mut core::ffi::c_void,
+pub(crate) enum R2iOwnedResult {
+    Bytes(Vec<u8>),
+    Scalar(u64),
+    Owner(Box<dyn std::any::Any>),
+    Message(String),
+    Invalid,
 }
 
 impl R2iOwnedResult {
-    #[allow(dead_code)]
-    pub(crate) fn ok_bytes(bytes: Vec<u8>) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            status: 0,
-            bytes,
-            scalar_i64: 0,
-            handle: core::ptr::null_mut(),
-        }))
+    pub(crate) fn into_raw(self) -> *mut Self {
+        Box::into_raw(Box::new(self))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn ok_scalar(scalar_i64: i64) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            status: 0,
-            bytes: Vec::new(),
-            scalar_i64,
-            handle: core::ptr::null_mut(),
-        }))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn ok_handle(handle: *mut core::ffi::c_void) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            status: 0,
-            bytes: Vec::new(),
-            scalar_i64: 0,
-            handle,
-        }))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn err_msg(msg: String) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            status: 1,
-            bytes: msg.into_bytes(),
-            scalar_i64: 0,
-            handle: core::ptr::null_mut(),
-        }))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn contract_err() -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            status: -2,
-            bytes: Vec::new(),
-            scalar_i64: 0,
-            handle: core::ptr::null_mut(),
-        }))
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Message(text) => Some(text.as_bytes()),
+            _ => None,
+        }
     }
 }
 
@@ -330,57 +177,70 @@ impl R2iOwnedResult {
         if let Some(ty) = &h.owner_type {
             let _ = writeln!(
                 s,
-                "pub(crate) type Held{name} = {ty};\n#[allow(non_upper_case_globals)]\npub(crate) static HOLD_{name}: r2i_driver::Operation<Held{name}> = r2i_driver::Operation::new();",
+                "pub(crate) type Held{name} = {ty};\n#[allow(non_upper_case_globals)]\npub(crate) static HOLD_{name}: ::{driver}::Operation<Held{name}> = ::{driver}::Operation::new();",
                 name = h.name
             );
         }
     }
-    for op in &contract.operations {
-        emit_core_fn(&mut s, op);
+    for (id, op) in contract.operations.iter().enumerate() {
+        emit_core_fn(s, id, op, driver);
     }
-    s
 }
 
-fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
+fn emit_core_fn(out: &mut String, id: usize, op: &VerifiedOperation, driver: &str) {
     let mut sig_params = Vec::new();
     let mut call_args = Vec::new();
     let mut receiver = None;
+    let mut claim = String::new();
+    let mut inputs = String::new();
+    let owner = matches!(op.returns, ReturnContract::Owner(_));
 
     for p in &op.params {
-        let pname = format!("p{}", p.index());
-        match p {
-            ParamContract::Scalar { ty, .. } => {
-                sig_params.push(format!("{pname}: {}", ty.rust_name()));
-                call_args.push(pname);
-            }
-            ParamContract::SharedByteSlice { .. } => {
-                sig_params.push(format!("{pname}: &[u8]"));
-                call_args.push(pname);
-            }
-            ParamContract::SharedStr { .. } => {
-                sig_params.push(format!("{pname}: &str"));
-                call_args.push(pname);
+        let name = format!("p{}", p.index());
+        let (ty, arg) = match p {
+            ParamContract::Scalar { ty, .. } => (ty.rust_name().to_owned(), name.clone()),
+            ParamContract::SharedByteSlice { .. } | ParamContract::SharedStr { .. } => {
+                let text = matches!(p, ParamContract::SharedStr { .. });
+                let ty = if text { "&str" } else { "&[u8]" };
+                let arg = if owner {
+                    let bytes = if text { ".as_bytes()" } else { "" };
+                    let _ = writeln!(
+                        inputs,
+                        "    let Some({name}) = ::{driver}::Input::copy({name}{bytes}) else {{ return 0 }};"
+                    );
+                    if text {
+                        // The snapshot holds the exact bytes of a validated str.
+                        format!("unsafe {{ core::str::from_utf8_unchecked({name}.as_slice()) }}")
+                    } else {
+                        format!("{name}.as_slice()")
+                    }
+                } else {
+                    name.clone()
+                };
+                (ty.to_owned(), arg)
             }
             ParamContract::OwnedCopyMutSlice { .. } => {
-                sig_params.push(format!("{pname}: &[u8]"));
-                call_args.push(format!("&mut {pname}_copy"));
+                let _ = writeln!(inputs, "    let mut {name}_copy = {name}.to_vec();");
+                ("&[u8]".to_owned(), format!("&mut {name}_copy"))
             }
-            ParamContract::OpaqueHandle { receiver, .. }
-                if matches!(op.returns, ReturnContract::Owner(_)) =>
-            {
-                sig_params.push(format!("{pname}: u64"));
-                let borrow = match receiver {
-                    r2i_contract::extract_wire::RefKind::Shared => "&state",
-                    r2i_contract::extract_wire::RefKind::Mutable => "&mut state",
+            ParamContract::OpaqueHandle { receiver, handle_name, .. } if owner => {
+                let (binding, borrow) = match receiver {
+                    r2i_contract::extract_wire::RefKind::Shared => ("state", "&state"),
+                    r2i_contract::extract_wire::RefKind::Mutable => ("mut state", "&mut state"),
                 };
-                call_args.push(borrow.to_owned());
+                let _ = writeln!(
+                    claim,
+                    "    let Ok(Some({binding})) = {name}.wait() else {{ return 0 }};"
+                );
+                (format!("::{driver}::Ticket<Held{handle_name}>"), borrow.to_owned())
             }
             ParamContract::OpaqueHandle { index, .. } => {
-                sig_params.push(format!("{pname}: *const core::ffi::c_void"));
-                call_args.push("receiver".to_owned());
                 receiver = Some(*index);
+                ("*const core::ffi::c_void".to_owned(), "receiver".to_owned())
             }
-        }
+        };
+        sig_params.push(format!("{name}: {ty}"));
+        call_args.push(arg);
     }
 
     if let ReturnContract::Owner(output) = &op.returns {
@@ -406,73 +266,25 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
         };
         let _ = writeln!(
             out,
-            "pub(crate) static OP_{}: r2i_driver::Operation<{result}> = r2i_driver::Operation::new();",
-            op.op_hash.to_uppercase()
+            "pub(crate) type Reply{id} = {result};\npub(crate) static OP_{id}: ::{driver}::Operation<Reply{id}> = ::{driver}::Operation::new();"
         );
     }
-    let ret_rust = core_return_rust_ty(&op.returns);
+    let ret_rust = rust_return(op.returns.transport(), "*mut R2iOwnedResult");
     let _ = writeln!(
         out,
         "#[inline(always)]\npub(crate) fn core_{}({}) -> {ret_rust} {{",
-        op.op_hash,
+        id,
         sig_params.join(", ")
     );
 
-    // Taking the idle generation transfers exclusive ownership to this
-    // future. Every failed admission below drops the value on the owner.
-    let mut retained = false;
-    if matches!(op.returns, ReturnContract::Owner(_)) {
-        for p in &op.params {
-            if let ParamContract::OpaqueHandle {
-                index,
-                handle_name,
-                receiver,
-                ..
-            } = p
-            {
-                retained = true;
-                let binding = match receiver {
-                    r2i_contract::extract_wire::RefKind::Shared => "state",
-                    r2i_contract::extract_wire::RefKind::Mutable => "mut state",
-                };
-                let _ = writeln!(
-                    out,
-                    "    let Ok({binding}) = HOLD_{handle_name}.ticket(p{index}).wait() else {{ return 0 }};"
-                );
-            }
-        }
-    }
+    // Transfer the idle generation before any fallible snapshot. A refused
+    // start then drops the owner even for a receiver after a slice argument.
+    out.push_str(&claim);
+    out.push_str(&inputs);
 
-    // A provider borrowing across suspension sees a copy that lives inside
-    // the pinned future. No Scheme or native borrow escapes this start call.
-    let mut copied = false;
-    for p in &op.params {
-        if let ParamContract::OwnedCopyMutSlice { index, .. } = p {
-            let _ = writeln!(out, "    let mut p{index}_copy = p{index}.to_vec();");
-        }
-        if matches!(op.returns, ReturnContract::Owner(_)) {
-            let i = p.index();
-            let (bytes, argument) = match p {
-                ParamContract::SharedByteSlice { .. } => {
-                    (format!("p{i}"), format!("p{i}.as_slice()"))
-                }
-                // The copied bytes are exactly those of the validated str.
-                ParamContract::SharedStr { .. } => (
-                    format!("p{i}.as_bytes()"),
-                    format!("unsafe {{ core::str::from_utf8_unchecked(p{i}.as_slice()) }}"),
-                ),
-                _ => continue,
-            };
-            let _ = writeln!(
-                out,
-                "    let Some(p{i}) = r2i_driver::Input::copy({bytes}) else {{ return 0 }};"
-            );
-            call_args[i] = argument;
-            copied = true;
-        }
-    }
-
-    let callee = call_expr(op);
+    let callee = r2i_contract::manifest::rust_item(
+        &op.public_path, op.self_type.as_deref(), &op.generic_args,
+    );
     let call_invocation = if let Some(hrtb_sig) = hrtb_signature_if_applicable(op) {
         let _ = writeln!(out, "    let r2i_fn: {hrtb_sig} = {callee};");
         format!("r2i_fn({})", call_args.join(", "))
@@ -480,17 +292,7 @@ fn emit_core_fn(out: &mut String, op: &VerifiedOperation) {
         format!("{callee}({})", call_args.join(", "))
     };
 
-    let future;
-    let invocation = if retained {
-        future = format!("async move {{ let reply = {call_invocation}.await; (state, reply) }}");
-        &future
-    } else if copied {
-        future = format!("async move {{ {call_invocation}.await }}");
-        &future
-    } else {
-        &call_invocation
-    };
-    let body_expr = emit_return_decode(op, invocation);
+    let body_expr = emit_return_decode(id, op, &call_invocation);
 
     if let Some(index) = receiver {
         let _ = writeln!(
@@ -540,33 +342,41 @@ fn hrtb_signature_if_applicable(op: &VerifiedOperation) -> Option<String> {
     Some(format!("for<'a> fn({}) -> {ret}", arg_tys.join(", ")))
 }
 
-fn core_return_rust_ty(ret: &ReturnContract) -> &'static str {
-    match ret {
-        ReturnContract::Owner(_) => "u64",
-        ReturnContract::Unit => "()",
-        ReturnContract::Scalar(s) => s.transport().rust_name(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "i64",
-        ReturnContract::OwnedCopyBytes { .. }
-        | ReturnContract::OwnedBytes
-        | ReturnContract::OwnedString
-        | ReturnContract::ResultOwnedBytes { .. }
-        | ReturnContract::ResultOwnedString { .. }
-        | ReturnContract::ResultScalar { .. }
-        | ReturnContract::OpaqueHandle { .. }
-        | ReturnContract::ResultOpaqueHandle { .. } => "*mut R2iOwnedResult",
+fn rust_return(result: Output, owner: &'static str) -> &'static str {
+    match result {
+        Output::Unit => "()",
+        Output::Scalar(ty) => ty.rust_name(),
+        Output::Owned => owner,
     }
 }
 
-fn emit_return_decode(op: &VerifiedOperation, call: &str) -> String {
+// The status travels separately. All 64 bits belong to the value.
+fn scalar_bits(ty: &ScalarTy) -> &'static str {
+    match ty {
+        ScalarTy::F32 | ScalarTy::F64 => "f64::from(x).to_bits()",
+        _ => "x as u64",
+    }
+}
+
+fn emit_return_decode(id: usize, op: &VerifiedOperation, call: &str) -> String {
+    let result = |payload: &str| {
+        format!(
+            "match {call} {{ Ok(x) => R2iOwnedResult::{payload}, Err(e) => R2iOwnedResult::Message(format!(\"{{e}}\")) }}.into_raw()"
+        )
+    };
     match &op.returns {
-        // The typed Operation fixes Output. start requires the concrete F:
-        // Future<Output = T> + 'static without imposing Send or Unpin.
-        ReturnContract::Owner(_) => format!(
-            "{{ let future = {call}; unsafe {{ OP_{}.start(future) }}.map_or(0, |ticket| ticket.into_raw()) }}",
-            op.op_hash.to_uppercase()
-        ),
+        // A function returning a Future can do work before it returns.
+        // Construct it once on first poll, with every input already owned.
+        ReturnContract::Owner(_) => {
+            let body = if op.receiver().is_some() {
+                format!("let reply = {call}.await; (state, reply)")
+            } else {
+                format!("{call}.await")
+            };
+            format!(
+                "{{ let future = async move {{ {body} }}; unsafe {{ OP_{id}.start(future) }}.map_or(0, |ticket| ticket.into_raw()) }}"
+            )
+        }
         ReturnContract::Unit => format!("{{ {call}; }}"),
         ReturnContract::Scalar(ScalarTy::Bool) => format!("u8::from({call})"),
         ReturnContract::Scalar(ScalarTy::Usize) => {
@@ -604,194 +414,117 @@ fn emit_return_decode(op: &VerifiedOperation, call: &str) -> String {
             )
         }
         ReturnContract::OwnedCopyBytes { input_param } => {
-            format!("{{ {call}; R2iOwnedResult::ok_bytes(p{input_param}_copy) }}")
+            format!("{{ {call}; R2iOwnedResult::Bytes(p{input_param}_copy).into_raw() }}")
         }
-        ReturnContract::OwnedBytes => format!("R2iOwnedResult::ok_bytes({call})"),
-        ReturnContract::OwnedString => format!("R2iOwnedResult::ok_bytes(({call}).into_bytes())"),
-        ReturnContract::ResultOwnedBytes { .. } => {
-            format!(
-                "match {call} {{ Ok(b) => R2iOwnedResult::ok_bytes(b), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
-            )
-        }
-        ReturnContract::ResultOwnedString { .. } => {
-            format!(
-                "match {call} {{ Ok(s) => R2iOwnedResult::ok_bytes(s.into_bytes()), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
-            )
-        }
-        ReturnContract::ResultScalar { ok, .. } => {
-            let conv = match ok {
-                ScalarTy::Bool => "i64::from(u8::from(v))",
-                _ => {
-                    "match i64::try_from(v) { Ok(n) => n, Err(_) => return R2iOwnedResult::contract_err() }"
-                }
-            };
-            format!(
-                "match {call} {{ Ok(v) => R2iOwnedResult::ok_scalar({conv}), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
-            )
+        ReturnContract::OwnedBytes => format!("R2iOwnedResult::Bytes({call}).into_raw()"),
+        ReturnContract::OwnedString => {
+            format!("R2iOwnedResult::Bytes(({call}).into_bytes()).into_raw()")
         }
         ReturnContract::OpaqueHandle { .. } => {
-            format!("R2iOwnedResult::ok_handle(wrap_handle({call}))")
+            format!("R2iOwnedResult::Owner(Box::new({call})).into_raw()")
         }
-        ReturnContract::ResultOpaqueHandle { .. } => {
-            format!(
-                "match {call} {{ Ok(h) => R2iOwnedResult::ok_handle(wrap_handle(h)), Err(e) => R2iOwnedResult::err_msg(format!(\"{{e}}\")) }}"
-            )
-        }
+        ReturnContract::ResultOwnedBytes { .. } => result("Bytes(x)"),
+        ReturnContract::ResultOwnedString { .. } => result("Bytes(x.into_bytes())"),
+        ReturnContract::ResultOpaqueHandle { .. } => result("Owner(Box::new(x))"),
+        ReturnContract::ResultScalar { ok, .. } => result(&format!("Scalar({})", scalar_bits(ok))),
     }
 }
 
-fn emit_adapter(contract: &SealedContract, target: AdapterTarget) -> String {
+fn emit_adapter(contract: &SealedContract) -> String {
     let mut out = String::new();
-    let is_native = matches!(target, AdapterTarget::Native);
-    let prefix_u64 = contract_prefix_u64(contract);
+    let prefix = contract.digest_literal();
 
     out.push_str("use crate::r2i_core;\n");
-    if is_native
-        && contract.operations.iter().any(|op| {
-            matches!(op.returns, ReturnContract::Owner(_))
-                || op.params.iter().any(|p| {
-                    matches!(
-                        p,
-                        ParamContract::SharedByteSlice { .. }
-                            | ParamContract::SharedStr { .. }
-                            | ParamContract::OwnedCopyMutSlice { .. }
-                    )
-                })
-        })
-    {
-        let _ = writeln!(
-            &mut out,
-            "const R2I_BUFFER_HEADER_BYTES: usize = {NATIVE_BUFFER_HEADER_BYTES};"
-        );
-    }
     let _ = writeln!(
         &mut out,
-        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix_u64:#018x}u64\n}}\n",
-        if is_native {
-            Leaf::digest(contract).symbol
-        } else {
-            "r2i_contract_digest_prefix".to_owned()
-        }
+        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {}() -> u64 {{\n    {prefix}u64\n}}\n",
+        Leaf::digest(contract).symbol
     );
 
-    if contract_needs_owned_result_runtime(contract) && !is_native {
-        out.push_str(
-            r#"#[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_status(res: *const core::ffi::c_void) -> i64 {
-    if res.is_null() {
-        return -2;
-    }
-    unsafe { (&*(res as *const r2i_core::R2iOwnedResult)).status }
-}
+    if contract.needs_owned_result() {
+        let prefix = contract.symbol("");
+        let _ = write!(
+            out,
+            r#"use r2i_core::R2iOwnedResult as Owned;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_len(res: *const core::ffi::c_void) -> i64 {
-    if res.is_null() {
-        return -2;
-    }
-    let r = unsafe { &*(res as *const r2i_core::R2iOwnedResult) };
+pub unsafe extern "C" fn {prefix}resStatus(res: *const core::ffi::c_void) -> i64 {{
+    match unsafe {{ res.cast::<Owned>().as_ref() }} {{
+        None | Some(Owned::Invalid) => -2,
+        Some(Owned::Message(_)) => 1,
+        Some(Owned::Owner(_)) => 2,
+        Some(_) => 0,
+    }}
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn {prefix}resLen(res: *const core::ffi::c_void) -> i64 {{
     // Vec<u8> holds at most isize::MAX bytes, which fits this 64-bit ABI.
-    r.bytes.len() as i64
-}
+    unsafe {{ res.cast::<Owned>().as_ref() }}.and_then(Owned::bytes).map_or(-2, |b| b.len() as i64)
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_copy(
+pub unsafe extern "C" fn {prefix}resCopy(
     res: *const core::ffi::c_void,
     dst: *mut u8,
     cap: i64,
-) -> i64 {
-    if res.is_null() || cap < 0 {
-        return -2;
-    }
-    let r = unsafe { &*(res as *const r2i_core::R2iOwnedResult) };
-    if r.bytes.is_empty() {
-        return 0;
-    }
-    if dst.is_null() || (cap as usize) < r.bytes.len() {
-        return -2;
-    }
-    unsafe { core::ptr::copy_nonoverlapping(r.bytes.as_ptr(), dst, r.bytes.len()) };
-    r.bytes.len() as i64
-}
+) -> i64 {{
+    let Some(bytes) = unsafe {{ res.cast::<Owned>().as_ref() }}.and_then(Owned::bytes) else {{ return -2 }};
+    if cap < bytes.len() as i64 {{ return -2; }}
+    if !bytes.is_empty() {{
+        if dst.is_null() {{ return -2; }}
+        unsafe {{ core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) }};
+    }}
+    bytes.len() as i64
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_scalar_i64(res: *const core::ffi::c_void) -> i64 {
-    if res.is_null() {
-        return -2;
-    }
-    unsafe { (&*(res as *const r2i_core::R2iOwnedResult)).scalar_i64 }
-}
+pub unsafe extern "C" fn {prefix}resScalarBits(res: *const core::ffi::c_void) -> u64 {{
+    match unsafe {{ res.cast::<Owned>().as_ref() }} {{
+        Some(Owned::Scalar(bits)) => *bits,
+        _ => 0,
+    }}
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_take_handle(res: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-    if res.is_null() {
-        return core::ptr::null_mut();
-    }
-    let r = unsafe { &mut *(res as *mut r2i_core::R2iOwnedResult) };
-    let h = r.handle;
-    r.handle = core::ptr::null_mut();
-    h
-}
+pub unsafe extern "C" fn {prefix}resScalarDouble(res: *const core::ffi::c_void) -> f64 {{
+    f64::from_bits(unsafe {{ {prefix}resScalarBits(res) }})
+}}
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn r2i_res_free(res: *mut core::ffi::c_void) {
-    if !res.is_null() {
-        unsafe { drop(Box::from_raw(res as *mut r2i_core::R2iOwnedResult)); }
-    }
-}
+pub unsafe extern "C" fn {prefix}resFree(res: *mut core::ffi::c_void) -> i64 {{
+    if res.is_null() {{ return -2; }}
+    unsafe {{ drop(Box::from_raw(res.cast::<Owned>())); }}
+    0
+}}
 
 "#,
         );
     }
 
-    for h in contract.handles.iter().filter(|h| h.owner_type.is_none()) {
-        emit_handle_drop(&mut out, h);
-    }
-
-    for op in &contract.operations {
-        emit_adapter_fn(&mut out, op, target);
+    for (id, op) in contract.operations.iter().enumerate() {
+        emit_adapter_fn(&mut out, contract, id, op);
     }
 
     out
 }
 
-fn emit_handle_drop(out: &mut String, h: &HandleFamily) {
-    let _ = writeln!(
-        out,
-        "#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn {}(ptr: *mut core::ffi::c_void) -> i64 {{\n    unsafe {{ r2i_core::drop_handle(ptr) }}\n}}\n",
-        h.drop_symbol
-    );
-}
-
-fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarget) {
-    let is_native = matches!(target, AdapterTarget::Native);
-    let ret_ty = match &op.returns {
-        ReturnContract::Owner(_) => "u64".to_owned(),
-        ReturnContract::Unit => "()".to_owned(),
-        ReturnContract::Scalar(s) => s.transport().rust_name().to_owned(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "i64".to_owned(),
-        _ => "*mut core::ffi::c_void".to_owned(),
-    };
-    let err_ret = match &op.returns {
-        ReturnContract::Owner(_) => "0u64".to_owned(),
-        ReturnContract::Unit => "()".to_owned(),
-        ReturnContract::Scalar(ScalarTy::Bool | ScalarTy::U8) => "0u8".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U16) => "0u16".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U32) => "0u32".to_owned(),
-        ReturnContract::Scalar(ScalarTy::U64) => "0u64".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I8) => "0i8".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I16) => "0i16".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I32) => "0i32".to_owned(),
-        ReturnContract::Scalar(ScalarTy::I64 | ScalarTy::Usize | ScalarTy::Isize) => {
-            "-2i64".to_owned()
+fn emit_adapter_fn(out: &mut String, contract: &SealedContract, id: usize, op: &VerifiedOperation) {
+    let entry = match &op.returns {
+        ReturnContract::Owner(output) => {
+            emit_owner_entries(out, contract, id, op, output);
+            Entry::Start
         }
-        ReturnContract::Scalar(ScalarTy::F32 | ScalarTy::F64) => "0.0f64".to_owned(),
-        ReturnContract::OptionScalar(_)
-        | ReturnContract::OptionIndex { .. }
-        | ReturnContract::OptionPrefix { .. } => "-2i64".to_owned(),
-        _ => "r2i_core::R2iOwnedResult::contract_err() as *mut core::ffi::c_void".to_owned(),
+        _ => Entry::Direct,
+    };
+    let result = op.returns.transport();
+    let ret_ty = rust_return(result, "*mut core::ffi::c_void");
+    let err_ret = match result {
+        Output::Unit => "()",
+        Output::Scalar(r2i_contract::AbiScalar::I64) => "-2",
+        Output::Scalar(r2i_contract::AbiScalar::F64) => "0.0",
+        Output::Scalar(_) => "0",
+        Output::Owned => "r2i_core::R2iOwnedResult::Invalid.into_raw() as *mut core::ffi::c_void",
     };
 
     let mut ffi_params = Vec::new();
@@ -833,26 +566,11 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 needs_unsafe = true;
                 ffi_params.push(format!("p{i}_ptr: *const u8"));
                 ffi_params.push(format!("p{i}_len: i64"));
-                // Native callers pass an object, Chez passes its payload and
-                // may supply a null address for an empty bytevector.
-                let (null, payload) = if is_native {
-                    (
-                        format!(
-                            "p{i}_ptr.is_null() || p{i}_len > isize::MAX as i64 - R2I_BUFFER_HEADER_BYTES as i64"
-                        ),
-                        format!("p{i}_ptr.add(R2I_BUFFER_HEADER_BYTES)"),
-                    )
-                } else {
-                    (
-                        format!("(p{i}_len != 0 && p{i}_ptr.is_null())"),
-                        format!("p{i}_ptr"),
-                    )
-                };
                 conversions.push(format!(
-                    "    if p{i}_len < 0 || {null} {{ return {err_ret}; }}"
+                    "    if p{i}_len < 0 || (p{i}_len != 0 && p{i}_ptr.is_null()) {{ return {err_ret}; }}"
                 ));
                 conversions.push(format!(
-                    "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts({payload}, p{i}_len as usize) }} }};"
+                    "    let v{i}: &[u8] = if p{i}_len == 0 {{ &[] }} else {{ unsafe {{ core::slice::from_raw_parts(p{i}_ptr, p{i}_len as usize) }} }};"
                 ));
                 if matches!(p, ParamContract::SharedStr { .. }) {
                     conversions.push(format!(
@@ -861,8 +579,14 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
                 }
                 core_args.push(format!("v{i}"));
             }
-            ParamContract::OpaqueHandle { .. } if is_native => {
+            ParamContract::OpaqueHandle { handle_name, .. } if entry == Entry::Start => {
                 ffi_params.push(format!("h{i}: u64"));
+                // Entering this adapter transfers the old generation, even
+                // when decoding a different argument fails before polling.
+                conversions.insert(
+                    0,
+                    format!("    let h{i} = r2i_core::HOLD_{handle_name}.ticket(h{i});"),
+                );
                 core_args.push(format!("h{i}"));
             }
             ParamContract::OpaqueHandle { .. } => {
@@ -873,26 +597,19 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
         }
     }
 
-    let entry = match &op.returns {
-        ReturnContract::Owner(output) => {
-            emit_owner_entries(out, op, output);
-            Entry::Start
-        }
-        _ => Entry::Direct,
-    };
     let unsafe_kw = if needs_unsafe { "unsafe " } else { "" };
     let _ = writeln!(
         out,
         "#[unsafe(no_mangle)]\npub {unsafe_kw}extern \"C\" fn {}({}) -> {ret_ty} {{",
-        entry.symbol(op),
+        entry.symbol(contract, op),
         ffi_params.join(", ")
     );
     for line in conversions {
         out.push_str(&line);
         out.push('\n');
     }
-    let call = format!("r2i_core::core_{}({})", op.op_hash, core_args.join(", "));
-    if ret_ty == "*mut core::ffi::c_void" {
+    let call = format!("r2i_core::core_{}({})", id, core_args.join(", "));
+    if matches!(result, Output::Owned) {
         let _ = writeln!(out, "    {call} as *mut core::ffi::c_void");
     } else {
         let _ = writeln!(out, "    {call}");
@@ -900,25 +617,21 @@ fn emit_adapter_fn(out: &mut String, op: &VerifiedOperation, target: AdapterTarg
     out.push_str("}\n\n");
 }
 
-fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureOutput) {
-    let instance = format!("r2i_core::OP_{}", op.op_hash.to_uppercase());
-    let bits = |ty: &ScalarTy| match ty {
-        ScalarTy::F32 | ScalarTy::F64 => "f64::from(x).to_bits()",
-        _ => "x as u64",
-    };
+fn emit_owner_entries(out: &mut String, contract: &SealedContract, id: usize, op: &VerifiedOperation, result: &FutureOutput) {
+    let instance = format!("r2i_core::OP_{}", id);
     let decode = match result {
         FutureOutput::Unit => "() => (1, 0u64)".to_owned(),
-        FutureOutput::Value(ty) => format!("x => (1, {})", bits(ty)),
+        FutureOutput::Value(ty) => format!("x => (1, {})", scalar_bits(ty)),
         FutureOutput::Fallible(Some(ty)) => {
-            format!("Ok(x) => (1, {}), Err(e) => (4, e as u64)", bits(ty))
+            format!("Ok(x) => (1, {}), Err(e) => (4, e as u64)", scalar_bits(ty))
         }
         FutureOutput::Fallible(None) => "Ok(()) => (1, 0u64), Err(e) => (4, e as u64)".to_owned(),
-        FutureOutput::Item(ty) => format!("Some(x) => (1, {}), None => return 5", bits(ty)),
+        FutureOutput::Item(ty) => format!("Some(x) => (1, {}), None => return 5", scalar_bits(ty)),
         FutureOutput::Open { .. } => String::new(),
     };
     let size = op.receipt_bytes();
     let success = if let FutureOutput::Open { handle, fallible } = result {
-        let close = Entry::Close.symbol(op);
+        let close = Entry::Close.symbol(contract, op);
         let _ = writeln!(
             out,
             "#[unsafe(no_mangle)]\npub extern \"C\" fn {close}(key: u64) -> u64 {{\n    r2i_core::HOLD_{handle}.ticket(key).cancel().map_or_else(|e| e as u64, |_| 0)\n}}\n"
@@ -935,11 +648,25 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
     } else {
         format!("match value {{ {decode} }}")
     };
+    let _ = writeln!(
+        out,
+        r#"#[inline(always)]
+unsafe fn settle_{id}(out: *mut u8, result: Result<Option<r2i_core::Reply{id}>, i32>) -> u64 {{
+    let (tag, payload) = match result {{
+        Ok(Some(value)) => {success},
+        Ok(None) => return 2,
+        Err(e) => (3, e as u64),
+    }};
+    unsafe {{ out.cast::<u64>().write_unaligned(payload.to_le()) }};
+    tag
+}}
+"#
+    );
     let poll = r#"{
         let mut task = task;
         match task.poll() {
             Ok(core::task::Poll::Pending) => { task.into_raw(); return 0; }
-            Ok(core::task::Poll::Ready(value)) => Ok(Some(value)),
+            Ok(core::task::Poll::Ready(winner)) => Ok(winner),
             Err(e) => Err(e),
         }
     }"#;
@@ -948,7 +675,7 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
     );
     for (entry, action) in [
         (Entry::Poll, poll),
-        (Entry::Wait, "task.wait().map(Some)"),
+        (Entry::Wait, "task.wait()"),
         (Entry::Request, &request),
         (Entry::Cancel, "task.cancel()"),
     ] {
@@ -958,16 +685,11 @@ fn emit_owner_entries(out: &mut String, op: &VerifiedOperation, result: &FutureO
 pub unsafe extern "C" fn {symbol}(key: u64, out: *mut u8, bytes: i64) -> u64 {{
     let task = {instance}.ticket(key);
     if bytes != {size} || out.is_null() {{ return 6; }}
-    let (tag, payload) = match {action} {{
-        Ok(Some(value)) => {success},
-        Ok(None) => return 2,
-        Err(e) => (3, e as u64),
-    }};
-    unsafe {{ out.add(R2I_BUFFER_HEADER_BYTES).cast::<u64>().write_unaligned(payload.to_le()) }};
-    tag
+    let result = {action};
+    unsafe {{ settle_{id}(out, result) }}
 }}
 "#,
-            symbol = entry.symbol(op)
+            symbol = entry.symbol(contract, op)
         );
     }
 }
@@ -980,7 +702,7 @@ fn retain(handle: &str, reply: &str) -> String {
         let reply = {reply};
         match unsafe {{ r2i_core::HOLD_{handle}.start(core::future::ready(state)) }} {{
             Ok(next) => {{
-                unsafe {{ out.add(R2I_BUFFER_HEADER_BYTES + 8).cast::<u64>().write_unaligned(next.into_raw().to_le()) }};
+                unsafe {{ out.add(8).cast::<u64>().write_unaligned(next.into_raw().to_le()) }};
                 reply
             }}
             Err(error) => (3, error as u64),

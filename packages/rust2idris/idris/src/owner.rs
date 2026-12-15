@@ -8,14 +8,7 @@ use r2i_contract::{
 };
 use std::fmt::Write;
 
-pub fn present(contract: &SealedContract) -> bool {
-    contract
-        .operations
-        .iter()
-        .any(|op| matches!(op.returns, ReturnContract::Owner(_)))
-}
-
-pub fn emit(dst: &mut String, contract: &SealedContract, offset: u64) {
+pub fn emit(dst: &mut String, contract: &SealedContract) {
     let futures: Vec<_> = contract
         .operations
         .iter()
@@ -32,7 +25,6 @@ pub fn emit(dst: &mut String, contract: &SealedContract, offset: u64) {
         .map(|(op, _)| format!("Op_{}", op.as_name))
         .collect::<Vec<_>>();
     let _ = writeln!(dst, "data Operation = {}\n", tags.join(" | "));
-    let _ = writeln!(dst, "receiptOffset : Int\nreceiptOffset = {offset}\n");
     for (entry, method) in [
         (Entry::Poll, "Poll"),
         (Entry::Wait, "Wait"),
@@ -92,11 +84,20 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
     let mut args = String::new();
     let mut params = String::new();
     let mut start = String::new();
-    let mut held = String::new();
+    let (held, key, result_ty, failed, wrap) = if op.receiver().is_some() {
+        (
+            "Bits64 -> ",
+            " key",
+            "(Maybe Bits64)",
+            "Nothing",
+            "map Just $ ",
+        )
+    } else {
+        ("", "", "Bits64", "0", "")
+    };
     for p in &op.params {
         let i = p.index();
         if matches!(p, ParamContract::OpaqueHandle { .. }) {
-            held.push_str("Bits64 -> ");
             params.push_str(" key");
             continue;
         }
@@ -113,7 +114,7 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
                 sig.push_str("String -> ");
                 let _ = writeln!(
                     start,
-                    "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure 0"
+                    "  Just (b{i}, n{i}) <- stringToUtf8Buf a{i} | Nothing => pure {failed}"
                 );
                 let _ = write!(params, " b{i} n{i}");
                 continue;
@@ -129,7 +130,7 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
                 let _ = write!(params, " (cast a{i})");
                 let _ = writeln!(
                     start,
-                    "  True <- pure (a{i} <= 9223372036854775807) | False => pure 0"
+                    "  True <- pure (a{i} <= 9223372036854775807) | False => pure {failed}"
                 );
             }
             _ => {
@@ -137,11 +138,14 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
             }
         }
     }
-    let _ = write!(start, "  primIO (prim__{}{params})", Entry::Start.idris(op));
-    let key = if held.is_empty() { "" } else { " key" };
+    let _ = write!(
+        start,
+        "  {wrap}primIO (prim__{}{params})",
+        Entry::Start.idris(op)
+    );
     let _ = writeln!(
         dst,
-        "start{title} : {held}{sig}IO Bits64\nstart{title}{key}{args} = do\n{start}\n"
+        "start{title} : {held}{sig}IO {result_ty}\nstart{title}{key}{args} = do\n{start}\n"
     );
     let bytes = op.receipt_bytes();
     if let FutureOutput::Open { handle, fallible } = result {
@@ -149,7 +153,7 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
             (
                 "(Either Int32 a)",
                 "mapOutcome Right result",
-                "    4 => map (Completed . Left) (getInt32 output receiptOffset)\n",
+                "    4 => map (Completed . Left) (getInt32 output 0)\n",
             )
         } else {
             ("a", "result", "")
@@ -161,11 +165,11 @@ fn emit_operation(dst: &mut String, op: &VerifiedOperation, result: &FutureOutpu
 opened{title} use status output =
   case status of
     1 => do
-      key <- getBits64 output (receiptOffset + 8)
+      key <- getBits64 output 8
       Finished result <- execute (use {{r = ()}} (Mk{handle} key output))
       pure ({success})
     2 => pure Cancelled
-    3 => map DriverError (getInt32 output receiptOffset)
+    3 => map DriverError (getInt32 output 0)
 {failure}    _ => pure (DriverError (-2))
 
 export
@@ -188,9 +192,9 @@ export
         }
     };
     let value = |ty: &ScalarTy| match ty {
-        ScalarTy::Bool => "map (/= 0) (getBits8 output receiptOffset)".to_owned(),
-        ScalarTy::Usize => "getBits64 output receiptOffset".to_owned(),
-        _ => format!("get{} output receiptOffset", ty.transport().idris_name()),
+        ScalarTy::Bool => "map (/= 0) (getBits8 output 0)".to_owned(),
+        ScalarTy::Usize => "getBits64 output 0".to_owned(),
+        _ => format!("get{} output 0", ty.transport().idris_name()),
     };
     let (ty, ok, error) = match result {
         FutureOutput::Unit => ("()".to_string(), "pure (Completed ())".to_string(), ""),
@@ -205,7 +209,7 @@ export
                 "map (Completed . Right) ({})",
                 s.as_ref().map_or_else(|| "pure ()".to_owned(), value)
             ),
-            "    4 => map (Completed . Left) (getInt32 output receiptOffset)\n",
+            "    4 => map (Completed . Left) (getInt32 output 0)\n",
         ),
         FutureOutput::Open { .. } => unreachable!(),
     };
@@ -217,7 +221,7 @@ decode{title} status output =
   case status of
     1 => {ok}
     2 => pure Cancelled
-    3 => map DriverError (getInt32 output receiptOffset)
+    3 => map DriverError (getInt32 output 0)
 {error}    _ => pure (DriverError (-2))
 "#
     );

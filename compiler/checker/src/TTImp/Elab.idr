@@ -208,12 +208,11 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
          dumpConstraints "elab" 4 False
          defs <- get Ctxt
          chktm <- normaliseArgHoles defs env chktm
-         -- A literal whose type was an unknown where it was written takes its
-         -- one form now that its type is known (`settleLiterals`); a
-         -- pattern's literals are its constructors already.
-         chktm <- case mode of
-              InLHS _ => pure chktm
-              _ => settleLiterals !getPrimitiveNames env chktm
+         -- Solving a hole may expose a type-level literal. Pattern
+         -- literals were settled before checking the left hand side.
+         chktm <- readLiteralAt mode chktm $ \site => case site of
+              OnLeftHandSide => pure chktm
+              InTerm => settleLiterals !getPrimitiveNames env chktm
 
          -- Linearity and hole checking.
          -- on the LHS, all holes need to have been solved

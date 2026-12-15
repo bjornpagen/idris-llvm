@@ -20,46 +20,60 @@ import UOp.Pass.FoldState
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
 
--- Only branch decisions can distinguish paths through a constructor
--- grammar. Follow their dependencies through the recursive arguments too.
+-- Shared calls must agree on both control and observed payloads.
+-- The recursive argument edges close those demands over every depth.
 -- Each SSA definition is visited at most once, including on back edges.
-observed : FnGraph -> List UOpNode -> List Nat
-observed g calls = runST (\s => do
-  let cap = maxNodeCapI g.nodes
+observed : SM.SortedMap UOpId Equation -> FnGraph -> List BlockArg ->
+           List (Slots UOpId) -> List Nat
+observed rules g args calls = runST (\s => do
+  let cap = definitionCapacity g
+      slots = indexArgs g.regions
   defs <- loadNodeTblST {s} g.nodes
   work <- newVisitWorklist cap
   live <- newSTBitSet cap
   let push = \u => do _ <- pushWorklist work u; pure ()
-  forEachST g.nodes (\n => whenST (n.op == OpSwitch) (forEachST n.src push))
-  forEachST g.nodes (\_ => do
-    Just u <- popVisitOnce work | Nothing => pure ()
-    Just n <- lookupST defs u | Nothing => pure ()
-    case n.instr of
-      InstParam i _ => do
+  forEachST g.nodes (\n => case n.instr of
+    InstSwitch _ _ => forEachST n.src push
+    InstCon {} => whenJustST (SM.lookup n.nodeId rules) (\arm => do
+      let actuals = slotsOf n.src
+      forEachST arm.payloads (\(_, i) => whenJustST (slotAt i actuals) push))
+    _ => pure ())
+  drainVisitOnce work (\u => do
+    case SM.lookup u slots of
+      Just (_, i, _) => do
         setBitST live i
-        forEachST calls (\call => whenJustST (nthList i call.src) push)
-      _ => forEachST n.src push)
-  filterListST (testBitST live) (map fst (zip [0 .. length g.params] g.params)))
+        forEachST calls (\actuals => whenJustST (slotAt i actuals) push)
+      Nothing => do
+        Just n <- lookupST defs u | Nothing => pure ()
+        forEachST n.src push)
+  positions live 0 args [])
+  where
+    positions : STBitSet s -> Nat -> List BlockArg -> List Nat -> ST s (List Nat)
+    positions _ _ [] acc = pure (reverse acc)
+    positions live i (_ :: rest) acc = do
+      used <- testBitST live i
+      positions live (S i) rest (if used then i :: acc else acc)
 
 -- A second evaluation at the same observed arguments can only repeat
 -- the first. Sharing stays in a single statement spine: the first call
 -- must return before the second can execute, even for a partial producer.
-sharedCalls : FnGraph -> List UOpNode -> List (UOpId, UOpId)
-sharedCalls g calls =
-  let positions = observed g calls
-      key : UOpNode -> List UOpId
-      key = \n => mapMaybe (\i => nthList i n.src) positions
+sharedCalls : SM.SortedMap UOpId Equation -> FnGraph -> List BlockArg -> List UOpNode -> List (UOpId, UOpId)
+sharedCalls rules g args calls =
+  let rows = map (\n => (n.nodeId, slotsOf n.src)) calls
+      byId = SM.fromList rows
+      positions = observed rules g args (map snd rows)
+      key : Slots UOpId -> List UOpId
+      key = \actuals => mapMaybe (\i => slotAt i actuals) positions
       step : (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId)) -> UOpId -> (SM.SortedMap (List UOpId) UOpId, List (UOpId, UOpId))
-      step = \(seen, edits), u => case lookupNode u calls of
+      step = \(seen, edits), u => case SM.lookup u byId of
         Nothing => (seen, edits)
-        Just n => case SM.lookup (key n) seen of
+        Just n => let actual = key n in case SM.lookup actual seen of
           Just prior => (seen, (u, prior) :: edits)
-          Nothing => (SM.insert (key n) u seen, edits)
+          Nothing => (SM.insert actual u seen, edits)
   in concatMap (\r => snd (foldl step (SM.empty, []) r.stmts)) g.regions
 
 -- Control and termination must depend only on ordinary value arguments.
@@ -67,11 +81,11 @@ sharedCalls g calls =
 -- an unknown function, or carrying an ownership effect is outside the grammar.
 closed : String -> UOpNode -> Bool
 closed name n = case n.instr of
-  InstCon _ _ 0 => n.flags == 0 || n.flags == nfStaticCell
-  InstCall _ self => self == name && n.flags == 0
-  InstAlu op => n.flags == 0 && elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
+  InstCon _ _ form => holeMask form == 0
+  InstCall self => self == name
+  InstAlu op => elem op [AluAdd, AluSub, AluMul, AluAnd, AluOr, AluXor,
                                           AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe]
-  _ => n.flags == 0 && elem n.op [OpConst, OpParam, OpReturn, OpSwitch]
+  _ => elem n.op [OpConst, OpReturn, OpSwitch]
 
 -- The emitter and the algebraic model use the same transition.
 applyAffine : Monad m => (mul, add : t -> t -> m t) -> (a,b,x : t) -> m t
@@ -115,44 +129,51 @@ composeResidue n nz a b k c x =
   cong (map (\v => modNatNZ v n nz))
        (composeCorrect id (*) (+) (\_,_ => Refl) (\_,_ => Refl) a b k c x)
 
--- In a terminal arm with just one shared call, an additive observation
--- has the form k*x+c in the result word. Count x through the expression
--- DAG once. Leaving an unknown coefficient out loses only this reduction.
+-- In a terminal arm with one shared call, the return can be k*x+c.
+-- Scalar arguments affect the offset. A literal factor changes the
+-- coefficient as well. Evaluate both in the original word width.
 affineLoop : Width -> Signedness -> FnGraph -> Maybe FnGraph
 affineLoop w sign g = runST (\s => do
   arena <- loadFnArenaST {s} g
-  coeff <- newSTTable (length g.nodes)
+  coeff <- newSTTable (definitionCapacity g)
+  Just body <- lookupRegionST arena g.root | Nothing => pure Nothing
+  forEachST body.args (\a => insertST coeff a.argId (the Integer 0))
+  let constant = \u => do
+        Just n <- lookupNodeST arena u | Nothing => pure Nothing
+        let InstConst (CBits _ _ k) = n.instr | _ => pure Nothing
+        pure (Just k)
   forEachST g.nodes (\n => case (n.instr, n.src) of
     (InstConst _, _) => insertST coeff n.nodeId (the Integer 0)
-    (InstCall _ _, _) => insertST coeff n.nodeId 1
-    (InstAlu AluAdd, [u,v]) => do
+    (InstCall _, _) => insertST coeff n.nodeId 1
+    (InstAlu op, [u,v]) => do
       Just a <- lookupST coeff u | Nothing => pure ()
       Just b <- lookupST coeff v | Nothing => pure ()
-      insertST coeff n.nodeId (bitAdd w a b)
+      let put = insertST coeff n.nodeId
+      case op of
+        AluAdd => put (bitAdd w a b)
+        AluSub => put (bitSub w a b)
+        AluMul => do
+          ifST (a == 0 && b == 0) (put 0) $ do
+            Just k <- constant (if a == 0 then u else v) | Nothing => pure ()
+            put (bitMul w k (if a == 0 then b else a))
+        _ => pure ()
     _ => pure ())
   root <- readSTRef arena.nextRgn
-  let literal = \r, x => appendFreshPureST arena 0 g.retTy r [] (InstConst (CBits w sign x))
-  ps <- mapListST (\(i, (t,m)) => appendFreshParamST arena t root i m)
-                  (zip [0 .. length g.params] g.params)
+  let literal = \r, x => appendFreshPureST arena (TInt w sign) r [] (InstConst (CBits w sign x))
   one <- literal root 1
   zero <- literal root 0
-  let args = ps ++ [one, zero]
-  loop <- appendFreshStmtST arena nfTrmcLoop TUnit root args (InstLoop g.root)
-  entry <- appendFreshTermST arena 0 TUnit root args (InstJump g.root)
-  rid <- appendFreshRootRegionST arena ps [loop] entry
-  writeSTRef arena.rootRef rid
-  a <- appendFreshParamST arena g.retTy g.root (length ps) Owned
-  b <- appendFreshParamST arena g.retTy g.root (S (length ps)) Owned
+  scaleArg <- freshArgST arena g.retTy Owned
+  offsetArg <- freshArgST arena g.retTy Owned
+  _ <- enterLoopST arena ({stmts := []} body) [] [(scaleArg, one), (offsetArg, zero)]
+  let a = scaleArg.argId
+      b = offsetArg.argId
   -- The pending continuation is y => a*y+b. Compose on descent, even
   -- when k wraps to zero, since the recursive computation can diverge.
   Just _ <- mapStrictST (\r => do
     let home = r.rgnId
-        arm = if home == g.root
-          then mkChildRegion home rid RgnLoop (r.params ++ [a,b]) [] r.term
-          else { stmts := [] } r
-        mul = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluMul)
-        add = \u, v => appendFreshPureST arena 0 g.retTy home [u,v] (InstAlu AluAdd)
-    putRegionST arena arm
+        mul = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluMul)
+        add = \u, v => appendFreshPureST arena g.retTy home [u,v] (InstAlu AluAdd)
+    unlessST (home == g.root) (putRegionST arena ({stmts := []} r))
     Just t <- lookupNodeST arena r.term | Nothing => pure Nothing
     case (t.instr, t.src, r.stmts) of
       (InstSwitch _ _, _, []) => pure (Just ())
@@ -160,16 +181,17 @@ affineLoop w sign g = runST (\s => do
         case ss of
           [] => do
             offset <- applyAffine mul add a b v
-            putNodeST arena ({ src := [offset] } t)
+            putNodeST arena (mkTermNode t.nodeId t.home [offset] InstReturn).node
             pure (Just ())
           [u] => do
             Just call <- lookupNodeST arena u | Nothing => pure Nothing
+            let True = call.instr == InstCall g.fnName | False => pure Nothing
             Just k <- lookupST coeff v | Nothing => pure Nothing
             -- The original expression evaluated at x=0 is the offset c.
-            putNodeST arena (mkPureNode u 0 g.retTy home [] (InstConst (CBits w sign 0))).node
+            putNodeST arena (mkPureNode u (TInt w sign) home [] (InstConst (CBits w sign 0))).node
             factor <- literal home k
             (scale, offset) <- composeAffine mul add a b factor v
-            putNodeST arena (mkTermNode r.term 0 TUnit home (call.src ++ [scale,offset]) (InstJump g.root)).node
+            putNodeST arena (mkTermNode r.term home (scale :: offset :: call.src) (InstJump g.root)).node
             pure (Just ())
           _ => pure Nothing
       _ => pure Nothing) g.regions | Nothing => pure Nothing
@@ -180,51 +202,188 @@ affineLoop w sign g = runST (\s => do
 public export
 data FoldForm = ScalarWorker | ClosedLoop
 
+-- Follow the actual return values into their producers. One definition
+-- can feed many fields. It is evaluated once, and every consuming slot
+-- keeps its own operand. A different observation of the same value
+-- needs a product result and cannot overwrite this assignment.
+record Frontier where
+  constructor Visit
+  work : List (UOpId, String)
+  seen : SM.SortedMap UOpId String
+  cells : SM.SortedMap UOpId Equation
+  links : List (UOpId, (String,String))
+
+requireAt : Frontier -> UOpId -> String -> Maybe Frontier
+requireAt st u name = case SM.lookup u st.seen of
+  Just prior => if prior == name then Just st else Nothing
+  Nothing => Just ({work $= ((u,name) ::), seen $= SM.insert u name} st)
+
 export
-summarizeProducer : FnGraph -> FoldSpec -> Nat -> String -> Maybe (FnGraph, FoldForm)
-summarizeProducer g spec index name = do
-  TInt w sign <- pure spec.result | _ => Nothing
-  InstAlu op <- pure (accumInstr spec.combine) | _ => Nothing
-  _ <- guard (g.retTy == TSum spec.sid && all scalar g.params &&
-         all (\r => r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.params)) g.regions &&
-         all (closed g.fnName) g.nodes)
-  let calls = filter (\n => n.op == OpCall) g.nodes
-  _ <- guard (not (null calls) && any (\n => n.op == OpCon) g.nodes)
-  let edits = sharedCalls g calls
-      keep = \u => isNothing (lookupAssoc u edits)
-      use = \u => fromMaybe u (lookupAssoc u edits)
-      spine = \u => keep u && any (\n => n.nodeId == u) calls
-      update = \r => { stmts $= filter spine } r
-      nodes = map (\n => { src $= map use } n) (filter (keep . (.nodeId)) g.nodes)
-  (_, out) <- foldlM (lower op) (maxNodeCapI g.nodes, []) nodes
-  let worker = normalizeDenseIds ({ fnName := name, retTy := spec.result,
-                                    nodes := reverse out, regions := map update g.regions } g)
-  case op of
-    AluAdd => case affineLoop w sign worker of
-      Just loop => pure (loop, ClosedLoop)
-      Nothing => pure (worker, ScalarWorker)
-    _ => pure (worker, ScalarWorker)
+data Reading = ReadWith (SM.SortedMap UOpId Equation) (List (UOpId, (String,String)))
+
+export
+dependencies : Reading -> List (String,String)
+dependencies (ReadWith _ links) = map snd links
+
+export
+projected : SM.SortedMap String FoldSpec -> String -> FnGraph -> Maybe Reading
+projected folds observer g = do
+  spec <- SM.lookup observer folds
+  _ <- guard (g.retTy == TSum spec.sid && all localRegion g.regions)
+  first <- foldlM seed (Visit [] SM.empty SM.empty []) g.nodes
+  _ <- guard (not (null first.work))
+  let defs = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
+  done <- drain defs spec.result g.nodes first
+  _ <- guard (all (legal done) g.nodes)
+  pure (ReadWith done.cells (reverse done.links))
+  where
+    localRegion : RegionNode -> Bool
+    localRegion r = null r.decls && (r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args))
+
+    seed : Frontier -> UOpNode -> Maybe Frontier
+    seed st n = case (n.instr, n.src) of
+      (InstReturn, [v]) => requireAt st v observer
+      (InstTailCall _, _) => requireAt st n.nodeId observer
+      _ => Just st
+
+    enter : Ty -> Slots UOpId -> Frontier -> Child -> Maybe Frontier
+    enter result xs st child = do
+      f <- SM.lookup child.observer folds
+      _ <- guard (f.sid == child.domain && f.result == result)
+      v <- slotAt child.position xs
+      requireAt st v child.observer
+
+    visit : Ty -> Frontier -> String -> UOpNode -> Maybe Frontier
+    visit result st name n = do
+      f <- SM.lookup name folds
+      let link = \callee => Just ({links $= ((n.nodeId, (callee, name)) ::)} st)
+          observe = \s, c => do
+            _ <- guard (s == f.sid)
+            arm <- equation f c
+            _ <- guard (n.op /= OpConst || all floatingRecipe arm.code)
+            foldlM (enter result (slotsOf n.src)) ({cells $= SM.insert n.nodeId arm} st) arm.children
+      case n.instr of
+        InstCall to => link to
+        InstTailCall to => link to
+        InstConst (CAtom s c) => observe s c
+        InstCon s c FreshCell => observe s c
+        _ => Nothing
+
+    drain : SM.SortedMap UOpId UOpNode -> Ty -> List UOpNode -> Frontier -> Maybe Frontier
+    drain defs t fuel st = case st.work of
+      [] => Just st
+      (v, name) :: pending => case fuel of
+        [] => Nothing
+        _ :: rest => do
+          n <- SM.lookup v defs
+          next <- visit t ({work := pending} st) name n
+          drain defs t rest next
+
+    legal : Frontier -> UOpNode -> Bool
+    legal st n =
+      let changed = \u => isJust (SM.lookup u st.seen) in
+      case (n.instr, n.src) of
+        (InstReturn, [v]) => changed v
+        _ => case SM.lookup n.nodeId st.cells of
+          Nothing => not (any changed n.src)
+          Just arm =>
+            let actual = slotsOf n.src in
+            all (\(_, i) => maybe False (not . changed) (slotAt i actual)) arm.payloads
+
+record Output where
+  constructor Projected
+  fresh : Nat
+  rev : List UOpNode
+  sites : SM.SortedMap UOpId (List UOpId)
+  aliases : SM.SortedMap UOpId UOpId
+
+-- Instantiate the observer DAG once at this occurrence. A direct field
+-- return contributes only a substitution. All scheduled operations take
+-- the constructor's place in its region, including exact big arithmetic.
+instantiate : UOpNode -> Equation -> Output -> Maybe Output
+instantiate site arm out = do
+  let actual = slotsOf site.src
+      bind = \env, (v, slot) => do
+        u <- slotAt slot actual
+        pure (SM.insert v u env)
+  fields <- foldlM bind SM.empty arm.payloads
+  inputs <- foldlM (\env, child => bind env (child.value, child.position)) fields arm.children
+  (names, built, stmts) <- foldlM copy (inputs, out, []) arm.code
+  value <- SM.lookup arm.returned names
+  let refs = if value == site.nodeId then built.aliases else SM.insert site.nodeId value built.aliases
+  pure ({sites $= SM.insert site.nodeId (reverse stmts), aliases := refs} built)
+  where
+    copy : (SM.SortedMap UOpId UOpId, Output, List UOpId) -> UOpNode ->
+           Maybe (SM.SortedMap UOpId UOpId, Output, List UOpId)
+    copy (names, work, ss) n = do
+      src <- remapSrcM (\v => SM.lookup v names) n.src
+      let final = n.nodeId == arm.returned
+          u = if final then site.nodeId else work.fresh
+          fresh = if final then work.fresh else S work.fresh
+          next = relabelNode u site.home n src
+          more = if opRole n.op == RoleStmt then u :: ss else ss
+      pure (SM.insert n.nodeId u names, {fresh := fresh, rev $= (next ::)} work, more)
+
+-- Substitutions can chain through an arbitrary number of identity arms.
+-- Reaching the end of the definition inventory without a representative
+-- fails the whole edit instead of interpreting a cycle as an identity.
+finish : FnGraph -> Output -> Maybe FnGraph
+finish g out = do
+  ns <- traverse redirect (reverse out.rev)
+  let splice = \u => fromMaybe [u] (SM.lookup u out.sites)
+      update = \r => {stmts $= concatMap splice} r
+  pure ({nodes := ns, regions $= map update} g)
+  where
+    follow : List UOpNode -> UOpId -> Maybe UOpId
+    follow fuel u = case SM.lookup u out.aliases of
+      Nothing => Just u
+      Just v => case fuel of
+        [] => Nothing
+        _ :: rest => follow rest v
+
+    redirect : UOpNode -> Maybe UOpNode
+    redirect n = map (withNodeSrc n) (remapSrcM (follow g.nodes) n.src)
+
+export
+summarizeProducer : FnGraph -> FoldSpec -> String -> Reading ->
+                    ((String,String) -> Maybe String) -> Maybe (FnGraph, FoldForm)
+summarizeProducer g spec name (ReadWith bodies links) resolve = do
+  root <- fastRootRegion g
+  routes <- traverse (\(u, key) => map (u,) (resolve key)) links
+  let targets = SM.fromList routes
+      calls = filter (\n => n.op == OpCall) g.nodes
+      whole = spec.result /= TBig && all (scalar . argSpec) root.args &&
+              all (closed g.fnName) g.nodes &&
+              all (\n => SM.lookup n.nodeId targets == Just name) calls
+      edits = if whole && length calls > 1 then sharedCalls bodies g root.args calls else []
+      retired = SM.fromList (map (\(u, _) => (u, [])) edits)
+      start = Projected (definitionCapacity g) [] retired (SM.fromList edits)
+  out <- foldlM (lower targets) start g.nodes
+  worker <- finish ({fnName := name, retTy := spec.result} g) out
+  case spec.basis >>= (\(op, seed) => closeFold op seed worker) of
+    Just loop => pure (loop, if isClosedLoop loop then ClosedLoop else ScalarWorker)
+    Nothing => do
+      let body = normalizeDenseIds worker
+      case (whole && not (null calls), spec.result) of
+        (True, TInt w sign) => case affineLoop w sign body of
+          Just loop => pure (loop, ClosedLoop)
+          Nothing => pure (body, ScalarWorker)
+        _ => pure (body, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True
     scalar (TBool, Owned) = True
     scalar _ = False
 
-    lower : AluOp -> (Nat, List UOpNode) -> UOpNode -> Maybe (Nat, List UOpNode)
-    lower op (next, acc) n = do
-      let emit = \node => Just (next, node :: acc)
-          constant = \u, x => (mkPureNode u 0 spec.result n.home [] (InstConst x)).node
-      case n.instr of
-        InstConst (CAtom s c) => do
-          _ <- guard (s == spec.sid && c == spec.baseCtor)
-          emit (constant n.nodeId spec.base)
-        InstCall _ _ => emit (mkStmtNode n.nodeId 0 spec.result n.home n.src (InstCall index name)).node
-        InstCon s c 0 => do
-          _ <- guard (s == spec.sid && c == spec.stepCtor)
-          args <- traverse (\k => nthList k n.src) spec.slots
-          let add = \(i, vs), x =>
-                (S i, (mkPureNode (S i) 0 spec.result n.home [i, x] (InstAlu op)).node :: vs)
-          let (last, top :: more) = foldl add (next, [constant next spec.weight]) args
-              | _ => Nothing
-          pure (last, { nodeId := n.nodeId } top :: more ++ acc)
-        _ => emit n
+    lower : SM.SortedMap UOpId String -> Output -> UOpNode -> Maybe Output
+    lower targets out n =
+      let emit = \node => Just ({rev $= (node ::)} out) in
+      case SM.lookup n.nodeId bodies of
+        Just arm => instantiate n arm out
+        Nothing => case SM.lookup n.nodeId targets of
+          Nothing => emit n
+          Just dest => case n.instr of
+            InstCall _ => if isJust (SM.lookup n.nodeId out.aliases) then Just out else
+              emit (mkStmtNode n.nodeId spec.result n.home n.src (InstCall dest) {result = Refl}).node
+            InstTailCall _ => emit (mkTermNode n.nodeId n.home n.src (InstTailCall dest)).node
+            _ => Nothing

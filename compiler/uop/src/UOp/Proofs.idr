@@ -1,17 +1,17 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Machine-checked soundness proofs for the 44-op Scoped-Region UOp kernel.
+||| Machine-checked soundness proofs for the Scoped-Region UOp kernel.
 |||
 ||| Covers:
-||| 1. Closed 44-op cardinality, completeness, uniqueness (`NoDup`), and codecs.
+||| 1. Closed opcode cardinality, completeness, uniqueness (`NoDup`), and codecs.
 ||| 2. Unforgeability of linear capabilities (`TReuseTok`, `THolePtr`, `TSum`, `TLArray`).
 ||| 3. Scoped hash-consing soundness (op purity, scoped table dominance/isolation,
-|||    and read-only deterministic `evalPureTyped` + `where`/DCE semantic proofs).
+|||    heap independence and selection on the executable scalar evaluator).
 ||| 4. Perceus heap-conservation & linear capability proofs directly over `UOp.Eval`
 |||    (`swapSlot`, `exchangeSlot`, `resetCell`, `reuseCell`, `fillHole`, `takeHole`).
 ||| 5. General niche layout round-trip proofs (arbitrary parameters) + sentinels.
-||| 6. Binary `.uir` wire codec bijections across all 14 sub-enums & primitives.
-||| 7. Totality, borrow, phase-boundary, and fuel-free `TypeEnv` fixpoint soundness.
+||| 6. Binary `.uir` wire codec bijections for sub-enums and primitives.
+||| 7. Phase boundaries and fuel-free `TypeEnv` fixpoints.
 module UOp.Proofs
 
 import Data.List
@@ -27,14 +27,15 @@ import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Props
-import UOp.Rewrite
+import UOp.Pass.InlineUtil
+import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 import UOp.Wire
 
 %default total
 
--- 1. Closed 44-Op Algebra, Completeness, NoDup & Codec Bijections
+-- 1. Closed Op Algebra, Completeness, NoDup & Codec Bijections
 
 public export
 data NoDup : List a -> Type where
@@ -42,157 +43,102 @@ data NoDup : List a -> Type where
   NDCons : {0 x : a} -> {0 xs : List a} -> (Not (Elem x xs)) -> NoDup xs -> NoDup (x :: xs)
 
 public export
-opCountIs44 : length UOp.Op.allOps = 44
-opCountIs44 = Refl
+opCountIs38 : length UOp.Op.allOps = 38
+opCountIs38 = Refl
 
 public export
 opCountWithinCap : LTE (length UOp.Op.allOps) 45
-opCountWithinCap = lteAddRight 44 {m = 1}
+opCountWithinCap = lteAddRight 38 {m = 7}
 
 public export
-retiredOpcodeAbsent : opFromCode 33 = Nothing
-retiredOpcodeAbsent = Refl
+retiredOpcodesAbsent : (opFromCode 1 = Nothing, opFromCode 5 = Nothing,
+                        opFromCode 6 = Nothing, opFromCode 14 = Nothing,
+                        opFromCode 15 = Nothing,
+                        opFromCode 33 = Nothing, opFromCode 36 = Nothing)
+retiredOpcodesAbsent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+||| These are structural facts about an opcode. Admission establishes
+||| definedness and permits only immediate operands to move as recipes.
+public export
+record ScalarFamily (o : Op) where
+  constructor Inert
+  pureKind : opMayHaveEffect o = False
+  noAlloc : opAllocates o = False
+  noRead : opReadsMutable o = False
+  noWrite : opWritesMemory o = False
+  noBarrier : opInvalidatesHeapReads o = False
+  noBlock : isBlockOp o = False
+
+||| One exhaustive argument covers the inventory, codecs and the facts
+||| used by hash-consing, inlining and GPU operation admission.
+public export
+record OpLaws (o : Op) where
+  constructor CheckedOp
+  present : Elem o UOp.Op.allOps
+  printed : parseOpName (opName o) = Just o
+  encoded : opFromCode (opCode o) = Just o
+  reflexive : (opCode o == opCode o) = True
+  0 recipe : opCanHashCons o = True -> ScalarFamily o
+  0 device : opAllocates o = True -> gpuOpAllowed o = True -> o = OpAlloc
+
+0 inert : {o : Op} -> {auto 0 ok : opMayHaveEffect o = False} ->
+          {auto 0 a : opAllocates o = False} -> {auto 0 r : opReadsMutable o = False} ->
+          {auto 0 w : opWritesMemory o = False} -> {auto 0 b : opInvalidatesHeapReads o = False} ->
+          {auto 0 f : isBlockOp o = False} -> opCanHashCons o = True -> ScalarFamily o
+inert _ = Inert ok a r w b f
+
+public export
+opLaws : (o : Op) -> OpLaws o
+opLaws OpConst       = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpAlu         = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpCast        = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpWhere       = CheckedOp %search Refl Refl Refl inert absurd
+opLaws OpJump        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpSwitch      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReturn      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCall        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpTailCall    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpGuard       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCrash       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpCon         = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpField       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpTag         = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpLambda      = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpApply       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpMemoDelay   = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpMemoForce   = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayBuild  = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpArrayIndex  = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayView   = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpRange       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReduce      = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpBarrier     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpAlloc       = CheckedOp %search Refl Refl Refl absurd (\_,_ => Refl)
+opLaws OpLoad        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpStore       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpExchange    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpArrayUpdate = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpShuffle     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpDup         = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpDrop        = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpIsUnique    = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReset       = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpReuse       = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpHole        = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
+opLaws OpFrameOp     = CheckedOp %search Refl Refl Refl absurd absurd
+opLaws OpExtCall     = CheckedOp %search Refl Refl Refl absurd (\_ => absurd)
 
 public export
 allOpsComplete : (o : Op) -> Elem o UOp.Op.allOps
-allOpsComplete OpConst       = Here
-allOpsComplete OpParam       = There Here
-allOpsComplete OpAlu         = There (There Here)
-allOpsComplete OpCast        = There (There (There Here))
-allOpsComplete OpWhere       = There (There (There (There Here)))
-allOpsComplete OpJoin        = There (There (There (There (There Here))))
-allOpsComplete OpLoop        = There (There (There (There (There (There Here)))))
-allOpsComplete OpJump        = There (There (There (There (There (There (There Here))))))
-allOpsComplete OpSwitch      = There (There (There (There (There (There (There (There Here)))))))
-allOpsComplete OpReturn      = There (There (There (There (There (There (There (There (There Here))))))))
-allOpsComplete OpCall        = There (There (There (There (There (There (There (There (There (There Here)))))))))
-allOpsComplete OpTailCall    = There (There (There (There (There (There (There (There (There (There (There Here))))))))))
-allOpsComplete OpGuard       = There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))
-allOpsComplete OpCrash       = There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))
-allOpsComplete OpUnreachable = There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))
-allOpsComplete OpWait        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))
-allOpsComplete OpCon         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))
-allOpsComplete OpField       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))
-allOpsComplete OpTag         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))
-allOpsComplete OpLambda      = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))
-allOpsComplete OpApply       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))
-allOpsComplete OpMemoDelay   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))
-allOpsComplete OpMemoForce   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))
-allOpsComplete OpArrayBuild  = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))
-allOpsComplete OpArrayIndex  = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))
-allOpsComplete OpArrayView   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))
-allOpsComplete OpRange       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))
-allOpsComplete OpReduce      = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))
-allOpsComplete OpBarrier     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))
-allOpsComplete OpAlloc       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))
-allOpsComplete OpLoad        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))
-allOpsComplete OpStore       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))
-allOpsComplete OpExchange    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))
-allOpsComplete OpArrayUpdate = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))
-allOpsComplete OpShuffle     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))
-allOpsComplete OpAsyncCopy   = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))
-allOpsComplete OpDup         = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))
-allOpsComplete OpDrop        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))
-allOpsComplete OpIsUnique    = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReset       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpReuse       = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpHole        = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpFrameOp     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here)))))))))))))))))))))))))))))))))))))))))
-allOpsComplete OpExtCall     = There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There (There Here))))))))))))))))))))))))))))))))))))))))))
+allOpsComplete o = (opLaws o).present
 
 public export
 parsePrintOpRoundtrip : (o : Op) -> parseOpName (opName o) = Just o
-parsePrintOpRoundtrip OpConst       = Refl
-parsePrintOpRoundtrip OpParam       = Refl
-parsePrintOpRoundtrip OpAlu         = Refl
-parsePrintOpRoundtrip OpCast        = Refl
-parsePrintOpRoundtrip OpWhere       = Refl
-parsePrintOpRoundtrip OpJoin        = Refl
-parsePrintOpRoundtrip OpLoop        = Refl
-parsePrintOpRoundtrip OpJump        = Refl
-parsePrintOpRoundtrip OpSwitch      = Refl
-parsePrintOpRoundtrip OpReturn      = Refl
-parsePrintOpRoundtrip OpCall        = Refl
-parsePrintOpRoundtrip OpTailCall    = Refl
-parsePrintOpRoundtrip OpGuard       = Refl
-parsePrintOpRoundtrip OpCrash       = Refl
-parsePrintOpRoundtrip OpUnreachable = Refl
-parsePrintOpRoundtrip OpWait        = Refl
-parsePrintOpRoundtrip OpCon         = Refl
-parsePrintOpRoundtrip OpField       = Refl
-parsePrintOpRoundtrip OpTag         = Refl
-parsePrintOpRoundtrip OpLambda      = Refl
-parsePrintOpRoundtrip OpApply       = Refl
-parsePrintOpRoundtrip OpMemoDelay   = Refl
-parsePrintOpRoundtrip OpMemoForce   = Refl
-parsePrintOpRoundtrip OpArrayBuild  = Refl
-parsePrintOpRoundtrip OpArrayIndex  = Refl
-parsePrintOpRoundtrip OpArrayView   = Refl
-parsePrintOpRoundtrip OpRange       = Refl
-parsePrintOpRoundtrip OpReduce      = Refl
-parsePrintOpRoundtrip OpBarrier     = Refl
-parsePrintOpRoundtrip OpAlloc       = Refl
-parsePrintOpRoundtrip OpLoad        = Refl
-parsePrintOpRoundtrip OpStore       = Refl
-parsePrintOpRoundtrip OpExchange    = Refl
-parsePrintOpRoundtrip OpArrayUpdate = Refl
-parsePrintOpRoundtrip OpShuffle     = Refl
-parsePrintOpRoundtrip OpAsyncCopy   = Refl
-parsePrintOpRoundtrip OpDup         = Refl
-parsePrintOpRoundtrip OpDrop        = Refl
-parsePrintOpRoundtrip OpIsUnique    = Refl
-parsePrintOpRoundtrip OpReset       = Refl
-parsePrintOpRoundtrip OpReuse       = Refl
-parsePrintOpRoundtrip OpHole        = Refl
-parsePrintOpRoundtrip OpFrameOp     = Refl
-parsePrintOpRoundtrip OpExtCall     = Refl
+parsePrintOpRoundtrip o = (opLaws o).printed
 
 public export
 opCodeRoundtrip : (o : Op) -> opFromCode (opCode o) = Just o
-opCodeRoundtrip OpConst       = Refl
-opCodeRoundtrip OpParam       = Refl
-opCodeRoundtrip OpAlu         = Refl
-opCodeRoundtrip OpCast        = Refl
-opCodeRoundtrip OpWhere       = Refl
-opCodeRoundtrip OpJoin        = Refl
-opCodeRoundtrip OpLoop        = Refl
-opCodeRoundtrip OpJump        = Refl
-opCodeRoundtrip OpSwitch      = Refl
-opCodeRoundtrip OpReturn      = Refl
-opCodeRoundtrip OpCall        = Refl
-opCodeRoundtrip OpTailCall    = Refl
-opCodeRoundtrip OpGuard       = Refl
-opCodeRoundtrip OpCrash       = Refl
-opCodeRoundtrip OpUnreachable = Refl
-opCodeRoundtrip OpWait        = Refl
-opCodeRoundtrip OpCon         = Refl
-opCodeRoundtrip OpField       = Refl
-opCodeRoundtrip OpTag         = Refl
-opCodeRoundtrip OpLambda      = Refl
-opCodeRoundtrip OpApply       = Refl
-opCodeRoundtrip OpMemoDelay   = Refl
-opCodeRoundtrip OpMemoForce   = Refl
-opCodeRoundtrip OpArrayBuild  = Refl
-opCodeRoundtrip OpArrayIndex  = Refl
-opCodeRoundtrip OpArrayView   = Refl
-opCodeRoundtrip OpRange       = Refl
-opCodeRoundtrip OpReduce      = Refl
-opCodeRoundtrip OpBarrier     = Refl
-opCodeRoundtrip OpAlloc       = Refl
-opCodeRoundtrip OpLoad        = Refl
-opCodeRoundtrip OpStore       = Refl
-opCodeRoundtrip OpExchange    = Refl
-opCodeRoundtrip OpArrayUpdate = Refl
-opCodeRoundtrip OpShuffle     = Refl
-opCodeRoundtrip OpAsyncCopy   = Refl
-opCodeRoundtrip OpDup         = Refl
-opCodeRoundtrip OpDrop        = Refl
-opCodeRoundtrip OpIsUnique    = Refl
-opCodeRoundtrip OpReset       = Refl
-opCodeRoundtrip OpReuse       = Refl
-opCodeRoundtrip OpHole        = Refl
-opCodeRoundtrip OpFrameOp     = Refl
-opCodeRoundtrip OpExtCall     = Refl
+opCodeRoundtrip o = (opLaws o).encoded
 
 public export
 opCodeInjective : (o1, o2 : Op) -> opCode o1 = opCode o2 -> o1 = o2
@@ -208,71 +154,21 @@ elemOpCode : Op -> List Op -> Bool
 elemOpCode _ []        = False
 elemOpCode x (y :: ys) = (opCode x == opCode y) || elemOpCode x ys
 
+distinctOpsList : List Op -> Bool
+distinctOpsList []        = True
+distinctOpsList (x :: xs) = not (elemOpCode x xs) && distinctOpsList xs
+
 public export
 allOpCodesDistinct : Bool
-allOpCodesDistinct = distinctOps UOp.Op.allOps
-  where
-    distinctOps : List Op -> Bool
-    distinctOps []        = True
-    distinctOps (x :: xs) = not (elemOpCode x xs) && distinctOps xs
+allOpCodesDistinct = distinctOpsList UOp.Op.allOps
 
 public export
 allOpCodesDistinctHolds : UOp.Proofs.allOpCodesDistinct = True
 allOpCodesDistinctHolds = Refl
 
-opCodeEqRefl : (o : Op) -> (opCode o == opCode o) = True
-opCodeEqRefl OpConst       = Refl
-opCodeEqRefl OpParam       = Refl
-opCodeEqRefl OpAlu         = Refl
-opCodeEqRefl OpCast        = Refl
-opCodeEqRefl OpWhere       = Refl
-opCodeEqRefl OpJoin        = Refl
-opCodeEqRefl OpLoop        = Refl
-opCodeEqRefl OpJump        = Refl
-opCodeEqRefl OpSwitch      = Refl
-opCodeEqRefl OpReturn      = Refl
-opCodeEqRefl OpCall        = Refl
-opCodeEqRefl OpTailCall    = Refl
-opCodeEqRefl OpGuard       = Refl
-opCodeEqRefl OpCrash       = Refl
-opCodeEqRefl OpUnreachable = Refl
-opCodeEqRefl OpWait        = Refl
-opCodeEqRefl OpCon         = Refl
-opCodeEqRefl OpField       = Refl
-opCodeEqRefl OpTag         = Refl
-opCodeEqRefl OpLambda      = Refl
-opCodeEqRefl OpApply       = Refl
-opCodeEqRefl OpMemoDelay   = Refl
-opCodeEqRefl OpMemoForce   = Refl
-opCodeEqRefl OpArrayBuild  = Refl
-opCodeEqRefl OpArrayIndex  = Refl
-opCodeEqRefl OpArrayView   = Refl
-opCodeEqRefl OpRange       = Refl
-opCodeEqRefl OpReduce      = Refl
-opCodeEqRefl OpBarrier     = Refl
-opCodeEqRefl OpAlloc       = Refl
-opCodeEqRefl OpLoad        = Refl
-opCodeEqRefl OpStore       = Refl
-opCodeEqRefl OpExchange    = Refl
-opCodeEqRefl OpArrayUpdate = Refl
-opCodeEqRefl OpShuffle     = Refl
-opCodeEqRefl OpAsyncCopy   = Refl
-opCodeEqRefl OpDup         = Refl
-opCodeEqRefl OpDrop        = Refl
-opCodeEqRefl OpIsUnique    = Refl
-opCodeEqRefl OpReset       = Refl
-opCodeEqRefl OpReuse       = Refl
-opCodeEqRefl OpHole        = Refl
-opCodeEqRefl OpFrameOp     = Refl
-opCodeEqRefl OpExtCall     = Refl
-
-distinctOpsList : List Op -> Bool
-distinctOpsList []        = True
-distinctOpsList (x :: xs) = not (elemOpCode x xs) && distinctOpsList xs
-
 notElemByCode : (x : Op) -> (xs : List Op) -> elemOpCode x xs = False -> Not (Elem x xs)
 notElemByCode x (x :: ys) h Here =
-  absurd (replace {p = \b => (b || elemOpCode x ys) = False} (opCodeEqRefl x) h)
+  absurd (replace {p = \b => (b || elemOpCode x ys) = False} (opLaws x).reflexive h)
 notElemByCode x (y :: ys) h (There e) =
   notElemByCode x ys (orFalseR (opCode x == opCode y) (elemOpCode x ys) h) e
   where
@@ -297,7 +193,7 @@ distinctOpsSound (x :: xs) prf =
 
 public export
 allOpsNoDup : NoDup UOp.Op.allOps
-allOpsNoDup = distinctOpsSound UOp.Op.allOps Refl
+allOpsNoDup = distinctOpsSound UOp.Op.allOps allOpCodesDistinctHolds
 
 -- 2. Unforgeability of Linear Capabilities & Arithmetic/Cast Soundness/Completeness
 
@@ -316,69 +212,82 @@ decideArithFloatJust AFBF16 = Refl
 decideArithFloatJust AFF32  = Refl
 decideArithFloatJust AFF64  = Refl
 
-||| Soundness of `CastTyping` with respect to the verifier predicate `castTypesOk`.
+-- Projecting from the conversion and its result alone is exact once
+-- the input type is checked. In particular numeric narrowing into a
+-- machine integer must read a managed value, even if the output is dead.
 public export
-castTypingSound : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a b -> castTypesOk cop a b = True
-castTypingSound (CTZExt {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
-castTypingSound (CTSExt {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in Refl
-castTypingSound (CTTrunc {w1} {w2} {ok}) =
-  rewrite boolTrueRestore (widthBits w2 < widthBits w1) ok in Refl
-castTypingSound (CTSIToFP {flt = AFF16})  = Refl
-castTypingSound (CTSIToFP {flt = AFBF16}) = Refl
-castTypingSound (CTSIToFP {flt = AFF32})  = Refl
-castTypingSound (CTSIToFP {flt = AFF64})  = Refl
-castTypingSound (CTUIToFP {flt = AFF16})  = Refl
-castTypingSound (CTUIToFP {flt = AFBF16}) = Refl
-castTypingSound (CTUIToFP {flt = AFF32})  = Refl
-castTypingSound (CTUIToFP {flt = AFF64})  = Refl
-castTypingSound (CTFPToSI {flt = AFF16})  = Refl
-castTypingSound (CTFPToSI {flt = AFBF16}) = Refl
-castTypingSound (CTFPToSI {flt = AFF32})  = Refl
-castTypingSound (CTFPToSI {flt = AFF64})  = Refl
-castTypingSound (CTFPToUI {flt = AFF16})  = Refl
-castTypingSound (CTFPToUI {flt = AFBF16}) = Refl
-castTypingSound (CTFPToUI {flt = AFF32})  = Refl
-castTypingSound (CTFPToUI {flt = AFF64})  = Refl
-castTypingSound (CTBitcast bc) = go bc
+CastFacts : CastOp -> Ty -> Ty -> Type
+CastFacts op a b = (castTypesOk op a b = True,
+                    scalarCast op b = not (isManagedTy a || isManagedTy b))
+
+0 floatImmediate : IsArithFloat t -> isManagedTy t = False
+floatImmediate AFF16 = Refl
+floatImmediate AFBF16 = Refl
+floatImmediate AFF32 = Refl
+floatImmediate AFF64 = Refl
+
+public export
+0 castFacts : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a b -> CastFacts cop a b
+castFacts (CTZExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in (Refl, Refl)
+castFacts (CTSExt {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w1 < widthBits w2) ok in (Refl, Refl)
+castFacts (CTTrunc {w1} {w2} {ok}) =
+  rewrite boolTrueRestore (widthBits w2 < widthBits w1) ok in (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF16})  = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF32})  = (Refl, Refl)
+castFacts (CTSIToFP {flt = AFF64})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF16})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF32})  = (Refl, Refl)
+castFacts (CTUIToFP {flt = AFF64})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF16})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF32})  = (Refl, Refl)
+castFacts (CTFPToSI {flt = AFF64})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF16})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFBF16}) = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF32})  = (Refl, Refl)
+castFacts (CTFPToUI {flt = AFF64})  = (Refl, Refl)
+castFacts (CTBitcast bc) = go bc
   where
-    go : {x, y : Ty} -> (c : CanBitcast x y) -> castTypesOk CastBitcast x y = True
-    go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in Refl
-    go BitcastI64F64        = Refl
-    go BitcastF64I64        = Refl
-    go BitcastI32F32        = Refl
-    go BitcastF32I32        = Refl
-    go BitcastI16F16        = Refl
-    go BitcastF16I16        = Refl
-    go BitcastI16BF16       = Refl
-    go BitcastBF16I16       = Refl
-    go BitcastI8F8E4M3      = Refl
-    go BitcastF8E4M3I8      = Refl
-    go BitcastI8F8E5M2      = Refl
-    go BitcastF8E5M2I8      = Refl
-    go BitcastI8Packed4     = Refl
-    go BitcastPacked4I8     = Refl
-    go BitcastU32Char       = Refl
-    go BitcastCharU32       = Refl
-castTypingSound CTNumWiden = Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in Refl
-castTypingSound (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in Refl
-castTypingSound CTNumNarrow = Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFBF16} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF32} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32 < floatRank a) ok in Refl
-castTypingSound (CTNumNarrowFloat {a} {fltA} {fltB = AFF64} {ok}) =
-  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64 < floatRank a) ok in Refl
+    go : {x, y : Ty} -> (c : CanBitcast x y) -> CastFacts CastBitcast x y
+    go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in (Refl, Refl)
+    go BitcastI64F64        = (Refl, Refl)
+    go BitcastF64I64        = (Refl, Refl)
+    go BitcastI32F32        = (Refl, Refl)
+    go BitcastF32I32        = (Refl, Refl)
+    go BitcastI16F16        = (Refl, Refl)
+    go BitcastF16I16        = (Refl, Refl)
+    go BitcastI16BF16       = (Refl, Refl)
+    go BitcastBF16I16       = (Refl, Refl)
+    go BitcastI8F8E4M3      = (Refl, Refl)
+    go BitcastF8E4M3I8      = (Refl, Refl)
+    go BitcastI8F8E5M2      = (Refl, Refl)
+    go BitcastF8E5M2I8      = (Refl, Refl)
+    go BitcastI8Packed4     = (Refl, Refl)
+    go BitcastPacked4I8     = (Refl, Refl)
+    go BitcastCharU32       = (Refl, Refl)
+castFacts CTNumWiden = (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TBF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF32) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF64) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts CTIntChar = (Refl, Refl)
+castFacts CTNumNarrow = (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF16 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFBF16} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TBF16 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF32} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF32 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
+castFacts (CTNumNarrowFloat {a} {fltA} {fltB = AFF64} {ok}) =
+  rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank TF64 < floatRank a) ok in rewrite floatImmediate fltA in (Refl, Refl)
 
 ||| Completeness of `castTypesOk`: every cast accepted by the verifier yields a
 ||| canonical `CastTyping` derivation.
@@ -408,27 +317,27 @@ castTypesOkRejectsLArray _ _ _ _ = Refl
 
 ||| No cast operation can ever fabricate a `TReuseTok`.
 public export
-castNeverForgesReuseTok : {cop : CastOp} -> {a : Ty} -> CastTyping cop a TReuseTok -> Void
+0 castNeverForgesReuseTok : {cop : CastOp} -> {a : Ty} -> CastTyping cop a TReuseTok -> Void
 castNeverForgesReuseTok {cop} {a} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsReuseTok cop a))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsReuseTok cop a))
 
 ||| No cast operation can ever fabricate a `THolePtr`.
 public export
-castNeverForgesHolePtr : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a (THolePtr b) -> Void
+0 castNeverForgesHolePtr : {cop : CastOp} -> {a, b : Ty} -> CastTyping cop a (THolePtr b) -> Void
 castNeverForgesHolePtr {cop} {a} {b} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsHolePtr cop a b))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsHolePtr cop a b))
 
 ||| No cast operation can ever fabricate a heap sum cell.
 public export
-castNeverForgesSum : {cop : CastOp} -> {a : Ty} -> {sid : Nat} -> CastTyping cop a (TSum sid) -> Void
+0 castNeverForgesSum : {cop : CastOp} -> {a : Ty} -> {sid : Nat} -> CastTyping cop a (TSum sid) -> Void
 castNeverForgesSum {cop} {a} {sid} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsSum cop a sid))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsSum cop a sid))
 
 ||| No cast operation can ever fabricate a linear array handle.
 public export
-castNeverForgesLArray : {cop : CastOp} -> {a : Ty} -> {r : Nat} -> {b : Ty} -> CastTyping cop a (TLArray r b) -> Void
+0 castNeverForgesLArray : {cop : CastOp} -> {a : Ty} -> {r : Nat} -> {b : Ty} -> CastTyping cop a (TLArray r b) -> Void
 castNeverForgesLArray {cop} {a} {r} {b} ct =
-  absurd (trans (sym (castTypingSound ct)) (castTypesOkRejectsLArray cop a r b))
+  absurd (trans (sym (fst (castFacts ct))) (castTypesOkRejectsLArray cop a r b))
 
 decideUnaryIntSound : (op : AluOp) -> (ctor : {w : Width} -> {s : Signedness} -> AluUnaryTyping op (TInt w s) (TInt w s)) ->
                       (w : Width) -> (s : Signedness) ->
@@ -806,59 +715,9 @@ arithFloatWidenNarrowAllowed = (Refl, Refl, Refl, Refl, Refl)
 -- 3. Scoped Hash-Consing & Pure Operational Semantics Soundness
 
 public export
-hashConsSound : (o : Op) -> opCanHashCons o = True ->
-                (opMayHaveEffect o = False,
-                 opAllocates o = False,
-                 opReadsMutable o = False,
-                 opWritesMemory o = False)
-hashConsSound OpConst       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpAlu         Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpCast        Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpWhere       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpField       Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpTag         Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpArrayIndex  Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpArrayView   Refl = (Refl, Refl, Refl, Refl)
-hashConsSound OpParam       p = absurd p
-hashConsSound OpJoin        p = absurd p
-hashConsSound OpLoop        p = absurd p
-hashConsSound OpJump        p = absurd p
-hashConsSound OpSwitch      p = absurd p
-hashConsSound OpReturn      p = absurd p
-hashConsSound OpCall        p = absurd p
-hashConsSound OpTailCall    p = absurd p
-hashConsSound OpGuard       p = absurd p
-hashConsSound OpCrash       p = absurd p
-hashConsSound OpUnreachable p = absurd p
-hashConsSound OpWait        p = absurd p
-hashConsSound OpCon         p = absurd p
-hashConsSound OpLambda      p = absurd p
-hashConsSound OpApply       p = absurd p
-hashConsSound OpMemoDelay   p = absurd p
-hashConsSound OpMemoForce   p = absurd p
-hashConsSound OpArrayBuild  p = absurd p
-hashConsSound OpRange       p = absurd p
-hashConsSound OpReduce      p = absurd p
-hashConsSound OpBarrier     p = absurd p
-hashConsSound OpAlloc       p = absurd p
-hashConsSound OpLoad        p = absurd p
-hashConsSound OpStore       p = absurd p
-hashConsSound OpExchange    p = absurd p
-hashConsSound OpArrayUpdate p = absurd p
-hashConsSound OpShuffle     p = absurd p
-hashConsSound OpAsyncCopy   p = absurd p
-hashConsSound OpDup         p = absurd p
-hashConsSound OpDrop        p = absurd p
-hashConsSound OpIsUnique    p = absurd p
-hashConsSound OpReset       p = absurd p
-hashConsSound OpReuse       p = absurd p
-hashConsSound OpHole        p = absurd p
-hashConsSound OpFrameOp     p = absurd p
-hashConsSound OpExtCall     p = absurd p
-
-public export
-fieldAlwaysPure : opCanHashCons OpField = True
-fieldAlwaysPure = Refl
+projectionsAreBindings : (opRole OpField = RoleStmt, opRole OpTag = RoleStmt,
+                          opRole OpArrayIndex = RoleStmt, opRole OpArrayView = RoleStmt)
+projectionsAreBindings = (Refl, Refl, Refl, Refl)
 
 public export
 conNeverConsed : opCanHashCons OpCon = False
@@ -879,54 +738,6 @@ holeNeverConsed = Refl
 public export
 storeNeverConsed : opCanHashCons OpStore = False
 storeNeverConsed = Refl
-
-||| Every `RolePure` op never invalidates cached heap reads.
-public export
-pureOpsNeverInvalidateHeapReads : (o : Op) -> opRole o = RolePure -> opInvalidatesHeapReads o = False
-pureOpsNeverInvalidateHeapReads OpConst       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpAlu         Refl = Refl
-pureOpsNeverInvalidateHeapReads OpCast        Refl = Refl
-pureOpsNeverInvalidateHeapReads OpWhere       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpField       Refl = Refl
-pureOpsNeverInvalidateHeapReads OpTag         Refl = Refl
-pureOpsNeverInvalidateHeapReads OpArrayIndex  Refl = Refl
-pureOpsNeverInvalidateHeapReads OpArrayView   Refl = Refl
-pureOpsNeverInvalidateHeapReads OpParam       Refl impossible
-pureOpsNeverInvalidateHeapReads OpJoin        Refl impossible
-pureOpsNeverInvalidateHeapReads OpLoop        Refl impossible
-pureOpsNeverInvalidateHeapReads OpJump        Refl impossible
-pureOpsNeverInvalidateHeapReads OpSwitch      Refl impossible
-pureOpsNeverInvalidateHeapReads OpReturn      Refl impossible
-pureOpsNeverInvalidateHeapReads OpCall        Refl impossible
-pureOpsNeverInvalidateHeapReads OpTailCall    Refl impossible
-pureOpsNeverInvalidateHeapReads OpGuard       Refl impossible
-pureOpsNeverInvalidateHeapReads OpCrash       Refl impossible
-pureOpsNeverInvalidateHeapReads OpUnreachable Refl impossible
-pureOpsNeverInvalidateHeapReads OpWait        Refl impossible
-pureOpsNeverInvalidateHeapReads OpCon         Refl impossible
-pureOpsNeverInvalidateHeapReads OpLambda      Refl impossible
-pureOpsNeverInvalidateHeapReads OpApply       Refl impossible
-pureOpsNeverInvalidateHeapReads OpMemoDelay   Refl impossible
-pureOpsNeverInvalidateHeapReads OpMemoForce   Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayBuild  Refl impossible
-pureOpsNeverInvalidateHeapReads OpRange       Refl impossible
-pureOpsNeverInvalidateHeapReads OpReduce      Refl impossible
-pureOpsNeverInvalidateHeapReads OpBarrier     Refl impossible
-pureOpsNeverInvalidateHeapReads OpAlloc       Refl impossible
-pureOpsNeverInvalidateHeapReads OpLoad        Refl impossible
-pureOpsNeverInvalidateHeapReads OpStore       Refl impossible
-pureOpsNeverInvalidateHeapReads OpExchange    Refl impossible
-pureOpsNeverInvalidateHeapReads OpArrayUpdate Refl impossible
-pureOpsNeverInvalidateHeapReads OpShuffle     Refl impossible
-pureOpsNeverInvalidateHeapReads OpAsyncCopy   Refl impossible
-pureOpsNeverInvalidateHeapReads OpDup         Refl impossible
-pureOpsNeverInvalidateHeapReads OpDrop        Refl impossible
-pureOpsNeverInvalidateHeapReads OpIsUnique    Refl impossible
-pureOpsNeverInvalidateHeapReads OpReset       Refl impossible
-pureOpsNeverInvalidateHeapReads OpReuse       Refl impossible
-pureOpsNeverInvalidateHeapReads OpHole        Refl impossible
-pureOpsNeverInvalidateHeapReads OpFrameOp     Refl impossible
-pureOpsNeverInvalidateHeapReads OpExtCall     Refl impossible
 
 ||| Indirect closure invocation (`OpApply`) and memory barriers (`OpBarrier`)
 ||| both invalidate cached heap reads under the single invalidation law.
@@ -949,20 +760,16 @@ holeInvalidationExact _ = (Refl, Refl, Refl, Refl)
 ||| Structured region-executing statements invalidate cached heap reads identically
 ||| to `UOp.Pass.RewritePure.nodeInvalidatesHeapReads`.
 public export
-structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) ->
-  (instInvalidatesHeapReads (InstLoop r)           = True,
-   instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
+structuredRegionsInvalidateHeapReads : (r : RegionId) -> (step : ScalarStep) -> (fp : FpContract) ->
+  (instInvalidatesHeapReads (InstArrayBuild 1 r)   = True,
    instInvalidatesHeapReads (InstRange AxisLoop r) = True,
-   instInvalidatesHeapReads (InstReduce step r)    = True)
-structuredRegionsInvalidateHeapReads _ _ = (Refl, Refl, Refl, Refl)
+   instInvalidatesHeapReads (InstReduce step fp r)    = True)
+structuredRegionsInvalidateHeapReads _ _ _ = (Refl, Refl, Refl)
 
-||| Strict builtin resolution never hijacks an unknown non-empty symbol name onto
-||| a pure builtin ID; unknown/mismatched `InstExtCall` conservatively invalidates.
+||| Imported calls have no builtin opcode and never retain a read fact.
 public export
-resolveBuiltinSymRejectsHijack :
-  (resolveBuiltinSym 6 "rust_mutate_heap" = Nothing,
-   instInvalidatesHeapReads (InstExtCall 6 "rust_mutate_heap") = True)
-resolveBuiltinSymRejectsHijack = (Refl, Refl)
+0 importInvalidates : (key : String) -> instInvalidatesHeapReads (InstExtCall (RustCall key)) = True
+importInvalidates _ = Refl
 
 ||| Entering an isolated region clears all outer hash-cons scopes, preventing
 ||| pure nodes inside `RgnLambda`/`RgnMemo`/`RgnUpdateBody` from referencing
@@ -986,19 +793,11 @@ unguardedDivImpossible _ _ impossible
 
 public export
 extHashConsSound : (s : ExtSym) -> extCanHashCons s = True ->
-                   (s.effects = UOp.Effects.pureEff, s.mem = MemNone, s.allocates = False,
-                    s.flags.writesRc = False, s.flags.isFork = False)
-extHashConsSound (MkExtSym _ _ _ _ eff mem alloc (MkExtFlags isFk _ _ wRc _ _ _)) prf =
-  let (pEff, rest1)   = splitAnd prf
-      (pMem, rest2)   = splitAnd rest1
-      (pAlloc, rest3) = splitAnd rest2
-      (pWRc, pFork)   = splitAnd rest3
-  in ( canEliminateOnlyPure eff pEff
-     , memEqNone mem pMem
-     , notTrueFalse alloc pAlloc
-     , notTrueFalse wRc pWRc
-     , notTrueFalse isFk pFork
-     )
+                   (s.effects = UOp.Effects.pureEff, s.mem = MemNone, s.allocates = False)
+extHashConsSound (MkExtSym _ _ _ eff mem alloc) prf =
+  let (pEff, rest) = splitAnd prf
+      (pMem, pAlloc) = splitAnd rest
+  in (canEliminateOnlyPure eff pEff, memEqNone mem pMem, notTrueFalse alloc pAlloc)
   where
     splitAnd : {x, y : Bool} -> (x && y) = True -> (x = True, y = True)
     splitAnd {x = True} p = (Refl, p)
@@ -1018,13 +817,8 @@ extHashConsSound (MkExtSym _ _ _ _ eff mem alloc (MkExtFlags isFk _ _ wRc _ _ _)
 public export
 extHashConsNeverInvalidates : (s : ExtSym) -> extCanHashCons s = True -> extSymInvalidatesHeapReads s = False
 extHashConsNeverInvalidates s prf =
-  let (_, pMem, _, pWRc, _) = extHashConsSound s prf
-  in rewrite pMem in rewrite pWRc in Refl
-
-public export
-paramKeyDisjointRegions : (r1, r2 : RegionId) -> (s1, s2 : Nat) ->
-                          Not (r1 = r2) -> Not (MkParamKey r1 s1 = MkParamKey r2 s2)
-paramKeyDisjointRegions _ _ _ _ neq Refl = neq Refl
+  let (_, pMem, _) = extHashConsSound s prf
+  in rewrite pMem in Refl
 
 ||| Popping a child scope discards every pure node inserted inside that child,
 ||| guaranteeing sibling switch arms can never leak SSA definitions to each other.
@@ -1033,128 +827,60 @@ popScopeDiscardsChildBindings : (k : PureKey) -> (u : UOpId) -> (st : ScopedTabl
                                 popScope (insertScope k u (pushScope st)) = st
 popScopeDiscardsChildBindings _ _ _ = Refl
 
-||| Helper: `lookup` on a filtered layer never finds a key whose predicate is False.
-lookupFilterHeapReadNone : (k : PureKey) -> isHeapReadKey k = True ->
-                           (layer : List (PureKey, UOpId)) ->
-                           lookup k (evictLayer layer) = Nothing
-lookupFilterHeapReadNone _ _ [] = Refl
-lookupFilterHeapReadNone k hk ((k', v) :: rest) with (isHeapReadKey k') proof hkp
-  lookupFilterHeapReadNone k hk ((k', v) :: rest) | True = lookupFilterHeapReadNone k hk rest
-  lookupFilterHeapReadNone k hk ((k', v) :: rest) | False with (k == k') proof eqkk
-    lookupFilterHeapReadNone k hk ((k', v) :: rest) | False | False = lookupFilterHeapReadNone k hk rest
-    lookupFilterHeapReadNone k hk ((k', v) :: rest) | False | True =
-      void (heapKeyEqFalse k k' hk hkp eqkk)
-      where
-        heapKeyEqFalse : (a, b : PureKey) -> isHeapReadKey a = True -> isHeapReadKey b = False ->
-                         (a == b) = True -> Void
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKTag _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKConst _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKAlu _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKCast _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKWhere _ _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKArrayView _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKExtPure _ _ _) _ _ eq = absurd eq
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKField _ _ _ _ _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKTag _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKField _ _ _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKTag _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKArrayIndex _ _ _) (PKArrayIndex _ _ _) _ hb _ = absurd hb
-        heapKeyEqFalse (PKConst _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKAlu _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKCast _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKWhere _ _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKArrayView _ _ _) _ ha _ _ = absurd ha
-        heapKeyEqFalse (PKExtPure _ _ _) _ ha _ _ = absurd ha
-
-||| Machine-checked memory-barrier hash-consing soundness:
-||| after `evictHeapReads`, NO heap-reading key (`PKField`, `PKTag`, `PKArrayIndex`)
-||| can ever be retrieved from ANY layer of `ScopedTable`.
+||| The expression table can only produce scalar recipes. A scheduled
+||| projection has no key to evict when its backing storage changes.
 public export
-evictHeapReadsClearsHeapKeys : (k : PureKey) -> isHeapReadKey k = True -> (st : ScopedTable) ->
-                               lookupScope k (evictHeapReads st) = Nothing
-evictHeapReadsClearsHeapKeys _ _ [] = Refl
-evictHeapReadsClearsHeapKeys k hk (layer :: rest) =
-  rewrite lookupFilterHeapReadNone k hk layer in evictHeapReadsClearsHeapKeys k hk rest
-
-||| Pure memory-free keys (constants, ALU, casts, where) survive `evictHeapReads`
-||| untouched when inserted in the top scope!
-public export
-evictHeapReadsKeepsMemoryFreeKey : (k : PureKey) -> isHeapReadKey k = False ->
-                                   (u : UOpId) -> (st : ScopedTable) ->
-                                   evictHeapReads (insertScope k u (pushScope st)) =
-                                   insertScope k u (pushScope (evictHeapReads st))
-evictHeapReadsKeepsMemoryFreeKey k hk u st = rewrite hk in Refl
-
-||| Any instruction satisfying `instInvalidatesHeapReads ins = True` clears every
-||| cached heap-reading key via `applyInvalidation`.
-public export
-applyInvalidationClearsHeapKeys : (ins : Instruction) -> instInvalidatesHeapReads ins = True ->
-                                  (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                                  lookupScope k (applyInvalidation ins st).scopes = Nothing
-applyInvalidationClearsHeapKeys ins hInv k hk (MkBuildState nn nr ns rs sc) =
-  rewrite hInv in evictHeapReadsClearsHeapKeys k hk sc
+0 recipeRole : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+               opRole (recipeNode u r key).op = RolePure
+recipeRole _ _ (PKConst _)       = Refl
+recipeRole _ _ (PKAlu _ _ _)     = Refl
+recipeRole _ _ (PKCast _ _ _)    = Refl
+recipeRole _ _ (PKWhere _ _ _ _) = Refl
 
 public export
-barrierEvictsHeapReads : (sc : MemScope) -> (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                         lookupScope k (applyInvalidation (InstBarrier sc) st).scopes = Nothing
-barrierEvictsHeapReads sc = applyInvalidationClearsHeapKeys (InstBarrier sc) Refl
+0 bindingHasNoKey : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                    (n : UOpNode) -> opRole n.op = RoleStmt ->
+                    Not (recipeNode u r key = n)
+bindingHasNoKey u r key _ stmt Refl =
+  distinct (trans (sym (recipeRole u r key)) stmt)
+  where
+    distinct : RolePure = RoleStmt -> Void
+    distinct Refl impossible
+
+||| The executable interner cannot manufacture a scheduled cast or
+||| selection, even through a rewrite or the dynamic frontend builder.
+public export
+0 internable : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+               floatingRecipe (recipeNode u r key) = True
+internable _ _ (PKConst _) = Refl
+internable _ _ (PKAlu _ _ _) = Refl
+internable _ _ (PKCast _ _ _ {scalar}) = scalar
+internable _ _ (PKWhere t _ _ _ {scalar}) = cong not scalar
 
 public export
-applyEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                       lookupScope k (applyInvalidation InstApply st).scopes = Nothing
-applyEvictsHeapReads = applyInvalidationClearsHeapKeys InstApply Refl
+0 recipeFacts : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                ScalarFamily (recipeNode u r key).op
+recipeFacts u r key = (opLaws _).recipe (cong (== RolePure) (recipeRole u r key))
 
+||| All three operands have been demanded before selection.
 public export
-holeFillEvictsHeapReads : (k : PureKey) -> isHeapReadKey k = True -> (st : BuildState) ->
-                          lookupScope k (applyInvalidation (InstHole HoleFill) st).scopes = Nothing
-holeFillEvictsHeapReads = applyInvalidationClearsHeapKeys (InstHole HoleFill) Refl
+0 whereSound : (u : UOpId) -> (r : RegionId) -> (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} ->
+               (c, x, y : UOpId) ->
+               (b : Bool) -> (t, f : Val) ->
+               evalPureNode (recipeNode u r (PKWhere ty c x y {scalar})) [VBool b, t, f] =
+               Right (if b then t else f)
+whereSound _ _ _ _ _ _ True _ _ = Refl
+whereSound _ _ _ _ _ _ False _ _ = Refl
 
-||| Semantic soundness of `where(true, t, f) = t` on `evalPureTyped`.
+||| Discarding a successful scalar result preserves the continuation for
+||| every heap. The premise does not permit erasing input demands or guards.
 public export
-whereTrueSound : (env : Env ctx Val) -> (h : Heap) ->
-                 (vc : Var ctx TBool) -> (vt, vf : Var ctx a) ->
-                 lookupVar env vc = VBool True ->
-                 evalPureTyped {tenv} (EWhere a vc vt vf) env h = Right (lookupVar env vt)
-whereTrueSound env h vc vt vf eq = rewrite eq in Refl
-
-||| Semantic soundness of `where(false, t, f) = f` on `evalPureTyped`.
-public export
-whereFalseSound : (env : Env ctx Val) -> (h : Heap) ->
-                  (vc : Var ctx TBool) -> (vt, vf : Var ctx a) ->
-                  lookupVar env vc = VBool False ->
-                  evalPureTyped {tenv} (EWhere a vc vt vf) env h = Right (lookupVar env vf)
-whereFalseSound env h vc vt vf eq = rewrite eq in Refl
-
-||| Semantic soundness of dead pure binding elimination before `TReturn (There v)`:
-||| discarding an unused pure binding that succeeds yields the identical outcome & heap.
-public export
-dcePureReturnSound :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {t, retT : Ty} ->
-  (fuel : Nat) ->
-  (jEnv : JoinEnv tenv sigs cenv ph joins retT) ->
-  (lEnv : LoopEnv tenv sigs cenv ph loops retT) ->
-  (vEnv : Env ctx Val) -> (h : Heap) ->
-  (e : PureExpr tenv ctx gctx t) -> (v : Var ctx retT) -> (val : Val) ->
-  evalPureTyped e vEnv h = Right val ->
-  evalRegionTyped (S (S fuel)) jEnv lEnv vEnv (SPure e (TReturn (There v))) h =
-  evalRegionTyped (S fuel) jEnv lEnv vEnv (TReturn v) h
-dcePureReturnSound fuel jEnv lEnv vEnv h e v val ok = rewrite ok in Refl
+0 discardSuccessfulRecipe : (u : UOpId) -> (r : RegionId) -> (key : PureKey) ->
+                            (vs : List Val) -> (v : Val) ->
+                            evalPureNode (recipeNode u r key) vs = Right v ->
+                            (h : Heap) -> (next : Heap -> Either MachineFault Val) ->
+                            (evalPureNode (recipeNode u r key) vs >>= (\_ => next h)) = next h
+discardSuccessfulRecipe u r key vs v ok h next = rewrite ok in Refl
 
 -- 4. Perceus Heap-Conservation & Linear Capability Proofs Over `UOp.Eval`
 
@@ -1182,29 +908,29 @@ swapPreservesHeapCounters :
   (h'.liveAllocCount = h.liveAllocCount,
    h'.allocsMade     = h.allocsMade,
    h'.rcOpsCount     = h.rcOpsCount)
-swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq with (lookup a as)
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Nothing = absurd eq
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just ArrDead = absurd eq
-  swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) with (i == k)
-    swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True with (listGet i slots)
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Nothing = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just SlotVacated = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just (SlotVal _) =
+swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq with (lookup a as)
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Nothing = absurd eq
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just ArrDead = absurd eq
+  swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) with (i == k)
+    swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True with (listGet i slots)
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Nothing = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just SlotVacated = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | True | Just (SlotVal _) =
         case eq of Refl => (Refl, Refl, Refl)
-    swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False with (listGet i slots)
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing with (listGet k slots)
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Nothing = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just SlotVacated = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just (SlotVal _) = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just SlotVacated = absurd eq
-      swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) with (listGet k slots)
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Nothing = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just SlotVacated = absurd eq
-        swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots)
-          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Nothing = absurd eq
-          swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 with (listSet k (SlotVal vi) s1)
-            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Nothing = absurd eq
-            swapPreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Just slots' =
+    swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False with (listGet i slots)
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing with (listGet k slots)
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Nothing = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just SlotVacated = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Nothing | Just (SlotVal _) = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just SlotVacated = absurd eq
+      swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) with (listGet k slots)
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Nothing = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just SlotVacated = absurd eq
+        swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) with (listSet i (SlotVal vk) slots)
+          swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Nothing = absurd eq
+          swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 with (listSet k (SlotVal vi) s1)
+            swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Nothing = absurd eq
+            swapPreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h' eq | Just (ArrLive rc slots) | False | Just (SlotVal vi) | Just (SlotVal vk) | Just s1 | Just slots' =
               case eq of Refl => (Refl, Refl, Refl)
 
 ||| Self-swap `swapSlot h a i i` on any live non-vacated slot is a pure identity on `Heap`.
@@ -1330,7 +1056,7 @@ doubleSwapIsIdentity :
   swapSlot h a i k = Right h1 ->
   swapSlot h1 a i k = Right h2 ->
   lookup a h2.arrays = lookup a h.arrays
-doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 eq1 eq2
+doubleSwapIsIdentity (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k h1 h2 eq1 eq2
     with (lookup a as) proof lkA
   _ | Nothing = absurd eq1
   _ | Just ArrDead = absurd eq1
@@ -1341,9 +1067,9 @@ doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 e
       _ | Just (SlotVal _) =
         case eq1 of
           Refl =>
-            let step2 : (swapSlot (MkHeap na cs as hs ms fr tr live made rcOps) a i k = Right (MkHeap na cs as hs ms fr tr live made rcOps))
+            let step2 : (swapSlot (MkHeap na cs as hs ms roots fr tr live made rcOps) a i k = Right (MkHeap na cs as hs ms roots fr tr live made rcOps))
                 step2 = rewrite lkA in rewrite eqik in rewrite getIT in Refl
-                h2Eq : (h2 = MkHeap na cs as hs ms fr tr live made rcOps)
+                h2Eq : (h2 = MkHeap na cs as hs ms roots fr tr live made rcOps)
                 h2Eq = case trans (sym eq2) step2 of Refl => Refl
             in rewrite h2Eq in lkA
     _ | False with (listGet i slots) proof getI
@@ -1366,10 +1092,10 @@ doubleSwapIsIdentity (MkHeap na cs as hs ms fr tr live made rcOps) a i k h1 h2 e
                         swapSlotsInvolution i k eqik (SlotVal vi) (SlotVal vk) slots s1 s2 getI getK setI setK
                   in let lk1 : (lookup a (setAssoc a (ArrLive rc s2) as) = Just (ArrLive rc s2))
                          lk1 = lookupSetAssocSame a (ArrLive rc s2) as
-                         step2 : (swapSlot (MkHeap na cs (setAssoc a (ArrLive rc s2) as) hs ms fr tr live made rcOps) a i k
-                                    = Right (MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps))
+                         step2 : (swapSlot (MkHeap na cs (setAssoc a (ArrLive rc s2) as) hs ms roots fr tr live made rcOps) a i k
+                                    = Right (MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms roots fr tr live made rcOps))
                          step2 = rewrite lk1 in rewrite eqik in rewrite getIS2 in rewrite getKS2 in rewrite setIS2 in rewrite setKT1 in Refl
-                         h2Eq : (h2 = MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms fr tr live made rcOps)
+                         h2Eq : (h2 = MkHeap na cs (setAssoc a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as)) hs ms roots fr tr live made rcOps)
                          h2Eq = case trans (sym eq2) step2 of Refl => Refl
                      in rewrite h2Eq in
                         rewrite lookupSetAssocSame a (ArrLive rc slots) (setAssoc a (ArrLive rc s2) as) in
@@ -1383,15 +1109,15 @@ exchangePreservesHeapCounters :
   (h'.liveAllocCount = h.liveAllocCount,
    h'.allocsMade     = h.allocsMade,
    h'.rcOpsCount     = h.rcOpsCount)
-exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq with (lookup a as)
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Nothing = absurd eq
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just ArrDead = absurd eq
-  exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) with (listGet idx slots)
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Nothing = absurd eq
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just SlotVacated = absurd eq
-    exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) with (listSet idx (SlotVal nv) slots)
-      exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Nothing = absurd eq
-      exchangePreservesHeapCounters (MkHeap na cs as hs ms fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Just slots' =
+exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq with (lookup a as)
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Nothing = absurd eq
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just ArrDead = absurd eq
+  exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) with (listGet idx slots)
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Nothing = absurd eq
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just SlotVacated = absurd eq
+    exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) with (listSet idx (SlotVal nv) slots)
+      exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Nothing = absurd eq
+      exchangePreservesHeapCounters (MkHeap na cs as hs ms roots fr tr live made rcOps) a idx nv ov h' eq | Just (ArrLive rc slots) | Just (SlotVal _) | Just slots' =
         case eq of Refl => (Refl, Refl, Refl)
 
 ||| Perceus `resetCell` on a unique cell (`rc == 1`) mints `VToken (Just a)`
@@ -1404,7 +1130,7 @@ resetUniqueMintsTokenZeroAlloc :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = h.rcOpsCount))
-resetUniqueMintsTokenZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a sid cid fs prf =
+resetUniqueMintsTokenZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a sid cid fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| Perceus `resetCell` on a shared cell (`rc >= 2`) decrements `rc` by 1,
@@ -1417,7 +1143,7 @@ resetSharedDecrementsAndMintsNull :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = S h.rcOpsCount))
-resetSharedDecrementsAndMintsNull (MkHeap na cs as hs ms fr tr live made rcOps) a k sid cid fs prf =
+resetSharedDecrementsAndMintsNull (MkHeap na cs as hs ms roots fr tr live made rcOps) a k sid cid fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| `reuseCell` on a valid `CellToken` overwrites the cell in place with
@@ -1430,7 +1156,7 @@ reuseTokenZeroAlloc :
                  h'.liveAllocCount = h.liveAllocCount,
                  h'.allocsMade     = h.allocsMade,
                  h'.rcOpsCount     = h.rcOpsCount))
-reuseTokenZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a s0 c0 sid cid f0 fs prf =
+reuseTokenZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a s0 c0 sid cid f0 fs prf =
   (_ ** (rewrite prf in Refl, Refl, Refl, Refl))
 
 ||| End-to-end Perceus FBIP zero-allocation in-place update theorem:
@@ -1448,7 +1174,7 @@ resetThenReuseZeroAlloc :
      h2.liveAllocCount = h.liveAllocCount,
      h2.allocsMade     = h.allocsMade,
      h2.rcOpsCount     = h.rcOpsCount)))
-resetThenReuseZeroAlloc (MkHeap na cs as hs ms fr tr live made rcOps) a s0 c0 s1 c1 f0 f1 prf =
+resetThenReuseZeroAlloc (MkHeap na cs as hs ms roots fr tr live made rcOps) a s0 c0 s1 c1 f0 f1 prf =
   let lk1 : (lookup a (setAssoc a (CellToken s0 c0 f0) cs) = Just (CellToken s0 c0 f0))
       lk1 = lookupSetAssocSame a (CellToken s0 c0 f0) cs
       lk2 : (lookup a (setAssoc a (CellLive 1 s1 c1 f1) (setAssoc a (CellToken s0 c0 f0) cs)) = Just (CellLive 1 s1 c1 f1))
@@ -1463,7 +1189,7 @@ holeFillThenTakeExact :
   lookup a h.holes = Just HoleEmpty ->
   (h1 : Heap ** (fillHole a v h = Right h1,
                  (h2 : Heap ** takeHole a h1 = Right (v, h2))))
-holeFillThenTakeExact (MkHeap na cs as hs ms fr tr live made rcOps) a v prf =
+holeFillThenTakeExact (MkHeap na cs as hs ms roots fr tr live made rcOps) a v prf =
   let lk : (lookup a (setAssoc a (HoleFilled v) hs) = Just (HoleFilled v))
       lk = lookupSetAssocSame a (HoleFilled v) hs
   in (_ ** (rewrite prf in Refl, (_ ** rewrite lk in Refl)))
@@ -1488,67 +1214,35 @@ andFalseR : (b : Bool) -> (b && False) = False
 andFalseR False = Refl
 andFalseR True  = Refl
 
-lteFalseImpliesLtFalse : (a, b : Nat) -> (a >= b) = False -> ((a >= b) && c) = False
-lteFalseImpliesLtFalse _ _ p = rewrite p in Refl
-
-||| General theorem: any payload word below `firstNiche` decodes to `untagged`.
+-- The two disjoint domains used by tag extraction and reference counting.
 public export
-nichePayloadBelowUntagged :
-  (untagged, firstNiche, nicheCount, word : Nat) ->
-  (word >= firstNiche) = False ->
-  decodeNicheWord untagged firstNiche nicheCount word = untagged
-nichePayloadBelowUntagged untagged firstNiche nicheCount word h =
-  rewrite h in Refl
+0 nichePayload : (payload, atoms, address : Nat) ->
+                 (address < atomLimit payload atoms) = False ->
+                 decodeNicheWord payload atoms address = payload
+nichePayload payload atoms address above = rewrite above in Refl
 
-||| General theorem: any payload word at or above `firstNiche + nicheCount` decodes to `untagged`.
+0 beforeLast : (tag, last : Nat) -> (tag < S last) = True ->
+               (tag == last) = False -> (tag < last) = True
+beforeLast Z Z _ ne = absurd ne
+beforeLast Z (S _) _ _ = Refl
+beforeLast (S Z) Z lt _ = absurd lt
+beforeLast (S (S _)) Z lt _ = absurd lt
+beforeLast (S t) (S n) lt ne = beforeLast t n lt ne
+
 public export
-nichePayloadAboveUntagged :
-  (untagged, firstNiche, nicheCount, word : Nat) ->
-  (word < firstNiche + nicheCount) = False ->
-  decodeNicheWord untagged firstNiche nicheCount word = untagged
-nichePayloadAboveUntagged untagged firstNiche nicheCount word h =
-  rewrite h in rewrite andFalseR (word >= firstNiche) in Refl
+0 atomOrdinal : (payload, atoms, tag : Nat) ->
+                (tag < S atoms) = True -> (tag == payload) = False ->
+                (tag < atomLimit payload atoms) = True
+atomOrdinal u n tag valid distinct with (u == n) proof eq
+  _ | False = valid
+  _ | True = beforeLast tag n valid
+                (replace {p = \k => (tag == k) = False} (equalNatSound u n eq) distinct)
 
-plusMinusLeft : (a, b : Nat) -> minus (a + b) a = b
-plusMinusLeft Z     b = minusZeroRight b
-plusMinusLeft (S a) b = plusMinusLeft a b
-
-gtePlusLeft : (a, b : Nat) -> ((a + b) >= a) = True
-gtePlusLeft Z     Z     = Refl
-gtePlusLeft Z     (S _) = Refl
-gtePlusLeft (S a) b     = gtePlusLeft a b
-
-ltPlusLeft : (a, b, c : Nat) -> (b < c) = True -> ((a + b) < (a + c)) = True
-ltPlusLeft Z     _ _ h = h
-ltPlusLeft (S a) b c h = ltPlusLeft a b c h
-
-||| General niche round-trip for every atom constructor below `untagged`:
-||| encoding `ctor < untagged` into `firstNiche + ctor` and decoding recovers `ctor`.
 public export
-nicheAtomBelowRoundtrip :
-  (untagged, firstNiche, nicheCount, ctor : Nat) ->
-  (ctor < untagged) = True ->
-  (ctor < nicheCount) = True ->
-  decodeNicheWord untagged firstNiche nicheCount (firstNiche + ctor) = ctor
-nicheAtomBelowRoundtrip untagged firstNiche nicheCount ctor hLtU hLtN =
-  rewrite gtePlusLeft firstNiche ctor in
-  rewrite ltPlusLeft firstNiche ctor nicheCount hLtN in
-  rewrite plusMinusLeft firstNiche ctor in
-  rewrite hLtU in Refl
-
-||| General niche round-trip for every atom constructor above `untagged`:
-||| encoding `S c` (with `c >= untagged`) into `firstNiche + c` and decoding recovers `S c`.
-public export
-nicheAtomAboveRoundtrip :
-  (untagged, firstNiche, nicheCount, c : Nat) ->
-  (c < untagged) = False ->
-  (c < nicheCount) = True ->
-  decodeNicheWord untagged firstNiche nicheCount (firstNiche + c) = S c
-nicheAtomAboveRoundtrip untagged firstNiche nicheCount c hGeU hLtN =
-  rewrite gtePlusLeft firstNiche c in
-  rewrite ltPlusLeft firstNiche c nicheCount hLtN in
-  rewrite plusMinusLeft firstNiche c in
-  rewrite hGeU in Refl
+0 nicheAtom : (payload, atoms, tag : Nat) ->
+              (tag < S atoms) = True -> (tag == payload) = False ->
+              decodeNicheWord payload atoms tag = tag
+nicheAtom u n tag valid distinct = rewrite atomOrdinal u n tag valid distinct in Refl
 
 public export
 nicheZeroUncounted : wordHoldsHeapCell 0 = False
@@ -1707,8 +1401,7 @@ wireGuardRoundtrip GuardInRange     = Refl
 wireGuardRoundtrip GuardNonEmpty    = Refl
 wireGuardRoundtrip GuardFinite      = Refl
 wireGuardRoundtrip GuardFitsByte    = Refl
-wireGuardRoundtrip GuardHoldsString = Refl
-wireGuardRoundtrip GuardDistinctBuf = Refl
+wireGuardRoundtrip GuardTag         = Refl
 
 public export
 wireCrashRoundtrip : (c : CrashCause) -> crashCauseFromCode (crashCauseCode c) = Just c
@@ -1725,11 +1418,6 @@ wireCrashRoundtrip CrashSuspensionForcedItself = Refl
 wireCrashRoundtrip CrashExitStatusOutOfRange   = Refl
 wireCrashRoundtrip CrashPremiseFalse           = Refl
 wireCrashRoundtrip CrashUserMessage            = Refl
-
-public export
-wireMemoRoundtrip : (m : MemoMode) -> memoModeFromCode (memoModeCode m) = Just m
-wireMemoRoundtrip MemoShared  = Refl
-wireMemoRoundtrip MemoConsume = Refl
 
 public export
 wireAxisRoundtrip : (a : AxisKind) -> axisKindFromCode (axisKindCode a) = Just a
@@ -1758,11 +1446,12 @@ wireAllocRoundtrip AllocHeapUncounted = Refl
 wireAllocRoundtrip AllocHeapObject    = Refl
 wireAllocRoundtrip AllocBuffer        = Refl
 wireAllocRoundtrip AllocIORef         = Refl
-wireAllocRoundtrip AllocIOArray       = Refl
 wireAllocRoundtrip AllocArena         = Refl
 wireAllocRoundtrip AllocLocal         = Refl
 wireAllocRoundtrip AllocShared        = Refl
 wireAllocRoundtrip AllocPeer          = Refl
+wireAllocRoundtrip AllocBuilder       = Refl
+wireAllocRoundtrip AllocCaf           = Refl
 
 public export
 wireShuffleRoundtrip : (m : ShuffleMode) -> shuffleModeFromCode (shuffleModeCode m) = Just m
@@ -1771,14 +1460,6 @@ wireShuffleRoundtrip ShflDown      = Refl
 wireShuffleRoundtrip ShflUp        = Refl
 wireShuffleRoundtrip ShflIdx       = Refl
 wireShuffleRoundtrip ShflBroadcast = Refl
-
-public export
-wireAsyncCopyRoundtrip : (k : AsyncCopyKind) -> asyncCopyKindFromCode (asyncCopyKindCode k) = Just k
-wireAsyncCopyRoundtrip CopyGlobalToShared = Refl
-wireAsyncCopyRoundtrip CopyTma2D          = Refl
-wireAsyncCopyRoundtrip CopyVmemDma        = Refl
-wireAsyncCopyRoundtrip CopyIciSend        = Refl
-wireAsyncCopyRoundtrip CopyPeerStore      = Refl
 
 public export
 wireCacheHintRoundtrip : (c : CacheHint) -> cacheHintFromCode (cacheHintCode c) = Just c
@@ -1793,17 +1474,6 @@ wireMemScopeRoundtrip ScopeWarp   = Refl
 wireMemScopeRoundtrip ScopeCta    = Refl
 wireMemScopeRoundtrip ScopeDevice = Refl
 wireMemScopeRoundtrip ScopeSystem = Refl
-
-public export
-wireLoadRoundtrip : (l : LoadMode) -> loadModeFromCode (loadModeCode l) = Just l
-wireLoadRoundtrip LoadBorrow         = Refl
-wireLoadRoundtrip LoadMaybeCell      = Refl
-wireLoadRoundtrip LoadUnalignedBytes = Refl
-
-public export
-wireStoreRoundtrip : (s : StoreMode) -> storeModeFromCode (storeModeCode s) = Just s
-wireStoreRoundtrip StoreRaw            = Refl
-wireStoreRoundtrip StoreUnalignedBytes = Refl
 
 public export
 wireDropRoundtrip : (d : DropKind) -> dropKindFromCode (dropKindCode d) = Just d
@@ -1833,57 +1503,8 @@ wireRgnKindRoundtrip RgnArrayBody  = Refl
 wireRgnKindRoundtrip RgnRangeBody  = Refl
 wireRgnKindRoundtrip RgnReduceBody = Refl
 wireRgnKindRoundtrip RgnUpdateBody = Refl
-wireRgnKindRoundtrip RgnWaitResume = Refl
-wireRgnKindRoundtrip RgnWaitCancel = Refl
 
--- 7. Erased-Premise Gate, Borrow Safety, Phase Boundaries & Fuel-Free TypeEnv Fixpoints
-
-public export
-untrustedImpossibleAlwaysCrashes :
-  {0 tenv : TypeEnv} -> {0 sigs : List FnSig} -> {0 cenv : ClosEnv} -> {ph : Phase} ->
-  {joins, loops : List (List Ty)} -> {ctx : List Ty} -> {0 gctx : GuardCtx} -> {retT : Ty} ->
-  (t : PremiseTrust) -> Not (t = TrustedTotal) -> (loc : Loc) ->
-  emitImpossible {tenv} {sigs} {cenv} {ph} {joins} {loops} {ctx} {gctx} {retT} t loc =
-    TCrash CrashPremiseFalse loc Nothing
-untrustedImpossibleAlwaysCrashes TrustedTotal neq _   = void (neq Refl)
-untrustedImpossibleAlwaysCrashes Untrusted    _   loc = Refl
-
-public export
-record CallSiteFacts where
-  constructor MkCallSiteFacts
-  isTailCall       : Bool
-  feedsReuse       : Bool
-  crossesWaitUnpin : Bool
-  isForkSite       : Bool
-  ownerLiveAfter   : Bool
-
-public export
-mayBorrowArg : CallSiteFacts -> Bool
-mayBorrowArg f =
-     f.ownerLiveAfter
-  && not f.isTailCall
-  && not f.feedsReuse
-  && not f.crossesWaitUnpin
-  && not f.isForkSite
-
-public export
-borrowNeverBreaksMustTail : (f : CallSiteFacts) -> f.isTailCall = True -> mayBorrowArg f = False
-borrowNeverBreaksMustTail (MkCallSiteFacts True _ _ _ live) Refl = andFalseR live
-
-public export
-borrowNeverFeedsReuse : (f : CallSiteFacts) -> f.feedsReuse = True -> mayBorrowArg f = False
-borrowNeverFeedsReuse (MkCallSiteFacts tc True _ _ live) Refl =
-  rewrite andFalseR (not tc) in andFalseR live
-
-public export
-borrowNeverCrossesWaitUnpin : (f : CallSiteFacts) -> f.crossesWaitUnpin = True -> mayBorrowArg f = False
-borrowNeverCrossesWaitUnpin (MkCallSiteFacts tc fr True _ live) Refl =
-  rewrite andFalseR (not fr) in rewrite andFalseR (not tc) in andFalseR live
-
-public export
-borrowNeverCrossesFork : (f : CallSiteFacts) -> f.isForkSite = True -> mayBorrowArg f = False
-borrowNeverCrossesFork (MkCallSiteFacts tc fr wu True live) Refl =
-  rewrite andFalseR (not wu) in rewrite andFalseR (not fr) in rewrite andFalseR (not tc) in andFalseR live
+-- Phase boundaries and type-environment fixpoints
 
 public export
 closuresGonePostDefunc : (allowedInPhase PhPostDefunc OpLambda = False,
@@ -1891,8 +1512,23 @@ closuresGonePostDefunc : (allowedInPhase PhPostDefunc OpLambda = False,
 closuresGonePostDefunc = (Refl, Refl)
 
 public export
-arrayBuildGonePostArrays : allowedInPhase PhPostArrays OpArrayBuild = False
-arrayBuildGonePostArrays = Refl
+arrayBuildOwnsInitialization :
+  (allowedInPhase PhPostFrames OpArrayBuild = True,
+   opRole OpArrayBuild = RoleStmt, opCanHashCons OpArrayBuild = False,
+   opAllocates OpArrayBuild = True, opInvalidatesHeapReads OpArrayBuild = True)
+arrayBuildOwnsInitialization = (Refl, Refl, Refl, Refl, Refl)
+
+public export
+0 memoBeforeOwnership :
+  (allowedInPhase PhPostArrays OpMemoDelay = True, allowedInPhase PhPostArrays OpMemoForce = True)
+memoBeforeOwnership = (Refl, Refl)
+
+public export
+0 memoAbsentAfterOwnership :
+  (allowedInPhase PhPostMemory OpMemoDelay = False, allowedInPhase PhPostMemory OpMemoForce = False,
+   allowedInPhase PhPostTRMC OpMemoDelay = False, allowedInPhase PhPostTRMC OpMemoForce = False,
+   allowedInPhase PhPostFrames OpMemoDelay = False, allowedInPhase PhPostFrames OpMemoForce = False)
+memoAbsentAfterOwnership = (Refl, Refl, Refl, Refl, Refl, Refl)
 
 public export
 rcAbsentPreMemory : (allowedInPhase PhPostArrays OpDup      = False,
@@ -1920,11 +1556,10 @@ recursiveListEnv = MkTypeEnv
   [ MkSumMeta 1 [[], [TInt W64 Signed, TSum 1]] False
   , MkSumMeta 2 [[], [TIORef (TInt W64 Signed), TSum 2]] False
   , MkSumMeta 3 [[TSum 2]] False
-  , MkSumMeta 4 [[TForeign 7]] False
+  , MkSumMeta 4 [[TLArray 1 TBool]] False
   , MkSumMeta 5 [[TSum 4]] False
   , MkSumMeta 6 [[TSum 5]] False
   ]
-  [ MkForeignMeta 7 True False ]
 
 ||| Recursive `List Int` (sum#1) converges to `isSendTy = True` with zero fuel.
 public export
@@ -1936,15 +1571,13 @@ public export
 deepWrapListIORefNotSend : isSendTy UOp.Proofs.recursiveListEnv (TSum 3) = False
 deepWrapListIORefNotSend = Refl
 
-||| 3-level wrapper around foreign destructor (sum#6 -> sum#5 -> sum#4 -> foreign#7) detects drop.
+||| An in-place constraint at a linear array survives nested sums.
 public export
-deepForeignDropDetected : hasEffectfulDrop UOp.Proofs.recursiveListEnv (TSum 6) = True
-deepForeignDropDetected = Refl
+deepPromiseDetected : coveredPromise UOp.Proofs.recursiveListEnv (TSum 6) = True
+deepPromiseDetected = Refl
 
-||| Undeclared sum IDs default conservatively (not Send, hasEffectfulDrop = True, coveredPromise = True).
 public export
 undeclaredSumConservative :
   (isSendTy UOp.Types.emptyTypeEnv (TSum 99) = False,
-   hasEffectfulDrop UOp.Types.emptyTypeEnv (TSum 99) = True,
    coveredPromise UOp.Types.emptyTypeEnv (TSum 99) = True)
-undeclaredSumConservative = (Refl, Refl, Refl)
+undeclaredSumConservative = (Refl, Refl)

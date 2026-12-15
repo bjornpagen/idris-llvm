@@ -59,8 +59,6 @@ showConst (CChar c)      = "char#" ++ show (ord c)
 showConst (CBig n)       = "big#" ++ show n
 showConst (CStr s)       = "\"" ++ escapeUirString s ++ "\""
 showConst (CAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
-showConst CEmptyBuilder  = "empty_builder"
-showConst CNullToken     = "null_tok"
 
 showOperands : Instruction -> String
 showOperands InstWhere = ""
@@ -69,68 +67,61 @@ showOperands InstApply = ""
 showOperands InstArrayIndex = ""
 showOperands InstDup = ""
 showOperands InstIsUnique = ""
-showOperands InstReset = ""
+showOperands (InstReset ReleaseFields) = " .release"
+showOperands (InstReset (TakeFields s c)) = " .take sum#" ++ show s ++ ".c" ++ show c
 showOperands InstReturn = ""
 showOperands (InstConst c) = " " ++ showConst c
-showOperands (InstParam idx m) = " #" ++ show idx ++ ":" ++ show m
 showOperands (InstAlu aop) = "." ++ aluOpName aop
 showOperands (InstCast cop) = "." ++ castOpName cop
 showOperands (InstGuard g c l) = " " ++ guardKindName g ++ "!" ++ crashCauseName c ++ "@" ++ show l
 showOperands (InstCrash c l) = " " ++ crashCauseName c ++ "@" ++ show l
-showOperands (InstUnreachable True) = " trusted"
-showOperands (InstUnreachable False) = " untrusted"
-showOperands (InstCall idx fn) = " @" ++ fn ++ "#" ++ show idx
-showOperands (InstTailCall idx fn) = " @" ++ fn ++ "#" ++ show idx
-showOperands (InstExtCall sid nm) = " @" ++ nm ++ "#" ++ show sid
-showOperands (InstJoin r) = " r" ++ show r
-showOperands (InstLoop r) = " r" ++ show r
+showOperands (InstCall fn) = " @" ++ fn
+showOperands (InstTailCall fn) = " @" ++ fn
+showOperands (InstExtCall target) = " @" ++ externalName target
 showOperands (InstJump r) = " r" ++ show r
 showOperands (InstSwitch arms defR) =
   " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)
   ++ "] default=>r" ++ show defR
-showOperands (InstWait resR canR) = " resume=>r" ++ show resR ++ " cancel=>r" ++ show canR
-showOperands (InstCon sid cid hmask) =
+showOperands (InstCon sid cid kind) =
   " sum#" ++ show sid ++ ".c" ++ show cid
-  ++ (if hmask == 0 then "" else " holes=" ++ show hmask)
+  ++ case kind of
+       FreshCell => ""
+       StaticCell => " static"
+       OpenFields m _ => " holes=" ++ show m
 showOperands (InstField sid cid idx) = " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
 showOperands (InstLambda cid r) = " clos#" ++ show cid ++ " r" ++ show r
 showOperands (InstMemoDelay caf r) = (if caf then " caf r" else " r") ++ show r
-showOperands (InstMemoForce m l) = " ." ++ memoModeName m ++ "@" ++ show l
+showOperands (InstMemoForce l) = " @" ++ show l
 showOperands (InstArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
 showOperands (InstArrayView rk) = " rank=" ++ show rk
 showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r
-showOperands (InstReduce step r) = " ." ++ acOpName step.operation ++ " r" ++ show r
+showOperands (InstReduce step fp r) = " ." ++ acOpName step.operation ++ " " ++ fpContractName fp ++ " r" ++ show r
 showOperands (InstAlloc ak) = " ." ++ allocKindName ak
-showOperands (InstLoad lm) = " ." ++ loadModeName lm
-showOperands (InstStore sm) = " ." ++ storeModeName sm
+showOperands InstLoad = ""
+showOperands InstStore = ""
 showOperands (InstArrayUpdate r) = " r" ++ show r
 showOperands (InstDrop dk) = " ." ++ dropKindName dk
-showOperands (InstReuse sid cid mask) = " sum#" ++ show sid ++ ".c" ++ show cid ++ " mask=" ++ show mask
+showOperands (InstReuse sid cid plan) =
+  " sum#" ++ show sid ++ ".c" ++ show cid
+  ++ case plan of
+       TryReuse m => " try mask=" ++ show m
+       RetagCell => " retag"
+       SameCtor m => " same_ctor mask=" ++ show m
 showOperands (InstHole hk) = " ." ++ holeKindName hk
 showOperands (InstFrameOp fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
 showOperands (InstBarrier sc) = " ." ++ memScopeName sc
 showOperands (InstExchange sc ch) = " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
 showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
-showOperands (InstAsyncCopy ak) = " ." ++ asyncCopyKindName ak
 
 showIds : List UOpId -> String
 showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
 
-showFlagBits : Bits16 -> String
-showFlagBits 0 = ""
-showFlagBits fl = " flags=0x" ++ pack (hexDigits 4 (cast fl) [])
-
-showInstruction : Instruction -> Bits16 -> String
-showInstruction ins fl =
-  let (attr, other) = case ins of
-        InstCon _ _ _ => (if isStaticCellFlag fl then " static" else "", fl .&. complement nfStaticCell)
-        InstTailCall _ _ => (if (fl .&. 2) /= 0 then " musttail" else "", fl .&. complement 2)
-        _ => ("", fl)
-  in opName (instructionOp ins) ++ attr ++ showOperands ins ++ showFlagBits other
+showBlockArg : BlockArg -> String
+showBlockArg a = "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
 
 printNode : UOpNode -> String
 printNode nd =
-  "    v" ++ show nd.nodeId ++ " = " ++ showInstruction nd.instr nd.flags
+  "    v" ++ show nd.nodeId ++ " = " ++ opName nd.op ++ showOperands nd.instr
   ++ (if isNil nd.src then "" else " (" ++ showIds nd.src ++ ")")
   ++ " : " ++ show nd.ty
 
@@ -145,11 +136,12 @@ printRegion byHome rn =
   let nodes = fromMaybe [] (SM.lookup rn.rgnId byHome)
       hdr  = "  r" ++ show rn.rgnId ++ "[" ++ rgnKindName rn.kind ++ "]"
              ++ (case rn.parent of Nothing => ""; Just p => "^r" ++ show p)
-             ++ "(" ++ showIds rn.params ++ "):"
-      -- Definitions include the parameter types and ownership modes. The
-      -- ordered statements determine execution order independently of IDs.
+             ++ "(" ++ joinBy ", " (map showBlockArg rn.args) ++ "):"
+      -- The statement offset and list order position each declaration.
       (terms, defs) = partition (\n => n.nodeId == rn.term) nodes
-      stmts = "    stmts [" ++ showIds rn.stmts ++ "]"
+      stmts = "    stmts [" ++ showIds rn.stmts ++ "]" ++ case rn.decls of
+                [] => ""
+                ds => " decls [" ++ joinBy ", " (map (\(i,r) => show i ++ "=>r" ++ show r) ds) ++ "]"
       termLine = case terms of
                    [] => "    <missing term v" ++ show rn.term ++ ">"
                    tn :: _ => printNode tn
@@ -177,12 +169,11 @@ orderRegionsParentFirst rootId rgns = case lookupRegion rootId rgns of
       else let kids = fromMaybe [] (SM.lookup (Just rn.rgnId) children)
            in go children k (kids ++ stk) (rn :: acc) (SS.insert rn.rgnId vis)
 
-||| Pretty-print a flat arena function graph in lossless human-readable `.uir` syntax.
+||| The root block prints the complete function parameter signature.
 public export
 printFn : FnGraph -> String
 printFn fg =
-  let pStr = joinBy ", " (map (\(t, m) => show m ++ " " ++ show t) fg.params)
-      hdr  = "fn @" ++ fg.fnName ++ "(" ++ pStr ++ ") -> " ++ show fg.retTy
+  let hdr  = "fn @" ++ fg.fnName ++ " -> " ++ show fg.retTy
              ++ " [root=r" ++ show fg.root ++ "] {"
       byHome = bucketBy (.home) fg.nodes
       orderedRgns = orderRegionsParentFirst fg.root fg.regions

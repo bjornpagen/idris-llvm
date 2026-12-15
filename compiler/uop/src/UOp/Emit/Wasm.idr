@@ -12,7 +12,6 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Contract
-import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.Module
@@ -23,7 +22,6 @@ import UOp.Pass.Layout
 import UOp.Request
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
@@ -49,6 +47,7 @@ field fn TBool = Right Bit
 field fn (TInt w _) = Right (Word w)
 field fn TF64 = Right Real64
 field fn TStr = Right Text
+field fn TBuffer = Right Bytes
 field fn t = refuse fn ("unsupported wire type " ++ show t)
 
 payloadTy : String -> WireTag -> Either String Ty
@@ -65,6 +64,7 @@ payloadTy fn WBits32 = Right (TInt W32 Unsigned)
 payloadTy fn WBits64 = Right (TInt W64 Unsigned)
 payloadTy fn WDouble = Right TF64
 payloadTy fn WString = Right TStr
+payloadTy fn WBytes = Right TBuffer
 payloadTy fn _ = refuse fn "composite wire type"
 
 -- A library and its compiled bodies cross the filesystem together.
@@ -82,15 +82,6 @@ decodeLibrary hw bs = do
   pure (contract, source, m)
 
 checkField : LayoutTable -> String -> WireShape -> Ty -> Either String Field
-checkField tbl fn (Primitive WBytes) (TSum sid) = do
-  let mismatch = "expected a Data.Buffer.Buffer cell"
-  Just si <- pure (findSum sid tbl) | Nothing => refuse fn mismatch
-  SLSingle <- pure si.repr | _ => refuse fn mismatch
-  [ctor] <- pure si.ctors | _ => refuse fn mismatch
-  [raw, size] <- pure (ctorFields ctor) | _ => refuse fn mismatch
-  if ctorTotalBytes ctor == 24 && raw.logicalIdx == 0 && raw.ty == TBuffer && raw.byteOffset == 8 &&
-       size.logicalIdx == 1 && size.ty == TInt W64 Signed && size.byteOffset == 16
-    then Right Bytes else refuse fn mismatch
 checkField tbl fn (Primitive tag) ty = do
   expected <- payloadTy fn tag
   if ty == expected then field fn ty
@@ -115,7 +106,7 @@ replyOf tbl entry ok (Just err) = do
 record Exported where
   constructor MkExported
   index : Nat
-  name : String
+  entry : FnEmitSig
   arguments : List Field
   reply : Reply
 
@@ -124,48 +115,48 @@ roots e = e.arguments ++ case e.reply of
   Direct f => [f]
   Fallible l r => [l.payload, r.payload]
 
-signature : LayoutTable -> UIRModule -> WireOp -> Either String Exported
-signature tbl m op = do
-  let name = if op.id == 0 then m.entryName else libraryRoot op.id
-  Just entry <- pure (find (\f => f.fnName == name) m.fns)
+signature : ModCtx s -> WireOp -> Either String Exported
+signature ctx op = do
+  let name = if op.id == 0 then ctx.uir.entryName else libraryRoot op.id
+  Just sig <- pure (smLookup name ctx.fnSigByName)
     | Nothing => refuse name "missing library root"
-  True <- pure (length op.args == length entry.params) | False => refuse name "contract arity mismatch"
-  args <- traverse (uncurry (checkField tbl name)) (zip op.args (map fst entry.params))
-  result <- replyOf tbl entry op.result op.failure
-  pure (MkExported op.id name args result)
+  let params = sig.graph.params
+  True <- pure (length op.args == length params) | False => refuse name "contract arity mismatch"
+  args <- traverse (uncurry (checkField ctx.layouts name)) (zip op.args (map fst params))
+  result <- replyOf ctx.layouts sig.graph op.result op.failure
+  pure (MkExported op.id sig args result)
 
 -- Target-specific runtime dependencies have to be known before linking.
 -- Heap cells, internal algebraic data and the frame stack all live in
 -- linear memory. External primitives need an explicit freestanding ABI.
 checkNode : String -> UOpNode -> Either String ()
 checkNode fn n = case n.instr of
-  InstExtCall sid nm =>
-    case resolveBuiltinSym sid nm of
-      Just s => if elem s [SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail,
-                           SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp,
-                           SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat,
-                           SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS,
-                           SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB,
-                           SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd,
-                           SymBigPred, SymBigToInt, SymBigSub, SymBigMul,
-                           SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
-                           SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
-                           SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
-                           SymArenaOpen, SymArenaClose, SymMemrefCopy, SymIoArrayLen,
-                           SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
-                   then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
-      Nothing => refuse fn ("unknown runtime primitive " ++ nm)
+  InstExtCall (RustCall nm) => refuse fn ("native Rust import " ++ nm)
+  InstExtCall (BuiltinCall s) =>
+    if elem s [SymStrLength, SymStrBytesLength, SymStrHead, SymStrTail,
+               SymStrIndex, SymStrReverse, SymStrSubstr, SymStrCmp,
+               SymStrScalarAt, SymStrDropBytes, SymStrScalarBytes, SymStrConcat,
+               SymStrToInt, SymStrToDouble, SymStrFreeze, SymStrPutS,
+               SymStrPutC, SymStrPutI, SymStrPutU, SymStrPutD, SymStrPutB,
+               SymBigFromIntU, SymBigFromIntS, SymNatFromBig, SymBigCmp, SymBigAdd,
+               SymBigPred, SymBigToInt, SymBigSub, SymBigMul,
+               SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
+               SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
+               SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
+               SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
+       then Right () else refuse fn ("unavailable runtime primitive " ++ symName s)
+  InstAlloc AllocCaf => refuse fn "CAF storage requires the native program lifetime"
+  InstMemoDelay _ _ => refuse fn "memo delay after closure conversion"
+  InstMemoForce _ => refuse fn "memo force after closure conversion"
   InstFrameOp _ _ => Right ()
-  InstWait _ _ => refuse fn "waiting in a synchronous operation"
   _ => case n.ty of
     TChar => Right ()
     TBig => Right ()
-    TBuffer => Right ()
     TIOArray _ => Right ()
     TIORef _ => Right ()
     TArray _ _ => Right ()
     TLArray _ _ => Right ()
-    TMemo _ => Right ()
+    TMemo _ => refuse fn "memo value after closure conversion"
     TSum _ => Right ()
     TBuilder => Right ()
     TReuseTok => Right ()
@@ -195,12 +186,6 @@ variants _ (Optional s) = Right (1, [[], [s]])
 variants _ (Sequence s) = Right (2, [[], [s, Sequence s]])
 variants _ _ = Left "expected a composite shape"
 
-niches : SumRepr -> Nat
-niches SLZeroWord = 1
-niches (SLPureEnum n) = n
-niches (SLPtrNiche _ _ n) = n
-niches _ = 0
-
 descriptor : String -> Nat -> Nat -> Nat -> String -> String
 descriptor ty a b c ref = ty ++ " { i64 " ++ show a ++ ", i64 " ++ show b ++ ", i64 "
                         ++ show c ++ ", ptr " ++ ref ++ " }"
@@ -227,9 +212,9 @@ ctorSpec tbl si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn "constructor arity mismatch"
   slots <- traverse (slotSpec tbl fn cl) (zip [0 .. length shapes] shapes)
-  let atom = fromMaybe 0 (nicheValueForAtom si cl.ctorId)
-      fields = array fn "%idris_slot" (map fst slots)
-      ctor = descriptor "%idris_ctor" (ctorTotalBytes cl) atom (length shapes) fn
+  let fields = array fn "%idris_slot" (map fst slots)
+      ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
+             show (length shapes) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
 sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either String (String, List Field)
@@ -241,7 +226,7 @@ sumSpec tbl defs sid shape = do
   specs <- traverse (ctorSpec tbl si) (zip si.ctors ctors)
   let ds = array (fn ++ "_ctors") "%idris_ctor" (map (fst . snd) specs)
       header = fn ++ " = private constant " ++ descriptor "%idris_shape" kind
-                   (niches si.repr) (length ctors) (fn ++ "_ctors")
+                   (immediateLimit si.repr) (length ctors) (fn ++ "_ctors")
   pure (fastUnlines (header :: ds :: map fst specs), concatMap (snd . snd) specs)
 
 -- Each round visits at least one previously unseen layout. Recursive
@@ -294,7 +279,7 @@ argument i ty =
         Bytes => [v ++ " = call ptr @idris_wasm_buffer()"]
         Composite sid _ lt =>
           let op = if lt == LPtr then "inttoptr" else "trunc"
-          in [ v ++ ".raw = call i64 @idris_wasm_read_sum(ptr " ++ shapeRef sid ++ ")"
+          in [ v ++ ".raw = call i64 @idris_wasm_read_variant(ptr " ++ shapeRef sid ++ ")"
              , v ++ " = " ++ op ++ " i64 " ++ v ++ ".raw to " ++ fieldTy ty ]
   in (lines, case ty of Empty => "i8 0"; _ => fieldTy ty ++ " " ++ v)
 
@@ -315,7 +300,7 @@ answer value ty =
        Composite sid _ lt =>
          let op = if lt == LPtr then "ptrtoint" else "zext"
          in [ bits ++ " = " ++ op ++ " " ++ fieldTy ty ++ " " ++ value ++ " to i64"
-            , status ++ " = call i32 @idris_wasm_write_sum(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
+            , status ++ " = call i32 @idris_wasm_write_variant(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
 
 arm : String -> Arm -> List String
 arm name (MkArm _ Empty) = (name ++ ".arm:") :: answer ("%" ++ name) Empty
@@ -343,38 +328,39 @@ respond cc call (Fallible l r) =
 
 -- No callback from the runtime. This trampoline decodes once and only
 -- enters the operation after all fields and the final extent are valid.
-invoke : ModCtx s -> Exported -> String
-invoke ctx op =
+invoke : ModCtx s -> String -> Exported -> String
+invoke ctx headerEnd op =
   let (reads, operands) = unzip (zipWith argument [0 .. length op.arguments] op.arguments)
-      cc = targetCC ctx.opts (maybe CCC (.cc) (smLookup op.name ctx.fnSigByName))
+      cc = targetCC ctx.opts op.entry.cc
   in fastUnlines $
-    ["define internal i32 @__idris_invoke_" ++ show op.index ++ "() {"] ++ concat reads ++
+    ["define internal i32 @__idris_invoke_" ++ show op.index ++ "()" ++ headerEnd] ++ concat reads ++
     [ "%state = call i32 @idris_wasm_ready()"
     , "%valid = icmp eq i32 %state, 0"
     , "br i1 %valid, label %invoke, label %invalid"
     , "invalid:", "ret i32 %state", "invoke:"
-    ] ++ respond cc (" " ++ llvmGlobalRef op.name ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
+    ] ++ respond cc (" " ++ op.entry.globalRef ++ "(" ++ fastJoinBy ", " operands ++ ")") op.reply ++ ["}"]
 
-boundary : ModCtx s -> List Exported -> List String -> String
-boundary ctx ops ds =
+boundary : ModCtx s -> Maybe Nat -> List Exported -> List String -> String
+boundary ctx attrs ops ds =
   let ids = map (show . (.index)) ops
+      headerEnd = maybe "" (\g => " #" ++ show g) attrs ++ " {"
   in fastUnlines $
     [ "%idris_slot = type { i64, i64, i64, ptr }"
-    , "%idris_ctor = type { i64, i64, i64, ptr }"
+    , "%idris_ctor = type { i64, i64, ptr }"
     , "%idris_shape = type { i64, i64, i64, ptr }"
     , "@idris_wasm_count = constant i32 " ++ show (length ops)
     , "declare i32 @idris_wasm_operation(i32)"
     , "declare i64 @idris_wasm_word(i32)"
     , "declare ptr @idris_wasm_text()"
     , "declare ptr @idris_wasm_buffer()"
-    , "declare i64 @idris_wasm_read_sum(ptr)"
-    , "declare i32 @idris_wasm_write_sum(ptr, i64)"
+    , "declare i64 @idris_wasm_read_variant(ptr)"
+    , "declare i32 @idris_wasm_write_variant(ptr, i64)"
     , "declare i32 @idris_wasm_ready()"
     , "declare i32 @idris_wasm_reply(i64, i32)"
     , "declare i32 @idris_wasm_reply_text(ptr)"
     , "declare i32 @idris_wasm_reply_buffer(ptr)"
-    ] ++ ds ++ map (invoke ctx) ops ++
-    [ "define i32 @run(i32 %handle) {"
+    ] ++ ds ++ map (invoke ctx headerEnd) ops ++
+    [ "define i32 @run(i32 %handle)" ++ headerEnd
     , "%op = call i32 @idris_wasm_operation(i32 %handle)"
     , "switch i32 %op, label %stale ["
     ] ++ map (\i => "i32 " ++ i ++ ", label %call" ++ i) ids ++
@@ -387,16 +373,17 @@ export
 emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either String String
 emitWasm m layouts opts contract = do
   (ops, defs) <- decodeRelease contract
-  entries <- traverse (signature layouts m) ops
-  ds <- descriptors layouts defs (concatMap roots entries)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
   runST (\s => do
       ctx <- newModCtx {s} m layouts opts
+      Right entries <- pure (traverse (signature ctx) ops) | Left e => pure (Left e)
+      Right ds <- pure (descriptors layouts defs (concatMap roots entries)) | Left e => pure (Left e)
       emitAllST ctx
       Nothing <- readSTRef ctx.errRef | Just err => pure (Left err)
       -- Reuse the byte constant encoder, dropping its leading array marker.
       let quoted = formatLlvmBytes contract
       ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
       addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-      addGlobal ctx (boundary ctx entries ds)
+      attrs <- internAttrGroup ctx (targetFnAttrs opts False False)
+      addGlobal ctx (boundary ctx attrs entries ds)
       Right <$> renderModuleST ctx)

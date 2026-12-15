@@ -7,13 +7,17 @@
 module UOp.Pass.Layout
 
 import Array
+import Concurrent.Parallel
+import Data.DPair
 import Data.List
 import Data.Nat
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Bits
+import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
+import UOp.Arena
 
 %default total
 
@@ -46,6 +50,48 @@ denseFromKeyed keyOf xs =
         _ <- forEachST xs (\x => writeSTArrayNat a (keyOf x) (Just x))
         freezeSTArray a)
   in MkDenseIndex arr
+
+-- Sum names are external identities. Only their declaration positions
+-- bound storage. Names in the first n positions use a direct lookup,
+-- and every other name occupies one entry in the ordered map.
+export
+data KeyIndex : Type -> Type where
+  Keys : {0 n : Nat} -> Vector n (Maybe a) -> SM.SortedMap Nat a -> KeyIndex a
+
+export
+lookupKey : Nat -> KeyIndex a -> Maybe a
+lookupKey k (Keys rows other) = case shape rows of
+  [<n] => case checkIndex n k of
+    Just i => index1 rows i
+    Nothing => SM.lookup k other
+
+-- The ordinal passed to project belongs to this declaration list, even
+-- when the external name is too large to be a machine array index.
+indexKeys : (xs : List a) -> (a -> Nat) ->
+            ((i : Nat) -> (0 inside : LT i (length xs)) -> a -> b) -> KeyIndex b
+indexKeys xs name project = runST (\s => do
+  let n = length xs
+  rows <- newSTArray {s} n (the (Maybe b) Nothing)
+  other <- newSTRef (the (SM.SortedMap Nat b) SM.empty)
+  let put : (i : Nat) -> (rest : List a) -> (0 fills : i + length rest = length xs) -> ST s ()
+      put _ [] _ = pure ()
+      put i (x :: rest) fills = do
+        let 0 next = trans (plusSuccRightSucc i (length rest)) fills
+        let k = name x
+            v = project i (replace {p = LTE (S i)} next (lteAddRight (S i))) x
+        if k < n then writeSTArrayNat rows k (Just v)
+                 else modifySTRef other (SM.insert k v)
+        put (S i) rest next
+  put 0 xs Refl
+  pure (Keys !(freezeSTArray rows) !(readSTRef other)))
+
+export
+keyIndex : (a -> Nat) -> List a -> KeyIndex a
+keyIndex name xs = indexKeys xs name (\_, _, x => x)
+
+export
+ranks : (a -> Nat) -> List a -> KeyIndex Nat
+ranks name xs = indexKeys xs name (\i, _, _ => i)
 
 -- Monomorphic total Red-Black string map (`StrMap`)
 -- Zero interface dictionary overhead, O(log N) lookup/insert.
@@ -118,15 +164,6 @@ maxPureAtomNiches = 4095
 public export
 maxCellPointerNiches : Nat
 maxCellPointerNiches = 256
-
--- Erased decidability (zero runtime unary proof allocation)
-
-||| Decidable predicate carrying an ERASED (`0`) witness so runtime decisions
-||| never allocate unary proof chains.
-public export
-data ErasedDec : Type -> Type where
-  EYes : (0 prf : p) -> ErasedDec p
-  ENo  : (0 contra : p -> Void) -> ErasedDec p
 
 public export
 decLTE : (m, n : Nat) -> ErasedDec (LTE m n)
@@ -388,11 +425,9 @@ dmpPtrIsWordSized (TInt _ _)    p = absurd p
 dmpPtrIsWordSized TF64          p = absurd p
 dmpPtrIsWordSized TChar         p = absurd p
 dmpPtrIsWordSized TBuilder      p = absurd p
-dmpPtrIsWordSized THandle       p = absurd p
 dmpPtrIsWordSized (TProd _)     p = absurd p
 dmpPtrIsWordSized (THolePtr _)  p = absurd p
 dmpPtrIsWordSized TReuseTok     p = absurd p
-dmpPtrIsWordSized (TForeign _)  p = absurd p
 dmpPtrIsWordSized TF32          p = absurd p
 dmpPtrIsWordSized TF16          p = absurd p
 dmpPtrIsWordSized TBF16         p = absurd p
@@ -502,7 +537,7 @@ data SumRepr : Type where
                {auto 0 fitsGuardPage : LTE nicheCount 4095} ->
                SumRepr
   SLSingle   : SumRepr
-  SLPtrNiche : (untaggedCtor : Nat) -> (firstNiche : Nat) -> (nicheCount : Nat) ->
+  SLPtrNiche : (untaggedCtor : Nat) -> (nicheCount : Nat) ->
                {auto 0 hasAtom : LTE 1 nicheCount} ->
                {auto 0 fitsNiche : LTE nicheCount 256} ->
                SumRepr
@@ -514,7 +549,7 @@ Eq SumRepr where
   SLZeroWord             == SLZeroWord             = True
   SLPureEnum c1          == SLPureEnum c2          = c1 == c2
   SLSingle               == SLSingle               = True
-  SLPtrNiche u1 f1 c1    == SLPtrNiche u2 f2 c2    = u1 == u2 && f1 == f2 && c1 == c2
+  SLPtrNiche u1 c1       == SLPtrNiche u2 c2       = u1 == u2 && c1 == c2
   SLTagged               == SLTagged               = True
   _                      == _                      = False
 
@@ -523,15 +558,26 @@ Show SumRepr where
   show SLZeroWord           = "SLZeroWord"
   show (SLPureEnum c)       = "SLPureEnum(" ++ show c ++ ")"
   show SLSingle             = "SLSingle"
-  show (SLPtrNiche u f c)   = "SLPtrNiche(untagged=" ++ show u ++ ", first=" ++ show f ++ ", count=" ++ show c ++ ")"
+  show (SLPtrNiche u c)     = "SLPtrNiche(untagged=" ++ show u ++ ", count=" ++ show c ++ ")"
   show SLTagged             = "SLTagged"
+
+public export
+immediateLimit : SumRepr -> Nat
+immediateLimit SLZeroWord = 1
+immediateLimit (SLPureEnum n) = n
+immediateLimit (SLPtrNiche u n) = atomLimit u n
+immediateLimit _ = 0
+
+public export
+enumBits : Nat -> Nat
+enumBits n = if n <= 256 then 8 else 16
 
 public export
 sumLayoutKind : SumRepr -> SumLayoutKind
 sumLayoutKind SLZeroWord         = ZeroWord
 sumLayoutKind (SLPureEnum _)     = Niched
 sumLayoutKind SLSingle           = Single
-sumLayoutKind (SLPtrNiche _ _ _) = Niched
+sumLayoutKind (SLPtrNiche _ _) = Niched
 sumLayoutKind SLTagged           = Tagged
 
 ||| Constructor physical representation: atoms carry zero fields; payload
@@ -606,6 +652,16 @@ findLogicalField li cl = go (ctorFields cl)
     go [] = Nothing
     go (s :: ss) = if s.logicalIdx == li then Just s else go ss
 
+-- Unknown tags can reuse a cell or choose sized release only if every
+-- possible allocated constructor has the same physical size.
+uniformBytes : List CtorLayout -> Maybe Nat
+uniformBytes [] = Nothing
+uniformBytes (cl :: rest) =
+  if ctorIsAtom cl then uniformBytes rest else
+    let bytes = ctorTotalBytes cl in
+    if all (\c => ctorIsAtom c || ctorTotalBytes c == bytes) rest
+      then Just bytes else Nothing
+
 public export
 record SumLayoutInfo where
   constructor MkSumLayoutInfo
@@ -614,6 +670,7 @@ record SumLayoutInfo where
   maxCellBytes  : Nat
   ctors         : List CtorLayout
   ctorIdx       : DenseIndex CtorLayout
+  uniformCellBytes : Maybe Nat
   0 maxAligned8 : Aligned8 maxCellBytes
 
 public export
@@ -621,7 +678,7 @@ mkSumLayoutInfo : (sumId : Nat) -> (repr : SumRepr) -> (maxCellBytes : Nat) ->
                   (ctors : List CtorLayout) -> (0 maxAligned8 : Aligned8 maxCellBytes) ->
                   SumLayoutInfo
 mkSumLayoutInfo sid sr maxB cls maxP =
-  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) maxP
+  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP
 
 public export
 sumKind : SumLayoutInfo -> SumLayoutKind
@@ -636,19 +693,65 @@ record LayoutTable where
   constructor MkLayoutTable
   target : HwTarget
   sums   : List SumLayoutInfo
-  sumIdx : DenseIndex SumLayoutInfo
+  sumCount : Nat
+  0 covers : sumCount = length sums
+  sumIdx : KeyIndex (Subset Nat (\i => LT i sumCount))
+  bySlot : Vector sumCount SumLayoutInfo
 
 public export
 mkLayoutTable : HwTarget -> List SumLayoutInfo -> LayoutTable
-mkLayoutTable tgt sumList = MkLayoutTable tgt sumList (denseFromKeyed (.sumId) sumList)
+mkLayoutTable tgt xs =
+  MkLayoutTable tgt xs (length xs) Refl
+    (indexKeys xs (.sumId) (\i, inside, _ => Element i inside)) (Array.fromList xs)
+
+export
+sumPosition : Nat -> (tbl : LayoutTable) -> Maybe (Subset Nat (\i => LT i (sumCount tbl)))
+sumPosition sid tbl = lookupKey sid tbl.sumIdx
+
+export
+sumSlot : Nat -> LayoutTable -> Maybe Nat
+sumSlot sid tbl = map (\(Element i _) => i) (sumPosition sid tbl)
+
+export
+sumAtSlot : Nat -> LayoutTable -> Maybe SumLayoutInfo
+sumAtSlot i tbl = map (index1 tbl.bySlot) (checkIndex tbl.sumCount i)
 
 public export
 findSum : Nat -> LayoutTable -> Maybe SumLayoutInfo
-findSum sid tbl = denseLookup sid tbl.sumIdx
+findSum sid tbl = do
+  Element i inside <- sumPosition sid tbl
+  pure (index1 tbl.bySlot (natToFinLT i {prf = inside}))
 
 public export
 tySize : Ty -> Nat
 tySize t = (tySizeAlign t).byteSize
+
+public export
+extentOffset : Nat -> Nat
+extentOffset axis = cellHeaderBytes + wordBytes * S axis
+
+||| The length is also the extent for rank one. Higher ranks store
+||| their extents after the count.
+public export
+denseArrayHeader : Nat -> Nat
+denseArrayHeader rank = extentOffset (if rank > 1 then rank else 0)
+
+-- A dense array owns its dimensions. A linear array carries a count
+-- only when release must walk the element slots.
+public export
+arrayHeaderBytes : Ty -> Nat
+arrayHeaderBytes (TArray rank _) = denseArrayHeader rank
+arrayHeaderBytes (TLArray _ t) = if isManagedTy t then extentOffset 0 else cellHeaderBytes
+arrayHeaderBytes t = if hasStoredExtent t then extentOffset 0 else cellHeaderBytes
+
+public export
+allocationLimit : (headerBytes, elementBytes : Nat) -> Integer
+allocationLimit hdr bytes =
+  (9223372036854775807 - cast hdr) `div` cast (max 1 bytes)
+
+public export
+denseArrayLimit : (rank, elementBytes : Nat) -> Integer
+denseArrayLimit rank = allocationLimit (denseArrayHeader rank)
 
 public export
 tyAlign : Ty -> Align
@@ -667,7 +770,7 @@ sumIsUnboxed si = sumReprIsUnboxed si.repr
 public export
 sumReprSizeAlign : SumRepr -> SizeAlign
 sumReprSizeAlign SLZeroWord     = MkSizeAlign 0 A1
-sumReprSizeAlign (SLPureEnum n) = if n <= 256 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+sumReprSizeAlign (SLPureEnum n) = if enumBits n == 8 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
 sumReprSizeAlign _              = MkSizeAlign wordBytes A8
 
 public export
@@ -685,6 +788,40 @@ layoutTySize tbl t = (layoutTySizeAlign tbl t).byteSize
 public export
 layoutTyAlign : LayoutTable -> Ty -> Align
 layoutTyAlign tbl t = (layoutTySizeAlign tbl t).align
+
+-- A zero-word field can be omitted in a constructor. An addressable
+-- reference or array slot instead holds the one-byte SSA value.
+public export
+record SlotLayout where
+  constructor MkSlotLayout
+  slotStride : Nat
+  slotAlignment : Align
+  0 nonEmpty : NonZero slotStride
+
+public export
+byteSlot : SlotLayout
+byteSlot = MkSlotLayout 1 A1 ItIsSucc
+
+public export
+slotLayout : LayoutTable -> Ty -> SlotLayout
+slotLayout lays el = case layoutTySizeAlign lays el of
+  MkSizeAlign 0 _ => byteSlot
+  MkSizeAlign (S n) al => MkSlotLayout (S n) al ItIsSucc
+
+public export
+slotAlign : SlotLayout -> Nat
+slotAlign slot = alignBytes slot.slotAlignment
+
+public export
+refBytes : SlotLayout -> Nat
+refBytes slot = cellHeaderBytes + slot.slotStride
+
+-- Retaining these immutable leaves cannot share an in-place descendant.
+export
+immutableLeaf : Ty -> Bool
+immutableLeaf TBig = True
+immutableLeaf TStr = True
+immutableLeaf _ = False
 
 public export
 isHeapDmpPtrWithReprs : (Nat -> Maybe SumRepr) -> Ty -> Bool
@@ -847,7 +984,7 @@ classifySum ctorsList =
      else if numCtors == 1 then SLSingle
      else if payloadCtors == 1 then
        case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
-         (EYes p1, EYes pMax) => SLPtrNiche solePayload 0 atomCtors {hasAtom = p1} {fitsNiche = pMax}
+         (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
          _                    => SLTagged
      else SLTagged
 
@@ -880,7 +1017,7 @@ buildCtorWith _ srepr cid [] =
   let crepr = case srepr of
         SLZeroWord       => CRAtomZero
         SLPureEnum _     => CRAtomNiched
-        SLPtrNiche _ _ _ => CRAtomNiched
+        SLPtrNiche _ _ => CRAtomNiched
         SLSingle         => CRAtomHeader
         SLTagged         => CRAtomHeader
   in MkCtorLayout cid crepr
@@ -915,8 +1052,8 @@ public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
   let classified = map (\(sid, cs) => (sid, classifySum cs, cs)) mod.sums
-      index = denseFromKeyed fst classified
-      reprLookup = \sid => map (fst . snd) (denseLookup sid index)
+      index = keyIndex fst classified
+      reprLookup = \sid => map (fst . snd) (lookupKey sid index)
       sumList    = map (\(sid, sr, cs) =>
                           let cls = buildCtorsWith reprLookup sr 0 cs
                           in case foldMaxBytes (initMaxAligned sr) cls of

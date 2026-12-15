@@ -17,6 +17,8 @@ modules
   , UOp.Schedule.Contraction, UOp.Schedule.Physical
   , UOp.Emit.LLVM.Contraction
   , UOp.Emit.Analysis
+  , UOp.Emit.LLVM.PieceLayout
+  , UOp.Emit.LLVM.Release
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.Driver
   , UOp.Emit.LLVM.Types

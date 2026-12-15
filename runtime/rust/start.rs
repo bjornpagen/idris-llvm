@@ -19,6 +19,10 @@ use core::{
 mod layout;
 use layout::{Built, Plan, Program};
 
+#[path = "reactor/native/activity.rs"]
+mod activity;
+pub(crate) use activity::Activity;
+
 unsafe extern "C" {
     static idris_rt_cpu_names: [*const c_char; 64];
 }
@@ -29,16 +33,16 @@ static mut ARGS: *const *const c_char = ptr::null();
 // Only live async imports register a completion hook. Keeping the reference
 // in that archive member lets the static linker omit the whole reactor.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn idris_rt_reactor_local() -> *mut c_void {
+unsafe extern "C" fn idris_rt_reactor_activity() -> *mut Activity {
     let local = platform::local::registered().cast::<memory::Local>();
-    if local.is_null() { ptr::null_mut() } else { unsafe { (*local).reactor } }
+    if local.is_null() { ptr::null_mut() } else { unsafe { &raw mut (*local).activity } }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_reactor_install(reactor: *mut c_void, finish: unsafe extern "C" fn()) {
     unsafe {
         let local = memory::current();
-        (*local).reactor = reactor;
+        (*local).activity.endpoint = reactor;
         (*local).cleanup = Some(finish);
     }
 }

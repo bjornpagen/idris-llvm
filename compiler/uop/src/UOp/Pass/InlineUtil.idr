@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Shared constants, list utilities, op classification predicates,
-||| machine-checked block-op proofs, and pure `ArgPayload`/graph helpers for
+||| machine-checked block-op proofs, and pure instruction/graph helpers for
 ||| `UOp.Pass.Inline` (100% total, zero escape hatches).
 module UOp.Pass.InlineUtil
 
@@ -14,20 +14,12 @@ import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
+import public UOp.Pass.STTables
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %hide Prelude.(>>)
 %default total
-
-public export
-nfMustTailBit : Bits16
-nfMustTailBit = 2
-
-public export
-nfGpuKernelBit : Bits16
-nfGpuKernelBit = 4
 
 -- Pure list & small graph helpers
 
@@ -67,23 +59,41 @@ splitAtN _ [] = ([], [])
 splitAtN (S k) (x :: xs) =
   let (l, r) = splitAtN k xs in (x :: l, r)
 
+||| Preserve the first header and the second exit. Declarations at the
+||| end of the first body remain before declarations opening the second.
+export
+appendRegion : RegionNode -> RegionNode -> RegionNode
+appendRegion a b =
+  let shift = length a.stmts
+      ds = a.decls ++ map (\(i, k) => (shift + i, k)) b.decls
+  in { stmts := a.stmts ++ b.stmts, decls := ds, term := b.term } a
+
+||| Excise a statement, keeping preceding declarations with its prefix.
+||| Both fragments retain the old header and exit until reattached.
+export
+splitAtStatement : Nat -> RegionNode -> (RegionNode, RegionNode)
+splitAtStatement i r =
+  let (before, rest) = splitAtN i r.stmts
+      (left, right) = span (\(j, _) => j <= i) r.decls
+      after = case rest of [] => []; _ :: xs => xs
+  in ({ stmts := before, decls := left } r,
+      { stmts := after, decls := map (\(j, k) => (minus j (S i), k)) right } r)
+
+export
+spliceRegion : Nat -> RegionNode -> RegionNode -> RegionNode
+spliceRegion i middle r =
+  let (before, after) = splitAtStatement i r
+  in appendRegion before (appendRegion middle after)
+
 public export
-mapListST : (a -> ST s b) -> List a -> ST s (List b)
-mapListST _ [] = pure []
-mapListST f xs = do
-  acc <- newSTRef (the (List b) [])
-  forEachST xs (\x => do y <- f x; modifySTRef acc (y ::))
-  rev <- readSTRef acc
-  pure (reverse rev)
+freshArgs : UOpId -> List (Ty, OwnershipMode) -> List BlockArg
+freshArgs _ [] = []
+freshArgs n ((t, m) :: rest) = MkBlockArg n t m :: freshArgs (S n) rest
 
 public export
 filterListST : (a -> ST s Bool) -> List a -> ST s (List a)
-filterListST _ [] = pure []
-filterListST p xs = do
-  acc <- newSTRef (the (List a) [])
-  forEachST xs (\x => do keep <- p x; whenST keep (modifySTRef acc (x ::)))
-  rev <- readSTRef acc
-  pure (reverse rev)
+filterListST p xs = map reverse $ foldListST
+  (\acc, x => do keep <- p x; pure (if keep then x :: acc else acc)) [] xs
 
 public export
 findStmtIdx : UOpId -> List UOpId -> Maybe Nat
@@ -110,32 +120,23 @@ findSumCtors : Nat -> List (Nat, List (List Ty)) -> Maybe (List (List Ty))
 findSumCtors _ [] = Nothing
 findSumCtors sid ((s, cs) :: rest) = if s == sid then Just cs else findSumCtors sid rest
 
-public export
-fastRootRegion : FnGraph -> Maybe RegionNode
-fastRootRegion f =
-  case f.regions of
-    []        => Nothing
-    (r0 :: _) => if r0.rgnId == f.root then Just r0 else lookupRegion f.root f.regions
-
 -- Op classification, managed-value predicate & machine-checked structural proofs
 
 public export
 isNoClauseCrash : UOpNode -> Bool
 isNoClauseCrash nd =
   nd.op == OpCrash &&
-  case nd.arg of
-    ArgCrash CrashNoClauseMatched _ => True
+  case nd.instr of
+    InstCrash CrashNoClauseMatched _ => True
     _ => False
 
 public export
 isBlockOp : Op -> Bool
-isBlockOp OpLoop        = True
 isBlockOp OpRange       = True
 isBlockOp OpReduce      = True
 isBlockOp OpAlloc       = True
 isBlockOp OpArrayBuild  = True
 isBlockOp OpArrayUpdate = True
-isBlockOp OpWait        = True
 isBlockOp OpLambda      = True
 isBlockOp OpApply       = True
 isBlockOp OpMemoDelay   = True
@@ -154,67 +155,16 @@ public export
 0 guardNotBlockOp : isBlockOp OpGuard = False
 guardNotBlockOp = Refl
 
-||| Machine-checked invariant: no `RolePure` op is ever classified as a block op.
-public export
-0 pureOpsNotBlockOp : (op : Op) -> opRole op = RolePure -> isBlockOp op = False
-pureOpsNotBlockOp OpConst       _ = Refl
-pureOpsNotBlockOp OpParam       _ = Refl
-pureOpsNotBlockOp OpAlu         _ = Refl
-pureOpsNotBlockOp OpCast        _ = Refl
-pureOpsNotBlockOp OpWhere       _ = Refl
-pureOpsNotBlockOp OpField       _ = Refl
-pureOpsNotBlockOp OpTag         _ = Refl
-pureOpsNotBlockOp OpArrayIndex  _ = Refl
-pureOpsNotBlockOp OpArrayView   _ = Refl
-pureOpsNotBlockOp OpJoin        Refl impossible
-pureOpsNotBlockOp OpJump        Refl impossible
-pureOpsNotBlockOp OpSwitch      Refl impossible
-pureOpsNotBlockOp OpLoop        Refl impossible
-pureOpsNotBlockOp OpReturn      Refl impossible
-pureOpsNotBlockOp OpGuard       Refl impossible
-pureOpsNotBlockOp OpCrash       Refl impossible
-pureOpsNotBlockOp OpUnreachable Refl impossible
-pureOpsNotBlockOp OpCall        Refl impossible
-pureOpsNotBlockOp OpTailCall    Refl impossible
-pureOpsNotBlockOp OpExtCall     Refl impossible
-pureOpsNotBlockOp OpCon         Refl impossible
-pureOpsNotBlockOp OpLambda      Refl impossible
-pureOpsNotBlockOp OpApply       Refl impossible
-pureOpsNotBlockOp OpMemoDelay   Refl impossible
-pureOpsNotBlockOp OpMemoForce   Refl impossible
-pureOpsNotBlockOp OpArrayBuild  Refl impossible
-pureOpsNotBlockOp OpRange       Refl impossible
-pureOpsNotBlockOp OpReduce      Refl impossible
-pureOpsNotBlockOp OpBarrier     Refl impossible
-pureOpsNotBlockOp OpAlloc       Refl impossible
-pureOpsNotBlockOp OpLoad        Refl impossible
-pureOpsNotBlockOp OpStore       Refl impossible
-pureOpsNotBlockOp OpExchange    Refl impossible
-pureOpsNotBlockOp OpArrayUpdate Refl impossible
-pureOpsNotBlockOp OpShuffle     Refl impossible
-pureOpsNotBlockOp OpAsyncCopy   Refl impossible
-pureOpsNotBlockOp OpDup         Refl impossible
-pureOpsNotBlockOp OpDrop        Refl impossible
-pureOpsNotBlockOp OpIsUnique    Refl impossible
-pureOpsNotBlockOp OpReset       Refl impossible
-pureOpsNotBlockOp OpReuse       Refl impossible
-pureOpsNotBlockOp OpHole        Refl impossible
-pureOpsNotBlockOp OpFrameOp     Refl impossible
-pureOpsNotBlockOp OpWait        Refl impossible
-
 public export
 isCallNode : UOpNode -> Bool
-isCallNode nd = case nd.instr of
-  InstCall _ _ => True
-  InstTailCall _ _ => True
-  _ => False
+isCallNode = isJust . directCallee
 
 public export
-retargetCall : UOpNode -> Nat -> String -> List UOpId -> UOpNode
-retargetCall nd idx nm args = case nd.instr of
-  InstCall _ _     => (mkStmtNode nd.nodeId nd.flags nd.ty nd.home args (InstCall idx nm)).node
-  InstTailCall _ _ => (mkTermNode nd.nodeId nd.flags nd.ty nd.home args (InstTailCall idx nm)).node
-  _                => nd
+retargetCall : UOpNode -> String -> List UOpId -> UOpNode
+retargetCall nd name args = case nd.instr of
+  InstCall _ => (mkStmtNode nd.nodeId nd.ty nd.home args (InstCall name)).node
+  InstTailCall _ => (mkTermNode nd.nodeId nd.home args (InstTailCall name)).node
+  _ => nd
 
 startsWithStr : String -> String -> Bool
 startsWithStr pref s =
@@ -249,103 +199,39 @@ isLamHelperName = startsWithStr "__idris_lam_"
 public export
 matchConOrAtom : UOpNode -> Maybe (Nat, Nat)
 matchConOrAtom nd =
-  case (nd.op, nd.arg) of
-    (OpCon, ArgCon sid cid mask) => if mask == 0 then Just (sid, cid) else Nothing
-    (OpConst, ArgConst (CAtom sid cid)) => Just (sid, cid)
+  case nd.instr of
+    InstCon sid cid (OpenFields _ _) => Nothing
+    InstCon sid cid _ => Just (sid, cid)
+    InstConst (CAtom sid cid) => Just (sid, cid)
     _ => Nothing
 
-public export
-isManagedValueTy : Ty -> Bool
-isManagedValueTy (TSum _)      = True
-isManagedValueTy TStr          = True
-isManagedValueTy TBig          = True
-isManagedValueTy (TClosure _)  = True
-isManagedValueTy (TMemo _)     = True
-isManagedValueTy THandle       = True
-isManagedValueTy (TArray _ _)  = True
-isManagedValueTy (TLArray _ _) = True
-isManagedValueTy (TIOArray _)  = True
-isManagedValueTy TBuffer       = True
-isManagedValueTy TBuilder      = True
-isManagedValueTy (TProd es)    = anyM es
-  where
-    anyM : List Ty -> Bool
-    anyM [] = False
-    anyM (x :: xs) = isManagedValueTy x || anyM xs
-isManagedValueTy _             = False
+-- Capabilities have transfer obligations even when stored in a single word.
+export
+independentValue : Ty -> Bool
+independentValue ty = not (isManagedTy ty || isStrictlyLinearTy ty)
 
--- Region payload & simple graph edit helpers
-
-public export
-lookupSwitchArm : List (Integer, RegionId) -> RegionId -> Integer -> RegionId
-lookupSwitchArm [] defR _ = defR
-lookupSwitchArm ((k, r) :: rest) defR key =
-  if k == key then r else lookupSwitchArm rest defR key
-
-public export
-switchArmFor : UOpNode -> Integer -> RegionId
-switchArmFor sw key =
-  case sw.instr of
-    InstSwitch arms defR => lookupSwitchArm arms defR key
-    _                    => 0
+export
+switchConstKey : UOpNode -> Maybe Integer
+switchConstKey nd = case nd.instr of
+  InstConst c => switchKey c
+  _ => Nothing
 
 ||| Role-checked `InstConst CUnit` tombstone replacing a dead/eliminated node
 ||| while preserving dense ID stability prior to DCE compaction.
 public export
 mkUnitTombstoneNode : UOpId -> RegionId -> UOpNode
-mkUnitTombstoneNode nid home = (mkPureNode nid 0 TUnit home [] (InstConst CUnit)).node
-
-||| Role- and trust-checked node reconstruction for cloning/remapping passes.
-||| Routes every instruction through `mkParamNode`/`mkPureNode`/`mkStmtNode`/
-||| `mkTermNode`, rejecting `InstUnreachable False` and malformed `InstParam`
-||| nodes with operands.
-public export
-rebuildNodeChecked : UOpId -> Bits16 -> Ty -> RegionId -> List UOpId -> Instruction -> Maybe UOpNode
-rebuildNodeChecked nid fl ty home srcs (InstParam slot mode) =
-  if null srcs
-    then let base = (mkParamNode nid ty home slot mode).node
-         in Just (if fl == 0 then base else { flags := fl } base)
-    else Nothing
-rebuildNodeChecked nid fl ty home srcs ins with (opRole (instructionOp ins)) proof roleEq
-  _ | RoleParam = Nothing
-  _ | RolePure  = Just (mkPureNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleStmt  = Just (mkStmtNode nid fl ty home srcs ins {ok = roleEq}).node
-  _ | RoleTerm with (exitAllowed ins) proof admitted
-    _ | False = Nothing
-    _ | True  = Just (mkTermNode nid fl ty home srcs ins {ok = roleEq} {trOk = rewrite admitted in ()}).node
-
-nextFreshNodeId : List UOpNode -> UOpId
-nextFreshNodeId = foldl (\m, nd => max m (S nd.nodeId)) 0
-
-public export
-addDenseStmtNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                   {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
-                   FnGraph -> (UOpId, FnGraph)
-addDenseStmtNode fl ty home src ins {ok} fg =
-  let nid = nextFreshNodeId fg.nodes
-      nd  = (mkStmtNode nid fl ty home src ins {ok}).node
-  in (nid, { nodes := fg.nodes ++ [nd] } fg)
-
-public export
-addDenseTermNode : Bits16 -> Ty -> RegionId -> List UOpId -> (ins : Instruction) ->
-                   {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
-                   {auto 0 trOk : InstTrustedUnreachable ins} ->
-                   FnGraph -> (UOpId, FnGraph)
-addDenseTermNode fl ty home src ins {ok} {trOk} fg =
-  let nid = nextFreshNodeId fg.nodes
-      nd  = (mkTermNode nid fl ty home src ins {ok} {trOk}).node
-  in (nid, { nodes := fg.nodes ++ [nd] } fg)
+mkUnitTombstoneNode nid home = (mkPureNode nid TUnit home [] (InstConst CUnit)).node
 
 public export
 demoteTailCall : UOpNode -> RegionId -> FnGraph -> FnGraph
 demoteTailCall tn home fg =
   case tn.instr of
-    InstTailCall idx nm =>
-      let cFlags = tn.flags .&. complement nfMustTailBit
-          (cid, fg1) = addDenseStmtNode cFlags fg.retTy home tn.src (InstCall idx nm) fg
-          tn' = (mkTermNode tn.nodeId 0 TUnit home [cid] InstReturn).node
-          rgs' = case lookupRegion home fg1.regions of
-                   Nothing => fg1.regions
-                   Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg1.regions
-      in { nodes := replaceNode tn' fg1.nodes, regions := rgs' } fg1
+    InstTailCall nm =>
+      let cid = definitionCapacity fg
+          call = (mkStmtNode cid fg.retTy home tn.src (InstCall nm) {result = Refl}).node
+          tn' = (mkTermNode tn.nodeId home [cid] InstReturn).node
+          rgs' = case lookupRegion home fg.regions of
+                   Nothing => fg.regions
+                   Just rn => replaceRegion ({ stmts := rn.stmts ++ [cid] } rn) fg.regions
+      in { nodes := replaceNode tn' (fg.nodes ++ [call]), regions := rgs' } fg
     _ => fg

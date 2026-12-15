@@ -27,26 +27,47 @@ import UOp.Types
 ||| Lexical binding separating runtime UOp SSA values from compile-time terms.
 public export
 data LocalVal : Type where
-  VRuntime   : UOpId -> Ty -> List Bool -> LocalVal
+  VRuntime   : UOpId -> Ty -> LocalVal
   VStatic    : ClosedTerm -> LocalVal
   VStaticCap : ClosedTerm -> List (UOpId, Ty) -> LocalVal
   VRefined   : UOpId -> Ty -> ClosedTerm -> LocalVal
   VErased    : LocalVal
 
 public export
-vRt : UOpId -> Ty -> LocalVal
-vRt u t = VRuntime u t []
-
-public export
 rtValOf : LocalVal -> Maybe (UOpId, Ty)
-rtValOf (VRuntime u t _) = Just (u, t)
+rtValOf (VRuntime u t) = Just (u, t)
 rtValOf (VRefined u t _) = Just (u, t)
 rtValOf _                = Nothing
 
+-- Inspect the residual head before closing its scope. A function
+-- supplies no constructor index. A constructor needs one simultaneous
+-- substitution, regardless of the number of captured arguments.
+public export
+residualData : ClosedTerm -> List a -> ClosedTerm
+residualData = view zero []
+  where
+    view : {0 vs : Scope} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> List a -> ClosedTerm
+    view sz env (Bind _ _ (Lam {}) sc) (_ :: xs) =
+      view (suc sz) (Erased EmptyFC Placeholder :: env) sc xs
+    view sz env tm [] = case getFn tm of
+      Ref _ (DataCon {}) _ => substs sz env (Core.Name.Scoped.embed tm)
+      _ => Erased EmptyFC Placeholder
+    view _ _ _ _ = Erased EmptyFC Placeholder
+
+-- A formed value retains its source through a pattern match, even if
+-- closed. Empty storage permits type substitution without converting
+-- any field that may still have to run when applied.
+public export
 staticValTerm : LocalVal -> ClosedTerm
 staticValTerm (VStatic tm)      = tm
+staticValTerm (VStaticCap tm []) = tm
+staticValTerm (VStaticCap tm caps) = residualData tm caps
 staticValTerm (VRefined _ _ tm) = tm
 staticValTerm _                 = Erased EmptyFC Placeholder
+
+total
+0 closedField : (source : ClosedTerm) -> staticValTerm (VStaticCap source []) = source
+closedField _ = Refl
 
 ||| Length- and scope-indexed lexical environment matching `Term vars`.
 public export
@@ -156,7 +177,7 @@ collectCaptureSlotsWith keepIdx = go 0
     go i (LCons v rest) =
       if not (keepIdx i) then go (S i) rest
       else case v of
-        VRuntime u t _    => (i, 0, u, t) :: go (S i) rest
+        VRuntime u t    => (i, 0, u, t) :: go (S i) rest
         VRefined u t _    => (i, 0, u, t) :: go (S i) rest
         VStaticCap _ caps => tagCaps i 0 caps ++ go (S i) rest
         _                 => go (S i) rest
@@ -191,7 +212,7 @@ remapEnvCaps mapping = go 0
     go i (LIndex ref rest) = LIndex ref (go (S i) rest)
     go i (LCons v rest) =
       let v' = case v of
-                 VRuntime u t m      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t' m
+                 VRuntime u t      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t'
                  VRefined u t stm    => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRefined u' t' stm
                  VStaticCap stm caps => VStaticCap stm (remapCaps i 0 caps)
                  _                   => v
@@ -201,7 +222,7 @@ public export
 peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty) -> List (Term vars) ->
               ({0 vs : Scope} -> LocalEnv vs -> Term vs -> List (Term vs) -> r) -> r
 peelCapLams lenv (Bind _ x (Lam {}) sc) ((u, t) :: rest) args k =
-  peelCapLams (LCons (vRt u t) lenv) sc rest (map weaken args) k
+  peelCapLams (LCons (VRuntime u t) lenv) sc rest (map weaken args) k
 peelCapLams lenv tm _ args k = k lenv tm args
 
 ||| Static substitution terms corresponding to each lexical binding in `lenv`.
@@ -234,7 +255,8 @@ refineLocalEnv refs lenv = go 0 lenv
     go i (LCons v rest) =
       let v' = case (v, findRef i refs) of
                  (VStatic stm, Just (u, t)) => VRefined u t stm
-                 (VErased,     Just (u, t)) => vRt u t
+                 (VStaticCap stm [], Just (u, t)) => VRefined u t stm
+                 (VErased,     Just (u, t)) => VRuntime u t
                  _                          => v
       in LCons v' (go (S i) rest)
 
@@ -243,12 +265,17 @@ data CapSlots : Scope -> Type where
   CSCons : (nm : Name) -> (envI : Nat) -> (subI : Nat) -> (uid : UOpId) -> (ty : Ty) ->
            CapSlots sc -> CapSlots (nm :: sc)
 
-mkCapSlots : Nat -> List (Nat, Nat, UOpId, Ty) -> (sc : Scope ** (SizeOf sc, CapSlots sc))
-mkCapSlots _ [] = ([] ** (zero, CSNil))
-mkCapSlots n ((envI, subI, uid, ty) :: rs) =
-  let nm = MN (known Kx) (cast n) in
-  case mkCapSlots (S n) rs of
-    (sc ** (sz, cs)) => (nm :: sc ** (suc sz, CSCons nm envI subI uid ty cs))
+data CapturedSlots : Type where
+  Captured : {0 sc : Scope} -> SizeOf sc -> CapSlots sc -> CapturedSlots
+
+-- pruneWrapCaps introduces each new binder outermost. Build the scope
+-- inside out so a re-abstracted value keeps its capture order instead of
+-- alternating two specializations at each recursive use.
+mkCapSlots : SizeOf sc -> CapSlots sc -> List (Nat, Nat, UOpId, Ty) -> CapturedSlots
+mkCapSlots sz cs [] = Captured sz cs
+mkCapSlots sz cs ((envI, subI, uid, ty) :: rs) =
+  let nm = MN (known Kx) (cast sz.size)
+  in mkCapSlots (suc sz) (CSCons nm envI subI uid ty cs) rs
 
 findCapSlot : FC -> CapSlots sc -> Nat -> Nat -> Maybe (Term sc)
 findCapSlot _ CSNil _ _ = Nothing
@@ -266,7 +293,7 @@ pruneWrapCaps fc (CSCons nm _ _ u ty rest) t acc =
     Nothing => pruneWrapCaps fc rest (Bind fc nm (Lam fc top Explicit (Erased fc Placeholder)) t) ((u, ty) :: acc)
 
 ||| Abstract live runtime locals of `tm` in `lenv` into leading `Lam` binders,
-||| returning a closed template and the runtime capture list in outer-to-inner order.
+||| returning a closed template and the runtime capture list in application order.
 public export
 abstractRuntimeLocals : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
                         (ClosedTerm, List (UOpId, Ty))
@@ -274,11 +301,11 @@ abstractRuntimeLocals fc lenv (Local _ _ idx p) =
   let idLam = Bind fc (MN (known Kx) 0) (Lam fc top Explicit (Erased fc Placeholder)) (Local fc Nothing 0 First) in
   case lookupLocal idx lenv p of
     VStaticCap cTm cCaps => (cTm, cCaps); VStatic sTm => (sTm, []); VErased => (Erased fc Placeholder, [])
-    VRuntime u t _ => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
+    VRuntime u t => (idLam, [(u, t)]);  VRefined u t _ => (idLam, [(u, t)])
 abstractRuntimeLocals fc lenv tm =
   let slots = collectCaptureSlotsSet (liveFreeIndicesSet 0 tm) lenv in
-  case mkCapSlots 0 slots of
-    (capSc ** (capSz, capSlots)) =>
+  case mkCapSlots zero CSNil slots of
+    Captured {sc=capSc} capSz capSlots =>
       let wClosed : ClosedTerm -> Term capSc
           wClosed ct = replace {p = Term} (appendNilRightNeutral capSc) (weakenNs capSz ct)
           betaApply : Term capSc -> List (Term capSc) -> Term capSc
@@ -298,21 +325,5 @@ abstractRuntimeLocals fc lenv tm =
             in betaApply (wClosed cTm) (collectSub 0 cCaps)
           buildSlot _ VErased = Erased fc Placeholder
 
-          stripDeadPLets : {0 vs : Scope} -> Term vs -> Term vs
-          stripDeadPLets (Bind bfc x (PLet lfc rig v t) sc) =
-            let v'  = stripDeadPLets v
-                sc' = stripDeadPLets sc
-            in if isErased rig || not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
-                 then subst v' sc'
-                 else Bind bfc x (PLet lfc rig v' t) sc'
-          stripDeadPLets (Bind bfc x (Let lfc rig v t) sc) = Bind bfc x (Let lfc rig (stripDeadPLets v) t) (stripDeadPLets sc)
-          stripDeadPLets (Bind bfc x (Lam lfc rig info dom) sc) = Bind bfc x (Lam lfc rig info dom) (stripDeadPLets sc)
-          stripDeadPLets (App afc f a)        = App afc (stripDeadPLets f) (stripDeadPLets a)
-          stripDeadPLets (TDelay dfc r t a)   = TDelay dfc r t (stripDeadPLets a)
-          stripDeadPLets (TForce ffc r a)     = TForce ffc r (stripDeadPLets a)
-          stripDeadPLets (As afc u a p)       = As afc u (stripDeadPLets a) (stripDeadPLets p)
-          stripDeadPLets other                = other
-
-          body : Term capSc
-          body = stripDeadPLets (closeUnderEnv buildSlot lenv tm)
+          body = closeUnderEnv buildSlot lenv tm
       in pruneWrapCaps fc capSlots body []

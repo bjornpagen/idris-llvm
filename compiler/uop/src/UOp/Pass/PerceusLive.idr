@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Floating heap-read anchoring, operand borrow/consume classification,
+||| Operand borrow/consume classification, loop loan stabilization,
 ||| cross-region extracted-field ownership promotion, and flat O(1) `Linear.ST`
 ||| worklist backward liveness fixpoint for Perceus.
 module UOp.Pass.PerceusLive
@@ -8,16 +8,16 @@ module UOp.Pass.PerceusLive
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
-import UOp.Pass.Demand
+import UOp.Pass.STTables
 
 %hide Prelude.(>>)
 %default total
@@ -27,230 +27,144 @@ import UOp.Pass.Demand
 public export
 record FnIndexST (0 s : Type) where
   constructor MkFnIndexST
-  nodeTbl            : STTable s UOpNode
+  defs               : STNatMap s Definition
   rgnTbl             : STTable s RegionNode
   nodesByRgn         : STTable s (List UOpNode)
   scopeChildren      : STTable s (List RegionId)
-  trackedNodes       : STBitSet s
   trackedNonIm       : STBitSet s
   baseOwnKind        : STTable s ValOwnKind
   baseViewContainers : STTable s (List UOpId)
   basePromotedLoads  : STBitSet s
-  nodeCap, rgnCap, sumCap, nodeCount, rgnCount : Nat
-
-public export
-buildFnParamsMap : UIRModule -> StrMap (List (Ty, OwnershipMode))
-buildFnParamsMap mod = go mod.fns smEmpty
-  where
-    go : List FnGraph -> StrMap (List (Ty, OwnershipMode)) -> StrMap (List (Ty, OwnershipMode))
-    go [] acc = acc
-    go (fg :: rest) acc = go rest (smInsert fg.fnName fg.params acc)
+  nodeCap, rgnCap, rgnCount : Nat
 
 public export
 childBodyOf : UOpNode -> Maybe RegionId
-childBodyOf nd = case (nd.op, nd.arg) of
-  (OpArrayBuild, ArgArrayBuild _ bR) => Just bR
-  (OpRange,      ArgRange _ bR)      => Just bR
-  (OpReduce,     ArgReduce _ bR)     => Just bR
-  _                                  => Nothing
+childBodyOf nd = case nd.instr of
+  InstArrayBuild _ bR => Just bR
+  InstRange _ bR => Just bR
+  InstReduce _ _ bR => Just bR
+  _ => Nothing
 
-classifyNodeKindST : STTable s SumLayoutInfo -> UOpNode -> ST s ValOwnKind
-classifyNodeKindST sumTbl nd = do
-  trk <- isTrackedTyST sumTbl nd.ty
-  ifST (not trk || isImmortalVal nd) (pure VOUnmanaged) $
-    pure $ case nd.op of
-      OpParam      => case nd.arg of ArgParamSlot _ Borrow => VOBorrowed; _ => VOOwned
-      OpCon        => VOOwned
-      OpReuse      => VOOwned
-      OpReset      => VOOwned
-      OpAlloc      => VOOwned
-      OpArrayBuild => VOOwned
-      OpMemoDelay  => VOOwned
-      OpMemoForce  => VOOwned
-      OpExchange   => VOOwned
-      OpCall       => VOOwned
-      OpExtCall    => VOOwned
-      OpApply      => VOOwned
-      OpLambda     => VOOwned
-      OpHole       => case nd.arg of ArgHole HoleTake => VOOwned; _ => VOUnmanaged
-      OpCast       => case nd.ty of TBig => VOOwned; _ => VOBorrowedView
-      OpField      => VOBorrowedView
-      OpLoad       => VOBorrowedView
-      OpArrayIndex => VOBorrowedView
-      OpArrayView  => VOBorrowedView
-      OpWhere      => VOBorrowedView
-      OpGuard      => VOBorrowedView
-      OpReduce     => VOBorrowedView
-      OpFrameOp    => VOBorrowedView
-      _            => VOUnmanaged
+export
+resultAtST : STNatMap s Definition -> UOpId -> ST s (Maybe UOpNode)
+resultAtST defs u = do
+  Just (Result n) <- lookupST defs u | _ => pure Nothing
+  pure (Just n)
+
+-- A borrowed loop or join argument may outlive any one of the local
+-- owners flowing into it. Follow views and actual-to-slot edges at
+-- once. One unstable arrival changes the slot on *every* predecessor,
+-- even when further repeats only permute the slots.
+secureLoansST : FnIndexST s -> FnGraph -> ST s ()
+secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
+  uses <- newSTNatMap idx.nodeCap
+  moving <- newVisitWorklist idx.nodeCap
+  let own : UOpId -> ST s ()
+      own u = do _ <- pushWorklist moving u; pure ()
+  forEachST fg.regions (\r => forEachST r.args (\a => do
+    whenST (a.argMode /= Borrow) (own a.argId)))
+  forEachST fg.nodes (\n => do
+    tracked <- testBitST idx.trackedNonIm n.nodeId
+    whenST tracked $ do
+      roots <- lookupST idx.baseViewContainers n.nodeId
+      case roots of
+        Nothing => own n.nodeId
+        Just ps => forEachST ps (\p => consNatMap uses p n.nodeId)
+    let InstJump target = n.instr | _ => pure ()
+    Just r <- lookupST idx.rgnTbl target | Nothing => pure ()
+    forEachST (zip n.src r.args) (\(u, a) =>
+      whenST (a.argMode == Borrow) (consNatMap uses u a.argId)))
+  drainVisitOnce moving (\u => do
+    children <- lookupNatMapOr uses u []
+    pushAllWorklist moving children)
+  forEachST fg.regions (\r => whenST (hasLoan r) $ do
+    args <- mapListST (promote moving r.rgnId) r.args
+    insertST idx.rgnTbl r.rgnId ({ args := args } r))
+  where
+    hasLoan : RegionNode -> Bool
+    hasLoan r = isLabelKind r.kind &&
+                any (\a => a.argMode == Borrow && isManagedTy a.argTy) r.args
+
+    promote : STWorklist s VisitOnce -> RegionId -> BlockArg -> ST s BlockArg
+    promote moving r a = do
+      Just VOBorrowed <- lookupST idx.baseOwnKind a.argId | _ => pure a
+      True <- isVisited moving a.argId | False => pure a
+      insertST idx.baseOwnKind a.argId VOOwned
+      let owner = { argMode := Owned } a
+      insertST idx.defs a.argId (Argument r owner)
+      pure owner
 
 public export
-buildFnIndexST : STTable s SumLayoutInfo -> Nat -> FnGraph -> ST s (FnIndexST s)
-buildFnIndexST sumTbl sumCap fg = do
-  let nCap = maxNodeCap fg.nodes 1; rCap = maxRgnCap fg.regions 1
-  let nCnt = length fg.nodes;       rCnt = length fg.regions
-  nTbl <- newSTTable nCap; rTbl <- newSTTable rCap; byRgn <- newSTTable rCap; sCh <- newSTTable rCap
-  trk <- newSTBitSet nCap; trkNI <- newSTBitSet nCap
+buildFnIndexST : LayoutTable -> FnGraph -> ST s (FnIndexST s)
+buildFnIndexST layouts fg = do
+  let nCap = definitionCapacity fg; rCap = regionCapacity fg
+  let rCnt = length fg.regions
+  defs <- definitionTableST fg
+  rTbl <- newSTTable rCap; byRgn <- newSTTable rCap; sCh <- newSTTable rCap
+  trkNI <- newSTBitSet nCap
   ok0 <- newSTTable nCap; vc0 <- newSTTable nCap; pr0 <- newSTBitSet nCap
   forEachST fg.nodes (\nd => do
-    insertST nTbl nd.nodeId nd
     modifyST byRgn nd.home (\cur => Just (nd :: fromMaybe [] cur))
-    isTrk <- isTrackedTyST sumTbl nd.ty
-    whenST isTrk $ do
-      setBitST trk nd.nodeId
-      unlessST (isImmortalVal nd) $ do
-        setBitST trkNI nd.nodeId
-        ifST (nd.op == OpLoad && not (isStrictlyLinearTy nd.ty))
-          (insertST ok0 nd.nodeId VOOwned >> setBitST pr0 nd.nodeId)
-          (do k <- classifyNodeKindST sumTbl nd
-              case k of
-                VOUnmanaged => pure ()
-                VOBorrowedView => do
-                  insertST ok0 nd.nodeId VOBorrowedView
-                  let vcs = case (nd.op, nd.src) of
-                              (OpField,      s :: _)    => [s]
-                              (OpArrayIndex, s :: _)    => [s]
-                              (OpArrayView,  s :: _)    => [s]
-                              (OpGuard,      s :: _)    => [s]
-                              (OpCast,       s :: _)    => [s]
-                              (OpWhere,      [_, t, f]) => [t, f]
-                              _                         => []
-                  unlessST (isNil vcs) (insertST vc0 nd.nodeId vcs)
-                _ => insertST ok0 nd.nodeId k))
-  forEachST fg.regions (\rn => insertST rTbl rn.rgnId rn)
+    whenST (isTrackedLayoutTy nd.ty layouts && not (isImmortalVal nd)) $ do
+      setBitST trkNI nd.nodeId
+      -- Loads take a credit at execution. A projected value has no
+      -- credit until retained, and instead owes every backing root.
+      case loanParents nd of
+        roots@(_ :: _) => do
+          insertST ok0 nd.nodeId VOBorrowedView
+          insertST vc0 nd.nodeId roots
+        [] => case nd.op of
+          OpReduce => insertST ok0 nd.nodeId VOBorrowedView
+          OpFrameOp => insertST ok0 nd.nodeId VOBorrowedView
+          OpLoad => ifST (isStrictlyLinearTy nd.ty)
+            (insertST ok0 nd.nodeId VOBorrowedView)
+            (insertST ok0 nd.nodeId VOOwned >> setBitST pr0 nd.nodeId)
+          _ => insertST ok0 nd.nodeId VOOwned)
+  forEachST fg.regions (\rn => do
+    insertST rTbl rn.rgnId rn
+    forEachST rn.args (\arg => do
+      whenST (isTrackedLayoutTy arg.argTy layouts) $ do
+        setBitST trkNI arg.argId
+        insertST ok0 arg.argId (if arg.argMode == Borrow then VOBorrowed else VOOwned)))
   forEachST (reverse fg.regions) (\rn =>
-    unlessST (isIsolatedMemRegion rn.kind) $
+    unlessST (isIsolatedKind rn.kind) $
       whenJustST rn.parent (\p => modifyST sCh p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
-  pure (MkFnIndexST nTbl rTbl byRgn sCh trk trkNI ok0 vc0 pr0 nCap rCap sumCap nCnt rCnt)
+  let index = MkFnIndexST defs rTbl byRgn sCh trkNI ok0 vc0 pr0 nCap rCap rCnt
+  secureLoansST index fg
+  pure index
 
--- 1. Floating heap-read & tracked-pure anchoring in flat Linear.ST
+homeOfST : FnIndexST s -> UOpId -> ST s (Maybe RegionId)
+homeOfST idx u = map (map defHome) (lookupST idx.defs u)
 
-||| Anchor unscheduled heap-reading pure ops (`OpField`, `OpTag`, `OpArrayIndex`),
-||| `TBig` casts, and pure ops with tracked operands into their home region's `stmts`
-||| in causal order so Perceus drops containers only after every read completes.
-public export
-anchorFloatingHeapReadsST : STTable s SumLayoutInfo -> FnGraph -> ST s FnGraph
-anchorFloatingHeapReadsST sumTbl fg =
-  ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
-    let nCap = maxNodeCap fg.nodes 1; rCap = maxRgnCap fg.regions 1; nCnt = length fg.nodes
-    scheduled <- newSTBitSet nCap; nodeTbl <- newSTTable nCap; tracked <- newSTBitSet nCap
-    allFloating <- newSTBitSet nCap; hasFloatRef <- newSTRef False
-    forEachST fg.regions (\rn => forEachST rn.stmts (setBitST scheduled))
-    forEachST fg.nodes (\nd => do
-      insertST nodeTbl nd.nodeId nd
-      trk <- isTrackedTyST sumTbl nd.ty
-      whenST trk (setBitST tracked nd.nodeId))
-    forEachST fg.nodes (\nd => do
-      sched <- testBitST scheduled nd.nodeId
-      unlessST sched $ do
-        need <- ifST (nd.op == OpField || nd.op == OpTag || nd.op == OpArrayIndex || (nd.op == OpCast && nd.ty == TBig))
-                  (pure True)
-                  (ifST (opRole nd.op == RolePure && nd.op /= OpConst) (anyInBitSetST tracked nd.src) (pure False))
-        whenST need (setBitST allFloating nd.nodeId >> writeSTRef hasFloatRef True))
-    hasFloat <- readSTRef hasFloatRef
-    ifST (not hasFloat) (pure fg) $ do
-      fltByRgn <- newSTTable rCap
-      forEachBitST allFloating (\fid => do
-        mNd <- lookupST nodeTbl fid
-        whenJustST mNd (\fnd => modifyST fltByRgn fnd.home (\cur => Just (fid :: fromMaybe [] cur))))
-      vis <- newSTBitSet nCap; dirty <- newSTVec 16; stk <- newSTVec 16
-      inRgn <- newSTBitSet nCap; posTbl <- newSTTable nCap; stmtsVec <- newSTVec 16
-      posRef <- newSTRef (the Nat 0); outRgns <- newSTVec (length fg.regions)
-      forEachST fg.regions (\rn => do
-        mRaw <- lookupST fltByRgn rn.rgnId
-        case mRaw of
-          Nothing => do _ <- pushSTVec outRgns rn; pure ()
-          Just rawRev => do
-            clearSTVec stmtsVec; idxRef <- newSTRef (the Nat 0)
-            forEachST rn.stmts (\s => do
-              i <- readSTRef idxRef; writeSTRef idxRef (S i)
-              _ <- pushSTVec stmtsVec s; insertST posTbl s i; setBitST inRgn s)
-            forEachST (reverse rawRev) (\fid => do
-              mFnd <- lookupST nodeTbl fid
-              whenJustST mFnd (\fnd => do
-                writeSTRef posRef 0; clearSTVec stk
-                let add = discoverST vis dirty stk
-                forEachST fnd.src add
-                whileFuelST nCnt $ do
-                  Just u <- popSTVec stk | Nothing => pure False
-                  inR <- testBitST inRgn u
-                  ifST inR
-                    (do mIdx <- lookupST posTbl u
-                        whenJustST mIdx (\i => modifySTRef posRef (\p => max p (S i))))
-                    (do mSn <- lookupST nodeTbl u
-                        whenJustST mSn (\sn => whenST (opRole sn.op == RolePure) $
-                          forEachST sn.src add))
-                  pure True
-                clearDirtyBitsST vis dirty
-                pos <- readSTRef posRef; len <- lenSTVec stmtsVec
-                -- Carry the displaced statement forward and append only
-                -- the last one. Publish each position after its slot changes.
-                carry <- foldRangeST (min pos len) len (Just fid) (\pending, i =>
-                  case pending of
-                    Nothing => pure Nothing
-                    Just u => do
-                      old <- replaceSTVec stmtsVec i u
-                      whenJustST old (\_ => insertST posTbl u i)
-                      pure old)
-                whenJustST carry (\u => do
-                  dst <- pushSTVec stmtsVec u
-                  insertST posTbl u dst
-                  setBitST inRgn fid)))
-            newStmts <- toListSTVec stmtsVec
-            forEachST newStmts (clearBitST inRgn)
-            _ <- pushSTVec outRgns ({ stmts := newStmts } rn); pure ())
-      rgns' <- toListSTVec outRgns
-      pure ({ regions := rgns' } fg)
-
--- 2. Operand borrow/consume classification (ZERO string comparisons for ExtSym!)
+-- Every tracked use is scheduled. Classify each operand occurrence once.
 
 public export
 record OperandRoles where
   constructor MkOperandRoles
   consumed, borrowed : List UOpId
 
-collectFloatingPureDepsST : FnIndexST s -> STBitSet s -> STBitSet s -> STVec s UOpId ->
-                            STVec s UOpId -> UOpId -> STVec s UOpId -> ST s ()
-collectFloatingPureDepsST idx scheduled vis dirty stk rootVal borVec = do
-  let add = discoverST vis dirty stk
-  clearSTVec stk
-  add rootVal
-  whileFuelST idx.nodeCount $ do
-    Just cur <- popSTVec stk | Nothing => pure False
-    Just nd <- lookupST idx.nodeTbl cur | Nothing => pure True
-    isSch <- testBitST scheduled cur
-    unlessST (nd.op == OpParam || isSch || opRole nd.op /= RolePure) $
-      forEachST nd.src (\u => do
-        isT <- testBitST idx.trackedNonIm u
-        whenST isT (do _ <- pushSTVec borVec u; pure ())
-        add u)
-    pure True
-  clearDirtyBitsST vis dirty
-
-classifyNodeOperandsST : StrMap (List (Ty, OwnershipMode)) -> FnIndexST s -> STBitSet s ->
-                         STBitSet s -> STVec s UOpId -> STVec s UOpId ->
+classifyNodeOperandsST : CalleeModes -> FnIndexST s ->
                          STVec s UOpId -> STVec s UOpId -> UOpNode -> ST s OperandRoles
-classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd = do
+classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
   clearSTVec consVec; clearSTVec borVec
   case nd.instr of
     InstCon _ _ _       => addAll False nd.src
-    InstMemoDelay _ _   => addAll False nd.src
     InstReuse _ _ _     => case nd.src of (_ :: fs) => addAll False fs; [] => pure ()
-    InstReset           => addFirst False nd.src
+    InstReset _         => case nd.src of
+      cell :: projections => addRole False cell >> addAll True projections
+      [] => pure ()
     InstDrop _          => addFirst False nd.src
     InstReturn          => addFirst False nd.src
-    InstMemoForce m _   => addFirst (m /= MemoConsume) nd.src
     InstHole HoleFill   => case nd.src of (_ :: val :: _) => addRole False val; _ => pure ()
     InstExchange _ _    => case exchangeTransfer nd.src of
       Just (address, replacement) => addAll True address >> addRole False replacement
       Nothing => addAll True nd.src
-    InstCall _ nm      => addCall nm
-    InstTailCall _ nm  => addCall nm
-    InstExtCall sid nm => addByModes (fromMaybe (BySignature []) (externalModes sid nm (length nd.src)))
+    InstCall nm      => addCall nm
+    InstTailCall nm  => addCall nm
+    InstExtCall target => addByModes (Just (externalModes target (length nd.src)))
     InstJump targetR => do
       mTrn <- lookupST idx.rgnTbl targetR
-      addByModes (ByRegion (maybe [] (.params) mTrn))
-    InstLoop _       => pure ()
+      addByModes (map (ByArguments . (.args)) mTrn)
     _                => addAll True nd.src
   cs <- toListSTVec consVec; bs <- toListSTVec borVec
   pure (MkOperandRoles cs bs)
@@ -259,7 +173,6 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     addRole isBorrow u = do
       isT <- testBitST idx.trackedNonIm u
       whenST isT (do _ <- pushSTVec (if isBorrow then borVec else consVec) u; pure ())
-      collectFloatingPureDepsST idx scheduled vis dirty stk u borVec
 
     addAll : Bool -> List UOpId -> ST s ()
     addAll _ [] = pure ()
@@ -269,12 +182,12 @@ classifyNodeOperandsST fnParamsMap idx scheduled vis dirty stk consVec borVec nd
     addFirst _ [] = pure ()
     addFirst b (u :: _) = addRole b u
 
-    addByModes : OperandModes -> ST s ()
-    addByModes modes = foldOperandModes (lookupST idx.nodeTbl)
-                          (\_, u, m => addRole (m == Borrow) u) () modes nd.src
+    addByModes : Maybe OperandModes -> ST s ()
+    addByModes Nothing = addAll False nd.src
+    addByModes (Just modes) = foldOperandModes (\_, u, m => addRole (m == Borrow) u) () modes nd.src
 
     addCall : String -> ST s ()
-    addCall nm = addByModes (BySignature (fromMaybe [] (smLookup nm fnParamsMap)))
+    addCall nm = addByModes (map ByArguments (calleeArgs nm fnParamsMap))
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 
@@ -295,7 +208,7 @@ anyScopeAncestorST rgnCount rgnTbl startR includeSelf pred = do
             first <- readSTRef firstRef
             ok <- ifST (includeSelf || not first) (pred rn) (pure False)
             ifST ok (writeSTRef hitRef True >> pure False) $
-              ifST (isIsolatedMemRegion rn.kind) (writeSTRef curRef Nothing >> pure False)
+              ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
                 (writeSTRef firstRef False >> writeSTRef curRef rn.parent >> pure True)
   readSTRef hitRef
 
@@ -312,7 +225,7 @@ scopeAncestorsIntoST rgnCount rgnTbl startR out = do
           Nothing => writeSTRef curRef Nothing >> pure False
           Just rn => do
             setBitST out cur
-            ifST (isIsolatedMemRegion rn.kind) (writeSTRef curRef Nothing >> pure False)
+            ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
               (writeSTRef curRef rn.parent >> pure True)
 
 hasScopeAncestorST : FnIndexST s -> RegionId -> RegionId -> ST s Bool
@@ -322,11 +235,9 @@ hasScopeAncestorST idx startR target =
 public export
 record PerceusScopeST (0 s : Type) where
   constructor MkPerceusScopeST
-  scopeRoot          : RegionId
   scopeRgns          : List RegionId
   scopeSet           : STBitSet s
   promotedFieldOwned : STBitSet s
-  scheduled          : STBitSet s
   rolesTbl           : STTable s OperandRoles
   liveInTbl          : STTable s (STBitSet s)
 
@@ -364,7 +275,7 @@ markContainersST : FnIndexST s -> PerceusScopeST s -> STVec s Nat -> Marks s -> 
 markContainersST idx sc pending marks u = do
   clearSTVec pending
   enqueue marks u
-  whileFuelST idx.nodeCount $ do
+  whileFuelST idx.nodeCap $ do
     Just cur <- popSTVec pending | Nothing => pure False
     vcs <- scopeViewContainersST idx sc cur
     forEachST vcs (enqueue marks)
@@ -422,7 +333,7 @@ public export
 stepBackwardStmtIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> UOpId -> ST s ()
 stepBackwardStmtIntoST idx sc live stk sid = do
   clearBitST live sid
-  mSn <- lookupST idx.nodeTbl sid
+  mSn <- resultAtST idx.defs sid
   whenJustST mSn (\sn => do
     whenJustST (childBodyOf sn) (\bR => unionChildMinusParamsIntoST idx sc bR live)
     roles <- scopeRolesST sc sid
@@ -432,12 +343,11 @@ public export
 computeTermLiveIntoST : FnIndexST s -> PerceusScopeST s -> STBitSet s -> STVec s UOpId -> RegionNode -> ST s ()
 computeTermLiveIntoST idx sc live stk rn = do
   clearAllST live
-  mTn <- lookupST idx.nodeTbl rn.term
+  mTn <- resultAtST idx.defs rn.term
   whenJustST mTn (\tn => do
-    case (tn.op, tn.arg) of
-      (OpSwitch, ArgSwitch arms defR) => forEachST (defR :: map Builtin.snd arms) unionRgn
-      (OpWait,   ArgWait resR canR)   => unionRgn resR >> unionRgn canR
-      (OpJump,   ArgJump targetR)     => unionChildMinusParamsIntoST idx sc targetR live
+    case tn.instr of
+      InstSwitch arms defR => forEachST (switchTargets arms defR) unionRgn
+      InstJump targetR => unionChildMinusParamsIntoST idx sc targetR live
       _ => pure ()
     roles <- scopeRolesST sc rn.term
     markRolesIntoST idx sc live stk roles)
@@ -467,19 +377,17 @@ discoverScopeRgnsST idx rootR = do
 
 reusableCon : UOpNode -> Maybe (Nat, Nat)
 reusableCon nd = case nd.instr of
-  InstCon sid ctor 0 => if isStaticCellFlag nd.flags then Nothing else Just (sid, ctor)
+  InstCon sid ctor FreshCell => Just (sid, ctor)
   _ => Nothing
 
-regionOutTargetsST : STTable s UOpNode -> RegionNode -> ST s (List RegionId)
-regionOutTargetsST nodeTbl rn = do
+regionOutTargetsST : STNatMap s Definition -> RegionNode -> ST s (List RegionId)
+regionOutTargetsST defs rn = do
   out <- newSTVec 8
-  forEachST rn.stmts (\s => do mSn <- lookupST nodeTbl s; whenJustST (mSn >>= childBodyOf) (\bR => do _ <- pushSTVec out bR; pure ()))
-  mTn <- lookupST nodeTbl rn.term
-  whenJustST mTn (\tn => case (tn.op, tn.arg) of
-    (OpJump,   ArgJump tR)          => do _ <- pushSTVec out tR; pure ()
-    (OpSwitch, ArgSwitch arms defR) => forEachST (defR :: map Builtin.snd arms) (\t => do _ <- pushSTVec out t; pure ())
-    (OpWait,   ArgWait resR canR)   => do _ <- pushSTVec out resR; _ <- pushSTVec out canR; pure ()
-    (OpLoop,   ArgRegion bR)        => do _ <- pushSTVec out bR; pure ()
+  forEachST rn.stmts (\s => do mSn <- resultAtST defs s; whenJustST (mSn >>= childBodyOf) (\bR => do _ <- pushSTVec out bR; pure ()))
+  mTn <- resultAtST defs rn.term
+  whenJustST mTn (\tn => case tn.instr of
+    InstJump tR => do _ <- pushSTVec out tR; pure ()
+    InstSwitch arms defR => forEachST (switchTargets arms defR) (\t => do _ <- pushSTVec out t; pure ())
     _                               => pure ())
   toListSTVec out
 
@@ -487,10 +395,16 @@ dropLE : Nat -> List Nat -> List Nat
 dropLE _ [] = []
 dropLE bound (x :: xs) = if x <= bound then dropLE bound xs else x :: xs
 
-promoteFieldsInScopeST : DropOrder -> FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
-promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
+promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s -> ST s ()
+promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
+  delivered <- newSTBitSet idx.nodeCap
+  backing <- newSTTable idx.nodeCap
+  -- The reverse and forward scans of a region are consecutive. One
+  -- region stamp scopes each use without clearing a function-wide table.
+  packaged <- newSTTable idx.nodeCap
+  lastUse <- newSTTable idx.nodeCap
   useRgnsByVal <- newSTTable idx.nodeCap; rgnOutTgts <- newSTTable idx.rgnCap
   forEachST scopeRgns (\r => do
     mNodes <- lookupST idx.nodesByRgn r
@@ -501,16 +415,23 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
         -- A descendant rebuilding a record from its own fields can reuse
         -- that record even when the surrounding container has a different type.
         forEachST nd.src (\u => do
-          Just (MkUOpNode _ _ _ _ [v] (InstField s c _)) <- lookupST idx.nodeTbl u | _ => pure ()
+          Just candidate <- resultAtST idx.defs u | Nothing => pure ()
+          let (ty, [v], InstField s c _) = viewNode candidate | _ => pure ()
+          -- Packing a projected sum across a region boundary also
+          -- requires its surviving siblings to outlive the parent.
+          -- The target constructor need not rebuild the source type.
+          case ty of
+            TSum _ => whenST (candidate.home /= r) (setBitST delivered v)
+            _ => pure ()
           whenST (s == sid && c == ctor) $ do
-            Just origin <- lookupST idx.nodeTbl v | Nothing => pure ()
-            whenST (origin.home /= r) (setBitST rebuilt v)))
+            Just home <- homeOfST idx v | Nothing => pure ()
+            whenST (home /= r) (setBitST rebuilt v)))
       forEachST nd.src (\s => modifyST useRgnsByVal s (\cur =>
         case cur of Just (h :: t) => if h == nd.home then cur else Just (nd.home :: h :: t); _ => Just [nd.home]))))
     mRn <- lookupST idx.rgnTbl r
-    whenJustST mRn (\rn => do tgts <- regionOutTargetsST idx.nodeTbl rn; insertST rgnOutTgts r tgts))
+    whenJustST mRn (\rn => do tgts <- regionOutTargetsST idx.defs rn; insertST rgnOutTgts r tgts))
   ancOfR <- newSTBitSet idx.rgnCap; descSeen <- newSTBitSet idx.rgnCap; fwdSet <- newSTBitSet idx.rgnCap
-  loopSet <- newSTBitSet idx.rgnCap; descConSums <- newSTBitSet idx.sumCap
+  loopSet <- newSTBitSet idx.rgnCap
   rWork <- newSTVec 16; descVec <- newSTVec 16; loopVec <- newSTVec 8
   forEachST scopeRgns (\r => do
     mRn <- lookupST idx.rgnTbl r
@@ -550,22 +471,39 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
         clearSTVec loopVec; forEachBitST loopSet (\lp => do _ <- pushSTVec loopVec lp; pure ())
         backLoops <- toListSTVec loopVec
         descHasCall <- anyInBitSetST rgnHasCall descRgns
-        clearAllST descConSums
-        forEachST descRgns (\cr => do mCs <- lookupST rgnConSums cr; whenJustST mCs (\cs => forEachST cs (setBitST descConSums)))
+        -- Sum IDs belong to the whole module. Index only constructors
+        -- seen here, with a descendant flag and ordered local positions.
+        constructors <- newSTRef (the (SM.SortedMap Nat (Bool, List Nat)) SM.empty)
+        forEachST descRgns $ \cr => do
+          Just cs <- lookupST rgnConSums cr | Nothing => pure ()
+          modifySTRef constructors (\m => foldl (\acc, k => SM.insert k (True, []) acc) m cs)
         let stmtLen = length rn.stmts
-        lastUse <- newSTTable idx.nodeCap; consAsc <- newSTTable idx.sumCap
+        let local : STTable s (RegionId, Nat) -> UOpId -> ST s (Maybe Nat)
+            local table u = do
+              Just (home, j) <- lookupST table u | Nothing => pure Nothing
+              pure (if home == r then Just j else Nothing)
         callsRef <- newSTRef (the (List Nat) []); jRef <- newSTRef (minus stmtLen 1)
         forEachST (reverse rn.stmts) (\sid => do
-          j <- readSTRef jRef; mNd <- lookupST idx.nodeTbl sid
+          j <- readSTRef jRef; mNd <- resultAtST idx.defs sid
           whenJustST mNd (\nd => do
-            forEachST nd.src (\u => do prev <- lookupST lastUse u; whenST (isNothing prev) (insertST lastUse u j))
+            forEachST nd.src (\u => do prev <- local lastUse u; whenST (isNothing prev) (insertST lastUse u (r,j)))
             whenST (nd.op == OpCall) (modifySTRef callsRef (j ::))
-            whenJustST (reusableCon nd) (\(sumId, _) => modifyST consAsc sumId (\cur => Just (j :: fromMaybe [] cur))))
+            whenJustST (reusableCon nd) (\(sumId, _) => do
+              modifySTRef constructors $ \m =>
+                let (below, js) = fromMaybe (False, []) (SM.lookup sumId m)
+                in SM.insert sumId (below, j :: js) m
+              forEachST nd.src (\u => do
+                Just candidate <- resultAtST idx.defs u | Nothing => pure ()
+                let (TSum _, _, InstField _ _ _) = viewNode candidate | _ => pure ()
+                Just [p] <- lookupST idx.baseViewContainers u | _ => pure ()
+                -- Keep the earliest assembly after the final read of p.
+                Nothing <- local lastUse p | Just _ => pure ()
+                insertST packaged p (r,j))))
           writeSTRef jRef (minus j 1))
-        mTn <- lookupST idx.nodeTbl rn.term; let termSrc = maybe [] (.src) mTn
+        mTn <- resultAtST idx.defs rn.term; let termSrc = maybe [] (.src) mTn
         let usedAtOrAfter : Nat -> UOpId -> ST s Bool
             usedAtOrAfter startIdx val = do
-              mMaxJ <- lookupST lastUse val
+              mMaxJ <- local lastUse val
               ifST (maybe False (>= startIdx) mMaxJ || elem val termSrc) (pure True) $ do
                 mUR <- lookupST useRgnsByVal val
                 case mUR of
@@ -574,8 +512,8 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
                     hitFwd <- anyInBitSetST fwdSet uRgns
                     ifST hitFwd (pure True) $
                       ifST (isNil backLoops) (pure False) $ do
-                        mVnd <- lookupST idx.nodeTbl val
-                        case mVnd of Nothing => pure False; Just vnd => checkBackLoops vnd.home uRgns backLoops
+                        home <- homeOfST idx val
+                        case home of Nothing => pure False; Just h => checkBackLoops h uRgns backLoops
         curIdxRef <- newSTRef (the Nat 0)
         forEachST rn.stmts (\fid => do
           curIdx <- readSTRef curIdxRef; writeSTRef curIdxRef (S curIdx)
@@ -586,51 +524,68 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
           unlessST isProm $ do
             mOk <- lookupST idx.baseOwnKind fid
             whenST (mOk == Just VOBorrowedView) $ do
-              mFnd <- lookupST idx.nodeTbl fid
-              whenJustST mFnd (\fnd => case (fnd.op, fnd.src) of
-                (OpField, cid :: _) => unlessST (isStrictlyLinearTy fnd.ty) $ do
+              mFnd <- resultAtST idx.defs fid
+              parent <- lookupST idx.baseViewContainers fid
+              whenJustST mFnd (\fnd => case (fnd.op, parent) of
+                (OpField, Just [cid]) => unlessST (isStrictlyLinearTy fnd.ty) $ do
                   cidProm <- testBitST promSet cid
-                  cidOwn <- ifST cidProm (pure True) (do mc <- lookupST idx.baseOwnKind cid; pure (mc == Just VOOwned))
-                  whenST cidOwn $ do
-                    mCnd <- lookupST idx.nodeTbl cid
-                    let cSum = case mCnd of Just cnd => (case cnd.ty of TSum s => Just s; _ => Nothing); Nothing => Nothing
-                    mFirstCon <- case cSum of
-                      Nothing => pure Nothing
-                      Just sid => do
-                        mList <- lookupST consAsc sid
-                        let trimmed = dropLE curIdx (fromMaybe [] mList)
-                        insertST consAsc sid trimmed
-                        pure (case trimmed of (x :: _) => Just x; [] => Nothing)
+                  direct <- ifST cidProm (pure True) (do mc <- lookupST idx.baseOwnKind cid; pure (mc == Just VOOwned))
+                  root <- ifST direct (pure (Just cid)) (lookupST backing cid)
+                  whenJustST root $ \owner => do
+                    -- A retained projection starts a new chain. Otherwise
+                    -- keep its actual owner across immutable field reads.
+                    insertST backing fid owner
+                    mTy <- map (map defTy) (lookupST idx.defs cid)
+                    (dCon, mFirstCon) <- case mTy of
+                      Just (TSum sid) => do
+                        m <- readSTRef constructors
+                        let Just (below, js) = SM.lookup sid m | Nothing => pure (False, Nothing)
+                        let rest = dropLE curIdx js
+                        whenST (maybe False (<= curIdx) (head' js)) $
+                          writeSTRef constructors (SM.insert sid (below, rest) m)
+                        pure (below, head' rest)
+                      _ => pure (False, Nothing)
                     let mFirstCall = case callsNext of (x :: _) => Just x; [] => Nothing
-                    -- When a field outlives a call that takes its container,
-                    -- retain the field itself so the container can move unshared.
-                    moves <- ifST (immutableLeaf fnd.ty) (testBitST callMoves cid) (pure False)
+                    -- An immutable leaf can cross a move of its container
+                    -- without interfering with any in-place descendants.
+                    moves <- ifST (immutableLeaf fnd.ty)
+                      (ifST !(testBitST beyond fid) (pure True) (testBitST callMoves cid))
+                      (pure False)
                     let crosses : Nat -> ST s Bool
                         crosses at = do
-                          live <- usedAtOrAfter at fid
-                          ifST live (ifST moves (pure True) (map not (usedAtOrAfter at cid))) (pure False)
+                          True <- usedAtOrAfter at fid | False => pure False
+                          False <- pure moves | True => pure True
+                          False <- usedAtOrAfter at cid | True => pure False
+                          -- The immediate projection can die before a
+                          -- call while its owner is still demanded later
+                          -- in this block, strictly after every leaf use.
+                          True <- pure (not direct && immutableLeaf fnd.ty) | False => pure True
+                          Just j <- local lastUse owner | Nothing => pure True
+                          False <- testBitST callMoves owner | True => pure True
+                          ifST (at < j) (usedAtOrAfter j fid) (pure True)
+                    let outlives : Nat -> Nat -> ST s Bool
+                        outlives start end = do
+                          used <- usedAtOrAfter end fid
+                          ifST used (map not (usedAtOrAfter start cid)) (pure False)
                     pCon <- case mFirstCon of
                       Nothing => pure False
-                      Just fc => do fU <- usedAtOrAfter fc fid; ifST fU (map not (usedAtOrAfter fc cid)) (pure False)
+                      Just fc => outlives fc fc
+                    -- The first constructor taking a sibling may have a
+                    -- different result type. Reserve this leaf only when
+                    -- it survives the transfer and its owner does not.
+                    pSib <- case !(local packaged cid) of
+                      Just fc => ifST (curIdx < fc) (outlives fc (S fc)) (pure False)
+                      Nothing => pure False
                     pCall <- case mFirstCall of
                       Nothing => pure False
                       Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
-                    dCon <- case cSum of Just sid => testBitST descConSums sid; Nothing => pure False
                     -- Promoting a child may release its container and siblings earlier.
-                    rebuild <- case order of
-                      SilentDrops => testBitST rebuilt fid
-                      ObservableDrops => pure False
-                    pDesc <- ifST (descHasCall || dCon || rebuild || moves) (crosses stmtLen) (pure False)
-                    whenST (pCon || pCall || pDesc) (setBitST promSet fid)
+                    rebuild <- testBitST rebuilt fid
+                    handoff <- testBitST delivered cid
+                    pDesc <- ifST (descHasCall || dCon || rebuild || moves || handoff) (crosses stmtLen) (pure False)
+                    whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))))
   where
-    -- A scope-wide transfer in another arm cannot justify retaining a
-    -- mutable child or a compound value with its own in-place descendants.
-    immutableLeaf : Ty -> Bool
-    immutableLeaf TBig = True
-    immutableLeaf TStr = True
-    immutableLeaf _ = False
-
     hasCandidateField : List UOpId -> ST s Bool
     hasCandidateField [] = pure False
     hasCandidateField (s :: ss) = do
@@ -638,7 +593,7 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
       ifST pr (hasCandidateField ss) $ do
         mk <- lookupST idx.baseOwnKind s
         ifST (mk == Just VOBorrowedView)
-          (do mSn <- lookupST idx.nodeTbl s
+          (do mSn <- resultAtST idx.defs s
               case mSn of
                 Just sn => ifST (sn.op == OpField && not (isStrictlyLinearTy sn.ty)) (pure True) (hasCandidateField ss)
                 Nothing => hasCandidateField ss)
@@ -661,21 +616,28 @@ promoteFieldsInScopeST order idx scopeRgns scopeSet callMoves promSet = do
 computeLiveInFixpointST : FnIndexST s -> PerceusScopeST s -> ST s ()
 computeLiveInFixpointST idx sc = do
   preds <- newSTTable idx.rgnCap; workVec <- newSTVec (max 4 (length sc.scopeRgns)); inQueue <- newSTBitSet idx.rgnCap
+  edges <- newSTRef (the Nat 0)
   forEachST sc.scopeRgns (\r => do
     bs <- newSTBitSet idx.nodeCap; insertST sc.liveInTbl r bs; setBitST inQueue r; _ <- pushSTVec workVec r
     mRn <- lookupST idx.rgnTbl r
     whenJustST mRn (\rn => do
       let addPred : RegionId -> ST s ()
-          addPred succ = do inSc <- testBitST sc.scopeSet succ; whenST inSc (modifyST preds succ (\cur => Just (r :: fromMaybe [] cur)))
-      forEachST rn.stmts (\sid => do mSn <- lookupST idx.nodeTbl sid; whenJustST (mSn >>= childBodyOf) addPred)
-      mTn <- lookupST idx.nodeTbl rn.term
-      whenJustST mTn (\tn => case (tn.op, tn.arg) of
-        (OpSwitch, ArgSwitch arms defR) => forEachST (defR :: map Builtin.snd arms) addPred
-        (OpWait,   ArgWait resR canR)   => addPred resR >> addPred canR
-        (OpJump,   ArgJump targetR)     => addPred targetR
+          addPred succ = do
+            inSc <- testBitST sc.scopeSet succ
+            whenST inSc $ do
+              consNatMap preds succ r
+              modifySTRef edges S
+      forEachST rn.stmts (\sid => do mSn <- resultAtST idx.defs sid; whenJustST (mSn >>= childBodyOf) addPred)
+      mTn <- resultAtST idx.defs rn.term
+      whenJustST mTn (\tn => case tn.instr of
+        InstSwitch arms defR => forEachST (switchTargets arms defR) addPred
+        InstJump targetR => addPred targetR
         _                               => pure ())))
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32
-  whileFuelST (S (length sc.scopeRgns * S idx.nodeCount)) $ do
+  -- A pop spends either the initial region visit or a new live bit
+  -- propagated along a predecessor edge. One bit can wake many edges.
+  edgeCount <- readSTRef edges
+  whileFuelST (length sc.scopeRgns + edgeCount * idx.nodeCap) $ do
     mR <- popSTVec workVec
     case mR of
       Nothing => pure False
@@ -695,34 +657,43 @@ computeLiveInFixpointST idx sc = do
                 q <- testBitST inQueue p; unlessST q (setBitST inQueue p >> (do _ <- pushSTVec workVec p; pure ()))))))
         pure True
 
-public export
-record CallFacts where
-  constructor Calls
-  modes : StrMap (List (Ty, OwnershipMode))
-  cleanup : DropOrder
-
 ||| Full scope analysis in `Linear.ST`: scope discovery, `OpLoad` + cross-region
 ||| `OpField` ownership promotion, cached operand roles, and worklist liveness fixpoint.
 public export
-analyzePerceusScopeST : CallFacts -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
+analyzePerceusScopeST : CalleeModes -> FnIndexST s -> RegionId -> ST s (PerceusScopeST s)
 analyzePerceusScopeST calls idx scopeRoot = do
   (scopeRgns, scopeSet) <- discoverScopeRgnsST idx scopeRoot
-  scheduled <- newSTBitSet idx.nodeCap
-  forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts (setBitST scheduled)))
   promSet <- newSTBitSet idx.nodeCap; unionInPlaceST promSet idx.basePromotedLoads
   callMoves <- newSTBitSet idx.nodeCap
-  rolesTbl <- newSTTable idx.nodeCap; vis <- newSTBitSet idx.nodeCap; dirty <- newSTVec 16
-  stk <- newSTVec 16; consVec <- newSTVec 8; borVec <- newSTVec 8
+  beyond <- newSTBitSet idx.nodeCap
+  packed <- newSTTable idx.nodeCap
+  rolesTbl <- newSTTable idx.nodeCap
+  consVec <- newSTVec 8; borVec <- newSTVec 8
   let classifyOne : UOpId -> ST s ()
       classifyOne u = do
-        mNd <- lookupST idx.nodeTbl u
+        mNd <- resultAtST idx.defs u
         whenJustST mNd (\nd => do
-          roles <- classifyNodeOperandsST calls.modes idx scheduled vis dirty stk consVec borVec nd
+          roles <- classifyNodeOperandsST calls idx consVec borVec nd
           whenST (nd.op == OpCall || nd.op == OpTailCall) (forEachST roles.consumed (setBitST callMoves))
+          -- A constructor can take a record or rebuild it from fields.
+          -- Observe a crossing only at a later constructor in this same
+          -- block. Sibling arms cannot supply this evidence.
+          case nd.instr of
+            InstCon s c FreshCell => do
+              forEachST roles.consumed $ \v => do
+                Just [p] <- lookupST idx.baseViewContainers v | _ => pure ()
+                Just r <- lookupST packed p | Nothing => pure ()
+                whenST (r == nd.home) (setBitST beyond v)
+              forEachST roles.consumed $ \v => do
+                insertST packed v nd.home
+                Just candidate <- resultAtST idx.defs v | Nothing => pure ()
+                let (_, [p], InstField t k _) = viewNode candidate | _ => pure ()
+                whenST (s == t && c == k) (insertST packed p nd.home)
+            _ => pure ()
           insertST rolesTbl u roles)
   forEachST scopeRgns (\r => do mRn <- lookupST idx.rgnTbl r; whenJustST mRn (\rn => forEachST rn.stmts classifyOne >> classifyOne rn.term))
-  promoteFieldsInScopeST calls.cleanup idx scopeRgns scopeSet callMoves promSet
+  promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet
   liveInTbl <- newSTTable idx.rgnCap
-  let sc = MkPerceusScopeST scopeRoot scopeRgns scopeSet promSet scheduled rolesTbl liveInTbl
+  let sc = MkPerceusScopeST scopeRgns scopeSet promSet rolesTbl liveInTbl
   computeLiveInFixpointST idx sc
   pure sc

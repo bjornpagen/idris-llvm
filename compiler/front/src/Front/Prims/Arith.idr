@@ -18,113 +18,71 @@ import UOp.Types
 
 %default total
 
-||| Derive a frontend `RtSym` from the single-source `UOp.ExtSym.BuiltinSym` table,
-||| lowering `THandle` results to signed 64-bit integers (`ti64`) to match `Front`'s
-||| `Ptr`/`AnyPtr` representation.
 public export
-rtBuiltin : BuiltinSym -> RtSym
-rtBuiltin bs =
-  let s = builtinExtSym bs
-      r = case s.ret of THandle => ti64; other => other
-  in MkRtSym s.symId s.name r
-
-||| Emit a canonical runtime call from its closed `BuiltinSym` identifier.
-public export
-emitBuiltin : BuiltinSym -> List UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitBuiltin bs = emitRt (rtBuiltin bs)
-
-public export
-boolToInt64 : UOpId -> FnBuilder -> (UOpId, FnBuilder)
-boolToInt64 cond b0 =
+boolToInt64 : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+boolToInt64 loc cond b0 =
   let (c1, b1) = emitConst (CBits W64 Signed 1) b0
       (c0, b2) = emitConst (CBits W64 Signed 0) b1
-  in emitWhere ti64 cond c1 c0 b2
-
-cmpZeroI32 : AluOp -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-cmpZeroI32 op cmpVal b0 =
-  let (z, b1) = emitConst (CBits W32 Signed 0) b0
-      (cond, b2) = emitAluBin op TBool cmpVal z b1
-  in boolToInt64 cond b2
+  in emitWhere loc cond c1 c0 b2
 
 public export
-emitIntConvert : Width -> Signedness -> Width -> Signedness -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitIntConvert w1 s1 w2 s2 x b =
-  if w1 == w2 then if s1 == s2 then (x, b) else emitCast CastBitcast (TInt w2 s2) x b
-  else if widthBits w1 < widthBits w2 then emitCast (case s1 of Signed => CastSExt; Unsigned => CastZExt) (TInt w2 s2) x b
-  else emitCast CastTrunc (TInt w2 s2) x b
+emitIntToChar : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitIntToChar loc x b = emitCast loc CastNumNarrow TChar x b
 
 public export
-emitIntToChar : Width -> Signedness -> UOpId -> FnBuilder -> (UOpId, FnBuilder)
-emitIntToChar w s x b0 =
-  let u32Ty = TInt W32 Unsigned
-      (w64, b1)   = emitIntConvert w s W64 Unsigned x b0
-      (loMax, b2) = emitConst (CBits W64 Unsigned 0xD7FF) b1
-      (hiMin, b3) = emitConst (CBits W64 Unsigned 0xE000) b2
-      (hiMax, b4) = emitConst (CBits W64 Unsigned 0x10FFFF) b3
-      (c1, b5)    = emitAluBin AluULe TBool w64 loMax b4
-      (c2, b6)    = emitAluBin AluULe TBool hiMin w64 b5
-      (c3, b7)    = emitAluBin AluULe TBool w64 hiMax b6
-      (cT, b8)    = emitConst (CBool True) b7
-      (cF, b9)    = emitConst (CBool False) b8
-      (hi, b10)   = emitWhere TBool c2 c3 cF b9
-      (ok, b11)   = emitWhere TBool c1 cT hi b10
-      (u32, b12)  = emitCast CastTrunc u32Ty w64 b11
-      (z32, b13)  = emitConst (CBits W32 Unsigned 0) b12
-      (sel, b14)  = emitWhere u32Ty ok u32 z32 b13
-  in emitCast CastBitcast TChar sel b14
-
-public export
-emitStrPutPart : UOpId -> (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
-emitStrPutPart bld (val, TStr)  b0 = emitCoreExt symStrPutS [bld, val] b0
-emitStrPutPart bld (val, TChar) b0 = emitCoreExt symStrPutC [bld, val] b0
-emitStrPutPart bld (val, TF64)  b0 = emitCoreExt symStrPutD [bld, val] b0
-emitStrPutPart bld (val, TBig)  b0 = emitCoreExt symStrPutB [bld, val] b0
-emitStrPutPart bld (val, TInt w Signed) b0 =
-  let (w64, b1) = emitIntConvert w Signed W64 Signed val b0
-  in emitCoreExt symStrPutI [bld, w64] b1
-emitStrPutPart bld (val, TInt w Unsigned) b0 =
-  let (w64, b1) = emitIntConvert w Unsigned W64 Unsigned val b0
-  in emitCoreExt symStrPutU [bld, w64] b1
-emitStrPutPart bld (val, _) b0 = emitCoreExt symStrPutS [bld, val] b0
-
-public export
-formatToStr : List (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
-formatToStr pieces b0 =
-  let (bld0, b1) = emitConst CEmptyBuilder b0
-      (bld1, b2) = go bld0 pieces b1
-  in emitCoreExt symStrFreeze [bld1] b2
+emitStrPutPart : Loc -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+emitStrPutPart loc bld val b0 = case tyOfNode b0 val of
+  Just TStr  => append SymStrPutS
+  Just TChar => append SymStrPutC
+  Just TF64  => append SymStrPutD
+  Just TBig  => append SymStrPutB
+  Just (TInt _ s) => do
+    (w64, b1) <- emitIntConvert loc W64 s val b0
+    emitBuiltin loc (case s of Signed => SymStrPutI; Unsigned => SymStrPutU) [bld, w64] b1
+  _ => Left (ErrDiag (MkDiag RefType ("cannot format v" ++ show val) loc "supply a string, character or number"))
   where
-    go : UOpId -> List (UOpId, Ty) -> FnBuilder -> (UOpId, FnBuilder)
-    go cur []        st = (cur, st)
-    go cur (p :: ps) st = let (nxt, st1) = emitStrPutPart cur p st in go nxt ps st1
+    append : BuiltinSym -> Either FrontErr (UOpId, FnBuilder)
+    append sym = emitBuiltin loc sym [bld, val] b0
+
+formatToStr : Loc -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+formatToStr loc pieces b0 = do
+  let (bld0, b1) = emitBuilder b0
+  (bld1, b2) <- foldlM (\(cur, b), u => emitStrPutPart loc cur u b) (bld0, b1) pieces
+  emitBuiltin loc SymStrFreeze [bld1] b2
 
 lowerCast : FC -> PrimType -> PrimType -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerCast fc fromPt toPt x b =
   let loc = fcToLoc fc in
   case (classifyPrim fromPt, classifyPrim toPt) of
-    (PCInt w1 s1, PCInt w2 s2) => Right (emitIntConvert w1 s1 w2 s2 x b)
-    (PCInt _ s, PCF64)         => Right (emitCast (case s of Signed => CastSIToFP; Unsigned => CastUIToFP) TF64 x b)
-    (PCF64, PCInt w2 s2)       =>
-      let (finX, b1) = emitGuardVal GuardFinite CrashNonFiniteCast loc TF64 x [] b
-      in Right (emitCast (case s2 of Signed => CastFPToSI; Unsigned => CastFPToUI) (TInt w2 s2) finX b1)
-    (PCInt _ _, PCBig)         => Right (emitCast CastNumWiden TBig x b)
-    (PCBig, PCInt w2 s2)       => Right (emitCast CastNumNarrow (TInt w2 s2) x b)
-    (PCInt w s, PCChar)        => Right (emitIntToChar w s x b)
-    (PCChar, PCInt w2 s2)      => let (u32, b1) = emitCast CastBitcast (TInt W32 Unsigned) x b in Right (emitIntConvert W32 Unsigned w2 s2 u32 b1)
-    (PCChar, PCBig)            => let (u32, b1) = emitCast CastBitcast (TInt W32 Unsigned) x b in Right (emitCast CastNumWiden TBig u32 b1)
-    (PCBig, PCChar)            => let (i64, b1) = emitCast CastNumNarrow ti64 x b in Right (emitIntToChar W64 Signed i64 b1)
-    (PCF64, PCBig)             => let (finX, b1) = emitGuardVal GuardFinite CrashNonFiniteCast loc TF64 x [] b
-                                  in Right (emitBuiltin SymBigFromDouble [finX] b1)
-    (PCBig, PCF64)             => Right (emitBuiltin SymBigToDouble [x] b)
+    (PCInt _ _, PCInt w s) => emitIntConvert loc w s x b
+    (PCInt _ s, PCF64)     => emitCast loc (case s of Signed => CastSIToFP; Unsigned => CastUIToFP) TF64 x b
+    (PCF64, PCInt w s)     => emitCast loc (case s of Signed => CastFPToSI; Unsigned => CastFPToUI) (TInt w s) x b
+    (PCInt _ _, PCBig)     => emitCast loc CastNumWiden TBig x b
+    (PCBig, PCInt w s)     => emitCast loc CastNumNarrow (TInt w s) x b
+    (PCInt _ _, PCChar)    => emitIntToChar loc x b
+    (PCChar, PCInt w s)    => do
+      (u32, b1) <- emitCast loc CastBitcast (TInt W32 Unsigned) x b
+      emitIntConvert loc w s u32 b1
+    (PCChar, PCBig) => do
+      (u32, b1) <- emitCast loc CastBitcast (TInt W32 Unsigned) x b
+      emitCast loc CastNumWiden TBig u32 b1
+    (PCBig, PCChar) => do
+      (i64, b1) <- emitCast loc CastNumNarrow ti64 x b
+      emitIntToChar loc i64 b1
+    (PCF64, PCBig)             => do
+      (finX, b1) <- emitGuardVal GuardFinite CrashNonFiniteCast loc x [] b
+      emitBuiltin loc SymBigFromDouble [finX] b1
+    (PCBig, PCF64)             => emitBuiltin loc SymBigToDouble [x] b
     (PCStr, PCStr)             => Right (x, b)
-    (PCInt w s, PCStr)         => Right (formatToStr [(x, TInt w s)] b)
-    (PCF64, PCStr)             => Right (formatToStr [(x, TF64)] b)
-    (PCChar, PCStr)            => Right (formatToStr [(x, TChar)] b)
-    (PCBig, PCStr)             => Right (formatToStr [(x, TBig)] b)
-    (PCStr, PCInt w2 s2)       => let (i64, b1) = emitBuiltin SymStrToInt [x] b
-                                  in Right (emitIntConvert W64 Signed w2 s2 i64 b1)
-    (PCStr, PCBig)             => Right (emitBuiltin SymBigFromStr [x] b)
-    (PCStr, PCF64)             => Right (emitBuiltin SymStrToDouble [x] b)
+    (PCInt _ _, PCStr)         => formatToStr loc [x] b
+    (PCF64, PCStr)             => formatToStr loc [x] b
+    (PCChar, PCStr)            => formatToStr loc [x] b
+    (PCBig, PCStr)             => formatToStr loc [x] b
+    (PCStr, PCInt w2 s2)       => do
+      (i64, b1) <- emitBuiltin loc SymStrToInt [x] b
+      emitIntConvert loc w2 s2 i64 b1
+    (PCStr, PCBig)             => emitBuiltin loc SymBigFromStr [x] b
+    (PCStr, PCF64)             => emitBuiltin loc SymStrToDouble [x] b
     _ => Left (refuse RefPrimitive fc ("unsupported primitive cast from " ++ show fromPt ++ " to " ++ show toPt)
                  "convert through a supported scalar, integer, or string cast")
 
@@ -135,25 +93,32 @@ pickCmp eq _ _ CmpEq = eq; pickCmp _ lt _ CmpLt = lt; pickCmp _ _ le CmpLe = le
 
 lowerCmp : FC -> CmpDir -> PrimType -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerCmp fc dir pt a bnd b0 =
-  let signedOp = pickCmp AluEq AluSLt AluSLe dir in
+  let signedOp = pickCmp AluEq AluSLt AluSLe dir
+      unsignedOp = pickCmp AluEq AluULt AluULe dir
+      cmpZero = \ord, st => let (z, st1) = emitConst (CBits W32 Signed 0) st in cmp signedOp ord z st1 in
   case classifyPrim pt of
-    PCInt _ Signed   => let (c, b1) = emitAluBin signedOp TBool a bnd b0 in Right (boolToInt64 c b1)
-    PCInt _ Unsigned => let (c, b1) = emitAluBin (pickCmp AluEq AluULt AluULe dir) TBool a bnd b0 in Right (boolToInt64 c b1)
-    PCF64            => let (c, b1) = emitAluBin (pickCmp AluFEq AluFLt AluFLe dir) TBool a bnd b0 in Right (boolToInt64 c b1)
+    PCInt _ Signed   => cmp signedOp a bnd b0
+    PCInt _ Unsigned => cmp unsignedOp a bnd b0
+    PCF64            => cmp (pickCmp AluFEq AluFLt AluFLe dir) a bnd b0
     PCChar => case dir of
-      CmpEq => let (c, b1) = emitAluBin AluEq TBool a bnd b0 in Right (boolToInt64 c b1)
-      _     => let (ua, b1) = emitCast CastBitcast (TInt W32 Unsigned) a b0
-                   (ub, b2) = emitCast CastBitcast (TInt W32 Unsigned) bnd b1
-                   (c, b3)  = emitAluBin (pickCmp AluEq AluULt AluULe dir) TBool ua ub b2
-               in Right (boolToInt64 c b3)
-    PCBig   => let (ord, b1) = emitCoreExt symBigCmp [a, bnd] b0 in Right (cmpZeroI32 signedOp ord b1)
-    PCStr   => let (ord, b1) = emitBuiltin SymStrCmp [a, bnd] b0 in Right (cmpZeroI32 signedOp ord b1)
+      CmpEq => cmp AluEq a bnd b0
+      _     => do
+        (ua, b1) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) a b0
+        (ub, b2) <- emitCast (fcToLoc fc) CastBitcast (TInt W32 Unsigned) bnd b1
+        cmp unsignedOp ua ub b2
+    PCBig   => emitBuiltin (fcToLoc fc) SymBigCmp [a, bnd] b0 >>= uncurry cmpZero
+    PCStr   => emitBuiltin (fcToLoc fc) SymStrCmp [a, bnd] b0 >>= uncurry cmpZero
     PCWorld => Left (refuse RefPrimitive fc "cannot compare %World values" "do not compare opaque world tokens")
+  where
+    cmp : AluOp -> UOpId -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+    cmp op x y b = do
+      (c, next) <- emitPrimAlu (fcToLoc fc) op TBool [x, y] b
+      boolToInt64 (fcToLoc fc) c next
 
 -- Descriptor classifying every numeric/math/string `PrimFn` once so `primArgTys`
 -- and `lowerPrimValue` share one single source of truth.
 data PrimSpec
-  = PSNumArith PrimType AluOp AluOp (Maybe AluOp) BuiltinSym Bool
+  = PSNumArith PrimType AluOp AluOp (Maybe AluOp) BuiltinSym
   | PSNumUnary PrimType AluOp (Maybe AluOp) BuiltinSym
   | PSCmp CmpDir PrimType Bool
   | PSF64Unary AluOp
@@ -163,16 +128,16 @@ data PrimSpec
   | PSEscape Bool
 
 classifyPrimFn : {k : Nat} -> PrimFn k -> PrimSpec
-classifyPrimFn (Add pt)      = PSNumArith pt AluAdd AluAdd (Just AluFAdd) SymBigAdd False
-classifyPrimFn (Sub pt)      = PSNumArith pt AluSub AluSub (Just AluFSub) SymBigSub False
-classifyPrimFn (Mul pt)      = PSNumArith pt AluMul AluMul (Just AluFMul) SymBigMul False
-classifyPrimFn (Div pt)      = PSNumArith pt AluEuclidDiv AluUDiv (Just AluFDiv) SymBigDiv True
-classifyPrimFn (Mod pt)      = PSNumArith pt AluEuclidMod AluURem Nothing SymBigMod True
-classifyPrimFn (ShiftL pt)   = PSNumArith pt AluShlS AluShlU Nothing SymBigShl False
-classifyPrimFn (ShiftR pt)   = PSNumArith pt AluShrS AluShrU Nothing SymBigShr False
-classifyPrimFn (BAnd pt)     = PSNumArith pt AluAnd AluAnd Nothing SymBigAnd False
-classifyPrimFn (BOr pt)      = PSNumArith pt AluOr AluOr Nothing SymBigOr False
-classifyPrimFn (BXOr pt)     = PSNumArith pt AluXor AluXor Nothing SymBigXor False
+classifyPrimFn (Add pt)      = PSNumArith pt AluAdd AluAdd (Just AluFAdd) SymBigAdd
+classifyPrimFn (Sub pt)      = PSNumArith pt AluSub AluSub (Just AluFSub) SymBigSub
+classifyPrimFn (Mul pt)      = PSNumArith pt AluMul AluMul (Just AluFMul) SymBigMul
+classifyPrimFn (Div pt)      = PSNumArith pt AluEuclidDiv AluUDiv (Just AluFDiv) SymBigDiv
+classifyPrimFn (Mod pt)      = PSNumArith pt AluEuclidMod AluURem Nothing SymBigMod
+classifyPrimFn (ShiftL pt)   = PSNumArith pt AluShlS AluShlU Nothing SymBigShl
+classifyPrimFn (ShiftR pt)   = PSNumArith pt AluShrS AluShrU Nothing SymBigShr
+classifyPrimFn (BAnd pt)     = PSNumArith pt AluAnd AluAnd Nothing SymBigAnd
+classifyPrimFn (BOr pt)      = PSNumArith pt AluOr AluOr Nothing SymBigOr
+classifyPrimFn (BXOr pt)     = PSNumArith pt AluXor AluXor Nothing SymBigXor
 classifyPrimFn (Neg pt)      = PSNumUnary pt AluNeg (Just AluFNeg) SymBigNeg
 classifyPrimFn (LT pt)       = PSCmp CmpLt pt False; classifyPrimFn (LTE pt) = PSCmp CmpLe pt False
 classifyPrimFn (EQ pt)       = PSCmp CmpEq pt False; classifyPrimFn (GT pt)  = PSCmp CmpLt pt True
@@ -191,7 +156,7 @@ primArgTys : {k : Nat} -> PrimFn k -> List Ty
 primArgTys StrIndex  = [TStr, ti64];      primArgTys StrCons   = [TChar, TStr]
 primArgTys StrAppend = [TStr, TStr];      primArgTys StrSubstr = [ti64, ti64, TStr]
 primArgTys pfn = case classifyPrimFn pfn of
-  PSNumArith pt _ _ _ _ _ => let t = primTypeToTy pt in [t, t]
+  PSNumArith pt _ _ _ _   => let t = primTypeToTy pt in [t, t]
   PSNumUnary pt _ _ _     => [primTypeToTy pt]
   PSCmp _ pt _            => let t = primTypeToTy pt in [t, t]
   PSF64Unary _            => [TF64]
@@ -204,43 +169,43 @@ primArgTys pfn = case classifyPrimFn pfn of
 public export
 lowerPrimValue : FC -> {arity : Nat} -> PrimFn arity -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 lowerPrimValue fc pfn args st = case (classifyPrimFn pfn, args) of
-  (PSNumArith pt sOp uOp mFOp bigSym guardNz, [a, b]) => case classifyPrim pt of
+  (PSNumArith pt sOp uOp mFOp bigSym, [a, b]) => case classifyPrim pt of
     PCInt w s =>
-      let op = case s of Signed => sOp; Unsigned => uOp
-          (rhs, st1) = if guardNz then emitGuardVal GuardNonZero CrashDivisionByZero (fcToLoc fc) (TInt w s) b [] st else (b, st)
-      in Right (emitAluBin op (TInt w s) a rhs st1)
+      emitPrimAlu (fcToLoc fc) (case s of Signed => sOp; Unsigned => uOp) (TInt w s) [a, b] st
     PCF64 => maybe (Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use integral types"))
-                   (\fop => Right (emitAluBin fop TF64 a b st)) mFOp
-    PCBig => Right (emitBuiltin bigSym [a, b] st)
+                   (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a, b] st) mFOp
+    PCBig => emitBuiltin (fcToLoc fc) bigSym [a, b] st
     _     => Left (refuse RefPrimitive fc ("unsupported " ++ show pfn ++ " on " ++ show pt) "use numeric types")
   (PSNumUnary pt iOp mFOp bigSym, [a]) => case classifyPrim pt of
-    PCInt w s => Right (emitAluUnary iOp (TInt w s) a st)
+    PCInt w s => emitPrimAlu (fcToLoc fc) iOp (TInt w s) [a] st
     PCF64     => maybe (Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types"))
-                       (\fop => Right (emitAluUnary fop TF64 a st)) mFOp
-    PCBig     => Right (emitBuiltin bigSym [a] st)
+                       (\fop => emitPrimAlu (fcToLoc fc) fop TF64 [a] st) mFOp
+    PCBig     => emitBuiltin (fcToLoc fc) bigSym [a] st
     _         => Left (refuse RefPrimitive fc ("unsupported Neg on " ++ show pt) "use numeric types")
   (PSCmp dir pt swap, [a, b]) => if swap then lowerCmp fc dir pt b a st else lowerCmp fc dir pt a b st
-  (PSF64Unary aop, [x])       => Right (emitAluUnary aop TF64 x st)
-  (PSF64Bin aop, [a, b])      => Right (emitAluBin aop TF64 a b st)
+  (PSF64Unary aop, [x])       => emitPrimAlu (fcToLoc fc) aop TF64 [x] st
+  (PSF64Bin aop, [a, b])      => emitPrimAlu (fcToLoc fc) aop TF64 [a, b] st
   (PSCast a b, [x])           => lowerCast fc a b x st
   (PSEscape True, _)          => Left (refuse RefEscapeHatch fc "prim__believe_me is forbidden in the strict subset"
                                    "remove believe_me and express the conversion with well-typed values")
   (PSEscape False, _)         => Left (refuse RefEscapeHatch fc "prim__crash is forbidden as a value expression"
                                    "use total definitions or trusted library crash wrappers")
   (PSStr, _) => case (pfn, args) of
-    (StrLength, [s]) => Right (emitCoreExt symStrLength [s] st)
-    (StrHead, [s])   => let (ne, st1) = emitGuardVal GuardNonEmpty CrashHeadOfEmptyString (fcToLoc fc) TStr s [] st
-                        in Right (emitBuiltin SymStrHead [ne] st1)
-    (StrTail, [s])   => let (ne, st1) = emitGuardVal GuardNonEmpty CrashTailOfEmptyString (fcToLoc fc) TStr s [] st
-                        in Right (emitBuiltin SymStrTail [ne] st1)
-    (StrIndex, [s, i]) =>
-      let (len, st1) = emitCoreExt symStrLength [s] st
-          (okI, st2) = emitGuardVal GuardInBounds CrashStringIndexOutOfRange (fcToLoc fc) ti64 i [len] st1
-      in Right (emitBuiltin SymStrIndex [s, okI] st2)
-    (StrCons, [c, s])          => Right (formatToStr [(c, TChar), (s, TStr)] st)
-    (StrAppend, [a, b])        => Right (emitCoreExt symStrConcat [a, b] st)
-    (StrReverse, [s])          => Right (emitBuiltin SymStrReverse [s] st)
-    (StrSubstr, [off, len, s]) => Right (emitBuiltin SymStrSubstr [s, off, len] st)
+    (StrLength, [s]) => emitBuiltin (fcToLoc fc) SymStrLength [s] st
+    (StrHead, [s])   => do
+      (ne, st1) <- emitGuardVal GuardNonEmpty CrashHeadOfEmptyString (fcToLoc fc) s [] st
+      emitBuiltin (fcToLoc fc) SymStrHead [ne] st1
+    (StrTail, [s])   => do
+      (ne, st1) <- emitGuardVal GuardNonEmpty CrashTailOfEmptyString (fcToLoc fc) s [] st
+      emitBuiltin (fcToLoc fc) SymStrTail [ne] st1
+    (StrIndex, [s, i]) => do
+      (len, st1) <- emitBuiltin (fcToLoc fc) SymStrLength [s] st
+      (okI, st2) <- emitGuardVal GuardInBounds CrashStringIndexOutOfRange (fcToLoc fc) i [len] st1
+      emitBuiltin (fcToLoc fc) SymStrIndex [s, okI] st2
+    (StrCons, [c, s])          => formatToStr (fcToLoc fc) [c, s] st
+    (StrAppend, [a, b])        => emitBuiltin (fcToLoc fc) SymStrConcat [a, b] st
+    (StrReverse, [s])          => emitBuiltin (fcToLoc fc) SymStrReverse [s] st
+    (StrSubstr, [off, len, s]) => emitBuiltin (fcToLoc fc) SymStrSubstr [s, off, len] st
     _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))
                  "ensure primitive calls are fully applied")
   _ => Left (refuse RefPrimitive fc ("primitive " ++ show pfn ++ " received unexpected arity " ++ show (length args))

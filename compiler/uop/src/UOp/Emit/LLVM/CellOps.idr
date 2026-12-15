@@ -13,8 +13,9 @@ import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
-import UOp.Pass.DropSpec
 import UOp.Pass.STTables
+import UOp.Emit.Driver
+import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
@@ -39,10 +40,9 @@ storeCtorFields ctx cell cl vals skipMask compact = go 0 (length (ctorFields cl)
                   go (S i) rem nextPos
                 _ => recordError ctx.mod "constructor field slot/operand mismatch"
 
-public export
-storeBufferHeader : EmitCtx s -> LlvmVal -> Nat -> ST s ()
-storeBufferHeader ctx cell count = do
-  storeAt ctx (ci32 count) cell 0 4
+storeBufferHeader : EmitCtx s -> LlvmVal -> ST s ()
+storeBufferHeader ctx cell = do
+  storeAt ctx (ci32 1) cell 0 4
   storeAt ctx (ci32 0) cell 4 4
 
 initCtorHeader : EmitCtx s -> LlvmVal -> CtorLayout -> ST s ()
@@ -50,98 +50,92 @@ initCtorHeader ctx cell cl = do
   storeAt ctx (ci32 1) cell 0 4
   storeCtorTag ctx cell cl
 
-public export emitCon : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitCon ctx nd srcs = case nd.arg of
-  ArgCon sid cid hmask => do
-    msi <- lookupSum ctx.mod sid
+public export emitCon : EmitCtx s -> CellSource g -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitCon ctx cells nd srcs = case nd.instr of
+  InstCon sid cid formation => do
+    let msi = findSum sid ctx.mod.layouts
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
       Just (si, cl) => do
         -- Ownership has already excluded immortal cells from reference counting.
-        let static = isStaticCellFlag nd.flags
-        let True = not static || (hmask == 0 && length srcs == length (ctorFields cl) && all isConstVal srcs)
+        let static = isStaticCell nd
+        let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
           | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
-        ifST (ctorIsAtom cl || sumKind si == ZeroWord)
-          (emitAtomConstant ctx.mod sid cid)
+        ifST (ctorIsAtom cl)
+          (atomConstant ctx si cl)
           (ifST static
              (emitStaticCellConstant ctx.mod cl srcs)
-             (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+             (do cell <- case cells of
+                   FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+                   ReservedCell make _ raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
+                     else failEmitVal ctx "unexpected allocation in reserved scan"
                  initCtorHeader ctx cell cl
-                 storeCtorFields ctx cell cl srcs hmask True
+                 storeCtorFields ctx cell cl srcs (holeMask formation) True
                  pure cell))
-  _ => failEmitVal ctx ("Op::Con missing ArgCon at v" ++ show nd.nodeId)
+  _ => failEmitVal ctx ("expected constructor at v" ++ show nd.nodeId)
 
 public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitReuse ctx nd srcs = case (nd.arg, srcs) of
-  (ArgReuse sid cid mask, tok :: fieldVals) => do
-    msi <- lookupSum ctx.mod sid
+emitReuse ctx nd srcs = case (nd.instr, srcs) of
+  (InstReuse sid cid plan, tok :: fieldVals) => do
+    let msi = findSum sid ctx.mod.layouts
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Reuse unknown sum/ctor layout"
-      Just (si, cl) =>
-        ifST (ctorIsAtom cl || sumKind si == ZeroWord)
+      Just (si, cl) => do
+        let recycle = do
+              cell <- emitLaunderInvGroup ctx tok
+              unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
+              storeCtorFields ctx cell cl fieldVals (reuseMask plan) False
+              pure cell
+        ifST (ctorIsAtom cl)
           (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
               _ <- emitCall ctx CCC lVoid fn [tok]
-              emitAtomConstant ctx.mod sid cid)
-          (ifST (hasNodeFlag nd.flags nfReuseKnownNonNull)
-             (do recycled <- emitLaunderInvGroup ctx tok
-                 unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
-                 storeCtorFields ctx recycled cl fieldVals mask False
-                 pure recycled)
-             (do hasTok <- emitICmp ctx "ne" tok nullPtr
-                 emitIfElseValue ctx hasTok "reuse"
-                   (do recycled <- emitLaunderInvGroup ctx tok
-                       unlessST (hasNodeFlag nd.flags nfReuseSameCtor) (storeCtorTag ctx recycled cl)
-                       storeCtorFields ctx recycled cl fieldVals mask False
-                       pure recycled)
-                   (do fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                       initCtorHeader ctx fresh cl
-                       storeCtorFields ctx fresh cl fieldVals 0 False
-                       pure fresh)))
+              atomConstant ctx si cl)
+          (ifST (needsToken plan) recycle $ do
+             hasTok <- emitICmp ctx "ne" tok nullPtr
+             emitIfElseValue ctx hasTok "reuse" recycle $ do
+               -- A missing token preserves no fields. Reuse operands include
+               -- every logical field, even those unchanged on the hot path.
+               fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+               initCtorHeader ctx fresh cl
+               storeCtorFields ctx fresh cl fieldVals 0 False
+               pure fresh)
   _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
 
 public export emitHole : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitHole fc nd srcs = let ctx = fc.emit in case nd.arg of
-  ArgHole HoleRoot => do
-    let elTy = case nd.ty of THolePtr el => llvmTy ctx.mod.layouts el; _ => lPtr
+emitHole fc nd srcs = let ctx = fc.emit in case nd.instr of
+  InstHole HoleRoot => do
+    THolePtr el <- pure nd.ty | _ => failEmitVal ctx "missing TRMC destination type"
+    let elTy = llvmTy ctx.mod.layouts el
     slot <- emitEntryAlloca ctx "trmc.root" elTy 0
     storeAt ctx (mkConst elTy "zeroinitializer") slot 0 0
     pure slot
-  ArgHole (HoleField fIdx) => case (nd.src, srcs) of
+  InstHole (HoleField fIdx) => case (nd.src, srcs) of
     (sId :: _, s0 :: _) => do
-      mSrcNd <- lookupNatMap fc.nodeMap sId
-      off <- findHoleOffset ctx.mod mSrcNd fIdx
-      gep8 ctx s0 off
+      Just src <- lookupNatMap fc.nodeMap sId
+        | Nothing => failEmitVal ctx "missing TRMC destination constructor"
+      let Just slot = holeSlot ctx.mod.layouts src fIdx
+        | Nothing => failEmitVal ctx "missing TRMC destination slot"
+      gep8 ctx s0 slot.byteOffset
     _ => failEmitVal ctx "Op::Hole Field missing cell operand"
-  ArgHole HoleFill => case srcs of
+  InstHole HoleFill => case srcs of
     (hp :: val :: _) => do storeAt ctx val hp 0 0; pure unitVal
     _ => failEmitVal ctx "Op::Hole Fill missing operands"
-  ArgHole HoleTake => case srcs of
+  InstHole HoleTake => case srcs of
     (hp :: _) => loadAt ctx (llvmTy ctx.mod.layouts nd.ty) hp 0 0
     _ => failEmitVal ctx "Op::Hole Take missing operand"
-  _ => failEmitVal ctx ("Op::Hole missing ArgHole at v" ++ show nd.nodeId)
+  _ => failEmitVal ctx ("expected hole instruction at v" ++ show nd.nodeId)
   where
-    findFirstField : List CtorLayout -> Nat -> Maybe FieldSlot
-    findFirstField [] _ = Nothing
-    findFirstField (c :: cs) fi =
-      if ctorIsAtom c then findFirstField cs fi
-      else case findLogicalField fi c of Just sl => Just sl; Nothing => findFirstField cs fi
-
-    findHoleOffset : ModCtx s -> Maybe UOpNode -> Nat -> ST s Nat
-    findHoleOffset mod (Just srcNd) fi = case srcNd.ty of
-      TSum sid => do
-        msi <- lookupSum mod sid
-        pure $ case msi of
-          Nothing => 8 + fi * 8
-          Just si =>
-            let specific = case (srcNd.op, srcNd.arg) of
-                  (OpCon, ArgCon _ cid _)     => findCtor cid si >>= (\c => if ctorIsAtom c then Nothing else findLogicalField fi c)
-                  (OpReuse, ArgReuse _ cid _) => findCtor cid si >>= (\c => if ctorIsAtom c then Nothing else findLogicalField fi c)
-                  _ => Nothing
-            in case specific of
-              Just sl => sl.byteOffset
-              Nothing => maybe (8 + fi * 8) (.byteOffset) (findFirstField si.ctors fi)
-      _ => pure (8 + fi * 8)
-    findHoleOffset _ Nothing fi = pure (8 + fi * 8)
+    -- A hole belongs to the allocating constructor. Another variant can
+    -- put a field with the same logical index at a different offset.
+    holeSlot : LayoutTable -> UOpNode -> Nat -> Maybe FieldSlot
+    holeSlot layouts src fi = do
+      (sid, cid) <- case src.instr of
+        InstCon s c _ => Just (s, c)
+        InstReuse s c _ => Just (s, c)
+        _ => Nothing
+      info <- findSum sid layouts
+      ctor <- findCtor cid info
+      findLogicalField fi ctor
 
 -- Frame bases have word alignment. Omitting align would promise the
 -- native ABI alignment of a wide vector or product, even after an odd
@@ -155,99 +149,131 @@ frameAlignment off = case prim__and_Bits64 (cast off) 7 of
   _ => 1
 
 public export emitFrameOp : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitFrameOp ctx nd srcs =
-  let asPtr : LlvmVal -> ST s LlvmVal
-      asPtr v = if v.ty == lPtr then pure v else emitCastInst ctx "inttoptr" v lPtr
-      maybeInt : LlvmVal -> ST s LlvmVal
-      maybeInt p = case nd.ty of
-        THandle  => emitCastInst ctx "ptrtoint" p lI64
-        TInt _ _ => emitCastInst ctx "ptrtoint" p lI64
-        _        => pure p
-  in case nd.arg of
-    ArgFrame FramePush off => do fn <- declRt ctx.mod "idris_rt_frame_push" lPtr [lI64] EffDefault False False False; p <- emitCall ctx CCC lPtr fn [ci64 off]; maybeInt p
-    ArgFrame FrameTop _    => do fn <- declRt ctx.mod "idris_rt_frame_top" lPtr [] EffDefault False False False; p <- emitCall ctx CCC lPtr fn []; maybeInt p
-    ArgFrame FramePop off  => do fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False; _ <- emitCall ctx CCC lVoid fn [ci64 off]; pure unitVal
-    ArgFrame FrameFieldLoad off => case srcs of
-      (s0 :: _) => do p <- asPtr s0; loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
-      _ => failEmitVal ctx "FrameFieldLoad missing frame ptr"
-    ArgFrame FrameFieldStore off => case srcs of
-      (s0 :: s1 :: _) => do p <- asPtr s0; storeAt ctx s1 p off (frameAlignment off); pure unitVal
-      _ => failEmitVal ctx "FrameFieldStore missing operands"
-    _ => pure unitVal
+emitFrameOp ctx nd srcs = do
+  let InstFrameOp fk n = nd.instr | _ => failEmitVal ctx "expected frame operation"
+  let addr = \v => if v.ty == lI64 then Just v else Nothing
+  let Just op = frameAccess addr fk n nd.ty srcs | _ => failEmitVal ctx "invalid frame operation"
+  case op of
+    FrameEnter bytes => pointer "idris_rt_frame_push" [lI64] [ci64 bytes]
+    FrameCursor => pointer "idris_rt_frame_top" [] []
+    FrameLeave bytes => do
+      fn <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
+      _ <- emitCall ctx CCC lVoid fn [ci64 bytes]
+      pure unitVal
+    FrameRead base off => do
+      p <- emitCastInst ctx "inttoptr" base lPtr
+      loadAt ctx (llvmTy ctx.mod.layouts nd.ty) p off (frameAlignment off)
+    FrameWrite base off v => do
+      p <- emitCastInst ctx "inttoptr" base lPtr
+      storeAt ctx v p off (frameAlignment off)
+      pure unitVal
+  where
+    pointer : String -> List LlvmTy -> List LlvmVal -> ST s LlvmVal
+    pointer name tys args = do
+      fn <- declRt ctx.mod name lPtr tys EffDefault False False False
+      p <- emitCall ctx CCC lPtr fn args
+      emitCastInst ctx "ptrtoint" p lI64
 
-elemBytesForAlloc : LayoutTable -> Ty -> Nat
-elemBytesForAlloc _    TBuffer        = 1
-elemBytesForAlloc lays (TArray _ el)  = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TLArray _ el) = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TIORef el)    = max (tyLayoutSize lays el) 1
-elemBytesForAlloc lays (TIOArray el)  = max (tyLayoutSize lays el) 1
-elemBytesForAlloc _    _              = 1
-
-needsZeroInit : Ty -> Bool
-needsZeroInit TBuffer      = True
-needsZeroInit (TIORef _)   = True
-needsZeroInit (TIOArray _) = True
-needsZeroInit t            = isObjectArrayTy t
-
-public export emitAlloc : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
-emitAlloc ctx nd countVal = do
-  let ak = case nd.arg of ArgAlloc k => k; _ => AllocHeapObject
-      hdrBytes = arrayHeaderBytes nd.ty
-      storesLen = hdrBytes == 16
-      eb = elemBytesForAlloc ctx.mod.layouts nd.ty
-  safeCount <- case nd.ty of
-    TIOArray _ => clampNonNeg countVal
-    TBuffer    => clampNonNeg countVal
-    _          => pure countVal
-  case (ak == AllocLocal && not storesLen, asConstInt safeCount) of
-    (True, Just n) =>
-      ifST (n >= 0)
-        (do let paySz = the Nat (cast n) * eb
-            localBuf <- emitEntryAlloca ctx "local.buf" (LArray (8 + paySz) lI8) 8
-            whenST (nd.ty == TBuffer) (do p8 <- gep8 ctx localBuf 8; emitMemSetZero ctx p8 (ci64 paySz) 8)
-            pure localBuf)
-        (emitHeapAlloc ak hdrBytes storesLen eb safeCount)
-    _ => emitHeapAlloc ak hdrBytes storesLen eb safeCount
+export
+emitSequence : EmitCtx s -> UOpNode -> SlotLayout -> LlvmVal ->
+               (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitSequence ctx nd slot countVal require = do
+  let hdrBytes = arrayHeaderBytes nd.ty
+      storesLen = hdrBytes > cellHeaderBytes
+      eb = slot.slotStride
+  safeCount <- ifST (hasStoredExtent nd.ty) (clampNonNeg countVal) (pure countVal)
+  -- Check the count before forming either the byte product or the total.
+  let limit = allocationLimit hdrBytes eb
+  valid <- emitICmp ctx "ule" safeCount (ci64Signed limit)
+  require valid
+  -- CPU array handles may escape or be retained. Device placement does
+  -- not change their counted representation on the host.
+  payload <- emitBinOp ctx "mul" safeCount (ci64 eb)
+  totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
+  cell <- emitAllocCell ctx totBytes
+  storeBufferHeader ctx cell
+  whenST storesLen (storeInv ctx safeCount cell cellHeaderBytes wordBytes)
+  -- A build publishes only after its latch has written every ordinal.
+  -- Mutable sequences begin zeroed even without a stored extent.
+  unlessST (nd.op == OpArrayBuild) $ do
+    p <- gep8 ctx cell hdrBytes
+    emitMemSetZero ctx p payload wordBytes
+  pure cell
   where
     clampNonNeg : LlvmVal -> ST s LlvmVal
     clampNonNeg v = case asConstInt v of
       Just n  => pure (ci64Signed (if n < 0 then 0 else n))
       Nothing => do neg <- emitICmp ctx "slt" v (ci64 0); emitSelect ctx neg (ci64 0) v
-    emitHeapAlloc : AllocKind -> Nat -> Bool -> Nat -> LlvmVal -> ST s LlvmVal
-    emitHeapAlloc ak hdrBytes storesLen eb safeCount = do
-      payload <- case nd.ty of TIORef _ => pure (ci64 eb); _ => emitBinOp ctx "mul" safeCount (ci64 eb)
-      totBytes <- emitBinOp ctx "add" (ci64 hdrBytes) payload
-      cell <- emitAllocCell ctx totBytes
-      let rc = the Nat (if ak == AllocHeapUncounted || ak == AllocArena then 0 else 1)
-      storeBufferHeader ctx cell rc
-      whenST storesLen (storeInv ctx safeCount cell 8 8)
-      whenST (needsZeroInit nd.ty) (do p <- gep8 ctx cell hdrBytes; emitMemSetZero ctx p payload 8)
+
+-- The operand has already been lowered by emitAtomConstant. A mutable
+-- global keeps its address, even when two atoms share a representation.
+emitCaf : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
+emitCaf fc nd input = do
+  let ctx = fc.emit
+      mdl = ctx.mod
+  let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && mdl.opts.target.arch /= ArchWasm64
+    | False => failEmitVal ctx "CAF outside the native root compilation unit"
+  let [u] = nd.src | _ => failEmitVal ctx "missing CAF initializer"
+  seed <- lookupNatMap fc.nodeMap u
+  let Just (sid, cid) = cafIdentity (const seed) nd
+    | Nothing => failEmitVal ctx "invalid CAF initializer"
+  let ty = TSum sid
+      stride = (slotLayout mdl.layouts ty).slotStride
+  let True = isConstVal input && input.ty == llvmTy mdl.layouts ty && stride <= wordBytes
+    | False => failEmitVal ctx "CAF requires a constant sum slot"
+  let name = "__idris_caf_s" ++ show sid ++ "_c" ++ show cid
+      cell = mkConst lPtr (llvmGlobalRef name)
+  (seen, roots) <- readSTRef mdl.cafGlobals
+  unlessST (isJust (smLookup name seen)) $ do
+    let pad = "[" ++ show (minus wordBytes stride) ++ " x i8]"
+    addGlobal mdl (cell.repr ++ " = private global { { i32, i32 }, " ++ showLlvmTy input.ty
+                   ++ ", " ++ pad ++ " } { " ++ staticHeaderConst 0 ++ ", " ++ showTypedVal input
+                   ++ ", " ++ pad ++ " zeroinitializer }, align 8")
+    writeSTRef mdl.cafGlobals (smInsert name () seen, (cell, sid) :: roots)
+  pure cell
+
+public export
+emitAlloc : FnCtx s -> UOpNode -> LlvmVal ->
+            (LlvmVal -> ST s ()) -> ST s LlvmVal
+emitAlloc fc nd input require =
+  let ctx = fc.emit
+      lays = ctx.mod.layouts
+      sequenceOf = \slot => emitSequence ctx nd slot input require
+  in case (nd.instr, nd.ty) of
+    (InstAlloc AllocCaf, _) => emitCaf fc nd input
+    (_, TIORef el) => do
+      let slot = slotLayout lays el
+      cell <- emitAllocCell ctx (ci64 (refBytes slot))
+      storeBufferHeader ctx cell
+      emitDup ctx input el
+      storeAt ctx input cell cellHeaderBytes (slotAlign slot)
       pure cell
+    (_, TBuffer)      => sequenceOf byteSlot
+    (_, TLArray _ el) => sequenceOf (slotLayout lays el)
+    _            => failEmitVal ctx "invalid allocation type"
 
 -- Keep the typed operand and LLVM value paired until the access has
 -- determined which one is the address, index and replacement value.
 bufferOperands : FnCtx s -> List UOpId -> List LlvmVal -> ST s (Maybe (List (Ty, LlvmVal)))
 bufferOperands _ [] [] = pure (Just [])
 bufferOperands fc (u :: us) (v :: vs) = do
-  Just n <- lookupNatMap fc.nodeMap u | Nothing => pure Nothing
+  Just ty <- lookupValueTy fc u | Nothing => pure Nothing
   rest <- bufferOperands fc us vs
-  pure (map ((n.ty, v) ::) rest)
+  pure (map ((ty, v) ::) rest)
 bufferOperands _ _ _ = pure Nothing
 
 slotAddress : EmitCtx s -> BufferAccess LlvmVal -> ST s (LlvmVal, Nat)
 slotAddress ctx access = do
   let t = access.elementTy
       lays = ctx.mod.layouts
-      stride = max (tyLayoutSize lays t) 1
-      align = case access.action of
-                ReadCell LoadUnalignedBytes => 1
-                WriteCell StoreUnalignedBytes _ => 1
-                _ => alignBytes (tyLayoutAlign lays t)
+      slot = slotLayout lays t
+      align = slotAlign slot
   case access.address of
-    RefCell ref => do p <- gep8 ctx ref 8; pure (p, align)
-    LinearSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
-    IOSlot buf i => do p <- emitElemPtr ctx buf i stride (arrayHeaderBytes (TIOArray t)); pure (p, align)
-    ByteOffset buf i => do p <- emitElemPtr ctx buf i 1 (arrayHeaderBytes TBuffer); pure (p, 1)
+    ExtentOf obj => do p <- gep8 ctx obj cellHeaderBytes; pure (p, wordBytes)
+    RefCell ref => do p <- gep8 ctx ref cellHeaderBytes; pure (p, align)
+    LinearSlot buf i => do p <- emitElemPtr ctx buf i slot (arrayHeaderBytes (TLArray 1 t)); pure (p, align)
+    IOSlot buf i => do p <- emitElemPtr ctx buf i slot (arrayHeaderBytes (TIOArray t)); pure (p, align)
+    ByteOffset buf i => do p <- emitElemPtr ctx buf i byteSlot (arrayHeaderBytes TBuffer); pure (p, 1)
 
 public export
 emitBufferAccess : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
@@ -261,8 +287,10 @@ emitBufferAccess fc nd srcs = do
   let t = access.elementTy
       lt = llvmTy ctx.mod.layouts t
   case access.action of
-    ReadCell _ => loadDecorated ctx lt t ptr 0 al False False
-    WriteCell _ val => do
+    ReadCell => case access.address of
+      ExtentOf _ => loadWithRange ctx lI64 ptr 0 al True 64 0 9223372036854775808
+      _ => loadDecorated ctx lt t ptr 0 al False False
+    WriteCell val => do
       ifST (isManagedTy t)
         (do emitDup ctx val t
             old <- loadAt ctx lt ptr 0 al

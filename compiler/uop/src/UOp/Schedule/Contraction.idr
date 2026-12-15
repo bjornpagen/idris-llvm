@@ -10,15 +10,16 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.InlineUtil
 import UOp.Pass.Pipeline
 import UOp.Pass.Rangeify
 import UOp.Request
+import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -64,13 +65,6 @@ data ArrayAction
   = ScaleMap AffineRead Bits64 Nat
   | SumRows RowSource Bits64 FoldPermission SumOutput
 
-||| The caller establishes exclusivity of every contiguous output.
-public export
-record ArrayKernel where
-  constructor MkArrayKernel
-  rows : AffineBound
-  action : ArrayAction
-
 i64 : Ty
 i64 = TInt W64 Signed
 
@@ -81,73 +75,141 @@ storageSpan : (rows, cols, pitch, step, offset : Nat) -> Nat
 storageSpan (S i) (S j) pitch step offset = S (offset + i * pitch + j * step)
 storageSpan _ _ _ _ _ = 0
 
-||| A pitch is measured in elements. The origin is rowShift * pitch +
-||| colShift. Each interleaved block packs one lane from each row.
+||| A pitched matrix has a contiguous row per independent writer.
+||| Only an input view may broadcast or transpose those coordinates.
 public export
 data StorageDomain
-  = Pitched AffineBound AffineBound AffineBound Nat AffineBound AffineBound
+  = Pitched AffineBound AffineBound AffineBound AffineBound AffineBound
   | Interleaved AffineBound AffineBound Nat
 
 public export
 rectangle : AffineBound -> AffineBound -> AffineBound -> StorageDomain
-rectangle rows cols pitch = Pitched rows cols pitch 1 (BoundNat 0) (BoundNat 0)
+rectangle rows cols pitch = Pitched rows cols pitch (BoundNat 0) (BoundNat 0)
 
--- At planning, zero is a lower bound on missing extents and on the
--- combined origin. At dispatch, every referenced argument is required.
 export
-checkDomain : (Nat -> Either String (Maybe Integer)) -> String -> Ty -> StorageDomain -> Either String ()
-checkDomain lookupArg name ty domain = do
-  count <- elements domain
-  if count * tyElemBytes ty <= 0x7FFFFFFFFFFFFFFF
-    then Right ()
+rowWidth : ArrayAction -> AffineBound
+rowWidth (ScaleMap v _ _) = v.cols
+rowWidth (SumRows {}) = BoundNat 1
+
+||| The caller establishes exclusivity of every contiguous output.
+export
+data ArrayKernel = MkArrayKernel AffineBound ArrayAction
+
+export
+(.rows) : ArrayKernel -> AffineBound
+(.rows) (MkArrayKernel rows _) = rows
+
+export
+(.action) : ArrayKernel -> ArrayAction
+(.action) (MkArrayKernel _ action) = action
+
+boundValue : (Nat -> Either String (Maybe Integer)) -> AffineBound -> Either String (Maybe Integer)
+boundValue _ (BoundNat n) = Right (Just (cast n))
+boundValue lookupArg (BoundArg slot) = lookupArg slot
+
+-- A missing extent at planning time cannot establish a live domain.
+-- At dispatch every referenced argument is required.
+boundExtent : (Nat -> Either String (Maybe Integer)) -> String -> AffineBound -> Either String (Maybe Nat)
+boundExtent lookupArg name b = do
+  Just n <- boundValue lookupArg b | Nothing => Right Nothing
+  if n < 0 then Left (name ++ " negative extent") else Right (Just (cast n))
+
+-- Planning knows literal dimensions. Launch additionally supplies the
+-- actual integer arguments and the byte budget at each storage port.
+public export
+data StoragePort = AtSlot Nat | ResultBuffers | ScratchBytes Nat
+
+||| An ordered offset window covers exactly [low, high) entries.
+||| An unordered gather observes both extrema but requires no ordering.
+public export
+record IndexBounds where
+  constructor Observed
+  low, high : Nat
+  nondecreasing : Bool
+
+public export
+record DomainEnv where
+  constructor Domains
+  scalar : Nat -> Either String (Maybe Integer)
+  requireBytes : StoragePort -> Nat -> Either String ()
+  indexBounds : (slot, start, endExclusive : Nat) -> Either String (Maybe IndexBounds)
+
+export
+planning : DomainEnv
+planning = Domains (const (Right Nothing)) (\_, _ => Right ()) (\_, _, _ => Right Nothing)
+
+-- Metal's three-lane vector occupies four scalar slots. PTX accepts
+-- scalar buffer elements only. Both layouts agree on scalar pitches.
+export
+deviceStride : Ty -> Nat
+deviceStride (TVec n el) = (if n == 3 then 4 else n) * deviceStride el
+deviceStride t = tyElemBytes t
+
+export
+checkSpan : DomainEnv -> StoragePort -> String -> Ty -> Nat -> Either String ()
+checkSpan env port name ty count = do
+  let bytes = count * deviceStride ty
+  if bytes <= 0x7FFFFFFFFFFFFFFF
+    then env.requireBytes port bytes
     else Left (name ++ " byte span exceeds signed i64 addressing")
+
+-- A row of an ordinary chunk loop can read beyond its logical width.
+-- Require those extra elements at the far corner independently of pitch.
+checkMatrix : DomainEnv -> StoragePort -> String -> Ty -> Nat -> Nat ->
+              AffineBound -> Maybe Integer -> Maybe Integer -> Nat -> Either String ()
+checkMatrix env port name ty (S i) (S j) pitch dr dc extra = do
+  Just stride <- boundValue env.scalar pitch | Nothing => Right ()
+  when (stride < cast (S j)) (Left (name ++ " pitch smaller than row width"))
+  -- A valid origin is nonnegative. At planning time the unshifted
+  -- rectangle is a lower bound until both signed shifts are known.
+  let offset : Integer = case (dr, dc) of
+        (Just r, Just c) => r * stride + c
+        _ => 0
+  when (offset < 0) (Left (name ++ " negative origin"))
+  checkSpan env port name ty (extra + storageSpan (S i) (S j) (cast stride) 1 (cast offset))
+checkMatrix _ _ _ _ _ _ _ _ _ _ = Right ()
+
+-- Only the occupied lanes of the last tile contribute.
+interleavedSpan : Nat -> Nat -> Nat -> Nat
+interleavedSpan (S i) n b = storageSpan (S (natDiv i b)) n (n * b) b (natMod i b)
+interleavedSpan Z _ _ = 0
+
+export
+checkDomain : DomainEnv -> StoragePort -> String -> Ty -> StorageDomain -> Either String ()
+checkDomain env port name ty (Pitched rows cols pitch dr dc) = do
+  Just m <- boundExtent env.scalar name rows | Nothing => Right ()
+  Just n <- boundExtent env.scalar name cols | Nothing => Right ()
+  checkMatrix env port name ty m n pitch !(boundValue env.scalar dr) !(boundValue env.scalar dc) 0
+checkDomain env port name ty (Interleaved rows cols b) = do
+  Just m <- boundExtent env.scalar name rows | Nothing => Right ()
+  Just n <- boundExtent env.scalar name cols | Nothing => Right ()
+  checkSpan env port name ty (interleavedSpan m n b)
+
+-- Read the same row action the emitter consumes. A zero-length fold
+-- still writes a seed for each row. Empty segments read only offsets.
+export
+checkStorage : DomainEnv -> ArrayKernel -> Either String ()
+checkStorage env (MkArrayKernel rows action) = do
+  let width = rowWidth action
+  checkDomain env ResultBuffers "output" TF32 (rectangle rows width width)
+  Just m <- boundExtent env.scalar "rows" rows | Nothing => Right ()
+  case action of
+    ScaleMap v _ _ => affine m v
+    SumRows (ReadRows v) _ _ _ => affine m v
+    SumRows (SegmentedRows offsets indices weights samples) _ _ _ => when (m > 0) $ do
+      checkSpan env (AtSlot offsets) "offsets" i64 (S m)
+      Just bounds <- env.indexBounds offsets 0 (S m) | Nothing => Right ()
+      unless bounds.nondecreasing (Left "segment offsets must be nondecreasing")
+      when (bounds.low < bounds.high) $ do
+        checkSpan env (AtSlot indices) "indices" i64 bounds.high
+        checkSpan env (AtSlot weights) "weights" TF32 bounds.high
+        Just keys <- env.indexBounds indices bounds.low bounds.high | Nothing => Right ()
+        checkSpan env (AtSlot samples) "samples" TF32 (S keys.high)
   where
-    value : AffineBound -> Either String (Maybe Integer)
-    value (BoundNat n) = Right (Just (cast n))
-    value (BoundArg slot) = lookupArg slot
-
-    extent : AffineBound -> Either String Nat
-    extent b = do
-      Just n <- value b | Nothing => Right 0
-      if n < 0 then Left (name ++ " negative extent or pitch") else Right (cast n)
-
-    elements : StorageDomain -> Either String Nat
-    elements (Pitched rows cols pitch step dr dc) = do
-      m <- extent rows
-      n <- extent cols
-      p <- extent pitch
-      r <- value dr
-      c <- value dc
-      let offset : Integer = case (r, c) of
-            (Just i, Just j) => i * cast p + j
-            _ => 0
-      if m == 0 || n == 0 then Right 0
-        else if offset < 0 then Left (name ++ " negative origin")
-        else Right (storageSpan m n p step (cast offset))
-    elements (Interleaved rows cols b) = do
-      S i <- extent rows | Z => Right 0
-      n <- extent cols
-      -- Only the occupied lanes of the last tile contribute.
-      Right (storageSpan (S (natDiv i b)) n (n * b) b (natMod i b))
-
-checkSpan : String -> Ty -> AffineBound -> AffineBound -> AffineBound -> Nat -> Nat -> Either String ()
-checkSpan name ty m n pitch step offset =
-  checkDomain (const (Right Nothing)) name ty (Pitched m n pitch step (BoundNat 0) (BoundNat offset))
-
-checkStorage : ArrayKernel -> Either String ()
-checkStorage op =
-  let read = \v => checkSpan "input" TF32 op.rows v.cols (BoundNat v.rowStride) v.colStride v.offset
-      write = \n => checkSpan "output" TF32 op.rows n n 1 0
-  in case op.action of
-    ScaleMap v _ _ => read v *> write v.cols
-    SumRows source _ _ _ => do
-      case source of
-        ReadRows v => read v
-        -- Adjacent offsets delimit each row. Only the binding can prove
-        -- the data-dependent entry counts and sample indices.
-        SegmentedRows {} => checkSpan "segment offsets" i64 op.rows (BoundNat 2) (BoundNat 1) 1 0
-      -- Each destination gets one value per row, including the empty sum.
-      write (BoundNat 1)
+    affine : Nat -> AffineRead -> Either String ()
+    affine m v = do
+      Just n <- boundExtent env.scalar "columns" v.cols | Nothing => Right ()
+      checkSpan env (AtSlot v.inputSlot) "input" TF32 (storageSpan m n v.rowStride v.colStride v.offset)
 
 node : FnGraph -> UOpId -> Either ContractionReject UOpNode
 node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNode u fg.nodes)
@@ -155,26 +217,23 @@ node fg u = maybe (Left (RejectMissingOperand ("v" ++ show u))) Right (lookupNod
 region : FnGraph -> RegionId -> Either ContractionReject RegionNode
 region fg r = maybe (Left RejectNoContractionNest) Right (lookupRegion r fg.regions)
 
-||| Only a root parameter can name an invocation argument. An induction
-||| variable has the same instruction but a different binder.
-slotOf : FnGraph -> Ty -> OwnershipMode -> UOpNode -> Either ContractionReject Nat
-slotOf fg ty mode n = do
-  let InstParam slot usage = n.instr | _ => Left (RejectMissingOperand "parameter")
+||| Only a root parameter can name an invocation argument.
+slotOf : FnGraph -> Ty -> OwnershipMode -> UOpId -> Either ContractionReject Nat
+slotOf fg ty mode u = do
   root <- region fg fg.root
-  if n.home == fg.root && n.ty == ty && usage == mode
-     && nthList slot root.params == Just n.nodeId && nthList slot fg.params == Just (ty, mode)
+  let Just (slot, arg) = parameterAt root u | _ => Left (RejectMissingOperand "parameter")
+  if argSpec arg == (ty, mode)
     then Right slot
     else Left (RejectMissingOperand ("root parameter " ++ show slot))
 
 export
 affineBound : FnGraph -> UOpId -> Either ContractionReject AffineBound
 affineBound fg u = do
-  n <- node fg u
+  let Just n = lookupNode u fg.nodes | Nothing => BoundArg <$> slotOf fg i64 Borrow u
   case (n.ty, n.instr, n.src) of
     (TInt W64 Signed, InstConst (CBits W64 Signed raw), []) =>
       let v = interpBits W64 Signed raw in
       if v >= 0 then Right (BoundNat (cast v)) else Left (RejectMissingOperand "nonnegative bound")
-    (_, InstParam _ _, []) => BoundArg <$> slotOf fg i64 Borrow n
     _ => Left (RejectMissingOperand "constant or parameter i64 bound")
 
 constant : FnGraph -> UOpId -> Either ContractionReject Nat
@@ -205,6 +264,8 @@ binary fg ty op u = do
 ||| address expression would also accept permutations and indirect loads.
 inputMap : FnGraph -> UOpId -> UOpId -> UOpId -> Either ContractionReject (Nat, Nat, Nat)
 inputMap fg i j addr = do
+  let Nothing = rowPitch (flip lookupNode fg.nodes) i j addr
+        | Just pitch => [| (,,) (pure 0) (constant fg pitch) (pure 1) |]
   (base, offset) <- binary fg i64 AluAdd addr
   (row, col) <- binary fg i64 AluAdd base
   (x, rs) <- binary fg i64 AluMul row
@@ -245,19 +306,18 @@ counted fg parent n = do
       Right (red.extent, red.bodyId, AddAxis bits red.permission)
   let kind = case iteration of FreeAxis => RgnRangeBody; AddAxis _ _ => RgnReduceBody
   body <- region fg bodyId
-  let [iv] = body.params | _ => Left RejectNoContractionNest
-  p <- node fg iv
+  let Just iv = singleInduction body | _ => Left RejectNoContractionNest
   if n.home == parent.rgnId && body.parent == Just parent.rgnId && body.kind == kind
-     && p.ty == i64 && p.instr == InstParam 0 Borrow && p.home == bodyId
+     && null body.decls
     then Right (MkCounted iteration ext iv body)
     else Left RejectNoContractionNest
 
 readAt : FnGraph -> Ty -> UOpId -> Either ContractionReject (Nat, UOpId)
 readAt fg ty id = do
   ld <- node fg id
-  let (InstLoad LoadBorrow, [src, ix]) = (ld.instr, ld.src)
+  let (InstLoad, [src, ix]) = (ld.instr, ld.src)
         | _ => Left (RejectMissingOperand "borrowed read")
-  slot <- node fg src >>= slotOf fg (TLArray 1 ty) Borrow
+  slot <- slotOf fg (TLArray 1 ty) Borrow src
   if ld.ty == ty then Right (slot, ix)
                  else Left (RejectMissingOperand "input element type")
 
@@ -298,9 +358,9 @@ rowSource fg i col before value = case (before, col.body.stmts) of
 output : FnGraph -> UOpId -> Either ContractionReject (Nat, UOpId, UOpId)
 output fg id = do
   st <- node fg id
-  let (InstStore StoreRaw, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
+  let (InstStore, TUnit, [dst, ix, val]) = (st.instr, st.ty, st.src)
         | _ => Left RejectNoOutputStore
-  slot <- node fg dst >>= slotOf fg (TLArray 1 TF32) Unique
+  slot <- slotOf fg (TLArray 1 TF32) Unique dst
   Right (slot, ix, val)
 
 scale : FnGraph -> UOpId -> UOpId -> Either ContractionReject Bits64
@@ -332,6 +392,7 @@ rowOutputs _ _ _ _ = Left (RejectUnsupportedEpilogue "unaccounted row statements
 extractArray : FnGraph -> Either ContractionReject ArrayKernel
 extractArray fg = do
   root <- region fg fg.root
+  unless (null root.decls) (Left RejectNoContractionNest)
   let [outer] = root.stmts | _ => Left RejectNoContractionNest
   row <- node fg outer >>= counted fg root
   let FreeAxis = row.iteration | _ => Left RejectNoContractionNest
@@ -342,7 +403,7 @@ extractArray fg = do
   let (first :: following) = row.body.stmts | _ => Left RejectNoContractionNest
   head <- node fg first
   (before, inner, rest) <- case head.instr of
-    InstLoad LoadBorrow => do
+    InstLoad => do
       let (hi :: axis :: stores) = following | _ => Left RejectNoContractionNest
       loop <- node fg axis
       Right ([first, hi], loop, stores)
@@ -357,11 +418,11 @@ extractArray fg = do
       unitExit fg col.body
       src <- affineRead fg row.iv col ld
       (slot, ix, v) <- output fg st
-      (base, j) <- binary fg i64 AluAdd ix
-      (i, width) <- binary fg i64 AluMul base
+      let Just width = rowPitch (flip lookupNode fg.nodes) row.iv col.iv ix
+            | Nothing => Left RejectNoOutputStore
       stride <- affineBound fg width
       bits <- scale fg ld v
-      if i == row.iv && j == col.iv && stride == src.cols
+      if stride == src.cols
         then Right (ScaleMap src bits slot)
         else Left (RejectUnsupportedEpilogue "expected contiguous scaled map")
     AddAxis bits contract => do
@@ -379,7 +440,6 @@ extractArray fg = do
     uncovered : List UOpId -> UOpNode -> Bool
     uncovered ids n = case n.instr of
       InstConst _ => False
-      InstParam _ _ => False
       InstAlu _ => False
       InstCast _ => False
       _ => not (elem n.nodeId ids)
@@ -389,64 +449,122 @@ extractArray fg = do
 public export
 record DenseBounds where
   constructor MkDenseBounds
-  rows, cols, inner, lhsPitch, rhsPitch, outPitch : AffineBound
+  rows, cols, inner, lhsPitch : AffineBound
+  rhs : RhsStorage AffineBound
+  outPitch : AffineBound
 
-directBounds : FnGraph -> VerifiedContraction -> Either ContractionReject DenseBounds
+||| Resolve exactly the operands used by this layout. A blocked RHS
+||| carries its own width and has no leading-dimension expression.
+export
+productBounds : Applicative f => (UOpId -> f AffineBound) -> ContractionDesc -> f DenseBounds
+productBounds bound d =
+  let rhs = case d.rhsStorage of
+              RhsStrided tr pitch => RhsStrided tr <$> bound pitch
+              RhsBlockedN width => pure (RhsBlockedN width)
+  in [| MkDenseBounds (bound d.mExtent) (bound d.nExtent) (bound d.kExtent)
+                      (bound d.lhsStride) rhs (bound d.outStride) |]
+
+directBounds : FnGraph -> ContractionDesc -> Either ContractionReject DenseBounds
 directBounds fg vc = do
   let FormDenseSingle = vc.form
         | _ => Left (RejectUnsupportedEpilogue ("expected one dense product, got " ++ show vc.form))
-  let Nothing = vc.desc.rowOffSlot
+  let Nothing = vc.rowOffSlot
         | Just slot => Left (RejectUnsupportedEpilogue ("row offset in argument " ++ show slot))
-  let RhsStrided _ _ = vc.rhsStorage
-        | RhsBlockedN _ => Left (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing")
-  let bound = affineBound fg
-  [| MkDenseBounds (bound vc.mExtent) (bound vc.nExtent) (bound vc.kExtent)
-                   (bound vc.lhsStride) (bound vc.rhsStride) (bound vc.outStride) |]
+  productBounds (affineBound fg) vc
+
+||| The result and the right-hand input need not have the same width.
+||| Gate/up reads a second slice. A chunk fold writes one partial per
+||| chunk to each of four separate buffers with four-byte elements.
+public export
+data ProductColumns
+  = SameWidth
+  | SecondSlice AffineBound
+  | Partials AffineBound AffineBound ColumnRead (Maybe (Nat, Ty, ColumnRead))
 
 -- Every output row stores even when K is zero. Inputs are live only
 -- when both free axes run. A dynamic free axis can still make them empty.
-checkProduct : VerifiedContraction -> DenseBounds -> Either String ()
-checkProduct vc b = do
-  let d = vc.desc
-  checkSpan "output" d.outTy b.rows b.cols b.outPitch 1 0
-  case (b.rows, b.cols) of
-    (BoundNat (S _), BoundNat (S _)) => do
-      let (r, c) = case vc.rhsStorage of
-            RhsStrided True _ => (b.cols, b.inner)
-            _ => (b.inner, b.cols)
-      checkSpan "lhs" (reprElemTy d.lhs.repr) b.rows b.inner b.lhsPitch 1 0
-      checkSpan "rhs" (reprElemTy d.rhs.repr) r c b.rhsPitch 1 0
-    _ => Right ()
+export
+checkProduct : DomainEnv -> ContractionDesc -> DenseBounds ->
+               ProductColumns -> Either String ()
+checkProduct env d b shape = do
+  let arg = env.scalar
+  Just (S i) <- boundExtent arg "rows" b.rows | _ => Right ()
+  columns <- boundExtent arg "columns" b.cols
+  (output, extra) <- the (Either String (Maybe Nat, Nat)) $ case shape of
+    Partials count width read mask => do
+      nc <- boundExtent arg "chunks" count
+      cc <- boundValue arg width
+      case (nc, cc, columns) of
+        (Just c, Just w, Just n) => do
+          Just pad <- pure (chunkPadding (cast c) w (cast n))
+            | Nothing => Left "chunks must span the columns in signed i64"
+          let padding : ColumnRead -> Nat
+              padding LogicalColumns = 0
+              padding WholeChunks = pad
+          traverse_ (\(slot,t,r) => checkSpan env (AtSlot slot) "mask" t (n + padding r)) mask
+          Right (nc, padding read)
+        _ => Right (nc, 0)
+    _ => Right (columns, 0)
+  shift <- maybe (Right (Just 0)) arg d.rowOffSlot
+  traverse_ (\outs => checkMatrix env ResultBuffers "output" d.outTy (S i) outs b.outPitch shift (Just 0) 0) output
+  let Just (S j) = columns | _ => Right ()
+  Just (S k) <- boundExtent arg "reduction" b.inner | _ => Right ()
+  checkMatrix env (AtSlot d.lhsSlot) "lhs" d.inputTy
+              (S i) (S k) b.lhsPitch shift (Just 0) 0
+  cols <- case shape of
+    SecondSlice offset => do
+      Just off <- boundExtent arg "second slice" offset | Nothing => Right (S j)
+      Right (off + S j)
+    _ => Right (S j)
+  let port = AtSlot d.rhsSlot
+      reached : Nat
+      reached = cols + extra
+  case b.rhs of
+    RhsStrided True pitch => checkMatrix env port "rhs" d.inputTy reached (S k) pitch (Just 0) (Just 0) 0
+    RhsStrided False pitch => checkMatrix env port "rhs" d.inputTy (S k) cols pitch (Just 0) (Just 0) extra
+    RhsBlockedN width => checkSpan env port "rhs" d.inputTy (interleavedSpan reached (S k) width)
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
 public export
 data KernelForm
   = ArrayForm ArrayKernel
-  | ProductForm VerifiedContraction Bits32 (Either ContractionReject DenseBounds)
+  | ProductForm ContractionDesc Bits32 (Either ContractionReject DenseBounds)
   | OtherForm ContractionReject
 
 classify : FnGraph -> Either String KernelForm
 classify fg = case fg.regions of
   [_, _, _] => do
     let Right op = extractArray fg | Left err => Right (OtherForm err)
-    checkStorage op
+    checkStorage planning op
     Right (ArrayForm op)
   _ :: _ :: _ :: _ :: _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
     let bounds = directBounds fg vc
-    traverse_ (checkProduct vc) bounds
+    traverse_ (\b => checkProduct planning vc b SameWidth) bounds
     Right (ProductForm vc seed bounds)
   _ => Right (OtherForm RejectNoContractionNest)
+
+-- Identify each product read and write by its real entry slot. The matcher
+-- checks element types and auxiliary stores. Distinct slots may still name
+-- the same backing, so binding must establish physical separation.
+portModes : FnGraph -> KernelForm -> Bool
+portModes fg (ProductForm d _ _) =
+  let ps = fg.params
+      mode : Nat -> Maybe OwnershipMode
+      mode i = map snd (nthList i ps)
+  in mode d.outBufSlot == Just Unique && mode d.lhsSlot == Just Borrow && mode d.rhsSlot == Just Borrow
+portModes _ _ = True
 
 ||| The graph, its classification and the target come from the same plan.
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : ArrayProgram -> FnGraph -> KernelForm -> VerifiedKernel
+  MkVerifiedKernel : ArrayProgram UOp.ExtSym.noImports -> (fg : FnGraph) -> (form : KernelForm) ->
+                     (0 owned : portModes fg form = True) -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
-kernelTarget (MkVerifiedKernel plan _ _) = arrayTarget plan
+kernelTarget (MkVerifiedKernel plan _ _ _) = arrayTarget plan
 
 export
 isTpuKernel : VerifiedKernel -> Bool
@@ -456,18 +574,18 @@ isTpuKernel kernel =
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel _ fg _) = fg
+(.graph) (MkVerifiedKernel _ fg _ _) = fg
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (MkVerifiedKernel _ _ form) = form
+kernelForm (MkVerifiedKernel _ _ form _) = form
 
 ||| Array builders supply one closed entry with an external buffer ABI.
 ||| Preserve every parameter and classify the selected graph once.
 export
 verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
 verifyKernel target fg = do
-  Right plan <- pure (prepareArrays target (MkUIRModule fg.fnName [] [fg]))
+  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [] [fg]))
     | Left err => Left (fg.fnName ++ ": " ++ show err)
   let [entry] = (arrayModule plan).fns
     | _ => Left (fg.fnName ++ ": device entry must be closed after planning")
@@ -476,9 +594,12 @@ verifyKernel target fg = do
     else Right ()
   -- The caller owns all backing storage. An entry can write through an
   -- exclusive view but cannot consume a managed value or return a buffer.
-  if isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params
-    then MkVerifiedKernel plan entry <$> classify entry
-    else Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers")
+  unless (isFnGpuAdmissible entry && isGpuScalarTy entry.retTy && all external entry.params)
+    (Left (fg.fnName ++ ": array kernel requires scalar values and caller-owned buffers"))
+  form <- classify entry
+  let IsTrue owned = decideBool (portModes entry form)
+        | IsFalse _ => Left (fg.fnName ++ ": product requires borrowed inputs and a unique output")
+  Right (MkVerifiedKernel plan entry form owned)
   where
     external : (Ty, OwnershipMode) -> Bool
     external (t, Owned) = isGpuScalarTy t

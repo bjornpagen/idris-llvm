@@ -15,7 +15,6 @@ module UOp.Pass.SoAUnbox
 import Linear.ST
 import UOp.Arena
 import UOp.Types
-import UOp.Wire
 import public UOp.Pass.SoAUnboxTypes
 import public UOp.Pass.SoAUnboxPlan
 import public UOp.Pass.SoAUnboxApply

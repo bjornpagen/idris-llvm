@@ -15,33 +15,20 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
-import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Types
 
 %hide Prelude.(>>)
 %default total
 
 -- 1. Layout Size/Alignment, Type Facts, and Function Attribute Builders
-
-public export
-tyLayoutSizeAlign : LayoutTable -> Ty -> SizeAlign
-tyLayoutSizeAlign = layoutTySizeAlign
-
-public export
-tyLayoutSize : LayoutTable -> Ty -> Nat
-tyLayoutSize = layoutTySize
-
-public export
-tyLayoutAlign : LayoutTable -> Ty -> Align
-tyLayoutAlign = layoutTyAlign
 
 public export
 record PtrFacts where
@@ -57,27 +44,14 @@ record IntRange where
   hi   : Integer
 
 public export
-isObjectArrayTy : Ty -> Bool
-isObjectArrayTy (TIOArray el)  = isManagedTy el
-isObjectArrayTy (TArray _ el)  = isManagedTy el
-isObjectArrayTy (TLArray _ el) = isManagedTy el
-isObjectArrayTy _              = False
-
-public export
-arrayHeaderBytes : Ty -> Nat
-arrayHeaderBytes (TIOArray _) = 16
-arrayHeaderBytes ty           = if isObjectArrayTy ty then 16 else 8
-
-public export
 ptrFactsFor : LayoutTable -> Ty -> PtrFacts
 ptrFactsFor lays ty = case ty of
   TStr         => MkPtrFacts True 8 24
-  TMemo _      => MkPtrFacts True 8 24
-  TBuffer      => MkPtrFacts True 8 8
-  TIOArray _   => MkPtrFacts True 8 16
-  TIORef el    => MkPtrFacts True 8 (8 + tyLayoutSize lays el)
-  TArray _ el  => MkPtrFacts True (max (alignBytes (tyLayoutAlign lays el)) 1) 0
-  TLArray _ el => MkPtrFacts True (max (alignBytes (tyLayoutAlign lays el)) 1) 0
+  TBuffer      => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
+  TIOArray _   => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
+  TIORef el    => MkPtrFacts True wordBytes (refBytes (slotLayout lays el))
+  TArray _ el  => MkPtrFacts True (slotAlign (slotLayout lays el)) 0
+  TLArray _ el => MkPtrFacts True (slotAlign (slotLayout lays el)) 0
   TReuseTok    => MkPtrFacts False 8 0
   TSum sid => case findSum sid lays of
     Just si => case si.repr of
@@ -97,7 +71,7 @@ intRangeFor _    TChar      = Just (MkIntRange 32 0x110000)
 intRangeFor lays (TSum sid) = case findSum sid lays of
   Just si => case si.repr of
     SLPureEnum nc =>
-      let bw  : Nat = if nc <= 256 then 8 else 16
+      let bw  : Nat = enumBits nc
           lim : Nat = if bw == 8 then 256 else 65536
       in if nc > 0 && nc < lim then Just (MkIntRange bw (cast nc)) else Nothing
     _ => Nothing
@@ -108,14 +82,15 @@ public export
 fmtAttrs : List (Maybe String) -> String
 fmtAttrs = fastJoinBy " " . catMaybes
 
+-- Layout justifies facts about the value. A linear use or the absence
+-- of frees proves nothing about other pointers into its storage.
 public export
-paramAttrsForTy : LayoutTable -> Ty -> Bool -> String
-paramAttrsForTy lays ty addNoAlias = case llvmTy lays ty of
+valueAttrs : LayoutTable -> Ty -> String
+valueAttrs lays ty = case llvmTy lays ty of
   LPtr =>
     let pf = ptrFactsFor lays ty
     in fmtAttrs
-         [ if addNoAlias && pf.nonNull then Just "noalias" else Nothing
-         , if pf.nonNull then Just "nonnull" else Nothing
+         [ if pf.nonNull then Just "nonnull" else Nothing
          , if pf.align > 1 then Just ("align " ++ show pf.align) else Nothing
          , if pf.derefBytes > 0 then Just ("dereferenceable(" ++ show pf.derefBytes ++ ")") else Nothing
          ]
@@ -123,10 +98,6 @@ paramAttrsForTy lays ty addNoAlias = case llvmTy lays ty of
     Just rg => if rg.bits == bw then "range(i" ++ show bw ++ " 0, " ++ show rg.hi ++ ")" else ""
     Nothing => ""
   _ => ""
-
-public export
-retAttrsForTy : LayoutTable -> Ty -> String
-retAttrsForTy lays ty = paramAttrsForTy lays ty False
 
 public export
 cellArgAttrs : Nat -> String
@@ -157,52 +128,38 @@ fnIsNoFree fg = go fg.nodes True
   where
     go : List UOpNode -> Bool -> (Bool, Bool)
     go [] ns = (True, ns)
-    go (nd :: rest) ns = case nd.op of
-      OpDrop      => (False, False)
-      OpReset     => (False, False)
-      OpReuse     => (False, False)
-      OpCall      => (False, False)
-      OpTailCall  => (False, False)
-      OpMemoForce => (False, False)
-      OpWait      => (False, False)
-      OpApply     => (False, False)
-      OpBarrier   => go rest False
-      OpExtCall   => case nd.arg of
-        ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-          Nothing => (False, False)
-          Just bs =>
-            let s = builtinExtSym bs
-            in if s.mem == MemWrite then (False, False)
-               else go rest (ns && effectsToBits s.effects == 0)
-        _ => (False, False)
+    go (nd :: rest) ns = case nd.instr of
+      InstDrop _        => (False, False)
+      InstStore         => (False, False)
+      InstReset _       => (False, False)
+      InstReuse _ _ _   => (False, False)
+      InstCall _      => (False, False)
+      InstTailCall _  => (False, False)
+      InstApply         => (False, False)
+      InstBarrier _     => go rest False
+      InstExtCall (RustCall _) => (False, False)
+      InstExtCall (BuiltinCall bs) =>
+        let s = builtinExtSym bs in
+          if s.mem == MemWrite then (False, False)
+          else go rest (ns && effectsToBits s.effects == 0)
       _ => go rest ns
 
-||| True iff `fg` is provably free of non-terminating loops, calls, memo forces,
-||| waits, or diverging/waiting extcalls (soundly licenses LLVM `mustprogress`).
-public export
-fnIsMustProgress : FnGraph -> Bool
-fnIsMustProgress fg = all nodeTerminates fg.nodes
-  where
-    nodeTerminates : UOpNode -> Bool
-    nodeTerminates nd = case nd.op of
-      OpLoop      => False
-      OpCall      => False
-      OpTailCall  => False
-      OpMemoForce => False
-      OpWait      => False
-      OpApply     => False
-      OpExtCall   => case nd.arg of
-        ArgExtSym sid nm => case resolveBuiltinSym sid nm of
-          Nothing => False
-          Just bs =>
-            let eff = (builtinExtSym bs).effects
-            in not (eff.diverge || eff.wait)
-        _ => False
-      _ => True
+-- A declaration cannot diverge. Executable backedges need a separate
+-- progress argument even if every individual action terminates.
+export
+localProgress : UOpNode -> Bool
+localProgress n = case n.instr of
+  InstCall _ => False
+  InstTailCall _ => False
+  InstExtCall (RustCall _) => False
+  InstExtCall (BuiltinCall bs) =>
+    let eff = (builtinExtSym bs).effects in not (eff.diverge || eff.wait)
+  _ => n.op /= OpApply
 
 public export
-isKernelFn : FnGraph -> Bool
-isKernelFn fg = any (\nd => hasNodeFlag nd.flags nfGpuKernel) fg.nodes
+fnIsMustProgress : FnGraph -> Bool
+fnIsMustProgress fg = all localProgress fg.nodes &&
+  (not (any (\n => n.op == OpJump) fg.nodes) || acyclicTransfers fg)
 
 pow2Int : Nat -> Integer
 pow2Int Z     = 1
@@ -234,9 +191,9 @@ gep8Signed ctx p off = do
   pure (mkReg lPtr r)
 
 public export
-emitElemPtr : EmitCtx s -> LlvmVal -> LlvmVal -> Nat -> Nat -> ST s LlvmVal
-emitElemPtr ctx base idx eb hdr = do
-  let stepTy = if max eb 1 == 1 then lI8 else LArray (max eb 1) lI8
+emitElemPtr : EmitCtx s -> LlvmVal -> LlvmVal -> SlotLayout -> Nat -> ST s LlvmVal
+emitElemPtr ctx base idx slot hdr = do
+  let stepTy = if slot.slotStride == 1 then lI8 else LArray slot.slotStride lI8
   b <- gep8 ctx base hdr
   r <- freshReg ctx "ep"
   emitLine ctx (r ++ " = getelementptr inbounds " ++ showLlvmTy stepTy ++ ", ptr " ++ b.repr ++ ", " ++ showTypedVal idx)
@@ -361,7 +318,7 @@ emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctor
   [cl] => onCtor cl
   pCtors => do
     tag <- loadCtorTag ctx cell si
-    armList <- Types.mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
+    armList <- mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
     emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
     forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
 
@@ -455,43 +412,42 @@ runtimeAttrs tp ref ty rest =
        else rest
 
 export
-emitCallText : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
-emitCallText ctx tp cc rt ret ref args =
-  let rhs = tp ++ "call " ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
+emitCallText : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> String -> List String -> ST s LlvmVal
+emitCallText ctx transfer cc rt ret ref args =
+  let verb = case transfer of
+               ReplaceFrame => "musttail call "
+               RetainFrame => "call "
+      rhs = verb ++ targetCC ctx.mod.opts cc ++ ret ++ " " ++ ref
             ++ "(" ++ fastJoinBy ", " args ++ ")"
   in case rt of
     LVoid => do emitLine ctx rhs; pure unitVal
     _     => do r <- freshReg ctx "c"; emitLine ctx (r ++ " = " ++ rhs); pure (mkReg rt r)
 
 public export
-emitCallCore : EmitCtx s -> String -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallCore ctx tp cc rt ref args =
+emitCallCore : EmitCtx s -> Transfer -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
+emitCallCore ctx transfer cc rt ref args =
   let attrs = runtimeAttrs ctx.mod.opts.target ref
-  in emitCallText ctx tp cc rt (attrs rt (showLlvmTy rt)) ref
+  in emitCallText ctx transfer cc rt (attrs rt (showLlvmTy rt)) ref
        (map (\v => showLlvmTy v.ty ++ " " ++ attrs v.ty v.repr) args)
 
 public export
 emitCall : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCall ctx cc rt nm = emitCallCore ctx "" cc rt (llvmGlobalRef nm)
+emitCall ctx cc rt nm = emitCallCore ctx RetainFrame cc rt (llvmGlobalRef nm)
 
 public export
 emitCallRef : EmitCtx s -> CallConv -> LlvmTy -> String -> List LlvmVal -> ST s LlvmVal
-emitCallRef ctx cc rt ref = emitCallCore ctx "" cc rt ref
-
-public export
-emitIndirectCall : EmitCtx s -> CallConv -> LlvmTy -> LlvmVal -> List LlvmVal -> ST s LlvmVal
-emitIndirectCall ctx cc rt fp = emitCallCore ctx "" cc rt fp.repr
+emitCallRef ctx cc rt ref = emitCallCore ctx RetainFrame cc rt ref
 
 public export
 emitMustTailVoid : EmitCtx s -> String -> List LlvmVal -> ST s ()
 emitMustTailVoid ctx nm args = do
-  _ <- emitCallCore ctx "musttail " CCTail lVoid (llvmGlobalRef nm) args
+  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid (llvmGlobalRef nm) args
   emitRetVoid ctx
 
 public export
 emitMustTailIndirectVoid : EmitCtx s -> LlvmVal -> List LlvmVal -> ST s ()
 emitMustTailIndirectVoid ctx fp args = do
-  _ <- emitCallCore ctx "musttail " CCTail lVoid fp.repr args
+  _ <- emitCallCore ctx ReplaceFrame CCTail lVoid fp.repr args
   emitRetVoid ctx
 
 public export
@@ -643,26 +599,10 @@ rtStrLen mod = declStrLenRt mod "idris_rt_str_length"
 
 -- 5. Static Constant Pools (Strings, Texts, BigInts, Atoms, Static Cells)
 
-encodeUtf8Char : Char -> List Bits8
-encodeUtf8Char c =
-  let cp = the Bits32 (cast (ord c))
-  in if cp <= 0x7F then [cast cp]
-     else if cp <= 0x7FF then [cast (0xC0 .|. shiftR cp 6), cast (0x80 .|. (cp .&. 0x3F))]
-     else if cp <= 0xFFFF then [cast (0xE0 .|. shiftR cp 12), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
-     else [cast (0xF0 .|. shiftR cp 18), cast (0x80 .|. (shiftR cp 12 .&. 0x3F)), cast (0x80 .|. (shiftR cp 6 .&. 0x3F)), cast (0x80 .|. (cp .&. 0x3F))]
-
-public export
-utf8Bytes : String -> List Bits8
-utf8Bytes = concatMap encodeUtf8Char . unpack
-
 public export
 formatLlvmBytes : List Bits8 -> String
 formatLlvmBytes [] = "zeroinitializer"
-formatLlvmBytes bs =
-  "c\"" ++ pack (concatMap (\b =>
-    if b >= 0x20 && b < 0x7F && b /= 0x22 && b /= 0x5C
-      then [chr (cast b)]
-      else ['\\', hexNibble (shiftR b 4), hexNibble (b .&. 15)]) bs) ++ "\""
+formatLlvmBytes bs = "c\"" ++ escapeBytes bs ++ "\""
 
 public export
 staticHeaderConst : Nat -> String
@@ -729,31 +669,41 @@ emitBigIntConst mod v =
                      ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show sc ++ ", " ++ lt ++ " " ++ la ++ " }, align 8")
       pure (mkConst lI64 ("ptrtoint (ptr " ++ llvmGlobalRef gv ++ " to i64)"))
 
+-- Nullary cases and payloads share one constructor numbering. Only
+-- header-backed atoms need a distinct global for their address.
 public export
-emitAtomConstant : ModCtx s -> Nat -> Nat -> ST s LlvmVal
-emitAtomConstant mod sumId ctorId = do
-  msi <- lookupSum mod sumId
-  case msi of
-    Nothing => pure nullPtr
-    Just si => case si.repr of
-      SLZeroWord     => pure (mkConstInt 8 0)
-      SLPureEnum nc  => pure (mkConstInt (if nc <= 256 then 8 else 16) (cast (fromMaybe 0 (nicheValueForAtom si ctorId))))
-      SLPtrNiche _ _ _ => case nicheValueForAtom si ctorId of
-        Just nv => pure (if nv == 0 then nullPtr else mkConst lPtr ("inttoptr (i64 " ++ show nv ++ " to ptr)"))
-        Nothing => pure nullPtr
-      _ => do
-        mInner <- lookupNatMap mod.atomPool sumId
-        inner <- case mInner of
-                   Just t  => pure t
-                   Nothing => do t <- newSTNatMap 4; insertNatMap mod.atomPool sumId t; pure t
-        mGv <- lookupNatMap inner ctorId
-        case mGv of
-          Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
-          Nothing => do
-            let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
-            addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
-            insertNatMap inner ctorId gv
-            pure (mkConst lPtr (llvmGlobalRef gv))
+atomConstant : EmitCtx s -> SumLayoutInfo -> CtorLayout -> ST s LlvmVal
+atomConstant ctx si cl = do
+  let mod = ctx.mod
+      sumId = si.sumId
+      ctorId = cl.ctorId
+  case si.repr of
+    SLZeroWord => pure unitVal
+    SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
+    SLPtrNiche _ _ => pure (if ctorId == 0 then nullPtr
+                             else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
+    SLSingle => failEmitVal ctx "payload constructor used as atom"
+    SLTagged => do
+      mInner <- lookupSumEntry mod.atomPool sumId
+      inner <- case mInner of
+                 Just t  => pure t
+                 Nothing => do t <- newSTNatMap 4; putSumEntry mod.atomPool sumId t; pure t
+      mGv <- lookupNatMap inner ctorId
+      case mGv of
+        Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
+        Nothing => do
+          let gv = "__idris_atom_s" ++ show sumId ++ "_c" ++ show ctorId
+          addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant " ++ staticHeaderConst ctorId ++ ", align 8")
+          insertNatMap inner ctorId gv
+          pure (mkConst lPtr (llvmGlobalRef gv))
+
+public export
+emitAtomConstant : EmitCtx s -> Nat -> Nat -> ST s LlvmVal
+emitAtomConstant ctx sid cid = do
+  let Just si = findSum sid ctx.mod.layouts | _ => failEmitVal ctx "missing atom sum"
+  Just cl <- pure (findCtor cid si) | _ => failEmitVal ctx "missing atom constructor"
+  True <- pure (ctorIsAtom cl) | False => failEmitVal ctx "atom has fields"
+  atomConstant ctx si cl
 
 public export
 emitStaticCellConstant : ModCtx s -> CtorLayout -> List LlvmVal -> ST s LlvmVal

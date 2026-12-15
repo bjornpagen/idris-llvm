@@ -5,7 +5,6 @@
 ||| Additional live values travel unchanged along its tail edges.
 module UOp.Pass.DirectResult
 
-import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
@@ -16,12 +15,16 @@ import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
+import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
+import UOp.Pass.Layout
+import UOp.Pass.ExpandReuse
+import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
+import UOp.Pass.Tail
 import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 
 %default total
 
@@ -38,17 +41,17 @@ record Producer where
   sid : Nat
   exits : List Exit
 
--- An exit transfers precisely the references the constructor would own.
--- A static value, an already shared result, or a reuse token cannot do so.
+-- A nullary exit selects a continuation without transferring a cell.
+-- A payload exit must own the fields at the very end of its activation.
 producer : FnGraph -> Maybe Producer
 producer g = do
   TSum sid <- pure g.retTy | _ => Nothing
   -- A fixed borrow may keep an owner live until after the call. Only
   -- inferred borrows are recomputed against every new tail edge.
-  guard (all (\(_, mode) => mode /= Borrow) g.params)
+  args <- g.rootArgs
+  guard (all (\a => a.argMode /= Borrow) args)
   guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) g.regions)
-  let backs = filter (\n => n.op == OpTailCall) g.nodes
-  guard (not (null backs) && all recur backs)
+  guard (all returnsHere g.nodes)
   let nm = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
   es <- traverse (exit nm sid) (filter (\n => n.op == OpReturn) g.nodes)
   guard (not (null es))
@@ -56,23 +59,29 @@ producer g = do
   guard (all (\n => n.op == OpReturn || all (\v => not (elem v cs)) n.src) g.nodes)
   pure (Produces g sid es)
   where
-    recur : UOpNode -> Bool
-    recur n = case n.instr of
-      InstTailCall _ name => name == g.fnName
-      _ => False
+    returnsHere : UOpNode -> Bool
+    returnsHere n = case n.instr of
+      InstTailCall name => name == g.fnName
+      InstCall name => name /= g.fnName
+      _ => True
     exit : SM.SortedMap UOpId UOpNode -> Nat -> UOpNode -> Maybe Exit
     exit nm sid ret = do
       [v] <- pure ret.src | _ => Nothing
       con <- SM.lookup v nm
-      InstCon s cid 0 <- pure con.instr | _ => Nothing
-      guard (s == sid && con.flags == 0 && con.home == ret.home && not (null con.src))
-      r <- lookupRegion ret.home g.regions
-      guard (r.term == ret.nodeId && take 1 (reverse r.stmts) == [v])
-      pure (Returns cid v ret.nodeId con.src)
+      case con.instr of
+        InstConst (CAtom s cid) => do
+          guard (s == sid)
+          pure (Returns cid v ret.nodeId [])
+        InstCon s cid FreshCell => do
+          guard (s == sid && con.home == ret.home && not (null con.src))
+          r <- lookupRegion ret.home g.regions
+          guard (r.term == ret.nodeId && take 1 (reverse r.stmts) == [v])
+          pure (Returns cid v ret.nodeId con.src)
+        _ => Nothing
 
 -- The continuation of each constructor consists of a straight-line block.
 -- Its projections bind fields by position, independently of projection order.
-record Continuation where
+record ExitBody where
   constructor Resume
   result : Exit
   binders : List (UOpId, UOpId)
@@ -85,76 +94,79 @@ record Transfer where
   site : UOpNode
   start : FnGraph
   worker : Producer
-  captures : List UOpNode
-  branches : List Continuation
+  captures : List (UOpId, Ty)
+  literals : List UOpNode
+  branches : List ExitBody
 
 simpleEnd : UOpNode -> Bool
 simpleEnd n = case n.instr of
   InstReturn => True
-  InstTailCall _ _ => True
+  InstTailCall _ => True
   InstCrash _ _ => True
   _ => False
 
-continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe Continuation
+continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe ExitBody
 continuation sid call e ns ss t = do
   end <- lookupNode t ns
   guard (simpleEnd end && all (null . childRegionsOfNode) ns)
   let (fields, code) = partition (\n => elem call n.src) ns
-  bs <- traverse bindField fields
-  let slots = mapMaybe (\n => case n.instr of
-                    InstField _ _ i => Just i
-                    _ => Nothing) fields
-  guard (length slots == length e.fields && length (nub slots) == length slots)
+  -- Bind every occurrence to its original value. Absent fields have
+  -- already executed. Repeated fields share the definition and will
+  -- acquire individual credits in the same pass as any other use.
+  bs <- traverse (bindField (slotsOf e.fields)) fields
   pure (Resume e bs code (filter (\u => not (elem u (map fst bs))) ss) t)
   where
-    bindField : UOpNode -> Maybe (UOpId, UOpId)
-    bindField n = do
+    bindField : Slots UOpId -> UOpNode -> Maybe (UOpId, UOpId)
+    bindField slots n = do
       InstField s c i <- pure n.instr | _ => Nothing
       guard (s == sid && c == e.ctor && n.src == [call])
-      v <- nthList i e.fields
+      v <- slotAt i slots
       pure (n.nodeId, v)
 
 -- Every live branch must be matched by exactly one producer exit. Sharing
 -- branch bodies would require cloning code or inventing missing fields.
-caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List Continuation)
+caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List ExitBody)
 caseArms g root p call tag = do
   tagNd <- lookupNode tag g.nodes
   guard (tagNd.instr == InstTag && tagNd.src == [call])
   sw <- lookupNode root.term g.nodes
   InstSwitch as def <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag] && all (\n => n.nodeId == root.term || not (elem tag n.src)) g.nodes)
-  let targets = map (\e => lookupSwitchArm as def (cast e.ctor)) p.exits
+  let targets = map (\e => dispatch (cast e.ctor) as def) p.exits
   guard (length (nub targets) == length targets && S (length targets) == length g.regions)
   traverse arm (zip p.exits targets)
   where
-    arm : (Exit, RegionId) -> Maybe Continuation
+    arm : (Exit, RegionId) -> Maybe ExitBody
     arm (e, r) = do
       rn <- lookupRegion r g.regions
-      guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.params)
+      guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.args)
       continuation p.sid call e (filter (\n => n.home == r) g.nodes) rn.stmts rn.term
 
 -- A static field crossing the cut must remain a literal in the worker.
 -- Carrying its address as a parameter would break the enclosing constant.
-captureClosure : FnGraph -> List UOpNode -> List UOpId -> List UOpId -> List UOpNode
-captureClosure g kept pre used = runST (\s => do
-  needed <- newSTBitSet {s} (maxNodeCapI g.nodes)
+captureClosure : FnGraph -> RegionNode -> List UOpNode -> List UOpId -> List UOpId ->
+                 (List (UOpId, Ty), List UOpNode)
+captureClosure g root kept pre used = runST (\s => do
+  needed <- newSTBitSet {s} (definitionCapacity g)
   _ <- forEachST used (setBitST needed)
   defs <- loadNodeTblST kept
   cells <- staticDependencies (lookupST defs) needed pre
   _ <- forEachST cells (clearBitST needed . (.nodeId))
+  inputs <- filterListST (testBitST needed . argId) root.args
   values <- filterListST (testBitST needed . (.nodeId)) kept
-  pure (values ++ cells))
+  let (lits, rest) = partition isImmortalVal values
+  pure (map (\a => (a.argId, a.argTy)) inputs ++ map (\n => (n.nodeId,n.ty)) rest, lits ++ cells))
 
 -- Only closed root suffixes move. Everything evaluated before the call
 -- stays in the caller, including strict computations whose results die.
 plan : FnGraph -> UOpNode -> Producer -> Maybe Transfer
 plan g call p = do
   root <- fastRootRegion g
+  guard (null root.decls)
   let (pre, suffix) = break (== call.nodeId) root.stmts
   (_ :: post) <- pure suffix | _ => Nothing
-  let keep = root.params ++ pre
-      kept = filter (\n => n.home == g.root && (elem n.nodeId keep || n.op == OpConst)) g.nodes
-      ids = map (.nodeId) kept
+  let kept = filter (\n => n.home == g.root && (elem n.nodeId pre || (n.op == OpConst && isImmortalVal n))) g.nodes
+      ids = root.params ++ map (.nodeId) kept
   guard (all (\n => null (childRegionsOfNode n) && all (\u => elem u ids) n.src) kept
          && all (\u => elem u ids) call.src)
   let later = filter (\n => n.home == g.root && n.nodeId /= call.nodeId && not (elem n.nodeId ids)) g.nodes
@@ -165,9 +177,9 @@ plan g call p = do
       caseArms g root p call.nodeId tag
     _ => Nothing
   let used = concatMap (\k => concatMap (.src) k.code) ks
-      env = captureClosure g kept pre used
+      (env, lits) = captureClosure g root kept pre used
       start = { nodes := kept, regions := [{ stmts := pre, term := call.nodeId } root] } g
-  pure (Connect call start p env ks)
+  pure (Connect call start p env lits ks)
 
 -- The only outputs of a successful plan are a tail transfer and the
 -- worker's branch bodies. The intermediate result has no value slot.
@@ -175,54 +187,52 @@ lower : Transfer -> Either String (FnGraph, FnGraph)
 lower tr = do
   let g = tr.worker.body
   Just root <- pure (fastRootRegion g) | Nothing => Left g.fnName
-  let (lits, rest) = partition isImmortalVal tr.captures
-      stable = filter (\(v, _) => any (\n => v == n.nodeId) rest)
-                 (mapMaybe (invariant g) (zip [0 .. length root.params] (zip tr.site.src root.params)))
-      carry = filter (\n => isNothing (lookupAssoc n.nodeId stable)) rest
-      base = maxNodeCapI g.nodes
-      arity = length g.params
-      args = map (.nodeId) carry
-      caps = zip [0 .. length args] carry
-      params = map (\(i, n) => (mkParamNode (base + i) n.ty g.root (arity + i) Owned).node) caps
-      extras = map (.nodeId) params
+  let steps = mapMaybe (\n => if n.op == OpTailCall then Just (slotsOf n.src) else Nothing) g.nodes
+      stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
+                 (mapMaybe (invariant steps) (zip [0 .. length root.args] (zip tr.site.src root.args)))
+      carry = filter (\(u, _) => isNothing (lookupAssoc u stable)) tr.captures
+      base = definitionCapacity g
+      args = map fst carry
+      params = map (\(i, (_, t)) => MkBlockArg (base + i) t Owned) (zip [0 .. length args] carry)
+      extras = map argId params
       offset = base + length params
-      constants = map (\n => { nodeId $= (offset +), home := g.root, src $= map (offset +) } n) lits
+      constants = map (\n => relabelNode (offset + n.nodeId) g.root n (remapSrc (offset +) n.src)) tr.literals
       cells = map (.nodeId) (filter (\n => n.op == OpCon) constants)
-      moved = map (.nodeId) lits ++ concatMap (\k => map (.nodeId) k.code) tr.branches
+      moved = map (.nodeId) tr.literals ++ concatMap (\k => map (.nodeId) k.code) tr.branches
       ren = stable ++ zip args extras ++ map (\u => (u, offset + u)) moved
       removed = concatMap (\k => [k.result.cell, k.result.term]) tr.branches
       keep = filter (\n => not (elem n.nodeId removed)) g.nodes
-      recur = \n => if n.op == OpTailCall then { src $= (++ extras) } n else n
+      recur = \n => case n.instr of
+        InstTailCall name => (mkTermNode n.nodeId n.home (n.src ++ extras) (InstTailCall name)).node
+        _ => n
       fixRegion = \r => case find (\k => k.result.term == r.term) tr.branches of
-        Just k => { stmts := filter (/= k.result.cell) r.stmts ++ map (offset +) k.stmts,
-                    term := offset + k.term } r
+        Just k => let start = retainBindings r (filter (/= k.result.cell) r.stmts) in
+                  { stmts $= (++ map (offset +) k.stmts), term := offset + k.term } start
         Nothing => r
       bind : RegionNode -> RegionNode
-      bind = \r => if r.rgnId == g.root then { params $= (++ extras), stmts $= (cells ++) } r else r
+      bind = \r => if r.rgnId == g.root
+                      then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
       err = tr.start.fnName ++ " -> " ++ g.fnName
-  InstCall idx nm <- pure tr.site.instr | _ => Left err
-  let jump = (mkTermNode tr.site.nodeId 0 TUnit tr.start.root (tr.site.src ++ args) (InstTailCall idx nm)).node
+  InstCall nm <- pure tr.site.instr | _ => Left err
+  let jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall nm)).node
   blocks <- traverse (move g err ren offset) tr.branches
-  let worker = { params $= (++ map (\n => (n.ty, Owned)) carry), retTy := tr.start.retTy,
-                 nodes := map recur keep ++ params ++ constants ++ concat blocks, regions := map (bind . fixRegion) g.regions } g
+  let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
+                 regions := map (bind . fixRegion) g.regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
   where
-    invariant : FnGraph -> (Nat, (UOpId, UOpId)) -> Maybe (UOpId, UOpId)
-    invariant g (i, (v, param)) = do
-      (ty, mode) <- nthList i g.params
-      guard (mode /= Unique && not (isStrictlyLinearTy ty))
-      guard (all (\n => n.op /= OpTailCall || nthList i n.src == Just param) g.nodes)
-      pure (v, param)
+    invariant : List (Slots UOpId) -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
+    invariant steps (i, (v, param)) = do
+      guard (param.argMode /= Unique && not (isStrictlyLinearTy param.argTy))
+      guard (all (\xs => slotAt i xs == Just param.argId) steps)
+      pure (v, param.argId)
 
-    move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> Continuation -> Either String (List UOpNode)
+    move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> ExitBody -> Either String (List UOpNode)
     move g err ren off k = do
       Just ret <- pure (lookupNode k.result.term g.nodes) | Nothing => Left err
       let names = SM.fromList (k.binders ++ ren)
       traverse (\n => do
-        Just ss <- pure (traverse (\u => SM.lookup u names) n.src) | Nothing => Left err
-        Just x <- pure (rebuildNodeChecked (off + n.nodeId) n.flags n.ty ret.home ss n.instr)
-          | Nothing => Left err
-        pure x) k.code
+        Just ss <- pure (remapSrcM (\u => SM.lookup u names) n.src) | Nothing => Left err
+        pure (relabelNode (off + n.nodeId) ret.home n ss)) k.code
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.
@@ -240,25 +250,45 @@ allocates : Nat -> UOpNode -> Bool
 allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse) && not (isImmortalVal n)
 
 export
-checkDirectReturns : DirectReturns -> UIRModule -> Either String ()
-checkDirectReturns (CheckedReturns promised) m =
+checkDirectReturns : DirectReturns -> (m : UIRModule) -> FrameLoans table originalGraph credits m ->
+                     Either String ()
+checkDirectReturns (CheckedReturns promised) m loans =
   if null promised then Right () else do
-    reached <- foldlM (\acc, f => foldlM (edge f.fnName) acc f.nodes) SM.empty m.fns
     let seen = foldl collect SM.empty m.fns
+        entries = foldl (entry seen) SM.empty (activations loans)
+    reached <- runST (\s => do
+      incoming <- newSTRef {s} (Right SM.empty)
+      forEachST m.fns (\f => forEachCallST f (\callee, tail =>
+        modifySTRef incoming (\state => state >>= visit entries f.fnName callee tail)))
+      readSTRef incoming)
     traverse_ (check seen reached) (SM.toList promised)
   where
-    edge : String -> SM.SortedMap String () -> UOpNode -> Either String (SM.SortedMap String ())
-    edge owner acc n = case n.arg of
-      ArgCall _ callee => do
-        Just law <- pure (SM.lookup callee promised) | Nothing => Right acc
-        let recordEdge = if owner == callee then acc else SM.insert callee () acc
-        case law of
-          ObserveAs _ _ => Right recordEdge
+    -- A framed recursive family has two real entry points. Recover
+    -- the internal one from the verified sentinel and its actual call.
+    -- The wrapper's own hop never witnesses an incoming observation.
+    entry : SM.SortedMap String FnGraph -> SM.SortedMap String String -> Activation ->
+            SM.SortedMap String String
+    entry seen entries a = case a.continuation of
+      Sentinel => fromMaybe entries $ do
+        ObserveAs _ ScalarWorker <- SM.lookup a.caller promised | _ => Nothing
+        wrapper <- SM.lookup a.caller seen
+        site <- lookupNode a.site wrapper.nodes
+        InstCall target <- pure site.instr | _ => Nothing
+        pure (SM.insert target a.caller entries)
+      _ => entries
+
+    visit : SM.SortedMap String String -> String -> String -> Bool -> SM.SortedMap String () ->
+            Either String (SM.SortedMap String ())
+    visit entries owner callee tail acc = case SM.lookup callee promised of
+      Nothing => Right $ case SM.lookup callee entries of
+        Just outer => if tail && owner /= outer && owner /= callee then SM.insert outer () acc else acc
+        Nothing => acc
+      Just law =>
+        let next = if owner == callee then acc else SM.insert callee () acc
+        in case law of
+          ObserveAs _ _ => Right next
           TransferFields _ =>
-            if n.op /= OpTailCall || (n.flags .&. nfMustTailBit) == 0
-              then Left (owner ++ " lost its tail transfer to " ++ callee)
-              else Right recordEdge
-      _ => Right acc
+            if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
 
     collect : SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
     collect fs g = if isJust (SM.lookup g.fnName promised) then SM.insert g.fnName g fs else fs
@@ -273,7 +303,7 @@ checkDirectReturns (CheckedReturns promised) m =
           case form of
             ScalarWorker => Right ()
             ClosedLoop =>
-              if any (\n => elem n.op [OpFrameOp, OpCall, OpTailCall, OpExtCall, OpCon, OpReuse]) g.nodes
+              if not (isClosedLoop g)
                 then Left (name ++ " lost its closed scalar loop after frame lowering")
                 else Right ()
         TransferFields sid =>
@@ -286,40 +316,42 @@ record Changes where
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String ReturnLaw
 
-routeDirect : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
-routeDirect tenv demands = do
+routeDirect : Demands -> Either String (Maybe (Demands, DirectReturns))
+routeDirect demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
   if null workers then pure Nothing else do
     -- Frame splitting renames workers and converts outgoing transfers into
     -- calls that resume a return dispatcher. Neither endpoint may be split.
-    let names = nonTailSccNames (const True) m
-        framed = SM.fromList (map (\nm => (nm, ())) names)
+    let groups = nonTailGroups m
+        framed = SM.fromList groups
         eligible = \g => isNothing (SM.lookup g.fnName framed) && not (isGpuKernelFn g)
-        direct = foldl (\ws, nm => SM.delete nm ws) workers names
+        direct = foldl (\ws, (nm, _) => SM.delete nm ws) workers groups
     changes <- foldlM (process direct) (Changed SM.empty SM.empty) (filter eligible m.fns)
     let body = \g => fromMaybe g (SM.lookup g.fnName changes.bodies)
     if null changes.obligations then pure Nothing
-      else pure (Just ({ fns $= map body } m, CheckedReturns changes.obligations))
+      else pure (Just (observeCalls ({ fns $= map body } m), CheckedReturns changes.obligations))
   where
     safe : Ty -> Bool
-    safe t = not (isStrictlyLinearTy t || hasEffectfulDrop tenv t)
+    safe = not . isStrictlyLinearTy
 
     candidate : FnGraph -> Maybe (String, Producer)
     candidate f = do
       guard (soleConsumer demands f.fnName)
       p <- producer f
-      guard (length (filter (allocates p.sid) f.nodes) == length p.exits)
+      let payloads = length (filter (not . null . (.fields)) p.exits)
+      guard (payloads /= 0 && length (filter (allocates p.sid) f.nodes) == payloads)
       pure (f.fnName, p)
 
     siteAt : SM.SortedMap String Producer -> Changes -> FnGraph -> UOpNode -> Maybe Transfer
     siteAt workers done g n = do
-      InstCall _ name <- pure n.instr | _ => Nothing
+      InstCall name <- pure n.instr | _ => Nothing
       guard (isNothing (SM.lookup name done.bodies))
       p <- SM.lookup name workers
       guard (n.ty == p.body.retTy && n.ty /= g.retTy && safe n.ty)
       t <- plan g n p
-      guard (all (safe . (.ty)) t.captures && all (\k => not (any (allocates p.sid) k.code)) t.branches)
+      guard (all (safe . snd) t.captures && all (safe . (.ty)) t.literals &&
+             all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
     process : SM.SortedMap String Producer -> Changes -> FnGraph -> Either String Changes
@@ -329,7 +361,7 @@ routeDirect tenv demands = do
           Nothing => Right done
           Just root => do
             let calls = filter (\n => case n.instr of
-                     InstCall _ j => n.home == g.root && isJust (SM.lookup j workers)
+                     InstCall j => n.home == g.root && isJust (SM.lookup j workers)
                      _ => False) g.nodes
             if null calls then Right done else do
               let visit = \acc, u => case lookupNode u calls of
@@ -348,14 +380,11 @@ routeDirect tenv demands = do
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
 export
-routeResults : TypeEnv -> Demands -> Either String (Maybe (UIRModule, DirectReturns))
+routeResults : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
 routeResults tenv demands = do
-  -- Eliminating a constructor can shorten the lifetime of a projected
-  -- owner, including one captured in a memo with a scalar result.
-  SilentDrops <- pure (dropOrder tenv (computeDropMap tenv) (demandProgram demands))
-    | ObservableDrops => Right Nothing
-  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect tenv demands
-  routed <- routeDirect tenv (observeCalls m)
-  let (out, CheckedReturns transfers) = fromMaybe (m, noDirectReturns) routed
+  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect demands
+  let next = observeCalls m
+  routed <- routeDirect next
+  let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed
       laws = foldl (\acc, (name, ty, form) => SM.insert name (ObserveAs ty form) acc) transfers observed
   pure (Just (out, CheckedReturns laws))
