@@ -113,15 +113,24 @@ decodeNatGo _ _ [] = Left "unexpected EOF reading uleb128"
 decodeNatGo mul acc (b :: bs) =
   let lo : Integer = cast (b .&. 0x7F)
       acc' = acc + lo * mul
+  -- The final group may be zero only in the one-byte encoding of zero.
   in if (b .&. 0x80) == 0
-       then Right (cast acc', bs)
+       then if b == 0 && mul /= 1 then Left "noncanonical uleb128"
+            else Right (cast acc', bs)
        else decodeNatGo (mul * 128) acc' bs
+
+0 noRedundantGroup : (mul, acc : Integer) -> (suffix : List Bits8) ->
+                     (0 multi : (mul /= 1) = True) ->
+                     decodeNatGo mul acc (0 :: suffix) = Left "noncanonical uleb128"
+noRedundantGroup mul acc suffix multi = rewrite multi in Refl
 
 decodeNatGoLe : (mul, acc : Integer) -> (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
                 decodeNatGo mul acc bs = Right (n, r) -> LTE (length r) (length bs)
 decodeNatGoLe _ _ [] _ _ prf = absurd prf
 decodeNatGoLe mul acc (b :: bs) n r prf with ((b .&. 0x80) == 0)
-  _ | True  = case prf of Refl => lteSuccRight reflexive
+  _ | True with (b == 0 && mul /= 1)
+    _ | True  = absurd prf
+    _ | False = case prf of Refl => lteSuccRight reflexive
   _ | False = lteSuccRight (decodeNatGoLe (mul * 128) (acc + cast (b .&. 0x7F) * mul) bs n r prf)
 
 ||| Fuel-free structurally recursive unsigned LEB128 decoder over `List Bits8`.
@@ -163,13 +172,28 @@ decodeInteger bs =
   bindE (decodeBool bs) $ \(neg, bs1) =>
   bindE (decodeNat bs1) $ \(cnt, bs2) =>
   bindE (readMag cnt 1 0 bs2) $ \(mag, bs3) =>
-  Right (if neg then negate mag else mag, bs3)
+  -- Zero has an empty magnitude and a positive sign.
+  if neg && mag == 0 then Left "negative zero"
+    else Right (if neg then negate mag else mag, bs3)
   where
     readMag : Nat -> Integer -> Integer -> List Bits8 -> Either String (Integer, List Bits8)
     readMag Z _ acc rest = Right (acc, rest)
     readMag (S k) mul acc [] = Left "unexpected EOF reading integer magnitude"
+    -- Only the last (most significant) byte must be nonzero.
+    readMag (S Z) _ _ (0 :: _) = Left "noncanonical integer magnitude"
     readMag (S k) mul acc (b :: rest) =
       readMag k (mul * 256) (acc + cast b * mul) rest
+
+    0 noHighZero : (lower, suffix : List Bits8) -> (mul, acc : Integer) ->
+                   readMag (S (length lower)) mul acc (lower ++ 0 :: suffix) =
+                   Left "noncanonical integer magnitude"
+    noHighZero [] suffix mul acc = Refl
+    noHighZero (b :: lower) suffix mul acc =
+      noHighZero lower suffix (mul * 256) (acc + cast b * mul)
+
+0 noNegativeZero : (suffix : List Bits8) ->
+                   decodeInteger (1 :: 0 :: suffix) = Left "negative zero"
+noNegativeZero suffix = Refl
 
 export
 encodeChar : Char -> List Bits8

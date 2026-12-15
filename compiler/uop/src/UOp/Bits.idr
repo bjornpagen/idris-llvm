@@ -119,10 +119,7 @@ signedFromCode _ = Nothing
 ||| Normalize an integer into the exact unsigned range `[0, 2^w)`.
 public export
 maskBits : Width -> Integer -> Integer
-maskBits w x =
-  let m = widthMod w
-      r = x `mod` m
-  in if r < 0 then r + m else r
+maskBits w x = x `mod` widthMod w
 
 ||| Interpret raw unsigned bits `[0, 2^w)` as a two's-complement signed integer.
 public export
@@ -253,16 +250,20 @@ bitRotl w a b =
      else fromBits64 w (shl64 k v .|. shr64 (minus (widthBits w) k) v)
 
 ||| Exact high half of widening multiplication (`(a * b) >> widthBits w`).
+||| Integer division by the positive radix already rounds negative products down.
 public export
 bitMulHi : Width -> Signedness -> Integer -> Integer -> Integer
 bitMulHi w s a b =
-  let va = interpBits w s a
-      vb = interpBits w s b
-      m  = widthMod w
-      p  = va * vb
-      q  = if p >= 0 then p `div` m
-           else let q0 = p `div` m; r0 = p `mod` m in if r0 == 0 then q0 else q0 - 1
-  in maskBits w q
+  maskBits w ((interpBits w s a * interpBits w s b) `div` widthMod w)
+
+public export
+0 mulHiRadix : (w : Width) -> (s : Signedness) -> (a, b : Integer) ->
+  let radix = shiftL (the Integer 1) (widthBits w) in
+  bitMulHi w s a b = ((interpBits w s a * interpBits w s b) `div` radix) `mod` radix
+mulHiRadix W8  s a b = Refl
+mulHiRadix W16 s a b = Refl
+mulHiRadix W32 s a b = Refl
+mulHiRadix W64 s a b = Refl
 
 ||| Exact 3-input bitwise truth-table LUT matching PTX `lop3.b32` (generalized to any `Width`).
 ||| Index `idx = (a_i << 2) | (b_i << 1) | c_i`; output bit `i = (imm >> idx) & 1`.
@@ -383,15 +384,7 @@ movedRight w Signed a places =
       sa = toSigned w a
   in if p >= bw then
        if sa < 0 then maskBits w (-1) else 0
-     else
-       let d = pow2 (cast p)
-           shifted = if sa >= 0
-                       then sa `div` d
-                       else
-                         let q = sa `div` d
-                             r = sa `mod` d
-                         in if r < 0 then q - 1 else q
-       in maskBits w shifted
+     else maskBits w (sa `div` pow2 (cast p))
 
 ||| Total Idris shift matching runtime/Numeric/Inline.h.
 ||| Negative signed shift amounts reverse direction; `INT_MIN` shifts out everything.

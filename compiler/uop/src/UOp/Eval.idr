@@ -22,6 +22,7 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
+import UOp.Pass.RewritePure
 import UOp.Typed
 import UOp.Types
 
@@ -62,7 +63,8 @@ data Val : Type where
   VCaf     : Addr -> Val
   VHole    : Addr -> Val
   VMemo    : Addr -> Val
-  VClosure : RegionId -> List Val -> Val
+  -- A body number is local to its creator, even after a call returns.
+  VClosure : FnGraph -> RegionId -> List Val -> Val
   VToken   : Maybe Addr -> Val
 
 public export
@@ -86,7 +88,7 @@ eqVal (VCaf a) (VCaf b) = a == b
 eqVal (VArray a x) (VArray b y) = a == b && x == y
 eqVal (VHole a) (VHole b) = a == b
 eqVal (VMemo a) (VMemo b) = a == b
-eqVal (VClosure r1 c1) (VClosure r2 c2) = r1 == r2 && eqValList c1 c2
+eqVal (VClosure f r1 c1) (VClosure g r2 c2) = r1 == r2 && f == g && eqValList c1 c2
 eqVal (VToken a) (VToken b) = a == b
 eqVal _ _ = False
 
@@ -118,7 +120,7 @@ Show Val where
   show (VArray a (Strided off _)) = "view@" ++ show a ++ "+" ++ show off
   show (VHole a) = "hole@" ++ show a
   show (VMemo a) = "memo@" ++ show a
-  show (VClosure r _) = "clos@r" ++ show r
+  show (VClosure fg r _) = "clos@" ++ fg.fnName ++ ".r" ++ show r
   show (VToken Nothing) = "tok(null)"
   show (VToken (Just a)) = "tok(@" ++ show a ++ ")"
 
@@ -477,6 +479,11 @@ dupVal (VMemo a) h = do
   (rc, payload) <- liveMemo a h
   Right ({ memos := setAssoc a (MemoLive (S rc) payload) h.memos
          , rcOpsCount := S h.rcOpsCount } h)
+dupVal (VClosure _ _ caps) h = retain caps h
+  where
+    retain : List Val -> Heap -> Either MachineFault Heap
+    retain [] hp = Right hp
+    retain (v :: vs) hp = dupVal v hp >>= retain vs
 dupVal _ h = Right h
 
 public export
@@ -542,6 +549,9 @@ dropSlotsBounded bound (SlotVal v :: ss) h =
     Right h1 => dropSlotsBounded bound ss h1
 
 dropValBounded Z _ _ _ = Left FaultOutOfFuel
+-- An inline closure owns its captures but occupies no address. Descend
+-- structurally here, spending a heap step only on an actual allocation.
+dropValBounded (S bound) _ (VClosure _ _ caps) h = dropListBounded (S bound) caps h
 dropValBounded (S bound) DropUnshare (VCell a) h =
   case lookup a h.cells of
     Nothing => Left (FaultMissingEntity ("cell@" ++ show a))
@@ -703,30 +713,37 @@ evalReuse sid cid plan tok fs h = do
       map ((if (bits .&. 1) == 0 then v else prev) ::) (merge (shiftR bits 1) old vs)
     merge _ _ _ = Left (FaultTypeError "reuse mask outside fields")
 
--- Expand `CON` initialized fields with freshly allocated TRMC hole slots from `holeMask`
+-- A successful expansion consumes one initializer per clear bit before
+-- the last hole and preserves the entire suffix, even beyond bit 63.
+data Expanded : Bits64 -> List Val -> List Val -> Type where
+  Suffix : Expanded 0 vs vs
+  Given  : (0 clear : (m .&. 1 == 0) = True) -> Expanded (shiftR m 1) vs fs ->
+           Expanded m (v :: vs) (v :: fs)
+  Vacant : (0 hole : (m .&. 1 == 0) = False) -> Expanded (shiftR m 1) vs fs ->
+           Expanded m vs (VHole a :: fs)
 
-expandConFields : Bits64 -> Nat -> List Val -> Heap -> (List Val, Heap)
-expandConFields mask idx inits h = go (S (length inits + 64)) mask idx inits h
+record Fields (0 mask : Bits64) (0 inputs : List Val) where
+  constructor Filled
+  values : List Val
+  heap : Heap
+  0 aligned : Expanded mask inputs values
+
+expandConFields : (mask : Bits64) -> (vs : List Val) -> Heap -> Either MachineFault (Fields mask vs)
+expandConFields = expand (widthBits W64)
   where
-    pow2 : Nat -> Integer
-    pow2 Z     = 1
-    pow2 (S k) = 2 * pow2 k
-
-    go : Nat -> Bits64 -> Nat -> List Val -> Heap -> (List Val, Heap)
-    go Z _ _ vs hp = (vs, hp)
-    go (S k) m i vs hp =
-      if m == 0 then (vs, hp)
-      else
-        let bit : Bits64 = cast (pow2 i)
-        in if (m .&. bit) /= 0 then
-             let (ha, hp1) = allocHole hp
-                 (rest, hp2) = go k (xor m bit) (S i) vs hp1
-             in (VHole ha :: rest, hp2)
-           else case vs of
-             [] => ([], hp)
-             (v :: vs') =>
-               let (rest, hp1) = go k m (S i) vs' hp
-               in (v :: rest, hp1)
+    expand : Nat -> (m : Bits64) -> (vs : List Val) -> Heap -> Either MachineFault (Fields m vs)
+    expand _ 0 vs hp = Right (Filled vs hp Suffix)
+    expand Z _ _ _ = Left (FaultTypeError "constructor mask exceeds word")
+    expand (S k) m vs hp with (m .&. 1 == 0) proof bit
+      _ | False = do
+        let (a, hp1) = allocHole hp
+        Filled fs hp2 ok <- expand k (shiftR m 1) vs hp1
+        Right (Filled (VHole a :: fs) hp2 (Vacant bit ok))
+      _ | True = case vs of
+        [] => Left (FaultTypeError "missing initializer before constructor hole")
+        v :: rest => do
+          Filled fs hp1 ok <- expand k (shiftR m 1) rest hp
+          Right (Filled (v :: fs) hp1 (Given bit ok))
 
 -- Exact pure ALU, Cast, Guard, and External Runtime evaluation
 
@@ -852,6 +869,20 @@ data EvalOutcome
   | OutCrashed CrashCause Loc Heap
   | OutFault MachineFault Heap
 
+-- Every nested activation resumes through this boundary. A stop carries
+-- the child's heap and observable trace, including the final event.
+onReturn : EvalOutcome -> (Val -> Heap -> Either EvalOutcome a) -> Either EvalOutcome a
+onReturn (OutReturned v hp) next = next v hp
+onReturn stop _ = Left stop
+
+0 preservesStop : (out : EvalOutcome) -> (next : Val -> Heap -> Either EvalOutcome a) ->
+                  ((v : Val) -> (hp : Heap) -> Not (out = OutReturned v hp)) ->
+                  onReturn out next = Left out
+preservesStop (OutReturned v hp) _ blocked = absurd (blocked v hp Refl)
+preservesStop (OutExited _ _) _ _ = Refl
+preservesStop (OutCrashed _ _ _) _ _ = Refl
+preservesStop (OutFault _ _) _ _ = Refl
+
 reportCrash : CrashPayload Val -> Loc -> Heap -> EvalOutcome
 reportCrash payload loc h = case payload of
   BareCrash cause => report cause Nothing
@@ -881,11 +912,8 @@ evalExtSym SymStrPutU [VBuilder b, VBits W64 Unsigned n] h = Right (Right (VBuil
 evalExtSym SymStrPutD [VBuilder b, v] h = Right (Right (VBuilder (b ++ valToStr v), h))
 evalExtSym SymStrPutB [VBuilder b, VBig n] h = Right (Right (VBuilder (b ++ show n), h))
 evalExtSym SymStrLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
-evalExtSym SymStrBytesLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (length s))), h))
-evalExtSym SymStrScalarBytes [VChar c] h =
-  let cp = ord c
-      nb : Integer = if cp <= 0x7F then 1 else if cp <= 0x7FF then 2 else if cp <= 0xFFFF then 3 else 4
-  in Right (Right (VBits W64 Signed nb, h))
+evalExtSym SymStrBytesLength [VStr s] h = Right (Right (VBits W64 Signed (maskBits W64 (cast (utf8ByteLength s))), h))
+evalExtSym SymStrScalarBytes [VChar c] h = Right (Right (VBits W64 Signed (cast (utf8ScalarBytes c)), h))
 evalExtSym SymStrCmp [VStr a, VStr b] h =
   let r : Integer = if a < b then -1 else if a > b then 1 else 0
   in Right (Right (VBits W32 Signed (maskBits W32 r), h))
@@ -1234,11 +1262,10 @@ mutual
   evalIndexed Z _ _ _ _ _ h _ _ = Left (OutFault FaultOutOfFuel h)
   evalIndexed (S fuel) prog fg body (Just point) env h step acc =
     let args = foldl (\vs, (i, _) => VBits W64 Signed i :: vs) [] point
-    in case evalRegion fuel prog fg body args env h of
-      OutReturned v h1 => case step acc v of
+    in onReturn (evalRegion fuel prog fg body args env h) $ \v, h1 =>
+      case step acc v of
         Left f => Left (OutFault f h1)
         Right acc1 => evalIndexed fuel prog fg body (advance point) env h1 step acc1
-      other => Left other
 
   -- Evaluation transfers the captures to the body. The cache owns the
   -- result and every observer receives a separate credit, including the first.
@@ -1250,11 +1277,9 @@ mutual
       MemoForced v => observe v h
       MemoUneval creator body caps =>
         let busy = { memos := setAssoc a (MemoLive rc MemoEvaluating) h.memos } h
-        in case evalRegion fuel prog creator body caps [] busy of
-          OutReturned v hp => do
-            Right (count, _) <- pure (liveMemo a hp) | Left f => Left (OutFault f hp)
-            observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) hp.memos } hp)
-          other => Left other
+        in onReturn (evalRegion fuel prog creator body caps [] busy) $ \v, hp => do
+          Right (count, _) <- pure (liveMemo a hp) | Left f => Left (OutFault f hp)
+          observe v ({ memos := setAssoc a (MemoLive count (MemoForced v)) hp.memos } hp)
     where
       observe : Val -> Heap -> Either EvalOutcome (Val, Heap)
       observe v hp = case dupVal v hp of
@@ -1271,7 +1296,7 @@ mutual
       Nothing => Left (OutFault (FaultMissingEntity ("v" ++ show uid)) h)
       Just nd =>
         case nd.instr of
-          InstBarrier _ => evalStmts fuel prog fg rest env h
+          InstBarrier _ => evalStmts fuel prog fg rest (setVal nd VUnit env) h
           InstGuard gk cause loc =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
@@ -1285,10 +1310,11 @@ mutual
           InstCon sid cid kind =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right (inits, env1) =>
-                let (fields, h1) = expandConFields (holeMask kind) 0 inits h
-                    (v, h2) = construct kind sid cid fields h1
-                in evalStmts fuel prog fg rest (setVal nd v env1) h2
+              Right (inits, env1) => do
+                Right (Filled fields h1 _) <- pure (expandConFields (holeMask kind) inits h)
+                  | Left f => Left (OutFault f h)
+                let (v, h2) = construct kind sid cid fields h1
+                evalStmts fuel prog fg rest (setVal nd v env1) h2
           InstHole HoleRoot =>
             let (ha, h1) = allocHole h
             in evalStmts fuel prog fg rest (setVal nd (VHole ha) env) h1
@@ -1309,7 +1335,7 @@ mutual
               Right ([VHole ha, val], env1) =>
                 case fillHole ha val h of
                   Left f => Left (OutFault f h)
-                  Right h1 => evalStmts fuel prog fg rest env1 h1
+                  Right h1 => evalStmts fuel prog fg rest (setVal nd VUnit env1) h1
               Right _ => Left (OutFault (FaultTypeError "hole.fill expects (hole, val)") h)
           InstHole HoleTake =>
             case demandVals nodeBound fg nd.src env h of
@@ -1323,14 +1349,13 @@ mutual
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
               Right (caps, env1) =>
-                evalStmts fuel prog fg rest (setVal nd (VClosure lamR caps) env1) h
+                evalStmts fuel prog fg rest (setVal nd (VClosure fg lamR caps) env1) h
           InstApply =>
             case demandVals nodeBound fg nd.src env h of
               Left f => Left (OutFault f h)
-              Right (VClosure lamR caps :: args, env1) =>
-                case evalRegion fuel prog fg lamR (args ++ caps) [] h of
-                  OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
-                  other => Left other
+              Right (VClosure owner lamR caps :: args, env1) =>
+                onReturn (evalRegion fuel prog owner lamR (args ++ caps) [] h) $ \v, h1 =>
+                  evalStmts fuel prog fg rest (setVal nd v env1) h1
               Right _ => Left (OutFault (FaultTypeError "apply expects closure") h)
           InstAlloc AllocBuilder => evalStmts fuel prog fg rest (setVal nd (VBuilder "") env) h
           InstAlloc AllocCaf => do
@@ -1390,12 +1415,10 @@ mutual
                    else case vacateSlot h a (cast si) of
                      Left f => Left (OutFault f h)
                      Right (oldElem, hVacated) =>
-                       case evalRegion fuel prog fg updR [oldElem] [] hVacated of
-                         OutReturned newElem hAfter =>
-                           case refillSlot hAfter a (cast si) newElem of
-                             Left f => Left (OutFault f hAfter)
-                             Right hRefilled => evalStmts fuel prog fg rest env1 hRefilled
-                         other => Left other
+                       onReturn (evalRegion fuel prog fg updR [oldElem] [] hVacated) $ \newElem, hAfter =>
+                         case refillSlot hAfter a (cast si) newElem of
+                           Left f => Left (OutFault f hAfter)
+                           Right hRefilled => evalStmts fuel prog fg rest (setVal nd VUnit env1) hRefilled
               Right _ => Left (OutFault (FaultTypeError "array_update expects (larr, i64)") h)
           InstMemoDelay _ memoR =>
             case demandVals nodeBound fg nd.src env h of
@@ -1426,7 +1449,7 @@ mutual
               Right ([v], env1) =>
                 case dupVal v h of
                   Left f => Left (OutFault f h)
-                  Right h1 => evalStmts fuel prog fg rest env1 h1
+                  Right h1 => evalStmts fuel prog fg rest (setVal nd VUnit env1) h1
               Right _ => Left (OutFault (FaultTypeError "dup expects 1 arg") h)
           InstDrop dk =>
             case demandVals nodeBound fg nd.src env h of
@@ -1434,7 +1457,7 @@ mutual
               Right ([v], env1) =>
                 case dropVal dk v h of
                   Left f => Left (OutFault f h)
-                  Right h1 => evalStmts fuel prog fg rest env1 h1
+                  Right h1 => evalStmts fuel prog fg rest (setVal nd VUnit env1) h1
               Right _ => Left (OutFault (FaultTypeError "drop expects 1 arg") h)
           InstIsUnique =>
             case demandVals nodeBound fg nd.src env h of
@@ -1481,9 +1504,8 @@ mutual
               (Nothing, _) => Left (OutFault (FaultMissingEntity ("fn @" ++ calleeNm)) h)
               (_, Left f) => Left (OutFault f h)
               (Just callee, Right (vs, env1)) =>
-                case evalRegion fuel prog callee callee.root vs [] h of
-                  OutReturned v h1 => evalStmts fuel prog fg rest (setVal nd v env1) h1
-                  other => Left other
+                onReturn (evalRegion fuel prog callee callee.root vs [] h) $ \v, h1 =>
+                  evalStmts fuel prog fg rest (setVal nd v env1) h1
           _ => case demandOperands nodeBound fg nd.src env h of
             Left f => Left (OutFault f h)
             Right (vs, env1) => case evalBinding nd vs h of

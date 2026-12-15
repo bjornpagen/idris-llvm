@@ -44,13 +44,30 @@ byteSwap t a =
         _ => "uint2(" ++ rev ".y" ++ ", " ++ rev ".x" ++ ")"
   in "as_type<" ++ (mslTyInfo t).name ++ ">(" ++ bytes ++ ")"
 
-emitAluExpr : MetalState -> UOpNode -> AluOp -> Either String String
-emitAluExpr st nd op =
+reinterpret : (0 src : Ty) -> (dst : Ty) -> (0 valid : CanBitcast src dst) -> String -> String
+reinterpret _ dst _ x = "as_type<" ++ (mslTyInfo dst).name ++ ">(" ++ x ++ ")"
+
+-- Comparisons and extensions select the interpretation of the source
+-- bits independently of their storage type. Reinterpret at the original
+-- width before Metal can promote a narrow operand.
+wordView : Signedness -> Ty -> Either String (String -> String)
+wordView sign (TInt w stored) =
+  if sign == stored then Right id
+  else Right (reinterpret (TInt w stored) (TInt w sign) BitcastIntSign)
+wordView _ t = Left ("expected an integer operand, got " ++ show t)
+
+emitAluExpr : IndexedGraph -> MetalState -> UOpNode -> AluOp -> Either String String
+emitAluExpr ig st nd op =
   let ty = nd.ty
       one : String -> String -> Either String String
       one = \f, a => Right (f ++ "(" ++ a ++ ")")
       two : String -> String -> String -> Either String String
       two = \s, a, b => Right ("(" ++ a ++ " " ++ s ++ " " ++ b ++ ")")
+      order : Signedness -> String -> String -> String -> Either String String
+      order = \sign, cmp, a, b => do
+        x :: _ <- pure nd.src | [] => Left "comparison missing operands"
+        view <- valueTyM ig x >>= wordView sign
+        two cmp (view a) (view b)
       call = \f, a, b => one f (a ++ ", " ++ b)
   in case (op, map (nameOf st) nd.src) of
     (AluNeg, [a])    => Right (mslArithmetic ty "-" "0" a)
@@ -86,11 +103,11 @@ emitAluExpr st nd op =
     (AluFEq, [a,b])  => two "==" a b
     (AluNe, [a,b])   => two "!=" a b
     (AluFNe, [a,b])  => two "!=" a b
-    (AluSLt, [a,b])  => two "<" a b
-    (AluULt, [a,b])  => two "<" a b
+    (AluSLt, [a,b])  => order Signed "<" a b
+    (AluULt, [a,b])  => order Unsigned "<" a b
     (AluFLt, [a,b])  => two "<" a b
-    (AluSLe, [a,b])  => two "<=" a b
-    (AluULe, [a,b])  => two "<=" a b
+    (AluSLe, [a,b])  => order Signed "<=" a b
+    (AluULe, [a,b])  => order Unsigned "<=" a b
     (AluFLe, [a,b])  => two "<=" a b
     (AluFPow, [a,b]) => call "pow" a b
     (AluRotl, [a,b]) => call "rotate" a b
@@ -155,15 +172,20 @@ emitExpressionM ig indent nd st =
                 in Right (if nd.ty == TF64 then bindVar nd.nodeId lit st else bindDecl lit)
          InstAlu AluEuclidDiv => euclid indent nd False st
          InstAlu AluEuclidMod => euclid indent nd True st
-         InstAlu op => bindDecl <$> emitAluExpr st nd op
+         InstAlu op => bindDecl <$> emitAluExpr ig st nd op
          InstCast cop =>
            case nd.src of
              [s0] => do
                srcTy <- valueTyM ig s0
-               let sBitW = (mslTyInfo srcTy).bitWidth
-                   isBit = cop == CastBitcast && sBitW == info.bitWidth
-                   opStr = if isBit then "as_type<" else "static_cast<"
-               Right (bindDecl (opStr ++ info.name ++ ">(" ++ nameOf st s0 ++ ")"))
+               let x = nameOf st s0
+                   convert = \v => bindDecl ("static_cast<" ++ info.name ++ ">(" ++ v ++ ")")
+               case cop of
+                 CastBitcast => case decideBitcast srcTy nd.ty of
+                   Just ok => Right (bindDecl (reinterpret srcTy nd.ty ok x))
+                   Nothing => Left "invalid Metal bitcast"
+                 CastZExt => (\view => convert (view x)) <$> wordView Unsigned srcTy
+                 CastSExt => (\view => convert (view x)) <$> wordView Signed srcTy
+                 _ => Right (convert x)
              _ => Left "cast missing operand"
          InstWhere =>
            case nd.src of
