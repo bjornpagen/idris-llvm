@@ -20,8 +20,15 @@ export
 isLibraryRoot : String -> Bool
 isLibraryRoot = isPrefixOf "idris_export_"
 
--- An explicit home is an addressing instruction. Ordinary traversals
--- have no source symbol convention.
+-- These symbols are minted only for the installed scheduling API.
+export
+batchRoot : Nat -> String
+batchRoot n = "idris_batch_" ++ show n
+
+export
+isBatchRoot : String -> Bool
+isBatchRoot = isPrefixOf "idris_batch_"
+
 export
 atRoot : Nat -> String
 atRoot n = "idris_at_home_" ++ show n

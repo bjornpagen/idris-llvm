@@ -1,11 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| A worker borrows immutable rows. Its physical positions start at
-||| zero. Only the owner can relocate a result to the caller's counter.
+||| Check the frozen input and exclusive output of each batch worker.
 module UOp.Pass.Loan
 
-import Concurrent.Parallel
-import public Concurrent.Proof
 import Data.DPair
 import Data.List
 import Data.Nat
@@ -184,75 +181,6 @@ tick {count} {slots} bound room =
   ( next, transitive (LTESucc (transitive next room)) (doubleRoom slots)
   , cong (S . S) (sym (plusSuccRightSucc count count)) )
 
--- Decode the predecessor of a nonzero word. A pair of successors
--- increments the displacement without changing the low-bit decision.
-0 fieldsOf : Nat -> (Bool,Nat)
-fieldsOf Z = (True,0)
-fieldsOf (S Z) = (False,0)
-fieldsOf (S (S k)) = map S (fieldsOf k)
-
-0 unpack : (i : Nat) -> (fieldsOf (i+i) = (True,i), fieldsOf (S (i+i)) = (False,i))
-unpack Z = (Refl, Refl)
-unpack (S i) =
-  rewrite sym (plusSuccRightSucc i i) in
-  (cong (map S) (fst (unpack i)), cong (map S) (snd (unpack i)))
-
-public export
-0 ownerOrdinal : (s -> Nat -> s) -> (s -> s) -> s -> Maybe Nat -> Maybe s
-ownerOrdinal add done z (Just (S k)) = case fieldsOf k of
-  (True,i) => Just (add z i)
-  (False,n) => Just (done (add z n))
-ownerOrdinal _ _ _ _ = Nothing
-
-0 translated : (step, done : s -> s) -> (add : s -> Nat -> s) -> (z : s) ->
-               ((i : Nat) -> add z i = advanceBy step z i) -> (n : Nat) -> (hit : Maybe Nat) ->
-               ownerOrdinal add done z (Just (ownerCode n hit)) =
-               Just (selectAt step done z n hit)
-translated step done add z direct n Nothing =
-  rewrite snd (unpack n) in cong (Just . done) (direct n)
-translated step done add z direct n (Just i) =
-  rewrite fst (unpack i) in cong Just (direct i)
-
--- The row decision at the final definition must pay the call recorded
--- by the source scan. Bounds alone would also accept a plausible lie.
--- Coverage supplies its exact words and the gate retires every claim.
-public export
-0 RetireAs : String -> String -> Type
-RetireAs expected emitted =
-  {0 a, s : Type} -> {0 reply : Maybe Nat} ->
-  (invoke : String -> a -> Bool) -> (step, done : s -> s) -> (add : s -> Nat -> s) ->
-  ((x : s) -> add x 0 = x) -> ((x : s) -> (i : Nat) -> add x (S i) = step (add x i)) ->
-  (z : s) -> (xs : List a) ->
-  Retirement.Answer (invoke emitted) xs reply ->
-  ownerOrdinal add done z reply =
-  Just (Retirement.search (invoke expected) step done z xs)
-
-export
-0 retireAs : {0 expected, emitted : String} -> expected = emitted -> RetireAs expected emitted
-retireAs {expected} Refl invoke step done add base next z xs answer =
-  rewrite Retirement.answerCode (invoke expected) xs answer in
-  trans (translated step done add z (displacement step add base next z)
-            (length xs) (firstFailure (Retirement.checkBit (invoke expected)) 0 xs))
-        (cong Just (byOffset (invoke expected) step done z xs))
-
--- The allocation bound is strict. Even the doubled SUCCESS word
--- fits. No logical starting value or end enters this machine bound.
-0 twice : (x,y : Nat) -> LTE x y -> LTE (x + x) (y + y)
-twice Z y _ = LTEZero
-twice (S x) (S y) (LTESucc le) =
-  rewrite sym (plusSuccRightSucc x x) in
-  rewrite sym (plusSuccRightSucc y y) in LTESucc (LTESucc (twice x y le))
-
-public export
-OffsetRoom : Type
-OffsetRoom = (i,count,slots : Nat) -> LTE i count -> LT count slots ->
-             (S i + S i = S (S (i + i)), LTE (S i + S i) (slots + slots))
-
-export
-0 offsetFits : OffsetRoom
-offsetFits i count slots hit room =
-  (cong S (sym (plusSuccRightSucc i i)), twice (S i) slots (transitive (LTESucc hit) room))
-
 updated : UOpId -> UOpId -> List UOpId -> List UOpId
 updated x add = map (\u => if u == x then add else u)
 
@@ -346,19 +274,6 @@ closed m v c result n =
 index : FnGraph -> View
 index f = Indexed (foldl (\acc,n => SM.insert n.nodeId n acc) SM.empty f.nodes)
                   (foldl (\acc,r => SM.insert r.rgnId r acc) SM.empty f.regions)
-
--- A conditional projection is licensed at its own occurrence. In
--- particular a sibling switch on another argument cannot prove it.
-export
-guardedReads : UIRModule -> FnGraph -> Bool
-guardedReads m f = all (allowed (index f)) f.nodes
-  where
-    allowed : View -> UOpNode -> Bool
-    allowed v n = case n.instr of
-      InstField s k _ => case n.src of
-        [x] => guarded m v n.home x s k
-        _ => False
-      _ => True
 
 destination : LayoutTable -> Nat -> Cursor -> Maybe CtorLayout
 destination layouts result c = do

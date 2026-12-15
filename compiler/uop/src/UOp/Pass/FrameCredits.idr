@@ -371,7 +371,7 @@ verifyFrameCredits layouts counted m linked loans = do
       targets = SM.fromList (mapMaybe (target graphs) rows)
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
   claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows
-  checkOrdered (inspect claims (linkedSignatures linked)) (fragments loans)
+  firstResult (inspect claims (linkedSignatures linked)) (fragments loans)
   where
     audit : Claims -> Callees -> Fragment -> Check ()
     audit claims sigs (Built g grants via) = do

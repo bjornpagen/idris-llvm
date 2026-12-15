@@ -2803,10 +2803,17 @@ revisedSignatures {imports} m r (MkLinkedProof a old _) (MkLinkedProof b new _) 
            the (Either VerifyError VerifyIndex) (Right u) = Right v -> u.callees = v.callees
     same Refl = Refl
 
+-- Compiler scheduling policy. Group independent function summaries into
+-- pieces of up to 256 rows. The reactor grants capacity and drains each
+-- submission before its caller consumes the ordered result.
+public export
+functionBatch : Bits32
+functionBatch = 255
+
 -- Consume the independent measurements at the matching source position.
 -- A failed row is returned once. No zipped graph or success list is built.
 measures : List FnGraph -> List Measure
-measures fs = mapOrdered (\f => measure Z Z Z f.nodes) fs
+measures fs = mapChunks functionBatch (\f => measure Z Z Z f.nodes) fs
 
 0 splitMeasurements : {0 a,b : Measure} -> {0 xs,ys : List Measure} ->
                       a :: xs = b :: ys -> (a = b, xs = ys)

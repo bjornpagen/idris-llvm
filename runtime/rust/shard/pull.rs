@@ -6,7 +6,7 @@
 //! cursors as Rust jobs. Only admission and final retirement need the gate.
 //! No borrowed user payload or continuation enters the scheduler.
 
-use super::{AtomicU64, Guard, Life, Mapping, Relaxed, Runtime, Shard, ordered::Ordinals, require};
+use super::{AtomicU64, Guard, Life, Mapping, Relaxed, Runtime, Shard, require};
 use core::ptr::NonNull;
 
 #[path = "../reactor/native/progress.rs"]
@@ -137,25 +137,11 @@ pub(super) struct Queues {
     floor: u64,
 }
 
-// An inactive scope has zero leaves, so its slot payload denotes the
-// empty span. This also makes the zero-filled shard mapping valid.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum Payload {
-    Slots { base: u64, stride: u64 },
-    Ordinals(Ordinals),
-}
-
-impl Default for Payload {
-    fn default() -> Self {
-        Self::Slots { base: 0, stride: 0 }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Leaves {
     count: u64,
-    payload: Payload,
+    base: u64,
+    stride: u64,
     family: u32,
 }
 
@@ -177,18 +163,10 @@ impl Claims {
             self.indices = rt.claim(self.leaves.count, id, &mut self.lane)?;
         }
         let i = self.indices.start;
-        let input = match self.leaves.payload {
-            Payload::Slots { base, stride } => {
-                self.indices.start += 1;
-                base + i * stride
-            }
-            Payload::Ordinals(scan) => {
-                self.indices.start = self.indices.end;
-                scan.begin(rt, id, self.leaves.family, i, self.indices.end, self.leaves.count + 1)
-            }
-        };
+        let input = self.leaves.base + i * self.leaves.stride;
+        self.indices.start += 1;
         self.active = self.epoch + 1 + i;
-        self.charged += self.indices.start - i;
+        self.charged += 1;
         Some(Descriptor {
             token: self.active,
             parent: 0,
@@ -201,22 +179,9 @@ impl Claims {
         })
     }
 
-    fn publish(&mut self, rt: &Runtime, id: u32) {
-        if let Payload::Ordinals(scan) = &mut self.leaves.payload {
-            let first = self.active - self.epoch - 1;
-            scan.publish(rt, id, first, self.indices.end, self.leaves.count + 1);
-        }
-        self.active = 0;
-    }
-
-    // A charged interval pins its epoch through the last register read.
-    // Merge under the publication gate before returning that credit.
+    // Every returned slot remains charged until its last borrow ends.
     fn flush(&self, scope: &mut Scope) {
         require(self.epoch == scope.epoch && self.charged <= scope.remaining);
-        if let Payload::Ordinals(scan) = self.leaves.payload {
-            let Payload::Ordinals(total) = &mut scope.leaves.payload else { unsafe { libc::abort() } };
-            total.minimum = total.minimum.min(scan.minimum);
-        }
         scope.remaining -= self.charged;
     }
 }
@@ -460,16 +425,8 @@ pub unsafe extern "C" fn idris_rt_shard_submit_all(
         (count - 1).checked_mul(stride).and_then(|n| base.checked_add(n)).is_none() {
         return 0;
     }
-    unsafe { submit_leaves(h, Leaves { count, family, payload: Payload::Slots { base, stride } }) }
-}
-
-pub(super) unsafe fn submit_ordinals(h: *mut Shard, count: u64, family: u32, scan: Ordinals) -> u64 {
-    unsafe { submit_leaves(h, Leaves { count, family, payload: Payload::Ordinals(scan) }) }
-}
-
-unsafe fn submit_leaves(h: *mut Shard, leaves: Leaves) -> u64 {
+    let leaves = Leaves { count, family, base, stride };
     let Some((rt, 0)) = (unsafe { here(h) }) else { return 0 };
-    let count = leaves.count;
     let Some(mut state) = acquire(rt) else { return 0 };
     if !state.scope.closed() { return 0; }
     let Some(epoch) = identities(1 + count) else { return 0 };
@@ -550,9 +507,6 @@ pub unsafe extern "C" fn idris_rt_shard_pull(h: *mut Shard, out: *mut Descriptor
         if s.leaves.count != 0 {
             if s.remaining != 0 && claims.epoch != s.epoch {
                 *claims = Claims { leaves: s.leaves, epoch: s.epoch, lane: id, ..Claims::default() };
-                if let Payload::Ordinals(scan) = &mut claims.leaves.payload {
-                    scan.minimum = claims.leaves.count + 1;
-                }
                 if let Some(job) = claims.next(rt, id) {
                     unsafe { out.write(job) };
                     return true;
@@ -747,7 +701,7 @@ pub unsafe extern "C" fn idris_rt_shard_publish(h: *mut Shard, token: u64, statu
     let claims = unsafe { &mut *rt.slot(id).claims.get() };
     if claims.epoch != 0 {
         if claims.active != token || token == 0 || status != 0 || result != 0 { return false; }
-        claims.publish(rt, id);
+        claims.active = 0;
         return true;
     }
     let Some(mut state) = acquire(rt) else { return false };
@@ -785,19 +739,10 @@ pub unsafe extern "C" fn idris_rt_shard_result(raw: *mut Runtime, token: u64, st
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_release(h: *mut Shard, epoch: u64) -> bool {
-    unsafe { retire(h, epoch, None) }
-}
-
-pub(super) unsafe fn retire(h: *mut Shard, epoch: u64, minimum: Option<&mut u64>) -> bool {
     let Some((rt, 0)) = (unsafe { here(h) }) else { return false };
     let Some(mut state) = acquire(rt) else { return false };
     let s = &mut state.scope;
     if s.closed() || s.epoch != epoch || s.remaining != 0 { return false; }
-    match (&s.leaves.payload, minimum) {
-        (Payload::Ordinals(scan), Some(out)) => *out = scan.minimum,
-        (Payload::Ordinals(_), None) | (_, Some(_)) => return false,
-        (_, None) => (),
-    }
     // No task or loan is outstanding and all observers passed through this
     // gate. Later notifications can carry only integer tickets.
     let retired = core::mem::take(s);

@@ -154,57 +154,13 @@ soleConsumer (Observed _ uses) name = case SM.lookup name uses of
   _ => False
 
 public export
+placementCandidate : FnGraph -> Bool
+placementCandidate f = isAtRoot f.fnName || isBatchRoot f.fnName
+
+public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
-                      isAtRoot f.fnName || isGpuKernelFn f
-
--- Preserve the predicate call until its operand flow can be checked.
--- A traversal may still have a separate terminal switch before closure
--- lowering. Its signature alone never authorizes worker execution.
-export
-searchCandidate : FnGraph -> Bool
-searchCandidate f = case f.retTy of
-  TBig => case f.params of
-    [(TBig, _), (TSum _, _)] => step
-    [_, (TBig, _), (TSum _, _)] => step
-    [_, (TBig, _), (TBig, _), (TSum _, _)] => step
-    _ => False
-  _ => False
-  where
-    step : Bool
-    step = case fastRootRegion f of
-      Just root => case root.stmts of
-        [_] => any (\n => (n.op == OpCall || n.op == OpApply) && n.ty == TBool) f.nodes &&
-               any (\n => n.op == OpTailCall) f.nodes
-        _ => False
-      _ => False
-
--- Preserve a single recursion through the two fields of a cons. Other
--- recursion, including accumulators, remains available for contraction.
-export
-mapCandidate : FnGraph -> Bool
-mapCandidate f = case f.retTy of
-  TSum _ => case f.params of
-    [(TSum _, _)] => builds
-    [_, (TSum _, _)] => builds
-    _ => False
-  _ => False
-  where
-    self : UOpNode -> Bool
-    self n = case n.instr of
-      InstCall name => name == f.fnName
-      _ => False
-
-    builds : Bool
-    builds = case f.regions of
-      [_,_,_] => any self f.nodes && any (\r => case r.stmts of
-                  [_,_,_,_,_] => True
-                  _ => False) f.regions
-      _ => False
-
-export
-placementCandidate : FnGraph -> Bool
-placementCandidate f = isAtRoot f.fnName || searchCandidate f || mapCandidate f
+                      placementCandidate f || isGpuKernelFn f
 
 -- Every decision uses names, never node ids that compaction could renumber.
 -- Recompute after topology changes. A retained interface can never become
@@ -235,8 +191,7 @@ observeCalls m =
     visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
     visit (found, acc) f =
       let scheduled = placementCandidate f
-          next = if exposedRoot m.entryName f then pin f.fnName acc
-                 else if scheduled then use f.fnName (Seen 0 Retained True) acc else acc
+          next = if exposedRoot m.entryName f then pin f.fnName acc else acc
           -- A closed dispatcher's call is explicit. Only after inference
           -- and leaf verification can it become a placement.
           fixed = if scheduled then foldl pinDispatch next f.nodes else next
@@ -244,8 +199,7 @@ observeCalls m =
       where
         pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
         pinDispatch acc nd = case nd.instr of
-          InstCall name => if f.retTy == TBig && nd.ty /= TBool then acc
-                             else use name (Seen 0 Retained True) acc
+          InstCall name => use name (Seen 0 Retained True) acc
           InstTailCall name => use name (Seen 0 Retained True) acc
           _ => acc
 
