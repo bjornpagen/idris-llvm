@@ -875,7 +875,11 @@ prepareResidual : FC -> LocalEnv vs -> RigCount -> Term vs -> Bool ->
                   LowerM (Maybe (ClosedTerm, List RtArg))
 prepareResidual fc env rig arg inert = do
   False <- pure (not inert && isLinear rig) | True => ok Nothing
-  prepared <- if inert then prepareStatic env arg else exposeResult arg
+  -- Case elaboration may wrap a dictionary in reconstructions of the
+  -- scrutinee. Remove only absent, inert bindings before observing the
+  -- producer. Its own strict fields still require ordered payment.
+  value <- prepareStatic env arg
+  prepared <- if inert then pure value else exposeResult value
   bindL (prepareInputs fc env prepared) $ \pending =>
     case bindSupplied fc env pending of
       Left why => if not inert then ok Nothing else
