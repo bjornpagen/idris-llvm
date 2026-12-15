@@ -252,15 +252,17 @@ emitGeneralMetalKernel spec ig st0 =
     st2 <- emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
     Right (emitLine 0 "}" st2)
 
-profileForTier : MetalTier -> HwId
-profileForTier GpuMetalM2 = HwMetalM2Max
-profileForTier GpuMetalM6 = HwMetalM6
+metalProfile : MetalMmaPlan -> HwId
+metalProfile (PlanSimdgroup GpuMetalM2 _) = HwMetalM2Max
+metalProfile (PlanSimdgroup GpuMetalM6 _) = HwMetalM6
+metalProfile (PlanMetal4Coop _) = HwMetalM6
 
 public export
 emitMetalKernel : MetalEmitConfig -> GpuKernelSpec -> Either String String
 emitMetalKernel cfg spec =
-  if spec.profile /= profileForTier cfg.tier then
-    Left ("kernel '" ++ spec.name ++ "' was scheduled for " ++ show spec.profile ++ ", requested " ++ show cfg.tier)
+  if spec.profile /= metalProfile cfg.mmaPlan then
+    Left ("kernel '" ++ spec.name ++ "' was scheduled for " ++ show spec.profile
+           ++ ", requested " ++ show (metalProfile cfg.mmaPlan))
   else do
     metalPrecision (indexKernel spec) spec.body
     let ig       = indexKernel spec
@@ -287,7 +289,7 @@ metalHeader : HwTarget -> Maybe MetalMmaPlan -> String
 metalHeader target mma =
   let (includes, namespaceMma) = case mma of
         Nothing => ("", "")
-        Just (PlanSimdgroup _) => ("#include <metal_simdgroup_matrix>\n", "")
+        Just (PlanSimdgroup _ _) => ("#include <metal_simdgroup_matrix>\n", "")
         Just (PlanMetal4Coop _) =>
           ("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
            "using namespace mpp::tensor_ops;\n")
@@ -299,7 +301,7 @@ public export
 emitMetalWithConfig : MetalEmitConfig -> List GpuKernelSpec -> Either String String
 emitMetalWithConfig cfg kernels = do
   sources <- emitKernelBatch (emitMetalKernel cfg) kernels
-  let target = hwTargetOf (profileForTier cfg.tier)
+  let target = hwTargetOf (metalProfile cfg.mmaPlan)
       mma = if any (.usesTensorMma) kernels then Just cfg.mmaPlan else Nothing
   Right (metalHeader target mma ++ fastConcat sources)
 

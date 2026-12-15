@@ -33,120 +33,9 @@ emitCountedLoopP pfx iv limit step emitBody st0 = do
   s4 <- emitBody s3
   Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.s64" iv iv step s4)))
 
--- Closed input element types legal for `mma.sync.aligned.m16n8k16.row.col.f32.*.*.f32`.
-data AmpereInputTy = AmpereF16 | AmpereBF16
-
-parseAmpereInputTy : MmaInputFmt -> Maybe AmpereInputTy
-parseAmpereInputTy FmtF16  = Just AmpereF16
-parseAmpereInputTy FmtBf16Native = Just AmpereBF16
-parseAmpereInputTy _     = Nothing
-
 amperePtxElem : AmpereInputTy -> String
 amperePtxElem AmpereF16  = "f16"
 amperePtxElem AmpereBF16 = "bf16"
-
--- Because `tileN == 64` and `sgN * 8` divides `tileN`, `sgN` is always in `{1, 2, 4, 8}`.
-data WarpCols = WarpCols1 | WarpCols2 | WarpCols4 | WarpCols8
-
-parseWarpCols : Nat -> Maybe WarpCols
-parseWarpCols 1 = Just WarpCols1
-parseWarpCols 2 = Just WarpCols2
-parseWarpCols 4 = Just WarpCols4
-parseWarpCols 8 = Just WarpCols8
-parseWarpCols _ = Nothing
-
-warpColsNat : WarpCols -> Nat
-warpColsNat WarpCols1 = 1
-warpColsNat WarpCols2 = 2
-warpColsNat WarpCols4 = 4
-warpColsNat WarpCols8 = 8
-
--- Validated boundary-parsed Ampere MMA plan: unsupported contraction variants
--- (fused epilogues, strict-order FP contracts, transposed/blocked/indirect
--- operands, narrowed inputs, non-FP32 acc/out, non-tight strides), invalid tile
--- geometry, launch dims, element types, pipeline depth, alignment, or static
--- shared-memory overflow are rejected once here and cannot be constructed downstream.
-record AmperePlan where
-  constructor MkAmperePlan
-  aId           : UOpId
-  bId           : UOpId
-  cId           : UOpId
-  inTy          : AmpereInputTy
-  rows          : Nat
-  cols          : Nat
-  inner         : Nat
-  tileM         : Nat
-  tileN         : Nat
-  tileK         : Nat
-  sgM           : Nat
-  sgCols        : WarpCols
-  warpM         : Nat
-  warpN         : Nat
-  mTiles        : Nat
-  nTiles        : Nat
-  kSteps        : Nat
-  aRowsPerChunk : Nat
-  aChunks       : Nat
-  bRowsPerChunk : Nat
-  bChunks       : Nat
-  stages        : Nat
-  waitKeep      : Nat
-  stageBA       : Nat
-  stageBB       : Nat
-  totalBA       : Nat
-  totalBB       : Nat
-
-require : Bool -> String -> Either String ()
-require True  _   = Right ()
-require False msg = Left msg
-
-parseAmperePlan : GpuKernelSpec -> IndexedGraph -> CheckedContraction -> Either String AmperePlan
-parseAmperePlan spec ig m = do
-  let sc   = m.sched
-      aIdx = m.desc.lhsSlot
-      bIdx = m.desc.rhsSlot
-      cIdx = m.desc.outBufSlot
-  require (sc.tileKind == TileAmpereMma) "PTX MMA schedule is not TileAmpereMma"
-  require (sc.stageLhsSmem && sc.stageRhsSmem) "PTX MMA requires staged A and B shared tiles"
-  require (sc.useXorSwizzle && sc.smemPadElems == 0) "PTX MMA requires zero-padding CuTe XOR swizzle"
-  let Just aid = rootParamIdM ig spec.body.root aIdx | Nothing => Left "missing PTX MMA left input"
-  let Just bid = rootParamIdM ig spec.body.root bIdx | Nothing => Left "missing PTX MMA right input"
-  let Just cid = rootParamIdM ig spec.body.root cIdx | Nothing => Left "missing PTX MMA output"
-  let Just inTy = parseAmpereInputTy m.inputFormat
-        | Nothing => Left "PTX MMA requires f16 or bf16 inputs"
-  -- Swizzle<2,4,3> assumes 64B A rows (tileK == 32) and Swizzle<3,4,3> assumes 128B B rows (tileN == 64).
-  require (sc.tileK == 32 && sc.tileN == 64 && sc.tileM > 0) "PTX MMA supports tileN=64, tileK=32, tileM>0"
-  require (sc.sgM > 0) "PTX MMA requires positive warp row count"
-  let Just sgCols = parseWarpCols sc.sgN | Nothing => Left "PTX MMA requires sgN in {1, 2, 4, 8}"
-  let threads = sc.sgM * warpColsNat sgCols * 32
-  require (threads <= 1024) "PTX MMA exceeds 1024 threads/CTA"
-  require (sc.threadsX == threads && sc.threadsY == 1) "PTX MMA schedule threads must be 1D (sgM * sgN * 32 x 1)"
-  require (natMod sc.tileM (sc.sgM * 16) == 0 && natMod sc.tileN (warpColsNat sgCols * 8) == 0 && natMod sc.tileK 16 == 0)
-          "PTX MMA tile dimensions not divisible by warp MMA shape"
-  let wm     = natDiv sc.tileM sc.sgM
-      wn     = natDiv sc.tileN (warpColsNat sgCols)
-      mTiles = natDiv wm 16
-      nTiles = natDiv wn 8
-      kSteps = natDiv sc.tileK 16
-      aRpc   = natDiv threads 4
-      bRpc   = natDiv threads 8
-  require (mTiles > 0 && nTiles > 0 && kSteps > 0) "PTX MMA requires positive per-warp subtile counts"
-  require (aRpc > 0 && natMod sc.tileM aRpc == 0 && bRpc > 0 && natMod sc.tileK bRpc == 0)
-          "PTX MMA copy chunks do not evenly partition staged A/B tiles"
-  let aChunks = natDiv sc.tileM aRpc
-      bChunks = natDiv sc.tileK bRpc
-  require (sc.pipelineStages >= 2 && sc.pipelineStages <= 4) "PTX MMA requires 2..4 cp.async pipeline stages"
-  let stageBA = sc.tileM * sc.tileK * 2
-      stageBB = sc.tileK * sc.tileN * 2
-      totalBA = sc.pipelineStages * stageBA
-      totalBB = sc.pipelineStages * stageBB
-  require (sc.regsPerThread <= 255 && mTiles * nTiles * 4 + 48 <= 255)
-          "PTX MMA fragment register footprint exceeds sm_86 255-register limit"
-  Right (MkAmperePlan
-    aid bid cid inTy m.rows m.cols m.inner
-    sc.tileM sc.tileN sc.tileK sc.sgM sgCols wm wn mTiles nTiles kSteps
-    aRpc aChunks bRpc bChunks sc.pipelineStages (minus sc.pipelineStages 2)
-    stageBA stageBB totalBA totalBB)
 
 dimRegP : Nat -> PtxState -> (String, PtxState)
 dimRegP n st = let (d, next) = r64 st in (d, mov ".u64" d (show n) next)
@@ -163,35 +52,26 @@ emitMatAddr rdT1 base row stride col sh dst =
 -- `Swizzle<2,4,3>`: `off ^ ((off & 0x180) >> 3)` (64B A rows, 0 padding)
 emitCuteSwizzlePtx : CuteSwizzle -> String -> String -> String -> PtxState -> PtxState
 emitCuteSwizzlePtx sw offReg tmpReg dstReg =
-  let maskStr = case sw of
-                  Swizzle343 => "0x380"
-                  Swizzle243 => "0x180"
+  let maskStr = "0x" ++ hexPad 3 (cast (cuteSwizzleMask sw))
   in op3 "xor.b32" dstReg offReg tmpReg
-     . op3 "shr.u32" tmpReg tmpReg "3"
+     . op3 "shr.u32" tmpReg tmpReg (show (cuteSwizzleShift sw))
      . op3 "and.b32" tmpReg offReg maskStr
 
-emitWarpOrigin : WarpCols -> String -> String -> String -> Nat -> Nat -> PtxState -> PtxState
-emitWarpOrigin WarpCols1 rWarp rWm rWn wm _  =
+emitWarpOrigin : Nat -> Nat -> String -> String -> String -> Nat -> Nat -> PtxState -> PtxState
+emitWarpOrigin 0 _ rWarp rWm rWn wm _ =
   op3 "mul.lo.u32" rWm rWarp (show wm) . mov ".u32" rWn "0"
-emitWarpOrigin WarpCols2 rWarp rWm rWn wm wn =
+emitWarpOrigin shift cols rWarp rWm rWn wm wn =
   op3 "mul.lo.u32" rWn rWn (show wn)
-  . op3 "and.b32" rWn rWarp "1"
+  . op3 "and.b32" rWn rWarp (show (minus cols 1))
   . op3 "mul.lo.u32" rWm rWm (show wm)
-  . op3 "shr.u32" rWm rWarp "1"
-emitWarpOrigin WarpCols4 rWarp rWm rWn wm wn =
-  op3 "mul.lo.u32" rWn rWn (show wn)
-  . op3 "and.b32" rWn rWarp "3"
-  . op3 "mul.lo.u32" rWm rWm (show wm)
-  . op3 "shr.u32" rWm rWarp "2"
-emitWarpOrigin WarpCols8 rWarp rWm rWn wm wn =
-  op3 "mul.lo.u32" rWn rWn (show wn)
-  . op3 "and.b32" rWn rWarp "7"
-  . op3 "mul.lo.u32" rWm rWm (show wm)
-  . op3 "shr.u32" rWm rWarp "3"
+  . op3 "shr.u32" rWm rWarp (show shift)
 
 rangeN : Nat -> List Nat
-rangeN Z     = []
-rangeN (S k) = rangeN k ++ [k]
+rangeN n = go n []
+  where
+    go : Nat -> List Nat -> List Nat
+    go 0 acc = acc
+    go (S i) acc = go i (i :: acc)
 
 allocAccQuad : PtxState -> ((String, String, String, String), PtxState)
 allocAccQuad s0 =
@@ -211,16 +91,22 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitAmperePlan : PtxKernelHeader -> AmperePlan -> PtxState -> Either String PtxState
-emitAmperePlan hdr p st0 = do
+emitAmperePlan : PtxKernelHeader -> CheckedContraction -> AmperePacking -> PtxState -> Either String PtxState
+emitAmperePlan hdr tile p st0 = do
   let mElem = amperePtxElem p.inTy
+      sc = tile.sched
+      stages = sc.pipelineStages
+      slot = rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root
+      Just aid = slot tile.desc.lhsSlot | Nothing => Left "missing PTX MMA left input"
+      Just bid = slot tile.desc.rhsSlot | Nothing => Left "missing PTX MMA right input"
+      Just cid = slot tile.desc.outBufSlot | Nothing => Left "missing PTX MMA output"
   st1 <- loadValidatedParamsP hdr st0
-  rdA <- lookupRegP st1 p.aId
-  rdB <- lookupRegP st1 p.bId
-  rdC <- lookupRegP st1 p.cId
-  let (rdM, s2) = dimRegP p.rows st1
-      (rdN, s3) = dimRegP p.cols s2
-      (rdK, s4) = dimRegP p.inner s3
+  rdA <- lookupRegP st1 aid
+  rdB <- lookupRegP st1 bid
+  rdC <- lookupRegP st1 cid
+  let (rdM, s2) = dimRegP tile.rows st1
+      (rdN, s3) = dimRegP tile.cols s2
+      (rdK, s4) = dimRegP tile.inner s3
       (rCx, s5) = r32 s4; (rCy, s6) = r32 s5; (rTid, s7) = r32 s6
       (rWarp, s8) = r32 s7; (rLane, s9) = r32 s8; (rWm, s10) = r32 s9; (rWn, s11) = r32 s10
       (rdRowB, s12) = r64 s11; (rdColB, s13) = r64 s12
@@ -229,13 +115,13 @@ emitAmperePlan hdr p st0 = do
       (rOff, s20) = r32 s19; (rSwzT, s21) = r32 s20; (rSwz, s22) = r32 s21
       (rDstS, s23) = r32 s22; (rTmp, s24) = r32 s23
       (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
-      s27 = mov ".u32" rStWr (show (minus p.stages 1))
+      s27 = mov ".u32" rStWr (show (minus stages 1))
           $ mov ".u32" rStCur "0"
           $ mov ".u32" rSmB0 (sharedName RightStages)
           $ mov ".u32" rSmA0 (sharedName LeftStages)
-          $ op3 "mul.wide.u32" rdColB rCx (show p.tileN)
-          $ op3 "mul.wide.u32" rdRowB rCy (show p.tileM)
-          $ emitWarpOrigin p.sgCols rWarp rWm rWn p.warpM p.warpN
+          $ op3 "mul.wide.u32" rdColB rCx (show sc.tileN)
+          $ op3 "mul.wide.u32" rdRowB rCy (show sc.tileM)
+          $ emitWarpOrigin p.columnShift sc.sgN rWarp rWm rWn p.warpM p.warpN
           $ op3 "and.b32" rLane rTid "31"
           $ op3 "shr.u32" rWarp rTid "5"
           $ mov ".u32" rTid "%tid.x"
@@ -265,46 +151,34 @@ emitAmperePlan hdr p st0 = do
         in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], 16, " ++ pIgnore ++ ";")
            $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ base ++ ", " ++ rdSrc ++ ", " ++ pIgnore ++ ";")
            $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc bounds
-      emitCopyAChunk : String -> String -> Nat -> PtxState -> PtxState
-      emitCopyAChunk kbR stAOff chIdx s =
-        let sa = op3 "shl.b32" rColL rTmp "3"          -- colHalf = (tid & 3) * 8
-               $ op3 "and.b32" rTmp rTid "3"
-               $ addRowChunk rRowL (chIdx * p.aRowsPerChunk)
-               $ op3 "shr.u32" rRowL rTid "2" s
-            sb = op3 "or.b32" rOff rOff rTmp           -- raw byteOff = (rowL << 6) | ((tid & 3) << 4)
+      emitChunk : CuteSwizzle -> String -> String -> Nat -> PtxState -> PtxState
+      emitChunk sw kbR stage ch s =
+        let (packets, bits) = rowPackets sw
+            (base, rows) = case sw of
+              Swizzle243 => (rSmA0, p.aRowsPerChunk)
+              Swizzle343 => (rSmB0, p.bRowsPerChunk)
+            sa = op3 "shl.b32" rColL rTmp "3"
+               $ op3 "and.b32" rTmp rTid (show (minus packets 1))
+               $ addRowChunk rRowL (ch * rows)
+               $ op3 "shr.u32" rRowL rTid (show bits) s
+            sb = op3 "or.b32" rOff rOff rTmp
                $ op3 "shl.b32" rTmp rTmp "4"
-               $ op3 "shl.b32" rOff rRowL "6" sa
-            sc = op3 "add.u32" rDstS rDstS rSwz
-               $ op3 "add.u32" rDstS rSmA0 stAOff
-               $ emitCuteSwizzlePtx Swizzle243 rOff rSwzT rSwz sb
-            sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL sc)
-        in copyVector rdA rdM rdK
-           $ op3 "add.u64" rdCol kbR rdCol
-           $ op3 "add.u64" rdRow rdRowB rdRow sd
-      emitCopyBChunk : String -> String -> Nat -> PtxState -> PtxState
-      emitCopyBChunk kbR stBOff chIdx s =
-        let sa = op3 "shl.b32" rColL rTmp "3"          -- colHalf = (tid & 7) * 8
-               $ op3 "and.b32" rTmp rTid "7"
-               $ addRowChunk rRowL (chIdx * p.bRowsPerChunk)
-               $ op3 "shr.u32" rRowL rTid "3" s
-            sb = op3 "or.b32" rOff rOff rTmp           -- raw byteOff = (rowL << 7) | ((tid & 7) << 4)
-               $ op3 "shl.b32" rTmp rTmp "4"
-               $ op3 "shl.b32" rOff rRowL "7" sa
-            sc = op3 "add.u32" rDstS rDstS rSwz
-               $ op3 "add.u32" rDstS rSmB0 stBOff
-               $ emitCuteSwizzlePtx Swizzle343 rOff rSwzT rSwz sb
-            sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL sc)
-        in copyVector rdB rdK rdN
-           $ op3 "add.u64" rdCol rdColB rdCol
-           $ op3 "add.u64" rdRow kbR rdRow sd
+               $ op3 "shl.b32" rOff rRowL (show (bits + 4)) sa
+            dst = op3 "add.u32" rDstS rDstS rSwz
+                $ op3 "add.u32" rDstS base stage
+                $ emitCuteSwizzlePtx sw rOff rSwzT rSwz sb
+            sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL dst)
+        in case sw of
+          Swizzle243 => copyVector rdA rdM rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdRowB rdRow sd
+          Swizzle343 => copyVector rdB rdK rdN $ op3 "add.u64" rdCol rdColB rdCol $ op3 "add.u64" rdRow kbR rdRow sd
       emitAsyncStage : String -> String -> String -> PtxState -> PtxState
       emitAsyncStage kbR stAOff stBOff s0 =
-        let sA = foldl (\s, ch => emitCopyAChunk kbR stAOff ch s) s0 (rangeN p.aChunks)
-            sB = foldl (\s, ch => emitCopyBChunk kbR stBOff ch s) sA (rangeN p.bChunks)
+        let sA = foldl (\s, ch => emitChunk Swizzle243 kbR stAOff ch s) s0 (rangeN p.aChunks)
+            sB = foldl (\s, ch => emitChunk Swizzle343 kbR stBOff ch s) sA (rangeN p.bChunks)
         in insn "cp.async.commit_group;" sB
       emitPrologueStage : Nat -> PtxState -> PtxState
       emitPrologueStage stIdx s0 =
-        let sa = mov ".u64" rdPreKb (show (stIdx * p.tileK))
+        let sa = mov ".u64" rdPreKb (show (stIdx * sc.tileK))
                $ mov ".u32" rStBOff (show (stIdx * p.stageBB))
                $ mov ".u32" rStAOff (show (stIdx * p.stageBA)) s0
         in emitAsyncStage rdPreKb rStAOff rStBOff sa
@@ -321,7 +195,7 @@ emitAmperePlan hdr p st0 = do
                      $ emitCuteSwizzlePtx Swizzle243 rOff rSwzT rSwz
                      $ op3 "or.b32" rOff rOff rTmp
                      $ op3 "add.u32" rTmp rLanHi (show kByte)
-                     $ op3 "shl.b32" rOff rRowL "6"
+                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets Swizzle243) + 4))
                      $ op3 "add.u32" rRowL rRowL rLan15
                      $ op3 "add.u32" rRowL rWm (show (mi * 16)) s
                   sB = op2 "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16" bs ("[" ++ rDstS ++ "]")
@@ -331,7 +205,7 @@ emitAmperePlan hdr p st0 = do
                      $ op3 "or.b32" rOff rOff rTmp
                      $ op3 "shl.b32" rTmp rTmp "1"
                      $ op3 "add.u32" rTmp rWn (show (ni * 8))
-                     $ op3 "shl.b32" rOff rRowL "7"
+                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets Swizzle343) + 4))
                      $ op3 "add.u32" rRowL rLan15 (show kHalf) sA
               in insn ("mma.sync.aligned.m16n8k16.row.col.f32." ++ mElem ++ "." ++ mElem ++ ".f32 "
                        ++ cs ++ ", " ++ as ++ ", " ++ bs ++ ", " ++ cs ++ ";") sB
@@ -341,26 +215,26 @@ emitAmperePlan hdr p st0 = do
   -- `rStCur` visible (RAW) and confirms all warps finished reading `rStWr` from
   -- the previous step (WAR), so the prefetch into `rStWr` overlaps with MMA on `rStCur`.
   let (hdrL, s48) = freshLbl "mma_k_hdr" (mov ".u64" rdKb "0" s47)
-      s49 = foldl (\s, si => emitPrologueStage si s) s48 (rangeN (minus p.stages 1))
+      s49 = foldl (\s, si => emitPrologueStage si s) s48 (rangeN (minus stages 1))
       s50 = op3 "mul.lo.u32" rStBOff rStCur (show p.stageBB)
           $ op3 "mul.lo.u32" rStAOff rStCur (show p.stageBA)
           $ emitAsyncStage rdPreKb rStAOff rStBOff
           $ op3 "mul.lo.u32" rStBOff rStWr (show p.stageBB)
           $ op3 "mul.lo.u32" rStAOff rStWr (show p.stageBA)
-          $ op3 "add.u64" rdPreKb rdKb (show ((minus p.stages 1) * p.tileK))
+          $ op3 "add.u64" rdPreKb rdKb (show ((minus stages 1) * sc.tileK))
           $ insn "bar.sync 0;"
-          $ insn ("cp.async.wait_group " ++ show p.waitKeep ++ ";")
+          $ insn ("cp.async.wait_group " ++ show (minus stages 2) ++ ";")
           $ label hdrL s49
       s51 = foldl (\s, ks => emitMmaKStep ks s) s50 (rangeN p.kSteps)
       s52 = insn "cp.async.wait_group 0;"
           $ insn ("@" ++ pHasN ++ " bra " ++ hdrL ++ ";")
           $ op3 "setp.lt.u64" pHasN rdKb rdK
-          $ op3 "add.u64" rdKb rdKb (show p.tileK)
+          $ op3 "add.u64" rdKb rdKb (show sc.tileK)
           $ insn ("selp.u32 " ++ rStWr ++ ", 0, " ++ rStWr ++ ", " ++ pWrap ++ ";")
-          $ op3 "setp.ge.u32" pWrap rStWr (show p.stages)
+          $ op3 "setp.ge.u32" pWrap rStWr (show stages)
           $ op3 "add.u32" rStWr rStWr "1"
           $ insn ("selp.u32 " ++ rStCur ++ ", 0, " ++ rStCur ++ ", " ++ pWrap ++ ";")
-          $ op3 "setp.ge.u32" pWrap rStCur (show p.stages)
+          $ op3 "setp.ge.u32" pWrap rStCur (show stages)
           $ op3 "add.u32" rStCur rStCur "1" s51
       -- C-fragment lane offsets matching `UOp.Proof.TensorCore.ampereFragC`
       (rGrp, s53) = r32 s52; (rTg, s54) = r32 s53
@@ -396,12 +270,11 @@ emitAmperePlan hdr p st0 = do
 export
 emitAmpereTensorMma : PtxKernelHeader -> Either String (PtxLaunchPlan, PtxState)
 emitAmpereTensorMma hdr = do
-  let spec = hdr.kernel
-  let MapTiledMma m = spec.launch | _ => Left "PTX kernel has no selected MMA tile"
-      ig = indexKernel spec
-  plan <- parseAmperePlan spec ig m
-  state <- emitAmperePlan hdr plan initPtxState
-  let slabs = [Reserve LeftStages plan.totalBA, Reserve RightStages plan.totalBB]
+  let MapTiledMma m = hdr.kernel.launch | _ => Left "PTX kernel has no selected MMA tile"
+      AmpereMatrix plan = m.engine | AppleMatrix => Left "PTX kernel has a Metal tile"
+  state <- emitAmperePlan hdr m plan initPtxState
+  let stages = m.sched.pipelineStages
+      slabs = [Reserve LeftStages (stages * plan.stageBA), Reserve RightStages (stages * plan.stageBB)]
       launch = MkPtxLaunchPlan hdr slabs 16
                  (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK) m.sched.regsPerThread
   Right (launch, state)

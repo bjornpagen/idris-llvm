@@ -95,8 +95,8 @@ secureLoansST idx fg = whenST (any hasLoan fg.regions) $ do
       pure owner
 
 public export
-buildFnIndexST : STTable s SumLayoutInfo -> FnGraph -> ST s (FnIndexST s)
-buildFnIndexST sumTbl fg = do
+buildFnIndexST : LayoutTable -> FnGraph -> ST s (FnIndexST s)
+buildFnIndexST layouts fg = do
   let nCap = definitionCapacity fg; rCap = regionCapacity fg
   let rCnt = length fg.regions
   defs <- definitionTableST fg
@@ -105,8 +105,7 @@ buildFnIndexST sumTbl fg = do
   ok0 <- newSTTable nCap; vc0 <- newSTTable nCap; pr0 <- newSTBitSet nCap
   forEachST fg.nodes (\nd => do
     modifyST byRgn nd.home (\cur => Just (nd :: fromMaybe [] cur))
-    isTrk <- isTrackedTyST sumTbl nd.ty
-    whenST (isTrk && not (isImmortalVal nd)) $ do
+    whenST (isTrackedLayoutTy nd.ty layouts && not (isImmortalVal nd)) $ do
       setBitST trkNI nd.nodeId
       -- Loads take a credit at execution. A projected value has no
       -- credit until retained, and instead owes every backing root.
@@ -124,8 +123,7 @@ buildFnIndexST sumTbl fg = do
   forEachST fg.regions (\rn => do
     insertST rTbl rn.rgnId rn
     forEachST rn.args (\arg => do
-      tracked <- isTrackedTyST sumTbl arg.argTy
-      whenST tracked $ do
+      whenST (isTrackedLayoutTy arg.argTy layouts) $ do
         setBitST trkNI arg.argId
         insertST ok0 arg.argId (if arg.argMode == Borrow then VOBorrowed else VOOwned)))
   forEachST (reverse fg.regions) (\rn =>
@@ -348,7 +346,7 @@ computeTermLiveIntoST idx sc live stk rn = do
   mTn <- resultAtST idx.defs rn.term
   whenJustST mTn (\tn => do
     case tn.instr of
-      InstSwitch arms defR => forEachST (switchEntries arms defR) (unionRgn . fst)
+      InstSwitch arms defR => forEachST (switchTargets arms defR) unionRgn
       InstJump targetR => unionChildMinusParamsIntoST idx sc targetR live
       _ => pure ()
     roles <- scopeRolesST sc rn.term
@@ -389,7 +387,7 @@ regionOutTargetsST defs rn = do
   mTn <- resultAtST defs rn.term
   whenJustST mTn (\tn => case tn.instr of
     InstJump tR => do _ <- pushSTVec out tR; pure ()
-    InstSwitch arms defR => forEachST (switchEntries arms defR) (\(t, _) => do _ <- pushSTVec out t; pure ())
+    InstSwitch arms defR => forEachST (switchTargets arms defR) (\t => do _ <- pushSTVec out t; pure ())
     _                               => pure ())
   toListSTVec out
 
@@ -401,6 +399,7 @@ promoteFieldsInScopeST : FnIndexST s -> List RegionId -> STBitSet s -> STBitSet 
 promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
   rgnHasCall <- newSTBitSet idx.rgnCap; rgnConSums <- newSTTable idx.rgnCap
   rebuilt <- newSTBitSet idx.nodeCap
+  delivered <- newSTBitSet idx.nodeCap
   backing <- newSTTable idx.nodeCap
   -- The reverse and forward scans of a region are consecutive. One
   -- region stamp scopes each use without clearing a function-wide table.
@@ -417,7 +416,13 @@ promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
         -- that record even when the surrounding container has a different type.
         forEachST nd.src (\u => do
           Just candidate <- resultAtST idx.defs u | Nothing => pure ()
-          let (_, [v], InstField s c _) = viewNode candidate | _ => pure ()
+          let (ty, [v], InstField s c _) = viewNode candidate | _ => pure ()
+          -- Packing a projected sum across a region boundary also
+          -- requires its surviving siblings to outlive the parent.
+          -- The target constructor need not rebuild the source type.
+          case ty of
+            TSum _ => whenST (candidate.home /= r) (setBitST delivered v)
+            _ => pure ()
           whenST (s == sid && c == ctor) $ do
             Just home <- homeOfST idx v | Nothing => pure ()
             whenST (home /= r) (setBitST rebuilt v)))
@@ -576,7 +581,8 @@ promoteFieldsInScopeST idx scopeRgns scopeSet callMoves beyond promSet = do
                       Just fcl => do hit <- crosses fcl; ifST hit (pure True) (crosses (S fcl))
                     -- Promoting a child may release its container and siblings earlier.
                     rebuild <- testBitST rebuilt fid
-                    pDesc <- ifST (descHasCall || dCon || rebuild || moves) (crosses stmtLen) (pure False)
+                    handoff <- testBitST delivered cid
+                    pDesc <- ifST (descHasCall || dCon || rebuild || moves || handoff) (crosses stmtLen) (pure False)
                     whenST (pCon || pCall || pDesc || pSib) (setBitST promSet fid)
                 _ => pure ()))))
   where
@@ -624,7 +630,7 @@ computeLiveInFixpointST idx sc = do
       forEachST rn.stmts (\sid => do mSn <- resultAtST idx.defs sid; whenJustST (mSn >>= childBodyOf) addPred)
       mTn <- resultAtST idx.defs rn.term
       whenJustST mTn (\tn => case tn.instr of
-        InstSwitch arms defR => forEachST (switchEntries arms defR) (addPred . fst)
+        InstSwitch arms defR => forEachST (switchTargets arms defR) addPred
         InstJump targetR => addPred targetR
         _                               => pure ())))
   curLive <- newSTBitSet idx.nodeCap; markStk <- newSTVec 32

@@ -221,6 +221,19 @@ equalRefinement pairs ((ri, u, t) :: rs) p@(outIdx, bPos, Z) =
   else equalRefinement pairs rs p
 equalRefinement _ _ _ = Nothing
 
+-- A type index can identify a constructor on a different runtime
+-- value from the one just matched. Establish the layout on the cell
+-- actually projected, including closed type-family results.
+export
+projectIndexed : Loc -> SumInfo -> CtorInfo -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
+projectIndexed loc info ci slot cell b = case info.ctors of
+  [_] => emitField loc ci slot cell b
+  _ => do
+    (actual, next) <- emitTag loc cell b
+    let (expected, lit) = emitConst (CBits W32 Unsigned (cast ci.ctorId)) next
+    (_, checked) <- emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
+    emitField loc ci slot cell checked
+
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
@@ -238,6 +251,8 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   let fillStatic : Nat -> List LocalVal -> List LocalVal
       fillStatic _ []              = []
       fillStatic i (VErased :: rs) = maybe VErased VStatic (lookup i stBinds) :: fillStatic (S i) rs
+      fillStatic i (VRuntime u TUnit :: rs) =
+        maybe (VRuntime u TUnit) (VRefined u TUnit) (lookup i stBinds) :: fillStatic (S i) rs
       fillStatic i (v :: rs)       = v :: fillStatic (S i) rs
   let fVals' = fillStatic 0 fVals
   normScrut0 <- normaliseTypeTerm (closeWithIndexRefs fc lenv scrutTyTerm)
@@ -283,7 +298,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                         rtBefore = length (filter not (take argIdx trimE))
                     in case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
                          (Just False, Just fTy) =>
-                           bindL (pure (emitField (fcToLoc fc) ci rtBefore u b1)) $ \(fUid, b2) =>
+                           bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) =>
                              ok ((outIdx, fUid, fTy) :: rest, b2)
                          _ => ok (rest, b1)
                   Nothing => ok (rest, b1)

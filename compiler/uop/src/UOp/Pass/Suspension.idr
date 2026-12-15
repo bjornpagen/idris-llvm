@@ -33,7 +33,6 @@ record Registry (0 s : Type) where
   constructor RegistryOf
   base : Nat
   groups : STRef s (List (Ty, Family s))
-  sources : STTable s (OrigST s)
   staticCells : Bool
 
 forceName : Nat -> String
@@ -125,11 +124,7 @@ prepare reg (i, f) =
       rs <- mapListST (expandStmtsST (\u => do
         Just xs <- lookupST edit.before u | _ => pure [u]
         pure (xs ++ [u]))) rows
-      let fg = MkFnGraph f.fnName ret f.root (ns ++ added) rs
-      whenST (any (\n => n.op == OpMemoDelay) f.nodes) $ do
-        source <- mkOrigST fg
-        insertST reg.sources i source
-      pure (Just fg)
+      pure (Just (MkFnGraph f.fnName ret f.root (ns ++ added) rs))
 
 -- The entry takes the payload that was read. Cache hits do no writes.
 -- On a miss, install Running before the evaluator can observe this cell
@@ -169,15 +164,17 @@ finish reg originals sums main = do
   regs <- newSTVec 32
   nodes <- newSTVec 64
   let sites = concatMap (\(f, fam) => map (\site => (site, f.answer)) fam.sites) entries
+      indexed = indexFrom 0 originals
+  sources <- liftSourcesST fst sites indexed
   Just impl <- mapStrictST (\(site, answer) => do
-    Just src <- lookupST reg.sources site.fnIdx | _ => pure Nothing
+    Just src <- lookupST sources site.fnIdx | _ => pure Nothing
     Right fn <- extractBodyST src site answer rmap nmap todo regs nodes | _ => pure Nothing
     pure (Just fn)) (sortBy (\a, b => compareSites (fst a) (fst b)) sites)
     | Nothing => pure (Left "incomplete suspension body relocation")
   Just fs <- mapStrictST (\(i,fg) => do
-    Just src <- lookupST reg.sources i | Nothing => pure (Just fg)
+    Just src <- lookupST sources i | Nothing => pure (Just fg)
     Right out <- finalizeOrigST src | _ => pure Nothing
-    pure (Just out)) (indexFrom 0 originals)
+    pure (Just out)) indexed
     | Nothing => pure (Left "a suspension still references a detached body")
   groups <- mapListST (\(f, call) => do
     let shapes = map (map fst . capParams) call.sites
@@ -190,8 +187,7 @@ closeSuspensions : Bool -> UIRModule -> Either String UIRModule
 closeSuspensions statics m = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
-  sources <- newSTTable (length m.fns)
-  let reg = RegistryOf top groups sources statics
+  let reg = RegistryOf top groups statics
   Just sums <- mapStrictST (closeSum (closing reg)) m.sums
     | _ => pure (Left "unresolved closure in suspension layout")
   Just fns <- mapStrictST (prepare reg) (indexFrom 0 m.fns)

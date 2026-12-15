@@ -66,6 +66,25 @@ indexDomainST st bounds n = case (n.instr, n.src) of
       Just body <- lookupNatMap st.rgns rid | Nothing => pure ()
       forEachST (zip body.params exts) (\(iv, ext) => insertNatMap bounds iv ext)
 
+extentLiteral : UOpNode -> Maybe Integer
+extentLiteral nd = case nd.instr of
+  InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
+  _ => Nothing
+
+export
+literalExtentST : STNatMap s UOpNode -> UOpId -> ST s (Maybe Integer)
+literalExtentST nodes u = map (>>= extentLiteral) (lookupNatMap nodes u)
+
+-- Test the product by division. An empty axis suppresses allocation
+-- of elements, including the suffix of a high-rank shape.
+export
+fitsExtentsST : (UOpId -> ST s (Maybe Integer)) -> Integer -> List UOpId -> ST s Bool
+fitsExtentsST upper capacity [] = pure (capacity > 0)
+fitsExtentsST upper capacity (u :: us) = do
+  Just k <- upper u | Nothing => pure False
+  if k <= 0 then pure True
+    else if k > capacity then pure False else fitsExtentsST upper (capacity `div` k) us
+
 record Pull where
   constructor MkPull
   access, producer : UOpId
@@ -89,17 +108,12 @@ pullST st uses bounds n = do
   let (InstReturn, [v]) = (term.instr, term.src) | _ => pure Nothing
   True <- ifST (isManagedTy n.ty) (map (maybe False isImmortalVal) (lookupNatMap st.nodes v)) (pure True)
     | False => pure Nothing
-  True <- fits (denseArrayLimit rank (tySize n.ty)) prod.src | False => pure Nothing
+  True <- fitsExtentsST upper (denseArrayLimit rank (tySize n.ty)) prod.src | False => pure Nothing
   Just bindings <- bindAxes rank body.params args prod.src | Nothing => pure Nothing
   pure (Just (MkPull n.nodeId prodId n.home body bindings v))
   where
-    constant : UOpNode -> Maybe Integer
-    constant nd = case nd.instr of
-      InstConst (CBits W64 Signed raw) => Just (interpBits W64 Signed raw)
-      _ => Nothing
-
     literal : UOpId -> ST s (Maybe Integer)
-    literal u = map (>>= constant) (lookupNatMap st.nodes u)
+    literal = literalExtentST st.nodes
 
     -- Preserve the checked allocation even for rank one. A successful
     -- guard gives an upper bound without duplicating the guard itself.
@@ -107,15 +121,9 @@ pullST st uses bounds n = do
     upper u = do
       Nothing <- lookupNatMap bounds u | Just len => map (map (subtract 1)) (literal len)
       Just nd <- lookupNatMap st.nodes u | Nothing => pure Nothing
-      let InstGuard g _ _ = nd.instr | _ => pure (constant nd)
+      let InstGuard g _ _ = nd.instr | _ => pure (extentLiteral nd)
       let Just (Guarded _ (SignedSliceWithin _ len) _) = guardCondition g nd.src | _ => pure Nothing
       literal len
-
-    fits : Integer -> List UOpId -> ST s Bool
-    fits capacity [] = pure (capacity > 0)
-    fits capacity (u :: us) = do
-      Just k <- upper u | Nothing => pure False
-      if k <= 0 then pure True else if k > capacity then pure False else fits (capacity `div` k) us
 
     binding : UOpId -> UOpId -> UOpId -> ST s (Maybe (UOpId, UOpId))
     binding p i e = do

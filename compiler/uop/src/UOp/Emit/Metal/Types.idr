@@ -237,40 +237,39 @@ Eq TileRasterOrder where
   RasterSerpentineM a == RasterSerpentineM b = a == b
   _                   == _                   = False
 
-||| Closed MMA lowering plan pairing each backend mode strictly with the
-||| parameters meaningful to it.
+||| A cooperative tensor always targets the newer Metal profile. Its
+||| source headers and the instruction selector consume this same choice.
 public export
 data MetalMmaPlan
-  = PlanSimdgroup TileRasterOrder
+  = PlanSimdgroup MetalTier TileRasterOrder
   | PlanMetal4Coop TileRasterOrder
 
 public export
 Eq MetalMmaPlan where
-  PlanSimdgroup r1  == PlanSimdgroup r2  = r1 == r2
+  PlanSimdgroup a r1 == PlanSimdgroup b r2 = a == b && r1 == r2
   PlanMetal4Coop r1 == PlanMetal4Coop r2 = r1 == r2
   _                 == _                 = False
 
 public export
 record MetalEmitConfig where
   constructor MkMetalEmitConfig
-  tier          : MetalTier
   mmaPlan       : MetalMmaPlan
   emitResidency : Bool
 
 public export
 defaultMetalM2Config : MetalEmitConfig
 defaultMetalM2Config =
-  MkMetalEmitConfig GpuMetalM2 (PlanSimdgroup RasterLinear) False
+  MkMetalEmitConfig (PlanSimdgroup GpuMetalM2 RasterLinear) False
 
 public export
 defaultMetalM6Config : MetalEmitConfig
 defaultMetalM6Config =
-  MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup (RasterSerpentineM 31)) True
+  MkMetalEmitConfig (PlanSimdgroup GpuMetalM6 (RasterSerpentineM 31)) True
 
 public export
 metal4CoopTensorConfig : MetalEmitConfig
 metal4CoopTensorConfig =
-  MkMetalEmitConfig GpuMetalM6 (PlanMetal4Coop RasterLinear) True
+  MkMetalEmitConfig (PlanMetal4Coop RasterLinear) True
 
 public export
 record MetalState where

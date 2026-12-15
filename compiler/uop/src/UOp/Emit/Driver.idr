@@ -953,7 +953,7 @@ record StackGraph (0 s : Type) where
   constructor Graph
   rows : Vertices s
   finalizer : Maybe Nat
-  sums : STNatMap s Disposal
+  sums : SumTable s Disposal
   failed : STRef s (Maybe String)
 
 connect : StackGraph s -> Nat -> Nat -> Transfer -> ST s ()
@@ -965,7 +965,7 @@ connect g i j how = do
 
 dropValue : StackGraph s -> Nat -> Ty -> ST s ()
 dropValue g i ty = forEachST (releaseTargets ty) (\sid => do
-  Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+  Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
   connect g i dest.full RetainFrame)
 
 -- Each full-release group is already maximal under musttail. Its pop
@@ -977,13 +977,13 @@ releaseGraph tailBase g groups = do
     full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
     forEachST group.members (\si => do
       children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) 0 []]
-      insertNatMap g.sums si.sumId (Release full children group.stepGroup)))
+      putSumEntry g.sums si.sumId (Release full children group.stepGroup)))
   forEachST groups (\group => forEachST group.members (\si => do
-    Just node <- lookupNatMap g.sums si.sumId | Nothing => writeSTRef g.failed (Just "missing release entry")
+    Just node <- lookupSumEntry g.sums si.sumId | Nothing => writeSTRef g.failed (Just "missing release entry")
     Just peers <- readSTVec g.rows node.full | Nothing => writeSTRef g.failed (Just "missing release group")
     _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) (if isJust node.step then tailBase else 0) [] :: peers)
     eachReleaseTarget si (\sid => do
-      Just dest <- lookupNatMap g.sums sid | Nothing => pure ()
+      Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
       connect g node.children dest.full RetainFrame
       unlessST (resumesIn node.step dest.step)
                (connect g node.full dest.full RetainFrame))))
@@ -1025,7 +1025,7 @@ callsST g slots tailCC i f = do
             -- Fused unpack bypasses the helper, but its children fit the
             -- same entry bound (fusedDropBound).
             (InstReset ReleaseFields, TSum id) => do
-              Just route <- lookupNatMap g.sums id | Nothing => pure ()
+              Just route <- lookupSumEntry g.sums id | Nothing => pure ()
               connect g i route.children RetainFrame
             (_, ty) => dropValue g i ty
     case nd.instr of
@@ -1047,20 +1047,20 @@ orderedRootsST tp rows jobs = do
   _ <- pushSTVec rows [Calls workerName 0 [(pull, RetainFrame)]]
   targets <- mapListST (\abi => do
     dest <- case abi.invocation of
-      OnList _ _ _ _ (IntoCell _ body _ _) => do
-        -- A scan takes the worker arguments followed by the output cell.
-        let area = incomingArea tp CCC body.retTy (body.params ++ [(body.retTy, Borrow)])
+      OnList _ _ _ _ (IntoCell selector body _ _) => do
+        let area = incomingArea tp CCC body.retTy [(selector.ty, ()), (body.retTy, ())]
         pushSTVec rows [Calls (scanName abi.mapId) area []]
       OnList _ _ _ _ ByValue => pure abi.workerId
+      OnOrdinal {} => pure abi.workerId
       OnHome _ => pure abi.workerId
     pure (dest, RetainFrame)) jobs
   _ <- replaceSTVec rows pull [Calls pullName 0 targets]
   pure ()
 
 export
-planStack : TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
+planStack : {lays : LayoutTable} -> TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
             Either String StackPlan
-planStack tp checked m plan = runST (\s => do
+planStack {lays} tp checked m plan = runST (\s => do
   let slots = linkedSlots m.fns
       jobs = if tp.arch == ArchWasm64 then [] else map workerABI (workers (planJobs plan))
       n = length m.fns
@@ -1074,7 +1074,7 @@ planStack tp checked m plan = runST (\s => do
     let incoming = incomingArea tp (if tail then CCTail else CCC) f.retTy f.params
     _ <- pushSTVec rows [Calls f.fnName incoming []]
     pure ())
-  orderedRootsST tp rows jobs
+  orderedRootsST tp rows (filter launches jobs)
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
@@ -1086,20 +1086,38 @@ planStack tp checked m plan = runST (\s => do
   finalizer <- ifST checked
     (Just <$> pushSTVec rows [Calls "__idris_release_cells" 0 []]) (pure Nothing)
   roots <- lenSTVec rows
-  g <- Graph rows finalizer <$> newSTNatMap (length m.sums) <*> newSTRef Nothing
+  g <- Graph rows finalizer <$> newSumTable lays <*> newSTRef Nothing
   releaseGraph (returnSlot tp) g groups
   whenJustST root (\(body,ty) => dropValue g body ty)
-  forEachST jobs (\abi => case abi.invocation of
-    OnHome mode => whenST (mode /= Borrow) (dropValue g abi.mapId abi.captures)
-    OnList src _ env mode _ => do
-      whenST (mode /= Borrow) (dropValue g abi.mapId (TSum src.sid))
-      whenST (env /= Borrow) (dropValue g abi.mapId abi.captures))
+  forEachST jobs $ \abi => do
+    -- Admission returns before the wrapper pulls work. Charge its
+    -- scalar argument area on this edge, independently of worker depth.
+    whenJustST (launchFor abi.invocation) $ \launch => do
+      let word = TInt W64 Unsigned
+          area = incomingArea tp CCC word (replicate (launchWords launch) (word, ()))
+      admission <- pushSTVec rows [Calls ("idris_rt_" ++ launchName launch) area []]
+      connect g abi.mapId admission RetainFrame
+      connect g abi.mapId n RetainFrame
+    let release = \mode, ty => whenST (mode /= Borrow) (dropValue g abi.mapId ty)
+    case abi.invocation of
+      OnHome env => release env abi.captures
+      OnList src _ env xs _ => do
+        release xs (TSum src.sid)
+        whenJustST env (\mode => release mode abi.captures)
+      OnOrdinal _ src env lo limit xs => do
+        -- The cursor and the singleton arm call the kernel directly.
+        -- Each visit returns to the same frame before the next one.
+        connect g abi.mapId abi.workerId RetainFrame
+        release xs (TSum src.sid)
+        release lo TBig
+        whenJustST limit (\mode => release mode TBig)
+        whenJustST env (\mode => release mode abi.captures)
   position <- newSTRef (the Nat 0)
   forEachST m.fns (\f => do
     i <- readSTRef position
     writeSTRef position (S i)
     wrap <- testBitST wrappers i
-    ifST wrap (connect g i n RetainFrame) (callsST g slots tailCC i f))
+    unlessST wrap (callsST g slots tailCC i f))
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
   sealStackST tp roots rows)
 
@@ -1909,10 +1927,10 @@ taggedExecutable plan shards opts dir = do
 -- output can already belong to the caller, even on a failed compilation.
 public export
 covering
-runLlvmPipeline : (mod : UIRModule) -> ShardPlan mod lays ->
+runLlvmPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> ShardPlan mod lays ->
                   List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
-runLlvmPipeline mod jobs shards opts = do
-  Right plan <- pure (planStack opts.target opts.checkedRuntime mod jobs) | Left err => pure (Left err)
+runLlvmPipeline {lays} mod jobs shards opts = do
+  Right plan <- pure (planStack {lays} opts.target opts.checkedRuntime mod jobs) | Left err => pure (Left err)
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path

@@ -113,7 +113,7 @@ SumKey = Either (List KeyNode) (Name, Either (List Ty) TypeArguments)
 
 public export
 ApplyKey : Type
-ApplyKey = (Nat, List (Either (List KeyNode) (Ty, Bits8)), Ty)
+ApplyKey = (Nat, Either (List KeyNode) (Ty, Bits8), Ty)
 
 export
 lookupSpec : SpecKey -> Specializations -> Maybe SpecStatus
@@ -147,7 +147,7 @@ record PolyApplySite where
   function   : FnInfo
   paPolySid  : Nat
   paFc       : FC
-  paArgSpecs : List (Either ClosedTerm Ty)
+  paArgument : Either ClosedTerm Ty
   paDoneCnt  : Nat
 
 public export
@@ -196,7 +196,7 @@ record LowerState where
   polyTys          : IntMap ClosedTerm
   polyMems         : IntMap (List PolyMember)
   polySites        : SortedMap ApplyKey PolyApplySite
-  premiseSites     : Sites
+  premiseSites     : IntMap Sites
   rustImports      : RustRegistry
 
 public export
@@ -243,13 +243,6 @@ finishRootM : RegionEnd -> LowerM FnGraph
 finishRootM end = case finishRoot end of
   Right fg => ok fg
   Left err => failE (ErrIO ("internal builder error: " ++ show err))
-
-||| Declared parameter ownership forwarded from Idris QTT multiplicity:
-||| quantity-1 (`isLinear`) on a managed type becomes `Unique`; unmanaged
-||| scalars (such as `%World`/`TUnit`) and unrestricted parameters are `Owned`.
-public export total
-paramOwnership : RigCount -> Ty -> OwnershipMode
-paramOwnership rig ty = if isLinear rig && isManagedTy ty then Unique else Owned
 
 public export
 emitApplyHandleM : FC -> ClosHandle -> UOpId -> List UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
@@ -432,14 +425,6 @@ functionScope n def (user, call) ty arity =
 public export total
 pickCallFc : LowerState -> FC -> FC -> FC
 pickCallFc st fc rfc = if rfc == EmptyFC || (isUserFC st.userMods fc && not (isUserFC st.userMods rfc)) then fc else rfc
-
-public export
-tryUnfoldStaticApp : {auto c : Ref Ctxt Defs} -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Core (Maybe ClosedTerm)
-tryUnfoldStaticApp fc fullN callArgs lenv = do
-  let staticApp = foldl (\acc, a => App fc acc (substStaticEnv lenv a)) (Ref fc Func fullN) callArgs
-  unfolded <- normaliseFullTerm staticApp
-  let progressed = case fst (unwindApp unfolded) of Ref _ Func n' => n' /= fullN; _ => True
-  pure (if progressed then Just unfolded else Nothing)
 
 -- Drop the root so transparent wrappers do not count as growth. Node
 -- boundaries prevent a name or literal from matching another's spelling.

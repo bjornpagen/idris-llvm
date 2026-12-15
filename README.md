@@ -98,7 +98,8 @@ Native PIE Binary (arm64-darwin, arm64-linux 4K/16K, x86_64-linux) & GPU Kernels
   zero escape hatches:
   - `UOp.Proof.Memory` — Perceus `dup`/`drop` cancellation, FBIP zero-net-alloc
     reuse, unique drop deallocation, erased-premise trust boundaries, and
-    hash-consing purity.
+    the exclusion of constructors, reference-count changes and heap projections
+    from hash-consing.
   - `UOp.Proof.Layout` — Small-tag, null, and guard-page niche disjointness
     from aligned raw heap addresses and DMP partition ordering.
   - `UOp.Proof.TensorCore` — Exact fragment bijections for Apple Metal 8×8×8

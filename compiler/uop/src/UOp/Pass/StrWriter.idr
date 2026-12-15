@@ -166,7 +166,7 @@ checkTailAccST g inSt accIdx accId = do
         whenST (not (isNamedCall OpTailCall g.fnName tn && length tn.src == length g.root.args && nthList accIdx tn.src == Just curB && not ob)) (writeSTRef okRef False)
       InstSwitch arms def => case tn.src of
         [scrut] => do bad <- testBitST chain scrut
-                      ifST bad (writeSTRef okRef False) (forEachST (switchEntries arms def) (\(ar, _) => do _ <- pushSTVec stk (ar, curB); pure ()))
+                      ifST bad (writeSTRef okRef False) (forEachST (switchTargets arms def) (\ar => do _ <- pushSTVec stk (ar, curB); pure ()))
         _ => writeSTRef okRef False
       InstCrash _ _ => do bad <- anyInBitsST chain tn.src; whenST bad (writeSTRef okRef False)
       _             => writeSTRef okRef False
@@ -279,14 +279,16 @@ tryLowerSelfRec usedNames swIdx fg0 = do
           Just swRaw => let (swOpt, _) = dceAndCompactFn usedNames swRaw
                         in Just (buildWrapper origName rootR.args swName Nothing, swOpt, swName)
   where
-    selfPosST : String -> Nat -> STNatMap s UOpNode -> Nat -> List UOpId -> ST s (Maybe (List Nat))
-    selfPosST _ _ _ _ [] = pure (Just [])
-    selfPosST oN ar nodes idx (u :: us) = do
+    -- At most one recursive statement can be spliced. Keep its definition
+    -- with its position while checking the rest of the unmodified spine.
+    selfPosST : String -> Nat -> STNatMap s UOpNode -> Nat -> Maybe (Nat, UOpNode) ->
+                List UOpId -> ST s (Maybe (Maybe (Nat, UOpNode)))
+    selfPosST _ _ _ _ found [] = pure (Just found)
+    selfPosST oN ar nodes idx found (u :: us) = do
       Just nd <- lookupNatMap nodes u | Nothing => pure Nothing
-      ifST (isNamedCall OpCall oN nd)
-        (ifST (length nd.src /= ar) (pure Nothing) (map (map (idx ::)) (selfPosST oN ar nodes (S idx) us)))
-        (selfPosST oN ar nodes (S idx) us)
-
+      let True = isNamedCall OpCall oN nd | False => selfPosST oN ar nodes (S idx) found us
+      let True = isNothing found && length nd.src == ar | False => pure Nothing
+      selfPosST oN ar nodes (S idx) (Just (idx, nd)) us
 
     rewritePostST : SwST s -> RegionId -> UOpId -> UOpId -> List UOpId -> UOpId -> List UOpId -> ST s (List UOpId)
     rewritePostST _ _ _ _ _ _ [] = pure []
@@ -304,12 +306,12 @@ tryLowerSelfRec usedNames swIdx fg0 = do
     transformOne : String -> Nat -> String -> UOpId -> STIdTable s Nat -> STRef s Bool -> SwST s -> RegionNode -> ST s Bool
     transformOne oN ar swN bP uses anyRecRef g rn = do
       let rid = rn.rgnId; oldSt = rn.stmts; termId = rn.term
-      Just selfPos <- selfPosST oN ar g.nodes 0 oldSt | Nothing => pure False
+      Just selfPos <- selfPosST oN ar g.nodes 0 Nothing oldSt | Nothing => pure False
       Just tn <- lookupNatMap g.nodes termId | Nothing => pure False
       case tn.instr of
-        InstSwitch _ _ => pure (null selfPos); InstCrash _ _ => pure (null selfPos)
+        InstSwitch _ _ => pure (isNothing selfPos); InstCrash _ _ => pure (isNothing selfPos)
         InstTailCall cn => do
-          let True = null selfPos | False => pure False
+          let Nothing = selfPos | Just _ => pure False
           ifST (cn == oN)
             (ifST (length tn.src /= ar) (pure False) (do insertNatMap g.nodes termId (retargetCall tn swN (bP :: tn.src)); pure True))
             (do cId <- addSwStmtST g TStr rid tn.src (InstCall cn)
@@ -319,7 +321,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
         InstReturn => do
           let [retV] = tn.src | _ => pure False
           case selfPos of
-            [] => do
+            Nothing => do
               emp <- isEmptyStrST g.nodes retV
               ifST emp (do insertNatMap g.nodes termId (mkTermNode termId rid [bP] InstReturn).node; pure True) (do
                 rv <- lookupNatMap g.nodes retV
@@ -335,8 +337,8 @@ tryLowerSelfRec usedNames swIdx fg0 = do
                             insertNatMap g.rgns rid ({ stmts := spliceStmt retV chainIds oldSt } rn); pure True))
                   (do bwId <- addSwStmtST g TBuilder rid [bP, retV] (InstExtCall (BuiltinCall SymStrPutS))
                       insertNatMap g.nodes termId (mkTermNode termId rid [bwId] InstReturn).node; insertNatMap g.rgns rid ({ stmts := oldSt ++ [bwId] } rn); pure True))
-            [sp] => do
-              let Just selfId = nthList sp oldSt | Nothing => pure False
+            Just (sp, selfNd) => do
+              let selfId = selfNd.nodeId
               1 <- readIdTableOr uses selfId 0 | _ => pure False
               stmtIdx <- newSTNatMap (length oldSt); iRef <- newSTRef (the Nat 0)
               forEachST oldSt (\u => do i <- readSTRef iRef; writeSTRef iRef (S i); insertNatMap stmtIdx u i)
@@ -355,7 +357,6 @@ tryLowerSelfRec usedNames swIdx fg0 = do
               (bIn, newStPre) <- ifST (null pre) (pure (bP, beforeSp)) (do
                 (wId, preIds) <- emitStrPutChainST g rid bP pre Nothing; pure (wId, beforeSp ++ preIds))
               let trailing = filter (/= retV) remSt
-              Just selfNd <- lookupNatMap g.nodes selfId | Nothing => pure False
               ifST (null post && null trailing)
                 (do killSwNodeST g selfId rid; whenST (retV /= selfId) (killSwNodeST g retV rid)
                     insertNatMap g.nodes termId (mkTermNode termId rid (bIn :: selfNd.src) (InstTailCall swN)).node
@@ -363,7 +364,6 @@ tryLowerSelfRec usedNames swIdx fg0 = do
                 (do insertNatMap g.nodes selfId (mkStmtNode selfNd.nodeId TBuilder selfNd.home (bIn :: selfNd.src) (InstCall swN)).node
                     finalTail <- rewritePostST g rid selfId retV post termId remSt
                     insertNatMap g.rgns rid ({ stmts := newStPre ++ (selfId :: finalTail) } rn); pure True)
-            _ => pure False
         _ => pure False
 
     transformAll : String -> Nat -> String -> UOpId -> STIdTable s Nat -> STRef s Bool -> SwST s -> List RegionNode -> ST s Bool

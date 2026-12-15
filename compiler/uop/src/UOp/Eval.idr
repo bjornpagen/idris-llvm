@@ -815,7 +815,7 @@ evalCast op dst v = case literalCast op dst v of
   Just c => Right (constToVal c)
   Nothing => storageCast op dst v
 
-||| Exhaustive guard condition check over all 8 `GuardKind`s (zero unsound `_ = True`).
+||| Exhaustive guard condition check over `GuardKind` (zero unsound `_ = True`).
 public export
 checkGuardVal : GuardKind -> List Val -> Either MachineFault Bool
 checkGuardVal GuardNonZero [VBits w _ x] = Right (maskBits w x /= 0)
@@ -833,9 +833,8 @@ checkGuardVal GuardFinite [VF64 bits] = Right (isFiniteF64Bits bits)
 checkGuardVal GuardFitsByte [VBits W64 Signed x] =
   let sx = toSigned W64 x
   in Right (sx >= 0 && sx < 256)
-checkGuardVal GuardHoldsString [VArray a LinearStorage, VBits W64 Signed off, VBits W64 Signed len] =
-  Right (a /= 0 && toSigned W64 off >= 0 && toSigned W64 len >= 0)
-checkGuardVal GuardDistinctBuf [VArray a LinearStorage, VArray b LinearStorage] = Right (a /= b)
+checkGuardVal GuardTag [VBits W32 Unsigned actual, VBits W32 Unsigned expected] =
+  Right (maskBits W32 actual == maskBits W32 expected)
 checkGuardVal gk _ = Left (FaultTypeError ("malformed guard operands for " ++ show gk))
 
 valToStr : Val -> String

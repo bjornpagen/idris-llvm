@@ -17,7 +17,9 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
+import Data.List.HasLength
 import Data.Maybe
+import Data.Nat
 import Data.Vect
 import Front.Builder
 import Front.Diag
@@ -27,6 +29,7 @@ import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.SumType
 import Front.Lower.Types
+import Libraries.Data.List.SizeOf
 import Front.Prims.Arith
 import UOp.Arena
 import UOp.Bits
@@ -76,13 +79,40 @@ lowerExprListH cb fc lenv ((t, ty) :: rs) b0 =
   bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
   bindL (lowerExprListH cb fc lenv rs b1) $ \(us, b2) => ok (u :: us, b2)
 
-public export
-lowerExprVect : {0 n : Nat} -> LowerCallbacks -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
-                FnBuilder -> LowerM (Vect n UOpId, FnBuilder)
-lowerExprVect _ _ _ [] b = ok ([], b)
-lowerExprVect cb fc lenv ((t, ty) :: rs) b0 =
-  bindL (cb.cbLowerExpr fc lenv t ty b0) $ \(u, b1) =>
-  bindL (lowerExprVect cb fc lenv rs b1) $ \(us, b2) => ok (u :: us, b2)
+-- The index is the actual Core action. Each step must lower exactly
+-- this operand and give the suffix its resulting builder on success.
+0 Step : Type
+Step = FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
+
+0 Lower : Scope -> Type
+Lower vs = Term vs -> Ty -> Step
+
+0 Inputs : Nat -> Type
+Inputs n = Core (Either FrontErr (Vect n UOpId, FnBuilder))
+
+data InOrder : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)) ->
+               (0 start : FnBuilder) -> (0 run : Inputs n) -> Type where
+  Empty : InOrder evaluateOne [] b (ok ([], b))
+  FirstThen : {0 more : FnBuilder -> Inputs n} ->
+              {0 inputs : Vect n (Term vs, Ty)} ->
+              (0 suffix : (next : FnBuilder) -> InOrder evaluateOne inputs next (more next)) ->
+              InOrder evaluateOne ((arg,t) :: inputs) b
+                (bindL (evaluateOne arg t b) $ \pair =>
+                 bindL (more (snd pair)) $ \rest => ok (fst pair :: fst rest, snd rest))
+
+total
+lowerExprVect : {0 n : Nat} -> Lower vs -> (inputs : Vect n (Term vs, Ty)) -> FnBuilder -> Inputs n
+lowerExprVect _ [] b = ok ([], b)
+lowerExprVect evaluateOne ((arg,t) :: inputs) b =
+  bindL (evaluateOne arg t b) $ \pair =>
+  bindL (lowerExprVect evaluateOne inputs (snd pair)) $ \rest => ok (fst pair :: fst rest, snd rest)
+
+total
+0 ordered : {0 n : Nat} -> (evaluateOne : Lower vs) -> (inputs : Vect n (Term vs, Ty)) ->
+            (b : FnBuilder) -> InOrder evaluateOne inputs b (lowerExprVect evaluateOne inputs b)
+ordered _ [] _ = Empty
+ordered evaluateOne ((_,_) :: inputs) _ = FirstThen {more = lowerExprVect evaluateOne inputs} (ordered evaluateOne inputs)
+
 
 isPureClosedData : Term vars -> Bool
 isPureClosedData (PrimVal _ _)          = True
@@ -114,15 +144,54 @@ declaredSpine (S n) env raw = do
     Bind fc x b@(Pi {}) cod => Bind fc x b <$> declaredSpine n (b :: env) cod
     _ => pure ty
 
+-- The newest locals are exactly the supplied arguments followed by
+-- the missing binders. Build the call once, in decreasing index order.
+total
+0 Slots : Scope -> Nat -> Type
+Slots vs n = (i : Nat) -> LT i n -> (x : Name ** IsVar x i vs)
+
+total
+0 extendSlots : {0 x : Name} -> Slots vs n -> Slots (x :: vs) (S n)
+extendSlots {x} _ Z _ = (x ** First)
+extendSlots before (S i) (LTESucc lt) = case before i lt of
+  (nm ** p) => (nm ** Later p)
+
+total
+applySlots : FC -> (n : Nat) -> (0 slots : Slots vs n) -> Term vs -> Term vs
+applySlots _ Z _ tm = tm
+applySlots fc (S i) slots tm =
+  applySlots fc i (\j, lt => slots j (lteSuccRight lt))
+    (App fc tm (Local fc Nothing i (slots i reflexive).snd))
+
+data EtaSpine : FC -> NameType -> Name -> Nat -> Nat -> Term vs -> Term vs -> Type where
+  AllSupplied : {0 fc : FC} -> {0 fn : Name} -> {0 slots : Slots vs n} -> {0 declared : Term vs} ->
+                EtaSpine fc nt fn n Z declared (applySlots fc n slots (Ref fc nt fn))
+  OneMore : {0 fc : FC} -> {0 fn : Name} -> {0 vs : Scope} -> {0 x : Name} -> {0 dom : Term vs} ->
+            {0 loc, pfc : FC} -> {0 rig : RigCount} -> {0 info : PiInfo (Term vs)} ->
+            {0 cod, body : Term (x :: vs)} ->
+            (0 rest : EtaSpine fc nt fn (S n) k cod body) ->
+            EtaSpine fc nt fn n (S k) (Bind loc x (Pi pfc rig info dom) cod)
+                                        (Bind fc x (Lam fc rig info dom) body)
+
+data Abstraction : FC -> NameType -> Name -> Nat -> Nat -> Term vs -> Type where
+  MissingBinder : {0 fc : FC} -> {0 fn : Name} -> Abstraction fc nt fn n k declared
+  EtaBody : {0 fc : FC} -> {0 fn : Name} ->
+            (body : Term vs) -> (0 exact : EtaSpine fc nt fn n k declared body) ->
+            Abstraction fc nt fn n k declared
+
 -- The declaration supplies both scope and multiplicity. Stop at the
 -- definition's arity, without entering a function returned by its body.
 total
-abstractRemaining : FC -> Nat -> Term vs -> Term vs -> Maybe (Term vs)
-abstractRemaining _ Z _ tm = Just tm
-abstractRemaining fc (S n) (Bind _ x (Pi _ rig info dom) cod) tm =
-  Bind fc x (Lam fc rig info dom) <$>
-    abstractRemaining fc n cod (App fc (weaken tm) (Local fc Nothing 0 First))
-abstractRemaining _ (S _) _ _ = Nothing
+abstractRemaining : (fc : FC) -> (nt : NameType) -> (fn : Name) -> (n : Nat) ->
+                    (0 slots : Slots vs n) -> (k : Nat) -> (ty : Term vs) ->
+                    Abstraction fc nt fn n k ty
+abstractRemaining fc nt fn n slots Z _ =
+  EtaBody (applySlots fc n slots (Ref fc nt fn)) (AllSupplied {slots})
+abstractRemaining fc nt fn n slots (S k) (Bind _ x (Pi _ rig info dom) cod) =
+  case abstractRemaining fc nt fn (S n) (extendSlots {x} slots) k cod of
+    EtaBody body exact => EtaBody (Bind fc x (Lam fc rig info dom) body) (OneMore exact)
+    MissingBinder => MissingBinder
+abstractRemaining _ _ _ _ _ (S _) _ = MissingBinder
 
 ||| Evaluate already-supplied arguments of an under-applied function, constructor,
 ||| or primitive hook strictly left-to-right BEFORE eta-expanding the remaining
@@ -136,20 +205,19 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
   Just gd <- lookupCtxtExact fullN defs.gamma
     | Nothing => failE (refuse RefUnsupported fc ("undefined symbol " ++ show fullN ++ " in partial application")
                           "ensure the callee is defined and imported")
-  stepSupplied gd.type args lenv [] b0
+  stepSupplied gd.type args lenv 0 (\_, lt => absurd lt) b0
   where
     stepSupplied : {0 vs : Scope} -> ClosedTerm -> List (Term vars) ->
-                   LocalEnv vs -> List (Term vs) -> FnBuilder ->
+                   LocalEnv vs -> (n : Nat) -> (0 slots : Slots vs n) -> FnBuilder ->
                    Core (Either FrontErr (UOpId, FnBuilder))
-    stepSupplied remTy [] extEnv revBoundArgs bCur = do
-      let need = minus arity (length args)
+    stepSupplied remTy [] extEnv n slots bCur = do
+      let need = minus arity n
       ty <- declaredSpine need Env.empty remTy
-      let applied = foldl (\acc, a => App fc acc a) (Ref fc nt fullN) (reverse revBoundArgs)
-      Just body <- pure (abstractRemaining fc need (weakenClosed extEnv ty) applied)
-        | Nothing => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
+      EtaBody body _ <- pure (abstractRemaining fc nt fullN n slots need (weakenClosed extEnv ty))
+        | MissingBinder => failE (refuse RefType fc ("partial application exceeds the declared type of " ++ show fullN)
                                "give the remaining parameters a concrete function type")
       cb.cbLowerExpr fc extEnv body expTy bCur
-    stepSupplied rawTy (arg :: rest) extEnv revBoundArgs bCur = do
+    stepSupplied rawTy (arg :: rest) extEnv n slots bCur = do
       ty <- normaliseHead rawTy
       case ty of
         Bind _ _ (Pi _ rig _ dom) cod =>
@@ -158,11 +226,11 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
               pushVal lv nextCod bNext =
                 let nm = MN (known Kx) 0 in
                 stepSupplied {vs = nm :: vs} nextCod rest (LCons {x = nm} lv extEnv)
-                  (Local fc Nothing 0 First :: map weaken revBoundArgs) bNext
+                  (S n) (extendSlots {x=nm} slots) bNext
           in if isErased rig
                then let sVal = substStaticEnv lenv arg in pushVal (VStatic sVal) (subst sVal cod) bCur
                else bindL (bindStaticArg cb fc lenv rig dom arg bCur) $ \case
-                 Just (v, next) => pushVal v (subst (case v of VStatic t => t; _ => ph) cod) next
+                 Just (v, next) => pushVal v (subst (staticValTerm v) cod) next
                  Nothing => do
                      hasRt <- hasRuntimeArg lenv arg
                      rel <- isRelevantInType 0 cod
@@ -189,40 +257,117 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
         _ => failE (refuse RefType fc ("cannot partially apply " ++ show fullN ++ " at non-function type " ++ show ty)
                       "check the callee's declared arity and type")
 
-||| Lower a fixed-arity PrimIO action directly (when `%World` is supplied) or wrapped
-||| in a verified `ClosHandle` thunk, checking lambda parameter arity once at the boundary.
-public export
-wrapIOActionVect : {0 n : Nat} -> FC -> Vect n (UOpId, Ty) -> Bool -> Ty ->
-                   (Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
-                   FnBuilder -> LowerM (UOpId, FnBuilder)
-wrapIOActionVect fc capArgs hasWorld expTy emitAct b0 =
-  case (hasWorld, expTy) of
-    (False, TClosure cid) =>
-      bindL (requireClosHandle fc cid) $ \h =>
-        bindL (pure (enterLambda (fcToLoc fc) h (toList capArgs) b0)) $ \(pIds, b1) =>
-          case (h.closBinder, zipVectList capArgs (drop 1 pIds)) of
-            (RuntimeBinder TUnit _, Just capParams) => pure $ do
-              (resUid, b2) <- emitAct capParams b1
-              finishBody (fcToLoc fc) (YieldValue resUid, b2)
-            _ => failE (refuse RefType fc "IO action signature mismatch" "expect one world argument and the captured values")
-    _ => pure (emitAct (map fst capArgs) b0)
+0 Emit : Nat -> Type
+Emit n = Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 
-||| Lower a fixed-arity vector of typed arguments then execute or thunk an IO emitter.
+-- Build the caller's environment in one pass. The child receives a
+-- fresh name for each value in this order, after the World binder.
+total
+captureLayout : Vect n UOpId -> Vect n (Term vs, Ty) -> List (UOpId, Ty)
+captureLayout [] [] = []
+captureLayout (u :: us) ((_,t) :: xs) = (u,t) :: captureLayout us xs
+
+total
+0 captureInputs : (us : Vect n UOpId) -> (xs : Vect n (Term vs, Ty)) ->
+                  unzip (captureLayout us xs) = (toList us, map Builtin.snd (toList xs))
+captureInputs [] [] = Refl
+captureInputs (u :: us) ((tm,t) :: xs) = rewrite captureInputs us xs in Refl
+
+total
+0 captureParams : (us : Vect n a) -> (ids : List b) -> (caps : Vect n b) ->
+                  (0 same : zipVectList us ids = Just caps) -> toList caps = ids
+captureParams [] [] [] Refl = Refl
+captureParams [] (_ :: _) [] Refl impossible
+captureParams (_ :: _) [] _ Refl impossible
+captureParams (_ :: more) (p :: ps) caps same with (zipVectList more ps) proof rec
+  _ | Nothing = absurd same
+  _ | Just xs = case same of
+    Refl => cong (p ::) (captureParams more ps xs rec)
+
+captureIO : {0 n : Nat} -> FC -> Vect n (Term vs, Ty) -> Ty -> Emit n -> FrontErr ->
+            Vect n UOpId -> FnBuilder -> LowerM (UOpId, FnBuilder)
+captureIO fc typedArgs expTy emitAct mismatch us b1 = case expTy of
+  TClosure cid =>
+    bindL (requireClosHandle fc cid) $ \h =>
+      bindL (pure (enterLambda (fcToLoc fc) h (captureLayout us typedArgs) b1)) $ \(ids, b2) =>
+        case (h.closBinder, ids) of
+          (RuntimeBinder TUnit _, _ :: args) => case zipVectList us args of
+            Just caps => pure $ do
+              (result, b3) <- emitAct caps b2
+              finishBody (fcToLoc fc) (YieldValue result, b3)
+            Nothing => failE mismatch
+          _ => failE mismatch
+  _ => failE mismatch
+
+ioMismatch : FC -> FrontErr
+ioMismatch fc = refuse RefType fc "IO action signature mismatch" "expect one world argument and the captured values"
+
+-- The only constructors describe forming the closure or executing it
+-- after the supplied World. Discarding the World value cannot discard
+-- its action. Both paths consume the builder produced by the operands.
+data Invocation : (0 evaluateOne : Lower vs) -> (0 inputs : Vect n (Term vs, Ty)) ->
+                  (0 worlds : List (Term vs)) -> (0 emit : Emit n) ->
+                  (0 ioSite : FC) -> (0 expTy : Ty) ->
+                  (0 b : FnBuilder) -> (0 run : Core (Either FrontErr (UOpId,FnBuilder))) -> Type where
+  CaptureAll : {auto 0 c : Ref Ctxt Defs} -> {auto 0 s : Ref Syn SyntaxInfo} ->
+           {auto 0 ls : Ref LSt LowerState} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
+           {0 evaluateOne : Lower vs} -> {0 inputs : Vect n (Term vs, Ty)} ->
+           (0 paid : InOrder evaluateOne inputs b values) ->
+           Invocation evaluateOne inputs [] emit ioSite ty b
+             (bindL values $ \pair => captureIO ioSite inputs ty emit (ioMismatch ioSite) (fst pair) (snd pair))
+  AfterWorld : {0 world : Term vs} -> {0 values : Inputs n} -> {0 emit : Emit n} ->
+           {0 evaluateOne : Lower vs} -> {0 inputs : Vect n (Term vs, Ty)} ->
+           (0 paid : InOrder evaluateOne inputs b values) ->
+           Invocation evaluateOne inputs [world] emit ioSite ty b
+             (bindL values $ \pair =>
+              bindL (evaluateOne world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit)))
+  Invalid : {0 first, second : Term vs} -> {0 rest : List (Term vs)} ->
+            Invocation evaluateOne inputs (first :: second :: rest) emit ioSite ty b (failE (ioMismatch ioSite))
+
 public export
-lowerWithIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) -> Bool -> Ty ->
+lowerWithIOVect : {0 n : Nat} -> LowerCallbacks -> FC -> LocalEnv vars -> Vect n (Term vars, Ty) ->
+                  List (Term vars) -> Ty ->
                   (Vect n UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerWithIOVect cb fc lenv typedArgs hasWorld expTy emitAct b0 =
-  bindL (lowerExprVect cb fc lenv typedArgs b0) $ \(us, b1) =>
-    wrapIOActionVect fc (zip us (map snd typedArgs)) hasWorld expTy emitAct b1
+lowerWithIOVect cb fc lenv inputs [] expTy emit b =
+  bindL (lowerExprVect (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b) $ \pair =>
+  captureIO fc inputs expTy emit (ioMismatch fc) (fst pair) (snd pair)
+lowerWithIOVect cb fc lenv inputs [world] _ emit b =
+  bindL (lowerExprVect (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b) $ \pair =>
+  bindL (cb.cbLowerExpr fc lenv world TUnit (snd pair)) $ \unit => pure (emit (fst pair) (snd unit))
+lowerWithIOVect _ fc _ _ (_ :: _ :: _) _ _ _ = failE (ioMismatch fc)
 
-||| Lower a dynamic-arity list of typed arguments then execute or thunk an IO emitter.
+total
+0 invocationOrder : {0 n : Nat} -> {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+                    {auto ls : Ref LSt LowerState} ->
+                    (cb : LowerCallbacks) -> (fc : FC) -> (lenv : LocalEnv vs) ->
+                    (inputs : Vect n (Term vs, Ty)) -> (worlds : List (Term vs)) ->
+                    (expTy : Ty) -> (emit : Emit n) -> (b : FnBuilder) ->
+                    Invocation (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs worlds emit fc expTy b
+                      (lowerWithIOVect cb fc lenv inputs worlds expTy emit b)
+invocationOrder cb fc lenv inputs [] _ _ b = CaptureAll (ordered (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b)
+invocationOrder cb fc lenv inputs [_] _ _ b = AfterWorld (ordered (\tm, ty, acc => cb.cbLowerExpr fc lenv tm ty acc) inputs b)
+invocationOrder _ _ _ _ (_ :: _ :: _) _ _ _ = Invalid
+
+-- The split must reconstruct both the declaration and every actual in
+-- order. A partial application is possible only with a genuine shortfall.
 public export
-lowerWithIOList : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars, Ty) -> Bool -> Ty ->
-                  (List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)) ->
-                  FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerWithIOList cb fc lenv typedArgs hasWorld expTy emitAct =
-  lowerWithIOVect cb fc lenv (Data.Vect.fromList typedArgs) hasWorld expTy (emitAct . toList)
+data Supplied : (0 types : List Ty) -> (0 actuals : List (Term vs)) -> Type where
+  PartialArgs : (0 short : LT (length actuals) (length types)) -> Supplied types actuals
+  Saturated : {0 n : Nat} -> (xs : Vect n (Term vs, Ty)) -> (rest : List (Term vs)) ->
+              (0 declared : map Builtin.snd (toList xs) = types) ->
+              (0 original : map Builtin.fst (toList xs) ++ rest = actuals) ->
+              Supplied types actuals
+
+public export total
+supplied : (types : List Ty) -> (actuals : List (Term vs)) -> Supplied types actuals
+supplied [] actuals = Saturated [] actuals Refl Refl
+supplied (_ :: _) [] = PartialArgs (LTESucc LTEZero)
+supplied (t :: ts) (a :: args) =
+  case supplied ts args of
+    PartialArgs short => PartialArgs (LTESucc short)
+    Saturated xs more declared original =>
+      Saturated ((a,t) :: xs) more (cong (t ::) declared) (cong (a ::) original)
 
 public export
 coerceI64ToExp : FC -> Ty -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)

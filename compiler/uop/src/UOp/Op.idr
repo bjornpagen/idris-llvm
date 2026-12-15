@@ -1154,8 +1154,7 @@ data GuardKind
   | GuardNonEmpty
   | GuardFinite
   | GuardFitsByte
-  | GuardHoldsString
-  | GuardDistinctBuf
+  | GuardTag
 
 public export
 guardKindCode : GuardKind -> Bits8
@@ -1165,8 +1164,7 @@ guardKindCode GuardInRange     = 2
 guardKindCode GuardNonEmpty    = 3
 guardKindCode GuardFinite      = 4
 guardKindCode GuardFitsByte    = 5
-guardKindCode GuardHoldsString = 6
-guardKindCode GuardDistinctBuf = 7
+guardKindCode GuardTag         = 8
 
 public export
 guardKindFromCode : Bits8 -> Maybe GuardKind
@@ -1176,8 +1174,7 @@ guardKindFromCode 2 = Just GuardInRange
 guardKindFromCode 3 = Just GuardNonEmpty
 guardKindFromCode 4 = Just GuardFinite
 guardKindFromCode 5 = Just GuardFitsByte
-guardKindFromCode 6 = Just GuardHoldsString
-guardKindFromCode 7 = Just GuardDistinctBuf
+guardKindFromCode 8 = Just GuardTag
 guardKindFromCode _ = Nothing
 
 public export
@@ -1192,8 +1189,7 @@ guardKindName GuardInRange     = "in_range"
 guardKindName GuardNonEmpty    = "nonempty"
 guardKindName GuardFinite      = "finite"
 guardKindName GuardFitsByte    = "fits_byte"
-guardKindName GuardHoldsString = "holds_str"
-guardKindName GuardDistinctBuf = "distinct_buf"
+guardKindName GuardTag         = "tag"
 
 public export
 Show GuardKind where
@@ -1210,15 +1206,13 @@ data GuardCondition a
   | NonEmptyString
   | FiniteDouble
   | FitsByte
-  | HoldsString a a
-  | DistinctFrom a
+  | MatchesTag a
 
 public export
 guardArity : GuardKind -> Nat
 guardArity GuardInBounds = 2
 guardArity GuardInRange = 3
-guardArity GuardHoldsString = 3
-guardArity GuardDistinctBuf = 2
+guardArity GuardTag = 2
 guardArity _ = 1
 
 public export
@@ -1236,8 +1230,7 @@ guardCondition GuardInRange     [off, cnt, sz]  = Just (Guarded off (SignedSlice
 guardCondition GuardNonEmpty    [s]             = Just (Guarded s NonEmptyString Refl)
 guardCondition GuardFinite      [x]             = Just (Guarded x FiniteDouble Refl)
 guardCondition GuardFitsByte    [x]             = Just (Guarded x FitsByte Refl)
-guardCondition GuardHoldsString [buf, off, len] = Just (Guarded buf (HoldsString off len) Refl)
-guardCondition GuardDistinctBuf [x, y]          = Just (Guarded x (DistinctFrom y) Refl)
+guardCondition GuardTag         [t, expected]   = Just (Guarded t (MatchesTag expected) Refl)
 guardCondition _ _ = Nothing
 
 public export
@@ -1297,8 +1290,7 @@ guardTyping k cause ts result = do
     (TStr, NonEmptyString, TStr) => True
     (TF64, FiniteDouble, TF64) => True
     (TInt W64 Signed, FitsByte, TInt W64 Signed) => True
-    (TBuffer, HoldsString (TInt W64 Signed) (TInt W64 Signed), TBuffer) => True
-    (TBuffer, DistinctFrom TBuffer, TBuffer) => True
+    (TInt W32 Unsigned, MatchesTag (TInt W32 Unsigned), TInt W32 Unsigned) => True
     _ => False
   Just view
 

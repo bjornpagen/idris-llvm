@@ -164,7 +164,7 @@ materializeSrcs fc nd = case nd.instr of
   InstArrayIndex => pure []
   _ => materializeListGo fc.fg.nodes fc nd.src
 
--- 3. OpGuard Emission (all 8 GuardKinds returning witnessed srcs[0])
+-- 3. OpGuard Emission (checks return their first operand)
 
 requireCondition : FnCtx s -> Loc -> CrashPayload LlvmVal -> LlvmVal -> ST s ()
 requireCondition fc loc payload cond = do
@@ -218,9 +218,7 @@ emitGuard fc nd srcs = do
       masked <- emitBinOp ctx "and" bits inf
       emitICmp ctx "ne" masked inf
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
-    buildGuardCond ctx _ (HoldsString _ _) =
-      failEmitVal ctx "holds_str on a buffer slice has no LLVM implementation"
-    buildGuardCond ctx v0 (DistinctFrom v1) = emitICmp ctx "ne" v0 v1
+    buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
 
 -- Fused unpack and region lowering
 
@@ -456,13 +454,16 @@ mutual
       InstDup => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitDup ctx v ty >> bindVal fc uid unitVal
-      InstDrop dk => do
-        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-        tag <- knownTokenCell fc nd
-        case tag of
-          Just kt => freeSumCell ctx v kt.sumId kt.ctor
-          Nothing => emitDropOfTy ctx v ty dk
-        bindVal fc uid unitVal
+      InstDrop dk => case fc.cells of
+        -- The only release in the scan is the old immediate at a tick.
+        ReservedCell {} => bindVal fc uid unitVal
+        FreshCells => do
+          Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+          tag <- knownTokenCell fc nd
+          case tag of
+            Just kt => freeSumCell ctx v kt.sumId kt.ctor
+            Nothing => emitDropOfTy ctx v ty dk
+          bindVal fc uid unitVal
       InstIsUnique => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitIsUnique ctx v ty >>= bindVal fc uid
@@ -475,7 +476,11 @@ mutual
       InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
       InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
-      InstExtCall (BuiltinCall sym) => emitExtCall ctx nd sym srcs >>= bindVal fc uid
+      InstExtCall (BuiltinCall sym) => case fc.cells of
+        FreshCells => emitExtCall ctx nd sym srcs >>= bindVal fc uid
+        ReservedCell {} => case (sym, srcs) of
+          (SymBigAdd, [v,_]) => emitBinOp ctx "add" v (ci64 2) >>= bindVal fc uid
+          _ => recordError ctx.mod "unexpected builtin in reserved scan"
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
                   RegionExit -> ST s ()
@@ -581,7 +586,12 @@ mutual
       bindFnParams : LayoutTable -> Nat -> List BlockArg -> ST s ()
       bindFnParams _ _ [] = pure ()
       bindFnParams t i (a :: ps) = do
-        bindVal fc a.argId (mkReg (llvmTy t a.argTy) ("%arg" ++ show i))
+        -- The reserved helper takes just the spine and output. Bind its
+        -- preceding counters locally to tagged zero, as in the adapter.
+        let value = case fc.cells of
+              FreshCells => mkReg (llvmTy t a.argTy) ("%arg" ++ show i)
+              ReservedCell _ items _ => if null ps then items else ci64 1
+        bindVal fc a.argId value
         bindFnParams t (S i) ps
 
       createRegionPhis : EmitCtx s -> LayoutTable -> BlockId -> List BlockArg -> List PhiId -> ST s (List PhiId)
@@ -632,7 +642,7 @@ lowerRegionTree fc treeRoot retMode =
 
 ||| Lower a complete `FnGraph` into the active `EmitCtx` reusing module `FnScratch` tables.
 public export
-emitFunctionBody : EmitCtx s -> FnGraph -> CallConv -> CellSource -> ST s ()
+emitFunctionBody : EmitCtx s -> (fg : FnGraph) -> CallConv -> CellSource fg -> ST s ()
 emitFunctionBody ctx fg fnCC cells = do
   let sc      = ctx.mod.scratch
       nodeCap = definitionCapacity fg

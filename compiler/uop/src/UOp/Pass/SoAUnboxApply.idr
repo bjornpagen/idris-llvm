@@ -172,9 +172,9 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
       forEachST fChain (\fi => do _ <- pushSTVec extraFields fi; pure ())
       pure leafId
 
-buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> (rank : Nat) -> RegionNode ->
+buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> (rank : Nat) -> Columns rank -> RegionNode ->
                          UOpId -> (exts : List UOpId) -> (0 exact : rank = length exts) -> FlatTree -> SoAColumn -> RwST s -> ST s UOpId
-buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts exact rootTree col rw = do
+buildColumnArrayNodeST gi nodeBound homeRgn rank layout oldBody retVal exts exact rootTree col rw = do
   newR <- allocRwRgnIdST rw
   cmap <- newSTNatMap gi.nodeCap
   args <- mapListST (traverseBlockArg (\u => do
@@ -194,29 +194,22 @@ buildColumnArrayNodeST gi nodeBound homeRgn rank oldBody retVal exts exact rootT
   baseStmts <- toListSTVec bStmts; exF <- toListSTVec extraFields
   termId <- allocRwTermST rw newR [leafId] InstReturn
   _ <- pushSTVec rw.newRgns (MkRegionNode newR (Just homeRgn) RgnArrayBody args [] (baseStmts ++ exF) termId)
-  allocRwStmtST rw (TArray rank col.scalarTy) homeRgn exts (InstArrayBuild rank newR) {arity = exact}
+  allocRwStmtST rw (columnTy layout col.scalarTy) homeRgn exts (InstArrayBuild rank newR) {arity = exact}
 
 -- 3. Column Root, View, Read, Store, Drop & Dup Rewriters
 
 emitRootColumnsST : STGraphIndex s -> Nat -> SoAPlan -> RwST s -> ST s (List UOpId)
 emitRootColumnsST gi nodeBound plan rw = case plan.arrKind of
-  AKBuild rank body retVal exts exact => do
+  AKBuild rank layout body retVal exts exact => do
     cVec <- newSTVec (length plan.product.columns)
     forEachST plan.product.columns (\c => do
-      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank body retVal exts exact plan.product.tree c rw
+      cid <- buildColumnArrayNodeST gi nodeBound plan.homeRgn rank layout body retVal exts exact plan.product.tree c rw
       _ <- pushSTVec cVec cid; pure ())
     colIds <- toListSTVec cVec
     bNodes <- lookupNatMapOr gi.rgnNodesMap body.rgnId []
     forEachST bNodes (\bn => setBitST rw.deadNodes bn.nodeId)
     setBitST rw.deadRgns body.rgnId; setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds
     pure colIds
-  AKAlloc ak cntId {exact} => do
-    cVec <- newSTVec (length plan.product.columns)
-    forEachST plan.product.columns (\c => do
-      cid <- allocRwStmtST rw (TLArray 1 c.scalarTy) plan.homeRgn [cntId] (InstAlloc ak) {arity = exact}
-      _ <- pushSTVec cVec cid; pure ())
-    colIds <- toListSTVec cVec
-    setBitST rw.deadNodes plan.rootId; insertNatMap rw.stmtRepls plan.rootId colIds; pure colIds
 
 emitColumnViewsST : List SoAColumn -> List ViewInfo -> STNatMap s (List UOpId) -> RwST s -> ST s ()
 emitColumnViewsST cols vs arrCols rw = forEachST vs (\vi => do
@@ -280,6 +273,10 @@ rewriteAllStoresST nodeMap bound fp rootCols ss rw = forEachST ss (\si => do
     stId <- allocRwStmtST rw TUnit si.home [cArr, si.idxId, leafId] InstStore
     _ <- pushSTVec stIds stId; pure ())
   ef <- toListSTVec exF; siL <- toListSTVec stIds
+  -- A sequenced store can also supply Unit to a later consumer.
+  case siL of
+    [] => pure ()
+    u :: _ => insertNatMap rw.substMap si.storeId u
   insertNatMap rw.stmtRepls si.storeId (ef ++ siL); setBitST rw.deadNodes si.storeId)
 
 rewritePerColOpST : List UOpId -> List a -> (a -> UOpId) -> (a -> UOpId -> ST s UOpId) -> RwST s -> ST s ()

@@ -450,47 +450,44 @@ closeFold wanted seed g = do
 
 public export
 runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)
-runTailPassWithStats mod1 layouts =
-  let multiSccMap    = computeMultiFnSccSet mod1
-      usedNames0     = foldl (\m, f => smInsert f.fnName () m) smEmpty mod1.fns
-  in runST (\s => do
-    usedRef <- newSTRef usedNames0
-    outVec  <- newSTVec (max 4 (length mod1.fns))
-    markedRef <- newSTRef (the Nat 0)
+runTailPassWithStats mod1 layouts = runST (\s => do
+    cg@(MkSTCallGraph count names marked _ _ _) <- computeCallGraphST {s} mod1
+    multi <- newSTBitSet (max 1 count)
+    forSuspendingST cg (\scc => case scc of
+      _ :: _ :: _ => forEachST scc (setBitST multi)
+      _ => pure ())
+    usedRef <- newSTRef names
+    indexRef <- newSTRef (the Nat 0)
+    outVec  <- newSTVec (max 4 count)
     selfRef <- newSTRef (the Nat 0)
     trmcRef <- newSTRef (the Nat 0)
     accRef  <- newSTRef (the Nat 0)
     forEachST mod1.fns (\fg => do
-      -- Count surviving transfers. A borrowed argument with a local owner
-      -- may have required a continuation during reference counting.
-      forEachCallST fg (\_, tail => whenST tail (modifySTRef markedRef S))
-      let inMulti = isJust (smLookup fg.fnName multiSccMap)
-      ifST inMulti
-        (do mAcc <- lowerAccumInFnST CountedResult fg
-            case mAcc of
-              Just (_, fgA) => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
-              Nothing  => do _ <- pushSTVec outVec fg; pure ())
-        (do used <- readSTRef usedRef
-            mPlan <- lowerTrmcPlanInFnST used layouts fg
-            case mPlan of
-              Just (TrmcSingleLoop fgT) => do
-                _ <- pushSTVec outVec fgT
-                modifySTRef trmcRef S
-              Just (TrmcSplitWorker fgE fgW) => do
-                writeSTRef usedRef (smInsert fgW.fnName () used)
-                _ <- pushSTVec outVec fgE
-                _ <- pushSTVec outVec fgW
-                modifySTRef trmcRef S
-              Nothing  => do
-                mAcc <- lowerAccumInFnST CountedResult fg
-                case mAcc of
-                  Just (_, fgA) => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
-                  Nothing  =>
-                    case lowerSelfTailLoopInFn fg of
-                      Just fgS => do _ <- pushSTVec outVec fgS; modifySTRef selfRef S
-                      Nothing  => do _ <- pushSTVec outVec fg; pure ()))
+      -- Both membership and name reservations refer to the source row.
+      -- A split appends another result without shifting later source IDs.
+      i <- readSTRef indexRef
+      writeSTRef indexRef (S i)
+      inMulti <- testBitST multi i
+      used <- readSTRef usedRef
+      plan <- ifST inMulti (pure Nothing) (lowerTrmcPlanInFnST used layouts fg)
+      case plan of
+        Just (TrmcSingleLoop fgT) => do
+          _ <- pushSTVec outVec fgT
+          modifySTRef trmcRef S
+        Just (TrmcSplitWorker fgE fgW) => do
+          writeSTRef usedRef (smInsert fgW.fnName i used)
+          _ <- pushSTVec outVec fgE
+          _ <- pushSTVec outVec fgW
+          modifySTRef trmcRef S
+        Nothing => do
+          mAcc <- lowerAccumInFnST CountedResult fg
+          case mAcc of
+            Just (_, fgA) => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
+            Nothing =>
+              case (if inMulti then Nothing else lowerSelfTailLoopInFn fg) of
+                Just fgS => do _ <- pushSTVec outVec fgS; modifySTRef selfRef S
+                Nothing  => do _ <- pushSTVec outVec fg; pure ())
     fns'    <- toListSTVec outVec
-    marked <- readSTRef markedRef
     selfCnt <- readSTRef selfRef
     trmcCnt <- readSTRef trmcRef
     accCnt  <- readSTRef accRef

@@ -4,6 +4,7 @@
 ||| Link each receipt to the actual save, selected arm and restored binders.
 module UOp.Pass.FrameCredits
 
+import Concurrent.Parallel
 import Data.DPair
 import Data.List
 import Data.Maybe
@@ -62,11 +63,14 @@ node g u = case denseLookup u g.nodes of Just (Result n) => Just n; _ => Nothing
 root : View -> Maybe RegionNode
 root g = denseLookup g.graph.root g.blocks
 
-frame : View -> UOpId -> FrameKind -> Nat -> Maybe (List UOpId)
-frame g u kind off = do
+frameNode : View -> UOpId -> FrameKind -> Nat -> Maybe UOpNode
+frameNode g u kind off = do
   n <- node g u
   guard (n.instr == InstFrameOp kind off)
-  pure n.src
+  pure n
+
+frame : View -> UOpId -> FrameKind -> Nat -> Maybe (List UOpId)
+frame g u kind off = map (.src) (frameNode g u kind off)
 
 literal : View -> UOpId -> Nat -> Maybe ()
 literal g u i = do
@@ -84,12 +88,12 @@ relative g top amount p = do
 slots : View -> (UOpId -> Maybe ()) -> View -> (UOpId -> Maybe ()) -> Activation -> Maybe ()
 slots writer writeBase reader readBase a = go a.fields a.stores a.actuals a.loads
   where
-    go : List Capture -> List UOpId -> List UOpId -> List UOpId -> Maybe ()
+    go : List (Spill a.packing) -> List UOpId -> List UOpId -> List UOpId -> Maybe ()
     go [] [] [] [] = Just ()
     go (f :: fs) (s :: ss) (x :: xs) (v :: vs) = do
       [p, u] <- frame writer s FrameFieldStore f.offset | _ => Nothing
-      [q] <- frame reader v FrameFieldLoad f.offset | _ => Nothing
-      load <- node reader v
+      load <- frameNode reader v FrameFieldLoad f.offset
+      [q] <- pure load.src | _ => Nothing
       actual <- denseLookup u writer.nodes
       guard (u == x && defTy actual == f.ty && load.ty == f.ty)
       writeBase p
@@ -115,7 +119,7 @@ route gs a = do
   [top, selector] <- pure entry.stmts | _ => Nothing
   [] <- frame disp top FrameTop 0 | _ => Nothing
   [ptr] <- frame disp selector FrameFieldLoad 0 | _ => Nothing
-  relative disp top kWordBytes ptr
+  relative disp top wordBytes ptr
   sw <- node disp entry.term
   guard (ret.argMode == Owned && sw.src == [selector] && SM.lookup (cast a.tag) disp.cases == Just a.arm)
   arm <- denseLookup a.arm disp.blocks
@@ -152,7 +156,7 @@ route gs a = do
     push : View -> UOpId -> UOpId -> Maybe ()
     push g base mark = do
       [] <- frame g base FramePush a.bytes | _ => Nothing
-      [p, k] <- frame g mark FrameFieldStore (minus a.bytes kWordBytes) | _ => Nothing
+      [p, k] <- frame g mark FrameFieldStore a.tagOffset | _ => Nothing
       guard (p == base)
       literal g k a.tag
 
@@ -198,25 +202,41 @@ send term ids counts c =
   let moved = mapMaybe (\(u, k) => map (MkPair u) k) (zip ids counts)
   in {rights.sent $= SM.insert term moved} c
 
-Sources : Type
-Sources = SM.SortedMap String (g : FnGraph ** CallCredits g)
+record Suspension (0 table : LayoutTable) where
+  constructor AtCall
+  0 suspendedBody : FnGraph
+  siteCredits : CallCredits table suspendedBody
+  originView : Maybe View
+
+Sources : LayoutTable -> Type
+Sources table = SM.SortedMap String (Suspension table)
+
+-- Keep a source index only when a resumed operation needs its tag or
+-- projection facts. Credit accounting alone retains no body reference.
+collectSource : SS.SortedSet String -> SS.SortedSet String -> Sources table ->
+                (g : FnGraph ** CallCredits table g) -> Sources table
+collectSource suspended need sources (g ** cs) =
+  if SS.contains g.fnName suspended
+    then let view = if SS.contains g.fnName need then Just (index g) else Nothing
+         in SM.insert g.fnName (AtCall g cs view) sources
+    else sources
 
 -- Synthetic sentinel rows have no suspended call.
 originalName : Activation -> Maybe String
 originalName a = case a.continuation of Sentinel => Nothing; _ => Just a.original
 
-amounts : Sources -> Activation -> Check (List (Maybe Credit))
-amounts sources a = case originalName a of
+amounts : Maybe (Suspension table) -> Activation -> Check (List (Maybe Credit))
+amounts origin a = case originalName a of
   Nothing => Right (map result a.fields)
-  Just name => do
-    Just (_ ** cs) <- pure (SM.lookup name sources)
+  Just _ => do
+    Just input <- pure origin
       | Nothing => Left (ErrUnverifiedCredit a.site "missing suspension source")
-    traverse (saved cs) a.fields
+    traverse (saved input.siteCredits) a.fields
   where
-    result : Capture -> Maybe Credit
+    result : Spill a.packing -> Maybe Credit
     result f = case f.role of Held _ => Just (Copies 0); _ => Nothing
 
-    saved : CallCredits g -> Capture -> Check (Maybe Credit)
+    saved : CallCredits table g -> Spill a.packing -> Check (Maybe Credit)
     saved cs f = case f.role of
       Plain => Right Nothing
       role => do
@@ -274,8 +294,8 @@ originOf graphs a = do
   guard g.needsOrigins
   pure a.original
 
-inherit : LayoutTable -> SM.SortedMap String View -> Activation -> Route -> Coverage -> Coverage
-inherit layouts origins a r c = case SM.lookup a.original origins of
+inherit : LayoutTable -> Maybe View -> Activation -> Route -> Coverage -> Coverage
+inherit layouts original a r c = case original of
   Nothing => c
   Just g => case node g a.callId of
     Nothing => c
@@ -287,20 +307,20 @@ inherit layouts origins a r c = case SM.lookup a.original origins of
           saved = SM.fromList (mapMaybe (origin g) row)
       in {rights.origins := FromCall tags fields saved} c
   where
-    origin : View -> (Capture, UOpId) -> Maybe (UOpId, UOpNode)
+    origin : View -> (Spill a.packing, UOpId) -> Maybe (UOpId, UOpNode)
     origin g (f, u) = do
       n <- node g f.source
       guard (n.op == OpReset || n.op == OpField)
       pure (u, n)
 
-    project : View -> SM.SortedMap UOpId UOpId -> (Capture, UOpId) -> Maybe (UOpId, SlotKey)
+    project : View -> SM.SortedMap UOpId UOpId -> (Spill a.packing, UOpId) -> Maybe (UOpId, SlotKey)
     project g names (f, u) = do
       n <- node g f.source
       (x, rest) <- projection (Result n)
       owner <- SM.lookup x names
       pure (u, owner, rest)
 
-    tag : View -> RegionId -> (Capture, UOpId) -> Maybe (UOpId, KnownTag)
+    tag : View -> RegionId -> (Spill a.packing, UOpId) -> Maybe (UOpId, KnownTag)
     tag g region (f, u) = do
       TSum sid <- pure f.ty | _ => Nothing
       si <- findSum sid layouts
@@ -309,12 +329,13 @@ inherit layouts origins a r c = case SM.lookup a.original origins of
       known <- mkKnownTag layouts sid cid
       pure (u, known)
 
-recordSite : LayoutTable -> Sources -> Targets -> SM.SortedMap String View -> SM.SortedMap String View ->
+recordSite : (layouts : LayoutTable) -> Sources layouts -> Targets -> SM.SortedMap String View ->
              Claims -> Activation -> Check Claims
-recordSite layouts sources targets graphs origins all a = do
+recordSite layouts sources targets graphs all a = do
   Just r <- pure (route graphs a)
     | Nothing => Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site "invalid frame save or restore"))
-  counts <- amounts sources a
+  let origin = SM.lookup a.original sources
+  counts <- amounts origin a
   start <- destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all))
   case a.continuation of
     Sentinel =>
@@ -327,7 +348,7 @@ recordSite layouts sources targets graphs origins all a = do
         Continue target => do
           -- A normal Owned transfer already pays one credit per actual.
           let Element extra _ = dispatchCredits counts
-          Right (update target (inherit layouts origins a r . receive r.params counts)
+          Right (update target (inherit layouts (origin >>= originView) a r . receive r.params counts)
                 (update a.dispatch (send r.exitId a.loads extra) restored))
         _ => Right restored
 
@@ -337,33 +358,31 @@ participating a = a.caller :: a.dispatch :: case a.continuation of
   _ => []
 
 export
-verifyFrameCredits : (layouts : LayoutTable) -> Counted originalGraph -> (m : UIRModule) ->
+verifyFrameCredits : (layouts : LayoutTable) -> (counted : Counted layouts originalGraph) -> (m : UIRModule) ->
                      LinkedProof PhPostFrames imports m ->
-                     FrameLoans m layouts -> Either OwnershipError ()
+                     FrameLoans layouts originalGraph counted m -> Either OwnershipError ()
 verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
       suspended = SS.fromList (mapMaybe originalName rows)
-      inputs = countedRows (\name => SS.contains name suspended) counted
-      sources = SM.fromList (map (\pair@(g ** _) => (g.fnName, pair)) inputs)
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
                                 then Just (g.fnName, index g) else Nothing) m.fns)
       need = SS.fromList (mapMaybe (originOf graphs) rows)
       targets = SM.fromList (mapMaybe (target graphs) rows)
-      origins = SM.fromList (mapMaybe (\(g ** _) => if SS.contains g.fnName need
-                                 then Just (g.fnName, index g) else Nothing) inputs)
-  claims <- foldlM (recordSite layouts sources targets graphs origins) SM.empty rows
-  traverse_ (inspect claims (linkedSignatures linked)) (fragments loans)
+      sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
+  claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows
+  checkOrdered (inspect claims (linkedSignatures linked)) (fragments loans)
   where
     audit : Claims -> Callees -> Fragment -> Check ()
     audit claims sigs (Built g grants via) = do
       let c = fromMaybe empty (SM.lookup g.fnName claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
         | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
-      ok <- relocated layouts sigs c.passed g
+      let facts = pendingChecks g
+      ok <- relocated layouts sigs c.passed g facts
       let pins = foldl (\m, grant => let (u, roots) = terminalGrant grant in SM.insert u roots m) SM.empty grants
           rights = { grants := pins, via := via } c.rights
-      verifyRestored rights layouts sigs g ok
+      verifyRestored rights layouts sigs g facts ok
 
     inspect : Claims -> Callees -> Fragment -> Check ()
     inspect claims sigs f = case audit claims sigs f of

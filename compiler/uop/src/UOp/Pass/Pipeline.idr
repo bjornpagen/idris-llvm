@@ -7,6 +7,8 @@
 ||| with phase-indexed witnesses through the final emission boundary.
 module UOp.Pass.Pipeline
 
+import Concurrent.Parallel
+import Data.DPair
 import Data.List
 import UOp.Arena
 import UOp.ExtSym
@@ -40,18 +42,9 @@ import public UOp.Pass.FrameCycles
 
 %default total
 
-checkFunctions : (FnGraph -> Either OwnershipError ()) -> UIRModule -> Either OwnershipError ()
-checkFunctions check m =
-  traverse_ (\fg => case check fg of
-                   Left err => Left (ErrOwnershipInFunction fg.fnName err)
-                   Right () => Right ()) m.fns
-
-||| Unboxed values carry no reference count. Their neighbours still do.
-public export
-verifyModulePerceus : LayoutTable -> (m : UIRModule) -> LinkedProof PhPostMemory imports m ->
-                      Either OwnershipError ()
-verifyModulePerceus layouts m linked =
-  checkFunctions (verifyIndexed layouts (linkedSignatures linked)) m
+mapLeft : (e -> e') -> Either e a -> Either e' a
+mapLeft f (Left e)  = Left (f e)
+mapLeft _ (Right x) = Right x
 
 -- Pipeline error, stats & phase-witnessed result
 
@@ -113,10 +106,6 @@ Show PipelineStats where
         ++ show s.tailStats ++ ", "
         ++ show s.frameStats ++ "}"
 
-mapLeft : (e -> e') -> Either e a -> Either e' a
-mapLeft f (Left e)  = Left (f e)
-mapLeft _ (Right x) = Right x
-
 checkStage : String -> (ph : Phase) -> (imports : RustRegistry) ->
              UIRModule -> Either PipelineError (VerifiedModule ph imports)
 checkStage stage ph imports m = mapLeft (ErrVerifyStage stage) (verifyModule ph imports m)
@@ -168,9 +157,11 @@ arrayTarget p = p.hardware
 realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
 realize imports ds (Planned target p _) = do
   let (inlined, stats) = inlineModuleWithStats p
-  verified <- checkStage "inline(PostDefunc)" PhPostDefunc imports inlined
-  projected <- mapLeft ErrDemand (optimizeTransitions (observeCalls verified.mod))
-  checked <- checkStage "transitions(PostDefunc)" PhPostDefunc imports projected
+  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
+  edits <- mapLeft ErrDemand (optimizeTransitions inlined)
+  accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
+    (checkRevision PhPostDefunc imports inlined linked edits)
+  let checked = MkVerifiedModule (revisedModule inlined edits) accepted
   let (unboxed, _) = runSoAUnboxWithStats checked.mod
   let (arrays, counts) = runArraysPassWithStats target unboxed
   scheduled <- checkStage "arrays(PostArrays)" PhPostArrays imports arrays
@@ -199,7 +190,8 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
 
 -- Every ownership-changing rewrite must preserve credits, loans and the
 -- destination protocol on the same graph as the linked proof.
-checkOwnership : LayoutTable -> (m : UIRModule) -> LinkedProof ph imports m -> Either PipelineError (Counted m)
+checkOwnership : (layouts : LayoutTable) -> (m : UIRModule) -> LinkedProof PhPostTRMC imports m ->
+                 Either PipelineError (Counted layouts m)
 checkOwnership layouts m linked =
   mapLeft (uncurry ErrSpecialized)
           (verifySpecializations layouts m linked)
@@ -223,11 +215,18 @@ allocate imports original selected layouts = do
   let (owned, stats) = memoryOutput rows
   checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
   _ <- verifyPromises (MkVerifiedModule owned checked)
-  _ <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
-  let (expanded, _) = runDropSpecAndExpandReuseWithStats layouts owned
-  verified <- mapLeft (ErrVerifyStage "dropspec+expandreuse(PostMemory)") (checkLinked PhPostMemory imports expanded)
-  _ <- checkOwnership layouts expanded verified
-  Right (MkVerifiedModule expanded verified, stats)
+  complete owned checked stats
+  where
+    complete : (owned : UIRModule) -> LinkedProof PhPostMemory imports owned ->
+               MemoryStats -> Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
+    complete owned checked counts = do
+      paid <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
+      let stage = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
+      edited <- mapLeft stage (runDropSpecAndExpandReuse layouts owned paid)
+      verified <- mapLeft stage (checkRevision PhPostMemory imports owned checked edited)
+      let Element answer _ = checkSpecializations layouts owned checked paid edited verified
+      _ <- mapLeft (uncurry ErrSpecialized) answer
+      Right (MkVerifiedModule (revisedModule owned edited) verified, counts)
 
 record MemoryPlan (0 imports : RustRegistry) where
   constructor MkMemoryPlan
@@ -254,7 +253,7 @@ lowerMemory : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArray
 lowerMemory target imports arrays = do
   let layouts = computeLayouts arrays.mod target
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
-  let (promoted, n) = runStaticPromotion tenv arrays.mod
+  let (promoted, n) = runStaticPromotion tenv arrays
   let original = observeCalls promoted
   routed <- mapLeft ErrDirectResult (routeResults tenv original)
   let (stage, selected, returns, preceding) = case routed of
@@ -275,10 +274,9 @@ lowerFrames target imports plan = do
   credits <- checkOwnership plan.layouts counted ok
   (frames ** (fs, loans)) <- mapLeft ErrFrames (runFrameCyclePlanningWithStats counted plan.layouts credits)
   linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
-  let verified = MkVerifiedModule frames linked
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
-  _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns verified.mod)
-  Right (verified, ts, fs)
+  _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns frames loans)
+  Right (MkVerifiedModule frames linked, ts, fs)
 
 -- The two passes may introduce joins and frame dispatchers. Only a site
 -- selected on the exact input of this run can reach the emitter.

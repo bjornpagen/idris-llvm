@@ -43,10 +43,7 @@ liftAll : STTable s ResolvedFamily -> List LambdaSite -> List FnGraph ->
           ST s (Either DefuncError (List FnGraph))
 liftAll families sites originals = do
   let indexed = indexFrom 0 originals
-  sources <- newSTTable (length originals)
-  forEachST indexed (\(i, fg) => whenST (any (\n => n.op == OpLambda) fg.nodes) $ do
-    source <- mkOrigST fg
-    insertST sources i source)
+  sources <- liftSourcesST id sites indexed
   regions <- newSTTable 32
   nodes <- newSTTable 64
   stack <- newSTVec 32
@@ -62,6 +59,18 @@ liftAll families sites originals = do
     pure (Right out)) indexed | Left e => pure (Left e)
   pure (Right (fns ++ lifted))
 
+-- A first-order traversal can still have a terminal case helper.
+-- Expose it at the same boundary as lifted closure applications.
+place : UIRModule -> List ResolvedFamily -> Nat -> Nat -> Nat ->
+        ST s (Either DefuncError (UIRModule, DefuncStats))
+place typed needed lambdas calls layouts = do
+  splits <- newSplits typed needed
+  specialized <- case splits of
+    Nothing => pure typed.fns
+    Just _ => mapListST (splitCalls splits typed) typed.fns
+  (output, n) <- finishSplits splits ({ fns := specialized } typed)
+  pure (Right (output, MkDefuncStats lambdas calls (layouts + n) (length needed + n)))
+
 -- Admission fixes the full closure table before the direct-parameter
 -- projection. That projection changes neither lambda nor apply signatures.
 -- Every family has a layout. Only an application needs a dispatcher.
@@ -69,9 +78,14 @@ export
 defunctionalizeModuleChecked : VerifiedModule PhPreDefunc imports ->
                               Either DefuncError (UIRModule, DefuncStats)
 defunctionalizeModuleChecked input = runST (\s => do
-  let m = eliminateDeadParams input.mod
+  let rows = input.mod.fns
+  Right packed <- ifST (all packedSource rows) (pure (Right rows)) (mapCheckedST {s} (\f => do
+    False <- pure (packedSource f) | True => pure (Right f)
+    Just g <- packSourceST f | Nothing => pure (Left (InvalidBody f.fnName "unresolved source edge"))
+    pure (Right g)) rows) | Left err => pure (Left err)
+  let m = eliminateDeadParams ({ fns := packed } input.mod)
   Right (originals, rows) <- collectPlan {s} m | Left err => pure (Left err)
-  ifST (null rows) (pure (Right ({ fns := originals } m, emptyDefuncStats))) $ do
+  ifST (null rows) (place ({ fns := originals } m) [] 0 0 0) $ do
     let families = map fst rows
         sites = concatMap (.sites) families
         calls = foldl (\n, (_, count) => n + count) 0 rows
@@ -87,9 +101,4 @@ defunctionalizeModuleChecked input = runST (\s => do
       Just graph <- rewriteBody table f | _ => pure (Left (InvalidBody f.fnName "unbound closure"))
       pure (Right graph)) (lifted ++ workers) | Left err => pure (Left err)
     let typed = MkUIRModule m.entryName sums [] fs
-    splits <- newSplits typed needed
-    specialized <- case splits of
-      Nothing => pure fs
-      Just _ => mapListST (splitCalls splits typed) fs
-    (output, n) <- finishSplits splits ({ fns := specialized } typed)
-    pure (Right (output, MkDefuncStats (length sites) calls (length layouts + n) (length workers + n))))
+    place typed needed (length sites) calls (length layouts))

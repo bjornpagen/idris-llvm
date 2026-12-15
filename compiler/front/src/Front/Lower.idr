@@ -114,13 +114,11 @@ describeGrowth nm ty sas env args slot prev next = do
       _ => ""
     rankChange _ _ = ""
 
--- A matching spelling in a project, a shadow package or a build directory
--- is an ordinary function. The installed origin only selects a candidate.
--- Defunctionalization still checks the recursion and the complete worker.
+-- Only an explicit home address comes from the library. Traversals
+-- carry their own operand and recursion evidence after specialization.
 scheduledRoot : {auto c : Ref Ctxt Defs} -> Name -> FC -> Nat -> Core (Maybe String)
 scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
   let Just symbol = (case (show nm, show source) of
-        ("Concurrent.Parallel.mapOrdered", "Concurrent.Parallel") => Just (mapRoot i)
         ("Concurrent.Sharded.at", "Concurrent.Sharded") => Just (atRoot i)
         _ => Nothing)
     | _ => pure Nothing
@@ -129,6 +127,17 @@ scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
   installed <- libInstallDirectory "idris-concurrency-0.1.0"
   pure (if pkg.name == "idris-concurrency" && pkg.dir == installed then Just symbol else Nothing)
 scheduledRoot _ _ _ = pure Nothing
+
+-- An expanded dispatcher can reuse an old node number for a different
+-- application. Publish the finished graph and replace its origins together.
+installBody : FnInfo -> FnBuilder -> FnGraph -> LowerState -> LowerState
+installBody info builder graph st =
+  let key : Int = cast info.fnIdx
+      recordSites : IntMap Sites -> IntMap Sites
+      recordSites = case sitesFor builder of
+        [] => IntMap.delete key
+        sites => IntMap.insert key sites
+   in { fnGraphs $= IntMap.insert key graph, premiseSites $= recordSites } st
 
 mutual
   cbs : LowerCallbacks
@@ -221,9 +230,8 @@ mutual
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
                           st3 <- get LSt
-                          put LSt ({ instances $= putSpec key (SpecResolved info)
-                                   , premiseSites $= sitesFor builder
-                                   , fnGraphs $= insert (cast info.fnIdx) fg } st3)
+                          put LSt (installBody info builder fg
+                            ({ instances $= putSpec key (SpecResolved info) } st3))
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
@@ -233,21 +241,6 @@ mutual
                               "fill all program holes before compilation")
           _              => rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
-
-  feedPolyArgs : {0 vs : Scope} -> FC -> LocalEnv vs -> Term vs ->
-                 List (Either ClosedTerm Ty) -> List UOpId -> List (Term vs) ->
-                 ({0 ws : Scope} -> LocalEnv ws -> Term ws -> List (Term ws) -> Core (Either FrontErr r)) ->
-                 Core (Either FrontErr r)
-  feedPolyArgs _ env body [] [] acc k = k env body (reverse acc)
-  feedPolyArgs fc env body (Left sArg :: sp) rts acc k =
-    feedPolyArgs fc env body sp rts (weakenClosed env sArg :: acc) k
-  feedPolyArgs fc env body (Right rtTy :: sp) (u :: rts) acc k =
-    let nm = MN (known Kx) 0 in
-    feedPolyArgs {vs = nm :: vs} fc (LCons {x = nm} (VRuntime u rtTy) env) (weaken body) sp rts
-      (Local fc Nothing 0 First :: map weaken acc) k
-  feedPolyArgs fc _ _ _ _ _ _ = failE (refuse RefType fc
-    "polymorphic call operands do not match the specialized signature"
-    "ensure each runtime parameter has one argument")
 
   lowerPolySite : ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
   lowerPolySite key site mems = do
@@ -261,7 +254,7 @@ mutual
       bindL (finishSubRegionM (CrashAt CrashPremiseFalse (fcToLoc site.paFc), enterArm b2)) $ \(defArm, b3) =>
       bindL (finishRootM (BranchOn tagUid arms defArm, b3)) $ \fg => do
         st1 <- get LSt
-        put LSt ({ fnGraphs $= insert (cast info.fnIdx) fg } st1)
+        put LSt (installBody info b3 fg st1)
         ok ()
     where
       buildArms : UOpId -> List UOpId -> List PolyMember -> FnBuilder ->
@@ -270,9 +263,17 @@ mutual
       buildArms pUid rtUids (m :: ms) b =
         bindL (pure (emitFields (fcToLoc m.pmFc) m.pmCtor pUid (enterArm b))) $ \(capVals, ba1) =>
         peelCapLams LNil m.pmCapTm capVals [] $ \capEnv, bodyTm, _ =>
-          feedPolyArgs m.pmFc capEnv bodyTm site.paArgSpecs rtUids [] $ \armEnv, armBody, argTms =>
-            bindL (lowerTail cbs m.pmFc armEnv (foldl (\f, a => App m.pmFc f a) armBody argTms)
-                             (TargetReturn site.function.retTy) ba1) $ \term =>
+          let target = TargetReturn site.function.retTy
+              invoke = case (site.paArgument, rtUids) of
+                (Left arg, []) =>
+                  lowerTail cbs m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
+                (Right ty, [u]) =>
+                  let nm = MN (known Kx) 0
+                      env = LCons {x = nm} (VRuntime u ty) capEnv
+                  in lowerTail cbs m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
+                _ => failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
+                              "supply one operand for a runtime parameter")
+          in bindL invoke $ \term =>
             bindL (finishSubRegionM term) $ \(armR, ba3) =>
             bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
@@ -520,7 +521,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty [] imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty empty imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
@@ -534,7 +535,7 @@ lowerModule entry mainMod doTrace imports = do
           Just signatures <- pure (closureSignatures stFin.closTable)
             | Nothing => failE (ErrIO "closure registry lost its declaration order")
           let allSums = map (\si => (si.sumId, map (.fieldTys) si.ctors)) (values stFin.sumInfos)
-              allFns  = attribute stFin.premiseSites (values stFin.fnGraphs ++ wrappers)
+              allFns  = attribute (concat (values stFin.premiseSites)) (values stFin.fnGraphs ++ wrappers)
           when doTrace $ coreLift (ignore $ fPutStrLn stderr "[trace] checking mutable cycles")
           case checkMutableCycles entry doTrace mainDef.location stFin.sumInfos allFns of
             Left err => failE err

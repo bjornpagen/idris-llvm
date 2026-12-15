@@ -5,18 +5,23 @@
 ||| share code (including the default) need no separate table entries.
 module UOp.Pass.Transition
 
+import Concurrent.Parallel
+import Data.DPair
 import Data.List
 import Data.Maybe
+import Data.So
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Pass.DefuncGraph
 import UOp.Pass.Demand
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
+import UOp.Switch
 import UOp.Types
 import UOp.Typed
 
@@ -33,13 +38,12 @@ record Dispatch where
   formal : UOpId
   sid : Nat
   cases : List (Integer, RegionId)
-  fallback : RegionId
+  states : SM.SortedMap RegionId Nat
+  order : List (RegionId, Nat)
+  labels : SM.SortedMap Integer Nat
 
-arms : Dispatch -> List RegionId
-arms d = d.fallback :: map snd d.cases
-
-dispatch : Demands -> Nat -> FnGraph -> Maybe Dispatch
-dispatch demands base g = do
+dispatchOf : Demands -> Nat -> FnGraph -> Maybe Dispatch
+dispatchOf demands base g = do
   r <- fastRootRegion g
   sw <- lookupNode r.term g.nodes
   InstSwitch cs def <- pure sw.instr | _ => Nothing
@@ -50,17 +54,30 @@ dispatch demands base g = do
   (i, p) <- parameterAt r v
   TSum s <- pure p.argTy | _ => Nothing
   _ <- guard (privateBoundary demands g.fnName)
-  pure (OnTag base r.rgnId r.term t i v s cs def)
+  let start = S base
+      (_, states, reversed, labels) =
+        foldl add (S start, SM.insert def start SM.empty, [(def,start)], SM.empty) cs
+  pure (OnTag base r.rgnId r.term t i v s cs states (reverse reversed) labels)
+  where
+    Inventory : Type
+    Inventory = (Nat, SM.SortedMap RegionId Nat, List (RegionId, Nat), SM.SortedMap Integer Nat)
+
+    add : Inventory -> (Integer, RegionId) -> Inventory
+    add (next, states, acc, labels) (k, r) =
+      let install = \q => if isJust (SM.lookup k labels) then labels else SM.insert k q labels
+      in case SM.lookup r states of
+        Just at => (next, states, acc, install at)
+        Nothing => (S next, SM.insert r next states, (r, next) :: acc, install next)
 
 Workers : Type
 Workers = SM.SortedMap String Dispatch
 
--- State zero seeds unconditional calls. Each selected worker occupies
--- a disjoint interval of region IDs. Its root denotes an unknown argument.
+-- State zero seeds unconditional calls. The root denotes an unknown
+-- argument. Shared destinations occupy one state, independent of raw IDs.
 indexWorker : Demands -> (Nat, Workers) -> FnGraph -> (Nat, Workers)
-indexWorker demands acc@(base, ws) g = case dispatch demands base g of
+indexWorker demands acc@(base, ws) g = case dispatchOf demands base g of
   Nothing => acc
-  Just d => (base + S (foldl max d.root (arms d)), SM.insert g.fnName d ws)
+  Just d => (base + S (length d.order), SM.insert g.fnName d ws)
 
 -- An arm guards only calls made inside it. Calls in other regions are
 -- conservatively unconditional, including calls made before dispatch.
@@ -70,19 +87,18 @@ transfers ws es g =
   unlessST (null calls) (do
     ns <- loadNodeTblST g.nodes
     let owner = SM.lookup g.fnName ws
-        guarded = maybe [] arms owner
     forEachST calls (\(call, name, d) => do
-      let actual = nthList d.slot call.src
+      let (_, actual) = selectInput d.slot call.src
       arg <- case actual of
         Nothing => pure Nothing
         Just u => lookupST ns u
       let dest = case arg >>= matchConOrAtom of
-            Just (sid, cid) => if sid == d.sid then UOp.Switch.dispatch (cast cid) d.cases d.fallback else d.root
-            Nothing => d.root
+            Just (sid, cid) => if sid == d.sid then fromMaybe (S d.base) (SM.lookup (cast cid) d.labels) else d.base
+            Nothing => d.base
       -- Forwarding the same formal to the same dispatch cannot add a state.
       unlessST (g.fnName == name && actual == Just d.formal) (do
-        let src = if elem call.home guarded then maybe 0 (\a => a.base + call.home) owner else 0
-        modifyST es src (\xs => Just ((d.base + dest) :: fromMaybe [] xs)))))
+        let src = fromMaybe 0 (owner >>= (\a => SM.lookup call.home a.states))
+        consNatMap es src dest)))
   where
     site : UOpNode -> Maybe (UOpNode, String, Dispatch)
     site n = case n.instr of
@@ -95,7 +111,7 @@ transfers ws es g =
 reachable : Nat -> Workers -> List FnGraph -> ST s (Either String (STBitSet s))
 reachable cap ws fs = do
   es <- newSTTable cap
-  forEachST (SM.toList ws) (\(_, d) => insertST es (d.base + d.root) (map (d.base +) (arms d)))
+  forEachST (SM.toList ws) (\(_, d) => insertST es d.base (map snd d.order))
   forEachST fs (transfers ws es)
   wl <- newVisitWorklist cap
   _ <- pushWorklist wl 0
@@ -122,19 +138,26 @@ retain g = runST (\s => do
   forEachST g.regions (\r => do live <- testBitST keep r.rgnId; unlessST live (setBitST regions r.rgnId))
   compactFnGraphCheckedST g nodes regions (const (pure False)))
 
--- Each column observes the same finite input. The row indexed by its
--- constructor jumps to the next join with one constant result.
+-- Every column observes the same immutable tag. Its edge is exactly one
+-- simultaneous assignment. Empty products and shared defaults need no
+-- distinguished operand, and a repeated operand is still a repeated use.
+record Cell where
+  constructor Arrive
+  jump : UOpId
+  inputs : List UOpId
+
 record Column where
   constructor Select
   target : RegionNode
-  param : BlockArg
-  cells : List (UOpId, UOpId)
+  cells : List Cell
+  labels : SM.SortedMap Integer Cell
+  other : Cell
 
--- Every legal tag must have its own arm, including the one represented by
--- default. Thus columns can have different key orders and different defaults
--- without a product of their alternatives or an increase in graph size.
-columns : FnGraph -> Dispatch -> Nat -> List Column
-columns g d width =
+-- A nonlocal capture must be a ready scalar of the same activation.
+-- Constants can change home. A latent operation, allocation or a field
+-- read needs its original path and cannot be recovered by value equality.
+columns : FnGraph -> RegionNode -> Dispatch -> List Column
+columns g root d =
   let nm = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
       rm = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
   in gather (flip SM.lookup nm) (flip SM.lookup rm) g.regions g.root
@@ -146,51 +169,97 @@ columns g d width =
       Nothing => []
       Just c => c :: gather node region more c.target.rgnId
       where
-        cell : RegionId -> RegionId -> Maybe (UOpId, UOpId)
+        ready : UOpId -> Bool
+        ready u = case node u of
+          Nothing => case parameterAt root u of
+            Just (_, a) => a.argMode /= Unique && independentValue a.argTy
+            _ => False
+          Just n => case n.instr of
+            InstConst (CAtom _ _) => True
+            InstConst _ => independentValue n.ty
+            _ => False
+
+        cell : RegionNode -> RegionId -> Maybe (RegionId, Cell)
         cell next rid = do
           r <- region rid
-          _ <- guard (null r.stmts && null r.args && null r.decls)
+          _ <- guard (r.parent == Just here && r.kind == RgnSwitchArm &&
+                 null r.stmts && null r.args && null r.decls)
           jump <- node r.term
-          [v] <- pure jump.src | _ => Nothing
-          _ <- guard (jump.instr == InstJump next)
-          n <- node v
-          InstConst (CAtom _ _) <- pure n.instr | _ => Nothing
-          pure (r.term, v)
+          _ <- guard (jump.instr == InstJump next.rgnId &&
+                 length jump.src == length next.args && all ready jump.src)
+          pure (rid, Arrive r.term jump.src)
 
         readColumn : Maybe Column
         readColumn = do
           r <- region here
           ([(0, next)], [t]) <- pure (r.decls, r.stmts) | _ => Nothing
           join <- region next
-          [p] <- pure join.args | _ => Nothing
-          _ <- guard (join.kind == RgnJoin && p.argMode == Owned)
+          _ <- guard (join.kind == RgnJoin && join.parent == Just here &&
+                 all (\a => a.argMode == Owned) join.args)
           tag <- node t
           sw <- node r.term
           InstSwitch cs def <- pure sw.instr | _ => Nothing
-          _ <- guard (tag.instr == InstTag && tag.src == [d.formal] && sw.src == [t] &&
-                      S (length cs) == width && all (\(k, _) => k >= 0 && k < cast width) cs)
-          let table = SM.fromList cs
-          cells <- traverse (\i => cell next (fromMaybe def (SM.lookup (cast i) table))) [0 .. minus width 1]
-          _ <- guard (length (Prelude.toList (SS.fromList (map fst cells))) == width)
-          pure (Select join p cells)
+          _ <- guard (tag.instr == InstTag && tag.src == [d.formal] && sw.src == [t])
+          arrivals <- traverse (cell join) (switchTargets cs def)
+          let table = SM.fromList arrivals
+          fallback <- SM.lookup def table
+          selected <- traverse (\(k,r) => map (k,) (SM.lookup r table)) cs
+          pure (Select join (map snd arrivals) (SM.fromList (reverse selected)) fallback)
 
--- Zip all column results for a constructor into the original first arm.
--- The last join receives all the old parameters in order. Nothing in its
--- continuation moves across a computation. Reject other live-ins from
--- intermediate scopes and any additional incoming control-flow edges.
-fuse : SM.SortedMap Nat Nat -> FnGraph -> Dispatch -> Maybe FnGraph
-fuse widths g d = do
+-- Refine just the explicit columns' keys, plus their joint complement.
+-- Identical products share an arm. The count of rows and operand uses
+-- cannot exceed the transfer storage removed from the original graph.
+record Product where
+  constructor Merged
+  available : Nat
+  choices : SM.SortedMap (List UOpId) RegionId
+  routes : List (Integer, RegionId)
+  edges : List UOpNode
+  bodies : List RegionNode
+  nextNode : UOpId
+  nextRegion : RegionId
+
+edge : RegionId -> RegionId -> List UOpId -> Product -> Maybe (RegionId, Product)
+edge owner dest xs p = case SM.lookup xs p.choices of
+  Just r => Just (r,p)
+  Nothing => do
+    let cost = S (length xs)
+        r = p.nextRegion
+        k = p.nextNode
+    _ <- guard (cost <= p.available)
+    let j = (mkTermNode k r xs (InstJump dest)).node
+        arm = MkRegionNode r (Just owner) RgnSwitchArm [] [] [] k
+    pure (r, Merged (minus p.available cost) (SM.insert xs r p.choices)
+                    p.routes (j :: p.edges) (arm :: p.bodies) (S k) (S r))
+
+zipColumns : FnGraph -> RegionId -> List Column -> Maybe (RegionId, Product)
+zipColumns g dest cols = do
+  let budget = foldl (\n, x => n + S (length x.inputs)) 0 (concatMap (.cells) cols)
+      initial = Merged budget SM.empty [] [] [] (definitionCapacity g) (regionCapacity g)
+      keys = SS.fromList (concatMap (map fst . SM.toList . (.labels)) cols)
+  (other, p) <- edge g.root dest (concatMap (\c => c.other.inputs) cols) initial
+  result <- foldlM (add other) p (Prelude.toList keys)
+  pure (other, result)
+  where
+    add : RegionId -> Product -> Integer -> Maybe Product
+    add other acc k = do
+      let row = concatMap (\c => (fromMaybe c.other (SM.lookup k c.labels)).inputs) cols
+      (r, next) <- edge g.root dest row acc
+      pure (if other == r then next else {routes $= ((k,r) ::)} next)
+
+-- The last join receives all the old parameters in order. Its original
+-- continuation stays in place. Any alternate entrance or untransported
+-- capture of an intermediate scope rules out the entire edit.
+fuse : FnGraph -> Dispatch -> Maybe FnGraph
+fuse g d = do
   root <- fastRootRegion g
   ([(0, _)], [_]) <- pure (root.decls, root.stmts) | _ => Nothing
-  width <- SM.lookup d.sid widths
-  _ <- guard (width == S (length d.cases))
-  cols@(first :: second :: rest) <- pure (columns g d width) | _ => Nothing
+  cols@(_ :: second :: rest) <- pure (columns g root d) | _ => Nothing
   let end = (last (second :: rest)).target.rgnId
-      params = map (.param) cols
-      rows = transpose (map (map snd . (.cells)) cols)
-      updates = SM.fromList (zip (map fst first.cells) rows)
-      jumps = SS.fromList (concatMap (map fst . (.cells)) cols)
-      atoms = SS.fromList (concat rows)
+      params = concatMap (\c => c.target.args) cols
+      edges = concatMap (.cells) cols
+      jumps = SS.fromList (map (.jump) edges)
+      atoms = SS.fromList (concatMap (.inputs) edges)
       joins = SS.fromList (map (\c => c.target.rgnId) cols)
       middle = \n => n.home /= end && SS.contains n.home joins
       removed = SS.fromList (map (.nodeId) (filter (\n => middle n && not (SS.contains n.nodeId atoms)) g.nodes))
@@ -199,16 +268,25 @@ fuse widths g d = do
           InstJump k => not (SS.contains k joins) || SS.contains n.nodeId jumps
           _ => True
   _ <- guard (all legal g.nodes)
-  let move = \n => case SM.lookup n.nodeId updates of
-        Just args => (mkTermNode n.nodeId n.home args (InstJump end)).node
-        Nothing => if SS.contains n.nodeId atoms then rehomeNode g.root n else n
+  (other, rows) <- zipColumns g end cols
+  let switch = (mkTermNode d.term g.root [d.scrutinee] (InstSwitch (reverse rows.routes) other)).node
+      move = \n => if n.nodeId == d.term then switch
+                   else if SS.contains n.nodeId atoms then rehomeNode g.root n else n
       adopt = \r => if r.rgnId == end then { parent := Just g.root, args := params } r
-                    else if r.rgnId == g.root then { decls := [(0,end)] } r else r
-  pure ({ nodes $= map move, regions $= map adopt } g)
+                    else if r.rgnId == g.root then { decls := [(0,end)] } r
+                    else if SS.contains r.rgnId joins then {args := []} r else r
+  pure ({ nodes := map move g.nodes ++ reverse rows.edges,
+          regions := map adopt g.regions ++ reverse rows.bodies } g)
 
-project : FnGraph -> Dispatch -> List RegionId -> Either String FnGraph
-project g _ [] = Right g
-project g d rs@(def :: _) = do
+-- Dispatch can also establish a fact about its input. For example, an
+-- arm excluding zero can divide by the tag. Reassigning the default or
+-- splicing that arm would remove the witness at the point of demand.
+selectorOnly : Dispatch -> UOpNode -> Bool
+selectorOnly d n = n.nodeId == d.term || not (elem d.scrutinee n.src)
+
+project : (g : FnGraph) -> (d : Dispatch) -> (0 exclusive : So (all (selectorOnly d) g.nodes)) ->
+          RegionId -> List RegionId -> Either String FnGraph
+project g d _ def rs = do
   let live = SS.fromList rs
       cs = filter (\(_, r) => SS.contains r live && r /= def) d.cases
   if null cs then splice def >>= retain else do
@@ -232,28 +310,66 @@ project g d rs@(def :: _) = do
         Right ({ nodes $= map move . filter (\n => n.nodeId /= d.term),
                  regions $= map adopt . filter (\b => b.rgnId /= r) } g)
 
-||| On linked post-defunc graphs, named calls and tail calls carry all
-||| internal entries. Preserve externally callable and opaque names.
-export
-optimizeTransitions : Demands -> Either String UIRModule
-optimizeTransitions demands = do
-  let m = demandProgram demands
-      (cap, ws) = foldl (indexWorker demands) (1, SM.empty) m.fns
-  if null ws then Right m else runST (\s => do
-    Right seen <- reachable {s} cap ws m.fns | Left err => pure (Left err)
-    let widths = SM.fromList (mapMaybe (\(sid, cs) => if all null cs then Just (sid, length cs) else Nothing) m.sums)
-    map (map (\fs => { fns := fs } m)) (lower widths seen ws [] m.fns))
+-- Compaction can renumber the root and its arguments. Keep the external
+-- identity and prove agreement on the parameters in declaration order.
+rebind : (f : FnGraph) -> FnGraph ->
+         Either String (Subset FnGraph (\g => graphSignature g = graphSignature f))
+rebind f g = install f.rootArgs g.rootArgs Refl Refl
   where
-    lower : SM.SortedMap Nat Nat -> STBitSet s -> Workers -> List FnGraph -> List FnGraph ->
-            ST s (Either String (List FnGraph))
-    lower _ _ _ acc [] = pure (Right (reverse acc))
-    lower widths seen ws acc (g :: more) = do
-      Just d <- pure (SM.lookup g.fnName ws) | Nothing => lower widths seen ws (g :: acc) more
-      full <- testBitST seen (d.base + d.root)
-      let rs = arms d
-      live <- ifST full (pure rs) (filterListST (\r => testBitST seen (d.base + r)) rs)
-      let result = if full || length live == length rs then maybe (Right g) retain (fuse widths g d)
-                   else project g d live
+    install : (xs,ys : Maybe (List BlockArg)) ->
+              (0 before : f.rootArgs = xs) -> (0 after : g.rootArgs = ys) ->
+              Either String (Subset FnGraph (\h => graphSignature h = graphSignature f))
+    install (Just xs) (Just ys) before after =
+      case argumentAgreement ys xs of
+        ENo _ => Left (f.fnName ++ " changed its argument contract during projection")
+        EYes same =>
+          let 0 sides : Maybe (List BlockArg) -> List (Ty, OwnershipMode)
+              sides = \args => maybe [] (map argSpec) args
+          in Right (Element (MkFnGraph f.fnName f.retTy g.root g.nodes g.regions)
+              (cong (\ps => MkFnSig f.fnName ps f.retTy)
+                    (trans (cong sides after) (trans same (sym (cong sides before))))))
+    install _ _ _ _ = Left (f.fnName ++ " lost its entry during projection")
+
+-- Only rewritten entries are owed. Discovery reads the original module
+-- throughout. Retained rows are the original graph values.
+export
+optimizeTransitions : (m : UIRModule) -> Either String (BodyRevision (\_ => ()) m.fns)
+optimizeTransitions m = do
+  let demands = observeCalls m
+      (cap, ws) = foldl (indexWorker demands) (1, SM.empty) m.fns
+  if null ws then Right (Revised m.fns [] (unchanged m.fns)) else runST (\s => do
+    Right seen <- reachable {s} cap ws m.fns | Left err => pure (Left err)
+    lower seen ws m.fns [] [] (\_,_,rest => rest))
+  where
+    0 unchanged : (fs : List FnGraph) -> BodyEdits (\_ => ()) fs fs []
+    unchanged [] = Unedited
+    unchanged (_ :: fs) = RetainedBody () (unchanged fs)
+
+    edit : STBitSet s -> Workers -> FnGraph -> ST s (Either String (Maybe FnGraph))
+    edit seen ws g = do
+      Just d <- pure (SM.lookup g.fnName ws) | Nothing => pure (Right Nothing)
+      full <- testBitST seen d.base
+      live <- ifST full (pure d.order) (filterListST (testBitST seen . snd) d.order)
+      pure $ if full || length live == length d.order
+        then traverse retain (fuse g d)
+        else case map fst live of
+          [] => Right Nothing
+          rs@(def :: _) => case choose (all (selectorOnly d) g.nodes) of
+            Left only => Just <$> project g d only def rs
+            Right _ => Right Nothing
+
+    lower : STBitSet s -> Workers -> (fs, out, todo : List FnGraph) ->
+            (0 resume : (xs,ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
+                       BodyEdits (\_ => ()) m.fns (reverseOnto xs out) (reverseOnto ys todo)) ->
+            ST s (Either String (BodyRevision (\_ => ()) m.fns))
+    lower _ _ [] out todo resume =
+      pure (Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
+    lower seen ws (f :: more) out todo resume = do
+      Right result <- edit seen ws f | Left err => pure (Left err)
       case result of
-        Left err => pure (Left err)
-        Right out => lower widths seen ws (out :: acc) more
+        Nothing => lower seen ws more (f :: out) todo
+          (\xs,ys,rest => resume (f :: xs) ys (RetainedBody () rest))
+        Just changed => case rebind f changed of
+          Left err => pure (Left err)
+          Right (Element g same) => lower seen ws more (g :: out) (g :: todo)
+            (\xs,ys,rest => resume (g :: xs) (g :: ys) (ReplacedBody same rest))

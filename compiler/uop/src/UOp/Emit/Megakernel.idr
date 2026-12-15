@@ -3,8 +3,8 @@
 ||| Persistent megakernel planner, interval-graph scratchpad overlay allocator,
 ||| and linear tile-scoreboard / async stage-ring protocol verifier across our
 ||| three compute targets:
-||| - `MegaPtxSm86`: 2x NVIDIA RTX 3090 (sm_86, 82 persistent CTAs, 99 KiB smem,
-|||   Hazy Research 6x16 KiB = 96 KiB paged SMEM ring buffer OR phase overlay,
+||| - MegaPtxSm86 (82 persistent CTAs, static shared declarations,
+|||   paged SMEM ring buffer or phase overlay,
 |||   Controller/Loader/Consumer/Storer warp specialization, .gpu tile scoreboards,
 |||   .sys one-sided NVLink peer epoch stores)
 ||| - `MegaTpuV7`: Google TPU v7 Ironwood (`TPU7x`: 2 TensorCores + 4 SparseCores,
@@ -23,6 +23,7 @@ import Data.Nat
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
+import UOp.Types
 
 %default total
 
@@ -120,9 +121,8 @@ public export
 totalSplitWarps : WarpRoleSplit -> Nat
 totalSplitWarps w = w.controllerWarps + w.loaderWarps + w.consumerWarps + w.storerWarps
 
-||| Ampere SMEM organization: either pure phase overlay (`smem_union`) or
-||| Hazy Research paged ring buffer (e.g. `6 x 16 KiB = 96 KiB`) plus residual
-||| phase-overlaid control/reduction scratch inside the 99 KiB ceiling.
+||| Both the paged ring and the overlaid control scratch occupy static
+||| shared declarations. Their combined footprint must fit one block.
 public export
 data SmemLayoutMode : Type where
   SmemPhaseOverlay : SmemLayoutMode
@@ -171,9 +171,8 @@ record MegaTargetSpec where
   supportsSparseCore   : Bool
 
 ||| Authoritative hardware profile for each megakernel target:
-||| - `MegaPtxSm86`: 82 SMs, 99 KiB (101,376 B) usable dynamic smem ceiling out of
-|||   100 KiB hw smem (accommodates 6x16 KiB = 96 KiB paged ring + 3 KiB control),
-|||   16B cp.async alignment, 65,536 32-bit regs/SM, 255 regs/thread.
+||| - MegaPtxSm86 uses the PTX launch profile's static shared limit.
+|||   The launch contract carries no dynamic shared-memory opt-in.
 ||| - `MegaTpuV7` (Ironwood `TPU7x`): 2 TensorCores + 4 SparseCores, 64 MiB VMEM/TC
 |||   (67,108,864 B), 256x256 FP8 MXU, (8, 128) tile alignment (2048 B BF16),
 |||   1.2 TB/s (1200 GB/s) 3D-torus ICI, Push/Pull SparseCore streams.
@@ -185,9 +184,9 @@ megaSpec MegaPtxSm86 =
   let hw = hwProfileFor HwPtxSm86
   in MkMegaTargetSpec
        MegaPtxSm86 ScratchSmemUnion
-       101376 16
+       hw.maxSharedBytes sm86Limits.sharedAlignBytes
        hw.smCount 0 hw.maxThreadsPerGroup hw.warpWidth
-       hw.maxRegsPerThread 65536
+       hw.maxRegsPerThread sm86Limits.regsPerSm
        hw.mmaM hw.mmaN
        hw.mmaM hw.mmaN
        0 6
@@ -215,14 +214,14 @@ megaSpec MegaMetalM6 =
        False False False False
 
 ||| Compile-time single-source consistency witnesses linking `megaSpec` to
-||| `UOp.Schedule.Spec.hwProfileFor`, Hazy 6x16 KiB paged ring <= 99 KiB,
+||| `UOp.Schedule.Spec.hwProfileFor`, six 8 KiB pages at the static limit,
 ||| Ironwood TPU7x geometry (2 TC, 4 SC, 64 MiB VMEM, 256x256 FP8 MXU, (8,128) tile,
 ||| 1.2 TB/s ICI), and Metal M6's unconditional spinlock ban.
 public export
 0 megaSpecsConsistent :
   ( (megaSpec MegaPtxSm86).maxPersistentUnits = (hwProfileFor HwPtxSm86).smCount
-  , LTE (megaSpec MegaPtxSm86).scratchCeilingBytes (hwProfileFor HwPtxSm86).maxSharedBytes
-  , LTE (pagedRingBytes (SmemPagedRing 6 16384)) (megaSpec MegaPtxSm86).scratchCeilingBytes
+  , (megaSpec MegaPtxSm86).scratchCeilingBytes = (hwProfileFor HwPtxSm86).maxSharedBytes
+  , pagedRingBytes (SmemPagedRing 6 8192) = (megaSpec MegaPtxSm86).scratchCeilingBytes
   , (megaSpec MegaMetalM6).scratchCeilingBytes = (hwProfileFor HwMetalM6).maxSharedBytes
   , (megaSpec MegaMetalM6).allowsCrossGroupSpin = False
   , (megaSpec MegaTpuV7).maxPersistentUnits = 2
@@ -236,8 +235,8 @@ public export
   )
 megaSpecsConsistent =
   ( Refl
-  , lteBoolSound (megaSpec MegaPtxSm86).scratchCeilingBytes (hwProfileFor HwPtxSm86).maxSharedBytes Refl
-  , lteBoolSound (pagedRingBytes (SmemPagedRing 6 16384)) (megaSpec MegaPtxSm86).scratchCeilingBytes Refl
+  , Refl
+  , Refl
   , Refl
   , Refl
   , Refl
@@ -1301,11 +1300,12 @@ verifySyncProtocol tgt edges acts = do
 -- 5. Execution Model Checker & Full Unified Megakernel Planner
 -- ============================================================================
 
-checkSmemMode : SmemLayoutMode -> Nat -> Either MegaErr ()
+checkSmemMode : SmemLayoutMode -> MegaTargetSpec -> Either MegaErr ()
 checkSmemMode SmemPhaseOverlay _ = Right ()
-checkSmemMode (SmemPagedRing pages pageB) ceiling =
-  if pages < 2 || pageB < 16 || natMod pageB 16 /= 0 || pages * pageB > ceiling
-    then Left (ErrBadPagedRing pages pageB ceiling)
+checkSmemMode (SmemPagedRing pages pageB) sp =
+  if pages < 2 || pageB < sp.minAlignBytes || natMod pageB sp.minAlignBytes /= 0
+    || pages * pageB > sp.scratchCeilingBytes
+    then Left (ErrBadPagedRing pages pageB sp.scratchCeilingBytes)
     else Right ()
 
 ||| Validate target-specific execution geometry against `megaSpec tgt`.
@@ -1328,7 +1328,7 @@ checkExecModel (ExecPtxSm86 ctas threads ws maxRegs mode stages peers) =
        then Left (ErrBadAsyncStages stages sp.maxAsyncStages)
      else if peers == 0
        then Left ErrZeroCoreCount
-     else checkSmemMode mode sp.scratchCeilingBytes
+     else checkSmemMode mode sp
 checkExecModel (ExecTpuV7 tcs scs dmaStages mxuM mxuN rows cols links) =
   let sp = megaSpec MegaTpuV7
   in if tcs == 0 || scs == 0 || links == 0

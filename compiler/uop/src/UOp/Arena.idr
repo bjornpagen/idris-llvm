@@ -6,11 +6,14 @@
 module UOp.Arena
 
 import Array
+import Concurrent.Parallel
 import Control.Applicative.Const
 import Control.Monad.Identity
 import Data.Bits
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.Vect
@@ -554,13 +557,33 @@ public export
 argSpec : BlockArg -> (Ty, OwnershipMode)
 argSpec a = (a.argTy, a.argMode)
 
+-- A compacted body can have different argument numbers. Index the
+-- agreement by precisely the ordered rows used to build the call table.
+0 sameHead : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> x = y
+sameHead Refl = Refl
+
+0 sameTail : {0 x, y : a} -> {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
+sameTail Refl = Refl
+
+export
+argumentAgreement : (xs,ys : List BlockArg) ->
+                    ErasedDec (map UOp.Arena.argSpec xs = map UOp.Arena.argSpec ys)
+argumentAgreement [] [] = EYes Refl
+argumentAgreement [] (_ :: _) = ENo (\Refl impossible)
+argumentAgreement (_ :: _) [] = ENo (\Refl impossible)
+argumentAgreement (a :: xs) (b :: ys) =
+  case decEqTy a.argTy b.argTy of
+    No bad => ENo (\eq => bad (cong fst (sameHead eq)))
+    Yes ty => case sameOwnership a.argMode b.argMode of
+      ENo bad => ENo (\eq => bad (cong snd (sameHead eq)))
+      EYes mode => case argumentAgreement xs ys of
+        ENo bad => ENo (\eq => bad (sameTail eq))
+        EYes tail => EYes (cong2 (::) (cong2 MkPair ty mode) tail)
+
 ||| Binder identities are local to their block, the transfer contract is not.
 export
 sameArgumentSpecs : List BlockArg -> List BlockArg -> Bool
-sameArgumentSpecs [] [] = True
-sameArgumentSpecs (a :: xs) (b :: ys) =
-  a.argTy == b.argTy && a.argMode == b.argMode && sameArgumentSpecs xs ys
-sameArgumentSpecs _ _ = False
+sameArgumentSpecs xs ys = bit (argumentAgreement xs ys)
 
 public export
 Eq BlockArg where
@@ -855,7 +878,7 @@ floatingRecipe n = isRecipe n.ty n.instr
 export
 foldRecipes : List UOpNode -> (UOpId -> Maybe UOpNode) -> (st -> UOpId -> Bool) ->
               (UOpId -> err) -> (UOpNode -> st -> Either err st) -> List UOpId -> st -> Either err st
-foldRecipes inventory fetch ready missing bind operands start = foldlM (need inventory) start operands
+foldRecipes inventory fetch ready missing bind = flip (foldlM (need inventory))
   where
     need : List UOpNode -> st -> UOpId -> Either err st
     need depth state u = if ready state u then Right state else case depth of
@@ -865,6 +888,19 @@ foldRecipes inventory fetch ready missing bind operands start = foldlM (need inv
         unless (floatingRecipe n) (Left (missing u))
         prior <- foldlM (need rest) state n.src
         bind n prior
+
+-- Skipping an available prefix leaves the first error and the final
+-- state unchanged. A missed operand still owes the entire suffix.
+export
+0 readyPrefix : (inventory : List UOpNode) -> (fetch : UOpId -> Maybe UOpNode) ->
+                (ready : st -> UOpId -> Bool) -> (missing : UOpId -> err) ->
+                (bind : UOpNode -> st -> Either err st) -> (xs : List UOpId) -> (seed : st) ->
+                foldRecipes inventory fetch ready missing bind (dropWhile (ready seed) xs) seed =
+                foldRecipes inventory fetch ready missing bind xs seed
+readyPrefix _ _ _ _ _ [] _ = Refl
+readyPrefix inventory fetch ready missing bind (u :: us) seed with (ready seed u) proof hit
+  _ | False = rewrite hit in Refl
+  _ | True = readyPrefix inventory fetch ready missing bind us seed
 
 -- Origins compose in element units. A view replaces the shape and
 -- strides of its parent, retaining the actual backing identity.
@@ -1493,28 +1529,55 @@ defId : Definition -> UOpId
 defId (Argument _ a) = a.argId
 defId (Result n) = n.nodeId
 
--- Reserve by actual definitions. Sparse IDs do not control allocation.
-record NodeMap where
-  constructor Nodes
+-- Both indices use the number of definitions as the extent. A sparse
+-- identifier can add a binding but can never increase that extent.
+record ById a where
+  constructor Indexed
   count : Nat
-  slots : Vector count (Maybe Definition)
-  high  : SM.SortedMap UOpId Definition
+  slots : Vector count (Maybe a)
+  high  : SM.SortedMap UOpId a
 
-definitionAt : UOpId -> NodeMap -> Maybe Definition
-definitionAt k (Nodes n slots high) = case checkIndex n k of
+atId : UOpId -> ById a -> Maybe a
+atId k (Indexed n slots high) = case checkIndex n k of
   Just i => index1 slots i
   Nothing => SM.lookup k high
 
+NodeMap : Type
+NodeMap = ById Definition
+
 nodeAt : UOpId -> NodeMap -> Maybe UOpNode
-nodeAt k nodes = case definitionAt k nodes of
+nodeAt k nodes = case atId k nodes of
   Just (Result n) => Just n
   _ => Nothing
 
 operandTypes : NodeMap -> List UOpId -> Either VerifyError (List Ty)
-operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (definitionAt u nodes))
+operandTypes nodes = traverse (\u => maybe (Left (ErrMissingNode u)) (Right . defTy) (atId u nodes))
+
+-- Dense ordinals come from the declaration spine itself. Keep the
+-- original row for complete signature checks, and index it once.
+record Ranked a where
+  constructor RankedBy
+  rankedSpine : List a
+  rankedSlots : Vector (length rankedSpine) a
+  0 rankedExact : rankedSlots = Array.fromList rankedSpine
+
+ranked : List a -> Ranked a
+ranked xs = RankedBy xs (Array.fromList xs) Refl
+
+rankCount : Ranked a -> Nat
+rankCount row = width (shape row.rankedSlots)
+  where
+    width : Extents [<n] -> Nat
+    width [<n] = n
+
+atRank : Nat -> Ranked a -> Maybe a
+atRank i row = get row.rankedSlots (shape row.rankedSlots)
+  where
+    get : {0 n : Nat} -> Vector n a -> Extents [<n] -> Maybe a
+    get xs [<n] = map (index1 xs) (checkIndex n i)
 
 ClosureTable : Type
-ClosureTable = SM.SortedMap Nat ClosSig
+ClosureTable = Ranked ClosSig
 
 data BodySignature = TransferTarget RegionId Nat Nat | IndexBody Nat Ty UOpId | UpdateBody UOpId | CapturedBody UOpId (List (Ty, OwnershipMode)) Ty
 
@@ -1526,7 +1589,7 @@ bodyResult _ (TransferTarget _ _ _) = Nothing
 bodyResult _ (IndexBody _ t _) = Just t
 bodyResult _ (CapturedBody _ _ t) = Just t
 bodyResult nodes (UpdateBody buf) = do
-  b <- definitionAt buf nodes
+  b <- atId buf nodes
   TLArray 1 t <- pure (defTy b) | _ => Nothing
   Just t
 
@@ -1550,7 +1613,7 @@ declarations seen r = go 0 0 r.decls seen
 
 valueBody : ClosureTable -> Bodies -> UOpNode -> Either VerifyError Bodies
 valueBody families seen nd = case nd.instr of
-  InstLambda cid body => case SM.lookup cid families of
+  InstLambda cid body => case atRank cid families of
     Nothing => Left (ErrClosureSigMismatch nd.nodeId cid "undeclared lambda")
     Just sig => bindBody nd.nodeId body (CapturedBody nd.nodeId sig.argParams sig.resTy) seen
   InstMemoDelay _ body => case nd.ty of
@@ -1566,9 +1629,158 @@ valueBody families seen nd = case nd.instr of
     _ => Left (ErrTypeMismatch nd.nodeId "array update needs a buffer and index")
   _ => Right seen
 
-buildNodeMap : FnGraph -> Either VerifyError NodeMap
-buildNodeMap fg =
-  let n = foldl (\k, r => k + length r.args) (length fg.nodes) fg.regions
+-- Count every instruction exactly once. Only value owners can add to
+-- the body table, and a nullary constant cannot start a dependency cycle.
+-- This is also the complete size needed by the dense definition index.
+data Need = OwnsBody | RecipeEdges | PlainNode
+
+needs : Instruction -> Need
+needs (InstLambda _ _) = OwnsBody
+needs (InstMemoDelay _ _) = OwnsBody
+needs (InstReduce _ _ _) = OwnsBody
+needs (InstRange _ _) = OwnsBody
+needs (InstArrayBuild _ _) = OwnsBody
+needs (InstArrayUpdate _) = OwnsBody
+needs (InstAlu _) = RecipeEdges
+needs (InstCast _) = RecipeEdges
+needs InstWhere = RecipeEdges
+needs _ = PlainNode
+
+-- A literal's Fits premise fixes its list of operands to []. It cannot
+-- close a cycle, even when reached from several otherwise dead recipes.
+cycleRoot : UOpNode -> Bool
+cycleRoot n = floatingRecipe n && not (isNil n.src)
+
+-- The executable classification has a catch-all for cheap tags. Its
+-- erased justification is exhaustive, so a new tag must pay both folds.
+0 IdleBody : UOpNode -> Type
+IdleBody n = (families : ClosureTable) -> (labels : Bodies) ->
+             valueBody families labels n = Right labels
+
+0 Accounted : UOpNode -> Need -> Type
+Accounted n OwnsBody = cycleRoot n = False
+Accounted n RecipeEdges = IdleBody n
+Accounted n PlainNode = (IdleBody n, cycleRoot n = False)
+
+0 account : (n : UOpNode) -> Accounted n (needs n.instr)
+account (BindNode u t h xs i result count) = paid i result count
+  where
+    literal : (us : List UOpId) -> Z = length us -> not (isNil us) = False
+    literal [] _ = Refl
+    literal (_ :: _) Refl impossible
+
+    paid : (op : Instruction) -> (fixed : Concludes op t) -> (size : Fits op xs) ->
+           Accounted (BindNode u t h xs op fixed size) (needs op)
+    paid (InstConst _) _ arity = (\_, _ => Refl, literal xs arity)
+    paid (InstAlu _) _ _ = \_, _ => Refl
+    paid (InstCast _) _ _ = \_, _ => Refl
+    paid InstWhere _ _ = \_, _ => Refl
+    paid (InstGuard _ _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstSwitch _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstCon _ _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstField _ _ _) _ _ = (\_, _ => Refl, Refl)
+    paid InstTag _ _ = (\_, _ => Refl, Refl)
+    paid (InstLambda _ _) _ _ = Refl
+    paid InstApply _ _ = (\_, _ => Refl, Refl)
+    paid (InstMemoDelay _ _) _ _ = Refl
+    paid (InstMemoForce _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstArrayBuild _ _) _ _ = Refl
+    paid InstArrayIndex _ _ = (\_, _ => Refl, Refl)
+    paid (InstArrayView _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstRange _ _) _ _ = Refl
+    paid (InstReduce _ _ _) _ _ = Refl
+    paid (InstBarrier _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstAlloc _) _ _ = (\_, _ => Refl, Refl)
+    paid InstLoad _ _ = (\_, _ => Refl, Refl)
+    paid InstStore _ _ = (\_, _ => Refl, Refl)
+    paid (InstExchange _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstArrayUpdate _) _ _ = Refl
+    paid (InstShuffle _) _ _ = (\_, _ => Refl, Refl)
+    paid InstDup _ _ = (\_, _ => Refl, Refl)
+    paid (InstDrop _) _ _ = (\_, _ => Refl, Refl)
+    paid InstIsUnique _ _ = (\_, _ => Refl, Refl)
+    paid (InstReset _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstReuse _ _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstHole _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstFrameOp _ _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstCall _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstTailCall _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstExtCall _) _ _ = (\_, _ => Refl, Refl)
+    paid InstReturn _ _ = (\_, _ => Refl, Refl)
+    paid (InstJump _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstCrash _ _) _ _ = (\_, _ => Refl, Refl)
+
+data Measure = Measured Nat Nat Nat
+
+measure : Nat -> Nat -> Nat -> List UOpNode -> Measure
+measure a b c [] = Measured a b c
+measure a b c (n :: rest) = case needs n.instr of
+  OwnsBody => measure (S a) b c rest
+  RecipeEdges => measure a (S b) c rest
+  PlainNode => measure a b (S c) rest
+
+nodeCount : Measure -> Nat
+nodeCount (Measured a b c) = a + (b + c)
+
+0 measuredSize : (a,b,c : Nat) -> (xs : List UOpNode) ->
+                 nodeCount (measure a b c xs) = length xs + (a + (b + c))
+measuredSize a b c [] = Refl
+measuredSize a b c (n :: rest) with (needs n.instr)
+  _ | OwnsBody = trans (measuredSize (S a) b c rest)
+                       (sym (plusSuccRightSucc (length rest) (a + (b + c))))
+  _ | RecipeEdges =
+    rewrite measuredSize a (S b) c rest in
+    rewrite sym (plusSuccRightSucc a (b + c)) in
+    sym (plusSuccRightSucc (length rest) (a + (b + c)))
+  _ | PlainNode =
+    rewrite measuredSize a b (S c) rest in
+    rewrite sym (plusSuccRightSucc b c) in
+    rewrite sym (plusSuccRightSucc a (b + c)) in
+    sym (plusSuccRightSucc (length rest) (a + (b + c)))
+
+-- Counting starts at an arbitrary prefix. A zero at the end pays
+-- every omitted occurrence and implies the prefix was already empty.
+0 Quiet : (UOpNode -> Type) -> Nat -> Nat -> List UOpNode -> Type
+Quiet p lo hi xs = hi = 0 -> (lo = 0, All p xs)
+
+0 quietCons : (n : UOpNode) -> p n -> Quiet p a b xs -> Quiet p a b (n :: xs)
+quietCons n valid tail zero = let (start, rest) = tail zero in (start, valid :: rest)
+
+0 NoRoot : UOpNode -> Type
+NoRoot n = cycleRoot n = False
+
+0 savings : (a,b,c : Nat) -> (xs : List UOpNode) ->
+            measure a b c xs = Measured i j k ->
+            (Quiet IdleBody a i xs, Quiet NoRoot b j xs)
+savings a b c [] Refl = (\eq => (eq, []), \eq => (eq, []))
+savings a b c (n :: ns) counts with (needs n.instr) proof bill
+  _ | OwnsBody =
+    let (owners, roots) = savings (S a) b c ns counts in
+    (\z => absurd (fst (owners z)), quietCons n (replace {p = Accounted n} bill (account n)) roots)
+  _ | RecipeEdges =
+    let (owners, roots) = savings a (S b) c ns counts in
+    (quietCons n (replace {p = Accounted n} bill (account n)) owners, \z => absurd (fst (roots z)))
+  _ | PlainNode =
+    let (owners, roots) = savings a b (S c) ns counts
+        (idle, plain) = replace {p = Accounted n} bill (account n) in
+    (quietCons n idle owners, quietCons n plain roots)
+
+0 idleFold : (step : st -> UOpNode -> Either VerifyError st) -> (seed : st) ->
+             ((n : UOpNode) -> p n -> step seed n = Right seed) ->
+             (xs : List UOpNode) -> All p xs -> foldlM step seed xs = Right seed
+idleFold _ _ _ [] [] = Refl
+idleFold step seed neutral (x :: xs) (ok :: rest) =
+  rewrite neutral x ok in idleFold step seed neutral xs rest
+
+-- The erased argument binds a skipped fold to its exact entering state.
+omit : (0 run : Either VerifyError st) -> (seed : st) -> (0 same : run = Right seed) ->
+       Either VerifyError st
+omit _ seed _ = Right seed
+
+buildNodeMap : (fg : FnGraph) -> (size : Nat) -> (0 exact : size = length fg.nodes) ->
+               Either VerifyError NodeMap
+buildNodeMap fg size _ =
+  let n = foldl (\k, r => k + length r.args) size fg.regions
   in unrestricted (LArray.withArray [<n] Nothing (fill n fg.nodes fg.regions [] SM.empty))
   where
     fill : (n : Nat) -> List UOpNode -> List RegionNode -> List Definition ->
@@ -1577,7 +1789,7 @@ buildNodeMap fg =
     fill n (nd :: ns) rs [] high arr = fill n ns rs [Result nd] high arr
     fill n [] (r :: rs) [] high arr = fill n [] rs (map (Argument r.rgnId) r.args) high arr
     fill n [] [] [] high arr = case LArray.freeze arr of
-      MkBang slots => MkBang (Right (Nodes n slots high))
+      MkBang slots => MkBang (Right (Indexed n slots high))
     fill n ns rs (v :: pending) high arr =
       let k = defId v in case checkIndex n k of
         Just i => case LArray.exchange arr [<i] (Just v) of
@@ -1609,7 +1821,7 @@ TransferRows = SM.SortedMap RegionId (Nat, List RegionId)
 export
 acyclicTransfers : FnGraph -> Bool
 acyclicTransfers fg = isJust $ do
-  Right nodes <- pure (buildNodeMap fg) | _ => Nothing
+  Right nodes <- pure (buildNodeMap fg (length fg.nodes) Refl) | _ => Nothing
   rows <- foldlM (schedule nodes) SM.empty fg.regions
   counted <- foldlM (\acc, (_, (_, out)) => foldlM incoming acc out) rows (SM.toList rows)
   let ready = mapMaybe (\(_, (n, out)) => if n == 0 then Just out else Nothing) (SM.toList counted)
@@ -1652,16 +1864,28 @@ acyclicTransfers fg = isJust $ do
 -- establishes uniqueness, distinguishes scheduled scalars from recipes,
 -- and supplies the lexical limits of statement-owned bodies.
 Positions : Type
-Positions = SM.SortedMap UOpId Nat
+Positions = ById Nat
 
-positions : List RegionNode -> Either VerifyError Positions
-positions = foldlM (\acc, r => add 0 acc r.stmts) SM.empty
+positions : Nat -> List RegionNode -> Either VerifyError Positions
+positions n rs = unrestricted (LArray.withArray [<n] Nothing (fill n rs [] 0 SM.empty))
   where
-    add : Nat -> Positions -> List UOpId -> Either VerifyError Positions
-    add _ acc [] = Right acc
-    add i acc (u :: us) = case SM.lookup u acc of
-      Just _ => Left (ErrDuplicateEffectfulStmt u)
-      Nothing => add (S i) (SM.insert u i acc) us
+    fill : (n : Nat) -> List RegionNode -> List UOpId -> Nat ->
+           SM.SortedMap UOpId Nat -> (1 arr : LArray [<n] (Maybe Nat)) ->
+           !* (Either VerifyError Positions)
+    fill n [] [] _ high arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (Indexed n slots high))
+    fill n (r :: rs) [] _ high arr = fill n rs r.stmts 0 high arr
+    fill n rs (u :: us) i high arr = case checkIndex n u of
+      Just k => case LArray.exchange arr [<k] (Just i) of
+        Just _ # next => reject u next
+        Nothing # next => fill n rs us (S i) high next
+      Nothing => case SM.lookup u high of
+        Just _ => reject u arr
+        Nothing => fill n rs us (S i) (SM.insert u i high) arr
+      where
+        reject : UOpId -> (1 xs : LArray [<n] (Maybe Nat)) -> !* (Either VerifyError Positions)
+        reject k xs = case LArray.freeze xs of
+          MkBang _ => MkBang (Left (ErrDuplicateEffectfulStmt k))
 
 -- Dispatch compares mathematical values. Each key must have that same
 -- meaning after the emitter encodes it at the scrutinee's physical width.
@@ -1704,7 +1928,7 @@ export
 record VerifyIndex where
   constructor MkVerifyIndex
   callees : Callees
-  sumFields : SM.SortedMap Nat (List (List Ty))
+  sumFields : ById (Ranked (Ranked Ty))
   families : ClosureTable
   externals : RustRegistry
 
@@ -1716,10 +1940,6 @@ export
 signatureAt : VerifyIndex -> String -> Maybe FnSig
 signatureAt ix name = SM.lookup name ix.callees
 
-indexClosures : Nat -> ClosEnv -> ClosureTable -> ClosureTable
-indexClosures i [] table = table
-indexClosures i (sig :: rest) table = indexClosures (S i) rest (SM.insert i sig table)
-
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
 declaredTy : VerifyIndex -> Ty -> Either VerifyError ()
@@ -1728,47 +1948,120 @@ declaredTy ix t = case inspectTy (Undeclared known) declared t () of
   Nothing => Left (ErrOpenType t)
   where
     known : Nat -> Bool
-    known cid = isJust (SM.lookup cid ix.families)
+    known cid = cid < rankCount ix.families
 
     declared : Nat -> () -> Maybe ()
-    declared sid _ = case SM.lookup sid ix.sumFields of
+    declared sid _ = case atId sid ix.sumFields of
       Just _ => Just ()
       Nothing => Nothing
 
-buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> (a -> FnSig) -> List a ->
-             Either VerifyError VerifyIndex
-buildIndex imports sums closures signature decls = do
-  fields <- buildSums SM.empty sums
-  sigs <- buildSigs SM.empty decls
-  let ix = MkVerifyIndex sigs fields (indexClosures 0 closures SM.empty) imports
+-- Only the sum identifiers may be sparse. As for definitions, size
+-- the dense prefix by population and preserve all higher identifiers.
+buildSums : List (Nat, List (List Ty)) -> Either VerifyError (ById (Ranked (Ranked Ty)))
+buildSums sums =
+  let n = length sums
+  in unrestricted (LArray.withArray [<n] Nothing (fill n sums SM.empty))
+  where
+    fill : (n : Nat) -> List (Nat, List (List Ty)) -> SM.SortedMap Nat (Ranked (Ranked Ty)) ->
+           (1 arr : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
+           !* (Either VerifyError (ById (Ranked (Ranked Ty))))
+    fill n [] high arr = case LArray.freeze arr of
+      MkBang slots => MkBang (Right (Indexed n slots high))
+    fill n ((sid, cs) :: rest) high arr =
+      let row = ranked (map ranked cs) in case checkIndex n sid of
+        Just i => case LArray.exchange arr [<i] (Just row) of
+          Nothing # next => fill n rest high next
+          Just _ # next => reject next
+        Nothing => case SM.lookup sid high of
+          Nothing => fill n rest (SM.insert sid row high) arr
+          Just _ => reject arr
+      where
+        reject : (1 xs : LArray [<n] (Maybe (Ranked (Ranked Ty)))) ->
+                 !* (Either VerifyError (ById (Ranked (Ranked Ty))))
+        reject xs = case LArray.freeze xs of
+          MkBang _ => MkBang (Left (ErrDuplicateSum sid))
+
+buildSigs : (a -> FnSig) -> Callees -> List a -> Either VerifyError Callees
+buildSigs signature acc [] = Right acc
+buildSigs signature acc (d :: rest) =
+  let sig = signature d in case SM.lookup sig.fnName acc of
+    Just _ => Left (ErrDuplicateFunction sig.fnName)
+    Nothing => buildSigs signature (SM.insert sig.fnName sig acc) rest
+
+finishIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv ->
+              ById (Ranked (Ranked Ty)) -> Either VerifyError Callees ->
+              Either VerifyError VerifyIndex
+finishIndex imports sums closures fields signatures = do
+  sigs <- signatures
+  let ix = MkVerifyIndex sigs fields (ranked closures) imports
   checkAll (checkAll (checkAll (declaredTy ix)) . snd) sums
   checkAll (\sig => do
     declaredTy ix sig.resTy
     checkAll (declaredTy ix . fst) sig.argParams) closures
   Right ix
-  where
-    buildSums : SM.SortedMap Nat (List (List Ty)) -> List (Nat, List (List Ty)) ->
-                Either VerifyError (SM.SortedMap Nat (List (List Ty)))
-    buildSums acc [] = Right acc
-    buildSums acc ((sid, cs) :: rest) = case SM.lookup sid acc of
-      Just _  => Left (ErrDuplicateSum sid)
-      Nothing => buildSums (SM.insert sid cs acc) rest
 
-    buildSigs : SM.SortedMap String FnSig -> List a ->
-                Either VerifyError (SM.SortedMap String FnSig)
-    buildSigs acc [] = Right acc
-    buildSigs acc (d :: rest) =
-      let sig = signature d in case SM.lookup sig.fnName acc of
-        Just _ => Left (ErrDuplicateFunction sig.fnName)
-        Nothing => buildSigs (SM.insert sig.fnName sig acc) rest
+buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> (a -> FnSig) -> List a ->
+             Either VerifyError VerifyIndex
+buildIndex imports sums closures signature decls = case buildSums sums of
+  Left err => Left err
+  Right fields => finishIndex imports sums closures fields (buildSigs signature SM.empty decls)
 
 ||| No two signatures or sum definitions can shadow one another.
 export
 moduleVerifyIndex : RustRegistry -> UIRModule -> Either VerifyError VerifyIndex
 moduleVerifyIndex imports m = buildIndex imports m.sums m.closures graphSignature m.fns
 
-ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (List Ty)
-ctorFieldsAt ix sid cid = SM.lookup sid ix.sumFields >>= listNth cid
+-- A revision preserves every signature in place. Replacing a body
+-- necessarily puts that exact new body in the residual input, in order.
+public export
+data BodyEdits : (0 keep : FnGraph -> Type) -> List FnGraph -> List FnGraph -> List FnGraph -> Type where
+  Unedited : BodyEdits keep [] [] []
+  RetainedBody : (0 stable : keep f) -> BodyEdits keep xs ys pending ->
+                 BodyEdits keep (f :: xs) (f :: ys) pending
+  ReplacedBody : (0 same : graphSignature g = graphSignature f) ->
+                 BodyEdits keep xs ys pending -> BodyEdits keep (f :: xs) (g :: ys) (g :: pending)
+
+public export
+record BodyRevision (0 keep : FnGraph -> Type) (0 before : List FnGraph) where
+  constructor Revised
+  bodies : List FnGraph
+  pending : List FnGraph
+  0 edits : BodyEdits keep before bodies pending
+
+public export
+revisedModule : (m : UIRModule) -> BodyRevision keep m.fns -> UIRModule
+revisedModule m r = MkUIRModule m.entryName m.sums m.closures r.bodies
+
+0 signaturesPreserved : BodyEdits keep xs ys todo ->
+                        map UOp.Arena.graphSignature ys = map UOp.Arena.graphSignature xs
+signaturesPreserved Unedited = Refl
+signaturesPreserved (RetainedBody {f} _ rest) = cong (graphSignature f ::) (signaturesPreserved rest)
+signaturesPreserved (ReplacedBody same rest) = cong2 (::) same (signaturesPreserved rest)
+
+-- This projection exists only in proofs. The executable index walks
+-- the source directly and never allocates a list of signatures.
+0 projectedSigs : (acc : Callees) -> (fs : List FnGraph) ->
+                  buildSigs UOp.Arena.graphSignature acc fs =
+                    buildSigs Prelude.id acc (map UOp.Arena.graphSignature fs)
+projectedSigs acc [] = Refl
+projectedSigs acc (f :: fs) with (SM.lookup (graphSignature f).fnName acc)
+  _ | Just _ = Refl
+  _ | Nothing = projectedSigs (SM.insert f.fnName (graphSignature f) acc) fs
+
+0 sameIndex : (imports : RustRegistry) -> (m : UIRModule) ->
+              (r : BodyRevision keep m.fns) ->
+              moduleVerifyIndex imports (revisedModule m r) = moduleVerifyIndex imports m
+sameIndex imports (MkUIRModule name sums cs fs) (Revised rows todo exact)
+    with (buildSums sums)
+  _ | Left _ = Refl
+  _ | Right table =
+    cong (finishIndex imports sums cs table)
+      (trans (projectedSigs SM.empty rows)
+        (trans (cong (buildSigs id SM.empty) (signaturesPreserved exact))
+               (sym (projectedSigs SM.empty fs))))
+
+ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (Ranked Ty)
+ctorFieldsAt ix sid cid = atId sid ix.sumFields >>= atRank cid
 
 export
 checkSignature : UOpId -> FnSig -> List Ty -> Maybe Ty -> String -> Either VerifyError ()
@@ -1819,7 +2112,7 @@ visibleAt scope site owner = if owner == scope.here then Just site
 
 entryPoint : Positions -> Maybe BodySignature -> Either VerifyError Point
 entryPoint _ (Just (TransferTarget _ pos ord)) = Right (AtDeclaration pos ord)
-entryPoint slots (Just (IndexBody _ _ u)) = case SM.lookup u slots of
+entryPoint slots (Just (IndexBody _ _ u)) = case atId u slots of
   Just pos => Right (AtBinding pos)
   Nothing => Left (ErrTypeMismatch u "indexed body has no scheduled owner")
 entryPoint _ _ = Right AtExit
@@ -1865,9 +2158,9 @@ export
 data Schedule : (0 g : FnGraph) -> Type where
   Scheduled : NodeMap -> SM.SortedMap RegionId RegionNode -> Positions -> Scopes -> Bodies -> Schedule g
 
-export
-indexSchedule : ClosureTable -> (g : FnGraph) -> Either VerifyError (Schedule g)
-indexSchedule families fg = do
+indexSchedule : ClosureTable -> (g : FnGraph) -> (summary : Measure) ->
+                (0 exact : measure 0 0 0 g.nodes = summary) -> Either VerifyError (Schedule g)
+indexSchedule families fg summary@(Measured owners _ _) exact = do
   rgnMap  <- buildRgnMap fg.regions SM.empty
   -- Root region must exist with parent = Nothing and kind = RgnFnBody
   case SM.lookup fg.root rgnMap of
@@ -1876,11 +2169,17 @@ indexSchedule families fg = do
       if rootRn.parent == Nothing && rootRn.kind == RgnFnBody
         then Right ()
         else Left (ErrBadRootRegion fg.root)
-  nodeMap <- buildNodeMap fg
+  let 0 sized = trans (cong nodeCount (sym exact))
+                 (trans (measuredSize 0 0 0 fg.nodes) (plusZeroRightNeutral (length fg.nodes)))
+  nodeMap <- buildNodeMap fg (nodeCount summary) sized
   labels <- foldlM declarations SM.empty fg.regions
-  yields <- foldlM (valueBody families) labels fg.nodes
+  yields <- case owners of
+    Z => omit (foldlM (valueBody families) labels fg.nodes) labels
+           (idleFold (valueBody families) labels (\_, inert => inert families labels)
+             fg.nodes (snd (fst (savings 0 0 0 fg.nodes exact) Refl)))
+    S _ => foldlM (valueBody families) labels fg.nodes
   let rgnCount = length fg.regions
-  slots <- positions fg.regions
+  slots <- positions nodeMap.count fg.regions
   scopes <- checkAllReachesRoot rgnMap rgnCount fg.root fg.retTy nodeMap yields slots fg.regions
   Right (Scheduled nodeMap rgnMap slots scopes yields)
 
@@ -1924,29 +2223,50 @@ establishesUnary needed n = case n.instr of
   InstGuard kind _ _ => (needed == GuardNonZero || needed == GuardFinite) && kind == needed
   _ => False
 
--- Guard scope ends at the exact binding or declaration where control
--- leaves the parent. A declaration cannot capture a later statement.
-guardedAt : GuardKind -> NodeMap -> SM.SortedMap RegionId RegionNode ->
+-- A statement or switch establishes a fact only until the point
+-- where the use leaves its parent. Captures see no later statements.
+data Requirement = Numeric GuardKind | Variant Nat Nat
+
+guardedAt : Requirement -> NodeMap -> SM.SortedMap RegionId RegionNode ->
             RegionScope -> RegionNode -> Point -> UOpId -> Bool
 guardedAt needed nodes regions scope rn point d =
-  maybe False (establishesUnary needed) (nodeAt d nodes) ||
-  prior 0 point rn.stmts || outer rn.rgnId scope.inherited
+  maybe False established (nodeAt d nodes) ||
+  outer rn.rgnId scope.inherited || prior 0 point rn.stmts
   where
-    prior : Nat -> Point -> List UOpId -> Bool
-    prior _ _ [] = False
-    prior i stop (u :: us) = before i stop && case nodeAt u nodes of
-      Just n => case n.instr of
-        InstGuard kind _ _ => (kind == needed && n.src == [d]) || prior (S i) stop us
-        _ => prior (S i) stop us
+    established : UOpNode -> Bool
+    established n = case needed of
+      Numeric k => establishesUnary k n
+      Variant _ c => case n.instr of
+        InstCon _ actual _ => c == actual
+        _ => False
+
+    tagOfSubject : UOpId -> Bool
+    tagOfSubject u = case nodeAt u nodes of
+      Just t => t.instr == InstTag && t.src == [d]
       Nothing => False
 
-    -- A lexical child can also be entered by a jump or an indexed
-    -- binding. Only the actual switch transfer establishes a case fact.
+    establishes : UOpNode -> Bool
+    establishes n = case (needed, n.instr, n.src) of
+      (Numeric k, InstGuard a _ _, [v]) => k == a && v == d
+      (Variant _ c, InstGuard GuardTag _ _, [v,k]) => tagOfSubject v &&
+        case map (.instr) (nodeAt k nodes) of
+          Just (InstConst (CBits W32 Unsigned i)) => maskBits W32 i == cast c
+          _ => False
+      _ => False
+
+    prior : Nat -> Point -> List UOpId -> Bool
+    prior _ _ [] = False
+    prior i stop (u :: us) = before i stop &&
+      (maybe False establishes (nodeAt u nodes) || prior (S i) stop us)
+
+    -- A declaration is not a switch transfer. Only the actual exit
+    -- can tell us which constructors or divisors reach this region.
     selected : Point -> RegionId -> RegionNode -> Bool
-    selected AtExit child parent = case nodeAt parent.term nodes of
-      Just n => case n.instr of
-        InstSwitch arms def => needed == GuardNonZero && n.src == [d] && (def == child || any ((== child) . snd) arms)
-                               && nonzero (SelectedArm arms def child)
+    selected AtExit child parent = case map viewNode (nodeAt parent.term nodes) of
+      Just (_, [v], InstSwitch arms def) => case needed of
+        Numeric GuardNonZero => v == d && (def == child || any ((== child) . snd) arms)
+                                && nonzero (SelectedArm arms def child)
+        Variant size c => tagOfSubject v && armCtor size child arms def == Just c
         _ => False
       _ => False
     selected _ _ _ = False
@@ -1955,29 +2275,38 @@ guardedAt needed nodes regions scope rn point d =
     outer _ [] = False
     outer child ((p, stop) :: ps) = case SM.lookup p regions of
       Nothing => False
-      Just parent => selected stop child parent || prior 0 stop parent.stmts || outer p ps
+      Just parent => selected stop child parent || outer p ps || prior 0 stop parent.stmts
 
 -- Even a dead recipe must denote a finite expression. The same operand
 -- walk handles disconnected components and stops at established bindings.
-checkRecipeGraph : NodeMap -> Positions -> List UOpNode -> Either VerifyError ()
-checkRecipeGraph nodes slots inventory = do
-  _ <- foldlM root SS.empty inventory
-  Right ()
+checkRecipeGraph : NodeMap -> Positions -> (inventory : List UOpNode) -> (edges : Nat) ->
+                   (0 free : Quiet NoRoot 0 edges inventory) -> Either VerifyError ()
+checkRecipeGraph nodes slots inventory edges free = case edges of
+  Z => omit (finish (foldlM root SS.empty inventory)) ()
+         (cong finish (idleFold root SS.empty inert inventory (snd (free Refl))))
+  S _ => finish (foldlM root SS.empty inventory)
   where
+    finish : Either VerifyError (SS.SortedSet UOpId) -> Either VerifyError ()
+    finish (Left err) = Left err
+    finish (Right _) = Right ()
+
     known : SS.SortedSet UOpId -> UOpId -> Bool
-    known seen u = SS.contains u seen || isJust (SM.lookup u slots) || isNothing (nodeAt u nodes)
+    known seen u = SS.contains u seen || isJust (atId u slots) || isNothing (nodeAt u nodes)
 
     root : SS.SortedSet UOpId -> UOpNode -> Either VerifyError (SS.SortedSet UOpId)
-    root seen n = if floatingRecipe n then
+    root seen n = if cycleRoot n then
         foldRecipes inventory (\u => nodeAt u nodes) known ErrCyclicPureDag
                     (\nd, prior => Right (SS.insert nd.nodeId prior)) [n.nodeId] seen
       else Right seen
 
+    0 inert : (n : UOpNode) -> NoRoot n -> root SS.empty n = Right SS.empty
+    inert n plain = rewrite plain in Refl
+
 -- Each entry has independent dynamic demands. A scheduled scalar is an
 -- established value, never a recipe to re-execute at its consumer.
-checkDemands : NodeMap -> SM.SortedMap RegionId RegionNode ->
+checkDemands : Phase -> VerifyIndex -> NodeMap -> SM.SortedMap RegionId RegionNode ->
                Positions -> RegionScope -> List UOpNode -> RegionNode -> Either VerifyError ()
-checkDemands nodes regions slots scope inventory rn = do
+checkDemands ph ix nodes regions slots scope inventory rn = do
   (_, seen) <- foldlM statement (0, SS.empty) rn.stmts
   _ <- execute AtExit True seen rn.term
   Right ()
@@ -1985,24 +2314,32 @@ checkDemands nodes regions slots scope inventory rn = do
     Seen : Type
     Seen = SS.SortedSet UOpId
 
+    -- Only floating literals have neither schedule nor prerequisites.
     ready : Point -> Seen -> UOpId -> Bool
-    ready point seen u = SS.contains u seen || case definitionAt u nodes of
+    ready point seen u = case atId u nodes of
       Just (Argument _ _) => True
-      Just (Result n) => case SM.lookup u slots of
-        Nothing => False
+      Just (Result n) => case atId u slots of
+        Nothing => case n.instr of InstConst _ => True; _ => SS.contains u seen
         Just pos => maybe False (before pos) (visibleAt scope point n.home)
       Nothing => False
 
     fetch : UOpId -> Maybe UOpNode
-    fetch u = if isJust (SM.lookup u slots) then Nothing else nodeAt u nodes
+    fetch u = if isJust (atId u slots) then Nothing else nodeAt u nodes
 
     require : Point -> UOpId -> UOpNode -> Either VerifyError ()
     require site use n = case (n.instr, n.src) of
+      -- Source images must justify the exact constructor before any
+      -- transformation can erase its discriminator or move the load.
+      (InstField t c _, [v]) => when (ph == PhPreDefunc) $ case atId t ix.sumFields of
+        Just ctors => unless (rankCount ctors == 1 || guardedAt (Variant (rankCount ctors) c) nodes regions scope rn site v)
+          (Left (ErrTypeMismatch n.nodeId ("constructor " ++ show t ++ "." ++ show c ++
+                   " not established for projection of v" ++ show v)))
+        Nothing => Left (ErrOpenType (TSum t))
       (InstAlu op, [_, d]) =>
-        when (aluRequiresNonZero op && not (guardedAt GuardNonZero nodes regions scope rn site d))
+        when (aluRequiresNonZero op && not (guardedAt (Numeric GuardNonZero) nodes regions scope rn site d))
           (Left (ErrTypeMismatch n.nodeId ("divisor v" ++ show d ++ " not established nonzero at demand v" ++ show use)))
       (InstCast op, [v]) =>
-        when (castNeedsFinite op && not (guardedAt GuardFinite nodes regions scope rn site v))
+        when (castNeedsFinite op && not (guardedAt (Numeric GuardFinite) nodes regions scope rn site v))
           (Left (ErrTypeMismatch n.nodeId ("unproved finite input v" ++ show v ++ " at demand v" ++ show use)))
       _ => Right ()
 
@@ -2012,21 +2349,19 @@ checkDemands nodes regions slots scope inventory rn = do
       unless (n.home == rn.rgnId) (Left (ErrTypeMismatch u ("wrong scheduled region r" ++ show rn.rgnId)))
       unless (terminal == (opRole n.op == RoleTerm))
              (Left (if terminal then ErrNonTerminatorAsTerm n.op u else ErrTerminatorInStmts n.op u))
-      live <- foldRecipes inventory fetch (ready site) (\v => ErrUseBeforeDef u v rn.rgnId)
-                        (\v, prev => require site u v $> SS.insert v.nodeId prev) n.src seen
+      live <- case dropWhile (ready site seen) n.src of
+        [] => Right seen
+        rest => foldRecipes inventory fetch (ready site) (\v => ErrUseBeforeDef u v rn.rgnId)
+                   (\v, prev => require site u v $> SS.insert v.nodeId prev) rest seen
       require site u n
       Right live
 
     statement : (Nat, Seen) -> UOpId -> Either VerifyError (Nat, Seen)
     statement (pos, seen) u = map (S pos,) (execute (AtBinding pos) False seen u)
 
-public export
 record InstructionEnv where
   constructor MkInstructionEnv
-  called : Callees
-  knownFamilies : ClosureTable
-  fieldsFor : Nat -> Nat -> Maybe (List Ty)
-  registry : RustRegistry
+  index : VerifyIndex
   resultFor : UOpId -> Maybe UOpNode
   regionFor : RegionId -> Maybe RegionNode
 
@@ -2091,8 +2426,8 @@ checkInstruction : Phase -> InstructionEnv -> Maybe Ty -> UOpNode -> List Ty -> 
 checkInstruction ph env returns nd tys = do
   unless (allowedInPhase ph nd.op) (Left (ErrPhaseViolation ph nd.op nd.nodeId))
   case nd.instr of
-    InstConst (CAtom sid cid) => case env.fieldsFor sid cid of
-      Just [] => Right ()
+    InstConst (CAtom sid cid) => case ctorFieldsAt env.index sid cid of
+      Just (RankedBy [] _ _) => Right ()
       _ => Left (ErrTypeMismatch nd.nodeId ("atom " ++ show sid ++ "." ++ show cid ++ " requires a nullary constructor"))
     InstConst _ => Right ()
     InstAlu aop =>
@@ -2128,7 +2463,7 @@ checkInstruction ph env returns nd tys = do
       if hmask /= 0 && not (allowedInPhase ph OpHole)
         then Left (ErrPhaseViolation ph OpHole nd.nodeId)
         else Right ()
-      Just allF <- pure (env.fieldsFor sid cid)
+      Just (RankedBy allF _ _) <- pure (ctorFieldsAt env.index sid cid)
         | Nothing => Left (ErrTypeMismatch nd.nodeId "unknown sum/ctor in con")
       Just expectedSrc <- pure (initializedTys hmask allF)
         | Nothing => Left (ErrTypeMismatch nd.nodeId "hole mask exceeds constructor arity")
@@ -2140,7 +2475,7 @@ checkInstruction ph env returns nd tys = do
               ", got " ++ show tys ++ " -> " ++ show nd.ty ++
               " from " ++ show nd.src))
     InstField sid cid fidx =>
-      case (tys, env.fieldsFor sid cid >>= listNth fidx) of
+      case (tys, ctorFieldsAt env.index sid cid >>= atRank fidx) of
         ([TSum s'], Just fty) =>
           if s' == sid && nd.ty == fty then Right ()
           else Left (ErrTypeMismatch nd.nodeId "field projection type mismatch")
@@ -2152,7 +2487,7 @@ checkInstruction ph env returns nd tys = do
     InstLambda _ lamR => checkChild env nd.home RgnLambda lamR
     InstApply =>
       case tys of
-        (TClosure cid :: args) => case SM.lookup cid env.knownFamilies of
+        (TClosure cid :: args) => case atRank cid env.index.families of
           Nothing => Left (ErrClosureSigMismatch nd.nodeId cid "undeclared application")
           Just sig => unless (args == map fst sig.argParams && nd.ty == sig.resTy)
                          (Left (ErrClosureSigMismatch nd.nodeId cid "application differs from declaration"))
@@ -2203,7 +2538,7 @@ checkInstruction ph env returns nd tys = do
         when (phaseOrd ph < phaseOrd PhPostArrays) $ Left (ErrPhaseViolation ph nd.op nd.nodeId)
         Just (sid, cid) <- pure (cafIdentity env.resultFor nd)
           | Nothing => Left (ErrTypeMismatch nd.nodeId "caf requires a constant atom initializer")
-        unless (env.fieldsFor sid cid == Just []) $
+        unless (map rankedSpine (ctorFieldsAt env.index sid cid) == Just []) $
           Left (ErrTypeMismatch nd.nodeId "caf initializer must be nullary")
     InstLoad => checkAccess nd tys
     InstStore => checkAccess nd tys
@@ -2228,12 +2563,12 @@ checkInstruction ph env returns nd tys = do
       case (mode, tys) of
         (ReleaseFields, [TSum _]) => Right ()
         (TakeFields sid cid, TSum s :: _) =>
-          if sid == s && isJust (env.fieldsFor sid cid) then Right ()
+          if sid == s && isJust (ctorFieldsAt env.index sid cid) then Right ()
           else Left (ErrTypeMismatch nd.nodeId "unpack constructor does not belong to cell")
         _ => Left (ErrTypeMismatch nd.nodeId "invalid reset operands or result")
     InstReuse sid cid plan =>
-      case (tys, env.fieldsFor sid cid) of
-        (TReuseTok :: fTys, Just expF) =>
+      case (tys, ctorFieldsAt env.index sid cid) of
+        (TReuseTok :: fTys, Just (RankedBy expF _ _)) =>
           if not (isJust (initializedTys (reuseMask plan) expF))
             then Left (ErrTypeMismatch nd.nodeId "reuse mask exceeds constructor arity")
             else if fTys == expF then Right ()
@@ -2260,10 +2595,10 @@ checkInstruction ph env returns nd tys = do
     InstFrameOp fk n =>
       unless (frameSignature fk n nd.ty tys)
         (Left (ErrTypeMismatch nd.nodeId ("invalid frame." ++ frameKindName fk ++ " signature")))
-    InstCall nm => checkCall env.called nd.nodeId nm tys (Just nd.ty) "call"
+    InstCall nm => checkCall env.index.callees nd.nodeId nm tys (Just nd.ty) "call"
     InstTailCall nm =>
-      checkCall env.called nd.nodeId nm tys returns "tail_call"
-    InstExtCall target => case checkExternal env.registry target tys nd.ty of
+      checkCall env.index.callees nd.nodeId nm tys returns "tail_call"
+    InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
       Left msg => Left (ErrTypeMismatch nd.nodeId msg)
       Right () => case target of
         RustCall _ => checkPrefixes nd.nodeId env.resultFor (zip tys nd.src)
@@ -2280,13 +2615,14 @@ checkInstruction ph env returns nd tys = do
       (Left (ErrTypeMismatch nd.nodeId ("invalid operand for " ++ crashCauseName cause)))
 
 ||| Complete independent structural + type verifier for flat arena graphs.
-checkFnAt : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
-checkFnAt ph ix fg = do
+checkMeasured : Phase -> VerifyIndex -> (fg : FnGraph) -> (summary : Measure) ->
+                (0 exact : measure 0 0 0 fg.nodes = summary) -> Either VerifyError ()
+checkMeasured ph ix fg summary@(Measured _ edges _) exact = do
   declaredTy ix fg.retTy
-  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg
-  checkRecipeGraph nodeMap slots fg.nodes
+  (Scheduled nodeMap rgnMap slots scopes yields) <- indexSchedule ix.families fg summary exact
+  checkRecipeGraph nodeMap slots fg.nodes edges (snd (savings 0 0 0 fg.nodes exact))
   -- Check every node (phase, scheduling, types, dominance, isolation, children)
-  let env = MkInstructionEnv ix.callees ix.families (ctorFieldsAt ix) ix.externals (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
+  let env = MkInstructionEnv ix (\u => nodeAt u nodeMap) (\r => SM.lookup r rgnMap)
   checkAll (checkNode nodeMap env scopes slots) fg.nodes
   -- Check every region (params, stmts causal order, terminator, jumps)
   checkAll (checkRegion nodeMap rgnMap scopes yields slots) fg.regions
@@ -2295,7 +2631,7 @@ checkFnAt ph ix fg = do
                 Scopes -> Positions -> UOpNode -> Either VerifyError ()
     checkNode nodeMap env scopes slots nd = do
       declaredTy ix nd.ty
-      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (SM.lookup nd.nodeId slots)
+      if opRole nd.op /= RoleTerm && not (floatingRecipe nd) && isNothing (atId nd.nodeId slots)
         then Left (ErrFloatingStmt nd.op nd.nodeId)
         else Right ()
       Just scope <- pure (SM.lookup nd.home scopes) | Nothing => Left (ErrMissingRegion nd.home)
@@ -2307,7 +2643,7 @@ checkFnAt ph ix fg = do
         operands : RegionScope -> Bool -> List UOpId -> Either VerifyError (List Ty)
         operands _ _ [] = Right []
         operands scope base (s :: rest) = do
-          Just sn <- pure (definitionAt s nodeMap) | Nothing => Left (ErrMissingNode s)
+          Just sn <- pure (atId s nodeMap) | Nothing => Left (ErrMissingNode s)
           case sn of
             Result src => when (src.op == OpArrayView && not base)
                             (Left (ErrTypeMismatch nd.nodeId "array view escapes its backing"))
@@ -2357,7 +2693,7 @@ checkFnAt ph ix fg = do
           RgnFnBody => unless (rn.rgnId == fg.root) (Left (ErrBadRootRegion rn.rgnId))
           RgnSwitchArm => require []
           _ => missingOwner
-      checkDemands nodeMap rgnMap slots scope fg.nodes rn
+      checkDemands ph ix nodeMap rgnMap slots scope fg.nodes rn
       Just tn <- pure (nodeAt rn.term nodeMap) | Nothing => Left (ErrMissingNode rn.term)
       case tn.instr of
         InstJump toR => checkJump rgnMap scopes bodies scope toR
@@ -2376,38 +2712,153 @@ checkFnAt ph ix fg = do
           Just child => unless (child.parent == Just rn.rgnId && isLabelKind child.kind)
                           (Left (ErrBadChildRegion rn.rgnId dest))
 
+checkFnAt : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
+checkFnAt ph ix fg = checkMeasured ph ix fg (measure 0 0 0 fg.nodes) Refl
+
 -- Each definition is checked in the same declaration environment.
-checkFunctions : Phase -> VerifyIndex -> List FnGraph -> Either VerifyError ()
+checkDefinition : Phase -> VerifyIndex -> FnGraph -> Either VerifyError ()
+checkDefinition ph ix fg = case checkFnAt ph ix fg of
+  Left err => Left (ErrInFunction fg.fnName err)
+  Right () => Right ()
+
+-- Keep the original verifier equation as an erased specification.
+0 checkFunctions : Phase -> VerifyIndex -> List FnGraph -> Either VerifyError ()
 checkFunctions _ _ [] = Right ()
 checkFunctions ph ix (fg :: rest) = case checkFnAt ph ix fg of
   Left err => Left (ErrInFunction fg.fnName err)
   Right () => checkFunctions ph ix rest
 
-checkProgram : Phase -> VerifyIndex -> UIRModule -> Either VerifyError ()
+0 originalOrder : (ph : Phase) -> (ix : VerifyIndex) -> (fs : List FnGraph) ->
+                  firstResult (checkDefinition ph ix) fs = checkFunctions ph ix fs
+originalOrder ph ix [] = Refl
+originalOrder ph ix (fg :: rest) with (checkFnAt ph ix fg)
+  _ | Left _ = Refl
+  _ | Right () = originalOrder ph ix rest
+
+0 oneDefinition : (p : Phase) -> (ix : VerifyIndex) -> (fg : FnGraph) ->
+                  checkDefinition p ix fg = checkFunctions p ix [fg]
+oneDefinition p ix fg with (checkFnAt p ix fg)
+  _ | Left _ = Refl
+  _ | Right () = Refl
+
+0 checkProgram : Phase -> VerifyIndex -> UIRModule -> Either VerifyError ()
 checkProgram ph ix m = do
   unless (allowedInPhase ph OpLambda || isNil m.closures) (Left ErrResidualClosures)
   checkFunctions ph ix m.fns
 
+-- The old acceptance discharges only syntactically retained occurrences
+-- in the same environment. Even an equal-looking replacement is checked.
+0 notAccepted : {0 err : e} -> the (Either e ()) (Left err) = Right () -> Void
+notAccepted Refl impossible
+
+-- Different phases can use different diagnostics. The only transport
+-- allowed is from a proved success through this edit's retained fact.
+export
+0 residual : (before : FnGraph -> Either e ()) -> (after : FnGraph -> Either h ()) ->
+             {0 keep : FnGraph -> Type} ->
+             ((f : FnGraph) -> keep f -> before f = Right () -> after f = Right ()) ->
+             BodyEdits keep xs ys todo -> firstResult before xs = Right () ->
+             firstResult after todo = firstResult after ys
+residual before after preserve Unedited _ = Refl
+residual before after preserve (RetainedBody {f} stable rest) ok with (before f) proof paid
+  _ | Left _ = void (notAccepted ok)
+  _ | Right () = rewrite preserve f stable paid in residual before after preserve rest ok
+residual before after preserve (ReplacedBody {f} {g} same rest) ok with (before f)
+  _ | Left _ = void (notAccepted ok)
+  _ | Right () with (after g)
+    _ | Left _ = Refl
+    _ | Right () = residual before after preserve rest ok
+
+0 revisionExact : (ph : Phase) -> (ix : VerifyIndex) -> (m : UIRModule) ->
+                  (r : BodyRevision keep m.fns) -> checkProgram ph ix m = Right () ->
+                  checkFunctions ph ix r.pending = checkProgram ph ix (revisedModule m r)
+revisionExact ph ix (MkUIRModule name sums cs fs) r ok with (allowedInPhase ph OpLambda || isNil cs)
+  _ | False = void (notAccepted ok)
+  _ | True = trans (sym (originalOrder ph ix r.pending))
+               (trans (residual (checkDefinition ph ix) (checkDefinition ph ix)
+                 (\_, _, valid => valid) r.edits (trans (originalOrder ph ix fs) ok))
+                 (originalOrder ph ix r.bodies))
+
 export
 data LinkedProof : (0 ph : Phase) -> (0 imports : RustRegistry) -> (0 m : UIRModule) -> Type where
-  MkLinkedProof : (sigs : Callees) -> (0 ix : VerifyIndex) ->
-                  (0 exact : sigs = ix.callees) ->
+  MkLinkedProof : (ix : VerifyIndex) ->
                   (0 indexed : moduleVerifyIndex imports m = Right ix) ->
                   (0 checks : checkProgram ph ix m = Right ()) ->
                   LinkedProof ph imports m
 
-||| Keep the admitted signature table only while an ownership audit needs it.
+||| The table used by ownership is the one used for linked admission.
 export
 linkedSignatures : LinkedProof ph imports m -> Callees
-linkedSignatures (MkLinkedProof sigs _ _ _ _) = sigs
+linkedSignatures (MkLinkedProof ix _ _) = ix.callees
+
+export
+0 revisedSignatures : (m : UIRModule) -> (r : BodyRevision keep m.fns) ->
+                      (old : LinkedProof ph imports m) ->
+                      (new : LinkedProof ph imports (revisedModule m r)) ->
+                      linkedSignatures new = linkedSignatures old
+revisedSignatures {imports} m r (MkLinkedProof a old _) (MkLinkedProof b new _) =
+  same (trans (sym new) (trans (sameIndex imports m r) old))
+  where
+    same : {0 u, v : VerifyIndex} ->
+           the (Either VerifyError VerifyIndex) (Right u) = Right v -> u.callees = v.callees
+    same Refl = Refl
+
+-- Consume the independent measurements at the matching source position.
+-- A failed row is returned once. No zipped graph or success list is built.
+measures : List FnGraph -> List Measure
+measures fs = mapOrdered (\f => measure Z Z Z f.nodes) fs
+
+0 splitMeasurements : {0 a,b : Measure} -> {0 xs,ys : List Measure} ->
+                      a :: xs = b :: ys -> (a = b, xs = ys)
+splitMeasurements Refl = (Refl, Refl)
+
+measuredRows : Phase -> VerifyIndex -> (work : List FnGraph) -> (batch : List Measure) ->
+               (0 exact : measures work = batch) -> Either VerifyError ()
+measuredRows _ _ [] [] _ = Right ()
+measuredRows _ _ [] (_ :: _) Refl impossible
+measuredRows _ _ (_ :: _) [] Refl impossible
+measuredRows ph ix (f :: fs) (cost :: rest) exact =
+  case checkMeasured ph ix f cost (fst (splitMeasurements exact)) of
+    Left err => Left (ErrInFunction f.fnName err)
+    Right () => measuredRows ph ix fs rest (snd (splitMeasurements exact))
+
+0 inOrder : (ph : Phase) -> (ix : VerifyIndex) -> (fs : List FnGraph) ->
+            measuredRows ph ix fs (measures fs) Refl = firstResult (checkDefinition ph ix) fs
+inOrder ph ix [] = Refl
+inOrder ph ix (f :: fs) with (checkFnAt ph ix f)
+  _ | Left _ = Refl
+  _ | Right () = inOrder ph ix fs
+
+-- A complete scan and a revision use the same ordered checker. Its
+-- agreement applies to precisely the rows still owed in this index.
+linkRows : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
+           (0 indexed : moduleVerifyIndex imports m = Right ix) ->
+           (work : List FnGraph) -> (0 exact : checkFunctions ph ix work = checkProgram ph ix m) ->
+           Either VerifyError (LinkedProof ph imports m)
+linkRows ph imports m ix indexed [] exact = Right (MkLinkedProof ix indexed (sym exact))
+linkRows ph imports m ix indexed (f :: fs) exact with (measuredRows ph ix (f :: fs) (measures (f :: fs)) Refl) proof answer
+  _ | Left err = Left err
+  _ | Right () = Right (MkLinkedProof ix indexed
+      (trans (sym (trans (inOrder ph ix (f :: fs))
+                         (trans (originalOrder ph ix (f :: fs)) exact))) answer))
+
+||| Transport one revision without rebuilding the unchanged declaration
+||| index. A phase, order, signature or import change cannot take this path.
+export
+checkRevision : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) ->
+                LinkedProof ph imports m -> (r : BodyRevision keep m.fns) ->
+                Either VerifyError (LinkedProof ph imports (revisedModule m r))
+checkRevision ph imports m (MkLinkedProof ix indexed checks) r =
+  linkRows ph imports (revisedModule m r) ix (trans (sameIndex imports m r) indexed)
+           r.pending (revisionExact ph ix m r checks)
 
 export
 checkIndexed : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
                (0 indexed : moduleVerifyIndex imports m = Right ix) ->
                Either VerifyError (LinkedProof ph imports m)
-checkIndexed ph imports m ix indexed with (checkProgram ph ix m) proof checks
-  _ | Left err = Left err
-  _ | Right () = Right (MkLinkedProof ix.callees ix Refl indexed checks)
+checkIndexed ph imports m ix indexed with (allowedInPhase ph OpLambda || isNil m.closures) proof ok
+  _ | False = Left ErrResidualClosures
+  _ | True = linkRows ph imports m ix indexed m.fns (rewrite ok in Refl)
 
 export
 checkLinked : (ph : Phase) -> (imports : RustRegistry) -> (m : UIRModule) ->
@@ -2439,9 +2890,9 @@ verifyFn ph tenv closures sigs fg = do
   single ix
   where
     single : VerifyIndex -> Either VerifyError VerifiedFn
-    single ix with (checkFunctions ph ix [fg]) proof ok
+    single ix with (checkDefinition ph ix fg) proof ok
       _ | Left err = Left err
-      _ | Right () = Right (MkVerifiedFn ph ix fg ok)
+      _ | Right () = Right (MkVerifiedFn ph ix fg (trans (sym (oneDefinition ph ix fg)) ok))
 
 -- Post-Memory Perceus Linear Ownership & Capability Checker
 

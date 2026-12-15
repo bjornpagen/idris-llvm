@@ -26,7 +26,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 15
+wireVersion = 16
 
 public export
 uirMagic : List Bits8

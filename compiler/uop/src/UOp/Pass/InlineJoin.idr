@@ -28,10 +28,10 @@ import UOp.Types
 -- argument without scheduling any statements. A jump out of the arm
 -- can move up one level only if its target and arguments are still in scope.
 commonJump : STTable s UOpNode -> STTable s RegionNode -> RegionNode ->
-             List (RegionId, SwitchFact) -> Maybe (RegionId, List UOpId) ->
+             List RegionId -> Maybe (RegionId, List UOpId) ->
              ST s (Maybe (RegionId, List UOpId))
 commonJump _ _ _ [] found = pure found
-commonJump nm rm owner ((ar, _) :: rest) found = do
+commonJump nm rm owner (ar :: rest) found = do
   Just arm <- lookupST rm ar | Nothing => pure Nothing
   True <- pure (null arm.args && null arm.decls && null arm.stmts) | False => pure Nothing
   Just term <- lookupST nm arm.term | Nothing => pure Nothing
@@ -62,12 +62,21 @@ tryCollapseUniformJumpSwitchST nm ps rm rq fg = do
     Just rn <- lookupST rm r | Nothing => pure ()
     Just sw <- lookupST nm rn.term | Nothing => pure ()
     InstSwitch arms defR <- pure sw.instr | _ => pure ()
-    Just (tgt, args) <- commonJump nm rm rn (switchEntries arms defR) Nothing | Nothing => pure ()
+    Just (tgt, args) <- commonJump nm rm rn (switchTargets arms defR) Nothing | Nothing => pure ()
     -- Removing the switch also removes a use of its strict scrutinee.
     True <- readyValuesST nm ps cap (\_ => pure Nothing) sw.src | False => pure ()
     let jmpNd = (mkTermNode rn.term r args (InstJump tgt)).node
     writeSTRef resRef (Just ({ nodes := replaceNode jmpNd fg.nodes } fg)))
   readSTRef resRef
+
+-- Both sibling motion and argument elimination read this schedule. The
+-- owner alone cannot distinguish a binding before a declaration from
+-- one paid only by the caller's later continuation.
+anchorsAt : STTable s (RegionId, Nat) -> RegionId -> Nat -> List UOpId -> ST s ()
+anchorsAt _ _ _ [] = pure ()
+anchorsAt table r pos (u :: us) = do
+  insertST table u (r, pos)
+  anchorsAt table r (S pos) us
 
 -- Rule 2: Single-predecessor join inlining
 
@@ -156,7 +165,7 @@ record JMatch where
   armR : RegionId
   sid  : Nat
   cid  : Nat
-  flds : List UOpId
+  flds : Slots UOpId
 
 tryThreadKnownConJoinST : Nat -> Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
                           RegionId -> RegionId -> List RegionId ->
@@ -211,7 +220,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                                         Just arn =>
                                                           ifST (not (null arn.args)) (writeSTRef mOkRef False) (do
                                                             setBitST usedArms armR
-                                                            _ <- pushSTVec mVec (MkJMatch jmpR armR sid cid flds); pure ())
+                                                            _ <- pushSTVec mVec (MkJMatch jmpR armR sid cid (slotsOf flds)); pure ())
                                                         Nothing => writeSTRef mOkRef False)
                                               _ => writeSTRef mOkRef False
                                           Nothing => writeSTRef mOkRef False)))
@@ -241,7 +250,7 @@ tryThreadKnownConJoinST rLim rCap nm rm reachBits ownerR jr jrs fg =
                                           case (nd.instr, nd.src) of
                                             (InstField asid acid afi, [_]) =>
                                               ifST (asid == jm.sid && acid == jm.cid)
-                                                (case nthList afi jm.flds of
+                                                (case slotAt afi jm.flds of
                                                    Just rep => do
                                                      insertST repTbl nd.nodeId rep; setBitST killBits nd.nodeId
                                                      setBitST eraseBits nd.nodeId; writeSTRef hasRep True
@@ -328,7 +337,7 @@ simplifyJoinsST fg0 =
               forEachST (reverse rq) (\r => do
                 mr <- lookupST rm r
                 whenJustST mr (\rn => do
-                  forEachST rn.stmts (\u => insertST anchors u r)
+                  anchorsAt anchors r 0 rn.stmts
                   mt <- lookupST nm rn.term
                   whenJustST mt (\tn =>
                     case tn.instr of
@@ -338,12 +347,12 @@ simplifyJoinsST fg0 =
               used <- newSTBitSet rCap
               let ready = \pred => readyValuesST nm ps nCap (\u => do
                     home <- lookupST anchors u
-                    pure (if home == Just pred then Just True else Nothing))
+                    pure (if map fst home == Just pred then Just True else Nothing))
               forEachST rq (\ownerR => do
                 step <- readSTRef stepRef
                 whenST (canContinue step) (do
                   Just rn <- lookupST rm ownerR | Nothing => pure ()
-                  forEachST rn.decls (\(_, jr) => do
+                  forEachST rn.decls (\(cut, jr) => do
                     cur <- readSTRef stepRef
                     whenST (canContinue cur) (do
                       Just target <- lookupST rm jr | Nothing => pure ()
@@ -358,7 +367,7 @@ simplifyJoinsST fg0 =
                           case m3 of
                             Just g3 => writeSTRef stepRef (Rewritten g3)
                             Nothing => do
-                              m4 <- tryUnboxJoinParamST rLim nm ps rm reachBits jr jrs g
+                              m4 <- tryUnboxJoinParamST rLim nm ps rm reachBits anchors cut jr jrs g
                               whenJustST m4 (\g4 => writeSTRef stepRef (Rewritten g4))
                         _ => pure ()))))
               case !(readSTRef stepRef) of

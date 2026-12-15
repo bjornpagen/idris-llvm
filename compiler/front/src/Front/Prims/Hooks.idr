@@ -56,7 +56,7 @@ clockPartAluOp ClockNanosecond = AluEuclidMod
 public export
 data KnownControl
   = CtrlAnd | CtrlOr | CtrlIfThenElse
-  | CtrlPrimUnwrap | CtrlIOLift | CtrlIOPure | CtrlIOBind | CtrlIOSeq | CtrlIOMap | CtrlIOIgnore
+  | CtrlPrimUnwrap | CtrlIOPure | CtrlIOBind | CtrlIOMap
 
 ||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
 public export
@@ -66,23 +66,18 @@ data DecEqKind = DecEqCore | DecEqStd | DecEqFin | FastArrIdx1D
 public export
 data ExternalHook
   = HookDirectRt BuiltinSym | HookPureRt BuiltinSym | HookConstStr String
-  | HookGetChar | HookExit | HookExitWith | HookConstI64 Integer | HookConstIOI64 Integer | HookNoOpIO | HookDirEntryError
+  | HookGetChar | HookExit | HookConstI64 Integer | HookConstIOI64 Integer | HookNoOpIO | HookDirEntryError
   | HookOsClockValid | HookOsClockPart ClockPart
   | HookNewArray | HookArrayGet | HookArraySet | HookArrayExchange | HookArraySwap
   | HookNewIORef | HookReadIORef | HookWriteIORef
   | HookBuf BufHook | HookStrNat StrNatHook | HookFin FinHook
   | HookHandleNull | HookHandleNullTyped | HookHandleIdentityTyped | HookHandleGetString | HookHandleFree
-  | HookUnsafePerformIO | HookAssert String | HookRefuseEscape
   | HookRefuse RefusalKind String String String | HookDeprecated String
 
 ||| Closed boundary classification of any recognized Idris function `Name`.
 public export
 data KnownFn = FnControl KnownControl | FnDecEq DecEqKind | FnHook ExternalHook
-
-public export
-hookUsesRefFc : ExternalHook -> Bool
-hookUsesRefFc HookRefuseEscape = True; hookUsesRefFc HookUnsafePerformIO = True
-hookUsesRefFc (HookAssert _) = True;   hookUsesRefFc _ = False
+             | FnCoercion | FnAssertion | FnUnsafePerformIO
 
 refuseFin, refuseRaw, refuseThr, refuseProc, refuseSig : ExternalHook
 refuseFin  = HookRefuse RefFinalizer "GC finalizer " " is forbidden in counted memory"
@@ -148,18 +143,18 @@ classifySysFile "Meta"        s = case s of
 classifySysFile _ _ = Nothing
 
 classifyExact : List Ident -> Ident -> Maybe KnownFn
-classifyExact [] leaf = if leaf.text == "prim__believe_me" then hk HookRefuseEscape else Nothing
+classifyExact [] leaf = if leaf.text == "prim__believe_me" then Just FnCoercion else Nothing
 classifyExact [a] leaf =
   if a == known KBuiltin then case leaf.text of
-    "assert_total" => hk (HookAssert "Builtin.assert_total"); "assert_smaller" => hk (HookAssert "Builtin.assert_smaller")
-    "assert_linear" => hk HookRefuseEscape; "believe_me" => hk HookRefuseEscape; _ => Nothing
+    "assert_total" => Just FnAssertion; "assert_smaller" => Just FnAssertion
+    "assert_linear" => Just FnCoercion; "believe_me" => Just FnCoercion; _ => Nothing
   else if a == known KPrimIO then case leaf.text of
     "fromPrim" => ctrl CtrlPrimUnwrap; "toPrim" => ctrl CtrlPrimUnwrap
     "io_pure" => ctrl CtrlIOPure; "prim__io_pure" => ctrl CtrlIOPure
     "io_bind" => ctrl CtrlIOBind; "prim__io_bind" => ctrl CtrlIOBind
     "prim__getNullAnyPtr" => hk (HookConstI64 (-1)); "prim__nullAnyPtr" => hk HookHandleNull
     "prim__nullPtr" => hk HookHandleNullTyped; "prim__forgetPtr" => hk HookHandleIdentityTyped
-    "prim__castPtr" => hk HookHandleIdentityTyped; "unsafePerformIO" => hk HookUnsafePerformIO
+    "prim__castPtr" => hk HookHandleIdentityTyped; "unsafePerformIO" => Just FnUnsafePerformIO
     "unsafeCreateWorld"  => hk (HookRefuse RefLibrary "PrimIO.unsafeCreateWorld is forbidden in the strict subset" "" "do not forge %World tokens")
     "unsafeDestroyWorld" => hk (HookRefuse RefLibrary "PrimIO.unsafeDestroyWorld is forbidden in the strict subset" "" "do not discard %World tokens")
     _ => Nothing
@@ -170,7 +165,7 @@ classifyExact [a] leaf =
     "prim__sleep"         => rt SymIoSleep;    "prim__usleep"        => rt SymIoUsleep
     "prim__time"          => rt SymIoTime;     "prim__getPID"        => rt SymIoPid
     "prim__enableRawMode" => rt SymIoTermRaw;  "prim__resetRawMode"  => rt SymIoTermReset
-    "prim__exit" => hk HookExit; "exitWith" => hk HookExitWith
+    "prim__exit" => hk HookExit
     "prim__system" => hk refuseProc; "system" => hk refuseProc; _ => Nothing
   else Nothing
 classifyExact [b, a] leaf = case a.text of
@@ -178,7 +173,6 @@ classifyExact [b, a] leaf = case a.text of
     "Basics" => case leaf.text of
       "&&" => ctrl CtrlAnd; "||" => ctrl CtrlOr; "ifThenElse" => ctrl CtrlIfThenElse; _ => Nothing
     "IO" => case leaf.text of
-      "liftIO" => ctrl CtrlIOLift; "liftIO1" => ctrl CtrlIOLift; "primIO" => ctrl CtrlIOLift; "primIO1" => ctrl CtrlIOLift
       "pure" => ctrl CtrlIOPure; ">>=" => ctrl CtrlIOBind; "map" => ctrl CtrlIOMap
       "prim__putStr" => rt SymIoPutStr; "prim__putChar" => rt SymIoPutChar
       "prim__getStr" => rt SymIoGetLine; "prim__getChar" => hk HookGetChar
@@ -186,7 +180,6 @@ classifyExact [b, a] leaf = case a.text of
       "onCollectAny" => hk refuseFin; "onCollect" => hk refuseFin
       "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
       "prim__threadWait" => hk refuseThr; "threadWait" => hk refuseThr; _ => Nothing
-    "Interfaces" => case leaf.text of ">>" => ctrl CtrlIOSeq; "ignore" => ctrl CtrlIOIgnore; _ => Nothing
     "Types" => case leaf.text of
       "fastConcat" => hk (HookStrNat StrFastConcat); "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
       "fastUnpack" => hk (HookStrNat StrFastUnpack); "unpack" => hk (HookStrNat StrFastUnpack)

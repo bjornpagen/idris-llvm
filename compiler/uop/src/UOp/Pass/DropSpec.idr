@@ -8,7 +8,9 @@ module UOp.Pass.DropSpec
 
 import Data.Bits
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
+import Concurrent.Parallel
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -17,6 +19,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Destination
 import UOp.Pass.STTables
 
 %hide Prelude.(>>)
@@ -151,19 +154,28 @@ unlinkExact u (x :: xs) with (x == u) proof eq
   _ | True = Omit eq (unlinkExact u xs)
   _ | False = Keep eq (unlinkExact u xs)
 
+-- A present row remains present even after its last reader leaves.
+unlinkSlot : UOpId -> Maybe (List UOpId) -> Maybe (List UOpId)
+unlinkSlot u Nothing = Nothing
+unlinkSlot u (Just xs) = Just (unlink u xs)
+
+0 unlinkSlotLaw : (u : UOpId) -> (row : Maybe (List UOpId)) ->
+                  unlinkSlot u row = map (unlink u) row
+unlinkSlotLaw u Nothing = Refl
+unlinkSlotLaw u (Just xs) = Refl
+
 addUses : EditST s -> UOpNode -> ST s ()
 addUses st n = forEachST n.src (\v => consNatMap st.users v n.nodeId)
 
 removeUses : EditST s -> UOpNode -> ST s ()
-removeUses st n = forEachST n.src (\v =>
-  modifyNatMap st.users v (map (unlink n.nodeId)))
+removeUses st n = forEachST n.src (\v => modifyNatMap st.users v (unlinkSlot n.nodeId))
 
 -- Both field discovery and cross-arm cloning read exactly the relevant
 -- home rows. Moving a node changes the row even with unchanged operands.
 storeNode : EditST s -> Maybe RegionId -> UOpNode -> ST s ()
 storeNode st old n = do
   unlessST (old == Just n.home) (do
-    whenJustST old (\r => modifyNatMap st.homes r (map (unlink n.nodeId)))
+    whenJustST old (\r => modifyNatMap st.homes r (unlinkSlot n.nodeId))
     consNatMap st.homes n.home n.nodeId)
   insertNatMap st.nodeMap n.nodeId n
 
@@ -184,7 +196,7 @@ putRgnST st rn = do
   old <- lookupNatMap st.rgnMap rn.rgnId
   let parent = old >>= (.parent)
   unlessST (parent == rn.parent) (do
-    whenJustST parent (\p => modifyNatMap st.children p (map (unlink rn.rgnId)))
+    whenJustST parent (\p => modifyNatMap st.children p (unlinkSlot rn.rgnId))
     whenJustST rn.parent (\p => consNatMap st.children p rn.rgnId))
   forEachST rn.args (\a => insertNatMap st.argMap a.argId a)
   insertNatMap st.rgnMap rn.rgnId rn
@@ -228,8 +240,16 @@ public export delNodesST : EditST s -> List UOpId -> ST s ()
 delNodesST st ids = forEachST ids (deleteNatMap st.nodeMap)
 public export delRgnsST : EditST s -> List RegionId -> ST s (); delRgnsST st ids = forEachST ids (deleteNatMap st.rgnMap)
 
+materializeBodyST : EditST s -> ST s (List UOpNode, List RegionNode)
+materializeBodyST st = do
+  ns <- valuesNatMap st.nodeMap
+  rs <- valuesNatMap st.rgnMap
+  pure (ns, rs)
+
 public export materializeFnST : FnGraph -> EditST s -> ST s FnGraph
-materializeFnST fg st = do ns <- valuesNatMap st.nodeMap; rs <- valuesNatMap st.rgnMap; pure ({ nodes := ns, regions := rs } fg)
+materializeFnST fg st = do
+  (ns, rs) <- materializeBodyST st
+  pure ({ nodes := ns, regions := rs } fg)
 
 public export remapIdsST : STNatMap s UOpId -> List UOpId -> ST s (List UOpId)
 remapIdsST _ [] = pure []
@@ -550,18 +570,74 @@ applyDropSpecPlanST layouts rn plan st = do
   delNodesST st (plan.dropNodeId :: (map dupId plan.absorbed))
   pure (MkDropSpecStats 1 savedCnt deadCnt 1 1)
 
--- Natural counts make the result independent of the source file format
--- and of any increase in graph size during specialization.
+-- One observation per node. An open destination makes the initial
+-- ownership check fail, so only complete rows can authorize edits.
 public export
-data Census = Counts Nat Nat
+data Census = Counts Nat Nat Nat Nat
 
 public export
-census : Nat -> Nat -> List UOpNode -> Census
-census a b [] = Counts a b
-census a b (n :: ns) = case n.instr of
-  InstReset ReleaseFields => census (S a) b ns
-  InstDrop DropFull => census a (S b) ns
-  _ => census a b ns
+census : Nat -> Nat -> Nat -> Nat -> List UOpNode -> Census
+census a b d t [] = Counts a b d t
+census a b d t (n :: ns) = case event n.ty n.instr of
+  Pending => census a b (S d) t ns
+  Release => census (S a) b d t ns
+  Dispose => census a (S b) d t ns
+  Shallow => census a b d (S t) ns
+  Skip => census a b d t ns
+
+public export
+measureBody : FnGraph -> Census
+measureBody f = census Z Z Z Z f.nodes
+
+openCount : Census -> Nat
+openCount (Counts _ _ d _) = d
+
+transfers : Census -> Nat
+transfers (Counts _ _ _ t) = t
+
+0 Exact : Nat -> Nat -> List UOpNode -> List UOpNode -> Census -> Type
+Exact d t ns shallow c =
+  ( (d = 0, All (\n => Ordinary n) ns) -> openCount c = 0
+  , openCount c = 0 -> (d = 0, All (\n => Ordinary n) ns)
+  , openCount c = 0 -> transfers c = 0 -> (t = 0, shallow = []) )
+
+0 advance : {0 n : UOpNode} -> Ordinary n ->
+            Exact d t ns ts c -> Exact d t (n :: ns) ts c
+advance ok (forward,back,clear) =
+  ( \(z,_ :: rest) => forward (z,rest)
+  , \z => let (p,ps) = back z in (p,ok :: ps)
+  , \z,q => clear z q )
+
+0 exact : (a,b,d,t : Nat) -> (ns : List UOpNode) -> Exact d t ns (filter Destination.takesFields ns) (census a b d t ns)
+exact a b d t [] = (fst, \z => (z,[]), \_,q => (q,Refl))
+exact a b d t (n :: ns) with (event n.ty n.instr) proof tag
+  _ | Pending =
+    let (_,back,_) = exact a b (S d) t ns
+        voidAt = \z => absurd (fst (back z))
+    in (\(_,ok :: _) => absurd (trans (sym (cong opens tag)) ok), \z => void (voidAt z), \z,_ => void (voidAt z))
+  _ | Release = advance (cong opens tag) (exact (S a) b d t ns)
+  _ | Dispose = advance (cong opens tag) (exact a (S b) d t ns)
+  _ | Shallow =
+    let (forward,back,clear) = exact a b d (S t) ns
+    in ( \(z,_ :: rest) => forward (z,rest)
+       , \z => let (p,ps) = back z in (p,cong opens tag :: ps)
+       , \z,q => absurd (fst (clear z q)) )
+  _ | Skip = advance (cong opens tag) (exact a b d t ns)
+
+0 observed : (f : FnGraph) -> (c : Census) -> measureBody f = c -> Exact 0 0 f.nodes (filter Destination.takesFields f.nodes) c
+observed f _ Refl = exact 0 0 0 0 f.nodes
+
+export
+measuredNodes : (f : FnGraph) -> (c : Census) -> (0 same : measureBody f = c) ->
+                ErasedDec (All (\n => Ordinary n) f.nodes)
+measuredNodes f c@(Counts _ _ Z _) same =
+  EYes (snd (fst (snd (observed f c same)) Refl))
+measuredNodes f c@(Counts _ _ (S _) _) same =
+  ENo (\ok => absurd (fst (observed f c same) (Refl,ok)))
+
+export
+0 noTransfers : (f : FnGraph) -> measureBody f = Counts a b 0 0 -> filter Destination.takesFields f.nodes = []
+noTransfers f same = snd (snd (snd (observed f _ same)) Refl Refl)
 
 specializeST : LayoutTable -> EditST s -> Nat -> ST s DropSpecStats
 specializeST layouts st drops =
@@ -586,11 +662,11 @@ specializeST layouts st drops =
 -- materializing, sorting and re-indexing the graph between the edits.
 export
 withDrops : LayoutTable -> (fg : FnGraph) -> (counts : Census) ->
-            (0 current : census 0 0 fg.nodes = counts) ->
+            (0 current : measureBody fg = counts) ->
             ({0 s : Type} -> Nat -> EditST s -> ST s (Maybe a)) ->
-            (FnGraph, Maybe a, DropSpecStats)
-withDrops layouts fg (Counts resets drops) _ expand =
-  if (drops == 0 && resets == 0) || isNil fg.regions then (fg, Nothing, zeroDropSpecStats)
+            Maybe (List UOpNode, List RegionNode)
+withDrops layouts fg (Counts resets drops _ _) _ expand =
+  if (drops == 0 && resets == 0) || isNil fg.regions then Nothing
   else runST (\s => do
     st <- initEditST {s} fg
     edits <- expand resets st
@@ -598,8 +674,8 @@ withDrops layouts fg (Counts resets drops) _ expand =
       Nothing => pure drops
       Just _ => foldNatMap (\i, _, nd => case nd.instr of InstDrop DropFull => S i; _ => i) 0 st.nodeMap
     stats <- specializeST layouts st n
-    g <- ifST (isNothing edits && stats.dropsSpecialized == 0) (pure fg) (materializeFnST fg st)
-    pure (g, edits, stats))
+    ifST (isNothing edits && stats.dropsSpecialized == 0)
+      (pure Nothing) (map Just (materializeBodyST st)))
 
 public export specializeDropsFnWithStats : LayoutTable -> FnGraph -> (FnGraph, DropSpecStats)
 specializeDropsFnWithStats layouts fg =
@@ -613,7 +689,7 @@ specializeDropsFnWithStats layouts fg =
 
 public export specializeDropsWithStats : LayoutTable -> UIRModule -> (UIRModule, DropSpecStats)
 specializeDropsWithStats layouts mod =
-  let (fns', st) = foldl (\(fs, acc), fg => let (fg', ds) = specializeDropsFnWithStats layouts fg in (fg' :: fs, addDropSpecStats acc ds)) ([], zeroDropSpecStats) mod.fns
+  let (fns', st) = foldl (\(fs, acc), fg => let (fg', ds) = specializeDropsFnWithStats layouts fg in (the (List FnGraph) (fg' :: fs), addDropSpecStats acc ds)) ([], zeroDropSpecStats) mod.fns
   in ({ fns := reverse fns' } mod, st)
 
 public export specializeDrops : LayoutTable -> UIRModule -> UIRModule

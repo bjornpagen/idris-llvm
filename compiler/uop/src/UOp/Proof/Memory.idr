@@ -181,8 +181,8 @@ totalityPreservesCrash : (e : Effects) -> e.crash = True ->
 totalityPreservesCrash (MkEffects False True _ _ _) Refl = Refl
 totalityPreservesCrash (MkEffects True  True _ _ _) Refl = Refl
 
-||| Core UOp data-model invariant: `OpCon` and RC/mutation ops are NEVER hash-consed,
-||| while pure heap readers (`OpField`, `OpTag`, `OpArrayIndex`) never allocate or mutate.
+||| Heap projections share the statement spine with constructors and RC operations.
+||| A field read needs a live owner even though it neither allocates nor writes.
 public export
 hashConsPurityBoundary :
   (opCanHashCons OpCon = False,
@@ -190,7 +190,10 @@ hashConsPurityBoundary :
    opCanHashCons OpReset = False,
    opCanHashCons OpDup = False,
    opCanHashCons OpDrop = False,
-   opCanHashCons OpField = True,
+   opCanHashCons OpField = False,
+   opCanHashCons OpTag = False,
+   opCanHashCons OpArrayIndex = False,
+   opCanHashCons OpArrayView = False,
    opAllocates OpField = False,
    opWritesMemory OpField = False)
-hashConsPurityBoundary = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+hashConsPurityBoundary = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)

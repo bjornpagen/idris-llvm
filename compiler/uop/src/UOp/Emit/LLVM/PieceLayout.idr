@@ -3,9 +3,11 @@
 module UOp.Emit.LLVM.PieceLayout
 
 import Linear.ST
+import Data.Maybe
 import UOp.Arena
 import UOp.Op
 import UOp.Pass.Layout
+import UOp.Pass.Ordered
 import UOp.Pass.TailLoop
 import UOp.Types
 
@@ -16,6 +18,7 @@ import UOp.Types
 -- The scalar payload occupies the input and output pointer slots.
 public export
 data PieceField = CapturePtr | FirstCell | StopCell | HeadLink | FamilyId
+                | OrdinalCell | OrdinalSuccess
 
 public export
 pieceOffset : PieceField -> Nat
@@ -24,6 +27,42 @@ pieceOffset FirstCell = 8
 pieceOffset StopCell = 16
 pieceOffset HeadLink = 24
 pieceOffset FamilyId = 32
+pieceOffset OrdinalCell = 40
+pieceOffset OrdinalSuccess = 48
+
+-- The owner supplies four common operands. Physical argument words
+-- include the two u32 operands at their native integer argument slots.
+public export
+data Launch = BeginMap | BeginOrdinal | BeginAddressed
+
+public export
+launchFor : Invocation -> Maybe Launch
+launchFor (OnList _ _ _ _ _) = Just BeginMap
+launchFor (OnOrdinal WalkHere _ _ _ _ _) = Nothing
+launchFor (OnOrdinal SplitRows _ _ _ _ _) = Just BeginOrdinal
+launchFor (OnHome _) = Just BeginAddressed
+
+-- A cursor has a real wrapper and predicate, but no scheduler entry.
+-- The stack graph and the pull switch must omit exactly the same jobs.
+export
+launches : WorkerABI -> Bool
+launches abi = isJust (launchFor abi.invocation)
+
+public export
+launchName : Launch -> String
+launchName BeginMap = "ordered_prepare"
+launchName BeginOrdinal = "ordinal_begin"
+launchName BeginAddressed = "addressed_begin"
+
+public export
+launchArity : Launch -> Nat
+launchArity BeginMap = 8
+launchArity BeginOrdinal = 3
+launchArity BeginAddressed = 2
+
+public export
+launchWords : Launch -> Nat
+launchWords kind = 4 + launchArity kind
 
 public export
 scanName : Nat -> String

@@ -50,10 +50,10 @@ initCtorHeader ctx cell cl = do
   storeAt ctx (ci32 1) cell 0 4
   storeCtorTag ctx cell cl
 
-public export emitCon : EmitCtx s -> CellSource -> UOpNode -> List LlvmVal -> ST s LlvmVal
+public export emitCon : EmitCtx s -> CellSource g -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitCon ctx cells nd srcs = case nd.instr of
   InstCon sid cid formation => do
-    msi <- lookupSum ctx.mod sid
+    let msi = findSum sid ctx.mod.layouts
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
       Just (si, cl) => do
@@ -67,7 +67,7 @@ emitCon ctx cells nd srcs = case nd.instr of
              (emitStaticCellConstant ctx.mod cl srcs)
              (do cell <- case cells of
                    FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                   ReservedCell make raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
+                   ReservedCell make _ raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
                      else failEmitVal ctx "unexpected allocation in reserved scan"
                  initCtorHeader ctx cell cl
                  storeCtorFields ctx cell cl srcs (holeMask formation) True
@@ -77,7 +77,7 @@ emitCon ctx cells nd srcs = case nd.instr of
 public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitReuse ctx nd srcs = case (nd.instr, srcs) of
   (InstReuse sid cid plan, tok :: fieldVals) => do
-    msi <- lookupSum ctx.mod sid
+    let msi = findSum sid ctx.mod.layouts
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Reuse unknown sum/ctor layout"
       Just (si, cl) => do

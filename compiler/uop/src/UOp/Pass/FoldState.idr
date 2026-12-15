@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Recover a constructor algebra from a checked unary recursive observer.
+||| Keep each constructor's actual observer DAG, including repeated operands.
 module UOp.Pass.FoldState
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import UOp.Arena
 import UOp.ExtSym
 import UOp.Op
@@ -15,93 +16,160 @@ import UOp.Types
 
 %default total
 
-||| A step observes one contribution and distinct recursive children.
-||| Field indices are constructor slots, never SSA ids in the observer.
+-- A recursive observation names the consumer of that child. Its sum
+-- can differ from the enclosing sum, even within one recursive family.
 public export
-data Contribution = Fixed ConstVal | Payload Nat
+record Child where
+  constructor Inspect
+  value : UOpId
+  position : Nat
+  observer : String
+  domain : Nat
 
 public export
-record FoldSpec where
-  constructor FoldBy
-  sid : Nat
-  baseCtor : Nat
-  base : ConstVal
-  stepCtor : Nat
-  weight : Contribution
-  slots : List Nat
-  combine : AccumOp
+record Equation where
+  constructor Observe
+  payloads : List (UOpId, Nat)
+  children : List Child
+  code : List UOpNode
+  returned : UOpId
+
+export
+data FoldSpec = FoldBy Nat Ty (Slots Equation) (Maybe (AccumOp, ConstVal))
+
+export
+(.sid) : FoldSpec -> Nat
+(.sid) (FoldBy s _ _ _) = s
 
 export
 (.result) : FoldSpec -> Ty
-(.result) spec = accumTy spec.combine
-
--- Consume a closed expression tree. The node spine bounds expansion
--- even for a DAG with repeated subexpressions. Every evaluated statement
--- must belong to this tree, including the projected recursive arguments.
-stepTerms : FnGraph -> RegionNode -> Nat -> Nat -> UOpId -> AccumOp ->
-            UOpId -> Maybe (Contribution, List Nat)
-stepTerms g arm sid cid arg op top = go g.nodes [top] [] [] []
-  where
-    go : List UOpNode -> List UOpId -> List UOpId -> List Nat -> List Contribution ->
-         Maybe (Contribution, List Nat)
-    go _ [] seen slots [weight] = do
-      guard (not (null slots) && all (\u => elem u seen) arm.stmts)
-      pure (weight, sort slots)
-    go _ [] _ _ _ = Nothing
-    go [] (_ :: _) _ _ _ = Nothing
-    go (_ :: ns) (u :: us) seen slots lits = do
-      n <- lookupNode u g.nodes
-      guard (n.ty == g.retTy)
-      case (n.instr, n.src) of
-        (InstConst k, []) => go ns us seen slots (Fixed k :: lits)
-        (InstField s c i, [v]) => do
-          guard (s == sid && c == cid && v == arg && n.home == arm.rgnId)
-          go ns us (u :: seen) slots (Payload i :: lits)
-        (InstCall name, [v]) => do
-          guard (name == g.fnName && n.home == arm.rgnId)
-          fld <- lookupNode v g.nodes
-          InstField s c i <- pure fld.instr | _ => Nothing
-          guard (s == sid && c == cid && fld.src == [arg] &&
-                 fld.home == arm.rgnId && not (elem i slots))
-          go ns us (u :: v :: seen) (i :: slots) lits
-        (_, [a,b]) => do
-          guard (n.home == arm.rgnId && classifyAccumComb n g.retTy == Just op)
-          go ns (a :: b :: us) (u :: seen) slots lits
-        _ => Nothing
+(.result) (FoldBy _ t _ _) = t
 
 export
-recognizeFold : FnGraph -> Maybe FoldSpec
-recognizeFold g = do
-  [_,_,_] <- pure g.regions | _ => Nothing
+(.basis) : FoldSpec -> Maybe (AccumOp, ConstVal)
+(.basis) (FoldBy _ _ _ b) = b
+
+export
+equation : FoldSpec -> Nat -> Maybe Equation
+equation (FoldBy _ _ rules _) cid = slotAt cid rules
+
+-- Only bound scalar values are ready. A recursive result replaces a
+-- field at the observing call. The field itself is not a scalar.
+record Cursor where
+  constructor Reading
+  ready : SM.SortedMap UOpId ()
+  fields : List (UOpId, Nat)
+  calls : List Child
+  rev : List UOpNode
+
+bindValue : UOpId -> Cursor -> Cursor
+bindValue u st = {ready $= SM.insert u ()} st
+
+-- Retain exact operand order and widths. A proof of definedness local
+-- to the consumer (for example a divisor guard) would have to move too.
+plain : Ty -> Bool
+plain t = t == TBig || (isUnboxedScalar t && not (isStrictlyLinearTy t))
+
+movable : UOpNode -> Bool
+movable n = plain n.ty && case n.instr of
+  InstConst _ => True
+  InstAlu op => not (aluRequiresNonZero op)
+  InstCast op => not (castNeedsFinite op) && floatingRecipe n
+  InstWhere => floatingRecipe n
+  _ => False
+
+observeArm : FnGraph -> (UOpId -> Maybe UOpNode) -> Nat -> Nat -> Slots Ty ->
+             UOpId -> RegionNode -> Maybe Equation
+observeArm g fetch sid cid types arg arm = do
+  guard (arm.kind == RgnSwitchArm && null arm.args && null arm.decls && arm.parent == Just g.root)
+  state <- foldlM statement (Reading SM.empty [] [] []) arm.stmts
+  end <- fetch arm.term
+  [v] <- pure end.src | _ => Nothing
+  (out, final) <- case end.instr of
+    InstReturn => do
+      paid <- need state [v]
+      pure (v, paid)
+    InstTailCall name => do
+      paid <- recur state name end.nodeId v
+      pure (end.nodeId, paid)
+    _ => Nothing
+  pure (Observe final.fields final.calls (reverse final.rev) out)
+  where
+    project : UOpNode -> Maybe (Nat, Ty)
+    project n = do
+      InstField s c i <- pure n.instr | _ => Nothing
+      guard (s == sid && c == cid && n.src == [arg] && n.home == arm.rgnId)
+      ty <- slotAt i types
+      guard (ty == n.ty)
+      pure (i, ty)
+
+    recur : Cursor -> String -> UOpId -> UOpId -> Maybe Cursor
+    recur state name u v = do
+      (i, TSum t) <- fetch v >>= project | _ => Nothing
+      pure (bindValue u ({calls $= (Inspect u i name t ::)} state))
+
+    recordValue : UOpNode -> Cursor -> Either () Cursor
+    recordValue n st =
+      if movable n
+        then Right (bindValue n.nodeId ({rev $= (n ::)} st))
+        else Left ()
+
+    need : Cursor -> List UOpId -> Maybe Cursor
+    need st xs = case foldRecipes g.nodes fetch (\s, u => isJust (SM.lookup u s.ready))
+                                  (const ()) recordValue xs st of
+      Left _ => Nothing
+      Right next => Just next
+
+    statement : Cursor -> UOpId -> Maybe Cursor
+    statement st u = do
+      n <- fetch u
+      case (n.instr, n.src) of
+        (InstField {}, _) => do
+          (i, t) <- project n
+          pure (if plain t then bindValue u ({fields $= ((u,i) ::)} st) else st)
+        (InstCall name, [v]) => do
+          guard (n.ty == g.retTy)
+          recur st name u v
+        (InstExtCall _, _) => do
+          guard (isJust (classifyAccumComb n g.retTy))
+          before <- need st n.src
+          pure (bindValue u ({rev $= (n ::)} before))
+        _ => Nothing
+
+-- The seed is only an invitation to close a loop. The loop construction
+-- checks every actual terminal and recurrence against it.
+export
+recognizeFold : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe FoldSpec
+recognizeFold sums g = do
   root <- fastRootRegion g
   [MkBlockArg x (TSum sid) Owned] <- pure root.args | _ => Nothing
   [tag] <- pure root.stmts | _ => Nothing
+  guard (plain g.retTy && null root.decls)
   t <- lookupNode tag g.nodes
-  InstTag <- pure t.instr | _ => Nothing
-  guard (t.src == [x])
+  guard (t.instr == InstTag && t.src == [x])
   sw <- lookupNode root.term g.nodes
   InstSwitch arms fallback <- pure sw.instr | _ => Nothing
   guard (sw.src == [tag])
-  let arm : Nat -> Maybe RegionNode
-      arm i = lookupRegion (dispatch (cast i) arms fallback) g.regions
-  a <- arm 0
-  b <- arm 1
-  let (baseCtor, nil, stepCtor, step) = if null a.stmts
-        then (the Nat 0, a, the Nat 1, b) else (1, b, 0, a)
-  guard (null nil.stmts && nil.rgnId /= step.rgnId)
-  z <- returned nil
-  InstConst initial <- pure z.instr | _ => Nothing
-  end <- returned step
-  op <- classifyAccumComb end g.retTy
-  (weight, slots) <- stepTerms g step sid stepCtor x op end.nodeId
-  pure (FoldBy sid baseCtor initial stepCtor weight slots op)
+  meta <- SM.lookup sid sums
+  let nodes = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
+      regions = SM.fromList (map (\r => (r.rgnId, r)) g.regions)
+      -- The first occurrence is the dispatch edge for each label.
+      entries : SM.SortedMap Integer RegionId
+      entries = foldl (\m, (k, r) => SM.insert k r m) SM.empty (reverse arms)
+      fetch = \u => SM.lookup u nodes
+      one : Nat -> List Ty -> Maybe Equation
+      one = \cid, fields => do
+        arm <- SM.lookup (fromMaybe fallback (SM.lookup (cast cid) entries)) regions
+        observeArm g fetch sid cid (slotsOf fields) x arm
+  rules <- enumerate one 0 meta.ctors
+  let hint = do op <- head' (mapMaybe (\n => classifyAccumComb n g.retTy) g.nodes)
+                seed <- head' (mapMaybe (\a => fetch a.returned >>= literal) rules)
+                pure (op, seed)
+  pure (FoldBy sid g.retTy (slotsOf rules) hint)
   where
-    returned : RegionNode -> Maybe UOpNode
-    returned r = do
-      guard (r.kind == RgnSwitchArm && null r.args && r.parent == Just g.root)
-      t <- lookupNode r.term g.nodes
-      InstReturn <- pure t.instr | _ => Nothing
-      [v] <- pure t.src | _ => Nothing
-      n <- lookupNode v g.nodes
-      guard (n.ty == g.retTy)
-      pure n
+    literal : UOpNode -> Maybe ConstVal
+    literal n = case n.instr of InstConst k => Just k; _ => Nothing
+
+    enumerate : (Nat -> a -> Maybe b) -> Nat -> List a -> Maybe (List b)
+    enumerate _ _ [] = Just []
+    enumerate f i (x :: xs) = [| f i x :: enumerate f (S i) xs |]

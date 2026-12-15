@@ -155,8 +155,15 @@ simplifyST st sc original n =
       whenST (floatingRecipe v) $ forEachST v.src $ \x => do
         y <- resolveSt st x
         modifySTRef aliases ((x,y) ::)
-        _ <- capture x
+        child <- capture x
         whenST (x /= y) (map (const ()) (capture y))
+        -- A choice between zero and one can reuse the compared bit.
+        -- Its mask or shift count is one edge beyond the comparison.
+        case n.instr of
+          InstWhere => whenJustST child $ \operand => case operand.src of
+            [_,k] => whenST (floatingRecipe operand) (map (const ()) (capture k))
+            _ => pure ()
+          _ => pure ()
     ds <- readSTRef defs
     pairs <- readSTRef aliases
     let get : UOpId -> Maybe UOpNode

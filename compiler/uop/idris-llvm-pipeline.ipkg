@@ -30,4 +30,5 @@ modules
   , UOp.Pass.Loan, UOp.Pass.Ordered
   , UOp.Pass.TailLoop, UOp.Pass.Destination, UOp.Pass.TailTrmc, UOp.Pass.Tail
   , UOp.Pass.FoldState, UOp.Pass.FoldWorker, UOp.Pass.FoldPlan
-  , UOp.Pass.DirectResult, UOp.Pass.Counted, UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.FrameCredits, UOp.Pass.Pipeline
+  , UOp.Pass.Counted, UOp.Pass.FrameTransform, UOp.Pass.FrameCycles, UOp.Pass.FrameCredits
+  , UOp.Pass.DirectResult, UOp.Pass.Pipeline

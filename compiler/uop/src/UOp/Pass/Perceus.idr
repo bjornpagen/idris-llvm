@@ -8,12 +8,12 @@ module UOp.Pass.Perceus
 
 import Array.Core
 import Data.Bits
+import Data.DPair
 import Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.Maybe
 import Data.SortedMap
-import Decidable.Equality
 import Linear.ST
 import UOp.Arena
 import UOp.Switch
@@ -313,7 +313,7 @@ runPerceusForScopeST calls idx env scopeRoot = do
                       insertST env.rgnTbl r (insertBindings ({ term := retId } rn) stmts'))
                   (do dropDeadKeepMask r owned Nothing
                       stmts' <- toListSTVec outStmts; insertST env.rgnTbl r (insertBindings rn stmts'))
-              InstSwitch arms defR => emitBranchTerm r rn owned (map fst (switchEntries arms defR))
+              InstSwitch arms defR => emitBranchTerm r rn owned (switchTargets arms defR)
               InstJump targetR => do
                 clearAllST keepAcross
                 unionChildMinusParamsIntoST idx sc targetR keepAcross
@@ -331,18 +331,17 @@ runPerceusForScopeST calls idx env scopeRoot = do
 
 -- Only a physical write can be skipped. Reconstructing a zero-byte
 -- value across a continuation requires neither a slot nor a saved origin.
-reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> SumLayoutInfo -> UOpNode -> ST s Bits64
-reuseUnchangedMaskST defs dead si n = do
-  let InstCon sid cid _ = n.instr | _ => pure 0
-  let True = si.sumId == sid | False => pure 0
+reuseUnchangedMaskST : STNatMap s Definition -> UOpId -> SumLayoutInfo ->
+                       Nat -> List UOpId -> ST s Bits64
+reuseUnchangedMaskST defs dead si cid args = do
   let Just cl = findCtor cid si | Nothing => pure 0
-  foldListST (mark cid) 0 (ctorFields cl)
+  foldListST mark 0 (ctorFields cl)
   where
-    mark : Nat -> Bits64 -> FieldSlot -> ST s Bits64
-    mark cid mask f = do
+    mark : Bits64 -> FieldSlot -> ST s Bits64
+    mark mask f = do
       let True = f.byteSize /= 0 | False => pure mask
       let Just k = natToFin f.logicalIdx 64 | Nothing => pure mask
-      let Just u = getAt f.logicalIdx n.src | Nothing => pure mask
+      let Just u = getAt f.logicalIdx args | Nothing => pure mask
       Just d <- lookupST defs u | Nothing => pure mask
       pure (if projection d == Just (dead, si.sumId, cid, f.logicalIdx)
               then mask .|. shiftL 1 k else mask)
@@ -352,73 +351,154 @@ cellBytes si cid = do
   cl <- findCtor cid si
   if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
 
-lookupDropSumInfoST : FnMutEnv s -> STTable s SumLayoutInfo -> UOpId -> ST s (Maybe SumLayoutInfo)
-lookupDropSumInfoST env sumTbl deadId = do
-  Just d <- lookupST env.defs deadId | Nothing => pure Nothing
-  let TSum sid = defTy d | _ => pure Nothing
-  case d of
-    Result n => ifST (isImmortalVal n) (pure Nothing) (lookupST sumTbl sid)
-    Argument _ _ => lookupST sumTbl sid
+-- Byte capacity alone does not license repurposing a caller's cell.
+-- Only an allocation immediately retired on the same statement spine
+-- can change constructor. There is no intervening instruction to publish,
+-- duplicate or borrow it. A declaration executes only through a jump.
+data Unpublished : Maybe UOpId -> UOpId -> Type where
+  AtBirth : (0 birth : UOpNode) -> (0 sid,cid : Nat) ->
+            (0 fresh : birth.instr = InstCon sid cid FreshCell) ->
+            (0 issued : birth.nodeId = u) ->
+            (0 adjacent : prev = Just u) -> Unpublished prev u
 
-dropReuseBytesWithInfoST : FnMutEnv s -> UOpId -> SumLayoutInfo -> RegionId -> ST s (Maybe Nat)
-dropReuseBytesWithInfoST env xNd xInfo rgnId = do
-  mCid <- findKnownCtorIdST xInfo (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) rgnId xNd
-  pure (maybe xInfo.uniformCellBytes (cellBytes xInfo) mCid)
+data ReuseScope : Maybe UOpId -> UOpId -> Type where
+  KeepConstructor : ReuseScope prev u
+  Unobserved : (0 reason : Unpublished prev u) -> ReuseScope prev u
 
-conReuseBytesST : STTable s SumLayoutInfo -> UOpNode -> ST s (Maybe Nat)
-conReuseBytesST sumTbl conNd = case conNd.instr of
-  InstCon cSid cCid FreshCell => do
-      mInfo <- lookupST sumTbl cSid
-      pure (mInfo >>= flip cellBytes cCid)
-  _ => pure Nothing
+reuseScope : (prev : Maybe UOpId) -> (u : UOpId) -> Definition -> ReuseScope prev u
+reuseScope (Just p) u (Result n) with (p == u) proof same
+  _ | False = KeepConstructor
+  _ | True with (n.instr) proof fresh
+    _ | InstCon sid cid FreshCell with (n.nodeId == u) proof issued
+      _ | True = Unobserved (AtBirth n sid cid fresh (equalNatSound n.nodeId u issued)
+                                     (cong Just (equalNatSound p u same)))
+      _ | False = KeepConstructor
+    _ | _ = KeepConstructor
+reuseScope _ _ _ = KeepConstructor
+
+conReuseBytes : LayoutTable -> UOpNode -> Maybe Nat
+conReuseBytes layouts conNd = case conNd.instr of
+  InstCon sid cid FreshCell => findSum sid layouts >>= flip cellBytes cid
+  _ => Nothing
 
 isFullDropNode : UOpNode -> Maybe UOpId
 isFullDropNode nd = case (nd.instr, nd.src) of (InstDrop DropFull, [x]) => Just x; _ => Nothing
 
-turnDropToResetST : FnMutEnv s -> UOpNode -> UOpId -> ST s ()
-turnDropToResetST env dropNd xId = do
-  putResultST env (mkStmtNode dropNd.nodeId TReuseTok dropNd.home [xId] (InstReset ReleaseFields)).node
+record DropCell where
+  constructor Retiring
+  info : SumLayoutInfo
+  sourceCid, bytes : Nat
+  dead : UOpId
+  release : UOpNode
+  0 spent : isFullDropNode release = Just dead
+  0 priorStmt : Maybe UOpId
+  eligibility : ReuseScope priorStmt dead
+
+visitDrops : FnMutEnv s -> LayoutTable -> List UOpId ->
+             (Nat -> DropCell -> ST s ()) -> ST s ()
+visitDrops env layouts stmts visit = walk 0 Nothing stmts
+  where
+    inspect : Nat -> Maybe UOpId -> UOpNode -> ST s ()
+    inspect i prev nd with (isFullDropNode nd) proof spent
+      _ | Nothing = pure ()
+      _ | Just x = do
+        Just d <- lookupST env.defs x | Nothing => pure ()
+        let TSum sid = defTy d | _ => pure ()
+        let False = (case d of Result n => isImmortalVal n; _ => False) | True => pure ()
+        let Just si = findSum sid layouts | Nothing => pure ()
+        -- Establish the source at retirement. A later choice of arm
+        -- cannot justify a reset that executes before the switch.
+        Just cid <- findKnownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl)
+                      (S env.rgnCount) nd.home x | Nothing => pure ()
+        Just bytes <- pure (cellBytes si cid) | Nothing => pure ()
+        visit i (Retiring si cid bytes x nd spent prev (reuseScope prev x d))
+
+    one : Nat -> Maybe UOpId -> UOpId -> ST s ()
+    one i prev id = do
+      Just dropNd <- resultAtST env.defs id | Nothing => pure ()
+      inspect i prev dropNd
+
+    walk : Nat -> Maybe UOpId -> List UOpId -> ST s ()
+    walk _ _ [] = pure ()
+    walk i prev (u :: us) = do
+      one i prev u
+      walk (S i) (Just u) us
+
+turnDropToResetST : FnMutEnv s -> DropCell -> ST s ()
+turnDropToResetST env cell = do
+  putResultST env (mkStmtNode cell.release.nodeId TReuseTok cell.release.home [cell.dead] (InstReset ReleaseFields)).node
   modifySTRef env.counters.dropsRef (\d => minus d 1); modifySTRef env.counters.resetsRef S
 
--- The chosen mask is also the rewrite's exact field certificate. It
--- stays with the constructor while the two regions are being paired.
-record Candidate where
-  constructor Reusable
-  node : UOpNode
-  mask : Bits64
+-- The chosen mask and source permission stay with the constructor
+-- across scoring and the two-region search.
+data License : DropCell -> Nat -> Nat -> Bits64 -> Type where
+  UpdateCell : {0 cell : DropCell} -> (0 family : cell.info.sumId = sid) ->
+               (0 tag : cell.sourceCid = cid) -> License cell sid cid bits
+  RetireFresh : {0 cell : DropCell} -> (0 unused : Unpublished cell.priorStmt cell.dead) ->
+                License cell sid cid 0
 
-consider : FnMutEnv s -> SumLayoutInfo -> UOpId -> STRef s (List Candidate) -> UOpNode -> ST s ()
-consider env info dead choices n = do
-  mask <- reuseUnchangedMaskST env.defs dead info n
+0 repurpose : (cell : DropCell) -> (sid,cid : Nat) ->
+              Either ((cell.info.sumId /= sid) = True) ((cell.sourceCid /= cid) = True) ->
+              License cell sid cid bits -> (Unpublished cell.priorStmt cell.dead, bits = 0)
+repurpose cell sid _ (Left diff) (UpdateCell same _) =
+  absurd (UOp.Switch.apart cell.info.sumId sid diff same)
+repurpose cell _ cid (Right diff) (UpdateCell _ same) =
+  absurd (UOp.Switch.apart cell.sourceCid cid diff same)
+repurpose _ _ _ _ (RetireFresh unused) = (unused, Refl)
+
+record Candidate (0 cell : DropCell) where
+  constructor Reusable
+  construct : UOpNode
+  targetSid, targetCid : Nat
+  mask : Bits64
+  0 freshTarget : construct.instr = InstCon targetSid targetCid FreshCell
+  0 authorized : License cell targetSid targetCid mask
+
+enqueueCandidate : {0 cell : DropCell} -> STRef s (List (Candidate cell)) -> Candidate cell -> ST s ()
+enqueueCandidate choices item =
   modifySTRef choices (\cs => case cs of
-    [] => [Reusable n mask]
-    c :: _ => if mask == 0 then cs
-              else if c.mask == 0 then [Reusable n mask]
-              else Reusable n mask :: cs)
+    [] => [item]
+    c :: _ => if item.mask == 0 then cs
+              else if c.mask == 0 then [item]
+              else item :: cs)
+
+consider : FnMutEnv s -> (cell : DropCell) -> STRef s (List (Candidate cell)) -> UOpNode -> ST s ()
+consider env cell choices n with (n.instr) proof fresh
+  _ | InstCon sid cid FreshCell with (cell.eligibility)
+    _ | Unobserved unused = enqueueCandidate choices (Reusable n sid cid 0 fresh (RetireFresh unused))
+    _ | KeepConstructor with (cell.info.sumId == sid) proof valid
+      _ | False = pure ()
+      _ | True with (cell.sourceCid == cid) proof same
+        _ | False = pure ()
+        _ | True = do
+          mask <- reuseUnchangedMaskST env.defs cell.dead cell.info cid n.src
+          enqueueCandidate choices (Reusable n sid cid mask fresh
+            (UpdateCell (equalNatSound cell.info.sumId sid valid) (equalNatSound cell.sourceCid cid same)))
+  _ | _ = pure ()
 
 -- Single candidates need no score. Competing masks are immutable
 -- machine words. Prefer the earlier statement on a tie, since the
 -- pool was accumulated in reverse order.
-choose : List Candidate -> Maybe Candidate
+choose : {0 cell : DropCell} -> List (Candidate cell) -> Maybe (Candidate cell)
 choose [] = Nothing
 choose [only] = Just only
 choose (c :: rest@(_ :: _)) =
   Just (fst (foldl better (c, countBits64 c.mask) rest))
   where
-    better : (Candidate, Bits64) -> Candidate -> (Candidate, Bits64)
+    better : {0 cell : DropCell} ->
+             (Candidate cell, Bits64) -> Candidate cell -> (Candidate cell, Bits64)
     better old new = let score = countBits64 new.mask in
       if score >= snd old then (new, score) else old
 
-rewriteConToReuseST : FnMutEnv s -> UOpId -> Candidate -> ST s ()
-rewriteConToReuseST env tokId (Reusable conNd mask) = case conNd.instr of
-  InstCon sid cid _ => do
-    putResultST env (mkStmtNode conNd.nodeId (TSum sid) conNd.home (tokId :: conNd.src) (InstReuse sid cid (TryReuse mask))).node
-    modifySTRef env.counters.reusesRef S
-  _ => pure ()
+rewriteConToReuseST : FnMutEnv s -> (cell : DropCell) -> Candidate cell -> ST s ()
+rewriteConToReuseST env cell (Reusable n sid cid mask _ _) = do
+  putResultST env (mkStmtNode n.nodeId (TSum sid) n.home (cell.release.nodeId :: n.src)
+                              (InstReuse sid cid (TryReuse mask))).node
+  modifySTRef env.counters.reusesRef S
 
 -- Same-region pairing using per-byte-size-class `STTable s (STVec s (Nat, UOpId))` pools
-pairSameRegionST : FnMutEnv s -> STTable s SumLayoutInfo -> RegionId -> ST s ()
-pairSameRegionST env sumTbl rgnId = do
+pairSameRegionST : FnMutEnv s -> LayoutTable -> RegionId -> ST s ()
+pairSameRegionST env layouts rgnId = do
   mRn <- lookupST env.rgnTbl rgnId
   whenJustST mRn (\rn => do
     consBySize <- newSTTable 64; hasDropRef <- newSTRef False; hasConRef <- newSTRef False; idxRef <- newSTRef (the Nat 0)
@@ -427,131 +507,91 @@ pairSameRegionST env sumTbl rgnId = do
       mNd <- resultAtST env.defs s
       whenJustST mNd (\nd => do
         whenST (isJust (isFullDropNode nd)) (writeSTRef hasDropRef True)
-        mSz <- conReuseBytesST sumTbl nd
-        whenJustST mSz (\sz => do
+        whenJustST (conReuseBytes layouts nd) (\sz => do
           writeSTRef hasConRef True
           mPool <- lookupST consBySize sz
           pool <- case mPool of Just p => pure p; Nothing => do p <- newSTVec 4; insertST consBySize sz p; pure p
           _ <- pushSTVec pool (i, s); pure ())))
     hd <- readSTRef hasDropRef; hc <- readSTRef hasConRef
     whenST (hd && hc) $ do
-      choices <- newSTRef []; writeSTRef idxRef 0
-      forEachST rn.stmts (\s => do
-        i <- readSTRef idxRef; writeSTRef idxRef (S i)
-        mNd <- resultAtST env.defs s
-        whenJustST mNd (\dropNd =>
-          whenJustST (isFullDropNode dropNd) (\xId => do
-            mInfo <- lookupDropSumInfoST env sumTbl xId
-            whenJustST mInfo (\xInfo => do
-              mBytes <- dropReuseBytesWithInfoST env xId xInfo rgnId
-              whenJustST mBytes (\bytes => do
-                mPool <- lookupST consBySize bytes
-                whenJustST mPool (\pool => do
-                  writeSTRef choices []; pLen <- lenSTVec pool
-                  forRangeST 0 pLen (\pi => do
-                    mEntry <- readSTVec pool pi
-                    whenJustST mEntry (\(j, cId) => whenST (j > i) $ do
-                      mCNd <- resultAtST env.defs cId
-                      whenJustST mCNd (\cNd => whenST (cNd.op == OpCon) (consider env xInfo xId choices cNd))))
-                  mBest <- map choose (readSTRef choices)
-                  whenJustST mBest (\con => turnDropToResetST env dropNd xId >> rewriteConToReuseST env dropNd.nodeId con))))))))
+      visitDrops env layouts rn.stmts $ \i,cell => do
+        Just pool <- lookupST consBySize cell.bytes | Nothing => pure ()
+        choices <- newSTRef {a = List (Candidate cell)} []; pLen <- lenSTVec pool
+        forRangeST 0 pLen $ \pi => do
+          Just (j,cId) <- readSTVec pool pi | Nothing => pure ()
+          whenST (j > i) $ do
+            Just con <- resultAtST env.defs cId | Nothing => pure ()
+            consider env cell choices con
+        Just con <- map choose (readSTRef choices) | Nothing => pure ()
+        turnDropToResetST env cell
+        rewriteConToReuseST env cell con)
 
 switchArmTargetsST : FnMutEnv s -> RegionId -> ST s (List RegionId)
 switchArmTargetsST env rgnId = do
   Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure []
   Just n <- resultAtST env.defs rn.term | Nothing => pure []
   let InstSwitch arms defR = n.instr | _ => pure []
-  pure (map fst (switchEntries arms defR))
+  pure (switchTargets arms defR)
 
-findBestConInArmST : FnMutEnv s -> STTable s SumLayoutInfo -> SumLayoutInfo -> Nat -> UOpId -> List UOpId -> ST s (Maybe Candidate)
-findBestConInArmST env sumTbl xInfo targetBytes deadId stmts = do
+findBestConInArmST : FnMutEnv s -> LayoutTable -> (cell : DropCell) ->
+                     List UOpId -> ST s (Maybe (Candidate cell))
+findBestConInArmST env layouts cell stmts = do
   choices <- newSTRef []
   forEachST stmts (\s => do
     mCNd <- resultAtST env.defs s
     whenJustST mCNd (\cNd => do
-      mSz <- conReuseBytesST sumTbl cNd
-      whenST (mSz == Just targetBytes) (consider env xInfo deadId choices cNd)))
+      whenST (conReuseBytes layouts cNd == Just cell.bytes) (consider env cell choices cNd)))
   map choose (readSTRef choices)
 
--- Cross-region switch-arm Drop(Full, x) -> Reset(x) + arm Reuse + sibling Drop(MaybeToken).
--- Resolve each arm separately because constructors of a sum can differ in size.
-pairCrossRegionST : FnMutEnv s -> STTable s SumLayoutInfo ->
-                    STBitSet s -> STBitSet s ->
-                    STVec s RegionId -> STVec s RegionId -> RegionId -> ST s ()
-pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec rgnId = do
+-- Each switch lists distinct children and each arm has one lexical
+-- parent. Stop a path at its first reuse. In reverse parent order,
+-- a split carrying the token either spends it below or drops it at
+-- entry to each inactive sibling. No token exists for an empty plan.
+pairCrossRegionST : FnMutEnv s -> LayoutTable ->
+                    STBitSet s -> STVec s RegionId ->
+                    STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
+pairCrossRegionST env layouts active work parents rgnId = do
   rootArms <- switchArmTargetsST env rgnId
   unlessST (isNil rootArms) $ do
-    mRn <- lookupST env.rgnTbl rgnId
-    whenJustST mRn (\rn =>
-      forEachST rn.stmts (\s => do
-        mNd <- resultAtST env.defs s
-        whenJustST mNd (\dropNd =>
-          whenJustST (isFullDropNode dropNd) (\xId => do
-            mInfo <- lookupDropSumInfoST env sumTbl xId
-            whenJustST mInfo (\xInfo => do
-              clearAllST seenBs; clearAllST hasRBs; clearSTVec workVec; clearSTVec orderVec
-              direct <- newSTTable env.rgnCap
-              forEachST (reverse rootArms) (\cr => do _ <- pushSTVec workVec cr; pure ())
-              whileFuelST (S env.rgnCount) $ do
-                mCr <- popSTVec workVec
-                case mCr of
-                  Nothing => pure False
-                  Just cr => do
-                    vis <- testBitST seenBs cr
-                    unlessST vis $ do
-                      setBitST seenBs cr; _ <- pushSTVec orderVec cr
-                      mCrn <- lookupST env.rgnTbl cr
-                      whenJustST mCrn (\crn => do
-                        mArmBytes <- dropReuseBytesWithInfoST env xId xInfo cr
-                        mHit <- case mArmBytes of
-                                  Just tb => findBestConInArmST env sumTbl xInfo tb xId crn.stmts
-                                  Nothing => pure Nothing
-                        case mHit of
-                          Just con => insertST direct cr con >> setBitST hasRBs cr
-                          Nothing => do
-                            subArms <- switchArmTargetsST env cr
-                            forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
-                    pure True
-              ordLen <- lenSTVec orderVec
-              forDownST ordLen (\oi => do
-                mCr <- readSTVec orderVec oi
-                whenJustST mCr (\cr => do
-                  hr <- testBitST hasRBs cr
-                  unlessST hr $ do
-                    subArms <- switchArmTargetsST env cr
-                    anySub <- anyInBitSetST hasRBs subArms
-                    whenST anySub (setBitST hasRBs cr)))
-              anyRoot <- anyInBitSetST hasRBs rootArms
-              whenST anyRoot $ do
-                turnDropToResetST env dropNd xId
-                let tokId = dropNd.nodeId
-                clearSTVec workVec
-                forEachST (reverse rootArms) (\cr => do _ <- pushSTVec workVec cr; pure ())
-                whileFuelST (S env.rgnCount) $ do
-                  mCr <- popSTVec workVec
-                  case mCr of
-                    Nothing => pure False
-                    Just cr => do
-                      mDir <- lookupST direct cr
-                      case mDir of
-                        Just con => rewriteConToReuseST env tokId con
-                        Nothing => do
-                          hr <- testBitST hasRBs cr
-                          ifST hr
-                            (do subArms <- switchArmTargetsST env cr
-                                forEachST (reverse subArms) (\sa => do _ <- pushSTVec workVec sa; pure ()))
-                            (do mCrn <- lookupST env.rgnTbl cr
-                                whenJustST mCrn (\crn => do
-                                  dropTok <- appendDropST env cr tokId DropMaybeToken
-                                  insertST env.rgnTbl cr (insertBindings crn (dropTok :: crn.stmts))))
-                      pure True)))))
+    Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
+    visitDrops env layouts rn.stmts $ \_,cell => do
+      clearAllST active; clearSTVec work; clearSTVec parents
+      hits <- newSTRef {a = List (Candidate cell)} []
+      descend rgnId rootArms
+      whileFuelST (S env.rgnCount) $ do
+        Just cr <- popSTVec work | Nothing => pure False
+        Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
+        hit <- findBestConInArmST env layouts cell arm.stmts
+        case hit of
+          Just con => setBitST active cr >> modifySTRef hits (con ::)
+          Nothing => descend cr !(switchArmTargetsST env cr)
+        pure True
+      chosen <- readSTRef hits
+      unlessST (isNil chosen) $ do
+        turnDropToResetST env cell
+        forEachST chosen (rewriteConToReuseST env cell)
+        forDownST !(lenSTVec parents) $ \i => do
+          Just (parent,arms) <- readSTVec parents i | Nothing => pure ()
+          whenST !(anyInBitSetST active arms) $ do
+            setBitST active parent
+            forEachST arms $ \cr => do
+              False <- testBitST active cr | True => pure ()
+              Just arm <- lookupST env.rgnTbl cr | Nothing => pure ()
+              dropTok <- appendDropST env cr cell.release.nodeId DropMaybeToken
+              insertST env.rgnTbl cr (insertBindings arm (dropTok :: arm.stmts))
+  where
+    descend : RegionId -> List RegionId -> ST s ()
+    descend _ [] = pure ()
+    descend r arms = do
+      _ <- pushSTVec parents (r,arms)
+      forEachST (reverse arms) (\cr => do _ <- pushSTVec work cr; pure ())
 
-runReusePairingOnEnvST : FnMutEnv s -> STTable s SumLayoutInfo -> List RegionId -> ST s ()
-runReusePairingOnEnvST env sumTbl rgnIds = do
-  forEachST rgnIds (pairSameRegionST env sumTbl)
-  seenBs <- newSTBitSet env.rgnCap; hasRBs <- newSTBitSet env.rgnCap
+runReusePairingOnEnvST : FnMutEnv s -> LayoutTable -> List RegionId -> ST s ()
+runReusePairingOnEnvST env layouts rgnIds = do
+  forEachST rgnIds (pairSameRegionST env layouts)
+  active <- newSTBitSet env.rgnCap
   workVec <- newSTVec 16; orderVec <- newSTVec 16
-  forEachST rgnIds (pairCrossRegionST env sumTbl seenBs hasRBs workVec orderVec)
+  forEachST rgnIds (pairCrossRegionST env layouts active workVec orderVec)
 
 materializeFnST : FnGraph -> STNatMap s Definition -> STTable s RegionNode -> STVec s UOpNode -> ST s FnGraph
 materializeFnST fg nTbl rTbl newVec = do
@@ -575,7 +615,6 @@ record Formals (0 ds : Demands) where
   0 ownerGraph : FnGraph
   0 removable : canStripParams ds ownerGraph.fnName = True
   0 root : ownerGraph.rootArgs = Just args
-  0 owned : all (\a => a.argMode == Owned) args = True
   0 width : arity = length args
 
 indexFormals : (ds : Demands) -> (StrMap (Formals ds), Nat)
@@ -585,42 +624,78 @@ indexFormals ds = foldl add (smEmpty, 0) (demandProgram ds).fns
     add acc@(names, next) f with (canStripParams ds f.fnName) proof ok
       _ | False = acc
       _ | True with (f.rootArgs) proof found
-        _ | Just (x :: xs) with (all (\a => a.argMode == Owned) (x :: xs)) proof own
-          _ | True = let row = Slots next (length (x :: xs)) (x :: xs) f ok found own Refl
-                     in (smInsert f.fnName row names, next + row.arity)
-          _ | False = acc
+        _ | Just (x :: xs) =
+          let row = Slots next (length (x :: xs)) (x :: xs) f ok found Refl
+          in (smInsert f.fnName row names, next + row.arity)
         _ | _ = acc
 
--- One positional projection for the root and every direct transfer.
--- Unchanged suffixes need neither a mask nor a fresh list.
-data Projection : Nat -> Type where
-  Rest : Projection n
-  Save : Projection n -> Projection (S n)
-  Omit : Projection n -> Projection (S n)
+-- An unused capture beside an exclusive argument can otherwise keep
+-- an alias alive across the transfer that needs the exclusive credit.
+omissible : BlockArg -> Bool
+omissible (MkBlockArg _ ty Owned) = not (isStrictlyLinearTy ty)
+omissible _ = False
 
-project : (xs : List a) -> Projection (length xs) -> List a
+data Projection : Nat -> (0 formals : List BlockArg) -> Type where
+  Rest : Projection n bs
+  Save : Projection n bs -> Projection (S n) (b :: bs)
+  Omit : (0 permit : omissible b = True) -> Projection n bs -> Projection (S n) (b :: bs)
+
+project : (xs : List a) -> Projection (length xs) bs -> List a
 project xs Rest = xs
 project (x :: xs) (Save ps) = x :: project xs ps
-project (_ :: xs) (Omit ps) = project xs ps
+project (_ :: xs) (Omit _ ps) = project xs ps
 
-projections : STWorklist s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs))
+0 protect : BlockArg -> List BlockArg -> List BlockArg
+protect x rest = if omissible x then rest else x :: rest
+
+0 obligations : List BlockArg -> List BlockArg
+obligations [] = []
+obligations (x :: xs) = protect x (obligations xs)
+
+0 ignored : (x : BlockArg) -> (xs : List BlockArg) ->
+            omissible x = True -> xs = protect x xs
+ignored x xs permit with (omissible x)
+  ignored x xs Refl | True = Refl
+  ignored x xs Refl | False impossible
+
+-- Every borrow, exclusive argument and linear token survives in order.
+0 preservesObligations : (xs : List BlockArg) -> (ps : Projection (length xs) xs) ->
+                         obligations (project xs ps) = obligations xs
+preservesObligations xs Rest = Refl
+preservesObligations (x :: xs) (Save ps) =
+  cong (protect x) (preservesObligations xs ps)
+preservesObligations (x :: xs) (Omit permit ps) =
+  trans (preservesObligations xs ps) (ignored x (obligations xs) permit)
+
+omitSlot : (b : BlockArg) -> Projection n bs -> Projection (S n) (b :: bs)
+omitSlot b ps with (omissible b) proof permit
+  _ | True = Omit permit ps
+  _ | False = Save ps
+
+projections : STWorklist s VisitOnce -> Nat -> (xs : List BlockArg) -> ST s (Projection (length xs) xs)
 projections _ _ [] = pure Rest
-projections dead i (_ :: xs) = do
+projections dead i (x :: xs) = do
   more <- projections dead (S i) xs
-  if !(isVisited dead i) then pure (Omit more)
+  if !(isVisited dead i) then pure (omitSlot x more)
     else pure (case more of Rest => Rest; _ => Save more)
 
+record CallMask where
+  constructor MaskFor
+  arity : Nat
+  0 formals : List BlockArg
+  edits : Projection arity formals
+
 MaskTable : Type
-MaskTable = StrMap (k ** Projection k)
+MaskTable = StrMap CallMask
 
 select : MaskTable -> String -> (xs : List a) -> Maybe (List a)
 select masks name xs = case smLookup name masks of
-  Just (n ** ps) => applyAt n ps
+  Just (MaskFor n _ ps) => applyAt n ps
   Nothing => Nothing
   where
-    applyAt : (n : Nat) -> Projection n -> Maybe (List a)
+    applyAt : (n : Nat) -> Projection n bs -> Maybe (List a)
     applyAt n ps with (n == length xs) proof eq
-      _ | True = Just (project xs (replace {p=Projection} (equalNatSound n (length xs) eq) ps))
+      _ | True = Just (project xs (replace {p=(\k => Projection k bs)} (equalNatSound n (length xs) eq) ps))
       _ | False = Nothing
 
 -- Only operands of linked direct transfers may disappear. Other uses keep
@@ -629,7 +704,12 @@ usesOf : StrMap (Formals d) -> STIdTable s Nat -> STNatMap s (List Nat) -> FnGra
 usesOf names uses callers f = do
   Just root <- pure (smLookup f.fnName names) | Nothing => pure ()
   ids <- newSTNatMap root.arity
-  _ <- foldListST (\k, a => do insertNatMap ids a.argId k; pure (S k)) root.first root.args
+  -- Protected positions keep an irreducible use. A forwarding caller
+  -- cannot lose its actual while the receiving formal still exists.
+  _ <- foldListST (\k, a => do
+    insertNatMap ids a.argId k
+    unlessST (omissible a) (modifyIdTable uses k S)
+    pure (S k)) root.first root.args
   forEachST f.nodes $ \n => do
     let dst = do
           callee <- directCallee n
@@ -672,7 +752,7 @@ prepareCalls demands =
       ps <- projections dead slot.first slot.args
       collect dead r $ case ps of
         Rest => masks
-        _ => smInsert name (slot.arity ** replace {p=Projection} (sym slot.width) ps) masks
+        _ => smInsert name (MaskFor slot.arity slot.args (replace {p=(\k => Projection k slot.args)} (sym slot.width) ps)) masks
 
     projectCalls : MaskTable -> FnGraph -> FnGraph
     projectCalls masks f = { nodes $= map strip, regions $= map binders } f
@@ -732,6 +812,18 @@ notExcluded (AtCtor i) (AtCtor j) ai bj diff =
   UOp.Switch.apart i j diff (trans ai (sym bj))
 notExcluded EveryCtor _ _ _ Refl impossible
 notExcluded (AtCtor _) EveryCtor _ _ Refl impossible
+
+-- Field type and index do not identify the constructor whose
+-- ownership is transferred. Each step must name the observed tag.
+data Identifies : Domain -> Nat -> Type where
+  KnownField : (0 agrees : {x : Nat} -> Accepts d x -> c = x) -> Identifies d c
+  MissingField : Identifies d c
+
+identify : (d : Domain) -> (c : Nat) -> Identifies d c
+identify EveryCtor _ = MissingField
+identify (AtCtor t) c with (t == c) proof equal
+  _ | True = KnownField {d = AtCtor t} {c} (\prf => trans (sym (equalNatSound t c equal)) prf)
+  _ | False = MissingField
 
 -- A slot is scheduled once at a single constructor and at most once
 -- again at the whole sum. A later refinement can never narrow a visit.
@@ -809,6 +901,42 @@ record Endpoint where
 FieldKey : Type
 FieldKey = (Nat,Nat,Nat)
 
+-- A selected path was checked against its observed constructors when
+-- the parent retired. The next field identifies the current value.
+-- Only the last field inherits the consumer's original demand.
+0 UsesField : Domain -> List FieldKey -> Nat -> Type
+UsesField final [] x = Accepts final x
+UsesField _ ((_,c,_) :: _) x = c = x
+
+data FieldPressure : Domain -> List FieldKey -> Type where
+  Needs : {0 final : Domain} -> {0 rest : List FieldKey} -> (d : Domain) ->
+          (0 covers : {x : Nat} -> UsesField final rest x -> Accepts d x) ->
+          FieldPressure final rest
+
+fieldPressure : (final : Domain) -> (rest : List FieldKey) -> FieldPressure final rest
+fieldPressure final [] = Needs final (\prf => prf)
+fieldPressure _ ((_,c,_) :: _) = Needs (AtCtor c) (\prf => prf)
+
+pressFields : (Domain -> FieldKey -> ST s ()) -> Domain -> FieldKey -> List FieldKey -> ST s ()
+pressFields issue final key rest = do
+  let Needs d _ = fieldPressure final rest
+  issue d key
+  case rest of
+    [] => pure ()
+    k :: ks => pressFields issue final k ks
+
+-- A specific construction site can be irrelevant even when another
+-- site with the same field key is under pressure. Never register a
+-- disjoint producer in the shared list of suppliers.
+data Arrival : Domain -> Nat -> Type where
+  PossibleSite : Arrival d c
+  ExcludedSite : (0 impossibleHere : Accepts d c -> Void) -> Arrival d c
+
+arrival : (d : Domain) -> (c : Nat) -> Arrival d c
+arrival d c with (restricts d (AtCtor c)) proof diff
+  _ | True = ExcludedSite (\hit => notExcluded {x=c} d (AtCtor c) hit Refl diff)
+  _ | False = PossibleSite
+
 -- A constructor consumes its fields on entry. A reuse has the same
 -- logical fields after its token, including fields whose bytes stay put.
 fieldsOf : UOpNode -> Maybe (Nat,Nat,List UOpId)
@@ -870,7 +998,8 @@ record Supply (0 s : Type) where
   promised, recycled, retains : STWorklist s VisitOnce
   loans : STBitSet s
   uses : STRef s (List (String,UOpId,Offers))
-  selected : STNatMap s (List (Nat,Domain,List FieldKey))
+  selected : STNatMap s (List (Nat,FieldKey,List FieldKey))
+  variants : KeyIndex (Nat, Nat)
   fields : STNatMap s (List (FieldKey,Nat))
   boundaries : STRef s (List (Nat,Nat))
   failures : STNatMap s (List (Nat,Obstacle))
@@ -974,10 +1103,12 @@ record ArmKey (0 r : RegionId) (0 armRows : List (RegionId,SwitchFact)) where
     (key : ArmKey (dispatch x arms d) (switchEntries arms d)) -> (x == cast key.cid) = True
 dispatchedTag x arms d key = everyArrival x arms d key.exact
 
--- Store a discriminator once per proven destination while its parent
--- is being indexed. Neither a shared arm nor a default supplies a tag.
-indexArms : STNatMap s (UOpId,Nat) -> UOpId -> List (Integer,RegionId) -> RegionId -> ST s ()
-indexArms table parent arms defaultR = loop (switchEntries arms defaultR) (\p => p)
+-- Only an exact switch entry or a sole remaining constructor in the
+-- complete sum can fix a destination's discriminator.
+indexArms : STNatMap s (UOpId,Nat) -> UOpId -> Nat -> List (Integer,RegionId) -> RegionId -> ST s ()
+indexArms table parent size arms defaultR = do
+  loop (switchEntries arms defaultR) (\p => p)
+  whenJustST (defaultCtor size arms defaultR) (\c => insertNatMap table defaultR (parent,c))
   where
     mark : (r : RegionId) -> ArmKey r (switchEntries arms defaultR) -> ST s ()
     mark r tag = insertNatMap table r (parent,tag.cid)
@@ -989,10 +1120,9 @@ indexArms table parent arms defaultR = loop (switchEntries arms defaultR) (\p =>
     loop ((r,fact) :: rest) embed = do
       case fact of
         SoleKey k => do
-          let c = the Nat (cast k)
-          Yes exact <- pure (decEq k (cast c)) | No _ => pure ()
+          Just (Element c evidence) <- pure (constructorKey size k) | Nothing => pure ()
           mark r (SoleTag c (replace {p = \x => AtEntry r (SoleKey x) (switchEntries arms defaultR)}
-                                    exact (embed ThisEntry)))
+                                    (fst evidence) (embed ThisEntry)))
         _ => pure ()
       loop rest (embed . InTail)
 
@@ -1164,7 +1294,7 @@ indexSupply names links f = do
   sites <- newSTNatMap height
   decisions <- newSTNatMap height
   origin <- newSTNatMap {a = (RegionId,Nat)} cap
-  nodes <- fromListNatMap cap (map (\n => (n.nodeId,n)) f.nodes)
+  defs <- definitionTableST f
   released <- newSTNatMap {a = ((RegionId,Nat),Retirement)} cap
   exposures <- newSTNatMap {a = Copies} cap
   nested <- newSTNatMap {a = Exposure} cap
@@ -1178,7 +1308,7 @@ indexSupply names links f = do
   unlessST (fn.internal || all (plainInput . fst) f.params) (writeSTRef links.sealedInputs False)
   let supplier : UOpId -> ST s Domain
       supplier u = do
-        Just n <- lookupNatMap nodes u | Nothing => pure EveryCtor
+        Just n <- resultAtST defs u | Nothing => pure EveryCtor
         case n.instr of
           InstCall name => pure (maybe EveryCtor (.produces) (smLookup name names))
           _ => pure (directTag n)
@@ -1202,7 +1332,7 @@ indexSupply names links f = do
                  ST s (List (UOpId,UOpId,FieldKey))
       ancestry [] _ acc = pure acc
       ancestry (_ :: rest) v acc = do
-        Just candidate <- lookupNatMap nodes v | Nothing => pure acc
+        Just candidate <- resultAtST defs v | Nothing => pure acc
         let (TSum _, [parent], InstField t c i) = viewNode candidate | _ => pure acc
         ancestry rest parent ((parent,v,(t,c,i)) :: acc)
       sourceOf : UOpId -> List (UOpId,UOpId,FieldKey) -> UOpId
@@ -1241,12 +1371,22 @@ indexSupply names links f = do
       before : (RegionId,Nat) -> (RegionId,Nat) -> ST s Bool
       before (a,i) (b,j) =
         ifST (a == b) (pure (i < j)) (dominates a b)
+      fieldTag : UOpId -> UOpId -> Nat -> ST s Domain
+      fieldTag parent child sid = do
+        Just (_, 1) <- pure (lookupKey sid links.variants) | _ => do
+          Just v <- resultAtST defs child | Nothing => pure EveryCtor
+          Nothing <- resetDemand blocks decisions f.regions v.home parent
+            | Just i => pure (AtCtor i)
+          supplier parent
+        pure (AtCtor 0)
       -- Each independently retained prefix starts a new lifetime. Its
       -- old owner must be gone before the next copy or the final offer.
       detach : RegionId -> Maybe (RegionId,Nat) -> UOpId ->
                List (UOpId,UOpId,FieldKey) -> ST s Bool
       detach _ _ _ [] = pure True
-      detach atUse after owner ((parent,v,(_,c,i)) :: rest) = do
+      detach atUse after owner ((parent,v,(sid,c,i)) :: rest) = do
+        observed <- fieldTag parent v sid
+        KnownField _ <- pure (identify observed c) | MissingField => pure False
         table <- readSTRef paths
         Just (Just _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
         Just seen <- lookupNatMap exposures v
@@ -1303,7 +1443,7 @@ indexSupply names links f = do
             Apart _ => pure ()
             Possible => refuse dst u SharedChild
         Just (home, source) <- lookupNatMap origin root | Nothing => do
-          Just v <- lookupNatMap nodes u | Nothing => refuse dst root Unproven
+          Just v <- resultAtST defs u | Nothing => refuse dst root Unproven
           let AtCtor c = directTag v | EveryCtor => refuse dst root Unproven
           consNatMap links.failures dst (c,AtValue f.fnName root Unproven)
         -- Require a distinct credit and retirement of every backing
@@ -1311,16 +1451,8 @@ indexSupply names links f = do
         True <- detach r Nothing root edges | False => refuse dst u Unproven
         case edges of
           [] => link dst source
-          ((parent,child,(_,c,_)) :: _) => do
-            Just v <- lookupNatMap nodes child | Nothing => refuse dst root Unproven
-            exact <- resetDemand blocks decisions f.regions v.home parent
-            witness <- case exact of
-              Just i => pure (AtCtor i)
-              Nothing => supplier parent
-            let tag = case witness of
-                  AtCtor i => if i == c then AtCtor c else EveryCtor
-                  EveryCtor => EveryCtor
-            consNatMap links.selected dst (source,tag,map (snd . snd) edges)
+          ((_,_,key) :: more) =>
+            consNatMap links.selected dst (source,key,map (snd . snd) more)
         intact r dst root home
       actuals : RegionId -> Nat -> List UOpId -> ST s ()
       actuals _ _ [] = pure ()
@@ -1392,12 +1524,15 @@ indexSupply names links f = do
     forEachST (r.stmts ++ [r.term]) $ \id => do
       i <- readSTRef pos
       writeSTRef pos (S i)
-      Just n <- lookupNatMap nodes id | Nothing => pure ()
+      Just n <- resultAtST defs id | Nothing => pure ()
       case (n.instr,n.src) of
         (InstSwitch arms d,[sc]) => do
-          Just tag <- lookupNatMap nodes sc | Nothing => pure ()
+          Just tag <- resultAtST defs sc | Nothing => pure ()
           let ([u], InstTag) = (tag.src,tag.instr) | _ => pure ()
-          indexArms decisions u arms d
+          Just subject <- lookupNatMap defs u | Nothing => pure ()
+          let TSum sid = defTy subject | _ => pure ()
+          let Just (_, size) = lookupKey sid links.variants | Nothing => pure ()
+          indexArms decisions u size arms d
         (InstDup,[u]) => insertNatMap retained u (r.rgnId,i)
         (InstDrop DropFull,[u]) => insertNatMap released u ((r.rgnId,i),ReturnedCell)
         (InstReset _,u :: _) => insertNatMap released u ((r.rgnId,i),ResetCell)
@@ -1586,7 +1721,8 @@ checkUniquenessPromises m _ =
     tags <- newSTNatMap size
     projects <- newSTRef (the (SortedMap FieldKey Domain) Data.SortedMap.empty)
     sealed <- newSTRef True
-    let links = Links up down lost starts ends retains loans uses selected fields outside failures tags projects sealed
+    let variants = keyIndex fst (map (\(t,cs) => (t,length cs)) m.sums)
+    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags projects sealed
     forEachST m.fns (indexSupply names links)
     closeLoans links
     spread starts down
@@ -1607,19 +1743,16 @@ checkUniquenessPromises m _ =
           Just d <- pure (strengthen want prior) | Nothing => pure ()
           writeSTRef table (Data.SortedMap.insert key (Just d,sites) old)
           forEachST sites (request required d)
-        reach : Domain -> (Nat,Domain,List FieldKey) -> ST s ()
-        reach want (root,tag,ks) = case ks of
-          [key] => do
-            -- Only a witnessed constructor can narrow a field obligation.
-            -- A well-typed field index alone says nothing about the tag.
-            let child = case tag of AtCtor _ => want; EveryCtor => EveryCtor
-                fact = fromMaybe EveryCtor (Data.SortedMap.lookup key inventory)
-            unlessST (closed && restricts child fact) $ do
-              request required tag root
-              demand child key
+        reach : Domain -> (Nat,FieldKey,List FieldKey) -> ST s ()
+        reach want (root,key@(_,c,_),rest) = case rest of
+          [] => do
+            let fact = fromMaybe EveryCtor (Data.SortedMap.lookup key inventory)
+            unlessST (closed && restricts want fact) $ do
+              request required (AtCtor c) root
+              demand want key
           _ => do
-            request required tag root
-            forEachST ks (demand EveryCtor)
+            request required (AtCtor c) root
+            pressFields demand want key rest
     drainWorklist (size + size) required.jobs $ \k => do
       want <- lookupNatMapOr required.scope k EveryCtor
       whenJustST !(lookupNatMap lost k) (\why => writeSTRef fault (Just (k,why)))
@@ -1629,7 +1762,8 @@ checkUniquenessPromises m _ =
         SameValue i => request required want i
         BorrowedParent _ => pure ()
       forEachST !(lookupNatMapOr selected k []) (reach want)
-      forEachST !(lookupNatMapOr fields k []) $ \(key,src) => do
+      forEachST !(lookupNatMapOr fields k []) $ \(key@(_,c,_),src) => do
+        let PossibleSite = arrival want c | ExcludedSite _ => pure ()
         old <- readSTRef table
         let (d,sites) = fromMaybe (Nothing,[]) (Data.SortedMap.lookup key old)
         writeSTRef table (Data.SortedMap.insert key (d,src :: sites) old)
@@ -1646,16 +1780,16 @@ checkUniquenessPromises m _ =
 
 -- 5. Top-level memory pass orchestration
 
-runPerceusOnFnST : CalleeModes -> STTable s SumLayoutInfo ->
+runPerceusOnFnST : CalleeModes -> LayoutTable ->
                    MemCounters s -> FnGraph -> ST s FnGraph
-runPerceusOnFnST calls sumTbl counters fg =
+runPerceusOnFnST calls layouts counters fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
-    idx <- buildFnIndexST sumTbl fg
+    idx <- buildFnIndexST layouts fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
     let env = MkFnMutEnv fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
     forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
-    runReusePairingOnEnvST env sumTbl (map (.rgnId) fg.regions)
+    runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
     materializeFnST fg idx.defs idx.rgnTbl newVec
 
 -- Preparation reaches a separate fixed point on each module. A physical
@@ -1707,13 +1841,12 @@ runMemoryModule : CalleeModes -> UIRModule -> LayoutTable -> Nat -> Maybe Comple
 runMemoryModule calls mod layouts borrowCnt reuse =
   if isNil mod.fns then (mod, { borrowParams := borrowCnt } zeroMemoryStats)
   else runST (\s => do
-    (sumTbl, _) <- buildSumLayoutTblST {s} layouts
-    counters <- newMemCounters zeroMemoryStats
+    counters <- newMemCounters {s} zeroMemoryStats
     outFns <- newSTVec (length mod.fns)
     forEachST mod.fns (\fg => do
       fg' <- case chooseRow reuse calls fg of
         Shared _ done _ _ => pure done
-        Fresh => runPerceusOnFnST calls sumTbl counters fg
+        Fresh => runPerceusOnFnST calls layouts counters fg
       _ <- pushSTVec outFns fg'; pure ())
     fns' <- toListSTVec outFns; st <- readMemStats borrowCnt counters
     pure ({ fns := fns' } mod, st))

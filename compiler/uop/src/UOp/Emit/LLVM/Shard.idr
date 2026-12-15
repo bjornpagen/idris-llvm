@@ -338,7 +338,7 @@ partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.
            fnOwner <- newSTArray {s} nFns (the Nat 0)
            unpinned <- newSTVec {s} nFns
            forEachST helpers (\g => do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ())
-           priced 0 uir.fns (mapOrdered (\g => weigh 0 False g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ caf) => do
+           priced 0 uir.fns (mapOrdered (\g => weigh Z False g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ caf) => do
              let w = fnWeight fg p
                  entry = uir.entryName /= "" && fg.fnName == uir.entryName
              ifST (caf || entry || elem i roots)

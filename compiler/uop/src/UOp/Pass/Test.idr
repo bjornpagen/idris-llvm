@@ -1,22 +1,21 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Self-contained verification suite for `UOp.Pass.Defunc` and `UOp.Pass.Layout`.
-|||
-||| Compiles and runs identically on BOTH stock Idris 2 (Chez via `make uop-check`)
-||| and natively through `idris-llvm-front` + `idris-llvm --checked`.
+||| Closure signatures, physical layouts and the first-order call boundary.
 module UOp.Pass.Test
 
 import Data.List
+import Data.Maybe
 import Data.Nat
-import System
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
 import UOp.ExtSym
+import UOp.Module
 import UOp.Op
 import UOp.Pass.Defunc
 import UOp.Pass.Layout
-import UOp.Pass.Pipeline
+import UOp.Pass.Tail
+
 import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
 import UOp.Pass.TestPipe
@@ -32,410 +31,244 @@ assertEq label expected actual =
   if expected == actual then Right ("PASS: " ++ label)
   else Left ("FAIL: " ++ label ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
 
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk label (Right x)  = Right x
-assertOk label (Left err) = Left ("FAIL: " ++ label ++ ": " ++ show err)
+checked : Show e => String -> Either e a -> Either String a
+checked _ (Right x) = Right x
+checked label (Left e) = Left (label ++ " failed with " ++ show e)
 
--- Fixture 1: Single capturing lambda + tail-position Apply
---   lambda_capture(x: i64, y: i64) -> i64 =
---     let f = \a => a + x in f(y)
-modSingleLambda : UIRModule
-modSingleLambda =
-  let pX   = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
-      pY   = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
-      -- Lambda body region r1: params [a(2), capX(3)] -> return (a + capX)
-      pA   = MkUOpNode 2 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
-      pCap = MkUOpNode 3 0 (TInt W64 Signed) 1 [] (InstParam 1 Owned)
-      addN = MkUOpNode 4 0 (TInt W64 Signed) 1 [2, 3] (InstAlu AluAdd)
-      ret1 = MkUOpNode 5 0 TUnit 1 [4] InstReturn
-      -- Root region r0: clos = lambda(0, r1)[x]; res = apply(clos, y); return res
-      lam  = MkUOpNode 6 0 (TClosure 0) 0 [0] (InstLambda 0 1)
-      app  = MkUOpNode 7 0 (TInt W64 Signed) 0 [6, 1] InstApply
-      ret0 = MkUOpNode 8 0 TUnit 0 [7] InstReturn
-      r0   = MkRegionNode 0 Nothing  RgnFnBody [0, 1] [6, 7] 8
-      r1   = MkRegionNode 1 (Just 0) RgnLambda [2, 3] []     5
-      fg   = MkFnGraph "lambda_capture"
-               [(TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
-               (TInt W64 Signed) 0
-               [pX, pY, pA, pCap, addN, ret1, lam, app, ret0]
-               [r0, r1]
-  in MkUIRModule "lambda_capture" [] [fg]
+word : Ty
+word = TInt W64 Signed
 
--- Fixture 2: Multi-lambda closure family combining 0-capture (CAtom) and
--- 2-capture (OpCon) lambdas, merged via RgnJoin and non-tail Apply.
---   choose_and_apply(flag: bool, base: i64, scale: i64, x: i64) -> i64 =
---     let f = if flag then (\a => a + 1) else (\a => a * scale + base)
---     in f(x) + 10
-modMultiLambda : UIRModule
-modMultiLambda =
-  let pFlag  = MkUOpNode 0 0 TBool             0 [] (InstParam 0 Borrow)
-      pBase  = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
-      pScale = MkUOpNode 2 0 (TInt W64 Signed) 0 [] (InstParam 2 Borrow)
-      pX     = MkUOpNode 3 0 (TInt W64 Signed) 0 [] (InstParam 3 Borrow)
-      -- Join region r1(clos : TClosure 0): res = apply(clos, x); return res + 10
-      pClos  = MkUOpNode 4 0 (TClosure 0)      1 [] (InstParam 0 Owned)
-      appN   = MkUOpNode 5 0 (TInt W64 Signed) 1 [4, 3] InstApply
-      c10    = MkUOpNode 6 0 (TInt W64 Signed) 1 [] (InstConst (CBits W64 Signed 10))
-      outAdd = MkUOpNode 7 0 (TInt W64 Signed) 1 [5, 6] (InstAlu AluAdd)
-      retJ   = MkUOpNode 8 0 TUnit            1 [7] InstReturn
-      joinN  = MkUOpNode 9 0 TUnit             0 [] (InstJoin 1)
-      -- Arm True (r2): 0-capture lambda r3: \a => a + 1
-      pA1    = MkUOpNode 10 0 (TInt W64 Signed) 3 [] (InstParam 0 Owned)
-      c1     = MkUOpNode 11 0 (TInt W64 Signed) 3 [] (InstConst (CBits W64 Signed 1))
-      incN   = MkUOpNode 12 0 (TInt W64 Signed) 3 [10, 11] (InstAlu AluAdd)
-      retL1  = MkUOpNode 13 0 TUnit            3 [12] InstReturn
-      lam1   = MkUOpNode 14 0 (TClosure 0)     2 [] (InstLambda 0 3)
-      jmp1   = MkUOpNode 15 0 TUnit             2 [14] (InstJump 1)
-      -- Arm False (r4): 2-capture lambda r5: \a => a * scale + base
-      pA2    = MkUOpNode 16 0 (TInt W64 Signed) 5 [] (InstParam 0 Owned)
-      pCapB  = MkUOpNode 17 0 (TInt W64 Signed) 5 [] (InstParam 1 Owned)
-      pCapS  = MkUOpNode 18 0 (TInt W64 Signed) 5 [] (InstParam 2 Owned)
-      mulN   = MkUOpNode 19 0 (TInt W64 Signed) 5 [16, 18] (InstAlu AluMul)
-      addB   = MkUOpNode 20 0 (TInt W64 Signed) 5 [19, 17] (InstAlu AluAdd)
-      retL2  = MkUOpNode 21 0 TUnit            5 [20] InstReturn
-      lam2   = MkUOpNode 22 0 (TClosure 0)     4 [1, 2] (InstLambda 0 5)
-      jmp2   = MkUOpNode 23 0 TUnit             4 [22] (InstJump 1)
-      swN    = MkUOpNode 24 0 TUnit            0 [0] (InstSwitch [(1, 2)] 4)
-      r0     = MkRegionNode 0 Nothing  RgnFnBody    [0, 1, 2, 3] [9]  24
-      r1     = MkRegionNode 1 (Just 0) RgnJoin      [4]          [5]  8
-      r2     = MkRegionNode 2 (Just 0) RgnSwitchArm []           [14] 15
-      r3     = MkRegionNode 3 (Just 2) RgnLambda    [10]         []   13
-      r4     = MkRegionNode 4 (Just 0) RgnSwitchArm []           [22] 23
-      r5     = MkRegionNode 5 (Just 4) RgnLambda    [16, 17, 18] []   21
-      fg     = MkFnGraph "choose_and_apply"
-                 [ (TBool, Borrow), (TInt W64 Signed, Borrow)
-                 , (TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow) ]
-                 (TInt W64 Signed) 0
-                 [ pFlag, pBase, pScale, pX, pClos, appN, c10, outAdd, retJ, joinN
-                 , pA1, c1, incN, retL1, lam1, jmp1
-                 , pA2, pCapB, pCapS, mulN, addB, retL2, lam2, jmp2, swN ]
-                 [r0, r1, r2, r3, r4, r5]
-  in MkUIRModule "choose_and_apply" [] [fg]
+unary : List (Ty, OwnershipMode)
+unary = [(word, Owned)]
 
--- Fixture 3: Nested curried lambda (deepest-first lifting + TClosure in retTy)
---   curried_add(x: i64, y: i64) -> i64 =
---     let mk = \a => (\b => a + b) in (mk x) y
-modNestedLambda : UIRModule
-modNestedLambda =
-  let pX     = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
-      pY     = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
-      -- Outer lambda r1 (closId 0, 0 captures, takes a : i64, returns TClosure 1)
-      pA     = MkUOpNode 2 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
-      -- Inner lambda r2 (closId 1, captures a, takes b : i64, returns b + a)
-      pB     = MkUOpNode 3 0 (TInt W64 Signed) 2 [] (InstParam 0 Owned)
-      pCapA  = MkUOpNode 4 0 (TInt W64 Signed) 2 [] (InstParam 1 Owned)
-      addAB  = MkUOpNode 5 0 (TInt W64 Signed) 2 [3, 4] (InstAlu AluAdd)
-      retIn  = MkUOpNode 6 0 TUnit            2 [5] InstReturn
-      lamIn  = MkUOpNode 7 0 (TClosure 1)     1 [2] (InstLambda 1 2)
-      retOut = MkUOpNode 8 0 TUnit            1 [7] InstReturn
-      -- Root r0: mk = lambda(0, r1)[]; f1 = apply(mk, x); r = apply(f1, y); return r
-      lamOut = MkUOpNode 9 0 (TClosure 0)     0 [] (InstLambda 0 1)
-      app1   = MkUOpNode 10 0 (TClosure 1)     0 [9, 0] InstApply
-      app2   = MkUOpNode 11 0 (TInt W64 Signed) 0 [10, 1] InstApply
-      ret0   = MkUOpNode 12 0 TUnit            0 [11] InstReturn
-      r0     = MkRegionNode 0 Nothing  RgnFnBody [0, 1] [9, 10, 11] 12
-      r1     = MkRegionNode 1 (Just 0) RgnLambda [2]    [7]         8
-      r2     = MkRegionNode 2 (Just 1) RgnLambda [3, 4] []          6
-      fg     = MkFnGraph "curried_add"
-                 [(TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
-                 (TInt W64 Signed) 0
-                 [pX, pY, pA, pB, pCapA, addAB, retIn, lamIn, retOut, lamOut, app1, app2, ret0]
-                 [r0, r1, r2]
-  in MkUIRModule "curried_add" [] [fg]
+family : ClosSig
+family = MkClosSig unary word
 
--- Fixture 4: Lambda with one live capture and one dead capture (exercises pruning)
---   dead_cap(live: i64, dead: i64, y: i64) -> i64 =
---     let f = \[live, dead] a => a + live in f(y)
-modDeadCapture : UIRModule
-modDeadCapture =
-  let pLive  = MkUOpNode 0 0 (TInt W64 Signed) 0 [] (InstParam 0 Borrow)
-      pDead  = MkUOpNode 1 0 (TInt W64 Signed) 0 [] (InstParam 1 Borrow)
-      pY     = MkUOpNode 2 0 (TInt W64 Signed) 0 [] (InstParam 2 Borrow)
-      pA     = MkUOpNode 3 0 (TInt W64 Signed) 1 [] (InstParam 0 Owned)
-      pCapL  = MkUOpNode 4 0 (TInt W64 Signed) 1 [] (InstParam 1 Owned)
-      pCapD  = MkUOpNode 5 0 (TInt W64 Signed) 1 [] (InstParam 2 Owned)
-      addN   = MkUOpNode 6 0 (TInt W64 Signed) 1 [3, 4] (InstAlu AluAdd)
-      ret1   = MkUOpNode 7 0 TUnit            1 [6] InstReturn
-      lam    = MkUOpNode 8 0 (TClosure 0)     0 [0, 1] (InstLambda 0 1)
-      app    = MkUOpNode 9 0 (TInt W64 Signed) 0 [8, 2] InstApply
-      ret0   = MkUOpNode 10 0 TUnit           0 [9] InstReturn
-      r0     = MkRegionNode 0 Nothing  RgnFnBody [0, 1, 2] [8, 9] 10
-      r1     = MkRegionNode 1 (Just 0) RgnLambda [3, 4, 5] []     7
-      fg     = MkFnGraph "dead_cap"
-                 [(TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow), (TInt W64 Signed, Borrow)]
-                 (TInt W64 Signed) 0
-                 [pLive, pDead, pY, pA, pCapL, pCapD, addN, ret1, lam, app, ret0]
-                 [r0, r1]
-  in MkUIRModule "dead_cap" [] [fg]
+-- Signatures, block arguments and captures are checked at construction.
+program : (families : ClosEnv) -> TypedFn UOp.Types.emptyTypeEnv [] families PhPreDefunc -> UIRModule
+program families f = MkUIRModule f.fnName [] families [lowerToArena f]
 
--- Fixture 5: Uninhabited TClosure 9 appearing only in fn signature & sum field
-modUninhabitedClosure : UIRModule
-modUninhabitedClosure =
-  let p0   = MkUOpNode 0 0 (TClosure 9) 0 [] (InstParam 0 Borrow)
-      cU   = MkUOpNode 1 0 TUnit        0 [] (InstConst CUnit)
-      ret0 = MkUOpNode 2 0 TUnit       0 [1] InstReturn
-      r0   = MkRegionNode 0 Nothing RgnFnBody [0] [] 2
-      fg   = MkFnGraph "ignore_clos" [(TClosure 9, Borrow)] TUnit 0 [p0, cU, ret0] [r0]
-  in MkUIRModule "ignore_clos" [(0, [[TClosure 9]])] [fg]
+single : UIRModule
+single = program [family] $
+  MkTypedFn "lambda_capture" [(word,Borrow),(word,Borrow)] word $
+  SLambda 0 [word] unary word (ConsV Here NilV)
+    (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
+  SApply Here unary word (ConsV (There (There Here)) NilV) (TReturn Here)
 
-lookupEntry : UIRModule -> Maybe FnGraph
-lookupEntry m = go m.fns
+-- One arm captures nothing and the other captures base and scale.
+-- The join admits either value. The call there must dispatch by tag.
+choice : UIRModule
+choice = program [family] $
+  MkTypedFn "choose_and_apply" [(TBool,Borrow),(word,Borrow),(word,Borrow),(word,Borrow)] word $
+  SJoin [(TClosure 0,Owned)]
+    (SApply Here unary word (ConsV (There (There (There (There Here)))) NilV) $
+     SLet (EConst (CBits W64 Signed 10)) $
+     SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
+  TSwitch Here
+    [(1, SLambda 0 [] unary word NilV
+          (SLet (EConst (CBits W64 Signed 1)) $
+           SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
+         TJumpJoin JHere (ConsV Here NilV))]
+    (SLambda 0 [word,word] unary word (ConsV (There Here) (ConsV (There (There Here)) NilV))
+       (SLet (EAluBin AluMul Here (There (There Here)) word) $
+        SLet (EAluBin AluAdd Here (There (There Here)) word) (TReturn Here)) $
+     TJumpJoin JHere (ConsV Here NilV))
+
+curried : UIRModule
+curried = program [MkClosSig unary (TClosure 1),family] $
+  MkTypedFn "curried_add" [(word,Borrow),(word,Borrow)] word $
+  SLambda 0 [] unary (TClosure 1) NilV
+    (SLambda 1 [word] unary word (ConsV Here NilV)
+       (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here))
+       (TReturn Here)) $
+  SApply Here unary (TClosure 1) (ConsV (There Here) NilV) $
+  SApply Here unary word (ConsV (There (There (There Here))) NilV) (TReturn Here)
+
+deadCapture : UIRModule
+deadCapture = program [family] $
+  MkTypedFn "dead_capture" [(word,Borrow),(word,Borrow),(word,Borrow)] word $
+  SLambda 0 [word,word] unary word (ConsV Here (ConsV (There Here) NilV))
+    (SLet (EAluBin AluAdd Here (There Here) word) (TReturn Here)) $
+  SApply Here unary word (ConsV (There (There (There Here))) NilV) (TReturn Here)
+
+uninhabitedClosure : UIRModule
+uninhabitedClosure =
+  let m = program [family] $ MkTypedFn "ignore_clos" [(TClosure 0,Borrow)] TUnit $
+            SLet (EConst CUnit) (TReturn Here)
+  in { sums := [(0,[[TClosure 0]])] } m
+
+entry : UIRModule -> Either String FnGraph
+entry m = maybe (Left "missing entry") Right (find (\f => f.fnName == m.entryName) m.fns)
+
+runValue : UIRModule -> List Val -> Either String Integer
+runValue m args = do
+  fg <- entry m
+  case runFn 256 m.fns fg args emptyHeap of
+    OutReturned (VBits W64 Signed raw) _ => Right (interpBits W64 Signed raw)
+    OutReturned v _ => Left ("unexpected return value " ++ show v)
+    OutCrashed c _ _ => Left ("crashed " ++ show c)
+    OutExited c _ => Left ("exited " ++ show c)
+    OutFault f _ => Left ("fault " ++ show f)
+
+close : UIRModule -> Either String (UIRModule,DefuncStats)
+close m = do
+  input <- checked m.entryName (verifyModule PhPreDefunc noImports m)
+  (result,stats) <- checked "defunctionalization" (defunctionalizeModuleChecked input)
+  _ <- checked "verify closed module" (verifyModule PhPostDefunc noImports result)
+  _ <- assertEq "all definitions, block arguments and constructors closed" True
+    (null result.closures && all (allClosed Functions) result.fns &&
+     all (all (closedTys Functions) . snd) result.sums)
+  Right (result,stats)
+
+answer : String -> UIRModule -> UIRModule -> List Val -> Integer -> Either String String
+answer name source closed args expected = do
+  _ <- assertEq (name ++ " source") expected !(runValue source args)
+  assertEq (name ++ " result") expected !(runValue closed args)
+
+closureChecks : Either String (List String)
+closureChecks = do
+  let i = VBits W64 Signed
+      args = [i 100,i 3,i 7]
+  (first, s1) <- close single
+  (joined, s2) <- close choice
+  (nested, s3) <- close curried
+  (pruned, _) <- close deadCapture
+  (unused, s5) <- close uninhabitedClosure
+  let promoted = exposeTailCalls first
+  _ <- checked "tail transfer" (verifyModule PhPostDefunc noImports promoted)
+  tail <- entry promoted
+  body <- entry joined
+  let isTag = \f => any (\n => n.op == OpTag) f.nodes
+      fields = \f => length (filter (\n => n.op == OpField) f.nodes)
+      atom = \n => case n.instr of InstConst (CAtom _ _) => True; _ => False
+      stored = \n => case n.instr of InstCon _ _ FreshCell => length n.src == 2; _ => False
+  [dispatch] <- pure (filter isTag joined.fns)
+    | _ => Left "expected one tag dispatcher"
+  [(sid, _)] <- pure joined.sums | _ => Left "expected one closure family"
+  Just layout <- pure (findSum sid (computeLayouts joined targetAppleM6))
+    | Nothing => Left "missing closure layout"
+  copy <- checked "decode closed module" (decodeModule (encodeModule joined))
+  let malformed = { closures := [MkClosSig unary TBool] } single
+  traverse id
+    [ assertEq "known lambda enters its worker directly" (MkDefuncStats 1 0 1 0) s1
+    , answer "single capture" single first [i 19,i 23] 42
+    , assertEq "tail position exposes a tail call" True (any (\n => n.op == OpTailCall) tail.nodes)
+    , assertEq "join requires one dispatcher" (MkDefuncStats 2 1 1 1) s2
+    , answer "zero captures" choice joined (VBool True :: args) 18
+    , answer "two captures" choice joined (VBool False :: args) 131
+    , assertEq "dispatcher tests tag and recovers two fields" (True,2)
+        (any (\n => n.op == OpSwitch) dispatch.nodes, fields dispatch)
+    , assertEq "atom and allocated environment" (True,True) (any atom body.nodes, any stored body.nodes)
+    , assertEq "one atom and a 24-byte captured environment" (SLPtrNiche 1 1,24)
+        (layout.repr, layout.maxCellBytes)
+    , assertEq "nested lambdas" (MkDefuncStats 2 1 2 1) s3
+    , answer "curried" curried nested [i 17,i 25] 42
+    , assertEq "dead capture pruned" [(0,[[word]])] pruned.sums
+    , answer "live capture" deadCapture pruned [i 30,i 999,i 12] 42
+    , assertEq "uninhabited family has a layout and no dispatcher" (1,0,True)
+        (s5.sumsCreated,s5.dispatchFnsCreated,any (null . snd) unused.sums)
+    , assertEq "wrong declared result rejected" True
+        (case verifyModule PhPreDefunc noImports malformed of Left _ => True; Right _ => False)
+    , assertEq "binary wire round trip" True (copy == joined) ]
+
+validSlots : CtorLayout -> Bool
+validSlots c =
+  let bytes = ctorTotalBytes c in
+  alignUp bytes A8 == bytes && (ctorIsAtom c || walk 8 False (ctorFields c) bytes)
   where
-    go : List FnGraph -> Maybe FnGraph
-    go [] = Nothing
-    go (f :: fs) = if f.fnName == m.entryName then Just f else go fs
-
-evalEntryI64 : UIRModule -> List Val -> Either String Integer
-evalEntryI64 m args =
-  case lookupEntry m of
-    Nothing => Left ("missing entry @" ++ m.entryName)
-    Just fg =>
-      case runFn 256 m.fns fg args emptyHeap of
-        OutReturned (VBits W64 Signed raw) _ => Right (toSigned W64 raw)
-        OutReturned v _ => Left ("unexpected return val: " ++ show v)
-        OutCrashed c _ _ => Left ("crashed: " ++ show c)
-        OutExited c _ => Left ("exited: " ++ show c)
-        OutFault f _ => Left ("fault: " ++ show f)
-
-findFnByName : String -> List FnGraph -> Maybe FnGraph
-findFnByName _ [] = Nothing
-findFnByName nm (f :: fs) = if f.fnName == nm then Just f else findFnByName nm fs
-
--- Layout verification helpers
-
-checkRuntimeSlotInvariants : CtorLayout -> Bool
-checkRuntimeSlotInvariants cl =
-  let tb = ctorTotalBytes cl
-      fs = ctorFields cl
-  in mod8Zero tb && (ctorIsAtom cl || walk 8 False fs tb)
-  where
-    mod8Zero : Nat -> Bool
-    mod8Zero n = alignUp n A8 == n
-
     walk : Nat -> Bool -> List FieldSlot -> Nat -> Bool
     walk cur _ [] endB = cur <= endB
-    walk cur seenScalar (s :: rest) endB =
-      let alignOk = alignUp s.byteOffset s.align == s.byteOffset
-          orderOk = cur <= s.byteOffset
-          dmpOk   = not (seenScalar && s.isDmpPtr)
-          seen'   = seenScalar || not s.isDmpPtr
-      in alignOk && orderOk && dmpOk && walk (s.byteOffset + s.byteSize) seen' rest endB
+    walk cur scalar (s :: rest) endB =
+      alignUp s.byteOffset s.align == s.byteOffset && cur <= s.byteOffset &&
+      not (scalar && s.isDmpPtr) &&
+      walk (s.byteOffset + s.byteSize) (scalar || not s.isDmpPtr) rest endB
 
-checkAllLogicalFound : Nat -> CtorLayout -> Bool
-checkAllLogicalFound Z     _  = True
-checkAllLogicalFound (S k) cl =
-  case findLogicalField k cl of
-    Just _  => checkAllLogicalFound k cl
-    Nothing => False
-
--- Generate all permutations of a small list (small-scope exhaustive property search)
 insertEverywhere : a -> List a -> List (List a)
-insertEverywhere x []        = [[x]]
+insertEverywhere x [] = [[x]]
 insertEverywhere x (y :: ys) = (x :: y :: ys) :: map (y ::) (insertEverywhere x ys)
 
-permsOf : List a -> List (List a)
-permsOf []        = [[]]
-permsOf (x :: xs) = concatMap (insertEverywhere x) (permsOf xs)
+permutations : List a -> List (List a)
+permutations [] = [[]]
+permutations (x :: xs) = concatMap (insertEverywhere x) (permutations xs)
 
-checkPermInvariant : List Ty -> Bool
-checkPermInvariant fields =
-  let layouts = computeLayouts (MkUIRModule "permutation" [(99, [fields])] []) targetAppleM6
+matchesFields : CtorLayout -> List Ty -> Bool
+matchesFields c = go 0
+  where
+    go : Nat -> List Ty -> Bool
+    go i [] = isNothing (findLogicalField i c)
+    go i (t :: ts) = case findLogicalField i c of
+      Just s => s.ty == t && go (S i) ts
+      Nothing => False
+
+checkPermutation : List Ty -> Bool
+checkPermutation fields =
+  let layouts = computeLayouts (MkUIRModule "permutation" [(99,[fields])] [] []) targetAppleM6
   in case findSum 99 layouts >>= findCtor 0 of
        Nothing => False
-       Just cl =>
-            ctorTotalBytes cl == 40
-         && ctorPtrFieldCount cl == 2
-         && map (.byteOffset) (ctorFields cl) == [8, 16, 24, 32]
-         && checkRuntimeSlotInvariants cl
-         && checkLogicalTypes 0 fields cl
-  where
-    checkLogicalTypes : Nat -> List Ty -> CtorLayout -> Bool
-    checkLogicalTypes _ [] _ = True
-    checkLogicalTypes i (t :: ts) cl =
-      case findLogicalField i cl of
-        Just s  => s.ty == t && checkLogicalTypes (S i) ts cl
-        Nothing => False
+       Just c => ctorTotalBytes c == 40 && ctorPtrFieldCount c == 2 &&
+         map (.byteOffset) (ctorFields c) == [8,16,24,32] && validSlots c && matchesFields c fields &&
+         map (.sumId) layouts.sums == [99] && isNothing (findSum 0 layouts)
 
--- Complete pass test suite
+layoutChecks : Either String (List String)
+layoutChecks = do
+  let cons = [word,TStr,TInt W8 Unsigned,TSum 4]
+      packed = [TInt W8 Unsigned,TStr,TInt W16 Signed,word,TSum 4,TF32]
+      spec = MkUIRModule "layout"
+        [(0,[]), (1,[[]]), (2,[[],[]]), (3,[[],[],[]]), (4,[[],[word]]),
+         (5,[[word],[],[],[],[],[]]), (6,[cons]), (7,[packed]), (8,[[word],[TStr]]),
+         (29,[[],[word],[]])] [] []
+      table = computeLayouts spec targetAppleM6
+      fetch : Nat -> Either String SumLayoutInfo
+      fetch = \id => maybe (Left ("missing layout " ++ show id)) Right (findSum id table)
+      ctor : SumLayoutInfo -> Nat -> Either String CtorLayout
+      ctor = \s, c => maybe (Left ("missing constructor " ++ show c)) Right (findCtor c s)
+      slots : CtorLayout -> List (Nat,Nat,Nat,Bool)
+      slots = map (\s => (s.logicalIdx,s.byteOffset,s.byteSize,s.isDmpPtr)) . ctorFields
+  voidTy <- fetch 0
+  unit <- fetch 1
+  boolean <- fetch 2
+  ordering <- fetch 3
+  opt <- fetch 4
+  file <- fetch 5
+  mixed <- fetch 6
+  ordered <- fetch 7
+  eitherTy <- fetch 8
+  middle <- fetch 29
+  c0 <- ctor opt 0
+  c1 <- ctor opt 1
+  payload <- ctor file 0
+  lastAtom <- ctor file 5
+  first <- ctor mixed 0
+  second <- ctor ordered 0
+  let allPerms = permutations cons
+  traverse id
+    [ assertEq "void and unit" (ZeroWord,0,ZeroWord,0)
+        (sumKind voidTy,voidTy.maxCellBytes,sumKind unit,unit.maxCellBytes)
+    , assertEq "pure enums" (Niched,SLPureEnum 2,0,Niched,SLPureEnum 3,0)
+        (sumKind boolean,boolean.repr,boolean.maxCellBytes,sumKind ordering,ordering.repr,ordering.maxCellBytes)
+    , assertEq "optional payload" (Niched,SLPtrNiche 1 1,0,16,16)
+        (sumKind opt,opt.repr,ctorTotalBytes c0,ctorTotalBytes c1,opt.maxCellBytes)
+    , assertEq "leading payload" (Niched,SLPtrNiche 0 5,16,0,16)
+        (sumKind file,file.repr,ctorTotalBytes payload,ctorTotalBytes lastAtom,file.maxCellBytes)
+    , assertEq "immediate bounds preserve constructor discriminants" (1,6,3)
+        (immediateLimit opt.repr,immediateLimit file.repr,immediateLimit middle.repr)
+    , assertEq "managed fields precede aligned scalar fields"
+        (Single,2,40,A8,[(1,8,8,True),(3,16,8,True),(0,24,8,False),(2,32,1,False)])
+        (sumKind mixed,ctorPtrFieldCount first,ctorTotalBytes first,ctorAlign first,slots first)
+    , assertEq "descending alignment removes internal padding"
+        (2,40,[(1,8,8,True),(4,16,8,True),(3,24,8,False),(5,32,4,False),(2,36,2,False),(0,38,1,False)])
+        (ctorPtrFieldCount second,ctorTotalBytes second,slots second)
+    , assertEq "two payload constructors" (Tagged,SLTagged,16) (sumKind eitherTy,eitherTy.repr,eitherTy.maxCellBytes)
+    , assertEq "aligned and disjoint slots" True (all validSlots (concatMap (.ctors) table.sums))
+    , assertEq "all logical fields remain addressable" (True,True) (matchesFields first cons,matchesFields second packed)
+    , assertEq "24 field permutations and sparse layout lookup" (24,True) (length allPerms, all checkPermutation allPerms) ]
 
 public export
 runPassSuite : Either String (List String)
 runPassSuite = do
-  -- 1. Defunc: Single capturing lambda + tail-call promotion + differential eval
-  _ <- assertOk "pre-defunc single lambda verify" (verifyModule PhPreDefunc modSingleLambda)
-  (out1, st1) <- assertOk "defunctionalize modSingleLambda" (defunctionalizeModuleChecked modSingleLambda)
-  r1 <- assertEq "defunc single lambda stats" (MkDefuncStats 1 1 1 1) st1
-  _ <- assertOk "post-defunc single lambda verify" (verifyModule PhPostDefunc out1)
-  r2 <- assertEq "post-defunc single lambda closure-free" True (isClosureFree out1)
-  v1Pre  <- evalEntryI64 modSingleLambda [VBits W64 Signed 19, VBits W64 Signed 23]
-  v1Post <- evalEntryI64 out1 [VBits W64 Signed 19, VBits W64 Signed 23]
-  r3 <- assertEq "defunc single lambda differential eval == 42" (42, 42) (v1Pre, v1Post)
-  r4 <- case findFnByName "lambda_capture" out1.fns of
-          Nothing => Left "missing lambda_capture"
-          Just fg => assertEq "tail-position Apply promoted to OpTailCall" True (any (\nd => nd.op == OpTailCall) fg.nodes)
-
-  -- 2. Defunc: Multi-lambda (0-capture CAtom + 2-capture OpCon) + Tag/Switch dispatcher + Layout composition
-  _ <- assertOk "pre-defunc multi lambda verify" (verifyModule PhPreDefunc modMultiLambda)
-  (out2, st2) <- assertOk "defunctionalize modMultiLambda" (defunctionalizeModuleChecked modMultiLambda)
-  r5 <- assertEq "defunc multi lambda stats" (MkDefuncStats 2 1 1 1) st2
-  _ <- assertOk "post-defunc multi lambda verify" (verifyModule PhPostDefunc out2)
-  r6 <- assertEq "post-defunc multi lambda closure-free" True (isClosureFree out2)
-  v2TPre  <- evalEntryI64 modMultiLambda [VBool True,  VBits W64 Signed 100, VBits W64 Signed 3, VBits W64 Signed 7]
-  v2TPost <- evalEntryI64 out2           [VBool True,  VBits W64 Signed 100, VBits W64 Signed 3, VBits W64 Signed 7]
-  r7 <- assertEq "defunc multi lambda (0-cap arm) differential == 18" (18, 18) (v2TPre, v2TPost)
-  v2FPre  <- evalEntryI64 modMultiLambda [VBool False, VBits W64 Signed 100, VBits W64 Signed 3, VBits W64 Signed 7]
-  v2FPost <- evalEntryI64 out2           [VBool False, VBits W64 Signed 100, VBits W64 Signed 3, VBits W64 Signed 7]
-  r8 <- assertEq "defunc multi lambda (2-cap arm) differential == 131" (131, 131) (v2FPre, v2FPost)
-  r9 <- case findFnByName "__idris_apply_clos_0" out2.fns of
-          Nothing => Left "missing __idris_apply_clos_0"
-          Just disp =>
-            let hasTag    = any (\nd => nd.op == OpTag) disp.nodes
-                hasSwitch = any (\nd => nd.op == OpSwitch) disp.nodes
-                fieldCnt  = length (filter (\nd => nd.op == OpField) disp.nodes)
-            in assertEq "dispatcher has OpTag + OpSwitch + 2 OpFields" (True, True, 2) (hasTag, hasSwitch, fieldCnt)
-  r10 <- case findFnByName "choose_and_apply" out2.fns of
-           Nothing => Left "missing choose_and_apply"
-           Just entryFg =>
-             let hasCAtom = any (\nd => case (nd.op, nd.arg) of (OpConst, ArgConst (CAtom _ 0)) => True; _ => False) entryFg.nodes
-                 hasCon   = any (\nd => case (nd.op, nd.arg) of (OpCon, ArgCon _ 1 0) => True; _ => False) entryFg.nodes
-             in assertEq "0-cap lambda -> CAtom, 2-cap lambda -> OpCon" (True, True) (hasCAtom, hasCon)
-  let closLayouts = computeLayouts out2 targetAppleM6
-  r11 <- case findSum 0 closLayouts of
-           Nothing => Left "missing closure sum#0 layout"
-           Just sl => assertEq "0-cap + 2-cap closure sum gets SLPtrNiche(1, 0, 1) & 24B max cell"
-                        (SLPtrNiche 1 0 1, 24) (sl.repr, sl.maxCellBytes)
-
-  -- 3. Defunc: Nested curried lambdas (deepest-first lifting + TClosure in retTy)
-  _ <- assertOk "pre-defunc nested lambda verify" (verifyModule PhPreDefunc modNestedLambda)
-  (out3, st3) <- assertOk "defunctionalize modNestedLambda" (defunctionalizeModuleChecked modNestedLambda)
-  r12 <- assertEq "defunc nested lambda stats" (MkDefuncStats 2 2 2 2) st3
-  _ <- assertOk "post-defunc nested lambda verify" (verifyModule PhPostDefunc out3)
-  r13 <- assertEq "post-defunc nested lambda closure-free" True (isClosureFree out3)
-  v3Pre  <- evalEntryI64 modNestedLambda [VBits W64 Signed 17, VBits W64 Signed 25]
-  v3Post <- evalEntryI64 out3            [VBits W64 Signed 17, VBits W64 Signed 25]
-  r14 <- assertEq "defunc nested curried lambda differential == 42" (42, 42) (v3Pre, v3Post)
-
-  -- 4. Defunc: Dead capture pruning shrinks closure env from 2 fields to 1 field
-  _ <- assertOk "pre-defunc dead capture verify" (verifyModule PhPreDefunc modDeadCapture)
-  (out4, _) <- assertOk "defunctionalize modDeadCapture" (defunctionalizeModuleChecked modDeadCapture)
-  _ <- assertOk "post-defunc dead capture verify" (verifyModule PhPostDefunc out4)
-  r15 <- assertEq "dead capture pruned to 1-field closure sum" [(0, [[TInt W64 Signed]])] out4.sums
-  v4Pre  <- evalEntryI64 modDeadCapture [VBits W64 Signed 30, VBits W64 Signed 999, VBits W64 Signed 12]
-  v4Post <- evalEntryI64 out4           [VBits W64 Signed 30, VBits W64 Signed 999, VBits W64 Signed 12]
-  r16 <- assertEq "defunc dead capture differential == 42" (42, 42) (v4Pre, v4Post)
-
-  -- 5. Defunc: Uninhabited TClosure in signatures/sums eliminated cleanly
-  (out5, st5) <- assertOk "defunctionalize modUninhabitedClosure" (defunctionalizeModuleChecked modUninhabitedClosure)
-  _ <- assertOk "post-defunc uninhabited closure verify" (verifyModule PhPostDefunc out5)
-  r17 <- assertEq "uninhabited TClosure eliminated & empty sum created" (True, 1) (isClosureFree out5, st5.sumsCreated)
-
-  -- 6. Layout: Pure-atom enums (Bool, Ordering), ZeroWord (Void, Unit), Niched sums (Maybe, FileError),
-  --    Mixed DMP/scalar ctors (`Cons (i64, TStr, u8, TSum)` and descending-alignment packing), Tagged (`Either`)
-  let layoutMod = MkUIRModule "layout_test"
-        [ (0, [])                                                              -- Void
-        , (1, [[]])                                                            -- Unit
-        , (2, [[], []])                                                        -- Bool (2 atoms)
-        , (3, [[], [], []])                                                    -- Ordering (3 atoms)
-        , (4, [[], [TInt W64 Signed]])                                         -- Maybe i64
-        , (5, [[TInt W64 Signed], [], [], [], [], []])                         -- FileError (1 payload + 5 atoms)
-        , (6, [[TInt W64 Signed, TStr, TInt W8 Unsigned, TSum 4]])             -- Cons (i64, TStr, u8, TSum)
-        , (7, [[TInt W8 Unsigned, TStr, TInt W16 Signed, TInt W64 Signed, TSum 4, TF32]]) -- Descending scalar packing
-        , (8, [[TInt W64 Signed], [TStr]])                                     -- Either i64 Str (Tagged)
-        ] []
-  let lt = computeLayouts layoutMod targetAppleM6
-
-  r18 <- case (findSum 0 lt, findSum 1 lt) of
-           (Just sv, Just su) =>
-             assertEq "Void & Unit are ZeroWord with 0B maxCellBytes"
-               (ZeroWord, 0, ZeroWord, 0)
-               (sumKind sv, sv.maxCellBytes, sumKind su, su.maxCellBytes)
-           _ => Left "missing Void/Unit layout"
-
-  r19 <- case (findSum 2 lt, findSum 3 lt) of
-           (Just sb, Just so) =>
-             assertEq "Bool & Ordering are SLPureEnum Niched with 0B maxCellBytes"
-               (Niched, SLPureEnum 2, 0, Niched, SLPureEnum 3, 0)
-               (sumKind sb, sb.repr, sb.maxCellBytes, sumKind so, so.repr, so.maxCellBytes)
-           _ => Left "missing Bool/Ordering layout"
-
-  r20 <- case findSum 4 lt of
-           Just sm =>
-             case (findCtor 0 sm, findCtor 1 sm) of
-               (Just cNoth, Just cJust) =>
-                 assertEq "Maybe is SLPtrNiche(1,0,1): Nothing=0B, Just=16B, max=16B"
-                   (Niched, SLPtrNiche 1 0 1, 0, 16, 16)
-                   (sumKind sm, sm.repr, ctorTotalBytes cNoth, ctorTotalBytes cJust, sm.maxCellBytes)
-               _ => Left "missing Maybe ctors"
-           Nothing => Left "missing Maybe layout"
-
-  r21 <- case findSum 5 lt of
-           Just sfe =>
-             case (findCtor 0 sfe, findCtor 5 sfe) of
-               (Just cGen, Just cEx) =>
-                 assertEq "FileError is SLPtrNiche(0,0,5): payload=16B, atoms=0B, max=16B"
-                   (Niched, SLPtrNiche 0 0 5, 16, 0, 16)
-                   (sumKind sfe, sfe.repr, ctorTotalBytes cGen, ctorTotalBytes cEx, sfe.maxCellBytes)
-               _ => Left "missing FileError ctors"
-           Nothing => Left "missing FileError layout"
-
-  r22 <- case findSum 6 lt of
-           Just sc =>
-             case findCtor 0 sc of
-               Just cl =>
-                 let slotSummary = map (\s => (s.logicalIdx, s.byteOffset, s.byteSize, s.isDmpPtr)) (ctorFields cl)
-                 in assertEq "Cons (i64, TStr, u8, TSum): managed-first offsets [8,16,24,32], total=40B"
-                      (Single, 2, 40, A8, [(1, 8, 8, True), (3, 16, 8, True), (0, 24, 8, False), (2, 32, 1, False)])
-                      (sumKind sc, ctorPtrFieldCount cl, ctorTotalBytes cl, ctorAlign cl, slotSummary)
-               Nothing => Left "missing Cons ctor"
-           Nothing => Left "missing Cons layout"
-
-  r23 <- case findSum 7 lt of
-           Just sp =>
-             case findCtor 0 sp of
-               Just cl =>
-                 let slotSummary = map (\s => (s.logicalIdx, s.byteOffset, s.byteSize, s.isDmpPtr)) (ctorFields cl)
-                 in assertEq "Mixed descending-alignment packing eliminates internal padding (40B)"
-                      (2, 40, [(1, 8, 8, True), (4, 16, 8, True), (3, 24, 8, False), (5, 32, 4, False), (2, 36, 2, False), (0, 38, 1, False)])
-                      (ctorPtrFieldCount cl, ctorTotalBytes cl, slotSummary)
-               Nothing => Left "missing packed ctor"
-           Nothing => Left "missing packed layout"
-
-  r24 <- case findSum 8 lt of
-           Just se => assertEq "Either i64 Str is Tagged, 16B" (Tagged, SLTagged, 16) (sumKind se, se.repr, se.maxCellBytes)
-           Nothing => Left "missing Either layout"
-
-  -- 7. Runtime verification of slot invariants, wire round-trip, and 24-permutation search
-  let allCtors = concatMap (.ctors) lt.sums
-  r25 <- assertEq "all layout ctors satisfy aligned8 + non-overlap + DMP ptr-first"
-           True (all checkRuntimeSlotInvariants allCtors)
-  r26 <- case (findSum 6 lt >>= findCtor 0, findSum 7 lt >>= findCtor 0) of
-           (Just c6, Just c7) =>
-             assertEq "every logical field index remains addressable"
-               (True, True) (checkAllLogicalFound 4 c6, checkAllLogicalFound 6 c7)
-           _ => Left "missing mixed ctors"
-  out2Wire <- assertOk "decode defunc multi-lambda UIRM wire" (decodeModule (encodeModule out2))
-  r27 <- assertEq "defunc multi-lambda binary UIRM wire round-trip exact" True (out2 == out2Wire)
-  let allPerms = permsOf [TInt W64 Signed, TStr, TInt W8 Unsigned, TSum 4]
-  r28 <- assertEq "all 24 permutations of (i64, TStr, u8, TSum) pack identically to 40B [8,16,24,32]"
-           (24, True) (length allPerms, all checkPermInvariant allPerms)
-
-  optLines    <- runOptAndMemorySuite
-  inlineLines <- runInlineAndStrWriterSuite
-  pipeLines   <- runTailAndPipelineSuite
-
-  Right ([ r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17
-         , r18, r19, r20, r21, r22, r23, r24, r25, r26, r27, r28 ]
-         ++ optLines ++ inlineLines ++ pipeLines)
-
-export
-main : IO ()
-main = do
-  putStrLn "=== idris-llvm Pure Idris 2 Pass Verification (Full Middle-End Pipeline) ==="
-  case runPassSuite of
-    Left err => do
-      putStrLn err
-      putStrLn "FAILED"
-      exitFailure
-    Right linesOut => do
-      traverse_ putStrLn linesOut
-      putStrLn ("ALL " ++ show (length linesOut) ++ " PASS CHECKS SUCCEEDED.")
+  closures <- closureChecks
+  layouts <- layoutChecks
+  opt <- runOptAndMemorySuite
+  inlineChecks <- runInlineAndStrWriterSuite
+  pipeline <- runTailAndPipelineSuite
+  Right (closures ++ layouts ++ opt ++ inlineChecks ++ pipeline)

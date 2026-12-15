@@ -14,13 +14,13 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Driver
 import public UOp.Emit.LLVM.PieceLayout
+import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Shard
 import UOp.Op
 import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.Borrow
 import UOp.Pass.Layout
 import public UOp.Pass.Ordered
 import UOp.Pass.Pipeline
@@ -523,9 +523,7 @@ record ModCtx (0 s : Type) where
   layouts             : LayoutTable
   dispatch            : Dispatch uir layouts
   opts                : LlvmEmitOptions
-  sumTbl              : STNatMap s SumLayoutInfo
-  sumCap              : Nat
-  unsizedCells        : STNatMap s (UnsizedCells s)
+  unsizedCells        : SumTable s (UnsizedCells s)
   fnSigsByIdx         : STVec s FnEmitSig
   fnSigByName         : StrMap FnEmitSig
   externSeenRef       : STRef s (StrMap ())
@@ -536,10 +534,10 @@ record ModCtx (0 s : Type) where
   nvptxKernels        : STVec s String
   strPoolRef          : STRef s (StrMap String)
   textPoolRef         : STRef s (StrMap String)
-  atomPool            : STNatMap s (STNatMap s String)
+  atomPool            : SumTable s (STNatMap s String)
   sumReleaseKnown     : STBitSet s
   sumReleaseChildDone : STBitSet s
-  sumSccGroup         : STNatMap s Nat
+  sumSccGroup         : SumTable s Nat
   cafGlobals          : STRef s (StrMap (), List (LlvmVal, Nat))
   mdPoolRef           : STRef s (StrMap Nat)
   mdList              : STVec s String
@@ -562,7 +560,10 @@ record EmitCtx (0 s : Type) where
 -- A certified scan fills a single preassigned result. No other constructor
 -- is permitted to allocate inside that leaf.
 public export
-data CellSource = FreshCells | ReservedCell UOpId LlvmVal
+data CellSource : (0 body : FnGraph) -> Type where
+  FreshCells : CellSource g
+  ReservedCell : (make : UOpId) -> (items, dst : LlvmVal) ->
+                 {0 counted : CounterScan m lays srcSum dstSum f sel g make cl} -> CellSource g
 
 ||| Per-function UOp lowering context with flat O(1) tables and an undo trail
 ||| that isolates inline loop/update sub-region SSA bindings with zero top-level cost.
@@ -572,7 +573,7 @@ record FnCtx (0 s : Type) where
   emit         : EmitCtx s
   fg           : FnGraph
   fnCC         : CallConv
-  cells        : CellSource
+  cells        : CellSource fg
   nodeCap      : Nat
   rgnCap       : Nat
   nodeMap      : STNatMap s UOpNode
@@ -611,10 +612,8 @@ buildFnSigsST uir lays opts = do
 export
 record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) where
   constructor MkSharedModMeta
-  sumTbl      : STNatMap s SumLayoutInfo
-  sumCap      : Nat
-  steps       : STNatMap s Nat
-  unsizedCells : STNatMap s (UnsizedCells s)
+  steps       : SumTable s Nat
+  unsizedCells : SumTable s (UnsizedCells s)
   fnSigsByIdx : STVec s FnEmitSig
   fnSigByName : StrMap FnEmitSig
   scratch     : FnScratch s
@@ -622,32 +621,31 @@ record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) whe
 public export
 newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
 newSharedModMeta uir lays opts = do
-  (sumTbl, sumCap) <- buildSumLayoutTblST lays
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
   scratch <- newFnScratch
   -- A reuse token carries no size and can cross function and shard boundaries.
-  unsized <- newSTNatMap sumCap
+  unsized <- newSumTable lays
   forEachST uir.fns (\fg => forEachST fg.nodes (\nd => case nd.instr of
     InstReuse sid cid _ => do
-      entry <- lookupNatMap unsized sid
+      entry <- lookupSumEntry unsized sid
       case entry of
         Just RawSum => pure ()
         Just (ReusedCtors cs) => insertNatMap cs cid ()
         Nothing => do
           cs <- newSTNatMap 4
           insertNatMap cs cid ()
-          insertNatMap unsized sid (ReusedCtors cs)
-    InstAlloc _ => case nd.ty of TSum sid => insertNatMap unsized sid RawSum; _ => pure ()
+          putSumEntry unsized sid (ReusedCtors cs)
+    InstAlloc _ => case nd.ty of TSum sid => putSumEntry unsized sid RawSum; _ => pure ()
     _ => pure ()))
-  steps <- newSTNatMap sumCap
-  pure (MkSharedModMeta sumTbl sumCap steps unsized fnSigsByIdx fnSigByName scratch)
+  steps <- newSumTable lays
+  pure (MkSharedModMeta steps unsized fnSigsByIdx fnSigByName scratch)
 
 -- Resolve the entire plan before the first shard can import a release.
 -- A recursive group owns one entry per sum, with initial depth zero.
 export
-indexSteps : STNatMap s Nat -> List ReleaseGroup -> ST s ()
+indexSteps : SumTable s Nat -> List ReleaseGroup -> ST s ()
 indexSteps steps groups = forEachST groups (\g =>
-  whenJustST g.stepGroup (\c => forEachST g.members (\si => insertNatMap steps si.sumId c)))
+  whenJustST g.stepGroup (\c => forEachST g.members (\si => putSumEntry steps si.sumId c)))
 
 export
 indexShards : SharedModMeta s wire lays -> List CguShard -> ST s ()
@@ -665,9 +663,9 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   nvptxKernels <- newSTVec 4
   strPoolRef <- newSTRef (the (StrMap String) smEmpty)
   textPoolRef <- newSTRef (the (StrMap String) smEmpty)
-  atomPool <- newSTNatMap 16
-  sumReleaseKnown <- newSTBitSet shared.sumCap
-  sumReleaseChildDone <- newSTBitSet shared.sumCap
+  atomPool <- newSumTable lays
+  sumReleaseKnown <- newSTBitSet (sumCount lays)
+  sumReleaseChildDone <- newSTBitSet (sumCount lays)
   cafGlobals <- newSTRef (smEmpty, [])
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
@@ -676,7 +674,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe String) Nothing)
-  pure (MkModCtx uir lays jobs opts shared.sumTbl shared.sumCap shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
+  pure (MkModCtx uir lays jobs opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone shared.steps
@@ -732,10 +730,6 @@ hasError mod = do cur <- readSTRef mod.errRef; pure (isJust cur)
 public export
 failEmitVal : EmitCtx s -> String -> ST s LlvmVal
 failEmitVal ctx msg = do recordError ctx.mod msg; pure unitVal
-
-public export
-lookupSum : ModCtx s -> Nat -> ST s (Maybe SumLayoutInfo)
-lookupSum mod sid = lookupNatMap mod.sumTbl sid
 
 public export
 freshUnique : ModCtx s -> ST s Nat

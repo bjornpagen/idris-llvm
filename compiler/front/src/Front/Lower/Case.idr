@@ -49,6 +49,40 @@ cmpEqZero : Loc -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 cmpEqZero loc cmp32 b0 =
   let (z32, b1) = emitConst (CBits W32 Signed 0) b0 in emitPrimAlu loc AluEq TBool [cmp32, z32] b1
 
+-- Align source arguments with the actual declaration before binding a
+-- pattern. A shorter alternative may omit only leading erased positions.
+constructorFields : {auto c : Ref Ctxt Defs} -> Name -> Int -> Nat -> Nat ->
+                    List a -> Core (Maybe (List (Bool, a)))
+constructorFields name tag ar binders args = do
+  defs <- get Ctxt
+  Just def <- lookupCtxtExact name defs.gamma | _ => pure Nothing
+  DCon actual size _ <- pure def.definition | _ => pure Nothing
+  True <- pure (tag == actual && ar == size && ar == length args && binders <= ar)
+    | False => pure Nothing
+  Just fields <- pure (align def.type args) | _ => pure Nothing
+  let (skipped, taken) = splitAt (minus ar binders) fields
+  pure (if all Builtin.fst skipped then Just taken else Nothing)
+  where
+    align : Term vs -> List a -> Maybe (List (Bool, a))
+    align _ [] = Just []
+    align (Bind _ _ (Pi _ rig _ _) sc) (x :: xs) = ((isErased rig, x) ::) <$> align sc xs
+    align _ _ = Nothing
+
+-- Closed live fields retain their source, including the unevaluated
+-- bodies of functions. Only erased fields are indices at projection.
+storedField : {auto c : Ref Ctxt Defs} -> FC -> LocalEnv vs -> (Bool, Term vs) -> Core LocalVal
+storedField _ env (True, arg) = pure (VStatic (substStaticEnv env arg))
+storedField _ LNil (False, arg) = pure (VStaticCap arg [])
+storedField fc env (False, arg) = do
+  prepared <- prepareStatic env arg
+  let (tm, caps) = abstractRuntimeLocals fc env prepared
+  pure (VStaticCap tm caps)
+
+total
+0 closedProjection : {auto c : Ref Ctxt Defs} -> (fc : FC) -> (arg : ClosedTerm) ->
+                     storedField fc LNil (False, arg) = pure (VStaticCap arg [])
+closedProjection _ _ = Refl
+
 bindCaseVars : FC -> String -> (cargs : Scope) -> List LocalVal -> LocalEnv vars ->
                LowerM (LocalEnv (Scope.addInner vars cargs))
 bindCaseVars fc what cargs vals lenv =
@@ -386,8 +420,12 @@ mutual
       -- TUnit also represents erased values. Only a real MkUnit pattern
       -- establishes that the default is unreachable.
       lowerUnitCase : Core (Either FrontErr RegionEnd)
-      lowerUnitCase =
-        let erased = lowerErasedCase cb fc leaf lenv mScrutIdx "TUnit" (pure scrutTyTerm) alts tgt b0 in
+      lowerUnitCase = do
+        st <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+        False <- pure (case st of TType {} => True; _ => False)
+          | True => failE (refuse RefUnsupported fc "runtime type case requires a type representation"
+                             "pass an explicit tag or specialize at a known type")
+        let erased = lowerErasedCase cb fc leaf lenv mScrutIdx "TUnit" (pure scrutTyTerm) alts tgt b0
         case filter (\case DefaultCase _ => False; _ => True) alts of
           [] => maybe (emitUnmatchedCrash fc b0) (\sc => lowerTree cb fc leaf lenv sc tgt b0) mDef
           [ConCase cn _ [] sc] => do
@@ -402,7 +440,7 @@ mutual
         case unionMember innerTy sinfo of
           Just uci => case innerTy of
             TUnit => lowerUnitCase
-            _ => bindL (pure (emitField (fcToLoc fc) uci 0 scrutUid b0)) $ \(u, b1) =>
+            _ => bindL (pure (projectIndexed (fcToLoc fc) sinfo uci 0 scrutUid b0)) $ \(u, b1) =>
                    lowerRuntimeCase cb fc leaf lenv Nothing u innerTy Nothing scrutTyTerm alts tgt b1
           Nothing  => failE (refuse RefUnsupported fc ("cannot select " ++ show innerTy ++ " in union sum#" ++ show sinfo.sumId)
                                "refine the type index before matching the value")
@@ -508,9 +546,17 @@ mutual
               let fallback : Core (Either FrontErr RegionEnd)
                   fallback = do
                     st <- scrutTyAct
-                    bindL (lowerTypeTerm fc (substStaticEnv lenv st)) $ \sTy =>
-                      bindL (cb.cbLowerExpr fc bEnv bTm sTy bx) $ \(u, b1) =>
-                        inFunction consumer (lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
+                    let domain = substStaticEnv lenv st
+                    let runtime = bindL (lowerTypeTerm fc domain) $ \sTy =>
+                                  bindL (cb.cbLowerExpr fc bEnv bTm sTy bx) $ \(u, b1) =>
+                                    inFunction consumer (lowerRuntimeCase cb fc leaf lenv Nothing u sTy Nothing st alts tgt b1)
+                    -- A field declared at Type can itself be scrutinised.
+                    -- Check its domain, never normalise a payload to guess.
+                    LNil <- pure bEnv | _ => runtime
+                    TType {} <- normaliseHead domain | _ => runtime
+                    defs <- get Ctxt
+                    ty <- nfOpts withAll defs Env.empty bTm
+                    lowerStaticCase cb fc leaf lenv ty alts tgt bx
               in case bTm of
                 As _ _ _ p                      => matchCapTerm seen bEnv p bx
                 Erased _ (Dotted t)             => matchCapTerm seen bEnv t bx
@@ -528,20 +574,18 @@ mutual
                 _ =>
                   let (h, hArgs) = unwindApp bTm in
                   case h of
-                    Ref _ (DataCon _ _) dname => do
+                    Ref _ (DataCon tag ar) dname => do
                       fullD <- toFullNames dname
                       let matchAlt : List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
                           matchAlt [] = ok (CrashAt CrashNoClauseMatched (fcToLoc fc), bx)
                           matchAlt (DefaultCase sc :: _) = inFunction consumer (lowerTree cb fc leaf lenv sc tgt bx)
-                          matchAlt (ConCase cname _ cargs sc :: rest) = do
+                          matchAlt (ConCase cname t cargs sc :: rest) = do
                             fullC <- toFullNames cname
                             if fullD == fullC
                               then do
-                                let fArgs = drop (minus (length hArgs) (length cargs)) hArgs
-                                fVals <- traverse (\fa => do
-                                  pfa <- prepareStatic bEnv fa
-                                  let (ct, cs) = abstractRuntimeLocals fc bEnv pfa
-                                  pure (if isNil cs then VStatic ct else VStaticCap ct cs)) fArgs
+                                True <- pure (t == tag) | False => fallback
+                                Just fArgs <- constructorFields fullC tag ar (length cargs) hArgs | _ => fallback
+                                fVals <- traverse (storedField fc bEnv) fArgs
                                 bindL (bindCaseVars fc (show fullC) cargs fVals lenv) $ \env' =>
                                   inFunction consumer (lowerTree cb fc leaf env' sc tgt bx)
                               else matchAlt rest
@@ -609,8 +653,14 @@ mutual
                                                 lowerTree cbUnfold bodyFc pmLeaf pmEnv pmTree tgt bx2)
                             _ => fallback
                     _ => fallback
-        peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
-          matchCapTerm [] extEnv bodyTm b0
+        case capVals of
+          [] => case getFn capTm of
+            Ref _ Func _ => do
+              Just (path, obj) <- formedConstructor [] capTm | _ => matchCapTerm [] LNil capTm b0
+              matchCapTerm path LNil obj b0
+            _ => matchCapTerm [] LNil capTm b0
+          _ => peelCapLams lenv (weakenClosed lenv capTm) capVals [] $ \extEnv, bodyTm, _ =>
+                 matchCapTerm [] extEnv bodyTm b0
       VErased => lowerErasedCase cb fc leaf lenv (Just idx) "VErased" scrutTyAct alts tgt b0
       VRefined uid ty sh => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty (Just sh) st alts tgt b0
       VRuntime uid ty    => scrutTyAct >>= \st => lowerRuntimeCase cb fc leaf lenv (Just idx) uid ty Nothing st alts tgt b0

@@ -15,6 +15,15 @@ names a value. A statement establishes a result at a point in an activation.
 A guard can establish a fact about that result. A transfer may consume the
 right to use its storage. Each has a different lifetime.
 
+Only constants, arithmetic, casts and selections have a
+[`RolePure` opcode](compiler/uop/src/UOp/Op.idr). The
+[recipe check](compiler/uop/src/UOp/Arena.idr) also requires a scalar cast or
+an unmanaged selection result for those two families. Field, tag, array index
+and array view operations need a live owner. They remain scheduled statements
+and cannot be hash-consed at construction. The
+[statement rewriter](compiler/uop/src/UOp/Pass/Rewrite.idr) can reuse an
+earlier field, tag or array index read in scope until a barrier invalidates it.
+
 ## Six deletions
 
 The [closed instruction set](compiler/uop/src/UOp/Op.idr) has 38 families.
@@ -40,12 +49,28 @@ current definitions and imports.
 1. **Formation.** A closure signature records the runtime argument modes and
    result after erasure. Stored methods must select the same source binders as
    direct calls. A receiver with an erased first argument and a live second
-   argument still receives the second argument.
+   argument still receives the second argument. Each [application](compiler/front/src/Front/Lower/Call.idr)
+   of a stored polymorphic function consumes one binder and returns the
+   specialized remainder. The first application can fail while computing
+   that remainder, before evaluation of the next argument. The computation
+   between applications survives argument erasure.
+   A supplied world token can itself be the result of an action.
+   Unwrapping a linear `IORes a` preserves that action
+   and the unrestricted multiplicity of the payload `a`. A type family
+   may choose between `IORes a` and bare `a`. The [representation agreement](compiler/front/src/Front/Lower/SumType.idr)
+   requires every branch to identify the same whole value before a linear
+   binder can claim exclusive storage for that shared layout.
+   The [elaborator](compiler/checker/src/TTImp/Elab/Check.idr) can read a
+   literal during type conversion or pattern matching. In an expression,
+   `fromInteger @{provider months} 80` keeps both the computation of
+   `provider months` and the call to its method. Either can fail.
 2. **Admission.** The instruction determines its opcode. The opaque node stores
    evidence for fixed result types and arities. Variable signatures, lexical
    visibility, block kinds, phase, operand types and import resolution require
    the surrounding graph. The verifier checks those properties before the
    first transformation. A bare graph carries no authorization to emit.
+   The size of a table follows its population. An external sum number is a
+   lookup key. Its physical slot comes from the declaration inventory.
 3. **Demand.** The verifier follows operand dependencies at each binding and
    exit, stopping at already established results. It checks integer divisors
    and finite conversions there. Narrowing a nonzero 256 to a byte gives zero.
@@ -60,7 +85,10 @@ current definitions and imports.
    retains and releases. [Credit checking](compiler/uop/src/UOp/Pass/ExpandReuse.idr)
    checks reads, ownership transfers and the backing of retained loans. A
    shallow reset names the actual projections receiving the field credits.
-   Aliases of a field cannot each claim its one credit. Tail recursion modulo
+   Aliases of a field cannot each claim its one credit. Reuse of a different
+   constructor requires evidence that the fresh allocation was retired
+   before publication. Matching allocation sizes alone prove only capacity.
+   Tail recursion modulo
    constructors [tracks unfinished destinations](compiler/uop/src/UOp/Pass/Destination.idr).
 6. **Stack.** Non-tail cycles use [typed frame layouts](compiler/uop/src/UOp/Pass/FrameTransform.idr)
    and [activation records](compiler/uop/src/UOp/Pass/FrameCredits.idr) that
@@ -72,12 +100,56 @@ current definitions and imports.
    belongs to the whole link because importing another unit can change a
    caller's frame.
 
+## What an edit has to recheck
+
+[Constructor dispatch](compiler/uop/src/UOp/Pass/Transition.idr) can
+remove an unreachable arm and compact the remaining graph when the switch
+is the only reader of its selector. An expression such as `10 / tag` in
+the default arm can depend on the switch sending zero elsewhere. Even if
+every caller supplies tag one, splicing the default arm would erase that
+local evidence.
+
+The local argument numbers can change, so the verifier compares the ordered types
+and ownership modes at the two roots. The function keeps its name and
+return type. This preserves the module's call table.
+
+That pass and [memory expansion](compiler/uop/src/UOp/Pass/ExpandReuse.idr)
+produce the same [ordered edit evidence](compiler/uop/src/UOp/Arena.idr).
+Every replacement appears in the remaining work in source order.
+A retained row carries the original graph and the facts required by
+the consumer. Memory expansion also needs evidence that a retained
+graph has no shallow field transfer that would change the accounting.
+The erased `residual` proof establishes the same first refusal as a full
+scan given the earlier successful check. A changed signature, phase or
+import set requires a new admission.
+
+The [inliner](compiler/uop/src/UOp/Pass/InlineClone.idr) visits a snapshot
+of the original calls. Removing one use of a popular argument used to
+scan every other reader. A sweep now retires a call by setting one bit.
+Original reader occurrences have keys below the initial extent. New
+occurrences have keys at or above it. If a new call occupies the old
+number, retiring the original leaves the new one visible. Two operands
+of the same call still count as two reads. The edit rewrites their
+common instruction once. The erased `retireRows` law relates retirement
+to removing those occurrences from the live sequence. It assumes the
+bitmap and table implement their specified lookups.
+
+When a [region rename](compiler/uop/src/UOp/Pass/InlineGraph.idr) can
+fail, the traversal carries its result constructor directly. A failed
+step stops the traversal. Success runs the constructor once on the
+accumulated rows. The erased visitation proof relates both exits to the
+actual sequence of state operations. A search for a unique recursive
+statement needs only its position and definition. It can reject a second
+occurrence as soon as it sees one.
+
 ## Parallel execution and foreign calls
 
-[Worker admission](compiler/uop/src/UOp/Pass/Ordered.idr) starts from a map
-equation with a real invocation. The route to the final worker is tied to the
-selected module, layouts and lowering run. A surviving private function name
-alone cannot establish that it still implements the caller's computation.
+[Worker admission](compiler/uop/src/UOp/Pass/Ordered.idr) starts from the
+argument and result flow of a map, search or addressed call. The route to
+the final worker is tied to the selected module, layouts and lowering run.
+For example, an empty search can return the advanced index or a supplied
+limit. Both have the same type. The source equation fixes which one the
+emitter must use, even if the function table has been renumbered.
 
 For an [ordered list map](runtime/rust/shard/ordered.rs), the owner builds
 the result spine before publication. Workers fill disjoint intervals. After
@@ -85,6 +157,24 @@ the writers finish, the owner adopts the linked result in source order.
 Preallocation prevents a later result from holding the only storage an
 earlier result needs. Completed intervals suffice for an admitted total
 map. There is no need for a separate success bit per element.
+
+The compiler itself maps over functions to count properties of their
+instructions. The [counting proof](compiler/uop/src/UOp/Pass/Loan.idr)
+ties each counter to a zero seed and at most one increment per visited
+cell. Distinct aligned cells on a finite spine bound the count. The private
+worker takes just the input and a reserved result address. It can advance
+a tagged immediate by adding two and omit the old counter's release.
+The ordinary function still accepts arbitrary initial values.
+
+A search needs only the first rejected position. A direct cursor can
+stop without indexing the suffix. For a split search, each interval
+reports the successor of its first rejected index, or the successor of
+the full length. Zero signals a missing or invalid report and survives
+the minimum reduction. Every claim must retire. After the drain the owner
+checks for zero, distinguishes a hit from exhaustion and applies the
+relative displacement to the original arbitrary-precision base. Only
+physical offsets are machine sized. A pure join must leave unrelated
+reactor actions at the same source observation point.
 
 A child finishing, an external loan returning and a runtime scope becoming
 reclaimable are separate events. Joining children waits for the children.
@@ -100,6 +190,14 @@ adapter must also distinguish driver errors. An error code on its own cannot
 prove that a caller acquired or retired a ticket.
 
 ## Backends and evidence
+
+An [initialized product array](compiler/uop/src/UOp/Pass/SoAUnboxPlan.idr)
+can become a set of scalar columns when every access and update resolves
+to those columns. The first allocation must still reject an oversized
+shape before the initializer runs. A change in header or element width
+can change the largest representable count. When the limits differ, the
+compiler either establishes a bound on the original dimensions or keeps
+the original array.
 
 The array plan keeps the source arithmetic contract, backing identity, access
 spans and launch shape. An empty tensor may require no work. Eleven rows of
@@ -121,5 +219,5 @@ It cannot establish correctness for every accepted source program.
 | [Switch](compiler/uop/src/UOp/Switch.idr) | `once`, `complete`, `noExtra` and `everyArrival` connect the actual grouping algorithm to dispatch. | The producer uses mathematical keys. Admission and backend encoding must agree on their widths. |
 | [Perceus](compiler/uop/src/UOp/Pass/Perceus.idr), [reuse](compiler/uop/src/UOp/Pass/ExpandReuse.idr) | Path separation, projection grants and the remaining-credit arithmetic for dispatch. | The control history, layout and physical activation must match the actual execution. |
 | [Ordered](compiler/uop/src/UOp/Pass/Ordered.idr), [loan](compiler/uop/src/UOp/Pass/Loan.idr) | Recognized equations and eligible worker bodies carry evidence indexed by their input or final code. | Pass semantics, the native ABI and worker memory ordering still require independent validation. |
-| [Concurrency](libs/idris-concurrency/Concurrent/Proof.idr) | Interval coverage, ticket retirement, receipt codes and the direct-child relation. | The receipt theorem starts with an acquired receipt. These are models of the protocol. They assume the Rust implementation obeys it. |
+| [Concurrency](libs/idris-concurrency/Concurrent/Proof.idr) | Interval coverage, ticket retirement, first rejection under arbitrary return order, receipt codes and the direct-child relation. | A well-formed result word alone cannot establish that the worker evaluated its predicate. The retirement theorem requires the actual worker steps, complete coverage and a drain. The Rust handoff and memory ordering remain implementation obligations. |
 | [LLVM](compiler/uop/src/UOp/Emit/LLVM/PieceLayout.idr) | Projecting an exit to the driver's return classification preserves the transfer decision. | Native stack bounds also depend on target calling conventions, complete frame measurements, linker behavior and runtime stack accounting. |

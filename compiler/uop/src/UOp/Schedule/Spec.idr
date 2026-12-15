@@ -206,12 +206,15 @@ hwProfileFor hid = profileFor (hwTargetOf hid) hid
 
 ||| Targets without a dedicated cost model share the backend's estimates.
 public export
+profileId : HwTarget -> HwId
+profileId t = case t.backend of
+  BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
+  BackendPTX   => HwPtxSm86
+  BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
+
+public export
 hwProfileForTarget : HwTarget -> HwProfile
-hwProfileForTarget t =
-  profileFor t $ case t.backend of
-    BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
-    BackendPTX   => HwPtxSm86
-    BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
+hwProfileForTarget t = profileFor t (profileId t)
 
 public export
 tyElemBytes : Ty -> Nat

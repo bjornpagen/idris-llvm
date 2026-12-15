@@ -6,6 +6,7 @@ module UOp.Pass.DefuncCollect
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -74,17 +75,141 @@ record FamilyRow where
   nextTag : Nat
   calls : Nat
 
-collectFn : STTable s FamilyRow -> (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
-collectFn families (i, fg) =
-  if not (any (\n => n.op == OpApply || isJust (target n)) fg.nodes)
+-- A selector removes only projections of a concrete value. Every
+-- argument following its receiver must reach the application unchanged,
+-- with the original ownership mode and in its original position.
+record Projection where
+  constructor Select
+  sid, cid, slot : Nat
+
+record Application where
+  constructor ForceAt
+  family : Nat
+  path : List Projection
+
+selector : Slots ClosSig -> FnGraph -> Maybe (String, Application)
+selector signatures g = do
+  [root] <- pure g.regions | _ => Nothing
+  receiver :: params <- pure root.args | [] => Nothing
+  _ <- guard (receiver.argMode == Owned && null root.decls)
+  applied :: fields <- pure (reverse root.stmts) | [] => Nothing
+  done <- lookupNode root.term g.nodes
+  _ <- guard (done.instr == InstReturn && done.src == [applied])
+  call <- lookupNode applied g.nodes
+  _ <- guard (call.instr == InstApply)
+  fn :: args <- pure call.src | [] => Nothing
+  _ <- guard (args == map argId params)
+  (ty, path) <- follow receiver.argId receiver.argTy fn fields []
+  TClosure family <- pure ty | _ => Nothing
+  sig <- slotAt family signatures
+  _ <- guard (sig.argParams == map argSpec params && sig.resTy == g.retTy)
+  pure (g.fnName, ForceAt family path)
+  where
+    follow : UOpId -> Ty -> UOpId -> List UOpId -> List Projection -> Maybe (Ty, List Projection)
+    follow origin ty u [] path = do
+      _ <- guard (u == origin)
+      pure (ty, path)
+    follow origin ty u (v :: rest) path = do
+      _ <- guard (u == v)
+      field <- lookupNode v g.nodes
+      (InstField sid cid i, [parent]) <- pure (field.instr, field.src) | _ => Nothing
+      follow origin (if null path then field.ty else ty) parent rest (Select sid cid i :: path)
+
+-- Use the surviving fields of the lifted body, in dispatcher order.
+-- Sharing a token or a promised exclusive formal would first require
+-- retiring the closure and every other path to it.
+repeatable : List (Ty, OwnershipMode) -> List UOpId -> Bool
+repeatable [] [] = True
+repeatable ((t,m) :: ps) (_ :: xs) =
+  m /= Unique && not (isStrictlyLinearTy t) && repeatable ps xs
+repeatable _ _ = False
+
+data Environment : Type where
+  Ready : (site : LambdaSite) -> (xs : List UOpId) ->
+          (0 share : repeatable site.capParams xs = True) -> Environment
+
+environment : (site : LambdaSite) -> (xs : List UOpId) -> Maybe Environment
+environment site xs with (repeatable site.capParams xs) proof ok
+  _ | True = Just (Ready site xs ok)
+  _ | False = Nothing
+
+-- A returned closure exposes only captures supplied by the caller.
+-- Keep the producing call at its original point. In particular, nothing
+-- inside that call is cloned or moved ahead of argument formation.
+record Returned where
+  constructor Returning
+  params : List UOpId
+  value : UOpId
+  cells : SM.SortedMap UOpId (Nat, Nat, Slots UOpId)
+  lambdas : SM.SortedMap UOpId Environment
+
+summary : FnGraph -> SM.SortedMap UOpId Environment -> Maybe Returned
+summary g ready = do
+  _ <- guard (not (null ready))
+  root <- fastRootRegion g
+  end <- lookupNode root.term g.nodes
+  _ <- guard (end.instr == InstReturn &&
+         all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args)
+  [v] <- pure end.src | _ => Nothing
+  let collect : SM.SortedMap UOpId (Nat, Nat, Slots UOpId) -> UOpNode ->
+                SM.SortedMap UOpId (Nat, Nat, Slots UOpId)
+      collect = \m, n => case n.instr of
+        InstCon s c FreshCell => if n.home == g.root
+          then SM.insert n.nodeId (s, c, slotsOf n.src) m else m
+        _ => m
+      cells = foldl collect SM.empty g.nodes
+  _ <- guard (isJust (SM.lookup v ready) || isJust (SM.lookup v cells))
+  pure (Returning root.params v cells ready)
+
+returned : Returned -> List UOpId -> List Projection -> Maybe Environment
+returned row args path = do
+  v <- foldlM select row.value path
+  Ready site captures _ <- SM.lookup v row.lambdas
+  let inputs = SM.fromList (zip row.params args)
+  xs <- traverse (\u => SM.lookup u inputs) captures
+  environment site xs
+  where
+    select : UOpId -> Projection -> Maybe UOpId
+    select u p = do
+      (s, c, xs) <- SM.lookup u row.cells
+      _ <- guard (p.sid == s && p.cid == c)
+      slotAt p.slot xs
+
+-- Resolve projections before a dispatcher conflates all values of one
+-- signature. No path may cross an unknown call, a read or a join.
+formed : SM.SortedMap String Returned -> SM.SortedMap UOpId Environment -> STTable s Definition ->
+         Nat -> UOpId -> List Projection -> ST s (Maybe Environment)
+formed makers ready defs 0 _ _ = pure Nothing
+formed makers ready defs (S fuel) u path = do
+  Just (Result n) <- lookupST defs u | _ => pure Nothing
+  case (n.instr, n.src, path) of
+    (InstLambda {}, _, []) => pure (SM.lookup u ready)
+    (InstCall name, xs, _) => pure (SM.lookup name makers >>= \row => returned row xs path)
+    (InstField s c i, [v], _) => formed makers ready defs fuel v (Select s c i :: path)
+    (InstCon s c FreshCell, xs, Select sid cid slot :: rest) => do
+      let True = s == sid && c == cid | False => pure Nothing
+      let (_, Just v) = selectInput slot xs | (_, Nothing) => pure Nothing
+      formed makers ready defs fuel v rest
+    _ => pure Nothing
+
+liftedNameFor : Nat -> UOpId -> String
+liftedNameFor i u = "__idris_lam_" ++ show i ++ "_" ++ show u
+
+collectFn : STTable s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
+            STRef s (SM.SortedMap String Returned) ->
+            (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
+collectFn families environments makers (i, fg) =
+  if not (any (isJust . target) fg.nodes)
     then pure (Right fg)
     else do
       regions <- loadRgnTblST fg.regions
       live <- liveCaptures fg regions
-      defs <- definitionTableST fg
-      let limit = length fg.regions
-      Right nodes <- mapCheckedST (collect regions limit live defs) fg.nodes
+      entries <- newSTRef SM.empty
+      Right nodes <- mapCheckedST (collect regions (length fg.regions) live entries) fg.nodes
         | Left err => pure (Left err)
+      ready <- readSTRef entries
+      unlessST (null ready) (insertST environments i ready)
+      whenJustST (summary fg ready) (\row => modifySTRef makers (SM.insert fg.fnName row))
       case live of
         Nothing => pure (Right (withGraphNodes nodes fg))
         Just _ => do
@@ -93,8 +218,8 @@ collectFn families (i, fg) =
           pure (Right (withGraphBody nodes rs fg))
   where
     collect : STTable s RegionNode -> Nat -> Maybe (STWorklist s VisitOnce) ->
-              STTable s Definition -> UOpNode -> ST s (Either DefuncError UOpNode)
-    collect regions limit live defs nd =
+              STRef s (SM.SortedMap UOpId Environment) -> UOpNode -> ST s (Either DefuncError UOpNode)
+    collect regions limit live entries nd =
       let bad : String -> ST s (Either DefuncError UOpNode)
           bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
       case nd.instr of
@@ -104,23 +229,62 @@ collectFn families (i, fg) =
             | _ => bad "lost lambda capture slots"
           Just depth <- regionDepthST limit regions fg.root r
             | _ => bad "lambda body has no path to the root"
-          let name = "__idris_lam_" ++ show i ++ "_" ++ show nd.nodeId
+          let name = liftedNameFor i nd.nodeId
               site = MkLambdaSite i cid depth row.nextTag nd.nodeId r name (map argSpec ps)
+          whenJustST (environment site out.src) (\env => modifySTRef entries (SM.insert nd.nodeId env))
           insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
           pure (Right out)
         InstMemoDelay _ r => do
           Just (out, _) <- project regions live nd r 0 | _ => bad "lost delay capture slots"
           pure (Right out)
-        -- Resolve the family before moving the body or replacing its
-        -- producer by a constructor. The admitted apply fixes all types.
+        _ => pure (Right nd)
+
+-- Inventory order need not dominate use order. Project every environment
+-- before resolving a forward reference, including within a lifted body.
+resolveFn : SM.SortedMap String Application -> SM.SortedMap String Returned ->
+            STTable s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
+            (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
+resolveFn consumers makers families environments (i, fg) =
+  if not (any relevant fg.nodes) then pure (Right fg) else do
+    ready <- lookupST environments i
+    defs <- definitionTableST fg
+    Right nodes <- mapCheckedST (call (fromMaybe SM.empty ready) defs (length fg.nodes)) fg.nodes
+      | Left err => pure (Left err)
+    pure (Right (withGraphNodes nodes fg))
+  where
+    relevant : UOpNode -> Bool
+    relevant n = n.op == OpApply || isJust (directCallee n >>= \f => SM.lookup f consumers)
+
+    enter : SM.SortedMap UOpId Environment -> STTable s Definition -> Nat -> UOpNode ->
+            UOpId -> List UOpId -> Application -> ST s (Maybe UOpNode)
+    enter ready defs depth nd u args app = do
+      Just (Ready site captures _) <- formed makers ready defs depth u app.path | Nothing => pure Nothing
+      let True = site.closId == app.family | False => pure Nothing
+      let name = site.liftedName
+          inputs = args ++ captures
+      pure (Just (case nd.instr of
+        InstApply => (mkStmtNode nd.nodeId nd.ty nd.home inputs (InstCall name)).node
+        _ => retargetCall nd name inputs))
+
+    call : SM.SortedMap UOpId Environment -> STTable s Definition -> Nat -> UOpNode ->
+           ST s (Either DefuncError UOpNode)
+    call ready defs depth nd =
+      let bad : String -> ST s (Either DefuncError UOpNode)
+          bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
+      case nd.instr of
         InstApply => do
-          let u :: _ = nd.src | [] => bad "has no closure operand"
+          let u :: args = nd.src | [] => bad "has no closure operand"
           Just value <- lookupST defs u | _ => bad ("lost operand v" ++ show u)
           let TClosure cid = defTy value | _ => bad "lost closure type"
           Just row <- lookupST families cid | _ => pure (Left (InvalidFamily cid "undeclared application"))
+          Nothing <- enter ready defs depth nd u args (ForceAt cid []) | Just hit => pure (Right hit)
           insertST families cid ({ calls $= S } row)
           pure (Right (rewriteApplyToCall row.family.dispatchName nd))
-        _ => pure (Right nd)
+        _ => case (directCallee nd, nd.src) of
+          (Just callee, u :: args) => case SM.lookup callee consumers of
+            Just entry => map (Right . fromMaybe nd) (enter ready defs depth nd u args entry)
+            Nothing => pure (Right nd)
+          _ => pure (Right nd)
 
 export
 collectPlan : UIRModule -> ST s (Either DefuncError (List FnGraph, List (ResolvedFamily, Nat)))
@@ -130,7 +294,14 @@ collectPlan m = do
   forEachST (indexFrom 0 m.closures) (\(cid, sig) => do
     let fam = MkResolvedFamily cid (start + cid) (dispatchNameFor cid) sig []
     insertST families cid (Row fam 0 0))
-  Right originals <- mapCheckedST (collectFn families) (indexFrom 0 m.fns)
+  let sigs = slotsOf m.closures
+      consumers = SM.fromList (mapMaybe (selector sigs) m.fns)
+  environments <- newSTTable (length m.fns)
+  makers <- newSTRef SM.empty
+  Right prepared <- mapCheckedST (collectFn families environments makers) (indexFrom 0 m.fns)
+    | Left e => pure (Left e)
+  shapes <- readSTRef makers
+  Right originals <- mapCheckedST (resolveFn consumers shapes families environments) (indexFrom 0 prepared)
     | Left e => pure (Left e)
   rows <- valuesNatMap families
   pure (Right (originals, map (\row => ({sites $= reverse} row.family, row.calls)) rows))

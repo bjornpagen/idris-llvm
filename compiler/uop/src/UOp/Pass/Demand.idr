@@ -145,7 +145,7 @@ uniqueSumArg _ = False
 
 export
 hasUniqueSumParam : FnGraph -> Bool
-hasUniqueSumParam g = maybe False (any uniqueSumArg) g.rootArgs
+hasUniqueSumParam g = any (any uniqueSumArg . (.args)) g.regions
 
 export
 soleConsumer : Demands -> String -> Bool
@@ -156,7 +156,55 @@ soleConsumer (Observed _ uses) name = case SM.lookup name uses of
 public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
-                      isMapRoot f.fnName || isAtRoot f.fnName || isGpuKernelFn f
+                      isAtRoot f.fnName || isGpuKernelFn f
+
+-- Preserve the predicate call until its operand flow can be checked.
+-- A traversal may still have a separate terminal switch before closure
+-- lowering. Its signature alone never authorizes worker execution.
+export
+searchCandidate : FnGraph -> Bool
+searchCandidate f = case f.retTy of
+  TBig => case f.params of
+    [(TBig, _), (TSum _, _)] => step
+    [_, (TBig, _), (TSum _, _)] => step
+    [_, (TBig, _), (TBig, _), (TSum _, _)] => step
+    _ => False
+  _ => False
+  where
+    step : Bool
+    step = case fastRootRegion f of
+      Just root => case root.stmts of
+        [_] => any (\n => (n.op == OpCall || n.op == OpApply) && n.ty == TBool) f.nodes &&
+               any (\n => n.op == OpTailCall) f.nodes
+        _ => False
+      _ => False
+
+-- Preserve a single recursion through the two fields of a cons. Other
+-- recursion, including accumulators, remains available for contraction.
+export
+mapCandidate : FnGraph -> Bool
+mapCandidate f = case f.retTy of
+  TSum _ => case f.params of
+    [(TSum _, _)] => builds
+    [_, (TSum _, _)] => builds
+    _ => False
+  _ => False
+  where
+    self : UOpNode -> Bool
+    self n = case n.instr of
+      InstCall name => name == f.fnName
+      _ => False
+
+    builds : Bool
+    builds = case f.regions of
+      [_,_,_] => any self f.nodes && any (\r => case r.stmts of
+                  [_,_,_,_,_] => True
+                  _ => False) f.regions
+      _ => False
+
+export
+placementCandidate : FnGraph -> Bool
+placementCandidate f = isAtRoot f.fnName || searchCandidate f || mapCandidate f
 
 -- Every decision uses names, never node ids that compaction could renumber.
 -- Recompute after topology changes. A retained interface can never become
@@ -186,15 +234,18 @@ observeCalls m =
 
     visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
     visit (found, acc) f =
-      let next = if exposedRoot m.entryName f then pin f.fnName acc else acc
+      let scheduled = placementCandidate f
+          next = if exposedRoot m.entryName f then pin f.fnName acc
+                 else if scheduled then use f.fnName (Seen 0 Retained True) acc else acc
           -- A closed dispatcher's call is explicit. Only after inference
           -- and leaf verification can it become a placement.
-          fixed = if isMapRoot f.fnName || isAtRoot f.fnName then foldl pinDispatch next f.nodes else next
+          fixed = if scheduled then foldl pinDispatch next f.nodes else next
       in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) fixed f.nodes)
       where
         pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
         pinDispatch acc nd = case nd.instr of
-          InstCall name => use name (Seen 0 Retained True) acc
+          InstCall name => if f.retTy == TBig && nd.ty /= TBool then acc
+                             else use name (Seen 0 Retained True) acc
           InstTailCall name => use name (Seen 0 Retained True) acc
           _ => acc
 
@@ -209,9 +260,14 @@ scalarWrapper (sid, [[t]]) = case t of
   _        => Nothing
 scalarWrapper _ = Nothing
 
+-- Only candidates occupy storage. Analysis can remove entries, and
+-- rewriting reads the same final selection for every signature and use.
+Wrappers : Type
+Wrappers = SM.SortedMap Nat Ty
+
 mutual
-  checkWrapperTyST : STTable s Ty -> Bool -> Ty -> ST s ()
-  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (deleteST tbl sid)
+  checkWrapperTyST : STRef s Wrappers -> Bool -> Ty -> ST s ()
+  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (modifySTRef tbl (SM.delete sid))
   checkWrapperTyST tbl _ (TProd ts) = excludeStoredST tbl ts
   checkWrapperTyST tbl _ (TArray _ t) = checkWrapperTyST tbl False t
   checkWrapperTyST tbl _ (TLArray _ t) = checkWrapperTyST tbl False t
@@ -222,13 +278,13 @@ mutual
   checkWrapperTyST tbl _ (TVec _ t) = checkWrapperTyST tbl False t
   checkWrapperTyST _ _ _ = pure ()
 
-  excludeStoredST : STTable s Ty -> List Ty -> ST s ()
+  excludeStoredST : STRef s Wrappers -> List Ty -> ST s ()
   excludeStoredST _ [] = pure ()
   excludeStoredST tbl (t :: ts) = checkWrapperTyST tbl False t >> excludeStoredST tbl ts
 
 -- Calls transport a wrapper in either direction. Only construction and the
 -- matching projection introduce or inspect it. Other operations retain the box.
-checkWrapperUsesST : STTable s Ty -> Demands -> FnGraph -> ST s ()
+checkWrapperUsesST : STRef s Wrappers -> Demands -> FnGraph -> ST s ()
 checkWrapperUsesST tbl demands fg = do
   let internal = privateBoundary demands fg.fnName
   checkWrapperTyST tbl internal fg.retTy
@@ -246,40 +302,37 @@ checkWrapperUsesST tbl demands fg = do
     checkWrapperTyST tbl produces nd.ty
     unlessST consumes (forEachST nd.src (\u => do
       Just src <- lookupST defs u | Nothing => pure ()
-      case defTy src of TSum sid => deleteST tbl sid; _ => pure ())))
+      case defTy src of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ())))
 
-scalarTyST : STTable s Ty -> Ty -> ST s Ty
-scalarTyST tbl t@(TSum sid) = map (fromMaybe t) (lookupST tbl sid)
-scalarTyST _ t = pure t
+scalarTy : Wrappers -> Ty -> Ty
+scalarTy tbl t@(TSum sid) = fromMaybe t (SM.lookup sid tbl)
+scalarTy _ t = t
 
-unboxFnST : STTable s Ty -> FnGraph -> ST s (Either String FnGraph)
+unboxFnST : Wrappers -> FnGraph -> ST s (Either String FnGraph)
 unboxFnST tbl fg = do
-  ret <- scalarTyST tbl fg.retTy
-  rs <- mapListST (\r => ifST (r.rgnId /= fg.root) (pure r) (do
-    ps <- mapListST (\a => do t <- scalarTyST tbl a.argTy; pure ({ argTy := t } a)) r.args
-    pure ({ args := ps } r))) fg.regions
-  let typed = { retTy := ret, regions := rs } fg
-  uses <- anyListST (\nd => case (nd.instr, nd.ty) of
-    (InstField sid 0 0, _) => containsST tbl sid
-    (_, TSum sid) => containsST tbl sid
-    _ => pure False) fg.nodes
+  let selected = \sid => isJust (SM.lookup sid tbl)
+      narrow : RegionNode -> RegionNode
+      narrow r = if r.rgnId /= fg.root then r
+                   else { args $= map (\a => { argTy $= scalarTy tbl } a) } r
+      typed = { retTy $= scalarTy tbl, regions $= map narrow } fg
+      uses = any (\nd => case (nd.instr, nd.ty) of
+        (InstField sid 0 0, _) => selected sid
+        (_, TSum sid) => selected sid
+        _ => False) fg.nodes
   ifST (not uses) (pure (Right typed)) (do
     let cap = definitionCapacity fg
     subst <- newSTTable cap
     removed <- newSTBitSet cap
     let alias : Nat -> UOpId -> UOpId -> ST s ()
-        alias sid u x = do
-          selected <- containsST tbl sid
-          whenST selected (insertST subst u x >> setBitST removed u)
+        alias sid u x = whenST (selected sid) (insertST subst u x >> setBitST removed u)
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
       (InstCon sid 0 FreshCell, [x])   => alias sid nd.nodeId x
       (InstField sid 0 0, [x]) => alias sid nd.nodeId x
       _ => pure ())
     empty <- isEmptyST removed
     nds <- mapListST (\nd => do
-      ty <- scalarTyST tbl nd.ty
       ss <- ifST empty (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src)
-      pure (withNodeTyAndSrc ty nd ss)) fg.nodes
+      pure (withNodeTyAndSrc (scalarTy tbl nd.ty) nd ss)) fg.nodes
     let out = { nodes := nds } typed
     ifST empty (pure (Right out)) (do
       keepRegions <- newSTBitSet (regionCapacity fg)
@@ -294,14 +347,13 @@ discoverDemands m =
   case mapMaybe scalarWrapper m.sums of
     [] => Right d
     candidates => runST (\s => do
-      tbl <- newSTTable {s} (length candidates)
-      forEachST candidates (\(sid, t) => insertST tbl sid t)
+      tbl <- newSTRef {s} (SM.fromList candidates)
       forEachST m.sums (\(_, cs) => forEachST cs (excludeStoredST tbl))
       forEachST m.fns (checkWrapperUsesST tbl d)
-      active <- anyListST (\(sid, _) => containsST tbl sid) candidates
-      ifST active (go tbl d [] m.fns) (pure (Right d)))
+      active <- readSTRef tbl
+      ifST (null active) (pure (Right d)) (go active d [] m.fns))
   where
-    go : STTable s Ty -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
+    go : Wrappers -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
     go _ (Observed mod uses) acc [] = pure (Right (Observed ({ fns := reverse acc } mod) uses))
     go tbl d acc (fg :: rest) = do
       Right fg' <- unboxFnST tbl fg | Left err => pure (Left err)

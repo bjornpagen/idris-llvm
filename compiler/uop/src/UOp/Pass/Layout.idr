@@ -7,8 +7,11 @@
 module UOp.Pass.Layout
 
 import Array
+import Concurrent.Parallel
+import Data.DPair
 import Data.List
 import Data.Nat
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Bits
 import UOp.Op
@@ -47,6 +50,48 @@ denseFromKeyed keyOf xs =
         _ <- forEachST xs (\x => writeSTArrayNat a (keyOf x) (Just x))
         freezeSTArray a)
   in MkDenseIndex arr
+
+-- Sum names are external identities. Only their declaration positions
+-- bound storage. Names in the first n positions use a direct lookup,
+-- and every other name occupies one entry in the ordered map.
+export
+data KeyIndex : Type -> Type where
+  Keys : {0 n : Nat} -> Vector n (Maybe a) -> SM.SortedMap Nat a -> KeyIndex a
+
+export
+lookupKey : Nat -> KeyIndex a -> Maybe a
+lookupKey k (Keys rows other) = case shape rows of
+  [<n] => case checkIndex n k of
+    Just i => index1 rows i
+    Nothing => SM.lookup k other
+
+-- The ordinal passed to project belongs to this declaration list, even
+-- when the external name is too large to be a machine array index.
+indexKeys : (xs : List a) -> (a -> Nat) ->
+            ((i : Nat) -> (0 inside : LT i (length xs)) -> a -> b) -> KeyIndex b
+indexKeys xs name project = runST (\s => do
+  let n = length xs
+  rows <- newSTArray {s} n (the (Maybe b) Nothing)
+  other <- newSTRef (the (SM.SortedMap Nat b) SM.empty)
+  let put : (i : Nat) -> (rest : List a) -> (0 fills : i + length rest = length xs) -> ST s ()
+      put _ [] _ = pure ()
+      put i (x :: rest) fills = do
+        let 0 next = trans (plusSuccRightSucc i (length rest)) fills
+        let k = name x
+            v = project i (replace {p = LTE (S i)} next (lteAddRight (S i))) x
+        if k < n then writeSTArrayNat rows k (Just v)
+                 else modifySTRef other (SM.insert k v)
+        put (S i) rest next
+  put 0 xs Refl
+  pure (Keys !(freezeSTArray rows) !(readSTRef other)))
+
+export
+keyIndex : (a -> Nat) -> List a -> KeyIndex a
+keyIndex name xs = indexKeys xs name (\_, _, x => x)
+
+export
+ranks : (a -> Nat) -> List a -> KeyIndex Nat
+ranks name xs = indexKeys xs name (\i, _, _ => i)
 
 -- Monomorphic total Red-Black string map (`StrMap`)
 -- Zero interface dictionary overhead, O(log N) lookup/insert.
@@ -119,15 +164,6 @@ maxPureAtomNiches = 4095
 public export
 maxCellPointerNiches : Nat
 maxCellPointerNiches = 256
-
--- Erased decidability (zero runtime unary proof allocation)
-
-||| Decidable predicate carrying an ERASED (`0`) witness so runtime decisions
-||| never allocate unary proof chains.
-public export
-data ErasedDec : Type -> Type where
-  EYes : (0 prf : p) -> ErasedDec p
-  ENo  : (0 contra : p -> Void) -> ErasedDec p
 
 public export
 decLTE : (m, n : Nat) -> ErasedDec (LTE m n)
@@ -657,15 +693,34 @@ record LayoutTable where
   constructor MkLayoutTable
   target : HwTarget
   sums   : List SumLayoutInfo
-  sumIdx : DenseIndex SumLayoutInfo
+  sumCount : Nat
+  0 covers : sumCount = length sums
+  sumIdx : KeyIndex (Subset Nat (\i => LT i sumCount))
+  bySlot : Vector sumCount SumLayoutInfo
 
 public export
 mkLayoutTable : HwTarget -> List SumLayoutInfo -> LayoutTable
-mkLayoutTable tgt sumList = MkLayoutTable tgt sumList (denseFromKeyed (.sumId) sumList)
+mkLayoutTable tgt xs =
+  MkLayoutTable tgt xs (length xs) Refl
+    (indexKeys xs (.sumId) (\i, inside, _ => Element i inside)) (Array.fromList xs)
+
+export
+sumPosition : Nat -> (tbl : LayoutTable) -> Maybe (Subset Nat (\i => LT i (sumCount tbl)))
+sumPosition sid tbl = lookupKey sid tbl.sumIdx
+
+export
+sumSlot : Nat -> LayoutTable -> Maybe Nat
+sumSlot sid tbl = map (\(Element i _) => i) (sumPosition sid tbl)
+
+export
+sumAtSlot : Nat -> LayoutTable -> Maybe SumLayoutInfo
+sumAtSlot i tbl = map (index1 tbl.bySlot) (checkIndex tbl.sumCount i)
 
 public export
 findSum : Nat -> LayoutTable -> Maybe SumLayoutInfo
-findSum sid tbl = denseLookup sid tbl.sumIdx
+findSum sid tbl = do
+  Element i inside <- sumPosition sid tbl
+  pure (index1 tbl.bySlot (natToFinLT i {prf = inside}))
 
 public export
 tySize : Ty -> Nat
@@ -997,8 +1052,8 @@ public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
   let classified = map (\(sid, cs) => (sid, classifySum cs, cs)) mod.sums
-      index = denseFromKeyed fst classified
-      reprLookup = \sid => map (fst . snd) (denseLookup sid index)
+      index = keyIndex fst classified
+      reprLookup = \sid => map (fst . snd) (lookupKey sid index)
       sumList    = map (\(sid, sr, cs) =>
                           let cls = buildCtorsWith reprLookup sr 0 cs
                           in case foldMaxBytes (initMaxAligned sr) cls of

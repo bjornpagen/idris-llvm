@@ -39,10 +39,35 @@ rtValOf (VRuntime u t) = Just (u, t)
 rtValOf (VRefined u t _) = Just (u, t)
 rtValOf _                = Nothing
 
+-- Inspect the residual head before closing its scope. A function
+-- supplies no constructor index. A constructor needs one simultaneous
+-- substitution, regardless of the number of captured arguments.
+public export
+residualData : ClosedTerm -> List a -> ClosedTerm
+residualData = view zero []
+  where
+    view : {0 vs : Scope} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> List a -> ClosedTerm
+    view sz env (Bind _ _ (Lam {}) sc) (_ :: xs) =
+      view (suc sz) (Erased EmptyFC Placeholder :: env) sc xs
+    view sz env tm [] = case getFn tm of
+      Ref _ (DataCon {}) _ => substs sz env (Core.Name.Scoped.embed tm)
+      _ => Erased EmptyFC Placeholder
+    view _ _ _ _ = Erased EmptyFC Placeholder
+
+-- A formed value retains its source through a pattern match, even if
+-- closed. Empty storage permits type substitution without converting
+-- any field that may still have to run when applied.
+public export
 staticValTerm : LocalVal -> ClosedTerm
 staticValTerm (VStatic tm)      = tm
+staticValTerm (VStaticCap tm []) = tm
+staticValTerm (VStaticCap tm caps) = residualData tm caps
 staticValTerm (VRefined _ _ tm) = tm
 staticValTerm _                 = Erased EmptyFC Placeholder
+
+total
+0 closedField : (source : ClosedTerm) -> staticValTerm (VStaticCap source []) = source
+closedField _ = Refl
 
 ||| Length- and scope-indexed lexical environment matching `Term vars`.
 public export
@@ -230,6 +255,7 @@ refineLocalEnv refs lenv = go 0 lenv
     go i (LCons v rest) =
       let v' = case (v, findRef i refs) of
                  (VStatic stm, Just (u, t)) => VRefined u t stm
+                 (VStaticCap stm [], Just (u, t)) => VRefined u t stm
                  (VErased,     Just (u, t)) => VRuntime u t
                  _                          => v
       in LCons v' (go (S i) rest)

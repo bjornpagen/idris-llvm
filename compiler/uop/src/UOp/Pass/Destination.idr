@@ -4,11 +4,13 @@
 ||| Its owner can move up a constructor chain before the next iteration.
 module UOp.Pass.Destination
 
+import Concurrent.Parallel
 import Data.Bits
 import Data.Fin
 import Data.List
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Linear.ST
@@ -289,18 +291,92 @@ inspect layouts entry sigs lifted fg = do
               _ => []
         Right (foldl (\acc, field => SS.insert (rn.term, field) acc) held payload)
 
-needs : FnGraph -> Bool
-needs g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions ||
-          any (\n => isHole n.ty || case n.instr of
-            InstCon _ _ (OpenFields _ _) => True
-            InstHole _ => True
-            _ => False) g.nodes
+-- A node can carry a destination in its result or manipulate one without
+-- returning it. An open constructor still owes a field to the caller.
+public export
+data Event = Release | Dispose | Shallow | Pending | Skip
+
+public export
+event : Ty -> Instruction -> Event
+event (THolePtr _) _ = Pending
+event _ (InstCon _ _ (OpenFields _ _)) = Pending
+event _ (InstHole _) = Pending
+event _ (InstReset ReleaseFields) = Release
+event _ (InstReset (TakeFields _ _)) = Shallow
+event _ (InstDrop DropFull) = Dispose
+event _ _ = Skip
+
+public export
+opens : Event -> Bool
+opens Pending = True
+opens _ = False
+
+public export
+0 Ordinary : UOpNode -> Type
+Ordinary n = opens (event n.ty n.instr) = False
+
+public export
+shallowReset : Event -> Bool
+shallowReset Shallow = True
+shallowReset _ = False
+
+public export
+takesFields : UOpNode -> Bool
+takesFields n = shallowReset (event n.ty n.instr)
+
+hasHoleBinder : FnGraph -> Bool
+hasHoleBinder g = isHole g.retTy || any (any (isHole . argTy) . args) g.regions
+
+0 NoDestination : FnGraph -> Type
+NoDestination g = (hasHoleBinder g = False, All (\n => Ordinary n) g.nodes)
+
+-- Only a shallow reset needs a tag. Keep its exact source order, even
+-- when a destination forces the full initialization check.
+public export
+record PendingChecks (0 g : FnGraph) where
+  constructor Surveyed
+  ordinaryRows : ErasedDec (All (\n => Ordinary n) g.nodes)
+  shallowResets : List UOpNode
+  0 exactResets : filter Destination.takesFields g.nodes = shallowResets
+
+export
+pendingChecks : (g : FnGraph) -> PendingChecks g
+pendingChecks g = go g.nodes [] id id Refl
+  where
+    go : (xs, acc : List UOpNode) ->
+         (0 build : All (\n => Ordinary n) xs -> All (\n => Ordinary n) g.nodes) ->
+         (0 skip : All (\n => Ordinary n) g.nodes -> All (\n => Ordinary n) xs) ->
+         (0 kept : filter Destination.takesFields g.nodes =
+                   reverseOnto (filter Destination.takesFields xs) acc) -> PendingChecks g
+    go [] acc build _ kept = Surveyed (EYes (build [])) (reverseOnto [] acc) kept
+    go (n :: rest) acc build skip kept with (event n.ty n.instr) proof tag
+      _ | Pending =
+        Surveyed (ENo (\all => case skip all of yes :: _ => absurd (trans (sym (cong opens tag)) yes)))
+                 (reverseOnto (filter Destination.takesFields rest) acc) kept
+      _ | Shallow = go rest (n :: acc) (\tail => build (cong opens tag :: tail))
+                          (\all => case skip all of _ :: tail => tail) kept
+      _ | Release = go rest acc (\tail => build (cong opens tag :: tail))
+                          (\all => case skip all of _ :: tail => tail) kept
+      _ | Dispose = go rest acc (\tail => build (cong opens tag :: tail))
+                          (\all => case skip all of _ :: tail => tail) kept
+      _ | Skip = go rest acc (\tail => build (cong opens tag :: tail))
+                       (\all => case skip all of _ :: tail => tail) kept
+
+checkedRows : (g : FnGraph) -> ErasedDec (All (\n => Ordinary n) g.nodes) -> ErasedDec (NoDestination g)
+checkedRows g rows with (hasHoleBinder g)
+  _ | True = ENo (\e => absurd (fst e))
+  _ | False = case rows of
+    EYes yes => EYes (Refl, yes)
+    ENo bad => ENo (\e => bad (snd e))
+
+destinationFree : (g : FnGraph) -> PendingChecks g -> ErasedDec (NoDestination g)
+destinationFree g facts = checkedRows g facts.ordinaryRows
 
 -- The credit checker can charge a take to the completed root only on
 -- this graph. A detached function cannot certify its incoming worker edges.
 export
 data Destinations : (0 g : FnGraph) -> Type where
-  Closed : (0 none : needs g = False) -> Destinations g
+  Closed : (0 none : NoDestination g) -> Destinations g
   Checked : (held : Payloads) -> (0 ok : inspect table entry sigs lifted g = Right held) -> Destinations g
 
 export
@@ -309,41 +385,80 @@ anchored (Closed _) _ _ = False
 anchored (Checked held _) t u = SS.contains (t.nodeId, u) held
 
 export
-relocated : LayoutTable -> Callees -> Handoff -> (g : FnGraph) ->
+relocated : LayoutTable -> Callees -> Handoff -> (g : FnGraph) -> PendingChecks g ->
             Either OwnershipError (Destinations g)
-relocated table sigs row g with (needs g) proof none
-  _ | False = Right (Closed none)
-  _ | True with (inspect table "" sigs (Just row) g) proof ok
+relocated table sigs row g facts with (destinationFree g facts)
+  _ | EYes evidence = Right (Closed evidence)
+  _ | ENo _ with (inspect table "" sigs (Just row) g) proof ok
     _ | Left err = Left err
     _ | Right held = Right (Checked held ok)
 
+initialGate : (g : FnGraph) -> ErasedDec (NoDestination g) ->
+          (Destinations g -> Either OwnershipError ()) -> Either OwnershipError ()
+initialGate g found check with (found)
+  _ | ENo _ = Left (ErrOwnershipInFunction g.fnName
+                    (ErrUnverifiedCredit g.root "destinations need a linked ownership check"))
+  _ | EYes evidence = case check (Closed evidence) of
+    Left err => Left (ErrOwnershipInFunction g.fnName err)
+    Right () => Right ()
+
 export
-standalone : (g : FnGraph) -> Either OwnershipError (Destinations g)
-standalone g with (needs g) proof none
-  _ | False = Right (Closed none)
-  _ | True = Left (ErrUnverifiedCredit g.root "destinations need a linked ownership check")
+initialRow : (g : FnGraph) -> (Destinations g -> Either OwnershipError ()) -> Either OwnershipError ()
+initialRow g check = initialGate g (destinationFree g (pendingChecks g)) check
+
+export
+measuredRow : (g : FnGraph) -> ErasedDec (All (\n => Ordinary n) g.nodes) ->
+              (Destinations g -> Either OwnershipError ()) -> Either OwnershipError ()
+measuredRow g rows check = initialGate g (checkedRows g rows) check
+
+0 unique : (p,q : a = b) -> p = q
+unique Refl Refl = Refl
+
+0 agreeRows : (p,q : All (\n => Ordinary n) xs) -> p = q
+agreeRows [] [] = Refl
+agreeRows (t :: a) (u :: b) = rewrite unique t u in rewrite agreeRows a b in Refl
+
+0 agree : (g : FnGraph) -> (l,r : ErasedDec (NoDestination g)) ->
+          (check : Destinations g -> Either OwnershipError ()) ->
+          initialGate g l check = initialGate g r check
+agree g (ENo _) (ENo _) check = Refl
+agree g (EYes x) (ENo no) _ = void (no x)
+agree g (ENo no) (EYes y) _ = void (no y)
+agree g (EYes (t,x)) (EYes (u,y)) check =
+  rewrite unique t u in rewrite agreeRows x y in Refl
+
+export
+0 measuredExactly : (g : FnGraph) -> (rows : ErasedDec (All (\n => Ordinary n) g.nodes)) ->
+                    (check : Destinations g -> Either OwnershipError ()) ->
+                    measuredRow g rows check = initialRow g check
+measuredExactly g rows check = agree g (checkedRows g rows) (destinationFree g (pendingChecks g)) check
+
+named : String -> Check a -> Either (String, OwnershipError) a
+named name (Left err) = Left (name, err)
+named _ (Right v) = Right v
+
+0 failedRow : {0 err : OwnershipError} -> the (Check ()) (Left err) = Right () -> Void
+failedRow Refl impossible
 
 -- Structural and operand typing come from the linked graph. Verify the
 -- residual linear protocol before any frame transformation hides edges.
 export
-verifyDestinations : {0 p : FnGraph -> Type} -> LayoutTable -> (m : UIRModule) ->
-                     LinkedProof ph imports m ->
-                     ((g : FnGraph) -> Destinations g -> Either OwnershipError (p g)) ->
-                     Either (String, OwnershipError) (All p m.fns)
-verifyDestinations layouts m linked check =
-  go (linkedSignatures linked) m.fns
-  where
-    verify : Callees -> (g : FnGraph) -> Check (p g)
-    verify sigs g with (needs g) proof none
-      _ | False = check g (Closed none)
-      _ | True with (inspect layouts m.entryName sigs Nothing g) proof ok
-        _ | Left err = Left err
-        _ | Right held = check g (Checked held ok)
+linkedRow : LayoutTable -> String -> Callees -> (g : FnGraph) -> PendingChecks g ->
+            (Destinations g -> Either OwnershipError a) -> Either (String, OwnershipError) a
+linkedRow layouts entry sigs g facts check with (destinationFree g facts)
+  _ | EYes evidence = named g.fnName (check (Closed evidence))
+  _ | ENo _ with (inspect layouts entry sigs Nothing g) proof ok
+    _ | Left err = Left (g.fnName, err)
+    _ | Right held = named g.fnName (check (Checked held ok))
 
-    go : Callees -> (gs : List FnGraph) ->
-         Either (String, OwnershipError) (All p gs)
-    go _ [] = Right []
-    go ws (g :: gs) = do
-      Right head <- pure (verify ws g) | Left err => Left (g.fnName, err)
-      rest <- go ws gs
-      Right (head :: rest)
+-- An early success already excludes open destinations. Reuse it only
+-- for the identical charge operation, on this exact function.
+export
+0 initialPaid : (layouts : LayoutTable) -> (entry : String) -> (sigs : Callees) ->
+                (g : FnGraph) -> (check : Destinations g -> Either OwnershipError ()) ->
+                initialRow g check = Right () -> linkedRow layouts entry sigs g (pendingChecks g) check = Right ()
+initialPaid layouts entry sigs g check paid with (destinationFree g (pendingChecks g))
+  _ | ENo _ = void (failedRow paid)
+  _ | EYes evidence with (check (Closed evidence))
+    _ | Left _ = void (failedRow paid)
+    _ | Right () = Refl

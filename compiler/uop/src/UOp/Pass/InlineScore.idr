@@ -17,7 +17,7 @@ import UOp.Types
 %default total
 
 public export
-data SwitchInput = OtherSwitch | TagOf Nat | ForwardTo Nat String
+data SwitchInput = OtherSwitch | TagOf Nat UOpId | ForwardTo Nat String
 
 public export
 record FnInlineInfo where
@@ -79,7 +79,7 @@ classifySwitch nm root fg (Just term) = do
       True <- pure (u == sc) | False => pure OtherSwitch
       Just candidate <- lookupST nm sc | Nothing => pure OtherSwitch
       let (_, [p], InstTag) = viewNode candidate | _ => pure OtherSwitch
-      pure (maybe OtherSwitch (TagOf . fst) (parameterAt root p))
+      pure (maybe OtherSwitch (\(k, _) => TagOf k p) (parameterAt root p))
     [] => do
       Just (k, _) <- pure (parameterAt root sc) | Nothing => pure OtherSwitch
       True <- pure (all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args)

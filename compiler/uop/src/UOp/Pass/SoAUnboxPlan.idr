@@ -11,6 +11,8 @@ import Linear.ST
 import UOp.Arena
 import UOp.Op
 import UOp.Types
+import UOp.Pass.ArraysFuse
+import UOp.Pass.Layout
 import UOp.Pass.STTables
 import public UOp.Pass.SoAUnboxTypes
 
@@ -26,14 +28,31 @@ data Inputs : Type where
 inputs : UOpNode -> Inputs
 inputs n = FromNode n.instr n.src (fixedArity n)
 
+-- Products have no zero-filled allocation. Both layouts take their
+-- coordinates and initial values from a checked builder.
+public export
+data Columns : Nat -> Type where
+  IndexedColumns : Columns rank
+  LinearColumns : Columns 1
+
+export
+columnTy : {rank : Nat} -> Columns rank -> Ty -> Ty
+columnTy IndexedColumns ty = TArray rank ty
+columnTy LinearColumns ty = TLArray 1 ty
+
 public export
 data ArrayKind : Type where
-  AKBuild : (rank : Nat) -> (body : RegionNode) -> (retVal : UOpId) -> (exts : List UOpId) ->
+  AKBuild : (rank : Nat) -> Columns rank -> RegionNode -> UOpId -> (exts : List UOpId) ->
             (0 exact : rank = length exts) -> ArrayKind
-  AKAlloc : (kind : AllocKind) -> UOpId -> {0 exact : allocArity kind = 1} -> ArrayKind
 
-public export isLinearKind : ArrayKind -> Bool
-isLinearKind (AKAlloc _ _) = True; isLinearKind _ = False
+isLinearKind : ArrayKind -> Bool
+isLinearKind (AKBuild _ LinearColumns _ _ _ _) = True
+isLinearKind (AKBuild _ IndexedColumns _ _ _ _) = False
+
+columnShape : (rank : Nat) -> Ty -> Maybe (Columns rank, Ty)
+columnShape 1 (TLArray 1 t) = Just (LinearColumns, t)
+columnShape n (TArray k t) = guard (n == k) $> (IndexedColumns, t)
+columnShape _ _ = Nothing
 
 public export
 record ViewInfo where
@@ -111,11 +130,6 @@ buildGraphIndexST fg = do
 
 -- 3. Candidate Discovery, Body Cleanliness & Escape Analysis
 
-isSoAAllocKind : AllocKind -> Bool
-isSoAAllocKind AllocHeapObject = True; isSoAAllocKind AllocHeapUncounted = True
-isSoAAllocKind AllocLocal = True; isSoAAllocKind AllocArena = True; isSoAAllocKind _ = False
-
-public export
 pathUsesOnlySums : List Nat -> FlatTree -> Bool
 pathUsesOnlySums []        _            = True
 pathUsesOnlySums (f :: fs) (FTSum _ ts) = maybe False (\(_, sub) => pathUsesOnlySums fs sub) (stepFieldList 0 f ts)
@@ -231,39 +245,44 @@ bodyNodeClean rootId termId bn =
     InstWhere => True
     _ => False)
 
+-- The first column must fail at the original extent before any body
+-- executes. If its header or stride admits a larger count, require a
+-- proven fit. A later column may never introduce a tighter limit.
+preservesExtentST : {rank : Nat} -> STGraphIndex s -> Columns rank -> Ty -> Ty ->
+                    List UOpId -> List SoAColumn -> ST s Bool
+preservesExtentST _ _ _ _ _ [] = pure False
+preservesExtentST gi layout arr el exts (c :: cs) = do
+  let original = allocationLimit (arrayHeaderBytes arr) (tySize el)
+      first = limit c
+      capacity = foldl (\n, col => min n (limit col)) original (c :: cs)
+  ifST (first == original && capacity == original) (pure True)
+       (fitsExtentsST (literalExtentST gi.nodeMap) capacity exts)
+  where
+    limit : SoAColumn -> Integer
+    limit col = allocationLimit (arrayHeaderBytes (columnTy layout col.scalarTy)) (tySize col.scalarTy)
+
 classifyRootCandidateST : List (Nat, List (List Ty)) -> STGraphIndex s -> UOpNode -> ST s (Maybe (ArrayKind, FlatProduct))
-classifyRootCandidateST sums gi nd = case (inputs nd, nd.ty) of
-  (FromNode (InstArrayBuild rank bodyR) exts exact, TArray rk elemTy) =>
-    ifST (rank /= rk) (pure Nothing) (case classifyFlatProduct sums elemTy of
-      Nothing => pure Nothing
-      Just fp => do
-        mBody <- lookupNatMap gi.rgnMap bodyR
-        case mBody of
-          Nothing => pure Nothing
-          Just bodyRn => do
-            kids <- lookupNatMapOr gi.childMap bodyR []
-            ifST (bodyRn.kind /= RgnArrayBody || bodyRn.parent /= Just nd.home || length bodyRn.args /= rank || not (isNil kids))
-              (pure Nothing)
-              (do mTerm <- lookupNatMap gi.nodeMap bodyRn.term
-                  case mTerm of
-                    Just termNd => case (termNd.instr, termNd.src) of
-                      (InstReturn, [retVal]) => do
-                        bNodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
-                        ifST (not (all (bodyNodeClean nd.nodeId bodyRn.term) bNodes)) (pure Nothing) (do
-                          ok <- allST (\col => canResolveBodyPathST gi bodyR (S gi.nodeCap) retVal col.fieldPath fp.tree) fp.columns
-                          pure (if ok then Just (AKBuild rank bodyRn retVal exts exact, fp) else Nothing))
-                      _ => pure Nothing
-                    Nothing => pure Nothing))
-  (FromNode (InstAlloc ak) [cntId] exact, TLArray 1 elemTy) =>
-    if not (isSoAAllocKind ak) then pure Nothing
-    else pure (map (\fp => (AKAlloc ak cntId {exact}, fp)) (classifyFlatProduct sums elemTy))
-  _ => pure Nothing
+classifyRootCandidateST sums gi nd = do
+  let FromNode (InstArrayBuild rank bodyR) exts exact = inputs nd | _ => pure Nothing
+  let Just (columns, ty) = columnShape rank nd.ty | _ => pure Nothing
+  let Just fp = classifyFlatProduct sums ty | _ => pure Nothing
+  True <- preservesExtentST gi columns nd.ty ty exts fp.columns | False => pure Nothing
+  Just body <- lookupNatMap gi.rgnMap bodyR | Nothing => pure Nothing
+  True <- pure (body.kind == RgnArrayBody && body.parent == Just nd.home && length body.args == rank)
+    | False => pure Nothing
+  [] <- lookupNatMapOr gi.childMap bodyR [] | _ => pure Nothing
+  Just term <- lookupNatMap gi.nodeMap body.term | Nothing => pure Nothing
+  let (InstReturn, [result]) = (term.instr, term.src) | _ => pure Nothing
+  nodes <- lookupNatMapOr gi.rgnNodesMap bodyR []
+  True <- pure (all (bodyNodeClean nd.nodeId body.term) nodes) | False => pure Nothing
+  let fits = \col => canResolveBodyPathST gi bodyR (S gi.nodeCap) result col.fieldPath fp.tree
+  ok <- allST fits fp.columns
+  pure (guard ok $> (AKBuild rank columns body result exts exact, fp))
 
 public export isRawFlatProductArrayNode : List (Nat, List (List Ty)) -> UOpNode -> Bool
-isRawFlatProductArrayNode sums nd = case (nd.instr, nd.ty) of
-  (InstArrayBuild _ _, TArray _ elemTy) => isJust (classifyFlatProduct sums elemTy)
-  (InstAlloc _, TLArray 1 elemTy)       => isJust (classifyFlatProduct sums elemTy)
-  _                                     => False
+isRawFlatProductArrayNode sums nd = case nd.instr of
+  InstArrayBuild rank _ => isJust (columnShape rank nd.ty >>= classifyFlatProduct sums . snd)
+  _ => False
 
 checkElemUsesST : STGraphIndex s -> UOpId -> FlatTree -> ST s (Maybe (List LeafProjection, List UOpId))
 checkElemUsesST gi elemId rootTree = do
@@ -292,7 +311,7 @@ checkElemUsesST gi elemId rootTree = do
                   _ => writeSTRef okRef False))
           pure True))
   ok <- readSTRef okRef; rem <- lenSTVec work
-  ifST (ok && rem == 0) (do lList <- toListSTVec ls; dList <- toListSTVec ds; pure (Just (lList, dList))) (pure Nothing)
+  ifST (ok && rem == 0 && !(lenSTVec ls) > 0) (do lList <- toListSTVec ls; dList <- toListSTVec ds; pure (Just (lList, dList))) (pure Nothing)
 
 checkCandidateST : STGraphIndex s -> UOpNode -> ArrayKind -> FlatProduct -> ST s (Maybe SoAPlan)
 checkCandidateST gi rootNd arrKind fp = do

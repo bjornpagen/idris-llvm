@@ -39,7 +39,6 @@ record OrigST (0 s : Type) where
   rmRgns     : STBitSet s
   zeroCap    : STBitSet s
 
-public export
 mkOrigST : FnGraph -> ST s (OrigST s)
 mkOrigST fg = do
   let nCap = definitionCapacity fg
@@ -54,6 +53,22 @@ mkOrigST fg = do
     modifyST br nd.home (\cur => Just (nd.nodeId :: fromMaybe [] cur)))
   rmN <- newSTBitSet nCap; rmR <- newSTBitSet rCap; zc <- newSTBitSet nCap
   pure (MkOrigST fg nt rt ct br (length fg.regions) rmN rmR zc)
+
+-- Both kinds of lift attach each creation site to its source ordinal.
+-- Nested sites share the same removal marks. Extraction still follows
+-- depth order, and a missing owner fails at the corresponding site.
+export
+liftSourcesST : (a -> LambdaSite) -> List a -> List (Nat, FnGraph) -> ST s (STTable s (OrigST s))
+liftSourcesST site sites indexed = do
+  let size = length indexed
+  owners <- newSTBitSet (max 1 size)
+  forEachST sites (\x => setBitST owners (site x).fnIdx)
+  sources <- newSTTable size
+  forEachST indexed (\(i, fg) => do
+    True <- testBitST owners i | False => pure ()
+    source <- mkOrigST fg
+    insertST sources i source)
+  pure sources
 
 -- Every region has one lexical parent. Marking detached regions during
 -- collection excludes both earlier nested lifts and duplicate visits.

@@ -164,8 +164,7 @@ mutual
 
       domain : Core (Either FrontErr ClosBinder)
       domain = if isErased rig then ok ErasedBinder else
-        bindL (lowerTypeTerm fc (substStaticEnv lenv domTm)) $ \argTy =>
-          ok (RuntimeBinder argTy (paramOwnership rig argTy))
+        map (uncurry RuntimeBinder) <$> lowerParameter fc rig (substStaticEnv lenv domTm)
 
       findUnionClos : List CtorInfo -> ClosBinder -> Core (Either FrontErr (Maybe (CtorInfo, ClosHandle)))
       findUnionClos [] _ = ok Nothing
@@ -233,6 +232,21 @@ mutual
                     "do not inspect quantity-0 arguments at runtime")
   lowerApp cb fc lenv (Ref rfc (DataCon tag ar) dn) args expTy b0 =
     lowerDataCon cb (if rfc == EmptyFC then fc else rfc) dn tag ar args lenv expTy b0
+  lowerApp cb fc lenv (Ref rfc (TyCon ar) tn) args expTy b0 = do
+    let loc = if rfc == EmptyFC then fc else rfc
+    name <- toFullNames tn
+    if length args < ar
+     then lowerPartialApp cb loc (TyCon ar) name ar args lenv expTy b0
+     else do
+      defs <- get Ctxt
+      Just decl <- lookupCtxtExact name defs.gamma
+        | Nothing => failE (refuse RefType loc ("unknown type constructor " ++ show name)
+                              "import the declaration of the type")
+      True <- pure (length args == ar)
+        | False => failE (refuse RefType loc ("too many arguments to " ++ show name) "check the type constructor arity")
+      bindL (partitionCallArgs loc ar decl.type args lenv) $ \(_, actuals, _) =>
+        bindL (lowerRtArgList cb loc actuals b0) $ \(_, b1) =>
+          let (u, b2) = emitConst CUnit b1 in coerceUnionVal loc u TUnit expTy b2
   lowerApp cb fc lenv (Ref rfc Func fn) args expTy b0 =
     lowerFuncApp cb fc rfc fn args lenv expTy b0
   lowerApp cb fc lenv (As _ _ _ pat) args expTy b0        = lowerApp cb fc lenv pat args expTy b0
@@ -333,7 +347,8 @@ mutual
   lowerExpr cb fc lenv tm@(App {}) expTy b0                = let (h, args) = unwindApp tm in lowerApp cb fc lenv h args expTy b0
   lowerExpr cb fc lenv (Ref rfc (DataCon tag ar) dn) e b   = lowerDataCon cb (if rfc == EmptyFC then fc else rfc) dn tag ar [] lenv e b
   lowerExpr cb fc lenv (Ref rfc Func fn) expTy b0          = lowerFuncApp cb fc rfc fn [] lenv expTy b0
-  lowerExpr _ fc _ (Ref _ (TyCon _) _) expTy b0            = let (u, b1) = emitConst CUnit b0 in coerceUnionVal fc u TUnit expTy b1
+  lowerExpr cb fc lenv tm@(Ref _ (TyCon _) _) expTy b0      = lowerApp cb fc lenv tm [] expTy b0
+  lowerExpr _ _ _ (Bind _ _ (Pi {}) _) TUnit b             = ok (emitConst CUnit b)
   lowerExpr _ fc lenv tm _ _ =
     failE (refuse RefUnsupported fc ("unsupported expression: " ++ show (substStaticEnv lenv tm))
              "stay within the strict monomorphic Idris 2 subset")

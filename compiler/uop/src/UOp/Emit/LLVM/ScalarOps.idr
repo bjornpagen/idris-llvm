@@ -459,8 +459,7 @@ emitCast fc nd srcVal = do
 public export emitField : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitField ctx nd cell = case nd.instr of
   InstField sid cid fidx => do
-    msi <- lookupSum ctx.mod sid
-    case msi >>= findCtor cid >>= findLogicalField fidx of
+    case findSum sid ctx.mod.layouts >>= findCtor cid >>= findLogicalField fidx of
       Nothing => failEmitVal ctx ("Op::Field unknown layout for sum " ++ show sid)
       Just slot =>
         ifST (slot.byteSize == 0)
@@ -474,8 +473,7 @@ emitTag fc nd cell = do
   mst <- lookupSrcTy fc nd.src
   case mst of
     Just (TSum sid) => do
-      msi <- lookupSum ctx.mod sid
-      case msi of
+      case findSum sid ctx.mod.layouts of
         Nothing => failEmitVal ctx ("Op::Tag unknown sumId " ++ show sid)
         Just si => case si.repr of
           SLZeroWord => pure (ci32 0)

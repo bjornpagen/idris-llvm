@@ -9,6 +9,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Effects
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Demand
@@ -31,7 +32,7 @@ import UOp.Types
 
 -- A retained constructor keeps its fields shared. Substituting a field
 -- into a remaining unique call would hide the parent from ownership analysis.
-preserveFieldOwners : STInlineEnv s -> FnGraph -> UOpNode -> UOpId ->
+preserveFieldOwners : STInlineEnv s -> BodyIndex s -> UOpNode -> UOpId ->
                       Maybe PeelPlan -> ST s (Maybe PeelPlan)
 preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) nodes _)) = do
   let exposed : Ty -> UOpId -> Bool
@@ -43,49 +44,109 @@ preserveFieldOwners env caller site arg plan@(Just (MkPeelPlan fields@(_ :: _) n
       Just target <- lookupST env.fnsTbl i | Nothing => pure True
       pure (passesToUniqueParam exposed target.params nd.src)
     _ => pure False) nodes
-  pure $ if forwards && (length (filter (== arg) site.src) /= 1 ||
-                         any (\nd => nd.nodeId /= site.nodeId && elem arg nd.src) caller.nodes)
-           then Nothing else plan
+  ifST forwards (do
+    unique <- onlyReader caller arg site.nodeId
+    pure (if unique then plan else Nothing)) (pure plan)
 preserveFieldOwners _ _ _ _ plan = pure plan
 
 data Expansion = Body Bool | Arm Nat RegionId PeelPlan
 
+bound : BodyIndex s -> RegionNode -> UOpId -> ST s Bool
+bound scope root u = do
+  Just v <- indexedNode scope u | Nothing => pure (isJust (parameterAt root u))
+  pure (not (floatingRecipe v))
+
 -- Only the discriminant may be pending. In a verified graph every other
 -- non-recipe at this tail site is an already executed binding. Replacing
 -- the call by the switch demands the same closure at the same point.
-closesCycle : STInlineEnv s -> STTable s UOpNode -> Nat -> FnGraph -> FnGraph -> UOpNode -> SwitchInput -> ST s Bool
-closesCycle env nodes ci caller cal n (ForwardTo k name) = do
+closesCycle : STInlineEnv s -> BodyIndex s -> Nat -> FnGraph -> FnGraph -> UOpNode ->
+              SwitchInput -> Maybe UOpId -> ST s Bool
+closesCycle env scope ci caller cal n (ForwardTo _ name) (Just key) = do
   True <- pure (n.op == OpTailCall && name == caller.fnName) | False => pure False
   False <- testBitST env.retained ci | True => pure False
-  Just key <- pure (nthList k n.src) | Nothing => pure False
   True <- pure (count (== key) n.src == 1) | False => pure False
-  Just root <- pure (fastRootRegion caller) | Nothing => pure False
-  False <- pure (any (\v => v.nodeId /= n.nodeId && directCallee v == Just cal.fnName) caller.nodes)
-    | True => pure False
-  allListST (\u => if u == key then pure True else do
-    Just v <- lookupST nodes u | Nothing => pure (isJust (parameterAt root u))
-    pure (not (floatingRecipe v))) n.src
-closesCycle _ _ _ _ _ _ _ = pure False
+  Just root <- indexedRegion scope caller.root | Nothing => pure False
+  True <- onlyCallerSite scope cal.fnName | False => pure False
+  allListST (\u => if u == key then pure True else bound scope root u) n.src
+closesCycle _ _ _ _ _ _ _ _ = pure False
 
--- Only an unshared complete body may retire its original function.
-wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Maybe Expansion
-wholeBody info cal count tail =
+-- A permutation can close a recursive edge even when several arms use
+-- the same forwarding body. Every operand must already be bound, since
+-- reordering a pending recipe could change the first strict demand.
+forwardsArgs : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
+forwardsArgs scope caller cal site = do
+  [r] <- pure cal.regions | _ => pure False
+  False <- pure (case r.stmts of _ :: _ :: _ => True; _ => False) | True => pure False
+  Just term <- pure (lookupNode r.term cal.nodes) | Nothing => pure False
+  True <- pure (term.instr == InstTailCall caller.fnName && null r.decls &&
+                caller.retTy == cal.retTy && all (\a => a.argMode /= Unique) r.args)
+    | False => pure False
+  Just root <- indexedRegion scope caller.root | Nothing => pure False
+  Just from <- pure (forward r.stmts (SM.fromList (map (\a => (a.argId,argSpec a)) r.args)))
+    | Nothing => pure False
+  True <- pure (bijection from term.src root.args) | False => pure False
+  allListST (bound scope root) site.src
+  where
+    -- An immutable update and its literal operands stay at this exact
+    -- tail site. It replaces one input slot and must itself be used once.
+    forward : List UOpId -> SM.SortedMap UOpId (Ty, OwnershipMode) ->
+              Maybe (SM.SortedMap UOpId (Ty, OwnershipMode))
+    forward [] slots = Just slots
+    forward [u] slots = do
+      n <- lookupNode u cal.nodes
+      InstExtCall (BuiltinCall sym) <- pure n.instr | _ => Nothing
+      let s = builtinExtSym sym
+      True <- pure (immutableLeaf n.ty && canEliminate s.effects && all ((== Borrow) . snd) s.params)
+        | False => Nothing
+      let literal = \v => case map (.instr) (lookupNode v cal.nodes) of
+            Just (InstConst _) => True
+            _ => False
+      [x] <- pure (filter (not . literal) n.src) | _ => Nothing
+      True <- pure (SM.lookup x slots == Just (n.ty, Owned)) | False => Nothing
+      pure (SM.insert u (n.ty, Owned) (SM.delete x slots))
+    forward _ _ = Nothing
+
+    bijection : SM.SortedMap UOpId (Ty, OwnershipMode) -> List UOpId -> List BlockArg -> Bool
+    bijection rest [] [] = null rest
+    bijection rest (u :: us) (a :: args) =
+      SM.lookup u rest == Just (argSpec a) && bijection (SM.delete u rest) us args
+    bijection _ _ _ = False
+
+-- Only an unshared complete body may retire its original function. A
+-- proof root still pays for its original body even with a single caller.
+wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Bool -> Maybe Expansion
+wholeBody info cal count tail retained =
   if tail then
-    let single = count == 1 && not info.hasSingleUseBlock in
+    let single = not retained && count == 1 && not info.hasSingleUseBlock in
     if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
       then Just (Body single) else Nothing
   else
     let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)
-        single = count == 1 && (info.isSingleUse1Rgn || info.isSingleUseSwitch)
+        single = not retained && count == 1 && (info.isSingleUse1Rgn || info.isSingleUseSwitch)
         leaf = info.isLeafTiny1Rgn && (stmts <= 16 || count <= 16)
         branches = info.isLeafTinySwitch && info.hasExitVal &&
                    (info.hasMemoForce || count <= 16 || length cal.nodes <= 32)
     in if single || leaf || branches || info.isTinyDelay then Just (Body single) else Nothing
 
--- A payload belongs to its defining graph. Only constructor evidence crosses
--- a call. In particular a worker may select a nullary arm but cannot import
--- the caller's SSA ids or assert unique ownership of a captured field.
-data Value = Unknown | Atom Nat Nat | Packed Nat Nat (List Value)
+-- Payloads here are immutable observations of constructors, never SSA ids.
+-- A join preserves a tag on unanimous arrivals. Keep all of their producer
+-- rows so a later projection can ask the same question at one exact slot.
+data Value = Unknown | Cells Nat Nat (List Nat)
+
+agree : List Value -> Value
+agree [] = Unknown
+agree [x] = x
+agree (Unknown :: _) = Unknown
+agree (Cells sid cid rows :: xs) =
+  case traverse compatible xs of
+    Nothing => Unknown
+    Just more => Cells sid cid (map fst (SM.toList (foldl add SM.empty (rows :: more))))
+  where
+    compatible : Value -> Maybe (List Nat)
+    compatible (Cells s c rs) = if sid == s && cid == c then Just rs else Nothing
+    compatible Unknown = Nothing
+    add : SM.SortedMap Nat () -> List Nat -> SM.SortedMap Nat ()
+    add = foldl (\seen, i => SM.insert i () seen)
 
 record KnownArm where
   constructor DispatchAt
@@ -114,47 +175,26 @@ applyTags (Inherited _ facts) g =
       (InstTag, [v]) => map (\c => (n.nodeId, c)) (SM.lookup v facts)
       _ => Nothing
 
-record BodyIndex (0 s : Type) where
-  constructor IndexedBody
-  nodes : STTable s UOpNode
-  regions : STTable s RegionNode
-
-refresh : BodyIndex s -> UOpId -> FnGraph -> ST s ()
-refresh scope removed g = do
-  deleteST scope.nodes removed
-  forEachST g.nodes (\n => insertST scope.nodes n.nodeId n)
-  forEachST g.regions (\r => insertST scope.regions r.rgnId r)
-
-peel : STInlineEnv s -> BodyIndex s -> FnGraph -> FnGraph -> FnInlineInfo ->
+peel : STInlineEnv s -> BodyIndex s -> Maybe UOpId -> FnGraph -> FnInlineInfo ->
        UOpNode -> Maybe KnownArm -> ST s (Maybe Expansion)
-peel env scope caller cal info site known = do
-  TagOf k <- pure info.switchInput | _ => pure Nothing
-  Just arg <- pure (nthList k site.src) | Nothing => pure Nothing
+peel env scope key cal info site known = do
+  TagOf _ p <- pure info.switchInput | _ => pure Nothing
+  Just arg <- pure key | Nothing => pure Nothing
   Just (sid, cid, fields) <- case known of
-    Just arm => pure (if arg == arm.operand then Just (arm.sumId, arm.ctorId, []) else Nothing)
-    Nothing => findKnownConST (S (length caller.regions)) scope.nodes scope.regions site.home arg
+    Just arm => do
+      live <- originalSite scope arg
+      pure (if live && arg == arm.operand then Just (arm.sumId, arm.ctorId, Nothing) else Nothing)
+    Nothing => do
+      local <- indexedConstructor scope site.home arg
+      pure (map (\(s,c,fields) => (s,c,Just fields)) local)
     | Nothing => pure Nothing
   Just root <- pure (fastRootRegion cal) | Nothing => pure Nothing
   Just sw <- pure (lookupNode root.term cal.nodes) | Nothing => pure Nothing
   InstSwitch arms fall <- pure sw.instr | _ => pure Nothing
   let r = dispatch (cast cid) arms fall
-  candidate <- canPeelArmST cal r k sid cid fields (site.op == OpCall) False
-  plan <- preserveFieldOwners env caller site arg candidate
+  candidate <- canPeelArmST cal r p sid cid fields (site.op == OpCall) False
+  plan <- preserveFieldOwners env scope site arg candidate
   pure (map (Arm cid r) plan)
-
-splice : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> Expansion -> ST s (Maybe Splice)
-splice scope caller cal n expansion = do
-  Just r <- lookupST scope.regions n.home | Nothing => pure Nothing
-  let (entry, subst, joined) = case expansion of
-        Body _ => (cal.root, [], length cal.regions > 1)
-        Arm _ arm p => (arm, p.substitutions, length p.armRegions > 1)
-  case n.instr of
-    InstTailCall _ => spliceSubgraphCheckedST caller cal n.home entry n.src subst ReplaceExit
-    InstCall _ => do
-      Just i <- pure (findStmtIdx n.nodeId r.stmts) | Nothing => pure Nothing
-      ifST joined (spliceCallWithJoinST caller cal n.home i n.src entry subst)
-                  (spliceSubgraphCheckedST caller cal n.home entry n.src subst (BindAt i n.nodeId n.ty))
-    _ => pure Nothing
 
 -- A recursive edge can reappear after cleanup. Distinguish each known
 -- constructor arm from a complete body, independently of renumbered SSA ids.
@@ -168,27 +208,30 @@ data Progress = Stable | FewerCalls | Expanded
 record Sweep (0 s : Type) where
   constructor Scanning
   scope : BodyIndex s
-  current : STRef s FnGraph
+  source : FnGraph
   prior : SM.SortedMap Action ()
   history : STRef s (SM.SortedMap Action ())
   changed : STRef s Progress
 
 visit : STInlineEnv s -> Nat -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
 visit env owner sweep arm u = do
-  Just n <- lookupST sweep.scope.nodes u | Nothing => pure ()
-  True <- pure (isCallNode n) | False => pure ()
-  caller <- readSTRef sweep.current
-  let tail = n.op == OpTailCall
-  Just (ci, cal) <- findCalleeTargetST env owner n n.op (if tail then caller.retTy else n.ty)
+  Just n <- indexedNode sweep.scope u | Nothing => pure ()
+  let caller = sweep.source
+      tail = n.op == OpTailCall
+  Just (ci, cal, info, key) <- findCalleeTargetST env owner n (if tail then caller.retTy else n.ty)
     | Nothing => pure ()
-  Just info <- lookupST env.infoTbl ci | Nothing => pure ()
+  True <- originalSite sweep.scope u | False => pure ()
   count <- lookupOrST env.callCountTbl ci 0
+  retained <- testBitST env.retained ci
   Just choice <- case arm of
-    Just _ => peel env sweep.scope caller cal info n arm
-    Nothing => case wholeBody info cal count tail of
+    Just _ => peel env sweep.scope key cal info n arm
+    Nothing => case wholeBody info cal count tail retained of
       Just w => pure (Just w)
-      Nothing => ifST !(closesCycle env sweep.scope.nodes ci caller cal n info.switchInput)
-                      (pure (Just (Body False))) (peel env sweep.scope caller cal info n Nothing)
+      Nothing => do
+        cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
+        forward <- ifST (tail && not retained && not cyclic)
+                     (forwardsArgs sweep.scope caller cal n) (pure False)
+        ifST (cyclic || forward) (pure (Just (Body False))) (peel env sweep.scope key cal info n Nothing)
     | Nothing => pure ()
   let label : Action
       label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
@@ -198,10 +241,11 @@ visit env owner sweep arm u = do
   -- Every sibling in the snapshot sees the same history. Only a descendant
   -- exposed by this expansion can re-enter the action on a later sweep.
   whenST (leaf || isNothing (SM.lookup label sweep.prior)) (do
-    Just edit <- splice sweep.scope caller cal n choice | Nothing => pure ()
+    Just edit <- (case choice of
+      Body _ => spliceAt sweep.scope cal n cal.root Nothing
+      Arm _ entry plan => spliceAt sweep.scope cal n entry (Just plan)) | Nothing => pure ()
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
-        out = {nodes := edit.kept ++ edit.added, regions := edit.blocks} caller
-    retireOrDecST env ci retire edit.added
+    retireOrDecST env ci retire (additions edit)
     -- Once the cycle closes, do not copy the same switch into its
     -- non-recursive entry. Its call count and graph remain authoritative.
     case (info.switchInput, choice) of
@@ -213,8 +257,7 @@ visit env owner sweep arm u = do
     ifST leaf
       (modifySTRef sweep.changed (\p => case p of Stable => FewerCalls; _ => p))
       (modifySTRef sweep.history (SM.insert label ()) >> writeSTRef sweep.changed Expanded)
-    writeSTRef sweep.current out
-    refresh sweep.scope u out)
+    publish sweep.scope edit)
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
@@ -222,19 +265,26 @@ sweepCaller : STInlineEnv s -> Nat -> STRef s (SM.SortedMap Action ()) -> Sites 
 sweepCaller env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure Stable
-  ns <- loadNodeTblST f.nodes
-  rs <- loadRgnTblST f.regions
+  scope <- indexBody f
   prior <- readSTRef history
-  current <- newSTRef f
   changed <- newSTRef Stable
-  let sweep = Scanning (IndexedBody ns rs) current prior history changed
+  let sweep = Scanning scope f prior history changed
   case sites of
     LocalCalls => forEachST f.regions (\r => do
       forEachST r.stmts (visit env i sweep Nothing)
       visit env i sweep Nothing r.term)
     Inherited atoms _ => forEachST atoms (\a => visit env i sweep (Just a) a.site)
   progress <- readSTRef changed
-  (body, tagged) <- map (applyTags sites) (readSTRef current)
+  after <- case progress of
+    Stable => pure f
+    _ => readBody scope f
+  live <- case (sites, progress) of
+    (_, Stable) => pure sites
+    (LocalCalls, _) => pure sites
+    (Inherited _ facts, _) => do
+      current <- filterListST (originalSite scope . fst) (SM.toList facts)
+      pure (Inherited [] (SM.fromList current))
+  let (body, tagged) = applyTags live after
   ifST (case progress of Stable => tagged; _ => True) (do
     subCallCountsST env body.nodes
     (clean, m, j) <- cleanupAfterInlineST env body
@@ -245,23 +295,63 @@ sweepCaller env i history sites = do
     modifySTRef env.statsRef (\a => { memosInlined $= (+ m), joinsSimplified $= (+ j) } a)
     pure progress) (pure Stable)
 
--- Memoize only data constructors and their projections. Unknown operands
--- leave the corresponding fields opaque. A function's SSA graph bounds any
--- projection path, independent of the depth of a runtime value.
-resolve : STTable s UOpNode -> STTable s Value -> Nat -> UOpId -> ST s Value
-resolve _ _ Z _ = pure Unknown
-resolve ns vs (S depth) u = do
-  Nothing <- lookupST vs u | Just v => pure v
-  Just n <- lookupST ns u | Nothing => pure Unknown
-  let child = resolve ns vs depth
-  v <- case (matchConOrAtom n, n.instr, n.src) of
-    (Just (s, c), InstConst _, []) => pure (Atom s c)
-    (Just (s, c), _, xs) => map (Packed s c) (mapListST child xs)
-    (_, InstField s c k, [p]) => do
-      Packed a b xs <- child p | _ => pure Unknown
-      pure (if s == a && c == b then fromMaybe Unknown (nthList k xs) else Unknown)
-    _ => pure Unknown
-  insertST vs u v
+record Supply (0 s : Type) where
+  constructor Origins
+  nodes : STTable s UOpNode
+  values : STTable s Value
+  payloads : STVec s (Slots Value)
+  arrivals : STTable s (List UOpId)
+
+-- The inlet of a join is the simultaneous assignment on every jump,
+-- including repeated uses of the same actual. Loop entry is different.
+-- An unrecognised or cyclic arrival contributes Unknown, never a seed.
+arrivalsAt : FnGraph -> ST s (STTable s (List UOpId))
+arrivalsAt g = do
+  incoming <- newSTTable 0
+  whenST (any (\r => r.kind == RgnJoin && not (null r.args)) g.regions) (do
+    joins <- newSTTable (regionCapacity g)
+    forEachST g.regions (\r => whenST (r.kind == RgnJoin) (insertST joins r.rgnId r.args))
+    forEachST g.nodes (\n => do
+      InstJump r <- pure n.instr | _ => pure ()
+      Just args <- lookupST joins r | Nothing => pure ()
+      send incoming args n.src))
+  pure incoming
+  where
+    send : STTable s (List UOpId) -> List BlockArg -> List UOpId -> ST s ()
+    send into (a :: rest) (v :: vs) = do
+      case a.argTy of
+        TSum _ => consNatMap into a.argId v
+        _ => pure ()
+      send into rest vs
+    send _ _ _ = pure ()
+
+-- A producer is stored once, even in a shared DAG. Projection follows
+-- direct slots of that producer set without expanding other subtrees.
+resolve : Supply s -> Nat -> UOpId -> ST s Value
+resolve _ Z _ = pure Unknown
+resolve ix (S depth) u = do
+  Nothing <- lookupST ix.values u | Just v => pure v
+  insertST ix.values u Unknown
+  let child = resolve ix depth
+  v <- case !(lookupST ix.nodes u) of
+    Nothing => do
+      Just inputs <- lookupST ix.arrivals u | Nothing => pure Unknown
+      map agree (mapListST child inputs)
+    Just n => case (matchConOrAtom n, n.instr, n.src) of
+      (Just (s, c), _, []) => pure (Cells s c [])
+      (Just (s, c), _, xs) => do
+        fields <- mapListST child xs
+        row <- pushSTVec ix.payloads (slotsOf fields)
+        pure (Cells s c [row])
+      (_, InstField s c k, [p]) => do
+        Cells a b rows <- child p | _ => pure Unknown
+        True <- pure (s == a && c == b) | False => pure Unknown
+        Just projections <- mapStrictST (\i => do
+          row <- readSTVec ix.payloads i
+          pure (row >>= slotAt k)) rows | Nothing => pure Unknown
+        pure (agree projections)
+      _ => pure Unknown
+  insertST ix.values u v
   pure v
 
 -- Inlining exposes the actual environment of a recursive consumer. A
@@ -288,24 +378,26 @@ supplies env components = do
   fs <- toListST env.fnsTbl
   let d = observeCalls (MkUIRModule env.entryName env.sums [] (map snd fs))
   inputs <- newSTTable env.fnCount
+  payloads <- newSTVec 0
   work <- newSTRef (the (List (Nat, Sites)) [])
   forEachST (reverse components) (\group => forEachST group (\i => do
     Just g <- lookupST env.fnsTbl i | Nothing => pure ()
     incoming <- lookupST inputs i
     whenST (isJust incoming || any (isJust . matchConOrAtom) g.nodes) (do
       ns <- loadNodeTblST g.nodes
-      vs <- newSTTable (definitionCapacity g)
+      let capacity = definitionCapacity g
+      vs <- newSTTable capacity
+      arrivals <- arrivalsAt g
       whenJustST incoming (\args => inherit g args vs)
       atoms <- newSTRef (the (List KnownArm) [])
       tags <- newSTRef (the (SM.SortedMap UOpId Nat) SM.empty)
-      let value = resolve ns vs (S (length g.nodes))
+      let value = resolve (Origins ns vs payloads arrivals) (S capacity)
           observe : UOpId -> ST s ()
           observe u = do
             v <- value u
             case v of
               Unknown => pure ()
-              Atom _ c => modifySTRef tags (SM.insert u c)
-              Packed _ c _ => modifySTRef tags (SM.insert u c)
+              Cells _ c _ => modifySTRef tags (SM.insert u c)
       forEachST g.regions (\r => forEachST (r.stmts ++ [r.term]) (\id => do
         Just n <- lookupST ns id | Nothing => pure ()
         whenST (n.op == OpTag) (forEachST n.src observe)
@@ -318,11 +410,14 @@ supplies env components = do
             args <- mapListST value n.src
             whenST (any known args) (insertST inputs j args)))
         Just info <- lookupST env.infoTbl j | Nothing => pure ()
-        TagOf k <- pure info.switchInput | _ => pure ()
-        Just u <- pure (nthList k n.src) | Nothing => pure ()
+        TagOf _ _ <- pure info.switchInput | _ => pure ()
+        (_, Just u) <- pure (callInputs info.switchInput n.src) | _ => pure ()
+        -- A direct producer already went through the local ownership
+        -- check. Never retry a rejected field substitution through tags.
         a <- lookupST ns u
-        False <- pure (maybe False literal a) | True => pure ()
-        Atom sid cid <- value u | _ => pure ()
+        Nothing <- pure (a >>= matchConOrAtom) | Just _ => pure ()
+        Cells sid cid rows <- value u | _ => pure ()
+        False <- ifST (null rows) (pure False) (testBitST env.retained j) | True => pure ()
         modifySTRef tags (SM.insert u cid)
         modifySTRef atoms (DispatchAt n.nodeId u sid cid ::)))
       found <- readSTRef atoms
@@ -336,9 +431,6 @@ supplies env components = do
         (modifySTRef work ((i, Inherited (reverse found) folded) ::)))))
   readSTRef work
   where
-    literal : UOpNode -> Bool
-    literal n = case n.instr of InstConst (CAtom _ _) => True; _ => False
-
     known : Value -> Bool
     known Unknown = False
     known _ = True
@@ -375,8 +467,8 @@ export
 inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
 inlineModuleWithStats plan = runST (\s => do
   let mod0 = plannedConstructors plan
-  sumTbl     <- buildSumCtorsTblST {s} mod0.sums
-  initFnsVec <- newSTVec (length mod0.fns)
+      sumTbl = plannedRows plan
+  initFnsVec <- newSTVec {s} (length mod0.fns)
   j0Ref      <- newSTRef (the Nat 0)
   forEachST mod0.fns (\fg => do
     let g1 = normalizeDenseIds fg

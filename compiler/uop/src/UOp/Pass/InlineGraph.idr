@@ -5,8 +5,10 @@
 ||| `UOp.Pass.Inline` (100% total, zero escape hatches).
 module UOp.Pass.InlineGraph
 
+import Array
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.Pass.STTables
@@ -16,6 +18,45 @@ import UOp.Types
 
 %hide Prelude.(>>)
 %default total
+
+-- Build the bound projection once for a family read at many positions.
+-- A missing coordinate never selects an element in another family.
+export
+record Slots a where
+  constructor BoundSlots
+  width : Nat
+  values : Vector width a
+
+export
+slotsOf : List a -> Slots a
+slotsOf xs = BoundSlots (length xs) (Array.fromList xs)
+
+export
+slotAt : Nat -> Slots a -> Maybe a
+slotAt k (BoundSlots n xs) = map (index1 xs) (checkIndex n k)
+
+public export
+ConstructorRows : Type
+ConstructorRows = SM.SortedMap Nat (Slots (List Ty))
+
+export
+constructorRows : List (Nat, List (List Ty)) -> ConstructorRows
+constructorRows = foldl (\rows, (sid, cs) => SM.insert sid (slotsOf cs) rows) SM.empty
+
+export
+fieldsAt : ConstructorRows -> Nat -> Nat -> Maybe (List Ty)
+fieldsAt rows sid cid = SM.lookup sid rows >>= slotAt cid
+
+-- A single call operand need not allocate an index. Consume it in the
+-- arity walk. Missing operands still return the width actually supplied.
+export
+selectInput : Nat -> List UOpId -> (Nat, Maybe UOpId)
+selectInput k xs = select k xs
+  where
+    select : Nat -> List UOpId -> (Nat, Maybe UOpId)
+    select i [] = (minus k i, Nothing)
+    select 0 (u :: us) = (S k + length us, Just u)
+    select (S i) (_ :: us) = select i us
 
 public export
 maxNodeCapI : List UOpNode -> Nat
@@ -79,13 +120,6 @@ buildNodesByRgnTblST nds rCap = do
   forEachST (reverse nds) (\nd => modifyST tbl nd.home (\cur => Just (nd :: fromMaybe [] cur)))
   pure tbl
 
-public export
-buildSumCtorsTblST : List (Nat, List (List Ty)) -> ST s (STTable s (List (List Ty)))
-buildSumCtorsTblST sums = do
-  tbl <- newSTTable (length sums)
-  forEachST sums (\(sid, cs) => insertST tbl sid cs)
-  pure tbl
-
 record STMaybe (0 s : Type) (a : Type) where
   constructor MkSTMaybe
   runSTMaybe : ST s (Maybe a)
@@ -106,18 +140,31 @@ Monad (STMaybe s) where
     Just x <- m | Nothing => pure Nothing
     runSTMaybe (f x)
 
-mapRevStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
-mapRevStrictST f = go []
-  where
-    go : List b -> List a -> ST s (Maybe (List b))
-    go rev [] = pure (Just rev)
-    go rev (x :: xs) = do
-      Just y <- f x | Nothing => pure Nothing
-      go (y :: rev) xs
+-- Finish in the required order before constructing the sole success value.
+finishMapST : (List b -> c) -> (a -> ST s (Maybe b)) -> List b -> List a -> ST s (Maybe c)
+finishMapST done f rev [] = pure (Just (done rev))
+finishMapST done f rev (x :: xs) = do
+  Just y <- f x | Nothing => pure Nothing
+  finishMapST done f (y :: rev) xs
+
+-- Each visit runs the head action first. Failure runs no suffix and
+-- success passes the actual returned value to the next visit.
+data Visits : (List b -> c) -> (a -> ST s (Maybe b)) -> List b -> List a ->
+              ST s (Maybe c) -> Type where
+  Finished : {0 f : a -> ST s (Maybe b)} -> Visits done f rev [] (pure (Just (done rev)))
+  Visit : {0 f : a -> ST s (Maybe b)} -> {0 next : Maybe b -> ST s (Maybe c)} ->
+          (0 stop : next Nothing = pure Nothing) ->
+          (0 step : (y : b) -> Visits done f (y :: rev) xs (next (Just y))) ->
+          Visits done f rev (x :: xs) (f x >>= next)
+
+0 visitOrder : (done : List b -> c) -> (f : a -> ST s (Maybe b)) -> (rev : List b) ->
+               (xs : List a) -> Visits done f rev xs (finishMapST done f rev xs)
+visitOrder done f rev [] = Finished
+visitOrder done f rev (x :: xs) = Visit Refl (\y => visitOrder done f (y :: rev) xs)
 
 public export
 mapStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
-mapStrictST f xs = map (map reverse) (mapRevStrictST f xs)
+mapStrictST f xs = finishMapST reverse f [] xs
 
 public export
 resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
@@ -258,17 +305,13 @@ definitionsOf : FnGraph -> List Definition
 definitionsOf fg = foldr (\n, rest => Result n :: rest)
   (concatMap (\r => map (Argument r.rgnId) r.args) fg.regions) fg.nodes
 
-export
-packGraphST : FnGraph -> Survivors s Definition -> Survivors s RegionNode ->
-              (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
-packGraphST fg ns rs trim = do
-  let value = relocate ns.ranks
-      label = relocate rs.ranks
+rebuildST : FnGraph -> Rename s -> Rename s -> List Definition -> List RegionNode ->
+            (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
+rebuildST fg value label ns rs trim = do
   Just root <- label fg.root | _ => pure Nothing
-  Just nodes <- move value label [] ns.newest | _ => pure Nothing
-  Just regions <- mapRevStrictST (\r => trim r >>= renameRegion value label) rs.newest
-    | _ => pure Nothing
-  pure (Just (MkFnGraph fg.fnName fg.retTy root nodes regions))
+  Just nodes <- move value label [] ns | _ => pure Nothing
+  finishMapST (MkFnGraph fg.fnName fg.retTy root nodes)
+              (\r => trim r >>= renameRegion value label) [] rs
   where
     move : Rename s -> Rename s -> List UOpNode -> List Definition -> ST s (Maybe (List UOpNode))
     move _ _ out [] = pure (Just out)
@@ -276,6 +319,48 @@ packGraphST fg ns rs trim = do
     move v l out (Result n :: rest) = do
       Just m <- renameNode v l n | _ => pure Nothing
       move v l (m :: out) rest
+
+export
+packGraphST : FnGraph -> Survivors s Definition -> Survivors s RegionNode ->
+              (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
+packGraphST fg ns rs = rebuildST fg (relocate ns.ranks) (relocate rs.ranks) ns.newest rs.newest
+
+-- The wire can give any number to a definition. The inverse map stores
+-- only a declaration ordinal, with the occurrence itself erased.
+record Rank (0 rows : List a) where
+  constructor SourceOrdinal
+  ordinal : Nat
+  0 row : a
+  0 rest : List a
+  0 here : SuffixAt rows ordinal (row :: rest)
+
+sourceRanks : (key : a -> Nat) -> (rows : List a) -> Rename s
+sourceRanks key rows =
+  let table = number 0 rows Start SM.empty in
+  \u => pure (map (.ordinal) (SM.lookup u table))
+  where
+    number : (i : Nat) -> (xs : List a) -> (0 at : SuffixAt rows i xs) ->
+             SM.SortedMap Nat (Rank rows) -> SM.SortedMap Nat (Rank rows)
+    number _ [] _ m = m
+    number i (x :: xs) at m =
+      number (S i) xs (Next at) (SM.insert (key x) (SourceOrdinal i x xs at) m)
+
+-- Admission on the original coordinates has already established uniqueness
+-- and resolution. A permutation of [0,n) needs no writes.
+export
+packedSource : FnGraph -> Bool
+packedSource g =
+  definitionCapacity g == foldl (\n, r => n + length r.args) (length g.nodes) g.regions &&
+  regionCapacity g == length g.regions
+
+-- If either namespace has holes, project every edge through the two
+-- complete declaration tables before allocating any dense pass storage.
+export
+packSourceST : FnGraph -> ST s (Maybe FnGraph)
+packSourceST fg =
+  let ds = definitionsOf fg in
+  rebuildST fg (sourceRanks defId ds) (sourceRanks (.rgnId) fg.regions)
+            (reverse ds) (reverse fg.regions) pure
 
 public export
 normalizeDenseIds : FnGraph -> FnGraph

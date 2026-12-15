@@ -9,7 +9,7 @@
 ||| - Small-scope boundary search verifying rejection of every misaligned VMEM tile,
 |||   non-128 MXU dimension, and VMEM SRAM overflow (no silent hardware cache fallback)
 ||| - Structural MLIR contract oracles for StableHLO (FP8 `dot_general`, `reduce`,
-|||   ICI `all_reduce` / `all_to_all` / `collective_permute`, `@tpu_custom_call`)
+|||   ICI collectives and physical bindings)
 |||   and Mosaic persistent multi-layer megakernel (double-buffered HBM<->VMEM DMA,
 |||   3D-torus ICI `enqueue_remote_dma` + hardware semaphores, `(8, 128)` aligned
 |||   VREG loads/stores, `256x256` `2x2` FP8 MXU `vector.contract`, VMEM phase
@@ -24,7 +24,6 @@ import Data.Maybe
 import Data.Nat
 import Data.SortedSet as SS
 import Data.String
-import System
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.TPU.Mosaic
@@ -37,6 +36,7 @@ import UOp.Proof.TpuV7
 import UOp.Schedule.Apply
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
+import UOp.Schedule.Test
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -292,27 +292,40 @@ testBoundarySearch = do
 
 -- 5. StableHLO Contract Verification (FP8 GEMM + ICI `all_reduce` / `all_to_all` / `collective_permute` + `@tpu_custom_call`)
 
+refuses : TpuRefusalRule -> Either TpuEmitErr a -> Bool
+refuses rule (Left (ErrUnsupported r)) = r.why == rule
+refuses _ _ = False
+
 testStableHloEmission : Either String (List String)
 testStableHloEmission = do
-  let colls =
-        [ CollAllReduce IciSum IciAxisX [[0, 1, 2, 3]] 1
-        , CollAllToAll 0 0 4 IciAxisY [[0, 1, 2, 3]] 2
-        , CollCollectivePermute IciAxisZ [(0, 1), (1, 2), (2, 3), (3, 0)] 3
-        ]
-      spec = MkTpuKernelSpec "ironwood_fp8_moe_layer" 32 DoubleBuffered
-               2048 4096 2048 256 256 256
-               TpuF8E4M3FN TpuBF16 v7VmemPerCoreBytes
-               [("phase0_attn", 256, 256, TpuF32), ("phase1_moe", 256, 256, TpuF8E4M3FN)]
-               colls True 64 2 TpuEpiSilu
-  kern <- assertOk "build Ironwood FP8 MoE TpuKernel" (buildTpuKernel spec)
-  let mlir = emitTpuKernelStableHlo kern
+  let left = MkShloTensorTy [2048,2048] TpuF8E4M3FN
+      right = MkShloTensorTy [2048,4096] TpuF8E4M3FN
+      accum = MkShloTensorTy [2048,4096] TpuF32
+      out = MkShloTensorTy [2048,4096] TpuBF16
+      entry = mkSingleResultFunc "main" [("%x", left), ("%w", right)] out
+        [ ShloDotGeneral "%dot" "%x" left "%w" right accum [1] [0] [] [] DotPrecDefault
+        , ShloAllReduce "%sum" IciSum "%dot" accum [[0,1,2,3]] 1
+        , ShloAllToAll "%split" "%sum" accum accum 0 0 4 [[0,1,2,3]] 2
+        , ShloCollectivePermute "%ring" "%split" accum [(0,1),(1,2),(2,3),(3,0)] 3
+        , ShloConst "%zero" accum "0.0"
+        , ShloBinary "%relu" ShloMax "%ring" "%zero" accum
+        , ShloConvert "%y" "%relu" accum out
+        ] "%y" True
+      param : String -> TpuArgRole -> ShloTensorTy -> TpuSubgraphParam
+      param = \name, role, t => MkTpuSubgraphParam name role t.dtype t.dtype t.shape t.shape Nothing 128
+      spec = MkTpuSubgraphSpec "ironwood_fp8_moe_layer" entry [] ArithFpContractReassoc 4 1
+               [param "%x" CallerInput left, param "%w" ReadOnlyWeight right] [param "%y" CallerOutput out]
+  artifact <- assertOk "build FP8 collective subgraph" (buildTpuSubgraphArtifact spec)
+  let mlir = artifact.stableHloText
   checkAllPreds
     [ ("StableHLO balanced MLIR delimiters", checkBalancedMlir mlir)
-    , ("StableHLO module header + Ironwood tpu-v7 target", hasSubstr "module @ironwood_fp8_moe_layer" mlir && hasSubstr "tpu-v7-ironwood" mlir)
-    , ("StableHLO Ironwood hardware attrs (2 TC, 4 SC, 256 MXU, 64 MiB VMEM, 1200 GB/s ICI)",
-        hasSubstr "tpu.tensor_cores = 2" mlir && hasSubstr "tpu.sparse_cores = 4" mlir
-        && hasSubstr "tpu.mxu_dim = 256" mlir && hasSubstr "tpu.vmem_per_core_bytes = 67108864" mlir
-        && hasSubstr "tpu.ici_bw_gbs = 1200" mlir)
+    , ("StableHLO module topology matches four-way collectives",
+        hasSubstr "module @ironwood_fp8_moe_layer" mlir && hasSubstr "mhlo.num_partitions = 4 : i32" mlir
+        && hasSubstr "mhlo.num_replicas = 1 : i32" mlir)
+    , ("StableHLO rejects a mismatched output binding",
+        refuses RuleMalformedIr (buildTpuSubgraphArtifact ({ outputParams := [param "%y" CallerOutput accum] } spec)))
+    , ("StableHLO rejects a strict floating dot",
+        refuses RuleStrictFpOrder (buildTpuSubgraphArtifact ({ arithContract := ArithFpExactOrder } spec)))
     , ("StableHLO func.func @main present", hasSubstr "func.func public @main(" mlir)
     , ("StableHLO native FP8 dot_general -> f32 accum",
         hasSubstr "stablehlo.dot_general" mlir
@@ -325,8 +338,8 @@ testStableHloEmission = do
         hasSubstr "stablehlo.all_to_all" mlir && hasSubstr "split_count = 4" mlir)
     , ("StableHLO ICI collective_permute for 3D-torus ring",
         hasSubstr "stablehlo.collective_permute" mlir && hasSubstr "source_target_pairs" mlir)
-    , ("StableHLO @tpu_custom_call Mosaic dispatch hook",
-        hasSubstr "stablehlo.custom_call @tpu_custom_call" mlir)
+    , ("StableHLO ReLU uses standard operations",
+        hasSubstr "stablehlo.maximum" mlir && not (hasSubstr "stablehlo.custom_call" mlir))
     , ("StableHLO f32 -> bf16 output conversion",
         hasSubstr "stablehlo.convert" mlir && hasSubstr "-> tensor<2048x4096xbf16>" mlir)
     ]
@@ -421,63 +434,49 @@ testMosaicMegakernelEmission = do
 verifyTpu : FnGraph -> Either String VerifiedKernel
 verifyTpu = verifyKernel (targetHardware TgtTpuV7)
 
--- The scheduler's reference product borrows all three buffers. A device
--- call owns the result and states its arithmetic permissions on the fold.
-checkedProduct : Nat -> Bits16 -> Either String VerifiedKernel
-checkedProduct inner permissions =
-  let fg = mkGemmGraph "uop_product" TF32 1024 2048 inner
-      buf = TLArray 1 TF32
-  in verifyTpu ({ params := [(buf, Borrow), (buf, Borrow), (buf, Unique)]
-                   , nodes $= map bind } fg)
-  where
-    bind : UOpNode -> UOpNode
-    bind n = case n.instr of
-      InstParam 2 _ => { instr := InstParam 2 Unique } n
-      InstReduce (MkScalarStep AcAdd _ _) _ => { flags := permissions } n
-      _ => n
+checkedProduct : Nat -> FpContract -> Either String VerifiedKernel
+checkedProduct inner permissions = verifyTpu (floatProduct TF32 permissions 1024 2048 inner)
 
 -- Emit the same row fold with different seeds and padding permissions.
 rowMaximum : (t : Ty) -> {auto 0 ok : ReduceTyping AcMax t} ->
-             Bits16 -> BuildM (Operand t) -> FnGraph
-rowMaximum t flags initial =
+             FpContract -> BuildM (Operand t) -> FnGraph
+rowMaximum t contract initial =
   let buf = TLArray 1 t
       idx = TInt W64 Signed
-  in buildFnGraph "uop_row_max" [(buf, Borrow), (buf, Unique)] TUnit $ do
-    input <- emitParam 0 Borrow buf 0
-    output <- emitParam 1 Unique buf 0
+  in buildFnGraph "uop_row_max" TUnit $ do
+    input <- blockParam buf Borrow
+    output <- blockParam buf Unique
     rows <- emitI64 512 0
     cols <- extent 4096 0
     seed <- initial
-    i <- emitParam 0 Borrow idx 1
+    i <- blockParam idx Borrow
     j <- reductionIndex 2
-    offset <- emitAlu AluMul idx 2 [i, cols.ref]
+    offset <- emitAlu AluMul idx 2 [i.argId, cols.ref]
     address <- emitAlu AluAdd idx 2 [offset, j.counter]
-    value <- loadValue t 2 input address
-    (result, body) <- emitReduce flags AcMax 1 cols seed 2 j [value.ref] value
-    store <- emitStore 1 output i result.ref
+    value <- loadValue t 2 input.argId address
+    (result, body) <- emitReduce contract AcMax 1 cols seed 2 j [value.ref] value
+    store <- emitStore 1 output.argId i.argId result.ref
     endRow <- emitUnitRet 1
-    loop <- emitRange 0 AxisGlobal 0 rows 1
+    loop <- emitRange AxisGlobal 0 rows 1
     done <- emitUnitRet 0
-    pure [ MkRegionNode 0 Nothing RgnFnBody [input, output] [loop] done
-         , MkRegionNode 1 (Just 0) RgnRangeBody [i] [result.ref, store] endRow
+    pure [ MkRegionNode 0 Nothing RgnFnBody [input, output] [] [loop] done
+         , MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [result.ref, store] endRow
          , body ]
-
-refuses : TpuRefusalRule -> Either TpuEmitErr a -> Bool
-refuses rule (Left (ErrUnsupported r)) = r.why == rule
-refuses _ _ = False
 
 testUOpLowering : Either String (List String)
 testUOpLowering = do
   let colls  = [ CollAllReduce IciSum IciAxisX [[0, 1, 2, 3]] 1
                , CollAllToAll 0 0 4 IciAxisY [[0, 1, 2, 3]] 2
                ]
-  strict <- checkedProduct 512 0
-  fma <- checkedProduct 512 nfFpContractFlag
-  tree <- checkedProduct 512 nfReduceReassocFlag
-  product <- checkedProduct 512 nfRelaxedMmaFlag
-  mixed <- checkedProduct 384 nfRelaxedMmaFlag
-  rows <- verifyTpu (rowMaximum i32T 0 (int32 (-7) 0))
-  floats <- verifyTpu (rowMaximum TF32 nfReduceReassocFlag (floatValue TF32 f64PosZeroBits 0))
+  let reassoc = MkFpContract False True False False False
+      both = MkFpContract True True False False False
+  strict <- checkedProduct 512 fpContractStrict
+  fma <- checkedProduct 512 (MkFpContract True False False False False)
+  tree <- checkedProduct 512 reassoc
+  product <- checkedProduct 512 both
+  mixed <- checkedProduct 384 both
+  rows <- verifyTpu (rowMaximum i32T fpContractStrict (int32 (-7) 0))
+  floats <- verifyTpu (rowMaximum TF32 reassoc (floatValue TF32 f64PosZeroBits 0))
   dot <- assertOk "lower product" (lowerUOpWithBindingPlan product colls)
   fold <- assertOk "lower row maximum" (lowerUOpWithBindingPlan rows [])
   mos <- assertOk "lower product to Mosaic" (lowerUOpToMosaic product)
@@ -486,8 +485,7 @@ testUOpLowering = do
   -- in the native kernel specification.
   fp8 <- assertOk "build FP8 ReLU" (buildTpuKernel (MkTpuKernelSpec "fp8_relu" 24 DoubleBuffered
            1024 2048 1024 256 256 256 TpuF8E4M3FN TpuF32 v7VmemPerCoreBytes [] colls True 64 2 TpuEpiRelu))
-  let relu = emitTpuKernelStableHlo fp8
-      aux = emitMosaicMegakernel fp8
+  let aux = emitMosaicMegakernel fp8
       plain = emitMosaicMegakernel mos
       shloGemm = dot.stableHloText
       shloRed = fold.stableHloText
@@ -498,10 +496,8 @@ testUOpLowering = do
     [ ("Strict product refuses unordered TPU dots", rejectBoth RuleStrictFpOrder strict)
     , ("FMA alone preserves reduction order", rejectBoth RuleContractWithoutReassoc fma)
     , ("Reassociation alone preserves separate rounding", rejectBoth RuleReassocWithoutContract tree)
-    , ("Explicit FP8 product emits ReLU in StableHLO and Mosaic",
-        checkBalancedMlir relu && hasSubstr "xf8E4M3FN>" relu
-        && hasSubstr "stablehlo.dot_general" relu && hasSubstr "stablehlo.maximum" relu
-        && hasSubstr "arith.maximumf" aux)
+    , ("Explicit FP8 product emits ReLU in Mosaic",
+        hasSubstr "arith.maximumf" aux && hasSubstr "xf8E4M3FN>" aux)
     , ("Explicit 24-layer Mosaic kernel includes ICI and SparseCore",
         checkBalancedMlir aux && layerCount fp8.layers == 24
         && hasSubstr "tpu.enqueue_remote_dma" aux && hasSubstr "tpu.sparsecore_pull_gather_async" aux)
@@ -537,14 +533,7 @@ testUOpLowering = do
         (small.tileM, small.tileN, small.tileK) == (128, 128, 128))
     ]
 
--- 8. Test Runner
-
-printLines : List String -> IO ()
-printLines []        = pure ()
-printLines (x :: xs) = do
-  putStrLn x
-  printLines xs
-
+export
 runSuite : Either String (List String)
 runSuite = do
   let () = linearProtocolSmoke
@@ -560,15 +549,3 @@ runSuite = do
     , vregPass
     , mxuPass
     ] ++ bndPass ++ shloPass ++ mosPass ++ uopPass)
-
-export
-main : IO ()
-main =
-  case runSuite of
-    Right ls => do
-      putStrLn "=== Google TPU v7 (Ironwood+ TPU7x) Proofs & Pure-Idris StableHLO + Mosaic Suite ==="
-      printLines ls
-      putStrLn ("ALL TPU v7 CONTRACT TESTS PASSED (" ++ show (length ls) ++ " checks).")
-    Left err => do
-      putStrLn ("TPU v7 TEST SUITE FAILED:\n" ++ err)
-      exitFailure

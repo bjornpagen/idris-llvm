@@ -22,6 +22,7 @@ import UOp.TargetProofs
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.STTables
+import UOp.Emit.LLVM.Release
 import UOp.Emit.LLVM.Types
 
 %hide Prelude.(>>)
@@ -683,10 +684,10 @@ atomConstant ctx si cl = do
                              else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
     SLSingle => failEmitVal ctx "payload constructor used as atom"
     SLTagged => do
-      mInner <- lookupNatMap mod.atomPool sumId
+      mInner <- lookupSumEntry mod.atomPool sumId
       inner <- case mInner of
                  Just t  => pure t
-                 Nothing => do t <- newSTNatMap 4; insertNatMap mod.atomPool sumId t; pure t
+                 Nothing => do t <- newSTNatMap 4; putSumEntry mod.atomPool sumId t; pure t
       mGv <- lookupNatMap inner ctorId
       case mGv of
         Just gv => pure (mkConst lPtr (llvmGlobalRef gv))
@@ -699,7 +700,7 @@ atomConstant ctx si cl = do
 public export
 emitAtomConstant : EmitCtx s -> Nat -> Nat -> ST s LlvmVal
 emitAtomConstant ctx sid cid = do
-  Just si <- lookupSum ctx.mod sid | _ => failEmitVal ctx "missing atom sum"
+  let Just si = findSum sid ctx.mod.layouts | _ => failEmitVal ctx "missing atom sum"
   Just cl <- pure (findCtor cid si) | _ => failEmitVal ctx "missing atom constructor"
   True <- pure (ctorIsAtom cl) | False => failEmitVal ctx "atom has fields"
   atomConstant ctx si cl

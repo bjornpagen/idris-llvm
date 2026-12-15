@@ -1401,8 +1401,7 @@ wireGuardRoundtrip GuardInRange     = Refl
 wireGuardRoundtrip GuardNonEmpty    = Refl
 wireGuardRoundtrip GuardFinite      = Refl
 wireGuardRoundtrip GuardFitsByte    = Refl
-wireGuardRoundtrip GuardHoldsString = Refl
-wireGuardRoundtrip GuardDistinctBuf = Refl
+wireGuardRoundtrip GuardTag         = Refl
 
 public export
 wireCrashRoundtrip : (c : CrashCause) -> crashCauseFromCode (crashCauseCode c) = Just c

@@ -24,10 +24,6 @@ record DefuncStats where
   dispatchFnsCreated : Nat
 
 public export
-emptyDefuncStats : DefuncStats
-emptyDefuncStats = MkDefuncStats 0 0 0 0
-
-public export
 Eq DefuncStats where
   a == b = a.lambdasLowered     == b.lambdasLowered
         && a.appliesDispatched  == b.appliesDispatched

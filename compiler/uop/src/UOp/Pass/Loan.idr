@@ -1,15 +1,17 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| An immutable record supplies a list. An iteration inspects its head
-||| and can advance only to its tail. The accumulator cannot originate
-||| in the loan. All counters start at zero and only increment locally.
+||| A worker borrows immutable rows. Its physical positions start at
+||| zero. Only the owner can relocate a result to the caller's counter.
 module UOp.Pass.Loan
 
+import Concurrent.Parallel
+import public Concurrent.Proof
 import Data.DPair
 import Data.List
 import Data.Nat
 import Data.List.Quantifiers
 import Data.Maybe
+import Data.SortedMap as SM
 import UOp.Arena
 import UOp.Switch
 import UOp.ExtSym
@@ -32,20 +34,23 @@ record Seed where
 
 seed : UIRModule -> Nat -> Nat -> FnGraph -> Maybe Seed
 seed m source result f = do
-  let [_, (TSum s, Borrow)] = f.params | _ => Nothing
   let [root] = f.regions | _ => Nothing
-  let [_, x] = root.params | _ => Nothing
+  row <- case root.args of
+    [x] => Just x
+    [_, x] => Just x
+    _ => Nothing
+  let (TSum s, Borrow) = argSpec row | _ => Nothing
   let [xs] = root.stmts | _ => Nothing
   _ <- guard (s == source && null root.decls)
-  Just [_] <- pure (lookup s m.sums) | _ => Nothing
-  Just [fields@(_ :: _)] <- pure (lookup result m.sums) | _ => Nothing
+  Just [_] <- pure (Data.List.lookup s m.sums) | _ => Nothing
+  Just [fields@(_ :: _)] <- pure (Data.List.lookup result m.sums) | _ => Nothing
   _ <- guard (all (== TBig) fields)
   sel <- at xs
   let (TSum seq, [arg], InstField owner 0 _) = viewNode sel | _ => Nothing
-  Just [[], [_, TSum next]] <- pure (lookup seq m.sums) | _ => Nothing
+  Just [[], [_, TSum next]] <- pure (Data.List.lookup seq m.sums) | _ => Nothing
   (_, args, InstTailCall name) <- map viewNode (at root.term) | _ => Nothing
   let z :: _ = args | _ => Nothing
-  _ <- guard (owner == source && arg == x && seq == next &&
+  _ <- guard (owner == source && arg == row.argId && seq == next &&
               args == map (const z) fields ++ [xs])
   (_, [], InstConst (CBig 0)) <- map viewNode (at z) | _ => Nothing
   _ <- guard (all (\n => elem n.nodeId [xs,z,root.term]) f.nodes)
@@ -59,26 +64,24 @@ seed m source result f = do
 
 record View where
   constructor Indexed
-  defs : DenseIndex UOpNode
-  regions : DenseIndex RegionNode
+  defs : SM.SortedMap UOpId UOpNode
+  regions : SM.SortedMap RegionId RegionNode
 
 node : View -> Nat -> Maybe UOpNode
-node v u = denseLookup u v.defs
+node v u = SM.lookup u v.defs
 
--- The only non-singleton projections are guarded by the matching tag
--- in the immediate parent. Another key or default targeting this arm
--- would invalidate the constructor premise.
+-- Project a variant only when every way into this arm selects it.
 guarded : UIRModule -> View -> RegionId -> UOpId -> Nat -> Nat -> Bool
-guarded m v here arg s k = case lookup s m.sums of
+guarded m v here arg s k = case Data.List.lookup s m.sums of
   Just [_] => k == 0
-  _ => fromMaybe False $ do
-    r <- denseLookup here v.regions
+  Nothing => False
+  Just cs => fromMaybe False $ do
+    r <- SM.lookup here v.regions
     p <- r.parent
-    parent <- denseLookup p v.regions
+    parent <- SM.lookup p v.regions
     (_, [tag], InstSwitch arms def) <- map viewNode (node v parent.term) | _ => Nothing
     (_, [x], InstTag) <- map viewNode (node v tag) | _ => Nothing
-    SoleKey ctor <- lookup here (switchEntries arms def) | _ => Nothing
-    pure (x == arg && ctor == cast k)
+    pure (x == arg && armCtor (length cs) here arms def == Just k)
 
 record Cursor where
   constructor Descend
@@ -90,23 +93,23 @@ record Cursor where
 -- on Nil. All other exits are jumps; there are no other loops or joins.
 enter : Seed -> View -> Nat -> Maybe Cursor
 enter start v result = do
-  root <- denseLookup start.body.root v.regions
+  root <- SM.lookup start.body.root v.regions
   let [(0,l)] = root.decls | _ => Nothing
   let [] = root.stmts | _ => Nothing
   (_, init, InstJump target) <- map viewNode (node v root.term) | _ => Nothing
   _ <- guard (target == l && init == root.params)
-  body <- denseLookup l v.regions
+  body <- SM.lookup l v.regions
   Just EnterLoop <- pure (transferClass root.rgnId [] body) | _ => Nothing
   let [test] = body.stmts | _ => Nothing
   (_, [x], InstTag) <- map viewNode (node v test) | _ => Nothing
   (_, [tag], InstSwitch [(1,cons)] nil) <- map viewNode (node v body.term) | _ => Nothing
   _ <- guard (test == tag && cons /= nil)
-  done <- denseLookup nil v.regions
+  done <- SM.lookup nil v.regions
   let [make] = done.stmts | _ => Nothing
   (_, fields, InstCon s 0 FreshCell) <- map viewNode (node v make) | _ => Nothing
   (_, out, InstReturn) <- map viewNode (node v done.term) | _ => Nothing
   _ <- guard (s == result && out == [make] && body.params == fields ++ [x])
-  cell <- denseLookup cons v.regions
+  cell <- SM.lookup cons v.regions
   t <- find (\n => n.home == cons && n.src == [x] &&
                    n.instr == InstField start.spine 1 1) start.body.nodes
   _ <- guard (elem t.nodeId cell.stmts)
@@ -172,12 +175,83 @@ doubleRoom slots =
 
 TickLimit : Type
 TickLimit = {count, used, slots : Nat} -> LTE count used -> LTE (S used) (S slots) ->
-            (LTE (S count) (S used), LT (S count) (S slots + S slots))
+            ( LTE (S count) (S used), LT (S count) (S slots + S slots)
+            , S (S count + S count) = S (S (S (count + count))) )
 
 0 tick : TickLimit
-tick {slots} bound room =
+tick {count} {slots} bound room =
   let next = LTESucc bound in
-  (next, transitive (LTESucc (transitive next room)) (doubleRoom slots))
+  ( next, transitive (LTESucc (transitive next room)) (doubleRoom slots)
+  , cong (S . S) (sym (plusSuccRightSucc count count)) )
+
+-- Decode the predecessor of a nonzero word. A pair of successors
+-- increments the displacement without changing the low-bit decision.
+0 fieldsOf : Nat -> (Bool,Nat)
+fieldsOf Z = (True,0)
+fieldsOf (S Z) = (False,0)
+fieldsOf (S (S k)) = map S (fieldsOf k)
+
+0 unpack : (i : Nat) -> (fieldsOf (i+i) = (True,i), fieldsOf (S (i+i)) = (False,i))
+unpack Z = (Refl, Refl)
+unpack (S i) =
+  rewrite sym (plusSuccRightSucc i i) in
+  (cong (map S) (fst (unpack i)), cong (map S) (snd (unpack i)))
+
+public export
+0 ownerOrdinal : (s -> Nat -> s) -> (s -> s) -> s -> Maybe Nat -> Maybe s
+ownerOrdinal add done z (Just (S k)) = case fieldsOf k of
+  (True,i) => Just (add z i)
+  (False,n) => Just (done (add z n))
+ownerOrdinal _ _ _ _ = Nothing
+
+0 translated : (step, done : s -> s) -> (add : s -> Nat -> s) -> (z : s) ->
+               ((i : Nat) -> add z i = advanceBy step z i) -> (n : Nat) -> (hit : Maybe Nat) ->
+               ownerOrdinal add done z (Just (ownerCode n hit)) =
+               Just (selectAt step done z n hit)
+translated step done add z direct n Nothing =
+  rewrite snd (unpack n) in cong (Just . done) (direct n)
+translated step done add z direct n (Just i) =
+  rewrite fst (unpack i) in cong Just (direct i)
+
+-- The row decision at the final definition must pay the call recorded
+-- by the source scan. Bounds alone would also accept a plausible lie.
+-- Coverage supplies its exact words and the gate retires every claim.
+public export
+0 RetireAs : String -> String -> Type
+RetireAs expected emitted =
+  {0 a, s : Type} -> {0 reply : Maybe Nat} ->
+  (invoke : String -> a -> Bool) -> (step, done : s -> s) -> (add : s -> Nat -> s) ->
+  ((x : s) -> add x 0 = x) -> ((x : s) -> (i : Nat) -> add x (S i) = step (add x i)) ->
+  (z : s) -> (xs : List a) ->
+  Retirement.Answer (invoke emitted) xs reply ->
+  ownerOrdinal add done z reply =
+  Just (Retirement.search (invoke expected) step done z xs)
+
+export
+0 retireAs : {0 expected, emitted : String} -> expected = emitted -> RetireAs expected emitted
+retireAs {expected} Refl invoke step done add base next z xs answer =
+  rewrite Retirement.answerCode (invoke expected) xs answer in
+  trans (translated step done add z (displacement step add base next z)
+            (length xs) (firstFailure (Retirement.checkBit (invoke expected)) 0 xs))
+        (cong Just (byOffset (invoke expected) step done z xs))
+
+-- The allocation bound is strict. Even the doubled SUCCESS word
+-- fits. No logical starting value or end enters this machine bound.
+0 twice : (x,y : Nat) -> LTE x y -> LTE (x + x) (y + y)
+twice Z y _ = LTEZero
+twice (S x) (S y) (LTESucc le) =
+  rewrite sym (plusSuccRightSucc x x) in
+  rewrite sym (plusSuccRightSucc y y) in LTESucc (LTESucc (twice x y le))
+
+public export
+OffsetRoom : Type
+OffsetRoom = (i,count,slots : Nat) -> LTE i count -> LT count slots ->
+             (S i + S i = S (S (i + i)), LTE (S i + S i) (slots + slots))
+
+export
+0 offsetFits : OffsetRoom
+offsetFits i count slots hit room =
+  (cong S (sym (plusSuccRightSucc i i)), twice (S i) slots (transitive (LTESucc hit) room))
 
 updated : UOpId -> UOpId -> List UOpId -> List UOpId
 updated x add = map (\u => if u == x then add else u)
@@ -269,14 +343,22 @@ closed m v c result n =
         _ => False
       _ => False
 
-index : Seed -> View
-index start = Indexed (denseFromKeyed (.nodeId) start.body.nodes)
-                      (denseFromKeyed (.rgnId) start.body.regions)
+index : FnGraph -> View
+index f = Indexed (foldl (\acc,n => SM.insert n.nodeId n acc) SM.empty f.nodes)
+                  (foldl (\acc,r => SM.insert r.rgnId r acc) SM.empty f.regions)
 
--- Only an immediate or one reserved destination can cross the worker
--- boundary. The latter denotes the exact projection, loop and exit cell.
-public export
-data Production = ByValue | IntoCell UOpNode FnGraph UOpId CtorLayout
+-- A conditional projection is licensed at its own occurrence. In
+-- particular a sibling switch on another argument cannot prove it.
+export
+guardedReads : UIRModule -> FnGraph -> Bool
+guardedReads m f = all (allowed (index f)) f.nodes
+  where
+    allowed : View -> UOpNode -> Bool
+    allowed v n = case n.instr of
+      InstField s k _ => case n.src of
+        [x] => guarded m v n.home x s k
+        _ => False
+      _ => True
 
 destination : LayoutTable -> Nat -> Cursor -> Maybe CtorLayout
 destination layouts result c = do
@@ -286,21 +368,35 @@ destination layouts result c = do
   _ <- guard (map (.ty) slots == map (const TBig) c.counters)
   pure cell
 
+-- Only the zero-seeded entry of this exact body can use immediate ticks.
+-- Its ordinary callers may supply arbitrary heap counters.
 export
-data Scan : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> (0 source, result : Nat) ->
-            (0 f : FnGraph) -> (whereTo : Production) -> Type where
+data CounterScan : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> (0 source, result : Nat) ->
+                   (0 f : FnGraph) -> UOpNode -> FnGraph -> UOpId -> CtorLayout -> Type where
   Certified : {0 result : Nat} -> (0 start : Seed) -> (0 v : View) -> (0 pos : Cursor) ->
               (0 initial : seed m source result f = Just start) ->
-              (0 indexed : index start = v) ->
+              (0 indexed : index start.body = v) ->
               (0 descending : enter start v result = Just pos) ->
               (0 linear : All (Progress start v pos) start.body.regions) ->
               (0 pureOps : all (closed m v pos result) start.body.nodes = True) ->
               (0 layout : destination layouts result pos = Just cell) ->
-              Scan m layouts source result f (IntoCell start.selector start.body pos.exitCell cell)
+              CounterScan m layouts source result f start.selector start.body pos.exitCell cell
+
+public export
+data Production : Type where
+  ByValue : Production
+  IntoCell : (selector : UOpNode) -> (body : FnGraph) -> (make : UOpId) -> (cell : CtorLayout) ->
+             {0 counted : CounterScan m layouts source result f selector body make cell} -> Production
+
+export
+data Scan : (0 m : UIRModule) -> (0 layouts : LayoutTable) -> (0 source, result : Nat) ->
+            (0 f : FnGraph) -> (whereTo : Production) -> Type where
+  Selected : (0 counted : CounterScan m layouts source result f sel g make cell) ->
+             Scan m layouts source result f (IntoCell sel g make cell {counted})
 
 certify : (m : UIRModule) -> (layouts : LayoutTable) -> (0 source : Nat) -> (result : Nat) ->
           (0 f : FnGraph) -> (s : Seed) -> (0 start : seed m source result f = Just s) ->
-          (v : View) -> (0 exact : index s = v) ->
+          (v : View) -> (0 exact : index s.body = v) ->
           Maybe (Subset Production (Scan m layouts source result f))
 certify m layouts source result f s start v exact with (enter s v result) proof down
   _ | Nothing = Nothing
@@ -310,12 +406,13 @@ certify m layouts source result f s start v exact with (enter s v result) proof 
       _ | False = Nothing
       _ | True with (destination layouts result pos) proof layout
         _ | Nothing = Nothing
-        _ | Just cell = Just (Element (IntoCell s.selector s.body pos.exitCell cell)
-                              (Certified s v pos start exact down progress pureOps layout))
+        _ | Just cell =
+          let 0 counted = Certified s v pos start exact down progress pureOps layout
+          in Just (Element (IntoCell s.selector s.body pos.exitCell cell {counted}) (Selected counted))
 
 export
 scan : (m : UIRModule) -> (layouts : LayoutTable) -> (source, result : Nat) -> (f : FnGraph) ->
        Maybe (Subset Production (Scan m layouts source result f))
 scan m layouts source result f with (seed m source result f) proof start
   _ | Nothing = Nothing
-  _ | Just s = certify m layouts source result f s start (index s) Refl
+  _ | Just s = certify m layouts source result f s start (index s.body) Refl

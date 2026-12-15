@@ -16,6 +16,20 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
+-- An ordinal always names a position in one specific source inventory.
+public export
+data SuffixAt : List a -> Nat -> List a -> Type where
+  Start : SuffixAt fs 0 fs
+  Next : SuffixAt fs i (f :: xs) -> SuffixAt fs (S i) xs
+
+export
+0 uniqueSuffix : {0 xs, ys : List a} -> SuffixAt fs i xs -> SuffixAt fs i ys -> xs = ys
+uniqueSuffix Start Start = Refl
+uniqueSuffix (Next l) (Next r) = tails (uniqueSuffix l r)
+  where
+    tails : {0 xs, ys : List a} -> x :: xs = y :: ys -> xs = ys
+    tails Refl = Refl
+
 -- A left fold over actions builds a growing closure around the entire
 -- prefix. Run each step before recursing, carrying only the actual value.
 export
@@ -35,9 +49,10 @@ mapListST f xs = map reverse (mapReverseST f xs)
 
 -- Substitution may fail on an unresolved edge. Count and order are
 -- preserved by the traversal itself, with no post-pass over the operands.
-export
-remapSrcM : Monad m => (UOpId -> m UOpId) -> (xs : List UOpId) -> m (Remap xs)
-remapSrcM f xs = go xs [] (plusZeroRightNeutral (length xs))
+renameOnto : Monad m => (UOpId -> m UOpId) -> (us, acc : List UOpId) ->
+             (0 count : length us + length acc = length xs) -> m (Remap xs)
+renameOnto f [] acc count = pure (Remapped (reverse acc)
+  (trans (reversed acc []) (trans (plusZeroRightNeutral (length acc)) count)))
   where
     0 reversed : (us, acc : List UOpId) ->
                  length (reverseOnto acc us) = length us + length acc
@@ -45,13 +60,41 @@ remapSrcM f xs = go xs [] (plusZeroRightNeutral (length xs))
     reversed (u :: us) acc = trans (reversed us (u :: acc))
                                     (sym (plusSuccRightSucc (length us) (length acc)))
 
-    go : (us, acc : List UOpId) ->
-         (0 count : length us + length acc = length xs) -> m (Remap xs)
-    go [] acc count = pure (Remapped (reverse acc)
-      (trans (reversed acc []) (trans (plusZeroRightNeutral (length acc)) count)))
-    go (u :: us) acc count = do
-      v <- f u
-      go us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count)
+renameOnto f (u :: us) acc count = do
+  v <- f u
+  renameOnto f us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count)
+
+export
+remapSrcM : Monad m => (UOpId -> m UOpId) -> (xs : List UOpId) -> m (Remap xs)
+remapSrcM f xs = renameOnto f xs [] (plusZeroRightNeutral (length xs))
+
+-- If each successful lookup supplies the original value, simultaneous
+-- substitution preserves the entire operand vector, including repeats.
+-- This is the actual partial traversal used for cloning and projection.
+0 mapBack : (f : UOpId -> a) -> (ys, acc : List UOpId) ->
+            map f (reverseOnto ys acc) = reverseOnto (map f ys) (map f acc)
+mapBack f ys [] = Refl
+mapBack f ys (x :: xs) = mapBack f (x :: ys) xs
+
+export
+0 projectionReads : (resolveId : UOpId -> Maybe UOpId) -> (oldValue, newValue : UOpId -> a) ->
+                    (pays : (u, v : UOpId) -> resolveId u = Just v -> newValue v = oldValue u) ->
+                    (n : UOpNode) -> (moved : Remap n.src) ->
+                    remapSrcM resolveId n.src = Just moved ->
+                    map newValue (withNodeSrc n moved).src = map oldValue n.src
+projectionReads resolveId oldValue newValue pays n moved ok =
+  consume n.src [] (plusZeroRightNeutral (length n.src)) moved ok
+  where
+    0 consume : (us, acc : List UOpId) ->
+                (count : length us + length acc = length n.src) -> (r : Remap n.src) ->
+                renameOnto resolveId us acc count = Just r ->
+                map newValue (withNodeSrc n r).src = reverseOnto (map oldValue us) (map newValue acc)
+    consume [] acc count _ Refl = mapBack newValue [] acc
+    consume (u :: us) acc count r done with (resolveId u) proof found
+      consume (u :: us) acc count r Refl | Nothing impossible
+      _ | Just v =
+        rewrite sym (pays u v found) in
+        consume us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count) r done
 
 -- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
 

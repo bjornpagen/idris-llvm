@@ -19,12 +19,14 @@ import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Data.String
 import UOp.Arena
 import UOp.Bits
 import public UOp.Emit.TPU.Types
 import UOp.ExtSym
 import UOp.Op
+import UOp.Request
 import UOp.Schedule.Contraction
 import UOp.Schedule.Physical
 import UOp.Schedule.Search
@@ -541,6 +543,11 @@ tensorDType TF8E4M3           = Just TpuF8E4M3FN
 tensorDType TF8E5M2           = Just TpuF8E5M2
 tensorDType _                 = Nothing
 
+-- Half storage is admitted separately from the arithmetic performed on it.
+storageType : Ty -> Maybe TpuDType
+storageType TF16 = Just TpuF16
+storageType ty = tensorDType ty
+
 staticExtentAllowZero : SM.SortedMap UOpId UOpNode -> String -> Maybe UOpId -> Either TpuEmitErr Nat
 staticExtentAllowZero nm fnName mUid =
   case map viewNode (mUid >>= (\u => SM.lookup u nm)) of
@@ -639,9 +646,7 @@ lowerDenseDot fg d seed bounds = do
            "non-tight row strides cannot lower directly to contiguous stablehlo.dot_general"
            "use contiguous row strides matching extent (or explicit stablehlo.slice in subgraph)"
     else pure ()
-  let storage = case (inEl, d.accTy) of
-                  (TF16, TF32) => Just TpuF16
-                  _ => tensorDType inEl
+  let storage = if d.accTy == TF32 then storageType inEl else tensorDType inEl
   Just inDt <- pure storage
     | Nothing => refuse fg.fnName RuleUnsupportedDType
                    ("unsupported TPU compute input dtype " ++ show inEl)
@@ -1075,6 +1080,37 @@ lowerUOpWithBindingPlan checked colls = do
   let modTxt = emitShloModule (MkShloModule fn.funcName plan.numPartitions plan.numReplicas [fn])
   Right (MkTpuEmitArtifact modTxt plan)
 
+||| Caller storage follows the tensor ABI in argument then result order.
+||| Even a dot with zero output rows has a formal right-hand tensor.
+||| Its full backing must fit although the graph performs no reads.
+export
+lowerBoundRows : VerifiedKernel -> List LaunchArg -> Either TpuEmitErr TpuEmitArtifact
+lowerBoundRows checked args = do
+  Right (slots, env) <- pure (bindRows checked args)
+    | Left err => bad err
+  artifact <- lowerUOpWithBindingPlan checked []
+  let plan = artifact.bindingPlan
+  (base, results) <- cover env CallerInput 0 0 slots plan.argBindings
+  (_, []) <- cover env CallerOutput base 0 results plan.outBindings
+    | _ => bad "unused caller storage"
+  pure artifact
+  where
+    bad : String -> Either TpuEmitErr a
+    bad msg = refuse checked.graph.fnName RuleMalformedIr msg
+                "bind the ordered physical input tensors followed by distinct output tensors"
+
+    cover : DomainEnv -> TpuArgRole -> Nat -> Nat -> List KernelParam -> List TpuArgBinding ->
+            Either TpuEmitErr (Nat, List KernelParam)
+    cover _ _ i _ rest [] = Right (i, rest)
+    cover _ _ _ _ [] (_ :: _) = bad "missing tensor storage"
+    cover env role i j (slot :: rest) (b :: bs) = do
+      unless (b.role == role && b.argIndex == j && isOutputParam slot == (role == CallerOutput)
+              && storageType (arrayElemTy slot.ty) == Just b.physicalDType)
+             (bad ("tensor binding mismatch at " ++ slot.name))
+      let bytes = tpuTensorBytes (foldl (*) 1 b.physicalShape) b.physicalDType
+      Right () <- pure (env.requireBytes (AtSlot i) bytes) | Left err => bad err
+      cover env role (S i) (S j) rest bs
+
 ||| Classify by the loop nest before resolving sizes so a rejected dot
 ||| cannot be reinterpreted as a row reduction when one extent is dynamic.
 public export
@@ -1084,8 +1120,11 @@ lowerUOpToStableHlo fg colls = map (.stableHloText) (lowerUOpWithBindingPlan fg 
 -- 5. Whole-Program StableHLO Module & Composed Subgraph Emission (Wave 2)
 
 hasDuplicateNames : List String -> Bool
-hasDuplicateNames []        = False
-hasDuplicateNames (x :: xs) = elem x xs || hasDuplicateNames xs
+hasDuplicateNames = go SS.empty
+  where
+    go : SS.SortedSet String -> List String -> Bool
+    go _ [] = False
+    go seen (x :: xs) = SS.contains x seen || go (SS.insert x seen) xs
 
 ||| Lower multiple `FnGraph`s into a single whole-program StableHLO `module @modName`
 ||| alongside its `TpuBindingPlan`.
@@ -1095,7 +1134,11 @@ public export
 lowerModuleToStableHlo : String -> List VerifiedKernel -> List IciCollective -> Either TpuEmitErr TpuEmitArtifact
 lowerModuleToStableHlo modName [] _ =
   refuse modName RuleMalformedIr "cannot emit empty StableHLO module" "supply at least one FnGraph"
-lowerModuleToStableHlo modName fns colls = do
+lowerModuleToStableHlo modName fns@(first :: more) colls = do
+  let hw = targetKey (kernelTarget first)
+  unless (all (\k => targetKey (kernelTarget k) == hw) more)
+    (refuse modName RuleMalformedIr "mixed device plans in StableHLO module"
+       "schedule all functions for the same TPU profile")
   if hasDuplicateNames (map (\k => k.graph.fnName) fns)
     then refuse modName RuleMalformedIr
            "duplicate function names inside whole-program StableHLO module"

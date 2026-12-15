@@ -52,7 +52,7 @@ knownTag nd cid = (mkPureNode nd.nodeId (TInt W32 Unsigned) nd.home []
                     (InstConst (CBits W32 Unsigned (cast cid)))).node
 
 public export
-foldLocalConFieldsST : STTable s (List (List Ty)) -> FnGraph -> ST s (FnGraph, Bool)
+foldLocalConFieldsST : ConstructorRows -> FnGraph -> ST s (FnGraph, Bool)
 foldLocalConFieldsST sumTbl fg0 =
   ifST (any (\nd => nd.op == OpReset || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
         || not (any (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
@@ -70,6 +70,7 @@ foldLocalConFieldsST sumTbl fg0 =
         erased  <- newSTBitSet nCap
         whileFuelST (S (length fg0.nodes)) (do
           g <- readSTRef gRef
+          fields <- newSTTable nCap
           clearST nm; clearST rm; clearST subst; clearST tConsts
           clearAllST killed; clearAllST erased
           forEachST g.nodes (\nd => insertST nm nd.nodeId nd)
@@ -83,8 +84,7 @@ foldLocalConFieldsST sumTbl fg0 =
             etaBase <- case nd.instr of
               InstCon sid cid FreshCell =>
                 ifST (null nd.src) (pure Nothing) (do
-                  mcs <- lookupST sumTbl sid
-                  case mcs >>= nthList cid of
+                  case fieldsAt sumTbl sid cid of
                     Nothing => pure Nothing
                     Just ctorTys =>
                       ifST (length ctorTys /= length nd.src) (pure Nothing) (do
@@ -114,8 +114,14 @@ foldLocalConFieldsST sumTbl fg0 =
                     kc <- findKnownConST rLim nm rm nd.home src0
                     case (nd.instr, kc) of
                       (InstField asid acid afi, Just (sid, cid, flds)) =>
-                        whenST (sid == asid && cid == acid) (
-                          whenJustST (nthList afi flds) (\rep => do
+                        whenST (sid == asid && cid == acid) (do
+                          row <- lookupST fields src0 >>= \case
+                            Just row => pure row
+                            Nothing => do
+                              let row = slotsOf flds
+                              insertST fields src0 row
+                              pure row
+                          whenJustST (slotAt afi row) (\rep => do
                             insertST subst nd.nodeId rep; writeSTRef hasSubRef True
                             setBitST killed nd.nodeId; setBitST erased nd.nodeId; writeSTRef hasErRef True
                             writeSTRef progRef True))

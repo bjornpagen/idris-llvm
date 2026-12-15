@@ -287,7 +287,7 @@ conversions vc = do
 -- CPU and static tensor clients submit the original row layout.
 -- GPU launch plans also account for implicit outputs and tiled addressing.
 export
-bindRows : VerifiedKernel -> List LaunchArg -> Either String (List KernelParam)
+bindRows : VerifiedKernel -> List LaunchArg -> Either String (List KernelParam, DomainEnv)
 bindRows kernel args = do
   let fg = kernel.graph
   Just (slots, _) <- pure (kernelBindings fg (indexArgs fg.regions) (const False))
@@ -300,7 +300,7 @@ bindRows kernel args = do
       RhsBlockedN _ => Left (show (RejectUnsupportedEpilogue "blocked RHS requires tiled addressing"))
     ProductForm _ _ (Left err) => Left (show err)
     OtherForm err => Left (show err)
-  pure slots
+  pure (slots, env)
 
 ||| Check the supplied storage against the same graph whose row kernel
 ||| will be emitted. The partition is valid for every invocation.
@@ -311,7 +311,7 @@ planCpuKernel kernel args = do
   if (kernelTarget kernel).backend /= BackendLLVM || isTpuKernel kernel
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
-  slots <- bindRows kernel args
+  (slots, _) <- bindRows kernel args
   traverse_ cpuSlot slots
   case kernelForm kernel of
     ArrayForm op => do

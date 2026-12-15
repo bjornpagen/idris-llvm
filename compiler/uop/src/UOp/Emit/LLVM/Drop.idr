@@ -25,17 +25,26 @@ import UOp.Emit.LLVM.Shard
 
 -- 1. Helper Symbol Naming & Release Component Planning
 
+-- A local definition and a hidden import claim the same symbol slot.
+-- A helper must always refer to a sum of this module.
+claimSymbol : ModCtx s -> STBitSet s -> Nat -> ST s Bool
+claimSymbol mod seen sid = do
+  Just slot <- pure (sumSlot sid mod.layouts)
+    | Nothing => do recordError mod "missing release layout"; pure False
+  taken <- testBitST seen slot
+  unlessST taken (setBitST seen slot)
+  pure (not taken)
+
 -- Register all local definitions before emitting any body. The remaining
 -- first uses need one hidden import, including calls inside generated helpers.
 callSumRelease : EmitCtx s -> Nat -> LlvmVal -> ST s ()
 callSumRelease ctx sid val = do
-  stepped <- containsNatMap ctx.mod.sumSccGroup sid
+  stepped <- isJust <$> lookupSumEntry ctx.mod.sumSccGroup sid
   let nm = sumReleaseName sid
       cc = if stepped then CCTail else CCC
   whenST (ctx.mod.shardRole /= ShardSingle) $ do
-    done <- testBitST ctx.mod.sumReleaseKnown sid
-    unlessST done $ do
-      setBitST ctx.mod.sumReleaseKnown sid
+    fresh <- claimSymbol ctx.mod ctx.mod.sumReleaseKnown sid
+    whenST fresh $ do
       let args = (lPtr, cellArgAttrs 8) :: (if stepped then [(lI64, "")] else [])
       _ <- declareHiddenExtern ctx.mod (MkExternDecl nm "" "nounwind" lVoid args True cc)
       pure ()
@@ -55,22 +64,24 @@ public export
 releaseGroups : LayoutTable -> LlvmEmitOptions -> List ReleaseGroup
 releaseGroups tbl opts =
   if opts.emitNvptxIr then [] else runST (\s => do
-    let cap = foldl (\n, si => max n (S si.sumId)) 0 tbl.sums
+    let cap = sumCount tbl
     adj <- newSTIdTable {s} cap (the (List Nat) [])
-    forEachST tbl.sums (\si =>
-      eachReleaseTarget si (\tid =>
-        whenST (isJust (findSum tid tbl)) (modifyIdTable adj si.sumId (tid ::))))
+    forRangeST 0 cap (\slot =>
+      whenJustST (sumAtSlot slot tbl) (\si =>
+        eachReleaseTarget si (\tid =>
+          whenJustST (sumSlot tid tbl) (\target => modifyIdTable adj slot (target ::)))))
     groups <- strongComponentsST adj
-    out <- newSTVec {s} (length tbl.sums)
+    out <- newSTVec {s} cap
     forEachST groups (\ids => case ids of
       [] => pure ()
-      sid :: rest => do
-        let members = mapMaybe (flip findSum tbl) ids
+      slot :: rest => do
+        let Just first = sumAtSlot slot tbl | Nothing => pure ()
+        let members = first :: mapMaybe (flip sumAtSlot tbl) rest
         whenST (any sumNeedsReleaseHelper members) $ do
-          edges <- readIdTableOr adj sid []
-          let stepped = not (isNil rest) || elem sid edges
+          edges <- readIdTableOr adj slot []
+          let stepped = not (isNil rest) || elem slot edges
               weight = foldl (\w, si => w + releaseWeight si) 0 members
-          _ <- pushSTVec out (MkReleaseGroup (if stepped then Just sid else Nothing) members weight)
+          _ <- pushSTVec out (MkReleaseGroup (if stepped then Just first.sumId else Nothing) members weight)
           pure ())
     toListSTVec out)
 
@@ -83,7 +94,7 @@ freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft
 public export
 freeSumCell : EmitCtx s -> LlvmVal -> Nat -> CtorLayout -> ST s ()
 freeSumCell ctx val sid cl = do
-  entry <- lookupNatMap ctx.mod.unsizedCells sid
+  entry <- lookupSumEntry ctx.mod.unsizedCells sid
   unknown <- case entry of
     Nothing => pure False
     Just RawSum => pure True
@@ -99,8 +110,7 @@ mutual
   dropSlot : Sink s -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
   dropSlot sink ctx elem elTy = whenST (isManagedTy elTy) $ case elTy of
     TSum sid => do
-      msi <- lookupSum ctx.mod sid
-      case msi of
+      case findSum sid ctx.mod.layouts of
         Just si => unlessST (si.maxCellBytes == 0) (dropNZ elem elTy)
         Nothing => dropNZ elem elTy
     TProd els => dropProd sink ctx elem 0 els Nothing
@@ -154,8 +164,7 @@ mutual
       _ => case dk of
         DropUnshare => case ty of
           TSum sid => do
-            msi <- lookupSum ctx.mod sid
-            case msi of
+            case findSum sid ctx.mod.layouts of
               Just si => whenST (si.maxCellBytes > 0) (emitOnSumHeap ctx val (Just si) "unsh" (emitUnshareFast ctx val))
               Nothing => emitUnshareFast ctx val
           _ => emitUnshareFast ctx val
@@ -164,8 +173,7 @@ mutual
             isL <- emitLastBigFast ctx val
             emitIfTrue ctx isL "drop.big" (do p <- emitCastInst ctx "inttoptr" val lPtr; freeTokCall ctx p)
           TSum sid => do
-            msi <- lookupSum ctx.mod sid
-            whenJustST msi (\si =>
+            whenJustST (findSum sid ctx.mod.layouts) (\si =>
               unlessST (si.maxCellBytes == 0) $
                 emitOnSumHeap ctx val (Just si) "niche" $ do
                   isL <- emitLastCellFast ctx val
@@ -174,7 +182,7 @@ mutual
                       (sink sid val)
                       (case si.uniformCellBytes of
                          Just sz => do
-                           unknown <- containsNatMap ctx.mod.unsizedCells sid
+                           unknown <- isJust <$> lookupSumEntry ctx.mod.unsizedCells sid
                            ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val sz)
                          Nothing => freeTokCall ctx val))
           _ => do
@@ -205,9 +213,8 @@ emitDropOfTy ctx = dropValue (callSumRelease ctx) ctx
 public export ensureSumReleaseChildrenHelper : ModCtx s -> SumLayoutInfo -> ST s String
 ensureSumReleaseChildrenHelper mod si = do
   let nm = sumReleaseChildName si.sumId
-  done <- testBitST mod.sumReleaseChildDone si.sumId
-  unlessST done $ do
-    setBitST mod.sumReleaseChildDone si.sumId
+  fresh <- claimSymbol mod mod.sumReleaseChildDone si.sumId
+  whenST fresh $ do
     _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
@@ -294,7 +301,7 @@ emitSumSccStep mod myGrp shape si = do
     -- Only a cell that passed its last-owner gate can occupy the cursor.
     enqueue : EmitCtx s -> Cursor -> Nat -> LlvmVal -> ST s ()
     enqueue ctx (MkCursor ncS nsS npS) sid cell = do
-      group <- lookupNatMap mod.sumSccGroup sid
+      group <- lookupSumEntry mod.sumSccGroup sid
       ifST (resumesIn (Just myGrp) group)
         (do prev <- loadAt ctx lPtr ncS 0 0
             has <- emitICmp ctx "ne" prev nullPtr
@@ -331,7 +338,7 @@ emitSumSccStep mod myGrp shape si = do
       emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
         children <- newSTRef (the (List (Ty, LlvmVal)) [])
         forEachManagedField ctx curCell cl (\slot, fv => do
-          crossing <- anyListST (\sid => resumesIn (Just myGrp) <$> lookupNatMap mod.sumSccGroup sid)
+          crossing <- anyListST (\sid => resumesIn (Just myGrp) <$> lookupSumEntry mod.sumSccGroup sid)
                                 (releaseTargets slot.ty)
           ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
         rev <- readSTRef children
@@ -340,8 +347,7 @@ emitSumSccStep mod myGrp shape si = do
             freeSumCell ctx curCell si.sumId cl
             bb <- getInsertBlock ctx; addPhiIncoming ctx popPushedPhi initPushed bb; emitBr ctx popOrRetBB
           [(TSum cSid, fv)] => do
-            layout <- lookupSum mod cSid
-            dying <- emitIsDyingSum ctx fv layout
+            dying <- emitIsDyingSum ctx fv (findSum cSid mod.layouts)
             freeSumCell ctx curCell si.sumId cl
             tailOrPop dying (Fixed cSid) fv initPushed
           fs => do
@@ -373,7 +379,9 @@ emitSumRelease mod si = do
 public export
 emitSumReleases : ModCtx s -> Bool -> List ReleaseGroup -> ST s ()
 emitSumReleases mod hasSharedPop groups = do
-  forEachST groups (\g => forEachST g.members (setBitST mod.sumReleaseKnown . sumId))
+  forEachST groups (\g => forEachST g.members (\si => do
+    _ <- claimSymbol mod mod.sumReleaseKnown si.sumId
+    pure ()))
   let defs = case mod.shardRole of
                ShardSingle => mod
                _ => { helperVis := VisHidden } mod

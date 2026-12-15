@@ -15,7 +15,10 @@ import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
 import UOp.Pass.FoldPlan
+import UOp.Pass.FrameCycles
 import UOp.Pass.InlineGraph
+import UOp.Pass.Layout
+import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
 import UOp.Pass.Tail
@@ -38,8 +41,8 @@ record Producer where
   sid : Nat
   exits : List Exit
 
--- An exit transfers precisely the references the constructor would own.
--- A static value, an already shared result, or a reuse token cannot do so.
+-- A nullary exit selects a continuation without transferring a cell.
+-- A payload exit must own the fields at the very end of its activation.
 producer : FnGraph -> Maybe Producer
 producer g = do
   TSum sid <- pure g.retTy | _ => Nothing
@@ -48,8 +51,7 @@ producer g = do
   args <- g.rootArgs
   guard (all (\a => a.argMode /= Borrow) args)
   guard (all (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) g.regions)
-  let backs = filter (\n => n.op == OpTailCall) g.nodes
-  guard (not (null backs) && all recur backs)
+  guard (all returnsHere g.nodes)
   let nm = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
   es <- traverse (exit nm sid) (filter (\n => n.op == OpReturn) g.nodes)
   guard (not (null es))
@@ -57,23 +59,29 @@ producer g = do
   guard (all (\n => n.op == OpReturn || all (\v => not (elem v cs)) n.src) g.nodes)
   pure (Produces g sid es)
   where
-    recur : UOpNode -> Bool
-    recur n = case n.instr of
+    returnsHere : UOpNode -> Bool
+    returnsHere n = case n.instr of
       InstTailCall name => name == g.fnName
-      _ => False
+      InstCall name => name /= g.fnName
+      _ => True
     exit : SM.SortedMap UOpId UOpNode -> Nat -> UOpNode -> Maybe Exit
     exit nm sid ret = do
       [v] <- pure ret.src | _ => Nothing
       con <- SM.lookup v nm
-      InstCon s cid FreshCell <- pure con.instr | _ => Nothing
-      guard (s == sid && con.home == ret.home && not (null con.src))
-      r <- lookupRegion ret.home g.regions
-      guard (r.term == ret.nodeId && take 1 (reverse r.stmts) == [v])
-      pure (Returns cid v ret.nodeId con.src)
+      case con.instr of
+        InstConst (CAtom s cid) => do
+          guard (s == sid)
+          pure (Returns cid v ret.nodeId [])
+        InstCon s cid FreshCell => do
+          guard (s == sid && con.home == ret.home && not (null con.src))
+          r <- lookupRegion ret.home g.regions
+          guard (r.term == ret.nodeId && take 1 (reverse r.stmts) == [v])
+          pure (Returns cid v ret.nodeId con.src)
+        _ => Nothing
 
 -- The continuation of each constructor consists of a straight-line block.
 -- Its projections bind fields by position, independently of projection order.
-record Continuation where
+record ExitBody where
   constructor Resume
   result : Exit
   binders : List (UOpId, UOpId)
@@ -88,7 +96,7 @@ record Transfer where
   worker : Producer
   captures : List (UOpId, Ty)
   literals : List UOpNode
-  branches : List Continuation
+  branches : List ExitBody
 
 simpleEnd : UOpNode -> Bool
 simpleEnd n = case n.instr of
@@ -97,28 +105,27 @@ simpleEnd n = case n.instr of
   InstCrash _ _ => True
   _ => False
 
-continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe Continuation
+continuation : Nat -> UOpId -> Exit -> List UOpNode -> List UOpId -> UOpId -> Maybe ExitBody
 continuation sid call e ns ss t = do
   end <- lookupNode t ns
   guard (simpleEnd end && all (null . childRegionsOfNode) ns)
   let (fields, code) = partition (\n => elem call n.src) ns
-  bs <- traverse bindField fields
-  let slots = mapMaybe (\n => case n.instr of
-                    InstField _ _ i => Just i
-                    _ => Nothing) fields
-  guard (length slots == length e.fields && length (nub slots) == length slots)
+  -- Bind every occurrence to its original value. Absent fields have
+  -- already executed. Repeated fields share the definition and will
+  -- acquire individual credits in the same pass as any other use.
+  bs <- traverse (bindField (slotsOf e.fields)) fields
   pure (Resume e bs code (filter (\u => not (elem u (map fst bs))) ss) t)
   where
-    bindField : UOpNode -> Maybe (UOpId, UOpId)
-    bindField n = do
+    bindField : Slots UOpId -> UOpNode -> Maybe (UOpId, UOpId)
+    bindField slots n = do
       InstField s c i <- pure n.instr | _ => Nothing
       guard (s == sid && c == e.ctor && n.src == [call])
-      v <- nthList i e.fields
+      v <- slotAt i slots
       pure (n.nodeId, v)
 
 -- Every live branch must be matched by exactly one producer exit. Sharing
 -- branch bodies would require cloning code or inventing missing fields.
-caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List Continuation)
+caseArms : FnGraph -> RegionNode -> Producer -> UOpId -> UOpId -> Maybe (List ExitBody)
 caseArms g root p call tag = do
   tagNd <- lookupNode tag g.nodes
   guard (tagNd.instr == InstTag && tagNd.src == [call])
@@ -129,7 +136,7 @@ caseArms g root p call tag = do
   guard (length (nub targets) == length targets && S (length targets) == length g.regions)
   traverse arm (zip p.exits targets)
   where
-    arm : (Exit, RegionId) -> Maybe Continuation
+    arm : (Exit, RegionId) -> Maybe ExitBody
     arm (e, r) = do
       rn <- lookupRegion r g.regions
       guard (rn.kind == RgnSwitchArm && rn.parent == Just g.root && null rn.args)
@@ -180,8 +187,9 @@ lower : Transfer -> Either String (FnGraph, FnGraph)
 lower tr = do
   let g = tr.worker.body
   Just root <- pure (fastRootRegion g) | Nothing => Left g.fnName
-  let stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
-                 (mapMaybe (invariant g) (zip [0 .. length root.args] (zip tr.site.src root.args)))
+  let steps = mapMaybe (\n => if n.op == OpTailCall then Just (slotsOf n.src) else Nothing) g.nodes
+      stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
+                 (mapMaybe (invariant steps) (zip [0 .. length root.args] (zip tr.site.src root.args)))
       carry = filter (\(u, _) => isNothing (lookupAssoc u stable)) tr.captures
       base = definitionCapacity g
       args = map fst carry
@@ -212,13 +220,13 @@ lower tr = do
                  regions := map (bind . fixRegion) g.regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
   where
-    invariant : FnGraph -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
-    invariant g (i, (v, param)) = do
+    invariant : List (Slots UOpId) -> (Nat, (UOpId, BlockArg)) -> Maybe (UOpId, UOpId)
+    invariant steps (i, (v, param)) = do
       guard (param.argMode /= Unique && not (isStrictlyLinearTy param.argTy))
-      guard (all (\n => n.op /= OpTailCall || nthList i n.src == Just param.argId) g.nodes)
+      guard (all (\xs => slotAt i xs == Just param.argId) steps)
       pure (v, param.argId)
 
-    move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> Continuation -> Either String (List UOpNode)
+    move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> ExitBody -> Either String (List UOpNode)
     move g err ren off k = do
       Just ret <- pure (lookupNode k.result.term g.nodes) | Nothing => Left err
       let names = SM.fromList (k.binders ++ ren)
@@ -242,20 +250,39 @@ allocates : Nat -> UOpNode -> Bool
 allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse) && not (isImmortalVal n)
 
 export
-checkDirectReturns : DirectReturns -> UIRModule -> Either String ()
-checkDirectReturns (CheckedReturns promised) m =
+checkDirectReturns : DirectReturns -> (m : UIRModule) -> FrameLoans table originalGraph credits m ->
+                     Either String ()
+checkDirectReturns (CheckedReturns promised) m loans =
   if null promised then Right () else do
+    let seen = foldl collect SM.empty m.fns
+        entries = foldl (entry seen) SM.empty (activations loans)
     reached <- runST (\s => do
       incoming <- newSTRef {s} (Right SM.empty)
       forEachST m.fns (\f => forEachCallST f (\callee, tail =>
-        modifySTRef incoming (\state => state >>= visit f.fnName callee tail)))
+        modifySTRef incoming (\state => state >>= visit entries f.fnName callee tail)))
       readSTRef incoming)
-    let seen = foldl collect SM.empty m.fns
     traverse_ (check seen reached) (SM.toList promised)
   where
-    visit : String -> String -> Bool -> SM.SortedMap String () -> Either String (SM.SortedMap String ())
-    visit owner callee tail acc = case SM.lookup callee promised of
-      Nothing => Right acc
+    -- A framed recursive family has two real entry points. Recover
+    -- the internal one from the verified sentinel and its actual call.
+    -- The wrapper's own hop never witnesses an incoming observation.
+    entry : SM.SortedMap String FnGraph -> SM.SortedMap String String -> Activation ->
+            SM.SortedMap String String
+    entry seen entries a = case a.continuation of
+      Sentinel => fromMaybe entries $ do
+        ObserveAs _ ScalarWorker <- SM.lookup a.caller promised | _ => Nothing
+        wrapper <- SM.lookup a.caller seen
+        site <- lookupNode a.site wrapper.nodes
+        InstCall target <- pure site.instr | _ => Nothing
+        pure (SM.insert target a.caller entries)
+      _ => entries
+
+    visit : SM.SortedMap String String -> String -> String -> Bool -> SM.SortedMap String () ->
+            Either String (SM.SortedMap String ())
+    visit entries owner callee tail acc = case SM.lookup callee promised of
+      Nothing => Right $ case SM.lookup callee entries of
+        Just outer => if tail && owner /= outer && owner /= callee then SM.insert outer () acc else acc
+        Nothing => acc
       Just law =>
         let next = if owner == callee then acc else SM.insert callee () acc
         in case law of
@@ -296,7 +323,7 @@ routeDirect demands = do
   if null workers then pure Nothing else do
     -- Frame splitting renames workers and converts outgoing transfers into
     -- calls that resume a return dispatcher. Neither endpoint may be split.
-    let groups = nonTailGroups (const True) m
+    let groups = nonTailGroups m
         framed = SM.fromList groups
         eligible = \g => isNothing (SM.lookup g.fnName framed) && not (isGpuKernelFn g)
         direct = foldl (\ws, (nm, _) => SM.delete nm ws) workers groups
@@ -312,7 +339,8 @@ routeDirect demands = do
     candidate f = do
       guard (soleConsumer demands f.fnName)
       p <- producer f
-      guard (length (filter (allocates p.sid) f.nodes) == length p.exits)
+      let payloads = length (filter (not . null . (.fields)) p.exits)
+      guard (payloads /= 0 && length (filter (allocates p.sid) f.nodes) == payloads)
       pure (f.fnName, p)
 
     siteAt : SM.SortedMap String Producer -> Changes -> FnGraph -> UOpNode -> Maybe Transfer

@@ -10,6 +10,7 @@ module UOp.Pass.Borrow
 
 import Array.Core
 import Data.Bits
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Linear.ST
@@ -24,30 +25,6 @@ import UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
 %default total
-
--- Several keys can reach one region. A default also receives every constructor
--- whose key is absent, including atoms that have no entry in a reuse-size table.
-armCtorIdST : SumLayoutInfo -> RegionId -> List (Integer, RegionId) -> RegionId -> ST s (Maybe Nat)
-armCtorIdST si cur arms defR = case lookup cur (switchEntries arms defR) of
-  Just (SoleKey k) => pure (if k >= 0 then Just (cast k) else Nothing)
-  -- On the default every constructor dispatched elsewhere is excluded.
-  -- Shared explicit arms alone never establish an equality.
-  _ => ifST (cur /= defR) (pure Nothing) $ do
-    elsewhere <- newSTTable (length arms)
-    -- A valid 32-bit switch key need not be a constructor number.
-    -- Only the layout's own ids can index the dense exclusion table.
-    forEachST arms (\(k, r) => whenST (r /= cur && k >= 0) $
-      whenJustST (findCtor (cast k) si) (\cl => insertST elsewhere cl.ctorId ()))
-    soleRemaining elsewhere Nothing si.ctors
-  where
-    soleRemaining : STTable s () -> Maybe Nat -> List CtorLayout -> ST s (Maybe Nat)
-    soleRemaining _ found [] = pure found
-    soleRemaining elsewhere found (cl :: rest) = do
-      covered <- lookupST elsewhere cl.ctorId
-      case (covered, found) of
-        (Just _, _) => soleRemaining elsewhere found rest
-        (Nothing, Nothing) => soleRemaining elsewhere (Just cl.ctorId) rest
-        (Nothing, Just _) => pure Nothing
 
 ||| Constructor facts used both to select a reuse size and to unpack a unique cell.
 public export
@@ -80,7 +57,7 @@ findKnownCtorIdST si nodeAt regionAt maxSteps start val = do
       let (_, [sc], InstSwitch arms defR) = viewNode candidate | _ => pure Nothing
       Just candidate <- nodeAt sc | Nothing => pure Nothing
       let (_, [x], InstTag) = viewNode candidate | _ => pure Nothing
-      ifST (x == val) (armCtorIdST si cur arms defR) (pure Nothing)
+      ifST (x == val) (pure (armCtor (length si.ctors) cur arms defR)) (pure Nothing)
 
 public export isPerceusTrackedTy : Ty -> Bool
 isPerceusTrackedTy (THolePtr _) = False
@@ -129,32 +106,6 @@ export
 requiresCredit : LayoutTable -> Ty -> Bool
 requiresCredit layouts ty = isStrictlyLinearTy ty || isTrackedLayoutTy ty layouts
 
--- Shared flat Linear.ST helpers (one source of truth across Borrow, StaticPromote, PerceusLive, Perceus)
-
-public export maxSumLayoutCap : List SumLayoutInfo -> Nat -> Nat
-maxSumLayoutCap [] acc = acc
-maxSumLayoutCap (si :: rest) acc = maxSumLayoutCap rest (max acc (S si.sumId))
-
-public export
-buildSumLayoutTblST : LayoutTable -> ST s (STTable s SumLayoutInfo, Nat)
-buildSumLayoutTblST layouts = do
-  let sCap = maxSumLayoutCap layouts.sums 1
-  tbl <- newSTTable sCap
-  forEachST layouts.sums (\si => insertST tbl si.sumId si)
-  pure (tbl, sCap)
-
-public export
-isTrackedTyST : STTable s SumLayoutInfo -> Ty -> ST s Bool
-isTrackedTyST sumTbl t =
-  ifST (not (isPerceusTrackedTy t)) (pure False) $ case t of
-    TSum sid => do msi <- lookupST sumTbl sid; pure (maybe True (\si => si.maxCellBytes > 0) msi)
-    TProd es => anyTrk es
-    _        => pure True
-  where
-    anyTrk : List Ty -> ST s Bool
-    anyTrk [] = pure False
-    anyTrk (e :: es) = do ok <- isTrackedTyST sumTbl e; ifST ok (pure True) (anyTrk es)
-
 public export
 anyInBitSetST : STBitSet s -> List Nat -> ST s Bool
 anyInBitSetST _ [] = pure False
@@ -198,7 +149,7 @@ record FnBorrowMeta (0 s : Type) where
 
 record BorrowEnv (0 s : Type) where
   constructor MkBorrowEnv
-  sumTbl     : STTable s SumLayoutInfo
+  borrowLayouts : LayoutTable
   fnIdByName : StrMap Nat
   fnMetas    : STVec s (FnBorrowMeta s)
   origBorrow : STBitSet s
@@ -241,7 +192,7 @@ linkTailArg env caller calleeGs startId vis dirty stk reached = do
       Just slot <- lookupST caller.rootSlots cur | Nothing => writeSTRef badRef True >> pure False
       _ <- pushSTVec reached slot
       pure True
-    trk <- isTrackedTyST env.sumTbl nd.ty
+    let trk = isTrackedLayoutTy nd.ty env.borrowLayouts
     ifST (not trk || isImmortalVal nd) (pure True) $ case loanParents nd of
       [] => writeSTRef badRef True >> pure False
       roots => forEachST roots add >> pure True
@@ -327,11 +278,10 @@ checkTailCallArgs env caller callee vis dirty stk reached idx (argId :: rest) = 
 
 buildBorrowEnv : Demands -> List FnGraph -> LayoutTable -> ST s (BorrowEnv s, Nat)
 buildBorrowEnv boundaries fns layouts = do
-  (sumTbl, sumCap) <- buildSumLayoutTblST layouts
   let (fnMap, totP) = indexNames fns 0 smEmpty 0
   fnMetas <- newSTVec (length fns); origBorrow <- newSTBitSet totP; candBorrow <- newSTBitSet totP
   clearDeps <- newSTTable totP; clearWork <- newSTVec (min totP 64)
-  reuseSums <- newSTBitSet sumCap; dirty <- newSTVec 16
+  reuseSums <- newSTBitSet layouts.sumCount; dirty <- newSTVec 16
   offRef <- newSTRef (the Nat 0)
   forEachST fns (\fg => do
     pOff <- readSTRef offRef
@@ -348,42 +298,45 @@ buildBorrowEnv boundaries fns layouts = do
         (InstField _ _ _, s :: _) => setBitST destr s
         (InstTag, s :: _) => setBitST destr s
         (InstCon sid cid FreshCell, _) => do
-          Just si <- lookupST sumTbl sid | Nothing => pure ()
+          let Just (Element i inside) = sumPosition sid layouts | Nothing => pure ()
+          let si = index1 layouts.bySlot (natToFinLT i {prf = inside})
           True <- pure (si.maxCellBytes > 0) | False => pure ()
-          False <- testBitST reuseSums sid | True => pure ()
+          False <- testBitST reuseSums i | True => pure ()
           Just c <- pure (findCtor cid si) | Nothing => pure ()
-          whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (markDirtyST reuseSums dirty sid)
+          whenST (not (ctorIsAtom c) && ctorTotalBytes c >= 8) (markDirtyST reuseSums dirty i)
         _ => pure ())
-    whenJustST (case fg.retTy of TSum sid => Just sid; _ => Nothing) (\sid => do
-      True <- testBitST reuseSums sid | False => pure ()
-      whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (clearBitST reuseSums sid))
+    whenJustST (case fg.retTy of TSum sid => sumSlot sid layouts; _ => Nothing) (\i => do
+      True <- testBitST reuseSums i | False => pure ()
+      whenST !(freshResultsST layouts fg pLen nodeTbl rgnTbl) (clearBitST reuseSums i))
     slots <- newSTTable nCap
     -- Every declaration contributes its existing loans. Only private
     -- binders can become new loans, since all their callers are visible.
-    whenJustST mRoot (\r => initFnSlots sumTbl origBorrow candBorrow destr reuseSums slots
+    whenJustST mRoot (\r => initFnSlots origBorrow candBorrow destr reuseSums slots
                                       (canInferBorrow boundaries fg.fnName) pOff r.args)
     _ <- pushSTVec fnMetas (MkFnBorrowMeta fg pOff pLen nCap nodeTbl slots rgnTbl mRoot destr); pure ())
-  pure (MkBorrowEnv sumTbl fnMap fnMetas origBorrow candBorrow clearDeps clearWork, totP)
+  pure (MkBorrowEnv layouts fnMap fnMetas origBorrow candBorrow clearDeps clearWork, totP)
   where
     indexNames : List FnGraph -> Nat -> StrMap Nat -> Nat -> (StrMap Nat, Nat)
     indexNames [] _ m tot = (m, tot)
     indexNames (fg :: rest) fi m tot =
       indexNames rest (S fi) (maybe (smInsert fg.fnName fi m) (const m) (smLookup fg.fnName m)) (tot + fg.paramCount)
 
-    initFnSlots : STTable s SumLayoutInfo -> STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s ->
+    initFnSlots : STBitSet s -> STBitSet s -> STBitSet s -> STBitSet s ->
                   STTable s Nat -> Bool -> Nat -> List BlockArg -> ST s ()
-    initFnSlots _ _ _ _ _ _ _ _ [] = pure ()
-    initFnSlots sumTbl origB candB destr rSums slots infer gs (a :: rest) = do
+    initFnSlots _ _ _ _ _ _ _ [] = pure ()
+    initFnSlots origB candB destr rSums slots infer gs (a :: rest) = do
       insertST slots a.argId gs
       whenST (a.argMode == Borrow) (setBitST origB gs)
       whenST (infer && a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) $ do
-        trk <- isTrackedTyST sumTbl a.argTy
-        whenST trk $ do
+        whenST (isTrackedLayoutTy a.argTy layouts) $ do
           okFbip <- case a.argTy of
-            TSum sid => do d <- testBitST destr a.argId; ifST d (map not (testBitST rSums sid)) (pure True)
+            TSum sid => do
+              let Just i = sumSlot sid layouts | Nothing => pure False
+              d <- testBitST destr a.argId
+              ifST d (map not (testBitST rSums i)) (pure True)
             _ => pure True
           whenST okFbip (setBitST candB gs)
-      initFnSlots sumTbl origB candB destr rSums slots infer (S gs) rest
+      initFnSlots origB candB destr rSums slots infer (S gs) rest
 
 -- The final edit can only turn Owned into Borrow. It preserves the
 -- argument identities, types, original loans and uniqueness promises.

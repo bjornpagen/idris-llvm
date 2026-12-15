@@ -171,8 +171,7 @@ mutual
                 p <- emitCastInst ctx "inttoptr" val lPtr
                 emitAdjustCountFast ctx p True)
       TSum sid => do
-        msi <- lookupSum ctx.mod sid
-        whenJustST msi (\si =>
+        whenJustST (findSum sid ctx.mod.layouts) (\si =>
           whenST (si.maxCellBytes > 0) $
             emitOnSumHeap ctx val (Just si) "dup" (emitAdjustCountFast ctx val True))
       _ =>
@@ -193,9 +192,8 @@ mutual
 
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
-emitIsUnique ctx val (TSum sid) = do
-  msi <- lookupSum ctx.mod sid
-  case msi of
+emitIsUnique ctx val (TSum sid) =
+  case findSum sid ctx.mod.layouts of
     Just si => ifST (si.maxCellBytes == 0) (pure (boolVal False))
                  (emitOnSumHeapValue ctx val (Just si) (boolVal False) "uniq" (emitIsUniqueFast ctx val))
     Nothing => pure (boolVal False)
@@ -205,9 +203,9 @@ emitIsUnique ctx val _ = emitIsUniqueFast ctx val
 public export
 emitResetWith : (ModCtx s -> SumLayoutInfo -> ST s String) -> EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
 emitResetWith ensureRelChildren ctx cell ty = do
-  msi <- case ty of
-           TSum sid => lookupSum ctx.mod sid
-           _        => pure Nothing
+  let msi = case ty of
+              TSum sid => findSum sid ctx.mod.layouts
+              _        => Nothing
   case msi of
     Just si => ifST (si.maxCellBytes == 0) (pure nullPtr) (goReset msi)
     Nothing => goReset Nothing

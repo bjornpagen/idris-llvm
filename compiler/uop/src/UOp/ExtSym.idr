@@ -3,6 +3,7 @@
 ||| Closed runtime symbols with a checked wire-ID bijection and ABI metadata.
 module UOp.ExtSym
 
+import Concurrent.Parallel
 import Data.List
 import Data.DPair
 import Data.SortedMap as SM
@@ -133,11 +134,20 @@ public export
 data OwnershipMode = Borrow | Owned | Unique
 
 public export
+sameOwnership : (x,y : OwnershipMode) -> ErasedDec (x = y)
+sameOwnership Owned Owned = EYes Refl
+sameOwnership Borrow Borrow = EYes Refl
+sameOwnership Unique Unique = EYes Refl
+sameOwnership Borrow Unique = ENo (\Refl impossible)
+sameOwnership Borrow Owned = ENo (\Refl impossible)
+sameOwnership Owned Borrow = ENo (\Refl impossible)
+sameOwnership Owned Unique = ENo (\Refl impossible)
+sameOwnership Unique Borrow = ENo (\Refl impossible)
+sameOwnership Unique Owned = ENo (\Refl impossible)
+
+public export
 Eq OwnershipMode where
-  Borrow == Borrow = True
-  Owned  == Owned  = True
-  Unique == Unique = True
-  _      == _      = False
+  a == b = bit (sameOwnership a b)
 
 public export
 Show OwnershipMode where
@@ -189,11 +199,9 @@ extCanHashCons s =
   && s.mem == MemNone
   && not s.allocates
 
-||| Single-source heap-read invalidation predicate for external calls:
-||| true iff calling `s` may write heap memory or mutate reference counts,
-||| requiring cached heap-read hash-consing (`FIELD`/`TAG`/`ARRAY_INDEX`)
-||| to be evicted. Distinct from observable `s.effects` (DCE/motion) and
-||| `extCanHashCons s` (pure value numbering).
+||| An external write invalidates earlier field, tag and array index reads
+||| cached by the statement rewriter. This is independent of observable
+||| effects and the eligibility of the call result for value numbering.
 public export
 extSymInvalidatesHeapReads : ExtSym -> Bool
 extSymInvalidatesHeapReads s = s.mem == MemWrite

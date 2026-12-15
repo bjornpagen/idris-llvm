@@ -263,15 +263,12 @@ movs ty ps st = foldl (\s, (d, v) => mov ty d v s) st ps
 ldParams : List (String, String, String) -> PtxState -> PtxState
 ldParams ps st = foldl (\s, (ty, dst, nm) => op2 ("ld.param" ++ ty) dst ("[" ++ nm ++ "]") s) st ps
 
-addShareds : List String -> PtxState -> PtxState
-addShareds ds st = foldl (\s, d => addSharedDecl ("  .shared " ++ d) s) st ds
-
-wrapEntry : NvArch -> String -> List (String, String) -> Nat -> PtxState -> String
-wrapEntry arch name params threads st =
+wrapEntry : NvArch -> String -> List (String, String) -> Nat -> List String -> PtxState -> String
+wrapEntry arch name params threads shared st =
   emitPtxHeader arch ++ ".visible .entry " ++ name ++ "(\n"
   ++ joinBy ",\n" (map (\(t, n) => "  .param " ++ t ++ " " ++ n) params) ++ "\n)\n"
   ++ ".maxntid " ++ show threads ++ ", 1, 1\n{\n"
-  ++ regBankDecls st.regs ++ fastConcat (reverse st.sharedDeclsRev)
+  ++ regBankDecls st.regs ++ fastConcat (map (\decl => "  .shared " ++ decl ++ "\n") shared)
   ++ fastConcat (reverse st.bodyRev) ++ "}\n"
 
 ||| Complete MXFP4 GEMM kernel specialized to each locked NVIDIA tier.
@@ -281,8 +278,7 @@ emitTierMxf4GemmKernel NvSm86 name mode =
   let ([rdA, rdB, rdPeer, rdPF, rdLF], s1) = allocN 5 RC_S64 initPtxState
       ([rSmA, rQ, rSc, rLane, rEp], s2)    = allocN 5 RC_B32 s1
       (aF, s3) = allocN 4 RC_B32 s2; (acc, s4) = allocN 4 RC_F32 s3; (pkt, s5) = allocN 4 RC_B32 s4
-      s6 = addShareds [".align 16 .b8 smem_a[4096];"]
-         $ movs ".f32" (map (\c => (c, "0f00000000")) (toList acc))
+      s6 = movs ".f32" (map (\c => (c, "0f00000000")) (toList acc))
          $ mov ".b32" rSc (hex32 e2m1Scale2p14) $ op2 "ld.global.b32" rQ ("[" ++ rdB ++ "]")
          $ movs ".u32" [(rLane, "%laneid"), (rSmA, "smem_a")]
          $ ldParams [(".u64", rdA, "ptr_a"), (".u64", rdB, "ptr_b"), (".u64", rdPeer, "peer_inbox")
@@ -297,13 +293,13 @@ emitTierMxf4GemmKernel NvSm86 name mode =
       s10 = insn "ret;" $ emitNvlinkTileWait rdLF rLane rEp $ emitNvlinkTilePush rdPeer rdPF rLane rEp pkt s9
   in wrapEntry NvSm86 name
        [(".u64", "ptr_a"), (".u64", "ptr_b"), (".u64", "peer_inbox")
-       , (".u64", "peer_flag"), (".u64", "local_flag"), (".u32", "epoch")] 128 s10
+       , (".u64", "peer_flag"), (".u64", "local_flag"), (".u32", "epoch")] 128
+       [".align 16 .b8 smem_a[4096];"] s10
 emitTierMxf4GemmKernel NvSm120a name _ =
   let ([rdTmA, rdTmB, rdOut], s1) = allocN 3 RC_S64 initPtxState
       ([rSmA, rSmB, rMbar, rCx, rCy, rPh, scA, scB], s2) = allocN 8 RC_B32 s1
       (aF, s3) = allocN 4 RC_B32 s2; (bF, s4) = allocN 2 RC_B32 s3; (acc, s5) = allocN 4 RC_F32 s4
-      s6 = addShareds [".align 128 .b8 smem_a[4096];", ".align 128 .b8 smem_b[4096];", ".align 8 .b64 mbar_tile[1];"]
-         $ movs ".f32" (map (\c => (c, "0f00000000")) (toList acc))
+      s6 = movs ".f32" (map (\c => (c, "0f00000000")) (toList acc))
          $ movs ".u32" [(rSmA, "smem_a"), (rSmB, "smem_b"), (rMbar, "mbar_tile")
                        , (rCx, "0"), (rCy, "0"), (rPh, "0"), (scA, "0x7F7F7F7F"), (scB, "0x7F7F7F7F")]
          $ ldParams [(".u64", rdTmA, "tmap_a"), (".u64", rdTmB, "tmap_b"), (".u64", rdOut, "ptr_out")] s5
@@ -317,14 +313,13 @@ emitTierMxf4GemmKernel NvSm120a name _ =
                  (zip [0, 1] (toList bF))
       s9 = insn "ret;" $ insn ("st.global.v4.f32 [" ++ rdOut ++ "], " ++ vecBrace acc ++ ";")
          $ emitSm120aMxf4Mma {arch=NvSm120a} acc aF bF scA scB 0 0 s8
-  in wrapEntry NvSm120a name [(".u64", "tmap_a"), (".u64", "tmap_b"), (".u64", "ptr_out")] 128 s9
+  in wrapEntry NvSm120a name [(".u64", "tmap_a"), (".u64", "tmap_b"), (".u64", "ptr_out")] 128
+       [".align 128 .b8 smem_a[4096];", ".align 128 .b8 smem_b[4096];", ".align 8 .b64 mbar_tile[1];"] s9
 emitTierMxf4GemmKernel NvSm100a name _ =
   let ([rdTmA, rdTmB, rdMc, rdOut, rdDescA, rdDescB], s1) = allocN 6 RC_S64 initPtxState
       ([rSmA, rSmB, rMbar, rTmSlot, rTmBase, rIdesc, rSfa, rSfb, rCx, rCy, rPh], s2) = allocN 11 RC_B32 s1
       (pAcc, s3) = rP s2
-      s4 = addShareds [ ".align 128 .b8 smem_a[8192];", ".align 128 .b8 smem_b[8192];"
-                      , ".align 8 .b64 mbar_tile[1];", ".align 4 .b32 tmem_slot[1];"]
-         $ op3 "setp.eq.u32" pAcc "1" "1"
+      s4 = op3 "setp.eq.u32" pAcc "1" "1"
          $ op2 "cvt.u64.u32" rdDescB rSmB $ op2 "cvt.u64.u32" rdDescA rSmA
          $ movs ".u32" [(rSmA, "smem_a"), (rSmB, "smem_b"), (rMbar, "mbar_tile"), (rTmSlot, "tmem_slot")
                        , (rCx, "0"), (rCy, "0"), (rPh, "0"), (rIdesc, "0x00000000")]
@@ -346,7 +341,9 @@ emitTierMxf4GemmKernel NvSm100a name _ =
           $ foldl (\s, (d, m) => op3 "add.rn.f32" d d m s)
                   (movs ".b32" (zip (toList dF) (toList tB)) s9) (zip (toList dF) (toList mF))
   in wrapEntry NvSm100a name
-       [(".u64", "tmap_a"), (".u64", "tmap_b"), (".u64", "mc_ptr"), (".u64", "ptr_out")] 128 s10
+       [(".u64", "tmap_a"), (".u64", "tmap_b"), (".u64", "mc_ptr"), (".u64", "ptr_out")] 128
+       [".align 128 .b8 smem_a[8192];", ".align 128 .b8 smem_b[8192];",
+        ".align 8 .b64 mbar_tile[1];", ".align 4 .b32 tmem_slot[1];"] s10
 
 ||| Self-contained `sm_86` kernel exercising all 5 bit-exact register dequantizers.
 public export
@@ -364,7 +361,7 @@ emitSm86DequantKernel name =
          $ insn ("st.global.v4.b32 [" ++ rdOut ++ "+32], " ++ vecBrace lH ++ ";")
          $ insn ("st.global.v4.b32 [" ++ rdOut ++ "+16], " ++ vecBrace sH ++ ";")
          $ insn ("st.global.v4.b32 [" ++ rdOut ++ "], " ++ vecBrace mH ++ ";") s8
-  in wrapEntry NvSm86 name [(".u64", "ptr_in"), (".u64", "ptr_out")] 32 s9
+  in wrapEntry NvSm86 name [(".u64", "ptr_in"), (".u64", "ptr_out")] 32 [] s9
 
 ||| Self-contained 0-SMEM / 0-`.local` 32-lane warp Top-8/256 MoE router kernel.
 public export
@@ -382,7 +379,7 @@ emitTop8RouterKernel arch name =
                    in insn ("@" ++ pL0 ++ " st.global.u32 [" ++ rdOutIds ++ "+" ++ off ++ "], " ++ rId ++ ";")
                       $ op3 "sub.u32" rId "255" rId $ op3 "and.b32" rId (index i top8) "0xFF" s)
                  (op3 "setp.eq.u32" pL0 rLane "0" s6) fin8List
-  in wrapEntry arch name [(".u64", "logits"), (".u64", "out_ids")] 32 s7
+  in wrapEntry arch name [(".u64", "logits"), (".u64", "out_ids")] 32 [] s7
   where
     packOne : String -> String -> Fin 8 -> PtxState -> (String, PtxState)
     packOne rdLog rBase i st =

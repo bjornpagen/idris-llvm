@@ -7,6 +7,7 @@ module UOp.Pass.InlineEnv
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
@@ -72,7 +73,7 @@ record STInlineEnv (0 s : Type) where
   constructor MkSTInlineEnv
   entryName     : String
   sums          : List (Nat, List (List Ty))
-  sumTbl        : STTable s (List (List Ty))
+  sumTbl        : ConstructorRows
   fnsTbl        : STTable s FnGraph
   fnCount       : Nat
   fnByName      : StrMap Nat
@@ -147,7 +148,7 @@ indexFnsST nFns fs = do
   pure (fnsTbl, fnByName)
 
 public export
-buildInitialEnvST : UIRModule -> STTable s (List (List Ty)) -> InlineStats -> Nat -> List Nat ->
+buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
 buildInitialEnvST mod sumTbl initial originals roots = do
   let nFns = length mod.fns
@@ -183,31 +184,34 @@ buildInitialEnvST mod sumTbl initial originals roots = do
     unlessST reached (do clearBitST retained i; deleteST fnsTbl i))
   pure (env, components)
 
-public export
-findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Op -> Ty -> ST s (Maybe (Nat, FnGraph))
-findCalleeTargetST env callerIdx nd expectOp expRet =
-  ifST (nd.op /= expectOp) (pure Nothing) (
-    case directCallee nd of
-      Just nm => do
-        case smLookup nm env.fnByName of
-          Nothing => pure Nothing
-          Just ci =>
-            ifST (ci == callerIdx) (pure Nothing) (do
-              fixed <- testBitST env.fixed ci
-              ifST fixed (pure Nothing) (do
-                mf <- lookupST env.fnsTbl ci
-                pure (case mf of
-                        Nothing => Nothing
-                        Just f  =>
-                          case fastRootRegion f of
-                            Just rr => if f.retTy == expRet && length rr.args == length nd.src then Just (ci, f) else Nothing
-                            Nothing => Nothing)))
-      _ => pure Nothing)
+export
+callInputs : SwitchInput -> List UOpId -> (Nat, Maybe UOpId)
+callInputs OtherSwitch xs = (length xs, Nothing)
+callInputs (ForwardTo k _) xs = selectInput k xs
+callInputs (TagOf k _) xs = selectInput k xs
+
+export
+findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Ty ->
+                     ST s (Maybe (Nat, FnGraph, FnInlineInfo, Maybe UOpId))
+findCalleeTargetST env callerIdx nd expRet = do
+  Just nm <- pure (directCallee nd) | Nothing => pure Nothing
+  Just ci <- pure (smLookup nm env.fnByName) | Nothing => pure Nothing
+  False <- pure (ci == callerIdx) | True => pure Nothing
+  False <- testBitST env.fixed ci | True => pure Nothing
+  Just f <- lookupST env.fnsTbl ci | Nothing => pure Nothing
+  Just info <- lookupST env.infoTbl ci | Nothing => pure Nothing
+  Just root <- pure (fastRootRegion f) | Nothing => pure Nothing
+  let (width, key) = callInputs info.switchInput nd.src
+  pure (if f.retTy == expRet && length root.args == width
+           then Just (ci, f, info, key) else Nothing)
 
 public export
 retireOrDecST : STInlineEnv s -> Nat -> Bool -> List UOpNode -> ST s ()
-retireOrDecST env ci dropFn addedNodes =
-  ifST dropFn (do
+retireOrDecST env ci dropFn addedNodes = do
+  -- Moving a sole-use body preserves its outgoing count. A retained
+  -- obligation keeps the original body as well as the cloned occurrences.
+  pinned <- testBitST env.retained ci
+  ifST (dropFn && not pinned) (do
     deleteST env.fnsTbl ci
     deleteST env.callCountTbl ci
     deleteST env.infoTbl ci)

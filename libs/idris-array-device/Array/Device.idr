@@ -116,7 +116,7 @@ launchJson (DispatchRun x y z a b c) =
 metalAlignment : GpuKernelSpec -> KernelParam -> Nat
 metalAlignment spec slot =
   let lanes : Nat = if spec.usesTensorMma && isArrayTy slot.ty then 2 else 1
-  in lanes * tyElemBytes (arrayElemTy slot.ty)
+  in lanes * deviceStride (arrayElemTy slot.ty)
 
 executable : List LaunchArg -> List Nat -> String -> String -> String -> Either Refusal Product
 executable slots alignment ext code fields =
@@ -124,53 +124,46 @@ executable slots alignment ext code fields =
     then Right (Emitted ext code ("\"alignBytes\":" ++ show alignment ++ "," ++ fields))
     else refuse CompileError "unsupported binding layout" "Supply an alignment for every argument."
 
--- Only the selected backend plans the kernel, including its precise target.
-emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
-emit p sources args fg =
-  let prepare : HwTarget -> Either Refusal (VerifiedKernel, List LaunchArg)
-      prepare = \hw => do
-        verified <- compiled (verifyKernel hw fg)
-        let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
-        buffers <- bind fresh p.bindings
-        Right (verified, buffers ++ map (IntArg W64 Signed . cast) args)
-      gpu : HwTarget -> Either Refusal (GpuKernelSpec, List LaunchArg)
-      gpu = \hw => do
-        (verified, bindings) <- prepare hw
-        let Just spec = extractGpuKernelFromFn verified
-              | Nothing => refuse UnsupportedTarget fg.fnName "The graph has no legal device launch."
-        Right (spec, bindings)
-  in case p.target of
-    TargetCpuNative => do
-      let hw = targetHardware (resolveHost TgtHost)
-      (verified, bindings) <- prepare hw
-      ir <- compiled (emitArrayModule verified bindings)
-      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show hw.name)
-    TargetMetalApple => do
-      let hw = targetHardware TgtMetalM2
-      (spec, bindings) <- gpu hw
-      let Right grid = evalLaunchGrid spec bindings
-            | Left err => refuse InvalidBounds (show err) "Supply a representable Metal launch extent."
+gpuProduct : {0 kernel : VerifiedKernel} -> (bindings : List LaunchArg) ->
+             BoundLaunch kernel bindings -> Either Refusal Product
+gpuProduct bindings (Submitted spec grid _ _) =
+  case spec.profile of
+    HwMetalM2Max => do
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
       msl <- compiled (emitMetal [spec])
       let width = (hwProfileFor spec.profile).warpWidth
       executable bindings (map (metalAlignment spec) spec.params) "metal" msl
         ("\"profile\":\"metal-m2\",\"simdWidth\":" ++ show width
          ++ ",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
-    TargetNvidiaSm86 => do
-      (spec, bindings) <- gpu targetPtxSm86
-      let Right grid = evalLaunchGrid spec bindings
-            | Left err => refuse InvalidBounds (show err) "Supply a representable sm_86 launch extent."
+    HwPtxSm86 => do
       let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "sm_86")
       ptx <- compiled (emitPTX [spec])
       let [plan] = ptx.bindingPlans
-            | _ => refuse CompileError fg.fnName "Expected one PTX entry."
+            | _ => refuse CompileError spec.name "Expected one PTX entry."
       executable bindings (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
         ("\"profile\":\"sm_86\",\"scratch\":" ++ show plan.staticSharedBytes
          ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
-    TargetTpuStableHlo => do
-      (verified, bindings) <- prepare (targetHardware TgtTpuV7)
-      _ <- compiled (bindRows verified bindings)
-      case lowerUOpWithBindingPlan verified [] of
+    _ => refuse UnsupportedTarget spec.name "Select an available device profile."
+
+deviceTarget : DeviceTarget -> HwTarget
+deviceTarget TargetCpuNative = targetHardware (resolveHost TgtHost)
+deviceTarget TargetMetalApple = targetHardware TgtMetalM2
+deviceTarget TargetNvidiaSm86 = targetPtxSm86
+deviceTarget TargetTpuStableHlo = targetHardware TgtTpuV7
+
+emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
+emit p sources args fg = do
+  verified <- compiled (verifyKernel (deviceTarget p.target) fg)
+  let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
+  buffers <- bind fresh p.bindings
+  let bindings = buffers ++ map (IntArg W64 Signed . cast) args
+      hw = kernelTarget verified
+  case p.target of
+    TargetCpuNative => do
+      ir <- compiled (emitArrayModule verified bindings)
+      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show hw.name)
+    TargetTpuStableHlo =>
+      case lowerBoundRows verified bindings of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
         Right hlo =>
           let inputs = hlo.bindingPlan.argBindings
@@ -178,6 +171,10 @@ emit p sources args fg =
           in executable bindings (map (.alignBytes) (inputs ++ outputs)) pjrtFormat hlo.stableHloText
                ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) inputs)
                 ++ ",\"resultShapes\":" ++ show (map (.physicalShape) outputs))
+    _ => case bindLaunch verified bindings of
+      Left (ErrNoSchedule name) => refuse UnsupportedTarget name "The graph has no legal device launch."
+      Left err => refuse InvalidBounds (show err) "Supply representable launch extents and matching storage."
+      Right receipt => gpuProduct bindings receipt
   where
     binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
     binding fresh b = do

@@ -6,6 +6,7 @@ module UOp.Pass.InlineCaf
 
 import Data.List
 import Data.Maybe
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.Effects
@@ -22,18 +23,21 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
--- Only cache tables whose element reads cannot expose a shared owner.
-tableElement : STTable s (List (List Ty)) -> Ty -> ST s Bool
-tableElement sums (TSum sid) = do
-  Just ctors <- lookupST sums sid | Nothing => pure False
-  case classifySum ctors of
-    SLPureEnum _ => pure True
-    _ => pure False
-tableElement _ el = pure (isPrimScalarTy el || el == TChar)
+-- Both the module inventory and each CAF's reachable subset are keyed
+-- by logical sum names, which need not be declaration ordinals.
+CafSums : Type
+CafSums = KeyIndex (Nat, List (List Ty))
 
-isPureCafRetTyST : STTable s (List (List Ty)) -> Nat -> Bool -> Ty -> ST s Bool
+-- Only cache tables whose element reads cannot expose a shared owner.
+tableElement : CafSums -> Ty -> Bool
+tableElement sums (TSum sid) = case map (classifySum . snd) (lookupKey sid sums) of
+  Just (SLPureEnum _) => True
+  _ => False
+tableElement _ el = isPrimScalarTy el || el == TChar
+
+isPureCafRetTyST : CafSums -> Nat -> Bool -> Ty -> ST s Bool
 isPureCafRetTyST sumTbl bound readOnly rootTy = do
-  seen <- newSTTable 16
+  seen <- newSTRef (the (SS.SortedSet Nat) SS.empty)
   stk  <- newSTVec 16
   _    <- pushSTVec stk rootTy
   okRef <- newSTRef True
@@ -46,18 +50,16 @@ isPureCafRetTyST sumTbl bound readOnly rootTy = do
         Just t  =>
           case t of
             TSum sid => do
-              mcs <- lookupST sumTbl sid
-              case mcs of
+              case lookupKey sid sumTbl of
                 Nothing    => do writeSTRef okRef False; pure False
-                Just ctors => do
-                  was <- containsST seen sid
-                  unlessST was (do
-                    insertST seen sid ()
+                Just (_, ctors) => do
+                  visited <- readSTRef seen
+                  unlessST (SS.contains sid visited) (do
+                    writeSTRef seen (SS.insert sid visited)
                     forEachST ctors (\fs => forEachST fs (\ft => do _ <- pushSTVec stk ft; pure ())))
                   pure True
-            TIOArray el => do
-              scalar <- ifST readOnly (tableElement sumTbl el) (pure False)
-              ifST scalar (pure True) (do writeSTRef okRef False; pure False)
+            TIOArray el => ifST (readOnly && tableElement sumTbl el)
+                                (pure True) (do writeSTRef okRef False; pure False)
             TProd es => do forEachST es (\et => do _ <- pushSTVec stk et; pure ()); pure True
             TMemo a  => do _ <- pushSTVec stk a; pure True
             TBool    => pure True
@@ -282,8 +284,8 @@ memoizePureCafs mod =
                seen <- testBitST mayMulti v
                unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ()))
              pure True)
-       sumTbl <- buildSumCtorsTblST mod.sums
-       let syntacticCafOk : Nat -> FnGraph -> ST s Bool
+       let sumTbl = keyIndex fst mod.sums
+           syntacticCafOk : Nat -> FnGraph -> ST s Bool
            syntacticCafOk fi fg =
              ifST (fg.fnName == mod.entryName || fg.retTy == TUnit
                    || not (freshNullary fg) || elem fg.retTy uniqTys)

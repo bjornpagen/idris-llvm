@@ -18,6 +18,7 @@ import Core.TT.Primitive
 import Core.TT.Term
 import Core.TT.Term.Subst
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.String
 import Front.Diag
@@ -33,6 +34,7 @@ import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
 import UOp.Bits
+import UOp.ExtSym
 import UOp.Types
 
 %default covering
@@ -161,8 +163,61 @@ visitLayout args = walk (Initial args)
     walk visit (Extended old :: rest) =
       if grows old args then Nothing else walk visit rest
 
+-- A linear receipt consumes its World. MkIORes stores an unrestricted
+-- result, so the surviving value has no claim on exclusive storage.
+-- Keep that distinction until the parameter and its layout agree.
+data Representation = Whole Ty | Receipt Ty | Mixed Ty
+
+total
+physical : Representation -> Ty
+physical (Whole t) = t
+physical (Receipt t) = t
+physical (Mixed t) = t
+
+-- Equal machine layouts need not grant the same ownership. A fresh sum
+-- wrapper has its own storage, a collapsed family inherits only the claims
+-- that every source branch makes about the same value.
+data Agreement : List Representation -> Type where
+  Separate : Agreement branches
+  Common : (rep : Representation) ->
+           (0 whole : (t : Ty) -> rep = Whole t -> All (Equal (Whole t)) branches) ->
+           Agreement branches
+
+total
+mergeRep : (x,y : Representation) -> (0 same : physical x = physical y) ->
+           (0 rest : (t : Ty) -> y = Whole t -> All (Equal (Whole t)) xs) ->
+           Agreement (x :: xs)
+mergeRep (Whole t) (Whole t) Refl rest = Common (Whole t) (\_, Refl => Refl :: rest t Refl)
+mergeRep (Receipt t) (Receipt _) _ _ = Common (Receipt t) (\_, eq => case eq of Refl impossible)
+mergeRep x _ _ _ = Common (Mixed (physical x)) (\_, eq => case eq of Refl impossible)
+
+total
+agreement : (x : Representation) -> (xs : List Representation) -> Agreement (x :: xs)
+agreement x [] = Common x (\_, eq => [sym eq])
+agreement x (y :: xs) = case agreement y xs of
+  Separate => Separate
+  Common rep same => case decEqTy (physical x) (physical rep) of
+    No _ => Separate
+    Yes eq => mergeRep x rep eq same
+
+total
+parameter : RigCount -> Representation -> (Ty, OwnershipMode)
+parameter q (Whole t) = (t, if isLinear q && isManagedTy t then Unique else Owned)
+parameter _ (Receipt t) = (t, Owned)
+parameter _ (Mixed t) = (t, Owned)
+
+total
+0 uniqueSource : (q : RigCount) -> (rep : Representation) ->
+                 snd (parameter q rep) = Unique ->
+                 (rep = Whole (physical rep), isLinear q && isManagedTy (physical rep) = True)
+uniqueSource _ (Receipt _) Refl impossible
+uniqueSource _ (Mixed _) Refl impossible
+uniqueSource q (Whole t) eq with (isLinear q && isManagedTy t) proof check
+  _ | True = (Refl, Refl)
+  _ | False = case eq of Refl impossible
+
 mutual
-  lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Ty
+  lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
     fullN <- toFullNames fn
     defs <- get Ctxt
@@ -180,33 +235,35 @@ mutual
           if isNil leavesFull || any (mentionsFnName fullN) leavesFull
             then failUnk
             else bindL (lowerAll leavesFull) $ \branchTys =>
-            case dedupTys branchTys of
-              []   => failUnk
-              [t0] => ok t0
-              uniq => do
-                let key : SumKey = Right (fullN, Left uniq)
-                st <- get LSt
-                case lookup key st.sumIdMap of
-                  Just sid => ok (TSum sid)
-                  Nothing => do
-                    let sid = st.nextSum
-                    let mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
-                                         else MkCtorInfo sid fullN cid 1 [False] [t] False
-                    let cInfos = zipWith mkC [0 .. length uniq] uniq
-                    put LSt ({ nextSum := S sid
-                             , sumIdMap $= insert key sid
-                             , sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True)
-                             } st)
-                    ok (TSum sid)
+            case branchTys of
+              [] => failUnk
+              x :: xs => case agreement x xs of
+                Common rep _ => ok rep
+                Separate => do
+                  let uniq = dedupTys (map physical branchTys)
+                  let key : SumKey = Right (fullN, Left uniq)
+                  st <- get LSt
+                  case lookup key st.sumIdMap of
+                    Just sid => ok (Whole (TSum sid))
+                    Nothing => do
+                      let sid = st.nextSum
+                      let mkC = \cid, t => if t == TUnit then MkCtorInfo sid fullN cid 0 [] [] False
+                                           else MkCtorInfo sid fullN cid 1 [False] [t] False
+                      let cInfos = zipWith mkC [0 .. length uniq] uniq
+                      put LSt ({ nextSum := S sid
+                               , sumIdMap $= insert key sid
+                               , sumInfos $= insert (cast sid) (MkSumInfo sid fullN cInfos True)
+                               } st)
+                      ok (Whole (TSum sid))
       _ => failUnk
     where
-      failUnk : Core (Either FrontErr Ty)
+      failUnk : Core (Either FrontErr Representation)
       failUnk = failE (refuse RefUnsupported fc ("unsupported type expression: " ++ show origTy)
                   "use monomorphic primitive, function, lazy, or algebraic data types")
 
-      lowerAll : List ClosedTerm -> Core (Either FrontErr (List Ty))
+      lowerAll : List ClosedTerm -> Core (Either FrontErr (List Representation))
       lowerAll []        = ok []
-      lowerAll (t :: ts) = bindL (lowerTypeTerm fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
+      lowerAll (t :: ts) = bindL (representation fc t) $ \ty => bindL (lowerAll ts) $ \rs => ok (ty :: rs)
 
   -- A stored field needs a concrete layout even under a lazy wrapper.
   -- Type arguments inside a known head may still be phantom.
@@ -237,7 +294,7 @@ mutual
              case ndom of
                TType _ _ =>
                  if isJust (lookup (cast pos) bindMap)
-                   then cont True Nothing
+                   then cont False (Just TUnit)
                    else failE (refuse RefDependentField fc
                         ("constructor " ++ show ctorName ++ " stores a non-erased Type field")
                         "mark type fields as quantity 0 or hoist them to data type parameters")
@@ -338,7 +395,7 @@ mutual
           Nothing => ok Nothing
           Just retTy =>
             bindL (if isErased rig then ok ErasedBinder else
-                     bindL (lowerTypeTerm fc dom) $ \t => ok (RuntimeBinder t (paramOwnership rig t))) $ \arg =>
+                     map (uncurry RuntimeBinder) <$> lowerParameter fc rig dom) $ \arg =>
               bindL (ensureClosHandle arg retTy) $ \h => ok (Just (TClosure h.closId))
   monomorphic fc ty = map Just <$> lowerTypeTerm fc ty
 
@@ -363,40 +420,47 @@ mutual
 
   public export
   lowerTypeTerm : FC -> ClosedTerm -> LowerM Ty
-  lowerTypeTerm fc rawTy = do
+  lowerTypeTerm fc tm = map physical <$> representation fc tm
+
+  export
+  lowerParameter : FC -> RigCount -> ClosedTerm -> LowerM (Ty, OwnershipMode)
+  lowerParameter fc q tm = map (parameter q) <$> representation fc tm
+
+  representation : FC -> ClosedTerm -> LowerM Representation
+  representation fc rawTy = do
     ty <- normaliseHead rawTy
     case ty of
-      TType _ _          => ok TUnit
-      Erased _ _         => ok TUnit
-      PrimVal _ (PrT pt) => ok (primTypeToTy pt)
-      TDelayed _ _ inner => map TMemo <$> lowerTypeTerm fc inner
+      TType _ _          => ok (Whole TUnit)
+      Erased _ _         => ok (Whole TUnit)
+      PrimVal _ (PrT pt) => ok (Whole (primTypeToTy pt))
+      TDelayed _ _ inner => map (Whole . TMemo) <$> lowerTypeTerm fc inner
       Bind _ _ (Pi {}) _ => bindL (monomorphic fc ty) $ \case
-        Just fn => ok fn
-        Nothing => map TSum <$> ensurePolySum fc ty
+        Just fn => ok (Whole fn)
+        Nothing => map (Whole . TSum) <$> ensurePolySum fc ty
       _ => case unwindApp ty of
         (Ref _ (TyCon _) tn, args) => do
           fullN <- toFullNames tn
           let headArg : (Ty -> Ty) -> Core (Either FrontErr Ty)
               headArg f = case args of (a :: _) => map f <$> lowerTypeTerm fc a; [] => ok (f TUnit)
           case classifyTyConName fullN of
-            Just STUnit      => ok TUnit
-            Just STBool      => ok TBool
-            Just STNat       => ok TBig
-            Just STFin       => ok TBig
-            Just STIORes     => headArg id
-            Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (TClosure h.closId)
-            Just STArrayData => headArg TIOArray
-            Just STMut       => headArg TIORef
-            Just STBuffer    => ok TBuffer
-            Just STOSClock   => ok (TInt W64 Signed)
-            Just STHandle    => ok (TInt W64 Signed)
+            Just STUnit      => ok (Whole TUnit)
+            Just STBool      => ok (Whole TBool)
+            Just STNat       => ok (Whole TBig)
+            Just STFin       => ok (Whole TBig)
+            Just STIORes     => map Receipt <$> headArg id
+            Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (Whole (TClosure h.closId))
+            Just STArrayData => map Whole <$> headArg TIOArray
+            Just STMut       => map Whole <$> headArg TIORef
+            Just STBuffer    => ok (Whole TBuffer)
+            Just STOSClock   => ok (Whole (TInt W64 Signed))
+            Just STHandle    => ok (Whole (TInt W64 Signed))
             Just STRefuseFinalizer =>
               failE (refuse RefFinalizer fc ("GC finalizer pointer type " ++ show fullN ++ " is forbidden")
                 "the runtime uses counted memory without GC finalizers")
             Just STRefuseThread =>
               failE (refuse RefThreads fc ("concurrency primitive type " ++ show fullN ++ " is not supported")
                 "remove System.Concurrency thread primitives")
-            Nothing => map TSum <$> ensureSum fc fullN args
+            Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
         (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
         (Local {}, _) =>
           failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)

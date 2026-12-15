@@ -17,7 +17,6 @@ import public UOp.Pass.FoldWorker
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineGraph
 import UOp.Pass.Tail
-import UOp.Pass.TailLoop
 import UOp.Typed
 import UOp.Types
 
@@ -30,13 +29,13 @@ record Request where
   create : UOpNode
   observe : UOpNode
   foldName : String
-  spec : FoldSpec
 
 record Sources where
   constructor SourceGraph
   defs : SM.SortedMap String FnGraph
   folds : SM.SortedMap String FoldSpec
   scope : Demands
+  pairs : Nat
 
 -- A pure argument permutation may expose the recursive producer through
 -- an ordinary wrapper. Restrict copying and discarding to unboxed values.
@@ -47,7 +46,8 @@ relay sources f args = do
   t <- lookupNode root.term f.nodes
   InstTailCall target <- pure t.instr | _ => Nothing
   g <- SM.lookup target sources.defs
-  actual <- traverse (\u => lookupAssoc u (zip root.params args)) t.src
+  let inputs = SM.fromList (zip root.params args)
+  actual <- traverse (\u => SM.lookup u inputs) t.src
   pure (g, actual)
 
 -- Discover adjacent sites on the spine, then allocate workers in the
@@ -82,7 +82,7 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
       guard (body.retTy == make.ty && privateBoundary sources.scope producer &&
              privateBoundary sources.scope body.fnName &&
              all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) body.params)
-      pure (Fuse body args make read foldName spec)
+      pure (Fuse body args make read foldName)
 
 record Plan where
   constructor Workers
@@ -91,48 +91,68 @@ record Plan where
   generated : List FnGraph
   projected : SM.SortedMap String (Maybe (Ty, FoldForm))
 
--- Only original observation edges are candidates. Each producer and
--- observer pair gets at most one worker, including across different callers.
+-- Reserve the actual result before following children. Back edges
+-- reach that same reservation, including between distinct sum types.
+-- A failed family leaves no partially rewritten body in the next plan.
+PairKey : Type
+PairKey = (String,String)
+
+reserve : Sources -> (Plan, List PairKey) -> PairKey -> Maybe (Plan, List PairKey)
+reserve sources pending@(plan, todo) key = case SM.lookup key plan.cache of
+  Just Nothing => Nothing
+  Just (Just _) => Just pending
+  Nothing => do
+    let name = "__idris_fold_" ++ show plan.next
+    guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
+    pure (({next $= S, cache $= SM.insert key (Just name)} plan), key :: todo)
+
+reserved : Plan -> PairKey -> Maybe String
+reserved plan key = fromMaybe Nothing (SM.lookup key plan.cache)
+
+-- Each visit charges one distinct element of the original product
+-- space. Only demanded pairs acquire storage or generate code.
+family : Sources -> Nat -> (Plan, List PairKey) -> Maybe Plan
+family _ _ (plan, []) = Just plan
+family _ Z (_, _ :: _) = Nothing
+family sources (S fuel) (plan, key@(producer, consumer) :: rest) = do
+  name <- reserved plan key
+  g <- SM.lookup producer sources.defs
+  spec <- SM.lookup consumer sources.folds
+  guard (privateBoundary sources.scope producer && not (isGpuKernelFn g) &&
+         all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
+  slice <- projected sources.folds consumer g
+  (next, todo) <- foldlM (reserve sources) (plan, rest) (dependencies slice)
+  (body, form) <- summarizeProducer g spec name slice (reserved next)
+  let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
+      laws = SM.insert name (Just (spec.result, form)) old
+  family sources fuel (({generated $= (body ::), projected := laws} next), todo)
+
 select : Sources -> Request -> Plan -> (Plan, Maybe String)
 select sources req plan =
   let key = (req.producer.fnName, req.foldName)
-      save = \w => SM.insert key w plan.cache
-      name = "__idris_fold_" ++ show plan.next
   in case SM.lookup key plan.cache of
     Just decided => (plan, decided)
-    Nothing => case build name of
-      Nothing => ({ cache := save Nothing } plan, Nothing)
-      Just (body, form) =>
-        let w = Just name
-            projected = SM.insert name (Just (req.spec.result, form)) plan.projected
-        in (Workers (S plan.next) (save w) (body :: plan.generated) projected, w)
-  where
-    build : String -> Maybe (FnGraph, FoldForm)
-    build name = do
-      guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
-      summarizeProducer req.producer req.spec name
+    Nothing => case reserve sources (plan, []) key >>= family sources sources.pairs of
+      Nothing => ({cache $= SM.insert key Nothing} plan, Nothing)
+      Just next => (next, reserved next key)
 
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do
   let (next, Just w) = select sources req plan | (next, Nothing) => pure next
       retire = foldl (\acc, nm => SM.insert nm Nothing acc) next.projected
-                     (req.producer.fnName :: req.foldName :: mapMaybe directCallee [req.create])
+                     (mapMaybe directCallee [req.create])
   _ <- setBitST edits.removed req.create.nodeId
   _ <- replaceCall edits (retargetCall req.observe w req.args)
   pure ({ projected := retire } next)
 
--- A worker inherits its producer's calls. A caller in the same cycle
--- can enter the frame worker directly, leaving no call to the promised
--- scalar entry. Keep such a call intact even on a worker cache hit.
-rewriteCaller : Sources -> SM.SortedMap String Nat -> (Plan, List FnGraph) ->
+-- The verified frame plan retains both the public and internal entry.
+-- No preliminary SCC walk is needed to predict their physical names.
+rewriteCaller : Sources -> (Plan, List FnGraph) ->
                 (FnGraph, List Request) -> (Plan, List FnGraph)
-rewriteCaller sources groups (plan, done) (g, sites) =
-  let eligible = case SM.lookup g.fnName groups of
-        Nothing => sites
-        Just k => filter (\q => SM.lookup q.producer.fnName groups /= Just k) sites
-  in if null eligible then (plan, g :: done) else runST (\s => do
+rewriteCaller sources (plan, done) (g, sites) =
+  if null sites then (plan, g :: done) else runST (\s => do
     edits <- callEdits {s} g
-    p <- foldListST (apply sources edits) plan eligible
+    p <- foldListST (apply sources edits) plan sites
     changed <- editedCalls edits g
     pure (p, maybe g normalizeDenseIds changed :: done))
 
@@ -140,13 +160,15 @@ export
 synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
 synthesizeFolds tenv demands = do
   let m = demandProgram demands
-      folds = SM.fromList (mapMaybe observer m.fns)
+      sums = foldl (\ix, s => SM.insert s.sumId s ix) SM.empty tenv.sums
+      folds = SM.fromList (mapMaybe (observer sums) m.fns)
   guard (not (null folds))
-  let sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
+  let count = length m.fns
+      sources = SourceGraph (SM.fromList (map (\f => (f.fnName, f)) m.fns)) folds demands
+                            (count * length (SM.toList folds))
       sites = map (\g => (g, requests sources g)) m.fns
   guard (any (not . null . snd) sites)
-  let groups = SM.fromList (nonTailGroups (const True) m)
-      (plan, bodies) = foldl (rewriteCaller sources groups) (Workers (length m.fns) SM.empty [] SM.empty, []) sites
+  let (plan, bodies) = foldl (rewriteCaller sources) (Workers count SM.empty [] SM.empty, []) sites
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies } m
       live = retireDetached demands (\nm => isJust (SM.lookup nm plan.projected)) all
@@ -155,15 +177,8 @@ synthesizeFolds tenv demands = do
         pure (f.fnName, ty, form)
   pure (live, mapMaybe obligation live.fns)
   where
-    observer : FnGraph -> Maybe (String, FoldSpec)
-    observer g = do
-      spec <- recognizeFold g
+    observer : SM.SortedMap Nat SumMeta -> FnGraph -> Maybe (String, FoldSpec)
+    observer sums g = do
+      spec <- recognizeFold sums g
       guard (privateBoundary demands g.fnName)
-      meta <- lookupSum spec.sid tenv.sums
-      guard (length meta.ctors == 2 && nthList spec.baseCtor meta.ctors == Just [])
-      fields <- nthList spec.stepCtor meta.ctors
-      guard (all (\i => nthList i fields == Just (TSum spec.sid)) spec.slots)
-      case spec.weight of
-        Payload i => guard (nthList i fields == Just spec.result)
-        Fixed _ => pure ()
       pure (g.fnName, spec)

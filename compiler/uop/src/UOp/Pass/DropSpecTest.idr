@@ -8,10 +8,11 @@
 ||| - Soundness barrier negative, self-recursive tail-drop guard, and idempotence.
 module UOp.Pass.DropSpecTest
 
+import Concurrent.Parallel
 import Data.Bits
+import Data.DPair
 import Data.List
 import Data.Maybe
-import System
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
@@ -23,6 +24,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Wire
 import UOp.Pass.Layout
+import UOp.Pass.Demand
 import UOp.Pass.Perceus
 import UOp.Pass.DropSpec
 import UOp.Pass.ExpandReuse
@@ -33,8 +35,29 @@ import UOp.Pass.ExpandReuse
 -- 1. Verifier, Evaluator, Builder & Heap Oracle Helpers
 ------------------------------------------------------------------------------
 
-rn : RegionId -> Maybe RegionId -> RegionKind -> List UOpId -> List UOpId -> UOpId -> RegionNode
-rn = MkRegionNode
+root : List BlockArg -> List UOpId -> UOpId -> RegionNode
+root args = MkRegionNode 0 Nothing RgnFnBody args []
+
+arm : RegionId -> RegionId -> List UOpId -> UOpId -> RegionNode
+arm r parent = MkRegionNode r (Just parent) RgnSwitchArm [] []
+
+ret : UOpId -> RegionId -> UOpId -> UOpNode
+ret u r v = (mkTermNode u r [v] InstReturn).node
+
+split : UOpId -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> UOpNode
+split u r v arms def = (mkTermNode u r [v] (InstSwitch arms def)).node
+
+field : UOpId -> Ty -> RegionId -> UOpId -> Nat -> Nat -> Nat -> UOpNode
+field u t r v sid cid slot = bindNode u t r [v] (InstField sid cid slot)
+
+con : UOpId -> RegionId -> Nat -> List UOpId -> UOpNode
+con u r cid fields = bindNode u (TSum 1) r fields (InstCon 1 cid FreshCell)
+
+rootTag : UOpId -> UOpNode
+rootTag u = bindNode u (TInt W32 Unsigned) 0 [0] InstTag
+
+literal : UOpId -> RegionId -> ConstVal -> UOpNode
+literal u r v = bindNode u (constTy v) r [] (InstConst v)
 
 assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
 assertEq lbl exp act = if exp == act then Right ("PASS: " ++ lbl) else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show exp ++ "\n  actual:   " ++ show act)
@@ -43,12 +66,30 @@ assertOk : Show e => String -> Either e a -> Either String a
 assertOk _ (Right x) = Right x
 assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
 
-verifyMod : Phase -> UIRModule -> Either VerifyError ()
-verifyMod ph m = go (MkTypeEnv (map (\(s, cs) => MkSumMeta s cs False) m.sums) []) (map (\f => MkFnSig f.fnName f.params f.retTy) m.fns) m.fns
-  where
-    go : TypeEnv -> List FnSig -> List FnGraph -> Either VerifyError ()
-    go _ _ [] = Right ()
-    go te ss (fg :: rs) = do _ <- verifyFn ph te ss fg; go te ss rs
+-- Shallow field transfers require the post-expansion ownership check.
+specialize : LayoutTable -> UIRModule -> Either String UIRModule
+specialize layouts m = do
+  linked <- assertOk "memory linkage" (checkLinked PhPostMemory noImports m)
+  paid <- assertOk "initial ownership" (verifyModulePerceus layouts m linked)
+  revision <- assertOk "specialization" (runDropSpecAndExpandReuse layouts m paid)
+  verified <- assertOk "revised linkage" (checkRevision PhPostMemory noImports m linked revision)
+  let Element answer _ = checkSpecializations layouts m linked paid revision verified
+  _ <- assertOk "specialized ownership" answer
+  Right (revisedModule m revision)
+
+-- The production revision carries proofs. Collect edit counters at
+-- the component boundaries, without re-admitting a shallow transfer
+-- as an initial owner.
+componentEdits : LayoutTable -> UIRModule -> (UIRModule, ExpandReuseStats, DropSpecStats)
+componentEdits table m =
+  let (expanded, es) = expandResetReuseWithStats table m
+      (done, ds) = specializeDropsWithStats table expanded
+  in (done, es, ds)
+
+stable : LayoutTable -> UIRModule -> Bool
+stable table m =
+  let (done, es, ds) = componentEdits table m
+  in es == zeroExpandReuseStats && ds == zeroDropSpecStats && done == m
 
 findFn : String -> UIRModule -> Either String FnGraph
 findFn nm m = go m.fns
@@ -74,8 +115,8 @@ showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), dr
        ++ ", isUniqSw=" ++ show m.isUniqueSwitches ++ ", maxMask=" ++ show m.maxMaskPopcount
        ++ ", minWr=" ++ show m.minHotFieldWrites
 
-i64Ty, u32Ty, treeTy, boxTy, listTy, exprTy : Ty
-i64Ty = TInt W64 Signed; u32Ty = TInt W32 Unsigned
+i64Ty, treeTy, boxTy, listTy, exprTy : Ty
+i64Ty = TInt W64 Signed
 treeTy = TSum 1; boxTy = TSum 2; listTy = TSum 1; exprTy = TSum 1
 
 mkStaticCell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
@@ -136,96 +177,92 @@ evalAstVal _ _ v = Left ("not ast: " ++ show v)
 mkRBTreeMod : UIRModule
 mkRBTreeMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [TBool, treeTy, boxTy, boxTy, treeTy]]), (2, [[i64Ty]])]
-      fg = MkFnGraph "rbtree_insert" [(treeTy, Owned), (boxTy, Owned), (boxTy, Owned)] treeTy 0
-        [ MkUOpNode 0 0 treeTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 boxTy 0 [] (InstParam 1 Owned)
-        , MkUOpNode 2 0 boxTy 0 [] (InstParam 2 Owned), MkUOpNode 3 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 4 0 TUnit 0 [3] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 5 0 TBool 1 [] (InstConst (CBool True)), MkUOpNode 6 0 treeTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 7 0 treeTy 1 [5, 6, 1, 2, 6] (InstCon 1 1 0), MkUOpNode 8 0 TUnit 1 [7] InstReturn
-        , MkUOpNode 9 0 TBool 2 [0] (InstField 1 1 0), MkUOpNode 10 0 treeTy 2 [0] (InstField 1 1 1)
-        , MkUOpNode 11 0 boxTy 2 [0] (InstField 1 1 2), MkUOpNode 12 0 boxTy 2 [0] (InstField 1 1 3)
-        , MkUOpNode 13 0 treeTy 2 [0] (InstField 1 1 4), MkUOpNode 14 0 i64Ty 2 [11] (InstField 2 0 0)
-        , MkUOpNode 15 0 i64Ty 2 [1] (InstField 2 0 0), MkUOpNode 16 0 TBool 2 [15, 14] (InstAlu AluSLt)
-        , MkUOpNode 17 0 TUnit 2 [16] (InstSwitch [(1, 3)] 4)
-        , MkUOpNode 18 0 treeTy 3 [10, 1, 2] (InstCall 0 "rbtree_insert")
-        , MkUOpNode 19 0 treeTy 3 [9, 18, 11, 12, 13] (InstCon 1 1 0), MkUOpNode 20 0 TUnit 3 [19] InstReturn
-        , MkUOpNode 21 0 TBool 4 [14, 15] (InstAlu AluSLt), MkUOpNode 22 0 TUnit 4 [21] (InstSwitch [(1, 5)] 6)
-        , MkUOpNode 23 0 treeTy 5 [13, 1, 2] (InstCall 0 "rbtree_insert")
-        , MkUOpNode 24 0 treeTy 5 [9, 10, 11, 12, 23] (InstCon 1 1 0), MkUOpNode 25 0 TUnit 5 [24] InstReturn
-        , MkUOpNode 26 0 treeTy 6 [9, 10, 11, 2, 13] (InstCon 1 1 0), MkUOpNode 27 0 TUnit 6 [26] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0, 1, 2] [3] 4, rn 1 (Just 0) RgnSwitchArm [] [7] 8
-        , rn 2 (Just 0) RgnSwitchArm [] [9, 10, 11, 12, 13, 14, 15] 17, rn 3 (Just 2) RgnSwitchArm [] [18, 19] 20
-        , rn 4 (Just 2) RgnSwitchArm [] [] 22, rn 5 (Just 4) RgnSwitchArm [] [23, 24] 25, rn 6 (Just 4) RgnSwitchArm [] [26] 27 ]
-  in MkUIRModule "rbtree_insert" sums [fg]
+      fg = MkFnGraph "rbtree_insert" treeTy 0
+        [ rootTag 3, split 4 0 3 [(0, 1)] 2
+        , literal 5 1 (CBool True), literal 6 1 (CAtom 1 0)
+        , con 7 1 1 [5, 6, 1, 2, 6], ret 8 1 7
+        , field 9 TBool 2 0 1 1 0, field 10 treeTy 2 0 1 1 1
+        , field 11 boxTy 2 0 1 1 2, field 12 boxTy 2 0 1 1 3
+        , field 13 treeTy 2 0 1 1 4, field 14 i64Ty 2 11 2 0 0
+        , field 15 i64Ty 2 1 2 0 0, bindNode 16 TBool 2 [15, 14] (InstAlu AluSLt)
+        , split 17 2 16 [(1, 3)] 4
+        , bindNode 18 treeTy 3 [10, 1, 2] (InstCall "rbtree_insert")
+        , con 19 3 1 [9, 18, 11, 12, 13], ret 20 3 19
+        , bindNode 21 TBool 4 [14, 15] (InstAlu AluSLt), split 22 4 21 [(1, 5)] 6
+        , bindNode 23 treeTy 5 [13, 1, 2] (InstCall "rbtree_insert")
+        , con 24 5 1 [9, 10, 11, 12, 23], ret 25 5 24
+        , con 26 6 1 [9, 10, 11, 2, 13], ret 27 6 26 ]
+        [ root [MkBlockArg 0 treeTy Owned, MkBlockArg 1 boxTy Owned, MkBlockArg 2 boxTy Owned] [3] 4
+        , arm 1 0 [7] 8, arm 2 0 [9, 10, 11, 12, 13, 14, 15] 17, arm 3 2 [18, 19] 20
+        , arm 4 2 [] 22, arm 5 4 [23, 24] 25, arm 6 4 [26] 27 ]
+  in MkUIRModule "rbtree_insert" sums [] [fg]
 
 mkListMapMod : UIRModule
 mkListMapMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
-      mapFg = MkFnGraph "list_map_inc" [(listTy, Owned), (i64Ty, Borrow)] listTy 0
-        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 i64Ty 0 [] (InstParam 1 Borrow)
-        , MkUOpNode 2 0 u32Ty 0 [0] InstTag, MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1)] 2)
-        , MkUOpNode 4 0 listTy 1 [] (InstConst (CAtom 1 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 0), MkUOpNode 7 0 listTy 2 [0] (InstField 1 1 1)
-        , MkUOpNode 8 0 i64Ty 2 [6, 1] (InstAlu AluAdd), MkUOpNode 9 0 listTy 2 [7, 1] (InstCall 0 "list_map_inc")
-        , MkUOpNode 10 0 listTy 2 [8, 9] (InstCon 1 1 0), MkUOpNode 11 0 TUnit 2 [10] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0, 1] [2] 3, rn 1 (Just 0) RgnSwitchArm [] [] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7, 9, 10] 11 ]
-      incHdFg = MkFnGraph "inc_hd" [(listTy, Owned)] listTy 0
-        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 listTy 1 [] (InstConst (CAtom 1 0))
-        , MkUOpNode 4 0 TUnit 1 [3] InstReturn, MkUOpNode 5 0 i64Ty 2 [0] (InstField 1 1 0)
-        , MkUOpNode 6 0 listTy 2 [0] (InstField 1 1 1), MkUOpNode 7 0 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , MkUOpNode 8 0 i64Ty 2 [5, 7] (InstAlu AluAdd), MkUOpNode 9 0 listTy 2 [8, 6] (InstCon 1 1 0), MkUOpNode 10 0 TUnit 2 [9] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [] 4, rn 2 (Just 0) RgnSwitchArm [] [5, 6, 9] 10 ]
-  in MkUIRModule "list_map_inc" sums [mapFg, incHdFg]
+      mapFg = MkFnGraph "list_map_inc" listTy 0
+        [ rootTag 2, split 3 0 2 [(0, 1)] 2
+        , literal 4 1 (CAtom 1 0), ret 5 1 4
+        , field 6 i64Ty 2 0 1 1 0, field 7 listTy 2 0 1 1 1
+        , bindNode 8 i64Ty 2 [6, 1] (InstAlu AluAdd), bindNode 9 listTy 2 [7, 1] (InstCall "list_map_inc")
+        , con 10 2 1 [8, 9], ret 11 2 10 ]
+        [ root [MkBlockArg 0 listTy Owned, MkBlockArg 1 i64Ty Borrow] [2] 3
+        , arm 1 0 [] 5, arm 2 0 [6, 7, 9, 10] 11 ]
+      incHdFg = MkFnGraph "inc_hd" listTy 0
+        [ rootTag 1, split 2 0 1 [(0, 1)] 2
+        , literal 3 1 (CAtom 1 0), ret 4 1 3
+        , field 5 i64Ty 2 0 1 1 0, field 6 listTy 2 0 1 1 1
+        , literal 7 2 (CBits W64 Signed 1)
+        , bindNode 8 i64Ty 2 [5, 7] (InstAlu AluAdd), con 9 2 1 [8, 6], ret 10 2 9 ]
+        [ root [MkBlockArg 0 listTy Owned] [1] 2, arm 1 0 [] 4, arm 2 0 [5, 6, 9] 10 ]
+  in MkUIRModule "list_map_inc" sums [] [mapFg, incHdFg]
 
 mkAstMapMod : UIRModule
 mkAstMapMod =
   -- Expr(sum 1): 0=Lit[i64], 1=Add[Expr,Expr], 2=Let[Box,Expr,Expr], 3=Ann[Box,Expr], 4=Dup[Expr]
   let sums : List (Nat, List (List Ty)) = [(1, [[i64Ty], [exprTy, exprTy], [boxTy, exprTy, exprTy], [boxTy, exprTy], [exprTy]]), (2, [[i64Ty]])]
-      fg = MkFnGraph "ast_map_expr" [(exprTy, Owned), (i64Ty, Borrow)] exprTy 0
-        [ MkUOpNode 0 0 exprTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 i64Ty 0 [] (InstParam 1 Borrow)
-        , MkUOpNode 2 0 u32Ty 0 [0] InstTag, MkUOpNode 3 0 TUnit 0 [2] (InstSwitch [(0, 1), (1, 2), (2, 3), (3, 4)] 5)
-        , MkUOpNode 4 0 i64Ty 1 [0] (InstField 1 0 0), MkUOpNode 5 0 i64Ty 1 [4, 1] (InstAlu AluAdd)
-        , MkUOpNode 6 0 exprTy 1 [5] (InstCon 1 0 0), MkUOpNode 7 0 TUnit 1 [6] InstReturn
-        , MkUOpNode 8 0 exprTy 2 [0] (InstField 1 1 0), MkUOpNode 9 0 exprTy 2 [0] (InstField 1 1 1)
-        , MkUOpNode 10 0 exprTy 2 [8, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 11 0 exprTy 2 [9, 1] (InstCall 0 "ast_map_expr")
-        , MkUOpNode 12 0 exprTy 2 [10, 11] (InstCon 1 1 0), MkUOpNode 13 0 TUnit 2 [12] InstReturn
-        , MkUOpNode 14 0 boxTy 3 [0] (InstField 1 2 0), MkUOpNode 15 0 exprTy 3 [0] (InstField 1 2 1)
-        , MkUOpNode 16 0 exprTy 3 [0] (InstField 1 2 2), MkUOpNode 17 0 exprTy 3 [15, 1] (InstCall 0 "ast_map_expr")
-        , MkUOpNode 18 0 exprTy 3 [16, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 19 0 exprTy 3 [14, 17, 18] (InstCon 1 2 0)
-        , MkUOpNode 20 0 TUnit 3 [19] InstReturn
-        , MkUOpNode 21 0 boxTy 4 [0] (InstField 1 3 0), MkUOpNode 22 0 exprTy 4 [0] (InstField 1 3 1)
-        , MkUOpNode 23 0 i64Ty 4 [21] (InstField 2 0 0), MkUOpNode 24 0 i64Ty 4 [1, 23] (InstAlu AluAdd)
-        , MkUOpNode 25 0 TUnit 4 [22, 24] (InstTailCall 0 "ast_map_expr")
-        , MkUOpNode 26 0 exprTy 5 [0] (InstField 1 4 0), MkUOpNode 27 0 exprTy 5 [26, 1] (InstCall 0 "ast_map_expr")
-        , MkUOpNode 28 0 exprTy 5 [26, 1] (InstCall 0 "ast_map_expr"), MkUOpNode 29 0 exprTy 5 [27, 28] (InstCon 1 1 0)
-        , MkUOpNode 30 0 TUnit 5 [29] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0, 1] [2] 3, rn 1 (Just 0) RgnSwitchArm [] [4, 6] 7
-        , rn 2 (Just 0) RgnSwitchArm [] [8, 9, 10, 11, 12] 13, rn 3 (Just 0) RgnSwitchArm [] [14, 15, 16, 17, 18, 19] 20
-        , rn 4 (Just 0) RgnSwitchArm [] [21, 22, 23] 25, rn 5 (Just 0) RgnSwitchArm [] [26, 27, 28, 29] 30 ]
-  in MkUIRModule "ast_map_expr" sums [fg]
+      fg = MkFnGraph "ast_map_expr" exprTy 0
+        [ rootTag 2, split 3 0 2 [(0, 1), (1, 2), (2, 3), (3, 4)] 5
+        , field 4 i64Ty 1 0 1 0 0, bindNode 5 i64Ty 1 [4, 1] (InstAlu AluAdd)
+        , con 6 1 0 [5], ret 7 1 6
+        , field 8 exprTy 2 0 1 1 0, field 9 exprTy 2 0 1 1 1
+        , bindNode 10 exprTy 2 [8, 1] (InstCall "ast_map_expr")
+        , bindNode 11 exprTy 2 [9, 1] (InstCall "ast_map_expr")
+        , con 12 2 1 [10, 11], ret 13 2 12
+        , field 14 boxTy 3 0 1 2 0, field 15 exprTy 3 0 1 2 1, field 16 exprTy 3 0 1 2 2
+        , bindNode 17 exprTy 3 [15, 1] (InstCall "ast_map_expr")
+        , bindNode 18 exprTy 3 [16, 1] (InstCall "ast_map_expr")
+        , con 19 3 2 [14, 17, 18], ret 20 3 19
+        , field 21 boxTy 4 0 1 3 0, field 22 exprTy 4 0 1 3 1
+        , field 23 i64Ty 4 21 2 0 0, bindNode 24 i64Ty 4 [1, 23] (InstAlu AluAdd)
+        , (mkTermNode 25 4 [22, 24] (InstTailCall "ast_map_expr")).node
+        , field 26 exprTy 5 0 1 4 0, bindNode 27 exprTy 5 [26, 1] (InstCall "ast_map_expr")
+        , bindNode 28 exprTy 5 [26, 1] (InstCall "ast_map_expr"), con 29 5 1 [27, 28], ret 30 5 29 ]
+        [ root [MkBlockArg 0 exprTy Owned, MkBlockArg 1 i64Ty Borrow] [2] 3, arm 1 0 [4, 6] 7
+        , arm 2 0 [8, 9, 10, 11, 12] 13, arm 3 0 [14, 15, 16, 17, 18, 19] 20
+        , arm 4 0 [21, 22, 23] 25, arm 5 0 [26, 27, 28, 29] 30 ]
+  in MkUIRModule "ast_map_expr" sums [] [fg]
 
 mkSafetyNegMod : UIRModule
 mkSafetyNegMod =
   let sums : List (Nat, List (List Ty)) = [(1, [[], [i64Ty, listTy]])]
-      dropAll = MkFnGraph "drop_list_arm" [(listTy, Owned)] i64Ty 0
-        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
-        , MkUOpNode 4 0 i64Ty 1 [] (InstConst (CBits W64 Signed 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
-        , MkUOpNode 6 0 i64Ty 2 [0] (InstField 1 1 0), MkUOpNode 7 0 TUnit 2 [0] (InstDrop DropFull), MkUOpNode 8 0 TUnit 2 [6] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [3] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7] 8 ]
-      consumeL = MkFnGraph "consume_list" [(listTy, Owned)] i64Ty 0
-        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 TUnit 0 [0] (InstDrop DropFull)
-        , MkUOpNode 2 0 i64Ty 0 [] (InstConst (CBits W64 Signed 7)), MkUOpNode 3 0 TUnit 0 [2] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0] [1] 3 ]
-      barFn = MkFnGraph "barrier_test" [(listTy, Owned)] i64Ty 0
-        [ MkUOpNode 0 0 listTy 0 [] (InstParam 0 Owned), MkUOpNode 1 0 u32Ty 0 [0] InstTag
-        , MkUOpNode 2 0 TUnit 0 [1] (InstSwitch [(0, 1)] 2), MkUOpNode 3 0 TUnit 1 [0] (InstDrop DropFull)
-        , MkUOpNode 4 0 i64Ty 1 [] (InstConst (CBits W64 Signed 0)), MkUOpNode 5 0 TUnit 1 [4] InstReturn
-        , MkUOpNode 6 0 listTy 2 [0] (InstField 1 1 1), MkUOpNode 7 0 TUnit 2 [6] InstDup
-        , MkUOpNode 8 0 i64Ty 2 [6] (InstCall 1 "consume_list"), MkUOpNode 9 0 TUnit 2 [0] (InstDrop DropFull), MkUOpNode 10 0 TUnit 2 [8] InstReturn ]
-        [ rn 0 Nothing RgnFnBody [0] [1] 2, rn 1 (Just 0) RgnSwitchArm [] [3] 5, rn 2 (Just 0) RgnSwitchArm [] [6, 7, 8, 9] 10 ]
-  in MkUIRModule "barrier_test" sums [dropAll, consumeL, barFn]
+      incoming = [MkBlockArg 0 listTy Owned]
+      dropAll = MkFnGraph "drop_list_arm" i64Ty 0
+        [ rootTag 1, split 2 0 1 [(0, 1)] 2, bindNode 3 TUnit 1 [0] (InstDrop DropFull)
+        , literal 4 1 (CBits W64 Signed 0), ret 5 1 4
+        , field 6 i64Ty 2 0 1 1 0, bindNode 7 TUnit 2 [0] (InstDrop DropFull), ret 8 2 6 ]
+        [ root incoming [1] 2, arm 1 0 [3] 5, arm 2 0 [6, 7] 8 ]
+      consumeL = MkFnGraph "consume_list" i64Ty 0
+        [ bindNode 1 TUnit 0 [0] (InstDrop DropFull)
+        , literal 2 0 (CBits W64 Signed 7), ret 3 0 2 ]
+        [ root incoming [1] 3 ]
+      barFn = MkFnGraph "barrier_test" i64Ty 0
+        [ rootTag 1, split 2 0 1 [(0, 1)] 2, bindNode 3 TUnit 1 [0] (InstDrop DropFull)
+        , literal 4 1 (CBits W64 Signed 0), ret 5 1 4
+        , field 6 listTy 2 0 1 1 1, bindNode 7 TUnit 2 [6] InstDup
+        , bindNode 8 i64Ty 2 [6] (InstCall "consume_list"), bindNode 9 TUnit 2 [0] (InstDrop DropFull), ret 10 2 8 ]
+        [ root incoming [1] 2, arm 1 0 [3] 5, arm 2 0 [6, 7, 8, 9] 10 ]
+  in MkUIRModule "barrier_test" sums [] [dropAll, consumeL, barFn]
 
 ------------------------------------------------------------------------------
 -- 3. End-to-End Verification Suite
@@ -249,20 +286,17 @@ runDropSpecSuite : Either String (List String)
 runDropSpecSuite = do
   -- 1. RBTree.insert: Perceus -> ExpandResetReuse + DropSpec
   let rbPre = mkRBTreeMod; rbLay = computeLayouts rbPre targetAppleM6
-      (rbMem, _) = runMemoryPassWithStats rbPre rbLay
-      (rbOpt, rbSt) = runDropSpecAndExpandReuseWithStats rbLay rbMem
-  _ <- assertOk "rbtree pre verifyModule" (verifyMod PhPostMemory rbMem)
-  _ <- assertOk "rbtree pre verifyPerceus" (verifyModulePerceusSpecialized PhPostMemory rbLay rbMem)
-  _ <- assertOk "rbtree post verifyModule" (verifyMod PhPostMemory rbOpt)
-  _ <- assertOk "rbtree post verifyPerceusSpecialized" (verifyModulePerceusSpecialized PhPostMemory rbLay rbOpt)
+      rbMem = runMemoryPass (observeCalls rbPre) rbLay
+  rbOpt <- specialize rbLay rbMem
   rbMemFn <- findFn "rbtree_insert" rbMem; rbOptFn <- findFn "rbtree_insert" rbOpt
   let mPre = measureReuseMetrics rbMemFn; mOpt = measureReuseMetrics rbOptFn
-  r1 <- assertEq ("RBTree metrics | pre: " ++ showM mPre ++ " | post: " ++ showM mOpt ++ " | " ++ show rbSt)
+      (_, rbEdits, _) = componentEdits rbLay rbMem
+  r1 <- assertEq ("RBTree metrics | pre: " ++ showM mPre ++ " | post: " ++ showM mOpt)
           ([1, 3, 0, 0, 0], [0, 0, 1, 3, 3, 1, 0, 4, 1], True)
           ([mPre.unexpandedResets, mPre.unexpandedReuses, mPre.shallowResets, mPre.knownNonNullReuses, mPre.isUniqueSwitches],
            [mOpt.unexpandedResets, mOpt.unexpandedReuses, mOpt.shallowResets, mOpt.knownNonNullReuses, mOpt.sameCtorReuses,
             mOpt.isUniqueSwitches, mOpt.hotPathDups, mOpt.maxMaskPopcount, mOpt.minHotFieldWrites],
-           rbSt.expandStats.resetsExpanded >= 1 && rbSt.expandStats.dupsRemovedOnHot >= 4)
+           rbEdits.resetsExpanded >= 1 && rbEdits.dupsRemovedOnHot >= 4)
 
   -- RBTree UNIQUE insert(40,400), UNIQUE update(30->999), SHARED insert(40,400), STATIC root insert(30,300)
   let (tU1, hU1a) = mkSampleTree emptyHeap; (k40, hU1b) = mkBoxH 40 hU1a; (v400, hU1c) = mkBoxH 400 hU1b; ab1 = hU1c.allocsMade
@@ -302,17 +336,16 @@ runDropSpecSuite = do
 
   -- 2. List.map & inc_hd (Mode 1 same-region ExpandResetReuse)
   let lmPre = mkListMapMod; lmLay = computeLayouts lmPre targetAppleM6
-      (lmMem, _) = runMemoryPassWithStats lmPre lmLay
-      (lmOpt, lmSt) = runDropSpecAndExpandReuseWithStats lmLay lmMem
-  _ <- assertOk "list_map post verifyModule" (verifyMod PhPostMemory lmOpt)
-  _ <- assertOk "list_map post verifyPerceusSpecialized" (verifyModulePerceusSpecialized PhPostMemory lmLay lmOpt)
+      lmMem = runMemoryPass (observeCalls lmPre) lmLay
+  lmOpt <- specialize lmLay lmMem
   lmPreFn <- findFn "list_map_inc" lmMem; lmOptFn <- findFn "list_map_inc" lmOpt
   ihPreFn <- findFn "inc_hd" lmMem; ihOptFn <- findFn "inc_hd" lmOpt
   let lmPM = measureReuseMetrics lmPreFn; lmM = measureReuseMetrics lmOptFn
       ihPM = measureReuseMetrics ihPreFn; ihM = measureReuseMetrics ihOptFn
+      (_, listEdits, _) = componentEdits lmLay lmMem
   r6 <- assertEq ("List.map pre(" ++ showM lmPM ++ ")->post(" ++ showM lmM ++ ") | inc_hd pre(" ++ showM ihPM ++ ")->post(" ++ showM ihM ++ ")")
           (2, [0, 0, 1, 1, 0], [0, 0, 1, 1, 1])
-          (lmSt.expandStats.sameRegionExpanded,
+          (listEdits.sameRegionExpanded,
            [lmM.unexpandedResets, lmM.unexpandedReuses, lmM.knownNonNullReuses, lmM.sameCtorReuses, lmM.hotPathDups],
            [ihM.unexpandedResets, ihM.unexpandedReuses, ihM.knownNonNullReuses, ihM.maxMaskPopcount, ihM.minHotFieldWrites])
 
@@ -333,15 +366,15 @@ runDropSpecSuite = do
 
   -- 3. Ast.mapExpr: nested sum DropSpec (Ann c=0/1, Dup c=2) + ExpandReuse (Lit, Add, Let mask=1)
   let astPre = mkAstMapMod; astLay = computeLayouts astPre targetAppleM6
-      (astMem, _) = runMemoryPassWithStats astPre astLay
-      (astOpt, astSt) = runDropSpecAndExpandReuseWithStats astLay astMem
-  _ <- assertOk "ast_map post verifyModule" (verifyMod PhPostMemory astOpt)
-  _ <- assertOk "ast_map post verifyPerceusSpecialized" (verifyModulePerceusSpecialized PhPostMemory astLay astOpt)
+      astMem = runMemoryPass (observeCalls astPre) astLay
+  astOpt <- specialize astLay astMem
   astPreFn <- findFn "ast_map_expr" astMem; astOptFn <- findFn "ast_map_expr" astOpt
-  r8 <- assertEq ("Ast.mapExpr pre(" ++ showM (measureReuseMetrics astPreFn) ++ ")->post(" ++ showM (measureReuseMetrics astOptFn) ++ ") | " ++ show astSt)
+  let astM = measureReuseMetrics astOptFn
+      (_, es, ds) = componentEdits astLay astMem
+  r8 <- assertEq ("Ast.mapExpr pre(" ++ showM (measureReuseMetrics astPreFn) ++ ")->post(" ++ showM astM ++ ") | " ++ show ds)
           (True, True, True, True)
-          (astSt.expandStats.resetsExpanded >= 3, astSt.dropStats.dropsSpecialized >= 2,
-           astSt.dropStats.dupsEliminatedOnUnique >= 2, astSt.dropStats.deadFieldDropsInlined >= 1)
+          (es.resetsExpanded >= 3 && astM.knownNonNullReuses >= 3, ds.dropsSpecialized >= 2,
+           ds.dupsEliminatedOnUnique >= 2, ds.deadFieldDropsInlined >= 1)
 
   let mkAst : Heap -> (Val, Heap)
       mkAst h0 =
@@ -367,27 +400,14 @@ runDropSpecSuite = do
 
   -- 4. Safety negatives (barrier + self-recursive tail-drop guard) & universal idempotence
   let negPre = mkSafetyNegMod; negLay = computeLayouts negPre targetAppleM6
-      (negOpt, negSt) = runDropSpecAndExpandReuseWithStats negLay negPre
-  _ <- assertOk "safety neg post verifyModule" (verifyMod PhPostMemory negOpt)
-  _ <- assertOk "safety neg post verifyPerceusSpecialized" (verifyModulePerceusSpecialized PhPostMemory negLay negOpt)
+  negOpt <- specialize negLay negPre
   let (bList, hB0) = mkListH [1, 2] emptyHeap
   hB1 <- assertOk "dup barrier list" (dupVal bList hB0)
   (bRes, hB2) <- evalFn negOpt "barrier_test" [bList] hB1
   hB3 <- assertOk "drop barrier orig" (dropVal DropFull bList hB2)
-  let idemOk = let (rb2, s1) = runDropSpecAndExpandReuseWithStats rbLay rbOpt
-                   (lm2, s2) = runDropSpecAndExpandReuseWithStats lmLay lmOpt
-                   (as2, s3) = runDropSpecAndExpandReuseWithStats astLay astOpt
-               in rb2 == rbOpt && lm2 == lmOpt && as2 == astOpt
-               && s1 == MkDropSpecFullStats zeroExpandReuseStats zeroDropSpecStats
-               && s2 == MkDropSpecFullStats zeroExpandReuseStats zeroDropSpecStats
-               && s3 == MkDropSpecFullStats zeroExpandReuseStats zeroDropSpecStats
+  let (_, _, negDrops) = componentEdits negLay negPre
+      idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
   r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec) + universal pass idempotence"
-           (0, VBits W64 Signed 7, 0, True) (negSt.dropStats.dropsSpecialized, bRes, hB3.liveAllocCount, idemOk)
+           (0, VBits W64 Signed 7, 0, True) (negDrops.dropsSpecialized, bRes, hB3.liveAllocCount, idemOk)
 
   Right [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]
-
-export
-main : IO ()
-main = case runDropSpecSuite of
-  Left err   => do putStrLn err; exitFailure
-  Right msgs => do traverse_ putStrLn msgs; putStrLn ("ALL " ++ show (length msgs) ++ " DROPSPEC + EXPANDREUSE TESTS PASSED")

@@ -81,7 +81,7 @@ bindFormals _ _ _ _ = Nothing
 ||| Constructor nodes are local substitutions for the ordinary field and
 ||| switch folders. No payload computation is moved to the worker.
 export
-specializeST : STTable s (List (List Ty)) -> Worker -> FnGraph ->
+specializeST : ConstructorRows -> Worker -> FnGraph ->
                List Argument -> ST s (Maybe FnGraph)
 specializeST sums w f args = do
   Just root <- pure (fastRootRegion f) | Nothing => pure Nothing

@@ -188,13 +188,13 @@ lowerAnalyzedSingleLoopST fg0 an = do
 
 -- 4. Strategy B: Zero-alloca peeled entry + `(root, curHole)` `__trmc` tail worker
 
-freshWorkerName : StrMap () -> String -> String
+freshWorkerName : StrMap Nat -> String -> String
 freshWorkerName used base =
   let stem = "__trmc_" ++ base in case smLookup stem used of
     Nothing => stem
     Just _ => pick stem (size used)
   where
-    size : StrMap () -> Nat
+    size : StrMap Nat -> Nat
     size SME = 0
     size (SMT _ l _ _ r) = S (size l + size r)
 
@@ -225,7 +225,7 @@ rewriteWorkerExitST wArena origName workerName paramLen retTy rootParamId holePa
             putNodeST wArena (mkTermNode rn.term rid [rootParamId] InstReturn).node)
     _ => pure ()
 
-lowerAnalyzedSplitWorkerST : StrMap () -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
+lowerAnalyzedSplitWorkerST : StrMap Nat -> FnGraph -> TrmcAnalysis s -> ST s (FnGraph, FnGraph)
 lowerAnalyzedSplitWorkerST usedNames fg0 an = do
   let origName   = fg0.fnName
   let workerName = freshWorkerName usedNames origName
@@ -275,7 +275,7 @@ freshResultsST layouts fg arity nodes regions = allListST eligible fg.nodes
 -- 5. Public entry points
 
 public export
-lowerTrmcPlanInFnST : StrMap () -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
+lowerTrmcPlanInFnST : StrMap Nat -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
 lowerTrmcPlanInFnST usedNames layouts fg0 = do
   Just an <- analyzeTrmcInFnST layouts fg0 | Nothing => pure Nothing
   ifST an.hasOtherSelfCall

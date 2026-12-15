@@ -214,7 +214,7 @@ alignedRhs m = case m.rhsStorage of
 -- Resolve the binding names in that same kernel, including all partials.
 parseMetalMmaPlan : GpuKernelSpec -> CheckedContraction -> Either String MetalMmaPlanInfo
 parseMetalMmaPlan spec m = do
-  require (m.sched.tileKind == TileSimdgroupMma) "Metal MMA requires TileSimdgroupMma"
+  let AppleMatrix = m.engine | AmpereMatrix _ => Left "Metal kernel has a PTX tile"
   let param = paramAt spec
       acc = case m.accumulation of AccExactF16 => AccF16; _ => AccF32
       paired = natMod m.outStride 2 == 0
@@ -977,7 +977,7 @@ emitTensorMmaKernel cfg spec st0 = do
   case cfg.mmaPlan of
     PlanMetal4Coop raster =>
       emitMetal4CoopTensorMma raster plan (emitHdr st0)
-    PlanSimdgroup raster =>
+    PlanSimdgroup _ raster =>
       case plan.kindPlan of
         KindDenseSingle storeMode =>
           Right (emitSimdgroupMma raster plan (DenseEpi storeMode) (emitHdr st0))

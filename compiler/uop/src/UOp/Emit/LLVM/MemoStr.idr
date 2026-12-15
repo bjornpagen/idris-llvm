@@ -3,11 +3,13 @@
 ||| Runtime string builders, built-ins and Rust calls in flat Linear.ST.
 module UOp.Emit.LLVM.MemoStr
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.Effects
 import UOp.Emit.Analysis
 import UOp.Emit.Driver
 import UOp.Emit.LLVM.Types
@@ -151,6 +153,17 @@ toLlvmMemEff MemRead       = EffReadOnly
 toLlvmMemEff MemArgMemRead = EffArgMemRead
 toLlvmMemEff MemWrite      = EffDefault
 
+-- An observation of the outside world can leave the Idris heap unchanged.
+-- LLVM's read-only declaration also permits eliding the call.
+0 Licensed : ExtSym -> LlvmMemEff -> Type
+Licensed s m = Either (m = EffDefault)
+                      (s.effects = pureEff, m = toLlvmMemEff s.mem)
+
+builtinMemory : (s : ExtSym) -> Subset LlvmMemEff (Licensed s)
+builtinMemory s with (canEliminate s.effects) proof ok
+  _ | False = Element EffDefault (Left Refl)
+  _ | True  = Element (toLlvmMemEff s.mem) (Right (canEliminateOnlyPure s.effects ok, Refl))
+
 -- The provider measured each extension before lowering erased signedness.
 -- Produce the declaration and the actual argument from that same decision.
 rustAttr : RustExtension -> String
@@ -221,6 +234,7 @@ emitExtCall ctx nd bs srcs =
           roPtr       = sym.mem == MemRead || sym.mem == MemArgMemRead
           retAttrs    = if returnsUnit then "" else valueAttrs lays nd.ty
           pSpecs      = buildExtParamSpecs lays roPtr srcs sym.params
-      fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs (toLlvmMemEff sym.mem) (bs == SymExit) False ""
+      let Element mem _ = builtinMemory sym
+      fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs mem (bs == SymExit) False ""
       res   <- emitCall ctx CCC cRetTy fnSym srcs
       pure (if returnsUnit then unitVal else res)

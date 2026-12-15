@@ -18,6 +18,7 @@ import UOp.Types
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.Destination
 import UOp.Pass.ExpandReuse
 import UOp.Pass.STTables
 import UOp.Pass.StaticPromote
@@ -25,10 +26,6 @@ import UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
 %default total
-
-public export
-kWordBytes : Nat
-kWordBytes = 8
 
 -- A singleton is reconstructible. An empty sum has no atom, so preserve
 -- its SSA byte when spilling and restoring a continuation.
@@ -47,33 +44,7 @@ public export
 data SpillRole = Plain | Held Nat | Pinned | Via UOpId (List UOpId)
 
 public export
-record Capture where
-  constructor Captured
-  source : UOpId
-  ty : Ty
-  offset : Nat
-  role : SpillRole
-
-public export
 data Continuation = Sentinel | Inlined | Continue String
-
-public export
-record Activation where
-  constructor Activated
-  caller : String
-  site : UOpId
-  original : String
-  callId : UOpId
-  tag : Nat
-  bytes : Nat
-  dispatch : String
-  arm : RegionId
-  continuation : Continuation
-  stores : List UOpId
-  loads : List UOpId
-  fields : List Capture
-  actuals : List UOpId
-  destinations : List (UOpId,UOpId)
 
 public export
 slotMode : SpillRole -> OwnershipMode
@@ -83,6 +54,7 @@ slotMode _ = Owned
 
 -- The source identifies the captured SSA value, or the result position
 -- in a sentinel. Storage width and alignment are needed only for the proof.
+public export
 record Spill (0 table : LayoutTable) where
   constructor Save
   source : UOpId
@@ -107,16 +79,14 @@ record FrameLayout (0 table : LayoutTable) (0 cursor : Nat) where
   0 valid : SlotsValid cursor tagOff (map (UOp.Pass.FrameTransform.physical {table}) saved)
 
 frameBytes : FrameLayout table 0 -> Nat
-frameBytes f = f.tagOff + kWordBytes
-
-describe : FrameLayout table 0 -> List Capture
-describe row = map (\f => Captured f.source f.ty f.offset f.role) row.saved
+frameBytes f = f.tagOff + wordBytes
 
 -- The runtime takes positive signed i64 byte counts. SlotsValid bounds
 -- every field by the tag offset, so one extent check covers all offsets.
 -- The dispatcher compares signed tags, before any masking by the emitter.
 representable : FrameLayout table 0 -> Nat -> Bool
-representable f k = cast (frameBytes f) < widthSignBit W64 && cast k < widthSignBit W64
+representable f k =
+  let limit = widthSignBit W64 in cast (frameBytes f) < limit && cast k < limit
 
 export
 data Encoded : (0 f : FrameLayout table 0) -> (0 k : Nat) -> Type where
@@ -126,6 +96,40 @@ encodeFrame : (f : FrameLayout table 0) -> (k : Nat) -> Maybe (Encoded f k)
 encodeFrame f k with (representable f k) proof ok
   _ | False = Nothing
   _ | True = Just (Fits ok)
+
+-- A copied save site changes its operand identities but shares its
+-- dispatch arm's packed slots, exact tag offset and bounded extent.
+public export
+record Activation where
+  constructor Activated
+  caller : String
+  site : UOpId
+  original : String
+  callId : UOpId
+  tag : Nat
+  0 packing : LayoutTable
+  packet : FrameLayout packing 0
+  0 fits : Encoded packet tag
+  dispatch : String
+  arm : RegionId
+  continuation : Continuation
+  stores : List UOpId
+  loads : List UOpId
+  actuals : List UOpId
+  destinations : List (UOpId,UOpId)
+
+namespace Activation
+  export
+  (.fields) : (a : Activation) -> List (Spill a.packing)
+  (.fields) a = a.packet.saved
+
+  export
+  (.bytes) : Activation -> Nat
+  (.bytes) a = frameBytes a.packet
+
+  export
+  (.tagOffset) : Activation -> Nat
+  (.tagOffset) a = a.packet.tagOff
 
 -- Intern one sentinel layout per return type. The wrapper and its
 -- dispatcher's sentinel arm receive the very same packed frame.
@@ -171,14 +175,19 @@ savedDestination (Just (root, current)) row =
 export
 data SavedAt : (0 row : FrameLayout table 0) -> (0 tag : Nat) ->
                (0 original : String) -> (0 pairs : List (UOpId,UOpId)) -> Type where
-  Across : {0 g : FnGraph} -> (0 cs : CallCredits g) -> (0 fits : Encoded row (S k)) ->
-           (0 exact : savedDestination (destinationPair cs) row = Just pairs) ->
+  Across : {0 table : LayoutTable} -> {0 row : FrameLayout table 0} ->
+           {0 g : FnGraph} -> (0 cs : CallCredits table g) -> (0 fits : Encoded row (S k)) ->
+           (0 exact : savedDestination (workerPair g) row = Just pairs) ->
            SavedAt row (S k) g.fnName pairs
 
-checkSaved : {g : FnGraph} -> (cs : CallCredits g) -> (row : FrameLayout table 0) ->
+0 savedExtent : {0 row : FrameLayout table 0} -> {0 number : Nat} -> {0 callerName : String} ->
+                SavedAt row number callerName pairs -> Encoded row number
+savedExtent (Across _ fits _) = fits
+
+checkSaved : {g : FnGraph} -> (cs : CallCredits table g) -> (row : FrameLayout table 0) ->
              (0 fits : Encoded row (S k)) ->
              Maybe (ps : List (UOpId,UOpId) ** SavedAt row (S k) g.fnName ps)
-checkSaved cs row fits with (savedDestination (destinationPair cs) row) proof exact
+checkSaved {g} cs row fits with (savedDestination (workerPair g) row) proof exact
   _ | Nothing = Nothing
   _ | Just ps = Just (ps ** Across cs fits exact)
 
@@ -346,7 +355,7 @@ export
 beginDispatchST : STFnArena s -> ST s DispatchTop
 beginDispatchST arena = do
   top <- emitFrameOpST arena 0 (TInt W64 Signed) FrameTop 0 []
-  ptr <- emitSubI64ST arena 0 top kWordBytes
+  ptr <- emitSubI64ST arena 0 top wordBytes
   tag <- emitFrameOpST arena 0 (TInt W64 Signed) FrameFieldLoad 0 [ptr]
   pure (AtTop top tag)
 
@@ -363,8 +372,8 @@ export
 initialActivation : String -> RegionId -> ResultFrame -> UOpId -> List UOpId ->
                     String -> UOpId -> List UOpId -> Activation
 initialActivation disp arm sent value stores caller site loads =
-  Activated caller site caller site 0 (frameBytes sent.retLayout) disp arm Sentinel
-            stores loads (describe sent.retLayout) (map (const value) stores) []
+  Activated caller site caller site 0 sent.resultTable sent.retLayout sent.resultFits
+            disp arm Sentinel stores loads (map (const value) stores) []
 
 -- A pinned actual must be read from a borrowed spill of this activation.
 -- Only the dispatcher owning that arm may use this witness.
@@ -439,9 +448,9 @@ export
 activationST : STNatMap s ReturnPoint -> String -> FrameGrant -> ST s (Maybe Activation)
 activationST returns caller (HeldAt site actuals (Just (cr, stores))) = do
   Just point <- lookupNatMap returns cr.tag | Nothing => pure Nothing
-  pure (Just (Activated caller site cr.original cr.callId cr.tag (frameBytes cr.frame)
+  pure (Just (Activated caller site cr.original cr.callId cr.tag cr.originLayouts cr.frame (savedExtent cr.rights)
               point.dispatcher point.region point.action stores point.reads
-              (describe cr.frame) actuals cr.destinations))
+              actuals cr.destinations))
 activationST _ _ _ = pure Nothing
 
 public export
@@ -463,7 +472,7 @@ record SplitResult where
 -- A captured projection can be retained independently or can still live
 -- off an enclosing owner. Stop each path at its first credited value or
 -- external pin. Any credited root must itself have a continuation binder.
-roleST : STFnArena s -> Nat -> SplitReads table g -> CallCredits g ->
+roleST : STFnArena s -> Nat -> SplitReads table g -> CallCredits table g ->
          UOpId -> UOpId -> ST s (Either String SpillRole)
 roleST arena cap reads ledger site u = do
   let Right k = remainingCredit ledger site u | Left e => pure (Left (show e))
@@ -506,7 +515,7 @@ rebindLoansST names row =
 
 export
 splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> (layouts : LayoutTable) -> Fragment ->
-                           (g : FnGraph) -> CallCredits g -> SplitReads layouts g ->
+                           (g : FnGraph) -> CallCredits layouts g -> SplitReads layouts g ->
                            UOpId -> ST s (Either String SplitResult)
 splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grants via)
                          g ledger reads site = do

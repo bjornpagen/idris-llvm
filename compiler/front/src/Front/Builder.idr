@@ -256,8 +256,8 @@ rememberResult : Origin -> FnBuilder -> FnBuilder
 rememberResult site b = remember site b.nextNode b
 
 export
-sitesFor : FnBuilder -> Sites -> Sites
-sitesFor b sites = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) sites b.origins
+sitesFor : FnBuilder -> Sites
+sitesFor b = foldl (\acc, (u, site) => (b.fnName, u, site) :: acc) [] b.origins
 
 -- Arguments occupy SSA IDs, never scheduled instructions. Only the current
 -- region can gain bindings. Closing it restores the exact parent snapshot.

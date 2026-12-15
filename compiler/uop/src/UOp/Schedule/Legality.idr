@@ -182,11 +182,15 @@ stagedBytes False _ _ _ _ = 0
 stagedBytes True rows width pad bytes = rows * (width + pad) * bytes
 
 public export
+stageBytes : Nat -> ContractionSchedule -> (Nat, Nat)
+stageBytes width s =
+  (stagedBytes s.stageLhsSmem s.tileM s.tileK s.smemPadElems width,
+   stagedBytes s.stageRhsSmem s.tileK s.tileN s.smemPadElems width)
+
+public export
 contractionSharedBytes : HwProfile -> ContractionDesc -> ContractionSchedule -> Nat
 contractionSharedBytes hw desc sched =
-  let elemB = mmaInputBytes hw desc sched.tileKind
-      lhsB  = stagedBytes sched.stageLhsSmem sched.tileM sched.tileK sched.smemPadElems elemB
-      rhsB  = stagedBytes sched.stageRhsSmem sched.tileK sched.tileN sched.smemPadElems elemB
+  let (lhsB, rhsB) = stageBytes (mmaInputBytes hw desc sched.tileKind) sched
       -- Each column simdgroup contributes three floats and one index per
       -- row. Row simdgroups divide those rows between them.
       mergeB = sched.tileM * sched.sgN * mergeStride sched.tileKind desc.form

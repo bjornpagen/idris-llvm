@@ -4,8 +4,8 @@
 module UOp.Schedule.Test
 
 import Data.List
+import Data.Maybe
 import Data.Nat
-import System
 import UOp.Arena
 import UOp.Bits
 import UOp.Eval
@@ -15,8 +15,7 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.Rangeify
-import UOp.Pass.TailLoop
+import UOp.Pass.ArraysFuse
 import UOp.Schedule.Spec
 import UOp.Schedule.Legality
 import UOp.Schedule.CostModel
@@ -29,7 +28,7 @@ import UOp.Schedule.Search
 public export
 0 hwProfilesConsistent :
   ( (hwProfileFor HwMetalM6).maxSharedBytes = UOp.TargetProofs.targetMetalM6.sharedMemBytes
-  , (hwProfileFor HwPtxSm86).maxSharedBytes = UOp.TargetProofs.targetPtxSm86.sharedMemBytes
+  , (hwProfileFor HwPtxSm86).maxSharedBytes = UOp.Schedule.Spec.sm86Limits.maxStaticSharedBytes
   , (hwProfileFor HwPtxSm86).supportsCpAsync = True
   , (hwProfileFor HwMetalM6).supportsCpAsync = False
   , (hwProfileFor HwAmdZen3).supportsTensorCore = False
@@ -69,39 +68,81 @@ assertErr : (Eq e, Show e) => String -> e -> Either e a -> Either String String
 assertErr lbl expected (Left actual) = assertEq lbl expected actual
 assertErr lbl _        (Right _)     = Left ("FAIL: " ++ lbl ++ " unexpectedly accepted")
 
--- The reduction is the source of every arithmetic permission.
-productDesc : Bits16 -> FnGraph -> Either String ContractionDesc
-productDesc flags base = do
-  let graph = { nodes $= map setFlags } base
-  _ <- assertOk "verify product" (verifyFn PhPostArrays emptyTypeEnv [] graph)
-  vc <- assertOk "recognize product" (parseContractionGraph graph)
-  Right vc.desc
-  where
-    setFlags : UOpNode -> UOpNode
-    setFlags v = case v.instr of
-      InstReduce (MkScalarStep AcAdd _ _) _ => { flags := flags } v
-      _ => v
+address : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+address r i stride j = do
+  base <- emitAlu AluMul (TInt W64 Signed) r [i, stride]
+  emitAlu AluAdd (TInt W64 Signed) r [base, j]
 
--- Keep the product, sum and output at F32 and widen both F16 loads.
-widenedProduct : Either String FnGraph
-widenedProduct = do
-  let fg = mkGemmGraph "widened" TF32 128 128 64
-  Just mul <- pure (find (\n => n.instr == InstAlu AluFMul) fg.nodes)
-    | Nothing => Left "missing product"
-  [x,y] <- pure mul.src
-    | _ => Left "expected two product operands"
-  let half = TLArray 1 TF16
-      a = nextNodeIdT fg
-      b = S a
-      widen = \nid, arg => (mkPureNode nid 0 TF32 mul.home [arg] (InstCast CastNumWiden)).node
-      adjust : UOpNode -> UOpNode
-      adjust n = case n.instr of
-        InstParam i _ => if n.home == fg.root && i < 2 then { ty := half } n else n
-        InstLoad _ => { ty := TF16 } n
-        InstAlu AluFMul => { src := [a,b] } n
-        _ => n
-  Right ({ params := [(half,Borrow), (half,Borrow), (TLArray 1 TF32,Borrow)],
-           nodes := map adjust fg.nodes ++ [widen a x, widen b y] } fg)
+-- The fold determines both the arithmetic permissions and the type of the
+-- output. Only the input loads change width in a widening multiplication.
+product : (t : Ty) -> {auto 0 ok : ReduceTyping AcAdd t} ->
+          Ty -> FpContract -> BuildM (Operand t) ->
+          (UOpId -> UOpId -> BuildM (Operand t)) ->
+          Bool -> Nat -> Nat -> Nat -> FnGraph
+product t input contract initial multiply withBias m n k =
+  buildFnGraph "product" TUnit $ do
+    a <- blockParam (TLArray 1 input) Borrow
+    b <- blockParam (TLArray 1 input) Borrow
+    c <- blockParam (TLArray 1 t) Unique
+    bias <- if withBias then Just <$> blockParam (TLArray 1 t) Borrow else pure Nothing
+    rows <- extent m 0
+    cols <- extent n 0
+    depth <- extent k 0
+    zero <- initial
+    i <- blockParam (TInt W64 Signed) Borrow
+    j <- blockParam (TInt W64 Signed) Borrow
+    l <- reductionIndex 3
+    ax <- address 3 i.argId depth.ref l.counter
+    bx <- address 3 l.counter cols.ref j.argId
+    x <- emitLoad input 3 a.argId ax
+    y <- emitLoad input 3 b.argId bx
+    xy <- multiply x y
+    (acc, body) <- emitReduce contract AcAdd 2 depth zero 3 l [x,y] xy
+    out <- address 2 i.argId cols.ref j.argId
+    (value, extra) <- case bias of
+      Nothing => pure (acc.ref, [])
+      Just v => do
+        z <- emitLoad t 2 v.argId j.argId
+        shifted <- emitAlu AluAdd t 2 [acc.ref, z]
+        active <- emitAlu AluMax t 2 [shifted, zero.ref]
+        pure (active, [z])
+    store <- emitStore 2 c.argId out value
+    colEnd <- emitUnitRet 2
+    col <- emitRange AxisGlobal 1 cols.ref 2
+    rowEnd <- emitUnitRet 1
+    row <- emitRange AxisGlobal 0 rows.ref 1
+    end <- emitUnitRet 0
+    pure [MkRegionNode 0 Nothing RgnFnBody ([a,b,c] ++ maybe [] pure bias) [] [row] end,
+          MkRegionNode 1 (Just 0) RgnRangeBody [i] [] [col] rowEnd,
+          MkRegionNode 2 (Just 1) RgnRangeBody [j] [] (acc.ref :: extra ++ [store]) colEnd,
+          body]
+
+export
+floatProduct : (t : Ty) -> {auto 0 flt : IsArithFloat t} ->
+               FpContract -> Nat -> Nat -> Nat -> FnGraph
+floatProduct t contract = product t t contract (floatValue t 0 0)
+  (\x, y => aluValue AluFMul t 3 [x,y]) False
+
+intProduct : Bool -> Nat -> Nat -> Nat -> FnGraph
+intProduct = product (TInt W64 Signed) (TInt W64 Signed) fpContractStrict (extent 0 0)
+  (\x, y => aluValue AluMul (TInt W64 Signed) 3 [x,y])
+
+productDesc : FnGraph -> Either String ContractionDesc
+productDesc graph = do
+  _ <- assertOk "verify product" (verifyFn PhPostArrays emptyTypeEnv [] [] graph)
+  (desc, bits) <- assertOk "recognize product" (parseSeededContraction graph)
+  _ <- assertEq "positive zero accumulator" 0 bits
+  Right desc
+
+widenedProduct : FpContract -> Either String ContractionDesc
+widenedProduct contract = productDesc
+  (product TF32 TF16 contract (floatValue TF32 0 0) widen False 128 128 64)
+  where
+    widen : UOpId -> UOpId -> BuildM (Operand TF32)
+    widen x y = do
+      a <- emitCast CastNumWiden TF32 3 x
+      b <- emitCast CastNumWiden TF32 3 y
+      aluValue AluFMul TF32 3 [a,b]
 
 -- Compare the selected cost with a legal exact schedule. Tile dimensions
 -- and the use of matrix instructions are free choices within the contract.
@@ -110,46 +151,45 @@ checkWinner d hid = do
   let hw = hwProfileFor hid
       regs = if hid == HwPtxSm86 then 96 else 48
       baseline = if hw.isGpu
-        then MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact False 0 regs 0 0
-        else MkContractionSchedule 1 (cpuLanes hw d.accTy) 1 1 1 1 1 False False 0 1 False TileCpuRegBlock False 0 4 0 0
+        then MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact 0 regs
+        else MkContractionSchedule 1 (cpuLanes hw d.accTy) 1 1 1 1 1 False False 0 1 False TileCpuRegBlock 0 4
   exact <- assertOk ("exact " ++ show hid) (checkContractionSchedule hw d baseline)
-  best <- assertOk ("select " ++ show hid) (selectVerifiedContractionSchedule hw d)
+  Just best <- pure (selectExecution hw d Just)
+    | Nothing => Left ("no legal schedule on " ++ show hid)
   let s = best.sched
-      (ns, decodes, bytes) = estimateContractionCost hw d s
-      (limit, _, _) = estimateContractionCost hw d exact.sched
+      ns = estimateContractionCost hw d s
+      limit = estimateContractionCost hw d exact.sched
       threads = s.threadsX * s.threadsY
-      inputs = d.mHint * tyElemBytes (reprElemTy d.lhs.repr) + d.nHint * tyElemBytes (reprElemTy d.rhs.repr)
-      compulsory = inputs * d.kElemsHint + d.mHint * d.nHint * tyElemBytes d.outTy
   _ <- assertTrue ("hardware and arithmetic limits on " ++ show hid)
          (s.sharedBytes <= hw.maxSharedBytes && s.regsPerThread <= hw.maxRegsPerThread
           && threads > 0 && threads <= hw.maxThreadsPerGroup
           && (not hw.isGpu || natMod threads hw.warpWidth == 0)
           && (not (isMmaTileKind s.tileKind) || (d.fpContract.allowFma && d.fpContract.allowReassoc))
-          && not s.factorGroupScale)
-  _ <- assertTrue ("dense traffic and cost on " ++ show hid)
-         (ns <= limit && decodes == 0 && s.estDecodeOps == decodes && s.estBytesMoved == bytes
-          && bytes >= compulsory)
+          && s.sharedBytes == contractionSharedBytes hw d s)
+  _ <- assertTrue ("cost and admission on " ++ show hid)
+         (ns > 0 && ns <= limit && isNothing (selectExecution hw d (\_ => the (Maybe ()) Nothing)))
   Right (s, ns < limit)
 
 -- Two padded half-input tiles occupy 128*(64+1) + 64*(128+1) elements.
--- Staging another pair doubles the required bytes.
+-- Double buffering exceeds the static PTX limit. Halving K admits it.
 runLegalityTests : Either String (List String)
 runLegalityTests = do
-  graph <- widenedProduct
-  d <- productDesc nfRelaxedMmaFlag graph
-  fma <- productDesc nfFpContractFlag graph
-  reassoc <- productDesc nfReduceReassocFlag graph
+  d <- widenedProduct (MkFpContract True True False False False)
+  fma <- widenedProduct (MkFpContract True False False False False)
+  reassoc <- widenedProduct (MkFpContract False True False False False)
   let metal = hwProfileFor HwMetalM6
       ptx = hwProfileFor HwPtxSm86
       cpu = hwProfileFor HwAmdZen3
-      tile = MkContractionSchedule 128 128 64 2 2 128 1 True True 1 1 False TileSimdgroupMma False 0 64 0 0
-      ampere = { tileKind := TileAmpereMma, pipelineStages := 2 } tile
-      scalar = MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact False 0 32 0 0
-      over = MkContractionSchedule 4 8 1 1 1 1 1 False False 0 1 False TileCpuRegBlock False 0 17 0 0
+      tile = MkContractionSchedule 128 128 64 2 2 128 1 True True 1 1 False TileSimdgroupMma 0 64
+      ampere = { tileKind := TileAmpereMma, tileK := 32, pipelineStages := 2 } tile
+      scalar = MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact 0 32
+      over = MkContractionSchedule 4 8 1 1 1 1 1 False False 0 1 False TileCpuRegBlock 0 17
   staged <- assertOk "padded double buffering" (checkContractionSchedule ptx d ampere)
   (best, faster) <- checkWinner d HwPtxSm86
   traverse id
-    [ assertEq "both padded stages count" 66304 staged.sched.sharedBytes
+    [ assertEq "both padded stages count" 33408 staged.sched.sharedBytes
+    , assertErr "static PTX storage limit" (ErrSharedOverflow 66304 ptx.maxSharedBytes)
+        (checkContractionSchedule ptx d ({ tileK := 64 } ampere))
     , assertTrue "widened half inputs select staged PTX MMA"
         (faster && d.accTy == TF32 && d.outTy == TF32 && best.tileKind == TileAmpereMma
           && best.stageLhsSmem && best.stageRhsSmem && best.pipelineStages > 1)
@@ -179,21 +219,20 @@ runLegalityTests = do
         (checkContractionSchedule ptx d ({ sgM := 1 } ampere))
     , assertErr "MMA also needs reassociation" ErrFpContractRequired (checkContractionSchedule ptx fma ampere)
     , assertErr "MMA also needs contraction" ErrFpContractRequired (checkContractionSchedule ptx reassoc ampere)
-    , assertErr "scale movement needs separate permission" ErrFpContractRequired
-        (checkContractionSchedule ptx d ({ factorGroupScale := True } ampere))
+    , assertErr "strict product forbids MMA" ErrFpContractRequired
+        (checkContractionSchedule ptx ({ fpContract := fpContractStrict } d) ampere)
     ]
 
 runPropertySearch : Either String String
 runPropertySearch = do
   let dims = [(1,8,8), (5,5,5), (17,37,53), (128,128,64)]
-      permissions = [(0,False,False), (nfFpContractFlag,True,False),
-                     (nfReduceReassocFlag,False,True), (nfRelaxedMmaFlag,True,True)]
+      permissions = [MkFpContract f r False False False | f <- [False,True], r <- [False,True]]
   for_ dims $ \(m,n,k) =>
-   for_ [mkGemmGraph "product" TF16 m n k, mkGemmGraph "product" TF32 m n k] $ \graph =>
-    for_ permissions $ \(bits,fma,reassoc) => do
-     d <- productDesc bits graph
+   for_ permissions $ \contract =>
+    for_ [floatProduct TF16 contract m n k, floatProduct TF32 contract m n k] $ \graph => do
+     d <- productDesc graph
      _ <- assertTrue "independent arithmetic permissions"
-           (d.fpContract == MkFpContract fma reassoc False False False)
+           (d.fpContract == contract && (d.mHint, d.nHint, d.kElemsHint) == (m,n,k))
      for_ allHwIds (checkWinner d)
   Right ("PASS: checked contraction schedules for " ++ show (length allHwIds) ++ " named cost profiles")
 
@@ -216,54 +255,75 @@ readI64Array a h =
 
 evalKernelOut : String -> FnGraph -> List Val -> Addr -> Heap -> Either String (List Integer)
 evalKernelOut lbl fg args outAddr h0 = do
-  _ <- assertOk ("verify " ++ lbl) (verifyFn PhPostArrays emptyTypeEnv [] fg)
+  _ <- assertOk ("verify " ++ lbl) (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
   case runFn 50000 [fg] fg args h0 of
     OutReturned _ h1 => readI64Array outAddr h1
     OutFault f _     => Left ("FAIL eval fault in " ++ lbl ++ ": " ++ show f)
     OutCrashed c _ _ => Left ("FAIL eval crash in " ++ lbl ++ ": " ++ show c)
     OutExited code _ => Left ("FAIL eval exit in " ++ lbl ++ ": " ++ show code)
 
--- Use known results for the remaining graph builders. A schedule selects
--- an execution plan and no longer rewrites the source graph.
+rowGaps : FnGraph
+rowGaps = buildFnGraph "row_gaps" TUnit $ do
+  let t = TInt W64 Signed
+  x <- blockParam (TLArray 1 t) Borrow
+  y <- blockParam (TLArray 1 t) Unique
+  rows <- extent 2 0
+  cols <- extent 8 0
+  zero <- extent 0 0
+  row <- blockParam t Borrow
+  j <- reductionIndex 2
+  a <- address 2 row.argId cols.ref j.counter
+  v <- loadValue (TInt W64 Signed) 2 x.argId a
+  (hi, mx) <- emitReduce fpContractStrict AcMax 1 cols zero 2 j [v.ref] v
+  k <- reductionIndex 3
+  b <- address 3 row.argId cols.ref k.counter
+  w <- emitLoad t 3 x.argId b
+  gap <- aluValue AluSub (TInt W64 Signed) 3 [hi.ref,w]
+  (totalGap, gaps) <- emitReduce fpContractStrict AcAdd 1 cols zero 3 k [w] gap
+  store <- emitStore 1 y.argId row.argId totalGap.ref
+  endRow <- emitUnitRet 1
+  loop <- emitRange AxisGlobal 0 rows.ref 1
+  done <- emitUnitRet 0
+  pure [MkRegionNode 0 Nothing RgnFnBody [x,y] [] [loop] done,
+        MkRegionNode 1 (Just 0) RgnRangeBody [row] [] [hi.ref,totalGap.ref,store] endRow, mx, gaps]
+
 checkApplication : Either String (List String)
 checkApplication = do
   let (a, h0) = mkI64Array [1,2,3,4,5, 2,1,0,3,2, 4,0,1,2,3, 1,3,2,1,0, 5,2,1,0,4] emptyHeap
       (b, h1) = mkI64Array [2,0,1,3,1, 1,2,3,0,2, 0,1,2,4,1, 3,1,0,2,2, 1,4,2,1,0] h0
       (c, h2) = mkI64Array (replicate 25 0) h1
-      odd = mkGemmGraph "odd" (TInt W64 Signed) 5 5 5
-  values <- evalKernelOut "odd product" odd [VArray a,VArray b,VArray c] c h2
+      arrays = map (\a => VArray a LinearStorage)
+  values <- evalKernelOut "odd product" (intProduct False 5 5 5) (arrays [a,b,c]) c h2
   let (u, h5) = mkI64Array [1,-2,3,4,-1,2,5,-3] emptyHeap
       (w, h6) = mkI64Array (concat (replicate 8 [1,2,-1,3,0,2,-2,4])) h5
       (z, h7) = mkI64Array (replicate 8 0) h6
-  mv <- evalKernelOut "matrix-vector" (buildEvalKernelGraph KGemvBatch1) [VArray u,VArray w,VArray z] z h7
+  mv <- evalKernelOut "matrix-vector" (intProduct False 1 8 8) (arrays [u,w,z]) z h7
   let (p, h8) = mkI64Array [2,-1] emptyHeap
       (q, h9) = mkI64Array [1,2,3,4,5,6] h8
       (r, h10) = mkI64Array [0,0,0] h9
       (bias, h11) = mkI64Array [5,-3,1] h10
-      epilogue = mkGemmBiasReluGraph "bias" (TInt W64 Signed) 1 3 2
-  relu <- evalKernelOut "bias and ReLU" epilogue [VArray p,VArray q,VArray r,VArray bias] r h11
+  relu <- evalKernelOut "bias and ReLU" (intProduct True 1 3 2) (arrays [p,q,r,bias]) r h11
   let (x, h3) = mkI64Array [3,1,7,2,9,4,5,6,10,2,15,15,0,8,3,12] emptyHeap
       (y, h4) = mkI64Array [0,0] h3
-  sums <- evalKernelOut "row reductions" (buildEvalKernelGraph KOnlineSoftmax) [VArray x,VArray y] y h4
+  sums <- evalKernelOut "row reductions" rowGaps (arrays [x,y]) y h4
   let ty = TInt W64 Signed
-      pull = MkFnGraph "pull" [] ty 0
-        [ MkUOpNode 0 0 ty 0 [] (InstConst (CBits W64 Signed 8))
-        , MkUOpNode 1 0 (TArray 1 ty) 0 [0] (InstArrayBuild 1 1)
-        , MkUOpNode 2 0 ty 0 [] (InstConst (CBits W64 Signed 5))
-        , MkUOpNode 3 0 ty 0 [1,2] InstArrayIndex
-        , MkUOpNode 4 0 TUnit 0 [3] InstReturn
-        , MkUOpNode 5 0 ty 1 [] (InstParam 0 Borrow)
-        , MkUOpNode 6 0 ty 1 [] (InstConst (CBits W64 Signed 3))
-        , MkUOpNode 7 0 ty 1 [5,6] (InstAlu AluMul)
-        , MkUOpNode 8 0 ty 1 [] (InstConst (CBits W64 Signed 7))
-        , MkUOpNode 9 0 ty 1 [7,8] (InstAlu AluAdd)
-        , MkUOpNode 10 0 TUnit 1 [9] InstReturn ]
-        [ MkRegionNode 0 Nothing RgnFnBody [] [1,3] 4
-        , MkRegionNode 1 (Just 0) RgnArrayBody [5] [] 10 ]
+      pull = MkFnGraph "pull" ty 0
+        [ recipeNode 0 0 (PKConst (CBits W64 Signed 8))
+        , (mkStmtNode 1 (TArray 1 ty) 0 [0] (InstArrayBuild 1 1)).node
+        , recipeNode 2 0 (PKConst (CBits W64 Signed 5))
+        , (mkStmtNode 3 ty 0 [1,2] InstArrayIndex).node
+        , (mkTermNode 4 0 [3] InstReturn).node
+        , recipeNode 6 1 (PKConst (CBits W64 Signed 3))
+        , recipeNode 7 1 (PKAlu AluMul ty [5,6])
+        , recipeNode 8 1 (PKConst (CBits W64 Signed 7))
+        , recipeNode 9 1 (PKAlu AluAdd ty [7,8])
+        , (mkTermNode 10 1 [9] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody [] [] [1,3] 4
+        , MkRegionNode 1 (Just 0) RgnArrayBody [MkBlockArg 5 ty Borrow] [] [] 10 ]
       (lowered, stats) = runArraysOnFn pull
   OutReturned original _ <- pure (runFn 1000 [pull] pull [] emptyHeap)
     | _ => Left "source pull array did not return"
-  _ <- assertOk "verify array lowering" (verifyFn PhPostArrays emptyTypeEnv [] lowered)
+  _ <- assertOk "verify array lowering" (verifyFn PhPostArrays emptyTypeEnv [] [] lowered)
   OutReturned v _ <- pure (runFn 1000 [lowered] lowered [] emptyHeap)
     | _ => Left "pull array did not return"
   traverse id
@@ -282,9 +342,3 @@ runScheduleTestSuite = do
   matrix <- runPropertySearch
   applications <- checkApplication
   Right (legality ++ [matrix] ++ applications)
-
-public export
-main : IO ()
-main = case runScheduleTestSuite of
-  Left err => putStrLn err *> exitFailure
-  Right ls => traverse_ putStrLn ls

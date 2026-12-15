@@ -2,10 +2,35 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module UOp.Emit.LLVM.Release
 
+import Data.DPair
+import Data.Nat
+import Linear.ST
 import UOp.Pass.Layout
 import UOp.Types
 
 %default total
+
+-- Metadata exists only for sums in this layout. External IDs never
+-- determine an array extent or position, even for a single sparse sum.
+export
+data SumTable : (0 s : Type) -> Type -> Type where
+  Slots : (layouts : LayoutTable) -> STArray s (sumCount layouts) (Maybe a) -> SumTable s a
+
+export
+newSumTable : LayoutTable -> ST s (SumTable s a)
+newSumTable layouts = Slots layouts <$> newSTArray (sumCount layouts) Nothing
+
+export
+lookupSumEntry : SumTable s a -> Nat -> ST s (Maybe a)
+lookupSumEntry (Slots layouts rows) sid = case sumPosition sid layouts of
+  Nothing => pure Nothing
+  Just (Element slot room) => readSTArray rows slot {ok = room}
+
+export
+putSumEntry : SumTable s a -> Nat -> a -> ST s ()
+putSumEntry (Slots layouts rows) sid val = case sumPosition sid layouts of
+  Nothing => pure ()
+  Just (Element slot room) => writeSTArray rows slot {ok = room} (Just val)
 
 public export sumReleaseName, sumReleaseChildName : Nat -> String
 sumReleaseName      sid = "__idris_release_sum_" ++ show sid

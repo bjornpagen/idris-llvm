@@ -427,6 +427,8 @@ public export
 record STCallGraph (0 s : Type) where
   constructor MkSTCallGraph
   nFns   : Nat
+  fnIndices : StrMap Nat
+  tailTransfers : Nat
   adjTbl : STIdTable s (List Nat)
   ntTbl  : STIdTable s (List Nat)
   sccs   : List (List Nat)
@@ -456,11 +458,16 @@ computeCallGraphST mod = do
   adjTbl   <- newSTIdTable nFns (the (List Nat) [])
   ntTbl    <- newSTIdTable nFns (the (List Nat) [])
   fnIdxRef <- newSTRef (the Nat 0)
+  marked   <- newSTRef (the Nat 0)
   forEachST mod.fns (\fg => do
     u <- readSTRef fnIdxRef
     writeSTRef fnIdxRef (S u)
-    unlessST (fg.fnName == "idris_main" || isGpuKernelFn fg) $ do
-      forEachCallST fg (\nm, tail =>
+    let internal = not (fg.fnName == "idris_main" || isGpuKernelFn fg)
+    -- Count actual transfers before projecting the internal graph and
+    -- merging repeated edges. A value body returns to its enclosing call.
+    forEachCallST fg (\nm, tail => do
+      whenST tail (modifySTRef marked S)
+      whenST internal $
         whenJustST (smLookup nm nameMap) (\v => do
           prev <- readIdTableOr seen v NoEdge
           let hasEdge = case prev of
@@ -477,7 +484,7 @@ computeCallGraphST mod = do
               writeIdTable seen v (NonTailFrom u))
             (unlessST hasEdge (writeIdTable seen v (TailFrom u))))))
   sccs <- strongComponentsST adjTbl
-  pure (MkSTCallGraph nFns adjTbl ntTbl sccs)
+  pure (MkSTCallGraph nFns nameMap !(readSTRef marked) adjTbl ntTbl sccs)
 
 strongComponentsST adjTbl = do
   let nFns = idTableCap adjTbl
@@ -570,6 +577,14 @@ sccHasIntraNonTailST cg scratchBS scc = do
   forEachST scc (clearBitST scratchBS)
   readSTRef hitRef
 
+export
+forSuspendingST : STCallGraph s -> (List Nat -> ST s ()) -> ST s ()
+forSuspendingST cg visit = do
+  scratch <- newSTBitSet (max 1 cg.nFns)
+  forEachST cg.sccs (\scc => do
+    True <- sccHasIntraNonTailST cg scratch scc | False => pure ()
+    visit scc)
+
 public export
 computeCallGraphSccs : UIRModule -> CallGraphInfo
 computeCallGraphSccs mod = runST (\s => do
@@ -586,25 +601,18 @@ sccHasIntraNonTail info scc =
 ||| A frame dispatcher replaces edges internal to a non-tail cycle.
 ||| The representative identifies a component only on this input graph.
 public export
-nonTailGroups : (List Nat -> Bool) -> UIRModule -> List (String, Nat)
-nonTailGroups includeScc mod = runST (\s => do
+nonTailGroups : UIRModule -> List (String, Nat)
+nonTailGroups mod = runST (\s => do
   cg <- computeCallGraphST {s} mod
-  scratchBS <- newSTBitSet (max 1 cg.nFns)
   names <- fromListSTVec (map (.fnName) mod.fns)
   out <- newSTVec 4
-  forEachST cg.sccs (\scc => do
+  forSuspendingST cg (\scc => do
     k :: _ <- pure scc | [] => pure ()
-    whenST (includeScc scc) $ do
-      True <- sccHasIntraNonTailST cg scratchBS scc | False => pure ()
-      forEachST scc (\i => do
-        Just name <- readSTVec names i | Nothing => pure ()
-        _ <- pushSTVec out (name, k)
-        pure ()))
+    forEachST scc (\i => do
+      Just name <- readSTVec names i | Nothing => pure ()
+      _ <- pushSTVec out (name, k)
+      pure ()))
   toListSTVec out)
-
-public export
-computeMultiFnSccSet : UIRModule -> StrMap ()
-computeMultiFnSccSet mod = foldl (\m, (nm, _) => smInsert nm () m) smEmpty (nonTailGroups (\scc => length scc > 1) mod)
 
 -- Pure self-recursive `OpTailCall` -> a loop label with `OpJump` promotion
 
