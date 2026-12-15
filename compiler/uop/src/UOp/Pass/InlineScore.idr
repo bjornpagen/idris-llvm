@@ -31,42 +31,48 @@ record FnInlineInfo where
   isTinyDelay       : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
+  product : Maybe (Nat, Nat)
   switchInput       : SwitchInput
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False OtherSwitch
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False Nothing OtherSwitch
 
-uniqueParamAlwaysLiveAtExitST : STTable s UOpNode -> List RegionNode -> UOpId -> Nat -> ST s Bool
-uniqueParamAlwaysLiveAtExitST nm rgns pId pSumId = do
-  okRef  <- newSTRef True
-  retRef <- newSTRef False
-  forEachST rgns (\rn => do
-    ok <- readSTRef okRef
-    whenST ok (do
-      mt <- lookupST nm rn.term
-      whenJustST mt (\tn =>
-        case tn.op of
-          OpCrash       => pure ()
-          OpSwitch      => pure ()
-          OpJump        => pure ()
-          OpReturn      =>
-            case tn.src of
-              [rv] =>
-                ifST (rv == pId) (writeSTRef retRef True) (do
-                  mrv <- lookupST nm rv
-                  case mrv of
-                    Just rnd =>
-                      case rnd.instr of
-                        InstCon s _ _ =>
-                          ifST (s /= pSumId && elem pId rnd.src) (writeSTRef retRef True) (writeSTRef okRef False)
-                        _ => writeSTRef okRef False
-                    Nothing => writeSTRef okRef False)
-              _ => writeSTRef okRef False
-          _ => writeSTRef okRef False)))
-  ok <- readSTRef okRef
-  anyRet <- readSTRef retRef
-  pure (ok && anyRet)
+-- A fresh product can carry the same owner through every successful
+-- return. Its other fields have no lifetime of their own. Since a fixed
+-- constructor has one signature, its sole owner occupies a fixed slot.
+data Preservation = Rebuild | Live | Carries Nat Nat
+
+uniqueExits : STTable s UOpNode -> RegionNode -> UOpId -> Nat -> List RegionNode -> ST s Preservation
+uniqueExits nm root p sid = go Nothing
+  where
+    plain : UOpId -> ST s Bool
+    plain u = do
+      Just n <- lookupST nm u | Nothing => pure (maybe False (independentValue . argTy . snd) (parameterAt root u))
+      pure (independentValue n.ty)
+
+    go : Maybe Preservation -> List RegionNode -> ST s Preservation
+    go prior [] = pure (fromMaybe Rebuild prior)
+    go prior (r :: rs) = do
+      Just t <- lookupST nm r.term | Nothing => pure Rebuild
+      case t.instr of
+        InstReturn => do
+          [v] <- pure t.src | _ => pure Rebuild
+          False <- pure (v == p) | True => go (Just Live) rs
+          Just c <- lookupST nm v | Nothing => pure Rebuild
+          InstCon s k form <- pure c.instr | _ => pure Rebuild
+          let (pre, _ :: post) = break (== p) c.src | _ => pure Rebuild
+          True <- pure (s /= sid) | False => pure Rebuild
+          let same = case prior of
+                Nothing => True
+                Just (Carries a b) => s == a && k == b
+                _ => False
+          FreshCell <- pure form | _ => go (Just Live) rs
+          True <- pure (same && c.home == r.rgnId && take 1 (reverse r.stmts) == [v])
+            | False => go (Just Live) rs
+          scalar <- allListST plain (pre ++ post)
+          go (Just (if scalar then Carries s k else Live)) rs
+        _ => if elem t.op [OpCrash, OpSwitch, OpJump] then go prior rs else pure Rebuild
 
 -- A forwarding switch chooses how to wrap one common call. Record its
 -- argument order before considering any substitution at a call site.
@@ -148,18 +154,20 @@ classifyFnST fg =
       nNodes   <- readSTRef nNodesRef
       let helper = isHelperName fg.fnName
           nRgns  = length fg.regions
-      rebuildsRef <- newSTRef False
+      preservation <- newSTRef Live
       forEachST root.args (\a =>
         case (a.argMode, a.argTy) of
           (Unique, TSum sid) => do
-            liveLeaf <- ifST (not leafOk) (pure False) (
-              uniqueParamAlwaysLiveAtExitST nm fg.regions a.argId sid)
-            unlessST liveLeaf (do
-              writeSTRef rebuildsRef True
-              unlessST (helper && nRgns <= 12 && nNodes <= 120) (writeSTRef suBlockRef True))
+            case !(readSTRef preservation) of
+              Rebuild => pure ()
+              _ => do
+                mode <- ifST leafOk (uniqueExits nm root a.argId sid fg.regions) (pure Rebuild)
+                writeSTRef preservation mode
           _ => pure ())
-      hasSuBlock <- readSTRef suBlockRef
-      rebuildsU  <- readSTRef rebuildsRef
+      mode <- readSTRef preservation
+      blocked <- readSTRef suBlockRef
+      let rebuildsU = case mode of Rebuild => True; _ => False
+          hasSuBlock = blocked || (rebuildsU && not (helper && nRgns <= 12 && nNodes <= 120))
       anyBlock   <- readSTRef anyBlockRef
       hasMF      <- readSTRef mfRef
       hasExit    <- readSTRef exitRef
@@ -188,8 +196,11 @@ classifyFnST fg =
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
       swParamIdx <- classifySwitch nm root fg rt
+      let result = case mode of
+            Carries s k => if hasJoin then Just (s,k) else Nothing
+            _ => Nothing
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
-                           tinyLam1 tinyDel hasMF hasExit swParamIdx)
+                           tinyLam1 tinyDel hasMF hasExit result swParamIdx)
 
 public export
 classifyFn : FnGraph -> FnInlineInfo

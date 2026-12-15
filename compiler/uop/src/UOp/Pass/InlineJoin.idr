@@ -102,7 +102,7 @@ canContinue (Moving m _) = siblings m
 canContinue (Rewritten _) = False
 
 planMoveST : Nat -> STTable s UOpNode -> STTable s RegionNode -> STBitSet s ->
-             (RegionId -> List UOpId -> ST s Bool) ->
+             (List UOpId -> ST s Bool) ->
              RegionNode -> RegionId -> RegionId -> RegionId -> JoinStep -> ST s JoinStep
 planMoveST rLim nm rm used ready owner jr jmpR root step = do
   Just jrn <- lookupST rm jr | Nothing => pure step
@@ -114,7 +114,7 @@ planMoveST rLim nm rm used ready owner jr jmpR root step = do
     Just jmp <- lookupST nm jmprn.term | Nothing => pure step
     -- Substitution can defer an argument past the body's first effect
     -- or erase it completely when the corresponding parameter is unused.
-    True <- ready jmpR jmp.src | False => pure step
+    True <- ready jmp.src | False => pure step
     desc <- isRgnDescendantST rLim rm jmpR jr
     let move = MoveJoin owner jrn jmprn jmp.src
         reserve = do setBitST used owner.rgnId; setBitST used jr; setBitST used jmpR
@@ -345,9 +345,12 @@ simplifyJoinsST fg0 =
                       _ => pure ())))
               stepRef <- newSTRef Searching
               used <- newSTBitSet rCap
-              let ready = \pred => readyValuesST nm ps nCap (\u => do
+              -- A single predecessor absorbs the body at its own terminator.
+              -- Every scheduled input visible to that jump has already run,
+              -- including bindings inherited from the enclosing scope.
+              let ready = readyValuesST nm ps nCap (\u => do
                     home <- lookupST anchors u
-                    pure (if map fst home == Just pred then Just True else Nothing))
+                    pure (map (const True) home))
               forEachST rq (\ownerR => do
                 step <- readSTRef stepRef
                 whenST (canContinue step) (do

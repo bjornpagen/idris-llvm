@@ -338,6 +338,28 @@ ioResult word tys raw = do
       let (Ref _ (TyCon _) io, [inner]) = unwindApp !(normaliseHead rest) | _ => pure Nothing
       pure (if classifyTyConName !(toFullNames io) == Just STIORes then Just inner else Nothing)
 
+-- Only bypass construction of a fresh primitive closure when exactly
+-- its linear World remains. No already executed result qualifies.
+export
+primitiveAction : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                  Name -> Nat -> Core Bool
+primitiveAction name count = do
+  let NS ns (UN (Basic _)) = name | _ => pure False
+  defs <- get Ctxt
+  Just def <- lookupCtxtExact name defs.gamma | _ => pure False
+  let MkFC (PhysicalIdrSrc source) _ _ = def.location | _ => pure False
+  st <- get LSt
+  True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods def.location)
+                && !(toFullNames def.fullname) == name) | _ => pure False
+  remaining count def.type
+  where
+    remaining : Nat -> ClosedTerm -> Core Bool
+    remaining Z ty = isJust <$> ioResult IntType [] ty
+    remaining (S k) ty = do
+      Bind _ _ (Pi {}) cod <- normaliseHead ty | _ => pure False
+      Just rest <- pure (shrink cod (Drop Refl)) | _ => pure False
+      remaining k rest
+
 ioSignature : {auto c : Ref Ctxt Defs} -> PrimType -> List Ty -> Ty -> ClosedTerm -> Core Bool
 ioSignature word tys ret raw = do
   Just inner <- ioResult word tys raw | Nothing => pure False

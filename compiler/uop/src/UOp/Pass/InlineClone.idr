@@ -416,6 +416,17 @@ onlyReader ix arg user = do
   insertST ix.readers arg (first :: rest)
   pure (null rest && readerAt (bitSetCap ix.retired) first == user)
 
+export
+onlyFields : BodyIndex s -> UOpNode -> (Nat, Nat) -> ST s Bool
+onlyFields ix site key = do
+  requireReaders ix
+  readers <- liveReaders ix site.nodeId
+  False <- pure (null readers) | True => pure False
+  allListST (\k => do
+    Just n <- indexedNode ix (readerAt (bitSetCap ix.retired) k) | Nothing => pure False
+    InstField s c _ <- pure n.instr | _ => pure False
+    pure (n.home == site.home && key == (s,c))) readers
+
 position : BodyIndex s -> RegionNode -> ST s (Maybe Cursor)
 position ix r = do
   Nothing <- lookupST ix.spines r.rgnId | Just c => pure (Just c)

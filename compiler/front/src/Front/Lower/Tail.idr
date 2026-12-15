@@ -5,6 +5,7 @@
 module Front.Lower.Tail
 
 import Algebra
+import Libraries.Data.StringMap
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
@@ -55,6 +56,23 @@ isIOType rawTy = do
     _ => case fst (unwindApp ty) of
       Ref _ (TyCon _) tn => pure (classifyTyConName !(toFullNames tn) == Just STIO)
       _                  => pure False
+
+-- Check the original telescope as well as the two physical operands.
+-- Neither a closure hidden in a template capture nor an ordinary unary
+-- function with the same representation establishes an IO action.
+export
+sequenceInputs : {auto c : Ref Ctxt Defs} -> ClosedTerm -> List ParamClass -> Core Bool
+sequenceInputs ty [PRuntime _ Owned _, PRuntime _ Owned _] = do
+  Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead ty | _ => pure False
+  isIOType dom
+sequenceInputs ty (p :: ps) = do
+  Bind loc _ (Pi {}) cod <- normaliseHead ty | _ => pure False
+  case p of
+    PStatic v => sequenceInputs (subst v cod) ps
+    PStaticCap v [] => sequenceInputs (subst v cod) ps
+    PErased => sequenceInputs (subst (Erased loc Placeholder) cod) ps
+    _ => pure False
+sequenceInputs _ [] = pure False
 
 extractIOInnerTy : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe ClosedTerm)
 extractIOInnerTy rawTy = do
@@ -391,8 +409,7 @@ mutual
                   else bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
                        if !(isIOType retT)
                          then bindL (cb.cbEnsureFnIO callFc fullN sArgs lenv args) $ \fnInfo =>
-                              bindL (lowerRtArgList cb callFc rtTerms b0) $ \(aUids, b1) =>
-                                finishNamedCall m callFc fnInfo aUids innerTy b1
+                              execute callFc fnInfo rtTerms
                          else fallback
               else if S (length args) == ar then
                 lowerExecPure m cb callFc lenv (App callFc tm (PrimVal callFc WorldVal)) innerTy b0
@@ -423,6 +440,33 @@ mutual
         Just aClosed <- bindActArgTy gd preArgs lenv | Nothing => fallback
         bindL (lowerTypeTerm bfc aClosed) $ \aTy =>
           bindL (lowerExecMode ExecVal cb bfc lenv actTm aTy b0) $ \(xUid, b1) => k xUid aTy b1
+
+      -- A bare primitive action is fresh. A named or previously shared
+      -- thunk still needs its ordinary application and memo protocol.
+      execute : FC -> FnInfo -> List RtArg ->
+                Core (Either FrontErr (ExecOut m))
+      execute loc info actuals = do
+        let ordinary = bindL (lowerRtArgList cb loc actuals b0) $ \(ids, b1) =>
+                          finishNamedCall m loc info ids innerTy b1
+        case (actuals, info.paramTys) of
+          ([RtExpr env action ty], [(expected, _)]) => do
+            let (Ref _ Func n, supplied) = unwindApp action | _ => ordinary
+            True <- pure (ty == expected && info.retTy == innerTy) | _ => ordinary
+            st <- get LSt
+            Just RunAction <- pure (StringMap.lookup info.mangledName st.actionFlows) | _ => ordinary
+            name <- toFullNames n
+            Just (FnHook hook) <- pure (classifyKnownFn name) | _ => ordinary
+            True <- pure (isDirectPrimIOHook hook) | _ => ordinary
+            True <- primitiveAction name (length supplied) | _ => ordinary
+            lowerExecMode m cb loc env action innerTy b0
+          ([RtExpr env action a, RtExpr scope (TDelay _ _ ty next) b], [(lhs, Owned), (rhs, Owned)]) => do
+            True <- pure (a == lhs && b == rhs && info.retTy == innerTy) | _ => ordinary
+            st <- get LSt
+            Just RunThen <- pure (StringMap.lookup info.mangledName st.actionFlows) | _ => ordinary
+            True <- isIOType (substStaticEnv scope ty) | _ => ordinary
+            bindL (lowerExecMode ExecVal cb loc env action TUnit b0) $ \(_,b1) =>
+              lowerExecMode m cb loc scope next innerTy b1
+          _ => ordinary
 
       doMap : FC -> Name -> List (Term vars) -> Term vars -> (fTm : Term vars) ->
               (0 ready : Literal fTm) -> Core (Either FrontErr (ExecOut m))

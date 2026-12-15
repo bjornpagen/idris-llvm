@@ -112,6 +112,59 @@ forwardsArgs scope caller cal site = do
       SM.lookup u rest == Just (argSpec a) && bijection (SM.delete u rest) us args
     bijection _ _ _ = False
 
+-- A projection followed by construction can expose a copy of an intact
+-- record. Each exclusive input must be fresh here and have exactly one
+-- use, including duplicate occurrences at this site. Keep the original
+-- proof root and move no pending computation into the consumer.
+unpackFresh : BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
+unpackFresh scope caller cal site = do
+  [r] <- pure cal.regions | _ => pure False
+  True <- pure (any uniqueSumArg r.args && all recordStep cal.nodes) | False => pure False
+  Just root <- indexedRegion scope caller.root | Nothing => pure False
+  allListST (input root) (zip r.args site.src)
+  where
+    recordStep : UOpNode -> Bool
+    recordStep n = case n.instr of
+      InstField _ _ _ => True
+      InstCon _ _ FreshCell => True
+      InstReturn => True
+      _ => False
+
+    input : RegionNode -> (BlockArg, UOpId) -> ST s Bool
+    input root (p,u) = case p.argMode of
+      Unique => do
+        Just n <- indexedNode scope u | Nothing => pure False
+        InstCon _ _ FreshCell <- pure n.instr | _ => pure False
+        True <- pure (n.home == site.home) | False => pure False
+        onlyReader scope u site.nodeId
+      _ => bound scope root u
+
+-- Expose an immediate consumer only when it observes the components of
+-- one fresh result. Its original proof root stays in the environment.
+unpackResult : STInlineEnv s -> Nat -> BodyIndex s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
+unpackResult env owner scope caller cal site = do
+  Just r <- pure (fastRootRegion cal) | Nothing => pure False
+  True <- pure (all (\b => elem b.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) cal.regions)
+    | False => pure False
+  [(p, u)] <- pure (filter (\(p,_) => p.argMode == Unique) (zip r.args site.src)) | _ => pure False
+  Just producer <- indexedNode scope u | Nothing => pure False
+  InstCall _ <- pure producer.instr | _ => pure False
+  True <- pure (producer.home == site.home) | False => pure False
+  Just (_, _, info, _) <- findCalleeTargetST env owner producer producer.ty | Nothing => pure False
+  Just key <- pure info.product | Nothing => pure False
+  Just body <- indexedRegion scope site.home | Nothing => pure False
+  True <- pure (take 1 (reverse body.stmts) == [u]) | False => pure False
+  True <- onlyCallerSite scope cal.fnName | False => pure False
+  True <- onlyReader scope u site.nodeId | False => pure False
+  Just root <- indexedRegion scope caller.root | Nothing => pure False
+  let established = \v => if isJust (parameterAt body v) then pure True else bound scope root v
+  True <- allListST established (producer.src ++ site.src) | False => pure False
+  let uses = filter (\n => elem p.argId n.src) cal.nodes
+      projection = \n => case n.instr of
+        InstField s c _ => n.home == r.rgnId && key == (s,c)
+        _ => False
+  pure (not (null uses) && all projection uses)
+
 -- Only an unshared complete body may retire its original function. A
 -- proof root still pays for its original body even with a single caller.
 wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Bool -> Maybe Expansion
@@ -231,12 +284,22 @@ visit env owner sweep arm u = do
         cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
         forward <- ifST (tail && not retained && not cyclic)
                      (forwardsArgs sweep.scope caller cal n) (pure False)
-        ifST (cyclic || forward) (pure (Just (Body False))) (peel env sweep.scope key cal info n Nothing)
+        rebuild <- ifST (tail && retained && count == 1)
+                     (unpackFresh sweep.scope caller cal n) (pure False)
+        unpack <- ifST (tail && retained && not rebuild && not info.hasSingleUseBlock)
+                   (unpackResult env owner sweep.scope caller cal n) (pure False)
+        split <- case (tail,info.product) of
+          (False, Just ctor) => do
+            Just root <- indexedRegion sweep.scope caller.root | Nothing => pure False
+            True <- allListST (bound sweep.scope root) n.src | False => pure False
+            onlyFields sweep.scope n ctor
+          _ => pure False
+        ifST (cyclic || forward || rebuild || unpack || split) (pure (Just (Body False))) (peel env sweep.scope key cal info n Nothing)
     | Nothing => pure ()
   let label : Action
       label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
       leaf = case choice of
-        Body _ => info.isLeafTiny1Rgn || info.isLeafTinySwitch
+        Body _ => info.isLeafTiny1Rgn || info.isLeafTinySwitch || isJust info.product
         Arm _ _ _ => False
   -- Every sibling in the snapshot sees the same history. Only a descendant
   -- exposed by this expansion can re-enter the action on a later sweep.

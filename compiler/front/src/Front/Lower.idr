@@ -230,8 +230,14 @@ mutual
                         Left berr => rejectSpec key (ErrIO ("internal builder error in " ++ info.mangledName ++ ": " ++ show berr))
                         Right fg  => do
                           st3 <- get LSt
+                          let keep = st3.actionFlows
+                              add = \step => StringMap.insert info.mangledName step keep
+                          flows <- case inspectAction keep st3.closTable fg of
+                                     Nothing => pure keep
+                                     Just RunThen => pure (if !(sequenceInputs gdef.type ps) then add RunThen else keep)
+                                     Just step => pure (add step)
                           put LSt (installBody info builder fg
-                            ({ instances $= putSpec key (SpecResolved info) } st3))
+                            ({ instances $= putSpec key (SpecResolved info), actionFlows := flows } st3))
                           ok info
           ForeignDef _ _ => rejectSpec key (refuse RefForeign fc ("foreign declaration " ++ show fullN ++ " is forbidden")
                               "foreign C/Scheme declarations are not supported; use pure Idris or supported runtime primitives")
@@ -521,7 +527,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty empty imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty doTrace empty empty empty empty imports
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

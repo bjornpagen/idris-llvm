@@ -702,7 +702,10 @@ tryUnfoldStaticApp def [] args env = do
           let value = substStaticEnv bindings !(leafTerm leaf rhs)
           pure (Just (fromMaybe value !(forward value)))
         Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
-          let receiver :: _ = drop i values | _ => pure Nothing
+          -- Match the receiver prepared at argument formation. Only an
+          -- unused, inert reconstruction (or erased let) can disappear.
+          let source :: _ = drop i args | _ => pure Nothing
+          receiver <- substStaticEnv env <$> prepareStatic env source
           Just (_, members) <- fieldsOf [] cn receiver | _ => pure Nothing
           Just inner <- pure (prependLocalsExact (fields ++ ps) (map VStatic (members ++ values)) LNil)
             | Nothing => pure Nothing

@@ -174,6 +174,59 @@ record FnScope where
   curFnTy     : Maybe ClosedTerm
   curFnArity  : Nat
 
+-- Derive forwarding only from a complete, sealed, single-entry body.
+-- The only executable operands are the action and (in sequence) its
+-- delayed successor. All other operations and all other uses reject.
+public export
+data ActionFlow = SameAction | RunAction | RunThen
+
+export total
+inspectAction : StringMap ActionFlow -> ClosTable -> FnGraph -> Maybe ActionFlow
+inspectAction previous table g = do
+  [r] <- pure g.regions | _ => Nothing
+  [] <- pure r.decls | _ => Nothing
+  case (r.args, g.nodes) of
+    ([a], [exit]) => do
+      TClosure _ <- pure a.argTy | _ => Nothing
+      True <- pure (ends r [] exit a.argId) | _ => Nothing
+      case exit.instr of
+        InstReturn => Just SameAction
+        InstTailCall name => StringMap.lookup name previous
+        _ => Nothing
+    ([a], [copy, exit]) => do
+      InstCall name <- pure copy.instr | _ => Nothing
+      SameAction <- StringMap.lookup name previous | _ => Nothing
+      True <- pure (copy.src == [a.argId] && ends r [copy.nodeId] exit copy.nodeId) | _ => Nothing
+      InstTailCall next <- pure exit.instr | _ => Nothing
+      StringMap.lookup next previous
+    ([a], [world, app, exit]) => do
+      True <- pure (runs world a.argId a.argTy app g.retTy &&
+                    ends r [app.nodeId] exit app.nodeId && exit.instr == InstReturn) | _ => Nothing
+      Just RunAction
+    ([a, b], [world, app, force, next, exit]) => do
+      True <- pure (a.argMode == Owned && b.argMode == Owned) | _ => Nothing
+      InstMemoForce _ <- pure force.instr | _ => Nothing
+      True <- pure (runs world a.argId a.argTy app TUnit &&
+                    b.argTy == TMemo force.ty && force.src == [b.argId] &&
+                    runs world force.nodeId force.ty next g.retTy &&
+                    ends r [app.nodeId, force.nodeId, next.nodeId] exit next.nodeId &&
+                    exit.instr == InstReturn) | _ => Nothing
+      Just RunThen
+    _ => Nothing
+  where
+    ends : RegionNode -> List UOpId -> UOpNode -> UOpId -> Bool
+    ends r ops exit arg = r.stmts == ops && r.term == exit.nodeId && exit.src == [arg]
+
+    runs : UOpNode -> UOpId -> Ty -> UOpNode -> Ty -> Bool
+    runs world arg (TClosure cid) app ret =
+      case lookupClosHandle cid table of
+        Just h => h.closBinder == RuntimeBinder TUnit Owned && h.retTy == ret &&
+                  world.instr == InstConst CUnit && isNil world.src && world.ty == TUnit &&
+                  app.instr == InstApply &&
+                  app.src == [arg, world.nodeId] && app.ty == ret
+        Nothing => False
+    runs _ _ _ _ _ = False
+
 public export
 record LowerState where
   constructor MkLowerState
@@ -187,6 +240,7 @@ record LowerState where
   fnMap       : StringMap SpecStatus
   instances   : Specializations
   fnGraphs    : IntMap FnGraph
+  actionFlows : StringMap ActionFlow
   specStack   : SpecStack
   userMods    : List ModuleIdent
   activeFn    : FnScope
