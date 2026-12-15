@@ -18,7 +18,7 @@ series i n h a =
 fixed : Nat -> Double -> String
 fixed d x =
   let neg = x < 0.0
-      ax = if neg then negate x else x
+      ax : Double = if neg then negate x else x
       scale = cast {to = Int} (pow 10.0 (cast d))
       s = cast {to = Int} (ax * cast scale + 0.5)
       frac = show (s `mod` scale)
