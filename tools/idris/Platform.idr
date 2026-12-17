@@ -35,7 +35,7 @@ nativeFlags p =
   where
     embedded : Platform -> List String
     embedded (Apple _) = ["-fembed-bitcode=all"]
-    embedded _ = ["-flto=full","-ffat-lto-objects","-ffunction-sections","-fdata-sections"]
+    embedded _ = ["-fPIC","-flto=full","-ffat-lto-objects","-ffunction-sections","-fdata-sections"]
 
 select : String -> String -> Maybe Platform
 select arch page = case (forget (split (== '-') arch),page) of

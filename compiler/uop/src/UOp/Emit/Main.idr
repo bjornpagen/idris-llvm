@@ -181,14 +181,33 @@ writeTextOrStdout path content =
         | Left err => failExit ("cannot write '" ++ path ++ "': " ++ show err)
       pure ()
 
+resolveRuntimeTarget : ToolchainPaths -> TargetId -> IO TargetProfile
+resolveRuntimeTarget tc TgtHost = do
+  let path = tc.runtimeDir ++ "/rust-target"
+  Right txt <- readFile path
+    | Left err => failExit ("cannot read host target descriptor " ++ path ++ ": " ++ show err)
+  case parseRuntimeHostTarget (trim txt) of
+    Just tid => pure (targetProfileFor tid)
+    Nothing => failExit ("unrecognized host target descriptor in " ++ path ++ ": " ++ trim txt)
+resolveRuntimeTarget _ tid = pure (targetProfileFor tid)
+
 export
 runQuery : QueryKind -> TargetId -> IO ()
 runQuery QueryHelp _ = putStr usageText
-runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (resolveTargetProfile tid))
-runQuery QueryTargetTriple tid = putStrLn (resolveTargetProfile tid).hw.triple
+runQuery QueryCpuFlags TgtHost = do
+  tc <- discoverToolchain
+  tp <- resolveRuntimeTarget tc TgtHost
+  putStrLn (cpuFlagsForTarget tp)
+runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (targetProfileFor tid))
+runQuery QueryTargetTriple TgtHost = do
+  tc <- discoverToolchain
+  tp <- resolveRuntimeTarget tc TgtHost
+  putStrLn tp.hw.triple
+runQuery QueryTargetTriple tid = putStrLn (targetProfileFor tid).hw.triple
 runQuery QueryLinkFlags tid = do
-  let tp = resolveTargetProfile tid
-  tc <- discoverToolchain >>= withGrant (tp.arch /= ArchWasm64)
+  tc <- discoverToolchain
+  tp <- resolveRuntimeTarget tc tid
+  tc <- withGrant (tp.arch /= ArchWasm64) tc
   let gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
 
@@ -248,15 +267,24 @@ record BuildInputs where
 
 export
 loadInputs : CompileCli -> IO BuildInputs
-loadInputs cli = do
-  let tp = resolveTargetProfile cli.targetId
-  case cli.rustPackages of
-    [] => pure (MkBuildInputs tp noImports Nothing)
-    dirs => do
-      tc <- discoverToolchain
-      bindings <- loadRust tp.hw tc dirs
-      Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
-      pure (MkBuildInputs tp imports (Just bindings))
+loadInputs cli = case (cli.targetId, cli.rustPackages) of
+  (TgtHost, []) => do
+    tc <- discoverToolchain
+    tp <- resolveRuntimeTarget tc TgtHost
+    pure (MkBuildInputs tp noImports Nothing)
+  (TgtHost, dirs) => do
+    tc <- discoverToolchain
+    tp <- resolveRuntimeTarget tc TgtHost
+    bindings <- loadRust tp.hw tc dirs
+    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+    pure (MkBuildInputs tp imports (Just bindings))
+  (tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
+  (tid, dirs) => do
+    let tp = targetProfileFor tid
+    tc <- discoverToolchain
+    bindings <- loadRust tp.hw tc dirs
+    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+    pure (MkBuildInputs tp imports (Just bindings))
 
 emitProgram : CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
 emitProgram cli (MkBuildInputs tp imports bindings) product planned = do

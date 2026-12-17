@@ -53,9 +53,12 @@ main = do
   [_,src,tc,ccache] <- getArgs | _ => die "usage: dependencies SOURCES TOOLCHAIN CCACHE"
   t <- target tc
   let llvm = tc ++ "/llvm/bin/"
-      cxx = [ccache, llvm ++ "clang++", "--target=" ++ t.triple, "-std=c++26",
-             "-fno-exceptions","-fno-rtti","-fno-threadsafe-statics","-c"] ++ nativeFlags t.platform
       utf = tc ++ "/simdutf/src"
+      remap = ["-ffile-prefix-map=" ++ tc ++ "/snmalloc/src=snmalloc",
+               "-ffile-prefix-map=" ++ utf ++ "=simdutf",
+               "-ffile-prefix-map=" ++ src ++ "=runtime-libs"]
+      cxx = [ccache, llvm ++ "clang++", "--target=" ++ t.triple, "-std=c++26",
+             "-fno-exceptions","-fno-rtti","-fno-threadsafe-statics","-c"] ++ remap ++ nativeFlags t.platform
       simd = cxx ++ ["-isystem", utf ++ "/include", "-isystem", utf ++ "/src"] ++ simdutf t.platform
   invoke (cxx ++ warnings ++ snmalloc t ++ ["-isystem",tc ++ "/snmalloc/src/src",
           src ++ "/Snmalloc.cc","-o","Snmalloc.cc.o"])

@@ -785,6 +785,7 @@ elaboration =
   , ("KElabCheck", "Check")
   , ("KElabFail", "Fail")
   , ("KElabGetFC", "GetFC")
+  , ("KElabTry", "Try")
   ]
 
 ||| The identifiers the compiler's own code spells (`Core.Name.Known`), in

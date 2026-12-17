@@ -708,6 +708,7 @@ data Known
   | KElabCheck
   | KElabFail
   | KElabGetFC
+  | KElabTry
 
 ||| How the identifier is spelled.
 public export
@@ -1401,6 +1402,7 @@ spelling KElabQuote = "Quote"
 spelling KElabCheck = "Check"
 spelling KElabFail = "Fail"
 spelling KElabGetFC = "GetFC"
+spelling KElabTry = "Try"
 
 ||| The identifier's id in every session's table.
 public export
@@ -2094,10 +2096,11 @@ ordinal KElabQuote = 685
 ordinal KElabCheck = 686
 ordinal KElabFail = 687
 ordinal KElabGetFC = 688
+ordinal KElabTry = 689
 
 ||| Every Known at its position, the table `fromOrdinal` reads.
 public export
-fromOrdinalTable : Vector 689 Known
+fromOrdinalTable : Vector 690 Known
 fromOrdinalTable = fromList
   [ KDollar
   , KMinus
@@ -2788,12 +2791,13 @@ fromOrdinalTable = fromList
   , KElabCheck
   , KElabFail
   , KElabGetFC
+  , KElabTry
   ]
 
 ||| The known identifier at an id, if the id is one.
 public export
 fromOrdinal : Int -> Maybe Known
-fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 689 (integerToNat (cast i))
+fromOrdinal i = if i < 0 then Nothing else (\f => fromOrdinalTable !! [<f]) <$> checkIndex 690 (integerToNat (cast i))
 
 ||| 256-entry byte classification table: 1 iff the byte is an operator character.
 public export
@@ -3583,8 +3587,9 @@ knownClass KElabQuote = Upper
 knownClass KElabCheck = Upper
 knownClass KElabFail = Upper
 knownClass KElabGetFC = Upper
+knownClass KElabTry = Upper
 
 ||| The first id a text the vocabulary does not spell gets.
 public export
 knownCount : Int
-knownCount = 689
+knownCount = 690

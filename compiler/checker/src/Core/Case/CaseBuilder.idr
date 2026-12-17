@@ -24,6 +24,7 @@ import Libraries.Data.SnocList.SizeOf
 import Libraries.Data.List.LengthMatch
 import Libraries.Data.List01
 import Libraries.Data.List01.Quantifiers
+import Libraries.Data.NameMap
 
 import Decidable.Equality
 
@@ -231,6 +232,31 @@ refineColumns {todo = pvar :: _} fc a tm (Stuck fty :: ts)
               _ => (Stuck fty' ::) <$> refineColumns fc a tm ts
 refineColumns fc a tm (Unknown :: ts) = (Unknown ::) <$> refineColumns fc a tm ts
 
+-- Simultaneous column refinement for a map of replacements, walking each
+-- `Known` column type once instead of once per binding.
+refineColumnsMap : {vars, todo : _} ->
+                   {auto c : Ref Ctxt Defs} ->
+                   FC -> NameMap (Term vars) -> ColumnTypes todo vars ->
+                   Core (ColumnTypes todo vars)
+refineColumnsMap fc repls ts = if null repls then pure ts else go ts
+  where
+    go : {t : _} -> ColumnTypes t vars -> Core (ColumnTypes t vars)
+    go [] = pure []
+    go (Known r ty :: rest)
+        = (Known r (substNames repls ty) ::) <$> go rest
+    go {t = pvar :: _} (Stuck fty :: rest)
+        = do defs <- get Ctxt
+             let empty = clearDefs defs
+             let env = mkEnv fc vars
+             let fty' = substNames repls fty
+             case !(nf defs env fty') of
+                  NBind pfc _ (Pi _ r _ farg) fsc =>
+                     do rest' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) rest
+                        ty <- quote empty env farg
+                        (Known r ty ::) <$> go rest'
+                  _ => (Stuck fty' ::) <$> go rest
+    go (Unknown :: rest) = (Unknown ::) <$> go rest
+
 substInPatInfo : {pvar, vars, todo : _} ->
                  {auto c : Ref Ctxt Defs} ->
                  FC -> Name -> Term vars -> PatInfo pvar vars ->
@@ -412,9 +438,11 @@ covering
     ++ "\n, " ++ show rest
   show NoClauses = "NONE"
 
--- What a clause does with a column, least first: binds it to a variable;
--- binds it to what unification found from the patterns the clause writes
--- (`Entirely`); or tests it.
+-- What a clause does with a column, least first: binds it without
+-- splitting (a variable, unmatchable, or an erased pattern that
+-- `clauseType` turns into a `VarClause` whose `varRule` refines later
+-- columns' types); splits on what unification found from the patterns the
+-- clause writes (`Entirely`); or splits on a pattern the clause wrote.
 data Use = Binds | Fixed | Tests
 
 -- What two clauses together do with an argument: the more of the two.
@@ -429,15 +457,6 @@ both Binds Binds = Binds
 unifiedPart : Nat -> Unified -> Unified
 unifiedPart _ Entirely = Entirely
 unifiedPart i (InParts parts) = maybe (InParts []) id (lookup i parts)
-
--- What a clause does with a column, by its pattern there and what of it
--- the clause left to unification. A pattern the tree cannot split binds.
-use : Unified -> Pat -> Use
-use un (PAs _ _ p) = use un p
-use un (PLoc {}) = Binds
-use un (PUnmatchable {}) = Binds
-use Entirely _ = Fixed
-use (InParts _) _ = Tests
 
 data ClauseType : PatClause (a :: todo) vars -> Type where
      ConClause : (0 isCon : IsConClause p) => ClauseType p
@@ -471,8 +490,10 @@ clauseType phase (MkPatClause pvars (MkInfo arg _ ty un :: rest) pid rhs)
     -- At quantity 0 a pattern a clause writes on an erased argument is a
     -- match, a constant or a type as much as a constructor (below): nothing
     -- there was made must-unify. What unification fixed there stays a
-    -- variable, unless it is a constructor: a type it solved (the `a` of
-    -- `[] {a}`) is the only one the argument's type allows.
+    -- variable, including a constructor or count whose variables are already
+    -- bound: a `where` helper whose enclosing `let` solved an erased index
+    -- cannot split on that forced shape without fabricating an unreachable
+    -- alternative against its abstracted signature.
     matchesErased : Phase -> Unified -> Bool
     matchesErased (CompileTime cr _) (InParts _) = isErased cr
     matchesErased (CompileTime cr _) Entirely = False
@@ -493,15 +514,15 @@ clauseType phase (MkPatClause pvars (MkInfo arg _ ty un :: rest) pid rhs)
     clauseType' _                 = Nothing
 
     getClauseType : Phase -> (p : Pat) -> ArgType vars -> Maybe (IsConPat p)
-    getClauseType (CompileTime cr _) (PCon _ _ _ a xs) (Known r t)
-        = if (isErased r && not (isErased cr) &&
+    getClauseType phase (PCon _ _ _ a xs) (Known r t)
+        = if (isErased r && not (matchesErased phase un) &&
              all (namesIn (pvars ++ concatMap namesFrom (getPatInfo rest))) xs)
              then Nothing
              else splitCon a xs
     -- A count pattern is a fully applied constructor's that binds no
     -- name.
-    getClauseType (CompileTime cr _) (PCount {}) (Known r t)
-        = if isErased r && not (isErased cr) then Nothing else Just Oh
+    getClauseType phase (PCount {}) (Known r t)
+        = if isErased r && not (matchesErased phase un) then Nothing else Just Oh
     getClauseType phase (PAs _ _ p) t = getClauseType phase p t
     getClauseType phase l (Known r t) = if isErased r && not (matchesErased phase un)
       then Nothing
@@ -590,61 +611,80 @@ splitValue fc (ByArrow x) [dom, cod] (ConsMatch (ConsMatch NilMatch))
     = Bind fc x (Pi fc top Explicit (Ref fc Bound dom)) (Ref fc Bound cod)
 
 -- The columns' types once the tree knows the values of these columns.
+-- Applies all replacements simultaneously in one pass per column type
+-- (leftmost binding wins on duplicate keys, matching sequential substitution).
 refineAll : {vars, todo : _} ->
             {auto c : Ref Ctxt Defs} ->
             FC -> List (Name, Term vars) -> ColumnTypes todo vars ->
             Core (ColumnTypes todo vars)
-refineAll fc [] ts = pure ts
-refineAll fc ((n, t) :: vs) ts = refineAll fc vs !(refineColumns fc n t ts)
+refineAll _ [] ts = pure ts
+refineAll fc [(n, t)] ts = refineColumns fc n t ts
+refineAll fc vs ts = refineColumnsMap fc (foldr (\(n, t), m => insert n t m) empty vs) ts
+
+-- Disjoint equations discovered by matching a constructor's return type `ret`
+-- (which names `parts`) against the scrutinee's type `ty` (in outer `vars`):
+-- `partFixes` maps each fixed part `p ∈ parts` to a subterm of `ty` (in outer
+-- `vars`, so it cannot mention any `parts`); `colFixes` maps each fixed outer
+-- column `c ∉ parts` to a subterm of `ret` (which may mention `parts`).
+record Fixes (vars : Scope) where
+  constructor MkFixes
+  partFixes : NameMap (Term vars)
+  colFixes  : List (Name, Term vars)
+
+noFixes : Fixes vars
+noFixes = MkFixes empty []
+
+mergeFixes : Fixes vars -> Fixes vars -> Fixes vars
+mergeFixes (MkFixes p1 c1) (MkFixes p2 c2) = MkFixes (mergeLeft p1 p2) (c1 ++ c2)
 
 -- What a constructor's return type `ret`, its parts named in it, fixes
 -- where the scrutinee, of type `ty`, is that constructor applied, the two
 -- types being one there: a part standing alone at a place of `ret` is the
--- term `ty` has there, and a column standing alone at a place of `ty` is
--- the term `ret` has there. Places are compared only under constructors,
--- which are injective; under anything else they fix nothing. This is how
--- the tree knows a parameter (`List a`'s `a`), which no value carries, and
--- an index the constructor fixes (`Vect`'s length, as `S k`).
+-- term `ty` has there (`partFixes`), and a column standing alone at a place of
+-- `ty` is the term `ret` has there (`colFixes`). Places are compared only
+-- under constructors, which are injective; under anything else they fix
+-- nothing. This is how the tree knows a parameter (`List a`'s `a`), which no
+-- value carries, and an index the constructor fixes (`Vect`'s length, as `S k`).
 mutual
   fixedBy : {vars : _} -> {auto c : Ref Ctxt Defs} ->
             Defs -> Env Term vars -> (parts : List Name) ->
-            (ret : NF vars) -> (ty : NF vars) -> Core (List (Name, Term vars))
+            (ret : NF vars) -> (ty : NF vars) -> Core (Fixes vars)
   fixedBy defs env parts (NApp _ (NRef BoundName n) []) ty
       = if n `elem` parts
            then do let empty = clearDefs defs
-                   pure [(n, !(quote empty env ty))]
-           else pure []
+                   pure (MkFixes (insert n !(quote empty env ty) NameMap.empty) [])
+           else pure noFixes
   fixedBy defs env parts ret (NApp _ (NRef BoundName n) [])
       = do let empty = clearDefs defs
-           pure [(n, !(quote empty env ret))]
+           pure (MkFixes NameMap.empty [(n, !(quote empty env ret))])
   fixedBy defs env parts (NTCon _ n _ rs) (NTCon _ n' _ ts)
-      = if n == n' then fixedByArgs defs env parts rs ts else pure []
+      = if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
   fixedBy defs env parts (NDCon _ n _ _ rs) (NDCon _ n' _ _ ts)
-      = if n == n' then fixedByArgs defs env parts rs ts else pure []
+      = if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
   fixedBy defs env parts (NDelayed _ _ r) (NDelayed _ _ t) = fixedBy defs env parts r t
-  fixedBy defs env parts _ _ = pure []
+  fixedBy defs env parts _ _ = pure noFixes
 
   fixedByArgs : {vars : _} -> {auto c : Ref Ctxt Defs} ->
                 Defs -> Env Term vars -> (parts : List Name) ->
                 List (FC, Closure vars) -> List (FC, Closure vars) ->
-                Core (List (Name, Term vars))
+                Core (Fixes vars)
   fixedByArgs defs env parts ((_, r) :: rs) ((_, t) :: ts)
       = do here <- fixedByField r t
-           (here ++) <$> fixedByArgs defs env parts rs ts
+           mergeFixes here <$> fixedByArgs defs env parts rs ts
     where
       -- Two held counts hold no part and no column, so they fix nothing
       -- (`FieldView`); any other two fields are taken apart.
-      fixedByField : Closure vars -> Closure vars -> Core (List (Name, Term vars))
+      fixedByField : Closure vars -> Closure vars -> Core (Fixes vars)
       fixedByField r t = case (fieldView r, fieldView t) of
-        (HeldField _, HeldField _) => pure []
+        (HeldField _, HeldField _) => pure noFixes
         _ => fixedBy defs env parts !(evalClosure defs r) !(evalClosure defs t)
-  fixedByArgs defs env parts _ _ = pure []
+  fixedByArgs defs env parts _ _ = pure noFixes
 
 -- The split of a column of type `ty` into these parts, by a constructor
 -- whose type past its parts is `ret`, which gives the column the value
--- `given`: what `ret` fixes (`fixedBy`) put in place of the parts and the
--- columns it fixes, in the column's value, in the values it fixes and in
--- the parts' types.
+-- `given`: `partFixes` substitutes only into `given`, `colFixes` and the
+-- parts' types (never into itself, and never leaks into `Split.fixed`, since
+-- outer columns cannot mention `parts`).
 fixParts : {parts, vars : _} -> {auto c : Ref Ctxt Defs} ->
            FC -> SizeOf parts -> (ty : Term vars) -> (ret : Maybe (NF vars)) ->
            (given : Term (parts ++ vars)) -> ColumnTypes parts (parts ++ vars) ->
@@ -653,12 +693,12 @@ fixParts fc l ty Nothing given pts = pure (MkSplit given [] pts)
 fixParts fc l ty (Just ret) given pts
     = do defs <- get Ctxt
          let env = mkEnv fc vars
-         found <- map (\(n, t) => (n, weakenNs l t)) <$> fixedBy defs env parts ret !(nf defs env ty)
-         pts' <- refineAll fc found pts
-         pure (MkSplit (refined found given) (map (\(n, t) => (n, refined found t)) found) pts')
-  where
-    refined : List (Name, Term (parts ++ vars)) -> Term (parts ++ vars) -> Term (parts ++ vars)
-    refined vs t = foldl (\u, (n, v) => substName n v u) t vs
+         MkFixes pfs cfs <- fixedBy defs env parts ret !(nf defs env ty)
+         let pfs' = map (weakenNs l) pfs
+         let cfs' = map (\(n, t) => (n, substNames pfs' (weakenNs l t))) cfs
+         let allMap = foldr (\(n, t), m => insert n t m) pfs' cfs'
+         pts' <- refineColumnsMap fc allMap pts
+         pure (MkSplit (substNames pfs' given) cfs' pts')
 
 -- A match is found by comparing names, tags and constants as values; the
 -- group it is found in keeps its own.
@@ -1048,20 +1088,31 @@ data Arrangement : (now, after, todo : List Name) -> Type where
      InPlace : Arrangement now after todo -> Arrangement (n :: now) after (n :: todo)
      Postponed : Arrangement now after todo -> Arrangement now (n :: after) (n :: todo)
 
--- What a clause does with its first column.
-firstUse : NamedPats (p :: ps) vars -> Use
-firstUse (p :: _) = use (unified p) (pat p)
+-- What a clause does with its first column: one `clauseType` leaves as a
+-- `VarClause` (such as an erased type parameter unified to a concrete type)
+-- never splits, so keeping it in place refines later columns' types without
+-- introducing a branch; only a `ConClause` left to unification is postponed.
+firstUse : Phase -> PatClause (p :: ps) vars -> Use
+firstUse phase c@(MkPatClause _ (pi :: _) _ _)
+    = case clauseType phase c of
+           VarClause => Binds
+           ConClause => case unified pi of
+                             Entirely => Fixed
+                             InParts _ => Tests
 
--- Where the clauses put each column: one they only bind, and some bind to
--- what unification found, goes after the others. Each row's first column
--- is read where it stands and the rest arranged from the rows' tails, as
--- the choice of the next column reads them.
-arrangement : {todo : _} -> List01 True (NamedPats todo vars) ->
+tailClause : PatClause (p :: ps) vars -> PatClause ps vars
+tailClause (MkPatClause pvars (_ :: ps) pid rhs) = MkPatClause pvars ps pid rhs
+
+-- Where the clauses put each column: one that would split only on what
+-- unification found goes after the others. Each row's first column is read
+-- where it stands and the rest arranged from the rows' tails, as the choice
+-- of the next column reads them.
+arrangement : {todo : _} -> Phase -> List01 True (PatClause todo vars) ->
               (now ** after ** Arrangement now after todo)
-arrangement {todo = []} rows = (_ ** _ ** NoColumns)
-arrangement {todo = _ :: _} rows
-    = let (_ ** _ ** placed) = arrangement (map CaseBuilder.tail rows) in
-          case foldr (both . firstUse) Binds rows of
+arrangement {todo = []} _ rows = (_ ** _ ** NoColumns)
+arrangement {todo = _ :: _} phase rows
+    = let (_ ** _ ** placed) = arrangement phase (map tailClause rows) in
+          case foldr (both . firstUse phase) Binds rows of
                Fixed => (_ ** _ ** Postponed placed)
                _ => (_ ** _ ** InPlace placed)
 
@@ -1151,13 +1202,14 @@ inOrder KeptFirst next ts cs
 -- waits for it (pickNextViable). Of the columns split now (all of them,
 -- where the columns keep their order), the one the tree's order takes next
 -- is moved first (`SplitOrder`).
-arrange : {todo : _} -> SplitOrder -> ColumnTypes todo vars ->
+arrange : {todo : _} -> Phase -> ColumnTypes todo vars ->
           List01 True (PatClause todo vars) ->
           (todo' ** (ColumnTypes todo' vars, List01 True (PatClause todo' vars)))
 arrange {todo = []} _ ts cs = (_ ** (ts, cs))
-arrange {todo = _ :: _} order ts cs@(c :: _)
-    = if typed (getNPs c)
-         then let (_ ** _ ** placed) = arrangement (getNPs <$> cs) in
+arrange {todo = _ :: _} phase ts cs@(c :: _)
+    = let order = splitOrder phase in
+      if typed (getNPs c)
+         then let (_ ** _ ** placed) = arrangement phase cs in
                   inOrder order
                           (let (soon, late) = arrangePats placed (getNPs c) in
                                keptFirstIn placed soon late)
@@ -1239,7 +1291,7 @@ mutual
           IMaybe ne (CaseTree vars) ->
           Core (CaseTree vars)
   match fc fn phase ts clauses err
-      = let (_ ** (ts', clauses')) = arrange (splitOrder phase) ts clauses in
+      = let (_ ** (ts', clauses')) = arrange phase ts clauses in
             step fc fn phase ts' clauses' err
 
   step : {vars, todo : _} ->

@@ -14,6 +14,7 @@ import Data.Maybe
 import Data.List
 import Data.List.Elem
 import Data.Nat
+import Data.String
 import System.Info
 import UOp.Bits
 import UOp.Op
@@ -26,6 +27,7 @@ import UOp.Types
 public export
 data TargetId
   = TgtHost
+  | TgtAppleHost
   | TgtAppleM1
   | TgtAppleM2
   | TgtAppleM3
@@ -55,10 +57,10 @@ data TargetId
 public export
 parseCpuTargetId : String -> Maybe TargetId
 parseCpuTargetId "host"                 = Just TgtHost
-parseCpuTargetId "apple-host"           = Just TgtHost
 parseCpuTargetId "native"               = Just TgtHost
-parseCpuTargetId "arm64-apple-darwin"   = Just TgtHost
-parseCpuTargetId "aarch64-apple-darwin" = Just TgtHost
+parseCpuTargetId "apple-host"           = Just TgtAppleHost
+parseCpuTargetId "arm64-apple-darwin"   = Just TgtAppleHost
+parseCpuTargetId "aarch64-apple-darwin" = Just TgtAppleHost
 parseCpuTargetId "apple-m1"             = Just TgtAppleM1
 parseCpuTargetId "m1"                   = Just TgtAppleM1
 parseCpuTargetId "apple-m2"             = Just TgtAppleM2
@@ -163,11 +165,26 @@ targetZen3 = MkHwTarget
   4096 64 256 1 0 0 0 0
   False True True False False
 
--- The stock host exposes its OS but not its page size. Both stages
--- must use the same default, with Linux Arm profiles selected explicitly.
+-- Parse the runtime's `rust-target` descriptor (`["<triple>",{"page_size_bytes":<n>,...}]`)
+-- written by tools/runtime-rust.sh into its concrete host TargetId.
+public export
+parseRuntimeHostTarget : String -> Maybe TargetId
+parseRuntimeHostTarget txt =
+  if isPrefixOf "[\"aarch64-apple-darwin\"," txt then Just TgtAppleHost
+  else if isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":16384," txt
+       || isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":16384}" txt
+    then Just TgtArm64Linux16K
+  else if isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":4096," txt
+       || isPrefixOf "[\"aarch64-unknown-linux-gnu\",{\"page_size_bytes\":4096}" txt
+    then Just TgtArm64Linux4K
+  else if isPrefixOf "[\"x86_64-unknown-linux-gnu\"," txt then Just TgtZen3
+  else Nothing
+
+-- The stock host exposes its OS but not its architecture or page size.
+-- Pure callers fall back here; the CLI resolves TgtHost from `rust-target`.
 public export
 resolveHost : TargetId -> TargetId
-resolveHost TgtHost = if System.Info.os == "darwin" then TgtHost else TgtZen3
+resolveHost TgtHost = if System.Info.os == "darwin" then TgtAppleHost else TgtZen3
 resolveHost tid = tid
 
 public export
@@ -203,6 +220,7 @@ tpuTarget nm triple shared = MkHwTarget nm BackendLLVM triple nm
 public export
 targetHardware : TargetId -> HwTarget
 targetHardware TgtHost             = targetAppleHost
+targetHardware TgtAppleHost        = targetAppleHost
 targetHardware TgtAppleM1          = appleMacTarget "apple-m1" 128 0
 targetHardware TgtAppleM2          = appleMacTarget "apple-m2" 128 0
 targetHardware TgtAppleM3          = appleMacTarget "apple-m3" 128 0

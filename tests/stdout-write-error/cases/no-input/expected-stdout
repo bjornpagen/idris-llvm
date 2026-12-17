@@ -1,0 +1,16 @@
+flush-short: False True True
+70
+write-long: False True True
+70
+overflow-short: True True
+70
+write-buffer: True True
+70
+putstr-overflow: True True
+70
+putchar-overflow: True True
+70
+stderr-error: False True True
+0
+broken-pipe: 141
+0

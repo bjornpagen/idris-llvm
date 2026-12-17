@@ -13,6 +13,7 @@ use super::{
 use core::{
     mem::{self, MaybeUninit},
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 struct State {
@@ -46,6 +47,9 @@ static mut INPUT: Channel = Channel {
     state: State::new(OpenFile::STDIN),
     data: MaybeUninit::uninit(),
 };
+
+static OUTPUT_FAILED: AtomicBool = AtomicBool::new(false);
+static ERROR_FAILED: AtomicBool = AtomicBool::new(false);
 
 impl Channel {
     pub(super) unsafe fn open(file: OpenFile) -> *mut Self {
@@ -153,8 +157,9 @@ impl Stream {
     pub(super) unsafe fn failed(self) -> bool {
         match self {
             Self::Channel(c) => unsafe { (*c).state.failed },
+            Self::Output => OUTPUT_FAILED.load(Ordering::Relaxed),
+            Self::Error => ERROR_FAILED.load(Ordering::Relaxed),
             Self::Closed => true,
-            _ => false,
         }
     }
 
@@ -167,10 +172,13 @@ impl Stream {
     }
 
     unsafe fn failure(self, code: i32) {
-        if let Self::Channel(c) = self {
-            unsafe {
+        match self {
+            Self::Channel(c) => unsafe {
                 (*c).state.failed = true;
-            }
+            },
+            Self::Output => OUTPUT_FAILED.store(true, Ordering::Relaxed),
+            Self::Error => ERROR_FAILED.store(true, Ordering::Relaxed),
+            Self::Closed => {}
         }
         fail(code);
     }
@@ -194,10 +202,7 @@ impl Stream {
         unsafe {
             match self {
                 Self::Channel(c) => self.sent((*c).send_pending()),
-                Self::Output => {
-                    output::flush();
-                    true
-                }
+                Self::Output => self.sent(output::write_pending()),
                 Self::Error => true,
                 Self::Closed => false,
             }
@@ -208,14 +213,10 @@ impl Stream {
         unsafe {
             match self {
                 Self::Channel(c) => self.sent((*c).write(p, n)),
-                Self::Output => {
-                    output::put_output(p, n);
-                    true
-                }
+                Self::Output => self.sent(output::write(p, n)),
                 Self::Error => {
                     output::flush();
-                    output::check_pipe(platform::write_all(libc::STDERR_FILENO, p, n));
-                    true
+                    self.sent(platform::write_all(libc::STDERR_FILENO, p, n))
                 }
                 Self::Closed => false,
             }

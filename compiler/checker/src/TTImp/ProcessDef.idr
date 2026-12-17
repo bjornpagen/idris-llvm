@@ -365,6 +365,8 @@ checkClause {vars} mult vis totreq n opts nest env
          defs <- get Ctxt
          wval <- normaliseHoles defs env' wval
          wvalTy <- normaliseHoles defs env' wvalTy
+         let wvalOrig = wval
+         let wvalTyOrig = wvalTy
 
          -- The with function is over the part of the environment the value,
          -- its type and the outer environment mention, closed under the
@@ -406,7 +408,7 @@ checkClause {vars} mult vis totreq n opts nest env
          -- users anyway!
          let env' = mkExplicit env'
 
-         let (reqns, envns, wtype) = bindReq vfc (mkExplicit wvalEnv) withSub [] bNotReq
+         let (reqns, wtype) = bindReq vfc (mkExplicit wvalEnv) withSub [] bNotReq
 
          -- list of argument names - 'Just' means we need to match the name
          -- in the with clauses to find out what the pattern should be.
@@ -424,24 +426,26 @@ checkClause {vars} mult vis totreq n opts nest env
                                     (newDef vfc wname (if isErased mult then erased else top)
                                       vars wtype (specified vis) None))
 
-         let toWarg : Maybe (PiInfo RawImp, Name) -> List (Maybe Name, RawImp)
-               := flip maybe (\pn => [(Nothing, IVar vfc (snd pn))]) $
-                    (Nothing, wval_raw) ::
-                    case mprf of
-                      Nothing => []
-                      Just _  =>
-                       let fc = emptyFC in
-                       let refl = IVar fc (NS builtinNS (knownUN KRefl)) in
-                       [(map snd mprf, INamedApp fc refl (knownUN Kx) wval_raw)]
+         -- Pass outer environment and pattern variables by scope position
+         -- rather than name lookup so a shadowed pattern name never captures
+         -- an enclosing variable in the helper call.
+         let (envArgs, reqArgs, notreqArgs) = withCallArgs vfc env' withSub
+         reflArg <- case mprf of
+           Nothing => pure []
+           Just _ => do
+             let reflName = NS builtinNS (knownUN KRefl)
+             Just (DCon tag arity _) <- lookupDefExact reflName (gamma defs)
+               | _ => throw (GenericMsg vfc "The proof a `with` clause names is of Builtin.Refl, which is not a constructor here")
+             pure [apply vfc (Ref vfc (DataCon tag arity) !(toResolvedNames reflName)) [wvalTyOrig, wvalOrig]]
 
-         let rhs_in = gapply (IVar vfc wname)
-                    $ map (\ nm => (Nothing, IVar vfc nm)) envns
-                   ++ concatMap toWarg wargNames
+         let rhsRaw = apply vfc (Ref vfc Func (Resolved widx))
+                        (envArgs ++ reqArgs ++ (wvalOrig :: reflArg) ++ notreqArgs)
 
-         log "declare.def.clause.with" 3 $ "Applying to with argument " ++ show rhs_in
-         rhs <- wrapErrorC opts (InRHS ifc !(getFullName (Resolved n))) $
-             checkTermSub n wmode opts nest' env' env sub' rhs_in
-                          (gnf env' reqty)
+         logTerm "declare.def.clause.with" 3 "Applying to with argument" rhsRaw
+         rhs <- if InCase `elem` opts
+                  then pure rhsRaw
+                  else wrapErrorC opts (InRHS ifc !(getFullName (Resolved n))) $
+                         linearCheck vfc (if isErased mult then erased else linear) env' rhsRaw
 
          -- Generate new clauses by rewriting the matched arguments
          cs' <- traverse (mkClauseWith 1 wname wargNames lhs) cs

@@ -113,7 +113,7 @@ mkMetalProfile tid = profile tid ArchMetal "" darwinArm64DataLayout 0 True False
 public export
 profileAppleHost : TargetProfile
 profileAppleHost =
-  mkAppleProfile TgtHost (appleBaseFeats ++ ",-ssbs")
+  mkAppleProfile TgtAppleHost (appleBaseFeats ++ ",-ssbs")
 
 public export
 profileAppleM1 : TargetProfile
@@ -232,6 +232,7 @@ profileArm64Linux4K = profile TgtArm64Linux4K ArchArm64
 public export
 targetProfileFor : TargetId -> TargetProfile
 targetProfileFor TgtHost             = profileAppleHost
+targetProfileFor TgtAppleHost        = profileAppleHost
 targetProfileFor TgtAppleM1          = profileAppleM1
 targetProfileFor TgtAppleM2          = profileAppleM2
 targetProfileFor TgtAppleM3          = profileAppleM3
@@ -294,10 +295,11 @@ parseTargetId name                   = parseCpuTargetId name
 public export
 cpuFlagsForTarget : TargetProfile -> String
 cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
-  (TgtHost, _)    => "-mcpu=apple-m1+nossbs"
-  (_, ArchX86_64) => "-march=" ++ tp.hw.cpuOrArch
-  (_, ArchWasm64) => "-msimd128 -mbulk-memory -mtail-call"
-  _               => "-mcpu=" ++ tp.hw.cpuOrArch ++ if taggedMac tp.targetId then "+memtag" else ""
+  (TgtHost, _)      => "-mcpu=apple-m1+nossbs"
+  (TgtAppleHost, _) => "-mcpu=apple-m1+nossbs"
+  (_, ArchX86_64)   => "-march=" ++ tp.hw.cpuOrArch
+  (_, ArchWasm64)   => "-msimd128 -mbulk-memory -mtail-call"
+  _                 => "-mcpu=" ++ tp.hw.cpuOrArch ++ if taggedMac tp.targetId then "+memtag" else ""
 
 ||| Use the same executable layout when linking and when reporting flags.
 ||| Mach-O already separates executable text and gives the stack no execute

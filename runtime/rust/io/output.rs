@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
 
-use super::{BUFFER_SIZE, Str, end, platform, strings};
+use super::{BUFFER_SIZE, Str, end, platform, streams::Stream, strings};
 use core::{
     ptr,
     sync::atomic::{AtomicUsize, Ordering, compiler_fence},
@@ -25,8 +25,24 @@ pub(crate) unsafe fn write_pending() -> Result<(), i32> {
     unsafe { platform::write_all(libc::STDOUT_FILENO, (&raw const OUTPUT).cast(), n) }
 }
 
+pub(super) unsafe fn write(p: *const u8, n: usize) -> Result<(), i32> {
+    let mut at = PENDING.load(Ordering::Relaxed);
+    if n > BUFFER_SIZE - at {
+        unsafe { write_pending()? };
+        if n >= BUFFER_SIZE {
+            return unsafe { platform::write_all(libc::STDOUT_FILENO, p, n) };
+        }
+        at = 0;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(p, (&raw mut OUTPUT).cast::<u8>().add(at), n);
+        output_written(n);
+    }
+    Ok(())
+}
+
 pub(super) unsafe fn flush() {
-    check_pipe(unsafe { write_pending() });
+    let _ = unsafe { Stream::Output.flush() };
 }
 
 pub(crate) unsafe fn output_room(n: usize) -> *mut u8 {
@@ -48,15 +64,7 @@ pub(crate) unsafe fn output_written(n: usize) {
 }
 
 pub(crate) unsafe fn put_output(p: *const u8, n: usize) {
-    unsafe {
-        let dst = output_room(n);
-        if n > BUFFER_SIZE {
-            check_pipe(platform::write_all(libc::STDOUT_FILENO, p, n));
-        } else {
-            ptr::copy_nonoverlapping(p, dst, n);
-            output_written(n);
-        }
-    }
+    let _ = unsafe { Stream::Output.write(p, n) };
 }
 
 #[unsafe(no_mangle)]
