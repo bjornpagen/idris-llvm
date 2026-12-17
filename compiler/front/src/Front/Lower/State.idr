@@ -245,6 +245,9 @@ record LowerState where
   userMods    : List ModuleIdent
   activeFn    : FnScope
   relParamMap : SortedMap RelevanceKey NatSet
+  fnRelParamMap : NameMap (Maybe (Nat, NatSet))
+  mayExistentialMap : NameMap Bool
+  existentialMap    : SortedMap (Name, TypeArguments) Bool
   trustedMap  : NameMap Bool
   traceLower  : Bool
   polyTys          : IntMap ClosedTerm

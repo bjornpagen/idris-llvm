@@ -42,6 +42,7 @@ import Front.Prims.Arith
 import Front.Prims.Hooks
 import Front.Prims.Types
 import Libraries.Data.IntMap
+import Libraries.Data.NatSet
 import Libraries.Utils.Path
 import Data.SortedMap
 import UOp.Arena
@@ -116,6 +117,22 @@ bindLocalArg cb fc lenv rig val ty b0 =
          Nothing => bindL (lowerTypeTerm fc closedTy) $ \vTy =>
                     bindL (cb.cbLowerExpr fc lenv val vTy b0) $ \(vUid, b1) =>
                       ok (VRuntime vUid vTy, b1)
+
+||| Classify and lower a `Let`/`PLet` argument into a `LocalVal`, skipping runtime
+||| evaluation of unused inert pattern/as-pattern reconstructions.
+public export
+bindLetArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars -> Term vars ->
+             Term (x :: vars) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
+bindLetArg cb fc lenv rig val ty sc b0 =
+  if isErased rig
+    then ok (VStatic (substStaticEnv lenv val), b0)
+    else if not (isLinear rig) && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
+      then do
+        isInert <- inertValue lenv val
+        if isInert
+          then ok (VStatic (substStaticEnv lenv val), b0)
+          else bindLocalArg cb fc lenv rig val ty b0
+      else bindLocalArg cb fc lenv rig val ty b0
 
 -- A family can store a function that computes between any two binders.
 -- Specialize just the next application, even when its input is erased.

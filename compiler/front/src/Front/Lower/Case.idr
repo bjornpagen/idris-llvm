@@ -124,7 +124,7 @@ mutual
         fullC <- toFullNames cn
         bindL (refineEnvForCtor fc lenv st fullC [] b0) $ \case
           Nothing => lowerTree cb fc leaf lenv Impossible tgt b0
-          Just (refEnv, _, _, b1) =>
+          Just (refEnv, _, _, _, b1) =>
             lowerTree cb fc leaf (prependErased cargs refEnv) sc tgt b1
       [DelayCase _ _ sc] => lowerTree cb fc leaf (LCons VErased (LCons VErased lenv)) sc tgt b0
       [ConstCase _ sc] => lowerTree cb fc leaf lenv sc tgt b0
@@ -197,9 +197,9 @@ mutual
       Nothing      => bindL (emitUnmatchedCrash fc b1) (\end => finishSubRegionM end)
 
   lowerNatCase : {0 t : Scoped} -> LowerCallbacks -> FC -> Leaves t -> LocalEnv vars ->
-                 UOpId -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
+                 Maybe Nat -> UOpId -> Maybe ClosedTerm -> Term vars -> List (CaseAlt' t vars) -> Maybe (CaseTree' t vars) ->
                  LowerTarget -> FnBuilder -> LowerM RegionEnd
-  lowerNatCase cb fc leaf lenv scrutUid mShell scrutTyTerm alts mDef tgt b0 = do
+  lowerNatCase cb fc leaf lenv mScrutIdx scrutUid mShell scrutTyTerm alts mDef tgt b0 = do
     mShName <- case mShell of
       Nothing => pure Nothing
       Just sh => case fst (unwindApp sh) of
@@ -232,21 +232,30 @@ mutual
       runBranch mInnerSh isZero (ConCase cn ctag cargs sc :: rs) b = do
         fullC <- toFullNames cn
         let dc = classifyDataCon fullC
-            enterCtor : Bool -> List LocalVal -> FnBuilder -> Core (Either FrontErr RegionEnd)
-            enterCtor False vals bx =
-              bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
+            enterCtor : Bool -> Maybe ClosedTerm -> List LocalVal -> FnBuilder -> Core (Either FrontErr RegionEnd)
+            enterCtor False mRef vals bx = do
+              let env0 = case (mScrutIdx, mRef) of
+                           (Just sIdx, Just sh) => setLocalVal sIdx (VRefined scrutUid TBig sh) lenv
+                           _ => lenv
+              env1 <- if isJust mRef then refineFromEqWitnesses fc env0 else pure env0
+              bindL (bindCaseVars fc (show fullC) cargs vals env1) $ \env' =>
                 lowerTree cb fc leaf env' sc tgt bx
-            enterCtor True vals bx = bindL (refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) $ \case
+            enterCtor True mRef vals bx = bindL (refineEnvForCtor fc lenv scrutTyTerm fullC vals bx) $ \case
               Nothing                  => ok (CrashAt CrashPremiseFalse (fcToLoc fc), bx)
-              Just (refEnv, vals', _, b') =>
-                bindL (bindCaseVars fc (show fullC) cargs vals' refEnv) $ \env' =>
+              Just (refEnv, vals', _, _, b') => do
+                let env0 = case (mScrutIdx, mRef) of
+                             (Just sIdx, Just sh) => setLocalVal sIdx (VRefined scrutUid TBig sh) refEnv
+                             _ => refEnv
+                env1 <- if isJust mRef then refineFromEqWitnesses fc env0 else pure env0
+                bindL (bindCaseVars fc (show fullC) cargs vals' env1) $ \env' =>
                   lowerTree cb fc leaf env' sc tgt b'
         if isZero && (dc == Just DCZ || dc == Just DCFZ || ctag == 0)
-          then enterCtor (dc == Just DCFZ) (replicate (length cargs) VErased) b
+          then let zShell = if dc == Just DCZ then Just (Ref fc (DataCon 0 0) fullC) else Nothing
+               in enterCtor (dc == Just DCFZ) zShell (replicate (length cargs) VErased) b
           else if not isZero && (dc == Just DCS || dc == Just DCFS || ctag == 1)
             then bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [scrutUid] b)) $ \(predU, ba) =>
                    let predV = maybe (VRuntime predU TBig) (VRefined predU TBig) mInnerSh in
-                   enterCtor (dc == Just DCFS) (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
+                   enterCtor (dc == Just DCFS) Nothing (replicate (minus (length cargs) 1) VErased ++ [predV]) ba
             else runBranch mInnerSh isZero rs b
       runBranch mInnerSh isZero (_ :: rs) b = runBranch mInnerSh isZero rs b
 
@@ -331,14 +340,17 @@ mutual
           | Nothing => failE (refuse RefUnsupported fc ("unexpected Bool constructor " ++ show fullC)
                                 "match on False and True")
         if elem key seen then lowerBoolArms knownKey seen rs b
-          else let ba = enterArm b
+          else do
+               let ba = enterArm b
                    val = VRefined scrutUid TBool (Ref fc (DataCon tag 0) fullC)
-                   refEnv = maybe lenv (\i => setLocalVal i val lenv) mScrutIdx
-                   innerEnv = prependErased cargs refEnv
-                   branch = if maybe False (/= key) knownKey then Impossible else sc in
+                   refEnv0 = maybe lenv (\i => setLocalVal i val lenv) mScrutIdx
+               refEnv <- refineFromEqWitnesses fc refEnv0
+               let innerEnv = prependErased cargs refEnv
+                   branch = if maybe False (/= key) knownKey then Impossible else sc
                bindL (lowerTree cb fc leaf innerEnv branch tgt ba) $ \term =>
-               bindL (finishSubRegionM term) $ \(armR, bc) =>
-               bindL (lowerBoolArms knownKey (key :: seen) rs bc) $ \(rest, bd) => ok ((key, armR) :: rest, bd)
+                 bindL (finishSubRegionM term) $ \(armR, bc) =>
+                   bindL (lowerBoolArms knownKey (key :: seen) rs bc) $ \(rest, bd) =>
+                     ok ((key, armR) :: rest, bd)
       lowerBoolArms knownKey seen (_ :: rs) b = lowerBoolArms knownKey seen rs b
 
       shellCtorName : Core (Maybe Name)
@@ -361,7 +373,7 @@ mutual
         else bindL (pure (bindConFields fc ci scrutUid ba)) $ \(fVals, bb) =>
             bindL (refineEnvForCtor fc lenv scrutTyTerm ci.ctorName fVals bb) $ \case
               Nothing => ok (CrashAt CrashPremiseFalse (fcToLoc fc), bb)
-              Just (refEnv, fVals', links, bb') => do
+              Just (refEnv, fVals', links, mCTy, bb') => do
                 let ctorTerm = foldl (\a, _ => App fc a (Erased fc Placeholder))
                                  (Ref fc (DataCon (cast ci.ctorId) (length ci.erasedPos)) ci.ctorName) ci.erasedPos
                     refEnv1  = maybe refEnv (\sIdx => setLocalVal sIdx (VRefined scrutUid scrutTy ctorTerm) refEnv) mScrutIdx
@@ -369,11 +381,19 @@ mutual
                     skipped = minus arity (length cargs)
                 if !(hasEmptyErasedWitness refEnv1)
                   then ok (CrashAt CrashPremiseFalse (fcToLoc fc), bb')
-                  else bindL (bindCaseVars fc (show ci.ctorName) cargs (drop skipped fVals') refEnv1) $ \innerEnv =>
-                         let linked = foldl (\env, (pos, outer) =>
-                               if pos < skipped then env else linkIndex (minus pos skipped) (minus arity (S pos) + outer) env)
-                               innerEnv links
-                         in lowerTree cb fc leaf linked sc tgt bb'
+                  else do
+                    refEnv2 <- refineFromEqWitnesses fc refEnv1
+                    bindL (bindCaseVars fc (show ci.ctorName) cargs (drop skipped fVals') refEnv2) $ \innerEnv => do
+                      let linked = foldl (\env, (pos, target) =>
+                            if pos < skipped then env
+                            else case target of
+                              Left outer => linkIndex (minus pos skipped) (minus arity (S pos) + outer) env
+                              Right tm   => linkTerm (minus pos skipped) (minus arity (S pos)) tm env)
+                            innerEnv links
+                          eqWits = maybe [] (ctorEqWitnesses skipped) mCTy
+                          withWits = addEqWitnesses eqWits linked
+                      finalEnv <- if isNil eqWits then pure withWits else refineFromEqWitnesses fc withWits
+                      lowerTree cb fc leaf finalEnv sc tgt bb'
 
       -- A singleton sum fixes the tag. The pattern still has to name that constructor.
       lowerSoleCtor : CtorInfo -> List (CaseAlt' t vars) -> Core (Either FrontErr RegionEnd)
@@ -471,7 +491,7 @@ mutual
             finishExhaustiveSwitch scrutUid 2 knownKey arms b1
         TBig =>
           if hasConAlt alts
-            then lowerNatCase cb fc leaf lenv scrutUid mShell scrutTyTerm alts mDef tgt b0
+            then lowerNatCase cb fc leaf lenv mScrutIdx scrutUid mShell scrutTyTerm alts mDef tgt b0
           else let cArms = mapMaybe (\case ConstCase c sc => Just (c, sc); _ => Nothing) alts
                in lowerNonScrutConstCases cb fc leaf lenv scrutUid scrutTy cArms mDef tgt b0
         TSum sid =>

@@ -5,6 +5,7 @@
 module Front.Lower.Tail
 
 import Algebra
+import Libraries.Data.NatSet
 import Libraries.Data.StringMap
 import Core.Case.CaseTree
 import Core.Context
@@ -238,18 +239,24 @@ deferBindLet : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> Term vars ->
                Term (x :: vars) -> FnBuilder -> LowerM (LocalVal, FnBuilder)
 deferBindLet cb fc lenv rig val ty sc b0 =
   if isErased rig then ok (VStatic (substStaticEnv lenv val), b0)
-  else do
-    synVal <- isSyntacticValue val
-    if not synVal || varUseCount 0 sc > 1
-      then bindLocalArg cb fc lenv rig val ty b0
-      else do
-        ioTy <- if isLamVal val then pure True else isIOType (substStaticEnv lenv ty)
-        if ioTy
-          then do
-            prepVal <- prepareStatic lenv val
-            let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
-            ok (VStaticCap cTm caps, b0)
-          else bindLocalArg cb fc lenv rig val ty b0
+  else if not (isLinear rig) && not (NatSet.elem 0 (liveFreeIndicesSet 0 sc))
+    then do
+      isInert <- inertValue lenv val
+      if isInert
+        then ok (VStatic (substStaticEnv lenv val), b0)
+        else bindLocalArg cb fc lenv rig val ty b0
+    else do
+      synVal <- isSyntacticValue val
+      if not synVal || varUseCount 0 sc > 1
+        then bindLocalArg cb fc lenv rig val ty b0
+        else do
+          ioTy <- if isLamVal val then pure True else isIOType (substStaticEnv lenv ty)
+          if ioTy
+            then do
+              prepVal <- prepareStatic lenv val
+              let (cTm, caps) = abstractRuntimeLocals fc lenv prepVal
+              ok (VStaticCap cTm caps, b0)
+            else bindLocalArg cb fc lenv rig val ty b0
 
 unwrapDelayedArg : Term vars -> Maybe (Term vars)
 unwrapDelayedArg (TDelay _ _ _ inner)  = Just inner
@@ -522,10 +529,10 @@ mutual
   lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
     lowerExecMode ExecTail cb fc lenv tm innerTy b0
   lowerTail cb fc lenv (Bind _ _ (Let _ rig val ty) sc) tgt b0 =
-    bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
       lowerTail cb fc (LCons lv lenv) sc tgt b1
   lowerTail cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) tgt b0 =
-    bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
       lowerTail cb fc (LCons lv lenv) sc tgt b1
   lowerTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt

@@ -177,16 +177,23 @@ templateKind = terminal False
     terminal underPi raw = do
       dom <- normaliseHead raw
       case dom of
-        Bind fc _ (Pi _ rig _ arg) cod =>
-          bindL (terminal True (subst (Erased fc Placeholder) cod)) $ \case
-            Just kind => ok (Just kind)
-            Nothing => if isErased rig then ok Nothing else
-              bindL (terminal True arg) $ \case
-                Just StrictData => ok (Just StrictData)
-                _ => ok Nothing
+        Bind fc _ (Pi _ rig _ arg) cod => do
+          depCod <- if isErased rig then pure False else isRelevantInType 0 cod
+          if depCod
+            then ok (Just StrictData)
+            else bindL (terminal True (subst (Erased fc Placeholder) cod)) $ \case
+              Just kind => ok (Just kind)
+              Nothing => if isErased rig then ok Nothing else
+                bindL (terminal True arg) $ \case
+                  Just StrictData => ok (Just StrictData)
+                  _ => ok Nothing
         TType {} => ok (Just TypeOnly)
         Erased {} => ok (if underPi then Nothing else Just TypeOnly)
-        _ => bindL (isStaticDomain dom) $ \stat => ok (if stat then Just StrictData else Nothing)
+        _ => do
+          td <- isTypeData dom
+          if td
+            then ok (Just TypeOnly)
+            else bindL (isStaticDomain dom) $ \stat => ok (if stat then Just StrictData else Nothing)
 
 ||| Authoritative classification of one `Pi` binder in a function telescope.
 ||| Shared by caller (`partitionCallArgs`) and callee (`classifyFnParams`) so
@@ -357,6 +364,9 @@ mutual
   lookupInertAt (S k) (LCons _ rest) = lookupInertAt k rest
   lookupInertAt Z (LIndex _ _) = pure True
   lookupInertAt (S k) (LIndex _ rest) = lookupInertAt k rest
+  lookupInertAt Z (LTerm _ _ _) = pure True
+  lookupInertAt (S k) (LTerm _ _ rest) = lookupInertAt k rest
+  lookupInertAt k (LWitness _ rest) = lookupInertAt k rest
 
   inertField : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
                Term vars -> Core Bool
@@ -377,15 +387,14 @@ mutual
     (Bind _ _ (Pi {}) _, [])   => pure True
     _                          => pure False
 
-reconstruction : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
-                 Term vars -> Core Bool
-reconstruction depth outerEnv tm = case unwindApp tm of
-  (Ref _ (DataCon _ ar) cn, args) =>
-    if length args == ar then inertArgs (inertField depth outerEnv) cn args else pure False
-  _ => pure False
+export
+inertValue : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> LocalEnv vars -> Term vars -> Core Bool
+inertValue env = inertField 0 env
 
--- Drop an unused reconstruction (or unused erased binding) before closing replaces
--- its fields with placeholders. Shrinking checks uses in types as well as in values.
+-- Drop an unused inert binding (e.g. a constructor reconstruction or a
+-- `Refl`-unified variable alias) or unused erased binding before closing
+-- replaces its fields with placeholders. Shrinking checks uses in types as
+-- well as in values.
 prepareStaticGo : {auto c : Ref Ctxt Defs} -> {0 outer, vars : Scope} -> Nat -> LocalEnv outer ->
                   Term vars -> Core (Term vars)
 prepareStaticGo depth outerEnv (Bind fc x (Let lfc r v ty) sc) = do
@@ -396,9 +405,10 @@ prepareStaticGo depth outerEnv (Bind fc x (Let lfc r v ty) sc) = do
     Nothing    => pure keep
     Just body' =>
       if isErased r then pure body'
+      else if isLinear r then pure keep
       else do
-        isRec <- reconstruction depth outerEnv v'
-        pure (if isRec then body' else keep)
+        isInert <- inertField depth outerEnv v'
+        pure (if isInert then body' else keep)
 prepareStaticGo depth outerEnv (Bind fc x (PLet lfc r v ty) sc) = do
   v'   <- prepareStaticGo depth outerEnv v
   body <- prepareStaticGo (S depth) outerEnv sc
@@ -407,9 +417,10 @@ prepareStaticGo depth outerEnv (Bind fc x (PLet lfc r v ty) sc) = do
     Nothing    => pure keep
     Just body' =>
       if isErased r then pure body'
+      else if isLinear r then pure keep
       else do
-        isRec <- reconstruction depth outerEnv v'
-        pure (if isRec then body' else keep)
+        isInert <- inertField depth outerEnv v'
+        pure (if isInert then body' else keep)
 prepareStaticGo depth outerEnv (Bind fc x b sc) =
   Bind fc x b <$> prepareStaticGo (S depth) outerEnv sc
 prepareStaticGo depth outerEnv (App fc f a) =
@@ -477,24 +488,43 @@ formedConstructor seen tm = case unwindApp tm of
     False <- pure (opaqueProducer seen full) | True => pure Nothing
     Just def <- lookupCtxtExact full defs.gamma | _ => pure Nothing
     let PMDef _ ps body = def.definition | _ => pure Nothing
-    Just env <- pure (arguments ps xs) | _ => pure Nothing
+    let (before, extra) = splitAt (length ps) xs
+    Just env <- pure (arguments ps before) | _ => pure Nothing
+    let applyExtra : Term vs -> Term vs
+        applyExtra t = foldl (App EmptyFC) t extra
     let visited = full :: seen
     walkTree body (\leaf, tree => case tree of
       STerm _ rhs => do
         raw <- leafTerm leaf rhs
         let body = replace {p = Term} (appendNilRightNeutral ps) raw
-        fields visited (substs (mkSizeOf ps) env (Core.Name.Scoped.embed body))
-      Case i _ _ [ConCase parent _ slots (STerm _ rhs)] => do
+        formedConstructor visited (applyExtra (substs (mkSizeOf ps) env (Core.Name.Scoped.embed body)))
+      Case i _ _ alts => do
         True <- pure (runtimeField i def.type) | _ => pure Nothing
-        Local _ _ j _ <- leafTerm leaf rhs | _ => pure Nothing
-        Just ctor <- soleConstructor parent (length slots) | _ => pure Nothing
-        True <- pure (runtimeField j ctor) | _ => pure Nothing
-        let recv :: _ = drop i xs | [] => pure Nothing
+        let recv :: _ = drop i before | [] => pure Nothing
         Just (path, obj) <- formedConstructor visited recv | _ => pure Nothing
-        let (Ref _ (DataCon _ _) name, members) = unwindApp obj | _ => pure Nothing
-        True <- pure (!(toFullNames name) == !(toFullNames parent)) | _ => pure Nothing
-        let member :: _ = drop j members | [] => pure Nothing
-        formedConstructor path member
+        let (Ref _ (DataCon tag _) name, members) = unwindApp obj | _ => pure Nothing
+        fullObj <- toFullNames name
+        case alts of
+          [ConCase parent _ slots (STerm _ rhs)] => do
+            fullParent <- toFullNames parent
+            True <- pure (fullObj == fullParent) | _ => pure Nothing
+            rhsTm <- leafTerm leaf rhs
+            case rhsTm of
+              Local _ _ j _ =>
+                case !(soleConstructor parent (length slots)) of
+                  Just ctor =>
+                    if runtimeField j ctor
+                      then case drop j members of
+                             (member :: _) => formedConstructor path (applyExtra member)
+                             [] => pure Nothing
+                      else pure Nothing
+                  Nothing => pure Nothing
+              _ => case extendMembers slots members env of
+                Just fullEnv =>
+                  let body = replace {p = Term} (appendNilRightNeutral (Scope.addInner ps slots)) rhsTm
+                  in formedConstructor path (applyExtra (substs (mkSizeOf (Scope.addInner ps slots)) fullEnv (Core.Name.Scoped.embed body)))
+                Nothing => pure Nothing
+          _ => matchAlts leaf path env extra fullObj tag members alts
       _ => pure Nothing)
   _ => fields seen tm
   where
@@ -502,6 +532,37 @@ formedConstructor seen tm = case unwindApp tm of
     arguments [] [] = Just []
     arguments (_ :: ps) (a :: as) = (a ::) <$> arguments ps as
     arguments _ _ = Nothing
+
+    extendArgs : (slots : Scope) -> List (Term vs) -> SubstEnv ps vs -> Maybe (SubstEnv (slots ++ ps) vs)
+    extendArgs [] [] base = Just base
+    extendArgs (_ :: ss) (a :: as) base = (a ::) <$> extendArgs ss as base
+    extendArgs _ _ _ = Nothing
+
+    extendMembers : (slots : Scope) -> List (Term vs) -> SubstEnv ps vs -> Maybe (SubstEnv (Scope.addInner ps slots) vs)
+    extendMembers slots members base =
+      if length slots <= length members
+        then extendArgs slots (drop (minus (length members) (length slots)) members) base
+        else Nothing
+
+    matchAlts : {0 t : Scoped} -> {ps : Scope} -> Leaves t -> List Name -> SubstEnv ps vs -> List (Term vs) -> Name -> Int -> List (Term vs) ->
+                List (CaseAlt' t ps) -> Core (Maybe (List Name, Term vs))
+    matchAlts _ _ _ _ _ _ _ [] = pure Nothing
+    matchAlts leaf path env extra fullObj tag members (ConCase cname ctag slots (STerm _ rhs) :: rest) = do
+      fullC <- toFullNames cname
+      if fullC == fullObj && ctag == tag
+        then case extendMembers slots members env of
+          Just fullEnv => do
+            raw <- leafTerm leaf rhs
+            let body = replace {p = Term} (appendNilRightNeutral (Scope.addInner ps slots)) raw
+            formedConstructor path (foldl (App EmptyFC) (substs (mkSizeOf (Scope.addInner ps slots)) fullEnv (Core.Name.Scoped.embed body)) extra)
+          Nothing => pure Nothing
+        else matchAlts leaf path env extra fullObj tag members rest
+    matchAlts leaf path env extra _ _ _ (DefaultCase (STerm _ rhs) :: _) = do
+      raw <- leafTerm leaf rhs
+      let body = replace {p = Term} (appendNilRightNeutral ps) raw
+      formedConstructor path (foldl (App EmptyFC) (substs (mkSizeOf ps) env (Core.Name.Scoped.embed body)) extra)
+    matchAlts leaf path env extra fullObj tag members (_ :: rest) =
+      matchAlts leaf path env extra fullObj tag members rest
 
     fields : List Name -> Term vs -> Core (Maybe (List Name, Term vs))
     fields path value = do
@@ -532,7 +593,9 @@ mutual
     if n < length params then pure PartialFn
       else if opaqueProducer seen name then pure Executes
         else walkTree source (\leaf, tree => case tree of
-          STerm _ rhs => formedTerm (name :: seen) rest !(leafTerm leaf rhs)
+          STerm _ rhs => do
+            rhsTm <- leafTerm leaf rhs
+            formedTerm (name :: seen) rest (substPure 0 (map pureDataConClosed known) rhsTm)
           Case i _ _ [ConCase cn _ fields (STerm _ rhs)] => do
             True <- pure (runtimeField i def.type) | False => pure Executes
             body <- leafTerm leaf rhs
@@ -546,12 +609,53 @@ mutual
                     [] => pure Executes
               _ => do
                 Just _ <- soleConstructor cn (length fields) | Nothing => pure Executes
-                formedTerm (name :: seen) rest body
+                formedTerm (name :: seen) rest (substPure (length fields) (map pureDataConClosed known) body)
+          Case i _ _ alts => do
+            True <- pure (runtimeField i def.type) | False => pure Executes
+            let val :: _ = drop i known | [] => pure Executes
+            Just (path, obj) <- formedConstructor (name :: seen) val | Nothing => pure Executes
+            let (Ref _ (DataCon tag _) objName, _) = unwindApp obj | _ => pure Executes
+            fullObj <- toFullNames objName
+            formationAlts leaf path (map pureDataConClosed known) fullObj tag rest alts
           _ => pure Executes)
     where
       localArg : Term xs -> Bool
       localArg (Local {}) = True
       localArg _ = False
+
+      pureDataConClosed : Term xs -> Maybe ClosedTerm
+      pureDataConClosed (Ref fc nt@(DataCon _ _) n) = Just (Ref fc nt n)
+      pureDataConClosed (App fc f a) = [| App (pure fc) (pureDataConClosed f) (pureDataConClosed a) |]
+      pureDataConClosed (PrimVal fc c) = Just (PrimVal fc c)
+      pureDataConClosed (Erased fc Placeholder) = Just (Erased fc Placeholder)
+      pureDataConClosed (Erased fc Impossible) = Just (Erased fc Impossible)
+      pureDataConClosed (Erased fc (Dotted t)) = Erased fc . Dotted <$> pureDataConClosed t
+      pureDataConClosed _ = Nothing
+
+      substPure : {0 xs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term xs -> Term xs
+      substPure d vals tm@(Local _ _ k _) =
+        if k >= d then maybe tm Core.Name.Scoped.embed (join (getAt (minus k d) vals)) else tm
+      substPure d vals (App fc f a) = App fc (substPure d vals f) (substPure d vals a)
+      substPure d vals (Bind fc x b sc) = Bind fc x (map (substPure d vals) b) (substPure (S d) vals sc)
+      substPure d vals (TDelay fc r t a) = TDelay fc r (substPure d vals t) (substPure d vals a)
+      substPure d vals (TForce fc r a) = TForce fc r (substPure d vals a)
+      substPure d vals (As fc u a p) = As fc u (substPure d vals a) (substPure d vals p)
+      substPure d vals (Erased fc (Dotted t)) = Erased fc (Dotted (substPure d vals t))
+      substPure _ _ tm = tm
+
+      formationAlts : {0 t : Scoped} -> {0 xs : Scope} -> Leaves t -> List Name ->
+                      List (Maybe ClosedTerm) -> Name -> Int -> Nat ->
+                      List (CaseAlt' t xs) -> Core Formation
+      formationAlts _ _ _ _ _ _ [] = pure Executes
+      formationAlts leaf path vals fullObj tag rem (ConCase cname ctag slots (STerm _ rhs) :: rs) = do
+        fullC <- toFullNames cname
+        if fullC == fullObj && ctag == tag
+          then formedTerm path rem (substPure (length slots) vals !(leafTerm leaf rhs))
+          else formationAlts leaf path vals fullObj tag rem rs
+      formationAlts leaf path vals _ _ rem (DefaultCase (STerm _ rhs) :: _) =
+        formedTerm path rem (substPure 0 vals !(leafTerm leaf rhs))
+      formationAlts leaf path vals fullObj tag rem (_ :: rs) =
+        formationAlts leaf path vals fullObj tag rem rs
 
   -- A method projection is a value only if the exact field in this
   -- already-checked constructor still forms a value after application.
@@ -585,6 +689,10 @@ mutual
         LT => PartialFn
         EQ => ReadyData
         GT => Executes
+    (Ref _ (TyCon ar) n, args) => do
+      True <- pure (length args <= ar) | False => pure Executes
+      True <- inertArgs (valueField seen) n args | False => pure Executes
+      pure (if extra == 0 then ReadyData else Executes)
     (Bind _ _ (Lam {}) body, []) => case extra of
       Z => pure PartialFn
       S k => formedTerm seen k body
@@ -720,7 +828,8 @@ readyTemplate env rig arg =
     (Local _ _ i p, xs@(_ :: _)) => do
       True <- inputs xs | False => pure False
       case lookupLocal i env p of
-        VStatic fn => ready fn (length xs)
+        VStatic fn => readyWith fn xs
+        VStaticCap fn [] => readyWith fn xs
         VStaticCap fn caps => ready fn (length caps + length xs)
         _ => pure False
     _ => valueField [] arg
@@ -734,6 +843,20 @@ readyTemplate env rig arg =
     ready fn n = do
       Executes <- formedTerm [] n fn | _ => pure True
       pure False
+    anyRt : List (Term vars) -> Core Bool
+    anyRt [] = pure False
+    anyRt (x :: xs) = do
+      r <- hasRuntimeArg env x
+      if r then pure True else anyRt xs
+    readyWith : ClosedTerm -> List (Term vars) -> Core Bool
+    readyWith fn xs = do
+      hasRt <- anyRt xs
+      if hasRt
+        then ready fn (length xs)
+        else do
+          let app = foldl (App EmptyFC) fn (map (substStaticEnv env) xs)
+          Executes <- formedTerm [] 0 app | _ => pure True
+          pure False
 
 export
 specializeArg : LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> LowerM Bool
@@ -947,10 +1070,14 @@ templateInputs fc env rig k arg =
 -- A closed function is a value only up to its next application. Normalizing
 -- its body here can erase a strict computation under a lambda.
 export
-closedActual : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core ClosedTerm
+closedActual : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
+               {auto ls : Ref LSt LowerState} -> ClosedTerm -> ClosedTerm -> Core ClosedTerm
 closedActual dom tm = do
-  TType {} <- normaliseHead dom | _ => toFullNames tm
-  normaliseTypeTerm tm
+  domHead <- normaliseHead dom
+  case domHead of
+    TType _ _ => normaliseTypeTerm tm
+    Bind _ _ (Pi {}) _ => toFullNames tm
+    _ => if !(isTypeData domHead) then normaliseTypeTerm tm else toFullNames tm
 
 export
 bindStaticArg : LowerCallbacks -> FC -> LocalEnv vars -> RigCount -> ClosedTerm -> Term vars -> FnBuilder ->
@@ -1161,7 +1288,8 @@ partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
             domHead <- normaliseHead dom
             normArg <- case domHead of
                          TType _ _ => constantIndices raw >>= normaliseTypeTerm
-                         _ => toFullNames raw
+                         Bind _ _ (Pi {}) _ => toFullNames raw
+                         _ => if !(isTypeData domHead) then normaliseTypeTerm raw else toFullNames raw
             pure (SAStatic normArg)
           more : ClosedTerm -> Core (Either FrontErr (List StaticArg, List RtArg, ClosedTerm))
           more next = partitionCallArgs {target} fc k next restArgs lenv
@@ -1210,7 +1338,15 @@ partitionCallArgs {target} fc (S k) rawTy (arg :: restArgs) lenv = do
            SlotDependent => do
              prepArg <- prepareStatic lenv arg
              hasRt <- hasRuntimeArg lenv prepArg
-             sa <- if hasRt then SARuntime . map snd <$> ctorShellForCod fc arg cod
+             sa <- if hasRt
+                     then case !(ctorShellForCod fc arg cod) of
+                            Just (_, sh) => pure (SARuntime (Just sh))
+                            Nothing => case !(ctorShellForCod fc (substStaticEnv lenv prepArg) cod) of
+                              Just (_, sh) => do
+                                phKey <- termKey <$> normCodSpine (subst ph cod)
+                                shKey <- termKey <$> normCodSpine (subst sh cod)
+                                pure (SARuntime (if shKey /= phKey then Just sh else Nothing))
+                              Nothing => pure (SARuntime Nothing)
                    else do
                      -- A normalized index describes the signature. It can
                      -- stand in for a value only for an inert constructor

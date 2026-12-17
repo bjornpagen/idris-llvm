@@ -210,10 +210,10 @@ mutual
     bindL (bindLocalArg cb fc lenv rig a domTy b0) $ \(lv, b1) =>
       lowerApp cb fc (LCons lv lenv) sc (map weaken as) expTy b1
   lowerApp cb fc lenv (Bind _ _ (Let _ rig val ty) sc) args expTy b0 =
-    bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
       lowerApp cb fc (LCons lv lenv) sc (map weaken args) expTy b1
   lowerApp cb fc lenv (Bind _ _ (PLet _ rig val ty) sc) args expTy b0 =
-    bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+    bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
       lowerApp cb fc (LCons lv lenv) sc (map weaken args) expTy b1
   lowerApp cb fc lenv (Local _ _ idx p) args expTy b0 = case lookupLocal idx lenv p of
     VRuntime uid ty    =>
@@ -258,10 +258,10 @@ mutual
       Erased _ (Dotted t)    => lowerApp cb fc lenv (TForce tfc r t) args expTy b0
       TDelay _ _ _ body      => lowerApp cb fc lenv body args expTy b0
       Bind _ _ (Let _ rig val ty) sc =>
-        bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+        bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
           lowerApp cb fc (LCons lv lenv) (TForce tfc r sc) (map weaken args) expTy b1
       Bind _ _ (PLet _ rig val ty) sc =>
-        bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+        bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
           lowerApp cb fc (LCons lv lenv) (TForce tfc r sc) (map weaken args) expTy b1
       Local _ _ idx p => case lookupLocal idx lenv p of
         VStatic sTm => lowerApp cb fc lenv (TForce tfc r (weakenClosed lenv sTm)) args expTy b0
@@ -300,7 +300,7 @@ mutual
     case (expTy, unwrapDelayedLet sc) of
       (TMemo _, Just innerSc) =>
         lowerMemoDelay cb fc lenv (Erased fc Placeholder) (Bind fc x (Let fc rig val ty) innerSc) expTy b0
-      _ => bindL (bindLocalArg cb fc lenv rig val ty b0) $ \(lv, b1) =>
+      _ => bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
              lowerExpr cb fc (LCons lv lenv) sc expTy b1
 
   public export

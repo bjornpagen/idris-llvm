@@ -216,6 +216,124 @@ uniqueSource q (Whole t) eq with (isLinear q && isManagedTy t) proof check
   _ | True = (Refl, Refl)
   _ | False = case eq of Refl impossible
 
+-- Check whether a closed type-function application pattern in a constructor's
+-- return type (e.g. `KnotTy k` in `SKnot`) has at least one branch that can
+-- match the concrete scrutinee argument `val`.
+closedPatArg : Term vs -> ClosedTerm
+closedPatArg tm =
+  case freeIndicesTerm 0 tm of
+    [] => case tm of
+      Ref fc nt n => Ref fc nt n
+      PrimVal fc c => PrimVal fc c
+      TType fc u => TType fc u
+      App fc f a => App fc (closedPatArg f) (closedPatArg a)
+      As _ _ _ p => closedPatArg p
+      Erased _ (Dotted p) => closedPatArg p
+      _ => Erased EmptyFC Placeholder
+    _ => Erased EmptyFC Placeholder
+
+mutual
+  leafMatchesVal : ClosedTerm -> ClosedTerm -> Bool
+  leafMatchesVal (As _ _ _ p) v = leafMatchesVal p v
+  leafMatchesVal p (As _ _ _ v) = leafMatchesVal p v
+  leafMatchesVal (Erased _ (Dotted p)) v = leafMatchesVal p v
+  leafMatchesVal p (Erased _ (Dotted v)) = leafMatchesVal p v
+  leafMatchesVal (Erased _ _) _ = True
+  leafMatchesVal _ (Erased _ _) = True
+  leafMatchesVal (PrimVal _ c1) (PrimVal _ c2) = c1 == c2
+  leafMatchesVal (PrimVal _ _) (Ref _ (TyCon _) _) = False
+  leafMatchesVal (Ref _ (TyCon _) _) (PrimVal _ _) = False
+  leafMatchesVal (TDelayed _ r1 a) (TDelayed _ r2 b) =
+    if r1 == r2 then leafMatchesVal a b else compatible r1 r2
+  leafMatchesVal pat val =
+    let (ph, pArgs) = unwindApp pat
+        (vh, vArgs) = unwindApp val
+    in case (ph, vh) of
+         (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
+           pn == vn && length pArgs == length vArgs && listMatches pArgs vArgs
+         (Ref _ (DataCon ptag _) _, Ref _ (DataCon vtag _) _) =>
+           ptag == vtag && length pArgs == length vArgs && listMatches pArgs vArgs
+         (Ref _ (TyCon _) _, Ref _ (DataCon _ _) _) => False
+         (Ref _ (DataCon _ _) _, Ref _ (TyCon _) _) => False
+         (Ref _ (TyCon _) _, Bind _ _ (Pi {}) _) => False
+         (Bind _ _ (Pi {}) _, Ref _ (TyCon _) _) => False
+         _ => True
+
+  listMatches : List ClosedTerm -> List ClosedTerm -> Bool
+  listMatches [] [] = True
+  listMatches (p :: ps) (v :: vs) = leafMatchesVal p v && listMatches ps vs
+  listMatches _ _ = True
+
+tyFnPatternsMatch : {auto c : Ref Ctxt Defs} -> FC -> NatSet -> List ClosedTerm -> ClosedTerm -> Core Bool
+tyFnPatternsMatch fc paramPos tyArgs = peel
+  where
+    checkOne : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
+    checkList : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
+
+    checkOne (As _ _ _ p) val = checkOne p val
+    checkOne pat (As _ _ _ v) = checkOne pat v
+    checkOne (Erased _ (Dotted p)) val = checkOne p val
+    checkOne pat (Erased _ (Dotted v)) = checkOne pat v
+    checkOne _ (Erased _ _) = pure True
+    checkOne pat val = do
+      val' <- normaliseHead val
+      let (ph, pArgs) = unwindApp pat
+          (vh, vArgs) = unwindApp val'
+      case ph of
+        Ref _ Func fn => do
+          fullN <- toFullNames fn
+          defs <- get Ctxt
+          Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure True
+          case gdef.definition of
+            PMDef _ pmArgs body =>
+              if length pArgs < length pmArgs then pure True
+              else do
+                let cArgs = map closedPatArg pArgs
+                    (pAs, extra) = splitAt (length pmArgs) cArgs
+                    toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
+                Just env0 <- pure (prependLocalsExact pmArgs (map toVal pAs) LNil) | Nothing => pure True
+                let initEnv : LocalEnv pmArgs = replace {p = LocalEnv} (appendNilRightNeutral pmArgs) env0
+                leaves <- walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree)
+                leavesFull <- traverse (\t => normaliseHead t >>= toFullNames) leaves
+                if isNil leavesFull || any (mentionsFnName fullN) leavesFull
+                  then pure True
+                  else pure (any (\lf => leafMatchesVal lf val') leavesFull)
+            _ => pure True
+        Ref _ (TyCon _) pn =>
+          case vh of
+            Ref _ (TyCon _) vn =>
+              if pn == vn && length pArgs == length vArgs then checkList pArgs vArgs else pure False
+            _ => pure True
+        Ref _ (DataCon ptag _) _ =>
+          case vh of
+            Ref _ (DataCon vtag _) _ =>
+              if ptag == vtag && length pArgs == length vArgs then checkList pArgs vArgs else pure False
+            _ => pure True
+        _ => pure True
+
+    checkList [] [] = pure True
+    checkList (p :: ps) (v :: vs) = do
+      okP <- checkOne p v
+      if okP then checkList ps vs else pure False
+    checkList _ _ = pure True
+
+    goArgs : {0 vs : Scope} -> Nat -> List (Term vs) -> Core Bool
+    goArgs _ [] = pure True
+    goArgs idx (rArg :: rest) =
+      if NatSet.elem idx paramPos
+        then case getAt idx tyArgs of
+               Just val => do
+                 okArg <- checkOne rArg val
+                 if okArg then goArgs (S idx) rest else pure False
+               Nothing => goArgs (S idx) rest
+        else goArgs (S idx) rest
+
+    peel : {0 vs : Scope} -> Term vs -> Core Bool
+    peel (Bind _ _ (Pi {}) sc) = peel sc
+    peel (As _ _ _ p) = peel p
+    peel (Erased _ (Dotted p)) = peel p
+    peel tm = goArgs 0 (snd (unwindApp tm))
+
 mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
@@ -327,10 +445,14 @@ mutual
       Nothing =>
         bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
           ok (MkCtorInfo sid fullC cid ar [] [] True :: rest)
-      Just bMap =>
-        bindL (lowerCtorFields fc fullC bMap 0 cTy) $ \(erasedPos, fieldTys) =>
-        bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
-          ok (MkCtorInfo sid fullC cid ar erasedPos fieldTys False :: rest)
+      Just bMap => do
+        fnOk <- tyFnPatternsMatch fc paramPos tyArgs cTy
+        if not fnOk
+          then bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
+                 ok (MkCtorInfo sid fullC cid ar [] [] True :: rest)
+          else bindL (lowerCtorFields fc fullC bMap 0 cTy) $ \(erasedPos, fieldTys) =>
+               bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
+                 ok (MkCtorInfo sid fullC cid ar erasedPos fieldTys False :: rest)
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
@@ -388,7 +510,9 @@ mutual
   -- each source binder produces exactly one closure, including erased ones.
   monomorphic : FC -> ClosedTerm -> LowerM (Maybe Ty)
   monomorphic fc (Bind _ _ (Pi _ rig _ dom) cod) =
-    bindL (if isErased rig then Right <$> isRelevantInType 0 cod else isStaticDomain dom) $ \specialize =>
+    bindL (if isErased rig then Right <$> isRelevantInType 0 cod
+           else bindL (isStaticDomain dom) $ \stat =>
+             if stat then ok True else Right <$> isRelevantInType 0 cod) $ \specialize =>
       if specialize then ok Nothing else do
         next <- normaliseHead (subst (Erased fc Placeholder) cod)
         bindL (monomorphic fc next) $ \case

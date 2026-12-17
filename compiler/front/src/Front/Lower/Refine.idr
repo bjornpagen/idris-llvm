@@ -234,15 +234,54 @@ projectIndexed loc info ci slot cell b = case info.ctors of
     (_, checked) <- emitGuardVal GuardTag CrashPremiseFalse loc actual [expected] lit
     emitField loc ci slot cell checked
 
+||| Normalize all recorded equality witnesses (`LWitness`) in `lenv` and refine
+||| any erased/static variable that becomes equal to a runtime variable by
+||| constructor injectivity, iterating to a fixed point for transitive chains.
+public export
+refineFromEqWitnesses : {auto c : Ref Ctxt Defs} -> FC -> LocalEnv vars -> Core (LocalEnv vars)
+refineFromEqWitnesses fc lenv =
+  if not (hasEqWitnesses lenv) then pure lenv else step lenv
+  where
+    hasFunc : ClosedTerm -> Bool
+    hasFunc (Ref _ Func _) = True
+    hasFunc (App _ f a) = hasFunc f || hasFunc a
+    hasFunc (As _ _ _ p) = hasFunc p
+    hasFunc (Erased _ (Dotted p)) = hasFunc p
+    hasFunc _ = False
+
+    normSide : ClosedTerm -> Core ClosedTerm
+    normSide t = if hasFunc t then normaliseFullTerm t else toFullNames t
+
+    resolveWit : (ClosedTerm, ClosedTerm) -> Core (List (Nat, Nat))
+    resolveWit (lhs, rhs) = do
+      l' <- normSide lhs
+      r' <- normSide rhs
+      pure (injectiveEqualities l' r')
+
+    step : LocalEnv vars -> Core (LocalEnv vars)
+    step cur = case collectEqWitnesses fc cur of
+      [] => pure cur
+      wits => do
+        rawPairs <- concat <$> traverse resolveWit wits
+        let eqPairs = map (\(a, b) => (derefIndex a cur, derefIndex b cur)) rawPairs
+            rtVars = collectRuntimeVars cur
+            newRefs = mapMaybe (\(outIdx, otherIdx) =>
+                        if not (canRefineLocal outIdx cur) then Nothing
+                        else map (\(u, t) => (outIdx, u, t)) (lookup otherIdx rtVars)) eqPairs
+        case newRefs of
+          [] => pure cur
+          _ => step (refineLocalEnv newRefs cur)
+
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
 public export
 refineEnvForCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars ->
-                   Name -> List LocalVal -> FnBuilder -> Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat,Nat), FnBuilder)))
+                   Name -> List LocalVal -> FnBuilder ->
+                   Core (Either FrontErr (Maybe (LocalEnv vars, List LocalVal, List (Nat, Either Nat ClosedTerm), Maybe ClosedTerm, FnBuilder)))
 refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   defs <- get Ctxt
-  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => ok (Just (lenv, fVals, [], bIn))
+  Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => ok (Just (lenv, fVals, [], Nothing, bIn))
   cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
@@ -255,15 +294,24 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
         maybe (VRuntime u TUnit) (VRefined u TUnit) (lookup i stBinds) :: fillStatic (S i) rs
       fillStatic i (v :: rs)       = v :: fillStatic (S i) rs
   let fVals' = fillStatic 0 fVals
+  let normArgs : ClosedTerm -> Core ClosedTerm
+      normArgs t0 = case unwindApp t0 of
+        (h@(Ref _ (TyCon _) _), args@(_ :: _)) => do
+          args' <- traverse (\a => case fst (unwindApp a) of
+                     Ref _ Func _ => if hasBoundRef a then normaliseHead a else pure a
+                     _            => pure a) args
+          pure (foldl (\acc, x => App fc acc x) h args')
+        _ => pure t0
   normScrut0 <- normaliseTypeTerm (closeWithIndexRefs fc lenv scrutTyTerm)
-  normScrut <- case unwindApp normScrut0 of
-    (h@(Ref _ (TyCon _) _), args@(_ :: _)) => do
-      args' <- traverse (\a => case fst (unwindApp a) of
-                 Ref _ Func _ => if hasBoundRef a then normaliseTypeTerm a else pure a
-                 _            => pure a) args
-      pure (foldl (\acc, x => App fc acc x) h args')
-    _ => pure normScrut0
-  let pairs  = collectCtorRefinements cTy normScrut ++ collectCtorRefinements cTy scrutTyTerm
+  normScrut <- normArgs normScrut0
+  normRef0 <- normaliseTypeTerm (closeWithRefinedRefs fc lenv scrutTyTerm)
+  normRef <- normArgs normRef0
+  let pairs  = collectCtorRefinements cTy normScrut ++ collectCtorRefinements cTy normRef ++ collectCtorRefinements cTy scrutTyTerm
+      rawEqPairs = collectCtorEqualities cTy normScrut ++ collectCtorEqualities cTy normRef ++ collectCtorEqualities cTy scrutTyTerm
+      eqPairs = map (\(a, b) => (derefIndex a lenv, derefIndex b lenv)) rawEqPairs
+      deferredEqs =
+        map (\(a, b) => (Ref fc Bound (MN (known Kx) (cast a)), Ref fc Bound (MN (known Kx) (cast b))))
+            (nubBy (==) (filter (\(a, b) => a < b) eqPairs))
       rtVars = collectRuntimeVars lenv
       buildFromFields : List (Nat, Nat, Nat) -> FnBuilder -> Either FrontErr (List (Nat, UOpId, Ty), FnBuilder)
       buildFromFields [] b = Right ([], b)
@@ -276,7 +324,9 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
             Right ((outIdx, pu, TBig) :: rest, b2)
           _ => Right (rest, b1)
   Right (fromFields, bOut) <- pure (buildFromFields pairs bIn) | Left err => failE err
-  let known = fromFields ++ mapMaybe (equalRefinement pairs rtVars) pairs
+  let eqRefined = mapMaybe (\(outIdx, otherIdx) =>
+        map (\(u, t) => (outIdx, u, t)) (lookup otherIdx rtVars)) eqPairs
+      known = fromFields ++ mapMaybe (equalRefinement pairs rtVars) pairs ++ eqRefined
   let exts = collectCtorExtractions cTy normScrut ++ collectCtorExtractions cTy scrutTyTerm
   let resolveExtract : List (Nat, Nat, Nat) -> FnBuilder -> Core (Either FrontErr (List (Nat, UOpId, Ty), FnBuilder))
       resolveExtract [] b = ok ([], b)
@@ -310,7 +360,8 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                   _       => ok (rest, b1)
               _ => ok (rest, b1)
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
-    ok (Just (refineLocalEnv (known ++ fromExt) lenv, fVals', indexLinks cTy normScrut, bOut2))
+    let refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv (known ++ fromExt) lenv) in
+    ok (Just (refEnv0, fVals', indexLinks cTy normScrut, Just cTy, bOut2))
 
 quoteClosedArg : {auto c : Ref Ctxt Defs} -> (FC, Closure []) -> Core ClosedTerm
 quoteClosedArg (_, cl) = do

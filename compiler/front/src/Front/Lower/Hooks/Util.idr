@@ -234,8 +234,10 @@ lowerPartialApp cb fc nt fullN arity args lenv expTy b0 = do
                  Nothing => do
                      hasRt <- hasRuntimeArg lenv arg
                      rel <- isRelevantInType 0 cod
-                     if rel && not hasRt && isPureClosedData arg
-                       then do normArg <- normaliseTypeTerm (substStaticEnv lenv arg)
+                     let sArg = substStaticEnv lenv arg
+                         isBarePh = case sArg of Erased _ Placeholder => True; _ => False
+                     if rel && not hasRt && not isBarePh && isPureClosedData sArg
+                       then do normArg <- normaliseTypeTerm sArg
                                pushVal (VStatic normArg) (subst normArg cod) bCur
                        else bindL (lowerTypeTerm fc dom) $ \domTy =>
                             bindL (cb.cbLowerExpr fc lenv arg domTy bCur) $ \(u, b1) => do

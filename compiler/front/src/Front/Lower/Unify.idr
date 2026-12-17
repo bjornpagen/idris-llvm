@@ -198,15 +198,26 @@ outerIndexRef _                         = Nothing
 -- Match bare arguments of the same nominal family. Decomposing a type
 -- function here would assume that it was injective.
 export
-indexLinks : ClosedTerm -> ClosedTerm -> List (Nat, Nat)
+indexLinks : ClosedTerm -> ClosedTerm -> List (Nat, Either Nat ClosedTerm)
 indexLinks ctor ty = peelPiBinders 0 ctor $ \d, ret =>
   case (unwindApp ret, unwindApp ty) of
     ((Ref _ (TyCon _) x, xs), (Ref _ (TyCon _) y, ys)) =>
       if x == y then mapMaybe (link d) (zip xs ys) else []
     _ => []
   where
-    link : {0 vs : Scope} -> Nat -> (Term vs, ClosedTerm) -> Maybe (Nat, Nat)
-    link n (Local _ _ i _, val) = [| MkPair (binderPos n i) (outerIndexRef val) |]
+    hasIdx : ClosedTerm -> Bool
+    hasIdx (Ref _ Bound (MN _ k)) = k >= 0
+    hasIdx (App _ f a) = hasIdx f || hasIdx a
+    hasIdx (As _ _ _ p) = hasIdx p
+    hasIdx (Erased _ (Dotted p)) = hasIdx p
+    hasIdx (TDelayed _ _ t) = hasIdx t
+    hasIdx _ = False
+
+    link : {0 vs : Scope} -> Nat -> (Term vs, ClosedTerm) -> Maybe (Nat, Either Nat ClosedTerm)
+    link n (Local _ _ i _, val) =
+      case outerIndexRef val of
+        Just idx => map (\bp => (bp, Left idx)) (binderPos n i)
+        Nothing  => if hasIdx val then map (\bp => (bp, Right val)) (binderPos n i) else Nothing
     link _ _ = Nothing
 
 ||| Match a constructor's return type against a scrutinee type (supporting both
@@ -232,6 +243,101 @@ collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     matchPat k (Erased _ (Dotted p1)) t2   = matchPat k p1 t2
     matchPat k t1 (Erased _ (Dotted p2))   = matchPat k t1 p2
     matchPat _ _ _                         = []
+
+||| Extract outer variable equalities implied by unifying two terms under
+||| constructor injectivity (e.g. `Found x` and `Found y` yield `(x, y)`).
+public export covering
+injectiveEqualities : {0 ss : Scope} -> Term ss -> Term ss -> List (Nat, Nat)
+injectiveEqualities (As _ _ _ p1) t2 = injectiveEqualities p1 t2
+injectiveEqualities t1 (As _ _ _ p2) = injectiveEqualities t1 p2
+injectiveEqualities (Erased _ (Dotted p1)) t2 = injectiveEqualities p1 t2
+injectiveEqualities t1 (Erased _ (Dotted p2)) = injectiveEqualities t1 p2
+injectiveEqualities (TDelayed _ _ a) (TDelayed _ _ b) = injectiveEqualities a b
+injectiveEqualities t1 t2 =
+  case (outerIndexRef t1, outerIndexRef t2) of
+    (Just i1, Just i2) => if i1 == i2 then [] else [(i1, i2), (i2, i1)]
+    _ =>
+      let (h1, as1) = unwindApp t1
+          (h2, as2) = unwindApp t2
+      in case (h1, h2) of
+           (Ref _ (DataCon tag1 _) n1, Ref _ (DataCon tag2 _) n2) =>
+             if tag1 == tag2 && n1 == n2 && length as1 == length as2
+               then concat (zipWith injectiveEqualities as1 as2)
+               else []
+           (Ref _ (TyCon _) n1, Ref _ (TyCon _) n2) =>
+             if n1 == n2 && length as1 == length as2
+               then concat (zipWith injectiveEqualities as1 as2)
+               else []
+           _ => []
+
+||| Match a constructor's return type against a scrutinee type to collect outer
+||| variable equalities implied by repeated constructor binders (e.g. `Refl`
+||| matching `Found x = Found y` yields `(x, y)` by constructor injectivity).
+public export covering
+collectCtorEqualities : ClosedTerm -> Term vars -> List (Nat, Nat)
+collectCtorEqualities ctorTy scrutTy =
+  let binds = peelPiBinders 0 ctorTy (\d, retPat => matchBinds d retPat scrutTy)
+  in pairEqual binds
+  where
+    matchBinds : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Term ss)
+    matchBinds k (Local _ _ dbIdx _) t2 = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
+    matchBinds k (App _ f1 a1) (App _ f2 a2) = matchBinds k f1 f2 ++ matchBinds k a1 a2
+    matchBinds k (As _ _ _ p1) t2            = matchBinds k p1 t2
+    matchBinds k t1 (As _ _ _ p2)            = matchBinds k t1 p2
+    matchBinds k (Erased _ (Dotted p1)) t2   = matchBinds k p1 t2
+    matchBinds k t1 (Erased _ (Dotted p2))   = matchBinds k t1 p2
+    matchBinds _ _ _                         = []
+
+    pairEqual : {0 ss : Scope} -> List (Nat, Term ss) -> List (Nat, Nat)
+    pairEqual [] = []
+    pairEqual ((bp, t1) :: rs) =
+      concatMap (\(bp2, t2) => if bp == bp2 then injectiveEqualities t1 t2 else []) rs ++ pairEqual rs
+
+||| Extract `Equal lhs rhs` field types from a constructor's Pi telescope,
+||| expressing references to earlier constructor binders `j` as `Ref Bound (MN Kx j)`
+||| (adjusted by `- skipped`). Only keeps equalities whose referenced binders all
+||| survive `skipped`.
+public export covering
+ctorEqWitnesses : Nat -> ClosedTerm -> List (ClosedTerm, ClosedTerm)
+ctorEqWitnesses skipped = go 0 []
+  where
+    closeEarlier : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> Maybe ClosedTerm
+    closeEarlier d env (Local _ _ k _) =
+      if k >= d then join (getAt (minus k d) env) else Nothing
+    closeEarlier d env (Ref fc nt n) = Just (Ref fc nt n)
+    closeEarlier d env (App fc f a) = [| App (pure fc) (closeEarlier d env f) (closeEarlier d env a) |]
+    closeEarlier d env (As fc u a p) = [| As (pure fc) (pure u) (closeEarlier d env a) (closeEarlier d env p) |]
+    closeEarlier d env (Erased fc (Dotted p)) = Erased fc . Dotted <$> closeEarlier d env p
+    closeEarlier _ _ (Erased fc Placeholder) = Just (Erased fc Placeholder)
+    closeEarlier _ _ (Erased fc Impossible) = Just (Erased fc Impossible)
+    closeEarlier _ _ (PrimVal fc c) = Just (PrimVal fc c)
+    closeEarlier _ _ (TType fc u) = Just (TType fc u)
+    closeEarlier d env (TDelayed fc r t) = TDelayed fc r <$> closeEarlier d env t
+    closeEarlier _ _ _ = Nothing
+
+    isEqName : Name -> Bool
+    isEqName tn =
+      elem tn [NS builtinNS (knownUN KEqual), NS builtinNS (knownUN KHomoEq), NS builtinNS (knownUN KHeteroEq)]
+
+    eqSides : {0 vs : Scope} -> Term vs -> Maybe (Term vs, Term vs)
+    eqSides dom = case unwindApp dom of
+      (Ref _ (TyCon _) tn, [_, _, lhs, rhs]) => if isEqName tn then Just (lhs, rhs) else Nothing
+      (Ref _ (TyCon _) tn, [_, lhs, rhs])    => if isEqName tn then Just (lhs, rhs) else Nothing
+      (Ref _ Func tn,      [_, _, lhs, rhs]) => if isEqName tn then Just (lhs, rhs) else Nothing
+      (Ref _ Func tn,      [_, lhs, rhs])    => if isEqName tn then Just (lhs, rhs) else Nothing
+      _ => Nothing
+
+    go : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> List (ClosedTerm, ClosedTerm)
+    go pos env (Bind _ _ (Pi _ _ _ dom) sc) =
+      let refHere = if pos >= skipped
+                      then Just (Ref EmptyFC Bound (MN (known Kx) (cast (minus pos skipped))))
+                      else Nothing
+          here = case eqSides dom of
+                   Just (lhs, rhs) =>
+                     maybe [] (\p => [p]) [| MkPair (closeEarlier 0 env lhs) (closeEarlier 0 env rhs) |]
+                   Nothing => []
+      in here ++ go (S pos) (refHere :: env) sc
+    go _ _ _ = []
 
 ||| Match a constructor's return type against a closed scrutinee type to recover
 ||| instantiated static type arguments for erased constructor binders.
@@ -304,8 +410,20 @@ binderParamMap relPos tyArgs = peel 0
              if ptag == vtag && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
            (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
              if pn == vn && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
-           (Ref _ (TyCon _) _, Ref _ Func _) => Nothing
-           (Ref _ Func _, Ref _ (TyCon _) _) => Nothing
+           (PrimVal _ c1, PrimVal _ c2) =>
+             if c1 == c2 then Just acc else Nothing
+           (Ref _ (TyCon _) _, PrimVal _ _) => Nothing
+           (PrimVal _ _, Ref _ (TyCon _) _) => Nothing
+           (Ref _ (TyCon _) _, Ref _ (DataCon _ _) _) => Nothing
+           (Ref _ (DataCon _ _) _, Ref _ (TyCon _) _) => Nothing
+           (Ref _ (TyCon _) _, Bind _ _ (Pi {}) _) => Nothing
+           (Bind _ _ (Pi {}) _, Ref _ (TyCon _) _) => Nothing
+           (Ref _ (TyCon _) _, TDelayed {}) => Nothing
+           (TDelayed {}, Ref _ (TyCon _) _) => Nothing
+           (PrimVal _ _, Ref _ (DataCon _ _) _) => Nothing
+           (Ref _ (DataCon _ _) _, PrimVal _ _) => Nothing
+           (PrimVal _ _, Bind _ _ (Pi {}) _) => Nothing
+           (Bind _ _ (Pi {}) _, PrimVal _ _) => Nothing
            _ => Just acc
 
     matchList _ [] [] acc = Just acc
