@@ -45,7 +45,7 @@ record LlvmEmitOptions where
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (tp.hw.backend == BackendPTX) "a.out" noImports
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) "a.out" noImports
 
 -- 2. Closed LLVM IR Type & Value Representations
 

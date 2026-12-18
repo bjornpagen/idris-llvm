@@ -8,6 +8,7 @@
 ||| non-overlapping 8-byte-aligned field packing without runtime tag checks.
 module UOp.Proof.Layout
 
+import Data.Fin
 import Data.Nat
 import UOp.Pass.Layout
 import UOp.TargetProofs
@@ -32,29 +33,25 @@ data NicheAtom : Nat -> Type where
   SmallTag    : (k : Nat) -> (0 lt8 : LTE (S k) 8) -> NicheAtom k
   OddSmallInt : (k : Nat) -> NicheAtom (2 * k + 1)
 
-plusSuccR : (a, b : Nat) -> a + S b = S (a + b)
+0 plusSuccR : (a, b : Nat) -> a + S b = S (a + b)
 plusSuccR Z     _ = Refl
 plusSuccR (S a) b = cong S (plusSuccR a b)
 
-plusZeroR : (a : Nat) -> a + 0 = a
-plusZeroR Z     = Refl
-plusZeroR (S a) = cong S (plusZeroR a)
-
-oddTwoKPlusOne : (k : Nat) -> isEvenNat (2 * k + 1) = False
+0 oddTwoKPlusOne : (k : Nat) -> isEvenNat (2 * k + 1) = False
 oddTwoKPlusOne Z = Refl
 oddTwoKPlusOne (S k) =
   let step : (S (k + (S k + 0)) + 1 = S (S ((k + (k + 0)) + 1)))
       step = rewrite plusSuccR k (k + 0) in Refl
   in rewrite step in oddTwoKPlusOne k
 
-evenQTimes8 : (q : Nat) -> isEvenNat (q * 8) = True
+0 evenQTimes8 : (q : Nat) -> isEvenNat (q * 8) = True
 evenQTimes8 Z     = Refl
 evenQTimes8 (S q) = evenQTimes8 q
 
 ||| An odd-tagged small BigInt (`2 * k + 1`) can NEVER collide with any
 ||| 8-byte-aligned heap address (`8 * q`).
 public export
-smallTagDisjointFromAlignedPtr : (k, q : Nat) -> 2 * k + 1 = 8 * q -> Void
+0 smallTagDisjointFromAlignedPtr : (k, q : Nat) -> 2 * k + 1 = 8 * q -> Void
 smallTagDisjointFromAlignedPtr k q eq =
   let eqEven : (isEvenNat (2 * k + 1) = isEvenNat (q * 8))
       eqEven = cong isEvenNat (trans eq (multCommutative 8 q))
@@ -64,7 +61,7 @@ smallTagDisjointFromAlignedPtr k q eq =
 
 ||| Null (`0`) can NEVER equal a valid heap address (`a >= 8`).
 public export
-nullDisjointFromValidHeap : (a : Nat) -> LTE 8 a -> a = 0 -> Void
+0 nullDisjointFromValidHeap : (a : Nat) -> LTE 8 a -> a = 0 -> Void
 nullDisjointFromValidHeap Z ge8 Refl = absurd ge8
 
 ||| Every pointer-niche tag (`< 8`) and every odd-tagged small BigInt
@@ -79,77 +76,41 @@ nicheAtomDisjointFromValidHeap _ (OddSmallInt k) (MkValidHeapAddr _ (MkMultipleO
 ||| Guard-page pure-atom niches (`k < 4096`) can NEVER collide with any
 ||| OS-mapped heap address (`a >= 4096`, both 4 KiB and 16 KiB targets).
 public export
-guardPageNicheDisjoint : (k, a : Nat) -> LTE (S k) 4096 -> LTE 4096 a -> k = a -> Void
+0 guardPageNicheDisjoint : (k, a : Nat) -> LTE (S k) 4096 -> LTE 4096 a -> k = a -> Void
 guardPageNicheDisjoint k _ lt ge Refl = succNotLTEpred (transitive lt ge)
 
--- 2. Apple Silicon DMP Pointer-First Partition & Positional Ordering
+-- 2. Scoped Fin-Indexed DMP Pointer-First Ordering Directly Over `UOp.Pass.Layout`
 
-allBoolNth : (xs : List a) -> (i : Nat) -> AllBool p xs -> listNth i xs = Just x -> p x = True
-allBoolNth []        _     ABNil          eq = absurd eq
-allBoolNth (_ :: _)  Z     (ABCons px _)  Refl = px
-allBoolNth (_ :: xs) (S i) (ABCons _ pxs) eq = allBoolNth xs i pxs eq
-
-nthAppendMustBeInR : (ps, ss : List a) -> (i : Nat) ->
-                     AllBool p ps -> listNth i (ps ++ ss) = Just x -> p x = False ->
-                     LTE (length ps) i
-nthAppendMustBeInR []        _  _     ABNil          _  _ = LTEZero
-nthAppendMustBeInR (_ :: _)  _  Z     (ABCons px _)  Refl fx = absurd (trans (sym px) fx)
-nthAppendMustBeInR (_ :: ps) ss (S i) (ABCons _ pps) eq fx =
-  LTESucc (nthAppendMustBeInR ps ss i pps eq fx)
-
-nthAppendMustBeInL : (ps, ss : List a) -> (i : Nat) ->
-                     AllBool q ss -> listNth i (ps ++ ss) = Just x -> q x = False ->
-                     LTE (S i) (length ps)
-nthAppendMustBeInL []        ss i     qss eq fx =
-  absurd (trans (sym (allBoolNth ss i qss eq)) fx)
-nthAppendMustBeInL (_ :: _)  _  Z     _   _  _  = LTESucc LTEZero
-nthAppendMustBeInL (_ :: ps) ss (S i) qss eq fx =
-  LTESucc (nthAppendMustBeInL ps ss i qss eq fx)
-
-dmpPtrsAllPtr : (xs : List (Nat, Ty)) ->
-                AllBool (\ft => isDmpPtrTy (Builtin.snd ft)) (dmpPtrFields xs)
-dmpPtrsAllPtr [] = ABNil
-dmpPtrsAllPtr ((_, t) :: rest) with (isDmpPtrTy t) proof pt
-  _ | True  = ABCons pt (dmpPtrsAllPtr rest)
-  _ | False = dmpPtrsAllPtr rest
-
-dmpScalarsAllNotPtr : (xs : List (Nat, Ty)) ->
-                      AllBool (\ft => not (isDmpPtrTy (Builtin.snd ft))) (dmpScalarFields xs)
-dmpScalarsAllNotPtr [] = ABNil
-dmpScalarsAllNotPtr ((_, t) :: rest) with (isDmpPtrTy t) proof pt
-  _ | True  = dmpScalarsAllNotPtr rest
-  _ | False = ABCons (rewrite pt in Refl) (dmpScalarsAllNotPtr rest)
-
-dmpCountPreserved : (xs : List (Nat, Ty)) ->
-                    length (dmpPtrFields xs) + length (dmpScalarFields xs) = length xs
-dmpCountPreserved [] = Refl
-dmpCountPreserved ((_, t) :: rest) with (isDmpPtrTy t)
-  _ | True  = cong S (dmpCountPreserved rest)
-  _ | False = rewrite plusSuccR (length (dmpPtrFields rest)) (length (dmpScalarFields rest)) in
-              cong S (dmpCountPreserved rest)
-
-||| Apple Silicon DMP partition theorem: splitting fields into `(managed, scalar)`
-||| preserves exact field multiset count (`length managed + length scalar = length all`),
-||| AND every managed heap-pointer field index `i` lies strictly before every
-||| scalar field index `j` (`i < j`).
+||| Every payload constructor layout places every DMP pointer slot index `i`
+||| strictly before every scalar slot index `j` (`Fin`-indexed: out-of-bounds
+||| indices are unrepresentable).
 public export
-dmpPartitionOrdered :
+0 ctorSlotsPtrFirstOrdered :
+  (cl : CtorLayout) -> (i, j : Fin (length (ctorFields cl))) ->
+  (atFin (ctorFields cl) i).isDmpPtr = True ->
+  (atFin (ctorFields cl) j).isDmpPtr = False ->
+  LTE (S (finToNat i)) (finToNat j)
+ctorSlotsPtrFirstOrdered cl = slotsPtrFirstOrdered (ctorFields cl) (ctorFieldsPtrFirst cl)
+
+||| Full DMP layout partition soundness directly over `UOp.Pass.Layout`'s real
+||| 5-bucket sorter and physical field packer: exact field count is preserved
+||| (`length slots = length xs`), AND for every valid `Fin (length slots)` pair
+||| `(i, j)`, every DMP pointer slot lies strictly before every scalar slot.
+public export
+0 dmpLayoutPartitionSound :
+  (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
   (xs : List (Nat, Ty)) ->
-  (length (dmpPtrFields xs) + length (dmpScalarFields xs) = length xs,
-   (i, j : Nat) -> (f1, f2 : (Nat, Ty)) ->
-   listNth i (dmpSortFields xs) = Just f1 -> isDmpPtrTy (Builtin.snd f1) = True ->
-   listNth j (dmpSortFields xs) = Just f2 -> isDmpPtrTy (Builtin.snd f2) = False ->
-   LTE (S i) j)
-dmpPartitionOrdered xs =
-  ( dmpCountPreserved xs
-  , \i, j, f1, f2, eq1, p1, eq2, p2 =>
-      let ltCut : LTE (S i) (length (dmpPtrFields xs))
-          ltCut = nthAppendMustBeInL (dmpPtrFields xs) (dmpScalarFields xs) i
-                    (dmpScalarsAllNotPtr xs) eq1 (rewrite p1 in Refl)
-          geCut : LTE (length (dmpPtrFields xs)) j
-          geCut = nthAppendMustBeInR (dmpPtrFields xs) (dmpScalarFields xs) j
-                    (dmpPtrsAllPtr xs) eq2 p2
-      in transitive ltCut geCut
+  ( length (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots = length xs
+  , (i, j : Fin (length (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots)) ->
+    (atFin (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots i).isDmpPtr = True ->
+    (atFin (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots j).isDmpPtr = False ->
+    LTE (S (finToNat i)) (finToNat j) )
+dmpLayoutPartitionSound rm p cur ma xs =
+  ( trans (packFieldsWithLength rm p cur ma (sortFieldsWithReprs rm p xs))
+          (sortFieldsWithReprsLength rm p xs)
+  , slotsPtrFirstOrdered (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots
+      (packFieldsWithPtrFirst rm p cur ma (sortFieldsWithReprs rm p xs)
+        (sortFieldsWithReprsPtrFirst rm p xs))
   )
 
 -- 3. 8-Byte-Aligned Offset Advancement & Non-Overlap
@@ -158,14 +119,14 @@ public export
 alignUp8 : Nat -> Nat
 alignUp8 n = alignUp n A8
 
-alignUp8AddQ8 : (q, sz : Nat) -> alignUp8 (q * 8 + sz) = q * 8 + alignUp8 sz
+0 alignUp8AddQ8 : (q, sz : Nat) -> alignUp8 (q * 8 + sz) = q * 8 + alignUp8 sz
 alignUp8AddQ8 Z     _  = Refl
 alignUp8AddQ8 (S q) sz =
   trans (cong alignUp8 (sym (plusAssociative 8 (q * 8) sz)))
         (trans (cong (8 +) (alignUp8AddQ8 q sz))
                (plusAssociative 8 (q * 8) (alignUp8 sz)))
 
-multDistR8 : (a, b : Nat) -> (a + b) * 8 = a * 8 + b * 8
+0 multDistR8 : (a, b : Nat) -> (a + b) * 8 = a * 8 + b * 8
 multDistR8 Z     _ = Refl
 multDistR8 (S a) b = rewrite multDistR8 a b in plusAssociative 8 (a * 8) (b * 8)
 

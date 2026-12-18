@@ -8,6 +8,7 @@
 module UOp.Effects
 
 import Data.Bits
+import Data.DPair
 
 %default total
 
@@ -118,168 +119,301 @@ canEliminate e = not (e.io || e.crash || e.diverge || e.exit || e.wait)
 public export
 effectsToBits : Effects -> Bits8
 effectsToBits e =
-    (if e.io      then 1  else 0)
-  + (if e.crash   then 2  else 0)
-  + (if e.diverge then 4  else 0)
-  + (if e.exit    then 8  else 0)
-  + (if e.wait    then 16 else 0)
+      (if e.io      then 1  else 0)
+  .|. (if e.crash   then 2  else 0)
+  .|. (if e.diverge then 4  else 0)
+  .|. (if e.exit    then 8  else 0)
+  .|. (if e.wait    then 16 else 0)
 
-||| Inverse of `effectsToBits` on any 5-bit mask (`< 32`).
+||| Boundary decoder carrying the canonical roundtrip proof for every 5-bit mask (`0..31`).
+||| Any mask with high bits set (`>= 32`) is rejected instead of silently truncated.
 public export
-effectsFromBits : Bits8 -> Effects
-effectsFromBits b =
-  MkEffects ((b .&. 1) /= 0) ((b .&. 2) /= 0) ((b .&. 4) /= 0) ((b .&. 8) /= 0) ((b .&. 16) /= 0)
+decodeEffects : (b : Bits8) -> Maybe (Subset Effects (\e => effectsToBits e = b))
+decodeEffects 0  = Just (Element (MkEffects False False False False False) Refl)
+decodeEffects 1  = Just (Element (MkEffects True  False False False False) Refl)
+decodeEffects 2  = Just (Element (MkEffects False True  False False False) Refl)
+decodeEffects 3  = Just (Element (MkEffects True  True  False False False) Refl)
+decodeEffects 4  = Just (Element (MkEffects False False True  False False) Refl)
+decodeEffects 5  = Just (Element (MkEffects True  False True  False False) Refl)
+decodeEffects 6  = Just (Element (MkEffects False True  True  False False) Refl)
+decodeEffects 7  = Just (Element (MkEffects True  True  True  False False) Refl)
+decodeEffects 8  = Just (Element (MkEffects False False False True  False) Refl)
+decodeEffects 9  = Just (Element (MkEffects True  False False True  False) Refl)
+decodeEffects 10 = Just (Element (MkEffects False True  False True  False) Refl)
+decodeEffects 11 = Just (Element (MkEffects True  True  False True  False) Refl)
+decodeEffects 12 = Just (Element (MkEffects False False True  True  False) Refl)
+decodeEffects 13 = Just (Element (MkEffects True  False True  True  False) Refl)
+decodeEffects 14 = Just (Element (MkEffects False True  True  True  False) Refl)
+decodeEffects 15 = Just (Element (MkEffects True  True  True  True  False) Refl)
+decodeEffects 16 = Just (Element (MkEffects False False False False True ) Refl)
+decodeEffects 17 = Just (Element (MkEffects True  False False False True ) Refl)
+decodeEffects 18 = Just (Element (MkEffects False True  False False True ) Refl)
+decodeEffects 19 = Just (Element (MkEffects True  True  False False True ) Refl)
+decodeEffects 20 = Just (Element (MkEffects False False True  False True ) Refl)
+decodeEffects 21 = Just (Element (MkEffects True  False True  False True ) Refl)
+decodeEffects 22 = Just (Element (MkEffects False True  True  False True ) Refl)
+decodeEffects 23 = Just (Element (MkEffects True  True  True  False True ) Refl)
+decodeEffects 24 = Just (Element (MkEffects False False False True  True ) Refl)
+decodeEffects 25 = Just (Element (MkEffects True  False False True  True ) Refl)
+decodeEffects 26 = Just (Element (MkEffects False True  False True  True ) Refl)
+decodeEffects 27 = Just (Element (MkEffects True  True  False True  True ) Refl)
+decodeEffects 28 = Just (Element (MkEffects False False True  True  True ) Refl)
+decodeEffects 29 = Just (Element (MkEffects True  False True  True  True ) Refl)
+decodeEffects 30 = Just (Element (MkEffects False True  True  True  True ) Refl)
+decodeEffects 31 = Just (Element (MkEffects True  True  True  True  True ) Refl)
+decodeEffects _  = Nothing
 
-||| Bit-encoding bijection across all 32 elements of the 5-bit effect lattice.
+||| Inverse of `effectsToBits`, rejecting any mask with high bits (`>= 32`).
 public export
-effectsBitsRoundtrip : (e : Effects) -> effectsFromBits (effectsToBits e) = e
-effectsBitsRoundtrip (MkEffects False False False False False) = Refl
-effectsBitsRoundtrip (MkEffects False False False False True ) = Refl
-effectsBitsRoundtrip (MkEffects False False False True  False) = Refl
-effectsBitsRoundtrip (MkEffects False False False True  True ) = Refl
-effectsBitsRoundtrip (MkEffects False False True  False False) = Refl
-effectsBitsRoundtrip (MkEffects False False True  False True ) = Refl
-effectsBitsRoundtrip (MkEffects False False True  True  False) = Refl
-effectsBitsRoundtrip (MkEffects False False True  True  True ) = Refl
-effectsBitsRoundtrip (MkEffects False True  False False False) = Refl
-effectsBitsRoundtrip (MkEffects False True  False False True ) = Refl
-effectsBitsRoundtrip (MkEffects False True  False True  False) = Refl
-effectsBitsRoundtrip (MkEffects False True  False True  True ) = Refl
-effectsBitsRoundtrip (MkEffects False True  True  False False) = Refl
-effectsBitsRoundtrip (MkEffects False True  True  False True ) = Refl
-effectsBitsRoundtrip (MkEffects False True  True  True  False) = Refl
-effectsBitsRoundtrip (MkEffects False True  True  True  True ) = Refl
-effectsBitsRoundtrip (MkEffects True  False False False False) = Refl
-effectsBitsRoundtrip (MkEffects True  False False False True ) = Refl
-effectsBitsRoundtrip (MkEffects True  False False True  False) = Refl
-effectsBitsRoundtrip (MkEffects True  False False True  True ) = Refl
-effectsBitsRoundtrip (MkEffects True  False True  False False) = Refl
-effectsBitsRoundtrip (MkEffects True  False True  False True ) = Refl
-effectsBitsRoundtrip (MkEffects True  False True  True  False) = Refl
-effectsBitsRoundtrip (MkEffects True  False True  True  True ) = Refl
-effectsBitsRoundtrip (MkEffects True  True  False False False) = Refl
-effectsBitsRoundtrip (MkEffects True  True  False False True ) = Refl
-effectsBitsRoundtrip (MkEffects True  True  False True  False) = Refl
-effectsBitsRoundtrip (MkEffects True  True  False True  True ) = Refl
-effectsBitsRoundtrip (MkEffects True  True  True  False False) = Refl
-effectsBitsRoundtrip (MkEffects True  True  True  False True ) = Refl
-effectsBitsRoundtrip (MkEffects True  True  True  True  False) = Refl
-effectsBitsRoundtrip (MkEffects True  True  True  True  True ) = Refl
+effectsFromBits : Bits8 -> Maybe Effects
+effectsFromBits b with (decodeEffects b)
+  _ | Just (Element e _) = Just e
+  _ | Nothing            = Nothing
 
--- Semilattice laws
+-- Erased boolean helpers for bounded join-semilattice and bitmask homomorphism proofs
 
-boolOrComm : (x, y : Bool) -> (x || y) = (y || x)
+0 boolOrComm : (x, y : Bool) -> (x || y) = (y || x)
 boolOrComm False False = Refl
 boolOrComm False True  = Refl
 boolOrComm True  False = Refl
 boolOrComm True  True  = Refl
 
-boolOrAssoc : (x, y, z : Bool) -> ((x || y) || z) = (x || (y || z))
+0 boolOrAssoc : (x, y, z : Bool) -> ((x || y) || z) = (x || (y || z))
 boolOrAssoc False _ _ = Refl
 boolOrAssoc True  _ _ = Refl
 
-boolOrIdem : (x : Bool) -> (x || x) = x
+0 boolOrIdem : (x : Bool) -> (x || x) = x
 boolOrIdem False = Refl
 boolOrIdem True  = Refl
 
-boolOrFalseR : (x : Bool) -> (x || False) = x
+0 boolOrFalseR : (x : Bool) -> (x || False) = x
 boolOrFalseR False = Refl
 boolOrFalseR True  = Refl
 
-boolImpRefl : (x : Bool) -> boolImplies x x = True
+0 boolImpRefl : (x : Bool) -> boolImplies x x = True
 boolImpRefl False = Refl
 boolImpRefl True  = Refl
 
-boolImpTrans : (x, y, z : Bool) -> boolImplies x y = True -> boolImplies y z = True -> boolImplies x z = True
+0 boolImpTrueR : (x : Bool) -> boolImplies x True = True
+boolImpTrueR False = Refl
+boolImpTrueR True  = Refl
+
+0 boolImpTrans : (x, y, z : Bool) -> boolImplies x y = True -> boolImplies y z = True -> boolImplies x z = True
 boolImpTrans False _     _     _  _  = Refl
 boolImpTrans True  True  True  _  _  = Refl
 boolImpTrans True  False _     p  _  = absurd p
 boolImpTrans True  True  False _  q  = absurd q
 
-andTrueL : {x, y : Bool} -> (x && y) = True -> x = True
-andTrueL {x = True}  _ = Refl
-andTrueL {x = False} p = absurd p
+0 boolImpAntisym : (x, y : Bool) -> boolImplies x y = True -> boolImplies y x = True -> x = y
+boolImpAntisym False False _ _ = Refl
+boolImpAntisym True  True  _ _ = Refl
+boolImpAntisym False True  _ q = absurd q
+boolImpAntisym True  False p _ = absurd p
 
-andTrueR : {x, y : Bool} -> (x && y) = True -> y = True
-andTrueR {x = True}  p = p
-andTrueR {x = False} p = absurd p
+0 boolImpOrL : (x, y : Bool) -> boolImplies x (x || y) = True
+boolImpOrL False _ = Refl
+boolImpOrL True  _ = Refl
+
+0 boolImpOrR : (x, y : Bool) -> boolImplies y (x || y) = True
+boolImpOrR False False = Refl
+boolImpOrR False True  = Refl
+boolImpOrR True  False = Refl
+boolImpOrR True  True  = Refl
+
+0 boolImpOrLub : (x, y, z : Bool) -> boolImplies x z = True -> boolImplies y z = True -> boolImplies (x || y) z = True
+boolImpOrLub False _     _     _ q = q
+boolImpOrLub True  _     _     p _ = p
+
+0 and5True : {p1, p2, p3, p4, p5 : Bool} ->
+             p1 = True -> p2 = True -> p3 = True -> p4 = True -> p5 = True ->
+             (p1 && p2 && p3 && p4 && p5) = True
+and5True Refl Refl Refl Refl Refl = Refl
+
+0 unpackAnd5 : {p1, p2, p3, p4, p5 : Bool} ->
+               (p1 && p2 && p3 && p4 && p5) = True ->
+               (p1 = True, p2 = True, p3 = True, p4 = True, p5 = True)
+unpackAnd5 {p1 = True}  {p2 = True}  {p3 = True}  {p4 = True}  {p5 = True}  Refl = (Refl, Refl, Refl, Refl, Refl)
+unpackAnd5 {p1 = False}                                                     p    = absurd p
+unpackAnd5 {p1 = True}  {p2 = False}                                        p    = absurd p
+unpackAnd5 {p1 = True}  {p2 = True}  {p3 = False}                           p    = absurd p
+unpackAnd5 {p1 = True}  {p2 = True}  {p3 = True}  {p4 = False}              p    = absurd p
+unpackAnd5 {p1 = True}  {p2 = True}  {p3 = True}  {p4 = True}  {p5 = False} p    = absurd p
+
+0 mkEffEq : {a1, a2, a3, a4, a5, b1, b2, b3, b4, b5 : Bool} ->
+            a1 = b1 -> a2 = b2 -> a3 = b3 -> a4 = b4 -> a5 = b5 ->
+            MkEffects a1 a2 a3 a4 a5 = MkEffects b1 b2 b3 b4 b5
+mkEffEq Refl Refl Refl Refl Refl = Refl
+
+0 eqBoolReflect : (x, y : Bool) -> (x == y) = True -> x = y
+eqBoolReflect False False _ = Refl
+eqBoolReflect True  True  _ = Refl
+eqBoolReflect False True  p = absurd p
+eqBoolReflect True  False p = absurd p
+
+0 eqEffectsReflect : (x, y : Effects) -> (x == y) = True -> x = y
+eqEffectsReflect (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) prf =
+  let (p1, p2, p3, p4, p5) = unpackAnd5 prf
+  in mkEffEq (eqBoolReflect a1 b1 p1) (eqBoolReflect a2 b2 p2)
+             (eqBoolReflect a3 b3 p3) (eqBoolReflect a4 b4 p4)
+             (eqBoolReflect a5 b5 p5)
+
+0 matchJustEff : Maybe Effects -> Effects -> Bool
+matchJustEff (Just x) y = x == y
+matchJustEff Nothing  _ = False
+
+0 eqMaybeEffectsReflect : (m : Maybe Effects) -> (y : Effects) ->
+                          matchJustEff m y = True -> m = Just y
+eqMaybeEffectsReflect (Just x) y prf = cong Just (eqEffectsReflect x y prf)
+eqMaybeEffectsReflect Nothing  _ p   = absurd p
+
+-- Strict conjunction avoids nested `Lazy` thunks when normalizing finite decidable sweeps.
+0 allBool : (Bool -> Bool) -> Bool
+allBool f = case f False of
+  True  => f True
+  False => False
+
+0 allBoolSound : (f : Bool -> Bool) -> allBool f = True -> (b : Bool) -> f b = True
+allBoolSound f prf b with (f False) proof eq
+  allBoolSound f prf False | True  = eq
+  allBoolSound f prf True  | True  = prf
+  allBoolSound f prf _     | False = absurd prf
+
+0 allEffectsProp : (Effects -> Bool) -> Bool
+allEffectsProp f =
+  allBool (\b1 => allBool (\b2 => allBool (\b3 => allBool (\b4 => allBool (\b5 =>
+    f (MkEffects b1 b2 b3 b4 b5))))))
+
+0 allEffectsSound : (f : Effects -> Bool) -> allEffectsProp f = True -> (e : Effects) -> f e = True
+allEffectsSound f prf (MkEffects b1 b2 b3 b4 b5) =
+  let p1 = allBoolSound _ prf b1
+      p2 = allBoolSound _ p1  b2
+      p3 = allBoolSound _ p2  b3
+      p4 = allBoolSound _ p3  b4
+  in  allBoolSound _ p4 b5
+
+0 allEffects2Prop : (Effects -> Effects -> Bool) -> Bool
+allEffects2Prop f = allEffectsProp (\a => allEffectsProp (\b => f a b))
+
+0 allEffects2Sound : (f : Effects -> Effects -> Bool) -> allEffects2Prop f = True -> (a, b : Effects) -> f a b = True
+allEffects2Sound f prf a b =
+  allEffectsSound (f a) (allEffectsSound (\x => allEffectsProp (f x)) prf a) b
+
+-- Bounded join-semilattice laws
 
 public export
-joinEffComm : (a, b : Effects) -> joinEff a b = joinEff b a
+0 joinEffComm : (a, b : Effects) -> joinEff a b = joinEff b a
 joinEffComm (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
-  rewrite boolOrComm a1 b1 in
-  rewrite boolOrComm a2 b2 in
-  rewrite boolOrComm a3 b3 in
-  rewrite boolOrComm a4 b4 in
-  rewrite boolOrComm a5 b5 in Refl
+  mkEffEq (boolOrComm a1 b1) (boolOrComm a2 b2) (boolOrComm a3 b3)
+          (boolOrComm a4 b4) (boolOrComm a5 b5)
 
 public export
-joinEffAssoc : (a, b, c : Effects) -> joinEff (joinEff a b) c = joinEff a (joinEff b c)
+0 joinEffAssoc : (a, b, c : Effects) -> joinEff (joinEff a b) c = joinEff a (joinEff b c)
 joinEffAssoc (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) (MkEffects c1 c2 c3 c4 c5) =
-  rewrite boolOrAssoc a1 b1 c1 in
-  rewrite boolOrAssoc a2 b2 c2 in
-  rewrite boolOrAssoc a3 b3 c3 in
-  rewrite boolOrAssoc a4 b4 c4 in
-  rewrite boolOrAssoc a5 b5 c5 in Refl
+  mkEffEq (boolOrAssoc a1 b1 c1) (boolOrAssoc a2 b2 c2) (boolOrAssoc a3 b3 c3)
+          (boolOrAssoc a4 b4 c4) (boolOrAssoc a5 b5 c5)
 
 public export
-joinEffIdem : (a : Effects) -> joinEff a a = a
+0 joinEffIdem : (a : Effects) -> joinEff a a = a
 joinEffIdem (MkEffects a1 a2 a3 a4 a5) =
-  rewrite boolOrIdem a1 in
-  rewrite boolOrIdem a2 in
-  rewrite boolOrIdem a3 in
-  rewrite boolOrIdem a4 in
-  rewrite boolOrIdem a5 in Refl
+  mkEffEq (boolOrIdem a1) (boolOrIdem a2) (boolOrIdem a3)
+          (boolOrIdem a4) (boolOrIdem a5)
 
 public export
-joinEffPureL : (a : Effects) -> joinEff UOp.Effects.pureEff a = a
+0 joinEffPureL : (a : Effects) -> joinEff UOp.Effects.pureEff a = a
 joinEffPureL (MkEffects _ _ _ _ _) = Refl
 
 public export
-joinEffPureR : (a : Effects) -> joinEff a UOp.Effects.pureEff = a
+0 joinEffPureR : (a : Effects) -> joinEff a UOp.Effects.pureEff = a
 joinEffPureR (MkEffects a1 a2 a3 a4 a5) =
-  rewrite boolOrFalseR a1 in
-  rewrite boolOrFalseR a2 in
-  rewrite boolOrFalseR a3 in
-  rewrite boolOrFalseR a4 in
-  rewrite boolOrFalseR a5 in Refl
+  mkEffEq (boolOrFalseR a1) (boolOrFalseR a2) (boolOrFalseR a3)
+          (boolOrFalseR a4) (boolOrFalseR a5)
 
 public export
-subEffRefl : (a : Effects) -> subEff a a = True
+0 joinEffTopL : (a : Effects) -> joinEff UOp.Effects.allEffects a = UOp.Effects.allEffects
+joinEffTopL (MkEffects _ _ _ _ _) = Refl
+
+public export
+0 joinEffTopR : (a : Effects) -> joinEff a UOp.Effects.allEffects = UOp.Effects.allEffects
+joinEffTopR a = rewrite joinEffComm a allEffects in joinEffTopL a
+
+public export
+0 subEffRefl : (a : Effects) -> subEff a a = True
 subEffRefl (MkEffects a1 a2 a3 a4 a5) =
-  rewrite boolImpRefl a1 in
-  rewrite boolImpRefl a2 in
-  rewrite boolImpRefl a3 in
-  rewrite boolImpRefl a4 in
-  rewrite boolImpRefl a5 in Refl
+  and5True (boolImpRefl a1) (boolImpRefl a2) (boolImpRefl a3)
+           (boolImpRefl a4) (boolImpRefl a5)
 
 public export
-subEffTrans : (a, b, c : Effects) -> subEff a b = True -> subEff b c = True -> subEff a c = True
+0 subEffTrans : (a, b, c : Effects) -> subEff a b = True -> subEff b c = True -> subEff a c = True
 subEffTrans (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) (MkEffects c1 c2 c3 c4 c5) hab hbc =
-  let p1 = andTrueL hab
-      p' = andTrueR hab
-      p2 = andTrueL p'
-      p'' = andTrueR p'
-      p3 = andTrueL p''
-      p''' = andTrueR p''
-      p4 = andTrueL p'''
-      p5 = andTrueR p'''
-      q1 = andTrueL hbc
-      q' = andTrueR hbc
-      q2 = andTrueL q'
-      q'' = andTrueR q'
-      q3 = andTrueL q''
-      q''' = andTrueR q''
-      q4 = andTrueL q'''
-      q5 = andTrueR q'''
-  in rewrite boolImpTrans a1 b1 c1 p1 q1 in
-     rewrite boolImpTrans a2 b2 c2 p2 q2 in
-     rewrite boolImpTrans a3 b3 c3 p3 q3 in
-     rewrite boolImpTrans a4 b4 c4 p4 q4 in
-     rewrite boolImpTrans a5 b5 c5 p5 q5 in Refl
+  let (p1, p2, p3, p4, p5) = unpackAnd5 hab
+      (q1, q2, q3, q4, q5) = unpackAnd5 hbc
+  in and5True (boolImpTrans a1 b1 c1 p1 q1) (boolImpTrans a2 b2 c2 p2 q2)
+              (boolImpTrans a3 b3 c3 p3 q3) (boolImpTrans a4 b4 c4 p4 q4)
+              (boolImpTrans a5 b5 c5 p5 q5)
 
 public export
-canEliminateOnlyPure : (e : Effects) -> canEliminate e = True -> e = UOp.Effects.pureEff
+0 subEffAntisym : (a, b : Effects) -> subEff a b = True -> subEff b a = True -> a = b
+subEffAntisym (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) hab hba =
+  let (p1, p2, p3, p4, p5) = unpackAnd5 hab
+      (q1, q2, q3, q4, q5) = unpackAnd5 hba
+  in mkEffEq (boolImpAntisym a1 b1 p1 q1) (boolImpAntisym a2 b2 p2 q2)
+             (boolImpAntisym a3 b3 p3 q3) (boolImpAntisym a4 b4 p4 q4)
+             (boolImpAntisym a5 b5 p5 q5)
+
+public export
+0 subEffBot : (a : Effects) -> subEff UOp.Effects.pureEff a = True
+subEffBot (MkEffects _ _ _ _ _) = Refl
+
+public export
+0 subEffTop : (a : Effects) -> subEff a UOp.Effects.allEffects = True
+subEffTop (MkEffects a1 a2 a3 a4 a5) =
+  and5True (boolImpTrueR a1) (boolImpTrueR a2) (boolImpTrueR a3)
+           (boolImpTrueR a4) (boolImpTrueR a5)
+
+public export
+0 subEffJoinL : (a, b : Effects) -> subEff a (joinEff a b) = True
+subEffJoinL (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
+  and5True (boolImpOrL a1 b1) (boolImpOrL a2 b2) (boolImpOrL a3 b3)
+           (boolImpOrL a4 b4) (boolImpOrL a5 b5)
+
+public export
+0 subEffJoinR : (a, b : Effects) -> subEff b (joinEff a b) = True
+subEffJoinR (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
+  and5True (boolImpOrR a1 b1) (boolImpOrR a2 b2) (boolImpOrR a3 b3)
+           (boolImpOrR a4 b4) (boolImpOrR a5 b5)
+
+public export
+0 subEffJoinLub : (a, b, c : Effects) -> subEff a c = True -> subEff b c = True -> subEff (joinEff a b) c = True
+subEffJoinLub (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) (MkEffects c1 c2 c3 c4 c5) hac hbc =
+  let (p1, p2, p3, p4, p5) = unpackAnd5 hac
+      (q1, q2, q3, q4, q5) = unpackAnd5 hbc
+  in and5True (boolImpOrLub a1 b1 c1 p1 q1) (boolImpOrLub a2 b2 c2 p2 q2)
+              (boolImpOrLub a3 b3 c3 p3 q3) (boolImpOrLub a4 b4 c4 p4 q4)
+              (boolImpOrLub a5 b5 c5 p5 q5)
+
+public export
+0 subEffIffJoin : (a, b : Effects) -> (subEff a b = True -> joinEff a b = b, joinEff a b = b -> subEff a b = True)
+subEffIffJoin a b =
+  ( \hab => subEffAntisym (joinEff a b) b (subEffJoinLub a b b hab (subEffRefl b)) (subEffJoinR a b)
+  , \eq  => rewrite sym eq in subEffJoinL a b
+  )
+
+public export
+0 joinEffMono : (a, a', b, b' : Effects) -> subEff a a' = True -> subEff b b' = True ->
+                subEff (joinEff a b) (joinEff a' b') = True
+joinEffMono a a' b b' ha hb =
+  subEffJoinLub a b (joinEff a' b')
+    (subEffTrans a a' (joinEff a' b') ha (subEffJoinL a' b'))
+    (subEffTrans b b' (joinEff a' b') hb (subEffJoinR a' b'))
+
+-- Eliminability laws
+
+public export
+0 canEliminatePure : canEliminate UOp.Effects.pureEff = True
+canEliminatePure = Refl
+
+public export
+0 canEliminateOnlyPure : (e : Effects) -> canEliminate e = True -> e = UOp.Effects.pureEff
 canEliminateOnlyPure (MkEffects False False False False False) Refl = Refl
 canEliminateOnlyPure (MkEffects True  _     _     _     _    ) p    = absurd p
 canEliminateOnlyPure (MkEffects False True  _     _     _    ) p    = absurd p
@@ -289,17 +423,17 @@ canEliminateOnlyPure (MkEffects False False False False True ) p    = absurd p
 
 ||| Joining two effect rows is eliminable iff both operands are eliminable.
 public export
-canEliminateJoin : (a, b : Effects) -> canEliminate (joinEff a b) = (canEliminate a && canEliminate b)
+0 canEliminateJoin : (a, b : Effects) -> canEliminate (joinEff a b) = (canEliminate a && canEliminate b)
 canEliminateJoin (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
   go a1 b1 a2 b2 a3 b3 a4 b4 a5 b5
   where
-    andFalseR : (p : Bool) -> (p && False) = False
+    0 andFalseR : (p : Bool) -> (p && False) = False
     andFalseR False = Refl
     andFalseR True  = Refl
 
-    go : (x1, y1, x2, y2, x3, y3, x4, y4, x5, y5 : Bool) ->
-         not ((x1 || y1) || (x2 || y2) || (x3 || y3) || (x4 || y4) || (x5 || y5)) =
-         (not (x1 || x2 || x3 || x4 || x5) && not (y1 || y2 || y3 || y4 || y5))
+    0 go : (x1, y1, x2, y2, x3, y3, x4, y4, x5, y5 : Bool) ->
+           not ((x1 || y1) || (x2 || y2) || (x3 || y3) || (x4 || y4) || (x5 || y5)) =
+           (not (x1 || x2 || x3 || x4 || x5) && not (y1 || y2 || y3 || y4 || y5))
     go True  _     _     _     _     _     _     _     _     _     = Refl
     go False True  x2    _     x3    _     x4    _     x5    _     = sym (andFalseR (not (x2 || x3 || x4 || x5)))
     go False False True  _     _     _     _     _     _     _     = Refl
@@ -311,3 +445,54 @@ canEliminateJoin (MkEffects a1 a2 a3 a4 a5) (MkEffects b1 b2 b3 b4 b5) =
     go False False False False False False False False True  _     = Refl
     go False False False False False False False False False True  = Refl
     go False False False False False False False False False False = Refl
+
+public export
+0 canEliminateAntiMono : (a, b : Effects) -> subEff a b = True -> canEliminate b = True -> canEliminate a = True
+canEliminateAntiMono a b hab elimB =
+  let bPure = canEliminateOnlyPure b elimB
+      aSub  = replace {p = \x => subEff a x = True} bPure hab
+      aPure = subEffAntisym a pureEff aSub (subEffBot a)
+  in rewrite aPure in Refl
+
+-- Exact 5-bit `Bits8` homomorphism laws
+
+public export
+0 effectsToBitsBound : (e : Effects) -> (effectsToBits e < 32) = True
+effectsToBitsBound = allEffectsSound (\e => effectsToBits e < 32) Refl
+
+||| Bit-encoding bijection across all 32 elements of the 5-bit effect lattice.
+public export
+0 effectsBitsRoundtrip : (e : Effects) -> effectsFromBits (effectsToBits e) = Just e
+effectsBitsRoundtrip e =
+  eqMaybeEffectsReflect (effectsFromBits (effectsToBits e)) e $
+    allEffectsSound (\x => matchJustEff (effectsFromBits (effectsToBits x)) x) Refl e
+
+||| Every accepted `Bits8` wire mask re-encodes to itself verbatim (zero silent truncation).
+public export
+0 effectsFromBitsCanon : (b : Bits8) -> (e : Effects) -> effectsFromBits b = Just e -> effectsToBits e = b
+effectsFromBitsCanon b e prf with (decodeEffects b)
+  effectsFromBitsCanon b e Refl | Just (Element e ok) = ok
+  effectsFromBitsCanon b _ Refl | Nothing impossible
+
+public export
+0 effectsToBitsJoin : (a, b : Effects) -> effectsToBits (joinEff a b) = (effectsToBits a .|. effectsToBits b)
+effectsToBitsJoin a b =
+  effectsFromBitsCanon (effectsToBits a .|. effectsToBits b) (joinEff a b) $
+    eqMaybeEffectsReflect (effectsFromBits (effectsToBits a .|. effectsToBits b)) (joinEff a b) $
+      allEffects2Sound
+        (\x, y => matchJustEff (effectsFromBits (effectsToBits x .|. effectsToBits y)) (joinEff x y))
+        Refl a b
+
+public export
+0 effectsToBitsSub : (a, b : Effects) -> subEff a b = ((effectsToBits a .&. effectsToBits b) == effectsToBits a)
+effectsToBitsSub a b =
+  eqBoolReflect _ _ $
+    allEffects2Sound
+      (\x, y => subEff x y == ((effectsToBits x .&. effectsToBits y) == effectsToBits x))
+      Refl a b
+
+public export
+0 effectsToBitsElim : (e : Effects) -> canEliminate e = (effectsToBits e == 0)
+effectsToBitsElim e =
+  eqBoolReflect _ _ $
+    allEffectsSound (\x => canEliminate x == (effectsToBits x == 0)) Refl e

@@ -11,10 +11,9 @@ import Data.Bits
 import Data.DPair
 import Data.List
 import Data.Nat
-import Data.String
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
-import UOp.Effects
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -26,23 +25,214 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 16
+wireVersion = 17
 
 public export
 uirMagic : List Bits8
 uirMagic = [0x55, 0x49, 0x52, wireVersion]
 
+||| Closed container kinds for binary wire envelopes.
 public export
-readWirePrefix : String -> List Bits8 -> List Bits8 -> Either String (List Bits8)
+data ContainerKind
+  = ContainerFn
+  | ContainerModule
+  | ContainerRequest
+  | ContainerLibrary
+
+containerKindCode : ContainerKind -> Bits8
+containerKindCode ContainerFn      = 0
+containerKindCode ContainerModule  = 1
+containerKindCode ContainerRequest = 2
+containerKindCode ContainerLibrary = 3
+
+public export
+Eq ContainerKind where
+  a == b = containerKindCode a == containerKindCode b
+
+public export
+Show ContainerKind where
+  show ContainerFn      = "UIR"
+  show ContainerModule  = "UIRM"
+  show ContainerRequest = "UIRQ"
+  show ContainerLibrary = "UIRL"
+
+||| Closed tag domains decoded from single wire bytes.
+public export
+data TagKind
+  = TagBool
+  | TagMaybe
+  | TagTy
+  | TagWidth
+  | TagSigned
+  | TagPacked4
+  | TagConst
+  | TagHoleKind
+  | TagFormation
+  | TagReusePlan
+  | TagResetMode
+  | TagExtTarget
+  | TagBuiltinSym
+  | TagCast
+  | TagGuard
+  | TagCrash
+  | TagAxis
+  | TagAcOp
+  | TagFpContract
+  | TagAlloc
+  | TagDrop
+  | TagFrame
+  | TagMemScope
+  | TagCacheHint
+  | TagShuffle
+  | TagOp
+  | TagOwnership
+  | TagRgnKind
+
+tagKindCode : TagKind -> Bits8
+tagKindCode TagBool       = 0
+tagKindCode TagMaybe      = 1
+tagKindCode TagTy         = 2
+tagKindCode TagWidth      = 3
+tagKindCode TagSigned     = 4
+tagKindCode TagPacked4    = 5
+tagKindCode TagConst      = 6
+tagKindCode TagHoleKind   = 7
+tagKindCode TagFormation  = 8
+tagKindCode TagReusePlan  = 9
+tagKindCode TagResetMode  = 10
+tagKindCode TagExtTarget  = 11
+tagKindCode TagBuiltinSym = 12
+tagKindCode TagCast       = 13
+tagKindCode TagGuard      = 14
+tagKindCode TagCrash      = 15
+tagKindCode TagAxis       = 16
+tagKindCode TagAcOp       = 17
+tagKindCode TagFpContract = 18
+tagKindCode TagAlloc      = 19
+tagKindCode TagDrop       = 20
+tagKindCode TagFrame      = 21
+tagKindCode TagMemScope   = 22
+tagKindCode TagCacheHint  = 23
+tagKindCode TagShuffle    = 24
+tagKindCode TagOp         = 25
+tagKindCode TagOwnership  = 26
+tagKindCode TagRgnKind    = 27
+
+public export
+Eq TagKind where
+  a == b = tagKindCode a == tagKindCode b
+
+public export
+Show TagKind where
+  show TagBool       = "bool"
+  show TagMaybe      = "maybe"
+  show TagTy         = "ty"
+  show TagWidth      = "width"
+  show TagSigned     = "signed"
+  show TagPacked4    = "packed4"
+  show TagConst      = "const"
+  show TagHoleKind   = "hole_kind"
+  show TagFormation  = "formation"
+  show TagReusePlan  = "reuse_plan"
+  show TagResetMode  = "reset_mode"
+  show TagExtTarget  = "ext_target"
+  show TagBuiltinSym = "builtin_sym"
+  show TagCast       = "cast"
+  show TagGuard      = "guard"
+  show TagCrash      = "crash"
+  show TagAxis       = "axis"
+  show TagAcOp       = "acop"
+  show TagFpContract = "fp_contract"
+  show TagAlloc      = "alloc"
+  show TagDrop       = "drop"
+  show TagFrame      = "frame"
+  show TagMemScope   = "mem_scope"
+  show TagCacheHint  = "cache_hint"
+  show TagShuffle    = "shuffle"
+  show TagOp         = "op"
+  show TagOwnership  = "ownership"
+  show TagRgnKind    = "rgn_kind"
+
+||| Closed binary wire decoding error sum.
+public export
+data WireError
+  = ErrEOF
+  | ErrBadMagic ContainerKind
+  | ErrTrailingBytes ContainerKind
+  | ErrInvalidTag TagKind Bits8
+  | ErrNonCanonicalNat
+  | ErrNonCanonicalInt
+  | ErrNegativeZero
+  | ErrInvalidUnicodeScalar Integer
+  | ErrNonCanonicalBits Width Integer
+  | ErrEmptyFieldMask
+  | ErrInvalidReductionStep AcOp Ty
+  | ErrAlu AluWireErr
+  | ErrNodeRead NodeReadError
+
+public export
+Eq WireError where
+  ErrEOF                    == ErrEOF                    = True
+  ErrBadMagic a             == ErrBadMagic b             = a == b
+  ErrTrailingBytes a        == ErrTrailingBytes b        = a == b
+  ErrInvalidTag k1 b1       == ErrInvalidTag k2 b2       = k1 == k2 && b1 == b2
+  ErrNonCanonicalNat        == ErrNonCanonicalNat        = True
+  ErrNonCanonicalInt        == ErrNonCanonicalInt        = True
+  ErrNegativeZero           == ErrNegativeZero           = True
+  ErrInvalidUnicodeScalar a == ErrInvalidUnicodeScalar b = a == b
+  ErrNonCanonicalBits w1 n1 == ErrNonCanonicalBits w2 n2 = w1 == w2 && n1 == n2
+  ErrEmptyFieldMask         == ErrEmptyFieldMask         = True
+  ErrInvalidReductionStep a1 t1 == ErrInvalidReductionStep a2 t2 = a1 == a2 && t1 == t2
+  ErrAlu a                  == ErrAlu b                  = a == b
+  ErrNodeRead a             == ErrNodeRead b             = a == b
+  _                         == _                         = False
+
+public export
+Show WireError where
+  show ErrEOF                      = "unexpected EOF reading wire stream"
+  show (ErrBadMagic k)             = "invalid " ++ show k ++ " magic or version"
+  show (ErrTrailingBytes k)        = "trailing bytes after " ++ show k
+  show (ErrInvalidTag k b)         = "invalid " ++ show k ++ " tag " ++ show b
+  show ErrNonCanonicalNat          = "noncanonical uleb128"
+  show ErrNonCanonicalInt          = "noncanonical integer magnitude"
+  show ErrNegativeZero             = "negative zero"
+  show (ErrInvalidUnicodeScalar u) = "invalid Unicode scalar value: " ++ show u
+  show (ErrNonCanonicalBits w n)   = "noncanonical " ++ show w ++ "-bit literal: " ++ show n
+  show ErrEmptyFieldMask           = "empty field mask"
+  show (ErrInvalidReductionStep ac t) = "invalid reduction combiner " ++ acOpName ac ++ " for " ++ show t
+  show (ErrAlu e)                  = show e
+  show (ErrNodeRead e)             = show e
+
+||| Combined decode-and-verify error for verified binary ingress.
+public export
+data WireVerifyError
+  = ErrWire WireError
+  | ErrVerify VerifyError
+
+public export
+Eq WireVerifyError where
+  ErrWire a   == ErrWire b   = a == b
+  ErrVerify a == ErrVerify b = a == b
+  _           == _           = False
+
+public export
+Show WireVerifyError where
+  show (ErrWire e)   = show e
+  show (ErrVerify e) = show e
+
+public export
+readWirePrefix : ContainerKind -> List Bits8 -> List Bits8 -> Either WireError (List Bits8)
 readWirePrefix _ [] bytes = Right bytes
-readWirePrefix err (_ :: _) [] = Left err
-readWirePrefix err (x :: xs) (b :: bs) =
-  if x == b then readWirePrefix err xs bs else Left err
+readWirePrefix k (_ :: _) [] = Left (ErrBadMagic k)
+readWirePrefix k (x :: xs) (b :: bs) =
+  case decEq x b of
+    Yes _ => readWirePrefix k xs bs
+    No  _ => Left (ErrBadMagic k)
 
 ||| Definitional `Either` bind so structural codec round-trip proofs reduce
 ||| directly without dictionary-passing overhead.
 public export
-bindE : Either String a -> (a -> Either String b) -> Either String b
+bindE : Either e a -> (a -> Either e b) -> Either e b
 bindE (Left e)  _ = Left e
 bindE (Right x) f = f x
 
@@ -53,8 +243,8 @@ encodeByte : Bits8 -> List Bits8
 encodeByte b = [b]
 
 public export
-decodeByte : List Bits8 -> Either String (Bits8, List Bits8)
-decodeByte []        = Left "unexpected EOF reading byte"
+decodeByte : List Bits8 -> Either WireError (Bits8, List Bits8)
+decodeByte []        = Left ErrEOF
 decodeByte (b :: bs) = Right (b, bs)
 
 public export
@@ -63,10 +253,14 @@ encodeBool False = [0]
 encodeBool True  = [1]
 
 public export
-decodeBool : List Bits8 -> Either String (Bool, List Bits8)
-decodeBool (0 :: bs) = Right (False, bs)
-decodeBool (1 :: bs) = Right (True, bs)
-decodeBool _         = Left "invalid bool byte"
+decodeBool : List Bits8 -> Either WireError (Bool, List Bits8)
+decodeBool [] = Left ErrEOF
+decodeBool (b :: bs) =
+  case decEq b 0 of
+    Yes _ => Right (False, bs)
+    No  _ => case decEq b 1 of
+      Yes _ => Right (True, bs)
+      No  _ => Left (ErrInvalidTag TagBool b)
 
 export
 encodeBits64LE : Bits64 -> List Bits8
@@ -77,7 +271,7 @@ encodeBits64LE v = go 8 (cast {to = Integer} v)
     go (S k) n = cast (n `mod` 256) :: go k (n `div` 256)
 
 export
-decodeBits64LE : List Bits8 -> Either String (Bits64, List Bits8)
+decodeBits64LE : List Bits8 -> Either WireError (Bits64, List Bits8)
 decodeBits64LE (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: bs) =
   let n : Integer =
           cast b0
@@ -89,7 +283,7 @@ decodeBits64LE (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: bs) =
         + cast b6 * 281474976710656
         + cast b7 * 72057594037927936
   in Right (cast n, bs)
-decodeBits64LE _ = Left "unexpected EOF reading u64"
+decodeBits64LE _ = Left ErrEOF
 
 encodeIntegerMag : Nat -> Integer -> List Bits8
 encodeIntegerMag Z _ = []
@@ -108,24 +302,24 @@ encodeNat n = go n (cast n)
     go (S k) x = if x < 128 then [cast x]
                  else (cast (x `mod` 128) .|. 0x80) :: go k (x `div` 128)
 
-decodeNatGo : Integer -> Integer -> List Bits8 -> Either String (Nat, List Bits8)
-decodeNatGo _ _ [] = Left "unexpected EOF reading uleb128"
+decodeNatGo : Integer -> Integer -> List Bits8 -> Either WireError (Nat, List Bits8)
+decodeNatGo _ _ [] = Left ErrEOF
 decodeNatGo mul acc (b :: bs) =
   let lo : Integer = cast (b .&. 0x7F)
       acc' = acc + lo * mul
   -- The final group may be zero only in the one-byte encoding of zero.
   in if (b .&. 0x80) == 0
-       then if b == 0 && mul /= 1 then Left "noncanonical uleb128"
+       then if b == 0 && mul /= 1 then Left ErrNonCanonicalNat
             else Right (cast acc', bs)
        else decodeNatGo (mul * 128) acc' bs
 
 0 noRedundantGroup : (mul, acc : Integer) -> (suffix : List Bits8) ->
                      (0 multi : (mul /= 1) = True) ->
-                     decodeNatGo mul acc (0 :: suffix) = Left "noncanonical uleb128"
+                     decodeNatGo mul acc (0 :: suffix) = Left ErrNonCanonicalNat
 noRedundantGroup mul acc suffix multi = rewrite multi in Refl
 
-decodeNatGoLe : (mul, acc : Integer) -> (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
-                decodeNatGo mul acc bs = Right (n, r) -> LTE (length r) (length bs)
+0 decodeNatGoLe : (mul, acc : Integer) -> (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
+                  decodeNatGo mul acc bs = Right (n, r) -> LTE (length r) (length bs)
 decodeNatGoLe _ _ [] _ _ prf = absurd prf
 decodeNatGoLe mul acc (b :: bs) n r prf with ((b .&. 0x80) == 0)
   _ | True with (b == 0 && mul /= 1)
@@ -135,19 +329,19 @@ decodeNatGoLe mul acc (b :: bs) n r prf with ((b .&. 0x80) == 0)
 
 ||| Fuel-free structurally recursive unsigned LEB128 decoder over `List Bits8`.
 export
-decodeNat : List Bits8 -> Either String (Nat, List Bits8)
+decodeNat : List Bits8 -> Either WireError (Nat, List Bits8)
 decodeNat = decodeNatGo 1 0
 
 ||| Soundness witness: `decodeNat` never lengthens the remaining byte stream.
 export
-decodeNatLe : (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
-              decodeNat bs = Right (n, r) -> LTE (length r) (length bs)
+0 decodeNatLe : (bs : List Bits8) -> (n : Nat) -> (r : List Bits8) ->
+                decodeNat bs = Right (n, r) -> LTE (length r) (length bs)
 decodeNatLe = decodeNatGoLe 1 0
 
 public export
-decodeNatBoundAux : (bs : List Bits8) -> (res : Either String (Nat, List Bits8)) ->
+decodeNatBoundAux : (bs : List Bits8) -> (res : Either WireError (Nat, List Bits8)) ->
                     (0 eq : decodeNat bs = res) ->
-                    Either String (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+                    Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
 decodeNatBoundAux _  (Left err)     _  = Left err
 decodeNatBoundAux bs (Right (n, r)) eq = Right (n, Element r (decodeNatLe bs n r eq))
 
@@ -155,7 +349,7 @@ decodeNatBoundAux bs (Right (n, r)) eq = Right (n, Element r (decodeNatLe bs n r
 ||| decoders recurse by well-founded induction on `SizeAccessible` with zero fuel.
 public export
 decodeNatBound : (bs : List Bits8) ->
-                 Either String (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+                 Either WireError (Nat, Subset (List Bits8) (\r => LTE (length r) (length bs)))
 decodeNatBound bs = decodeNatBoundAux bs (decodeNat bs) Refl
 
 export
@@ -167,32 +361,32 @@ encodeInteger x =
   in encodeBool neg ++ encodeNat (length bs) ++ bs
 
 export
-decodeInteger : List Bits8 -> Either String (Integer, List Bits8)
+decodeInteger : List Bits8 -> Either WireError (Integer, List Bits8)
 decodeInteger bs =
   bindE (decodeBool bs) $ \(neg, bs1) =>
   bindE (decodeNat bs1) $ \(cnt, bs2) =>
   bindE (readMag cnt 1 0 bs2) $ \(mag, bs3) =>
   -- Zero has an empty magnitude and a positive sign.
-  if neg && mag == 0 then Left "negative zero"
+  if neg && mag == 0 then Left ErrNegativeZero
     else Right (if neg then negate mag else mag, bs3)
   where
-    readMag : Nat -> Integer -> Integer -> List Bits8 -> Either String (Integer, List Bits8)
+    readMag : Nat -> Integer -> Integer -> List Bits8 -> Either WireError (Integer, List Bits8)
     readMag Z _ acc rest = Right (acc, rest)
-    readMag (S k) mul acc [] = Left "unexpected EOF reading integer magnitude"
+    readMag (S k) mul acc [] = Left ErrEOF
     -- Only the last (most significant) byte must be nonzero.
-    readMag (S Z) _ _ (0 :: _) = Left "noncanonical integer magnitude"
+    readMag (S Z) _ _ (0 :: _) = Left ErrNonCanonicalInt
     readMag (S k) mul acc (b :: rest) =
       readMag k (mul * 256) (acc + cast b * mul) rest
 
     0 noHighZero : (lower, suffix : List Bits8) -> (mul, acc : Integer) ->
                    readMag (S (length lower)) mul acc (lower ++ 0 :: suffix) =
-                   Left "noncanonical integer magnitude"
+                   Left ErrNonCanonicalInt
     noHighZero [] suffix mul acc = Refl
     noHighZero (b :: lower) suffix mul acc =
       noHighZero lower suffix (mul * 256) (acc + cast b * mul)
 
 0 noNegativeZero : (suffix : List Bits8) ->
-                   decodeInteger (1 :: 0 :: suffix) = Left "negative zero"
+                   decodeInteger (1 :: 0 :: suffix) = Left ErrNegativeZero
 noNegativeZero suffix = Refl
 
 export
@@ -200,12 +394,13 @@ encodeChar : Char -> List Bits8
 encodeChar c = encodeNat (cast (ord c))
 
 export
-decodeChar : List Bits8 -> Either String (Char, List Bits8)
+decodeChar : List Bits8 -> Either WireError (Char, List Bits8)
 decodeChar bs =
   bindE (decodeNat bs) $ \(cp, rest) =>
-  if not (isUnicodeScalar (cast cp))
-    then Left ("invalid Unicode scalar value: " ++ show cp)
-    else Right (chr (cast cp), rest)
+  let u : Integer = cast cp
+  in if not (isUnicodeScalar u)
+       then Left (ErrInvalidUnicodeScalar u)
+       else Right (chr (cast cp), rest)
 
 public export
 encodeListElems : (a -> List Bits8) -> List a -> List Bits8
@@ -217,8 +412,8 @@ encodeList : (a -> List Bits8) -> List a -> List Bits8
 encodeList f xs = encodeNat (length xs) ++ encodeListElems f xs
 
 public export
-decodeListElems : (List Bits8 -> Either String (a, List Bits8)) ->
-                  Nat -> List Bits8 -> Either String (List a, List Bits8)
+decodeListElems : (List Bits8 -> Either e (a, List Bits8)) ->
+                  Nat -> List Bits8 -> Either e (List a, List Bits8)
 decodeListElems _ Z     r = Right ([], r)
 decodeListElems f (S k) r =
   bindE (f r) $ \(x, r1) =>
@@ -226,17 +421,18 @@ decodeListElems f (S k) r =
   Right (x :: xs, r2)
 
 public export
-decodeList : (List Bits8 -> Either String (a, List Bits8)) -> List Bits8 -> Either String (List a, List Bits8)
+decodeList : (List Bits8 -> Either WireError (a, List Bits8)) ->
+             List Bits8 -> Either WireError (List a, List Bits8)
 decodeList f bs =
   bindE (decodeNat bs) $ \(n, rest) =>
   decodeListElems f n rest
 
-export
+public export
 encodeString : String -> List Bits8
 encodeString s = encodeList encodeChar (unpack s)
 
-export
-decodeString : List Bits8 -> Either String (String, List Bits8)
+public export
+decodeString : List Bits8 -> Either WireError (String, List Bits8)
 decodeString bs =
   bindE (decodeList decodeChar bs) $ \(cs, rest) =>
   Right (pack cs, rest)
@@ -246,9 +442,9 @@ encodePair : (a -> List Bits8) -> (b -> List Bits8) -> (a, b) -> List Bits8
 encodePair fa fb (x, y) = fa x ++ fb y
 
 public export
-decodePair : (List Bits8 -> Either String (a, List Bits8)) ->
-             (List Bits8 -> Either String (b, List Bits8)) ->
-             List Bits8 -> Either String ((a, b), List Bits8)
+decodePair : (List Bits8 -> Either e (a, List Bits8)) ->
+             (List Bits8 -> Either e (b, List Bits8)) ->
+             List Bits8 -> Either e ((a, b), List Bits8)
 decodePair fa fb bs =
   bindE (fa bs) $ \(x, bs1) =>
   bindE (fb bs1) $ \(y, bs2) =>
@@ -260,127 +456,222 @@ encodeMaybe _ Nothing  = [0]
 encodeMaybe f (Just x) = 1 :: f x
 
 public export
-decodeMaybe : (List Bits8 -> Either String (a, List Bits8)) -> List Bits8 -> Either String (Maybe a, List Bits8)
-decodeMaybe _ (0 :: bs) = Right (Nothing, bs)
-decodeMaybe f (1 :: bs) =
-  bindE (f bs) $ \(x, rest) =>
-  Right (Just x, rest)
-decodeMaybe _ _ = Left "invalid maybe tag"
+decodeMaybe : (List Bits8 -> Either WireError (a, List Bits8)) ->
+              List Bits8 -> Either WireError (Maybe a, List Bits8)
+decodeMaybe _ [] = Left ErrEOF
+decodeMaybe f (b :: bs) =
+  case decEq b 0 of
+    Yes _ => Right (Nothing, bs)
+    No  _ => case decEq b 1 of
+      Yes _ => bindE (f bs) $ \(x, rest) => Right (Just x, rest)
+      No  _ => Left (ErrInvalidTag TagMaybe b)
 
 -- Enum wire codecs (single-source via `UOp.Bits`, `UOp.ExtSym`, `UOp.Op`)
 
 public export
-decodeTag : String -> (Bits8 -> Maybe a) -> List Bits8 -> Either String (a, List Bits8)
-decodeTag nm f bs =
+decodeTag : TagKind -> (Bits8 -> Maybe a) -> List Bits8 -> Either WireError (a, List Bits8)
+decodeTag k f bs =
   bindE (decodeByte bs) $ \(b, rest) =>
   case f b of
-    Nothing => Left ("invalid " ++ nm ++ " code " ++ show b)
+    Nothing => Left (ErrInvalidTag k b)
     Just x  => Right (x, rest)
+
+||| Canonical single-byte wire tags for the 26 closed `Ty` constructors.
+public export
+data TyTag
+  = TyTUnit | TyTBool | TyTInt | TyTF64 | TyTChar | TyTBig | TyTStr | TyTBuilder
+  | TyTSum | TyTProd | TyTArray | TyTLArray | TyTBuffer | TyTIORef | TyTIOArray
+  | TyTClosure | TyTMemo | TyTHolePtr | TyTReuseTok | TyTF32 | TyTF16 | TyTBF16
+  | TyTF8E4M3 | TyTF8E5M2 | TyTPacked4 | TyTVec
+
+public export
+tyTagCode : TyTag -> Bits8
+tyTagCode TyTUnit     = 0
+tyTagCode TyTBool     = 1
+tyTagCode TyTInt      = 2
+tyTagCode TyTF64      = 3
+tyTagCode TyTChar     = 4
+tyTagCode TyTBig      = 5
+tyTagCode TyTStr      = 6
+tyTagCode TyTBuilder  = 7
+tyTagCode TyTSum      = 9
+tyTagCode TyTProd     = 10
+tyTagCode TyTArray    = 11
+tyTagCode TyTLArray   = 12
+tyTagCode TyTBuffer   = 13
+tyTagCode TyTIORef    = 14
+tyTagCode TyTIOArray  = 15
+tyTagCode TyTClosure  = 16
+tyTagCode TyTMemo     = 17
+tyTagCode TyTHolePtr  = 18
+tyTagCode TyTReuseTok = 19
+tyTagCode TyTF32      = 21
+tyTagCode TyTF16      = 22
+tyTagCode TyTBF16     = 23
+tyTagCode TyTF8E4M3   = 24
+tyTagCode TyTF8E5M2   = 25
+tyTagCode TyTPacked4  = 26
+tyTagCode TyTVec      = 27
+
+public export
+allTyTags : List TyTag
+allTyTags =
+  [ TyTUnit, TyTBool, TyTInt, TyTF64, TyTChar, TyTBig, TyTStr, TyTBuilder
+  , TyTSum, TyTProd, TyTArray, TyTLArray, TyTBuffer, TyTIORef, TyTIOArray
+  , TyTClosure, TyTMemo, TyTHolePtr, TyTReuseTok, TyTF32, TyTF16, TyTBF16
+  , TyTF8E4M3, TyTF8E5M2, TyTPacked4, TyTVec
+  ]
+
+public export
+tyTagFromCode : Bits8 -> Maybe TyTag
+tyTagFromCode = decodeCodeTable tyTagCode allTyTags
+
+public export
+0 tyTagFromCodeCanon : (b : Bits8) -> (k : TyTag) -> tyTagFromCode b = Just k -> tyTagCode k = b
+tyTagFromCodeCanon = decodeCodeTableCanon tyTagCode allTyTags
+
+public export
+packed4Decode : Bits8 -> Maybe Packed4Kind
+packed4Decode = decodeCodeTable packed4Code [P4E2M1, P4S4, P4U4]
+
+public export
+0 packed4DecodeCanon : (b : Bits8) -> (k : Packed4Kind) -> packed4Decode b = Just k -> packed4Code k = b
+packed4DecodeCanon = decodeCodeTableCanon packed4Code [P4E2M1, P4S4, P4U4]
+
+public export
+ownershipDecode : Bits8 -> Maybe OwnershipMode
+ownershipDecode = decodeCodeTable ownershipCode [Borrow, Owned, Unique]
+
+public export
+0 ownershipDecodeCanon : (b : Bits8) -> (m : OwnershipMode) -> ownershipDecode b = Just m -> ownershipCode m = b
+ownershipDecodeCanon = decodeCodeTableCanon ownershipCode [Borrow, Owned, Unique]
+
+||| Linear-time difference-list `Ty` encoder (exhaustive over all 26 constructors).
+public export
+encodeTyOnto : Ty -> List Bits8 -> List Bits8
+public export
+encodeTyElemsOnto : List Ty -> List Bits8 -> List Bits8
+
+encodeTyOnto TUnit         acc = tyTagCode TyTUnit :: acc
+encodeTyOnto TBool         acc = tyTagCode TyTBool :: acc
+encodeTyOnto (TInt w s)    acc = tyTagCode TyTInt :: widthCode w :: signedCode s :: acc
+encodeTyOnto TF64          acc = tyTagCode TyTF64 :: acc
+encodeTyOnto TChar         acc = tyTagCode TyTChar :: acc
+encodeTyOnto TBig          acc = tyTagCode TyTBig :: acc
+encodeTyOnto TStr          acc = tyTagCode TyTStr :: acc
+encodeTyOnto TBuilder      acc = tyTagCode TyTBuilder :: acc
+encodeTyOnto (TSum k)      acc = tyTagCode TyTSum :: encodeNat k ++ acc
+encodeTyOnto (TProd xs)    acc = tyTagCode TyTProd :: encodeNat (length xs) ++ encodeTyElemsOnto xs acc
+encodeTyOnto (TArray r a)  acc = tyTagCode TyTArray :: encodeNat r ++ encodeTyOnto a acc
+encodeTyOnto (TLArray r a) acc = tyTagCode TyTLArray :: encodeNat r ++ encodeTyOnto a acc
+encodeTyOnto TBuffer       acc = tyTagCode TyTBuffer :: acc
+encodeTyOnto (TIORef a)    acc = tyTagCode TyTIORef :: encodeTyOnto a acc
+encodeTyOnto (TIOArray a)  acc = tyTagCode TyTIOArray :: encodeTyOnto a acc
+encodeTyOnto (TClosure k)  acc = tyTagCode TyTClosure :: encodeNat k ++ acc
+encodeTyOnto (TMemo a)     acc = tyTagCode TyTMemo :: encodeTyOnto a acc
+encodeTyOnto (THolePtr a)  acc = tyTagCode TyTHolePtr :: encodeTyOnto a acc
+encodeTyOnto TReuseTok     acc = tyTagCode TyTReuseTok :: acc
+encodeTyOnto TF32          acc = tyTagCode TyTF32 :: acc
+encodeTyOnto TF16          acc = tyTagCode TyTF16 :: acc
+encodeTyOnto TBF16         acc = tyTagCode TyTBF16 :: acc
+encodeTyOnto TF8E4M3       acc = tyTagCode TyTF8E4M3 :: acc
+encodeTyOnto TF8E5M2       acc = tyTagCode TyTF8E5M2 :: acc
+encodeTyOnto (TPacked4 k)  acc = tyTagCode TyTPacked4 :: packed4Code k :: acc
+encodeTyOnto (TVec n a)    acc = tyTagCode TyTVec :: encodeNat n ++ encodeTyOnto a acc
+
+encodeTyElemsOnto []        acc = acc
+encodeTyElemsOnto (t :: ts) acc = encodeTyOnto t (encodeTyElemsOnto ts acc)
 
 public export
 encodeTy : Ty -> List Bits8
+encodeTy t = encodeTyOnto t []
+
 public export
 encodeTyElems : List Ty -> List Bits8
-
-encodeTy t@(TInt w s) = cast (tyTag t) :: [widthCode w, signedCode s]
-encodeTy t@(TSum k) = cast (tyTag t) :: encodeNat k
-encodeTy t@(TProd xs) = cast (tyTag t) :: encodeNat (length xs) ++ encodeTyElems xs
-encodeTy t@(TArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
-encodeTy t@(TLArray r a) = cast (tyTag t) :: encodeNat r ++ encodeTy a
-encodeTy t@(TIORef a) = cast (tyTag t) :: encodeTy a
-encodeTy t@(TIOArray a) = cast (tyTag t) :: encodeTy a
-encodeTy t@(TClosure k) = cast (tyTag t) :: encodeNat k
-encodeTy t@(TMemo a) = cast (tyTag t) :: encodeTy a
-encodeTy t@(THolePtr a) = cast (tyTag t) :: encodeTy a
-encodeTy t@(TPacked4 k) = cast (tyTag t) :: [packed4Code k]
-encodeTy t@(TVec n a) = cast (tyTag t) :: encodeNat n ++ encodeTy a
-encodeTy t = [cast (tyTag t)]
-
-encodeTyElems []        = []
-encodeTyElems (t :: ts) = encodeTy t ++ encodeTyElems ts
+encodeTyElems ts = encodeTyElemsOnto ts []
 
 ||| Fuel-free well-founded `Ty` decoder consuming strictly >= 1 byte per `Ty`.
 ||| Both `SizeAccessible` and `Subset`'s proof are quantity-0 (erased at runtime),
 ||| so decoding a `Ty` is O(|encoded Ty|) without ever scanning the remaining stream.
 public export
 decodeTyAcc : (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
-              Either String (Ty, Subset (List Bits8) (\r => LT (length r) (length bs)))
+              Either WireError (Ty, Subset (List Bits8) (\r => LT (length r) (length bs)))
 public export
 decodeTyListAcc : (n : Nat) -> (bs : List Bits8) -> (0 _ : SizeAccessible bs) ->
-                  Either String (List Ty, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+                  Either WireError (List Ty, Subset (List Bits8) (\r => LTE (length r) (length bs)))
 
-decodeTyAcc [] _ = Left "unexpected EOF reading byte"
+decodeTyAcc [] _ = Left ErrEOF
 decodeTyAcc (tag :: rest) (Access rec) =
-  case tag of
-    0 => Right (TUnit, Element rest (LTESucc reflexive))
-    1 => Right (TBool, Element rest (LTESucc reflexive))
-    2 =>
+  case tyTagFromCode tag of
+    Nothing => Left (ErrInvalidTag TagTy tag)
+    Just TyTUnit => Right (TUnit, Element rest (LTESucc reflexive))
+    Just TyTBool => Right (TBool, Element rest (LTESucc reflexive))
+    Just TyTInt =>
       case rest of
-        [] => Left "unexpected EOF reading byte"
+        [] => Left ErrEOF
         (b1 :: r1) =>
           case widthFromCode b1 of
-            Nothing => Left ("invalid width code " ++ show b1)
+            Nothing => Left (ErrInvalidTag TagWidth b1)
             Just w =>
               case r1 of
-                [] => Left "unexpected EOF reading byte"
+                [] => Left ErrEOF
                 (b2 :: r2) =>
                   case signedFromCode b2 of
-                    Nothing => Left ("invalid signed code " ++ show b2)
+                    Nothing => Left (ErrInvalidTag TagSigned b2)
                     Just s => Right (TInt w s, Element r2 (LTESucc (lteSuccRight (lteSuccRight reflexive))))
-    3 => Right (TF64, Element rest (LTESucc reflexive))
-    4 => Right (TChar, Element rest (LTESucc reflexive))
-    5 => Right (TBig, Element rest (LTESucc reflexive))
-    6 => Right (TStr, Element rest (LTESucc reflexive))
-    7 => Right (TBuilder, Element rest (LTESucc reflexive))
-    9 =>
+    Just TyTF64     => Right (TF64, Element rest (LTESucc reflexive))
+    Just TyTChar    => Right (TChar, Element rest (LTESucc reflexive))
+    Just TyTBig     => Right (TBig, Element rest (LTESucc reflexive))
+    Just TyTStr     => Right (TStr, Element rest (LTESucc reflexive))
+    Just TyTBuilder => Right (TBuilder, Element rest (LTESucc reflexive))
+    Just TyTSum =>
       bindE (decodeNatBound rest) $ \(sid, Element r1 q) =>
       Right (TSum sid, Element r1 (LTESucc q))
-    10 =>
+    Just TyTProd =>
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
       bindE (decodeTyListAcc n r1 (rec r1 (LTESucc q))) $ \(ts, Element r2 q2) =>
       Right (TProd ts, Element r2 (LTESucc (transitive q2 q)))
-    11 =>
+    Just TyTArray =>
       bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
       bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
       Right (TArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
-    12 =>
+    Just TyTLArray =>
       bindE (decodeNatBound rest) $ \(rk, Element r1 q) =>
       bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
       Right (TLArray rk el, Element r2 (transitive p2 (lteSuccRight q)))
-    13 => Right (TBuffer, Element rest (LTESucc reflexive))
-    14 =>
+    Just TyTBuffer => Right (TBuffer, Element rest (LTESucc reflexive))
+    Just TyTIORef =>
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (TIORef el, Element r1 (lteSuccRight p1))
-    15 =>
+    Just TyTIOArray =>
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (TIOArray el, Element r1 (lteSuccRight p1))
-    16 =>
+    Just TyTClosure =>
       bindE (decodeNatBound rest) $ \(cid, Element r1 q) =>
       Right (TClosure cid, Element r1 (LTESucc q))
-    17 =>
+    Just TyTMemo =>
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (TMemo el, Element r1 (lteSuccRight p1))
-    18 =>
+    Just TyTHolePtr =>
       bindE (decodeTyAcc rest (rec rest (LTESucc reflexive))) $ \(el, Element r1 p1) =>
       Right (THolePtr el, Element r1 (lteSuccRight p1))
-    19 => Right (TReuseTok, Element rest (LTESucc reflexive))
-    21 => Right (TF32, Element rest (LTESucc reflexive))
-    22 => Right (TF16, Element rest (LTESucc reflexive))
-    23 => Right (TBF16, Element rest (LTESucc reflexive))
-    24 => Right (TF8E4M3, Element rest (LTESucc reflexive))
-    25 => Right (TF8E5M2, Element rest (LTESucc reflexive))
-    26 =>
+    Just TyTReuseTok => Right (TReuseTok, Element rest (LTESucc reflexive))
+    Just TyTF32      => Right (TF32, Element rest (LTESucc reflexive))
+    Just TyTF16      => Right (TF16, Element rest (LTESucc reflexive))
+    Just TyTBF16     => Right (TBF16, Element rest (LTESucc reflexive))
+    Just TyTF8E4M3   => Right (TF8E4M3, Element rest (LTESucc reflexive))
+    Just TyTF8E5M2   => Right (TF8E5M2, Element rest (LTESucc reflexive))
+    Just TyTPacked4 =>
       case rest of
-        [] => Left "unexpected EOF reading byte"
+        [] => Left ErrEOF
         (b1 :: r1) =>
-          case packed4FromCode b1 of
-            Nothing => Left ("invalid packed4 code " ++ show b1)
+          case packed4Decode b1 of
+            Nothing => Left (ErrInvalidTag TagPacked4 b1)
             Just k  => Right (TPacked4 k, Element r1 (LTESucc (lteSuccRight reflexive)))
-    27 =>
+    Just TyTVec =>
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
       bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
       Right (TVec n el, Element r2 (transitive p2 (lteSuccRight q)))
-    _  => Left ("unknown Ty tag " ++ show tag)
 
 decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
 decodeTyListAcc (S n) bs (Access rec) =
@@ -389,7 +680,7 @@ decodeTyListAcc (S n) bs (Access rec) =
   Right (t :: ts, Element r2 (transitive q2 (lteSuccLeft p1)))
 
 public export
-decodeTy : List Bits8 -> Either String (Ty, List Bits8)
+decodeTy : List Bits8 -> Either WireError (Ty, List Bits8)
 decodeTy bs =
   bindE (decodeTyAcc bs (sizeAccessible bs)) $ \(t, Element r _) =>
   Right (t, r)
@@ -401,7 +692,7 @@ encodeLoc : Loc -> List Bits8
 encodeLoc l = encodeString l.file ++ encodeNat l.line ++ encodeNat l.col
 
 public export
-decodeLoc : List Bits8 -> Either String (Loc, List Bits8)
+decodeLoc : List Bits8 -> Either WireError (Loc, List Bits8)
 decodeLoc bs =
   bindE (decodeString bs) $ \(f, r1) =>
   bindE (decodeNat r1) $ \(ln, r2) =>
@@ -409,37 +700,68 @@ decodeLoc bs =
   Right (MkLoc f ln cl, r3)
 
 public export
-encodeConst : ConstVal -> List Bits8
-encodeConst CUnit         = [0]
-encodeConst (CBool b)     = 1 :: encodeBool b
-encodeConst (CBits w s n) = 2 :: widthCode w :: signedCode s :: encodeInteger n
-encodeConst (CF64 bits)   = 3 :: encodeBits64LE bits
-encodeConst (CChar c)     = 4 :: encodeChar c
-encodeConst (CBig n)      = 5 :: encodeInteger n
-encodeConst (CStr s)      = 6 :: encodeString s
-encodeConst (CAtom s c)   = 7 :: encodeNat s ++ encodeNat c
+data ConstTag = CTUnit | CTBool | CTBits | CTF64 | CTChar | CTBig | CTStr | CTAtom
 
 public export
-decodeConst : List Bits8 -> Either String (ConstVal, List Bits8)
+constTagCode : ConstTag -> Bits8
+constTagCode CTUnit = 0
+constTagCode CTBool = 1
+constTagCode CTBits = 2
+constTagCode CTF64  = 3
+constTagCode CTChar = 4
+constTagCode CTBig  = 5
+constTagCode CTStr  = 6
+constTagCode CTAtom = 7
+
+public export
+allConstTags : List ConstTag
+allConstTags = [CTUnit, CTBool, CTBits, CTF64, CTChar, CTBig, CTStr, CTAtom]
+
+public export
+constTagFromCode : Bits8 -> Maybe ConstTag
+constTagFromCode = decodeCodeTable constTagCode allConstTags
+
+public export
+0 constTagFromCodeCanon : (b : Bits8) -> (k : ConstTag) -> constTagFromCode b = Just k -> constTagCode k = b
+constTagFromCodeCanon = decodeCodeTableCanon constTagCode allConstTags
+
+public export
+encodeConst : ConstVal -> List Bits8
+encodeConst CUnit         = [constTagCode CTUnit]
+encodeConst (CBool b)     = constTagCode CTBool :: encodeBool b
+encodeConst (CBits w s n) = constTagCode CTBits :: widthCode w :: signedCode s :: encodeInteger (maskBits w n)
+encodeConst (CF64 bits)   = constTagCode CTF64  :: encodeBits64LE bits
+encodeConst (CChar c)     = constTagCode CTChar :: encodeChar c
+encodeConst (CBig n)      = constTagCode CTBig  :: encodeInteger n
+encodeConst (CStr s)      = constTagCode CTStr  :: encodeString s
+encodeConst (CAtom s c)   = constTagCode CTAtom :: encodeNat s ++ encodeNat c
+
+public export
+checkCanonBitsDec : (w : Width) -> Signedness -> (n : Integer) -> List Bits8 ->
+                    Dec (n = maskBits w n) -> Either WireError (ConstVal, List Bits8)
+checkCanonBitsDec w s n rest (Yes _) = Right (CBits w s n, rest)
+checkCanonBitsDec w s n _    (No  _) = Left (ErrNonCanonicalBits w n)
+
+public export
+decodeConst : List Bits8 -> Either WireError (ConstVal, List Bits8)
 decodeConst bs =
-  bindE (decodeByte bs) $ \(tag, rest) =>
+  bindE (decodeTag TagConst constTagFromCode bs) $ \(tag, rest) =>
   case tag of
-    0 => Right (CUnit, rest)
-    1 => bindE (decodeBool rest) $ \(b, r1) => Right (CBool b, r1)
-    2 =>
-      bindE (decodeTag "width" widthFromCode rest) $ \(w, r1) =>
-      bindE (decodeTag "signed" signedFromCode r1) $ \(s, r2) =>
+    CTUnit => Right (CUnit, rest)
+    CTBool => bindE (decodeBool rest) $ \(b, r1) => Right (CBool b, r1)
+    CTBits =>
+      bindE (decodeTag TagWidth widthFromCode rest) $ \(w, r1) =>
+      bindE (decodeTag TagSigned signedFromCode r1) $ \(s, r2) =>
       bindE (decodeInteger r2) $ \(n, r3) =>
-      Right (CBits w s n, r3)
-    3 => bindE (decodeBits64LE rest) $ \(bits, r1) => Right (CF64 bits, r1)
-    4 => bindE (decodeChar rest) $ \(c, r1) => Right (CChar c, r1)
-    5 => bindE (decodeInteger rest) $ \(n, r1) => Right (CBig n, r1)
-    6 => bindE (decodeString rest) $ \(s, r1) => Right (CStr s, r1)
-    7 =>
+      checkCanonBitsDec w s n r3 (decEq n (maskBits w n))
+    CTF64  => bindE (decodeBits64LE rest) $ \(bits, r1) => Right (CF64 bits, r1)
+    CTChar => bindE (decodeChar rest) $ \(c, r1) => Right (CChar c, r1)
+    CTBig  => bindE (decodeInteger rest) $ \(n, r1) => Right (CBig n, r1)
+    CTStr  => bindE (decodeString rest) $ \(s, r1) => Right (CStr s, r1)
+    CTAtom =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       Right (CAtom s c, r2)
-    _ => Left ("unknown ConstVal tag " ++ show tag)
 
 public export
 encodeHoleKind : HoleKind -> List Bits8
@@ -449,15 +771,18 @@ encodeHoleKind HoleFill      = [2]
 encodeHoleKind HoleTake      = [3]
 
 public export
-decodeHoleKind : List Bits8 -> Either String (HoleKind, List Bits8)
+decodeHoleKind : List Bits8 -> Either WireError (HoleKind, List Bits8)
 decodeHoleKind bs =
   bindE (decodeByte bs) $ \(tag, rest) =>
-  case tag of
-    0 => Right (HoleRoot, rest)
-    1 => bindE (decodeNat rest) $ \(i, r1) => Right (HoleField i, r1)
-    2 => Right (HoleFill, rest)
-    3 => Right (HoleTake, rest)
-    _ => Left ("unknown HoleKind tag " ++ show tag)
+  case decEq tag 0 of
+    Yes _ => Right (HoleRoot, rest)
+    No  _ => case decEq tag 1 of
+      Yes _ => bindE (decodeNat rest) $ \(i, r1) => Right (HoleField i, r1)
+      No  _ => case decEq tag 2 of
+        Yes _ => Right (HoleFill, rest)
+        No  _ => case decEq tag 3 of
+          Yes _ => Right (HoleTake, rest)
+          No  _ => Left (ErrInvalidTag TagHoleKind tag)
 
 public export
 encodeFormation : Formation -> List Bits8
@@ -466,17 +791,22 @@ encodeFormation StaticCell = [1]
 encodeFormation (OpenFields m _) = 2 :: encodeBits64LE m
 
 public export
-openFormation : Bits64 -> List Bits8 -> Either String (Formation, List Bits8)
+openFormation : Bits64 -> List Bits8 -> Either WireError (Formation, List Bits8)
 openFormation m rest with (m == 0) proof empty
-  _ | True = Left "empty field mask"
+  _ | True = Left ErrEmptyFieldMask
   _ | False = Right (OpenFields m empty, rest)
 
 public export
-decodeFormation : List Bits8 -> Either String (Formation, List Bits8)
-decodeFormation (0 :: bs) = Right (FreshCell, bs)
-decodeFormation (1 :: bs) = Right (StaticCell, bs)
-decodeFormation (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest
-decodeFormation _ = Left "invalid constructor formation"
+decodeFormation : List Bits8 -> Either WireError (Formation, List Bits8)
+decodeFormation [] = Left ErrEOF
+decodeFormation (b :: bs) =
+  case decEq b 0 of
+    Yes _ => Right (FreshCell, bs)
+    No  _ => case decEq b 1 of
+      Yes _ => Right (StaticCell, bs)
+      No  _ => case decEq b 2 of
+        Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => openFormation m rest
+        No  _ => Left (ErrInvalidTag TagFormation b)
 
 public export
 encodeReusePlan : ReusePlan -> List Bits8
@@ -485,11 +815,16 @@ encodeReusePlan RetagCell = [1]
 encodeReusePlan (SameCtor m) = 2 :: encodeBits64LE m
 
 public export
-decodeReusePlan : List Bits8 -> Either String (ReusePlan, List Bits8)
-decodeReusePlan (0 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (TryReuse m, rest)
-decodeReusePlan (1 :: bs) = Right (RetagCell, bs)
-decodeReusePlan (2 :: bs) = bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
-decodeReusePlan _ = Left "invalid reuse plan"
+decodeReusePlan : List Bits8 -> Either WireError (ReusePlan, List Bits8)
+decodeReusePlan [] = Left ErrEOF
+decodeReusePlan (b :: bs) =
+  case decEq b 0 of
+    Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => Right (TryReuse m, rest)
+    No  _ => case decEq b 1 of
+      Yes _ => Right (RetagCell, bs)
+      No  _ => case decEq b 2 of
+        Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
+        No  _ => Left (ErrInvalidTag TagReusePlan b)
 
 public export
 fpCode : FpContract -> Bits8
@@ -498,11 +833,33 @@ fpCode (MkFpContract a b c d e) =
   (if d then 8 else 0) .|. (if e then 16 else 0)
 
 public export
+allFpContracts : List FpContract
+allFpContracts =
+  [ MkFpContract False False False False False, MkFpContract False False False False True
+  , MkFpContract False False False True  False, MkFpContract False False False True  True
+  , MkFpContract False False True  False False, MkFpContract False False True  False True
+  , MkFpContract False False True  True  False, MkFpContract False False True  True  True
+  , MkFpContract False True  False False False, MkFpContract False True  False False True
+  , MkFpContract False True  False True  False, MkFpContract False True  False True  True
+  , MkFpContract False True  True  False False, MkFpContract False True  True  False True
+  , MkFpContract False True  True  True  False, MkFpContract False True  True  True  True
+  , MkFpContract True  False False False False, MkFpContract True  False False False True
+  , MkFpContract True  False False True  False, MkFpContract True  False False True  True
+  , MkFpContract True  False True  False False, MkFpContract True  False True  False True
+  , MkFpContract True  False True  True  False, MkFpContract True  False True  True  True
+  , MkFpContract True  True  False False False, MkFpContract True  True  False False True
+  , MkFpContract True  True  False True  False, MkFpContract True  True  False True  True
+  , MkFpContract True  True  True  False False, MkFpContract True  True  True  False True
+  , MkFpContract True  True  True  True  False, MkFpContract True  True  True  True  True
+  ]
+
+public export
 fpFromCode : Bits8 -> Maybe FpContract
-fpFromCode b =
-  if b < 32 then Just (MkFpContract ((b .&. 1) /= 0) ((b .&. 2) /= 0)
-                                    ((b .&. 4) /= 0) ((b .&. 8) /= 0) ((b .&. 16) /= 0))
-            else Nothing
+fpFromCode = decodeCodeTable fpCode allFpContracts
+
+public export
+0 fpFromCodeCanon : (b : Bits8) -> (fp : FpContract) -> fpFromCode b = Just fp -> fpCode fp = b
+fpFromCodeCanon = decodeCodeTableCanon fpCode allFpContracts
 
 public export
 encodeFields : Instruction -> List Bits8
@@ -522,8 +879,8 @@ encodeFields (InstGuard g c l)      = guardKindCode g :: crashCauseCode c :: enc
 encodeFields (InstCrash c l)        = crashCauseCode c :: encodeLoc l
 encodeFields (InstCall nm)          = encodeString nm
 encodeFields (InstTailCall nm)      = encodeString nm
-encodeFields (InstExtCall (BuiltinCall s)) = encodeNat (S (symId s))
-encodeFields (InstExtCall (RustCall key)) = encodeNat Z ++ encodeString key
+encodeFields (InstExtCall (RustCall key))  = 0 :: encodeString key
+encodeFields (InstExtCall (BuiltinCall s)) = [1, symCode s]
 encodeFields (InstJump r)           = encodeNat r
 encodeFields (InstSwitch arms d)    = encodeList (encodePair encodeInteger encodeNat) arms ++ encodeNat d
 encodeFields (InstCon s c m)        = encodeNat s ++ encodeNat c ++ encodeFormation m
@@ -548,7 +905,7 @@ encodeFields (InstExchange sc ch)     = [memScopeCode sc, cacheHintCode ch]
 encodeFields (InstShuffle sm)       = [shuffleModeCode sm]
 
 public export
-decodeFields : Op -> List Bits8 -> Either String (Instruction, List Bits8)
+decodeFields : Op -> List Bits8 -> Either WireError (Instruction, List Bits8)
 decodeFields op rest = case op of
     OpWhere => Right (InstWhere, rest)
     OpTag => Right (InstTag, rest)
@@ -556,33 +913,40 @@ decodeFields op rest = case op of
     OpArrayIndex => Right (InstArrayIndex, rest)
     OpDup => Right (InstDup, rest)
     OpIsUnique => Right (InstIsUnique, rest)
-    OpReset => case rest of
-      0 :: r => Right (InstReset ReleaseFields, r)
-      1 :: r => bindE (decodeNat r) $ \(s, r1) =>
-                bindE (decodeNat r1) $ \(c, r2) =>
-                Right (InstReset (TakeFields s c), r2)
-      _ => Left "invalid reset disposition"
+    OpReset =>
+      bindE (decodeByte rest) $ \(tag, r) =>
+      case decEq tag 0 of
+        Yes _ => Right (InstReset ReleaseFields, r)
+        No  _ => case decEq tag 1 of
+          Yes _ => bindE (decodeNat r) $ \(s, r1) =>
+                   bindE (decodeNat r1) $ \(c, r2) =>
+                   Right (InstReset (TakeFields s c), r2)
+          No  _ => Left (ErrInvalidTag TagResetMode tag)
     OpReturn => Right (InstReturn, rest)
     OpConst => bindE (decodeConst rest) $ \(c, r1) => Right (InstConst c, r1)
-    OpAlu => bindE (decodeAluOp rest) $ \(a, r1) => Right (InstAlu a, r1)
-    OpCast => bindE (decodeTag "cast" castOpFromCode rest) $ \(c, r1) => Right (InstCast c, r1)
+    OpAlu => case decodeAluOp rest of
+      Right (a, r1) => Right (InstAlu a, r1)
+      Left err      => Left (ErrAlu err)
+    OpCast => bindE (decodeTag TagCast castOpFromCode rest) $ \(c, r1) => Right (InstCast c, r1)
     OpGuard =>
-      bindE (decodeTag "guard" guardKindFromCode rest) $ \(g, r1) =>
-      bindE (decodeTag "crash" crashCauseFromCode r1) $ \(c, r2) =>
+      bindE (decodeTag TagGuard guardKindFromCode rest) $ \(g, r1) =>
+      bindE (decodeTag TagCrash crashCauseFromCode r1) $ \(c, r2) =>
       bindE (decodeLoc r2) $ \(l, r3) =>
       Right (InstGuard g c l, r3)
     OpCrash =>
-      bindE (decodeTag "crash" crashCauseFromCode rest) $ \(c, r1) =>
+      bindE (decodeTag TagCrash crashCauseFromCode rest) $ \(c, r1) =>
       bindE (decodeLoc r1) $ \(l, r2) =>
       Right (InstCrash c l, r2)
     OpCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstCall nm, r1)
     OpTailCall => bindE (decodeString rest) $ \(nm, r1) => Right (InstTailCall nm, r1)
-    OpExtCall => bindE (decodeNat rest) $ \(tag, r1) =>
-      case tag of
-        Z => bindE (decodeString r1) $ \(key, r2) => Right (InstExtCall (RustCall key), r2)
-        S i => case symFromId i of
-          Nothing => Left ("unknown runtime primitive #" ++ show i)
-          Just s => Right (InstExtCall (BuiltinCall s), r1)
+    OpExtCall =>
+      bindE (decodeByte rest) $ \(tag, r1) =>
+      case decEq tag 0 of
+        Yes _ => bindE (decodeString r1) $ \(key, r2) => Right (InstExtCall (RustCall key), r2)
+        No  _ => case decEq tag 1 of
+          Yes _ => bindE (decodeTag TagBuiltinSym symFromCode r1) $ \(s, r2) =>
+                   Right (InstExtCall (BuiltinCall s), r2)
+          No  _ => Left (ErrInvalidTag TagExtTarget tag)
     OpJump => bindE (decodeNat rest) $ \(r, r1) => Right (InstJump r, r1)
     OpSwitch =>
       bindE (decodeList (decodePair decodeInteger decodeNat) rest) $ \(arms, r1) =>
@@ -604,22 +968,22 @@ decodeFields op rest = case op of
     OpArrayBuild => bindE (decodeNat rest) $ \(rk, r1) => bindE (decodeNat r1) $ \(r, r2) => Right (InstArrayBuild rk r, r2)
     OpArrayView => bindE (decodeNat rest) $ \(rk, r1) => Right (InstArrayView rk, r1)
     OpRange =>
-      bindE (decodeTag "axis" axisKindFromCode rest) $ \(ax, r1) =>
+      bindE (decodeTag TagAxis axisKindFromCode rest) $ \(ax, r1) =>
       bindE (decodeNat r1) $ \(r, r2) =>
       Right (InstRange ax r, r2)
     OpReduce =>
-      bindE (decodeTag "acop" acOpFromCode rest) $ \(ac, r1) =>
-      bindE (decodeTag "reduction arithmetic" fpFromCode r1) $ \(fp, more) =>
+      bindE (decodeTag TagAcOp acOpFromCode rest) $ \(ac, r1) =>
+      bindE (decodeTag TagFpContract fpFromCode r1) $ \(fp, more) =>
       bindE (decodeTy more) $ \(t, tail) =>
       bindE (decodeNat tail) $ \(r, r2) =>
       case scalarStep ac t of
         Just step => Right (InstReduce step fp r, r2)
-        Nothing => Left "invalid reduction combiner for accumulator"
-    OpAlloc => bindE (decodeTag "alloc" allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
+        Nothing   => Left (ErrInvalidReductionStep ac t)
+    OpAlloc => bindE (decodeTag TagAlloc allocKindFromCode rest) $ \(ak, r1) => Right (InstAlloc ak, r1)
     OpLoad => Right (InstLoad, rest)
     OpStore => Right (InstStore, rest)
     OpArrayUpdate => bindE (decodeNat rest) $ \(r, r1) => Right (InstArrayUpdate r, r1)
-    OpDrop => bindE (decodeTag "drop" dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
+    OpDrop => bindE (decodeTag TagDrop dropKindFromCode rest) $ \(dk, r1) => Right (InstDrop dk, r1)
     OpReuse =>
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
@@ -627,15 +991,15 @@ decodeFields op rest = case op of
       Right (InstReuse s c m, r3)
     OpHole => bindE (decodeHoleKind rest) $ \(hk, r1) => Right (InstHole hk, r1)
     OpFrameOp =>
-      bindE (decodeTag "frame" frameKindFromCode rest) $ \(fk, r1) =>
+      bindE (decodeTag TagFrame frameKindFromCode rest) $ \(fk, r1) =>
       bindE (decodeNat r1) $ \(n, r2) =>
       Right (InstFrameOp fk n, r2)
-    OpBarrier => bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) => Right (InstBarrier sc, r1)
+    OpBarrier => bindE (decodeTag TagMemScope memScopeFromCode rest) $ \(sc, r1) => Right (InstBarrier sc, r1)
     OpExchange =>
-      bindE (decodeTag "scope" memScopeFromCode rest) $ \(sc, r1) =>
-      bindE (decodeTag "cache" cacheHintFromCode r1) $ \(ch, r2) =>
+      bindE (decodeTag TagMemScope memScopeFromCode rest) $ \(sc, r1) =>
+      bindE (decodeTag TagCacheHint cacheHintFromCode r1) $ \(ch, r2) =>
       Right (InstExchange sc ch, r2)
-    OpShuffle => bindE (decodeTag "shuffle" shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
+    OpShuffle => bindE (decodeTag TagShuffle shuffleModeFromCode rest) $ \(sm, r1) => Right (InstShuffle sm, r1)
 
 -- Decode the payload before deciding if a result annotation exists.
 -- A constructor already names its sum and a reduction carries its step.
@@ -646,7 +1010,7 @@ encodeResult nd = case intrinsicResult nd.instr of
   Nothing => encodeTy nd.ty
 
 public export
-decodeResult : Instruction -> List Bits8 -> Either String (Ty, List Bits8)
+decodeResult : Instruction -> List Bits8 -> Either WireError (Ty, List Bits8)
 decodeResult ins rest = case intrinsicResult ins of
   Just ty => Right (ty, rest)
   Nothing => decodeTy rest
@@ -662,25 +1026,27 @@ encodeNode nd =
   ++ encodeResult nd
 
 public export
-decodeNode : List Bits8 -> Either String (UOpNode, List Bits8)
+decodeNode : List Bits8 -> Either WireError (UOpNode, List Bits8)
 decodeNode bs =
   bindE (decodeNat bs) $ \(nid, r1) =>
-  bindE (decodeTag "op" opFromCode r1) $ \(op, r2) =>
+  bindE (decodeTag TagOp opFromCode r1) $ \(op, r2) =>
   bindE (decodeNat r2) $ \(hm, r3) =>
   bindE (decodeList decodeNat r3) $ \(srcs, r4) =>
   bindE (decodeFields op r4) $ \(ins, r5) =>
   bindE (decodeResult ins r5) $ \(ty, r6) =>
-  bindE (readNode nid ty hm srcs ins) $ \nd => Right (nd, r6)
+  case readNode nid ty hm srcs ins of
+    Left err => Left (ErrNodeRead err)
+    Right nd => Right (nd, r6)
 
 public export
 encodeParameter : (Ty, OwnershipMode) -> List Bits8
 encodeParameter (t, m) = encodeTy t ++ [ownershipCode m]
 
 public export
-decodeParameter : List Bits8 -> Either String ((Ty, OwnershipMode), List Bits8)
+decodeParameter : List Bits8 -> Either WireError ((Ty, OwnershipMode), List Bits8)
 decodeParameter bs =
   bindE (decodeTy bs) $ \(ty, r) =>
-  bindE (decodeTag "ownership" ownershipFromCode r) $ \(mode, rest) =>
+  bindE (decodeTag TagOwnership ownershipDecode r) $ \(mode, rest) =>
   Right ((ty, mode), rest)
 
 public export
@@ -688,7 +1054,7 @@ encodeClosSig : ClosSig -> List Bits8
 encodeClosSig sig = encodeList encodeParameter sig.argParams ++ encodeTy sig.resTy
 
 public export
-decodeClosSig : List Bits8 -> Either String (ClosSig, List Bits8)
+decodeClosSig : List Bits8 -> Either WireError (ClosSig, List Bits8)
 decodeClosSig bs =
   bindE (decodeList decodeParameter bs) $ \(ps, r) =>
   bindE (decodeTy r) $ \(ty, rest) =>
@@ -702,7 +1068,7 @@ encodeBlockArg (MkBlockArg arg ty mode) =
   encodeNat arg ++ encodeParameter (ty, mode)
 
 public export
-decodeBlockArg : List Bits8 -> Either String (BlockArg, List Bits8)
+decodeBlockArg : List Bits8 -> Either WireError (BlockArg, List Bits8)
 decodeBlockArg bs =
   bindE (decodeNat bs) $ \(arg, r1) =>
   bindE (decodeParameter r1) $ \((ty, mode), r2) =>
@@ -720,11 +1086,11 @@ encodeRegion rn =
   ++ encodeNat rn.term
 
 public export
-decodeRegion : List Bits8 -> Either String (RegionNode, List Bits8)
+decodeRegion : List Bits8 -> Either WireError (RegionNode, List Bits8)
 decodeRegion bs =
   bindE (decodeNat bs) $ \(rid, r1) =>
   bindE (decodeMaybe decodeNat r1) $ \(par, r2) =>
-  bindE (decodeTag "rgn_kind" rgnKindFromCode r2) $ \(knd, r3) =>
+  bindE (decodeTag TagRgnKind rgnKindFromCode r2) $ \(knd, r3) =>
   bindE (decodeList decodeBlockArg r3) $ \(args, r4) =>
   bindE (decodeList (decodePair decodeNat decodeNat) r4) $ \(decls, r5) =>
   bindE (decodeList decodeNat r5) $ \(ss, r6) =>
@@ -741,7 +1107,7 @@ encodeFnBody fg =
   ++ encodeList encodeRegion fg.regions
 
 public export
-decodeFnBody : List Bits8 -> Either String (FnGraph, List Bits8)
+decodeFnBody : List Bits8 -> Either WireError (FnGraph, List Bits8)
 decodeFnBody bs =
   bindE (decodeString bs) $ \(nm, r1) =>
   bindE (decodeTy r1) $ \(rt, r2) =>
@@ -755,13 +1121,13 @@ encodeFn : FnGraph -> List Bits8
 encodeFn fg = uirMagic ++ encodeFnBody fg
 
 public export
-decodeFn : List Bits8 -> Either String FnGraph
+decodeFn : List Bits8 -> Either WireError FnGraph
 decodeFn bytes =
-  bindE (readWirePrefix "invalid UIR magic or version" uirMagic bytes) $ \rest =>
+  bindE (readWirePrefix ContainerFn uirMagic bytes) $ \rest =>
   bindE (decodeFnBody rest) $ \(fg, trailing) =>
   case trailing of
     [] => Right fg
-    _  => Left "trailing bytes after FnGraph"
+    _  => Left (ErrTrailingBytes ContainerFn)
 
 ||| Canonical module-level `.uir` binary container (`"UIRM"`) shared
 ||| between `compiler/front/` and `compiler/uop/`.
@@ -774,7 +1140,7 @@ encodeSumDecl : (Nat, List (List Ty)) -> List Bits8
 encodeSumDecl = encodePair encodeNat (encodeList (encodeList encodeTy))
 
 public export
-decodeSumDecl : List Bits8 -> Either String ((Nat, List (List Ty)), List Bits8)
+decodeSumDecl : List Bits8 -> Either WireError ((Nat, List (List Ty)), List Bits8)
 decodeSumDecl = decodePair decodeNat (decodeList (decodeList decodeTy))
 
 ||| Frame the module's function bodies. A buffered writer can emit the
@@ -794,29 +1160,33 @@ encodeModule : UIRModule -> List Bits8
 encodeModule m = encodeModuleHeader m (encodeListElems encodeFnBody m.fns)
 
 public export
-decodeModule : List Bits8 -> Either String UIRModule
+decodeModule : List Bits8 -> Either WireError UIRModule
 decodeModule bytes =
-  bindE (readWirePrefix "invalid UIRM magic or version" uirModMagic bytes) $ \rest =>
+  bindE (readWirePrefix ContainerModule uirModMagic bytes) $ \rest =>
   bindE (decodeString rest) $ \(entry, r1) =>
   bindE (decodeList decodeSumDecl r1) $ \(sums, r2) =>
   bindE (decodeList decodeClosSig r2) $ \(families, r3) =>
   bindE (decodeList decodeFnBody r3) $ \(fns, trailing) =>
   case trailing of
     [] => Right (MkUIRModule entry sums families fns)
-    _  => Left "trailing bytes after UIRModule"
+    _  => Left (ErrTrailingBytes ContainerModule)
 
 public export
-decodeVerifiedFn : Phase -> TypeEnv -> ClosEnv -> List FnSig -> List Bits8 -> Either String VerifiedFn
+decodeVerifiedFn : (ph : Phase) -> (tenv : TypeEnv) -> (closures : ClosEnv) -> (sigs : List FnSig) ->
+                   List Bits8 -> Either WireVerifyError (VerifiedFn ph tenv closures sigs)
 decodeVerifiedFn ph tenv closures sigs bs =
-  bindE (decodeFn bs) $ \fg =>
-  case verifyFn ph tenv closures sigs fg of
-    Left err => Left (show err)
-    Right vf => Right vf
+  case decodeFn bs of
+    Left err => Left (ErrWire err)
+    Right fg => case verifyFn ph tenv closures sigs fg of
+      Left err => Left (ErrVerify err)
+      Right vf => Right vf
 
 export
 decodeVerifiedModule : (ph : Phase) -> (imports : RustRegistry) -> List Bits8 ->
-                       Either String (VerifiedModule ph imports)
-decodeVerifiedModule ph imports bs = do
-  m <- decodeModule bs
-  Right checked <- pure (verifyModule ph imports m) | Left e => Left (show e)
-  Right checked
+                       Either WireVerifyError (VerifiedModule ph imports)
+decodeVerifiedModule ph imports bs =
+  case decodeModule bs of
+    Left err => Left (ErrWire err)
+    Right m  => case verifyModule ph imports m of
+      Left err => Left (ErrVerify err)
+      Right vm => Right vm

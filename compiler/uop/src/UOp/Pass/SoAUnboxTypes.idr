@@ -9,6 +9,7 @@ import Data.List
 import Data.Maybe
 import Data.Nat
 import UOp.Arena
+import UOp.Bits
 import UOp.TargetProofs
 import UOp.Types
 
@@ -18,17 +19,49 @@ import UOp.Types
 
 ||| Unboxed numeric/boolean scalar types eligible for contiguous SIMD/GPU SoA columns.
 public export
+data SoAScalarTy : Ty -> Type where
+  SoABool    : SoAScalarTy TBool
+  SoAInt     : (w : Width) -> (s : Signedness) -> SoAScalarTy (TInt w s)
+  SoAF64     : SoAScalarTy TF64
+  SoAF32     : SoAScalarTy TF32
+  SoAF16     : SoAScalarTy TF16
+  SoABF16    : SoAScalarTy TBF16
+  SoAF8E4M3  : SoAScalarTy TF8E4M3
+  SoAF8E5M2  : SoAScalarTy TF8E5M2
+  SoAPacked4 : (k : Packed4Kind) -> SoAScalarTy (TPacked4 k)
+
+public export
+decideSoAScalarTy : (t : Ty) -> Maybe (SoAScalarTy t)
+decideSoAScalarTy TUnit         = Nothing
+decideSoAScalarTy TBool         = Just SoABool
+decideSoAScalarTy (TInt w s)    = Just (SoAInt w s)
+decideSoAScalarTy TF64          = Just SoAF64
+decideSoAScalarTy TChar         = Nothing
+decideSoAScalarTy TBig          = Nothing
+decideSoAScalarTy TStr          = Nothing
+decideSoAScalarTy TBuilder      = Nothing
+decideSoAScalarTy (TSum _)      = Nothing
+decideSoAScalarTy (TProd _)     = Nothing
+decideSoAScalarTy (TArray _ _)  = Nothing
+decideSoAScalarTy (TLArray _ _) = Nothing
+decideSoAScalarTy TBuffer       = Nothing
+decideSoAScalarTy (TIORef _)    = Nothing
+decideSoAScalarTy (TIOArray _)  = Nothing
+decideSoAScalarTy (TClosure _)  = Nothing
+decideSoAScalarTy (TMemo _)     = Nothing
+decideSoAScalarTy (THolePtr _)  = Nothing
+decideSoAScalarTy TReuseTok     = Nothing
+decideSoAScalarTy TF32          = Just SoAF32
+decideSoAScalarTy TF16          = Just SoAF16
+decideSoAScalarTy TBF16         = Just SoABF16
+decideSoAScalarTy TF8E4M3       = Just SoAF8E4M3
+decideSoAScalarTy TF8E5M2       = Just SoAF8E5M2
+decideSoAScalarTy (TPacked4 k)  = Just (SoAPacked4 k)
+decideSoAScalarTy (TVec _ _)    = Nothing
+
+public export
 isSoAScalarTy : Ty -> Bool
-isSoAScalarTy TBool      = True
-isSoAScalarTy (TInt _ _) = True
-isSoAScalarTy TF64       = True
-isSoAScalarTy TF32       = True
-isSoAScalarTy TF16         = True
-isSoAScalarTy TBF16        = True
-isSoAScalarTy TF8E4M3      = True
-isSoAScalarTy TF8E5M2      = True
-isSoAScalarTy (TPacked4 _) = True
-isSoAScalarTy _          = False
+isSoAScalarTy t = isJust (decideSoAScalarTy t)
 
 ||| Descriptor for one flattened leaf scalar column carrying an erased scalar witness.
 public export
@@ -133,57 +166,30 @@ stepFlatField base fidx ft = projectFieldPath base [fidx] ft
 
 ||| Every SoA column scalar is unboxed (no heap header / pointer indirection).
 public export
-soaScalarIsUnboxed : (t : Ty) -> isSoAScalarTy t = True -> isUnboxedScalar t = True
-soaScalarIsUnboxed TBool _ = Refl; soaScalarIsUnboxed (TInt _ _) _ = Refl
-soaScalarIsUnboxed TF64 _ = Refl; soaScalarIsUnboxed TF32 _ = Refl
-soaScalarIsUnboxed TF16 _ = Refl; soaScalarIsUnboxed TBF16 _ = Refl
-soaScalarIsUnboxed TF8E4M3 _ = Refl; soaScalarIsUnboxed TF8E5M2 _ = Refl; soaScalarIsUnboxed (TPacked4 _) _ = Refl
-soaScalarIsUnboxed (TVec _ _) h = absurd h
-soaScalarIsUnboxed TUnit h = absurd h; soaScalarIsUnboxed TChar h = absurd h
-soaScalarIsUnboxed TBig h = absurd h; soaScalarIsUnboxed TStr h = absurd h
-soaScalarIsUnboxed TBuilder h = absurd h
-soaScalarIsUnboxed (TSum _) h = absurd h; soaScalarIsUnboxed (TProd _) h = absurd h
-soaScalarIsUnboxed (TArray _ _) h = absurd h; soaScalarIsUnboxed (TLArray _ _) h = absurd h
-soaScalarIsUnboxed TBuffer h = absurd h; soaScalarIsUnboxed (TIORef _) h = absurd h
-soaScalarIsUnboxed (TIOArray _) h = absurd h; soaScalarIsUnboxed (TClosure _) h = absurd h
-soaScalarIsUnboxed (TMemo _) h = absurd h; soaScalarIsUnboxed (THolePtr _) h = absurd h
-soaScalarIsUnboxed TReuseTok h = absurd h
+0 soaScalarIsUnboxed : (t : Ty) -> isSoAScalarTy t = True -> isUnboxedScalar t = True
+soaScalarIsUnboxed t ok with (decideSoAScalarTy t)
+  _ | Nothing = absurd ok
+  _ | Just g  = case g of
+    SoABool => Refl; SoAInt _ _ => Refl; SoAF64 => Refl; SoAF32 => Refl
+    SoAF16 => Refl; SoABF16 => Refl; SoAF8E4M3 => Refl; SoAF8E5M2 => Refl; SoAPacked4 _ => Refl
 
 ||| Every SoA column scalar requires zero Perceus RC traffic per element.
 public export
-soaScalarIsNotManaged : (t : Ty) -> isSoAScalarTy t = True -> isManagedTy t = False
-soaScalarIsNotManaged TBool _ = Refl; soaScalarIsNotManaged (TInt _ _) _ = Refl
-soaScalarIsNotManaged TF64 _ = Refl; soaScalarIsNotManaged TF32 _ = Refl
-soaScalarIsNotManaged TF16 _ = Refl; soaScalarIsNotManaged TBF16 _ = Refl
-soaScalarIsNotManaged TF8E4M3 _ = Refl; soaScalarIsNotManaged TF8E5M2 _ = Refl; soaScalarIsNotManaged (TPacked4 _) _ = Refl
-soaScalarIsNotManaged (TVec _ _) h = absurd h
-soaScalarIsNotManaged TUnit h = absurd h; soaScalarIsNotManaged TChar h = absurd h
-soaScalarIsNotManaged TBig h = absurd h; soaScalarIsNotManaged TStr h = absurd h
-soaScalarIsNotManaged TBuilder h = absurd h
-soaScalarIsNotManaged (TSum _) h = absurd h; soaScalarIsNotManaged (TProd _) h = absurd h
-soaScalarIsNotManaged (TArray _ _) h = absurd h; soaScalarIsNotManaged (TLArray _ _) h = absurd h
-soaScalarIsNotManaged TBuffer h = absurd h; soaScalarIsNotManaged (TIORef _) h = absurd h
-soaScalarIsNotManaged (TIOArray _) h = absurd h; soaScalarIsNotManaged (TClosure _) h = absurd h
-soaScalarIsNotManaged (TMemo _) h = absurd h; soaScalarIsNotManaged (THolePtr _) h = absurd h
-soaScalarIsNotManaged TReuseTok h = absurd h
+0 soaScalarIsNotManaged : (t : Ty) -> isSoAScalarTy t = True -> isManagedTy t = False
+soaScalarIsNotManaged t ok with (decideSoAScalarTy t)
+  _ | Nothing = absurd ok
+  _ | Just g  = case g of
+    SoABool => Refl; SoAInt _ _ => Refl; SoAF64 => Refl; SoAF32 => Refl
+    SoAF16 => Refl; SoABF16 => Refl; SoAF8E4M3 => Refl; SoAF8E5M2 => Refl; SoAPacked4 _ => Refl
 
 ||| Every SoA column scalar is automatically GPU/SIMD kernel-admissible.
 public export
-soaScalarIsGpuScalar : (t : Ty) -> isSoAScalarTy t = True -> isGpuScalarTy t = True
-soaScalarIsGpuScalar TBool _ = Refl; soaScalarIsGpuScalar (TInt _ _) _ = Refl
-soaScalarIsGpuScalar TF64 _ = Refl; soaScalarIsGpuScalar TF32 _ = Refl
-soaScalarIsGpuScalar TF16 _ = Refl; soaScalarIsGpuScalar TBF16 _ = Refl
-soaScalarIsGpuScalar TF8E4M3 _ = Refl; soaScalarIsGpuScalar TF8E5M2 _ = Refl; soaScalarIsGpuScalar (TPacked4 _) _ = Refl
-soaScalarIsGpuScalar (TVec _ _) h = absurd h
-soaScalarIsGpuScalar TUnit h = absurd h; soaScalarIsGpuScalar TChar h = absurd h
-soaScalarIsGpuScalar TBig h = absurd h; soaScalarIsGpuScalar TStr h = absurd h
-soaScalarIsGpuScalar TBuilder h = absurd h
-soaScalarIsGpuScalar (TSum _) h = absurd h; soaScalarIsGpuScalar (TProd _) h = absurd h
-soaScalarIsGpuScalar (TArray _ _) h = absurd h; soaScalarIsGpuScalar (TLArray _ _) h = absurd h
-soaScalarIsGpuScalar TBuffer h = absurd h; soaScalarIsGpuScalar (TIORef _) h = absurd h
-soaScalarIsGpuScalar (TIOArray _) h = absurd h; soaScalarIsGpuScalar (TClosure _) h = absurd h
-soaScalarIsGpuScalar (TMemo _) h = absurd h; soaScalarIsGpuScalar (THolePtr _) h = absurd h
-soaScalarIsGpuScalar TReuseTok h = absurd h
+0 soaScalarIsGpuScalar : (t : Ty) -> isSoAScalarTy t = True -> isGpuScalarTy t = True
+soaScalarIsGpuScalar t ok with (decideSoAScalarTy t)
+  _ | Nothing = absurd ok
+  _ | Just g  = case g of
+    SoABool => Refl; SoAInt _ _ => Refl; SoAF64 => Refl; SoAF32 => Refl
+    SoAF16 => Refl; SoABF16 => Refl; SoAF8E4M3 => Refl; SoAF8E5M2 => Refl; SoAPacked4 _ => Refl
 
 ||| Every flattened `SoAColumn` yields a valid GPU/SIMD array element type.
 public export

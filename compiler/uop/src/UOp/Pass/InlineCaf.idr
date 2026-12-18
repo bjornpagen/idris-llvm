@@ -16,7 +16,6 @@ import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
-import UOp.Props
 import UOp.Typed
 import UOp.Types
 

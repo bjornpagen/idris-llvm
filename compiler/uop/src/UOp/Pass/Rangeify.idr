@@ -61,38 +61,13 @@ isFnGpuAdmissible fg =
       && isGpuParamTy n.ty
       && (n.op /= OpConst || isGpuScalarTy n.ty)
       && (case n.instr of
-            InstAlloc a => a == AllocLocal || a == AllocShared
+            InstAlloc a => isGpuAllocKind a
             _ => True)
 
 ||| Machine-checked invariant: every GPU scalar type is automatically a valid GPU parameter type.
 public export
-gpuScalarIsParamTy : (t : Ty) -> isGpuScalarTy t = True -> isGpuParamTy t = True
-gpuScalarIsParamTy TUnit        _ = Refl
-gpuScalarIsParamTy TBool        _ = Refl
-gpuScalarIsParamTy (TInt _ _)   _ = Refl
-gpuScalarIsParamTy TF64         _ = Refl
-gpuScalarIsParamTy TF32         _ = Refl
-gpuScalarIsParamTy TF16         _  = Refl
-gpuScalarIsParamTy TBF16        _  = Refl
-gpuScalarIsParamTy TF8E4M3      _  = Refl
-gpuScalarIsParamTy TF8E5M2      _  = Refl
-gpuScalarIsParamTy (TPacked4 _) _  = Refl
-gpuScalarIsParamTy (TVec _ _)   ok = ok
-gpuScalarIsParamTy TChar        h = absurd h
-gpuScalarIsParamTy TBig         h = absurd h
-gpuScalarIsParamTy TStr         h = absurd h
-gpuScalarIsParamTy TBuilder     h = absurd h
-gpuScalarIsParamTy (TSum _)     h = absurd h
-gpuScalarIsParamTy (TProd _)    h = absurd h
-gpuScalarIsParamTy (TArray _ _) h = absurd h
-gpuScalarIsParamTy (TLArray _ _) h = absurd h
-gpuScalarIsParamTy TBuffer      h = absurd h
-gpuScalarIsParamTy (TIORef _)   h = absurd h
-gpuScalarIsParamTy (TIOArray _) h = absurd h
-gpuScalarIsParamTy (TClosure _) h = absurd h
-gpuScalarIsParamTy (TMemo _)    h = absurd h
-gpuScalarIsParamTy (THolePtr _) h = absurd h
-gpuScalarIsParamTy TReuseTok    h = absurd h
+0 gpuScalarIsParamTy : (t : Ty) -> isGpuScalarTy t = True -> isGpuParamTy t = True
+gpuScalarIsParamTy = UOp.TargetProofs.gpuScalarIsParamTy
 
 addArraysStats : ArraysStats -> ArraysStats -> ArraysStats
 addArraysStats a b = MkArraysStats

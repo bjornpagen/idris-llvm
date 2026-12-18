@@ -308,7 +308,7 @@ export
 planCpuKernel : (kernel : VerifiedKernel) -> List LaunchArg ->
                 Either String (CpuKernel (hwProfileForTarget (kernelTarget kernel)))
 planCpuKernel kernel args = do
-  if (kernelTarget kernel).backend /= BackendLLVM || isTpuKernel kernel
+  if hwBackend (kernelTarget kernel) /= BackendCpu
     then Left "CPU kernel generation requires an LLVM CPU profile"
     else Right ()
   (slots, _) <- bindRows kernel args

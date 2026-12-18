@@ -13,7 +13,6 @@ import UOp.Op
 import UOp.Pass.InlineUtil
 import UOp.Pass.Pipeline
 import UOp.Pass.Rangeify
-import UOp.Request
 import UOp.Schedule.Legality
 import UOp.Schedule.Search
 import UOp.Schedule.Spec
@@ -568,9 +567,7 @@ kernelTarget (MkVerifiedKernel plan _ _ _) = arrayTarget plan
 
 export
 isTpuKernel : VerifiedKernel -> Bool
-isTpuKernel kernel =
-  let key = targetKey (kernelTarget kernel)
-  in key == targetKey (targetHardware TgtTpuV6e) || key == targetKey (targetHardware TgtTpuV7)
+isTpuKernel kernel = hwBackend (kernelTarget kernel) == BackendTPU
 
 export
 (.graph) : VerifiedKernel -> FnGraph

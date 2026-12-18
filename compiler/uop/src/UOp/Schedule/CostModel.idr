@@ -114,8 +114,11 @@ estimateContractionCost hw desc sched =
         else
           let warpsCta = max 1 (natCeilDiv nThrds (max 1 hw.warpWidth))
               limW     = max 1 (natDiv hw.maxWarpsPerSm warpsCta)
+              smBytes  = case hwSharedMemBytes hw.target of
+                           Just s  => s
+                           Nothing => hw.maxSharedBytes
               limS     = if sched.sharedBytes == 0 then limW
-                         else max 1 (natDiv hw.target.sharedMemBytes sched.sharedBytes)
+                         else max 1 (natDiv smBytes sched.sharedBytes)
               smRegs : Nat = if hw.hwId == HwPtxSm86 then sm86Limits.regsPerSm else 32768
               limR     = max 1 (natDiv smRegs (max 1 (nThrds * max 1 sched.regsPerThread)))
               ctasSm   = min limW (min limS limR)

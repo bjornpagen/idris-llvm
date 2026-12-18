@@ -53,27 +53,27 @@ zSub x y = zAdd x (zNeg y)
 
 -- Minimal Abelian group laws on `ZInt`
 
-zSuccPred : (x : ZInt) -> zSucc (zPred x) = x
+0 zSuccPred : (x : ZInt) -> zSucc (zPred x) = x
 zSuccPred (Pos Z)     = Refl
 zSuccPred (Pos (S _)) = Refl
 zSuccPred (NegS _)    = Refl
 
-zPredSucc : (x : ZInt) -> zPred (zSucc x) = x
+0 zPredSucc : (x : ZInt) -> zPred (zSucc x) = x
 zPredSucc (Pos _)      = Refl
 zPredSucc (NegS Z)     = Refl
 zPredSucc (NegS (S _)) = Refl
 
-zAddSuccL : (x, y : ZInt) -> zAdd (zSucc x) y = zSucc (zAdd x y)
+0 zAddSuccL : (x, y : ZInt) -> zAdd (zSucc x) y = zSucc (zAdd x y)
 zAddSuccL (Pos _)      _ = Refl
 zAddSuccL (NegS Z)     y = sym (zSuccPred y)
 zAddSuccL (NegS (S k)) y = sym (zSuccPred (zAdd (NegS k) y))
 
-zAddPredL : (x, y : ZInt) -> zAdd (zPred x) y = zPred (zAdd x y)
+0 zAddPredL : (x, y : ZInt) -> zAdd (zPred x) y = zPred (zAdd x y)
 zAddPredL (Pos Z)     _ = Refl
 zAddPredL (Pos (S k)) y = sym (zPredSucc (zAdd (Pos k) y))
 zAddPredL (NegS _)    _ = Refl
 
-zAddSuccR : (x, y : ZInt) -> zAdd x (zSucc y) = zSucc (zAdd x y)
+0 zAddSuccR : (x, y : ZInt) -> zAdd x (zSucc y) = zSucc (zAdd x y)
 zAddSuccR (Pos Z)      _ = Refl
 zAddSuccR (Pos (S k))  y = cong zSucc (zAddSuccR (Pos k) y)
 zAddSuccR (NegS Z)     y = trans (zPredSucc y) (sym (zSuccPred y))
@@ -81,7 +81,7 @@ zAddSuccR (NegS (S k)) y =
   rewrite zAddSuccR (NegS k) y in
   trans (zPredSucc (zAdd (NegS k) y)) (sym (zSuccPred (zAdd (NegS k) y)))
 
-zAddPredR : (x, y : ZInt) -> zAdd x (zPred y) = zPred (zAdd x y)
+0 zAddPredR : (x, y : ZInt) -> zAdd x (zPred y) = zPred (zAdd x y)
 zAddPredR (Pos Z)      _ = Refl
 zAddPredR (Pos (S k))  y =
   rewrite zAddPredR (Pos k) y in
@@ -89,29 +89,29 @@ zAddPredR (Pos (S k))  y =
 zAddPredR (NegS Z)     _ = Refl
 zAddPredR (NegS (S k)) y = cong zPred (zAddPredR (NegS k) y)
 
-zAddZeroR : (x : ZInt) -> zAdd x (Pos Z) = x
+0 zAddZeroR : (x : ZInt) -> zAdd x (Pos Z) = x
 zAddZeroR (Pos Z)      = Refl
 zAddZeroR (Pos (S k))  = rewrite zAddZeroR (Pos k) in Refl
 zAddZeroR (NegS Z)     = Refl
 zAddZeroR (NegS (S k)) = rewrite zAddZeroR (NegS k) in Refl
 
-zAddAssoc : (x, y, z : ZInt) -> zAdd (zAdd x y) z = zAdd x (zAdd y z)
+0 zAddAssoc : (x, y, z : ZInt) -> zAdd (zAdd x y) z = zAdd x (zAdd y z)
 zAddAssoc (Pos Z)      _ _ = Refl
 zAddAssoc (Pos (S k))  y z = rewrite zAddSuccL (zAdd (Pos k) y) z in cong zSucc (zAddAssoc (Pos k) y z)
 zAddAssoc (NegS Z)     y z = zAddPredL y z
 zAddAssoc (NegS (S k)) y z = rewrite zAddPredL (zAdd (NegS k) y) z in cong zPred (zAddAssoc (NegS k) y z)
 
-zAddComm : (x, y : ZInt) -> zAdd x y = zAdd y x
+0 zAddComm : (x, y : ZInt) -> zAdd x y = zAdd y x
 zAddComm (Pos Z)      y = sym (zAddZeroR y)
 zAddComm (Pos (S k))  y = rewrite zAddComm (Pos k) y in sym (zAddSuccR y (Pos k))
 zAddComm (NegS Z)     y = trans (cong zPred (sym (zAddZeroR y))) (sym (zAddPredR y (Pos Z)))
 zAddComm (NegS (S k)) y = rewrite zAddComm (NegS k) y in sym (zAddPredR y (NegS k))
 
-zSuccNegS : (k : Nat) -> zSucc (NegS k) = zNeg (Pos k)
+0 zSuccNegS : (k : Nat) -> zSucc (NegS k) = zNeg (Pos k)
 zSuccNegS Z     = Refl
 zSuccNegS (S _) = Refl
 
-zAddNegL : (x : ZInt) -> zAdd (zNeg x) x = Pos Z
+0 zAddNegL : (x : ZInt) -> zAdd (zNeg x) x = Pos Z
 zAddNegL (Pos Z)     = Refl
 zAddNegL (Pos (S k)) =
   rewrite zAddSuccR (NegS k) (Pos k) in
@@ -124,7 +124,7 @@ zAddNegL (NegS (S k)) =
   rewrite sym (zAddPredL (Pos (S k)) (NegS k)) in
   zAddNegL (NegS k)
 
-zAddPos : (a, b : Nat) -> zAdd (Pos a) (Pos b) = Pos (a + b)
+0 zAddPos : (a, b : Nat) -> zAdd (Pos a) (Pos b) = Pos (a + b)
 zAddPos Z     _ = Refl
 zAddPos (S a) b = rewrite zAddPos a b in Refl
 
@@ -150,25 +150,25 @@ flipOrd LT = GT
 flipOrd EQ = EQ
 flipOrd GT = LT
 
-cmpNatEq : (a, b : Nat) -> cmpNat a b = EQ -> a = b
+0 cmpNatEq : (a, b : Nat) -> cmpNat a b = EQ -> a = b
 cmpNatEq Z     Z     _    = Refl
 cmpNatEq Z     (S _) Refl impossible
 cmpNatEq (S _) Z     Refl impossible
 cmpNatEq (S a) (S b) prf  = cong S (cmpNatEq a b prf)
 
-cmpNatAntisym : (a, b : Nat) -> cmpNat b a = flipOrd (cmpNat a b)
+0 cmpNatAntisym : (a, b : Nat) -> cmpNat b a = flipOrd (cmpNat a b)
 cmpNatAntisym Z     Z     = Refl
 cmpNatAntisym Z     (S _) = Refl
 cmpNatAntisym (S _) Z     = Refl
 cmpNatAntisym (S a) (S b) = cmpNatAntisym a b
 
-zCompareEq : (a, b : ZInt) -> zCompare a b = EQ -> a = b
+0 zCompareEq : (a, b : ZInt) -> zCompare a b = EQ -> a = b
 zCompareEq (Pos a)  (Pos b)  eq   = cong Pos (cmpNatEq a b eq)
 zCompareEq (NegS a) (NegS b) eq   = cong NegS (sym (cmpNatEq b a eq))
 zCompareEq (NegS _) (Pos _)  Refl impossible
 zCompareEq (Pos _)  (NegS _) Refl impossible
 
-zCompareAntisym : (a, b : ZInt) -> zCompare b a = flipOrd (zCompare a b)
+0 zCompareAntisym : (a, b : ZInt) -> zCompare b a = flipOrd (zCompare a b)
 zCompareAntisym (Pos a)  (Pos b)  = cmpNatAntisym a b
 zCompareAntisym (NegS _) (Pos _)  = Refl
 zCompareAntisym (Pos _)  (NegS _) = Refl
@@ -214,7 +214,7 @@ zMax a b = case zCompare a b of
 ||| and the `AluSLt`-only form `(if b < a then 1 else 0) - (if a < b then 1 else 0)`
 ||| both equal standard 3-way compare `(-1 / 0 / 1)` for all integers `a, b`.
 public export
-branchlessCmpSound :
+0 branchlessCmpSound :
   (a, b : ZInt) ->
   (zSub (if zGtBool a b then Pos 1 else Pos 0) (if zLtBool a b then Pos 1 else Pos 0) = cmp3 a b,
    zSub (if zLtBool b a then Pos 1 else Pos 0) (if zLtBool a b then Pos 1 else Pos 0) = cmp3 a b)
@@ -232,7 +232,7 @@ branchlessCmpSound a b =
 
 ||| If-conversion `Where -> Min/Max` soundness for both `<` and `<=` predicates.
 public export
-whereToMinMaxSound :
+0 whereToMinMaxSound :
   (a, b : ZInt) ->
   (whereOp (zLtBool a b) a b = zMin a b,
    whereOp (zLtBool a b) b a = zMax a b,
@@ -264,13 +264,13 @@ public export
 natGe : Nat -> Nat -> Bool
 natGe a b = natLe b a
 
-natLeTrans : (a, b, c : Nat) -> natLe a b = True -> natLe b c = True -> natLe a c = True
+0 natLeTrans : (a, b, c : Nat) -> natLe a b = True -> natLe b c = True -> natLe a c = True
 natLeTrans Z     _     _     _  _  = Refl
 natLeTrans (S _) Z     _     ab _  = absurd ab
 natLeTrans (S _) (S _) Z     _  bc = absurd bc
 natLeTrans (S a) (S b) (S c) ab bc = natLeTrans a b c ab bc
 
-natLtNotGe : (a, b : Nat) -> natLt a b = not (natLe b a)
+0 natLtNotGe : (a, b : Nat) -> natLt a b = not (natLe b a)
 natLtNotGe Z     Z     = Refl
 natLtNotGe Z     (S _) = Refl
 natLtNotGe (S _) Z     = Refl
@@ -287,14 +287,14 @@ branchless3 : (t1, t2, t3, c : Nat) -> Nat
 branchless3 t1 t2 t3 c =
   1 + b2n (natGe c t1) + b2n (natGe c t2) + b2n (natGe c t3)
 
-natLeFalseUp : (a, b, c : Nat) -> natLe a b = True -> natLe a c = False -> natLe b c = False
+0 natLeFalseUp : (a, b, c : Nat) -> natLe a b = True -> natLe a c = False -> natLe b c = False
 natLeFalseUp a b c hab hac with (natLe b c) proof hbc
   _ | False = Refl
   _ | True  = absurd (trans (sym hac) (natLeTrans a b c hab hbc))
 
-branchless3Sound : (t1, t2, t3, c : Nat) ->
-                   natLe t1 t2 = True -> natLe t2 t3 = True ->
-                   branchless3 t1 t2 t3 c = branchTree3 t1 t2 t3 c
+0 branchless3Sound : (t1, t2, t3, c : Nat) ->
+                     natLe t1 t2 = True -> natLe t2 t3 = True ->
+                     branchless3 t1 t2 t3 c = branchTree3 t1 t2 t3 c
 branchless3Sound t1 t2 t3 c h12 h23 =
   rewrite natLtNotGe c t1 in
   case decBool (natLe t1 c) of
@@ -331,7 +331,7 @@ utf8BytesBranchless = branchless3 0x80 0x800 0x10000
 ||| Branchless RFC 3629 UTF-8 byte-length formula equals the 4-way branch tree
 ||| for every code point `c` (including all Unicode scalar values `0..0x10FFFF`).
 public export
-branchlessUtf8BytesSound : (c : Nat) -> utf8BytesBranchless c = utf8BytesBranch c
+0 branchlessUtf8BytesSound : (c : Nat) -> utf8BytesBranchless c = utf8BytesBranch c
 branchlessUtf8BytesSound c = branchless3Sound 0x80 0x800 0x10000 c Refl Refl
 
 -- 4. Miné DBM Zone Triangle Inequality & Guard-Elimination Soundness
@@ -339,20 +339,20 @@ branchlessUtf8BytesSound c = branchless3Sound 0x80 0x800 0x10000 c Refl Refl
 ||| Witnessed integer order `a <= b` (`exists d : Nat. a + d = b`).
 public export
 data ZLTE : ZInt -> ZInt -> Type where
-  MkZLTE : (d : Nat) -> zAdd a (Pos d) = b -> ZLTE a b
+  MkZLTE : (0 d : Nat) -> (0 ok : zAdd a (Pos d) = b) -> ZLTE a b
 
 ||| Strict integer order `a < b` (`a + 1 <= b`).
 public export
 ZLT : ZInt -> ZInt -> Type
 ZLT a b = ZLTE (zSucc a) b
 
-subCancelMid : (x, y, z : ZInt) -> zAdd (zSub x y) (zSub y z) = zSub x z
+0 subCancelMid : (x, y, z : ZInt) -> zAdd (zSub x y) (zSub y z) = zSub x z
 subCancelMid x y z =
   rewrite zAddAssoc x (zNeg y) (zAdd y (zNeg z)) in
   rewrite sym (zAddAssoc (zNeg y) y (zNeg z)) in
   rewrite zAddNegL y in Refl
 
-addRearrange : (a, b, c, d : ZInt) -> zAdd (zAdd a b) (zAdd c d) = zAdd (zAdd a c) (zAdd b d)
+0 addRearrange : (a, b, c, d : ZInt) -> zAdd (zAdd a b) (zAdd c d) = zAdd (zAdd a c) (zAdd b d)
 addRearrange a b c d =
   rewrite zAddAssoc a b (zAdd c d) in
   rewrite sym (zAddAssoc b c d) in
@@ -364,7 +364,7 @@ addRearrange a b c d =
 ||| in `UOp.Pass.Zone.addDiff`): if `x - y <= c1` and `y - z <= c2`, then
 ||| `x - z <= c1 + c2`.
 public export
-dbmTriangleSound :
+0 dbmTriangleSound :
   (x, y, z, c1, c2 : ZInt) ->
   ZLTE (zSub x y) c1 -> ZLTE (zSub y z) c2 ->
   ZLTE (zSub x z) (zAdd c1 c2)
@@ -379,7 +379,7 @@ dbmTriangleSound x y z c1 c2 (MkZLTE d1 e1) (MkZLTE d2 e2) =
 ||| in `UOp.Pass.Zone.impliesInBounds`): if `0 <= i` and `i - len <= -1`, then
 ||| `0 <= i` AND `i < len`.
 public export
-dbmInBoundsSound :
+0 dbmInBoundsSound :
   (i, len : ZInt) ->
   ZLTE (Pos 0) i -> ZLTE (zSub i len) (NegS 0) ->
   (ZLTE (Pos 0) i, ZLT i len)
@@ -403,7 +403,7 @@ dbmInBoundsSound i len h0 (MkZLTE d eq) =
 ||| in `UOp.Pass.Zone.impliesNonZero`): either `x <= -1` or `0 - x <= -1`
 ||| implies `x /= 0`.
 public export
-dbmNonZeroSound :
+0 dbmNonZeroSound :
   (x : ZInt) ->
   Either (ZLTE x (NegS 0)) (ZLTE (zSub (Pos 0) x) (NegS 0)) ->
   (x = Pos 0 -> Void)

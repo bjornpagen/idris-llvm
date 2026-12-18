@@ -134,7 +134,7 @@ cite no documents and no rule numbers.
 - **Closed Scoped-Region UOp IR (38 ops, hard cap ≤ 45)** formalized, proved,
   optimized, and emitted in `compiler/uop/` (`%default total` Idris 2) with
   ordered `Region` spines (`params`, `stmts[]`, `term`) and canonical binary
-  (`UIR\x10`, wire version 16) / ASCII `.uir` codecs. Zero dual-role ops:
+  (`UIR\x11`, wire version 17) / ASCII `.uir` codecs. Zero dual-role ops:
   `opCanHashCons o == (opRole o == RolePure)` — only `OpConst`, `OpAlu`,
   `OpCast`, and `OpWhere` are `RolePure` (with recipe-checked scalar/unmanaged
   results). `OpField`, `OpTag`, `OpArrayIndex`, and `OpArrayView` are

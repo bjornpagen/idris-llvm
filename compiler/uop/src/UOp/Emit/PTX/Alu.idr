@@ -257,34 +257,22 @@ emitAluScalarP ig aop nd resSc srcTys srcRegs st0 =
     (AluSLt, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0
       case sc of
-        PSInt w s =>
-          let (x0, s2) = signExtSubWordP w s a0 st1
-              (x1, s3) = signExtSubWordP w s a1 s2
-          in finish (op3 ("setp.lt" ++ ptxIntSuffix w Signed) dst x0 x1 s3)
+        PSInt w Signed => finish (op3 ("setp.lt" ++ ptxIntSuffix w Signed) dst a0 a1 st1)
         _ => Left ("invalid operand type for AluSLt in PTX: " ++ show s0)
     (AluSLe, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0
       case sc of
-        PSInt w s =>
-          let (x0, s2) = signExtSubWordP w s a0 st1
-              (x1, s3) = signExtSubWordP w s a1 s2
-          in finish (op3 ("setp.le" ++ ptxIntSuffix w Signed) dst x0 x1 s3)
+        PSInt w Signed => finish (op3 ("setp.le" ++ ptxIntSuffix w Signed) dst a0 a1 st1)
         _ => Left ("invalid operand type for AluSLe in PTX: " ++ show s0)
     (AluULt, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0
       case sc of
-        PSInt w s =>
-          let (x0, s2) = maskSubWordP w s a0 st1
-              (x1, s3) = maskSubWordP w s a1 s2
-          in finish (op3 ("setp.lo" ++ ptxIntSuffix w Unsigned) dst x0 x1 s3)
+        PSInt w Unsigned => finish (op3 ("setp.lo" ++ ptxIntSuffix w Unsigned) dst a0 a1 st1)
         _ => Left ("invalid operand type for AluULt in PTX: " ++ show s0)
     (AluULe, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0
       case sc of
-        PSInt w s =>
-          let (x0, s2) = maskSubWordP w s a0 st1
-              (x1, s3) = maskSubWordP w s a1 s2
-          in finish (op3 ("setp.ls" ++ ptxIntSuffix w Unsigned) dst x0 x1 s3)
+        PSInt w Unsigned => finish (op3 ("setp.ls" ++ ptxIntSuffix w Unsigned) dst a0 a1 st1)
         _ => Left ("invalid operand type for AluULe in PTX: " ++ show s0)
     (AluFEq, PSBool, [s0, _], [a0, a1]) => do
       sc <- parsePtxScalarTy s0

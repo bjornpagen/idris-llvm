@@ -301,8 +301,8 @@ project g d _ def rs = do
       Just arm <- pure (lookupRegion r g.regions) | Nothing => Left err
       if arm.parent /= Just g.root || not (null arm.args) then Left err else do
         Just root <- pure (fastRootRegion g) | Nothing => Left err
-        before <- orderedSpine root
-        after <- orderedSpine arm
+        before <- either (Left . show) Right (orderedSpine root)
+        after <- either (Left . show) Right (orderedSpine arm)
         let merged = withSpine ({term := arm.term} root) (before ++ after)
         let move = \n => if n.home == r then rehomeNode g.root n else n
             adopt = \b => if b.rgnId == g.root then merged

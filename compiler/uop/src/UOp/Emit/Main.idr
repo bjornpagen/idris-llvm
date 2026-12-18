@@ -56,28 +56,18 @@ readBinaryFile path = do
 
 export
 targetProduct : TargetProfile -> SourceProduct
-targetProduct tp = case tp.arch of
-  ArchWasm64 => PublicLibrary
-  _ => MainProgram
+targetProduct tp = case hwBackend tp.hw of
+  BackendWasm64 => PublicLibrary
+  _             => MainProgram
 
 request : TargetProfile -> (imports : RustRegistry) -> List Bits8 -> Either String (SourceGraph imports)
 request tp imports bytes = case targetProduct tp of
   PublicLibrary => do
-    (api, source, m) <- decodeLibrary tp.hw bytes
-    admitSource imports (LibraryImage api) source m
+    (api, source, m) <- either (Left . show) Right (decodeLibrary tp.hw bytes)
+    either (Left . show) Right (admitSource imports (LibraryImage api) source m)
   MainProgram => do
-    (source, m) <- decodeRequest tp.hw bytes
-    admitSource imports ProgramImage source m
-
-export
-printModuleAscii : UIRModule -> String
-printModuleAscii m =
-  fastConcat ("; entry @" :: m.entryName :: "\n" :: (map showSum m.sums ++ map printFn m.fns))
-  where
-    showSum : (Nat, List (List Ty)) -> String
-    showSum (sid, ctors) =
-      "sum #" ++ show sid ++ " = "
-      ++ fastJoinBy " | " (map (\fs => "(" ++ fastJoinBy ", " (map show fs) ++ ")") ctors) ++ "\n"
+    (source, m) <- either (Left . show) Right (decodeRequest tp.hw bytes)
+    either (Left . show) Right (admitSource imports ProgramImage source m)
 
 parentDir : String -> Maybe String
 parentDir p =
@@ -181,34 +171,35 @@ writeTextOrStdout path content =
         | Left err => failExit ("cannot write '" ++ path ++ "': " ++ show err)
       pure ()
 
-resolveRuntimeTarget : ToolchainPaths -> TargetId -> IO TargetProfile
-resolveRuntimeTarget tc TgtHost = do
+resolveRuntimeTarget : ToolchainPaths -> TargetSpec -> IO TargetProfile
+resolveRuntimeTarget tc SpecHost = do
   let path = tc.runtimeDir ++ "/rust-target"
   Right txt <- readFile path
     | Left err => failExit ("cannot read host target descriptor " ++ path ++ ": " ++ show err)
   case parseRuntimeHostTarget (trim txt) of
     Just tid => pure (targetProfileFor tid)
     Nothing => failExit ("unrecognized host target descriptor in " ++ path ++ ": " ++ trim txt)
-resolveRuntimeTarget _ tid = pure (targetProfileFor tid)
+resolveRuntimeTarget _ (SpecConcrete tid) = pure (targetProfileFor tid)
 
 export
-runQuery : QueryKind -> TargetId -> IO ()
+runQuery : QueryKind -> TargetSpec -> IO ()
 runQuery QueryHelp _ = putStr usageText
-runQuery QueryCpuFlags TgtHost = do
+runQuery QueryCpuFlags SpecHost = do
   tc <- discoverToolchain
-  tp <- resolveRuntimeTarget tc TgtHost
+  tp <- resolveRuntimeTarget tc SpecHost
   putStrLn (cpuFlagsForTarget tp)
-runQuery QueryCpuFlags tid = putStrLn (cpuFlagsForTarget (targetProfileFor tid))
-runQuery QueryTargetTriple TgtHost = do
+runQuery QueryCpuFlags (SpecConcrete tid) = putStrLn (cpuFlagsForTarget (targetProfileFor tid))
+runQuery QueryTargetTriple SpecHost = do
   tc <- discoverToolchain
-  tp <- resolveRuntimeTarget tc TgtHost
-  putStrLn tp.hw.triple
-runQuery QueryTargetTriple tid = putStrLn (targetProfileFor tid).hw.triple
-runQuery QueryLinkFlags tid = do
+  tp <- resolveRuntimeTarget tc SpecHost
+  putStrLn (targetTriple tp.targetId)
+runQuery QueryTargetTriple (SpecConcrete tid) = putStrLn (targetTriple tid)
+runQuery QueryLinkFlags spec = do
   tc <- discoverToolchain
-  tp <- resolveRuntimeTarget tc tid
-  tc <- withGrant (tp.arch /= ArchWasm64) tc
-  let gmpSuf = if tp.arch == ArchWasm64 then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
+  tp <- resolveRuntimeTarget tc spec
+  let isWasm = hwBackend tp.hw == BackendWasm64
+  tc <- withGrant (not isWasm) tc
+  let gmpSuf = if isWasm then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
   putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
 
 trimTrailingSlashes : String -> String
@@ -243,7 +234,7 @@ loadRust hw tc paths = do
   let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
   Right ids <- runCommand "Rust package verification" Nothing
     (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
-      "--native-bindings", show hw.pageBytes] ++ dirs)
+      "--native-bindings", show (hwPageBytes hw)] ++ dirs)
     | Left msg => failExit msg
   let (key :: digests) = words ids | [] => failExit "missing Rust binding key"
   unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
@@ -254,7 +245,7 @@ loadRust hw tc paths = do
     load : (String, String) -> IO RustPackage
     load (dir, digest) = do
       Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
-      pkg <- either failExit pure (decodeRustPackage hw dir bs)
+      pkg <- either (failExit . show) pure (decodeRustPackage hw dir bs)
       unless (pkg.digest == digest) (failExit ("Rust contract changed at " ++ dir))
       pure pkg
 
@@ -267,23 +258,23 @@ record BuildInputs where
 
 export
 loadInputs : CompileCli -> IO BuildInputs
-loadInputs cli = case (cli.targetId, cli.rustPackages) of
-  (TgtHost, []) => do
+loadInputs cli = case (cli.targetSpec, cli.rustPackages) of
+  (SpecHost, []) => do
     tc <- discoverToolchain
-    tp <- resolveRuntimeTarget tc TgtHost
+    tp <- resolveRuntimeTarget tc SpecHost
     pure (MkBuildInputs tp noImports Nothing)
-  (TgtHost, dirs) => do
+  (SpecHost, dirs) => do
     tc <- discoverToolchain
-    tp <- resolveRuntimeTarget tc TgtHost
+    tp <- resolveRuntimeTarget tc SpecHost
     bindings <- loadRust tp.hw tc dirs
-    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
     pure (MkBuildInputs tp imports (Just bindings))
-  (tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
-  (tid, dirs) => do
+  (SpecConcrete tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
+  (SpecConcrete tid, dirs) => do
     let tp = targetProfileFor tid
     tc <- discoverToolchain
     bindings <- loadRust tp.hw tc dirs
-    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit msg
+    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
     pure (MkBuildInputs tp imports (Just bindings))
 
 emitProgram : CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
@@ -300,7 +291,9 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
     EmitPtx => failExit "PTX emission is handled by UOp.Emit.PTX (use --emit=llvm/obj/asm/exe here)"
     _ => do
-      tc <- maybe discoverToolchain (pure . (.tools)) bindings >>= withGrant (cli.emit == EmitExe && tp.arch /= ArchWasm64)
+      let isWasm = hwBackend tp.hw == BackendWasm64
+          isPtx  = hwBackend tp.hw == BackendPTX
+      tc <- maybe discoverToolchain (pure . (.tools)) bindings >>= withGrant (cli.emit == EmitExe && not isWasm)
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
@@ -308,8 +301,8 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
                           SingleShard => serial
                           AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          (tp.hw.backend == BackendPTX) progName imports
-          forceSingle = cli.emit /= EmitExe || tp.hw.backend == BackendPTX || tp.arch == ArchWasm64
+                          isPtx progName imports
+          forceSingle = cli.emit /= EmitExe || isPtx || isWasm
           plan        = partitionModule (emissionModule planned) (emissionLayouts planned)
                           (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
       shards <- case product of
@@ -335,7 +328,7 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
                      ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show (length (codeUnits plan))
-                     ++ (if tp.arch == ArchWasm64 then "" else " " ++ show res.stackReport) ++ "\n"))
+                     ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut
             ignore (removeFile actualOut)

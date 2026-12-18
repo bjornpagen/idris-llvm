@@ -165,4 +165,5 @@ modules
   , UOp.Emit.TPU.Test
   , UOp.Emit.CpuTpuKernelsTest
   , UOp.Examples
+  , UOp.BoundsCheck
   , UOp.Main

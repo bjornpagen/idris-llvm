@@ -146,10 +146,10 @@ gpuProduct bindings (Submitted spec grid _ _) =
     _ => refuse UnsupportedTarget spec.name "Select an available device profile."
 
 deviceTarget : DeviceTarget -> HwTarget
-deviceTarget TargetCpuNative = targetHardware (resolveHost TgtHost)
-deviceTarget TargetMetalApple = targetHardware TgtMetalM2
+deviceTarget TargetCpuNative = targetHardware (resolveHost SpecHost)
+deviceTarget TargetMetalApple = targetHardware (TgtMetal MetalM2)
 deviceTarget TargetNvidiaSm86 = targetPtxSm86
-deviceTarget TargetTpuStableHlo = targetHardware TgtTpuV7
+deviceTarget TargetTpuStableHlo = targetTpuV7
 
 emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
 emit p sources args fg = do
@@ -161,7 +161,7 @@ emit p sources args fg = do
   case p.target of
     TargetCpuNative => do
       ir <- compiled (emitArrayModule verified bindings)
-      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show hw.name)
+      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show (targetName (hwTargetId hw)))
     TargetTpuStableHlo =>
       case lowerBoundRows verified bindings of
         Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."

@@ -732,7 +732,7 @@ public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
                    Either String (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
-  Address base starts terms <- indexAddress (SM.lookup bufId ig.views) bufId ixIds
+  Address base starts terms <- either (Left . show) Right (indexAddress (SM.lookup bufId ig.views) bufId ixIds)
   off :: origins <- pure starts
     | [] => do
       baseReg <- lookupRegP st0 base

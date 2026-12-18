@@ -17,7 +17,6 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.SoAUnbox
 import UOp.Pass.Pipeline as Pipeline
@@ -827,9 +826,9 @@ checkSizes m name term = traverse_ check
   where
     check : Integer -> Either String ()
     check n = do
-      (v, h) <- evalFn m name [VBits W64 Signed n]
+      (v, h) <- evalFn m name [mkVBits W64 Signed n]
       _ <- assertEq (name ++ " size " ++ show n)
-             (VBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length h.cells)
+             (mkVBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length h.cells)
       Right ()
 
 -- A body-local index consumes an anchored read. Column splitting would
@@ -851,7 +850,7 @@ checkLinear m args expected = do
   _ <- verifyModPerceus owned
   (v, h) <- evalFn owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
-           (VBits W64 Signed expected,0) (v,h.liveAllocCount)
+           (mkVBits W64 Signed expected,0) (v,h.liveAllocCount)
   Right (out,owned,msg)
 
 public export
@@ -902,7 +901,7 @@ runSoAUnboxSuite = do
   -- Managed products must be initialized by construction.
   _ <- assertEq "zero-filled storage cannot manufacture product owners"
               Nothing (allocationInputs AllocHeapObject (TLArray 1 (TSum 1)))
-  (linPost, _, rLin) <- checkLinear mkLinearBuildDropMod [VBits W64 Signed 6] 171
+  (linPost, _, rLin) <- checkLinear mkLinearBuildDropMod [mkVBits W64 Signed 6] 171
   _ <- assertEq "unbounded count retains the managed allocation limit" True (linPost == mkLinearBuildDropMod)
 
   let negCases : List (String, UIRModule) =
@@ -947,7 +946,7 @@ runSoAUnboxSuite = do
              countOp OpWhere whPostFn])
 
   -- Loading before the overwrite must preserve both fields of the old pair.
-  let at = VBits W64 Signed
+  let at = mkVBits W64 Signed
   (lboPost, owned, rLbo) <- checkLinear mkLoadBeforeOverwriteMod [at 0, at 0] 42
   update <- findFn owned.entryName owned
   OutCrashed CrashIndexOutOfBounds first _ <- pure (runFn 4000 owned.fns update [at 1, at 1] emptyHeap)
@@ -980,8 +979,8 @@ runSoAUnboxSuite = do
   where
     checkChain : Integer -> Either String ()
     checkChain n = do
-      (v, _) <- evalFn mkChainedPassThroughMod "chained_nested" [VBits W64 Signed n]
-      _ <- assertEq "whole nested product" (VBits W64 Signed (2 * n * n + 9 * n)) v
+      (v, _) <- evalFn mkChainedPassThroughMod "chained_nested" [mkVBits W64 Signed n]
+      _ <- assertEq "whole nested product" (mkVBits W64 Signed (2 * n * n + 9 * n)) v
       Right ()
 
     refused : String -> Op -> UIRModule -> Either String String

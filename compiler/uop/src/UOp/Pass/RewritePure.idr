@@ -451,14 +451,13 @@ trySimplifyPureWith getTy getNd resolve sc nd =
               let tryMinMax : SimplifyOutcome
                   tryMinMax =
                     case (nd.ty, getNd c) of
-                      (TInt _ sgn, Just cnd) =>
+                      (TInt _ _, Just cnd) =>
                         case (cnd.instr, cnd.src) of
                           (InstAlu cmp, [xRaw, yRaw]) =>
-                            let sCmp = (cmp == AluSLt || cmp == AluSLe) && sgn == Signed
-                                uCmp = (cmp == AluULt || cmp == AluULe) && sgn == Unsigned
+                            let isOrdCmp = cmp == AluSLt || cmp == AluSLe || cmp == AluULt || cmp == AluULe
                                 x = resolve xRaw
                                 y = resolve yRaw
-                            in if sCmp || uCmp then
+                            in if isOrdCmp then
                                  if x == t && y == f then SimpRewriteNode (InstAlu AluMin) [x, y]
                                  else if x == f && y == t then SimpRewriteNode (InstAlu AluMax) [x, y]
                                  else SimpNone

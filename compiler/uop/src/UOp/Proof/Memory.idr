@@ -90,11 +90,11 @@ public export
 stepAlloc : HeapState -> HeapState
 stepAlloc (MkHeapState bs s as fa) = MkHeapState (s :: bs) (Live 0) as (S fa)
 
-plusSuccR : (a, b : Nat) -> a + S b = S (a + b)
+0 plusSuccR : (a, b : Nat) -> a + S b = S (a + b)
 plusSuccR Z     _ = Refl
 plusSuccR (S a) b = cong S (plusSuccR a b)
 
-plusZeroR : (a : Nat) -> a + 0 = a
+0 plusZeroR : (a : Nat) -> a + 0 = a
 plusZeroR Z     = Refl
 plusZeroR (S a) = cong S (plusZeroR a)
 
@@ -103,22 +103,22 @@ plusZeroR (S a) = cong S (plusZeroR a)
 ||| `Dup` followed by `Drop` on a live cell leaves the heap identical
 ||| (`rc` and `liveCells` unchanged).
 public export
-dupDropCancel : (h : HeapState) -> (0 _ : IsLive h) -> stepDrop (stepDup h) = h
+0 dupDropCancel : (h : HeapState) -> (0 _ : IsLive h) -> stepDrop (stepDup h) = h
 dupDropCancel (MkHeapState _ (Live _) _ _) MkIsLive = Refl
 
 ||| FBIP zero-allocation reuse: `Reset` on a unique (`rc = 1`) cell followed by
 ||| `Reuse` preserves `liveCells` exactly, allocates 0 fresh cells, and leaves `rc = 1`.
 public export
-fbipZeroNetAlloc : (h : HeapState) -> (0 _ : IsUnique h) ->
-                   (liveCells (stepReuse (stepResetUnique h)) = liveCells h,
-                    (stepReuse (stepResetUnique h)).freshAllocs = h.freshAllocs,
-                    focusRc (stepReuse (stepResetUnique h)) = 1)
+0 fbipZeroNetAlloc : (h : HeapState) -> (0 _ : IsUnique h) ->
+                     (liveCells (stepReuse (stepResetUnique h)) = liveCells h,
+                      (stepReuse (stepResetUnique h)).freshAllocs = h.freshAllocs,
+                      focusRc (stepReuse (stepResetUnique h)) = 1)
 fbipZeroNetAlloc (MkHeapState _ (Live Z) _ _) MkIsUnique = (Refl, Refl, Refl)
 
 ||| `Drop` on a unique (`rc = 1`) cell strictly decreases `liveCells` by 1 and
 ||| leaves 0 dangling reference count.
 public export
-uniqueDropFreesCell : (h : HeapState) -> (0 _ : IsUnique h) ->
+0 uniqueDropFreesCell : (h : HeapState) -> (0 _ : IsUnique h) ->
                       (S (liveCells (stepDrop h)) = liveCells h,
                        focusRc (stepDrop h) = 0)
 uniqueDropFreesCell (MkHeapState bs (Live Z) as fa) MkIsUnique =
@@ -151,12 +151,12 @@ guardRequired p = not (trustPremise p)
 
 ||| Every untrusted closure unconditionally requires a runtime guard (never UB).
 public export
-untrustedAlwaysGuarded : (p : ClosureProps) -> trustPremise p = False -> guardRequired p = True
+0 untrustedAlwaysGuarded : (p : ClosureProps) -> trustPremise p = False -> guardRequired p = True
 untrustedAlwaysGuarded p eq = rewrite eq in Refl
 
 ||| Any closure containing an escape hatch is NEVER trusted.
 public export
-escapeHatchNeverTrusted : (p : ClosureProps) -> p.hasEscapeHatch = True -> trustPremise p = False
+0 escapeHatchNeverTrusted : (p : ClosureProps) -> p.hasEscapeHatch = True -> trustPremise p = False
 escapeHatchNeverTrusted (MkClosureProps False _     _     True) Refl = Refl
 escapeHatchNeverTrusted (MkClosureProps True  False _     True) Refl = Refl
 escapeHatchNeverTrusted (MkClosureProps True  True  False True) Refl = Refl
@@ -164,9 +164,9 @@ escapeHatchNeverTrusted (MkClosureProps True  True  True  True) Refl = Refl
 
 ||| Converse: a trusted erased premise entails all four closure invariants.
 public export
-trustedClosureSound : (p : ClosureProps) -> trustPremise p = True ->
-                      (p.isTotal = True, p.isCovering = True,
-                       p.isStrictlyPositive = True, p.hasEscapeHatch = False)
+0 trustedClosureSound : (p : ClosureProps) -> trustPremise p = True ->
+                        (p.isTotal = True, p.isCovering = True,
+                         p.isStrictlyPositive = True, p.hasEscapeHatch = False)
 trustedClosureSound (MkClosureProps True True True False) Refl = (Refl, Refl, Refl, Refl)
 trustedClosureSound (MkClosureProps False _    _    _    ) prf = absurd prf
 trustedClosureSound (MkClosureProps True  False _   _    ) prf = absurd prf
@@ -176,15 +176,15 @@ trustedClosureSound (MkClosureProps True  True True True ) prf = absurd prf
 ||| Totality clears `diverge` (`mustprogress`) but NEVER clears `crash`:
 ||| eager crashing computations remain non-eliminable.
 public export
-totalityPreservesCrash : (e : Effects) -> e.crash = True ->
-                         canEliminate ({ diverge := False } e) = False
+0 totalityPreservesCrash : (e : Effects) -> e.crash = True ->
+                           canEliminate ({ diverge := False } e) = False
 totalityPreservesCrash (MkEffects False True _ _ _) Refl = Refl
 totalityPreservesCrash (MkEffects True  True _ _ _) Refl = Refl
 
 ||| Heap projections share the statement spine with constructors and RC operations.
 ||| A field read needs a live owner even though it neither allocates nor writes.
 public export
-hashConsPurityBoundary :
+0 hashConsPurityBoundary :
   (opCanHashCons OpCon = False,
    opCanHashCons OpReuse = False,
    opCanHashCons OpReset = False,

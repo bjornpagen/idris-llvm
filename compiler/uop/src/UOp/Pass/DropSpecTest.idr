@@ -22,7 +22,6 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Wire
 import UOp.Pass.Layout
 import UOp.Pass.Demand
 import UOp.Pass.Perceus
@@ -120,15 +119,17 @@ i64Ty = TInt W64 Signed
 treeTy = TSum 1; boxTy = TSum 2; listTy = TSum 1; exprTy = TSum 1
 
 mkStaticCell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
-mkStaticCell sid cid fs h = (VCell h.nextAddr, { nextAddr := S h.nextAddr, cells := (h.nextAddr, CellStatic sid cid fs) :: h.cells } h)
+mkStaticCell sid cid fs h =
+  let (a, h1) = allocStaticCell (MkCtorTag sid cid) fs h
+  in (VCell a, h1)
 
 mkBoxH : Integer -> Heap -> (Val, Heap)
-mkBoxH n h = let (a, h1) = allocCell 2 0 [VBits W64 Signed (maskBits W64 n)] h in (VCell a, h1)
+mkBoxH n h = let (a, h1) = allocCell 2 0 [mkVBits W64 Signed n] h in (VCell a, h1)
 
 readBoxH : Heap -> Val -> Either String Integer
 readBoxH h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 2 0 [VBits W64 Signed n]) => Right (toSigned W64 n)
-  Just (CellStatic 2 0 [VBits W64 Signed n]) => Right (toSigned W64 n)
+  Just (CellLive _ 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
+  Just (CellStatic 2 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
   _ => Left ("bad box@" ++ show a)
 readBoxH _ v = Left ("not box: " ++ show v)
 
@@ -149,20 +150,20 @@ readTreeH _ _ v = Left ("not tree: " ++ show v)
 
 mkListH : List Integer -> Heap -> (Val, Heap)
 mkListH [] h = (VAtom 1 0, h)
-mkListH (x :: xs) h = let (t, h1) = mkListH xs h; (a, h2) = allocCell 1 1 [VBits W64 Signed (maskBits W64 x), t] h1 in (VCell a, h2)
+mkListH (x :: xs) h = let (t, h1) = mkListH xs h; (a, h2) = allocCell 1 1 [mkVBits W64 Signed x, t] h1 in (VCell a, h2)
 
 readListH : Nat -> Heap -> Val -> Either String (List Integer)
 readListH Z _ _ = Left "list depth"
 readListH (S _) _ (VAtom 1 0) = Right []
 readListH (S d) h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 1 1 [VBits W64 Signed x, t]) => map (toSigned W64 x ::) (readListH d h t)
+  Just (CellLive _ 1 1 [VBits W64 Signed x, t]) => map (toSignedWord W64 x ::) (readListH d h t)
   _ => Left ("bad list@" ++ show a)
 readListH _ _ v = Left ("not list: " ++ show v)
 
 evalAstVal : Nat -> Heap -> Val -> Either String Integer
 evalAstVal Z _ _ = Left "ast depth"
 evalAstVal (S d) h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 1 0 [VBits W64 Signed n]) => Right (toSigned W64 n)
+  Just (CellLive _ 1 0 [VBits W64 Signed n]) => Right (toSignedWord W64 n)
   Just (CellLive _ 1 1 [l, r]) => do lv <- evalAstVal d h l; rv <- evalAstVal d h r; Right (lv + rv)
   Just (CellLive _ 1 2 [nm, rhs, bd]) => do nv <- readBoxH h nm; rv <- evalAstVal d h rhs; bv <- evalAstVal d h bd; Right (nv * 100 + rv + bv)
   Just (CellLive _ 1 3 [tg, sub]) => do tv <- readBoxH h tg; sv <- evalAstVal d h sub; Right (tv + sv)
@@ -276,8 +277,8 @@ mkSampleTree h0 =
 
 mkStaticTree : Heap -> (Val, Heap)
 mkStaticTree h0 =
-  let (k10, h1) = mkStaticCell 2 0 [VBits W64 Signed 10] h0; (v100, h2) = mkStaticCell 2 0 [VBits W64 Signed 100] h1
-      (k20, h3) = mkStaticCell 2 0 [VBits W64 Signed 20] h2; (v200, h4) = mkStaticCell 2 0 [VBits W64 Signed 200] h3
+  let (k10, h1) = mkStaticCell 2 0 [mkVBits W64 Signed 10] h0; (v100, h2) = mkStaticCell 2 0 [mkVBits W64 Signed 100] h1
+      (k20, h3) = mkStaticCell 2 0 [mkVBits W64 Signed 20] h2; (v200, h4) = mkStaticCell 2 0 [mkVBits W64 Signed 200] h3
       (l, h5)   = mkStaticCell 1 1 [VBool False, VAtom 1 0, k10, v100, VAtom 1 0] h4
   in mkStaticCell 1 1 [VBool True, l, k20, v200, VAtom 1 0] h5
 
@@ -350,13 +351,13 @@ runDropSpecSuite = do
            [ihM.unexpandedResets, ihM.unexpandedReuses, ihM.knownNonNullReuses, ihM.maxMaskPopcount, ihM.minHotFieldWrites])
 
   let (lu, hLu0) = mkListH [10, 20, 30, 40] emptyHeap; allocsLu = hLu0.allocsMade
-  (luPreV, hLuPre) <- evalFn lmPre "list_map_inc" [lu, VBits W64 Signed 5] hLu0
-  (luOptV, hLuOpt) <- evalFn lmOpt "list_map_inc" [lu, VBits W64 Signed 5] hLu0
+  (luPreV, hLuPre) <- evalFn lmPre "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
+  (luOptV, hLuOpt) <- evalFn lmOpt "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
   lPre <- readListH 20 hLuPre luPreV; lOpt <- readListH 20 hLuOpt luOptV
   hLuCl <- assertOk "drop list unique" (dropVal DropFull luOptV hLuOpt)
   let (ls, hLs0) = mkListH [10, 20, 30, 40] emptyHeap
   hLs1 <- assertOk "dup shared list" (dupVal ls hLs0)
-  (lsOptV, hLsOpt) <- evalFn lmOpt "list_map_inc" [ls, VBits W64 Signed 5] hLs1
+  (lsOptV, hLsOpt) <- evalFn lmOpt "list_map_inc" [ls, mkVBits W64 Signed 5] hLs1
   lNewS <- readListH 20 hLsOpt lsOptV; lOrigS <- readListH 20 hLsOpt ls
   hLsC1 <- assertOk "drop list shared new" (dropVal DropFull lsOptV hLsOpt)
   hLsC2 <- assertOk "drop list shared orig" (dropVal DropFull ls hLsC1)
@@ -379,19 +380,19 @@ runDropSpecSuite = do
   let mkAst : Heap -> (Val, Heap)
       mkAst h0 =
         let (b7, h1) = mkBoxH 7 h0; (b3, h2) = mkBoxH 3 h1
-            (l10, h3) = allocCell 1 0 [VBits W64 Signed 10] h2; (ann, h4) = allocCell 1 3 [b3, VCell l10] h3
-            (l2, h5) = allocCell 1 0 [VBits W64 Signed 2] h4; (dp, h6) = allocCell 1 4 [VCell l2] h5
-            (l5, h7) = allocCell 1 0 [VBits W64 Signed 5] h6; (ad, h8) = allocCell 1 1 [VCell dp, VCell l5] h7
+            (l10, h3) = allocCell 1 0 [mkVBits W64 Signed 10] h2; (ann, h4) = allocCell 1 3 [b3, VCell l10] h3
+            (l2, h5) = allocCell 1 0 [mkVBits W64 Signed 2] h4; (dp, h6) = allocCell 1 4 [VCell l2] h5
+            (l5, h7) = allocCell 1 0 [mkVBits W64 Signed 5] h6; (ad, h8) = allocCell 1 1 [VCell dp, VCell l5] h7
             (lt, h9) = allocCell 1 2 [b7, VCell ann, VCell ad] h8
         in (VCell lt, h9)
   let (aU, hAU0) = mkAst emptyHeap
-  (aPreV, hAPre) <- evalFn astPre "ast_map_expr" [aU, VBits W64 Signed 1] hAU0
-  (aOptV, hAOpt) <- evalFn astOpt "ast_map_expr" [aU, VBits W64 Signed 1] hAU0
+  (aPreV, hAPre) <- evalFn astPre "ast_map_expr" [aU, mkVBits W64 Signed 1] hAU0
+  (aOptV, hAOpt) <- evalFn astOpt "ast_map_expr" [aU, mkVBits W64 Signed 1] hAU0
   vAPre <- evalAstVal 20 hAPre aPreV; vAOpt <- evalAstVal 20 hAOpt aOptV
   hACl <- assertOk "drop ast unique" (dropVal DropFull aOptV hAOpt)
   let (aS, hAS0) = mkAst emptyHeap
   hAS1 <- assertOk "dup shared ast" (dupVal aS hAS0)
-  (aSOptV, hASOpt) <- evalFn astOpt "ast_map_expr" [aS, VBits W64 Signed 1] hAS1
+  (aSOptV, hASOpt) <- evalFn astOpt "ast_map_expr" [aS, mkVBits W64 Signed 1] hAS1
   vASNew <- evalAstVal 20 hASOpt aSOptV; vASOrig <- evalAstVal 20 hASOpt aS
   hASC1 <- assertOk "drop ast shared new" (dropVal DropFull aSOptV hASOpt)
   hASC2 <- assertOk "drop ast shared orig" (dropVal DropFull aS hASC1)
@@ -408,6 +409,6 @@ runDropSpecSuite = do
   let (_, _, negDrops) = componentEdits negLay negPre
       idemOk = stable rbLay rbOpt && stable lmLay lmOpt && stable astLay astOpt
   r10 <- assertEq "Safety barrier + self-recursive drop guard (0 spec) + universal pass idempotence"
-           (0, VBits W64 Signed 7, 0, True) (negDrops.dropsSpecialized, bRes, hB3.liveAllocCount, idemOk)
+           (0, mkVBits W64 Signed 7, 0, True) (negDrops.dropsSpecialized, bRes, hB3.liveAllocCount, idemOk)
 
   Right [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]

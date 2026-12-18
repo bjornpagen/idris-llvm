@@ -98,7 +98,7 @@ checkGuardRedundantST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId ->
 checkGuardRedundantST fuel nodes aliases check dbm =
   case check of
     Guarded x NonZeroInt _ => established GuardNonZero x
-    Guarded x FiniteDouble _ => established GuardFinite x
+    Guarded x FiniteFloat _ => established GuardFinite x
     Guarded i (SignedIndexBelow len) _ => do
       mi <- getSignedConstST fuel nodes aliases i
       ml <- getSignedConstST fuel nodes aliases len
@@ -119,7 +119,7 @@ checkGuardRedundantST fuel nodes aliases check dbm =
     Guarded x NonEmptyString _ => do
       mc <- getConstST fuel nodes aliases x
       pure (case mc of Just (CStr s) => s /= ""; _ => False)
-    _ => pure False
+    Guarded _ (MatchesTag _) _ => pure False
   where
     established : GuardKind -> UOpId -> ST s Bool
     established kind x = map (maybe False (establishesUnary kind)) (lookupNatMap nodes x)
@@ -147,11 +147,46 @@ recordGuardFactsST result check (Just dbm) =
       addGeConstDbm dbm x 0
       addLeConstDbm dbm x 255
       addAliasDbm dbm result x
-    _ => pure ()
+    Guarded _ NonEmptyString _ => pure ()
+    Guarded _ FiniteFloat _ => pure ()
+    Guarded _ (MatchesTag _) _ => pure ()
 
 refineBoolST : Nat -> STNatMap s UOpNode -> STNatMap s UOpId -> UOpId -> Bool -> STDbm s -> ST s ()
 refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut startVal
   where
+    unwrapSignedBitcast : UOpId -> ST s (UOpId, Bool)
+    unwrapSignedBitcast u = do
+      Just nd <- lookupNatMap nodes u | Nothing => pure (u, False)
+      case (nd.ty, nd.instr, nd.src) of
+        (TInt w Unsigned, InstCast CastBitcast, [srcRaw]) => do
+          src <- resolveAliasST fuel aliases srcRaw
+          Just sn <- lookupNatMap nodes src
+            | Nothing => pure (src, True)
+          pure $ case sn.ty of
+            TInt w' Signed => if w == w' then (src, True) else (u, False)
+            _              => (u, False)
+        _ => pure (u, False)
+
+    refineUnsignedRange : UOpId -> UOpId -> Int -> ST s ()
+    refineUnsignedRange a b diff = do
+      (aOrig, aSigned) <- unwrapSignedBitcast a
+      whenST aSigned $ do
+        (bOrig, bSigned) <- unwrapSignedBitcast b
+        ifST bSigned
+          (do mlo <- queryLowerDbm dbm bOrig
+              let dbmNN = case mlo of Just lo => lo >= 0; Nothing => False
+              bNN <- ifST dbmNN (pure True) (do
+                       ms <- getSignedConstST fuel nodes aliases bOrig
+                       pure (case ms of Just sb => sb >= 0; Nothing => False))
+              whenST bNN (do addGeConstDbm dbm aOrig 0; addVarDiffDbm dbm aOrig bOrig diff))
+          (do ms <- getSignedConstST fuel nodes aliases b
+              case ms of
+                Just sb => whenST (sb >= 0) $ do
+                  addGeConstDbm dbm aOrig 0
+                  addLeIntegerDbm dbm aOrig (sb + cast diff)
+                  addVarDiffDbm dbm aOrig b diff
+                Nothing => pure ())
+
     go : Nat -> UOpId -> Bool -> ST s ()
     go Z _ _ = pure ()
     go (S k) scrut val = do
@@ -166,27 +201,17 @@ refineBoolST fuel nodes aliases startScrut startVal dbm = go fuel startScrut sta
             (InstAlu aop, [aRaw, bRaw]) => do
               a <- resolveAliasST fuel aliases aRaw
               b <- resolveAliasST fuel aliases bRaw
-              man <- lookupNatMap nodes a
-              mbn <- lookupNatMap nodes b
-              case (man, mbn) of
-                (Just an, Just bn) =>
-                  let bothS = case an.ty of TInt _ Signed => bn.ty == an.ty; _ => False
-                  in case aop of
-                    AluSLt =>
-                      whenST bothS (ifST val (addVarDiffDbm dbm a b (-1)) (addVarDiffDbm dbm b a 0))
-                    AluSLe =>
-                      whenST bothS (ifST val (addVarDiffDbm dbm a b 0) (addVarDiffDbm dbm b a (-1)))
-                    AluULt =>
-                      whenST (val && bothS) (do
-                        mlo <- queryLowerDbm dbm b
-                        let dbmNN = case mlo of Just lo => lo >= 0; Nothing => False
-                        bNN <- ifST dbmNN (pure True) (do
-                                 ms <- getSignedConstST fuel nodes aliases b
-                                 pure (case ms of Just sb => sb >= 0; Nothing => False))
-                        whenST bNN (do addGeConstDbm dbm a 0; addVarDiffDbm dbm a b (-1)))
-                    AluEq => whenST val (addAliasDbm dbm a b)
-                    AluNe => unlessST val (addAliasDbm dbm a b)
-                    _ => pure ()
+              case aop of
+                AluSLt =>
+                  ifST val (addVarDiffDbm dbm a b (-1)) (addVarDiffDbm dbm b a 0)
+                AluSLe =>
+                  ifST val (addVarDiffDbm dbm a b 0) (addVarDiffDbm dbm b a (-1))
+                AluULt =>
+                  whenST val (refineUnsignedRange a b (-1))
+                AluULe =>
+                  whenST val (refineUnsignedRange a b 0)
+                AluEq => whenST val (addAliasDbm dbm a b)
+                AluNe => unlessST val (addAliasDbm dbm a b)
                 _ => pure ()
             _ => pure ()
 

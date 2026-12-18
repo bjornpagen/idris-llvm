@@ -278,7 +278,7 @@ openRegion rid result params start outer scopes =
 export
 initFnBuilder : String -> List (Ty, OwnershipMode) -> Ty -> (List UOpId, FnBuilder)
 initFnBuilder name params retTy =
-  let (root, next) = openRegion 0 retTy params 0 IntMap.empty [[]]
+  let (root, next) = openRegion 0 retTy params 0 IntMap.empty emptyScopes
   in (map argId root.args, MkFnBuilder name next 1 [] [] root AtRoot [])
 
 binding : FnBuilder -> UOpId -> Maybe LocalDef
@@ -322,7 +322,7 @@ atSite loc = either (Left . badOperand loc . show) Right
 enter : Body -> Ty -> List (Ty, OwnershipMode) -> FnBuilder -> (List UOpId, FnBuilder)
 enter body ret params b =
   let rid = b.nextRgn
-      (env, scopes) = if isIsolatedKind (bodyKind body) then (IntMap.empty, [[]])
+      (env, scopes) = if isIsolatedKind (bodyKind body) then (IntMap.empty, emptyScopes)
                         else (b.current.bindings, pushScope b.current.scopes)
       (sub, next) = openRegion rid ret params b.nextNode env scopes
   in (map argId sub.args, { nextRgn := S rid, nextNode := next, current := sub
@@ -363,12 +363,12 @@ public export
 RegionEnd : Type
 RegionEnd = (RegionExit, FnBuilder)
 
-checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> String -> Either RegionError ()
+checkedCall : FnBuilder -> FnInfo -> List UOpId -> Ty -> CallKind -> Either RegionError ()
 checkedCall b info ids ret kind = do
   ts <- operandTypes b ids
   let sig = MkFnSig info.mangledName info.paramTys info.retTy
   either (Left . ErrBinding . show) Right
-    (checkSignature b.nextNode sig ts (Just ret) kind)
+    (checkSignature b.nextNode sig ts ret kind)
 
 terminal : RegionExit -> FnBuilder -> Either RegionError UOpNode
 terminal exit b =
@@ -381,7 +381,7 @@ terminal exit b =
       unless (isScrutTyBool t) $ Left (ErrBinding ("invalid switch on " ++ show t))
       pure (mkTermNode uid home [u] (InstSwitch arms def)).node
     TailTo info args => do
-      checkedCall b info args b.current.result "tail call"
+      checkedCall b info args b.current.result TailCall
       pure (mkTermNode uid home args (InstTailCall info.mangledName)).node
     CrashAt cause loc => crash cause loc []
     CrashMessage loc u => crash CrashUserMessage loc [u]
@@ -626,14 +626,14 @@ export
 emitCall : Loc -> FnInfo -> List UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitCall loc info args b = do
   let ty = info.retTy
-  atSite loc (checkedCall b info args ty "call")
+  atSite loc (checkedCall b info args ty DirectCall)
   pure (emitStmt (InstCall info.mangledName) ty args b)
 
 emitExternal : Loc -> RustRegistry -> External -> Ty -> List UOpId -> FnBuilder ->
                Either FrontErr (UOpId, FnBuilder)
 emitExternal loc imports target ret ids b = do
   ts <- atSite loc (operandTypes b ids)
-  Right () <- pure (checkExternal imports target ts ret) | Left e => Left (badOperand loc e)
+  Right () <- pure (checkExternal imports target ts ret) | Left e => Left (badOperand loc (show e))
   pure (emitStmt (InstExtCall target) ret ids b)
 
 export

@@ -230,7 +230,7 @@ amounts origin a = case originalName a of
   Nothing => Right (map result a.fields)
   Just _ => do
     Just input <- pure origin
-      | Nothing => Left (ErrUnverifiedCredit a.site "missing suspension source")
+      | Nothing => Left (ErrUnverifiedCredit a.site CFMissingSuspensionSource)
     traverse (saved input.siteCredits) a.fields
   where
     result : Spill a.packing -> Maybe Credit
@@ -244,7 +244,7 @@ amounts origin a = case originalName a of
         let k = quantity amount
             expected = case role of Held n => n; _ => 0
         if k /= expected || (k == 0 && slotMode role == Owned)
-          then Left (ErrUnverifiedCredit f.source "frame slot changed reference count")
+          then Left (ErrUnverifiedCredit f.source CFFrameSlotCountChanged)
           else Right amount
 
 -- A worker returns through the dispatcher for its own result type.
@@ -282,7 +282,7 @@ destinations targets a r all = case (a.continuation, a.destinations) of
   _ => bad
   where
     bad : Check Claims
-    bad = Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site "broken frame destination"))
+    bad = Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site CFBrokenFrameDestination))
 
 -- A shallow reset after resumption may rely on a tag selected before
 -- suspension. Recover only facts established at the original call and
@@ -333,7 +333,7 @@ recordSite : (layouts : LayoutTable) -> Sources layouts -> Targets -> SM.SortedM
              Claims -> Activation -> Check Claims
 recordSite layouts sources targets graphs all a = do
   Just r <- pure (route graphs a)
-    | Nothing => Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site "invalid frame save or restore"))
+    | Nothing => Left (ErrOwnershipInFunction a.caller (ErrUnverifiedCredit a.site CFInvalidFrameRoute))
   let origin = SM.lookup a.original sources
   counts <- amounts origin a
   start <- destinations targets a r (update a.dispatch (seen r.leave) (update a.caller (seen r.enter) all))
@@ -377,7 +377,7 @@ verifyFrameCredits layouts counted m linked loans = do
     audit claims sigs (Built g grants via) = do
       let c = fromMaybe empty (SM.lookup g.fnName claims)
       Nothing <- pure (find (\n => n.op == OpFrameOp && not (SS.contains n.nodeId c.checked)) g.nodes)
-        | Just n => Left (ErrUnverifiedCredit n.nodeId "unmatched frame operation")
+        | Just n => Left (ErrUnverifiedCredit n.nodeId CFUnmatchedFrameOp)
       let facts = pendingChecks g
       ok <- relocated layouts sigs c.passed g facts
       let pins = foldl (\m, grant => let (u, roots) = terminalGrant grant in SM.insert u roots m) SM.empty grants

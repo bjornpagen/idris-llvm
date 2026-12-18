@@ -3,9 +3,12 @@
 ||| Human-readable `.uir` printer using single-source names from `UOp.Op`.
 module UOp.Codec
 
+import Control.WellFounded
 import Data.Bits
+import Data.DPair
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
@@ -49,6 +52,24 @@ public export
 escapeUirString : String -> String
 escapeUirString s = pack (foldl escapeChar [] (reverse (unpack s)))
 
+isBareIdentChar : Char -> Bool
+isBareIdentChar c =
+  let cp = ord c
+  in (cp >= ord 'a' && cp <= ord 'z')
+  || (cp >= ord 'A' && cp <= ord 'Z')
+  || (cp >= ord '0' && cp <= ord '9')
+  || c == '_' || c == '.' || c == '$' || c == '-'
+
+||| Emit bare ASCII identifier tokens verbatim and quote/escape names containing
+||| whitespace, quotes, newlines, control characters, or punctuation delimiters.
+public export
+escapeUirIdent : String -> String
+escapeUirIdent s =
+  let cs = unpack s
+  in if not (null cs) && all isBareIdentChar cs
+       then s
+       else "\"" ++ escapeUirString s ++ "\""
+
 showConst : ConstVal -> String
 showConst CUnit          = "()"
 showConst (CBool True)   = "true"
@@ -61,69 +82,68 @@ showConst (CStr s)       = "\"" ++ escapeUirString s ++ "\""
 showConst (CAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
 
 showOperands : Instruction -> String
-showOperands InstWhere = ""
-showOperands InstTag = ""
-showOperands InstApply = ""
-showOperands InstArrayIndex = ""
-showOperands InstDup = ""
-showOperands InstIsUnique = ""
-showOperands (InstReset ReleaseFields) = " .release"
-showOperands (InstReset (TakeFields s c)) = " .take sum#" ++ show s ++ ".c" ++ show c
-showOperands InstReturn = ""
-showOperands (InstConst c) = " " ++ showConst c
-showOperands (InstAlu aop) = "." ++ aluOpName aop
-showOperands (InstCast cop) = "." ++ castOpName cop
-showOperands (InstGuard g c l) = " " ++ guardKindName g ++ "!" ++ crashCauseName c ++ "@" ++ show l
-showOperands (InstCrash c l) = " " ++ crashCauseName c ++ "@" ++ show l
-showOperands (InstCall fn) = " @" ++ fn
-showOperands (InstTailCall fn) = " @" ++ fn
-showOperands (InstExtCall target) = " @" ++ externalName target
-showOperands (InstJump r) = " r" ++ show r
-showOperands (InstSwitch arms defR) =
-  " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)
-  ++ "] default=>r" ++ show defR
-showOperands (InstCon sid cid kind) =
-  " sum#" ++ show sid ++ ".c" ++ show cid
-  ++ case kind of
-       FreshCell => ""
-       StaticCell => " static"
-       OpenFields m _ => " holes=" ++ show m
-showOperands (InstField sid cid idx) = " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
-showOperands (InstLambda cid r) = " clos#" ++ show cid ++ " r" ++ show r
-showOperands (InstMemoDelay caf r) = (if caf then " caf r" else " r") ++ show r
-showOperands (InstMemoForce l) = " @" ++ show l
-showOperands (InstArrayBuild rk r) = " rank=" ++ show rk ++ " r" ++ show r
-showOperands (InstArrayView rk) = " rank=" ++ show rk
-showOperands (InstRange ax r) = " ." ++ axisKindName ax ++ " r" ++ show r
-showOperands (InstReduce step fp r) = " ." ++ acOpName step.operation ++ " " ++ fpContractName fp ++ " r" ++ show r
-showOperands (InstAlloc ak) = " ." ++ allocKindName ak
-showOperands InstLoad = ""
-showOperands InstStore = ""
-showOperands (InstArrayUpdate r) = " r" ++ show r
-showOperands (InstDrop dk) = " ." ++ dropKindName dk
-showOperands (InstReuse sid cid plan) =
-  " sum#" ++ show sid ++ ".c" ++ show cid
-  ++ case plan of
-       TryReuse m => " try mask=" ++ show m
-       RetagCell => " retag"
-       SameCtor m => " same_ctor mask=" ++ show m
-showOperands (InstHole hk) = " ." ++ holeKindName hk
-showOperands (InstFrameOp fk n) = " ." ++ frameKindName fk ++ "#" ++ show n
-showOperands (InstBarrier sc) = " ." ++ memScopeName sc
-showOperands (InstExchange sc ch) = " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
-showOperands (InstShuffle sm) = " ." ++ shuffleModeName sm
-
-showIds : List UOpId -> String
-showIds xs = joinBy ", " (map (\u => "v" ++ show u) xs)
-
-showBlockArg : BlockArg -> String
-showBlockArg a = "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
+showOperands ins =
+  let formatLoc = \l => escapeUirIdent l.file ++ ":" ++ show l.line ++ ":" ++ show l.col
+  in case ins of
+    InstWhere => ""
+    InstTag => ""
+    InstApply => ""
+    InstArrayIndex => ""
+    InstDup => ""
+    InstIsUnique => ""
+    InstReset ReleaseFields => " .release"
+    InstReset (TakeFields s c) => " .take sum#" ++ show s ++ ".c" ++ show c
+    InstReturn => ""
+    InstConst c => " " ++ showConst c
+    InstAlu aop => "." ++ aluOpName aop
+    InstCast cop => "." ++ castOpName cop
+    InstGuard g c l => " " ++ guardKindName g ++ "!" ++ crashCauseName c ++ "@" ++ formatLoc l
+    InstCrash c l => " " ++ crashCauseName c ++ "@" ++ formatLoc l
+    InstCall fn => " @" ++ escapeUirIdent fn
+    InstTailCall fn => " @" ++ escapeUirIdent fn
+    InstExtCall (BuiltinCall s) => " @builtin:" ++ escapeUirIdent (symName s)
+    InstExtCall (RustCall nm) => " @rust:" ++ escapeUirIdent nm
+    InstJump r => " r" ++ show r
+    InstSwitch arms defR =>
+      " [" ++ joinBy ", " (map (\(k, r) => show k ++ "=>r" ++ show r) arms)
+      ++ "] default=>r" ++ show defR
+    InstCon sid cid kind =>
+      " sum#" ++ show sid ++ ".c" ++ show cid
+      ++ case kind of
+           FreshCell => ""
+           StaticCell => " static"
+           OpenFields m _ => " holes=" ++ show m
+    InstField sid cid idx => " sum#" ++ show sid ++ ".c" ++ show cid ++ "." ++ show idx
+    InstLambda cid r => " clos#" ++ show cid ++ " r" ++ show r
+    InstMemoDelay caf r => (if caf then " caf r" else " r") ++ show r
+    InstMemoForce l => " @" ++ formatLoc l
+    InstArrayBuild rk r => " rank=" ++ show rk ++ " r" ++ show r
+    InstArrayView rk => " rank=" ++ show rk
+    InstRange ax r => " ." ++ axisKindName ax ++ " r" ++ show r
+    InstReduce step fp r => " ." ++ acOpName step.operation ++ " " ++ fpContractName fp ++ " r" ++ show r
+    InstAlloc ak => " ." ++ allocKindName ak
+    InstLoad => ""
+    InstStore => ""
+    InstArrayUpdate r => " r" ++ show r
+    InstDrop dk => " ." ++ dropKindName dk
+    InstReuse sid cid plan =>
+      " sum#" ++ show sid ++ ".c" ++ show cid
+      ++ case plan of
+           TryReuse m => " try mask=" ++ show m
+           RetagCell => " retag"
+           SameCtor m => " same_ctor mask=" ++ show m
+    InstHole hk => " ." ++ holeKindName hk
+    InstFrameOp fk n => " ." ++ frameKindName fk ++ "#" ++ show n
+    InstBarrier sc => " ." ++ memScopeName sc
+    InstExchange sc ch => " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
+    InstShuffle sm => " ." ++ shuffleModeName sm
 
 printNode : UOpNode -> String
 printNode nd =
-  "    v" ++ show nd.nodeId ++ " = " ++ opName nd.op ++ showOperands nd.instr
-  ++ (if isNil nd.src then "" else " (" ++ showIds nd.src ++ ")")
-  ++ " : " ++ show nd.ty
+  let showIds = \xs => joinBy ", " (map (\u => "v" ++ show u) xs)
+  in "    v" ++ show nd.nodeId ++ " = " ++ opName nd.op ++ showOperands nd.instr
+     ++ (if isNil nd.src then "" else " (" ++ showIds nd.src ++ ")")
+     ++ " : " ++ show nd.ty
 
 -- Build buckets in input order, even for sparse IDs after rewriting.
 bucketBy : Ord k => (a -> k) -> List a -> SM.SortedMap k (List a)
@@ -131,53 +151,95 @@ bucketBy key xs =
   foldl (\m, x => let i = key x in SM.insert i (x :: fromMaybe [] (SM.lookup i m)) m)
         SM.empty (reverse xs)
 
-printRegion : SM.SortedMap RegionId (List UOpNode) -> RegionNode -> String
-printRegion byHome rn =
-  let nodes = fromMaybe [] (SM.lookup rn.rgnId byHome)
-      hdr  = "  r" ++ show rn.rgnId ++ "[" ++ rgnKindName rn.kind ++ "]"
-             ++ (case rn.parent of Nothing => ""; Just p => "^r" ++ show p)
-             ++ "(" ++ joinBy ", " (map showBlockArg rn.args) ++ "):"
-      -- The statement offset and list order position each declaration.
-      (terms, defs) = partition (\n => n.nodeId == rn.term) nodes
-      stmts = "    stmts [" ++ showIds rn.stmts ++ "]" ++ case rn.decls of
-                [] => ""
-                ds => " decls [" ++ joinBy ", " (map (\(i,r) => show i ++ "=>r" ++ show r) ds) ++ "]"
-      termLine = case terms of
-                   [] => "    <missing term v" ++ show rn.term ++ ">"
-                   tn :: _ => printNode tn
-  in unlines (hdr :: map printNode defs ++ [stmts, termLine])
+-- Extract the first region with `rid`, returning a strictly shorter remainder so
+-- preorder traversal descends on `SizeAccessible` with zero fuel and never truncates.
+takeRegion : RegionId -> (xs : List RegionNode) ->
+             Maybe (RegionNode, Subset (List RegionNode) (\ys => LT (length ys) (length xs)))
+takeRegion _ [] = Nothing
+takeRegion rid (r :: rs) =
+  if r.rgnId == rid then Just (r, Element rs (LTESucc reflexive))
+  else case takeRegion rid rs of
+    Nothing => Nothing
+    Just (found, Element rest lt) => Just (found, Element (r :: rest) (LTESucc lt))
+
+-- Pop the first stack entry still present in `rem`, returning its strictly
+-- shorter unvisited remainder so `walk` descends directly on `SizeAccessible`.
+popNext : List RegionId -> (rem : List RegionNode) ->
+          Maybe (RegionNode, List RegionId, Subset (List RegionNode) (\ys => LT (length ys) (length rem)))
+popNext [] _ = Nothing
+popNext (rid :: rest) rem =
+  case takeRegion rid rem of
+    Nothing => popNext rest rem
+    Just (rn, rem') => Just (rn, rest, rem')
 
 ||| Order regions parent-first (preorder from `rootId`, followed by any orphans)
 ||| so printed `.uir` functions define values before child regions use them.
 orderRegionsParentFirst : RegionId -> List RegionNode -> List RegionNode
-orderRegionsParentFirst rootId rgns = case lookupRegion rootId rgns of
-  Nothing => rgns
-  Just root =>
-    let children = bucketBy (.parent) rgns
-        (ordRev, vis) = go children (S (length rgns)) [root] [] SS.empty
-        orphans = filter (\rn => not (SS.contains rn.rgnId vis)) rgns
-    in reverse ordRev ++ orphans
+orderRegionsParentFirst rootId rgns =
+  let kids = map (map (.rgnId)) (bucketBy (.parent) rgns)
+      (ordRev, orphans) = walk kids rgns (sizeAccessible rgns) [rootId] []
+  in reverse ordRev ++ orphans
   where
-    -- One initial root plus at most one parent edge per region.
-    go : SM.SortedMap (Maybe RegionId) (List RegionNode) -> Nat ->
-         List RegionNode -> List RegionNode -> SS.SortedSet RegionId ->
-         (List RegionNode, SS.SortedSet RegionId)
-    go _ Z _ acc vis = (acc, vis)
-    go _ _ [] acc vis = (acc, vis)
-    go children (S k) (rn :: stk) acc vis =
-      if SS.contains rn.rgnId vis then go children k stk acc vis
-      else let kids = fromMaybe [] (SM.lookup (Just rn.rgnId) children)
-           in go children k (kids ++ stk) (rn :: acc) (SS.insert rn.rgnId vis)
+    walk : SM.SortedMap (Maybe RegionId) (List RegionId) ->
+           (rem : List RegionNode) -> (0 _ : SizeAccessible rem) ->
+           List RegionId -> List RegionNode -> (List RegionNode, List RegionNode)
+    walk kids rem (Access rec) stk acc =
+      case popNext stk rem of
+        Nothing => (acc, rem)
+        Just (rn, rest, Element rem' lt) =>
+          let childIds = fromMaybe [] (SM.lookup (Just rn.rgnId) kids)
+          in walk kids rem' (rec rem' lt) (childIds ++ rest) (rn :: acc)
 
 ||| The root block prints the complete function parameter signature.
 public export
 printFn : FnGraph -> String
 printFn fg =
-  let hdr  = "fn @" ++ fg.fnName ++ " -> " ++ show fg.retTy
+  let hdr  = "fn @" ++ escapeUirIdent fg.fnName ++ " -> " ++ show fg.retTy
              ++ " [root=r" ++ show fg.root ++ "] {"
       byHome = bucketBy (.home) fg.nodes
       orderedRgns = orderRegionsParentFirst fg.root fg.regions
-  in hdr ++ "\n" ++ fastConcat (map (printRegion byHome) orderedRgns) ++ "}\n"
+      rgnIds = SS.fromList (map (.rgnId) fg.regions)
+      orphans = filter (\nd => not (SS.contains nd.home rgnIds)) fg.nodes
+      orphanSec = case orphans of
+                    [] => ""
+                    os => "  ; orphan nodes:\n"
+                          ++ fastConcat (map (\nd => printNode nd ++ " ; home=r" ++ show nd.home ++ "\n") os)
+      showIds = \xs => joinBy ", " (map (\u => "v" ++ show u) xs)
+      showBlockArg = \a => "v" ++ show a.argId ++ " : " ++ show a.argMode ++ " " ++ show a.argTy
+      printRegion = \rn =>
+        let nodes = fromMaybe [] (SM.lookup rn.rgnId byHome)
+            rhdr  = "  r" ++ show rn.rgnId ++ "[" ++ rgnKindName rn.kind ++ "]"
+                    ++ (case rn.parent of Nothing => ""; Just p => "^r" ++ show p)
+                    ++ "(" ++ joinBy ", " (map showBlockArg rn.args) ++ "):"
+            -- The statement offset and list order position each declaration.
+            (terms, defs) = partition (\n => n.nodeId == rn.term) nodes
+            stmts = "    stmts [" ++ showIds rn.stmts ++ "]" ++ case rn.decls of
+                      [] => ""
+                      ds => " decls [" ++ joinBy ", " (map (\(i,r) => show i ++ "=>r" ++ show r) ds) ++ "]"
+            termLines = case terms of
+                          []         => ["    <missing term v" ++ show rn.term ++ ">"]
+                          [tn]       => [printNode tn]
+                          tn :: rest => printNode tn :: "    ; extra terminators:" :: map printNode rest
+        in unlines (rhdr :: map printNode defs ++ stmts :: termLines)
+  in hdr ++ "\n" ++ fastConcat (map printRegion orderedRgns) ++ orphanSec ++ "}\n"
+
+||| Render a complete `.uir` module in canonical ASCII form, including entry point,
+||| sum declarations, closure family signatures, and all function bodies.
+public export
+printModuleAscii : UIRModule -> String
+printModuleAscii m =
+  let showSum = \(sid, ctors) =>
+        "sum #" ++ show sid ++ " = "
+        ++ joinBy " | " (map (\fs => "(" ++ joinBy ", " (map show fs) ++ ")") ctors) ++ "\n"
+      showParam = \(t, mode) => show mode ++ " " ++ show t
+      showClos = \(cid, sig) =>
+        "clos #" ++ show cid ++ " = ("
+        ++ joinBy ", " (map showParam sig.argParams)
+        ++ ") -> " ++ show sig.resTy ++ "\n"
+  in fastConcat ("; entry @" :: escapeUirIdent m.entryName :: "\n"
+                 :: (map showSum m.sums
+                     ++ map showClos (zip [0 .. length m.closures] m.closures)
+                     ++ map printFn m.fns))
 
 public export
 Show FnGraph where

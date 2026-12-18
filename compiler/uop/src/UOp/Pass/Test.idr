@@ -104,7 +104,7 @@ runValue : UIRModule -> List Val -> Either String Integer
 runValue m args = do
   fg <- entry m
   case runFn 256 m.fns fg args emptyHeap of
-    OutReturned (VBits W64 Signed raw) _ => Right (interpBits W64 Signed raw)
+    OutReturned (VBits W64 Signed raw) _ => Right (interpWord W64 Signed raw)
     OutReturned v _ => Left ("unexpected return value " ++ show v)
     OutCrashed c _ _ => Left ("crashed " ++ show c)
     OutExited c _ => Left ("exited " ++ show c)
@@ -127,7 +127,7 @@ answer name source closed args expected = do
 
 closureChecks : Either String (List String)
 closureChecks = do
-  let i = VBits W64 Signed
+  let i = mkVBits W64 Signed
       args = [i 100,i 3,i 7]
   (first, s1) <- close single
   (joined, s2) <- close choice

@@ -97,22 +97,74 @@ record WireDef where
   name : String
   constructors : List (List WireShape)
 
+||| Closed binary IDRC contract decoding error sum.
+public export
+data ContractError
+  = ErrInvalidExtent
+  | ErrInvalidUtf8
+  | ErrEmptyOrTruncatedName
+  | ErrMissingShape
+  | ErrInvalidShapeTag Bits8
+  | ErrDuplicateName String
+  | ErrInvalidResultTag
+  | ErrEmptyDataType
+  | ErrExpectedRelease
+  | ErrTruncatedContract Nat Nat
+  | ErrTrailingContractBytes
+  | ErrInvalidOperationTable
+  | ErrUnknownDataType
+
+public export
+Eq ContractError where
+  ErrInvalidExtent           == ErrInvalidExtent           = True
+  ErrInvalidUtf8             == ErrInvalidUtf8             = True
+  ErrEmptyOrTruncatedName    == ErrEmptyOrTruncatedName    = True
+  ErrMissingShape            == ErrMissingShape            = True
+  ErrInvalidShapeTag a       == ErrInvalidShapeTag b       = a == b
+  ErrDuplicateName a         == ErrDuplicateName b         = a == b
+  ErrInvalidResultTag        == ErrInvalidResultTag        = True
+  ErrEmptyDataType           == ErrEmptyDataType           = True
+  ErrExpectedRelease         == ErrExpectedRelease         = True
+  ErrTruncatedContract a1 b1 == ErrTruncatedContract a2 b2 = a1 == a2 && b1 == b2
+  ErrTrailingContractBytes   == ErrTrailingContractBytes   = True
+  ErrInvalidOperationTable   == ErrInvalidOperationTable   = True
+  ErrUnknownDataType         == ErrUnknownDataType         = True
+  _                          == _                          = False
+
+public export
+Show ContractError where
+  show ErrInvalidExtent         = "invalid IDRC extent"
+  show ErrInvalidUtf8           = "invalid UTF-8 in IDRC name"
+  show ErrEmptyOrTruncatedName  = "empty or truncated IDRC name"
+  show ErrMissingShape          = "missing IDRC shape"
+  show (ErrInvalidShapeTag b)   = "invalid IDRC shape tag " ++ show b
+  show (ErrDuplicateName name)  = "duplicate IDRC name " ++ name
+  show ErrInvalidResultTag      = "invalid IDRC result"
+  show ErrEmptyDataType         = "empty IDRC data type"
+  show ErrExpectedRelease       = "expected IDRC release contract"
+  show (ErrTruncatedContract expected actual) =
+    "truncated IDRC release contract (expected " ++ show expected ++ " bytes, got " ++ show actual ++ ")"
+  show ErrTrailingContractBytes = "trailing IDRC bytes"
+  show ErrInvalidOperationTable = "invalid IDRC operation table"
+  show ErrUnknownDataType       = "unknown IDRC data type"
+
 Reader : Type -> Type
-Reader a = List Bits8 -> Either String (a, List Bits8)
+Reader a = List Bits8 -> Either ContractError (a, List Bits8)
 
 -- IDRC counts are canonical ULEB32 even on 64-bit machines.
 export
-extent : List Bits8 -> Either String (Nat, List Bits8)
-extent bs = do
-  (n, _) <- decodeNat (take 5 bs)
-  let encoded = encodeNat n
-  if n <= 4294967295 && isPrefixOf encoded bs
-     then Right (n, drop (length encoded) bs)
-     else Left "invalid IDRC extent"
+extent : List Bits8 -> Either ContractError (Nat, List Bits8)
+extent bs = case decodeNat (take 5 bs) of
+  Left _ => Left ErrInvalidExtent
+  Right (n, _) =>
+    let encoded = encodeNat n
+    in if n <= 4294967295 && isPrefixOf encoded bs
+         then Right (n, drop (length encoded) bs)
+         else Left ErrInvalidExtent
 
 -- Validate before making a host String. Replacing a malformed scalar would
 -- give distinct wire identifiers the same name.
-characters : List Bits8 -> Either String (List Char)
+characters : List Bits8 -> Either ContractError (List Char)
 characters [] = Right []
 characters (b :: bs) =
   if b < 128 then (chr (cast b) ::) <$> characters bs else
@@ -135,27 +187,27 @@ characters (b :: bs) =
           [] => invalid
     [] => invalid
   where
-    invalid : Either String (List Char)
-    invalid = Left "invalid UTF-8 in IDRC name"
+    invalid : Either ContractError (List Char)
+    invalid = Left ErrInvalidUtf8
     digit : Bits8 -> Int
     digit c = cast c - 128
     cont : Bits8 -> Bool
     cont c = c >= 128 && c < 192
-    consCode : Int -> Either String (List Char) -> Either String (List Char)
+    consCode : Int -> Either ContractError (List Char) -> Either ContractError (List Char)
     consCode c = map (chr c ::)
 
 label : Reader String
 label bs = do
   (n, rest) <- extent bs
   let (bytes, after) = splitAt n rest
-  True <- pure (n > 0 && length bytes == n) | _ => Left "empty or truncated IDRC name"
+  True <- pure (n > 0 && length bytes == n) | _ => Left ErrEmptyOrTruncatedName
   cs <- characters bytes
   pure (pack cs, after)
 
 shape : Reader WireShape
-shape [] = Left "missing IDRC shape"
+shape [] = Left ErrMissingShape
 shape (b :: rest) = case readTag b of
-  Nothing => Left "invalid IDRC shape"
+  Nothing => Left (ErrInvalidShapeTag b)
   Just WNamed => map (mapFst Named) (label rest)
   Just WList => map (mapFst Sequence) (shape rest)
   Just WMaybe => map (mapFst Optional) (shape rest)
@@ -170,7 +222,7 @@ members read bs = do
     go Z _ acc tail = Right (reverse acc, tail)
     go (S n) seen acc bytes = do
       (name, body) <- label bytes
-      False <- pure (Set.contains name seen) | _ => Left ("duplicate IDRC name " ++ name)
+      False <- pure (Set.contains name seen) | _ => Left (ErrDuplicateName name)
       (item, tail) <- read body
       go n (Set.insert name seen) ((name, item) :: acc) tail
 
@@ -187,26 +239,26 @@ operation bs = do
     1 :: body => do
       (failure, tail) <- shape body
       Right (MkWireOp id args result (Just failure), tail)
-    _ => Left "invalid IDRC result"
+    _ => Left ErrInvalidResultTag
 
 constructors : Reader (List (List WireShape))
 constructors bs = do
   (ctors, tail) <- members fields bs
-  False <- pure (null ctors) | _ => Left "empty IDRC data type"
+  False <- pure (null ctors) | _ => Left ErrEmptyDataType
   pure (map snd ctors, tail)
 
 export
-decodeRelease : List Bits8 -> Either String (List WireOp, List WireDef)
+decodeRelease : List Bits8 -> Either ContractError (List WireOp, List WireDef)
 decodeRelease bytes = do
-  True <- pure (isPrefixOf releaseHeader bytes) | _ => Left "expected IDRC release contract"
+  True <- pure (isPrefixOf releaseHeader bytes) | _ => Left ErrExpectedRelease
   (_, body) <- label (drop (length releaseHeader) bytes)
   (exports, types) <- members operation body
-  (defs, []) <- members constructors types | _ => Left "trailing IDRC bytes"
+  (defs, []) <- members constructors types | _ => Left ErrTrailingContractBytes
   let ops = map snd exports
-  True <- pure (not (null ops) && sequential 0 ops) | _ => Left "invalid IDRC operation table"
+  True <- pure (not (null ops) && sequential 0 ops) | _ => Left ErrInvalidOperationTable
   let names = Set.fromList (map fst defs)
   True <- pure (all (validOp names) ops && all (all (all (valid names)) . snd) defs)
-    | _ => Left "unknown IDRC data type"
+    | _ => Left ErrUnknownDataType
   pure (ops, map (uncurry MkWireDef) defs)
   where
     sequential : Nat -> List WireOp -> Bool

@@ -3,6 +3,7 @@
 ||| Exercise legality and pricing on the same contractions the emitters consume.
 module UOp.Schedule.Test
 
+import Data.Fin
 import Data.List
 import Data.Maybe
 import Data.Nat
@@ -27,7 +28,7 @@ import UOp.Schedule.Search
 ||| Pin resource and instruction capabilities used by the schedule checks.
 public export
 0 hwProfilesConsistent :
-  ( (hwProfileFor HwMetalM6).maxSharedBytes = UOp.TargetProofs.targetMetalM6.sharedMemBytes
+  ( (hwProfileFor HwMetalM6).maxSharedBytes = (metalCaps MetalM6).sharedMemBytes
   , (hwProfileFor HwPtxSm86).maxSharedBytes = UOp.Schedule.Spec.sm86Limits.maxStaticSharedBytes
   , (hwProfileFor HwPtxSm86).supportsCpAsync = True
   , (hwProfileFor HwMetalM6).supportsCpAsync = False
@@ -44,7 +45,7 @@ resourceProofs v = (v.fitsShared, v.fitsThreads, v.fitsRegs)
 
 public export
 0 scheduleProofBundle :
-  ( ((k, r1, r2 : Nat) -> LTE (S r1) 32 -> LTE (S r2) 32 -> paddedBank32 k r1 = paddedBank32 k r2 -> r1 = r2)
+  ( ((k : Nat) -> (r1, r2 : Fin 32) -> paddedBank32 k r1 = paddedBank32 k r2 -> r1 = r2)
   , ((row, c1, c2 : BankIdx32) -> xorBank row c1 = xorBank row c2 -> c1 = c2)
   , ((xs : List Nat) -> onlineRun (0, 0, 0) xs = (length xs, maxList 0 xs, sumGaps (maxList 0 xs) xs))
   )
@@ -149,7 +150,7 @@ widenedProduct contract = productDesc
 checkWinner : ContractionDesc -> HwId -> Either String (ContractionSchedule, Bool)
 checkWinner d hid = do
   let hw = hwProfileFor hid
-      regs = if hid == HwPtxSm86 then 96 else 48
+      regs : Nat = if hid == HwPtxSm86 then 96 else 48
       baseline = if hw.isGpu
         then MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False TileScalarExact 0 regs
         else MkContractionSchedule 1 (cpuLanes hw d.accTy) 1 1 1 1 1 False False 0 1 False TileCpuRegBlock 0 4
@@ -225,7 +226,7 @@ runLegalityTests = do
 
 runPropertySearch : Either String String
 runPropertySearch = do
-  let dims = [(1,8,8), (5,5,5), (17,37,53), (128,128,64)]
+  let dims : List (Nat, Nat, Nat) = [(1,8,8), (5,5,5), (17,37,53), (128,128,64)]
       permissions = [MkFpContract f r False False False | f <- [False,True], r <- [False,True]]
   for_ dims $ \(m,n,k) =>
    for_ permissions $ \contract =>
@@ -237,12 +238,12 @@ runPropertySearch = do
   Right ("PASS: checked contraction schedules for " ++ show (length allHwIds) ++ " named cost profiles")
 
 i64Val : Integer -> Val
-i64Val x = VBits W64 Signed (maskBits W64 x)
+i64Val x = mkVBits W64 Signed x
 
-mkI64Array : List Integer -> Heap -> (Addr, Heap)
+mkI64Array : List Integer -> Heap -> (ArrAddr, Heap)
 mkI64Array xs h = allocArray (map i64Val xs) h
 
-readI64Array : Addr -> Heap -> Either String (List Integer)
+readI64Array : ArrAddr -> Heap -> Either String (List Integer)
 readI64Array a h =
   case lookup a h.arrays of
     Just (ArrLive _ slots) => mapSlots slots
@@ -250,10 +251,10 @@ readI64Array a h =
   where
     mapSlots : List ArraySlot -> Either String (List Integer)
     mapSlots [] = Right []
-    mapSlots (SlotVal (VBits W64 Signed x) :: ss) = map (interpBits W64 Signed x ::) (mapSlots ss)
+    mapSlots (SlotVal (VBits W64 Signed x) :: ss) = map (interpWord W64 Signed x ::) (mapSlots ss)
     mapSlots _ = Left "unexpected array slot"
 
-evalKernelOut : String -> FnGraph -> List Val -> Addr -> Heap -> Either String (List Integer)
+evalKernelOut : String -> FnGraph -> List Val -> ArrAddr -> Heap -> Either String (List Integer)
 evalKernelOut lbl fg args outAddr h0 = do
   _ <- assertOk ("verify " ++ lbl) (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
   case runFn 50000 [fg] fg args h0 of

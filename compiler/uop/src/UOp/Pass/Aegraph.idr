@@ -10,7 +10,6 @@ import UOp.Arena
 import UOp.Bits
 import UOp.Op
 import public UOp.Pass.DivConst
-import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
@@ -159,40 +158,40 @@ algebra get n = case (n.instr,n.src,n.ty) of
 
 -- Score only work strictly inside the cut. Values produced by other
 -- statements and shared operands cost nothing to reuse.
-price : HwTarget -> Instruction -> Nat
+price : Bool -> Instruction -> Nat
 price _ (InstConst _) = 0
 price _ InstWhere = 2
-price t (InstAlu op) = case op of
-  AluFma => if t.hasFma then 3 else 10
+price hasFma (InstAlu op) = case op of
+  AluFma => if hasFma then 3 else 10
   AluMul => 3
   AluXor => 2
   _ => if aluRequiresNonZero op then 18 else 1
 price _ _ = 1
 
-weighOp : HwTarget -> AluOp -> Ty -> List Ty -> Nat -> Maybe (Ty, Nat)
-weighOp hw op t ts c = do
+weighOp : Bool -> AluOp -> Ty -> List Ty -> Nat -> Maybe (Ty, Nat)
+weighOp hasFma op t ts c = do
   guard (not (aluRequiresNonZero op) && aluTypesOk op ts t)
-  Just (t,c + price hw (InstAlu op))
+  Just (t,c + price hasFma (InstAlu op))
 
-weigh : HwTarget -> (UOpId -> Maybe Ty) -> PeepExpr -> Maybe (Ty,Nat)
+weigh : Bool -> (UOpId -> Maybe Ty) -> PeepExpr -> Maybe (Ty,Nat)
 weigh _ ty (PVar u) = map (\t => (t,0)) (ty u)
 weigh _ _ (PConst cv) = let t = constTy cv in guard (not (isManagedTy t)) $> (t,0)
-weigh hw ty (PCast op t e) = do
-  (a,c) <- weigh hw ty e
+weigh hasFma ty (PCast op t e) = do
+  (a,c) <- weigh hasFma ty e
   guard (not (isManagedTy t || isManagedTy a) && castTypesOk op a t)
   Just (t,S c)
-weigh hw ty (PUnary op t x) = do
-  (a,c) <- weigh hw ty x
-  weighOp hw op t [a] c
-weigh hw ty (PBin op t x y) = do
-  (a,c) <- weigh hw ty x
-  (b,d) <- weigh hw ty y
-  weighOp hw op t [a,b] (c+d)
+weigh hasFma ty (PUnary op t x) = do
+  (a,c) <- weigh hasFma ty x
+  weighOp hasFma op t [a] c
+weigh hasFma ty (PBin op t x y) = do
+  (a,c) <- weigh hasFma ty x
+  (b,d) <- weigh hasFma ty y
+  weighOp hasFma op t [a,b] (c+d)
 
 export
-selectScalar : HwTarget -> (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) ->
+selectScalar : Bool -> (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) ->
                (UOpId -> UOpId) -> UOpNode -> UOpNode -> Maybe PeepExpr
-selectScalar hw ty get resolve orig n =
+selectScalar hasFma ty get resolve orig n =
   if not (floatingRecipe n) then Nothing else
   case (algebra get n, tryPeepNodeWith get resolve get orig n) of
     (Nothing,Nothing) => Nothing
@@ -200,11 +199,11 @@ selectScalar hw ty get resolve orig n =
   where
     budget : Nat
     budget = foldl (\c,u => case get u of
-      Just v => if floatingRecipe v then c + price hw v.instr else c
-      Nothing => c) (price hw n.instr) (nub n.src)
+      Just v => if floatingRecipe v then c + price hasFma v.instr else c
+      Nothing => c) (price hasFma n.instr) (nub n.src)
 
     choose : (Nat, Maybe PeepExpr) -> Maybe PeepExpr -> (Nat, Maybe PeepExpr)
     choose best Nothing = best
-    choose best (Just e) = case weigh hw ty e of
+    choose best (Just e) = case weigh hasFma ty e of
       Just (t,c) => if t == n.ty && c < fst best then (c,Just e) else best
       Nothing => best

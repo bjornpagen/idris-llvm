@@ -432,7 +432,7 @@ testMosaicMegakernelEmission = do
 -- 7. Verified kernels keep their shape, bindings and arithmetic on both TPU paths.
 
 verifyTpu : FnGraph -> Either String VerifiedKernel
-verifyTpu = verifyKernel (targetHardware TgtTpuV7)
+verifyTpu = verifyKernel targetTpuV7
 
 checkedProduct : Nat -> FpContract -> Either String VerifiedKernel
 checkedProduct inner permissions = verifyTpu (floatProduct TF32 permissions 1024 2048 inner)

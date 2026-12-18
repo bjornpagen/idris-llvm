@@ -211,7 +211,7 @@ emitCaf : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitCaf fc nd input = do
   let ctx = fc.emit
       mdl = ctx.mod
-  let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && mdl.opts.target.arch /= ArchWasm64
+  let True = mdl.shardRole /= ShardMultiLeaf && not mdl.opts.emitNvptxIr && hwBackend mdl.opts.target.hw /= BackendWasm64
     | False => failEmitVal ctx "CAF outside the native root compilation unit"
   let [u] = nd.src | _ => failEmitVal ctx "missing CAF initializer"
   seed <- lookupNatMap fc.nodeMap u

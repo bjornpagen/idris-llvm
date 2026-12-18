@@ -172,7 +172,7 @@ simplifyST st sc original n =
         ty u = map (either id (.ty)) (lookup u ds)
         resolve = \u => fromMaybe u (lookup u pairs)
     case trySimplifyPureWith ty get resolve sc n of
-      SimpNone => pure (maybe SimpNone SimpRecipe (selectScalar st.hw ty get resolve original n))
+      SimpNone => pure (maybe SimpNone SimpRecipe (selectScalar (hwHasFma st.hw) ty get resolve original n))
       simple => pure simple
 
 -- No second graph, synthetic argument nodes, or speculative fresh IDs.

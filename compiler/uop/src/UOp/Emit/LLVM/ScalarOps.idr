@@ -513,10 +513,10 @@ insideAxis ctx ix extent = do
 viewIndex : EmitCtx s -> (UOpId -> ST s LlvmVal) -> (LlvmVal -> ST s ()) ->
             LlvmVal -> StridedView -> List UOpId -> ST s LlvmVal
 viewIndex ctx get require count view indices = do
-  Right (Address _ origins terms) <- pure (indexAddress (Just view) view.base indices)
-    | Left msg => failEmitVal ctx msg
+  Right (_, origins, axes) <- pure (viewIndexAxes view indices)
+    | Left err => failEmitVal ctx (show err)
   origin <- addOrigins (mkConstInt 192 0) origins
-  (ix, ok) <- project origin (mkConstInt 1 1) view.extents terms
+  (ix, ok) <- project origin (mkConstInt 1 1) axes
   cap <- emitCastInst ctx "zext" count (LInt 192)
   fits <- emitICmp ctx "ult" ix cap
   valid <- emitBinOp ctx "and" ok fits
@@ -531,9 +531,9 @@ viewIndex ctx get require count view indices = do
       v <- wide x
       next <- emitBinOp ctx "add" a v
       addOrigins next xs
-    project : LlvmVal -> LlvmVal -> List UOpId -> List (UOpId, UOpId) -> ST s (LlvmVal, LlvmVal)
-    project a ok [] [] = pure (a, ok)
-    project a ok (e :: es) ((i, stride) :: terms) = do
+    project : LlvmVal -> LlvmVal -> List (UOpId, UOpId, UOpId) -> ST s (LlvmVal, LlvmVal)
+    project a ok [] = pure (a, ok)
+    project a ok ((i, e, stride) :: rest) = do
       x <- get i
       limit <- get e
       inside <- insideAxis ctx x limit
@@ -542,8 +542,7 @@ viewIndex ctx get require count view indices = do
       st <- wide stride
       step <- emitBinOp ctx "mul" k st
       next <- emitBinOp ctx "add" a step
-      project next valid es terms
-    project a ok _ _ = do recordError ctx.mod "inconsistent view shape"; pure (a, ok)
+      project next valid rest
 
 -- Row-major flattening is exact on the successful path because the
 -- complete product was checked at construction. Arithmetic before the

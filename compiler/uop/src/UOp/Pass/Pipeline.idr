@@ -203,7 +203,7 @@ rewriteFunctions imports (Scheduled target input _ _ _) = do
   let (simplified, stats) = rewriteModuleWithStats target input.mod
   let (memoized, n) = memoizePureCafs simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
-  closed <- mapLeft ErrSuspension (closeSuspensions (target.triple /= targetWasm64.triple) writers)
+  closed <- mapLeft ErrSuspension (closeSuspensions (hwBackend target /= BackendWasm64) writers)
   verified <- checkStage "rewrite+writers+closures(PostArrays)" PhPostArrays imports closed
   Right (verified, stats, n, sw)
 

@@ -120,7 +120,7 @@ reduceOrderFlags OrderReassocApprox = UOp.Op.nfReduceReassocFlag
 data EmitProfile = EmitM2Live | EmitM6Smoke | EmitM4CoopSmoke
 
 profileTarget : EmitProfile -> HwTarget
-profileTarget EmitM2Live      = targetHardware TgtMetalM2
+profileTarget EmitM2Live      = targetHardware (TgtMetal MetalM2)
 profileTarget EmitM6Smoke     = targetMetalM6
 profileTarget EmitM4CoopSmoke = targetMetalM6
 

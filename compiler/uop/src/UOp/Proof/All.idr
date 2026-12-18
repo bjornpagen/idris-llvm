@@ -6,6 +6,7 @@ module UOp.Proof.All
 
 import Data.Fin
 import Data.Vect
+import UOp.TargetProofs
 import public UOp.Proof.Memory
 import public UOp.Proof.Layout
 import public UOp.Proof.TensorCore
@@ -64,16 +65,18 @@ theoremWitness =
 ||| `Quant`, `TpuV7`) so `--total` guarantees total, escape-hatch-free checking.
 public export
 0 extendedTheoremWitness :
-  ( length UOp.Proof.Targets.allTargetFamilies = 7
-  , (x86Profile Zen3).hasAvx512 = False
-  , (t : MetalTier) -> (metalProfile t).allowsCrossTgSpin = False
+  ( length UOp.TargetProofs.allConcreteTargets = 26
+  , (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)
+  , (x86Caps Zen3).hasAvx512 = False
+  , (t : MetalTier) -> metalAllowsCrossTgSpin t = False
   , SwizzleBijection (Vect 10 Bool)
   , (n : Fin 16) -> (LTE (e2m1TwiceMag n * shiftPow2 3) 96, LTE (S (e2m1TwiceMag n * shiftPow2 3)) 127)
   , ValidScStep ScPush ActScReadDest (ScSrcFree, ScDestPending) (ScSrcFree, ScDestReady) -> Void
   , ValidScStep ScPush ActScPushWaitWrite (ScSrcFree, ScDestPending) (ScSrcFree, ScDestReady)
   )
 extendedTheoremWitness =
-  ( sevenTargetFamilies
+  ( concreteTargetCount
+  , all26TargetsGeomValid
   , zen3NoAvx512Proof
   , metalForbidsCrossTgSpin
   , swizzle343Bijective
@@ -100,14 +103,14 @@ ledgerLines =
   , "                               trustedClosureSound, totalityPreservesCrash, hashConsPurityBoundary"
   , "  [PASS] UOp.Proof.Layout:     smallTagDisjointFromAlignedPtr, nullDisjointFromValidHeap,"
   , "                               nicheAtomDisjointFromValidHeap, guardPageNicheDisjoint,"
-  , "                               dmpPartitionOrdered, alignedAdvancePreservesAlign"
+  , "                               ctorSlotsPtrFirstOrdered, dmpLayoutPartitionSound, alignedAdvancePreservesAlign"
   , "  [PASS] UOp.Proof.TensorCore: metalFragA/B/C_bijective, metalRowColAligned, metalKCoverage,"
   , "                               ampereFragA/B/C_bijective, ampereKLockstep,"
   , "                               xorSwizzleRowInjective, xorSwizzleColInjective"
   , "  [PASS] UOp.Proof.Algebra:    branchlessCmpSound, whereToMinMaxSound,"
   , "                               branchlessUtf8BytesSound, dbmTriangleSound,"
   , "                               dbmInBoundsSound, dbmNonZeroSound"
-  , "  [PASS] UOp.Proof.Targets:    sevenTargetFamilies, mteTopByteDisjointFromNiches,"
+  , "  [PASS] UOp.Proof.Targets:    all26TargetsGeomValid, mteTopByteDisjointFromNiches,"
   , "                               zen3NoAvx512Proof, metalForbidsCrossTgSpin, allTpuProfiles256Mxu"
   , "  [PASS] UOp.Proof.Quant:      swizzle343Bijective, swizzle343ZeroBankConflicts,"
   , "                               e2m1LowByteZeroFp16Exact, tpuV7E2M1ToE4M3FNExact, integerExactMicroscalingFitsInt8"

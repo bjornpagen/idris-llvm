@@ -66,7 +66,7 @@ Show Tree where
   show (PairWrap l r x) = "pair " ++ show l ++ " " ++ show r ++ " " ++ show x
 
 integer : Integer -> Val
-integer x = VBits W64 Signed (maskBits W64 x)
+integer x = mkVBits W64 Signed x
 
 cell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
 cell s c fields h = let (a,h1) = allocCell s c fields h in (VCell a, h1)
@@ -101,16 +101,16 @@ decode (S n) h v = do
     VAtom 1 0 => Right Leaf
     VCell a => case lookup a h.cells of
       Just (CellLive _ 1 1 [l,VBits W64 Signed x,r]) =>
-        Node <$> decode n h l <*> pure (interpBits W64 Signed x) <*> decode n h r
+        Node <$> decode n h l <*> pure (interpWord W64 Signed x) <*> decode n h r
       Just (CellLive _ 1 2 [x]) => Skip <$> decode n h x
       Just (CellLive _ 1 3 [VBits W64 Signed x,r]) =>
-        Unary (interpBits W64 Signed x) <$> decode n h r
+        Unary (interpWord W64 Signed x) <$> decode n h r
       Just (CellLive _ 1 4 [VCell b]) => case lookup b h.cells of
         Just (CellLive _ 2 0 [x]) => Wrapped <$> decode n h x
         _ => Left "missing wrapped subtree"
       Just (CellLive _ 1 5 [l,r,VCell b]) => case lookup b h.cells of
         Just (CellLive _ 2 1 [VBits W64 Signed x]) =>
-          PairWrap <$> decode n h l <*> decode n h r <*> pure (interpBits W64 Signed x)
+          PairWrap <$> decode n h l <*> decode n h r <*> pure (interpWord W64 Signed x)
         _ => Left "missing sibling tag"
       _ => Left ("invalid tree cell " ++ show a)
     _ => Left ("invalid tree " ++ show value)

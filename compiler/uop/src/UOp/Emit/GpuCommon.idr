@@ -25,7 +25,6 @@ import UOp.Bits
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.InlineUtil
-import UOp.Request
 import UOp.Proof.TensorCore
 import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
@@ -45,16 +44,16 @@ import UOp.Types
 ||| - `GpuMetalM6`: bleeding-edge M5/M6 (`bfloat`/`simdgroup_bfloat8x8`,
 |||   dynamic-caching `64x128` 4x4 WMMA tiles, `MTLResidencySet`, Metal 4 coop tensor).
 public export
-data MetalTier = GpuMetalM2 | GpuMetalM6
+data MetalCodegenTier = GpuMetalM2 | GpuMetalM6
 
 public export
-Eq MetalTier where
+Eq MetalCodegenTier where
   GpuMetalM2 == GpuMetalM2 = True
   GpuMetalM6 == GpuMetalM6 = True
   _          == _          = False
 
 public export
-Show MetalTier where
+Show MetalCodegenTier where
   show GpuMetalM2 = "metal-m2"
   show GpuMetalM6 = "metal-m6"
 
@@ -267,24 +266,26 @@ binaryArithmetic op ty = do
 |||   `TInt W64`, and packed/FP8 bytes.
 ||| - `BackendPTX`: matches `UOp.Emit.PTX.Reduce.WarpRedTy` (`TF32`, `TF16`,
 |||   `TBF16`, `TF64`, `TInt W64`, `TInt W32`).
-||| - Other backends (`BackendLLVM`, etc.): `False`.
+||| - Other backends (`BackendCpu`, `BackendWasm64`, `BackendTPU`): `False`.
 public export
 tySupportsWarpSimdCombine : BackendKind -> Ty -> Bool
-tySupportsWarpSimdCombine BackendMetal TF32         = True
-tySupportsWarpSimdCombine BackendMetal TF16         = True
-tySupportsWarpSimdCombine BackendMetal TF64         = False
-tySupportsWarpSimdCombine BackendMetal (TInt W32 _) = True
-tySupportsWarpSimdCombine BackendMetal (TInt W16 _) = True
-tySupportsWarpSimdCombine BackendMetal (TInt W8  _) = True
-tySupportsWarpSimdCombine BackendMetal _            = False
-tySupportsWarpSimdCombine BackendPTX   TF32         = True
-tySupportsWarpSimdCombine BackendPTX   TF16         = True
-tySupportsWarpSimdCombine BackendPTX   TBF16        = True
-tySupportsWarpSimdCombine BackendPTX   TF64         = True
-tySupportsWarpSimdCombine BackendPTX   (TInt W64 _) = True
-tySupportsWarpSimdCombine BackendPTX   (TInt W32 _) = True
-tySupportsWarpSimdCombine BackendPTX   _            = False
-tySupportsWarpSimdCombine _            _            = False
+tySupportsWarpSimdCombine BackendMetal  TF32         = True
+tySupportsWarpSimdCombine BackendMetal  TF16         = True
+tySupportsWarpSimdCombine BackendMetal  TF64         = False
+tySupportsWarpSimdCombine BackendMetal  (TInt W32 _) = True
+tySupportsWarpSimdCombine BackendMetal  (TInt W16 _) = True
+tySupportsWarpSimdCombine BackendMetal  (TInt W8  _) = True
+tySupportsWarpSimdCombine BackendMetal  _            = False
+tySupportsWarpSimdCombine BackendPTX    TF32         = True
+tySupportsWarpSimdCombine BackendPTX    TF16         = True
+tySupportsWarpSimdCombine BackendPTX    TBF16        = True
+tySupportsWarpSimdCombine BackendPTX    TF64         = True
+tySupportsWarpSimdCombine BackendPTX    (TInt W64 _) = True
+tySupportsWarpSimdCombine BackendPTX    (TInt W32 _) = True
+tySupportsWarpSimdCombine BackendPTX    _            = False
+tySupportsWarpSimdCombine BackendCpu    _            = False
+tySupportsWarpSimdCombine BackendWasm64 _            = False
+tySupportsWarpSimdCombine BackendTPU    _            = False
 
 -- 3. GPU Kernel Spec, Closed Launch Representation, and `MTLResidencySet` Metadata
 
@@ -343,7 +344,7 @@ data MatrixEngine = AppleMatrix | AmpereMatrix AmperePacking
 
 public export
 matrixEngine : HwProfile -> ContractionSchedule -> MmaInputFmt -> Maybe MatrixEngine
-matrixEngine hw s fmt = case (hw.target.backend, s.tileKind) of
+matrixEngine hw s fmt = case (hwBackend hw.target, s.tileKind) of
   (BackendMetal, TileSimdgroupMma) =>
     guard (not (s.stageLhsSmem || s.stageRhsSmem) && s.threadsY == 1) $> AppleMatrix
   (BackendPTX, TileAmpereMma) => do
@@ -511,8 +512,8 @@ data LaunchMapping
 -- warp reductions are implemented by both backends.
 0 ForTarget : HwId -> LaunchMapping -> Type
 ForTarget h (MapTiledMma tile) = tile.hw = hwProfileFor h
-ForTarget h (MapGroupPerRow {}) = (hwTargetOf h).backend = BackendMetal
-ForTarget h (MapSingleGroup {}) = (hwTargetOf h).backend = BackendMetal
+ForTarget h (MapGroupPerRow {}) = targetBackend (hwConcreteTarget h) = BackendMetal
+ForTarget h (MapSingleGroup {}) = targetBackend (hwConcreteTarget h) = BackendMetal
 ForTarget _ _ = ()
 
 record Selection (0 profile : HwId) where
@@ -988,7 +989,7 @@ gpuBinding ig sid = maybe (Left ("missing GPU statement v" ++ show sid))
 
 export
 gpuSpine : IndexedGraph -> RegionNode -> Either String (List GpuSite)
-gpuSpine ig r = orderedSpine r >>= traverse resolve
+gpuSpine ig r = either (Left . show) (traverse resolve) (orderedSpine r)
   where
     resolve : SpineItem -> Either String GpuSite
     resolve (Execute sid) = gpuBinding ig sid
@@ -1437,7 +1438,7 @@ matchRowWrite ig root wid row nodes = case nodes of
 
 -- The original bodies consume earlier results in order. Every group
 -- member sees the combined result before advancing to the next loop.
-matchMetalGroup : (profile : HwId) -> (0 metal : (hwTargetOf profile).backend = BackendMetal) ->
+matchMetalGroup : (profile : HwId) -> (0 metal : targetBackend (hwConcreteTarget profile) = BackendMetal) ->
                   FnGraph -> IndexedGraph -> Nat -> Maybe (Selection profile)
 matchMetalGroup profile metal fg ig bx = do
   -- Each SIMD group reads every partial, including the last group.
@@ -1480,10 +1481,12 @@ matchMetalGroup profile metal fg ig bx = do
       pure (MkRowFoldPlan work folds write)
 
 groupFor : (profile : HwId) -> FnGraph -> IndexedGraph -> Nat -> Maybe (Selection profile)
-groupFor profile fg ig bx with ((hwTargetOf profile).backend) proof backend
-  _ | BackendLLVM = Nothing
-  _ | BackendPTX = Nothing
-  _ | BackendMetal = matchMetalGroup profile backend fg ig bx
+groupFor profile fg ig bx with (targetBackend (hwConcreteTarget profile)) proof backend
+  _ | BackendCpu    = Nothing
+  _ | BackendWasm64 = Nothing
+  _ | BackendPTX    = Nothing
+  _ | BackendTPU    = Nothing
+  _ | BackendMetal  = matchMetalGroup profile backend fg ig bx
 
 fitsOutput : (Nat, Ty, StorageDomain) -> Maybe ()
 fitsOutput (i,ty,shape) = do
@@ -1587,14 +1590,16 @@ launchSharedBytes _ (MapTiledMma plan) = plan.sched.sharedBytes
 launchSharedBytes _ (MapGroupPerRow _ bx _ _ _) = rowPartialCount bx * 4
 launchSharedBytes _ (MapSingleGroup bx _) = rowPartialCount bx * 4
 launchSharedBytes target (MapGlobalReduce bx _ wm) =
-  case target.backend of
-    BackendPTX => alignUpNat (natDiv bx target.warpWidth * tyElemBytes wm.reduction.red.accTy) 16
+  case hwCaps target of
+    CapsPtx g => alignUpNat (natDiv bx g.warpWidth * tyElemBytes wm.reduction.red.accTy) 16
     _ => (if tySupportsWarpSimdCombine BackendMetal wm.reduction.red.accTy then 32 else bx) * tyElemBytes wm.reduction.red.accTy
 launchSharedBytes _ _ = 0
 
 matchWarpLaunch : (profile : HwId) -> FnGraph -> IndexedGraph -> Nat -> Maybe (Selection profile)
 matchWarpLaunch profile fg ig bx = do
   let target = hwTargetOf profile
+      bk     = hwBackend target
+      warpW  = fromMaybe 32 (hwWarpWidth target)
   root <- findRgnM ig fg.root
   guard (root.kind == RgnFnBody && isNothing root.parent)
   case root.stmts of
@@ -1610,18 +1615,18 @@ matchWarpLaunch profile fg ig bx = do
           guard (unitReturn ig.nodeMap work)
           rp <- singleInduction work
           wm <- matchWarpReduceGraph fg ig root work (Just rp)
-          guard (tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
+          guard (tySupportsWarpSimdCombine bk wm.reduction.red.accTy)
           ext <- resolveGridExtent ig fg.root (S (length fg.nodes)) rows
-          pure (Choose (MapWarpPerRow ext (natDiv bx target.warpWidth) rp rows wm) ())
+          pure (Choose (MapWarpPerRow ext (natDiv bx warpW) rp rows wm) ())
         _ => single root
     _ => single root
   where
     single : RegionNode -> Maybe (Selection profile)
     single root = do
-      let target = hwTargetOf profile
+      let bk = hwBackend (hwTargetOf profile)
       guard (length fg.regions == 2)
       wm <- matchWarpReduceGraph fg ig root root Nothing
-      guard (target.backend == BackendMetal || tySupportsWarpSimdCombine target.backend wm.reduction.red.accTy)
+      guard (bk == BackendMetal || tySupportsWarpSimdCombine bk wm.reduction.red.accTy)
       out <- if ig.hasImplicitOut
                 then map Just (returnedValue ig.nodeMap root)
                 else guard (unitReturn ig.nodeMap root) $> Nothing
@@ -1776,7 +1781,7 @@ chooseKernel kernel profile hw actual = do
   let target = kernelTarget kernel
       fg = kernel.graph
   guard (hw.isGpu && hw.warpWidth == 32)
-  guard (targetKey target == targetKey hw.target)
+  guard (target == hw.target)
   let base = MkIndexedGraph
         (foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes)
         (indexArgs fg.regions)
@@ -1857,7 +1862,7 @@ chooseKernel kernel profile hw actual = do
       count <- constI64InMap ig.nodeMap u
       guard (count > 0)
       TLArray 1 t <- pure n.ty | _ => Nothing
-      let privateSlot = if (kernelTarget kernel).backend == BackendPTX then LaneSlices threads else LanePrivate
+      let privateSlot = if hwBackend (kernelTarget kernel) == BackendPTX then LaneSlices threads else LanePrivate
       space <- case n.instr of
         InstAlloc AllocLocal => Just privateSlot
         InstAlloc AllocShared => if threads == 1 then Just privateSlot

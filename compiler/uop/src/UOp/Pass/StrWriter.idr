@@ -29,7 +29,7 @@ record StrWriterStats where
 
 public export Eq StrWriterStats where a == b = a.tailAccLowered == b.tailAccLowered && a.selfRecLowered == b.selfRecLowered
 public export Show StrWriterStats where show s = "strWriter(tailAcc=" ++ show s.tailAccLowered ++ ",selfRec=" ++ show s.selfRecLowered ++ ")"
-public export 0 strFreezeSymIdOk : symId SymStrFreeze = 7; strFreezeSymIdOk = Refl
+public export 0 strFreezeSymIdOk : symCode SymStrFreeze = 7; strFreezeSymIdOk = Refl
 public export 0 strFreezeRetTyOk : (builtinExtSym SymStrFreeze).ret = TStr; strFreezeRetTyOk = Refl
 
 -- Mutable `Linear.ST` graph state & helpers

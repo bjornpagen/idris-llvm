@@ -80,10 +80,10 @@ readListVal (S k) h (VCell a) =
     Just (CellLive _ 1 1 [VBits W64 Signed hd, VHole ha]) => do
       tl <- assertOk "peekHole" (peekHole ha h)
       rest <- readListVal k h tl
-      Right (interpBits W64 Signed hd :: rest)
+      Right (interpWord W64 Signed hd :: rest)
     Just (CellLive _ 1 1 [VBits W64 Signed hd, tl]) => do
       rest <- readListVal k h tl
-      Right (interpBits W64 Signed hd :: rest)
+      Right (interpWord W64 Signed hd :: rest)
     _ => Left ("unexpected cell at addr " ++ show a)
 readListVal _ _ v = Left ("unexpected list val: " ++ show v)
 
@@ -91,7 +91,7 @@ buildListHeap : List Integer -> Heap -> (Val, Heap)
 buildListHeap [] h = (VAtom 1 0, h)
 buildListHeap (x :: xs) h =
   let (tl, h1) = buildListHeap xs h
-      (a, h2)  = allocCell 1 1 [VBits W64 Signed (maskBits W64 x), tl] h1
+      (a, h2)  = allocCell 1 1 [mkVBits W64 Signed x, tl] h1
   in (VCell a, h2)
 
 traceStdout : Heap -> String
@@ -347,16 +347,16 @@ mutualCalls m = do
   oddFn <- findFn "is_odd" out
   transfers <- assertEq "both recursive edges transfer in tail position" [1,1,0,0]
                 [countOp OpTailCall evenFn, countOp OpTailCall oddFn, countOp OpCall evenFn, countOp OpCall oddFn]
-  (a, _) <- evalFn out "is_even" [VBits W64 Signed 6] emptyHeap
-  (b, _) <- evalFn out "is_even" [VBits W64 Signed 7] emptyHeap
-  values <- assertEq "even and odd arms" (VBits W64 Signed 1, VBits W64 Signed 0) (a,b)
+  (a, _) <- evalFn out "is_even" [mkVBits W64 Signed 6] emptyHeap
+  (b, _) <- evalFn out "is_even" [mkVBits W64 Signed 7] emptyHeap
+  values <- assertEq "even and odd arms" (mkVBits W64 Signed 1, mkVBits W64 Signed 0) (a,b)
   Right [transfers, values]
 
 pipeline : UIRModule -> Either String (List String)
 pipeline m = do
-  raw <- decodeModule (encodeModule m)
+  raw <- assertOk "decode module" (decodeModule (encodeModule m))
   names <- assertEq "wire preserves source coordinates through ingress" True (m == raw)
-  input <- admitSource noImports ProgramImage "TestPipe" raw
+  input <- assertOk "admit source" (admitSource noImports ProgramImage "TestPipe" raw)
   plan <- assertOk "prepare the full module" (prepareMiddleEnd targetAppleM6 noImports input)
   let memory = (memoryProgram plan).mod
   result <- assertOk "lower frames" (finishMiddleEnd plan)
@@ -364,7 +364,7 @@ pipeline m = do
       stats = pipelineStats result
       nodes = concatMap (.nodes) physical.fns
       ops = map (.op) nodes
-  decoded <- decodeVerifiedModule PhPostFrames noImports (encodeModule physical)
+  decoded <- assertOk "decode verified module" (decodeVerifiedModule PhPostFrames noImports (encodeModule physical))
   wire <- assertEq "post-frame graph survives verified binary round trip" True (physical == decoded.mod)
   lowered <- assertEq "lambda and apply retire before emission"
                (1, False) (stats.defuncStats.lambdasLowered,
@@ -375,10 +375,10 @@ pipeline m = do
   static <- assertEq "a closed cell was promoted" True (any isStaticCell nodes)
   accum <- assertEq "accumulation closes the recursive arithmetic" True (stats.tailStats.accumLoopsLowered > 0)
   (arr, ha) <- evalFn physical "array_pipeline" [] emptyHeap
-  arrayResult <- assertEq "array endpoints sum to 28 and all storage retires" (VBits W64 Signed 28,0)
+  arrayResult <- assertEq "array endpoints sum to 28 and all storage retires" (mkVBits W64 Signed 28,0)
                    (arr,ha.liveAllocCount)
-  (fib, hf) <- evalFn memory "fib" [VBits W64 Signed 10] emptyHeap
-  fibValue <- assertEq "recursive Fibonacci before physical frames" (VBits W64 Signed 55, 0) (fib,hf.liveAllocCount)
+  (fib, hf) <- evalFn memory "fib" [mkVBits W64 Signed 10] emptyHeap
+  fibValue <- assertEq "recursive Fibonacci before physical frames" (mkVBits W64 Signed 55, 0) (fib,hf.liveAllocCount)
   (_, mainHeap) <- evalFn memory "idris_main" [] emptyHeap
   output <- assertEq "entry exercises range, closure, checks, list, array and recursion"
               "idris-middle-end-result=132\n" (traceStdout mainHeap)
@@ -388,12 +388,12 @@ pipeline m = do
   clean <- assertOk "drop filtered output" (dropVal DropFull odds kept)
   done <- assertOk "drop borrowed input" (dropVal DropFull xs clean)
   trmc <- assertEq "destination loop fills every selected element" ([1,3,5,7],0) (items,done.liveAllocCount)
-  (rng, hr) <- evalFn physical "build_range" [VBits W64 Signed 5, VAtom 1 0] emptyHeap
+  (rng, hr) <- evalFn physical "build_range" [mkVBits W64 Signed 5, VAtom 1 0] emptyHeap
   (ys, hy) <- evalFn physical "keep_odd" [rng] hr
   (totalVal, ht) <- evalFn physical "sum_list" [ys] hy
   h1 <- assertOk "drop range" (dropVal DropFull rng ht)
   h2 <- assertOk "drop selected list" (dropVal DropFull ys h1)
-  summary <- assertEq "range, filter and sum release all allocations" (VBits W64 Signed 9,0)
+  summary <- assertEq "range, filter and sum release all allocations" (mkVBits W64 Signed 9,0)
              (totalVal, h2.liveAllocCount)
   Right [names,wire,lowered,frames,loops,static,accum,arrayResult,fibValue,output,trmc,summary]
 
@@ -420,7 +420,7 @@ divisionWitness = do
   change <- optimizeTransitions m
   _ <- assertOk "preserve divisor evidence" (checkRevision PhPostDefunc noImports m entered change)
   (price, _) <- evalFn (revisedModule m change) "order" [] emptyHeap
-  assertEq "a private constructor dispatch still protects its divisor" (VBits W32 Unsigned 10) price
+  assertEq "a private constructor dispatch still protects its divisor" (mkVBits W32 Unsigned 10) price
 
 public export
 runTailAndPipelineSuite : Either String (List String)

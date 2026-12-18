@@ -22,7 +22,7 @@ import Data.Vect
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
-import UOp.Module
+import public UOp.Module
 import UOp.Op
 import UOp.Types
 
@@ -83,6 +83,11 @@ constTy (CStr _)        = TStr
 constTy (CAtom sid _)   = TSum sid
 
 public export
+constValid : TypeEnv -> ConstVal -> Bool
+constValid tenv (CAtom sid cid) = lookupCtorFields tenv sid cid == Just []
+constValid _    _               = True
+
+public export
 eqConstVal : ConstVal -> ConstVal -> Bool
 eqConstVal CUnit CUnit = True
 eqConstVal (CBool a) (CBool b) = a == b
@@ -109,10 +114,49 @@ numericF64Eq a b =
       y = b .&. doubleMagMask in
   x <= doubleExpMask && y <= doubleExpMask && (a == b || (x == 0 && y == 0))
 
+public export
+guardJust : Bool -> a -> Maybe a
+guardJust True  x = Just x
+guardJust False _ = Nothing
+
+public export
+evalAluBinBits : AluOp -> Width -> Signedness -> Integer -> Integer -> Maybe ConstVal
+evalAluBinBits AluAdd       w s a b = Just (canonicalBits w s (bitAdd w a b))
+evalAluBinBits AluSub       w s a b = Just (canonicalBits w s (bitSub w a b))
+evalAluBinBits AluMul       w s a b = Just (canonicalBits w s (bitMul w a b))
+evalAluBinBits AluAnd       w s a b = Just (canonicalBits w s (bitAnd w a b))
+evalAluBinBits AluOr        w s a b = Just (canonicalBits w s (bitOr w a b))
+evalAluBinBits AluXor       w s a b = Just (canonicalBits w s (bitXor w a b))
+evalAluBinBits AluRotl      w s a b = Just (canonicalBits w s (bitRotl w a b))
+evalAluBinBits AluMulHi     w s a b = Just (canonicalBits w s (bitMulHi w s a b))
+evalAluBinBits AluShlS      w Signed   a b = Just (canonicalBits w Signed   (bitShl w Signed a b))
+evalAluBinBits AluShlU      w Unsigned a b = Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
+evalAluBinBits AluShrS      w Signed   a b = Just (canonicalBits w Signed   (bitShr w Signed a b))
+evalAluBinBits AluShrU      w Unsigned a b = Just (canonicalBits w Unsigned (bitShr w Unsigned a b))
+evalAluBinBits AluUDiv      w Unsigned a b = guardJust (maskBits w b /= 0) (canonicalBits w Unsigned (bitUDiv w a b))
+evalAluBinBits AluURem      w Unsigned a b = guardJust (maskBits w b /= 0) (canonicalBits w Unsigned (bitURem w a b))
+evalAluBinBits AluEuclidDiv w Signed   a b = guardJust (maskBits w b /= 0) (canonicalBits w Signed (bitEuclidDiv w a b))
+evalAluBinBits AluEuclidMod w Signed   a b = guardJust (maskBits w b /= 0) (canonicalBits w Signed (bitEuclidMod w a b))
+evalAluBinBits AluEq        w _        a b = Just (CBool (bitEq w a b))
+evalAluBinBits AluNe        w _        a b = Just (CBool (not (bitEq w a b)))
+evalAluBinBits AluSLt       w Signed   a b = Just (CBool (bitSLt w a b))
+evalAluBinBits AluSLe       w Signed   a b = Just (CBool (bitSLe w a b))
+evalAluBinBits AluULt       w Unsigned a b = Just (CBool (bitULt w a b))
+evalAluBinBits AluULe       w Unsigned a b = Just (CBool (bitULe w a b))
+evalAluBinBits AluMin       w s        a b = Just (canonicalBits w s (bitMin w s a b))
+evalAluBinBits AluMax       w s        a b = Just (canonicalBits w s (bitMax w s a b))
+evalAluBinBits _            _ _        _ _ = Nothing
+
 ||| The evaluator and both folders use the same represented operands.
 ||| No ALU result can pick its width or signedness from an expected type.
 public export
 evalAluConst : AluOp -> List ConstVal -> Maybe ConstVal
+evalAluConst aop [CBits w s a, CBits w2 s2 b] =
+  if w /= w2 || s /= s2 then Nothing else evalAluBinBits aop w s a b
+evalAluConst (AluLop3 imm) [CBits w s a, CBits w2 s2 b, CBits w3 s3 c] =
+  guardJust (w == w2 && w == w3 && s == s2 && s == s3) (canonicalBits w s (bitLop3 w imm a b c))
+evalAluConst AluPrmt [CBits W32 s a, CBits W32 s2 b, CBits W32 s3 sel] =
+  guardJust (s == s2 && s == s3) (canonicalBits W32 s (bitPrmt a b sel))
 evalAluConst AluFNeg [CF64 bits] = Just (CF64 (xor bits doubleSignBit))
 evalAluConst AluFEq [CF64 a, CF64 b] = Just (CBool (numericF64Eq a b))
 evalAluConst AluFNe [CF64 a, CF64 b] = Just (CBool (not (numericF64Eq a b)))
@@ -127,47 +171,18 @@ evalAluConst AluEq [CBool a, CBool b] = Just (CBool (a == b))
 evalAluConst AluNe [CBool a, CBool b] = Just (CBool (a /= b))
 evalAluConst AluEq [CChar a, CChar b] = Just (CBool (a == b))
 evalAluConst AluNe [CChar a, CChar b] = Just (CBool (a /= b))
-evalAluConst (AluLop3 imm) [CBits w s a, CBits w2 _ b, CBits w3 _ c] =
-  if w == w2 && w == w3 then Just (canonicalBits w s (bitLop3 w imm a b c)) else Nothing
-evalAluConst AluPrmt [CBits W32 s a, CBits W32 _ b, CBits W32 _ sel] =
-  Just (canonicalBits W32 s (bitPrmt a b sel))
-evalAluConst aop [CBits w s a, CBits w2 _ b] =
-  if w /= w2 then Nothing
-  else case aop of
-    AluAdd       => Just (canonicalBits w s (bitAdd w a b))
-    AluSub       => Just (canonicalBits w s (bitSub w a b))
-    AluMul       => Just (canonicalBits w s (bitMul w a b))
-    AluAnd       => Just (canonicalBits w s (bitAnd w a b))
-    AluOr        => Just (canonicalBits w s (bitOr w a b))
-    AluXor       => Just (canonicalBits w s (bitXor w a b))
-    AluRotl      => Just (canonicalBits w s (bitRotl w a b))
-    AluMulHi     => Just (canonicalBits w s (bitMulHi w s a b))
-    AluShlS      => Just (canonicalBits w Signed (bitShl w Signed a b))
-    AluShlU      => Just (canonicalBits w Unsigned (bitShl w Unsigned a b))
-    AluShrS      => Just (canonicalBits w Signed (bitShr w Signed a b))
-    AluShrU      => Just (canonicalBits w Unsigned (bitShr w Unsigned a b))
-    AluUDiv      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitUDiv w a b))
-    AluURem      => if maskBits w b == 0 then Nothing else Just (canonicalBits w Unsigned (bitURem w a b))
-    AluEuclidDiv => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidDiv w a b))
-    AluEuclidMod => if maskBits w b == 0 then Nothing else Just (canonicalBits w Signed (bitEuclidMod w a b))
-    AluEq        => Just (CBool (bitEq w a b))
-    AluNe        => Just (CBool (not (bitEq w a b)))
-    AluSLt       => Just (CBool (bitSLt w a b))
-    AluSLe       => Just (CBool (bitSLe w a b))
-    AluULt       => Just (CBool (bitULt w a b))
-    AluULe       => Just (CBool (bitULe w a b))
-    AluMin       => Just (canonicalBits w s (bitMin w s a b))
-    AluMax       => Just (canonicalBits w s (bitMax w s a b))
-    _            => Nothing
 evalAluConst _ _ = Nothing
 
 public export
 evalCastConst : CastOp -> Ty -> ConstVal -> Maybe ConstVal
-evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castZExtBits w1 w2 a))
-evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castSExtBits w1 w2 a))
-evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) = Just (canonicalBits w2 s2 (castTruncBits w1 w2 a))
+evalCastConst CastZExt (TInt w2 s2) (CBits w1 _ a) =
+  guardJust (widthBits w1 < widthBits w2) (canonicalBits w2 s2 (castZExtBits w1 w2 a))
+evalCastConst CastSExt (TInt w2 s2) (CBits w1 _ a) =
+  guardJust (widthBits w1 < widthBits w2) (canonicalBits w2 s2 (castSExtBits w1 w2 a))
+evalCastConst CastTrunc (TInt w2 s2) (CBits w1 _ a) =
+  guardJust (widthBits w2 < widthBits w1) (canonicalBits w2 s2 (castTruncBits w1 w2 a))
 evalCastConst CastBitcast (TInt w2 s2) (CBits w1 _ a) =
-  if w1 == w2 then Just (canonicalBits w2 s2 a) else Nothing
+  guardJust (w1 == w2) (canonicalBits w2 s2 a)
 evalCastConst CastBitcast TF64 (CBits W64 _ a) = Just (CF64 (cast (maskBits W64 a)))
 evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (canonicalBits W64 s2 (cast bits))
 evalCastConst CastNumNarrow TChar (CBits w s a) = Just (CChar (chr (cast (intToCharCode w s a))))
@@ -183,11 +198,6 @@ public export
 data Var : List Ty -> Ty -> Type where
   Here  : Var (t :: ts) t
   There : Var ts t -> Var (u :: ts) t
-
-public export
-varIdx : Var ctx t -> Nat
-varIdx Here      = 0
-varIdx (There v) = S (varIdx v)
 
 ||| Total length-indexed environment keyed by a context list (eliminates partial lookups).
 public export
@@ -224,10 +234,10 @@ lookupCount env (ConsV _ xs) = cong S (lookupCount env xs)
 
 public export
 0 guardOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
-                  guardTypesOk k cause (t :: ts) t = True ->
+                  GuardTyping k cause (t :: ts) t ->
                   guardArity k = S (length (lookupAllVars env args))
-guardOperands {k} {cause} {t} {ts} env args ok =
-  trans (guardWidth (guardTyping k cause (t :: ts) t) ok) (cong S (lookupCount env args))
+guardOperands env args ok =
+  trans (guardTypingArity ok) (cong S (lookupCount env args))
 
 public export
 0 allocOperands : (env : Env ctx v) -> (args : AllVars ctx ts) ->
@@ -252,16 +262,45 @@ data FieldInits : (0 ph : Phase) -> (0 i : Nat) -> List Ty -> List Ty -> Type wh
            (t : Ty) -> FieldInits ph (S i) ctx ts -> FieldInits ph i ctx (t :: ts)
 
 public export
-holeMaskOf : FieldInits ph i ctx ts -> Bits64
-holeMaskOf FINil         = 0
-holeMaskOf (FIVal _ fs)  = shiftL (holeMaskOf fs) 1
-holeMaskOf (FIHole _ fs) = shiftL (holeMaskOf fs) 1 .|. 1
+holeMaskFrom : FieldInits ph i ctx ts -> Bits64
+holeMaskFrom FINil         = 0
+holeMaskFrom (FIVal _ fs)  = shiftL (holeMaskFrom fs) 1
+holeMaskFrom (FIHole _ fs) = shiftL (holeMaskFrom fs) 1 .|. 1
+
+public export
+holeMaskOf : FieldInits ph 0 ctx ts -> Bits64
+holeMaskOf = holeMaskFrom
 
 public export
 lookupFieldInits : Env ctx v -> FieldInits ph i ctx ts -> List v
 lookupFieldInits _   FINil         = []
 lookupFieldInits env (FIVal x fs)  = lookupVar env x :: lookupFieldInits env fs
 lookupFieldInits env (FIHole _ fs) = lookupFieldInits env fs
+
+||| Per-field initialization for `SReuse`, bounding every unchanged-field bit
+||| strictly below 64 so out-of-bounds reuse masks are unrepresentable.
+public export
+data ReuseInits : (0 i : Nat) -> List Ty -> List Ty -> Type where
+  RINil       : ReuseInits i ctx []
+  RIWrite     : Var ctx t -> ReuseInits (S i) ctx ts -> ReuseInits i ctx (t :: ts)
+  RIUnchanged : {auto 0 fits : LT i 64} ->
+                Var ctx t -> ReuseInits (S i) ctx ts -> ReuseInits i ctx (t :: ts)
+
+public export
+reuseMaskFrom : ReuseInits i ctx ts -> Bits64
+reuseMaskFrom RINil              = 0
+reuseMaskFrom (RIWrite _ fs)     = shiftL (reuseMaskFrom fs) 1
+reuseMaskFrom (RIUnchanged _ fs) = shiftL (reuseMaskFrom fs) 1 .|. 1
+
+public export
+reuseMaskOf : ReuseInits 0 ctx ts -> Bits64
+reuseMaskOf = reuseMaskFrom
+
+public export
+lookupReuseInits : Env ctx v -> ReuseInits i ctx ts -> List v
+lookupReuseInits _   RINil              = []
+lookupReuseInits env (RIWrite x fs)     = lookupVar env x :: lookupReuseInits env fs
+lookupReuseInits env (RIUnchanged x fs) = lookupVar env x :: lookupReuseInits env fs
 
 ||| Convert a `Vect` of variables into a list of values from a total `Env`.
 public export
@@ -302,50 +341,82 @@ lookupLoop : Env ls v -> LoopVar ls ps -> v
 lookupLoop (ECons x _)  LHere      = x
 lookupLoop (ECons _ xs) (LThere l) = lookupLoop xs l
 
-||| Erased context of active dominating runtime guards indexed by De Bruijn
-||| position in the current `ctx`. Shifted automatically on every binder
-||| extension, reset to `[]` across isolated regions (`SLambda`, `SMemoDelay`,
-||| `SArrayUpdate`), and extended with `(g, 0)` solely inside `SGuard`'s body.
+||| Erased relational facts established by dominating guards, constructors, and
+||| hole writes. Every subject is a well-typed `Var ctx _` (zero raw `Nat` indices).
 public export
-GuardCtx : Type
-GuardCtx = List (GuardKind, Nat)
-
-||| Shift all active guarded De Bruijn indices up by 1 (extending `ctx` by one binder).
-public export
-shiftGuards : GuardCtx -> GuardCtx
-shiftGuards = map (\(g, i) => (g, S i))
-
-||| Shift all active guarded De Bruijn indices up by `n` (prepending `n` binders to `ctx`).
-public export
-shiftGuardsBy : Nat -> GuardCtx -> GuardCtx
-shiftGuardsBy n = map (\(g, i) => (g, n + i))
-
-||| Unshift erased guard membership across a single unused head binder.
-public export
-0 unshiftGuardElem : {0 g : GuardKind} -> {0 i : Nat} -> {0 gctx : GuardCtx} ->
-                     Elem (g, S i) (shiftGuards gctx) -> Elem (g, i) gctx
-unshiftGuardElem {gctx = []}         _         impossible
-unshiftGuardElem {gctx = (_, _) :: _} Here      = Here
-unshiftGuardElem {gctx = (_, _) :: _} (There e) = There (unshiftGuardElem e)
-
-||| Canonical closure signature bound to a `TClosure cid` family.
-public export
-record ClosSig where
-  constructor MkClosSig
-  argParams : List (Ty, OwnershipMode)
-  resTy  : Ty
+data Fact : List Ty -> Type where
+  FNonZero    : Var ctx (TInt w s) -> Fact ctx
+  FFinite     : {auto 0 flt : IsArithFloat t} -> Var ctx t -> Fact ctx
+  FNonEmpty   : Var ctx TStr -> Fact ctx
+  FFitsByte   : Var ctx (TInt W64 Signed) -> Fact ctx
+  FInBounds   : Var ctx (TInt W64 Signed) -> Var ctx (TInt W64 Signed) -> Fact ctx
+  FInRange    : Var ctx (TInt W64 Signed) -> Var ctx (TInt W64 Signed) -> Var ctx (TInt W64 Signed) -> Fact ctx
+  FGuardTag   : Var ctx (TInt W32 Unsigned) -> Var ctx (TInt W32 Unsigned) -> Fact ctx
+  FTag        : Var ctx (TSum sid) -> (cid : Nat) -> Fact ctx
+  FHoleFilled : (a : Ty) -> Fact ctx
 
 public export
-Eq ClosSig where
-  a == b = a.argParams == b.argParams && a.resTy == b.resTy
+FactCtx : List Ty -> Type
+FactCtx ctx = List (Fact ctx)
 
 public export
-Show ClosSig where
-  show s = "(" ++ show s.argParams ++ ") -> " ++ show s.resTy
+weakenFact : Fact ctx -> Fact (u :: ctx)
+weakenFact (FNonZero v)      = FNonZero (There v)
+weakenFact (FFinite {flt} v) = FFinite {flt} (There v)
+weakenFact (FNonEmpty v)     = FNonEmpty (There v)
+weakenFact (FFitsByte v)     = FFitsByte (There v)
+weakenFact (FInBounds i n)   = FInBounds (There i) (There n)
+weakenFact (FInRange i o n)  = FInRange (There i) (There o) (There n)
+weakenFact (FGuardTag t e)   = FGuardTag (There t) (There e)
+weakenFact (FTag v cid)      = FTag (There v) cid
+weakenFact (FHoleFilled a)   = FHoleFilled a
 
 public export
-ClosEnv : Type
-ClosEnv = List ClosSig
+shiftFacts : FactCtx ctx -> FactCtx (u :: ctx)
+shiftFacts = map weakenFact
+
+public export
+shiftFactsBy : (ps : List Ty) -> FactCtx ctx -> FactCtx (ps ++ ctx)
+shiftFactsBy []       fs = fs
+shiftFactsBy (_ :: p) fs = shiftFacts (shiftFactsBy p fs)
+
+0 weakenFactInj : {0 u : Ty} -> {0 ctx : List Ty} -> {0 f1, f2 : Fact ctx} ->
+                  weakenFact {u} f1 = weakenFact {u} f2 -> f1 = f2
+weakenFactInj {f1 = FNonZero _}     {f2 = FNonZero _}     Refl = Refl
+weakenFactInj {f1 = FFinite _}      {f2 = FFinite _}      Refl = Refl
+weakenFactInj {f1 = FNonEmpty _}    {f2 = FNonEmpty _}    Refl = Refl
+weakenFactInj {f1 = FFitsByte _}    {f2 = FFitsByte _}    Refl = Refl
+weakenFactInj {f1 = FInBounds _ _}  {f2 = FInBounds _ _}  Refl = Refl
+weakenFactInj {f1 = FInRange _ _ _} {f2 = FInRange _ _ _} Refl = Refl
+weakenFactInj {f1 = FGuardTag _ _}  {f2 = FGuardTag _ _}  Refl = Refl
+weakenFactInj {f1 = FTag _ _}       {f2 = FTag _ _}       Refl = Refl
+weakenFactInj {f1 = FHoleFilled _}  {f2 = FHoleFilled _}  Refl = Refl
+
+0 unshiftFactElemEq : {0 u : Ty} -> {0 ctx : List Ty} -> {0 f : Fact ctx} ->
+                      {0 fs : FactCtx ctx} -> {0 target : Fact (u :: ctx)} ->
+                      target = weakenFact {u} f -> Elem target (shiftFacts {u} fs) -> Elem f fs
+unshiftFactElemEq {fs = []}     _  _         impossible
+unshiftFactElemEq {fs = g :: _} eq Here      =
+  rewrite sym (weakenFactInj {u} {ctx} {f1 = g} {f2 = f} eq) in Here
+unshiftFactElemEq {fs = _ :: _} eq (There e) = There (unshiftFactElemEq eq e)
+
+||| Unshift erased fact membership across a single unused head binder.
+public export
+0 unshiftFactElem : {0 u : Ty} -> {0 ctx : List Ty} -> {0 f : Fact ctx} -> {0 fs : FactCtx ctx} ->
+                    Elem (weakenFact {u} f) (shiftFacts {u} fs) -> Elem f fs
+unshiftFactElem = unshiftFactElemEq Refl
+
+public export
+0 guardFacts : {0 g : GuardKind} -> {0 cause : CrashCause} -> {0 valTy : Ty} -> {0 extraTys : List Ty} ->
+               (0 ok : GuardTyping g cause (valTy :: extraTys) valTy) ->
+               (0 extras : AllVars ctx extraTys) -> FactCtx (valTy :: ctx)
+guardFacts GTNonZero        NilV                         = [FNonZero Here]
+guardFacts GTInBounds       (ConsV len NilV)             = [FInBounds Here (There len)]
+guardFacts GTInRange        (ConsV off (ConsV len NilV)) = [FInRange Here (There off) (There len)]
+guardFacts GTNonEmpty       NilV                         = [FNonEmpty Here]
+guardFacts (GTFinite {flt}) NilV                         = [FFinite {flt} Here]
+guardFacts GTFitsByte       NilV                         = [FFitsByte Here]
+guardFacts GTTag            (ConsV expected NilV)        = [FGuardTag Here (There expected)]
 
 public export
 lookupClosSig : ClosEnv -> Nat -> Maybe ClosSig
@@ -368,40 +439,57 @@ floatCast _ AFF32 = Refl
 floatCast _ AFF64 = Refl
 
 public export
-0 CastDomain : CastOp -> Nat -> GuardCtx -> Type
-CastDomain op u ctx = if castNeedsFinite op then Elem (GuardFinite, u) ctx else ()
+0 DivGuard : (op : AluOp) -> (a : Ty) -> Var ctx a -> FactCtx ctx -> Type
+DivGuard _ (TInt _ _) v fctx = Elem (FNonZero v) fctx
+DivGuard _ _          _ _    = Void
+
+public export
+0 CastDomain : (cop : CastOp) -> {a : Ty} -> Var ctx a -> (0 tyOk : CastTyping cop a resTy) -> FactCtx ctx -> Type
+CastDomain CastFPToSI v (CTFPToSI {flt}) fctx = Elem (FFinite {flt} v) fctx
+CastDomain CastFPToUI v (CTFPToUI {flt}) fctx = Elem (FFinite {flt} v) fctx
+CastDomain _          _ _                _    = ()
+
+||| Scalar types eligible for warp/SIMD lane shuffle (`SShuffle`).
+public export
+data IsShuffleScalar : Ty -> Type where
+  SSInt   : IsShuffleScalar (TInt w s)
+  SSFloat : IsArithFloat t -> IsShuffleScalar t
 
 ||| A typed binding can establish a computation or refer to a scalar recipe.
-||| Indexed by erased `gctx : GuardCtx` so `EAluDiv` requires an active
-||| dominating `GuardNonZero` proof that cannot be stripped from `SGuard` or
-||| smuggled across isolated binders (`SLambda`, `SMemoDelay`, `SArrayUpdate`).
+||| Indexed by erased `fctx : FactCtx ctx` so `EAluDiv` and `ECast` require
+||| active dominating typed relational facts that cannot be forged or smuggled
+||| across isolated binders (`SLambda`, `SMemoDelay`, `SArrayUpdate`).
 public export
-data Binding : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 gctx : GuardCtx) -> (t : Ty) -> Type where
-  EConst      : (c : ConstVal) -> Binding tenv ctx gctx (constTy c)
+data Binding : (0 tenv : TypeEnv) -> (ctx : List Ty) -> (0 fctx : FactCtx ctx) -> (t : Ty) -> Type where
+  EConst      : (c : ConstVal) -> {auto 0 constOk : constValid tenv c = True} ->
+                Binding tenv ctx fctx (constTy c)
   EAluUnary   : (op : AluOp) -> Var ctx a -> (resTy : Ty) ->
-                {auto 0 tyOk : AluUnaryTyping op a resTy} -> Binding tenv ctx gctx resTy
+                {auto 0 tyOk : AluUnaryTyping op a resTy} -> Binding tenv ctx fctx resTy
   EAluBin     : (op : AluOp) -> Var ctx a -> Var ctx b -> (resTy : Ty) ->
-                {auto 0 tyOk : AluBinTyping op a b resTy} -> Binding tenv ctx gctx resTy
+                {auto 0 tyOk : AluBinTyping op a b resTy} -> Binding tenv ctx fctx resTy
   EAluDiv     : (op : AluOp) -> (a : Ty) -> Var ctx a -> (denom : Var ctx a) ->
-                {auto 0 guarded : Elem (GuardNonZero, varIdx denom) gctx} ->
-                {auto 0 tyOk : AluDivTyping op a} -> Binding tenv ctx gctx a
+                {auto 0 tyOk : AluDivTyping op a} ->
+                {auto 0 guarded : DivGuard op a denom fctx} -> Binding tenv ctx fctx a
+  EAluTernary : (op : AluOp) -> Var ctx a -> Var ctx b -> Var ctx c -> (resTy : Ty) ->
+                {auto 0 tyOk : AluTernaryTyping op a b c resTy} -> Binding tenv ctx fctx resTy
   ECast       : {a : Ty} -> (cop : CastOp) -> (v : Var ctx a) -> (resTy : Ty) ->
-                {auto 0 domain : CastDomain cop (varIdx v) gctx} ->
-                {auto 0 tyOk : CastTyping cop a resTy} -> Binding tenv ctx gctx resTy
-  EWhere      : (a : Ty) -> Var ctx TBool -> Var ctx a -> Var ctx a -> Binding tenv ctx gctx a
+                {auto 0 tyOk : CastTyping cop a resTy} ->
+                {auto 0 domain : CastDomain cop v tyOk fctx} -> Binding tenv ctx fctx resTy
+  EWhere      : (a : Ty) -> {auto 0 nonLin : isStrictlyLinearTy a = False} ->
+                Var ctx TBool -> Var ctx a -> Var ctx a -> Binding tenv ctx fctx a
   EFieldVal   : (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (fieldTy : Ty) ->
                 {auto 0 ok : lookupFieldTy tenv sid cid fidx = Just fieldTy} ->
-                Var ctx (TSum sid) -> Binding tenv ctx gctx fieldTy
-  ETag        : Var ctx (TSum sid) -> Binding tenv ctx gctx (TInt W32 Unsigned)
+                Var ctx (TSum sid) -> Binding tenv ctx fctx fieldTy
+  ETag        : Var ctx (TSum sid) -> Binding tenv ctx fctx (TInt W32 Unsigned)
   EArrayIndex : (elemTy : Ty) -> Var ctx (TArray rank elemTy) ->
                 {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
-                Vect rank (Var ctx (TInt W64 Signed)) -> Binding tenv ctx gctx elemTy
+                Vect rank (Var ctx (TInt W64 Signed)) -> Binding tenv ctx fctx elemTy
   EArrayView  : (elemTy : Ty) -> Var ctx (TArray inRank elemTy) -> (outRank : Nat) ->
                 {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                 Var ctx (TInt W64 Signed) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
                 Vect outRank (Var ctx (TInt W64 Signed)) ->
-                Binding tenv ctx gctx (TArray outRank elemTy)
+                Binding tenv ctx fctx (TArray outRank elemTy)
 
 ||| Publicly reducible repetition for rank-indexed array body contexts.
 public export
@@ -411,7 +499,7 @@ repeatTy (S k) t = t :: repeatTy k t
 
 ||| Structured regions indexed by type schema, module signatures, closure
 ||| family environment, pipeline phase, dominating acyclic join points,
-||| enclosing cyclic loops, value context, erased active guard context, and
+||| enclosing cyclic loops, value context, erased active fact context, and
 ||| return type.
 public export
 data Region : (0 tenv : TypeEnv) ->
@@ -421,216 +509,223 @@ data Region : (0 tenv : TypeEnv) ->
               (joins : List (List Ty)) ->
               (loops : List (List Ty)) ->
               (ctx : List Ty) ->
-              (0 gctx : GuardCtx) ->
+              (0 fctx : FactCtx ctx) ->
               (retT : Ty) -> Type where
 
-  SLet : Binding tenv ctx gctx t ->
-          Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+  SLet : Binding tenv ctx fctx t ->
+          Region tenv sigs cenv ph joins loops (t :: ctx) (shiftFacts fctx) retT ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SGuard : (g : GuardKind) -> (cause : CrashCause) -> Loc ->
            (valTy : Ty) -> (extraTys : List Ty) ->
-           {auto 0 ok : guardTypesOk g cause (valTy :: extraTys) valTy = True} ->
-           Var ctx valTy -> AllVars ctx extraTys ->
-           Region tenv sigs cenv ph joins loops (valTy :: ctx) ((g, 0) :: shiftGuards gctx) retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           {auto 0 ok : GuardTyping g cause (valTy :: extraTys) valTy} ->
+           Var ctx valTy -> (extras : AllVars ctx extraTys) ->
+           Region tenv sigs cenv ph joins loops (valTy :: ctx) (guardFacts ok extras ++ shiftFacts fctx) retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SJoin : (jParams : List (Ty, OwnershipMode)) ->
-          (jBody : Region tenv sigs cenv ph joins loops (map Builtin.fst jParams ++ ctx) (shiftGuardsBy (length jParams) gctx) retT) ->
-          (cont  : Region tenv sigs cenv ph (map Builtin.fst jParams :: joins) loops ctx gctx retT) ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+          (jBody : Region tenv sigs cenv ph joins loops (map Builtin.fst jParams ++ ctx) (shiftFactsBy (map Builtin.fst jParams) fctx) retT) ->
+          (cont  : Region tenv sigs cenv ph (map Builtin.fst jParams :: joins) loops ctx fctx retT) ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SLoop : (lParams : List (Ty, OwnershipMode)) ->
           (inits : AllVars ctx (map Builtin.fst lParams)) ->
-          (body : Region tenv sigs cenv ph joins (map Builtin.fst lParams :: loops) (map Builtin.fst lParams ++ ctx) (shiftGuardsBy (length lParams) gctx) retT) ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+          (body : Region tenv sigs cenv ph joins (map Builtin.fst lParams :: loops) (map Builtin.fst lParams ++ ctx) (shiftFactsBy (map Builtin.fst lParams) fctx) retT) ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  SCall : {0 sig : FnSig} -> (0 member : FnVar sigs sig) ->
-          (fnName : String) -> {auto 0 nmOk : fnName = sig.fnName} ->
-          (resTy : Ty) -> {auto 0 retOk : resTy = sig.retTy} ->
+  SCall : {sig : FnSig} -> (callee : FnVar sigs sig) ->
           AllVars ctx (map Builtin.fst sig.params) ->
-          Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+          Region tenv sigs cenv ph joins loops (sig.retTy :: ctx) (shiftFacts fctx) retT ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SExtCall : (sym : BuiltinSym) ->
              AllVars ctx (map Builtin.fst (builtinExtSym sym).params) ->
-             Region tenv sigs cenv ph joins loops ((builtinExtSym sym).ret :: ctx) (shiftGuards gctx) retT ->
-             Region tenv sigs cenv ph joins loops ctx gctx retT
+             Region tenv sigs cenv ph joins loops ((builtinExtSym sym).ret :: ctx) (shiftFacts fctx) retT ->
+             Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SCon : (sumId : Nat) -> (ctorId : Nat) -> (fieldTys : List Ty) ->
          {auto 0 ok : lookupCtorFields tenv sumId ctorId = Just fieldTys} ->
          FieldInits ph 0 ctx fieldTys ->
-         Region tenv sigs cenv ph joins loops (TSum sumId :: ctx) (shiftGuards gctx) retT ->
-         Region tenv sigs cenv ph joins loops ctx gctx retT
+         Region tenv sigs cenv ph joins loops (TSum sumId :: ctx) (FTag Here ctorId :: shiftFacts fctx) retT ->
+         Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  -- Linear TRMC destination hole ops (replacing CHole, FieldHoleAddr, and dummy indices)
+  -- Linear TRMC destination hole ops (slotElementOk + FHoleFilled prevent capability/uninit forging)
   SHoleRoot : {auto 0 ok : allowedInPhase ph OpHole = True} -> (holeTy : Ty) ->
-              Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftGuards gctx) retT ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              {auto 0 slotOk : slotElementOk MoveSlot holeTy = True} ->
+              Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftFacts fctx) retT ->
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SHoleField : {auto 0 phaseOK : allowedInPhase ph OpHole = True} ->
                (sid : Nat) -> (cid : Nat) -> (fidx : Nat) -> (holeTy : Ty) ->
+               {auto 0 fits : LT fidx 64} ->
+               {auto 0 slotOk : slotElementOk MoveSlot holeTy = True} ->
                {auto 0 ok : lookupFieldTy tenv sid cid fidx = Just holeTy} ->
                Var ctx (TSum sid) ->
-               Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftGuards gctx) retT ->
-               Region tenv sigs cenv ph joins loops ctx gctx retT
+               Region tenv sigs cenv ph joins loops (THolePtr holeTy :: ctx) (shiftFacts fctx) retT ->
+               Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SHoleFill : {auto 0 ok : allowedInPhase ph OpHole = True} ->
-              Var ctx (THolePtr a) -> Var ctx a ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              {a : Ty} -> Var ctx (THolePtr a) -> Var ctx a ->
+              Region tenv sigs cenv ph joins loops ctx (FHoleFilled a :: fctx) retT ->
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SHoleTake : {auto 0 ok : allowedInPhase ph OpHole = True} ->
-              (a : Ty) -> Var ctx (THolePtr a) ->
-              Region tenv sigs cenv ph joins loops (a :: ctx) (shiftGuards gctx) retT ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              (a : Ty) -> {auto 0 slotOk : slotElementOk MoveSlot a = True} ->
+              {auto 0 filled : Elem (FHoleFilled a) fctx} ->
+              Var ctx (THolePtr a) ->
+              Region tenv sigs cenv ph joins loops (a :: ctx) (shiftFacts fctx) retT ->
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  -- Pre-Defunc closures (bound to a single canonical signature in `cenv`; isolated `gctx = []`)
+  -- Pre-Defunc closures (bound to a single canonical signature in `cenv`; isolated `fctx = []`)
   SLambda : {auto 0 ok : allowedInPhase ph OpLambda = True} ->
             (closId : Nat) -> (capTys : List Ty) -> (argPs : List (Ty, OwnershipMode)) -> (resTy : Ty) ->
             {auto 0 sigOk : lookupClosSig cenv closId = Just (MkClosSig argPs resTy)} ->
             AllVars ctx capTys ->
             Region tenv sigs cenv ph [] [] (map Builtin.fst (argPs ++ map (\t => (t, Owned)) capTys)) [] resTy ->
-            Region tenv sigs cenv ph joins loops (TClosure closId :: ctx) (shiftGuards gctx) retT ->
-            Region tenv sigs cenv ph joins loops ctx gctx retT
+            Region tenv sigs cenv ph joins loops (TClosure closId :: ctx) (shiftFacts fctx) retT ->
+            Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SApply : {auto 0 ok : allowedInPhase ph OpApply = True} ->
            Var ctx (TClosure cid) -> (argPs : List (Ty, OwnershipMode)) -> (resTy : Ty) ->
            {auto 0 sigOk : lookupClosSig cenv cid = Just (MkClosSig argPs resTy)} ->
            AllVars ctx (map Builtin.fst argPs) ->
-           Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftFacts fctx) retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  -- Lazy suspensions (isolated `gctx = []`)
+  -- Lazy suspensions (isolated `fctx = []`)
   SMemoDelay : {auto 0 ok : allowedInPhase ph OpMemoDelay = True} ->
                (resTy : Ty) -> (isStaticCaf : Bool) -> (capTys : List Ty) ->
                {auto 0 closed : memoCapturesOk isStaticCaf capTys = True} ->
                AllVars ctx capTys ->
                Region tenv sigs cenv ph [] [] capTys [] resTy ->
-               Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftGuards gctx) retT ->
-               Region tenv sigs cenv ph joins loops ctx gctx retT
+               Region tenv sigs cenv ph joins loops (TMemo resTy :: ctx) (shiftFacts fctx) retT ->
+               Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SMemoForce : {auto 0 ok : allowedInPhase ph OpMemoForce = True} ->
-               (resTy : Ty) -> Var ctx (TMemo resTy) ->
-               Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
-               Region tenv sigs cenv ph joins loops ctx gctx retT
+               Loc -> (resTy : Ty) -> Var ctx (TMemo resTy) ->
+               Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftFacts fctx) retT ->
+               Region tenv sigs cenv ph joins loops ctx fctx retT
 
   -- Pull-arrays & Rangeify kernels
   SArrayBuild : {rank : Nat} -> {0 elemTy : Ty} -> (result : Ty) ->
                 {auto 0 slot : arrayBuildOutput result = Just (rank, elemTy)} ->
                 Vect rank (Var ctx (TInt W64 Signed)) ->
-                Region tenv sigs cenv ph [] [] (repeatTy rank (TInt W64 Signed) ++ ctx) (shiftGuardsBy rank gctx) elemTy ->
-                Region tenv sigs cenv ph joins loops (result :: ctx) (shiftGuards gctx) retT ->
-                Region tenv sigs cenv ph joins loops ctx gctx retT
+                Region tenv sigs cenv ph [] [] (repeatTy rank (TInt W64 Signed) ++ ctx) (shiftFactsBy (repeatTy rank (TInt W64 Signed)) fctx) elemTy ->
+                Region tenv sigs cenv ph joins loops (result :: ctx) (shiftFacts fctx) retT ->
+                Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SRange : AxisKind -> Var ctx (TInt W64 Signed) ->
-           Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftGuards gctx) TUnit ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftFacts fctx) TUnit ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SReduce : (step : ScalarStep) -> FpContract ->
             Var ctx (TInt W64 Signed) -> Var ctx step.stateTy ->
-            Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftGuards gctx) step.stateTy ->
-            Region tenv sigs cenv ph joins loops (step.stateTy :: ctx) (shiftGuards gctx) retT ->
-            Region tenv sigs cenv ph joins loops ctx gctx retT
+            Region tenv sigs cenv ph [] [] (TInt W64 Signed :: ctx) (shiftFacts fctx) step.stateTy ->
+            Region tenv sigs cenv ph joins loops (step.stateTy :: ctx) (shiftFacts fctx) retT ->
+            Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  SBarrier : MemScope -> Region tenv sigs cenv ph joins loops ctx gctx retT ->
-             Region tenv sigs cenv ph joins loops ctx gctx retT
+  SBarrier : MemScope -> Region tenv sigs cenv ph joins loops ctx fctx retT ->
+             Region tenv sigs cenv ph joins loops ctx fctx retT
 
   -- Linear & mutable memory
   SAlloc : {0 operands : List Ty} -> (kind : AllocKind) -> AllVars ctx operands -> (resTy : Ty) ->
            {auto 0 localRef : (kind == AllocCaf) = False} ->
            {auto 0 valid : allocationInputs kind resTy = Just operands} ->
-           Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftFacts fctx) retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SLoad : {0 ts : List Ty} -> (t : Ty) -> AllVars ctx ts ->
           {auto 0 slot : slotSignature ReadCell t ts = True} ->
-          Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+          Region tenv sigs cenv ph joins loops (t :: ctx) (shiftFacts fctx) retT ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SStore : {0 ts : List Ty} -> AllVars ctx ts ->
            {auto 0 slot : slotSignature (WriteCell ()) TUnit ts = True} ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph joins loops ctx fctx retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SExchange : {0 ts : List Ty} -> (sc : MemScope) -> (ch : CacheHint) -> (t : Ty) -> AllVars ctx ts ->
               {auto 0 slot : slotSignature (ExchangeCell sc ch ()) t ts = True} ->
-              Region tenv sigs cenv ph joins loops (t :: ctx) (shiftGuards gctx) retT ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              Region tenv sigs cenv ph joins loops (t :: ctx) (shiftFacts fctx) retT ->
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SArrayUpdate : (elemTy : Ty) -> Var ctx (TLArray 1 elemTy) -> Var ctx (TInt W64 Signed) ->
                  {auto 0 slot : slotElementOk MoveSlot elemTy = True} ->
                  (upd : Region tenv sigs cenv ph [] [] [elemTy] [] elemTy) ->
-                 Region tenv sigs cenv ph joins loops ctx gctx retT ->
-                 Region tenv sigs cenv ph joins loops ctx gctx retT
+                 Region tenv sigs cenv ph joins loops ctx fctx retT ->
+                 Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  SShuffle : ShuffleMode -> (valTy : Ty) -> Var ctx valTy -> Var ctx (TInt w s) ->
-             Region tenv sigs cenv ph joins loops (valTy :: ctx) (shiftGuards gctx) retT ->
-             Region tenv sigs cenv ph joins loops ctx gctx retT
+  SShuffle : ShuffleMode -> (valTy : Ty) -> {auto 0 valOk : IsShuffleScalar valTy} ->
+             Var ctx valTy -> Var ctx (TInt W32 s) ->
+             Region tenv sigs cenv ph joins loops (valTy :: ctx) (shiftFacts fctx) retT ->
+             Region tenv sigs cenv ph joins loops ctx fctx retT
 
   -- Post-Memory Perceus RC & unforgeable FBIP Reuse
   SDup : {auto 0 ok : allowedInPhase ph OpDup = True} ->
+         {auto 0 dupOk : (not (isStrictlyLinearTy a) && isManagedTy a) = True} ->
          Var ctx a ->
-         Region tenv sigs cenv ph joins loops ctx gctx retT ->
-         Region tenv sigs cenv ph joins loops ctx gctx retT
+         Region tenv sigs cenv ph joins loops ctx fctx retT ->
+         Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SDrop : {auto 0 ok : allowedInPhase ph OpDrop = True} ->
-          (dk : DropKind) -> Var ctx a -> {auto 0 input : dropInputError dk [a] = Nothing} ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT ->
-          Region tenv sigs cenv ph joins loops ctx gctx retT
+          (dk : DropKind) -> Var ctx a -> {auto 0 input : DropTyping dk [a]} ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT ->
+          Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SIsUnique : {auto 0 ok : allowedInPhase ph OpIsUnique = True} ->
+              {auto 0 uniqOk : (isManagedTy a && not (isStrictlyLinearTy a)) = True} ->
               Var ctx a ->
-              Region tenv sigs cenv ph joins loops (TBool :: ctx) (shiftGuards gctx) retT ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              Region tenv sigs cenv ph joins loops (TBool :: ctx) (shiftFacts fctx) retT ->
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   ||| Sole producer of non-null `TReuseTok` (consumes owned cell, checks `rc == 1`,
   ||| drops dead fields or decrements shared cell and yields `NullToken`).
   SReset : {auto 0 ok : allowedInPhase ph OpReset = True} ->
+           {auto 0 sumOk : isJust (lookupSum sid tenv.sums) = True} ->
            Var ctx (TSum sid) ->
-           Region tenv sigs cenv ph joins loops (TReuseTok :: ctx) (shiftGuards gctx) retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph joins loops (TReuseTok :: ctx) (shiftFacts fctx) retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
   SReuse : {auto 0 ok : allowedInPhase ph OpReuse = True} ->
            Var ctx TReuseTok -> (sumId : Nat) -> (ctorId : Nat) ->
-           (unchangedMask : Bits64) -> (fieldTys : List Ty) ->
+           (fieldTys : List Ty) ->
            {auto 0 ctOk : lookupCtorFields tenv sumId ctorId = Just fieldTys} ->
-           AllVars ctx fieldTys ->
-           Region tenv sigs cenv ph joins loops (TSum sumId :: ctx) (shiftGuards gctx) retT ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           ReuseInits 0 ctx fieldTys ->
+           Region tenv sigs cenv ph joins loops (TSum sumId :: ctx) (FTag Here ctorId :: shiftFacts fctx) retT ->
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  -- Post-Frames LIFO frame-stack ops
+  -- Post-Frames LIFO frame-stack ops (forbids forging TReuseTok/THolePtr/TBuilder)
   SFrameOp : {auto 0 ok : allowedInPhase ph OpFrameOp = True} ->
              {0 ts : List Ty} -> (fk : FrameKind) -> (bytesOrOff : Nat) -> (resTy : Ty) ->
+             {auto 0 slotOk : slotElementOk RetainSlot resTy = True} ->
              AllVars ctx ts -> {auto 0 valid : frameSignature fk bytesOrOff resTy ts = True} ->
-             Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftGuards gctx) retT ->
-             Region tenv sigs cenv ph joins loops ctx gctx retT
+             Region tenv sigs cenv ph joins loops (resTy :: ctx) (shiftFacts fctx) retT ->
+             Region tenv sigs cenv ph joins loops ctx fctx retT
 
   -- Terminators (no continuation: code or caller DROPs after TAIL_CALL are unrepresentable)
-  TReturn : Var ctx retT -> Region tenv sigs cenv ph joins loops ctx gctx retT
+  TReturn : Var ctx retT -> Region tenv sigs cenv ph joins loops ctx fctx retT
 
   TJumpJoin : JoinVar joins jParams -> AllVars ctx jParams ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   TJumpLoop : LoopVar loops lParams -> AllVars ctx lParams ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   TSwitch : {auto 0 scrutOk : IsScrutTy scrutTy} ->
             Var ctx scrutTy ->
-            (arms : List (Integer, Region tenv sigs cenv ph joins loops ctx gctx retT)) ->
-            (defArm : Region tenv sigs cenv ph joins loops ctx gctx retT) ->
-            Region tenv sigs cenv ph joins loops ctx gctx retT
+            (arms : List (Integer, Region tenv sigs cenv ph joins loops ctx fctx retT)) ->
+            (defArm : Region tenv sigs cenv ph joins loops ctx fctx retT) ->
+            Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  TTailCall : {0 sig : FnSig} -> (0 member : FnVar sigs sig) ->
-              (fnName : String) -> {auto 0 nmOk : fnName = sig.fnName} ->
+  TTailCall : {sig : FnSig} -> (callee : FnVar sigs sig) ->
               {auto 0 retOk : sig.retTy = retT} ->
               AllVars ctx (map Builtin.fst sig.params) ->
-              Region tenv sigs cenv ph joins loops ctx gctx retT
+              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   TCrash : (cause : CrashCause) -> Loc -> AllVars ctx ts ->
            {auto 0 ok : crashTypesOk cause ts = True} ->
-           Region tenv sigs cenv ph joins loops ctx gctx retT
+           Region tenv sigs cenv ph joins loops ctx fctx retT
 
 ||| Complete typed function bound to a module's `TypeEnv`, `FnSig` table, and `ClosEnv`.
 public export
@@ -640,3 +735,12 @@ record TypedFn (0 tenv : TypeEnv) (0 sigs : List FnSig) (0 cenv : ClosEnv) (ph :
   params : List (Ty, OwnershipMode)
   retTy  : Ty
   body   : Region tenv sigs cenv ph [] [] (map Builtin.fst params) [] retTy
+
+public export
+TypedFnBody : TypeEnv -> List FnSig -> ClosEnv -> Phase -> FnSig -> Type
+TypedFnBody tenv sigs cenv ph sig =
+  Region tenv sigs cenv ph [] [] (map Builtin.fst sig.params) [] sig.retTy
+
+public export
+TypedProgram : Phase -> Type
+TypedProgram ph = TypedModule ph TypedFnBody

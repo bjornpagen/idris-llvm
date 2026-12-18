@@ -43,7 +43,6 @@ import Libraries.Data.NameMap
 import Libraries.Data.NatSet
 import System.File
 import UOp.Arena
-import UOp.Codec
 import UOp.Contract
 import UOp.ExtSym
 import UOp.Module

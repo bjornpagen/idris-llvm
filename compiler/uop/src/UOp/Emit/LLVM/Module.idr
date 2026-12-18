@@ -47,7 +47,7 @@ export
 emitArrayModule : VerifiedKernel -> List LaunchArg -> Either String String
 emitArrayModule kernel args = do
   body <- emitCpuContraction kernel args
-  pure ("target triple = \"" ++ (kernelTarget kernel).triple ++ "\"\n\n" ++ body)
+  pure ("target triple = \"" ++ targetTriple (hwTargetId (kernelTarget kernel)) ++ "\"\n\n" ++ body)
 
 -- 1. Runtime Entry Trampoline (`__idris_body`, `__idris_release_cells`, `@main`)
 
@@ -160,15 +160,21 @@ emitModuleFn mod hasMainEntry idx = do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
 
+data EntryMode = LibraryOrKernel | ExecutableEntry FnEmitSig
+
+resolveEntry : ModCtx s -> Either AdmitError EntryMode
+resolveEntry mod =
+  if mod.opts.emitNvptxIr || mod.shardRole == ShardMultiLeaf || hwBackend mod.opts.target.hw == BackendWasm64
+    then Right LibraryOrKernel
+    else ExecutableEntry <$> imageEntry ProgramImage mod.uir.entryName (\ef => ef.graph.params)
+                               (smLookup mod.uir.entryName mod.fnSigByName)
+
 emitShardST : ModCtx s -> Bool -> CguShard -> ST s ()
 emitShardST base hasSharedPop shard = do
   let mod = { shardRole := shard.role } base
-      hasMain = not mod.opts.emitNvptxIr && mod.shardRole /= ShardMultiLeaf && mod.opts.target.arch /= ArchWasm64
-      name = mod.uir.entryName
-  Right mEntry <- pure (if hasMain
-    then Just <$> imageEntry ProgramImage name (\ef => ef.graph.params) (smLookup name mod.fnSigByName)
-    else Right Nothing)
-    | Left err => recordError mod err
+  Right entryMode <- pure (resolveEntry mod)
+    | Left err => recordError mod (show err)
+  let hasMain = case entryMode of ExecutableEntry _ => True; LibraryOrKernel => False
   emitSumReleases mod hasSharedPop shard.releases
   whenST (mod.shardRole /= ShardMultiLeaf) (emitOrderedDomain mod)
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
@@ -176,8 +182,9 @@ emitShardST base hasSharedPop shard = do
     err <- hasError mod
     unlessST err (emitModuleFn mod hasMain idx))
   err <- hasError mod
-  unlessST err $ whenJustST mEntry (\ef =>
-    emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy)
+  unlessST err $ case entryMode of
+    LibraryOrKernel => pure ()
+    ExecutableEntry ef => emitRuntimeEntry mod ef.graph.fnName ef.cc ef.graph.retTy
 
 public export
 emitAllST : ModCtx s -> ST s ()
@@ -191,8 +198,8 @@ emitAllST mod =
 resolveTripleAndDL : LlvmEmitOptions -> (String, String)
 resolveTripleAndDL opts =
   if opts.emitNvptxIr
-    then ("nvptx64-nvidia-cuda", nvptx64DataLayout)
-    else (opts.target.hw.triple, opts.target.dataLayout)
+    then (targetTriple (TgtPtx PtxSm86), targetDataLayout (TgtPtx PtxSm86))
+    else (targetTriple opts.target.targetId, opts.target.dataLayout)
 
 renderModuleWithNameST : ModCtx s -> String -> ST s String
 renderModuleWithNameST mod srcName = do
@@ -228,7 +235,7 @@ renderModuleWithNameST mod srcName = do
   namedMd <- newSTVec 4
   extraMd <- newSTVec 4
   nextIdRef <- newSTRef baseMdLen
-  unlessST (mod.opts.emitNvptxIr || mod.opts.target.arch == ArchWasm64) $ do
+  unlessST (mod.opts.emitNvptxIr || hwBackend mod.opts.target.hw == BackendWasm64) $ do
     picId <- readSTRef nextIdRef
     let pieId = S picId
     writeSTRef nextIdRef (S pieId)

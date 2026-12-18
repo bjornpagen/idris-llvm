@@ -36,7 +36,7 @@ public export
   , UOp.Emit.CpuMicrokernel.sme2GridRows * UOp.Emit.CpuMicrokernel.sme2GridCols = UOp.Emit.CpuMicrokernel.sme2ZaTiles
   , 4 * UOp.Emit.CpuMicrokernel.sme2TileElems32 = UOp.Emit.CpuMicrokernel.sme2SvlBytes
   , 16 * 4 = UOp.Emit.CpuMicrokernel.sme2Zt0Bytes
-  , UOp.TargetProofs.targetAppleM6.vectorBits = 8 * UOp.Emit.CpuMicrokernel.sme2SvlBytes
+  , (macCaps MacM6).vectorBits = 8 * UOp.Emit.CpuMicrokernel.sme2SvlBytes
   )
 sme2GeometrySound = (Refl, Refl, Refl, Refl, Refl, Refl)
 
@@ -48,7 +48,7 @@ public export
   , UOp.Emit.CpuMicrokernel.zen3NrVecs * 8 = UOp.Emit.CpuMicrokernel.zen3Nr
   , UOp.Emit.CpuMicrokernel.zen3AccYmms + UOp.Emit.CpuMicrokernel.zen3BVecYmms + UOp.Emit.CpuMicrokernel.zen3ABcastYmms
       = UOp.Emit.CpuMicrokernel.zen3YmmTotal
-  , UOp.TargetProofs.targetZen3.vectorBits = 256
+  , (x86Caps Zen3).vectorBits = 256
   )
 zen3RegBudgetSound = (Refl, Refl, Refl, Refl)
 

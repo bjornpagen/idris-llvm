@@ -110,7 +110,7 @@ cellArgAttrs d = fmtAttrs
 public export
 targetFnAttrs : LlvmEmitOptions -> Bool -> Bool -> String
 targetFnAttrs opts cold noInline =
-  let cpu = if opts.emitNvptxIr then "sm_86" else opts.target.hw.cpuOrArch
+  let cpu = if opts.emitNvptxIr then "sm_86" else targetCpuFlag opts.target.targetId
       ft  = if opts.emitNvptxIr then "+ptx80" else opts.target.features
   in fmtAttrs
        [ Just "nounwind"
@@ -141,7 +141,7 @@ fnIsNoFree fg = go fg.nodes True
       InstExtCall (BuiltinCall bs) =>
         let s = builtinExtSym bs in
           if s.mem == MemWrite then (False, False)
-          else go rest (ns && effectsToBits s.effects == 0)
+          else go rest (ns && canEliminate s.effects)
       _ => go rest ns
 
 -- A declaration cannot diverge. Executable backedges need a separate
@@ -394,7 +394,7 @@ emitInsertValue ctx agg val i = do
 -- lists. The native tailcc convention is unavailable on this target.
 export
 targetCC : LlvmEmitOptions -> CallConv -> String
-targetCC opts CCTail = if opts.target.arch == ArchWasm64 then "swifttailcc " else showCC CCTail
+targetCC opts CCTail = if hwBackend opts.target.hw == BackendWasm64 then "swifttailcc " else showCC CCTail
 targetCC _ cc = showCC cc
 
 -- The Rust runtime returns predicates as i1 and takes an unsigned byte
@@ -403,9 +403,10 @@ targetCC _ cc = showCC cc
 -- Generated helpers and LLVM intrinsics have their own calling conventions.
 runtimeAttrs : TargetProfile -> String -> LlvmTy -> String -> String
 runtimeAttrs tp ref ty rest =
-  let extend = case ty of
-        LInt 1 => tp.isDarwin || tp.arch == ArchWasm64
-        LInt 8 => tp.isDarwin || tp.arch == ArchWasm64 || tp.arch == ArchX86_64
+  let isWasm = hwBackend tp.hw == BackendWasm64
+      extend = case ty of
+        LInt 1 => tp.isDarwin || isWasm
+        LInt 8 => tp.isDarwin || isWasm || isX86Target tp.targetId
         _ => False
   in if extend && isPrefixOf "@idris_rt_" ref
        then if rest == "" then "zeroext" else "zeroext " ++ rest
@@ -620,7 +621,7 @@ internStrConstant mod s = do
           nb = length bs
           gv = "__idris_str." ++ show uid
           bt = "[" ++ show nb ++ " x i8]"
-          cl = mod.opts.target.hw.cacheLineBytes
+          cl = hwCacheLineBytes mod.opts.target.hw
           al = if nb >= cl && cl >= 8 then cl else 8
       addGlobal mod (llvmGlobalRef gv ++ " = private unnamed_addr constant { { i32, i32 }, i64, i64, " ++ bt
                      ++ " } { " ++ staticHeaderConst 0 ++ ", i64 " ++ show nb ++ ", i64 " ++ show (length (unpack s))

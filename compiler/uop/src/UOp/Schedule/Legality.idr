@@ -3,6 +3,7 @@
 ||| Check a concrete contraction schedule and retain erased resource bounds.
 module UOp.Schedule.Legality
 
+import Data.Fin
 import Data.List
 import Data.Nat
 import UOp.Bits
@@ -76,38 +77,31 @@ Show LegalErr where
   show (ErrContractionGeometry kind x y) = "invalid " ++ show kind ++ " launch geometry for " ++ show x ++ "x" ++ show y ++ " threads"
 
 
-||| Shared-memory bank index (0..31) for row `r` when a power-of-2 row stride
-||| `32 * k` is padded by `+1` element (`stride = 32 * k + 1`).
+||| Shared-memory bank index (0..31) for row `r : Fin 32` when a power-of-2 row
+||| stride `32 * k` is padded by `+1` element (`stride = 32 * k + 1`).
 public export
-paddedBank32 : (k : Nat) -> (r : Nat) -> Nat
-paddedBank32 k r = Builtin.snd (divModTile 31 (r * (32 * k + 1)))
+paddedBank32 : (k : Nat) -> (r : Fin 32) -> Fin 32
+paddedBank32 k r = (divModTile 31 (finToNat r * (32 * k + 1))).laneIdx
 
-0 paddedBank32Id : (k, r : Nat) -> LTE (S r) 32 -> paddedBank32 k r = r
-paddedBank32Id k r rLt32 =
-  let addr : Nat
-      addr = r * (32 * k + 1)
-      decomp : (r * (32 * k + 1) = (r * k) * 32 + r)
-      decomp = rewrite multDistributesOverPlusRight r (32 * k) 1 in
-               rewrite multOneRightNeutral r in
-               rewrite multCommutative 32 k in
-               rewrite multAssociative r k 32 in Refl
-      eq2 : (Builtin.fst (divModTile 31 addr) * 32 + Builtin.snd (divModTile 31 addr) = (r * k) * 32 + r)
-      eq2 = trans (tileSplitRoundtrip 31 addr) decomp
-  in Builtin.snd (tileSplitInjective 31
-                    (Builtin.fst (divModTile 31 addr))
-                    (Builtin.snd (divModTile 31 addr))
-                    (r * k) r
-                    (tileSplitModLt 31 addr) rLt32 eq2)
+0 paddedBankDecomp : (k, r : Nat) -> r * (32 * k + 1) = (r * k) * 32 + r
+paddedBankDecomp k r =
+  rewrite multDistributesOverPlusRight r (the Nat 32 * k) (the Nat 1) in
+  rewrite multOneRightNeutral r in
+  rewrite multCommutative (the Nat 32) k in
+  rewrite multAssociative r k (the Nat 32) in Refl
+
+0 paddedBank32Id : (k : Nat) -> (r : Fin 32) -> paddedBank32 k r = r
+paddedBank32Id k r =
+  rewrite paddedBankDecomp k (finToNat r) in Builtin.snd (tileSplitInverse 31 (finToNat r * k) r)
 
 ||| Universal 32-bank conflict-freedom theorem for padded shared-memory tiles:
-||| for ANY multiple `32 * k` and ANY two rows `r1, r2 < 32`, hitting the same
+||| for ANY multiple `32 * k` and ANY two rows `r1, r2 : Fin 32`, hitting the same
 ||| shared-memory bank implies `r1 = r2` (provably zero 32-way bank conflicts!).
 public export
-0 padStrideBankFree : (k, r1, r2 : Nat) ->
-                      LTE (S r1) 32 -> LTE (S r2) 32 ->
+0 padStrideBankFree : (k : Nat) -> (r1, r2 : Fin 32) ->
                       paddedBank32 k r1 = paddedBank32 k r2 -> r1 = r2
-padStrideBankFree k r1 r2 lt1 lt2 eq =
-  trans (sym (paddedBank32Id k r1 lt1)) (trans eq (paddedBank32Id k r2 lt2))
+padStrideBankFree k r1 r2 eq =
+  trans (sym (paddedBank32Id k r1)) (trans eq (paddedBank32Id k r2))
 
 -- Universal 5-bit (32-bank) XOR Swizzle Bijectivity Theorem
 
@@ -210,8 +204,8 @@ contractionGeometry hw s =
   in case s.tileKind of
        TileCpuRegBlock => not hw.isGpu && not staged && s.threadsX == 1 && s.threadsY == 1
        TileScalarExact => hw.isGpu && not staged && s.threadsX == s.tileN && s.threadsY == s.tileM
-       TileSimdgroupMma => hw.target.backend == BackendMetal && mma
-       TileAmpereMma => hw.target.backend == BackendPTX && mma
+       TileSimdgroupMma => hwBackend hw.target == BackendMetal && mma
+       TileAmpereMma => hwBackend hw.target == BackendPTX && mma
 
 public export
 record ValidContractionSchedule (0 hw : HwProfile) (0 desc : ContractionDesc) where

@@ -44,7 +44,7 @@ public export
 0 dispatchFallbackProofs :
   ( chooseDecideBackend UOp.Decide.capGoogleTpuV7 16777216 = DecideTpu "tpu-v7"
   , chooseDecideBackend UOp.Decide.capCpuOnly 16777216 = DecideCpuSimd
-  , UOp.Decide.decideTgSize = 8 * UOp.TargetProofs.targetMetalM6.warpWidth
+  , UOp.Decide.decideTgSize = 8 * (metalCaps MetalM6).warpWidth
   )
 dispatchFallbackProofs = (Refl, Refl, Refl)
 

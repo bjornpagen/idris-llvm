@@ -601,7 +601,8 @@ lowerCountedLoops : HwTarget -> UIRModule -> UIRModule
 lowerCountedLoops target m = case mapMaybe orderedFold m.fns of
   [] => m
   folds =>
-    let plans = if target.backend == BackendLLVM then ranges m folds else SM.empty
+    let b = hwBackend target
+        plans = if b == BackendCpu || b == BackendWasm64 then ranges m folds else SM.empty
         chosen = SM.fromList (map (choosePlan plans) folds)
     in { fns := map (\g => fromMaybe g (SM.lookup g.fnName chosen)) m.fns } m
   where

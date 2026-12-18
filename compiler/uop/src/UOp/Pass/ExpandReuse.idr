@@ -813,7 +813,7 @@ transfer l b modes n = do
 callModes : Ledger -> UOpId -> String -> Own OperandModes
 callModes l u nm = case SM.lookup nm l.signatures of
   Just sig => Right (BySignature sig.params)
-  Nothing => Left (ErrUnverifiedCredit u ("unknown callee " ++ nm))
+  Nothing => Left (ErrUnverifiedCredit u (CFUnknownCallee nm))
 
 -- The comparison is on machine IDs. Its successful result identifies
 -- the entire logical key, even when the layout reordered the fields.
@@ -852,14 +852,14 @@ handoff l u cell sid cid planSlots witnessIds initial = give planSlots witnessId
     give [] [] b done = Right (Element b (done Settled))
     give (f :: fs) (v :: vs) b done with (slot l v == Just (cell,sid,cid,f.logicalIdx)) proof eq
       _ | True = give fs vs (grant v b) (\rest => done (Named (sameSlot _ _ eq) rest))
-      _ | False = Left (ErrUnverifiedCredit v "unpack projection does not match the cell slot")
-    give _ _ _ _ = Left (ErrUnverifiedCredit u "unpack must transfer every tracked field once")
+      _ | False = Left (ErrUnverifiedCredit v CFUnpackSlotMismatch)
+    give _ _ _ _ = Left (ErrUnverifiedCredit u CFUnpackFieldCount)
 
 -- Each transferred field is an actual use before retirement. Charge
 -- the parent once, then credit exactly the ordered list of witnesses.
 reset : Ledger -> UOpId -> ResetMode -> Balance -> UOpId -> List UOpId -> Own Balance
 reset l u ReleaseFields b cell [] = grant u <$> debit l b cell
-reset l u ReleaseFields _ _ _ = Left (ErrUnverifiedCredit u "release carries fields")
+reset l u ReleaseFields _ _ _ = Left (ErrUnverifiedCredit u CFReleaseCarriesFields)
 reset l u (TakeFields sid cid) b cell fields = do
   True <- pure (b.fact == Unpack cell) | False => Left (ErrShallowResetNotUnique u cell)
   Just kt <- pure (SM.lookup u l.known) | Nothing => Left (ErrShallowResetUnknownTag u cell)
@@ -912,49 +912,87 @@ charge l before n = do
     (InstHole HoleTake, [_]) => Right (produce stable)
     _ => do
       _ <- readValues l.values read n.src
-      case (n.instr, n.src) of
-        (InstIsUnique, [x]) => Right ({fact := Probed u x} st)
-        (InstDup, [v]) => do
-          Just d <- pure (definedAt l v) | Nothing => Left (ErrUseAfterConsume v)
-          False <- pure (isStrictlyLinearTy (defTy d)) | True => Left (ErrDupLinearCapability v)
-          let keep = case d of Result val => not (isImmortalVal val); _ => True
-          Right (if keep && requiresCredit l.creditLayouts (defTy d) then grant v stable else stable)
-        (InstDrop DropToken, [t]) => if nonNull t st then debit l stable t else Left (ErrDropTokenNotNonNull u t)
-        (InstDrop DropUnshare, [v]) =>
-          if st.fact == Unshare v then debit l stable v
-          else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
-        (InstDrop _, [v]) => debit l stable v
-        (InstReset mode, v :: fields) => reset l u mode st v fields
-        (InstReset _, []) => Left (ErrUnverifiedCredit u "reset without a cell")
-        (InstReuse sid cid plan, t :: fs) => do
-          _ <- when (needsToken plan && not (nonNull t st))
-               (Left (ErrReuseKnownNonNullBadTok u t))
-          _ <- when (keepsTag plan && SM.lookup t st.owned /= Just (NonNullToken sid cid))
-               (Left (ErrUnverifiedCredit u "reuse tag differs from reset"))
-          _ <- unless (unchanged l t sid cid (reuseMask plan) fs)
-                 (Left (ErrUnverifiedCredit u "reuse mask lacks unchanged fields"))
-          produce <$> foldlM (debit l) stable n.src
-        (InstCon _ _ _, _) => produce <$> foldlM (debit l) stable n.src
-        (InstMemoDelay _ _, _) => Left (ErrUnverifiedCredit u "unlowered memo delay")
-        (InstMemoForce _, _) => Left (ErrUnverifiedCredit u "unlowered memo force")
-        (InstCall name, _) => do modes <- callModes l u name; produce <$> transfer l stable modes n
-        (InstExtCall target, _) => produce <$> transfer l stable (externalModes target (length n.src)) n
-        (InstExchange _ _, _) => do
+      case n.instr of
+        InstConst _ => Right (produce stable)
+        InstAlu _ => Right stable
+        InstCast _ => Right (if n.ty == TBig then produce stable else stable)
+        InstWhere => Right stable
+        InstGuard _ _ _ => Right stable
+        InstSwitch _ _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpSwitch))
+        InstCon _ _ _ => produce <$> foldlM (debit l) stable n.src
+        InstField _ _ _ => Right stable
+        InstTag => Right stable
+        InstLambda _ _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpLambda))
+        InstApply => Left (ErrUnverifiedCredit u (CFUnloweredOp OpApply))
+        InstMemoDelay _ _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpMemoDelay))
+        InstMemoForce _ => Left (ErrUnverifiedCredit u (CFUnloweredOp OpMemoForce))
+        InstArrayBuild _ _ => Right (produce stable)
+        InstArrayIndex => Right stable
+        InstArrayView _ => Right stable
+        InstRange _ _ => Right stable
+        InstReduce _ _ _ => Right stable
+        InstBarrier _ => Right stable
+        InstAlloc _ => Right (produce stable)
+        InstLoad => Right ({freshLoad := if requiresCredit l.creditLayouts n.ty then Just u else Nothing} stable)
+        InstStore => Right stable
+        InstExchange _ _ => do
           Just (loans, v) <- pure (exchangeTransfer n.src)
-            | Nothing => Left (ErrUnverifiedCredit u "invalid exchange")
+            | Nothing => Left (ErrUnverifiedCredit u CFInvalidExchange)
           after <- debit l stable v
           _ <- readValues l.values (borrowable after) loans
           Right (produce after)
-        (InstHole HoleFill, _) => foldlM (debit l) stable n.src
-        (InstHole _, _) => Right (produce stable)
-        (InstFrameOp FrameFieldLoad _, _) =>
-          if requiresCredit l.creditLayouts n.ty then Right (receive l u stable) else Right stable
-        (InstLoad, _) => Right ({freshLoad := if requiresCredit l.creditLayouts n.ty then Just u else Nothing} stable)
-        (InstArrayBuild _ _, _) => Right (produce stable)
-        (InstAlloc _, _) => Right (produce stable)
-        (InstCast _, _) => Right (if n.ty == TBig then produce stable else stable)
-        (InstConst _, _) => Right (produce stable)
-        _ => Right stable
+        InstArrayUpdate _ => Right stable
+        InstShuffle _ => Right stable
+        InstDup => case n.src of
+          [v] => do
+            Just d <- pure (definedAt l v) | Nothing => Left (ErrUseAfterConsume v)
+            False <- pure (isStrictlyLinearTy (defTy d)) | True => Left (ErrDupLinearCapability v)
+            let keep = case d of Result val => not (isImmortalVal val); _ => True
+            Right (if keep && requiresCredit l.creditLayouts (defTy d) then grant v stable else stable)
+          _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpDup))
+        InstDrop dk => case (dk, n.src) of
+          (DropToken, [t]) => if nonNull t st then debit l stable t else Left (ErrDropTokenNotNonNull u t)
+          (DropUnshare, [v]) =>
+            if st.fact == Unshare v then debit l stable v
+            else Left (if st.fact == Unpack v then ErrUnshareOnKnownUnique u v else ErrUnshareNotShared u v)
+          (DropFull, [v]) => debit l stable v
+          (DropUniqueDeep, [v]) => debit l stable v
+          (DropMaybeToken, [v]) => debit l stable v
+          _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpDrop))
+        InstIsUnique => case n.src of
+          [x] => Right ({fact := Probed u x} st)
+          _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpIsUnique))
+        InstReset mode => case n.src of
+          v :: fields => reset l u mode st v fields
+          [] => Left (ErrUnverifiedCredit u CFResetMissingCell)
+        InstReuse sid cid plan => case n.src of
+          t :: fs => do
+            _ <- when (needsToken plan && not (nonNull t st))
+                 (Left (ErrReuseKnownNonNullBadTok u t))
+            _ <- when (keepsTag plan && SM.lookup t st.owned /= Just (NonNullToken sid cid))
+                 (Left (ErrUnverifiedCredit u CFReuseTagMismatch))
+            _ <- unless (unchanged l t sid cid (reuseMask plan) fs)
+                   (Left (ErrUnverifiedCredit u CFReuseMaskUnchanged))
+            produce <$> foldlM (debit l) stable n.src
+          [] => Left (ErrUnverifiedCredit u (CFInvalidStmt OpReuse))
+        InstHole hk => case hk of
+          HoleFill => foldlM (debit l) stable n.src
+          HoleRoot => Right (produce stable)
+          HoleField _ => Right (produce stable)
+          HoleTake => Left (ErrUnverifiedCredit u (CFInvalidStmt OpHole))
+        InstFrameOp fk _ => case fk of
+          FrameFieldLoad =>
+            if requiresCredit l.creditLayouts n.ty then Right (receive l u stable) else Right stable
+          FramePush => Right stable
+          FramePop => Right stable
+          FrameTop => Right stable
+          FrameFieldStore => Right stable
+        InstCall name => do modes <- callModes l u name; produce <$> transfer l stable modes n
+        InstTailCall _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpTailCall))
+        InstExtCall target => produce <$> transfer l stable (externalModes target (length n.src)) n
+        InstReturn => Left (ErrUnverifiedCredit u (CFInvalidStmt OpReturn))
+        InstJump _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpJump))
+        InstCrash _ _ => Left (ErrUnverifiedCredit u (CFInvalidStmt OpCrash))
 
 -- Only executable edges move rights. Declarations themselves are free.
 -- The residual state is measured after debiting actuals and before
@@ -1034,7 +1072,7 @@ walk observe l depth headers rid entry seen = do
               after <- transfer l end (ByArguments target.args) t
               walk observe l less more dest after next
             (InstCrash _ _, _) => Right next
-            _ => Left (ErrUnverifiedCredit t.nodeId "invalid terminator")
+            _ => Left (ErrUnverifiedCredit t.nodeId CFInvalidTerminator)
   where
     move : Balance -> (UOpId, Credit) -> Own Balance
     move b (u, k) = spend l k b u
@@ -1047,7 +1085,7 @@ walk observe l depth headers rid entry seen = do
     binding : UOpId -> Own UOpNode
     binding u = case definedAt l u of
       Just (Result n) => Right n
-      _ => Left (ErrUnverifiedCredit u "missing instruction")
+      _ => Left (ErrUnverifiedCredit u CFMissingInstruction)
 
     arm : Balance -> UOpId -> SwitchFact -> Balance
     arm st sc f = case st.fact of
@@ -1133,11 +1171,11 @@ data CallCredits : (0 table : LayoutTable) -> (0 g : FnGraph) -> Type where
 
 export
 remainingAmount : CallCredits table g -> UOpId -> UOpId -> Either OwnershipError (Maybe Credit)
-remainingAmount (Discharged _) site _ = Left (ErrUnverifiedCredit site "missing suspension")
+remainingAmount (Discharged _) site _ = Left (ErrUnverifiedCredit site CFMissingSuspension)
 remainingAmount (Saved sites _) site u = do
   Just (b :: bs) <- pure (SM.lookup site sites)
-    | _ => Left (ErrUnverifiedCredit site "missing suspension")
-  False <- pure (site == u) | True => Left (ErrUnverifiedCredit u "call result is not a capture")
+    | _ => Left (ErrUnverifiedCredit site CFMissingSuspension)
+  False <- pure (site == u) | True => Left (ErrUnverifiedCredit u CFCallResultNotCapture)
   foldlM agree (SM.lookup u b) bs
   where
     agree : Maybe Credit -> Residual -> Own (Maybe Credit)
@@ -1147,7 +1185,7 @@ remainingAmount (Saved sites _) site u = do
         (Just (NonNullToken _ _), Just (Copies 0)) => Right now
         (Just (Copies 0), Just (NonNullToken _ _)) => Right prior
         _ => if prior == now then Right prior
-               else Left (ErrUnverifiedCredit site ("path-dependent capture v" ++ show u))
+               else Left (ErrUnverifiedCredit site (CFPathDependentCapture u))
 
 export
 remainingCredit : CallCredits table g -> UOpId -> UOpId -> Either OwnershipError Nat

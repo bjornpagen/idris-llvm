@@ -186,7 +186,7 @@ mkNonEscapingMemoMod =
   in MkUIRModule fg.fnName [] [] [fg]
 
 signed : Integer -> Val
-signed = VBits W64 Signed
+signed = mkVBits W64 Signed
 
 countOp : Op -> FnGraph -> Nat
 countOp target fg = length (filter (\nd => nd.op == target) fg.nodes)
@@ -290,7 +290,7 @@ mkIfConvMinMod =
 -- Follow the wrapper's call. The worker's generated name is immaterial.
 writer : UIRModule -> (StrWriterStats -> Nat) -> Nat -> List Val -> String -> Either String String
 writer m lowered puts args expected = do
-  source <- admitSource noImports (LibraryImage []) m.entryName m
+  source <- either (Left . show) Right (admitSource noImports (LibraryImage []) m.entryName m)
   let (out, stats) = lowerStringWritersWithStats m
   wrapper <- checkedEntry out
   let [callee] = mapMaybe directCallee wrapper.nodes

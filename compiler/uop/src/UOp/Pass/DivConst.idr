@@ -205,7 +205,7 @@ peepDivisible w eqZ x (DivModInvEven k dInv qMax) =
 
 -- Branchless boundary parsers & peephole rules
 data BoundDir = BLo | BHi
-record CmpBound where { constructor MkCmpBound; varId : UOpId; width : Width; varSign, cmpSign : Signedness; dir : BoundDir; strict : Bool; bound : Integer }
+record CmpBound where { constructor MkCmpBound; varId : UOpId; width : Width; sign : Signedness; dir : BoundDir; strict : Bool; bound : Integer }
 
 getIntC : (UOpId -> Maybe UOpNode) -> UOpId -> Maybe (Width, Signedness, Integer)
 getIntC g u = do
@@ -223,31 +223,32 @@ extractCmpBound g u = case g u of
       let mI : Maybe (Signedness, Bool) = case aop of
             AluSLt => Just (Signed, True); AluSLe => Just (Signed, False)
             AluULt => Just (Unsigned, True); AluULe => Just (Unsigned, False); _ => Nothing
-      -- A checked integer comparison gives both operands the same type.
+      -- A checked integer comparison pins both operands to the comparison's signedness.
       -- Its variable can be a block argument with no instruction.
       in mI >>= \(cs, st) => case (getIntC g a, getIntC g b) of
-           (Nothing, Just (w, vs, r)) => Just (MkCmpBound a w vs cs BHi st (interpBits w cs r))
-           (Just (w, vs, r), Nothing) => Just (MkCmpBound b w vs cs BLo st (interpBits w cs r))
+           (Nothing, Just (w, vs, r)) => guard (vs == cs) $> MkCmpBound a w cs BHi st r
+           (Just (w, vs, r), Nothing) => guard (vs == cs) $> MkCmpBound b w cs BLo st r
            _ => Nothing
     _ => Nothing
   Nothing => Nothing
 
 tryRangeCheck : CmpBound -> CmpBound -> Maybe PeepExpr
 tryRangeCheck a b =
-  if a.varId /= b.varId || a.width /= b.width || a.varSign /= b.varSign || a.cmpSign /= b.cmpSign then Nothing
+  if a.varId /= b.varId || a.width /= b.width || a.sign /= b.sign then Nothing
   else case (a.dir, b.dir) of (BLo, BHi) => build a b; (BHi, BLo) => build b a; _ => Nothing
   where
     build : CmpBound -> CmpBound -> Maybe PeepExpr
     build loB hiB =
-      let w = loB.width; vs = loB.varSign; cs = loB.cmpSign; ty = TInt w vs
-          maxD = case cs of Signed => widthSignBit w - 1; Unsigned => widthMod w - 1
+      let w = loB.width; s = loB.sign; ty = TInt w s
+          maxD = case s of Signed => widthSignBit w - 1; Unsigned => widthMod w - 1
       in if loB.strict && loB.bound >= maxD then Just (PConst (CBool False))
          else let lo = if loB.strict then loB.bound + 1 else loB.bound; hi = hiB.bound
-                  sh = if maskBits w lo == 0 then PVar loB.varId else PBin AluSub ty (PVar loB.varId) (pBits w vs lo)
-              in if hiB.strict then if lo >= hi then Just (PConst (CBool False)) else Just (PBin AluULt TBool sh (pBits w vs (bitSub w hi lo)))
+                  sh = if maskBits w lo == 0 then PVar loB.varId else PBin AluSub ty (PVar loB.varId) (pBits w s lo)
+                  asU = case s of Signed => PCast CastBitcast (TInt w Unsigned) sh; Unsigned => sh
+              in if hiB.strict then if lo >= hi then Just (PConst (CBool False)) else Just (PBin AluULt TBool asU (pBits w Unsigned (bitSub w hi lo)))
                  else if lo > hi then Just (PConst (CBool False))
-                 else if lo == hi then Just (PBin AluEq TBool (PVar loB.varId) (pBits w vs lo))
-                 else let sp = bitSub w hi lo in Just (if sp == widthMod w - 1 then PConst (CBool True) else PBin AluULe TBool sh (pBits w vs sp))
+                 else if lo == hi then Just (PBin AluEq TBool (PVar loB.varId) (pBits w s lo))
+                 else let sp = bitSub w hi lo in Just (if sp == widthMod w - 1 then PConst (CBool True) else PBin AluULe TBool asU (pBits w Unsigned sp))
 
 tryBitMaskSelect : (UOpId -> Maybe UOpNode) -> Ty -> UOpId -> UOpId -> Maybe PeepExpr
 tryBitMaskSelect g ty l r = case (g l, g r) of

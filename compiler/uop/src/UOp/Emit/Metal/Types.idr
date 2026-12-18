@@ -241,7 +241,7 @@ Eq TileRasterOrder where
 ||| source headers and the instruction selector consume this same choice.
 public export
 data MetalMmaPlan
-  = PlanSimdgroup MetalTier TileRasterOrder
+  = PlanSimdgroup MetalCodegenTier TileRasterOrder
   | PlanMetal4Coop TileRasterOrder
 
 public export

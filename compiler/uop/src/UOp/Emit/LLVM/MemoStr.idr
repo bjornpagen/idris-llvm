@@ -112,7 +112,7 @@ appendBuilderPart ctx cell bytes scalars room pTy rawArg = do
       pure (Just (ab, ab, "idris_rt_str_put_f64", arg))
     preparePart TBig arg = do
       -- The freestanding formatter uses the operation's arena for scratch limbs.
-      let eff = if ctx.mod.opts.target.arch == ArchWasm64 then EffDefault else EffReadOnly
+      let eff = if hwBackend ctx.mod.opts.target.hw == BackendWasm64 then EffDefault else EffReadOnly
       bs <- declRt ctx.mod "idris_rt_text_bytes_big" lI64 [lI64] eff False False False
       ab <- emitCall ctx CCC lI64 bs [arg]
       pure (Just (ab, ab, "idris_rt_str_put_big", arg))
@@ -175,33 +175,39 @@ annotate : String -> String -> String
 annotate "" v = v
 annotate a v = a ++ " " ++ v
 
-rustOperands : FnCtx s -> List (Ty, RustExtension) -> List UOpId -> List LlvmVal ->
-               ST s (Maybe (List (LlvmTy, String), List String))
-rustOperands _ [] [] [] = pure (Just ([], []))
-rustOperands fc ((t, ext) :: ts) (u :: us) (v :: vs) = do
-  Just actual <- lookupValueTy fc u | Nothing => pure Nothing
-  let True = actual == t && llvmTy fc.emit.mod.layouts t == v.ty | False => pure Nothing
-  Just (specs, args) <- rustOperands fc ts us vs | Nothing => pure Nothing
+lookupArgTys : FnCtx s -> List UOpId -> ST s (Maybe (List Ty))
+lookupArgTys _  []        = pure (Just [])
+lookupArgTys fc (u :: us) = do
+  Just t  <- lookupValueTy fc u | Nothing => pure Nothing
+  Just ts <- lookupArgTys fc us | Nothing => pure Nothing
+  pure (Just (t :: ts))
+
+rustArgList : FnCtx s -> List (Ty, RustExtension) -> List LlvmVal ->
+              ST s (Maybe (List (LlvmTy, String), List String))
+rustArgList _ [] [] = pure (Just ([], []))
+rustArgList fc ((t, ext) :: ts) (v :: vs) = do
+  let True = llvmTy fc.emit.mod.layouts t == v.ty | False => pure Nothing
+  Just (specs, args) <- rustArgList fc ts vs | Nothing => pure Nothing
   arg <- ifST (t == TBuffer) (gep8 fc.emit v (arrayHeaderBytes TBuffer)) (pure v)
   let a = rustAttr ext
   pure (Just ((v.ty, a) :: specs, (showLlvmTy v.ty ++ " " ++ annotate a arg.repr) :: args))
-rustOperands _ _ _ _ = pure Nothing
+rustArgList _ _ _ = pure Nothing
 
 export
 emitRust : FnCtx s -> UOpNode -> String -> List LlvmVal -> ST s LlvmVal
-emitRust fc nd key srcs =
+emitRust fc nd key srcs = do
   let ctx = fc.emit
-      mismatch = \leaf => failEmitVal ctx ("Rust operand or result mismatch for " ++ leaf.primitive)
-  in case resolveImport ctx.mod.opts.rustImports key of
-    Nothing => failEmitVal ctx ("missing --rust-package for " ++ key)
-    Just leaf => do
-      let (result, ext) = rustReturn leaf
-      let True = nd.ty == result | False => mismatch leaf
-      Just (ps, args) <- rustOperands fc (rustParams leaf) nd.src srcs | Nothing => mismatch leaf
-      let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
-          ra = rustAttr ext
-      fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
-      emitCallText ctx RetainFrame CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
+  Just argTys <- lookupArgTys fc nd.src
+    | Nothing => failEmitVal ctx ("missing operand type for Rust call " ++ key)
+  Right leaf <- pure (parseRustCall ctx.mod.opts.rustImports key argTys nd.ty)
+    | Left err => failEmitVal ctx (show err)
+  let (result, ext) = rustReturn leaf
+  Just (ps, args) <- rustArgList fc (rustParams leaf) srcs
+    | Nothing => failEmitVal ctx ("Rust LLVM operand mismatch for " ++ leaf.primitive)
+  let rt = if result == TUnit then lVoid else llvmTy ctx.mod.layouts result
+      ra = rustAttr ext
+  fn <- declRtFull ctx.mod leaf.symbol rt ra ps EffDefault False False ""
+  emitCallText ctx RetainFrame CCC rt (annotate ra (showLlvmTy rt)) (llvmGlobalRef fn) args
 
 public export
 emitExtCall : EmitCtx s -> UOpNode -> BuiltinSym -> List LlvmVal -> ST s LlvmVal
@@ -233,7 +239,7 @@ emitExtCall ctx nd bs srcs =
           cRetTy      = if returnsUnit then lVoid else llvmTy lays nd.ty
           roPtr       = sym.mem == MemRead || sym.mem == MemArgMemRead
           retAttrs    = if returnsUnit then "" else valueAttrs lays nd.ty
-          pSpecs      = buildExtParamSpecs lays roPtr srcs sym.params
+          pSpecs      = buildExtParamSpecs lays roPtr srcs (extCallParamSpecs bs (length srcs))
       let Element mem _ = builtinMemory sym
       fnSym <- declRtFull ctx.mod sym.name cRetTy retAttrs pSpecs mem (bs == SymExit) False ""
       res   <- emitCall ctx CCC cRetTy fnSym srcs

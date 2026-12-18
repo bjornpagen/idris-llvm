@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Closed 38-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs,
-||| data-driven ALU/Cast/Guard typing rules, and zero-exception role/purity tables.
+||| Closed 38-op Scoped-Region UOp opcode algebra, single-source sub-enum codecs
+||| with converse canonicality, data-driven ALU/Cast/Guard/Drop typing rules,
+||| and unified zero-wildcard `OpSpec` role/memory/phase/effect tables.
 |||
 ||| Scalar families require a defined operand at admission before interning.
 ||| `OpHole` handles TRMC destinations. Only `OpReset` mints `TReuseTok`.
@@ -12,11 +13,31 @@ import Data.List
 import Data.Maybe
 import Decidable.Equality
 import UOp.Bits
+import UOp.Effects
 import UOp.Types
 
 %default total
 
-||| Closed 38-op opcode set (hard cap <= 45).
+-- Single-source wire-code table decoding and universal converse canonicality
+
+public export
+decodeCodeTable : (a -> Bits8) -> List a -> Bits8 -> Maybe a
+decodeCodeTable _    []        _ = Nothing
+decodeCodeTable code (x :: xs) b =
+  case decEq (code x) b of
+    Yes _ => Just x
+    No  _ => decodeCodeTable code xs b
+
+public export
+0 decodeCodeTableCanon : (code : a -> Bits8) -> (xs : List a) -> (b : Bits8) -> (x : a) ->
+                         decodeCodeTable code xs b = Just x -> code x = b
+decodeCodeTableCanon _    []        _ _ prf = absurd prf
+decodeCodeTableCanon code (y :: ys) b x prf with (decEq (code y) b)
+  _ | Yes eq = case prf of Refl => eq
+  _ | No  _  = decodeCodeTableCanon code ys b x prf
+
+-- Closed 38-op opcode set (hard cap <= 45)
+
 public export
 data Op
   -- Group 1: Values & Pure Scalar (4)
@@ -106,46 +127,26 @@ opCode OpFrameOp     = 43
 opCode OpExtCall     = 44
 
 public export
+allOps : List Op
+allOps =
+  [ OpConst, OpAlu, OpCast, OpWhere
+  , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
+  , OpGuard, OpCrash
+  , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
+  , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
+  , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
+  , OpShuffle
+  , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
+  , OpExtCall
+  ]
+
+public export
 opFromCode : Bits8 -> Maybe Op
-opFromCode 0  = Just OpConst
-opFromCode 2  = Just OpAlu
-opFromCode 3  = Just OpCast
-opFromCode 4  = Just OpWhere
-opFromCode 7  = Just OpJump
-opFromCode 8  = Just OpSwitch
-opFromCode 9  = Just OpReturn
-opFromCode 10 = Just OpCall
-opFromCode 11 = Just OpTailCall
-opFromCode 12 = Just OpGuard
-opFromCode 13 = Just OpCrash
-opFromCode 16 = Just OpCon
-opFromCode 17 = Just OpField
-opFromCode 18 = Just OpTag
-opFromCode 19 = Just OpLambda
-opFromCode 20 = Just OpApply
-opFromCode 21 = Just OpMemoDelay
-opFromCode 22 = Just OpMemoForce
-opFromCode 23 = Just OpArrayBuild
-opFromCode 24 = Just OpArrayIndex
-opFromCode 25 = Just OpArrayView
-opFromCode 26 = Just OpRange
-opFromCode 27 = Just OpReduce
-opFromCode 28 = Just OpBarrier
-opFromCode 29 = Just OpAlloc
-opFromCode 30 = Just OpLoad
-opFromCode 31 = Just OpStore
-opFromCode 32 = Just OpExchange
-opFromCode 34 = Just OpArrayUpdate
-opFromCode 35 = Just OpShuffle
-opFromCode 37 = Just OpDup
-opFromCode 38 = Just OpDrop
-opFromCode 39 = Just OpIsUnique
-opFromCode 40 = Just OpReset
-opFromCode 41 = Just OpReuse
-opFromCode 42 = Just OpHole
-opFromCode 43 = Just OpFrameOp
-opFromCode 44 = Just OpExtCall
-opFromCode _  = Nothing
+opFromCode = decodeCodeTable opCode allOps
+
+public export
+0 opFromCodeCanon : (b : Bits8) -> (o : Op) -> opFromCode b = Just o -> opCode o = b
+opFromCodeCanon = decodeCodeTableCanon opCode allOps
 
 public export
 Eq Op where
@@ -196,24 +197,6 @@ public export
 Show Op where
   show = opName
 
-public export
-allOps : List Op
-allOps =
-  [ OpConst, OpAlu, OpCast, OpWhere
-  , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
-  , OpGuard, OpCrash
-  , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
-  , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
-  , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
-  , OpShuffle
-  , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
-  , OpExtCall
-  ]
-
-public export
-parseOpName : String -> Maybe Op
-parseOpName name = find (\o => opName o == name) allOps
-
 -- Exhaustive sub-opcode enums with single-source binary codes and ASCII names
 
 public export
@@ -239,155 +222,192 @@ data AluOp
   | AluInsert
 
 public export
+data AluArity = Arity1 | Arity2 | Arity3
+
+public export
+data AluWireKind = WireSingle | WireImm Bits8
+
+||| Single authoritative specification per ALU op: wire byte, arity (1..3),
+||| non-zero divisor requirement, and wire framing (only code 62 carries an immediate).
+public export
+record AluSpec where
+  constructor MkAluSpec
+  code        : Bits8
+  arity       : AluArity
+  nonZero     : Bool
+  wire        : AluWireKind
+  0 wireValid : Not (code = 62) -> wire = WireSingle
+
+public export
+singleAlu : Bits8 -> AluArity -> Bool -> AluSpec
+singleAlu c ar nz = MkAluSpec c ar nz WireSingle (\_ => Refl)
+
+public export
+aluSpec : AluOp -> AluSpec
+aluSpec AluNeg        = singleAlu 0  Arity1 False
+aluSpec AluBitNot     = singleAlu 1  Arity1 False
+aluSpec AluNot        = singleAlu 2  Arity1 False
+aluSpec AluFNeg       = singleAlu 3  Arity1 False
+aluSpec AluSqrt       = singleAlu 4  Arity1 False
+aluSpec AluSin        = singleAlu 5  Arity1 False
+aluSpec AluCos        = singleAlu 6  Arity1 False
+aluSpec AluTan        = singleAlu 7  Arity1 False
+aluSpec AluASin       = singleAlu 8  Arity1 False
+aluSpec AluACos       = singleAlu 9  Arity1 False
+aluSpec AluATan       = singleAlu 10 Arity1 False
+aluSpec AluExp        = singleAlu 11 Arity1 False
+aluSpec AluLog        = singleAlu 12 Arity1 False
+aluSpec AluFloor      = singleAlu 13 Arity1 False
+aluSpec AluCeil       = singleAlu 14 Arity1 False
+aluSpec AluRecip      = singleAlu 15 Arity1 False
+aluSpec AluPopcnt     = singleAlu 16 Arity1 False
+aluSpec AluClz        = singleAlu 17 Arity1 False
+aluSpec AluCtz        = singleAlu 18 Arity1 False
+aluSpec AluBswap      = singleAlu 19 Arity1 False
+aluSpec AluExp2       = singleAlu 20 Arity1 False
+aluSpec AluLog2       = singleAlu 21 Arity1 False
+aluSpec AluRsqrt      = singleAlu 22 Arity1 False
+aluSpec AluSplat      = singleAlu 23 Arity1 False
+aluSpec AluAdd        = singleAlu 24 Arity2 False
+aluSpec AluSub        = singleAlu 25 Arity2 False
+aluSpec AluMul        = singleAlu 26 Arity2 False
+aluSpec AluUDiv       = singleAlu 27 Arity2 True
+aluSpec AluURem       = singleAlu 28 Arity2 True
+aluSpec AluEuclidDiv  = singleAlu 29 Arity2 True
+aluSpec AluEuclidMod  = singleAlu 30 Arity2 True
+aluSpec AluFAdd       = singleAlu 31 Arity2 False
+aluSpec AluFSub       = singleAlu 32 Arity2 False
+aluSpec AluFMul       = singleAlu 33 Arity2 False
+aluSpec AluFDiv       = singleAlu 34 Arity2 False
+aluSpec AluFPow       = singleAlu 35 Arity2 False
+aluSpec AluAnd        = singleAlu 36 Arity2 False
+aluSpec AluOr         = singleAlu 37 Arity2 False
+aluSpec AluXor        = singleAlu 38 Arity2 False
+aluSpec AluShlS       = singleAlu 39 Arity2 False
+aluSpec AluShlU       = singleAlu 40 Arity2 False
+aluSpec AluShrS       = singleAlu 41 Arity2 False
+aluSpec AluShrU       = singleAlu 42 Arity2 False
+aluSpec AluEq         = singleAlu 43 Arity2 False
+aluSpec AluNe         = singleAlu 44 Arity2 False
+aluSpec AluSLt        = singleAlu 45 Arity2 False
+aluSpec AluSLe        = singleAlu 46 Arity2 False
+aluSpec AluULt        = singleAlu 47 Arity2 False
+aluSpec AluULe        = singleAlu 48 Arity2 False
+aluSpec AluFEq        = singleAlu 49 Arity2 False
+aluSpec AluFNe        = singleAlu 50 Arity2 False
+aluSpec AluFLt        = singleAlu 51 Arity2 False
+aluSpec AluFLe        = singleAlu 52 Arity2 False
+aluSpec AluMin        = singleAlu 53 Arity2 False
+aluSpec AluMax        = singleAlu 54 Arity2 False
+aluSpec AluRotl       = singleAlu 55 Arity2 False
+aluSpec AluMulHi      = singleAlu 56 Arity2 False
+aluSpec AluLut4       = singleAlu 57 Arity2 False
+aluSpec AluExtract    = singleAlu 58 Arity2 False
+aluSpec AluZipLo      = singleAlu 59 Arity2 False
+aluSpec AluZipHi      = singleAlu 60 Arity2 False
+aluSpec AluFma        = singleAlu 61 Arity3 False
+aluSpec (AluLop3 imm) = MkAluSpec 62 Arity3 False (WireImm imm) (\neq => void (neq Refl))
+aluSpec AluPrmt       = singleAlu 63 Arity3 False
+aluSpec AluInsert     = singleAlu 64 Arity3 False
+
+public export
 aluOpCode : AluOp -> Bits8
-aluOpCode AluNeg       = 0
-aluOpCode AluBitNot    = 1
-aluOpCode AluNot       = 2
-aluOpCode AluFNeg      = 3
-aluOpCode AluSqrt      = 4
-aluOpCode AluSin       = 5
-aluOpCode AluCos       = 6
-aluOpCode AluTan       = 7
-aluOpCode AluASin      = 8
-aluOpCode AluACos      = 9
-aluOpCode AluATan      = 10
-aluOpCode AluExp       = 11
-aluOpCode AluLog       = 12
-aluOpCode AluFloor     = 13
-aluOpCode AluCeil      = 14
-aluOpCode AluRecip     = 15
-aluOpCode AluPopcnt    = 16
-aluOpCode AluClz       = 17
-aluOpCode AluCtz       = 18
-aluOpCode AluBswap     = 19
-aluOpCode AluExp2      = 20
-aluOpCode AluLog2      = 21
-aluOpCode AluRsqrt     = 22
-aluOpCode AluSplat     = 23
-aluOpCode AluAdd       = 24
-aluOpCode AluSub       = 25
-aluOpCode AluMul       = 26
-aluOpCode AluUDiv      = 27
-aluOpCode AluURem      = 28
-aluOpCode AluEuclidDiv = 29
-aluOpCode AluEuclidMod = 30
-aluOpCode AluFAdd      = 31
-aluOpCode AluFSub      = 32
-aluOpCode AluFMul      = 33
-aluOpCode AluFDiv      = 34
-aluOpCode AluFPow      = 35
-aluOpCode AluAnd       = 36
-aluOpCode AluOr        = 37
-aluOpCode AluXor       = 38
-aluOpCode AluShlS      = 39
-aluOpCode AluShlU      = 40
-aluOpCode AluShrS      = 41
-aluOpCode AluShrU      = 42
-aluOpCode AluEq        = 43
-aluOpCode AluNe        = 44
-aluOpCode AluSLt       = 45
-aluOpCode AluSLe       = 46
-aluOpCode AluULt       = 47
-aluOpCode AluULe       = 48
-aluOpCode AluFEq       = 49
-aluOpCode AluFNe       = 50
-aluOpCode AluFLt       = 51
-aluOpCode AluFLe       = 52
-aluOpCode AluMin       = 53
-aluOpCode AluMax       = 54
-aluOpCode AluRotl      = 55
-aluOpCode AluMulHi     = 56
-aluOpCode AluLut4      = 57
-aluOpCode AluExtract   = 58
-aluOpCode AluZipLo     = 59
-aluOpCode AluZipHi     = 60
-aluOpCode AluFma       = 61
-aluOpCode (AluLop3 _)  = 62
-aluOpCode AluPrmt      = 63
-aluOpCode AluInsert    = 64
+aluOpCode a = (aluSpec a).code
+
+||| All 64 single-byte ALU opcodes (excludes `AluLop3`, whose code 62 carries an
+||| immediate byte and decodes via `decodeAluOp`).
+public export
+allSingleAluOps : List AluOp
+allSingleAluOps =
+  [ AluNeg, AluBitNot, AluNot, AluFNeg
+  , AluSqrt, AluSin, AluCos, AluTan, AluASin, AluACos, AluATan
+  , AluExp, AluLog, AluFloor, AluCeil, AluRecip
+  , AluPopcnt, AluClz, AluCtz, AluBswap
+  , AluExp2, AluLog2, AluRsqrt, AluSplat
+  , AluAdd, AluSub, AluMul, AluUDiv, AluURem, AluEuclidDiv, AluEuclidMod
+  , AluFAdd, AluFSub, AluFMul, AluFDiv, AluFPow
+  , AluAnd, AluOr, AluXor, AluShlS, AluShlU, AluShrS, AluShrU
+  , AluEq, AluNe, AluSLt, AluSLe, AluULt, AluULe
+  , AluFEq, AluFNe, AluFLt, AluFLe
+  , AluMin, AluMax
+  , AluRotl, AluMulHi, AluLut4, AluExtract, AluZipLo, AluZipHi
+  , AluFma, AluPrmt, AluInsert
+  ]
 
 public export
 aluOpFromCode : Bits8 -> Maybe AluOp
-aluOpFromCode 0  = Just AluNeg
-aluOpFromCode 1  = Just AluBitNot
-aluOpFromCode 2  = Just AluNot
-aluOpFromCode 3  = Just AluFNeg
-aluOpFromCode 4  = Just AluSqrt
-aluOpFromCode 5  = Just AluSin
-aluOpFromCode 6  = Just AluCos
-aluOpFromCode 7  = Just AluTan
-aluOpFromCode 8  = Just AluASin
-aluOpFromCode 9  = Just AluACos
-aluOpFromCode 10 = Just AluATan
-aluOpFromCode 11 = Just AluExp
-aluOpFromCode 12 = Just AluLog
-aluOpFromCode 13 = Just AluFloor
-aluOpFromCode 14 = Just AluCeil
-aluOpFromCode 15 = Just AluRecip
-aluOpFromCode 16 = Just AluPopcnt
-aluOpFromCode 17 = Just AluClz
-aluOpFromCode 18 = Just AluCtz
-aluOpFromCode 19 = Just AluBswap
-aluOpFromCode 20 = Just AluExp2
-aluOpFromCode 21 = Just AluLog2
-aluOpFromCode 22 = Just AluRsqrt
-aluOpFromCode 23 = Just AluSplat
-aluOpFromCode 24 = Just AluAdd
-aluOpFromCode 25 = Just AluSub
-aluOpFromCode 26 = Just AluMul
-aluOpFromCode 27 = Just AluUDiv
-aluOpFromCode 28 = Just AluURem
-aluOpFromCode 29 = Just AluEuclidDiv
-aluOpFromCode 30 = Just AluEuclidMod
-aluOpFromCode 31 = Just AluFAdd
-aluOpFromCode 32 = Just AluFSub
-aluOpFromCode 33 = Just AluFMul
-aluOpFromCode 34 = Just AluFDiv
-aluOpFromCode 35 = Just AluFPow
-aluOpFromCode 36 = Just AluAnd
-aluOpFromCode 37 = Just AluOr
-aluOpFromCode 38 = Just AluXor
-aluOpFromCode 39 = Just AluShlS
-aluOpFromCode 40 = Just AluShlU
-aluOpFromCode 41 = Just AluShrS
-aluOpFromCode 42 = Just AluShrU
-aluOpFromCode 43 = Just AluEq
-aluOpFromCode 44 = Just AluNe
-aluOpFromCode 45 = Just AluSLt
-aluOpFromCode 46 = Just AluSLe
-aluOpFromCode 47 = Just AluULt
-aluOpFromCode 48 = Just AluULe
-aluOpFromCode 49 = Just AluFEq
-aluOpFromCode 50 = Just AluFNe
-aluOpFromCode 51 = Just AluFLt
-aluOpFromCode 52 = Just AluFLe
-aluOpFromCode 53 = Just AluMin
-aluOpFromCode 54 = Just AluMax
-aluOpFromCode 55 = Just AluRotl
-aluOpFromCode 56 = Just AluMulHi
-aluOpFromCode 57 = Just AluLut4
-aluOpFromCode 58 = Just AluExtract
-aluOpFromCode 59 = Just AluZipLo
-aluOpFromCode 60 = Just AluZipHi
-aluOpFromCode 61 = Just AluFma
-aluOpFromCode 63 = Just AluPrmt
-aluOpFromCode 64 = Just AluInsert
-aluOpFromCode _  = Nothing
+aluOpFromCode = decodeCodeTable aluOpCode allSingleAluOps
+
+public export
+0 aluOpFromCodeCanon : (b : Bits8) -> (a : AluOp) -> aluOpFromCode b = Just a -> aluOpCode a = b
+aluOpFromCodeCanon = decodeCodeTableCanon aluOpCode allSingleAluOps
+
+||| Code 62 belongs exclusively to 2-byte `AluLop3 imm` and never decodes as a 1-byte ALU op.
+public export
+0 aluOpFromCodeLop3Absent : aluOpFromCode 62 = Nothing
+aluOpFromCodeLop3Absent = Refl
 
 public export
 encodeAluOp : AluOp -> List Bits8
-encodeAluOp (AluLop3 imm) = [62, imm]
-encodeAluOp a             = [aluOpCode a]
+encodeAluOp a = case (aluSpec a).wire of
+  WireSingle  => [(aluSpec a).code]
+  WireImm imm => [(aluSpec a).code, imm]
+
+||| Closed binary wire decode error for ALU opcodes.
+public export
+data AluWireErr = AluEOF | AluTruncatedLop3 | AluInvalidCode Bits8
 
 public export
-decodeAluOp : List Bits8 -> Either String (AluOp, List Bits8)
-decodeAluOp (62 :: imm :: rest) = Right (AluLop3 imm, rest)
-decodeAluOp (62 :: [])          = Left "wire: truncated lop3 immediate"
-decodeAluOp (b :: rest)         =
-  case aluOpFromCode b of
-    Just a  => Right (a, rest)
-    Nothing => Left ("wire: invalid alu code " ++ show b)
-decodeAluOp []                  = Left "wire: unexpected EOF reading alu"
+Eq AluWireErr where
+  AluEOF           == AluEOF           = True
+  AluEOF           == AluTruncatedLop3 = False
+  AluEOF           == AluInvalidCode _ = False
+  AluTruncatedLop3 == AluEOF           = False
+  AluTruncatedLop3 == AluTruncatedLop3 = True
+  AluTruncatedLop3 == AluInvalidCode _ = False
+  AluInvalidCode _ == AluEOF           = False
+  AluInvalidCode _ == AluTruncatedLop3 = False
+  AluInvalidCode a == AluInvalidCode b = a == b
+
+public export
+Show AluWireErr where
+  show AluEOF             = "wire: unexpected EOF reading alu"
+  show AluTruncatedLop3   = "wire: truncated lop3 immediate"
+  show (AluInvalidCode b) = "wire: invalid alu code " ++ show b
+
+public export
+decodeAluOp : List Bits8 -> Either AluWireErr (AluOp, List Bits8)
+decodeAluOp []          = Left AluEOF
+decodeAluOp (b :: rest) =
+  case decEq b 62 of
+    Yes _ => case rest of
+      imm :: tail => Right (AluLop3 imm, tail)
+      []          => Left AluTruncatedLop3
+    No  _ => case aluOpFromCode b of
+      Just a  => Right (a, rest)
+      Nothing => Left (AluInvalidCode b)
+
+||| Converse canonicality for full multi-byte `decodeAluOp` (including `AluLop3` code 62).
+public export
+0 decodeAluOpCanon : (bs : List Bits8) -> (a : AluOp) -> (rest : List Bits8) ->
+                     decodeAluOp bs = Right (a, rest) -> encodeAluOp a ++ rest = bs
+decodeAluOpCanon []          _ _ prf = absurd prf
+decodeAluOpCanon (b :: tail) a rest prf with (decEq b 62)
+  _ | Yes eq with (tail)
+    _ | []        = absurd prf
+    _ | imm :: r  = case prf of Refl => rewrite eq in Refl
+  _ | No neq with (aluOpFromCode b) proof hit
+    _ | Nothing = absurd prf
+    _ | Just a' =
+      case prf of
+        Refl =>
+          let codeEq : ((aluSpec a').code = b)
+              codeEq = aluOpFromCodeCanon b a' hit
+              not62  : Not ((aluSpec a').code = 62)
+              not62 eq62 = neq (trans (sym codeEq) eq62)
+              wireEq : ((aluSpec a').wire = WireSingle)
+              wireEq = (aluSpec a').wireValid not62
+          in rewrite wireEq in rewrite codeEq in Refl
 
 public export
 Eq AluOp where
@@ -468,43 +488,14 @@ Show AluOp where
 
 public export
 aluRequiresNonZero : AluOp -> Bool
-aluRequiresNonZero AluUDiv      = True
-aluRequiresNonZero AluURem      = True
-aluRequiresNonZero AluEuclidDiv = True
-aluRequiresNonZero AluEuclidMod = True
-aluRequiresNonZero _            = False
+aluRequiresNonZero a = (aluSpec a).nonZero
 
 public export
 aluArity : AluOp -> Nat
-aluArity AluNeg      = 1
-aluArity AluBitNot   = 1
-aluArity AluNot      = 1
-aluArity AluFNeg     = 1
-aluArity AluSqrt     = 1
-aluArity AluSin      = 1
-aluArity AluCos      = 1
-aluArity AluTan      = 1
-aluArity AluASin     = 1
-aluArity AluACos     = 1
-aluArity AluATan     = 1
-aluArity AluExp      = 1
-aluArity AluLog      = 1
-aluArity AluFloor    = 1
-aluArity AluCeil     = 1
-aluArity AluRecip    = 1
-aluArity AluPopcnt   = 1
-aluArity AluClz      = 1
-aluArity AluCtz      = 1
-aluArity AluBswap    = 1
-aluArity AluExp2     = 1
-aluArity AluLog2     = 1
-aluArity AluRsqrt    = 1
-aluArity AluSplat    = 1
-aluArity AluFma      = 3
-aluArity (AluLop3 _) = 3
-aluArity AluPrmt     = 3
-aluArity AluInsert   = 3
-aluArity _           = 2
+aluArity a = case (aluSpec a).arity of
+  Arity1 => 1
+  Arity2 => 2
+  Arity3 => 3
 
 ||| Floating-point types that support hardware scalar arithmetic and IEEE/LLVM
 ||| float conversions (`half`, `bfloat`, `float`, `double`). Packed 8-bit FP8
@@ -518,20 +509,37 @@ data IsArithFloat : Ty -> Type where
   AFF64  : IsArithFloat TF64
 
 public export
-isArithFloatTy : Ty -> Bool
-isArithFloatTy TF16  = True
-isArithFloatTy TBF16 = True
-isArithFloatTy TF32  = True
-isArithFloatTy TF64  = True
-isArithFloatTy _     = False
+decideArithFloat : (t : Ty) -> Maybe (IsArithFloat t)
+decideArithFloat TUnit        = Nothing
+decideArithFloat TBool        = Nothing
+decideArithFloat (TInt _ _)   = Nothing
+decideArithFloat TF64         = Just AFF64
+decideArithFloat TChar        = Nothing
+decideArithFloat TBig         = Nothing
+decideArithFloat TStr         = Nothing
+decideArithFloat TBuilder     = Nothing
+decideArithFloat (TSum _)     = Nothing
+decideArithFloat (TProd _)    = Nothing
+decideArithFloat (TArray _ _) = Nothing
+decideArithFloat (TLArray _ _) = Nothing
+decideArithFloat TBuffer      = Nothing
+decideArithFloat (TIORef _)   = Nothing
+decideArithFloat (TIOArray _) = Nothing
+decideArithFloat (TClosure _) = Nothing
+decideArithFloat (TMemo _)    = Nothing
+decideArithFloat (THolePtr _) = Nothing
+decideArithFloat TReuseTok    = Nothing
+decideArithFloat TF32         = Just AFF32
+decideArithFloat TF16         = Just AFF16
+decideArithFloat TBF16        = Just AFBF16
+decideArithFloat TF8E4M3      = Nothing
+decideArithFloat TF8E5M2      = Nothing
+decideArithFloat (TPacked4 _) = Nothing
+decideArithFloat (TVec _ _)   = Nothing
 
 public export
-decideArithFloat : (t : Ty) -> Maybe (IsArithFloat t)
-decideArithFloat TF16  = Just AFF16
-decideArithFloat TBF16 = Just AFBF16
-decideArithFloat TF32  = Just AFF32
-decideArithFloat TF64  = Just AFF64
-decideArithFloat _     = Nothing
+isArithFloatTy : Ty -> Bool
+isArithFloatTy t = isJust (decideArithFloat t)
 
 public export
 decBoolTrue : (b : Bool) -> Maybe (b = True)
@@ -549,16 +557,37 @@ data IsPrimScalar : Ty -> Type where
   PSBool  : IsPrimScalar TBool
 
 public export
-isPrimScalarTy : Ty -> Bool
-isPrimScalarTy (TInt _ _) = True
-isPrimScalarTy TBool      = True
-isPrimScalarTy t          = isArithFloatTy t
+decidePrimScalar : (t : Ty) -> Maybe (IsPrimScalar t)
+decidePrimScalar TUnit        = Nothing
+decidePrimScalar TBool        = Just PSBool
+decidePrimScalar (TInt _ _)   = Just PSInt
+decidePrimScalar TF64         = Just (PSFloat AFF64)
+decidePrimScalar TChar        = Nothing
+decidePrimScalar TBig         = Nothing
+decidePrimScalar TStr         = Nothing
+decidePrimScalar TBuilder     = Nothing
+decidePrimScalar (TSum _)     = Nothing
+decidePrimScalar (TProd _)    = Nothing
+decidePrimScalar (TArray _ _) = Nothing
+decidePrimScalar (TLArray _ _) = Nothing
+decidePrimScalar TBuffer      = Nothing
+decidePrimScalar (TIORef _)   = Nothing
+decidePrimScalar (TIOArray _) = Nothing
+decidePrimScalar (TClosure _) = Nothing
+decidePrimScalar (TMemo _)    = Nothing
+decidePrimScalar (THolePtr _) = Nothing
+decidePrimScalar TReuseTok    = Nothing
+decidePrimScalar TF32         = Just (PSFloat AFF32)
+decidePrimScalar TF16         = Just (PSFloat AFF16)
+decidePrimScalar TBF16        = Just (PSFloat AFBF16)
+decidePrimScalar TF8E4M3      = Nothing
+decidePrimScalar TF8E5M2      = Nothing
+decidePrimScalar (TPacked4 _) = Nothing
+decidePrimScalar (TVec _ _)   = Nothing
 
 public export
-decidePrimScalar : (t : Ty) -> Maybe (IsPrimScalar t)
-decidePrimScalar (TInt _ _) = Just PSInt
-decidePrimScalar TBool      = Just PSBool
-decidePrimScalar t          = map PSFloat (decideArithFloat t)
+isPrimScalarTy : Ty -> Bool
+isPrimScalarTy t = isJust (decidePrimScalar t)
 
 ||| Data-driven unary ALU typing relation (makes ill-typed scalar ops unrepresentable).
 public export
@@ -566,30 +595,32 @@ data AluUnaryTyping : AluOp -> Ty -> Ty -> Type where
   AUTNeg    : AluUnaryTyping AluNeg    (TInt w s) (TInt w s)
   AUTBitNot : AluUnaryTyping AluBitNot (TInt w s) (TInt w s)
   AUTNot    : AluUnaryTyping AluNot    TBool      TBool
-  AUTFNeg   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluFNeg   t t
-  AUTSqrt   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluSqrt   t t
-  AUTSin    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluSin    t t
-  AUTCos    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluCos    t t
-  AUTTan    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluTan    t t
-  AUTASin   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluASin   t t
-  AUTACos   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluACos   t t
-  AUTATan   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluATan   t t
-  AUTExp    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluExp    t t
-  AUTLog    : {auto flt : IsArithFloat t} -> AluUnaryTyping AluLog    t t
-  AUTFloor  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluFloor  t t
-  AUTCeil   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluCeil   t t
-  AUTRecip  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluRecip  t t
+  AUTFNeg   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluFNeg   t t
+  AUTSqrt   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluSqrt   t t
+  AUTSin    : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluSin    t t
+  AUTCos    : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluCos    t t
+  AUTTan    : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluTan    t t
+  AUTASin   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluASin   t t
+  AUTACos   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluACos   t t
+  AUTATan   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluATan   t t
+  AUTExp    : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluExp    t t
+  AUTLog    : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluLog    t t
+  AUTFloor  : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluFloor  t t
+  AUTCeil   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluCeil   t t
+  AUTRecip  : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluRecip  t t
   AUTPopcnt : AluUnaryTyping AluPopcnt (TInt w s) (TInt w s)
   AUTClz    : AluUnaryTyping AluClz    (TInt w s) (TInt w s)
   AUTCtz    : AluUnaryTyping AluCtz    (TInt w s) (TInt w s)
   AUTBswap  : AluUnaryTyping AluBswap  (TInt w s) (TInt w s)
-  AUTExp2   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluExp2   t t
-  AUTLog2   : {auto flt : IsArithFloat t} -> AluUnaryTyping AluLog2   t t
-  AUTRsqrt  : {auto flt : IsArithFloat t} -> AluUnaryTyping AluRsqrt  t t
-  AUTSplat  : {auto 0 pos : n > 0 = True} -> {auto sc : IsPrimScalar el} ->
+  AUTExp2   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluExp2   t t
+  AUTLog2   : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluLog2   t t
+  AUTRsqrt  : {auto 0 flt : IsArithFloat t} -> AluUnaryTyping AluRsqrt  t t
+  AUTSplat  : {auto 0 pos : n > 0 = True} -> {auto 0 sc : IsPrimScalar el} ->
               AluUnaryTyping AluSplat el (TVec n el)
 
 ||| Data-driven binary ALU typing relation (covers all total binary ops).
+||| Signed and unsigned integer ordering comparisons pin operand signedness so
+||| downstream passes and GPU backends never reinterpret storage bits ad hoc.
 public export
 data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTAdd      : AluBinTyping AluAdd     (TInt w s) (TInt w s) (TInt w s)
@@ -603,36 +634,36 @@ data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTShrS     : AluBinTyping AluShrS    (TInt w Signed) (TInt w Signed) (TInt w Signed)
   ABTShrU     : AluBinTyping AluShrU    (TInt w Unsigned) (TInt w Unsigned) (TInt w Unsigned)
   ABTMin      : AluBinTyping AluMin     (TInt w s) (TInt w s) (TInt w s)
-  ABTMinFloat : {auto flt : IsArithFloat t} -> AluBinTyping AluMin t t t
+  ABTMinFloat : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluMin t t t
   ABTMax      : AluBinTyping AluMax     (TInt w s) (TInt w s) (TInt w s)
-  ABTMaxFloat : {auto flt : IsArithFloat t} -> AluBinTyping AluMax t t t
+  ABTMaxFloat : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluMax t t t
   ABTRotl     : AluBinTyping AluRotl    (TInt w s) (TInt w s) (TInt w s)
   ABTMulHi    : AluBinTyping AluMulHi   (TInt w s) (TInt w s) (TInt w s)
-  ABTFAdd     : {auto flt : IsArithFloat t} -> AluBinTyping AluFAdd t t t
-  ABTFSub     : {auto flt : IsArithFloat t} -> AluBinTyping AluFSub t t t
-  ABTFMul     : {auto flt : IsArithFloat t} -> AluBinTyping AluFMul t t t
-  ABTFDiv     : {auto flt : IsArithFloat t} -> AluBinTyping AluFDiv t t t
-  ABTFPow     : {auto flt : IsArithFloat t} -> AluBinTyping AluFPow t t t
+  ABTFAdd     : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFAdd t t t
+  ABTFSub     : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFSub t t t
+  ABTFMul     : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFMul t t t
+  ABTFDiv     : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFDiv t t t
+  ABTFPow     : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFPow t t t
   ABTEqInt    : AluBinTyping AluEq      (TInt w s) (TInt w s) TBool
   ABTEqBool   : AluBinTyping AluEq      TBool TBool TBool
   ABTEqChar   : AluBinTyping AluEq      TChar TChar TBool
   ABTNeInt    : AluBinTyping AluNe      (TInt w s) (TInt w s) TBool
   ABTNeBool   : AluBinTyping AluNe      TBool TBool TBool
   ABTNeChar   : AluBinTyping AluNe      TChar TChar TBool
-  ABTSLt      : AluBinTyping AluSLt     (TInt w s) (TInt w s) TBool
-  ABTSLe      : AluBinTyping AluSLe     (TInt w s) (TInt w s) TBool
-  ABTULt      : AluBinTyping AluULt     (TInt w s) (TInt w s) TBool
-  ABTULe      : AluBinTyping AluULe     (TInt w s) (TInt w s) TBool
-  ABTFEq      : {auto flt : IsArithFloat t} -> AluBinTyping AluFEq t t TBool
-  ABTFNe      : {auto flt : IsArithFloat t} -> AluBinTyping AluFNe t t TBool
-  ABTFLt      : {auto flt : IsArithFloat t} -> AluBinTyping AluFLt t t TBool
-  ABTFLe      : {auto flt : IsArithFloat t} -> AluBinTyping AluFLe t t TBool
+  ABTSLt      : AluBinTyping AluSLt     (TInt w Signed) (TInt w Signed) TBool
+  ABTSLe      : AluBinTyping AluSLe     (TInt w Signed) (TInt w Signed) TBool
+  ABTULt      : AluBinTyping AluULt     (TInt w Unsigned) (TInt w Unsigned) TBool
+  ABTULe      : AluBinTyping AluULe     (TInt w Unsigned) (TInt w Unsigned) TBool
+  ABTFEq      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFEq t t TBool
+  ABTFNe      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFNe t t TBool
+  ABTFLt      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFLt t t TBool
+  ABTFLe      : {auto 0 flt : IsArithFloat t} -> AluBinTyping AluFLe t t TBool
   ABTLut4     : {auto 0 okIdx : widthBits wIdx <= widthBits wTbl = True} ->
                 {auto 0 okDst : widthBits wDst <= widthBits wTbl = True} ->
                 AluBinTyping AluLut4 (TInt wIdx sIdx) (TInt wTbl sTbl) (TInt wDst sDst)
-  ABTExtract  : {auto sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
-  ABTZipLo    : {auto sc : IsPrimScalar el} -> AluBinTyping AluZipLo   (TVec n el) (TVec n el) (TVec n el)
-  ABTZipHi    : {auto sc : IsPrimScalar el} -> AluBinTyping AluZipHi   (TVec n el) (TVec n el) (TVec n el)
+  ABTExtract  : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluExtract (TVec n el) (TInt w s) el
+  ABTZipLo    : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipLo   (TVec n el) (TVec n el) (TVec n el)
+  ABTZipHi    : {auto 0 sc : IsPrimScalar el} -> AluBinTyping AluZipHi   (TVec n el) (TVec n el) (TVec n el)
 
 ||| Data-driven guarded division/remainder ALU typing relation.
 public export
@@ -645,10 +676,10 @@ data AluDivTyping : AluOp -> Ty -> Type where
 ||| Data-driven ternary ALU typing relation.
 public export
 data AluTernaryTyping : AluOp -> Ty -> Ty -> Ty -> Ty -> Type where
-  ATTFma    : {auto flt : IsArithFloat t} -> AluTernaryTyping AluFma t t t t
+  ATTFma    : {auto 0 flt : IsArithFloat t} -> AluTernaryTyping AluFma t t t t
   ATTLop3   : AluTernaryTyping (AluLop3 imm) (TInt w s) (TInt w s) (TInt w s) (TInt w s)
   ATTPrmt   : AluTernaryTyping AluPrmt (TInt W32 s) (TInt W32 s) (TInt W32 s) (TInt W32 s)
-  ATTInsert : {auto sc : IsPrimScalar el} -> AluTernaryTyping AluInsert (TVec n el) el (TInt w s) (TVec n el)
+  ATTInsert : {auto 0 sc : IsPrimScalar el} -> AluTernaryTyping AluInsert (TVec n el) el (TInt w s) (TVec n el)
 
 ||| Single authoritative ALU typing relation unifying unary, binary, guarded-div,
 ||| and ternary ALU ops; both `Typed` and `Arena.verifyFn` derive from this.
@@ -744,7 +775,7 @@ decideUnaryInt _ ctor [TInt w1 s1] (TInt w2 s2) =
 decideUnaryInt _ _ _ _ = Nothing
 
 public export
-decideUnaryFloat : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluUnaryTyping op t t) ->
+decideUnaryFloat : (op : AluOp) -> ({t : Ty} -> {auto 0 flt : IsArithFloat t} -> AluUnaryTyping op t t) ->
                    (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideUnaryFloat _ ctor [t] r =
   case (decideArithFloat t, decEqTy t r) of
@@ -791,7 +822,7 @@ decideDivInt _ sgn ctor [TInt w1 s1, TInt w2 s2] (TInt w3 s3) =
 decideDivInt _ _ _ _ _ = Nothing
 
 public export
-decideBinFloat : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t t) ->
+decideBinFloat : (op : AluOp) -> ({t : Ty} -> {auto 0 flt : IsArithFloat t} -> AluBinTyping op t t t) ->
                  (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideBinFloat _ ctor [t1, t2] r =
   case (decideArithFloat t1, decEqTy t1 t2, decEqTy t1 r) of
@@ -809,7 +840,17 @@ decideIntCmp _ ctor [TInt w1 s1, TInt w2 s2] TBool =
 decideIntCmp _ _ _ _ = Nothing
 
 public export
-decideFloatCmp : (op : AluOp) -> ({t : Ty} -> {auto flt : IsArithFloat t} -> AluBinTyping op t t TBool) ->
+decideSignedIntCmp : (op : AluOp) -> (sgn : Signedness) ->
+                     ({w : Width} -> AluBinTyping op (TInt w sgn) (TInt w sgn) TBool) ->
+                     (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
+decideSignedIntCmp _ sgn ctor [TInt w1 s1, TInt w2 s2] TBool =
+  case (decEqWidth w1 w2, decEqSignedness s1 sgn, decEqSignedness s2 sgn) of
+    (Yes Refl, Yes Refl, Yes Refl) => Just (ATBin ctor)
+    _ => Nothing
+decideSignedIntCmp _ _ _ _ _ = Nothing
+
+public export
+decideFloatCmp : (op : AluOp) -> ({t : Ty} -> {auto 0 flt : IsArithFloat t} -> AluBinTyping op t t TBool) ->
                  (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideFloatCmp _ ctor [t1, t2] TBool =
   case (decideArithFloat t1, decEqTy t1 t2) of
@@ -818,7 +859,7 @@ decideFloatCmp _ ctor [t1, t2] TBool =
 decideFloatCmp _ _ _ _ = Nothing
 
 public export
-decideVecZip : (op : AluOp) -> ({n : Nat} -> {el : Ty} -> {auto sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
+decideVecZip : (op : AluOp) -> ({n : Nat} -> {el : Ty} -> {auto 0 sc : IsPrimScalar el} -> AluBinTyping op (TVec n el) (TVec n el) (TVec n el)) ->
                (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
   case (decidePrimScalar e1, decEq n1 n2, decEq n1 n3) of
@@ -829,7 +870,7 @@ decideVecZip _ ctor [TVec n1 e1, TVec n2 e2] (TVec n3 e3) =
     _ => Nothing
 decideVecZip _ _ _ _ = Nothing
 
-||| Single-source decision procedure for `AluTyping`.
+||| Single-source decision procedure for `AluTyping` (exhaustive over all 65 `AluOp`s).
 public export
 decideAluTyping : (op : AluOp) -> (args : List Ty) -> (res : Ty) -> Maybe (AluTyping op args res)
 decideAluTyping AluNeg        args r = decideUnaryInt   AluNeg    AUTNeg    args r
@@ -839,6 +880,7 @@ decideAluTyping AluClz        args r = decideUnaryInt   AluClz    AUTClz    args
 decideAluTyping AluCtz        args r = decideUnaryInt   AluCtz    AUTCtz    args r
 decideAluTyping AluBswap      args r = decideUnaryInt   AluBswap  AUTBswap  args r
 decideAluTyping AluNot        [TBool] TBool = Just (ATUnary AUTNot)
+decideAluTyping AluNot        _       _     = Nothing
 decideAluTyping AluFNeg       args r = decideUnaryFloat AluFNeg   AUTFNeg   args r
 decideAluTyping AluSqrt       args r = decideUnaryFloat AluSqrt   AUTSqrt   args r
 decideAluTyping AluSin        args r = decideUnaryFloat AluSin    AUTSin    args r
@@ -859,6 +901,7 @@ decideAluTyping AluSplat      [el] (TVec n el') =
   case (decBoolTrue (n > 0), decidePrimScalar el, decEqTy el el') of
     (Just pos, Just sc, Yes Refl) => Just (ATUnary (AUTSplat {pos} {sc}))
     _ => Nothing
+decideAluTyping AluSplat      _    _ = Nothing
 decideAluTyping AluAdd        args r = decideBinInt       AluAdd       ABTAdd   args r
 decideAluTyping AluSub        args r = decideBinInt       AluSub       ABTSub   args r
 decideAluTyping AluMul        args r = decideBinInt       AluMul       ABTMul   args r
@@ -893,6 +936,7 @@ decideAluTyping AluFma        [t1, t2, t3] r =
         (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary (ATTFma {flt}))
         _ => Nothing
     Nothing => Nothing
+decideAluTyping AluFma        _ _ = Nothing
 decideAluTyping (AluLop3 _)   [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) =
   case (decEqWidth w1 w2, decEqWidth w1 w3, decEqWidth w1 w4) of
     (Yes Refl, Yes Refl, Yes Refl) =>
@@ -900,18 +944,22 @@ decideAluTyping (AluLop3 _)   [TInt w1 s1, TInt w2 s2, TInt w3 s3] (TInt w4 s4) 
         (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTLop3)
         _ => Nothing
     _ => Nothing
+decideAluTyping (AluLop3 _)   _ _ = Nothing
 decideAluTyping AluPrmt       [TInt W32 s1, TInt W32 s2, TInt W32 s3] (TInt W32 s4) =
   case (decEqSignedness s1 s2, decEqSignedness s1 s3, decEqSignedness s1 s4) of
     (Yes Refl, Yes Refl, Yes Refl) => Just (ATTernary ATTPrmt)
     _ => Nothing
+decideAluTyping AluPrmt       _ _ = Nothing
 decideAluTyping AluLut4       [TInt wIdx _, TInt wTbl _] (TInt wDst _) =
   case (decBoolTrue (widthBits wIdx <= widthBits wTbl), decBoolTrue (widthBits wDst <= widthBits wTbl)) of
     (Just okIdx, Just okDst) => Just (ATBin (ABTLut4 {okIdx} {okDst}))
     _ => Nothing
+decideAluTyping AluLut4       _ _ = Nothing
 decideAluTyping AluExtract    [TVec _ el, TInt _ _] r =
   case (decidePrimScalar el, decEqTy el r) of
     (Just sc, Yes Refl) => Just (ATBin (ABTExtract {sc}))
     _                   => Nothing
+decideAluTyping AluExtract    _ _ = Nothing
 decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
   case (decidePrimScalar el, decEq n n') of
     (Just sc, Yes Refl) =>
@@ -919,23 +967,25 @@ decideAluTyping AluInsert     [TVec n el, el', TInt _ _] (TVec n' el'') =
         (Yes Refl, Yes Refl) => Just (ATTernary (ATTInsert {sc}))
         _ => Nothing
     _ => Nothing
-decideAluTyping AluZipLo      args r = decideVecZip   AluZipLo ABTZipLo args r
-decideAluTyping AluZipHi      args r = decideVecZip   AluZipHi ABTZipHi args r
+decideAluTyping AluInsert     _ _ = Nothing
+decideAluTyping AluZipLo      args r = decideVecZip       AluZipLo ABTZipLo args r
+decideAluTyping AluZipHi      args r = decideVecZip       AluZipHi ABTZipHi args r
 decideAluTyping AluEq         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluEq ABTEqInt [TInt w1 s1, TInt w2 s2] TBool
 decideAluTyping AluEq         [TBool, TBool]           TBool = Just (ATBin ABTEqBool)
 decideAluTyping AluEq         [TChar, TChar]           TBool = Just (ATBin ABTEqChar)
+decideAluTyping AluEq         _                        _     = Nothing
 decideAluTyping AluNe         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluNe ABTNeInt [TInt w1 s1, TInt w2 s2] TBool
 decideAluTyping AluNe         [TBool, TBool]           TBool = Just (ATBin ABTNeBool)
 decideAluTyping AluNe         [TChar, TChar]           TBool = Just (ATBin ABTNeChar)
-decideAluTyping AluSLt        args r = decideIntCmp   AluSLt   ABTSLt   args r
-decideAluTyping AluSLe        args r = decideIntCmp   AluSLe   ABTSLe   args r
-decideAluTyping AluULt        args r = decideIntCmp   AluULt   ABTULt   args r
-decideAluTyping AluULe        args r = decideIntCmp   AluULe   ABTULe   args r
-decideAluTyping AluFEq        args r = decideFloatCmp AluFEq   ABTFEq   args r
-decideAluTyping AluFNe        args r = decideFloatCmp AluFNe   ABTFNe   args r
-decideAluTyping AluFLt        args r = decideFloatCmp AluFLt   ABTFLt   args r
-decideAluTyping AluFLe        args r = decideFloatCmp AluFLe   ABTFLe   args r
-decideAluTyping _ _ _ = Nothing
+decideAluTyping AluNe         _                        _     = Nothing
+decideAluTyping AluSLt        args r = decideSignedIntCmp AluSLt Signed   ABTSLt args r
+decideAluTyping AluSLe        args r = decideSignedIntCmp AluSLe Signed   ABTSLe args r
+decideAluTyping AluULt        args r = decideSignedIntCmp AluULt Unsigned ABTULt args r
+decideAluTyping AluULe        args r = decideSignedIntCmp AluULe Unsigned ABTULe args r
+decideAluTyping AluFEq        args r = decideFloatCmp     AluFEq ABTFEq args r
+decideAluTyping AluFNe        args r = decideFloatCmp     AluFNe ABTFNe args r
+decideAluTyping AluFLt        args r = decideFloatCmp     AluFLt ABTFLt args r
+decideAluTyping AluFLe        args r = decideFloatCmp     AluFLe ABTFLe args r
 
 ||| Boolean view of `AluTyping` derived directly from `decideAluTyping`.
 public export
@@ -952,9 +1002,16 @@ data CastOp
 
 public export
 castNeedsFinite : CastOp -> Bool
-castNeedsFinite CastFPToSI = True
-castNeedsFinite CastFPToUI = True
-castNeedsFinite _ = False
+castNeedsFinite CastZExt      = False
+castNeedsFinite CastSExt      = False
+castNeedsFinite CastTrunc     = False
+castNeedsFinite CastSIToFP    = False
+castNeedsFinite CastUIToFP    = False
+castNeedsFinite CastFPToSI    = True
+castNeedsFinite CastFPToUI    = True
+castNeedsFinite CastBitcast   = False
+castNeedsFinite CastNumWiden  = False
+castNeedsFinite CastNumNarrow = False
 
 public export
 castOpCode : CastOp -> Bits8
@@ -970,18 +1027,20 @@ castOpCode CastNumWiden  = 8
 castOpCode CastNumNarrow = 9
 
 public export
+allCastOps : List CastOp
+allCastOps =
+  [ CastZExt, CastSExt, CastTrunc
+  , CastSIToFP, CastUIToFP, CastFPToSI, CastFPToUI
+  , CastBitcast, CastNumWiden, CastNumNarrow
+  ]
+
+public export
 castOpFromCode : Bits8 -> Maybe CastOp
-castOpFromCode 0 = Just CastZExt
-castOpFromCode 1 = Just CastSExt
-castOpFromCode 2 = Just CastTrunc
-castOpFromCode 3 = Just CastSIToFP
-castOpFromCode 4 = Just CastUIToFP
-castOpFromCode 5 = Just CastFPToSI
-castOpFromCode 6 = Just CastFPToUI
-castOpFromCode 7 = Just CastBitcast
-castOpFromCode 8 = Just CastNumWiden
-castOpFromCode 9 = Just CastNumNarrow
-castOpFromCode _ = Nothing
+castOpFromCode = decodeCodeTable castOpCode allCastOps
+
+public export
+0 castOpFromCodeCanon : (b : Bits8) -> (c : CastOp) -> castOpFromCode b = Just c -> castOpCode c = b
+castOpFromCodeCanon = decodeCodeTableCanon castOpCode allCastOps
 
 public export
 Eq CastOp where
@@ -1018,126 +1077,280 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
                      CastTyping CastSExt (TInt w1 s1) (TInt w2 s2)
   CTTrunc          : {auto 0 ok : widthBits w2 < widthBits w1 = True} ->
                      CastTyping CastTrunc (TInt w1 s1) (TInt w2 s2)
-  CTSIToFP         : {auto flt : IsArithFloat b} ->
+  CTSIToFP         : {auto 0 flt : IsArithFloat b} ->
                      CastTyping CastSIToFP (TInt w Signed) b
-  CTUIToFP         : {auto flt : IsArithFloat b} ->
+  CTUIToFP         : {auto 0 flt : IsArithFloat b} ->
                      CastTyping CastUIToFP (TInt w Unsigned) b
-  CTFPToSI         : {auto flt : IsArithFloat a} ->
+  CTFPToSI         : {auto 0 flt : IsArithFloat a} ->
                      CastTyping CastFPToSI a (TInt w Signed)
-  CTFPToUI         : {auto flt : IsArithFloat a} ->
+  CTFPToUI         : {auto 0 flt : IsArithFloat a} ->
                      CastTyping CastFPToUI a (TInt w Unsigned)
-  CTBitcast        : CanBitcast a b -> CastTyping CastBitcast a b
+  CTBitcast        : (0 _ : CanBitcast a b) -> CastTyping CastBitcast a b
   CTNumWiden       : CastTyping CastNumWiden (TInt w s) TBig
-  CTNumWidenFloat  : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
+  CTNumWidenFloat  : {auto 0 fltA : IsArithFloat a} -> {auto 0 fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank a < floatRank b = True} ->
                      CastTyping CastNumWiden a b
   CTIntChar        : CastTyping CastNumNarrow (TInt w s) TChar
   CTNumNarrow      : CastTyping CastNumNarrow TBig (TInt w s)
-  CTNumNarrowFloat : {auto fltA : IsArithFloat a} -> {auto fltB : IsArithFloat b} ->
+  CTNumNarrowFloat : {auto 0 fltA : IsArithFloat a} -> {auto 0 fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank b < floatRank a = True} ->
                      CastTyping CastNumNarrow a b
 
 public export
-decideBitcast : (a, b : Ty) -> Maybe (CanBitcast a b)
-decideBitcast (TInt w1 _) (TInt w2 _) =
-  case decEqWidth w1 w2 of
-    Yes Refl => Just BitcastIntSign
+asIntTy : (t : Ty) -> Maybe (w : Width ** s : Signedness ** t = TInt w s)
+asIntTy (TInt w s)   = Just (w ** s ** Refl)
+asIntTy TUnit        = Nothing
+asIntTy TBool        = Nothing
+asIntTy TF64         = Nothing
+asIntTy TChar        = Nothing
+asIntTy TBig         = Nothing
+asIntTy TStr         = Nothing
+asIntTy TBuilder     = Nothing
+asIntTy (TSum _)     = Nothing
+asIntTy (TProd _)    = Nothing
+asIntTy (TArray _ _) = Nothing
+asIntTy (TLArray _ _) = Nothing
+asIntTy TBuffer      = Nothing
+asIntTy (TIORef _)   = Nothing
+asIntTy (TIOArray _) = Nothing
+asIntTy (TClosure _) = Nothing
+asIntTy (TMemo _)    = Nothing
+asIntTy (THolePtr _) = Nothing
+asIntTy TReuseTok    = Nothing
+asIntTy TF32         = Nothing
+asIntTy TF16         = Nothing
+asIntTy TBF16        = Nothing
+asIntTy TF8E4M3      = Nothing
+asIntTy TF8E5M2      = Nothing
+asIntTy (TPacked4 _) = Nothing
+asIntTy (TVec _ _)   = Nothing
+
+public export
+asIntOfWidth : (w : Width) -> (t : Ty) -> Maybe (s : Signedness ** t = TInt w s)
+asIntOfWidth w t = case asIntTy t of
+  Just (w2 ** s ** Refl) => case decEqWidth w w2 of
+    Yes Refl => Just (s ** Refl)
     No  _    => Nothing
-decideBitcast (TInt W64 _) TF64 = Just BitcastI64F64
-decideBitcast TF64 (TInt W64 _) = Just BitcastF64I64
-decideBitcast (TInt W32 _) TF32 = Just BitcastI32F32
-decideBitcast TF32 (TInt W32 _) = Just BitcastF32I32
-decideBitcast (TInt W16 _) TF16 = Just BitcastI16F16
-decideBitcast TF16 (TInt W16 _) = Just BitcastF16I16
-decideBitcast (TInt W16 _) TBF16 = Just BitcastI16BF16
-decideBitcast TBF16 (TInt W16 _) = Just BitcastBF16I16
-decideBitcast (TInt W8 _) TF8E4M3 = Just BitcastI8F8E4M3
-decideBitcast TF8E4M3 (TInt W8 _) = Just BitcastF8E4M3I8
-decideBitcast (TInt W8 _) TF8E5M2 = Just BitcastI8F8E5M2
-decideBitcast TF8E5M2 (TInt W8 _) = Just BitcastF8E5M2I8
-decideBitcast (TInt W8 _) (TPacked4 _) = Just BitcastI8Packed4
-decideBitcast (TPacked4 _) (TInt W8 _) = Just BitcastPacked4I8
-decideBitcast TChar (TInt W32 Unsigned) = Just BitcastCharU32
-decideBitcast _ _ = Nothing
+  Nothing => Nothing
+
+public export
+bitcastFromInt : (w : Width) -> (s : Signedness) -> (b : Ty) -> Maybe (CanBitcast (TInt w s) b)
+bitcastFromInt w1 _ (TInt w2 _) = case decEqWidth w1 w2 of
+  Yes Refl => Just BitcastIntSign
+  No  _    => Nothing
+bitcastFromInt W64 _ TF64         = Just BitcastI64F64
+bitcastFromInt W32 _ TF64         = Nothing
+bitcastFromInt W16 _ TF64         = Nothing
+bitcastFromInt W8  _ TF64         = Nothing
+bitcastFromInt W32 _ TF32         = Just BitcastI32F32
+bitcastFromInt W64 _ TF32         = Nothing
+bitcastFromInt W16 _ TF32         = Nothing
+bitcastFromInt W8  _ TF32         = Nothing
+bitcastFromInt W16 _ TF16         = Just BitcastI16F16
+bitcastFromInt W64 _ TF16         = Nothing
+bitcastFromInt W32 _ TF16         = Nothing
+bitcastFromInt W8  _ TF16         = Nothing
+bitcastFromInt W16 _ TBF16        = Just BitcastI16BF16
+bitcastFromInt W64 _ TBF16        = Nothing
+bitcastFromInt W32 _ TBF16        = Nothing
+bitcastFromInt W8  _ TBF16        = Nothing
+bitcastFromInt W8  _ TF8E4M3      = Just BitcastI8F8E4M3
+bitcastFromInt W64 _ TF8E4M3      = Nothing
+bitcastFromInt W32 _ TF8E4M3      = Nothing
+bitcastFromInt W16 _ TF8E4M3      = Nothing
+bitcastFromInt W8  _ TF8E5M2      = Just BitcastI8F8E5M2
+bitcastFromInt W64 _ TF8E5M2      = Nothing
+bitcastFromInt W32 _ TF8E5M2      = Nothing
+bitcastFromInt W16 _ TF8E5M2      = Nothing
+bitcastFromInt W8  _ (TPacked4 _) = Just BitcastI8Packed4
+bitcastFromInt W64 _ (TPacked4 _) = Nothing
+bitcastFromInt W32 _ (TPacked4 _) = Nothing
+bitcastFromInt W16 _ (TPacked4 _) = Nothing
+bitcastFromInt _   _ TUnit        = Nothing
+bitcastFromInt _   _ TBool        = Nothing
+bitcastFromInt _   _ TChar        = Nothing
+bitcastFromInt _   _ TBig         = Nothing
+bitcastFromInt _   _ TStr         = Nothing
+bitcastFromInt _   _ TBuilder     = Nothing
+bitcastFromInt _   _ (TSum _)     = Nothing
+bitcastFromInt _   _ (TProd _)    = Nothing
+bitcastFromInt _   _ (TArray _ _) = Nothing
+bitcastFromInt _   _ (TLArray _ _) = Nothing
+bitcastFromInt _   _ TBuffer      = Nothing
+bitcastFromInt _   _ (TIORef _)   = Nothing
+bitcastFromInt _   _ (TIOArray _) = Nothing
+bitcastFromInt _   _ (TClosure _) = Nothing
+bitcastFromInt _   _ (TMemo _)    = Nothing
+bitcastFromInt _   _ (THolePtr _) = Nothing
+bitcastFromInt _   _ TReuseTok    = Nothing
+bitcastFromInt _   _ (TVec _ _)   = Nothing
+
+public export
+decideBitcast : (a, b : Ty) -> Maybe (CanBitcast a b)
+decideBitcast (TInt w1 s1) b = bitcastFromInt w1 s1 b
+decideBitcast TF64         b = case asIntOfWidth W64 b of Just (_ ** Refl) => Just BitcastF64I64;   Nothing => Nothing
+decideBitcast TF32         b = case asIntOfWidth W32 b of Just (_ ** Refl) => Just BitcastF32I32;   Nothing => Nothing
+decideBitcast TF16         b = case asIntOfWidth W16 b of Just (_ ** Refl) => Just BitcastF16I16;   Nothing => Nothing
+decideBitcast TBF16        b = case asIntOfWidth W16 b of Just (_ ** Refl) => Just BitcastBF16I16;  Nothing => Nothing
+decideBitcast TF8E4M3      b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastF8E4M3I8; Nothing => Nothing
+decideBitcast TF8E5M2      b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastF8E5M2I8; Nothing => Nothing
+decideBitcast (TPacked4 _) b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastPacked4I8; Nothing => Nothing
+decideBitcast TChar        b = case asIntOfWidth W32 b of
+  Just (Unsigned ** Refl) => Just BitcastCharU32
+  Just (Signed   ** _)    => Nothing
+  Nothing                 => Nothing
+decideBitcast TUnit        _ = Nothing
+decideBitcast TBool        _ = Nothing
+decideBitcast TBig         _ = Nothing
+decideBitcast TStr         _ = Nothing
+decideBitcast TBuilder     _ = Nothing
+decideBitcast (TSum _)     _ = Nothing
+decideBitcast (TProd _)    _ = Nothing
+decideBitcast (TArray _ _) _ = Nothing
+decideBitcast (TLArray _ _) _ = Nothing
+decideBitcast TBuffer      _ = Nothing
+decideBitcast (TIORef _)   _ = Nothing
+decideBitcast (TIOArray _) _ = Nothing
+decideBitcast (TClosure _) _ = Nothing
+decideBitcast (TMemo _)    _ = Nothing
+decideBitcast (THolePtr _) _ = Nothing
+decideBitcast TReuseTok    _ = Nothing
+decideBitcast (TVec _ _)   _ = Nothing
 
 public export
 decideIntDst : (cop : CastOp) -> (a : Ty) -> (w2 : Width) -> (s2 : Signedness) -> Maybe (CastTyping cop a (TInt w2 s2))
-decideIntDst CastZExt (TInt w1 _) w2 _ =
-  case decBoolTrue (widthBits w1 < widthBits w2) of
+decideIntDst CastZExt a w2 _ = case asIntTy a of
+  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w1 < widthBits w2) of
     Just ok => Just (CTZExt {ok})
     Nothing => Nothing
-decideIntDst CastSExt (TInt w1 _) w2 _ =
-  case decBoolTrue (widthBits w1 < widthBits w2) of
+  Nothing => Nothing
+decideIntDst CastSExt a w2 _ = case asIntTy a of
+  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w1 < widthBits w2) of
     Just ok => Just (CTSExt {ok})
     Nothing => Nothing
-decideIntDst CastTrunc (TInt w1 _) w2 _ =
-  case decBoolTrue (widthBits w2 < widthBits w1) of
+  Nothing => Nothing
+decideIntDst CastTrunc a w2 _ = case asIntTy a of
+  Just (w1 ** _ ** Refl) => case decBoolTrue (widthBits w2 < widthBits w1) of
     Just ok => Just (CTTrunc {ok})
     Nothing => Nothing
-decideIntDst CastFPToSI t _ Signed =
-  case decideArithFloat t of
-    Just flt => Just (CTFPToSI {flt})
-    Nothing  => Nothing
-decideIntDst CastFPToUI t _ Unsigned =
-  case decideArithFloat t of
-    Just flt => Just (CTFPToUI {flt})
-    Nothing  => Nothing
-decideIntDst CastBitcast a w2 s2 = map CTBitcast (decideBitcast a (TInt w2 s2))
-decideIntDst CastNumNarrow TBig _ _ = Just CTNumNarrow
-decideIntDst _ _ _ _ = Nothing
+  Nothing => Nothing
+decideIntDst CastSIToFP _ _ _ = Nothing
+decideIntDst CastUIToFP _ _ _ = Nothing
+decideIntDst CastFPToSI t _ Signed = case decideArithFloat t of
+  Just flt => Just (CTFPToSI {flt})
+  Nothing  => Nothing
+decideIntDst CastFPToSI _ _ Unsigned = Nothing
+decideIntDst CastFPToUI t _ Unsigned = case decideArithFloat t of
+  Just flt => Just (CTFPToUI {flt})
+  Nothing  => Nothing
+decideIntDst CastFPToUI _ _ Signed = Nothing
+decideIntDst CastBitcast a w2 s2 = map (\bc => CTBitcast bc) (decideBitcast a (TInt w2 s2))
+decideIntDst CastNumWiden _ _ _ = Nothing
+decideIntDst CastNumNarrow a _ _ = case decEqTy a TBig of
+  Yes Refl => Just CTNumNarrow
+  No  _    => Nothing
 
 public export
-decideArithFloatDst : {b : Ty} -> (fltB : IsArithFloat b) -> (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a b)
-decideArithFloatDst fltB CastSIToFP (TInt _ Signed)   = Just (CTSIToFP {flt = fltB})
-decideArithFloatDst fltB CastUIToFP (TInt _ Unsigned) = Just (CTUIToFP {flt = fltB})
-decideArithFloatDst fltB CastNumWiden a =
-  case decideArithFloat a of
-    Just fltA =>
-      case decBoolTrue (floatRank a < floatRank b) of
-        Just ok => Just (CTNumWidenFloat {fltA} {fltB} {ok})
-        Nothing => Nothing
+decideArithFloatDst : {b : Ty} -> (0 fltB : IsArithFloat b) -> (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a b)
+decideArithFloatDst _    CastZExt      _ = Nothing
+decideArithFloatDst _    CastSExt      _ = Nothing
+decideArithFloatDst _    CastTrunc     _ = Nothing
+decideArithFloatDst fltB CastSIToFP    a = case asIntTy a of
+  Just (_ ** Signed   ** Refl) => Just (CTSIToFP {flt = fltB})
+  Just (_ ** Unsigned ** _)    => Nothing
+  Nothing                      => Nothing
+decideArithFloatDst fltB CastUIToFP    a = case asIntTy a of
+  Just (_ ** Unsigned ** Refl) => Just (CTUIToFP {flt = fltB})
+  Just (_ ** Signed   ** _)    => Nothing
+  Nothing                      => Nothing
+decideArithFloatDst _    CastFPToSI    _ = Nothing
+decideArithFloatDst _    CastFPToUI    _ = Nothing
+decideArithFloatDst _    CastBitcast   a = map (\bc => CTBitcast bc) (decideBitcast a b)
+decideArithFloatDst fltB CastNumWiden  a = case decideArithFloat a of
+  Just fltA => case decBoolTrue (floatRank a < floatRank b) of
+    Just ok => Just (CTNumWidenFloat {fltA} {fltB} {ok})
     Nothing => Nothing
-decideArithFloatDst fltB CastNumNarrow a =
-  case decideArithFloat a of
-    Just fltA =>
-      case decBoolTrue (floatRank b < floatRank a) of
-        Just ok => Just (CTNumNarrowFloat {fltA} {fltB} {ok})
-        Nothing => Nothing
+  Nothing => Nothing
+decideArithFloatDst fltB CastNumNarrow a = case decideArithFloat a of
+  Just fltA => case decBoolTrue (floatRank b < floatRank a) of
+    Just ok => Just (CTNumNarrowFloat {fltA} {fltB} {ok})
     Nothing => Nothing
-decideArithFloatDst _ CastBitcast a = map CTBitcast (decideBitcast a b)
-decideArithFloatDst _ _ _ = Nothing
+  Nothing => Nothing
 
 public export
 decideBitcastOnly : (cop : CastOp) -> (a, b : Ty) -> Maybe (CastTyping cop a b)
-decideBitcastOnly CastBitcast a b = map CTBitcast (decideBitcast a b)
-decideBitcastOnly _           _ _ = Nothing
+decideBitcastOnly CastZExt      _ _ = Nothing
+decideBitcastOnly CastSExt      _ _ = Nothing
+decideBitcastOnly CastTrunc     _ _ = Nothing
+decideBitcastOnly CastSIToFP    _ _ = Nothing
+decideBitcastOnly CastUIToFP    _ _ = Nothing
+decideBitcastOnly CastFPToSI    _ _ = Nothing
+decideBitcastOnly CastFPToUI    _ _ = Nothing
+decideBitcastOnly CastBitcast   a b = map (\bc => CTBitcast bc) (decideBitcast a b)
+decideBitcastOnly CastNumWiden  _ _ = Nothing
+decideBitcastOnly CastNumNarrow _ _ = Nothing
 
 public export
 decideBigDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TBig)
-decideBigDst CastNumWiden (TInt _ _) = Just CTNumWiden
-decideBigDst _            _          = Nothing
+decideBigDst CastZExt      _ = Nothing
+decideBigDst CastSExt      _ = Nothing
+decideBigDst CastTrunc     _ = Nothing
+decideBigDst CastSIToFP    _ = Nothing
+decideBigDst CastUIToFP    _ = Nothing
+decideBigDst CastFPToSI    _ = Nothing
+decideBigDst CastFPToUI    _ = Nothing
+decideBigDst CastBitcast   _ = Nothing
+decideBigDst CastNumWiden  a = case asIntTy a of
+  Just (_ ** _ ** Refl) => Just CTNumWiden
+  Nothing               => Nothing
+decideBigDst CastNumNarrow _ = Nothing
 
 public export
 decideCharDst : (cop : CastOp) -> (a : Ty) -> Maybe (CastTyping cop a TChar)
-decideCharDst CastNumNarrow (TInt _ _) = Just CTIntChar
-decideCharDst _ _ = Nothing
+decideCharDst CastZExt      _ = Nothing
+decideCharDst CastSExt      _ = Nothing
+decideCharDst CastTrunc     _ = Nothing
+decideCharDst CastSIToFP    _ = Nothing
+decideCharDst CastUIToFP    _ = Nothing
+decideCharDst CastFPToSI    _ = Nothing
+decideCharDst CastFPToUI    _ = Nothing
+decideCharDst CastBitcast   _ = Nothing
+decideCharDst CastNumWiden  _ = Nothing
+decideCharDst CastNumNarrow a = case asIntTy a of
+  Just (_ ** _ ** Refl) => Just CTIntChar
+  Nothing               => Nothing
 
-||| Single-source decision procedure for `CastTyping`.
+||| Single-source decision procedure for `CastTyping` (exhaustive over all 26 `Ty`s).
 ||| Dispatches on the destination type first so capability types (`TReuseTok`,
 ||| `THolePtr _`) reject every cast in one definitional step (`Refl`).
 public export
 decideCastTyping : (cop : CastOp) -> (a, b : Ty) -> Maybe (CastTyping cop a b)
+decideCastTyping _   _ TUnit        = Nothing
+decideCastTyping _   _ TBool        = Nothing
 decideCastTyping cop a (TInt w2 s2) = decideIntDst cop a w2 s2
 decideCastTyping cop a TF64         = decideArithFloatDst AFF64  cop a
+decideCastTyping cop a TChar        = decideCharDst cop a
+decideCastTyping cop a TBig         = decideBigDst cop a
+decideCastTyping _   _ TStr         = Nothing
+decideCastTyping _   _ TBuilder     = Nothing
+decideCastTyping _   _ (TSum _)     = Nothing
+decideCastTyping _   _ (TProd _)    = Nothing
+decideCastTyping _   _ (TArray _ _) = Nothing
+decideCastTyping _   _ (TLArray _ _) = Nothing
+decideCastTyping _   _ TBuffer      = Nothing
+decideCastTyping _   _ (TIORef _)   = Nothing
+decideCastTyping _   _ (TIOArray _) = Nothing
+decideCastTyping _   _ (TClosure _) = Nothing
+decideCastTyping _   _ (TMemo _)    = Nothing
+decideCastTyping _   _ (THolePtr _) = Nothing
+decideCastTyping _   _ TReuseTok    = Nothing
 decideCastTyping cop a TF32         = decideArithFloatDst AFF32  cop a
 decideCastTyping cop a TF16         = decideArithFloatDst AFF16  cop a
 decideCastTyping cop a TBF16        = decideArithFloatDst AFBF16 cop a
 decideCastTyping cop a TF8E4M3      = decideBitcastOnly cop a TF8E4M3
 decideCastTyping cop a TF8E5M2      = decideBitcastOnly cop a TF8E5M2
 decideCastTyping cop a (TPacked4 k) = decideBitcastOnly cop a (TPacked4 k)
-decideCastTyping cop a TChar        = decideCharDst cop a
-decideCastTyping cop a TBig         = decideBigDst cop a
-decideCastTyping _   _ _            = Nothing
+decideCastTyping _   _ (TVec _ _)   = Nothing
 
 ||| Boolean view of `CastTyping` derived directly from `decideCastTyping`.
 public export
@@ -1158,24 +1371,28 @@ data GuardKind
 
 public export
 guardKindCode : GuardKind -> Bits8
-guardKindCode GuardNonZero     = 0
-guardKindCode GuardInBounds    = 1
-guardKindCode GuardInRange     = 2
-guardKindCode GuardNonEmpty    = 3
-guardKindCode GuardFinite      = 4
-guardKindCode GuardFitsByte    = 5
-guardKindCode GuardTag         = 8
+guardKindCode GuardNonZero  = 0
+guardKindCode GuardInBounds = 1
+guardKindCode GuardInRange  = 2
+guardKindCode GuardNonEmpty = 3
+guardKindCode GuardFinite   = 4
+guardKindCode GuardFitsByte = 5
+guardKindCode GuardTag      = 8
+
+public export
+allGuardKinds : List GuardKind
+allGuardKinds =
+  [ GuardNonZero, GuardInBounds, GuardInRange, GuardNonEmpty
+  , GuardFinite, GuardFitsByte, GuardTag
+  ]
 
 public export
 guardKindFromCode : Bits8 -> Maybe GuardKind
-guardKindFromCode 0 = Just GuardNonZero
-guardKindFromCode 1 = Just GuardInBounds
-guardKindFromCode 2 = Just GuardInRange
-guardKindFromCode 3 = Just GuardNonEmpty
-guardKindFromCode 4 = Just GuardFinite
-guardKindFromCode 5 = Just GuardFitsByte
-guardKindFromCode 8 = Just GuardTag
-guardKindFromCode _ = Nothing
+guardKindFromCode = decodeCodeTable guardKindCode allGuardKinds
+
+public export
+0 guardKindFromCodeCanon : (b : Bits8) -> (g : GuardKind) -> guardKindFromCode b = Just g -> guardKindCode g = b
+guardKindFromCodeCanon = decodeCodeTableCanon guardKindCode allGuardKinds
 
 public export
 Eq GuardKind where
@@ -1183,13 +1400,13 @@ Eq GuardKind where
 
 public export
 guardKindName : GuardKind -> String
-guardKindName GuardNonZero     = "nonzero"
-guardKindName GuardInBounds    = "in_bounds"
-guardKindName GuardInRange     = "in_range"
-guardKindName GuardNonEmpty    = "nonempty"
-guardKindName GuardFinite      = "finite"
-guardKindName GuardFitsByte    = "fits_byte"
-guardKindName GuardTag         = "tag"
+guardKindName GuardNonZero  = "nonzero"
+guardKindName GuardInBounds = "in_bounds"
+guardKindName GuardInRange  = "in_range"
+guardKindName GuardNonEmpty = "nonempty"
+guardKindName GuardFinite   = "finite"
+guardKindName GuardFitsByte = "fits_byte"
+guardKindName GuardTag      = "tag"
 
 public export
 Show GuardKind where
@@ -1204,16 +1421,19 @@ data GuardCondition a
   | SignedIndexBelow a
   | SignedSliceWithin a a
   | NonEmptyString
-  | FiniteDouble
+  | FiniteFloat
   | FitsByte
   | MatchesTag a
 
 public export
 guardArity : GuardKind -> Nat
+guardArity GuardNonZero  = 1
 guardArity GuardInBounds = 2
-guardArity GuardInRange = 3
-guardArity GuardTag = 2
-guardArity _ = 1
+guardArity GuardInRange  = 3
+guardArity GuardNonEmpty = 1
+guardArity GuardFinite   = 1
+guardArity GuardFitsByte = 1
+guardArity GuardTag      = 2
 
 public export
 record GuardView (a : Type) (0 kind : GuardKind) (0 xs : List a) where
@@ -1224,14 +1444,27 @@ record GuardView (a : Type) (0 kind : GuardKind) (0 xs : List a) where
 
 public export
 guardCondition : (k : GuardKind) -> (xs : List a) -> Maybe (GuardView a k xs)
-guardCondition GuardNonZero     [x]             = Just (Guarded x NonZeroInt Refl)
-guardCondition GuardInBounds    [i, len]        = Just (Guarded i (SignedIndexBelow len) Refl)
-guardCondition GuardInRange     [off, cnt, sz]  = Just (Guarded off (SignedSliceWithin cnt sz) Refl)
-guardCondition GuardNonEmpty    [s]             = Just (Guarded s NonEmptyString Refl)
-guardCondition GuardFinite      [x]             = Just (Guarded x FiniteDouble Refl)
-guardCondition GuardFitsByte    [x]             = Just (Guarded x FitsByte Refl)
-guardCondition GuardTag         [t, expected]   = Just (Guarded t (MatchesTag expected) Refl)
-guardCondition _ _ = Nothing
+guardCondition GuardNonZero  xs = case xs of
+  [x] => Just (Guarded x NonZeroInt Refl)
+  _   => Nothing
+guardCondition GuardInBounds xs = case xs of
+  [i, len] => Just (Guarded i (SignedIndexBelow len) Refl)
+  _        => Nothing
+guardCondition GuardInRange  xs = case xs of
+  [off, cnt, sz] => Just (Guarded off (SignedSliceWithin cnt sz) Refl)
+  _              => Nothing
+guardCondition GuardNonEmpty xs = case xs of
+  [s] => Just (Guarded s NonEmptyString Refl)
+  _   => Nothing
+guardCondition GuardFinite   xs = case xs of
+  [x] => Just (Guarded x FiniteFloat Refl)
+  _   => Nothing
+guardCondition GuardFitsByte xs = case xs of
+  [x] => Just (Guarded x FitsByte Refl)
+  _   => Nothing
+guardCondition GuardTag      xs = case xs of
+  [t, expected] => Just (Guarded t (MatchesTag expected) Refl)
+  _             => Nothing
 
 public export
 data CrashCause
@@ -1248,60 +1481,6 @@ data CrashCause
   | CrashExitStatusOutOfRange
   | CrashPremiseFalse
   | CrashUserMessage
-
--- Direct crashes have exactly zero or one operand. A failed guard can
--- report its first input, but never its other bounds or backing values.
-public export
-data CrashPayload a = BareCrash CrashCause | UserMessage a | ExitStatus a
-
-public export
-guardFailure : CrashCause -> a -> CrashPayload a
-guardFailure CrashUserMessage v = UserMessage v
-guardFailure CrashExitStatusOutOfRange v = ExitStatus v
-guardFailure cause _ = BareCrash cause
-
-public export
-crashPayload : CrashCause -> List a -> Maybe (CrashPayload a)
-crashPayload cause [] = Just (BareCrash cause)
-crashPayload cause [v] = case guardFailure cause v of
-  BareCrash _ => Nothing
-  payload => Just payload
-crashPayload _ _ = Nothing
-
-public export
-payloadOk : CrashPayload Ty -> Bool
-payloadOk (BareCrash _) = True
-payloadOk (UserMessage ty) = ty == TStr
-payloadOk (ExitStatus ty) = ty == TInt W64 Signed
-
-public export
-crashTypesOk : CrashCause -> List Ty -> Bool
-crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
-
-public export
-guardTyping : (k : GuardKind) -> CrashCause -> (ts : List Ty) -> Ty -> Maybe (GuardView Ty k ts)
-guardTyping k cause ts result = do
-  guard (payloadOk (guardFailure cause result))
-  view <- guardCondition k ts
-  guard $ case (view.subject, view.condition, result) of
-    (TInt w s, NonZeroInt, TInt w' s') => w == w' && s == s'
-    (TInt W64 Signed, SignedIndexBelow (TInt W64 Signed), TInt W64 Signed) => True
-    (TInt W64 Signed, SignedSliceWithin (TInt W64 Signed) (TInt W64 Signed), TInt W64 Signed) => True
-    (TStr, NonEmptyString, TStr) => True
-    (TF64, FiniteDouble, TF64) => True
-    (TInt W64 Signed, FitsByte, TInt W64 Signed) => True
-    (TInt W32 Unsigned, MatchesTag (TInt W32 Unsigned), TInt W32 Unsigned) => True
-    _ => False
-  Just view
-
-public export
-guardTypesOk : GuardKind -> CrashCause -> List Ty -> Ty -> Bool
-guardTypesOk g cause ts t = isJust (guardTyping g cause ts t)
-
-public export
-0 guardWidth : (view : Maybe (GuardView a k xs)) -> isJust view = True -> guardArity k = length xs
-guardWidth (Just view) _ = view.exact
-guardWidth Nothing Refl impossible
 
 public export
 crashCauseCode : CrashCause -> Bits8
@@ -1320,21 +1499,22 @@ crashCauseCode CrashPremiseFalse           = 11
 crashCauseCode CrashUserMessage            = 12
 
 public export
+allCrashCauses : List CrashCause
+allCrashCauses =
+  [ CrashDivisionByZero, CrashIndexOutOfBounds, CrashStringIndexOutOfRange
+  , CrashHeadOfEmptyString, CrashTailOfEmptyString, CrashByteRangeOutsideBuffer
+  , CrashNonFiniteCast, CrashNotAString, CrashNoClauseMatched
+  , CrashSuspensionForcedItself, CrashExitStatusOutOfRange
+  , CrashPremiseFalse, CrashUserMessage
+  ]
+
+public export
 crashCauseFromCode : Bits8 -> Maybe CrashCause
-crashCauseFromCode 0  = Just CrashDivisionByZero
-crashCauseFromCode 1  = Just CrashIndexOutOfBounds
-crashCauseFromCode 2  = Just CrashStringIndexOutOfRange
-crashCauseFromCode 3  = Just CrashHeadOfEmptyString
-crashCauseFromCode 4  = Just CrashTailOfEmptyString
-crashCauseFromCode 5  = Just CrashByteRangeOutsideBuffer
-crashCauseFromCode 6  = Just CrashNonFiniteCast
-crashCauseFromCode 7  = Just CrashNotAString
-crashCauseFromCode 8  = Just CrashNoClauseMatched
-crashCauseFromCode 9  = Just CrashSuspensionForcedItself
-crashCauseFromCode 10 = Just CrashExitStatusOutOfRange
-crashCauseFromCode 11 = Just CrashPremiseFalse
-crashCauseFromCode 12 = Just CrashUserMessage
-crashCauseFromCode _  = Nothing
+crashCauseFromCode = decodeCodeTable crashCauseCode allCrashCauses
+
+public export
+0 crashCauseFromCodeCanon : (b : Bits8) -> (c : CrashCause) -> crashCauseFromCode b = Just c -> crashCauseCode c = b
+crashCauseFromCodeCanon = decodeCodeTableCanon crashCauseCode allCrashCauses
 
 public export
 Eq CrashCause where
@@ -1360,6 +1540,151 @@ public export
 Show CrashCause where
   show = crashCauseName
 
+-- Direct crashes have exactly zero or one operand. A failed guard can
+-- report its first input, but never its other bounds or backing values.
+public export
+data CrashPayload a = BareCrash CrashCause | UserMessage a | ExitStatus a
+
+public export
+guardFailure : CrashCause -> a -> CrashPayload a
+guardFailure CrashDivisionByZero         _ = BareCrash CrashDivisionByZero
+guardFailure CrashIndexOutOfBounds       _ = BareCrash CrashIndexOutOfBounds
+guardFailure CrashStringIndexOutOfRange  _ = BareCrash CrashStringIndexOutOfRange
+guardFailure CrashHeadOfEmptyString      _ = BareCrash CrashHeadOfEmptyString
+guardFailure CrashTailOfEmptyString      _ = BareCrash CrashTailOfEmptyString
+guardFailure CrashByteRangeOutsideBuffer _ = BareCrash CrashByteRangeOutsideBuffer
+guardFailure CrashNonFiniteCast          _ = BareCrash CrashNonFiniteCast
+guardFailure CrashNotAString             _ = BareCrash CrashNotAString
+guardFailure CrashNoClauseMatched        _ = BareCrash CrashNoClauseMatched
+guardFailure CrashSuspensionForcedItself _ = BareCrash CrashSuspensionForcedItself
+guardFailure CrashExitStatusOutOfRange   v = ExitStatus v
+guardFailure CrashPremiseFalse           _ = BareCrash CrashPremiseFalse
+guardFailure CrashUserMessage            v = UserMessage v
+
+public export
+crashPayload : CrashCause -> List a -> Maybe (CrashPayload a)
+crashPayload cause []  = Just (BareCrash cause)
+crashPayload cause [v] = case guardFailure cause v of
+  BareCrash _   => Nothing
+  UserMessage x => Just (UserMessage x)
+  ExitStatus x  => Just (ExitStatus x)
+crashPayload _ (_ :: _ :: _) = Nothing
+
+public export
+payloadOk : CrashPayload Ty -> Bool
+payloadOk (BareCrash _)   = True
+payloadOk (UserMessage t) = t == TStr
+payloadOk (ExitStatus t)  = t == TInt W64 Signed
+
+public export
+crashTypesOk : CrashCause -> List Ty -> Bool
+crashTypesOk cause ts = maybe False payloadOk (crashPayload cause ts)
+
+||| Compatibility relation between a guard's crash cause and its reported subject type.
+public export
+data GuardCauseOk : CrashCause -> Ty -> Type where
+  GCDivisionByZero : GuardCauseOk CrashDivisionByZero r
+  GCIndexOutOfBounds : GuardCauseOk CrashIndexOutOfBounds r
+  GCStringIndex : GuardCauseOk CrashStringIndexOutOfRange r
+  GCHeadEmpty : GuardCauseOk CrashHeadOfEmptyString r
+  GCTailEmpty : GuardCauseOk CrashTailOfEmptyString r
+  GCByteRange : GuardCauseOk CrashByteRangeOutsideBuffer r
+  GCNonFiniteCast : GuardCauseOk CrashNonFiniteCast r
+  GCNotAString : GuardCauseOk CrashNotAString r
+  GCNoClauseMatched : GuardCauseOk CrashNoClauseMatched r
+  GCSuspensionSelf : GuardCauseOk CrashSuspensionForcedItself r
+  GCExitStatus : GuardCauseOk CrashExitStatusOutOfRange (TInt W64 Signed)
+  GCPremiseFalse : GuardCauseOk CrashPremiseFalse r
+  GCUserMessage : GuardCauseOk CrashUserMessage TStr
+
+public export
+decideGuardCauseOk : (cause : CrashCause) -> (r : Ty) -> Maybe (GuardCauseOk cause r)
+decideGuardCauseOk CrashDivisionByZero         _ = Just GCDivisionByZero
+decideGuardCauseOk CrashIndexOutOfBounds       _ = Just GCIndexOutOfBounds
+decideGuardCauseOk CrashStringIndexOutOfRange  _ = Just GCStringIndex
+decideGuardCauseOk CrashHeadOfEmptyString      _ = Just GCHeadEmpty
+decideGuardCauseOk CrashTailOfEmptyString      _ = Just GCTailEmpty
+decideGuardCauseOk CrashByteRangeOutsideBuffer _ = Just GCByteRange
+decideGuardCauseOk CrashNonFiniteCast          _ = Just GCNonFiniteCast
+decideGuardCauseOk CrashNotAString             _ = Just GCNotAString
+decideGuardCauseOk CrashNoClauseMatched        _ = Just GCNoClauseMatched
+decideGuardCauseOk CrashSuspensionForcedItself _ = Just GCSuspensionSelf
+decideGuardCauseOk CrashExitStatusOutOfRange   r = case decEqTy r (TInt W64 Signed) of
+  Yes Refl => Just GCExitStatus
+  No  _    => Nothing
+decideGuardCauseOk CrashPremiseFalse           _ = Just GCPremiseFalse
+decideGuardCauseOk CrashUserMessage            r = case decEqTy r TStr of
+  Yes Refl => Just GCUserMessage
+  No  _    => Nothing
+
+||| Strictly typed guard relation (single source of truth for `Typed` and `Arena.verifyFn`).
+||| `GuardFinite` admits every `IsArithFloat` (`TF16`, `TBF16`, `TF32`, `TF64`).
+public export
+data GuardTyping : GuardKind -> CrashCause -> List Ty -> Ty -> Type where
+  GTNonZero  : {auto 0 cOk : GuardCauseOk cause (TInt w s)} ->
+               GuardTyping GuardNonZero  cause [TInt w s] (TInt w s)
+  GTInBounds : {auto 0 cOk : GuardCauseOk cause (TInt W64 Signed)} ->
+               GuardTyping GuardInBounds cause [TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed)
+  GTInRange  : {auto 0 cOk : GuardCauseOk cause (TInt W64 Signed)} ->
+               GuardTyping GuardInRange  cause [TInt W64 Signed, TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed)
+  GTNonEmpty : {auto 0 cOk : GuardCauseOk cause TStr} ->
+               GuardTyping GuardNonEmpty cause [TStr] TStr
+  GTFinite   : {auto 0 flt : IsArithFloat t} -> {auto 0 cOk : GuardCauseOk cause t} ->
+               GuardTyping GuardFinite   cause [t] t
+  GTFitsByte : {auto 0 cOk : GuardCauseOk cause (TInt W64 Signed)} ->
+               GuardTyping GuardFitsByte cause [TInt W64 Signed] (TInt W64 Signed)
+  GTTag      : {auto 0 cOk : GuardCauseOk cause (TInt W32 Unsigned)} ->
+               GuardTyping GuardTag      cause [TInt W32 Unsigned, TInt W32 Unsigned] (TInt W32 Unsigned)
+
+public export
+0 guardTypingArity : GuardTyping k cause ts res -> guardArity k = length ts
+guardTypingArity GTNonZero  = Refl
+guardTypingArity GTInBounds = Refl
+guardTypingArity GTInRange  = Refl
+guardTypingArity GTNonEmpty = Refl
+guardTypingArity GTFinite   = Refl
+guardTypingArity GTFitsByte = Refl
+guardTypingArity GTTag      = Refl
+
+public export
+decideGuardTyping : (k : GuardKind) -> (cause : CrashCause) -> (ts : List Ty) -> (res : Ty) ->
+                    Maybe (GuardTyping k cause ts res)
+decideGuardTyping GuardNonZero cause [TInt w s] (TInt w' s') =
+  case (decEqWidth w w', decEqSignedness s s', decideGuardCauseOk cause (TInt w s)) of
+    (Yes Refl, Yes Refl, Just cOk) => Just (GTNonZero {cOk})
+    _ => Nothing
+decideGuardTyping GuardNonZero _ _ _ = Nothing
+decideGuardTyping GuardInBounds cause [TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed) =
+  map (\cOk => GTInBounds {cOk}) (decideGuardCauseOk cause (TInt W64 Signed))
+decideGuardTyping GuardInBounds _ _ _ = Nothing
+decideGuardTyping GuardInRange cause [TInt W64 Signed, TInt W64 Signed, TInt W64 Signed] (TInt W64 Signed) =
+  map (\cOk => GTInRange {cOk}) (decideGuardCauseOk cause (TInt W64 Signed))
+decideGuardTyping GuardInRange _ _ _ = Nothing
+decideGuardTyping GuardNonEmpty cause [TStr] TStr =
+  map (\cOk => GTNonEmpty {cOk}) (decideGuardCauseOk cause TStr)
+decideGuardTyping GuardNonEmpty _ _ _ = Nothing
+decideGuardTyping GuardFinite cause [t] res =
+  case (decideArithFloat t, decEqTy t res, decideGuardCauseOk cause t) of
+    (Just flt, Yes Refl, Just cOk) => Just (GTFinite {flt} {cOk})
+    _ => Nothing
+decideGuardTyping GuardFinite _ _ _ = Nothing
+decideGuardTyping GuardFitsByte cause [TInt W64 Signed] (TInt W64 Signed) =
+  map (\cOk => GTFitsByte {cOk}) (decideGuardCauseOk cause (TInt W64 Signed))
+decideGuardTyping GuardFitsByte _ _ _ = Nothing
+decideGuardTyping GuardTag cause [TInt W32 Unsigned, TInt W32 Unsigned] (TInt W32 Unsigned) =
+  map (\cOk => GTTag {cOk}) (decideGuardCauseOk cause (TInt W32 Unsigned))
+decideGuardTyping GuardTag _ _ _ = Nothing
+
+public export
+guardTyping : (k : GuardKind) -> CrashCause -> (ts : List Ty) -> Ty -> Maybe (GuardView Ty k ts)
+guardTyping k cause ts res = do
+  _ <- decideGuardTyping k cause ts res
+  guardCondition k ts
+
+public export
+guardTypesOk : GuardKind -> CrashCause -> List Ty -> Ty -> Bool
+guardTypesOk g cause ts t = isJust (decideGuardTyping g cause ts t)
+
 -- Remaining closed sub-enums (single-source codes & names)
 
 public export
@@ -1379,16 +1704,16 @@ axisKindCode AxisWarp   = 6
 axisKindCode AxisTensor = 7
 
 public export
+allAxisKinds : List AxisKind
+allAxisKinds = [AxisLoop, AxisUnroll, AxisUpcast, AxisThread, AxisGlobal, AxisLocal, AxisWarp, AxisTensor]
+
+public export
 axisKindFromCode : Bits8 -> Maybe AxisKind
-axisKindFromCode 0 = Just AxisLoop
-axisKindFromCode 1 = Just AxisUnroll
-axisKindFromCode 2 = Just AxisUpcast
-axisKindFromCode 3 = Just AxisThread
-axisKindFromCode 4 = Just AxisGlobal
-axisKindFromCode 5 = Just AxisLocal
-axisKindFromCode 6 = Just AxisWarp
-axisKindFromCode 7 = Just AxisTensor
-axisKindFromCode _ = Nothing
+axisKindFromCode = decodeCodeTable axisKindCode allAxisKinds
+
+public export
+0 axisKindFromCodeCanon : (b : Bits8) -> (a : AxisKind) -> axisKindFromCode b = Just a -> axisKindCode a = b
+axisKindFromCodeCanon = decodeCodeTableCanon axisKindCode allAxisKinds
 
 public export
 Eq AxisKind where
@@ -1412,52 +1737,95 @@ data AcOp = AcAdd | AcMul | AcMin | AcMax | AcAnd | AcOr | AcXor
 ||| same type. This does not license reassociation of floating-point steps.
 public export
 data ReduceTyping : AcOp -> Ty -> Type where
-  ReduceInt : ReduceTyping ac (TInt w s)
+  ReduceInt  : ReduceTyping ac (TInt w s)
   ReduceFAdd : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcAdd t
   ReduceFMul : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMul t
   ReduceFMin : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMin t
   ReduceFMax : {auto 0 flt : IsArithFloat t} -> ReduceTyping AcMax t
-  ReduceAnd : ReduceTyping AcAnd TBool
-  ReduceOr  : ReduceTyping AcOr TBool
-  ReduceXor : ReduceTyping AcXor TBool
+  ReduceAnd  : ReduceTyping AcAnd TBool
+  ReduceOr   : ReduceTyping AcOr TBool
+  ReduceXor  : ReduceTyping AcXor TBool
+
+public export
+decideReduceFloat : {t : Ty} -> (0 flt : IsArithFloat t) -> (ac : AcOp) -> Maybe (ReduceTyping ac t)
+decideReduceFloat flt AcAdd = Just (ReduceFAdd {flt})
+decideReduceFloat flt AcMul = Just (ReduceFMul {flt})
+decideReduceFloat flt AcMin = Just (ReduceFMin {flt})
+decideReduceFloat flt AcMax = Just (ReduceFMax {flt})
+decideReduceFloat _   AcAnd = Nothing
+decideReduceFloat _   AcOr  = Nothing
+decideReduceFloat _   AcXor = Nothing
+
+public export
+decideReduceBool : (ac : AcOp) -> Maybe (ReduceTyping ac TBool)
+decideReduceBool AcAdd = Nothing
+decideReduceBool AcMul = Nothing
+decideReduceBool AcMin = Nothing
+decideReduceBool AcMax = Nothing
+decideReduceBool AcAnd = Just ReduceAnd
+decideReduceBool AcOr  = Just ReduceOr
+decideReduceBool AcXor = Just ReduceXor
 
 public export
 decideReduceTyping : (ac : AcOp) -> (t : Ty) -> Maybe (ReduceTyping ac t)
-decideReduceTyping _ (TInt _ _) = Just ReduceInt
-decideReduceTyping AcAdd t = map (\flt => ReduceFAdd {flt}) (decideArithFloat t)
-decideReduceTyping AcMul t = map (\flt => ReduceFMul {flt}) (decideArithFloat t)
-decideReduceTyping AcMin t = map (\flt => ReduceFMin {flt}) (decideArithFloat t)
-decideReduceTyping AcMax t = map (\flt => ReduceFMax {flt}) (decideArithFloat t)
-decideReduceTyping AcAnd TBool = Just ReduceAnd
-decideReduceTyping AcOr  TBool = Just ReduceOr
-decideReduceTyping AcXor TBool = Just ReduceXor
-decideReduceTyping _ _ = Nothing
+decideReduceTyping _  (TInt _ _)   = Just ReduceInt
+decideReduceTyping ac TBool        = decideReduceBool ac
+decideReduceTyping ac TF16         = decideReduceFloat AFF16  ac
+decideReduceTyping ac TBF16        = decideReduceFloat AFBF16 ac
+decideReduceTyping ac TF32         = decideReduceFloat AFF32  ac
+decideReduceTyping ac TF64         = decideReduceFloat AFF64  ac
+decideReduceTyping _  TUnit        = Nothing
+decideReduceTyping _  TChar        = Nothing
+decideReduceTyping _  TBig         = Nothing
+decideReduceTyping _  TStr         = Nothing
+decideReduceTyping _  TBuilder     = Nothing
+decideReduceTyping _  (TSum _)     = Nothing
+decideReduceTyping _  (TProd _)    = Nothing
+decideReduceTyping _  (TArray _ _) = Nothing
+decideReduceTyping _  (TLArray _ _) = Nothing
+decideReduceTyping _  TBuffer      = Nothing
+decideReduceTyping _  (TIORef _)   = Nothing
+decideReduceTyping _  (TIOArray _) = Nothing
+decideReduceTyping _  (TClosure _) = Nothing
+decideReduceTyping _  (TMemo _)    = Nothing
+decideReduceTyping _  (THolePtr _) = Nothing
+decideReduceTyping _  TReuseTok    = Nothing
+decideReduceTyping _  TF8E4M3      = Nothing
+decideReduceTyping _  TF8E5M2      = Nothing
+decideReduceTyping _  (TPacked4 _) = Nothing
+decideReduceTyping _  (TVec _ _)   = Nothing
 
 ||| Only a fresh allocation can contain destinations. A zero mask has
 ||| exactly one dynamic representation, so a closed cell needs no mask.
 public export
 data Formation : Type where
-  FreshCell : Formation
+  FreshCell  : Formation
   StaticCell : Formation
   OpenFields : (bits : Bits64) -> (0 nonempty : (bits == 0) = False) -> Formation
 
 public export
 formation : Bits64 -> Formation
 formation bits with (bits == 0) proof isEmpty
-  _ | True = FreshCell
+  _ | True  = FreshCell
   _ | False = OpenFields bits isEmpty
 
 public export
 holeMask : Formation -> Bits64
+holeMask FreshCell           = 0
+holeMask StaticCell          = 0
 holeMask (OpenFields bits _) = bits
-holeMask _ = 0
 
 public export
 Eq Formation where
-  FreshCell == FreshCell = True
-  StaticCell == StaticCell = True
+  FreshCell      == FreshCell      = True
+  FreshCell      == StaticCell     = False
+  FreshCell      == OpenFields _ _ = False
+  StaticCell     == FreshCell      = False
+  StaticCell     == StaticCell     = True
+  StaticCell     == OpenFields _ _ = False
+  OpenFields _ _ == FreshCell      = False
+  OpenFields _ _ == StaticCell     = False
   OpenFields a _ == OpenFields b _ = a == b
-  _ == _ = False
 
 ||| A nullable reset can allocate instead. Once a token is known to be
 ||| present, only the same constructor can preserve any stored fields.
@@ -1467,25 +1835,32 @@ data ReusePlan = TryReuse Bits64 | RetagCell | SameCtor Bits64
 public export
 reuseMask : ReusePlan -> Bits64
 reuseMask (TryReuse bits) = bits
-reuseMask RetagCell = 0
+reuseMask RetagCell       = 0
 reuseMask (SameCtor bits) = bits
 
 public export
 needsToken : ReusePlan -> Bool
 needsToken (TryReuse _) = False
-needsToken _ = True
+needsToken RetagCell    = True
+needsToken (SameCtor _) = True
 
 public export
 keepsTag : ReusePlan -> Bool
+keepsTag (TryReuse _) = False
+keepsTag RetagCell    = False
 keepsTag (SameCtor _) = True
-keepsTag _ = False
 
 public export
 Eq ReusePlan where
   TryReuse a == TryReuse b = a == b
-  RetagCell == RetagCell = True
+  TryReuse _ == RetagCell  = False
+  TryReuse _ == SameCtor _ = False
+  RetagCell  == TryReuse _ = False
+  RetagCell  == RetagCell  = True
+  RetagCell  == SameCtor _ = False
+  SameCtor _ == TryReuse _ = False
+  SameCtor _ == RetagCell  = False
   SameCtor a == SameCtor b = a == b
-  _ == _ = False
 
 ||| Each relaxation is independent. MMA needs both contraction and reassociation.
 public export
@@ -1570,7 +1945,7 @@ data FoldPermission = Ordered FpContract
 
 export
 foldArithmetic : FoldPermission -> FpContract
-foldArithmetic (Ordered c) = c
+foldArithmetic (Ordered c)      = c
 foldArithmetic (NonEmptyTree c) = c
 foldArithmetic (PaddedTree c _) = c
 
@@ -1580,13 +1955,15 @@ mayContract p = (foldArithmetic p).allowFma
 
 export
 mayReassociate : FoldPermission -> Bool
-mayReassociate (Ordered _) = False
-mayReassociate _ = True
+mayReassociate (Ordered _)      = False
+mayReassociate (NonEmptyTree _) = True
+mayReassociate (PaddedTree _ _) = True
 
 export
 mergeIdentity : FoldPermission -> Maybe FoldIdentity
+mergeIdentity (Ordered _)      = Nothing
+mergeIdentity (NonEmptyTree _) = Nothing
 mergeIdentity (PaddedTree _ i) = Just i
-mergeIdentity _ = Nothing
 
 integerIdentity : AcOp -> FoldIdentity
 integerIdentity AcAdd = AddZero
@@ -1597,16 +1974,46 @@ integerIdentity AcAnd = AllBits
 integerIdentity AcOr  = NoBits
 integerIdentity AcXor = NoBits
 
-export
-foldPermission : ScalarStep -> FpContract -> FoldPermission
-foldPermission (MkScalarStep ac (TInt _ _) _) c = PaddedTree c (integerIdentity ac)
-foldPermission (MkScalarStep ac TBool _) c = PaddedTree c (integerIdentity ac)
-foldPermission (MkScalarStep ac _ _) c =
+floatFoldPermission : AcOp -> FpContract -> FoldPermission
+floatFoldPermission ac c =
   if c.allowReassoc then case ac of
     AcAdd => PaddedTree c NegativeZero
     AcMul => PaddedTree c MulOne
-    _ => NonEmptyTree c
+    AcMin => NonEmptyTree c
+    AcMax => NonEmptyTree c
+    AcAnd => NonEmptyTree c
+    AcOr  => NonEmptyTree c
+    AcXor => NonEmptyTree c
   else Ordered c
+
+export
+foldPermission : ScalarStep -> FpContract -> FoldPermission
+foldPermission (MkScalarStep ac (TInt _ _)    _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac TBool         _) c = PaddedTree c (integerIdentity ac)
+foldPermission (MkScalarStep ac TF16          _) c = floatFoldPermission ac c
+foldPermission (MkScalarStep ac TBF16         _) c = floatFoldPermission ac c
+foldPermission (MkScalarStep ac TF32          _) c = floatFoldPermission ac c
+foldPermission (MkScalarStep ac TF64          _) c = floatFoldPermission ac c
+foldPermission (MkScalarStep _  TUnit         _) c = Ordered c
+foldPermission (MkScalarStep _  TChar         _) c = Ordered c
+foldPermission (MkScalarStep _  TBig          _) c = Ordered c
+foldPermission (MkScalarStep _  TStr          _) c = Ordered c
+foldPermission (MkScalarStep _  TBuilder      _) c = Ordered c
+foldPermission (MkScalarStep _  (TSum _)      _) c = Ordered c
+foldPermission (MkScalarStep _  (TProd _)     _) c = Ordered c
+foldPermission (MkScalarStep _  (TArray _ _)  _) c = Ordered c
+foldPermission (MkScalarStep _  (TLArray _ _) _) c = Ordered c
+foldPermission (MkScalarStep _  TBuffer       _) c = Ordered c
+foldPermission (MkScalarStep _  (TIORef _)    _) c = Ordered c
+foldPermission (MkScalarStep _  (TIOArray _)  _) c = Ordered c
+foldPermission (MkScalarStep _  (TClosure _)  _) c = Ordered c
+foldPermission (MkScalarStep _  (TMemo _)     _) c = Ordered c
+foldPermission (MkScalarStep _  (THolePtr _)  _) c = Ordered c
+foldPermission (MkScalarStep _  TReuseTok     _) c = Ordered c
+foldPermission (MkScalarStep _  TF8E4M3       _) c = Ordered c
+foldPermission (MkScalarStep _  TF8E5M2       _) c = Ordered c
+foldPermission (MkScalarStep _  (TPacked4 _)  _) c = Ordered c
+foldPermission (MkScalarStep _  (TVec _ _)    _) c = Ordered c
 
 public export
 acOpCode : AcOp -> Bits8
@@ -1619,15 +2026,16 @@ acOpCode AcOr  = 5
 acOpCode AcXor = 6
 
 public export
+allAcOps : List AcOp
+allAcOps = [AcAdd, AcMul, AcMin, AcMax, AcAnd, AcOr, AcXor]
+
+public export
 acOpFromCode : Bits8 -> Maybe AcOp
-acOpFromCode 0 = Just AcAdd
-acOpFromCode 1 = Just AcMul
-acOpFromCode 2 = Just AcMin
-acOpFromCode 3 = Just AcMax
-acOpFromCode 4 = Just AcAnd
-acOpFromCode 5 = Just AcOr
-acOpFromCode 6 = Just AcXor
-acOpFromCode _ = Nothing
+acOpFromCode = decodeCodeTable acOpCode allAcOps
+
+public export
+0 acOpFromCodeCanon : (b : Bits8) -> (a : AcOp) -> acOpFromCode b = Just a -> acOpCode a = b
+acOpFromCodeCanon = decodeCodeTableCanon acOpCode allAcOps
 
 public export
 Eq AcOp where
@@ -1663,18 +2071,19 @@ allocKindCode AllocBuilder       = 9
 allocKindCode AllocCaf           = 10
 
 public export
+allAllocKinds : List AllocKind
+allAllocKinds =
+  [ AllocHeapUncounted, AllocHeapObject, AllocBuffer, AllocIORef
+  , AllocArena, AllocLocal, AllocShared, AllocPeer, AllocBuilder, AllocCaf
+  ]
+
+public export
 allocKindFromCode : Bits8 -> Maybe AllocKind
-allocKindFromCode 0 = Just AllocHeapUncounted
-allocKindFromCode 1 = Just AllocHeapObject
-allocKindFromCode 2 = Just AllocBuffer
-allocKindFromCode 3 = Just AllocIORef
-allocKindFromCode 5 = Just AllocArena
-allocKindFromCode 6 = Just AllocLocal
-allocKindFromCode 7 = Just AllocShared
-allocKindFromCode 8 = Just AllocPeer
-allocKindFromCode 9 = Just AllocBuilder
-allocKindFromCode 10 = Just AllocCaf
-allocKindFromCode _ = Nothing
+allocKindFromCode = decodeCodeTable allocKindCode allAllocKinds
+
+public export
+0 allocKindFromCodeCanon : (b : Bits8) -> (a : AllocKind) -> allocKindFromCode b = Just a -> allocKindCode a = b
+allocKindFromCodeCanon = decodeCodeTableCanon allocKindCode allAllocKinds
 
 public export
 Eq AllocKind where
@@ -1700,77 +2109,212 @@ data SlotTransfer = MoveSlot | RetainSlot
 
 -- A slot cannot outlive a transient hole or reuse token. A counted array
 -- owns its elements independently of how its address is passed around.
+-- Exhaustive over all 26 `Ty` constructors so new linear capabilities can
+-- never fail open into a slot.
 public export
 slotElementOk : SlotTransfer -> Ty -> Bool
-slotElementOk _ TReuseTok = False
-slotElementOk _ (THolePtr _) = False
-slotElementOk _ (TIORef t) = slotElementOk RetainSlot t
-slotElementOk _ (TArray _ t) = slotElementOk MoveSlot t
-slotElementOk _ (TLArray _ t) = slotElementOk MoveSlot t
-slotElementOk _ (TIOArray t) = slotElementOk MoveSlot t
-slotElementOk _ (TVec lanes t) = lanes > 0 && isPrimScalarTy t
-slotElementOk mode (TProd ts) = fields ts
+slotElementOk _          TUnit         = True
+slotElementOk _          TBool         = True
+slotElementOk _          (TInt _ _)    = True
+slotElementOk _          TF64          = True
+slotElementOk _          TChar         = True
+slotElementOk _          TBig          = True
+slotElementOk _          TStr          = True
+slotElementOk MoveSlot   TBuilder      = True
+slotElementOk RetainSlot TBuilder      = False
+slotElementOk _          (TSum _)      = True
+slotElementOk mode       (TProd ts)    = fields ts
   where
     fields : List Ty -> Bool
-    fields [] = True
+    fields []          = True
     fields (t :: rest) = slotElementOk mode t && fields rest
-slotElementOk MoveSlot _ = True
-slotElementOk RetainSlot t = not (isStrictlyLinearTy t)
+slotElementOk _          (TArray _ t)  = slotElementOk MoveSlot t
+slotElementOk _          (TLArray _ t) = slotElementOk MoveSlot t
+slotElementOk _          TBuffer       = True
+slotElementOk _          (TIORef t)    = slotElementOk RetainSlot t
+slotElementOk _          (TIOArray t)  = slotElementOk MoveSlot t
+slotElementOk _          (TClosure _)  = True
+slotElementOk _          (TMemo _)     = True
+slotElementOk _          (THolePtr _)  = False
+slotElementOk _          TReuseTok     = False
+slotElementOk _          TF32          = True
+slotElementOk _          TF16          = True
+slotElementOk _          TBF16         = True
+slotElementOk _          TF8E4M3       = True
+slotElementOk _          TF8E5M2       = True
+slotElementOk _          (TPacked4 _)  = True
+slotElementOk _          (TVec lanes t) = lanes > 0 && isPrimScalarTy t
 
 -- A count alone can create only zero-initialized plain data. Handles,
 -- managed owners and transient capabilities require a real producer.
 public export
 zeroSlotTy : Ty -> Bool
-zeroSlotTy TUnit = True
-zeroSlotTy TChar = True
-zeroSlotTy TF8E4M3 = True
-zeroSlotTy TF8E5M2 = True
-zeroSlotTy (TPacked4 _) = True
-zeroSlotTy t@(TVec _ _) = slotElementOk MoveSlot t
-zeroSlotTy t = isPrimScalarTy t
+zeroSlotTy TUnit         = True
+zeroSlotTy TBool         = True
+zeroSlotTy (TInt _ _)    = True
+zeroSlotTy TF64          = True
+zeroSlotTy TChar         = True
+zeroSlotTy TBig          = False
+zeroSlotTy TStr          = False
+zeroSlotTy TBuilder      = False
+zeroSlotTy (TSum _)      = False
+zeroSlotTy (TProd _)     = False
+zeroSlotTy (TArray _ _)  = False
+zeroSlotTy (TLArray _ _) = False
+zeroSlotTy TBuffer       = False
+zeroSlotTy (TIORef _)    = False
+zeroSlotTy (TIOArray _)  = False
+zeroSlotTy (TClosure _)  = False
+zeroSlotTy (TMemo _)     = False
+zeroSlotTy (THolePtr _)  = False
+zeroSlotTy TReuseTok     = False
+zeroSlotTy TF32          = True
+zeroSlotTy TF16          = True
+zeroSlotTy TBF16         = True
+zeroSlotTy TF8E4M3       = True
+zeroSlotTy TF8E5M2       = True
+zeroSlotTy (TPacked4 _)  = True
+zeroSlotTy (TVec lanes t) = lanes > 0 && isPrimScalarTy t
 
 -- All other arrays publish only after one value per coordinate has
 -- moved into place. Mutable indexing has a single signed coordinate.
 public export
 arrayBuildOutput : Ty -> Maybe (Nat, Ty)
-arrayBuildOutput (TArray rank t) = guard (slotElementOk MoveSlot t) $> (rank, t)
-arrayBuildOutput (TIOArray t) = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput TUnit         = Nothing
+arrayBuildOutput TBool         = Nothing
+arrayBuildOutput (TInt _ _)    = Nothing
+arrayBuildOutput TF64          = Nothing
+arrayBuildOutput TChar         = Nothing
+arrayBuildOutput TBig          = Nothing
+arrayBuildOutput TStr          = Nothing
+arrayBuildOutput TBuilder      = Nothing
+arrayBuildOutput (TSum _)      = Nothing
+arrayBuildOutput (TProd _)     = Nothing
+arrayBuildOutput (TArray rk t) = guard (slotElementOk MoveSlot t) $> (rk, t)
 arrayBuildOutput (TLArray 1 t) = guard (slotElementOk MoveSlot t) $> (1, t)
-arrayBuildOutput _ = Nothing
+arrayBuildOutput (TLArray _ _) = Nothing
+arrayBuildOutput TBuffer       = Nothing
+arrayBuildOutput (TIORef _)    = Nothing
+arrayBuildOutput (TIOArray t)  = guard (slotElementOk MoveSlot t) $> (1, t)
+arrayBuildOutput (TClosure _)  = Nothing
+arrayBuildOutput (TMemo _)     = Nothing
+arrayBuildOutput (THolePtr _)  = Nothing
+arrayBuildOutput TReuseTok     = Nothing
+arrayBuildOutput TF32          = Nothing
+arrayBuildOutput TF16          = Nothing
+arrayBuildOutput TBF16         = Nothing
+arrayBuildOutput TF8E4M3       = Nothing
+arrayBuildOutput TF8E5M2       = Nothing
+arrayBuildOutput (TPacked4 _)  = Nothing
+arrayBuildOutput (TVec _ _)    = Nothing
 
 -- Derive the exact telescope from the result. The typed constructor can
 -- use it directly, without reducing the runtime equality decision on Ty.
 public export
 allocArity : AllocKind -> Nat
-allocArity kind = if kind == AllocBuilder then 0 else 1
+allocArity AllocHeapUncounted = 1
+allocArity AllocHeapObject    = 1
+allocArity AllocBuffer        = 1
+allocArity AllocIORef         = 1
+allocArity AllocArena         = 1
+allocArity AllocLocal         = 1
+allocArity AllocShared        = 1
+allocArity AllocPeer          = 1
+allocArity AllocBuilder       = 0
+allocArity AllocCaf           = 1
+
+larrayAllocKind : AllocKind -> Bool
+larrayAllocKind AllocHeapUncounted = True
+larrayAllocKind AllocHeapObject    = True
+larrayAllocKind AllocBuffer        = False
+larrayAllocKind AllocIORef         = False
+larrayAllocKind AllocArena         = True
+larrayAllocKind AllocLocal         = True
+larrayAllocKind AllocShared        = True
+larrayAllocKind AllocPeer          = True
+larrayAllocKind AllocBuilder       = False
+larrayAllocKind AllocCaf           = False
 
 public export
 allocationOperand : AllocKind -> Ty -> Maybe Ty
-allocationOperand AllocBuilder _ = Nothing
+allocationOperand kind (TLArray _ t) = guard (larrayAllocKind kind && zeroSlotTy t) $> TInt W64 Signed
 allocationOperand AllocIORef (TIORef t) = guard (slotElementOk RetainSlot t) $> t
-allocationOperand AllocCaf (TIORef t@(TSum _)) = Just t
+allocationOperand AllocCaf   (TIORef t@(TSum _)) = Just t
+allocationOperand AllocCaf   (TIORef _) = Nothing
+allocationOperand AllocHeapUncounted (TIORef _) = Nothing
+allocationOperand AllocHeapObject    (TIORef _) = Nothing
+allocationOperand AllocBuffer        (TIORef _) = Nothing
+allocationOperand AllocArena         (TIORef _) = Nothing
+allocationOperand AllocLocal         (TIORef _) = Nothing
+allocationOperand AllocShared        (TIORef _) = Nothing
+allocationOperand AllocPeer          (TIORef _) = Nothing
+allocationOperand AllocBuilder       (TIORef _) = Nothing
 allocationOperand AllocBuffer TBuffer = Just (TInt W64 Signed)
-allocationOperand AllocIORef _ = Nothing
-allocationOperand AllocCaf _ = Nothing
-allocationOperand AllocBuffer _ = Nothing
-allocationOperand _ (TLArray _ t) = guard (zeroSlotTy t) $> TInt W64 Signed
-allocationOperand _ _ = Nothing
+allocationOperand AllocHeapUncounted TBuffer = Nothing
+allocationOperand AllocHeapObject    TBuffer = Nothing
+allocationOperand AllocIORef         TBuffer = Nothing
+allocationOperand AllocArena         TBuffer = Nothing
+allocationOperand AllocLocal         TBuffer = Nothing
+allocationOperand AllocShared        TBuffer = Nothing
+allocationOperand AllocPeer          TBuffer = Nothing
+allocationOperand AllocBuilder       TBuffer = Nothing
+allocationOperand AllocCaf           TBuffer = Nothing
+allocationOperand _ TUnit         = Nothing
+allocationOperand _ TBool         = Nothing
+allocationOperand _ (TInt _ _)    = Nothing
+allocationOperand _ TF64          = Nothing
+allocationOperand _ TChar         = Nothing
+allocationOperand _ TBig          = Nothing
+allocationOperand _ TStr          = Nothing
+allocationOperand _ TBuilder      = Nothing
+allocationOperand _ (TSum _)      = Nothing
+allocationOperand _ (TProd _)     = Nothing
+allocationOperand _ (TArray _ _)  = Nothing
+allocationOperand _ (TIOArray _)  = Nothing
+allocationOperand _ (TClosure _)  = Nothing
+allocationOperand _ (TMemo _)     = Nothing
+allocationOperand _ (THolePtr _)  = Nothing
+allocationOperand _ TReuseTok     = Nothing
+allocationOperand _ TF32          = Nothing
+allocationOperand _ TF16          = Nothing
+allocationOperand _ TBF16         = Nothing
+allocationOperand _ TF8E4M3       = Nothing
+allocationOperand _ TF8E5M2       = Nothing
+allocationOperand _ (TPacked4 _)  = Nothing
+allocationOperand _ (TVec _ _)    = Nothing
 
 public export
 allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
-allocationInputs kind ty = if kind == AllocBuilder then guard (ty == TBuilder) $> []
-                           else map (\t => [t]) (allocationOperand kind ty)
+allocationInputs AllocHeapUncounted ty = map (\t => [t]) (allocationOperand AllocHeapUncounted ty)
+allocationInputs AllocHeapObject    ty = map (\t => [t]) (allocationOperand AllocHeapObject ty)
+allocationInputs AllocBuffer        ty = map (\t => [t]) (allocationOperand AllocBuffer ty)
+allocationInputs AllocIORef         ty = map (\t => [t]) (allocationOperand AllocIORef ty)
+allocationInputs AllocArena         ty = map (\t => [t]) (allocationOperand AllocArena ty)
+allocationInputs AllocLocal         ty = map (\t => [t]) (allocationOperand AllocLocal ty)
+allocationInputs AllocShared        ty = map (\t => [t]) (allocationOperand AllocShared ty)
+allocationInputs AllocPeer          ty = map (\t => [t]) (allocationOperand AllocPeer ty)
+allocationInputs AllocBuilder       ty = guard (ty == TBuilder) $> []
+allocationInputs AllocCaf           ty = map (\t => [t]) (allocationOperand AllocCaf ty)
+
+0 optSingletonWidth : (m : Maybe Ty) -> map (\t => [t]) m = Just ts -> 1 = length ts
+optSingletonWidth (Just _) Refl = Refl
+optSingletonWidth Nothing  Refl impossible
 
 public export
 0 allocationWidth : (kind : AllocKind) -> (ty : Ty) -> allocationInputs kind ty = Just ts ->
                     allocArity kind = length ts
-allocationWidth kind ty ok with (kind == AllocBuilder)
-  _ | True with (ty == TBuilder)
-    _ | True = case ok of Refl => Refl
-    _ | False = case ok of Refl impossible
-  _ | False with (allocationOperand kind ty)
-    _ | Just _ = case ok of Refl => Refl
-    _ | Nothing = case ok of Refl impossible
+allocationWidth AllocHeapUncounted ty ok = optSingletonWidth (allocationOperand AllocHeapUncounted ty) ok
+allocationWidth AllocHeapObject    ty ok = optSingletonWidth (allocationOperand AllocHeapObject ty) ok
+allocationWidth AllocBuffer        ty ok = optSingletonWidth (allocationOperand AllocBuffer ty) ok
+allocationWidth AllocIORef         ty ok = optSingletonWidth (allocationOperand AllocIORef ty) ok
+allocationWidth AllocArena         ty ok = optSingletonWidth (allocationOperand AllocArena ty) ok
+allocationWidth AllocLocal         ty ok = optSingletonWidth (allocationOperand AllocLocal ty) ok
+allocationWidth AllocShared        ty ok = optSingletonWidth (allocationOperand AllocShared ty) ok
+allocationWidth AllocPeer          ty ok = optSingletonWidth (allocationOperand AllocPeer ty) ok
+allocationWidth AllocBuilder       ty ok with (ty == TBuilder)
+  _ | True  = case ok of Refl => Refl
+  _ | False = case ok of Refl impossible
+allocationWidth AllocCaf           ty ok = optSingletonWidth (allocationOperand AllocCaf ty) ok
 
 public export
 allocTypesOk : AllocKind -> List Ty -> Ty -> Bool
@@ -1791,13 +2335,16 @@ shuffleModeCode ShflIdx       = 3
 shuffleModeCode ShflBroadcast = 4
 
 public export
+allShuffleModes : List ShuffleMode
+allShuffleModes = [ShflXor, ShflDown, ShflUp, ShflIdx, ShflBroadcast]
+
+public export
 shuffleModeFromCode : Bits8 -> Maybe ShuffleMode
-shuffleModeFromCode 0 = Just ShflXor
-shuffleModeFromCode 1 = Just ShflDown
-shuffleModeFromCode 2 = Just ShflUp
-shuffleModeFromCode 3 = Just ShflIdx
-shuffleModeFromCode 4 = Just ShflBroadcast
-shuffleModeFromCode _ = Nothing
+shuffleModeFromCode = decodeCodeTable shuffleModeCode allShuffleModes
+
+public export
+0 shuffleModeFromCodeCanon : (b : Bits8) -> (m : ShuffleMode) -> shuffleModeFromCode b = Just m -> shuffleModeCode m = b
+shuffleModeFromCodeCanon = decodeCodeTableCanon shuffleModeCode allShuffleModes
 
 public export
 Eq ShuffleMode where
@@ -1825,11 +2372,16 @@ cacheHintCode CacheStreaming = 1
 cacheHintCode CachePersist   = 2
 
 public export
+allCacheHints : List CacheHint
+allCacheHints = [CacheDefault, CacheStreaming, CachePersist]
+
+public export
 cacheHintFromCode : Bits8 -> Maybe CacheHint
-cacheHintFromCode 0 = Just CacheDefault
-cacheHintFromCode 1 = Just CacheStreaming
-cacheHintFromCode 2 = Just CachePersist
-cacheHintFromCode _ = Nothing
+cacheHintFromCode = decodeCodeTable cacheHintCode allCacheHints
+
+public export
+0 cacheHintFromCodeCanon : (b : Bits8) -> (c : CacheHint) -> cacheHintFromCode b = Just c -> cacheHintCode c = b
+cacheHintFromCodeCanon = decodeCodeTableCanon cacheHintCode allCacheHints
 
 public export
 Eq CacheHint where
@@ -1857,13 +2409,16 @@ memScopeCode ScopeDevice = 3
 memScopeCode ScopeSystem = 4
 
 public export
+allMemScopes : List MemScope
+allMemScopes = [ScopeThread, ScopeWarp, ScopeCta, ScopeDevice, ScopeSystem]
+
+public export
 memScopeFromCode : Bits8 -> Maybe MemScope
-memScopeFromCode 0 = Just ScopeThread
-memScopeFromCode 1 = Just ScopeWarp
-memScopeFromCode 2 = Just ScopeCta
-memScopeFromCode 3 = Just ScopeDevice
-memScopeFromCode 4 = Just ScopeSystem
-memScopeFromCode _ = Nothing
+memScopeFromCode = decodeCodeTable memScopeCode allMemScopes
+
+public export
+0 memScopeFromCodeCanon : (b : Bits8) -> (s : MemScope) -> memScopeFromCode b = Just s -> memScopeCode s = b
+memScopeFromCodeCanon = decodeCodeTableCanon memScopeCode allMemScopes
 
 public export
 Eq MemScope where
@@ -1884,9 +2439,32 @@ Show MemScope where
 -- The immutable extent precedes the payload on these mutable objects.
 public export
 hasStoredExtent : Ty -> Bool
-hasStoredExtent TBuffer = True
-hasStoredExtent (TIOArray _) = True
-hasStoredExtent _ = False
+hasStoredExtent TUnit         = False
+hasStoredExtent TBool         = False
+hasStoredExtent (TInt _ _)    = False
+hasStoredExtent TF64          = False
+hasStoredExtent TChar         = False
+hasStoredExtent TBig          = False
+hasStoredExtent TStr          = False
+hasStoredExtent TBuilder      = False
+hasStoredExtent (TSum _)      = False
+hasStoredExtent (TProd _)     = False
+hasStoredExtent (TArray _ _)  = False
+hasStoredExtent (TLArray _ _) = False
+hasStoredExtent TBuffer       = True
+hasStoredExtent (TIORef _)    = False
+hasStoredExtent (TIOArray _)  = True
+hasStoredExtent (TClosure _)  = False
+hasStoredExtent (TMemo _)     = False
+hasStoredExtent (THolePtr _)  = False
+hasStoredExtent TReuseTok     = False
+hasStoredExtent TF32          = False
+hasStoredExtent TF16          = False
+hasStoredExtent TBF16         = False
+hasStoredExtent TF8E4M3       = False
+hasStoredExtent TF8E5M2       = False
+hasStoredExtent (TPacked4 _)  = False
+hasStoredExtent (TVec _ _)    = False
 
 -- The address determines whether an index is present and what it counts.
 -- Byte offsets have no element alignment, even for a word-sized primitive.
@@ -1924,20 +2502,30 @@ decodeSlotAccess op result args = case args of
   (TLArray 1 t, buf) :: (TInt W64 Signed, i) :: rest => typed (LinearSlot buf i) t rest
   (TIOArray t, buf) :: (TInt W64 Signed, i) :: rest => typed (IOSlot buf i) t rest
   [(t, buf)] => case op of
-    ReadCell => guard (hasStoredExtent t && result == TInt W64 Signed) $> Access (ExtentOf buf) result ReadCell
-    _ => Nothing
-  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case (op, rest) of
-    (ReadCell, []) => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
-    (WriteCell (), [(t, v)]) => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
-    _ => Nothing
+    ReadCell           => guard (hasStoredExtent t && result == TInt W64 Signed) $> Access (ExtentOf buf) result ReadCell
+    WriteCell ()       => Nothing
+    ExchangeCell _ _ () => Nothing
+  (TBuffer, buf) :: (TInt W64 Signed, i) :: rest => case op of
+    ReadCell => case rest of
+      [] => guard (isPrimScalarTy result) $> Access (ByteOffset buf i) result ReadCell
+      _  => Nothing
+    WriteCell () => case rest of
+      [(t, v)] => guard (result == TUnit && isPrimScalarTy t) $> Access (ByteOffset buf i) t (WriteCell v)
+      _        => Nothing
+    ExchangeCell _ _ () => Nothing
   _ => Nothing
   where
     typed : BufferAddress a -> Ty -> List (Ty, a) -> Maybe (BufferAccess a)
-    typed loc t rest = case (op, rest) of
-      (ReadCell, []) => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
-      (WriteCell (), [(u, v)]) => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
-      (ExchangeCell sc ch (), [(u, v)]) => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
-      _ => Nothing
+    typed loc t rest = case op of
+      ReadCell => case rest of
+        [] => guard (result == t && slotElementOk RetainSlot t) $> Access loc t ReadCell
+        _  => Nothing
+      WriteCell () => case rest of
+        [(u, v)] => guard (result == TUnit && u == t && slotElementOk RetainSlot t) $> Access loc t (WriteCell v)
+        _        => Nothing
+      ExchangeCell sc ch () => case rest of
+        [(u, v)] => guard (result == t && u == t && slotElementOk MoveSlot t) $> Access loc t (ExchangeCell sc ch v)
+        _        => Nothing
 
 public export
 0 slotSignature : BufferAction () -> Ty -> List Ty -> Bool
@@ -1946,8 +2534,8 @@ slotSignature op result args = maybe False (const True) (decodeSlotAccess op res
 -- A closed suspension may still allocate a fresh memo on each execution.
 public export
 memoCapturesOk : Bool -> List Ty -> Bool
-memoCapturesOk True ts = null ts
-memoCapturesOk False _ = True
+memoCapturesOk True  ts = null ts
+memoCapturesOk False _  = True
 
 public export
 data DropKind
@@ -1962,13 +2550,16 @@ dropKindCode DropToken      = 3
 dropKindCode DropMaybeToken = 4
 
 public export
+allDropKinds : List DropKind
+allDropKinds = [DropFull, DropUniqueDeep, DropUnshare, DropToken, DropMaybeToken]
+
+public export
 dropKindFromCode : Bits8 -> Maybe DropKind
-dropKindFromCode 0 = Just DropFull
-dropKindFromCode 1 = Just DropUniqueDeep
-dropKindFromCode 2 = Just DropUnshare
-dropKindFromCode 3 = Just DropToken
-dropKindFromCode 4 = Just DropMaybeToken
-dropKindFromCode _ = Nothing
+dropKindFromCode = decodeCodeTable dropKindCode allDropKinds
+
+public export
+0 dropKindFromCodeCanon : (b : Bits8) -> (d : DropKind) -> dropKindFromCode b = Just d -> dropKindCode d = b
+dropKindFromCodeCanon = decodeCodeTableCanon dropKindCode allDropKinds
 
 public export
 Eq DropKind where
@@ -1982,14 +2573,40 @@ dropKindName DropUnshare    = "unshare"
 dropKindName DropToken      = "token"
 dropKindName DropMaybeToken = "maybe_token"
 
+||| Strictly typed input relation for `OpDrop` (token drops accept only `TReuseTok`).
 public export
-dropInputError : DropKind -> List Ty -> Maybe String
-dropInputError DropToken [TReuseTok] = Nothing
-dropInputError DropMaybeToken [TReuseTok] = Nothing
-dropInputError DropToken _ = Just "drop.token expects reuse_tok"
-dropInputError DropMaybeToken _ = Just "drop.maybe_token expects reuse_tok"
-dropInputError _ [_] = Nothing
-dropInputError _ _ = Just "drop expects 1 arg"
+data DropTyping : DropKind -> List Ty -> Type where
+  DTFull       : DropTyping DropFull       [t]
+  DTUniqueDeep : DropTyping DropUniqueDeep [t]
+  DTUnshare    : DropTyping DropUnshare    [t]
+  DTToken      : DropTyping DropToken      [TReuseTok]
+  DTMaybeToken : DropTyping DropMaybeToken [TReuseTok]
+
+public export
+decideDropTyping : (dk : DropKind) -> (ts : List Ty) -> Maybe (DropTyping dk ts)
+decideDropTyping DropFull ts = case ts of
+  [_] => Just DTFull
+  _   => Nothing
+decideDropTyping DropUniqueDeep ts = case ts of
+  [_] => Just DTUniqueDeep
+  _   => Nothing
+decideDropTyping DropUnshare ts = case ts of
+  [_] => Just DTUnshare
+  _   => Nothing
+decideDropTyping DropToken ts = case ts of
+  [t] => case decEqTy t TReuseTok of
+    Yes Refl => Just DTToken
+    No  _    => Nothing
+  _   => Nothing
+decideDropTyping DropMaybeToken ts = case ts of
+  [t] => case decEqTy t TReuseTok of
+    Yes Refl => Just DTMaybeToken
+    No  _    => Nothing
+  _   => Nothing
+
+public export
+dropTypesOk : DropKind -> List Ty -> Bool
+dropTypesOk dk ts = isJust (decideDropTyping dk ts)
 
 ||| Linear TRMC destination hole sub-operations (eliminating `CHole`,
 ||| `FieldHoleAddr`, and dummy index 0 on `Load`/`Store`).
@@ -2002,11 +2619,22 @@ data HoleKind
 
 public export
 Eq HoleKind where
-  HoleRoot      == HoleRoot      = True
-  HoleField i   == HoleField j   = i == j
-  HoleFill      == HoleFill      = True
-  HoleTake      == HoleTake      = True
-  _             == _             = False
+  HoleRoot    == HoleRoot    = True
+  HoleRoot    == HoleField _ = False
+  HoleRoot    == HoleFill    = False
+  HoleRoot    == HoleTake    = False
+  HoleField _ == HoleRoot    = False
+  HoleField i == HoleField j = i == j
+  HoleField _ == HoleFill    = False
+  HoleField _ == HoleTake    = False
+  HoleFill    == HoleRoot    = False
+  HoleFill    == HoleField _ = False
+  HoleFill    == HoleFill    = True
+  HoleFill    == HoleTake    = False
+  HoleTake    == HoleRoot    = False
+  HoleTake    == HoleField _ = False
+  HoleTake    == HoleFill    = False
+  HoleTake    == HoleTake    = True
 
 public export
 holeKindName : HoleKind -> String
@@ -2028,13 +2656,16 @@ frameKindCode FrameFieldLoad  = 3
 frameKindCode FrameFieldStore = 4
 
 public export
+allFrameKinds : List FrameKind
+allFrameKinds = [FramePush, FrameTop, FramePop, FrameFieldLoad, FrameFieldStore]
+
+public export
 frameKindFromCode : Bits8 -> Maybe FrameKind
-frameKindFromCode 0 = Just FramePush
-frameKindFromCode 1 = Just FrameTop
-frameKindFromCode 2 = Just FramePop
-frameKindFromCode 3 = Just FrameFieldLoad
-frameKindFromCode 4 = Just FrameFieldStore
-frameKindFromCode _ = Nothing
+frameKindFromCode = decodeCodeTable frameKindCode allFrameKinds
+
+public export
+0 frameKindFromCodeCanon : (b : Bits8) -> (f : FrameKind) -> frameKindFromCode b = Just f -> frameKindCode f = b
+frameKindFromCodeCanon = decodeCodeTableCanon frameKindCode allFrameKinds
 
 public export
 Eq FrameKind where
@@ -2052,9 +2683,11 @@ frameKindName FrameFieldStore = "fstore"
 -- per consumer, keeping the checked address separate from the payload.
 public export
 frameArity : FrameKind -> Nat
-frameArity FrameFieldLoad = 1
+frameArity FramePush       = 0
+frameArity FrameTop        = 0
+frameArity FramePop        = 0
+frameArity FrameFieldLoad  = 1
 frameArity FrameFieldStore = 2
-frameArity _ = 0
 
 public export
 data FrameAccess : Type -> (a : Type) -> (0 kind : FrameKind) -> (0 xs : List a) -> Type where
@@ -2068,16 +2701,21 @@ public export
 frameAccess : (a -> Maybe p) -> (kind : FrameKind) -> Nat -> Ty -> (xs : List a) ->
               Maybe (FrameAccess p a kind xs)
 frameAccess _ FramePush n (TInt W64 Signed) [] = Just (FrameEnter n)
+frameAccess _ FramePush _ _ _ = Nothing
 frameAccess _ FrameTop 0 (TInt W64 Signed) [] = Just FrameCursor
+frameAccess _ FrameTop _ _ _ = Nothing
 frameAccess _ FramePop n TUnit [] = Just (FrameLeave n)
+frameAccess _ FramePop _ _ _ = Nothing
 frameAccess addr FrameFieldLoad off _ [b] = map (\p => FrameRead p off) (addr b)
+frameAccess _ FrameFieldLoad _ _ _ = Nothing
 frameAccess addr FrameFieldStore off TUnit [b, v] = map (\p => FrameWrite p off v) (addr b)
-frameAccess _ _ _ _ _ = Nothing
+frameAccess _ FrameFieldStore _ _ _ = Nothing
 
 public export
 frameAddress : Ty -> Maybe ()
-frameAddress (TInt W64 Signed) = Just ()
-frameAddress _ = Nothing
+frameAddress ty = case decEqTy ty (TInt W64 Signed) of
+  Yes _ => Just ()
+  No  _ => Nothing
 
 public export
 frameSignature : FrameKind -> Nat -> Ty -> List Ty -> Bool
@@ -2086,10 +2724,10 @@ frameSignature kind off result operands = isJust (frameAccess frameAddress kind 
 public export
 0 frameArityOf : (access : Maybe (FrameAccess p a kind xs)) -> isJust access = True ->
                  frameArity kind = length xs
-frameArityOf (Just (FrameEnter _)) _ = Refl
-frameArityOf (Just FrameCursor) _ = Refl
-frameArityOf (Just (FrameLeave _)) _ = Refl
-frameArityOf (Just (FrameRead _ _)) _ = Refl
+frameArityOf (Just (FrameEnter _))    _ = Refl
+frameArityOf (Just FrameCursor)       _ = Refl
+frameArityOf (Just (FrameLeave _))    _ = Refl
+frameArityOf (Just (FrameRead _ _))   _ = Refl
 frameArityOf (Just (FrameWrite _ _ _)) _ = Refl
 frameArityOf Nothing Refl impossible
 
@@ -2113,18 +2751,19 @@ rgnKindCode RgnReduceBody = 8
 rgnKindCode RgnUpdateBody = 9
 
 public export
+allRegionKinds : List RegionKind
+allRegionKinds =
+  [ RgnFnBody, RgnJoin, RgnLoop, RgnSwitchArm, RgnLambda
+  , RgnMemo, RgnArrayBody, RgnRangeBody, RgnReduceBody, RgnUpdateBody
+  ]
+
+public export
 rgnKindFromCode : Bits8 -> Maybe RegionKind
-rgnKindFromCode 0  = Just RgnFnBody
-rgnKindFromCode 1  = Just RgnJoin
-rgnKindFromCode 2  = Just RgnLoop
-rgnKindFromCode 3  = Just RgnSwitchArm
-rgnKindFromCode 4  = Just RgnLambda
-rgnKindFromCode 5  = Just RgnMemo
-rgnKindFromCode 6  = Just RgnArrayBody
-rgnKindFromCode 7  = Just RgnRangeBody
-rgnKindFromCode 8  = Just RgnReduceBody
-rgnKindFromCode 9  = Just RgnUpdateBody
-rgnKindFromCode _  = Nothing
+rgnKindFromCode = decodeCodeTable rgnKindCode allRegionKinds
+
+public export
+0 rgnKindFromCodeCanon : (b : Bits8) -> (r : RegionKind) -> rgnKindFromCode b = Just r -> rgnKindCode r = b
+rgnKindFromCodeCanon = decodeCodeTableCanon rgnKindCode allRegionKinds
 
 public export
 Eq RegionKind where
@@ -2143,7 +2782,7 @@ rgnKindName RgnRangeBody  = "range"
 rgnKindName RgnReduceBody = "reduce"
 rgnKindName RgnUpdateBody = "upd"
 
--- Monotonic compilation pipeline phases
+-- Monotonic compilation pipeline phases with inductive ordering
 
 public export
 data Phase
@@ -2155,136 +2794,383 @@ data Phase
   | PhPostFrames
 
 public export
-phaseOrd : Phase -> Nat
-phaseOrd PhPreDefunc  = 0
-phaseOrd PhPostDefunc = 1
-phaseOrd PhPostArrays = 2
-phaseOrd PhPostMemory = 3
-phaseOrd PhPostTRMC   = 4
-phaseOrd PhPostFrames = 5
+phaseCode : Phase -> Bits8
+phaseCode PhPreDefunc  = 0
+phaseCode PhPostDefunc = 1
+phaseCode PhPostArrays = 2
+phaseCode PhPostMemory = 3
+phaseCode PhPostTRMC   = 4
+phaseCode PhPostFrames = 5
 
 public export
 Eq Phase where
-  a == b = phaseOrd a == phaseOrd b
+  a == b = phaseCode a == phaseCode b
 
 public export
-opMinPhase : Op -> Phase
-opMinPhase OpDup      = PhPostMemory
-opMinPhase OpDrop     = PhPostMemory
-opMinPhase OpIsUnique = PhPostMemory
-opMinPhase OpReset    = PhPostMemory
-opMinPhase OpReuse    = PhPostMemory
-opMinPhase OpHole     = PhPostTRMC
-opMinPhase OpFrameOp  = PhPostFrames
-opMinPhase _          = PhPreDefunc
+data PhaseStep : Phase -> Phase -> Type where
+  StepDefunc : PhaseStep PhPreDefunc  PhPostDefunc
+  StepArrays : PhaseStep PhPostDefunc PhPostArrays
+  StepMemory : PhaseStep PhPostArrays PhPostMemory
+  StepTRMC   : PhaseStep PhPostMemory PhPostTRMC
+  StepFrames : PhaseStep PhPostTRMC   PhPostFrames
 
 public export
-opMaxPhase : Op -> Phase
-opMaxPhase OpLambda     = PhPreDefunc
-opMaxPhase OpApply      = PhPreDefunc
-opMaxPhase OpMemoDelay  = PhPostArrays
-opMaxPhase OpMemoForce  = PhPostArrays
-opMaxPhase _            = PhPostFrames
+data PhaseLe : Phase -> Phase -> Type where
+  PhRefl : PhaseLe p p
+  PhStep : PhaseStep a b -> PhaseLe b c -> PhaseLe a c
 
 public export
-allowedInPhase : Phase -> Op -> Bool
-allowedInPhase ph o =
-  phaseOrd (opMinPhase o) <= phaseOrd ph && phaseOrd ph <= phaseOrd (opMaxPhase o)
+phaseLeTrans : PhaseLe a b -> PhaseLe b c -> PhaseLe a c
+phaseLeTrans PhRefl        bc = bc
+phaseLeTrans (PhStep s ab) bc = PhStep s (phaseLeTrans ab bc)
 
--- Zero-exception structural roles & side-effect classification
+public export
+decidePhaseLe : (a, b : Phase) -> Maybe (PhaseLe a b)
+decidePhaseLe PhPreDefunc  PhPreDefunc  = Just PhRefl
+decidePhaseLe PhPreDefunc  PhPostDefunc = Just (PhStep StepDefunc PhRefl)
+decidePhaseLe PhPreDefunc  PhPostArrays = Just (PhStep StepDefunc (PhStep StepArrays PhRefl))
+decidePhaseLe PhPreDefunc  PhPostMemory = Just (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory PhRefl)))
+decidePhaseLe PhPreDefunc  PhPostTRMC   = Just (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC PhRefl))))
+decidePhaseLe PhPreDefunc  PhPostFrames = Just (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl)))))
+decidePhaseLe PhPostDefunc PhPreDefunc  = Nothing
+decidePhaseLe PhPostDefunc PhPostDefunc = Just PhRefl
+decidePhaseLe PhPostDefunc PhPostArrays = Just (PhStep StepArrays PhRefl)
+decidePhaseLe PhPostDefunc PhPostMemory = Just (PhStep StepArrays (PhStep StepMemory PhRefl))
+decidePhaseLe PhPostDefunc PhPostTRMC   = Just (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC PhRefl)))
+decidePhaseLe PhPostDefunc PhPostFrames = Just (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl))))
+decidePhaseLe PhPostArrays PhPreDefunc  = Nothing
+decidePhaseLe PhPostArrays PhPostDefunc = Nothing
+decidePhaseLe PhPostArrays PhPostArrays = Just PhRefl
+decidePhaseLe PhPostArrays PhPostMemory = Just (PhStep StepMemory PhRefl)
+decidePhaseLe PhPostArrays PhPostTRMC   = Just (PhStep StepMemory (PhStep StepTRMC PhRefl))
+decidePhaseLe PhPostArrays PhPostFrames = Just (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl)))
+decidePhaseLe PhPostMemory PhPreDefunc  = Nothing
+decidePhaseLe PhPostMemory PhPostDefunc = Nothing
+decidePhaseLe PhPostMemory PhPostArrays = Nothing
+decidePhaseLe PhPostMemory PhPostMemory = Just PhRefl
+decidePhaseLe PhPostMemory PhPostTRMC   = Just (PhStep StepTRMC PhRefl)
+decidePhaseLe PhPostMemory PhPostFrames = Just (PhStep StepTRMC (PhStep StepFrames PhRefl))
+decidePhaseLe PhPostTRMC   PhPreDefunc  = Nothing
+decidePhaseLe PhPostTRMC   PhPostDefunc = Nothing
+decidePhaseLe PhPostTRMC   PhPostArrays = Nothing
+decidePhaseLe PhPostTRMC   PhPostMemory = Nothing
+decidePhaseLe PhPostTRMC   PhPostTRMC   = Just PhRefl
+decidePhaseLe PhPostTRMC   PhPostFrames = Just (PhStep StepFrames PhRefl)
+decidePhaseLe PhPostFrames PhPreDefunc  = Nothing
+decidePhaseLe PhPostFrames PhPostDefunc = Nothing
+decidePhaseLe PhPostFrames PhPostArrays = Nothing
+decidePhaseLe PhPostFrames PhPostMemory = Nothing
+decidePhaseLe PhPostFrames PhPostTRMC   = Nothing
+decidePhaseLe PhPostFrames PhPostFrames = Just PhRefl
+
+||| Non-empty phase window `[minPh, maxPh]` with ordering proved by construction.
+public export
+record PhaseWindow where
+  constructor MkPhaseWindow
+  minPh   : Phase
+  maxPh   : Phase
+  0 valid : PhaseLe minPh maxPh
+
+public export
+winAll : PhaseWindow
+winAll = MkPhaseWindow PhPreDefunc PhPostFrames
+  (PhStep StepDefunc (PhStep StepArrays (PhStep StepMemory (PhStep StepTRMC (PhStep StepFrames PhRefl)))))
+
+public export
+winPreDefunc : PhaseWindow
+winPreDefunc = MkPhaseWindow PhPreDefunc PhPreDefunc PhRefl
+
+public export
+winPreMemory : PhaseWindow
+winPreMemory = MkPhaseWindow PhPreDefunc PhPostArrays (PhStep StepDefunc (PhStep StepArrays PhRefl))
+
+public export
+winPostMemory : PhaseWindow
+winPostMemory = MkPhaseWindow PhPostMemory PhPostFrames (PhStep StepTRMC (PhStep StepFrames PhRefl))
+
+public export
+winPostTRMC : PhaseWindow
+winPostTRMC = MkPhaseWindow PhPostTRMC PhPostFrames (PhStep StepFrames PhRefl)
+
+public export
+winPostFrames : PhaseWindow
+winPostFrames = MkPhaseWindow PhPostFrames PhPostFrames PhRefl
+
+||| Earliest pipeline phase admitting each `AllocKind` (`AllocCaf` starts at `PhPostArrays`).
+public export
+allocMinPhase : AllocKind -> Phase
+allocMinPhase AllocHeapUncounted = PhPreDefunc
+allocMinPhase AllocHeapObject    = PhPreDefunc
+allocMinPhase AllocBuffer        = PhPreDefunc
+allocMinPhase AllocIORef         = PhPreDefunc
+allocMinPhase AllocArena         = PhPreDefunc
+allocMinPhase AllocLocal         = PhPreDefunc
+allocMinPhase AllocShared        = PhPreDefunc
+allocMinPhase AllocPeer          = PhPreDefunc
+allocMinPhase AllocBuilder       = PhPreDefunc
+allocMinPhase AllocCaf           = PhPostArrays
+
+-- Unified zero-wildcard OpSpec: role, memory class, phase window, intrinsic effect upper bound
 
 public export
 data OpRole = RolePure | RoleStmt | RoleTerm
 
 public export
-Eq OpRole where
-  RolePure  == RolePure  = True
-  RoleStmt  == RoleStmt  = True
-  RoleTerm  == RoleTerm  = True
-  _         == _         = False
+opRoleCode : OpRole -> Bits8
+opRoleCode RolePure = 0
+opRoleCode RoleStmt = 1
+opRoleCode RoleTerm = 2
 
-||| Exact structural role of each op.
-||| RolePure families have scalar recipes. Eligibility also depends on
-||| the result type and on established demands at the actual use.
+public export
+Eq OpRole where
+  a == b = opRoleCode a == opRoleCode b
+
+||| Closed memory-effect classification for every opcode.
+||| Makes illegal combinations unrepresentable: every write invalidates cached
+||| heap reads, every memory effect implies `memMayHaveEffect = True`, and
+||| `RolePure` ops are constrained to `MemPure` in `OpSpec`.
+public export
+data MemEffectClass
+  = MemPure
+  | MemEffectOnly
+  | MemAlloc
+  | MemAllocBarrier
+  | MemBarrier
+  | MemReadMut
+  | MemWrite
+  | MemReadWrite
+  | MemAllocWrite
+  | MemFull
+
+public export
+memAllocates : MemEffectClass -> Bool
+memAllocates MemPure         = False
+memAllocates MemEffectOnly   = False
+memAllocates MemAlloc        = True
+memAllocates MemAllocBarrier = True
+memAllocates MemBarrier      = False
+memAllocates MemReadMut      = False
+memAllocates MemWrite        = False
+memAllocates MemReadWrite    = False
+memAllocates MemAllocWrite   = True
+memAllocates MemFull         = True
+
+public export
+memReadsMutable : MemEffectClass -> Bool
+memReadsMutable MemPure         = False
+memReadsMutable MemEffectOnly   = False
+memReadsMutable MemAlloc        = False
+memReadsMutable MemAllocBarrier = False
+memReadsMutable MemBarrier      = False
+memReadsMutable MemReadMut      = True
+memReadsMutable MemWrite        = False
+memReadsMutable MemReadWrite    = True
+memReadsMutable MemAllocWrite   = False
+memReadsMutable MemFull         = True
+
+public export
+memWritesMemory : MemEffectClass -> Bool
+memWritesMemory MemPure         = False
+memWritesMemory MemEffectOnly   = False
+memWritesMemory MemAlloc        = False
+memWritesMemory MemAllocBarrier = False
+memWritesMemory MemBarrier      = False
+memWritesMemory MemReadMut      = False
+memWritesMemory MemWrite        = True
+memWritesMemory MemReadWrite    = True
+memWritesMemory MemAllocWrite   = True
+memWritesMemory MemFull         = True
+
+public export
+memInvalidatesHeapReads : MemEffectClass -> Bool
+memInvalidatesHeapReads MemPure         = False
+memInvalidatesHeapReads MemEffectOnly   = False
+memInvalidatesHeapReads MemAlloc        = False
+memInvalidatesHeapReads MemAllocBarrier = True
+memInvalidatesHeapReads MemBarrier      = True
+memInvalidatesHeapReads MemReadMut      = False
+memInvalidatesHeapReads MemWrite        = True
+memInvalidatesHeapReads MemReadWrite    = True
+memInvalidatesHeapReads MemAllocWrite   = True
+memInvalidatesHeapReads MemFull         = True
+
+public export
+memMayHaveEffect : MemEffectClass -> Bool
+memMayHaveEffect MemPure         = False
+memMayHaveEffect MemEffectOnly   = True
+memMayHaveEffect MemAlloc        = True
+memMayHaveEffect MemAllocBarrier = True
+memMayHaveEffect MemBarrier      = True
+memMayHaveEffect MemReadMut      = True
+memMayHaveEffect MemWrite        = True
+memMayHaveEffect MemReadWrite    = True
+memMayHaveEffect MemAllocWrite   = True
+memMayHaveEffect MemFull         = True
+
+public export
+0 memWritesImpliesInvalidates : (m : MemEffectClass) -> memWritesMemory m = True -> memInvalidatesHeapReads m = True
+memWritesImpliesInvalidates MemPure         p = absurd p
+memWritesImpliesInvalidates MemEffectOnly   p = absurd p
+memWritesImpliesInvalidates MemAlloc        p = absurd p
+memWritesImpliesInvalidates MemAllocBarrier p = absurd p
+memWritesImpliesInvalidates MemBarrier      p = absurd p
+memWritesImpliesInvalidates MemReadMut      p = absurd p
+memWritesImpliesInvalidates MemWrite        _ = Refl
+memWritesImpliesInvalidates MemReadWrite    _ = Refl
+memWritesImpliesInvalidates MemAllocWrite   _ = Refl
+memWritesImpliesInvalidates MemFull         _ = Refl
+
+||| Single authoritative specification record per opcode.
+||| `roleConsistent` makes a side-effectful or memory-touching `RolePure` op unrepresentable.
+||| `effConsistent` makes a non-eliminable effect with `memMayHaveEffect = False` unrepresentable.
+public export
+record OpSpec where
+  constructor MkOpSpec
+  role             : OpRole
+  mem              : MemEffectClass
+  window           : PhaseWindow
+  intrinsicEff     : Effects
+  0 roleConsistent : role = RolePure -> (mem = MemPure, intrinsicEff = UOp.Effects.pureEff)
+  0 effConsistent  : canEliminate intrinsicEff = False -> memMayHaveEffect mem = True
+
+0 effImpOk : (e : Effects) -> (mc : MemEffectClass) ->
+             boolImplies (not (canEliminate e)) (memMayHaveEffect mc) = True ->
+             canEliminate e = False -> memMayHaveEffect mc = True
+effImpOk e mc p h with (canEliminate e)
+  _ | False = p
+  _ | True  = absurd h
+
+public export
+pureOpSpec : PhaseWindow -> OpSpec
+pureOpSpec w = MkOpSpec RolePure MemPure w pureEff (\_ => (Refl, Refl)) (\case Refl impossible)
+
+public export
+stmtOpSpec : (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) ->
+             {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
+stmtOpSpec m w eff = MkOpSpec RoleStmt m w eff (\case Refl impossible) (effImpOk eff m ok)
+
+public export
+termOpSpec : (m : MemEffectClass) -> PhaseWindow -> (eff : Effects) ->
+             {auto 0 ok : boolImplies (not (canEliminate eff)) (memMayHaveEffect m) = True} -> OpSpec
+termOpSpec m w eff = MkOpSpec RoleTerm m w eff (\case Refl impossible) (effImpOk eff m ok)
+
+||| Exhaustive 38-row opcode specification table (zero wildcards).
+public export
+opSpec : Op -> OpSpec
+-- Group 1: Values & Pure Scalar (4)
+opSpec OpConst       = pureOpSpec winAll
+opSpec OpAlu         = pureOpSpec winAll
+opSpec OpCast        = pureOpSpec winAll
+opSpec OpWhere       = pureOpSpec winAll
+-- Group 2: Structured Regions, Control & Guards (7)
+opSpec OpJump        = termOpSpec MemEffectOnly   winAll        pureEff
+opSpec OpSwitch      = termOpSpec MemEffectOnly   winAll        pureEff
+opSpec OpReturn      = termOpSpec MemEffectOnly   winAll        pureEff
+opSpec OpCall        = stmtOpSpec MemFull         winAll        allEffects
+opSpec OpTailCall    = termOpSpec MemFull         winAll        allEffects
+opSpec OpGuard       = stmtOpSpec MemEffectOnly   winAll        effCrash
+opSpec OpCrash       = termOpSpec MemEffectOnly   winAll        effCrash
+-- Group 3: ADTs, Closures & Suspensions (7)
+opSpec OpCon         = stmtOpSpec MemAlloc        winAll        pureEff
+opSpec OpField       = stmtOpSpec MemPure         winAll        pureEff
+opSpec OpTag         = stmtOpSpec MemPure         winAll        pureEff
+opSpec OpLambda      = stmtOpSpec MemAlloc        winPreDefunc  pureEff
+opSpec OpApply       = stmtOpSpec MemFull         winPreDefunc  allEffects
+opSpec OpMemoDelay   = stmtOpSpec MemAlloc        winPreMemory  pureEff
+opSpec OpMemoForce   = stmtOpSpec MemFull         winPreMemory  allEffects
+-- Group 4: Pull-Arrays, Rangeify Kernels, Linear Mutable Memory & Hardware Primitives (12)
+opSpec OpArrayBuild  = stmtOpSpec MemAllocBarrier winAll        effCrash
+opSpec OpArrayIndex  = stmtOpSpec MemEffectOnly   winAll        effCrash
+opSpec OpArrayView   = stmtOpSpec MemPure         winAll        pureEff
+opSpec OpRange       = stmtOpSpec MemBarrier      winAll        pureEff
+opSpec OpReduce      = stmtOpSpec MemBarrier      winAll        pureEff
+opSpec OpBarrier     = stmtOpSpec MemBarrier      winAll        pureEff
+opSpec OpAlloc       = stmtOpSpec MemAlloc        winAll        effCrash
+opSpec OpLoad        = stmtOpSpec MemReadMut      winAll        pureEff
+opSpec OpStore       = stmtOpSpec MemWrite        winAll        pureEff
+opSpec OpExchange    = stmtOpSpec MemReadWrite    winAll        pureEff
+opSpec OpArrayUpdate = stmtOpSpec MemReadWrite    winAll        pureEff
+opSpec OpShuffle     = stmtOpSpec MemEffectOnly   winAll        pureEff
+-- Group 5: Perceus RC, FBIP Reuse, TRMC Holes & LIFO Frames (7)
+opSpec OpDup         = stmtOpSpec MemWrite        winPostMemory pureEff
+opSpec OpDrop        = stmtOpSpec MemWrite        winPostMemory allEffects
+opSpec OpIsUnique    = stmtOpSpec MemReadMut      winPostMemory pureEff
+opSpec OpReset       = stmtOpSpec MemReadWrite    winPostMemory pureEff
+opSpec OpReuse       = stmtOpSpec MemAllocWrite   winPostMemory pureEff
+opSpec OpHole        = stmtOpSpec MemFull         winPostTRMC   pureEff
+opSpec OpFrameOp     = stmtOpSpec MemReadWrite    winPostFrames pureEff
+-- Group 6: Builtin or Rust call (1)
+opSpec OpExtCall     = stmtOpSpec MemFull         winAll        allEffects
+
 public export
 opRole : Op -> OpRole
-opRole OpConst       = RolePure
-opRole OpAlu         = RolePure
-opRole OpCast        = RolePure
-opRole OpWhere       = RolePure
-opRole OpJump        = RoleTerm
-opRole OpSwitch      = RoleTerm
-opRole OpReturn      = RoleTerm
-opRole OpTailCall    = RoleTerm
-opRole OpCrash       = RoleTerm
-opRole _             = RoleStmt
+opRole o = (opSpec o).role
+
+public export
+opMinPhase : Op -> Phase
+opMinPhase o = (opSpec o).window.minPh
+
+public export
+opMaxPhase : Op -> Phase
+opMaxPhase o = (opSpec o).window.maxPh
 
 public export
 opAllocates : Op -> Bool
-opAllocates OpCon        = True
-opAllocates OpReuse      = True
-opAllocates OpAlloc      = True
-opAllocates OpHole       = True
-opAllocates OpLambda     = True
-opAllocates OpMemoDelay  = True
-opAllocates OpArrayBuild = True
-opAllocates OpExtCall    = True
-opAllocates _            = False
+opAllocates o = memAllocates (opSpec o).mem
 
 public export
 opReadsMutable : Op -> Bool
-opReadsMutable OpLoad        = True
-opReadsMutable OpIsUnique    = True
-opReadsMutable OpReset       = True
-opReadsMutable OpHole        = True
-opReadsMutable OpMemoForce   = True
-opReadsMutable OpFrameOp     = True
-opReadsMutable OpExchange    = True
-opReadsMutable OpArrayUpdate = True
-opReadsMutable OpCall        = True
-opReadsMutable OpTailCall    = True
-opReadsMutable OpExtCall     = True
-opReadsMutable _             = False
+opReadsMutable o = memReadsMutable (opSpec o).mem
 
 public export
 opWritesMemory : Op -> Bool
-opWritesMemory OpStore       = True
-opWritesMemory OpExchange    = True
-opWritesMemory OpArrayUpdate = True
-opWritesMemory OpDup         = True
-opWritesMemory OpDrop        = True
-opWritesMemory OpReset       = True
-opWritesMemory OpReuse       = True
-opWritesMemory OpHole        = True
-opWritesMemory OpMemoForce   = True
-opWritesMemory OpFrameOp     = True
-opWritesMemory OpCall        = True
-opWritesMemory OpTailCall    = True
-opWritesMemory OpApply       = True
-opWritesMemory OpExtCall     = True
-opWritesMemory _             = False
+opWritesMemory o = memWritesMemory (opSpec o).mem
 
-||| An intervening write or synchronization can invalidate a preceding read.
 public export
 opInvalidatesHeapReads : Op -> Bool
-opInvalidatesHeapReads OpArrayBuild = True
-opInvalidatesHeapReads OpRange      = True
-opInvalidatesHeapReads OpReduce     = True
-opInvalidatesHeapReads OpBarrier    = True
-opInvalidatesHeapReads o            = opWritesMemory o
+opInvalidatesHeapReads o = memInvalidatesHeapReads (opSpec o).mem
 
 public export
 opMayHaveEffect : Op -> Bool
-opMayHaveEffect OpConst      = False
-opMayHaveEffect OpAlu        = False
-opMayHaveEffect OpCast       = False
-opMayHaveEffect OpWhere      = False
-opMayHaveEffect OpField      = False
-opMayHaveEffect OpTag        = False
-opMayHaveEffect OpArrayView  = False
-opMayHaveEffect _            = True
+opMayHaveEffect o = memMayHaveEffect (opSpec o).mem
+
+public export
+opEffectsUpper : Op -> Effects
+opEffectsUpper o = (opSpec o).intrinsicEff
 
 ||| Exact op-level hash-cons eligibility: identical to `opRole o == RolePure`.
 public export
 opCanHashCons : Op -> Bool
 opCanHashCons o = opRole o == RolePure
+
+||| Witness that opcode `o` is legal in compilation phase `ph`.
+public export
+record AllowedInPhase (ph : Phase) (o : Op) where
+  constructor MkAllowedInPhase
+  0 geMin : PhaseLe (opSpec o).window.minPh ph
+  0 leMax : PhaseLe ph (opSpec o).window.maxPh
+
+public export
+decideAllowedInPhase : (ph : Phase) -> (o : Op) -> Maybe (AllowedInPhase ph o)
+decideAllowedInPhase ph o =
+  case (decidePhaseLe (opSpec o).window.minPh ph, decidePhaseLe ph (opSpec o).window.maxPh) of
+    (Just lo, Just hi) => Just (MkAllowedInPhase lo hi)
+    (Nothing, _)       => Nothing
+    (Just _,  Nothing) => Nothing
+
+public export
+allowedInPhase : Phase -> Op -> Bool
+allowedInPhase ph o = isJust (decideAllowedInPhase ph o)
+
+public export
+0 opWritesImpliesInvalidates : (o : Op) -> opWritesMemory o = True -> opInvalidatesHeapReads o = True
+opWritesImpliesInvalidates o = memWritesImpliesInvalidates (opSpec o).mem
+
+public export
+0 opPureIsInert : (o : Op) -> opRole o = RolePure ->
+                  (opMayHaveEffect o = False, opAllocates o = False, opReadsMutable o = False,
+                   opWritesMemory o = False, opInvalidatesHeapReads o = False, opEffectsUpper o = UOp.Effects.pureEff)
+opPureIsInert o prf =
+  let (memEq, effEq) = (opSpec o).roleConsistent prf
+  in (rewrite memEq in Refl, rewrite memEq in Refl, rewrite memEq in Refl,
+      rewrite memEq in Refl, rewrite memEq in Refl, effEq)

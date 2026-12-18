@@ -358,22 +358,22 @@ export
 vregDecode : Fin 1024 -> (Fin 8, Fin 128)
 vregDecode = vregTileBij.inv
 
-rightInvPairTpu : (bij : Bijection (a, b) c) -> (y : c) ->
-                  bij.fwd (Builtin.fst (bij.inv y), Builtin.snd (bij.inv y)) = y
+0 rightInvPairTpu : (bij : Bijection (a, b) c) -> (y : c) ->
+                    bij.fwd (Builtin.fst (bij.inv y), Builtin.snd (bij.inv y)) = y
 rightInvPairTpu bij y with (bij.inv y) proof eq
   _ | (u, v) = trans (cong bij.fwd (sym eq)) (bij.rightInv y)
 
 ||| Bijectivity of `(8, 128)` VREG sublane/lane tiling:
 ||| zero collided coordinates (left inverse) and zero missed elements (right inverse).
 export
-vregTileBijective :
+0 vregTileBijective :
   ((s : Fin 8) -> (l : Fin 128) -> vregDecode (vregEncode s l) = (s, l),
    (x : Fin 1024) -> vregEncode (Builtin.fst (vregDecode x)) (Builtin.snd (vregDecode x)) = x)
 vregTileBijective = (\s, l => vregTileBij.leftInv (s, l), rightInvPairTpu vregTileBij)
 
 ||| Injectivity (zero collisions): equal flat VREG slots imply identical `(sublane, lane)`.
 export
-vregTileNoCollision :
+0 vregTileNoCollision :
   (s1, s2 : Fin 8) -> (l1, l2 : Fin 128) ->
   vregEncode s1 l1 = vregEncode s2 l2 -> (s1 = s2, l1 = l2)
 vregTileNoCollision s1 s2 l1 l2 eq =
@@ -385,37 +385,30 @@ vregTileNoCollision s1 s2 l1 l2 eq =
 ||| Surjectivity (zero missed elements): every flat VREG slot `x : Fin 1024`
 ||| is hit by an explicit `(sublane, lane)` coordinate pair.
 export
-vregTileSurjective :
+0 vregTileSurjective :
   (x : Fin 1024) -> (s : Fin 8 ** (l : Fin 128 ** vregEncode s l = x))
 vregTileSurjective x =
   (Builtin.fst (vregDecode x) ** (Builtin.snd (vregDecode x) ** rightInvPairTpu vregTileBij x))
 
 ||| General arbitrary-shape 2D VMEM `(8, 128)` tile coordinate decomposition:
-||| every `(row, col)` splits uniquely into `((rowTile, sublane), (colTile, lane))`
-||| with `sublane < 8`, `lane < 128`, exact reconstruction, and zero collisions.
+||| every `(row, col)` splits uniquely into refined `(TileSplit 7 row, TileSplit 127 col)`
+||| with `Fin 8` sublane, `Fin 128` lane, exact reconstruction, and zero collisions.
 public export
-vmem2DTilingBijective :
+0 vmem2DTilingBijective :
   ( (r, c : Nat) ->
-      ( Builtin.fst (divModTile 7 r) * 8 + Builtin.snd (divModTile 7 r) = r
-      , LTE (S (Builtin.snd (divModTile 7 r))) 8
-      , Builtin.fst (divModTile 127 c) * 128 + Builtin.snd (divModTile 127 c) = c
-      , LTE (S (Builtin.snd (divModTile 127 c))) 128
+      ( (divModTile 7 r).blockIdx * 8 + finToNat (divModTile 7 r).laneIdx = r
+      , (divModTile 127 c).blockIdx * 128 + finToNat (divModTile 127 c).laneIdx = c
       )
-  , (tr1, s1, tr2, s2, tc1, l1, tc2, l2 : Nat) ->
-    LTE (S s1) 8 -> LTE (S s2) 8 -> LTE (S l1) 128 -> LTE (S l2) 128 ->
-    tr1 * 8 + s1 = tr2 * 8 + s2 -> tc1 * 128 + l1 = tc2 * 128 + l2 ->
+  , (tr1, tr2 : Nat) -> (s1, s2 : Fin 8) -> (tc1, tc2 : Nat) -> (l1, l2 : Fin 128) ->
+    tr1 * 8 + finToNat s1 = tr2 * 8 + finToNat s2 ->
+    tc1 * 128 + finToNat l1 = tc2 * 128 + finToNat l2 ->
     (tr1 = tr2, s1 = s2, tc1 = tc2, l1 = l2)
   )
 vmem2DTilingBijective =
-  ( \r, c =>
-      ( tileSplitRoundtrip 7 r
-      , tileSplitModLt 7 r
-      , tileSplitRoundtrip 127 c
-      , tileSplitModLt 127 c
-      )
-  , \tr1, s1, tr2, s2, tc1, l1, tc2, l2, ls1, ls2, ll1, ll2, eqr, eqc =>
-      let (etr, es) = tileSplitInjective 7 tr1 s1 tr2 s2 ls1 ls2 eqr
-          (etc, el) = tileSplitInjective 127 tc1 l1 tc2 l2 ll1 ll2 eqc
+  ( \r, c => ((divModTile 7 r).exact, (divModTile 127 c).exact)
+  , \tr1, tr2, s1, s2, tc1, tc2, l1, l2, eqr, eqc =>
+      let (etr, es) = tileSplitInjective 7 tr1 tr2 s1 s2 eqr
+          (etc, el) = tileSplitInjective 127 tc1 tc2 l1 l2 eqc
       in (etr, es, etc, el)
   )
 
@@ -507,7 +500,7 @@ mxu2x2Decode = mxu2x2SubTileBij.inv
 ||| uniquely into `(Fin 32, Fin 2)` VREG grid coordinates for A, B, and accumulator C
 ||| AND into `2x2` `128x128` sub-tile coordinates with matching reduction index `k`.
 export
-mxu256SystolicKCoverage :
+0 mxu256SystolicKCoverage :
   (m, n, k : Fin 256) ->
   ( Builtin.snd (mxu256FromVreg (Builtin.fst (mxu256ToVreg (m, k))) (Builtin.snd (mxu256ToVreg (m, k)))) = k
   , Builtin.fst (mxu256FromVreg (Builtin.fst (mxu256ToVreg (k, n))) (Builtin.snd (mxu256ToVreg (k, n)))) = k
@@ -568,26 +561,26 @@ parseMxu256TileShape m n k =
 
 ||| Divisibility chain: `256 | n => 128 | n` (`q * 256 = (q * 2) * 128`).
 public export
-div256ImpliesDiv128 : Divides 256 n -> Divides 128 n
+0 div256ImpliesDiv128 : Divides 256 n -> Divides 128 n
 div256ImpliesDiv128 (MkDivides q eq) =
   MkDivides (q * 2) (trans (sym (multAssociative q 2 128)) eq)
 
 ||| Divisibility chain: `128 | n => 8 | n` (`q * 128 = (q * 16) * 8`).
 public export
-div128ImpliesDiv8 : Divides 128 n -> Divides 8 n
+0 div128ImpliesDiv8 : Divides 128 n -> Divides 8 n
 div128ImpliesDiv8 (MkDivides q eq) =
   MkDivides (q * 16) (trans (sym (multAssociative q 16 8)) eq)
 
 ||| Every widened `256x256` Ironwood MXU tile refines cleanly to `2x2` `128x128` sub-tiles.
 public export
-mxu256ImpliesSubTile : Mxu256TileShape m n k -> MxuTileShape m n k
+0 mxu256ImpliesSubTile : Mxu256TileShape m n k -> MxuTileShape m n k
 mxu256ImpliesSubTile (MkMxu256TileShape pm pn pk dm dn dk) =
   MkMxuTileShape pm pn pk (div256ImpliesDiv128 dm) (div256ImpliesDiv128 dn) (div256ImpliesDiv128 dk)
 
 ||| Every `128x128` MXU sub-tile (and therefore every `256x256` Ironwood MXU tile)
 ||| automatically guarantees `(8, 128)` VREG alignment for A `[M, K]`, B `[K, N]`, C `[M, N]`.
 public export
-mxuImpliesVregAligned :
+0 mxuImpliesVregAligned :
   MxuTileShape m n k ->
   (AlignedVregTile m k, AlignedVregTile k n, AlignedVregTile m n)
 mxuImpliesVregAligned (MkMxuTileShape pm pn pk dm dn dk) =
@@ -597,7 +590,7 @@ mxuImpliesVregAligned (MkMxuTileShape pm pn pk dm dn dk) =
   )
 
 public export
-mxu256ImpliesVregAligned :
+0 mxu256ImpliesVregAligned :
   Mxu256TileShape m n k ->
   (AlignedVregTile m k, AlignedVregTile k n, AlignedVregTile m n)
 mxu256ImpliesVregAligned s = mxuImpliesVregAligned (mxu256ImpliesSubTile s)
@@ -607,34 +600,34 @@ mxu256ImpliesVregAligned s = mxuImpliesVregAligned (mxu256ImpliesSubTile s)
 public export
 foldRange : ReduceMonoid a -> (start : Nat) -> (len : Nat) -> (Nat -> a) -> a
 foldRange mon _ Z     _ = mon.ident
-foldRange mon s (S k) f = mon.op (f s) (foldRange mon (S s) k f)
+foldRange mon s (S k) f = mon.semi.op (f s) (foldRange mon (S s) k f)
 
 public export
 foldBlocked : ReduceMonoid a -> (start : Nat) -> (blocks : Nat) -> (blkSz : Nat) -> (Nat -> a) -> a
 foldBlocked mon _ Z     _     _ = mon.ident
 foldBlocked mon s (S b) blkSz f =
-  mon.op (foldRange mon s blkSz f) (foldBlocked mon (s + blkSz) b blkSz f)
+  mon.semi.op (foldRange mon s blkSz f) (foldBlocked mon (s + blkSz) b blkSz f)
 
-plusZeroRightTpu : (a : Nat) -> a + 0 = a
+0 plusZeroRightTpu : (a : Nat) -> a + 0 = a
 plusZeroRightTpu Z     = Refl
 plusZeroRightTpu (S k) = cong S (plusZeroRightTpu k)
 
-plusSuccRightTpu : (a, b : Nat) -> a + S b = S (a + b)
+0 plusSuccRightTpu : (a, b : Nat) -> a + S b = S (a + b)
 plusSuccRightTpu Z     _ = Refl
 plusSuccRightTpu (S a) b = cong S (plusSuccRightTpu a b)
 
-foldRangeSplit :
+0 foldRangeSplit :
   (mon : ReduceMonoid a) -> (s, aLen, bLen : Nat) -> (f : Nat -> a) ->
-  mon.op (foldRange mon s aLen f) (foldRange mon (s + aLen) bLen f)
+  mon.semi.op (foldRange mon s aLen f) (foldRange mon (s + aLen) bLen f)
     = foldRange mon s (aLen + bLen) f
 foldRangeSplit mon s Z bLen f =
   rewrite plusZeroRightTpu s in mon.leftId (foldRange mon s bLen f)
 foldRangeSplit mon s (S k) bLen f =
-  rewrite mon.assoc (f s) (foldRange mon (S s) k f) (foldRange mon (s + S k) bLen f) in
+  rewrite mon.semi.assoc (f s) (foldRange mon (S s) k f) (foldRange mon (s + S k) bLen f) in
   rewrite plusSuccRightTpu s k in
-  cong (mon.op (f s)) (foldRangeSplit mon (S s) k bLen f)
+  cong (mon.semi.op (f s)) (foldRangeSplit mon (S s) k bLen f)
 
-foldBlockedEqFlat :
+0 foldBlockedEqFlat :
   (mon : ReduceMonoid a) -> (s, blocks, blkSz : Nat) -> (f : Nat -> a) ->
   foldBlocked mon s blocks blkSz f = foldRange mon s (blocks * blkSz) f
 foldBlockedEqFlat _   _ Z     _     _ = Refl
@@ -644,7 +637,7 @@ foldBlockedEqFlat mon s (S b) blkSz f =
 
 ||| Universal `128`-wide sub-tile K-accumulation theorem.
 public export
-mxu128KBlockAccumSound :
+0 mxu128KBlockAccumSound :
   (mon : ReduceMonoid a) -> (kBlocks : Nat) -> (f : Nat -> a) ->
   foldBlocked mon 0 kBlocks 128 f = foldRange mon 0 (kBlocks * 128) f
 mxu128KBlockAccumSound mon kBlocks f = foldBlockedEqFlat mon 0 kBlocks 128 f
@@ -652,7 +645,7 @@ mxu128KBlockAccumSound mon kBlocks f = foldBlockedEqFlat mon 0 kBlocks 128 f
 ||| Universal `256`-wide Ironwood MXU K-accumulation theorem AND exact equivalence
 ||| to `2 * kBlocks` consecutive `128`-wide sub-tile passes.
 public export
-mxu256KBlockAccumSound :
+0 mxu256KBlockAccumSound :
   (mon : ReduceMonoid a) -> (kBlocks : Nat) -> (f : Nat -> a) ->
   ( foldBlocked mon 0 kBlocks 256 f = foldRange mon 0 (kBlocks * 256) f
   , foldBlocked mon 0 kBlocks 256 f = foldBlocked mon 0 (kBlocks * 2) 128 f
@@ -697,7 +690,7 @@ data Disjoint : VmemSpan -> VmemSpan -> Type where
   DisjointRL : (0 ok : LTE (spanEnd b) a.base) -> Disjoint a b
 
 public export
-disjointSym : Disjoint a b -> Disjoint b a
+0 disjointSym : Disjoint a b -> Disjoint b a
 disjointSym (DisjointLR ok) = DisjointRL ok
 disjointSym (DisjointRL ok) = DisjointLR ok
 
@@ -712,7 +705,7 @@ disjointNoOverlap addr (DisjointRL endLeBase) (MkInSpan geA _) (MkInSpan _ ltB) 
 ||| Splitting a contiguous region `[base, base + s1 + s2)` into two consecutive
 ||| sub-buffers yields spatially `Disjoint` spans.
 public export
-splitSpanDisjoint : (base, s1, s2 : Nat) ->
+0 splitSpanDisjoint : (base, s1, s2 : Nat) ->
                     Disjoint (MkVmemSpan base s1) (MkVmemSpan (base + s1) s2)
 splitSpanDisjoint _ _ _ = DisjointLR reflexive
 
@@ -759,21 +752,21 @@ maxNatList : List Nat -> Nat
 maxNatList []        = 0
 maxNatList (x :: xs) = maximum x (maxNatList xs)
 
-lteMaxLeft : (a, b : Nat) -> LTE a (maximum a b)
+0 lteMaxLeft : (a, b : Nat) -> LTE a (maximum a b)
 lteMaxLeft Z     _     = LTEZero
 lteMaxLeft (S a) Z     = reflexive
 lteMaxLeft (S a) (S b) = LTESucc (lteMaxLeft a b)
 
-lteMaxRight : (a, b : Nat) -> LTE b (maximum a b)
+0 lteMaxRight : (a, b : Nat) -> LTE b (maximum a b)
 lteMaxRight Z     _     = reflexive
 lteMaxRight (S _) Z     = LTEZero
 lteMaxRight (S a) (S b) = LTESucc (lteMaxRight a b)
 
-elemLteMaxNatList : (x : Nat) -> (xs : List Nat) -> Elem x xs -> LTE x (maxNatList xs)
+0 elemLteMaxNatList : (x : Nat) -> (xs : List Nat) -> Elem x xs -> LTE x (maxNatList xs)
 elemLteMaxNatList x (x :: xs) Here      = lteMaxLeft x (maxNatList xs)
 elemLteMaxNatList x (y :: xs) (There e) = transitive (elemLteMaxNatList x xs e) (lteMaxRight y (maxNatList xs))
 
-plusLteMonoR : (c : Nat) -> LTE a b -> LTE (c + a) (c + b)
+0 plusLteMonoR : (c : Nat) -> LTE a b -> LTE (c + a) (c + b)
 plusLteMonoR Z     le = le
 plusLteMonoR (S c) le = LTESucc (plusLteMonoR c le)
 
@@ -836,15 +829,15 @@ parseVerifiedVmemPlan p =
 
 ||| Stage 0 and Stage 1 of the double-buffered DMA ring NEVER alias.
 public export
-doubleBufStagesDisjoint : (p : DoubleBufOverlayPlan) ->
-                          Disjoint (stage0Span p) (stage1Span p)
+0 doubleBufStagesDisjoint : (p : DoubleBufOverlayPlan) ->
+                            Disjoint (stage0Span p) (stage1Span p)
 doubleBufStagesDisjoint _ = DisjointLR reflexive
 
 ||| Both DMA stages are spatially disjoint from the persistent MXU accumulator.
 public export
-stagesDisjointAccum : (p : DoubleBufOverlayPlan) ->
-                      (Disjoint (stage0Span p) (accumSpan p),
-                       Disjoint (stage1Span p) (accumSpan p))
+0 stagesDisjointAccum : (p : DoubleBufOverlayPlan) ->
+                        (Disjoint (stage0Span p) (accumSpan p),
+                         Disjoint (stage1Span p) (accumSpan p))
 stagesDisjointAccum p =
   ( DisjointLR (lteAddRight p.stageBytes)
   , DisjointLR reflexive
@@ -853,7 +846,7 @@ stagesDisjointAccum p =
 ||| Every phase-overlay scratchpad at `overlayBase` is spatially disjoint from
 ||| both active DMA stages AND the persistent MXU accumulator.
 public export
-overlayDisjointResident :
+0 overlayDisjointResident :
   (p : DoubleBufOverlayPlan) -> (sz : Nat) ->
   (Disjoint (stage0Span p) (phaseSpan p sz),
    Disjoint (stage1Span p) (phaseSpan p sz),
@@ -866,7 +859,7 @@ overlayDisjointResident p _ =
 
 ||| Distinct barrier-separated phases safely share `overlayBase` with zero conflict.
 public export
-distinctPhasesCoexist :
+0 distinctPhasesCoexist :
   (p : DoubleBufOverlayPlan) -> (sz1, sz2, ph1, ph2 : Nat) ->
   (0 neq : ph1 = ph2 -> Void) ->
   CoexistSafe (phaseSpan p sz1) (OnlyPhase ph1) (phaseSpan p sz2) (OnlyPhase ph2)
@@ -900,7 +893,7 @@ verifiedPlanAllFitCap (MkVerifiedVmemPlan p fits) =
 
 ||| Universal unit-scaling monotonicity (`usedUnits <= capUnits => usedUnits * unit <= capUnits * unit`).
 public export
-multMonotoneLeft : {a, b : Nat} -> LTE a b -> (k : Nat) -> LTE (a * k) (b * k)
+0 multMonotoneLeft : {a, b : Nat} -> LTE a b -> (k : Nat) -> LTE (a * k) (b * k)
 multMonotoneLeft LTEZero      _ = LTEZero
 multMonotoneLeft (LTESucc le) k = plusLteMonoR k (multMonotoneLeft le k)
 
@@ -1052,36 +1045,36 @@ data ValidDmaTrace : DmaState -> DmaState -> Type where
   TraceCons : ValidDmaStep act s1 s2 -> ValidDmaTrace s2 s3 -> ValidDmaTrace s1 s3
 
 public export
-readBeforeWaitImpossible : ValidDmaStep ActRead DmaInFlight s' -> Void
+0 readBeforeWaitImpossible : ValidDmaStep ActRead DmaInFlight s' -> Void
 readBeforeWaitImpossible step impossible
 
 public export
-readIdleImpossible : ValidDmaStep ActRead DmaIdle s' -> Void
+0 readIdleImpossible : ValidDmaStep ActRead DmaIdle s' -> Void
 readIdleImpossible step impossible
 
 public export
-overwriteInFlightImpossible : ValidDmaStep ActEnqueue DmaInFlight s' -> Void
+0 overwriteInFlightImpossible : ValidDmaStep ActEnqueue DmaInFlight s' -> Void
 overwriteInFlightImpossible step impossible
 
 public export
-overwriteReadyImpossible : ValidDmaStep ActEnqueue DmaReady s' -> Void
+0 overwriteReadyImpossible : ValidDmaStep ActEnqueue DmaReady s' -> Void
 overwriteReadyImpossible step impossible
 
 public export
-waitIdleImpossible : ValidDmaStep ActWait DmaIdle s' -> Void
+0 waitIdleImpossible : ValidDmaStep ActWait DmaIdle s' -> Void
 waitIdleImpossible step impossible
 
 public export
-doubleWaitImpossible : ValidDmaStep ActWait DmaReady s' -> Void
+0 doubleWaitImpossible : ValidDmaStep ActWait DmaReady s' -> Void
 doubleWaitImpossible step impossible
 
 public export
-releaseInFlightImpossible : ValidDmaStep ActRelease DmaInFlight s' -> Void
+0 releaseInFlightImpossible : ValidDmaStep ActRelease DmaInFlight s' -> Void
 releaseInFlightImpossible step impossible
 
 ||| Full legal DMA lifecycle witness: `Idle -> Enqueue -> InFlight -> Wait -> Ready -> Read -> Ready -> Release -> Idle`.
 public export
-dmaFullCycleTrace : ValidDmaTrace DmaIdle DmaIdle
+0 dmaFullCycleTrace : ValidDmaTrace DmaIdle DmaIdle
 dmaFullCycleTrace =
   TraceCons StepEnqueue
     (TraceCons StepWait
@@ -1097,11 +1090,11 @@ data ValidSemStep : SemAction -> SemState -> SemState -> Type where
   StepSemWait   : ValidSemStep ActSemWait   SemSignaled   SemUnsignaled
 
 public export
-waitBeforeSignalImpossible : ValidSemStep ActSemWait SemUnsignaled s' -> Void
+0 waitBeforeSignalImpossible : ValidSemStep ActSemWait SemUnsignaled s' -> Void
 waitBeforeSignalImpossible step impossible
 
 public export
-doubleSignalImpossible : ValidSemStep ActSemSignal SemSignaled s' -> Void
+0 doubleSignalImpossible : ValidSemStep ActSemSignal SemSignaled s' -> Void
 doubleSignalImpossible step impossible
 
 ||| Steady-state double-buffer ping-pong invariant: exactly one stage is `DmaReady`
@@ -1112,12 +1105,12 @@ data PingPongSafe : DmaState -> DmaState -> Type where
   PPInFlightReady : PingPongSafe DmaInFlight DmaReady
 
 public export
-pingPongNeverSameState : PingPongSafe s0 s1 -> s0 = s1 -> Void
+0 pingPongNeverSameState : PingPongSafe s0 s1 -> s0 = s1 -> Void
 pingPongNeverSameState PPReadyInFlight Refl impossible
 pingPongNeverSameState PPInFlightReady Refl impossible
 
 public export
-pingPongSwapSafe : PingPongSafe s0 s1 -> PingPongSafe s1 s0
+0 pingPongSwapSafe : PingPongSafe s0 s1 -> PingPongSafe s1 s0
 pingPongSwapSafe PPReadyInFlight = PPInFlightReady
 pingPongSwapSafe PPInFlightReady = PPReadyInFlight
 
@@ -1249,30 +1242,30 @@ data ValidScStep : ScStreamKind -> ScAction -> (ScSrcState, ScDestState) -> (ScS
 ||| Key asymmetry theorem: after a Push sender semaphore completes (`ScSrcFree`),
 ||| reading the destination buffer WITHOUT an explicit receiver `WaitWrite` is IMPOSSIBLE.
 public export
-scPushReadAfterSrcWaitImpossible :
+0 scPushReadAfterSrcWaitImpossible :
   ValidScStep ScPush ActScReadDest (ScSrcFree, ScDestPending) next -> Void
 scPushReadAfterSrcWaitImpossible step impossible
 
 ||| Reading a Pull destination before `ActScPullWait` completes is IMPOSSIBLE.
 public export
-scPullReadBeforeWaitImpossible :
+0 scPullReadBeforeWaitImpossible :
   ValidScStep ScPull ActScReadDest (ScSrcIdle, ScDestPending) next -> Void
 scPullReadBeforeWaitImpossible step impossible
 
 ||| Sender-side `ActScPushWaitSrc` alone NEVER promotes destination to `ScDestReady`.
 public export
-scPushSrcWaitNeverMakesDestReady :
+0 scPushSrcWaitNeverMakesDestReady :
   ValidScStep ScPush ActScPushWaitSrc st (src', ScDestReady) -> Void
 scPushSrcWaitNeverMakesDestReady step impossible
 
 ||| Contrast with Pull: `ActScPullWait` directly certifies destination visibility (`ScDestReady`).
 public export
-scPullWaitGuaranteesDestVisible :
+0 scPullWaitGuaranteesDestVisible :
   ValidScStep ScPull ActScPullWait (ScSrcIdle, ScDestPending) (ScSrcIdle, ScDestReady)
 scPullWaitGuaranteesDestVisible = StepScPullWait
 
 ||| Explicit `ActScPushWaitWrite` on a Push stream transitions destination to `ScDestReady`.
 public export
-scPushWaitWriteEnablesDestRead :
+0 scPushWaitWriteEnablesDestRead :
   ValidScStep ScPush ActScPushWaitWrite (ScSrcFree, ScDestPending) (ScSrcFree, ScDestReady)
 scPushWaitWriteEnablesDestRead = StepScPushWaitWrite

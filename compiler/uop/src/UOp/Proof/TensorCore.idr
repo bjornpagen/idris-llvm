@@ -20,10 +20,10 @@ import Data.Fin
 public export
 record Bijection (a, b : Type) where
   constructor MkBijection
-  fwd      : a -> b
-  inv      : b -> a
-  leftInv  : (x : a) -> inv (fwd x) = x
-  rightInv : (y : b) -> fwd (inv y) = y
+  fwd        : a -> b
+  inv        : b -> a
+  0 leftInv  : (x : a) -> inv (fwd x) = x
+  0 rightInv : (y : b) -> fwd (inv y) = y
 
 public export
 bijInv : Bijection a b -> Bijection b a
@@ -63,14 +63,14 @@ joinLSB (False, FZ)   = FZ
 joinLSB (True,  FZ)   = FS FZ
 
 public export
-joinSplitLSB : {n : Nat} -> (x : Fin (double n)) -> joinLSB (splitLSB x) = x
+0 joinSplitLSB : {n : Nat} -> (x : Fin (double n)) -> joinLSB (splitLSB x) = x
 joinSplitLSB {n = S _} FZ          = Refl
 joinSplitLSB {n = S _} (FS FZ)     = Refl
 joinSplitLSB {n = S _} (FS (FS k)) with (splitLSB k) proof eq
   _ | (b, q) = cong (FS . FS) (trans (cong joinLSB (sym eq)) (joinSplitLSB k))
 
 public export
-splitJoinLSB : {n : Nat} -> (p : (Bool, Fin n)) -> splitLSB (joinLSB p) = p
+0 splitJoinLSB : {n : Nat} -> (p : (Bool, Fin n)) -> splitLSB (joinLSB p) = p
 splitJoinLSB (False, FZ)   = Refl
 splitJoinLSB (True,  FZ)   = Refl
 splitJoinLSB (b,     FS q) = rewrite splitJoinLSB (b, q) in Refl
@@ -170,27 +170,27 @@ public export
 invMetalC : (Fin 8, Fin 8) -> (Fin 32, Fin 2)
 invMetalC = metal8x8Bij.inv
 
-rightInvPair : (bij : Bijection (a, b) c) -> (y : c) ->
-               bij.fwd (Builtin.fst (bij.inv y), Builtin.snd (bij.inv y)) = y
+0 rightInvPair : (bij : Bijection (a, b) c) -> (y : c) ->
+                 bij.fwd (Builtin.fst (bij.inv y), Builtin.snd (bij.inv y)) = y
 rightInvPair bij y with (bij.inv y) proof eq
   _ | (l, e) = trans (cong bij.fwd (sym eq)) (bij.rightInv y)
 
 public export
-metalFragA_bijective :
+0 metalFragA_bijective :
   ((l : Fin 32) -> (e : Fin 2) -> invMetalA (metalFragA l e) = (l, e),
    (m, k : Fin 8) ->
    metalFragA (Builtin.fst (invMetalA (m, k))) (Builtin.snd (invMetalA (m, k))) = (m, k))
 metalFragA_bijective = (\l, e => metal8x8Bij.leftInv (l, e), \m, k => rightInvPair metal8x8Bij (m, k))
 
 public export
-metalFragB_bijective :
+0 metalFragB_bijective :
   ((l : Fin 32) -> (e : Fin 2) -> invMetalB (metalFragB l e) = (l, e),
    (k, n : Fin 8) ->
    metalFragB (Builtin.fst (invMetalB (k, n))) (Builtin.snd (invMetalB (k, n))) = (k, n))
 metalFragB_bijective = (\l, e => metal8x8Bij.leftInv (l, e), \k, n => rightInvPair metal8x8Bij (k, n))
 
 public export
-metalFragC_bijective :
+0 metalFragC_bijective :
   ((l : Fin 32) -> (e : Fin 2) -> invMetalC (metalFragC l e) = (l, e),
    (m, n : Fin 8) ->
    metalFragC (Builtin.fst (invMetalC (m, n))) (Builtin.snd (invMetalC (m, n))) = (m, n))
@@ -199,7 +199,7 @@ metalFragC_bijective = (\l, e => metal8x8Bij.leftInv (l, e), \m, n => rightInvPa
 ||| In Metal 8x8x8, every lane shares the exact same `m`-row between A and C,
 ||| and every `(lane, elem)` shares the exact same `n`-col between B and C.
 public export
-metalRowColAligned :
+0 metalRowColAligned :
   (l : Fin 32) -> (e : Fin 2) ->
   (Builtin.fst (metalFragA l e) = Builtin.fst (metalFragC l e),
    Builtin.snd (metalFragB l e) = Builtin.snd (metalFragC l e))
@@ -209,7 +209,7 @@ metalRowColAligned _ _ = (Refl, Refl)
 ||| every `(m, n, k)` resolves to unique A, B, and C fragment coordinates with
 ||| matching reduction index `k`.
 public export
-metalKCoverage :
+0 metalKCoverage :
   (m, n, k : Fin 8) ->
   (Builtin.snd (metalFragA (Builtin.fst (invMetalA (m, k))) (Builtin.snd (invMetalA (m, k)))) = k,
    Builtin.fst (metalFragB (Builtin.fst (invMetalB (k, n))) (Builtin.snd (invMetalB (k, n)))) = k,
@@ -286,21 +286,21 @@ invAmpereC : (Fin 16, Fin 8) -> (Fin 32, Fin 4)
 invAmpereC = ampereCBij.inv
 
 public export
-ampereFragA_bijective :
+0 ampereFragA_bijective :
   ((l : Fin 32) -> (e : Fin 8) -> invAmpereA (ampereFragA l e) = (l, e),
    (m, k : Fin 16) ->
    ampereFragA (Builtin.fst (invAmpereA (m, k))) (Builtin.snd (invAmpereA (m, k))) = (m, k))
 ampereFragA_bijective = (\l, e => ampereABij.leftInv (l, e), \m, k => rightInvPair ampereABij (m, k))
 
 public export
-ampereFragB_bijective :
+0 ampereFragB_bijective :
   ((l : Fin 32) -> (e : Fin 4) -> invAmpereB (ampereFragB l e) = (l, e),
    (k : Fin 16) -> (n : Fin 8) ->
    ampereFragB (Builtin.fst (invAmpereB (k, n))) (Builtin.snd (invAmpereB (k, n))) = (k, n))
 ampereFragB_bijective = (\l, e => ampereBBij.leftInv (l, e), \k, n => rightInvPair ampereBBij (k, n))
 
 public export
-ampereFragC_bijective :
+0 ampereFragC_bijective :
   ((l : Fin 32) -> (e : Fin 4) -> invAmpereC (ampereFragC l e) = (l, e),
    (m : Fin 16) -> (n : Fin 8) ->
    ampereFragC (Builtin.fst (invAmpereC (m, n))) (Builtin.snd (invAmpereC (m, n))) = (m, n))
@@ -318,7 +318,7 @@ ampereAElemForB m3 e =
 ||| BOTH `m`-halves (`m3 = False` and `m3 = True`), and EVERY B element `e : Fin 4`,
 ||| `snd (ampereFragA l (ampereAElemForB m3 e)) = fst (ampereFragB l e)`.
 public export
-ampereKLockstep :
+0 ampereKLockstep :
   (l : Fin 32) -> (m3 : Bool) -> (e : Fin 4) ->
   Builtin.snd (ampereFragA l (ampereAElemForB m3 e)) = Builtin.fst (ampereFragB l e)
 ampereKLockstep l m3 e with (bijFin32.fwd l)
@@ -333,12 +333,12 @@ xorBit : Bool -> Bool -> Bool
 xorBit False b = b
 xorBit True  b = not b
 
-xorBitInvL : (a, b : Bool) -> xorBit a (xorBit a b) = b
+0 xorBitInvL : (a, b : Bool) -> xorBit a (xorBit a b) = b
 xorBitInvL False _     = Refl
 xorBitInvL True  False = Refl
 xorBitInvL True  True  = Refl
 
-xorBitComm : (a, b : Bool) -> xorBit a b = xorBit b a
+0 xorBitComm : (a, b : Bool) -> xorBit a b = xorBit b a
 xorBitComm False False = Refl
 xorBitComm False True  = Refl
 xorBitComm True  False = Refl
@@ -349,7 +349,7 @@ xor5 : Bits5 -> Bits5 -> Bits5
 xor5 (a0, a1, a2, a3, a4) (b0, b1, b2, b3, b4) =
   (xorBit a0 b0, xorBit a1 b1, xorBit a2 b2, xorBit a3 b3, xorBit a4 b4)
 
-xor5InvL : (r, c : Bits5) -> xor5 r (xor5 r c) = c
+0 xor5InvL : (r, c : Bits5) -> xor5 r (xor5 r c) = c
 xor5InvL (r0, r1, r2, r3, r4) (c0, c1, c2, c3, c4) =
   rewrite xorBitInvL r0 c0 in
   rewrite xorBitInvL r1 c1 in
@@ -357,7 +357,7 @@ xor5InvL (r0, r1, r2, r3, r4) (c0, c1, c2, c3, c4) =
   rewrite xorBitInvL r3 c3 in
   rewrite xorBitInvL r4 c4 in Refl
 
-xor5Comm : (r, c : Bits5) -> xor5 r c = xor5 c r
+0 xor5Comm : (r, c : Bits5) -> xor5 r c = xor5 c r
 xor5Comm (r0, r1, r2, r3, r4) (c0, c1, c2, c3, c4) =
   rewrite xorBitComm r0 c0 in
   rewrite xorBitComm r1 c1 in
@@ -370,25 +370,25 @@ public export
 xorSwizzle : (row : Fin 32) -> (col : Fin 32) -> Fin 32
 xorSwizzle r c = bijFin32.inv (xor5 (bijFin32.fwd r) (bijFin32.fwd c))
 
-xorSwizzleInvL : (r, c : Fin 32) -> xorSwizzle r (xorSwizzle r c) = c
+0 xorSwizzleInvL : (r, c : Fin 32) -> xorSwizzle r (xorSwizzle r c) = c
 xorSwizzleInvL r c =
   rewrite bijFin32.rightInv (xor5 (bijFin32.fwd r) (bijFin32.fwd c)) in
   rewrite xor5InvL (bijFin32.fwd r) (bijFin32.fwd c) in
   bijFin32.leftInv c
 
-xorSwizzleComm : (r, c : Fin 32) -> xorSwizzle r c = xorSwizzle c r
+0 xorSwizzleComm : (r, c : Fin 32) -> xorSwizzle r c = xorSwizzle c r
 xorSwizzleComm r c = cong bijFin32.inv (xor5Comm (bijFin32.fwd r) (bijFin32.fwd c))
 
 ||| Zero bank conflicts on row loads: fixing any row `r`, distinct columns
 ||| `c1 /= c2` always map to distinct shared-memory banks.
 public export
-xorSwizzleRowInjective : (r, c1, c2 : Fin 32) -> xorSwizzle r c1 = xorSwizzle r c2 -> c1 = c2
+0 xorSwizzleRowInjective : (r, c1, c2 : Fin 32) -> xorSwizzle r c1 = xorSwizzle r c2 -> c1 = c2
 xorSwizzleRowInjective r c1 c2 eq =
   trans (sym (xorSwizzleInvL r c1)) (trans (cong (xorSwizzle r) eq) (xorSwizzleInvL r c2))
 
 ||| Zero 32-way bank conflicts on transposed column loads: fixing any column `c`,
 ||| distinct rows `r1 /= r2` always map to distinct shared-memory banks.
 public export
-xorSwizzleColInjective : (r1, r2, c : Fin 32) -> xorSwizzle r1 c = xorSwizzle r2 c -> r1 = r2
+0 xorSwizzleColInjective : (r1, r2, c : Fin 32) -> xorSwizzle r1 c = xorSwizzle r2 c -> r1 = r2
 xorSwizzleColInjective r1 r2 c eq =
   xorSwizzleRowInjective c r1 r2 (trans (xorSwizzleComm c r1) (trans eq (xorSwizzleComm r2 c)))

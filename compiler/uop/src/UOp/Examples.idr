@@ -59,8 +59,8 @@ fnUpdateHeadFBIP = MkTypedFn "update_head_fbip"
   -- ctx = [tok(0), cell(1), newVal(2)]
   SLet (EConst (CAtom 1 0)) $
   -- ctx = [nil(0), tok(1), cell(2), newVal(3)]
-  SReuse (There Here) 1 1 0 [TInt W64 Signed, TSum 1]
-    (ConsV (There (There (There Here))) (ConsV Here NilV)) $
+  SReuse (There Here) 1 1 [TInt W64 Signed, TSum 1]
+    (RIWrite (There (There (There Here))) (RIWrite Here RINil)) $
   TReturn Here
 
 -- Clean TRMC across rejoin (`keepOdd`) using `SHoleRoot`/`SHoleField`/`SHoleFill`/`SHoleTake`
@@ -165,7 +165,7 @@ fnMemo = MkTypedFn "delayed_add" [(TInt W64 Signed, Borrow)] (TInt W64 Signed) $
     ( SLet (EConst (CBits W64 Signed 10)) $
       SLet (EAluBin AluAdd Here (There Here) (TInt W64 Signed)) $
       TReturn Here ) $
-  SMemoForce (TInt W64 Signed) Here $
+  SMemoForce loc0 (TInt W64 Signed) Here $
   TReturn Here
 
 -- Linear 4-word string builder via typed `SExtCall SymStrPut*`
@@ -231,8 +231,8 @@ fnArrayUpdateInPlace = MkTypedFn "array_update_inplace"
       -- [nil(0), x+100(1), 100(2), x(3), oldElem(4)]
       SReset (There (There (There (There Here)))) $
       -- [tok(0), nil(1), x+100(2), 100(3), x(4), oldElem(5)]
-      SReuse Here 1 1 0 [TInt W64 Signed, TSum 1]
-        (ConsV (There (There Here)) (ConsV (There Here) NilV)) $
+      SReuse Here 1 1 [TInt W64 Signed, TSum 1]
+        (RIWrite (There (There Here)) (RIWrite (There Here) RINil)) $
       TReturn Here ) $
   TReturn Here
 
@@ -308,7 +308,7 @@ fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (T
   TReturn Here
 
 -- Isolated regions (`SLambda`, `SMemoDelay`, `SArrayUpdate`) MUST NOT
---     hash-cons pure constants to outer-region `UOpId`s (`ErrIsolationBreach`).
+--     hash-cons pure constants to outer-region `UOpId`s.
 
 public export
 fnIsolatedOuterConst : TypedFn UOp.Examples.exampleTypeEnv [] UOp.Examples.exampleClosEnv PhPreDefunc
@@ -323,7 +323,7 @@ fnIsolatedOuterConst = MkTypedFn "isolated_outer_const" [(TInt W64 Signed, Borro
     ( SLet (EConst (CBits W64 Signed 10)) $
       TReturn Here ) $
   -- ctx = [memo(0), lam(1), ten(2), x(3)]
-  SMemoForce (TInt W64 Signed) Here $
+  SMemoForce loc0 (TInt W64 Signed) Here $
   -- ctx = [tenM(0), memo(1), lam(2), ten(3), x(4)]
   SApply (There (There Here)) [(TInt W64 Signed, Borrow)] (TInt W64 Signed) (ConsV (There (There (There (There Here)))) NilV) $
   -- ctx = [xPlus10(0), tenM(1), memo(2), lam(3), ten(4), x(5)]

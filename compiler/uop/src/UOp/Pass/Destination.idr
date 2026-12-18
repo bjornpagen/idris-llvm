@@ -106,7 +106,7 @@ record Body where
   handoff : Maybe Handoff
 
 instruction : Body -> UOpId -> Check (UOpNode, Nat)
-instruction b u = maybe (Left (ErrUnverifiedCredit u "missing destination instruction")) Right
+instruction b u = maybe (Left (ErrUnverifiedCredit u CFMissingDestinationInstr)) Right
                         (denseLookup u b.nodes)
 
 step : Body -> Bool -> Progress -> UOpId -> Check Progress
@@ -115,7 +115,7 @@ step b active state u = do
   let result = b.graph.retTy
       safe = ordinary b.scope n.src
       invalid : Check Progress
-      invalid = Left (ErrUnverifiedCredit u "invalid TRMC constructor or destination use")
+      invalid = Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
   case (state, n.instr, n.src) of
     (Clear, InstCon _ _ (OpenFields _ _), _) =>
       if safe && active && uses == 2 then Right (Fresh n) else invalid
@@ -225,9 +225,9 @@ workerPair fg = do
 scopeOf : String -> FnGraph -> DenseIndex (UOpNode, Nat) -> Check Scope
 scopeOf entry fg nodes = do
   Just root <- pure (lookupRegion fg.root fg.regions)
-    | Nothing => Left (ErrUnverifiedCredit fg.root "missing destination entry")
+    | Nothing => Left (ErrUnverifiedCredit fg.root CFMissingDestinationEntry)
   let invalid : Check Scope
-      invalid = Left (ErrUnverifiedCredit root.term "invalid TRMC entry or public worker")
+      invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
   case (root.stmts, root.decls, root.args) of
     ([u], [(1, k)], _) => do
       Just (n, _) <- pure (denseLookup u nodes) | Nothing => invalid
@@ -268,15 +268,15 @@ inspect layouts entry sigs lifted fg = do
   foldlM (\_, n => case n.instr of
     InstHole _ => Right ()
     InstFrameOp FrameFieldLoad _ => if isHole n.ty && not (maybe False (\h => elem n.nodeId h.restored) lifted)
-      then Left (ErrUnverifiedCredit n.nodeId "unpaired destination load") else Right ()
+      then Left (ErrUnverifiedCredit n.nodeId CFUnpairedDestinationLoad) else Right ()
     _ => if isHole n.ty || (floatingRecipe n && not (ordinary scope n.src))
-           then Left (ErrUnverifiedCredit n.nodeId "destination escapes its scope")
+           then Left (ErrUnverifiedCredit n.nodeId CFDestinationEscapesScope)
            else Right ()) () fg.nodes
   foldlM (block b) SS.empty regions
   where
     block : Body -> Payloads -> (RegionNode, Bool) -> Check Payloads
     block b held (rn, active) = do
-      let bad = Left (ErrUnverifiedCredit rn.term "incomplete TRMC destination transfer")
+      let bad = Left (ErrUnverifiedCredit rn.term CFIncompleteDestinationTransfer)
       False <- pure (any (\a => isHole a.argTy && current b.scope /= Just a.argId) rn.args)
         | True => bad
       if rn.rgnId == fg.root && not (null rn.decls) then Right held else do
@@ -397,7 +397,7 @@ initialGate : (g : FnGraph) -> ErasedDec (NoDestination g) ->
           (Destinations g -> Either OwnershipError ()) -> Either OwnershipError ()
 initialGate g found check with (found)
   _ | ENo _ = Left (ErrOwnershipInFunction g.fnName
-                    (ErrUnverifiedCredit g.root "destinations need a linked ownership check"))
+                    (ErrUnverifiedCredit g.root CFDestinationsNeedLinkedCheck))
   _ | EYes evidence = case check (Closed evidence) of
     Left err => Left (ErrOwnershipInFunction g.fnName err)
     Right () => Right ()

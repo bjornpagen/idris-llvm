@@ -24,7 +24,7 @@ u64 = TInt W64 Unsigned
 u8 = TInt W8 Unsigned
 
 int : Integer -> Val
-int x = VBits W64 Signed (maskBits W64 x)
+int x = mkVBits W64 Signed x
 
 lit : UOpId -> Integer -> UOpNode
 lit u x = mkConstNode u 0 (CBits W64 Signed (maskBits W64 x))
@@ -78,7 +78,7 @@ arithmetic g f = traverse_ (\(x,y) => returns g [int x,int y] (int (f x y))) edg
 -- FMA changes the number of roundings. The target's price does not
 -- authorize either contracting an ordinary sum or splitting an explicit FMA.
 rounding : Either String ()
-rounding = traverse_ forTarget [targetAppleM6, {hasFma := False} targetZen3]
+rounding = traverse_ forTarget [targetAppleM6, targetWasm64]
   where
     forTarget : HwTarget -> Either String ()
     forTarget hw = do
@@ -136,7 +136,7 @@ choices = do
   low <- checked targetAppleM6 (body "unsigned" [u64,u64] u64 []
     [alu 2 TBool AluULe [0,1], select 3 u64 2 0 1] 3)
   expect "unsigned min" (count low InstWhere == 0 && count low (InstAlu AluMin) == 1)
-  let unsigned = \n => VBits W64 Unsigned (maskBits W64 n)
+  let unsigned = mkVBits W64 Unsigned
   returns low [unsigned (-1), unsigned 7] (unsigned 7)
   rev <- checked targetAppleM6 (body "flip" [TBool,i64,i64] i64 []
     [alu 3 TBool AluNot [0], select 4 i64 3 1 2] 4)
@@ -153,7 +153,7 @@ choices = do
   for_ [lsb,msb] $ \g => expect "single bit widening"
     (count g InstWhere == 0 && count g (InstCast CastZExt) == 1)
   for_ [0..255] $ \x => do
-    let arg = [VBits W8 Unsigned x]
+    let arg = [mkVBits W8 Unsigned x]
     returns lsb arg (unsigned (mod x 2))
     returns msb arg (unsigned (div x 128))
     returns many arg (unsigned (if mod x 4 == 0 then 0 else 1))

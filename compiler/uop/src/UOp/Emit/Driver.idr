@@ -33,26 +33,12 @@ import UOp.Types
 
 %default total
 
--- 1. Hardware Target Profiles (single source of truth across LLVM, Metal, PTX, TPU)
-
-public export
-data CpuArch = ArchArm64 | ArchX86_64 | ArchMetal | ArchPTX | ArchTPU | ArchWasm64
-
-public export
-Eq CpuArch where
-  ArchArm64  == ArchArm64  = True
-  ArchX86_64 == ArchX86_64 = True
-  ArchMetal  == ArchMetal  = True
-  ArchPTX    == ArchPTX    = True
-  ArchTPU    == ArchTPU    = True
-  ArchWasm64 == ArchWasm64 = True
-  _          == _          = False
+-- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
 
 public export
 record TargetProfile where
   constructor MkTargetProfile
-  targetId        : TargetId
-  arch            : CpuArch
+  targetId        : ConcreteTarget
   hw              : HwTarget
   features        : String
   dataLayout      : String
@@ -61,247 +47,47 @@ record TargetProfile where
   prefer256BitVec : Bool
   mitigationFlags : List String
 
-public export
-darwinArm64DataLayout : String
-darwinArm64DataLayout =
-  "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
-
-public export
-x8664LinuxDataLayout : String
-x8664LinuxDataLayout =
-  "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-
-public export
-aarch64LinuxDataLayout : String
-aarch64LinuxDataLayout =
-  "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
-
-public export
-nvptx64DataLayout : String
-nvptx64DataLayout =
-  "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-"
-  ++ "f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"
-
 arm64Mitigations : List String
 arm64Mitigations = ["-mbranch-protection=standard"]
 
 x86LinuxMitigations : List String
 x86LinuxMitigations = ["-fcf-protection=full"]
 
-appleBaseFeats : String
-appleBaseFeats = "+fp-armv8,+neon,+crc,+fullfp16,+dotprod,+rcpc,+lse,+lse2"
-
-appleSmeFeats : String
-appleSmeFeats = appleBaseFeats ++ ",+cssc,+faminmax,+sme,+sme2"
-
-profile : TargetId -> CpuArch -> String -> String -> Nat -> Bool -> Bool -> List String -> TargetProfile
-profile tid arch = MkTargetProfile tid arch (targetHardware tid)
-
--- Ask the system allocator to tag eligible allocations. Cells managed by
--- snmalloc keep their shared heap and have no per-cell hardware tags.
-taggedMac : TargetId -> Bool
-taggedMac TgtAppleM5 = True
-taggedMac TgtAppleM6 = True
-taggedMac _ = False
-
-mkAppleProfile : TargetId -> String -> TargetProfile
-mkAppleProfile tid feats =
-  let isa = if taggedMac tid then feats ++ ",+mte" else feats
-  in profile tid ArchArm64 isa darwinArm64DataLayout 128 True False arm64Mitigations
-
-mkMetalProfile : TargetId -> TargetProfile
-mkMetalProfile tid = profile tid ArchMetal "" darwinArm64DataLayout 0 True False []
-
 public export
-profileAppleHost : TargetProfile
-profileAppleHost =
-  mkAppleProfile TgtAppleHost (appleBaseFeats ++ ",-ssbs")
-
-public export
-profileAppleM1 : TargetProfile
-profileAppleM1 = mkAppleProfile TgtAppleM1 appleBaseFeats
-
-public export
-profileAppleM2 : TargetProfile
-profileAppleM2 = mkAppleProfile TgtAppleM2 (appleBaseFeats ++ ",+bf16,+i8mm")
-
-public export
-profileAppleM3 : TargetProfile
-profileAppleM3 = mkAppleProfile TgtAppleM3 (appleBaseFeats ++ ",+bf16,+i8mm")
-
-public export
-profileAppleM4 : TargetProfile
-profileAppleM4 = mkAppleProfile TgtAppleM4 appleSmeFeats
-
-public export
-profileAppleM5 : TargetProfile
-profileAppleM5 = mkAppleProfile TgtAppleM5 appleSmeFeats
-
-public export
-profileAppleM6 : TargetProfile
-profileAppleM6 = mkAppleProfile TgtAppleM6 appleSmeFeats
-
-public export
-profileAppleIPad : TargetProfile
-profileAppleIPad = mkAppleProfile TgtAppleIPad appleSmeFeats
-
-public export
-profileAppleIPhone18Pro : TargetProfile
-profileAppleIPhone18Pro = mkAppleProfile TgtAppleIPhone18Pro appleSmeFeats
-
-public export
-profileZen3 : TargetProfile
-profileZen3 = profile TgtZen3 ArchX86_64
-  "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,-avx512f"
-  x8664LinuxDataLayout 128 False True x86LinuxMitigations
-
-public export
-profileZen4 : TargetProfile
-profileZen4 = profile TgtZen4 ArchX86_64
-  "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16"
-  x8664LinuxDataLayout 128 False False x86LinuxMitigations
-
-public export
-profileZen5 : TargetProfile
-profileZen5 = profile TgtZen5 ArchX86_64
-  "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+cx16,+crc32,+adx,+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512vnni,+avx512bf16,+avx512vbmi,+avx512vbmi2"
-  x8664LinuxDataLayout 128 False False x86LinuxMitigations
-
-public export
-profileMetalM1 : TargetProfile
-profileMetalM1 = mkMetalProfile TgtMetalM1
-
-public export
-profileMetalM2 : TargetProfile
-profileMetalM2 = mkMetalProfile TgtMetalM2
-
-public export
-profileMetalM3 : TargetProfile
-profileMetalM3 = mkMetalProfile TgtMetalM3
-
-public export
-profileMetalM4 : TargetProfile
-profileMetalM4 = mkMetalProfile TgtMetalM4
-
-public export
-profileMetalM5 : TargetProfile
-profileMetalM5 = mkMetalProfile TgtMetalM5
-
-public export
-profileMetalM6 : TargetProfile
-profileMetalM6 = mkMetalProfile TgtMetalM6
-
-public export
-profilePtxSm86 : TargetProfile
-profilePtxSm86 = profile TgtPtxSm86 ArchPTX "+ptx80,+sm_86" nvptx64DataLayout 0 False False []
-
-public export
-profilePtxSm100a : TargetProfile
-profilePtxSm100a = profile TgtPtxSm100a ArchPTX
-  "+ptx86,+sm_100a" nvptx64DataLayout 0 False False []
-
-public export
-profilePtxSm120a : TargetProfile
-profilePtxSm120a = profile TgtPtxSm120a ArchPTX
-  "+ptx87,+sm_120a" nvptx64DataLayout 0 False False []
-
-public export
-profileTpuV6e : TargetProfile
-profileTpuV6e = profile TgtTpuV6e ArchTPU "" "" 0 False False []
-
-public export
-profileTpuV7 : TargetProfile
-profileTpuV7 = profile TgtTpuV7 ArchTPU "" "" 0 False False []
-
-public export
-profileWasm64 : TargetProfile
-profileWasm64 = profile TgtWasm64 ArchWasm64 "+simd128,+bulk-memory,+tail-call"
-  "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
-  0 False False []
-
-public export
-profileArm64Linux16K : TargetProfile
-profileArm64Linux16K = profile TgtArm64Linux16K ArchArm64
-  "+v8a,+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
-  aarch64LinuxDataLayout 0 False False arm64Mitigations
-
-public export
-profileArm64Linux4K : TargetProfile
-profileArm64Linux4K = profile TgtArm64Linux4K ArchArm64
-  "+v8a,+fp-armv8,+neon"
-  aarch64LinuxDataLayout 0 False False arm64Mitigations
-
-public export
-targetProfileFor : TargetId -> TargetProfile
-targetProfileFor TgtHost             = profileAppleHost
-targetProfileFor TgtAppleHost        = profileAppleHost
-targetProfileFor TgtAppleM1          = profileAppleM1
-targetProfileFor TgtAppleM2          = profileAppleM2
-targetProfileFor TgtAppleM3          = profileAppleM3
-targetProfileFor TgtAppleM4          = profileAppleM4
-targetProfileFor TgtAppleM5          = profileAppleM5
-targetProfileFor TgtAppleM6          = profileAppleM6
-targetProfileFor TgtAppleIPad        = profileAppleIPad
-targetProfileFor TgtAppleIPhone18Pro = profileAppleIPhone18Pro
-targetProfileFor TgtArm64Linux4K     = profileArm64Linux4K
-targetProfileFor TgtArm64Linux16K    = profileArm64Linux16K
-targetProfileFor TgtZen3             = profileZen3
-targetProfileFor TgtZen4             = profileZen4
-targetProfileFor TgtZen5             = profileZen5
-targetProfileFor TgtMetalM1          = profileMetalM1
-targetProfileFor TgtMetalM2          = profileMetalM2
-targetProfileFor TgtMetalM3          = profileMetalM3
-targetProfileFor TgtMetalM4          = profileMetalM4
-targetProfileFor TgtMetalM5          = profileMetalM5
-targetProfileFor TgtMetalM6          = profileMetalM6
-targetProfileFor TgtPtxSm86          = profilePtxSm86
-targetProfileFor TgtPtxSm100a        = profilePtxSm100a
-targetProfileFor TgtPtxSm120a        = profilePtxSm120a
-targetProfileFor TgtTpuV6e           = profileTpuV6e
-targetProfileFor TgtTpuV7            = profileTpuV7
-targetProfileFor TgtWasm64           = profileWasm64
+targetProfileFor : ConcreteTarget -> TargetProfile
+targetProfileFor tid =
+  let redZone : Nat = case tid of
+        TgtMac _ => 128
+        TgtIos _ => 128
+        TgtX86 _ => 128
+        _        => 0
+      prefer256 = case tid of
+        TgtX86 Zen3 => True
+        _           => False
+      mits = case tid of
+        TgtMac _        => arm64Mitigations
+        TgtIos _        => arm64Mitigations
+        TgtArm64Linux _ => arm64Mitigations
+        TgtX86 _        => x86LinuxMitigations
+        _               => []
+  in MkTargetProfile tid (targetHardware tid) (targetFeatures tid) (targetDataLayout tid)
+       redZone (isDarwinTarget tid) prefer256 mits
 
 public export
 hostTargetProfile : TargetProfile
-hostTargetProfile = targetProfileFor (resolveHost TgtHost)
+hostTargetProfile = targetProfileFor defaultHostTarget
 
 public export
-resolveTargetProfile : TargetId -> TargetProfile
+resolveTargetProfile : TargetSpec -> TargetProfile
 resolveTargetProfile = targetProfileFor . resolveHost
 
 public export
-parseTargetId : String -> Maybe TargetId
-parseTargetId "metal-m1"             = Just TgtMetalM1
-parseTargetId "metal-m2"             = Just TgtMetalM2
-parseTargetId "metal-m3"             = Just TgtMetalM3
-parseTargetId "metal-m4"             = Just TgtMetalM4
-parseTargetId "metal-m5"             = Just TgtMetalM5
-parseTargetId "metal-m6"             = Just TgtMetalM6
-parseTargetId "metal"                = Just TgtMetalM6
-parseTargetId "ptx-sm86"             = Just TgtPtxSm86
-parseTargetId "sm86"                 = Just TgtPtxSm86
-parseTargetId "ptx"                  = Just TgtPtxSm86
-parseTargetId "rtx3090"              = Just TgtPtxSm86
-parseTargetId "ptx-sm100a"           = Just TgtPtxSm100a
-parseTargetId "sm100a"               = Just TgtPtxSm100a
-parseTargetId "b200"                 = Just TgtPtxSm100a
-parseTargetId "ptx-sm120a"           = Just TgtPtxSm120a
-parseTargetId "sm120a"               = Just TgtPtxSm120a
-parseTargetId "rtx5090"              = Just TgtPtxSm120a
-parseTargetId "tpu-v6e"              = Just TgtTpuV6e
-parseTargetId "v6e"                  = Just TgtTpuV6e
-parseTargetId "tpu-v7"               = Just TgtTpuV7
-parseTargetId "v7"                   = Just TgtTpuV7
-parseTargetId name                   = parseCpuTargetId name
-
-public export
 cpuFlagsForTarget : TargetProfile -> String
-cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
-  (TgtHost, _)      => "-mcpu=apple-m1+nossbs"
-  (TgtAppleHost, _) => "-mcpu=apple-m1+nossbs"
-  (_, ArchX86_64)   => "-march=" ++ tp.hw.cpuOrArch
-  (_, ArchWasm64)   => "-msimd128 -mbulk-memory -mtail-call"
-  _                 => "-mcpu=" ++ tp.hw.cpuOrArch ++ if taggedMac tp.targetId then "+memtag" else ""
+cpuFlagsForTarget tp = case tp.targetId of
+  TgtMac MacHost => "-mcpu=apple-m1+nossbs"
+  TgtX86 _       => "-march=" ++ targetCpuFlag tp.targetId
+  TgtWasm64      => "-msimd128 -mbulk-memory -mtail-call"
+  tid            => "-mcpu=" ++ targetCpuFlag tid ++ if isTaggedMacTarget tid then "+memtag" else ""
 
 ||| Use the same executable layout when linking and when reporting flags.
 ||| Mach-O already separates executable text and gives the stack no execute
@@ -309,14 +95,13 @@ cpuFlagsForTarget tp = case (tp.targetId, tp.arch) of
 ||| the RELRO boundary and text isolation to the target's actual page size.
 executableLayoutArgs : TargetProfile -> List String
 executableLayoutArgs tp =
-  let page = show tp.hw.pageBytes
+  let page = show (hwPageBytes tp.hw)
       -- LLVM can lower floating primitives to libm calls on Linux.
       elf = ["-Wl,--push-state,--as-needed,-lm,--pop-state",
              "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code",
              "-Wl,-z,max-page-size=" ++ page ++ ",-z,common-page-size=" ++ page]
-      policy = case tp.arch of
-                 ArchArm64  => if tp.isDarwin then ["-Wl,-pie"] else elf
-                 ArchX86_64 => elf
+      policy = case hwBackend tp.hw of
+                 BackendCpu => if tp.isDarwin then ["-Wl,-pie"] else elf
                  _          => []
       collect = if tp.isDarwin then "-Wl,-dead_strip" else "-Wl,--gc-sections"
   in policy ++ [collect, "-Wl,--icf=all"]
@@ -325,42 +110,54 @@ executableLayoutArgs tp =
 public export
 linkFlagsForTarget : TargetProfile -> CpuGrant -> String
 linkFlagsForTarget tp grant =
-  "--target=" ++ tp.hw.triple ++ case tp.arch of
-    ArchWasm64 => " -nostdlib -Wl,--no-entry -Wl,--export-memory"
+  "--target=" ++ targetTriple tp.targetId ++ case hwBackend tp.hw of
+    BackendWasm64 => " -nostdlib -Wl,--no-entry -Wl,--export-memory"
     _ => " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--threads=" ++ show (processors grant) ++ " "
          ++ joinBy " " (executableLayoutArgs tp)
-
-backendKindLabel : CpuArch -> BackendKind -> String
-backendKindLabel ArchTPU _            = "tpu"
-backendKindLabel _       BackendLLVM  = "llvm"
-backendKindLabel _       BackendMetal = "metal"
-backendKindLabel _       BackendPTX   = "ptx"
 
 public export
 describeTargetProfile : TargetProfile -> String
 describeTargetProfile tp =
-  let h = tp.hw
+  let tid       = tp.targetId
+      h         = tp.hw
       featsLine = if tp.features == "" then "" else "  features: " ++ tp.features ++ "\n"
       mitLine   = case tp.mitigationFlags of
                     [] => ""
                     ms => "  mitigations: " ++ joinBy " " ms ++ "\n"
-      warpPart  = if h.warpWidth > 1 then ", warp: " ++ show h.warpWidth else ""
-      shPart    = if h.sharedMemBytes > 0 then ", shared-mem: " ++ show h.sharedMemBytes ++ "B" else ""
-      mmaPart   = if h.mmaM > 0 then ", mma: " ++ show h.mmaM ++ "x" ++ show h.mmaN ++ "x" ++ show h.mmaK else ""
+      fmtMma    = \m => case m of
+                          Just g  => ", mma: " ++ show g.m ++ "x" ++ show g.n ++ "x" ++ show g.k
+                          Nothing => ""
+      geomLine  = case hwCaps h of
+        CapsCpu c =>
+          "  page: " ++ show (pageSizeBytes c.pageSize) ++ "B, cache-line: "
+          ++ show c.cacheLineBytes ++ "B, vector: " ++ show c.vectorBits ++ "b" ++ fmtMma c.mma ++ "\n"
+        CapsWasm64 =>
+          "  page: 65536B, vector: 128b\n"
+        CapsMetal g =>
+          "  page: " ++ show (pageSizeBytes g.pageSize) ++ "B, cache-line: "
+          ++ show g.cacheLineBytes ++ "B, vector: " ++ show g.vectorBits ++ "b, warp: "
+          ++ show g.warpWidth ++ ", shared-mem: " ++ show g.sharedMemBytes ++ "B" ++ fmtMma g.mma ++ "\n"
+        CapsPtx g =>
+          "  page: " ++ show (pageSizeBytes g.pageSize) ++ "B, cache-line: "
+          ++ show g.cacheLineBytes ++ "B, vector: " ++ show g.vectorBits ++ "b, warp: "
+          ++ show g.warpWidth ++ ", shared-mem: " ++ show g.sharedMemBytes ++ "B" ++ fmtMma g.mma ++ "\n"
+        CapsTpu t =>
+          "  vmem/core: " ++ show t.vmemPerCoreMiB ++ "MiB, mxu: " ++ show t.mxuDim ++ "x" ++ show t.mxuDim
+          ++ ", vreg: " ++ show t.vregSublanes ++ "x" ++ show t.vregLanes
+          ++ ", tc: " ++ show t.tensorCores ++ ", sc: " ++ show t.sparseCores ++ "\n"
       flagsStr  =
-           (if h.hasDmp           then " dmp"           else "")
-        ++ (if h.hasFastBmi2      then " fast-bmi2"     else "")
-        ++ (if h.hasFma           then " fma"           else "")
-        ++ (if h.hasUnifiedMemory then " unified-mem"   else "")
-        ++ (if h.hasAsyncCopy     then " async-copy"    else "")
-        ++ (if tp.isDarwin        then " darwin"        else "")
-        ++ (if tp.prefer256BitVec then " prefer-256b-vec" else "")
-  in "target: " ++ h.name ++ " (backend=" ++ backendKindLabel tp.arch h.backend ++ ")\n"
-  ++ "  triple: " ++ h.triple ++ ", cpu: " ++ h.cpuOrArch ++ "\n"
+           (if hwHasDmp h           then " dmp"           else "")
+        ++ (if hwHasFastBmi2 h      then " fast-bmi2"     else "")
+        ++ (if hwHasFma h           then " fma"           else "")
+        ++ (if hwHasUnifiedMemory h then " unified-mem"   else "")
+        ++ (if hwHasAsyncCopy h     then " async-copy"    else "")
+        ++ (if tp.isDarwin          then " darwin"        else "")
+        ++ (if tp.prefer256BitVec   then " prefer-256b-vec" else "")
+  in "target: " ++ targetName tid ++ " (backend=" ++ backendName (hwBackend h) ++ ")\n"
+  ++ "  triple: " ++ targetTriple tid ++ ", cpu: " ++ targetCpuFlag tid ++ "\n"
   ++ featsLine
   ++ mitLine
-  ++ "  page: " ++ show h.pageBytes ++ "B, cache-line: " ++ show h.cacheLineBytes
-  ++ "B, vector: " ++ show h.vectorBits ++ "b" ++ warpPart ++ shPart ++ mmaPart ++ "\n"
+  ++ geomLine
   ++ "  flags:" ++ flagsStr ++ "\n"
 
 -- 2. Driver CLI Schema (representation-first: queries and builds are disjoint)
@@ -426,7 +223,7 @@ record CompileCli where
   constructor MkCompileCli
   inputPath      : String
   outputPath     : String
-  targetId       : TargetId
+  targetSpec     : TargetSpec
   emit           : EmitKind
   cguPolicy      : CguPolicy
   placement      : ShardPolicy
@@ -459,7 +256,7 @@ data SourceCommand = CheckDraft | DescribeAPI | Lower SourceProduct Delivery
 
 public export
 data CliAction
-  = ActQuery QueryKind TargetId
+  = ActQuery QueryKind TargetSpec
   | ActPackage SourceOptions PackageAction CompileCli
   | ActSource SourceOptions SourceCommand CompileCli
   | ActReplay CompileCli
@@ -473,7 +270,7 @@ record RawCli where
   query          : Maybe QueryKind
   inputPath      : Maybe String
   outputPath     : String
-  targetId       : TargetId
+  targetSpec     : TargetSpec
   output         : OutputSelection
   saveRequest    : Maybe String
   selection      : Maybe Selection
@@ -489,7 +286,7 @@ record RawCli where
   rustPackages   : List String
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" TgtHost ByTarget Nothing Nothing
+emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
   CguAuto AdmittedShards False False False True True LtoCacheDefault []
 
@@ -555,18 +352,19 @@ parseCli args = go args emptyRawCli
 
     finishInput : RawCli -> String -> Either String CliAction
     finishInput r inp =
-      let tp = resolveTargetProfile r.targetId
+      let bk = targetBackend (resolveHost r.targetSpec)
           em = case r.output of
                  OutputKind kind => kind
-                 _ => case tp.hw.backend of
-                        BackendMetal => EmitMetal
-                        BackendPTX   => EmitPtx
-                        BackendLLVM  => EmitExe
-          placement = case tp.arch of
-                        ArchArm64 => r.placement
-                        ArchX86_64 => r.placement
-                        _ => SingleShard
-          cli = MkCompileCli inp r.outputPath r.targetId em r.cguPolicy placement
+                 _ => case bk of
+                        BackendMetal  => EmitMetal
+                        BackendPTX    => EmitPtx
+                        BackendCpu    => EmitExe
+                        BackendWasm64 => EmitExe
+                        BackendTPU    => EmitExe
+          placement = case bk of
+                        BackendCpu => r.placement
+                        _          => SingleShard
+          cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy placement
                     r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages
           inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
@@ -574,7 +372,7 @@ parseCli args = go args emptyRawCli
       in case r.selection of
           Just (SelectPkg cmd _) => case (r.output, r.saveRequest, r.outputPath) of
             (ByTarget, Nothing, "") =>
-              if em == EmitExe && tp.arch /= ArchWasm64
+              if em == EmitExe && bk == BackendCpu
                 then Right (ActPackage r.source cmd cli)
                 else Left "package executables require a native CPU target"
             _ => Left "a package action takes only a package file"
@@ -590,7 +388,7 @@ parseCli args = go args emptyRawCli
 
     finish : RawCli -> Either String CliAction
     finish r = case (r.query, r.inputPath, r.selection) of
-      (Just q, _, _) => Right (ActQuery q r.targetId)
+      (Just q, _, _) => Right (ActQuery q r.targetSpec)
       (_, Nothing, Just (SelectPkg _ path)) => finishInput r path
       (_, Just _, Just (SelectPkg _ _)) => Left "a package action takes only a package file"
       (_, Nothing, _) => Left "expected an Idris source or a binary request (try --help)"
@@ -609,8 +407,8 @@ parseCli args = go args emptyRawCli
 
     go : List String -> RawCli -> Either String CliAction
     go [] r = finish r
-    go ("--help" :: _) r = Right (ActQuery QueryHelp r.targetId)
-    go ("-h" :: _) r     = Right (ActQuery QueryHelp r.targetId)
+    go ("--help" :: _) r = Right (ActQuery QueryHelp r.targetSpec)
+    go ("-h" :: _) r     = Right (ActQuery QueryHelp r.targetSpec)
     go ("--interface" :: rest) r          = select SelectInterface r >>= go rest
     go ("--check" :: rest) r              = select SelectCheck r >>= go rest
     go ("-c" :: rest) r                   = select SelectCheck r >>= go rest
@@ -649,9 +447,9 @@ parseCli args = go args emptyRawCli
                                                Right pol => go rest ({ cguPolicy := pol } r)
                                                Left err  => Left err
     go ("--cgu" :: []) _                   = Left "missing argument after --cgu"
-    go ("--target" :: t :: rest) r         = case parseTargetId t of
-                                               Just tid => go rest ({ targetId := tid } r)
-                                               Nothing  => Left ("unknown target: " ++ t)
+    go ("--target" :: t :: rest) r         = case parseTargetSpec t of
+                                               Just spec => go rest ({ targetSpec := spec } r)
+                                               Nothing   => Left ("unknown target: " ++ t)
     go ("--target" :: []) _                = Left "missing argument after --target"
     go ("--emit" :: e :: rest) r           = setOutput e r >>= go rest
     go ("--emit" :: []) _                  = Left "missing argument after --emit"
@@ -660,9 +458,9 @@ parseCli args = go args emptyRawCli
     go (arg :: rest) r =
       case stripPrefixStr "--target=" arg of
         Just t =>
-          case parseTargetId t of
-            Just tid => go rest ({ targetId := tid } r)
-            Nothing  => Left ("unknown target: " ++ t)
+          case parseTargetSpec t of
+            Just spec => go rest ({ targetSpec := spec } r)
+            Nothing   => Left ("unknown target: " ++ t)
         Nothing =>
           case stripPrefixStr "--emit=" arg of
             Just e => setOutput e r >>= go rest
@@ -851,7 +649,7 @@ Show StackReport where
 -- above the incoming arguments, including padding. The saved PC on x86
 -- is charged by the ordinary caller and stays constant on a replacement.
 returnSlot : TargetProfile -> Nat
-returnSlot tp = if tp.arch == ArchX86_64 then wordBytes else 0
+returnSlot tp = if isX86Target tp.targetId then wordBytes else 0
 
 -- Both scalar register banks cover this prefix. After the first aggregate
 -- a bank may have been exhausted by a consecutive group. Allow every
@@ -879,9 +677,11 @@ mutual
 -- the call site instead of reserving a fixed outgoing area at entry.
 incomingArea : TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
 incomingArea tp cc result args =
-  let registers : Nat = case tp.arch of ArchArm64 => 8; ArchX86_64 => 6; _ => 0
+  let registers : Nat = if isArm64Target tp.targetId then 8
+                        else if isX86Target tp.targetId then 6
+                        else 0
       slot = if cc == CCTail then returnSlot tp else 0
-      simd = if tp.arch == ArchX86_64 then divNatNZ tp.hw.vectorBits 8 ItIsSucc else 16
+      simd = if isX86Target tp.targetId then divNatNZ (hwVectorBits tp.hw) 8 ItIsSucc else 16
       raw = if scalarArg result then spilled simd registers args
             else wordBytes + spilled simd 0 args
   in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
@@ -1154,9 +954,11 @@ planStack : {lays : LayoutTable} -> TargetProfile -> Bool -> (m : UIRModule) -> 
             Either String StackPlan
 planStack {lays} tp checked m plan = runST (\s => do
   let slots = linkedSlots m.fns
-      jobs = if tp.arch == ArchWasm64 then [] else map workerABI (workers (planJobs plan))
+      isWasm = hwBackend tp.hw == BackendWasm64
+      isPtx  = hwBackend tp.hw == BackendPTX
+      jobs = if isWasm then [] else map workerABI (workers (planJobs plan))
       n = length m.fns
-  tailCC <- if tp.hw.backend == BackendPTX then newSTBitSet {s} n else markTailST slots m
+  tailCC <- if isPtx then newSTBitSet {s} n else markTailST slots m
   wrappers <- newSTBitSet n
   forEachST jobs (\abi => setBitST wrappers abi.mapId)
   rows <- newSTVec (n + length jobs + 3)
@@ -1168,7 +970,7 @@ planStack {lays} tp checked m plan = runST (\s => do
     pure ())
   orderedRootsST tp rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
-  let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
+  let entry = if isWasm || isPtx || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
   root <- case entry of
     Nothing => pure Nothing
@@ -1312,7 +1114,7 @@ computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
   -- A Wasm export enters through run and exactly one generated invoke.
   -- The application graph is independent of the export table, so bound
   -- that one adapter by the largest reported frame.
-  let boundary = if tp.arch == ArchWasm64
+  let boundary = if hwBackend tp.hw == BackendWasm64
                     then fromMaybe 0 (smLookup "run" frames) + maxFrame
                     else returnSlot tp
   pure (MkStackReport maxFrame (depth + boundary + tp.redZoneBytes)))
@@ -1361,7 +1163,7 @@ emitProgramBuiltIR tp rawName maxStackBytes maxFrameBytes =
   in unlines
        [ "source_filename = \"idris_rt_program_built\""
        , "target datalayout = \"" ++ tp.dataLayout ++ "\""
-       , "target triple = \"" ++ tp.hw.triple ++ "\""
+       , "target triple = \"" ++ targetTriple tp.targetId ++ "\""
        , ""
        , "@__idris_prog_name = private unnamed_addr constant [" ++ show nameLen ++ " x i8] " ++ arrInit ++ ", align 1"
        , "@idris_rt_program_built = dso_local constant { i64, i64, i64, ptr, i64 } { i64 "
@@ -1427,8 +1229,8 @@ optO3Args : ToolchainPaths -> TargetProfile -> Bool -> Bool -> String -> String 
 optO3Args tc tp optimize emitText inPath outPath =
   [ tc.llvmDir ++ "/opt"
   , if optimize then "-passes=default<O3>" else "-passes=verify"
-  , "-mtriple=" ++ tp.hw.triple
-  , "-mcpu=" ++ tp.hw.cpuOrArch
+  , "-mtriple=" ++ targetTriple tp.targetId
+  , "-mcpu=" ++ targetCpuFlag tp.targetId
   ]
   ++ targetAttrArg tp
   ++ (if emitText then ["-S"] else [])
@@ -1445,8 +1247,8 @@ optThinBcArgs tc tp inLl outObj =
   [ tc.llvmDir ++ "/opt"
   , "-passes=verify"
   , "--thinlto-bc"
-  , "-mtriple=" ++ tp.hw.triple
-  , "-mcpu=" ++ tp.hw.cpuOrArch
+  , "-mtriple=" ++ targetTriple tp.targetId
+  , "-mcpu=" ++ targetCpuFlag tp.targetId
   ]
   ++ targetAttrArg tp
   ++ [inLl, "-o", outObj]
@@ -1457,8 +1259,8 @@ emitAsmArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> Lis
 emitAsmArgs tc tp optimize inBc outAsm =
   [ tc.llvmDir ++ "/llc"
   , "-filetype=asm"
-  , "-mtriple=" ++ tp.hw.triple
-  , "-mcpu=" ++ tp.hw.cpuOrArch
+  , "-mtriple=" ++ targetTriple tp.targetId
+  , "-mcpu=" ++ targetCpuFlag tp.targetId
   , "-relocation-model=pic"
   , if optimize then "-O3" else "-O0"
   ]
@@ -1470,7 +1272,7 @@ public export
 emitObjArgs : ToolchainPaths -> TargetProfile -> Bool -> String -> String -> List String
 emitObjArgs tc tp optimize inPath outObj =
   [ tc.llvmDir ++ "/clang"
-  , "--target=" ++ tp.hw.triple
+  , "--target=" ++ targetTriple tp.targetId
   , "-Wno-override-module"
   , "-c"
   , "-fPIE"
@@ -1535,7 +1337,7 @@ linkExeArgs opts progInputs builtInput =
                       ++ thinLtoCacheArgs tp opts.ltoCacheDir
                  else []
   in [ tc.llvmDir ++ "/clang"
-     , "--target=" ++ tp.hw.triple
+     , "--target=" ++ targetTriple tp.targetId
      , "-Wno-override-module"
      , "-fuse-ld=lld"
      , "-Wl,--threads=" ++ show (processors tc.grant)
@@ -1706,8 +1508,8 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v5") tp.hw.triple
-            h1 = mixStr128 h0 tp.hw.cpuOrArch
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v5") (targetTriple tp.targetId)
+            h1 = mixStr128 h0 (targetCpuFlag tp.targetId)
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
                               + (if opts.checkedRuntime then 2 else 0)
@@ -1770,7 +1572,7 @@ prepareLinkCache opts dir works keys = case (opts.ltoCacheDir, keys) of
   (Just root, seed :: key :: hashes) => do
     True <- pure (root /= "" && length works == length hashes && all valid keys)
       | False => pure (Left "invalid or incomplete codegen fingerprints")
-    let file = root ++ "/idris-" ++ opts.target.hw.triple ++
+    let file = root ++ "/idris-" ++ targetTriple opts.target.targetId ++
                (if opts.checkedRuntime then "-checked" else "") ++ ".a"
         ticket = "llvmcache-idris-" ++ key
         cold = Right (Just (Evidence file ticket Nothing))
@@ -1892,7 +1694,7 @@ compileWasm plan ir opts out tmp = do
   Right _ <- runStep "opt(wasm64)" (optO3Args tc tp opts.optimize False src bc)
     | Left err => pure (Left err)
   let codegen = [tc.llvmDir ++ "/llc", if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",
-                 "-mtriple=" ++ tp.hw.triple, "-mcpu=" ++ tp.hw.cpuOrArch,
+                 "-mtriple=" ++ targetTriple tp.targetId, "-mcpu=" ++ targetCpuFlag tp.targetId,
                  if opts.optimize then "-O3" else "-O0"] ++ targetAttrArg tp ++ [bc, "-o", obj]
   Right sizes <- runStep "llc(wasm64)" codegen | Left err => pure (Left err)
   let report = MkDriverResult out (computeMaxStackBytes plan (parseWarnStackSizes sizes))
@@ -1915,14 +1717,14 @@ compileShards plan shards opts dir = do
                           EmitObj  => "a.o"
                           EmitAsm  => "a.s"
                           EmitLlvm => "a.ll"
-                          EmitExe  => if tp.arch == ArchWasm64 then "a.wasm" else "a.out"
+                          EmitExe  => if hwBackend tp.hw == BackendWasm64 then "a.wasm" else "a.out"
                           _        => "a.out"
                    else opts.outputPath
       progName = if opts.programName == "" then basenameOf outPath else opts.programName
-  case (tp.arch, opts.emit, shards) of
-    (ArchWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan sh.llvmIr opts outPath baseTmp
-    (ArchWasm64, _, [sh]) => compileWasm plan sh.llvmIr opts outPath baseTmp
-    (ArchWasm64, _, _) => pure (Left "wasm64 expects one library module")
+  case (hwBackend tp.hw, opts.emit, shards) of
+    (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan sh.llvmIr opts outPath baseTmp
+    (BackendWasm64, _, [sh]) => compileWasm plan sh.llvmIr opts outPath baseTmp
+    (BackendWasm64, _, _) => pure (Left "wasm64 expects one library module")
     (_, EmitExe, _ :: _) => do
       let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
           works       = map Builtin.fst workPairs
@@ -2037,7 +1839,7 @@ runLlvmPipeline {lays} mod jobs shards opts = do
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
-  result <- if opts.emit == EmitExe && taggedMac opts.target.targetId
+  result <- if opts.emit == EmitExe && isTaggedMacTarget opts.target.targetId
                then taggedExecutable plan shards opts dir
                else compileShards plan shards opts dir
   unless opts.keepTemps $ do

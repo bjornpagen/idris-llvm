@@ -17,8 +17,8 @@ import UOp.Types
 public export
 dumpLayoutTable : LayoutTable -> String
 dumpLayoutTable lt =
-  "=== Physical ADT Layouts (" ++ lt.target.name
-  ++ ", DMP=" ++ (if lt.target.hasDmp then "on" else "off") ++ ") ===\n"
+  "=== Physical ADT Layouts (" ++ targetName (hwTargetId lt.target)
+  ++ ", DMP=" ++ (if hwHasDmp lt.target then "on" else "off") ++ ") ===\n"
   ++ concatMap dumpSum lt.sums
   where
     dumpSlot : FieldSlot -> String

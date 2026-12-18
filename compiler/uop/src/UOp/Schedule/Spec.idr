@@ -5,6 +5,7 @@ module UOp.Schedule.Spec
 
 import Data.Bits
 import Data.List
+import Data.Maybe
 import Data.Nat
 import UOp.Arena
 import UOp.Bits
@@ -59,18 +60,24 @@ Show HwId where
   show HwMetalM2Max = "metal-m2-max"
 
 public export
+hwConcreteTarget : HwId -> ConcreteTarget
+hwConcreteTarget HwAppleM6    = TgtMac MacM6
+hwConcreteTarget HwAmdZen3    = TgtX86 Zen3
+hwConcreteTarget HwMetalM6    = TgtMetal MetalM6
+hwConcreteTarget HwPtxSm86    = TgtPtx PtxSm86
+hwConcreteTarget HwMetalM2Max = TgtMetal MetalM2
+
+public export
 hwTargetOf : HwId -> HwTarget
-hwTargetOf HwAppleM6    = targetAppleM6
-hwTargetOf HwAmdZen3    = targetZen3
-hwTargetOf HwMetalM6    = targetMetalM6
-hwTargetOf HwPtxSm86    = targetPtxSm86
-hwTargetOf HwMetalM2Max = targetHardware TgtMetalM2
+hwTargetOf = targetHardware . hwConcreteTarget
 
 public export
 isGpuBackend : BackendKind -> Bool
-isGpuBackend BackendMetal = True
-isGpuBackend BackendPTX   = True
-isGpuBackend BackendLLVM  = False
+isGpuBackend BackendMetal  = True
+isGpuBackend BackendPTX    = True
+isGpuBackend BackendCpu    = False
+isGpuBackend BackendWasm64 = False
+isGpuBackend BackendTPU    = False
 
 ||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
 ||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
@@ -95,9 +102,9 @@ record Sm86Limits where
 public export
 sm86Limits : Sm86Limits
 sm86Limits = MkSm86Limits
-  targetPtxSm86.cpuOrArch
+  (targetCpuFlag (TgtPtx PtxSm86))
   "8.0"
-  targetPtxSm86.warpWidth
+  (ptxCaps PtxSm86).warpWidth
   2147483647  -- max grid.x (2^31 - 1)
   65535       -- max grid.y / grid.z
   1024        -- max block.x / block.y
@@ -151,11 +158,11 @@ record HwProfile where
 
 public export
 Eq HwProfile where
-  a == b = a.hwId == b.hwId && a.target.name == b.target.name
+  a == b = a.hwId == b.hwId && hwTargetId a.target == hwTargetId b.target
 
 public export
 Show HwProfile where
-  show p = p.target.name
+  show p = targetName (hwTargetId p.target)
 
 -- Fast O(1) total integer-backed Nat division/modulo (avoids unary O(n) subtraction)
 
@@ -175,46 +182,76 @@ natCeilDiv _ Z = 0
 natCeilDiv a b = natDiv (a + minus b 1) b
 
 public export
-mkProfile : HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> HwProfile
-mkProfile t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
-  let hasTc = t.mmaM > 0 && t.mmaN > 0 && t.mmaK > 0
-      simdB = natDiv t.vectorBits 8
+mkProfile : ConcreteTarget -> HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> HwProfile
+mkProfile tid t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
+  let c     = targetCaps tid
+      mma   = case c of
+                CapsCpu cc   => cc.mma
+                CapsMetal gc => gc.mma
+                CapsPtx gc   => gc.mma
+                _            => Nothing
+      hasTc = isJust mma
+      (mm, mn, mk) = case mma of
+                       Just g  => (g.m, g.n, g.k)
+                       Nothing => (0, 0, 0)
+      vecBits = case c of
+                  CapsCpu cc   => cc.vectorBits
+                  CapsWasm64   => 128
+                  CapsMetal gc => gc.vectorBits
+                  CapsPtx gc   => gc.vectorBits
+                  CapsTpu tc   => tc.vregSublanes * tc.vregLanes * 32
+      simdB = natDiv vecBits 8
+      rawShared = case c of
+                    CapsMetal gc => gc.sharedMemBytes
+                    CapsPtx gc   => gc.sharedMemBytes
+                    _            => 0
       -- PTX emits static declarations only. The per-SM capacity is
       -- available for occupancy estimates, never as a block budget.
-      shared = if hid == HwPtxSm86 then min t.sharedMemBytes sm86Limits.maxStaticSharedBytes
-               else t.sharedMemBytes
+      shared = if hid == HwPtxSm86 then min rawShared sm86Limits.maxStaticSharedBytes
+               else rawShared
+      warp   = case c of
+                 CapsMetal gc => gc.warpWidth
+                 CapsPtx gc   => gc.warpWidth
+                 _            => 1
+      asyncC = case c of
+                 CapsMetal gc => gc.hasAsyncCopy
+                 CapsPtx gc   => gc.hasAsyncCopy
+                 CapsTpu _    => True
+                 _            => False
   in MkHwProfile
        hid t fp32 fp16 bw
-       shared maxTh t.warpWidth maxRegs banks 4
+       shared maxTh warp maxRegs banks 4
        sms warpsSm l2Bytes launchNs
-       t.hasAsyncCopy hasTc simdB
-       t.mmaM t.mmaN t.mmaK (isGpuBackend t.backend)
+       asyncC hasTc simdB
+       mm mn mk (isGpuBackend (targetBackend tid))
 
 public export
-profileFor : HwTarget -> HwId -> HwProfile
-profileFor t HwAppleM6    = mkProfile t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
-profileFor t HwAmdZen3    = mkProfile t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
-profileFor t HwMetalM6    = mkProfile t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
-profileFor t HwPtxSm86    = mkProfile t HwPtxSm86 35580 71000 936
-                              sm86Limits.maxThreadsPerBlock sm86Limits.maxRegsPerThread
-                              32 82 sm86Limits.maxWarpsPerSm 6291456 6000
-profileFor t HwMetalM2Max = mkProfile t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
+profileFor : ConcreteTarget -> HwTarget -> HwId -> HwProfile
+profileFor tid t HwAppleM6    = mkProfile tid t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
+profileFor tid t HwAmdZen3    = mkProfile tid t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
+profileFor tid t HwMetalM6    = mkProfile tid t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
+profileFor tid t HwPtxSm86    = mkProfile tid t HwPtxSm86 35580 71000 936
+                                  sm86Limits.maxThreadsPerBlock sm86Limits.maxRegsPerThread
+                                  32 82 sm86Limits.maxWarpsPerSm 6291456 6000
+profileFor tid t HwMetalM2Max = mkProfile tid t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
 
 public export
 hwProfileFor : HwId -> HwProfile
-hwProfileFor hid = profileFor (hwTargetOf hid) hid
+hwProfileFor hid = profileFor (hwConcreteTarget hid) (hwTargetOf hid) hid
 
 ||| Targets without a dedicated cost model share the backend's estimates.
 public export
 profileId : HwTarget -> HwId
-profileId t = case t.backend of
-  BackendMetal => if t.name == (hwTargetOf HwMetalM2Max).name then HwMetalM2Max else HwMetalM6
-  BackendPTX   => HwPtxSm86
-  BackendLLVM  => if t.hasFastBmi2 then HwAmdZen3 else HwAppleM6
+profileId t = case hwTargetId t of
+  TgtMetal MetalM2 => HwMetalM2Max
+  TgtMetal _       => HwMetalM6
+  TgtPtx _         => HwPtxSm86
+  TgtX86 _         => HwAmdZen3
+  _                => HwAppleM6
 
 public export
 hwProfileForTarget : HwTarget -> HwProfile
-hwProfileForTarget t = profileFor t (profileId t)
+hwProfileForTarget t = profileFor (hwTargetId t) t (profileId t)
 
 public export
 tyElemBytes : Ty -> Nat

@@ -253,7 +253,7 @@ compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts Err
         pure (Program, ProgramImage)
     Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves | Left ferr => pure (Left ferr)
     Right source <- pure (admitSource inputs.leaves image inputPath mod)
-      | Left err => pure (Left (ErrIO err))
+      | Left err => pure (Left (ErrIO (show err)))
     pure (Right source))
     (\err => Left <$> errorToRefusal cfg err)
 
@@ -274,7 +274,7 @@ compilePackage cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
         Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
           | Left ferr => pure (Left ferr)
         Right source <- pure (admitSource inputs.leaves ProgramImage app.sourceFile mod)
-          | Left err => pure (Left (ErrIO err))
+          | Left err => pure (Left (ErrIO (show err)))
         pure (Right (Just (app.destination, source), publish)))
     (\err => do
       msg <- Idris.Error.errorText err

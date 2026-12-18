@@ -53,7 +53,6 @@ isMustKeepStmt permit ins = case ins of
   InstShuffle _ => True
   InstRange _ _ => True
   InstReduce _ _ _ => True
-  InstApply => True
   _ => retainsInSlot ins || opWritesMemory (instructionOp ins) || not (canEliminate (localEffects ins))
 
 public export
@@ -65,15 +64,27 @@ public export
                       isMustKeepStmt permit (InstBarrier sc) = True
 barrierAlwaysKept _ _ = Refl
 
--- Only jumps can close a cycle in a verified region tree. Even strictly
--- descending jump IDs can cycle via intervening switch edges.
+public export
+0 partialAluKept : (permit : CallPermissions) -> (op : AluOp) ->
+                   aluRequiresNonZero op = True -> isMustKeepStmt permit (InstAlu op) = True
+partialAluKept _ op prf = rewrite prf in Refl
+
+public export
+0 partialCastKept : (permit : CallPermissions) -> (op : CastOp) ->
+                    castNeedsFinite op = True -> isMustKeepStmt permit (InstCast op) = True
+partialCastKept _ op prf = rewrite prf in Refl
+
+-- Field projections and mutable loads stay `pureEff` in `localEffects` so dead
+-- reads can be eliminated locally, while `scanBody` conservatively refuses to
+-- discard a callee containing them without checking dominating tag/bounds guards.
+-- Partial ALU and Cast ops are already caught by `isMustKeepStmt` via `localEffects`.
 partialValue : Instruction -> Bool
 partialValue (InstField _ _ _) = True
-partialValue (InstCast _) = True
 partialValue InstLoad = True
-partialValue (InstAlu op) = aluRequiresNonZero op
 partialValue _ = False
 
+-- Only jumps can close a cycle in a verified region tree. Even strictly
+-- descending jump IDs can cycle via intervening switch edges.
 scanBody : FnGraph -> Bool -> List UOpNode -> Bool
 scanBody fg jumped [] = not jumped || acyclicTransfers fg
 scanBody fg jumped (n :: ns) =

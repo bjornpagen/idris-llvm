@@ -212,11 +212,19 @@ emitGuard fc nd srcs = do
       lenSym <- rtStrBytesLen ctx.mod
       len    <- emitCall ctx CCC lI64 lenSym [v0]
       emitICmp ctx "ne" len (ci64 0)
-    buildGuardCond ctx v0 FiniteDouble = do
-      let inf = mkConstInt 64 9218868437227405312 -- 0x7FF0000000000000
-      bits   <- emitCastInst ctx "bitcast" v0 lI64
-      masked <- emitBinOp ctx "and" bits inf
-      emitICmp ctx "ne" masked inf
+    buildGuardCond ctx v0 FiniteFloat =
+      let finiteCheck : Nat -> Integer -> ST s LlvmVal
+          finiteCheck bw expMask = do
+            let inf = mkConstInt bw expMask
+            bits   <- emitCastInst ctx "bitcast" v0 (LInt bw)
+            masked <- emitBinOp ctx "and" bits inf
+            emitICmp ctx "ne" masked inf
+      in case v0.ty of
+           LF64  => finiteCheck 64 9218868437227405312 -- 0x7FF0000000000000
+           LF32  => finiteCheck 32 2139095040          -- 0x7F800000
+           LF16  => finiteCheck 16 31744               -- 0x7C00
+           LBF16 => finiteCheck 16 32640               -- 0x7F80
+           _     => failEmitVal ctx "finite guard requires an arithmetic float"
     buildGuardCond ctx v0 FitsByte = emitICmp ctx "ult" v0 (ci64 256)
     buildGuardCond ctx actual (MatchesTag expected) = emitICmp ctx "eq" actual expected
 
@@ -547,7 +555,7 @@ mutual
   emitSpine remRgns fc rn retMode = case rn.decls of
     [] => flush rn.stmts
     _ => case orderedSpine rn of
-      Left err => recordError fc.emit.mod err
+      Left err => recordError fc.emit.mod (show err)
       Right items => runs [] items
     where
       flush : List UOpId -> ST s ()

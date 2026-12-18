@@ -20,20 +20,20 @@ import Data.Vect
 public export
 record SwizzleBijection (a : Type) where
   constructor MkSwizzleBijection
-  fwd, inv : a -> a
-  leftInv  : (x : a) -> inv (fwd x) = x
-  rightInv : (y : a) -> fwd (inv y) = y
+  fwd, inv   : a -> a
+  0 leftInv  : (x : a) -> inv (fwd x) = x
+  0 rightInv : (y : a) -> fwd (inv y) = y
 
 public export xorBool : Bool -> Bool -> Bool
 xorBool False y = y; xorBool True y = not y
 
-xorBoolInvR : (x, y : Bool) -> xorBool (xorBool x y) y = x
+0 xorBoolInvR : (x, y : Bool) -> xorBool (xorBool x y) y = x
 xorBoolInvR False False = Refl; xorBoolInvR False True = Refl; xorBoolInvR True False = Refl; xorBoolInvR True True = Refl
 
-xorBoolInjL : (x, y, z : Bool) -> xorBool x z = xorBool y z -> x = y
+0 xorBoolInjL : (x, y, z : Bool) -> xorBool x z = xorBool y z -> x = y
 xorBoolInjL x y z eq = trans (sym (xorBoolInvR x z)) (trans (cong (`xorBool` z) eq) (xorBoolInvR y z))
 
-xorBoolInjR : (x, y, z : Bool) -> xorBool z x = xorBool z y -> x = y
+0 xorBoolInjR : (x, y, z : Bool) -> xorBool z x = xorBool z y -> x = y
 xorBoolInjR False False False _  = Refl; xorBoolInjR False False True  _  = Refl
 xorBoolInjR False True  False eq = absurd eq; xorBoolInjR False True  True  eq = absurd eq
 xorBoolInjR True  False False eq = absurd eq; xorBoolInjR True  False True  eq = absurd eq
@@ -67,7 +67,7 @@ swizzleBit cfg x i = maybe (index i x) (\j => xorBool (index i x) (index j x)) (
 public export swizzle : (cfg : SwizzleCfg) -> {w : Nat} -> Vect w Bool -> Vect w Bool
 swizzle cfg x = tabulate (swizzleBit cfg x)
 
-indexTab : {w : Nat} -> (f : Fin w -> a) -> (i : Fin w) -> index i (tabulate f) = f i
+0 indexTab : {w : Nat} -> (f : Fin w -> a) -> (i : Fin w) -> index i (tabulate f) = f i
 indexTab _ FZ = Refl; indexTab f (FS k) = indexTab (f . FS) k
 
 0 plusLteMono : {x, y, u, v : Nat} -> LTE x y -> LTE u v -> LTE (x + u) (y + v)
@@ -103,10 +103,10 @@ swizzleSrcBelowM cfg w i ltM with (isLTE cfg.mBase (finToNat i))
   _ | No _     = Refl
   _ | Yes mLeI = void (succNotLTEpred (transitive ltM mLeI))
 
-vectExt : {w : Nat} -> {xs, ys : Vect w a} -> ((i : Fin w) -> index i xs = index i ys) -> xs = ys
+0 vectExt : {w : Nat} -> {xs, ys : Vect w a} -> ((i : Fin w) -> index i xs = index i ys) -> xs = ys
 vectExt {xs = []} {ys = []} _ = Refl; vectExt {xs = _ :: _} {ys = _ :: _} f = cong2 (::) (f FZ) (vectExt (\i => f (FS i)))
 
-swizzleIndexEq :
+0 swizzleIndexEq :
   (cfg : SwizzleCfg) -> {w : Nat} -> (x : Vect w Bool) -> (i : Fin w) ->
   (r : Maybe (Fin w)) -> (0 _ : swizzleSrc cfg w i = r) ->
   index i (swizzle cfg x) = maybe (index i x) (\j => xorBool (index i x) (index j x)) r
@@ -115,7 +115,7 @@ swizzleIndexEq cfg x i r eq = rewrite indexTab (swizzleBit cfg x) i in rewrite s
 ||| Universal involution: for EVERY valid `Swizzle<B,M,S>` (`B <= S`) and address `x`,
 ||| `swizzle (swizzle x) = x`.
 public export
-swizzleInvolution : (cfg : SwizzleCfg) -> {w : Nat} -> (x : Vect w Bool) -> swizzle cfg (swizzle cfg x) = x
+0 swizzleInvolution : (cfg : SwizzleCfg) -> {w : Nat} -> (x : Vect w Bool) -> swizzle cfg (swizzle cfg x) = x
 swizzleInvolution cfg x = vectExt step
   where
     step : (i : Fin w) -> index i (swizzle cfg (swizzle cfg x)) = index i x
@@ -142,17 +142,17 @@ public export bitsToNat : Vect w Bool -> Nat; bitsToNat [] = 0; bitsToNat (b :: 
 public export mod2Nat : Nat -> Bool; mod2Nat Z = False; mod2Nat (S Z) = True; mod2Nat (S (S k)) = mod2Nat k
 public export div2Nat : Nat -> Nat; div2Nat Z = Z; div2Nat (S Z) = Z; div2Nat (S (S k)) = S (div2Nat k)
 
-public export divMod2Sound : (n : Nat) -> bitNat (mod2Nat n) + doubleNat (div2Nat n) = n
+public export 0 divMod2Sound : (n : Nat) -> bitNat (mod2Nat n) + doubleNat (div2Nat n) = n
 divMod2Sound Z = Refl; divMod2Sound (S Z) = Refl
 divMod2Sound (S (S k)) = step (mod2Nat k) (div2Nat k) (divMod2Sound k)
   where step : (b : Bool) -> (q : Nat) -> bitNat b + doubleNat q = k -> bitNat b + S (S (doubleNat q)) = S (S k)
         step False _ ih = cong (S . S) ih; step True _ ih = cong (S . S) ih
 
-mod2Double : (b : Bool) -> (n : Nat) -> mod2Nat (bitNat b + doubleNat n) = b
+0 mod2Double : (b : Bool) -> (n : Nat) -> mod2Nat (bitNat b + doubleNat n) = b
 mod2Double False Z = Refl; mod2Double True Z = Refl
 mod2Double False (S n) = mod2Double False n; mod2Double True (S n) = mod2Double True n
 
-div2Double : (b : Bool) -> (n : Nat) -> div2Nat (bitNat b + doubleNat n) = n
+0 div2Double : (b : Bool) -> (n : Nat) -> div2Nat (bitNat b + doubleNat n) = n
 div2Double False Z = Refl; div2Double True Z = Refl
 div2Double False (S n) = cong S (div2Double False n); div2Double True (S n) = cong S (div2Double True n)
 
@@ -162,15 +162,15 @@ mod16Nat n =
       b2 = mod2Nat q2; q3 = div2Nat q2; b3 = mod2Nat q3
   in bitsToNat [b0, b1, b2, b3]
 
-mod16Bits : (b0, b1, b2, b3 : Bool) -> (rest : Vect r Bool) ->
-            mod16Nat (bitsToNat (b0 :: b1 :: b2 :: b3 :: rest)) = bitsToNat [b0, b1, b2, b3]
+0 mod16Bits : (b0, b1, b2, b3 : Bool) -> (rest : Vect r Bool) ->
+              mod16Nat (bitsToNat (b0 :: b1 :: b2 :: b3 :: rest)) = bitsToNat [b0, b1, b2, b3]
 mod16Bits b0 b1 b2 b3 rest =
   rewrite mod2Double b0 (bitsToNat (b1 :: b2 :: b3 :: rest)) in rewrite div2Double b0 (bitsToNat (b1 :: b2 :: b3 :: rest)) in
   rewrite mod2Double b1 (bitsToNat (b2 :: b3 :: rest))       in rewrite div2Double b1 (bitsToNat (b2 :: b3 :: rest)) in
   rewrite mod2Double b2 (bitsToNat (b3 :: rest))             in rewrite div2Double b2 (bitsToNat (b3 :: rest)) in
   rewrite mod2Double b3 (bitsToNat rest) in Refl
 
-mod16PreservedByLow4 :
+0 mod16PreservedByLow4 :
   {r : Nat} -> (xs, ys : Vect (4 + r) Bool) ->
   (index FZ xs = index FZ ys) -> (index (FS FZ) xs = index (FS FZ) ys) ->
   (index (FS (FS FZ)) xs = index (FS (FS FZ)) ys) -> (index (FS (FS (FS FZ))) xs = index (FS (FS (FS FZ))) ys) ->
@@ -183,7 +183,7 @@ mod16PreservedByLow4 (x0::x1::x2::x3::xr) (y0::y1::y2::y3::yr) e0 e1 e2 e3 =
 ||| `(swizzle cfg x) mod 16 = x mod 16` for EVERY `cfg` with `M >= 4` and address `x`,
 ||| licensing `vec4`/`float4`/`cp.async.cg` 16B alignment with ZERO smem padding.
 public export
-swizzlePreservesMod16 :
+0 swizzlePreservesMod16 :
   (cfg : SwizzleCfg) -> (0 mGe4 : LTE 4 cfg.mBase) -> {r : Nat} -> (x : Vect (4 + r) Bool) ->
   mod16Nat (bitsToNat (swizzle cfg x)) = mod16Nat (bitsToNat x)
 swizzlePreservesMod16 cfg mGe4 x =
@@ -193,10 +193,10 @@ swizzlePreservesMod16 cfg mGe4 x =
     (swizzleIndexEq cfg x (FS (FS FZ)) Nothing (swizzleSrcBelowM cfg (4 + r) (FS (FS FZ)) (transitive (LTESucc (LTESucc (LTESucc LTEZero))) mGe4)))
     (swizzleIndexEq cfg x (FS (FS (FS FZ))) Nothing (swizzleSrcBelowM cfg (4 + r) (FS (FS (FS FZ))) mGe4))
 
-public export swizzle343PreservesMod16 : (x : Vect 10 Bool) -> mod16Nat (bitsToNat (swizzle UOp.Proof.Quant.swizzle343 x)) = mod16Nat (bitsToNat x)
+public export 0 swizzle343PreservesMod16 : (x : Vect 10 Bool) -> mod16Nat (bitsToNat (swizzle UOp.Proof.Quant.swizzle343 x)) = mod16Nat (bitsToNat x)
 swizzle343PreservesMod16 = swizzlePreservesMod16 swizzle343 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))
 
-public export swizzle243PreservesMod16 : (x : Vect 9 Bool) -> mod16Nat (bitsToNat (swizzle UOp.Proof.Quant.swizzle243 x)) = mod16Nat (bitsToNat x)
+public export 0 swizzle243PreservesMod16 : (x : Vect 9 Bool) -> mod16Nat (bitsToNat (swizzle UOp.Proof.Quant.swizzle243 x)) = mod16Nat (bitsToNat x)
 swizzle243PreservesMod16 = swizzlePreservesMod16 swizzle243 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))
 
 -- Zero bank conflicts across all 32 shared-memory banks (`bank = (addr / 4) mod 32 = bits [2..6]`)
@@ -204,13 +204,13 @@ swizzle243PreservesMod16 = swizzlePreservesMod16 swizzle243 (LTESucc (LTESucc (L
 public export bank5 : Vect (7 + r) Bool -> Vect 5 Bool
 bank5 (_ :: _ :: b2 :: b3 :: b4 :: b5 :: b6 :: _) = [b2, b3, b4, b5, b6]
 
-vect5Eq : {a0,a1,a2,a3,a4,b0,b1,b2,b3,b4 : Bool} ->
-          the (Vect 5 Bool) [a0,a1,a2,a3,a4] = [b0,b1,b2,b3,b4] -> (a0 = b0, a1 = b1, a2 = b2, a3 = b3, a4 = b4)
+0 vect5Eq : {a0,a1,a2,a3,a4,b0,b1,b2,b3,b4 : Bool} ->
+            the (Vect 5 Bool) [a0,a1,a2,a3,a4] = [b0,b1,b2,b3,b4] -> (a0 = b0, a1 = b1, a2 = b2, a3 = b3, a4 = b4)
 vect5Eq Refl = (Refl, Refl, Refl, Refl, Refl)
 
 ||| `Swizzle<3,4,3>` 32-bank zero-conflict theorem (128B row & 8-row x 16B `ldmatrix` column).
 public export
-swizzle343ZeroBankConflicts :
+0 swizzle343ZeroBankConflicts :
   ( (b0, b1, r0, r1, r2 : Bool) -> (u, v : Vect 5 Bool) ->
     bank5 (swizzle UOp.Proof.Quant.swizzle343 (b0 :: b1 :: u ++ [r0, r1, r2])) =
     bank5 (swizzle UOp.Proof.Quant.swizzle343 (b0 :: b1 :: v ++ [r0, r1, r2])) -> u = v
@@ -230,7 +230,7 @@ swizzle343ZeroBankConflicts =
 
 ||| `Swizzle<2,4,3>` 32-bank zero-conflict theorem (128B row-pair & 8-row x 16B column on 64B stride).
 public export
-swizzle243ZeroBankConflicts :
+0 swizzle243ZeroBankConflicts :
   ( (b0, b1, rh0, rh1 : Bool) -> (u, v : Vect 5 Bool) ->
     bank5 (swizzle UOp.Proof.Quant.swizzle243 (b0 :: b1 :: u ++ [rh0, rh1])) =
     bank5 (swizzle UOp.Proof.Quant.swizzle243 (b0 :: b1 :: v ++ [rh0, rh1])) -> u = v
@@ -302,7 +302,7 @@ e2m1ValX2p24 n = MkSignedMag (e2m1Sign n) (cast (e2m1TwiceMag n) * 8388608)
 ||| Exhaustive Low-Byte-Zero FP16 LUT identity across all 16 E2M1 encodings (`Fin 16`):
 ||| low byte is always `0x00` and `(LUT0 = 0x3E3C3800, LUT1 = 0x46444240)` matches exact IEEE FP16.
 public export
-e2m1LowByteZeroFp16Exact :
+0 e2m1LowByteZeroFp16Exact :
   (n : Fin 16) ->
   ( unpackE2M1ViaLutFP16 n .&. 0x00FF = 0
   , decodeFP16x2p24 (unpackE2M1ViaLutFP16 n) = Just (e2m1ValX2p24 n) )
@@ -324,7 +324,7 @@ public export e2m1ScaledNeg6X2p9  : Fin 16 -> SignedMag; e2m1ScaledNeg6X2p9 n = 
 ||| Exhaustive TPU v7 Ironwood 9-op bitwise `E2M1 -> E4M3FN` theorem across all 16 nibbles:
 ||| matches exact `E2M1(n) * 2^-6` (never NaN, preserves `-0.0` & subnormal `+-0.5`) on even & odd lanes.
 public export
-tpuV7E2M1ToE4M3FNExact :
+0 tpuV7E2M1ToE4M3FNExact :
   (n : Fin 16) ->
   ( decodeE4M3FNx2p9 (tpuV7UnpackEvenByte (nibbleBits8 n)) = Just (e2m1ScaledNeg6X2p9 n)
   , tpuV7UnpackOddByte (nibbleBits8 n `shiftL` 4) = tpuV7UnpackEvenByte (nibbleBits8 n)
@@ -340,7 +340,7 @@ tpuV7E2M1ToE4M3FNExact 12 = (Refl, Refl, Refl, Refl); tpuV7E2M1ToE4M3FNExact 13 
 public export shiftPow2 : Fin 4 -> Nat
 shiftPow2 0 = 1; shiftPow2 1 = 2; shiftPow2 2 = 4; shiftPow2 3 = 8
 
-lteFromDiff : (a, d, b : Nat) -> (0 _ : a + d = b) -> LTE a b
+0 lteFromDiff : (a, d, b : Nat) -> (0 _ : a + d = b) -> LTE a b
 lteFromDiff a d _ Refl = lteAddRight a
 
 0 multLteMono : {x, y, u, v : Nat} -> LTE x y -> LTE u v -> LTE (x * u) (y * v)
