@@ -40,12 +40,13 @@ record LlvmEmitOptions where
   checkedRuntime : Bool
   optimize       : Bool
   emitNvptxIr    : Bool
+  debugInfo      : Bool
   programName    : String
   rustImports    : RustRegistry
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) "a.out" noImports
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -386,6 +387,7 @@ record STFnBuf (0 s : Type) where
   blocks       : STVec s (STBlock s)
   phis         : STVec s (STPhi s)
   entryAllocas : STVec s String
+  dbgLocRef    : STRef s (Maybe Nat)
 
 public export
 forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
@@ -401,8 +403,8 @@ newSTBlock bid lbl = do
   pure (MkSTBlock bid lbl ("%" ++ lbl) ps is tr)
 
 public export
-newSTFnBuf : String -> ST s (STFnBuf s)
-newSTFnBuf hdr = do
+newSTFnBuf : String -> Maybe Nat -> ST s (STFnBuf s)
+newSTFnBuf hdr initDbgLoc = do
   nr <- newSTRef (the Nat 0)
   bb0 <- newSTBlock 0 "entry"
   cb <- newSTRef bb0
@@ -410,7 +412,8 @@ newSTFnBuf hdr = do
   _ <- pushSTVec bs bb0
   ps <- newSTVec 8
   as <- newSTVec 4
-  pure (MkSTFnBuf hdr nr cb bs ps as)
+  dl <- newSTRef initDbgLoc
+  pure (MkSTFnBuf hdr nr cb bs ps as dl)
 
 ||| Reusable per-function scratch tables allocated once per module and cleared
 ||| in O(high-water mark) between top-level functions (zero per-fn table churn).
@@ -533,6 +536,16 @@ data UnsizedCells : (0 s : Type) -> Type where
   RawSum : UnsizedCells s
   ReusedCtors : STNatMap s () -> UnsizedCells s
 
+||| Active DWARF v4 LineTablesOnly metadata state for one emitted LLVM module.
+||| Bundling all CU/file/type IDs into one record keeps partial debug state unrepresentable.
+public export
+record DebugCtx (0 s : Type) where
+  constructor MkDebugCtx
+  cuId        : Nat
+  subTyId     : Nat
+  defaultFile : Nat
+  filePoolRef : STRef s (StrMap Nat)
+
 ||| Module-scoped mutable LLVM emission context (allocated once per module, never copied).
 public export
 record ModCtx (0 s : Type) where
@@ -559,6 +572,7 @@ record ModCtx (0 s : Type) where
   cafGlobals          : STRef s (StrMap (), List (LlvmVal, Nat))
   mdPoolRef           : STRef s (StrMap Nat)
   mdList              : STVec s String
+  debugCtx            : Maybe (DebugCtx s)
   attrGroupMapRef     : STRef s (StrMap Nat)
   attrGroupList       : STVec s String
   uniqueCounterRef    : STRef s Nat
@@ -912,6 +926,15 @@ export
 indexShards : SharedModMeta s wire lays -> List CguShard -> ST s ()
 indexShards meta units = forEachST units (indexSteps meta.steps . releases)
 
+splitDebugPath : String -> (String, String)
+splitDebugPath path =
+  case break (== '/') (reverse (unpack path)) of
+    (revBase, '/' :: revDir) =>
+      let dir  = pack (reverse revDir)
+          file = pack (reverse revBase)
+      in (if dir == "" then "/" else dir, if file == "" then path else file)
+    _ => (".", if path == "" then "idris_module.idr" else path)
+
 public export
 newModCtxFromShared : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions ->
                       Dispatch uir lays -> SharedModMeta s uir lays -> Nat -> ST s (ModCtx s)
@@ -931,6 +954,19 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   mdPoolRef <- newSTRef (smInsert "!{}" (the Nat 0) smEmpty)
   mdList <- newSTVec 16
   _ <- pushSTVec mdList "!{}"
+  mDbg <- ifST (opts.debugInfo && not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu)
+            (do let defPath = if opts.programName == "" then "idris_module.idr" else opts.programName
+                    (defDir, defFile) = splitDebugPath defPath
+                    optStr = if opts.optimize then "true" else "false"
+                fId <- pushSTVec mdList ("!DIFile(filename: \"" ++ escapeLlvmString defFile
+                                         ++ "\", directory: \"" ++ escapeLlvmString defDir ++ "\")")
+                cuId <- pushSTVec mdList ("distinct !DICompileUnit(language: DW_LANG_C99, file: !" ++ show fId
+                                          ++ ", producer: \"idris-llvm\", isOptimized: " ++ optStr
+                                          ++ ", runtimeVersion: 0, emissionKind: LineTablesOnly)")
+                subTyId <- pushSTVec mdList "!DISubroutineType(types: !0)"
+                fpRef <- newSTRef (smInsert defPath fId smEmpty)
+                pure (Just (MkDebugCtx cuId subTyId fId fpRef)))
+            (pure Nothing)
   attrGroupMapRef <- newSTRef (the (StrMap Nat) smEmpty)
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
@@ -939,7 +975,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone shared.steps
-          cafGlobals mdPoolRef mdList attrGroupMapRef attrGroupList
+          cafGlobals mdPoolRef mdList mDbg attrGroupMapRef attrGroupList
           uniqueCounterRef ShardSingle VisInternal errRef shared.scratch)
 
 public export
@@ -1071,22 +1107,64 @@ promoteInternalToHidden hdr =
     then "define hidden " ++ substr 16 (minus (length hdr) 16) hdr
   else hdr
 
+internDebugFile : ModCtx s -> DebugCtx s -> String -> ST s Nat
+internDebugFile mod dctx path =
+  if path == "" then pure dctx.defaultFile
+  else do
+    fp <- readSTRef dctx.filePoolRef
+    case smLookup path fp of
+      Just fid => pure fid
+      Nothing => do
+        let (dir, file) = splitDebugPath path
+        fid <- internMd mod ("!DIFile(filename: \"" ++ escapeLlvmString file
+                             ++ "\", directory: \"" ++ escapeLlvmString dir ++ "\")")
+        writeSTRef dctx.filePoolRef (smInsert path fid fp)
+        pure fid
+
+||| Allocate a DWARF v4 `!DISubprogram` and entry `!DILocation` for a defined
+||| function when `--debug` is enabled; no-op otherwise.
 public export
-withHelperFnBuf : ModCtx s -> String -> (EmitCtx s -> ST s ()) -> ST s ()
-withHelperFnBuf mod hdr body = do
+attachFnDebug : ModCtx s -> String -> String -> Maybe Loc -> ST s (String, Maybe Nat)
+attachFnDebug mod dispName linkName mLoc = case mod.debugCtx of
+  Nothing => pure ("", Nothing)
+  Just dctx => do
+    fId <- case mLoc of
+             Just loc => internDebugFile mod dctx loc.file
+             Nothing  => pure dctx.defaultFile
+    let ln  = case mLoc of Just loc => if loc.line > 0 then loc.line else 1; Nothing => 1
+        col = case mLoc of Just loc => if loc.col > 0 then loc.col else 1; Nothing => 1
+        spFlags = if mod.opts.optimize
+                    then "DISPFlagDefinition | DISPFlagOptimized"
+                    else "DISPFlagDefinition"
+    spId <- freshDistinctMd mod
+              ("!DISubprogram(name: \"" ++ escapeLlvmString dispName
+               ++ "\", linkageName: \"" ++ escapeLlvmString linkName
+               ++ "\", scope: !" ++ show fId
+               ++ ", file: !" ++ show fId
+               ++ ", line: " ++ show ln
+               ++ ", type: !" ++ show dctx.subTyId
+               ++ ", scopeLine: " ++ show ln
+               ++ ", flags: DIFlagPrototyped, spFlags: " ++ spFlags
+               ++ ", unit: !" ++ show dctx.cuId ++ ")")
+    locId <- internMd mod ("!DILocation(line: " ++ show ln ++ ", column: " ++ show col ++ ", scope: !" ++ show spId ++ ")")
+    pure (" !dbg !" ++ show spId, Just locId)
+
+public export
+withHelperFnBuf : ModCtx s -> String -> Maybe Nat -> (EmitCtx s -> ST s ()) -> ST s ()
+withHelperFnBuf mod hdr dbgLoc body = do
   let effHdr = case mod.helperVis of
                  VisInternal => hdr
                  VisHidden   => promoteInternalToHidden hdr
-  fb <- newSTFnBuf effHdr
+  fb <- newSTFnBuf effHdr dbgLoc
   body (MkEmitCtx mod fb)
   ir <- renderFnBufST mod.scratch fb
   _ <- pushSTVec mod.helperFns ir
   pure ()
 
 public export
-withEmittedFnBuf : ModCtx s -> String -> (STFnBuf s -> ST s ()) -> ST s ()
-withEmittedFnBuf mod hdr body = do
-  fb <- newSTFnBuf hdr
+withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (STFnBuf s -> ST s ()) -> ST s ()
+withEmittedFnBuf mod hdr dbgLoc body = do
+  fb <- newSTFnBuf hdr dbgLoc
   body fb
   ir <- renderFnBufST mod.scratch fb
   _ <- pushSTVec mod.emittedFns ir
@@ -1141,7 +1219,11 @@ public export
 emitLine : EmitCtx s -> String -> ST s ()
 emitLine ctx line = do
   bb <- readSTRef ctx.fb.curBlockRef
-  _ <- pushSTVec bb.insts ("  " ++ line)
+  mLoc <- readSTRef ctx.fb.dbgLocRef
+  let text = case mLoc of
+               Nothing  => "  " ++ line
+               Just lid => "  " ++ line ++ ", !dbg !" ++ show lid
+  _ <- pushSTVec bb.insts text
   pure ()
 
 public export
@@ -1149,7 +1231,12 @@ emitTermWithSuccs : EmitCtx s -> String -> List BlockId -> ST s ()
 emitTermWithSuccs ctx line scs = do
   bb <- readSTRef ctx.fb.curBlockRef
   mt <- readSTRef bb.termRef
-  whenST (isNothing mt) (writeSTRef bb.termRef (Just (MkBlockTerm ("  " ++ line) scs)))
+  whenST (isNothing mt) $ do
+    mLoc <- readSTRef ctx.fb.dbgLocRef
+    let text = case mLoc of
+                 Nothing  => "  " ++ line
+                 Just lid => "  " ++ line ++ ", !dbg !" ++ show lid
+    writeSTRef bb.termRef (Just (MkBlockTerm text scs))
 
 public export
 emitTerm : EmitCtx s -> String -> ST s ()
@@ -1159,8 +1246,10 @@ public export
 emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
 emitEntryAlloca ctx tag ty align = do
   reg <- freshReg ctx tag
+  mLoc <- readSTRef ctx.fb.dbgLocRef
   let al = if align > 1 then ", align " ++ show align else ""
-  _ <- pushSTVec ctx.fb.entryAllocas ("  " ++ reg ++ " = alloca " ++ showLlvmTy ty ++ al)
+      dbg = maybe "" (\lid => ", !dbg !" ++ show lid) mLoc
+  _ <- pushSTVec ctx.fb.entryAllocas ("  " ++ reg ++ " = alloca " ++ showLlvmTy ty ++ al ++ dbg)
   pure (mkReg lPtr reg)
 
 public export

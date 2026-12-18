@@ -91,13 +91,14 @@ Show ShardRole where
 
 -- 2. Codegen unit count
 
-||| Keep tiny modules together. The number of available processors limits
-||| automatic fanout. An explicit unit plan can outnumber processors.
+||| Keep small modules in a single CGU so `musttail` and cross-function calls
+||| inline cleanly without cross-CGU barriers. Large modules still fan out up
+||| to the available processor grant.
 public export
 autoCguCount : CpuGrant -> Nat -> Nat
 autoCguCount grant fnCount =
-  if fnCount < 32 then 1
-  else min (processors grant) (max 2 (divNatNZ fnCount 24 ItIsSucc))
+  if fnCount < 160 then 1
+  else min (processors grant) (max 2 (divNatNZ fnCount 128 ItIsSucc))
 
 ||| Resolve requested `CguPolicy` against module function count (`>= 1`).
 public export

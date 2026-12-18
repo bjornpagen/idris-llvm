@@ -41,6 +41,7 @@ import UOp.Codec
 import UOp.Contract
 import UOp.Emit.Driver
 import UOp.Emit.Main
+import UOp.Emit.TimeTrace
 import UOp.Op
 import UOp.Request
 import UOp.Rust
@@ -233,16 +234,34 @@ checkProduct MainProgram PublicLibrary path =
                  "compile a library with --library or select a native target"))
 checkProduct _ _ _ = Right ()
 
-compileFile : SourceOptions -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
+traceCore : TimeTracer -> String -> String -> List (String, String) -> Core a -> Core a
+traceCore TracerOff _ _ _ act = act
+traceCore tr name cat detail act = do
+  t0 <- coreLift nowMicros
+  res <- act
+  t1 <- coreLift nowMicros
+  coreLift (recordSpanUs tr name cat t0 t1 detail)
+  pure res
+
+traceCorePure : TimeTracer -> String -> String -> List (String, String) -> (() -> a) -> Core a
+traceCorePure TracerOff _ _ _ f = pure (f ())
+traceCorePure tr name cat detail f = do
+  t0 <- coreLift nowMicros
+  let res = f ()
+  t1 <- coreLift nowMicros
+  coreLift (recordSpanUs tr name cat t0 t1 detail)
+  pure res
+
+compileFile : TimeTracer -> SourceOptions -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (SourceGraph inputs.leaves))
-compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts ErrorLvl) $
+compileFile tracer cfg inputs product inputPath buildDir = withSession (defaultOpts ErrorLvl) $
   catch (do
     Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
       | Left err => pure (Left err)
     mainMod <- prepare cfg inputPath
     setBuildDir buildDir
     rustBindings cfg inputs
-    (entry, image) <- case product of
+    (entry, image) <- traceCore tracer "front.elaborate" "front" [("file", inputPath)] $ case product of
       PublicLibrary => do
         Right bytes <- coreLift (fileBytes inputPath) | Left err => throw (FileErr inputPath err)
         (api, _) <- loadContract mainMod inputPath bytes
@@ -251,29 +270,35 @@ compileFile cfg inputs product inputPath buildDir = withSession (defaultOpts Err
       MainProgram => do
         Idris.ModTree.buildMain mainMod inputPath []
         pure (Program, ProgramImage)
-    Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves | Left ferr => pure (Left ferr)
-    Right source <- pure (admitSource inputs.leaves image inputPath mod)
+    Right mod <- traceCore tracer "front.lower" "front" []
+                   (lowerModule entry mainMod cfg.traceLower inputs.leaves)
+      | Left ferr => pure (Left ferr)
+    Right source <- traceCorePure tracer "front.admit" "front" [("fns", show (length mod.fns))]
+                      (\() => admitSource inputs.leaves image inputPath mod)
       | Left err => pure (Left (ErrIO (show err)))
     pure (Right source))
     (\err => Left <$> errorToRefusal cfg err)
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
-compilePackage : SourceOptions -> PackageAction -> String -> (inputs : BuildInputs) ->
+compilePackage : TimeTracer -> SourceOptions -> PackageAction -> String -> (inputs : BuildInputs) ->
                  Core (Either FrontErr (Maybe (String, SourceGraph inputs.leaves), Core ()))
-compilePackage cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
+compilePackage tracer cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
   catch (withCtxt $ do
     configureInput cfg
-    (pkg, program) <- buildPackage file (rustBindings cfg inputs)
+    (pkg, program) <- traceCore tracer "front.build_package" "front" [("pkg", file)]
+                        (buildPackage file (rustBindings cfg inputs))
     publish <- case cmd of
       BuildPackage => pure (pure ())
       InstallPackage => prepareInstall pkg
     case program of
       Nothing => pure (Right (Nothing, publish))
       Just app => do
-        Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
+        Right mod <- traceCore tracer "front.lower" "front" []
+                       (lowerModule Program app.entry cfg.traceLower inputs.leaves)
           | Left ferr => pure (Left ferr)
-        Right source <- pure (admitSource inputs.leaves ProgramImage app.sourceFile mod)
+        Right source <- traceCorePure tracer "front.admit" "front" [("fns", show (length mod.fns))]
+                          (\() => admitSource inputs.leaves ProgramImage app.sourceFile mod)
           | Left err => pure (Left (ErrIO (show err)))
         pure (Right (Just (app.destination, source), publish)))
     (\err => do
@@ -320,18 +345,20 @@ save hw source path = do
 
 buildSource : SourceOptions -> SourceProduct -> Delivery -> CompileCli -> BuildInputs -> String -> IO ()
 buildSource cfg product delivery cli inputs path = do
+  tracer <- startTracer cli.timeTrace
   Just cwd <- currentDir | Nothing => failExit "cannot determine working directory"
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- resolveOutputPath (out ++ ".idris-build")
-  source <- runCoreAction (compileFile cfg inputs product path buildDir)
+  source <- runCoreAction (compileFile tracer cfg inputs product path buildDir)
     (\err => "unsupported (elaboration): checker error at " ++ show (getErrorLoc err)) (ExitFailure 3)
   True <- changeDir cwd | False => failExit "cannot return to the output directory"
   when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
   case delivery of
-    RequestOnly => save inputs.profile.hw source cli.outputPath
+    RequestOnly => traceIO tracer "front.save_request" "front" [] (save inputs.profile.hw source cli.outputPath)
     GenerateCode capture => do
-      traverse_ (save inputs.profile.hw source) capture
-      runModule cli inputs source
+      traverse_ (\p => traceIO tracer "front.save_request" "front" [] (save inputs.profile.hw source p)) capture
+      runModuleTraced tracer cli inputs source
+  finishTracer tracer
 
 main : IO ()
 main = do
@@ -341,13 +368,15 @@ main = do
     Right (ActQuery q tid) => runQuery q tid
     Right (ActReplay cli) => replay cli
     Right (ActPackage opts cmd cli) => do
+      tracer <- startTracer cli.timeTrace
       cfg <- resolvePkgPaths False opts
       inputs <- loadInputs cli
-      (program, publish) <- runCoreAction (compilePackage cfg cmd cli.inputPath inputs) packageError (ExitFailure 1)
+      (program, publish) <- runCoreAction (compilePackage tracer cfg cmd cli.inputPath inputs) packageError (ExitFailure 1)
       for_ program $ \(out, source) => do
         when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
-        runModule ({ outputPath := out } cli) inputs source
-      runCoreAction (Right <$> publish) packageError (ExitFailure 1)
+        runModuleTraced tracer ({ outputPath := out } cli) inputs source
+      runCoreAction (Right <$> traceCore tracer "front.publish_pkg" "front" [] publish) packageError (ExitFailure 1)
+      finishTracer tracer
     Right (ActSource opts command cli) => do
       cfg <- resolvePkgPaths True opts
       path <- resolveOutputPath cli.inputPath

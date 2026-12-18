@@ -342,14 +342,35 @@ export
 memoryProgram : PreparedProgram imports -> VerifiedModule PhPostMemory imports
 memoryProgram (Prepared _ _ plan _ _ _ _ _ _) = plan.program
 
+||| Rewritten, CAF-memoized, string-writer-lowered, and closure-converted program
+||| awaiting layout, static promotion, Perceus RC, and FBIP reuse.
+export
+data RewrittenProgram : (0 imports : RustRegistry) -> Type where
+  Rewritten : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
+              DefuncStats -> InlineStats -> RewriteStats ->
+              StrWriterStats -> ArraysStats -> RewrittenProgram imports
+
+export
+scheduleSource : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (ArrayProgram imports)
+scheduleSource target imports source = scheduleInput target imports source.input
+
+export
+rewriteArrays : (imports : RustRegistry) -> ArrayProgram imports -> Either PipelineError (RewrittenProgram imports)
+rewriteArrays imports p = do
+  (rewritten, rs, n, sw) <- rewriteFunctions imports p
+  let is1 = { cafsMemoized $= (+ n) } p.counts
+  Right (Rewritten p.hardware imports rewritten p.closed is1 rs sw p.arrays)
+
+export
+lowerPreparedMemory : RewrittenProgram imports -> Either PipelineError (PreparedProgram imports)
+lowerPreparedMemory (Rewritten target imports rewritten ds is1 rs sw as0) = do
+  (plan, promoted) <- lowerMemory target imports rewritten
+  Right (Prepared target imports plan ds is1 rs sw as0 promoted)
+
 export
 prepareMiddleEnd : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (PreparedProgram imports)
-prepareMiddleEnd target imports source = do
-  p <- scheduleInput target imports source.input
-  (rewritten, rs, n, sw) <- rewriteFunctions imports p
-  (plan, promoted) <- lowerMemory p.hardware imports rewritten
-  let is1 = { cafsMemoized $= (+ n) } p.counts
-  Right (Prepared p.hardware imports plan p.closed is1 rs sw p.arrays promoted)
+prepareMiddleEnd target imports source =
+  scheduleSource target imports source >>= rewriteArrays imports >>= lowerPreparedMemory
 
 export
 finishMiddleEnd : PreparedProgram imports -> Either PipelineError (PipelineResult imports)

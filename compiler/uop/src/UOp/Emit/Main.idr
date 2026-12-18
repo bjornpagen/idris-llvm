@@ -16,6 +16,7 @@ import UOp.Arena
 import UOp.Codec
 import UOp.Emit.Analysis
 import UOp.Emit.Driver
+import UOp.Emit.TimeTrace
 import UOp.Emit.LLVM.Types
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Shard
@@ -276,8 +277,8 @@ loadInputs cli = case (cli.targetSpec, cli.rustPackages) of
     Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
     pure (MkBuildInputs tp imports (Just bindings))
 
-emitProgram : CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
-emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
+emitProgram : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
+emitProgram tracer cli (MkBuildInputs tp imports bindings) product planned = do
   let packages = maybe [] (.providers) bindings
       mod = emissionModule planned
       layouts = emissionLayouts planned
@@ -300,18 +301,23 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
                           SingleShard => serial
                           AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          isPtx progName imports
+                          isPtx cli.debugInfo progName imports
           forceSingle = cli.emit /= EmitExe || isPtx || isWasm
-          plan        = partitionModule (emissionModule planned) (emissionLayouts planned)
-                          (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle
+      plan <- tracePure tracer "llvm.partition_shards" "llvm"
+                [("fns", show (length mod.fns))]
+                (\() => partitionModule (emissionModule planned) (emissionLayouts planned)
+                          (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle)
       shards <- case product of
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
-          Right ir <- pure (emitWasm mod layouts emitOpts contract)
+          Right ir <- tracePure tracer "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm mod layouts emitOpts contract)
             | Left err => failExit (show err)
           pure [MkEmittedShard 0 ir]
-        ProgramImage => either failExit (pure . units) (emitLlvmShards
-                          (emissionModule planned) (emissionLayouts planned) emitOpts plan)
+        ProgramImage => do
+          res <- tracePure tracer "llvm.emit_ir" "llvm"
+                   [("fns", show (length mod.fns)), ("cgus", show (length (codeUnits plan)))]
+                   (\() => emitLlvmShards (emissionModule planned) (emissionLayouts planned) emitOpts plan)
+          either failExit (pure . units) res
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
         (True, first :: _) => putStr first.llvmIr
         _ => do
@@ -319,7 +325,7 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
-                                cli.enableLto cacheDir progName actualOut tc False packages reactor
+                                cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc False packages reactor
           Right res <- runLlvmPipeline (emissionModule planned) plan shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
@@ -335,21 +341,44 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
               Left err => failExit ("cannot read temp output: " ++ show err)
               Right s => putStr s
 
+failPipeline : SourceGraph imports -> PipelineError -> IO a
+failPipeline source (ErrRefusal r) = do
+  ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
+  exitWith (ExitFailure 3)
+failPipeline _ err = failExit ("middle-end failed: " ++ show err)
+
+export
+runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
+runModuleTraced tracer cli inputs source = do
+  let nFns = [("fns", show (length source.input.mod.fns))]
+  Right scheduled <- tracePure tracer "middle.defunc_inline_arrays" "middle" nFns
+                       (\() => scheduleSource inputs.profile.hw inputs.leaves source)
+    | Left err => failPipeline source err
+  Right rewritten <- tracePure tracer "middle.rewrite_caf_str_susp" "middle"
+                       [("fns", show (length (arrayModule scheduled).fns))]
+                       (\() => rewriteArrays inputs.leaves scheduled)
+    | Left err => failPipeline source err
+  Right prepared <- tracePure tracer "middle.layout_perceus_reuse" "middle" []
+                      (\() => lowerPreparedMemory rewritten)
+    | Left err => failPipeline source err
+  Right planned <- tracePure tracer "middle.tail_frames_verify" "middle" []
+                     (\() => finishMiddleEnd prepared)
+    | Left err => failPipeline source err
+  emitProgram tracer cli inputs source.product planned
+
 export
 runModule : CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
-runModule cli inputs source = do
-  Right planned <- pure (runMiddleEnd inputs.profile.hw inputs.leaves source)
-    | Left (ErrRefusal r) => do
-        ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
-        exitWith (ExitFailure 3)
-    | Left err => failExit ("middle-end failed: " ++ show err)
-  emitProgram cli inputs source.product planned
+runModule = runModuleTraced TracerOff
 
 export
 replay : CompileCli -> IO ()
 replay cli = do
-  inputs <- loadInputs cli
-  Right bytes <- readBinaryFile cli.inputPath | Left err => failExit err
-  Right source <- pure (request inputs.profile inputs.leaves bytes)
+  tracer <- startTracer cli.timeTrace
+  inputs <- traceIO tracer "front.load_inputs" "front" [] (loadInputs cli)
+  Right bytes <- traceIO tracer "front.read_request" "front" [] (readBinaryFile cli.inputPath)
+    | Left err => failExit err
+  Right source <- tracePure tracer "front.decode_admit" "front" []
+                    (\() => request inputs.profile inputs.leaves bytes)
     | Left err => failExit ("decode failed: " ++ err)
-  runModule cli inputs source
+  runModuleTraced tracer cli inputs source
+  finishTracer tracer

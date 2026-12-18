@@ -36,6 +36,7 @@ import UOp.Schedule.Contraction
 import UOp.Schedule.Physical
 import UOp.Schedule.Spec
 import UOp.TargetProofs
+import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -77,10 +78,11 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
   let startName = if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start"
   mGrp <- internAttrGroup mod (targetFnAttrs mod.opts False False)
+  (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
   let dso = if mod.opts.emitNvptxIr then "" else "dso_local "
       hdr = "define " ++ dso ++ "i32 @main(i32 %argc, ptr %argv)"
-            ++ maybe "" (\g => " #" ++ show g) mGrp ++ " {"
-  withEmittedFnBuf mod hdr (\fb => do
+            ++ maybe "" (\g => " #" ++ show g) mGrp ++ dbgHdr ++ " {"
+  withEmittedFnBuf mod hdr dbgLoc (\fb => do
     let ctx = MkEmitCtx mod fb
     startSym <- declRt mod startName lVoid [lPtr, lI32, lPtr] EffDefault True False False
     _ <- emitCall ctx CCC lVoid startSym
@@ -121,6 +123,36 @@ emitCrossCguFnDecl mod idx = do
   _ <- declareHiddenExtern mod (MkExternDecl fg.fnName retAttrs fnAttrs sig.retTy pSpecs (not mod.opts.emitNvptxIr) sig.cc)
   pure ()
 
+firstRealLoc : List UOpNode -> Maybe Loc
+firstRealLoc [] = Nothing
+firstRealLoc (nd :: rest) = case nd.instr of
+  InstGuard _ _ loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  InstCrash _ loc   => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  InstMemoForce loc => if loc.file /= "" && loc.line > 0 then Just loc else firstRealLoc rest
+  _                 => firstRealLoc rest
+
+moduleFileFromDispName : String -> Maybe Loc
+moduleFileFromDispName disp =
+  let parts = takeUpperMod (splitDots (unpack disp))
+  in case parts of
+       [] => Nothing
+       ms => Just (MkLoc (fastJoinBy "/" ms ++ ".idr") 1 1)
+  where
+    splitDots : List Char -> List String
+    splitDots cs = go cs [] []
+      where
+        go : List Char -> List Char -> List String -> List String
+        go [] cur acc = reverse (pack (reverse cur) :: acc)
+        go ('.' :: rs) cur acc = go rs [] (pack (reverse cur) :: acc)
+        go (c :: rs) cur acc = go rs (c :: cur) acc
+
+    takeUpperMod : List String -> List String
+    takeUpperMod [] = []
+    takeUpperMod [_] = []
+    takeUpperMod (seg :: rest) = case unpack seg of
+      (c0 :: _) => if c0 >= 'A' && c0 <= 'Z' then seg :: takeUpperMod rest else []
+      []        => []
+
 emitModuleFn : ModCtx s -> Bool -> Nat -> ST s ()
 emitModuleFn mod hasMainEntry idx = do
   Just sig <- readSTVec mod.fnSigsByIdx idx
@@ -142,6 +174,11 @@ emitModuleFn mod hasMainEntry idx = do
                          , if mustProg then Just "mustprogress" else Nothing
                          ]
   mGrp <- internAttrGroup mod fullAttrs
+  let dispName = demangleCrashFnName fg.fnName
+      mDbgLoc  = case mod.debugCtx of
+                   Nothing => Nothing
+                   Just _  => firstRealLoc fg.nodes <|> moduleFileFromDispName dispName
+  (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
   let qual = case mod.shardRole of
                ShardSingle =>
                  (if hasMainEntry then "internal " else "")
@@ -152,8 +189,8 @@ emitModuleFn mod hasMainEntry idx = do
       ps   = formatParamList mod.layouts fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
-             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ " {"
-  withEmittedFnBuf mod hdr (\fb => case job of
+             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ " {"
+  withEmittedFnBuf mod hdr dbgLoc (\fb => case job of
     Just task => emitOrderedJob (MkEmitCtx mod fb) task
     Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC FreshCells)
   whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) $ do
@@ -238,11 +275,23 @@ renderModuleWithNameST mod srcName = do
   unlessST (mod.opts.emitNvptxIr || hwBackend mod.opts.target.hw == BackendWasm64) $ do
     picId <- readSTRef nextIdRef
     let pieId = S picId
-    writeSTRef nextIdRef (S pieId)
-    _ <- pushSTVec namedMd ("!llvm.module.flags = !{!" ++ show picId ++ ", !" ++ show pieId ++ "}")
     _ <- pushSTVec extraMd (picId, "!{i32 8, !\"PIC Level\", i32 2}")
     _ <- pushSTVec extraMd (pieId, "!{i32 7, !\"PIE Level\", i32 2}")
-    pure ()
+    case mod.debugCtx of
+      Nothing => do
+        writeSTRef nextIdRef (S pieId)
+        _ <- pushSTVec namedMd ("!llvm.module.flags = !{!" ++ show picId ++ ", !" ++ show pieId ++ "}")
+        pure ()
+      Just dctx => do
+        let dwVerId = S pieId
+            diVerId = S dwVerId
+        writeSTRef nextIdRef (S diVerId)
+        _ <- pushSTVec extraMd (dwVerId, "!{i32 7, !\"Dwarf Version\", i32 4}")
+        _ <- pushSTVec extraMd (diVerId, "!{i32 2, !\"Debug Info Version\", i32 3}")
+        _ <- pushSTVec namedMd ("!llvm.dbg.cu = !{!" ++ show dctx.cuId ++ "}")
+        _ <- pushSTVec namedMd ("!llvm.module.flags = !{!" ++ show picId ++ ", !" ++ show pieId
+                                ++ ", !" ++ show dwVerId ++ ", !" ++ show diVerId ++ "}")
+        pure ()
   ks <- toListSTVec mod.nvptxKernels
   unlessST (isNil ks) $ do
     refsVec <- newSTVec (length ks)

@@ -19,6 +19,7 @@ import UOp.Emit.Driver
 import UOp.ExtSym
 import UOp.Op
 import UOp.TargetProofs
+import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.STTables
@@ -118,12 +119,22 @@ cellArgAttrs d = fmtAttrs
 public export
 targetFnAttrs : LlvmEmitOptions -> Bool -> Bool -> String
 targetFnAttrs opts cold noInline =
-  let cpu = if opts.emitNvptxIr then "sm_86" else targetCpuFlag opts.target.targetId
-      ft  = if opts.emitNvptxIr then "+ptx80" else opts.target.features
+  let cpu      = if opts.emitNvptxIr then "sm_86" else targetCpuFlag opts.target.targetId
+      ft       = if opts.emitNvptxIr then "+ptx80" else opts.target.features
+      isCpu    = not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu
+      -- Match `idris_rt.thin.o` (compiled with `-Zbranch-protection=bti,pac-ret`
+      -- on Apple Silicon) so ThinLTO inlines runtime fast paths across modules,
+      -- and preserve frame pointers on Darwin or when emitting debug unwind info.
+      darwinBp = isCpu && opts.target.isDarwin
+      keepFp   = isCpu && (opts.target.isDarwin || opts.debugInfo)
   in fmtAttrs
        [ Just "nounwind"
        , if cold then Just "cold" else Nothing
        , if noInline then Just "noinline" else Nothing
+       , if darwinBp then Just "\"branch-target-enforcement\"" else Nothing
+       , if keepFp then Just "\"frame-pointer\"=\"non-leaf\"" else Nothing
+       , if darwinBp then Just "\"sign-return-address\"=\"non-leaf\"" else Nothing
+       , if darwinBp then Just "\"sign-return-address-key\"=\"a_key\"" else Nothing
        , if cpu /= "" then Just ("\"target-cpu\"=\"" ++ cpu ++ "\"") else Nothing
        , if ft  /= "" then Just ("\"target-features\"=\"" ++ ft ++ "\"") else Nothing
        , if not opts.emitNvptxIr then Just "\"warn-stack-size\"=\"0\"" else Nothing
@@ -485,13 +496,14 @@ emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -
                (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s String
 emitHelperFn mod name retTy retAttrs params cc cold noInline body = do
   mGrp <- internAttrGroup mod (targetFnAttrs mod.opts cold noInline)
+  (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (pStrs, argVals) = mkP 0 params
       hdr = "define internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")
             ++ targetCC mod.opts cc ++ (if retAttrs == "" then "" else retAttrs ++ " ")
             ++ showLlvmTy retTy ++ " " ++ llvmGlobalRef name
             ++ "(" ++ fastJoinBy ", " pStrs ++ ")"
-            ++ maybe "" (\g => " #" ++ show g) mGrp ++ " {"
-  withHelperFnBuf mod hdr (\subCtx => body subCtx argVals)
+            ++ maybe "" (\g => " #" ++ show g) mGrp ++ dbgHdr ++ " {"
+  withHelperFnBuf mod hdr dbgLoc (\subCtx => body subCtx argVals)
   pure name
   where
     mkP : Nat -> List (LlvmTy, String) -> (List String, List LlvmVal)

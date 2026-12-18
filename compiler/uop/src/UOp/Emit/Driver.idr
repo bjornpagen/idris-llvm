@@ -19,6 +19,7 @@ import UOp.Bits
 import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
+import UOp.Emit.TimeTrace
 import UOp.Pass.Ordered
 import UOp.Pass.Pipeline
 import UOp.Op
@@ -233,6 +234,8 @@ record CompileCli where
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
+  debugInfo      : Bool
+  timeTrace      : Maybe String
   rustPackages   : List String
 
 public export
@@ -283,12 +286,14 @@ record RawCli where
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
+  debugInfo      : Bool
+  timeTrace      : Maybe String
   rustPackages   : List String
 
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
-  CguAuto AdmittedShards False False False True True LtoCacheDefault []
+  CguAuto AdmittedShards False False False True True LtoCacheDefault False Nothing []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -323,6 +328,8 @@ usageText =
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
   ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
   ++ "  --no-lto-cache                Disable incremental ThinLTO cache\n"
+  ++ "  -g, --debug                   Emit DWARF v4 line/inline debug info (and .dSYM on macOS)\n"
+  ++ "  --time-trace=<path.json>      Write Chrome/Perfetto/Tracy JSON phase trace\n"
   ++ "  --stats                       Print target, CGU, layout, and stack-size stats\n"
   ++ "  --dump-layout                 Print DMP pointer-first and niche ADT layouts\n"
   ++ "  --print-cpu-flags             Print target clang CPU flags and exit\n"
@@ -365,7 +372,8 @@ parseCli args = go args emptyRawCli
                         BackendCpu => r.placement
                         _          => SingleShard
           cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy placement
-                    r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache r.rustPackages
+                    r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache
+                    r.debugInfo r.timeTrace r.rustPackages
           inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
                   _ => Left "checking and interface queries do not write output files"
@@ -432,6 +440,12 @@ parseCli args = go args emptyRawCli
     go ("--shards=1" :: rest) r            = go rest ({ placement := SingleShard } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
+    go ("--debug" :: rest) r               = go rest ({ debugInfo := True } r)
+    go ("-g" :: rest) r                    = go rest ({ debugInfo := True } r)
+    go ("--time-trace" :: p :: rest) r     = if trim p == ""
+                                               then Left "empty path after --time-trace"
+                                               else go rest ({ timeTrace := Just p } r)
+    go ("--time-trace" :: []) _            = Left "missing argument after --time-trace"
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
     go ("--no-opt" :: rest) r              = go rest ({ optimize := False } r)
     go ("--no-lto" :: rest) r              = go rest ({ enableLto := False } r)
@@ -479,10 +493,16 @@ parseCli args = go args emptyRawCli
                     Nothing =>
                       case stripPrefixStr "--save-request=" arg of
                         Just path => go rest ({ saveRequest := Just path } r)
-                        Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-                          else case r.inputPath of
-                                 Nothing => go rest ({ inputPath := Just arg } r)
-                                 Just _  => Left "multiple input files specified"
+                        Nothing =>
+                          case stripPrefixStr "--time-trace=" arg of
+                            Just path =>
+                              if trim path == ""
+                                then Left "empty path for --time-trace="
+                                else go rest ({ timeTrace := Just path } r)
+                            Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
+                              else case r.inputPath of
+                                     Nothing => go rest ({ inputPath := Just arg } r)
+                                     Just _  => Left "multiple input files specified"
 
 -- 3. Pure Stack-Size Parsers & Compile-Time Acyclic Stack-Depth Verification
 
@@ -1223,6 +1243,8 @@ record DriverOptions where
   checkedRuntime : Bool
   enableLto      : Bool
   ltoCacheDir    : Maybe String
+  debugInfo      : Bool
+  tracer         : TimeTracer
   programName    : String
   outputPath     : String
   toolchain      : ToolchainPaths
@@ -1330,14 +1352,14 @@ linkInputs opts =
   in map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
      ++ [opts.toolchain.runtimeDir ++ lib] ++ maybe [] (\g => if g == "" then [] else [g]) opts.toolchain.gmpArchive
 
-||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
-||| incremental cache + lld everywhere (never mold).
-public export
-linkExeArgs : DriverOptions -> List String -> String -> List String
-linkExeArgs opts progInputs builtInput =
+linkExeArgsWithLtoObj : DriverOptions -> Maybe String -> List String -> String -> List String
+linkExeArgsWithLtoObj opts ltoObjDir progInputs builtInput =
   let tc     = opts.toolchain
       tp     = opts.target
       ltoLvl = if opts.optimize then "3" else "0"
+      objArg = case ltoObjDir of
+                 Just d  => if tp.isDarwin then ["-Wl,-object_path_lto," ++ d] else []
+                 Nothing => []
       ltoArg = if opts.enableLto
                  then [ "-flto=thin"
                       , "-O" ++ ltoLvl
@@ -1345,6 +1367,7 @@ linkExeArgs opts progInputs builtInput =
                       , "-Wl,--lto-CGO" ++ ltoLvl
                       ]
                       ++ thinLtoCacheArgs tp opts.ltoCacheDir
+                      ++ objArg
                  else []
   in [ tc.llvmDir ++ "/clang"
      , "--target=" ++ targetTriple tp.targetId
@@ -1360,6 +1383,12 @@ linkExeArgs opts progInputs builtInput =
      ++ linkInputs opts
      ++ executableLayoutArgs tp
      ++ ["-o", opts.outputPath]
+
+||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
+||| incremental cache + lld everywhere (never mold).
+public export
+linkExeArgs : DriverOptions -> List String -> String -> List String
+linkExeArgs opts = linkExeArgsWithLtoObj opts Nothing
 
 -- 6. Stack-Report Sidecar Codecs & Unboxed 128-Bit Cache Fingerprinting
 
@@ -1518,12 +1547,13 @@ runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
     environment =
       if fingerprint opts then
         let tp = opts.target
-            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v5") (targetTriple tp.targetId)
+            h0 = mixStr128 (mixStr128 initHash128 "native-stack-v6") (targetTriple tp.targetId)
             h1 = mixStr128 h0 (targetCpuFlag tp.targetId)
             h2 = mixStr128 h1 tp.features
             h3 = mixWord128 h2 ((if opts.optimize then 1 else 0)
                               + (if opts.checkedRuntime then 2 else 0)
-                              + (if tp.isDarwin then 4 else 0))
+                              + (if tp.isDarwin then 4 else 0)
+                              + (if opts.debugInfo then 8 else 0))
             base = mixWord128 h3 (cast tp.redZoneBytes)
             seed = if isNil opts.imports then base else
                      mixWord128 (mixWord128 base (cast opts.reactor.depth)) (cast opts.reactor.largest)
@@ -1583,7 +1613,8 @@ prepareLinkCache opts dir works keys = case (opts.ltoCacheDir, keys) of
     True <- pure (root /= "" && length works == length hashes && all valid keys)
       | False => pure (Left "invalid or incomplete codegen fingerprints")
     let file = root ++ "/idris-" ++ targetTriple opts.target.targetId ++
-               (if opts.checkedRuntime then "-checked" else "") ++ ".a"
+               (if opts.checkedRuntime then "-checked" else "") ++
+               (if opts.debugInfo then "-debug" else "") ++ ".a"
         ticket = "llvmcache-idris-" ++ key
         cold = Right (Just (Evidence file ticket Nothing))
     ensureDirExists root
@@ -1741,10 +1772,17 @@ compileShards plan shards opts dir = do
           builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
-      Right () <- writeAllShards workPairs
+      Right () <- traceIO opts.tracer "driver.write_shards" "driver"
+                    [("cgus", show (length shards))] (writeAllShards workPairs)
         | Left err => pure (Left err)
       let opts'   = { outputPath := outPath, programName := progName } opts
           cguOuts = map (.activeOut) works
+          runDsym : IO (Either String ())
+          runDsym =
+            if opts.debugInfo && tp.isDarwin
+              then map (const ()) <$> traceIO opts.tracer "driver.dsymutil" "driver" []
+                     (runStep "dsymutil" ["/usr/bin/dsymutil", outPath, "-o", outPath ++ ".dSYM"])
+              else pure (Right ())
       if opts.enableLto
         then do
           let built = \r => emitProgramBuiltIR tp progName r.maxStackBytes r.maxFrameBytes
@@ -1757,24 +1795,36 @@ compileShards plan shards opts dir = do
           let initial = nativeStack opts plan smEmpty
           Right () <- writeFile builtLl (built initial)
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
+          ltoObjDir <- if opts.debugInfo && tp.isDarwin
+                         then let d = dir ++ "/lto_objs" in do ignore (createDir d); pure (Just d)
+                         else pure Nothing
           let jobs = map (buildCguJob opts') works ++
                      [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
-          Right keys <- runParallelJobs opts' jobs | Left err => pure (Left err)
-          Right cache <- prepareLinkCache opts' dir works keys | Left err => pure (Left err)
+          Right keys <- traceIO opts.tracer "driver.opt_cgus" "driver"
+                          [("cgus", show (length works))] (runParallelJobs opts' jobs)
+            | Left err => pure (Left err)
+          Right cache <- traceIO opts.tracer "driver.lto_cache" "driver" []
+                           (prepareLinkCache opts' dir works keys)
+            | Left err => pure (Left err)
           let prior = cache >>= (.measured)
               before = maybe initial (nativeStack opts plan) prior
               paths = map (const dir) cache
-              link = linkExeArgs ({ ltoCacheDir := paths } opts') cguOuts builtObj
+              link = linkExeArgsWithLtoObj ({ ltoCacheDir := paths } opts') ltoObjDir cguOuts builtObj
           Right _ <- (if bounds before == bounds initial then pure (Right "") else update before)
             | Left err => pure (Left err)
-          Right log <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
+          Right log <- traceIO opts.tracer "driver.thinlto_link" "driver"
+                         [("cgus", show (length works)), ("debug", if opts.debugInfo then "1" else "0")]
+                         (runStep "clang(thinlto+lld)" link)
+            | Left err => pure (Left err)
           let fresh = parseWarnStackSizes log
               frames = mergeFrameSizes (fromMaybe smEmpty prior) fresh
               final = nativeStack opts plan frames
               relink = bounds before /= bounds final
           Right (sizes, report) <- (if not relink then pure (Right (frames, final)) else do
                        Right _ <- update final | Left err => pure (Left err)
-                       Right again <- runStep "clang(thinlto+lld)" link | Left err => pure (Left err)
+                       Right again <- traceIO opts.tracer "driver.thinlto_relink" "driver" []
+                                        (runStep "clang(thinlto+lld)" link)
+                         | Left err => pure (Left err)
                        let allFrames = mergeFrameSizes frames (parseWarnStackSizes again)
                            actual = nativeStack opts plan allFrames
                        pure (if bounds actual == bounds final then Right (allFrames, actual)
@@ -1782,12 +1832,14 @@ compileShards plan shards opts dir = do
             | Left err => pure (Left err)
           case cache of
             Just c => when (isNothing prior || relink || not (isNil (smEntries fresh))) $
-                        publishFrames tc dir c sizes
+                        traceIO opts.tracer "driver.publish_cache" "driver" [] (publishFrames tc dir c sizes)
             Nothing => pure ()
+          Right () <- runDsym | Left err => pure (Left err)
           pure (Right (MkDriverResult outPath report))
         else do
           let jobs = map (buildCguJob opts') works
-          Right [] <- runParallelJobs opts' jobs
+          Right [] <- traceIO opts.tracer "driver.compile_cgus" "driver"
+                        [("cgus", show (length works))] (runParallelJobs opts' jobs)
             | Left err => pure (Left err)
             | Right _ => pure (Left "unexpected fingerprints for object jobs")
           Right frames <- collectCguStackFrames jobs
@@ -1798,8 +1850,13 @@ compileShards plan shards opts dir = do
             | Left err => pure (Left ("cannot write " ++ builtLl ++ ": " ++ show err))
           Right _ <- runStep "clang(built.o)" (emitObjArgs tc tp False builtLl builtObj)
             | Left err => pure (Left err)
-          linkRes <- runStep "clang(lld)" (linkExeArgs opts' cguOuts builtObj)
-          pure (MkDriverResult outPath report <$ linkRes)
+          linkRes <- traceIO opts.tracer "driver.lld_link" "driver" []
+                       (runStep "clang(lld)" (linkExeArgs opts' cguOuts builtObj))
+          case linkRes of
+            Left err => pure (Left err)
+            Right _ => do
+              Right () <- runDsym | Left err => pure (Left err)
+              pure (Right (MkDriverResult outPath report))
     (_, _, sh0 :: _) =>
       runSingleArtifactPipeline plan sh0.llvmIr opts outPath baseTmp
     (_, _, []) =>
@@ -1836,6 +1893,9 @@ taggedExecutable plan shards opts dir = do
     | Left err => pure (Left err)
   Right _ <- runStep "publish tagged executable" ["/bin/mv", "-f", "--", image, dest]
     | Left err => pure (Left err)
+  when (opts.debugInfo && opts.target.isDarwin) $ do
+    ignore (runStep "clean old dSYM" ["/bin/rm", "-rf", "--", dest ++ ".dSYM"])
+    ignore (runStep "publish dSYM" ["/bin/mv", "-f", "--", image ++ ".dSYM", dest ++ ".dSYM"])
   pure (Right ({ outputPath := dest } result))
 
 -- Intermediate files belong to this invocation. Names beside the requested
@@ -1845,7 +1905,9 @@ covering
 runLlvmPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> ShardPlan mod lays ->
                   List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
 runLlvmPipeline {lays} mod jobs shards opts = do
-  Right plan <- pure (planStack {lays} opts.target opts.checkedRuntime mod jobs) | Left err => pure (Left err)
+  Right plan <- tracePure opts.tracer "driver.plan_stack" "driver" []
+                  (\() => planStack {lays} opts.target opts.checkedRuntime mod jobs)
+    | Left err => pure (Left err)
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
@@ -1853,6 +1915,12 @@ runLlvmPipeline {lays} mod jobs shards opts = do
                then taggedExecutable plan shards opts dir
                else compileShards plan shards opts dir
   unless opts.keepTemps $ do
+    let ltoDir = dir ++ "/lto_objs"
+    case !(listDir ltoDir) of
+      Left _ => pure ()
+      Right ltoFiles => do
+        traverse_ (\f => ignore (removeFile (ltoDir ++ "/" ++ f))) ltoFiles
+        removeDir ltoDir
     Right files <- listDir dir
       | Left _ => pure ()
     traverse_ (\f => ignore (removeFile (dir ++ "/" ++ f))) files
