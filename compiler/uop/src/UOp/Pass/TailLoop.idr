@@ -619,7 +619,10 @@ nonTailGroups mod = runST (\s => do
 public export
 lowerSelfTailLoopInFn : FnGraph -> Maybe FnGraph
 lowerSelfTailLoopInFn fg0 =
-  if isNil fg0.nodes || isNil fg0.regions || hasLoopBlockingOps fg0 then Nothing
+  if isNil fg0.nodes || isNil fg0.regions
+     || any (\r => r.kind == RgnLoop) fg0.regions
+     || any (\nd => nd.op == OpHole) fg0.nodes
+    then Nothing
   else runST (\s => do
     arena   <- loadFnArenaST {s} fg0
     rCap    <- readSTRef arena.nextRgn

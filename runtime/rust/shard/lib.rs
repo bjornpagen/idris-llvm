@@ -823,6 +823,12 @@ impl Runtime {
                 }
             }
         }
+        if self.count > 1 {
+            unsafe extern "C" {
+                fn idris_rt_enter_multi();
+            }
+            unsafe { idris_rt_enter_multi() };
+        }
         let spawn = self.hooks.create_thread.unwrap_or(libc::pthread_create);
         let mut spawned = 0;
         for i in 1..self.count {

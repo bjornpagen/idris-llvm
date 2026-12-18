@@ -246,6 +246,12 @@ export
 noDirectReturns : DirectReturns
 noDirectReturns = CheckedReturns SM.empty
 
+export
+isDirectTransfer : DirectReturns -> String -> Bool
+isDirectTransfer (CheckedReturns promised) name = case SM.lookup name promised of
+  Just (TransferFields _) => True
+  _ => False
+
 allocates : Nat -> UOpNode -> Bool
 allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse) && not (isImmortalVal n)
 
@@ -254,7 +260,10 @@ checkDirectReturns : DirectReturns -> (m : UIRModule) -> FrameLoans table origin
                      Either String ()
 checkDirectReturns (CheckedReturns promised) m loans =
   if null promised then Right () else do
-    let seen = foldl collect SM.empty m.fns
+    let wrappers = foldl (\s, a => case a.continuation of
+          Sentinel => if isJust (SM.lookup a.original promised) then SM.insert a.caller () s else s
+          _ => s) SM.empty (activations loans)
+        seen = foldl (collect wrappers) SM.empty m.fns
         entries = foldl (entry seen) SM.empty (activations loans)
     reached <- runST (\s => do
       incoming <- newSTRef {s} (Right SM.empty)
@@ -270,11 +279,11 @@ checkDirectReturns (CheckedReturns promised) m loans =
             SM.SortedMap String String
     entry seen entries a = case a.continuation of
       Sentinel => fromMaybe entries $ do
-        ObserveAs _ ScalarWorker <- SM.lookup a.caller promised | _ => Nothing
+        ObserveAs _ ScalarWorker <- SM.lookup a.original promised | _ => Nothing
         wrapper <- SM.lookup a.caller seen
         site <- lookupNode a.site wrapper.nodes
         InstCall target <- pure site.instr | _ => Nothing
-        pure (SM.insert target a.caller entries)
+        pure (SM.insert target a.original entries)
       _ => entries
 
     visit : SM.SortedMap String String -> String -> String -> Bool -> SM.SortedMap String () ->
@@ -290,8 +299,10 @@ checkDirectReturns (CheckedReturns promised) m loans =
           TransferFields _ =>
             if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
 
-    collect : SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
-    collect fs g = if isJust (SM.lookup g.fnName promised) then SM.insert g.fnName g fs else fs
+    collect : SM.SortedMap String () -> SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
+    collect wrappers fs g =
+      if isJust (SM.lookup g.fnName promised) || isJust (SM.lookup g.fnName wrappers)
+        then SM.insert g.fnName g fs else fs
     check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, ReturnLaw) -> Either String ()
     check seen reached (name, law) = do
       Just g <- pure (SM.lookup name seen) | Nothing => Left (name ++ " lost its worker")

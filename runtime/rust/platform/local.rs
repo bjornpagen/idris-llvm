@@ -7,12 +7,19 @@
 use core::{
     ffi::c_void,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 
 static mut START: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
 static mut KEY: libc::pthread_key_t = 0;
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+// Monotonic shard ownership state encoded in one word (zero TLS sections):
+//   0 (null)  : no shard has attached yet
+//   ptr (> 1) : the first and sole shard ever attached in this process
+//   1 (MULTI) : more than one shard attached, or the sole shard detached
+const MULTI: *mut c_void = ptr::without_provenance_mut(1);
+static SOLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 #[cfg(target_os = "linux")]
 type Affinity = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -100,20 +107,68 @@ pub(crate) fn initialise(
 #[inline(always)]
 pub(crate) fn registered() -> *mut c_void {
     if PUBLISHED.load(Ordering::Acquire) {
-        unsafe { current() }
+        unsafe { libc::pthread_getspecific(KEY) }
     } else {
         ptr::null_mut()
     }
 }
 
-// The caller has observed publication before entering managed execution.
+// When non-None, this thread is the only shard that has ever attached in this
+// process, proving both `current() == p` and single-origin heap ownership.
 #[inline(always)]
-pub(crate) unsafe fn current() -> *mut c_void {
+pub(crate) fn sole() -> Option<*mut c_void> {
+    let p = SOLE.load(Ordering::Relaxed);
+    if p.addr() > 1 { Some(p) } else { None }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn current_slow() -> *mut c_void {
     unsafe { libc::pthread_getspecific(KEY) }
 }
 
-pub(crate) unsafe fn set(value: *mut c_void) -> Result<(), i32> {
+// The caller has observed publication before entering managed execution.
+#[inline(always)]
+pub(crate) unsafe fn current() -> *mut c_void {
+    if let Some(p) = sole() {
+        return p;
+    }
+    unsafe { current_slow() }
+}
+
+// Called strictly before spawning any additional shard thread so the
+// pthread_create happens-before edge guarantees every thread sees MULTI.
+#[unsafe(no_mangle)]
+pub extern "C" fn idris_rt_enter_multi() {
+    SOLE.store(MULTI, Ordering::Release);
+}
+
+pub(crate) unsafe fn bind(value: *mut c_void) -> Result<(), i32> {
     match unsafe { libc::pthread_setspecific(KEY, value) } {
+        0 => {
+            if SOLE
+                .compare_exchange(ptr::null_mut(), value, Ordering::Release, Ordering::Relaxed)
+                .is_err()
+            {
+                SOLE.store(MULTI, Ordering::Release);
+            }
+            Ok(())
+        }
+        error => Err(error),
+    }
+}
+
+pub(crate) unsafe fn restore(value: *mut c_void) -> Result<(), i32> {
+    SOLE.store(MULTI, Ordering::Release);
+    match unsafe { libc::pthread_setspecific(KEY, value) } {
+        0 => Ok(()),
+        error => Err(error),
+    }
+}
+
+pub(crate) unsafe fn unbind() -> Result<(), i32> {
+    SOLE.store(MULTI, Ordering::Release);
+    match unsafe { libc::pthread_setspecific(KEY, ptr::null_mut()) } {
         0 => Ok(()),
         error => Err(error),
     }

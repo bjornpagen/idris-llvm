@@ -259,11 +259,11 @@ target graphs a = do
   _ <- workerPair g.graph
   n <- node g a.site
   InstCall name <- pure n.instr | _ => Nothing
-  pure (a.caller, name, a.dispatch)
+  pure (a.original, name, a.dispatch)
 
 destinations : Targets -> Activation -> Route -> Claims -> Check Claims
 destinations targets a r all = case (a.continuation, a.destinations) of
-  (Sentinel, []) => case SM.lookup a.caller targets of
+  (Sentinel, []) => case SM.lookup a.original targets of
     Nothing => Right all
     Just ends => Right $ update (fst ends) (\c => {passed.exits := Just ends} c)
                        $ update a.caller (\c => {passed.wrapper := Just a.site, passed.exits := Just ends} c) all

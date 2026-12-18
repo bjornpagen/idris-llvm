@@ -18,6 +18,12 @@ pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
     if unsafe { super::ordered::idris_rt_reactor_attach() } != 0 {
         return null_mut();
     }
+    if workers > 1 {
+        unsafe extern "C" {
+            fn idris_rt_enter_multi();
+        }
+        unsafe { idris_rt_enter_multi() };
+    }
     let request = Request { workers, ..Request::default() };
     admission::start(request, Hooks::default(), Launch::Hosted)
         .map_or(null_mut(), |(rt, _)| rt)

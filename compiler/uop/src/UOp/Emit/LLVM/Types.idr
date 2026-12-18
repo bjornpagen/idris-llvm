@@ -8,6 +8,7 @@ module UOp.Emit.LLVM.Types
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Data.String
 import Linear.ST
 import UOp.Arena
@@ -618,25 +619,264 @@ record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) whe
   fnSigByName : StrMap FnEmitSig
   scratch     : FnScratch s
 
+ctorCellBytes : LayoutTable -> Nat -> Nat -> Maybe Nat
+ctorCellBytes lays sid cid = do
+  si <- findSum sid lays
+  cl <- findCtor cid si
+  if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
+
+markUnsizedCtor : SumTable s (UnsizedCells s) -> STRef s Bool -> Nat -> Nat -> ST s Bool
+markUnsizedCtor unsized anyMarkedRef sid cid = do
+  entry <- lookupSumEntry unsized sid
+  case entry of
+    Just RawSum => pure False
+    Just (ReusedCtors cs) => do
+      already <- containsNatMap cs cid
+      ifST already (pure False) (do insertNatMap cs cid (); writeSTRef anyMarkedRef True; pure True)
+    Nothing => do
+      cs <- newSTNatMap 4
+      insertNatMap cs cid ()
+      putSumEntry unsized sid (ReusedCtors cs)
+      writeSTRef anyMarkedRef True
+      pure True
+
+checkUnsized : LayoutTable -> SumTable s (UnsizedCells s) -> Nat -> Maybe Nat -> ST s Bool
+checkUnsized lays unsized sid mcid = do
+  entry <- lookupSumEntry unsized sid
+  case entry of
+    Nothing => pure False
+    Just RawSum => pure True
+    Just (ReusedCtors cs) => case mcid of
+      Just cid => containsNatMap cs cid
+      Nothing => case findSum sid lays of
+        Nothing => pure True
+        Just si => anyListST (\cl => containsNatMap cs cl.ctorId) si.ctors
+
+data TokOrigin = TokUnknown | TokKnown (List (Nat, Maybe Nat, Nat))
+
+mergeTokOrigin : TokOrigin -> TokOrigin -> TokOrigin
+mergeTokOrigin TokUnknown _ = TokUnknown
+mergeTokOrigin _ TokUnknown = TokUnknown
+mergeTokOrigin (TokKnown a) (TokKnown b) = TokKnown (a ++ b)
+
+localTokOriginST : LayoutTable -> STTable s Definition -> UOpId -> ST s TokOrigin
+localTokOriginST lays defs tok = do
+  mTok <- lookupST defs tok
+  case mTok of
+    Just (Result rst) => case (rst.instr, rst.src) of
+      (InstReset (TakeFields srcSid srcCid), _) =>
+        pure (case ctorCellBytes lays srcSid srcCid of
+          Just b => TokKnown [(srcSid, Just srcCid, b)]
+          Nothing => TokUnknown)
+      (InstReset ReleaseFields, src :: _) => do
+        mSrc <- lookupST defs src
+        pure (case map defTy mSrc of
+          Just (TSum srcSid) => case findSum srcSid lays >>= (.uniformCellBytes) of
+            Just b => TokKnown [(srcSid, Nothing, b)]
+            Nothing => TokUnknown
+          _ => TokUnknown)
+      _ => pure TokUnknown
+    _ => pure TokUnknown
+
+mergeTokMap : Ord k => k -> TokOrigin -> SM.SortedMap k TokOrigin -> SM.SortedMap k TokOrigin
+mergeTokMap k o m = case SM.lookup k m of
+  Nothing => SM.insert k o m
+  Just prev => SM.insert k (mergeTokOrigin prev o) m
+
+findRootArgIdx : UOpId -> List BlockArg -> Maybe Nat
+findRootArgIdx target = go 0
+  where
+    go : Nat -> List BlockArg -> Maybe Nat
+    go _ [] = Nothing
+    go k (a :: rest) = if a.argId == target then Just k else go (S k) rest
+
+buildArmTagMapST : FnGraph -> ST s (STNatMap s Integer)
+buildArmTagMapST fg = do
+  let rCap = regionCapacity fg
+  tags <- newSTNatMap (max 4 rCap)
+  ns <- newSTNatMap (max 4 (definitionCapacity fg))
+  forEachST fg.nodes (\nd => insertNatMap ns nd.nodeId nd)
+  forEachST fg.regions (\rn => do
+    mTerm <- lookupNatMap ns rn.term
+    whenJustST mTerm (\tn => case tn.instr of
+      InstSwitch arms _ => forEachST arms (\(k, armR) => insertNatMap tags armR k)
+      _ => pure ()))
+  -- Propagate switch-arm tags to child regions without their own tag.
+  whileFuelST (S (length fg.regions)) $ do
+    changed <- newSTRef False
+    forEachST fg.regions (\rn => do
+      has <- containsNatMap tags rn.rgnId
+      unlessST has $ whenJustST rn.parent (\p => do
+        mp <- lookupNatMap tags p
+        whenJustST mp (\k => do insertNatMap tags rn.rgnId k; writeSTRef changed True)))
+    readSTRef changed
+  pure tags
+
 public export
 newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
 newSharedModMeta uir lays opts = do
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
   scratch <- newFnScratch
   -- A reuse token carries no size and can cross function and shard boundaries.
+  -- Only mark a constructor unsized when a reuse can actually supply a cell
+  -- of a different (or unknown) allocation size class.
   unsized <- newSumTable lays
-  forEachST uir.fns (\fg => forEachST fg.nodes (\nd => case nd.instr of
-    InstReuse sid cid _ => do
-      entry <- lookupSumEntry unsized sid
-      case entry of
-        Just RawSum => pure ()
-        Just (ReusedCtors cs) => insertNatMap cs cid ()
-        Nothing => do
-          cs <- newSTNatMap 4
-          insertNatMap cs cid ()
-          putSumEntry unsized sid (ReusedCtors cs)
-    InstAlloc _ => case nd.ty of TSum sid => putSumEntry unsized sid RawSum; _ => pure ()
-    _ => pure ()))
+  depsRef <- newSTRef (the (List (Nat, Maybe Nat, Nat, Nat)) [])
+  anyMarkedRef <- newSTRef False
+  let markCtor = markUnsizedCtor unsized anyMarkedRef
+  let hasCrossFnTok = any (\fg => any (\p => fst p == TReuseTok) fg.params) uir.fns
+  paramMapRef <- newSTRef (the (SM.SortedMap (String, Nat) TokOrigin) SM.empty)
+  whenST hasCrossFnTok $ do
+    let nFns = length uir.fns
+    fnIdxMapRef <- newSTRef (the (StrMap Nat) smEmpty)
+    idx0 <- newSTRef (the Nat 0)
+    forEachST uir.fns (\fg => do
+      fi <- readSTRef idx0; writeSTRef idx0 (S fi)
+      modifySTRef fnIdxMapRef (smInsert fg.fnName fi))
+    fnIdxMap <- readSTRef fnIdxMapRef
+    -- Undirected connected components over tail calls group each framed
+    -- worker with its return dispatcher and continuations without crossing
+    -- sentinel `InstCall` boundaries.
+    uf <- newSTUnionFind (max 1 nFns)
+    idxRef <- newSTRef (the Nat 0)
+    forEachST uir.fns (\fg => do
+      fi <- readSTRef idxRef; writeSTRef idxRef (S fi)
+      forEachST fg.nodes (\nd => case nd.instr of
+        InstTailCall nm => whenJustST (smLookup nm fnIdxMap) (\cfi => ignore (unionUF uf fi cfi))
+        _ => pure ()))
+    taintedGroups <- newSTBitSet (max 1 nFns)
+    frameMapRef <- newSTRef (the (SM.SortedMap (Nat, Integer, Nat) TokOrigin) SM.empty)
+    -- Pass A: collect frame-stored TReuseTok origins keyed by (group, contTag, offset).
+    idxA <- newSTRef (the Nat 0)
+    forEachST uir.fns (\fg => do
+      fi <- readSTRef idxA; writeSTRef idxA (S fi)
+      whenST (any (\nd => nd.op == OpFrameOp) fg.nodes) $ do
+        defs <- definitionTableST fg
+        grp <- findUF uf fi
+        forEachST fg.regions (\rn => do
+          let hasTokStore = any (\u => True) rn.stmts
+          whenST hasTokStore $ do
+            pushRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
+            multiPush <- newSTRef False
+            tokStores <- newSTVec 4
+            forEachST rn.stmts (\u => do
+              Just (Result nd) <- lookupST defs u | _ => pure ()
+              case (nd.instr, nd.src) of
+                (InstFrameOp FramePush sz, _) => do
+                  prev <- readSTRef pushRef
+                  case prev of
+                    Nothing => writeSTRef pushRef (Just (nd.nodeId, sz))
+                    Just _ => writeSTRef multiPush True
+                (InstFrameOp FrameFieldStore off, [p, v]) => do
+                  Just dv <- lookupST defs v | Nothing => pure ()
+                  whenST (defTy dv == TReuseTok) (ignore (pushSTVec tokStores (off, p, v)))
+                _ => pure ())
+            nToks <- lenSTVec tokStores
+            whenST (nToks > 0) $ do
+              mp <- readSTRef multiPush
+              mPush <- readSTRef pushRef
+              case (mp, mPush) of
+                (False, Just (pushId, sz)) => ifST (sz < 8) (setBitST taintedGroups grp) $ do
+                  let tagOff = minus sz 8
+                  tagRef <- newSTRef (the (Maybe Integer) Nothing)
+                  forEachST rn.stmts (\u => do
+                    Just (Result nd) <- lookupST defs u | _ => pure ()
+                    case (nd.instr, nd.src) of
+                      (InstFrameOp FrameFieldStore off, [p, tv]) =>
+                        whenST (p == pushId && off == tagOff) $ do
+                          Just (Result tnd) <- lookupST defs tv | _ => pure ()
+                          case tnd.instr of
+                            InstConst (CBits W64 _ raw) => writeSTRef tagRef (Just raw)
+                            _ => pure ()
+                      _ => pure ())
+                  mTag <- readSTRef tagRef
+                  case mTag of
+                    Nothing => setBitST taintedGroups grp
+                    Just tag => do
+                      ts <- toListSTVec tokStores
+                      forEachST ts (\(off, p, v) =>
+                        ifST (p /= pushId) (setBitST taintedGroups grp) $ do
+                          orig <- localTokOriginST lays defs v
+                          modifySTRef frameMapRef (mergeTokMap (grp, tag, off) orig))
+                _ => setBitST taintedGroups grp))
+    -- Pass B: collect TReuseTok origins passed into function parameters.
+    fMap <- readSTRef frameMapRef
+    idxB <- newSTRef (the Nat 0)
+    forEachST uir.fns (\fg => do
+      fi <- readSTRef idxB; writeSTRef idxB (S fi)
+      let usesTok = any (\nd => nd.ty == TReuseTok) fg.nodes || any (\p => fst p == TReuseTok) fg.params
+      whenST usesTok $ do
+        defs <- definitionTableST fg
+        grp <- findUF uf fi
+        tainted <- testBitST taintedGroups grp
+        armTags <- ifST (any (\nd => nd.op == OpFrameOp) fg.nodes)
+                     (buildArmTagMapST fg) (newSTNatMap 1)
+        forEachST fg.nodes (\nd => whenJustST (directCallee nd) (\calleeNm => do
+          let walkArgs : Nat -> List UOpId -> ST s ()
+              walkArgs _ [] = pure ()
+              walkArgs k (u :: us) = do
+                Just du <- lookupST defs u | Nothing => walkArgs (S k) us
+                whenST (defTy du == TReuseTok) $ do
+                  orig <- case du of
+                    Result rn => case rn.instr of
+                      InstReset _ => localTokOriginST lays defs u
+                      InstFrameOp FrameFieldLoad off =>
+                        ifST tainted (pure TokUnknown) $ do
+                          mTag <- lookupNatMap armTags rn.home
+                          pure (case mTag of
+                            Just tag => fromMaybe TokUnknown (SM.lookup (grp, tag, off) fMap)
+                            Nothing => TokUnknown)
+                      _ => pure TokUnknown
+                    _ => pure TokUnknown
+                  modifySTRef paramMapRef (mergeTokMap (calleeNm, k) orig)
+                walkArgs (S k) us
+          walkArgs 0 nd.src)))
+  paramMap <- readSTRef paramMapRef
+  forEachST uir.fns (\fg => do
+    let needsScan = any (\nd => nd.op == OpReuse || nd.op == OpAlloc) fg.nodes
+    whenST needsScan $ do
+      defs <- definitionTableST fg
+      let rootArgs = fromMaybe [] fg.rootArgs
+      forEachST fg.nodes (\nd => case nd.instr of
+        InstReuse sid cid plan =>
+          unlessST (keepsTag plan) $ case nd.src of
+            tok :: _ => do
+              let dstBytes = ctorCellBytes lays sid cid
+              mTok <- lookupST defs tok
+              orig <- case mTok of
+                Just (Result _) => localTokOriginST lays defs tok
+                Just (Argument rId _) =>
+                  ifST (rId == fg.root && fg.fnName /= uir.entryName)
+                    (pure (case findRootArgIdx tok rootArgs of
+                       Just k => fromMaybe TokUnknown (SM.lookup (fg.fnName, k) paramMap)
+                       Nothing => TokUnknown))
+                    (pure TokUnknown)
+                Nothing => pure TokUnknown
+              case orig of
+                TokKnown srcs@(_ :: _) =>
+                  if isJust dstBytes && all (\(_, _, b) => Just b == dstBytes) srcs
+                    then forEachST srcs (\(srcSid, mSrcCid, _) =>
+                           unlessST (srcSid == sid && mSrcCid == Just cid)
+                             (modifySTRef depsRef ((srcSid, mSrcCid, sid, cid) ::)))
+                    else ignore (markCtor sid cid)
+                _ => ignore (markCtor sid cid)
+            [] => ignore (markCtor sid cid)
+        InstAlloc _ => case nd.ty of
+          TSum sid => do putSumEntry unsized sid RawSum; writeSTRef anyMarkedRef True
+          _ => pure ()
+        _ => pure ()))
+  -- Propagate unsized taint along same-size cross-constructor reuse edges.
+  anyMarked <- readSTRef anyMarkedRef
+  whenST anyMarked $ do
+    deps <- readSTRef depsRef
+    whileFuelST (S (length deps)) (do
+      changed <- newSTRef False
+      forEachST deps (\(srcSid, mSrcCid, dstSid, dstCid) => do
+        bad <- checkUnsized lays unsized srcSid mSrcCid
+        whenST bad $ do
+          added <- markCtor dstSid dstCid
+          whenST added (writeSTRef changed True))
+      readSTRef changed)
   steps <- newSumTable lays
   pure (MkSharedModMeta steps unsized fnSigsByIdx fnSigByName scratch)
 

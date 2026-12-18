@@ -13,6 +13,7 @@ import Data.Maybe
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
+import UOp.Effects
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -20,6 +21,7 @@ import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
 import UOp.Pass.Borrow
+import UOp.Pass.InlineGraph
 import UOp.Pass.Ordered
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
@@ -446,6 +448,271 @@ closeFold wanted seed g = do
   _ <- guard (wanted == op && all (\n => directCallee n /= Just g.fnName) result.nodes)
   pure result
 
+-- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
+--
+-- Handles self-recursive boolean functions where a self-call is followed by
+-- pure/read-only work and combined at a single exit with `where(b, True, r)`
+-- (`BoolOr`) or `where(b, r, False)` (`BoolAnd`). When all parameters are
+-- borrowed or scalar and recursion is structurally decreasing on a sum
+-- argument, lowers directly to a short-circuiting `RgnLoop` with no extra
+-- accumulator; otherwise lowers to an accumulator `RgnLoop`.
+
+data BoolAccumOp = BoolOr | BoolAnd
+
+Eq BoolAccumOp where
+  BoolOr  == BoolOr  = True
+  BoolAnd == BoolAnd = True
+  _ == _ = False
+
+boolIdentity : BoolAccumOp -> Bool
+boolIdentity BoolOr  = False
+boolIdentity BoolAnd = True
+
+boolAbsorbing : BoolAccumOp -> Bool
+boolAbsorbing BoolOr  = True
+boolAbsorbing BoolAnd = False
+
+record BoolArm where
+  constructor MkBoolArm
+  op     : BoolAccumOp
+  call   : UOpNode
+  retRgn : RegionId
+  retNd  : UOpNode
+  comb   : UOpNode
+  peer   : UOpId
+
+isPureReadNode : UOpNode -> Bool
+isPureReadNode nd = case nd.instr of
+  InstConst _ => True
+  InstAlu op => not (elem op [AluUDiv, AluURem, AluEuclidDiv, AluEuclidMod])
+  InstCast c => not (castNeedsFinite c)
+  InstWhere => True
+  InstTag => True
+  InstField _ _ _ => True
+  InstIsUnique => True
+  InstCon _ _ _ => True
+  InstDup => True
+  InstDrop _ => True
+  InstReset _ => True
+  InstReuse _ _ _ => True
+  InstSwitch _ _ => True
+  InstJump _ => True
+  InstReturn => True
+  InstExtCall (BuiltinCall bs) =>
+    let sym = builtinExtSym bs
+    in canEliminate sym.effects && not (extSymInvalidatesHeapReads sym)
+  _ => False
+
+computeTotalPureFnsST : UIRModule -> STBitSet s -> StrMap Nat -> Nat -> ST s (STBitSet s)
+computeTotalPureFnsST mod multi fnIds nFns = do
+  totalBS <- newSTBitSet (max 1 nFns)
+  callDeps <- newSTIdTable (max 1 nFns) (the (List Nat) [])
+  idxRef <- newSTRef (the Nat 0)
+  forEachST mod.fns (\fg => do
+    i <- readSTRef idxRef
+    writeSTRef idxRef (S i)
+    let bad = any (\nd => case nd.instr of
+          InstCall _ => False
+          InstTailCall _ => False
+          _ => not (isPureReadNode nd)) fg.nodes
+    unlessST bad $ do
+      okRef <- newSTRef True
+      forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+        Nothing => pure ()
+        Just nm => case smLookup nm fnIds of
+          Just ci => whenST (ci /= i) (modifyIdTable callDeps i (ci ::))
+          Nothing => writeSTRef okRef False)
+      whenST !(readSTRef okRef) $ do
+        inM <- testBitST multi i
+        unlessST (inM || any (\r => r.kind == RgnLoop) fg.regions) $ do
+          let selfNodes = filter (\nd => directCallee nd == Just fg.fnName) fg.nodes
+          ifST (null selfNodes) (setBitST totalBS i) $
+            whenJustST (fastRootRegion fg) (\root => do
+              ns <- loadNodeTblST fg.nodes
+              let decAt : Nat -> UOpId -> Nat -> UOpNode -> ST s Bool
+                  decAt k pId sid sc = case drop k sc.src of
+                    u :: _ => do
+                      Just nd <- lookupST ns u | Nothing => pure False
+                      case (nd.instr, nd.src) of
+                        (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
+                        _ => pure False
+                    [] => pure False
+                  anyDec : Nat -> List BlockArg -> ST s Bool
+                  anyDec _ [] = pure False
+                  anyDec k (a :: rest) = case a.argTy of
+                    TSum sid => do
+                      ok <- allListST (decAt k a.argId sid) selfNodes
+                      ifST ok (pure True) (anyDec (S k) rest)
+                    _ => anyDec (S k) rest
+              okDec <- anyDec 0 root.args
+              whenST okDec (setBitST totalBS i)))
+  whileFuelST (S nFns) $ do
+    changed <- newSTRef False
+    forRangeST 0 nFns (\i => whenST !(testBitST totalBS i) $ do
+      deps <- readIdTableOr callDeps i []
+      bad <- anyListST (\d => map not (testBitST totalBS d)) deps
+      whenST bad $ do clearBitST totalBS i; writeSTRef changed True)
+    readSTRef changed
+  pure totalBS
+
+matchBoolWhereST : STFnArena s -> UOpNode -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
+matchBoolWhereST arena comb callId = case (comb.instr, comb.ty, comb.src) of
+  (InstWhere, TBool, [x, y, z]) => do
+    my <- lookupNodeST arena y
+    mz <- lookupNodeST arena z
+    case my of
+      Just yn => case yn.instr of
+        InstConst (CBool True) =>
+          if x == callId then pure (Just (BoolOr, z))
+          else if z == callId then pure (Just (BoolOr, x))
+          else pure Nothing
+        _ => checkAnd mz x y
+      Nothing => checkAnd mz x y
+  _ => pure Nothing
+  where
+    checkAnd : Maybe UOpNode -> UOpId -> UOpId -> ST s (Maybe (BoolAccumOp, UOpId))
+    checkAnd (Just zn) x y = case zn.instr of
+      InstConst (CBool False) =>
+        if x == callId then pure (Just (BoolAnd, y))
+        else if y == callId then pure (Just (BoolAnd, x))
+        else pure Nothing
+      _ => pure Nothing
+    checkAnd Nothing _ _ = pure Nothing
+
+stmtsAfter : UOpId -> List UOpId -> List UOpId
+stmtsAfter _ [] = []
+stmtsAfter target (u :: us) = if u == target then us else stmtsAfter target us
+
+lowerBoolAccumInFnST : STBitSet s -> StrMap Nat -> FnGraph -> ST s (Maybe FnGraph)
+lowerBoolAccumInFnST totalFns fnIds fg = do
+  let True = fg.retTy == TBool && not (any (\r => r.kind == RgnLoop || isValueSubRgnKind r.kind) fg.regions)
+             && not (any (\n => elem n.op [OpHole, OpFrameOp, OpTailCall]) fg.nodes)
+      | False => pure Nothing
+  let selfCalls = filter (\n => n.instr == InstCall fg.fnName) fg.nodes
+  let True = not (null selfCalls) | False => pure Nothing
+  arena <- loadFnArenaST fg
+  Just body <- lookupRegionST arena fg.root | Nothing => pure Nothing
+  let arity = length body.args
+  nCap <- readSTRef arena.nextNode
+  rCap <- readSTRef arena.nextRgn
+  uses <- countNodeUsesTableST nCap fg.nodes
+  returns <- computeFnRetRgnsST arena.rgnMap fg.regions rCap
+  let canMove : UOpNode -> ST s Bool
+      canMove nd = case nd.instr of
+        InstCall nm => case smLookup nm fnIds of
+          Just ci => testBitST totalFns ci
+          Nothing => pure False
+        _ => pure (isPureReadNode nd)
+  let checkCall : UOpNode -> ST s (Maybe BoolArm)
+      checkCall c = do
+        1 <- readIdTableOr uses c.nodeId 0 | _ => pure Nothing
+        let True = length c.src == arity && c.ty == TBool | False => pure Nothing
+        subBS <- computeDescRgnsST arena.rgnMap fg.regions rCap c.home
+        -- Disallow another self-call in the same subtree.
+        otherSelf <- anyListST (\sc =>
+          if sc.nodeId == c.nodeId then pure False else testBitST subBS sc.home) selfCalls
+        False <- pure otherSelf | True => pure Nothing
+        -- Find all returns inside subBS; require exactly one.
+        retListRef <- newSTRef (the (List UOpNode) [])
+        badRef <- newSTRef False
+        Just callRn <- lookupRegionST arena c.home | Nothing => pure Nothing
+        let afterInCall = stmtsAfter c.nodeId callRn.stmts
+        afterSet <- newSTBitSet nCap
+        forEachST afterInCall (setBitST afterSet)
+        forEachST fg.nodes (\nd => whenST !(testBitST subBS nd.home) $ do
+          let isPost = nd.home /= c.home || nd.nodeId == callRn.term
+          inAfter <- ifST isPost (pure True) (testBitST afterSet nd.nodeId)
+          whenST inAfter $ do
+            whenST (nd.op == OpReturn) (modifySTRef retListRef (nd ::))
+            ok <- canMove nd
+            unlessST ok (writeSTRef badRef True)
+            whenST (nd.op == OpDrop || nd.op == OpReset) $
+              whenST (any (\u => elem u c.src) nd.src) (writeSTRef badRef True))
+        False <- readSTRef badRef | True => pure Nothing
+        [retNd] <- readSTRef retListRef | _ => pure Nothing
+        True <- testBitST returns retNd.home | False => pure Nothing
+        (InstReturn, [combId]) <- pure (retNd.instr, retNd.src) | _ => pure Nothing
+        1 <- readIdTableOr uses combId 0 | _ => pure Nothing
+        Just comb <- lookupNodeST arena combId | Nothing => pure Nothing
+        let True = comb.home == retNd.home | False => pure Nothing
+        Just (op, peer) <- matchBoolWhereST arena comb c.nodeId | Nothing => pure Nothing
+        pure (Just (MkBoolArm op c retNd.home retNd comb peer))
+  Just arms <- mapStrictST checkCall selfCalls | Nothing => pure Nothing
+  let first :: rest = arms | [] => pure Nothing
+  let op = first.op
+  let True = all (\a => a.op == op) rest | False => pure Nothing
+  -- Mode A: short-circuiting direct loop when borrow-only, total/pure, and structurally decreasing.
+  let borrowOnly = all (\a => a.argMode == Borrow || not (isManagedTy a.argTy)) body.args
+  allPure <- ifST borrowOnly
+    (allListST (\nd => case nd.instr of
+       InstCall nm => if nm == fg.fnName then pure True
+                      else case smLookup nm fnIds of
+                        Just ci => testBitST totalFns ci
+                        Nothing => pure False
+       _ => pure (isPureReadNode nd)) fg.nodes)
+    (pure False)
+  structDec <- ifST allPure (checkStructDec body.args arms arena) (pure False)
+  ifST structDec
+    (do _ <- enterLoopST arena body [] []
+        let loopR = body.rgnId
+        removed <- newSTBitSet nCap
+        forEachST arms (\arm => do
+          rHit <- readSTRef arena.nextRgn
+          writeSTRef arena.nextRgn (S rHit)
+          rMiss <- readSTRef arena.nextRgn
+          writeSTRef arena.nextRgn (S rMiss)
+          cAbs <- appendFreshPureST arena TBool rHit [] (InstConst (CBool (boolAbsorbing op)))
+          hitRet <- appendFreshTermST arena rHit [cAbs] InstReturn
+          missJmp <- appendFreshTermST arena rMiss arm.call.src (InstJump loopR)
+          putRegionST arena (MkRegionNode rHit (Just arm.retRgn) RgnSwitchArm [] [] [] hitRet)
+          putRegionST arena (MkRegionNode rMiss (Just arm.retRgn) RgnSwitchArm [] [] [] missJmp)
+          let swKey : Integer = case op of BoolOr => 1; BoolAnd => 0
+          putNodeST arena (mkTermNode arm.retNd.nodeId arm.retRgn [arm.peer] (InstSwitch [(swKey, rHit)] rMiss)).node
+          setBitST removed arm.call.nodeId
+          setBitST removed arm.comb.nodeId)
+        Just <$> compactFnArenaST arena removed)
+    (do lp <- wrapFnBodyInStateLoopST arena body (IdentityValue (CBool (boolIdentity op)) Owned)
+        changed <- newSTBitSet rCap
+        removed <- newSTBitSet nCap
+        let emitCombine : RegionId -> UOpId -> UOpId -> ST s UOpId
+            emitCombine rid a b = do
+              cAbs <- appendFreshPureST arena TBool rid [] (InstConst (CBool (boolAbsorbing op)))
+              case op of
+                BoolOr  => appendFreshPureST arena TBool rid [a, cAbs, b] InstWhere
+                BoolAnd => appendFreshPureST arena TBool rid [a, b, cAbs] InstWhere
+        forEachST arms (\arm => do
+          cAbs <- appendFreshPureST arena TBool arm.comb.home [] (InstConst (CBool (boolAbsorbing op)))
+          let combNd = case op of
+                BoolOr  => (mkPureNode arm.comb.nodeId TBool arm.comb.home [lp.loopStateId, cAbs, arm.peer] InstWhere).node
+                BoolAnd => (mkPureNode arm.comb.nodeId TBool arm.comb.home [lp.loopStateId, arm.peer, cAbs] InstWhere).node
+          putNodeST arena combNd
+          rewriteTermToJumpST arena arm.retNd.nodeId arm.comb.nodeId arm.call.src lp.loopR
+          setBitST changed arm.retRgn
+          setBitST removed arm.call.nodeId)
+        rewriteStateLoopExitsST arena returns lp (testBitST changed)
+          (\rid, val, _ => emitCombine rid lp.loopStateId val)
+        Just <$> compactFnArenaST arena removed)
+  where
+    checkStructDec : List BlockArg -> List BoolArm -> STFnArena s -> ST s Bool
+    checkStructDec params as ar = anyParam 0 params
+      where
+        decAt : Nat -> UOpId -> Nat -> BoolArm -> ST s Bool
+        decAt k pId sid arm = case drop k arm.call.src of
+          u :: _ => do
+            Just nd <- lookupNodeST ar u | Nothing => pure False
+            case (nd.instr, nd.src) of
+              (InstField fSid _ _, [src0]) => pure (fSid == sid && src0 == pId)
+              _ => pure False
+          [] => pure False
+
+        anyParam : Nat -> List BlockArg -> ST s Bool
+        anyParam _ [] = pure False
+        anyParam k (a :: rest) = case a.argTy of
+          TSum sid => do
+            ok <- allListST (decAt k a.argId sid) as
+            ifST ok (pure True) (anyParam (S k) rest)
+          _ => anyParam (S k) rest
+
 -- 3. Top-level Tail pass orchestration
 
 public export
@@ -456,6 +723,7 @@ runTailPassWithStats mod1 layouts = runST (\s => do
     forSuspendingST cg (\scc => case scc of
       _ :: _ :: _ => forEachST scc (setBitST multi)
       _ => pure ())
+    totalFns <- computeTotalPureFnsST mod1 multi names count
     usedRef <- newSTRef names
     indexRef <- newSTRef (the Nat 0)
     outVec  <- newSTVec (max 4 count)
@@ -483,10 +751,14 @@ runTailPassWithStats mod1 layouts = runST (\s => do
           mAcc <- lowerAccumInFnST CountedResult fg
           case mAcc of
             Just (_, fgA) => do _ <- pushSTVec outVec fgA; modifySTRef accRef S
-            Nothing =>
-              case (if inMulti then Nothing else lowerSelfTailLoopInFn fg) of
-                Just fgS => do _ <- pushSTVec outVec fgS; modifySTRef selfRef S
-                Nothing  => do _ <- pushSTVec outVec fg; pure ())
+            Nothing => do
+              mBool <- ifST inMulti (pure Nothing) (lowerBoolAccumInFnST totalFns names fg)
+              case mBool of
+                Just fgB => do _ <- pushSTVec outVec fgB; modifySTRef accRef S
+                Nothing =>
+                  case (if inMulti then Nothing else lowerSelfTailLoopInFn fg) of
+                    Just fgS => do _ <- pushSTVec outVec fgS; modifySTRef selfRef S
+                    Nothing  => do _ <- pushSTVec outVec fg; pure ())
     fns'    <- toListSTVec outVec
     selfCnt <- readSTRef selfRef
     trmcCnt <- readSTRef trmcRef

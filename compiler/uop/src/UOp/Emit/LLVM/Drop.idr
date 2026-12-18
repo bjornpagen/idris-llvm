@@ -317,9 +317,16 @@ emitSumSccStep mod myGrp shape si = do
         (callSumRelease ctx sid cell)
 
     emitStepBody : EmitCtx s -> LlvmVal -> LlvmVal -> ST s ()
-    emitStepBody ctx curCell initPushed = do
+    emitStepBody ctx argCell argPushed = do
       entryBB <- getInsertBlock ctx
+      loopBB <- mkBB ctx "loop"
       defBB <- mkBB ctx "def"; popOrRetBB <- mkBB ctx "pop.ret"; retBB <- mkBB ctx "ret"; popBB <- mkBB ctx "pop"
+      emitBr ctx loopBB
+      setInsertPoint ctx loopBB
+      (cellPhi, curCell) <- createPhi ctx lPtr "cur"
+      (pushedPhi, initPushed) <- createPhi ctx lI64 "cur.p"
+      addPhiIncoming ctx cellPhi argCell entryBB
+      addPhiIncoming ctx pushedPhi argPushed entryBB
       setInsertPoint ctx popOrRetBB; (popPushedPhi, popPushed) <- createPhi ctx lI64 "pushed"
       isZ <- emitICmp ctx "eq" popPushed (ci64 0); emitCondBr ctx isZ retBB popBB
       setInsertPoint ctx retBB; emitRetVoid ctx; setInsertPoint ctx popBB
@@ -327,14 +334,29 @@ emitSumSccStep mod myGrp shape si = do
         Fixed _ => popRelease ctx shape popPushed
         Stored _ => emitMustTailVoid ctx sccPopName [nullPtr, popPushed]
       setInsertPoint ctx defBB; freeTokCall ctx curCell; addPhiIncoming ctx popPushedPhi initPushed defBB; emitBr ctx popOrRetBB
-      setInsertPoint ctx entryBB
+      setInsertPoint ctx loopBB
+      let selfRef = mkConst lPtr (llvmGlobalRef (sumReleaseName si.sumId))
       cache <- newSTRef (the (Maybe Cursor) Nothing)
       let tailOrPop : LlvmVal -> Step LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
           tailOrPop cond fp cell pushed = do
             goBB <- mkBB ctx "scc.go"; curBB <- getInsertBlock ctx
             addPhiIncoming ctx popPushedPhi pushed curBB
             emitCondBr ctx cond goBB popOrRetBB; setInsertPoint ctx goBB
-            resume ctx fp [cell, pushed]
+            case fp of
+              Fixed target =>
+                if target == si.sumId
+                  then do addPhiIncoming ctx cellPhi cell goBB
+                          addPhiIncoming ctx pushedPhi pushed goBB
+                          emitBr ctx loopBB
+                  else resume ctx (Fixed target) [cell, pushed]
+              Stored fnVal => do
+                otherBB <- mkBB ctx "scc.other"
+                isSelf <- emitICmp ctx "eq" fnVal selfRef
+                addPhiIncoming ctx cellPhi cell goBB
+                addPhiIncoming ctx pushedPhi pushed goBB
+                emitCondBr ctx isSelf loopBB otherBB
+                setInsertPoint ctx otherBB
+                resume ctx (Stored fnVal) [cell, pushed]
       emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
         children <- newSTRef (the (List (Ty, LlvmVal)) [])
         forEachManagedField ctx curCell cl (\slot, fv => do

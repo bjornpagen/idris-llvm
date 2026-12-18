@@ -154,10 +154,29 @@ export
 arrayTarget : ArrayProgram imports -> HwTarget
 arrayTarget p = p.hardware
 
+refineInline : Nat -> HwTarget -> (imports : RustRegistry) ->
+               StrMap () -> (m : UIRModule) -> LinkedProof PhPostDefunc imports m -> InlineStats ->
+               Either PipelineError (out : UIRModule ** (LinkedProof PhPostDefunc imports out, InlineStats))
+refineInline Z _ _ _ cur linked acc = Right (cur ** (linked, acc))
+refineInline (S rem) target imports pinned cur linked acc = do
+  demands <- mapLeft ErrDemand (discoverDemands cur)
+  let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
+  p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
+  let ps = constructorStats p
+  if ps.specsCreated == 0 && ps.dispatchesFused == 0
+    then Right (cur ** (linked, acc))
+    else do
+      _ <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
+             (checkLinked PhPostDefunc imports (plannedConstructors p))
+      let (inlined, stats, nextPinned) = inlineModuleRetained p pinned
+      nextLinked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
+      refineInline rem target imports nextPinned inlined nextLinked (combineInlineStats acc stats)
+
 realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
 realize imports ds (Planned target p _) = do
-  let (inlined, stats) = inlineModuleWithStats p
-  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
+  let (inlined0, stats0, pinned0) = inlineModuleRetained p smEmpty
+  linked0 <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined0)
+  (inlined ** (linked, stats)) <- refineInline 3 target imports pinned0 inlined0 linked0 stats0
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
     (checkRevision PhPostDefunc imports inlined linked edits)
@@ -205,10 +224,10 @@ verifyPromises (MkVerifiedModule m linked) =
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
-allocate : (imports : RustRegistry) -> Maybe Demands -> Demands -> LayoutTable ->
+allocate : (imports : RustRegistry) -> DirectReturns -> Maybe Demands -> Demands -> LayoutTable ->
            Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
-allocate imports original selected layouts = do
-  let rows = allocateRows selected layouts
+allocate imports returns original selected layouts = do
+  let rows = allocateRows (isDirectTransfer returns) selected layouts
   traverse_ (\source =>
     checkStage "original(PostMemory)" PhPostMemory imports (originalMemory source layouts rows)
       >>= verifyPromises) original
@@ -238,12 +257,12 @@ record MemoryPlan (0 imports : RustRegistry) where
   0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
   maps : List (MapSite (demandProgram selected))
   0 original : Maybe Demands
-  0 allocated : allocate imports original selected layouts = Right (program, counts)
+  0 allocated : allocate imports returns original selected layouts = Right (program, counts)
 
 bindMemory : (imports : RustRegistry) -> (selected : Demands) ->
              (0 linked : LinkedProof PhPostArrays imports (demandProgram selected)) ->
-             Maybe Demands -> (lays : LayoutTable) -> DirectReturns -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
-bindMemory imports selected linked original lays results n with (allocate imports original selected lays) proof ran
+             Maybe Demands -> (lays : LayoutTable) -> (results : DirectReturns) -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
+bindMemory imports selected linked original lays results n with (allocate imports results original selected lays) proof ran
   _ | Left e = Left e
   _ | Right (program, stats) =
     Right (MkMemoryPlan program lays results stats selected linked (mapSites (demandProgram selected)) original ran, n)

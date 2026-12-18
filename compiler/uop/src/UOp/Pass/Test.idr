@@ -161,7 +161,7 @@ closureChecks = do
     , assertEq "atom and allocated environment" (True,True) (any atom body.nodes, any stored body.nodes)
     , assertEq "one atom and a 24-byte captured environment" (SLPtrNiche 1 1,24)
         (layout.repr, layout.maxCellBytes)
-    , assertEq "nested lambdas" (MkDefuncStats 2 1 2 1) s3
+    , assertEq "nested lambdas" (MkDefuncStats 2 0 2 0) s3
     , answer "curried" curried nested [i 17,i 25] 42
     , assertEq "dead capture pruned" [(0,[[word]])] pruned.sums
     , answer "live capture" deadCapture pruned [i 30,i 999,i 12] 42

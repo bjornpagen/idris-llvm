@@ -1853,8 +1853,8 @@ runMemoryModule calls mod layouts borrowCnt reuse =
 
 -- Borrowing a fresh value across a returned call would require a drop
 -- on the way back. Expose tail transfers before choosing ownership.
-preparedCalls : Demands -> LayoutTable -> (CalleeModes, UIRModule, Nat)
-preparedCalls demands layouts = runBorrowInference demands (exposeTailCalls (prepareCalls demands)) layouts
+preparedCalls : (String -> Bool) -> Demands -> LayoutTable -> (CalleeModes, UIRModule, Nat)
+preparedCalls protected demands layouts = runBorrowInference protected demands (exposeTailCalls (prepareCalls demands)) layouts
 
 -- Keep the input and its actual result together only while discharging
 -- the original promise. Stats always come from the selected module.
@@ -1866,9 +1866,9 @@ data MemoryRun : (0 layouts : LayoutTable) -> Type where
          MemoryRun layouts
 
 export
-allocateRows : Demands -> (layouts : LayoutTable) -> MemoryRun layouts
-allocateRows demands layouts =
-  let (calls, source, count) = preparedCalls demands layouts in
+allocateRows : (String -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
+allocateRows protected demands layouts =
+  let (calls, source, count) = preparedCalls protected demands layouts in
   Rows calls source count (runMemoryModule calls source layouts count Nothing) Refl
 
 export
@@ -1878,13 +1878,13 @@ memoryOutput (Rows _ _ _ result _) = result
 export
 originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
 originalMemory demands layouts (Rows current source _ (owned, _) _) =
-  let (earlier, original, count) = preparedCalls demands layouts
+  let (earlier, original, count) = preparedCalls (const False) demands layouts
       rows = foldl (\acc, (g, f) => smInsert g.fnName (g, f) acc) smEmpty (zip source.fns owned.fns)
   in fst (runMemoryModule earlier original layouts count (Just (Finished current rows)))
 
 public export
 runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassWithStats demands layouts = memoryOutput (allocateRows demands layouts)
+runMemoryPassWithStats demands layouts = memoryOutput (allocateRows (const False) demands layouts)
 
 public export
 runMemoryPass : Demands -> LayoutTable -> UIRModule

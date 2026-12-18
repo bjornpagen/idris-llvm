@@ -23,10 +23,12 @@ import UOp.Pass.Ordered
 import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
 import UOp.Pass.TailLoop
 import UOp.Rust
 import public UOp.TargetProofs
+import UOp.Typed
 import UOp.Types
 
 %default total
@@ -220,13 +222,13 @@ profileWasm64 = profile TgtWasm64 ArchWasm64 "+simd128,+bulk-memory,+tail-call"
 public export
 profileArm64Linux16K : TargetProfile
 profileArm64Linux16K = profile TgtArm64Linux16K ArchArm64
-  "+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
+  "+v8a,+fp-armv8,+neon,+crc,+dotprod,+lse,+rcpc"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
 public export
 profileArm64Linux4K : TargetProfile
 profileArm64Linux4K = profile TgtArm64Linux4K ArchArm64
-  "+fp-armv8,+neon"
+  "+v8a,+fp-armv8,+neon"
   aarch64LinuxDataLayout 0 False False arm64Mitigations
 
 public export
@@ -906,19 +908,99 @@ record Component where
   constructor TogetherAt
   indices : List Nat
   frames : List StackActivation
+  depthBound : Nat
 
 export
 data StackPlan = Components TargetProfile Nat (List Component)
 
+-- Verify that every intra-component RetainFrame edge strictly decrements a
+-- trailing unsigned 32-bit countdown parameter checked for zero at entry, and
+-- that every external caller supplies a constant upper bound on that parameter.
+verifyBoundedCycleST : STVec s FnGraph -> Nat -> StrMap (Nat, Ty) -> STBitSet s ->
+                       STIdTable s (List Nat) -> List Nat -> STBitSet s -> ST s (Maybe Nat)
+verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
+  okRef <- newSTRef True
+  budgetRef <- newSTRef (the Nat 0)
+  forEachST part (\i => whenST !(readSTRef okRef) $ do
+    ifST (i >= fnCount) (writeSTRef okRef False) $ do
+      Just fg <- readSTVec fnVec i | Nothing => writeSTRef okRef False
+      ifST (any (isValueSubRgnKind . (.kind)) fg.regions) (writeSTRef okRef False) $ do
+        Just root <- pure (fastRootRegion fg) | Nothing => writeSTRef okRef False
+        Just (MkBlockArg bId (TInt W32 Unsigned) _) <- pure (last' root.args)
+          | _ => writeSTRef okRef False
+        ns <- loadNodeTblST fg.nodes
+        Just sw <- lookupST ns root.term | Nothing => writeSTRef okRef False
+        (InstSwitch [(0, rSlow)] rBody, [sc]) <- pure (sw.instr, sw.src)
+          | _ => writeSTRef okRef False
+        ifST (sc /= bId || rSlow == rBody) (writeSTRef okRef False) $ do
+          rgnMap <- loadRgnTblST fg.regions
+          slowRgns <- computeDescRgnsST rgnMap fg.regions (regionCapacity fg) rSlow
+          setBitST slowRgns root.rgnId
+          callerTail <- testBitST tailCC i
+          let isSubOne : UOpId -> ST s Bool
+              isSubOne u = do
+                Just n <- lookupST ns u | Nothing => pure False
+                (InstAlu AluSub, [x, y]) <- pure (n.instr, n.src) | _ => pure False
+                ifST (x /= bId) (pure False) $ do
+                  Just k <- lookupST ns y | Nothing => pure False
+                  case k.instr of
+                    InstConst (CBits W32 Unsigned raw) => pure (maskBits W32 raw == 1)
+                    _ => pure False
+          forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+            Nothing => pure ()
+            Just nm => whenJustST (smLookup nm slots) (\(v, ty) => whenST !(testBitST inside v) $ do
+              inSlow <- testBitST slowRgns nd.home
+              ifST inSlow (writeSTRef okRef False) $ do
+                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
+                isRetain <- case nd.instr of
+                  InstCall _ => pure True
+                  InstTailCall _ => do
+                    calleeTail <- testBitST tailCC v
+                    pure (case tailTransfer (returnSite True) (if callerTail then CCTail else CCC)
+                                 (if calleeTail then CCTail else CCC) fg.retTy ty of
+                            RetainFrame => True
+                            ReplaceFrame => False)
+                  _ => pure True
+                valid <- ifST isRetain (isSubOne arg)
+                           (ifST (arg == bId) (pure True) (isSubOne arg))
+                unlessST valid (writeSTRef okRef False))))
+  -- Verify every external caller supplies a constant u32 budget.
+  forEachST part (\v => whenST !(readSTRef okRef) $ do
+    callers <- readIdTableOr callersOf v []
+    forEachST callers (\u => whenST !(readSTRef okRef) $ do
+      inPart <- testBitST inside u
+      unlessST inPart $ do
+        ifST (u >= fnCount) (writeSTRef okRef False) $ do
+          Just callerFg <- readSTVec fnVec u | Nothing => writeSTRef okRef False
+          cns <- loadNodeTblST callerFg.nodes
+          forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+            Nothing => pure ()
+            Just nm => case smLookup nm slots of
+              Just (target, _) => whenST (target == v) $ do
+                Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
+                Just cNd <- lookupST cns arg | Nothing => writeSTRef okRef False
+                case cNd.instr of
+                  InstConst (CBits W32 Unsigned raw) =>
+                    modifySTRef budgetRef (maxOf (cast (maskBits W32 raw)))
+                  _ => writeSTRef okRef False
+              Nothing => pure ())))
+  ok <- readSTRef okRef
+  k <- readSTRef budgetRef
+  pure (if ok then Just (max 1 k) else Nothing)
+
 -- Only entry-reachable components can contribute to the bound. All
 -- successors precede their callers in Tarjan order.
-sealStackST : TargetProfile -> Nat -> Vertices s -> ST s (Either String StackPlan)
-sealStackST tp roots rows = do
+sealStackST : TargetProfile -> Nat -> STVec s FnGraph -> Nat -> StrMap (Nat, Ty) ->
+              STBitSet s -> Vertices s -> ST s (Either String StackPlan)
+sealStackST tp roots fnVec fnCount slots tailCC rows = do
   n <- lenSTVec rows
   adj <- newSTIdTable n (the (List Nat) [])
+  callersOf <- newSTIdTable n (the (List Nat) [])
   forRangeST 0 n (\i => do
     Just members <- readSTVec rows i | Nothing => pure ()
-    writeIdTable adj i (foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members))
+    let es = foldr (\row, rest => foldr ((::) . fst) rest row.edges) [] members
+    writeIdTable adj i es
+    forEachST es (\v => modifyIdTable callersOf v (i ::)))
   parts <- strongComponentsST adj
   inside <- newSTBitSet n
   reached <- newSTBitSet n
@@ -928,6 +1010,7 @@ sealStackST tp roots rows = do
     active <- anyListST (\i => if i < roots then pure True else testBitST reached i) part
     whenST active $ do
       forEachST part (setBitST inside)
+      cyclicSym <- newSTRef (the (Maybe String) Nothing)
       members <- foldListST (\acc, i => do
         Just frames <- readSTVec rows i
           | Nothing => do writeSTRef err (Just "missing stack vertex")
@@ -938,10 +1021,19 @@ sealStackST tp roots rows = do
             ReplaceFrame => pure ()
             RetainFrame => do
               cyclic <- testBitST inside v
-              whenST cyclic (writeSTRef err (Just ("unbounded native stack cycle through " ++ row.symbol)))))
+              whenST cyclic (modifySTRef cyclicSym (\cur => cur <|> Just row.symbol))))
         pure (frames ++ acc)) [] part
+      bound <- case !(readSTRef cyclicSym) of
+        Nothing => pure (the Nat 0)
+        Just sym => do
+          mb <- verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside
+          case mb of
+            Just k => pure k
+            Nothing => do
+              writeSTRef err (Just ("unbounded native stack cycle through " ++ sym))
+              pure 0
       forEachST part (clearBitST inside)
-      modifySTRef groups (TogetherAt part members ::))
+      modifySTRef groups (TogetherAt part members bound ::))
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   Right . Components tp n <$> readSTRef groups
 
@@ -1110,8 +1202,9 @@ planStack {lays} tp checked m plan = runST (\s => do
     writeSTRef position (S i)
     wrap <- testBitST wrappers i
     unlessST wrap (callsST g slots tailCC i f))
+  fnVec <- fromListSTVec m.fns
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
-  sealStackST tp roots rows)
+  sealStackST tp roots fnVec n slots tailCC rows)
 
 -- One edge contributes its own retained bytes in addition to the depth
 -- reached below it. A replacement contributes no bytes across the call.
@@ -1187,16 +1280,34 @@ computeMaxStackBytes (Components tp n parts) frames = runST (\s => do
   depths <- newSTIdTable {s} n (the Nat 0)
   peak <- newSTRef maxFrame
   forEachST parts (\group => do
-    best <- newSTRef (the Nat 0)
-    forEachST group.frames (\row => do
-      let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
-      modifySTRef best (maxOf size)
-      forEachST row.edges (\(v, transfer) => do
-        downstream <- readIdTableOr depths v 0
-        modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
-    depth <- readSTRef best
-    forEachST group.indices (\i => writeIdTable depths i depth)
-    modifySTRef peak (maxOf depth))
+    ifST (group.depthBound == 0)
+      (do best <- newSTRef (the Nat 0)
+          forEachST group.frames (\row => do
+            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
+            modifySTRef best (maxOf size)
+            forEachST row.edges (\(v, transfer) => do
+              downstream <- readIdTableOr depths v 0
+              modifySTRef best (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
+          depth <- readSTRef best
+          forEachST group.indices (\i => writeIdTable depths i depth)
+          modifySTRef peak (maxOf depth))
+      (do inGroup <- newSTBitSet n
+          forEachST group.indices (setBitST inGroup)
+          maxSelfRef <- newSTRef (the Nat 0)
+          maxOutRef <- newSTRef (the Nat 0)
+          forEachST group.frames (\row => do
+            let size = row.incoming + fromMaybe 0 (smLookup row.symbol frames)
+            modifySTRef maxSelfRef (maxOf (size + returnSlot tp))
+            forEachST row.edges (\(v, transfer) => do
+              intra <- testBitST inGroup v
+              unlessST intra $ do
+                downstream <- readIdTableOr depths v 0
+                modifySTRef maxOutRef (maxOf (edgeDemand transfer size (returnSlot tp) downstream))))
+          maxSelf <- readSTRef maxSelfRef
+          maxOut <- readSTRef maxOutRef
+          let depth = group.depthBound * maxSelf + maxOf maxSelf maxOut
+          forEachST group.indices (\i => writeIdTable depths i depth)
+          modifySTRef peak (maxOf depth)))
   depth <- readSTRef peak
   -- A Wasm export enters through run and exactly one generated invoke.
   -- The application graph is independent of the export table, so bound

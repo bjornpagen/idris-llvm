@@ -46,6 +46,18 @@ emptyInlineStats : InlineStats
 emptyInlineStats = MkInlineStats 0 0 0 0 0 0 0 0
 
 public export
+combineInlineStats : InlineStats -> InlineStats -> InlineStats
+combineInlineStats a b = MkInlineStats
+  (a.callsInlined + b.callsInlined)
+  (a.tailCallsInlined + b.tailCallsInlined)
+  (a.armsPeeled + b.armsPeeled)
+  (a.dispatchesFused + b.dispatchesFused)
+  (a.specsCreated + b.specsCreated)
+  (a.memosInlined + b.memosInlined)
+  (a.cafsMemoized + b.cafsMemoized)
+  (a.joinsSimplified + b.joinsSimplified)
+
+public export
 Eq InlineStats where
   a == b = a.callsInlined == b.callsInlined
         && a.tailCallsInlined == b.tailCallsInlined
@@ -148,9 +160,9 @@ indexFnsST nFns fs = do
   pure (fnsTbl, fnByName)
 
 public export
-buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat ->
+buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST mod sumTbl initial originals roots = do
+buildInitialEnvST mod sumTbl initial originals roots priorRetained = do
   let nFns = length mod.fns
   (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
@@ -171,6 +183,7 @@ buildInitialEnvST mod sumTbl initial originals roots = do
   components <- strongComponentsST edges
   retainPromisesST env edges components
   forEachST roots (setBitST retained)
+  forEachST priorRetained (setBitST retained)
   live <- rootWorklist env originals
   drainVisitOnce live (\i => do
     Just fg <- lookupST fnsTbl i | Nothing => pure ()

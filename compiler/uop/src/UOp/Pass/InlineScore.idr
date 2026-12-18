@@ -28,6 +28,7 @@ record FnInlineInfo where
   isSingleUse1Rgn   : Bool
   isSingleUseSwitch : Bool
   isTinyLam1Rgn     : Bool
+  isTrivialTail     : Bool
   isTinyDelay       : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
@@ -36,7 +37,7 @@ record FnInlineInfo where
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False Nothing OtherSwitch
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False Nothing OtherSwitch
 
 -- A fresh product can carry the same owner through every successful
 -- return. Its other fields have no lifetime of their own. Since a fixed
@@ -189,6 +190,13 @@ classifyFnST fg =
                       && length root.stmts <= stmtLimit && nNodes <= 80 && ret1
           singleUse1 = ok1Rgn && (ret1 || tail1) && (leafOk || helper)
           tinyLam1   = ok1Rgn && ret1 && isLamHelperName fg.fnName && length root.stmts <= 4
+          nonSelfTail = case rt of
+            Just tn => case tn.instr of
+              InstTailCall nm => nm /= fg.fnName
+              _ => False
+            Nothing => False
+          trivialTail = ok1Rgn && nonSelfTail && null root.stmts && nNodes <= 8
+                        && all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args
           tinyDel    = not hasSuBlock && not delOth && ncdCnt == 1 && nRgns == 2 && nNodes <= 12
                        && (case rv0 of Just r => r.op == OpMemoDelay; Nothing => False)
           noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
@@ -200,7 +208,7 @@ classifyFnST fg =
             Carries s k => if hasJoin then Just (s,k) else Nothing
             _ => Nothing
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
-                           tinyLam1 tinyDel hasMF hasExit result swParamIdx)
+                           tinyLam1 trivialTail tinyDel hasMF hasExit result swParamIdx)
 
 public export
 classifyFn : FnGraph -> FnInlineInfo

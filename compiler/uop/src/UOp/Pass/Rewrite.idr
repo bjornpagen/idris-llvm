@@ -348,6 +348,12 @@ mutual
       OpField => rewriteHeapReadST curR sid nd1 sc1 dbm st
       OpTag => rewriteHeapReadST curR sid nd1 sc1 dbm st
       OpArrayIndex => rewriteHeapReadST curR sid nd1 sc1 dbm st
+      OpCast => do
+        simp <- simplifyST st (dominatingScopesFor curR sc1) nd nd1
+        case simp of
+          SimpAlias targetRaw => do _ <- foldToAliasST st dbm sid targetRaw; pure (Nothing, sc1)
+          SimpConst cv        => do _ <- foldToConstST st dbm curR sid cv; pure (Nothing, sc1)
+          _                   => do recordFactsSt st dbm sid; pure (Just sid, sc1)
       OpGuard =>
         case nd1.instr of
           InstGuard kind _ _ => do

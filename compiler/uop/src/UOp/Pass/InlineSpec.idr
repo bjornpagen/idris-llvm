@@ -426,12 +426,13 @@ planConstructorDemands tenv demands = runST (\s => do
   let m = demandProgram demands
       (n, originals, fixed) = inventory 0 SM.empty [] m.fns
       sums = constructorRows m.sums
+      startId = nextWorkerId m.fns n
   consumers <- newSTTable {s} n
   heads <- newSTTable n
   selected <- newSTRef (the (SM.SortedMap Key Worker) SM.empty)
   routes <- newSTRef (the (SM.SortedMap (Nat, Nat, Key) (Maybe Route)) SM.empty)
   workers <- newSTVec n
-  next <- newSTRef n
+  next <- newSTRef startId
   stats <- newSTRef emptyInlineStats
   err <- newSTRef (the (Maybe String) Nothing)
   let st = Search tenv demands sums originals consumers heads selected routes workers next stats err
@@ -447,3 +448,22 @@ planConstructorDemands tenv demands = runST (\s => do
     inventory i indexed fixed (f :: fs) =
       let keep = if privateBoundary demands f.fnName then fixed else i :: fixed
       in inventory (S i) (SM.insert f.fnName (i, f) indexed) keep fs
+
+    parseNat : List Char -> Nat -> Maybe Nat
+    parseNat [] acc = Just acc
+    parseNat (c :: cs) acc =
+      if c >= '0' && c <= '9'
+        then parseNat cs (acc * 10 + cast (ord c - ord '0'))
+        else Nothing
+
+    nextWorkerId : List FnGraph -> Nat -> Nat
+    nextWorkerId [] acc = acc
+    nextWorkerId (f :: fs) acc =
+      let pfx = unpack "__idris_demand_"
+          cs = unpack f.fnName
+          acc' = if isPrefixOf pfx cs
+                   then case parseNat (drop (length pfx) cs) 0 of
+                     Just k => max acc (S k)
+                     Nothing => acc
+                   else acc
+      in nextWorkerId fs acc'

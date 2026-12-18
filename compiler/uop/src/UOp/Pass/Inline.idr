@@ -171,7 +171,7 @@ wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Bool -> Maybe Expansion
 wholeBody info cal count tail retained =
   if tail then
     let single = not retained && count == 1 && not info.hasSingleUseBlock in
-    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
+    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn || (not retained && info.isTrivialTail)
       then Just (Body single) else Nothing
   else
     let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)
@@ -179,7 +179,7 @@ wholeBody info cal count tail retained =
         leaf = info.isLeafTiny1Rgn && (stmts <= 16 || count <= 16)
         branches = info.isLeafTinySwitch && info.hasExitVal &&
                    (info.hasMemoForce || count <= 16 || length cal.nodes <= 32)
-    in if single || leaf || branches || info.isTinyDelay then Just (Body single) else Nothing
+    in if single || leaf || branches || info.isTinyDelay || (not retained && info.isTrivialTail) then Just (Body single) else Nothing
 
 -- Payloads here are immutable observations of constructors, never SSA ids.
 -- A join preserves a tag on unanimous arrivals. Keep all of their producer
@@ -515,7 +515,9 @@ runInlinePeelST env components = do
   forEachST pending (\(i, atoms) => do
     history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
     _ <- sweepCaller env i history atoms
-    pure ())
+    whileFuelST (S actions) (do
+      Just g <- lookupST env.fnsTbl i | Nothing => pure False
+      expand history i g.nodes))
   where
     expand : STRef s (SM.SortedMap Action ()) -> Nat -> List UOpNode -> ST s Bool
     expand _ _ [] = pure False
@@ -527,8 +529,8 @@ runInlinePeelST env components = do
 
 ||| A constructor plan is required even for a module with no eligible sites.
 export
-inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
-inlineModuleWithStats plan = runST (\s => do
+inlineModuleRetained : ConstructorPlan -> StrMap () -> (UIRModule, InlineStats, StrMap ())
+inlineModuleRetained plan pinned = runST (\s => do
   let mod0 = plannedConstructors plan
       sumTbl = plannedRows plan
   initFnsVec <- newSTVec {s} (length mod0.fns)
@@ -544,8 +546,16 @@ inlineModuleWithStats plan = runST (\s => do
     _ <- pushSTVec initFnsVec g5; pure ())
   initFns <- toListSTVec initFnsVec
   j0      <- readSTRef j0Ref
+  let extraRetained : Nat -> List FnGraph -> List Nat -> List Nat
+      extraRetained _ [] acc = acc
+      extraRetained i (f :: fs) acc =
+        extraRetained (S i) fs (if isJust (smLookup f.fnName pinned) then i :: acc else acc)
   (env, components) <- buildInitialEnvST ({ fns := initFns } mod0) sumTbl
-               ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan) (fixedFunctions plan)
+               ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan)
+               (fixedFunctions plan) (extraRetained 0 initFns [])
+  nextPinnedRef <- newSTRef pinned
+  forRangeST 0 env.fnCount (\i => whenST !(testBitST env.retained i) $
+    whenJustST !(lookupST env.fnsTbl i) (\fg => modifySTRef nextPinnedRef (smInsert fg.fnName ())))
   runInlinePeelST env components
   mod2 <- compactLiveFunctionsST env
   finalVec  <- newSTVec (length mod2.fns)
@@ -558,4 +568,11 @@ inlineModuleWithStats plan = runST (\s => do
   fnsFinal <- toListSTVec finalVec
   mFinal   <- readSTRef mFinalRef
   st0      <- readSTRef env.statsRef
-  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0))
+  nextPinned <- readSTRef nextPinnedRef
+  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0, nextPinned))
+
+export
+inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
+inlineModuleWithStats plan =
+  let (m, st, _) = inlineModuleRetained plan smEmpty
+  in (m, st)

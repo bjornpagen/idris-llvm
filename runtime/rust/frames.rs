@@ -13,18 +13,19 @@ struct Chunk {
     end: *mut u8,
 }
 
+#[repr(C)]
 pub(crate) struct Stack {
-    first: *mut u8,
     top: *mut u8,
     limit: *mut u8,
+    first: *mut u8,
     newest: *mut Chunk,
     spare: *mut Chunk,
 }
 
 pub(crate) const EMPTY: Stack = Stack {
-    first: null_mut(),
     top: null_mut(),
     limit: null_mut(),
+    first: null_mut(),
     newest: null_mut(),
     spare: null_mut(),
 };
@@ -103,11 +104,9 @@ unsafe fn retire(s: &mut Stack) {
     }
 }
 
-// The compiler supplies matching sizes in LIFO order. No frame spans chunks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
+#[inline(always)]
+unsafe fn push_on(s: &mut Stack, bytes: i64) -> *mut u8 {
     unsafe {
-        let s = &mut *active();
         let frame = bytes as usize;
         let base = s.top;
         // A pristine stack has two null addresses and zero available bytes.
@@ -119,19 +118,83 @@ pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
-    unsafe { (*active()).top }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
+#[inline(always)]
+unsafe fn pop_on(s: &mut Stack, bytes: i64) {
     unsafe {
-        let s = &mut *active();
         s.top = s.top.wrapping_sub(bytes as usize);
         if s.top == s.first && !s.newest.is_null() {
             retire(s);
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm64"))]
+#[cold]
+#[inline(never)]
+unsafe fn push_multi(bytes: i64) -> *mut u8 {
+    unsafe { push_on(&mut *active(), bytes) }
+}
+
+#[cfg(not(target_arch = "wasm64"))]
+#[cold]
+#[inline(never)]
+unsafe fn top_multi() -> *mut u8 {
+    unsafe { (*active()).top }
+}
+
+#[cfg(not(target_arch = "wasm64"))]
+#[cold]
+#[inline(never)]
+unsafe fn pop_multi(bytes: i64) {
+    unsafe { pop_on(&mut *active(), bytes) }
+}
+
+// The compiler supplies matching sizes in LIFO order. No frame spans chunks.
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
+pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
+    #[cfg(not(target_arch = "wasm64"))]
+    if let Some(local) = crate::platform::local::sole() {
+        return unsafe { push_on(&mut (*local.cast::<memory::Local>()).frames, bytes) };
+    } else {
+        return unsafe { push_multi(bytes) };
+    }
+    #[cfg(target_arch = "wasm64")]
+    unsafe {
+        push_on(&mut *active(), bytes)
+    }
+}
+
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
+pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
+    #[cfg(not(target_arch = "wasm64"))]
+    if let Some(local) = crate::platform::local::sole() {
+        return unsafe { (*local.cast::<memory::Local>()).frames.top };
+    } else {
+        return unsafe { top_multi() };
+    }
+    #[cfg(target_arch = "wasm64")]
+    unsafe {
+        (*active()).top
+    }
+}
+
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
+pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
+    #[cfg(not(target_arch = "wasm64"))]
+    if let Some(local) = crate::platform::local::sole() {
+        unsafe { pop_on(&mut (*local.cast::<memory::Local>()).frames, bytes) };
+    } else {
+        unsafe { pop_multi(bytes) };
+    }
+    #[cfg(target_arch = "wasm64")]
+    unsafe {
+        pop_on(&mut *active(), bytes)
     }
 }
 

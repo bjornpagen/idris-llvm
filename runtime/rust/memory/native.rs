@@ -149,9 +149,11 @@ pub(super) mod cache {
     #[inline(always)]
     unsafe fn stash(bin: *mut Bin, cell: *mut u8) {
         unsafe {
-            cell.cast::<*mut u8>().write((*bin).head);
+            let head = (*bin).head;
+            let count = (*bin).count;
+            cell.cast::<*mut u8>().write(head);
             (*bin).head = cell;
-            (*bin).count += 1;
+            (*bin).count = count + 1;
         }
     }
 
@@ -164,8 +166,15 @@ pub(super) mod cache {
         }
     }
 
-    #[inline(always)]
-    pub(super) unsafe fn push(cell: *mut u8, size: usize) {
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_on_cold(local: *mut Local, cell: *mut u8) {
+        unsafe { release_on(local, cell) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn push_multi(cell: *mut u8, size: usize) {
         unsafe {
             let local = current();
             let Some(bin) = bin(local, size) else {
@@ -180,6 +189,25 @@ pub(super) mod cache {
             }
             stash(bin, cell);
         }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn push(cell: *mut u8, size: usize) {
+        // When `sole()` is `Some(local)`, no second shard has ever attached,
+        // so every live cell in the heap shares this shard's origin.
+        if let Some(local) = heap::sole() {
+            unsafe {
+                let Some(bin) = bin(local, size) else {
+                    return release_on_cold(local, cell);
+                };
+                if (*bin).count == CAPACITY {
+                    return flush(local, bin, cell);
+                }
+                stash(bin, cell);
+            }
+            return;
+        }
+        unsafe { push_multi(cell, size) }
     }
 }
 
@@ -223,9 +251,10 @@ pub(super) unsafe fn cell_class(cell: *mut u8) -> usize {
     size
 }
 
-#[inline(always)]
-pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
-    #[cfg(not(idris_rt_checked))]
+#[cfg(not(idris_rt_checked))]
+#[cold]
+#[inline(never)]
+unsafe fn new_block_multi(size: usize) -> *mut u8 {
     unsafe {
         let local = current();
         let cached = cache::pop(local, size);
@@ -233,6 +262,23 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
             allocate_on(local, size)
         } else {
             cached
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
+    #[cfg(not(idris_rt_checked))]
+    unsafe {
+        if let Some(local) = heap::sole() {
+            let cached = cache::pop(local, size);
+            if cached.is_null() {
+                allocate_on(local, size)
+            } else {
+                cached
+            }
+        } else {
+            new_block_multi(size)
         }
     }
     #[cfg(idris_rt_checked)]

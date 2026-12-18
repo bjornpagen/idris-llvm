@@ -51,8 +51,11 @@ pub(crate) unsafe fn new_cell(size: usize) -> *mut u8 {
     }
 }
 
-// Generated code writes the header. The call stays opaque through program O3.
-#[inline(never)]
+// Generated code writes the header. The call stays opaque through per-CGU O3;
+// ThinLTO may inline the unchecked small-bin fast path at link time.
+#[cfg_attr(idris_rt_checked, inline(never))]
+#[cfg_attr(not(idris_rt_checked), expect(unused_attributes))]
+#[cfg_attr(not(idris_rt_checked), inline)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_cell(size: i64) -> *mut u8 {
     unsafe { new_block(size as usize) }

@@ -116,17 +116,26 @@ pub(crate) unsafe fn initialise(limit: usize) -> bool {
 
 // A worker's context is itself a local allocation. Its pagemap entry
 // witnesses the allocator of origin without enlarging any cell header.
+// Keep hot frame-stack cursors and small-cell bins at offset 0 on the
+// first cache lines.
+#[repr(C)]
 pub(crate) struct Local {
-    pub(super) allocator: *mut c_void,
     pub(crate) frames: crate::frames::Stack,
+    pub(super) allocator: *mut c_void,
+    #[cfg(not(idris_rt_checked))]
+    pub(super) bins: super::native::cache::Bins,
     pub(crate) activity: crate::start::Activity,
     pub(crate) stack_bytes: usize,
     pub(crate) io: crate::io::Table,
     #[cfg(target_os = "linux")]
     pub(crate) placement: Option<platform::local::Placement>,
     pub(crate) cleanup: Option<unsafe extern "C" fn()>,
-    #[cfg(not(idris_rt_checked))]
-    pub(super) bins: super::native::cache::Bins,
+}
+
+#[cfg(not(idris_rt_checked))]
+#[inline(always)]
+pub(crate) fn sole() -> Option<*mut Local> {
+    platform::local::sole().map(|p| p.cast())
 }
 
 #[inline(always)]
@@ -136,8 +145,13 @@ pub(crate) unsafe fn current() -> *mut Local {
 
 unsafe fn attach() -> Result<(), i32> {
     unsafe {
-        if !current().is_null() {
+        if !platform::local::registered().is_null() {
             return Ok(());
+        }
+        // If another shard is already sole owner, leave sole mode before
+        // acquiring this shard's snmalloc allocator.
+        if platform::local::sole().is_some() {
+            platform::local::idris_rt_enter_multi();
         }
         let allocator = idris_sn_acquire();
         if allocator.is_null() {
@@ -160,7 +174,7 @@ unsafe fn attach() -> Result<(), i32> {
             #[cfg(not(idris_rt_checked))]
             bins: super::native::cache::EMPTY,
         });
-        if let Err(error) = platform::local::set(ctx.cast()) {
+        if let Err(error) = platform::local::bind(ctx.cast()) {
             idris_sn_dealloc(allocator, ctx.cast());
             idris_sn_return(allocator);
             return Err(error);
@@ -186,7 +200,7 @@ pub(crate) unsafe extern "C" fn idris_rt_reactor_attach() -> i32 {
 // it only while cleanup is entitled to use these local services.
 unsafe extern "C" fn on_exit(raw: *mut c_void) {
     unsafe {
-        if platform::local::set(raw).is_err() {
+        if platform::local::restore(raw).is_err() {
             libc::abort();
         }
         detach();
@@ -196,7 +210,10 @@ unsafe extern "C" fn on_exit(raw: *mut c_void) {
 #[unsafe(export_name = "idris_rt_shard_detach")]
 pub(crate) unsafe extern "C" fn detach() {
     unsafe {
-        let ctx = current();
+        let ctx = platform::local::registered().cast::<Local>();
+        if ctx.is_null() {
+            return;
+        }
         if let Some(finish) = (*ctx).cleanup.take() {
             finish();
         }
@@ -208,7 +225,7 @@ pub(crate) unsafe extern "C" fn detach() {
         #[cfg(not(idris_rt_checked))]
         super::native::cache::drain_all();
         let allocator = (*ctx).allocator;
-        if platform::local::set(ptr::null_mut()).is_err() {
+        if platform::local::unbind().is_err() {
             libc::abort();
         }
         idris_sn_dealloc(allocator, ctx.cast());

@@ -109,7 +109,9 @@ unsafe extern "C" fn idris_rt_free_token(cell: *mut Header) {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(idris_rt_checked, inline(never))]
+#[cfg_attr(not(idris_rt_checked), expect(unused_attributes))]
+#[cfg_attr(not(idris_rt_checked), inline)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_sized(cell: *mut Header, _size: i64) {
     unsafe {

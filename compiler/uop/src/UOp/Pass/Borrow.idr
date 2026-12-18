@@ -21,6 +21,7 @@ import UOp.Op
 import UOp.Types
 import UOp.Pass.Demand
 import UOp.Pass.Layout
+import UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
 
 %hide Prelude.(>>)
@@ -389,19 +390,117 @@ export
 calleeArgs : String -> CalleeModes -> Maybe (List BlockArg)
 calleeArgs name (Resolved names slots) = smLookup name names >>= (\i => denseLookup i slots)
 
+-- An acyclic tail call passing an owned local value to a read-only callee's
+-- borrowed parameter is demoted to Call + Return so Perceus frees the value
+-- once in the caller instead of blocking borrow inference across the callee.
+argNeedsBorrowDemote : BorrowEnv s -> FnBorrowMeta s -> STBitSet s ->
+                       STBitSet s -> STVec s UOpId -> STVec s UOpId ->
+                       UOpId -> ST s Bool
+argNeedsBorrowDemote env caller finalBorrow vis dirty stk startId = do
+  clearSTVec stk
+  badRef <- newSTRef False
+  let add = discoverST vis dirty stk
+  add startId
+  whileFuelST caller.nodeCap $ do
+    Just cur <- popSTVec stk | Nothing => pure False
+    Just nd <- lookupST caller.nodeTbl cur | Nothing => do
+      Just slot <- lookupST caller.rootSlots cur | Nothing => writeSTRef badRef True >> pure False
+      isBor <- testBitST finalBorrow slot
+      unlessST isBor (writeSTRef badRef True)
+      pure isBor
+    let trk = isTrackedLayoutTy nd.ty env.borrowLayouts
+    ifST (not trk || isImmortalVal nd) (pure True) $ case loanParents nd of
+      [] => writeSTRef badRef True >> pure False
+      roots => forEachST roots add >> pure True
+  clearDirtyBitsST vis dirty
+  readSTRef badRef
+
+demoteAcyclicTailCalls : BorrowEnv s -> STIdTable s Nat -> STBitSet s -> STBitSet s -> (String -> Bool) ->
+                         Nat -> FnBorrowMeta s -> FnGraph -> ST s FnGraph
+demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg =
+  ifST (not (any (\n => n.op == OpTailCall) fg.nodes)) (pure fg) $ do
+    callerScc <- readIdTableOr sccOf fi 0
+    vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16
+    demoteMap <- newSTTable (definitionCapacity fg)
+    addedRef <- newSTRef (the (List UOpNode) [])
+    nextIdRef <- newSTRef (definitionCapacity fg)
+    anyRef <- newSTRef False
+    let checkArgs : Nat -> List UOpId -> Nat -> ST s Bool
+        checkArgs _ [] _ = pure False
+        checkArgs cOff (u :: us) rem =
+          if rem == 0 then pure False
+          else do
+            isBor <- testBitST finalBorrow cOff
+            bad <- ifST isBor (argNeedsBorrowDemote env meta finalBorrow vis dirty stk u) (pure False)
+            ifST bad (pure True) (checkArgs (S cOff) us (minus rem 1))
+    forEachST fg.nodes (\nd => case nd.instr of
+      InstTailCall calleeNm => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
+        calleeScc <- readIdTableOr sccOf cfi 0
+        isRec <- testBitST cyclic cfi
+        whenST (callerScc /= calleeScc && isRec && not (protected calleeNm)) $
+          whenJustST !(readSTVec env.fnMetas cfi) (\cMeta =>
+            unlessST (hasUniqueSumParam cMeta.fg) $ do
+              needs <- checkArgs cMeta.pOff nd.src cMeta.pLen
+              whenST needs $ do
+                cid <- readSTRef nextIdRef; writeSTRef nextIdRef (S cid)
+                let callNd = (mkStmtNode cid fg.retTy nd.home nd.src (InstCall calleeNm) {result = Refl}).node
+                    retNd  = (mkTermNode nd.nodeId nd.home [cid] InstReturn).node
+                insertST demoteMap nd.nodeId (cid, retNd)
+                modifySTRef addedRef (callNd ::)
+                writeSTRef anyRef True))
+      _ => pure ())
+    changed <- readSTRef anyRef
+    ifST (not changed) (pure fg) $ do
+      added <- readSTRef addedRef
+      nds' <- mapListST (\nd => do
+        mHit <- lookupST demoteMap nd.nodeId
+        pure (maybe nd snd mHit)) fg.nodes
+      rgns' <- mapListST (\rn => do
+        mHit <- lookupST demoteMap rn.term
+        pure (case mHit of
+          Nothing => rn
+          Just (cid, _) => { stmts $= (++ [cid]) } rn)) fg.regions
+      pure ({ nodes := nds' ++ reverse added, regions := rgns' } fg)
+
 export
-runBorrowInference : Demands -> UIRModule -> LayoutTable -> (CalleeModes, UIRModule, Nat)
-runBorrowInference boundaries mod layouts = runST (\s => do
+runBorrowInference : (String -> Bool) -> Demands -> UIRModule -> LayoutTable -> (CalleeModes, UIRModule, Nat)
+runBorrowInference protected boundaries mod layouts = runST (\s => do
     (env, totP) <- buildBorrowEnv {s} boundaries mod.fns layouts
     nFns <- lenSTVec env.fnMetas
+    adj <- newSTIdTable nFns (the (List Nat) [])
+    selfRec <- newSTBitSet nFns
+    hasNonTail <- newSTBitSet nFns
+    forRangeST 0 nFns (\fi => whenJustST !(readSTVec env.fnMetas fi) (\meta =>
+      forEachST meta.fg.nodes (\nd => whenJustST (directCallee nd) (\nm =>
+        whenJustST (smLookup nm env.fnIdByName) (\cfi => do
+          whenST (fi == cfi) (setBitST selfRec fi)
+          whenST (nd.op == OpCall) (setBitST hasNonTail cfi)
+          modifyIdTable adj fi (cfi ::))))))
+    sccs <- strongComponentsST adj
+    sccOf <- newSTIdTable nFns (the Nat 0)
+    cyclic <- newSTBitSet nFns
+    sccIdRef <- newSTRef (the Nat 0)
+    forEachST sccs (\part => do
+      sid <- readSTRef sccIdRef; writeSTRef sccIdRef (S sid)
+      let multi = case part of (_ :: _ :: _) => True; _ => False
+      forEachST part (\fi => do
+        writeIdTable sccOf fi sid
+        isSelf <- testBitST selfRec fi
+        hasNT <- testBitST hasNonTail fi
+        whenST (multi || isSelf || hasNT) (setBitST cyclic fi)))
     forRangeST 0 nFns (\fi => do
       mMeta <- readSTVec env.fnMetas fi
       whenJustST mMeta (\meta => do
+        callerScc <- readIdTableOr sccOf fi 0
         vis <- newSTBitSet meta.nodeCap; dirty <- newSTVec 16; stk <- newSTVec 16; reached <- newSTVec 8
         forEachST meta.fg.nodes (\nd => case nd.instr of
           InstTailCall calleeNm => whenJustST (smLookup calleeNm env.fnIdByName) (\cfi => do
+            calleeScc <- readIdTableOr sccOf cfi 0
+            isRec <- testBitST cyclic cfi
             mCallee <- readSTVec env.fnMetas cfi
-            whenJustST mCallee (\cMeta => checkTailCallArgs env meta cMeta vis dirty stk reached 0 nd.src))
+            whenJustST mCallee (\cMeta =>
+              whenST (callerScc == calleeScc || not isRec || protected calleeNm || hasUniqueSumParam cMeta.fg) $
+                checkTailCallArgs env meta cMeta vis dirty stk reached 0 nd.src))
           _ => pure ())
         anyC <- foldRangeST 0 meta.pLen False (\found, i =>
           ifST found (pure True) (testBitST env.candBorrow (meta.pOff + i)))
@@ -411,14 +510,18 @@ runBorrowInference boundaries mod layouts = runST (\s => do
       case mDep of
         Nothing    => pure False
         Just depGs => do mTs <- lookupST env.clearDeps depGs; whenJustST mTs (\ts => forEachST ts (enqueueClear env)); pure True
+    finalBorrow <- newSTBitSet totP
+    unionInPlaceST finalBorrow env.origBorrow
+    unionInPlaceST finalBorrow env.candBorrow
     outFns <- newSTVec nFns; totCnt <- newSTRef (the Nat 0)
     slots <- newSTArray {s} nFns (the (Maybe (List BlockArg)) Nothing)
     forRangeST 0 nFns (\fi => do
       mMeta <- readSTVec env.fnMetas fi
       whenJustST mMeta (\meta => do
-        (fg', c) <- applyBorrowToFn env.candBorrow meta
-        writeSTArrayNat slots fi fg'.rootArgs
-        _ <- pushSTVec outFns fg'
+        (fg1, c) <- applyBorrowToFn env.candBorrow meta
+        fg2 <- demoteAcyclicTailCalls env sccOf cyclic finalBorrow protected fi meta fg1
+        writeSTArrayNat slots fi fg2.rootArgs
+        _ <- pushSTVec outFns fg2
         modifySTRef totCnt (+ c)))
     fns' <- toListSTVec outFns; cnt <- readSTRef totCnt
     calls <- freezeSTArray slots

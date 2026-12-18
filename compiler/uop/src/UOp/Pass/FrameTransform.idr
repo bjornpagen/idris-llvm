@@ -156,6 +156,8 @@ record SccMember where
   fnIdx      : Nat
   origName   : String
   frName     : String
+  slowName   : String
+  fastName   : Maybe String
   origParams : List (Ty, OwnershipMode)
   result     : ResultFrame
   index      : Nat
@@ -373,9 +375,9 @@ storeResultST arena arm top sent value = case sent.retLayout.saved of
 
 export
 initialActivation : String -> RegionId -> ResultFrame -> UOpId -> List UOpId ->
-                    String -> UOpId -> List UOpId -> Activation
-initialActivation disp arm sent value stores caller site loads =
-  Activated caller site caller site 0 sent.resultTable sent.retLayout sent.resultFits
+                    String -> String -> UOpId -> List UOpId -> Activation
+initialActivation disp arm sent value stores caller original site loads =
+  Activated caller site original site 0 sent.resultTable sent.retLayout sent.resultFits
             disp arm Sentinel stores loads (map (const value) stores) []
 
 -- A pinned actual must be read from a borrowed spill of this activation.

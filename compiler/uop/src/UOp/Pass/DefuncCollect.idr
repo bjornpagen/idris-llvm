@@ -143,23 +143,25 @@ record Returned where
   cells : SM.SortedMap UOpId (Nat, Nat, Slots UOpId)
   lambdas : SM.SortedMap UOpId Environment
 
-summary : FnGraph -> SM.SortedMap UOpId Environment -> Maybe Returned
-summary g ready = do
+summaryOfRegion : RegionNode -> List UOpNode -> SM.SortedMap UOpId Environment -> Maybe Returned
+summaryOfRegion root nodes ready = do
   _ <- guard (not (null ready))
-  root <- fastRootRegion g
-  end <- lookupNode root.term g.nodes
+  end <- lookupNode root.term nodes
   _ <- guard (end.instr == InstReturn &&
          all (\a => a.argMode == Owned && not (isStrictlyLinearTy a.argTy)) root.args)
   [v] <- pure end.src | _ => Nothing
   let collect : SM.SortedMap UOpId (Nat, Nat, Slots UOpId) -> UOpNode ->
                 SM.SortedMap UOpId (Nat, Nat, Slots UOpId)
       collect = \m, n => case n.instr of
-        InstCon s c FreshCell => if n.home == g.root
+        InstCon s c FreshCell => if n.home == root.rgnId
           then SM.insert n.nodeId (s, c, slotsOf n.src) m else m
         _ => m
-      cells = foldl collect SM.empty g.nodes
+      cells = foldl collect SM.empty nodes
   _ <- guard (isJust (SM.lookup v ready) || isJust (SM.lookup v cells))
   pure (Returning root.params v cells ready)
+
+summary : FnGraph -> SM.SortedMap UOpId Environment -> Maybe Returned
+summary g ready = fastRootRegion g >>= (\root => summaryOfRegion root g.nodes ready)
 
 returned : Returned -> List UOpId -> List Projection -> Maybe Environment
 returned row args path = do
@@ -205,11 +207,18 @@ collectFn families environments makers (i, fg) =
       regions <- loadRgnTblST fg.regions
       live <- liveCaptures fg regions
       entries <- newSTRef SM.empty
-      Right nodes <- mapCheckedST (collect regions (length fg.regions) live entries) fg.nodes
+      lifted <- newSTRef (the (List (String, RegionId)) [])
+      Right nodes <- mapCheckedST (collect regions (length fg.regions) live entries lifted) fg.nodes
         | Left err => pure (Left err)
       ready <- readSTRef entries
       unlessST (null ready) (insertST environments i ready)
       whenJustST (summary fg ready) (\row => modifySTRef makers (SM.insert fg.fnName row))
+      -- Also summarize lifted lambda bodies so multi-argument curried calls
+      -- `apply (apply (f, x), y)` resolve directly without intermediate closures.
+      forEachST !(readSTRef lifted) (\(lName, bodyR) =>
+        whenJustST !(lookupST regions bodyR) (\rn =>
+          whenJustST (summaryOfRegion rn nodes ready) (\row =>
+            modifySTRef makers (SM.insert lName row))))
       case live of
         Nothing => pure (Right (withGraphNodes nodes fg))
         Just _ => do
@@ -218,8 +227,10 @@ collectFn families environments makers (i, fg) =
           pure (Right (withGraphBody nodes rs fg))
   where
     collect : STTable s RegionNode -> Nat -> Maybe (STWorklist s VisitOnce) ->
-              STRef s (SM.SortedMap UOpId Environment) -> UOpNode -> ST s (Either DefuncError UOpNode)
-    collect regions limit live entries nd =
+              STRef s (SM.SortedMap UOpId Environment) ->
+              STRef s (List (String, RegionId)) ->
+              UOpNode -> ST s (Either DefuncError UOpNode)
+    collect regions limit live entries lifted nd =
       let bad : String -> ST s (Either DefuncError UOpNode)
           bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
       case nd.instr of
@@ -232,6 +243,7 @@ collectFn families environments makers (i, fg) =
           let name = liftedNameFor i nd.nodeId
               site = MkLambdaSite i cid depth row.nextTag nd.nodeId r name (map argSpec ps)
           whenJustST (environment site out.src) (\env => modifySTRef entries (SM.insert nd.nodeId env))
+          modifySTRef lifted ((name, r) ::)
           insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
           pure (Right out)
         InstMemoDelay _ r => do
@@ -239,8 +251,8 @@ collectFn families environments makers (i, fg) =
           pure (Right out)
         _ => pure (Right nd)
 
--- Inventory order need not dominate use order. Project every environment
--- before resolving a forward reference, including within a lifted body.
+-- Visit regions parent-before-child and statements in execution order so a
+-- resolved `apply -> call` updates `defs` before downstream curried `apply`s.
 resolveFn : SM.SortedMap String Application -> SM.SortedMap String Returned ->
             STTable s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
             (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
@@ -248,8 +260,42 @@ resolveFn consumers makers families environments (i, fg) =
   if not (any relevant fg.nodes) then pure (Right fg) else do
     ready <- lookupST environments i
     defs <- definitionTableST fg
-    Right nodes <- mapCheckedST (call (fromMaybe SM.empty ready) defs (length fg.nodes)) fg.nodes
-      | Left err => pure (Left err)
+    let rCap = regionCapacity fg
+    rgnTbl <- loadRgnTblST fg.regions
+    kids <- newSTTable rCap
+    forEachST (reverse fg.regions) (\rn =>
+      whenJustST rn.parent (\p => modifyST kids p (\cur => Just (rn.rgnId :: fromMaybe [] cur))))
+    wl <- newVisitWorklist rCap
+    _ <- pushWorklist wl fg.root
+    updated <- newSTTable (definitionCapacity fg)
+    errRef <- newSTRef (the (Maybe DefuncError) Nothing)
+    let envMap = fromMaybe SM.empty ready
+        depth = length fg.nodes
+        visitUid : UOpId -> ST s ()
+        visitUid u = do
+          Nothing <- readSTRef errRef | Just _ => pure ()
+          Just (Result nd) <- lookupST defs u | _ => pure ()
+          whenST (relevant nd) $ case !(call envMap defs depth nd) of
+            Left err => writeSTRef errRef (Just err)
+            Right nd' => do
+              insertST defs u (Result nd')
+              insertST updated u nd'
+        visitRgn : RegionId -> ST s ()
+        visitRgn rid = do
+          Just rn <- lookupST rgnTbl rid | Nothing => pure ()
+          forEachST rn.stmts visitUid
+          visitUid rn.term
+          cs <- lookupST kids rid
+          pushAllWorklist wl (fromMaybe [] cs)
+    drainVisitOnce wl visitRgn
+    -- Cover any remaining regions not connected to root by parent links.
+    forEachST fg.regions (\rn => do
+      seen <- isVisited wl rn.rgnId
+      unlessST seen $ do
+        forEachST rn.stmts visitUid
+        visitUid rn.term)
+    Nothing <- readSTRef errRef | Just err => pure (Left err)
+    nodes <- mapListST (\nd => lookupOrST updated nd.nodeId nd) fg.nodes
     pure (Right (withGraphNodes nodes fg))
   where
     relevant : UOpNode -> Bool
