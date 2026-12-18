@@ -408,6 +408,14 @@ wireFormationRoundtrip laws (OpenFields m nz) rest =
 wireReusePlanRoundtrip laws (TryReuse m) rest = rewrite laws.b64Law m rest in Refl
 wireReusePlanRoundtrip _ RetagCell _ = Refl
 wireReusePlanRoundtrip laws (SameCtor m) rest = rewrite laws.b64Law m rest in Refl
+wireReusePlanRoundtrip laws (OpenReuse True k h) rest =
+  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) rest) in
+  rewrite laws.b64Law k (encodeBits64LE h ++ rest) in
+  rewrite laws.b64Law h rest in Refl
+wireReusePlanRoundtrip laws (OpenReuse False k h) rest =
+  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) rest) in
+  rewrite laws.b64Law k (encodeBits64LE h ++ rest) in
+  rewrite laws.b64Law h rest in Refl
 
 public export
 0 wireFpRoundtrip : (fp : FpContract) -> fpFromCode (fpCode fp) = Just fp
@@ -1099,10 +1107,30 @@ decodeReusePlanCanon canon (b :: bs) pl rest prf with (decEq b 0)
   _ | No _ with (decEq b 1)
     _ | Yes eq = case prf of Refl => rewrite eq in Refl
     _ | No _ with (decEq b 2)
-      _ | No _ = absurd prf
       _ | Yes eq with (decodeBits64LE bs) proof hM
         _ | Left _ = absurd prf
         _ | Right (m, r1) = case prf of Refl => rewrite eq in cong (2 ::) (canon.b64Canon bs m r1 hM)
+      _ | No _ with (decEq b 3)
+        _ | Yes eq with (decodeBits64LE bs) proof hK
+          _ | Left _ = absurd prf
+          _ | Right (k, r1) with (decodeBits64LE r1) proof hH
+            _ | Left _ = absurd prf
+            _ | Right (h, r2) = case prf of
+              Refl => rewrite eq in
+                rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) r2) in
+                rewrite canon.b64Canon r1 h r2 hH in
+                cong (3 ::) (canon.b64Canon bs k r1 hK)
+        _ | No _ with (decEq b 4)
+          _ | No _ = absurd prf
+          _ | Yes eq with (decodeBits64LE bs) proof hK
+            _ | Left _ = absurd prf
+            _ | Right (k, r1) with (decodeBits64LE r1) proof hH
+              _ | Left _ = absurd prf
+              _ | Right (h, r2) = case prf of
+                Refl => rewrite eq in
+                  rewrite sym (appendAssociative (encodeBits64LE k) (encodeBits64LE h) r2) in
+                  rewrite canon.b64Canon r1 h r2 hH in
+                  cong (4 ::) (canon.b64Canon bs k r1 hK)
 
 0 scalarStepFields : (ac : AcOp) -> (t : Ty) -> (step : ScalarStep) ->
                      scalarStep ac t = Just step -> (step.operation = ac, step.stateTy = t)

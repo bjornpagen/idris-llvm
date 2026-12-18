@@ -50,17 +50,30 @@ destination : LayoutTable -> String -> Ty -> Nat -> UOpId -> UOpNode -> UOpNode 
 destination layouts name ty arity top call con = do
   InstCall callee <- Just call.instr | _ => Nothing
   _ <- guard (callee == name && call.ty == ty && length call.src == arity)
-  InstCon sid cid FreshCell <- Just con.instr | _ => Nothing
-  _ <- guard (con.ty == TSum sid)
-  i <- findStmtIdx call.nodeId con.src
-  mask <- destinationMask layouts sid cid i call.ty
-  let cell = (mkStmtNode con.nodeId (TSum sid) con.home (removeAt i con.src) (InstCon sid cid (formation mask))).node
-  pure (MkTrmcArm call top cell i)
+  case (con.instr, con.src) of
+    (InstCon sid cid FreshCell, fields) => do
+      _ <- guard (con.ty == TSum sid)
+      i <- findStmtIdx call.nodeId fields
+      mask <- destinationMask layouts sid cid i call.ty
+      let cell = (mkStmtNode con.nodeId (TSum sid) con.home (removeAt i fields) (InstCon sid cid (formation mask))).node
+      pure (MkTrmcArm call top cell i)
+    (InstReuse sid cid plan, tok :: fields) => do
+      _ <- guard (con.ty == TSum sid && needsToken plan && reuseHoleMask plan == 0)
+      i <- findStmtIdx call.nodeId fields
+      mask <- destinationMask layouts sid cid i call.ty
+      let keep = reuseMask plan
+      _ <- guard (prim__and_Bits64 keep mask == 0)
+      let cell = (mkStmtNode con.nodeId (TSum sid) con.home (tok :: removeAt i fields)
+                    (InstReuse sid cid (OpenReuse (keepsTag plan) keep mask))).node
+      pure (MkTrmcArm call top cell i)
+    _ => Nothing
 
 -- Each constructor wraps the preceding result once. A retain for an
 -- immutable projected field stays immediately before its construction.
 -- Only the recursive call moves. It cannot observe the count of a leaf
 -- and the retain cannot depend on the one-use result being replaced.
+-- Also look through a trivial return-join (`jump rJ(v)` where `rJ(p): return p`),
+-- which `ExpandReuse` inserts around hot/cold FBIP arms.
 findArm : LayoutTable -> STFnArena s -> STIdTable s Nat -> Nat ->
           RegionNode -> ST s (Maybe TrmcArm)
 findArm layouts arena uses arity rn = do

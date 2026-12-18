@@ -8,6 +8,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
+import UOp.Bits
 import UOp.Contract
 import UOp.ExtSym
 import UOp.Op
@@ -16,6 +17,7 @@ import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
+import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -145,7 +147,7 @@ uniqueSumArg _ = False
 
 export
 hasUniqueSumParam : FnGraph -> Bool
-hasUniqueSumParam g = any (any uniqueSumArg . (.args)) g.regions
+hasUniqueSumParam g = not (isUniqueIdentityFn g) && any (any uniqueSumArg . (.args)) g.regions
 
 export
 soleConsumer : Demands -> String -> Bool
@@ -203,112 +205,279 @@ observeCalls m =
           InstTailCall name => use name (Seen 0 Retained True) acc
           _ => acc
 
--- A wrapper can disappear only when its entire use chain has a scalar
--- representation. A single stored or externally visible occurrence rules it out.
-scalarWrapper : (Nat, List (List Ty)) -> Maybe (Nat, Ty)
-scalarWrapper (sid, [[t]]) = case t of
-  TBool    => Just (sid, t)
-  TChar    => Just (sid, t)
-  TInt _ _ => Just (sid, t)
-  TF64     => Just (sid, t)
-  _        => Nothing
-scalarWrapper _ = Nothing
+-- A single-constructor, single-field sum with a non-unit, non-strictly-linear
+-- payload can be unwrapped directly to its payload type everywhere (including
+record WrapperInfo where
+  constructor MkWrapperInfo
+  keepIdx : Nat
+  targetTy : Ty
+  fields : List Ty
 
--- Only candidates occupy storage. Analysis can remove entries, and
--- rewriting reads the same final selection for every signature and use.
+zeroConstOf : SM.SortedMap Nat () -> Ty -> Maybe ConstVal
+zeroConstOf _ TUnit = Just CUnit
+zeroConstOf zSums (TSum zsid) = if isJust (SM.lookup zsid zSums) then Just (CAtom zsid 0) else Nothing
+zeroConstOf _ _ = Nothing
+
+-- A single-constructor sum with exactly one non-zero payload field (plus any
+-- number of `TUnit` or nullary-singleton fields) is isomorphic to its payload
+-- field everywhere in UOp, provided it is acyclic and never crosses an
+-- external ABI or uniqueness boundary.
+newtypeCandidate : SM.SortedMap Nat () -> (Nat, List (List Ty)) -> Maybe (Nat, WrapperInfo)
+newtypeCandidate zSums (sid, [fs]) = findSole 0 fs Nothing
+  where
+    findSole : Nat -> List Ty -> Maybe (Nat, Ty) -> Maybe (Nat, WrapperInfo)
+    findSole _ [] (Just (ki, t)) =
+      if t /= TUnit && slotElementOk RetainSlot t
+        then Just (sid, MkWrapperInfo ki t fs)
+        else Nothing
+    findSole _ [] Nothing = Nothing
+    findSole i (t :: rest) found =
+      case zeroConstOf zSums t of
+        Just _ => findSole (S i) rest found
+        Nothing => case found of
+          Nothing => findSole (S i) rest (Just (i, t))
+          Just _ => Nothing
+newtypeCandidate _ _ = Nothing
+
 Wrappers : Type
-Wrappers = SM.SortedMap Nat Ty
+Wrappers = SM.SortedMap Nat WrapperInfo
 
 mutual
-  checkWrapperTyST : STRef s Wrappers -> Bool -> Ty -> ST s ()
-  checkWrapperTyST tbl direct (TSum sid) = unlessST direct (modifySTRef tbl (SM.delete sid))
-  checkWrapperTyST tbl _ (TProd ts) = excludeStoredST tbl ts
-  checkWrapperTyST tbl _ (TArray _ t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (TLArray _ t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (TIORef t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (TIOArray t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (TMemo t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (THolePtr t) = checkWrapperTyST tbl False t
-  checkWrapperTyST tbl _ (TVec _ t) = checkWrapperTyST tbl False t
-  checkWrapperTyST _ _ _ = pure ()
+  collectSumIds : Ty -> List Nat -> List Nat
+  collectSumIds (TSum sid) acc = sid :: acc
+  collectSumIds (TProd ts) acc = collectSumIdsList ts acc
+  collectSumIds (TArray _ t) acc = collectSumIds t acc
+  collectSumIds (TLArray _ t) acc = collectSumIds t acc
+  collectSumIds (TIORef t) acc = collectSumIds t acc
+  collectSumIds (TIOArray t) acc = collectSumIds t acc
+  collectSumIds (TMemo t) acc = collectSumIds t acc
+  collectSumIds (THolePtr t) acc = collectSumIds t acc
+  collectSumIds (TVec _ t) acc = collectSumIds t acc
+  collectSumIds _ acc = acc
 
-  excludeStoredST : STRef s Wrappers -> List Ty -> ST s ()
-  excludeStoredST _ [] = pure ()
-  excludeStoredST tbl (t :: ts) = checkWrapperTyST tbl False t >> excludeStoredST tbl ts
+  collectSumIdsList : List Ty -> List Nat -> List Nat
+  collectSumIdsList [] acc = acc
+  collectSumIdsList (t :: ts) acc = collectSumIds t (collectSumIdsList ts acc)
 
--- Calls transport a wrapper in either direction. Only construction and the
--- matching projection introduce or inspect it. Other operations retain the box.
-checkWrapperUsesST : STRef s Wrappers -> Demands -> FnGraph -> ST s ()
-checkWrapperUsesST tbl demands fg = do
-  let internal = privateBoundary demands fg.fnName
-  checkWrapperTyST tbl internal fg.retTy
-  forEachST fg.regions (\r => forEachST r.args (\a =>
-    checkWrapperTyST tbl (internal && r.rgnId == fg.root && a.argMode == Owned) a.argTy))
+mutual
+  occursInTy : Nat -> Ty -> Bool
+  occursInTy target (TSum sid) = sid == target
+  occursInTy target (TProd ts) = occursInTyList target ts
+  occursInTy target (TArray _ t) = occursInTy target t
+  occursInTy target (TLArray _ t) = occursInTy target t
+  occursInTy target (TIORef t) = occursInTy target t
+  occursInTy target (TIOArray t) = occursInTy target t
+  occursInTy target (TMemo t) = occursInTy target t
+  occursInTy target (THolePtr t) = occursInTy target t
+  occursInTy target (TVec _ t) = occursInTy target t
+  occursInTy _ _ = False
+
+  occursInTyList : Nat -> List Ty -> Bool
+  occursInTyList _ [] = False
+  occursInTyList target (t :: ts) = occursInTy target t || occursInTyList target ts
+
+mutual
+  rewriteTy : Wrappers -> Ty -> Ty
+  rewriteTy tbl t@(TSum sid) = maybe t (.targetTy) (SM.lookup sid tbl)
+  rewriteTy tbl (TProd ts) = TProd (rewriteTyList tbl ts)
+  rewriteTy tbl (TArray r t) = TArray r (rewriteTy tbl t)
+  rewriteTy tbl (TLArray r t) = TLArray r (rewriteTy tbl t)
+  rewriteTy tbl (TIORef t) = TIORef (rewriteTy tbl t)
+  rewriteTy tbl (TIOArray t) = TIOArray (rewriteTy tbl t)
+  rewriteTy tbl (TMemo t) = TMemo (rewriteTy tbl t)
+  rewriteTy tbl (THolePtr t) = THolePtr (rewriteTy tbl t)
+  rewriteTy tbl (TVec n t) = TVec n (rewriteTy tbl t)
+  rewriteTy _ t = t
+
+  rewriteTyList : Wrappers -> List Ty -> List Ty
+  rewriteTyList _ [] = []
+  rewriteTyList tbl (t :: ts) = rewriteTy tbl t :: rewriteTyList tbl ts
+
+-- Pin every sum reachable from an external ABI signature or foreign/runtime call
+-- so unwrapping never alters an externally observed layout.
+pinReachableSumsST : List (Nat, List (List Ty)) -> List Nat -> STRef s Wrappers -> ST s ()
+pinReachableSumsST sums seeds tbl =
+  unlessST (null seeds) $ do
+    let maxSid = foldl (\m, (sid, _) => max m (S sid)) 0 sums
+        sumMap = SM.fromList sums
+    wl <- newVisitWorklist (max 1 maxSid)
+    pushAllWorklist wl seeds
+    drainVisitOnce wl (\sid => do
+      modifySTRef tbl (SM.delete sid)
+      whenJustST (SM.lookup sid sumMap) (\cs =>
+        forEachST cs (\fs => pushAllWorklist wl (collectSumIdsList fs []))))
+
+checkWrapperUsesST : STRef s Wrappers -> STRef s (List Nat) -> Demands -> FnGraph -> ST s ()
+checkWrapperUsesST tbl pinnedRef demands fg = do
+  let internal = canInferBorrow demands fg.fnName
+  unlessST internal $ do
+    let sigIds = collectSumIds fg.retTy (collectSumIdsList (map fst fg.params) [])
+    modifySTRef pinnedRef (sigIds ++)
+  unlessST (isUniqueIdentityFn fg) $
+    forEachST fg.regions (\r => forEachST r.args (\a =>
+      whenST (a.argMode == Unique) $ case a.argTy of
+        TSum sid => modifySTRef tbl (SM.delete sid)
+        _ => pure ()))
   defs <- definitionTableST fg
-  forEachST fg.nodes (\nd => do
-    let (produces, consumes) = case (nd.instr, nd.src) of
-          (InstCall _, _)       => (True, True)
-          (InstTailCall _, _)   => (False, True)
-          (InstReturn, [_])       => (False, True)
-          (InstCon _ 0 FreshCell, [_])    => (True, False)
-          (InstField _ 0 0, [_])  => (False, True)
-          _                          => (False, False)
-    checkWrapperTyST tbl produces nd.ty
-    unlessST consumes (forEachST nd.src (\u => do
-      Just src <- lookupST defs u | Nothing => pure ()
-      case defTy src of TSum sid => modifySTRef tbl (SM.delete sid); _ => pure ())))
+  let dropSum : Ty -> ST s ()
+      dropSum (TSum sid) = modifySTRef tbl (SM.delete sid)
+      dropSum _ = pure ()
+      dropSrcSums : List UOpId -> ST s ()
+      dropSrcSums = forEachST' (\u => whenJustST !(lookupST defs u) (\d => dropSum (defTy d)))
+      pinAll : List Nat -> ST s ()
+      pinAll xs = unlessST (null xs) (modifySTRef pinnedRef (xs ++))
+  forEachST fg.nodes (\nd => case nd.instr of
+    InstExtCall _ => do
+      pinAll (collectSumIds nd.ty [])
+      forEachST nd.src (\u => whenJustST !(lookupST defs u) (\d => pinAll (collectSumIds (defTy d) [])))
+    InstAlloc AllocCaf => do
+      forEachST (collectSumIds nd.ty []) (\sid => modifySTRef tbl (SM.delete sid))
+      dropSrcSums nd.src
+    InstCon _ _ FreshCell => pure ()
+    InstField _ _ _ => pure ()
+    InstTag => pure ()
+    InstWhere => pure ()
+    InstCall _ => pure ()
+    InstTailCall _ => pure ()
+    InstReturn => pure ()
+    InstJump _ => pure ()
+    InstArrayBuild _ _ => pure ()
+    InstArrayIndex => pure ()
+    InstArrayView _ => pure ()
+    InstArrayUpdate _ => pure ()
+    InstAlloc AllocIORef => pure ()
+    InstAlloc AllocBuffer => pure ()
+    InstAlloc AllocBuilder => pure ()
+    InstLoad => pure ()
+    InstStore => pure ()
+    InstExchange _ _ => pure ()
+    InstMemoDelay _ _ => pure ()
+    InstMemoForce _ => pure ()
+    _ => do
+      dropSum nd.ty
+      dropSrcSums nd.src)
+  where
+    forEachST' : (a -> ST s ()) -> List a -> ST s ()
+    forEachST' f xs = forEachST xs f
 
-scalarTy : Wrappers -> Ty -> Ty
-scalarTy tbl t@(TSum sid) = fromMaybe t (SM.lookup sid tbl)
-scalarTy _ t = t
+-- Resolve candidate newtype chains in topological (callee-first) order via
+-- Tarjan SCCs so cycles are rejected and every surviving mapping points to a
+-- final type free of unwrapped sums.
+resolveWrappersST : Wrappers -> ST s Wrappers
+resolveWrappersST raw = do
+  let entries = SM.toList raw
+      n = length entries
+  ifST (n == 0) (pure SM.empty) $ do
+    let sidToIdx = buildIdx 0 entries SM.empty
+    arr <- newSTVec n
+    forEachST entries (\e => do _ <- pushSTVec arr e; pure ())
+    adj <- newSTIdTable n (the (List Nat) [])
+    forRangeST 0 n (\i => do
+      Just (_, info) <- readSTVec arr i | Nothing => pure ()
+      let deps = mapMaybe (\s => SM.lookup s sidToIdx) (collectSumIds info.targetTy [])
+      writeIdTable adj i deps)
+    comps <- strongComponentsST adj
+    activeRef <- newSTRef (the Wrappers SM.empty)
+    forEachST comps (\comp => case comp of
+      [i] => do
+        deps <- readIdTableOr adj i []
+        unlessST (elem i deps) $ do
+          Just (sid, info) <- readSTVec arr i | Nothing => pure ()
+          active <- readSTRef activeRef
+          let target = rewriteTy active info.targetTy
+          whenST (not (occursInTy sid target) && target /= TUnit && slotElementOk RetainSlot target) $
+            writeSTRef activeRef (SM.insert sid ({ targetTy := target } info) active)
+      _ => pure ())
+    readSTRef activeRef
+  where
+    buildIdx : Nat -> List (Nat, WrapperInfo) -> SM.SortedMap Nat Nat -> SM.SortedMap Nat Nat
+    buildIdx _ [] acc = acc
+    buildIdx k ((s, _) :: rest) acc = buildIdx (S k) rest (SM.insert s k acc)
 
-unboxFnST : Wrappers -> FnGraph -> ST s (Either String FnGraph)
-unboxFnST tbl fg = do
+listAt : Nat -> List a -> Maybe a
+listAt _ [] = Nothing
+listAt Z (x :: _) = Just x
+listAt (S k) (_ :: xs) = listAt k xs
+
+unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either String FnGraph)
+unboxFnST zSums tbl fg = do
   let selected = \sid => isJust (SM.lookup sid tbl)
-      narrow : RegionNode -> RegionNode
-      narrow r = if r.rgnId /= fg.root then r
-                   else { args $= map (\a => { argTy $= scalarTy tbl } a) } r
-      typed = { retTy $= scalarTy tbl, regions $= map narrow } fg
-      uses = any (\nd => case (nd.instr, nd.ty) of
-        (InstField sid 0 0, _) => selected sid
-        (_, TSum sid) => selected sid
-        _ => False) fg.nodes
-  ifST (not uses) (pure (Right typed)) (do
+      rewrittenRet = rewriteTy tbl fg.retTy
+      rewrittenRgns = map (\r => { args $= map (\a => { argTy $= rewriteTy tbl } a) } r) fg.regions
+      typed = { retTy := rewrittenRet, regions := rewrittenRgns } fg
+      hasAnySum : Ty -> Bool
+      hasAnySum t = any selected (collectSumIds t [])
+      touches = hasAnySum fg.retTy
+             || any (\r => any (hasAnySum . argTy) r.args) fg.regions
+             || any (\nd => hasAnySum nd.ty || case nd.instr of
+                  InstCon sid 0 FreshCell => selected sid
+                  InstField sid 0 _ => selected sid
+                  InstTag => True
+                  _ => False) fg.nodes
+  ifST (not touches) (pure (Right fg)) (do
     let cap = definitionCapacity fg
+    defs <- definitionTableST fg
     subst <- newSTTable cap
     removed <- newSTBitSet cap
-    let alias : Nat -> UOpId -> UOpId -> ST s ()
-        alias sid u x = whenST (selected sid) (insertST subst u x >> setBitST removed u)
+    unsched <- newSTBitSet cap
+    constRepl <- newSTTable cap
+    let alias : UOpId -> UOpId -> ST s ()
+        alias u x = insertST subst u x >> setBitST removed u
     forEachST fg.nodes (\nd => case (nd.instr, nd.src) of
-      (InstCon sid 0 FreshCell, [x])   => alias sid nd.nodeId x
-      (InstField sid 0 0, [x]) => alias sid nd.nodeId x
+      (InstCon sid 0 FreshCell, srcs) =>
+        whenJustST (SM.lookup sid tbl) (\info =>
+          whenJustST (listAt info.keepIdx srcs) (\x => alias nd.nodeId x))
+      (InstField sid 0 fidx, [x]) =>
+        whenJustST (SM.lookup sid tbl) (\info =>
+          ifST (fidx == info.keepIdx)
+            (alias nd.nodeId x)
+            (whenJustST (listAt fidx info.fields >>= zeroConstOf zSums) (\cv =>
+              setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId cv)))
+      (InstTag, [p]) => whenJustST !(lookupST defs p) (\d => case defTy d of
+        TSum sid => whenST (selected sid) $
+          setBitST unsched nd.nodeId >> insertST constRepl nd.nodeId (CBits W32 Unsigned 0)
+        _ => pure ())
       _ => pure ())
-    empty <- isEmptyST removed
+    emptyRm <- isEmptyST removed
+    emptyUn <- isEmptyST unsched
     nds <- mapListST (\nd => do
-      ss <- ifST empty (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src)
-      pure (withNodeTyAndSrc (scalarTy tbl nd.ty) nd ss)) fg.nodes
+      mConst <- lookupST constRepl nd.nodeId
+      case mConst of
+        Just cv => pure (mkPureNode nd.nodeId (constTy cv) nd.home [] (InstConst cv)).node
+        Nothing => do
+          ss <- ifST emptyRm (pure (sameSrc nd.src)) (remapSrcM (resolveSubstST cap subst) nd.src)
+          pure (withNodeTyAndSrc (rewriteTy tbl nd.ty) nd ss)) fg.nodes
     let out = { nodes := nds } typed
-    ifST empty (pure (Right out)) (do
+    ifST (emptyRm && emptyUn) (pure (Right out)) (do
       keepRegions <- newSTBitSet (regionCapacity fg)
-      compactFnGraphCheckedST out removed keepRegions (const (pure False))))
+      compactFnGraphCheckedST out removed keepRegions (testBitST unsched)))
 
 ||| Discover both use multiplicity and the required observations before
 ||| stripping a box. Aliasing projections cannot add or remove call edges.
 export
 discoverDemands : UIRModule -> Either String Demands
 discoverDemands m =
-  let d = observeCalls m in
-  case mapMaybe scalarWrapper m.sums of
+  let d = observeCalls m
+      zSums = SM.fromList (mapMaybe (\(sid, cs) => case cs of [[]] => Just (sid, ()); _ => Nothing) m.sums)
+  in case mapMaybe (newtypeCandidate zSums) m.sums of
     [] => Right d
     candidates => runST (\s => do
       tbl <- newSTRef {s} (SM.fromList candidates)
-      forEachST m.sums (\(_, cs) => forEachST cs (excludeStoredST tbl))
-      forEachST m.fns (checkWrapperUsesST tbl d)
-      active <- readSTRef tbl
-      ifST (null active) (pure (Right d)) (go active d [] m.fns))
+      pinnedRef <- newSTRef (the (List Nat) [])
+      forEachST m.fns (checkWrapperUsesST tbl pinnedRef d)
+      seeds <- readSTRef pinnedRef
+      pinReachableSumsST m.sums seeds tbl
+      surviving <- readSTRef tbl
+      active <- resolveWrappersST surviving
+      ifST (null active) (pure (Right d)) $ do
+        let sums' = mapMaybe (\(sid, cs) =>
+              if isJust (SM.lookup sid active) then Nothing
+              else Just (sid, map (rewriteTyList active) cs)) m.sums
+        go zSums active sums' d [] m.fns)
   where
-    go : Wrappers -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
-    go _ (Observed mod uses) acc [] = pure (Right (Observed ({ fns := reverse acc } mod) uses))
-    go tbl d acc (fg :: rest) = do
-      Right fg' <- unboxFnST tbl fg | Left err => pure (Left err)
-      go tbl d (fg' :: acc) rest
+    go : SM.SortedMap Nat () -> Wrappers -> List (Nat, List (List Ty)) -> Demands -> List FnGraph -> List FnGraph -> ST s (Either String Demands)
+    go _ _ sums' (Observed mod uses) acc [] =
+      pure (Right (Observed ({ sums := sums', fns := reverse acc } mod) uses))
+    go zSums tbl sums' d acc (fg :: rest) = do
+      Right fg' <- unboxFnST zSums tbl fg | Left err => pure (Left err)
+      go zSums tbl sums' d (fg' :: acc) rest

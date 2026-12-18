@@ -124,27 +124,35 @@ llvmIntrSuffix (LVec n el) = "v" ++ show n ++ llvmIntrSuffix el
 llvmIntrSuffix t           = showLlvmTy t
 
 mutual
-  public export
-  llvmTy : LayoutTable -> Ty -> LlvmTy
-  llvmTy lays t = case t of
+  llvmTyFuel : Nat -> LayoutTable -> Ty -> LlvmTy
+  llvmTyFuel Z _ _ = lPtr
+  llvmTyFuel (S k) lays t = case t of
     TUnit => lI8; TBool => lI1; TInt w _ => LInt (widthBits w)
     TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
     TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
-    TVec n el => LVec n (llvmTy lays el)
+    TVec n el => LVec n (llvmTyFuel k lays el)
     TChar => lI32; TBig => lI64; TBuilder => lBuilderTy
     TSum sid => case findSum sid lays of
       Just si => case si.repr of
-        SLZeroWord    => lI8
-        SLPureEnum nc => LInt (enumBits nc)
-        _             => lPtr
+        SLZeroWord                  => lI8
+        SLPureEnum nc               => LInt (enumBits nc)
+        SLNullPtrOption _ _ _ pty   => if pty == TBig then lI64 else lPtr
+        SLInlineProd slots _        => LStruct False (llvmTyListFuel k lays (map snd slots))
+        SLInlineOption _ _ slots _  => LStruct False (lI8 :: llvmTyListFuel k lays (map snd slots))
+        SLInlineEither t0 _ _ _ _   => LStruct False [lI8, llvmTyFuel k lays t0]
+        _                           => lPtr
       Nothing => lPtr
     TProd []  => lI8
-    TProd els => LStruct False (llvmTyList lays els)
+    TProd els => LStruct False (llvmTyListFuel k lays els)
     _ => lPtr
 
-  llvmTyList : LayoutTable -> List Ty -> List LlvmTy
-  llvmTyList _    []        = []
-  llvmTyList lays (x :: xs) = llvmTy lays x :: llvmTyList lays xs
+  llvmTyListFuel : Nat -> LayoutTable -> List Ty -> List LlvmTy
+  llvmTyListFuel _ _    []        = []
+  llvmTyListFuel k lays (x :: xs) = llvmTyFuel k lays x :: llvmTyListFuel k lays xs
+
+public export
+llvmTy : LayoutTable -> Ty -> LlvmTy
+llvmTy lays = llvmTyFuel (S (sumCount lays)) lays
 
 public export
 data ValKind = VKReg | VKConst | VKConstInt Integer
@@ -175,6 +183,11 @@ mkConstInt b n = MkLlvmVal (LInt b) (show n) (VKConstInt n)
 public export unitVal, nullPtr : LlvmVal
 unitVal = mkConstInt 8 0
 nullPtr = mkConst lPtr "null"
+
+public export
+nullOptionVal : Ty -> LlvmVal
+nullOptionVal TBig = mkConstInt 64 0
+nullOptionVal _    = nullPtr
 
 public export
 poisonVal : LlvmTy -> LlvmVal
@@ -418,6 +431,8 @@ record FnScratch (0 s : Type) where
   bfsQueue     : STVec s RegionId
   renderLines  : STVec s String
   renderIncBuf : STVec s String
+  bigCmpEqOnly : STNatMap s ()
+  bigCmpEqRes  : STNatMap s LlvmVal
 
 newFnScratch : ST s (FnScratch s)
 newFnScratch = do
@@ -435,7 +450,9 @@ newFnScratch = do
   bq <- newSTVec 32
   rl <- newSTVec 64
   ri <- newSTVec 8
-  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq rl ri)
+  bce <- newSTNatMap 8
+  bcr <- newSTNatMap 8
+  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq rl ri bce bcr)
 
 ||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
 ||| linear single-pass LLVM text rendering via `fastUnlines`.
@@ -586,6 +603,8 @@ record FnCtx (0 s : Type) where
   scopeDepth   : STRef s Nat
   rgnEntryBB   : STNatMap s BlockId
   rgnPhis      : STNatMap s (List PhiId)
+  bigCmpEqOnly : STNatMap s ()
+  bigCmpEqRes  : STNatMap s LlvmVal
 
 -- Arguments and instruction results share an ID space. Only results
 -- have an instruction to inspect when choosing a lowering.
@@ -885,7 +904,9 @@ newSharedModMeta uir lays opts = do
 export
 indexSteps : SumTable s Nat -> List ReleaseGroup -> ST s ()
 indexSteps steps groups = forEachST groups (\g =>
-  whenJustST g.stepGroup (\c => forEachST g.members (\si => putSumEntry steps si.sumId c)))
+  case g.releaseKind of
+    RelStepped c => forEachST g.members (\si => putSumEntry steps si.sumId c)
+    _ => pure ())
 
 export
 indexShards : SharedModMeta s wire lays -> List CguShard -> ST s ()

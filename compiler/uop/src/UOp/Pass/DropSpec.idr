@@ -496,6 +496,15 @@ planTailST st rn keep post param = do
       closed moved kids cap ns
 
 export
+directReturnTailST : EditST s -> TailPlan -> UOpId -> ST s (Maybe UOpId)
+directReturnTailST st tail resId =
+  if not (null tail.rest && null tail.remaining && null tail.children) then pure Nothing else do
+    mTerm <- nodeAtST st tail.final
+    pure (case mTerm of
+      Just tn => if tn.instr == InstReturn && tn.src == [resId] then Just tail.final else Nothing
+      Nothing => Nothing)
+
+export
 moveTailToJoinST : TailPlan -> RegionId -> Maybe (UOpId, BlockArg) -> EditST s -> ST s ()
 moveTailToJoinST plan joinR param st = do
   forEachST plan.moved (\n =>

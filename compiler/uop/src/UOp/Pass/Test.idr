@@ -159,7 +159,8 @@ closureChecks = do
     , assertEq "dispatcher tests tag and recovers two fields" (True,2)
         (any (\n => n.op == OpSwitch) dispatch.nodes, fields dispatch)
     , assertEq "atom and allocated environment" (True,True) (any atom body.nodes, any stored body.nodes)
-    , assertEq "one atom and a 24-byte captured environment" (SLPtrNiche 1 1,24)
+    , assertEq "one atom and an unboxed 24-byte inline environment"
+        (SLInlineOption 0 1 [(0, word), (1, word)] (MkSizeAlign 24 A8), 0)
         (layout.repr, layout.maxCellBytes)
     , assertEq "nested lambdas" (MkDefuncStats 2 0 2 0) s3
     , answer "curried" curried nested [i 17,i 25] 42
@@ -174,7 +175,7 @@ closureChecks = do
 validSlots : CtorLayout -> Bool
 validSlots c =
   let bytes = ctorTotalBytes c in
-  alignUp bytes A8 == bytes && (ctorIsAtom c || walk 8 False (ctorFields c) bytes)
+  alignUp bytes A8 == bytes && (ctorIsAtom c || bytes == 0 || walk 8 False (ctorFields c) bytes)
   where
     walk : Nat -> Bool -> List FieldSlot -> Nat -> Bool
     walk cur _ [] endB = cur <= endB
@@ -214,9 +215,10 @@ layoutChecks = do
   let cons = [word,TStr,TInt W8 Unsigned,TSum 4]
       packed = [TInt W8 Unsigned,TStr,TInt W16 Signed,word,TSum 4,TF32]
       spec = MkUIRModule "layout"
-        [(0,[]), (1,[[]]), (2,[[],[]]), (3,[[],[],[]]), (4,[[],[word]]),
+        [(0,[]), (1,[[]]), (2,[[],[]]), (3,[[],[],[]]), (4,[[],[word,TSum 4]]),
          (5,[[word],[],[],[],[],[]]), (6,[cons]), (7,[packed]), (8,[[word],[TStr]]),
-         (29,[[],[word],[]])] [] []
+         (9,[[],[word]]), (10,[[],[TStr]]), (11,[[word, TInt W32 Unsigned]]),
+         (12,[[TStr],[TStr]]), (29,[[],[word],[]])] [] []
       table = computeLayouts spec targetAppleM6
       fetch : Nat -> Either String SumLayoutInfo
       fetch = \id => maybe (Left ("missing layout " ++ show id)) Right (findSum id table)
@@ -233,6 +235,10 @@ layoutChecks = do
   mixed <- fetch 6
   ordered <- fetch 7
   eitherTy <- fetch 8
+  inlineOpt <- fetch 9
+  nullOpt <- fetch 10
+  inlineProd <- fetch 11
+  inlineEither <- fetch 12
   middle <- fetch 29
   c0 <- ctor opt 0
   c1 <- ctor opt 1
@@ -246,8 +252,20 @@ layoutChecks = do
         (sumKind voidTy,voidTy.maxCellBytes,sumKind unit,unit.maxCellBytes)
     , assertEq "pure enums" (Niched,SLPureEnum 2,0,Niched,SLPureEnum 3,0)
         (sumKind boolean,boolean.repr,boolean.maxCellBytes,sumKind ordering,ordering.repr,ordering.maxCellBytes)
-    , assertEq "optional payload" (Niched,SLPtrNiche 1 1,0,16,16)
+    , assertEq "recursive niched payload" (Niched,SLPtrNiche 1 1,0,24,24)
         (sumKind opt,opt.repr,ctorTotalBytes c0,ctorTotalBytes c1,opt.maxCellBytes)
+    , assertEq "unboxed inline option"
+        (SLInlineOption 0 1 [(0, word)] (MkSizeAlign 16 A8), False)
+        (inlineOpt.repr, inlineOpt.needsRC)
+    , assertEq "unboxed null-ptr option"
+        (SLNullPtrOption 0 1 0 TStr, True)
+        (nullOpt.repr, nullOpt.needsRC)
+    , assertEq "unboxed inline product"
+        (SLInlineProd [(0, word), (1, TInt W32 Unsigned)] (MkSizeAlign 16 A8), False)
+        (inlineProd.repr, inlineProd.needsRC)
+    , assertEq "unboxed inline either"
+        (SLInlineEither TStr 0 TStr 0 (MkSizeAlign 16 A8), True)
+        (inlineEither.repr, inlineEither.needsRC)
     , assertEq "leading payload" (Niched,SLPtrNiche 0 5,16,0,16)
         (sumKind file,file.repr,ctorTotalBytes payload,ctorTotalBytes lastAtom,file.maxCellBytes)
     , assertEq "immediate bounds preserve constructor discriminants" (1,6,3)

@@ -111,6 +111,7 @@ fn down(x: Operand<'_>, whole: usize, bits: u32) -> i64 {
 // Large counts saturate. They exhaust every right shift and take any
 // nonzero left shift beyond GMP's representable result size.
 #[inline(never)]
+#[cold]
 unsafe fn shift(v: i64, amount: i64, left: bool) -> i64 {
     if v == ZERO {
         return ZERO;

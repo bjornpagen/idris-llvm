@@ -348,8 +348,9 @@ reuseUnchangedMaskST defs dead si cid args = do
 
 cellBytes : SumLayoutInfo -> Nat -> Maybe Nat
 cellBytes si cid = do
-  cl <- findCtor cid si
-  if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
+  if not (sumHasHeapCell si.repr) then Nothing else do
+    cl <- findCtor cid si
+    if ctorIsAtom cl then Nothing else Just (ctorTotalBytes cl)
 
 -- Byte capacity alone does not license repurposing a caller's cell.
 -- Only an allocation immediately retired on the same statement spine
@@ -533,6 +534,71 @@ switchArmTargetsST env rgnId = do
   let InstSwitch arms defR = n.instr | _ => pure []
   pure (switchTargets arms defR)
 
+-- When a region declares a single `RgnJoin` that strictly post-dominates its
+-- pre-join switch tree (every non-crash leaf jumps to that join and no
+-- pre-join arm allocates a matching cell), an unconsumed reuse token flows
+-- through every pre-join arm straight into the join without being dropped.
+postDomJoinST : FnMutEnv s -> LayoutTable -> Nat -> Maybe Nat -> RegionId -> ST s (Maybe RegionId)
+postDomJoinST env layouts bytes minDeclPos rgnId = do
+  Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure Nothing
+  let [(declPos, jId)] = rn.decls | _ => pure Nothing
+  let True = maybe True (\req => declPos >= req) minDeclPos | False => pure Nothing
+  Just jRn <- lookupST env.rgnTbl jId | Nothing => pure Nothing
+  let True = jRn.kind == RgnJoin && jRn.parent == Just rgnId | False => pure Nothing
+  Just termNd <- resultAtST env.defs rn.term | Nothing => pure Nothing
+  case termNd.instr of
+    InstJump dst => pure (if dst == jId then Just jId else Nothing)
+    InstSwitch arms defR => do
+      let seeds = switchTargets arms defR
+      ifST (isNil seeds) (pure Nothing) $ do
+        chk <- newSTVec 8
+        forEachST seeds (\a => do _ <- pushSTVec chk a; pure ())
+        okRef <- newSTRef True
+        hitJRef <- newSTRef False
+        whileFuelST (S env.rgnCount) $ do
+          ok <- readSTRef okRef
+          ifST (not ok) (pure False) $ do
+            Just aId <- popSTVec chk | Nothing => pure False
+            Just aRn <- lookupST env.rgnTbl aId | Nothing => (writeSTRef okRef False >> pure False)
+            ifST (aRn.kind /= RgnSwitchArm || not (isNil aRn.decls))
+              (writeSTRef okRef False >> pure False) $ do
+                hasCon <- hasMatchingConST aRn.stmts
+                ifST hasCon (writeSTRef okRef False >> pure False) $ do
+                  Just aTerm <- resultAtST env.defs aRn.term
+                    | Nothing => (writeSTRef okRef False >> pure False)
+                  case aTerm.instr of
+                    InstJump dst =>
+                      ifST (dst == jId)
+                        (writeSTRef hitJRef True >> pure True)
+                        (writeSTRef okRef False >> pure False)
+                    InstCrash _ _ => pure True
+                    InstSwitch aArms aDef => do
+                      let kids = switchTargets aArms aDef
+                      ifST (isNil kids)
+                        (writeSTRef okRef False >> pure False)
+                        (forEachST kids (\k => do _ <- pushSTVec chk k; pure ()) >> pure True)
+                    _ => writeSTRef okRef False >> pure False
+        ok <- readSTRef okRef
+        hitJ <- readSTRef hitJRef
+        rem <- lenSTVec chk
+        pure (if ok && hitJ && rem == 0 then Just jId else Nothing)
+    _ => pure Nothing
+  where
+    hasMatchingConST : List UOpId -> ST s Bool
+    hasMatchingConST [] = pure False
+    hasMatchingConST (s :: ss) = do
+      mNd <- resultAtST env.defs s
+      case mNd of
+        Just nd => if conReuseBytes layouts nd == Just bytes then pure True else hasMatchingConST ss
+        Nothing => hasMatchingConST ss
+
+crossNextRegionsST : FnMutEnv s -> LayoutTable -> Nat -> Maybe Nat -> RegionId -> ST s (List RegionId)
+crossNextRegionsST env layouts bytes minDeclPos rgnId = do
+  mJoin <- postDomJoinST env layouts bytes minDeclPos rgnId
+  case mJoin of
+    Just jId => pure [jId]
+    Nothing => switchArmTargetsST env rgnId
+
 findBestConInArmST : FnMutEnv s -> LayoutTable -> (cell : DropCell) ->
                      List UOpId -> ST s (Maybe (Candidate cell))
 findBestConInArmST env layouts cell stmts = do
@@ -551,34 +617,37 @@ pairCrossRegionST : FnMutEnv s -> LayoutTable ->
                     STBitSet s -> STVec s RegionId ->
                     STVec s (RegionId, List RegionId) -> RegionId -> ST s ()
 pairCrossRegionST env layouts active work parents rgnId = do
-  rootArms <- switchArmTargetsST env rgnId
-  unlessST (isNil rootArms) $ do
-    Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
-    visitDrops env layouts rn.stmts $ \_,cell => do
-      clearAllST active; clearSTVec work; clearSTVec parents
-      hits <- newSTRef {a = List (Candidate cell)} []
-      descend rgnId rootArms
-      whileFuelST (S env.rgnCount) $ do
-        Just cr <- popSTVec work | Nothing => pure False
-        Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
-        hit <- findBestConInArmST env layouts cell arm.stmts
-        case hit of
-          Just con => setBitST active cr >> modifySTRef hits (con ::)
-          Nothing => descend cr !(switchArmTargetsST env cr)
-        pure True
-      chosen <- readSTRef hits
-      unlessST (isNil chosen) $ do
-        turnDropToResetST env cell
-        forEachST chosen (rewriteConToReuseST env cell)
-        forDownST !(lenSTVec parents) $ \i => do
-          Just (parent,arms) <- readSTVec parents i | Nothing => pure ()
-          whenST !(anyInBitSetST active arms) $ do
-            setBitST active parent
-            forEachST arms $ \cr => do
-              False <- testBitST active cr | True => pure ()
-              Just arm <- lookupST env.rgnTbl cr | Nothing => pure ()
-              dropTok <- appendDropST env cr cell.release.nodeId DropMaybeToken
-              insertST env.rgnTbl cr (insertBindings arm (dropTok :: arm.stmts))
+  Just rn <- lookupST env.rgnTbl rgnId | Nothing => pure ()
+  rootSw <- switchArmTargetsST env rgnId
+  let hasRoot = not (isNil rootSw) || length rn.decls == 1
+  whenST hasRoot $ do
+    visitDrops env layouts rn.stmts $ \dropIdx,cell => do
+      rootArms <- crossNextRegionsST env layouts cell.bytes (Just (S dropIdx)) rgnId
+      unlessST (isNil rootArms) $ do
+        clearAllST active; clearSTVec work; clearSTVec parents
+        hits <- newSTRef {a = List (Candidate cell)} []
+        descend rgnId rootArms
+        whileFuelST (S env.rgnCount) $ do
+          Just cr <- popSTVec work | Nothing => pure False
+          Just arm <- lookupST env.rgnTbl cr | Nothing => pure True
+          hit <- findBestConInArmST env layouts cell arm.stmts
+          case hit of
+            Just con => setBitST active cr >> modifySTRef hits (con ::)
+            Nothing => descend cr !(crossNextRegionsST env layouts cell.bytes Nothing cr)
+          pure True
+        chosen <- readSTRef hits
+        unlessST (isNil chosen) $ do
+          turnDropToResetST env cell
+          forEachST chosen (rewriteConToReuseST env cell)
+          forDownST !(lenSTVec parents) $ \i => do
+            Just (parent,arms) <- readSTVec parents i | Nothing => pure ()
+            whenST !(anyInBitSetST active arms) $ do
+              setBitST active parent
+              forEachST arms $ \cr => do
+                False <- testBitST active cr | True => pure ()
+                Just arm <- lookupST env.rgnTbl cr | Nothing => pure ()
+                dropTok <- appendDropST env cr cell.release.nodeId DropMaybeToken
+                insertST env.rgnTbl cr (insertBindings arm (dropTok :: arm.stmts))
   where
     descend : RegionId -> List RegionId -> ST s ()
     descend _ [] = pure ()

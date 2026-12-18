@@ -161,12 +161,12 @@ findExpandInRegionST layouts st nCap rCap rn = go [] rn.stmts
       maybe (pure Nothing) (\tNd => ifST (tNd.op /= OpSwitch || any (\(pos, _) => pos > length pre) rn.decls) (pure Nothing) (do
         midNodes <- lookupNodesST st midIds
         (descSet, descRgns) <- subtreeST st rCap (childRegionsOfNode tNd)
-        let True = length descRgns <= 12 && all (isSafeFlatStmt xId) midNodes | False => pure Nothing
+        let True = length descRgns <= 28 && all (isSafeFlatStmt xId) midNodes | False => pure Nothing
         descNodes <- regionNodesST st descRgns
         midPures <- collectMidPuresST st rn.rgnId (resetId :: midIds)
         let shapeOk = all (\r => r.kind == RgnSwitchArm || r.kind == RgnJoin) descRgns
                    && any (\n => n.op == OpReuse && case n.src of (t :: _) => t == resetId; _ => False) descNodes
-                   && (length midNodes + length midPures + length descNodes + 1) <= 48
+                   && (length midNodes + length midPures + length descNodes + 1) <= 160
         ifST (not shapeOk) (pure Nothing) (do
           tokOkRef <- newSTRef True
           deps <- usersOfST st resetId
@@ -216,20 +216,33 @@ applySameRegionST layouts rn resetId reuseId xId kt pre midIds tail absGrps midP
   let curR = rn.rgnId
   midNodes <- lookupNodesST st midIds
   let plan = heldReuse kt rSid rCid uMask
-  joinR <- freshRgnIdST st; hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
-  u <- freshNodeIdST st
-  let resParam = MkBlockArg u (TSum rSid) Owned
+  mDirectTerm <- directReturnTailST st tail reuseId
+  hotR <- freshRgnIdST st; coldR <- freshRgnIdST st
   (preAnc, uniqNd, tokHot, hotPfx, savedHot, coldPfx) <- setupHotColdST layouts curR xId kt pre absGrps hotR coldR st
   nMapH <- cloneFlatSliceST hotR (midPures ++ midNodes) [(resetId, tokHot)] st; hFields <- remapIdsST nMapH rFields; hMids <- remapIdsST nMapH midIds
-  resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid plan); jmpH <- freshTermNodeST st hotR [resHot] (InstJump joinR)
-  putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] [] (hotPfx ++ hMids ++ [resHot]) jmpH)
+  resHot <- freshStmtNodeST st (TSum rSid) hotR (tokHot :: hFields) (InstReuse rSid rCid plan)
   nMapC <- cloneFlatSliceST coldR (midPures ++ midNodes) [] st; cFields <- remapIdsST nMapC rFields; cMids <- remapIdsST nMapC midIds
-  resCold <- freshStmtNodeST st (TSum rSid) coldR cFields (InstCon rSid rCid FreshCell); jmpC <- freshTermNodeST st coldR [resCold] (InstJump joinR)
-  putRgnST st (MkRegionNode coldR (Just curR) RgnSwitchArm [] [] (coldPfx ++ cMids ++ [resCold]) jmpC)
+  resCold <- freshStmtNodeST st (TSum rSid) coldR cFields (InstCon rSid rCid FreshCell)
   swId <- freshTermNodeST st curR [uniqNd] (InstSwitch [(1, hotR)] coldR)
-  moveTailToJoinST tail joinR (Just (reuseId, resParam)) st
-  putRgnST st (branchAt rn tail preAnc joinR uniqNd swId)
-  delNodesST st (resetId :: reuseId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures)
+  case mDirectTerm of
+    Just termId => do
+      retH <- freshTermNodeST st hotR [resHot] InstReturn
+      putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] [] (hotPfx ++ hMids ++ [resHot]) retH)
+      retC <- freshTermNodeST st coldR [resCold] InstReturn
+      putRgnST st (MkRegionNode coldR (Just curR) RgnSwitchArm [] [] (coldPfx ++ cMids ++ [resCold]) retC)
+      putRgnST st ({ stmts $= (++ [uniqNd]), term := swId } (retainBindings rn preAnc))
+      delNodesST st (termId :: resetId :: reuseId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures)
+    Nothing => do
+      joinR <- freshRgnIdST st
+      u <- freshNodeIdST st
+      let resParam = MkBlockArg u (TSum rSid) Owned
+      jmpH <- freshTermNodeST st hotR [resHot] (InstJump joinR)
+      putRgnST st (MkRegionNode hotR (Just curR) RgnSwitchArm [] [] (hotPfx ++ hMids ++ [resHot]) jmpH)
+      jmpC <- freshTermNodeST st coldR [resCold] (InstJump joinR)
+      putRgnST st (MkRegionNode coldR (Just curR) RgnSwitchArm [] [] (coldPfx ++ cMids ++ [resCold]) jmpC)
+      moveTailToJoinST tail joinR (Just (reuseId, resParam)) st
+      putRgnST st (branchAt rn tail preAnc joinR uniqNd swId)
+      delNodesST st (resetId :: reuseId :: (map dupId absGrps) ++ midIds ++ map (.nodeId) midPures)
   pure (MkExpandReuseStats 1 1 0 1 savedHot (popcount64 (reuseMask plan)) 1)
 
 cloneSubtreeArmST : Bool -> UOpId -> KnownTag -> RegionId -> RegionId -> List UOpNode -> List UOpId -> UOpNode ->
@@ -872,24 +885,29 @@ reset l u (TakeFields sid cid) b cell fields = do
 -- A skipped write must name the very same field of the cell consumed
 -- by this reset. After a suspension both ends are compared in the
 -- original graph, never across two SSA namespaces.
-unchanged : Ledger -> UOpId -> Nat -> Nat -> Bits64 -> List UOpId -> Bool
-unchanged _ _ _ _ 0 _ = True
-unchanged l token s c mask fields = case definedAt l token of
+unchanged : Ledger -> UOpId -> Nat -> Nat -> Bits64 -> Bits64 -> List UOpId -> Bool
+unchanged _ _ _ _ 0 _ _ = True
+unchanged l token s c mask holes fields = case definedAt l token of
   Just (Result n) => fromReset n (slot l)
   Just (Argument _ _) => case SM.lookup token l.frames.origins.saved of
     Just n => fromReset n (\u => SM.lookup u l.frames.origins.saved >>= projection . Result)
     Nothing => False
   Nothing => False
   where
-    verify : UOpId -> (UOpId -> Maybe SlotKey) -> Nat -> Bits64 -> List UOpId -> Bool
-    verify _ _ _ bits [] = bits == 0
-    verify x atSlot i bits (u :: us) =
-      bits == 0 || (((bits .&. 1) == 0 || atSlot u == Just (x,s,c,i)) &&
-                   verify x atSlot (S i) (shiftR bits 1) us)
+    verify : Nat -> UOpId -> (UOpId -> Maybe SlotKey) -> Nat -> Bits64 -> Bits64 -> List UOpId -> Bool
+    verify Z _ _ _ bits _ _ = bits == 0
+    verify (S k) x atSlot i bits hbits fs =
+      if bits == 0 then True
+      else if (hbits .&. 1) /= 0
+        then (bits .&. 1) == 0 && verify k x atSlot (S i) (shiftR bits 1) (shiftR hbits 1) fs
+        else case fs of
+          [] => False
+          u :: us => ((bits .&. 1) == 0 || atSlot u == Just (x,s,c,i)) &&
+                     verify k x atSlot (S i) (shiftR bits 1) (shiftR hbits 1) us
 
     fromReset : UOpNode -> (UOpId -> Maybe SlotKey) -> Bool
     fromReset n atSlot = case (n.src,n.instr) of
-      (x :: _, InstReset _) => verify x atSlot 0 mask fields
+      (x :: _, InstReset _) => verify 64 x atSlot 0 mask holes fields
       _ => False
 
 -- A managed load lends only to its immediately following retain.
@@ -971,7 +989,7 @@ charge l before n = do
                  (Left (ErrReuseKnownNonNullBadTok u t))
             _ <- when (keepsTag plan && SM.lookup t st.owned /= Just (NonNullToken sid cid))
                  (Left (ErrUnverifiedCredit u CFReuseTagMismatch))
-            _ <- unless (unchanged l t sid cid (reuseMask plan) fs)
+            _ <- unless (unchanged l t sid cid (reuseMask plan) (reuseHoleMask plan) fs)
                    (Left (ErrUnverifiedCredit u CFReuseMaskUnchanged))
             produce <$> foldlM (debit l) stable n.src
           [] => Left (ErrUnverifiedCredit u (CFInvalidStmt OpReuse))

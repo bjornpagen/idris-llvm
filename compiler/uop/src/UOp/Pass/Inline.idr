@@ -171,7 +171,8 @@ wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Bool -> Maybe Expansion
 wholeBody info cal count tail retained =
   if tail then
     let single = not retained && count == 1 && not info.hasSingleUseBlock in
-    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn || (not retained && info.isTrivialTail)
+    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
+       || (not retained && (info.isTrivialTail || info.isTinyCaseSwitch))
       then Just (Body single) else Nothing
   else
     let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)

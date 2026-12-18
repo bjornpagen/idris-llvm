@@ -654,43 +654,52 @@ returnSlot tp = if isX86Target tp.targetId then wordBytes else 0
 -- Both scalar register banks cover this prefix. After the first aggregate
 -- a bank may have been exhausted by a consecutive group. Allow every
 -- remaining value on the stack. A builder is four machine words.
-scalarArg : Ty -> Bool
-scalarArg (TProd (_ :: _)) = False
-scalarArg TBuilder = False
-scalarArg (TVec _ _) = False
-scalarArg _ = True
+scalarArg : Maybe LayoutTable -> Ty -> Bool
+scalarArg _ (TProd (_ :: _)) = False
+scalarArg _ TBuilder = False
+scalarArg _ (TVec _ _) = False
+scalarArg (Just lays) (TSum sid) =
+  maybe True (\si => not (sumIsInlineAggregate si.repr)) (findSum sid lays)
+scalarArg _ _ = True
 
 -- A fixed vector can be split, widened or scalarized. Allow each lane
 -- one native vector slot and up to another slot of alignment padding.
 mutual
-  argumentBytes : Nat -> Ty -> Nat
-  argumentBytes v (TProd (t :: ts)) = argumentBytes v t + fieldBytes v ts
-  argumentBytes v (TVec n _) = n * (v + v)
-  argumentBytes _ TBuilder = builderBytes
-  argumentBytes _ _ = wordBytes
+  argumentBytes : Maybe LayoutTable -> Nat -> Ty -> Nat
+  argumentBytes ml v (TProd (t :: ts)) = argumentBytes ml v t + fieldBytes ml v ts
+  argumentBytes _  v (TVec n _) = n * (v + v)
+  argumentBytes _  _ TBuilder = builderBytes
+  argumentBytes (Just lays) _ (TSum sid) = case findSum sid lays of
+    Just si => case si.repr of
+      SLInlineProd _ sa         => max wordBytes (alignUp sa.byteSize A8)
+      SLInlineOption _ _ _ sa   => max wordBytes (alignUp sa.byteSize A8)
+      SLInlineEither _ _ _ _ sa => max wordBytes (alignUp sa.byteSize A8)
+      _ => wordBytes
+    Nothing => wordBytes
+  argumentBytes _  _ _ = wordBytes
 
-  fieldBytes : Nat -> List Ty -> Nat
-  fieldBytes v [] = 0
-  fieldBytes v (t :: ts) = argumentBytes v t + fieldBytes v ts
+  fieldBytes : Maybe LayoutTable -> Nat -> List Ty -> Nat
+  fieldBytes _  _ [] = 0
+  fieldBytes ml v (t :: ts) = argumentBytes ml v t + fieldBytes ml v ts
 
 -- Reserve ordinary arguments too. A caller may adjust its stack at
 -- the call site instead of reserving a fixed outgoing area at entry.
-incomingArea : TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
-incomingArea tp cc result args =
+incomingArea : Maybe LayoutTable -> TargetProfile -> CallConv -> Ty -> List (Ty, a) -> Nat
+incomingArea ml tp cc result args =
   let registers : Nat = if isArm64Target tp.targetId then 8
                         else if isX86Target tp.targetId then 6
                         else 0
       slot = if cc == CCTail then returnSlot tp else 0
       simd = if isX86Target tp.targetId then divNatNZ (hwVectorBits tp.hw) 8 ItIsSucc else 16
-      raw = if scalarArg result then spilled simd registers args
+      raw = if scalarArg ml result then spilled simd registers args
             else wordBytes + spilled simd 0 args
   in if registers == 0 then 0 else minus (16 * divNatNZ (raw + slot + 15) 16 ItIsSucc) slot
   where
     spilled : Nat -> Nat -> List (Ty, a) -> Nat
     spilled v k [] = 0
     spilled v (S k) ((t,_) :: rest) =
-      if scalarArg t then spilled v k rest else argumentBytes v t + spilled v 0 rest
-    spilled v Z ((t,_) :: rest) = argumentBytes v t + spilled v 0 rest
+      if scalarArg ml t then spilled v k rest else argumentBytes ml v t + spilled v 0 rest
+    spilled v Z ((t,_) :: rest) = argumentBytes ml v t + spilled v 0 rest
 
 record StackActivation where
   constructor Calls
@@ -840,7 +849,7 @@ sealStackST tp roots fnVec fnCount slots tailCC rows = do
 record Disposal where
   constructor Release
   full, children : Nat
-  step : Maybe Nat
+  kind : ReleaseKind
 
 record StackGraph (0 s : Type) where
   constructor Graph
@@ -857,28 +866,29 @@ connect g i j how = do
   pure ()
 
 dropValue : StackGraph s -> Nat -> Ty -> ST s ()
-dropValue g i ty = forEachST (releaseTargets ty) (\sid => do
+dropValue g i ty = forEachST (releaseTargets (sumTableLayouts g.sums) ty) (\sid => do
   Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
   connect g i dest.full RetainFrame)
 
--- Each full-release group is already maximal under musttail. Its pop
--- replaces the current frame and resumes within this same group. A reset
--- retains the child helper even when it calls back into that group.
+-- Each full-release group is already maximal under musttail or an iterative
+-- spine loop. A reset retains the child helper even when it calls back into
+-- that group.
 releaseGraph : Nat -> StackGraph s -> List ReleaseGroup -> ST s ()
 releaseGraph tailBase g groups = do
+  let lays = sumTableLayouts g.sums
   forEachST groups (\group => do
     full <- pushSTVec g.rows (if needsSharedPop group then [Calls sccPopName tailBase []] else [])
     forEachST group.members (\si => do
       children <- pushSTVec g.rows [Calls (sumReleaseChildName si.sumId) 0 []]
-      putSumEntry g.sums si.sumId (Release full children group.stepGroup)))
+      putSumEntry g.sums si.sumId (Release full children group.releaseKind)))
   forEachST groups (\group => forEachST group.members (\si => do
     Just node <- lookupSumEntry g.sums si.sumId | Nothing => writeSTRef g.failed (Just "missing release entry")
     Just peers <- readSTVec g.rows node.full | Nothing => writeSTRef g.failed (Just "missing release group")
-    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) (if isJust node.step then tailBase else 0) [] :: peers)
-    eachReleaseTarget si (\sid => do
+    _ <- replaceSTVec g.rows node.full (Calls (sumReleaseName si.sumId) (if isSteppedKind node.kind then tailBase else 0) [] :: peers)
+    eachReleaseTarget lays si (\sid => do
       Just dest <- lookupSumEntry g.sums sid | Nothing => pure ()
       connect g node.children dest.full RetainFrame
-      unlessST (resumesIn node.step dest.step)
+      unlessST (sameReleaseCycle node.kind dest.kind)
                (connect g node.full dest.full RetainFrame))))
 
 -- Only subtrees of a value-producing region return into a continuation.
@@ -933,15 +943,15 @@ callsST g slots tailCC i f = do
 
 -- The initiating caller drains synchronously. A pthread starts at worker
 -- instead. Both use the same pull switch and the same allocated stack size.
-orderedRootsST : TargetProfile -> Vertices s -> List WorkerABI -> ST s ()
-orderedRootsST _ _ [] = pure ()
-orderedRootsST tp rows jobs = do
+orderedRootsST : LayoutTable -> TargetProfile -> Vertices s -> List WorkerABI -> ST s ()
+orderedRootsST _ _ _ [] = pure ()
+orderedRootsST lays tp rows jobs = do
   pull <- pushSTVec rows [Calls pullName 0 []]
   _ <- pushSTVec rows [Calls workerName 0 [(pull, RetainFrame)]]
   targets <- mapListST (\abi => do
     dest <- case abi.invocation of
       OnList _ _ _ _ (IntoCell selector body _ _) => do
-        let area = incomingArea tp CCC body.retTy [(selector.ty, ()), (body.retTy, ())]
+        let area = incomingArea (Just lays) tp CCC body.retTy [(selector.ty, ()), (body.retTy, ())]
         pushSTVec rows [Calls (scanName abi.mapId) area []]
       OnList _ _ _ _ ByValue => pure abi.workerId
       OnHome _ => pure abi.workerId
@@ -965,10 +975,10 @@ planStack {lays} tp checked m plan = runST (\s => do
   forEachST m.fns (\f => do
     i <- lenSTVec rows
     tail <- testBitST tailCC i
-    let incoming = incomingArea tp (if tail then CCTail else CCC) f.retTy f.params
+    let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
     _ <- pushSTVec rows [Calls f.fnName incoming []]
     pure ())
-  orderedRootsST tp rows jobs
+  orderedRootsST lays tp rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if isWasm || isPtx || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
@@ -988,7 +998,7 @@ planStack {lays} tp checked m plan = runST (\s => do
     -- scalar argument area on this edge, independently of worker depth.
     let launch = launchFor abi.invocation
         word = TInt W64 Unsigned
-        area = incomingArea tp CCC word (replicate (launchWords launch) (word, ()))
+        area = incomingArea Nothing tp CCC word (replicate (launchWords launch) (word, ()))
     admission <- pushSTVec rows [Calls ("idris_rt_" ++ launchName launch) area []]
     connect g abi.mapId admission RetainFrame
     connect g abi.mapId n RetainFrame
@@ -1631,7 +1641,7 @@ nativeStack opts plan frames =
     chargeLeaf : RustStack -> RustLeaf -> RustStack
     chargeLeaf acc leaf =
       let used = charge acc (leaf.symbol, leaf.frameBytes)
-          area = incomingArea opts.target CCC leaf.result (rustParams leaf)
+          area = incomingArea Nothing opts.target CCC leaf.result (rustParams leaf)
       in { depth := used.depth + area } used
 
     chargePackage : RustStack -> RustPackage -> RustStack

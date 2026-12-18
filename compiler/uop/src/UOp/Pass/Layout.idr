@@ -15,7 +15,10 @@ import Data.Nat
 import Data.SortedMap as SM
 import Linear.ST
 import UOp.Bits
+import UOp.ExtSym
 import UOp.Op
+import UOp.Pass.InlineGraph
+import UOp.Pass.STTables
 import UOp.TargetProofs
 import UOp.Types
 import UOp.Arena
@@ -567,35 +570,58 @@ Show SumLayoutKind where
 ||| layout case plus erased (`0`) range bounds.
 public export
 data SumRepr : Type where
-  SLZeroWord : SumRepr
-  SLPureEnum : (nicheCount : Nat) ->
-               {auto 0 nonTrivial : LTE 2 nicheCount} ->
-               {auto 0 fitsGuardPage : LTE nicheCount 4095} ->
-               SumRepr
-  SLSingle   : SumRepr
-  SLPtrNiche : (untaggedCtor : Nat) -> (nicheCount : Nat) ->
-               {auto 0 hasAtom : LTE 1 nicheCount} ->
-               {auto 0 fitsNiche : LTE nicheCount 256} ->
-               SumRepr
+  SLZeroWord      : SumRepr
+  SLPureEnum      : (nicheCount : Nat) ->
+                    {auto 0 nonTrivial : LTE 2 nicheCount} ->
+                    {auto 0 fitsGuardPage : LTE nicheCount 4095} ->
+                    SumRepr
+  SLNullPtrOption : (atomCtor : Nat) -> (payloadCtor : Nat) ->
+                    (payloadIdx : Nat) -> (payloadTy : Ty) ->
+                    SumRepr
+  SLInlineProd    : (slots : List (Nat, Ty)) -> (sizeAlign : SizeAlign) ->
+                    SumRepr
+  SLInlineOption  : (atomCtor : Nat) -> (payloadCtor : Nat) ->
+                    (slots : List (Nat, Ty)) -> (sizeAlign : SizeAlign) ->
+                    SumRepr
+  SLInlineEither  : (ty0 : Ty) -> (idx0 : Nat) ->
+                    (ty1 : Ty) -> (idx1 : Nat) ->
+                    (sizeAlign : SizeAlign) ->
+                    SumRepr
+  SLSingle        : SumRepr
+  SLPtrNiche      : (untaggedCtor : Nat) -> (nicheCount : Nat) ->
+                    {auto 0 hasAtom : LTE 1 nicheCount} ->
+                    {auto 0 fitsNiche : LTE nicheCount 256} ->
+                    SumRepr
   -- Every header-backed discriminant occupies the entire i32 info word.
-  SLTagged   : SumRepr
+  SLTagged        : SumRepr
 
 public export
 Eq SumRepr where
-  SLZeroWord             == SLZeroWord             = True
-  SLPureEnum c1          == SLPureEnum c2          = c1 == c2
-  SLSingle               == SLSingle               = True
-  SLPtrNiche u1 c1       == SLPtrNiche u2 c2       = u1 == u2 && c1 == c2
-  SLTagged               == SLTagged               = True
-  _                      == _                      = False
+  SLZeroWord                 == SLZeroWord                 = True
+  SLPureEnum c1              == SLPureEnum c2              = c1 == c2
+  SLNullPtrOption a1 p1 i1 t1 == SLNullPtrOption a2 p2 i2 t2 =
+    a1 == a2 && p1 == p2 && i1 == i2 && t1 == t2
+  SLInlineProd s1 sa1        == SLInlineProd s2 sa2        = s1 == s2 && sa1 == sa2
+  SLInlineOption a1 p1 s1 sa1 == SLInlineOption a2 p2 s2 sa2 =
+    a1 == a2 && p1 == p2 && s1 == s2 && sa1 == sa2
+  SLInlineEither t1 i1 u1 j1 sa1 == SLInlineEither t2 i2 u2 j2 sa2 =
+    t1 == t2 && i1 == i2 && u1 == u2 && j1 == j2 && sa1 == sa2
+  SLSingle                   == SLSingle                   = True
+  SLPtrNiche u1 c1           == SLPtrNiche u2 c2           = u1 == u2 && c1 == c2
+  SLTagged                   == SLTagged                   = True
+  _                          == _                          = False
 
 public export
 Show SumRepr where
-  show SLZeroWord           = "SLZeroWord"
-  show (SLPureEnum c)       = "SLPureEnum(" ++ show c ++ ")"
-  show SLSingle             = "SLSingle"
-  show (SLPtrNiche u c)     = "SLPtrNiche(untagged=" ++ show u ++ ", count=" ++ show c ++ ")"
-  show SLTagged             = "SLTagged"
+  show SLZeroWord                  = "SLZeroWord"
+  show (SLPureEnum c)              = "SLPureEnum(" ++ show c ++ ")"
+  show (SLNullPtrOption a p i t)   = "SLNullPtrOption(atom=" ++ show a ++ ", payload=" ++ show p ++ ", idx=" ++ show i ++ ", ty=" ++ showTy t ++ ")"
+  show (SLInlineProd s sa)         = "SLInlineProd(fields=" ++ show (length s) ++ ", bytes=" ++ show sa.byteSize ++ ")"
+  show (SLInlineOption a p s sa)   = "SLInlineOption(atom=" ++ show a ++ ", payload=" ++ show p ++ ", fields=" ++ show (length s) ++ ", bytes=" ++ show sa.byteSize ++ ")"
+  show (SLInlineEither _ _ _ _ sa) = "SLInlineEither(bytes=" ++ show sa.byteSize ++ ")"
+  show SLSingle                    = "SLSingle"
+  show (SLPtrNiche u c)            = "SLPtrNiche(untagged=" ++ show u ++ ", count=" ++ show c ++ ")"
+  show SLTagged                    = "SLTagged"
 
 public export
 immediateLimit : SumRepr -> Nat
@@ -609,21 +635,40 @@ enumBits : Nat -> Nat
 enumBits n = if n <= 256 then 8 else 16
 
 public export
+sumHasHeapCell : SumRepr -> Bool
+sumHasHeapCell SLSingle         = True
+sumHasHeapCell (SLPtrNiche _ _) = True
+sumHasHeapCell SLTagged         = True
+sumHasHeapCell _                = False
+
+public export
+sumIsInlineAggregate : SumRepr -> Bool
+sumIsInlineAggregate (SLInlineProd _ _)         = True
+sumIsInlineAggregate (SLInlineOption _ _ _ _)   = True
+sumIsInlineAggregate (SLInlineEither _ _ _ _ _) = True
+sumIsInlineAggregate _                          = False
+
+public export
 sumLayoutKind : SumRepr -> SumLayoutKind
-sumLayoutKind SLZeroWord         = ZeroWord
-sumLayoutKind (SLPureEnum _)     = Niched
-sumLayoutKind SLSingle           = Single
-sumLayoutKind (SLPtrNiche _ _) = Niched
-sumLayoutKind SLTagged           = Tagged
+sumLayoutKind SLZeroWord                 = ZeroWord
+sumLayoutKind (SLPureEnum _)             = Niched
+sumLayoutKind (SLNullPtrOption _ _ _ _)  = Niched
+sumLayoutKind (SLInlineProd _ _)         = Single
+sumLayoutKind (SLInlineOption _ _ _ _)   = Niched
+sumLayoutKind (SLInlineEither _ _ _ _ _) = Tagged
+sumLayoutKind SLSingle                   = Single
+sumLayoutKind (SLPtrNiche _ _)           = Niched
+sumLayoutKind SLTagged                   = Tagged
 
 ||| Constructor physical representation: atoms carry zero data; payload
 ||| constructors carry erased proofs of 8-byte alignment, header-safe
 ||| non-overlapping field intervals, and DMP pointer-first ordering.
 public export
 data CtorRepr : Type where
-  CRAtomZero   : (unitFields : Nat) -> CtorRepr
-  CRAtomNiched : CtorRepr
-  CRAtomHeader : CtorRepr
+  CRAtomZero   : (zeroFields : List Ty) -> CtorRepr
+  CRAtomNiched : (zeroFields : List Ty) -> CtorRepr
+  CRAtomHeader : (zeroFields : List Ty) -> CtorRepr
+  CRInline     : (fields : List Ty) -> CtorRepr
   CRPayload    : (totalBytes : Nat) ->
                  (align : Align) ->
                  (ptrFieldCount : Nat) ->
@@ -642,30 +687,34 @@ record CtorLayout where
 public export
 ctorIsAtom : CtorLayout -> Bool
 ctorIsAtom cl = case cl.repr of
+  CRInline _        => False
   CRPayload _ _ _ _ => False
   _                 => True
 
 public export
 ctorTotalBytes : CtorLayout -> Nat
 ctorTotalBytes cl = case cl.repr of
-  CRAtomZero _      => 0
-  CRAtomNiched      => 0
-  CRAtomHeader      => cellHeaderBytes
+  CRAtomZero _       => 0
+  CRAtomNiched _     => 0
+  CRAtomHeader _     => cellHeaderBytes
+  CRInline _         => 0
   CRPayload tb _ _ _ => tb
 
 public export
 0 ctorTotalAligned8 : (cl : CtorLayout) -> Aligned8 (ctorTotalBytes cl)
 ctorTotalAligned8 (MkCtorLayout _ (CRAtomZero _))                     = zeroAligned8
-ctorTotalAligned8 (MkCtorLayout _ CRAtomNiched)                       = zeroAligned8
-ctorTotalAligned8 (MkCtorLayout _ CRAtomHeader)                       = eightAligned8
+ctorTotalAligned8 (MkCtorLayout _ (CRAtomNiched _))                   = zeroAligned8
+ctorTotalAligned8 (MkCtorLayout _ (CRAtomHeader _))                   = eightAligned8
+ctorTotalAligned8 (MkCtorLayout _ (CRInline _))                       = zeroAligned8
 ctorTotalAligned8 (MkCtorLayout _ (CRPayload _ _ _ _ {aligned8 = p})) = p
 
 public export
 ctorAlign : CtorLayout -> Align
 ctorAlign cl = case cl.repr of
   CRAtomZero _      => A1
-  CRAtomNiched      => A8
-  CRAtomHeader      => A8
+  CRAtomNiched _    => A8
+  CRAtomHeader _    => A8
+  CRInline _        => A1
   CRPayload _ a _ _ => a
 
 public export
@@ -674,49 +723,45 @@ ctorPtrFieldCount cl = case cl.repr of
   CRPayload _ _ pc _ => pc
   _                  => 0
 
--- A Unit expression can perform work. Preserve its argument and projection
--- in the logical graph, even when the whole product needs no storage.
-unitSlots : Nat -> Nat -> List FieldSlot
-unitSlots _ Z = []
-unitSlots i (S n) = MkFieldSlot i 0 0 A1 False TUnit (MkMultipleOf 0 Refl) :: unitSlots (S i) n
+-- A zero-word expression can perform work. Preserve its argument and projection
+-- in the logical graph, even when the whole constructor needs no storage.
+zeroSlots : Nat -> List Ty -> List FieldSlot
+zeroSlots _ []        = []
+zeroSlots i (t :: ts) = MkFieldSlot i 0 0 A1 False t (MkMultipleOf 0 Refl) :: zeroSlots (S i) ts
 
 indexFields : Nat -> List a -> List (Nat, a)
 indexFields _ []        = []
 indexFields i (x :: xs) = (i, x) :: indexFields (S i) xs
 
-data Product : List Ty -> Type where
-  AllUnits : (0 exact : (i : Nat) ->
-                map (\s => (s.logicalIdx,s.ty)) (unitSlots i (length fs)) = indexFields i fs) -> Product fs
-  Stored : Product fs
+0 zeroSlotsIndex : (i : Nat) -> (fs : List Ty) ->
+                   map (\s => (s.logicalIdx, s.ty)) (zeroSlots i fs) = indexFields i fs
+zeroSlotsIndex _ []        = Refl
+zeroSlotsIndex i (t :: ts) = cong ((i, t) ::) (zeroSlotsIndex (S i) ts)
 
-productShape : (fs : List Ty) -> Product fs
-productShape [] = AllUnits (\_ => Refl)
-productShape (TUnit :: fs) = case productShape fs of
-  AllUnits rest => AllUnits (\i => cong ((i,TUnit) ::) (rest (S i)))
-  Stored => Stored
-productShape _ = Stored
+0 zeroStorage : (i : Nat) -> (fs : List Ty) -> SlotsValid 0 0 (zeroSlots i fs)
+zeroStorage _ []        = SVNil LTEZero
+zeroStorage i (_ :: ts) = SVCons LTEZero (zeroStorage (S i) ts)
 
-0 unitStorage : (i, n : Nat) -> SlotsValid 0 0 (unitSlots i n)
-unitStorage _ Z = SVNil LTEZero
-unitStorage i (S n) = SVCons LTEZero (unitStorage (S i) n)
-
-0 unitSlotsScalar : (i, n : Nat) -> SlotsScalarOnly (unitSlots i n)
-unitSlotsScalar _ Z     = SSNil
-unitSlotsScalar i (S n) = SSCons Refl (unitSlotsScalar (S i) n)
+0 zeroSlotsScalar : (i : Nat) -> (fs : List Ty) -> SlotsScalarOnly (zeroSlots i fs)
+zeroSlotsScalar _ []        = SSNil
+zeroSlotsScalar i (_ :: ts) = SSCons Refl (zeroSlotsScalar (S i) ts)
 
 public export
 ctorFields : CtorLayout -> List FieldSlot
 ctorFields cl = case cl.repr of
   CRPayload _ _ _ fs => fs
-  CRAtomZero n => unitSlots 0 n
-  _                  => []
+  CRAtomZero fs      => zeroSlots 0 fs
+  CRAtomNiched fs    => zeroSlots 0 fs
+  CRAtomHeader fs    => zeroSlots 0 fs
+  CRInline fs        => zeroSlots 0 fs
 
 public export
 0 ctorFieldsPtrFirst : (cl : CtorLayout) -> SlotsPtrFirst (ctorFields cl)
 ctorFieldsPtrFirst (MkCtorLayout _ (CRPayload _ _ _ _ {ptrFirst})) = ptrFirst
-ctorFieldsPtrFirst (MkCtorLayout _ (CRAtomZero n))                 = SPFScalars (unitSlotsScalar 0 n)
-ctorFieldsPtrFirst (MkCtorLayout _ CRAtomNiched)                   = SPFScalars SSNil
-ctorFieldsPtrFirst (MkCtorLayout _ CRAtomHeader)                   = SPFScalars SSNil
+ctorFieldsPtrFirst (MkCtorLayout _ (CRAtomZero fs))                = SPFScalars (zeroSlotsScalar 0 fs)
+ctorFieldsPtrFirst (MkCtorLayout _ (CRAtomNiched fs))              = SPFScalars (zeroSlotsScalar 0 fs)
+ctorFieldsPtrFirst (MkCtorLayout _ (CRAtomHeader fs))              = SPFScalars (zeroSlotsScalar 0 fs)
+ctorFieldsPtrFirst (MkCtorLayout _ (CRInline fs))                  = SPFScalars (zeroSlotsScalar 0 fs)
 
 public export
 findLogicalField : Nat -> CtorLayout -> Maybe FieldSlot
@@ -742,6 +787,7 @@ record SumLayoutInfo where
   sumId         : Nat
   repr          : SumRepr
   maxCellBytes  : Nat
+  needsRC       : Bool
   ctors         : List CtorLayout
   ctorIdx       : DenseIndex CtorLayout
   uniformCellBytes : Maybe Nat
@@ -749,10 +795,11 @@ record SumLayoutInfo where
 
 public export
 mkSumLayoutInfo : (sumId : Nat) -> (repr : SumRepr) -> (maxCellBytes : Nat) ->
+                  (needsRC : Bool) ->
                   (ctors : List CtorLayout) -> (0 maxAligned8 : Aligned8 maxCellBytes) ->
                   SumLayoutInfo
-mkSumLayoutInfo sid sr maxB cls maxP =
-  MkSumLayoutInfo sid sr maxB cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP
+mkSumLayoutInfo sid sr maxB rc cls maxP =
+  MkSumLayoutInfo sid sr maxB rc cls (denseFromKeyed (.ctorId) cls) (uniformBytes cls) maxP
 
 public export
 sumKind : SumLayoutInfo -> SumLayoutKind
@@ -833,9 +880,12 @@ tyAlign t = (tySizeAlign t).align
 
 public export
 sumReprIsUnboxed : SumRepr -> Bool
-sumReprIsUnboxed SLZeroWord     = True
-sumReprIsUnboxed (SLPureEnum _) = True
-sumReprIsUnboxed _              = False
+sumReprIsUnboxed SLZeroWord                 = True
+sumReprIsUnboxed (SLPureEnum _)             = True
+sumReprIsUnboxed (SLInlineProd _ _)         = True
+sumReprIsUnboxed (SLInlineOption _ _ _ _)   = True
+sumReprIsUnboxed (SLInlineEither _ _ _ _ _) = True
+sumReprIsUnboxed _                          = False
 
 public export
 sumIsUnboxed : SumLayoutInfo -> Bool
@@ -843,9 +893,13 @@ sumIsUnboxed si = sumReprIsUnboxed si.repr
 
 public export
 sumReprSizeAlign : SumRepr -> SizeAlign
-sumReprSizeAlign SLZeroWord     = MkSizeAlign 0 A1
-sumReprSizeAlign (SLPureEnum n) = if enumBits n == 8 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
-sumReprSizeAlign _              = MkSizeAlign wordBytes A8
+sumReprSizeAlign SLZeroWord                  = MkSizeAlign 0 A1
+sumReprSizeAlign (SLPureEnum n)              = if enumBits n == 8 then MkSizeAlign 1 A1 else MkSizeAlign 2 A2
+sumReprSizeAlign (SLNullPtrOption _ _ _ _)   = MkSizeAlign wordBytes A8
+sumReprSizeAlign (SLInlineProd _ sa)         = sa
+sumReprSizeAlign (SLInlineOption _ _ _ sa)   = sa
+sumReprSizeAlign (SLInlineEither _ _ _ _ sa) = sa
+sumReprSizeAlign _                           = MkSizeAlign wordBytes A8
 
 public export
 tySizeAlignWithReprs : (Nat -> Maybe SumRepr) -> Ty -> SizeAlign
@@ -1153,22 +1207,26 @@ packFieldsWithPtrFirst rm p cur ma ((li, t) :: rest) (PPFPtrCons okP pfR) with (
       (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
       (packFieldsWithPtrFirst rm p (alignUp cur al + bsz) (maxAlign ma al) rest pfR)
 
-countCtors : Nat -> List (List Ty) -> (Nat, Nat, Nat)
-countCtors _ [] = (0, 0, 0)
-countCtors i (fs :: rest) =
-  let (p, a, sole) = countCtors (S i) rest
-  in case fs of
-       [] => (p, S a, sole)
-       _  => (S p, a, i)
+isZeroWordTy : (Nat -> Bool) -> Ty -> Bool
+isZeroWordTy _ TUnit = True
+isZeroWordTy z (TSum sid) = z sid
+isZeroWordTy _ _ = False
+
+ctorAllZero : (Nat -> Bool) -> List Ty -> Bool
+ctorAllZero z = all (isZeroWordTy z)
+
+countCtors : (Nat -> Bool) -> Nat -> List (List Ty) -> (Nat, Nat, Nat)
+countCtors _ _ [] = (0, 0, 0)
+countCtors z i (fs :: rest) =
+  let (p, a, sole) = countCtors z (S i) rest
+  in if ctorAllZero z fs then (p, S a, sole) else (S p, a, i)
 
 public export
-classifySum : List (List Ty) -> SumRepr
-classifySum [] = SLZeroWord
-classifySum [fs] = case productShape fs of
-  AllUnits _ => SLZeroWord
-  Stored => SLSingle
-classifySum ctorsList =
-  let (payloadCtors, atomCtors, solePayload) = countCtors 0 ctorsList
+classifySumWith : (Nat -> Bool) -> List (List Ty) -> SumRepr
+classifySumWith _ [] = SLZeroWord
+classifySumWith z [fs] = if ctorAllZero z fs then SLZeroWord else SLSingle
+classifySumWith z ctorsList =
+  let (payloadCtors, atomCtors, solePayload) = countCtors z 0 ctorsList
   in if payloadCtors == 0 then
        case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
          (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
@@ -1178,6 +1236,10 @@ classifySum ctorsList =
          (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
          _                    => SLTagged
      else SLTagged
+
+public export
+classifySum : List (List Ty) -> SumRepr
+classifySum = classifySumWith (const False)
 
 finishCtorWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
                  (ordered : List (Nat, Ty)) -> Nat -> (packed : PackResult) ->
@@ -1203,28 +1265,42 @@ buildCtorOrdered : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
 buildCtorOrdered rm p cid ordered ptrCnt pOrd =
   finishCtorWith rm p cid ordered ptrCnt (packFieldsWith rm p 8 A8 ordered) Refl pOrd
 
-buildCtorWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List Ty -> CtorLayout
-buildCtorWith _ SLZeroWord cid fs = MkCtorLayout cid (CRAtomZero (length fs))
-buildCtorWith _ (SLPureEnum _) cid [] = MkCtorLayout cid CRAtomNiched
-buildCtorWith _ (SLPtrNiche _ _) cid [] = MkCtorLayout cid CRAtomNiched
-buildCtorWith _ SLSingle cid [] = MkCtorLayout cid CRAtomHeader
-buildCtorWith _ SLTagged cid [] = MkCtorLayout cid CRAtomHeader
-buildCtorWith rm _ cid logical@(_ :: _) =
-  let indexed = indexFields 0 logical
-      isPtr   = isHeapDmpPtrWithReprs rm
-  in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
-       (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+buildCtorWith : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List Ty -> CtorLayout
+buildCtorWith _ _ SLZeroWord cid fs = MkCtorLayout cid (CRAtomZero fs)
+buildCtorWith _ _ (SLPureEnum _) cid fs = MkCtorLayout cid (CRAtomNiched fs)
+buildCtorWith _ _ (SLNullPtrOption atomCid _ _ _) cid fs =
+  if cid == atomCid then MkCtorLayout cid (CRAtomNiched fs) else MkCtorLayout cid (CRInline fs)
+buildCtorWith _ _ (SLInlineProd _ _) cid fs = MkCtorLayout cid (CRInline fs)
+buildCtorWith _ _ (SLInlineOption atomCid _ _ _) cid fs =
+  if cid == atomCid then MkCtorLayout cid (CRAtomNiched fs) else MkCtorLayout cid (CRInline fs)
+buildCtorWith _ _ (SLInlineEither _ _ _ _ _) cid fs = MkCtorLayout cid (CRInline fs)
+buildCtorWith z rm sr@(SLPtrNiche _ _) cid fs =
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomNiched fs)
+  else let indexed = indexFields 0 fs
+           isPtr   = isHeapDmpPtrWithReprs rm
+       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
+            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+buildCtorWith z rm SLSingle cid fs =
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs)
+  else let indexed = indexFields 0 fs
+           isPtr   = isHeapDmpPtrWithReprs rm
+       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
+            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+buildCtorWith z rm SLTagged cid fs =
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs)
+  else let indexed = indexFields 0 fs
+           isPtr   = isHeapDmpPtrWithReprs rm
+       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
+            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
 
-0 logicalSlots : (fs : List Ty) -> (0 empty : classifySum [fs] = SLZeroWord) ->
-                 map (\s => (s.logicalIdx,s.ty)) (ctorFields (buildCtorWith rm SLZeroWord 0 fs)) =
+0 logicalSlots : (fs : List Ty) ->
+                 map (\s => (s.logicalIdx,s.ty)) (ctorFields (buildCtorWith z rm SLZeroWord 0 fs)) =
                    indexFields 0 fs
-logicalSlots fs empty with (productShape fs)
-  _ | AllUnits exact = exact 0
-  logicalSlots fs Refl | Stored impossible
+logicalSlots fs = zeroSlotsIndex 0 fs
 
-buildCtorsWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List (List Ty) -> List CtorLayout
-buildCtorsWith _  _  _ []           = []
-buildCtorsWith rm sr i (fs :: rest) = buildCtorWith rm sr i fs :: buildCtorsWith rm sr (S i) rest
+buildCtorsWith : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List (List Ty) -> List CtorLayout
+buildCtorsWith _  _  _  _ []           = []
+buildCtorsWith z  rm sr i (fs :: rest) = buildCtorWith z rm sr i fs :: buildCtorsWith z rm sr (S i) rest
 
 record MaxAligned where
   constructor MkMaxAligned
@@ -1232,26 +1308,327 @@ record MaxAligned where
   0 aligned8 : Aligned8 bytes
 
 initMaxAligned : SumRepr -> MaxAligned
-initMaxAligned SLZeroWord     = MkMaxAligned 0 zeroAligned8
-initMaxAligned (SLPureEnum _) = MkMaxAligned 0 zeroAligned8
-initMaxAligned _              = MkMaxAligned cellHeaderBytes eightAligned8
+initMaxAligned sr =
+  if sumHasHeapCell sr then MkMaxAligned cellHeaderBytes eightAligned8
+  else MkMaxAligned 0 zeroAligned8
 
 foldMaxBytes : MaxAligned -> List CtorLayout -> MaxAligned
 foldMaxBytes acc [] = acc
 foldMaxBytes (MkMaxAligned b p) (cl :: rest) =
   foldMaxBytes (MkMaxAligned (maxOf b (ctorTotalBytes cl)) (maxOfAligned8 p (ctorTotalAligned8 cl))) rest
 
--- First classify every sum. Packing a nested enum can now consult its
--- concrete width and won't count it as a pointer for reuse or release.
+-- Least fixpoint of zero-word sums: empty sums and single-constructor sums
+-- whose fields are all `TUnit` or already zero-word sums need zero storage.
+zeroWordMap : List (Nat, List (List Ty)) -> SM.SortedMap Nat ()
+zeroWordMap sums = go (length sums) SM.empty
+  where
+    step : SM.SortedMap Nat () -> List (Nat, List (List Ty)) -> (SM.SortedMap Nat (), Bool)
+    step acc [] = (acc, False)
+    step acc ((sid, cs) :: rest) =
+      let (acc1, ch1) = case SM.lookup sid acc of
+            Just () => (acc, False)
+            Nothing =>
+              let isZ = case cs of
+                    [] => True
+                    [fs] => all (isZeroWordTy (\s => isJust (SM.lookup s acc))) fs
+                    _ => False
+              in if isZ then (SM.insert sid () acc, True) else (acc, False)
+          (acc2, ch2) = step acc1 rest
+      in (acc2, ch1 || ch2)
+
+    go : Nat -> SM.SortedMap Nat () -> SM.SortedMap Nat ()
+    go Z acc = acc
+    go (S k) acc =
+      let (next, changed) = step acc sums
+      in if changed then go k next else next
+
+mutual
+  sumIdsInTy : Ty -> List Nat -> List Nat
+  sumIdsInTy (TSum sid) acc    = sid :: acc
+  sumIdsInTy (TProd ts) acc    = sumIdsInTyList ts acc
+  sumIdsInTy (TArray _ t) acc  = sumIdsInTy t acc
+  sumIdsInTy (TLArray _ t) acc = sumIdsInTy t acc
+  sumIdsInTy (TIORef t) acc    = sumIdsInTy t acc
+  sumIdsInTy (TIOArray t) acc  = sumIdsInTy t acc
+  sumIdsInTy (TMemo t) acc     = sumIdsInTy t acc
+  sumIdsInTy (THolePtr t) acc  = sumIdsInTy t acc
+  sumIdsInTy (TVec _ t) acc    = sumIdsInTy t acc
+  sumIdsInTy _ acc             = acc
+
+  sumIdsInTyList : List Ty -> List Nat -> List Nat
+  sumIdsInTyList [] acc        = acc
+  sumIdsInTyList (t :: ts) acc = sumIdsInTy t (sumIdsInTyList ts acc)
+
+-- Pin sums whose physical representation must remain a heap cell or single-word
+-- slot (CAF globals, foreign/runtime calls, Unique parameters, or pre-existing
+-- cell-level ops such as Reset/Reuse/IsUnique/TRMC holes).
+collectPinnedInlineSums : UIRModule -> SM.SortedMap Nat ()
+collectPinnedInlineSums mod = runST (\s => do
+  pinRef <- newSTRef {s} (the (SM.SortedMap Nat ()) SM.empty)
+  let pin : Nat -> ST s ()
+      pin sid = modifySTRef pinRef (SM.insert sid ())
+      pinTy : Ty -> ST s ()
+      pinTy t = forEachST (sumIdsInTy t []) pin
+  forEachST mod.fns (\fg => do
+    defs <- definitionTableST fg
+    let pinSrcs : List UOpId -> ST s ()
+        pinSrcs = \us => forEachST us (\u => whenJustST !(lookupST defs u) (\d => pinTy (defTy d)))
+    unlessST (isUniqueIdentityFn fg) $
+      forEachST fg.regions (\r => forEachST r.args (\a =>
+        whenST (a.argMode == Unique) (pinTy a.argTy)))
+    forEachST fg.nodes (\nd => case nd.instr of
+      InstAlloc AllocCaf => pinTy nd.ty >> pinSrcs nd.src
+      InstExtCall _ => pinTy nd.ty >> pinSrcs nd.src
+      InstReset (TakeFields sid _) => pin sid >> pinSrcs nd.src
+      InstReset ReleaseFields => pinSrcs nd.src
+      InstReuse sid _ _ => pin sid
+      InstIsUnique => pinSrcs nd.src
+      InstCon sid _ (OpenFields _ _) => pin sid
+      InstHole _ => pinTy nd.ty >> pinSrcs nd.src
+      _ => pure ()))
+  readSTRef pinRef)
+
+isNonNullPtrRepr : SumRepr -> Bool
+isNonNullPtrRepr SLSingle         = True
+isNonNullPtrRepr SLTagged         = True
+isNonNullPtrRepr (SLPtrNiche 0 _) = True
+isNonNullPtrRepr _                = False
+
+isNonNullPtrTy : (Nat -> Maybe SumRepr) -> Ty -> Bool
+isNonNullPtrTy _ TStr          = True
+isNonNullPtrTy _ TBig          = True
+isNonNullPtrTy _ TBuffer       = True
+isNonNullPtrTy _ (TArray _ _)  = True
+isNonNullPtrTy _ (TLArray _ _) = True
+isNonNullPtrTy _ (TIOArray _)  = True
+isNonNullPtrTy _ (TIORef _)    = True
+isNonNullPtrTy rm (TSum sid)   = maybe False isNonNullPtrRepr (rm sid)
+isNonNullPtrTy _ _             = False
+
+-- Two scalar/pointer types share the exact same single-slot LLVM representation
+-- when their keys match, enabling `{ i8, L }` two-payload inline sums without
+-- bitcasts or type-punning.
+scalarLlvmKey : (Nat -> Maybe SumRepr) -> Ty -> Maybe Nat
+scalarLlvmKey _ TStr             = Just 1
+scalarLlvmKey _ TBuffer          = Just 1
+scalarLlvmKey _ (TArray _ _)     = Just 1
+scalarLlvmKey _ (TLArray _ _)    = Just 1
+scalarLlvmKey _ (TIOArray _)     = Just 1
+scalarLlvmKey _ (TIORef _)       = Just 1
+scalarLlvmKey _ (TInt W64 _)     = Just 2
+scalarLlvmKey _ TBig             = Just 2
+scalarLlvmKey _ (TInt W32 _)     = Just 3
+scalarLlvmKey _ TChar            = Just 3
+scalarLlvmKey _ (TInt W16 _)     = Just 4
+scalarLlvmKey _ (TInt W8 _)      = Just 5
+scalarLlvmKey _ TF8E4M3          = Just 5
+scalarLlvmKey _ TF8E5M2          = Just 5
+scalarLlvmKey _ (TPacked4 _)     = Just 5
+scalarLlvmKey _ TBool            = Just 6
+scalarLlvmKey _ TF64             = Just 7
+scalarLlvmKey _ TF32             = Just 8
+scalarLlvmKey _ TF16             = Just 9
+scalarLlvmKey _ TBF16            = Just 10
+scalarLlvmKey rm (TSum sid)      = case rm sid of
+  Just (SLPureEnum n) => Just (if enumBits n == 8 then 5 else 4)
+  Just (SLNullPtrOption _ _ _ pty) => Just (if pty == TBig then 2 else 1)
+  Just sr => if sumReprIsUnboxed sr then Nothing else Just 1
+  Nothing => Just 1
+scalarLlvmKey _ _                = Nothing
+
+inlineFieldOk : (Nat -> Bool) -> Ty -> Bool
+inlineFieldOk isZero t =
+  not (isZeroWordTy isZero t)
+  && slotElementOk RetainSlot t
+  && case t of
+       TBuilder   => False
+       TProd _    => False
+       TVec _ _   => False
+       _          => True
+
+tyLeafCount : (Nat -> Nat) -> (Nat -> Bool) -> Ty -> Nat
+tyLeafCount sumLeaves isZero t =
+  if isZeroWordTy isZero t then 0
+  else case t of
+    TSum sid => sumLeaves sid
+    _ => 1
+
+mutual
+  tyNeedsRCWith : (Nat -> Bool) -> Ty -> Bool
+  tyNeedsRCWith _ (THolePtr _) = False
+  tyNeedsRCWith _ TReuseTok    = False
+  tyNeedsRCWith rc (TSum sid)  = rc sid
+  tyNeedsRCWith rc (TProd es)  = anyNeedsRC rc es
+  tyNeedsRCWith _ t            = isManagedTy t
+
+  anyNeedsRC : (Nat -> Bool) -> List Ty -> Bool
+  anyNeedsRC _ [] = False
+  anyNeedsRC rc (t :: ts) = tyNeedsRCWith rc t || anyNeedsRC rc ts
+
+-- Bottom-up topological classification of unboxed inline sums and products.
+-- Cyclic SCCs stay heap-backed (except `SLNullPtrOption` over a guaranteed
+-- non-null heap sum like `SLSingle`/`SLTagged`). Acyclic sums fit up to 24B
+-- and 4 scalar leaves directly in registers without heap allocation.
+classifyAllSums : UIRModule -> HwTarget -> (Nat -> Bool) ->
+                  (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
+classifyAllSums mod tgt isZero =
+  let coarse = SM.fromList (map (\(sid, cs) => (sid, classifySumWith isZero cs)) mod.sums)
+      allowInline = hwTargetId tgt /= hwTargetId targetWasm64
+  in if not allowInline then
+       let rcMap = SM.fromList (map (\(sid, _) =>
+             let r = fromMaybe SLTagged (SM.lookup sid coarse)
+             in (sid, sumHasHeapCell r)) mod.sums)
+       in (coarse, rcMap)
+     else runST (\s => do
+       let pinned = collectPinnedInlineSums mod
+           n = length mod.sums
+       ifST (n == 0) (pure (SM.empty, SM.empty)) $ do
+         let sidToIdx = buildIdx 0 mod.sums SM.empty
+         arr <- newSTVec {s} n
+         forEachST mod.sums (\e => do _ <- pushSTVec arr e; pure ())
+         adj <- newSTIdTable {s} n (the (List Nat) [])
+         forRangeST 0 n (\i => do
+           Just (_, cs) <- readSTVec arr i | Nothing => pure ()
+           let deps = mapMaybe (\d => SM.lookup d sidToIdx) (concatMap (\fs => sumIdsInTyList fs []) cs)
+           writeIdTable adj i deps)
+         comps <- strongComponentsST adj
+         reprRef <- newSTRef {s} (the (SM.SortedMap Nat SumRepr) SM.empty)
+         leafRef <- newSTRef {s} (the (SM.SortedMap Nat Nat) SM.empty)
+         rcRef   <- newSTRef {s} (the (SM.SortedMap Nat Bool) SM.empty)
+         forEachST comps (\comp => case comp of
+           [i] => do
+             deps <- readIdTableOr adj i []
+             let isCyclic = elem i deps
+             Just (sid, cs) <- readSTVec arr i | Nothing => pure ()
+             let isPinned = isJust (SM.lookup sid pinned)
+                 fallback = fromMaybe SLTagged (SM.lookup sid coarse)
+             ifST (isCyclic || isPinned)
+               (do writeSTRef reprRef (SM.insert sid fallback !(readSTRef reprRef))
+                   writeSTRef leafRef (SM.insert sid (if fallback == SLZeroWord then 0 else 1) !(readSTRef leafRef))
+                   writeSTRef rcRef   (SM.insert sid (sumHasHeapCell fallback) !(readSTRef rcRef)))
+               (do rm <- readSTRef reprRef
+                   lm <- readSTRef leafRef
+                   rcm <- readSTRef rcRef
+                   let lookupR : Nat -> Maybe SumRepr
+                       lookupR k = case SM.lookup k rm of
+                         Just r => Just r
+                         Nothing => SM.lookup k coarse
+                       lookupL : Nat -> Nat
+                       lookupL k = fromMaybe 1 (SM.lookup k lm)
+                       lookupRC : Nat -> Bool
+                       lookupRC k = fromMaybe True (SM.lookup k rcm)
+                   let (sr, leaves, needsRc) = pickInline isZero lookupR lookupL lookupRC fallback cs
+                   writeSTRef reprRef (SM.insert sid sr rm)
+                   writeSTRef leafRef (SM.insert sid leaves lm)
+                   writeSTRef rcRef   (SM.insert sid needsRc rcm))
+           _ => do
+             -- Multi-node cyclic SCC: heap sums keep coarse layout; a non-pinned
+             -- 2-ctor option wrapping a guaranteed non-null `SLSingle`/`SLTagged`
+             -- member (e.g. `Maybe Tree` inside `Tree`) still uses null-pointer niche.
+             forEachST comp (\i => do
+               Just (sid, cs) <- readSTVec arr i | Nothing => pure ()
+               let fallback = fromMaybe SLTagged (SM.lookup sid coarse)
+                   sr = if isJust (SM.lookup sid pinned) then fallback
+                        else pickCyclicNullPtr isZero (\k => SM.lookup k coarse) sid fallback cs
+               writeSTRef reprRef (SM.insert sid sr !(readSTRef reprRef))
+               writeSTRef leafRef (SM.insert sid (if sr == SLZeroWord then 0 else 1) !(readSTRef leafRef))
+               writeSTRef rcRef   (SM.insert sid (sumHasHeapCell sr || case sr of SLNullPtrOption _ _ _ _ => True; _ => False) !(readSTRef rcRef))))
+         pure (!(readSTRef reprRef), !(readSTRef rcRef)))
+  where
+    buildIdx : Nat -> List (Nat, List (List Ty)) -> SM.SortedMap Nat Nat -> SM.SortedMap Nat Nat
+    buildIdx _ [] acc = acc
+    buildIdx k ((s, _) :: rest) acc = buildIdx (S k) rest (SM.insert s k acc)
+
+    nonZeroSlots : (Nat -> Bool) -> List Ty -> List (Nat, Ty)
+    nonZeroSlots isZ fs = filter (not . isZeroWordTy isZ . snd) (indexFields 0 fs)
+
+    pickCyclicNullPtr : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> Nat -> SumRepr -> List (List Ty) -> SumRepr
+    pickCyclicNullPtr isZ coarseFn sid fallback [fs0, fs1] =
+      case (ctorAllZero isZ fs0, ctorAllZero isZ fs1) of
+        (True, False) => case nonZeroSlots isZ fs1 of
+          [(idx, TSum inner)] =>
+            if inner /= sid && maybe False (\r => r == SLSingle || r == SLTagged) (coarseFn inner)
+              then SLNullPtrOption 0 1 idx (TSum inner)
+              else fallback
+          _ => fallback
+        (False, True) => case nonZeroSlots isZ fs0 of
+          [(idx, TSum inner)] =>
+            if inner /= sid && maybe False (\r => r == SLSingle || r == SLTagged) (coarseFn inner)
+              then SLNullPtrOption 1 0 idx (TSum inner)
+              else fallback
+          _ => fallback
+        _ => fallback
+    pickCyclicNullPtr _ _ _ fallback _ = fallback
+
+    pickInline : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> (Nat -> Nat) -> (Nat -> Bool) ->
+                 SumRepr -> List (List Ty) -> (SumRepr, Nat, Bool)
+    pickInline isZ rm lm rcm fallback cs = case fallback of
+      SLZeroWord => (SLZeroWord, 0, False)
+      SLPureEnum _ => (fallback, 1, False)
+      _ => case cs of
+        [fs] =>
+          let nz = nonZeroSlots isZ fs
+              nFields = length nz
+              leaves = foldl (\a, p => a + tyLeafCount lm isZ (snd p)) 0 nz
+              sa = tySizeAlignWithReprs rm (TProd (map snd nz))
+          in if nFields >= 2 && nFields <= 3 && leaves <= 4 && sa.byteSize <= 24
+                && all (inlineFieldOk isZ . snd) nz
+               then (SLInlineProd nz sa, leaves, any (tyNeedsRCWith rcm . snd) nz)
+               else (fallback, 1, True)
+        [fs0, fs1] =>
+          case (ctorAllZero isZ fs0, ctorAllZero isZ fs1) of
+            (True, False) => tryOption 0 1 (nonZeroSlots isZ fs1)
+            (False, True) => tryOption 1 0 (nonZeroSlots isZ fs0)
+            (False, False) =>
+              case (nonZeroSlots isZ fs0, nonZeroSlots isZ fs1) of
+                ([(idx0, ty0)], [(idx1, ty1)]) =>
+                  let k0 = scalarLlvmKey rm ty0
+                      k1 = scalarLlvmKey rm ty1
+                      sa = tySizeAlignWithReprs rm (TProd [TBool, ty0])
+                  in if isJust k0 && k0 == k1 && sa.byteSize <= 16
+                        && inlineFieldOk isZ ty0 && inlineFieldOk isZ ty1
+                       then (SLInlineEither ty0 idx0 ty1 idx1 sa, 2,
+                             tyNeedsRCWith rcm ty0 || tyNeedsRCWith rcm ty1)
+                       else (fallback, 1, True)
+                _ => (fallback, 1, True)
+            _ => (fallback, 1, sumHasHeapCell fallback)
+        _ => (fallback, 1, sumHasHeapCell fallback)
+      where
+        tryOption : Nat -> Nat -> List (Nat, Ty) -> (SumRepr, Nat, Bool)
+        tryOption atomCid payCid nz = case nz of
+          [(idx, pty)] =>
+            if isNonNullPtrTy rm pty then (SLNullPtrOption atomCid payCid idx pty, 1, True)
+            else
+              let leaves = S (tyLeafCount lm isZ pty)
+                  sa = tySizeAlignWithReprs rm (TProd [TBool, pty])
+              in if leaves <= 4 && sa.byteSize <= 24 && inlineFieldOk isZ pty
+                   then (SLInlineOption atomCid payCid nz sa, leaves, tyNeedsRCWith rcm pty)
+                   else (fallback, 1, True)
+          _ =>
+            let nFields = length nz
+                leaves = S (foldl (\a, p => a + tyLeafCount lm isZ (snd p)) 0 nz)
+                sa = tySizeAlignWithReprs rm (TProd (TBool :: map snd nz))
+            in if nFields >= 1 && nFields <= 2 && leaves <= 4 && sa.byteSize <= 24
+                  && all (inlineFieldOk isZ . snd) nz
+                 then (SLInlineOption atomCid payCid nz sa, leaves, any (tyNeedsRCWith rcm . snd) nz)
+                 else (fallback, 1, True)
+
+-- First classify every sum (recognizing zero-word atoms and unboxed inline
+-- value representations for small non-recursive sums and products). Packing a
+-- nested enum, zero-word, or inline sum consults its exact native size and
+-- alignment without counting inline aggregates as heap pointers.
 public export
 computeLayouts : UIRModule -> HwTarget -> LayoutTable
 computeLayouts mod tgt =
-  let classified = map (\(sid, cs) => (sid, classifySum cs, cs)) mod.sums
-      index = keyIndex fst classified
-      reprLookup = \sid => map (fst . snd) (lookupKey sid index)
-      sumList    = map (\(sid, sr, cs) =>
-                          let cls = buildCtorsWith reprLookup sr 0 cs
+  let zMap = zeroWordMap mod.sums
+      isZero = \sid => isJust (SM.lookup sid zMap)
+      (reprMap, rcMap) = classifyAllSums mod tgt isZero
+      reprLookup = \sid => SM.lookup sid reprMap
+      sumList    = map (\(sid, cs) =>
+                          let sr  = fromMaybe SLTagged (SM.lookup sid reprMap)
+                              rc  = fromMaybe (sumHasHeapCell sr) (SM.lookup sid rcMap)
+                              cls = buildCtorsWith isZero reprLookup sr 0 cs
                           in case foldMaxBytes (initMaxAligned sr) cls of
-                               MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB cls maxP)
-                       classified
+                               MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB rc cls maxP)
+                       mod.sums
   in mkLayoutTable tgt sumList

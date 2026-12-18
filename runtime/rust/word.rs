@@ -151,6 +151,7 @@ pub(crate) fn immediate(neg: bool, n: u64) -> Option<i64> {
 }
 
 #[inline(never)]
+#[cold]
 fn large(neg: bool, n: u64) -> i64 {
     let cell = new_big(1);
     unsafe {
@@ -192,13 +193,9 @@ pub(crate) extern "C" fn idris_rt_big_from_int_u(v: u64) -> i64 {
     single(false, v)
 }
 
-#[unsafe(no_mangle)]
-#[expect(unused_attributes)]
-#[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_to_int(v: i64) -> i64 {
-    if v & 1 != 0 {
-        return v >> 1;
-    }
+#[inline(never)]
+#[cold]
+unsafe fn to_int_large(v: i64) -> i64 {
     let p = v as *const Big;
     unsafe {
         let low = p.add(1).cast::<i64>().read();
@@ -208,6 +205,25 @@ pub(crate) unsafe extern "C" fn idris_rt_big_to_int(v: i64) -> i64 {
             low
         }
     }
+}
+
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline(always)]
+pub(crate) unsafe extern "C" fn idris_rt_big_to_int(v: i64) -> i64 {
+    if v & 1 != 0 {
+        return v >> 1;
+    }
+    unsafe { to_int_large(v) }
+}
+
+#[inline(never)]
+#[cold]
+unsafe fn compare_mixed(a: i64, b: i64) -> i32 {
+    let a_big = (a & 1) == 0;
+    let p = (if a_big { a } else { b }) as *const Big;
+    let neg = unsafe { (*p).size < 0 };
+    if a_big ^ neg { 1 } else { -1 }
 }
 
 #[inline(never)]
@@ -231,8 +247,20 @@ unsafe fn compare_large(a: i64, b: i64) -> i32 {
 #[expect(unused_attributes)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn idris_rt_big_cmp(a: i64, b: i64) -> i32 {
+    if a == b {
+        return 0;
+    }
     if a & b & 1 != 0 {
-        return a.cmp(&b) as i32;
+        return if a < b { -1 } else { 1 };
+    }
+    // Canonical normalization keeps all values in [-2^62, 2^62-1] immediate
+    // (odd) and all heap cells strictly outside that range (even). When one
+    // operand is immediate and the other is a heap cell, they can never be
+    // equal and the heap cell's sign fixes their order without limb compares.
+    if (a | b) & 1 != 0 {
+        let r = unsafe { compare_mixed(a, b) };
+        unsafe { core::hint::assert_unchecked(r != 0) };
+        return r;
     }
     unsafe { compare_large(a, b) }
 }
@@ -275,13 +303,9 @@ pub(crate) unsafe extern "C" fn idris_rt_big_mul(a: i64, b: i64) -> i64 {
     unsafe { limbs::mul(a, b) }
 }
 
-#[unsafe(no_mangle)]
-#[expect(unused_attributes)]
-#[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_big_pred(v: i64) -> i64 {
-    if v & 1 != 0 {
-        return if v > ZERO { v - 2 } else { ZERO };
-    }
+#[inline(never)]
+#[cold]
+unsafe fn pred_large(v: i64) -> i64 {
     unsafe {
         if (*(v as *const Big)).size < 0 {
             ZERO
@@ -294,10 +318,16 @@ pub(crate) unsafe extern "C" fn idris_rt_big_pred(v: i64) -> i64 {
 #[unsafe(no_mangle)]
 #[expect(unused_attributes)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn idris_rt_nat_from_big(v: i64) -> i64 {
+pub(crate) unsafe extern "C" fn idris_rt_big_pred(v: i64) -> i64 {
     if v & 1 != 0 {
-        return v.max(ZERO);
+        return if v > ZERO { v - 2 } else { ZERO };
     }
+    unsafe { pred_large(v) }
+}
+
+#[inline(never)]
+#[cold]
+unsafe fn nat_from_large(v: i64) -> i64 {
     let p = v as *mut Big;
     unsafe {
         if (*p).size < 0 {
@@ -308,7 +338,18 @@ pub(crate) unsafe extern "C" fn idris_rt_nat_from_big(v: i64) -> i64 {
     v
 }
 
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline(always)]
+pub(crate) unsafe extern "C" fn idris_rt_nat_from_big(v: i64) -> i64 {
+    if v & 1 != 0 {
+        return v.max(ZERO);
+    }
+    unsafe { nat_from_large(v) }
+}
+
 #[inline(never)]
+#[cold]
 unsafe fn negate(a: i64) -> i64 {
     let mut scratch = 0;
     let x = unsafe { Operand::read(a, &mut scratch) };

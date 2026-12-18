@@ -43,7 +43,7 @@ maybeTy = TSum 1
 closTy = TSum 2
 
 testSums : List (Nat, List (List Ty))
-testSums = [(0, [[i64Ty, i64Ty]]), (1, [[], [i64Ty]]), (2, [[i64Ty]])]
+testSums = [(0, [[i64Ty, i64Ty]]), (1, [[], [i64Ty]]), (2, [[i64Ty], []])]
 
 twoInts : List BlockArg
 twoInts = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 i64Ty Borrow]

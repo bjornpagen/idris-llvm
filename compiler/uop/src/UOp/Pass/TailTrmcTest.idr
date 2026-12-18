@@ -326,9 +326,20 @@ framed cycles m = do
   after <- checked "post frames" (checkLinked PhPostFrames noImports output)
   _ <- checked "frame ownership" (verifyFrameCredits layouts paid output after loans)
   let cg = computeCallGraphSccs output
+  let isFastNm : String -> Bool
+      isFastNm s = isSuffixOf (unpack "__fast") (unpack s)
+      hasUnbounded : List Nat -> Bool
+      hasUnbounded scc =
+        sccHasIntraNonTail cg scc &&
+        any (\i => maybe True (not . isFastNm) (lookupIdx i (map (.fnName) output.fns))) scc
+        where
+          lookupIdx : Nat -> List a -> Maybe a
+          lookupIdx _ [] = Nothing
+          lookupIdx Z (x :: _) = Just x
+          lookupIdx (S k) (_ :: xs) = lookupIdx k xs
   expect "frame cycles" cycles stats.frameCyclesFound
   expect "frame operations" True (stats.frameOpsMarked >= 2 * cycles)
-  expect "residual non-tail cycles" False (any (sccHasIntraNonTail cg) cg.sccs)
+  expect "unbounded residual non-tail cycles" False (any hasUnbounded cg.sccs)
   Right output
 
 lower : UIRModule -> Either String UIRModule
@@ -376,9 +387,12 @@ runTailTrmcSuite = do
   frames <- framed 1 split
   let calls = count (\n => n.op == OpCall)
       entries = map (.fnName) split.fns
-      (wrappers, workers) = partition (\g => elem g.fnName entries) frames.fns
-  expect "one sentinel entry per source function" [1,1] (map calls wrappers)
-  expect "all recursive calls framed" 0 (sum (map calls workers))
+      slows = map (++ "__slow") entries
+      fasts = map (++ "__fast") entries
+      sentinels = filter (\g => elem g.fnName slows) frames.fns
+      framedWorkers = filter (\g => not (elem g.fnName entries || elem g.fnName slows || elem g.fnName fasts)) frames.fns
+  expect "one sentinel entry per source function" [1,1] (map calls sentinels)
+  expect "all framed recursive calls split" 0 (sum (map calls framedWorkers))
 
   io <- lower (walk PrintNodes)
   _ <- framed 1 io

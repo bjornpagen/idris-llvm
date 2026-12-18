@@ -277,10 +277,8 @@ ctorSpec tbl si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn RefCtorArityMismatch
   slots <- traverse (slotSpec tbl fn cl) (zip [0 .. length shapes] shapes)
-  -- A product of Units has no bytes on the wire and no base address.
-  let stored = case cl.repr of
-        CRAtomZero _ => []
-        _ => map fst slots
+  -- An atom constructor has no bytes on the wire and no base address.
+  let stored = if ctorIsAtom cl then [] else map fst slots
       fields = array fn "%idris_slot" stored
       ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
              show (length stored) ++ ", ptr " ++ fn ++ " }"

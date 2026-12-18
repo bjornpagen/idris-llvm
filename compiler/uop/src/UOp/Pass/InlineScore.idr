@@ -29,6 +29,7 @@ record FnInlineInfo where
   isSingleUseSwitch : Bool
   isTinyLam1Rgn     : Bool
   isTrivialTail     : Bool
+  isTinyCaseSwitch  : Bool
   isTinyDelay       : Bool
   hasMemoForce      : Bool
   hasExitVal        : Bool
@@ -37,7 +38,7 @@ record FnInlineInfo where
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False Nothing OtherSwitch
+emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False False Nothing OtherSwitch
 
 -- A fresh product can carry the same owner through every successful
 -- return. Its other fields have no lifetime of their own. Since a fixed
@@ -201,6 +202,8 @@ classifyFnST fg =
                        && (case rv0 of Just r => r.op == OpMemoDelay; Nothing => False)
           noNonRootPs = not hasJoin && all (\rn => rn.rgnId == fg.root || null rn.args) fg.regions
           leafTinySw  = leafOk && not rebuildsU && noNonRootPs && nRgns >= 2 && nRgns <= 8 && nNodes <= 40
+          tinyCaseSw  = not hasSuBlock && not anyBlock && hasExit
+                        && nRgns >= 2 && nRgns <= 16 && nNodes <= 96 && isCaseOrWithHelper fg.fnName
           singleUseSw = not hasSuBlock && not anyBlock && noNonRootPs && hasExit
                         && nRgns >= 2 && nRgns <= 16 && nNodes <= 80 && (leafOk || helper)
       swParamIdx <- classifySwitch nm root fg rt
@@ -208,7 +211,7 @@ classifyFnST fg =
             Carries s k => if hasJoin then Just (s,k) else Nothing
             _ => Nothing
       pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
-                           tinyLam1 trivialTail tinyDel hasMF hasExit result swParamIdx)
+                           tinyLam1 trivialTail tinyCaseSw tinyDel hasMF hasExit result swParamIdx)
 
 public export
 classifyFn : FnGraph -> FnInlineInfo

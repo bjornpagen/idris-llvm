@@ -123,10 +123,45 @@ unsafe extern "C" fn idris_rt_free_sized(cell: *mut Header, _size: i64) {
     }
 }
 
+#[cfg_attr(idris_rt_checked, inline(never))]
+#[cfg_attr(not(idris_rt_checked), expect(unused_attributes))]
+#[cfg_attr(not(idris_rt_checked), inline)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_free_str(cell: *mut Header) {
+    unsafe {
+        let sz = (*cell).info as usize;
+        if sz != 0 {
+            idris_rt_free_sized(cell, sz as i64);
+        } else {
+            idris_rt_free_token(cell);
+        }
+    }
+}
+
 #[inline(never)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn idris_rt_free_maybe_token(cell: *mut Header) {
     if !cell.is_null() {
         unsafe { idris_rt_free_token(cell) };
+    }
+}
+
+// Release a linear spine whose only managed field is its self-link at
+// `next_off` (null-niched). Hoists the sole-shard bin head/count into
+// registers across the entire chain.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_free_spine(mut cell: *mut u8, next_off: i64, size: i64) {
+    let off = next_off as usize;
+    #[cfg(all(not(idris_rt_checked), not(target_arch = "wasm64")))]
+    if unsafe { super::native::cache::free_spine(cell, off, size as usize) } {
+        return;
+    }
+    loop {
+        let next = unsafe { cell.add(off).cast::<*mut u8>().read() };
+        unsafe { idris_rt_free_sized(cell.cast(), size) };
+        if next.is_null() || !unsafe { idris_rt_last_cell(next) } {
+            break;
+        }
+        cell = next;
     }
 }

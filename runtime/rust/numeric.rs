@@ -33,6 +33,7 @@ pub(crate) unsafe fn increment(p: *mut u64, n: usize) -> u64 {
 // either argument is negative. Nonnegative operations write directly to
 // the result cell, copying any untouched upper limbs.
 #[inline(never)]
+#[cold]
 pub(crate) unsafe fn combine(a: i64, b: i64, op: Logic) -> i64 {
     let (mut l, mut r) = (0, 0);
     let mut x = unsafe { Operand::read(a, &mut l) };

@@ -32,6 +32,7 @@ unsafe fn difference(p: *mut u64, a: &[u64], b: *const u64, m: usize) -> usize {
 }
 
 #[inline(never)]
+#[cold]
 pub(crate) unsafe fn sum(a: i64, b: i64, subtract: bool) -> i64 {
     let (mut l, mut r) = (0, 0);
     let mut x = unsafe { Operand::read(a, &mut l) };
@@ -79,6 +80,7 @@ pub(crate) unsafe fn sum(a: i64, b: i64, subtract: bool) -> i64 {
 }
 
 #[inline(never)]
+#[cold]
 pub(crate) unsafe fn mul(a: i64, b: i64) -> i64 {
     if a == ZERO || b == ZERO {
         return ZERO;
@@ -154,6 +156,7 @@ unsafe fn divide(q: *mut u64, r: *mut u64, x: Operand<'_>, v: &[u64]) -> usize {
 }
 
 #[inline(never)]
+#[cold]
 pub(crate) unsafe fn quotient(a: i64, b: i64) -> i64 {
     let (mut l, mut r) = (0, 0);
     let x = unsafe { Operand::read(a, &mut l) };
@@ -213,6 +216,7 @@ pub(crate) unsafe fn quotient(a: i64, b: i64) -> i64 {
 }
 
 #[inline(never)]
+#[cold]
 pub(crate) unsafe fn remainder(a: i64, b: i64) -> i64 {
     if a == ZERO {
         return ZERO;

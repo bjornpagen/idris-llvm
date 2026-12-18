@@ -43,9 +43,9 @@ record IntRange where
   bits : Nat
   hi   : Integer
 
-public export
-ptrFactsFor : LayoutTable -> Ty -> PtrFacts
-ptrFactsFor lays ty = case ty of
+ptrFactsForFuel : Nat -> LayoutTable -> Ty -> PtrFacts
+ptrFactsForFuel Z _ _ = MkPtrFacts False 0 0
+ptrFactsForFuel (S k) lays ty = case ty of
   TStr         => MkPtrFacts True 8 24
   TBuffer      => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
   TIOArray _   => MkPtrFacts True wordBytes (arrayHeaderBytes ty)
@@ -58,12 +58,20 @@ ptrFactsFor lays ty = case ty of
       SLSingle => case si.ctors of
         (c :: _) => MkPtrFacts True (max (alignBytes (ctorAlign c)) 8) (ctorTotalBytes c)
         []       => MkPtrFacts False 0 0
+      -- Derive alignment from the payload representation: a niched inner sum
+      -- (`SLPtrNiche 0 n`) carries non-8-byte-aligned immediate atoms (`1..n`),
+      -- so claiming `align 8` would let LLVM fold `ptrtoint >= limit` to true.
+      SLNullPtrOption _ _ _ pty => MkPtrFacts False (ptrFactsForFuel k lays pty).align 0
       SLTagged => case map ctorTotalBytes si.ctors of
         []        => MkPtrFacts True 8 8
         (b :: bs) => MkPtrFacts True 8 (max (foldl min b bs) 8)
       _ => MkPtrFacts False 0 0
     Nothing => MkPtrFacts False 0 0
   _ => MkPtrFacts False 0 0
+
+public export
+ptrFactsFor : LayoutTable -> Ty -> PtrFacts
+ptrFactsFor lays = ptrFactsForFuel (S (sumCount lays)) lays
 
 public export
 intRangeFor : LayoutTable -> Ty -> Maybe IntRange
@@ -681,6 +689,10 @@ atomConstant ctx si cl = do
   case si.repr of
     SLZeroWord => pure unitVal
     SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
+    SLNullPtrOption _ _ _ pty => pure (nullOptionVal pty)
+    SLInlineOption _ _ _ _ => pure (mkConst (llvmTy mod.layouts (TSum sumId)) "zeroinitializer")
+    SLInlineProd _ _ => failEmitVal ctx "inline product used as atom"
+    SLInlineEither _ _ _ _ _ => failEmitVal ctx "inline either used as atom"
     SLPtrNiche _ _ => pure (if ctorId == 0 then nullPtr
                              else mkConst lPtr ("inttoptr (i64 " ++ show ctorId ++ " to ptr)"))
     SLSingle => failEmitVal ctx "payload constructor used as atom"

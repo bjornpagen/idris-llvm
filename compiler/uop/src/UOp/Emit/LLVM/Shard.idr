@@ -109,13 +109,26 @@ resolveCguCount _ (CguFixed req) fnCount =
 
 -- 3. Shard Plan & Total O(N log N) Bottom-Up Merge Sort
 
-||| An indivisible set of release helpers. A step group uses local tail calls.
+||| Classification of a release component: acyclic direct release (`CCC`, 1 arg),
+||| singleton linear self-loop spine (`CCC`, 1 arg, zero frame stack), or general
+||| cyclic SCC (`CCTail`, 2 args with frame stack).
+public export
+data ReleaseKind = RelAcyclic | RelSpine Nat | RelStepped Nat
+
+public export
+Eq ReleaseKind where
+  RelAcyclic   == RelAcyclic   = True
+  RelSpine a   == RelSpine b   = a == b
+  RelStepped a == RelStepped b = a == b
+  _            == _            = False
+
+||| An indivisible set of release helpers. A stepped group uses local tail calls.
 public export
 record ReleaseGroup where
   constructor MkReleaseGroup
-  stepGroup : Maybe Nat
-  members   : List SumLayoutInfo
-  weight    : Nat
+  releaseKind : ReleaseKind
+  members     : List SumLayoutInfo
+  weight      : Nat
 
 -- A singleton component knows the next step even after a sibling pops.
 -- Only a mutual component carries a step through the cursor and frames.
@@ -130,23 +143,34 @@ stepShape g = case g.members of
 
 export
 needsSharedPop : ReleaseGroup -> Bool
-needsSharedPop g = case stepShape g of
-  Fixed _ => False
-  Stored _ => isJust g.stepGroup
+needsSharedPop g = case (g.releaseKind, stepShape g) of
+  (RelStepped _, Stored _) => True
+  _ => False
 
--- Only a continuation within the same recursive group replaces a frame.
+export
+isSteppedKind : ReleaseKind -> Bool
+isSteppedKind (RelStepped _) = True
+isSteppedKind _ = False
+
+-- Only a continuation within the same recursive group avoids native stack recursion.
 export
 resumesIn : Maybe Nat -> Maybe Nat -> Bool
 resumesIn (Just group) dest = dest == Just group
 resumesIn Nothing _ = False
 
--- The SCC builder and the stack planner stop at the same sum
--- boundaries, even inside products and nested containers.
 export
-eachReleaseTarget : SumLayoutInfo -> (Nat -> ST s ()) -> ST s ()
-eachReleaseTarget si visit = whenST (si.maxCellBytes > 0) $
+sameReleaseCycle : ReleaseKind -> ReleaseKind -> Bool
+sameReleaseCycle (RelSpine a) (RelSpine b) = a == b
+sameReleaseCycle (RelStepped a) (RelStepped b) = a == b
+sameReleaseCycle _ _ = False
+
+-- The SCC builder and the stack planner stop at the same sum
+-- boundaries, even inside products, inline sums, and nested containers.
+export
+eachReleaseTarget : LayoutTable -> SumLayoutInfo -> (Nat -> ST s ()) -> ST s ()
+eachReleaseTarget lays si visit = whenST (si.maxCellBytes > 0) $
   forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
-    whenST (managedSlot slot) (forEachST (releaseTargets slot.ty) visit)))
+    whenST (managedSlot lays slot) (forEachST (releaseTargets lays slot.ty) visit)))
 
 -- Sorting changes the order of jobs, never the function table they index.
 data ShardJob : (0 n : Nat) -> Type where

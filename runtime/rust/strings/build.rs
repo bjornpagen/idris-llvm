@@ -37,6 +37,7 @@ pub(crate) unsafe fn alloc(bytes: usize, scalars: usize) -> *mut Str {
             .checked_add(mem::size_of::<Str>())
             .unwrap_or_else(|| end::oom());
         let s = memory::new_cell(size).cast::<Str>();
+        (*s).info = if size <= 128 { size as u32 } else { 0 };
         (*s).bytes = bytes;
         (*s).scalars = scalars;
         s
@@ -125,14 +126,21 @@ pub(crate) unsafe extern "C" fn decode_utf8(p: *const u8, n: usize) -> *const St
 
 // The compiler's scalar-width operation is defined even for a raw 32-bit
 // character outside the Unicode range. Match that width for every word.
+#[inline(always)]
 pub(crate) unsafe fn encode(c: i32, out: *mut u8) -> usize {
     let u = c as u32;
-    let n = super::idris_rt_str_scalar_bytes(c) as usize;
+    if u < 0x80 {
+        unsafe { out.write(u as u8) };
+        return 1;
+    }
+    unsafe { encode_non_ascii(u, out) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn encode_non_ascii(u: u32, out: *mut u8) -> usize {
+    let n = 2 + (u >= 0x800) as usize + (u >= 0x10000) as usize;
     unsafe {
-        if n == 1 {
-            out.write(u as u8);
-            return 1;
-        }
         let tag = if n == 2 {
             0xc0
         } else if n == 3 {
@@ -150,6 +158,8 @@ pub(crate) unsafe fn encode(c: i32, out: *mut u8) -> usize {
 }
 
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 unsafe extern "C" fn idris_rt_str_put_char(s: *mut Str, at: usize, c: i32) -> usize {
     unsafe {
         let n = super::idris_rt_str_scalar_bytes(c) as usize;
@@ -188,7 +198,9 @@ unsafe extern "C" fn idris_rt_str_grow(old: *mut Str, bytes: usize) -> *mut Str 
             memory::grow_cell(old.cast(), size)
         }
         .cast::<Str>();
-        (*s).bytes = memory::class_size(size) - mem::size_of::<Str>();
+        let class = memory::class_size(size);
+        (*s).info = if class <= 128 { class as u32 } else { 0 };
+        (*s).bytes = class - mem::size_of::<Str>();
         s
     }
 }

@@ -813,6 +813,8 @@ encodeReusePlan : ReusePlan -> List Bits8
 encodeReusePlan (TryReuse m) = 0 :: encodeBits64LE m
 encodeReusePlan RetagCell = [1]
 encodeReusePlan (SameCtor m) = 2 :: encodeBits64LE m
+encodeReusePlan (OpenReuse True k h) = 3 :: encodeBits64LE k ++ encodeBits64LE h
+encodeReusePlan (OpenReuse False k h) = 4 :: encodeBits64LE k ++ encodeBits64LE h
 
 public export
 decodeReusePlan : List Bits8 -> Either WireError (ReusePlan, List Bits8)
@@ -824,7 +826,13 @@ decodeReusePlan (b :: bs) =
       Yes _ => Right (RetagCell, bs)
       No  _ => case decEq b 2 of
         Yes _ => bindE (decodeBits64LE bs) $ \(m, rest) => Right (SameCtor m, rest)
-        No  _ => Left (ErrInvalidTag TagReusePlan b)
+        No  _ => case decEq b 3 of
+          Yes _ => bindE (decodeBits64LE bs) $ \(k, r1) =>
+                   bindE (decodeBits64LE r1) $ \(h, r2) => Right (OpenReuse True k h, r2)
+          No  _ => case decEq b 4 of
+            Yes _ => bindE (decodeBits64LE bs) $ \(k, r1) =>
+                     bindE (decodeBits64LE r1) $ \(h, r2) => Right (OpenReuse False k h, r2)
+            No  _ => Left (ErrInvalidTag TagReusePlan b)
 
 public export
 fpCode : FpContract -> Bits8

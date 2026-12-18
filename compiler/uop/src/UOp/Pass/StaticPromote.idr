@@ -53,10 +53,11 @@ buildPromFreeST env fns = do
             Just j => consNatMap outer j i
         pure (S i)
   _ <- foldListST register 0 env.sums
-  forEachST fns $ \f => forEachST f.regions $ \r => forEachST r.args $ \a =>
-    case (a.argMode, a.argTy) of
-      (Unique, TSum sid) => whenJustST (lookupKey sid keys) forbid
-      _ => pure ()
+  forEachST fns $ \f => unlessST (isUniqueIdentityFn f) $
+    forEachST f.regions $ \r => forEachST r.args $ \a =>
+      case (a.argMode, a.argTy) of
+        (Unique, TSum sid) => whenJustST (lookupKey sid keys) forbid
+        _ => pure ()
   drainVisitOnce blocked $ \i => lookupNatMapOr outer i [] >>= pushAllWorklist blocked
   let denied = visitedSet blocked
   pure (\sid => maybe (pure False) (\i => map not (testBitST denied i)) (lookupKey sid keys))

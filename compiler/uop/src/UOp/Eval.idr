@@ -1229,30 +1229,6 @@ evalReset (TakeFields sid cid) (v :: _) h = do
   Right (tok, held)
 evalReset _ _ _ = Left (FaultMismatch MismatchResetArity)
 
-evalReuse : CtorTag -> ReusePlan -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
-evalReuse tag plan tok fs h = do
-  let mask = reuseMask plan
-  fields : List Val <- case tok of
-    VToken Nothing => do
-      when (needsToken plan) (Left (FaultMismatch MismatchReuseNeedsToken))
-      Right fs
-    VToken (Just a) => do
-      (oldTag, old) <- tokenPayload a h
-      when (mask /= 0 || keepsTag plan) $
-        unless (oldTag == tag && length old == length fs)
-          (Left (FaultMismatch MismatchReuseCtor))
-      merge mask old fs
-    _ => Left (FaultMismatch MismatchReuseNotToken)
-  case fields of
-    [] => map (VAtom tag.sumId tag.ctorId,) (dropVal DropMaybeToken tok h)
-    _ => reuseCell tok tag.sumId tag.ctorId fields h
-  where
-    merge : Bits64 -> List Val -> List Val -> Either MachineFault (List Val)
-    merge 0 _ xs = Right xs
-    merge bits (prev :: old) (v :: vs) =
-      map ((if (bits .&. 1) == 0 then v else prev) ::) (merge (shiftR bits 1) old vs)
-    merge _ _ _ = Left (FaultMismatch MismatchReuseMask)
-
 -- A successful expansion consumes one initializer per clear bit before
 -- the last hole across the 64 mask bits and preserves the entire suffix.
 data Expanded : Nat -> Bits64 -> List Val -> List Val -> Type where
@@ -1458,6 +1434,32 @@ f64MaxBits a b =
        in if da == 0.0 && db == 0.0
             then if a == f64PosZeroBits || b == f64PosZeroBits then f64PosZeroBits else f64NegZeroBits
             else if da >= db then a else b
+
+evalReuse : CtorTag -> ReusePlan -> Val -> List Val -> Heap -> Either MachineFault (Val, Heap)
+evalReuse tag plan tok fs h = do
+  let mask = reuseMask plan
+      holes = reuseHoleMask plan
+  Filled expanded h1 _ <- expandConFields holes fs h
+  fields : List Val <- case tok of
+    VToken Nothing => do
+      when (needsToken plan) (Left (FaultMismatch MismatchReuseNeedsToken))
+      Right expanded
+    VToken (Just a) => do
+      (oldTag, old) <- tokenPayload a h1
+      when (mask /= 0 || keepsTag plan) $
+        unless (oldTag == tag && length old == length expanded)
+          (Left (FaultMismatch MismatchReuseCtor))
+      merge mask old expanded
+    _ => Left (FaultMismatch MismatchReuseNotToken)
+  case fields of
+    [] => map (VAtom tag.sumId tag.ctorId,) (dropVal DropMaybeToken tok h1)
+    _ => reuseCell tok tag.sumId tag.ctorId fields h1
+  where
+    merge : Bits64 -> List Val -> List Val -> Either MachineFault (List Val)
+    merge 0 _ xs = Right xs
+    merge bits (prev :: old) (v :: vs) =
+      map ((if (bits .&. 1) == 0 then v else prev) ::) (merge (shiftR bits 1) old vs)
+    merge _ _ _ = Left (FaultMismatch MismatchReuseMask)
 
 -- Exact pure ALU, Cast, Guard, and External Runtime evaluation
 

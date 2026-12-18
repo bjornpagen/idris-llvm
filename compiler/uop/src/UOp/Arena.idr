@@ -814,6 +814,23 @@ public export
 definitionCapacity : FnGraph -> Nat
 definitionCapacity = foldDefinitions (\n, u, _ => max n (S u)) 0
 
+||| A pure polymorphic linear identity (`the`, `replace`, `assert_total`,
+||| `assert_smaller`, `rewrite__impl`) has no body statements or nested
+||| regions and returns its sole `Unique` parameter untouched. It never
+||| deconstructs, copies, or resets its input, so its `Unique` annotation
+||| carries no in-place reset obligation of its own.
+public export
+isUniqueIdentityFn : FnGraph -> Bool
+isUniqueIdentityFn fg = case fg.regions of
+  [r] => r.rgnId == fg.root && isNil r.stmts && isNil r.decls &&
+         case r.args of
+           [a] => a.argMode == Unique && a.argTy == fg.retTy &&
+                  case find (\n => n.nodeId == r.term) fg.nodes of
+                    Just tn => tn.instr == InstReturn && tn.src == [a.argId]
+                    Nothing => False
+           _ => False
+  _ => False
+
 -- Loads establish their own references. Reading a projection instead
 -- requires keeping its backing value alive.
 public export
@@ -3127,10 +3144,15 @@ checkInstruction ph env returns nd tys = do
     InstReuse sid cid plan =>
       case (tys, ctorFieldsAt env.index sid cid) of
         (TReuseTok :: fTys, Just (RankedBy expF _ _)) =>
-          if not (isJust (initializedTys (reuseMask plan) expF))
-            then Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
-            else if fTys == expF then Right ()
-            else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReuse (TSum sid) (cast cid) tys))
+          let keep = reuseMask plan
+              holes = reuseHoleMask plan
+          in if prim__and_Bits64 keep holes /= 0 || not (isJust (initializedTys keep expF))
+               then Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
+               else case initializedTys holes expF of
+                 Nothing => Left (ErrTypeMismatch nd.nodeId (TCRReuseMaskOverflow (TSum sid) (cast cid)))
+                 Just expPresent =>
+                   if fTys == expPresent then Right ()
+                   else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReuse (TSum sid) (cast cid) tys))
         _ => Left (ErrTypeMismatch nd.nodeId (TCRInvalidReuse (TSum sid) (cast cid) tys))
     InstHole HoleRoot =>
       case (tys, nd.ty) of

@@ -485,7 +485,15 @@ mutual
       InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
       InstExtCall (BuiltinCall sym) => case fc.cells of
-        FreshCells => emitExtCall ctx nd sym srcs >>= bindVal fc uid
+        FreshCells => case (sym, srcs) of
+          (SymBigCmp, [va, vb]) => do
+            eqOnly <- containsNatMap fc.bigCmpEqOnly uid
+            ifST eqOnly
+              (do eq1 <- emitBigEq ctx va vb
+                  insertNatMap fc.bigCmpEqRes uid eq1
+                  bindVal fc uid (ci32 0))
+              (emitExtCall ctx nd sym srcs >>= bindVal fc uid)
+          _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
         ReservedCell {} => case (sym, srcs) of
           (SymBigAdd, [v,_]) => emitBinOp ctx "add" v (ci64 2) >>= bindVal fc uid
           _ => recordError ctx.mod "unexpected builtin in reserved scan"
@@ -513,7 +521,7 @@ mutual
         let onUniq : ST s ()
             onUniq = do
               forEachST (ctorFields cl) (\slot =>
-                whenST (managedSlot slot) $ do
+                whenST (managedSlot ctx.mod.layouts slot) $ do
                   cnt <- lookupNatMapOr dupCnt slot.logicalIdx 0
                   ifST (cnt > 1)
                     (do mrv <- lookupNatMap repVal slot.logicalIdx
@@ -673,5 +681,37 @@ emitFunctionBody ctx fg fnCC cells = do
   writeSTRef sc.scopeDepth 0
   clearNatMap sc.rgnEntryBB
   clearNatMap sc.rgnPhis
-  let fc0 = MkFnCtx ctx fg fnCC cells nodeCap rgnCap sc.nodeMap sc.argMap sc.rgnMap sc.recipes sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis
+  clearNatMap sc.bigCmpEqOnly
+  clearNatMap sc.bigCmpEqRes
+  cmpIds <- newSTVec 4
+  forEachST fg.nodes (\n => case n.instr of
+    InstExtCall (BuiltinCall SymBigCmp) => do _ <- pushSTVec cmpIds n.nodeId; pure ()
+    _ => pure ())
+  nCmps <- lenSTVec cmpIds
+  whenST (nCmps > 0) $ do
+    useState <- newSTNatMap (max 4 nCmps)
+    forEachVecST cmpIds (\cid => insertNatMap useState cid (the (Maybe UOpId) Nothing))
+    -- Track whether each SymBigCmp has a single user (Just uid) or multiple (Just maxBound via multi).
+    multi <- newSTNatMap 4
+    forEachST fg.nodes (\n => forEachST n.src (\u => do
+      mCur <- lookupNatMap useState u
+      case mCur of
+        Nothing => pure ()
+        Just Nothing => insertNatMap useState u (Just n.nodeId)
+        Just (Just _) => insertNatMap multi u ()))
+    let isZero32 : UOpId -> ST s Bool
+        isZero32 u = do
+          Just zn <- lookupNatMap sc.nodeMap u | Nothing => pure False
+          pure (zn.instr == InstConst (CBits W32 Signed 0))
+    forEachVecST cmpIds (\cid => do
+      isMulti <- containsNatMap multi cid
+      unlessST isMulti $ do
+        Just (Just userId) <- lookupNatMap useState cid | _ => pure ()
+        Just un <- lookupNatMap sc.nodeMap userId | Nothing => pure ()
+        case (un.instr, un.src) of
+          (InstAlu op, [a, b]) => whenST (op == AluEq || op == AluNe) $ do
+            ok <- ifST (a == cid) (isZero32 b) (ifST (b == cid) (isZero32 a) (pure False))
+            whenST ok (insertNatMap sc.bigCmpEqOnly cid ())
+          _ => pure ())
+  let fc0 = MkFnCtx ctx fg fnCC cells nodeCap rgnCap sc.nodeMap sc.argMap sc.rgnMap sc.recipes sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis sc.bigCmpEqOnly sc.bigCmpEqRes
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn

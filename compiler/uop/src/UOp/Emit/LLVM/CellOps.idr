@@ -24,21 +24,22 @@ import UOp.Emit.LLVM.Drop
 %hide Prelude.(>>)
 %default total
 
-storeCtorFields : EmitCtx s -> LlvmVal -> CtorLayout -> List LlvmVal -> Bits64 -> Bool -> ST s ()
-storeCtorFields ctx cell cl vals skipMask compact = go 0 (length (ctorFields cl)) 0
+storeCtorFieldsWithHoles : EmitCtx s -> LlvmVal -> CtorLayout -> List LlvmVal -> Bits64 -> Bits64 -> ST s ()
+storeCtorFieldsWithHoles ctx cell cl vals keepMask holesMask = go 0 (length (ctorFields cl)) 0
   where
+    hasBit : Bits64 -> Nat -> Bool
+    hasBit m i = i < 64 && prim__and_Bits64 (prim__shr_Bits64 m (cast i)) 1 /= 0
+
     go : Nat -> Nat -> Nat -> ST s ()
     go _ Z _ = pure ()
     go i (S rem) srcPos =
-      let skipped = i < 64 && prim__and_Bits64 (prim__shr_Bits64 skipMask (cast i)) 1 /= 0
-      in if skipped then go (S i) rem srcPos
-         else let idx = if compact then srcPos else i
-                  nextPos = if compact then S srcPos else srcPos
-              in case (findLogicalField i cl, listNth idx vals) of
-                (Just slot, Just fv) => do
-                  whenST (slot.byteSize /= 0) (storeInv ctx fv cell slot.byteOffset (max (alignBytes slot.align) 1))
-                  go (S i) rem nextPos
-                _ => recordError ctx.mod "constructor field slot/operand mismatch"
+      if hasBit holesMask i then go (S i) rem srcPos
+      else if hasBit keepMask i then go (S i) rem (S srcPos)
+      else case (findLogicalField i cl, listNth srcPos vals) of
+        (Just slot, Just fv) => do
+          whenST (slot.byteSize /= 0) (storeInv ctx fv cell slot.byteOffset (max (alignBytes slot.align) 1))
+          go (S i) rem (S srcPos)
+        _ => recordError ctx.mod "constructor field slot/operand mismatch"
 
 storeBufferHeader : EmitCtx s -> LlvmVal -> ST s ()
 storeBufferHeader ctx cell = do
@@ -50,6 +51,25 @@ initCtorHeader ctx cell cl = do
   storeAt ctx (ci32 1) cell 0 4
   storeCtorTag ctx cell cl
 
+pickInlineSrcs : List (Nat, Ty) -> List LlvmVal -> Maybe (List LlvmVal)
+pickInlineSrcs [] _ = Just []
+pickInlineSrcs ((idx, _) :: rest) srcs = do
+  v <- listNth idx srcs
+  vs <- pickInlineSrcs rest srcs
+  pure (v :: vs)
+
+buildInlineStruct : EmitCtx s -> LlvmTy -> List LlvmVal -> ST s LlvmVal
+buildInlineStruct ctx stTy vals =
+  if all isConstVal vals
+    then pure (mkConst stTy ("{ " ++ fastJoinBy ", " (map showTypedVal vals) ++ " }"))
+    else go (poisonVal stTy) 0 vals
+  where
+    go : LlvmVal -> Nat -> List LlvmVal -> ST s LlvmVal
+    go acc _ [] = pure acc
+    go acc i (v :: vs) = do
+      acc' <- emitInsertValue ctx acc v i
+      go acc' (S i) vs
+
 public export emitCon : EmitCtx s -> CellSource g -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitCon ctx cells nd srcs = case nd.instr of
   InstCon sid cid formation => do
@@ -57,21 +77,46 @@ emitCon ctx cells nd srcs = case nd.instr of
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
       Nothing => failEmitVal ctx "Op::Con unknown sum/ctor layout"
       Just (si, cl) => do
-        -- Ownership has already excluded immortal cells from reference counting.
         let static = isStaticCell nd
-        let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
-          | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
-        ifST (ctorIsAtom cl)
-          (atomConstant ctx si cl)
-          (ifST static
-             (emitStaticCellConstant ctx.mod cl srcs)
-             (do cell <- case cells of
-                   FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                   ReservedCell make _ raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
-                     else failEmitVal ctx "unexpected allocation in reserved scan"
-                 initCtorHeader ctx cell cl
-                 storeCtorFields ctx cell cl srcs (holeMask formation) True
-                 pure cell))
+        case si.repr of
+          SLNullPtrOption atomCid _ pIdx pty =>
+            if cid == atomCid then pure (nullOptionVal pty)
+            else case listNth pIdx srcs of
+              Just fv => pure fv
+              Nothing => failEmitVal ctx "SLNullPtrOption missing payload operand"
+          SLInlineProd slots _ =>
+            case pickInlineSrcs slots srcs of
+              Just picked => buildInlineStruct ctx (llvmTy ctx.mod.layouts (TSum sid)) picked
+              Nothing => failEmitVal ctx "SLInlineProd field operand mismatch"
+          SLInlineOption atomCid _ slots _ =>
+            let stTy = llvmTy ctx.mod.layouts (TSum sid) in
+            if cid == atomCid then
+              if static then pure (mkConst stTy "zeroinitializer")
+              else emitInsertValue ctx (poisonVal stTy) (mkConstInt 8 0) 0
+            else case pickInlineSrcs slots srcs of
+              Just picked => buildInlineStruct ctx stTy (mkConstInt 8 1 :: picked)
+              Nothing => failEmitVal ctx "SLInlineOption field operand mismatch"
+          SLInlineEither _ idx0 _ idx1 _ =>
+            let stTy = llvmTy ctx.mod.layouts (TSum sid)
+                idx = if cid == 0 then idx0 else idx1
+            in case listNth idx srcs of
+              Just fv => buildInlineStruct ctx stTy [mkConstInt 8 (cast cid), fv]
+              Nothing => failEmitVal ctx "SLInlineEither field operand mismatch"
+          _ => do
+            -- Ownership has already excluded immortal cells from reference counting.
+            let True = not static || (length srcs == length (ctorFields cl) && all isConstVal srcs)
+              | False => failEmitVal ctx ("static constructor lost its constant fields at v" ++ show nd.nodeId)
+            ifST (ctorIsAtom cl)
+              (atomConstant ctx si cl)
+              (ifST static
+                 (emitStaticCellConstant ctx.mod cl srcs)
+                 (do cell <- case cells of
+                       FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
+                       ReservedCell make _ raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
+                         else failEmitVal ctx "unexpected allocation in reserved scan"
+                     initCtorHeader ctx cell cl
+                     storeCtorFieldsWithHoles ctx cell cl srcs 0 (holeMask formation)
+                     pure cell))
   _ => failEmitVal ctx ("expected constructor at v" ++ show nd.nodeId)
 
 public export emitReuse : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
@@ -84,7 +129,7 @@ emitReuse ctx nd srcs = case (nd.instr, srcs) of
         let recycle = do
               cell <- emitLaunderInvGroup ctx tok
               unlessST (keepsTag plan) (storeCtorTag ctx cell cl)
-              storeCtorFields ctx cell cl fieldVals (reuseMask plan) False
+              storeCtorFieldsWithHoles ctx cell cl fieldVals (reuseMask plan) (reuseHoleMask plan)
               pure cell
         ifST (ctorIsAtom cl)
           (do fn <- declFreeRt ctx.mod "idris_rt_free_maybe_token" [lPtr] False
@@ -97,7 +142,7 @@ emitReuse ctx nd srcs = case (nd.instr, srcs) of
                -- every logical field, even those unchanged on the hot path.
                fresh <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
                initCtorHeader ctx fresh cl
-               storeCtorFields ctx fresh cl fieldVals 0 False
+               storeCtorFieldsWithHoles ctx fresh cl fieldVals 0 (reuseHoleMask plan)
                pure fresh)
   _ => failEmitVal ctx ("Op::Reuse malformed operands at v" ++ show nd.nodeId)
 

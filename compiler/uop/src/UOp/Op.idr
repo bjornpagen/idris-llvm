@@ -1830,37 +1830,45 @@ Eq Formation where
 ||| A nullable reset can allocate instead. Once a token is known to be
 ||| present, only the same constructor can preserve any stored fields.
 public export
-data ReusePlan = TryReuse Bits64 | RetagCell | SameCtor Bits64
+data ReusePlan
+  = TryReuse Bits64
+  | RetagCell
+  | SameCtor Bits64
+  | OpenReuse Bool Bits64 Bits64
 
 public export
 reuseMask : ReusePlan -> Bits64
 reuseMask (TryReuse bits) = bits
 reuseMask RetagCell       = 0
 reuseMask (SameCtor bits) = bits
+reuseMask (OpenReuse _ keep _) = keep
+
+public export
+reuseHoleMask : ReusePlan -> Bits64
+reuseHoleMask (OpenReuse _ _ holes) = holes
+reuseHoleMask _ = 0
 
 public export
 needsToken : ReusePlan -> Bool
 needsToken (TryReuse _) = False
 needsToken RetagCell    = True
 needsToken (SameCtor _) = True
+needsToken (OpenReuse _ _ _) = True
 
 public export
 keepsTag : ReusePlan -> Bool
-keepsTag (TryReuse _) = False
-keepsTag RetagCell    = False
-keepsTag (SameCtor _) = True
+keepsTag (TryReuse _)         = False
+keepsTag RetagCell            = False
+keepsTag (SameCtor _)         = True
+keepsTag (OpenReuse same _ _) = same
 
 public export
 Eq ReusePlan where
-  TryReuse a == TryReuse b = a == b
-  TryReuse _ == RetagCell  = False
-  TryReuse _ == SameCtor _ = False
-  RetagCell  == TryReuse _ = False
-  RetagCell  == RetagCell  = True
-  RetagCell  == SameCtor _ = False
-  SameCtor _ == TryReuse _ = False
-  SameCtor _ == RetagCell  = False
-  SameCtor a == SameCtor b = a == b
+  TryReuse a        == TryReuse b        = a == b
+  RetagCell         == RetagCell         = True
+  SameCtor a        == SameCtor b        = a == b
+  OpenReuse s1 k1 h1 == OpenReuse s2 k2 h2 = s1 == s2 && k1 == k2 && h1 == h2
+  _                 == _                 = False
 
 ||| Each relaxation is independent. MMA needs both contraction and reassociation.
 public export

@@ -210,6 +210,33 @@ lookupSrcTy : FnCtx s -> List UOpId -> ST s (Maybe Ty)
 lookupSrcTy fc (s0 :: _) = lookupValueTy fc s0
 lookupSrcTy _  []        = pure Nothing
 
+public export
+emitBigEq : EmitCtx s -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitBigEq ctx va vb = do
+  eqBB <- getInsertBlock ctx
+  chkBB <- mkBB ctx "bigeq.chk"
+  slowBB <- mkBB ctx "bigeq.slow"
+  doneBB <- mkBB ctx "bigeq.done"
+  same <- emitICmp ctx "eq" va vb
+  emitCondBr ctx same doneBB chkBB
+  setInsertPoint ctx chkBB
+  orV <- emitBinOp ctx "or" va vb
+  low <- emitBinOp ctx "and" orV (ci64 1)
+  hasSmall <- emitICmp ctx "ne" low (ci64 0)
+  emitCondBr ctx hasSmall doneBB slowBB
+  setInsertPoint ctx slowBB
+  cmpFn <- declRt ctx.mod "idris_rt_big_cmp" lI32 [lI64, lI64] EffReadOnly False False False
+  c32 <- emitCall ctx CCC lI32 cmpFn [va, vb]
+  slowRes <- emitICmp ctx "eq" c32 (ci32 0)
+  slowEndBB <- getInsertBlock ctx
+  emitBr ctx doneBB
+  setInsertPoint ctx doneBB
+  (resPhi, resVal) <- createPhi ctx lI1 "bigeq.r"
+  addPhiIncoming ctx resPhi (boolVal True) eqBB
+  addPhiIncoming ctx resPhi (boolVal False) chkBB
+  addPhiIncoming ctx resPhi slowRes slowEndBB
+  pure resVal
+
 public export emitAlu : FnCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitAlu fc nd srcs = let ctx = fc.emit in case nd.instr of
   InstAlu op => case unaryIntrName op of
@@ -221,8 +248,18 @@ emitAlu fc nd srcs = let ctx = fc.emit in case nd.instr of
         (s0 :: s1 :: _) => emitBinOp ctx bname s0 s1
         _ => failEmitVal ctx "binary alu missing operands"
       Nothing => case icmpPredName op of
-        Just ip => case srcs of
-          (s0 :: s1 :: _) => emitICmp ctx ip s0 s1
+        Just ip => case (nd.src, srcs) of
+          ([u0, u1], [s0, s1]) =>
+            if op == AluEq || op == AluNe then do
+              mEq <- case (s0.kind, s1.kind) of
+                (_, VKConstInt 0) => lookupNatMap fc.bigCmpEqRes u0
+                (VKConstInt 0, _) => lookupNatMap fc.bigCmpEqRes u1
+                _ => pure Nothing
+              case mEq of
+                Just eq1 => if op == AluEq then pure eq1 else emitBinOp ctx "xor" eq1 (boolVal True)
+                Nothing => emitICmp ctx ip s0 s1
+            else emitICmp ctx ip s0 s1
+          (_, s0 :: s1 :: _) => emitICmp ctx ip s0 s1
           _ => failEmitVal ctx "icmp missing operands"
         Nothing => case fcmpPredName op of
           Just fp => case srcs of
@@ -456,15 +493,40 @@ emitCast fc nd srcVal = do
       v64 <- emitCall ctx CCC lI64 fn [sv]
       emitCastInst ctx "trunc" v64 d
 
+findInlineSlotPos : Nat -> Nat -> List (Nat, Ty) -> Maybe Nat
+findInlineSlotPos _ _ [] = Nothing
+findInlineSlotPos target pos ((li, _) :: rest) =
+  if li == target then Just pos else findInlineSlotPos target (S pos) rest
+
 public export emitField : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitField ctx nd cell = case nd.instr of
   InstField sid cid fidx => do
-    case findSum sid ctx.mod.layouts >>= findCtor cid >>= findLogicalField fidx of
+    case findSum sid ctx.mod.layouts of
       Nothing => failEmitVal ctx ("Op::Field unknown layout for sum " ++ show sid)
-      Just slot =>
-        ifST (slot.byteSize == 0)
-          (pure unitVal)
-          (loadDecorated ctx (llvmTy ctx.mod.layouts nd.ty) nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True)
+      Just si => case si.repr of
+        SLNullPtrOption _ payCid pIdx _ =>
+          if cid == payCid && fidx == pIdx then pure cell else pure unitVal
+        SLInlineProd slots _ =>
+          case findInlineSlotPos fidx 0 slots of
+            Just pos => emitExtractValue ctx cell pos (llvmTy ctx.mod.layouts nd.ty)
+            Nothing  => pure unitVal
+        SLInlineOption _ payCid slots _ =>
+          if cid == payCid then
+            case findInlineSlotPos fidx 0 slots of
+              Just pos => emitExtractValue ctx cell (S pos) (llvmTy ctx.mod.layouts nd.ty)
+              Nothing  => pure unitVal
+          else pure unitVal
+        SLInlineEither _ idx0 _ idx1 _ =>
+          let want = if cid == 0 then idx0 else idx1 in
+          if fidx == want
+            then emitExtractValue ctx cell 1 (llvmTy ctx.mod.layouts nd.ty)
+            else pure unitVal
+        _ => case findCtor cid si >>= findLogicalField fidx of
+          Nothing => failEmitVal ctx ("Op::Field unknown layout for sum " ++ show sid)
+          Just slot =>
+            ifST (slot.byteSize == 0)
+              (pure unitVal)
+              (loadDecorated ctx (llvmTy ctx.mod.layouts nd.ty) nd.ty cell slot.byteOffset (max (alignBytes slot.align) 1) True True)
   _ => failEmitVal ctx ("expected field at v" ++ show nd.nodeId)
 
 public export emitTag : FnCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
@@ -478,7 +540,20 @@ emitTag fc nd cell = do
         Just si => case si.repr of
           SLZeroWord => pure (ci32 0)
           SLSingle => pure (ci32 0)
+          SLInlineProd _ _ => pure (ci32 0)
           SLPureEnum _ => emitCastInst ctx "zext" cell lI32
+          SLNullPtrOption atomCid payCid _ pty => do
+            isNil <- emitICmp ctx "eq" cell (nullOptionVal pty)
+            emitSelect ctx isNil (ci32 atomCid) (ci32 payCid)
+          SLInlineOption atomCid payCid _ _ => do
+            tag8 <- emitExtractValue ctx cell 0 lI8
+            ifST (atomCid == 0 && payCid == 1)
+              (emitCastInst ctx "zext" tag8 lI32)
+              (do isAtom <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+                  emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid))
+          SLInlineEither _ _ _ _ _ => do
+            tag8 <- emitExtractValue ctx cell 0 lI8
+            emitCastInst ctx "zext" tag8 lI32
           SLPtrNiche payload atoms => do
             let limit = atomLimit payload atoms
             ifST (limit == 1)

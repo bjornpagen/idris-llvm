@@ -126,12 +126,15 @@ ensureResultST layouts vec index ty = do
 ||| while keeping per-SCC native stack demand statically verified in `Driver`.
 public export
 nativeFastBudget : Nat
-nativeFastBudget = 64
+nativeFastBudget = 192
+
+hasHoleRoot : UOpNode -> Bool
+hasHoleRoot nd = nd.instr == InstHole HoleRoot
 
 canRunNativeFast : FnGraph -> Bool
 canRunNativeFast fg =
   isJust (fastRootRegion fg)
-  && not (any (\nd => nd.op == OpHole || nd.op == OpFrameOp) fg.nodes)
+  && not (any (\nd => hasHoleRoot nd || nd.op == OpFrameOp) fg.nodes)
   && not (any (isValueSubRgnKind . (.kind)) fg.regions)
 
 buildEntryWrapperST : SccMember -> ST s (FnGraph, UOpId, List UOpId)
@@ -151,9 +154,8 @@ buildFastTrampolineST m fastNm = do
   params <- frameArgsST arena m.origParams
   cId <- appendFreshPureST arena (TInt W32 Unsigned) 0 []
            (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
-  callId <- appendFreshStmtST arena (resultType m.result) 0 (map argId params ++ [cId]) (InstCall fastNm)
-  retId <- appendFreshTermST arena 0 [callId] InstReturn
-  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] [callId] retId)
+  tcId <- appendFreshTermST arena 0 (map argId params ++ [cId]) (InstTailCall fastNm)
+  putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
 
 buildFastWorker : FnGraph -> SccMember -> String -> StrMap String -> Maybe FnGraph
@@ -163,6 +165,15 @@ buildFastWorker source m fastNm fastMap = do
       capR = regionCapacity source
       bId = capN
       swId = S capN
+      -- LLVM's TailCallElim accumulator rewrite can insert arithmetic before
+      -- `ret` even after `musttail`, breaking the verifier when a function
+      -- with a non-tail self-call (returning an integer, enum, or float) also
+      -- has a `musttail` exit. Keep `musttail` for TRMC destination workers
+      -- (which return heap pointers and require tail handoffs) and for
+      -- functions with no non-tail self-call.
+      hasSelfNonTail = any (\nd => nd.instr == InstCall m.origName) source.nodes
+      isTrmcWorker = any (\nd => nd.op == OpHole) source.nodes
+      avoidMustTail = hasSelfNonTail && not isTrmcWorker
       slowCallId = capN + 2
       slowRetId = capN + 3
       oneId = capN + 4
@@ -173,14 +184,20 @@ buildFastWorker source m fastNm fastMap = do
       origArgs = oldRoot.args
       budgetArg = MkBlockArg bId (TInt W32 Unsigned) Owned
       entryRgn = MkRegionNode rEntry Nothing RgnFnBody (origArgs ++ [budgetArg]) [] [] swId
-      slowRgn = MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId
       swNode = (mkTermNode swId rEntry [bId] (InstSwitch [(0, rSlow)] rBody)).node
-      slowCallNode = (mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.slowName) {result = Refl}).node
-      slowRetNode = (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node
+      (slowRgn, slowNodes) =
+        if avoidMustTail then
+          let cNd = (mkStmtNode slowCallId source.retTy rSlow (map argId origArgs) (InstCall m.slowName) {result = Refl}).node
+              rNd = (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node
+          in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [slowCallId] slowRetId, [cNd, rNd])
+        else
+          let tNd = (mkTermNode slowCallId rSlow (map argId origArgs) (InstTailCall m.slowName)).node
+          in (MkRegionNode rSlow (Just rEntry) RgnSwitchArm [] [] [] slowCallId, [tNd])
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
       usesDec = any (\nd => case directCall nd of
-        Just ct => isJust (smLookup ct.callee fastMap)
+        Just (MkCallTarget TailCall nm)   => avoidMustTail && isJust (smLookup nm fastMap)
+        Just (MkCallTarget DirectCall nm) => isJust (smLookup nm fastMap)
         Nothing => False) source.nodes
       goNodes : Nat -> List UOpNode -> List UOpNode -> SM.SortedMap UOpId UOpId ->
                 (List UOpNode, SM.SortedMap UOpId UOpId)
@@ -189,12 +206,17 @@ buildFastWorker source m fastNm fastMap = do
         InstCall nm => case smLookup nm fastMap of
           Just fn => goNodes nxt rest (retargetCall nd fn (nd.src ++ [decId]) :: acc) terms
           Nothing => goNodes nxt rest (nd :: acc) terms
-        InstTailCall nm => case smLookup nm fastMap of
-          Just fn =>
-            let cNd = (mkStmtNode nxt source.retTy nd.home (nd.src ++ [decId]) (InstCall fn) {result = Refl}).node
+        InstTailCall nm =>
+          if avoidMustTail then
+            let (callee, args) = case smLookup nm fastMap of
+                  Just fn => (fn, nd.src ++ [decId])
+                  Nothing => (nm, nd.src)
+                cNd = (mkStmtNode nxt source.retTy nd.home args (InstCall callee) {result = Refl}).node
                 rNd = (mkTermNode nd.nodeId nd.home [nxt] InstReturn).node
             in goNodes (S nxt) rest (rNd :: cNd :: acc) (SM.insert nd.nodeId nxt terms)
-          Nothing => goNodes nxt rest (nd :: acc) terms
+          else case smLookup nm fastMap of
+            Just fn => goNodes nxt rest (retargetCall nd fn (nd.src ++ [bId]) :: acc) terms
+            Nothing => goNodes nxt rest (nd :: acc) terms
         _ => goNodes nxt rest (nd :: acc) terms
       built = goNodes (capN + 6) source.nodes [] SM.empty
       bodyNodes = fst built
@@ -208,8 +230,8 @@ buildFastWorker source m fastNm fastMap = do
              then { parent := Just rEntry, kind := RgnSwitchArm, args := [] } rn1
              else rn1
       extra = if usesDec
-                then [swNode, slowCallNode, slowRetNode, oneNode, decNode]
-                else [swNode, slowCallNode, slowRetNode]
+                then (swNode :: slowNodes) ++ [oneNode, decNode]
+                else swNode :: slowNodes
   Just (MkFnGraph fastNm source.retTy rEntry (extra ++ bodyNodes)
                   (entryRgn :: slowRgn :: map rewriteRgn source.regions))
 

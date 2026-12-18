@@ -43,6 +43,7 @@ pub(crate) unsafe extern "C" fn allocate(size: usize) -> *mut u8 {
 // Cache misses already hold the worker's context. Keep the allocator
 // call and retry off a cache hit's stack.
 #[inline(never)]
+#[cold]
 unsafe fn allocate_on(local: *mut Local, size: usize) -> *mut u8 {
     let block = unsafe { heap::idris_sn_try_alloc((*local).allocator, size) };
     if block.is_null() {
@@ -75,15 +76,26 @@ pub(crate) unsafe fn reallocate(block: *mut u8, size: usize) -> *mut u8 {
 }
 
 // Each bin groups requests that round up to the same multiple of a word.
-// snmalloc verifies that this preserves the physical size class. The bins
-// retain at most 4.375 MiB, drained before an out-of-memory decision.
+// snmalloc verifies that this preserves the physical size class. Bins are
+// lazily populated from freed cells and drained completely before OOM.
 #[cfg(not(idris_rt_checked))]
 pub(super) mod cache {
     use super::{Local, current, heap, release_on};
     use core::ptr;
 
-    const CAPACITY: u32 = 4096;
     const BINS: usize = 16;
+
+    #[inline(always)]
+    pub(super) const fn capacity_for(index: usize) -> u32 {
+        // Keep hot small bins (8..32 B) within L2 cache (~128-512 KiB each)
+        // and larger bins (40..128 B) at 4,096 cells so recycling avoids
+        // snmalloc thrashing without inflating DRAM footprint or L2/L3 pressure.
+        if index <= 3 {
+            16_384
+        } else {
+            4_096
+        }
+    }
 
     #[derive(Clone, Copy)]
     pub(in crate::memory) struct Bin {
@@ -98,10 +110,13 @@ pub(super) mod cache {
     }; BINS];
 
     #[inline(always)]
-    unsafe fn bin(local: *mut Local, size: usize) -> Option<*mut Bin> {
+    unsafe fn bin(local: *mut Local, size: usize) -> Option<(*mut Bin, u32)> {
         let index = size.wrapping_sub(1) / size_of::<usize>();
         if index < BINS {
-            Some(unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) })
+            Some((
+                unsafe { (&raw mut (*local).bins).cast::<Bin>().add(index) },
+                capacity_for(index),
+            ))
         } else {
             None
         }
@@ -110,7 +125,7 @@ pub(super) mod cache {
     #[inline(always)]
     pub(super) unsafe fn pop(local: *mut Local, size: usize) -> *mut u8 {
         unsafe {
-            if let Some(bin) = bin(local, size) {
+            if let Some((bin, _)) = bin(local, size) {
                 let head = (*bin).head;
                 if !head.is_null() {
                     (*bin).head = head.cast::<*mut u8>().read();
@@ -133,6 +148,55 @@ pub(super) mod cache {
                 release_on(local, head);
             }
         }
+    }
+
+    // Release a null-niched linear spine whose sole managed field is its
+    // self-link at `next_off`. Keeps the sole-shard bin head/count in
+    // registers across the entire chain.
+    #[inline(always)]
+    pub(in crate::memory) unsafe fn free_spine(
+        mut cell: *mut u8,
+        next_off: usize,
+        size: usize,
+    ) -> bool {
+        let Some(local) = heap::sole() else {
+            return false;
+        };
+        let Some((bin, cap)) = (unsafe { bin(local, size) }) else {
+            return false;
+        };
+        unsafe {
+            let mut head = (*bin).head;
+            let mut count = (*bin).count;
+            loop {
+                let next = cell.add(next_off).cast::<*mut u8>().read();
+                if count == cap {
+                    (*bin).head = head;
+                    (*bin).count = count;
+                    drain(local, bin, cap / 2);
+                    head = (*bin).head;
+                    count = (*bin).count;
+                }
+                cell.cast::<*mut u8>().write(head);
+                head = cell;
+                count += 1;
+                if next.is_null() {
+                    break;
+                }
+                let rc = next.cast::<u32>().read();
+                if rc == 1 {
+                    cell = next;
+                    continue;
+                }
+                if rc.wrapping_sub(2) < u32::MAX - 2 {
+                    next.cast::<u32>().write(rc - 1);
+                }
+                break;
+            }
+            (*bin).head = head;
+            (*bin).count = count;
+        }
+        true
     }
 
     pub(in crate::memory) unsafe fn drain_all() {
@@ -159,9 +223,9 @@ pub(super) mod cache {
 
     #[cold]
     #[inline(never)]
-    unsafe fn flush(local: *mut Local, bin: *mut Bin, cell: *mut u8) {
+    unsafe fn flush(local: *mut Local, bin: *mut Bin, cell: *mut u8, cap: u32) {
         unsafe {
-            drain(local, bin, CAPACITY / 2);
+            drain(local, bin, cap / 2);
             stash(bin, cell);
         }
     }
@@ -177,15 +241,15 @@ pub(super) mod cache {
     unsafe fn push_multi(cell: *mut u8, size: usize) {
         unsafe {
             let local = current();
-            let Some(bin) = bin(local, size) else {
+            let Some((bin, cap)) = bin(local, size) else {
                 return release_on(local, cell);
             };
             // A transferred cell must go through snmalloc's remote queue.
             if !heap::idris_sn_same_origin(local.cast(), cell) {
                 return release_on(local, cell);
             }
-            if (*bin).count == CAPACITY {
-                return flush(local, bin, cell);
+            if (*bin).count == cap {
+                return flush(local, bin, cell, cap);
             }
             stash(bin, cell);
         }
@@ -197,11 +261,11 @@ pub(super) mod cache {
         // so every live cell in the heap shares this shard's origin.
         if let Some(local) = heap::sole() {
             unsafe {
-                let Some(bin) = bin(local, size) else {
+                let Some((bin, cap)) = bin(local, size) else {
                     return release_on_cold(local, cell);
                 };
-                if (*bin).count == CAPACITY {
-                    return flush(local, bin, cell);
+                if (*bin).count == cap {
+                    return flush(local, bin, cell, cap);
                 }
                 stash(bin, cell);
             }

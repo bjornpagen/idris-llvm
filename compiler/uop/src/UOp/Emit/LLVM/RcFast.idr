@@ -40,7 +40,7 @@ emitOnSumHeapValue _ _ Nothing _ _ fn = fn
 public export forEachManagedField : EmitCtx s -> LlvmVal -> CtorLayout -> (FieldSlot -> LlvmVal -> ST s ()) -> ST s ()
 forEachManagedField ctx cell cl onF =
   forEachST (ctorFields cl) (\s =>
-    whenST (managedSlot s) $ do
+    whenST (managedSlot ctx.mod.layouts s) $ do
       fv <- loadDecorated ctx (llvmTy ctx.mod.layouts s.ty) s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
       onF s fv)
 
@@ -155,11 +155,11 @@ emitIsDyingSum : EmitCtx s -> LlvmVal -> Maybe SumLayoutInfo -> ST s LlvmVal
 emitIsDyingSum ctx cell msi = emitOnSumHeapValue ctx cell msi (boolVal False) "sh" (emitLastCellFast ctx cell)
 
 mutual
-  public export
-  emitDup : EmitCtx s -> LlvmVal -> Ty -> ST s ()
-  emitDup ctx val ty =
+  emitDupFuel : Nat -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
+  emitDupFuel Z _ _ _ = pure ()
+  emitDupFuel (S fuel) ctx val ty =
     whenST (isManagedTy ty) $ case ty of
-      TProd els => dupProd ctx val 0 els
+      TProd els => dupProdFuel fuel ctx val 0 els
       TBig =>
         ifST ctx.mod.opts.checkedRuntime
           (do fn <- declRt ctx.mod "idris_rt_inc_big" lVoid [lI64] EffDefault False False False
@@ -172,8 +172,25 @@ mutual
                 emitAdjustCountFast ctx p True)
       TSum sid => do
         whenJustST (findSum sid ctx.mod.layouts) (\si =>
-          whenST (si.maxCellBytes > 0) $
-            emitOnSumHeap ctx val (Just si) "dup" (emitAdjustCountFast ctx val True))
+          whenST si.needsRC $ case si.repr of
+            SLNullPtrOption _ _ _ pty => do
+              nn <- emitICmp ctx "ne" val (nullOptionVal pty)
+              emitIfTrue ctx nn "dup.opt" (emitDupFuel fuel ctx val pty)
+            SLInlineProd slots _ => dupProdFuel fuel ctx val 0 (map snd slots)
+            SLInlineOption _ _ slots _ => do
+              tag8 <- emitExtractValue ctx val 0 lI8
+              isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+              emitIfTrue ctx isP "dup.iopt" (dupProdFuel fuel ctx val 1 (map snd slots))
+            SLInlineEither t0 _ t1 _ _ => do
+              fv <- emitExtractValue ctx val 1 (llvmTy ctx.mod.layouts t0)
+              ifST (t0 == t1)
+                (emitDupFuel fuel ctx fv t0)
+                (do tag8 <- emitExtractValue ctx val 0 lI8
+                    is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+                    emitIfElse ctx is0 "dup.eith"
+                      (emitDupFuel fuel ctx fv t0)
+                      (emitDupFuel fuel ctx fv t1))
+            _ => emitOnSumHeap ctx val (Just si) "dup" (emitAdjustCountFast ctx val True))
       _ =>
         ifST ctx.mod.opts.checkedRuntime
           (do fn <- declRt ctx.mod "idris_rt_inc_maybe_cell" lVoid [lPtr] EffDefault False False False
@@ -182,13 +199,17 @@ mutual
           (do nn <- emitICmp ctx "ne" val nullPtr
               emitIfTrue ctx nn "incm" (emitAdjustCountFast ctx val True))
 
-  dupProd : EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
-  dupProd _ _ _ [] = pure ()
-  dupProd ctx agg i (t :: ts) = do
+  dupProdFuel : Nat -> EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
+  dupProdFuel _ _ _ _ [] = pure ()
+  dupProdFuel fuel ctx agg i (t :: ts) = do
     whenST (isManagedTy t) $ do
       fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
-      emitDup ctx fv t
-    dupProd ctx agg (S i) ts
+      emitDupFuel fuel ctx fv t
+    dupProdFuel fuel ctx agg (S i) ts
+
+public export
+emitDup : EmitCtx s -> LlvmVal -> Ty -> ST s ()
+emitDup ctx val ty = emitDupFuel (S (sumCount ctx.mod.layouts)) ctx val ty
 
 public export
 emitIsUnique : EmitCtx s -> LlvmVal -> Ty -> ST s LlvmVal
@@ -215,7 +236,7 @@ emitResetWith ensureRelChildren ctx cell ty = do
       uniq <- emitIsUniqueFast ctx cell
       emitIfElseValue ctx uniq "reset"
         (do whenJustST msi (\si =>
-              whenST (sumNeedsReleaseHelper si) $ do
+              whenST (sumNeedsReleaseHelper ctx.mod.layouts si) $ do
                 fn <- ensureRelChildren ctx.mod si
                 _ <- emitCall ctx CCC lVoid fn [cell]
                 pure ())

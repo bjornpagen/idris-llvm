@@ -402,3 +402,77 @@ numComponentsUF (MkSTUnionFind _ _ comps _) = readSTRef comps
 export resetUF : STUnionFind s -> ST s ()
 resetUF (MkSTUnionFind cap arr comps _) = do
   fillSTArray arr (-1); writeSTRef comps cap
+
+||| Iterative Tarjan over dense vertex IDs. Components are returned sink first.
+export
+strongComponentsST : STIdTable s (List Nat) -> ST s (List (List Nat))
+strongComponentsST adjTbl = do
+  let nFns = idTableCap adjTbl
+  totalEdges <- foldIdTable (\n, _, vs => n + length vs) 0 adjTbl
+  -- Each iteration consumes an edge or closes a vertex, plus one empty pop.
+  let dfsFuel = S (nFns + totalEdges)
+  disc      <- newSTIdTable nFns (the Nat 0)
+  low       <- newSTIdTable nFns (the Nat 0)
+  onStk     <- newSTBitSet nFns
+  tarjanStk <- newSTVec (max 4 (min nFns 64))
+  callStk   <- newSTVec (max 4 (min nFns 64))
+  sccsVec   <- newSTVec (max 4 (min nFns 64))
+  timerRef  <- newSTRef (the Nat 1)
+  forRangeST 0 nFns (\start => do
+    d0 <- readIdTableOr disc start 0
+    whenST (d0 == 0) $ do
+      t0 <- readSTRef timerRef
+      writeSTRef timerRef (S t0)
+      writeIdTable disc start t0
+      writeIdTable low  start t0
+      setBitST onStk start
+      _ <- pushSTVec tarjanStk start
+      ns0 <- readIdTableOr adjTbl start []
+      _ <- pushSTVec callStk (start, ns0)
+      whileFuelST dfsFuel $ do
+        mTop <- popSTVec callStk
+        case mTop of
+          Nothing => pure False
+          Just (u, []) => do
+            du <- readIdTableOr disc u 0
+            lu <- readIdTableOr low  u 0
+            whenST (lu == du) $ do
+              compRef <- newSTRef (the (List Nat) [])
+              whileFuelST (S nFns) $ do
+                mW <- popSTVec tarjanStk
+                case mW of
+                  Nothing => pure False
+                  Just w  => do
+                    clearBitST onStk w
+                    modifySTRef compRef (w ::)
+                    pure (w /= u)
+              comp <- readSTRef compRef
+              _ <- pushSTVec sccsVec comp
+              pure ()
+            mPar <- popSTVec callStk
+            case mPar of
+              Nothing => pure True
+              Just (p, pRem) => do
+                lp <- readIdTableOr low p 0
+                whenST (lu < lp) (writeIdTable low p lu)
+                _ <- pushSTVec callStk (p, pRem)
+                pure True
+          Just (u, v :: rest) => do
+            _ <- pushSTVec callStk (u, rest)
+            dv <- readIdTableOr disc v 0
+            ifST (dv == 0)
+              (do tv <- readSTRef timerRef
+                  writeSTRef timerRef (S tv)
+                  writeIdTable disc v tv
+                  writeIdTable low  v tv
+                  setBitST onStk v
+                  _ <- pushSTVec tarjanStk v
+                  nvs <- readIdTableOr adjTbl v []
+                  _ <- pushSTVec callStk (v, nvs)
+                  pure True)
+              (do inS <- testBitST onStk v
+                  whenST inS $ do
+                    lu <- readIdTableOr low u 0
+                    whenST (dv < lu) (writeIdTable low u dv)
+                  pure True))
+  toListSTVec sccsVec

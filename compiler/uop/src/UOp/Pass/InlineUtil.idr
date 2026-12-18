@@ -185,12 +185,17 @@ containsSubstr needle hay =
       if substr i nlen hay == needle then True else go (S i) rem nlen
 
 public export
+isCaseOrWithHelper : String -> Bool
+isCaseOrWithHelper n =
+     containsSubstr "_case_block_in_" n
+  || containsSubstr "_with_block_in_" n
+
+public export
 isHelperName : String -> Bool
 isHelperName n =
      startsWithStr "__idris_lam_" n
   || startsWithStr "__idris_apply_clos_" n
-  || containsSubstr "_case_block_in_" n
-  || containsSubstr "_with_block_in_" n
+  || isCaseOrWithHelper n
 
 public export
 isLamHelperName : String -> Bool

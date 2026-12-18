@@ -132,6 +132,8 @@ showOperands ins =
            TryReuse m => " try mask=" ++ show m
            RetagCell => " retag"
            SameCtor m => " same_ctor mask=" ++ show m
+           OpenReuse True k h => " same_ctor mask=" ++ show k ++ " holes=" ++ show h
+           OpenReuse False k h => " retag mask=" ++ show k ++ " holes=" ++ show h
     InstHole hk => " ." ++ holeKindName hk
     InstFrameOp fk n => " ." ++ frameKindName fk ++ "#" ++ show n
     InstBarrier sc => " ." ++ memScopeName sc

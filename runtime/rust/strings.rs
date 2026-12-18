@@ -17,7 +17,7 @@ pub(crate) use decimal::Decimal;
 #[repr(C)]
 pub(crate) struct Str {
     count: u32,
-    info: u32,
+    pub(crate) info: u32,
     pub(crate) bytes: usize,
     pub(crate) scalars: usize,
 }
@@ -139,11 +139,9 @@ impl Text<'_> {
 
 // Lexicographic unsigned-byte order is the scalar order of UTF-8.
 // Slice comparison normalizes the result and accounts for unequal lengths.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn idris_rt_str_cmp(a: *const Str, b: *const Str) -> i32 {
-    if a == b {
-        return 0;
-    }
+#[cold]
+#[inline(never)]
+unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
     let (a, b) = unsafe { (Str::read(a).bytes, Str::read(b).bytes) };
     match (a.split_first(), b.split_first()) {
         (Some((x, xs)), Some((y, ys))) => x.cmp(y).then_with(|| xs.cmp(ys)) as i32,
@@ -152,11 +150,25 @@ pub(crate) unsafe extern "C" fn idris_rt_str_cmp(a: *const Str, b: *const Str) -
 }
 
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
+pub(crate) unsafe extern "C" fn idris_rt_str_cmp(a: *const Str, b: *const Str) -> i32 {
+    if a == b {
+        return 0;
+    }
+    unsafe { str_cmp_slow(a, b) }
+}
+
+#[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_length(s: *const Str) -> i64 {
     unsafe { (*s).scalars as i64 }
 }
 
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_bytes_length(s: *const Str) -> i64 {
     unsafe { (*s).bytes as i64 }
 }
@@ -164,6 +176,8 @@ pub(crate) unsafe extern "C" fn idris_rt_str_bytes_length(s: *const Str) -> i64 
 // Lowering checks both that the string is non-empty and that each index
 // lies in its scalar range. Keep the direct ASCII paths small for inlining.
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_head(s: *const Str) -> i32 {
     let p = Str::data(s);
     let lead = unsafe { *p };
@@ -180,6 +194,8 @@ unsafe fn index_utf8(p: *const u8, i: usize) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_index(s: *const Str, index: i64) -> i32 {
     let text = unsafe { Str::read(s) };
     if text.ascii() {
@@ -230,6 +246,8 @@ pub(crate) unsafe extern "C" fn idris_rt_str_reverse(s: *const Str) -> *const St
 }
 
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) unsafe extern "C" fn idris_rt_str_scalar_at(s: *const Str, offset: i64) -> i32 {
     let text = unsafe { Str::read(s) };
     match text.bytes.get(offset.max(0) as usize) {
@@ -241,9 +259,14 @@ pub(crate) unsafe extern "C" fn idris_rt_str_scalar_at(s: *const Str, offset: i6
 
 // Even a value outside the scalar range has the width the encoder writes.
 #[unsafe(no_mangle)]
+#[expect(unused_attributes)]
+#[inline]
 pub(crate) extern "C" fn idris_rt_str_scalar_bytes(c: i32) -> i64 {
     let u = c as u32;
-    1 + (u >= 0x80) as i64 + (u >= 0x800) as i64 + (u >= 0x10000) as i64
+    if u < 0x80 {
+        return 1;
+    }
+    2 + (u >= 0x800) as i64 + (u >= 0x10000) as i64
 }
 
 #[unsafe(no_mangle)]

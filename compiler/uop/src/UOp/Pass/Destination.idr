@@ -30,6 +30,7 @@ import UOp.Pass.TailLoop
 storedField : LayoutTable -> Nat -> Nat -> Nat -> Ty -> Maybe FieldSlot
 storedField layouts sid cid i ty = do
   layout <- findSum sid layouts
+  guard (sumHasHeapCell layout.repr)
   ctor <- findCtor cid layout
   slot <- findLogicalField i ctor
   guard (slot.ty == ty && slot.byteSize /= 0)
@@ -119,8 +120,16 @@ step b active state u = do
   case (state, n.instr, n.src) of
     (Clear, InstCon _ _ (OpenFields _ _), _) =>
       if safe && active && uses == 2 then Right (Fresh n) else invalid
+    (Clear, InstReuse _ _ (OpenReuse _ _ _), _) =>
+      if safe && active && uses == 2 then Right (Fresh n) else invalid
     (Fresh cell, InstHole (HoleField i), [c]) => do
-      InstCon sid cid (OpenFields mask _) <- pure cell.instr | _ => invalid
+      let badOpen : Check (Nat, Nat, Bits64)
+          badOpen = Left (ErrUnverifiedCredit u CFInvalidDestinationUse)
+      (sid, cid, mask) <- case cell.instr of
+        InstCon s k (OpenFields m _) => Right (s, k, m)
+        InstReuse s k (OpenReuse _ keep m) =>
+          if prim__and_Bits64 keep m == 0 then Right (s, k, m) else badOpen
+        _ => badOpen
       THolePtr payload <- pure n.ty | _ => invalid
       if c == cell.nodeId && uses == 1 && (isJust b.handoff || payload == result) &&
          cell.ty == TSum sid && destinationMask b.layouts sid cid i payload == Just mask
@@ -200,8 +209,11 @@ finish b active state t =
 
     direct : UOpId -> UOpId -> String -> List UOpId -> Bool
     direct root h name (r :: next :: rest) =
-      name == maybe b.graph.fnName fst (b.handoff >>= exits)
-        && r == root && forwards h next && ordinary b.scope rest
+      let same = name == maybe b.graph.fnName fst (b.handoff >>= exits)
+          handoff = case (b.handoff >>= exits, state) of
+            (Nothing, Clear) => workerTarget b name == Just b.graph.retTy
+            _ => False
+      in (same || handoff) && r == root && forwards h next && ordinary b.scope rest
     direct _ _ _ _ = False
 
 isHole : Ty -> Bool

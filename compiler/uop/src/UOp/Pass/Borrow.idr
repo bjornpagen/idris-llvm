@@ -87,13 +87,13 @@ Show ValOwnKind where
   show VOBorrowedView = "BorrowedView"
 
 ||| Whether a value of type `t` requires Perceus RC tracking under `layouts`.
-||| Pure-atom sum types (`maxCellBytes == 0`) are unboxed immediates and need zero RC.
+||| Pure-atom sum types and all-scalar inline sums (`needsRC == False`) need zero RC.
 public export
 isTrackedLayoutTy : Ty -> LayoutTable -> Bool
 isTrackedLayoutTy t layouts =
   if not (isPerceusTrackedTy t) then False
   else case t of
-    TSum sid    => case findSum sid layouts of Just si => si.maxCellBytes > 0; Nothing => True
+    TSum sid    => case findSum sid layouts of Just si => si.needsRC; Nothing => True
     TProd elems => anyTracked elems
     _           => True
   where

@@ -841,16 +841,37 @@ scheduleReads m = do
   _ <- findFn m.entryName (Pipeline.arrayModule program)
   Right ("PASS: scheduled " ++ m.entryName)
 
+liveHeapCount : LayoutTable -> Heap -> Nat
+liveHeapCount lays h =
+  let liveCells = length (filter isHeapCell h.cells)
+      liveArrs  = length (filter isLiveArr h.arrays)
+      liveMemos = length (filter isLiveMemo h.memos)
+  in liveCells + liveArrs + liveMemos
+  where
+    isHeapCell : (a, CellState) -> Bool
+    isHeapCell (_, CellLive _ sid _ _) = maybe True (.needsRC) (findSum sid lays)
+    isHeapCell (_, CellToken sid _ _)  = maybe True (.needsRC) (findSum sid lays)
+    isHeapCell _ = False
+
+    isLiveArr : (a, ArrState) -> Bool
+    isLiveArr (_, ArrLive _ _) = True
+    isLiveArr _ = False
+
+    isLiveMemo : (a, MemoState) -> Bool
+    isLiveMemo (_, MemoLive _ _) = True
+    isLiveMemo _ = False
+
 checkLinear : UIRModule -> List Val -> Integer -> Either String (UIRModule, UIRModule, String)
 checkLinear m args expected = do
   _ <- assertOk "initialized linear storage" (verifyMod PhPostDefunc m)
   let (out, _) = runSoAUnboxWithStats m
   _ <- assertOk "linear array after column planning" (verifyMod PhPostArrays out)
-  let owned = runMemoryPass (observeCalls out) (computeLayouts out targetAppleM6)
+  let lays  = computeLayouts out targetAppleM6
+      owned = runMemoryPass (observeCalls out) lays
   _ <- verifyModPerceus owned
   (v, h) <- evalFn owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
-           (mkVBits W64 Signed expected,0) (v,h.liveAllocCount)
+           (mkVBits W64 Signed expected,0) (v,liveHeapCount lays h)
   Right (out,owned,msg)
 
 public export

@@ -32,7 +32,7 @@ import UOp.Pass.TailLoop
 frameSizeAlign : LayoutTable -> Ty -> SizeAlign
 frameSizeAlign layouts = sizeAlignUsing (\sid => case findSum sid layouts of
   Just si => case (si.repr, si.ctors) of
-    (SLZeroWord, [MkCtorLayout _ (CRAtomZero Z)]) => MkSizeAlign 0 A1
+    (SLZeroWord, [MkCtorLayout _ (CRAtomZero [])]) => MkSizeAlign 0 A1
     (SLZeroWord, _) => MkSizeAlign 1 A1
     _ => sumReprSizeAlign si.repr
   Nothing => MkSizeAlign wordBytes A8)

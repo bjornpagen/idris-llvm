@@ -175,7 +175,7 @@ realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> E
 realize imports ds (Planned target p _) = do
   let (inlined0, stats0, pinned0) = inlineModuleRetained p smEmpty
   linked0 <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined0)
-  (inlined ** (linked, stats)) <- refineInline 3 target imports pinned0 inlined0 linked0 stats0
+  (inlined ** (linked, stats)) <- refineInline 4 target imports pinned0 inlined0 linked0 stats0
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
     (checkRevision PhPostDefunc imports inlined linked edits)
