@@ -99,7 +99,7 @@ spliceStmt : UOpId -> List UOpId -> List UOpId -> List UOpId
 spliceStmt _ _ [] = []
 spliceStmt target repl (s :: ss) = if s == target then repl ++ ss else s :: spliceStmt target repl ss
 
-isNamedCall : Op -> String -> UOpNode -> Bool; isNamedCall op nm nd = nd.op == op && case directCallee nd of Just cn => cn == nm; _ => False
+isNamedCall : Op -> String -> UOpNode -> Bool; isNamedCall op nm nd = nd.op == op && case directCall nd of Just ct => ct.callee == nm; _ => False
 
 uniqueFnNameSet : CallPermissions -> Nat -> String -> String
 uniqueFnNameSet used bound base = if not (nameOccupied used base) then base else go (S bound) 1 where

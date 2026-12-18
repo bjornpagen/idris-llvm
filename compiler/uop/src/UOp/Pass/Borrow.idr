@@ -471,10 +471,10 @@ runBorrowInference protected boundaries mod layouts = runST (\s => do
     selfRec <- newSTBitSet nFns
     hasNonTail <- newSTBitSet nFns
     forRangeST 0 nFns (\fi => whenJustST !(readSTVec env.fnMetas fi) (\meta =>
-      forEachST meta.fg.nodes (\nd => whenJustST (directCallee nd) (\nm =>
-        whenJustST (smLookup nm env.fnIdByName) (\cfi => do
+      forEachST meta.fg.nodes (\nd => whenJustST (directCall nd) (\ct =>
+        whenJustST (smLookup ct.callee env.fnIdByName) (\cfi => do
           whenST (fi == cfi) (setBitST selfRec fi)
-          whenST (nd.op == OpCall) (setBitST hasNonTail cfi)
+          whenST (ct.kind == DirectCall) (setBitST hasNonTail cfi)
           modifyIdTable adj fi (cfi ::))))))
     sccs <- strongComponentsST adj
     sccOf <- newSTIdTable nFns (the Nat 0)

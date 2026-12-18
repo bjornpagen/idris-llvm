@@ -513,13 +513,37 @@ isImmortalVal nd = case nd.instr of
   InstConst _ => True
   _ => isStaticCell nd
 
-||| Direct and tail transfers have the same callee identity.
 public export
-directCallee : UOpNode -> Maybe String
-directCallee n = case n.instr of
-  InstCall name => Just name
-  InstTailCall name => Just name
-  _ => Nothing
+data CallKind = DirectCall | TailCall
+
+public export
+Eq CallKind where
+  DirectCall == DirectCall = True
+  TailCall   == TailCall   = True
+  _          == _          = False
+
+public export
+Show CallKind where
+  show DirectCall = "call"
+  show TailCall   = "tail_call"
+
+public export
+record CallTarget where
+  constructor MkCallTarget
+  kind   : CallKind
+  callee : String
+
+public export
+Eq CallTarget where
+  a == b = a.kind == b.kind && a.callee == b.callee
+
+||| Direct and tail transfers carry both their transfer kind and callee identity.
+public export
+directCall : UOpNode -> Maybe CallTarget
+directCall n = case n.instr of
+  InstCall name     => Just (MkCallTarget DirectCall name)
+  InstTailCall name => Just (MkCallTarget TailCall name)
+  _                 => Nothing
 
 ||| Arguments are definitions, never executable instructions. The binder supplies
 ||| the region and the position supplies the ordinal.
@@ -1673,20 +1697,6 @@ dominates rgns anc cur = go rgns cur
 -- Independent Complete Structural + Type Arena Verifier
 
 public export
-data CallKind = DirectCall | TailCall
-
-public export
-Eq CallKind where
-  DirectCall == DirectCall = True
-  TailCall   == TailCall   = True
-  _          == _          = False
-
-public export
-Show CallKind where
-  show DirectCall = "call"
-  show TailCall   = "tail_call"
-
-public export
 data ClosureErrorKind
   = ClosUndeclaredLambda
   | ClosUndeclaredApply
@@ -1712,7 +1722,7 @@ data TypeCheckReason
   | TCRInvalidArrayBuild
   | TCRInvalidArrayUpdate
   | TCRSwitchKeyOutOfRange Integer Ty
-  | TCRCallSigMismatch CallKind String
+  | TCRCallSigMismatch CallTarget
   | TCRUnknownCallee String
   | TCRUnscheduledBodyOwner
   | TCRUnprovedVariant Ty Integer UOpId
@@ -1771,7 +1781,7 @@ Eq TypeCheckReason where
   TCRInvalidArrayBuild == TCRInvalidArrayBuild = True
   TCRInvalidArrayUpdate == TCRInvalidArrayUpdate = True
   TCRSwitchKeyOutOfRange k1 t1 == TCRSwitchKeyOutOfRange k2 t2 = k1 == k2 && t1 == t2
-  TCRCallSigMismatch k1 s1 == TCRCallSigMismatch k2 s2 = k1 == k2 && s1 == s2
+  TCRCallSigMismatch t1 == TCRCallSigMismatch t2 = t1 == t2
   TCRUnknownCallee a == TCRUnknownCallee b = a == b
   TCRUnscheduledBodyOwner == TCRUnscheduledBodyOwner = True
   TCRUnprovedVariant t1 c1 u1 == TCRUnprovedVariant t2 c2 u2 = t1 == t2 && c1 == c2 && u1 == u2
@@ -1831,7 +1841,7 @@ Show TypeCheckReason where
   show TCRInvalidArrayBuild = "invalid array_build result or extents"
   show TCRInvalidArrayUpdate = "invalid array_update operands or element"
   show (TCRSwitchKeyOutOfRange k t) = "switch key " ++ show k ++ " outside " ++ show t
-  show (TCRCallSigMismatch k fn) = show k ++ " @" ++ fn ++ " signature mismatch"
+  show (TCRCallSigMismatch ct) = show ct.kind ++ " @" ++ ct.callee ++ " signature mismatch"
   show (TCRUnknownCallee fn) = "unknown callee @" ++ fn
   show TCRUnscheduledBodyOwner = "indexed body has no scheduled owner"
   show (TCRUnprovedVariant t c v) = "constructor " ++ show t ++ "." ++ show c ++ " not established for projection of v" ++ show v
@@ -2386,10 +2396,29 @@ isIsolatedKind RgnLambda     = True
 isIsolatedKind RgnMemo       = True
 isIsolatedKind _             = False
 
+data CalleeKey = MkCalleeKey String
+
+Eq CalleeKey where
+  MkCalleeKey a == MkCalleeKey b = a == b
+
+Ord CalleeKey where
+  compare (MkCalleeKey a) (MkCalleeKey b) = compare a b
+
 -- Reordering or filtering declarations cannot change the target of a call.
-public export
-Callees : Type
-Callees = SM.SortedMap String FnSig
+-- Sealed: only verified module indexing may mint a `Callees` table.
+export
+data Callees : Type where
+  MkCallees : SM.SortedMap CalleeKey FnSig -> Callees
+
+emptyCallees : Callees
+emptyCallees = MkCallees SM.empty
+
+export
+lookupCallee : String -> Callees -> Maybe FnSig
+lookupCallee name (MkCallees tbl) = SM.lookup (MkCalleeKey name) tbl
+
+insertCallee : FnSig -> Callees -> Callees
+insertCallee sig (MkCallees tbl) = MkCallees (SM.insert (MkCalleeKey sig.fnName) sig tbl)
 
 export
 record VerifyIndex where
@@ -2405,7 +2434,7 @@ graphSignature fg = MkFnSig fg.fnName fg.params fg.retTy
 
 export
 signatureAt : VerifyIndex -> String -> Maybe FnSig
-signatureAt ix name = SM.lookup name ix.callees
+signatureAt ix name = lookupCallee name ix.callees
 
 -- Close every declaration against the complete tables. An edge needs
 -- only one lookup even in mutually recursive storage and call families.
@@ -2451,9 +2480,9 @@ buildSums sums =
 buildSigs : (a -> FnSig) -> Callees -> List a -> Either VerifyError Callees
 buildSigs signature acc [] = Right acc
 buildSigs signature acc (d :: rest) =
-  let sig = signature d in case SM.lookup sig.fnName acc of
+  let sig = signature d in case lookupCallee sig.fnName acc of
     Just _ => Left (ErrDuplicateFunction sig.fnName)
-    Nothing => buildSigs signature (SM.insert sig.fnName sig acc) rest
+    Nothing => buildSigs signature (insertCallee sig acc) rest
 
 finishIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv ->
               ById (Ranked (Ranked Ty)) -> Either VerifyError Callees ->
@@ -2471,7 +2500,7 @@ buildIndex : RustRegistry -> List (Nat, List (List Ty)) -> ClosEnv -> (a -> FnSi
              Either VerifyError VerifyIndex
 buildIndex imports sums closures signature decls = case buildSums sums of
   Left err => Left err
-  Right fields => finishIndex imports sums closures fields (buildSigs signature SM.empty decls)
+  Right fields => finishIndex imports sums closures fields (buildSigs signature emptyCallees decls)
 
 ||| No two signatures or sum definitions can shadow one another.
 export
@@ -2511,9 +2540,9 @@ signaturesPreserved (ReplacedBody same rest) = cong2 (::) same (signaturesPreser
                   buildSigs UOp.Arena.graphSignature acc fs =
                     buildSigs Prelude.id acc (map UOp.Arena.graphSignature fs)
 projectedSigs acc [] = Refl
-projectedSigs acc (f :: fs) with (SM.lookup (graphSignature f).fnName acc)
+projectedSigs acc (f :: fs) with (lookupCallee (graphSignature f).fnName acc)
   _ | Just _ = Refl
-  _ | Nothing = projectedSigs (SM.insert f.fnName (graphSignature f) acc) fs
+  _ | Nothing = projectedSigs (insertCallee (graphSignature f) acc) fs
 
 0 sameIndex : (imports : RustRegistry) -> (m : UIRModule) ->
               (r : BodyRevision keep m.fns) ->
@@ -2523,9 +2552,9 @@ sameIndex imports (MkUIRModule name sums cs fs) (Revised rows todo exact)
   _ | Left _ = Refl
   _ | Right table =
     cong (finishIndex imports sums cs table)
-      (trans (projectedSigs SM.empty rows)
-        (trans (cong (buildSigs id SM.empty) (signaturesPreserved exact))
-               (sym (projectedSigs SM.empty fs))))
+      (trans (projectedSigs emptyCallees rows)
+        (trans (cong (buildSigs id emptyCallees) (signaturesPreserved exact))
+               (sym (projectedSigs emptyCallees fs))))
 
 ctorFieldsAt : VerifyIndex -> Nat -> Nat -> Maybe (Ranked Ty)
 ctorFieldsAt ix sid cid = atId sid ix.sumFields >>= atRank cid
@@ -2534,12 +2563,12 @@ export
 checkSignature : UOpId -> FnSig -> List Ty -> Ty -> CallKind -> Either VerifyError ()
 checkSignature uid sig tys ret kind =
   if tys == map Builtin.fst sig.params && ret == sig.retTy then Right ()
-  else Left (ErrTypeMismatch uid (TCRCallSigMismatch kind sig.fnName))
+  else Left (ErrTypeMismatch uid (TCRCallSigMismatch (MkCallTarget kind sig.fnName)))
 
-checkCall : Callees -> UOpId -> String -> List Ty -> Ty -> CallKind -> Either VerifyError ()
-checkCall targets uid nm tys ret kind = case SM.lookup nm targets of
-  Just sig => checkSignature uid sig tys ret kind
-  Nothing => Left (ErrTypeMismatch uid (TCRUnknownCallee nm))
+checkCall : Callees -> UOpId -> CallTarget -> List Ty -> Ty -> Either VerifyError ()
+checkCall targets uid ct tys ret = case lookupCallee ct.callee targets of
+  Just sig => checkSignature uid sig tys ret ct.kind
+  Nothing => Left (ErrTypeMismatch uid (TCRUnknownCallee ct.callee))
 
 public export
 isValueSubRgnKind : RegionKind -> Bool
@@ -3134,9 +3163,9 @@ checkInstruction ph env returns nd tys = do
     InstFrameOp fk n =>
       unless (frameSignature fk n nd.ty tys)
         (Left (ErrTypeMismatch nd.nodeId (TCRInvalidFrameOp fk tys nd.ty)))
-    InstCall nm => checkCall env.index.callees nd.nodeId nm tys nd.ty DirectCall
+    InstCall nm => checkCall env.index.callees nd.nodeId (MkCallTarget DirectCall nm) tys nd.ty
     InstTailCall nm =>
-      checkCall env.index.callees nd.nodeId nm tys returns TailCall
+      checkCall env.index.callees nd.nodeId (MkCallTarget TailCall nm) tys returns
     InstExtCall target => case checkExternal env.index.externals target tys nd.ty of
       Left err => Left (ErrTypeMismatch nd.nodeId (TCRExternal err))
       Right () => case target of

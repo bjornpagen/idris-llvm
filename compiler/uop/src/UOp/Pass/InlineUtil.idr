@@ -157,7 +157,7 @@ guardNotBlockOp = Refl
 
 public export
 isCallNode : UOpNode -> Bool
-isCallNode = isJust . directCallee
+isCallNode = isJust . directCall
 
 public export
 retargetCall : UOpNode -> String -> List UOpId -> UOpNode

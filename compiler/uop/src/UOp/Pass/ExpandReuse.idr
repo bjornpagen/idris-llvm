@@ -755,7 +755,7 @@ record Ledger where
   creditLayouts : LayoutTable
   payload : UOpNode -> UOpId -> Bool
   known : SM.SortedMap UOpId KnownTag
-  signatures : SM.SortedMap String FnSig
+  signatures : Callees
   frames : FrameRights
 
 Own : Type -> Type
@@ -811,7 +811,7 @@ transfer l b modes n = do
     spend (s, xs) u _ = do s' <- debit l s u; Right (s', xs)
 
 callModes : Ledger -> UOpId -> String -> Own OperandModes
-callModes l u nm = case SM.lookup nm l.signatures of
+callModes l u nm = case lookupCallee nm l.signatures of
   Just sig => Right (BySignature sig.params)
   Nothing => Left (ErrUnverifiedCredit u (CFUnknownCallee nm))
 
@@ -1132,7 +1132,7 @@ verifyTransfers l = traverse_ incoming
       InstJump bid => case denseLookup bid l.blocks of
         Nothing => Left (ErrBranchOwnershipMismatch bid n.src [])
         Just target => transfer n (ByArguments target.args)
-      InstTailCall name => case SM.lookup name l.signatures of
+      InstTailCall name => case lookupCallee name l.signatures of
         Nothing => Left (ErrUseAfterConsume n.nodeId)
         Just sig => transfer n (BySignature sig.params)
       _ => Right ()

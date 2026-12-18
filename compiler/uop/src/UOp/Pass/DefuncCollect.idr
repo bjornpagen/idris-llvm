@@ -299,7 +299,7 @@ resolveFn consumers makers families environments (i, fg) =
     pure (Right (withGraphNodes nodes fg))
   where
     relevant : UOpNode -> Bool
-    relevant n = n.op == OpApply || isJust (directCallee n >>= \f => SM.lookup f consumers)
+    relevant n = n.op == OpApply || isJust (directCall n >>= \ct => SM.lookup ct.callee consumers)
 
     enter : SM.SortedMap UOpId Environment -> STTable s Definition -> Nat -> UOpNode ->
             UOpId -> List UOpId -> Application -> ST s (Maybe UOpNode)
@@ -326,8 +326,8 @@ resolveFn consumers makers families environments (i, fg) =
           Nothing <- enter ready defs depth nd u args (ForceAt cid []) | Just hit => pure (Right hit)
           insertST families cid ({ calls $= S } row)
           pure (Right (rewriteApplyToCall row.family.dispatchName nd))
-        _ => case (directCallee nd, nd.src) of
-          (Just callee, u :: args) => case SM.lookup callee consumers of
+        _ => case (directCall nd, nd.src) of
+          (Just ct, u :: args) => case SM.lookup ct.callee consumers of
             Just entry => map (Right . fromMaybe nd) (enter ready defs depth nd u args entry)
             Nothing => pure (Right nd)
           _ => pure (Right nd)

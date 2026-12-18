@@ -179,8 +179,8 @@ buildFastWorker source m fastNm fastMap = do
       slowRetNode = (mkTermNode slowRetId rSlow [slowCallId] InstReturn).node
       oneNode = (mkPureNode oneId (TInt W32 Unsigned) rBody [] (InstConst (CBits W32 Unsigned 1))).node
       decNode = (mkPureNode decId (TInt W32 Unsigned) rBody [bId, oneId] (InstAlu AluSub)).node
-      usesDec = any (\nd => case directCallee nd of
-        Just nm => isJust (smLookup nm fastMap)
+      usesDec = any (\nd => case directCall nd of
+        Just ct => isJust (smLookup ct.callee fastMap)
         Nothing => False) source.nodes
       goNodes : Nat -> List UOpNode -> List UOpNode -> SM.SortedMap UOpId UOpId ->
                 (List UOpNode, SM.SortedMap UOpId UOpId)
@@ -423,8 +423,8 @@ rewriteFrReturnsST sccId selfMem memMap frFg0 = do
 -- any predecessor can copy it. Calls in one spine run last-to-first in the
 -- planner: a split preserves the IDs of all preceding statements.
 inCycle : StrMap SccMember -> UOpNode -> Bool
-inCycle members n = case directCallee n of
-  Just fn => isJust (smLookup fn members)
+inCycle members n = case directCall n of
+  Just ct => isJust (smLookup ct.callee members)
   Nothing => False
 
 splitOrderST : StrMap SccMember -> FnGraph -> ST s (List UOpId)

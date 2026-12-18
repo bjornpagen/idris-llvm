@@ -293,7 +293,7 @@ writer m lowered puts args expected = do
   source <- either (Left . show) Right (admitSource noImports (LibraryImage []) m.entryName m)
   let (out, stats) = lowerStringWritersWithStats m
   wrapper <- checkedEntry out
-  let [callee] = mapMaybe directCallee wrapper.nodes
+  let [callee] = map (.callee) (mapMaybe directCall wrapper.nodes)
     | _ => Left ("expected a single writer call in @" ++ m.entryName)
   worker <- findFn callee out
   value <- eval out wrapper args emptyHeap

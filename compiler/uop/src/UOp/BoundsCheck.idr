@@ -112,7 +112,7 @@ coreBudgets =
   , MkFileBudget "compiler/uop/src/UOp/Module.idr"        1   0  0 0
   , MkFileBudget "compiler/uop/src/UOp/Op.idr"           18  13  0 0
   , MkFileBudget "compiler/uop/src/UOp/Typed.idr"         3  25  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Arena.idr"        20 107  2 2
+  , MkFileBudget "compiler/uop/src/UOp/Arena.idr"        19 107  0 2
   , MkFileBudget "compiler/uop/src/UOp/Wire.idr"          2  17  0 0
   , MkFileBudget "compiler/uop/src/UOp/Codec.idr"        10   2  0 0
   , MkFileBudget "compiler/uop/src/UOp/Eval.idr"          5  60  0 0

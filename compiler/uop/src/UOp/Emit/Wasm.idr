@@ -439,8 +439,8 @@ boundary ctx attrs ops ds =
     branch i = ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @__idris_invoke_" ++ i ++ "()", "ret i32 %r" ++ i]
 
 export
-emitWasmChecked : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either WasmError String
-emitWasmChecked m layouts opts contract = do
+emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either WasmError String
+emitWasm m layouts opts contract = do
   (ops, defs) <- either (Left . ErrWasmContract) Right (decodeRelease contract)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns
   runST (\s => do
@@ -456,7 +456,3 @@ emitWasmChecked m layouts opts contract = do
       attrs <- internAttrGroup ctx (targetFnAttrs opts False False)
       addGlobal ctx (boundary ctx attrs entries ds)
       Right <$> renderModuleST ctx)
-
-export
-emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either String String
-emitWasm m layouts opts contract = either (Left . show) Right (emitWasmChecked m layouts opts contract)

@@ -48,8 +48,8 @@ record Worker where
   name : String
 
 public export
-directCall : UOpNode -> Worker -> List Argument -> UOpNode
-directCall n w args = retargetCall n w.name (actuals args)
+callWorker : UOpNode -> Worker -> List Argument -> UOpNode
+callWorker n w args = retargetCall n w.name (actuals args)
 
 -- Keep each unchanged mode and slot attached to the corresponding formal.
 -- Opening a borrowed shell does not transfer ownership of its fields.
@@ -88,8 +88,8 @@ specializeST sums w f args = do
   Just slots <- pure (bindFormals f.root (definitionCapacity f) root.args args)
     | Nothing => pure Nothing
   let expand = \u => fromMaybe [u] (lookupAssoc u slots.expanded)
-      change = \n => case directCallee n of
-        Just name => if name == f.fnName
+      change = \n => case directCall n of
+        Just ct => if ct.callee == f.fnName
                             then retargetCall n w.name (concatMap expand n.src)
                             else n
         _ => n

@@ -54,10 +54,10 @@ public export
 record TypedModule (ph : Phase)
                    (0 bodyOf : TypeEnv -> List FnSig -> ClosEnv -> Phase -> FnSig -> Type) where
   constructor MkTypedModule
-  tenv       : TypeEnv
-  cenv       : ClosEnv
-  sigs       : List FnSig
-  0 closOk   : (allowedInPhase ph OpLambda || isNil cenv) = True
-  entrySig   : FnSig
-  entry      : FnVar sigs entrySig
-  bodies     : All (bodyOf tenv sigs cenv ph) sigs
+  modTypes    : TypeEnv
+  modClosures : ClosEnv
+  modSigs     : List FnSig
+  0 closOk    : (allowedInPhase ph OpLambda || isNil modClosures) = True
+  entrySig    : FnSig
+  entry       : FnVar modSigs entrySig
+  bodies      : All (bodyOf modTypes modSigs modClosures ph) modSigs

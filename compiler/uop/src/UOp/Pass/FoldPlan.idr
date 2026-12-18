@@ -69,7 +69,8 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
   where
     reader : UOpNode -> Maybe (UOpNode, UOpId, String, FoldSpec)
     reader read = do
-      foldName <- directCallee read
+      ct <- directCall read
+      let foldName = ct.callee
       [u] <- pure read.src | _ => Nothing
       spec <- SM.lookup foldName sources.folds
       pure (read, u, foldName, spec)
@@ -139,8 +140,8 @@ select sources req plan =
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do
   let (next, Just w) = select sources req plan | (next, Nothing) => pure next
-      retire = foldl (\acc, nm => SM.insert nm Nothing acc) next.projected
-                     (mapMaybe directCallee [req.create])
+      retire = foldl (\acc, ct => SM.insert ct.callee Nothing acc) next.projected
+                     (mapMaybe directCall [req.create])
   _ <- setBitST edits.removed req.create.nodeId
   _ <- replaceCall edits (retargetCall req.observe w req.args)
   pure ({ projected := retire } next)

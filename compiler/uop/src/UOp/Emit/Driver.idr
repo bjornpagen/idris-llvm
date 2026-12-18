@@ -746,9 +746,9 @@ verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
                   case k.instr of
                     InstConst (CBits W32 Unsigned raw) => pure (maskBits W32 raw == 1)
                     _ => pure False
-          forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+          forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
             Nothing => pure ()
-            Just nm => whenJustST (smLookup nm slots) (\(v, ty) => whenST !(testBitST inside v) $ do
+            Just ct => whenJustST (smLookup ct.callee slots) (\(v, ty) => whenST !(testBitST inside v) $ do
               inSlow <- testBitST slowRgns nd.home
               ifST inSlow (writeSTRef okRef False) $ do
                 Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
@@ -773,9 +773,9 @@ verifyBoundedCycleST fnVec fnCount slots tailCC callersOf part inside = do
         ifST (u >= fnCount) (writeSTRef okRef False) $ do
           Just callerFg <- readSTVec fnVec u | Nothing => writeSTRef okRef False
           cns <- loadNodeTblST callerFg.nodes
-          forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+          forEachST callerFg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
             Nothing => pure ()
-            Just nm => case smLookup nm slots of
+            Just ct => case smLookup ct.callee slots of
               Just (target, _) => whenST (target == v) $ do
                 Just arg <- pure (last' nd.src) | Nothing => writeSTRef okRef False
                 Just cNd <- lookupST cns arg | Nothing => writeSTRef okRef False

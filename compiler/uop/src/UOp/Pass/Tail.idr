@@ -445,7 +445,7 @@ closeFold : AccumOp -> ConstVal -> FnGraph -> Maybe FnGraph
 closeFold wanted seed g = do
   _ <- guard (constTy seed == g.retTy && all (\r => elem r.kind [RgnFnBody, RgnSwitchArm]) g.regions)
   (op, result) <- runST (\s => lowerAccumInFnST {s} (ObservedBase seed) g)
-  _ <- guard (wanted == op && all (\n => directCallee n /= Just g.fnName) result.nodes)
+  _ <- guard (wanted == op && all (\n => maybe True (\ct => ct.callee /= g.fnName) (directCall n)) result.nodes)
   pure result
 
 -- 2b. Boolean associative/commutative foldr loops (`BoolOr` / `BoolAnd`)
@@ -517,15 +517,15 @@ computeTotalPureFnsST mod multi fnIds nFns = do
           _ => not (isPureReadNode nd)) fg.nodes
     unlessST bad $ do
       okRef <- newSTRef True
-      forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCallee nd of
+      forEachST fg.nodes (\nd => whenST !(readSTRef okRef) $ case directCall nd of
         Nothing => pure ()
-        Just nm => case smLookup nm fnIds of
+        Just ct => case smLookup ct.callee fnIds of
           Just ci => whenST (ci /= i) (modifyIdTable callDeps i (ci ::))
           Nothing => writeSTRef okRef False)
       whenST !(readSTRef okRef) $ do
         inM <- testBitST multi i
         unlessST (inM || any (\r => r.kind == RgnLoop) fg.regions) $ do
-          let selfNodes = filter (\nd => directCallee nd == Just fg.fnName) fg.nodes
+          let selfNodes = filter (\nd => maybe False (\ct => ct.callee == fg.fnName) (directCall nd)) fg.nodes
           ifST (null selfNodes) (setBitST totalBS i) $
             whenJustST (fastRootRegion fg) (\root => do
               ns <- loadNodeTblST fg.nodes

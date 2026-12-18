@@ -811,7 +811,7 @@ newSharedModMeta uir lays opts = do
         tainted <- testBitST taintedGroups grp
         armTags <- ifST (any (\nd => nd.op == OpFrameOp) fg.nodes)
                      (buildArmTagMapST fg) (newSTNatMap 1)
-        forEachST fg.nodes (\nd => whenJustST (directCallee nd) (\calleeNm => do
+        forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct => let calleeNm = ct.callee in do
           let walkArgs : Nat -> List UOpId -> ST s ()
               walkArgs _ [] = pure ()
               walkArgs k (u :: us) = do

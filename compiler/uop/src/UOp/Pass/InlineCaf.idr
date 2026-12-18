@@ -246,9 +246,9 @@ memoizePureCafs mod =
          tableCalls <- newSTRef (the (List (Nat, UOpId)) [])
          forEachST fg.nodes (\nd =>
            whenST (isCallNode nd) (
-             case directCallee nd of
-               Just nm =>
-                 whenJustST (smLookup nm fnNameMap) (\ci => do
+             case directCall nd of
+               Just ct =>
+                 whenJustST (smLookup ct.callee fnNameMap) (\ci => do
                    _ <- pushSTVec tgtsVec ci
                    modifySTArrayNat callSites ci S
                    whenST (isNil nd.src) $ do

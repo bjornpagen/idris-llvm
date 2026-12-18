@@ -712,8 +712,8 @@ usesOf names uses callers f = do
     pure (S k)) root.first root.args
   forEachST f.nodes $ \n => do
     let dst = do
-          callee <- directCallee n
-          target <- smLookup callee names
+          ct <- directCall n
+          target <- smLookup ct.callee names
           if length n.src == target.arity then Just target.first else Nothing
     _ <- foldListST (\pos, u => do
       Just k <- lookupNatMap ids u | Nothing => pure (map S pos)
@@ -762,9 +762,9 @@ prepareCalls demands =
           maybe r (\xs => { args := xs } r) (select masks f.fnName r.args)
         strip : UOpNode -> UOpNode
         strip n = fromMaybe n $ do
-          name <- directCallee n
-          xs <- select masks name n.src
-          pure (retargetCall n name xs)
+          ct <- directCall n
+          xs <- select masks ct.callee n.src
+          pure (retargetCall n ct.callee xs)
 
 public export
 eliminateDeadParams : UIRModule -> UIRModule
@@ -1801,9 +1801,9 @@ sameInputs earlier current f g result =
   result.fnName == f.fnName && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
   where
     same : UOpNode -> UOpNode -> Bool
-    same x y = case directCallee x of
-      Just name => case calleeArgs name earlier of
-        Just ps => maybe False (sameArgumentSpecs ps) (calleeArgs name current)
+    same x y = case directCall x of
+      Just ct => case calleeArgs ct.callee earlier of
+        Just ps => maybe False (sameArgumentSpecs ps) (calleeArgs ct.callee current)
         Nothing => False
       Nothing => case (x.instr, y.instr) of
         (InstConst (CBits _ _ a), InstConst (CBits _ _ b)) => a == b

@@ -158,7 +158,7 @@ consumer st i f = do
 
     recordUses : (Nat, SM.SortedMap UOpId Use) -> UOpNode -> (Nat, SM.SortedMap UOpId Use)
     recordUses (count, uses) nd =
-      let self = directCallee nd == Just f.fnName
+      let self = maybe False (\ct => ct.callee == f.fnName) (directCall nd)
           go : Nat -> SM.SortedMap UOpId Use -> List UOpId -> SM.SortedMap UOpId Use
           go _ acc [] = acc
           go k acc (v :: vs) =
@@ -177,8 +177,8 @@ consumer st i f = do
 
 consumerAt : Planner s -> UOpNode -> ST s (Maybe Consumer)
 consumerAt st n = do
-  Just name <- pure (directCallee n) | _ => pure Nothing
-  Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
+  Just ct <- pure (directCall n) | _ => pure Nothing
+  Just (i, f) <- pure (SM.lookup ct.callee st.originals) | Nothing => pure Nothing
   cached <- lookupST st.consumers i
   case cached of
     Just found => pure found
@@ -192,7 +192,8 @@ consumerAt st n = do
 -- Do not expose a captured owner to a unique call across this boundary.
 observesParts : Planner s -> Slot -> Nat -> List UOpId -> (UOpNode, Nat) -> ST s Bool
 observesParts st slot cid fields (site, k) = do
-  Just name <- pure (directCallee site) | _ => pure False
+  Just ct <- pure (directCall site) | _ => pure False
+  let name = ct.callee
   Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure False
   True <- pure (privateBoundary st.demands name) | False => pure False
   Just h <- (lookupST st.heads i >>= \case
@@ -217,8 +218,8 @@ observesParts st slot cid fields (site, k) = do
   pure (null plan.substitutions || all (respectsOwners plan) plan.armNodes)
   where
     respectsOwners : PeelPlan -> UOpNode -> Bool
-    respectsOwners plan n = case directCallee n of
-      Just nm => case SM.lookup nm st.originals of
+    respectsOwners plan n = case directCall n of
+      Just ct => case SM.lookup ct.callee st.originals of
         Nothing => False
         Just (_, target) =>
           let exposed = \t, u => (case t of TSum _ => True; _ => slot.mode == Borrow) &&
@@ -398,7 +399,7 @@ visit st scope edits site cal previous = do
     args <- mapListST (argument st scope) (zip cal.slots site.src)
     let direct = whenST (any (isJust . shape) args) (do
            Just w <- request st cal args | Nothing => pure ()
-           replaceCall edits (directCall site w args))
+           replaceCall edits (callWorker site w args))
     case previous of
       [] => direct
       p :: rest => do

@@ -12,7 +12,6 @@ import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout

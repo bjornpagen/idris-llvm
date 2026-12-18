@@ -103,8 +103,8 @@ conservativeDce fg =
 -- Each occurrence contributes a call, including tail calls in nested regions.
 targetsST : StrMap Nat -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
 targetsST names nds visit =
-  forEachST nds (\nd => case directCallee nd of
-    Just nm => whenJustST (smLookup nm names) visit
+  forEachST nds (\nd => case directCall nd of
+    Just ct => whenJustST (smLookup ct.callee names) visit
     _ => pure ())
 
 incCallCountST : STInlineEnv s -> Nat -> ST s ()
@@ -207,8 +207,8 @@ export
 findCalleeTargetST : STInlineEnv s -> Nat -> UOpNode -> Ty ->
                      ST s (Maybe (Nat, FnGraph, FnInlineInfo, Maybe UOpId))
 findCalleeTargetST env callerIdx nd expRet = do
-  Just nm <- pure (directCallee nd) | Nothing => pure Nothing
-  Just ci <- pure (smLookup nm env.fnByName) | Nothing => pure Nothing
+  Just ct <- pure (directCall nd) | Nothing => pure Nothing
+  Just ci <- pure (smLookup ct.callee env.fnByName) | Nothing => pure Nothing
   False <- pure (ci == callerIdx) | True => pure Nothing
   False <- testBitST env.fixed ci | True => pure Nothing
   Just f <- lookupST env.fnsTbl ci | Nothing => pure Nothing

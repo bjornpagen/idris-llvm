@@ -22,7 +22,6 @@ import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Wasm
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Pass.Layout
 import UOp.Pass.Pipeline
@@ -309,7 +308,7 @@ emitProgram cli (MkBuildInputs tp imports bindings) product planned = do
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
           Right ir <- pure (emitWasm mod layouts emitOpts contract)
-            | Left err => failExit err
+            | Left err => failExit (show err)
           pure [MkEmittedShard 0 ir]
         ProgramImage => either failExit (pure . units) (emitLlvmShards
                           (emissionModule planned) (emissionLayouts planned) emitOpts plan)

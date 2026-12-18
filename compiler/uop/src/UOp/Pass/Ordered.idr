@@ -305,7 +305,8 @@ splitCalls (Just p) m f = case mapMaybe candidate f.nodes of
   where
     candidate : UOpNode -> Maybe (UOpNode, String, UOpId)
     candidate n = do
-      name <- directCallee n
+      ct <- directCall n
+      let name = ct.callee
       _ <- smLookup name p.templates
       _ :: y :: _ <- pure n.src | _ => Nothing
       pure (n, name, y)

@@ -316,8 +316,8 @@ record BodyIndex (0 s : Type) where
   nextRegion : STRef s Nat
 
 account : BodyIndex s -> UOpNode -> (Nat -> Nat) -> ST s ()
-account ix n f = whenJustST (directCallee n) (\name =>
-  modifySTRef ix.calls (\m => smInsert name (f (fromMaybe 0 (smLookup name m))) m))
+account ix n f = whenJustST (directCall n) (\ct =>
+  modifySTRef ix.calls (\m => smInsert ct.callee (f (fromMaybe 0 (smLookup ct.callee m))) m))
 
 indexSources : BodyIndex s -> Nat -> UOpNode -> ST s ()
 indexSources ix offset n = do

@@ -161,7 +161,7 @@ workerHead _ _ = False
 -- Frame dispatch can change a worker's result, but never its destination pair.
 workerTarget : Body -> String -> Maybe Ty
 workerTarget b name = do
-  sig <- SM.lookup name b.callees
+  sig <- lookupCallee name b.callees
   r :: h :: _ <- pure sig.params | _ => Nothing
   guard (workerHead r h && (isJust b.handoff || fst r == sig.retTy))
   pure (fst r)
