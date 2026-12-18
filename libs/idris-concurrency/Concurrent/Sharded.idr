@@ -48,7 +48,8 @@ at _ op state = op state
 
 private
 applyWord : Bits32 -> Bits64 -> Bits64 -> Bits64 -> Bits64
-applyWord address factor delta state = at address (\x => x * factor + delta) state
+applyWord address factor delta state =
+  at address (\x => prim__add_Bits64 (prim__mul_Bits64 x factor) delta) state
 
 -- The largest unsigned index is outside every representable grant.
 -- A wider natural cannot silently wrap onto an unrelated service.

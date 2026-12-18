@@ -516,7 +516,7 @@ usageText =
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
-  ++ "  --shards=<auto|1>             Admit native workers or specialize to one shard\n"
+  ++ "  --shards=1                    Run explicit requests on the owner alone\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
@@ -630,7 +630,6 @@ parseCli args = go args emptyRawCli
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
     go ("--shards=1" :: rest) r            = go rest ({ placement := SingleShard } r)
-    go ("--shards=auto" :: rest) r         = go rest ({ placement := AdmittedShards } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
@@ -1053,7 +1052,6 @@ orderedRootsST tp rows jobs = do
         let area = incomingArea tp CCC body.retTy [(selector.ty, ()), (body.retTy, ())]
         pushSTVec rows [Calls (scanName abi.mapId) area []]
       OnList _ _ _ _ ByValue => pure abi.workerId
-      OnOrdinal {} => pure abi.workerId
       OnHome _ => pure abi.workerId
     pure (dest, RetainFrame)) jobs
   _ <- replaceSTVec rows pull [Calls pullName 0 targets]
@@ -1076,7 +1074,7 @@ planStack {lays} tp checked m plan = runST (\s => do
     let incoming = incomingArea tp (if tail then CCTail else CCC) f.retTy f.params
     _ <- pushSTVec rows [Calls f.fnName incoming []]
     pure ())
-  orderedRootsST tp rows (filter launches jobs)
+  orderedRootsST tp rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if tp.arch == ArchWasm64 || tp.hw.backend == BackendPTX || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
@@ -1094,25 +1092,17 @@ planStack {lays} tp checked m plan = runST (\s => do
   forEachST jobs $ \abi => do
     -- Admission returns before the wrapper pulls work. Charge its
     -- scalar argument area on this edge, independently of worker depth.
-    whenJustST (launchFor abi.invocation) $ \launch => do
-      let word = TInt W64 Unsigned
-          area = incomingArea tp CCC word (replicate (launchWords launch) (word, ()))
-      admission <- pushSTVec rows [Calls ("idris_rt_" ++ launchName launch) area []]
-      connect g abi.mapId admission RetainFrame
-      connect g abi.mapId n RetainFrame
+    let launch = launchFor abi.invocation
+        word = TInt W64 Unsigned
+        area = incomingArea tp CCC word (replicate (launchWords launch) (word, ()))
+    admission <- pushSTVec rows [Calls ("idris_rt_" ++ launchName launch) area []]
+    connect g abi.mapId admission RetainFrame
+    connect g abi.mapId n RetainFrame
     let release = \mode, ty => whenST (mode /= Borrow) (dropValue g abi.mapId ty)
     case abi.invocation of
       OnHome env => release env abi.captures
       OnList src _ env xs _ => do
         release xs (TSum src.sid)
-        whenJustST env (\mode => release mode abi.captures)
-      OnOrdinal _ src env lo limit xs => do
-        -- The cursor and the singleton arm call the kernel directly.
-        -- Each visit returns to the same frame before the next one.
-        connect g abi.mapId abi.workerId RetainFrame
-        release xs (TSum src.sid)
-        release lo TBig
-        whenJustST limit (\mode => release mode TBig)
         whenJustST env (\mode => release mode abi.captures)
   position <- newSTRef (the Nat 0)
   forEachST m.fns (\f => do

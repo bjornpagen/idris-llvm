@@ -32,7 +32,7 @@ data Field = Empty | Bit | Word Width | Real64 | Text | Bytes | Composite Nat Wi
 -- Keep each payload paired with its physical offset through emission.
 record Arm where
   constructor MkArm
-  offset : Nat
+  slot : FieldSlot
   payload : Field
 
 data Reply = Direct Field | Fallible Arm Arm
@@ -101,7 +101,7 @@ replyOf tbl entry ok (Just err) = do
   [success] <- pure (ctorFields r) | _ => refuse entry.fnName mismatch
   left <- checkField tbl entry.fnName err failure.ty
   right <- checkField tbl entry.fnName ok success.ty
-  pure (Fallible (MkArm failure.byteOffset left) (MkArm success.byteOffset right))
+  pure (Fallible (MkArm failure left) (MkArm success right))
 
 record Exported where
   constructor MkExported
@@ -212,9 +212,13 @@ ctorSpec tbl si (cl, shapes) = do
   let fn = shapeRef si.sumId ++ "_" ++ show cl.ctorId
   True <- pure (length shapes == length (ctorFields cl)) | False => refuse fn "constructor arity mismatch"
   slots <- traverse (slotSpec tbl fn cl) (zip [0 .. length shapes] shapes)
-  let fields = array fn "%idris_slot" (map fst slots)
+  -- A product of Units has no bytes on the wire and no base address.
+  let stored = case cl.repr of
+        CRAtomZero _ => []
+        _ => map fst slots
+      fields = array fn "%idris_slot" stored
       ctor = "%idris_ctor { i64 " ++ show (ctorTotalBytes cl) ++ ", i64 " ++
-             show (length shapes) ++ ", ptr " ++ fn ++ " }"
+             show (length stored) ++ ", ptr " ++ fn ++ " }"
   pure (fields, ctor, map snd slots)
 
 sumSpec : LayoutTable -> List WireDef -> Nat -> WireShape -> Either String (String, List Field)
@@ -283,10 +287,10 @@ argument i ty =
              , v ++ " = " ++ op ++ " i64 " ++ v ++ ".raw to " ++ fieldTy ty ]
   in (lines, case ty of Empty => "i8 0"; _ => fieldTy ty ++ " " ++ v)
 
-answer : String -> Field -> List String
-answer value ty =
-  let status = value ++ ".status"
-      bits = value ++ ".bits"
+answer : String -> String -> Field -> List String
+answer name value ty =
+  let status = name ++ ".status"
+      bits = name ++ ".bits"
       reply = \v, n => status ++ " = call i32 @idris_wasm_reply(i64 " ++ v ++ ", i32 " ++ show (the Nat n) ++ ")"
       widen = \n => [bits ++ " = zext " ++ fieldTy ty ++ " " ++ value ++ " to i64", reply bits n]
   in case ty of
@@ -303,17 +307,17 @@ answer value ty =
             , status ++ " = call i32 @idris_wasm_write_variant(ptr " ++ shapeRef sid ++ ", i64 " ++ bits ++ ")" ]
 
 arm : String -> Arm -> List String
-arm name (MkArm _ Empty) = (name ++ ".arm:") :: answer ("%" ++ name) Empty
 arm name a =
   let x = "%" ++ name
-  in [ name ++ ".arm:"
-     , x ++ ".field = getelementptr i8, ptr %value, i32 " ++ show a.offset
-     , x ++ " = load " ++ fieldTy a.payload ++ ", ptr " ++ x ++ ".field, align 1, !invariant.group !0"
-     ] ++ answer x a.payload
+  in (name ++ ".arm:") :: (case a.slot.byteSize of
+       Z => answer x "0" a.payload
+       S _ => [ x ++ ".field = getelementptr i8, ptr %value, i32 " ++ show a.slot.byteOffset
+              , x ++ " = load " ++ fieldTy a.payload ++ ", ptr " ++ x ++ ".field, align 1, !invariant.group !0"
+              ] ++ answer x x a.payload)
 
 respond : String -> String -> Reply -> List String
 respond cc call (Direct ty) =
-  ("%value = call " ++ cc ++ fieldTy ty ++ call) :: answer "%value" ty ++ ["ret i32 %value.status"]
+  ("%value = call " ++ cc ++ fieldTy ty ++ call) :: answer "%value" "%value" ty ++ ["ret i32 %value.status"]
 respond cc call (Fallible l r) =
   [ "%value = call " ++ cc ++ "ptr" ++ call
   , "%tag.ptr = getelementptr i8, ptr %value, i32 4"

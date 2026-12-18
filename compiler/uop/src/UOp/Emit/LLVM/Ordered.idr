@@ -63,15 +63,10 @@ readItem ctx abi src xs =
 emitRow : EmitCtx s -> WorkerABI -> FnEmitSig -> Maybe LlvmVal -> Spine -> LlvmVal -> ST s LlvmVal
 emitRow ctx abi sig env src xs = do
   x <- readItem ctx abi src xs
-  args <- mapListST (supply x) abi.operands
+  let args = case env of
+        Just e => [e, x]
+        Nothing => [x]
   emitCallRef ctx sig.cc sig.retTy sig.globalRef args
-  where
-    supply : LlvmVal -> RowOperand -> ST s LlvmVal
-    supply x RowItem = pure x
-    supply _ RowCapture = case env of
-      Just e => pure e
-      Nothing => failEmitVal ctx "missing traversal capture"
-    supply _ (RowConstant n) = emitConst ctx n
 
 -- Reservation creates the whole result spine before publishing any work.
 -- This leaf exclusively initializes the cells paired with its input interval.
@@ -108,68 +103,6 @@ emitInterval ctx piece done abi sig env src dst produce = do
   more <- emitICmp ctx "ne" rest stop
   emitCondBr ctx more loop done
 
--- Direct retirement keeps the rejection word in the loop. Empty
--- input and the first rejection share the exit, distinguished by
--- the nil comparison that dominates both incoming edges.
-walkSpine : EmitCtx s -> WorkerABI -> FnEmitSig -> Maybe LlvmVal ->
-            Spine -> LlvmVal -> LlvmVal -> ST s LlvmVal
-walkSpine ctx abi sig env src input nil = do
-  entry <- getInsertBlock ctx
-  loop <- mkBB ctx "walk"
-  visit <- mkBB ctx "visit"
-  stop <- mkBB ctx "finish"
-  emitBr ctx loop
-  setInsertPoint ctx loop
-  (p, xs) <- createPhi ctx lPtr "xs"
-  (q, word) <- createPhi ctx lI64 "hit"
-  addPhiIncoming ctx p input entry
-  addPhiIncoming ctx q (ci64 1) entry
-  empty <- emitICmp ctx "eq" xs nil
-  emitCondBr ctx empty stop visit
-  setInsertPoint ctx visit
-  ok <- emitRow ctx abi sig env src xs
-  rest <- loadInv ctx lPtr xs src.link.byteOffset 8
-  next <- emitBinOp ctx "add" word (ci64 2)
-  back <- getInsertBlock ctx
-  addPhiIncoming ctx p rest back
-  addPhiIncoming ctx q next back
-  emitCondBr ctx ok loop stop
-  setInsertPoint ctx stop
-  end <- emitCastInst ctx "zext" empty lI64
-  emitBinOp ctx "add" word end
-
--- Claimed pieces are nonempty. The iterator supplies both the first
--- physical cell and its zero-based position. Publish once, either the
--- first rejected position plus one or the common end plus one.
-emitOrdinal : EmitCtx s -> LlvmVal -> BlockId -> WorkerABI -> FnEmitSig ->
-              Maybe LlvmVal -> Spine -> ST s ()
-emitOrdinal ctx piece done abi sig env src = do
-  lo <- loadAt ctx lI64 piece (pieceOffset FirstCell) 8
-  hi <- loadAt ctx lI64 piece (pieceOffset StopCell) 8
-  first <- loadAt ctx lPtr piece (pieceOffset OrdinalCell) 8
-  success <- loadAt ctx lI64 piece (pieceOffset OrdinalSuccess) 8
-  entry <- getInsertBlock ctx
-  loop <- mkBB ctx "ordinal.loop"
-  publish <- mkBB ctx "retire"
-  emitBr ctx loop
-  setInsertPoint ctx loop
-  (p, xs) <- createPhi ctx lPtr "xs"
-  (q, i) <- createPhi ctx lI64 "position"
-  addPhiIncoming ctx p first entry
-  addPhiIncoming ctx q lo entry
-  rest <- loadInv ctx lPtr xs src.link.byteOffset 8
-  ok <- emitRow ctx abi sig env src xs
-  next <- emitBinOp ctx "add" i (ci64 1)
-  addPhiIncoming ctx p rest loop
-  addPhiIncoming ctx q next loop
-  more <- emitICmp ctx "ult" next hi
-  again <- emitBinOp ctx "and" ok more
-  emitCondBr ctx again loop publish
-  setInsertPoint ctx publish
-  word <- emitSelect ctx ok success next
-  storeAt ctx word piece (pieceOffset HeadLink) 8
-  emitBr ctx done
-
 emitPiece : (ctx : EmitCtx s) -> LlvmVal -> BlockId -> OrderedJob ctx.mod.uir ctx.mod.layouts (Route ctx.mod.uir ctx.mod.layouts) -> ST s ()
 emitPiece ctx piece done job = do
   let abi = workerABI job
@@ -184,9 +117,6 @@ emitPiece ctx piece done job = do
     OnList src dst mode _ produce => do
       env <- readEnv mode
       emitInterval ctx piece done abi sig env src dst produce
-    OnOrdinal _ src mode _ _ _ => do
-      env <- readEnv mode
-      emitOrdinal ctx piece done abi sig env src
     OnHome _ => do
       env <- loadEnv
       state <- loadAt ctx lI64 piece (pieceOffset FirstCell) 8
@@ -209,7 +139,7 @@ dispatch ctx runner = do
   family <- loadAt ctx lI32 piece (pieceOffset FamilyId) 4
   labels <- mapListST (\job => do
     bb <- mkBB ctx "family"
-    pure (job, bb)) (filter (launches . workerABI) (workers ctx.mod.dispatch))
+    pure (job, bb)) (workers ctx.mod.dispatch)
   emitSwitch ctx family bad (map (\(job, bb) => (ci32 (workerABI job).mapId, bb)) labels)
   setInsertPoint ctx bad
   fail <- declRt ctx.mod "idris_rt_panic" lVoid [] EffDefault True True False
@@ -224,7 +154,7 @@ dispatch ctx runner = do
 export
 emitOrderedDomain : ModCtx s -> ST s ()
 emitOrderedDomain mod =
- let jobs = filter (launches . workerABI) (workers mod.dispatch) in
+ let jobs = workers mod.dispatch in
  unlessST (null jobs) $ do
   addGlobal mod "@__idris_domain = internal global ptr null, align 8"
   forEachST jobs (emitScan mod)
@@ -244,7 +174,7 @@ emitOrderedDomain mod =
 
 export
 closeOrderedDomain : EmitCtx s -> ST s ()
-closeOrderedDomain ctx = whenST (any (launches . workerABI) (workers ctx.mod.dispatch)) $ do
+closeOrderedDomain ctx = whenST (not (null (workers ctx.mod.dispatch))) $ do
   _ <- callRt ctx "ordered_close" lVoid [domain]
   pure ()
 
@@ -255,49 +185,13 @@ launchArgs abi slot payload =
 -- Both target and argument count come from the stack planner's view
 -- of the worker whose family ID goes into the launch.
 begin : EmitCtx s -> (abi : WorkerABI) -> (launch : Launch) ->
-        (0 live : launchFor abi.invocation = Just launch) -> (slot : LlvmVal) ->
+        (0 live : launchFor abi.invocation = launch) -> (slot : LlvmVal) ->
         (payload : List LlvmVal) ->
         (0 exact : length (launchArgs abi slot payload) = launchWords launch) ->
         ST s LlvmVal
 begin ctx abi launch _ slot payload _ =
   callRt ctx (launchName launch) lPtr (launchArgs abi slot payload)
 
--- Zero displacement transfers the original value, including a heap Big.
--- A nonzero tagged displacement borrows the base through the addition.
-relative : EmitCtx s -> OwnershipMode -> LlvmVal -> LlvmVal -> ST s LlvmVal
-relative ctx mode lo offset = do
-  same <- emitICmp ctx "eq" offset (ci64 1)
-  emitIfElseValue ctx same "ordinal.base"
-    (do whenST (mode == Borrow) (emitDup ctx lo TBig)
-        pure lo)
-    (do let add = builtinExtSym SymBigAdd
-        sym <- declRt ctx.mod add.name lI64 [lI64, lI64] EffDefault False False False
-        value <- emitCall ctx CCC lI64 sym [lo,offset]
-        whenST (mode /= Borrow) (emitDropOfTy ctx lo TBig DropFull)
-        pure value)
-
--- Odd replies are already tagged hit offsets. An even reply carries
--- twice the successor of the length. Only a scan without an explicit
--- limit converts both cases to a relative offset.
-answer : EmitCtx s -> OwnershipMode -> LlvmVal -> Maybe (OwnershipMode, LlvmVal) ->
-         LlvmVal -> ST s LlvmVal
-answer ctx mode lo Nothing word = do
-  raw <- emitBinOp ctx "sub" word (ci64 1)
-  offset <- emitBinOp ctx "or" raw (ci64 1)
-  relative ctx mode lo offset
-answer ctx mode lo (Just (limitMode, limit)) word = do
-  kind <- emitBinOp ctx "and" word (ci64 1)
-  success <- emitICmp ctx "eq" kind (ci64 0)
-  emitIfElseValue ctx success "ordinal.end"
-    (do whenST (limitMode == Borrow) (emitDup ctx limit TBig)
-        whenST (mode /= Borrow) (emitDropOfTy ctx lo TBig DropFull)
-        pure limit)
-    (do absolute <- relative ctx mode lo word
-        whenST (limitMode /= Borrow) (emitDropOfTy ctx limit TBig DropFull)
-        pure absolute)
-
--- Only surviving parameters occupy argument slots. Keep the corresponding
--- ownership mode paired with the value through its last use.
 optionalArg : Nat -> LlvmTy -> Maybe OwnershipMode -> (Maybe (OwnershipMode, LlvmVal), Nat)
 optionalArg i _ Nothing = (Nothing, i)
 optionalArg i ty (Just mode) = (Just (mode, mkReg ty ("%arg" ++ show i)), S i)
@@ -309,7 +203,7 @@ emitOrderedJob ctx job =
   let abi = assignedABI job in
   case observe abi.invocation of
     Saw (OnList src dst envMode listMode produce) selected => do
-      let (env, inputAt) = optionalArg 0 (llvmTy ctx.mod.layouts abi.captures) envMode
+      let (env, inputAt) = optionalArg 1 (llvmTy ctx.mod.layouts abi.captures) envMode
           input = mkReg lPtr ("%arg" ++ show inputAt)
       slot <- capture env
       srcNil <- emitAtomConstant ctx src.sid 0
@@ -319,35 +213,9 @@ emitOrderedJob ctx job =
             IntoCell _ _ _ cell => ctorTotalBytes cell
       runner <- begin ctx abi BeginMap (cong launchFor selected) slot
         [input, srcNil, ci64 src.link.byteOffset, dstNil, ci64 (ctorTotalBytes dst.cell),
-         ci64 dst.link.byteOffset, ci64 dst.item.byteOffset, ci64 bytes] Refl
+         ci64 dst.link.byteOffset, ci64 dst.item.byteOffset, ci64 bytes, mkReg lI32 "%arg0"] Refl
       _ <- emitCall ctx CCC lVoid pullName [runner]
       result <- callRt ctx "ordered_adopt" lPtr [runner]
-      whenST (listMode /= Borrow) (emitDropOfTy ctx input (TSum src.sid) DropFull)
-      finish abi env result
-    Saw (OnOrdinal placement src envMode loMode limitMode listMode) selected => do
-      Just sig <- readSTVec ctx.mod.fnSigsByIdx abi.workerId
-        | Nothing => recordError ctx.mod "missing ordinal worker"
-      let (env, base) = optionalArg 0 (llvmTy ctx.mod.layouts abi.captures) envMode
-          lo = mkReg lI64 ("%arg" ++ show base)
-          (limit, inputAt) = optionalArg (S base) lI64 limitMode
-          input = mkReg lPtr ("%arg" ++ show inputAt)
-      nil <- emitAtomConstant ctx src.sid 0
-      word <- case observe placement of
-        Saw WalkHere _ => walkSpine ctx abi sig (map snd env) src input nil
-        Saw SplitRows split => do
-          empty <- emitICmp ctx "eq" input nil
-          emitIfElseValue ctx empty "ordinal.empty" (pure (ci64 2)) (do
-            tail <- loadInv ctx lPtr input src.link.byteOffset 8
-            single <- emitICmp ctx "eq" tail nil
-            emitIfElseValue ctx single "ordinal.single"
-              (do ok <- emitRow ctx abi sig (map snd env) src input
-                  emitSelect ctx ok (ci64 4) (ci64 1))
-              (do slot <- capture env
-                  runner <- begin ctx abi BeginOrdinal (rewrite selected in rewrite split in Refl)
-                              slot [input, nil, ci64 src.link.byteOffset] Refl
-                  _ <- emitCall ctx CCC lVoid pullName [runner]
-                  callRt ctx "ordinal_collect" lI64 [runner]))
-      result <- answer ctx loMode lo limit word
       whenST (listMode /= Borrow) (emitDropOfTy ctx input (TSum src.sid) DropFull)
       finish abi env result
     Saw (OnHome envMode) selected => do

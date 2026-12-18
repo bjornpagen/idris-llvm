@@ -12,7 +12,7 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import public Concurrent.Process
-import Concurrent.Parallel
+import Concurrent.Partition
 import Linear.ST
 import UOp.Arena
 import UOp.Emit.LLVM.Release
@@ -89,28 +89,7 @@ Show ShardRole where
   show ShardMultiRoot = "root"
   show ShardMultiLeaf = "leaf"
 
--- 2. Function Weight, Auto-Sharding Policy, and Root-Pinning Predicate
-
-data Price = Counts Nat Bool
-
-weigh : Nat -> Bool -> List UOpNode -> Price
-weigh n caf [] = Counts n caf
-weigh n caf (x :: xs) = weigh (S n) (caf || x.instr == InstAlloc AllocCaf) xs
-
-fnWeight : FnGraph -> Price -> Nat
-fnWeight g (Counts n _) = 1 + 4 * length g.regions + n
-
--- Joining by position does not copy the graphs into worker results.
--- The map equation guarantees the exact graph, not just equal lengths.
-priced : Nat -> (gs : List FnGraph) -> (ps : List Price) ->
-         (0 exact : mapOrdered (\g => weigh 0 False g.nodes) gs = ps) ->
-         (Nat -> FnGraph -> Price -> ST s ()) -> ST s ()
-priced _ [] [] _ _ = pure ()
-priced _ (_ :: _) [] Refl _ impossible
-priced _ [] (_ :: _) Refl _ impossible
-priced i (g :: gs) (p :: ps) exact visit = do
-  visit i g p
-  priced (S i) gs ps (snd (consInjective exact)) visit
+-- 2. Codegen unit count
 
 ||| Keep tiny modules together. The number of available processors limits
 ||| automatic fanout. An explicit unit plan can outnumber processors.
@@ -169,7 +148,10 @@ eachReleaseTarget si visit = whenST (si.maxCellBytes > 0) $
   forEachST si.ctors (\cl => forEachST (ctorFields cl) (\slot =>
     whenST (managedSlot slot) (forEachST (releaseTargets slot.ty) visit)))
 
-data ShardJob = EmitFn Nat | EmitReleases ReleaseGroup
+-- Sorting changes the order of jobs, never the function table they index.
+data ShardJob : (0 n : Nat) -> Type where
+  EmitFn : (i, weight : Nat) -> (0 slot : LT i n) -> ShardJob n
+  EmitReleases : ReleaseGroup -> ShardJob n
 
 public export
 record CguShard where
@@ -218,8 +200,12 @@ zipFnIdx : Nat -> List FnGraph -> List (Nat, FnGraph)
 zipFnIdx _ []        = []
 zipFnIdx i (f :: fs) = (i, f) :: zipFnIdx (S i) fs
 
-lptOrder : (Nat, Nat, ShardJob) -> (Nat, Nat, ShardJob) -> Bool
-lptOrder (w1, i1, _) (w2, i2, _) = w1 > w2 || (w1 == w2 && i1 >= i2)
+-- At equal cost later functions go first, then release groups in input order.
+lptOrder : ShardJob n -> ShardJob n -> Bool
+lptOrder (EmitFn i w _) (EmitFn j v _) = w > v || (w == v && i >= j)
+lptOrder (EmitFn _ w _) (EmitReleases g) = w >= g.weight
+lptOrder (EmitReleases g) (EmitFn _ v _) = g.weight > v
+lptOrder (EmitReleases g) (EmitReleases h) = g.weight >= h.weight
 
 -- Each bracket spans consecutive buckets. Store only the loser at a fork.
 -- The erased comparison fixes the winning path, including leftmost ties.
@@ -256,19 +242,19 @@ ready : Bucket -> Nat -> List (Maybe Race) -> Race
 ready root Z ts = foldl (\t,r => maybe t (compete t) r) (Leader root Sole) ts
 ready root (S n) ts = ready root n (carry (Leader (UnitLoad (S n) 0 []) Sole) ts)
 
-charge : Nat -> ShardJob -> (b : Bucket) -> Bracket b -> Race
-charge w job (UnitLoad i n ds) Sole =
-  Leader (UnitLoad i (n + w) (case job of EmitFn _ => ds; EmitReleases g => g :: ds)) Sole
-charge w job b (Earlier l r rs _) = compete (charge w job b l) (Leader r rs)
-charge w job b (Later l ls r _) = compete (Leader l ls) (charge w job b r)
+charge : ShardJob n -> (b : Bucket) -> Bracket b -> Race
+charge (EmitFn _ w _) (UnitLoad i n ds) Sole = Leader (UnitLoad i (n + w) ds) Sole
+charge (EmitReleases g) (UnitLoad i n ds) Sole = Leader (UnitLoad i (n + g.weight) (g :: ds)) Sole
+charge job b (Earlier l r rs _) = compete (charge job b l) (Leader r rs)
+charge job b (Later l ls r _) = compete (Leader l ls) (charge job b r)
 
-assign : STArray s n Nat -> Race -> List (Nat, Nat, ShardJob) -> ST s Race
+assign : STArray s n Nat -> Race -> List (ShardJob n) -> ST s Race
 assign _ t [] = pure t
-assign owners (Leader b path) ((w, _, job) :: js) = do
+assign owners (Leader b path) (job :: js) = do
   case job of
-    EmitFn i => writeSTArrayNat owners i b.slot
+    EmitFn i _ slot => writeSTArray owners i b.slot {ok = slot}
     EmitReleases _ => pure ()
-  assign owners (charge w job b path) js
+  assign owners (charge job b path) js
 
 buckets : (b : Bucket) -> Bracket b -> List Bucket -> List Bucket
 buckets b Sole rest = b :: rest
@@ -278,6 +264,28 @@ buckets b (Later l ls r _) rest = buckets l ls (buckets b r rest)
 0 finalSlot : (i : Nat) -> (gs : List FnGraph) -> endAt i gs = i + length gs
 finalSlot i [] = sym (plusZeroRightNeutral i)
 finalSlot i (_ :: gs) = trans (finalSlot (S i) gs) (plusSuccRightSucc i (length gs))
+
+0 inTable : (i : Nat) -> (gs : List FnGraph) -> endAt (S i) gs = n -> LT i n
+inTable i gs full = replace {p = LTE (S i)} full (through (S i) gs)
+
+-- Price each function where its ordinal is known. A CAF pins the whole
+-- definition to the entry unit, so only the length of the suffix matters.
+enqueue : STVec s (ShardJob n) -> String -> List Nat -> Nat ->
+          (i : Nat) -> (gs : List FnGraph) -> (0 full : endAt i gs = n) -> ST s Nat
+enqueue _ _ _ pinned _ [] _ = pure pinned
+enqueue jobs entry roots pinned i (g :: gs) full = do
+  let w = S (4 * length g.regions)
+  next <- ifST ((entry /= "" && g.fnName == entry) || elem i roots)
+               (pure (pinned + w + length g.nodes)) (offer w g.nodes)
+  enqueue jobs entry roots next (S i) gs full
+  where
+    offer : Nat -> List UOpNode -> ST s Nat
+    offer weight [] = do
+      _ <- pushSTVec jobs (EmitFn i weight (inTable i gs full))
+      pure pinned
+    offer weight (x :: xs) = case x.instr of
+      InstAlloc AllocCaf => pure (pinned + S weight + length xs)
+      _ => offer (S weight) xs
 
 -- Graph transforms keep call names but can move a definition to a new
 -- ordinal. Resolve that ordinal and its owner together at the scatter
@@ -291,7 +299,7 @@ scatter : STArray s n Nat -> STArray s k (List (Nat, FnGraph)) ->
           StrMap Location -> ST s (StrMap Location)
 scatter _ _ _ [] _ names = pure names
 scatter owners rows i (g :: gs) full names = do
-  b <- readSTArray owners i {ok = replace {p = LTE (S i)} full (through (S i) gs)}
+  b <- readSTArray owners i {ok = inTable i gs full}
   modifySTArrayNat rows b ((i,g) ::)
   scatter owners rows (S i) gs full (smInsert g.fnName (Placed i b) names)
 
@@ -333,20 +341,13 @@ partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.
        then Partition jobs [singleUnit uir helpers]
        else
          runST (\s => do
-           pinned <- newSTRef (UnitLoad 0 0 [])
            bucketFns <- newSTArray {s} reqK (the (List (Nat, FnGraph)) [])
            fnOwner <- newSTArray {s} nFns (the Nat 0)
-           unpinned <- newSTVec {s} nFns
-           forEachST helpers (\g => do _ <- pushSTVec unpinned (g.weight, 0, EmitReleases g); pure ())
-           priced 0 uir.fns (mapOrdered (\g => weigh Z False g.nodes) uir.fns) Refl (\i, fg, p@(Counts _ caf) => do
-             let w = fnWeight fg p
-                 entry = uir.entryName /= "" && fg.fnName == uir.entryName
-             ifST (caf || entry || elem i roots)
-               (modifySTRef pinned (\b => { work $= (+ w) } b))
-               (do _ <- pushSTVec unpinned (w, S i, EmitFn i); pure ()))
-           root <- readSTRef pinned
+           unpinned <- newSTVec {s} {a = ShardJob nFns} nFns
+           forEachST helpers (\g => do _ <- pushSTVec unpinned (EmitReleases g); pure ())
+           pinned <- enqueue unpinned uir.entryName roots 0 0 uir.fns (trans (finalSlot 0 uir.fns) count)
            tasks <- toListSTVec unpinned
-           Leader winner path <- assign fnOwner (ready root (pred reqK) []) (mergeSortBy lptOrder tasks)
+           Leader winner path <- assign fnOwner (ready (UnitLoad 0 pinned []) (pred reqK) []) (mergeSortBy lptOrder tasks)
            names <- scatter fnOwner bucketFns 0 uir.fns (trans (finalSlot 0 uir.fns) count) smEmpty
            seen <- newSTBitSet {s} nFns
            units <- newSTVec {s} reqK

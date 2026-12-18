@@ -580,12 +580,12 @@ sumLayoutKind SLSingle           = Single
 sumLayoutKind (SLPtrNiche _ _) = Niched
 sumLayoutKind SLTagged           = Tagged
 
-||| Constructor physical representation: atoms carry zero fields; payload
+||| Constructor physical representation: atoms carry zero data; payload
 ||| constructors carry erased proofs of 8-byte alignment, header-safe
 ||| non-overlapping field intervals, and DMP pointer-first ordering.
 public export
 data CtorRepr : Type where
-  CRAtomZero   : CtorRepr
+  CRAtomZero   : (unitFields : Nat) -> CtorRepr
   CRAtomNiched : CtorRepr
   CRAtomHeader : CtorRepr
   CRPayload    : (totalBytes : Nat) ->
@@ -612,14 +612,14 @@ ctorIsAtom cl = case cl.repr of
 public export
 ctorTotalBytes : CtorLayout -> Nat
 ctorTotalBytes cl = case cl.repr of
-  CRAtomZero        => 0
+  CRAtomZero _      => 0
   CRAtomNiched      => 0
   CRAtomHeader      => cellHeaderBytes
   CRPayload tb _ _ _ => tb
 
 public export
 0 ctorTotalAligned8 : (cl : CtorLayout) -> Aligned8 (ctorTotalBytes cl)
-ctorTotalAligned8 (MkCtorLayout _ CRAtomZero)                         = zeroAligned8
+ctorTotalAligned8 (MkCtorLayout _ (CRAtomZero _))                     = zeroAligned8
 ctorTotalAligned8 (MkCtorLayout _ CRAtomNiched)                       = zeroAligned8
 ctorTotalAligned8 (MkCtorLayout _ CRAtomHeader)                       = eightAligned8
 ctorTotalAligned8 (MkCtorLayout _ (CRPayload _ _ _ _ {aligned8 = p})) = p
@@ -627,7 +627,7 @@ ctorTotalAligned8 (MkCtorLayout _ (CRPayload _ _ _ _ {aligned8 = p})) = p
 public export
 ctorAlign : CtorLayout -> Align
 ctorAlign cl = case cl.repr of
-  CRAtomZero        => A1
+  CRAtomZero _      => A1
   CRAtomNiched      => A8
   CRAtomHeader      => A8
   CRPayload _ a _ _ => a
@@ -638,10 +638,37 @@ ctorPtrFieldCount cl = case cl.repr of
   CRPayload _ _ pc _ => pc
   _                  => 0
 
+-- A Unit expression can perform work. Preserve its argument and projection
+-- in the logical graph, even when the whole product needs no storage.
+unitSlots : Nat -> Nat -> List FieldSlot
+unitSlots _ Z = []
+unitSlots i (S n) = MkFieldSlot i 0 0 A1 False TUnit (MkMultipleOf 0 Refl) :: unitSlots (S i) n
+
+indexFields : Nat -> List a -> List (Nat, a)
+indexFields _ []        = []
+indexFields i (x :: xs) = (i, x) :: indexFields (S i) xs
+
+data Product : List Ty -> Type where
+  AllUnits : (0 exact : (i : Nat) ->
+                map (\s => (s.logicalIdx,s.ty)) (unitSlots i (length fs)) = indexFields i fs) -> Product fs
+  Stored : Product fs
+
+productShape : (fs : List Ty) -> Product fs
+productShape [] = AllUnits (\_ => Refl)
+productShape (TUnit :: fs) = case productShape fs of
+  AllUnits rest => AllUnits (\i => cong ((i,TUnit) ::) (rest (S i)))
+  Stored => Stored
+productShape _ = Stored
+
+0 unitStorage : (i, n : Nat) -> SlotsValid 0 0 (unitSlots i n)
+unitStorage _ Z = SVNil LTEZero
+unitStorage i (S n) = SVCons LTEZero (unitStorage (S i) n)
+
 public export
 ctorFields : CtorLayout -> List FieldSlot
 ctorFields cl = case cl.repr of
   CRPayload _ _ _ fs => fs
+  CRAtomZero n => unitSlots 0 n
   _                  => []
 
 public export
@@ -959,10 +986,6 @@ packFieldsWithPtrFirst rm p cur ma ((li, t) :: rest) (PPFPtrCons okP pfR) with (
       (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
       (packFieldsWithPtrFirst rm p (alignUp cur al + bsz) (maxAlign ma al) rest pfR)
 
-indexFields : Nat -> List a -> List (Nat, a)
-indexFields _ []        = []
-indexFields i (x :: xs) = (i, x) :: indexFields (S i) xs
-
 countCtors : Nat -> List (List Ty) -> (Nat, Nat, Nat)
 countCtors _ [] = (0, 0, 0)
 countCtors i (fs :: rest) =
@@ -973,15 +996,16 @@ countCtors i (fs :: rest) =
 
 public export
 classifySum : List (List Ty) -> SumRepr
+classifySum [] = SLZeroWord
+classifySum [fs] = case productShape fs of
+  AllUnits _ => SLZeroWord
+  Stored => SLSingle
 classifySum ctorsList =
-  let numCtors = length ctorsList
-      (payloadCtors, atomCtors, solePayload) = countCtors 0 ctorsList
-  in if numCtors == 0 || (numCtors == 1 && atomCtors == 1) then SLZeroWord
-     else if payloadCtors == 0 then
+  let (payloadCtors, atomCtors, solePayload) = countCtors 0 ctorsList
+  in if payloadCtors == 0 then
        case (decLTE 2 atomCtors, decLTE atomCtors maxPureAtomNiches) of
          (EYes p2, EYes pMax) => SLPureEnum atomCtors {nonTrivial = p2} {fitsGuardPage = pMax}
          _                    => SLTagged
-     else if numCtors == 1 then SLSingle
      else if payloadCtors == 1 then
        case (decLTE 1 atomCtors, decLTE atomCtors maxCellPointerNiches) of
          (EYes p1, EYes pMax) => SLPtrNiche solePayload atomCtors {hasAtom = p1} {fitsNiche = pMax}
@@ -1013,19 +1037,23 @@ buildCtorOrdered rm p cid ordered ptrCnt pOrd =
   finishCtorWith rm p cid ordered ptrCnt (packFieldsWith rm p 8 A8 ordered) Refl pOrd
 
 buildCtorWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List Ty -> CtorLayout
-buildCtorWith _ srepr cid [] =
-  let crepr = case srepr of
-        SLZeroWord       => CRAtomZero
-        SLPureEnum _     => CRAtomNiched
-        SLPtrNiche _ _ => CRAtomNiched
-        SLSingle         => CRAtomHeader
-        SLTagged         => CRAtomHeader
-  in MkCtorLayout cid crepr
+buildCtorWith _ SLZeroWord cid fs = MkCtorLayout cid (CRAtomZero (length fs))
+buildCtorWith _ (SLPureEnum _) cid [] = MkCtorLayout cid CRAtomNiched
+buildCtorWith _ (SLPtrNiche _ _) cid [] = MkCtorLayout cid CRAtomNiched
+buildCtorWith _ SLSingle cid [] = MkCtorLayout cid CRAtomHeader
+buildCtorWith _ SLTagged cid [] = MkCtorLayout cid CRAtomHeader
 buildCtorWith rm _ cid logical@(_ :: _) =
   let indexed = indexFields 0 logical
       isPtr   = isHeapDmpPtrWithReprs rm
   in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
        (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+
+0 logicalSlots : (fs : List Ty) -> (0 empty : classifySum [fs] = SLZeroWord) ->
+                 map (\s => (s.logicalIdx,s.ty)) (ctorFields (buildCtorWith rm SLZeroWord 0 fs)) =
+                   indexFields 0 fs
+logicalSlots fs empty with (productShape fs)
+  _ | AllUnits exact = exact 0
+  logicalSlots fs Refl | Stored impossible
 
 buildCtorsWith : (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List (List Ty) -> List CtorLayout
 buildCtorsWith _  _  _ []           = []

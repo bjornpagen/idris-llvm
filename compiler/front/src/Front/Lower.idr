@@ -114,11 +114,12 @@ describeGrowth nm ty sas env args slot prev next = do
       _ => ""
     rankChange _ _ = ""
 
--- Only an explicit home address comes from the library. Traversals
--- carry their own operand and recursion evidence after specialization.
+-- An ordinary recursive definition never requests a worker. Authenticate
+-- both the defining module and its installation before minting the root.
 scheduledRoot : {auto c : Ref Ctxt Defs} -> Name -> FC -> Nat -> Core (Maybe String)
 scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
   let Just symbol = (case (show nm, show source) of
+        ("Concurrent.Parallel.mapChunks", "Concurrent.Parallel") => Just (batchRoot i)
         ("Concurrent.Sharded.at", "Concurrent.Sharded") => Just (atRoot i)
         _ => Nothing)
     | _ => pure Nothing
