@@ -7,7 +7,9 @@ module UOp.Emit.LLVM.Drop
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import Linear.ST
+import UOp.Bits
 import UOp.Op
 import UOp.Types
 import UOp.Pass.Layout
@@ -123,16 +125,290 @@ freeStrCall ctx v = do fn <- declFreeRt ctx.mod "idris_rt_free_str" [lPtr] True;
 freeTokCall : EmitCtx s -> LlvmVal -> ST s ()
 freeTokCall ctx v = do ft <- rtFreeToken ctx.mod; _ <- emitCall ctx CCC lVoid ft [v]; pure ()
 
+thenCmp : Ordering -> Ordering -> Ordering
+thenCmp EQ y = y
+thenCmp x  _ = x
+
+-- Exact release free action for one heap cell, parsed once from `unsizedCells`
+-- and layout rather than re-tested at each free site.
+data CellFreeMode = FreeUnsized | FreeSized Nat
+
+Eq CellFreeMode where
+  FreeUnsized == FreeUnsized = True
+  FreeSized a == FreeSized b = a == b
+  _           == _           = False
+
+Ord CellFreeMode where
+  compare FreeUnsized   FreeUnsized   = EQ
+  compare FreeUnsized   (FreeSized _) = LT
+  compare (FreeSized _) FreeUnsized   = GT
+  compare (FreeSized a) (FreeSized b) = compare a b
+
+cellFreeMode : Maybe (UnsizedCells s) -> CtorLayout -> ST s CellFreeMode
+cellFreeMode Nothing cl = pure (FreeSized (ctorTotalBytes cl))
+cellFreeMode (Just RawSum) _ = pure FreeUnsized
+cellFreeMode (Just (ReusedCtors cs)) cl = do
+  reused <- containsNatMap cs cl.ctorId
+  pure (if reused then FreeUnsized else FreeSized (ctorTotalBytes cl))
+
+emitCellFree : EmitCtx s -> LlvmVal -> CellFreeMode -> ST s ()
+emitCellFree ctx val FreeUnsized = freeTokCall ctx val
+emitCellFree ctx val (FreeSized sz) = emitFreeSized ctx val sz
+
 -- Only use a sized release when the layout fixes the allocation class.
 public export
 freeSumCell : EmitCtx s -> LlvmVal -> Nat -> CtorLayout -> ST s ()
 freeSumCell ctx val sid cl = do
   entry <- lookupSumEntry ctx.mod.unsizedCells sid
-  unknown <- case entry of
-    Nothing => pure False
-    Just RawSum => pure True
-    Just (ReusedCtors cs) => containsNatMap cs cl.ctorId
-  ifST unknown (freeTokCall ctx val) (emitFreeSized ctx val (ctorTotalBytes cl))
+  fm <- cellFreeMode entry cl
+  emitCellFree ctx val fm
+
+mutual
+  cmpTy : Ty -> Ty -> Ordering
+  cmpTy (TInt w1 s1) (TInt w2 s2) =
+    thenCmp (compare (widthBits w1) (widthBits w2)) (compare (signedCode s1) (signedCode s2))
+  cmpTy (TSum a) (TSum b) = compare a b
+  cmpTy (TProd xs) (TProd ys) = cmpTyList xs ys
+  cmpTy (TArray r1 a) (TArray r2 b) = thenCmp (compare r1 r2) (cmpTy a b)
+  cmpTy (TLArray r1 a) (TLArray r2 b) = thenCmp (compare r1 r2) (cmpTy a b)
+  cmpTy (TIORef a) (TIORef b) = cmpTy a b
+  cmpTy (TIOArray a) (TIOArray b) = cmpTy a b
+  cmpTy (TClosure a) (TClosure b) = compare a b
+  cmpTy (TMemo a) (TMemo b) = cmpTy a b
+  cmpTy (THolePtr a) (THolePtr b) = cmpTy a b
+  cmpTy (TPacked4 a) (TPacked4 b) = compare (packed4Code a) (packed4Code b)
+  cmpTy (TVec n1 a) (TVec n2 b) = thenCmp (compare n1 n2) (cmpTy a b)
+  cmpTy a b = compare (tyTag a) (tyTag b)
+
+  cmpTyList : List Ty -> List Ty -> Ordering
+  cmpTyList [] [] = EQ
+  cmpTyList [] (_ :: _) = LT
+  cmpTyList (_ :: _) [] = GT
+  cmpTyList (x :: xs) (y :: ys) = thenCmp (cmpTy x y) (cmpTyList xs ys)
+
+-- Canonical physical drop behavior of one managed slot. Leaf heap sums (no
+-- managed fields, hence never cyclic or SCC-crossing), unmanaged arrays/buffers,
+-- and unmanaged IORefs collapse whenever their load metadata and free action match.
+data DropTargetKey
+  = KeyLeafSum Bool Nat Nat CellFreeMode
+  | KeyLeafMaybeCell Nat
+  | KeyLeafRef Nat
+  | KeyExact Ty
+
+dropTargetTag : DropTargetKey -> Nat
+dropTargetTag (KeyLeafSum _ _ _ _) = 0
+dropTargetTag (KeyLeafMaybeCell _) = 1
+dropTargetTag (KeyLeafRef _)       = 2
+dropTargetTag (KeyExact _)         = 3
+
+Eq DropTargetKey where
+  KeyLeafSum n1 a1 l1 f1 == KeyLeafSum n2 a2 l2 f2 = n1 == n2 && a1 == a2 && l1 == l2 && f1 == f2
+  KeyLeafMaybeCell a1    == KeyLeafMaybeCell a2    = a1 == a2
+  KeyLeafRef b1          == KeyLeafRef b2          = b1 == b2
+  KeyExact t1            == KeyExact t2            = t1 == t2
+  _                      == _                      = False
+
+Ord DropTargetKey where
+  compare (KeyLeafSum n1 a1 l1 f1) (KeyLeafSum n2 a2 l2 f2) =
+    thenCmp (compare n1 n2) (thenCmp (compare a1 a2) (thenCmp (compare l1 l2) (compare f1 f2)))
+  compare (KeyLeafMaybeCell a1) (KeyLeafMaybeCell a2) = compare a1 a2
+  compare (KeyLeafRef b1) (KeyLeafRef b2) = compare b1 b2
+  compare (KeyExact t1) (KeyExact t2) = cmpTy t1 t2
+  compare a b = compare (dropTargetTag a) (dropTargetTag b)
+
+record SlotReleaseKey where
+  constructor MkSlotReleaseKey
+  byteOffset : Nat
+  slotAlign  : Nat
+  target     : DropTargetKey
+
+Eq SlotReleaseKey where
+  a == b = a.byteOffset == b.byteOffset && a.slotAlign == b.slotAlign && a.target == b.target
+
+Ord SlotReleaseKey where
+  compare a b =
+    thenCmp (compare a.byteOffset b.byteOffset)
+      (thenCmp (compare a.slotAlign b.slotAlign) (compare a.target b.target))
+
+record CtorReleaseKey where
+  constructor MkCtorReleaseKey
+  freeKey : Maybe CellFreeMode
+  slots   : List SlotReleaseKey
+
+Eq CtorReleaseKey where
+  a == b = a.freeKey == b.freeKey && a.slots == b.slots
+
+Ord CtorReleaseKey where
+  compare a b = thenCmp (compare a.freeKey b.freeKey) (compare a.slots b.slots)
+
+record ReleaseArm where
+  constructor MkReleaseArm
+  rep        : CtorLayout
+  freeMode   : CellFreeMode
+  hasManaged : Bool
+  ctorIds    : List Nat
+
+record SpineContEntry where
+  constructor MkSpineContEntry
+  freeMode : CellFreeMode
+  block    : BlockId
+  dyingPhi : PhiId
+  nextPhi  : PhiId
+  dyingVal : LlvmVal
+  nextVal  : LlvmVal
+
+record SingleTailKey where
+  constructor MkSingleTailKey
+  freeMode  : CellFreeMode
+  targetSid : Nat
+
+Eq SingleTailKey where
+  a == b = a.freeMode == b.freeMode && a.targetSid == b.targetSid
+
+Ord SingleTailKey where
+  compare a b = thenCmp (compare a.freeMode b.freeMode) (compare a.targetSid b.targetSid)
+
+record SingleTailEntry where
+  constructor MkSingleTailEntry
+  key       : SingleTailKey
+  block     : BlockId
+  dyingPhi  : PhiId
+  cellPhi   : PhiId
+  pushedPhi : PhiId
+  dyingVal  : LlvmVal
+  cellVal   : LlvmVal
+  pushedVal : LlvmVal
+
+record PairTailKey where
+  constructor MkPairTailKey
+  freeMode : CellFreeMode
+  firstSid : Nat
+  secondSid : Nat
+
+Eq PairTailKey where
+  a == b = a.freeMode == b.freeMode && a.firstSid == b.firstSid && a.secondSid == b.secondSid
+
+Ord PairTailKey where
+  compare a b =
+    thenCmp (compare a.freeMode b.freeMode)
+      (thenCmp (compare a.firstSid b.firstSid) (compare a.secondSid b.secondSid))
+
+record PairTailEntry where
+  constructor MkPairTailEntry
+  key    : PairTailKey
+  block  : BlockId
+  d1Phi  : PhiId
+  v1Phi  : PhiId
+  d2Phi  : PhiId
+  v2Phi  : PhiId
+  d1Val  : LlvmVal
+  v1Val  : LlvmVal
+  d2Val  : LlvmVal
+  v2Val  : LlvmVal
+
+slotDropTargetKey : ModCtx s -> Ty -> ST s DropTargetKey
+slotDropTargetKey mod ty = case ty of
+  TSum sid => case findSum sid mod.layouts of
+    Just si =>
+      if sumHasHeapCell si.repr && not (sumNeedsReleaseHelper mod.layouts si)
+        then do
+          let pf = ptrFactsFor mod.layouts ty
+              nicheLim = case si.repr of
+                           SLPtrNiche u n => atomLimit u n
+                           _ => 0
+          fm <- case si.uniformCellBytes of
+                  Just sz => do
+                    unknown <- isJust <$> lookupSumEntry mod.unsizedCells sid
+                    pure (if unknown then FreeUnsized else FreeSized sz)
+                  Nothing => pure FreeUnsized
+          pure (KeyLeafSum pf.nonNull pf.align nicheLim fm)
+        else pure (KeyExact ty)
+    Nothing => pure (KeyExact ty)
+  TBuffer => pure (KeyLeafMaybeCell wordBytes)
+  TIOArray el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell wordBytes)
+  TArray _ el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell (slotAlign (slotLayout mod.layouts el)))
+  TLArray _ el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafMaybeCell (slotAlign (slotLayout mod.layouts el)))
+  TIORef el => if isManagedTy el then pure (KeyExact ty) else pure (KeyLeafRef (refBytes (slotLayout mod.layouts el)))
+  _ => pure (KeyExact ty)
+
+ctorManagedKeys : ModCtx s -> CtorLayout -> ST s (List SlotReleaseKey)
+ctorManagedKeys mod cl = go (ctorFields cl) []
+  where
+    go : List FieldSlot -> List SlotReleaseKey -> ST s (List SlotReleaseKey)
+    go [] acc = pure (reverse acc)
+    go (s :: ss) acc =
+      ifST (managedSlot mod.layouts s)
+        (do k <- slotDropTargetKey mod s.ty
+            go ss (MkSlotReleaseKey s.byteOffset (alignBytes s.align) k :: acc))
+        (go ss acc)
+
+-- Group payload constructors with identical physical release behavior so every
+-- matching tag in the switch branches to one shared arm block.
+groupReleaseArms : ModCtx s -> SumLayoutInfo -> Bool -> ST s (List ReleaseArm)
+groupReleaseArms mod si includeFree = do
+  unsized <- ifST includeFree (lookupSumEntry mod.unsizedCells si.sumId) (pure Nothing)
+  case filter (not . ctorIsAtom) si.ctors of
+    [] => pure []
+    [cl] => do
+      fm <- ifST includeFree (cellFreeMode unsized cl) (pure FreeUnsized)
+      pure [MkReleaseArm cl fm (any (managedSlot mod.layouts) (ctorFields cl)) [cl.ctorId]]
+    pCtors => do
+      keyMapRef <- newSTRef (the (SM.SortedMap CtorReleaseKey Nat) SM.empty)
+      armReps   <- newSTVec 8
+      armIds    <- newSTNatMap 8
+      forEachST pCtors (\cl => do
+        fm <- ifST includeFree (cellFreeMode unsized cl) (pure FreeUnsized)
+        skeys <- ctorManagedKeys mod cl
+        let key = MkCtorReleaseKey (if includeFree then Just fm else Nothing) skeys
+        km <- readSTRef keyMapRef
+        case SM.lookup key km of
+          Just idx => consNatMap armIds idx cl.ctorId
+          Nothing => do
+            idx <- pushSTVec armReps (cl, fm, not (isNil skeys))
+            insertNatMap armIds idx [cl.ctorId]
+            writeSTRef keyMapRef (SM.insert key idx km))
+      n <- lenSTVec armReps
+      out <- newSTVec n
+      forRangeST 0 n (\i => do
+        mrep <- readSTVec armReps i
+        mids <- lookupNatMap armIds i
+        case (mrep, mids) of
+          (Just (cl, fm, hasM), Just ids) => do
+            _ <- pushSTVec out (MkReleaseArm cl fm hasM (reverse ids))
+            pure ()
+          _ => pure ())
+      toListSTVec out
+
+emitGroupedCtorSwitch : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> BlockId ->
+                        List ReleaseArm ->
+                        (ReleaseArm -> ST s (Maybe BlockId)) ->
+                        (ReleaseArm -> ST s ()) -> ST s ()
+emitGroupedCtorSwitch ctx cell si armPfx defBB arms directTarget onArm = case arms of
+  [] => emitBr ctx defBB
+  [arm] => do
+    mbb <- directTarget arm
+    case mbb of
+      Just bb => emitBr ctx bb
+      Nothing => onArm arm
+  _ => do
+    tag <- loadCtorTag ctx cell si
+    switchPairs <- newSTVec 8
+    emittedArms <- newSTVec 8
+    forEachST arms (\arm => do
+      mbb <- directTarget arm
+      bb <- case mbb of
+        Just targetBB => pure targetBB
+        Nothing => do
+          armBB <- mkBB ctx (armPfx ++ show arm.rep.ctorId)
+          _ <- pushSTVec emittedArms (arm, armBB)
+          pure armBB
+      whenST (bb /= defBB) $
+        forEachST arm.ctorIds (\cid => do
+          _ <- pushSTVec switchPairs (ci32 cid, bb)
+          pure ()))
+    pairs <- toListSTVec switchPairs
+    emitSwitch ctx tag defBB pairs
+    forEachVecST emittedArms (\(arm, bb) => do setInsertPoint ctx bb; onArm arm)
 
 -- Only the last owner crosses a sum boundary. A component can defer
 -- just that action without duplicating the container traversal or RC.
@@ -290,9 +566,12 @@ ensureSumReleaseChildrenHelper mod si = do
     _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
-        emitSumCtorFieldSwitch ctx cur si "relc.c" exitBB (\cl => do
-          forEachManagedField ctx cur cl (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
-          emitBr ctx exitBB)
+        arms <- groupReleaseArms ctx.mod si False
+        emitGroupedCtorSwitch ctx cur si "relc.c" exitBB arms
+          (\arm => pure (if arm.hasManaged then Nothing else Just exitBB))
+          (\arm => do
+            forEachManagedField ctx cur arm.rep (\s, fv => emitDropOfTy ctx fv s.ty DropFull)
+            emitBr ctx exitBB)
         setInsertPoint ctx exitBB; emitRetVoid ctx
       _ => emitRetVoid ctx)
     pure ()
@@ -438,111 +717,231 @@ emitSumSccStep mod myGrp shape si = do
               addPhiIncoming ctx pushedPhi pushed bb
               emitBr ctx loopBB
             else resume ctx (Fixed target) [cell, pushed]
-      let runCursor : CtorLayout -> List (Ty, LlvmVal) -> ST s ()
-          runCursor cl fs = do
+      arms <- groupReleaseArms ctx.mod si True
+      let multiArm = case arms of (_ :: _ :: _) => True; _ => False
+      freePopMap <- newSTNatMap 4
+      freePopList <- newSTVec 4
+      let getFreePopBlock : CellFreeMode -> ST s BlockId
+          getFreePopBlock FreeUnsized = pure defBB
+          getFreePopBlock (FreeSized sz) = do
+            mbb <- lookupNatMap freePopMap sz
+            case mbb of
+              Just bb => pure bb
+              Nothing => do
+                bb <- mkBB ctx ("free.pop." ++ show sz)
+                insertNatMap freePopMap sz bb
+                _ <- pushSTVec freePopList (sz, bb)
+                pure bb
+      cursorFinishRef <- newSTRef (the (Maybe (BlockId, Cursor)) Nothing)
+      cursorFreeMap <- newSTRef (the (SM.SortedMap CellFreeMode BlockId) SM.empty)
+      cursorFreeList <- newSTVec 4
+      let getCursorFreeBlock : Cursor -> CellFreeMode -> ST s BlockId
+          getCursorFreeBlock cursor fm = do
+            mf <- readSTRef cursorFinishRef
+            whenST (isNothing mf) $ do
+              fbb <- mkBB ctx "cur.fin"
+              writeSTRef cursorFinishRef (Just (fbb, cursor))
+            cm <- readSTRef cursorFreeMap
+            case SM.lookup fm cm of
+              Just bb => pure bb
+              Nothing => do
+                let nm = case fm of FreeUnsized => "cur.free.tok"; FreeSized sz => "cur.free." ++ show sz
+                bb <- mkBB ctx nm
+                writeSTRef cursorFreeMap (SM.insert fm bb cm)
+                _ <- pushSTVec cursorFreeList (fm, bb)
+                pure bb
+      singleTailMap <- newSTRef (the (SM.SortedMap SingleTailKey SingleTailEntry) SM.empty)
+      singleTailList <- newSTVec 4
+      let branchSingleTail : CellFreeMode -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+          branchSingleTail fm targetSid cond cellVal pushedVal = do
+            let key = MkSingleTailKey fm targetSid
+            sm <- readSTRef singleTailMap
+            entry <- case SM.lookup key sm of
+              Just e => pure e
+              Nothing => do
+                let szTag = case fm of FreeUnsized => "tok"; FreeSized sz => show sz
+                bb <- mkBB ctx ("free.tail." ++ szTag ++ ".s" ++ show targetSid)
+                (dPhi, dVal) <- createPhiIn ctx bb lI1 "ft.d"
+                (cPhi, cVal) <- createPhiIn ctx bb lPtr "ft.c"
+                (pPhi, pVal) <- createPhiIn ctx bb lI64 "ft.p"
+                let e = MkSingleTailEntry key bb dPhi cPhi pPhi dVal cVal pVal
+                writeSTRef singleTailMap (SM.insert key e sm)
+                _ <- pushSTVec singleTailList e
+                pure e
+            curBB <- getInsertBlock ctx
+            addPhiIncoming ctx entry.dyingPhi cond curBB
+            addPhiIncoming ctx entry.cellPhi cellVal curBB
+            addPhiIncoming ctx entry.pushedPhi pushedVal curBB
+            emitBr ctx entry.block
+      pairTailMap <- newSTRef (the (SM.SortedMap PairTailKey PairTailEntry) SM.empty)
+      pairTailList <- newSTVec 4
+      let branchPairTail : CellFreeMode -> Nat -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+          branchPairTail fm s1 s2 d1 fv1 d2 fv2 = do
+            let key = MkPairTailKey fm s1 s2
+            pm <- readSTRef pairTailMap
+            entry <- case SM.lookup key pm of
+              Just e => pure e
+              Nothing => do
+                let szTag = case fm of FreeUnsized => "tok"; FreeSized sz => show sz
+                bb <- mkBB ctx ("free.pair." ++ szTag ++ ".s" ++ show s1 ++ "_" ++ show s2)
+                (d1Phi, d1Val) <- createPhiIn ctx bb lI1 "fp.d1"
+                (v1Phi, v1Val) <- createPhiIn ctx bb lPtr "fp.v1"
+                (d2Phi, d2Val) <- createPhiIn ctx bb lI1 "fp.d2"
+                (v2Phi, v2Val) <- createPhiIn ctx bb lPtr "fp.v2"
+                let e = MkPairTailEntry key bb d1Phi v1Phi d2Phi v2Phi d1Val v1Val d2Val v2Val
+                writeSTRef pairTailMap (SM.insert key e pm)
+                _ <- pushSTVec pairTailList e
+                pure e
+            curBB <- getInsertBlock ctx
+            addPhiIncoming ctx entry.d1Phi d1 curBB
+            addPhiIncoming ctx entry.v1Phi fv1 curBB
+            addPhiIncoming ctx entry.d2Phi d2 curBB
+            addPhiIncoming ctx entry.v2Phi fv2 curBB
+            emitBr ctx entry.block
+      let emitPairBody : CellFreeMode -> Nat -> Nat -> LlvmVal -> LlvmVal -> LlvmVal -> LlvmVal -> ST s ()
+          emitPairBody fm s1 s2 d1 fv1 d2 fv2 =
+            ifST (s1 == s2)
+              (do c1 <- emitSelect ctx d1 fv1 nullPtr
+                  d2BB <- mkBB ctx "scc.d2"
+                  spBB <- mkBB ctx "scc.sp"
+                  doneBB <- mkBB ctx "scc.done"
+                  curBB <- getInsertBlock ctx
+                  emitCondBr ctx d2 d2BB doneBB
+                  setInsertPoint ctx d2BB
+                  has1 <- emitICmp ctx "ne" c1 nullPtr
+                  emitCondBr ctx has1 spBB doneBB
+                  setInsertPoint ctx spBB
+                  let sp1 : Step LlvmVal = case shape of
+                        Fixed _ => Fixed s1
+                        Stored _ => Stored (mkConst lPtr (llvmGlobalRef (sumReleaseName s1)))
+                  pushRelease ctx (Pending c1 sp1)
+                  more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
+                  spEndBB <- getInsertBlock ctx
+                  emitBr ctx doneBB
+                  setInsertPoint ctx doneBB
+                  (nextPhi, nextCell) <- createPhi ctx lPtr "scc.nx"
+                  (pushPhi, nextPushed) <- createPhi ctx lI64 "scc.np"
+                  addPhiIncoming ctx nextPhi c1 curBB
+                  addPhiIncoming ctx pushPhi initPushed curBB
+                  addPhiIncoming ctx nextPhi fv2 d2BB
+                  addPhiIncoming ctx pushPhi initPushed d2BB
+                  addPhiIncoming ctx nextPhi fv2 spEndBB
+                  addPhiIncoming ctx pushPhi more spEndBB
+                  hasNext <- emitICmp ctx "ne" nextCell nullPtr
+                  ifST multiArm
+                    (branchSingleTail fm s2 hasNext nextCell nextPushed)
+                    (do emitCellFree ctx curCell fm
+                        tailOrPop hasNext (Fixed s2) nextCell nextPushed))
+              (do emitCellFree ctx curCell fm
+                  d2BB <- mkBB ctx "scc.d2"; not2BB <- mkBB ctx "scc.nd2"
+                  bothBB <- mkBB ctx "scc.both"; only2BB <- mkBB ctx "scc.o2"
+                  only1BB <- mkBB ctx "scc.o1"; noneBB <- mkBB ctx "scc.none"
+                  emitCondBr ctx d2 d2BB not2BB
+                  setInsertPoint ctx d2BB
+                  emitCondBr ctx d1 bothBB only2BB
+                  setInsertPoint ctx bothBB
+                  let sp1 : Step LlvmVal = case shape of
+                        Fixed _ => Fixed s1
+                        Stored _ => Stored (mkConst lPtr (llvmGlobalRef (sumReleaseName s1)))
+                  pushRelease ctx (Pending fv1 sp1)
+                  more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
+                  stepDirect s2 fv2 more
+                  setInsertPoint ctx only2BB
+                  stepDirect s2 fv2 initPushed
+                  setInsertPoint ctx not2BB
+                  emitCondBr ctx d1 only1BB noneBB
+                  setInsertPoint ctx only1BB
+                  stepDirect s1 fv1 initPushed
+                  setInsertPoint ctx noneBB
+                  addPhiIncoming ctx popPushedPhi initPushed noneBB
+                  emitBr ctx popOrRetBB)
+      let runCursor : CellFreeMode -> List (Ty, LlvmVal) -> ST s ()
+          runCursor fm fs = do
             cursor@(MkCursor ncS nsS npS) <- cursorFor ctx shape cache
             storeAt ctx nullPtr ncS 0 0
             _ <- mapStored nsS (\slot => storeAt ctx nullPtr slot 0 0)
             storeAt ctx initPushed npS 0 0
             forEachST (reverse fs) (\(ty, fv) => dropValue (enqueue ctx cursor) ctx fv ty DropFull)
-            freeSumCell ctx curCell si.sumId cl
-            nc <- loadAt ctx lPtr ncS 0 0
-            ns <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
-            np <- loadAt ctx lI64 npS 0 0
-            has <- emitICmp ctx "ne" nc nullPtr
-            tailOrPop has ns nc np
-      emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
-        children <- newSTRef (the (List (Ty, LlvmVal)) [])
-        forEachManagedField ctx curCell cl (\slot, fv => do
-          crossing <- anyListST (\sid => resumesIn (Just myGrp) <$> lookupSumEntry mod.sumSccGroup sid)
-                                (releaseTargets mod.layouts slot.ty)
-          ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
-        rev <- readSTRef children
-        case rev of
-          [] => do
-            freeSumCell ctx curCell si.sumId cl
-            bb <- getInsertBlock ctx; addPhiIncoming ctx popPushedPhi initPushed bb; emitBr ctx popOrRetBB
-          [(TSum cSid, fv)] => case findSum cSid mod.layouts of
-            Just csi => ifST (sumHasHeapCell csi.repr)
-              (do dying <- emitIsDyingSum ctx fv (Just csi)
-                  freeSumCell ctx curCell si.sumId cl
-                  tailOrPop dying (Fixed cSid) fv initPushed)
-              (runCursor cl rev)
-            Nothing => do
-              dying <- emitIsDyingSum ctx fv Nothing
-              freeSumCell ctx curCell si.sumId cl
-              tailOrPop dying (Fixed cSid) fv initPushed
-          [(TSum sB, fvB), (TSum sA, fvA)] =>
-            case (findSum sA mod.layouts, findSum sB mod.layouts) of
-              (Just csiA, Just csiB) =>
-                ifST (sumHasHeapCell csiA.repr && sumHasHeapCell csiB.repr)
-                  (do -- Prefer a self-link as the tail-looped second child so
-                      -- spine traversal (`List Plan`, `Tree` right-spine) loops
-                      -- directly without stack allocas or indirect branches.
-                      let ((s1, csi1, fv1), (s2, csi2, fv2)) =
-                            if sA == si.sumId && sB /= si.sumId
-                              then ((sB, csiB, fvB), (sA, csiA, fvA))
-                              else ((sA, csiA, fvA), (sB, csiB, fvB))
-                      ifST (s1 == s2)
-                        (do d1 <- emitIsDyingSum ctx fv1 (Just csi1)
-                            c1 <- emitSelect ctx d1 fv1 nullPtr
-                            d2 <- emitIsDyingSum ctx fv2 (Just csi2)
-                            d2BB <- mkBB ctx "scc.d2"
-                            spBB <- mkBB ctx "scc.sp"
-                            doneBB <- mkBB ctx "scc.done"
-                            curBB <- getInsertBlock ctx
-                            emitCondBr ctx d2 d2BB doneBB
-                            setInsertPoint ctx d2BB
-                            has1 <- emitICmp ctx "ne" c1 nullPtr
-                            emitCondBr ctx has1 spBB doneBB
-                            setInsertPoint ctx spBB
-                            let sp1 : Step LlvmVal = case shape of
-                                  Fixed _ => Fixed s1
-                                  Stored _ => Stored (mkConst lPtr (llvmGlobalRef (sumReleaseName s1)))
-                            pushRelease ctx (Pending c1 sp1)
-                            more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
-                            spEndBB <- getInsertBlock ctx
-                            emitBr ctx doneBB
-                            setInsertPoint ctx doneBB
-                            (nextPhi, nextCell) <- createPhi ctx lPtr "scc.nx"
-                            (pushPhi, nextPushed) <- createPhi ctx lI64 "scc.np"
-                            addPhiIncoming ctx nextPhi c1 curBB
-                            addPhiIncoming ctx pushPhi initPushed curBB
-                            addPhiIncoming ctx nextPhi fv2 d2BB
-                            addPhiIncoming ctx pushPhi initPushed d2BB
-                            addPhiIncoming ctx nextPhi fv2 spEndBB
-                            addPhiIncoming ctx pushPhi more spEndBB
-                            freeSumCell ctx curCell si.sumId cl
-                            hasNext <- emitICmp ctx "ne" nextCell nullPtr
-                            tailOrPop hasNext (Fixed s2) nextCell nextPushed)
-                        (do d1 <- emitIsDyingSum ctx fv1 (Just csi1)
-                            d2 <- emitIsDyingSum ctx fv2 (Just csi2)
-                            freeSumCell ctx curCell si.sumId cl
-                            d2BB <- mkBB ctx "scc.d2"; not2BB <- mkBB ctx "scc.nd2"
-                            bothBB <- mkBB ctx "scc.both"; only2BB <- mkBB ctx "scc.o2"
-                            only1BB <- mkBB ctx "scc.o1"; noneBB <- mkBB ctx "scc.none"
-                            emitCondBr ctx d2 d2BB not2BB
-                            setInsertPoint ctx d2BB
-                            emitCondBr ctx d1 bothBB only2BB
-                            setInsertPoint ctx bothBB
-                            let sp1 : Step LlvmVal = case shape of
-                                  Fixed _ => Fixed s1
-                                  Stored _ => Stored (mkConst lPtr (llvmGlobalRef (sumReleaseName s1)))
-                            pushRelease ctx (Pending fv1 sp1)
-                            more <- emitBinOpFlags ctx "add" "nuw" initPushed (ci64 1)
-                            stepDirect s2 fv2 more
-                            setInsertPoint ctx only2BB
-                            stepDirect s2 fv2 initPushed
-                            setInsertPoint ctx not2BB
-                            emitCondBr ctx d1 only1BB noneBB
-                            setInsertPoint ctx only1BB
-                            stepDirect s1 fv1 initPushed
-                            setInsertPoint ctx noneBB
-                            addPhiIncoming ctx popPushedPhi initPushed noneBB
-                            emitBr ctx popOrRetBB))
-                  (runCursor cl rev)
-              _ => runCursor cl rev
-          fs => runCursor cl fs)
+            ifST multiArm
+              (do bb <- getCursorFreeBlock cursor fm; emitBr ctx bb)
+              (do emitCellFree ctx curCell fm
+                  nc <- loadAt ctx lPtr ncS 0 0
+                  ns <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
+                  np <- loadAt ctx lI64 npS 0 0
+                  has <- emitICmp ctx "ne" nc nullPtr
+                  tailOrPop has ns nc np)
+      emitGroupedCtorSwitch ctx curCell si "c" defBB arms
+        (\arm => ifST (not arm.hasManaged && multiArm) (map Just (getFreePopBlock arm.freeMode)) (pure Nothing))
+        (\arm => do
+          children <- newSTRef (the (List (Ty, LlvmVal)) [])
+          forEachManagedField ctx curCell arm.rep (\slot, fv => do
+            crossing <- anyListST (\sid => resumesIn (Just myGrp) <$> lookupSumEntry mod.sumSccGroup sid)
+                                  (releaseTargets mod.layouts slot.ty)
+            ifST crossing (modifySTRef children ((slot.ty, fv) ::)) (emitDropOfTy ctx fv slot.ty DropFull))
+          rev <- readSTRef children
+          case rev of
+            [] =>
+              ifST multiArm
+                (do bb <- getFreePopBlock arm.freeMode; emitBr ctx bb)
+                (do emitCellFree ctx curCell arm.freeMode
+                    bb <- getInsertBlock ctx; addPhiIncoming ctx popPushedPhi initPushed bb; emitBr ctx popOrRetBB)
+            [(TSum cSid, fv)] => case findSum cSid mod.layouts of
+              Just csi => ifST (sumHasHeapCell csi.repr)
+                (do dying <- emitIsDyingSum ctx fv (Just csi)
+                    ifST multiArm
+                      (branchSingleTail arm.freeMode cSid dying fv initPushed)
+                      (do emitCellFree ctx curCell arm.freeMode
+                          tailOrPop dying (Fixed cSid) fv initPushed))
+                (runCursor arm.freeMode rev)
+              Nothing => do
+                dying <- emitIsDyingSum ctx fv Nothing
+                ifST multiArm
+                  (branchSingleTail arm.freeMode cSid dying fv initPushed)
+                  (do emitCellFree ctx curCell arm.freeMode
+                      tailOrPop dying (Fixed cSid) fv initPushed)
+            [(TSum sB, fvB), (TSum sA, fvA)] =>
+              case (findSum sA mod.layouts, findSum sB mod.layouts) of
+                (Just csiA, Just csiB) =>
+                  ifST (sumHasHeapCell csiA.repr && sumHasHeapCell csiB.repr)
+                    (do -- Prefer a self-link as the tail-looped second child so
+                        -- spine traversal (`List Plan`, `Tree` right-spine) loops
+                        -- directly without stack allocas or indirect branches.
+                        let ((s1, csi1, fv1), (s2, csi2, fv2)) =
+                              if sA == si.sumId && sB /= si.sumId
+                                then ((sB, csiB, fvB), (sA, csiA, fvA))
+                                else ((sA, csiA, fvA), (sB, csiB, fvB))
+                        d1 <- emitIsDyingSum ctx fv1 (Just csi1)
+                        d2 <- emitIsDyingSum ctx fv2 (Just csi2)
+                        ifST multiArm
+                          (branchPairTail arm.freeMode s1 s2 d1 fv1 d2 fv2)
+                          (emitPairBody arm.freeMode s1 s2 d1 fv1 d2 fv2))
+                    (runCursor arm.freeMode rev)
+                _ => runCursor arm.freeMode rev
+            fs => runCursor arm.freeMode fs)
+      forEachVecST pairTailList (\e => do
+        setInsertPoint ctx e.block
+        emitPairBody e.key.freeMode e.key.firstSid e.key.secondSid e.d1Val e.v1Val e.d2Val e.v2Val)
+      forEachVecST singleTailList (\e => do
+        setInsertPoint ctx e.block
+        emitCellFree ctx curCell e.key.freeMode
+        tailOrPop e.dyingVal (Fixed e.key.targetSid) e.cellVal e.pushedVal)
+      mFin <- readSTRef cursorFinishRef
+      whenJustST mFin (\(finishBB, MkCursor ncS nsS npS) => do
+        forEachVecST cursorFreeList (\(fm, bb) => do
+          setInsertPoint ctx bb
+          emitCellFree ctx curCell fm
+          emitBr ctx finishBB)
+        setInsertPoint ctx finishBB
+        nc <- loadAt ctx lPtr ncS 0 0
+        ns <- mapStored nsS (\slot => loadAt ctx lPtr slot 0 0)
+        np <- loadAt ctx lI64 npS 0 0
+        has <- emitICmp ctx "ne" nc nullPtr
+        tailOrPop has ns nc np)
+      forEachVecST freePopList (\(sz, bb) => do
+        setInsertPoint ctx bb
+        emitFreeSized ctx curCell sz
+        addPhiIncoming ctx popPushedPhi initPushed bb
+        emitBr ctx popOrRetBB)
 
 emitSumSpineRelease : ModCtx s -> SumLayoutInfo -> ST s ()
 emitSumSpineRelease mod si = do
@@ -567,23 +966,73 @@ emitSumSpineRelease mod si = do
           setInsertPoint ctx retBB; emitRetVoid ctx
           setInsertPoint ctx defBB; freeTokCall ctx curCell; emitBr ctx retBB
           setInsertPoint ctx loopBB
-          emitSumCtorFieldSwitch ctx curCell si "c" defBB (\cl => do
-            selfRef <- newSTRef (the (Maybe LlvmVal) Nothing)
-            forEachManagedField ctx curCell cl (\slot, fv =>
-              ifST (slot.ty == TSum si.sumId)
-                (writeSTRef selfRef (Just fv))
-                (emitDropOfTy ctx fv slot.ty DropFull))
-            mNext <- readSTRef selfRef
-            case mNext of
-              Nothing => do
-                freeSumCell ctx curCell si.sumId cl
-                emitBr ctx retBB
-              Just nextCell => do
-                dying <- emitIsDyingSum ctx nextCell (Just si)
-                freeSumCell ctx curCell si.sumId cl
+          arms <- groupReleaseArms ctx.mod si True
+          let multiArm = case arms of (_ :: _ :: _) => True; _ => False
+          freeRetMap <- newSTNatMap 4
+          freeRetList <- newSTVec 4
+          let getFreeRetBlock : CellFreeMode -> ST s BlockId
+              getFreeRetBlock FreeUnsized = pure defBB
+              getFreeRetBlock (FreeSized sz) = do
+                mbb <- lookupNatMap freeRetMap sz
+                case mbb of
+                  Just bb => pure bb
+                  Nothing => do
+                    bb <- mkBB ctx ("free.ret." ++ show sz)
+                    insertNatMap freeRetMap sz bb
+                    _ <- pushSTVec freeRetList (sz, bb)
+                    pure bb
+          freeContMap <- newSTRef (the (SM.SortedMap CellFreeMode SpineContEntry) SM.empty)
+          freeContList <- newSTVec 4
+          let branchFreeCont : CellFreeMode -> LlvmVal -> LlvmVal -> ST s ()
+              branchFreeCont fm dying nextCell = do
+                cm <- readSTRef freeContMap
+                entry <- case SM.lookup fm cm of
+                  Just e => pure e
+                  Nothing => do
+                    let nm = case fm of FreeUnsized => "free.cont.tok"; FreeSized sz => "free.cont." ++ show sz
+                    bb <- mkBB ctx nm
+                    (dPhi, dVal) <- createPhiIn ctx bb lI1 "sp.d"
+                    (nPhi, nVal) <- createPhiIn ctx bb lPtr "sp.nx"
+                    let e = MkSpineContEntry fm bb dPhi nPhi dVal nVal
+                    writeSTRef freeContMap (SM.insert fm e cm)
+                    _ <- pushSTVec freeContList e
+                    pure e
                 curBB <- getInsertBlock ctx
-                addPhiIncoming ctx cellPhi nextCell curBB
-                emitCondBr ctx dying loopBB retBB)
+                addPhiIncoming ctx entry.dyingPhi dying curBB
+                addPhiIncoming ctx entry.nextPhi nextCell curBB
+                emitBr ctx entry.block
+          emitGroupedCtorSwitch ctx curCell si "c" defBB arms
+            (\arm => ifST (not arm.hasManaged && multiArm) (map Just (getFreeRetBlock arm.freeMode)) (pure Nothing))
+            (\arm => do
+              selfRef <- newSTRef (the (Maybe LlvmVal) Nothing)
+              forEachManagedField ctx curCell arm.rep (\slot, fv =>
+                ifST (slot.ty == TSum si.sumId)
+                  (writeSTRef selfRef (Just fv))
+                  (emitDropOfTy ctx fv slot.ty DropFull))
+              mNext <- readSTRef selfRef
+              case mNext of
+                Nothing =>
+                  ifST multiArm
+                    (do bb <- getFreeRetBlock arm.freeMode; emitBr ctx bb)
+                    (do emitCellFree ctx curCell arm.freeMode; emitBr ctx retBB)
+                Just nextCell => do
+                  dying <- emitIsDyingSum ctx nextCell (Just si)
+                  ifST multiArm
+                    (branchFreeCont arm.freeMode dying nextCell)
+                    (do emitCellFree ctx curCell arm.freeMode
+                        curBB <- getInsertBlock ctx
+                        addPhiIncoming ctx cellPhi nextCell curBB
+                        emitCondBr ctx dying loopBB retBB))
+          forEachVecST freeContList (\e => do
+            setInsertPoint ctx e.block
+            emitCellFree ctx curCell e.freeMode
+            curBB <- getInsertBlock ctx
+            addPhiIncoming ctx cellPhi e.nextVal curBB
+            emitCondBr ctx e.dyingVal loopBB retBB)
+          forEachVecST freeRetList (\(sz, bb) => do
+            setInsertPoint ctx bb
+            emitFreeSized ctx curCell sz
+            emitBr ctx retBB)
     _ => emitRetVoid ctx)
   pure ()
 
@@ -593,9 +1042,31 @@ emitSumRelease mod si = do
   _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
     [cell] => do
       defBB <- mkBB ctx "def"
-      emitSumCtorFieldSwitch ctx cell si "rel.c" defBB (\cl => do
-        forEachManagedField ctx cell cl (\slot, fv => emitDropOfTy ctx fv slot.ty DropFull)
-        freeSumCell ctx cell si.sumId cl
+      arms <- groupReleaseArms ctx.mod si True
+      let multiArm = case arms of (_ :: _ :: _) => True; _ => False
+      freeSzMap <- newSTNatMap 4
+      freeSzList <- newSTVec 4
+      let getFreeBlock : CellFreeMode -> ST s BlockId
+          getFreeBlock FreeUnsized = pure defBB
+          getFreeBlock (FreeSized sz) = do
+            mbb <- lookupNatMap freeSzMap sz
+            case mbb of
+              Just bb => pure bb
+              Nothing => do
+                bb <- mkBB ctx ("free.sz." ++ show sz)
+                insertNatMap freeSzMap sz bb
+                _ <- pushSTVec freeSzList (sz, bb)
+                pure bb
+      emitGroupedCtorSwitch ctx cell si "rel.c" defBB arms
+        (\arm => ifST (not arm.hasManaged && multiArm) (map Just (getFreeBlock arm.freeMode)) (pure Nothing))
+        (\arm => do
+          forEachManagedField ctx cell arm.rep (\slot, fv => emitDropOfTy ctx fv slot.ty DropFull)
+          ifST multiArm
+            (do bb <- getFreeBlock arm.freeMode; emitBr ctx bb)
+            (do emitCellFree ctx cell arm.freeMode; emitRetVoid ctx))
+      forEachVecST freeSzList (\(sz, bb) => do
+        setInsertPoint ctx bb
+        emitFreeSized ctx cell sz
         emitRetVoid ctx)
       setInsertPoint ctx defBB; freeTokCall ctx cell; emitRetVoid ctx
     _ => emitRetVoid ctx)

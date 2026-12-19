@@ -6,8 +6,10 @@ module UOp.Emit.LLVM.Control
 import Data.Bits
 import Data.List
 import Data.Maybe
+import Data.SnocList
 import Data.String
 import Linear.ST
+import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
@@ -28,6 +30,8 @@ import UOp.Typed
 import UOp.Types
 
 %hide Prelude.(>>)
+%hide StrIter.unpack
+%hide StrIter.foldl
 %default total
 
 public export
@@ -42,65 +46,73 @@ isAsciiDigitC c = c >= '0' && c <= '9'
 isAsciiUpperC : Char -> Bool
 isAsciiUpperC c = c >= 'A' && c <= 'Z'
 
-stripLastFnSuffix : List Char -> List Char
-stripLastFnSuffix cs =
-  case findLastTag (reverse cs) [] of
-    Just prefixRev => reverse prefixRev
-    Nothing        => cs
+matchLiteralAt : String -> Nat -> String -> Nat -> Nat -> Bool
+matchLiteralAt _ _ _ _ Z = True
+matchLiteralAt hay hi pat pi (S rem) =
+  StrIter.strCharAt hay (cast hi) == StrIter.strCharAt pat (cast pi)
+  && matchLiteralAt hay (S hi) pat (S pi) rem
+
+-- Trim trailing `__f<digits>` from the half-open slice `[lo, hi)`.
+stripLastFnSuffixEnd : String -> Nat -> Nat -> Nat
+stripLastFnSuffixEnd s lo hi = scanDigits (minus hi lo) hi False
   where
-    findLastTag : List Char -> List Char -> Maybe (List Char)
-    findLastTag [] _ = Nothing
-    findLastTag ('f' :: '_' :: '_' :: rest) digits =
-      if not (isNil digits) && all isAsciiDigitC digits then Just rest else Nothing
-    findLastTag (c :: rest) digits =
-      if isAsciiDigitC c then findLastTag rest (c :: digits) else Nothing
+    scanDigits : Nat -> Nat -> Bool -> Nat
+    scanDigits Z _ _ = hi
+    scanDigits (S k) pos seen =
+      let prev = minus pos 1
+      in if isAsciiDigitC (StrIter.strCharAt s (cast prev))
+           then scanDigits k prev True
+           else if seen && pos >= lo + 3
+                   && StrIter.strCharAt s (cast (minus pos 1)) == 'f'
+                   && StrIter.strCharAt s (cast (minus pos 2)) == '_'
+                   && StrIter.strCharAt s (cast (minus pos 3)) == '_'
+                  then minus pos 3
+                  else hi
 
-stripModPrefixes : List Char -> (List Char, List Char)
-stripModPrefixes cs = go cs cs []
+findUnderscore : String -> Nat -> Nat -> Maybe Nat
+findUnderscore s i hi = go (minus hi i) i
   where
-    splitU : List Char -> Maybe (List Char, List Char)
-    splitU []            = Nothing
-    splitU ('_' :: rest) = Just ([], rest)
-    splitU (c :: rest)   = map (\(h, t) => (c :: h, t)) (splitU rest)
+    go : Nat -> Nat -> Maybe Nat
+    go Z _ = Nothing
+    go (S k) j = if StrIter.strCharAt s (cast j) == '_' then Just j else go k (S j)
 
-    go : List Char -> List Char -> List Char -> (List Char, List Char)
-    go []          cur acc = (acc, cur)
-    go (_ :: step) cur acc =
-      case splitU cur of
-        Nothing => (acc, cur)
-        Just (seg, rest) =>
-          case seg of
-            (c0 :: _) => if isAsciiUpperC c0 then go step rest (acc ++ seg ++ ['.']) else (acc, cur)
-            []        => (acc, cur)
-
-stripBlockPrefixes : List Char -> (List Char, List Char)
-stripBlockPrefixes cs = go cs cs []
+collectModPrefixes : String -> Nat -> Nat -> SnocList String -> (SnocList String, Nat)
+collectModPrefixes s lo hi acc = go (minus hi lo) lo acc
   where
-    casePfx : List Char
-    casePfx = unpack "case_block_in_"
+    go : Nat -> Nat -> SnocList String -> (SnocList String, Nat)
+    go Z i out = (out, i)
+    go (S k) i out =
+      if i >= hi || not (isAsciiUpperC (StrIter.strCharAt s (cast i)))
+        then (out, i)
+        else case findUnderscore s (S i) hi of
+          Nothing => (out, i)
+          Just u  => go k (S u) (out :< substr i (minus u i) s :< ".")
 
-    withPfx : List Char
-    withPfx = unpack "with_block_in_"
-
-    go : List Char -> List Char -> List Char -> (List Char, List Char)
-    go []          cur acc = (acc, cur)
-    go (_ :: step) cur acc =
-      if isPrefixOf casePfx cur
-        then go step (drop 14 cur) (acc ++ unpack "case block in ")
-      else if isPrefixOf withPfx cur
-        then go step (drop 14 cur) (acc ++ unpack "with block in ")
-      else (acc, cur)
+collectBlockPrefixes : String -> Nat -> Nat -> SnocList String -> (SnocList String, Nat)
+collectBlockPrefixes s lo hi acc = go (minus hi lo) lo acc
+  where
+    go : Nat -> Nat -> SnocList String -> (SnocList String, Nat)
+    go Z i out = (out, i)
+    go (S k) i out =
+      if i + 14 <= hi && matchLiteralAt s i "case_block_in_" 0 14
+        then go k (i + 14) (out :< "case block in ")
+      else if i + 14 <= hi && matchLiteralAt s i "with_block_in_" 0 14
+        then go k (i + 14) (out :< "with block in ")
+      else (out, i)
 
 public export
 demangleCrashFnName : String -> String
 demangleCrashFnName fnName =
-  case unpack fnName of
-    ('i' :: 'd' :: 'r' :: '_' :: body0) =>
-      let body1 = stripLastFnSuffix body0
-          (modOut, body2) = stripModPrefixes body1
-          (blkOut, body3) = stripBlockPrefixes body2
-      in pack (modOut ++ blkOut ++ body3)
-    _ => fnName
+  let n = length fnName
+  in if n >= 4 && matchLiteralAt fnName 0 "idr_" 0 4
+       then let hi1 = stripLastFnSuffixEnd fnName 4 n
+                (modAcc, lo2) = collectModPrefixes fnName 4 hi1 [<]
+                (allAcc, lo3) = collectBlockPrefixes fnName lo2 hi1 modAcc
+                tail = substr lo3 (minus hi1 lo3) fnName
+            in case allAcc of
+                 [<] => tail
+                 _   => fastConcat ((allAcc :< tail) <>> [])
+       else fnName
 
 emitCrashCall : FnCtx s -> Loc -> CrashPayload LlvmVal -> ST s ()
 emitCrashCall fc loc payload = do
