@@ -13,6 +13,7 @@ import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
+import UOp.HashName
 import UOp.Op
 import public UOp.Pass.STTables
 import UOp.Typed
@@ -167,22 +168,10 @@ retargetCall nd name args = case nd.instr of
   _ => nd
 
 startsWithStr : String -> String -> Bool
-startsWithStr pref s =
-  let plen = length pref
-  in length s >= plen && substr 0 plen s == pref
+startsWithStr = fastHasPrefix
 
 containsSubstr : String -> String -> Bool
-containsSubstr needle hay =
-  let nlen = length needle
-      hlen = length hay
-  in if nlen == 0 then True
-     else if hlen < nlen then False
-     else go 0 (S (minus hlen nlen)) nlen
-  where
-    go : Nat -> Nat -> Nat -> Bool
-    go _ Z _ = False
-    go i (S rem) nlen =
-      if substr i nlen hay == needle then True else go (S i) rem nlen
+containsSubstr = fastHasSubstr
 
 public export
 isCaseOrWithHelper : String -> Bool

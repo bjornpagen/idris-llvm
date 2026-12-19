@@ -155,6 +155,23 @@ smInsert k v t =
     SMT _ l nh nk nv r => SMT RBBlack l nh nk nv r
     SME                => SME
 
+smInsWith : (v -> v -> v) -> Bits64 -> String -> v -> StrMap v -> StrMap v
+smInsWith _ hk k v SME = SMT RBRed SME hk k v SME
+smInsWith f hk k v (SMT col l nh nk nv r) =
+  if hk < nh then smBalance col (smInsWith f hk k v l) nh nk nv r
+  else if hk > nh then smBalance col l nh nk nv (smInsWith f hk k v r)
+  else case compare k nk of
+    LT => smBalance col (smInsWith f hk k v l) nh nk nv r
+    GT => smBalance col l nh nk nv (smInsWith f hk k v r)
+    EQ => SMT col l nh nk (f v nv) r
+
+public export
+smInsertWith : (v -> v -> v) -> String -> v -> StrMap v -> StrMap v
+smInsertWith f k v t =
+  case smInsWith f (hashName64 k) k v t of
+    SMT _ l nh nk nv r => SMT RBBlack l nh nk nv r
+    SME                => SME
+
 -- Physical cell header, word, builder, and niche constants
 
 public export

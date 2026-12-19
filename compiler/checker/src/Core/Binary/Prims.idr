@@ -238,18 +238,30 @@ advanceWriteIO b loc n = do
   used <- readIORef b.usedRef
   writeIORef b.usedRef (used + n)
 
+growAndWriteIO : BinCursor -> (need, loc : Int) -> (Buffer -> Int -> IO ()) -> PrimIO (Either Error ())
+growAndWriteIO b need loc write w =
+  let MkIORes mBuf w1 = toPrim (ensureSpaceIO b need loc) w in
+  case mBuf of
+    Nothing => MkIORes (Left (InternalError "Buffer expansion failed")) w1
+    Just buf =>
+      let MkIORes () w2 = toPrim (write buf loc) w1
+          MkIORes () w3 = toPrim (advanceWriteIO b loc need) w2 in
+      MkIORes (Right ()) w3
+
 %inline
 writeFixed : BinCursor -> (need : Int) -> (Buffer -> Int -> IO ()) -> Core ()
-writeFixed b need write
-    = do True <- coreLift $ do
-           loc <- readIORef b.locRef
-           Just buf <- ensureSpaceIO b need loc
-             | Nothing => pure False
-           write buf loc
-           advanceWriteIO b loc need
-           pure True
-           | False => throw (InternalError "Buffer expansion failed")
-         pure ()
+writeFixed b need write = coreResult $ \w =>
+  let MkIORes loc w1 = toPrim (readIORef b.locRef) w
+      MkIORes size w2 = toPrim (readIORef b.sizeRef) w1 in
+  case size - loc >= need of
+    True =>
+      let MkIORes buf w3 = toPrim (readIORef b.bufRef) w2
+          MkIORes () w4 = toPrim (write buf loc) w3
+          MkIORes () w5 = toPrim (writeIORef b.locRef (loc + need)) w4
+          MkIORes used w6 = toPrim (readIORef b.usedRef) w5
+          MkIORes () w7 = toPrim (writeIORef b.usedRef (used + need)) w6 in
+      MkIORes (Right ()) w7
+    False => growAndWriteIO b need loc write w2
 
 %inline
 readFixed : BinCursor -> (need : Int) -> (Buffer -> Int -> IO a) -> Core (Maybe a)
@@ -393,8 +405,8 @@ putNatural {b} k
          then tag n
          else if n < 16384
                  then writeFixed b 2 (\buf, loc => do
-                        setBits8 buf loc (cast (n `mod` 128 + 128))
-                        setBits8 buf (loc + 1) (cast (n `div` 128)))
+                        setBits8 buf loc (cast (prim__or_Int (prim__and_Int n 127) 128))
+                        setBits8 buf (loc + 1) (cast (prim__shr_Int n 7)))
                  else writeFixed b 10 (\buf, loc => do
                         setBits8 buf loc 255
                         setBits8 buf (loc + 1) 255

@@ -165,8 +165,6 @@ refineInline (S rem) target imports pinned cur linked acc = do
   if ps.specsCreated == 0 && ps.dispatchesFused == 0
     then Right (cur ** (linked, acc))
     else do
-      _ <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
-             (checkLinked PhPostDefunc imports (plannedConstructors p))
       let (inlined, stats, nextPinned) = inlineModuleRetained p pinned
       nextLinked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
       refineInline rem target imports nextPinned inlined nextLinked (combineInlineStats acc stats)

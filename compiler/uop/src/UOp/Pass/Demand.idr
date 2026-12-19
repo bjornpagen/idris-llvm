@@ -175,11 +175,12 @@ observeCalls m =
   -- Without a named entry the module does not delimit its public interface.
   in Observed m (if found then uses else foldl (\acc, f => pin f.fnName acc) uses m.fns)
   where
+    combineUses : Uses -> Uses -> Uses
+    combineUses a b = Seen (a.outside + b.outside) (combine a.boundary b.boundary)
+                           (a.observesReturn || b.observesReturn)
+
     use : String -> Uses -> StrMap Uses -> StrMap Uses
-    use name a acc =
-      let b = fromMaybe (Seen 0 PrivateCall False) (smLookup name acc)
-      in smInsert name (Seen (a.outside + b.outside) (combine a.boundary b.boundary)
-                         (a.observesReturn || b.observesReturn)) acc
+    use name a acc = smInsertWith combineUses name a acc
 
     pin : String -> StrMap Uses -> StrMap Uses
     pin name = use name (Seen 0 FixedABI True)
@@ -194,7 +195,9 @@ observeCalls m =
     visit : (Bool, StrMap Uses) -> FnGraph -> (Bool, StrMap Uses)
     visit (found, acc) f =
       let scheduled = placementCandidate f
-          next = if exposedRoot m.entryName f then pin f.fnName acc else acc
+          isRoot = scheduled || f.fnName == m.entryName || f.fnName == "idris_main"
+                   || isLibraryRoot f.fnName || isGpuKernelFn f
+          next = if isRoot then pin f.fnName acc else acc
           -- A closed dispatcher's call is explicit. Only after inference
           -- and leaf verification can it become a placement.
           fixed = if scheduled then foldl pinDispatch next f.nodes else next

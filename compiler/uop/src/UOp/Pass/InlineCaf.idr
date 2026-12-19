@@ -223,9 +223,19 @@ memoizePureCafs mod =
      else runST (\s => do
        let nFns      = length mod.fns
            fnNameMap = buildNameIdx 0 mod.fns smEmpty
-           uniqTys   : List Ty
-           uniqTys   = concatMap (\fg => maybe [] (mapMaybe uniqueTy) fg.rootArgs) mod.fns
+           sumCap    = foldl (\m, (sid, _) => max m (S sid)) 0 mod.sums
            sumBound  = S (length mod.sums * 8 + 32)
+       uniqSums  <- newSTBitSet sumCap
+       uniqOtherRef <- newSTRef (the (List Ty) [])
+       forEachST mod.fns (\fg =>
+         forEachST (fromMaybe [] fg.rootArgs) (\a =>
+           whenST (a.argMode == Unique) $ case a.argTy of
+             TSum sid =>
+               ifST (sid < sumCap) (setBitST uniqSums sid)
+                 (modifySTRef uniqOtherRef (\xs => if elem (TSum sid) xs then xs else TSum sid :: xs))
+             otherTy =>
+               modifySTRef uniqOtherRef (\xs => if elem otherTy xs then xs else otherTy :: xs)))
+       uniqOther <- readSTRef uniqOtherRef
        edges     <- newSTIdTable {s} nFns (the (List Nat) [])
        callSites <- newSTArray nFns (the Nat 0)
        inLoop    <- newSTBitSet nFns
@@ -284,23 +294,30 @@ memoizePureCafs mod =
                unlessST seen (do setBitST mayMulti v; _ <- pushSTVec wl v; pure ()))
              pure True)
        let sumTbl = keyIndex fst mod.sums
+           isUniqueRetTy : Ty -> ST s Bool
+           isUniqueRetTy (TSum sid) =
+             ifST (sid < sumCap) (testBitST uniqSums sid) (pure (elem (TSum sid) uniqOther))
+           isUniqueRetTy t = pure (elem t uniqOther)
+
            syntacticCafOk : Nat -> FnGraph -> ST s Bool
            syntacticCafOk fi fg =
-             ifST (fg.fnName == mod.entryName || fg.retTy == TUnit
-                   || not (freshNullary fg) || elem fg.retTy uniqTys)
+             ifST (not (freshNullary fg) || fg.fnName == mod.entryName || fg.retTy == TUnit)
                (pure False) $ do
-                 table <- testBitST tableRoots fi
-                 bad <- testBitST escaped fi
-                 ic <- testBitST inCycle fi
-                 mm <- testBitST mayMulti fi
-                 ifST (ic || not mm || bad || not (cafBodyOk table fg)) (pure False)
-                      (isPureCafRetTyST sumTbl sumBound table fg.retTy)
+                 isUniq <- isUniqueRetTy fg.retTy
+                 ifST isUniq (pure False) $ do
+                   table <- testBitST tableRoots fi
+                   bad <- testBitST escaped fi
+                   ic <- testBitST inCycle fi
+                   mm <- testBitST mayMulti fi
+                   ifST (ic || not mm || bad || not (cafBodyOk table fg)) (pure False)
+                        (isPureCafRetTyST sumTbl sumBound table fg.retTy)
+       eligSet <- newSTBitSet nFns
        eligRef <- newSTRef False
        eiRef   <- newSTRef (the Nat 0)
        forEachST mod.fns (\fg => do
          fi <- readSTRef eiRef; writeSTRef eiRef (S fi)
-         el <- readSTRef eligRef
-         unlessST el (do ok <- syntacticCafOk fi fg; whenST ok (writeSTRef eligRef True)))
+         ok <- syntacticCafOk fi fg
+         whenST ok (do setBitST eligSet fi; writeSTRef eligRef True))
        hasElig <- readSTRef eligRef
        ifST (not hasElig) (pure (mod, 0)) (do
          localImp <- newSTBitSet nFns
@@ -339,7 +356,7 @@ memoizePureCafs mod =
          fiRef  <- newSTRef (the Nat 0)
          forEachST mod.fns (\fg => do
            fi <- readSTRef fiRef; writeSTRef fiRef (S fi)
-           sOk <- syntacticCafOk fi fg
+           sOk <- testBitST eligSet fi
            canCaf <- ifST (not sOk) (pure False) (do
                        imp <- reachesImpure fi; pure (not imp))
            ifST canCaf
@@ -349,9 +366,6 @@ memoizePureCafs mod =
          cnt  <- readSTRef cntRef
          pure ({ fns := fns' } mod, cnt)))
   where
-    uniqueTy : BlockArg -> Maybe Ty
-    uniqueTy a = if a.argMode == Unique then Just a.argTy else Nothing
-
     candidate : FnGraph -> Bool
     candidate fg = fg.fnName /= mod.entryName && fg.retTy /= TUnit && maybe False null fg.rootArgs
 

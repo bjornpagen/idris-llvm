@@ -21,6 +21,12 @@ logString "" n msg = coreLift $ putStrLn
 logString str n msg = coreLift $ putStrLn
     $ "LOG " ++ str ++ ":" ++ show n ++ ": " ++ msg
 
+export
+isLogEnabled : {auto c : Ref Ctxt Defs} -> Core Bool
+isLogEnabled = do
+    opts <- getSession
+    pure (logEnabled opts)
+
 unverifiedLogging : {auto c : Ref Ctxt Defs} ->
                     String -> Nat -> Core Bool
 unverifiedLogging str Z = pure True
@@ -34,15 +40,32 @@ logging : {auto c : Ref Ctxt Defs} ->
           LogTopic -> Nat -> Core Bool
 logging s n = unverifiedLogging s.topic n
 
+export
+logTermSlow : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
+              LogTopic -> Nat -> Lazy String -> Term vars -> Core ()
+logTermSlow s n msg tm
+    = when !(logging s n)
+        $ do tm' <- toFullNames tm
+             logString s.topic n $ msg ++ ": " ++ show tm'
+
 ||| Log message with a term, translating back to human readable names first.
+%inline
 export
 logTerm : {vars : _} ->
           {auto c : Ref Ctxt Defs} ->
           LogTopic -> Nat -> Lazy String -> Term vars -> Core ()
+logTerm s Z msg tm = logTermSlow s Z msg tm
 logTerm s n msg tm
+    = do True <- isLogEnabled | False => pure ()
+         logTermSlow s n msg tm
+
+export
+logSlow : {auto c : Ref Ctxt Defs} ->
+          LogTopic -> Nat -> Lazy String -> Core ()
+logSlow s n msg
     = when !(logging s n)
-        $ do tm' <- toFullNames tm
-             logString s.topic n $ msg ++ ": " ++ show tm'
+        $ logString s.topic n msg
 
 ||| Log a message with the given log level. Use increasingly
 ||| high log level numbers for more granular logging.
@@ -52,13 +75,16 @@ logTerm s n msg tm
 ||| `logC "topic" 10 $ do pure ""message \{show !(toFullNames fn)}""`.
 ||| This will enfore that additional computation happends only when needed.
 ||| `do` before `pure` in this case ensures the correct bounds.
+%inline
 export
 log : {auto c : Ref Ctxt Defs} ->
       LogTopic -> Nat -> Lazy String -> Core ()
+log s Z msg = logString s.topic Z msg
 log s n msg
-    = when !(logging s n)
-        $ logString s.topic n msg
+    = do True <- isLogEnabled | False => pure ()
+         logSlow s n msg
 
+export
 unverifiedLogC : {auto c : Ref Ctxt Defs} ->
                  String -> Nat -> Core String -> Core ()
 unverifiedLogC str n cmsg
@@ -70,7 +96,10 @@ unverifiedLogC str n cmsg
 export
 logC : {auto c : Ref Ctxt Defs} ->
        LogTopic -> Nat -> Core String -> Core ()
-logC s = unverifiedLogC s.topic
+logC s Z cmsg = unverifiedLogC s.topic Z cmsg
+logC s n cmsg
+    = do True <- isLogEnabled | False => pure ()
+         unverifiedLogC s.topic n cmsg
 
 nano : Integer
 nano = 1000000000

@@ -77,6 +77,32 @@ fastHasPrefix pfx s =
         then go k (i + 1)
         else False
 
+||| Zero-allocation exact scalar substring search without allocating slices.
+public export
+fastHasSubstr : String -> String -> Bool
+fastHasSubstr needle hay =
+  let nn : Int = prim__strLength needle
+      hn : Int = prim__strLength hay
+  in if nn <= 0 then True
+     else if hn < nn then False
+     else let c0 = strCharAt needle 0
+              lastStart = hn - nn
+          in scan (cast (lastStart + 1)) 0 c0 nn
+  where
+    matchAt : Nat -> Int -> Int -> Bool
+    matchAt Z _ _ = True
+    matchAt (S rem) ni hi =
+      if strCharAt needle ni == strCharAt hay hi
+        then matchAt rem (ni + 1) (hi + 1)
+        else False
+
+    scan : Nat -> Int -> Char -> Int -> Bool
+    scan Z _ _ _ = False
+    scan (S rem) pos c0 nn =
+      if strCharAt hay pos == c0 && matchAt (cast (nn - 1)) 1 (pos + 1)
+        then True
+        else scan rem (pos + 1) c0 nn
+
 ||| Parse a non-empty ASCII decimal suffix starting at scalar offset `off`
 ||| without unpacking the string to a `List Char`.
 public export
