@@ -52,15 +52,30 @@ import UOp.Types
 
 %default covering
 
+-- Non-termination is divergence, never a missing-clause crash. Only library
+-- definitions that are non-covering, escape-hatched, or in stdlib modules
+-- whose bodies emit runtime guards, exits, memo forces, or premise crashes
+-- need per-callsite specialization for caller location attribution.
+isCoveringDef : GlobalDef -> Bool
+isCoveringDef gdef = case gdef.totality.isCovering of
+  IsCovering => not gdef.isEscapeHatch
+  _          => False
+
 isCrashCapableLib : Name -> GlobalDef -> Bool
 isCrashCapableLib fullN gdef =
-  not (isTrustedTotal gdef) || case (nameNS fullN, splitLeaf fullN) of
-    ([a], Just (_, leaf)) => a == known KBuiltin && leaf.text == "force"
-    ([b, a], _) => case (a.text, b.text) of
-      ("Prelude", "Num") => True; ("Prelude", "Uninhabited") => True; ("Data", "Buffer") => True
-      ("Data", "Vect") => True;   ("Array", "Core") => True;          ("Array", "LArray") => True
+  not (isCoveringDef gdef) || case (reverse (nameNS fullN), splitLeaf fullN) of
+    ([a], Just (_, leaf)) =>
+      (a == known KBuiltin && leaf.text == "force")
+      || (a.text == "System" && (leaf.text == "exitWith" || leaf.text == "exitFailure" || leaf.text == "die"))
+    (a :: b :: rest, _) => case (a.text, b.text, rest) of
+      ("Prelude", "Num", _) => True
+      ("Prelude", "Uninhabited", _) => True
+      ("Data", "Buffer", _) => True
+      ("Data", "Vect", _) => True
+      ("Array", "Core", _) => True
+      ("Array", "LArray", _) => True
+      ("Control", "Monad", c :: _) => c.text == "Identity"
       _ => False
-    ([c, b, a], _) => a.text == "Control" && b.text == "Monad" && c.text == "Identity"
     _ => False
 
 isPrimEqTy : Ty -> Bool
@@ -70,8 +85,7 @@ isPrimEqTy _ = False
 
 record FnLookupRes where
   constructor MkFnLookupRes
-  lInUser : Bool
-  lCallFc : Maybe FC
+  lOrigin : CallOrigin
   lKey    : SpecKey
   lHit    : Maybe SpecStatus
   lStack  : SpecStack
@@ -156,15 +170,16 @@ mutual
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
                             "ensure all referenced definitions are imported")
     let inputs = map (\a => (a, operand a)) staticArgs
-    MkFnLookupRes fnInUser effUserFc key mHit curStack <- do
+    MkFnLookupRes origin key mHit curStack <- do
       st <- get LSt
-      let (inU, uFc) = sourceAt st fc gdef
-          site = do u <- uFc
-                    guard (isCrashCapableLib fullN gdef)
-                    let MkLoc file line col = fcToLoc u
-                    pure (file, line, col)
+      let raw = sourceAt st fc gdef
+          siteFc = do u <- raw.crashFc
+                      guard (isCrashCapableLib fullN gdef)
+                      pure u
+          site = map (\u => let MkLoc file line col = fcToLoc u in (file, line, col)) siteFc
+          effOrigin = { crashFc := siteFc } raw
           k = (fullN, execIO, site, map snd inputs)
-      pure (MkFnLookupRes inU uFc k (lookupSpec k st.instances) st.specStack)
+      pure (MkFnLookupRes effOrigin k (lookupSpec k st.instances) st.specStack)
     case mHit of
       Just (SpecResolved info) => ok info
       Just (SpecPending info)  => ok info
@@ -172,7 +187,7 @@ mutual
       Nothing => case enterSpecialization fullN inputs curStack of
         Left (slot, prev, next) => do
           msg <- describeGrowth fullN gdef.type staticArgs lenv args slot prev next
-          rejectSpec key (refuse RefPolymorphism (fromMaybe fc effUserFc) msg
+          rejectSpec key (refuse RefPolymorphism (fromMaybe fc origin.diagFc) msg
                             "keep recursive type arguments stable and pass changing state as runtime data")
         Right active => case gdef.definition of
           PMDef _ original source =>
@@ -193,14 +208,14 @@ mutual
                   badFromEq = isFromEqEscape fullN
                               && case rtParams of ((t0, _) :: _) => not (isPrimEqTy t0); [] => False
               if badFromEq
-                then rejectSpec key (refuse RefEscapeHatch (fromMaybe fc effUserFc)
+                then rejectSpec key (refuse RefEscapeHatch (fromMaybe fc origin.diagFc)
                        "Decidable.Equality.FromEq reaches Builtin.believe_me on a non-primitive type"
                        "define DecEq by pattern matching instead of FromEq")
                 else do
-                  let current = functionScope fullN gdef (fnInUser, effUserFc) fnTy (length pmArgs)
+                  let current = functionScope fullN gdef origin fnTy (length pmArgs)
                   (info, saved) <- do
                     st1 <- get LSt
-                    candidate <- if isIOFn || fnInUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
+                    candidate <- if isIOFn || origin.inUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
                     let fnIdx   = st1.nextFn
                         mangled = case candidate of
                           Just sym => sym
@@ -528,7 +543,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty doTrace empty empty empty empty imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty doTrace empty empty empty empty imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
