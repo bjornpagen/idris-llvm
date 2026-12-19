@@ -21,7 +21,10 @@ import UOp.Pass.Demand
 import UOp.Pass.DirectResult
 import UOp.Pass.FrameCredits
 import UOp.Pass.Transition
+import UOp.Pass.ScalarSplit
 import public UOp.Pass.Layout
+import public UOp.Pass.OptNotes
+import public UOp.Pass.ProfileHints
 import public UOp.Pass.Defunc
 import public UOp.Pass.Inline
 import public UOp.Pass.Rewrite
@@ -117,22 +120,33 @@ closeFunctions imports input = do
   verified <- checkStage "defunc(PostDefunc)" PhPostDefunc imports closed
   Right (verified, stats)
 
+public export
+record PipelineOptions where
+  constructor MkPipelineOptions
+  optNotes : OptNotesConfig
+  profile  : ProfileHints
+
+public export
+defaultPipelineOptions : PipelineOptions
+defaultPipelineOptions = MkPipelineOptions OptNotesOff emptyProfileHints
+
 -- Erase the link proof while keeping the exact specialization it checked.
 -- No later pass can be called with the closed graph in place of the plan.
 data PlannedProgram : (0 imports : RustRegistry) -> Type where
   Planned : HwTarget -> (p : ConstructorPlan) ->
             (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) ->
+            List OptNote ->
             PlannedProgram imports
 
-search : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostDefunc imports ->
+search : OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostDefunc imports ->
          Either PipelineError (PlannedProgram imports)
-search target imports closed = do
+search noteCfg target imports closed = do
   demands <- mapLeft ErrDemand (discoverDemands closed.mod)
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
-  p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
+  (p, notes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes noteCfg tenv demands)
   ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)")
           (checkLinked PhPostDefunc imports (plannedConstructors p))
-  Right (Planned target p ok)
+  Right (Planned target p ok notes)
 
 ||| The common handoff for closed array code. Keep the original affine
 ||| addresses visible until the consumer has selected its storage ABI.
@@ -144,6 +158,7 @@ record ArrayProgram (0 imports : RustRegistry) where
   closed : DefuncStats
   counts : InlineStats
   arrays : ArraysStats
+  notes : List OptNote
 
 export
 arrayModule : ArrayProgram imports -> UIRModule
@@ -153,24 +168,24 @@ export
 arrayTarget : ArrayProgram imports -> HwTarget
 arrayTarget p = p.hardware
 
-refineInline : Nat -> StrMap () -> UIRModule -> InlineStats ->
-               Either PipelineError (UIRModule, InlineStats)
-refineInline Z _ cur acc = Right (cur, acc)
-refineInline (S rem) pinned cur acc = do
+refineInline : PipelineOptions -> Nat -> StrMap () -> UIRModule -> InlineStats -> List OptNote ->
+               Either PipelineError (UIRModule, InlineStats, List OptNote)
+refineInline _ Z _ cur acc notes = Right (cur, acc, notes)
+refineInline opts (S rem) pinned cur acc notes = do
   demands <- mapLeft ErrDemand (discoverDemands cur)
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
-  p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
+  (p, sNotes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes opts.optNotes tenv demands)
   let ps = constructorStats p
   if ps.specsCreated == 0 && ps.dispatchesFused == 0
-    then Right (cur, acc)
+    then Right (cur, acc, notes ++ sNotes)
     else do
-      let (inlined, stats, nextPinned) = inlineModuleRetained p pinned
-      refineInline rem nextPinned inlined (combineInlineStats acc stats)
+      let (inlined, stats, nextPinned, iNotes) = inlineModuleWithOpts opts.optNotes opts.profile p pinned
+      refineInline opts rem nextPinned inlined (combineInlineStats acc stats) (notes ++ sNotes ++ iNotes)
 
-realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
-realize imports ds (Planned target p _) = do
-  let (inlined0, stats0, pinned0) = inlineModuleRetained p smEmpty
-  (inlined, stats) <- refineInline 4 pinned0 inlined0 stats0
+realize : PipelineOptions -> (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
+realize opts imports ds (Planned target p _ sNotes0) = do
+  let (inlined0, stats0, pinned0, iNotes0) = inlineModuleWithOpts opts.optNotes opts.profile p smEmpty
+  (inlined, stats, notes) <- refineInline opts 4 pinned0 inlined0 stats0 (sNotes0 ++ iNotes0)
   linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
@@ -179,28 +194,33 @@ realize imports ds (Planned target p _) = do
   let (unboxed, _) = runSoAUnboxWithStats checked.mod
   let (arrays, counts) = runArraysPassWithStats target unboxed
   scheduled <- checkStage "arrays(PostArrays)" PhPostArrays imports arrays
-  Right (Scheduled target scheduled ds stats counts)
+  Right (Scheduled target scheduled ds stats counts notes)
 
-scheduleInput : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports ->
+scheduleInput : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports ->
                 Either PipelineError (ArrayProgram imports)
-scheduleInput target imports input = do
+scheduleInput opts target imports input = do
   (closed, ds) <- closeFunctions imports input
-  search target imports closed >>= realize imports ds
+  search opts.optNotes target imports closed >>= realize opts imports ds
 
 export
 prepareArrays : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either PipelineError (ArrayProgram imports)
 prepareArrays target imports raw =
-  checkStage "input(PreDefunc)" PhPreDefunc imports raw >>= scheduleInput target imports
+  checkStage "input(PreDefunc)" PhPreDefunc imports raw >>= scheduleInput defaultPipelineOptions target imports
 
-rewriteFunctions : (imports : RustRegistry) -> ArrayProgram imports ->
-                   Either PipelineError (VerifiedModule PhPostArrays imports, RewriteStats, Nat, StrWriterStats)
-rewriteFunctions imports (Scheduled target input _ _ _) = do
-  let (simplified, stats) = rewriteModuleWithStats target input.mod
+rewriteFunctions : OptNotesConfig -> (imports : RustRegistry) -> ArrayProgram imports ->
+                   Either PipelineError (VerifiedModule PhPostArrays imports, RewriteStats, Nat, StrWriterStats, List OptNote)
+rewriteFunctions noteCfg imports (Scheduled target input _ _ _ _) = do
+  let (simplified0, stats0) = rewriteModuleWithStats target input.mod
+  let (splitMod, splitSt, splitNotes) = runScalarSplitWithNotes noteCfg simplified0
+  let (simplified, stats) =
+        if splitSt.paramsSplit == 0 then (simplified0, stats0)
+        else let (s2, st2) = rewriteModuleWithStats target splitMod
+             in (s2, addRewriteStats stats0 st2)
   let (memoized, n) = memoizePureCafs simplified
   let (writers, sw) = lowerStringWritersWithStats memoized
   closed <- mapLeft ErrSuspension (closeSuspensions (hwBackend target /= BackendWasm64) writers)
   verified <- checkStage "rewrite+writers+closures(PostArrays)" PhPostArrays imports closed
-  Right (verified, stats, n, sw)
+  Right (verified, stats, n, sw, splitNotes)
 
 -- Every ownership-changing rewrite must preserve credits, loans and the
 -- destination protocol on the same graph as the linked proof.
@@ -219,28 +239,29 @@ verifyPromises (MkVerifiedModule m linked) =
 
 -- Keep the equality to the run that produced the verified graph. Its
 -- argument and its result need never be compared or retained at runtime.
-allocate : (imports : RustRegistry) -> DirectReturns -> Maybe Demands -> Demands -> LayoutTable ->
-           Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
-allocate imports returns original selected layouts = do
-  let rows = allocateRows (isDirectTransfer returns) selected layouts
+allocate : OptNotesConfig -> (imports : RustRegistry) -> DirectReturns -> Maybe Demands -> Demands -> LayoutTable ->
+           Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats, List OptNote)
+allocate noteCfg imports returns original selected layouts = do
+  let rows = allocateRowsWithNotes noteCfg (isDirectTransfer returns) selected layouts
   traverse_ (\source =>
     checkStage "original(PostMemory)" PhPostMemory imports (originalMemory source layouts rows)
       >>= verifyPromises) original
   let (owned, stats) = memoryOutput rows
+      mNotes = memoryNotes rows
   checked <- mapLeft (ErrVerifyStage "memory(PostMemory)") (checkLinked PhPostMemory imports owned)
   _ <- verifyPromises (MkVerifiedModule owned checked)
-  complete owned checked stats
+  complete owned checked stats mNotes
   where
     complete : (owned : UIRModule) -> LinkedProof PhPostMemory imports owned ->
-               MemoryStats -> Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats)
-    complete owned checked counts = do
+               MemoryStats -> List OptNote -> Either PipelineError (VerifiedModule PhPostMemory imports, MemoryStats, List OptNote)
+    complete owned checked counts mNotes = do
       paid <- mapLeft (ErrPerceusStage "memory(PostMemory)") (verifyModulePerceus layouts owned checked)
       let stage = ErrVerifyStage "dropspec+expandreuse(PostMemory)"
       edited <- mapLeft stage (runDropSpecAndExpandReuse layouts owned paid)
       verified <- mapLeft stage (checkRevision PhPostMemory imports owned checked edited)
       let Element answer _ = checkSpecializations layouts owned checked paid edited verified
       _ <- mapLeft (uncurry ErrSpecialized) answer
-      Right (MkVerifiedModule (revisedModule owned edited) verified, counts)
+      Right (MkVerifiedModule (revisedModule owned edited) verified, counts, mNotes)
 
 record MemoryPlan (0 imports : RustRegistry) where
   constructor MkMemoryPlan
@@ -248,24 +269,27 @@ record MemoryPlan (0 imports : RustRegistry) where
   layouts : LayoutTable
   returns : DirectReturns
   counts : MemoryStats
+  notes : List OptNote
+  noteCfg : OptNotesConfig
   0 selected : Demands
   0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
   maps : List (MapSite (demandProgram selected))
   0 original : Maybe Demands
-  0 allocated : allocate imports returns original selected layouts = Right (program, counts)
+  0 allocated : allocate noteCfg imports returns original selected layouts = Right (program, counts, notes)
 
-bindMemory : (imports : RustRegistry) -> (selected : Demands) ->
+bindMemory : OptNotesConfig -> (imports : RustRegistry) -> (selected : Demands) ->
              (0 linked : LinkedProof PhPostArrays imports (demandProgram selected)) ->
-             Maybe Demands -> (lays : LayoutTable) -> (results : DirectReturns) -> Nat -> Either PipelineError (MemoryPlan imports, Nat)
-bindMemory imports selected linked original lays results n with (allocate imports results original selected lays) proof ran
+             Maybe Demands -> (lays : LayoutTable) -> (results : DirectReturns) -> Nat -> List OptNote ->
+             Either PipelineError (MemoryPlan imports, Nat)
+bindMemory noteCfg imports selected linked original lays results n preNotes with (allocate noteCfg imports results original selected lays) proof ran
   _ | Left e = Left e
-  _ | Right (program, stats) =
-    Right (MkMemoryPlan program lays results stats selected linked (mapSites (demandProgram selected)) original ran, n)
+  _ | Right (program, stats, mNotes) =
+    Right (MkMemoryPlan program lays results stats mNotes noteCfg selected linked (mapSites (demandProgram selected)) original ran, n)
 
-lowerMemory : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
-              Either PipelineError (MemoryPlan imports, Nat)
-lowerMemory target imports arrays = do
-  let layouts = computeLayouts arrays.mod target
+lowerMemory : OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
+              Either PipelineError (MemoryPlan imports, Nat, List OptNote)
+lowerMemory noteCfg target imports arrays = do
+  let (layouts, layNotes) = computeLayoutsWithNotes noteCfg arrays.mod target
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv arrays.mod
   let (promoted, n) = runStaticPromotion tenv arrays
   let original = observeCalls promoted
@@ -277,12 +301,13 @@ lowerMemory target imports arrays = do
           in ("direct-results(PostArrays)", next, promises, before)
   ok <- mapLeft (ErrVerifyStage stage)
           (checkLinked PhPostArrays imports (demandProgram selected))
-  bindMemory imports selected ok preceding layouts returns n
+  (plan, promotedCnt) <- bindMemory noteCfg imports selected ok preceding layouts returns n layNotes
+  Right (plan, promotedCnt, layNotes ++ plan.notes)
 
 lowerFrames : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
-              Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats)
+              Either PipelineError (VerifiedModule PhPostFrames imports, TailStats, FrameStats, List OptNote)
 lowerFrames target imports plan = do
-  let (loops, ts) = runTailPassWithStats plan.program.mod plan.layouts
+  let (loops, ts, tNotes) = runTailPassWithNotes plan.noteCfg plan.program.mod plan.layouts
   let counted = lowerCountedLoops target loops
   ok <- mapLeft (ErrVerifyStage "tail+counted(PostTRMC)") (checkLinked PhPostTRMC imports counted)
   credits <- checkOwnership plan.layouts counted ok
@@ -290,16 +315,16 @@ lowerFrames target imports plan = do
   linked <- mapLeft (ErrVerifyStage "tail+frames(PostFrames)") (checkLinked PhPostFrames imports frames)
   _ <- mapLeft (ErrPerceusStage "frames(PostFrames)") (verifyFrameCredits plan.layouts credits frames linked loans)
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns frames loans)
-  Right (MkVerifiedModule frames linked, ts, fs)
+  Right (MkVerifiedModule frames linked, ts, fs, tNotes)
 
 -- The two passes may introduce joins and frame dispatchers. Only a site
 -- selected on the exact input of this run can reach the emitter.
 export
 data Route : (0 m : UIRModule) -> (0 lays : LayoutTable) -> (input : UIRModule) -> Type where
   Lowered : {0 imports : RustRegistry} -> (0 plan : MemoryPlan imports) -> (0 target : HwTarget) ->
-            (0 ts : TailStats) -> (0 fs : FrameStats) ->
+            (0 ts : TailStats) -> (0 fs : FrameStats) -> (0 tNotes : List OptNote) ->
             (0 linked : LinkedProof PhPostFrames imports m) ->
-            (0 framed : lowerFrames target imports plan = Right (MkVerifiedModule m linked, ts, fs)) ->
+            (0 framed : lowerFrames target imports plan = Right (MkVerifiedModule m linked, ts, fs, tNotes)) ->
             Route m plan.layouts (demandProgram plan.selected)
 
 -- Only the pipeline can couple resolved workers with the memory and frame
@@ -325,6 +350,7 @@ record PipelineResult (0 imports : RustRegistry) where
   postTail : VerifiedModule PhPostFrames imports
   stats    : PipelineStats
   dispatch : Dispatch postTail.mod layouts
+  notes    : List OptNote
 
 ||| The last portable program, before introducing native stack addresses.
 ||| Keep layouts and the target together until the frame planner consumes them.
@@ -332,11 +358,11 @@ export
 data PreparedProgram : (0 imports : RustRegistry) -> Type where
   Prepared : HwTarget -> (imports : RustRegistry) -> MemoryPlan imports ->
              DefuncStats -> InlineStats -> RewriteStats ->
-             StrWriterStats -> ArraysStats -> Nat -> PreparedProgram imports
+             StrWriterStats -> ArraysStats -> Nat -> List OptNote -> PreparedProgram imports
 
 export
 memoryProgram : PreparedProgram imports -> VerifiedModule PhPostMemory imports
-memoryProgram (Prepared _ _ plan _ _ _ _ _ _) = plan.program
+memoryProgram (Prepared _ _ plan _ _ _ _ _ _ _) = plan.program
 
 ||| Rewritten, CAF-memoized, string-writer-lowered, and closure-converted program
 ||| awaiting layout, static promotion, Perceus RC, and FBIP reuse.
@@ -344,43 +370,67 @@ export
 data RewrittenProgram : (0 imports : RustRegistry) -> Type where
   Rewritten : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
               DefuncStats -> InlineStats -> RewriteStats ->
-              StrWriterStats -> ArraysStats -> RewrittenProgram imports
+              StrWriterStats -> ArraysStats -> List OptNote -> RewrittenProgram imports
+
+export
+scheduleSourceWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> SourceGraph imports ->
+                     Either PipelineError (ArrayProgram imports)
+scheduleSourceWith opts target imports source = scheduleInput opts target imports source.input
 
 export
 scheduleSource : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (ArrayProgram imports)
-scheduleSource target imports source = scheduleInput target imports source.input
+scheduleSource = scheduleSourceWith defaultPipelineOptions
+
+export
+rewriteArraysWith : PipelineOptions -> (imports : RustRegistry) -> ArrayProgram imports ->
+                    Either PipelineError (RewrittenProgram imports)
+rewriteArraysWith opts imports p = do
+  (rewritten, rs, n, sw, sNotes) <- rewriteFunctions opts.optNotes imports p
+  let is1 = { cafsMemoized $= (+ n) } p.counts
+  Right (Rewritten p.hardware imports rewritten p.closed is1 rs sw p.arrays (p.notes ++ sNotes))
 
 export
 rewriteArrays : (imports : RustRegistry) -> ArrayProgram imports -> Either PipelineError (RewrittenProgram imports)
-rewriteArrays imports p = do
-  (rewritten, rs, n, sw) <- rewriteFunctions imports p
-  let is1 = { cafsMemoized $= (+ n) } p.counts
-  Right (Rewritten p.hardware imports rewritten p.closed is1 rs sw p.arrays)
+rewriteArrays = rewriteArraysWith defaultPipelineOptions
+
+export
+lowerPreparedMemoryWith : PipelineOptions -> RewrittenProgram imports -> Either PipelineError (PreparedProgram imports)
+lowerPreparedMemoryWith opts (Rewritten target imports rewritten ds is1 rs sw as0 preNotes) = do
+  (plan, promoted, mNotes) <- lowerMemory opts.optNotes target imports rewritten
+  Right (Prepared target imports plan ds is1 rs sw as0 promoted (preNotes ++ mNotes))
 
 export
 lowerPreparedMemory : RewrittenProgram imports -> Either PipelineError (PreparedProgram imports)
-lowerPreparedMemory (Rewritten target imports rewritten ds is1 rs sw as0) = do
-  (plan, promoted) <- lowerMemory target imports rewritten
-  Right (Prepared target imports plan ds is1 rs sw as0 promoted)
+lowerPreparedMemory = lowerPreparedMemoryWith defaultPipelineOptions
+
+export
+prepareMiddleEndWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> SourceGraph imports ->
+                       Either PipelineError (PreparedProgram imports)
+prepareMiddleEndWith opts target imports source =
+  scheduleSourceWith opts target imports source >>= rewriteArraysWith opts imports >>= lowerPreparedMemoryWith opts
 
 export
 prepareMiddleEnd : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (PreparedProgram imports)
-prepareMiddleEnd target imports source =
-  scheduleSource target imports source >>= rewriteArrays imports >>= lowerPreparedMemory
+prepareMiddleEnd = prepareMiddleEndWith defaultPipelineOptions
 
 export
 finishMiddleEnd : PreparedProgram imports -> Either PipelineError (PipelineResult imports)
-finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted) with (lowerFrames target imports plan) proof ran
+finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted preNotes) with (lowerFrames target imports plan) proof ran
   _ | Left e = Left e
-  _ | Right (frames@(MkVerifiedModule m linked), ts, fs) =
+  _ | Right (frames@(MkVerifiedModule m linked), ts, fs, tNotes) =
     let stats = MkPipelineStats ds is1 rs sw as0 promoted plan.counts ts fs
         jobs = resolveJobs {accepts = Route m plan.layouts}
-                 (Lowered plan target ts fs linked ran) plan.maps plan.layouts m linked
-    in Right (MkPipelineResult plan.layouts frames stats (BoundWorkers jobs))
+                 (Lowered plan target ts fs tNotes linked ran) plan.maps plan.layouts m linked
+    in Right (MkPipelineResult plan.layouts frames stats (BoundWorkers jobs) (preNotes ++ tNotes))
+
+export
+runMiddleEndWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> SourceGraph imports ->
+                   Either PipelineError (PipelineResult imports)
+runMiddleEndWith opts target imports source = prepareMiddleEndWith opts target imports source >>= finishMiddleEnd
 
 export
 runMiddleEnd : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (PipelineResult imports)
-runMiddleEnd target imports source = prepareMiddleEnd target imports source >>= finishMiddleEnd
+runMiddleEnd = runMiddleEndWith defaultPipelineOptions
 
 export
 emissionModule : PipelineResult imports -> UIRModule
@@ -397,3 +447,7 @@ orderedJobs p = p.dispatch
 export
 pipelineStats : PipelineResult imports -> PipelineStats
 pipelineStats res = res.stats
+
+export
+pipelineOptNotes : PipelineResult imports -> List OptNote
+pipelineOptNotes res = res.notes

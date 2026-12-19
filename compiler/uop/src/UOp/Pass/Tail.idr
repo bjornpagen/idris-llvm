@@ -20,6 +20,7 @@ import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import UOp.Pass.Borrow
 import UOp.Pass.InlineGraph
 import UOp.Pass.Ordered
@@ -716,8 +717,8 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
 -- 3. Top-level Tail pass orchestration
 
 public export
-runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)
-runTailPassWithStats mod1 layouts = runST (\s => do
+runTailPassWithNotes : OptNotesConfig -> UIRModule -> LayoutTable -> (UIRModule, TailStats, List OptNote)
+runTailPassWithNotes noteCfg mod1 layouts = runST (\s => do
     cg@(MkSTCallGraph count names marked _ _ _) <- computeCallGraphST {s} mod1
     multi <- newSTBitSet (max 1 count)
     forSuspendingST cg (\scc => case scc of
@@ -730,6 +731,7 @@ runTailPassWithStats mod1 layouts = runST (\s => do
     selfRef <- newSTRef (the Nat 0)
     trmcRef <- newSTRef (the Nat 0)
     accRef  <- newSTRef (the Nat 0)
+    noteLog <- newOptNoteLog noteCfg
     forEachST mod1.fns (\fg => do
       -- Both membership and name reservations refer to the source row.
       -- A split appends another result without shifting later source IDs.
@@ -737,7 +739,7 @@ runTailPassWithStats mod1 layouts = runST (\s => do
       writeSTRef indexRef (S i)
       inMulti <- testBitST multi i
       used <- readSTRef usedRef
-      plan <- ifST inMulti (pure Nothing) (lowerTrmcPlanInFnST used layouts fg)
+      plan <- ifST inMulti (pure Nothing) (lowerTrmcPlanInFnWithNotesST noteLog used layouts fg)
       case plan of
         Just (TrmcSingleLoop fgT) => do
           _ <- pushSTVec outVec fgT
@@ -763,4 +765,11 @@ runTailPassWithStats mod1 layouts = runST (\s => do
     selfCnt <- readSTRef selfRef
     trmcCnt <- readSTRef trmcRef
     accCnt  <- readSTRef accRef
-    pure ({ fns := fns' } mod1, MkTailStats marked selfCnt trmcCnt accCnt))
+    notes   <- readOptNotesST noteLog
+    pure ({ fns := fns' } mod1, MkTailStats marked selfCnt trmcCnt accCnt, notes))
+
+public export
+runTailPassWithStats : UIRModule -> LayoutTable -> (UIRModule, TailStats)
+runTailPassWithStats mod1 layouts =
+  let (m, st, _) = runTailPassWithNotes OptNotesOff mod1 layouts
+  in (m, st)

@@ -168,11 +168,14 @@ emitModuleFn mod hasMainEntry idx = do
       retAttrs       = valueAttrs mod.layouts fg.retTy
   (fnTier, fnNoInline) <- map (fromMaybe (OptHot, False)) (readSTVec mod.fnOptTiers idx)
   let baseAttrs      = targetFnAttrs mod.opts fnTier fnNoInline
+      isOptHot       = case fnTier of OptHot => True; _ => False
+      isHotFn        = isOptHot && fnHotness mod.opts.profileHints fg.fnName == HotHint
       fullAttrs      = fmtAttrs
                          [ if baseAttrs == "" then Nothing else Just baseAttrs
                          , if noFree then Just "nofree" else Nothing
                          , if noFree && noSy then Just "nosync" else Nothing
                          , if mustProg then Just "mustprogress" else Nothing
+                         , if isHotFn then Just "hot" else Nothing
                          ]
   mGrp <- internAttrGroup mod fullAttrs
   let dispName = demangleCrashFnName fg.fnName
@@ -180,6 +183,11 @@ emitModuleFn mod hasMainEntry idx = do
                    Nothing => Nothing
                    Just _  => firstRealLoc fg.nodes <|> moduleFileFromDispName dispName
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
+  profMd <- case fnEntryCountHint mod.opts.profileHints fg.fnName of
+    Nothing => pure ""
+    Just cnt => do
+      mid <- internMd mod ("!{!\"function_entry_count\", i64 " ++ show cnt ++ "}")
+      pure (" !prof !" ++ show mid)
   let qual = case mod.shardRole of
                ShardSingle =>
                  (if hasMainEntry then "internal " else "")
@@ -190,7 +198,7 @@ emitModuleFn mod hasMainEntry idx = do
       ps   = formatParamList mod.layouts fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
-             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ " {"
+             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ profMd ++ " {"
   withEmittedFnBuf mod hdr dbgLoc (\fb => case job of
     Just task => emitOrderedJob (MkEmitCtx mod fb) task
     Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC FreshCells)

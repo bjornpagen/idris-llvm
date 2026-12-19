@@ -19,6 +19,7 @@ import UOp.ExtSym
 import UOp.HashName
 import UOp.Op
 import UOp.Pass.InlineGraph
+import UOp.Pass.OptNotes
 import UOp.Pass.STTables
 import UOp.TargetProofs
 import UOp.Types
@@ -1494,20 +1495,21 @@ mutual
 -- Cyclic SCCs stay heap-backed (except `SLNullPtrOption` over a guaranteed
 -- non-null heap sum like `SLSingle`/`SLTagged`). Acyclic sums fit up to 24B
 -- and 4 scalar leaves directly in registers without heap allocation.
-classifyAllSums : UIRModule -> HwTarget -> (Nat -> Bool) ->
-                  (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool)
-classifyAllSums mod tgt isZero =
+classifyAllSumsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (Nat -> Bool) ->
+                           (SM.SortedMap Nat SumRepr, SM.SortedMap Nat Bool, List OptNote)
+classifyAllSumsWithNotes noteCfg mod tgt isZero =
   let coarse = SM.fromList (map (\(sid, cs) => (sid, classifySumWith isZero cs)) mod.sums)
       allowInline = hwTargetId tgt /= hwTargetId targetWasm64
   in if not allowInline then
        let rcMap = SM.fromList (map (\(sid, _) =>
              let r = fromMaybe SLTagged (SM.lookup sid coarse)
              in (sid, sumHasHeapCell r)) mod.sums)
-       in (coarse, rcMap)
+       in (coarse, rcMap, [])
      else runST (\s => do
        let pinned = collectPinnedInlineSums mod
            n = length mod.sums
-       ifST (n == 0) (pure (SM.empty, SM.empty)) $ do
+       noteLog <- newOptNoteLog {s} noteCfg
+       ifST (n == 0) (pure (SM.empty, SM.empty, [])) $ do
          let sidToIdx = buildIdx 0 mod.sums SM.empty
          arr <- newSTVec {s} n
          forEachST mod.sums (\e => do _ <- pushSTVec arr e; pure ())
@@ -1520,6 +1522,8 @@ classifyAllSums mod tgt isZero =
          reprRef <- newSTRef {s} (the (SM.SortedMap Nat SumRepr) SM.empty)
          leafRef <- newSTRef {s} (the (SM.SortedMap Nat Nat) SM.empty)
          rcRef   <- newSTRef {s} (the (SM.SortedMap Nat Bool) SM.empty)
+         let recordNote : Nat -> OptOutcome -> ST s ()
+             recordNote sid out = emitOptNoteST noteLog PassLayout ("sum#" ++ show sid) (SubjSum sid) out
          forEachST comps (\comp => case comp of
            [i] => do
              deps <- readIdTableOr adj i []
@@ -1530,7 +1534,9 @@ classifyAllSums mod tgt isZero =
              ifST (isCyclic || isPinned)
                (do writeSTRef reprRef (SM.insert sid fallback !(readSTRef reprRef))
                    writeSTRef leafRef (SM.insert sid (if fallback == SLZeroWord then 0 else 1) !(readSTRef leafRef))
-                   writeSTRef rcRef   (SM.insert sid (sumHasHeapCell fallback) !(readSTRef rcRef)))
+                   writeSTRef rcRef   (SM.insert sid (sumHasHeapCell fallback) !(readSTRef rcRef))
+                   whenST (sumHasHeapCell fallback)
+                     (recordNote sid (OptDeclined (if isCyclic then DeclLayoutCyclic else DeclLayoutPinned))))
                (do rm <- readSTRef reprRef
                    lm <- readSTRef leafRef
                    rcm <- readSTRef rcRef
@@ -1542,10 +1548,11 @@ classifyAllSums mod tgt isZero =
                        lookupL k = fromMaybe 1 (SM.lookup k lm)
                        lookupRC : Nat -> Bool
                        lookupRC k = fromMaybe True (SM.lookup k rcm)
-                   let (sr, leaves, needsRc) = pickInline isZero lookupR lookupL lookupRC fallback cs
+                   let (sr, leaves, needsRc, noteOut) = pickInline isZero lookupR lookupL lookupRC fallback cs
                    writeSTRef reprRef (SM.insert sid sr rm)
                    writeSTRef leafRef (SM.insert sid leaves lm)
-                   writeSTRef rcRef   (SM.insert sid needsRc rcm))
+                   writeSTRef rcRef   (SM.insert sid needsRc rcm)
+                   whenJustST noteOut (recordNote sid))
            _ => do
              -- Multi-node cyclic SCC: heap sums keep coarse layout; a non-pinned
              -- 2-ctor option wrapping a guaranteed non-null `SLSingle`/`SLTagged`
@@ -1557,8 +1564,13 @@ classifyAllSums mod tgt isZero =
                         else pickCyclicNullPtr isZero (\k => SM.lookup k coarse) sid fallback cs
                writeSTRef reprRef (SM.insert sid sr !(readSTRef reprRef))
                writeSTRef leafRef (SM.insert sid (if sr == SLZeroWord then 0 else 1) !(readSTRef leafRef))
-               writeSTRef rcRef   (SM.insert sid (sumHasHeapCell sr || case sr of SLNullPtrOption _ _ _ _ => True; _ => False) !(readSTRef rcRef))))
-         pure (!(readSTRef reprRef), !(readSTRef rcRef)))
+               writeSTRef rcRef   (SM.insert sid (sumHasHeapCell sr || case sr of SLNullPtrOption _ _ _ _ => True; _ => False) !(readSTRef rcRef))
+               case sr of
+                 SLNullPtrOption _ _ _ _ => recordNote sid (OptApplied (AppLayoutUnboxed UnboxNullPtrOption))
+                 _ => whenST (sumHasHeapCell sr)
+                        (recordNote sid (OptDeclined (if isJust (SM.lookup sid pinned) then DeclLayoutPinned else DeclLayoutCyclic)))))
+         notes <- readOptNotesST noteLog
+         pure (!(readSTRef reprRef), !(readSTRef rcRef), notes))
   where
     buildIdx : Nat -> List (Nat, List (List Ty)) -> SM.SortedMap Nat Nat -> SM.SortedMap Nat Nat
     buildIdx _ [] acc = acc
@@ -1566,6 +1578,16 @@ classifyAllSums mod tgt isZero =
 
     nonZeroSlots : (Nat -> Bool) -> List Ty -> List (Nat, Ty)
     nonZeroSlots isZ fs = filter (not . isZeroWordTy isZ . snd) (indexFields 0 fs)
+
+    sortInlineDesc : (Nat -> Maybe SumRepr) -> List (Nat, Ty) -> List (Nat, Ty)
+    sortInlineDesc rm xs =
+      let byAl = \a => filter (\p => (tySizeAlignWithReprs rm (snd p)).align == a) xs
+      in byAl A8 ++ byAl A4 ++ byAl A2 ++ byAl A1
+
+    sortInlineAsc : (Nat -> Maybe SumRepr) -> List (Nat, Ty) -> List (Nat, Ty)
+    sortInlineAsc rm xs =
+      let byAl = \a => filter (\p => (tySizeAlignWithReprs rm (snd p)).align == a) xs
+      in byAl A1 ++ byAl A2 ++ byAl A4 ++ byAl A8
 
     pickCyclicNullPtr : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> Nat -> SumRepr -> List (List Ty) -> SumRepr
     pickCyclicNullPtr isZ coarseFn sid fallback [fs0, fs1] =
@@ -1586,20 +1608,22 @@ classifyAllSums mod tgt isZero =
     pickCyclicNullPtr _ _ _ fallback _ = fallback
 
     pickInline : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> (Nat -> Nat) -> (Nat -> Bool) ->
-                 SumRepr -> List (List Ty) -> (SumRepr, Nat, Bool)
+                 SumRepr -> List (List Ty) -> (SumRepr, Nat, Bool, Maybe OptOutcome)
     pickInline isZ rm lm rcm fallback cs = case fallback of
-      SLZeroWord => (SLZeroWord, 0, False)
-      SLPureEnum _ => (fallback, 1, False)
+      SLZeroWord => (SLZeroWord, 0, False, Just (OptApplied (AppLayoutUnboxed UnboxZeroWord)))
+      SLPureEnum n => (fallback, 1, False, Just (OptApplied (AppLayoutUnboxed (UnboxPureEnum n))))
       _ => case cs of
         [fs] =>
-          let nz = nonZeroSlots isZ fs
+          let nz = sortInlineDesc rm (nonZeroSlots isZ fs)
               nFields = length nz
               leaves = foldl (\a, p => a + tyLeafCount lm isZ (snd p)) 0 nz
               sa = tySizeAlignWithReprs rm (TProd (map snd nz))
-          in if nFields >= 2 && nFields <= 3 && leaves <= 4 && sa.byteSize <= 24
-                && all (inlineFieldOk isZ . snd) nz
-               then (SLInlineProd nz sa, leaves, any (tyNeedsRCWith rcm . snd) nz)
-               else (fallback, 1, True)
+          in if nFields < 2 || nFields > 3 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyFields nFields)))
+             else if leaves > 4 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyLeaves leaves)))
+             else if sa.byteSize > 24 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooLargeBytes sa.byteSize)))
+             else if not (all (inlineFieldOk isZ . snd) nz) then (fallback, 1, True, Just (OptDeclined DeclLayoutFieldNotInlineable))
+             else (SLInlineProd nz sa, leaves, any (tyNeedsRCWith rcm . snd) nz,
+                   Just (OptApplied (AppLayoutUnboxed (UnboxInlineProd nFields sa.byteSize))))
         [fs0, fs1] =>
           case (ctorAllZero isZ fs0, ctorAllZero isZ fs1) of
             (True, False) => tryOption 0 1 (nonZeroSlots isZ fs1)
@@ -1610,44 +1634,51 @@ classifyAllSums mod tgt isZero =
                   let k0 = scalarLlvmKey rm ty0
                       k1 = scalarLlvmKey rm ty1
                       sa = tySizeAlignWithReprs rm (TProd [TBool, ty0])
-                  in if isJust k0 && k0 == k1 && sa.byteSize <= 16
-                        && inlineFieldOk isZ ty0 && inlineFieldOk isZ ty1
-                       then (SLInlineEither ty0 idx0 ty1 idx1 sa, 2,
-                             tyNeedsRCWith rcm ty0 || tyNeedsRCWith rcm ty1)
-                       else (fallback, 1, True)
-                _ => (fallback, 1, True)
-            _ => (fallback, 1, sumHasHeapCell fallback)
-        _ => (fallback, 1, sumHasHeapCell fallback)
+                  in if not (isJust k0 && k0 == k1) then (fallback, 1, True, Just (OptDeclined DeclLayoutEitherMismatch))
+                     else if sa.byteSize > 16 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooLargeBytes sa.byteSize)))
+                     else if not (inlineFieldOk isZ ty0 && inlineFieldOk isZ ty1) then (fallback, 1, True, Just (OptDeclined DeclLayoutFieldNotInlineable))
+                     else (SLInlineEither ty0 idx0 ty1 idx1 sa, 2,
+                           tyNeedsRCWith rcm ty0 || tyNeedsRCWith rcm ty1,
+                           Just (OptApplied (AppLayoutUnboxed (UnboxInlineEither sa.byteSize))))
+                (nz0, nz1) => (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyFields (maxOf (length nz0) (length nz1)))))
+            _ => (fallback, 1, sumHasHeapCell fallback, Nothing)
+        _ => (fallback, 1, sumHasHeapCell fallback, Just (OptDeclined (DeclLayoutTooManyCtors (length cs))))
       where
-        tryOption : Nat -> Nat -> List (Nat, Ty) -> (SumRepr, Nat, Bool)
+        tryOption : Nat -> Nat -> List (Nat, Ty) -> (SumRepr, Nat, Bool, Maybe OptOutcome)
         tryOption atomCid payCid nz = case nz of
           [(idx, pty)] =>
-            if isNonNullPtrTy rm pty then (SLNullPtrOption atomCid payCid idx pty, 1, True)
+            if isNonNullPtrTy rm pty
+              then (SLNullPtrOption atomCid payCid idx pty, 1, True, Just (OptApplied (AppLayoutUnboxed UnboxNullPtrOption)))
             else
               let leaves = S (tyLeafCount lm isZ pty)
                   sa = tySizeAlignWithReprs rm (TProd [TBool, pty])
-              in if leaves <= 4 && sa.byteSize <= 24 && inlineFieldOk isZ pty
-                   then (SLInlineOption atomCid payCid nz sa, leaves, tyNeedsRCWith rcm pty)
-                   else (fallback, 1, True)
+              in if leaves > 4 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyLeaves leaves)))
+                 else if sa.byteSize > 24 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooLargeBytes sa.byteSize)))
+                 else if not (inlineFieldOk isZ pty) then (fallback, 1, True, Just (OptDeclined DeclLayoutFieldNotInlineable))
+                 else (SLInlineOption atomCid payCid nz sa, leaves, tyNeedsRCWith rcm pty,
+                       Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption 1 sa.byteSize))))
           _ =>
-            let nFields = length nz
-                leaves = S (foldl (\a, p => a + tyLeafCount lm isZ (snd p)) 0 nz)
-                sa = tySizeAlignWithReprs rm (TProd (TBool :: map snd nz))
-            in if nFields >= 1 && nFields <= 2 && leaves <= 4 && sa.byteSize <= 24
-                  && all (inlineFieldOk isZ . snd) nz
-                 then (SLInlineOption atomCid payCid nz sa, leaves, any (tyNeedsRCWith rcm . snd) nz)
-                 else (fallback, 1, True)
+            let ordNz = sortInlineAsc rm nz
+                nFields = length ordNz
+                leaves = S (foldl (\a, p => a + tyLeafCount lm isZ (snd p)) 0 ordNz)
+                sa = tySizeAlignWithReprs rm (TProd (TBool :: map snd ordNz))
+            in if nFields < 1 || nFields > 2 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyFields nFields)))
+               else if leaves > 4 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooManyLeaves leaves)))
+               else if sa.byteSize > 24 then (fallback, 1, True, Just (OptDeclined (DeclLayoutTooLargeBytes sa.byteSize)))
+               else if not (all (inlineFieldOk isZ . snd) ordNz) then (fallback, 1, True, Just (OptDeclined DeclLayoutFieldNotInlineable))
+               else (SLInlineOption atomCid payCid ordNz sa, leaves, any (tyNeedsRCWith rcm . snd) ordNz,
+                     Just (OptApplied (AppLayoutUnboxed (UnboxInlineOption nFields sa.byteSize))))
 
 -- First classify every sum (recognizing zero-word atoms and unboxed inline
 -- value representations for small non-recursive sums and products). Packing a
 -- nested enum, zero-word, or inline sum consults its exact native size and
 -- alignment without counting inline aggregates as heap pointers.
 public export
-computeLayouts : UIRModule -> HwTarget -> LayoutTable
-computeLayouts mod tgt =
+computeLayoutsWithNotes : OptNotesConfig -> UIRModule -> HwTarget -> (LayoutTable, List OptNote)
+computeLayoutsWithNotes noteCfg mod tgt =
   let zMap = zeroWordMap mod.sums
       isZero = \sid => isJust (SM.lookup sid zMap)
-      (reprMap, rcMap) = classifyAllSums mod tgt isZero
+      (reprMap, rcMap, notes) = classifyAllSumsWithNotes noteCfg mod tgt isZero
       reprLookup = \sid => SM.lookup sid reprMap
       sumList    = map (\(sid, cs) =>
                           let sr  = fromMaybe SLTagged (SM.lookup sid reprMap)
@@ -1656,4 +1687,8 @@ computeLayouts mod tgt =
                           in case foldMaxBytes (initMaxAligned sr) cls of
                                MkMaxAligned maxB maxP => mkSumLayoutInfo sid sr maxB rc cls maxP)
                        mod.sums
-  in mkLayoutTable tgt sumList
+  in (mkLayoutTable tgt sumList, notes)
+
+public export
+computeLayouts : UIRModule -> HwTarget -> LayoutTable
+computeLayouts mod tgt = Builtin.fst (computeLayoutsWithNotes OptNotesOff mod tgt)

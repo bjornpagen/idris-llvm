@@ -824,12 +824,13 @@ public export
 isUniqueIdentityFn : FnGraph -> Bool
 isUniqueIdentityFn fg = case fg.regions of
   [r] => r.rgnId == fg.root && isNil r.stmts && isNil r.decls &&
-         case r.args of
-           [a] => a.argMode == Unique && a.argTy == fg.retTy &&
-                  case find (\n => n.nodeId == r.term) fg.nodes of
-                    Just tn => tn.instr == InstReturn && tn.src == [a.argId]
-                    Nothing => False
-           _ => False
+         case find (\n => n.nodeId == r.term) fg.nodes of
+           Just tn => case (tn.instr, tn.src) of
+             (InstReturn, [v]) =>
+               any (\a => a.argId == v && a.argMode == Unique && a.argTy == fg.retTy) r.args
+               && all (\a => a.argId == v || a.argMode /= Unique) r.args
+             _ => False
+           Nothing => False
   _ => False
 
 -- Loads establish their own references. Reading a projection instead

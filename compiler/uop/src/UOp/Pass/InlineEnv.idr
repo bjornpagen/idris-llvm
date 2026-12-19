@@ -21,6 +21,8 @@ import UOp.Pass.InlineMemo
 import UOp.Pass.InlineScore
 import UOp.Pass.InlineSwitch
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
+import UOp.Pass.ProfileHints
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
 import UOp.Typed
@@ -94,6 +96,8 @@ record STInlineEnv (0 s : Type) where
   callCountTbl  : STTable s Nat
   infoTbl       : STTable s FnInlineInfo
   statsRef      : STRef s InlineStats
+  optNotes      : OptNoteLog s
+  profile       : ProfileHints
 
 public export
 conservativeDce : FnGraph -> FnGraph
@@ -160,9 +164,10 @@ indexFnsST nFns fs = do
   pure (fnsTbl, fnByName)
 
 public export
-buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat -> List Nat ->
-                    ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST mod sumTbl initial originals roots priorRetained = do
+buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> UIRModule -> ConstructorRows ->
+                            InlineStats -> Nat -> List Nat -> List Nat ->
+                            ST s (STInlineEnv s, List (List Nat))
+buildInitialEnvWithOptsST noteCfg prof mod sumTbl initial originals roots priorRetained = do
   let nFns = length mod.fns
   (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
@@ -170,8 +175,9 @@ buildInitialEnvST mod sumTbl initial originals roots priorRetained = do
   fixed    <- newSTBitSet nFns
   retained <- newSTBitSet nFns
   statsRef <- newSTRef initial
+  noteLog  <- newOptNoteLog noteCfg
   let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
-                          retained ccTbl infoTbl statsRef
+                          retained ccTbl infoTbl statsRef noteLog prof
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
   -- retired callers never keep a live helper artificially multi-use.
@@ -196,6 +202,11 @@ buildInitialEnvST mod sumTbl initial originals roots priorRetained = do
     reached <- isVisited live i
     unlessST reached (do clearBitST retained i; deleteST fnsTbl i))
   pure (env, components)
+
+public export
+buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat -> List Nat ->
+                    ST s (STInlineEnv s, List (List Nat))
+buildInitialEnvST = buildInitialEnvWithOptsST OptNotesOff emptyProfileHints
 
 export
 callInputs : SwitchInput -> List UOpId -> (Nat, Maybe UOpId)

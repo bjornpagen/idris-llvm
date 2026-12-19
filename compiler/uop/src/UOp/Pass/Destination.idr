@@ -240,8 +240,13 @@ scopeOf entry fg nodes = do
     | Nothing => Left (ErrUnverifiedCredit fg.root CFMissingDestinationEntry)
   let invalid : Check Scope
       invalid = Left (ErrUnverifiedCredit root.term CFInvalidDestinationEntry)
+  let isEntryDup : UOpId -> UOpId -> Bool
+      isEntryDup holeId d = case denseLookup d nodes of
+        Just (dn, _) => dn.instr == InstDup && all (\v => v /= holeId && any (\a => a.argId == v) root.args) dn.src
+        Nothing => False
   case (root.stmts, root.decls, root.args) of
-    ([u], [(1, k)], _) => do
+    (u :: dups, [(dOff, k)], _) => do
+      True <- pure (dOff == S (length dups) && all (isEntryDup u) dups) | False => invalid
       Just (n, _) <- pure (denseLookup u nodes) | Nothing => invalid
       (InstHole HoleRoot, [], True) <- pure (n.instr, n.src, n.ty == THolePtr fg.retTy) | _ => invalid
       Just (t, _) <- pure (denseLookup root.term nodes) | Nothing => invalid

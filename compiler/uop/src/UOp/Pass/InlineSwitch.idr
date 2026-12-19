@@ -171,6 +171,13 @@ nodeConstBool (Just nd) =
     _ => Nothing
 nodeConstBool Nothing = Nothing
 
+data BoolExit = BoolExitRet | BoolExitJump RegionId
+
+Eq BoolExit where
+  BoolExitRet    == BoolExitRet    = True
+  BoolExitJump a == BoolExitJump b = a == b
+  _              == _              = False
+
 public export
 collapseBoolSwitchesST : FnGraph -> ST s (FnGraph, Bool)
 collapseBoolSwitchesST fg =
@@ -190,8 +197,8 @@ collapseBoolSwitchesST fg =
           nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
           let nd = (mkPureNode nid ty r src ins {ok}).node
           insertST nm nid nd; _ <- pushSTVec addedVec nd; pure nid
-        pureBoolRet : RegionId -> ST s (Maybe Bool)
-        pureBoolRet ar = do
+        pureBoolExit : RegionId -> ST s (Maybe (BoolExit, Bool))
+        pureBoolExit ar = do
           mar <- lookupST rm ar
           case mar of
             Nothing => pure Nothing
@@ -199,10 +206,21 @@ collapseBoolSwitchesST fg =
               ifST (not (null arn.args) || not (null arn.stmts) || not (null arn.decls)) (pure Nothing) (do
                 mat <- lookupST nm arn.term
                 case mat of
-                  Just at => case (at.op, at.src) of
-                    (OpReturn, [rv]) => do mrv <- lookupST nm rv; pure (nodeConstBool mrv)
+                  Just at => case (at.instr, at.src) of
+                    (InstReturn, [rv]) => do
+                      mrv <- lookupST nm rv
+                      pure (map (\b => (BoolExitRet, b)) (nodeConstBool mrv))
+                    (InstJump j, [rv]) => do
+                      mrv <- lookupST nm rv
+                      pure (map (\b => (BoolExitJump j, b)) (nodeConstBool mrv))
                     _ => pure Nothing
                   Nothing => pure Nothing)
+        pureBoolFor : BoolExit -> RegionId -> ST s (Maybe Bool)
+        pureBoolFor expected ar = do
+          me <- pureBoolExit ar
+          pure (case me of
+            Just (ex, bv) => if ex == expected then Just bv else Nothing
+            Nothing => Nothing)
         constBool : UOpId -> ST s (Maybe Bool)
         constBool u = do mnd <- lookupST nm u; pure (nodeConstBool mnd)
         mkBool : RegionId -> Bool -> ST s UOpId
@@ -219,9 +237,9 @@ collapseBoolSwitchesST fg =
               (Just t, Just _) =>
                 if t then pure (Just cond) else map Just (addPureNd TBool r [cond] (InstAlu AluNot))
               _ => map Just (addPureNd TBool r [cond, vt, vf] InstWhere)
-    let evalTag : Nat -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
-        evalTag Z _ _ _ _ = pure Nothing
-        evalTag (S d) r arms defR u = do
+    let evalTag : Nat -> BoolExit -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
+        evalTag Z _ _ _ _ _ = pure Nothing
+        evalTag (S d) ex r arms defR u = do
           mun <- lookupST nm u
           case mun of
             Nothing => pure Nothing
@@ -230,7 +248,7 @@ collapseBoolSwitchesST fg =
                 Just (_, cid) => do
                   -- Folding a tag can also remove the final use of its constructor.
                   True <- discard un.src | False => pure Nothing
-                  mb <- pureBoolRet (dispatch (cast cid) arms defR)
+                  mb <- pureBoolFor ex (dispatch (cast cid) arms defR)
                   case mb of
                     Just bv => do id <- mkBool r bv; pure (Just id)
                     Nothing => pure Nothing
@@ -238,23 +256,23 @@ collapseBoolSwitchesST fg =
                   case (un.op, un.src) of
                     (OpWhere, [c, x, y]) => do
                       Just TBool <- lookupValueTyST nm ps c | _ => pure Nothing
-                      Just va <- evalTag d r arms defR x | Nothing => pure Nothing
-                      Just vb <- evalTag d r arms defR y | Nothing => pure Nothing
+                      Just va <- evalTag d ex r arms defR x | Nothing => pure Nothing
+                      Just vb <- evalTag d ex r arms defR y | Nothing => pure Nothing
                       combineWhere r c va vb
                     _ => pure Nothing
-    let evalInt : Nat -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
-        evalInt Z _ _ _ _ = pure Nothing
-        evalInt (S d) r arms defR u = do
+    let evalInt : Nat -> BoolExit -> RegionId -> List (Integer, RegionId) -> RegionId -> UOpId -> ST s (Maybe UOpId)
+        evalInt Z _ _ _ _ _ = pure Nothing
+        evalInt (S d) ex r arms defR u = do
           mun <- lookupST nm u
           case mun >>= switchConstKey of
             Just k => do
-              Just bv <- pureBoolRet (dispatch k arms defR) | Nothing => pure Nothing
+              Just bv <- pureBoolFor ex (dispatch k arms defR) | Nothing => pure Nothing
               map Just (mkBool r bv)
             Nothing => do
               ty <- lookupValueTyST nm ps u
               ifST (ty == Just TBool) (do
-                Just bT <- pureBoolRet (dispatch 1 arms defR) | Nothing => pure Nothing
-                Just bF <- pureBoolRet (dispatch 0 arms defR) | Nothing => pure Nothing
+                Just bT <- pureBoolFor ex (dispatch 1 arms defR) | Nothing => pure Nothing
+                Just bF <- pureBoolFor ex (dispatch 0 arms defR) | Nothing => pure Nothing
                 vT <- mkBool r bT
                 vF <- mkBool r bF
                 combineWhere r u vT vF) $ do
@@ -262,29 +280,33 @@ collapseBoolSwitchesST fg =
                   case (un.op, un.src) of
                     (OpWhere, [c, x, y]) => do
                       Just TBool <- lookupValueTyST nm ps c | _ => pure Nothing
-                      Just va <- evalInt d r arms defR x | Nothing => pure Nothing
-                      Just vb <- evalInt d r arms defR y | Nothing => pure Nothing
+                      Just va <- evalInt d ex r arms defR x | Nothing => pure Nothing
+                      Just vb <- evalInt d ex r arms defR y | Nothing => pure Nothing
                       combineWhere r c va vb
-                    (OpTag, [x]) => evalTag (S d) r arms defR x
+                    (OpTag, [x]) => evalTag (S d) ex r arms defR x
                     _ => pure Nothing
     forEachST fg.regions (\rn => do
       mt <- lookupST nm rn.term
       whenJustST mt (\sw =>
         case (sw.instr, sw.src) of
           (InstSwitch arms defR, [sc]) => do
-            savedN   <- readSTRef nextRef
-            savedLen <- lenSTVec addedVec
-            mRes     <- evalInt 5 rn.rgnId arms defR sc
-            case mRes of
-              Just resId => do
-                let retNd = (mkTermNode rn.term rn.rgnId [resId] InstReturn).node
-                insertST nm rn.term retNd; insertST upds rn.term retNd; writeSTRef anyCRef True
-              Nothing => do
-                curLen <- lenSTVec addedVec
-                forRangeST savedLen curLen (\_ => do
-                  mp <- popSTVec addedVec
-                  whenJustST mp (\nd => deleteST nm nd.nodeId))
-                writeSTRef nextRef savedN
+            mDefExit <- pureBoolExit defR
+            whenJustST mDefExit (\(ex, _) => do
+              savedN   <- readSTRef nextRef
+              savedLen <- lenSTVec addedVec
+              mRes     <- evalInt 5 ex rn.rgnId arms defR sc
+              case mRes of
+                Just resId => do
+                  let newTerm = case ex of
+                        BoolExitRet    => (mkTermNode rn.term rn.rgnId [resId] InstReturn).node
+                        BoolExitJump j => (mkTermNode rn.term rn.rgnId [resId] (InstJump j)).node
+                  insertST nm rn.term newTerm; insertST upds rn.term newTerm; writeSTRef anyCRef True
+                Nothing => do
+                  curLen <- lenSTVec addedVec
+                  forRangeST savedLen curLen (\_ => do
+                    mp <- popSTVec addedVec
+                    whenJustST mp (\nd => deleteST nm nd.nodeId))
+                  writeSTRef nextRef savedN)
           _ => pure ()))
     anyC <- readSTRef anyCRef
     ifST (not anyC) (pure (fg, False)) (do

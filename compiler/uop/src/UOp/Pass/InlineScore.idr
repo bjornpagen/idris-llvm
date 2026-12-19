@@ -23,6 +23,10 @@ public export
 record FnInlineInfo where
   constructor MkFnInlineInfo
   hasSingleUseBlock : Bool
+  hasBlockOp        : Bool
+  hasJoinRgn        : Bool
+  rgnCount          : Nat
+  nodeCount         : Nat
   isLeafTiny1Rgn    : Bool
   isLeafTinySwitch  : Bool
   isSingleUse1Rgn   : Bool
@@ -38,7 +42,7 @@ record FnInlineInfo where
 
 public export
 emptyInlineInfo : FnInlineInfo
-emptyInlineInfo = MkFnInlineInfo False False False False False False False False False False False Nothing OtherSwitch
+emptyInlineInfo = MkFnInlineInfo False False False 0 0 False False False False False False False False False False Nothing OtherSwitch
 
 -- A fresh product can carry the same owner through every successful
 -- return. Its other fields have no lifetime of their own. Since a fixed
@@ -210,7 +214,7 @@ classifyFnST fg =
       let result = case mode of
             Carries s k => if hasJoin then Just (s,k) else Nothing
             _ => Nothing
-      pure (MkFnInlineInfo hasSuBlock leafTiny1 leafTinySw singleUse1 singleUseSw
+      pure (MkFnInlineInfo hasSuBlock anyBlock hasJoin nRgns nNodes leafTiny1 leafTinySw singleUse1 singleUseSw
                            tinyLam1 trivialTail tinyCaseSw tinyDel hasMF hasExit result swParamIdx)
 
 public export

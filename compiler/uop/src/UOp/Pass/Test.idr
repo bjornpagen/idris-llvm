@@ -19,6 +19,7 @@ import UOp.Pass.Tail
 import UOp.Pass.TestInline
 import UOp.Pass.TestOpt
 import UOp.Pass.TestPipe
+import UOp.Pass.TestWave3
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -289,4 +290,5 @@ runPassSuite = do
   opt <- runOptAndMemorySuite
   inlineChecks <- runInlineAndStrWriterSuite
   pipeline <- runTailAndPipelineSuite
-  Right (closures ++ layouts ++ opt ++ inlineChecks ++ pipeline)
+  wave3 <- runWave3Suite
+  Right (closures ++ layouts ++ opt ++ inlineChecks ++ pipeline ++ wave3)

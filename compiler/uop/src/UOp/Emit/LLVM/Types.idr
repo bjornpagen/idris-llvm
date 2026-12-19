@@ -46,10 +46,11 @@ record LlvmEmitOptions where
   debugInfo      : Bool
   programName    : String
   rustImports    : RustRegistry
+  profileHints   : ProfileHints
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports emptyProfileHints
 
 -- 2. Closed LLVM IR Type & Value Representations
 
