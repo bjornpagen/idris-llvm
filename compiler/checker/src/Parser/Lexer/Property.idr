@@ -9,20 +9,10 @@
 ||| compares kinds, never text.
 module Parser.Lexer.Property
 
-import Array
-import Data.Nat
+import Data.Bits
+import Typecomb.Core.Cursor
 
 %default total
-
-0 byteInSlice : (off, i, len, n : Nat) -> LT i len -> LTE (off + len) n -> LT (off + i) n
-byteInSlice off i len n ilt fits =
-  transitive (replace {p = \m => LTE m (off + len)} (sym (plusSuccRightSucc off i))
-                      (plusLteMonotoneLeft off (S i) len ilt))
-             fits
-
-%inline
-sliceByte : Vector n Bits8 -> (off, len, i : Nat) -> (0 _ : LT i len) -> (0 _ : LTE (off + len) n) -> Bits8
-sliceByte src off len i ilt fits = index1 src (natToFinLT (off + i) {prf = byteInSlice off i len n ilt fits})
 
 ||| A property the language reserves.
 public export
@@ -149,97 +139,58 @@ Eq Property where
   PropExecutable == PropExecutable = True
   _ == _ = False
 
-||| The property the UTF-8 byte slice `[off, off + len)` spells, without allocating a `String`.
+||| The property the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation).
 public export
-propertyOfBytes : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe Property
-propertyOfBytes src off 4 fits =
-  case sliceByte src off 4 0 (LTESucc LTEZero) fits of
-    109 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 110 then Just PropMain else Nothing
-    111 => if sliceByte src off 4 1 (LTESucc (LTESucc LTEZero)) fits == 112 && sliceByte src off 4 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 4 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 115 then Just PropOpts else Nothing
+propertyOfBuf : SourceBuf -> (off, len : Int) -> IO (Maybe Property)
+propertyOfBuf src off 4 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffff of
+    1937010799 => Just PropOpts
+    1852399981 => Just PropMain
     _ => Nothing
-propertyOfBytes src off 5 fits = if sliceByte src off 5 0 (LTESucc LTEZero) fits == 98 && sliceByte src off 5 1 (LTESucc (LTESucc LTEZero)) fits == 114 && sliceByte src off 5 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 5 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 5 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 102 then Just PropBrief else Nothing
-propertyOfBytes src off 6 fits = if sliceByte src off 6 0 (LTESucc LTEZero) fits == 114 && sliceByte src off 6 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 6 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 97 && sliceByte src off 6 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 100 && sliceByte src off 6 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 109 && sliceByte src off 6 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 then Just PropReadme else Nothing
-propertyOfBytes src off 7 fits =
-  case sliceByte src off 7 0 (LTESucc LTEZero) fits of
-    97 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 104 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 111 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 114 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 115 then Just PropAuthors else Nothing
-    100 =>
-      case sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits of
-        97 => if sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 97 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 100 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 105 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 114 then Just PropDataDir else Nothing
-        101 => if sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 112 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 110 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 100 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 115 then Just PropDepends else Nothing
-        _ => Nothing
-    108 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 105 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 99 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 110 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 115 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 then Just PropLicense else Nothing
-    109 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 100 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 117 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 108 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 115 then Just PropModules else Nothing
-    111 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 112 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 105 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 111 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 110 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 115 then Just PropOptions else Nothing
-    112 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 99 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 107 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 97 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 103 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 then Just PropPackage else Nothing
-    118 => if sliceByte src off 7 1 (LTESucc (LTESucc LTEZero)) fits == 101 && sliceByte src off 7 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 114 && sliceByte src off 7 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 115 && sliceByte src off 7 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 7 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 111 && sliceByte src off 7 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 110 then Just PropVersion else Nothing
+propertyOfBuf src off 5 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffff of
+    439788073570 => Just PropBrief
     _ => Nothing
-propertyOfBytes src off 8 fits =
-  case sliceByte src off 8 0 (LTESucc LTEZero) fits of
-    98 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 108 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 100 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 100 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 105 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 114 then Just PropBuildDir else Nothing
-    104 => if sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 109 && sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 101 && sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 112 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 97 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 103 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 101 then Just PropHomepage else Nothing
-    112 =>
-      case sliceByte src off 8 1 (LTESucc (LTESucc LTEZero)) fits of
-        114 =>
-          case sliceByte src off 8 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits of
-            101 =>
-              case sliceByte src off 8 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits of
-                98 => if sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 117 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 105 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 108 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 100 then Just PropPrebuild else Nothing
-                99 => if sliceByte src off 8 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 108 && sliceByte src off 8 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 && sliceByte src off 8 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 97 && sliceByte src off 8 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 110 then Just PropPreclean else Nothing
-                _ => Nothing
-            _ => Nothing
-        _ => Nothing
+propertyOfBuf src off 6 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffffff of
+    111520509945202 => Just PropReadme
     _ => Nothing
-propertyOfBytes src off 9 fits =
-  case sliceByte src off 9 0 (LTESucc LTEZero) fits of
-    111 => if sliceByte src off 9 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 9 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 116 && sliceByte src off 9 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 112 && sliceByte src off 9 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 117 && sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 && sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 100 && sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 105 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 114 then Just PropOutputDir else Nothing
-    112 =>
-      case sliceByte src off 9 1 (LTESucc (LTESucc LTEZero)) fits of
-        111 =>
-          case sliceByte src off 9 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits of
-            115 =>
-              case sliceByte src off 9 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits of
-                116 =>
-                  case sliceByte src off 9 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits of
-                    98 => if sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 117 && sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 105 && sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 108 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 100 then Just PropPostbuild else Nothing
-                    99 => if sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 108 && sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 101 && sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 97 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 110 then Just PropPostclean else Nothing
-                    _ => Nothing
-                _ => Nothing
-            _ => Nothing
-        _ => Nothing
-    115 =>
-      case sliceByte src off 9 1 (LTESucc (LTESucc LTEZero)) fits of
-        111 =>
-          case sliceByte src off 9 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits of
-            117 =>
-              case sliceByte src off 9 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits of
-                114 =>
-                  case sliceByte src off 9 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits of
-                    99 =>
-                      case sliceByte src off 9 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits of
-                        101 =>
-                          case sliceByte src off 9 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits of
-                            100 => if sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 105 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 114 then Just PropSourceDir else Nothing
-                            108 => if sliceByte src off 9 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 111 && sliceByte src off 9 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 99 then Just PropSourceLoc else Nothing
-                            _ => Nothing
-                        _ => Nothing
-                    _ => Nothing
-                _ => Nothing
-            _ => Nothing
-        _ => Nothing
+propertyOfBuf src off 7 = do
+  w <- u64AtIO src off
+  pure $ case prim__and_Bits64 w 0xffffffffffffff of
+    28542640758940016 => Just PropPackage
+    32495445141124449 => Just PropAuthors
+    28555890632386924 => Just PropLicense
+    32491047111389295 => Just PropOptions
+    32204027197677924 => Just PropDataDir
+    31084746137298294 => Just PropVersion
+    32480047632770404 => Just PropDepends
+    32481138822115181 => Just PropModules
     _ => Nothing
-propertyOfBytes src off 10 fits =
-  case sliceByte src off 10 0 (LTESucc LTEZero) fits of
-    98 => if sliceByte src off 10 1 (LTESucc (LTESucc LTEZero)) fits == 117 && sliceByte src off 10 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 103 && sliceByte src off 10 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 116 && sliceByte src off 10 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 114 && sliceByte src off 10 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 97 && sliceByte src off 10 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 99 && sliceByte src off 10 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 107 && sliceByte src off 10 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 101 && sliceByte src off 10 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 114 then Just PropBugTracker else Nothing
-    101 => if sliceByte src off 10 1 (LTESucc (LTESucc LTEZero)) fits == 120 && sliceByte src off 10 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 10 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 99 && sliceByte src off 10 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 117 && sliceByte src off 10 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 116 && sliceByte src off 10 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 97 && sliceByte src off 10 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 98 && sliceByte src off 10 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 108 && sliceByte src off 10 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 101 then Just PropExecutable else Nothing
-    112 => if sliceByte src off 10 1 (LTESucc (LTESucc LTEZero)) fits == 114 && sliceByte src off 10 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 101 && sliceByte src off 10 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 105 && sliceByte src off 10 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 110 && sliceByte src off 10 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 115 && sliceByte src off 10 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 116 && sliceByte src off 10 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 97 && sliceByte src off 10 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 108 && sliceByte src off 10 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 108 then Just PropPreinstall else Nothing
+propertyOfBuf src off 8 = do
+  w <- u64AtIO src off
+  pure $ case w of
+    7306916055797821288 => Just PropHomepage
+    8244230975356761442 => Just PropBuildDir
+    7236274654160450160 => Just PropPrebuild
+    7953749933111472752 => Just PropPreclean
     _ => Nothing
-propertyOfBytes src off 11 fits =
-  case sliceByte src off 11 0 (LTESucc LTEZero) fits of
-    108 => if sliceByte src off 11 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 11 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 110 && sliceByte src off 11 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 103 && sliceByte src off 11 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 118 && sliceByte src off 11 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 101 && sliceByte src off 11 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 114 && sliceByte src off 11 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 115 && sliceByte src off 11 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 105 && sliceByte src off 11 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 111 && sliceByte src off 11 10 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))))) fits == 110 then Just PropLangVersion else Nothing
-    109 => if sliceByte src off 11 1 (LTESucc (LTESucc LTEZero)) fits == 97 && sliceByte src off 11 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 105 && sliceByte src off 11 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 110 && sliceByte src off 11 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 116 && sliceByte src off 11 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 97 && sliceByte src off 11 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 105 && sliceByte src off 11 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 110 && sliceByte src off 11 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 101 && sliceByte src off 11 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 114 && sliceByte src off 11 10 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))))) fits == 115 then Just PropMaintainers else Nothing
-    112 => if sliceByte src off 11 1 (LTESucc (LTESucc LTEZero)) fits == 111 && sliceByte src off 11 2 (LTESucc (LTESucc (LTESucc LTEZero))) fits == 115 && sliceByte src off 11 3 (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))) fits == 116 && sliceByte src off 11 4 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))) fits == 105 && sliceByte src off 11 5 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))) fits == 110 && sliceByte src off 11 6 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))) fits == 115 && sliceByte src off 11 7 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))) fits == 116 && sliceByte src off 11 8 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))) fits == 97 && sliceByte src off 11 9 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero)))))))))) fits == 108 && sliceByte src off 11 10 (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc (LTESucc LTEZero))))))))))) fits == 108 then Just PropPostinstall else Nothing
-    _ => Nothing
-propertyOfBytes _ _ _ _ = Nothing
+propertyOfBuf src off 9 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 8028903713491218291 && prim__and_Bits64 w1 0xff == 99 then Just PropSourceLoc else if w0 == 7594306349449965427 && prim__and_Bits64 w1 0xff == 114 then Just PropSourceDir else if w0 == 7594322919400174959 && prim__and_Bits64 w1 0xff == 114 then Just PropOutputDir else if w0 == 7811904094371802992 && prim__and_Bits64 w1 0xff == 100 then Just PropPostbuild else if w0 == 7018134768738070384 && prim__and_Bits64 w1 0xff == 110 then Just PropPostclean else Nothing)
+propertyOfBuf src off 10 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 7738135728959747426 && prim__and_Bits64 w1 0xffff == 29285 then Just PropBugTracker else if w0 == 7022364637029298800 && prim__and_Bits64 w1 0xffff == 27756 then Just PropPreinstall else if w0 == 7089075335985461349 && prim__and_Bits64 w1 0xffff == 25964 then Just PropExecutable else Nothing)
+propertyOfBuf src off 11 = do
+  w0 <- u64AtIO src off
+  w1 <- u64AtIO src (off + 8)
+  pure (if w0 == 7955997369423192429 && prim__and_Bits64 w1 0xffffff == 7565925 then Just PropMaintainers else if w0 == 8391171929925709680 && prim__and_Bits64 w1 0xffffff == 7105633 then Just PropPostinstall else if w0 == 8318823020922560876 && prim__and_Bits64 w1 0xffffff == 7237481 then Just PropLangVersion else Nothing)
+propertyOfBuf _ _ _ = pure Nothing
 
 ||| How a package description writes a property: the word it opens with;
 ||| the property, then the bounds of the language's version it asks for; or

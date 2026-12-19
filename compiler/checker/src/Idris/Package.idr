@@ -2,21 +2,32 @@
 -- Copyright (c) 2020 Edwin Brady
 module Idris.Package
 
+import Control.WellFounded
 import Core.Directory
 import Core.Unify
 
 import Data.DPair
+import Data.List1
 import Data.Maybe
+import Data.Nat
+import Data.Nat.Order.Properties
 import Data.SortedMap
 import Data.String
 
-import Parser.Package
+import Parser.Lex
+import Parser.Lexer.Property
+import Parser.Lexer.Tables
+import Parser.Source
+import Typecomb.Core.Cursor
+import Typecomb.Direct
+import Typecomb.Lex.Swar
 import System
 import System.Directory
 import System.File
 
 import Libraries.Data.StringMap
 import Libraries.Data.WithDefault
+import Libraries.Text.Bounded
 import Libraries.Utils.Path
 import Libraries.Text.PrettyPrint.Prettyprinter.Render.String
 
@@ -61,13 +72,356 @@ data DescField  : Type where
   -- package being built is a request to execute it.
   PUnsupported  : FC -> CheckerRefusal -> DescField
 
--- A property written with a value, with the evidence that it is one.
-assignedProperty : Rule (Subset Property (\p => propertyForm p = Assigned))
-assignedProperty = pkgTerminal "Expected property" $
-                     \case
-                       PropertyWord p => assigned p
-                       _ => Nothing
+--------------------------------------------------------------------------------
+-- Typecomb SWAR Lexer & Direct-Style Parser for `.ipkg` Package Descriptions
+--------------------------------------------------------------------------------
+
+PK_EQUALS    : TokTag; PK_EQUALS    = 1
+PK_IDENT     : TokTag; PK_IDENT     = 2
+PK_DOT_IDENT : TokTag; PK_DOT_IDENT = 3
+PK_PROPERTY  : TokTag; PK_PROPERTY  = 4
+PK_SEP       : TokTag; PK_SEP       = 5
+PK_DOT       : TokTag; PK_DOT       = 6
+PK_LTE       : TokTag; PK_LTE       = 7
+PK_GTE       : TokTag; PK_GTE       = 8
+PK_LT        : TokTag; PK_LT        = 9
+PK_GT        : TokTag; PK_GT        = 10
+PK_EQOP      : TokTag; PK_EQOP      = 11
+PK_ANDOP     : TokTag; PK_ANDOP     = 12
+PK_STRING    : TokTag; PK_STRING    = 13
+PK_INT       : TokTag; PK_INT       = 14
+
+data PkgFuel : Type where
+  PFZ : PkgFuel
+  PFS : PkgFuel -> PkgFuel
+
+total
+mkPkgFuel : Nat -> PkgFuel
+mkPkgFuel Z = PFZ
+mkPkgFuel (S k) = PFS (mkPkgFuel k)
+
+total
+pkgFuel256 : PkgFuel
+pkgFuel256 = mkPkgFuel 256
+
+total
+mkPkgRamp : Nat -> PkgFuel -> List PkgFuel
+mkPkgRamp Z _ = []
+mkPkgRamp (S k) f = f :: mkPkgRamp k (PFS f)
+
+total
+pkgRamp22 : List PkgFuel
+pkgRamp22 = mkPkgRamp 22 PFZ
+
+record PkgLexSt where
+  constructor MkPkgLexSt
+  plPos  : Int
+  plLine : Int
+  plCol  : Int
+  plW    : TapeWriter
+
+total
+lexPkgBufIO : SourceBuf -> IO (Either StopReason TokenTape)
+lexPkgBufIO src = do
+  let len = sourceLen src
+      initCap = max 16 (prim__shr_Int len 2)
+  Just w0 <- newTapeWriter initCap
+    | Nothing => pure (Left (NoRuleApply 0 0))
+  go pkgRamp22 len (MkPkgLexSt 0 0 0 w0)
   where
+    total
+    leaf : PkgFuel -> Int -> PkgLexSt -> IO (Either (Either StopReason TokenTape) PkgLexSt)
+    leaf PFZ _ st = pure (Right st)
+    leaf (PFS k) len (MkPkgLexSt p line col w) =
+      if p >= len then do
+        tape <- freezeTapeWriter w src (packLC line col)
+        pure (Left (Right tape))
+      else do
+        b <- byteAtIO src p
+        isNbsp <- if b == 0xC2 then isUtf8NbspIO src p b else pure False
+        if isAsciiSpace b || isNbsp
+          then do
+            MkScanPos nxt l' c' <- swarSkipSpacesIO src p line col 0 True
+            leaf k len (MkPkgLexSt nxt l' c' w)
+          else if b == 45
+            then if p + 1 < len
+              then do
+                b1 <- byteAtIO src (p + 1)
+                if b1 == 45
+                  then do
+                    extra <- swarCountByteIO src (p + 2) 45
+                    let dashEnd = p + 2 + extra
+                    isClose <- if dashEnd < len then (== 125) <$> byteAtIO src dashEnd else pure False
+                    if isClose
+                      then pure (Left (Left (NoRuleApply line col)))
+                      else do
+                        (eolP, eolC) <- swarScanToEolIO src dashEnd (col + (dashEnd - p))
+                        leaf k len (MkPkgLexSt eolP line eolC w)
+                  else if isAsciiDigit b1
+                    then do
+                      endP <- swarScanDigitsIO src (p + 1)
+                      let endC = col + (endP - p)
+                      w' <- pushTapeTokIO w PK_INT 0 p (endP - p) (packLC line col) (packLC line endC)
+                      leaf k len (MkPkgLexSt endP line endC w')
+                    else pure (Left (Left (NoRuleApply line col)))
+              else pure (Left (Left (NoRuleApply line col)))
+          else if b == 123
+            then do
+              isOpen <- if p + 1 < len then (== 45) <$> byteAtIO src (p + 1) else pure False
+              if isOpen
+                then case !(scanBlockCommentIO src p line col) of
+                  Just (MkScanPos endP endL endC) => leaf k len (MkPkgLexSt endP endL endC w)
+                  Nothing => pure (Left (Left (NoRuleApply line col)))
+                else pure (Left (Left (NoRuleApply line col)))
+          else if !(isIdentStartBufIO src p)
+            then do
+              (endD, colD) <- scanIdentDashFromIO src p col
+              hasTrailDot <- if endD < len then (== 46) <$> byteAtIO src endD else pure False
+              if not hasTrailDot
+                then do
+                  mp <- propertyOfBuf src p (endD - p)
+                  let tag = case mp of { Just _ => PK_PROPERTY; Nothing => PK_IDENT }
+                  w' <- pushTapeTokIO w tag 0 p (endD - p) (packLC line col) (packLC line colD)
+                  leaf k len (MkPkgLexSt endD line colD w')
+                else if !(isCapStartBufIO src p)
+                  then do
+                    (endN, colN, hasDot) <- scanNamespacedIdentIO src p col
+                    let tag = if hasDot then PK_DOT_IDENT else PK_IDENT
+                    w' <- pushTapeTokIO w tag 0 p (endN - p) (packLC line col) (packLC line colN)
+                    leaf k len (MkPkgLexSt endN line colN w')
+                  else pure (Left (Left (NoRuleApply line col)))
+          else if b == 44
+            then do
+              w' <- pushTapeTokIO w PK_SEP 0 p 1 (packLC line col) (packLC line (col + 1))
+              leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+          else if b == 46
+            then do
+              w' <- pushTapeTokIO w PK_DOT 0 p 1 (packLC line col) (packLC line (col + 1))
+              leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+          else if b == 60
+            then do
+              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
+              if isEq
+                then do
+                  w' <- pushTapeTokIO w PK_LTE 0 p 2 (packLC line col) (packLC line (col + 2))
+                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
+                else do
+                  w' <- pushTapeTokIO w PK_LT 0 p 1 (packLC line col) (packLC line (col + 1))
+                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+          else if b == 62
+            then do
+              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
+              if isEq
+                then do
+                  w' <- pushTapeTokIO w PK_GTE 0 p 2 (packLC line col) (packLC line (col + 2))
+                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
+                else do
+                  w' <- pushTapeTokIO w PK_GT 0 p 1 (packLC line col) (packLC line (col + 1))
+                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+          else if b == 61
+            then do
+              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
+              if isEq
+                then do
+                  w' <- pushTapeTokIO w PK_EQOP 0 p 2 (packLC line col) (packLC line (col + 2))
+                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
+                else do
+                  w' <- pushTapeTokIO w PK_EQUALS 0 p 1 (packLC line col) (packLC line (col + 1))
+                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+          else if b == 38
+            then do
+              isAnd <- if p + 1 < len then (== 38) <$> byteAtIO src (p + 1) else pure False
+              if isAnd
+                then do
+                  w' <- pushTapeTokIO w PK_ANDOP 0 p 2 (packLC line col) (packLC line (col + 2))
+                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
+                else pure (Left (Left (NoRuleApply line col)))
+          else if b == 34
+            then case !(swarScanPlainStringIO src p line col 0) of
+              Just (MkScanPos endP endL endC) => do
+                w' <- pushTapeTokIO w PK_STRING 0 (p + 1) ((endP - p) - 2) (packLC line col) (packLC endL endC)
+                leaf k len (MkPkgLexSt endP endL endC w')
+              Nothing => pure (Left (Left (NoRuleApply line col)))
+          else if isAsciiDigit b
+            then do
+              endP <- swarScanDigitsIO src p
+              let endC = col + (endP - p)
+              w' <- pushTapeTokIO w PK_INT 0 p (endP - p) (packLC line col) (packLC line endC)
+              leaf k len (MkPkgLexSt endP line endC w')
+          else pure (Left (Left (NoRuleApply line col)))
+
+    total
+    bin : PkgFuel -> Int -> PkgLexSt -> IO (Either (Either StopReason TokenTape) PkgLexSt)
+    bin PFZ len st = leaf pkgFuel256 len st
+    bin (PFS k) len st =
+      case !(bin k len st) of
+        Left done => pure (Left done)
+        Right st1 => bin k len st1
+
+    total
+    go : List PkgFuel -> Int -> PkgLexSt -> IO (Either StopReason TokenTape)
+    go [] _ st = pure (Left (NoRuleApply st.plLine st.plCol))
+    go (f :: fs) len st =
+      case !(bin f len st) of
+        Left done => pure done
+        Right st1 => go fs len st1
+
+total
+splitDotSliceIO : SourceBuf -> Int -> Int -> IO (List String, String)
+splitDotSliceIO src off len = go pkgRamp22 [<] off off (off + len)
+  where
+    total
+    leaf : PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (Either (List String, String) (SnocList String, Int, Int))
+    leaf PFZ acc segStart cur _ = pure (Right (acc, segStart, cur))
+    leaf (PFS k) acc segStart cur end =
+      if cur >= end then do
+        lastSeg <- sliceUtf8IO src segStart end
+        pure (Left (acc <>> [], lastSeg))
+      else do
+        b <- byteAtIO src cur
+        if b == 46
+          then do
+            seg <- sliceUtf8IO src segStart cur
+            leaf k (acc :< seg) (cur + 1) (cur + 1) end
+          else leaf k acc segStart (cur + 1) end
+
+    total
+    bin : PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (Either (List String, String) (SnocList String, Int, Int))
+    bin PFZ acc s c e = leaf pkgFuel256 acc s c e
+    bin (PFS k) acc s c e =
+      case !(bin k acc s c e) of
+        Left done => pure (Left done)
+        Right (a1, s1, c1) => bin k a1 s1 c1 e
+
+    total
+    go : List PkgFuel -> SnocList String -> Int -> Int -> Int -> IO (List String, String)
+    go [] acc segStart _ end = do
+      lastSeg <- sliceUtf8IO src segStart end
+      pure (acc <>> [], lastSeg)
+    go (f :: fs) acc segStart cur end =
+      case !(bin f acc segStart cur end) of
+        Left done => pure done
+        Right (a1, s1, c1) => go fs a1 s1 c1 end
+
+PkgState : (0 rem : Nat) -> Type
+PkgState rem = DirectState () rem
+
+PkgRes : (0 c : Bool) -> (0 rem : Nat) -> Type -> Type
+PkgRes c rem a = DirectRes c rem () ParsingError a
+
+total %inline
+pkgLoc : TokenTape -> PkgState rem -> IO (Int, Int)
+pkgLoc tape st = unpackPos <$> tapeStartLCIO tape (dsPos st)
+
+total %inline
+pkgErrAt : TokenTape -> String -> Int -> IO ParsingError
+pkgErrAt tape msg pos = Parser.Source.Error msg <$> tapeBoundsIO tape pos
+
+total %inline
+pkgFail : {0 r, rem : Nat} -> TokenTape -> String -> PkgState r -> IO (PkgRes c rem a)
+pkgFail tape msg st = do
+  e <- pkgErrAt tape msg (dsPos st)
+  pure (DErr st Recoverable (e ::: []))
+
+total %inline
+pkgTag : TokenTape -> TokTag -> String -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
+pkgTag tape want msg st =
+  case !(expectTagIO tape want (pkgErrAt tape msg) st) of
+    DOk sp st' _ => pure (DOk sp st' ())
+    DErr st' sev es => pure (DErr st' sev es)
+
+total
+pkgIntIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem Integer)
+pkgIntIO tape st =
+  case !(expectTagIO tape PK_INT (pkgErrAt tape "Expected integer") st) of
+    DOk sp st' tokPos => do
+      off <- tapeOffIO tape tokPos
+      len <- tapeLenIO tape tokPos
+      b0  <- byteAtIO tape.src off
+      val <- if b0 == 45
+               then negate <$> parseRadixIntIO tape.src (off + 1) (off + len) 10
+               else parseRadixIntIO tape.src off (off + len) 10
+      pure (DOk sp st' val)
+    DErr st' sev es => pure (DErr st' sev es)
+
+total
+pkgStringIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem String)
+pkgStringIO tape st =
+  case !(expectTagIO tape PK_STRING (pkgErrAt tape "Expected string") st) of
+    DOk sp st' tokPos => do
+      s <- tapeSliceIO tape tokPos
+      pure (DOk sp st' s)
+    DErr st' sev es => pure (DErr st' sev es)
+
+total
+pkgPackageNameIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem String)
+pkgPackageNameIO tape st = do
+  t <- tapeTagIO tape (dsPos st)
+  if t == PK_IDENT || t == PK_PROPERTY then
+    case stepTok (Parser.Source.Error "Expected package name" Nothing) st of
+      DOk sp st' tokPos => do
+        s <- tapeSliceIO tape tokPos
+        pure (DOk sp st' s)
+      DErr st' sev es => pure (DErr st' sev es)
+    else pkgFail tape "Expected package name" st
+
+total
+pkgModuleIdentIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem (List1 String))
+pkgModuleIdentIO tape st = do
+  t <- tapeTagIO tape (dsPos st)
+  if t == PK_IDENT || t == PK_PROPERTY
+    then
+      case stepTok (Parser.Source.Error "Expected module identifier" Nothing) st of
+        DOk sp st' tokPos => do
+          s <- tapeSliceIO tape tokPos
+          pure (DOk sp st' (s ::: []))
+        DErr st' sev es => pure (DErr st' sev es)
+    else if t == PK_DOT_IDENT
+      then
+        case stepTok (Parser.Source.Error "Expected module identifier" Nothing) st of
+          DOk sp st' tokPos => do
+            off <- tapeOffIO tape tokPos
+            len <- tapeLenIO tape tokPos
+            (ns, m) <- splitDotSliceIO tape.src off len
+            pure (DOk sp st' (lappend ns (m ::: [])))
+          DErr st' sev es => pure (DErr st' sev es)
+    else pkgFail tape "Expected module identifier" st
+
+total
+pkgHeadingIO : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
+pkgHeadingIO tape st = do
+  t <- tapeTagIO tape (dsPos st)
+  if t == PK_PROPERTY
+    then do
+      s <- tapeSliceIO tape (dsPos st)
+      case propertyOf s of
+        Just PropPackage =>
+          case stepTok (Parser.Source.Error "Expected property package" Nothing) st of
+            DOk sp st' _ => pure (DOk sp st' ())
+            DErr st' sev es => pure (DErr st' sev es)
+        _ => pkgFail tape "Expected property package" st
+    else pkgFail tape "Expected property package" st
+
+-- A property written with a value, with the evidence that it is one.
+total
+assignedProperty : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem (Subset Property (\p => propertyForm p = Assigned)))
+assignedProperty tape st = do
+  t <- tapeTagIO tape (dsPos st)
+  if t == PK_PROPERTY
+    then do
+      s <- tapeSliceIO tape (dsPos st)
+      case propertyOf s of
+        Just p =>
+          case assigned p of
+            Just ev =>
+              case stepTok (Parser.Source.Error "Expected property" Nothing) st of
+                DOk sp st' _ => pure (DOk sp st' ev)
+                DErr st' sev es => pure (DErr st' sev es)
+            Nothing => pkgFail tape "Expected property" st
+        Nothing => pkgFail tape "Expected property" st
+    else pkgFail tape "Expected property" st
+  where
+    total
     assigned : (p : Property) -> Maybe (Subset Property (\q => propertyForm q = Assigned))
     assigned p with (propertyForm p) proof written
       _ | Assigned = Just (Element p written)
@@ -75,191 +429,265 @@ assignedProperty = pkgTerminal "Expected property" $
       _ | Bounded = Nothing
 
 -- The property written with bounds.
-langVersionProperty : Rule ()
-langVersionProperty = pkgTerminal "Expected property langversion" $
-                        \case
-                          PropertyWord PropLangVersion => Just ()
-                          _ => Nothing
+total
+langVersionProperty : TokenTape -> {0 rem : Nat} -> PkgState rem -> IO (PkgRes True rem ())
+langVersionProperty tape st = do
+  t <- tapeTagIO tape (dsPos st)
+  if t == PK_PROPERTY
+    then do
+      s <- tapeSliceIO tape (dsPos st)
+      case propertyOf s of
+        Just PropLangVersion =>
+          case stepTok (Parser.Source.Error "Expected property langversion" Nothing) st of
+            DOk sp st' _ => pure (DOk sp st' ())
+            DErr st' sev es => pure (DErr st' sev es)
+        _ => pkgFail tape "Expected property langversion" st
+    else pkgFail tape "Expected property langversion" st
+
+total
+pkgSep : {0 bound, rem : Nat} -> TokenTape -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
+         PkgState rem ->
+         ({0 r : Nat} -> (0 leStep : LTE r rem) -> PkgState r -> IO (PkgRes True r a)) ->
+         IO (PkgRes True rem (List a))
+pkgSep tape acc le st item =
+  case !(sepBy1IO acc le st (pkgTag tape PK_SEP "Expected separator") item) of
+    DOk sp st' xs => pure (DOk sp st' (forget xs))
+    DErr st' sev es => pure (DErr st' sev es)
 
 -- A field: its property read once, as the lexer's kind, then what that
 -- property is written with.
 total
-field : String -> Rule DescField
-field fname =
-  pkgAlt
-    (\xs =>
-      let start = pkgLoc xs in
-      case langVersionProperty xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case pkgMustWork (langversions r1) of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 lvs =>
-              PkgOk (stepAdd sp1 sp2) (PLangVersions (fcFrom start (pkgLoc r2)) lvs))
-    (\xs =>
-      let start = pkgLoc xs in
-      case assignedProperty xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 (Element p written) =>
-          case pkgMustWork (valueOf p written start r1) of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 v => PkgOk (stepAdd sp1 sp2) v)
+field : {0 bnd, rem : Nat} -> String -> TokenTape -> (0 acc : Accessible LT bnd) -> (0 le : LTE rem bnd) ->
+        PkgState rem -> IO (PkgRes True rem DescField)
+field fname tape acc le st0 =
+  altIO st0
+    (\st => do
+      start <- pkgLoc tape st
+      case !(langVersionProperty tape st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () => do
+          res <- mustWorkRes <$> langversions (transitive (stepLte sp1) le) st1
+          case res of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 lvs => do
+              end <- pkgLoc tape st2
+              pure (DOk (stepAdd sp1 sp2) st2 (PLangVersions (fcFrom start end) lvs)))
+    (\st => do
+      start <- pkgLoc tape st
+      case !(assignedProperty tape st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 (Element p written) => do
+          res <- mustWorkRes <$> valueOf p written start (transitive (stepLte sp1) le) st1
+          case res of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 v => pure (DOk (stepAdd sp1 sp2) st2 v))
   where
     data Bound = LT PkgVersion Bool | GT PkgVersion Bool
 
+    total
     fcFrom : (Int, Int) -> (Int, Int) -> FC
     fcFrom start end = MkFC (PhysicalPkgSrc fname) start end
 
-    boundOp : Rule () -> (PkgVersion -> List Bound) -> Rule (List Bound)
-    boundOp op mk xs =
-      case op xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case pkgSepBy1 dot' integerLit r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 vs => PkgOk (stepAdd sp1 sp2) (mk (MkPkgVersion (fromInteger <$> vs)))
+    total
+    boundOp : {0 r : Nat} -> (0 leR : LTE r bnd) ->
+              ({0 r' : Nat} -> PkgState r' -> IO (PkgRes True r' ())) ->
+              (PkgVersion -> List Bound) ->
+              PkgState r -> IO (PkgRes True r (List Bound))
+    boundOp leR op mk st =
+      case !(op st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          case !(sepBy1IO acc (transitive (stepLte sp1) leR) st1
+                   (pkgTag tape PK_DOT "Expected dot")
+                   (\_, s => pkgIntIO tape s)) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 vs => pure (DOk (stepAdd sp1 sp2) st2 (mk (MkPkgVersion (fromInteger <$> vs))))
 
-    bound : Rule (List Bound)
-    bound =
-      pkgAlt (boundOp lte (\v => [LT v True])) $
-      pkgAlt (boundOp gte (\v => [GT v True])) $
-      pkgAlt (boundOp lt  (\v => [LT v False])) $
-      pkgAlt (boundOp gt  (\v => [GT v False])) $
-             (boundOp eqop (\v => [LT v True, GT v True]))
+    total
+    bound : {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes True r (List Bound))
+    bound leR st =
+      altIO st (boundOp leR (pkgTag tape PK_LTE "Expected <=") (\v => [LT v True])) $ \s1 =>
+      altIO s1 (boundOp leR (pkgTag tape PK_GTE "Expected >=") (\v => [GT v True])) $ \s2 =>
+      altIO s2 (boundOp leR (pkgTag tape PK_LT  "Expected <")  (\v => [LT v False])) $ \s3 =>
+      altIO s3 (boundOp leR (pkgTag tape PK_GT  "Expected >")  (\v => [GT v False])) $ \s4 =>
+               (boundOp leR (pkgTag tape PK_EQOP "Expected ==") (\v => [LT v True, GT v True]) s4)
 
-    mkBound : List Bound -> PkgVersionBounds -> EmptyRule PkgVersionBounds
-    mkBound (LT b i :: bs) pkgbs xs =
-      maybe (mkBound bs ({ upperBound := Just b, upperInclusive := i } pkgbs) xs)
-            (\_ => pkgFail "Dependency already has an upper bound" xs)
+    total
+    mkBound : {0 r : Nat} -> List Bound -> PkgVersionBounds -> PkgState r -> IO (PkgRes False r PkgVersionBounds)
+    mkBound (LT b i :: bs) pkgbs st =
+      maybe (mkBound bs ({ upperBound := Just b, upperInclusive := i } pkgbs) st)
+            (\_ => pkgFail tape "Dependency already has an upper bound" st)
             pkgbs.upperBound
-    mkBound (GT b i :: bs) pkgbs xs =
-      maybe (mkBound bs ({ lowerBound := Just b, lowerInclusive := i } pkgbs) xs)
-            (\_ => pkgFail "Dependency already has a lower bound" xs)
+    mkBound (GT b i :: bs) pkgbs st =
+      maybe (mkBound bs ({ lowerBound := Just b, lowerInclusive := i } pkgbs) st)
+            (\_ => pkgFail tape "Dependency already has a lower bound" st)
             pkgbs.lowerBound
-    mkBound [] pkgbs _ = PkgOk StepSame pkgbs
+    mkBound [] pkgbs st = pure (DOk StepSame st pkgbs)
 
-    langversions : EmptyRule PkgVersionBounds
-    langversions xs =
-      case pkgSepBy andop bound xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 bs =>
-          case mkBound (concat bs) anyBounds r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 v => PkgOk (stepAdd sp1 sp2) v
+    total
+    langversions : {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes False r PkgVersionBounds)
+    langversions leR st =
+      case !(sepByIO acc leR st (pkgTag tape PK_ANDOP "Expected &&") (\leS, s => bound (transitive leS leR) s)) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 bs =>
+          case !(mkBound (concat bs) anyBounds st1) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 v => pure (DOk (stepAdd sp1 sp2) st2 v)
 
-    depends : Rule Depends
-    depends xs =
-      case packageName xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 name =>
-          case pkgSepBy andop bound r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 bs =>
-              case mkBound (concat bs) anyBounds r2 of
-                PkgErr f e => PkgErr f e
-                PkgOk sp3 bnds => PkgOk (stepAdd (stepAdd sp1 sp2) sp3) (MkDepends name bnds)
+    total
+    depends : {0 r : Nat} -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes True r Depends)
+    depends leR st =
+      case !(pkgPackageNameIO tape st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 name =>
+          let 0 le1 = transitive (stepLte sp1) leR in
+          case !(sepByIO acc le1 st1 (pkgTag tape PK_ANDOP "Expected &&") (\leS, s => bound (transitive leS le1) s)) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 bs =>
+              case !(mkBound (concat bs) anyBounds st2) of
+                DErr sE f e => pure (DErr sE f e)
+                DOk sp3 st3 bnds => pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 (MkDepends name bnds))
 
-    str : (FC -> String -> DescField) -> (start : (Int, Int)) -> Rule DescField
-    str fieldConstructor start xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case stringLit r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 s =>
-              PkgOk (stepAdd sp1 sp2) (fieldConstructor (fcFrom start (pkgLoc r2)) s)
+    total
+    str : {0 r : Nat} -> (FC -> String -> DescField) -> (start : (Int, Int)) -> PkgState r -> IO (PkgRes True r DescField)
+    str fieldConstructor start st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          case !(pkgStringIO tape st1) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 s => do
+              end <- pkgLoc tape st2
+              pure (DOk (stepAdd sp1 sp2) st2 (fieldConstructor (fcFrom start end) s))
 
+    total
     describes : FC -> String -> DescField
     describes _ _ = PDescribes
 
+    total
     script : (p : Property) -> (0 _ : IsScript p) -> FC -> String -> DescField
     script p isScript fc _ = PUnsupported fc (Script p isScript)
 
-    valueOf : (p : Property) -> (0 _ : propertyForm p = Assigned) -> (start : (Int, Int)) -> Rule DescField
-    valueOf PropPackage Refl _ _ impossible
-    valueOf PropLangVersion Refl _ _ impossible
-    valueOf PropAuthors _ start xs = str describes start xs
-    valueOf PropMaintainers _ start xs = str describes start xs
-    valueOf PropLicense _ start xs = str describes start xs
-    valueOf PropBrief _ start xs = str describes start xs
-    valueOf PropReadme _ start xs = str describes start xs
-    valueOf PropHomepage _ start xs = str describes start xs
-    valueOf PropSourceLoc _ start xs = str describes start xs
-    valueOf PropBugTracker _ start xs = str describes start xs
-    valueOf PropOptions _ start xs = str POpts start xs
-    valueOf PropOpts _ start xs = str POpts start xs
-    valueOf PropSourceDir _ start xs = str PSourceDir start xs
-    valueOf PropDataDir _ start xs = str PDataDir start xs
-    valueOf PropBuildDir _ start xs = str PBuildDir start xs
-    valueOf PropOutputDir _ start xs = str POutputDir start xs
-    valueOf PropPrebuild _ start xs = str (script PropPrebuild BeforeBuild) start xs
-    valueOf PropPostbuild _ start xs = str (script PropPostbuild AfterBuild) start xs
-    valueOf PropPreinstall _ start xs = str (script PropPreinstall BeforeInstall) start xs
-    valueOf PropPostinstall _ start xs = str (script PropPostinstall AfterInstall) start xs
-    valueOf PropPreclean _ start xs = str (script PropPreclean BeforeClean) start xs
-    valueOf PropPostclean _ start xs = str (script PropPostclean AfterClean) start xs
-    valueOf PropVersion _ start xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case pkgAltEither stringLit (pkgSepBy1 dot' integerLit) r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 vs =>
-              let fc = fcFrom start (pkgLoc r2) in
+    total
+    valueOf : {0 r : Nat} -> (p : Property) -> (0 _ : propertyForm p = Assigned) ->
+              (start : (Int, Int)) -> (0 leR : LTE r bnd) -> PkgState r -> IO (PkgRes True r DescField)
+    valueOf PropPackage Refl _ _ _ impossible
+    valueOf PropLangVersion Refl _ _ _ impossible
+    valueOf PropAuthors _ start _ st = str describes start st
+    valueOf PropMaintainers _ start _ st = str describes start st
+    valueOf PropLicense _ start _ st = str describes start st
+    valueOf PropBrief _ start _ st = str describes start st
+    valueOf PropReadme _ start _ st = str describes start st
+    valueOf PropHomepage _ start _ st = str describes start st
+    valueOf PropSourceLoc _ start _ st = str describes start st
+    valueOf PropBugTracker _ start _ st = str describes start st
+    valueOf PropOptions _ start _ st = str POpts start st
+    valueOf PropOpts _ start _ st = str POpts start st
+    valueOf PropSourceDir _ start _ st = str PSourceDir start st
+    valueOf PropDataDir _ start _ st = str PDataDir start st
+    valueOf PropBuildDir _ start _ st = str PBuildDir start st
+    valueOf PropOutputDir _ start _ st = str POutputDir start st
+    valueOf PropPrebuild _ start _ st = str (script PropPrebuild BeforeBuild) start st
+    valueOf PropPostbuild _ start _ st = str (script PropPostbuild AfterBuild) start st
+    valueOf PropPreinstall _ start _ st = str (script PropPreinstall BeforeInstall) start st
+    valueOf PropPostinstall _ start _ st = str (script PropPostinstall AfterInstall) start st
+    valueOf PropPreclean _ start _ st = str (script PropPreclean BeforeClean) start st
+    valueOf PropPostclean _ start _ st = str (script PropPostclean AfterClean) start st
+    valueOf PropVersion _ start leR st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          case !(altEitherIO st1
+                   (pkgStringIO tape)
+                   (\s => sepBy1IO acc (transitive (stepLte sp1) leR) s
+                            (pkgTag tape PK_DOT "Expected dot")
+                            (\_, s' => pkgIntIO tape s'))) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 vs => do
+              end <- pkgLoc tape st2
+              let fc = fcFrom start end
               case vs of
-                Left v   => PkgOk (stepAdd sp1 sp2) (PVersionDep fc v)
-                Right ns => PkgOk (stepAdd sp1 sp2) (PVersion fc (MkPkgVersion (fromInteger <$> ns)))
-    valueOf PropDepends _ _ xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case sep depends r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 ds => PkgOk (stepAdd sp1 sp2) (PDepends ds)
-    valueOf PropModules _ _ xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case sep (\ys =>
-                     let s = pkgLoc ys in
-                     case moduleIdent ys of
-                       PkgErr f e => PkgErr f e
-                       PkgOk {rest = r2} spM m => PkgOk spM (fcFrom s (pkgLoc r2), m)) r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 ms => PkgOk (stepAdd sp1 sp2) (PModules ms)
-    valueOf PropMain _ _ xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          let s = pkgLoc r1 in
-          case moduleIdent r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r2} sp2 m => PkgOk (stepAdd sp1 sp2) (PMainMod (fcFrom s (pkgLoc r2)) m)
-    valueOf PropExecutable _ start xs =
-      case equals xs of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r1} sp1 () =>
-          case pkgAlt stringLit packageName r1 of
-            PkgErr f e => PkgErr f e
-            PkgOk sp2 e => PkgOk (stepAdd sp1 sp2) (PExecutable e)
+                Left v   => pure (DOk (stepAdd sp1 sp2) st2 (PVersionDep fc v))
+                Right ns => pure (DOk (stepAdd sp1 sp2) st2 (PVersion fc (MkPkgVersion (fromInteger <$> ns))))
+    valueOf PropDepends _ _ leR st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          let 0 le1 = transitive (stepLte sp1) leR in
+          case !(pkgSep tape acc le1 st1 (\leS, s => depends (transitive leS le1) s)) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 ds => pure (DOk (stepAdd sp1 sp2) st2 (PDepends ds))
+    valueOf PropModules _ _ leR st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          case !(pkgSep tape acc (transitive (stepLte sp1) leR) st1 (\_, ys => do
+                   s <- pkgLoc tape ys
+                   case !(pkgModuleIdentIO tape ys) of
+                     DErr sE f e => pure (DErr sE f e)
+                     DOk spM st2 m => do
+                       e <- pkgLoc tape st2
+                       pure (DOk spM st2 (fcFrom s e, m)))) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 ms => pure (DOk (stepAdd sp1 sp2) st2 (PModules ms))
+    valueOf PropMain _ _ _ st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () => do
+          s <- pkgLoc tape st1
+          case !(pkgModuleIdentIO tape st1) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 m => do
+              e <- pkgLoc tape st2
+              pure (DOk (stepAdd sp1 sp2) st2 (PMainMod (fcFrom s e) m))
+    valueOf PropExecutable _ _ _ st =
+      case !(pkgTag tape PK_EQUALS "Expected equals" st) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp1 st1 () =>
+          case !(altIO st1 (pkgStringIO tape) (pkgPackageNameIO tape)) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp2 st2 e => pure (DOk (stepAdd sp1 sp2) st2 (PExecutable e))
 
 total
-parsePkgDesc : String -> Rule (String, List DescField)
-parsePkgDesc fname xs =
-  case packageHeading xs of
-    PkgErr f e => PkgErr f e
-    PkgOk {rest = r1} sp1 () =>
-      case packageName r1 of
-        PkgErr f e => PkgErr f e
-        PkgOk {rest = r2} sp2 name =>
-          case pkgMany (field fname) r2 of
-            PkgErr f e => PkgErr f e
-            PkgOk {rest = r3} sp3 fields =>
-              case r3 of
-                MkLocated EndOfInput _ :: _ => PkgOk {rest = r3} (stepAdd (stepAdd sp1 sp2) sp3) (name, fields)
-                MkLocated (DotSepIdent _ nm) _ :: _ => pkgFail "Unrecognised property \{show nm}" r3
-                MkLocated (PropertyWord p) _ :: _ => pkgFail "Unrecognised property \{show (propertySpelling p)}" r3
-                _ => pkgFail "Expected end of file" r3
+parsePkgDesc : {0 rem : Nat} -> String -> TokenTape -> (0 acc : Accessible LT rem) ->
+               PkgState rem -> IO (PkgRes True rem (String, List DescField))
+parsePkgDesc fname tape acc st0 =
+  case !(pkgHeadingIO tape st0) of
+    DErr sE f e => pure (DErr sE f e)
+    DOk sp1 st1 () =>
+      case !(pkgPackageNameIO tape st1) of
+        DErr sE f e => pure (DErr sE f e)
+        DOk sp2 st2 name =>
+          let 0 le2 = stepLte (stepAdd sp1 sp2) in
+          case !(manyIO acc le2 st2 (\leS, s => field fname tape acc (transitive leS le2) s)) of
+            DErr sE f e => pure (DErr sE f e)
+            DOk sp3 st3 fields => do
+              let pos = dsPos st3
+              t <- tapeTagIO tape pos
+              if t == TOK_END_INPUT
+                then pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 (name, fields))
+                else if t == PK_IDENT || t == PK_PROPERTY
+                  then do
+                    nm <- tapeSliceIO tape pos
+                    pkgFail tape "Unrecognised property \{show nm}" st3
+                else if t == PK_DOT_IDENT
+                  then do
+                    off <- tapeOffIO tape pos
+                    len <- tapeLenIO tape pos
+                    (_, nm) <- splitDotSliceIO tape.src off len
+                    pkgFail tape "Unrecognised property \{show nm}" st3
+                else pkgFail tape "Expected end of file" st3
+
+parsePkgFileIO : String -> IO (Either Error (String, List DescField))
+parsePkgFileIO fname = do
+  Right src <- sourceFromFile fname
+    | Left err => pure (Left (FileErr fname err))
+  case !(lexPkgBufIO src) of
+    Left err => pure (Left (fromLexError (PhysicalPkgSrc fname) err))
+    Right tape =>
+      case !(runDirectIO tape () (\acc, st => parsePkgDesc fname tape acc st)) of
+        Left errs => pure (Left (fromParsingErrors (PhysicalPkgSrc fname) errs))
+        Right (_, val) => pure (Right val)
 
 data ParsedMods : Type where
 
@@ -338,7 +766,8 @@ parsePkgFile : {auto c : Ref Ctxt Defs} ->
                (setSrc : Bool) -> -- parse package file as a dependency
                String -> Core PkgDesc
 parsePkgFile setSrc file = do
-    Right (pname, fs) <- coreLift $ parseFile file (parsePkgDesc file)
+    Right (pname, fs) <-
+      coreResult (\w => case toPrim (parsePkgFileIO file) w of MkIORes r w' => MkIORes (Right r) w')
         | Left err => do
               Right res <- coreLift (readFile file)
                 | _ => throw err

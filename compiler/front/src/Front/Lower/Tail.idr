@@ -199,23 +199,7 @@ binding name = do
           pure (license target)
         _ => pure Nothing
 
--- Open only erased arguments. Shrinking proves that the head captures
--- neither live binder. Each occurs exactly once in source order.
-directIOHead : ClosedTerm -> Maybe (Name, ClosedTerm, ClosedTerm)
-directIOHead tm = do
-  let (h, xs) = unwindApp tm
-  let Bind _ _ (Lam _ r _ _) (Bind _ _ (Lam _ s _ _)
-        (App _ (App _ f (Local _ _ 1 _)) (Local _ _ 0 _))) = openErased h xs | _ => Nothing
-  False <- pure (isErased r || isErased s) | _ => Nothing
-  head <- shrink f (Drop (Drop Refl))
-  let (Ref _ Func fn, [b, a]) = unwindApp head | _ => Nothing
-  pure (fn, b, a)
-  where
-    openErased : ClosedTerm -> List ClosedTerm -> ClosedTerm
-    openErased (Bind _ _ (Lam _ r _ _) sc) (a :: as) =
-      if isErased r then openErased (subst a sc) as else tm
-    openErased t [] = t
-    openErased _ _ = tm
+-- `directIOHead` is shared from `Front.Lower.Call`.
 
 ||| Syntactic values whose evaluation to an action/closure value cannot crash,
 ||| diverge, or perform side effects. Non-value IO-building expressions (such as
@@ -275,16 +259,18 @@ data LazyBranch : Scope -> Type where
   LBDelayed : Term vars -> LazyBranch vars
   LBEager   : UOpId -> Maybe ClosHandle -> LazyBranch vars
 
-data ExecMode = ExecVal | ExecTail
+data ExecMode = ExecVal | ExecTail | ExecSubTail
 
 ExecOut : ExecMode -> Type
-ExecOut ExecVal  = (UOpId, FnBuilder)
-ExecOut ExecTail = RegionEnd
+ExecOut ExecVal     = (UOpId, FnBuilder)
+ExecOut ExecTail    = RegionEnd
+ExecOut ExecSubTail = RegionEnd
 
 mutual
   finishExec : (m : ExecMode) -> (UOpId, FnBuilder) -> ExecOut m
-  finishExec ExecVal  r      = r
-  finishExec ExecTail (u, b) = (YieldValue u, b)
+  finishExec ExecVal     r      = r
+  finishExec ExecTail    (u, b) = (YieldValue u, b)
+  finishExec ExecSubTail (u, b) = (YieldValue u, b)
 
   finishNamedCall : (m : ExecMode) -> FC -> FnInfo -> List UOpId -> Ty -> FnBuilder -> LowerM (ExecOut m)
   finishNamedCall ExecTail callFc fnInfo aUids expRet b1 =
@@ -292,6 +278,9 @@ mutual
       then ok (TailTo fnInfo aUids, b1)
       else bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
            map (finishExec ExecTail) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
+  finishNamedCall ExecSubTail callFc fnInfo aUids expRet b1 =
+    bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
+    map (finishExec ExecSubTail) <$> coerceUnionVal callFc rUid fnInfo.retTy expRet b2
   finishNamedCall ExecVal callFc fnInfo aUids expRet b1 =
     bindL (pure (emitCall (fcToLoc callFc) fnInfo aUids b1)) $ \(rUid, b2) =>
     coerceUnionVal callFc rUid fnInfo.retTy expRet b2
@@ -305,6 +294,10 @@ mutual
         if isTrivialLazy tm then ok (LBDelayed (TForce fc LLazy tm), b0)
         else case tgt of
           TargetIOReturn innerTy =>
+            bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
+            bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) =>
+              ok (LBEager mUid (Just h), b1)
+          TargetSubIOReturn innerTy =>
             bindL (ensureClosHandle (RuntimeBinder TUnit Owned) innerTy) $ \h =>
             bindL (cb.cbLowerExpr fc lenv tm (TMemo (TClosure h.closId)) b0) $ \(mUid, b1) =>
               ok (LBEager mUid (Just h), b1)
@@ -336,8 +329,9 @@ mutual
 
   lowerExecPure : (m : ExecMode) -> LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Ty -> FnBuilder ->
                   LowerM (ExecOut m)
-  lowerExecPure ExecVal  cb fc lenv tm ty b0 = cb.cbLowerExpr fc lenv tm ty b0
-  lowerExecPure ExecTail cb fc lenv tm ty b0 = lowerTail cb fc lenv tm (TargetReturn ty) b0
+  lowerExecPure ExecVal     cb fc lenv tm ty b0 = cb.cbLowerExpr fc lenv tm ty b0
+  lowerExecPure ExecTail    cb fc lenv tm ty b0 = lowerTail cb fc lenv tm (TargetReturn ty) b0
+  lowerExecPure ExecSubTail cb fc lenv tm ty b0 = lowerTail cb fc lenv tm (TargetSubReturn ty) b0
 
   lowerCrashTail : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars) -> FnBuilder ->
                    LowerM RegionEnd
@@ -360,6 +354,8 @@ mutual
   lowerExecMode m cb fc lenv (Erased _ (Dotted t)) innerTy b0 = lowerExecMode m cb fc lenv t innerTy b0
   lowerExecMode ExecTail _ fc _ (Erased _ Impossible) _ b0 = do
     st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
+  lowerExecMode ExecSubTail _ fc _ (Erased _ Impossible) _ b0 = do
+    st <- get LSt; ok (CrashAt CrashPremiseFalse (crashLoc st fc), b0)
   lowerExecMode m cb fc lenv tm innerTy b0 = case unwindApp tm of
     (Bind _ _ (Lam _ rig _ domTy) sc, a :: as) =>
       let restTm = foldl (\acc, x => App fc acc x) sc (map weaken as) in
@@ -381,7 +377,8 @@ mutual
       let callFc = pickCallFc st0 fc rfc
       case classifyKnownFn fullN of
         Just (FnControl ctrl) => case (ctrl, args) of
-          (CtrlPrimUnwrap, [_, fnTm])   => lowerExecMode m cb callFc lenv fnTm innerTy b0
+          (CtrlFromPrim, [_, fnTm])      => lowerExecMode m cb callFc lenv fnTm innerTy b0
+          (CtrlToPrim, [_, fnTm])        => lowerExecMode m cb callFc lenv fnTm innerTy b0
           (CtrlIOPure, [_, xTm])         => lowerExecPure m cb callFc lenv xTm innerTy b0
           (CtrlIOBind, [t0, t1, act, k]) => doBind callFc fullN [t0, t1] act k fallback
           (CtrlIOMap, [t0, t1, fTm, actTm]) => case formationOrder fTm of
@@ -402,7 +399,10 @@ mutual
           defs <- get Ctxt
           Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => fallback
           case gdef.definition of
-            Builtin Crash => case m of ExecTail => lowerCrashTail cb callFc lenv args b0; ExecVal => fallback
+            Builtin Crash => case m of
+              ExecTail    => lowerCrashTail cb callFc lenv args b0
+              ExecSubTail => lowerCrashTail cb callFc lenv args b0
+              ExecVal     => fallback
             ExternDef ar => do
               -- Supply the action's World only for a bare PrimIO value.
               let actuals = if ar == S (length args) then args ++ [PrimVal callFc WorldVal] else args
@@ -439,7 +439,10 @@ mutual
       fallback = lowerExecFallback m cb fc lenv tm innerTy b0
 
       execIf : FC -> Term vars -> Term vars -> Term vars -> Core (Either FrontErr (ExecOut m))
-      execIf ifc c t f = case m of ExecTail => lowerIfThenElse cb ifc c t f lenv (TargetIOReturn innerTy) b0; ExecVal => fallback
+      execIf ifc c t f = case m of
+        ExecTail    => lowerIfThenElse cb ifc c t f lenv (TargetIOReturn innerTy) b0
+        ExecSubTail => lowerIfThenElse cb ifc c t f lenv (TargetSubIOReturn innerTy) b0
+        ExecVal     => fallback
 
       runActWithArg : FC -> GlobalDef -> List (Term vars) -> Term vars ->
                       (UOpId -> Ty -> FnBuilder -> Core (Either FrontErr (ExecOut m))) -> Core (Either FrontErr (ExecOut m))
@@ -528,6 +531,8 @@ mutual
               FnBuilder -> LowerM RegionEnd
   lowerTail cb fc lenv tm (TargetIOReturn innerTy) b0 =
     lowerExecMode ExecTail cb fc lenv tm innerTy b0
+  lowerTail cb fc lenv tm (TargetSubIOReturn innerTy) b0 =
+    lowerExecMode ExecSubTail cb fc lenv tm innerTy b0
   lowerTail cb fc lenv (Bind _ _ (Let _ rig val ty) sc) tgt b0 =
     bindL (bindLetArg cb fc lenv rig val ty sc b0) $ \(lv, b1) =>
       lowerTail cb fc (LCons lv lenv) sc tgt b1
@@ -555,6 +560,20 @@ mutual
         Just (FnControl CtrlOr)         => case args of [a, b]       => lowerShortCircuitBool cb callFc False a b lenv tgt b0; _ => fallbackExpr
         Just (FnControl CtrlIfThenElse) => case args of [_, c, t, f] => lowerIfThenElse cb callFc c t f lenv tgt b0
                                                         [c, t, f]    => lowerIfThenElse cb callFc c t f lenv tgt b0; _ => fallbackExpr
+        Just (FnControl CtrlToPrim) => case (args, tgt) of
+          ([tyTm, act, wTm], TargetReturn retTy) =>
+            bindL (lowerTypeTerm callFc (substStaticEnv lenv tyTm)) $ \aTy =>
+              if aTy == retTy
+                then bindL (lowerExpr cb callFc lenv wTm TUnit b0) $ \(_, b1) =>
+                       lowerExecMode ExecTail cb callFc lenv act retTy b1
+                else fallbackExpr
+          ([tyTm, act, wTm], TargetSubReturn retTy) =>
+            bindL (lowerTypeTerm callFc (substStaticEnv lenv tyTm)) $ \aTy =>
+              if aTy == retTy
+                then bindL (lowerExpr cb callFc lenv wTm TUnit b0) $ \(_, b1) =>
+                       lowerExecMode ExecSubTail cb callFc lenv act retTy b1
+                else fallbackExpr
+          _ => fallbackExpr
         Just FnCoercion                 => checkVoidEscape callFc
         Just FnAssertion                => fallbackExpr
         Just FnUnsafePerformIO          => fallbackExpr

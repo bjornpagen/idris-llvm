@@ -95,26 +95,6 @@ upperSnake s = pack (go True (unpack s))
         then '_' :: c :: go False cs
         else toUpper c :: go False cs
 
--- Byte-slice helper emitted once per generated module with byte matchers.
-byteSliceHelpers : List String
-byteSliceHelpers =
-  [ ""
-  , "0 byteInSlice : (off, i, len, n : Nat) -> LT i len -> LTE (off + len) n -> LT (off + i) n"
-  , "byteInSlice off i len n ilt fits ="
-  , "  transitive (replace {p = \\m => LTE m (off + len)} (sym (plusSuccRightSucc off i))"
-  , "                      (plusLteMonotoneLeft off (S i) len ilt))"
-  , "             fits"
-  , ""
-  , "%inline"
-  , "sliceByte : Vector n Bits8 -> (off, len, i : Nat) -> (0 _ : LT i len) -> (0 _ : LTE (off + len) n) -> Bits8"
-  , "sliceByte src off len i ilt fits = index1 src (natToFinLT (off + i) {prf = byteInSlice off i len n ilt fits})"
-  ]
-
--- Closed proof literal for `LT i len` when `i < len`.
-ltProofLit : Nat -> String
-ltProofLit Z = "LTESucc LTEZero"
-ltProofLit (S k) = "LTESucc (" ++ ltProofLit k ++ ")"
-
 -- Hex byte literal for an ASCII character.
 byteHex : Char -> String
 byteHex c = show (ord c)
@@ -126,52 +106,71 @@ groupByLen es =
       lens = nub (sort (map fst pairs))
   in map (\l => (l, map snd (filter (\(k, _) => k == l) pairs))) lens
 
--- Generate a radix-trie decision tree over `rem` remaining bytes starting at `pos`
--- for entries of exact length `len = pos + rem`.
-genTrie : (indent : String) -> (len, pos, rem : Nat) -> List (String, List Char) -> List String
-genTrie ind _ _ _ [] = [ind ++ "Nothing"]
-genTrie ind _ _ Z [(ctor, _)] = [ind ++ "Just " ++ ctor]
-genTrie ind _ _ Z ((ctor, _) :: _) = [ind ++ "Just " ++ ctor]
-genTrie ind len pos (S _) [(ctor, cs)] =
-  case cs of
-    [] => [ind ++ "Just " ++ ctor]
-    _  =>
-      let checks = zipWith (\i, ch =>
-            "sliceByte src off " ++ show len ++ " " ++ show (pos + i) ++ " (" ++ ltProofLit (pos + i) ++ ") fits == " ++ byteHex ch)
-            [0 .. minus (length cs) 1] cs
-      in [ind ++ "if " ++ joinBy " && " checks ++ " then Just " ++ ctor ++ " else Nothing"]
-genTrie ind len pos (S r) entries =
-  let heads = nub (sort (mapMaybe (\(_, cs) => head' cs) entries))
-      scrut = "sliceByte src off " ++ show len ++ " " ++ show pos ++ " (" ++ ltProofLit pos ++ ") fits"
-      branch : Char -> List String
-      branch ch =
-        let matching = mapMaybe (\(c, cs) => case cs of
-                          (x :: xs) => if x == ch then Just (c, xs) else Nothing
-                          [] => Nothing) entries
-            sub = genTrie (ind ++ "    ") len (S pos) r matching
-        in case sub of
-             [one] => [ind ++ "  " ++ byteHex ch ++ " => " ++ ltrim one]
-             many  => (ind ++ "  " ++ byteHex ch ++ " =>") :: many
-  in (ind ++ "case " ++ scrut ++ " of")
-     :: concatMap branch heads
-     ++ [ind ++ "  _ => Nothing"]
+-- Pack up to 8 ASCII characters into a little-endian Bits64 word.
+packLE64 : List Char -> Bits64
+packLE64 = go 0 0
+  where
+    go : Bits64 -> Bits64 -> List Char -> Bits64
+    go acc _ [] = acc
+    go acc sh (c :: cs) =
+      let b : Bits64 = cast (ord c)
+      in go (prim__or_Bits64 acc (prim__shl_Bits64 b sh)) (sh + 8) cs
 
--- Emit `<name> : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe <type>`.
-byteMatcher : (name, type, noun : String) -> List Entry -> List String
-byteMatcher name type noun es =
+mask64Lit : Nat -> String
+mask64Lit 1 = "0xff"
+mask64Lit 2 = "0xffff"
+mask64Lit 3 = "0xffffff"
+mask64Lit 4 = "0xffffffff"
+mask64Lit 5 = "0xffffffffff"
+mask64Lit 6 = "0xffffffffffff"
+mask64Lit 7 = "0xffffffffffffff"
+mask64Lit _ = "0xffffffffffffffff"
+
+splitChunks8 : List Char -> List (Nat, Nat, List Char)
+splitChunks8 xs = go (length xs) 0 xs
+  where
+    go : Nat -> Nat -> List Char -> List (Nat, Nat, List Char)
+    go Z _ _ = []
+    go _ _ [] = []
+    go (S k) off cs =
+      let (hd, tl) = splitAt 8 cs in
+      (off, length hd, hd) :: go k (off + 8) tl
+
+-- Emit `<name> : SourceBuf -> (off, len : Int) -> IO (Maybe <type>)` using
+-- single-load 64-bit SWAR comparisons (safe at EOF via SourceBuf's 16-byte sentinel).
+bufMatcher : (name, type, noun : String) -> List Entry -> List String
+bufMatcher name type noun es =
   let groups = groupByLen es
       clause : (Nat, List (String, List Char)) -> List String
       clause (l, grp) =
-        let body = genTrie "  " l 0 l grp in
-        case body of
-          [one] => [name ++ " src off " ++ show l ++ " fits = " ++ ltrim one]
-          many  => (name ++ " src off " ++ show l ++ " fits =") :: many
+        if l <= 8 then
+          let headLine = name ++ " src off " ++ show l ++ " = do"
+              loadLine = "  w <- u64AtIO src off"
+              scrut = if l == 8 then "w" else "prim__and_Bits64 w " ++ mask64Lit l
+              arms = map (\(ctor, cs) => "    " ++ show (packLE64 cs) ++ " => Just " ++ ctor) grp
+          in [headLine, loadLine, "  pure $ case " ++ scrut ++ " of"] ++ arms ++ ["    _ => Nothing"]
+        else
+          let nChunks = divNatNZ (l + 7) 8 ItIsSucc
+              chunkIdx : List Nat = [0 .. minus nChunks 1]
+              loadLines = map (\ci =>
+                let offExpr = case ci of { Z => "off"; _ => "(off + " ++ show (ci * 8) ++ ")" } in
+                "  w" ++ show ci ++ " <- u64AtIO src " ++ offExpr) chunkIdx
+              entryCond : (String, List Char) -> String
+              entryCond (ctor, cs) =
+                let chunks = splitChunks8 cs
+                    checks = zipWith (\ci, (_, clen, ccs) =>
+                      let wvar = "w" ++ show ci
+                          lhs = if clen == 8 then wvar else "prim__and_Bits64 " ++ wvar ++ " " ++ mask64Lit clen
+                      in lhs ++ " == " ++ show (packLE64 ccs)) chunkIdx chunks
+                in "if " ++ joinBy " && " checks ++ " then Just " ++ ctor
+              bodyLine = "  pure (" ++ joinBy " else " (map entryCond grp) ++ " else Nothing)"
+          in (name ++ " src off " ++ show l ++ " = do") :: loadLines ++ [bodyLine]
   in [ ""
-     , "||| The " ++ noun ++ " the UTF-8 byte slice `[off, off + len)` spells, without allocating a `String`."
+     , "||| The " ++ noun ++ " the UTF-8 byte slice `[off, off + len)` in `SourceBuf` spells (64-bit SWAR, zero allocation)."
      , "public export"
-     , name ++ " : Vector n Bits8 -> (off, len : Nat) -> (0 fits : LTE (off + len) n) -> Maybe " ++ type
+     , name ++ " : SourceBuf -> (off, len : Int) -> IO (Maybe " ++ type ++ ")"
      ] ++ concatMap clause groups
-       ++ [name ++ " _ _ _ _ = Nothing"]
+       ++ [name ++ " _ _ _ = pure Nothing"]
 
 -- Emit `Bits8` tag numbering (0..k-1), offset token-tag numbering (`base..base+k-1`),
 -- O(1) inverse table `Vector k <type>`, and named `TOK_*` constants.
@@ -366,7 +365,8 @@ reservedModule ws ss
         , "module Parser.Lexer.Reserved"
         , ""
         , "import Array"
-        , "import Data.Nat"
+        , "import Data.Bits"
+        , "import Typecomb.Core.Cursor"
         , ""
         , "%default total"
         , ""
@@ -375,12 +375,11 @@ reservedModule ws ss
         , "TokTag : Type"
         , "TokTag = Bits8"
         ] ++
-        byteSliceHelpers ++
         lexed "Keyword" "word" "keywordText" "keywordOf" ws ++
-        byteMatcher "keywordOfBytes" "Keyword" "word" ws ++
+        bufMatcher "keywordOfBuf" "Keyword" "word" ws ++
         tokNumbering "keywordTag" "keywordTokTag" "keywordAt" "tokKwBase" 32 "Keyword" "TOK_" ws ++
         lexed "Reserved" "symbol" "reservedText" "reservedOf" ss ++
-        byteMatcher "reservedOfBytes" "Reserved" "symbol" ss ++
+        bufMatcher "reservedOfBuf" "Reserved" "symbol" ss ++
         tokNumbering "reservedTag" "reservedTokTag" "reservedAt" "tokSymBase" (32 + length ws) "Reserved" "TOK_" ss
 
 -- `Parser.Lexer.Pragma`: the pragmas, how the source writes each, the one
@@ -398,13 +397,13 @@ pragmaModule ps
         , "module Parser.Lexer.Pragma"
         , ""
         , "import Array"
-        , "import Data.Nat"
+        , "import Data.Bits"
+        , "import Typecomb.Core.Cursor"
         , ""
         , "%default total"
         ] ++
-        byteSliceHelpers ++
         lexed "KwPragma" "pragma" "spelling" "pragmaOf" ps ++
-        byteMatcher "pragmaOfBytes" "KwPragma" "pragma" ps ++
+        bufMatcher "pragmaOfBuf" "KwPragma" "pragma" ps ++
         numbering "pragmaTag" "pragmaAt" "KwPragma"
                   "The pragma's tag in a TTC."
                   "The pragma at a tag, if the tag is one." ps
@@ -435,14 +434,13 @@ propertyModule ps
         , "||| compares kinds, never text."
         , "module Parser.Lexer.Property"
         , ""
-        , "import Array"
-        , "import Data.Nat"
+        , "import Data.Bits"
+        , "import Typecomb.Core.Cursor"
         , ""
         , "%default total"
         ] ++
-        byteSliceHelpers ++
         lexed "Property" "property" "propertySpelling" "propertyOf" (map propertyEntry ps) ++
-        byteMatcher "propertyOfBytes" "Property" "property" (map propertyEntry ps) ++
+        bufMatcher "propertyOfBuf" "Property" "property" (map propertyEntry ps) ++
         [ ""
         , "||| How a package description writes a property: the word it opens with;"
         , "||| the property, then the bounds of the language's version it asks for; or"

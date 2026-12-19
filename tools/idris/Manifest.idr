@@ -16,6 +16,7 @@ export
 location : String -> String
 location "prelude" = ".toolchain/idris2/src/libs/prelude"
 location "base" = ".toolchain/idris2/src/libs/base"
+location "typecomb" = "third_party/typecomb/idris"
 location "idris-llvm-checker" = "compiler/checker"
 location "idris-llvm-pipeline" = "compiler/uop"
 location "idris-llvm-uop" = "compiler/uop"

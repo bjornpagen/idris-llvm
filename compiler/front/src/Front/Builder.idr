@@ -733,8 +733,11 @@ emitMemoForce loc thunk b = do
   pure (u, ty, next)
 
 public export
-data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetIOReturn Ty
+data LowerTarget = TargetReturn Ty | TargetSubReturn Ty | TargetIOReturn Ty | TargetSubIOReturn Ty
 
 public export
 targetTy : LowerTarget -> Ty
-targetTy (TargetReturn t) = t; targetTy (TargetSubReturn t) = t; targetTy (TargetIOReturn t) = t
+targetTy (TargetReturn t) = t
+targetTy (TargetSubReturn t) = t
+targetTy (TargetIOReturn t) = t
+targetTy (TargetSubIOReturn t) = t

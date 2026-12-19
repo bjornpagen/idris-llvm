@@ -33,8 +33,7 @@ import Data.List
 import Data.SortedMap
 import Libraries.Data.IntMap
 import Data.String
-import Linear.Bytes
-import Parser.Lexer.Tape
+import Typecomb.Core.Cursor
 
 import System
 import System.File
@@ -244,7 +243,7 @@ effectiveImports opts mod
 export
 headerFrom : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
-             String -> ModuleIdent -> SourceBytes -> Core Module
+             String -> ModuleIdent -> SourceBuf -> Core Module
 headerFrom path origin sb
     = do
          -- Stop at the first :, that's definitely not part of the header, to
@@ -252,7 +251,8 @@ headerFrom path origin sb
          Right (ws, _, _, mod) <-
              runParserBytes (PhysicalIdrSrc origin)
                             (isLitFile path) True sb progHdr
-            | Left err => do setCurrentElabSource (sliceUtf8 sb 0 (cast sb.len))
+            | Left err => do str <- coreLift (sliceUtf8IO sb 0 (sourceLen sb))
+                             setCurrentElabSource str
                              throw err
          traverse_ recordWarning ws
          opts <- getSession
@@ -261,9 +261,9 @@ headerFrom path origin sb
 export
 readHeader : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
-             String -> ModuleIdent -> Core (SourceBytes, Module)
+             String -> ModuleIdent -> Core (SourceBuf, Module)
 readHeader path origin
-    = do Right sb <- coreLift (fileBytes path)
+    = do Right sb <- coreLift (sourceFromFile path)
             | Left err => throw (FileErr path err)
          pure (sb, !(headerFrom path origin sb))
 
@@ -293,12 +293,13 @@ processMod : {auto c : Ref Ctxt Defs} ->
              {auto o : Ref ROpts REPLOpts} ->
              (sourceFileName : String) ->
              (msg : Doc IdrisAnn) ->
-             (sourcebytes : SourceBytes) ->
+             (sourcebytes : SourceBuf) ->
              (origin : ModuleIdent) ->
              Core (List Error, List PDecl)
 processMod sourceFileName msg sourcebytes origin
     = catch (do
-        setCurrentElabSource (sliceUtf8 sourcebytes 0 (cast sourcebytes.len))
+        srcStr <- coreLift (sliceUtf8IO sourcebytes 0 (sourceLen sourcebytes))
+        setCurrentElabSource srcStr
         session <- getSession
 
         iputStrLn msg
@@ -348,7 +349,7 @@ process : {auto c : Ref Ctxt Defs} ->
           {auto o : Ref ROpts REPLOpts} ->
           (msgPrefix : Doc IdrisAnn) ->
           (buildMsg : Doc IdrisAnn) ->
-          FileName -> SourceBytes ->
+          FileName -> SourceBuf ->
           (moduleIdent : ModuleIdent) ->
           (ttcFileName : String) ->
           Core (List Error)

@@ -227,7 +227,7 @@ execute cfg ArchiveContracts = do
   pure ()
 execute cfg VerifyPrefix = do
   when (null cfg.output) (die "missing hosted compiler; run ./dev build")
-  for_ (["prelude","base"] ++ cfg.core ++ ["idris-hash","idris-json"]) $ \name => do
+  for_ (["prelude","base"] ++ cfg.core ++ ["typecomb","idris-hash","idris-json"]) $ \name => do
     suffix <- packageDir cfg name !(packageInfo (manifest name))
     verify (nativeStore cfg ++ suffix) name
 execute cfg SelfHost = do
@@ -240,8 +240,8 @@ execute cfg WasmClient = do
 plan : Environment -> String -> Maybe (List Product)
 plan cfg target =
   let core = cfg.core
-      deps = ["idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
-      local = map Install (["prelude","base"] ++ core ++ ["idris-hash","idris-json"])
+      deps = ["typecomb","idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
+      local = map Install (["prelude","base"] ++ core ++ ["typecomb","idris-hash","idris-json"])
       hosted = core ++ deps ++ ["idris-json"]
       build = [Configure, Runtime, Seed hosted [Compiler]] ++ local in
   case target of

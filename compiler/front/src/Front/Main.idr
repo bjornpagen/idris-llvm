@@ -36,6 +36,7 @@ import System
 import System.Directory
 import System.File
 import System.File.Buffer
+import Typecomb.Core.Cursor
 import UOp.Arena
 import UOp.Codec
 import UOp.Contract
@@ -169,10 +170,10 @@ rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
       compileBinding cfg dir pkg
       addPackageDir (MkPackageDir pkg.rootModule Nothing (dir </> "ttc"))
 
-readSource : List String -> IO (Either FileError SourceBytes)
+readSource : List String -> IO (Either FileError SourceBuf)
 readSource acc = do
   if !(fEOF stdin)
-    then Right <$> stringBytes (fastConcat (reverse acc))
+    then Right <$> sourceFromString (fastConcat (reverse acc))
     else do
       Right s <- fGetLine stdin | Left e => pure (Left e)
       readSource (s :: acc)
@@ -184,7 +185,7 @@ checkDraft cfg inputs input = withSession (defaultOpts ErrorLvl) $
   catch (do
     origin <- prepare cfg input
     rustBindings cfg inputs
-    Right bytes <- coreLift (fileBytes input) | Left err => throw (FileErr input err)
+    Right bytes <- coreLift (sourceFromFile input) | Left err => throw (FileErr input err)
     let report : GoalReporter
         report = \fc, name, locals, ty => do
           goal <- showGoal fc name locals ty
@@ -197,7 +198,7 @@ checkDraft cfg inputs input = withSession (defaultOpts ErrorLvl) $
 -- scope. Both products then audit the full graph, including private imports.
 loadContract : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                {auto o : Ref ROpts REPLOpts} ->
-               ModuleIdent -> String -> SourceBytes -> Core (Contract, List String)
+               ModuleIdent -> String -> SourceBuf -> Core (Contract, List String)
 loadContract origin input bytes = do
   checked <- checkSource Nothing origin input bytes
   contract <- describe origin checked.declarations
@@ -263,7 +264,7 @@ compileFile tracer cfg inputs product inputPath buildDir = withSession (defaultO
     rustBindings cfg inputs
     (entry, image) <- traceCore tracer "front.elaborate" "front" [("file", inputPath)] $ case product of
       PublicLibrary => do
-        Right bytes <- coreLift (fileBytes inputPath) | Left err => throw (FileErr inputPath err)
+        Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
         (api, _) <- loadContract mainMod inputPath bytes
         let ((name, _) ::: rest) = roots api
         pure (Library name (map fst rest), LibraryImage (renderContract Release api))

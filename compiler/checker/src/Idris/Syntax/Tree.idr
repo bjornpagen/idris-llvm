@@ -29,7 +29,7 @@ import Data.So
 import Libraries.Data.WithDefault
 import Linear.Notation
 import Linear.Vec
-import Parser.Lexer.Tape
+import Typecomb.Core.Cursor
 
 %default total
 

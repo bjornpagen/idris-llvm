@@ -13,3 +13,6 @@
 [submodule "third_party/simdjson"]
 	path = third_party/simdjson
 	url = https://github.com/simdjson/simdjson.git
+[submodule "third_party/typecomb"]
+	path = third_party/typecomb
+	url = https://github.com/bjornpagen/typecomb.git

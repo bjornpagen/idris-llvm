@@ -7,7 +7,7 @@ module Idris.Parser.Common
 
 import public Idris.Syntax
 import public Idris.Syntax.Traversals
-import public Parser.Source
+import public Parser.Rule.Source
 import public TTImp.TTImp
 
 import public Control.WellFounded
@@ -25,7 +25,6 @@ import public Libraries.Data.IMaybe
 import public Libraries.Data.WithDefault
 import public Libraries.Text.Bounded
 import public Libraries.Utils.String
-import public Linear.Notation
 
 %default total
 
@@ -90,138 +89,137 @@ data NT : Type -> Type where
   NTClause : (w : Nat) -> IMaybe (isSucc w) (PTerm, List (FC, PTerm)) -> IndentInfo -> NT PClause
 
 public export
-record Rec (n : Nat) (0 bound : Nat) where
+record Rec (0 bound : Nat) where
   constructor MkRec
   0 acc : Accessible LT bound
-  call  : {0 r : Nat} -> {0 a : Type} -> PRead n -> (0 _ : LT r bound) -> NT a -> (1 _ : PState n r) -> PRes n True r a
+  call  : {0 r : Nat} -> {0 a : Type} -> PRead -> (0 _ : LT r bound) -> NT a -> PState r -> IO (PRes True r a)
 
 export %inline
-callType : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
+callType : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+           ParseOpts -> IndentInfo -> PState r -> IO (PRes True r PTerm)
 callType rec env lt q ind s = rec.call env lt (NTType q ind) s
 
 export %inline
-callExpr : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
+callExpr : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+           ParseOpts -> IndentInfo -> PState r -> IO (PRes True r PTerm)
 callExpr rec env lt q ind s = rec.call env lt (NTExpr q ind) s
 
 export %inline
-callOp : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-         ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
+callOp : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+         ParseOpts -> IndentInfo -> PState r -> IO (PRes True r PTerm)
 callOp rec env lt q ind s = rec.call env lt (NTOp q ind) s
 
 export %inline
-callOpBase : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-             ParseOpts -> IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
+callOpBase : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+             ParseOpts -> IndentInfo -> PState r -> IO (PRes True r PTerm)
 callOpBase rec env lt q ind s = rec.call env lt (NTOpBase q ind) s
 
 export %inline
-callSimple : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-             IndentInfo -> (1 _ : PState n r) -> PRes n True r PTerm
+callSimple : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+             IndentInfo -> PState r -> IO (PRes True r PTerm)
 callSimple rec env lt ind s = rec.call env lt (NTSimple ind) s
 
 export %inline
-callDecl : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
-           IndentInfo -> (1 _ : PState n r) -> PRes n True r PDecl
+callDecl : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
+           IndentInfo -> PState r -> IO (PRes True r PDecl)
 callDecl rec env lt ind s = rec.call env lt (NTDecl ind) s
 
 export %inline
-callClause : {n : Nat} -> {0 bound, r : Nat} -> Rec n bound -> PRead n -> (0 _ : LT r bound) ->
+callClause : {0 bound, r : Nat} -> Rec bound -> PRead -> (0 _ : LT r bound) ->
              (w : Nat) -> IMaybe (isSucc w) (PTerm, List (FC, PTerm)) -> IndentInfo ->
-             (1 _ : PState n r) -> PRes n True r PClause
+             PState r -> IO (PRes True r PClause)
 callClause rec env lt w mlhs ind s = rec.call env lt (NTClause w mlhs ind) s
 
 -- Wrap `p` in `(` ... `)`
 export
-parens : {n : Nat} -> PRead n -> (1 _ : PState n rem) ->
-         ({0 r : Nat} -> (0 lt : LT r rem) -> (1 _ : PState n r) -> PRes n True r a) ->
-         PRes n True rem a
+parens : PRead -> PState rem ->
+         ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
+         IO (PRes True rem a)
 parens env st p =
-  case expectSym SymParen env st of
-    PErr st1 sev es => PErr st1 sev es
-    POk sp1 st1 () =>
-      case p (stepLt sp1) st1 of
-        PErr st2 sev es => PErr st2 sev es
-        POk sp2 st2 v =>
-          case expectSym SymParenClose env st2 of
-            PErr st3 sev es => PErr st3 sev es
-            POk sp3 st3 () => POk (stepAdd (stepAdd sp1 sp2) sp3) st3 v
+  case !(expectSym SymParen env st) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk sp1 st1 () =>
+      case !(p (stepLt sp1) st1) of
+        DErr st2 sev es => pure (DErr st2 sev es)
+        DOk sp2 st2 v =>
+          case !(expectSym SymParenClose env st2) of
+            DErr st3 sev es => pure (DErr st3 sev es)
+            DOk sp3 st3 () => pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 v)
 
 -- Wrap `p` in `{` ... `}`
 export
-curly : {n : Nat} -> PRead n -> (1 _ : PState n rem) ->
-        ({0 r : Nat} -> (0 lt : LT r rem) -> (1 _ : PState n r) -> PRes n True r a) ->
-        PRes n True rem a
+curly : PRead -> PState rem ->
+        ({0 r : Nat} -> (0 lt : LT r rem) -> PState r -> IO (PRes True r a)) ->
+        IO (PRes True rem a)
 curly env st p =
-  case expectSym SymBrace env st of
-    PErr st1 sev es => PErr st1 sev es
-    POk sp1 st1 () =>
-      case p (stepLt sp1) st1 of
-        PErr st2 sev es => PErr st2 sev es
-        POk sp2 st2 v =>
-          case expectSym SymBraceClose env st2 of
-            PErr st3 sev es => PErr st3 sev es
-            POk sp3 st3 () => POk (stepAdd (stepAdd sp1 sp2) sp3) st3 v
+  case !(expectSym SymBrace env st) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk sp1 st1 () =>
+      case !(p (stepLt sp1) st1) of
+        DErr st2 sev es => pure (DErr st2 sev es)
+        DOk sp2 st2 v =>
+          case !(expectSym SymBraceClose env st2) of
+            DErr st3 sev es => pure (DErr st3 sev es)
+            DOk sp3 st3 () => pure (DOk (stepAdd (stepAdd sp1 sp2) sp3) st3 v)
 
 export
-parseSimpleNamedArg : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Ident
-parseSimpleNamedArg env st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos == TOK_SYM_PAREN
-        then parens env st0 (\_, s => parseUnqualOpName env s)
-        else parseUnqualifiedName env st0
+parseSimpleNamedArg : PRead -> PState rem -> IO (PRes True rem Ident)
+parseSimpleNamedArg env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_SYM_PAREN
+    then parens env st (\_, s => parseUnqualOpName env s)
+    else parseUnqualifiedName env st
 
 export
-commitKeyword : IndentInfo -> Keyword -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+commitKeyword : IndentInfo -> Keyword -> PRead -> PState rem -> IO (PRes True rem ())
 commitKeyword indents req env st =
-  case mustContinue indents (Just (keywordText req)) env st of
-    CErr st1 sev es => PErr st1 sev es
-    COk st1 =>
-      case expectKw req env st1 of
-        PErr st2 _ _ => fatalExp (ExpKw req) env st2
-        POk lt st2 () =>
-          case mustContinue indents Nothing env st2 of
-            CErr st3 sev es => PErr st3 sev es
-            COk st3 => POk lt st3 ()
+  case !(mustContinue indents (Just (keywordText req)) env st) of
+    DCErr st1 sev es => pure (DErr st1 sev es)
+    DCOk st1 =>
+      case !(expectKw req env st1) of
+        DErr st2 _ _ => fatalExp (ExpKw req) env st2
+        DOk lt st2 () =>
+          case !(mustContinue indents Nothing env st2) of
+            DCErr st3 sev es => pure (DErr st3 sev es)
+            DCOk st3 => pure (DOk lt st3 ())
 
 export
-commitSymbol : Reserved -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+commitSymbol : Reserved -> PRead -> PState rem -> IO (PRes True rem ())
 commitSymbol req env st =
-  case expectSym req env st of
-    POk lt st1 () => POk lt st1 ()
-    PErr st1 _ _  => fatalExp (ExpSym req) env st1
+  case !(expectSym req env st) of
+    DOk lt st1 () => pure (DOk lt st1 ())
+    DErr st1 _ _  => fatalExp (ExpSym req) env st1
 
 export
-continueWith : IndentInfo -> Reserved -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem ()
+continueWith : IndentInfo -> Reserved -> PRead -> PState rem -> IO (PRes True rem ())
 continueWith indents req env st =
-  case mustContinue indents (Just (reservedText req)) env st of
-    CErr st1 sev es => PErr st1 sev es
-    COk st1 => expectSym req env st1
+  case !(mustContinue indents (Just (reservedText req)) env st) of
+    DCErr st1 sev es => pure (DErr st1 sev es)
+    DCOk st1 => expectSym req env st1
 
 export
-parseIOperator : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem OpStr
-parseIOperator env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_SYMBOL then
-        case parseOperator env st0 of
-          POk lt st1 op => POk lt st1 (OpSymbols op)
-          PErr st1 sev es => PErr st1 sev es
-      else if t == TOK_SYM_BACKQUOTE then
-        case stepToken env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt1 st1 _ =>
-            case parseName env st1 of
-              PErr st2 sev es => PErr st2 sev es
-              POk lt2 st2 nm =>
-                case expectSym SymBackquote env st2 of
-                  PErr st3 sev es => PErr st3 sev es
-                  POk lt3 st3 () =>
-                    POk (stepAdd (stepAdd lt1 lt2) lt3)
-                        st3 (Backticked nm)
-      else failExp ExpOp env st0
+parseIOperator : PRead -> PState rem -> IO (PRes True rem OpStr)
+parseIOperator env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_SYMBOL then
+    case !(parseOperator env st) of
+      DOk lt st1 op => pure (DOk lt st1 (OpSymbols op))
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else if t == TOK_SYM_BACKQUOTE then
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt1 st1 _ =>
+          case !(parseName env st1) of
+            DErr st2 sev es => pure (DErr st2 sev es)
+            DOk lt2 st2 nm =>
+              case !(expectSym SymBackquote env st2) of
+                DErr st3 sev es => pure (DErr st3 sev es)
+                DOk lt3 st3 () =>
+                  pure (DOk (stepAdd (stepAdd lt1 lt2) lt3)
+                            st3 (Backticked nm))
+    else failExp ExpOp env st
 
 -- Build left-associated application nodes directly as typed `PTerm`
 export
@@ -264,11 +262,11 @@ collectDefs ds = go [<] ds
       go acc (d :: rest) = go (acc :< d) rest
 
 export
-parseDebugString : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PTerm
+parseDebugString : PRead -> PState rem -> IO (PRes True rem PTerm)
 parseDebugString env st =
-  case parseDebugInfo env st of
-    PErr st1 sev es => PErr st1 sev es
-    POk lt st1 (di, bnds) =>
+  case !(parseDebugInfo env st) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk lt st1 (di, bnds) =>
       let str = case di of
                   DebugLoc =>
                     joinBy ", "
@@ -284,54 +282,51 @@ parseDebugString env st =
                   DebugLine => "\{show (startLine bnds)}"
                   DebugCol  => "\{show (startCol bnds)}"
           fc = boundToFC' env.origin bnds
-      in POk lt st1 (PPrimVal fc (Str str))
+      in pure (DOk lt st1 (PPrimVal fc (Str str)))
 
 export
-parseTotalityOpt : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem TotalReq
-parseTotalityOpt env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_PARTIAL then stepV PartialOK st0
-      else if t == TOK_KW_TOTAL then stepV Total st0
-      else if t == TOK_KW_COVERING then stepV CoveringOnly st0
-      else failExp (ExpKw KwPartial) env st0
+parseTotalityOpt : PRead -> PState rem -> IO (PRes True rem TotalReq)
+parseTotalityOpt env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_PARTIAL then stepV PartialOK st
+    else if t == TOK_KW_TOTAL then stepV Total st
+    else if t == TOK_KW_COVERING then stepV CoveringOnly st
+    else failExp (ExpKw KwPartial) env st
   where
-    stepV : TotalReq -> (1 _ : PState n rem) -> PRes n True rem TotalReq
-    stepV v s = case stepToken env s of
-      POk lt s1 _ => POk lt s1 v
-      PErr s1 sev es => PErr s1 sev es
+    stepV : TotalReq -> PState rem -> IO (PRes True rem TotalReq)
+    stepV v s = case !(stepToken env s) of
+      DOk lt s1 _ => pure (DOk lt s1 v)
+      DErr s1 sev es => pure (DErr s1 sev es)
 
 export
-parseMultiplicity : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n False rem RigCount
-parseMultiplicity env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t /= TOK_SMALL_INT && t /= TOK_BIG_INT then POk StepSame st0 top
-      else
-        case parseIntLit env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 v =>
-            if v == 0 then POk (stepWeaken lt) st1 erased
-            else if v == 1 then POk (stepWeaken lt) st1 linear
+parseMultiplicity : PRead -> PState rem -> IO (PRes False rem RigCount)
+parseMultiplicity env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_SMALL_INT && t /= TOK_BIG_INT then pure (DOk StepSame st top)
+    else
+      case !(parseIntLit env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 v =>
+          if v == 0 then pure (DOk (stepWeaken lt) st1 erased)
+            else if v == 1 then pure (DOk (stepWeaken lt) st1 linear)
             else failMsg "Invalid multiplicity (must be 0 or 1)" env st1
 
 export
-parseBindSymbol : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (PiInfo PTerm)
-parseBindSymbol env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_SYM_ARROW then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 Explicit
-          PErr st1 sev es => PErr st1 sev es
-      else if t == TOK_SYM_FAT_ARROW then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 AutoImplicit
-          PErr st1 sev es => PErr st1 sev es
-      else failExp (ExpSym SymArrow) env st0
+parseBindSymbol : PRead -> PState rem -> IO (PRes True rem (PiInfo PTerm))
+parseBindSymbol env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_SYM_ARROW then
+    case !(stepToken env st) of
+      DOk lt st1 _ => pure (DOk lt st1 Explicit)
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else if t == TOK_SYM_FAT_ARROW then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 AutoImplicit)
+        DErr st1 sev es => pure (DErr st1 sev es)
+    else failExp (ExpSym SymArrow) env st
 
 export
 isValidPatternVar : Name -> Bool
@@ -340,64 +335,63 @@ isValidPatternVar (UN (Basic i))  = identClass i == Lower
 isValidPatternVar _               = False
 
 export
-parseVisOption : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Visibility
-parseVisOption env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_PUBLIC then
-        case stepToken env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt1 st1 pPub =>
-            if tapeTag env.tape (S pPub) == TOK_KW_EXPORT then
-              case stepToken env st1 of
-                POk lt2 st2 _ => POk (stepAdd lt1 lt2) st2 Public
-                PErr st2 sev es => PErr st2 sev es
-            else
-              fatalLocMsg (tapeBounds env.tape pPub)
-                #""public" keyword by itself is not an export modifier, did you mean "public export"?"#
-                env st1
-      else if t == TOK_KW_EXPORT then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 Export
-          PErr st1 sev es => PErr st1 sev es
-      else if t == TOK_KW_PRIVATE then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 Private
-          PErr st1 sev es => PErr st1 sev es
-      else failExp (ExpKw KwPublic) env st0
+parseVisOption : PRead -> PState rem -> IO (PRes True rem Visibility)
+parseVisOption env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_PUBLIC then
+    case !(stepToken env st) of
+      DErr st1 sev es => pure (DErr st1 sev es)
+      DOk lt1 st1 pPub => do
+        t2 <- tapeTagIO env.tape (pPub + 1)
+        if t2 == TOK_KW_EXPORT then
+          case !(stepToken env st1) of
+            DOk lt2 st2 _ => pure (DOk (stepAdd lt1 lt2) st2 Public)
+            DErr st2 sev es => pure (DErr st2 sev es)
+          else do
+            b <- tapeBoundsIO env.tape pPub
+            fatalLocMsg b
+              #""public" keyword by itself is not an export modifier, did you mean "public export"?"#
+              env st1
+    else if t == TOK_KW_EXPORT then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 Export)
+        DErr st1 sev es => pure (DErr st1 sev es)
+    else if t == TOK_KW_PRIVATE then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 Private)
+        DErr st1 sev es => pure (DErr st1 sev es)
+    else failExp (ExpKw KwPublic) env st
 
 export
-parseVisibility : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n False rem (WithDefault Visibility Private)
-parseVisibility env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
-        case parseVisOption env st0 of
-          POk lt st1 v => POk (stepWeaken lt) st1 (specified v)
-          PErr st1 sev es => PErr st1 sev es
-      else POk StepSame st0 defaulted
+parseVisibility : PRead -> PState rem -> IO (PRes False rem (WithDefault Visibility Private))
+parseVisibility env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
+    case !(parseVisOption env st) of
+      DOk lt st1 v => pure (DOk (stepWeaken lt) st1 (specified v))
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else pure (DOk StepSame st defaulted)
 
 export
-parseExportVisibility : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n False rem (WithDefault Visibility Export)
-parseExportVisibility env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
-        case parseVisOption env st0 of
-          POk lt st1 v => POk (stepWeaken lt) st1 (specified v)
-          PErr st1 sev es => PErr st1 sev es
-      else POk StepSame st0 defaulted
+parseExportVisibility : PRead -> PState rem -> IO (PRes False rem (WithDefault Visibility Export))
+parseExportVisibility env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
+    case !(parseVisOption env st) of
+      DOk lt st1 v => pure (DOk (stepWeaken lt) st1 (specified v))
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else pure (DOk StepSame st defaulted)
 
 export
-parseWithFlags : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n False rem (List WithFlag)
+parseWithFlags : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem (List WithFlag))
 parseWithFlags env acc@(Access rec) le st =
   parseMany acc le st (\_, s =>
-    case parsePragma KwSyntactic env s of
-      POk lt s1 () => POk lt s1 Syntactic
-      PErr s1 sev es => PErr s1 sev es)
+    case !(parsePragma KwSyntactic env s) of
+      DOk lt s1 () => pure (DOk lt s1 Syntactic)
+      DErr s1 sev es => pure (DErr s1 sev es))
 
 export
 mkTyConType : OriginDesc -> FC -> List (WithBounds Name) -> PTerm
@@ -417,300 +411,338 @@ mkDataConType ret args =
   foldr (\(fc, info, x), acc => PPi fc top info Nothing x acc) ret args
 
 export
-parseDataOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem DataOpt
-parseDataOpt env acc@(Access rec) le st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos /= TOK_IDENT then failExp (ExpKnown KnoHints) env st0
-      else
-        let i = tapeIdent env.tape (tapeAux env.tape pos) in
-        if i == known KnoHints then stepV NoHints st0
-        else if i == known KuniqueSearch then stepV UniqueSearch st0
-        else if i == known Kexternal then stepV External st0
-        else if i == known KnoNewtype then stepV NoNewtype st0
+parseDataOpt : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem DataOpt)
+parseDataOpt env acc@(Access rec) le st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_IDENT then failExp (ExpKnown KnoHints) env st
+    else do
+      ax <- tapeAuxIO env.tape pos
+      let i = tapeIdent env ax
+      if i == known KnoHints then stepV NoHints st
+        else if i == known KuniqueSearch then stepV UniqueSearch st
+        else if i == known Kexternal then stepV External st
+        else if i == known KnoNewtype then stepV NoNewtype st
         else if i == known Ksearch then
-          case withBounds env st0 (stepToken env) of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt1 st1 b =>
-              case mustWorkBecause b.bounds "Expected list of determining parameters" env st1
-                     (\s => parseSome acc (transitive (stepLte lt1) le) s (\_, s' => parseName env s')) of
-                POk lt2 st2 det => POk (stepAdd lt1 lt2) st2 (SearchBy det)
-                PErr st2 sev es => PErr st2 sev es
-        else failExp (ExpKnown KnoHints) env st0
+          case !(withBounds env st (stepToken env)) of
+            DErr st1 sev es => pure (DErr st1 sev es)
+            DOk lt1 st1 b =>
+              case !(mustWorkBecause b.bounds "Expected list of determining parameters" env st1
+                       (\s => parseSome acc (transitive (stepLte lt1) le) s (\_, s' => parseName env s'))) of
+                DOk lt2 st2 det => pure (DOk (stepAdd lt1 lt2) st2 (SearchBy det))
+                DErr st2 sev es => pure (DErr st2 sev es)
+        else failExp (ExpKnown KnoHints) env st
   where
-    stepV : DataOpt -> (1 _ : PState n rem) -> PRes n True rem DataOpt
-    stepV v s = case stepToken env s of
-      POk lt s1 _ => POk lt s1 v
-      PErr s1 sev es => PErr s1 sev es
+    stepV : DataOpt -> PState rem -> IO (PRes True rem DataOpt)
+    stepV v s = case !(stepToken env s) of
+      DOk lt s1 _ => pure (DOk lt s1 v)
+      DErr s1 sev es => pure (DErr s1 sev es)
 
 export
-parseDataOpts : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n False rem (List DataOpt)
-parseDataOpts env acc@(Access rec) le st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos /= TOK_SYM_BRACKET then POk StepSame st0 []
-      else
-        optWith [] st0 (\s =>
-          case stepToken env s of
-            PErr s1 sev es => PErr s1 sev es
-            POk lt1 s1 _ =>
-              case parseSepBy1 acc (transitive (stepLte lt1) le) s1 (expectSym SymComma env)
-                     (\leStep, s' => parseDataOpt env (rec _ (ltLe leStep (transitive (stepLt lt1) le))) reflexive s') of
-                PErr s2 sev es => PErr s2 sev es
-                POk lt2 s2 opts =>
-                  case expectSym SymBracketClose env s2 of
-                    POk lt3 s3 () =>
-                      POk (stepAdd (stepAdd lt1 lt2) lt3)
-                          s3 (forget opts)
-                    PErr s3 sev es => PErr s3 sev es)
+parseDataOpts : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem (List DataOpt))
+parseDataOpts env acc@(Access rec) le st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_SYM_BRACKET then pure (DOk StepSame st [])
+    else
+      optWith [] st (\s =>
+        case !(stepToken env s) of
+          DErr s1 sev es => pure (DErr s1 sev es)
+          DOk lt1 s1 _ =>
+            case !(parseSepBy1 acc (transitive (stepLte lt1) le) s1 (expectSym SymComma env)
+                     (\leStep, s' => parseDataOpt env (rec _ (ltLe leStep (transitive (stepLt lt1) le))) reflexive s')) of
+              DErr s2 sev es => pure (DErr s2 sev es)
+              DOk lt2 s2 opts =>
+                case !(expectSym SymBracketClose env s2) of
+                  DOk lt3 s3 () =>
+                    pure (DOk (stepAdd (stepAdd lt1 lt2) lt3)
+                              s3 (forget opts))
+                  DErr s3 sev es => pure (DErr s3 sev es))
 
 export
-parseOnOff : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Bool
-parseOnOff env st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos == TOK_IDENT then
-        let i = tapeIdent env.tape (tapeAux env.tape pos) in
-        if i == known Kon then
-          case stepToken env st0 of
-            POk lt st1 _ => POk lt st1 True
-            PErr st1 sev es => PErr st1 sev es
-        else if i == known Koff then
-          case stepToken env st0 of
-            POk lt st1 _ => POk lt st1 False
-            PErr st1 sev es => PErr st1 sev es
-        else failMsg "expected 'on' or 'off'" env st0
-      else failMsg "expected 'on' or 'off'" env st0
+parseOnOff : PRead -> PState rem -> IO (PRes True rem Bool)
+parseOnOff env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_IDENT then do
+    ax <- tapeAuxIO env.tape pos
+    let i = tapeIdent env ax
+    if i == known Kon then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 True)
+        DErr st1 sev es => pure (DErr st1 sev es)
+      else if i == known Koff then
+        case !(stepToken env st) of
+          DOk lt st1 _ => pure (DOk lt st1 False)
+          DErr st1 sev es => pure (DErr st1 sev es)
+      else failMsg "expected 'on' or 'off'" env st
+    else failMsg "expected 'on' or 'off'" env st
 
 export
-parseExtension : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem LangExt
-parseExtension env st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos == TOK_IDENT && tapeIdent env.tape (tapeAux env.tape pos) == known KElabReflection then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 ElabReflection
-          PErr st1 sev es => PErr st1 sev es
-      else failMsg "expected 'ElabReflection'" env st0
+parseExtension : PRead -> PState rem -> IO (PRes True rem LangExt)
+parseExtension env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_IDENT then do
+    ax <- tapeAuxIO env.tape pos
+    if tapeIdent env ax == known KElabReflection then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 ElabReflection)
+        DErr st1 sev es => pure (DErr st1 sev es)
+      else failMsg "expected 'ElabReflection'" env st
+    else failMsg "expected 'ElabReflection'" env st
 
 export
-parseLogLevel : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem (Maybe LogLevel)
-parseLogLevel env st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos == TOK_IDENT && tapeIdent env.tape (tapeAux env.tape pos) == known Koff then
-        case stepToken env st0 of
-          POk lt st1 _ => POk lt st1 Nothing
-          PErr st1 sev es => PErr st1 sev es
-      else
-        case optMaybe st0 (parseSimpleStr env) of
-          PErr st1 sev es => PErr st1 sev es
-          POk le1 st1 mTopic =>
-            case parseIntLit env st1 of
-              POk lt2 st2 lvl =>
-                let topic = map (split ('.' ==)) mTopic in
-                POk (stepAdd le1 lt2) st2 (Just (mkLogLevel' topic (fromInteger lvl)))
-              PErr st2 sev es =>
-                -- Match old fallback message if topic was absent and int failed
-                if isNothing mTopic then failMsg "expected a log level" env st2 else PErr st2 sev es
-
-export
-parseFix : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Fixity
-parseFix env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_INFIXL then stepV InfixL st0
-      else if t == TOK_KW_INFIXR then stepV InfixR st0
-      else if t == TOK_KW_INFIX then stepV Infix st0
-      else if t == TOK_KW_PREFIX then stepV Prefix st0
-      else failExp (ExpKw KwInfixl) env st0
+parseLogLevel : PRead -> PState rem -> IO (PRes True rem (Maybe LogLevel))
+parseLogLevel env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_IDENT then do
+    ax <- tapeAuxIO env.tape pos
+    if tapeIdent env ax == known Koff then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk lt st1 Nothing)
+        DErr st1 sev es => pure (DErr st1 sev es)
+      else parseTopicAndInt
+    else parseTopicAndInt
   where
-    stepV : Fixity -> (1 _ : PState n rem) -> PRes n True rem Fixity
-    stepV fx s = case stepToken env s of
-      POk lt s1 _ => POk lt s1 fx
-      PErr s1 sev es => PErr s1 sev es
+    parseTopicAndInt : IO (PRes True rem (Maybe LogLevel))
+    parseTopicAndInt =
+      case !(optMaybe st (parseSimpleStr env)) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk le1 st1 mTopic =>
+          case !(parseIntLit env st1) of
+            DOk lt2 st2 lvl =>
+              let topic = map (split ('.' ==)) mTopic in
+              pure (DOk (stepAdd le1 lt2) st2 (Just (mkLogLevel' topic (fromInteger lvl))))
+            DErr st2 sev es =>
+              -- Match old fallback message if topic was absent and int failed
+              if isNothing mTopic then failMsg "expected a log level" env st2 else pure (DErr st2 sev es)
 
 export
-parseOpBindingKw : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n False rem BindingModifier
-parseOpBindingKw env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_AUTOBIND then
-        case stepToken env st0 of
-          POk lt st1 _ => POk (stepWeaken lt) st1 Autobind
-          PErr st1 sev es => PErr st1 sev es
-      else if t == TOK_KW_TYPEBIND then
-        case stepToken env st0 of
-          POk lt st1 _ => POk (stepWeaken lt) st1 Typebind
-          PErr st1 sev es => PErr st1 sev es
-      else POk StepSame st0 NotBinding
+parseFix : PRead -> PState rem -> IO (PRes True rem Fixity)
+parseFix env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_INFIXL then stepV InfixL st
+    else if t == TOK_KW_INFIXR then stepV InfixR st
+    else if t == TOK_KW_INFIX then stepV Infix st
+    else if t == TOK_KW_PREFIX then stepV Prefix st
+    else failExp (ExpKw KwInfixl) env st
+  where
+    stepV : Fixity -> PState rem -> IO (PRes True rem Fixity)
+    stepV fx s = case !(stepToken env s) of
+      DOk lt s1 _ => pure (DOk lt s1 fx)
+      DErr s1 sev es => pure (DErr s1 sev es)
 
 export
-parseRecordConstructor : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n True rem (WithDocFC Name)
+parseOpBindingKw : PRead -> PState rem -> IO (PRes False rem BindingModifier)
+parseOpBindingKw env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_AUTOBIND then
+    case !(stepToken env st) of
+      DOk lt st1 _ => pure (DOk (stepWeaken lt) st1 Autobind)
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else if t == TOK_KW_TYPEBIND then
+      case !(stepToken env st) of
+        DOk lt st1 _ => pure (DOk (stepWeaken lt) st1 Typebind)
+        DErr st1 sev es => pure (DErr st1 sev es)
+    else pure (DOk StepSame st NotBinding)
+
+export
+parseRecordConstructor : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes True rem (WithDocFC Name))
 parseRecordConstructor env acc@(Access rec) le st =
-  case parseOptDocumentation env acc le st of
-    PErr st1 sev es => PErr st1 sev es
-    POk le1 st1 doc =>
-      case parseExactIdent Kconstructor env st1 of
-        PErr st2 sev es => PErr st2 sev es
-        POk lt2 st2 () =>
-          case mustWorkRes (withFC env st2 (parseDataConName env)) of
-            PErr st3 sev es => PErr st3 sev es
-            POk lt3 st3 nm =>
-              POk (stepAdd (stepAdd le1 lt2) lt3) st3 (doc :+ nm)
+  case !(parseOptDocumentation env acc le st) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk le1 st1 doc =>
+      case !(parseExactIdent Kconstructor env st1) of
+        DErr st2 sev es => pure (DErr st2 sev es)
+        DOk lt2 st2 () =>
+          case !(mustWorkIO (withFC env st2 (parseDataConName env))) of
+            DErr st3 sev es => pure (DErr st3 sev es)
+            DOk lt3 st3 nm =>
+              pure (DOk (stepAdd (stepAdd le1 lt2) lt3) st3 (doc :+ nm))
 
 export
 parseFixDeclBody : WithDefault Visibility Export -> BindingModifier ->
-                   {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem PDecl
+                   PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) ->
+                   PState rem -> IO (PRes True rem PDecl)
 parseFixDeclBody vis binding env acc@(Access rec) le st =
-  case withFC env st (\s =>
-         case parseFix env s of
-           PErr s1 sev es => PErr s1 sev es
-           POk lt1 s1 fx =>
+  case !(withFC env st (\s =>
+         case !(parseFix env s) of
+           DErr s1 sev es => pure (DErr s1 sev es)
+           DOk lt1 s1 fx =>
              let s1c = commitSt s1 in
-             case parseIntLit env s1c of
-               PErr s2 sev es => PErr s2 sev es
-               POk lt2 s2 prec =>
+             case !(parseIntLit env s1c) of
+               DErr s2 sev es => pure (DErr s2 sev es)
+               DOk lt2 s2 prec =>
                  let 0 lt12 = stepAdd lt1 lt2 in
-                 case parseSepBy1 acc (transitive (stepLte lt12) le) s2 (expectSym SymComma env)
-                        (\_, s' => parseIOperator env s') of
-                   PErr s3 sev es => PErr s3 sev es
-                   POk lt3 s3 ops =>
-                     POk (stepAdd lt12 lt3) s3
-                         (MkPFixityData vis binding fx (fromInteger prec) ops)) of
-    PErr st1 sev es => PErr st1 sev es
-    POk lt st1 b => POk lt st1 (MkFCVal b.fc (PFixity b.val))
+                 case !(parseSepBy1 acc (transitive (stepLte lt12) le) s2 (expectSym SymComma env)
+                          (\_, s' => parseIOperator env s')) of
+                   DErr s3 sev es => pure (DErr s3 sev es)
+                   DOk lt3 s3 ops =>
+                     pure (DOk (stepAdd lt12 lt3) s3
+                               (MkPFixityData vis binding fx (fromInteger prec) ops)))) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk lt st1 b => pure (DOk lt st1 (MkFCVal b.fc (PFixity b.val)))
 
 export
-parseImport : IndentInfo -> {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem Import
+parseImport : IndentInfo -> PRead -> PState rem -> IO (PRes True rem Import)
 parseImport indents env st =
-  case withBounds env st (\s =>
-         case expectKw KwImport env s of
-           PErr s1 sev es => PErr s1 sev es
-           POk lt1 s1 () =>
-             case optWith False s1 (\s' =>
-                    case expectKw KwPublic env s' of
-                      POk lt s'' () => POk lt s'' True
-                      PErr s'' sev es => PErr s'' sev es) of
-               PErr s2 sev es => PErr s2 sev es
-               POk le2 s2 reexp =>
-                 case mustWorkRes (parseModuleIdent env s2) of
-                   PErr s3 sev es => PErr s3 sev es
-                   POk lt3 s3 ns =>
+  case !(withBounds env st (\s =>
+         case !(expectKw KwImport env s) of
+           DErr s1 sev es => pure (DErr s1 sev es)
+           DOk lt1 s1 () =>
+             case !(optWith False s1 (\s' =>
+                    case !(expectKw KwPublic env s') of
+                      DOk lt s'' () => pure (DOk lt s'' True)
+                      DErr s'' sev es => pure (DErr s'' sev es))) of
+               DErr s2 sev es => pure (DErr s2 sev es)
+               DOk le2 s2 reexp =>
+                 case !(mustWorkIO (parseModuleIdent env s2)) of
+                   DErr s3 sev es => pure (DErr s3 sev es)
+                   DOk lt3 s3 ns =>
                      let 0 lt123 = stepAdd (stepAdd lt1 le2) lt3 in
-                     case optWith (miAsNamespace ns) s3 (\s' =>
-                            case parseExactIdent Kas env s' of
-                              PErr s'' sev es => PErr s'' sev es
-                              POk lt4 s'' () =>
-                                case mustWorkRes (parseNamespaceId env s'') of
-                                  POk lt5 s''' nsAs => POk (stepAdd lt4 lt5) s''' nsAs
-                                  PErr s''' sev es => PErr s''' sev es) of
-                       POk le4 s4 nsAs =>
-                         POk (stepAdd lt123 le4) s4 (reexp, ns, nsAs)
-                       PErr s4 sev es => PErr s4 sev es) of
-    PErr st1 sev es => PErr st1 sev es
-    POk lt st1 b =>
-      case checkAtEnd indents env st1 of
-        CErr st2 sev es => PErr st2 sev es
-        COk st2 =>
+                     case !(optWith (miAsNamespace ns) s3 (\s' =>
+                            case !(parseExactIdent Kas env s') of
+                              DErr s'' sev es => pure (DErr s'' sev es)
+                              DOk lt4 s'' () =>
+                                case !(mustWorkIO (parseNamespaceId env s'')) of
+                                  DOk lt5 s''' nsAs => pure (DOk (stepAdd lt4 lt5) s''' nsAs)
+                                  DErr s''' sev es => pure (DErr s''' sev es))) of
+                       DOk le4 s4 nsAs =>
+                         pure (DOk (stepAdd lt123 le4) s4 (reexp, ns, nsAs))
+                       DErr s4 sev es => pure (DErr s4 sev es))) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk lt st1 b =>
+      case !(checkAtEnd indents env st1) of
+        DCErr st2 sev es => pure (DErr st2 sev es)
+        DCOk st2 =>
           let (reexp, ns, nsAs) = b.val in
-          POk lt st2 (MkImport (boundToFC env.origin b) reexp ns nsAs)
+          pure (DOk lt st2 (MkImport (boundToFC env.origin b) reexp ns nsAs))
 
 export
-parseModuleHead : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> (1 _ : PState n rem) -> PRes n False rem Module
+parseModuleHead : PRead -> {0 bound, rem : Nat} -> (0 acc : Accessible LT bound) -> (0 le : LTE rem bound) -> PState rem -> IO (PRes False rem Module)
 parseModuleHead env acc@(Access rec) le st =
-  case withBounds0 env st (\s =>
-         case parseOptDocumentation env acc le s of
-           PErr s1 sev es => PErr s1 sev es
-           POk le1 s1 doc =>
-             case optWith (nsAsModuleIdent mainNS) s1 (\s' =>
-                    case expectKw KwModule env s' of
-                      PErr s'' sev es => PErr s'' sev es
-                      POk ltM s'' () =>
-                        case mustWorkRes (parseModuleIdent env s'') of
-                          POk ltId s''' mid => POk (stepAdd ltM ltId) s''' mid
-                          PErr s''' sev es => PErr s''' sev es) of
-               PErr s2 sev es => PErr s2 sev es
-               POk le2 s2 nspace =>
+  case !(withBounds0 env st (\s =>
+         case !(parseOptDocumentation env acc le s) of
+           DErr s1 sev es => pure (DErr s1 sev es)
+           DOk le1 s1 doc =>
+             case !(optWith (nsAsModuleIdent mainNS) s1 (\s' =>
+                    case !(expectKw KwModule env s') of
+                      DErr s'' sev es => pure (DErr s'' sev es)
+                      DOk ltM s'' () =>
+                        case !(mustWorkIO (parseModuleIdent env s'')) of
+                          DOk ltId s''' mid => pure (DOk (stepAdd ltM ltId) s''' mid)
+                          DErr s''' sev es => pure (DErr s''' sev es))) of
+               DErr s2 sev es => pure (DErr s2 sev es)
+               DOk le2 s2 nspace =>
                  let 0 le12 = stepAdd le1 le2 in
-                 case parseBlock env acc (transitive (stepLte le12) le) s2 (\ind, _, s' => parseImport ind env s') of
-                   POk le3 s3 imps =>
-                     POk (stepAdd le12 le3) s3 (doc, nspace, imps)
-                   PErr s3 sev es => PErr s3 sev es) of
-    PErr st1 sev es => PErr st1 sev es
-    POk le st1 b =>
+                 case !(parseBlock env acc (transitive (stepLte le12) le) s2 (\ind, _, s' => parseImport ind env s')) of
+                   DOk le3 s3 imps =>
+                     pure (DOk (stepAdd le12 le3) s3 (doc, nspace, imps))
+                   DErr s3 sev es => pure (DErr s3 sev es))) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk le st1 b =>
       let (doc, nspace, imps) = b.val in
-      POk le st1 (MkModule (boundToFC env.origin b) nspace imps doc [])
+      pure (DOk le st1 (MkModule (boundToFC env.origin b) nspace imps doc []))
 
 export
-parseAtom : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PTerm
-parseAtom env st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_IDENT then
-        let i = tapeIdent env.tape (tapeAux env.tape pos) in
-        if i == known KType then
-          case stepToken env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt st1 _ => POk lt st1 (PType (tokFC env pos))
-        else if tapeTag env.tape (S pos) == TOK_SYM_DOT_PAREN then
+parseAtom : PRead -> PState rem -> IO (PRes True rem PTerm)
+parseAtom env st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_IDENT then do
+    ax <- tapeAuxIO env.tape pos
+    let i = tapeIdent env ax
+    if i == known KType then
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 _ => do
+          fc <- tokFCIO env pos
+          pure (DOk lt st1 (PType fc))
+      else do
+        tNext <- tapeTagIO env.tape (pos + 1)
+        if tNext == TOK_SYM_DOT_PAREN then
           -- Qualified operator `Foo.(+)`
-          case withBounds env st0 (parseName env) of
-            POk lt s1 wb => POk lt s1 (PRef (boundToFC env.origin wb) wb.val)
-            PErr s1 sev es => PErr s1 sev es
-        else if not (isReservedName i) then
-          -- Fast path (98% of all atoms!): plain non-reserved identifier, zero `alt`/`saveMark`!
-          case stepToken env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt st1 _ => POk lt st1 (PRef (tokFC env pos) (UN (Basic i)))
-        else
-          -- Reserved identifier: primitive type (`Int`, `String`, ...) or `Lazy`/`Inf`/`Force`/`Delay`
-          case withBounds env st0 (parseConstant env) of
-            POk lt s1 wb => POk lt s1 (PPrimVal (boundToFC env.origin wb) wb.val)
-            PErr s1 sev es =>
-              -- Match old error list when a non-constant reserved ident (`Lazy`, etc.) fails `atom`
-              PErr s1 sev (MkPError (ExpCantUseReservedName i) (tapeBounds env.tape pos) ::: forget es)
-      else if t == TOK_DOT_SEP || t == TOK_SYM_PAREN then
-        case withBounds env st0 (parseName env) of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 wb => POk lt st1 (PRef (boundToFC env.origin wb) wb.val)
-      else if t == TOK_SMALL_INT || t == TOK_BIG_INT || t == TOK_DOUBLE || t == TOK_CHAR then
-        case withBounds env st0 (parseConstant env) of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 wb => POk lt st1 (PPrimVal (boundToFC env.origin wb) wb.val)
-      else if t == TOK_SYM_UNDERSCORE then
-        case stepToken env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ => POk lt st1 (PImplicit (tokFC env pos))
-      else if t == TOK_SYM_QUESTION then
-        case stepToken env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ => POk lt st1 (PInfer (tokFC env pos))
-      else if t == TOK_HOLE then
-        let h = tapeIdent env.tape (tapeAux env.tape pos) in
-        case stepToken env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 _ => POk lt st1 (PHole (tokFC env pos) h)
-      else if t == TOK_PRAGMA then
-        let ax = cast {to = Int} (tapeAux env.tape pos) in
-        if ax == pragmaTag KwMkWorld then
-          case parsePragma KwMkWorld env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () => POk lt st1 (PPrimVal (tokFC env pos) WorldVal)
+          case !(parseName env st) of
+            DOk lt s1 nm => do
+              fc <- spanFCIO env pos (dsPos s1)
+              pure (DOk lt s1 (PRef fc nm))
+            DErr s1 sev es => pure (DErr s1 sev es)
+          else if not (isReservedName i) then
+            -- Fast path (98% of all atoms!): plain non-reserved identifier, zero `alt`/`saveMark`!
+            case !(stepToken env st) of
+              DErr st1 sev es => pure (DErr st1 sev es)
+              DOk lt st1 _ => do
+                fc <- tokFCIO env pos
+                pure (DOk lt st1 (PRef fc (UN (Basic i))))
+          else
+            -- Reserved identifier: primitive type (`Int`, `String`, ...) or `Lazy`/`Inf`/`Force`/`Delay`
+            case !(parseConstant env st) of
+              DOk lt s1 c => do
+                fc <- spanFCIO env pos (dsPos s1)
+                pure (DOk lt s1 (PPrimVal fc c))
+              DErr s1 sev es => do
+                -- Match old error list when a non-constant reserved ident (`Lazy`, etc.) fails `atom`
+                b <- tapeBoundsIO env.tape pos
+                pure (DErr s1 sev (MkPError (ExpCantUseReservedName i) b ::: forget es))
+    else if t == TOK_DOT_SEP || t == TOK_SYM_PAREN then
+      case !(parseName env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 nm => do
+          fc <- spanFCIO env pos (dsPos st1)
+          pure (DOk lt st1 (PRef fc nm))
+    else if t == TOK_SMALL_INT || t == TOK_BIG_INT || t == TOK_DOUBLE || t == TOK_CHAR then
+      case !(parseConstant env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 c => do
+          fc <- spanFCIO env pos (dsPos st1)
+          pure (DOk lt st1 (PPrimVal fc c))
+    else if t == TOK_SYM_UNDERSCORE then
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 _ => do
+          fc <- tokFCIO env pos
+          pure (DOk lt st1 (PImplicit fc))
+    else if t == TOK_SYM_QUESTION then
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 _ => do
+          fc <- tokFCIO env pos
+          pure (DOk lt st1 (PInfer fc))
+    else if t == TOK_HOLE then do
+      ax <- tapeAuxIO env.tape pos
+      let h = tapeIdent env ax
+      case !(stepToken env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 _ => do
+          fc <- tokFCIO env pos
+          pure (DOk lt st1 (PHole fc h))
+    else if t == TOK_PRAGMA then do
+      rawAx <- tapeAuxIO env.tape pos
+      let ax = cast {to = Int} rawAx
+      if ax == pragmaTag KwMkWorld then
+        case !(parsePragma KwMkWorld env st) of
+          DErr st1 sev es => pure (DErr st1 sev es)
+          DOk lt st1 () => do
+            fc <- tokFCIO env pos
+            pure (DOk lt st1 (PPrimVal fc WorldVal))
         else if ax == pragmaTag KwWorld then
-          case parsePragma KwWorld env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () => POk lt st1 (PPrimVal (tokFC env pos) (PrT WorldType))
+          case !(parsePragma KwWorld env st) of
+            DErr st1 sev es => pure (DErr st1 sev es)
+            DOk lt st1 () => do
+              fc <- tokFCIO env pos
+              pure (DOk lt st1 (PPrimVal fc (PrT WorldType)))
         else if ax == pragmaTag KwSearch then
-          case parsePragma KwSearch env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt st1 () => POk lt st1 (PSearch (tokFC env pos))
-        else failExp ExpConstant env st0
-      else failExp ExpConstant env st0
+          case !(parsePragma KwSearch env st) of
+            DErr st1 sev es => pure (DErr st1 sev es)
+            DOk lt st1 () => do
+              fc <- tokFCIO env pos
+              pure (DOk lt st1 (PSearch fc))
+        else failExp ExpConstant env st
+    else failExp ExpConstant env st
 
 ------------------------------------------------------------------------------
 -- Mutually-recursive direct-style expression, clause, and declaration parsers
@@ -734,12 +766,16 @@ isFnDirectOptPragma tag =
   || tag == pragmaTag KwForeign
 
 export
-isVisOptStart : {n : Nat} -> PRead n -> Nat -> Bool
-isVisOptStart env pos =
-  let t = tapeTag env.tape pos in
-     t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE
-  || t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING
-  || (t == TOK_PRAGMA && isFnDirectOptPragma (cast (tapeAux env.tape pos)))
+isVisOptStart : PRead -> Int -> IO Bool
+isVisOptStart env pos = do
+  t <- tapeTagIO env.tape pos
+  if    t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE
+     || t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING
+    then pure True
+    else if t == TOK_PRAGMA then do
+      ax <- tapeAuxIO env.tape pos
+      pure (isFnDirectOptPragma (cast ax))
+    else pure False
 
 export
 getVisibilityFrom : Maybe Visibility -> List VisOptItem -> Either String Visibility
@@ -774,86 +810,85 @@ getInitRange [x, y] = Right (x.val, Just y.val)
 getInitRange _      = Left "Invalid list range syntax"
 
 export
-parseFnDirectOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-                   (1 _ : PState n rem) -> PRes n True rem PFnOpt
-parseFnDirectOpt env rec le st =
-  case getPos st of
-    pos # st0 =>
-      if tapeTag env.tape pos /= TOK_PRAGMA then failExp (ExpPragma KwHint) env st0
-      else
-        let pt = cast {to = Int} (tapeAux env.tape pos) in
-        if pt == pragmaTag KwHint then emitOpt KwHint False (Hint True) st0
-        else if pt == pragmaTag KwGlobalHint then emitOpt KwGlobalHint False (GlobalHint False) st0
-        else if pt == pragmaTag KwDefaultHint then emitOpt KwDefaultHint False (GlobalHint True) st0
-        else if pt == pragmaTag KwInline then emitOpt KwInline True Inline st0
-        else if pt == pragmaTag KwUnsafe then emitOpt KwUnsafe True Unsafe st0
-        else if pt == pragmaTag KwNoInline then emitOpt KwNoInline True NoInline st0
-        else if pt == pragmaTag KwDeprecate then emitOpt KwDeprecate True Deprecate st0
-        else if pt == pragmaTag KwTCInline then emitOpt KwTCInline True TCInline st0
-        else if pt == pragmaTag KwExtern then emitOpt KwExtern False ExternFn st0
-        else if pt == pragmaTag KwMacro then emitOpt KwMacro False Macro st0
+parseFnDirectOpt : PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
+                   PState rem -> IO (PRes True rem PFnOpt)
+parseFnDirectOpt env rec le st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t /= TOK_PRAGMA then failExp (ExpPragma KwHint) env st
+    else do
+      rawPt <- tapeAuxIO env.tape pos
+      let pt = cast {to = Int} rawPt
+      if pt == pragmaTag KwHint then emitOpt KwHint False (Hint True) st
+        else if pt == pragmaTag KwGlobalHint then emitOpt KwGlobalHint False (GlobalHint False) st
+        else if pt == pragmaTag KwDefaultHint then emitOpt KwDefaultHint False (GlobalHint True) st
+        else if pt == pragmaTag KwInline then emitOpt KwInline True Inline st
+        else if pt == pragmaTag KwUnsafe then emitOpt KwUnsafe True Unsafe st
+        else if pt == pragmaTag KwNoInline then emitOpt KwNoInline True NoInline st
+        else if pt == pragmaTag KwDeprecate then emitOpt KwDeprecate True Deprecate st
+        else if pt == pragmaTag KwTCInline then emitOpt KwTCInline True TCInline st
+        else if pt == pragmaTag KwExtern then emitOpt KwExtern False ExternFn st
+        else if pt == pragmaTag KwMacro then emitOpt KwMacro False Macro st
         else if pt == pragmaTag KwSpec then
-          case parsePragma KwSpec env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt1 st1 () =>
-              case parseSepBy rec.acc (transitive (stepLte lt1) le) st1 (expectSym SymComma env) (\_, s => parseName env s) of
-                PErr st2 sev es => PErr st2 sev es
-                POk le2 st2 ns => POk (stepAdd lt1 le2) st2 (IFnOpt (SpecArgs ns))
+          case !(parsePragma KwSpec env st) of
+            DErr st1 sev es => pure (DErr st1 sev es)
+            DOk lt1 st1 () =>
+              case !(parseSepBy rec.acc (transitive (stepLte lt1) le) st1 (expectSym SymComma env) (\_, s => parseName env s)) of
+                DErr st2 sev es => pure (DErr st2 sev es)
+                DOk le2 st2 ns => pure (DOk (stepAdd lt1 le2) st2 (IFnOpt (SpecArgs ns)))
         else if pt == pragmaTag KwForeign then
-          case parsePragma KwForeign env st0 of
-            PErr st1 sev es => PErr st1 sev es
-            POk lt1 st1 () =>
-              case parseBlock env rec.acc (transitive (stepLte lt1) le) st1 (\ind, leStep, s => callExpr rec env (ltLe leStep (transitive (stepLt lt1) le)) pdef ind s) of
-                PErr st2 sev es => PErr st2 sev es
-                POk le2 st2 cs => POk (stepAdd lt1 le2) st2 (PForeign cs)
-        else failExp (ExpPragma KwHint) env st0
+          case !(parsePragma KwForeign env st) of
+            DErr st1 sev es => pure (DErr st1 sev es)
+            DOk lt1 st1 () =>
+              case !(parseBlock env rec.acc (transitive (stepLte lt1) le) st1 (\ind, leStep, s => callExpr rec env (ltLe leStep (transitive (stepLt lt1) le)) pdef ind s)) of
+                DErr st2 sev es => pure (DErr st2 sev es)
+                DOk le2 st2 cs => pure (DOk (stepAdd lt1 le2) st2 (PForeign cs))
+        else failExp (ExpPragma KwHint) env st
   where
-    emitOpt : KwPragma -> Bool -> FnOpt' Name -> (1 _ : PState n rem) -> PRes n True rem PFnOpt
+    emitOpt : KwPragma -> Bool -> FnOpt' Name -> PState rem -> IO (PRes True rem PFnOpt)
     emitOpt kw doCommit opt s =
-      case parsePragma kw env s of
-        PErr s1 sev es => PErr s1 sev es
-        POk lt s1 () =>
-          POk lt (case doCommit of { True => commitSt s1; False => s1 }) (IFnOpt opt)
+      case !(parsePragma kw env s) of
+        DErr s1 sev es => pure (DErr s1 sev es)
+        DOk lt s1 () =>
+          pure (DOk lt (case doCommit of { True => commitSt s1; False => s1 }) (IFnOpt opt))
 
 export
-parseVisOpt : {n : Nat} -> PRead n -> {0 bound, rem : Nat} -> Rec n bound -> (0 le : LTE rem bound) ->
-              (1 _ : PState n rem) -> PRes n True rem VisOptItem
-parseVisOpt env rec le st =
-  case getPos st of
-    pos # st0 =>
-      let t = tapeTag env.tape pos in
-      if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
-        case parseVisOption env st0 of
-          POk lt st1 v => POk lt st1 (VisItem v)
-          PErr st1 sev es => PErr st1 sev es
-      else if t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING then
-        case parseTotalityOpt env st0 of
-          PErr st1 sev es => PErr st1 sev es
-          POk lt st1 tot => POk lt st1 (TotItem tot)
-      else
-        case parseFnDirectOpt env rec le st0 of
-          POk lt st1 opt => POk lt st1 (OptItem opt)
-          PErr st1 sev es => PErr st1 sev es
+parseVisOpt : PRead -> {0 bound, rem : Nat} -> Rec bound -> (0 le : LTE rem bound) ->
+              PState rem -> IO (PRes True rem VisOptItem)
+parseVisOpt env rec le st = do
+  let pos = dsPos st
+  t <- tapeTagIO env.tape pos
+  if t == TOK_KW_PUBLIC || t == TOK_KW_EXPORT || t == TOK_KW_PRIVATE then
+    case !(parseVisOption env st) of
+      DOk lt st1 v => pure (DOk lt st1 (VisItem v))
+      DErr st1 sev es => pure (DErr st1 sev es)
+    else if t == TOK_KW_PARTIAL || t == TOK_KW_TOTAL || t == TOK_KW_COVERING then
+      case !(parseTotalityOpt env st) of
+        DErr st1 sev es => pure (DErr st1 sev es)
+        DOk lt st1 tot => pure (DOk lt st1 (TotItem tot))
+    else
+      case !(parseFnDirectOpt env rec le st) of
+        DOk lt st1 opt => pure (DOk lt st1 (OptItem opt))
+        DErr st1 sev es => pure (DErr st1 sev es)
 
 
 export
-parseBuiltinDecl : {n : Nat} -> PRead n -> (1 _ : PState n rem) -> PRes n True rem PDeclNoFC
+parseBuiltinDecl : PRead -> PState rem -> IO (PRes True rem PDeclNoFC)
 parseBuiltinDecl env st =
-  case parsePragma KwBuiltin env st of
-    PErr st1 sev es => PErr st1 sev es
-    POk lt1 st1 () =>
-      case parseBuiltinType env st1 of
-        PErr st2 sev es => PErr st2 sev es
-        POk lt2 st2 bt =>
-          case parseName env st2 of
-            POk lt3 st3 nm => POk (stepAdd (stepAdd lt1 lt2) lt3) st3 (PBuiltin bt nm)
-            PErr st3 sev es => PErr st3 sev es
+  case !(parsePragma KwBuiltin env st) of
+    DErr st1 sev es => pure (DErr st1 sev es)
+    DOk lt1 st1 () =>
+      case !(parseBuiltinType env st1) of
+        DErr st2 sev es => pure (DErr st2 sev es)
+        DOk lt2 st2 bt =>
+          case !(parseName env st2) of
+            DOk lt3 st3 nm => pure (DOk (stepAdd (stepAdd lt1 lt2) lt3) st3 (PBuiltin bt nm))
+            DErr st3 sev es => pure (DErr st3 sev es)
 
 
 export %inline
-wrapDeclared : Nat -> {n : Nat} -> PRead n -> (1 _ : PRes n True rem PDeclNoFC) -> PRes n True rem PDecl
-wrapDeclared sPos env (PErr st sev es) = PErr st sev es
-wrapDeclared sPos env (POk lt st d) =
-  case getPos st of
-    ePos # st1 => POk lt st1 (MkFCVal (spanFC env sPos ePos) d)
-
+wrapDeclared : Int -> PRead -> PRes True rem PDeclNoFC -> IO (PRes True rem PDecl)
+wrapDeclared sPos env (DErr st sev es) = pure (DErr st sev es)
+wrapDeclared sPos env (DOk lt st d) = do
+  fc <- spanFCIO env sPos (dsPos st)
+  pure (DOk lt st (MkFCVal fc d))

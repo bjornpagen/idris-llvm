@@ -57,7 +57,7 @@ clockPartAluOp ClockNanosecond = AluEuclidMod
 public export
 data KnownControl
   = CtrlAnd | CtrlOr | CtrlIfThenElse
-  | CtrlPrimUnwrap | CtrlIOPure | CtrlIOBind | CtrlIOMap
+  | CtrlFromPrim | CtrlToPrim | CtrlIOPure | CtrlIOBind | CtrlIOMap
 
 ||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
 public export
@@ -150,7 +150,7 @@ classifyExact [a] leaf =
     "assert_total" => Just FnAssertion; "assert_smaller" => Just FnAssertion
     "assert_linear" => Just FnCoercion; "believe_me" => Just FnCoercion; _ => Nothing
   else if a == known KPrimIO then case leaf.text of
-    "fromPrim" => ctrl CtrlPrimUnwrap; "toPrim" => ctrl CtrlPrimUnwrap
+    "fromPrim" => ctrl CtrlFromPrim; "toPrim" => ctrl CtrlToPrim
     "io_pure" => ctrl CtrlIOPure; "prim__io_pure" => ctrl CtrlIOPure
     "io_bind" => ctrl CtrlIOBind; "prim__io_bind" => ctrl CtrlIOBind
     "prim__getNullAnyPtr" => hk (HookConstI64 (-1)); "prim__nullAnyPtr" => hk HookHandleNull

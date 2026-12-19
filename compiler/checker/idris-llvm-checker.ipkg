@@ -7,7 +7,7 @@ license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"
 
-depends = idris-linear, idris-array
+depends = typecomb, idris-linear, idris-array
 
 modules =
     Algebra,
@@ -146,19 +146,13 @@ modules =
     Libraries.Utils.Path,
     Libraries.Utils.Shunting,
     Libraries.Utils.String,
-    Parser.Cursor,
-    Parser.Lexer.DFA,
-    Parser.Lexer.Package,
+    Parser.Lex,
     Parser.Lexer.Pragma,
     Parser.Lexer.Property,
     Parser.Lexer.Reserved,
     Parser.Lexer.Tables,
-    Parser.Lexer.Tape,
-    Parser.Package,
-    Parser.Rule.Package,
     Parser.Rule.Source,
     Parser.Source,
-    Parser.Support,
     Parser.Support.Escaping,
     Parser.Unlit,
     Parser.Warning,

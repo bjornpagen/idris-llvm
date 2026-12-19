@@ -34,7 +34,7 @@ unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH DESTDIR
 # cannot detect an intervening edit that was copied and then undone.
 source_paths() {
   printf '%s\0' toolchain.lock.json dev tools/self.sh tools/toolchain.sh tools/host.sh tools/idris/MetalProbe.m
-  find compiler libs tools/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
+  find compiler libs third_party/typecomb/idris tools/idris .toolchain/idris2/src/libs/prelude .toolchain/idris2/src/libs/base \
     -name 'build*' -prune -o \( -name '*.idr' -o -name '*.ipkg' \) -print0
 }
 

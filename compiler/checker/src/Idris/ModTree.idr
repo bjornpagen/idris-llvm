@@ -17,7 +17,7 @@ import Idris.Pretty
 import Data.Either
 import Data.List1
 import Data.String
-import Linear.Bytes
+import Typecomb.Core.Cursor
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 
@@ -34,7 +34,7 @@ record BuildMod where
   constructor MkBuildMod
   buildFile : String
   buildNS : ModuleIdent
-  source : SourceBytes
+  source : SourceBuf
   imports : List ModuleIdent
 
 export
@@ -194,7 +194,7 @@ export
 checkSource : {auto c : Ref Ctxt Defs} ->
               {auto s : Ref Syn SyntaxInfo} ->
               {auto o : Ref ROpts REPLOpts} ->
-              Maybe GoalReporter -> ModuleIdent -> String -> SourceBytes -> Core CheckedSource
+              Maybe GoalReporter -> ModuleIdent -> String -> SourceBuf -> Core CheckedSource
 checkSource reporter name file bytes
     = do ust <- newRef UST initUState
          delayed <- newRef DLY (the DelayedElabs [])
@@ -214,7 +214,7 @@ checkSource reporter name file bytes
                ignore $ readAsMain name root.file
          pure (MkCheckedSource (map (.buildFile) deps) (concatMap declarationNames decls) reload)
   where
-    checkOne : ModuleIdent -> String -> SourceBytes -> Core (Core (), List PDecl)
+    checkOne : ModuleIdent -> String -> SourceBuf -> Core (Core (), List PDecl)
     checkOne ident path sb
         = do clearCtxt
              addPrimitives
