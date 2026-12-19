@@ -479,117 +479,217 @@ export
 refToLocal : (x : Name) -> (new : Name) -> Term vars -> Term (new :: vars)
 refToLocal x new tm = refsToLocals (Add new x None) tm
 
--- Replace an explicit name with a term.
+-- Replace an explicit name with a term, preserving full structural sharing
+-- on every unchanged subtree (`Nothing` = unchanged, zero allocations).
 -- Tracks the accumulated binder depth (`SizeOf outer`) and weakens `new` only
 -- at actual `Ref` hits, keeping substitution O(|tm| + occ(x, tm) * |new|)
 -- instead of copying `new` at every `Bind` node.
 -- ASSUMPTION: When we substitute under binders, the name has always been
 -- resolved to a Local, so no need to check that x isn't shadowing
 mutual
-  substNamePi : {0 outer, vars : _} -> SizeOf outer -> Name -> Term vars ->
-                PiInfo (Term (outer ++ vars)) -> PiInfo (Term (outer ++ vars))
-  substNamePi outer x new (DefImplicit t) = DefImplicit (substNameUnder outer x new t)
-  substNamePi _ _ _ p = p
+  substNamePiOpt : {0 outer, vars : Scope} -> SizeOf outer -> Name -> Term vars ->
+                   PiInfo (Term (outer ++ vars)) -> Maybe (PiInfo (Term (outer ++ vars)))
+  substNamePiOpt outer x new (DefImplicit t) =
+    case substNameUnderOpt outer x new t of
+      Nothing => Nothing
+      Just t' => Just (DefImplicit t')
+  substNamePiOpt _ _ _ _ = Nothing
 
-  substNameBinder : {0 outer, vars : _} -> SizeOf outer -> Name -> Term vars ->
-                    Binder (Term (outer ++ vars)) -> Binder (Term (outer ++ vars))
-  substNameBinder outer x new (Lam fc c p ty)
-      = Lam fc c (substNamePi outer x new p) (substNameUnder outer x new ty)
-  substNameBinder outer x new (Let fc c val ty)
-      = Let fc c (substNameUnder outer x new val) (substNameUnder outer x new ty)
-  substNameBinder outer x new (Pi fc c p ty)
-      = Pi fc c (substNamePi outer x new p) (substNameUnder outer x new ty)
-  substNameBinder outer x new (PVar fc c p ty)
-      = PVar fc c (substNamePi outer x new p) (substNameUnder outer x new ty)
-  substNameBinder outer x new (PLet fc c val ty)
-      = PLet fc c (substNameUnder outer x new val) (substNameUnder outer x new ty)
-  substNameBinder outer x new (PVTy fc c ty) = PVTy fc c (substNameUnder outer x new ty)
+  substNameBinderOpt : {0 outer, vars : Scope} -> SizeOf outer -> Name -> Term vars ->
+                       Binder (Term (outer ++ vars)) -> Maybe (Binder (Term (outer ++ vars)))
+  substNameBinderOpt outer x new (Lam fc c p ty) =
+    case substNamePiOpt outer x new p of
+      Nothing => case substNameUnderOpt outer x new ty of
+        Nothing => Nothing
+        Just ty' => Just (Lam fc c p ty')
+      Just p' => Just (Lam fc c p' (fromMaybe ty (substNameUnderOpt outer x new ty)))
+  substNameBinderOpt outer x new (Let fc c val ty) =
+    case substNameUnderOpt outer x new val of
+      Nothing => case substNameUnderOpt outer x new ty of
+        Nothing => Nothing
+        Just ty' => Just (Let fc c val ty')
+      Just val' => Just (Let fc c val' (fromMaybe ty (substNameUnderOpt outer x new ty)))
+  substNameBinderOpt outer x new (Pi fc c p ty) =
+    case substNamePiOpt outer x new p of
+      Nothing => case substNameUnderOpt outer x new ty of
+        Nothing => Nothing
+        Just ty' => Just (Pi fc c p ty')
+      Just p' => Just (Pi fc c p' (fromMaybe ty (substNameUnderOpt outer x new ty)))
+  substNameBinderOpt outer x new (PVar fc c p ty) =
+    case substNamePiOpt outer x new p of
+      Nothing => case substNameUnderOpt outer x new ty of
+        Nothing => Nothing
+        Just ty' => Just (PVar fc c p ty')
+      Just p' => Just (PVar fc c p' (fromMaybe ty (substNameUnderOpt outer x new ty)))
+  substNameBinderOpt outer x new (PLet fc c val ty) =
+    case substNameUnderOpt outer x new val of
+      Nothing => case substNameUnderOpt outer x new ty of
+        Nothing => Nothing
+        Just ty' => Just (PLet fc c val ty')
+      Just val' => Just (PLet fc c val' (fromMaybe ty (substNameUnderOpt outer x new ty)))
+  substNameBinderOpt outer x new (PVTy fc c ty) =
+    case substNameUnderOpt outer x new ty of
+      Nothing => Nothing
+      Just ty' => Just (PVTy fc c ty')
 
-  substNameTerms : {0 outer, vars : _} -> SizeOf outer -> Name -> Term vars ->
-                   List (Term (outer ++ vars)) -> List (Term (outer ++ vars))
-  substNameTerms _ _ _ [] = []
-  substNameTerms outer x new (t :: ts)
-      = substNameUnder outer x new t :: substNameTerms outer x new ts
+  substNameTermsOpt : {0 outer, vars : Scope} -> SizeOf outer -> Name -> Term vars ->
+                      List (Term (outer ++ vars)) -> Maybe (List (Term (outer ++ vars)))
+  substNameTermsOpt _ _ _ [] = Nothing
+  substNameTermsOpt outer x new (t :: ts) =
+    case substNameUnderOpt outer x new t of
+      Nothing => case substNameTermsOpt outer x new ts of
+        Nothing => Nothing
+        Just ts' => Just (t :: ts')
+      Just t' => Just (t' :: fromMaybe ts (substNameTermsOpt outer x new ts))
 
-  substNameUnder : {0 outer, vars : _} -> SizeOf outer -> Name -> Term vars ->
-                   Term (outer ++ vars) -> Term (outer ++ vars)
-  substNameUnder outer x new (Ref fc nt name)
-      = if x == name then weakenNs outer new else Ref fc nt name
-  substNameUnder outer x new (Meta fc n i xs)
-      = Meta fc n i (substNameTerms outer x new xs)
-  substNameUnder outer x new (Bind fc y b scope)
-      = Bind fc y (substNameBinder outer x new b)
-                  (substNameUnder (suc outer) x new scope)
-  substNameUnder outer x new (App fc fn arg)
-      = App fc (substNameUnder outer x new fn) (substNameUnder outer x new arg)
-  substNameUnder outer x new (As fc s as pat)
-      = As fc s as (substNameUnder outer x new pat)
-  substNameUnder outer x new (TDelayed fc y z)
-      = TDelayed fc y (substNameUnder outer x new z)
-  substNameUnder outer x new (TDelay fc y t z)
-      = TDelay fc y (substNameUnder outer x new t) (substNameUnder outer x new z)
-  substNameUnder outer x new (TForce fc r y)
-      = TForce fc r (substNameUnder outer x new y)
-  substNameUnder _ _ _ tm = tm
+  substNameUnderOpt : {0 outer, vars : Scope} -> SizeOf outer -> Name -> Term vars ->
+                      Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
+  substNameUnderOpt outer x new (Ref _ _ name)
+      = if x == name then Just (weakenNs outer new) else Nothing
+  substNameUnderOpt outer x new (Meta fc n i xs) =
+    case substNameTermsOpt outer x new xs of
+      Nothing => Nothing
+      Just xs' => Just (Meta fc n i xs')
+  substNameUnderOpt outer x new (Bind fc y b scope) =
+    case substNameBinderOpt outer x new b of
+      Nothing => case substNameUnderOpt (suc outer) x new scope of
+        Nothing => Nothing
+        Just scope' => Just (Bind fc y b scope')
+      Just b' => Just (Bind fc y b' (fromMaybe scope (substNameUnderOpt (suc outer) x new scope)))
+  substNameUnderOpt outer x new (App fc fn arg) =
+    case substNameUnderOpt outer x new fn of
+      Nothing => case substNameUnderOpt outer x new arg of
+        Nothing => Nothing
+        Just arg' => Just (App fc fn arg')
+      Just fn' => Just (App fc fn' (fromMaybe arg (substNameUnderOpt outer x new arg)))
+  substNameUnderOpt outer x new (As fc s as pat) =
+    case substNameUnderOpt outer x new pat of
+      Nothing => Nothing
+      Just pat' => Just (As fc s as pat')
+  substNameUnderOpt outer x new (TDelayed fc y z) =
+    case substNameUnderOpt outer x new z of
+      Nothing => Nothing
+      Just z' => Just (TDelayed fc y z')
+  substNameUnderOpt outer x new (TDelay fc y t z) =
+    case substNameUnderOpt outer x new t of
+      Nothing => case substNameUnderOpt outer x new z of
+        Nothing => Nothing
+        Just z' => Just (TDelay fc y t z')
+      Just t' => Just (TDelay fc y t' (fromMaybe z (substNameUnderOpt outer x new z)))
+  substNameUnderOpt outer x new (TForce fc r y) =
+    case substNameUnderOpt outer x new y of
+      Nothing => Nothing
+      Just y' => Just (TForce fc r y')
+  substNameUnderOpt _ _ _ _ = Nothing
 
 export
 substName : Name -> Term vars -> Term vars -> Term vars
-substName x new tm = substNameUnder zero x new tm
+substName x new tm = fromMaybe tm (substNameUnderOpt zero x new tm)
 
 -- Simultaneously replace any explicit names in `repls` with their mapped terms
--- in a single traversal, weakening only at matched `Ref` leaves.
+-- in a single traversal, weakening only at matched `Ref` leaves and sharing
+-- every unchanged subtree (`Nothing` = unchanged, zero allocations).
 mutual
-  substNamesPi : {0 outer, vars : _} -> SizeOf outer -> NameMap (Term vars) ->
-                 PiInfo (Term (outer ++ vars)) -> PiInfo (Term (outer ++ vars))
-  substNamesPi outer repls (DefImplicit t) = DefImplicit (substNamesUnder outer repls t)
-  substNamesPi _ _ p = p
+  substNamesPiOpt : {0 outer, vars : Scope} -> SizeOf outer -> NameMap (Term vars) ->
+                    PiInfo (Term (outer ++ vars)) -> Maybe (PiInfo (Term (outer ++ vars)))
+  substNamesPiOpt outer repls (DefImplicit t) =
+    case substNamesUnderOpt outer repls t of
+      Nothing => Nothing
+      Just t' => Just (DefImplicit t')
+  substNamesPiOpt _ _ _ = Nothing
 
-  substNamesBinder : {0 outer, vars : _} -> SizeOf outer -> NameMap (Term vars) ->
-                     Binder (Term (outer ++ vars)) -> Binder (Term (outer ++ vars))
-  substNamesBinder outer repls (Lam fc c p ty)
-      = Lam fc c (substNamesPi outer repls p) (substNamesUnder outer repls ty)
-  substNamesBinder outer repls (Let fc c val ty)
-      = Let fc c (substNamesUnder outer repls val) (substNamesUnder outer repls ty)
-  substNamesBinder outer repls (Pi fc c p ty)
-      = Pi fc c (substNamesPi outer repls p) (substNamesUnder outer repls ty)
-  substNamesBinder outer repls (PVar fc c p ty)
-      = PVar fc c (substNamesPi outer repls p) (substNamesUnder outer repls ty)
-  substNamesBinder outer repls (PLet fc c val ty)
-      = PLet fc c (substNamesUnder outer repls val) (substNamesUnder outer repls ty)
-  substNamesBinder outer repls (PVTy fc c ty) = PVTy fc c (substNamesUnder outer repls ty)
+  substNamesBinderOpt : {0 outer, vars : Scope} -> SizeOf outer -> NameMap (Term vars) ->
+                        Binder (Term (outer ++ vars)) -> Maybe (Binder (Term (outer ++ vars)))
+  substNamesBinderOpt outer repls (Lam fc c p ty) =
+    case substNamesPiOpt outer repls p of
+      Nothing => case substNamesUnderOpt outer repls ty of
+        Nothing => Nothing
+        Just ty' => Just (Lam fc c p ty')
+      Just p' => Just (Lam fc c p' (fromMaybe ty (substNamesUnderOpt outer repls ty)))
+  substNamesBinderOpt outer repls (Let fc c val ty) =
+    case substNamesUnderOpt outer repls val of
+      Nothing => case substNamesUnderOpt outer repls ty of
+        Nothing => Nothing
+        Just ty' => Just (Let fc c val ty')
+      Just val' => Just (Let fc c val' (fromMaybe ty (substNamesUnderOpt outer repls ty)))
+  substNamesBinderOpt outer repls (Pi fc c p ty) =
+    case substNamesPiOpt outer repls p of
+      Nothing => case substNamesUnderOpt outer repls ty of
+        Nothing => Nothing
+        Just ty' => Just (Pi fc c p ty')
+      Just p' => Just (Pi fc c p' (fromMaybe ty (substNamesUnderOpt outer repls ty)))
+  substNamesBinderOpt outer repls (PVar fc c p ty) =
+    case substNamesPiOpt outer repls p of
+      Nothing => case substNamesUnderOpt outer repls ty of
+        Nothing => Nothing
+        Just ty' => Just (PVar fc c p ty')
+      Just p' => Just (PVar fc c p' (fromMaybe ty (substNamesUnderOpt outer repls ty)))
+  substNamesBinderOpt outer repls (PLet fc c val ty) =
+    case substNamesUnderOpt outer repls val of
+      Nothing => case substNamesUnderOpt outer repls ty of
+        Nothing => Nothing
+        Just ty' => Just (PLet fc c val ty')
+      Just val' => Just (PLet fc c val' (fromMaybe ty (substNamesUnderOpt outer repls ty)))
+  substNamesBinderOpt outer repls (PVTy fc c ty) =
+    case substNamesUnderOpt outer repls ty of
+      Nothing => Nothing
+      Just ty' => Just (PVTy fc c ty')
 
-  substNamesTerms : {0 outer, vars : _} -> SizeOf outer -> NameMap (Term vars) ->
-                    List (Term (outer ++ vars)) -> List (Term (outer ++ vars))
-  substNamesTerms _ _ [] = []
-  substNamesTerms outer repls (t :: ts)
-      = substNamesUnder outer repls t :: substNamesTerms outer repls ts
+  substNamesTermsOpt : {0 outer, vars : Scope} -> SizeOf outer -> NameMap (Term vars) ->
+                       List (Term (outer ++ vars)) -> Maybe (List (Term (outer ++ vars)))
+  substNamesTermsOpt _ _ [] = Nothing
+  substNamesTermsOpt outer repls (t :: ts) =
+    case substNamesUnderOpt outer repls t of
+      Nothing => case substNamesTermsOpt outer repls ts of
+        Nothing => Nothing
+        Just ts' => Just (t :: ts')
+      Just t' => Just (t' :: fromMaybe ts (substNamesTermsOpt outer repls ts))
 
-  substNamesUnder : {0 outer, vars : _} -> SizeOf outer -> NameMap (Term vars) ->
-                    Term (outer ++ vars) -> Term (outer ++ vars)
-  substNamesUnder outer repls (Ref fc nt name)
+  substNamesUnderOpt : {0 outer, vars : Scope} -> SizeOf outer -> NameMap (Term vars) ->
+                       Term (outer ++ vars) -> Maybe (Term (outer ++ vars))
+  substNamesUnderOpt outer repls (Ref _ _ name)
       = case lookup name repls of
-             Just new => weakenNs outer new
-             Nothing => Ref fc nt name
-  substNamesUnder outer repls (Meta fc n i xs)
-      = Meta fc n i (substNamesTerms outer repls xs)
-  substNamesUnder outer repls (Bind fc y b scope)
-      = Bind fc y (substNamesBinder outer repls b)
-                  (substNamesUnder (suc outer) repls scope)
-  substNamesUnder outer repls (App fc fn arg)
-      = App fc (substNamesUnder outer repls fn) (substNamesUnder outer repls arg)
-  substNamesUnder outer repls (As fc s as pat)
-      = As fc s as (substNamesUnder outer repls pat)
-  substNamesUnder outer repls (TDelayed fc y z)
-      = TDelayed fc y (substNamesUnder outer repls z)
-  substNamesUnder outer repls (TDelay fc y t z)
-      = TDelay fc y (substNamesUnder outer repls t) (substNamesUnder outer repls z)
-  substNamesUnder outer repls (TForce fc r y)
-      = TForce fc r (substNamesUnder outer repls y)
-  substNamesUnder _ _ tm = tm
+             Just new => Just (weakenNs outer new)
+             Nothing => Nothing
+  substNamesUnderOpt outer repls (Meta fc n i xs) =
+    case substNamesTermsOpt outer repls xs of
+      Nothing => Nothing
+      Just xs' => Just (Meta fc n i xs')
+  substNamesUnderOpt outer repls (Bind fc y b scope) =
+    case substNamesBinderOpt outer repls b of
+      Nothing => case substNamesUnderOpt (suc outer) repls scope of
+        Nothing => Nothing
+        Just scope' => Just (Bind fc y b scope')
+      Just b' => Just (Bind fc y b' (fromMaybe scope (substNamesUnderOpt (suc outer) repls scope)))
+  substNamesUnderOpt outer repls (App fc fn arg) =
+    case substNamesUnderOpt outer repls fn of
+      Nothing => case substNamesUnderOpt outer repls arg of
+        Nothing => Nothing
+        Just arg' => Just (App fc fn arg')
+      Just fn' => Just (App fc fn' (fromMaybe arg (substNamesUnderOpt outer repls arg)))
+  substNamesUnderOpt outer repls (As fc s as pat) =
+    case substNamesUnderOpt outer repls pat of
+      Nothing => Nothing
+      Just pat' => Just (As fc s as pat')
+  substNamesUnderOpt outer repls (TDelayed fc y z) =
+    case substNamesUnderOpt outer repls z of
+      Nothing => Nothing
+      Just z' => Just (TDelayed fc y z')
+  substNamesUnderOpt outer repls (TDelay fc y t z) =
+    case substNamesUnderOpt outer repls t of
+      Nothing => case substNamesUnderOpt outer repls z of
+        Nothing => Nothing
+        Just z' => Just (TDelay fc y t z')
+      Just t' => Just (TDelay fc y t' (fromMaybe z (substNamesUnderOpt outer repls z)))
+  substNamesUnderOpt outer repls (TForce fc r y) =
+    case substNamesUnderOpt outer repls y of
+      Nothing => Nothing
+      Just y' => Just (TForce fc r y')
+  substNamesUnderOpt _ _ _ = Nothing
 
 export
 substNames : NameMap (Term vars) -> Term vars -> Term vars
-substNames repls tm = if null repls then tm else substNamesUnder zero repls tm
+substNames repls tm = if null repls then tm else fromMaybe tm (substNamesUnderOpt zero repls tm)
 
 -- The unknowns a term holds, each met with its name and its entry, folded
 -- into an accumulator. A binder is visited by its type, and a let's by its

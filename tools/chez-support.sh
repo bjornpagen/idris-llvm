@@ -27,12 +27,16 @@ case "$triple" in
       count=$((count - 1))
     done
     set -- -dynamiclib "-Wl,-install_name,@rpath/$image" -Wl,-u,_idris_rt_reactor_start \
-      -Wl,-u,_idris_rt_shard_admit -Wl,-u,_idris_rt_chez_jobs "$@"
+      -Wl,-u,_idris_rt_shard_admit -Wl,-u,_idris_rt_chez_jobs \
+      -Wl,-u,_idris_rt_chez_kt128_init -Wl,-u,_idris_rt_chez_kt128_update \
+      -Wl,-u,_idris_rt_chez_kt128_finalize -Wl,-u,_idris_rt_chez_kt128_oneshot "$@"
     ;;
   *-linux-gnu)
     image=libidris2_support.so
     set -- -shared "-Wl,-soname,$image" -Wl,-z,defs,-z,relro,-z,now -pthread \
       -Wl,-u,idris_rt_reactor_start -Wl,-u,idris_rt_shard_admit -Wl,-u,idris_rt_chez_jobs \
+      -Wl,-u,idris_rt_chez_kt128_init -Wl,-u,idris_rt_chez_kt128_update \
+      -Wl,-u,idris_rt_chez_kt128_finalize -Wl,-u,idris_rt_chez_kt128_oneshot \
       -Wl,--whole-archive "$@" -Wl,--no-whole-archive
     ;;
   *) echo "unsupported Chez host $triple" >&2; exit 1 ;;

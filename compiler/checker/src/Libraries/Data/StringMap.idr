@@ -98,52 +98,52 @@ treeLookup k (Branch3 t1 k1 t2 k2 t3) =
   else
     treeLookup k t3
 
-treeInsert' : Key -> v -> Tree n v -> Either (Tree n v) (Tree n v, Key, Tree n v)
-treeInsert' k v (Leaf k' v') =
+-- Flat insertion result avoids nested `Either` + 3-tuple pair allocations on splits.
+private
+data InsRes : Nat -> Type -> Type where
+  InsSame  : Tree n v -> InsRes n v
+  InsSplit : Tree n v -> Key -> Tree n v -> InsRes n v
+
+treeInsert' : Key -> v -> Tree n v -> InsRes n v
+treeInsert' k v leaf@(Leaf k' _) =
   case compare k k' of
-    LT => Right (Leaf k v, k, Leaf k' v')
-    EQ => Left (Leaf k v)
-    GT => Right (Leaf k' v', k', Leaf k v)
+    LT => InsSplit (Leaf k v) k leaf
+    EQ => InsSame (Leaf k v)
+    GT => InsSplit leaf k' (Leaf k v)
 treeInsert' k v (Branch2 t1 k' t2) =
   if k <= k' then
     case treeInsert' k v t1 of
-      Left t1' => Left (Branch2 t1' k' t2)
-      Right (a, b, c) => Left (Branch3 a b c k' t2)
+      InsSame t1' => InsSame (Branch2 t1' k' t2)
+      InsSplit a b c => InsSame (Branch3 a b c k' t2)
   else
     case treeInsert' k v t2 of
-      Left t2' => Left (Branch2 t1 k' t2')
-      Right (a, b, c) => Left (Branch3 t1 k' a b c)
+      InsSame t2' => InsSame (Branch2 t1 k' t2')
+      InsSplit a b c => InsSame (Branch3 t1 k' a b c)
 treeInsert' k v (Branch3 t1 k1 t2 k2 t3) =
   if k <= k1 then
     case treeInsert' k v t1 of
-      Left t1' => Left (Branch3 t1' k1 t2 k2 t3)
-      Right (a, b, c) => Right (Branch2 a b c, k1, Branch2 t2 k2 t3)
+      InsSame t1' => InsSame (Branch3 t1' k1 t2 k2 t3)
+      InsSplit a b c => InsSplit (Branch2 a b c) k1 (Branch2 t2 k2 t3)
   else
     if k <= k2 then
       case treeInsert' k v t2 of
-        Left t2' => Left (Branch3 t1 k1 t2' k2 t3)
-        Right (a, b, c) => Right (Branch2 t1 k1 a, b, Branch2 c k2 t3)
+        InsSame t2' => InsSame (Branch3 t1 k1 t2' k2 t3)
+        InsSplit a b c => InsSplit (Branch2 t1 k1 a) b (Branch2 c k2 t3)
     else
       case treeInsert' k v t3 of
-        Left t3' => Left (Branch3 t1 k1 t2 k2 t3')
-        Right (a, b, c) => Right (Branch2 t1 k1 t2, k2, Branch2 a b c)
-
-treeInsert : Key -> v -> Tree n v -> Either (Tree n v) (Tree (S n) v)
-treeInsert k v t =
-  case treeInsert' k v t of
-    Left t' => Left t'
-    Right (a, b, c) => Right (Branch2 a b c)
+        InsSame t3' => InsSame (Branch3 t1 k1 t2 k2 t3')
+        InsSplit a b c => InsSplit (Branch2 t1 k1 t2) k2 (Branch2 a b c)
 
 delType : Nat -> Type -> Type
 delType Z v = ()
 delType (S n) v = Tree n v
 
 treeDelete : {n : _} -> Key -> Tree n v -> Either (Tree n v) (delType n v)
-treeDelete k (Leaf k' v) =
+treeDelete k leaf@(Leaf k' _) =
   if k == k' then
     Right ()
   else
-    Left (Leaf k' v)
+    Left leaf
 treeDelete {n=S Z} k (Branch2 t1 k' t2) =
   if k <= k' then
     case treeDelete k t1 of
@@ -195,13 +195,13 @@ treeDelete {n=(S (S _))} k (Branch3 t1 k1 t2 k2 t3) =
       Left t3' => Left (Branch3 t1 k1 t2 k2 t3')
       Right t3' => Left (merge3 t1 k1 t2 k2 t3')
 
+treeToListAcc : Tree n v -> List (Key, v) -> List (Key, v)
+treeToListAcc (Leaf k v) acc = (k, v) :: acc
+treeToListAcc (Branch2 t1 _ t2) acc = treeToListAcc t1 (treeToListAcc t2 acc)
+treeToListAcc (Branch3 t1 _ t2 _ t3) acc = treeToListAcc t1 (treeToListAcc t2 (treeToListAcc t3 acc))
+
 treeToList : Tree n v -> List (Key, v)
-treeToList = treeToList' (:: [])
-  where
-    treeToList' : forall n . ((Key, v) -> List (Key, v)) -> Tree n v -> List (Key, v)
-    treeToList' cont (Leaf k v) = cont (k, v)
-    treeToList' cont (Branch2 t1 _ t2) = treeToList' (:: treeToList' cont t2) t1
-    treeToList' cont (Branch3 t1 _ t2 _ t3) = treeToList' (:: treeToList' (:: treeToList' cont t3) t2) t1
+treeToList t = treeToListAcc t []
 
 public export
 data StringMap : Type -> Type where
@@ -224,13 +224,14 @@ lookup k (M _ t) = treeLookup k t
 export
 insert : String -> v -> StringMap v -> StringMap v
 insert k v Empty = M Z (Leaf k v)
-insert k v (M _ t) =
-  case treeInsert k v t of
-    Left t' => (M _ t')
-    Right t' => (M _ t')
+insert k v (M n t) =
+  case treeInsert' k v t of
+    InsSame t' => M n t'
+    InsSplit a b c => M (S n) (Branch2 a b c)
 
 insertFrom : List (String, v) -> StringMap v -> StringMap v
-insertFrom = flip $ foldl $ flip $ uncurry insert
+insertFrom [] m = m
+insertFrom ((k, v) :: xs) m = insertFrom xs (insert k v m)
 
 export
 delete : String -> StringMap v -> StringMap v
@@ -246,7 +247,7 @@ delete k (M (S _) t) =
 
 export
 fromList : List (String, v) -> StringMap v
-fromList l = foldl (flip (uncurry insert)) empty l
+fromList xs = insertFrom xs empty
 
 export
 toList : StringMap v -> List (String, v)
@@ -264,15 +265,20 @@ implementation Functor StringMap where
   map _ Empty = Empty
   map f (M n t) = M _ (treeMap f t)
 
+mergeTree : (v -> v -> v) -> Tree n v -> StringMap v -> StringMap v
+mergeTree f (Leaf k v) acc =
+  case lookup k acc of
+    Nothing => insert k v acc
+    Just vx => insert k (f vx v) acc
+mergeTree f (Branch2 t1 _ t2) acc = mergeTree f t2 (mergeTree f t1 acc)
+mergeTree f (Branch3 t1 _ t2 _ t3) acc = mergeTree f t3 (mergeTree f t2 (mergeTree f t1 acc))
+
 ||| Merge two maps. When encountering duplicate keys, using a function to combine the values.
 ||| Uses the ordering of the first map given.
 mergeWith : (v -> v -> v) -> StringMap v -> StringMap v -> StringMap v
-mergeWith f x y = insertFrom inserted x where
-  inserted : List (Key, v)
-  inserted = do
-    (k, v) <- StringMap.toList y
-    let v' = (maybe id f $ lookup k x) v
-    pure (k, v')
+mergeWith _ Empty y = y
+mergeWith _ x Empty = x
+mergeWith f x (M _ y) = mergeTree f y x
 
 ||| Merge two maps using the Semigroup (and by extension, Monoid) operation.
 ||| Uses mergeWith internally, so the ordering of the left map is kept.

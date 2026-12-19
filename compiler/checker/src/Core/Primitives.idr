@@ -635,7 +635,7 @@ castTo WorldType = const Nothing
 
 export
 getOp : {0 arity : Nat} -> PrimFn arity ->
-        {vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+        {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
 getOp (Add ty) = binOp add
 getOp (Sub ty) = binOp sub
 getOp (Mul ty) = binOp mul
@@ -691,7 +691,7 @@ exactDouble _ = Nothing
 ||| hole it was applied to is solved.
 export
 coercionOp : {0 arity : Nat} -> PrimFn arity ->
-             {vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+             {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
 coercionOp BelieveMe = believeMe
 coercionOp _ = const Nothing
 
@@ -705,7 +705,7 @@ coercionOp _ = const Nothing
 ||| runs the program computes, so it stays applied.
 export
 sharedOp : {0 arity : Nat} -> PrimFn arity ->
-           {vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
+           {0 vars : Scope} -> Vect arity (NF vars) -> Maybe (NF vars)
 sharedOp (Add IntegerType) = binOp add
 sharedOp (Sub IntegerType) = binOp sub
 sharedOp (Mul IntegerType) = binOp mul

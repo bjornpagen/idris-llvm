@@ -85,6 +85,10 @@ export
 dispatchNameFor : Nat -> String
 dispatchNameFor cid = "__idris_apply_clos_" ++ show cid
 
+export
+narrowDispatchNameFor : Nat -> Nat -> String
+narrowDispatchNameFor cid sub = "__idris_apply_clos_" ++ show cid ++ "_" ++ show sub
+
 public export
 record LambdaSite where
   constructor MkLambdaSite

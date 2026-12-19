@@ -124,7 +124,9 @@ check_support() (
   symbols=$("$llvm_bin/llvm-nm" "$@" --extern-only --defined-only -j "$image") ||
     fail "cannot read $image; run: ./dev compiler"
   for entry in idris2_changeDir idris_rt_chez_jobs idris_rt_io_grant idris_rt_release \
-               idris_rt_reactor_start idris_rt_shard_admit; do
+               idris_rt_reactor_start idris_rt_shard_admit \
+               idris_rt_chez_kt128_init idris_rt_chez_kt128_update \
+               idris_rt_chez_kt128_finalize idris_rt_chez_kt128_oneshot; do
     printf '%s\n' "$symbols" | grep -Fxq "$prefix$entry" ||
       fail "$image does not export $entry; run: ./dev compiler"
   done

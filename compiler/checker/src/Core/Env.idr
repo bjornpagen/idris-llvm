@@ -110,7 +110,7 @@ getBinderTail p env = go [<] p env
 
 export
 getBinder : Weaken tm =>
-            {vars : _} -> {idx : Nat} ->
+            {0 vars : Scope} -> {idx : Nat} ->
             (0 p : IsVar x idx vars) -> Env tm vars -> Binder (tm vars)
 getBinder el env
     = let MkBinderTail same shift b _ = getBinderTail el env in
@@ -120,7 +120,7 @@ getBinder el env
 ||| reader's scope when it is read; nothing where another binder binds it.
 export
 letValueAt : Weaken tm =>
-             {vars : _} -> {idx : Nat} ->
+             {0 vars : Scope} -> {idx : Nat} ->
              (0 p : IsVar x idx vars) -> Env tm vars -> Maybe (Lazy (tm vars))
 letValueAt el env
     = case getBinderTail el env of
@@ -131,7 +131,7 @@ letValueAt el env
 -- For getBinderLoc, we are not reusing getBinder because there is no need to
 -- needlessly weaken stuff;
 export
-getBinderLoc : {vars : _} -> {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> FC
+getBinderLoc : {0 vars : Scope} -> {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> FC
 getBinderLoc {idx = Z}   First     (b :: _)   = binderLoc b
 getBinderLoc {idx = S k} (Later p) (_ :: env) = getBinderLoc p env
 
@@ -308,13 +308,16 @@ closed {vars = x :: _} (b :: env) (Keep th)
           (us ** (u, e, env')) = closed env thm in
           (x :: us ** (Keep u, Keep (chain l e), map (\t => thin t (chain r e)) b' :: env'))
 
+dummyBinder : {0 vars : Scope} -> Binder (Term vars)
+dummyBinder = PVar EmptyFC top Explicit (Erased EmptyFC Placeholder)
+
 -- Make a dummy environment, if we genuinely don't care about the values
 -- and types of the contents.
 -- We use this when building and comparing case trees.
 export
 mkEnv : FC -> (vs : Scope) -> Env Term vs
-mkEnv fc [] = []
-mkEnv fc (n :: ns) = PVar fc top Explicit (Erased fc Placeholder) :: mkEnv fc ns
+mkEnv _ [] = []
+mkEnv fc (_ :: ns) = dummyBinder :: mkEnv fc ns
 
 export
 allVars : {0 vars : _} -> Env Term vars -> List (Var vars)

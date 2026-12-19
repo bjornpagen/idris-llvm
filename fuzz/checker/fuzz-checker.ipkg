@@ -3,20 +3,18 @@
 package fuzz-checker
 version = 0.1.0
 
-brief = "Swarm-driven generative fuzzer for Core.FastKernel and Core.ParallelCheck"
+brief = "Swarm-driven generative fuzzer for Core.ParallelCheck"
 authors = "idris-llvm"
 license = "0BSD"
 
 depends = base, contrib, test, idris-test, idris-llvm-checker, idris-linear, idris-array
 
-prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/FastKernel/LevelNbE.idr && ../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/FastKernel/BytecodeEval.idr && ../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/ParallelCheck.idr"
+prebuild = "../../.toolchain/idris2/bin/idris2 --source-dir ../../compiler/checker/src --build-dir build -p idris-linear -p idris-array -c ../../compiler/checker/src/Core/ParallelCheck.idr"
 
 modules
   = FuzzChecker.AST
   , FuzzChecker.RefEval
   , FuzzChecker.Gen
-  , FuzzChecker.ArenaProp
-  , FuzzChecker.KernelProp
   , FuzzChecker.ParallelProp
   , HostMain
 

@@ -120,32 +120,32 @@ newEntryHashed h n ctxt
          -- An index a restored Defs hands out again is claimed afresh; a
          -- fresh one is one past the last.
          written ctxt idx (ClaimedFor n)
-         case branchDepth ctxt of
-              Z => case lookup n (overlayResolved ctxt) of
-                        Just _ =>
-                          pure (idx, { nextEntry := idx + 1,
-                                       resolvedAs $= insert n idx,
-                                       overlayResolved $= insert n idx,
-                                       possibles $= addPossible n idx
-                                     } ctxt)
-                        Nothing => do
-                          inserted <- coreLift (baseTryInsert ctxt.baseResolved h n idx ctxt.baseWatermark)
-                          if inserted
-                             then pure (idx, { nextEntry := idx + 1,
-                                               resolvedAs $= insert n idx,
-                                               baseWatermark := idx + 1,
-                                               possibles $= addPossible n idx
-                                             } ctxt)
-                             else pure (idx, { nextEntry := idx + 1,
-                                               resolvedAs $= insert n idx,
-                                               overlayResolved $= insert n idx,
-                                               possibles $= addPossible n idx
-                                             } ctxt)
-              S _ => pure (idx, { nextEntry := idx + 1,
-                                  resolvedAs $= insert n idx,
-                                  overlayResolved $= insert n idx,
-                                  possibles $= addPossible n idx
-                                } ctxt)
+         if branchDepth ctxt == 0
+            then case lookup n (overlayResolved ctxt) of
+                      Just _ =>
+                        pure (idx, { nextEntry := idx + 1,
+                                     resolvedAs $= insert n idx,
+                                     overlayResolved $= insert n idx,
+                                     possibles $= addPossible n idx
+                                   } ctxt)
+                      Nothing => do
+                        inserted <- coreLift (baseTryInsert ctxt.baseResolved h n idx ctxt.baseWatermark)
+                        if inserted
+                           then pure (idx, { nextEntry := idx + 1,
+                                             resolvedAs $= insert n idx,
+                                             baseWatermark := idx + 1,
+                                             possibles $= addPossible n idx
+                                           } ctxt)
+                           else pure (idx, { nextEntry := idx + 1,
+                                             resolvedAs $= insert n idx,
+                                             overlayResolved $= insert n idx,
+                                             possibles $= addPossible n idx
+                                           } ctxt)
+            else pure (idx, { nextEntry := idx + 1,
+                              resolvedAs $= insert n idx,
+                              overlayResolved $= insert n idx,
+                              possibles $= addPossible n idx
+                            } ctxt)
 
 newEntry : Name -> Context -> Core (Int, Context)
 newEntry n ctxt = newEntryHashed (hashName n) n ctxt
@@ -241,35 +241,40 @@ returnDef ReturnsReducing def
                     else Nothing
            _ => Nothing
 
--- Entry at a resolved index: when at top level (`branchDepth == Z`), staging
+-- Entry at a resolved index: when at top level (`branchDepth == 0`), staging
 -- is empty by construction so read `content` directly.
 entryById : Int -> Context -> Core (Maybe ContextEntry)
 entryById idx ctxt
-    = case branchDepth ctxt of
-           Z => entryAt ctxt idx
-           S _ => case lookup idx (staging ctxt) of
-                       Just entry => pure (Just entry)
-                       Nothing => entryAt ctxt idx
+    = if branchDepth ctxt == 0
+         then entryAt ctxt idx
+         else case lookup idx (staging ctxt) of
+                   Just entry => pure (Just entry)
+                   Nothing => entryAt ctxt idx
 
--- Fast-path lookup by resolved index: skips `staging` when `branchDepth == Z`,
--- avoids `(idx, entry)` tuple allocation, and avoids calling `decode` when
--- the slot is already `Decoded`.
+-- Fast-path lookup by resolved index with explicit `LookupScope`: skips
+-- `staging` when `branchDepth == 0`, avoids `(idx, entry)` tuple allocation,
+-- avoids calling `decode` when the slot is already `Decoded`, and lets
+-- callers override `lookupReturns` without copying `Context`/`Defs`.
 export
-lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
-lookupCtxtExactById idx ctxt
-    = case branchDepth ctxt of
-           Z => do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
-                     | _ => pure Nothing
-                   finish entry
-           S _ => case lookup idx (staging ctxt) of
-                       Just entry => finish entry
-                       Nothing => do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
-                                       | _ => pure Nothing
-                                     finish entry
+lookupCtxtExactByIdWith : LookupScope -> Int -> Context -> Core (Maybe GlobalDef)
+lookupCtxtExactByIdWith scope idx ctxt
+    = if branchDepth ctxt == 0
+         then do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
+                   | _ => pure Nothing
+                 finish entry
+         else case lookup idx (staging ctxt) of
+                   Just entry => finish entry
+                   Nothing => do Just (HoldsEntry entry) <- coreLift (Array.World.read (content ctxt) idx)
+                                   | _ => pure Nothing
+                                 finish entry
   where
     finish : ContextEntry -> Core (Maybe GlobalDef)
-    finish (Decoded def) = pure (returnDef (lookupReturns ctxt) def)
-    finish entry = pure (returnDef (lookupReturns ctxt) !(decode ctxt (KeepsDecodedAt idx) entry))
+    finish (Decoded def) = pure (returnDef scope def)
+    finish entry = pure (returnDef scope !(decode ctxt (KeepsDecodedAt idx) entry))
+
+export
+lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
+lookupCtxtExactById idx ctxt = lookupCtxtExactByIdWith (lookupReturns ctxt) idx ctxt
 
 -- A name's entry: the name is turned into its index once (`lookupNameIDM`),
 -- and the entry at the index is a staged one if there is one.
@@ -306,17 +311,17 @@ lookupCtxtExactI n ctxt
 -- reaches its imports, which may hold the name in turn; each namespace that
 -- encloses the name is walked at most once, so there are as many rounds as
 -- such namespaces, the first of them the name's own.
-lookupUnimported : Name -> Context -> Core (Maybe GlobalDef)
-lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
+lookupUnimportedWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
+lookupUnimportedWith scope n@(NS ns _) ctxt = rounds (allParents ns)
   where
     found : Unimported -> Core (Maybe GlobalDef)
     found u = case unimportedEntry n u of
       Nothing => pure Nothing
-      Just (Decoded def) => pure (returnDef (lookupReturns ctxt) def)
+      Just (Decoded def) => pure (returnDef scope def)
       Just entry =>
         do def <- decode ctxt KeepsCoded entry
            coreLift (modifyIORef ctxt.unimported (decodedUnimported n def))
-           pure (returnDef (lookupReturns ctxt) def)
+           pure (returnDef scope def)
 
     rounds : List Namespace -> Core (Maybe GlobalDef)
     rounds [] = found !(coreLift (readIORef ctxt.unimported))
@@ -330,15 +335,19 @@ lookupUnimported n@(NS ns _) ctxt = rounds (allParents ns)
              walked <- coreLift walk
              coreLift (modifyIORef ctxt.unimported (applyWalked walked))
              rounds more
-lookupUnimported _ _ = pure Nothing
+lookupUnimportedWith _ _ _ = pure Nothing
+
+export
+lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
+lookupCtxtExactWith scope (Resolved idx) ctxt = lookupCtxtExactByIdWith scope idx ctxt
+lookupCtxtExactWith scope n ctxt
+    = case !(lookupNameIDM n ctxt) of
+           Just idx => lookupCtxtExactByIdWith scope idx ctxt
+           Nothing => lookupUnimportedWith scope n ctxt
 
 export
 lookupCtxtExact : Name -> Context -> Core (Maybe GlobalDef)
-lookupCtxtExact (Resolved idx) ctxt = lookupCtxtExactById idx ctxt
-lookupCtxtExact n ctxt
-    = case !(lookupNameIDM n ctxt) of
-           Just idx => lookupCtxtExactById idx ctxt
-           Nothing => lookupUnimported n ctxt
+lookupCtxtExact n ctxt = lookupCtxtExactWith (lookupReturns ctxt) n ctxt
 
 ||| Check if the given name has been hidden by the `%hide` directive.
 export
@@ -408,29 +417,31 @@ unhideName : Name -> Context -> Context
 unhideName n ctxt = { hidden $= delete n } ctxt
 
 branchCtxt : Context -> Core Context
-branchCtxt ctxt = pure ({ branchDepth $= S } ctxt)
+branchCtxt ctxt = pure ({ branchDepth $= (+ 1) } ctxt)
 
 commitCtxt : Context -> Core Context
 commitCtxt ctxt
-    = case branchDepth ctxt of
-           Z => pure ctxt
-           S Z => -- add all the things from 'staging' to the real array,
-                  -- which has every staged index: each was made in the
-                  -- branch
-                  do traverse_ (\(idx, val) => setEntry ctxt idx val)
-                               (toList (staging ctxt))
-                     if NameMap.null (overlayResolved ctxt)
-                        then pure ({ staging := empty,
-                                     branchDepth := Z } ctxt)
-                        else do (wm', ov') <- coreLift (baseCommitOverlay ctxt.baseResolved
-                                                                          ctxt.baseWatermark
-                                                                          ctxt.nextEntry
-                                                                          ctxt.overlayResolved)
-                                pure ({ staging := empty,
-                                        branchDepth := Z,
-                                        baseWatermark := wm',
-                                        overlayResolved := ov' } ctxt)
-           S k => pure ({ branchDepth := k } ctxt)
+    = let d = branchDepth ctxt in
+      if d <= 0
+         then pure ctxt
+         else if d == 1
+                 then -- add all the things from 'staging' to the real array,
+                      -- which has every staged index: each was made in the
+                      -- branch
+                      do traverse_ (\(idx, val) => setEntry ctxt idx val)
+                                   (toList (staging ctxt))
+                         if NameMap.null (overlayResolved ctxt)
+                            then pure ({ staging := empty,
+                                         branchDepth := 0 } ctxt)
+                            else do (wm', ov') <- coreLift (baseCommitOverlay ctxt.baseResolved
+                                                                              ctxt.baseWatermark
+                                                                              ctxt.nextEntry
+                                                                              ctxt.overlayResolved)
+                                    pure ({ staging := empty,
+                                            branchDepth := 0,
+                                            baseWatermark := wm',
+                                            overlayResolved := ov' } ctxt)
+                 else pure ({ branchDepth := d - 1 } ctxt)
 
 ||| Produce a new global definition with a lot of default values
 ||| @fc   definition site
@@ -1775,7 +1786,7 @@ depth : {auto c : Ref Ctxt Defs} ->
       Core Nat
 depth
   = do defs <- get Ctxt
-       pure (branchDepth (gamma defs))
+       pure (cast (branchDepth (gamma defs)))
 
 -- Explicitly note that the name should be saved when writing out a .ttc
 export
@@ -1807,6 +1818,13 @@ lookupNameBy : (GlobalDef -> a) -> Name -> Context ->
 lookupNameBy fn n gam
   = do gdef <- lookupCtxtName n gam
        pure (map (\ (n, i, gd) => (n, i, fn gd)) gdef)
+
+export
+lookupDefExactWith : LookupScope -> Name -> Context -> Core (Maybe Def)
+lookupDefExactWith scope n gam
+  = do Just gdef <- lookupCtxtExactWith scope n gam
+            | Nothing => pure Nothing
+       pure (Just (definition gdef))
 
 export
 lookupDefExact : Name -> Context -> Core (Maybe Def)

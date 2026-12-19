@@ -7,8 +7,8 @@
 #             across [0..128] x [1..16], high shard counts up to 64, and near-UINT64_MAX limits.
 #   Attack 2: Four negative Idris 2 typecheck attacks against `ValidatedIndices`
 #             and `Linear.ST` (QTT linearity, private constructor, rank-2 skolem escape).
-#   Attack 3: Pure `--total` Idris `GateBreaker` testing 6 compiler/schedule/IR/wire gates
-#             (43 assertions across Megakernel, Legality, Arena/Perceus, and Wire).
+#   Attack 3: Pure `--total` Idris `GateBreaker` testing compiler/schedule/IR/wire gates
+#             (Legality, Arena/Perceus, and Wire).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

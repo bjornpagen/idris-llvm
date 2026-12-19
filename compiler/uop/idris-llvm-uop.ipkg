@@ -55,8 +55,6 @@ modules
   , UOp.Schedule.Test
   , UOp.Pass.STTables
   , UOp.Pass.STDbm
-  , UOp.Pass.STOctagon
-  , UOp.Pass.STOctagonTest
   , UOp.Pass.OptNotes
   , UOp.Pass.Layout
   , UOp.Pass.ProfileHints
@@ -88,6 +86,7 @@ modules
   , UOp.Pass.Dce
   , UOp.Pass.Rewrite
   , UOp.Pass.DivConst
+  , UOp.Pass.DivConstTest
   , UOp.Pass.Aegraph
   , UOp.Pass.AegraphTest
   , UOp.Pass.StrWriter
@@ -132,9 +131,6 @@ modules
   , UOp.Emit.LLVM.Shard
   , UOp.Emit.TimeTrace
   , UOp.Emit.Driver
-  , UOp.Emit.CpuMicrokernel
-  , UOp.Emit.Megakernel
-  , UOp.Emit.MegakernelTest
   , UOp.Emit.LLVM.Types
   , UOp.Emit.LLVM.Constants
   , UOp.Emit.LLVM.RcFast
@@ -169,7 +165,6 @@ modules
   , UOp.Emit.TPU.Mosaic
   , UOp.Emit.TPU.Kernels
   , UOp.Emit.TPU.Test
-  , UOp.Emit.CpuTpuKernelsTest
   , UOp.Examples
   , UOp.BoundsCheck
   , UOp.Main

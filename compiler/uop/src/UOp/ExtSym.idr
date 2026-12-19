@@ -124,8 +124,10 @@ data BuiltinSym
   | SymStrPutS | SymStrPutC | SymStrPutI | SymStrPutU | SymStrPutD | SymStrPutB
   | SymIoPipeOpen | SymIoPipeClose
   | SymIoGrant | SymIoJobs
+  -- 120..123: Native RFC 9861 KT128 (KangarooTwelve)
+  | SymKt128Init | SymKt128Update | SymKt128Finalize | SymKt128Oneshot
 
-||| Canonical 1-byte wire tag for every builtin symbol (`0..119`).
+||| Canonical 1-byte wire tag for every builtin symbol (`0..123`).
 public export
 symCode : BuiltinSym -> Bits8
 symCode SymIoPutStr                = 0
@@ -243,6 +245,10 @@ symCode SymIoPipeOpen              = 116
 symCode SymIoPipeClose             = 117
 symCode SymIoGrant                 = 118
 symCode SymIoJobs                  = 119
+symCode SymKt128Init               = 120
+symCode SymKt128Update             = 121
+symCode SymKt128Finalize           = 122
+symCode SymKt128Oneshot            = 123
 
 ||| Proof-carrying wire-code decoder ensuring every accepted byte re-encodes to itself.
 public export
@@ -362,6 +368,10 @@ decodeSym 116 = Just (Element SymIoPipeOpen Refl)
 decodeSym 117 = Just (Element SymIoPipeClose Refl)
 decodeSym 118 = Just (Element SymIoGrant Refl)
 decodeSym 119 = Just (Element SymIoJobs Refl)
+decodeSym 120 = Just (Element SymKt128Init Refl)
+decodeSym 121 = Just (Element SymKt128Update Refl)
+decodeSym 122 = Just (Element SymKt128Finalize Refl)
+decodeSym 123 = Just (Element SymKt128Oneshot Refl)
 decodeSym _   = Nothing
 
 ||| Decode a canonical 1-byte wire tag.
@@ -489,6 +499,10 @@ symCodeRoundtrip SymIoPipeOpen              = Refl
 symCodeRoundtrip SymIoPipeClose             = Refl
 symCodeRoundtrip SymIoGrant                 = Refl
 symCodeRoundtrip SymIoJobs                  = Refl
+symCodeRoundtrip SymKt128Init               = Refl
+symCodeRoundtrip SymKt128Update             = Refl
+symCodeRoundtrip SymKt128Finalize           = Refl
+symCodeRoundtrip SymKt128Oneshot            = Refl
 
 ||| Every accepted wire byte re-encodes to itself verbatim.
 public export
@@ -708,6 +722,10 @@ builtinExtSym SymStrPutI                 = MkExtSym "idris_rt_str_put_i_bld" (Fi
 builtinExtSym SymStrPutU                 = MkExtSym "idris_rt_str_put_u_bld" (FixedParams [ow TBuilder, br tu64]) TBuilder pureEff MemWrite True
 builtinExtSym SymStrPutD                 = MkExtSym "idris_rt_str_put_d_bld" (FixedParams [ow TBuilder, br TF64]) TBuilder pureEff MemWrite True
 builtinExtSym SymStrPutB                 = MkExtSym "idris_rt_str_put_b_bld" (FixedParams [ow TBuilder, br TBig]) TBuilder pureEff MemWrite True
+builtinExtSym SymKt128Init               = MkExtSym "idris_rt_kt128_init" (FixedParams [br TBuffer, br ti64]) TUnit effIO MemWrite False
+builtinExtSym SymKt128Update             = MkExtSym "idris_rt_kt128_update" (FixedParams [br TBuffer, br TBuffer, br ti64, br ti64]) TUnit effIO MemWrite False
+builtinExtSym SymKt128Finalize           = MkExtSym "idris_rt_kt128_finalize" (FixedParams [br TBuffer, br TBuffer]) TUnit effIO MemWrite False
+builtinExtSym SymKt128Oneshot            = MkExtSym "idris_rt_kt128_oneshot" (FixedParams [br TBuffer, br ti64, br ti64, br TBuffer, br ti64, br ti64, br TBuffer]) TUnit effIO MemWrite False
 
 public export
 symName : BuiltinSym -> String

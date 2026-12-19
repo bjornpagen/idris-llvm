@@ -155,11 +155,8 @@ finalizeOrigST st = do
     | _ => pure (Left ("lost a definition in @" ++ st.graph.fnName))
   compactFnGraphCheckedST (withGraphNodes nodes st.graph) st.rmNodes st.rmRgns (testBitST st.zeroCap)
 
-||| Pass the owned environment separately from the declared arguments.
-||| Forward every declared ownership mode unchanged.
-public export
-buildDispatcherST : ResolvedFamily -> ST s FnGraph
-buildDispatcherST fam = do
+buildDispatcherCoreST : Bool -> ResolvedFamily -> ST s FnGraph
+buildDispatcherCoreST exactSingle fam = do
   b <- newFnBuildST fam.dispatchName fam.sig.resTy
   clos <- emitArgST b (TSum fam.sumId, Owned)
   args <- mapListST (emitArgST b) fam.sig.argParams
@@ -182,24 +179,41 @@ buildDispatcherST fam = do
         crId <- emitCrashTermST b 0 CrashNoClauseMatched (MkLoc "" 0 0)
         addRootRegionST b 0 rootPs [] crId
         finishFnBuildST b 0
+      emitSwitch : List LambdaSite -> ST s FnGraph
+      emitSwitch sites = do
+        tagId <- emitTagST b 0 closP
+        arms <- mapListST (\site => do
+          armId <- allocRegionIdST b
+          (stmts, termId) <- emitArm armId site
+          pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) sites
+        defId <- allocRegionIdST b
+        miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
+        swId <- emitSwitchTermST b 0 tagId (map (\(key,r,_,_) => (key,r)) arms) defId
+        addRootRegionST b 0 rootPs [tagId] swId
+        forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
+        addChildRegionST b defId 0 RgnSwitchArm [] [] miss
+        finishFnBuildST b 0
   case fam.sites of
     [] => finishCrashRoot
-    -- Only the complete singleton layout has no alternative. A single
-    -- pending arm of a suspension follows the running and cached states.
-    [site@(MkLambdaSite _ _ _ 0 _ _ _ _)] => do
-      (stmts, termId) <- emitArm 0 site
-      addRootRegionST b 0 rootPs stmts termId
-      finishFnBuildST b 0
-    _ => do
-      tagId <- emitTagST b 0 closP
-      arms <- mapListST (\site => do
-        armId <- allocRegionIdST b
-        (stmts, termId) <- emitArm armId site
-        pure (cast {to=Integer} site.ctorId, armId, stmts, termId)) fam.sites
-      defId <- allocRegionIdST b
-      miss <- emitCrashTermST b defId CrashNoClauseMatched (MkLoc fam.dispatchName 0 0)
-      swId <- emitSwitchTermST b 0 tagId (map (\(key,r,_,_) => (key,r)) arms) defId
-      addRootRegionST b 0 rootPs [tagId] swId
-      forEachST arms (\(_, armId, stmts, termId) => addChildRegionST b armId 0 RgnSwitchArm [] stmts termId)
-      addChildRegionST b defId 0 RgnSwitchArm [] [] miss
-      finishFnBuildST b 0
+    -- A narrowed closure dispatcher with one reachable site has no runtime
+    -- alternative, whereas a suspension still shares its sum with Running/Cached.
+    [site] =>
+      if exactSingle || site.ctorId == 0
+        then do
+          (stmts, termId) <- emitArm 0 site
+          addRootRegionST b 0 rootPs stmts termId
+          finishFnBuildST b 0
+        else emitSwitch [site]
+    sites => emitSwitch sites
+
+||| Pass the owned environment separately from the declared arguments.
+||| Forward every declared ownership mode unchanged.
+public export
+buildDispatcherST : ResolvedFamily -> ST s FnGraph
+buildDispatcherST = buildDispatcherCoreST False
+
+||| Build a closure dispatcher whose site list is proven exhaustive for its
+||| callers, allowing any singleton site to project directly without a switch.
+public export
+buildClosureDispatcherST : ResolvedFamily -> ST s FnGraph
+buildClosureDispatcherST = buildDispatcherCoreST True

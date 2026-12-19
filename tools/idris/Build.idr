@@ -240,7 +240,7 @@ execute cfg WasmClient = do
 plan : Environment -> String -> Maybe (List Product)
 plan cfg target =
   let core = cfg.core
-      deps = ["typecomb","idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
+      deps = ["typecomb","idris-hash","idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
       local = map Install (["prelude","base"] ++ core ++ ["typecomb","idris-hash","idris-json"])
       hosted = core ++ deps ++ ["idris-json"]
       build = [Configure, Runtime, Seed hosted [Compiler]] ++ local in

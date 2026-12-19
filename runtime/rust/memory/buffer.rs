@@ -23,6 +23,10 @@ pub(crate) unsafe fn bytes(cell: *mut u8, offset: i64) -> *mut u8 {
     unsafe { cell.add(size_of::<Buffer>() + offset as usize) }
 }
 
+pub(crate) unsafe fn length(cell: *const u8) -> usize {
+    unsafe { (*cell.cast::<Buffer>()).length }
+}
+
 #[cfg(target_arch = "wasm64")]
 impl Buffer {
     // The call region has already reserved the complete header and tail.

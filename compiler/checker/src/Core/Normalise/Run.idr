@@ -134,7 +134,7 @@ record Table where
 ||| Idris's lookup, or a fixed table.
 public export
 data Source : Type where
-  Live : Source
+  Live : LookupScope -> Source
   Fixed : Table -> Source
 
 
@@ -152,7 +152,7 @@ Stack vars = List (FC, Closure vars)
 ||| is the closure the environment holds for it; any other term is closed
 ||| over the environment as it is.
 public export
-mkClosure : {vars : _} -> {0 ext : Scope} ->
+mkClosure : {0 free, vars, ext : Scope} ->
             (o : Outer free ext) -> Evaluation ->
             LocalEnv free vars -> Env Term free ->
             Term (vars ++ ext) -> Closure free
@@ -164,6 +164,38 @@ mkClosure o opts locs env tm@(Local _ _ idx _) = lookupOrClose idx locs
     lookupOrClose Z (ConsL x _) = x
     lookupOrClose (S i) (ConsL _ rest) = lookupOrClose i rest
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
+
+||| Close a binder's PiInfo over the local environment without allocating a
+||| higher-order `map` closure.
+public export
+closePi : {0 free, vars, ext : Scope} ->
+          (o : Outer free ext) -> Evaluation ->
+          LocalEnv free vars -> Env Term free ->
+          PiInfo (Term (vars ++ ext)) -> PiInfo (Closure free)
+closePi _ _ _ _ Implicit = Implicit
+closePi _ _ _ _ Explicit = Explicit
+closePi _ _ _ _ AutoImplicit = AutoImplicit
+closePi o opts locs env (DefImplicit t) = DefImplicit (mkClosure o opts locs env t)
+
+||| Close a binder's subterms over the local environment without allocating a
+||| higher-order `map` closure.
+public export
+closeBinder : {0 free, vars, ext : Scope} ->
+              (o : Outer free ext) -> Evaluation ->
+              LocalEnv free vars -> Env Term free ->
+              Binder (Term (vars ++ ext)) -> Binder (Closure free)
+closeBinder o opts locs env (Lam fc c p ty)
+    = Lam fc c (closePi o opts locs env p) (mkClosure o opts locs env ty)
+closeBinder o opts locs env (Let fc c val ty)
+    = Let fc c (mkClosure o opts locs env val) (mkClosure o opts locs env ty)
+closeBinder o opts locs env (Pi fc c p ty)
+    = Pi fc c (closePi o opts locs env p) (mkClosure o opts locs env ty)
+closeBinder o opts locs env (PVar fc c p ty)
+    = PVar fc c (closePi o opts locs env p) (mkClosure o opts locs env ty)
+closeBinder o opts locs env (PLet fc c val ty)
+    = PLet fc c (mkClosure o opts locs env val) (mkClosure o opts locs env ty)
+closeBinder o opts locs env (PVTy fc c ty)
+    = PVTy fc c (mkClosure o opts locs env ty)
 
 ||| The De Bruijn index in `free` of a variable at `idx` in `ext`.
 public export
@@ -187,9 +219,14 @@ outerVar (Tail shift same) p = rewrite sym same in weakenIsVar shift p
 ||| keeps the `let`; one that inlines for the totality check shares it.
 public export
 letHandling : Running -> LetHandling
-letHandling (RunsAll _) = PutsIn
-letHandling (RunsSome (ReducesOnly _) _) = Keeps
-letHandling (RunsSome InlinesForTotality _) = Shares
+letHandling RunsAllPrimitives = PutsIn
+letHandling RunsSharedPrimitives = PutsIn
+letHandling InlinesForTotalityEveryHole = Shares
+letHandling InlinesForTotalityRelevantHoles = Shares
+letHandling ReducesOnlyEveryHole = Keeps
+letHandling ReducesOnlyRelevantHoles = Keeps
+letHandling ReducesTypesEveryHole = Keeps
+letHandling ReducesTypesRelevantHoles = Keeps
 
 ||| A `let` an evaluation keeps bound in a value: as it is, or shared.
 public export
@@ -262,15 +299,13 @@ sharedClosure (MkNFClosure {}) = NotSharedClosure Refl
 sharedClosure (MkNatClosure {}) = NotSharedClosure Refl
 sharedClosure (MkReadClosure {}) = NotSharedClosure Refl
 
-||| Whether an evaluation's hole solving runs the solution of what a run
-||| asked about: an unknown's, every one, or one at a relevant quantity; a
-||| name's, never.
-public export
-solvesHole : HoleSolving -> Asked -> RigCount -> Bool
-solvesHole SolvesEveryHole (AnUnknown _) _ = True
-solvesHole SolvesRelevantHoles (AnUnknown _) rigd = not (isErased rigd)
-solvesHole _ (AName _) _ = False
-solvesHole _ (ALiteral _ _) _ = False
+solvesEveryHole : Asked -> Bool
+solvesEveryHole (AnUnknown _) = True
+solvesEveryHole _ = False
+
+solvesRelevantHole : Asked -> RigCount -> Bool
+solvesRelevantHole (AnUnknown _) rigd = not (isErased rigd)
+solvesRelevantHole _ _ = False
 
 ||| Whether an evaluation runs a pattern-matching definition it unfolds:
 ||| every one, or, running only some, one that always reduces, a hole's
@@ -280,22 +315,30 @@ solvesHole _ (ALiteral _ _) _ = False
 public export
 runsDefinition : Running -> (alwaysReduces : Bool) -> Asked ->
                  RigCount -> List DefFlag -> Bool
-runsDefinition (RunsAll _) _ _ _ _ = True
-runsDefinition (RunsSome inlining holes) always a rigd flags
-    = always
-      || solvesHole holes a rigd
-      || (case inlining of
-               InlinesForTotality => elem TCInline flags
-               ReducesOnly _ => False)
+runsDefinition RunsAllPrimitives _ _ _ _ = True
+runsDefinition RunsSharedPrimitives _ _ _ _ = True
+runsDefinition InlinesForTotalityEveryHole always a _ flags
+    = always || solvesEveryHole a || elem TCInline flags
+runsDefinition InlinesForTotalityRelevantHoles always a rigd flags
+    = always || solvesRelevantHole a rigd || elem TCInline flags
+runsDefinition ReducesOnlyEveryHole always a _ _
+    = always || solvesEveryHole a
+runsDefinition ReducesOnlyRelevantHoles always a rigd _
+    = always || solvesRelevantHole a rigd
+runsDefinition ReducesTypesEveryHole always a _ _
+    = always || solvesEveryHole a
+runsDefinition ReducesTypesRelevantHoles always a rigd _
+    = always || solvesRelevantHole a rigd
 
 ||| Whether an evaluation runs a pattern-matching entry of a fixed table it
 ||| unfolds: as `runsDefinition` decides of a definition, and, reducing
-||| types beside (`TypesBeside`), every one whose type computes a type, as
+||| types beside, every one whose type computes a type, as
 ||| the table decided (`Decoded.typeComputes`).
 public export
 runsEntry : Running -> TypeComputing -> (alwaysReduces : Bool) -> Asked ->
             RigCount -> List DefFlag -> Bool
-runsEntry (RunsSome (ReducesOnly TypesBeside) _) ComputesAType _ _ _ _ = True
+runsEntry ReducesTypesEveryHole ComputesAType _ _ _ _ = True
+runsEntry ReducesTypesRelevantHoles ComputesAType _ _ _ _ = True
 runsEntry running _ always a rigd flags = runsDefinition running always a rigd flags
 
 ||| Whether the definitions of a namespace a definition is in are ones the
@@ -509,7 +552,7 @@ concrete _ = False
 public export
 record Reached (t : Scoped) (free : Scope) where
   constructor MkReached
-  {leafVars : Scope}
+  {0 leafVars : Scope}
   locEnv : LocalEnv free leafVars
   leaf : t leafVars
 
@@ -542,25 +585,39 @@ outerWalked inner (StuckWith b locs) = StuckWith b (dropInner inner locs)
     dropInner (_ :: ns) (ConsL _ locs) = dropInner ns locs
     dropInner (_ :: _) EmptyL impossible
 
+||| Drop the two delay-case bindings (`ty`, `arg`) without allocating a list.
+public export
+outerWalked2 : Walked t free (a :: b :: more) -> Walked t free more
+outerWalked2 (AtLeaf r) = AtLeaf r
+outerWalked2 (StuckWith bl (ConsL _ (ConsL _ locs))) = StuckWith bl locs
+
 ||| A metavariable's arguments put under a stack, as the stack its
 ||| solution is applied to: under no stack, the arguments alone.
 public export
 metaStack : List (Closure free) -> Stack free -> Stack free
-metaStack args [] = map (EmptyFC,) args
-metaStack args stk = map (EmptyFC,) args ++ stk
+metaStack [] stk = stk
+metaStack (c :: cs) stk = (EmptyFC, c) :: metaStack cs stk
 
 ||| Close a metavariable's arguments over the locals. A temporary index up
 ||| to the deepest local argument lets all arguments share one traversal.
 ||| A local beyond the environment stays a term of the outer one.
 public export
-metaArgs : {vars : _} -> {0 ext : Scope} -> (o : Outer free ext) -> Evaluation ->
+metaArgs : {0 free, vars, ext : Scope} -> (o : Outer free ext) -> Evaluation ->
            LocalEnv free vars -> Env Term free -> List (Term (Scope.addInner ext vars)) -> List (Closure free)
-metaArgs o opts EmptyL env args = map (MkClosure o opts EmptyL env) args
+metaArgs o opts EmptyL env args = closeAll EmptyL args
+  where
+    closeAll : LocalEnv free Scope.empty -> List (Term (Scope.addInner ext Scope.empty)) -> List (Closure free)
+    closeAll _ [] = []
+    closeAll ls (t :: ts) = MkClosure o opts ls env t :: closeAll ls ts
 metaArgs o opts locs env [] = []
 metaArgs o opts locs env args = case reach Z args of
-  Z => map (MkClosure o opts locs env) args
+  Z => closePlain args
   depth => let near = nearest depth locs in closeArgs (length near) (fromList near) args
   where
+    closePlain : List (Term (Scope.addInner ext vars)) -> List (Closure free)
+    closePlain [] = []
+    closePlain (t :: ts) = MkClosure o opts locs env t :: closePlain ts
+
     reach : Nat -> List (Term (Scope.addInner ext vars)) -> Nat
     reach deepest [] = deepest
     reach deepest (Local _ _ i _ :: ts) = reach (max (S i) deepest) ts
@@ -586,9 +643,9 @@ metaArgs o opts locs env args = case reach Z args of
 public export
 tableOf : Evaluation -> TableKind
 tableOf ev = case ev.running of
-  RunsAll AllPrimitives => EveryPrimitive
-  RunsAll SharedPrimitives => SharedOnly
-  RunsSome _ _ => CoercionsOnly
+  RunsAllPrimitives => EveryPrimitive
+  RunsSharedPrimitives => SharedOnly
+  _ => CoercionsOnly
 
 ||| Whether two tables compute the same primitives.
 public export
@@ -605,7 +662,7 @@ sameTable EveryPrimitive SharedOnly = No (\case Refl impossible)
 
 ||| The table of primitives an evaluation computes by (`tableOf`).
 public export
-primitiveTable : Evaluation -> {0 arity : Nat} -> PrimFn arity -> {free : Scope} -> Vect arity (NF free) -> Maybe (NF free)
+primitiveTable : Evaluation -> {0 arity : Nat} -> PrimFn arity -> {0 free : Scope} -> Vect arity (NF free) -> Maybe (NF free)
 primitiveTable ev op = case tableOf ev of
   CoercionsOnly => coercionOp op
   SharedOnly => sharedOp op
@@ -700,7 +757,7 @@ data AltView : (free : Scope) -> (t : Scoped) -> (more : Scope) -> Type where
   ThroughDot : NF free -> AltView free t more
   Fields : (args' : List (Closure free)) -> (args : List Name) -> CaseTree' t (Scope.addInner more args) -> AltView free t more
   Subtree : CaseTree' t more -> AltView free t more
-  DelayParts : {tyn, argn : Name} -> (ty, arg : Closure free) -> CaseTree' t (tyn :: argn :: more) -> AltView free t more
+  DelayParts : {0 tyn, argn : Name} -> (ty, arg : Closure free) -> CaseTree' t (tyn :: argn :: more) -> AltView free t more
   Misses : AltView free t more
   Stuck : AltView free t more
 
@@ -730,15 +787,23 @@ fieldOf : Evaluation -> Env Term free -> Closure free -> Closure free
 fieldOf opts env (MkNatClosure m i) = MkNFClosure opts env (natValue EmptyFC m (i - 1))
 fieldOf opts env cl = cl
 
+conFields : Evaluation -> Env Term free -> List (FC, Closure free) -> List (Closure free)
+conFields _ _ [] = []
+conFields opts env ((_, c) :: cs) = fieldOf opts env c :: conFields opts env cs
+
+stackClosures : List (FC, Closure free) -> List (Closure free)
+stackClosures [] = []
+stackClosures ((_, c) :: cs) = c :: stackClosures cs
+
 ||| How an alternative meets a scrutinee's form (`AltView`), clause for
 ||| clause as the evaluator tries it.
 public export
 altView : Evaluation -> Env Term free -> NF free -> CaseAlt' t more -> AltView free t more
 altView opts env (NErased _ (Dotted tm)) alt = ThroughDot tm
 altView opts env (NDCon _ nm tag' arity args') (ConCase x tag args sc)
-    = if tag == tag' then Fields (map (fieldOf opts env . snd) args') args sc else Misses
+    = if tag == tag' then Fields (conFields opts env args') args sc else Misses
 altView opts env (NTCon _ nm arity args') (ConCase nm' tag args sc)
-    = if nm == nm' then Fields (map snd args') args sc else Misses
+    = if nm == nm' then Fields (stackClosures args') args sc else Misses
 altView opts env (NPrimVal _ c) (ConCase nm tag [] sc)
     = if map PrT (isConstantType (dropNS nm)) == Just c then Subtree sc else Misses
 altView opts env (NPrimVal _ c) (ConCase nm tag (_ :: _) sc) = Misses
@@ -836,14 +901,13 @@ data OuterLetRes : Scope -> Type where
 public export
 outerLetTail : Running -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) ->
                Env Term free -> OuterLetRes free
-outerLetTail (RunsAll _) mrig p env =
-  if fromMaybe True mrig
+outerLetTail r mrig p env =
+  if runsAll r && fromMaybe True mrig
      then case getBinderTail p env of
                MkBinderTail same shift (Let _ _ val _) _ =>
                  IsOuterLet (Tail shift same) val
                _ => NoOuterLet
      else NoOuterLet
-outerLetTail _ _ _ _ = NoOuterLet
 
 ||| Whether an evaluation normalises a type.
 public export
@@ -858,7 +922,7 @@ forTypes _ = False
 ||| checks, nothing is unfolded so.
 public export
 foldsImplementations : Source -> Evaluation -> NF free -> Bool
-foldsImplementations Live _ _ = False
+foldsImplementations (Live _) _ _ = False
 foldsImplementations (Fixed _) ev (NApp _ (NRef (StuckOn _) _) _) = forTypes ev.unfolding
 foldsImplementations (Fixed _) _ _ = False
 
@@ -873,7 +937,7 @@ data FoldsView : Source -> Evaluation -> NF free -> Type where
 ||| A scrutinee seen as `unfolded` dispatches on it (`FoldsView`).
 public export
 foldsView : (src : Source) -> (ev : Evaluation) -> (val : NF free) -> FoldsView src ev val
-foldsView Live ev val = Kept Refl
+foldsView (Live _) ev val = Kept Refl
 foldsView (Fixed tbl) ev (NApp fc (NRef (StuckOn b) n) args) with (ev.unfolding) proof u
   _ | ForTypes = Unfoldable u
   _ | ByVisibility = Kept (rewrite u in Refl)
@@ -930,7 +994,7 @@ reducingTable tbl = { find := shown } tbl
 ||| entries it shows of them (`reducingTable`).
 public export
 reducingSource : Source -> Source
-reducingSource Live = Live
+reducingSource (Live _) = Live ReturnsReducing
 reducingSource (Fixed tbl) = Fixed (reducingTable tbl)
 
 ||| The identifier of the read-back's binder names, made once: a nullary
@@ -978,7 +1042,7 @@ headLocal bound fc mrig p = headLocalAt (length bound) (hasLength bound) fc mrig
 ||| is two comparisons of integers. The binders are machine names
 ||| (`levelName`), so a name of another form is none of them.
 public export
-headRef : {free : Scope} -> Bounds bound -> FC -> NameType -> Name -> Term (bound ++ free)
+headRef : {0 free : Scope} -> Bounds bound -> FC -> NameType -> Name -> Term (bound ++ free)
 headRef None fc nt n = Ref fc nt n
 headRef bounds fc Bound n@(MN {}) = refsToLocals bounds (Ref fc Bound n)
 headRef bounds fc nt n = Ref fc nt n
@@ -1064,7 +1128,7 @@ headLocalQB (QGeneral depth hl _) fc mrig p = headLocalAt depth hl fc mrig p
 ||| `Kconv`/`Kx`/`Ktmp`) and computes De Bruijn index `minus depth (S off)`
 ||| directly with an erased `IsVar` witness.
 public export
-headRefQB : {free : Scope} -> QuoteBounds level bound -> FC -> NameType -> Name ->
+headRefQB : {0 free : Scope} -> QuoteBounds level bound -> FC -> NameType -> Name ->
             Term (bound ++ free)
 headRefQB (QLevels _ Z _) fc nt n = Ref fc nt n
 headRefQB (QLevels base depth hl) fc Bound n@(MN ident lvl) =
@@ -1417,7 +1481,7 @@ askedName (AnUnknown i) = Resolved i
 public export
 data Answer : Source -> Type where
   Literal : NaturalMaker -> Integer -> Answer src
-  WalksLive : List DefFlag -> (args : Scope) -> Body args -> Answer Live
+  WalksLive : List DefFlag -> (args : Scope) -> Body args -> Answer (Live scope)
   WalksEntry : (e : Decoded) -> DefTree (definition e.global) -> Answer (Fixed tbl)
   Computes : {arity : Nat} -> PrimFn arity -> Answer src
 
@@ -1527,13 +1591,13 @@ writtenStack ((fc, cl) :: stk) = (fc, appliedOf cl) :: writtenStack stk
 ||| where the evaluation runs it, and waits for one that does where it does
 ||| not; a primitive is computed; any other stays (`inertBlocker`).
 public export
-data DefDecides : Evaluation -> Asked -> RigCount -> Def -> List DefFlag -> Decided Live -> Type where
+data DefDecides : {0 scope : LookupScope} -> Evaluation -> Asked -> RigCount -> Def -> List DefFlag -> Decided (Live scope) -> Type where
   DWalks : (0 _ : runsDefinition ev.running (alwaysReduce info) a rigd flags = True) ->
-           DefDecides ev a rigd (PMDef info args body) flags (Answered (WalksLive flags args body))
+           DefDecides {scope} ev a rigd (PMDef info args body) flags (Answered (WalksLive flags args body))
   DNotRun : (0 _ : runsDefinition ev.running (alwaysReduce info) a rigd flags = False) ->
-            DefDecides ev a rigd (PMDef info args body) flags (Withheld (Waiting OfTheRun (OnRef a)))
-  DComputes : DefDecides ev a rigd (Builtin op) flags (Answered (Computes op))
-  DInert : (0 inert : notRunnable d = True) -> DefDecides ev a rigd d flags (Withheld (inertBlocker d inert a))
+            DefDecides {scope} ev a rigd (PMDef info args body) flags (Withheld (Waiting OfTheRun (OnRef a)))
+  DComputes : DefDecides {scope} ev a rigd (Builtin op) flags (Answered (Computes op))
+  DInert : (0 inert : notRunnable d = True) -> DefDecides {scope} ev a rigd d flags (Withheld (inertBlocker d inert a))
 
 ||| `entryDecision`: what a run decides of an entry of a fixed table it
 ||| unfolds, as `defDecision` does of the live context's definition: walked
@@ -1559,14 +1623,14 @@ data EntryDecides : (tbl : Table) -> Evaluation -> Asked -> Decoded -> Decided (
 public export
 data RefDecides : (src : Source) -> Defs -> Evaluation -> Asked -> Decided src -> Type where
   ||| The live context, which tells a run nothing of what it found.
-  DAbsent : RefDecides Live defs ev a (Withheld (Waiting OfTheRun (OnRef a)))
+  DAbsent : RefDecides (Live scope) defs ev a (Withheld (Waiting OfTheRun (OnRef a)))
   DLiveLiteral : {0 res : GlobalDef} -> (0 _ : literalMade a (flags res) (definition res) = Just (m, i)) ->
-                 RefDecides Live defs ev a (Answered (Literal m i))
+                 RefDecides (Live scope) defs ev a (Answered (Literal m i))
   DHidden : {0 res : GlobalDef} -> (0 _ : unfolds defs ev res = False) ->
-            RefDecides Live defs ev a (Withheld (Waiting OfTheRun (OnRef a)))
+            RefDecides (Live scope) defs ev a (Withheld (Waiting OfTheRun (OnRef a)))
   DUnfolds : {0 res : GlobalDef} -> (0 _ : unfolds defs ev res = True) ->
-             DefDecides ev a (multiplicity res) (definition res) (flags res) d ->
-             RefDecides Live defs ev a d
+             DefDecides {scope} ev a (multiplicity res) (definition res) (flags res) d ->
+             RefDecides (Live scope) defs ev a d
   ||| A fixed table: a name it holds nothing for waits for a reader whose
   ||| table holds it.
   DMissing : (0 _ : tbl.find (askedName a) = Nothing) -> RefDecides (Fixed tbl) defs ev a (Withheld (Waiting OfTheRun (OnRef a)))
@@ -1602,12 +1666,12 @@ supplied (S k) (S n) = case supplied k n of
 ||| as the reader finds it; a `let` or an as pattern kept; a table that
 ||| computes no other primitives.
 public export
-data Holds : Source -> Defs -> Evaluation -> {free : Scope} -> Blocker -> Stack free -> Blocker -> Type where
+data Holds : Source -> Defs -> Evaluation -> {0 free : Scope} -> Blocker -> Stack free -> Blocker -> Type where
   HRigid : Holds src defs ev Rigid stk Rigid
   HShort : (0 _ : LT (length stk) (S k)) -> Holds src defs ev (UnderApplied k) stk (UnderApplied (minus k (length stk)))
   HWithheld : RefDecides src defs (askedEvaluation ev a) w (Withheld b) ->
               Holds src defs ev (Waiting a (OnRef w)) stk (rebase a b)
-  HLetKept : (0 _ : (askedEvaluation ev a).running = RunsSome i h) ->
+  HLetKept : (0 _ : runsAll (askedEvaluation ev a).running = False) ->
              Holds src defs ev (Waiting a OnLocalLet) stk (Waiting a OnLocalLet)
   HAsKept : (0 _ : (askedEvaluation ev a).asPatterns = KeepsAs) ->
             Holds src defs ev (Waiting a OnAsPattern) stk (Waiting a OnAsPattern)
@@ -1619,17 +1683,17 @@ data Holds : Source -> Defs -> Evaluation -> {free : Scope} -> Blocker -> Stack 
 ||| `let` unfolded; an as pattern removed; another table. What nothing
 ||| moves is never lifted.
 public export
-data Lifts : Source -> Defs -> Evaluation -> {free : Scope} -> Blocker -> Stack free -> Type where
+data Lifts : Source -> Defs -> Evaluation -> {0 free : Scope} -> Blocker -> Stack free -> Type where
   LGiven : (0 _ : LTE (S k) (length stk)) -> Lifts src defs ev (UnderApplied k) stk
   LAnswered : RefDecides src defs (askedEvaluation ev a) w (Answered x) -> Lifts src defs ev (Waiting a (OnRef w)) stk
-  LLetUnfolds : (0 _ : (askedEvaluation ev a).running = RunsAll p) -> Lifts src defs ev (Waiting a OnLocalLet) stk
+  LLetUnfolds : (0 _ : runsAll (askedEvaluation ev a).running = True) -> Lifts src defs ev (Waiting a OnLocalLet) stk
   LAsRemoved : (0 _ : (askedEvaluation ev a).asPatterns = RemovesAs) -> Lifts src defs ev (Waiting a OnAsPattern) stk
   LTableOther : (0 _ : Not (tableOf (askedEvaluation ev a) = k)) -> Lifts src defs ev (Waiting a (OnPrimitives k)) stk
 
 ||| What a reader of a stopped run finds of its blocker: still holding,
 ||| and why as the reader asks it (`Holds`); or lifted (`Lifts`).
 public export
-data Reading : Source -> Defs -> Evaluation -> {free : Scope} -> Blocker -> Stack free -> Type where
+data Reading : Source -> Defs -> Evaluation -> {0 free : Scope} -> Blocker -> Stack free -> Type where
   StillHeld : (b' : Blocker) -> (0 _ : Holds src defs ev b stk b') -> Reading src defs ev b stk
   Released : (0 _ : Lifts src defs ev b stk) -> Reading src defs ev b stk
 
@@ -1641,7 +1705,7 @@ mutual
   ||| `eval`: a term in a local environment, applied to a stack, evaluated to
   ||| a value.
   public export
-  data Evaluates : Source -> Defs -> Evaluation -> {free, vars : Scope} -> {0 ext : Scope} ->
+  data Evaluates : Source -> Defs -> Evaluation -> {0 free, vars, ext : Scope} ->
                    (o : Outer free ext) -> Env Term free -> LocalEnv free vars ->
                    Term (vars ++ ext) -> Stack free -> NF free -> Type where
     ELocal : LocalRuns src defs ev o env fc mrig idx p stk locs v ->
@@ -1654,17 +1718,17 @@ mutual
            Evaluates src defs ev o env locs (Bind fc x (Lam lfc r p ty) sc) (thunk :: stk) v
     ELetKept : (0 _ : letHandling ev.running = Keeps) ->
                Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk
-                 (NBind fc x (map (mkClosure o ev locs env) (Let lfc r val ty)) (Evaluating o ev env locs sc stk))
+                 (NBind fc x (Let lfc r (mkClosure o ev locs env val) (mkClosure o ev locs env ty)) (Evaluating o ev env locs sc stk))
     ELetShared : (0 _ : letHandling ev.running = Shares) ->
                  Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk
-                   (NBind fc x (map (mkClosure o ev locs env) (Let lfc r val ty))
+                   (NBind fc x (Let lfc r (mkClosure o ev locs env val) (mkClosure o ev locs env ty))
                       (Sharing o ev env locs (mkClosure o ev locs env val) sc stk))
     ELetPutIn : (0 _ : letHandling ev.running = PutsIn) ->
                 Evaluates src defs ev o env (ConsL (mkClosure o ev locs env val) locs) sc stk v ->
                 Evaluates src defs ev o env locs (Bind fc x (Let lfc r val ty) sc) stk v
     EBinder : Floating b stk ->
               Evaluates src defs ev o env locs (Bind fc x b sc) stk
-                (NBind fc x (map (mkClosure o ev locs env) b) (Evaluating o ev env locs sc stk))
+                (NBind fc x (closeBinder o ev locs env b) (Evaluating o ev env locs sc stk))
     EApp : Evaluates src defs ev o env locs f ((fc, mkClosure o ev locs env a) :: stk) v ->
            Evaluates src defs ev o env locs (App fc f a) stk v
     EAsRemoved : (0 _ : ev.asPatterns = RemovesAs) -> Evaluates src defs ev o env locs t stk v ->
@@ -1690,7 +1754,7 @@ mutual
 
   ||| `applyToStack`: a value applied to a stack.
   public export
-  data Applies : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> NF free -> Stack free -> NF free -> Type where
+  data Applies : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> NF free -> Stack free -> NF free -> Type where
     ALam : ScopeRuns src defs sc (snd arg) v' -> Applies src defs ev env v' stk v ->
            Applies src defs ev env (NBind fc x (Lam lfc r p ty) sc) (arg :: stk) v
     ALetKept : (0 _ : KeptLet (letHandling ev.running)) ->
@@ -1735,7 +1799,7 @@ mutual
 
   ||| `applyScope`: a binder's scope applied to the argument it binds.
   public export
-  data ScopeRuns : Source -> Defs -> {free : Scope} -> ScopeClosure free -> Closure free -> NF free -> Type where
+  data ScopeRuns : Source -> Defs -> {0 free : Scope} -> ScopeClosure free -> Closure free -> NF free -> Type where
     SEvaluating : Evaluates src defs opts o env (ConsL arg locs) sc stk v ->
                   ScopeRuns src defs (Evaluating o opts env locs sc stk) arg v
     SApplied : ScopeRuns src defs sc arg v' -> Applies src defs' opts env v' stk v ->
@@ -1745,7 +1809,7 @@ mutual
 
   ||| `evalClosure`: a closure evaluated, applied to nothing.
   public export
-  data ClosureRuns : Source -> Defs -> {free : Scope} -> Closure free -> NF free -> Type where
+  data ClosureRuns : Source -> Defs -> {0 free : Scope} -> Closure free -> NF free -> Type where
     CTerm : Evaluates src defs opts o env locs tm [] v -> ClosureRuns src defs (MkClosure o opts locs env tm) v
     CValue : Applies src defs opts env nf [] v -> ClosureRuns src defs (MkNFClosure opts env nf) v
     CNatural : ClosureRuns src defs (MkNatClosure m i) (natValue EmptyFC m (i - 1))
@@ -1756,7 +1820,7 @@ mutual
   ||| own evaluation, a value at the run's; what a run read, as what was
   ||| applied there would be (`slotAsked`).
   public export
-  data LocClosureRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Stack free -> Closure free -> NF free -> Type where
+  data LocClosureRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Stack free -> Closure free -> NF free -> Type where
     LCTerm : Evaluates src defs opts o env' locs' tm stk v -> LocClosureRuns src defs ev stk (MkClosure o opts locs' env' tm) v
     LCValue : Applies src defs ev env' nf stk v -> LocClosureRuns src defs ev stk (MkNFClosure opts env' nf) v
     LCNatural : LocClosureRuns src defs ev stk (MkNatClosure m i) (natValueOn EmptyFC m (i - 1) stk)
@@ -1766,7 +1830,7 @@ mutual
 
   ||| `evalLocal`: a local applied to a stack.
   public export
-  data LocalRuns : Source -> Defs -> Evaluation -> {free, vars : Scope} -> {0 ext : Scope} ->
+  data LocalRuns : Source -> Defs -> Evaluation -> {0 free, vars, ext : Scope} ->
                    (o : Outer free ext) -> Env Term free -> FC -> Maybe Bool ->
                    (idx : Nat) -> (0 _ : IsVar nm idx (vars ++ ext)) -> Stack free -> LocalEnv free vars -> NF free -> Type where
     LOuterLet : (0 _ : outerLetTail ev.running mrig (outerVar o p) env = IsOuterLet o' val) ->
@@ -1781,7 +1845,7 @@ mutual
   ||| `evalMeta`: a metavariable applied to its scope and to a stack, run as
   ||| the reference to its entry its solution is at.
   public export
-  data MetaRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> FC -> Name -> Int ->
+  data MetaRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> FC -> Name -> Int ->
                   List (Closure free) -> Stack free -> NF free -> Type where
     MRef : FuncRuns src defs ev env (UnknownStays fc m i margs stk) (metaStack margs stk) v ->
            MetaRuns src defs ev env fc m i margs stk v
@@ -1790,7 +1854,7 @@ mutual
   ||| constructor's or a type constructor's is its value; a bound name stays
   ||| applied; a function's runs as it decides (`FuncRuns`).
   public export
-  data RefRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> FC ->
+  data RefRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> FC ->
                  NameType -> Name -> Stack free -> NF free -> Type where
     RCon : RefRuns src defs ev env fc (DataCon tag arity) n stk (NDCon fc n tag arity stk)
     RFamily : RefRuns src defs ev env fc (TyCon arity) n stk (ntCon fc n arity stk)
@@ -1801,7 +1865,7 @@ mutual
   ||| applied to a stack: what the run decides of it (`RefDecides`), then
   ||| what it does by that.
   public export
-  data FuncRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> Stays free -> Stack free -> NF free -> Type where
+  data FuncRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> Stays free -> Stack free -> NF free -> Type where
     FDecided : RefDecides src defs ev (askedOf s stk) d -> DecisionRuns src defs ev env s stk d v ->
                FuncRuns src defs ev env s stk v
 
@@ -1810,12 +1874,12 @@ mutual
   ||| definition, as the live context holds it or as a fixed table decoded
   ||| it; or computes the primitive.
   public export
-  data DecisionRuns : (src : Source) -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> Stays free -> Stack free ->
+  data DecisionRuns : (src : Source) -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> Stays free -> Stack free ->
                       Decided src -> NF free -> Type where
     RWithheld : DecisionRuns src defs ev env s stk (Withheld b) (stuckValue s b stk)
     RLiteral : DecisionRuns src defs ev env s stk (Answered (Literal m i)) (natValue (staysFC s) m i)
-    RWalks : DefRuns defs ev env s flags args body stk v ->
-             DecisionRuns Live defs ev env s stk (Answered (WalksLive flags args body)) v
+    RWalks : DefRuns scope defs ev env s flags args body stk v ->
+             DecisionRuns (Live scope) defs ev env s stk (Answered (WalksLive flags args body)) v
     REntry : EntryRuns tbl defs ev env s e tf stk v ->
              DecisionRuns (Fixed tbl) defs ev env s stk (Answered (WalksEntry e tf)) v
     RComputes : OpRuns src defs ev env s (primitiveTable ev op) stk v ->
@@ -1828,24 +1892,24 @@ mutual
   ||| body gives it, to a leaf, which is evaluated, or to a stop, where it
   ||| stays over its arguments as the walk left them (`respine`).
   public export
-  data DefRuns : Defs -> Evaluation -> {free : Scope} -> Env Term free -> Stays free ->
+  data DefRuns : LookupScope -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> Stays free ->
                  List DefFlag -> (args : Scope) -> Body args -> Stack free -> NF free -> Type where
-    DNatural : NaturalTry Live defs ev env (staysFC s) (staysName s) flags stk (Left v) ->
-               DefRuns defs ev env s flags args body stk v
-    DUnderApplied : NaturalTry Live defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
+    DNatural : NaturalTry (Live scope) defs ev env (staysFC s) (staysName s) flags stk (Left v) ->
+               DefRuns scope defs ev env s flags args body stk v
+    DUnderApplied : NaturalTry (Live scope) defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
                     (0 _ : argsFromStack args begun = ShortBy more) ->
-                    DefRuns defs ev env s flags args body stk (stuckValue s (UnderApplied more) begun)
+                    DefRuns scope defs ev env s flags args body stk (stuckValue s (UnderApplied more) begun)
     DLeaf : {0 t : Scoped} -> {0 tree : CaseTree' t args} -> {0 leaf : t leafVars} ->
-            NaturalTry Live defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
+            NaturalTry (Live scope) defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
             (0 _ : argsFromStack args begun = AllGiven fcs locs rest) ->
-            TreeRuns Live defs ev env locs ev (staysFC s) rest tree (AtLeaf (MkReached newLoc leaf)) ->
-            Evaluates Live defs ev Leaf env newLoc tm rest v ->
-            DefRuns defs ev env s flags args body stk v
+            TreeRuns (Live scope) defs ev env locs ev (staysFC s) rest tree (AtLeaf (MkReached newLoc leaf)) ->
+            Evaluates (Live scope) defs ev Leaf env newLoc tm rest v ->
+            DefRuns scope defs ev env s flags args body stk v
     DStuckTree : {0 t : Scoped} -> {0 tree : CaseTree' t args} ->
-                 NaturalTry Live defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
+                 NaturalTry (Live scope) defs ev env (staysFC s) (staysName s) flags stk (Right begun) ->
                  (0 _ : argsFromStack args begun = AllGiven fcs locs rest) ->
-                 TreeRuns Live defs ev env locs ev (staysFC s) rest tree (StuckWith b locs') ->
-                 DefRuns defs ev env s flags args body stk (stuckValue s b (respine fcs locs' rest))
+                 TreeRuns (Live scope) defs ev env locs ev (staysFC s) rest tree (StuckWith b locs') ->
+                 DefRuns scope defs ev env s flags args body stk (stuckValue s b (respine fcs locs' rest))
 
   ||| `entryRun`: an entry of a fixed table the run walks, applied to a
   ||| stack, as `defRun` walks the live context's: its case tree the one
@@ -1853,7 +1917,7 @@ mutual
   ||| eta-expansion where a type's normalisation reads it so
   ||| (`underApplied`).
   public export
-  data EntryRuns : (tbl : Table) -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> Stays free ->
+  data EntryRuns : (tbl : Table) -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> Stays free ->
                    (e : Decoded) -> DefTree (definition e.global) -> Stack free -> NF free -> Type where
     ENatural : NaturalTry (Fixed tbl) defs ev env (staysFC s) (staysName s) (flags e.global) stk (Left v) ->
                EntryRuns tbl defs ev env s e tf stk v
@@ -1879,7 +1943,7 @@ mutual
   ||| scrutinises held with what it read (`updateLocal`), to a leaf or to a
   ||| stop.
   public export
-  data TreeRuns : Source -> Defs -> Evaluation -> {free, args : Scope} -> {t : Scoped} -> Env Term free ->
+  data TreeRuns : Source -> Defs -> Evaluation -> {0 free, args : Scope} -> {0 t : Scoped} -> Env Term free ->
                   LocalEnv free args -> Evaluation -> FC -> Stack free -> CaseTree' t args -> Walked t free args -> Type where
     TCase : {0 t : Scoped} -> {0 name : Name} -> {0 idx : Nat} -> {0 x : IsVar name idx args} -> {0 ty : t args} ->
             {0 alts : List (CaseAlt' t args)} -> {0 res : Walked t free args} ->
@@ -1897,7 +1961,7 @@ mutual
   ||| them in order; where none does, the value's form is one no
   ||| alternative takes, and the walk stops on what nothing moves.
   public export
-  data AltsRun : Source -> Defs -> Evaluation -> {free, more : Scope} -> {t : Scoped} -> Env Term free -> AskedOf ->
+  data AltsRun : Source -> Defs -> Evaluation -> {0 free, more : Scope} -> {0 t : Scoped} -> Env Term free -> AskedOf ->
                  LocalEnv free more -> Evaluation -> FC -> Stack free -> NF free -> List (CaseAlt' t more) ->
                  Walked t free more -> Type where
     NoneLeft : AltsRun src defs ev env asked loc opts fc stk val [] (StuckWith Rigid loc)
@@ -1912,7 +1976,7 @@ mutual
   ||| scrutinee was read at (`asked`); fields of another arity stop it on
   ||| what nothing moves.
   public export
-  data AltRuns : Source -> Defs -> Evaluation -> {free, more : Scope} -> {t : Scoped} -> Env Term free -> AskedOf ->
+  data AltRuns : Source -> Defs -> Evaluation -> {0 free, more : Scope} -> {0 t : Scoped} -> Env Term free -> AskedOf ->
                  LocalEnv free more -> Evaluation -> FC -> Stack free -> NF free -> CaseAlt' t more ->
                  AltOutcome t free more -> Type where
     ViaDot : (0 _ : altView opts env val alt = ThroughDot tm) -> OpenedRuns src defs ev tm tm' ->
@@ -1929,7 +1993,7 @@ mutual
                  AltRuns src defs ev env asked loc opts fc stk val alt (Matched w)
     ViaDelay : (0 _ : altView opts env val alt = DelayParts ty arg sc) ->
                TreeRuns src defs ev env (ConsL ty (ConsL arg loc)) opts fc stk sc w ->
-               AltRuns src defs ev env asked loc opts fc stk val alt (Matched (outerWalked [_, _] w))
+               AltRuns src defs ev env asked loc opts fc stk val alt (Matched (outerWalked2 w))
     ViaMiss : (0 _ : altView opts env val alt = Misses) -> AltRuns src defs ev env asked loc opts fc stk val alt Missed
     ViaStuck : (0 _ : altView opts env val alt = Stuck) ->
                AltRuns src defs ev env asked loc opts fc stk val alt (Matched (StuckWith (rebase asked (blockerOf env val)) loc))
@@ -1938,7 +2002,7 @@ mutual
   ||| opened to its scope, read with the `let`'s value, as the value put in
   ||| would have been read.
   public export
-  data OpenedRuns : Source -> Defs -> Evaluation -> {free : Scope} -> NF free -> NF free -> Type where
+  data OpenedRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> NF free -> NF free -> Type where
     OAsItIs : (0 _ : sharedLet ev val = False) -> OpenedRuns src defs ev val val
     OShared : (0 _ : letHandling ev.running = Shares) -> ScopeRuns src defs sc val v' -> OpenedRuns src defs ev v' v ->
               OpenedRuns src defs ev (NBind fc x (Let lfc r val ty) sc) v
@@ -1947,7 +2011,7 @@ mutual
   ||| type's normalisation over a fixed table keeps folded, unfolded where a
   ||| match takes it apart, as the table holds it.
   public export
-  data UnfoldedRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> NF free -> NF free -> Type where
+  data UnfoldedRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> NF free -> NF free -> Type where
     UAsItIs : (0 _ : foldsImplementations src ev val = False) -> UnfoldedRuns src defs ev env val val
     UFixedStays : (0 _ : ev.unfolding = ForTypes) -> (0 _ : implementationIn tbl n = Nothing) ->
                   UnfoldedRuns (Fixed tbl) defs ev env (NApp fc (NRef (StuckOn b) n) args) (NApp fc (NRef (StuckOn b) n) args)
@@ -1962,7 +2026,7 @@ mutual
   ||| table computes it, and otherwise it stays over them as read
   ||| (`operationBlocker`).
   public export
-  data OpRuns : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> Stays free -> {arity : Nat} ->
+  data OpRuns : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> Stays free -> {0 arity : Nat} ->
                 (Vect arity (NF free) -> Maybe (NF free)) -> Stack free -> NF free -> Type where
     OShort : (0 _ : takeLocated arity stk = ShortOf more) ->
              OpRuns src defs ev env s fn stk (stuckValue s (UnderApplied more) stk)
@@ -1987,7 +2051,7 @@ mutual
   ||| left them (`operandsStack`). Any other definition's walk starts from
   ||| the stack as it is.
   public export
-  data NaturalTry : Source -> Defs -> Evaluation -> {free : Scope} -> Env Term free -> FC -> Name -> List DefFlag ->
+  data NaturalTry : Source -> Defs -> Evaluation -> {0 free : Scope} -> Env Term free -> FC -> Name -> List DefFlag ->
                     Stack free -> Either (NF free) (Stack free) -> Type where
     NoOperation : (0 _ : naturalOf flags = Nothing) -> NaturalTry src defs ev env fc n flags stk (Right stk)
     NotExactly : (0 _ : naturalOf flags = Just (op ** c)) -> (0 _ : operandsOf op stk = Nothing) ->
@@ -2007,7 +2071,7 @@ mutual
   ||| as far as the first whose value is not what it reads
   ||| (`operandValue`), the operands after that one not evaluated.
   public export
-  data OperandsRun : Source -> Defs -> Evaluation -> (k : OperandKind) -> {free : Scope} -> Vect n (Closure free) -> OperandsRead k n free -> Type where
+  data OperandsRun : Source -> Defs -> Evaluation -> (k : OperandKind) -> {0 free : Scope} -> Vect n (Closure free) -> OperandsRead k n free -> Type where
     ReadDone : OperandsRun src defs ev k [] (AllRead [] [])
     ReadNext : ClosureRuns src defs c v0 -> OpenedRuns src defs ev v0 v -> (0 _ : operandValue k v = Just o) ->
                OperandsRun src defs ev k cs r ->
@@ -2017,7 +2081,7 @@ mutual
 
   ||| Each closure of a vector evaluated, in order.
   public export
-  data ArgsRun : Source -> Defs -> Evaluation -> {free : Scope} -> Vect n (Closure free) -> Vect n (NF free) -> Type where
+  data ArgsRun : Source -> Defs -> Evaluation -> {0 free : Scope} -> Vect n (Closure free) -> Vect n (NF free) -> Type where
     ArgsDone : ArgsRun src defs ev [] []
     ArgsNext : ClosureRuns src defs c v0 -> OpenedRuns src defs ev v0 v -> ArgsRun src defs ev cs vs ->
                ArgsRun src defs ev (c :: cs) (v :: vs)
@@ -2028,11 +2092,11 @@ mutual
 ------------------------------------------------------------------------------
 
 mutual
-  ||| `quoteGenNF`: a value read back to a term, in a mode (`ReadMode`),
+  ||| `quoteNF`: a value read back to a term, in a mode (`ReadMode`),
   ||| under the binders the read-back has crossed (`Bounds`), the next of
   ||| which binds at `level`.
   public export
-  data ReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data ReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                    Bounds bound -> Env Term free -> NF free -> Term (bound ++ free) -> Type where
     QBind : ScopeRuns src defs sc (MkClosure Whole Core.Value.defaultOpts LocalEnv.empty env (Ref fc Bound (levelName level))) scNF ->
             ReadsBack src defs mode (level + 1) (Add n (levelName level) bounds) env scNF sc' ->
@@ -2044,7 +2108,7 @@ mutual
            ReadsBack src defs mode level bounds env (NApp fc f args) (applyStackWithFC f' args')
     QAppUnreduced : HeadReadsBack src defs mode level bounds env fc f f' ->
                     (0 _ : argsUnreduced mode f = True) ->
-                    ArgsReadBackFC (reducingSource src) (clearDefs defs) (argsMode mode) level bounds env (writtenStack args) args' ->
+                    ArgsReadBackFC (reducingSource src) defs (argsMode mode) level bounds env (writtenStack args) args' ->
                     ReadsBack src defs mode level bounds env (NApp fc f args) (applyStackWithFC f' args')
     QDCon : (0 _ : literalIn mode args = Nothing) -> ArgsReadBackFC src defs mode level bounds env args args' ->
             ReadsBack src defs mode level bounds env (NDCon fc n t ar args) (applyStackWithFC (Ref fc (DataCon t ar) n) args')
@@ -2073,7 +2137,7 @@ mutual
 
   ||| `quoteHead`: an application's head read back.
   public export
-  data HeadReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data HeadReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                        Bounds bound -> Env Term free -> FC -> NHead free -> Term (bound ++ free) -> Type where
     HLocal : {0 qb : QuoteBounds level bound} ->
              HeadReadsBack src defs mode level bounds env fc (NLocal mrig idx p) (headLocalQB qb fc mrig p)
@@ -2084,7 +2148,7 @@ mutual
 
   ||| `quoteArg`: a closure evaluated and its value read back.
   public export
-  data ArgReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data ArgReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                       Bounds bound -> Env Term free -> Closure free -> Term (bound ++ free) -> Type where
     QArg : (0 _ : isShared a = False) -> ClosureRuns src defs a v -> ReadsBack src defs mode level bounds env v t ->
            ArgReadsBack src defs mode level bounds env a t
@@ -2093,7 +2157,7 @@ mutual
 
   ||| `quoteArgs`: closures read back, in order.
   public export
-  data ArgsReadBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data ArgsReadBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                       Bounds bound -> Env Term free -> List (Closure free) -> List (Term (bound ++ free)) -> Type where
     QArgsNil : ArgsReadBack src defs mode level bounds env [] []
     QArgsCons : ArgReadsBack src defs mode level bounds env a t -> ArgsReadBack src defs mode level bounds env as ts ->
@@ -2102,7 +2166,7 @@ mutual
   ||| `quoteArgsWithFC`: an application's arguments read back, in order,
   ||| each with the location of its application.
   public export
-  data ArgsReadBackFC : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data ArgsReadBackFC : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                         Bounds bound -> Env Term free -> List (FC, Closure free) -> List (FC, Term (bound ++ free)) -> Type where
     QArgsFCNil : ArgsReadBackFC src defs mode level bounds env [] []
     QArgsFCCons : ArgReadsBack src defs mode level bounds env a t -> ArgsReadBackFC src defs mode level bounds env as ts ->
@@ -2110,7 +2174,7 @@ mutual
 
   ||| `quotePi`: how a binder's argument is given, read back.
   public export
-  data PiReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data PiReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                      Bounds bound -> Env Term free -> PiInfo (Closure free) -> PiInfo (Term (bound ++ free)) -> Type where
     QExplicit : PiReadsBack src defs mode level bounds env Explicit Explicit
     QImplicit : PiReadsBack src defs mode level bounds env Implicit Implicit
@@ -2120,7 +2184,7 @@ mutual
 
   ||| `quoteBinder`: a binder's parts read back.
   public export
-  data BinderReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {bound, free : Scope} ->
+  data BinderReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                          Bounds bound -> Env Term free -> Binder (Closure free) -> Binder (Term (bound ++ free)) -> Type where
     QLam : ArgReadsBack src defs mode level bounds env ty ty' -> PiReadsBack src defs mode level bounds env p p' ->
            BinderReadsBack src defs mode level bounds env (Lam fc r p ty) (Lam fc r p' ty')

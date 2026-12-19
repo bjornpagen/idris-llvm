@@ -179,9 +179,19 @@ record FnScope where
   inUserCode  : Bool
   inDecEqCore : Bool
   userCallFc  : Maybe FC
+  diagCallFc  : Maybe FC
   inCovering  : Bool
   curFnTy     : Maybe ClosedTerm
   curFnArity  : Nat
+
+||| Call-site origin split into runtime crash attribution (only carried when the
+||| specialization key fixes that site) and enclosing user site for diagnostics.
+public export
+record CallOrigin where
+  constructor MkCallOrigin
+  inUser  : Bool
+  crashFc : Maybe FC
+  diagFc  : Maybe FC
 
 -- Derive forwarding only from a complete, sealed, single-entry body.
 -- The only executable operands are the action and (in sequence) its
@@ -483,16 +493,19 @@ isFromEqEscape fullN = case nameNS fullN of [b, a] => a.text == "Decidable" && b
     go (UN (Basic i)) = i.text == "primitiveEq" || i.text == "primitiveNotEq"; go _ = False
 
 export
-sourceAt : LowerState -> FC -> GlobalDef -> (Bool, Maybe FC)
+sourceAt : LowerState -> FC -> GlobalDef -> CallOrigin
 sourceAt st fc def =
-  let user = isUserFC st.userMods def.location in
-  (user, if user then Nothing else if isUserFC st.userMods fc then Just fc else st.activeFn.userCallFc)
+  let user = isUserFC st.userMods def.location
+      userCall = isUserFC st.userMods fc
+      crash = if user then Nothing else if userCall then Just fc else st.activeFn.userCallFc
+      diag  = if user then Nothing else if userCall then Just fc else maybe st.activeFn.diagCallFc Just st.activeFn.userCallFc
+  in MkCallOrigin user crash diag
 
 export
-functionScope : Name -> GlobalDef -> (Bool, Maybe FC) -> ClosedTerm -> Nat -> FnScope
-functionScope n def (user, call) ty arity =
+functionScope : Name -> GlobalDef -> CallOrigin -> ClosedTerm -> Nat -> FnScope
+functionScope n def origin ty arity =
   let coveringFn = case def.totality.isCovering of IsCovering => True; _ => False
-  in MkFnScope user (isDecEqCoreNS n) call coveringFn (Just ty) arity
+  in MkFnScope origin.inUser (isDecEqCoreNS n) origin.crashFc origin.diagFc coveringFn (Just ty) arity
 
 public export total
 pickCallFc : LowerState -> FC -> FC -> FC

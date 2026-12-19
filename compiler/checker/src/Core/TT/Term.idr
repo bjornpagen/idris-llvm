@@ -14,6 +14,7 @@ import Core.TT.Var
 import Data.DPair
 import Data.List
 import Data.List.HasLength
+import Data.Maybe
 import Data.Nat
 
 import Libraries.Data.List.SizeOf
@@ -547,56 +548,112 @@ Eq (Term vars) where
 -- Scope checking
 
 -- A bound reference to a name of `vars` becomes the local of that name,
--- past the binders of the term it is under (`inner`). A term names its own
--- binders by locals, so a bound reference is always to the scope around
--- it: a binder of the term that has the same name does not take it. Each
--- kind of node that holds terms is traversed by a function of its own, so
--- that every recursive call is on a part of its argument.
+-- past the binders of the term it is under (`inner`), preserving full
+-- structural sharing on every unchanged subtree (`Nothing` = unchanged,
+-- zero allocations). A term names its own binders by locals, so a bound
+-- reference is always to the scope around it: a binder of the term that
+-- has the same name does not take it. Each kind of node that holds terms
+-- is traversed by a function of its own, so that every recursive call is
+-- on a part of its argument.
 mutual
-  resolvePi : SizeOf inner -> (vars : Scope) ->
-              PiInfo (Term (inner ++ vars)) -> PiInfo (Term (inner ++ vars))
-  resolvePi s vars (DefImplicit t) = DefImplicit (resolveUnder s vars t)
-  resolvePi s vars p = p
+  resolvePiOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
+                 PiInfo (Term (inner ++ vars)) -> Maybe (PiInfo (Term (inner ++ vars)))
+  resolvePiOpt s vars (DefImplicit t) =
+    case resolveUnderOpt s vars t of
+      Nothing => Nothing
+      Just t' => Just (DefImplicit t')
+  resolvePiOpt _ _ _ = Nothing
 
-  resolveBinder : SizeOf inner -> (vars : Scope) ->
-                  Binder (Term (inner ++ vars)) -> Binder (Term (inner ++ vars))
-  resolveBinder s vars (Lam fc c p ty)
-      = Lam fc c (resolvePi s vars p) (resolveUnder s vars ty)
-  resolveBinder s vars (Let fc c val ty)
-      = Let fc c (resolveUnder s vars val) (resolveUnder s vars ty)
-  resolveBinder s vars (Pi fc c p ty)
-      = Pi fc c (resolvePi s vars p) (resolveUnder s vars ty)
-  resolveBinder s vars (PVar fc c p ty)
-      = PVar fc c (resolvePi s vars p) (resolveUnder s vars ty)
-  resolveBinder s vars (PLet fc c val ty)
-      = PLet fc c (resolveUnder s vars val) (resolveUnder s vars ty)
-  resolveBinder s vars (PVTy fc c ty) = PVTy fc c (resolveUnder s vars ty)
+  resolveBinderOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
+                     Binder (Term (inner ++ vars)) -> Maybe (Binder (Term (inner ++ vars)))
+  resolveBinderOpt s vars (Lam fc c p ty) =
+    case resolvePiOpt s vars p of
+      Nothing => case resolveUnderOpt s vars ty of
+        Nothing => Nothing
+        Just ty' => Just (Lam fc c p ty')
+      Just p' => Just (Lam fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
+  resolveBinderOpt s vars (Let fc c val ty) =
+    case resolveUnderOpt s vars val of
+      Nothing => case resolveUnderOpt s vars ty of
+        Nothing => Nothing
+        Just ty' => Just (Let fc c val ty')
+      Just val' => Just (Let fc c val' (fromMaybe ty (resolveUnderOpt s vars ty)))
+  resolveBinderOpt s vars (Pi fc c p ty) =
+    case resolvePiOpt s vars p of
+      Nothing => case resolveUnderOpt s vars ty of
+        Nothing => Nothing
+        Just ty' => Just (Pi fc c p ty')
+      Just p' => Just (Pi fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
+  resolveBinderOpt s vars (PVar fc c p ty) =
+    case resolvePiOpt s vars p of
+      Nothing => case resolveUnderOpt s vars ty of
+        Nothing => Nothing
+        Just ty' => Just (PVar fc c p ty')
+      Just p' => Just (PVar fc c p' (fromMaybe ty (resolveUnderOpt s vars ty)))
+  resolveBinderOpt s vars (PLet fc c val ty) =
+    case resolveUnderOpt s vars val of
+      Nothing => case resolveUnderOpt s vars ty of
+        Nothing => Nothing
+        Just ty' => Just (PLet fc c val ty')
+      Just val' => Just (PLet fc c val' (fromMaybe ty (resolveUnderOpt s vars ty)))
+  resolveBinderOpt s vars (PVTy fc c ty) =
+    case resolveUnderOpt s vars ty of
+      Nothing => Nothing
+      Just ty' => Just (PVTy fc c ty')
 
-  resolveTerms : SizeOf inner -> (vars : Scope) ->
-                 List (Term (inner ++ vars)) -> List (Term (inner ++ vars))
-  resolveTerms s vars [] = []
-  resolveTerms s vars (t :: ts) = resolveUnder s vars t :: resolveTerms s vars ts
+  resolveTermsOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
+                    List (Term (inner ++ vars)) -> Maybe (List (Term (inner ++ vars)))
+  resolveTermsOpt _ _ [] = Nothing
+  resolveTermsOpt s vars (t :: ts) =
+    case resolveUnderOpt s vars t of
+      Nothing => case resolveTermsOpt s vars ts of
+        Nothing => Nothing
+        Just ts' => Just (t :: ts')
+      Just t' => Just (t' :: fromMaybe ts (resolveTermsOpt s vars ts))
 
-  resolveUnder : SizeOf inner -> (vars : Scope) -> Term (inner ++ vars) -> Term (inner ++ vars)
-  resolveUnder s vars (Ref fc Bound name)
+  resolveUnderOpt : {0 inner : Scope} -> SizeOf inner -> (vars : Scope) ->
+                    Term (inner ++ vars) -> Maybe (Term (inner ++ vars))
+  resolveUnderOpt s vars (Ref fc Bound name)
       = case isVar name vars of
-             Just (MkVar {varIdx} prf) => Local fc (Just False) (size s + varIdx) (weakenIsVar s prf)
-             Nothing => Ref fc Bound name
-  resolveUnder s vars (Meta fc n i xs)
-      = Meta fc n i (resolveTerms s vars xs)
-  resolveUnder s vars (Bind fc x b scope)
-      = Bind fc x (resolveBinder s vars b) (resolveUnder (suc s) vars scope)
-  resolveUnder s vars (App fc fn arg)
-      = App fc (resolveUnder s vars fn) (resolveUnder s vars arg)
-  resolveUnder s vars (As fc u as pat)
-      = As fc u (resolveUnder s vars as) (resolveUnder s vars pat)
-  resolveUnder s vars (TDelayed fc x y)
-      = TDelayed fc x (resolveUnder s vars y)
-  resolveUnder s vars (TDelay fc x t y)
-      = TDelay fc x (resolveUnder s vars t) (resolveUnder s vars y)
-  resolveUnder s vars (TForce fc r x)
-      = TForce fc r (resolveUnder s vars x)
-  resolveUnder s vars tm = tm
+             Just (MkVar {varIdx} prf) => Just (Local fc (Just False) (size s + varIdx) (weakenIsVar s prf))
+             Nothing => Nothing
+  resolveUnderOpt s vars (Meta fc n i xs) =
+    case resolveTermsOpt s vars xs of
+      Nothing => Nothing
+      Just xs' => Just (Meta fc n i xs')
+  resolveUnderOpt s vars (Bind fc x b scope) =
+    case resolveBinderOpt s vars b of
+      Nothing => case resolveUnderOpt (suc s) vars scope of
+        Nothing => Nothing
+        Just scope' => Just (Bind fc x b scope')
+      Just b' => Just (Bind fc x b' (fromMaybe scope (resolveUnderOpt (suc s) vars scope)))
+  resolveUnderOpt s vars (App fc fn arg) =
+    case resolveUnderOpt s vars fn of
+      Nothing => case resolveUnderOpt s vars arg of
+        Nothing => Nothing
+        Just arg' => Just (App fc fn arg')
+      Just fn' => Just (App fc fn' (fromMaybe arg (resolveUnderOpt s vars arg)))
+  resolveUnderOpt s vars (As fc u as pat) =
+    case resolveUnderOpt s vars as of
+      Nothing => case resolveUnderOpt s vars pat of
+        Nothing => Nothing
+        Just pat' => Just (As fc u as pat')
+      Just as' => Just (As fc u as' (fromMaybe pat (resolveUnderOpt s vars pat)))
+  resolveUnderOpt s vars (TDelayed fc x y) =
+    case resolveUnderOpt s vars y of
+      Nothing => Nothing
+      Just y' => Just (TDelayed fc x y')
+  resolveUnderOpt s vars (TDelay fc x t y) =
+    case resolveUnderOpt s vars t of
+      Nothing => case resolveUnderOpt s vars y of
+        Nothing => Nothing
+        Just y' => Just (TDelay fc x t y')
+      Just t' => Just (TDelay fc x t' (fromMaybe y (resolveUnderOpt s vars y)))
+  resolveUnderOpt s vars (TForce fc r x) =
+    case resolveUnderOpt s vars x of
+      Nothing => Nothing
+      Just x' => Just (TForce fc r x')
+  resolveUnderOpt _ _ _ = Nothing
 
 ||| A term with each bound reference to a name of its scope replaced by
 ||| that name's local. Closed terms have no scope names to resolve, so
@@ -604,7 +661,7 @@ mutual
 export
 resolveNames : (vars : Scope) -> Term vars -> Term vars
 resolveNames [] tm = tm
-resolveNames vars tm = resolveUnder zero vars tm
+resolveNames vars tm = fromMaybe tm (resolveUnderOpt zero vars tm)
 
 ------------------------------------------------------------------------
 -- Showing

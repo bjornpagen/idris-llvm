@@ -21,29 +21,8 @@ import Libraries.Data.List.SizeOf
 %default covering
 
 ------------------------------------------------------------------------------
--- Glued values and closures
+-- Closures
 ------------------------------------------------------------------------------
-
--- A pair of a term and its normal form. This could be constructed either
--- from a term (via 'gnf') or a normal form (via 'glueBack') but the other
--- part will only be constructed when needed, because it's in Core.
-public export
-data Glued : Scoped where
-     MkGlue : (fromTerm : Bool) -> -- is it built from the term; i.e. can
-                                   -- we read the term straight back?
-              Core (Term vars) -> (Ref Ctxt Defs -> Core (NF vars)) -> Glued vars
-
-export
-isFromTerm : Glued vars -> Bool
-isFromTerm (MkGlue ft _ _) = ft
-
-export
-getTerm : Glued vars -> Core (Term vars)
-getTerm (MkGlue _ tm _) = tm
-
-export
-getNF : {auto c : Ref Ctxt Defs} -> Glued vars -> Core (NF vars)
-getNF {c} (MkGlue _ _ nf) = nf c
 
 ||| A closure of a term in an environment, with no local of its own.
 public export
@@ -55,7 +34,7 @@ toClosure ev env tm = MkClosure Whole ev LocalEnv.empty env tm
 ------------------------------------------------------------------------------
 
 evalRun : {auto c : Ref Ctxt Defs} ->
-          {free, vars : _} -> {0 ext : Scope} ->
+          {0 free, vars, ext : Scope} ->
           (defs : Defs) -> (ev : Evaluation) -> (src : Source) -> (o : Outer free ext) ->
           (env : Env Term free) -> (locs : LocalEnv free vars) ->
           (tm : Term (vars ++ ext)) -> (stk : Stack free) ->
@@ -64,7 +43,7 @@ evalRun : {auto c : Ref Ctxt Defs} ->
           Core (Subset (NF free) r)
 
 applyRun : {auto c : Ref Ctxt Defs} ->
-           {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
+           {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
            (env : Env Term free) -> (nf : NF free) -> (stk : Stack free) ->
            {0 r : NF free -> Type} ->
            (0 lift : {v : NF free} -> Applies src defs ev env nf stk v -> r v) ->
@@ -73,7 +52,7 @@ applyRun : {auto c : Ref Ctxt Defs} ->
 ||| A closure evaluated, applied to nothing, with the run it took.
 export
 closureRun : {auto c : Ref Ctxt Defs} ->
-             {free : _} -> (defs : Defs) -> (src : Source) -> (cl : Closure free) ->
+             {0 free : Scope} -> (defs : Defs) -> (src : Source) -> (cl : Closure free) ->
              Core (Subset (NF free) (ClosureRuns src defs cl))
 
 ||| A binder's scope applied to the argument the binder binds
@@ -81,24 +60,24 @@ closureRun : {auto c : Ref Ctxt Defs} ->
 ||| value does with its scope.
 export
 scopeRun : {auto c : Ref Ctxt Defs} ->
-           {free : _} -> (defs : Defs) -> (src : Source) -> (sc : ScopeClosure free) -> (arg : Closure free) ->
+           {0 free : Scope} -> (defs : Defs) -> (src : Source) -> (sc : ScopeClosure free) -> (arg : Closure free) ->
            Core (Subset (NF free) (ScopeRuns src defs sc arg))
 
 funcRefRun : {auto c : Ref Ctxt Defs} ->
-             {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
+             {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
              (env : Env Term free) -> (s : Stays free) -> (stk : Stack free) ->
              {0 r : NF free -> Type} ->
              (0 lift : {v : NF free} -> FuncRuns src defs ev env s stk v -> r v) ->
              Core (Subset (NF free) r)
 
 implementationRun : {auto c : Ref Ctxt Defs} ->
-                    {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (tbl : Table) ->
+                    {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (tbl : Table) ->
                     (env : Env Term free) -> (loc : FC) -> (b : Blocker) -> (n : Name) -> (args : Stack free) ->
                     (0 forTypes : ev.unfolding = ForTypes) ->
                     Core (Subset (NF free) (UnfoldedRuns (Fixed tbl) defs ev env (NApp loc (NRef (StuckOn b) n) args)))
 
 blockerRead : {auto c : Ref Ctxt Defs} ->
-              {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
+              {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
               (b : Blocker) -> (stk : Stack free) ->
               Core (Reading src defs ev b stk)
 
@@ -126,7 +105,7 @@ matched (DefaultCase _) = pure "_"
 parameters (defs : Defs) (topopts : Evaluation) (src : Source)
   mutual
     eval : {auto c : Ref Ctxt Defs} ->
-           {free, vars : _} -> {0 ext : Scope} ->
+           {0 free, vars, ext : Scope} ->
            (o : Outer free ext) ->
            (env : Env Term free) -> (locs : LocalEnv free vars) ->
            (tm : Term (vars ++ ext)) -> (stk : Stack free) ->
@@ -145,7 +124,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
       eval o env locs (Bind loc x (Let lfc q val ty) scope) stk lift | HandleLet lfc q val ty
           = evalLet o env locs loc x lfc q val ty scope stk lift
       eval o env locs (Bind loc x b scope) stk lift | FloatBinder fl
-          = pure (Element (NBind loc x (map (mkClosure o topopts locs env) b)
+          = pure (Element (NBind loc x (closeBinder o topopts locs env b)
                                  (Evaluating o topopts env locs scope stk))
                           (lift (EBinder fl)))
     eval o env locs (App loc fn arg) stk lift
@@ -179,7 +158,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     eval o env locs (TType loc u) stk lift = pure (Element (NType loc u) (lift EType))
 
     evalLet : {auto c : Ref Ctxt Defs} ->
-              {free, vars : _} -> {0 ext : Scope} ->
+              {0 free, vars, ext : Scope} ->
               (o : Outer free ext) ->
               (env : Env Term free) -> (locs : LocalEnv free vars) ->
               (loc : FC) -> (x : Name) -> (lfc : FC) -> (q : RigCount) ->
@@ -190,11 +169,11 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
               Core (Subset (NF free) r)
     evalLet o env locs loc x lfc q val ty scope stk lift with (letHandling topopts.running) proof handling
       _ | Keeps
-          = pure (Element (NBind loc x (map (mkClosure o topopts locs env) (Let lfc q val ty))
+          = pure (Element (NBind loc x (Let lfc q (mkClosure o topopts locs env val) (mkClosure o topopts locs env ty))
                                  (Evaluating o topopts env locs scope stk))
                           (lift (ELetKept handling)))
       _ | Shares
-          = pure (Element (NBind loc x (map (mkClosure o topopts locs env) (Let lfc q val ty))
+          = pure (Element (NBind loc x (Let lfc q (mkClosure o topopts locs env val) (mkClosure o topopts locs env ty))
                                  (Sharing o topopts env locs (mkClosure o topopts locs env val) scope stk))
                           (lift (ELetShared handling)))
       _ | PutsIn
@@ -203,7 +182,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     -- Apply an evaluated argument (perhaps cached from an earlier evaluation)
     -- to a stack.
     applyToStack : {auto c : Ref Ctxt Defs} ->
-                   {free : _} ->
+                   {0 free : Scope} ->
                    (env : Env Term free) -> (nf : NF free) -> (stk : Stack free) ->
                    {0 r : NF free -> Type} ->
                    (0 lift : {v : NF free} -> Applies src defs topopts env nf stk v -> r v) ->
@@ -263,7 +242,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     applyToStack env nf@(NType {}) _ lift = pure (Element nf (lift AType))
 
     applyLet : {auto c : Ref Ctxt Defs} ->
-               {free : _} ->
+               {0 free : Scope} ->
                (env : Env Term free) -> (loc : FC) -> (x : Name) ->
                (lfc : FC) -> (q : RigCount) -> (val, ty : Closure free) ->
                (sc : ScopeClosure free) -> (stk : Stack free) ->
@@ -285,7 +264,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     -- value at the run's; a value a run read, as what was applied there
     -- would be (`slotAsked`).
     evalLocClosure : {auto c : Ref Ctxt Defs} ->
-                     {free : _} ->
+                     {0 free : Scope} ->
                      (stk : Stack free) -> (cl : Closure free) ->
                      {0 r : NF free -> Type} ->
                      (0 lift : {v : NF free} -> LocClosureRuns src defs topopts stk cl v -> r v) ->
@@ -305,7 +284,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     -- and unfolds outer `Let` binders directly in their defining tail scope
     -- via `Outer.Tail` with zero `weakenNs` AST copy.
     evalLocal : {auto c : Ref Ctxt Defs} ->
-                {free, vars : _} -> {0 ext : Scope} ->
+                {0 free, vars, ext : Scope} ->
                 (o : Outer free ext) ->
                 (env : Env Term free) ->
                 (loc : FC) -> (mrig : Maybe Bool) ->
@@ -324,7 +303,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
         = evalLocal o env loc mrig idx p stk locs (\y => lift (LThere y))
 
     evalMeta : {auto c : Ref Ctxt Defs} ->
-               {free : _} ->
+               {0 free : Scope} ->
                (env : Env Term free) ->
                (loc : FC) -> (nm : Name) -> (i : Int) -> (args : List (Closure free)) ->
                (stk : Stack free) ->
@@ -335,7 +314,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
         = funcRefRun defs topopts src env (UnknownStays loc nm i args stk) (metaStack args stk) (\y => lift (MRef y))
 
     evalRef : {auto c : Ref Ctxt Defs} ->
-              {free : _} ->
+              {0 free : Scope} ->
               (env : Env Term free) ->
               (loc : FC) -> (nt : NameType) -> (n : Name) -> (stk : Stack free) ->
               {0 r : NF free -> Type} ->
@@ -353,7 +332,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     -- Case-tree evaluation: scrutinise one local, open shared lets and folded
     -- implementations, cache the read value in `loc`, and match alternatives.
     evalTree : {auto c : Ref Ctxt Defs} ->
-               {args, free : _} -> {0 t : Scoped} ->
+               {0 args, free : Scope} -> {0 t : Scoped} ->
                (env : Env Term free) -> (loc : LocalEnv free args) ->
                (ev : Evaluation) -> (fc0 : FC) ->
                (stk : Stack free) -> (tree : CaseTree' t args) ->
@@ -375,7 +354,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
     evalTree env loc ev fc0 stk Impossible = pure (Element (StuckWith Rigid loc) TImpossible)
 
     findAlt : {auto c : Ref Ctxt Defs} ->
-              {args, free : _} -> {0 t : Scoped} ->
+              {0 args, free : Scope} -> {0 t : Scoped} ->
               (env : Env Term free) -> (asked : AskedOf) ->
               (loc : LocalEnv free args) -> (ev : Evaluation) -> (fc0 : FC) ->
               (stk : Stack free) -> (val : NF free) -> (alts : List (CaseAlt' t args)) ->
@@ -396,7 +375,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
               pure (Element w (Taken run))
 
     tryAlt : {auto c : Ref Ctxt Defs} ->
-             {free, more : _} -> {0 t : Scoped} ->
+             {0 free, more : Scope} -> {0 t : Scoped} ->
              (env : Env Term free) -> (asked : AskedOf) ->
              (loc : LocalEnv free more) -> (ev : Evaluation) -> (fc0 : FC) ->
              (stk : Stack free) -> (val : NF free) -> (alt : CaseAlt' t more) ->
@@ -411,14 +390,14 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                            pure (Element (Matched (outerWalked args w)) (ViaBound view bound run))
       _ | Subtree sc = do Element w run <- evalTree env loc ev fc0 stk sc
                           pure (Element (Matched w) (ViaSubtree view run))
-      _ | DelayParts {tyn} {argn} ty arg sc
+      _ | DelayParts ty arg sc
           = do Element w run <- evalTree env (ConsL ty (ConsL arg loc)) ev fc0 stk sc
-               pure (Element (Matched (outerWalked [tyn, argn] w)) (ViaDelay view run))
+               pure (Element (Matched (outerWalked2 w)) (ViaDelay view run))
       _ | Misses = pure (Element Missed (ViaMiss view))
       _ | Stuck = pure (Element (Matched (StuckWith (rebase asked (blockerOf env val)) loc)) (ViaStuck view))
 
     -- A `let` the evaluation shares, opened where a reader takes the value apart.
-    opened : {auto c : Ref Ctxt Defs} -> {free : _} -> (val : NF free) ->
+    opened : {auto c : Ref Ctxt Defs} -> {0 free : Scope} -> (val : NF free) ->
              Core (Subset (NF free) (OpenedRuns src defs topopts val))
     opened val with (sharedView topopts val)
       opened (NBind loc x (Let lfc q v ty) sc) | SharedLet shares
@@ -429,7 +408,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
 
     -- An implementation that normalising a type over a fixed table keeps
     -- folded (`unfoldsEntry`), unfolded where a match takes it apart.
-    unfolded : {auto c : Ref Ctxt Defs} -> {free : _} -> (from : Source) -> (env : Env Term free) -> (val : NF free) ->
+    unfolded : {auto c : Ref Ctxt Defs} -> {0 free : Scope} -> (from : Source) -> (env : Env Term free) -> (val : NF free) ->
                Core (Subset (NF free) (UnfoldedRuns from defs topopts env val))
     unfolded from env val with (foldsView from topopts val)
       unfolded (Fixed tbl) env (NApp loc (NRef (StuckOn b) n) args) | Unfoldable forTypes
@@ -438,7 +417,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
 
     -- Primitive and closed-natural fast paths.
     evalOp : {auto c : Ref Ctxt Defs} ->
-             {ar, free : _} ->
+             {ar : Nat} -> {0 free : Scope} ->
              (env : Env Term free) -> (s : Stays free) ->
              (fn : Vect ar (NF free) -> Maybe (NF free)) ->
              (stk : Stack free) ->
@@ -459,7 +438,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
             _ | Nothing = Element (stuckValue s (operationBlocker topopts env (askedOf s stk) vs) (readOperands topopts env ops vs))
                                   (lift (OUncomputed taken rargs result))
 
-    naturalTry : {auto c : Ref Ctxt Defs} -> {free : _} ->
+    naturalTry : {auto c : Ref Ctxt Defs} -> {0 free : Scope} ->
                  (env : Env Term free) -> (fc0 : FC) -> (n : Name) -> (flgs : List DefFlag) -> (stk : Stack free) ->
                  Core (Subset (Either (NF free) (Stack free)) (NaturalTry src defs topopts env fc0 n flgs stk))
     naturalTry env fc0 n flgs stk with (naturalOf flgs) proof isOp
@@ -478,14 +457,14 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
             outcome (ReadTo ss) rr
               = Element (Right (operandsStack topopts env ops ss rest)) (Unread isOp taken rr)
 
-    operandsRun : {auto c : Ref Ctxt Defs} -> {free : _} -> (k : OperandKind) ->
+    operandsRun : {auto c : Ref Ctxt Defs} -> {0 free : Scope} -> (k : OperandKind) ->
                   (cls : Vect n (Closure free)) -> Core (Subset (OperandsRead k n free) (OperandsRun src defs topopts k cls))
     operandsRun k [] = pure (Element (AllRead [] []) ReadDone)
     operandsRun k (cl :: cls) = do Element v0 rv <- closureRun defs src cl
                                    Element v ro <- opened v0
                                    operandNext k cl cls v rv ro
 
-    operandNext : {auto c : Ref Ctxt Defs} -> {free : _} -> {0 m : Nat} -> {0 v0 : NF free} -> (k : OperandKind) ->
+    operandNext : {auto c : Ref Ctxt Defs} -> {0 free : Scope} -> {0 m : Nat} -> {0 v0 : NF free} -> (k : OperandKind) ->
                   (0 cl : Closure free) -> (cls : Vect m (Closure free)) -> (v : NF free) ->
                   (0 _ : ClosureRuns src defs cl v0) -> (0 _ : OpenedRuns src defs topopts v0 v) ->
                   Core (Subset (OperandsRead k (S m) free) (OperandsRun src defs topopts k (cl :: cls)))
@@ -494,7 +473,7 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                       pure (Element (readFirst o v r) (ReadNext rv ro reads rr))
       _ | Nothing = pure (Element (ReadTo (Evaluated v :: unevaluated cls)) (ReadStops rv ro reads))
 
-    argsRun : {auto c : Ref Ctxt Defs} -> {free : _} ->
+    argsRun : {auto c : Ref Ctxt Defs} -> {0 free : Scope} ->
               (cls : Vect n (Closure free)) -> Core (Subset (Vect n (NF free)) (ArgsRun src defs topopts cls))
     argsRun [] = pure (Element [] ArgsDone)
     argsRun (c :: cs) = do Element v0 rv <- closureRun defs src c
@@ -502,9 +481,9 @@ parameters (defs : Defs) (topopts : Evaluation) (src : Source)
                            Element vs rvs <- argsRun cs
                            pure (Element (v :: vs) (ArgsNext rv ro rvs))
 
-evalRun {vars} defs ev src = eval {vars} defs ev src
+evalRun defs ev src = eval defs ev src
 
-applyRun {free} defs ev src = applyToStack {free} defs ev src
+applyRun defs ev src = applyToStack defs ev src
 
 closureRun defs src (MkClosure o ev locs env tm)
     = eval defs ev src o env locs tm [] (\y => CTerm y)
@@ -530,8 +509,8 @@ scopeRun defs src (Sharing o ev env locs val scope stk) arg
 -- Reference decisions, blockers, and definition execution
 ------------------------------------------------------------------------------
 
-defDecision : (ev : Evaluation) -> (a : Asked) -> (rigd : RigCount) -> (d : Def) -> (flgs : List DefFlag) ->
-              Subset (Decided Live) (DefDecides ev a rigd d flgs)
+defDecision : {0 scope : LookupScope} -> (ev : Evaluation) -> (a : Asked) -> (rigd : RigCount) -> (d : Def) -> (flgs : List DefFlag) ->
+              Subset (Decided (Live scope)) (DefDecides {scope} ev a rigd d flgs)
 defDecision ev a rigd d flgs with (defView d)
   defDecision ev a rigd (PMDef info args body) flgs | IsMatching with (runsDefinition ev.running (alwaysReduce info) a rigd flgs) proof runs
     _ | True = Element (Answered (WalksLive flgs args body)) (DWalks runs)
@@ -551,33 +530,38 @@ entryDecision tbl ev a e with (runOf e) proof isRun
 refDecision : {auto c : Ref Ctxt Defs} ->
               (defs : Defs) -> (ev : Evaluation) -> (src : Source) -> (a : Asked) ->
               Core (Subset (Decided src) (RefDecides src defs ev a))
-refDecision defs ev Live a
+refDecision defs ev (Live scope) a
     = do Just res <- shownOrLiteral
            | Nothing => do logC "eval.stuck.outofscope" 5 $ do n' <- toFullNames (askedName a)
                                                                pure $ "Stuck function: " ++ show n'
                            pure (Element (Withheld (Waiting OfTheRun (OnRef a))) DAbsent)
          shown res
   where
+    effective : LookupScope
+    effective = case scope of
+      ReturnsReducing => ReturnsReducing
+      ReturnsEvery => lookupReturns (gamma defs)
+
     -- Where a cleared context hides a definition, still recognise closed
     -- natural literals so cleared conversion meets one canonical value.
     shownOrLiteral : Core (Maybe GlobalDef)
     shownOrLiteral
-        = do Nothing <- lookupCtxtExact (askedName a) (gamma defs)
+        = do Nothing <- lookupCtxtExactWith effective (askedName a) (gamma defs)
                | Just res => pure (Just res)
              let ALiteral n _ = a
                    | _ => pure Nothing
-             Just res <- lookupCtxtExact n ({ lookupReturns := ReturnsEvery } (gamma defs))
+             Just res <- lookupCtxtExactWith ReturnsEvery n (gamma defs)
                | Nothing => pure Nothing
              pure (const res <$> literalMade a (flags res) (definition res))
 
-    shown : GlobalDef -> Core (Subset (Decided Live) (RefDecides Live defs ev a))
+    shown : GlobalDef -> Core (Subset (Decided (Live scope)) (RefDecides (Live scope) defs ev a))
     shown res with (literalMade a (flags res) (definition res)) proof made
       _ | Just (m, i) = pure (Element (Answered (Literal m i)) (DLiveLiteral made))
       _ | Nothing with (unfolds defs ev res) proof unfolding
         _ | False = do logC "eval.stuck" 5 $ do n' <- toFullNames (askedName a)
                                                 pure $ "Stuck function: \{show n'}"
                        pure (Element (Withheld (Waiting OfTheRun (OnRef a))) (DHidden unfolding))
-        _ | True = let Element d run = defDecision ev a (multiplicity res) (definition res) (flags res) in
+        _ | True = let Element d run = defDecision {scope} ev a (multiplicity res) (definition res) (flags res) in
                    pure (Element d (DUnfolds unfolding run))
 refDecision defs ev (Fixed tbl) a with (tbl.find (askedName a)) proof found
   _ | Nothing = pure (Element (Withheld (Waiting OfTheRun (OnRef a))) (DMissing found))
@@ -600,9 +584,9 @@ blockerRead defs ev src (Waiting a (OnRef w)) stk
              Reading src defs ev (Waiting a (OnRef w)) stk
     reread (Withheld b) run = StillHeld (rebase a b) (HWithheld run)
     reread (Answered x) run = Released (LAnswered run)
-blockerRead defs ev src (Waiting a OnLocalLet) stk with ((askedEvaluation ev a).running) proof runs
-  _ | RunsAll _ = pure (Released (LLetUnfolds runs))
-  _ | RunsSome i h = pure (StillHeld (Waiting a OnLocalLet) (HLetKept runs))
+blockerRead defs ev src (Waiting a OnLocalLet) stk with (runsAll (askedEvaluation ev a).running) proof runs
+  _ | True = pure (Released (LLetUnfolds runs))
+  _ | False = pure (StillHeld (Waiting a OnLocalLet) (HLetKept runs))
 blockerRead defs ev src (Waiting a OnAsPattern) stk with ((askedEvaluation ev a).asPatterns) proof kept
   _ | KeepsAs = pure (StillHeld (Waiting a OnAsPattern) (HAsKept kept))
   _ | RemovesAs = pure (Released (LAsRemoved kept))
@@ -611,19 +595,19 @@ blockerRead defs ev src (Waiting a (OnPrimitives k)) stk = pure $ case sameTable
   No other => Released (LTableOther other)
 
 defRun : {auto c : Ref Ctxt Defs} ->
-         {free : _} -> (defs : Defs) -> (ev : Evaluation) ->
+         {0 free : Scope} -> (scope : LookupScope) -> (defs : Defs) -> (ev : Evaluation) ->
          (env : Env Term free) -> (s : Stays free) ->
          (flgs : List DefFlag) -> (args : Scope) -> (body : Body args) ->
          (stk : Stack free) ->
          {0 r : NF free -> Type} ->
-         (0 lift : {v : NF free} -> DefRuns defs ev env s flgs args body stk v -> r v) ->
+         (0 lift : {v : NF free} -> DefRuns scope defs ev env s flgs args body stk v -> r v) ->
          Core (Subset (NF free) r)
-defRun defs ev env s flgs args body stk lift
-    = do Element tried rt <- naturalTry defs ev Live env (staysFC s) (staysName s) flgs stk
+defRun scope defs ev env s flgs args body stk lift
+    = do Element tried rt <- naturalTry defs ev (Live scope) env (staysFC s) (staysName s) flgs stk
          walked tried rt
   where
     walked : (tried : Either (NF free) (Stack free)) ->
-             (0 _ : NaturalTry Live defs ev env (staysFC s) (staysName s) flgs stk tried) ->
+             (0 _ : NaturalTry (Live scope) defs ev env (staysFC s) (staysName s) flgs stk tried) ->
              Core (Subset (NF free) r)
     walked (Left v) rt = pure (Element v (lift (DNatural rt)))
     walked (Right start) rt with (argsFromStack args start) proof given
@@ -635,17 +619,17 @@ defRun defs ev env s flgs args body stk lift
       _ | AllGiven fcs locs rest
           = do countWork { definitionRuns $= S }
                walkTree body (\leaf, tree =>
-                 do Element (AtLeaf (MkReached newLoc leafAt)) run <- evalTree defs ev Live env locs ev (staysFC s) rest tree
+                 do Element (AtLeaf (MkReached newLoc leafAt)) run <- evalTree defs ev (Live scope) env locs ev (staysFC s) rest tree
                       | Element (StuckWith b locs') run =>
                           do logC "eval.def.stuck" 50 $ do
                                n <- toFullNames (staysName s)
                                pure "evalTree failed on \{show n}"
                              pure (Element (stuckValue s b (respine fcs locs' rest)) (lift (DStuckTree rt given run)))
                     tm <- leafTerm leaf leafAt
-                    evalRun defs ev Live Leaf env newLoc tm rest (\y => lift (DLeaf rt given run y)))
+                    evalRun defs ev (Live scope) Leaf env newLoc tm rest (\y => lift (DLeaf rt given run y)))
 
 entryRun : {auto c : Ref Ctxt Defs} ->
-           {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (tbl : Table) ->
+           {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (tbl : Table) ->
            (env : Env Term free) -> (s : Stays free) ->
            (e : Decoded) -> (tf : DefTree (definition e.global)) -> (stk : Stack free) ->
            {0 r : NF free -> Type} ->
@@ -671,7 +655,7 @@ entryRun defs ev tbl env s e tf stk lift
                evalRun defs ev (Fixed tbl) Leaf env newLoc (ownScope leaf) rest (\y => lift (ELeaf rt given run y))
 
 decisionRun : {auto c : Ref Ctxt Defs} ->
-              {free : _} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
+              {0 free : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
               (env : Env Term free) -> (s : Stays free) -> (stk : Stack free) -> (d : Decided src) ->
               {0 r : NF free -> Type} ->
               (0 lift : {v : NF free} -> DecisionRuns src defs ev env s stk d v -> r v) ->
@@ -680,8 +664,8 @@ decisionRun defs ev src env s stk (Withheld b) lift
     = pure (Element (stuckValue s b stk) (lift RWithheld))
 decisionRun defs ev src env s stk (Answered (Literal m i)) lift
     = pure (Element (natValue (staysFC s) m i) (lift RLiteral))
-decisionRun defs ev Live env s stk (Answered (WalksLive flgs args body)) lift
-    = defRun defs ev env s flgs args body stk (\y => lift (RWalks y))
+decisionRun defs ev (Live scope) env s stk (Answered (WalksLive flgs args body)) lift
+    = defRun scope defs ev env s flgs args body stk (\y => lift (RWalks y))
 decisionRun defs ev (Fixed tbl) env s stk (Answered (WalksEntry e tf)) lift
     = entryRun defs ev tbl env s e tf stk (\y => lift (REntry y))
 decisionRun defs ev src env s stk (Answered (Computes op)) lift
@@ -698,42 +682,72 @@ implementationRun defs ev tbl env loc b n args forTypes with (implementationIn t
         decisionRun defs ev (Fixed tbl) env (NameStays loc n) args d (\y => UFixed forTypes impl decides y)
 
 ------------------------------------------------------------------------------
--- Public normalisation and glued-value entry points
+-- Public normalisation entry points
 ------------------------------------------------------------------------------
+
+||| A closure evaluated under an explicit `LookupScope`, applied to nothing.
+export
+evalClosureWith : {auto c : Ref Ctxt Defs} ->
+                  {0 free : Scope} -> LookupScope -> Defs -> Closure free -> Core (NF free)
+evalClosureWith scope defs cl = (.fst) <$> closureRun defs (Live scope) cl
 
 ||| A closure evaluated, applied to nothing, in the live context.
 export
 evalClosure : {auto c : Ref Ctxt Defs} ->
-              {free : _} -> Defs -> Closure free -> Core (NF free)
-evalClosure defs cl = (.fst) <$> closureRun defs Live cl
+              {0 free : Scope} -> Defs -> Closure free -> Core (NF free)
+evalClosure = evalClosureWith ReturnsEvery
+
+||| A closure evaluated with only `alwaysReduce` definitions visible (zero `clearDefs` copy).
+export
+evalClosureCleared : {auto c : Ref Ctxt Defs} ->
+                     {0 free : Scope} -> Defs -> Closure free -> Core (NF free)
+evalClosureCleared = evalClosureWith ReturnsReducing
+
+||| A binder's scope applied to the argument the binder binds under an explicit `LookupScope`.
+export
+applyScopeWith : {auto c : Ref Ctxt Defs} ->
+                 {0 free : Scope} -> LookupScope -> Defs -> ScopeClosure free -> Closure free -> Core (NF free)
+applyScopeWith scope defs sc arg = (.fst) <$> scopeRun defs (Live scope) sc arg
 
 ||| A binder's scope applied to the argument the binder binds
 ||| (`ScopeClosure`), in the live context: what every reader of a binder's
 ||| value does with its scope.
 export
 applyScope : {auto c : Ref Ctxt Defs} ->
-             {free : _} -> Defs -> ScopeClosure free -> Closure free -> Core (NF free)
-applyScope defs sc arg = (.fst) <$> scopeRun defs Live sc arg
+             {0 free : Scope} -> Defs -> ScopeClosure free -> Closure free -> Core (NF free)
+applyScope = applyScopeWith ReturnsEvery
 
 ||| A term evaluated at an evaluation and a source, with the run it took.
 export
 normalRun : {auto c : Ref Ctxt Defs} ->
-            {vars : _} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
+            {0 vars : Scope} -> (defs : Defs) -> (ev : Evaluation) -> (src : Source) ->
             (env : Env Term vars) -> (tm : Term vars) ->
             Core (Subset (NF vars) (Evaluates src defs ev Whole env LocalEnv.empty tm []))
 normalRun defs ev src env tm = eval defs ev src Whole env LocalEnv.empty tm [] id
 
 export
+nfWith : {auto c : Ref Ctxt Defs} ->
+         {0 vars : Scope} ->
+         LookupScope -> Defs -> Env Term vars -> Term vars -> Core (NF vars)
+nfWith scope defs env tm = (.fst) <$> normalRun defs defaultOpts (Live scope) env tm
+
+export
 nf : {auto c : Ref Ctxt Defs} ->
-     {vars : _} ->
+     {0 vars : Scope} ->
      Defs -> Env Term vars -> Term vars -> Core (NF vars)
-nf defs env tm = (.fst) <$> normalRun defs defaultOpts Live env tm
+nf = nfWith ReturnsEvery
+
+export
+nfCleared : {auto c : Ref Ctxt Defs} ->
+            {0 vars : Scope} ->
+            Defs -> Env Term vars -> Term vars -> Core (NF vars)
+nfCleared = nfWith ReturnsReducing
 
 export
 nfOpts : {auto c : Ref Ctxt Defs} ->
-         {vars : _} ->
+         {0 vars : Scope} ->
          Evaluation -> Defs -> Env Term vars -> Term vars -> Core (NF vars)
-nfOpts ev defs env tm = (.fst) <$> normalRun defs ev Live env tm
+nfOpts ev defs env tm = (.fst) <$> normalRun defs ev (Live ReturnsEvery) env tm
 
 -- A value read again, applied to nothing, in the context as it is now:
 -- what is run again is what a blocker the value holds says is lifted
@@ -741,109 +755,54 @@ nfOpts ev defs env tm = (.fst) <$> normalRun defs ev Live env tm
 -- may have been solved.
 export
 continueNF : {auto c : Ref Ctxt Defs} ->
-             {vars : _} ->
+             {0 vars : Scope} ->
              Defs -> Env Term vars -> NF vars -> Core (NF vars)
 continueNF defs env stuck
-   = (.fst) <$> applyToStack defs defaultOpts Live env stuck [] id
+   = (.fst) <$> applyToStack defs defaultOpts (Live ReturnsEvery) env stuck [] id
 
 ||| Apply an elaborator continuation without reading its function back
 ||| into syntax. Its argument is a script result and may reduce fully.
 export
 applyArg : {auto c : Ref Ctxt Defs} ->
-           {vars : _} ->
+           {0 vars : Scope} ->
            Defs -> Evaluation -> Env Term vars -> NF vars -> Term vars -> Core (NF vars)
 applyArg defs ev env fn arg
-    = (.fst) <$> applyToStack defs ev Live env fn [(getLoc arg, toClosure withAll env arg)] id
-
-export
-gnf : {vars : _} ->
-      Env Term vars -> Term vars -> Glued vars
-gnf env tm
-    = MkGlue True
-             (pure tm)
-             (\c => do defs <- get Ctxt
-                       nf defs env tm)
+    = (.fst) <$> applyToStack defs ev (Live ReturnsEvery) env fn [(getLoc arg, toClosure withAll env arg)] id
 
 ||| A binder's unweakened term in a defining tail scope `tail` (`pref ++ tail = vars`),
-||| evaluated directly in `env` via `Outer.Tail` without copying its AST;
-||| `weakenNs` runs only if `getTerm` is forced.
+||| evaluated directly in `env` via `Outer.Tail` without copying its AST.
 export
-gnfTail : {0 pref, tail : Scope} -> {vars : Scope} ->
-          (0 same : pref ++ tail = vars) ->
-          (shift : SizeOf pref) ->
-          Env Term vars -> Term tail -> Glued vars
-gnfTail same shift env tm
-    = MkGlue True
-             (do t <- pure tm
-                 pure (rewrite sym same in weakenNs shift t))
-             (\c => do defs <- get Ctxt
-                       (.fst) <$> eval defs defaultOpts Live (Tail shift same) env LocalEnv.empty tm [] id)
+nfTail : {auto c : Ref Ctxt Defs} ->
+         {0 pref, tail, vars : Scope} ->
+         Defs -> (0 same : pref ++ tail = vars) -> (shift : SizeOf pref) ->
+         Env Term vars -> Term tail -> Core (NF vars)
+nfTail defs same shift env tm
+    = (.fst) <$> eval defs defaultOpts (Live ReturnsEvery) (Tail shift same) env LocalEnv.empty tm [] id
 
 ||| A closed term normalised in an outer scope without copying its AST.
 export
 nfClosed : {auto c : Ref Ctxt Defs} ->
-           {vars : _} ->
+           {0 vars : Scope} ->
            Defs -> Env Term vars -> ClosedTerm -> Core (NF vars)
 nfClosed defs env tm
-    = (.fst) <$> eval defs defaultOpts Live Leaf env LocalEnv.empty tm [] id
+    = (.fst) <$> eval defs defaultOpts (Live ReturnsEvery) Leaf env LocalEnv.empty tm [] id
 
-||| A glued closed term in an outer scope: `getNF` evaluates the closed term
-||| directly (`nfClosed`) and `embed` copies the AST only if `getTerm` is forced.
 export
-gnfClosed : {vars : _} ->
-            Env Term vars -> ClosedTerm -> Glued vars
-gnfClosed env tm
-    = MkGlue True
-             (do t <- pure tm
-                 pure (embed t))
-             (\c => do defs <- get Ctxt
-                       nfClosed defs env tm)
-
 nfClosedWith : {auto c : Ref Ctxt Defs} ->
-               {vars : _} ->
+               {0 vars : Scope} ->
                Defs -> Env Term vars -> List (Term vars) -> ClosedTerm -> Core (NF vars)
 nfClosedWith defs env args tm = go LocalEnv.empty args tm
   where
-    go : {inner : _} ->
+    go : {0 inner : Scope} ->
          LocalEnv vars inner -> List (Term vars) -> Term inner -> Core (NF vars)
     go locs [] sc
-        = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
+        = (.fst) <$> eval defs defaultOpts (Live ReturnsEvery) Leaf env locs (ownScope sc) [] id
     go locs (a :: as) (Bind _ x (Pi {}) sc)
         = go (ConsL (toClosure defaultOpts env a) locs) as sc
     go locs as (Bind _ x (Let _ _ val _) sc)
         = go (ConsL (mkClosure Leaf defaultOpts locs env (ownScope val)) locs) as sc
     go locs _ sc
-        = (.fst) <$> eval defs defaultOpts Live Leaf env locs (ownScope sc) [] id
-
-||| A glued closed type with leading `Pi` binders instantiated to `args`:
-||| `getNF` runs `nfClosedWith` without copying `tm`, and `embed` + `useVars`
-||| run only if `getTerm` is forced.
-export
-gnfClosedWith : {vars : _} ->
-                Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
-gnfClosedWith env [] tm = gnfClosed env tm
-gnfClosedWith env args tm
-    = MkGlue True
-             (do t <- pure tm
-                 pure (useVars args (embed t)))
-             (\c => do defs <- get Ctxt
-                       nfClosedWith defs env args tm)
-  where
-    useVars : {vs : _} -> List (Term vs) -> Term vs -> Term vs
-    useVars [] sc = sc
-    useVars (a :: as) (Bind bfc n (Pi loc q _ ty) sc)
-        = Bind bfc n (Let loc q a ty) (useVars (map weaken as) sc)
-    useVars as (Bind bfc n (Let loc q v ty) sc)
-        = Bind bfc n (Let loc q v ty) (useVars (map weaken as) sc)
-    useVars _ sc = sc
-
-export
-gType : FC -> Name -> Glued vars
-gType loc u = MkGlue True (pure (TType loc u)) (const (pure (NType loc u)))
-
-export
-gErased : FC -> Glued vars
-gErased loc = MkGlue True (pure (Erased loc Placeholder)) (const (pure (NErased loc Placeholder)))
+        = (.fst) <$> eval defs defaultOpts (Live ReturnsEvery) Leaf env locs (ownScope sc) [] id
 
 ------------------------------------------------------------------------------
 -- Definition queries used when decoding a fixed table

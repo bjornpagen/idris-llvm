@@ -208,7 +208,8 @@ checkNode fn n = case n.instr of
                SymBigDiv, SymBigMod, SymBigNeg, SymBigAnd, SymBigOr,
                SymBigXor, SymBigShl, SymBigShr, SymBigFromDouble,
                SymBigToDouble, SymBigFromStr, SymSmallWord, SymToInt,
-               SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString]
+               SymIoBufferCopy, SymIoBufferSetString, SymIoBufferGetString,
+               SymKt128Init, SymKt128Update, SymKt128Finalize, SymKt128Oneshot]
        then Right () else refuse fn (RefUnavailableBuiltin s)
   InstAlloc AllocCaf => refuse fn RefCafLifetime
   InstMemoDelay _ _ => refuse fn RefResidualMemoDelay

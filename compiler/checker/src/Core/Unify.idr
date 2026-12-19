@@ -214,10 +214,9 @@ convertError : {vars : _} ->
                FC -> Env Term vars -> NF vars -> NF vars -> Core a
 convertError loc env x y
     = do defs <- get Ctxt
-         let empty = clearDefs defs
          throw (CantConvert loc (gamma defs)
-                                env !(quote empty env x)
-                                    !(quote empty env y))
+                                env !(quoteCleared defs env x)
+                                    !(quoteCleared defs env y))
 
 -- Which way round a unification's two terms stand: the given type first,
 -- as the constraint states it, or swapped, so that an error and a
@@ -407,10 +406,6 @@ envMetas : IntMap () -> Env Term vs -> IntMap ()
 envMetas acc [] = acc
 envMetas acc (b :: bs) = envMetas (termBinderMetas acc b) bs
 
-runsAll : Running -> Bool
-runsAll (RunsAll _) = True
-runsAll _ = False
-
 -- Conservative, strictly linear check for whether a value or term requires
 -- full quote + unify (contains or could unfold to a metavariable, function
 -- call, outer `let`, `Delay` whose type `convert` skips, or a shared/nested
@@ -513,12 +508,12 @@ mutual
 -- unfold a user function, read an outer `let`, or bypass `NDelay` type checks.
 -- Kept in an explicit `if` (never `&& !(...)`, which lifts the effect before
 -- the pure guard in Idris 2).
-scopesConvertFast : {auto c : Ref Ctxt Defs} -> {vars : _} ->
+scopesConvertFast : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} ->
                     Defs -> Env Term vars -> NF vars -> NF vars -> Core Bool
-scopesConvertFast empty env tscx tscy
+scopesConvertFast defs env tscx tscy
     = if nfNeedsUnify tscx || nfNeedsUnify tscy
          then pure False
-         else convert empty env tscx tscy
+         else convertCleared defs env tscx tscy
 
 -- The unsolved unknowns a set of postponed constraints reaches, including
 -- unknowns in the types of unsolved holes they mention (since instantiation
@@ -645,8 +640,7 @@ patternEnv : {auto c : Ref Ctxt Defs} ->
                                      Thin newvars vars)))
 patternEnv {vars} env args
     = do defs <- get Ctxt
-         let empty = clearDefs defs
-         args' <- traverse (evalClosure empty) args
+         args' <- traverse (evalClosureCleared defs) args
          pure $
            case getVars args' of
              Nothing => Nothing
@@ -1184,12 +1178,11 @@ mutual
               Core UnifyResult
   unifyHole sides mode loc env fc mname mref margs margs' tmnf
       = do defs <- get Ctxt
-           let empty = clearDefs defs
            let args = if isNil margs' then margs else margs ++ margs'
            logC "unify.hole" 10
-                   (do args' <- traverse (evalClosure empty) args
-                       qargs <- traverse (quote empty env) args'
-                       qtm <- quote empty env tmnf
+                   (do args' <- traverse (evalClosureCleared defs) args
+                       qargs <- traverse (quoteCleared defs env) args'
+                       qtm <- quoteCleared defs env tmnf
                        pure $ "Unifying: " ++ show mname ++ " " ++ show qargs ++
                               " with " ++ show qtm) -- first attempt, try 'empty', only try 'defs' when on 'retry'?
            case !(patternEnv env args) of
@@ -1208,8 +1201,8 @@ mutual
                          | _ => postponeS sides loc mode "Delayed hole" env
                                           (NApp loc (NMeta mname mref margs) $ map (EmptyFC,) margs')
                                           tmnf
-                     tm <- case !(quoteWithin defs.options.elabDirectives.nfThreshold
-                                              empty env tmnf) of
+                     tm <- case !(quoteWithinCleared defs.options.elabDirectives.nfThreshold
+                                                     defs env tmnf) of
                                 WithinDepth tm => pure tm
                                 TooDeep => quote defs env tmnf
                      Just tm <- occursCheck loc env mode mname mref tm
@@ -1511,34 +1504,32 @@ mutual
              then err
              else do Just ci <- unifyPiInfo (lower mode) loc env ix iy
                        | Nothing => err
-                     let empty = clearDefs defs
                      logC "unify.binder" 10 $
-                               (do tx' <- quote empty env tx
-                                   ty' <- quote empty env ty
+                               (do tx' <- quoteCleared defs env tx
+                                   ty' <- quoteCleared defs env ty
                                    pure ("Unifying arg types " ++ show tx' ++ " and " ++ show ty'))
                      ct <- unify (lower mode) loc env tx ty
                      xn <- genVarName (known Kx)
                      defs <- get Ctxt
-                     let empty = clearDefs defs
                      case constraints ct of
                          Nothing => -- No constraints, check the scope
                             do tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
                                tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
-                               ok <- scopesConvertFast empty env tscx tscy
+                               ok <- scopesConvertFast defs env tscx tscy
                                if ok
                                   then union ci ct
-                                  else do tx' <- quote empty env tx
+                                  else do tx' <- quoteCleared defs env tx
                                           let env' : Env Term (x :: _)
                                                    = Pi fcy cy Explicit tx' :: env
-                                          tmx <- quote empty env tscx
-                                          tmy <- quote empty env tscy
+                                          tmx <- quoteCleared defs env tscx
+                                          tmy <- quoteCleared defs env tscy
                                           cs <- unify (lower mode) loc env'
                                                   (refsToLocals (Add x xn None) tmx)
                                                   (refsToLocals (Add x xn None) tmy)
                                           union ci !(union ct cs)
                          Just cs => -- Constraints, make new guarded constant
-                            do txtm <- quote empty env tx
-                               tytm <- quote empty env ty
+                            do txtm <- quoteCleared defs env tx
+                               tytm <- quoteCleared defs env ty
                                let env' : Env Term (x :: _)
                                         = Pi fcy cy Explicit txtm :: env
                                c <- newConstant loc erased env
@@ -1547,8 +1538,8 @@ mutual
                                           (weaken tytm)) cs
                                tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
                                tscy <- applyScope defs scy (toClosure defaultOpts env (App loc c (Ref loc Bound xn)))
-                               tmx <- quote empty env tscx
-                               tmy <- quote empty env tscy
+                               tmx <- quoteCleared defs env tscx
+                               tmy <- quoteCleared defs env tscy
                                cs' <- unify (lower mode) loc env'
                                         (refsToLocals (Add x xn None) tmx)
                                         (refsToLocals (Add x xn None) tmy)
@@ -1565,19 +1556,18 @@ mutual
                      ct <- unify (lower mode) loc env tx ty
                      xn <- genVarName (known Kx)
                      defs <- get Ctxt
-                     let empty = clearDefs defs
                      tscx <- applyScope defs scx (toClosure defaultOpts env (Ref loc Bound xn))
                      tscy <- applyScope defs scy (toClosure defaultOpts env (Ref loc Bound xn))
                      ok <- case constraints ct of
-                             Nothing => scopesConvertFast empty env tscx tscy
+                             Nothing => scopesConvertFast defs env tscx tscy
                              Just _ => pure False
                      if ok
                         then union ci ct
-                        else do txtm <- quote empty env tx
+                        else do txtm <- quoteCleared defs env tx
                                 let env' : Env Term (x :: _)
                                          = Lam fcx cx Explicit txtm :: env
-                                tmx <- quote empty env tscx
-                                tmy <- quote empty env tscy
+                                tmx <- quoteCleared defs env tscx
+                                tmy <- quoteCleared defs env tscy
                                 cs' <- unify (lower mode) loc env' (refsToLocals (Add x xn None) tmx)
                                                                    (refsToLocals (Add x xn None) tmy)
                                 union ci !(union ct cs')
@@ -1592,8 +1582,7 @@ mutual
             Env Term vars -> Closure vars -> Core ()
   dumpArg env cl
       = do defs <- get Ctxt
-           let empty = clearDefs defs
-           nf <- evalClosure empty cl
+           nf <- evalClosureCleared defs cl
            logNF "unify" 20 "  " env nf
 
   export
@@ -1685,11 +1674,10 @@ mutual
                 then if not !(convert defs env tmx tmy)
                         then unifyNoEta (lower mode) loc env tmx tmy
                         else pure success
-                else do let empty = clearDefs defs
-                        domty <- quote empty env tx
+                else do domty <- quoteCleared defs env tx
                         etay <- nf defs env
                                   $ Bind xfc x (Lam fcx cx Explicit domty)
-                                  $ App xfc (weaken !(quote empty env tmy))
+                                  $ App xfc (weaken !(quoteCleared defs env tmy))
                                             (Local xfc Nothing 0 First)
                         logNF "unify" 10 "Expand" env etay
                         unify (lower mode) loc env tmx etay
@@ -1701,11 +1689,10 @@ mutual
                 then if not !(convert defs env tmx tmy)
                         then unifyNoEta (lower mode) loc env tmx tmy
                         else pure success
-                else do let empty = clearDefs defs
-                        domty <- quote empty env ty
+                else do domty <- quoteCleared defs env ty
                         etax <- nf defs env
                                  $ Bind yfc y (Lam fcy cy Explicit domty)
-                                 $ App yfc (weaken !(quote empty env tmx))
+                                 $ App yfc (weaken !(quoteCleared defs env tmx))
                                            (Local yfc Nothing 0 First)
                         logNF "unify" 10 "Expand" env etax
                         unify (lower mode) loc env etax tmy
@@ -1758,10 +1745,9 @@ mutual
              else convertError loc env (natValue EmptyFC m (a - 1)) (natValue EmptyFC m' (b - 1))
     unify {vars} mode loc env x y
         = do defs <- get Ctxt
-             let empty = clearDefs defs
-             x0 <- evalClosure empty x
-             y0 <- evalClosure empty y
-             if !(convert empty env x0 y0)
+             x0 <- evalClosureCleared defs x
+             y0 <- evalClosureCleared defs y
+             if !(convertCleared defs env x0 y0)
                 then pure success
                 else unifyOpen defs x0 y0
       where
@@ -1888,8 +1874,7 @@ retry mode c
                              _ => do log "unify.retry" 5 $ "Constraints " ++ show (addLazy cs)
                                      pure cs)
                       (\err => do defs <- get Ctxt
-                                  let empty = clearDefs defs
-                                  throw (WhenUnifying loc (gamma defs) env !(quote empty env x) !(quote empty env y) err))
+                                  throw (WhenUnifying loc (gamma defs) env !(quoteCleared defs env x) !(quoteCleared defs env y) err))
 
 delayMeta : {vars : _} ->
             LazyReason -> Nat -> Term vars -> Term vars -> Term vars
@@ -2252,9 +2237,8 @@ checkDots
                               -- Clear constraints so we don't report again
                               -- later
                               update UST { dotConstraints := [] }
-                              let empty = clearDefs defs
                               throw (BadDotPattern fc env reason
-                                      !(quote empty env x)
-                                      !(quote empty env y))
+                                      !(quoteCleared defs env x)
+                                      !(quoteCleared defs env y))
                          _ => do update UST { dotConstraints := [] }
                                  throw err)

@@ -44,9 +44,9 @@ import Data.List
 import Data.List.HasLength
 import Data.Nat
 import Data.So
-import Data.SortedMap
 
 import Libraries.Data.List.SizeOf
+import Libraries.Data.NameMap
 
 %default total
 
@@ -93,136 +93,245 @@ public export
 Node : Nat -> Type
 Node n = NodeOf (Fin n)
 
--- The order of the table that finds a node already made: any total order
--- of a node's fields, its children by id. Two nodes it calls equal are
--- one node.
+-- Hash-consing table for freezing one definition's terms: 60-bit structural
+-- hash over a node's fields (its children by id) paired with exact structural
+-- equality `eqNode`. Two nodes `eqNode` calls equal are one node; the table
+-- is private to `Freezing` and discarded once `frozenArena` returns.
 
-lexi : Ordering -> Lazy Ordering -> Ordering
-lexi EQ next = next
-lexi o _ = o
-
-rigTag : RigCount -> Int
+rigTag : RigCount -> Bits64
 rigTag Rig0 = 0
 rigTag Rig1 = 1
 rigTag RigW = 2
 
-nameTypeTag : NameType -> Int
-nameTypeTag Bound = 0
-nameTypeTag Func = 1
-nameTypeTag (DataCon {}) = 2
-nameTypeTag (TyCon {}) = 3
-
-nameTypeOrder : NameType -> NameType -> Ordering
-nameTypeOrder (DataCon t a) (DataCon t' a') = lexi (compare t t') (compare a a')
-nameTypeOrder (TyCon a) (TyCon a') = compare a a'
-nameTypeOrder x y = compare (nameTypeTag x) (nameTypeTag y)
-
-piTag : PiInfo c -> Int
-piTag Implicit = 0
-piTag Explicit = 1
-piTag AutoImplicit = 2
-piTag (DefImplicit _) = 3
-
-piOrder : PiInfo Nat -> PiInfo Nat -> Ordering
-piOrder (DefImplicit x) (DefImplicit y) = compare x y
-piOrder x y = compare (piTag x) (piTag y)
-
-binderTag : SBinderOf c -> Int
-binderTag (BLam {}) = 0
-binderTag (BLet {}) = 1
-binderTag (BPi {}) = 2
-binderTag (BPVar {}) = 3
-binderTag (BPLet {}) = 4
-binderTag (BPVTy {}) = 5
-
--- A binder that holds a quantity, implicitness and type, compared in turn.
-piBinderOrder : RigCount -> PiInfo Nat -> Nat -> RigCount -> PiInfo Nat -> Nat -> Ordering
-piBinderOrder c p ty c' p' ty'
-    = lexi (compare ty ty') (lexi (compare (rigTag c) (rigTag c')) (piOrder p p'))
-
--- A binder that holds a quantity, value and type, compared in turn.
-valBinderOrder : RigCount -> Nat -> Nat -> RigCount -> Nat -> Nat -> Ordering
-valBinderOrder c v ty c' v' ty'
-    = lexi (compare v v') (lexi (compare ty ty') (compare (rigTag c) (rigTag c')))
-
-binderOrder : SBinderOf Nat -> SBinderOf Nat -> Ordering
-binderOrder (BLam c p ty) (BLam c' p' ty') = piBinderOrder c p ty c' p' ty'
-binderOrder (BLet c v ty) (BLet c' v' ty') = valBinderOrder c v ty c' v' ty'
-binderOrder (BPi c p ty) (BPi c' p' ty') = piBinderOrder c p ty c' p' ty'
-binderOrder (BPVar c p ty) (BPVar c' p' ty') = piBinderOrder c p ty c' p' ty'
-binderOrder (BPLet c v ty) (BPLet c' v' ty') = valBinderOrder c v ty c' v' ty'
-binderOrder (BPVTy c ty) (BPVTy c' ty') = lexi (compare ty ty') (compare (rigTag c) (rigTag c'))
-binderOrder x y = compare (binderTag x) (binderTag y)
-
-useTag : UseSide -> Int
+useTag : UseSide -> Bits64
 useTag UseLeft = 0
 useTag UseRight = 1
 
-lazyTag : LazyReason -> Int
+lazyTag : LazyReason -> Bits64
 lazyTag LInf = 0
 lazyTag LLazy = 1
 lazyTag LUnknown = 2
 
-originTag : DelayOrigin -> Int
+originTag : DelayOrigin -> Bits64
 originTag InSource = 0
 originTag ByElaborator = 1
 
-delayingOrder : Delaying -> Delaying -> Ordering
-delayingOrder d d'
-    = lexi (compare (lazyTag d.reason) (lazyTag d'.reason))
-           (compare (originTag d.origin) (originTag d'.origin))
+eqMaybeBool : Maybe Bool -> Maybe Bool -> Bool
+eqMaybeBool Nothing Nothing = True
+eqMaybeBool (Just True) (Just True) = True
+eqMaybeBool (Just False) (Just False) = True
+eqMaybeBool _ _ = False
 
-erasedOrder : WhyErased Nat -> WhyErased Nat -> Ordering
-erasedOrder Placeholder Placeholder = EQ
-erasedOrder Impossible Impossible = EQ
-erasedOrder (Dotted x) (Dotted y) = compare x y
-erasedOrder x y = compare (whyTag x) (whyTag y)
-  where
-    whyTag : WhyErased Nat -> Int
-    whyTag Placeholder = 0
-    whyTag Impossible = 1
-    whyTag (Dotted _) = 2
+eqNameType : NameType -> NameType -> Bool
+eqNameType Bound Bound = True
+eqNameType Func Func = True
+eqNameType (DataCon t a) (DataCon t' a') = t == t' && a == a'
+eqNameType (TyCon a) (TyCon a') = a == a'
+eqNameType _ _ = False
 
-nodeTag : NodeOf c -> Int
-nodeTag (SLocal {}) = 0
-nodeTag (SRef {}) = 1
-nodeTag (SMeta {}) = 2
-nodeTag (SBind {}) = 3
-nodeTag (SApp {}) = 4
-nodeTag (SAs {}) = 5
-nodeTag (SDelayed {}) = 6
-nodeTag (SDelay {}) = 7
-nodeTag (SForce {}) = 8
-nodeTag (SPrim {}) = 9
-nodeTag (SErased {}) = 10
-nodeTag (SType {}) = 11
+eqPiInfo : PiInfo Nat -> PiInfo Nat -> Bool
+eqPiInfo Implicit Implicit = True
+eqPiInfo Explicit Explicit = True
+eqPiInfo AutoImplicit AutoImplicit = True
+eqPiInfo (DefImplicit x) (DefImplicit y) = x == y
+eqPiInfo _ _ = False
 
-nodeOrder : NodeOf Nat -> NodeOf Nat -> Ordering
-nodeOrder (SLocal l i) (SLocal l' i') = lexi (compare i i') (compare l l')
-nodeOrder (SRef nt n) (SRef nt' n') = lexi (compare n n') (nameTypeOrder nt nt')
-nodeOrder (SMeta n i xs) (SMeta n' i' xs')
-    = lexi (compare i i') (lexi (compare n n') (compare xs xs'))
-nodeOrder (SBind x b s) (SBind x' b' s')
-    = lexi (compare s s') (lexi (binderOrder b b') (compare x x'))
-nodeOrder (SApp f a) (SApp f' a') = lexi (compare f f') (compare a a')
-nodeOrder (SAs u a p) (SAs u' a' p')
-    = lexi (compare p p') (lexi (compare a a') (compare (useTag u) (useTag u')))
-nodeOrder (SDelayed r t) (SDelayed r' t')
-    = lexi (compare t t') (compare (lazyTag r) (lazyTag r'))
-nodeOrder (SDelay d ty t) (SDelay d' ty' t')
-    = lexi (compare t t') (lexi (compare ty ty') (delayingOrder d d'))
-nodeOrder (SForce r t) (SForce r' t')
-    = lexi (compare t t') (compare (lazyTag r) (lazyTag r'))
-nodeOrder (SPrim k) (SPrim k') = compare k k'
-nodeOrder (SErased w) (SErased w') = erasedOrder w w'
-nodeOrder (SType u) (SType u') = compare u u'
-nodeOrder x y = compare (nodeTag x) (nodeTag y)
+eqBinder : SBinderOf Nat -> SBinderOf Nat -> Bool
+eqBinder (BLam c p ty) (BLam c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
+eqBinder (BLet c v ty) (BLet c' v' ty') = v == v' && ty == ty' && rigTag c == rigTag c'
+eqBinder (BPi c p ty) (BPi c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
+eqBinder (BPVar c p ty) (BPVar c' p' ty') = ty == ty' && rigTag c == rigTag c' && eqPiInfo p p'
+eqBinder (BPLet c v ty) (BPLet c' v' ty') = v == v' && ty == ty' && rigTag c == rigTag c'
+eqBinder (BPVTy c ty) (BPVTy c' ty') = ty == ty' && rigTag c == rigTag c'
+eqBinder _ _ = False
 
-Eq (NodeOf Nat) where
-  x == y = nodeOrder x y == EQ
+eqErased : WhyErased Nat -> WhyErased Nat -> Bool
+eqErased Placeholder Placeholder = True
+eqErased Impossible Impossible = True
+eqErased (Dotted x) (Dotted y) = x == y
+eqErased _ _ = False
 
-Ord (NodeOf Nat) where
-  compare = nodeOrder
+eqNatList : List Nat -> List Nat -> Bool
+eqNatList [] [] = True
+eqNatList (x :: xs) (y :: ys) = x == y && eqNatList xs ys
+eqNatList _ _ = False
+
+eqNode : NodeOf Nat -> NodeOf Nat -> Bool
+eqNode (SApp f a) (SApp f' a') = f == f' && a == a'
+eqNode (SLocal l i) (SLocal l' i') = i == i' && eqMaybeBool l l'
+eqNode (SRef nt n) (SRef nt' n') = eqNameType nt nt' && n == n'
+eqNode (SBind x b s) (SBind x' b' s') = s == s' && eqBinder b b' && x == x'
+eqNode (SMeta n i xs) (SMeta n' i' xs') = i == i' && n == n' && eqNatList xs xs'
+eqNode (SAs u a p) (SAs u' a' p') = p == p' && a == a' && useTag u == useTag u'
+eqNode (SDelayed r t) (SDelayed r' t') = t == t' && lazyTag r == lazyTag r'
+eqNode (SDelay d ty t) (SDelay d' ty' t')
+    = t == t' && ty == ty' && lazyTag d.reason == lazyTag d'.reason && originTag d.origin == originTag d'.origin
+eqNode (SForce r t) (SForce r' t') = t == t' && lazyTag r == lazyTag r'
+eqNode (SPrim k) (SPrim k') = k == k'
+eqNode (SErased w) (SErased w') = eqErased w w'
+eqNode (SType u) (SType u') = u == u'
+eqNode _ _ = False
+
+mixNodeConst : Bits64
+mixNodeConst = 0x9E3779B97F4A7C15
+
+%inline
+stepNodeHash : Bits64 -> Bits64 -> Bits64
+stepNodeHash h x =
+  let z = prim__xor_Bits64 h (x + mixNodeConst + prim__shl_Bits64 h 6 + prim__shr_Bits64 h 2)
+  in z * mixNodeConst
+
+%inline
+fmixNode64 : Bits64 -> Bits64
+fmixNode64 z0 =
+  let z1 = prim__xor_Bits64 z0 (prim__shr_Bits64 z0 30) * 0xBF58476D1CE4E5B9
+      z2 = prim__xor_Bits64 z1 (prim__shr_Bits64 z1 27) * 0x94D049BB133111EB
+  in prim__xor_Bits64 z2 (prim__shr_Bits64 z2 31)
+
+hashNameType : NameType -> Bits64
+hashNameType Bound = 0
+hashNameType Func = 1
+hashNameType (DataCon t a) = stepNodeHash (stepNodeHash 2 (cast t)) (cast a)
+hashNameType (TyCon a) = stepNodeHash 3 (cast a)
+
+hashPiInfo : PiInfo Nat -> Bits64
+hashPiInfo Implicit = 0
+hashPiInfo Explicit = 1
+hashPiInfo AutoImplicit = 2
+hashPiInfo (DefImplicit x) = stepNodeHash 3 (cast x)
+
+hashBinder : SBinderOf Nat -> Bits64
+hashBinder (BLam c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 0 (cast ty)) (rigTag c)) (hashPiInfo p)
+hashBinder (BLet c v ty) = stepNodeHash (stepNodeHash (stepNodeHash 1 (cast v)) (cast ty)) (rigTag c)
+hashBinder (BPi c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 2 (cast ty)) (rigTag c)) (hashPiInfo p)
+hashBinder (BPVar c p ty) = stepNodeHash (stepNodeHash (stepNodeHash 3 (cast ty)) (rigTag c)) (hashPiInfo p)
+hashBinder (BPLet c v ty) = stepNodeHash (stepNodeHash (stepNodeHash 4 (cast v)) (cast ty)) (rigTag c)
+hashBinder (BPVTy c ty) = stepNodeHash (stepNodeHash 5 (cast ty)) (rigTag c)
+
+hashConstant : Constant -> Bits64
+hashConstant (I x) = stepNodeHash 100 (cast x)
+hashConstant (I8 x) = stepNodeHash 101 (cast x)
+hashConstant (I16 x) = stepNodeHash 102 (cast x)
+hashConstant (I32 x) = stepNodeHash 103 (cast x)
+hashConstant (I64 x) = stepNodeHash 104 (cast x)
+hashConstant (BI x) = stepNodeHash 105 (cast x)
+hashConstant (B8 x) = stepNodeHash 106 (cast x)
+hashConstant (B16 x) = stepNodeHash 107 (cast x)
+hashConstant (B32 x) = stepNodeHash 108 (cast x)
+hashConstant (B64 x) = stepNodeHash 109 x
+hashConstant (Str s) = stepNodeHash 110 (cast (prim__strLength s))
+hashConstant (Ch c) = stepNodeHash 111 (cast (ord c))
+hashConstant (Db _) = 112
+hashConstant (PrT pt) = stepNodeHash 113 (cast (ordinal (primTypeKnown pt)))
+hashConstant WorldVal = 114
+
+hashNatList : Bits64 -> List Nat -> Bits64
+hashNatList h [] = h
+hashNatList h (x :: xs) = hashNatList (stepNodeHash h (cast x)) xs
+
+hashNodeRaw : NodeOf Nat -> Bits64
+hashNodeRaw (SApp f a) = stepNodeHash (stepNodeHash 4 (cast f)) (cast a)
+hashNodeRaw (SLocal Nothing i) = stepNodeHash (stepNodeHash 0 (cast i)) 0
+hashNodeRaw (SLocal (Just False) i) = stepNodeHash (stepNodeHash 0 (cast i)) 1
+hashNodeRaw (SLocal (Just True) i) = stepNodeHash (stepNodeHash 0 (cast i)) 2
+hashNodeRaw (SRef nt n) = stepNodeHash (stepNodeHash 1 (cast (hashName n))) (hashNameType nt)
+hashNodeRaw (SBind x b s) = stepNodeHash (stepNodeHash (stepNodeHash 3 (cast s)) (hashBinder b)) (cast (hashName x))
+hashNodeRaw (SMeta n i xs) = hashNatList (stepNodeHash (stepNodeHash 2 (cast i)) (cast (hashName n))) xs
+hashNodeRaw (SAs u a p) = stepNodeHash (stepNodeHash (stepNodeHash 5 (cast p)) (cast a)) (useTag u)
+hashNodeRaw (SDelayed r t) = stepNodeHash (stepNodeHash 6 (cast t)) (lazyTag r)
+hashNodeRaw (SDelay d ty t) = stepNodeHash (stepNodeHash (stepNodeHash (stepNodeHash 7 (cast t)) (cast ty)) (lazyTag d.reason)) (originTag d.origin)
+hashNodeRaw (SForce r t) = stepNodeHash (stepNodeHash 8 (cast t)) (lazyTag r)
+hashNodeRaw (SPrim k) = stepNodeHash 9 (hashConstant k)
+hashNodeRaw (SErased Placeholder) = 10
+hashNodeRaw (SErased Impossible) = 11
+hashNodeRaw (SErased (Dotted x)) = stepNodeHash 12 (cast x)
+hashNodeRaw (SType u) = stepNodeHash 13 (cast (hashName u))
+
+%inline
+hashNode : NodeOf Nat -> Int
+hashNode n = cast (prim__and_Bits64 (fmixNode64 (hashNodeRaw n)) 0x0FFFFFFFFFFFFFFF)
+
+%inline
+ntHighestBit : Int -> Int
+ntHighestBit x0 =
+  let x1 = prim__or_Int x0 (prim__shr_Int x0 1)
+      x2 = prim__or_Int x1 (prim__shr_Int x1 2)
+      x3 = prim__or_Int x2 (prim__shr_Int x2 4)
+      x4 = prim__or_Int x3 (prim__shr_Int x3 8)
+      x5 = prim__or_Int x4 (prim__shr_Int x4 16)
+      x6 = prim__or_Int x5 (prim__shr_Int x5 32)
+  in prim__xor_Int x6 (prim__shr_Int x6 1)
+
+%inline
+ntMaskPrefix : Int -> Int -> Int
+ntMaskPrefix h b = prim__and_Int h (prim__xor_Int (b + (b - 1)) (-1))
+
+%inline
+ntMatchPrefix : Int -> Int -> Int -> Bool
+ntMatchPrefix h p b = prim__shr_Int (prim__xor_Int h p) 1 < b
+
+data NTNode : Type where
+  NTLeaf1    : (h : Int) -> (key : NodeOf Nat) -> Nat -> NTNode
+  NTLeafMany : (h : Int) -> (k1 : NodeOf Nat) -> Nat -> (k2 : NodeOf Nat) -> Nat -> List (NodeOf Nat, Nat) -> NTNode
+  NTBranch   : (prefixBits : Int) -> (branchBit : Int) -> NTNode -> NTNode -> NTNode
+
+data NodeTable : Type where
+  NTEmpty : NodeTable
+  NT      : NTNode -> NodeTable
+
+%inline
+ntJoin : Int -> NTNode -> Int -> NTNode -> NTNode
+ntJoin p1 t1 p2 t2 =
+  let b = ntHighestBit (prim__xor_Int p1 p2)
+      p = ntMaskPrefix p1 b
+  in if prim__and_Int p1 b == 0
+       then NTBranch p b t1 t2
+       else NTBranch p b t2 t1
+
+ntListLookup : NodeOf Nat -> List (NodeOf Nat, Nat) -> Maybe Nat
+ntListLookup _ [] = Nothing
+ntListLookup k ((k', v) :: rest) = if eqNode k k' then Just v else ntListLookup k rest
+
+ntNodeLookup : Int -> NodeOf Nat -> NTNode -> Maybe Nat
+ntNodeLookup h k (NTLeaf1 ch k1 v1) =
+  if h == ch && eqNode k k1 then Just v1 else Nothing
+ntNodeLookup h k (NTLeafMany ch k1 v1 k2 v2 rest) =
+  if h /= ch then Nothing
+  else if eqNode k k1 then Just v1
+  else if eqNode k k2 then Just v2
+  else ntListLookup k rest
+ntNodeLookup h k (NTBranch p b l r) =
+  if ntMatchPrefix h p b
+    then if prim__and_Int h b == 0
+           then ntNodeLookup h k l
+           else ntNodeLookup h k r
+    else Nothing
+
+ntLookup : Int -> NodeOf Nat -> NodeTable -> Maybe Nat
+ntLookup _ _ NTEmpty = Nothing
+ntLookup h k (NT root) = ntNodeLookup h k root
+
+-- `ntInsert` is called only after `ntLookup` returned `Nothing`, so `k` is
+-- absent from the table and needs no duplicate overwrite scan.
+ntNodeInsert : Int -> NodeOf Nat -> Nat -> NTNode -> NTNode
+ntNodeInsert h k val leaf@(NTLeaf1 ch k1 v1) =
+  if h == ch
+    then NTLeafMany ch k val k1 v1 []
+    else ntJoin h (NTLeaf1 h k val) ch leaf
+ntNodeInsert h k val node@(NTLeafMany ch k1 v1 k2 v2 rest) =
+  if h == ch
+    then NTLeafMany ch k1 v1 k2 v2 ((k, val) :: rest)
+    else ntJoin h (NTLeaf1 h k val) ch node
+ntNodeInsert h k val node@(NTBranch p b l r) =
+  if ntMatchPrefix h p b
+    then if prim__and_Int h b == 0
+           then NTBranch p b (ntNodeInsert h k val l) r
+           else NTBranch p b l (ntNodeInsert h k val r)
+    else ntJoin h (NTLeaf1 h k val) p node
+
+ntInsert : Int -> NodeOf Nat -> Nat -> NodeTable -> NodeTable
+ntInsert h k val NTEmpty = NT (NTLeaf1 h k val)
+ntInsert h k val (NT root) = NT (ntNodeInsert h k val root)
 
 ------------------------------------------------------------------------------
 -- What an arena holds of each node
@@ -498,12 +607,12 @@ record Freezing where
   built : SnocList (NodeOf Nat)
   sizes : SnocList Nat
   bounds : SnocList Nat
-  seen : SortedMap (NodeOf Nat) Nat
+  seen : NodeTable
   located : Nat
   locations : SnocList FC
 
 initial : Freezing
-initial = MkFreezing Z [<] [<] [<] SortedMap.empty Z [<]
+initial = MkFreezing Z [<] [<] [<] NTEmpty Z [<]
 
 ||| Freezing one definition's terms into one arena.
 export
@@ -552,14 +661,15 @@ record Part (a : Type) where
 
 -- The node's id: the one already made if there is one, or a new one.
 intern : NodeOf Nat -> Nat -> Nat -> Freezing -> Part Nat
-intern n sz bd st
-    = case SortedMap.lookup n st.seen of
+intern n sz bd st@(MkFreezing made built sizes bounds seen located locations)
+    = let h = hashNode n in
+      case ntLookup h n seen of
            Just i => MkPart st i sz bd
            Nothing =>
-             MkPart (MkFreezing (S st.made) (st.built :< n) (st.sizes :< sz) (st.bounds :< bd)
-                                (SortedMap.insert n st.made st.seen)
-                                st.located st.locations)
-                    st.made sz bd
+             MkPart (MkFreezing (S made) (built :< n) (sizes :< sz) (bounds :< bd)
+                                (ntInsert h n made seen)
+                                located locations)
+                    made sz bd
 
 -- An occurrence's location, the next in preorder.
 locate : FC -> Freezing -> Freezing
@@ -612,19 +722,6 @@ mutual
             MkPart st2 is ns bs = frozenTerms ts st1 in
             MkPart st2 (i :: is) (n + ns) (maximum b bs)
 
-  -- A node with one child: its location, then the child.
-  frozenOne : FC -> (Nat -> NodeOf Nat) -> Term vars -> Freezing -> Part Nat
-  frozenOne fc mk t st
-      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
-            intern (mk i) (S n) b st1
-
-  -- A node with two children: its location, then each child in turn.
-  frozenTwo : FC -> (Nat -> Nat -> NodeOf Nat) -> Term vars -> Term vars -> Freezing -> Part Nat
-  frozenTwo fc mk t u st
-      = let MkPart st1 i n b = frozenTerm t (locate fc st)
-            MkPart st2 j m c = frozenTerm u st1 in
-            intern (mk i j) (S (n + m)) (maximum b c) st2
-
   frozenTerm : Term vars -> Freezing -> Part Nat
   frozenTerm (Local fc l idx _) st = intern (SLocal l idx) 1 (S idx) (locate fc st)
   frozenTerm (Ref fc nt n) st = intern (SRef nt n) 1 0 (locate fc st)
@@ -635,15 +732,30 @@ mutual
       = let MkPart st1 b' nb bb = frozenBinder b (locate fc st)
             MkPart st2 s ns bs = frozenTerm sc st1 in
             intern (SBind x b' s) (S (nb + ns)) (maximum bb (pred bs)) st2
-  frozenTerm (App fc f a) st = frozenTwo fc SApp f a st
-  frozenTerm (As fc u a p) st = frozenTwo fc (SAs u) a p st
-  frozenTerm (TDelayed fc r t) st = frozenOne fc (SDelayed r) t st
-  frozenTerm (TDelay fc d ty t) st = frozenTwo fc (SDelay d) ty t st
-  frozenTerm (TForce fc r t) st = frozenOne fc (SForce r) t st
+  frozenTerm (App fc f a) st
+      = let MkPart st1 i n b = frozenTerm f (locate fc st)
+            MkPart st2 j m c = frozenTerm a st1 in
+            intern (SApp i j) (S (n + m)) (maximum b c) st2
+  frozenTerm (As fc u a p) st
+      = let MkPart st1 i n b = frozenTerm a (locate fc st)
+            MkPart st2 j m c = frozenTerm p st1 in
+            intern (SAs u i j) (S (n + m)) (maximum b c) st2
+  frozenTerm (TDelayed fc r t) st
+      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
+            intern (SDelayed r i) (S n) b st1
+  frozenTerm (TDelay fc d ty t) st
+      = let MkPart st1 i n b = frozenTerm ty (locate fc st)
+            MkPart st2 j m c = frozenTerm t st1 in
+            intern (SDelay d i j) (S (n + m)) (maximum b c) st2
+  frozenTerm (TForce fc r t) st
+      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
+            intern (SForce r i) (S n) b st1
   frozenTerm (PrimVal fc k) st = intern (SPrim k) 1 0 (locate fc st)
   frozenTerm (Erased fc Placeholder) st = intern (SErased Placeholder) 1 0 (locate fc st)
   frozenTerm (Erased fc Impossible) st = intern (SErased Impossible) 1 0 (locate fc st)
-  frozenTerm (Erased fc (Dotted t)) st = frozenOne fc (\i => SErased (Dotted i)) t st
+  frozenTerm (Erased fc (Dotted t)) st
+      = let MkPart st1 i n b = frozenTerm t (locate fc st) in
+            intern (SErased (Dotted i)) (S n) b st1
   frozenTerm (TType fc u) st = intern (SType u) 1 0 (locate fc st)
 
 ||| A term frozen into the definition's arena, every subterm the arena

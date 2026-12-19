@@ -137,13 +137,23 @@ isUserName _ = True
 
 export
 isRF : Name -> Maybe (Namespace, Ident)
-isRF (NS ns n) = map (mapFst (ns <.>)) (isRF n)
+isRF (NS ns n) = go ns n
+  where
+    go : Namespace -> Name -> Maybe (Namespace, Ident)
+    go acc (NS ns' inner) = go (acc <.> ns') inner
+    go acc (UN (Field f)) = Just (acc, f)
+    go _ _ = Nothing
 isRF (UN (Field n)) = Just (emptyNS, n)
 isRF _ = Nothing
 
 isUN : Name -> Maybe (Namespace, UserName)
 isUN (UN un) = Just (emptyNS, un)
-isUN (NS ns n) = map (mapFst (ns <.>)) (isUN n)
+isUN (NS ns n) = go ns n
+  where
+    go : Namespace -> Name -> Maybe (Namespace, UserName)
+    go acc (NS ns' inner) = go (acc <.> ns') inner
+    go acc (UN un) = Just (acc, un)
+    go _ _ = Nothing
 isUN _ = Nothing
 
 isBasic : UserName -> Maybe Ident
@@ -178,7 +188,11 @@ nameRoot (Resolved i) = "$" ++ show i
 
 export
 splitNS : Name -> (Namespace, Name)
-splitNS (NS ns nm) = mapFst (ns <.>) (splitNS nm)
+splitNS (NS ns nm) = go ns nm
+  where
+    go : Namespace -> Name -> (Namespace, Name)
+    go acc (NS ns' inner) = go (acc <.> ns') inner
+    go acc inner = (acc, inner)
 splitNS nm = (emptyNS, nm)
 
 --- Drop a namespace from a name
@@ -291,21 +305,32 @@ prettyOp : Bool -> Name -> Doc Void
 prettyOp b nm = parenthesise (isPrettyOp b nm) (prettyName nm)
 
 -- Public, so that a proof reads off what comparing two names compares.
-public export
-Eq UserName where
-  (==) (Basic x) (Basic y) = x == y
-  (==) (Field x) (Field y) = x == y
-  (==) Underscore Underscore = True
-  (==) _ _ = False
+public export %inline
+eqUserName : UserName -> UserName -> Bool
+eqUserName (Basic x) (Basic y) = identId x == identId y
+eqUserName (Field x) (Field y) = identId x == identId y
+eqUserName Underscore Underscore = True
+eqUserName _ _ = False
 
 public export
+Eq UserName where
+  (==) = eqUserName
+
+-- Every recursive arm is a self-tail-call so `TailLoop` lowers `Eq Name` to
+-- a flat register loop without frame stacks; the overwhelmingly common
+-- `NS ns (UN x)` shape compares its leaf inline with zero recursion.
+public export
 Eq Name where
-    (==) (NS ns n) (NS ns' n') = n == n' && ns == ns'
-    (==) (UN x) (UN y) = x == y
-    (==) (MN x y) (MN x' y') = y == y' && x == x'
-    (==) (PV x y) (PV x' y') = x == x' && y == y'
+    (==) (NS ns n) (NS ns' n') = case n of
+      UN (Basic x) => case n' of
+        UN (Basic y) => identId x == identId y && ns == ns'
+        _ => False
+      _ => ns == ns' && n == n'
+    (==) (UN x) (UN y) = eqUserName x y
+    (==) (MN x y) (MN x' y') = y == y' && identId x == identId x'
+    (==) (PV x y) (PV x' y') = y == y' && x == x'
     (==) (DN _ n) (DN _ n') = n == n'
-    (==) (Nested x y) (Nested x' y') = x == x' && y == y'
+    (==) (Nested (a, b) y) (Nested (a', b') y') = a == a' && b == b' && y == y'
     (==) (CaseBlock x y) (CaseBlock x' y') = y == y' && x == x'
     (==) (WithBlock x y) (WithBlock x' y') = y == y' && x == x'
     (==) (Resolved x) (Resolved x') = x == x'
@@ -348,6 +373,10 @@ nameTag (Resolved {}) = 9
 -- texts. A qualified name's root comes first, as it differs
 -- more often than its namespace.
 namesBy : IdentOrder -> Name -> Name -> Ordering
+namesBy order (NS x (UN y)) (NS x' (UN y'))
+    = case userNamesBy order y y' of
+           EQ => compareNamespacesBy order x x'
+           o => o
 namesBy order (NS x y) (NS x' y')
     = case namesBy order y y' of
            EQ => compareNamespacesBy order x x'
@@ -362,9 +391,11 @@ namesBy order (PV x y) (PV x' y')
            EQ => namesBy order x x'
            o => o
 namesBy order (DN _ n) (DN _ n') = namesBy order n n'
-namesBy order (Nested x y) (Nested x' y')
+namesBy order (Nested (a, b) y) (Nested (a', b') y')
     = case namesBy order y y' of
-           EQ => compare x x'
+           EQ => case compare a a' of
+                      EQ => compare b b'
+                      o => o
            o => o
 namesBy order (CaseBlock x y) (CaseBlock x' y')
     = case compare y y' of

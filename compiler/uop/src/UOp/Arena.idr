@@ -7,8 +7,6 @@ module UOp.Arena
 
 import Array
 import Concurrent.Parallel
-import Control.Applicative.Const
-import Control.Monad.Identity
 import Data.Bits
 import Data.DPair
 import Data.List
@@ -379,45 +377,75 @@ withNodeTyAndSrc t n (Remapped ss eq) = allocatedNode n.nodeId t n.home ss n.ins
 
 -- Traverse owned child scopes and jump destinations in one place. A change
 -- of label leaves the binding, input count and output type unchanged.
-traverseRegionEdges : Applicative f => (child, target : RegionId -> f RegionId) ->
-                      UOpNode -> f UOpNode
-traverseRegionEdges _ target (BindNode u t h xs (InstJump r) ty ar) =
-  (\p => BindNode u t h xs (InstJump p) ty ar) <$> target r
-traverseRegionEdges f _ (BindNode u t h xs (InstSwitch arms d) ty ar) =
-  (\as, z => BindNode u t h xs (InstSwitch as z) ty ar) <$> traverseArms f arms <*> f d
-traverseRegionEdges f _ (BindNode u t h xs (InstLambda cid r) ty ar) =
-  (\p => BindNode u t h xs (InstLambda cid p) ty ar) <$> f r
-traverseRegionEdges f _ (BindNode u t h xs (InstMemoDelay caf r) ty ar) =
-  (\p => BindNode u t h xs (InstMemoDelay caf p) ty ar) <$> f r
-traverseRegionEdges f _ (BindNode u t h xs (InstArrayBuild rank r) ty ar) =
-  (\p => BindNode u t h xs (InstArrayBuild rank p) ty ar) <$> f r
-traverseRegionEdges f _ (BindNode u t h xs (InstArrayUpdate r) ty ar) =
-  (\p => BindNode u t h xs (InstArrayUpdate p) ty ar) <$> f r
-traverseRegionEdges f _ (BindNode u t h xs (InstRange ax r) ty ar) =
-  (\p => BindNode u t h xs (InstRange ax p) ty ar) <$> f r
-traverseRegionEdges f _ (BindNode u t h xs (InstReduce ac fp r) ty ar) =
-  (\p => BindNode u t h xs (InstReduce ac fp p) ty ar) <$> f r
-traverseRegionEdges _ _ n = pure n
-
 public export
 traverseNodeRegions : Applicative f => (RegionId -> f RegionId) -> UOpNode -> f UOpNode
-traverseNodeRegions f = traverseRegionEdges f f
+traverseNodeRegions f (BindNode u t h xs (InstJump r) ty ar) =
+  (\p => BindNode u t h xs (InstJump p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstSwitch arms d) ty ar) =
+  (\as, z => BindNode u t h xs (InstSwitch as z) ty ar) <$> traverseArms f arms <*> f d
+traverseNodeRegions f (BindNode u t h xs (InstLambda cid r) ty ar) =
+  (\p => BindNode u t h xs (InstLambda cid p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstMemoDelay caf r) ty ar) =
+  (\p => BindNode u t h xs (InstMemoDelay caf p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstArrayBuild rank r) ty ar) =
+  (\p => BindNode u t h xs (InstArrayBuild rank p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstArrayUpdate r) ty ar) =
+  (\p => BindNode u t h xs (InstArrayUpdate p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstRange ax r) ty ar) =
+  (\p => BindNode u t h xs (InstRange ax p) ty ar) <$> f r
+traverseNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
+  (\p => BindNode u t h xs (InstReduce ac fp p) ty ar) <$> f r
+traverseNodeRegions _ n = pure n
+
+mapArms : (RegionId -> RegionId) -> List (Integer, RegionId) -> List (Integer, RegionId)
+mapArms _ [] = []
+mapArms f ((k, r) :: rs) = (k, f r) :: mapArms f rs
+
+armRegions : List (Integer, RegionId) -> List RegionId -> List RegionId
+armRegions [] tail = tail
+armRegions ((_, r) :: rs) tail = r :: armRegions rs tail
 
 public export
 mapNodeRegions : (RegionId -> RegionId) -> UOpNode -> UOpNode
-mapNodeRegions f n = runIdentity (traverseNodeRegions (Id . f) n)
+mapNodeRegions f (BindNode u t h xs (InstJump r) ty ar) =
+  BindNode u t h xs (InstJump (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstSwitch arms d) ty ar) =
+  BindNode u t h xs (InstSwitch (mapArms f arms) (f d)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstLambda cid r) ty ar) =
+  BindNode u t h xs (InstLambda cid (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstMemoDelay caf r) ty ar) =
+  BindNode u t h xs (InstMemoDelay caf (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstArrayBuild rank r) ty ar) =
+  BindNode u t h xs (InstArrayBuild rank (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstArrayUpdate r) ty ar) =
+  BindNode u t h xs (InstArrayUpdate (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstRange ax r) ty ar) =
+  BindNode u t h xs (InstRange ax (f r)) ty ar
+mapNodeRegions f (BindNode u t h xs (InstReduce ac fp r) ty ar) =
+  BindNode u t h xs (InstReduce ac fp (f r)) ty ar
+mapNodeRegions _ n = n
 
 public export
 viewNode : UOpNode -> (Ty, List UOpId, Instruction)
 viewNode n = (n.ty, n.src, n.instr)
 
 export
-nodeRefRegions : UOpNode -> List RegionId
-nodeRefRegions n = runConst (traverseNodeRegions (\r => MkConst [r]) n)
+childRegionsOfNode : UOpNode -> List RegionId
+childRegionsOfNode n = case n.instr of
+  InstSwitch arms d  => armRegions arms [d]
+  InstLambda _ r     => [r]
+  InstMemoDelay _ r  => [r]
+  InstArrayBuild _ r => [r]
+  InstArrayUpdate r  => [r]
+  InstRange _ r      => [r]
+  InstReduce _ _ r   => [r]
+  _                  => []
 
 export
-childRegionsOfNode : UOpNode -> List RegionId
-childRegionsOfNode n = runConst (traverseRegionEdges (\r => MkConst [r]) pure n)
+nodeRefRegions : UOpNode -> List RegionId
+nodeRefRegions n = case n.instr of
+  InstJump r => [r]
+  _          => childRegionsOfNode n
 
 ||| A reduction has exactly one extent, seed and element producer.
 ||| The accumulator result comes from the checked operation.

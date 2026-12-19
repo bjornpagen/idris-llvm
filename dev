@@ -53,7 +53,9 @@ fi
 # A rebuild of the compiler always starts from the checked-out Idris source.
 # Other commands can use the tool installed with the last verified compiler.
 if [ "${1-}" != self ] && native=$(cd "$root/build/self/native" 2>/dev/null && pwd -P) &&
-    native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ]; then
+    native_ready && [ -x "$release/client/dev" ] && [ -s "$release/client/dev" ] &&
+    [ -d "$release/src/dev" ] && diff -rq -x Core "$root/tools/idris" "$release/src/dev" >/dev/null 2>&1 &&
+    cmp -s "$root/compiler/checker/src/Core/ParallelCheck.idr" "$release/src/dev/Core/ParallelCheck.idr"; then
   export IDRIS_LLVM_TOOL="$release/client/dev"
 else
   stock="$root/.toolchain/idris2/bin/idris2"

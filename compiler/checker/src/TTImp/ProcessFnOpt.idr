@@ -102,11 +102,10 @@ processFnOpt fc _ ndef (SpecArgs ns)
     collectDDeps : ClosedNF -> Core (List Name)
     collectDDeps (NBind tfc x (Pi _ _ _ nty) sc)
         = do defs <- get Ctxt
-             let empty = clearDefs defs
              sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref tfc Bound x))
              if x `elem` ns
                 then collectDDeps sc'
-                else do aty <- quote empty Env.empty nty
+                else do aty <- quoteCleared defs Env.empty nty
                         -- Get names depended on by nty
                         let deps = keys (getRefs (UN Underscore) aty)
                         rest <- collectDDeps sc'
@@ -162,7 +161,6 @@ processFnOpt fc _ ndef (SpecArgs ns)
                   List (Name, Nat) -> ClosedNF -> Core NatSet
     collectSpec acc ddeps ps (NBind tfc x (Pi _ _ _ nty) sc)
         = do defs <- get Ctxt
-             let empty = clearDefs defs
              sc' <- applyScope defs sc (toClosure defaultOpts Env.empty (Ref tfc Bound x))
              if x `elem` ns
                 then do deps <- getDeps True !(evalClosure defs nty) NameMap.empty
