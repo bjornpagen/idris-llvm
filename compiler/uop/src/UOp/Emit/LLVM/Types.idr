@@ -269,13 +269,22 @@ public export
 escapeLlvmString : String -> String
 escapeLlvmString = escapeBytes . utf8Bytes
 
+isBareLlvmIdent : String -> Nat -> Bool
+isBareLlvmIdent _ Z = False
+isBareLlvmIdent s (S rest) =
+  isBareIdentChar True (StrIter.strCharAt s 0) && scan rest 1
+  where
+    scan : Nat -> Int -> Bool
+    scan Z _ = True
+    scan (S k) i = isBareIdentChar False (StrIter.strCharAt s i) && scan k (i + 1)
+
 public export
 llvmIdent : String -> String
-llvmIdent s = case unpack s of
-  []        => "\"\""
-  (c :: cs) => if isBareIdentChar True c && all (isBareIdentChar False) cs
-                 then s
-                 else "\"" ++ escapeBytes (concatMap encodeUtf8Char (c :: cs)) ++ "\""
+llvmIdent s =
+  let n = length s
+  in if n == 0 then "\"\""
+     else if isBareLlvmIdent s n then s
+     else "\"" ++ escapeLlvmString s ++ "\""
 
 public export
 llvmGlobalRef : String -> String

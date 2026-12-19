@@ -128,10 +128,12 @@ unsafe fn pop_on(s: &mut Stack, bytes: i64) {
     }
 }
 
+// Single unified cold fallback for multi-shard accesses and chunk growth or
+// retirement so inlined frame push/pop emit only one cold call stub per site.
 #[cfg(not(target_arch = "wasm64"))]
 #[cold]
 #[inline(never)]
-unsafe fn push_multi(bytes: i64) -> *mut u8 {
+unsafe fn push_slow(bytes: i64) -> *mut u8 {
     unsafe { push_on(&mut *active(), bytes) }
 }
 
@@ -145,7 +147,7 @@ unsafe fn top_multi() -> *mut u8 {
 #[cfg(not(target_arch = "wasm64"))]
 #[cold]
 #[inline(never)]
-unsafe fn pop_multi(bytes: i64) {
+unsafe fn pop_slow(bytes: i64) {
     unsafe { pop_on(&mut *active(), bytes) }
 }
 
@@ -155,10 +157,17 @@ unsafe fn pop_multi(bytes: i64) {
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_push(bytes: i64) -> *mut u8 {
     #[cfg(not(target_arch = "wasm64"))]
-    if let Some(local) = crate::platform::local::sole() {
-        return unsafe { push_on(&mut (*local.cast::<memory::Local>()).frames, bytes) };
-    } else {
-        return unsafe { push_multi(bytes) };
+    unsafe {
+        let frame = bytes as usize;
+        if let Some(local) = crate::platform::local::sole() {
+            let s = &mut (*local.cast::<memory::Local>()).frames;
+            let base = s.top;
+            if frame <= s.limit.addr() - base.addr() {
+                s.top = base.wrapping_add(frame);
+                return base;
+            }
+        }
+        push_slow(bytes)
     }
     #[cfg(target_arch = "wasm64")]
     unsafe {
@@ -187,10 +196,16 @@ pub unsafe extern "C" fn idris_rt_frame_top() -> *mut u8 {
 #[inline]
 pub unsafe extern "C" fn idris_rt_frame_pop(bytes: i64) {
     #[cfg(not(target_arch = "wasm64"))]
-    if let Some(local) = crate::platform::local::sole() {
-        unsafe { pop_on(&mut (*local.cast::<memory::Local>()).frames, bytes) };
-    } else {
-        unsafe { pop_multi(bytes) };
+    unsafe {
+        if let Some(local) = crate::platform::local::sole() {
+            let s = &mut (*local.cast::<memory::Local>()).frames;
+            let next = s.top.wrapping_sub(bytes as usize);
+            if next != s.first {
+                s.top = next;
+                return;
+            }
+        }
+        pop_slow(bytes);
     }
     #[cfg(target_arch = "wasm64")]
     unsafe {
