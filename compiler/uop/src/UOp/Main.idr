@@ -25,7 +25,7 @@ import UOp.Pass.ExpandReuse
 import UOp.Pass.AegraphTest
 import UOp.Pass.DropSpecTest
 import UOp.Pass.SoAUnboxTest
-import UOp.Pass.STOctagonTest
+import UOp.Pass.DivConstTest
 import UOp.Pass.TailTrmcTest
 import UOp.Schedule.Test
 import UOp.Emit.TPU.Test
@@ -620,7 +620,7 @@ main = do
      Delay runHardwareChecks,
      Delay contracts,
      Delay runPassSuite,
-     Delay runOctagonSuite,
+     Delay runDivConstSuite,
      Delay runTailTrmcSuite,
      Delay runScheduleTestSuite,
      Delay UOp.Emit.TPU.Test.runSuite,
