@@ -240,6 +240,7 @@ record CompileCli where
   debugInfo      : Bool
   timeTrace      : Maybe String
   rustPackages   : List String
+  hostPackages   : List String
 
 public export
 record SourceOptions where
@@ -292,11 +293,12 @@ record RawCli where
   debugInfo      : Bool
   timeTrace      : Maybe String
   rustPackages   : List String
+  hostPackages   : List String
 
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
-  CguAuto AdmittedShards False False False True True LtoCacheDefault False Nothing []
+  CguAuto AdmittedShards False False False True True LtoCacheDefault False Nothing [] []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -328,6 +330,7 @@ usageText =
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
   ++ "  --rust-package <dir>          Verify and link a Rust2Idris native package\n"
+  ++ "  --host-package <dir>          Verify and link a separately verified native host component\n"
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
   ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
   ++ "  --no-lto-cache                Disable incremental ThinLTO cache\n"
@@ -376,7 +379,7 @@ parseCli args = go args emptyRawCli
                         _          => SingleShard
           cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy placement
                     r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache
-                    r.debugInfo r.timeTrace r.rustPackages
+                    r.debugInfo r.timeTrace r.rustPackages r.hostPackages
           inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
                   _ => Left "checking and interface queries do not write output files"
@@ -442,6 +445,7 @@ parseCli args = go args emptyRawCli
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
     go ("--shards=1" :: rest) r            = go rest ({ placement := SingleShard } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
+    go ("--host-package" :: d :: rest) r   = go rest ({ hostPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
     go ("--debug" :: rest) r               = go rest ({ debugInfo := True } r)
     go ("-g" :: rest) r                    = go rest ({ debugInfo := True } r)

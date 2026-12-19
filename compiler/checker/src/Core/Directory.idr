@@ -60,6 +60,7 @@ ttcInstallDirectory lib =
 
 -- The directories a TTC is searched for in after the build directory, each
 -- with what finding one there says of it.
+export
 extraSearchDirectories : {auto c : Ref Ctxt Defs} -> Core (List (String, Found))
 extraSearchDirectories =
   do d <- getDirs

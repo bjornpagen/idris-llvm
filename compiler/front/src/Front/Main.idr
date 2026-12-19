@@ -156,8 +156,9 @@ compileBinding cfg dir pkg = do
 
 rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
 rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
-  -- A restored provider can have an older timestamp than the application
-  -- or its generated TTCs. Keep both under the same verified source key.
+  -- Record the verified native/host source key on the checker session so every
+  -- module's KT128 BuildKey invalidates automatically when a provider changes.
+  updateSession ({ nativeSourceKey := Just native.sourceKey })
   dirs <- getDirs
   when (isNothing dirs.output_dir) $ setOutputDir (Just (dirs.build_dir </> "exec"))
   setBuildDir (dirs.build_dir </> "bindings" </> native.sourceKey)

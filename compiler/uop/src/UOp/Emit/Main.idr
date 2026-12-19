@@ -228,17 +228,15 @@ record NativeBindings where
   providers : List RustPackage
   tools : ToolchainPaths
 
-loadRust : HwTarget -> ToolchainPaths -> List String -> IO NativeBindings
-loadRust hw tc paths = do
-  Just cwd <- currentDir | Nothing => failExit "cannot resolve Rust package directory"
+loadVerified : HwTarget -> ToolchainPaths -> String -> List String -> List String -> IO NativeBindings
+loadVerified hw tc label verifierCmd paths = do
+  Just cwd <- currentDir | Nothing => failExit ("cannot resolve " ++ label ++ " directory")
   let dirs = map (\p => if isPrefixOf "/" p then p else cwd ++ "/" ++ p) paths
-  Right ids <- runCommand "Rust package verification" Nothing
-    (["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
-      "--native-bindings", show (hwPageBytes hw)] ++ dirs)
+  Right ids <- runCommand (label ++ " verification") Nothing (verifierCmd ++ dirs)
     | Left msg => failExit msg
-  let (key :: digests) = words ids | [] => failExit "missing Rust binding key"
+  let (key :: digests) = words ids | [] => failExit ("missing " ++ label ++ " binding key")
   unless (length key == 64 && all isHexDigit (unpack key) && length dirs == length digests) $
-    failExit "invalid Rust binding receipt"
+    failExit ("invalid " ++ label ++ " binding receipt")
   providers <- traverse load (zip dirs digests)
   pure (MkNativeBindings key providers tc)
   where
@@ -246,8 +244,19 @@ loadRust hw tc paths = do
     load (dir, digest) = do
       Right bs <- readBinaryFile (dir ++ "/native/imports.r2i") | Left msg => failExit msg
       pkg <- either (failExit . show) pure (decodeRustPackage hw dir bs)
-      unless (pkg.digest == digest) (failExit ("Rust contract changed at " ++ dir))
+      unless (pkg.digest == digest) (failExit (label ++ " contract changed at " ++ dir))
       pure pkg
+
+loadRust : HwTarget -> ToolchainPaths -> List String -> IO NativeBindings
+loadRust hw tc paths =
+  loadVerified hw tc "Rust package"
+    ["env", "IDRIS_LLVM_RUNTIME_DIR=" ++ tc.runtimeDir, "rust2idris", "verify",
+     "--native-bindings", show (hwPageBytes hw)] paths
+
+loadHost : HwTarget -> String -> ToolchainPaths -> List String -> IO NativeBindings
+loadHost hw root tc paths =
+  loadVerified hw tc "host package"
+    [root ++ "/packages/native-host/host-verify", "--native-bindings", show (hwPageBytes hw)] paths
 
 public export
 record BuildInputs where
@@ -256,26 +265,39 @@ record BuildInputs where
   leaves : RustRegistry
   bindings : Maybe NativeBindings
 
+loadAllBindings : HwTarget -> String -> ToolchainPaths -> List String -> List String -> IO (Maybe NativeBindings)
+loadAllBindings _  _    _  []    []    = pure Nothing
+loadAllBindings hw _    tc rDirs []    = Just <$> loadRust hw tc rDirs
+loadAllBindings hw root tc []    hDirs = Just <$> loadHost hw root tc hDirs
+loadAllBindings hw root tc rDirs hDirs = do
+  rb <- loadRust hw tc rDirs
+  hb <- loadHost hw root tc hDirs
+  pure (Just (MkNativeBindings (rb.sourceKey ++ "-" ++ hb.sourceKey) (rb.providers ++ hb.providers) tc))
+
 export
 loadInputs : CompileCli -> IO BuildInputs
-loadInputs cli = case (cli.targetSpec, cli.rustPackages) of
-  (SpecHost, []) => do
+loadInputs cli = case (cli.targetSpec, cli.rustPackages, cli.hostPackages) of
+  (SpecHost, [], []) => do
     tc <- discoverToolchain
     tp <- resolveRuntimeTarget tc SpecHost
     pure (MkBuildInputs tp noImports Nothing)
-  (SpecHost, dirs) => do
+  (SpecHost, rDirs, hDirs) => do
+    root <- discoverRoot
     tc <- discoverToolchain
     tp <- resolveRuntimeTarget tc SpecHost
-    bindings <- loadRust tp.hw tc dirs
-    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
-    pure (MkBuildInputs tp imports (Just bindings))
-  (SpecConcrete tid, []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
-  (SpecConcrete tid, dirs) => do
+    mb <- loadAllBindings tp.hw root tc rDirs hDirs
+    let provs = maybe [] (.providers) mb
+    Right imports <- pure (rustLeaves provs) | Left msg => failExit (show msg)
+    pure (MkBuildInputs tp imports mb)
+  (SpecConcrete tid, [], []) => pure (MkBuildInputs (targetProfileFor tid) noImports Nothing)
+  (SpecConcrete tid, rDirs, hDirs) => do
     let tp = targetProfileFor tid
+    root <- discoverRoot
     tc <- discoverToolchain
-    bindings <- loadRust tp.hw tc dirs
-    Right imports <- pure (rustLeaves bindings.providers) | Left msg => failExit (show msg)
-    pure (MkBuildInputs tp imports (Just bindings))
+    mb <- loadAllBindings tp.hw root tc rDirs hDirs
+    let provs = maybe [] (.providers) mb
+    Right imports <- pure (rustLeaves provs) | Left msg => failExit (show msg)
+    pure (MkBuildInputs tp imports mb)
 
 emitProgram : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
 emitProgram tracer cli (MkBuildInputs tp imports bindings) product planned = do

@@ -267,24 +267,8 @@ readHeader path origin
             | Left err => throw (FileErr path err)
          pure (sb, !(headerFrom path origin sb))
 
-||| Determine if the TTC is outdated based on any of the given
-||| source or dependency source file names.
-export
-isTTCOutdated : {auto c : Ref Ctxt Defs} ->
-                (ttcFile : String) ->
-                (sourceFiles : List String) ->
-                Core Bool
-isTTCOutdated ttcFile sourceFiles
-  = do ttcTime  <- modTime ttcFile
-       srcTimes <- traverse modTime sourceFiles
-       log "module.hash" 20 $
-         unlines $
-           "Checking whether source code mod times are newer than \{show ttcTime}; src times:"
-           :: zipWith (\ src, tm => "\{src} : \{show tm}") sourceFiles srcTimes
-       pure $ any (>= ttcTime) srcTimes
-
-||| Process everything in the module, which the build decided to rebuild
-||| (`needsBuilding`), and give the errors found.
+||| Process everything in the module, which the unified snapshot checker decided
+||| to elaborate (`Idris.Snapshot`), and return the errors and parsed declarations.
 export
 processMod : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
@@ -339,29 +323,3 @@ processMod sourceFileName msg sourcebytes origin
                     getTotalityErrors
         pure (errs ++ totErrs, decls mod))
           (\err => pure ([err], []))
-
--- Publish the TTC only after processing every declaration successfully.
-export
-process : {auto c : Ref Ctxt Defs} ->
-          {auto u : Ref UST UState} ->
-          {auto dl : Ref DLY DelayedElabs} ->
-          {auto s : Ref Syn SyntaxInfo} ->
-          {auto o : Ref ROpts REPLOpts} ->
-          (msgPrefix : Doc IdrisAnn) ->
-          (buildMsg : Doc IdrisAnn) ->
-          FileName -> SourceBuf ->
-          (moduleIdent : ModuleIdent) ->
-          (ttcFileName : String) ->
-          Core (List Error)
-process msgPrefix buildMsg sourceFileName sb ident ttcFileName
-    =    catch (do (errs, _) <- logTime 1 ("Elaborating " ++ sourceFileName) $
-                              processMod sourceFileName
-                                         (msgPrefix <++> "Building" <++> buildMsg)
-                                         sb ident
-                   if isNil errs
-                      then
-                        do makeBuildDirectory ident
-                           writeToTTC !(get Syn) sourceFileName !(moduleNumber (!(get Ctxt)).files ident) ttcFileName
-                           pure []
-                      else do pure errs)
-               (\err => pure [err])

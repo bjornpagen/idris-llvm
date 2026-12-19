@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# T02 regression: five-step fixed-timestamp transitive public import soundness
+# (Leaf -> Via -> Main) plus cold-oracle parity.
+set -eu
+
+COMPILER="${IDRIS_LLVM_COMPILER:-}"
+PREFIX="${IDRIS_LLVM_PREFIX:-}"
+if [ -z "$COMPILER" ]; then
+  echo "Set IDRIS_LLVM_COMPILER and IDRIS_LLVM_PREFIX" >&2
+  exit 2
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/checker-ttc-inputs.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+run_step() {
+  mode="$1"
+  leaf_val="$2"
+  expect_val="$3"
+  dir="$TMP/$mode"
+  mkdir -p "$dir"
+  cat > "$dir/Leaf.idr" <<EOF
+module Leaf
+public export
+value : Nat
+value = $leaf_val
+EOF
+  cat > "$dir/Via.idr" <<'EOF'
+module Via
+import public Leaf
+EOF
+  cat > "$dir/Main.idr" <<EOF
+module Main
+import Via
+%unbound_implicits off
+ok : value = $expect_val
+ok = Refl
+main : IO ()
+main = putStrLn "ok"
+EOF
+  touch -t 200101010000 "$dir/Leaf.idr" "$dir/Via.idr" "$dir/Main.idr"
+  if [ "$mode" = "cold" ]; then
+    rm -rf "$dir/out.uir" "$dir/out.uir.idris-build"
+  fi
+  if "$COMPILER" --prefix "$PREFIX" --total --emit=request -o "$dir/out.uir" "$dir/Main.idr" >"$dir/out.log" 2>&1; then
+    echo "$mode $leaf_val $expect_val accepted"
+  else
+    if grep -q "ok" "$dir/out.log"; then
+      echo "$mode $leaf_val $expect_val refused(ok)"
+    else
+      echo "$mode $leaf_val $expect_val refused(other)"
+      cat "$dir/out.log" >&2
+    fi
+  fi
+}
+
+for mode in warm cold; do
+  for pair in "1 1" "2 1" "2 2" "1 2" "1 1"; do
+    set -- $pair
+    run_step "$mode" "$1" "$2"
+  done
+done

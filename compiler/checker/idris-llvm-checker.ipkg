@@ -7,7 +7,7 @@ license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"
 
-depends = typecomb, idris-linear, idris-array
+depends = typecomb, idris-linear, idris-array, idris-hash
 
 modules =
     Algebra,
@@ -19,6 +19,7 @@ modules =
     Core.Binary,
     Core.Binary.Prims,
     Core.Binary.Tables,
+    Core.BuildKey,
     Core.Case.CaseBuilder,
     Core.Case.CaseTree,
     Core.Case.Util,
@@ -96,8 +97,10 @@ modules =
     Idris.ProcessIdr,
     Idris.REPL.Common,
     Idris.REPL.Opts,
+    Idris.Resident,
     Idris.Resugar,
     Idris.SetOptions,
+    Idris.Snapshot,
     Idris.Syntax,
     Idris.Syntax.Builtin,
     Idris.Syntax.Pragmas,

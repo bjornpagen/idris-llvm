@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "contract": "patchflight/host-abi/v1",
+  "abiRevision": 1,
+  "contractDigest": "bbef2850f7058540ab294505c85c3e551320f2e7a2051214a7fa0b8578488df4",
+  "contractDigestPrefixHex": "0xbbef2850f7058540",
+  "llvmTarget": "arm64-apple-macosx",
+  "pageBytes": 16384,
+  "archive": "libidris_tokio_host.a",
+  "archiveBytes": 72428728,
+  "allocator": "std::alloc::System (disjoint from Idris snmalloc)",
+  "panicStrategy": "unwind-contained-at-c-abi-and-tokio-task-boundary",
+  "singleTokioRuntime": true,
+  "zeroIdrisCallbacks": true,
+  "zeroForeignHeapBorrows": true,
+  "capabilities": [
+    "http_hyper_v1",
+    "pg_pipeline_v1",
+    "pijul_native_v1",
+    "aws_sdk_v1",
+    "checker_resident_v1"
+  ],
+  "limits": {
+    "maxInFlightRequests": 1024,
+    "maxBufferedBytesPerStream": 262144,
+    "maxBlockingPoolThreads": 8,
+    "maxPayloadBytes": 16777216,
+    "reservedCancelCapacity": 64
+  },
+  "measuredEntryFramesBytes": {
+    "contractDigestPrefix": 64,
+    "hostInit": 960,
+    "hostAdmit": 512,
+    "hostCancel": 32,
+    "hostPoll": 352,
+    "hostStats": 48,
+    "hostShutdown": 512
+  },
+  "externalUndefinedSymbolCount": 814,
+  "externalUndefinedSample": [
+    "_CCRandomGenerateBytes",
+    "__NSGetArgc",
+    "__NSGetArgv",
+    "__NSGetEnviron",
+    "__NSGetExecutablePath",
+    "__Unwind_Backtrace",
+    "__Unwind_DeleteException",
+    "__Unwind_GetCFA",
+    "__Unwind_GetDataRelBase",
+    "__Unwind_GetIP",
+    "__Unwind_GetIPInfo",
+    "__Unwind_GetLanguageSpecificData",
+    "__Unwind_GetRegionStart",
+    "__Unwind_GetTextRelBase",
+    "__Unwind_RaiseException",
+    "__Unwind_SetGR",
+    "__Unwind_SetIP",
+    "___error",
+    "__dyld_get_image_header",
+    "__dyld_get_image_name",
+    "__dyld_get_image_vmaddr_slide",
+    "__dyld_image_count",
+    "__exit",
+    "__tlv_atexit",
+    "_abort",
+    "_accept",
+    "_access",
+    "_bind",
+    "_calloc",
+    "_chdir",
+    "_chmod",
+    "_chown",
+    "_chroot",
+    "_clock_gettime",
+    "_close",
+    "_closedir",
+    "_confstr",
+    "_connect",
+    "_copyfile_state_alloc",
+    "_copyfile_state_free"
+  ],
+  "dependencyArtifacts": {
+    "idris_runtime": "libidris_rt.a / libidris_rt_checked.a (#![no_std], snmalloc, TLS-free, init-section-free, panic=abort)",
+    "tokio_host": "packages/native-host/dist/native/libidris_tokio_host.a (std, System allocator, tokio 1.54.2, hyper 1.12.0, postgres-protocol 0.6.13, pijul-core 1.0.0-beta.26 [GPL-2.0-or-later], SigV4 sha2/hmac, SQS Standard batch ops)",
+    "requiredLinkFlags": [
+      "-Wl,-dead_strip"
+    ],
+    "requiredLinkFlagsNote": "Dead-stripping eliminates all unreferenced git2/libgit2 symbols from pijul-core so the single executable dynamically links ONLY platform libc/libSystem with zero libgit2 dependency.",
+    "platform_dynamic": [
+      "/usr/lib/libSystem.B.dylib"
+    ]
+  },
+  "sha256": {
+    "native/imports.r2i": "e2330f78488b61bad8a7d1663e4af06694de292e84bd007c24b5fde54813b41b",
+    "native/libidris_tokio_host.a": "4cccf5d2ab04eb0329453707773a69a30ff359cefe8e139085a51dfa030fe375",
+    "native/src/Patchflight/Host.idr": "0b42c751dea0ee28a31d9191764177e95f6fcfff25c2cdfbd1278aa2f9d2bb01",
+    "native/src/Patchflight/Host/Core.idr": "7bbd8acb90785e431de95333f756df7e38dfa10055a9dfd606a52eb3f6ae0468",
+    "native/src/Patchflight/Host/DbPlan.idr": "f336fcea07bb3a530ed702cdc6612f310151e5b7b31b8778e4185db3cfcafb5d",
+    "native/src/Patchflight/Host/SqsBatch.idr": "d8e8257582e6077b415fbb7771910495c25b5bc64feee3b9824dbe23b803ebc5",
+    "native/src/Patchflight/Host/Internal/Native.idr": "6941fdb031aa58322f0c678d35f4b600f89365610bd680ba2c476bb17eb02db3"
+  }
+}

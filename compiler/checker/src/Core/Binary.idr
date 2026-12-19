@@ -6,15 +6,23 @@
 module Core.Binary
 
 import public Core.Binary.Prims
+import Core.BuildKey
 import Core.Case.CaseTree
 import Core.Context.Log
 import Core.Options
 import Core.TTC
 import Core.UnifyState
+import Hash.KT128
+import Hash.KT128.Raw
 import Idris.Syntax.Pragmas
 
+import Data.Buffer
+import Data.Maybe
+import System
+import System.Escape
 import System.File
 import System.File.Buffer
+import System.File.Process
 
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
@@ -36,7 +44,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_13_00
+ttcVersion = 1_2026_12_19_00
 
 export
 checkTTCVersion : String -> Int -> Int -> Core ()
@@ -210,26 +218,61 @@ decodeBlob tables blob
     = do b <- openBinary blob
          fromBuf {ids = tables}
 
+||| Verified TTC header metadata checked before reusing any artifact on disk.
+public export
+record TTCHeadInfo where
+  constructor MkTTCHeadInfo
+  ttcTotalReq : TotalReq
+  buildKey    : Maybe BuildKey
+  hadWarnings : Bool
+  sizeValid   : Bool
+
+record TTCHead where
+  constructor MkTTCHead
+  headTotalReq      : TotalReq
+  headBuildKey      : BuildKey
+  headHadWarnings   : Bool
+  headPayloadBytes  : Int
+  headPayloadDigest : Digest
+
+putDigest : {auto b : BinCursor} -> Digest -> Core ()
+putDigest {b} d = writeFixed b 32 (\buf, loc => ignore (writeDigest buf loc d))
+
+getDigest : {auto b : BinCursor} -> Core Digest
+getDigest {b} = do
+  Just (Just d) <- readFixed b 32 (\buf, loc => readDigest buf loc)
+    | _ => corrupt "KT128 Digest"
+  pure d
+
 ||| What a TTC file opens with, which a reader reads before the file's
-||| tables: the format, its version and the totality the module asked for,
-||| none of which holds an identifier, a name or a location.
-writeTTCHead : {auto b : BinCursor} -> TotalReq -> Core ()
-writeTTCHead req
+||| tables: the format, its version, the totality the module asked for,
+||| its 32-byte KT128 input BuildKey, warning flag, exact payload byte length,
+||| and raw KT128 payload integrity digest.
+writeTTCHead : {auto b : BinCursor} -> TTCHead -> Core ()
+writeTTCHead hd
     = do sp <- emptySpelling
          putText "TT2"
          toBuf @{Wasteful} ttcVersion
-         toBuf req
+         toBuf hd.headTotalReq
+         putDigest (buildKeyDigest hd.headBuildKey)
+         toBuf hd.headHadWarnings
+         toBuf @{Wasteful} hd.headPayloadBytes
+         putDigest hd.headPayloadDigest
 
-||| A TTC file's head, as `writeTTCHead` writes it, its version checked:
-||| the session's initial totality requirement.
-readTTCHead : {auto b : BinCursor} -> (file : String) -> Core TotalReq
+||| A TTC file's head, as `writeTTCHead` writes it, its version checked.
+readTTCHead : {auto b : BinCursor} -> (file : String) -> Core TTCHead
 readTTCHead file
     = do hdr <- getText
          when (hdr /= "TT2") $
            corrupt ("TTC header in " ++ file ++ " " ++ show hdr)
          ver <- fromBuf @{Wasteful} {ids = noFileTables}
          checkTTCVersion file ver ttcVersion
-         fromBuf {ids = noFileTables}
+         req <- fromBuf {ids = noFileTables}
+         bk  <- buildKeyFromDigest <$> getDigest
+         hw  <- fromBuf {ids = noFileTables}
+         pb  <- fromBuf @{Wasteful} {ids = noFileTables}
+         pd  <- getDigest
+         pure (MkTTCHead req bk hw pb pd)
 
 ||| Emit a length-prefixed slice from a frozen scratch buffer using `ByteRange`
 ||| as the single offset/length authority.
@@ -317,13 +360,13 @@ record TTCPrefix where
 readPrefix : Ref Files ModuleFiles -> Ref Interned Idents ->
              CheckedFile -> BinCursor -> Core TTCPrefix
 readPrefix files idents checked b
-    = do req <- readTTCHead (sourcePath checked.file)
+    = do hd <- readTTCHead (sourcePath checked.file)
          ids <- tablesOfWith files idents checked.numbered
          deps <- fromBuf
          uses <- fromBuf
          spelling <- fromBuf
          blob <- fromBuf
-         pure (MkTTCPrefix req ids deps uses spelling blob)
+         pure (MkTTCPrefix hd.headTotalReq ids deps uses spelling blob)
 
 readBody : BinCursor -> TTCPrefix -> extra -> Core (TTCFile (List (Name, Binary)) extra)
 readBody b (MkTTCPrefix req ids imp uses spelling _) ex
@@ -420,16 +463,28 @@ saveMetas = go . keys . toSave =<< get Ctxt
              traverse_ addToSave new
              go (new ++ ns)
 
--- Stream finalized binary segments directly to `fname` in order using each
--- `Binary`'s `used` extent as the sole authority — no intermediate assembly
--- buffer and no final copy of `tables` or `body`.
-writeSegmentsToFile : (fname : String) -> List Binary -> IO (Either FileError ())
-writeSegmentsToFile fname segs
-    = do Right f <- openFile fname WriteTruncate
-               | Left err => pure (Left err)
-         res <- writeAll f segs
-         closeFile f
-         pure res
+-- Stream finalized binary segments to a private sibling temp file and publish
+-- atomically via POSIX rename so aborted writes never leave a partial TTC on disk.
+writeSegmentsAtomic : (fname : String) -> List Binary -> IO (Either FileError ())
+writeSegmentsAtomic fname segs = do
+  pid <- getPID
+  let tmp = fname ++ ".tmp." ++ show pid
+  Right f <- openFile tmp WriteTruncate
+    | Left err => pure (Left err)
+  res <- writeAll f segs
+  closeFile f
+  case res of
+    Left err => do
+      ignore (removeFile tmp)
+      pure (Left err)
+    Right () => do
+      let mvCmd = "/bin/mv -f -- " ++ escapeArg tmp ++ " " ++ escapeArg fname
+      Right proc <- popen mvCmd Read
+        | Left err => do ignore (removeFile tmp); pure (Left err)
+      rc <- pclose proc
+      if rc == 0
+        then pure (Right ())
+        else do ignore (removeFile tmp); pure (Left (GenericFileError rc))
   where
     writeAll : File -> List Binary -> IO (Either FileError ())
     writeAll _ [] = pure (Right ())
@@ -440,26 +495,18 @@ writeSegmentsToFile fname segs
                            | Left (err, _) => pure (Left err)
                      writeAll f rest
 
-encodeTTC : (HasNames extra, TTC extra) =>
-             {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             extra -> Core (List Binary)
-encodeTTC extradata
+encodeTTCWithKey : (HasNames extra, TTC extra) =>
+                   {auto c : Ref Ctxt Defs} ->
+                   {auto u : Ref UST UState} ->
+                   extra -> BuildKey -> Bool -> Core (List Binary)
+encodeTTCWithKey extradata bkey hadWarnings
     = do saveMetas
          defs <- get Ctxt
          ust <- get UST
-         -- Every identifier, name and locale the module's definitions and
-         -- the file's fields hold is numbered in the file's tables as it is
-         -- written; the tables are written ahead of them, after the file's
-         -- head.
          sp <- initSpelling
          scratch <- initBinaryS 65536
          gdefs <- getSaveDefs scratch (savedNames defs) [] defs
-         -- A later %default changes only the declarations that follow
-         -- it. Reuse depends on the default in force before the first.
          let totalReq = defs.options.session.totalReq
-         -- `getSaveDefs` appends contiguously into `scratch` and prepends onto
-         -- `gdefs`, so the head's `end` is the exact scratch extent written so far.
          let scratchExtent = case gdefs of
                                []     => 0
                                d :: _ => d.payload.end
@@ -481,16 +528,23 @@ encodeTTC extradata
                               extradata)
 
          written <- freezeBinary body
-         -- The tables of names and locales number the identifiers they
-         -- hold, so they are written before the table of identifiers is.
          tables <- initBinaryS 16384
          putTables {b = tables} sp
          tablesBin <- freezeBinary tables
-         head <- initBinaryS 16384
-         writeTTCHead {b = head} totalReq
-         putSpellings {b = head} sp
+         spellings <- initBinaryS 16384
+         putSpellings {b = spellings} sp
+         spellingsBin <- freezeBinary spellings
+         let payloadBytes = spellingsBin.used + tablesBin.used + written.used
+         slices <- coreLift $ do
+           s1 <- slice spellingsBin.buf 0 spellingsBin.used
+           s2 <- slice tablesBin.buf 0 tablesBin.used
+           s3 <- slice written.buf 0 written.used
+           pure (catMaybes [s1, s2, s3])
+         payloadDigest <- coreLift (hashRawSlices slices)
+         head <- initBinaryS 128
+         writeTTCHead {b = head} (MkTTCHead totalReq bkey hadWarnings payloadBytes payloadDigest)
          headBin <- freezeBinary head
-         pure [headBin, tablesBin, written]
+         pure [headBin, spellingsBin, tablesBin, written]
 
 ||| Tables, byte offsets and lazy definitions belong to one image. Replacing
 ||| that image invalidates them even when the module number stays the same.
@@ -500,33 +554,53 @@ replaceImage m image =
     , identified $= delete m.number
     , reached $= delete m.number }
 
-||| Publish a checked dependency inside its project snapshot. Every reader
-||| uses the same tables and definition codec as an installed module.
+||| Encode a checked module into an immutable in-memory TTC `Binary` image.
 export
-keepTTC : (HasNames extra, TTC extra) =>
-          {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
-          extra -> String -> ModuleIdent -> Core ()
-keepTTC extra path name
-    = do parts <- encodeTTC extra
+buildSessionTTC : (HasNames extra, TTC extra) =>
+                  {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
+                  extra -> BuildKey -> Bool -> Core Binary
+buildSessionTTC extra bkey hadWarnings
+    = do parts <- encodeTTCWithKey extra bkey hadWarnings
          buffer <- initBinaryS (sum (map (.used) parts))
          traverse_ (appendRaw {b = buffer}) parts
          image <- freezeBinary buffer
-         defs <- get Ctxt
+         pure ({ loc := 0 } image)
+
+||| Install an immutable in-memory TTC `Binary` image into the current session.
+export
+installSessionTTC : {auto c : Ref Ctxt Defs} ->
+                    ModuleIdent -> String -> Binary -> Core ()
+installSessionTTC name path image
+    = do defs <- get Ctxt
          m <- moduleNumber defs.files name
-         let checked = MkCheckedFile (InSession path ({loc := 0} image)) InBuild m
+         let checked = MkCheckedFile (InSession path ({ loc := 0 } image)) InBuild m
          update Files @{defs.files} (replaceImage m (Just checked))
 
+||| Register a verified on-disk TTC file in the current session, invalidating
+||| any stale cached tables or lazy definitions for `name`.
 export
-writeToTTC : (HasNames extra, TTC extra) =>
-             {auto c : Ref Ctxt Defs} ->
-             {auto u : Ref UST UState} ->
-             extra -> (sourceFileName : String) ->
-             ModuleNumber -> (ttcFileName : String) -> Core ()
-writeToTTC extradata sourceFileName m ttcFileName
+registerDiskTTC : {auto c : Ref Ctxt Defs} ->
+                  ModuleIdent -> String -> Core ()
+registerDiskTTC name path
+    = do defs <- get Ctxt
+         m <- moduleNumber defs.files name
+         let checked = MkCheckedFile (OnDisk path) InBuild m
+         update Files @{defs.files} (replaceImage m (Just checked))
+
+||| Atomically publish a checked module's TTC file to disk with its KT128
+||| input `BuildKey` and full payload integrity digest.
+export
+writeToTTCWithKey : (HasNames extra, TTC extra) =>
+                    {auto c : Ref Ctxt Defs} ->
+                    {auto u : Ref UST UState} ->
+                    extra -> (sourceFileName : String) ->
+                    ModuleNumber -> (ttcFileName : String) ->
+                    BuildKey -> Bool -> Core ()
+writeToTTCWithKey extradata sourceFileName m ttcFileName bkey hadWarnings
     = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
-         parts <- encodeTTC extradata
+         parts <- encodeTTCWithKey extradata bkey hadWarnings
          defs <- get Ctxt
-         Right ok <- coreLift $ writeSegmentsToFile ttcFileName parts
+         Right () <- coreLift $ writeSegmentsAtomic ttcFileName parts
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
          update Files @{defs.files} (replaceImage m Nothing)
 
@@ -658,13 +732,27 @@ readTTCAs nestedns loc modNS reexp importAs checked
                update UST { nextName := nextVar ttc }
                pure (loading, ex, hdr.dependencies)
 
+||| Validate a TTC file's magic, format version, exact byte length, and raw
+||| KT128 payload integrity digest before trusting its stored `BuildKey`.
 export
-readTotalReq : {auto c : Ref Ctxt Defs} ->
-               (fileName : String) -> -- file containing the module
-               Core (Maybe TotalReq)
-readTotalReq fileName
+readTTCHeadInfo : {auto c : Ref Ctxt Defs} ->
+                  (fileName : String) ->
+                  Core (Maybe TTCHeadInfo)
+readTTCHeadInfo fileName
     = do Right buffer <- coreLift $ readFromFile fileName
-            | Left err => pure Nothing
+            | Left _ => pure Nothing
          b <- openBinary buffer
-         catch (Just <$> readTTCHead fileName)
-               (\err => pure Nothing)
+         catch (do
+           hd <- readTTCHead {b} fileName
+           at <- getLoc {b}
+           let remBytes = buffer.used - at
+           if hd.headPayloadBytes < 0 || remBytes /= hd.headPayloadBytes
+             then pure Nothing
+             else do
+               Just sl <- coreLift (slice buffer.buf at hd.headPayloadBytes)
+                 | Nothing => pure Nothing
+               gotDig <- coreLift (hashRawSlices [sl])
+               if gotDig == hd.headPayloadDigest
+                 then pure (Just (MkTTCHeadInfo hd.headTotalReq (Just hd.headBuildKey) hd.headHadWarnings True))
+                 else pure Nothing)
+           (\_ => pure Nothing)

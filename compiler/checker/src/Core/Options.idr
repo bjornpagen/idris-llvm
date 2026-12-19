@@ -116,6 +116,8 @@ record Session where
   -- Warnings
   warningsAsErrors : Bool
   showShadowingWarning : Bool
+  -- External native/host binding source key (for TTC BuildKey invalidation)
+  nativeSourceKey : Maybe String
 
 public export
 record PPrinter where
@@ -151,7 +153,7 @@ defaultPPrint = MkPPOpts
 
 defaultSession : Session
 defaultSession = MkSessionOpts False CoveringOnly False False
-                               defaultLogLevel Nothing False True
+                               defaultLogLevel Nothing False True Nothing
 
 export
 defaultElab : ElabDirectives

@@ -5,6 +5,7 @@ module Main
 import Build
 import Data.String
 import Contracts
+import CheckerTest
 import PackageTest
 import GpuGate
 import Contractions
@@ -45,6 +46,11 @@ dispatch ("archive-test" :: args) = require (ArchiveTest.run args)
 dispatch ("wasm-check" :: args) = require (Wasm.run args)
 dispatch ("contracts" :: args) = contracts args
 dispatch ("archive-check" :: args) = require (Archive.check args)
+dispatch ("checker-test" :: compiler :: packages :: _) = require (CheckerTest.run compiler packages)
+dispatch ("checker-test" :: _) = do
+  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+  let dir = root ++ "/build/hosted/current"
+  require (CheckerTest.run (dir ++ "/exec/idris-llvm") (dir ++ "/prefix"))
 dispatch ("package-check" :: args) = require (checkPackage args)
 dispatch ("bench" :: args) = require (Bench.run args)
 dispatch ["bench-build", dir, name, cid, secs] = require (Bench.Compile.build dir name cid secs)
@@ -58,7 +64,9 @@ dispatch ("test" :: args) = do
   Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => die "missing private compiler"
   let compiler = dir ++ "/exec/idris-llvm"
       packages = dir ++ "/prefix"
-  unless (elem "--filter" args) $ require (PackageTest.run compiler packages)
+  unless (elem "--filter" args) $ do
+    require (PackageTest.run compiler packages)
+    require (CheckerTest.run compiler packages)
   contracts (["--suite","tests","--compiler",compiler,"--prefix",packages,"--checked"] ++ args)
 dispatch [goal] = runBuild goal
 dispatch _ = usage >> exitFailure

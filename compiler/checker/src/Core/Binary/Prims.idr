@@ -248,7 +248,7 @@ growAndWriteIO b need loc write w =
           MkIORes () w3 = toPrim (advanceWriteIO b loc need) w2 in
       MkIORes (Right ()) w3
 
-%inline
+export %inline
 writeFixed : BinCursor -> (need : Int) -> (Buffer -> Int -> IO ()) -> Core ()
 writeFixed b need write = coreResult $ \w =>
   let MkIORes loc w1 = toPrim (readIORef b.locRef) w
@@ -263,7 +263,7 @@ writeFixed b need write = coreResult $ \w =>
       MkIORes (Right ()) w7
     False => growAndWriteIO b need loc write w2
 
-%inline
+export %inline
 readFixed : BinCursor -> (need : Int) -> (Buffer -> Int -> IO a) -> Core (Maybe a)
 readFixed b need read
     = coreLift $ do
@@ -881,18 +881,6 @@ export
 TTC NatSet where
   toBuf ns = toBuf (NatSet.toWords ns)
   fromBuf = NatSet.fromWords <$> fromBuf
-
-||| Get a file's modified time. If it doesn't exist, return 0 (UNIX Epoch)
-export
-modTime : String -> Core Timestamp
-modTime fname
-  = do Right f <- coreLift $ openFile fname Read
-         | Left err => pure $ MkTimestamp 0 0 -- Beginning of Time :)
-       Right t <- coreLift $ fileTime f
-         | Left err => do coreLift $ closeFile f
-                          pure $ MkTimestamp 0 0
-       coreLift $ closeFile f
-       pure $ t.mtime
 
 export
 TTC a => TTC (SnocList a) where
