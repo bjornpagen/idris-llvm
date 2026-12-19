@@ -31,11 +31,35 @@ bitAt b = prim__shl_Bits64 1 b
 %inline
 popCount64 : Bits64 -> Nat
 popCount64 x0 =
-  let x1 = (x0 .&. 0x5555555555555555) + (prim__shr_Bits64 x0 1 .&. 0x5555555555555555)
-      x2 = (x1 .&. 0x3333333333333333) + (prim__shr_Bits64 x1 2 .&. 0x3333333333333333)
-      x3 = (x2 + prim__shr_Bits64 x2 4) .&. 0x0F0F0F0F0F0F0F0F
+  let x1 = prim__and_Bits64 x0 0x5555555555555555 + prim__and_Bits64 (prim__shr_Bits64 x0 1) 0x5555555555555555
+      x2 = prim__and_Bits64 x1 0x3333333333333333 + prim__and_Bits64 (prim__shr_Bits64 x1 2) 0x3333333333333333
+      x3 = prim__and_Bits64 (x2 + prim__shr_Bits64 x2 4) 0x0F0F0F0F0F0F0F0F
       x4 = prim__shr_Bits64 (x3 * 0x0101010101010101) 56
   in cast x4
+
+-- Highest set bit of a non-zero 64-bit word (branchless SWAR).
+%inline
+msbBit64 : Bits64 -> Bits64
+msbBit64 x0 =
+  let x1 = prim__or_Bits64 x0 (prim__shr_Bits64 x0 1)
+      x2 = prim__or_Bits64 x1 (prim__shr_Bits64 x1 2)
+      x3 = prim__or_Bits64 x2 (prim__shr_Bits64 x2 4)
+      x4 = prim__or_Bits64 x3 (prim__shr_Bits64 x3 8)
+      x5 = prim__or_Bits64 x4 (prim__shr_Bits64 x4 16)
+      x6 = prim__or_Bits64 x5 (prim__shr_Bits64 x5 32)
+  in prim__xor_Bits64 x6 (prim__shr_Bits64 x6 1)
+
+-- De Bruijn bit index for an isolated single bit (`0 .. 63`).
+ctz64 : Bits64 -> Int
+ctz64 lsb = case prim__shr_Bits64 (lsb * 0x03f79d71b4cb0a89) 58 of
+  0  => 0;  1  => 1;  2  => 48; 3  => 2;  4  => 57; 5  => 49; 6  => 28; 7  => 3
+  8  => 61; 9  => 58; 10 => 50; 11 => 42; 12 => 38; 13 => 29; 14 => 17; 15 => 4
+  16 => 62; 17 => 55; 18 => 59; 19 => 36; 20 => 53; 21 => 51; 22 => 43; 23 => 22
+  24 => 45; 25 => 39; 26 => 33; 27 => 30; 28 => 24; 29 => 18; 30 => 12; 31 => 5
+  32 => 63; 33 => 47; 34 => 56; 35 => 27; 36 => 60; 37 => 41; 38 => 37; 39 => 16
+  40 => 54; 41 => 35; 42 => 52; 43 => 21; 44 => 44; 45 => 32; 46 => 23; 47 => 11
+  48 => 46; 49 => 26; 50 => 40; 51 => 15; 52 => 34; 53 => 20; 54 => 31; 55 => 10
+  56 => 25; 57 => 14; 58 => 19; 59 => 9;  60 => 13; 61 => 8;  62 => 7;  _  => 6
 
 -- Erased arithmetic helpers: zero run-time cost.
 0 notLtToLte : (a, b : Nat) -> So (not (a < b)) -> LTE b a
@@ -112,22 +136,38 @@ shiftUpCopy b src si (S left) dst di carry fm fn =
       carry'  = prim__shr_Bits64 w (64 - b)
   in shiftUpCopy b src (S si) left (LArray.write1 dst (natToFinLT di {prf = ltN}) out) (S di) carry' nextM nextN
 
--- Combine `left` words pairwise with `op`, writing into `dst[done..]`.
-zipWords : (Bits64 -> Bits64 -> Bits64) -> Vector m1 Bits64 -> Vector m2 Bits64 ->
-           (1 _ : LArray [<n] Bits64) -> (done, left : Nat) ->
-           (0 _ : LTE (done + left) m1) -> (0 _ : LTE (done + left) m2) ->
-           (0 _ : LTE (done + left) n) -> LArray [<n] Bits64
-zipWords _ _ _ dst _ Z _ _ _ = dst
-zipWords op v1 v2 dst done (S left) f1 f2 fn =
+-- First-order pairwise bitwise AND / OR into `dst[done..]` (no closure dispatch).
+zipAndWords : Vector m1 Bits64 -> Vector m2 Bits64 ->
+              (1 _ : LArray [<n] Bits64) -> (done, left : Nat) ->
+              (0 _ : LTE (done + left) m1) -> (0 _ : LTE (done + left) m2) ->
+              (0 _ : LTE (done + left) n) -> LArray [<n] Bits64
+zipAndWords _ _ dst _ Z _ _ _ = dst
+zipAndWords v1 v2 dst done (S left) f1 f2 fn =
   let 0 n1  = replace {p = \x => LTE x m1} (sym (plusSuccRightSucc done left)) f1
       0 n2  = replace {p = \x => LTE x m2} (sym (plusSuccRightSucc done left)) f2
       0 nn  = replace {p = \x => LTE x n}  (sym (plusSuccRightSucc done left)) fn
       0 lt1 = transitive (lteAddRight (S done)) n1
       0 lt2 = transitive (lteAddRight (S done)) n2
       0 ltn = transitive (lteAddRight (S done)) nn
-      w     = op (index1 v1 (natToFinLT done {prf = lt1}))
-                 (index1 v2 (natToFinLT done {prf = lt2}))
-  in zipWords op v1 v2 (LArray.write1 dst (natToFinLT done {prf = ltn}) w) (S done) left n1 n2 nn
+      w     = prim__and_Bits64 (index1 v1 (natToFinLT done {prf = lt1}))
+                               (index1 v2 (natToFinLT done {prf = lt2}))
+  in zipAndWords v1 v2 (LArray.write1 dst (natToFinLT done {prf = ltn}) w) (S done) left n1 n2 nn
+
+zipOrWords : Vector m1 Bits64 -> Vector m2 Bits64 ->
+             (1 _ : LArray [<n] Bits64) -> (done, left : Nat) ->
+             (0 _ : LTE (done + left) m1) -> (0 _ : LTE (done + left) m2) ->
+             (0 _ : LTE (done + left) n) -> LArray [<n] Bits64
+zipOrWords _ _ dst _ Z _ _ _ = dst
+zipOrWords v1 v2 dst done (S left) f1 f2 fn =
+  let 0 n1  = replace {p = \x => LTE x m1} (sym (plusSuccRightSucc done left)) f1
+      0 n2  = replace {p = \x => LTE x m2} (sym (plusSuccRightSucc done left)) f2
+      0 nn  = replace {p = \x => LTE x n}  (sym (plusSuccRightSucc done left)) fn
+      0 lt1 = transitive (lteAddRight (S done)) n1
+      0 lt2 = transitive (lteAddRight (S done)) n2
+      0 ltn = transitive (lteAddRight (S done)) nn
+      w     = prim__or_Bits64 (index1 v1 (natToFinLT done {prf = lt1}))
+                              (index1 v2 (natToFinLT done {prf = lt2}))
+  in zipOrWords v1 v2 (LArray.write1 dst (natToFinLT done {prf = ltn}) w) (S done) left n1 n2 nn
 
 export %inline
 empty : NatSet
@@ -138,7 +178,7 @@ elem : Nat -> NatSet -> Bool
 elem n (Small w) =
   let k : Int = cast n in
   if prim__shr_Int k 6 == 0
-    then (w .&. bitAt (cast (prim__and_Int k 63))) /= 0
+    then prim__and_Bits64 w (bitAt (cast (prim__and_Int k 63))) /= 0
     else False
 elem n (Wide len _ v) =
   let k : Int = cast n
@@ -148,7 +188,7 @@ elem n (Wide len _ v) =
     then False
     else case checkIndex len (cast q) of
            Nothing => False
-           Just i  => (index1 v i .&. bitAt b) /= 0
+           Just i  => prim__and_Bits64 (index1 v i) (bitAt b) /= 0
 
 export
 drop : NatSet -> List a -> List a
@@ -158,7 +198,7 @@ drop (Small w) xs = goSmall w xs
     goSmall 0 xs = xs
     goSmall _ [] = []
     goSmall bits (x :: xs) =
-      if (bits .&. 1) /= 0
+      if prim__and_Bits64 bits 1 /= 0
         then goSmall (prim__shr_Bits64 bits 1) xs
         else x :: goSmall (prim__shr_Bits64 bits 1) xs
 drop ds xs = go 0 xs
@@ -180,7 +220,7 @@ take (Small w) xs = goSmall w xs
     goSmall 0 _ = []
     goSmall _ [] = []
     goSmall bits (x :: xs) =
-      if (bits .&. 1) /= 0
+      if prim__and_Bits64 bits 1 /= 0
         then x :: goSmall (prim__shr_Bits64 bits 1) xs
         else goSmall (prim__shr_Bits64 bits 1) xs
 take ds xs = go 0 xs
@@ -209,14 +249,16 @@ size (Wide len _ v) = sumWords v len reflexive 0
 
 export
 insert : Nat -> NatSet -> NatSet
-insert n (Small w) =
+insert n ns@(Small w) =
   let k : Int = cast n
       q : Int = prim__shr_Int k 6
       m : Bits64 = bitAt (cast (prim__and_Int k 63)) in
   if q == 0
-    then Small (w .|. m)
+    then let w' = prim__or_Bits64 w m in
+         if w == w' then ns else Small w'
     else case cast {to = Nat} q of
-           Z    => Small (w .|. m)
+           Z    => let w' = prim__or_Bits64 w m in
+                   if w == w' then ns else Small w'
            S qm =>
              Wide (S (S qm)) (LTESucc (LTESucc LTEZero)) $
                unrestricted $ LArray.withArray [<S (S qm)] 0 $ \arr =>
@@ -234,7 +276,7 @@ insert n ns@(Wide len ge2 v) =
            Left below =>
              let i  = natToFinLt qNat @{below}
                  w  = index1 v i
-                 w' = w .|. m
+                 w' = prim__or_Bits64 w m
              in if w == w'
                   then ns
                   else Wide len ge2 (updateWord len v i w')
@@ -250,11 +292,12 @@ insert n ns@(Wide len ge2 v) =
 
 export
 delete : Nat -> NatSet -> NatSet
-delete n (Small w) =
+delete n ns@(Small w) =
   let k : Int = cast n in
   if prim__shr_Int k 6 == 0
-    then Small (w .&. complement (bitAt (cast (prim__and_Int k 63))))
-    else Small w
+    then let w' = prim__and_Bits64 w (prim__xor_Bits64 (bitAt (cast (prim__and_Int k 63))) 0xFFFFFFFFFFFFFFFF) in
+         if w == w' then ns else Small w'
+    else ns
 delete n ns@(Wide len ge2 v) =
   let k : Int = cast n
       q : Int = prim__shr_Int k 6
@@ -267,7 +310,7 @@ delete n ns@(Wide len ge2 v) =
            Left below =>
              let i  = natToFinLt qNat @{below}
                  w  = index1 v i
-                 w' = w .&. complement m
+                 w' = prim__and_Bits64 w (prim__xor_Bits64 m 0xFFFFFFFFFFFFFFFF)
              in if w == w'
                   then ns
                   else let v' = updateWord len v i w' in
@@ -275,15 +318,16 @@ delete n ns@(Wide len ge2 v) =
                          then normalize len v'
                          else Wide len ge2 v'
 
--- Read the set bits of a 64-bit word starting at bit position `pos`,
--- prepending them in ascending order onto `rest`.
-wordBits : (left : Nat) -> (pos : Nat) -> Bits64 -> List Nat -> List Nat
-wordBits Z _ _ rest = rest
-wordBits (S k) pos w rest
-    = if w == 0
-         then rest
-         else let more = wordBits k (S pos) (prim__shr_Bits64 w 1) rest in
-                  if (w .&. 1) == 0 then more else pos :: more
+-- Read only the set bits of a 64-bit word starting at `base`, prepending them
+-- in ascending order onto `acc` in O(popcount) tail-recursive steps.
+wordBits : (left : Nat) -> (base : Int) -> Bits64 -> List Nat -> List Nat
+wordBits Z _ _ acc = acc
+wordBits (S k) base w acc =
+  if w == 0
+    then acc
+    else let msb = msbBit64 w
+             bit = ctz64 msb
+         in wordBits k base (prim__xor_Bits64 w msb) (cast (base + bit) :: acc)
 
 export
 toList : NatSet -> List Nat
@@ -294,7 +338,7 @@ toList (Wide len _ v) = walkDown v len reflexive []
     walkDown _ Z _ acc = acc
     walkDown v (S j) fits acc =
       let w = index1 v (natToFinLT j {prf = fits}) in
-      walkDown v j (lteSuccLeft fits) (wordBits 64 (j * 64) w acc)
+      walkDown v j (lteSuccLeft fits) (wordBits 64 (prim__shl_Int (cast j) 6) w acc)
 
 export
 Show NatSet where
@@ -308,39 +352,39 @@ partition (Small w) xs = goSmall w xs
     goSmall 0 xs = ([], xs)
     goSmall _ [] = ([], [])
     goSmall bits (x :: xs) =
-      let xys = goSmall (prim__shr_Bits64 bits 1) xs in
-      if (bits .&. 1) /= 0
-        then mapFst (x ::) xys
-        else mapSnd (x ::) xys
+      let (ts, fs) = goSmall (prim__shr_Bits64 bits 1) xs in
+      if prim__and_Bits64 bits 1 /= 0
+        then (x :: ts, fs)
+        else (ts, x :: fs)
 partition ps xs = go 0 xs
   where
     go : Nat -> List a -> (List a, List a)
     go _ [] = ([], [])
     go i (x :: xs)
-      = let xys = go (S i) xs in
+      = let (ts, fs) = go (S i) xs in
         if NatSet.elem i ps
-           then mapFst (x ::) xys
-           else mapSnd (x ::) xys
+           then (x :: ts, fs)
+           else (ts, x :: fs)
 
 export
 intersection : NatSet -> NatSet -> NatSet
-intersection (Small x) (Small y) = Small (x .&. y)
+intersection (Small x) (Small y) = Small (prim__and_Bits64 x y)
 intersection (Small 0) _ = Small 0
 intersection _ (Small 0) = Small 0
 intersection (Small x) (Wide _ ge2 v) =
-  Small (x .&. index1 v (natToFinLT 0 {prf = ge2ToPos ge2}))
+  Small (prim__and_Bits64 x (index1 v (natToFinLT 0 {prf = ge2ToPos ge2})))
 intersection (Wide _ ge2 v) (Small y) =
-  Small (index1 v (natToFinLT 0 {prf = ge2ToPos ge2}) .&. y)
+  Small (prim__and_Bits64 (index1 v (natToFinLT 0 {prf = ge2ToPos ge2})) y)
 intersection (Wide l1 _ v1) (Wide l2 _ v2) =
   case choose (l1 < l2) of
     Left below =>
       let 0 l1LeL2 = lteSuccLeft (ltOpReflectsLT l1 l2 below) in
       normalize l1 $ unrestricted $ LArray.withArray [<l1] 0 $ \arr =>
-        LArray.freeze (zipWords (.&.) v1 v2 arr 0 l1 reflexive l1LeL2 reflexive)
+        LArray.freeze (zipAndWords v1 v2 arr 0 l1 reflexive l1LeL2 reflexive)
     Right notBelow =>
       let 0 l2LeL1 = notLtToLte l1 l2 notBelow in
       normalize l2 $ unrestricted $ LArray.withArray [<l2] 0 $ \arr =>
-        LArray.freeze (zipWords (.&.) v1 v2 arr 0 l2 l2LeL1 reflexive reflexive)
+        LArray.freeze (zipAndWords v1 v2 arr 0 l2 l2LeL1 reflexive reflexive)
 
 -- Union two `Wide` sets where `l1 <= l2`: the result has width `l2` and its
 -- last word is non-zero (either `v2`'s own or OR-ed with `v1`'s).
@@ -352,24 +396,24 @@ unionWideLe l1 l2 le g2 v1 v2 =
                   (sym (trans (plusCommutative l1 (minus l2 l1)) (plusMinusLte l1 l2 le)))
                   reflexive
   in Wide l2 g2 $ unrestricted $ LArray.withArray [<l2] 0 $ \arr =>
-       let arr1 = zipWords (.|.) v1 v2 arr 0 l1 reflexive le le
+       let arr1 = zipOrWords v1 v2 arr 0 l1 reflexive le le
            arr2 = copyWords v2 l1 arr1 l1 (minus l2 l1) fits2 fits2
        in LArray.freeze arr2
 
 export
 union : NatSet -> NatSet -> NatSet
-union (Small x) (Small y) = Small (x .|. y)
+union (Small x) (Small y) = Small (prim__or_Bits64 x y)
 union (Small 0) ys = ys
 union xs (Small 0) = xs
 union (Small x) ns@(Wide len ge2 v) =
   let i0 = natToFinLT 0 {prf = ge2ToPos ge2}
       w0 = index1 v i0
-      w' = w0 .|. x
+      w' = prim__or_Bits64 w0 x
   in if w0 == w' then ns else Wide len ge2 (updateWord len v i0 w')
 union ns@(Wide len ge2 v) (Small y) =
   let i0 = natToFinLT 0 {prf = ge2ToPos ge2}
       w0 = index1 v i0
-      w' = w0 .|. y
+      w' = prim__or_Bits64 w0 y
   in if w0 == w' then ns else Wide len ge2 (updateWord len v i0 w')
 union (Wide l1 g1 v1) (Wide l2 g2 v2) =
   case choose (l1 < l2) of
@@ -418,7 +462,7 @@ overwrite c (Small w) xs = goSmall w xs
     goSmall 0 xs = xs
     goSmall _ [] = []
     goSmall bits (x :: xs) =
-      if (bits .&. 1) /= 0
+      if prim__and_Bits64 bits 1 /= 0
         then c :: goSmall (prim__shr_Bits64 bits 1) xs
         else x :: goSmall (prim__shr_Bits64 bits 1) xs
 overwrite c ds xs = go 0 xs
