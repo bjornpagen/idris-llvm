@@ -823,7 +823,7 @@ mutual
                 Nothing =>
                   let ar = length pmArgs in
                   if length args == ar then do
-                    if isJust !(checkUntrustedPremise fullN gdef args lenv) then fallback
+                    if isJust (rewriteKind fullN) then fallback
                       else do
                         let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
                                            if !(isIOType retT)
@@ -1321,8 +1321,7 @@ mutual
             TargetReturn retTy =>
               if length args == ar
                 then do
-                  untrustedRw <- isJust <$> checkUntrustedPremise fullN gdef args lenv
-                  if untrustedRw
+                  if isJust (rewriteKind fullN)
                     then fallbackExpr
                     else
                       let doCall = case !(formedClosure retTy lenv tm) of

@@ -265,11 +265,24 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
   case h of
     Ref _ (TyCon _) tn => do
       fullN <- toFullNames tn
-      relPos <- case classifyTyConName fullN of
-                  Just stc => pure (specialTyConRelPos stc)
-                  Nothing  => extractHoInst fullN [] args >>= relevantParamPos fullN
-      args' <- maskArgList 0 relPos args
-      pure (foldl (\acc, x => App afc acc x) h args')
+      case (classifyTyConName fullN, args) of
+        (Just STFin, [nTm]) => do
+          mb <- if isNil (freeIndicesTerm 0 nTm)
+                  then case evalClosedNat nTm of
+                         Just n  => pure (Just n)
+                         Nothing => evalClosedNat <$> normaliseIn env nTm
+                  else pure Nothing
+          let arg' = case mb of
+                       Just n  => if n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
+                       Nothing => Erased EmptyFC Placeholder
+          pure (App afc h arg')
+        (Just stc, _) => do
+          args' <- maskArgList 0 (specialTyConRelPos stc) args
+          pure (foldl (\acc, x => App afc acc x) h args')
+        (Nothing, _) => do
+          relPos <- extractHoInst fullN [] args >>= relevantParamPos fullN
+          args' <- maskArgList 0 relPos args
+          pure (foldl (\acc, x => App afc acc x) h args')
     Bind _ _ (Lam {}) sc => case args of
       (a :: rest) => maskIndicesDeep unfoldPriv env (foldl (\acc, x => App afc acc x) (subst a sc) rest)
       []          => pure tm
@@ -364,11 +377,20 @@ mutual
         case h of
           Ref _ (TyCon _) tn => do
             fullN <- toFullNames tn
-            relPos <- case classifyTyConName fullN of
-                        Just stc => pure (specialTyConRelPos stc)
-                        Nothing  => extractHoInstClosed fullN args >>= relevantParamPos fullN
-            args' <- maskNonParams 0 relPos args
-            pure (foldl (\acc, x => App afc acc x) h args')
+            case (classifyTyConName fullN, args) of
+              (Just STFin, [nTm]) => do
+                mb <- closedNatBound nTm
+                let arg' = case mb of
+                             Just n  => if n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
+                             Nothing => Erased EmptyFC Placeholder
+                pure (App afc h arg')
+              (Just stc, _) => do
+                args' <- maskNonParams 0 (specialTyConRelPos stc) args
+                pure (foldl (\acc, x => App afc acc x) h args')
+              (Nothing, _) => do
+                relPos <- extractHoInstClosed fullN args >>= relevantParamPos fullN
+                args' <- maskNonParams 0 relPos args
+                pure (foldl (\acc, x => App afc acc x) h args')
           Ref _ (DataCon _ _) dn => do
             fullD <- toFullNames dn
             defs <- get Ctxt

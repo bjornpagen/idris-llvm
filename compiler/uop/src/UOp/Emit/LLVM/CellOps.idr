@@ -70,6 +70,38 @@ buildInlineStruct ctx stTy vals =
       acc' <- emitInsertValue ctx acc v i
       go acc' (S i) vs
 
+pickBitSrcs : List (Nat, Ty, Nat, Nat) -> List LlvmVal -> Maybe (List (Nat, LlvmVal))
+pickBitSrcs [] _ = Just []
+pickBitSrcs ((li, _, off, _) :: rest) srcs = do
+  v  <- listNth li srcs
+  vs <- pickBitSrcs rest srcs
+  Just ((off, v) :: vs)
+
+buildBitPacked : EmitCtx s -> Nat -> List (Nat, LlvmVal) -> ST s LlvmVal
+buildBitPacked ctx bw items =
+  case traverse (\(off, v) => map (off,) (asConstInt v)) items of
+    Just consts =>
+      let packed = foldl (\acc, (off, n) => acc + n * pow2Nat off) 0 consts
+      in pure (mkConstInt bw packed)
+    Nothing => go Nothing items
+  where
+    dstTy : LlvmTy
+    dstTy = LInt bw
+
+    go : Maybe LlvmVal -> List (Nat, LlvmVal) -> ST s LlvmVal
+    go Nothing    []           = pure (mkConstInt bw 0)
+    go (Just acc) []           = pure acc
+    go mAcc ((off, v) :: rest) = do
+      piece <- case asConstInt v of
+                 Just n  => pure (mkConstInt bw (n * pow2Nat off))
+                 Nothing => do
+                   e <- emitCastInst ctx "zext" v dstTy
+                   if off == 0 then pure e else emitBinOp ctx "shl" e (mkConstInt bw (cast off))
+      next <- case mAcc of
+                Nothing  => pure piece
+                Just acc => emitBinOp ctx "or" acc piece
+      go (Just next) rest
+
 public export emitCon : EmitCtx s -> CellSource g -> UOpNode -> List LlvmVal -> ST s LlvmVal
 emitCon ctx cells nd srcs = case nd.instr of
   InstCon sid cid formation => do
@@ -84,6 +116,35 @@ emitCon ctx cells nd srcs = case nd.instr of
             else case listNth pIdx srcs of
               Just fv => pure fv
               Nothing => failEmitVal ctx "SLNullPtrOption missing payload operand"
+          SLScalarNiche atomCid _ pIdx _ nw hi =>
+            let bw = widthBits nw in
+            if cid == atomCid then pure (mkConstInt bw hi)
+            else case listNth pIdx srcs of
+              Just fv => case asConstInt fv of
+                Just n  => pure (mkConstInt bw n)
+                Nothing => emitCastInst ctx "zext" fv (LInt bw)
+              Nothing => failEmitVal ctx "SLScalarNiche missing payload operand"
+          SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
+            let bw    = widthBits pw
+                dstTy = LInt bw
+            in if cid == 0 then
+                 case listNth idx0 srcs of
+                   Just fv => case asConstInt fv of
+                     Just n  => pure (mkConstInt bw n)
+                     Nothing => emitCastInst ctx "zext" fv dstTy
+                   Nothing => failEmitVal ctx "SLScalarEither missing left operand"
+               else
+                 case listNth idx1 srcs of
+                   Just fv => case asConstInt fv of
+                     Just n  => pure (mkConstInt bw (n + hi0))
+                     Nothing => do
+                       ext <- emitCastInst ctx "zext" fv dstTy
+                       emitBinOpFlags ctx "add" "nuw" ext (mkConstInt bw hi0)
+                   Nothing => failEmitVal ctx "SLScalarEither missing right operand"
+          SLBitPacked slots pw _ =>
+            case pickBitSrcs slots srcs of
+              Just picked => buildBitPacked ctx (widthBits pw) picked
+              Nothing     => failEmitVal ctx "SLBitPacked field operand mismatch"
           SLInlineProd slots _ =>
             case pickInlineSrcs slots srcs of
               Just picked => buildInlineStruct ctx (llvmTy ctx.mod.layouts (TSum sid)) picked

@@ -58,6 +58,7 @@ decideSoAScalarTy TF8E4M3       = Just SoAF8E4M3
 decideSoAScalarTy TF8E5M2       = Just SoAF8E5M2
 decideSoAScalarTy (TPacked4 k)  = Just (SoAPacked4 k)
 decideSoAScalarTy (TVec _ _)    = Nothing
+decideSoAScalarTy (TFin _)      = Nothing
 
 public export
 isSoAScalarTy : Ty -> Bool

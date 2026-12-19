@@ -536,6 +536,7 @@ decideArithFloat TF8E4M3      = Nothing
 decideArithFloat TF8E5M2      = Nothing
 decideArithFloat (TPacked4 _) = Nothing
 decideArithFloat (TVec _ _)   = Nothing
+decideArithFloat (TFin _)     = Nothing
 
 public export
 isArithFloatTy : Ty -> Bool
@@ -584,6 +585,7 @@ decidePrimScalar TF8E4M3      = Nothing
 decidePrimScalar TF8E5M2      = Nothing
 decidePrimScalar (TPacked4 _) = Nothing
 decidePrimScalar (TVec _ _)   = Nothing
+decidePrimScalar (TFin _)     = Nothing
 
 public export
 isPrimScalarTy : Ty -> Bool
@@ -647,9 +649,11 @@ data AluBinTyping : AluOp -> Ty -> Ty -> Ty -> Type where
   ABTEqInt    : AluBinTyping AluEq      (TInt w s) (TInt w s) TBool
   ABTEqBool   : AluBinTyping AluEq      TBool TBool TBool
   ABTEqChar   : AluBinTyping AluEq      TChar TChar TBool
+  ABTEqFin    : AluBinTyping AluEq      (TFin b) (TFin b) TBool
   ABTNeInt    : AluBinTyping AluNe      (TInt w s) (TInt w s) TBool
   ABTNeBool   : AluBinTyping AluNe      TBool TBool TBool
   ABTNeChar   : AluBinTyping AluNe      TChar TChar TBool
+  ABTNeFin    : AluBinTyping AluNe      (TFin b) (TFin b) TBool
   ABTSLt      : AluBinTyping AluSLt     (TInt w Signed) (TInt w Signed) TBool
   ABTSLe      : AluBinTyping AluSLe     (TInt w Signed) (TInt w Signed) TBool
   ABTULt      : AluBinTyping AluULt     (TInt w Unsigned) (TInt w Unsigned) TBool
@@ -741,9 +745,11 @@ typedArity (ATBin ABTFPow) = Refl
 typedArity (ATBin ABTEqInt) = Refl
 typedArity (ATBin ABTEqBool) = Refl
 typedArity (ATBin ABTEqChar) = Refl
+typedArity (ATBin ABTEqFin) = Refl
 typedArity (ATBin ABTNeInt) = Refl
 typedArity (ATBin ABTNeBool) = Refl
 typedArity (ATBin ABTNeChar) = Refl
+typedArity (ATBin ABTNeFin) = Refl
 typedArity (ATBin ABTSLt) = Refl
 typedArity (ATBin ABTSLe) = Refl
 typedArity (ATBin ABTULt) = Refl
@@ -973,10 +979,12 @@ decideAluTyping AluZipHi      args r = decideVecZip       AluZipHi ABTZipHi args
 decideAluTyping AluEq         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluEq ABTEqInt [TInt w1 s1, TInt w2 s2] TBool
 decideAluTyping AluEq         [TBool, TBool]           TBool = Just (ATBin ABTEqBool)
 decideAluTyping AluEq         [TChar, TChar]           TBool = Just (ATBin ABTEqChar)
+decideAluTyping AluEq         [TFin b1, TFin b2]       TBool = case decEq b1 b2 of Yes Refl => Just (ATBin ABTEqFin); No _ => Nothing
 decideAluTyping AluEq         _                        _     = Nothing
 decideAluTyping AluNe         [TInt w1 s1, TInt w2 s2] TBool = decideIntCmp AluNe ABTNeInt [TInt w1 s1, TInt w2 s2] TBool
 decideAluTyping AluNe         [TBool, TBool]           TBool = Just (ATBin ABTNeBool)
 decideAluTyping AluNe         [TChar, TChar]           TBool = Just (ATBin ABTNeChar)
+decideAluTyping AluNe         [TFin b1, TFin b2]       TBool = case decEq b1 b2 of Yes Refl => Just (ATBin ABTNeFin); No _ => Nothing
 decideAluTyping AluNe         _                        _     = Nothing
 decideAluTyping AluSLt        args r = decideSignedIntCmp AluSLt Signed   ABTSLt args r
 decideAluTyping AluSLe        args r = decideSignedIntCmp AluSLe Signed   ABTSLe args r
@@ -1087,6 +1095,7 @@ data CastTyping : CastOp -> Ty -> Ty -> Type where
                      CastTyping CastFPToUI a (TInt w Unsigned)
   CTBitcast        : (0 _ : CanBitcast a b) -> CastTyping CastBitcast a b
   CTNumWiden       : CastTyping CastNumWiden (TInt w s) TBig
+  CTFinWiden       : CastTyping CastNumWiden (TFin b) TBig
   CTNumWidenFloat  : {auto 0 fltA : IsArithFloat a} -> {auto 0 fltB : IsArithFloat b} ->
                      {auto 0 ok : floatRank a < floatRank b = True} ->
                      CastTyping CastNumWiden a b
@@ -1124,6 +1133,7 @@ asIntTy TF8E4M3      = Nothing
 asIntTy TF8E5M2      = Nothing
 asIntTy (TPacked4 _) = Nothing
 asIntTy (TVec _ _)   = Nothing
+asIntTy (TFin _)     = Nothing
 
 public export
 asIntOfWidth : (w : Width) -> (t : Ty) -> Maybe (s : Signedness ** t = TInt w s)
@@ -1184,6 +1194,10 @@ bitcastFromInt _   _ (TMemo _)    = Nothing
 bitcastFromInt _   _ (THolePtr _) = Nothing
 bitcastFromInt _   _ TReuseTok    = Nothing
 bitcastFromInt _   _ (TVec _ _)   = Nothing
+bitcastFromInt w   Unsigned (TFin b) = case decEqWidth w (finBoundWidth b) of
+  Yes Refl => Just BitcastUIntFin
+  No  _    => Nothing
+bitcastFromInt _   Signed   (TFin _) = Nothing
 
 public export
 decideBitcast : (a, b : Ty) -> Maybe (CanBitcast a b)
@@ -1197,6 +1211,10 @@ decideBitcast TF8E5M2      b = case asIntOfWidth W8  b of Just (_ ** Refl) => Ju
 decideBitcast (TPacked4 _) b = case asIntOfWidth W8  b of Just (_ ** Refl) => Just BitcastPacked4I8; Nothing => Nothing
 decideBitcast TChar        b = case asIntOfWidth W32 b of
   Just (Unsigned ** Refl) => Just BitcastCharU32
+  Just (Signed   ** _)    => Nothing
+  Nothing                 => Nothing
+decideBitcast (TFin bound) b = case asIntOfWidth (finBoundWidth bound) b of
+  Just (Unsigned ** Refl) => Just BitcastFinUInt
   Just (Signed   ** _)    => Nothing
   Nothing                 => Nothing
 decideBitcast TUnit        _ = Nothing
@@ -1300,6 +1318,7 @@ decideBigDst CastUIToFP    _ = Nothing
 decideBigDst CastFPToSI    _ = Nothing
 decideBigDst CastFPToUI    _ = Nothing
 decideBigDst CastBitcast   _ = Nothing
+decideBigDst CastNumWiden  (TFin _) = Just CTFinWiden
 decideBigDst CastNumWiden  a = case asIntTy a of
   Just (_ ** _ ** Refl) => Just CTNumWiden
   Nothing               => Nothing
@@ -1351,6 +1370,7 @@ decideCastTyping cop a TF8E4M3      = decideBitcastOnly cop a TF8E4M3
 decideCastTyping cop a TF8E5M2      = decideBitcastOnly cop a TF8E5M2
 decideCastTyping cop a (TPacked4 k) = decideBitcastOnly cop a (TPacked4 k)
 decideCastTyping _   _ (TVec _ _)   = Nothing
+decideCastTyping cop a (TFin b)     = decideBitcastOnly cop a (TFin b)
 
 ||| Boolean view of `CastTyping` derived directly from `decideCastTyping`.
 public export
@@ -1794,6 +1814,7 @@ decideReduceTyping _  TF8E4M3      = Nothing
 decideReduceTyping _  TF8E5M2      = Nothing
 decideReduceTyping _  (TPacked4 _) = Nothing
 decideReduceTyping _  (TVec _ _)   = Nothing
+decideReduceTyping _  (TFin _)     = Nothing
 
 ||| Only a fresh allocation can contain destinations. A zero mask has
 ||| exactly one dynamic representation, so a closed cell needs no mask.
@@ -2022,6 +2043,7 @@ foldPermission (MkScalarStep _  TF8E4M3       _) c = Ordered c
 foldPermission (MkScalarStep _  TF8E5M2       _) c = Ordered c
 foldPermission (MkScalarStep _  (TPacked4 _)  _) c = Ordered c
 foldPermission (MkScalarStep _  (TVec _ _)    _) c = Ordered c
+foldPermission (MkScalarStep _  (TFin _)      _) c = Ordered c
 
 public export
 acOpCode : AcOp -> Bits8
@@ -2152,6 +2174,7 @@ slotElementOk _          TF8E4M3       = True
 slotElementOk _          TF8E5M2       = True
 slotElementOk _          (TPacked4 _)  = True
 slotElementOk _          (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+slotElementOk _          (TFin _)      = True
 
 -- A count alone can create only zero-initialized plain data. Handles,
 -- managed owners and transient capabilities require a real producer.
@@ -2183,6 +2206,7 @@ zeroSlotTy TF8E4M3       = True
 zeroSlotTy TF8E5M2       = True
 zeroSlotTy (TPacked4 _)  = True
 zeroSlotTy (TVec lanes t) = lanes > 0 && isPrimScalarTy t
+zeroSlotTy (TFin _)      = True
 
 -- All other arrays publish only after one value per coordinate has
 -- moved into place. Mutable indexing has a single signed coordinate.
@@ -2215,6 +2239,7 @@ arrayBuildOutput TF8E4M3       = Nothing
 arrayBuildOutput TF8E5M2       = Nothing
 arrayBuildOutput (TPacked4 _)  = Nothing
 arrayBuildOutput (TVec _ _)    = Nothing
+arrayBuildOutput (TFin _)      = Nothing
 
 -- Derive the exact telescope from the result. The typed constructor can
 -- use it directly, without reducing the runtime equality decision on Ty.
@@ -2290,6 +2315,7 @@ allocationOperand _ TF8E4M3       = Nothing
 allocationOperand _ TF8E5M2       = Nothing
 allocationOperand _ (TPacked4 _)  = Nothing
 allocationOperand _ (TVec _ _)    = Nothing
+allocationOperand _ (TFin _)      = Nothing
 
 public export
 allocationInputs : AllocKind -> Ty -> Maybe (List Ty)
@@ -2473,6 +2499,7 @@ hasStoredExtent TF8E4M3       = False
 hasStoredExtent TF8E5M2       = False
 hasStoredExtent (TPacked4 _)  = False
 hasStoredExtent (TVec _ _)    = False
+hasStoredExtent (TFin _)      = False
 
 -- The address determines whether an index is present and what it counts.
 -- Byte offsets have no element alignment, even for a word-sized primitive.

@@ -1279,6 +1279,7 @@ decideGpuScalarTy (TClosure _)  = Nothing
 decideGpuScalarTy (TMemo _)     = Nothing
 decideGpuScalarTy (THolePtr _)  = Nothing
 decideGpuScalarTy TReuseTok     = Nothing
+decideGpuScalarTy (TFin _)      = Nothing
 
 public export
 isGpuScalarTy : Ty -> Bool
@@ -1319,6 +1320,7 @@ decideGpuParamTy (TClosure _)   = Nothing
 decideGpuParamTy (TMemo _)      = Nothing
 decideGpuParamTy (THolePtr _)   = Nothing
 decideGpuParamTy TReuseTok      = Nothing
+decideGpuParamTy (TFin _)       = Nothing
 
 public export
 deviceElement : Ty -> Ty
@@ -1487,6 +1489,7 @@ isDmpPtrTy TF8E4M3       = False
 isDmpPtrTy TF8E5M2       = False
 isDmpPtrTy (TPacked4 _)  = False
 isDmpPtrTy (TVec _ _)    = False
+isDmpPtrTy (TFin _)      = False
 
 -- 5. Semigroup / Monoid / Commutative Monoid Reduction Hierarchy Connected to AcOp
 

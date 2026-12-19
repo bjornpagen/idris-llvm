@@ -64,8 +64,9 @@ isCrashCapableLib fullN gdef =
     _ => False
 
 isPrimEqTy : Ty -> Bool
-isPrimEqTy (TInt _ _) = True; isPrimEqTy TF64 = True; isPrimEqTy TChar = True
-isPrimEqTy TStr = True;       isPrimEqTy TBig = True; isPrimEqTy TBool = True
+isPrimEqTy (TInt _ _) = True; isPrimEqTy (TFin _) = True; isPrimEqTy TF64 = True
+isPrimEqTy TChar = True;      isPrimEqTy TStr = True;     isPrimEqTy TBig = True
+isPrimEqTy TBool = True
 isPrimEqTy _ = False
 
 record FnLookupRes where

@@ -942,6 +942,7 @@ cmpTy (TMemo t1)      (TMemo t2)      = cmpTy t1 t2
 cmpTy (THolePtr t1)   (THolePtr t2)   = cmpTy t1 t2
 cmpTy (TPacked4 p1)   (TPacked4 p2)   = compare (packed4Code p1) (packed4Code p2)
 cmpTy (TVec n1 t1)    (TVec n2 t2)    = compare n1 n2 <+> cmpTy t1 t2
+cmpTy (TFin b1)       (TFin b2)       = compare b1 b2
 cmpTy a               b               = compare (tyTag a) (tyTag b)
 
 cmpTyList []        []        = EQ
@@ -958,6 +959,7 @@ constTag (CChar _)     = 4
 constTag (CBig _)      = 5
 constTag (CStr _)      = 6
 constTag (CAtom _ _)   = 7
+constTag (CFin _ _)    = 8
 
 cmpConstVal : ConstVal -> ConstVal -> Ordering
 cmpConstVal a b = case compare (constTag a) (constTag b) of
@@ -972,6 +974,7 @@ cmpConstVal a b = case compare (constTag a) (constTag b) of
     (CBig x, CBig y) => compare x y
     (CStr x, CStr y) => compare x y
     (CAtom s1 c1, CAtom s2 c2) => compare s1 s2 <+> compare c1 c2
+    (CFin b1 v1, CFin b2 v2) => compare b1 b2 <+> compare v1 v2
     _ => EQ
   ord => ord
 
@@ -2396,6 +2399,7 @@ checkSwitchKeys u ty seen ((k, _) :: ks) =
     represents TBool x = x == 0 || x == 1
     represents (TInt w s) x = interpBits w s x == x
     represents TChar x = isUnicodeScalar x
+    represents (TFin b) x = x >= 0 && x < cast b
     represents _ _ = False
 
 -- A TRMC destination omits exactly its masked operands. Once the mask

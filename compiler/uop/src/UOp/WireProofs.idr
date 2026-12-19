@@ -194,6 +194,21 @@ decodeNatBoundAuxRight _  (Left _)       _  _ _ prf  = absurd prf
 wireNatBoundLaw laws n rest =
   decodeNatBoundAuxRight (encodeNat n ++ rest) (decodeNat (encodeNat n ++ rest)) Refl n rest (laws.natLaw n rest)
 
+0 decodeB64BoundAuxRight :
+  (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
+  (0 eq : decodeBits64LE bs = res) -> (v : Bits64) -> (r : List Bits8) ->
+  res = Right (v, r) ->
+  (q : LTE (length r) (length bs) ** decodeBits64LEBoundAux bs res eq = Right (v, Element r q))
+decodeB64BoundAuxRight bs (Right (v, r)) eq v r Refl = (decodeBits64LELe bs v r eq ** Refl)
+decodeB64BoundAuxRight _  (Left _)       _  _ _ prf  = absurd prf
+
+0 wireB64BoundLaw :
+  (0 laws : WirePrimLaws) -> (v : Bits64) -> (rest : List Bits8) ->
+  (q : LTE (length rest) (length (encodeBits64LE v ++ rest)) **
+    decodeBits64LEBound (encodeBits64LE v ++ rest) = Right (v, Element rest q))
+wireB64BoundLaw laws v rest =
+  decodeB64BoundAuxRight (encodeBits64LE v ++ rest) (decodeBits64LE (encodeBits64LE v ++ rest)) Refl v rest (laws.b64Law v rest)
+
 0 encodeTyOntoApp : (t : Ty) -> (acc : List Bits8) -> encodeTy t ++ acc = encodeTyOnto t acc
 0 encodeTyElemsOntoApp : (ts : List Ty) -> (acc : List Bits8) -> encodeTyElems ts ++ acc = encodeTyElemsOnto ts acc
 
@@ -237,6 +252,8 @@ encodeTyOntoApp (TVec n a)    acc =
   cong (tyTagCode TyTVec ::) $
     trans (sym (appendAssociative (encodeNat n) (encodeTy a) acc))
           (cong (encodeNat n ++) (encodeTyOntoApp a acc))
+encodeTyOntoApp (TFin b)      acc =
+  cong (tyTagCode TyTFin ::) (rewrite appendNilRightNeutral (encodeBits64LE b) in Refl)
 
 encodeTyElemsOntoApp []        _   = Refl
 encodeTyElemsOntoApp (t :: ts) acc =
@@ -314,6 +331,9 @@ mutual
     let (q ** eqN) = wireNatBoundLaw laws n (encodeTyOnto a rest)
         (p2 ** eqA) = wireTyAccRoundtrip laws a rest (rec (encodeTyOnto a rest) (LTESucc q))
     in (transitive p2 (lteSuccRight q) ** rewrite eqN in rewrite eqA in Refl)
+  wireTyAccRoundtrip laws (TFin b) rest (Access _) =
+    let (q ** eqB) = wireB64BoundLaw laws b rest
+    in (LTESucc q ** rewrite eqB in Refl)
 
   0 wireTyListAccRoundtrip :
     (0 laws : WirePrimLaws) -> (xs : List Ty) -> (rest : List Bits8) ->
@@ -369,6 +389,10 @@ wireConstRoundtrip laws (CAtom s c) _ rest =
   rewrite sym (appendAssociative (encodeNat s) (encodeNat c) rest) in
   rewrite laws.natLaw s (encodeNat c ++ rest) in
   rewrite laws.natLaw c rest in Refl
+wireConstRoundtrip laws (CFin b v) _ rest =
+  rewrite sym (appendAssociative (encodeBits64LE b) (encodeBits64LE v) rest) in
+  rewrite laws.b64Law b (encodeBits64LE v ++ rest) in
+  rewrite laws.b64Law v rest in Refl
 
 ||| Non-canonical `CBits` wire payloads (`n /= maskBits w n`) are always rejected.
 public export
@@ -821,6 +845,23 @@ decodeNatBoundAuxCanon _ (Right (_, _))  eq _ _ _ prf = case prf of Refl => eq
 decodeNatBoundCanon canon bs n r q prf =
   canon.natCanon bs n r (decodeNatBoundAuxCanon bs (decodeNat bs) Refl n r q prf)
 
+0 decodeB64BoundAuxCanon :
+  (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
+  (0 eq : decodeBits64LE bs = res) -> (v : Bits64) -> (r : List Bits8) ->
+  (0 q : LTE (length r) (length bs)) ->
+  decodeBits64LEBoundAux bs res eq = Right (v, Element r q) ->
+  decodeBits64LE bs = Right (v, r)
+decodeB64BoundAuxCanon _ (Left _)        _  _ _ _ prf = absurd prf
+decodeB64BoundAuxCanon _ (Right (_, _))  eq _ _ _ prf = case prf of Refl => eq
+
+0 decodeB64BoundCanon :
+  (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (v : Bits64) -> (r : List Bits8) ->
+  (0 q : LTE (length r) (length bs)) ->
+  decodeBits64LEBound bs = Right (v, Element r q) ->
+  encodeBits64LE v ++ r = bs
+decodeB64BoundCanon canon bs v r q prf =
+  canon.b64Canon bs v r (decodeB64BoundAuxCanon bs (decodeBits64LE bs) Refl v r q prf)
+
 0 stepDecodeTyListCanon :
   (n : _) -> (bs : List Bits8) ->
   (rec : (y : List Bits8) -> LT (length y) (length bs) -> SizeAccessible y) ->
@@ -959,6 +1000,12 @@ mutual
             rewrite tyTagFromCodeCanon tag TyTVec hit in
             rewrite decodeTyAccCanon canon r1 (rec r1 (LTESucc q)) el r2 p2 hA in
             cong (tag ::) (decodeNatBoundCanon canon rest n r1 q hN)
+    _ | Just TyTFin with (decodeBits64LEBound rest) proof hB
+      _ | Left _ = absurd prf
+      _ | Right (b, Element r1 q) = case prf of
+        Refl =>
+          rewrite tyTagFromCodeCanon tag TyTFin hit in
+          cong (tag ::) (decodeB64BoundCanon canon rest b r1 q hB)
 
   0 decodeTyListAccCanon :
     (0 canon : WirePrimCanon) -> (n : _) -> (bs : List Bits8) -> (acc : SizeAccessible bs) ->
@@ -1057,6 +1104,17 @@ decodeConstCanon canon bs c rest prf with (decodeTag TagConst constTagFromCode b
            rewrite canon.natCanon r1 ct r2 hC in
            rewrite canon.natCanon r0 s r1 hS in
            decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTAtom r0 hTag)
+  _ | Right (CTFin, r0) with (decodeBits64LE r0) proof hB
+    _ | Left _ = absurd prf
+    _ | Right (b, r1) with (decodeBits64LE r1) proof hV
+      _ | Left _ = absurd prf
+      _ | Right (v, r2) = case prf of
+        Refl =>
+          ((),
+           rewrite sym (appendAssociative (encodeBits64LE b) (encodeBits64LE v) r2) in
+           rewrite canon.b64Canon r1 v r2 hV in
+           rewrite canon.b64Canon r0 b r1 hB in
+           decodeTagCanon TagConst constTagCode constTagFromCode constTagFromCodeCanon bs CTFin r0 hTag)
 
 public export
 0 decodeHoleKindCanon : (0 canon : WirePrimCanon) -> (bs : List Bits8) -> (hk : HoleKind) -> (rest : List Bits8) ->

@@ -78,6 +78,18 @@ recordScalarFactsST fuel nodes aliases u dbm = do
           addEqConstDbm dbm u (if b then 1 else 0)
         (InstConst (CChar c), _) =>
           addEqConstDbm dbm u (cast (ord c))
+        (InstConst (CFin _ v), _) =>
+          addEqIntegerDbm dbm u (cast v)
+        (InstCast CastBitcast, [s0Raw]) => do
+          s0 <- resolveAliasST fuel aliases s0Raw
+          msn <- lookupNatMap nodes s0
+          case (nd.ty, msn) of
+            (TInt w Unsigned, Just sn) => case sn.ty of
+              TFin b => whenST (widthBits w <= 32) (do
+                addGeConstDbm dbm u 0
+                addLeIntegerDbm dbm u (cast b - 1))
+              _ => pure ()
+            _ => pure ()
         (InstCast CastZExt, [s0Raw]) => do
           s0 <- resolveAliasST fuel aliases s0Raw
           msn <- lookupNatMap nodes s0

@@ -49,9 +49,12 @@ mutual
   releaseTargetsFuel (S k) lays ty = case ty of
     TSum sid => case findSum sid lays of
       Just si => case si.repr of
-        SLZeroWord                => []
-        SLPureEnum _              => []
-        SLNullPtrOption _ _ _ pty => releaseTargetsFuel k lays pty
+        SLZeroWord                   => []
+        SLPureEnum _                 => []
+        SLScalarNiche _ _ _ _ _ _    => []
+        SLScalarEither _ _ _ _ _ _ _ => []
+        SLBitPacked _ _ _            => []
+        SLNullPtrOption _ _ _ pty    => releaseTargetsFuel k lays pty
         SLInlineProd slots _      => fields k lays (map snd slots)
         SLInlineOption _ _ slots _ => fields k lays (map snd slots)
         SLInlineEither t0 _ t1 _ _ => releaseTargetsFuel k lays t0 ++ releaseTargetsFuel k lays t1

@@ -164,6 +164,7 @@ data Val : Type where
   VF16     : Bits16 -> Val
   VBF16    : Bits16 -> Val
   VChar    : Char -> Val
+  VFin     : (bound : Bits64) -> (val : Bits64) -> Val
   VBig     : Integer -> Val
   VStr     : String -> Val
   VBuilder : String -> Val
@@ -197,6 +198,7 @@ eqVal (VF32 a) (VF32 b) = a == b
 eqVal (VF16 a) (VF16 b) = a == b
 eqVal (VBF16 a) (VBF16 b) = a == b
 eqVal (VChar a) (VChar b) = a == b
+eqVal (VFin b1 v1) (VFin b2 v2) = b1 == b2 && v1 == v2
 eqVal (VBig a) (VBig b) = a == b
 eqVal (VStr a) (VStr b) = a == b
 eqVal (VBuilder a) (VBuilder b) = a == b
@@ -228,6 +230,7 @@ Show Val where
   show (VF16 b) = "f16@0x" ++ show b
   show (VBF16 b) = "bf16@0x" ++ show b
   show (VChar c) = show c
+  show (VFin b v) = "fin<" ++ show b ++ ">#" ++ show v
   show (VBig n) = "big#" ++ show n
   show (VStr s) = "\"" ++ s ++ "\""
   show (VBuilder s) = "builder(\"" ++ s ++ "\")"
@@ -906,6 +909,7 @@ dupVal (VF32 _) h     = Right h
 dupVal (VF16 _) h     = Right h
 dupVal (VBF16 _) h    = Right h
 dupVal (VChar _) h    = Right h
+dupVal (VFin _ _) h   = Right h
 dupVal (VBig _) h     = Right h
 dupVal (VStr _) h     = Right h
 dupVal (VAtom _ _) h  = Right h
@@ -938,6 +942,7 @@ isUniqueVal (VF32 _) _         = Right False
 isUniqueVal (VF16 _) _         = Right False
 isUniqueVal (VBF16 _) _        = Right False
 isUniqueVal (VChar _) _        = Right False
+isUniqueVal (VFin _ _) _       = Right False
 isUniqueVal (VBig _) _         = Right False
 isUniqueVal (VStr _) _         = Right False
 isUniqueVal (VBuilder _) _     = Right False
@@ -1002,6 +1007,7 @@ dropTokenVal dk _ (VF32 _)         _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VF16 _)         _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VBF16 _)        _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VChar _)        _ = Left (FaultTokenDropKind dk)
+dropTokenVal dk _ (VFin _ _)       _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VBig _)         _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VStr _)         _ = Left (FaultTokenDropKind dk)
 dropTokenVal dk _ (VBuilder _)     _ = Left (FaultTokenDropKind dk)
@@ -1175,6 +1181,7 @@ dropValueBounded _ _ (VF32 _) h     = Right h
 dropValueBounded _ _ (VF16 _) h     = Right h
 dropValueBounded _ _ (VBF16 _) h    = Right h
 dropValueBounded _ _ (VChar _) h    = Right h
+dropValueBounded _ _ (VFin _ _) h   = Right h
 dropValueBounded _ _ (VBig _) h     = Right h
 dropValueBounded _ _ (VStr _) h     = Right h
 dropValueBounded _ _ (VBuilder _) h = Right h
@@ -1467,6 +1474,7 @@ switchValue : Val -> Maybe Integer
 switchValue (VBits w s word) = Just (interpWord w s word)
 switchValue (VBool b) = Just (if b then 1 else 0)
 switchValue (VChar c) = Just (cast (ord c))
+switchValue (VFin _ v) = Just (cast v)
 switchValue _ = Nothing
 
 public export
@@ -1479,6 +1487,7 @@ constToVal (CChar c)       = VChar c
 constToVal (CBig n)        = VBig n
 constToVal (CStr s)        = VStr s
 constToVal (CAtom sid cid) = VAtom sid cid
+constToVal (CFin b v)      = VFin b v
 
 -- A literal is one scalar operand, never a borrowed cell or a token.
 public export
@@ -1486,6 +1495,7 @@ literal : Val -> Maybe ConstVal
 literal (VBits w s word) = Just (CBits w s (rawBits word))
 literal (VBool b) = Just (CBool b)
 literal (VChar c) = Just (CChar c)
+literal (VFin b v) = Just (CFin b v)
 literal (VBig n) = Just (CBig n)
 literal (VF64 b) = Just (CF64 b)
 literal _ = Nothing
@@ -1497,6 +1507,7 @@ public export
       CBits w s n => Just (CBits w s (maskBits w n))
       CBool b     => Just (CBool b)
       CChar ch    => Just (CChar ch)
+      CFin b v    => Just (CFin b v)
       CBig n      => Just (CBig n)
       CF64 b      => Just (CF64 b)
       CUnit       => Nothing
@@ -1505,6 +1516,7 @@ public export
 literalOfConst (CBits w s n) = cong (\r => Just (CBits w s r)) (rawBitsOfWord w n)
 literalOfConst (CBool _)     = Refl
 literalOfConst (CChar _)     = Refl
+literalOfConst (CFin _ _)    = Refl
 literalOfConst (CBig _)      = Refl
 literalOfConst (CF64 _)      = Refl
 literalOfConst CUnit         = Refl
@@ -1829,6 +1841,7 @@ zeroElement : Ty -> Either MachineFault Val
 zeroElement TBuffer = Right (mkVBits W8 Unsigned 0)
 zeroElement (TLArray _ TUnit) = Right VUnit
 zeroElement (TLArray _ TChar) = Right (VChar (chr 0))
+zeroElement (TLArray _ (TFin b)) = Right (VFin b 0)
 zeroElement (TLArray _ t) = case scalarStorage t of
   Just (_, decode) => Right (decode 0)
   Nothing => Left (FaultMismatch (MismatchZeroElement t))

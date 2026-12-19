@@ -216,6 +216,7 @@ checkNode fn n = case n.instr of
   InstFrameOp _ _ => Right ()
   _ => case n.ty of
     TChar => Right ()
+    TFin _ => Right ()
     TBig => Right ()
     TIOArray _ => Right ()
     TIORef _ => Right ()

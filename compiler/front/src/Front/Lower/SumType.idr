@@ -795,7 +795,11 @@ mutual
             Just STUnit      => ok (Whole TUnit)
             Just STBool      => ok (Whole TBool)
             Just STNat       => ok (Whole TBig)
-            Just STFin       => ok (Whole TBig)
+            Just STFin       => case args of
+              [nTm] => do
+                mb <- closedNatBound nTm
+                ok (Whole (maybe TBig finTyForBound mb))
+              _ => ok (Whole TBig)
             Just STIORes     => map Receipt <$> headArg id
             Just STIO        => bindL (headArg id) $ \rTy => bindL (ensureClosHandle (RuntimeBinder TUnit Owned) rTy) $ \h => ok (Whole (TClosure h.closId))
             Just STArrayData => map Whole <$> headArg TIOArray
