@@ -182,7 +182,10 @@ wholeBody info cal callerNodes callerRgns count tail retained =
       then Just (Body single) else Nothing
   else
     let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)
-        single = not retained && count == 1 && (info.isSingleUse1Rgn || info.isSingleUseSwitch)
+        calTinySw = length cal.nodes <= 24 && length cal.regions <= 4
+        callerFits = callerNodes <= 256 && callerRgns <= 16
+        single = not retained && count == 1 &&
+                 (info.isSingleUse1Rgn || (info.isSingleUseSwitch && (calTinySw || callerFits)))
         leaf = info.isLeafTiny1Rgn && (stmts <= 16 || count <= 16)
         branches = info.isLeafTinySwitch && info.hasExitVal &&
                    (info.hasMemoForce || count <= 16 || length cal.nodes <= 32)

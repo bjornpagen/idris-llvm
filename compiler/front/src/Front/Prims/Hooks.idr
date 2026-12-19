@@ -56,7 +56,7 @@ clockPartAluOp ClockNanosecond = AluEuclidMod
 ||| Control-flow and zero-closure IO combinators dispatched directly in tail/IO mode.
 public export
 data KnownControl
-  = CtrlAnd | CtrlOr | CtrlIfThenElse
+  = CtrlAnd | CtrlOr | CtrlIfThenElse | CtrlEither | CtrlMaybe
   | CtrlFromPrim | CtrlToPrim | CtrlIOPure | CtrlIOBind | CtrlIOMap
 
 ||| Fast-path overrides (`DecEq` on Nat/Fin and 1D `Array.Core` ops) with fallback to regular lowering.
@@ -182,6 +182,7 @@ classifyExact [b, a] leaf = case a.text of
       "prim__getString" => hk HookHandleGetString; "prim__fork" => hk refuseThr; "fork" => hk refuseThr
       "prim__threadWait" => hk refuseThr; "threadWait" => hk refuseThr; _ => Nothing
     "Types" => case leaf.text of
+      "either" => ctrl CtrlEither; "maybe" => ctrl CtrlMaybe
       "fastConcat" => hk (HookStrNat StrFastConcat); "fastPack" => hk (HookStrNat StrFastPack); "pack" => hk (HookStrNat StrFastPack)
       "fastUnpack" => hk (HookStrNat StrFastUnpack); "unpack" => hk (HookStrNat StrFastUnpack)
       "integerToNat" => hk (HookStrNat NatFromBig); "prim__integerToNat" => hk (HookStrNat NatFromBig)

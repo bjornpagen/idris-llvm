@@ -489,10 +489,10 @@ record Core t where
 seqCore : PrimIO a -> (a -> PrimIO b) -> PrimIO b
 seqCore act k = toPrim (io_bind (fromPrim act) (\x => fromPrim (k x)))
 
-export
+export %inline
 coreRun : Core a ->
           (Error -> IO b) -> (a -> IO b) -> IO b
-coreRun (MkCore act) err ok = fromPrim (seqCore act (\r => toPrim (either err ok r)))
+coreRun act err ok = fromPrim (seqCore (runCore act) (\r => toPrim (either err ok r)))
 
 ||| Runs a `Core` action constructed on demand inside the resulting `IO`, so
 ||| the `IO` closure captures only the thunk's own arguments rather than a
@@ -504,15 +504,14 @@ coreRunLazy mk err = fromPrim (\w =>
     MkIORes (Right x) w' => MkIORes x w'
     MkIORes (Left e)  w' => toPrim (err e) w')
 
-export
+export %inline
 coreFail : Error -> Core a
 coreFail e = MkCore (\w => MkIORes (Left e) w)
 
-export
+export %inline
 wrapError : (Error -> Error) -> Core a -> Core a
-wrapError fe (MkCore prog)
-    = MkCore (\w => case prog w of
-                      MkIORes r w' => MkIORes (mapFst fe r) w')
+wrapError fe prog
+    = MkCore (seqCore (runCore prog) (\r, w => MkIORes (mapFst fe r) w))
 
 -- An IO reader that already returns the elaborator's result needs no
 -- second success wrapper and bind to unpack it.
@@ -524,8 +523,7 @@ coreResult = MkCore
 export
 %inline
 coreLift : IO a -> Core a
-coreLift op = MkCore (\w => case toPrim op w of
-                              MkIORes a w' => MkIORes (Right a) w')
+coreLift op = MkCore (seqCore (toPrim op) (\a, w => MkIORes (Right a) w))
 
 {- Monad, Applicative, Traversable are specialised by hand for Core.
 In theory, this shouldn't be necessary, but it turns out that Idris 1 doesn't
@@ -539,23 +537,21 @@ in the next version (i.e., in this project...)! -}
 -- Functor (specialised)
 export %inline
 map : (a -> b) -> Core a -> Core b
-map f (MkCore a)
-    = MkCore (\w => case a w of
-                      MkIORes r w' => MkIORes (map f r) w')
+map f a
+    = MkCore (seqCore (runCore a) (\r, w => MkIORes (map f r) w))
 
 export %inline
 (<$>) : (a -> b) -> Core a -> Core b
-(<$>) f (MkCore a)
-    = MkCore (\w => case a w of
-                      MkIORes r w' => MkIORes (map f r) w')
+(<$>) f a
+    = MkCore (seqCore (runCore a) (\r, w => MkIORes (map f r) w))
 
 export %inline
 (<$) : b -> Core a -> Core b
-(<$) = (<$>) . const
+(<$) x a = map (\_ => x) a
 
 export %inline
 ignore : Core a -> Core ()
-ignore = map (\ _ => ())
+ignore a = map (\_ => ()) a
 
 -- This would be better if we restrict it to a limited set of IO operations
 export
@@ -566,19 +562,20 @@ coreLift_ op = ignore (coreLift op)
 -- Monad (specialised)
 export %inline
 (>>=) : Core a -> (a -> Core b) -> Core b
-(>>=) (MkCore act) f
-    = MkCore (seqCore act (\case
-                             Left err => \w => MkIORes (Left err) w
-                             Right val => runCore (f val)))
+(>>=) act f
+    = MkCore (seqCore (runCore act)
+                      (\r => either (\err => toPrim (io_pure (Left err)))
+                                    (\val => runCore (f val))
+                                    r))
 
 export %inline
 (>>) : Core () -> Core a -> Core a
-ma >> mb = ma >>= const mb
+ma >> mb = ma >>= (\_ => mb)
 
 -- Flipped bind
 export %inline
 (=<<) : (a -> Core b) -> Core a -> Core b
-(=<<) = flip (>>=)
+(=<<) f m = m >>= f
 
 -- Kleisli compose
 export %inline
@@ -592,20 +589,20 @@ pure x = MkCore (\w => MkIORes (Right x) w)
 
 -- The applicative combinators run both computations, whether or not the
 -- first fails, and then combine the results, the first error winning.
-export
+export %inline
 (<*>) : Core (a -> b) -> Core a -> Core b
-(<*>) (MkCore f) (MkCore a)
-    = MkCore (seqCore f (\rf => seqCore a (\ra, w => MkIORes (rf <*> ra) w)))
+(<*>) f a
+    = MkCore (seqCore (runCore f) (\rf => seqCore (runCore a) (\ra, w => MkIORes (rf <*> ra) w)))
 
-export
+export %inline
 (*>) : Core a -> Core b -> Core b
-(*>) (MkCore a) (MkCore b)
-    = MkCore (seqCore a (\ra => seqCore b (\rb, w => MkIORes (ra *> rb) w)))
+(*>) a b
+    = MkCore (seqCore (runCore a) (\ra => seqCore (runCore b) (\rb, w => MkIORes (ra *> rb) w)))
 
-export
+export %inline
 (<*) : Core a -> Core b -> Core a
-(<*) (MkCore a) (MkCore b)
-    = MkCore (seqCore a (\ra => seqCore b (\rb, w => MkIORes (ra <* rb) w)))
+(<*) a b
+    = MkCore (seqCore (runCore a) (\ra => seqCore (runCore b) (\rb, w => MkIORes (ra <* rb) w)))
 
 export %inline
 when : Bool -> Lazy (Core ()) -> Core ()
@@ -644,15 +641,23 @@ interface Catchable m t | m where
 
     breakpoint : m a -> m (Either t a)
 
+export %inline
+catchCore : Core a -> (Error -> Core a) -> Core a
+catchCore prog h
+    = MkCore (seqCore (runCore prog)
+                      (\r => either (\e => runCore (h e))
+                                    (\val => toPrim (io_pure (Right val)))
+                                    r))
+
+export %inline
+breakpointCore : Core a -> Core (Either Error a)
+breakpointCore prog
+    = MkCore (seqCore (runCore prog) (\r, w => MkIORes (Right r) w))
+
 export
 Catchable Core Error where
-  catch (MkCore prog) h
-      = MkCore (seqCore prog (\case
-                                Left e => runCore (h e)
-                                Right val => \w => MkIORes (Right val) w))
-  breakpoint (MkCore prog)
-      = MkCore (\w => case prog w of
-                        MkIORes r w' => MkIORes (Right r) w')
+  catch = catchCore
+  breakpoint = breakpointCore
   throw = coreFail
 
 -- Prelude.Monad.foldlM hand specialised for Core
@@ -919,9 +924,8 @@ put x {ref = MkRef io} val = coreLift (writeIORef io val)
 
 export %inline
 update : (0 x : label) -> {auto ref : Ref x a} -> (a -> a) -> Core ()
-update x f
-  = do v <- get x
-       put x (f v)
+update x {ref = MkRef io} f
+  = coreLift (io_bind (readIORef io) (\v => writeIORef io (f v)))
 
 export
 wrapRef : (0 x : label) -> {auto ref : Ref x a} ->

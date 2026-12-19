@@ -97,8 +97,9 @@ exitContinuation loc code value b ended ran = rewrite ran in Refl
 exitAction : LowerCallbacks -> FC -> LocalEnv vars -> Term vars -> Nat -> FnBuilder ->
              LowerM (UOpId, FnBuilder)
 exitAction cb fc env status cid b = do
+  st <- get LSt
   Right h <- requireClosHandle fc cid | Left err => failE err
-  let loc = fcToLoc fc
+  let loc = crashLoc st fc
       bad = refuse RefType fc "invalid exit action" "supply an Int and a World"
   True <- pure (h.closBinder == RuntimeBinder TUnit Owned) | False => failE bad
   Right (code, paid) <- cb.cbLowerExpr fc env status ti64 b | Left err => failE err
@@ -135,9 +136,10 @@ lowerExternalHook cb fc HookExit fullN [] lenv expTy b0 =
   lowerPartialApp cb fc Func fullN 1 [] lenv expTy b0
 lowerExternalHook cb fc HookExit _ [code] lenv (TClosure cid) b0 =
   exitAction cb fc lenv code cid b0
-lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 =
+lowerExternalHook cb fc HookExit _ (codeTm :: rest) lenv expTy b0 = do
+  st <- get LSt
   lowerWithIOVect cb fc lenv [(codeTm, ti64)] rest expTy
-    (\[codeU] => exitCall (fcToLoc fc) codeU) b0
+    (\[codeU] => exitCall (crashLoc st fc) codeU) b0
 lowerExternalHook cb fc HookOsClockValid _ (clkTm :: rest) lenv expTy b0 =
   lowerWithIOVect cb fc lenv [(clkTm, ti64)] rest expTy
     (\[clkU], b => do

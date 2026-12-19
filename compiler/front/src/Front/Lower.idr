@@ -147,6 +147,7 @@ mutual
           (\fc, env, tm, ty, b => lowerExpr cbs fc env tm ty b)
           (\fc, env, tm, tgt, b => lowerTail cbs fc env tm tgt b)
           (\fc, env, tm, ty, b => lowerExecIO cbs fc env tm ty b)
+          (\fc, env, fn, args, cid, b => lowerInlineIOValue cbs fc env fn args cid b)
 
   ensureFnMode : {0 vs : Scope} -> Bool -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
   ensureFnMode execIO fc fullN staticArgs lenv args = do
@@ -527,7 +528,7 @@ lowerModule entry mainMod doTrace imports = do
         Program => map (map (const True)) (auditMain mainMod mainName mainDef))
           | Left err => failE err
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
-          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty doTrace empty empty empty empty imports
+          st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty doTrace empty empty empty empty imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty
       ls <- newRef LSt st0
       bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
         bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>

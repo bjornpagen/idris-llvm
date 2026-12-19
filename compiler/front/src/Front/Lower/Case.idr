@@ -320,7 +320,25 @@ mutual
                          _      => replicate (minus (length cargs) 1) VErased ++ [VRuntime scrutUid scrutTy]
             bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
               lowerTree cb fc leaf env' sc tgt b0
-          _ => dispatchByTy
+          _ => case scrutTy of
+            TClosure _ => case !(lookupIONewtypeCon fullC) of
+              Just spec => do
+                vals <- case cargs of
+                  [] => pure []
+                  _  =>
+                    if length cargs == S spec.numParams
+                      then do
+                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+                        let tyArgs = snd (unwindApp nt)
+                            pVals = if length tyArgs == spec.numParams
+                                      then map VStatic tyArgs
+                                      else replicate spec.numParams VErased
+                        pure (pVals ++ [VRuntime scrutUid scrutTy])
+                      else pure (replicate (minus (length cargs) 1) VErased ++ [VRuntime scrutUid scrutTy])
+                bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
+                  lowerTree cb fc leaf env' sc tgt b0
+              Nothing => dispatchByTy
+            _ => dispatchByTy
       _ => dispatchByTy
     where
       mDef : Maybe (CaseTree' t vars)

@@ -189,14 +189,13 @@ buildFastWorker layouts source m fastNm fastMap = do
       bId = capN
       swId = S capN
       -- LLVM's TailCallElim accumulator rewrite can insert arithmetic before
-      -- `ret` even after `musttail`, breaking the verifier when a function
-      -- with a non-tail self-call (returning an LLVM scalar/vector) also has
-      -- a `musttail` exit. Keep `musttail` (and zero budget burn on tail
-      -- transfers) for pointer/struct returns, TRMC workers, and functions
-      -- with no non-tail self-call.
-      hasSelfNonTail = any (\nd => nd.instr == InstCall m.origName) source.nodes
+      -- `ret` even after `musttail`, breaking the verifier when an SCC member
+      -- returning an LLVM scalar/vector has a non-tail call into the SCC
+      -- (either directly or exposed by LLVM inlining a mutual SCC callee)
+      -- alongside a `musttail` exit. Keep `musttail` (and zero budget burn on
+      -- tail transfers) for pointer/struct returns and TRMC workers.
       isTrmcWorker = any (\nd => nd.op == OpHole) source.nodes
-      avoidMustTail = hasSelfNonTail && not isTrmcWorker && canAccumulateInLlvm layouts source.retTy
+      avoidMustTail = not isTrmcWorker && canAccumulateInLlvm layouts source.retTy
       slowCallId = capN + 2
       slowRetId = capN + 3
       oneId = capN + 4

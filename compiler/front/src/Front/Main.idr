@@ -130,9 +130,6 @@ errorToRefusal cfg err = do
     ModuleNotFound fc _ => MkDiag (if elem "contrib" cfg.packages then RefProgram else RefElaboration) txt (fcToLoc fc) "ensure all imported modules are available"
     _                   => MkDiag RefElaboration txt loc "fix the Idris 2 type or elaboration error"
 
-withSession : REPLOpts -> ({auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} -> {auto o : Ref ROpts REPLOpts} -> Core a) -> Core a
-withSession opts act = do c <- newRef Ctxt !initDefs; s <- newRef Syn initSyntax; o <- newRef ROpts opts; act
-
 prepare : {auto c : Ref Ctxt Defs} -> SourceOptions -> String -> Core ModuleIdent
 prepare cfg inputPath = do
     configureInput cfg
@@ -145,7 +142,10 @@ prepare cfg inputPath = do
 -- Use an isolated package context so a generated primitive cannot grant
 -- permission for an extern pragma in an application module.
 compileBinding : SourceOptions -> String -> RustPackage -> Core ()
-compileBinding cfg dir pkg = withSession (defaultOpts ErrorLvl) $ do
+compileBinding cfg dir pkg = do
+  c <- newRef Ctxt !initDefs
+  s <- newRef Syn initSyntax
+  o <- newRef ROpts (defaultOpts ErrorLvl)
   configureLibraries cfg
   parts <- traverse intern (forget (Data.String.split (== '.') pkg.rootModule))
   let root = nsAsModuleIdent (nsOf parts)
@@ -181,7 +181,10 @@ readSource acc = do
 -- Checking a draft neither publishes a TTC nor asks the backend for a
 -- representable entry point. The checker still checks every declaration.
 checkDraft : SourceOptions -> BuildInputs -> String -> Core (Either FrontErr ())
-checkDraft cfg inputs input = withSession (defaultOpts ErrorLvl) $
+checkDraft cfg inputs input = do
+  c <- newRef Ctxt !initDefs
+  s <- newRef Syn initSyntax
+  o <- newRef ROpts (defaultOpts ErrorLvl)
   catch (do
     origin <- prepare cfg input
     rustBindings cfg inputs
@@ -209,7 +212,10 @@ loadContract origin input bytes = do
 -- Errors and spans are delivered on the same channel as a successful
 -- projection. A failed elaboration cannot publish a stale signature.
 checkInterface : SourceOptions -> BuildInputs -> String -> Core (Either FrontErr ())
-checkInterface cfg inputs input = withSession (defaultOpts ErrorLvl) $ do
+checkInterface cfg inputs input = do
+  c <- newRef Ctxt !initDefs
+  s <- newRef Syn initSyntax
+  o <- newRef ROpts (defaultOpts ErrorLvl)
   origin <- prepare cfg input
   catch (do
     rustBindings cfg inputs
@@ -235,34 +241,30 @@ checkProduct MainProgram PublicLibrary path =
                  "compile a library with --library or select a native target"))
 checkProduct _ _ _ = Right ()
 
-traceCore : TimeTracer -> String -> String -> List (String, String) -> Core a -> Core a
-traceCore TracerOff _ _ _ act = act
-traceCore tr name cat detail act = do
-  t0 <- coreLift nowMicros
-  res <- act
-  t1 <- coreLift nowMicros
-  coreLift (recordSpanUs tr name cat t0 t1 detail)
-  pure res
+beginSpan : TimeTracer -> Core Integer
+beginSpan TracerOff = pure 0
+beginSpan _         = coreLift nowMicros
 
-traceCorePure : TimeTracer -> String -> String -> List (String, String) -> (() -> a) -> Core a
-traceCorePure TracerOff _ _ _ f = pure (f ())
-traceCorePure tr name cat detail f = do
-  t0 <- coreLift nowMicros
-  let res = f ()
+endSpan : TimeTracer -> String -> String -> List (String, String) -> Integer -> Core ()
+endSpan TracerOff _ _ _ _ = pure ()
+endSpan tr name cat detail t0 = do
   t1 <- coreLift nowMicros
   coreLift (recordSpanUs tr name cat t0 t1 detail)
-  pure res
 
 compileFile : TimeTracer -> SourceOptions -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (SourceGraph inputs.leaves))
-compileFile tracer cfg inputs product inputPath buildDir = withSession (defaultOpts ErrorLvl) $
+compileFile tracer cfg inputs product inputPath buildDir = do
+  c <- newRef Ctxt !initDefs
+  s <- newRef Syn initSyntax
+  o <- newRef ROpts (defaultOpts ErrorLvl)
   catch (do
     Right () <- pure (checkProduct product (targetProduct inputs.profile) inputPath)
       | Left err => pure (Left err)
     mainMod <- prepare cfg inputPath
     setBuildDir buildDir
     rustBindings cfg inputs
-    (entry, image) <- traceCore tracer "front.elaborate" "front" [("file", inputPath)] $ case product of
+    tElab <- beginSpan tracer
+    (entry, image) <- case product of
       PublicLibrary => do
         Right bytes <- coreLift (sourceFromFile inputPath) | Left err => throw (FileErr inputPath err)
         (api, _) <- loadContract mainMod inputPath bytes
@@ -271,11 +273,15 @@ compileFile tracer cfg inputs product inputPath buildDir = withSession (defaultO
       MainProgram => do
         Idris.ModTree.buildMain mainMod inputPath []
         pure (Program, ProgramImage)
-    Right mod <- traceCore tracer "front.lower" "front" []
-                   (lowerModule entry mainMod cfg.traceLower inputs.leaves)
+    endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
+    tLow <- beginSpan tracer
+    Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves
       | Left ferr => pure (Left ferr)
-    Right source <- traceCorePure tracer "front.admit" "front" [("fns", show (length mod.fns))]
-                      (\() => admitSource inputs.leaves image inputPath mod)
+    endSpan tracer "front.lower" "front" [] tLow
+    tAdm <- beginSpan tracer
+    let admitted = admitSource inputs.leaves image inputPath mod
+    endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
+    Right source <- pure admitted
       | Left err => pure (Left (ErrIO (show err)))
     pure (Right source))
     (\err => Left <$> errorToRefusal cfg err)
@@ -284,22 +290,29 @@ compileFile tracer cfg inputs product inputPath buildDir = withSession (defaultO
 -- session. The linker runs in the caller's directory, as for source files.
 compilePackage : TimeTracer -> SourceOptions -> PackageAction -> String -> (inputs : BuildInputs) ->
                  Core (Either FrontErr (Maybe (String, SourceGraph inputs.leaves), Core ()))
-compilePackage tracer cfg cmd file inputs = withSession (defaultOpts InfoLvl) $
+compilePackage tracer cfg cmd file inputs = do
+  c <- newRef Ctxt !initDefs
+  s <- newRef Syn initSyntax
+  o <- newRef ROpts (defaultOpts InfoLvl)
   catch (withCtxt $ do
     configureInput cfg
-    (pkg, program) <- traceCore tracer "front.build_package" "front" [("pkg", file)]
-                        (buildPackage file (rustBindings cfg inputs))
+    tPkg <- beginSpan tracer
+    (pkg, program) <- buildPackage file (rustBindings cfg inputs)
+    endSpan tracer "front.build_package" "front" [("pkg", file)] tPkg
     publish <- case cmd of
       BuildPackage => pure (pure ())
       InstallPackage => prepareInstall pkg
     case program of
       Nothing => pure (Right (Nothing, publish))
       Just app => do
-        Right mod <- traceCore tracer "front.lower" "front" []
-                       (lowerModule Program app.entry cfg.traceLower inputs.leaves)
+        tLow <- beginSpan tracer
+        Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
           | Left ferr => pure (Left ferr)
-        Right source <- traceCorePure tracer "front.admit" "front" [("fns", show (length mod.fns))]
-                          (\() => admitSource inputs.leaves ProgramImage app.sourceFile mod)
+        endSpan tracer "front.lower" "front" [] tLow
+        tAdm <- beginSpan tracer
+        let admitted = admitSource inputs.leaves ProgramImage app.sourceFile mod
+        endSpan tracer "front.admit" "front" [("fns", show (length mod.fns))] tAdm
+        Right source <- pure admitted
           | Left err => pure (Left (ErrIO (show err)))
         pure (Right (Just (app.destination, source), publish)))
     (\err => do
@@ -331,13 +344,12 @@ packageError err = "fatal: package build failed: " ++ case err of
   FileErr path cause => path ++ ": " ++ show cause
   _ => show (getErrorLoc err)
 
-runCoreAction : Core (Either FrontErr a) -> (Error -> String) -> ExitCode -> IO a
-runCoreAction act fmtErr errCode =
-  coreRun act
-    (\err => ignore (fPutStrLn stderr (fmtErr err)) >> exitWith errCode)
-    (\case
-      Right result => pure result
-      Left ferr => ignore (fPutStrLn stderr (formatFrontErr ferr)) >> exitWith (frontErrExit ferr))
+finishCoreErr : (Error -> String) -> ExitCode -> Error -> IO a
+finishCoreErr fmtErr errCode err = ignore (fPutStrLn stderr (fmtErr err)) >> exitWith errCode
+
+finishCoreOk : Either FrontErr a -> IO a
+finishCoreOk (Right result) = pure result
+finishCoreOk (Left ferr) = ignore (fPutStrLn stderr (formatFrontErr ferr)) >> exitWith (frontErrExit ferr)
 
 save : {0 imports : RustRegistry} -> HwTarget -> SourceGraph imports -> String -> IO ()
 save hw source path = do
@@ -350,8 +362,9 @@ buildSource cfg product delivery cli inputs path = do
   Just cwd <- currentDir | Nothing => failExit "cannot determine working directory"
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- resolveOutputPath (out ++ ".idris-build")
-  source <- runCoreAction (compileFile tracer cfg inputs product path buildDir)
-    (\err => "unsupported (elaboration): checker error at " ++ show (getErrorLoc err)) (ExitFailure 3)
+  source <- coreRun (compileFile tracer cfg inputs product path buildDir)
+    (\err => finishCoreErr (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3) err)
+    finishCoreOk
   True <- changeDir cwd | False => failExit "cannot return to the output directory"
   when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
   case delivery of
@@ -372,17 +385,21 @@ main = do
       tracer <- startTracer cli.timeTrace
       cfg <- resolvePkgPaths False opts
       inputs <- loadInputs cli
-      (program, publish) <- runCoreAction (compilePackage tracer cfg cmd cli.inputPath inputs) packageError (ExitFailure 1)
+      (program, publish) <- coreRun (compilePackage tracer cfg cmd cli.inputPath inputs)
+        (\err => finishCoreErr packageError (ExitFailure 1) err)
+        finishCoreOk
       for_ program $ \(out, source) => do
         when cfg.dumpUir $ putStr (printModuleAscii source.input.mod)
         runModuleTraced tracer ({ outputPath := out } cli) inputs source
-      runCoreAction (Right <$> traceCore tracer "front.publish_pkg" "front" [] publish) packageError (ExitFailure 1)
+      coreRun (do tP <- beginSpan tracer; publish; endSpan tracer "front.publish_pkg" "front" [] tP; pure (Right ()))
+        (\err => finishCoreErr packageError (ExitFailure 1) err)
+        finishCoreOk
       finishTracer tracer
     Right (ActSource opts command cli) => do
       cfg <- resolvePkgPaths True opts
       path <- resolveOutputPath cli.inputPath
       inputs <- loadInputs cli
       case command of
-        CheckDraft => runCoreAction (checkDraft cfg inputs path) packageError (ExitFailure 3)
-        DescribeAPI => runCoreAction (checkInterface cfg inputs path) packageError (ExitFailure 3)
+        CheckDraft => coreRun (checkDraft cfg inputs path) (\err => finishCoreErr packageError (ExitFailure 3) err) finishCoreOk
+        DescribeAPI => coreRun (checkInterface cfg inputs path) (\err => finishCoreErr packageError (ExitFailure 3) err) finishCoreOk
         Lower product delivery => buildSource cfg product delivery cli inputs path

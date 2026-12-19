@@ -138,9 +138,28 @@ record Planner (0 s : Type) where
   stats : STRef s InlineStats
   error : STRef s (Maybe String)
 
+-- Only specialize a consumer when cloning cannot trigger exponential code
+-- growth: single-caller functions retire their original (bounded for clean
+-- pass times), while shared multi-caller consumers must be compact.
+consumerFits : Demands -> FnGraph -> Bool
+consumerFits demands f =
+  let nodes = length f.nodes
+      rgns  = length f.regions
+  in if externalCalls demands f.fnName <= 1
+       then nodes <= 256 && rgns <= 16
+       else nodes <= 96 && rgns <= 8
+
+producerFits : Demands -> FnGraph -> Nat -> Bool
+producerFits demands f exitCount =
+  let nodes = length f.nodes
+      rgns  = length f.regions
+  in if externalCalls demands f.fnName <= 1
+       then nodes <= 192 && rgns <= 12 && exitCount <= 8
+       else nodes <= 64 && rgns <= 6 && exitCount <= 4
+
 consumer : Planner s -> Nat -> FnGraph -> Maybe Consumer
 consumer st i f = do
-  True <- pure (privateBoundary st.demands f.fnName) | False => Nothing
+  True <- pure (privateBoundary st.demands f.fnName && consumerFits st.demands f) | False => Nothing
   root <- fastRootRegion f
   let tracked = start 0 SM.empty root.args
   False <- pure (null tracked) | True => Nothing
@@ -319,9 +338,11 @@ producerExits st slot f =
       -- the caller's literals in the same scope for local substitution.
       -- A shared worker here would turn known tags into opaque parameters.
       case ends of
-        _ :: _ :: _ => do
-          scope <- indexScope f
-          mapStrictST (exit scope) ends
+        _ :: _ :: _ =>
+          ifST (producerFits st.demands f (length ends)) (do
+            scope <- indexScope f
+            mapStrictST (exit scope) ends)
+            (pure Nothing)
         _ => pure Nothing)
   where
     exit : CallScope s -> UOpNode -> ST s (Maybe ConstructorExit)

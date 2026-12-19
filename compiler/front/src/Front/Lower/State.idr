@@ -47,6 +47,15 @@ record SumInfo where
   ctors   : List CtorInfo
   isUnion : Bool
 
+||| Non-indexed single-constructor wrapper over `PrimIO`/`IO` (or another
+||| such wrapper) that shares its inner action representation directly.
+public export
+record IONewtypeSpec where
+  constructor MkIONewtypeSpec
+  tyConName : Name
+  dconName  : Name
+  numParams : Nat
+
 ||| Explicit lifecycle state of a specialized or synthetic function entry.
 ||| Pending entries let recursive calls bind to the registered signature without
 ||| rebuilding the body; rejected entries fail fast without retrying.
@@ -255,6 +264,10 @@ record LowerState where
   polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : IntMap Sites
   rustImports      : RustRegistry
+  ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
+  ioNewtypeConMap  : NameMap (Maybe IONewtypeSpec)
+  ioUnwrapFnMap    : NameMap (Maybe (Nat, Nat))
+  inlineAcyclicMap : NameMap Bool
 
 public export
 data LSt : Type where
@@ -276,6 +289,8 @@ record LowerCallbacks where
                   LowerTarget -> FnBuilder -> LowerM RegionEnd
   cbLowerExecIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Term vars -> Ty ->
                   FnBuilder -> LowerM (UOpId, FnBuilder)
+  cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Name -> List (Term vars) ->
+                    Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
 
 public export
 ok : a -> Core (Either FrontErr a)

@@ -335,6 +335,231 @@ tyFnPatternsMatch fc paramPos tyArgs = peel
     peel tm = goArgs 0 (snd (unwindApp tm))
 
 mutual
+  isIOHeadWithVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                        List Name -> ClosedTerm -> Core Bool
+  isIOHeadWithVisited visited rawTy = do
+    ty <- normaliseHead rawTy
+    case ty of
+      Bind _ _ (Pi _ _ _ dom) _ => do
+        d <- normaliseHead dom
+        pure $ case d of PrimVal _ (PrT WorldType) => True; _ => False
+      _ => case fst (unwindApp ty) of
+        Ref _ (TyCon _) tn => do
+          fullT <- toFullNames tn
+          if classifyTyConName fullT == Just STIO
+            then pure True
+            else isJust <$> lookupIONewtypeTyVisited visited fullT
+        _ => pure False
+
+  lookupIONewtypeTyVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                             List Name -> Name -> Core (Maybe IONewtypeSpec)
+  lookupIONewtypeTyVisited visited rawN = do
+    fullN <- toFullNames rawN
+    if isJust (classifyTyConName fullN) || elem fullN visited
+      then pure Nothing
+      else do
+        st <- get LSt
+        case NameMap.lookup fullN st.ioNewtypeTyMap of
+          Just cached => pure cached
+          Nothing => do
+            res <- compute fullN
+            st' <- get LSt
+            put LSt ({ ioNewtypeTyMap $= NameMap.insert fullN res } st')
+            pure res
+    where
+      checkRetArgs : Nat -> Nat -> List (Term vs) -> Bool
+      checkRetArgs _ _ [] = True
+      checkRetArgs expected Z _ = False
+      checkRetArgs expected (S rem) (Local _ _ idx _ :: rest) =
+        idx == expected && checkRetArgs (minus expected 1) rem rest
+      checkRetArgs _ _ _ = False
+
+      walkParams : {vs : Scope} -> Name -> Name -> Nat -> Nat -> Term vs -> ClosedTerm -> Core (Maybe IONewtypeSpec)
+      walkParams fullN fullD arity Z (Bind _ _ (Pi _ rig _ _) cod) (Bind _ _ (Pi _ _ _ domClosed) _) =
+        if isErased rig || isLinear rig
+          then pure Nothing
+          else case cod of
+            Bind _ _ (Pi {}) _ => pure Nothing
+            _ => case unwindApp cod of
+              (Ref _ (TyCon _) retTn, retArgs) => do
+                retFull <- toFullNames retTn
+                if retFull == fullN && length retArgs == arity && checkRetArgs arity arity retArgs
+                  then do
+                    okIO <- isIOHeadWithVisited (fullN :: visited) domClosed
+                    pure (if okIO then Just (MkIONewtypeSpec fullN fullD arity) else Nothing)
+                  else pure Nothing
+              _ => pure Nothing
+      walkParams fullN fullD arity (S rem) (Bind _ _ (Pi _ rig _ _) cod) (Bind _ _ (Pi _ _ _ _) codClosed) =
+        if not (isErased rig)
+          then pure Nothing
+          else walkParams fullN fullD arity rem cod (subst (Erased EmptyFC Placeholder) codClosed)
+      walkParams _ _ _ _ _ _ = pure Nothing
+
+      compute : Name -> Core (Maybe IONewtypeSpec)
+      compute fullN = do
+        defs <- get Ctxt
+        Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+        TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tdef.definition | _ => pure Nothing
+        if fl.external || NatSet.size paramPos /= arity
+          then pure Nothing
+          else do
+            fullD <- toFullNames dcon
+            Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
+            DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
+            if dArity /= S arity
+              then pure Nothing
+              else do
+                cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+                walkParams fullN fullD arity arity cTy cTy
+
+||| Classify a non-indexed single-constructor wrapper over `PrimIO`/`IO`
+||| (such as `Core.Core.Core`) so it uses the same zero-wrapper representation
+||| and direct IO calling convention as `PrimIO.IO`.
+public export
+lookupIONewtypeTy : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                    Name -> Core (Maybe IONewtypeSpec)
+lookupIONewtypeTy = lookupIONewtypeTyVisited []
+
+public export
+instantiateIONewtypeField : {auto c : Ref Ctxt Defs} -> IONewtypeSpec -> List ClosedTerm -> Core (Maybe ClosedTerm)
+instantiateIONewtypeField spec args =
+  if length args /= spec.numParams then pure Nothing
+  else do
+    defs <- get Ctxt
+    Just cdef <- lookupCtxtExact spec.dconName defs.gamma | Nothing => pure Nothing
+    cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+    peel args cTy
+  where
+    peel : List ClosedTerm -> ClosedTerm -> Core (Maybe ClosedTerm)
+    peel [] ty = do
+      Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead ty | _ => pure Nothing
+      pure (Just dom)
+    peel (a :: as) ty = do
+      Bind _ _ (Pi {}) cod <- normaliseHead ty | _ => pure Nothing
+      peel as (subst a cod)
+
+public export
+lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                     Name -> Core (Maybe IONewtypeSpec)
+lookupIONewtypeCon rawD = do
+  fullD <- toFullNames rawD
+  if isJust (classifyDataCon fullD)
+    then pure Nothing
+    else do
+    st <- get LSt
+    case NameMap.lookup fullD st.ioNewtypeConMap of
+      Just cached => pure cached
+      Nothing => do
+        res <- compute fullD
+        st' <- get LSt
+        put LSt ({ ioNewtypeConMap $= NameMap.insert fullD res } st')
+        pure res
+  where
+    retTyCon : ClosedTerm -> Core (Maybe Name)
+    retTyCon ty = case !(normaliseHead ty) of
+      Bind _ _ (Pi {}) cod => retTyCon (subst (Erased EmptyFC Placeholder) cod)
+      t => case fst (unwindApp t) of
+        Ref _ (TyCon _) tn => Just <$> toFullNames tn
+        _ => pure Nothing
+
+    compute : Name -> Core (Maybe IONewtypeSpec)
+    compute fullD = do
+      defs <- get Ctxt
+      Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
+      DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
+      Just tn <- retTyCon cdef.type | Nothing => pure Nothing
+      Just spec <- lookupIONewtypeTy tn | Nothing => pure Nothing
+      pure (if spec.dconName == fullD && dArity == S spec.numParams then Just spec else Nothing)
+
+||| Recognize a pure single-argument projection (or 0-arity / eta-expanded alias
+||| to one, such as Idris 2's prefix record projections `runCore = .runCore`)
+||| that unwraps an IO newtype without evaluating or discarding any other
+||| runtime argument. Returns `(totalArity, scrutArgIdx)`.
+lookupIOUnwrapFnVisited : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                          List Name -> Name -> Core (Maybe (Nat, Nat))
+lookupIOUnwrapFnVisited visited rawF = do
+  fullF <- toFullNames rawF
+  if elem fullF visited
+    then pure Nothing
+    else do
+      st <- get LSt
+      case NameMap.lookup fullF st.ioUnwrapFnMap of
+        Just cached => pure cached
+        Nothing => do
+          res <- compute fullF
+          st' <- get LSt
+          put LSt ({ ioUnwrapFnMap $= NameMap.insert fullF res } st')
+          pure res
+  where
+    checkParamRigs : Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
+    checkParamRigs _ Z _ _ = pure True
+    checkParamRigs pos (S rem) scrutIdx ty = do
+      Bind _ _ (Pi _ rig _ _) cod <- normaliseHead ty | _ => pure False
+      let okHere = if pos == scrutIdx then not (isErased rig) else isErased rig
+      if not okHere then pure False
+        else checkParamRigs (S pos) rem scrutIdx (subst (Erased EmptyFC Placeholder) cod)
+
+    extractAlias : {0 vs : Scope} -> Nat -> Term vs -> Maybe (Name, Nat, List (Maybe Nat))
+    extractAlias extra (Bind _ _ (Lam {}) sc) = extractAlias (S extra) sc
+    extractAlias extra tm = case unwindApp tm of
+      (Ref _ Func target, targetArgs) =>
+        Just (target, extra, map (\case Local _ _ i _ => Just i; _ => Nothing) targetArgs)
+      _ => Nothing
+
+    compute : Name -> Core (Maybe (Nat, Nat))
+    compute fullF = do
+      defs <- get Ctxt
+      Just gdef <- lookupCtxtExact fullF defs.gamma | Nothing => pure Nothing
+      PMDef _ pmArgs body <- pure gdef.definition | _ => pure Nothing
+      let ar = length pmArgs
+      mIdx <- walkTree body $ \leaf, tree => case tree of
+        Case idx _ _ [ConCase cn _ cargs (STerm _ rhs)] => do
+          Just spec <- lookupIONewtypeCon cn | Nothing => pure Nothing
+          let nArgs = length cargs
+          if nArgs >= 1 && nArgs <= S spec.numParams && idx < ar
+            then do
+              Local _ _ rIdx _ <- leafTerm leaf rhs | _ => pure Nothing
+              pure (if rIdx == minus nArgs 1 then Just (Left idx) else Nothing)
+            else pure Nothing
+        STerm _ rhs => do
+          tm <- leafTerm leaf rhs
+          pure (map Right (extractAlias 0 tm))
+        _ => pure Nothing
+      case mIdx of
+        Nothing => pure Nothing
+        Just (Left idx) => do
+          okRigs <- checkParamRigs 0 ar idx gdef.type
+          pure (if okRigs then Just (ar, idx) else Nothing)
+        Just (Right (target, extra, argIdxs)) => do
+          Just (uAr, uIdx) <- lookupIOUnwrapFnVisited (fullF :: visited) target | Nothing => pure Nothing
+          let totalAr = ar + extra
+              nSupplied = length argIdxs
+          if nSupplied > uAr
+            then pure Nothing
+            else if uIdx < nSupplied
+              then case getAt uIdx argIdxs of
+                Just (Just rawIdx) =>
+                  let pos = if rawIdx < extra then ar + minus extra (S rawIdx) else minus rawIdx extra
+                      finalAr = totalAr + minus uAr nSupplied
+                  in if pos < totalAr
+                       then do
+                         okRigs <- checkParamRigs 0 finalAr pos gdef.type
+                         pure (if okRigs then Just (finalAr, pos) else Nothing)
+                       else pure Nothing
+                _ => pure Nothing
+              else
+                let finalAr = totalAr + minus uAr nSupplied
+                    pos = totalAr + minus uIdx nSupplied
+                in do
+                  okRigs <- checkParamRigs 0 finalAr pos gdef.type
+                  pure (if okRigs then Just (finalAr, pos) else Nothing)
+
+public export
+lookupIOUnwrapFn : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                   Name -> Core (Maybe (Nat, Nat))
+lookupIOUnwrapFn = lookupIOUnwrapFnVisited []
+
+mutual
   lowerTypeFnUnion : FC -> Name -> List ClosedTerm -> ClosedTerm -> LowerM Representation
   lowerTypeFnUnion fc fn args origTy = do
     fullN <- toFullNames fn
@@ -584,7 +809,11 @@ mutual
             Just STRefuseThread =>
               failE (refuse RefThreads fc ("concurrency primitive type " ++ show fullN ++ " is not supported")
                 "remove System.Concurrency thread primitives")
-            Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
+            Nothing => case !(lookupIONewtypeTy fullN) of
+              Just spec => case !(instantiateIONewtypeField spec args) of
+                Just fieldTy => representation fc fieldTy
+                Nothing      => map (Whole . TSum) <$> ensureSum fc fullN args
+              Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
         (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
         (Local {}, _) =>
           failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)

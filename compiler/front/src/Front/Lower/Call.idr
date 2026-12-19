@@ -222,45 +222,54 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                              (\xs, done => Right (head xs, done)) b0
       _ => partialCtor
     Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => partialCtor
-    _ => if length args < arity then partialCtor
-         else case expTy of
-           TSum sid =>
-             bindL (lookupSumInfo sid) $ \case
-               Nothing => failE (refuse RefUnsupported fc ("missing sum info for sum#" ++ show sid) "report this issue")
-               Just sinfo =>
-                 if sinfo.isUnion
-                   then do
-                     defs <- get Ctxt
-                     Just cdef <- lookupCtxtExact fullN defs.gamma
-                       | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
-                     bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, _, result) =>
-                       bindL (lowerTypeTerm fc result) $ \innerTy =>
-                         case (innerTy, unionMember innerTy sinfo) of
-                           (TSum _, Just uci) =>
-                             bindL (lowerNamedCon cb fc fullN kind origin tag arity args lenv innerTy b0) $ \(innerU, b1) =>
-                               pure (emitCon (fcToLoc fc) uci [innerU] b1)
-                           _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
-                                        "ensure the constructor has a concrete result type")
-                   else case find (\ci => ci.ctorName == fullN && not ci.isImpossible) sinfo.ctors of
-                     Just ci => do
-                       Just fields <- pure (ctorFields ci args)
-                         | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
-                                        "check the constructor arguments and erased parameters")
-                       bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
-                         pure (emitCon (fcToLoc fc) ci fUids b1)
-                     Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
-                                         "check constructor declaration and type arguments")
-           TUnit => do
-             defs <- get Ctxt
-             case !(lookupCtxtExact fullN defs.gamma) of
-               Just cdef =>
-                 bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, rtTerms, _) =>
-                 bindL (lowerRtArgList cb fc rtTerms b0) $ \(_, b1) =>
-                   ok (emitConst CUnit b1)
-               Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN)
-                                    "import its declaration so every live argument can be evaluated")
-           _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
-                             "ensure constructor applications have concrete algebraic data types")
+    _ => do
+      mSpec <- lookupIONewtypeCon fullN
+      case mSpec of
+        Just spec =>
+          if length args == S spec.numParams
+            then case getAt spec.numParams args of
+                   Just fnTm => cb.cbLowerExpr fc lenv fnTm expTy b0
+                   Nothing   => partialCtor
+            else partialCtor
+        Nothing => if length args < arity then partialCtor
+                   else case expTy of
+                     TSum sid =>
+                       bindL (lookupSumInfo sid) $ \case
+                         Nothing => failE (refuse RefUnsupported fc ("missing sum info for sum#" ++ show sid) "report this issue")
+                         Just sinfo =>
+                           if sinfo.isUnion
+                             then do
+                               defs <- get Ctxt
+                               Just cdef <- lookupCtxtExact fullN defs.gamma
+                                 | Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN) "check constructor declaration")
+                               bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, _, result) =>
+                                 bindL (lowerTypeTerm fc result) $ \innerTy =>
+                                   case (innerTy, unionMember innerTy sinfo) of
+                                     (TSum _, Just uci) =>
+                                       bindL (lowerNamedCon cb fc fullN kind origin tag arity args lenv innerTy b0) $ \(innerU, b1) =>
+                                         pure (emitCon (fcToLoc fc) uci [innerU] b1)
+                                     _ => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " returns " ++ show innerTy ++ " outside union sum#" ++ show sid)
+                                                  "ensure the constructor has a concrete result type")
+                             else case find (\ci => ci.ctorName == fullN && not ci.isImpossible) sinfo.ctors of
+                               Just ci => do
+                                 Just fields <- pure (ctorFields ci args)
+                                   | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
+                                                  "check the constructor arguments and erased parameters")
+                                 bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
+                                   pure (emitCon (fcToLoc fc) ci fUids b1)
+                               Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " unavailable in sum#" ++ show sid)
+                                                   "check constructor declaration and type arguments")
+                     TUnit => do
+                       defs <- get Ctxt
+                       case !(lookupCtxtExact fullN defs.gamma) of
+                         Just cdef =>
+                           bindL (partitionCallArgs fc arity cdef.type args lenv) $ \(_, rtTerms, _) =>
+                           bindL (lowerRtArgList cb fc rtTerms b0) $ \(_, b1) =>
+                             ok (emitConst CUnit b1)
+                         Nothing => failE (refuse RefUnsupported fc ("unknown constructor " ++ show fullN)
+                                              "import its declaration so every live argument can be evaluated")
+                     _     => failE (refuse RefUnsupported fc ("constructor " ++ show fullN ++ " has non-sum expected type " ++ show expTy)
+                                       "ensure constructor applications have concrete algebraic data types")
 
 -- Removing the token from the representation still schedules the
 -- expression that produces it, including when the payload is unused.
@@ -643,7 +652,25 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
         Builtin pfn    => lowerPrimApp cb fc fullN pfn args lenv expTy b0
         ForeignDef _ cs => lowerForeign cb fc fullN cs gdef.type args lenv expTy b0
         ExternDef _    => lowerRust cb fc gdef args lenv expTy b0
-        PMDef _ pmArgs _ =>
+        PMDef _ pmArgs _ => do
+          mUnwrap <- lookupIOUnwrapFn fullN
+          case mUnwrap of
+            Just (uAr, idx) =>
+              if length args >= uAr
+                then
+                  let (uArgs, extraU) = splitAt uAr args in
+                  case getAt idx uArgs of
+                    Just actTm =>
+                      let unwrapped = foldl (\acc, a => App fc acc a) actTm extraU in
+                      cb.cbLowerExpr fc lenv unwrapped expTy b0
+                    Nothing => dispatchPm gdef pmArgs
+                else dispatchPm gdef pmArgs
+            Nothing => dispatchPm gdef pmArgs
+        _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
+                      "ensure callee is a defined function or constructor")
+      where
+        dispatchPm : GlobalDef -> Scope -> Core (Either FrontErr (UOpId, FnBuilder))
+        dispatchPm gdef pmArgs =
           let ar = length pmArgs in
           if length args < ar
             then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
@@ -670,19 +697,32 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                            if isNil extraArgs then coerceUnionVal fc chkUid fnInfo.retTy expTy b3
                            else bindL (applyClosureArgs cb fc lenv chkUid fnInfo.retTy extraArgs b3) $ \(appUid, appTy, b4) =>
                                   coerceUnionVal fc appUid appTy expTy b4
-              in do
-                mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
-                bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
-                  if not (isNil extraArgs)
-                    then case !(tryUnfoldStaticApp gdef rtTerms callArgs lenv) of
-                           Just unfolded =>
-                             let ordinary = cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0 in
-                             case (extraArgs, directIOHead unfolded) of
-                               ([act, k], Just (n, b, a)) => do
-                                 bindN <- toFullNames n
-                                 fuseIOBind fc bindN (weakenClosed lenv b) (weakenClosed lenv a) act k ordinary
-                               _ => ordinary
-                           Nothing       => callMono mUntrustedRw sArgs rtTerms retT
-                    else callMono mUntrustedRw sArgs rtTerms retT
-        _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
-                      "ensure callee is a defined function or constructor")
+                  regular : Core (Either FrontErr (UOpId, FnBuilder))
+                  regular = do
+                    mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
+                    bindL (partitionCallArgs {target=if isNil extraArgs then Just gdef else Nothing} fc ar gdef.type callArgs lenv) $ \(sArgs, rtTerms, retT) =>
+                      if not (isNil extraArgs)
+                        then case !(tryUnfoldStaticApp gdef rtTerms callArgs lenv) of
+                               Just unfolded =>
+                                 let ordinary = cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0 in
+                                 case (extraArgs, directIOHead unfolded) of
+                                   ([act, k], Just (n, b, a)) => do
+                                     bindN <- toFullNames n
+                                     let bTm = weakenClosed lenv b
+                                         aTm = weakenClosed lenv a
+                                         afterFuse = case expTy of
+                                           TClosure cid =>
+                                             bindL (cb.cbLowerInlineIO fc lenv bindN [bTm, aTm, act, k] cid b0) $ \case
+                                               Just res => ok res
+                                               Nothing  => ordinary
+                                           _ => ordinary
+                                     fuseIOBind fc bindN bTm aTm act k afterFuse
+                                   _ => ordinary
+                               Nothing       => callMono mUntrustedRw sArgs rtTerms retT
+                        else callMono mUntrustedRw sArgs rtTerms retT
+              in case (isNil extraArgs, expTy) of
+                   (True, TClosure cid) =>
+                     bindL (cb.cbLowerInlineIO fc lenv fullN callArgs cid b0) $ \case
+                       Just res => ok res
+                       Nothing  => regular
+                   _ => regular

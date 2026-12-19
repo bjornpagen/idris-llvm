@@ -33,12 +33,14 @@ import UOp.Types
 
 %default covering
 
+public export
 prepCaptures : NatSet -> LocalEnv vars ->
                (List (Nat, Nat, UOpId, Ty), List (UOpId, Ty))
 prepCaptures freeSet lenv =
   let caps = collectCaptureSlotsSet freeSet lenv
   in (caps, map (\(_, _, u, t) => (u, t)) caps)
 
+public export
 remapCapsEnv : List (Nat, Nat, UOpId, Ty) -> List UOpId -> LocalEnv vars -> LocalEnv vars
 remapCapsEnv caps capParamUids =
   remapEnvCaps (zipWith (\(origIdx, subIdx, _, t), newU => (origIdx, subIdx, newU, t)) caps capParamUids)
