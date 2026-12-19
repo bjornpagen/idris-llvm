@@ -11,6 +11,7 @@ import Data.Maybe
 import Data.Nat
 import Data.String
 import Linear.ST
+import Linear.String.Iterator as StrIter
 import System
 import System.Directory
 import System.File
@@ -32,6 +33,8 @@ import public UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
 
+%hide StrIter.unpack
+%hide StrIter.foldl
 %default total
 
 -- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
@@ -555,12 +558,33 @@ insertMaxStr k v m =
 -- and charge the original symbol for the largest of its promoted copies.
 recordFrame : String -> Nat -> StrMap Nat -> StrMap Nat
 recordFrame name bytes rows =
-  let exact = insertMaxStr name bytes rows in
-  case break (== '.') (reverse (unpack name)) of
-    (d :: ds, '.' :: 'm' :: 'v' :: 'l' :: 'l' :: '.' :: base) =>
-      if isDigit d && all isDigit ds && not (isNil base)
-        then insertMaxStr (pack (reverse base)) bytes exact else exact
-    _ => exact
+  let exact = insertMaxStr name bytes rows
+      len : Nat = length name
+  in if len <= 7 then exact
+     else
+       let lastCh = StrIter.strCharAt name (cast (minus len 1))
+       in if not (lastCh >= '0' && lastCh <= '9') then exact
+          else case scanBackDigits len len of
+                 Nothing => exact
+                 Just dotPos =>
+                   if dotPos >= 6
+                      && StrIter.strCharAt name (cast (minus dotPos 5)) == '.'
+                      && StrIter.strCharAt name (cast (minus dotPos 4)) == 'l'
+                      && StrIter.strCharAt name (cast (minus dotPos 3)) == 'l'
+                      && StrIter.strCharAt name (cast (minus dotPos 2)) == 'v'
+                      && StrIter.strCharAt name (cast (minus dotPos 1)) == 'm'
+                      && StrIter.strCharAt name (cast dotPos) == '.'
+                     then insertMaxStr (substr 0 (minus dotPos 5) name) bytes exact
+                     else exact
+  where
+    scanBackDigits : Nat -> Nat -> Maybe Nat
+    scanBackDigits Z _ = Nothing
+    scanBackDigits (S fuel) pos =
+      let p = minus pos 1
+          c = StrIter.strCharAt name (cast p)
+      in if c >= '0' && c <= '9' then scanBackDigits fuel p
+         else if c == '.' then Just p
+         else Nothing
 
 smEntries : StrMap v -> List (String, v)
 smEntries m = go m []
@@ -615,42 +639,92 @@ parseReadobjStackSizes txt = fst (foldl step (smEmpty, []) (lines txt))
                Nothing => (acc, [])
            Nothing => (acc, curFns)
 
-findSubstrAfter : List Char -> List Char -> Maybe (List Char)
-findSubstrAfter [] hay = Just hay
-findSubstrAfter _  []  = Nothing
-findSubstrAfter pat hay@(_ :: rest) =
-  if isPrefixOf pat hay
-    then Just (drop (length pat) hay)
-    else findSubstrAfter pat rest
+matchStrAt : String -> Nat -> String -> Nat -> Nat -> Bool
+matchStrAt hay hi pat pi Z = True
+matchStrAt hay hi pat pi (S rem) =
+  StrIter.strCharAt hay (cast hi) == StrIter.strCharAt pat (cast pi)
+  && matchStrAt hay (S hi) pat (S pi) rem
+
+findStrInRange : String -> String -> Nat -> Nat -> Nat -> Maybe Nat
+findStrInRange hay pat pos end pLen =
+  if pLen == 0 then Just pos
+  else if pos + pLen > end then Nothing
+  else go (S (minus end (pos + pLen))) pos
+  where
+    go : Nat -> Nat -> Maybe Nat
+    go Z _ = Nothing
+    go (S fuel) i =
+      if StrIter.strCharAt hay (cast i) == StrIter.strCharAt pat 0 && matchStrAt hay i pat 0 pLen
+        then Just (i + pLen)
+        else go fuel (S i)
+
+scanLineEnd : String -> Nat -> Nat -> Nat
+scanLineEnd s pos len = go (minus len pos) pos
+  where
+    go : Nat -> Nat -> Nat
+    go Z i = i
+    go (S fuel) i =
+      if StrIter.strCharAt s (cast i) == '\n' then i else go fuel (S i)
+
+parseDecUntilChar : String -> Char -> Nat -> Nat -> Maybe (Nat, Nat)
+parseDecUntilChar s stop pos end = go (minus end pos) pos 0 False
+  where
+    go : Nat -> Nat -> Nat -> Bool -> Maybe (Nat, Nat)
+    go Z _ _ _ = Nothing
+    go (S fuel) i acc seen =
+      let c = StrIter.strCharAt s (cast i)
+      in if c == stop then (if seen then Just (acc, S i) else Nothing)
+         else if c >= '0' && c <= '9'
+           then go fuel (S i) (acc * 10 + cast (ord c - ord '0')) True
+         else Nothing
+
+scanUntilChar : String -> Char -> Nat -> Nat -> Maybe Nat
+scanUntilChar s stop pos end = go (minus end pos) pos
+  where
+    go : Nat -> Nat -> Maybe Nat
+    go Z _ = Nothing
+    go (S fuel) i =
+      if StrIter.strCharAt s (cast i) == stop then Just i else go fuel (S i)
 
 ||| Parse LLVM `warn-stack-size="0"` diagnostics from `clang`/`llc` stderr:
 ||| `stack frame size (64) exceeds limit (0) in function 'foo'`.
 public export
 parseWarnStackSizes : String -> StrMap Nat
-parseWarnStackSizes txt = foldl step smEmpty (lines txt)
+parseWarnStackSizes txt =
+  let len = length txt
+  in go (S len) 0 len smEmpty
   where
-    szMarker : List Char
-    szMarker = unpack "stack frame size ("
+    szPat : String
+    szPat = "stack frame size ("
+    szPatLen : Nat
+    szPatLen = 18
+    fnPat : String
+    fnPat = "in function '"
+    fnPatLen : Nat
+    fnPatLen = 13
 
-    fnMarker : List Char
-    fnMarker = unpack "in function '"
-
-    step : StrMap Nat -> String -> StrMap Nat
-    step acc ln =
-      let cs = unpack ln
-      in case findSubstrAfter szMarker cs of
-           Nothing => acc
-           Just afterSz =>
-             let (szDigits, rest1) = break (== ')') afterSz
-             in case parseDecNat (pack szDigits) of
-                  Nothing => acc
-                  Just sz =>
-                    case findSubstrAfter fnMarker rest1 of
-                      Nothing => acc
-                      Just afterFn =>
-                        let fnNm = pack (fst (break (== '\'') afterFn))
-                        in if fnNm == "" then acc
-                           else recordFrame fnNm sz acc
+    go : Nat -> Nat -> Nat -> StrMap Nat -> StrMap Nat
+    go Z _ _ acc = acc
+    go (S fuel) pos len acc =
+      if pos >= len then acc
+      else
+        let lineEnd = scanLineEnd txt pos len
+            nextPos = if lineEnd < len then S lineEnd else len
+            acc' = case findStrInRange txt szPat pos lineEnd szPatLen of
+                     Nothing => acc
+                     Just afterSz =>
+                       case parseDecUntilChar txt ')' afterSz lineEnd of
+                         Nothing => acc
+                         Just (sz, afterParen) =>
+                           case findStrInRange txt fnPat afterParen lineEnd fnPatLen of
+                             Nothing => acc
+                             Just fnStart =>
+                               case scanUntilChar txt '\'' fnStart lineEnd of
+                                 Nothing => acc
+                                 Just fnEnd =>
+                                   if fnEnd <= fnStart then acc
+                                   else recordFrame (substr fnStart (minus fnEnd fnStart) txt) sz acc
+        in go fuel nextPos len acc'
 
 public export
 record StackReport where

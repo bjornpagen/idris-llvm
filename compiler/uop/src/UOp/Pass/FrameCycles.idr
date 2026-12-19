@@ -158,8 +158,31 @@ buildFastTrampolineST m fastNm = do
   putRegionST arena (MkRegionNode 0 Nothing RgnFnBody params [] [] tcId)
   freezeFnArenaST arena
 
-buildFastWorker : FnGraph -> SccMember -> String -> StrMap String -> Maybe FnGraph
-buildFastWorker source m fastNm fastMap = do
+-- LLVM TailCallElim only introduces an accumulator when an associative
+-- scalar/vector binary op consumes a self-call result; pointer and
+-- aggregate-struct returns can never trigger accumulator introduction.
+canAccumulateInLlvm : LayoutTable -> Ty -> Bool
+canAccumulateInLlvm lays ty = case ty of
+  TStr           => False
+  TBuffer        => False
+  TIOArray _     => False
+  TIORef _       => False
+  TArray _ _     => False
+  TLArray _ _    => False
+  TReuseTok      => False
+  TBuilder       => False
+  TProd (_ :: _) => False
+  TSum sid => case findSum sid lays of
+    Just si => case si.repr of
+      SLZeroWord                 => True
+      SLPureEnum _               => True
+      SLNullPtrOption _ _ _ TBig => True
+      _                          => False
+    Nothing => False
+  _ => True
+
+buildFastWorker : LayoutTable -> FnGraph -> SccMember -> String -> StrMap String -> Maybe FnGraph
+buildFastWorker layouts source m fastNm fastMap = do
   oldRoot <- fastRootRegion source
   let capN = definitionCapacity source
       capR = regionCapacity source
@@ -167,13 +190,13 @@ buildFastWorker source m fastNm fastMap = do
       swId = S capN
       -- LLVM's TailCallElim accumulator rewrite can insert arithmetic before
       -- `ret` even after `musttail`, breaking the verifier when a function
-      -- with a non-tail self-call (returning an integer, enum, or float) also
-      -- has a `musttail` exit. Keep `musttail` for TRMC destination workers
-      -- (which return heap pointers and require tail handoffs) and for
-      -- functions with no non-tail self-call.
+      -- with a non-tail self-call (returning an LLVM scalar/vector) also has
+      -- a `musttail` exit. Keep `musttail` (and zero budget burn on tail
+      -- transfers) for pointer/struct returns, TRMC workers, and functions
+      -- with no non-tail self-call.
       hasSelfNonTail = any (\nd => nd.instr == InstCall m.origName) source.nodes
       isTrmcWorker = any (\nd => nd.op == OpHole) source.nodes
-      avoidMustTail = hasSelfNonTail && not isTrmcWorker
+      avoidMustTail = hasSelfNonTail && not isTrmcWorker && canAccumulateInLlvm layouts source.retTy
       slowCallId = capN + 2
       slowRetId = capN + 3
       oneId = capN + 4
@@ -649,7 +672,7 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
     whenJustST !(lookupNatMap fastPlan mem.fnIdx) (\(fastNm, compFastMap) => do
       Just (source ** _) <- readSTVec sources mem.fnIdx
         | Nothing => writeSTRef problem (Just "missing fast worker source")
-      case buildFastWorker source mem fastNm compFastMap of
+      case buildFastWorker layouts source mem fastNm compFastMap of
         Just fw => do _ <- pushSTVec fnsVec (plain fw); pure ()
         Nothing => writeSTRef problem (Just (mem.origName ++ ": cannot build bounded fast worker"))))
   Nothing <- readSTRef problem | Just err => pure (Left err)

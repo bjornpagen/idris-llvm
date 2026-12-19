@@ -153,27 +153,25 @@ export
 arrayTarget : ArrayProgram imports -> HwTarget
 arrayTarget p = p.hardware
 
-refineInline : Nat -> HwTarget -> (imports : RustRegistry) ->
-               StrMap () -> (m : UIRModule) -> LinkedProof PhPostDefunc imports m -> InlineStats ->
-               Either PipelineError (out : UIRModule ** (LinkedProof PhPostDefunc imports out, InlineStats))
-refineInline Z _ _ _ cur linked acc = Right (cur ** (linked, acc))
-refineInline (S rem) target imports pinned cur linked acc = do
+refineInline : Nat -> StrMap () -> UIRModule -> InlineStats ->
+               Either PipelineError (UIRModule, InlineStats)
+refineInline Z _ cur acc = Right (cur, acc)
+refineInline (S rem) pinned cur acc = do
   demands <- mapLeft ErrDemand (discoverDemands cur)
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
   p <- mapLeft ErrDemand (planConstructorDemands tenv demands)
   let ps = constructorStats p
   if ps.specsCreated == 0 && ps.dispatchesFused == 0
-    then Right (cur ** (linked, acc))
+    then Right (cur, acc)
     else do
       let (inlined, stats, nextPinned) = inlineModuleRetained p pinned
-      nextLinked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
-      refineInline rem target imports nextPinned inlined nextLinked (combineInlineStats acc stats)
+      refineInline rem nextPinned inlined (combineInlineStats acc stats)
 
 realize : (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
 realize imports ds (Planned target p _) = do
   let (inlined0, stats0, pinned0) = inlineModuleRetained p smEmpty
-  linked0 <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined0)
-  (inlined ** (linked, stats)) <- refineInline 4 target imports pinned0 inlined0 linked0 stats0
+  (inlined, stats) <- refineInline 4 pinned0 inlined0 stats0
+  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
     (checkRevision PhPostDefunc imports inlined linked edits)

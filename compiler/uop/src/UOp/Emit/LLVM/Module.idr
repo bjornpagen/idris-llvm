@@ -55,14 +55,14 @@ emitArrayModule kernel args = do
 emitRuntimeEntry : ModCtx s -> String -> CallConv -> Ty -> ST s ()
 emitRuntimeEntry mod entryName entryCC entryRetTy = do
   let entryRetLlvm = llvmTy mod.layouts entryRetTy
-  bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC False False (\ctx, _ => do
+  bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
     cr <- emitCall ctx entryCC entryRetLlvm entryName []
     closeOrderedDomain ctx
     whenST (isManagedTy entryRetTy) (emitDropOfTy ctx cr entryRetTy DropFull)
     emitRetVoid ctx)
   progDef <-
     ifST mod.opts.checkedRuntime
-      (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC False False (\ctx, _ => do
+      (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _ => do
             -- Each CAF owns its current payload, never its static header.
             (_, roots) <- readSTRef mod.cafGlobals
             forEachST roots (\(cell, sid) => do
@@ -77,7 +77,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   addGlobal mod progDef
   -- External `main(i32 %argc, ptr %argv)` calling `idris_rt_start[_checked]`
   let startName = if mod.opts.checkedRuntime then "idris_rt_start_checked" else "idris_rt_start"
-  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts False False)
+  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts OptHot False)
   (dbgHdr, dbgLoc) <- attachFnDebug mod "main" "main" Nothing
   let dso = if mod.opts.emitNvptxIr then "" else "dso_local "
       hdr = "define " ++ dso ++ "i32 @main(i32 %argc, ptr %argv)"
@@ -166,7 +166,8 @@ emitModuleFn mod hasMainEntry idx = do
       (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
       mustProg       = localOnly && fnIsMustProgress fg
       retAttrs       = valueAttrs mod.layouts fg.retTy
-      baseAttrs      = targetFnAttrs mod.opts False False
+  (fnTier, fnNoInline) <- map (fromMaybe (OptHot, False)) (readSTVec mod.fnOptTiers idx)
+  let baseAttrs      = targetFnAttrs mod.opts fnTier fnNoInline
       fullAttrs      = fmtAttrs
                          [ if baseAttrs == "" then Nothing else Just baseAttrs
                          , if noFree then Just "nofree" else Nothing

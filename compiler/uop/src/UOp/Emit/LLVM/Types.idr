@@ -11,6 +11,7 @@ import Data.Maybe
 import Data.SortedMap as SM
 import Data.String
 import Linear.ST
+import Linear.String.Iterator as StrIter
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Driver
@@ -29,6 +30,8 @@ import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 
 %hide Prelude.(>>)
+%hide StrIter.unpack
+%hide StrIter.foldl
 %default total
 
 -- 1. Emit Options & Canonical Node Flags
@@ -287,6 +290,11 @@ llvmLocalRef s = "%" ++ llvmIdent s
 public export data Linkage    = LinkExternal | LinkInternal | LinkPrivate
 public export data HelperVis  = VisInternal | VisHidden
 public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
+
+||| Optimization tier for an emitted LLVM function.
+||| Separates hot execution paths from cold overflow and size-sensitive dispatchers/releases.
+public export
+data FnOptTier = OptHot | OptCold | OptSize | OptColdSize
 
 public export
 Eq LlvmMemEff where
@@ -557,6 +565,7 @@ record ModCtx (0 s : Type) where
   unsizedCells        : SumTable s (UnsizedCells s)
   fnSigsByIdx         : STVec s FnEmitSig
   fnSigByName         : StrMap FnEmitSig
+  fnOptTiers          : STVec s (FnOptTier, Bool)
   externSeenRef       : STRef s (StrMap ())
   externDecls         : STVec s String
   globals             : STVec s String
@@ -646,11 +655,76 @@ buildFnSigsST uir lays opts = do
 export
 record SharedModMeta (0 s : Type) (0 uir : UIRModule) (0 lays : LayoutTable) where
   constructor MkSharedModMeta
-  steps       : SumTable s Nat
+  steps        : SumTable s Nat
   unsizedCells : SumTable s (UnsizedCells s)
-  fnSigsByIdx : STVec s FnEmitSig
-  fnSigByName : StrMap FnEmitSig
-  scratch     : FnScratch s
+  fnSigsByIdx  : STVec s FnEmitSig
+  fnSigByName  : StrMap FnEmitSig
+  fnOptTiers   : STVec s (FnOptTier, Bool)
+  scratch      : FnScratch s
+
+stripKnownSuffix : String -> String -> Maybe String
+stripKnownSuffix suf s =
+  let sl = length suf
+      nl = length s
+  in if nl >= sl && isSuffixOf suf s
+       then Just (substr 0 (minus nl sl) s)
+       else Nothing
+
+parseFrameSccId : String -> Maybe Nat
+parseFrameSccId nm =
+  let n : Nat = length nm
+      start : Maybe Nat =
+        if isPrefixOf "__idr_ret_s" nm then Just 11
+        else if isPrefixOf "__idr_cont_s" nm then Just 12
+        else Nothing
+  in case start of
+       Nothing => Nothing
+       Just i0 => go (minus n i0) i0 0 False
+  where
+    go : Nat -> Nat -> Nat -> Bool -> Maybe Nat
+    go Z _ _ _ = Nothing
+    go (S fuel) i acc seen =
+      let c = StrIter.strCharAt nm (cast i)
+      in if c >= '0' && c <= '9'
+           then go fuel (S i) (acc * 10 + cast (ord c - ord '0')) True
+         else if c == '_' && seen then Just acc
+         else Nothing
+
+-- Classify cold frame-overflow wrappers (`__slow`), framed workers shadowed by
+-- a bounded native-stack `__fast` path, and SCC return/continuation dispatchers
+-- once per module so LLVM focuses `-O3` inlining/vectorization on hot code.
+classifyFnTiersST : UIRModule -> ST s (STVec s (FnOptTier, Bool))
+classifyFnTiersST uir = do
+  let nFns = length uir.fns
+  fastBasesRef <- newSTRef (the (StrMap ()) smEmpty)
+  forEachST uir.fns (\fg =>
+    case stripKnownSuffix "__fast" fg.fnName of
+      Just base => modifySTRef fastBasesRef (smInsert base ())
+      Nothing   => pure ())
+  fastBases <- readSTRef fastBasesRef
+  liveFramedScc <- newSTNatMap 16
+  forEachST uir.fns (\fg =>
+    case stripKnownSuffix "__fr" fg.fnName of
+      Just base =>
+        whenST (isNothing (smLookup base fastBases)) $
+          forEachST fg.nodes (\nd => case directCall nd of
+            Just ct => whenJustST (parseFrameSccId ct.callee) (\sid => insertNatMap liveFramedScc sid ())
+            Nothing => pure ())
+      Nothing => pure ())
+  tiers <- newSTVec nFns
+  forEachST uir.fns (\fg => do
+    tier <-
+      if isSuffixOf "__slow" fg.fnName then pure (OptColdSize, True)
+      else case stripKnownSuffix "__fr" fg.fnName of
+        Just base => pure (if isJust (smLookup base fastBases) then (OptColdSize, False) else (OptHot, False))
+        Nothing => case parseFrameSccId fg.fnName of
+          Just sid => do
+            hasFramedOnly <- containsNatMap liveFramedScc sid
+            pure (if hasFramedOnly then (OptSize, False) else (OptColdSize, False))
+          Nothing => pure (OptHot, False)
+    _ <- pushSTVec tiers tier
+    pure ())
+  pure tiers
 
 ctorCellBytes : LayoutTable -> Nat -> Nat -> Maybe Nat
 ctorCellBytes lays sid cid = do
@@ -749,6 +823,7 @@ public export
 newSharedModMeta : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions -> ST s (SharedModMeta s uir lays)
 newSharedModMeta uir lays opts = do
   (fnSigsByIdx, fnSigByName) <- buildFnSigsST uir lays opts
+  fnOptTiers <- classifyFnTiersST uir
   scratch <- newFnScratch
   -- A reuse token carries no size and can cross function and shard boundaries.
   -- Only mark a constructor unsized when a reuse can actually supply a cell
@@ -911,7 +986,7 @@ newSharedModMeta uir lays opts = do
           whenST added (writeSTRef changed True))
       readSTRef changed)
   steps <- newSumTable lays
-  pure (MkSharedModMeta steps unsized fnSigsByIdx fnSigByName scratch)
+  pure (MkSharedModMeta steps unsized fnSigsByIdx fnSigByName fnOptTiers scratch)
 
 -- Resolve the entire plan before the first shard can import a release.
 -- A recursive group owns one entry per sum, with initial depth zero.
@@ -971,7 +1046,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe String) Nothing)
-  pure (MkModCtx uir lays jobs opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName
+  pure (MkModCtx uir lays jobs opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName shared.fnOptTiers
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone shared.steps

@@ -451,6 +451,6 @@ emitWasm m layouts opts contract = do
       let quoted = formatLlvmBytes contract
       ident <- internMd ctx ("!{!\"idris2ts\", !" ++ substr 1 (length quoted) quoted ++ "}")
       addGlobal ctx ("!wasm.custom_sections = !{!" ++ show ident ++ "}")
-      attrs <- internAttrGroup ctx (targetFnAttrs opts False False)
+      attrs <- internAttrGroup ctx (targetFnAttrs opts OptHot False)
       addGlobal ctx (boundary ctx attrs entries ds)
       Right <$> renderModuleST ctx)

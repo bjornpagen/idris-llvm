@@ -48,7 +48,7 @@ emitScan mod job = case (workerABI job).invocation of
     let name = scanName (workerABI job).mapId
     Nothing <- pure (smLookup name mod.fnSigByName)
       | Just _ => recordError mod "ordered scan name collides with a function"
-    _ <- emitHelperFn mod name lPtr "" [(lPtr, ""),(lPtr, "")] CCC False False
+    _ <- emitHelperFn mod name lPtr "" [(lPtr, ""),(lPtr, "")] CCC OptHot False
       (\ctx, params => case params of
          [input,ptr] => emitFunctionBody ctx body CCC (ReservedCell make input ptr {counted})
          _ => recordError mod "scan lost its input or destination")
@@ -158,11 +158,11 @@ emitOrderedDomain mod =
  unlessST (null jobs) $ do
   addGlobal mod "@__idris_domain = internal global ptr null, align 8"
   forEachST jobs (emitScan mod)
-  drain <- emitHelperFn mod pullName lVoid "" [(lPtr, "")] CCC False False
+  drain <- emitHelperFn mod pullName lVoid "" [(lPtr, "")] CCC OptHot False
     (\ctx, args => case args of
       [runner] => dispatch ctx runner
       _ => recordError ctx.mod "invalid ordered runner")
-  _ <- emitHelperFn mod workerName lPtr "" [(lPtr, "")] CCC False False
+  _ <- emitHelperFn mod workerName lPtr "" [(lPtr, "")] CCC OptHot False
     (\ctx, args => case args of
       [arg] => do
         runner <- callRt ctx "ordered_attach" lPtr [arg]

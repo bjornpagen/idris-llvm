@@ -117,8 +117,8 @@ cellArgAttrs d = fmtAttrs
   ]
 
 public export
-targetFnAttrs : LlvmEmitOptions -> Bool -> Bool -> String
-targetFnAttrs opts cold noInline =
+targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
+targetFnAttrs opts tier noInline =
   let cpu      = if opts.emitNvptxIr then "sm_86" else targetCpuFlag opts.target.targetId
       ft       = if opts.emitNvptxIr then "+ptx80" else opts.target.features
       isCpu    = not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu
@@ -127,9 +127,12 @@ targetFnAttrs opts cold noInline =
       -- and preserve frame pointers on Darwin or when emitting debug unwind info.
       darwinBp = isCpu && opts.target.isDarwin
       keepFp   = isCpu && (opts.target.isDarwin || opts.debugInfo)
+      isCold   = case tier of OptCold => True; OptColdSize => True; _ => False
+      isOptSz  = case tier of OptSize => True; OptColdSize => True; _ => False
   in fmtAttrs
        [ Just "nounwind"
-       , if cold then Just "cold" else Nothing
+       , if isCold then Just "cold" else Nothing
+       , if isOptSz then Just "optsize" else Nothing
        , if noInline then Just "noinline" else Nothing
        , if darwinBp then Just "\"branch-target-enforcement\"" else Nothing
        , if keepFp then Just "\"frame-pointer\"=\"non-leaf\"" else Nothing
@@ -492,10 +495,10 @@ emitMemSetZero ctx dst len al = do
 -- 3. Helper Function Emitter & Structured Control-Flow Combinators
 
 public export
-emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> CallConv -> Bool -> Bool ->
+emitHelperFn : ModCtx s -> String -> LlvmTy -> String -> List (LlvmTy, String) -> CallConv -> FnOptTier -> Bool ->
                (EmitCtx s -> List LlvmVal -> ST s ()) -> ST s String
-emitHelperFn mod name retTy retAttrs params cc cold noInline body = do
-  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts cold noInline)
+emitHelperFn mod name retTy retAttrs params cc tier noInline body = do
+  mGrp <- internAttrGroup mod (targetFnAttrs mod.opts tier noInline)
   (dbgHdr, dbgLoc) <- attachFnDebug mod name name Nothing
   let (pStrs, argVals) = mkP 0 params
       hdr = "define internal " ++ (if mod.opts.emitNvptxIr then "" else "dso_local ")

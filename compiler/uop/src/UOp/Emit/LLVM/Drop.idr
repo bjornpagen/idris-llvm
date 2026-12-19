@@ -286,7 +286,8 @@ ensureSumReleaseChildrenHelper mod si = do
   let nm = sumReleaseChildName si.sumId
   fresh <- claimSymbol mod mod.sumReleaseChildDone si.sumId
   whenST fresh $ do
-    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
+    let tier = if length si.ctors >= 8 then OptColdSize else OptCold
+    _ <- emitHelperFn mod nm lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
       [cur] => do
         exitBB <- mkBB ctx "exit"
         emitSumCtorFieldSwitch ctx cur si "relc.c" exitBB (\cl => do
@@ -337,7 +338,7 @@ popRelease ctx shape cnt = do
 
 emitSccPop : ModCtx s -> ST s ()
 emitSccPop mod = do
-  _ <- emitHelperFn mod sccPopName lVoid "" [(lPtr, ""), (lI64, "")] CCTail False True (\ctx, args => case args of
+  _ <- emitHelperFn mod sccPopName lVoid "" [(lPtr, ""), (lI64, "")] CCTail OptHot True (\ctx, args => case args of
     [_, cnt] => popRelease ctx (Stored ()) cnt
     _ => emitRetVoid ctx)
   pure ()
@@ -364,7 +365,8 @@ cursorFor ctx shape cache = do
 
 emitSumSccStep : ModCtx s -> Nat -> Step () -> SumLayoutInfo -> ST s ()
 emitSumSccStep mod myGrp shape si = do
-  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail False True (\ctx, args =>
+  let tier = if length si.ctors >= 8 then OptSize else OptHot
+  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8), (lI64, "")] CCTail tier True (\ctx, args =>
     case args of [c, p] => emitStepBody ctx c p; _ => emitRetVoid ctx)
   pure ()
   where
@@ -544,7 +546,8 @@ emitSumSccStep mod myGrp shape si = do
 
 emitSumSpineRelease : ModCtx s -> SumLayoutInfo -> ST s ()
 emitSumSpineRelease mod si = do
-  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC False True (\ctx, args => case args of
+  let tier = if length si.ctors >= 8 then OptSize else OptHot
+  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
     [argCell] => do
       unknown <- isJust <$> lookupSumEntry mod.unsizedCells si.sumId
       case (unknown, pureScalarSpine mod.layouts si) of
@@ -586,7 +589,8 @@ emitSumSpineRelease mod si = do
 
 emitSumRelease : ModCtx s -> SumLayoutInfo -> ST s ()
 emitSumRelease mod si = do
-  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC True True (\ctx, args => case args of
+  let tier = if length si.ctors >= 8 then OptColdSize else OptCold
+  _ <- emitHelperFn mod (sumReleaseName si.sumId) lVoid "" [(lPtr, cellArgAttrs 8)] CCC tier True (\ctx, args => case args of
     [cell] => do
       defBB <- mkBB ctx "def"
       emitSumCtorFieldSwitch ctx cell si "rel.c" defBB (\cl => do

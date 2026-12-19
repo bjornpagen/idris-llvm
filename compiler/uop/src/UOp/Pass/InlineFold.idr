@@ -51,28 +51,63 @@ knownTag : UOpNode -> Nat -> UOpNode
 knownTag nd cid = (mkPureNode nd.nodeId (TInt W32 Unsigned) nd.home []
                     (InstConst (CBits W32 Unsigned (cast cid)))).node
 
+findArgInRegions : UOpId -> List RegionNode -> Maybe Definition
+findArgInRegions _ [] = Nothing
+findArgInRegions u (r :: rs) = case find (\a => a.argId == u) r.args of
+  Just a  => Just (Argument r.rgnId a)
+  Nothing => findArgInRegions u rs
+
+record FoldScratch (0 s : Type) where
+  constructor MkFoldScratch
+  subst   : STTable s UOpId
+  tConsts : STTable s UOpNode
+  fields  : STTable s (Slots UOpId)
+  killed  : STBitSet s
+  erased  : STBitSet s
+
+newFoldScratchST : Nat -> ST s (FoldScratch s)
+newFoldScratchST nCap = do
+  s <- newSTTable nCap
+  t <- newSTTable nCap
+  f <- newSTTable nCap
+  k <- newSTBitSet nCap
+  e <- newSTBitSet nCap
+  pure (MkFoldScratch s t f k e)
+
+clearFoldScratchST : FoldScratch s -> ST s ()
+clearFoldScratchST sc = do
+  clearST sc.subst; clearST sc.tConsts; clearST sc.fields
+  clearAllST sc.killed; clearAllST sc.erased
+
 public export
 foldLocalConFieldsST : ConstructorRows -> FnGraph -> ST s (FnGraph, Bool)
 foldLocalConFieldsST sumTbl fg0 =
   ifST (any (\nd => nd.op == OpReset || nd.op == OpReuse || nd.op == OpHole) fg0.nodes
         || not (any (\nd => nd.op == OpField || nd.op == OpTag || nd.op == OpCon) fg0.nodes))
     (pure (fg0, False))
-    (do gRef    <- newSTRef fg0
-        anyPRef <- newSTRef False
+    (do gRef       <- newSTRef fg0
+        anyPRef    <- newSTRef False
+        firstRef   <- newSTRef True
+        scratchRef <- newSTRef (the (Maybe (FoldScratch s)) Nothing)
         let nCap = definitionCapacity fg0
             rCap = regionCapacity fg0
-            args = indexArgs fg0.regions
-        nm      <- newSTTable nCap
-        rm      <- newSTTable rCap
-        subst   <- newSTTable nCap
-        tConsts <- newSTTable nCap
-        killed  <- newSTBitSet nCap
-        erased  <- newSTBitSet nCap
+            getScratch : ST s (FoldScratch s)
+            getScratch = do
+              ms <- readSTRef scratchRef
+              case ms of
+                Just sc => pure sc
+                Nothing => do
+                  sc <- newFoldScratchST nCap
+                  writeSTRef scratchRef (Just sc)
+                  pure sc
+        nm <- newSTTable nCap
+        rm <- newSTTable rCap
         whileFuelST (S (length fg0.nodes)) (do
           g <- readSTRef gRef
-          fields <- newSTTable nCap
-          clearST nm; clearST rm; clearST subst; clearST tConsts
-          clearAllST killed; clearAllST erased
+          isFirst <- readSTRef firstRef
+          ifST isFirst (writeSTRef firstRef False) (do
+            clearST nm; clearST rm
+            whenJustST !(readSTRef scratchRef) clearFoldScratchST)
           forEachST g.nodes (\nd => insertST nm nd.nodeId nd)
           forEachST g.regions (\rn => insertST rm rn.rgnId rn)
           let rLim = S (length g.regions)
@@ -94,7 +129,7 @@ foldLocalConFieldsST sumTbl fg0 =
                           Just base => do
                             mbnd <- lookupST nm base
                             let def = case mbnd of
-                                  Nothing => map (\(r, _, a) => Argument r a) (SM.lookup base args)
+                                  Nothing => findArgInRegions base g.regions
                                   Just node => Just (Result node)
                             Just b <- pure def | Nothing => pure Nothing
                             let bHasMask = case mbnd of
@@ -105,8 +140,9 @@ foldLocalConFieldsST sumTbl fg0 =
               _ => pure Nothing
             case etaBase of
               Just base => do
-                insertST subst nd.nodeId base; writeSTRef hasSubRef True
-                setBitST killed nd.nodeId; setBitST erased nd.nodeId; writeSTRef hasErRef True
+                sc <- getScratch
+                insertST sc.subst nd.nodeId base; writeSTRef hasSubRef True
+                setBitST sc.killed nd.nodeId; setBitST sc.erased nd.nodeId; writeSTRef hasErRef True
                 writeSTRef progRef True
               Nothing =>
                 case (nd.op, nd.src) of
@@ -115,42 +151,45 @@ foldLocalConFieldsST sumTbl fg0 =
                     case (nd.instr, kc) of
                       (InstField asid acid afi, Just (sid, cid, flds)) =>
                         whenST (sid == asid && cid == acid) (do
-                          row <- lookupST fields src0 >>= \case
+                          sc <- getScratch
+                          row <- lookupST sc.fields src0 >>= \case
                             Just row => pure row
                             Nothing => do
                               let row = slotsOf flds
-                              insertST fields src0 row
+                              insertST sc.fields src0 row
                               pure row
                           whenJustST (slotAt afi row) (\rep => do
-                            insertST subst nd.nodeId rep; writeSTRef hasSubRef True
-                            setBitST killed nd.nodeId; setBitST erased nd.nodeId; writeSTRef hasErRef True
+                            insertST sc.subst nd.nodeId rep; writeSTRef hasSubRef True
+                            setBitST sc.killed nd.nodeId; setBitST sc.erased nd.nodeId; writeSTRef hasErRef True
                             writeSTRef progRef True))
                       _ => pure ()
                   (OpTag, [src0]) => do
                     kc <- findKnownConST rLim nm rm nd.home src0
                     whenJustST kc (\(_, cid, _) => do
-                      insertST tConsts nd.nodeId (knownTag nd cid)
-                      setBitST erased nd.nodeId; writeSTRef hasErRef True
+                      sc <- getScratch
+                      insertST sc.tConsts nd.nodeId (knownTag nd cid)
+                      setBitST sc.erased nd.nodeId; writeSTRef hasErRef True
                       writeSTRef progRef True)
                   _ => pure ())
           prog <- readSTRef progRef
           ifST (not prog) (pure False) (do
             writeSTRef anyPRef True
+            sc     <- getScratch
             hasSub <- readSTRef hasSubRef
             hasEr  <- readSTRef hasErRef
             nds' <- mapListST (\nd => do
-              k <- testBitST killed nd.nodeId
+              k <- testBitST sc.killed nd.nodeId
               ifST k (pure (mkUnitTombstoneNode nd.nodeId nd.home)) (do
-                mc <- lookupST tConsts nd.nodeId
+                mc <- lookupST sc.tConsts nd.nodeId
                 case mc of
                   Just cNd => pure cNd
                   Nothing  =>
                     ifST hasSub
-                      (do ss' <- remapSrcM (resolveSubstST nLim subst) nd.src; pure (withNodeSrc nd ss'))
+                      (do ss' <- remapSrcM (resolveSubstST nLim sc.subst) nd.src; pure (withNodeSrc nd ss'))
                       (pure nd))) g.nodes
             rgs' <- ifST (not hasEr) (pure g.regions) (
                       mapListST (\rn => do
-                        st' <- filterListST (\u => do e <- testBitST erased u; pure (not e)) rn.stmts
+                        st' <- filterListST (\u => do e <- testBitST sc.erased u; pure (not e)) rn.stmts
                         pure (retainBindings rn st')) g.regions)
             writeSTRef gRef ({ nodes := nds', regions := rgs' } g)
             pure True))

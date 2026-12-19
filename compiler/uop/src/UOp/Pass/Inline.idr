@@ -167,10 +167,16 @@ unpackResult env owner scope caller cal site = do
 
 -- Only an unshared complete body may retire its original function. A
 -- proof root still pays for its original body even with a single caller.
-wholeBody : FnInlineInfo -> FnGraph -> Nat -> Bool -> Bool -> Maybe Expansion
-wholeBody info cal count tail retained =
+-- Keep giant multi-arm dispatchers from absorbing non-tiny single-use tail
+-- callees: a `musttail` jump costs one branch, whereas splicing hundreds of
+-- large arms inflates frames, drags non-cyclic callees into cyclic SCCs,
+-- and triggers superlinear backend codegen.
+wholeBody : FnInlineInfo -> FnGraph -> Nat -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
+wholeBody info cal callerNodes callerRgns count tail retained =
   if tail then
-    let single = not retained && count == 1 && not info.hasSingleUseBlock in
+    let calSmall = length cal.nodes <= 48 && length cal.regions <= 4
+        callerFits = callerNodes <= 256 && callerRgns <= 16
+        single = not retained && count == 1 && not info.hasSingleUseBlock && (calSmall || callerFits) in
     if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
        || (not retained && (info.isTrivialTail || info.isTinyCaseSwitch))
       then Just (Body single) else Nothing
@@ -263,6 +269,8 @@ record Sweep (0 s : Type) where
   constructor Scanning
   scope : BodyIndex s
   source : FnGraph
+  curNodes : STRef s Nat
+  curRgns : STRef s Nat
   prior : SM.SortedMap Action ()
   history : STRef s (SM.SortedMap Action ())
   changed : STRef s Progress
@@ -277,9 +285,11 @@ visit env owner sweep arm u = do
   True <- originalSite sweep.scope u | False => pure ()
   count <- lookupOrST env.callCountTbl ci 0
   retained <- testBitST env.retained ci
+  cNodes <- readSTRef sweep.curNodes
+  cRgns  <- readSTRef sweep.curRgns
   Just choice <- case arm of
     Just _ => peel env sweep.scope key cal info n arm
-    Nothing => case wholeBody info cal count tail retained of
+    Nothing => case wholeBody info cal cNodes cRgns count tail retained of
       Just w => pure (Just w)
       Nothing => do
         cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
@@ -321,6 +331,8 @@ visit env owner sweep arm u = do
     ifST leaf
       (modifySTRef sweep.changed (\p => case p of Stable => FewerCalls; _ => p))
       (modifySTRef sweep.history (SM.insert label ()) >> writeSTRef sweep.changed Expanded)
+    modifySTRef sweep.curNodes (+ length cal.nodes)
+    modifySTRef sweep.curRgns (+ length cal.regions)
     publish sweep.scope edit)
 
 -- Process every site in the snapshot, even when an earlier splice moves
@@ -330,9 +342,11 @@ sweepCaller env i history sites = do
   Just f <- lookupST env.fnsTbl i | Nothing => pure Stable
   True <- pure (case sites of LocalCalls => any isCallNode f.nodes; _ => True) | False => pure Stable
   scope <- indexBody f
+  curNodes <- newSTRef (length f.nodes)
+  curRgns  <- newSTRef (length f.regions)
   prior <- readSTRef history
   changed <- newSTRef Stable
-  let sweep = Scanning scope f prior history changed
+  let sweep = Scanning scope f curNodes curRgns prior history changed
   case sites of
     LocalCalls => forEachST f.regions (\r => do
       forEachST r.stmts (visit env i sweep Nothing)
