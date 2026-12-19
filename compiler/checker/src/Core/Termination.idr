@@ -50,8 +50,7 @@ checkIfGuarded fc n
     guarded : {vars : _} -> Env Term vars -> Term vars -> Core Bool
     guarded env tm
         = do defs <- get Ctxt
-             let empty = clearDefs defs
-             tmnf <- nf empty env tm
+             tmnf <- nfCleared defs env tm
              if !(guardedNF defs env tmnf)
                 then do Just gdef <- lookupCtxtExact n (gamma defs)
                              | Nothing => pure False

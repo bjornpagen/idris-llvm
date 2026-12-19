@@ -292,9 +292,8 @@ mkArgs : {vars : _} ->
          Core (List (ArgInfo vars), NF vars)
 mkArgs fc rigc env (NBind nfc x (Pi fc' c p ty) sc)
     = do defs <- get Ctxt
-         let empty = clearDefs defs
          nm <- genName (known Ksa)
-         argTy <- quote empty env ty
+         argTy <- quoteCleared defs env ty
          let argRig = rigMult rigc c
          (idx, arg) <- newMeta fc' argRig env nm argTy
                                (Hole (length env) (holeInit False)) False
@@ -611,9 +610,8 @@ searchLocalWith {vars} fc rigc defaults trying track def top env (prf, nty) targ
                                pure
                                !sndName
                 if !(isPairType pn)
-                   then do let empty = clearDefs defs
-                           xtytm <- quote empty env xty
-                           ytytm <- quote empty env yty
+                   then do xtytm <- quoteCleared defs env xty
+                           ytytm <- quoteCleared defs env yty
                            exactlyOne fc env top target
                             [(do xtynf <- evalClosure defs xty
                                  findPos defs

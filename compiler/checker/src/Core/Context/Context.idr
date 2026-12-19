@@ -697,22 +697,96 @@ record BaseResolved where
 
 data BaseProbe = BaseHit Int | BaseEmpty Int | BaseFull
 
-probeBase : IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Nat -> IO BaseProbe
-probeBase _ _ _ _ _ Z = pure BaseFull
-probeBase slots mask h n idx (S rem) = do
-  Nothing <- readArray slots idx
-    | Just e =>
-        if e.entryHash == h && e.entryName == n
-           then pure (BaseHit e.entryIdx)
-           else probeBase slots mask h n ((idx + 1) .&. mask) rem
-  pure (BaseEmpty idx)
+data ProbeStep = PSHit Int | PSEmpty Int | PSFull | PSMore Int Int
 
-placeBaseFresh : IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Nat -> IO ()
-placeBaseFresh _ _ _ _ Z = pure ()
-placeBaseFresh dst mask e idx (S rem) = do
-  Nothing <- readArray dst idx
-    | Just _ => placeBaseFresh dst mask e ((idx + 1) .&. mask) rem
-  ignore (writeArray dst idx e)
+-- Static structural bound for `Int`-counted hash-table loops: keeps all table
+-- probes and rehashes `%default total` with zero `TBig` (`Nat`) arithmetic and
+-- zero runtime allocation on the probing hot path.
+data ProbeFuel = PFZ | PFS ProbeFuel
+
+mkPFuel : Nat -> ProbeFuel
+mkPFuel Z = PFZ
+mkPFuel (S k) = PFS (mkPFuel k)
+
+pf256 : ProbeFuel
+pf256 = mkPFuel 256
+
+mkPRamp : Nat -> ProbeFuel -> List ProbeFuel
+mkPRamp Z _ = []
+mkPRamp (S k) f = f :: mkPRamp k (PFS f)
+
+pfRamp22 : List ProbeFuel
+pfRamp22 = mkPRamp 22 PFZ
+
+probeLeaf : ProbeFuel -> IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Int -> IO ProbeStep
+probeLeaf PFZ _ _ _ _ idx rem = pure (PSMore idx rem)
+probeLeaf (PFS k) slots mask h n idx rem =
+  if rem <= 0
+     then pure PSFull
+     else do
+       Nothing <- readArray slots idx
+         | Just e =>
+             if e.entryHash == h && e.entryName == n
+                then pure (PSHit e.entryIdx)
+                else probeLeaf k slots mask h n ((idx + 1) .&. mask) (rem - 1)
+       pure (PSEmpty idx)
+
+probeBin : ProbeFuel -> IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Int -> IO ProbeStep
+probeBin PFZ slots mask h n idx rem = probeLeaf pf256 slots mask h n idx rem
+probeBin (PFS k) slots mask h n idx rem = do
+  PSMore idx1 rem1 <- probeBin k slots mask h n idx rem
+    | done => pure done
+  probeBin k slots mask h n idx1 rem1
+
+probeExp : List ProbeFuel -> IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Int -> IO BaseProbe
+probeExp [] _ _ _ _ _ _ = pure BaseFull
+probeExp (f :: fs) slots mask h n idx rem =
+  case !(probeBin f slots mask h n idx rem) of
+    PSHit i => pure (BaseHit i)
+    PSEmpty s => pure (BaseEmpty s)
+    PSFull => pure BaseFull
+    PSMore idx1 rem1 => probeExp fs slots mask h n idx1 rem1
+
+probeBase : IOArray ResolvedEntry -> Int -> Bits64 -> Name -> Int -> Int -> IO BaseProbe
+probeBase slots mask h n idx rem =
+  case !(probeLeaf pf256 slots mask h n idx rem) of
+    PSHit i => pure (BaseHit i)
+    PSEmpty s => pure (BaseEmpty s)
+    PSFull => pure BaseFull
+    PSMore idx1 rem1 => probeExp pfRamp22 slots mask h n idx1 rem1
+
+data PlaceStep = PlaceDone | PlaceMore Int Int
+
+placeLeaf : ProbeFuel -> IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Int -> IO PlaceStep
+placeLeaf PFZ _ _ _ idx rem = pure (PlaceMore idx rem)
+placeLeaf (PFS k) dst mask e idx rem =
+  if rem <= 0
+     then pure PlaceDone
+     else do
+       Nothing <- readArray dst idx
+         | Just _ => placeLeaf k dst mask e ((idx + 1) .&. mask) (rem - 1)
+       ignore (writeArray dst idx e)
+       pure PlaceDone
+
+placeBin : ProbeFuel -> IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Int -> IO PlaceStep
+placeBin PFZ dst mask e idx rem = placeLeaf pf256 dst mask e idx rem
+placeBin (PFS k) dst mask e idx rem = do
+  PlaceMore idx1 rem1 <- placeBin k dst mask e idx rem
+    | PlaceDone => pure PlaceDone
+  placeBin k dst mask e idx1 rem1
+
+placeExp : List ProbeFuel -> IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Int -> IO ()
+placeExp [] _ _ _ _ _ = pure ()
+placeExp (f :: fs) dst mask e idx rem =
+  case !(placeBin f dst mask e idx rem) of
+    PlaceDone => pure ()
+    PlaceMore idx1 rem1 => placeExp fs dst mask e idx1 rem1
+
+placeBaseFresh : IOArray ResolvedEntry -> Int -> ResolvedEntry -> Int -> Int -> IO ()
+placeBaseFresh dst mask e idx rem =
+  case !(placeLeaf pf256 dst mask e idx rem) of
+    PlaceDone => pure ()
+    PlaceMore idx1 rem1 => placeExp pfRamp22 dst mask e idx1 rem1
 
 rehashBase : ResolvedTable -> IO ResolvedTable
 rehashBase tbl = do
@@ -720,16 +794,33 @@ rehashBase tbl = do
   let newMask = newCap - 1
   let newLimit = tbl.tblLimit * 2
   newSlots <- newArray newCap
-  copyAll tbl.tblSlots newSlots newMask (cast {to = Nat} newCap) 0 (cast {to = Nat} tbl.tblCap)
+  copyExp pfRamp22 tbl.tblSlots newSlots newMask newCap 0 tbl.tblCap
   pure (MkResolvedTable newCap newMask newLimit tbl.tblUsed tbl.tblHwm newSlots)
   where
-    copyAll : IOArray ResolvedEntry -> IOArray ResolvedEntry -> Int -> Nat -> Int -> Nat -> IO ()
-    copyAll _ _ _ _ _ Z = pure ()
-    copyAll src dst mask capNat i (S rem) = do
-      Just e <- readArray src i
-        | Nothing => copyAll src dst mask capNat (i + 1) rem
-      placeBaseFresh dst mask e (baseBucket e.entryHash mask) capNat
-      copyAll src dst mask capNat (i + 1) rem
+    copyLeaf : ProbeFuel -> IOArray ResolvedEntry -> IOArray ResolvedEntry -> Int -> Int -> Int -> Int -> IO PlaceStep
+    copyLeaf PFZ _ _ _ _ i rem = pure (PlaceMore i rem)
+    copyLeaf (PFS k) src dst mask capInt i rem =
+      if rem <= 0
+         then pure PlaceDone
+         else do
+           Just e <- readArray src i
+             | Nothing => copyLeaf k src dst mask capInt (i + 1) (rem - 1)
+           placeBaseFresh dst mask e (baseBucket e.entryHash mask) capInt
+           copyLeaf k src dst mask capInt (i + 1) (rem - 1)
+
+    copyBin : ProbeFuel -> IOArray ResolvedEntry -> IOArray ResolvedEntry -> Int -> Int -> Int -> Int -> IO PlaceStep
+    copyBin PFZ src dst mask capInt i rem = copyLeaf pf256 src dst mask capInt i rem
+    copyBin (PFS k) src dst mask capInt i rem = do
+      PlaceMore i1 rem1 <- copyBin k src dst mask capInt i rem
+        | PlaceDone => pure PlaceDone
+      copyBin k src dst mask capInt i1 rem1
+
+    copyExp : List ProbeFuel -> IOArray ResolvedEntry -> IOArray ResolvedEntry -> Int -> Int -> Int -> Int -> IO ()
+    copyExp [] _ _ _ _ _ _ = pure ()
+    copyExp (f :: fs) src dst mask capInt i rem =
+      case !(copyBin f src dst mask capInt i rem) of
+        PlaceDone => pure ()
+        PlaceMore i1 rem1 => copyExp fs src dst mask capInt i1 rem1
 
 initResolvedCap : Int
 initResolvedCap = 2048
@@ -751,7 +842,7 @@ baseLookupHashed (MkBaseResolved ref) h n watermark =
      then pure Nothing
      else do
        tbl <- readIORef ref
-       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) (cast {to = Nat} tbl.tblCap)) of
+       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) tbl.tblCap) of
          BaseHit idx => pure (if idx < watermark then Just idx else Nothing)
          _ => pure Nothing
 
@@ -773,7 +864,7 @@ baseTryInsert (MkBaseResolved ref) h n idx watermark = do
   if watermark /= tbl.tblHwm || idx < tbl.tblHwm
      then pure False
      else do
-       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) (cast {to = Nat} tbl.tblCap)) of
+       case !(probeBase tbl.tblSlots tbl.tblMask h n (baseBucket h tbl.tblMask) tbl.tblCap) of
          BaseHit _ => pure False
          BaseEmpty slot => do
            if tbl.tblUsed < tbl.tblLimit
@@ -783,13 +874,13 @@ baseTryInsert (MkBaseResolved ref) h n idx watermark = do
               else do
                 grown <- rehashBase tbl
                 placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h n idx)
-                               (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                               (baseBucket h grown.tblMask) grown.tblCap
                 writeIORef ref ({ tblUsed := grown.tblUsed + 1, tblHwm := idx + 1 } grown)
            pure True
          BaseFull => do
            grown <- rehashBase tbl
            placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h n idx)
-                          (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                          (baseBucket h grown.tblMask) grown.tblCap
            writeIORef ref ({ tblUsed := grown.tblUsed + 1, tblHwm := idx + 1 } grown)
            pure True
 
@@ -815,7 +906,7 @@ baseCommitOverlay (MkBaseResolved ref) watermark nextIdx overlay = do
          then promoteAll oldHwm cur (insert k i rem) rest
          else do
            let h = hashName k
-           case !(probeBase cur.tblSlots cur.tblMask h k (baseBucket h cur.tblMask) (cast {to = Nat} cur.tblCap)) of
+           case !(probeBase cur.tblSlots cur.tblMask h k (baseBucket h cur.tblMask) cur.tblCap) of
              BaseHit _ => promoteAll oldHwm cur (insert k i rem) rest
              BaseEmpty slot =>
                if cur.tblUsed < cur.tblLimit
@@ -825,12 +916,12 @@ baseCommitOverlay (MkBaseResolved ref) watermark nextIdx overlay = do
                   else do
                     grown <- rehashBase cur
                     placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h k i)
-                                   (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                                   (baseBucket h grown.tblMask) grown.tblCap
                     promoteAll oldHwm ({ tblUsed := grown.tblUsed + 1 } grown) rem rest
              BaseFull => do
                grown <- rehashBase cur
                placeBaseFresh grown.tblSlots grown.tblMask (MkResolvedEntry h k i)
-                              (baseBucket h grown.tblMask) (cast {to = Nat} grown.tblCap)
+                              (baseBucket h grown.tblMask) grown.tblCap
                promoteAll oldHwm ({ tblUsed := grown.tblUsed + 1 } grown) rem rest
 
 -- All the GlobalDefs. We can only have one context, because name references
@@ -859,7 +950,7 @@ record Context where
     -- Branching depth, in a backtracking elaborator. 0 is top level; at lower
     -- levels we need to stage updates rather than add directly to the
     -- 'content' store
-    branchDepth : Nat
+    branchDepth : Int
     -- Things which we're going to add, if this branch succeeds
     staging : IntMap ContextEntry
 

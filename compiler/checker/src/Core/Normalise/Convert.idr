@@ -26,16 +26,22 @@ data Inferrable = ComparesInferrable | SkipsInferrable
 public export
 interface Convert tm where
   convert : {auto c : Ref Ctxt Defs} ->
-            {vars : Scope} ->
+            {0 vars : Scope} ->
             Defs -> Env Term vars ->
             tm vars -> tm vars -> Core Bool
+  ||| Convert seeing only `alwaysReduce` definitions, without copying `Defs`/`Context`.
+  convertCleared : {auto c : Ref Ctxt Defs} ->
+                   {0 vars : Scope} ->
+                   Defs -> Env Term vars ->
+                   tm vars -> tm vars -> Core Bool
   convertInf : {auto c : Ref Ctxt Defs} ->
-               {vars : Scope} ->
+               {0 vars : Scope} ->
                Defs -> Env Term vars ->
                tm vars -> tm vars -> Core Bool
 
   convGen : {auto c : Ref Ctxt Defs} ->
-            {vars : _} ->
+            {0 vars : Scope} ->
+            LookupScope ->
             Ref QVar Int ->
             Inferrable ->
             Defs -> Env Term vars ->
@@ -43,13 +49,17 @@ interface Convert tm where
 
   convert defs env tm tm'
       = do q <- newRef QVar 0
-           convGen q ComparesInferrable defs env tm tm'
+           convGen ReturnsEvery q ComparesInferrable defs env tm tm'
+
+  convertCleared defs env tm tm'
+      = do q <- newRef QVar 0
+           convGen ReturnsReducing q ComparesInferrable defs env tm tm'
 
   convertInf defs env tm tm'
       = do q <- newRef QVar 0
-           convGen q SkipsInferrable defs env tm tm'
+           convGen ReturnsEvery q SkipsInferrable defs env tm tm'
 
-tryUpdate : {vars, vars' : _} ->
+tryUpdate : {0 vars, vars' : Scope} ->
             List (Var vars, Var vars') ->
             Term vars -> Maybe (Term vars')
 tryUpdate ms (Local fc l idx p)
@@ -78,7 +88,7 @@ tryUpdate ms (Bind fc x b sc)
     tryUpdateB (Pi fc r p t) = pure $ Pi fc r !(tryUpdatePi p) !(tryUpdate ms t)
     tryUpdateB _ = Nothing
 
-    weakenP : {n : _} -> (Var vars, Var vars') ->
+    weakenP : {0 n : Name} -> (Var vars, Var vars') ->
               (Var (n :: vars), Var (n :: vars'))
     weakenP (v, vs) = (weaken v, weaken vs)
 tryUpdate ms (App fc f a) = pure $ App fc !(tryUpdate ms f) !(tryUpdate ms a)
@@ -91,7 +101,7 @@ tryUpdate ms (Erased fc a) = Erased fc <$> traverse (tryUpdate ms) a
 tryUpdate ms (TType fc u) = pure $ TType fc u
 
 -- A leaf a walk of a case tree reaches, as a term in the leaf's own scope.
-leafAt : {vs : Scope} -> Leaves held -> held vs -> Core (Term vs)
+leafAt : {0 vs : Scope} -> Leaves held -> held vs -> Core (Term vs)
 leafAt leaves x
     = do tm <- leafTerm leaves x
          pure (replace {p = Term} (appendNilRightNeutral vs) tm)
@@ -234,15 +244,15 @@ checkSpineFC xs ys = go xs ys
 
 mutual
   allConvNF : {auto c : Ref Ctxt Defs} ->
-              {vars : _} ->
-              Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+              {0 vars : Scope} ->
+              LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
               List (NF vars) -> List (NF vars) -> Core Bool
-  allConvNF q i defs env [] [] = pure True
-  allConvNF q i defs env (x :: xs) (y :: ys)
-      = do ok <- allConvNF q i defs env xs ys
-           if ok then convGen q i defs env x y
+  allConvNF scope q i defs env [] [] = pure True
+  allConvNF scope q i defs env (x :: xs) (y :: ys)
+      = do ok <- allConvNF scope q i defs env xs ys
+           if ok then convGen scope q i defs env x y
                  else pure False
-  allConvNF q i defs env _ _ = pure False
+  allConvNF _ _ _ _ _ _ _ = pure False
 
   -- return False if anything differs at the head, to quickly find
   -- conversion failures without going deeply into all the arguments.
@@ -277,37 +287,37 @@ mutual
   quickConv _ _ = False
 
   runSpineCheck : {auto c : Ref Ctxt Defs} ->
-                  {vars : _} ->
-                  Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                  {0 vars : Scope} ->
+                  LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                   SpineCheck (Closure vars) -> Core Bool
-  runSpineCheck _ _ _ _ SpineNeq = pure False
-  runSpineCheck _ _ _ _ SpineEq = pure True
-  runSpineCheck q i defs env (SpineSingle x y) = convGen q i defs env x y
-  runSpineCheck q i defs env (SpinePending xs ys)
-      = do xsnf <- traverse (evalClosure defs) xs
-           ysnf <- traverse (evalClosure defs) ys
+  runSpineCheck _ _ _ _ _ SpineNeq = pure False
+  runSpineCheck _ _ _ _ _ SpineEq = pure True
+  runSpineCheck scope q i defs env (SpineSingle x y) = convGen scope q i defs env x y
+  runSpineCheck scope q i defs env (SpinePending xs ys)
+      = do xsnf <- traverse (evalClosureWith scope defs) xs
+           ysnf <- traverse (evalClosureWith scope defs) ys
            if quickConv xsnf ysnf
-              then allConvNF q i defs env xsnf ysnf
+              then allConvNF scope q i defs env xsnf ysnf
               else pure False
 
   allConv : {auto c : Ref Ctxt Defs} ->
-            {vars : _} ->
-            Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+            {0 vars : Scope} ->
+            LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
             List (Closure vars) -> List (Closure vars) -> Core Bool
-  allConv q i defs env xs ys = runSpineCheck q i defs env (checkSpine xs ys)
+  allConv scope q i defs env xs ys = runSpineCheck scope q i defs env (checkSpine xs ys)
 
   allConvFC : {auto c : Ref Ctxt Defs} ->
-              {vars : _} ->
-              Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+              {0 vars : Scope} ->
+              LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
               List (FC, Closure vars) -> List (FC, Closure vars) -> Core Bool
-  allConvFC q i defs env xs ys = runSpineCheck q i defs env (checkSpineFC xs ys)
+  allConvFC scope q i defs env xs ys = runSpineCheck scope q i defs env (checkSpineFC xs ys)
 
   -- If the case trees match in structure, get the list of variables which
   -- have to match in the call. The trees are walked as they are held: a
   -- leaf is read only where the walk reaches it, as far as the structures
   -- match.
   getMatchingVarAlt : {auto c : Ref Ctxt Defs} ->
-                      {0 held, held' : Scoped} -> {args, args' : _} ->
+                      {0 held, held' : Scoped} -> {0 args : Scope} -> {args' : Scope} ->
                       Leaves held -> Leaves held' ->
                       Defs ->
                       List (Var args, Var args') ->
@@ -352,7 +362,7 @@ mutual
   getMatchingVarAlt _ _ defs _ _ _ = pure Nothing
 
   getMatchingVarAlts : {auto c : Ref Ctxt Defs} ->
-                       {0 held, held' : Scoped} -> {args, args' : _} ->
+                       {0 held, held' : Scoped} -> {0 args : Scope} -> {args' : Scope} ->
                        Leaves held -> Leaves held' ->
                        Defs ->
                        List (Var args, Var args') ->
@@ -366,7 +376,7 @@ mutual
   getMatchingVarAlts _ _ defs _ _ _ = pure Nothing
 
   getMatchingVars : {auto c : Ref Ctxt Defs} ->
-                    {0 held, held' : Scoped} -> {args, args' : _} ->
+                    {0 held, held' : Scoped} -> {0 args : Scope} -> {args' : Scope} ->
                     Leaves held -> Leaves held' ->
                     Defs ->
                     List (Var args, Var args') ->
@@ -387,14 +397,14 @@ mutual
   getMatchingVars _ _ _ _ _ _ = pure Nothing
 
   chkSameDefs : {auto c : Ref Ctxt Defs} ->
-                {vars : _} ->
-                Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                {0 vars : Scope} ->
+                LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                 Name -> Name ->
                 List (Closure vars) -> List (Closure vars) -> Core Bool
-  chkSameDefs q i defs env n n' nargs nargs'
-     = do Just (PMDef _ args body) <- lookupDefExact n (gamma defs)
+  chkSameDefs scope q i defs env n n' nargs nargs'
+     = do Just (PMDef _ args body) <- lookupDefExactWith effective n (gamma defs)
                | _ => pure False
-          Just (PMDef _ args' body') <- lookupDefExact n' (gamma defs)
+          Just (PMDef _ args' body') <- lookupDefExactWith effective n' (gamma defs)
                | _ => pure False
 
           -- If the two case blocks match in structure, get which variables
@@ -405,6 +415,11 @@ mutual
                | Nothing => pure False
           convertMatches ms
      where
+       effective : LookupScope
+       effective = case scope of
+         ReturnsReducing => ReturnsReducing
+         ReturnsEvery => lookupReturns (gamma defs)
+
        -- We've only got the index into the argument list, and the indices
        -- don't match up, which is annoying. But it'll always be there!
        getArgPos : Nat -> List (Closure vars) -> Maybe (Closure vars)
@@ -412,7 +427,7 @@ mutual
        getArgPos Z (c :: cs) = pure c
        getArgPos (S k) (c :: cs) = getArgPos k cs
 
-       convertMatches : {vs, vs' : Scope} ->
+       convertMatches : {0 vs, vs' : Scope} ->
                         List (Var vs, Var vs') ->
                         Core Bool
        convertMatches [] = pure True
@@ -421,22 +436,23 @@ mutual
                    | Nothing => pure False
                let Just varg' = getArgPos iy nargs'
                    | Nothing => pure False
-               pure $ !(convGen q i defs env varg varg') &&
+               pure $ !(convGen scope q i defs env varg varg') &&
                       !(convertMatches vs)
 
   -- If two names are standing for case blocks, check the blocks originate
   -- from the same place, and have the same scrutinee
   chkConvCaseBlock : {auto c : Ref Ctxt Defs} ->
-                     {vars : _} ->
-                     FC -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                     {0 vars : Scope} ->
+                     LookupScope -> FC -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                      NHead vars -> List (Closure vars) ->
                      NHead vars -> List (Closure vars) -> Core Bool
-  chkConvCaseBlock fc q i defs env (NRef _ n) nargs (NRef _ n') nargs'
+  chkConvCaseBlock ReturnsReducing _ _ _ _ _ _ _ _ _ = pure False
+  chkConvCaseBlock ReturnsEvery fc q i defs env (NRef _ n) nargs (NRef _ n') nargs'
       = do NS _ (CaseBlock {}) <- full (gamma defs) n
               | _ => pure False
            NS _ (CaseBlock {}) <- full (gamma defs) n'
               | _ => pure False
-           False <- chkSameDefs q i defs env n n' nargs nargs'
+           False <- chkSameDefs ReturnsEvery q i defs env n n' nargs nargs'
               | True => pure True
            -- both case operators. Due to the way they're elaborated, two
            -- blocks might arise from the same source but have different
@@ -460,7 +476,7 @@ mutual
                 | Nothing => pure False
            let Just sc' = getScrutinee scpos' nargs'
                 | Nothing => pure False
-           ignore $ convGen q i defs env sc sc'
+           ignore $ convGen ReturnsEvery q i defs env sc sc'
            pure (location def == location def')
     where
       -- Need to find the position of the scrutinee to see if they are the
@@ -473,38 +489,39 @@ mutual
       getScrutinee Z (x :: xs) = Just x
       getScrutinee (S k) (x :: xs) = getScrutinee k xs
       getScrutinee _ _ = Nothing
-  chkConvCaseBlock _ _ _ _ _ _ _ _ _ = pure False
+  chkConvCaseBlock _ _ _ _ _ _ _ _ _ _ = pure False
 
   chkConvHead : {auto c : Ref Ctxt Defs} ->
-                {vars : _} ->
-                Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                {0 vars : Scope} ->
+                LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                 NHead vars -> NHead vars -> Core Bool
-  chkConvHead q i defs env (NLocal _ idx _) (NLocal _ idx' _) = pure $ idx == idx'
-  chkConvHead q i defs env (NRef _ n) (NRef _ n') = pure $ n == n'
-  chkConvHead q inf defs env (NMeta n i args) (NMeta n' i' args')
+  chkConvHead _ _ _ _ _ (NLocal _ idx _) (NLocal _ idx' _) = pure $ idx == idx'
+  chkConvHead _ _ _ _ _ (NRef _ n) (NRef _ n') = pure $ n == n'
+  chkConvHead scope q inf defs env (NMeta n i args) (NMeta n' i' args')
      = if i == i'
-          then allConv q inf defs env args args'
+          then allConv scope q inf defs env args args'
           else pure False
-  chkConvHead q i defs env _ _ = pure False
+  chkConvHead _ _ _ _ _ _ _ = pure False
 
   convPiInfo : {auto c : Ref Ctxt Defs} ->
-               {vars : _} ->
-               Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+               {0 vars : Scope} ->
+               LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                PiInfo (Closure vars) -> PiInfo (Closure vars) -> Core Bool
-  convPiInfo q i defs env Implicit Implicit = pure True
-  convPiInfo q i defs env Explicit Explicit = pure True
-  convPiInfo q i defs env AutoImplicit AutoImplicit = pure True
-  convPiInfo q i defs env (DefImplicit x) (DefImplicit y) = convGen q i defs env x y
-  convPiInfo q i defs env _ _ = pure False
+  convPiInfo _ _ _ _ _ Implicit Implicit = pure True
+  convPiInfo _ _ _ _ _ Explicit Explicit = pure True
+  convPiInfo _ _ _ _ _ AutoImplicit AutoImplicit = pure True
+  convPiInfo scope q i defs env (DefImplicit x) (DefImplicit y) = convGen scope q i defs env x y
+  convPiInfo _ _ _ _ _ _ _ = pure False
 
   convBinders : {auto c : Ref Ctxt Defs} ->
-                {vars : _} ->
-                Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
+                {0 vars : Scope} ->
+                LookupScope -> Ref QVar Int -> Inferrable -> Defs -> Env Term vars ->
                 Binder (Closure vars) -> Binder (Closure vars) -> Core Bool
-  convBinders q i defs env bx by
+  convBinders scope q i defs env bx by
     = if sameBinders bx by && multiplicity bx == multiplicity by
-         then allM id [ convPiInfo q i defs env (piInfo bx) (piInfo by)
-                      , convGen q i defs env (binderType bx) (binderType by)]
+         then do okPi <- convPiInfo scope q i defs env (piInfo bx) (piInfo by)
+                 if okPi then convGen scope q i defs env (binderType bx) (binderType by)
+                         else pure False
          else pure False
     where
       sameBinders : Binder (Closure vars) -> Binder (Closure vars) -> Bool
@@ -514,114 +531,115 @@ mutual
 
   export
   Convert NF where
-    convGen q i defs env (NBind fc x b sc) (NBind _ x' b' sc')
+    convGen scope q i defs env (NBind fc x b sc) (NBind _ x' b' sc')
         = do var <- genName (known Kconv)
              let arg = MkClosure Whole defaultOpts LocalEnv.empty env (Ref fc Bound var)
-             bok <- convBinders q i defs env b b'
+             bok <- convBinders scope q i defs env b b'
              if bok
-                then do bsc <- applyScope defs sc arg
-                        bsc' <- applyScope defs sc' arg
-                        convGen q i defs env bsc bsc'
+                then do bsc <- applyScopeWith scope defs sc arg
+                        bsc' <- applyScopeWith scope defs sc' arg
+                        convGen scope q i defs env bsc bsc'
                 else pure False
 
-    convGen q i defs env tmx@(NBind fc x (Lam fc' c ix tx) scx) tmy
-        = do let empty = clearDefs defs
-             etay <- nf defs env
-                        (Bind fc x (Lam fc' c !(traverse (quote empty env) ix) !(quote empty env tx))
-                           (App fc (weaken !(quote empty env tmy))
-                                (Local fc Nothing _ First)))
-             convGen q i defs env tmx etay
-    convGen q i defs env tmx tmy@(NBind fc y (Lam fc' c iy ty) scy)
-        = do let empty = clearDefs defs
-             etax <- nf defs env
-                        (Bind fc y (Lam fc' c !(traverse (quote empty env) iy) !(quote empty env ty))
-                           (App fc (weaken !(quote empty env tmx))
-                                (Local fc Nothing _ First)))
-             convGen q i defs env etax tmy
+    convGen scope q i defs env tmx@(NBind fc x (Lam fc' c ix tx) scx) tmy
+        = do etay <- nfWith scope defs env
+                       (Bind fc x (Lam fc' c !(traverse (quoteCleared defs env) ix) !(quoteCleared defs env tx))
+                          (App fc (weaken !(quoteCleared defs env tmy))
+                               (Local fc Nothing _ First)))
+             convGen scope q i defs env tmx etay
+    convGen scope q i defs env tmx tmy@(NBind fc y (Lam fc' c iy ty) scy)
+        = do etax <- nfWith scope defs env
+                       (Bind fc y (Lam fc' c !(traverse (quoteCleared defs env) iy) !(quoteCleared defs env ty))
+                          (App fc (weaken !(quoteCleared defs env tmx))
+                               (Local fc Nothing _ First)))
+             convGen scope q i defs env etax tmy
 
-    convGen q inf defs env (NApp fc val []) (NApp _ val' [])
-        = if !(chkConvHead q inf defs env val val')
+    convGen scope q inf defs env (NApp fc val []) (NApp _ val' [])
+        = if !(chkConvHead scope q inf defs env val val')
              then pure True
-             else chkConvCaseBlock fc q inf defs env val [] val' []
-    convGen q inf defs env (NApp fc val args) (NApp _ val' args')
-        = if !(chkConvHead q inf defs env val val')
+             else chkConvCaseBlock scope fc q inf defs env val [] val' []
+    convGen scope q inf defs env (NApp fc val args) (NApp _ val' args')
+        = if !(chkConvHead scope q inf defs env val val')
              then case inf of
-                       ComparesInferrable => allConvFC q inf defs env args args'
+                       ComparesInferrable => allConvFC scope q inf defs env args args'
                        SkipsInferrable =>
                          do i <- getInfPos val
                             if NatSet.isEmpty i
-                               then allConvFC q inf defs env args args'
-                               else allConvFC q inf defs env (drop i args) (drop i args')
-             else chkConvCaseBlock fc q inf defs env val (map snd args) val' (map snd args')
+                               then allConvFC scope q inf defs env args args'
+                               else allConvFC scope q inf defs env (drop i args) (drop i args')
+             else chkConvCaseBlock scope fc q inf defs env val (map snd args) val' (map snd args')
         where
           getInfPos : NHead vars -> Core NatSet
           getInfPos (NRef _ n)
-              = do Just gdef <- lookupCtxtExact n (gamma defs)
+              = do let eff = case scope of
+                               ReturnsReducing => ReturnsReducing
+                               ReturnsEvery => lookupReturns (gamma defs)
+                   Just gdef <- lookupCtxtExactWith eff n (gamma defs)
                         | _ => pure NatSet.empty
                    pure (inferrable gdef)
           getInfPos _ = pure NatSet.empty
 
-    convGen q i defs env (NDCon _ nm tag _ []) (NDCon _ nm' tag' _ [])
+    convGen _ _ _ _ _ (NDCon _ nm tag _ []) (NDCon _ nm' tag' _ [])
         = pure (tag == tag')
-    convGen q i defs env (NDCon _ nm tag _ args) (NDCon _ nm' tag' _ args')
+    convGen scope q i defs env (NDCon _ nm tag _ args) (NDCon _ nm' tag' _ args')
         = if tag == tag'
-             then allConvFC q i defs env args args'
+             then allConvFC scope q i defs env args args'
              else pure False
-    convGen q i defs env (NTCon _ nm _ []) (NTCon _ nm' _ [])
+    convGen _ _ _ _ _ (NTCon _ nm _ []) (NTCon _ nm' _ [])
         = pure (nm == nm')
-    convGen q i defs env (NTCon _ nm _ args) (NTCon _ nm' _ args')
+    convGen scope q i defs env (NTCon _ nm _ args) (NTCon _ nm' _ args')
         = if nm == nm'
-             then allConvFC q i defs env args args'
+             then allConvFC scope q i defs env args args'
              else pure False
-    convGen q i defs env (NAs _ _ _ tm) (NAs _ _ _ tm')
-        = convGen q i defs env tm tm'
+    convGen scope q i defs env (NAs _ _ _ tm) (NAs _ _ _ tm')
+        = convGen scope q i defs env tm tm'
 
-    convGen q i defs env (NDelayed _ r arg) (NDelayed _ r' arg')
+    convGen scope q i defs env (NDelayed _ r arg) (NDelayed _ r' arg')
         = if compatible r r'
-             then convGen q i defs env arg arg'
+             then convGen scope q i defs env arg arg'
              else pure False
     -- Where a delay came from is not part of its value: only the reasons
     -- are compared.
-    convGen q i defs env (NDelay _ d _ arg) (NDelay _ d' _ arg')
+    convGen scope q i defs env (NDelay _ d _ arg) (NDelay _ d' _ arg')
         = if compatible d.reason d'.reason
              then do -- if it's codata, don't reduce the argument or we might
                      -- go for ever, if it's infinite
-                     let adefs = case d.reason of
-                                       LLazy => defs
-                                       _ => clearDefs defs
-                     convGen q i adefs env arg arg'
+                     let ascope = case d.reason of
+                                       LLazy => scope
+                                       _ => ReturnsReducing
+                     convGen ascope q i defs env arg arg'
              else pure False
-    convGen q i defs env (NForce _ r arg args) (NForce _ r' arg' args')
+    convGen scope q i defs env (NForce _ r arg args) (NForce _ r' arg' args')
         = if compatible r r'
-             then if !(convGen q i defs env arg arg')
-                     then allConvFC q i defs env args args'
+             then if !(convGen scope q i defs env arg arg')
+                     then allConvFC scope q i defs env args args'
                      else pure False
              else pure False
 
-    convGen q i defs env (NPrimVal _ c) (NPrimVal _ c') = pure (identicalConstants c c')
-    convGen q i defs env (NErased _ (Dotted t)) u = convGen q i defs env t u
-    convGen q i defs env t (NErased _ (Dotted u)) = convGen q i defs env t u
-    convGen q i defs env (NErased {}) _ = pure True
-    convGen q i defs env _ (NErased {}) = pure True
-    convGen q i defs env (NType _ ul) (NType _ ur)
+    convGen _ _ _ _ _ (NPrimVal _ c) (NPrimVal _ c') = pure (identicalConstants c c')
+    convGen scope q i defs env (NErased _ (Dotted t)) u = convGen scope q i defs env t u
+    convGen scope q i defs env t (NErased _ (Dotted u)) = convGen scope q i defs env t u
+    convGen _ _ _ _ _ (NErased {}) _ = pure True
+    convGen _ _ _ _ _ _ (NErased {}) = pure True
+    convGen _ _ _ _ _ (NType _ ul) (NType _ ur)
         = -- Universes are not stratified: every universe converts
           -- with every other.
           pure True
-    convGen q i defs env x y = pure False
+    convGen _ _ _ _ _ _ _ = pure False
 
   export
   Convert Term where
-    convGen q i defs env x y
+    convGen scope q i defs env x y
         = case (termAtom x, termAtom y) of
                (Just ax, Just ay) =>
                  case compareAtom ax ay of
                       Just res => pure res
-                      Nothing => convGen q i defs env !(nf defs env x) !(nf defs env y)
-               _ => convGen q i defs env !(nf defs env x) !(nf defs env y)
+                      Nothing => convGen scope q i defs env !(nfWith scope defs env x) !(nfWith scope defs env y)
+               _ => convGen scope q i defs env !(nfWith scope defs env x) !(nfWith scope defs env y)
 
   export
   Convert Closure where
-    convGen q i defs env x y
+    convGen scope q i defs env x y
         = case fastConvClosures x y of
                Just res => pure res
-               Nothing => convGen q i defs env !(evalClosure defs x) !(evalClosure defs y)
+               Nothing => convGen scope q i defs env !(evalClosureWith scope defs x) !(evalClosureWith scope defs y)

@@ -193,13 +193,11 @@ updateColumns : {vars, todo : _} ->
 updateColumns env nf [] = pure []
 updateColumns {todo = pvar :: ns} env (NBind fc _ (Pi _ c _ farg) fsc) (Unknown :: ts)
     = do defs <- get Ctxt
-         let empty = clearDefs defs
-         pure (Known c !(quote empty env farg)
+         pure (Known c !(quoteCleared defs env farg)
                  :: !(updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref fc Bound pvar))) ts))
 updateColumns env nf (Unknown :: ts)
     = do defs <- get Ctxt
-         let empty = clearDefs defs
-         pure (Stuck !(quote empty env nf) :: ts)
+         pure (Stuck !(quoteCleared defs env nf) :: ts)
 updateColumns env nf ts = pure ts
 
 updatePats : {vars, todo : _} ->
@@ -221,13 +219,12 @@ refineColumns fc a tm (Known r ty :: ts)
     = (Known r (substName a tm ty) ::) <$> refineColumns fc a tm ts
 refineColumns {todo = pvar :: _} fc a tm (Stuck fty :: ts)
     = do defs <- get Ctxt
-         let empty = clearDefs defs
          let env = mkEnv fc vars
          let fty' = substName a tm fty
          case !(nf defs env fty') of
               NBind pfc _ (Pi _ r _ farg) fsc =>
                  do ts' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) ts
-                    ty <- quote empty env farg
+                    ty <- quoteCleared defs env farg
                     (Known r ty ::) <$> refineColumns fc a tm ts'
               _ => (Stuck fty' ::) <$> refineColumns fc a tm ts
 refineColumns fc a tm (Unknown :: ts) = (Unknown ::) <$> refineColumns fc a tm ts
@@ -246,13 +243,12 @@ refineColumnsMap fc repls ts = if null repls then pure ts else go ts
         = (Known r (substNames repls ty) ::) <$> go rest
     go {t = pvar :: _} (Stuck fty :: rest)
         = do defs <- get Ctxt
-             let empty = clearDefs defs
              let env = mkEnv fc vars
              let fty' = substNames repls fty
              case !(nf defs env fty') of
                   NBind pfc _ (Pi _ r _ farg) fsc =>
                      do rest' <- updateColumns env !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound pvar))) rest
-                        ty <- quote empty env farg
+                        ty <- quoteCleared defs env farg
                         (Known r ty ::) <$> go rest'
                   _ => (Stuck fty' ::) <$> go rest
     go (Unknown :: rest) = (Unknown ::) <$> go rest
@@ -274,11 +270,10 @@ substInPatInfo fc n tm p ps
                         _ => pure (p, ps)
            Stuck fty =>
              do defs <- get Ctxt
-                let empty = clearDefs defs
                 let env = mkEnv fc vars
                 case !(nf defs env (substName n tm fty)) of
                      NBind pfc _ (Pi _ c _ farg) fsc =>
-                       pure ({ argType := Known c !(quote empty env farg) } p,
+                       pure ({ argType := Known c !(quoteCleared defs env farg) } p,
                                  !(updatePats env
                                        !(applyScope defs fsc (toClosure defaultOpts env
                                              (Ref pfc Bound pvar))) ps))
@@ -651,12 +646,10 @@ mutual
             (ret : NF vars) -> (ty : NF vars) -> Core (Fixes vars)
   fixedBy defs env parts (NApp _ (NRef BoundName n) []) ty
       = if n `elem` parts
-           then do let empty = clearDefs defs
-                   pure (MkFixes (insert n !(quote empty env ty) NameMap.empty) [])
+           then pure (MkFixes (insert n !(quoteCleared defs env ty) NameMap.empty) [])
            else pure noFixes
   fixedBy defs env parts ret (NApp _ (NRef BoundName n) [])
-      = do let empty = clearDefs defs
-           pure (MkFixes NameMap.empty [(n, !(quote empty env ret))])
+      = pure (MkFixes NameMap.empty [(n, !(quoteCleared defs env ret))])
   fixedBy defs env parts (NTCon _ n _ rs) (NTCon _ n' _ ts)
       = if n == n' then fixedByArgs defs env parts rs ts else pure noFixes
   fixedBy defs env parts (NDCon _ n _ _ rs) (NDCon _ n' _ _ ts)
@@ -754,7 +747,6 @@ nextNames : {vars : _} ->
 nextNames fc root un k [] fty = pure ([] ** (zero, NilMatch, [], fty))
 nextNames fc root un k (p :: pats) fty
      = do defs <- get Ctxt
-          let empty = clearDefs defs
           n <- nextName root
           let env = mkEnv fc vars
           fa_tys <- the (Core (Maybe (NF vars), ArgType vars)) $
@@ -767,9 +759,9 @@ nextNames fc root un k (p :: pats) fty
                                 pure (Just !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound n))),
                                       Unknown)
                               _ => pure (Just !(applyScope defs fsc (toClosure defaultOpts env (Ref pfc Bound n))),
-                                         Known c !(quote empty env farg))
+                                         Known c !(quoteCleared defs env farg))
                    Just t =>
-                      pure (Nothing, Stuck !(quote empty env t))
+                      pure (Nothing, Stuck !(quoteCleared defs env t))
           (args ** (l, m, ps, ret)) <- nextNames fc root un (S k) pats (fst fa_tys)
           let argTy = case snd fa_tys of
                            Unknown => Unknown

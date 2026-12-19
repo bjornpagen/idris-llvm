@@ -126,8 +126,7 @@ mutual
   makeImplicit rig argRig elabinfo nest env fc tm x aty sc (n, argpos) expargs autoargs namedargs kr expty
       = do defs <- get Ctxt
            nm <- genMVName x
-           let empty = clearDefs defs
-           metaty <- quote empty env aty
+           metaty <- quoteCleared defs env aty
            metaval <- metaVar fc argRig env nm metaty
            let fntm = App fc tm metaval
            fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
@@ -161,8 +160,7 @@ mutual
       = if metavarImp (elabMode elabinfo)
            then do defs <- get Ctxt
                    nm <- genMVName x
-                   let empty = clearDefs defs
-                   metaty <- quote empty env aty
+                   metaty <- quoteCleared defs env aty
                    metaval <- metaVar fc argRig env nm metaty
                    let fntm = App fc tm metaval
                    fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
@@ -171,14 +169,13 @@ mutual
                                 fntm fnty (n, 1 + argpos) expargs autoargs namedargs kr expty
            else do defs <- get Ctxt
                    nm <- genMVName x
-                   let empty = clearDefs defs
                    -- Normalise fully, but only if it's cheap enough.
                    -- We have to get the normal form eventually anyway, but
                    -- it might be too early to do it now if something is
                    -- blocking it and we're not yet ready to search.
                    metaty <- case !(quoteWithin 10 defs env aty) of
                                   WithinDepth metaty => pure metaty
-                                  TooDeep => quote empty env aty
+                                  TooDeep => quoteCleared defs env aty
                    est <- get EST
                    metaval <- searchVar fc argRig (Resolved (defining est))
                                         env nest nm metaty
@@ -217,8 +214,7 @@ mutual
       = if metavarImp (elabMode elabinfo)
            then do defs <- get Ctxt
                    nm <- genMVName x
-                   let empty = clearDefs defs
-                   metaty <- quote empty env aty
+                   metaty <- quoteCleared defs env aty
                    metaval <- metaVar fc argRig env nm metaty
                    let fntm = App fc tm metaval
                    fnty <- applyScope defs sc (toClosure defaultOpts env metaval)
@@ -227,8 +223,7 @@ mutual
                    checkAppWith rig elabinfo nest env fc
                                 fntm fnty (n, 1 + argpos) expargs autoargs namedargs kr expty
            else do defs <- get Ctxt
-                   let empty = clearDefs defs
-                   aval <- quote empty env arg
+                   aval <- quoteCleared defs env arg
                    let fntm = App fc tm aval
                    fnty <- applyScope defs sc (toClosure defaultOpts env aval)
                    checkAppWith rig elabinfo nest env fc
@@ -412,8 +407,7 @@ mutual
       checkRtoL kr arg
         = do defs <- get Ctxt
              nm <- genMVName x
-             let empty = clearDefs defs
-             metaty <- quote empty env aty
+             metaty <- quoteCleared defs env aty
              (idx, metaval) <- argVar (getFC arg) argRig env nm metaty
              let fntm = App fc tm metaval
              logTerm "elab" 10 "...as" metaval
