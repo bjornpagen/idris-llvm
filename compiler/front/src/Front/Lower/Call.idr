@@ -470,7 +470,7 @@ lowerRust cb fc decl args lenv expTy b = do
     ([_], _) => if expTy == result then lowerWithIOVect cb fc lenv typed extra expTy (emit . toList) b else mismatch
     _ => mismatch
 
--- Only the two declared process services can cross this boundary. A
+-- Only declared runtime services can cross this boundary. Any other
 -- same-named Idris function remains an ordinary definition.
 export
 lowerForeign : LowerCallbacks -> FC -> Name -> List String -> ClosedTerm -> List (Term vars) ->
@@ -484,13 +484,24 @@ lowerForeign cb fc name conventions decl args lenv expTy b = do
     else forbidden
   where
     service : Name -> Maybe BuiltinSym
-    service n = do
-      ([p,c], leaf) <- splitLeaf n | _ => Nothing
-      True <- pure (c.text == "Concurrent" && p.text == "Process") | _ => Nothing
-      case leaf.text of
-        "prim__grant" => Just SymIoGrant
-        "prim__jobs" => Just SymIoJobs
-        _ => Nothing
+    service n = case splitLeaf n of
+      Just ([p, c], leaf) =>
+        if c.text == "Concurrent" && p.text == "Process"
+          then case leaf.text of
+            "prim__grant" => Just SymIoGrant
+            "prim__jobs"  => Just SymIoJobs
+            _ => Nothing
+          else Nothing
+      Just ([m, p, c], leaf) =>
+        if c.text == "Hash" && p.text == "KT128" && m.text == "Internal"
+          then case leaf.text of
+            "prim__kt128Init"     => Just SymKt128Init
+            "prim__kt128Update"   => Just SymKt128Update
+            "prim__kt128Finalize" => Just SymKt128Finalize
+            "prim__kt128Oneshot"  => Just SymKt128Oneshot
+            _ => Nothing
+          else Nothing
+      _ => Nothing
 
     forbidden : Core (Either FrontErr (UOpId, FnBuilder))
     forbidden = failE (refuse RefForeign fc ("foreign function " ++ show name ++ " is forbidden")

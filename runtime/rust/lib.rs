@@ -17,6 +17,7 @@ mod jobs;
 mod wasm;
 
 mod frames;
+mod kt128;
 mod strings;
 mod word;
 
