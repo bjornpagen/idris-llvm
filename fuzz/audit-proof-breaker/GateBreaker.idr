@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Adversarial compiler-gate breaker: constructs malformed scratchpad overlays,
-||| ceiling overflows, Metal cross-TG spinlocks, illegal tile/schedule geometries,
-||| ill-typed / phase-violating UOp graphs, and corrupted UIRM\x01 wire payloads,
+||| Adversarial compiler-gate breaker: constructs illegal tile/schedule geometries,
+||| ill-typed / phase-violating UOp graphs, and corrupted wire payloads,
 ||| asserting that EVERY gate rejects every illegal artifact (`Left ...`).
 module GateBreaker
 
@@ -12,7 +11,6 @@ import Data.Nat
 import System
 import UOp.Arena
 import UOp.Bits
-import UOp.Emit.Megakernel
 import UOp.ExtSym
 import UOp.Module
 import UOp.Op
@@ -40,18 +38,6 @@ assertTrue : String -> Bool -> Either String String
 assertTrue lbl True  = Right ("PASS: " ++ lbl)
 assertTrue lbl False = Left  ("BYPASS DETECTED: " ++ lbl)
 
-isOverlapErr : MegaErr -> Bool
-isOverlapErr (ErrScratchOverlap _ _) = True
-isOverlapErr _                       = False
-
-isOverflowErr : MegaTarget -> MegaErr -> Bool
-isOverflowErr tgt (ErrScratchOverflow t _ _) = t == tgt
-isOverflowErr _   _                          = False
-
-isMetalSpinErr : MegaErr -> Bool
-isMetalSpinErr (ErrMetalCrossTgSpinForbidden _) = True
-isMetalSpinErr _                                = False
-
 isPhaseErr : Phase -> Op -> VerifyError -> Bool
 isPhaseErr ph op (ErrPhaseViolation p o _) = p == ph && o == op
 isPhaseErr _  _  _                         = False
@@ -63,110 +49,6 @@ isTypeErr _                     = False
 isFloatingErr : Op -> VerifyError -> Bool
 isFloatingErr op (ErrFloatingStmt o _) = o == op
 isFloatingErr _  _                     = False
-
--- ============================================================================
--- Attack 3.1: Overlapping scratchpad schedules (verifyPlacedOverlay)
--- ============================================================================
-
-attack1OverlappingScratch : Either String (List String)
-attack1OverlappingScratch = do
-  -- 1-byte raw byte-range overlap on overlapping phases [0, 3) and [2, 5):
-  -- [0, 1024) vs [1023, 2048).
-  let rA = MkScratchReq 1 PhaseQkvProj   0 3 1024 16
-      rB = MkScratchReq 2 PhaseAttention 2 5 1025 16
-      pA = MkPlacedScratch rA 0    1024
-      pB = MkPlacedScratch rB 1023 1025
-  c1 <- assertRejected "3.1a verifyPlacedOverlay rejects 1-byte overlap [0,1024) vs [1023,2048) on MegaPtxSm86"
-          (verifyPlacedOverlay MegaPtxSm86 [pA, pB])
-  c2 <- assertRejected "3.1b verifyPlacedOverlay rejects 1-byte overlap [0,1024) vs [1023,2048) on MegaMetalM6"
-          (verifyPlacedOverlay MegaMetalM6 [pA, pB])
-  c3 <- assertTrue "3.1c nonConflictingBool directly flags 1-byte overlap [0,1024) vs [1023,2048) as conflicting"
-          (not (nonConflictingBool pA pB))
-
-  -- Minimum 16B-aligned overlap [0, 1024) vs [1008, 2032) on phases [0, 3) and [2, 5)
-  -- so alignment passes and the pairwise conflict gate itself MUST fire ErrScratchOverlap.
-  let rBAligned = MkScratchReq 2 PhaseAttention 2 5 1024 16
-      pBAligned = MkPlacedScratch rBAligned 1008 1024
-  c4 <- assertRejectedWith "3.1d verifyPlacedOverlay fires ErrScratchOverlap on aligned overlap [0,1024) vs [1008,2032)"
-          isOverlapErr
-          (verifyPlacedOverlay MegaPtxSm86 [pA, pBAligned])
-  c5 <- assertRejectedWith "3.1e verifyPlacedOverlay fires ErrScratchOverlap on MegaMetalM6"
-          isOverlapErr
-          (verifyPlacedOverlay MegaMetalM6 [pA, pBAligned])
-  Right [c1, c2, c3, c4, c5]
-
--- ============================================================================
--- Attack 3.2: Scratchpad ceiling overflow by 1 byte (Metal 32 KiB, PTX 99 KiB)
--- ============================================================================
-
-attack2CeilingOverflow : Either String (List String)
-attack2CeilingOverflow = do
-  -- Metal M6 ceiling = 32768 B (32 KiB). Exceed by 1 byte -> 32769 B.
-  let reqMtlRaw     = MkScratchReq 1 PhaseRmsNorm 0 1 32769 16
-      placedMtlRaw  = MkPlacedScratch reqMtlRaw 0 32769
-      placedMtlAln  = MkPlacedScratch reqMtlRaw 0 32784
-  m1 <- assertRejected "3.2a verifyPlacedOverlay rejects Metal M6 32769 B raw slice (32 KiB + 1 B)"
-          (verifyPlacedOverlay MegaMetalM6 [placedMtlRaw])
-  m2 <- assertRejectedWith "3.2b verifyPlacedOverlay fires ErrScratchOverflow on Metal M6 aligned 32769->32784 B"
-          (isOverflowErr MegaMetalM6)
-          (verifyPlacedOverlay MegaMetalM6 [placedMtlAln])
-  m3 <- assertRejectedWith "3.2c allocateScratchOverlay fires ErrScratchOverflow on Metal M6 32769 B request"
-          (isOverflowErr MegaMetalM6)
-          (allocateScratchOverlay MegaMetalM6 [reqMtlRaw])
-
-  -- PTX sm_86 ceiling = 101376 B (99 KiB). Exceed by 1 byte -> 101377 B.
-  let reqPtxRaw     = MkScratchReq 2 PhaseAttention 0 1 101377 16
-      placedPtxRaw  = MkPlacedScratch reqPtxRaw 0 101377
-      placedPtxAln  = MkPlacedScratch reqPtxRaw 0 101392
-  p1 <- assertRejected "3.2d verifyPlacedOverlay rejects PTX sm_86 101377 B raw slice (99 KiB + 1 B)"
-          (verifyPlacedOverlay MegaPtxSm86 [placedPtxRaw])
-  p2 <- assertRejectedWith "3.2e verifyPlacedOverlay fires ErrScratchOverflow on PTX sm_86 aligned 101377->101392 B"
-          (isOverflowErr MegaPtxSm86)
-          (verifyPlacedOverlay MegaPtxSm86 [placedPtxAln])
-  p3 <- assertRejectedWith "3.2f allocateScratchOverlay fires ErrScratchOverflow on PTX sm_86 101377 B request"
-          (isOverflowErr MegaPtxSm86)
-          (allocateScratchOverlay MegaPtxSm86 [reqPtxRaw])
-
-  -- Combined paged ring (6 * 16384 = 98304 B) + 3073 B control slice = 1 byte over 101376 B.
-  let split4 = MkWarpRoleSplit 1 2 4 1
-      badPagedPlan = MkMegakernelPlan "ptx-ring-plus-1b" 1
-        (ExecPtxSm86 82 256 split4 255 (SmemPagedRing 6 16384) 6 2)
-        [MkScratchReq 0 PhaseRmsNorm 0 1 3073 16]
-        [StageRingEdge 0 6 ScopeGroup]
-        [ActIssue 0 0 0, ActWait 0 0 0, ActDrain 0 0 0]
-  p4 <- assertRejectedWith "3.2g planMegakernel rejects PTX 96 KiB paged ring + 3073 B slice (> 99 KiB)"
-          (isOverflowErr MegaPtxSm86)
-          (planMegakernel badPagedPlan)
-  Right [m1, m2, m3, p1, p2, p3, p4]
-
--- ============================================================================
--- Attack 3.3: Illegal Metal cross-TG atomic spinlock
--- ============================================================================
-
-attack3MetalSpinlock : Either String (List String)
-attack3MetalSpinlock = do
-  let devScoreboard = TileScoreboardEdge 0 4 ScopeDevice OrdRelease OrdAcquire
-      sysScoreboard = TileScoreboardEdge 0 4 ScopeSystem OrdRelease OrdAcquire
-      peerEpoch     = PeerEpochEdge 1 0 ScopeSystem OrdRelease OrdAcquire
-      devStageRing  = StageRingEdge 0 2 ScopeDevice
-      mkPlan : String -> SyncEdge -> MegakernelPlan MegaMetalM6
-      mkPlan nm edge = MkMegakernelPlan nm 1
-        (ExecMetalM6 1 256 64 128 True)
-        [MkScratchReq 0 PhaseRmsNorm 0 1 4096 64]
-        [edge]
-        [ActIssue 0 0 0, ActWait 0 0 0, ActDrain 0 0 0]
-  s1 <- assertRejectedWith "3.3a planMegakernel forbids ScopeDevice TileScoreboardEdge spinlock on MegaMetalM6"
-          isMetalSpinErr
-          (planMegakernel (mkPlan "metal-spin-dev" devScoreboard))
-  s2 <- assertRejectedWith "3.3b planMegakernel forbids ScopeSystem TileScoreboardEdge spinlock on MegaMetalM6"
-          isMetalSpinErr
-          (planMegakernel (mkPlan "metal-spin-sys" sysScoreboard))
-  s3 <- assertRejectedWith "3.3c planMegakernel forbids PeerEpochEdge cross-TG spinlock on MegaMetalM6"
-          isMetalSpinErr
-          (planMegakernel (mkPlan "metal-spin-peer" peerEpoch))
-  s4 <- assertRejected "3.3d verifySyncProtocol forbids ScopeDevice StageRingEdge on MegaMetalM6"
-          (verifySyncProtocol MegaMetalM6 [devStageRing] [ActIssue 0 0 0, ActWait 0 0 0, ActDrain 0 0 0])
-  Right [s1, s2, s3, s4]
 
 -- ============================================================================
 -- Attack 3.4: Illegal tile/schedule geometry (UOp.Schedule.Legality)
@@ -403,13 +285,10 @@ attack6CorruptedWire = do
 
 runAll : Either String (List String)
 runAll = do
-  r1 <- attack1OverlappingScratch
-  r2 <- attack2CeilingOverflow
-  r3 <- attack3MetalSpinlock
   r4 <- attack4ScheduleLegality
   r5 <- attack5MalformedUOp
   r6 <- attack6CorruptedWire
-  Right (r1 ++ r2 ++ r3 ++ r4 ++ r5 ++ r6)
+  Right (r4 ++ r5 ++ r6)
 
 printLines : List String -> IO ()
 printLines []        = pure ()

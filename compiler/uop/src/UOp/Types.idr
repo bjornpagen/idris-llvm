@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Plain monomorphic types, byte-class numerals, niche sum layouts, decidable
-||| type equality, and reachability over recursive storage types.
+||| Plain monomorphic types, niche sum layouts, decidable type equality, and
+||| reachability over recursive storage types.
 |||
 ||| Mutable optimization facts such as borrowing, uniqueness, or static
 ||| placement are deliberately absent from `Ty` so optimizations never trigger
@@ -24,101 +24,6 @@ public export
 decideBool : (b : Bool) -> BoolDec b
 decideBool True  = IsTrue Refl
 decideBool False = IsFalse Refl
-
-||| Finite five-class numeral storage classification derived from family height.
-public export
-data ByteClass = BCWord Width | BCBig
-
-public export
-Eq ByteClass where
-  BCWord a == BCWord b = a == b
-  BCBig    == BCBig    = True
-  _        == _        = False
-
-public export
-Show ByteClass where
-  show (BCWord w) = "u" ++ show w
-  show BCBig      = "big"
-
-||| Map an exclusive upper bound on numeral values to its exact byte class.
-||| Uses `Integer` rather than unary `Nat` so 2^64 stays O(1) at compile time.
-public export
-byteClassForBound : Integer -> ByteClass
-byteClassForBound n =
-  if n <= 256 then BCWord W8
-  else if n <= 65536 then BCWord W16
-  else if n <= 4294967296 then BCWord W32
-  else if n <= 18446744073709551616 then BCWord W64
-  else BCBig
-
-public export
-data ValidByteClass : ByteClass -> Type where
-  VBC8   : ValidByteClass (BCWord W8)
-  VBC16  : ValidByteClass (BCWord W16)
-  VBC32  : ValidByteClass (BCWord W32)
-  VBC64  : ValidByteClass (BCWord W64)
-  VBCBig : ValidByteClass BCBig
-
-public export
-byteClassAlwaysValid : (n : Integer) -> ValidByteClass (byteClassForBound n)
-byteClassAlwaysValid n with (n <= 256)
-  byteClassAlwaysValid n | True  = VBC8
-  byteClassAlwaysValid n | False with (n <= 65536)
-    byteClassAlwaysValid n | False | True  = VBC16
-    byteClassAlwaysValid n | False | False with (n <= 4294967296)
-      byteClassAlwaysValid n | False | False | True  = VBC32
-      byteClassAlwaysValid n | False | False | False with (n <= 18446744073709551616)
-        byteClassAlwaysValid n | False | False | False | True  = VBC64
-        byteClassAlwaysValid n | False | False | False | False = VBCBig
-
-||| IEEE/OCP floating-point scalar kinds.
-public export
-data FloatKind = F8E4M3 | F8E5M2 | F16 | BF16 | F32 | F64
-
-public export
-floatKindCode : FloatKind -> Bits8
-floatKindCode F8E4M3 = 0
-floatKindCode F8E5M2 = 1
-floatKindCode F16    = 2
-floatKindCode BF16   = 3
-floatKindCode F32    = 4
-floatKindCode F64    = 5
-
-public export
-floatKindFromCode : Bits8 -> Maybe FloatKind
-floatKindFromCode 0 = Just F8E4M3
-floatKindFromCode 1 = Just F8E5M2
-floatKindFromCode 2 = Just F16
-floatKindFromCode 3 = Just BF16
-floatKindFromCode 4 = Just F32
-floatKindFromCode 5 = Just F64
-floatKindFromCode _ = Nothing
-
-public export
-Eq FloatKind where
-  a == b = floatKindCode a == floatKindCode b
-
-public export
-floatKindName : FloatKind -> String
-floatKindName F8E4M3 = "f8e4m3"
-floatKindName F8E5M2 = "f8e5m2"
-floatKindName F16    = "f16"
-floatKindName BF16   = "bf16"
-floatKindName F32    = "f32"
-floatKindName F64    = "f64"
-
-public export
-Show FloatKind where
-  show = floatKindName
-
-public export
-floatKindBytes : FloatKind -> Nat
-floatKindBytes F8E4M3 = 1
-floatKindBytes F8E5M2 = 1
-floatKindBytes F16    = 2
-floatKindBytes BF16   = 2
-floatKindBytes F32    = 4
-floatKindBytes F64    = 8
 
 ||| Packed 4-bit nibble pairs (1 byte = 2 packed 4-bit elements, unmanaged scalar).
 public export
@@ -192,25 +97,6 @@ data Ty : Type where
   TF8E5M2   : Ty
   TPacked4  : Packed4Kind -> Ty
   TVec      : (lanes : Nat) -> Ty -> Ty
-
-public export
-tyOfFloatKind : FloatKind -> Ty
-tyOfFloatKind F8E4M3 = TF8E4M3
-tyOfFloatKind F8E5M2 = TF8E5M2
-tyOfFloatKind F16    = TF16
-tyOfFloatKind BF16   = TBF16
-tyOfFloatKind F32    = TF32
-tyOfFloatKind F64    = TF64
-
-public export
-floatKindOfTy : Ty -> Maybe FloatKind
-floatKindOfTy TF8E4M3 = Just F8E4M3
-floatKindOfTy TF8E5M2 = Just F8E5M2
-floatKindOfTy TF16    = Just F16
-floatKindOfTy TBF16   = Just BF16
-floatKindOfTy TF32    = Just F32
-floatKindOfTy TF64    = Just F64
-floatKindOfTy _       = Nothing
 
 public export
 tyTag : Ty -> Nat
@@ -501,18 +387,6 @@ isStrictlyLinearTy (TProd ts) = linear ts
     linear [] = False
     linear (t :: rest) = isStrictlyLinearTy t || linear rest
 isStrictlyLinearTy _            = False
-
-||| Orthogonal physical representation wrapper kept separate from logical ADTs.
-public export
-data Repr = RScalar | RCell | RColumnar | RPacked
-
-public export
-Eq Repr where
-  RScalar   == RScalar   = True
-  RCell     == RCell     = True
-  RColumnar == RColumnar = True
-  RPacked   == RPacked   = True
-  _         == _         = False
 
 -- Niche decoding & count-free sentinel model
 

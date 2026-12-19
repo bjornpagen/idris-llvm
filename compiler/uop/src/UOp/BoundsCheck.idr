@@ -107,7 +107,7 @@ coreBudgets : List FileBudget
 coreBudgets =
   [ MkFileBudget "compiler/uop/src/UOp/Bits.idr"          0   8  0 0
   , MkFileBudget "compiler/uop/src/UOp/Effects.idr"       2   0  0 0
-  , MkFileBudget "compiler/uop/src/UOp/Types.idr"         4  38  0 0
+  , MkFileBudget "compiler/uop/src/UOp/Types.idr"         3  36  0 0
   , MkFileBudget "compiler/uop/src/UOp/ExtSym.idr"       15   2  0 0
   , MkFileBudget "compiler/uop/src/UOp/Module.idr"        1   0  0 0
   , MkFileBudget "compiler/uop/src/UOp/Op.idr"           18  13  0 0
