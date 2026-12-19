@@ -47,14 +47,55 @@ record SumInfo where
   ctors   : List CtorInfo
   isUnion : Bool
 
-||| Non-indexed single-constructor wrapper over `PrimIO`/`IO` (or another
-||| such wrapper) that shares its inner action representation directly.
+||| Condition under which a parametric receipt or action wrapper lowers to a
+||| zero-wrapper unit-state representation (`TokAlwaysUnit` for `IORes`/`IO`/`Core`;
+||| `TokParamUnit tyParamIdx dconParamIdx` for `STRes () a`/`ST () a`).
+public export
+data UnitTokenCond
+  = TokAlwaysUnit
+  | TokParamUnit Nat Nat
+
+||| Non-indexed single-constructor receipt pairing an unrestricted payload with
+||| a linear state token (such as `PrimIO.IORes` or `Linear.ST.STRes`).
+public export
+record ReceiptSpec where
+  constructor MkReceiptSpec
+  tyConName  : Name
+  dconName   : Name
+  numParams  : Nat
+  dconArity  : Nat
+  valIdx     : Nat
+  tokIdx     : Nat
+  paramBinds : List (Nat, Nat)
+  tokenCond  : UnitTokenCond
+
+||| Non-indexed single-constructor wrapper over a unit-state action
+||| (such as `Core.Core.Core`, `Control.Monad.ST.ST`, or `Linear.ST.ST`).
 public export
 record IONewtypeSpec where
   constructor MkIONewtypeSpec
-  tyConName : Name
-  dconName  : Name
-  numParams : Nat
+  tyConName  : Name
+  dconName   : Name
+  numParams  : Nat
+  fieldIdx   : Nat
+  paramBinds : List (Nat, Nat)
+  tokenCond  : UnitTokenCond
+
+||| Pure unwrap (`runCore act`) or state-execution (`execST act st`) function
+||| on a unit-state action newtype.
+public export
+data IOUnwrapKind
+  = IOUnwrap Nat Nat (Maybe Nat)
+  | IOExec   Nat Nat Nat (Maybe Nat)
+
+||| Recognized unit-state monadic bind (`io_bind`, `Prelude.IO.(>>=)`, `Linear.ST.stBind`).
+public export
+record IOBindSpec where
+  constructor MkIOBindSpec
+  bindArity     : Nat
+  actArgIdx     : Nat
+  contArgIdx    : Nat
+  mUnitParamIdx : Maybe Nat
 
 ||| Explicit lifecycle state of a specialized or synthetic function entry.
 ||| Pending entries let recursive calls bind to the registered signature without
@@ -274,9 +315,12 @@ record LowerState where
   polySites        : SortedMap ApplyKey PolyApplySite
   premiseSites     : IntMap Sites
   rustImports      : RustRegistry
+  receiptTyMap     : NameMap (Maybe ReceiptSpec)
+  receiptConMap    : NameMap (Maybe ReceiptSpec)
   ioNewtypeTyMap   : NameMap (Maybe IONewtypeSpec)
   ioNewtypeConMap  : NameMap (Maybe IONewtypeSpec)
-  ioUnwrapFnMap    : NameMap (Maybe (Nat, Nat))
+  ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
+  ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
 
 public export

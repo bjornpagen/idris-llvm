@@ -222,16 +222,33 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
                              (\xs, done => Right (head xs, done)) b0
       _ => partialCtor
     Just DCMkIO    => case args of [_, fnTm] => cb.cbLowerExpr fc lenv fnTm expTy b0; _ => partialCtor
-    _ => do
-      mSpec <- lookupIONewtypeCon fullN
-      case mSpec of
+    _ => case !(lookupReceiptCon fullN) of
+      Just rspec =>
+        if length args == rspec.dconArity
+          then if !(condHoldsForDConArgs rspec.tokenCond lenv args)
+                 then case (getAt rspec.valIdx args, getAt rspec.tokIdx args) of
+                        (Just valTm, Just tokTm) =>
+                          if rspec.valIdx < rspec.tokIdx
+                            then lowerWithIOVect cb fc lenv [(valTm, expTy)] [tokTm] expTy
+                                   (\xs, done => Right (head xs, done)) b0
+                            else bindL (cb.cbLowerExpr fc lenv tokTm TUnit b0) $ \(_, b1) =>
+                                   cb.cbLowerExpr fc lenv valTm expTy b1
+                        _ => partialCtor
+                 else lowerSumCtor
+          else partialCtor
+      Nothing => case !(lookupIONewtypeCon fullN) of
         Just spec =>
           if length args == S spec.numParams
-            then case getAt spec.numParams args of
-                   Just fnTm => cb.cbLowerExpr fc lenv fnTm expTy b0
-                   Nothing   => partialCtor
+            then if !(condHoldsForDConArgs spec.tokenCond lenv args)
+                   then case getAt spec.fieldIdx args of
+                          Just fnTm => cb.cbLowerExpr fc lenv fnTm expTy b0
+                          Nothing   => partialCtor
+                   else lowerSumCtor
             else partialCtor
-        Nothing => if length args < arity then partialCtor
+        Nothing => lowerSumCtor
+  where
+    lowerSumCtor : Core (Either FrontErr (UOpId, FnBuilder))
+    lowerSumCtor = if length args < arity then lowerPartialApp cb fc (DataCon tag arity) fullN arity args lenv expTy b0
                    else case expTy of
                      TSum sid =>
                        bindL (lookupSumInfo sid) $ \case
@@ -508,44 +525,21 @@ lowerForeign cb fc name conventions decl args lenv expTy b = do
                           "replace %foreign calls with pure Idris or supported runtime primitives")
 
 export
-directIOHead : ClosedTerm -> Maybe (Name, ClosedTerm, ClosedTerm)
-directIOHead tm = do
+directBindHead : ClosedTerm -> Maybe (Name, List ClosedTerm)
+directBindHead tm = do
   let (h, xs) = unwindApp tm
   let Bind _ _ (Lam _ r _ _) (Bind _ _ (Lam _ s _ _)
         (App _ (App _ f (Local _ _ 1 _)) (Local _ _ 0 _))) = openErased h xs | _ => Nothing
   False <- pure (isErased r || isErased s) | _ => Nothing
   head <- shrink f (Drop (Drop Refl))
-  let (Ref _ Func fn, [b, a]) = unwindApp head | _ => Nothing
-  pure (fn, b, a)
+  let (Ref _ Func fn, preArgs) = unwindApp head | _ => Nothing
+  pure (fn, preArgs)
   where
     openErased : ClosedTerm -> List ClosedTerm -> ClosedTerm
     openErased (Bind _ _ (Lam _ r _ _) sc) (a :: as) =
       if isErased r then openErased (subst a sc) as else tm
     openErased t [] = t
     openErased _ _ = tm
-
-peelLam : Term vars -> Maybe (x : Name ** (RigCount, Term (x :: vars)))
-peelLam (Bind _ x (Lam _ rig _ _) sc) = Just (x ** (rig, sc))
-peelLam (As _ _ _ p)                  = peelLam p
-peelLam (Erased _ (Dotted t))         = peelLam t
-peelLam _                             = Nothing
-
-extractIOBindArgTy : {auto c : Ref Ctxt Defs} -> GlobalDef -> Term vars -> Term vars ->
-                     LocalEnv vars -> Core (Maybe ClosedTerm)
-extractIOBindArgTy gd t0 t1 lenv = do
-  Bind _ _ (Pi {}) c1 <- normaliseHead gd.type | _ => pure Nothing
-  Bind _ _ (Pi {}) c2 <- normaliseHead (subst (substStaticEnv lenv t0) c1) | _ => pure Nothing
-  Bind _ _ (Pi _ _ _ dom) _ <- normaliseHead (subst (substStaticEnv lenv t1) c2) | _ => pure Nothing
-  ty <- normaliseHead dom
-  case ty of
-    Bind _ _ (Pi _ _ _ d0) cod => do
-      d <- normaliseHead d0
-      case d of
-        PrimVal _ (PrT WorldType) => do
-          r <- normaliseHead (subst (Erased EmptyFC Placeholder) cod)
-          pure $ case snd (unwindApp r) of (a :: _) => Just a; [] => Nothing
-        _ => pure Nothing
-    _ => pure $ case snd (unwindApp ty) of (a :: _) => Just a; [] => Nothing
 
 public export
 lowerFuncApp : LowerCallbacks -> FC -> FC -> Name -> List (Term vars) -> LocalEnv vars -> Ty ->
@@ -589,8 +583,11 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
             suppliedResult cb fc lenv (cb.cbLowerExecIO fc lenv) tyTm act extra expTy b1
         _ => dispatchRegular fullN userLoc
     Just (FnControl CtrlIOBind) =>
-      case args of
-        [t0, t1, actTm, kTm] => fuseIOBind userLoc fullN t0 t1 actTm kTm (dispatchRegular fullN userLoc)
+      case (args, expTy) of
+        ([_, _, _, _], TClosure cid) =>
+          bindL (cb.cbLowerInlineIO userLoc lenv fullN args cid b0) $ \case
+            Just res => ok res
+            Nothing  => dispatchRegular fullN userLoc
         _ => dispatchRegular fullN userLoc
     Just (FnHook hook) => lowerExternalHook cb userLoc hook fullN args lenv expTy b0
     Just (FnDecEq dk)  => bindL (tryLowerNatDecEq cb userLoc dk fullN args lenv expTy b0) $ \case
@@ -598,62 +595,6 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                             Nothing => dispatchRegular fullN userLoc
     _ => dispatchRegular fullN userLoc
   where
-    fuseIOBind : FC -> Name -> Term vars -> Term vars -> Term vars -> Term vars ->
-                 Core (Either FrontErr (UOpId, FnBuilder)) -> Core (Either FrontErr (UOpId, FnBuilder))
-    fuseIOBind bfc bindN t0 t1 actTm kTm ordinary =
-      case (classifyKnownFn bindN, expTy, peelLam kTm) of
-        (Just (FnControl CtrlIOBind), TClosure cid, Just (x ** (rig, kBody))) => do
-          defs <- get Ctxt
-          stCur <- get LSt
-          Just gd <- lookupCtxtExact bindN defs.gamma | Nothing => ordinary
-          if isUserFC stCur.userMods gd.location
-            then ordinary
-            else do
-              Just aClosed <- extractIOBindArgTy gd t0 t1 lenv | Nothing => ordinary
-              bindL (requireClosHandle bfc cid) $ \h =>
-                if h.closBinder /= RuntimeBinder TUnit Owned
-                  then ordinary
-                  else bindL (lowerTypeTerm bfc aClosed) $ \aTy => do
-                    isPureAct <- case unwindApp actTm of
-                      (Ref _ Func pn, [_, xTm]) => do
-                        pfn <- toFullNames pn
-                        pure $ case classifyKnownFn pfn of
-                          Just (FnControl CtrlIOPure) => Just xTm
-                          _                           => Nothing
-                      _ => pure Nothing
-                    case isPureAct of
-                      Just xTm =>
-                        bindL (cb.cbLowerExpr bfc lenv xTm aTy b0) $ \(xUid, b1) => do
-                          source <- prepareLambdaBody lenv kBody
-                          let caps = collectCaptureSlotsSet (freeIndicesSet 1 source) lenv
-                              captured = (xUid, aTy) :: map (\(_, _, u, t) => (u, t)) caps
-                          bindL (pure (enterLambda (fcToLoc bfc) h captured b1)) $ \(pIds, b2) =>
-                            case pIds of
-                              (_ :: xCapUid :: capIds) =>
-                                let argVal = if isErased rig then VErased else VRuntime xCapUid aTy
-                                    remapped = remapEnvCaps (zipWith (\(oi, si, _, t), nu => (oi, si, nu, t)) caps capIds) lenv
-                                    inner = LCons {x} argVal remapped
-                                in bindL (cb.cbLowerTail bfc inner source (TargetSubIOReturn h.retTy) b2) $ \term =>
-                                     pure (finishBody (fcToLoc bfc) term)
-                              _ => ordinary
-                      Nothing =>
-                        bindL (ensureClosHandle (RuntimeBinder TUnit Owned) aTy) $ \actH =>
-                        bindL (cb.cbLowerExpr bfc lenv actTm (TClosure actH.closId) b0) $ \(actUid, b1) => do
-                          source <- prepareLambdaBody lenv kBody
-                          let caps = collectCaptureSlotsSet (freeIndicesSet 1 source) lenv
-                              captured = (actUid, TClosure actH.closId) :: map (\(_, _, u, t) => (u, t)) caps
-                          bindL (pure (enterLambda (fcToLoc bfc) h captured b1)) $ \(pIds, b2) =>
-                            case pIds of
-                              (wUid :: actCapUid :: capIds) =>
-                                bindL (emitApplyHandleM bfc actH actCapUid [wUid] b2) $ \(xUid, b3) =>
-                                  let argVal = if isErased rig then VErased else VRuntime xUid aTy
-                                      remapped = remapEnvCaps (zipWith (\(oi, si, _, t), nu => (oi, si, nu, t)) caps capIds) lenv
-                                      inner = LCons {x} argVal remapped
-                                  in bindL (cb.cbLowerTail bfc inner source (TargetSubIOReturn h.retTy) b3) $ \term =>
-                                       pure (finishBody (fcToLoc bfc) term)
-                              _ => ordinary
-        _ => ordinary
-
     dispatchRegular : Name -> FC -> Core (Either FrontErr (UOpId, FnBuilder))
     dispatchRegular fullN fc = do
       defs <- get Ctxt
@@ -666,8 +607,8 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
         PMDef _ pmArgs _ => do
           mUnwrap <- lookupIOUnwrapFn fullN
           case mUnwrap of
-            Just (uAr, idx) =>
-              if length args >= uAr
+            Just (IOUnwrap uAr idx mUnitP) =>
+              if length args >= uAr && !(condHoldsForFnArgs mUnitP lenv args)
                 then
                   let (uArgs, extraU) = splitAt uAr args in
                   case getAt idx uArgs of
@@ -675,6 +616,22 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                       let unwrapped = foldl (\acc, a => App fc acc a) actTm extraU in
                       cb.cbLowerExpr fc lenv unwrapped expTy b0
                     Nothing => dispatchPm gdef pmArgs
+                else dispatchPm gdef pmArgs
+            Just (IOExec uAr actIdx stIdx mUnitP) =>
+              if length args >= uAr && !(condHoldsForFnArgs mUnitP lenv args)
+                then
+                  let (uArgs, extraU) = splitAt uAr args in
+                  case (getAt actIdx uArgs, getAt stIdx uArgs) of
+                    (Just actTm, Just stTm) => do
+                      stInert <- inertValue lenv stTm
+                      if stInert
+                        then case !(retTypeOfCall gdef.type uArgs lenv >>= maybe (pure Nothing) extractUnitReceiptVal) of
+                               Just innerClosed =>
+                                 bindL (cb.cbLowerExpr fc lenv stTm TUnit b0) $ \(_, b1) =>
+                                   suppliedResult cb fc lenv (cb.cbLowerExecIO fc lenv) (weakenClosed lenv innerClosed) actTm extraU expTy b1
+                               Nothing => dispatchPm gdef pmArgs
+                        else dispatchPm gdef pmArgs
+                    _ => dispatchPm gdef pmArgs
                 else dispatchPm gdef pmArgs
             Nothing => dispatchPm gdef pmArgs
         _ => failE (refuse RefUnsupported fc ("cannot invoke definition " ++ show fullN)
@@ -716,18 +673,16 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                         then case !(tryUnfoldStaticApp gdef rtTerms callArgs lenv) of
                                Just unfolded =>
                                  let ordinary = cb.cbLowerExpr fc lenv (foldl (\acc, a => App fc acc a) (weakenClosed lenv unfolded) extraArgs) expTy b0 in
-                                 case (extraArgs, directIOHead unfolded) of
-                                   ([act, k], Just (n, b, a)) => do
+                                 case (extraArgs, directBindHead unfolded) of
+                                   ([act, k], Just (n, preArgs)) => do
                                      bindN <- toFullNames n
-                                     let bTm = weakenClosed lenv b
-                                         aTm = weakenClosed lenv a
-                                         afterFuse = case expTy of
-                                           TClosure cid =>
-                                             bindL (cb.cbLowerInlineIO fc lenv bindN [bTm, aTm, act, k] cid b0) $ \case
-                                               Just res => ok res
-                                               Nothing  => ordinary
-                                           _ => ordinary
-                                     fuseIOBind fc bindN bTm aTm act k afterFuse
+                                     let allArgs = map (weakenClosed lenv) preArgs ++ [act, k]
+                                     case expTy of
+                                       TClosure cid =>
+                                         bindL (cb.cbLowerInlineIO fc lenv bindN allArgs cid b0) $ \case
+                                           Just res => ok res
+                                           Nothing  => ordinary
+                                       _ => ordinary
                                    _ => ordinary
                                Nothing       => callMono mUntrustedRw sArgs rtTerms retT
                         else callMono mUntrustedRw sArgs rtTerms retT
