@@ -15,6 +15,7 @@ import UOp.Op
 import UOp.Pass.DefuncGraph
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
+import UOp.Pass.Layout
 import UOp.Pass.STTables
 import UOp.Pass.TailLoop
 import UOp.Typed
@@ -109,7 +110,7 @@ record Uses where
   observesReturn : Bool
 
 export
-data Demands = Observed UIRModule (SM.SortedMap String Uses)
+data Demands = Observed UIRModule (StrMap Uses)
 
 export
 demandProgram : Demands -> UIRModule
@@ -117,25 +118,25 @@ demandProgram (Observed m _) = m
 
 export
 externalCalls : Demands -> String -> Nat
-externalCalls (Observed _ uses) name = maybe 0 (.outside) (SM.lookup name uses)
+externalCalls (Observed _ uses) name = maybe 0 (.outside) (smLookup name uses)
 
 export
 privateBoundary : Demands -> String -> Bool
-privateBoundary (Observed _ uses) name = case SM.lookup name uses of
+privateBoundary (Observed _ uses) name = case smLookup name uses of
   Just (Seen _ PrivateCall _) => True
   Nothing => True
   _ => False
 
 export
 canInferBorrow : Demands -> String -> Bool
-canInferBorrow (Observed _ uses) name = case SM.lookup name uses of
+canInferBorrow (Observed _ uses) name = case smLookup name uses of
   Just (Seen _ FixedABI _) => False
   _ => True
 
 ||| Only a private signature with known callers can shed formal parameters.
 export
 canStripParams : Demands -> String -> Bool
-canStripParams (Observed _ uses) name = case SM.lookup name uses of
+canStripParams (Observed _ uses) name = case smLookup name uses of
   Just (Seen (S _) PrivateCall _) => True
   _ => False
 
@@ -151,7 +152,7 @@ hasUniqueSumParam g = not (isUniqueIdentityFn g) && any (any uniqueSumArg . (.ar
 
 export
 soleConsumer : Demands -> String -> Bool
-soleConsumer (Observed _ uses) name = case SM.lookup name uses of
+soleConsumer (Observed _ uses) name = case smLookup name uses of
   Just (Seen 1 PrivateCall False) => True
   _ => False
 
@@ -170,27 +171,27 @@ exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibrary
 export
 observeCalls : UIRModule -> Demands
 observeCalls m =
-  let (found, uses) = foldl visit (False, SM.empty) m.fns
+  let (found, uses) = foldl visit (False, smEmpty) m.fns
   -- Without a named entry the module does not delimit its public interface.
   in Observed m (if found then uses else foldl (\acc, f => pin f.fnName acc) uses m.fns)
   where
-    use : String -> Uses -> SM.SortedMap String Uses -> SM.SortedMap String Uses
+    use : String -> Uses -> StrMap Uses -> StrMap Uses
     use name a acc =
-      let b = fromMaybe (Seen 0 PrivateCall False) (SM.lookup name acc)
-      in SM.insert name (Seen (a.outside + b.outside) (combine a.boundary b.boundary)
+      let b = fromMaybe (Seen 0 PrivateCall False) (smLookup name acc)
+      in smInsert name (Seen (a.outside + b.outside) (combine a.boundary b.boundary)
                          (a.observesReturn || b.observesReturn)) acc
 
-    pin : String -> SM.SortedMap String Uses -> SM.SortedMap String Uses
+    pin : String -> StrMap Uses -> StrMap Uses
     pin name = use name (Seen 0 FixedABI True)
 
-    recordUse : String -> SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
+    recordUse : String -> StrMap Uses -> UOpNode -> StrMap Uses
     recordUse owner acc n = case n.instr of
       InstCall name => use name (if owner == name then Seen 0 PrivateCall True else Seen 1 PrivateCall False) acc
       InstTailCall name => if owner == name then acc else use name (Seen 1 PrivateCall True) acc
       InstExtCall target => pin (externalName target) acc
       _ => acc
 
-    visit : (Bool, SM.SortedMap String Uses) -> FnGraph -> (Bool, SM.SortedMap String Uses)
+    visit : (Bool, StrMap Uses) -> FnGraph -> (Bool, StrMap Uses)
     visit (found, acc) f =
       let scheduled = placementCandidate f
           next = if exposedRoot m.entryName f then pin f.fnName acc else acc
@@ -199,7 +200,7 @@ observeCalls m =
           fixed = if scheduled then foldl pinDispatch next f.nodes else next
       in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) fixed f.nodes)
       where
-        pinDispatch : SM.SortedMap String Uses -> UOpNode -> SM.SortedMap String Uses
+        pinDispatch : StrMap Uses -> UOpNode -> StrMap Uses
         pinDispatch acc nd = case nd.instr of
           InstCall name => use name (Seen 0 Retained True) acc
           InstTailCall name => use name (Seen 0 Retained True) acc

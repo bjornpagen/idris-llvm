@@ -22,6 +22,7 @@ import Linear.Notation
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.HashName
 import UOp.Module
 import UOp.Op
 import UOp.Typed
@@ -2413,29 +2414,21 @@ isIsolatedKind RgnLambda     = True
 isIsolatedKind RgnMemo       = True
 isIsolatedKind _             = False
 
-data CalleeKey = MkCalleeKey String
-
-Eq CalleeKey where
-  MkCalleeKey a == MkCalleeKey b = a == b
-
-Ord CalleeKey where
-  compare (MkCalleeKey a) (MkCalleeKey b) = compare a b
-
 -- Reordering or filtering declarations cannot change the target of a call.
 -- Sealed: only verified module indexing may mint a `Callees` table.
 export
 data Callees : Type where
-  MkCallees : SM.SortedMap CalleeKey FnSig -> Callees
+  MkCallees : SM.SortedMap HashedName FnSig -> Callees
 
 emptyCallees : Callees
 emptyCallees = MkCallees SM.empty
 
 export
 lookupCallee : String -> Callees -> Maybe FnSig
-lookupCallee name (MkCallees tbl) = SM.lookup (MkCalleeKey name) tbl
+lookupCallee name (MkCallees tbl) = SM.lookup (hashName name) tbl
 
 insertCallee : FnSig -> Callees -> Callees
-insertCallee sig (MkCallees tbl) = MkCallees (SM.insert (MkCalleeKey sig.fnName) sig tbl)
+insertCallee sig (MkCallees tbl) = MkCallees (SM.insert (hashName sig.fnName) sig tbl)
 
 export
 record VerifyIndex where

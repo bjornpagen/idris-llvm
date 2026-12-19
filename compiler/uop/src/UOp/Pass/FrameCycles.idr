@@ -543,14 +543,58 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
   results   <- newSTVec 4
   registry  <- newSTRef SM.empty
   memMapRef <- newSTRef (the (StrMap SccMember) smEmpty)
-  fastMapRef <- newSTRef (the (StrMap String) smEmpty)
   problem <- newSTRef (the (Maybe String) Nothing)
-  -- Only emit bounded native-stack fast workers when every member of the SCC
-  -- qualifies; mixing fast and framed-only members splits the fast subgraph
-  -- and can re-enter a trampoline with a fresh budget.
-  sccAllFast <- allListST (\fi => do
-    Just (source ** _) <- readSTVec sources fi | Nothing => pure False
-    pure (canRunNativeFast source)) memberIdxs
+  -- Compute per-member bounded native-stack fast workers. When every member of
+  -- the SCC qualifies, one shared fast subgraph covers all of them. When an SCC
+  -- mixes fast-eligible and framed-only members, partition the fast-eligible
+  -- subset into its own Tarjan SCCs: each cyclic subcomponent gets a closed
+  -- countdown-bounded fast graph whose outgoing calls target either downstream
+  -- trampolines (constant budget) or framed-only sentinel wrappers (which never
+  -- re-enter any trampoline or fast worker).
+  fastPlan <- newSTNatMap (max 4 (length memberIdxs))
+  eligVec  <- newSTVec (max 4 (length memberIdxs))
+  forEachST memberIdxs (\fi => do
+    Just (source ** _) <- readSTVec sources fi | Nothing => pure ()
+    whenST (canRunNativeFast source) (ignore (pushSTVec eligVec (fi, source))))
+  nElig <- lenSTVec eligVec
+  ifST (nElig == length memberIdxs)
+    (do allFastMapRef <- newSTRef (the (StrMap String) smEmpty)
+        forRangeST 0 nElig (\k => do
+          Just (_, src) <- readSTVec eligVec k | Nothing => pure ()
+          modifySTRef allFastMapRef (smInsert src.fnName (src.fnName ++ "__fast")))
+        allFastMap <- readSTRef allFastMapRef
+        forRangeST 0 nElig (\k => do
+          Just (fi, src) <- readSTVec eligVec k | Nothing => pure ()
+          insertNatMap fastPlan fi (src.fnName ++ "__fast", allFastMap)))
+    (whenST (nElig > 0) $ do
+        eligByNameRef <- newSTRef (the (StrMap Nat) smEmpty)
+        forRangeST 0 nElig (\k => do
+          Just (_, src) <- readSTVec eligVec k | Nothing => pure ()
+          modifySTRef eligByNameRef (smInsert src.fnName k))
+        eligByName <- readSTRef eligByNameRef
+        adj <- newSTIdTable nElig (the (List Nat) [])
+        forRangeST 0 nElig (\k => do
+          Just (_, src) <- readSTVec eligVec k | Nothing => pure ()
+          esRef <- newSTRef (the (List Nat) [])
+          forEachST src.nodes (\nd => case directCall nd of
+            Just ct => whenJustST (smLookup ct.callee eligByName) (\v => modifySTRef esRef (v ::))
+            Nothing => pure ())
+          writeIdTable adj k !(readSTRef esRef))
+        comps <- strongComponentsST adj
+        forEachST comps (\comp => do
+          isCyc <- case comp of
+            []       => pure False
+            [u]      => map (elem u) (readIdTableOr adj u [])
+            (_ :: _) => pure True
+          whenST isCyc $ do
+            cMapRef <- newSTRef (the (StrMap String) smEmpty)
+            forEachST comp (\u => do
+              Just (_, src) <- readSTVec eligVec u | Nothing => pure ()
+              modifySTRef cMapRef (smInsert src.fnName (src.fnName ++ "__fast")))
+            cMap <- readSTRef cMapRef
+            forEachST comp (\u => do
+              Just (fi, src) <- readSTVec eligVec u | Nothing => pure ()
+              insertNatMap fastPlan fi (src.fnName ++ "__fast", cMap))))
   forEachST memberIdxs (\fi => do
     mFg <- readSTVec fnsVec fi
     whenJustST mFg (\row => do
@@ -560,20 +604,19 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
       (frPeeled, mInit) <- peelAccumLoopInPlaceST frBase
       Just group <- ensureResultST layouts results registry fg.retTy
         | Nothing => writeSTRef problem (Just (fg.fnName ++ ": result frame exceeds signed i64"))
-      let slowNm = if sccAllFast then fg.fnName ++ "__slow" else fg.fnName
-          fastNm = if sccAllFast then Just (fg.fnName ++ "__fast") else Nothing
+      mFast <- lookupNatMap fastPlan fi
+      let slowNm = case mFast of Just _ => fg.fnName ++ "__slow"; Nothing => fg.fnName
+          fastNm = map fst mFast
       let entry : Entry group.ordinal group.reply
           entry = Element (MkSccMember fi fg.fnName frName slowNm fastNm fg.params group.reply group.ordinal mInit)
                           (Refl, Refl)
       let Element mem _ = entry
       modifySTRef group.callers (entry ::)
       _ <- pushSTVec members (mem, frPeeled)
-      modifySTRef memMapRef (smInsert fg.fnName mem)
-      whenJustST fastNm (\fn => modifySTRef fastMapRef (smInsert fg.fnName fn))))
+      modifySTRef memMapRef (smInsert fg.fnName mem)))
   Nothing <- readSTRef problem | Just err => pure (Left err)
   index <- readSTRef registry
   memMap  <- readSTRef memMapRef
-  fastMap <- readSTRef fastMapRef
   counter <- newSTRef 0
   mLen <- lenSTVec members
   forRangeST 0 mLen (\i => do
@@ -603,10 +646,10 @@ lowerCyclicSccST sccId memberIdxs layouts fnsVec removedConts sources evidence =
   forRangeST 0 mLen (\i => do
     Nothing <- readSTRef problem | Just _ => pure ()
     Just (mem, _) <- readSTVec members i | Nothing => pure ()
-    whenJustST mem.fastName (\fastNm => do
+    whenJustST !(lookupNatMap fastPlan mem.fnIdx) (\(fastNm, compFastMap) => do
       Just (source ** _) <- readSTVec sources mem.fnIdx
         | Nothing => writeSTRef problem (Just "missing fast worker source")
-      case buildFastWorker source mem fastNm fastMap of
+      case buildFastWorker source mem fastNm compFastMap of
         Just fw => do _ <- pushSTVec fnsVec (plain fw); pure ()
         Nothing => writeSTRef problem (Just (mem.origName ++ ": cannot build bounded fast worker"))))
   Nothing <- readSTRef problem | Just err => pure (Left err)

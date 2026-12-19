@@ -12,7 +12,7 @@ opts = "--total"
 
 modules
   = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
-  , UOp.Typed, UOp.Switch, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
+  , UOp.Typed, UOp.Switch, UOp.HashName, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
   , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
   , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect, UOp.Pass.Defunc, UOp.Pass.Suspension

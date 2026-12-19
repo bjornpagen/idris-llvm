@@ -816,7 +816,7 @@ prepareCalls demands =
   where
     collect : STWorklist s VisitOnce -> StrMap (Formals demands) -> MaskTable -> ST s MaskTable
     collect dead SME acc = pure acc
-    collect dead (SMT _ l name slot r) acc = do
+    collect dead (SMT _ l _ name slot r) acc = do
       masks <- collect dead l acc
       ps <- projections dead slot.first slot.args
       collect dead r $ case ps of

@@ -21,6 +21,7 @@ modules
   , UOp.Op
   , UOp.Typed
   , UOp.Switch
+  , UOp.HashName
   , UOp.Arena
   , UOp.Wire
   , UOp.Contract

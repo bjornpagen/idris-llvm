@@ -10,6 +10,7 @@ import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
+import UOp.HashName
 import UOp.Op
 import UOp.Pass.Borrow
 import UOp.Pass.Demand
@@ -18,6 +19,7 @@ import UOp.Pass.InlineEnv
 import UOp.Pass.InlineFuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineScore
+import UOp.Pass.Layout
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -126,7 +128,7 @@ record Planner (0 s : Type) where
   env : TypeEnv
   demands : Demands
   sums : ConstructorRows
-  originals : SM.SortedMap String (Nat, FnGraph)
+  originals : StrMap (Nat, FnGraph)
   consumers : STTable s (Maybe Consumer)
   heads : STTable s DispatchHead
   selected : STRef s (SM.SortedMap Key Worker)
@@ -178,7 +180,7 @@ consumer st i f = do
 consumerAt : Planner s -> UOpNode -> ST s (Maybe Consumer)
 consumerAt st n = do
   Just ct <- pure (directCall n) | _ => pure Nothing
-  Just (i, f) <- pure (SM.lookup ct.callee st.originals) | Nothing => pure Nothing
+  Just (i, f) <- pure (smLookup ct.callee st.originals) | Nothing => pure Nothing
   cached <- lookupST st.consumers i
   case cached of
     Just found => pure found
@@ -194,7 +196,7 @@ observesParts : Planner s -> Slot -> Nat -> List UOpId -> (UOpNode, Nat) -> ST s
 observesParts st slot cid fields (site, k) = do
   Just ct <- pure (directCall site) | _ => pure False
   let name = ct.callee
-  Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure False
+  Just (i, f) <- pure (smLookup name st.originals) | Nothing => pure False
   True <- pure (privateBoundary st.demands name) | False => pure False
   Just h <- (lookupST st.heads i >>= \case
     Just h => pure (Just h)
@@ -219,7 +221,7 @@ observesParts st slot cid fields (site, k) = do
   where
     respectsOwners : PeelPlan -> UOpNode -> Bool
     respectsOwners plan n = case directCall n of
-      Just ct => case SM.lookup ct.callee st.originals of
+      Just ct => case smLookup ct.callee st.originals of
         Nothing => False
         Just (_, target) =>
           let exposed = \t, u => (case t of TSum _ => True; _ => slot.mode == Borrow) &&
@@ -261,7 +263,7 @@ register : Planner s -> (Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe (Worker,
 register st build = do
   i <- readSTRef st.nextId
   let w = AtWorker i ("__idris_demand_" ++ show i)
-  ifST (isJust (SM.lookup w.name st.originals) || not (privateBoundary st.demands w.name))
+  ifST (isJust (smLookup w.name st.originals) || not (privateBoundary st.demands w.name))
     (do writeSTRef st.error (Just ("duplicate worker " ++ w.name)); pure Nothing)
     (do Just f <- build w
           | Nothing => do writeSTRef st.error (Just ("cannot lower worker " ++ w.name)); pure Nothing
@@ -288,7 +290,7 @@ request st cal args = do
 tailResult : Planner s -> UOpNode -> Maybe UOpNode
 tailResult st site = do
   InstTailCall name <- pure site.instr | _ => Nothing
-  Just (_, g) <- pure (SM.lookup name st.originals) | Nothing => Nothing
+  Just (_, g) <- pure (smLookup name st.originals) | Nothing => Nothing
   [r] <- pure g.regions | _ => Nothing
   [v] <- pure r.stmts | _ => Nothing
   Just ret <- pure (lookupNode r.term g.nodes) | Nothing => Nothing
@@ -344,7 +346,7 @@ record Transfer where
 findProducer : Planner s -> CallScope s -> Consumer -> UOpNode -> UOpId -> ST s (Maybe Transfer)
 findProducer st scope cal site prev = do
   Just (first, name) <- singleProducer scope site prev | Nothing => pure Nothing
-  Just (i, f) <- pure (SM.lookup name st.originals) | Nothing => pure Nothing
+  Just (i, f) <- pure (smLookup name st.originals) | Nothing => pure Nothing
   Just (k, slot) <- pure (locate 0 site.src cal.slots) | _ => pure Nothing
   -- Routing exits as tail calls cannot extend a producer's borrow lifetime.
   Owned <- pure slot.mode | _ => pure Nothing
@@ -425,7 +427,7 @@ export
 planConstructorDemands : TypeEnv -> Demands -> Either String ConstructorPlan
 planConstructorDemands tenv demands = runST (\s => do
   let m = demandProgram demands
-      (n, originals, fixed) = inventory 0 SM.empty [] m.fns
+      (n, originals, fixed) = inventory 0 smEmpty [] m.fns
       sums = constructorRows m.sums
       startId = nextWorkerId m.fns n
   consumers <- newSTTable {s} n
@@ -443,27 +445,18 @@ planConstructorDemands tenv demands = runST (\s => do
   counts <- readSTRef stats
   pure (Right (Planned ({ fns := bodies ++ additions } m) sums counts n fixed)))
   where
-    inventory : Nat -> SM.SortedMap String (Nat, FnGraph) -> List Nat -> List FnGraph ->
-                (Nat, SM.SortedMap String (Nat, FnGraph), List Nat)
+    inventory : Nat -> StrMap (Nat, FnGraph) -> List Nat -> List FnGraph ->
+                (Nat, StrMap (Nat, FnGraph), List Nat)
     inventory i indexed fixed [] = (i, indexed, reverse fixed)
     inventory i indexed fixed (f :: fs) =
       let keep = if privateBoundary demands f.fnName then fixed else i :: fixed
-      in inventory (S i) (SM.insert f.fnName (i, f) indexed) keep fs
-
-    parseNat : List Char -> Nat -> Maybe Nat
-    parseNat [] acc = Just acc
-    parseNat (c :: cs) acc =
-      if c >= '0' && c <= '9'
-        then parseNat cs (acc * 10 + cast (ord c - ord '0'))
-        else Nothing
+      in inventory (S i) (smInsert f.fnName (i, f) indexed) keep fs
 
     nextWorkerId : List FnGraph -> Nat -> Nat
     nextWorkerId [] acc = acc
     nextWorkerId (f :: fs) acc =
-      let pfx = unpack "__idris_demand_"
-          cs = unpack f.fnName
-          acc' = if isPrefixOf pfx cs
-                   then case parseNat (drop (length pfx) cs) 0 of
+      let acc' = if fastHasPrefix "__idris_demand_" f.fnName
+                   then case parseNatSuffix f.fnName 15 of
                      Just k => max acc (S k)
                      Nothing => acc
                    else acc

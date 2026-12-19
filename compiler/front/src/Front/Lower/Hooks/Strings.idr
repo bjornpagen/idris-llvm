@@ -97,6 +97,53 @@ ensureStrUnpackFn loc listSid =
         yield (construct loc sums listSid 1 [ch, tl] bb4))
       finishRootE (BranchOn done [(1, doneA)] stepA, b3)
 
+||| Zero-allocation O(prefix bytes) UTF-8 prefix predicate lowered to a tail loop.
+ensureStrIsPrefixLoopFn : Loc -> LowerM FnInfo
+ensureStrIsPrefixLoopFn loc =
+  ensureSynthFn "__idr_str_is_prefix_go" "str_is_prefix_go"
+    [(TStr, Borrow), (TStr, Borrow), (ti64, Owned), (ti64, Owned)] TBool $ \_, info, [pP, sP, oP, nP], b0 => do
+      (done, b1) <- emitPrimAlu loc AluSLe TBool [nP, oP] b0
+      (doneA, b2) <- switchArm b1 (\ba => let (tU, ba1) = emitConst (CBool True) ba in Right (YieldValue tU, ba1))
+      (stepA, b3) <- switchArm b2 (\bb => do
+        (cp, bb1) <- emitBuiltin loc SymStrScalarAt [pP, oP] bb
+        (cs, bb2) <- emitBuiltin loc SymStrScalarAt [sP, oP] bb1
+        (eq, bb3) <- emitPrimAlu loc AluEq TBool [cp, cs] bb2
+        (neA, bb4) <- switchArm bb3 (\bc => let (fU, bc1) = emitConst (CBool False) bc in Right (YieldValue fU, bc1))
+        (eqA, bb5) <- switchArm bb4 (\bd => do
+          (st, bd1) <- emitBuiltin loc SymStrScalarBytes [cp] bd
+          (no, bd2) <- emitPrimAlu loc AluAdd ti64 [oP, st] bd1
+          Right (TailTo info [pP, sP, no, nP], bd2))
+        Right (BranchOn eq [(1, eqA)] neA, bb5))
+      finishRootE (BranchOn done [(1, doneA)] stepA, b3)
+
+ensureStrIsPrefixFn : Loc -> LowerM FnInfo
+ensureStrIsPrefixFn loc =
+  bindL (ensureStrIsPrefixLoopFn loc) $ \loopInfo =>
+    ensureSynthFn "__idr_str_is_prefix" "str_is_prefix"
+      [(TStr, Borrow), (TStr, Borrow)] TBool $ \_, _, [pP, sP], b0 => do
+        (pLen, b1) <- emitBuiltin loc SymStrBytesLength [pP] b0
+        (sLen, b2) <- emitBuiltin loc SymStrBytesLength [sP] b1
+        (fits, b3) <- emitPrimAlu loc AluSLe TBool [pLen, sLen] b2
+        (okA, b4) <- switchArm b3 (\ba => do
+          let (z0, ba1) = emitConst (CBits W64 Signed 0) ba
+          Right (TailTo loopInfo [pP, sP, z0, pLen], ba1))
+        (noA, b5) <- switchArm b4 (\bb => let (fU, bb1) = emitConst (CBool False) bb in Right (YieldValue fU, bb1))
+        finishRootE (BranchOn fits [(1, okA)] noA, b5)
+
+||| Total bounds-checked scalar lookup lowering `Linear.String.Iterator.strCharAt`
+||| directly to `idris_rt_str_index` without intermediate substring allocation.
+ensureStrCharAtFn : Loc -> LowerM FnInfo
+ensureStrCharAtFn loc =
+  ensureSynthFn "__idr_str_char_at" "str_char_at"
+    [(TStr, Borrow), (ti64, Owned)] TChar $ \_, _, [sP, iP], b0 => do
+      (nU, b1)  <- emitBuiltin loc SymStrLength [sP] b0
+      (iu, b2)  <- emitCast loc CastBitcast (TInt W64 Unsigned) iP b1
+      (nu, b3)  <- emitCast loc CastBitcast (TInt W64 Unsigned) nU b2
+      (okB, b4) <- emitPrimAlu loc AluULt TBool [iu, nu] b3
+      (okA, b5) <- switchArm b4 (yield . emitBuiltin loc SymStrIndex [sP, iP])
+      (noA, b6) <- switchArm b5 (\ba => let (nul, ba1) = emitConst (CChar '\0') ba in Right (YieldValue nul, ba1))
+      finishRootE (BranchOn okB [(1, okA)] noA, b6)
+
 ensureNamedSum : FC -> List String -> String -> List ClosedTerm -> LowerM Nat
 ensureNamedSum fc nsParts nm args = do ns <- mkNS nsParts; idn <- intern nm; ensureSum fc (NS ns (UN (Basic idn))) args
 
@@ -132,6 +179,18 @@ lowerStrNatHook cb fc StrFastUnpack (sTm :: _) lenv _ b0 =
       (blen, b2) <- emitBuiltin (fcToLoc fc) SymStrBytesLength [sU] b1
       let (z0, b3) = emitConst (CBits W64 Signed 0) b2
       emitCall (fcToLoc fc) info [sU, z0, blen] b3
+lowerStrNatHook cb fc StrIsPrefixOf (pTm :: sTm :: _) lenv _ b0 =
+  let loc = fcToLoc fc in
+  bindL (cb.cbLowerExpr fc lenv pTm TStr b0) $ \(pU, b1) =>
+  bindL (cb.cbLowerExpr fc lenv sTm TStr b1) $ \(sU, b2) =>
+  bindL (ensureStrIsPrefixFn loc) $ \info =>
+    pure (emitCall loc info [pU, sU] b2)
+lowerStrNatHook cb fc StrCharAt (sTm :: iTm :: _) lenv _ b0 =
+  let loc = fcToLoc fc in
+  bindL (cb.cbLowerExpr fc lenv sTm TStr b0) $ \(sU, b1) =>
+  bindL (cb.cbLowerExpr fc lenv iTm ti64 b1) $ \(iU, b2) =>
+  bindL (ensureStrCharAtFn loc) $ \info =>
+    pure (emitCall loc info [sU, iU] b2)
 lowerStrNatHook cb fc NatFromBig (xTm :: _) lenv _ b0 =
   bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) => pure (emitBuiltin (fcToLoc fc) SymNatFromBig [xU] b1)
 lowerStrNatHook cb fc NatToBig (xTm :: _) lenv _ b0 = cb.cbLowerExpr fc lenv xTm TBig b0

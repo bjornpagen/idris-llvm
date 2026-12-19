@@ -87,13 +87,13 @@ pub(super) mod cache {
 
     #[inline(always)]
     pub(super) const fn capacity_for(index: usize) -> u32 {
-        // Keep hot small bins (8..32 B) within L2 cache (~128-512 KiB each)
-        // and larger bins (40..128 B) at 4,096 cells so recycling avoids
-        // snmalloc thrashing without inflating DRAM footprint or L2/L3 pressure.
-        if index <= 3 {
+        // Keep hot compiler AST/UOpNode cell bins (8..64 B) at 16,384 entries
+        // and larger bins (72..128 B) at 8,192 so pass bursts recycle locally
+        // instead of thrashing snmalloc; drained completely before OOM.
+        if index <= 7 {
             16_384
         } else {
-            4_096
+            8_192
         }
     }
 
@@ -221,35 +221,28 @@ pub(super) mod cache {
         }
     }
 
+    // Single unified cold fallback for multi-shard frees, oversized cells, and
+    // bin flushes so inlined `idris_rt_free_sized` emits one cold call stub.
     #[cold]
     #[inline(never)]
-    unsafe fn flush(local: *mut Local, bin: *mut Bin, cell: *mut u8, cap: u32) {
+    unsafe fn push_slow(cell: *mut u8, size: usize) {
         unsafe {
-            drain(local, bin, cap / 2);
-            stash(bin, cell);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn release_on_cold(local: *mut Local, cell: *mut u8) {
-        unsafe { release_on(local, cell) }
-    }
-
-    #[cold]
-    #[inline(never)]
-    unsafe fn push_multi(cell: *mut u8, size: usize) {
-        unsafe {
-            let local = current();
+            let local = match heap::sole() {
+                Some(l) => l,
+                None => {
+                    let l = current();
+                    // A transferred cell must go through snmalloc's remote queue.
+                    if !heap::idris_sn_same_origin(l.cast(), cell) {
+                        return release_on(l, cell);
+                    }
+                    l
+                }
+            };
             let Some((bin, cap)) = bin(local, size) else {
                 return release_on(local, cell);
             };
-            // A transferred cell must go through snmalloc's remote queue.
-            if !heap::idris_sn_same_origin(local.cast(), cell) {
-                return release_on(local, cell);
-            }
             if (*bin).count == cap {
-                return flush(local, bin, cell, cap);
+                drain(local, bin, cap / 2);
             }
             stash(bin, cell);
         }
@@ -260,18 +253,14 @@ pub(super) mod cache {
         // When `sole()` is `Some(local)`, no second shard has ever attached,
         // so every live cell in the heap shares this shard's origin.
         if let Some(local) = heap::sole() {
-            unsafe {
-                let Some((bin, cap)) = bin(local, size) else {
-                    return release_on_cold(local, cell);
-                };
-                if (*bin).count == cap {
-                    return flush(local, bin, cell, cap);
+            if let Some((bin, cap)) = unsafe { bin(local, size) } {
+                if unsafe { (*bin).count } < cap {
+                    unsafe { stash(bin, cell) };
+                    return;
                 }
-                stash(bin, cell);
             }
-            return;
         }
-        unsafe { push_multi(cell, size) }
+        unsafe { push_slow(cell, size) }
     }
 }
 
@@ -315,17 +304,23 @@ pub(super) unsafe fn cell_class(cell: *mut u8) -> usize {
     size
 }
 
+// Single unified cold fallback for multi-shard allocations and empty bins so
+// inlined `idris_rt_cell` keeps only one cold call stub per allocation site.
 #[cfg(not(idris_rt_checked))]
 #[cold]
 #[inline(never)]
-unsafe fn new_block_multi(size: usize) -> *mut u8 {
+unsafe fn new_block_slow(size: usize) -> *mut u8 {
     unsafe {
-        let local = current();
-        let cached = cache::pop(local, size);
-        if cached.is_null() {
+        if let Some(local) = heap::sole() {
             allocate_on(local, size)
         } else {
-            cached
+            let local = current();
+            let cached = cache::pop(local, size);
+            if cached.is_null() {
+                allocate_on(local, size)
+            } else {
+                cached
+            }
         }
     }
 }
@@ -336,14 +331,11 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
     unsafe {
         if let Some(local) = heap::sole() {
             let cached = cache::pop(local, size);
-            if cached.is_null() {
-                allocate_on(local, size)
-            } else {
-                cached
+            if !cached.is_null() {
+                return cached;
             }
-        } else {
-            new_block_multi(size)
         }
+        new_block_slow(size)
     }
     #[cfg(idris_rt_checked)]
     unsafe {

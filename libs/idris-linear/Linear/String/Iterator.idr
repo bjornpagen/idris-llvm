@@ -52,6 +52,15 @@ scalarBytes c = stringByteLength (cast c)
 continuation : Char -> Nat
 continuation c = cast (scalarBytes c - 1)
 
+||| Total bounds-checked scalar lookup: runs via Prelude on stock Chez and
+||| compiles directly to bounds-checked `idris_rt_str_index` on `idris-llvm`.
+export
+strCharAt : String -> Int -> Char
+strCharAt s i =
+  if i >= 0 && i < prim__strLength s
+    then maybe '\0' fst (strUncons (prim__strSubstr i 1 s))
+    else '\0'
+
 ||| An iterator over the string it is indexed by. The index exists at
 ||| compile time only.
 export

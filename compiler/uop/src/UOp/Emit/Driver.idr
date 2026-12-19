@@ -567,7 +567,7 @@ smEntries m = go m []
   where
     go : StrMap v -> List (String, v) -> List (String, v)
     go SME acc = acc
-    go (SMT _ l k v r) acc = go l ((k, v) :: go r acc)
+    go (SMT _ l _ k v r) acc = go l ((k, v) :: go r acc)
 
 public export
 mergeFrameSizes : StrMap Nat -> StrMap Nat -> StrMap Nat
@@ -1808,8 +1808,13 @@ compileShards plan shards opts dir = do
             | Left err => pure (Left err)
           let prior = cache >>= (.measured)
               before = maybe initial (nativeStack opts plan) prior
-              paths = map (const dir) cache
-              link = linkExeArgsWithLtoObj ({ ltoCacheDir := paths } opts') ltoObjDir cguOuts builtObj
+          -- Always give `lld` a scratch ThinLTO cache inside `dir` when no
+          -- persistent cache is active so a stack-bound `built.o` relink reuses
+          -- 100% of compiled CGU objects instead of re-running ThinLTO O3.
+          relinkPaths <- case cache of
+            Just _  => pure (Just dir)
+            Nothing => let d = dir ++ "/lto_relink" in do ignore (createDir d); pure (Just d)
+          let link = linkExeArgsWithLtoObj ({ ltoCacheDir := relinkPaths } opts') ltoObjDir cguOuts builtObj
           Right _ <- (if bounds before == bounds initial then pure (Right "") else update before)
             | Left err => pure (Left err)
           Right log <- traceIO opts.tracer "driver.thinlto_link" "driver"
@@ -1915,12 +1920,14 @@ runLlvmPipeline {lays} mod jobs shards opts = do
                then taggedExecutable plan shards opts dir
                else compileShards plan shards opts dir
   unless opts.keepTemps $ do
-    let ltoDir = dir ++ "/lto_objs"
-    case !(listDir ltoDir) of
-      Left _ => pure ()
-      Right ltoFiles => do
-        traverse_ (\f => ignore (removeFile (ltoDir ++ "/" ++ f))) ltoFiles
-        removeDir ltoDir
+    let cleanSubdir : String -> IO ()
+        cleanSubdir sub = case !(listDir sub) of
+          Left _ => pure ()
+          Right fs => do
+            traverse_ (\f => ignore (removeFile (sub ++ "/" ++ f))) fs
+            removeDir sub
+    cleanSubdir (dir ++ "/lto_objs")
+    cleanSubdir (dir ++ "/lto_relink")
     Right files <- listDir dir
       | Left _ => pure ()
     traverse_ (\f => ignore (removeFile (dir ++ "/" ++ f))) files

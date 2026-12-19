@@ -31,11 +31,12 @@ bufHookArity BufGetString  = 3; bufHookArity (BufFileIO _)= 4
 
 public export
 data StrNatHook
-  = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack
+  = StrByteLen | StrFastConcat | StrFastPack | StrFastUnpack | StrIsPrefixOf | StrCharAt
   | NatFromBig | NatToBig | NatPlus | NatMinus | NatMult | NatEq | NatCmp | NatLte | NatDivMod BuiltinSym
 
 public export
 strNatArity : StrNatHook -> Nat
+strNatArity StrIsPrefixOf = 2; strNatArity StrCharAt = 2
 strNatArity NatPlus       = 2; strNatArity NatMinus = 2; strNatArity NatMult = 2
 strNatArity NatEq         = 2; strNatArity NatCmp   = 2; strNatArity NatLte  = 2
 strNatArity (NatDivMod _) = 2; strNatArity _        = 1
@@ -192,6 +193,7 @@ classifyExact [b, a] leaf = case a.text of
                "!!" => Just (FnDecEq FastArrIdx1D); _ => Nothing
              else Nothing
   "Data" => case b.text of
+    "String" => if leaf.text == "isPrefixOf" then hk (HookStrNat StrIsPrefixOf) else Nothing
     "Nat" => case leaf.text of
       "lte" => hk (HookStrNat NatLte); "divNatNZ" => hk (HookStrNat (NatDivMod SymBigDiv))
       "modNatNZ" => hk (HookStrNat (NatDivMod SymBigMod)); _ => Nothing
@@ -238,6 +240,7 @@ classifyExact [c, b, a] leaf = case a.text of
                    "prim__scalarAt"  => pureRt SymStrScalarAt
                    "prim__dropBytes" => pureRt SymStrDropBytes
                    "scalarBytes"     => pureRt SymStrScalarBytes
+                   "strCharAt"       => hk (HookStrNat StrCharAt)
                    _                 => Nothing
                  else Nothing
   "Decidable" => if b.text == "Equality" && c.text == "Core" && leaf.text == "decEq" then Just (FnDecEq DecEqCore) else Nothing

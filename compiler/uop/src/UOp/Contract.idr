@@ -7,6 +7,7 @@ module UOp.Contract
 import Data.List
 import Data.String
 import Data.SortedSet as Set
+import UOp.HashName
 import UOp.Wire
 
 %default total
@@ -18,7 +19,7 @@ libraryRoot n = "idris_export_" ++ show n
 
 export
 isLibraryRoot : String -> Bool
-isLibraryRoot = isPrefixOf "idris_export_"
+isLibraryRoot = fastHasPrefix "idris_export_"
 
 -- These symbols are minted only for the installed scheduling API.
 export
@@ -27,7 +28,7 @@ batchRoot n = "idris_batch_" ++ show n
 
 export
 isBatchRoot : String -> Bool
-isBatchRoot = isPrefixOf "idris_batch_"
+isBatchRoot = fastHasPrefix "idris_batch_"
 
 export
 atRoot : Nat -> String
@@ -35,7 +36,7 @@ atRoot n = "idris_at_home_" ++ show n
 
 export
 isAtRoot : String -> Bool
-isAtRoot = isPrefixOf "idris_at_home_"
+isAtRoot = fastHasPrefix "idris_at_home_"
 
 public export
 libraryMagic : List Bits8

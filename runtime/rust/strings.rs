@@ -139,7 +139,6 @@ impl Text<'_> {
 
 // Lexicographic unsigned-byte order is the scalar order of UTF-8.
 // Slice comparison normalizes the result and accounts for unequal lengths.
-#[cold]
 #[inline(never)]
 unsafe fn str_cmp_slow(a: *const Str, b: *const Str) -> i32 {
     let (a, b) = unsafe { (Str::read(a).bytes, Str::read(b).bytes) };

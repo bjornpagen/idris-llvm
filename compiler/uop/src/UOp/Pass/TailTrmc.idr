@@ -209,7 +209,7 @@ freshWorkerName used base =
   where
     size : StrMap Nat -> Nat
     size SME = 0
-    size (SMT _ l _ _ r) = S (size l + size r)
+    size (SMT _ l _ _ _ r) = S (size l + size r)
 
     -- One key is the bare stem. At least one of these distinct
     -- suffixes is free even if every other key is a collision.

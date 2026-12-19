@@ -18,6 +18,7 @@ modules
   , UOp.Module
   , UOp.Op
   , UOp.Typed
+  , UOp.HashName
   , UOp.Arena
   , UOp.TargetProofs
   , UOp.Wire
