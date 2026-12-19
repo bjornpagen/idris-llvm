@@ -994,7 +994,7 @@ mutual
                   Nothing =>
                     let ar = length pmArgs in
                     if length args == ar then do
-                      if isJust !(checkUntrustedPremise fullN gdef args lenv) then fallback
+                      if isJust !(checkUntrustedPremise fullN gdef args lenv) || isJust (rewriteKind fullN) then fallback
                         else do
                           let callNormal = bindL (partitionCallArgs {target=Just gdef} callFc ar gdef.type args lenv) $ \(sArgs, rtTerms, retT) =>
                                              if !(isUnitStateAction retT)

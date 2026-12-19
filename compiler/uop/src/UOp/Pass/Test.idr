@@ -219,7 +219,10 @@ layoutChecks = do
         [(0,[]), (1,[[]]), (2,[[],[]]), (3,[[],[],[]]), (4,[[],[word,TSum 4]]),
          (5,[[word],[],[],[],[],[]]), (6,[cons]), (7,[packed]), (8,[[word],[TStr]]),
          (9,[[],[word]]), (10,[[],[TStr]]), (11,[[word, TInt W32 Unsigned]]),
-         (12,[[TStr],[TStr]]), (29,[[],[word],[]])] [] []
+         (12,[[TStr],[TStr]]), (13,[[],[TFin 5]]), (14,[[],[TSum 13]]),
+         (15,[[TFin 5],[TFin 10]]), (16,[[TFin 4, TFin 8, TBool]]),
+         (17,[[],[TSum 16]]), (18,[[],[TInt W8 Unsigned]]),
+         (29,[[],[word],[]])] [] []
       table = computeLayouts spec targetAppleM6
       fetch : Nat -> Either String SumLayoutInfo
       fetch = \id => maybe (Left ("missing layout " ++ show id)) Right (findSum id table)
@@ -240,6 +243,12 @@ layoutChecks = do
   nullOpt <- fetch 10
   inlineProd <- fetch 11
   inlineEither <- fetch 12
+  maybeFin5 <- fetch 13
+  maybeMaybeFin5 <- fetch 14
+  eitherFin5Fin10 <- fetch 15
+  packedTuple <- fetch 16
+  maybePackedTuple <- fetch 17
+  maybeFin256 <- fetch 18
   middle <- fetch 29
   c0 <- ctor opt 0
   c1 <- ctor opt 1
@@ -267,6 +276,24 @@ layoutChecks = do
     , assertEq "unboxed inline either"
         (SLInlineEither TStr 0 TStr 0 (MkSizeAlign 16 A8), True)
         (inlineEither.repr, inlineEither.needsRC)
+    , assertEq "1-byte niche Maybe (Fin 5)"
+        (SLScalarNiche 0 1 0 (TFin 5) W8 5, MkSizeAlign 1 A1, False)
+        (maybeFin5.repr, sumReprSizeAlign maybeFin5.repr, maybeFin5.needsRC)
+    , assertEq "1-byte nested Maybe (Maybe (Fin 5))"
+        (SLScalarNiche 0 1 0 (TSum 13) W8 6, MkSizeAlign 1 A1, False)
+        (maybeMaybeFin5.repr, sumReprSizeAlign maybeMaybeFin5.repr, maybeMaybeFin5.needsRC)
+    , assertEq "1-byte scalar Either (Fin 5) (Fin 10)"
+        (SLScalarEither (TFin 5) 0 5 (TFin 10) 0 W8 15, MkSizeAlign 1 A1, False)
+        (eitherFin5Fin10.repr, sumReprSizeAlign eitherFin5Fin10.repr, eitherFin5Fin10.needsRC)
+    , assertEq "1-byte bit-packed (Fin 4, Fin 8, Bool)"
+        (SLBitPacked [(0, TFin 4, 0, 2), (1, TFin 8, 2, 3), (2, TBool, 5, 1)] W8 6, MkSizeAlign 1 A1, False)
+        (packedTuple.repr, sumReprSizeAlign packedTuple.repr, packedTuple.needsRC)
+    , assertEq "1-byte niche Maybe (Fin 4, Fin 8, Bool)"
+        (SLScalarNiche 0 1 0 (TSum 16) W8 64, MkSizeAlign 1 A1, False)
+        (maybePackedTuple.repr, sumReprSizeAlign maybePackedTuple.repr, maybePackedTuple.needsRC)
+    , assertEq "2-byte inline option Maybe (Fin 256) (no spare niche in u8)"
+        (SLInlineOption 0 1 [(0, TInt W8 Unsigned)] (MkSizeAlign 2 A1), False)
+        (maybeFin256.repr, maybeFin256.needsRC)
     , assertEq "leading payload" (Niched,SLPtrNiche 0 5,16,0,16)
         (sumKind file,file.repr,ctorTotalBytes payload,ctorTotalBytes lastAtom,file.maxCellBytes)
     , assertEq "immediate bounds preserve constructor discriminants" (1,6,3)

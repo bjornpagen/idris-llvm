@@ -77,12 +77,24 @@ ptrFactsFor lays = ptrFactsForFuel (S (sumCount lays)) lays
 public export
 intRangeFor : LayoutTable -> Ty -> Maybe IntRange
 intRangeFor _    TChar      = Just (MkIntRange 32 0x110000)
+intRangeFor _    (TFin b)   =
+  let w  = finBoundWidth b
+      hi = cast b
+  in if hi > 0 && hi < pow2Width w then Just (MkIntRange (widthBits w) hi) else Nothing
 intRangeFor lays (TSum sid) = case findSum sid lays of
   Just si => case si.repr of
     SLPureEnum nc =>
       let bw  : Nat = enumBits nc
           lim : Nat = if bw == 8 then 256 else 65536
       in if nc > 0 && nc < lim then Just (MkIntRange bw (cast nc)) else Nothing
+    SLScalarNiche _ _ _ _ w hi =>
+      let totalHi = hi + 1
+      in if totalHi > 0 && totalHi < pow2Width w then Just (MkIntRange (widthBits w) totalHi) else Nothing
+    SLScalarEither _ _ _ _ _ w totalHi =>
+      if totalHi > 0 && totalHi < pow2Width w then Just (MkIntRange (widthBits w) totalHi) else Nothing
+    SLBitPacked _ w bits =>
+      let bw = widthBits w
+      in if bits > 0 && bits < bw then Just (MkIntRange bw (pow2Nat bits)) else Nothing
     _ => Nothing
   Nothing => Nothing
 intRangeFor _ _ = Nothing
@@ -705,6 +717,9 @@ atomConstant ctx si cl = do
     SLZeroWord => pure unitVal
     SLPureEnum nc => pure (mkConstInt (enumBits nc) (cast ctorId))
     SLNullPtrOption _ _ _ pty => pure (nullOptionVal pty)
+    SLScalarNiche _ _ _ _ nw hi => pure (mkConstInt (widthBits nw) hi)
+    SLScalarEither _ _ _ _ _ _ _ => failEmitVal ctx "scalar either used as atom"
+    SLBitPacked _ _ _ => failEmitVal ctx "bit-packed product used as atom"
     SLInlineOption _ _ _ _ => pure (mkConst (llvmTy mod.layouts (TSum sumId)) "zeroinitializer")
     SLInlineProd _ _ => failEmitVal ctx "inline product used as atom"
     SLInlineEither _ _ _ _ _ => failEmitVal ctx "inline either used as atom"

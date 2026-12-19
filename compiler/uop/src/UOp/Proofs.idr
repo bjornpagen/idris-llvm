@@ -248,6 +248,13 @@ castFacts (CTFPToUI {flt = AFF32})  = (Refl, Refl)
 castFacts (CTFPToUI {flt = AFF64})  = (Refl, Refl)
 castFacts (CTBitcast bc) = go bc
   where
+    goBitcastUIntFin : (w : Width) -> (b : Bits64) -> (0 _ : finBoundWidth b = w) ->
+                       CastFacts CastBitcast (TInt w Unsigned) (TFin b)
+    goBitcastUIntFin W8  b hw = rewrite hw in (Refl, Refl)
+    goBitcastUIntFin W16 b hw = rewrite hw in (Refl, Refl)
+    goBitcastUIntFin W32 b hw = rewrite hw in (Refl, Refl)
+    goBitcastUIntFin W64 b hw = rewrite hw in (Refl, Refl)
+
     go : {0 x, y : Ty} -> (c : CanBitcast x y) -> CastFacts CastBitcast x y
     go (BitcastIntSign {w}) = rewrite decEqRefl decEqWidth w in (Refl, Refl)
     go BitcastI64F64        = (Refl, Refl)
@@ -265,7 +272,10 @@ castFacts (CTBitcast bc) = go bc
     go BitcastI8Packed4     = (Refl, Refl)
     go BitcastPacked4I8     = (Refl, Refl)
     go BitcastCharU32       = (Refl, Refl)
+    go (BitcastFinUInt {b}) = rewrite decEqRefl decEqWidth (finBoundWidth b) in (Refl, Refl)
+    go (BitcastUIntFin {b}) = goBitcastUIntFin (finBoundWidth b) b Refl
 castFacts CTNumWiden = (Refl, Refl)
+castFacts CTFinWiden = (Refl, Refl)
 castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFF16} {ok}) =
   rewrite decideArithFloatJust fltA in rewrite boolTrueRestore (floatRank a < floatRank TF16) ok in rewrite floatImmediate fltA in (Refl, Refl)
 castFacts (CTNumWidenFloat {a} {fltA} {fltB = AFBF16} {ok}) =
@@ -470,9 +480,11 @@ aluTypingSound (ATBin (ABTFPow {flt}))         = decideBinFloatSound     AluFPow
 aluTypingSound (ATBin (ABTEqInt {w} {s}))      = decideIntCmpSound       AluEq     ABTEqInt  w s
 aluTypingSound (ATBin ABTEqBool)               = Refl
 aluTypingSound (ATBin ABTEqChar)               = Refl
+aluTypingSound (ATBin (ABTEqFin {b}))          = rewrite decEqRefl decEq b in Refl
 aluTypingSound (ATBin (ABTNeInt {w} {s}))      = decideIntCmpSound       AluNe     ABTNeInt  w s
 aluTypingSound (ATBin ABTNeBool)               = Refl
 aluTypingSound (ATBin ABTNeChar)               = Refl
+aluTypingSound (ATBin (ABTNeFin {b}))          = rewrite decEqRefl decEq b in Refl
 aluTypingSound (ATBin (ABTSLt {w}))            = decideSignedIntCmpSound AluSLt    Signed   ABTSLt w
 aluTypingSound (ATBin (ABTSLe {w}))            = decideSignedIntCmpSound AluSLe    Signed   ABTSLe w
 aluTypingSound (ATBin (ABTULt {w}))            = decideSignedIntCmpSound AluULt    Unsigned ABTULt w
@@ -574,9 +586,11 @@ aluResultIsPrimOrVec (ATBin b)     = binRes b
     binRes ABTEqInt                = Left PSBool
     binRes ABTEqBool               = Left PSBool
     binRes ABTEqChar               = Left PSBool
+    binRes ABTEqFin                = Left PSBool
     binRes ABTNeInt                = Left PSBool
     binRes ABTNeBool               = Left PSBool
     binRes ABTNeChar               = Left PSBool
+    binRes ABTNeFin                = Left PSBool
     binRes ABTSLt                  = Left PSBool
     binRes ABTSLe                  = Left PSBool
     binRes ABTULt                  = Left PSBool
@@ -1647,6 +1661,7 @@ SafeTy _                  _  TBF16           = ()
 SafeTy _                  _  TF8E4M3         = ()
 SafeTy _                  _  TF8E5M2         = ()
 SafeTy _                  _  (TPacked4 _)    = ()
+SafeTy _                  _  (TFin _)        = ()
 SafeTy _                  ok (TSum sid)      = elem sid ok = True
 SafeTy k                  ok (TProd xs)      = SafeFields k ok xs
 SafeTy k                  ok (TArray _ t)    = SafeTy k ok t
@@ -1735,6 +1750,7 @@ safeTyMono _                  _   TBF16           h = h
 safeTyMono _                  _   TF8E4M3         h = h
 safeTyMono _                  _   TF8E5M2         h = h
 safeTyMono _                  _   (TPacked4 _)    h = h
+safeTyMono _                  _   (TFin _)        h = h
 
 safeFieldsMono _ _   []        ()       = ()
 safeFieldsMono k sub (x :: xs) (hx, hxs) = (safeTyMono k sub x hx, safeFieldsMono k sub xs hxs)
@@ -1838,6 +1854,7 @@ inspectTyClosed k                  e visit _   TBF16           s0 s1 prf = inspe
 inspectTyClosed k                  e visit _   TF8E4M3         s0 s1 prf = inspectScalarClosed k e visit TF8E4M3      s0 s1 () Refl Refl (\_ => Refl) prf
 inspectTyClosed k                  e visit _   TF8E5M2         s0 s1 prf = inspectScalarClosed k e visit TF8E5M2      s0 s1 () Refl Refl (\_ => Refl) prf
 inspectTyClosed k                  e visit _   (TPacked4 pk)   s0 s1 prf = inspectScalarClosed k e visit (TPacked4 pk) s0 s1 () Refl Refl (\_ => Refl) prf
+inspectTyClosed k                  e visit _   (TFin b)        s0 s1 prf = inspectScalarClosed k e visit (TFin b)      s0 s1 () Refl Refl (\_ => Refl) prf
 
 inspectFieldsClosed _ _ _     _   []        s0 s0 Refl = ((), closedDeltaRefl)
 inspectFieldsClosed k e visit vOk (x :: xs) s0 s2 prf with (inspectTy k visit x s0) proof hx
@@ -2082,6 +2099,7 @@ inspectTySucceeds k                  _ visit _   TBF16           s0 _  _  = insp
 inspectTySucceeds k                  _ visit _   TF8E4M3         s0 _  _  = inspectScalarSucceeds k visit TF8E4M3      s0 Refl Refl (\_ => Refl)
 inspectTySucceeds k                  _ visit _   TF8E5M2         s0 _  _  = inspectScalarSucceeds k visit TF8E5M2      s0 Refl Refl (\_ => Refl)
 inspectTySucceeds k                  _ visit _   (TPacked4 pk)   s0 _  _  = inspectScalarSucceeds k visit (TPacked4 pk) s0 Refl Refl (\_ => Refl)
+inspectTySucceeds k                  _ visit _   (TFin b)        s0 _  _  = inspectScalarSucceeds k visit (TFin b)      s0 Refl Refl (\_ => Refl)
 
 inspectFieldsSucceeds _ _ _     _   []        s0 _  ()       = (s0 ** (Refl, subRefl))
 inspectFieldsSucceeds k e visit vOk (x :: xs) s0 le (sx, sxs) =

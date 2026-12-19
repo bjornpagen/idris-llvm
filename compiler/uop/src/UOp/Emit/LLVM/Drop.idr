@@ -178,6 +178,7 @@ mutual
   cmpTy (THolePtr a) (THolePtr b) = cmpTy a b
   cmpTy (TPacked4 a) (TPacked4 b) = compare (packed4Code a) (packed4Code b)
   cmpTy (TVec n1 a) (TVec n2 b) = thenCmp (compare n1 n2) (cmpTy a b)
+  cmpTy (TFin a) (TFin b) = compare a b
   cmpTy a b = compare (tyTag a) (tyTag b)
 
   cmpTyList : List Ty -> List Ty -> Ordering

@@ -110,6 +110,15 @@ ctorShellFull fc tm =
       fullC <- toFullNames cn
       shArgs <- traverse (\a => fromMaybe (Erased fc Placeholder) <$> ctorShellFull fc a) args
       pure (Just (foldl (\acc, a => App fc acc a) (Ref rfc (DataCon tag ar) fullC) shArgs))
+    (PrimVal pfc c, []) => pure (Just (PrimVal pfc c))
+    (Ref rfc Func fn, [PrimVal pfc c@(BI n)]) =>
+      if n >= 0 then do
+        fullF <- toFullNames fn
+        case knownRoot (dropAllNS fullF) of
+          Just KintegerToNat       => pure (Just (App fc (Ref rfc Func fullF) (PrimVal pfc c)))
+          Just Kprim__integerToNat => pure (Just (App fc (Ref rfc Func fullF) (PrimVal pfc c)))
+          _                        => pure Nothing
+      else pure Nothing
     _ => pure Nothing
 
 trimShell : FC -> Nat -> ClosedTerm -> ClosedTerm
@@ -118,6 +127,13 @@ trimShell fc (S d) tm =
   case unwindApp tm of
     (h@(Ref _ (DataCon _ _) _), args) =>
       foldl (\acc, a => App fc acc a) h (map (trimShell fc d) args)
+    (PrimVal pfc c, []) => PrimVal pfc c
+    (h@(Ref _ Func fn), [p@(PrimVal _ (BI n))]) =>
+      if n >= 0 then case knownRoot (dropAllNS fn) of
+        Just KintegerToNat       => App fc h p
+        Just Kprim__integerToNat => App fc h p
+        _                        => Erased fc Placeholder
+      else Erased fc Placeholder
     _ => Erased fc Placeholder
 
 normCodSpine : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core ClosedTerm

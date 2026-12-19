@@ -32,7 +32,7 @@ tableElement : CafSums -> Ty -> Bool
 tableElement sums (TSum sid) = case map (classifySum . snd) (lookupKey sid sums) of
   Just (SLPureEnum _) => True
   _ => False
-tableElement _ el = isPrimScalarTy el || el == TChar
+tableElement _ el = isPrimScalarTy el || el == TChar || case el of TFin _ => True; _ => False
 
 isPureCafRetTyST : CafSums -> Nat -> Bool -> Ty -> ST s Bool
 isPureCafRetTyST sumTbl bound readOnly rootTy = do
@@ -66,6 +66,7 @@ isPureCafRetTyST sumTbl bound readOnly rootTy = do
             TF32     => pure True
             TF64     => pure True
             TChar    => pure True
+            TFin _   => pure True
             TBig     => pure True
             TStr     => pure True
             TUnit    => pure True
