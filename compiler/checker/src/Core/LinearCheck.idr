@@ -406,6 +406,7 @@ mutual
            pure (PVTy fc c tyv, tyt, [])
 
   discharge : {vars : _} ->
+              {auto c : Ref Ctxt Defs} ->
               Defs -> Env Term vars ->
               FC -> (nm : Name) -> Binder (Term vars) -> Glued vars ->
               Term (nm :: vars) -> Glued (nm :: vars) -> Usage vars ->
@@ -693,8 +694,7 @@ mutual
            pure (tm, gty, aused ++ u)
   lcheckMeta rig env fc n idx (arg :: args) chk nty
       = do defs <- get Ctxt
-           let empty = clearDefs defs
-           ty <- quote empty env nty
+           ty <- quoteCleared defs env nty
            throw (GenericMsg fc ("Linearity checking failed on metavar "
                       ++ show !(toFullNames n) ++ " (" ++ show !(toFullNames ty)
                       ++ " not a function type)"))

@@ -13,44 +13,129 @@ import Core.Name.Naturals
 import Core.Normalise.Run
 import Core.Value
 
+import Libraries.Data.List.SizeOf
+
 %default covering
 
-export
-glueBack : {auto c : Ref Ctxt Defs} ->
-           {vars : _} ->
-           Defs -> Env Term vars -> NF vars -> Glued vars
-glueBack defs env nf
-    = MkGlue False
-             (do let empty = clearDefs defs
-                 quote empty env nf)
-             (const (pure nf))
+------------------------------------------------------------------------------
+-- First-order glued values (zero closure allocation)
+------------------------------------------------------------------------------
+
+||| A pair of a term and its normal form, represented as a closed first-order
+||| ADT so constructing a glued value allocates one flat cell with zero
+||| `Core` thunk closures and zero duplicated captures. The constructor itself
+||| carries whether it was built from a term (`isFromTerm`).
+public export
+data Glued : Scoped where
+  GlueTerm       : Env Term vars -> Term vars -> Glued vars
+  GlueTail       : {0 pref, tail : Scope} -> (0 same : pref ++ tail = vars) ->
+                   (shift : SizeOf pref) -> Env Term vars -> Term tail -> Glued vars
+  GlueClosed     : Env Term vars -> ClosedTerm -> Glued vars
+  GlueClosedWith : Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
+  GlueType       : FC -> Name -> Glued vars
+  GlueErased     : FC -> Glued vars
+  GlueNF         : Defs -> Env Term vars -> NF vars -> Glued vars
+  GlueClosure    : Defs -> Env Term vars -> Closure vars -> Glued vars
+
+useVarsClosed : {0 vs : Scope} -> List (Term vs) -> Term vs -> Term vs
+useVarsClosed [] sc = sc
+useVarsClosed (a :: as) (Bind bfc n (Pi loc q _ ty) sc)
+    = Bind bfc n (Let loc q a ty) (useVarsClosed (map weaken as) sc)
+useVarsClosed as (Bind bfc n (Let loc q v ty) sc)
+    = Bind bfc n (Let loc q v ty) (useVarsClosed (map weaken as) sc)
+useVarsClosed _ sc = sc
 
 export
-glueClosure : {auto c : Ref Ctxt Defs} ->
-              {vars : _} ->
+isFromTerm : Glued vars -> Bool
+isFromTerm (GlueNF {}) = False
+isFromTerm (GlueClosure {}) = False
+isFromTerm _ = True
+
+export
+getTerm : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (Term vars)
+getTerm (GlueTerm _ tm) = pure tm
+getTerm (GlueTail same shift _ tm) = pure (rewrite sym same in weakenNs shift tm)
+getTerm (GlueClosed _ tm) = pure (embed tm)
+getTerm (GlueClosedWith _ args tm) = pure (useVarsClosed args (embed tm))
+getTerm (GlueType loc u) = pure (TType loc u)
+getTerm (GlueErased loc) = pure (Erased loc Placeholder)
+getTerm (GlueNF defs env nf) = quoteCleared defs env nf
+getTerm (GlueClosure defs env clos) = quoteCleared defs env clos
+
+export
+getNF : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Glued vars -> Core (NF vars)
+getNF (GlueTerm env tm) = do defs <- get Ctxt; nf defs env tm
+getNF (GlueTail same shift env tm) = do defs <- get Ctxt; nfTail defs same shift env tm
+getNF (GlueClosed env tm) = do defs <- get Ctxt; nfClosed defs env tm
+getNF (GlueClosedWith env args tm) = do defs <- get Ctxt; nfClosedWith defs env args tm
+getNF (GlueType loc u) = pure (NType loc u)
+getNF (GlueErased loc) = pure (NErased loc Placeholder)
+getNF (GlueNF _ _ nf) = pure nf
+getNF (GlueClosure defs _ clos) = evalClosure defs clos
+
+export
+gnf : {0 vars : Scope} -> Env Term vars -> Term vars -> Glued vars
+gnf = GlueTerm
+
+||| A binder's unweakened term in a defining tail scope `tail` (`pref ++ tail = vars`),
+||| evaluated directly in `env` via `Outer.Tail` without copying its AST;
+||| `weakenNs` runs only if `getTerm` is forced.
+export
+gnfTail : {0 pref, tail, vars : Scope} ->
+          (0 same : pref ++ tail = vars) ->
+          (shift : SizeOf pref) ->
+          Env Term vars -> Term tail -> Glued vars
+gnfTail = GlueTail
+
+||| A glued closed term in an outer scope: `getNF` evaluates the closed term
+||| directly (`nfClosed`) and `embed` copies the AST only if `getTerm` is forced.
+export
+gnfClosed : {0 vars : Scope} -> Env Term vars -> ClosedTerm -> Glued vars
+gnfClosed = GlueClosed
+
+||| A glued closed type with leading `Pi` binders instantiated to `args`:
+||| `getNF` runs `nfClosedWith` without copying `tm`, and `embed` + `useVarsClosed`
+||| run only if `getTerm` is forced.
+export
+gnfClosedWith : {0 vars : Scope} ->
+                Env Term vars -> List (Term vars) -> ClosedTerm -> Glued vars
+gnfClosedWith env [] tm = GlueClosed env tm
+gnfClosedWith env args tm = GlueClosedWith env args tm
+
+export
+gType : FC -> Name -> Glued vars
+gType = GlueType
+
+export
+gErased : FC -> Glued vars
+gErased = GlueErased
+
+export
+glueBack : {0 vars : Scope} ->
+           Defs -> Env Term vars -> NF vars -> Glued vars
+glueBack = GlueNF
+
+export
+glueClosure : {0 vars : Scope} ->
               Defs -> Env Term vars -> Closure vars -> Glued vars
-glueClosure defs env clos
-    = MkGlue False
-             (do let empty = clearDefs defs
-                 quote empty env clos)
-             (const (evalClosure defs clos))
+glueClosure = GlueClosure
 
 export
 normalise : {auto c : Ref Ctxt Defs} ->
-            {free : _} ->
+            {0 free : Scope} ->
             Defs -> Env Term free -> Term free -> Core (Term free)
 normalise defs env tm = quote defs env !(nf defs env tm)
 
 export
 normaliseOpts : {auto c : Ref Ctxt Defs} ->
-                {free : _} ->
+                {0 free : Scope} ->
                 Evaluation -> Defs -> Env Term free -> Term free -> Core (Term free)
 normaliseOpts opts defs env tm
     = quote defs env !(nfOpts opts defs env tm)
 
 export
 normaliseHoles : {auto c : Ref Ctxt Defs} ->
-                 {free : _} ->
+                 {0 free : Scope} ->
                  Defs -> Env Term free -> Term free -> Core (Term free)
 normaliseHoles defs env tm
     = quote defs env !(nfOpts withHoles defs env tm)
@@ -60,7 +145,7 @@ normaliseHoles defs env tm
 ||| decides only a stored term's form.
 export
 tryNormaliseSizeLimit : {auto c : Ref Ctxt Defs} ->
-                     {free : _} ->
+                     {0 free : Scope} ->
                      Defs -> Nat ->
                      Env Term free -> Term free -> Core (Quoted free)
 tryNormaliseSizeLimit defs limit env tm
@@ -71,7 +156,7 @@ tryNormaliseSizeLimit defs limit env tm
 -- that size, return the original
 export
 normaliseSizeLimit : {auto c : Ref Ctxt Defs} ->
-                     {free : _} ->
+                     {0 free : Scope} ->
                      Defs -> Nat ->
                      Env Term free -> Term free -> Core (Term free)
 normaliseSizeLimit defs limit env tm
@@ -81,7 +166,7 @@ normaliseSizeLimit defs limit env tm
 
 export
 normaliseArgHoles : {auto c : Ref Ctxt Defs} ->
-                    {free : _} ->
+                    {0 free : Scope} ->
                     Defs -> Env Term free -> Term free -> Core (Term free)
 normaliseArgHoles defs env tm
     = quote defs env !(nfOpts withArgHoles defs env tm)
@@ -91,7 +176,7 @@ normaliseArgHoles defs env tm
 -- a big win
 export
 normaliseScope : {auto c : Ref Ctxt Defs} ->
-                 {free : _} ->
+                 {0 free : Scope} ->
                  Defs -> Env Term free -> Term free -> Core (Term free)
 normaliseScope defs env (Bind fc n b sc)
     = pure $ Bind fc n b !(normaliseScope defs (b :: env) sc)
@@ -129,14 +214,14 @@ etaContract tm = do
               pure tm'
         _ => pure tm
 
-getValArity : {auto c : Ref Ctxt Defs} -> {vars : _} -> Defs -> Env Term vars -> NF vars -> Core Nat
+getValArity : {auto c : Ref Ctxt Defs} -> {0 vars : Scope} -> Defs -> Env Term vars -> NF vars -> Core Nat
 getValArity defs env (NBind fc x (Pi {}) sc)
     = pure (S !(getValArity defs env !(applyScope defs sc (toClosure defaultOpts env (Erased fc Placeholder)))))
 getValArity defs env val = pure 0
 
 export
 getArity : {auto c : Ref Ctxt Defs} ->
-           {vars : _} ->
+           {0 vars : Scope} ->
            Defs -> Env Term vars -> Term vars -> Core Nat
 getArity defs env tm = getValArity defs env !(nf defs env tm)
 
@@ -221,11 +306,11 @@ logEnv s n msg env
                            show x) bs (binderType b)
              dumpEnv bs
 replace' : {auto c : Ref Ctxt Defs} ->
-           {vars : _} ->
+           {0 vars : Scope} ->
            Int -> Defs -> Env Term vars ->
            (lhs : NF vars) -> (parg : Term vars) -> (exp : NF vars) ->
            Core (Term vars)
-replace' {vars} tmpi defs env lhs parg tm
+replace' tmpi defs env lhs parg tm
     = if !(convert defs env lhs tm)
          then pure parg
          else repSub tm
@@ -244,7 +329,7 @@ replace' {vars} tmpi defs env lhs parg tm
       _ => replace' tmpi defs env lhs parg !(evalClosure defs c)
       where
         readBack : Core (Term vars)
-        readBack = quote (clearDefs defs) env !(evalClosure defs c)
+        readBack = quoteCleared defs env !(evalClosure defs c)
 
     repSub : NF vars -> Core (Term vars)
     repSub (NBind fc x b scfn)
@@ -254,8 +339,7 @@ replace' {vars} tmpi defs env lhs parg tm
                              !(applyScope defs scfn (toClosure defaultOpts env (Ref fc Bound x')))
              pure (Bind fc x b' (refsToLocals (Add x x' None) sc'))
     repSub (NApp fc hd [])
-        = do let empty = clearDefs defs
-             quote empty env (NApp fc hd [])
+        = quoteCleared defs env (NApp fc hd [])
     repSub (NApp fc hd args)
         = do args' <- traverse (traversePair repArg) args
              pure $ applyStackWithFC
@@ -263,15 +347,13 @@ replace' {vars} tmpi defs env lhs parg tm
                         args'
     repSub (NDCon fc n t a args)
         = do args' <- traverse (traversePair repArg) args
-             let empty = clearDefs defs
              pure $ applyStackWithFC
-                        !(quote empty env (NDCon fc n t a []))
+                        !(quoteCleared defs env (NDCon fc n t a []))
                         args'
     repSub (NTCon fc n a args)
         = do args' <- traverse (traversePair repArg) args
-             let empty = clearDefs defs
              pure $ applyStackWithFC
-                        !(quote empty env (NTCon fc n a []))
+                        !(quoteCleared defs env (NTCon fc n a []))
                         args'
     repSub (NAs fc s a p)
         = do a' <- repSub a
@@ -291,12 +373,11 @@ replace' {vars} tmpi defs env lhs parg tm
     repSub (NErased fc (Dotted t))
         = do t' <- repSub t
              pure (Erased fc (Dotted t'))
-    repSub tm = do let empty = clearDefs defs
-                   quote empty env tm
+    repSub tm = quoteCleared defs env tm
 
 export
 replace : {auto c : Ref Ctxt Defs} ->
-          {vars : _} ->
+          {0 vars : Scope} ->
           Defs -> Env Term vars ->
           (orig : NF vars) -> (new : Term vars) -> (tm : NF vars) ->
           Core (Term vars)
@@ -431,7 +512,7 @@ public export
 data LiteralSite = OnLeftHandSide | InTerm
 
 export
-normalisePrims : {auto c : Ref Ctxt Defs} -> {vs : _} ->
+normalisePrims : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} ->
                  -- where the literal is read
                  LiteralSite ->
                  -- view to check whether an argument is a constant
@@ -462,7 +543,7 @@ normalisePrims site viewConstant prims n args tm env
         let all = onLeftHandSide site
         defs <- get Ctxt
         let opts = if all then withAll else defaultOpts
-        v <- nfOpts ({ running := RunsAll SharedPrimitives } opts) defs env tm
+        v <- nfOpts ({ running := RunsSharedPrimitives } opts) defs env tm
         AsWritten <- pure (heldAs form v)
           | _ => pure Nothing
         tm' <- readBack all defs v
@@ -533,7 +614,7 @@ normalisePrims site viewConstant prims n args tm env
 ||| is one term, its count, whether its type was known where it was
 ||| written or learned after.
 export
-settleLiterals : {auto c : Ref Ctxt Defs} -> {vs : _} -> List Name -> Env Term vs -> Term vs -> Core (Term vs)
+settleLiterals : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> List Name -> Env Term vs -> Term vs -> Core (Term vs)
 settleLiterals prims env (Bind fc x b sc)
     = do b' <- traverse (settleLiterals prims env) b
          pure (Bind fc x b' !(settleLiterals prims (b' :: env) sc))

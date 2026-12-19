@@ -780,7 +780,7 @@ mutual
   -- written (`writtenOver`); a value, read back by `value`, then under them.
   covering
   closureUnder : (value : Closure free -> Core (Term free)) -> SizeOf around -> Closure free -> Core (Term (around ++ free))
-  closureUnder value sh (MkClosure {vars = vs} o _ locs _ tm) = writtenOver o value sh zero (mkSizeOf vs) locs tm
+  closureUnder value sh (MkClosure o _ locs _ tm) = writtenOver o value sh zero (LocalEnv.sizeOf locs) locs tm
   closureUnder value sh cl = weakenNs sh <$> value cl
 
   covering
@@ -813,8 +813,8 @@ mutual
 mutual
   ||| A closure every part of which the evaluator has not run, its own term
   ||| and every local it holds at every depth, runs only holes and what
-  ||| always reduces or computes a type (`writtenEvaluation`, whose running
-  ||| is never `RunsAll`), and
+  ||| always reduces or computes a type (`writtenEvaluation`, where `runsAll`
+  ||| is False), and
   ||| every part it already ran a value, held as it is, a local a walk read
   ||| among them: the one closure a read as written runs (`formOf`'s
   ||| `writtenArg`), so a written read is never handed a part that would

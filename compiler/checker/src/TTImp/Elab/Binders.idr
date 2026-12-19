@@ -46,7 +46,7 @@ heldType : {vars : _} ->
            Env Term vars -> Term vars -> Core (Term vars)
 heldType env ty
     = do defs <- get Ctxt
-         quote (clearDefs defs) env !(nfOpts withHoles defs env ty)
+         quoteCleared defs env !(nfOpts withHoles defs env ty)
 
 checkPiInfo : {vars : _} ->
               {auto c : Ref Ctxt Defs} ->
@@ -154,8 +154,7 @@ getTyNF env x@(Bind {}) = pure x
 getTyNF env x
     = do defs <- get Ctxt
          xnf <- nf defs env x
-         let empty = clearDefs defs
-         quote empty env xnf
+         quoteCleared defs env xnf
 
 export
 checkLambda : {vars : _} ->
@@ -226,7 +225,8 @@ checkLambda rig_in elabinfo nest env fc rigl info n argTy scope (Just expty_in)
                     pure (ctm, lamType)
               _ => inferLambda rig elabinfo nest env fc rigl info n argTy scope (Just expty_in)
 
-weakenExp : {x, vars : _} ->
+weakenExp : {auto c : Ref Ctxt Defs} ->
+            {x, vars : _} ->
             Env Term (x :: vars) ->
             Maybe (Glued vars) -> Core (Maybe (Glued (x :: vars)))
 weakenExp env Nothing = pure Nothing

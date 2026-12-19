@@ -19,41 +19,35 @@ module Core.Evaluation
 public export
 data Unfolding = ByVisibility | ForTypes | Unrestricted
 
-||| Which definitions an evaluation that only reduces runs beside those
-||| that always reduce: no other; or, over a fixed table, which decided it
-||| of each definition it holds (`Decoded.typeComputes`), every one whose
-||| type computes a type, so a type it reads names what a type's
-||| normalisation names and every value stays folded.
-public export
-data Reducing = NothingBeside | TypesBeside
-
-||| Which definitions an evaluation that does not run every one runs beside
-||| those that always reduce: those marked to be inlined for the totality
-||| check, or, only reducing, what its reducing admits (`Reducing`).
-public export
-data Inlining = InlinesForTotality | ReducesOnly Reducing
-
-||| Which holes' solutions an evaluation that does not run every definition
-||| unfolds: every hole's, or only those of holes at a relevant quantity.
-public export
-data HoleSolving = SolvesEveryHole | SolvesRelevantHoles
-
-||| Which primitives an evaluation that runs every definition computes:
-||| every one, or only those every backend computes alike, so that a
-||| literal's conversion means the same on every backend.
-public export
-data Primitives = AllPrimitives | SharedPrimitives
-
-||| Whether an evaluation runs every definition it unfolds, computing the
-||| primitives its choice names, or only those its inlining and its holes
-||| admit. Running only some, it unfolds no local's `let` and computes no
-||| primitive but `believe_me`. The totality check runs one over a
-||| definition's right-hand side, a term the program runs, to find the
-||| calls in it: a primitive's value is no call, and computed there it
+||| Whether an evaluation runs every definition it unfolds (computing every
+||| primitive, or only those every backend computes alike), or only those its
+||| inlining and hole solving admit. Running only some, it unfolds no local's
+||| `let` and computes no primitive but `believe_me`. The totality check runs
+||| one over a definition's right-hand side, a term the program runs, to find
+||| the calls in it: a primitive's value is no call, and computed there it
 ||| would be the host's that runs the checker, not the runtime's (Chez's
 ||| `ash` shifts by any count, and one of 2^62 places exhausts its memory).
+|||
+||| Flattened into an 8-constructor pure enum so `Evaluation` is an unmanaged
+||| inline product with zero heap allocation and zero RC traffic.
 public export
-data Running = RunsAll Primitives | RunsSome Inlining HoleSolving
+data Running
+  = RunsAllPrimitives
+  | RunsSharedPrimitives
+  | InlinesForTotalityEveryHole
+  | InlinesForTotalityRelevantHoles
+  | ReducesOnlyEveryHole
+  | ReducesOnlyRelevantHoles
+  | ReducesTypesEveryHole
+  | ReducesTypesRelevantHoles
+
+||| Whether an evaluation runs every definition it unfolds (and unfolds local
+||| `let` bindings).
+public export
+runsAll : Running -> Bool
+runsAll RunsAllPrimitives = True
+runsAll RunsSharedPrimitives = True
+runsAll _ = False
 
 ||| What an evaluation does with a `let` it meets (`Run.letHandling`): puts
 ||| its value in, at every use of its variable, running every definition;
@@ -83,8 +77,14 @@ record Evaluation where
 ||| admits.
 public export
 delayedRunning : Running -> Running
-delayedRunning (RunsAll _) = RunsSome (ReducesOnly NothingBeside) SolvesEveryHole
-delayedRunning (RunsSome i _) = RunsSome i SolvesEveryHole
+delayedRunning RunsAllPrimitives = ReducesOnlyEveryHole
+delayedRunning RunsSharedPrimitives = ReducesOnlyEveryHole
+delayedRunning InlinesForTotalityEveryHole = InlinesForTotalityEveryHole
+delayedRunning InlinesForTotalityRelevantHoles = InlinesForTotalityEveryHole
+delayedRunning ReducesOnlyEveryHole = ReducesOnlyEveryHole
+delayedRunning ReducesOnlyRelevantHoles = ReducesOnlyEveryHole
+delayedRunning ReducesTypesEveryHole = ReducesTypesEveryHole
+delayedRunning ReducesTypesRelevantHoles = ReducesTypesEveryHole
 
 ||| How a part read as written runs (`Idris.Host`'s written reads): as a
 ||| delay's parts do (`delayedRunning`), and, where the evaluation runs
@@ -94,8 +94,9 @@ delayedRunning (RunsSome i _) = RunsSome i SolvesEveryHole
 ||| written.
 public export
 writtenRunning : Running -> Running
-writtenRunning (RunsAll _) = RunsSome (ReducesOnly TypesBeside) SolvesEveryHole
-writtenRunning (RunsSome i h) = delayedRunning (RunsSome i h)
+writtenRunning RunsAllPrimitives = ReducesTypesEveryHole
+writtenRunning RunsSharedPrimitives = ReducesTypesEveryHole
+writtenRunning r = delayedRunning r
 
 ||| The four normalisers, by what each one's result is a normal form of.
 ||| None is a head normal form: each quotes under every binder and
@@ -119,7 +120,7 @@ data NormalForm
 ||| what a normaliser is stated to reduce is stated of them.
 public export
 evaluationOf : NormalForm -> Evaluation
-evaluationOf OfNormalise = MkEvaluation ByVisibility (RunsAll AllPrimitives) RemovesAs
-evaluationOf OfNormaliseTypes = MkEvaluation ForTypes (RunsAll AllPrimitives) RemovesAs
-evaluationOf OfNormaliseHoles = MkEvaluation ByVisibility (RunsSome (ReducesOnly NothingBeside) SolvesEveryHole) KeepsAs
-evaluationOf OfNormaliseAll = MkEvaluation Unrestricted (RunsAll AllPrimitives) RemovesAs
+evaluationOf OfNormalise = MkEvaluation ByVisibility RunsAllPrimitives RemovesAs
+evaluationOf OfNormaliseTypes = MkEvaluation ForTypes RunsAllPrimitives RemovesAs
+evaluationOf OfNormaliseHoles = MkEvaluation ByVisibility ReducesOnlyEveryHole KeepsAs
+evaluationOf OfNormaliseAll = MkEvaluation Unrestricted RunsAllPrimitives RemovesAs

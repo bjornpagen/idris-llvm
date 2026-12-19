@@ -79,7 +79,7 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
     action : Name -> Maybe Known -> List (Closure vars) -> Core (NF vars)
     action _ (Just KElabPure) [_, value] = do
       defs <- get Ctxt
-      evalClosure (clearDefs defs) value
+      evalClosureCleared defs value
     action _ (Just KElabMap) [_, _, fn, act] = do
       val <- run act
       defs <- get Ctxt
@@ -123,12 +123,12 @@ elabScript rig fc nest env (NDCon _ n _ _ args) = do
       e <- newRef EST (initEStateSub idx env Refl)
       (checked, _) <- runDelays (const True) $
           check rig (initElabInfo InExpr) nest env syntax (Just (glueBack defs env expected))
-      nf (clearDefs !(get Ctxt)) env checked
+      nfCleared !(get Ctxt) env checked
     action _ (Just KElabQuote) [_, tm] = do
       defs <- get Ctxt
       value <- evalClosure defs tm
       defs <- get Ctxt
-      raw <- unelabUniqueBinders env !(quote (clearDefs defs) env value)
+      raw <- unelabUniqueBinders env !(quoteCleared defs env value)
       result (map rawName raw)
     action op _ _ = throw (Unsupported fc (RefusedElab op))
 elabScript _ fc _ _ _ = throw (GenericMsg fc "Elaborator script did not reduce to an action")
@@ -155,5 +155,5 @@ checkRunElab rig info nest env fc script exp = do
   solveConstraints inTerm Normal
   act <- nfOpts withAll !(get Ctxt) env tm
   value <- elabScript rig fc nest env act
-  term <- quote (clearDefs !(get Ctxt)) env value
+  term <- quoteCleared !(get Ctxt) env value
   pure (term, gnf env expected)

@@ -30,13 +30,13 @@ withAll = evaluationOf OfNormaliseAll
 ||| always reduce, a `let` and an as pattern kept.
 export
 withArgHoles : Evaluation
-withArgHoles = MkEvaluation ByVisibility (RunsSome (ReducesOnly NothingBeside) SolvesRelevantHoles) KeepsAs
+withArgHoles = MkEvaluation ByVisibility ReducesOnlyRelevantHoles KeepsAs
 
 ||| As `withArgHoles`, and the definitions marked to be inlined for the
 ||| totality check.
 export
 tcOnly : Evaluation
-tcOnly = MkEvaluation ByVisibility (RunsSome InlinesForTotality SolvesRelevantHoles) KeepsAs
+tcOnly = MkEvaluation ByVisibility InlinesForTotalityRelevantHoles KeepsAs
 
 ||| What a term evaluated under a local environment is scoped over beyond
 ||| the local environment's variables: the whole outer environment (`Whole`),
@@ -110,7 +110,7 @@ mutual
 
   public export
   data Closure : Scoped where
-       MkClosure : {vars : _} -> {0 ext : Scope} ->
+       MkClosure : {0 vars : Scope} -> {0 ext : Scope} ->
                    (o : Outer free ext) ->
                    (opts : Evaluation) ->
                    LocalEnv free vars ->
@@ -154,7 +154,7 @@ mutual
   ||| and what a scope does is the evaluator's, stated once.
   public export
   data ScopeClosure : Scoped where
-       Evaluating : {x : Name} -> {vars : _} -> {0 ext : Scope} ->
+       Evaluating : {0 x : Name} -> {0 vars : Scope} -> {0 ext : Scope} ->
                     (o : Outer free ext) ->
                     (opts : Evaluation) ->
                     Env Term free -> LocalEnv free vars ->
@@ -163,7 +163,7 @@ mutual
        ||| The scope of a `let` the evaluation shares: the term evaluated with
        ||| the argument bound where the `let` bound it, shared with the
        ||| `let`'s value (`MkSharedClosure`).
-       Sharing : {x : Name} -> {vars : _} -> {0 ext : Scope} ->
+       Sharing : {0 x : Name} -> {0 vars : Scope} -> {0 ext : Scope} ->
                  (o : Outer free ext) ->
                  (opts : Evaluation) ->
                  Env Term free -> LocalEnv free vars -> (value : Closure free) ->
@@ -220,6 +220,11 @@ namespace LocalEnv
   empty : LocalEnv free Scope.empty
   empty = EmptyL
 
+  public export
+  sizeOf : LocalEnv free vs -> SizeOf vs
+  sizeOf EmptyL = zero
+  sizeOf (ConsL _ locs) = suc (sizeOf locs)
+
 ||| A constructor's field as a reader that takes values apart reads it
 ||| before evaluating it. The predecessor of a closed natural held as its
 ||| count (`MkNatClosure`) is a closed natural of the count one less, and
@@ -274,8 +279,8 @@ getLoc (NErased fc i) = fc
 getLoc (NType fc _) = fc
 
 export
-{free : _} -> Show (NHead free) where
-  show (NLocal _ idx p) = show (nameAt p) ++ "[" ++ show idx ++ "]"
+Show (NHead free) where
+  show (NLocal _ idx _) = "local[" ++ show idx ++ "]"
   show (NRef _ n) = show n
   show (NMeta n _ args) = "?" ++ show n ++ "_[" ++ show (length args) ++ " closures]"
 
@@ -317,7 +322,7 @@ HasNames (NF free) where
   resolved defs (NType fc n) = pure $ NType fc !(resolved defs n)
 
 export
-{free : _} -> Show (NF free) where
+Show (NF free) where
   show (NBind _ x (Lam _ c info ty) _)
     = "\\" ++ withPiInfo info (showCount c ++ show x ++ " : " ++ show ty) ++
       " => [closure]"

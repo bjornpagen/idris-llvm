@@ -969,9 +969,8 @@ checkValidHole base (idx, (fc, n))
                      let Just (MkConstraint fc l env x y) = lookup con (constraints ust)
                           | Nothing => pure ()
                      put UST ({ guesses := noGuesses, waits := UnionFind.empty } ust)
-                     let empty = clearDefs defs
-                     xnf <- quote empty env x
-                     ynf <- quote empty env y
+                     xnf <- quoteCleared defs env x
+                     ynf <- quoteCleared defs env y
                      throw (CantSolveEq fc (gamma defs) env xnf ynf)
               _ => do let ty = gdef.type
                       traverse_ checkRef !(traverse getFullName
@@ -1064,10 +1063,9 @@ dumpHole s n hole
                     do logString s.topic n $
                          "\t  " ++ show !(toFullNames !(quote defs env x))
                                 ++ " =?= " ++ show !(toFullNames !(quote defs env y))
-                       let empty = clearDefs defs
                        log s 5 $
-                         "\t    from " ++ show !(toFullNames !(quote empty env x))
-                            ++ " =?= " ++ show !(toFullNames !(quote empty env y))
+                         "\t    from " ++ show !(toFullNames !(quoteCleared defs env x))
+                            ++ " =?= " ++ show !(toFullNames !(quoteCleared defs env y))
                             ++ if lazy then "\n\t(lazy allowed)" else ""
 
 export
