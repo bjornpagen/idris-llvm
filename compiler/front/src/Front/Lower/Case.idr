@@ -320,25 +320,54 @@ mutual
                          _      => replicate (minus (length cargs) 1) VErased ++ [VRuntime scrutUid scrutTy]
             bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
               lowerTree cb fc leaf env' sc tgt b0
-          _ => case scrutTy of
-            TClosure _ => case !(lookupIONewtypeCon fullC) of
-              Just spec => do
-                vals <- case cargs of
-                  [] => pure []
-                  _  =>
-                    if length cargs == S spec.numParams
+          _ => do
+            mRec <- lookupReceiptCon fullC
+            case mRec of
+              Just rspec => do
+                nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+                let (headTy, tyArgs) = unwindApp nt
+                isMatchingTy <- case headTy of
+                  Ref _ (TyCon _) tn => pure (!(toFullNames tn) == rspec.tyConName && length tyArgs == rspec.numParams)
+                  _ => pure False
+                if isMatchingTy && !(condHoldsForTyArgs rspec.tokenCond tyArgs)
+                  then do
+                    let fullVals = map (\pos =>
+                          if pos == rspec.valIdx then VRuntime scrutUid scrutTy
+                          else if pos == rspec.tokIdx then VErased
+                          else case lookup pos rspec.paramBinds >>= flip getAt tyArgs of
+                                 Just t  => VStatic t
+                                 Nothing => VErased) [0 .. minus rspec.dconArity 1]
+                        vals = drop (minus rspec.dconArity (length cargs)) fullVals
+                    bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
+                      lowerTree cb fc leaf env' sc tgt b0
+                  else dispatchByTy
+              Nothing => case scrutTy of
+                TClosure _ => case !(lookupIONewtypeCon fullC) of
+                  Just spec => do
+                    nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
+                    let (headTy, tyArgs) = unwindApp nt
+                        safeTyArgs = if length tyArgs == spec.numParams then tyArgs else []
+                    okNewtype <- case spec.tokenCond of
+                      TokAlwaysUnit => pure True
+                      TokParamUnit _ _ => case headTy of
+                        Ref _ (TyCon _) tn =>
+                          if !(toFullNames tn) == spec.tyConName && length tyArgs == spec.numParams
+                            then condHoldsForTyArgs spec.tokenCond tyArgs
+                            else pure False
+                        _ => pure False
+                    if okNewtype
                       then do
-                        nt <- normaliseHead (substStaticEnv lenv scrutTyTerm)
-                        let tyArgs = snd (unwindApp nt)
-                            pVals = if length tyArgs == spec.numParams
-                                      then map VStatic tyArgs
-                                      else replicate spec.numParams VErased
-                        pure (pVals ++ [VRuntime scrutUid scrutTy])
-                      else pure (replicate (minus (length cargs) 1) VErased ++ [VRuntime scrutUid scrutTy])
-                bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
-                  lowerTree cb fc leaf env' sc tgt b0
-              Nothing => dispatchByTy
-            _ => dispatchByTy
+                        let fullVals = map (\pos =>
+                              if pos == spec.fieldIdx then VRuntime scrutUid scrutTy
+                              else case lookup pos spec.paramBinds >>= flip getAt safeTyArgs of
+                                     Just t  => VStatic t
+                                     Nothing => VErased) [0 .. spec.numParams]
+                            vals = drop (minus (S spec.numParams) (length cargs)) fullVals
+                        bindL (bindCaseVars fc (show fullC) cargs vals lenv) $ \env' =>
+                          lowerTree cb fc leaf env' sc tgt b0
+                      else dispatchByTy
+                  Nothing => dispatchByTy
+                _ => dispatchByTy
       _ => dispatchByTy
     where
       mDef : Maybe (CaseTree' t vars)
