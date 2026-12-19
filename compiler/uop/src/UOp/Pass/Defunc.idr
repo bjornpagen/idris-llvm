@@ -84,17 +84,14 @@ defunctionalizeModuleChecked input = runST (\s => do
     Just g <- packSourceST f | Nothing => pure (Left (InvalidBody f.fnName "unresolved source edge"))
     pure (Right g)) rows) | Left err => pure (Left err)
   let m = eliminateDeadParams ({ fns := packed } input.mod)
-  Right (originals, rows) <- collectPlan {s} m | Left err => pure (Left err)
-  ifST (null rows) (place ({ fns := originals } m) [] 0 0 0) $ do
-    let families = map fst rows
-        sites = concatMap (.sites) families
-        calls = foldl (\n, (_, count) => n + count) 0 rows
-        needed = mapMaybe (\(fam, count) => if count == 0 then Nothing else Just fam) rows
+  Right (originals, families, needed, calls) <- collectPlan {s} m | Left err => pure (Left err)
+  ifST (null families) (place ({ fns := originals } m) [] 0 0 0) $ do
+    let sites = concatMap (.sites) families
         layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
     table <- newSTTable (length families)
     forEachST families (\fam => insertST table fam.closId fam)
     Right lifted <- liftAll table sites originals | Left err => pure (Left err)
-    workers <- mapListST buildDispatcherST needed
+    workers <- mapListST buildClosureDispatcherST needed
     Just sums <- mapStrictST (closeSum (Dispatch table)) (m.sums ++ layouts)
       | _ => pure (Left (InvalidLayout "unbound family in constructor signature"))
     Right fs <- mapCheckedST (\f => do
