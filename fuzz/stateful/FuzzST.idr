@@ -563,7 +563,7 @@ execVecStep mut v mdl (VPush x) _ _ = do
   let oldLen = length mdl
   idx <- pushSTVec v x
   -- Planted mutant: when growing past initial cap 4, drops slot 0 copy
-  _ <- whenST (mut == VecDropResizeCopy && oldLen == 4) (writeSTVec v 0 999999)
+  _ <- whenST (mut == VecDropResizeCopy && oldLen == 4) (ignore (replaceSTVec v 0 999999))
   newLen <- lenSTVec v
   if idx /= oldLen || newLen /= S oldLen
     then pure (Left ("pushSTVec returned idx=" ++ show idx ++ " newLen=" ++ show newLen ++ " expected oldLen=" ++ show oldLen))
@@ -607,18 +607,18 @@ execVecStep _ v mdl (VWrite idx val) after _ =
   case idx of
     VLive fi => do
       let i = finToNat fi
-      _ <- writeSTVec v i val
+      old <- replaceSTVec v i val
       got <- readSTVec v i
-      if got == Just val
+      if old == listAt i mdl && got == Just val
         then pure (Right StepAccepted)
-        else pure (Left ("writeSTVec(" ++ show i ++ ") read back " ++ show got ++ ", expected Just " ++ show val))
+        else pure (Left ("replaceSTVec(" ++ show i ++ ") displaced " ++ show old ++ " and read back " ++ show got))
     VOobHigh extra => do
       let i = length mdl + extra
-      _ <- writeSTVec v i val
+      old <- replaceSTVec v i val
       xs <- toListSTVec v
-      if xs == after
+      if isNothing old && xs == after
         then pure (Right (StepRefused VOobHighRef))
-        else pure (Left ("OOB writeSTVec(" ++ show i ++ ") mutated vector: " ++ show xs))
+        else pure (Left ("OOB replaceSTVec(" ++ show i ++ ") returned " ++ show old ++ " with vector " ++ show xs))
     VOobNeg neg =>
       if neg < 0
         then pure (Right (StepRefused VOobNegRef))
@@ -631,7 +631,7 @@ execVecStep mut v mdl (VResize target fill) after _ = do
              then popVerifyLoop v (reverse (drop target mdl))
              else do
                _ <- pushFillLoop v (minus target cur) fill
-               _ <- whenST (mut == VecDropResizeCopy && cur <= 4 && target > 4) (writeSTVec v 0 999999)
+               _ <- whenST (mut == VecDropResizeCopy && cur <= 4 && target > 4) (ignore (replaceSTVec v 0 999999))
                pure (Right ())
   case res of
     Left e => pure (Left e)

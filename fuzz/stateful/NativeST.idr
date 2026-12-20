@@ -146,10 +146,10 @@ runVecCase seed0 steps = runST (\s => do
              let i = case mdl of
                        [] => arg
                        (_ :: rest) => if arg < 25 then modNatNZ arg (S (length rest)) ItIsSucc else S (length rest) + arg
-             _ <- writeSTVec v i val
+             old <- replaceSTVec v i val
              let mdl1 = if i < length mdl then listSet i val mdl else mdl
              got <- readSTVec v i
-             if got == listAt i mdl1
+             if old == listAt i mdl && got == listAt i mdl1
                then go sd2 left v mdl1
                else pure (Left "vec write mismatch")
            4 => do -- Clear (releases all live heap Strings)
