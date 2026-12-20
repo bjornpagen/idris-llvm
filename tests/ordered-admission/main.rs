@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: 0BSD
-// The actual shard crate owns admission, queues,
-// worker synchronization and shutdown. Its external dependencies below count
-// effects and supply deterministic failure inputs.
-extern crate idris_rt_shard;
+// External hooks count effects around the actual shard implementation.
+use idris_rt_shard as shard;
 
 use std::{
     cell::UnsafeCell,
@@ -202,6 +200,17 @@ fn main() {
     }, SeqCst);
     let mut slot = null_mut();
     match mode.as_str() {
+        "raw" => unsafe {
+            let zero = shard::Request::default();
+            for req in [null(), &zero] {
+                let mut report = shard::Admission::default();
+                assert!(shard::idris_rt_shard_domain(req, null(), &mut report, Some(worker)).is_null());
+                assert_eq!((report.refusal, report.admitted), (4, 0));
+            }
+            for n in [0, u32::MAX] { assert!(shard::idris_rt_shard_host_open(n).is_null()); }
+            counts();
+            return
+        }
         "owner" => {
             let add = |x| x + 7u64;
             println!("owner result={}", add(30));

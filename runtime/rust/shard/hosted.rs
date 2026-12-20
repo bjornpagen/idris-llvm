@@ -13,9 +13,15 @@ pub extern "C" fn idris_rt_shard_host_abi() -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
-    // Register the executing thread before its first claim. Opening the
-    // readiness driver itself remains conditional on a future being started.
+    // No VM thread can attach until the host receives the admitted domain.
+    let request = Request { workers, ..Request::default() };
+    let Ok((rt, _)) = admission::start(request, Hooks::default(), Launch::Hosted) else { return null_mut() };
+    // If the owner cannot attach, retire the unpublished domain and its lease.
     if unsafe { super::ordered::idris_rt_reactor_attach() } != 0 {
+        unsafe {
+            super::require(idris_rt_shard_host_stop(rt));
+            super::idris_rt_shard_shutdown(rt, None, null_mut());
+        }
         return null_mut();
     }
     if workers > 1 {
@@ -24,9 +30,7 @@ pub extern "C" fn idris_rt_shard_host_open(workers: u32) -> *mut Runtime {
         }
         unsafe { idris_rt_enter_multi() };
     }
-    let request = Request { workers, ..Request::default() };
-    admission::start(request, Hooks::default(), Launch::Hosted)
-        .map_or(null_mut(), |(rt, _)| rt)
+    rt
 }
 
 #[unsafe(no_mangle)]
@@ -66,8 +70,10 @@ pub unsafe extern "C" fn idris_rt_shard_host_attach(raw: *mut Runtime, id: u32) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_host_commit(raw: *mut Runtime) -> bool {
     let Some(rt) = (unsafe { raw.as_ref() }) else { return false };
-    matches!(rt.launch, Launch::Hosted) && rt.slot(0).here()
-        && (rt.count == 1 || rt.commit(rt.pool.0.lock()))
+    if !matches!(rt.launch, Launch::Hosted) || !rt.slot(0).here() { return false; }
+    let state = rt.pool.0.lock();
+    // The sole participant starts running at open, but stop still revokes it.
+    if rt.count == 1 { state.life == Life::Running } else { rt.commit(state) }
 }
 
 // Stop first, then wait for every Scheme thread to acknowledge exit under

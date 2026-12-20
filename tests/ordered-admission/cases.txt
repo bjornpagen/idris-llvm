@@ -1,4 +1,5 @@
 owner owner 0 0 0
+raw raw 0 0 0
 one physical 1 1 0
 two physical 2 2 1
 zero reject 0 0 0

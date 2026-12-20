@@ -49,7 +49,6 @@ impl Plan {
 
     fn discover(request: Request) -> Result<Self, Admission> {
         let mut report = Admission { requested: request.workers, ..Admission::default() };
-        let automatic = request.workers == 0;
         let physical = request.placement == 0;
         #[cfg(target_vendor = "apple")]
         {
@@ -71,18 +70,17 @@ impl Plan {
             };
             hardware.filter(|p| p.verified() && physical)
         };
-        let count = if automatic {
-            let available = report.available;
-            if request.auto_limit == 0 { available } else { available.min(request.auto_limit) }
-        } else {
-            request.workers
+        let count = match (request.workers, request.auto_limit) {
+            (0, 0) => report.available,
+            (0, limit) => report.available.min(limit),
+            (n, _) => n,
         };
         report.refusal = match request.placement {
             0 if count > report.physical => 2,
             0 if report.period_us != 0 && count > report.available => 3,
             0 | 1 if count < request.minimum.max(1) => 4,
             #[cfg(target_os = "linux")]
-            0 if !automatic && count > 1 && placement.is_none() => 5,
+            0 if request.workers != 0 && count > 1 && placement.is_none() => 5,
             0 | 1 => 0,
             _ => 1,
         };
@@ -134,6 +132,10 @@ pub extern "C" fn idris_rt_shard_physical_count() -> u32 {
 }
 
 pub(super) fn start(request: Request, hooks: Hooks, launch: Launch) -> Result<(*mut Runtime, Admission), Admission> {
+    // Only an embedding batch may delegate its width to host discovery.
+    if request.workers == 0 && !matches!(launch, Launch::Batch) {
+        return Err(Admission { refusal: 4, ..Admission::default() });
+    }
     let mut plan = Plan::discover(request)?;
     plan.report.refusal = 6;
     let rt = open(&mut plan, hooks, launch).ok_or(plan.report)?;
@@ -142,11 +144,13 @@ pub(super) fn start(request: Request, hooks: Hooks, launch: Launch) -> Result<(*
     Ok((rt, plan.report))
 }
 
-unsafe fn expose(request: *const Request, hooks: *const Hooks, report: *mut Admission, entry: Option<Start>) -> *mut Runtime {
-    let request = unsafe { request.as_ref() }.copied().unwrap_or_default();
-    let config = unsafe { hooks.as_ref() }.copied().unwrap_or_default();
-    let launch = entry.map_or(Launch::Batch, Launch::Native);
-    let (rt, response) = start(request, config, launch).unwrap_or_else(|a| (null_mut(), a));
+unsafe fn expose(request: *const Request, hooks: *const Hooks, report: *mut Admission, launch: Option<Launch>) -> *mut Runtime {
+    // A missing native entry must never select a batch.
+    let (rt, response) = match launch {
+        Some(mode) => start(unsafe { request.as_ref() }.copied().unwrap_or_default(),
+                            unsafe { hooks.as_ref() }.copied().unwrap_or_default(), mode),
+        None => Err(Admission { refusal: 11, ..Admission::default() }),
+    }.unwrap_or_else(|a| (null_mut(), a));
     if !report.is_null() {
         unsafe { report.write(response) };
     }
@@ -155,18 +159,12 @@ unsafe fn expose(request: *const Request, hooks: *const Hooks, report: *mut Admi
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_admit(request: *const Request, hooks: *const Hooks, report: *mut Admission) -> *mut Runtime {
-    unsafe { expose(request, hooks, report, None) }
+    unsafe { expose(request, hooks, report, Some(Launch::Batch)) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_domain(request: *const Request, hooks: *const Hooks, report: *mut Admission, entry: Option<Start>) -> *mut Runtime {
-    if entry.is_none() {
-        if !report.is_null() {
-            unsafe { report.write(Admission { refusal: 11, ..Admission::default() }) };
-        }
-        return null_mut();
-    }
-    unsafe { expose(request, hooks, report, entry) }
+    unsafe { expose(request, hooks, report, entry.map(Launch::Native)) }
 }
 
 // An embedding caller can dispatch from different threads. Its participation
@@ -174,5 +172,5 @@ pub unsafe extern "C" fn idris_rt_shard_domain(request: *const Request, hooks: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idris_rt_shard_open(workers: u32, hooks: *const Hooks) -> *mut Runtime {
     let request = Request { workers, placement: 1, ..Request::default() };
-    unsafe { expose(&request, hooks, null_mut(), None) }
+    unsafe { idris_rt_shard_admit(&request, hooks, null_mut()) }
 }
