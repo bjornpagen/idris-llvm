@@ -154,6 +154,7 @@ record ArrayProgram (0 imports : RustRegistry) where
   constructor Scheduled
   hardware : HwTarget
   body : VerifiedModule PhPostArrays imports
+  preRetained : Maybe (VerifiedModule PhPostArrays imports)
   closed : DefuncStats
   counts : InlineStats
   arrays : ArraysStats
@@ -167,24 +168,25 @@ export
 arrayTarget : ArrayProgram imports -> HwTarget
 arrayTarget p = p.hardware
 
-refineInline : PipelineOptions -> Nat -> StrMap () -> UIRModule -> InlineStats -> List OptNote ->
-               Either PipelineError (UIRModule, InlineStats, List OptNote)
-refineInline _ Z _ cur acc notes = Right (cur, acc, notes)
-refineInline opts (S rem) pinned cur acc notes = do
+refineInline : PipelineOptions -> Bool -> Nat -> StrMap () -> UIRModule -> InlineStats -> List OptNote -> Bool ->
+               Either PipelineError (UIRModule, InlineStats, List OptNote, Bool)
+refineInline _ _ Z _ cur acc notes copied = Right (cur, acc, notes, copied)
+refineInline opts allowRet (S rem) pinned cur acc notes copied = do
   demands <- mapLeft ErrDemand (discoverDemands cur)
   let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
   (p, sNotes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes opts.optNotes tenv demands)
   let ps = constructorStats p
   if ps.specsCreated == 0 && ps.dispatchesFused == 0
-    then Right (cur, acc, notes ++ sNotes)
+    then Right (cur, acc, notes ++ sNotes, copied)
     else do
-      let (inlined, stats, nextPinned, iNotes) = inlineModuleWithOpts opts.optNotes opts.profile p pinned
-      refineInline opts rem nextPinned inlined (combineInlineStats acc stats) (notes ++ sNotes ++ iNotes)
+      let (inlined, stats, nextPinned, iNotes, didCopy) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p pinned
+      refineInline opts allowRet rem nextPinned inlined (combineInlineStats acc stats) (notes ++ sNotes ++ iNotes) (copied || didCopy)
 
-realize : PipelineOptions -> (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
-realize opts imports ds (Planned target p _ sNotes0) = do
-  let (inlined0, stats0, pinned0, iNotes0) = inlineModuleWithOpts opts.optNotes opts.profile p smEmpty
-  (inlined, stats, notes) <- refineInline opts 4 pinned0 inlined0 stats0 (sNotes0 ++ iNotes0)
+realizePass : PipelineOptions -> (imports : RustRegistry) -> Bool -> HwTarget -> ConstructorPlan -> List OptNote ->
+              Either PipelineError (VerifiedModule PhPostArrays imports, InlineStats, ArraysStats, List OptNote, Bool)
+realizePass opts imports allowRet target p sNotes0 = do
+  let (inlined0, stats0, pinned0, iNotes0, copied0) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p smEmpty
+  (inlined, stats, notes, copied) <- refineInline opts allowRet 4 pinned0 inlined0 stats0 (sNotes0 ++ iNotes0) copied0
   linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
@@ -193,7 +195,15 @@ realize opts imports ds (Planned target p _ sNotes0) = do
   let (unboxed, _) = runSoAUnboxWithStats checked.mod
   let (arrays, counts) = runArraysPassWithStats target unboxed
   scheduled <- checkStage "arrays(PostArrays)" PhPostArrays imports arrays
-  Right (Scheduled target scheduled ds stats counts notes)
+  Right (scheduled, stats, counts, notes, copied)
+
+realize : PipelineOptions -> (imports : RustRegistry) -> DefuncStats -> PlannedProgram imports -> Either PipelineError (ArrayProgram imports)
+realize opts imports ds (Planned target p _ sNotes0) = do
+  (scheduled, stats, counts, notes, copied) <- realizePass opts imports True target p sNotes0
+  pre <- if copied && any hasUniqueSumParam (plannedConstructors p).fns
+    then map (\(m, _, _, _, _) => Just m) (realizePass ({ optNotes := OptNotesOff } opts) imports False target p [])
+    else Right Nothing
+  Right (Scheduled target scheduled pre ds stats counts notes)
 
 scheduleInput : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports ->
                 Either PipelineError (ArrayProgram imports)
@@ -206,9 +216,9 @@ prepareArrays : HwTarget -> (imports : RustRegistry) -> UIRModule -> Either Pipe
 prepareArrays target imports raw =
   checkStage "input(PreDefunc)" PhPreDefunc imports raw >>= scheduleInput defaultPipelineOptions target imports
 
-rewriteFunctions : OptNotesConfig -> (imports : RustRegistry) -> ArrayProgram imports ->
+rewriteFunctions : OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
                    Either PipelineError (VerifiedModule PhPostArrays imports, RewriteStats, Nat, StrWriterStats, List OptNote)
-rewriteFunctions noteCfg imports (Scheduled target input _ _ _ _) = do
+rewriteFunctions noteCfg target imports input = do
   let (simplified0, stats0) = rewriteModuleWithStats target input.mod
   let (splitMod, splitSt, splitNotes) = runScalarSplitWithNotes noteCfg simplified0
   let (simplified, stats) =
@@ -342,6 +352,7 @@ memoryProgram (Prepared _ _ plan _ _ _ _ _ _ _) = plan.program
 export
 data RewrittenProgram : (0 imports : RustRegistry) -> Type where
   Rewritten : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
+              Maybe (VerifiedModule PhPostArrays imports) ->
               DefuncStats -> InlineStats -> RewriteStats ->
               StrWriterStats -> ArraysStats -> List OptNote -> RewrittenProgram imports
 
@@ -358,17 +369,28 @@ export
 rewriteArraysWith : PipelineOptions -> (imports : RustRegistry) -> ArrayProgram imports ->
                     Either PipelineError (RewrittenProgram imports)
 rewriteArraysWith opts imports p = do
-  (rewritten, rs, n, sw, sNotes) <- rewriteFunctions opts.optNotes imports p
+  (rewritten, rs, n, sw, sNotes) <- rewriteFunctions opts.optNotes p.hardware imports p.body
+  pre <- traverse (\m => map (\(r, _, _, _, _) => r) (rewriteFunctions OptNotesOff p.hardware imports m)) p.preRetained
   let is1 = { cafsMemoized $= (+ n) } p.counts
-  Right (Rewritten p.hardware imports rewritten p.closed is1 rs sw p.arrays (p.notes ++ sNotes))
+  Right (Rewritten p.hardware imports rewritten pre p.closed is1 rs sw p.arrays (p.notes ++ sNotes))
 
 export
 rewriteArrays : (imports : RustRegistry) -> ArrayProgram imports -> Either PipelineError (RewrittenProgram imports)
 rewriteArrays = rewriteArraysWith defaultPipelineOptions
 
+-- Copying a retained body can fold away its Unique boundary before Perceus
+-- runs; check the pre-copy graph at the same uniqueness boundary first.
+verifyPreRetained : HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports -> Either PipelineError ()
+verifyPreRetained target imports arrays = do
+  let (layouts, _) = computeLayoutsWithNotes OptNotesOff arrays.mod target
+      (promoted, _) = runStaticPromotion (UOp.Pass.Rewrite.moduleTypeEnv arrays.mod) arrays
+      (owned, _) = runMemoryPassWithStats (observeCalls promoted) layouts
+  checkStage "pre-retained(PostMemory)" PhPostMemory imports owned >>= verifyPromises
+
 export
 lowerPreparedMemoryWith : PipelineOptions -> RewrittenProgram imports -> Either PipelineError (PreparedProgram imports)
-lowerPreparedMemoryWith opts (Rewritten target imports rewritten ds is1 rs sw as0 preNotes) = do
+lowerPreparedMemoryWith opts (Rewritten target imports rewritten pre ds is1 rs sw as0 preNotes) = do
+  traverse_ (verifyPreRetained target imports) pre
   (plan, promoted, mNotes) <- lowerMemory opts.optNotes target imports rewritten
   Right (Prepared target imports plan ds is1 rs sw as0 promoted (preNotes ++ mNotes))
 

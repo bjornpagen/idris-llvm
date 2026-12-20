@@ -1380,13 +1380,13 @@ indexSupply names links f = do
   decisions <- newSTNatMap height
   origin <- newSTNatMap {a = (RegionId,Nat)} cap
   defs <- definitionTableST f
-  released <- newSTNatMap {a = ((RegionId,Nat),Retirement)} cap
+  released <- newSTNatMap {a = List ((RegionId,Nat),Retirement)} cap
   exposures <- newSTNatMap {a = Copies} cap
   nested <- newSTNatMap {a = Exposure} cap
   children <- newSTNatMap height
   histories <- newSTNatMap height
-  paths <- newSTRef (the (SortedMap FieldKey (Maybe UOpId)) Data.SortedMap.empty)
-  retained <- newSTNatMap {a = (RegionId,Nat)} cap
+  paths <- newSTRef (the (SortedMap FieldKey Copies) Data.SortedMap.empty)
+  retained <- newSTNatMap {a = List (RegionId,Nat)} cap
   offers <- newSTNatMap {a = Offers} cap
   copies <- newSTNatMap {a = Exposure} cap
   next <- newSTRef (S fn.result)
@@ -1453,6 +1453,15 @@ indexSupply names links f = do
         pure $ case history a path of
           Earlier _ => True
           Unavailable => False
+      findDom : (a -> RegionId) -> RegionId -> List a -> ST s (Maybe a)
+      findDom at r xs = go Nothing xs
+        where
+          go : Maybe a -> List a -> ST s (Maybe a)
+          go acc [] = pure acc
+          go acc (x :: rest) =
+            ifST !(dominates (at x) r)
+              (case acc of Nothing => go (Just x) rest; Just _ => pure Nothing)
+              (go acc rest)
       before : (RegionId,Nat) -> (RegionId,Nat) -> ST s Bool
       before (a,i) (b,j) =
         ifST (a == b) (pure (i < j)) (dominates a b)
@@ -1473,15 +1482,14 @@ indexSupply names links f = do
         observed <- fieldTag parent v sid
         KnownField _ <- pure (identify observed c) | MissingField => pure False
         table <- readSTRef paths
-        Just (Just _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
+        Just (RetainedPaths _) <- pure (Data.SortedMap.lookup (parent,c,i) table) | _ => pure False
         Just seen <- lookupNatMap exposures v
           | Nothing => ifST (isNil rest) (pure False) (detach atUse after owner rest)
-        Just copy <- lookupNatMap retained v | Nothing => pure False
-        Just (retire,_) <- lookupNatMap released owner | Nothing => pure False
+        Just copy <- findDom fst atUse !(lookupNatMapOr retained v []) | Nothing => pure False
+        Just (retire,_) <- findDom (fst . fst) atUse !(lookupNatMapOr released owner []) | Nothing => pure False
         let False = (case seen of Escaped => True; _ => False) | True => pure False
         True <- maybe (pure True) (\pos => before pos copy) after | False => pure False
         True <- before copy retire | False => pure False
-        True <- dominates (fst retire) atUse | False => pure False
         detach atUse (Just retire) v rest
       intact : RegionId -> Nat -> UOpId -> RegionId -> ST s ()
       intact r dst root home = do
@@ -1498,9 +1506,8 @@ indexSupply names links f = do
         pure ({ beforeCut $= ((path,dst) ::) } g)
       projected : RegionId -> Nat -> UOpId -> Offers -> ST s Offers
       projected r dst p g = do
-        Just ((from,_),reset) <- lookupNatMap released p | _ => pending r dst p g
+        Just ((from,_),reset) <- findDom (fst . fst) r !(lookupNatMapOr released p []) | Nothing => pending r dst p g
         True <- dominates f.root from | False => pending r dst p g
-        True <- dominates from r | False => pending r dst p g
         case reset of
           ResetCell => do
             path <- siteOf r p
@@ -1568,11 +1575,7 @@ indexSupply names links f = do
     let add = \k => insertNatMap origin n.nodeId (n.home,k)
     case (n.instr,n.src) of
       (InstCall name, _) => whenJustST (smLookup name names) (add . (.result))
-      (InstField t c i, [parent]) => do
-        old <- readSTRef paths
-        let key = (parent,c,i)
-        let val = if isJust (Data.SortedMap.lookup key old) then Nothing else Just n.nodeId
-        writeSTRef paths (Data.SortedMap.insert key val old)
+      (InstField _ _ _, [_]) => pure ()
       _ => do
         k <- readSTRef next
         let new = extra k n
@@ -1582,6 +1585,14 @@ indexSupply names links f = do
           unlessST (isNil (aliases n)) (refuse k n.nodeId (Selection (aliases n)))
   -- Foreign borrowers and retaining writes can keep a copy.
   forEachST f.nodes $ \n => do
+    case (n.ty, n.instr, n.src) of
+      (TSum _, InstField _ c i, [parent]) => do
+        edges <- ancestry f.nodes parent []
+        site <- siteOf n.home (sourceOf parent edges)
+        modifySTRef paths (\old =>
+          let key = (parent,c,i) in
+          maybe old (\v => Data.SortedMap.insert key v old) (retainAt site (Data.SortedMap.lookup key old)))
+      _ => pure ()
     case n.instr of
       InstCon t c (OpenFields _ _) => writeSTRef links.sealedInputs False
       InstCon t c _ => recordFields t c 0 n.src
@@ -1618,9 +1629,9 @@ indexSupply names links f = do
           let TSum sid = defTy subject | _ => pure ()
           let Just (_, size) = lookupKey sid links.variants | Nothing => pure ()
           indexArms decisions u size arms d
-        (InstDup,[u]) => insertNatMap retained u (r.rgnId,i)
-        (InstDrop DropFull,[u]) => insertNatMap released u ((r.rgnId,i),ReturnedCell)
-        (InstReset _,u :: _) => insertNatMap released u ((r.rgnId,i),ResetCell)
+        (InstDup,[u]) => consNatMap retained u (r.rgnId,i)
+        (InstDrop DropFull,[u]) => consNatMap released u ((r.rgnId,i),ReturnedCell)
+        (InstReset _,u :: _) => consNatMap released u ((r.rgnId,i),ResetCell)
         _ => pure ()
       whenJustST (fieldsOf n) $ \(t,c,xs) => do
         Just (_,k) <- lookupNatMap origin id | Nothing => pure ()

@@ -96,8 +96,10 @@ record STInlineEnv (0 s : Type) where
   callCountTbl  : STTable s Nat
   infoTbl       : STTable s FnInlineInfo
   statsRef      : STRef s InlineStats
-  optNotes      : OptNoteLog s
-  profile       : ProfileHints
+  optNotes       : OptNoteLog s
+  profile        : ProfileHints
+  allowRetained  : Bool
+  copiedRetained : STRef s Bool
 
 public export
 conservativeDce : FnGraph -> FnGraph
@@ -164,10 +166,10 @@ indexFnsST nFns fs = do
   pure (fnsTbl, fnByName)
 
 public export
-buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> UIRModule -> ConstructorRows ->
+buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> Bool -> UIRModule -> ConstructorRows ->
                             InlineStats -> Nat -> List Nat -> List Nat ->
                             ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvWithOptsST noteCfg prof mod sumTbl initial originals roots priorRetained = do
+buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roots priorRetained = do
   let nFns = length mod.fns
   (fnsTbl, fnByName) <- indexFnsST nFns mod.fns
   infoTbl  <- newSTTable nFns
@@ -176,8 +178,9 @@ buildInitialEnvWithOptsST noteCfg prof mod sumTbl initial originals roots priorR
   retained <- newSTBitSet nFns
   statsRef <- newSTRef initial
   noteLog  <- newOptNoteLog noteCfg
+  copiedRet <- newSTRef False
   let env = MkSTInlineEnv mod.entryName mod.sums sumTbl fnsTbl nFns fnByName fixed
-                          retained ccTbl infoTbl statsRef noteLog prof
+                          retained ccTbl infoTbl statsRef noteLog prof allowRet copiedRet
   -- A specialized worker can disconnect its entire original call chain.
   -- Count edges and build the SCC graph from the same traversal, so those
   -- retired callers never keep a live helper artificially multi-use.
@@ -206,7 +209,7 @@ buildInitialEnvWithOptsST noteCfg prof mod sumTbl initial originals roots priorR
 public export
 buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat -> List Nat ->
                     ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST = buildInitialEnvWithOptsST OptNotesOff emptyProfileHints
+buildInitialEnvST = buildInitialEnvWithOptsST OptNotesOff emptyProfileHints True
 
 export
 callInputs : SwitchInput -> List UOpId -> (Nat, Maybe UOpId)

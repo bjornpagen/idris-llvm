@@ -167,108 +167,6 @@ unpackResult env owner scope caller cal site = do
         _ => False
   pure (not (null uses) && all projection uses)
 
--- A tail copy of a retained helper preserves every uniqueness promise when
--- no non-root region introduces a Unique sum parameter and every root Unique
--- sum parameter is either already bound to a Unique sum parameter of `caller`
--- or cannot acquire a known constructor tag or propagate a promise in `cal`
--- (multi-constructor sum used only in a non-newtype fresh constructor that
--- flows solely to `InstReturn`, or at a Unique sum parameter of a retained,
--- non-identity, non-leaf-inlinable direct callee).
-preservesUniqueParamsST : STInlineEnv s -> FnGraph -> FnGraph -> UOpNode -> ST s Bool
-preservesUniqueParamsST env caller cal site =
-  if not (all (\r => r.rgnId == cal.root || not (any uniqueSumArg r.args)) cal.regions)
-    then pure False
-    else case (fastRootRegion caller, fastRootRegion cal) of
-      (Just cRoot, Just calRoot) => checkArgs cRoot.args calRoot.args site.src
-      _ => pure False
-  where
-    callerUnique : List BlockArg -> UOpId -> Bool
-    callerUnique cArgs arg = any (\a => a.argId == arg && uniqueSumArg a) cArgs
-
-    allUniquePositions : UOpId -> List (Ty, OwnershipMode) -> List UOpId -> Bool
-    allUniquePositions _ [] [] = True
-    allUniquePositions p ((TSum _, Unique) :: ps) (_ :: xs) = allUniquePositions p ps xs
-    allUniquePositions p (_ :: ps) (x :: xs) = x /= p && allUniquePositions p ps xs
-    allUniquePositions _ _ _ = False
-
-    isZeroUnitTy : Ty -> Bool
-    isZeroUnitTy TUnit = True
-    isZeroUnitTy (TSum zsid) =
-      case fieldsAt env.sumTbl zsid 0 of
-        Just [] => isNothing (fieldsAt env.sumTbl zsid 1)
-        _ => False
-    isZeroUnitTy _ = False
-
-    hasTwoNonZeroFields : List Ty -> Bool
-    hasTwoNonZeroFields fs =
-      case filter (not . isZeroUnitTy) fs of
-        (_ :: _ :: _) => True
-        _ => False
-
-    notNewtypeWrapper : Nat -> Bool
-    notNewtypeWrapper csid =
-      isJust (fieldsAt env.sumTbl csid 1)
-        || maybe False hasTwoNonZeroFields (fieldsAt env.sumTbl csid 0)
-
-    returnedFreshCon : Nat -> UOpId -> List UOpNode -> Bool
-    returnedFreshCon Z _ _ = False
-    returnedFreshCon (S _) _ [] = True
-    returnedFreshCon (S fuel) u (nd :: rest) =
-      if not (elem u nd.src) then returnedFreshCon (S fuel) u rest
-      else case nd.instr of
-        InstReturn => returnedFreshCon (S fuel) u rest
-        InstCon csid _ FreshCell =>
-          notNewtypeWrapper csid
-            && returnedFreshCon fuel nd.nodeId cal.nodes
-            && returnedFreshCon (S fuel) u rest
-        _ => False
-
-    fixedBoundary : FnInlineInfo -> Bool
-    fixedBoundary tInfo =
-      not tInfo.isLeafTiny1Rgn
-        && not tInfo.isLeafTinySwitch
-        && not tInfo.isTinyLam1Rgn
-        && not tInfo.isTinyDelay
-        && isNothing tInfo.product
-
-    safeUseST : UOpId -> UOpNode -> ST s Bool
-    safeUseST p n =
-      if not (elem p n.src) then pure True
-      else case n.instr of
-        InstCon csid _ FreshCell =>
-          pure (notNewtypeWrapper csid
-                && returnedFreshCon (S (length cal.nodes)) n.nodeId cal.nodes)
-        InstCall nm     => calleeTakesUnique nm
-        InstTailCall nm => calleeTakesUnique nm
-        _               => pure False
-      where
-        calleeTakesUnique : String -> ST s Bool
-        calleeTakesUnique nm = case smLookup nm env.fnByName of
-          Nothing => pure False
-          Just i => do
-            True <- testBitST env.retained i | False => pure False
-            Just target <- lookupST env.fnsTbl i | Nothing => pure False
-            False <- pure (isUniqueIdentityFn target) | True => pure False
-            isFixed <- testBitST env.fixed i
-            okBoundary <- ifST isFixed (pure True) (do
-              Just tInfo <- lookupST env.infoTbl i | Nothing => pure False
-              pure (fixedBoundary tInfo))
-            pure (okBoundary && allUniquePositions p target.params n.src)
-
-    opaqueInCalST : Nat -> UOpId -> ST s Bool
-    opaqueInCalST sid p =
-      if isJust (fieldsAt env.sumTbl sid 1)
-        then allListST (safeUseST p) cal.nodes
-        else pure False
-
-    checkArgs : List BlockArg -> List BlockArg -> List UOpId -> ST s Bool
-    checkArgs _ [] [] = pure True
-    checkArgs cArgs (MkBlockArg p (TSum sid) Unique :: ps) (arg :: args) = do
-      ok <- if callerUnique cArgs arg then pure True else opaqueInCalST sid p
-      if ok then checkArgs cArgs ps args else pure False
-    checkArgs cArgs (_ :: ps) (_ :: args) = checkArgs cArgs ps args
-    checkArgs _ _ _ = pure False
-
 -- Only an unshared complete body may retire its original function. A
 -- proof root still pays for its original body even with a single caller.
 -- Keep giant multi-arm dispatchers from absorbing non-tiny single-use tail
@@ -276,7 +174,8 @@ preservesUniqueParamsST env caller cal site =
 -- large arms inflates frames, drags non-cyclic callees into cyclic SCCs,
 -- and triggers superlinear backend codegen.
 wholeBody : ProfileHints -> String -> FnInlineInfo -> FnGraph -> Nat -> Nat -> Nat -> Bool -> Bool -> Bool -> Maybe Expansion
-wholeBody prof callerNm info cal callerNodes callerRgns count tail retained uniqueOk =
+wholeBody prof callerNm info cal callerNodes callerRgns count tail retained allowRetained =
+  if retained && not allowRetained then Nothing else
   let hotCaller = fnHotness prof callerNm == HotHint
       callerFits = (callerNodes <= 256 && callerRgns <= 16)
                    || (hotCaller && callerNodes <= 384 && callerRgns <= 32) in
@@ -284,7 +183,7 @@ wholeBody prof callerNm info cal callerNodes callerRgns count tail retained uniq
     let calSmall = length cal.nodes <= 48 && length cal.regions <= 4
         single = not retained && count == 1 && not info.hasSingleUseBlock && (calSmall || callerFits)
         safeRetainedCopy = retained && callerFits && length cal.nodes <= 48 && length cal.regions <= 8
-                           && uniqueOk && (info.isTrivialTail || info.isTinyCaseSwitch) in
+                           && (info.isTrivialTail || info.isTinyCaseSwitch) in
     if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
        || (not retained && (info.isTrivialTail || info.isTinyCaseSwitch))
        || safeRetainedCopy
@@ -402,14 +301,14 @@ explainInlineDecline info count tail retained =
 -- hot caller -> callee edge, allow inlining a copy (`Body False`) of a clean
 -- moderate-sized callee even across joins or multiple call sites. Never retires
 -- a retained function, never bypasses `hasSingleUseBlock` or `hasBlockOp`, and
--- never bypasses `preservesUniqueParamsST` for a callee with Unique sum params.
-hotProfileChoice : ProfileHints -> String -> FnGraph -> FnInlineInfo -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
-hotProfileChoice prof callerNm cal info callerNodes callerRgns tail uniqueOk =
+-- only copies a retained callee when the pre-inline boundary will also be checked.
+hotProfileChoice : ProfileHints -> String -> FnGraph -> FnInlineInfo -> Nat -> Nat -> Bool -> Bool -> Bool -> Maybe Expansion
+hotProfileChoice prof callerNm cal info callerNodes callerRgns tail retained allowRetained =
   if isHotCallEdge prof callerNm cal.fnName
      && callerNodes <= 384 && callerRgns <= 24
      && not info.hasSingleUseBlock && not info.hasBlockOp
      && info.hasExitVal && info.rgnCount <= 20 && info.nodeCount <= 128
-     && (not (hasUniqueSumParam cal) || (tail && uniqueOk))
+     && (not retained || (allowRetained && tail))
     then Just (Body False)
     else Nothing
 
@@ -435,13 +334,8 @@ visit env owner sweep arm u = do
   cRgns  <- readSTRef sweep.curRgns
   (mChoice, hotBoosted) <- case arm of
     Just _ => map (\x => (x, False)) (peel env sweep.scope key cal info n arm)
-    Nothing => do
-      uniqueOk <- ifST (tail && retained
-                        && (info.isTrivialTail || info.isTinyCaseSwitch
-                            || isHotCallEdge env.profile caller.fnName cal.fnName))
-                    (preservesUniqueParamsST env caller cal n)
-                    (pure False)
-      case wholeBody env.profile caller.fnName info cal cNodes cRgns count tail retained uniqueOk of
+    Nothing =>
+      case wholeBody env.profile caller.fnName info cal cNodes cRgns count tail retained env.allowRetained of
         Just w => pure (Just w, False)
         Nothing => do
           cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
@@ -462,7 +356,7 @@ visit env owner sweep arm u = do
             (do peeled <- peel env sweep.scope key cal info n Nothing
                 case peeled of
                   Just p => pure (Just p, False)
-                  Nothing => case hotProfileChoice env.profile caller.fnName cal info cNodes cRgns tail uniqueOk of
+                  Nothing => case hotProfileChoice env.profile caller.fnName cal info cNodes cRgns tail retained env.allowRetained of
                     Just hp => pure (Just hp, True)
                     Nothing => pure (Nothing, False))
   Just choice <- pure mChoice
@@ -484,6 +378,8 @@ visit env owner sweep arm u = do
       | Nothing =>
           emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName) (OptDeclined DeclInlineSpliceFailed)
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
+    whenST (retained && case choice of Body _ => True; Arm _ _ _ => False)
+      (writeSTRef env.copiedRetained True)
     retireOrDecST env ci retire (additions edit)
     -- Once the cycle closes, do not copy the same switch into its
     -- non-recursive entry. Its call count and graph remain authoritative.
@@ -740,9 +636,9 @@ runInlinePeelST env components = do
 
 ||| A constructor plan is required even for a module with no eligible sites.
 export
-inlineModuleWithOpts : OptNotesConfig -> ProfileHints -> ConstructorPlan -> StrMap () ->
-                       (UIRModule, InlineStats, StrMap (), List OptNote)
-inlineModuleWithOpts noteCfg prof plan pinned = runST (\s => do
+inlineModuleWithOpts : OptNotesConfig -> ProfileHints -> Bool -> ConstructorPlan -> StrMap () ->
+                       (UIRModule, InlineStats, StrMap (), List OptNote, Bool)
+inlineModuleWithOpts noteCfg prof allowRet plan pinned = runST (\s => do
   let mod0 = plannedConstructors plan
       sumTbl = plannedRows plan
   initFnsVec <- newSTVec {s} (length mod0.fns)
@@ -762,7 +658,7 @@ inlineModuleWithOpts noteCfg prof plan pinned = runST (\s => do
       extraRetained _ [] acc = acc
       extraRetained i (f :: fs) acc =
         extraRetained (S i) fs (if isJust (smLookup f.fnName pinned) then i :: acc else acc)
-  (env, components) <- buildInitialEnvWithOptsST noteCfg prof ({ fns := initFns } mod0) sumTbl
+  (env, components) <- buildInitialEnvWithOptsST noteCfg prof allowRet ({ fns := initFns } mod0) sumTbl
                ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan)
                (fixedFunctions plan) (extraRetained 0 initFns [])
   nextPinnedRef <- newSTRef pinned
@@ -782,12 +678,13 @@ inlineModuleWithOpts noteCfg prof plan pinned = runST (\s => do
   st0      <- readSTRef env.statsRef
   nextPinned <- readSTRef nextPinnedRef
   notes    <- readOptNotesST env.optNotes
-  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0, nextPinned, notes))
+  copied   <- readSTRef env.copiedRetained
+  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0, nextPinned, notes, copied))
 
 export
 inlineModuleRetained : ConstructorPlan -> StrMap () -> (UIRModule, InlineStats, StrMap ())
 inlineModuleRetained plan pinned =
-  let (m, st, np, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints plan pinned
+  let (m, st, np, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan pinned
   in (m, st, np)
 
 export
