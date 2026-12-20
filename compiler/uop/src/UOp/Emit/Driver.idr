@@ -234,6 +234,8 @@ record CompileCli where
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
+  optNotes       : OptNotesTarget
+  profilePath    : Maybe String
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
@@ -287,6 +289,8 @@ record RawCli where
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
+  optNotes       : OptNotesTarget
+  profilePath    : Maybe String
   optimize       : Bool
   enableLto      : Bool
   ltoCache       : LtoCachePolicy
@@ -298,7 +302,7 @@ record RawCli where
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
-  CguAuto AdmittedShards False False False True True LtoCacheDefault False Nothing [] []
+  CguAuto AdmittedShards False False False OptNotesNone Nothing True True LtoCacheDefault False Nothing [] []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -338,6 +342,9 @@ usageText =
   ++ "  --time-trace=<path.json>      Write Chrome/Perfetto/Tracy JSON phase trace\n"
   ++ "  --stats                       Print target, CGU, layout, and stack-size stats\n"
   ++ "  --dump-layout                 Print DMP pointer-first and niche ADT layouts\n"
+  ++ "  --opt-notes[=<path>]          Emit structured optimization notes (stderr or file)\n"
+  ++ "  --opt-notes-filter=<substr>   Filter optimization notes by function name substring\n"
+  ++ "  --profile <path>              Load untrusted sampling profile hints for inlining/LLVM\n"
   ++ "  --print-cpu-flags             Print target clang CPU flags and exit\n"
   ++ "  --print-target-triple         Print target LLVM triple and exit\n"
   ++ "  --print-link-flags            Print target ThinLTO+lld linker flags and exit\n"
@@ -378,8 +385,8 @@ parseCli args = go args emptyRawCli
                         BackendCpu => r.placement
                         _          => SingleShard
           cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy placement
-                    r.checkedRuntime r.showStats r.dumpLayout r.optimize r.enableLto r.ltoCache
-                    r.debugInfo r.timeTrace r.rustPackages r.hostPackages
+                    r.checkedRuntime r.showStats r.dumpLayout r.optNotes r.profilePath
+                    r.optimize r.enableLto r.ltoCache r.debugInfo r.timeTrace r.rustPackages r.hostPackages
           inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
                   _ => Left "checking and interface queries do not write output files"
@@ -419,6 +426,16 @@ parseCli args = go args emptyRawCli
       Just kind => Right ({output := OutputKind kind} r)
       Nothing => Left ("unknown emit kind: " ++ name)
 
+    optFilter : OptNotesTarget -> Maybe String
+    optFilter OptNotesNone       = Nothing
+    optFilter (OptNotesStderr f) = f
+    optFilter (OptNotesFile _ f) = f
+
+    setOptFilter : String -> OptNotesTarget -> OptNotesTarget
+    setOptFilter pat OptNotesNone       = OptNotesStderr (Just pat)
+    setOptFilter pat (OptNotesStderr _) = OptNotesStderr (Just pat)
+    setOptFilter pat (OptNotesFile p _) = OptNotesFile p (Just pat)
+
     go : List String -> RawCli -> Either String CliAction
     go [] r = finish r
     go ("--help" :: _) r = Right (ActQuery QueryHelp r.targetSpec)
@@ -454,6 +471,13 @@ parseCli args = go args emptyRawCli
                                                else go rest ({ timeTrace := Just p } r)
     go ("--time-trace" :: []) _            = Left "missing argument after --time-trace"
     go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
+    go ("--opt-notes" :: rest) r           = go rest ({ optNotes := OptNotesStderr (optFilter r.optNotes) } r)
+    go ("--opt-notes-filter" :: p :: rest) r = go rest ({ optNotes := setOptFilter p r.optNotes } r)
+    go ("--opt-notes-filter" :: []) _      = Left "missing argument after --opt-notes-filter"
+    go ("--profile" :: p :: rest) r        = if trim p == ""
+                                               then Left "empty path after --profile"
+                                               else go rest ({ profilePath := Just p } r)
+    go ("--profile" :: []) _               = Left "missing argument after --profile"
     go ("--no-opt" :: rest) r              = go rest ({ optimize := False } r)
     go ("--no-lto" :: rest) r              = go rest ({ enableLto := False } r)
     go ("--no-lto-cache" :: rest) r        = go rest ({ ltoCache := LtoCacheDisabled } r)
@@ -506,10 +530,23 @@ parseCli args = go args emptyRawCli
                               if trim path == ""
                                 then Left "empty path for --time-trace="
                                 else go rest ({ timeTrace := Just path } r)
-                            Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-                              else case r.inputPath of
-                                     Nothing => go rest ({ inputPath := Just arg } r)
-                                     Just _  => Left "multiple input files specified"
+                            Nothing =>
+                              case stripPrefixStr "--opt-notes=" arg of
+                                Just p => if trim p == ""
+                                            then Left "empty path for --opt-notes="
+                                            else go rest ({ optNotes := OptNotesFile p (optFilter r.optNotes) } r)
+                                Nothing =>
+                                  case stripPrefixStr "--opt-notes-filter=" arg of
+                                    Just pat => go rest ({ optNotes := setOptFilter pat r.optNotes } r)
+                                    Nothing =>
+                                      case stripPrefixStr "--profile=" arg of
+                                        Just p => if trim p == ""
+                                                    then Left "empty path for --profile="
+                                                    else go rest ({ profilePath := Just p } r)
+                                        Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
+                                          else case r.inputPath of
+                                                 Nothing => go rest ({ inputPath := Just arg } r)
+                                                 Just _  => Left "multiple input files specified"
 
 -- 3. Pure Stack-Size Parsers & Compile-Time Acyclic Stack-Depth Verification
 

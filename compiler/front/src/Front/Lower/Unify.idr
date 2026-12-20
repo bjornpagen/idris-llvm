@@ -345,6 +345,14 @@ public export
 collectCtorStaticBinds : ClosedTerm -> ClosedTerm -> List (Nat, ClosedTerm)
 collectCtorStaticBinds ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => matchSt d retPat scrutTy)
   where
+    -- Only matching injective heads let us project a static binder.
+    -- A stuck type family application gives no evidence about its arguments.
+    sameConstructor : {0 bs : Scope} -> Term bs -> ClosedTerm -> Bool
+    sameConstructor (App _ f _) (App _ g _) = sameConstructor f g
+    sameConstructor (Ref _ (TyCon _) x) (Ref _ (TyCon _) y) = x == y
+    sameConstructor (Ref _ (DataCon tx _) x) (Ref _ (DataCon ty _) y) = tx == ty && x == y
+    sameConstructor _ _ = False
+
     matchSt : {0 bs : Scope} -> Nat -> Term bs -> ClosedTerm -> List (Nat, ClosedTerm)
     matchSt k (As _ _ _ p1) t2                 = matchSt k p1 t2
     matchSt k t1 (As _ _ _ p2)                 = matchSt k t1 p2
@@ -353,7 +361,8 @@ collectCtorStaticBinds ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
     matchSt _ _ (Erased _ _)                   = []
     matchSt k (Local _ _ dbIdx _) t2           = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
     matchSt k (TDelayed _ r a) (TDelayed _ s b) = if r == s then matchSt k a b else []
-    matchSt k (App _ f1 a1) (App _ f2 a2)      = matchSt k f1 f2 ++ matchSt k a1 a2
+    matchSt k (App _ f1 a1) (App _ f2 a2)      =
+      if sameConstructor f1 f2 then matchSt k f1 f2 ++ matchSt k a1 a2 else []
     matchSt _ _ _                              = []
 
 ||| Reverse constructor-extraction refinement: outer runtime variable `rtIdx`

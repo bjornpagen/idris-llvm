@@ -116,10 +116,6 @@ emitTotalShift ctx a places left isSigned = do
   sh <- emitBinOp ctx (if left then "shl" else if isSigned then "ashr" else "lshr") a masked
   emitSelect ctx huge bigVal sh
 
-pow2Nat : Nat -> Integer
-pow2Nat Z = 1
-pow2Nat (S k) = 2 * pow2Nat k
-
 emitEuclid : EmitCtx s -> LlvmVal -> LlvmVal -> Bool -> ST s LlvmVal
 emitEuclid ctx a bVal isMod = do
   let bw = fromMaybe 64 (llvmIntBits a.ty)
@@ -153,6 +149,7 @@ emitConst ctx nd = case nd.instr of
       _       => pure unitVal
     CF64 bits     => pure (emitFloatConst nd.ty bits)
     CChar c       => pure (ci32 (cast (ord c)))
+    CFin b v      => pure (mkConstInt (widthBits (finBoundWidth b)) (cast v))
     CBig n        => emitBigIntConst ctx.mod n
     CStr s        => internStrConstant ctx.mod s
     CAtom sid cid => emitAtomConstant ctx sid cid
@@ -498,6 +495,11 @@ findInlineSlotPos _ _ [] = Nothing
 findInlineSlotPos target pos ((li, _) :: rest) =
   if li == target then Just pos else findInlineSlotPos target (S pos) rest
 
+findBitSlot : Nat -> List (Nat, Ty, Nat, Nat) -> Maybe (Nat, Nat)
+findBitSlot _ [] = Nothing
+findBitSlot target ((li, _, off, fbw) :: rest) =
+  if li == target then Just (off, fbw) else findBitSlot target rest
+
 public export emitField : EmitCtx s -> UOpNode -> LlvmVal -> ST s LlvmVal
 emitField ctx nd cell = case nd.instr of
   InstField sid cid fidx => do
@@ -506,6 +508,30 @@ emitField ctx nd cell = case nd.instr of
       Just si => case si.repr of
         SLNullPtrOption _ payCid pIdx _ =>
           if cid == payCid && fidx == pIdx then pure cell else pure unitVal
+        SLScalarNiche _ payCid pIdx _ _ _ =>
+          if cid == payCid && fidx == pIdx
+            then emitCastInst ctx "trunc" cell (llvmTy ctx.mod.layouts nd.ty)
+            else pure unitVal
+        SLScalarEither _ idx0 hi0 _ idx1 pw _ =>
+          if cid == 0 && fidx == idx0 then
+            emitCastInst ctx "trunc" cell (llvmTy ctx.mod.layouts nd.ty)
+          else if cid == 1 && fidx == idx1 then do
+            unshifted <- emitBinOpFlags ctx "sub" "nuw" cell (mkConstInt (widthBits pw) hi0)
+            emitCastInst ctx "trunc" unshifted (llvmTy ctx.mod.layouts nd.ty)
+          else pure unitVal
+        SLBitPacked slots pw _ =>
+          case findBitSlot fidx slots of
+            Just (off, fbw) => do
+              let bw    = widthBits pw
+                  dstTy = llvmTy ctx.mod.layouts nd.ty
+              shifted <- if off == 0 then pure cell
+                         else emitBinOp ctx "lshr" cell (mkConstInt bw (cast off))
+              let needMask = off + fbw < bw && not (fbw == 1 && dstTy == lI1)
+              masked  <- if needMask
+                           then emitBinOp ctx "and" shifted (mkConstInt bw (pow2Nat fbw - 1))
+                           else pure shifted
+              emitCastInst ctx "trunc" masked dstTy
+            Nothing => pure unitVal
         SLInlineProd slots _ =>
           case findInlineSlotPos fidx 0 slots of
             Just pos => emitExtractValue ctx cell pos (llvmTy ctx.mod.layouts nd.ty)
@@ -541,10 +567,17 @@ emitTag fc nd cell = do
           SLZeroWord => pure (ci32 0)
           SLSingle => pure (ci32 0)
           SLInlineProd _ _ => pure (ci32 0)
+          SLBitPacked _ _ _ => pure (ci32 0)
           SLPureEnum _ => emitCastInst ctx "zext" cell lI32
           SLNullPtrOption atomCid payCid _ pty => do
             isNil <- emitICmp ctx "eq" cell (nullOptionVal pty)
             emitSelect ctx isNil (ci32 atomCid) (ci32 payCid)
+          SLScalarNiche atomCid payCid _ _ nw hi => do
+            isAtom <- emitICmp ctx "eq" cell (mkConstInt (widthBits nw) hi)
+            emitSelect ctx isAtom (ci32 atomCid) (ci32 payCid)
+          SLScalarEither _ _ hi0 _ _ pw _ => do
+            isRight <- emitICmp ctx "uge" cell (mkConstInt (widthBits pw) hi0)
+            emitCastInst ctx "zext" isRight lI32
           SLInlineOption atomCid payCid _ _ => do
             tag8 <- emitExtractValue ctx cell 0 lI8
             ifST (atomCid == 0 && payCid == 1)

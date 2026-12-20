@@ -8,6 +8,7 @@ module UOp.Pass.Suspension
 import Data.List
 import Data.Maybe
 import Linear.ST
+import UOp.DisplayName
 import UOp.Arena
 import UOp.Bits
 import UOp.ExtSym
@@ -78,7 +79,7 @@ replace reg edit n = do
       let sid = family.sid
       cid <- map (2 +) (lenSTVec family.sites)
       Just depth <- regionDepthST edit.limit edit.regions edit.root r | _ => pure Nothing
-      let name = "__idris_suspend_" ++ show edit.source ++ "_" ++ show u
+      let name = suspensionPrefix ++ show edit.source ++ "_" ++ show u
       _ <- pushSTVec family.sites (MkLambdaSite edit.source sid depth cid u r name (map argSpec body.args))
       v <- readSTRef edit.fresh
       writeSTRef edit.fresh (S v)

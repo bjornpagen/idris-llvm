@@ -39,6 +39,7 @@ scalar : Ty -> Bool
 scalar (TInt _ _) = True
 scalar TBool = True
 scalar TChar = True
+scalar (TFin _) = True
 scalar TF64 = True
 scalar _ = False
 

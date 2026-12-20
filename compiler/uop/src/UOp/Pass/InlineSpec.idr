@@ -20,6 +20,7 @@ import UOp.Pass.InlineFuse
 import UOp.Pass.InlineGraph
 import UOp.Pass.InlineScore
 import UOp.Pass.Layout
+import UOp.Pass.OptNotes
 import UOp.Types
 
 %hide Prelude.(>>)
@@ -136,6 +137,7 @@ record Planner (0 s : Type) where
   workers : STVec s FnGraph
   nextId : STRef s Nat
   stats : STRef s InlineStats
+  optNotes : OptNoteLog s
   error : STRef s (Maybe String)
 
 -- Only specialize a consumer when cloning cannot trigger exponential code
@@ -257,24 +259,31 @@ fieldAllowed _ Unique _ = False
 
 -- Only a freshly produced, unshared cell can surrender its ownership.
 -- The atom case has no fields, so aliases cannot hide a child owner.
-openValue : Planner s -> Slot -> UOpNode -> Nat -> ST s Argument
-openValue st slot n uses = do
+openValue : Planner s -> String -> Slot -> UOpNode -> Nat -> ST s Argument
+openValue st callerNm slot n uses = do
   let intact = Pass n.nodeId
       sid = slot.sumId
   Just (s, c) <- pure (matchConOrAtom n) | Nothing => pure intact
   Just ts <- pure (fieldsAt st.sums sid c) | Nothing => pure intact
-  True <- pure (not (isStaticCell n) && sid == s && n.ty == TSum sid &&
-                length n.src == length ts && (uses == 1 || null ts) && all (fieldAllowed st slot.mode) ts)
-    | False => pure intact
-  ok <- allListST (observesParts st slot c n.src) slot.forwards
-  pure $ if ok then Open (FieldsOf sid c ts) n.src else intact
+  ifST (isStaticCell n || sid /= s || n.ty /= TSum sid || length n.src /= length ts) (pure intact) $
+    ifST (not (uses == 1 || null ts))
+      (do emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined DeclClosMultiUseVal)
+          pure intact) $
+    ifST (not (all (fieldAllowed st slot.mode) ts))
+      (do emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined DeclClosFieldNotAllowed)
+          pure intact) $ do
+      ok <- allListST (observesParts st slot c n.src) slot.forwards
+      ifST ok
+        (pure (Open (FieldsOf sid c ts) n.src))
+        (do emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjNode n.nodeId) (OptDeclined DeclClosMultiHopForward)
+            pure intact)
 
-argument : Planner s -> CallScope s -> (Maybe Slot, UOpId) -> ST s Argument
-argument _ _ (Nothing, u) = pure (Pass u)
-argument st scope (Just slot, u) = do
+argument : Planner s -> String -> CallScope s -> (Maybe Slot, UOpId) -> ST s Argument
+argument _ _ _ (Nothing, u) = pure (Pass u)
+argument st callerNm scope (Just slot, u) = do
   Just n <- lookupST scope.nodes u | Nothing => pure (Pass u)
   uses <- readIdTableOr scope.uses u 0
-  openValue st slot n uses
+  openValue st callerNm slot n uses
 
 -- The worker set grows monotonically. A hit shares a complete ABI and
 -- never appends an entry or reprocesses its body.
@@ -348,9 +357,9 @@ producerExits st slot f =
     exit : CallScope s -> UOpNode -> ST s (Maybe ConstructorExit)
     exit scope ret = do
       a@(Open _ _) <- (case (ret.instr, ret.src) of
-        (InstReturn, [v]) => argument st scope (Just slot, v)
+        (InstReturn, [v]) => argument st f.fnName scope (Just slot, v)
         _ => case tailResult st ret of
-          Just box => openValue st slot box 1
+          Just box => openValue st f.fnName slot box 1
           Nothing => pure (Pass ret.nodeId)) | _ => pure Nothing
       pure (Just (Yields ret.nodeId a))
 
@@ -416,12 +425,13 @@ fused st cal site args tr = do
 -- Consume only the adjacent, single-use producers in the original region.
 -- Each transfer removes one statement. Generated code is never scanned
 -- for more sites and identical suffixes share the same continuation.
-visit : Planner s -> CallScope s -> CallEdits s -> UOpNode -> Consumer -> List UOpId -> ST s ()
-visit st scope edits site cal previous = do
+visit : Planner s -> String -> CallScope s -> CallEdits s -> UOpNode -> Consumer -> List UOpId -> ST s ()
+visit st callerNm scope edits site cal previous = do
   whenST (length site.src == length cal.slots) (do
-    args <- mapListST (argument st scope) (zip cal.slots site.src)
+    args <- mapListST (argument st callerNm scope) (zip cal.slots site.src)
     let direct = whenST (any (isJust . shape) args) (do
            Just w <- request st cal args | Nothing => pure ()
+           emitOptNoteST st.optNotes PassClosureSpec callerNm (SubjCallee cal.body.fnName) (OptApplied AppClosureSpecialized)
            replaceCall edits (callWorker site w args))
     case previous of
       [] => direct
@@ -430,7 +440,7 @@ visit st scope edits site cal previous = do
         Just (fresh, next) <- fused st cal site args tr | Nothing => direct
         setBitST edits.removed p
         replaceCall edits fresh
-        whenJustST next (\c => visit st scope edits fresh c rest))
+        whenJustST next (\c => visit st callerNm scope edits fresh c rest))
 
 planBody : Planner s -> FnGraph -> ST s FnGraph
 planBody st f =
@@ -441,12 +451,12 @@ planBody st f =
       visitCalls scope f (\site, rest => do
         False <- testBitST edits.removed site.nodeId | True => pure ()
         Just cal <- consumerAt st site | Nothing => pure ()
-        visit st scope edits site cal rest)
+        visit st f.fnName scope edits site cal rest)
       map (maybe f conservativeDce) (editedCalls edits f))
 
 export
-planConstructorDemands : TypeEnv -> Demands -> Either String ConstructorPlan
-planConstructorDemands tenv demands = runST (\s => do
+planConstructorDemandsWithNotes : OptNotesConfig -> TypeEnv -> Demands -> Either String (ConstructorPlan, List OptNote)
+planConstructorDemandsWithNotes noteCfg tenv demands = runST (\s => do
   let m = demandProgram demands
       (n, originals, fixed) = inventory 0 smEmpty [] m.fns
       sums = constructorRows m.sums
@@ -458,13 +468,15 @@ planConstructorDemands tenv demands = runST (\s => do
   workers <- newSTVec n
   next <- newSTRef startId
   stats <- newSTRef emptyInlineStats
+  noteLog <- newOptNoteLog noteCfg
   err <- newSTRef (the (Maybe String) Nothing)
-  let st = Search tenv demands sums originals consumers heads selected routes workers next stats err
+  let st = Search tenv demands sums originals consumers heads selected routes workers next stats noteLog err
   bodies <- mapListST (planBody st) m.fns
   Nothing <- readSTRef err | Just msg => pure (Left msg)
   additions <- toListSTVec workers
   counts <- readSTRef stats
-  pure (Right (Planned ({ fns := bodies ++ additions } m) sums counts n fixed)))
+  notes <- readOptNotesST noteLog
+  pure (Right (Planned ({ fns := bodies ++ additions } m) sums counts n fixed, notes)))
   where
     inventory : Nat -> StrMap (Nat, FnGraph) -> List Nat -> List FnGraph ->
                 (Nat, StrMap (Nat, FnGraph), List Nat)
@@ -482,3 +494,7 @@ planConstructorDemands tenv demands = runST (\s => do
                      Nothing => acc
                    else acc
       in nextWorkerId fs acc'
+
+export
+planConstructorDemands : TypeEnv -> Demands -> Either String ConstructorPlan
+planConstructorDemands tenv demands = map Builtin.fst (planConstructorDemandsWithNotes OptNotesOff tenv demands)

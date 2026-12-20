@@ -48,6 +48,7 @@ mutual
     where
       compareSame : Ty -> Ty -> Ordering
       compareSame (TInt w1 s1)   (TInt w2 s2)   = case compareWidth w1 w2 of EQ => compareSign s1 s2; o => o
+      compareSame (TFin a)       (TFin b)       = compare a b
       compareSame (TSum x)       (TSum y)       = compare x y
       compareSame (TProd xs)     (TProd ys)     = compareTyList xs ys
       compareSame (TArray r1 x)  (TArray r2 y)  = case compare r1 r2 of EQ => compareTy x y; o => o

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Bjorn Pagen
 #include "MetalSession.h"
 #include "Plan.h"
+#include "ArrayPlan.h"
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -56,7 +57,7 @@ void printCallMetrics(std::string_view label, const CallMetrics& m) {
             << " (peak=" << toMiB(m.phys_footprint_peak_bytes) << " MiB)\n";
 }
 
-bool readFileBytes(const std::filesystem::path& path,
+bool readFileBytes(const std::filesystem::path& path, uint64_t expected,
                    std::vector<uint8_t>& out, std::string& err) {
   std::ifstream ifs(path, std::ios::binary | std::ios::ate);
   if (!ifs) {
@@ -64,8 +65,8 @@ bool readFileBytes(const std::filesystem::path& path,
     return false;
   }
   const std::streamoff sz = ifs.tellg();
-  if (sz < 0) {
-    err = "cannot determine size of file: " + path.string();
+  if (sz < 0 || static_cast<uint64_t>(sz) != expected) {
+    err = "expected a " + std::to_string(expected) + "-byte payload at " + path.string();
     return false;
   }
   ifs.seekg(0, std::ios::beg);
@@ -92,12 +93,18 @@ bool writeFileBytes(const std::filesystem::path& path,
       return false;
     }
   }
+  ofs.close();
+  if (!ofs) {
+    err = "failed closing output file: " + path.string();
+    return false;
+  }
   return true;
 }
 
 void printUsage(const char* prog) {
   std::cerr
       << "Usage:\n"
+      << "  " << prog << " --array <plan.json> --output SLOT=FILE [--output SLOT=FILE]... [--calls N] [--prepare]\n"
       << "  " << prog
       << " --plan <plan.tsv> [--extent NAME=VAL]... [--weight ID=FILE]...\n"
       << "     [--input ID=FILE]... [--output ID=FILE]... [--calls N] [--prepare]\n"
@@ -112,6 +119,7 @@ int run(int argc, char** argv) {
   }
 
   std::optional<std::filesystem::path> plan_path;
+  std::optional<std::filesystem::path> array_path;
   std::vector<std::pair<std::string, int64_t>> cli_extents;
   std::vector<std::pair<std::string, std::filesystem::path>> cli_inputs;
   std::vector<std::pair<std::string, std::filesystem::path>> cli_weights;
@@ -132,7 +140,9 @@ int run(int argc, char** argv) {
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "--plan" && i + 1 < argc) {
+    if (arg == "--array" && !array_path && i + 1 < argc) {
+      array_path = std::filesystem::path(argv[++i]);
+    } else if (arg == "--plan" && !plan_path && i + 1 < argc) {
       plan_path = std::filesystem::path(argv[++i]);
     } else if (arg == "--extent" && i + 1 < argc) {
       const auto kv = splitEq(argv[++i]);
@@ -195,6 +205,11 @@ int run(int argc, char** argv) {
     }
   }
 
+  if (array_path && (plan_path || inspect_st || device_info_only || !cli_extents.empty() ||
+                     !cli_weights.empty() || !cli_inputs.empty() || cli_outputs.empty())) {
+    std::cerr << "idris-ml-run: --array binds its inputs and extents and requires --output SLOT=FILE\n";
+    return 2;
+  }
   if (inspect_st) {
     const auto info =
         inspectSafetensorsTensor(inspect_st->first, inspect_st->second);
@@ -231,16 +246,56 @@ int run(int argc, char** argv) {
     return 0;
   }
 
-  if (!plan_path) {
-    std::cerr << "idris-ml-run: missing --plan <plan.tsv>\n";
+  if (!plan_path && !array_path) {
+    std::cerr << "idris-ml-run: missing --array or --plan\n";
     printUsage(argv[0]);
     return 2;
   }
 
-  auto vp = parseExecutionPlanFile(*plan_path);
+  auto vp = array_path ? array::read(*array_path) : parseExecutionPlanFile(*plan_path);
   if (!vp) {
     std::cerr << "idris-ml-run: fatal: " << formatError(vp.error()) << "\n";
     return 1;
+  }
+  struct OutputSlot {
+    AllocIdx alloc_idx;
+    std::filesystem::path path;
+    std::vector<uint8_t> buf;
+  };
+  std::vector<OutputSlot> output_slots;
+  for (const auto& [name, file] : cli_outputs) {
+    const auto idx = vp->findAlloc(name);
+    if (!idx || vp->allocations()[*idx].role != BufferRole::CallerOutput ||
+        (array_path && std::ranges::any_of(output_slots, [&](const OutputSlot& s) {
+          return s.alloc_idx == *idx || s.path.lexically_normal() == file.lexically_normal();
+        }))) {
+      std::cerr << "idris-ml-run: invalid or duplicate --output " << name << "\n";
+      return 1;
+    }
+    output_slots.push_back({*idx, file, {}});
+  }
+  const auto publish = [&]() {
+    for (const OutputSlot& os : output_slots) {
+      std::string error;
+      if (!writeFileBytes(os.path, os.buf, error)) {
+        std::cerr << "idris-ml-run: " << error << "\n";
+        return 1;
+      }
+    }
+    return 0;
+  };
+  if (array_path) {
+    // An empty artifact only publishes the manifest. No buffers, shader
+    // or device are needed to deliver its zero-length results.
+    if (vp->kernels().empty()) {
+      std::cout << "empty result, no GPU submission\n";
+      return publish();
+    }
+    for (const auto& alloc : vp->allocations()) {
+      if (alloc.role == BufferRole::CallerOutput) continue;
+      auto& files = alloc.role == BufferRole::ReadOnlyWeight ? cli_weights : cli_inputs;
+      files.emplace_back(alloc.id, array_path->parent_path() / (alloc.id + ".bin"));
+    }
   }
   auto sess_res = MetalSession::create(std::move(*vp));
   if (!sess_res) {
@@ -250,15 +305,6 @@ int run(int argc, char** argv) {
   }
   MetalSession sess = std::move(*sess_res);
   printDeviceInfo(sess.deviceInfo());
-
-  if (do_prepare) {
-    const auto pm = sess.prepare();
-    if (!pm) {
-      std::cerr << "idris-ml-run: fatal: " << formatError(pm.error()) << "\n";
-      return 1;
-    }
-    printCallMetrics("prepare", *pm);
-  }
 
   ExtentValues ext = ExtentValues::forPlan(sess.plan());
   for (const auto& [k, v] : cli_extents) {
@@ -283,7 +329,7 @@ int run(int argc, char** argv) {
       }
       auto& bytes = uploads[*idx].emplace();
       std::string error;
-      if (!readFileBytes(path, bytes, error)) {
+      if (!readFileBytes(path, slots[*idx].byte_size, bytes, error)) {
         std::cerr << "idris-ml-run: " << error << "\n";
         return false;
       }
@@ -299,36 +345,30 @@ int run(int argc, char** argv) {
     if (!std::holds_alternative<CallerSupplied>(a.backing)) continue;
     if (a.role != BufferRole::CallerInput && a.role != BufferRole::ReadOnlyWeight) continue;
     if (a.byte_size == 0 && !uploads[idx]) continue;
-    if (!uploads[idx] || uploads[idx]->size() != a.byte_size) {
+    if (!uploads[idx]) {
       std::cerr << "idris-ml-run: expected one " << a.byte_size
                 << "-byte payload for '" << a.id << "'\n";
+      return 1;
+    }
+    if (array_path && !array::validIndices(sess.plan(), idx, *uploads[idx])) {
+      std::cerr << "idris-ml-run: invalid indirect indices in backing " << a.id << "\n";
       return 1;
     }
     auto& dest = a.role == BufferRole::CallerInput ? ci.caller_inputs : ci.initial_weights;
     dest.push_back(BufferUpload{idx, *uploads[idx]});
   }
 
-  struct OutputSlot {
-    AllocIdx alloc_idx = 0;
-    std::filesystem::path path;
-    std::vector<uint8_t> buf;
-  };
-  std::vector<OutputSlot> output_slots;
-  for (const auto& [id, file] : cli_outputs) {
-    const auto aidx = sess.plan().findAlloc(id);
-    if (!aidx || slots[*aidx].role != BufferRole::CallerOutput) {
-      std::cerr << "idris-ml-run: fatal: unknown --output alloc '" << id
-                << "'\n";
+  if (do_prepare) {
+    const auto pm = sess.prepare();
+    if (!pm) {
+      std::cerr << "idris-ml-run: fatal: " << formatError(pm.error()) << "\n";
       return 1;
     }
-    output_slots.push_back(OutputSlot{
-        *aidx, file,
-        std::vector<uint8_t>(
-            static_cast<size_t>(sess.plan().allocations()[*aidx].byte_size),
-            0u)});
+    printCallMetrics("prepare", *pm);
   }
 
   for (OutputSlot& os : output_slots) {
+    os.buf.resize(slots[os.alloc_idx].byte_size);
     ci.caller_outputs.push_back(BufferDownload{os.alloc_idx, os.buf});
   }
   for (int c = 0; c < calls; ++c) {
@@ -342,14 +382,7 @@ int run(int argc, char** argv) {
     ci.initial_weights.clear();
   }
 
-  for (const OutputSlot& os : output_slots) {
-    std::string io_err;
-    if (!writeFileBytes(os.path, os.buf, io_err)) {
-      std::cerr << "idris-ml-run: fatal: " << io_err << "\n";
-      return 1;
-    }
-  }
-  return 0;
+  return publish();
 }
 
 }  // namespace

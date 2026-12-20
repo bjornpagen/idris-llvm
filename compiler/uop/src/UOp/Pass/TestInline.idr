@@ -275,6 +275,193 @@ mkSelfRecStrMod =
         , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8, 11] 12 ]
   in MkUIRModule wrap.fnName [] [] [wrap]
 
+mkShowParensSelfRecMod : UIRModule
+mkShowParensSelfRecMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
+      showN = MkFnGraph "show_nest" TStr 0
+        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
+        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
+        , bindNode 5 TStr 1 [] (InstConst (CStr "Open"))
+        , (mkTermNode 6 1 [5] InstReturn).node
+        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
+        , bindNode 9 TBool 2 [] (InstConst (CBool True))
+        , bindNode 10 TStr 2 [9, 8] (InstCall "show_nest")
+        , bindNode 11 TStr 2 [] (InstConst (CStr "Wrap "))
+        , bindNode 12 TStr 2 [11, 10] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 13 2 [0] (InstSwitch [(1, 4)] 3)).node
+        , (mkTermNode 14 3 [12] InstReturn).node
+        , bindNode 15 TStr 4 [] (InstConst (CStr "("))
+        , bindNode 16 TStr 4 [] (InstConst (CStr ")"))
+        , bindNode 17 TStr 4 [15, 12, 16] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 18 4 [17] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [10, 12] 13
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 14
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [17] 18 ]
+  in MkUIRModule showN.fnName [] [] [showN]
+
+-- An arm that discards the recursive call must refuse lowering so eager
+-- crashes or divergence inside the call are never skipped.
+mkSwitchSkipSelfMod : UIRModule
+mkSwitchSkipSelfMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
+      fg = MkFnGraph "skip_rec" TStr 0
+        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
+        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
+        , (mkTermNode 5 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node
+        , bindNode 6 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 7 i64Ty 2 [1, 6] (InstAlu AluSub)
+        , bindNode 8 TStr 2 [0, 7] (InstCall "skip_rec")
+        , (mkTermNode 9 2 [0] (InstSwitch [(1, 4)] 3)).node
+        , bindNode 10 TStr 3 [] (InstConst (CStr "("))
+        , bindNode 11 TStr 3 [] (InstConst (CStr ")"))
+        , bindNode 12 TStr 3 [10, 8, 11] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 13 3 [12] InstReturn).node
+        , bindNode 14 TStr 4 [] (InstConst (CStr "dropped"))
+        , (mkTermNode 15 4 [14] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 5
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8] 9
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [12] 13
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [] 15 ]
+  in MkUIRModule fg.fnName [] [] [fg]
+
+-- A non-concat statement after the self-call before the switch must refuse
+-- lowering instead of hoisting or dropping effects.
+mkSwitchGuardAfterSelfMod : UIRModule
+mkSwitchGuardAfterSelfMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
+      fg = MkFnGraph "guard_after_rec" TStr 0
+        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
+        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
+        , bindNode 5 TStr 1 [] (InstConst (CStr "*"))
+        , (mkTermNode 6 1 [5] InstReturn).node
+        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
+        , bindNode 9 TStr 2 [0, 8] (InstCall "guard_after_rec")
+        , bindNode 10 i64Ty 2 [8] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
+        , (mkTermNode 11 2 [0] (InstSwitch [(1, 4)] 3)).node
+        , (mkTermNode 12 3 [9] InstReturn).node
+        , bindNode 13 TStr 4 [] (InstConst (CStr "("))
+        , bindNode 14 TStr 4 [] (InstConst (CStr ")"))
+        , bindNode 15 TStr 4 [13, 9, 14] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 16 4 [15] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9, 10] 11
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 12
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [15] 16 ]
+  in MkUIRModule fg.fnName [] [] [fg]
+
+-- Reusing the self-call twice in a switch arm must refuse lowering.
+mkSwitchDupSelfMod : UIRModule
+mkSwitchDupSelfMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
+      fg = MkFnGraph "dup_rec" TStr 0
+        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
+        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
+        , bindNode 5 TStr 1 [] (InstConst (CStr "*"))
+        , (mkTermNode 6 1 [5] InstReturn).node
+        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
+        , bindNode 9 TStr 2 [0, 8] (InstCall "dup_rec")
+        , bindNode 10 TStr 2 [] (InstConst (CStr "a"))
+        , bindNode 11 TStr 2 [10, 9] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 12 2 [0] (InstSwitch [(1, 4)] 3)).node
+        , (mkTermNode 13 3 [11] InstReturn).node
+        , bindNode 14 TStr 4 [11, 11] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 15 4 [14] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9, 11] 12
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 13
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [14] 15 ]
+  in MkUIRModule fg.fnName [] [] [fg]
+
+-- Depth-2 nested switch after a single self-call (double showParens / nested
+-- conditional wrapper) with intermediate concat in arm 4 and mixed tail/framed leaves.
+mkNestedShowParensSelfRecMod : UIRModule
+mkNestedShowParensSelfRecMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
+      fg = MkFnGraph "show_nested" TStr 0
+        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 4 TBool 0 [2, 3] (InstAlu AluEq)
+        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
+        , bindNode 6 TStr 1 [] (InstConst (CStr "Open"))
+        , (mkTermNode 7 1 [6] InstReturn).node
+        , bindNode 8 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 9 i64Ty 2 [2, 8] (InstAlu AluSub)
+        , bindNode 10 TBool 2 [] (InstConst (CBool True))
+        , bindNode 11 TStr 2 [10, 1, 9] (InstCall "show_nested")
+        , bindNode 12 TStr 2 [] (InstConst (CStr "Tag "))
+        , bindNode 13 TStr 2 [12, 11] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 14 2 [1] (InstSwitch [(1, 4)] 3)).node
+        , (mkTermNode 15 3 [0] (InstSwitch [(1, 6)] 5)).node
+        , (mkTermNode 16 5 [13] InstReturn).node
+        , bindNode 17 TStr 6 [] (InstConst (CStr "("))
+        , bindNode 18 TStr 6 [] (InstConst (CStr ")"))
+        , bindNode 19 TStr 6 [17, 13, 18] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 20 6 [19] InstReturn).node
+        , bindNode 21 TStr 4 [] (InstConst (CStr "["))
+        , bindNode 22 TStr 4 [] (InstConst (CStr "]"))
+        , bindNode 23 TStr 4 [21, 13, 22] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 24 4 [0] (InstSwitch [(1, 8)] 7)).node
+        , (mkTermNode 25 7 [23] InstReturn).node
+        , bindNode 26 TStr 8 [] (InstConst (CStr "("))
+        , bindNode 27 TStr 8 [] (InstConst (CStr ")"))
+        , bindNode 28 TStr 8 [26, 23, 27] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 29 8 [28] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 5
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 7
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [11, 13] 14
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 15
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [23] 24
+        , MkRegionNode 5 (Just 3) RgnSwitchArm [] [] [] 16
+        , MkRegionNode 6 (Just 3) RgnSwitchArm [] [] [19] 20
+        , MkRegionNode 7 (Just 4) RgnSwitchArm [] [] [] 25
+        , MkRegionNode 8 (Just 4) RgnSwitchArm [] [] [28] 29 ]
+  in MkUIRModule fg.fnName [] [] [fg]
+
+-- A depth-2 leaf discarding the self-call must refuse lowering and preserve
+-- eager crashes inside the recursive call.
+mkNestedSwitchSkipSelfMod : UIRModule
+mkNestedSwitchSkipSelfMod =
+  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
+      fg = MkFnGraph "skip_nested" TStr 0
+        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
+        , bindNode 4 TBool 0 [2, 3] (InstAlu AluEq)
+        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
+        , (mkTermNode 6 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node
+        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
+        , bindNode 8 i64Ty 2 [2, 7] (InstAlu AluSub)
+        , bindNode 9 TStr 2 [0, 1, 8] (InstCall "skip_nested")
+        , (mkTermNode 10 2 [1] (InstSwitch [(1, 4)] 3)).node
+        , (mkTermNode 11 3 [0] (InstSwitch [(1, 6)] 5)).node
+        , bindNode 12 TStr 5 [] (InstConst (CStr "("))
+        , bindNode 13 TStr 5 [] (InstConst (CStr ")"))
+        , bindNode 14 TStr 5 [12, 9, 13] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 15 5 [14] InstReturn).node
+        , bindNode 16 TStr 6 [] (InstConst (CStr "dropped"))
+        , (mkTermNode 17 6 [16] InstReturn).node
+        , bindNode 18 TStr 4 [] (InstConst (CStr "["))
+        , bindNode 19 TStr 4 [] (InstConst (CStr "]"))
+        , bindNode 20 TStr 4 [18, 9, 19] (InstExtCall (BuiltinCall SymStrConcat))
+        , (mkTermNode 21 4 [20] InstReturn).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 5
+        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
+        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9] 10
+        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 11
+        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [20] 21
+        , MkRegionNode 5 (Just 3) RgnSwitchArm [] [] [14] 15
+        , MkRegionNode 6 (Just 3) RgnSwitchArm [] [] [] 17 ]
+  in MkUIRModule fg.fnName [] [] [fg]
+
 mkIfConvMinMod : UIRModule
 mkIfConvMinMod =
   let fg = MkFnGraph "min_i64" i64Ty 0
@@ -365,6 +552,23 @@ runInlineAndStrWriterSuite = do
 
   c9 <- writer mkTailAccStrMod tailAccLowered 1 [signed 4, VStr "ab", VStr "!"] "!abababab"
   c10 <- writer mkSelfRecStrMod selfRecLowered 2 [signed 3] "(((*)))"
+  c10a <- writer mkShowParensSelfRecMod selfRecLowered 3 [VBool False, signed 3] "Wrap (Wrap (Wrap Open))"
+  c10b <- writer mkShowParensSelfRecMod selfRecLowered 3 [VBool True, signed 3] "(Wrap (Wrap (Wrap Open)))"
+  let (outSkip, stSkip) = lowerStringWritersWithStats mkSwitchSkipSelfMod
+  fSkip <- checkedEntry outSkip
+  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outSkip.fns fSkip [VBool True, signed 2] emptyHeap
+    | _ => Left "discarding arm after self-call must preserve eager crash"
+  let (_, stGuard) = lowerStringWritersWithStats mkSwitchGuardAfterSelfMod
+  let (_, stDup) = lowerStringWritersWithStats mkSwitchDupSelfMod
+  c10c <- assertEq "Switch self-rec refuses discarding arm, trailing effect, and duplicate self use"
+    (0, 0, 0) (stSkip.selfRecLowered, stGuard.selfRecLowered, stDup.selfRecLowered)
+  c10d <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [VBool False, VBool True, signed 3] "[Tag ([Tag ([Tag Open])])]"
+  c10e <- writer mkNestedShowParensSelfRecMod selfRecLowered 5 [VBool False, VBool False, signed 3] "Tag (Tag (Tag Open))"
+  let (outNSkip, stNSkip) = lowerStringWritersWithStats mkNestedSwitchSkipSelfMod
+  fNSkip <- checkedEntry outNSkip
+  let OutCrashed CrashNoClauseMatched _ _ = runFn 512 outNSkip.fns fNSkip [VBool True, VBool False, signed 2] emptyHeap
+    | _ => Left "nested discarding leaf after self-call must preserve eager crash"
+  c10f <- assertEq "Nested switch self-rec refuses deep discarding leaf" 0 stNSkip.selfRecLowered
 
   (inl, branch, _) <- inlined mkIfConvMinMod
   let (m11, _) = rewriteModuleWithStats targetAppleM6 inl
@@ -375,4 +579,4 @@ runInlineAndStrWriterSuite = do
     (0, 1, 0, True, signed (-3), signed (-4))
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
-  Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11]
+  Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11]

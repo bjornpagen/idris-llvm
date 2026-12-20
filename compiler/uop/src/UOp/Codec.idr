@@ -80,6 +80,7 @@ showConst (CChar c)      = "char#" ++ show (ord c)
 showConst (CBig n)       = "big#" ++ show n
 showConst (CStr s)       = "\"" ++ escapeUirString s ++ "\""
 showConst (CAtom sid cid) = "atom#" ++ show sid ++ "." ++ show cid
+showConst (CFin b v)     = "fin<" ++ show b ++ ">#" ++ show v
 
 showOperands : Instruction -> String
 showOperands ins =

@@ -177,6 +177,20 @@ record LeafSig where
 Eq LeafSig where
   a == b = a.leafTyCon == b.leafTyCon && a.leafArity == b.leafArity && a.leafRelKey == b.leafRelKey
 
+-- Controls when `Data.Fin.Fin`'s bound parameter is treated as layout-relevant.
+-- Bare `Fin n` arguments/results can be widened or narrowed at call boundaries,
+-- whereas `Fin n` nested inside a container (`Maybe`, `Either`, `Pair`, `List`,
+-- `IO`), `Lazy`, or closure type fixes the enclosing aggregate/ABI layout.
+data FinMode = FinNever | FinSpine | FinField | FinAlways
+
+upgradeForTyCon : FinMode -> FinMode
+upgradeForTyCon FinNever = FinNever
+upgradeForTyCon _        = FinAlways
+
+relPosForSpecial : FinMode -> SpecialTyCon -> NatSet
+relPosForSpecial FinAlways STFin = NatSet.insert 0 NatSet.empty
+relPosForSpecial _         stc   = specialTyConRelPos stc
+
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {auto rb : Ref RelBatch Dependencies} ->
@@ -285,7 +299,7 @@ mutual
         let sub = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) in
         if isErased rig
           then do
-            ex <- if NatSet.elem pos retBound then pure False else isRelevantInTypeWith [] [] 0 sc
+            ex <- if NatSet.elem pos retBound then pure False else isRelevantInTypeWith FinSpine [] [] 0 sc
             if ex then pure True else walkExistential seen retBound tyFnBound bMap (S pos) (subst sub sc)
           else if NatSet.elem pos tyFnBound then pure True
           else do
@@ -412,7 +426,7 @@ mutual
             if NatSet.elem argIdx a || bPos >= pos
               then go ps a
               else do
-              rel <- isRelevantInTypeWith [] hb (minus (minus pos 1) bPos) dom
+              rel <- isRelevantInTypeWith FinField [] hb (minus (minus pos 1) bPos) dom
               go ps (if rel then NatSet.insert argIdx a else a)
 
       walkCtorBinders : List (Nat, Nat) -> List (Nat, Nat) -> Nat -> Term vs -> NatSet -> Core NatSet
@@ -423,32 +437,41 @@ mutual
 
   isRelevantInTypeWith : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                          {auto rb : Ref RelBatch Dependencies} ->
-                         List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
-  isRelevantInTypeWith _ _ idx (Local _ _ k _) = pure (k == idx)
-  isRelevantInTypeWith seen hb idx (Bind _ _ b sc) =
+                         FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
+  isRelevantInTypeWith _ _ _ idx (Local _ _ k _) = pure (k == idx)
+  isRelevantInTypeWith mode seen hb idx (Bind _ _ b sc) =
     let hb' = map (\(k, v) => (S k, v)) hb
-        scK = isRelevantInTypeWith seen hb' (S idx) sc
+        domMode = case mode of
+                    FinNever  => FinNever
+                    FinSpine  => FinField
+                    FinField  => FinAlways
+                    FinAlways => FinAlways
+        scMode  = case mode of
+                    FinField  => FinAlways
+                    other     => other
+        scK = isRelevantInTypeWith scMode seen hb' (S idx) sc
     in case b of
-         Pi _ rig _ dom => if isErased rig then scK else checkPair seen hb idx dom scK
-         Lam _ _ _ dom  => checkPair seen hb idx dom scK
-         Let _ _ v t    => checkPair seen hb idx v (checkPair seen hb idx t scK)
-         PLet _ _ v t   => checkPair seen hb idx v (checkPair seen hb idx t scK)
+         Pi _ rig _ dom => if isErased rig then scK else checkPair domMode seen hb idx dom scK
+         Lam _ _ _ dom  => checkPair domMode seen hb idx dom scK
+         Let _ _ v t    => checkPair domMode seen hb idx v (checkPair domMode seen hb idx t scK)
+         PLet _ _ v t   => checkPair domMode seen hb idx v (checkPair domMode seen hb idx t scK)
          _              => pure False
-  isRelevantInTypeWith seen hb idx (TDelayed _ _ inner)    = isRelevantInTypeWith seen hb idx inner
-  isRelevantInTypeWith seen hb idx (TDelay _ _ ty a)       = checkPair seen hb idx ty (isRelevantInTypeWith seen hb idx a)
-  isRelevantInTypeWith seen hb idx (TForce _ _ inner)      = isRelevantInTypeWith seen hb idx inner
-  isRelevantInTypeWith seen hb idx (As _ _ _ p)            = isRelevantInTypeWith seen hb idx p
-  isRelevantInTypeWith seen hb idx (Erased _ (Dotted t))   = isRelevantInTypeWith seen hb idx t
-  isRelevantInTypeWith seen hb idx tm@(App {}) = relevantHead seen hb idx tm
-  isRelevantInTypeWith seen hb idx tm@(Meta {}) = relevantHead seen hb idx tm
-  isRelevantInTypeWith _ _ _ _ = pure False
+  isRelevantInTypeWith mode seen hb idx (TDelayed _ _ inner)  = isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx inner
+  isRelevantInTypeWith mode seen hb idx (TDelay _ _ ty a)     = checkPair (upgradeForTyCon mode) seen hb idx ty (isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx a)
+  isRelevantInTypeWith mode seen hb idx (TForce _ _ inner)    = isRelevantInTypeWith mode seen hb idx inner
+  isRelevantInTypeWith mode seen hb idx (As _ _ _ p)          = isRelevantInTypeWith mode seen hb idx p
+  isRelevantInTypeWith mode seen hb idx (Erased _ (Dotted t)) = isRelevantInTypeWith mode seen hb idx t
+  isRelevantInTypeWith mode seen hb idx tm@(App {})           = relevantHead mode seen hb idx tm
+  isRelevantInTypeWith mode seen hb idx tm@(Meta {})          = relevantHead mode seen hb idx tm
+  isRelevantInTypeWith _ _ _ _ _ = pure False
 
   relevantHead : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  {auto rb : Ref RelBatch Dependencies} ->
-                 List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
-  relevantHead seen hb idx tm =
-    let (h, args) = unwindApp tm in
-    case h of
+                 FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool
+  relevantHead mode seen hb idx tm =
+    let (h, args) = unwindApp tm
+        nestedMode = upgradeForTyCon mode
+    in case h of
       -- A solved return type can still be quoted as a metavariable under
       -- binders. Its environment precedes the explicit application spine.
       Meta _ _ i env => checkMeta i (env ++ args)
@@ -464,17 +487,17 @@ mutual
               fullN <- toFullNames fn
               checkFuncRel fullN (replicate (length preArgs) (Erased EmptyFC Placeholder) ++ args)
             (Bind _ _ (Lam {}) body, []) => case args of
-              (a0 :: rest) => do r0 <- isRelevantInTypeWith seen [] 0 body
-                                 checkAny (if r0 then a0 :: rest else rest)
+              (a0 :: rest) => do r0 <- isRelevantInTypeWith nestedMode seen [] 0 body
+                                 checkAny nestedMode (if r0 then a0 :: rest else rest)
               [] => pure False
-            _ => checkAny args
-          Nothing => checkAny args
+            _ => checkAny nestedMode args
+          Nothing => checkAny nestedMode args
       Ref _ Func fn => do
         fullN <- toFullNames fn
         if isBuiltinEq fullN
           then pure False
           else checkFuncRel fullN args
-      _ => checkPair seen hb idx h (checkAny args)
+      _ => checkPair mode seen hb idx h (checkAny mode args)
     where
       subArg : {0 vs : Scope} -> List (Term vars) -> Nat -> Term vs -> Maybe (Term vars)
       subArg as sh (Local _ _ k _)          = if k >= sh then Just (fromMaybe (Erased EmptyFC Placeholder) (getAt (minus k sh) as)) else Nothing
@@ -498,9 +521,9 @@ mutual
         Just (suc sz, a :: sub, extra)
       substEnvFor (_ :: _) [] = Nothing
 
-      checkAny : List (Term vars) -> Core Bool
-      checkAny []        = pure False
-      checkAny (a :: as) = do r <- isRelevantInTypeWith seen hb idx a; if r then pure True else checkAny as
+      checkAny : FinMode -> List (Term vars) -> Core Bool
+      checkAny _ []        = pure False
+      checkAny m (a :: as) = do r <- isRelevantInTypeWith m seen hb idx a; if r then pure True else checkAny m as
 
       -- A solved meta is a closed lambda over its lexical environment.
       -- Instantiate that telescope once, then inspect the actual result.
@@ -509,35 +532,36 @@ mutual
       checkSolution sz sub (Bind _ _ (Lam {}) body) (a :: rest) =
         checkSolution (suc sz) (a :: sub) body rest
       checkSolution sz sub rhs extra =
-        isRelevantInTypeWith seen hb idx
+        isRelevantInTypeWith mode seen hb idx
           (foldl (App EmptyFC) (substs sz sub (Core.Name.Scoped.embed rhs)) extra)
 
       checkMeta : Int -> List (Term vars) -> Core Bool
       checkMeta i spine = do
         defs <- get Ctxt
-        Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => checkAny spine
-        PMDef _ [] body <- pure gd.definition | _ => checkAny spine
+        Just gd <- lookupCtxtExact (Resolved i) defs.gamma | Nothing => checkAny mode spine
+        PMDef _ [] body <- pure gd.definition | _ => checkAny mode spine
         walkTree body (\leaf, tree => case tree of
           STerm _ rhs => do
             tm <- leafTerm leaf rhs
             checkSolution zero [] tm spine
-          _ => checkAny spine)
+          _ => checkAny mode spine)
 
-      checkParamArgs : Nat -> NatSet -> List (Term vars) -> Core Bool
-      checkParamArgs _ _ [] = pure False
-      checkParamArgs pos ppos (a :: as) =
+      checkParamArgs : FinMode -> Nat -> NatSet -> List (Term vars) -> Core Bool
+      checkParamArgs _ _ _ [] = pure False
+      checkParamArgs m pos ppos (a :: as) =
         if NatSet.elem pos ppos
-          then do r <- isRelevantInTypeWith seen hb idx a; if r then pure True else checkParamArgs (S pos) ppos as
-          else checkParamArgs (S pos) ppos as
+          then do r <- isRelevantInTypeWith m seen hb idx a; if r then pure True else checkParamArgs m (S pos) ppos as
+          else checkParamArgs m (S pos) ppos as
 
       checkTyConArgs : Name -> List (Term vars) -> Core Bool
       checkTyConArgs fullN as =
         case classifyTyConName fullN of
-          Just stc => checkParamArgs 0 (specialTyConRelPos stc) as
+          Just STFin => checkParamArgs FinAlways 0 (relPosForSpecial mode STFin) as
+          Just stc   => checkParamArgs (upgradeForTyCon mode) 0 (specialTyConRelPos stc) as
           Nothing => do
             hoInst <- extractHoInst fullN hb as
             relPos <- discoverRelPos fullN hoInst
-            checkParamArgs 0 relPos as
+            checkParamArgs (upgradeForTyCon mode) 0 relPos as
 
       checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig, Bool))
       checkLeafTyCon callArgs pmLen depth rhsTm =
@@ -546,7 +570,7 @@ mutual
             fullT <- toFullNames tn
             let extra = drop pmLen callArgs
             case classifyTyConName fullT of
-              Just stc => checkRelPosArgs fullT (specialTyConRelPos stc) NatSet.empty rhsArgs extra
+              Just stc => checkRelPosArgs fullT (relPosForSpecial mode stc) NatSet.empty rhsArgs extra
               Nothing => do
                 hoPos <- hoParamPositions fullT
                 let subArgs = map (\a => fromMaybe (Erased EmptyFC Placeholder) (subArg callArgs depth a)) rhsArgs
@@ -565,7 +589,7 @@ mutual
                      Nothing => pure Nothing
                      Just subTm => do
                        fullSub <- toFullNames subTm
-                       r <- if NatSet.elem p relPos then isRelevantInTypeWith seen hb idx subTm else pure False
+                       r <- if NatSet.elem p relPos then isRelevantInTypeWith (upgradeForTyCon mode) seen hb idx subTm else pure False
                        Just (restKeys, restR) <- checkPosList (S p) relPos keyPos as | Nothing => pure Nothing
                        pure (Just ((p, termKey fullSub) :: restKeys, r || restR))
 
@@ -573,7 +597,7 @@ mutual
           checkRelPosArgs fullT relPos hoPos rhsArgs extra = do
             let keyPos = NatSet.union relPos hoPos
             Just (relKeys, r1) <- checkPosList 0 relPos keyPos rhsArgs | Nothing => pure Nothing
-            r2 <- if r1 then pure True else checkAny extra
+            r2 <- if r1 then pure True else checkAny (upgradeForTyCon mode) extra
             pure (Just (MkLeafSig fullT (length rhsArgs) relKeys, r2))
 
       walkCaseLeaves : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> List (Term vars) -> Nat -> Nat ->
@@ -607,24 +631,24 @@ mutual
         case !(lookupCtxtExact fullN defs.gamma) of
           Just gd => case gd.definition of
             PMDef _ pmArgs body =>
-              if length callArgs < length pmArgs then checkAny callArgs
+              if length callArgs < length pmArgs then checkAny mode callArgs
               else walkTree body (\leaf, tree => case tree of
                 STerm _ rhs => do
                   rhsTm <- leafTerm leaf rhs
                   let fallbackUsed =
                         let used = freeIndicesTerm 0 rhsTm
-                        in checkAny (mapMaybe (\i => getAt i callArgs) used ++ drop (length pmArgs) callArgs)
+                        in checkAny mode (mapMaybe (\i => getAt i callArgs) used ++ drop (length pmArgs) callArgs)
                   if elem fullN seen
                     then fallbackUsed
                     else case substEnvFor pmArgs callArgs of
                       Just (sz, sub, extra) =>
                         let rhsScoped : Term pmArgs = replace {p = Term} (appendNilRightNeutral pmArgs) rhsTm
-                        in isRelevantInTypeWith (fullN :: seen) hb idx
+                        in isRelevantInTypeWith mode (fullN :: seen) hb idx
                              (foldl (App EmptyFC) (substs sz sub (Core.Name.Scoped.embed rhsScoped)) extra)
                       Nothing => fallbackUsed
                 _ =>
                   if elem fullN seen
-                    then checkAny callArgs
+                    then checkAny mode callArgs
                     else do
                       res <- walkCaseLeaves leaf callArgs (length pmArgs) 0 tree
                       case res of
@@ -633,14 +657,14 @@ mutual
                           isTy <- returnsType gd.type
                           relPos <- scanFnTreeRel (fullN :: seen) isTy (length pmArgs) leaf 0 tree NatSet.empty
                           checkFnArgs 0 (length pmArgs) relPos callArgs)
-            _ => checkAny callArgs
-          Nothing => checkAny callArgs
+            _ => checkAny mode callArgs
+          Nothing => checkAny mode callArgs
         where
           checkFnArgs : Nat -> Nat -> NatSet -> List (Term vars) -> Core Bool
           checkFnArgs _ _ _ [] = pure False
           checkFnArgs p pmLen relPos (a :: as) =
             if p >= pmLen || NatSet.elem p relPos
-              then do r <- isRelevantInTypeWith seen hb idx a; if r then pure True else checkFnArgs (S p) pmLen relPos as
+              then do r <- isRelevantInTypeWith mode seen hb idx a; if r then pure True else checkFnArgs (S p) pmLen relPos as
               else checkFnArgs (S p) pmLen relPos as
 
   scanFnTreeRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -658,7 +682,7 @@ mutual
         else if NatSet.elem p a || not (NatSet.elem (d + p) free)
           then checkParams (S p) free tm a
           else do
-            rel <- if isTy then isRelevantInTypeWith seen [] (d + p) tm else pure True
+            rel <- if isTy then isRelevantInTypeWith FinAlways seen [] (d + p) tm else pure True
             checkParams (S p) free tm (if rel then NatSet.insert p a else a)
   scanFnTreeRel seen isTy pmLen leaf d (Case idx _ _ alts) acc =
     let acc0 = if idx >= d && minus idx d < pmLen then NatSet.insert (minus idx d) acc else acc in
@@ -677,9 +701,9 @@ mutual
 
   checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
               {auto rb : Ref RelBatch Dependencies} ->
-              List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
-  checkPair seen hb idx t k = do
-    r1 <- isRelevantInTypeWith seen hb idx t
+              FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
+  checkPair mode seen hb idx t k = do
+    r1 <- isRelevantInTypeWith mode seen hb idx t
     if r1 then pure True else k
 
 runRelBatchFixpoint : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -716,7 +740,7 @@ isRelevantInType idx tm = do
   where
     settle : {auto rb : Ref RelBatch Dependencies} -> Core Bool
     settle = do
-      result <- isRelevantInTypeWith [] [] idx tm
+      result <- isRelevantInTypeWith FinSpine [] [] idx tm
       batch <- get RelBatch
       case SortedMap.pop batch.pending of
         Nothing => pure result

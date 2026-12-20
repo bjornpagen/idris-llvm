@@ -72,13 +72,6 @@ hasConAlt []                = False
 hasConAlt (ConCase {} :: _) = True
 hasConAlt (_ :: rs)         = hasConAlt rs
 
-hasBoundRef : Term vs -> Bool
-hasBoundRef (Ref _ Bound _)       = True
-hasBoundRef (App _ f a)           = hasBoundRef f || hasBoundRef a
-hasBoundRef (As _ _ _ p)          = hasBoundRef p
-hasBoundRef (Erased _ (Dotted p)) = hasBoundRef p
-hasBoundRef _                     = False
-
 public export total
 emitPredN : FC -> Nat -> UOpId -> FnBuilder -> Either FrontErr (UOpId, FnBuilder)
 emitPredN fc Z     u b = Right (u, b)
@@ -286,7 +279,18 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
   True <- ctorIndexCompat cTy closedScrut0 | False => ok Nothing
-  let stBinds = collectCtorStaticBinds cTy closedScrut0 ++ collectCtorStaticBinds cTy rawScrut
+  -- All three environments must see the same exposed index heads. A
+  -- constructor can force a type family even when no bound refs remain.
+  let normArgs : ClosedTerm -> Core ClosedTerm
+      normArgs t0 = case unwindApp t0 of
+        (h@(Ref _ (TyCon _) _), args@(_ :: _)) => do
+          args' <- traverse (\a => case fst (unwindApp a) of
+                     Ref _ Func _ => normaliseHead a
+                     _            => pure a) args
+          pure (foldl (\acc, x => App fc acc x) h args')
+        _ => pure t0
+  exposed <- normArgs closedScrut0
+  let stBinds = collectCtorStaticBinds cTy exposed
   let fillStatic : Nat -> List LocalVal -> List LocalVal
       fillStatic _ []              = []
       fillStatic i (VErased :: rs) = maybe VErased VStatic (lookup i stBinds) :: fillStatic (S i) rs
@@ -294,14 +298,6 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
         maybe (VRuntime u TUnit) (VRefined u TUnit) (lookup i stBinds) :: fillStatic (S i) rs
       fillStatic i (v :: rs)       = v :: fillStatic (S i) rs
   let fVals' = fillStatic 0 fVals
-  let normArgs : ClosedTerm -> Core ClosedTerm
-      normArgs t0 = case unwindApp t0 of
-        (h@(Ref _ (TyCon _) _), args@(_ :: _)) => do
-          args' <- traverse (\a => case fst (unwindApp a) of
-                     Ref _ Func _ => if hasBoundRef a then normaliseHead a else pure a
-                     _            => pure a) args
-          pure (foldl (\acc, x => App fc acc x) h args')
-        _ => pure t0
   normScrut0 <- normaliseTypeTerm (closeWithIndexRefs fc lenv scrutTyTerm)
   normScrut <- normArgs normScrut0
   normRef0 <- normaliseTypeTerm (closeWithRefinedRefs fc lenv scrutTyTerm)

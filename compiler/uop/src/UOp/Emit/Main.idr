@@ -299,8 +299,24 @@ loadInputs cli = case (cli.targetSpec, cli.rustPackages, cli.hostPackages) of
     Right imports <- pure (rustLeaves provs) | Left msg => failExit (show msg)
     pure (MkBuildInputs tp imports mb)
 
-emitProgram : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
-emitProgram tracer cli (MkBuildInputs tp imports bindings) product planned = do
+emitOptNotesOutput : OptNotesTarget -> List OptNote -> IO ()
+emitOptNotesOutput OptNotesNone _ = pure ()
+emitOptNotesOutput (OptNotesStderr _) notes =
+  ignore (fPutStr stderr (renderOptNotesReport notes))
+emitOptNotesOutput (OptNotesFile path _) notes = do
+  Right () <- writeFile path (renderOptNotesReport notes)
+    | Left err => failExit ("cannot write opt-notes file '" ++ path ++ "': " ++ show err)
+  pure ()
+
+loadProfileHints : Maybe String -> IO ProfileHints
+loadProfileHints Nothing = pure emptyProfileHints
+loadProfileHints (Just path) = do
+  Right txt <- readFile path
+    | Left err => failExit ("cannot read profile file '" ++ path ++ "': " ++ show err)
+  pure (parseProfileHints txt)
+
+emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
+emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned = do
   let packages = maybe [] (.providers) bindings
       mod = emissionModule planned
       layouts = emissionLayouts planned
@@ -308,6 +324,7 @@ emitProgram tracer cli (MkBuildInputs tp imports bindings) product planned = do
     ignore (fPutStrLn stderr (show (pipelineStats planned)))
   when cli.dumpLayout $
     ignore (fPutStr stderr (dumpLayoutTable layouts))
+  emitOptNotesOutput cli.optNotes (pipelineOptNotes planned)
   case cli.emit of
     EmitUir => writeTextOrStdout cli.outputPath (printModuleAscii mod)
     EmitMetal => failExit "Metal emission is handled by UOp.Emit.Metal (use --emit=llvm/obj/asm/exe here)"
@@ -323,11 +340,11 @@ emitProgram tracer cli (MkBuildInputs tp imports bindings) product planned = do
                           SingleShard => serial
                           AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
-                          isPtx cli.debugInfo progName imports
+                          isPtx cli.debugInfo progName imports prof
           forceSingle = cli.emit /= EmitExe || isPtx || isWasm
       plan <- tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
-                (\() => partitionModule (emissionModule planned) (emissionLayouts planned)
+                (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)
                           (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle)
       shards <- case product of
         LibraryImage contract => do
@@ -372,21 +389,23 @@ failPipeline _ err = failExit ("middle-end failed: " ++ show err)
 export
 runModuleTraced : TimeTracer -> CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
 runModuleTraced tracer cli inputs source = do
-  let nFns = [("fns", show (length source.input.mod.fns))]
+  prof <- loadProfileHints cli.profilePath
+  let opts = MkPipelineOptions (optNotesConfigOf cli.optNotes) prof
+      nFns = [("fns", show (length source.input.mod.fns))]
   Right scheduled <- tracePure tracer "middle.defunc_inline_arrays" "middle" nFns
-                       (\() => scheduleSource inputs.profile.hw inputs.leaves source)
+                       (\() => scheduleSourceWith opts inputs.profile.hw inputs.leaves source)
     | Left err => failPipeline source err
   Right rewritten <- tracePure tracer "middle.rewrite_caf_str_susp" "middle"
                        [("fns", show (length (arrayModule scheduled).fns))]
-                       (\() => rewriteArrays inputs.leaves scheduled)
+                       (\() => rewriteArraysWith opts inputs.leaves scheduled)
     | Left err => failPipeline source err
   Right prepared <- tracePure tracer "middle.layout_perceus_reuse" "middle" []
-                      (\() => lowerPreparedMemory rewritten)
+                      (\() => lowerPreparedMemoryWith opts rewritten)
     | Left err => failPipeline source err
   Right planned <- tracePure tracer "middle.tail_frames_verify" "middle" []
                      (\() => finishMiddleEnd prepared)
     | Left err => failPipeline source err
-  emitProgram tracer cli inputs source.product planned
+  emitProgram tracer cli prof inputs source.product planned
 
 export
 runModule : CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()

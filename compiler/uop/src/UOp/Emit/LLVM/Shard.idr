@@ -295,14 +295,16 @@ inTable i gs full = replace {p = LTE (S i)} full (through (S i) gs)
 
 -- Price each function where its ordinal is known. A CAF pins the whole
 -- definition to the entry unit, so only the length of the suffix matters.
-enqueue : STVec s (ShardJob n) -> String -> List Nat -> Nat ->
+-- Under a loaded profile, hot functions also co-locate into shard 0 so LLVM
+-- optimizes hot caller/callee pairs intra-CGU and lays hot code contiguously.
+enqueue : ProfileHints -> STVec s (ShardJob n) -> String -> List Nat -> Nat ->
           (i : Nat) -> (gs : List FnGraph) -> (0 full : endAt i gs = n) -> ST s Nat
-enqueue _ _ _ pinned _ [] _ = pure pinned
-enqueue jobs entry roots pinned i (g :: gs) full = do
+enqueue _ _ _ _ pinned _ [] _ = pure pinned
+enqueue prof jobs entry roots pinned i (g :: gs) full = do
   let w = S (4 * length g.regions)
-  next <- ifST ((entry /= "" && g.fnName == entry) || elem i roots)
+  next <- ifST ((entry /= "" && g.fnName == entry) || elem i roots || fnHotness prof g.fnName == HotHint)
                (pure (pinned + w + length g.nodes)) (offer w g.nodes)
-  enqueue jobs entry roots next (S i) gs full
+  enqueue prof jobs entry roots next (S i) gs full
   where
     offer : Nat -> List UOpNode -> ST s Nat
     offer weight [] = do
@@ -356,9 +358,9 @@ singleUnit uir helpers = MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers [
 ||| Empty leaf shards are eliminated by construction so every shard in the plan
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 public export
-partitionModule : (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
-                  Dispatch uir lays -> CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
-partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.fns) proof count
+partitionModuleWithProfile : ProfileHints -> (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
+                             Dispatch uir lays -> CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
+partitionModuleWithProfile prof uir lays helpers jobs grant policy forceSingle with (length uir.fns) proof count
  _ | nFns =
   let roots = concatMap (\job => let abi = workerABI job in [abi.mapId, abi.workerId]) (workers jobs)
       reqK = if forceSingle then 1 else resolveCguCount grant policy nFns
@@ -370,7 +372,7 @@ partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.
            fnOwner <- newSTArray {s} nFns (the Nat 0)
            unpinned <- newSTVec {s} {a = ShardJob nFns} nFns
            forEachST helpers (\g => do _ <- pushSTVec unpinned (EmitReleases g); pure ())
-           pinned <- enqueue unpinned uir.entryName roots 0 0 uir.fns (trans (finalSlot 0 uir.fns) count)
+           pinned <- enqueue prof unpinned uir.entryName roots 0 0 uir.fns (trans (finalSlot 0 uir.fns) count)
            tasks <- toListSTVec unpinned
            Leader winner path <- assign fnOwner (ready (UnitLoad 0 pinned []) (pred reqK) []) (mergeSortBy lptOrder tasks)
            names <- scatter fnOwner bucketFns 0 uir.fns (trans (finalSlot 0 uir.fns) count) smEmpty
@@ -389,3 +391,8 @@ partitionModule uir lays helpers jobs grant policy forceSingle with (length uir.
            case result of
              [sh] => pure (Partition jobs [{ role := ShardSingle, releases := helpers } sh])
              _ => pure (Partition jobs result))
+
+public export
+partitionModule : (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
+                  Dispatch uir lays -> CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
+partitionModule = partitionModuleWithProfile emptyProfileHints

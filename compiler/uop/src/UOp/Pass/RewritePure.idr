@@ -187,6 +187,7 @@ cseKeyOf (InstConst cv) _ =
     CChar c       => CKConstInt 11 (cast (ord c))
     CBig n        => CKConstInt 12 n
     CAtom sid cid => CKConstAtom sid cid
+    CFin _ v      => CKConstInt 13 (cast v)
 cseKeyOf instr ss = CKOp (opCode (instructionOp instr)) ss
 
 public export
@@ -397,10 +398,14 @@ integerRoundTrip CastTrunc (TInt _ _) inner =
     (TInt _ _, InstCast CastSExt, [x]) => Just x
     (TInt _ _, InstCast CastZExt, [x]) => Just x
     _                                     => Nothing
+integerRoundTrip CastBitcast dst inner =
+  case (inner.instr, inner.src) of
+    (InstCast CastBitcast, [x]) => Just x
+    _                           => Nothing
 integerRoundTrip CastNumNarrow (TInt _ _) inner =
   case (inner.ty, inner.instr, inner.src) of
     (TBig, InstCast CastNumWiden, [x]) => Just x
-    _                                     => Nothing
+    _                                  => Nothing
 integerRoundTrip _ _ _ = Nothing
 
 ||| Pure algebraic simplification over a single already-operand-resolved node,
@@ -435,7 +440,16 @@ trySimplifyPureWith getTy getNd resolve sc nd =
          else case getNd s0 >>= integerRoundTrip cop nd.ty of
            Just xRaw =>
              let x = resolve xRaw in case getTy x of
-               Just ty => if ty == nd.ty then SimpAlias x else foldCastConst getC cop s0
+               Just ty =>
+                 if ty == nd.ty then SimpAlias x
+                 else case (cop, ty, nd.ty) of
+                   (CastNumNarrow, TInt w1 Unsigned, TInt w2 _) =>
+                     if widthBits w1 < widthBits w2
+                       then SimpRewriteNode (InstCast CastZExt) [x]
+                     else if w1 == w2
+                       then SimpRewriteNode (InstCast CastBitcast) [x]
+                     else foldCastConst getC cop s0
+                   _ => foldCastConst getC cop s0
                _ => foldCastConst getC cop s0
            _ => foldCastConst getC cop s0
     (InstWhere, [c, t, f]) =>

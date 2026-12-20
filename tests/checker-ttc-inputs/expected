@@ -1,10 +1,20 @@
-warm 1 1 accepted
-warm 2 1 refused(ok)
-warm 2 2 accepted
-warm 1 2 refused(ok)
-warm 1 1 accepted
-cold 1 1 accepted
-cold 2 1 refused(ok)
-cold 2 2 accepted
-cold 1 2 refused(ok)
-cold 1 1 accepted
+direct warm 1 1 accepted
+direct warm 2 1 refused(ok)
+direct warm 2 2 accepted
+direct warm 1 2 refused(ok)
+direct warm 1 1 accepted
+direct cold 1 1 accepted
+direct cold 2 1 refused(ok)
+direct cold 2 2 accepted
+direct cold 1 2 refused(ok)
+direct cold 1 1 accepted
+via-same warm 1 1 accepted
+via-same warm 2 1 refused(ok)
+via-same warm 2 2 accepted
+via-same warm 1 2 refused(ok)
+via-same warm 1 1 accepted
+via-same cold 1 1 accepted
+via-same cold 2 1 refused(ok)
+via-same cold 2 2 accepted
+via-same cold 1 2 refused(ok)
+via-same cold 1 1 accepted

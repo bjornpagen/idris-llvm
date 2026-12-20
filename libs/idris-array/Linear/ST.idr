@@ -51,65 +51,76 @@ interface ST (0 s : Type) (0 a : Type) where
 execST : ST s a -> (1 st : s) -> STRes s a
 execST (MkST f) st = f st
 
+%inline
+bindSTRes : (1 r : STRes s a) -> (a -> ST s b) -> STRes s b
+bindSTRes (MkSTRes x st1) k = execST (k x) st1
+
+export %inline
+pureST : a -> ST s a
+pureST x = MkST (\st => MkSTRes x st)
+
+export %inline
+stBind : ST s a -> (a -> ST s b) -> ST s b
+stBind rx k = MkST (\st => bindSTRes (execST rx st) k)
+
+export %inline
+mapST : (a -> b) -> ST s a -> ST s b
+mapST f act = stBind act (\x => pureST (f x))
+
+export %inline
+apST : ST s (a -> b) -> ST s a -> ST s b
+apST rf rx = stBind rf (\f => stBind rx (\x => pureST (f x)))
+
 export
 Functor (ST s) where
-  map f act = MkST (\st =>
-    let MkSTRes x st1 = execST (act) st
-    in MkSTRes (f x) st1)
+  map f act = mapST f act
 
 export
 Applicative (ST s) where
-  pure x = MkST (\st => MkSTRes x st)
-  rf <*> rx = MkST (\st =>
-    let MkSTRes f st1 = execST (rf) st
-        MkSTRes x st2 = execST (rx) st1
-    in MkSTRes (f x) st2)
+  pure x = pureST x
+  rf <*> rx = apST rf rx
 
 export
 Monad (ST s) where
-  rx >>= k = MkST (\st =>
-    let MkSTRes x st1 = execST (rx) st
-    in execST (k x) st1)
+  rx >>= k = stBind rx k
 
-||| Strict sequencing for `ST` `do`-blocks. Avoiding `Prelude.(>>)`'s `Lazy`
-||| wrapper keeps `mb` statically specializable without allocating a memo cell
-||| or closure on every statement; explicit recursive `ST` functions should
-||| use the loop combinators below or bind with `_ <-`.
-export
-(>>) : ST s () -> ST s b -> ST s b
-ma >> mb = MkST (\st =>
-  let MkSTRes () st1 = execST (ma) st
-  in execST (mb) st1)
+||| Lazy sequencing for `ST` `do`-blocks. Matching `Prelude.(>>)`'s `Lazy`
+||| second operand avoids eagerly constructing subsequent statements and allows
+||| recursive `ST` functions without boxing memo cells on `runST`.
+export %inline
+(>>) : ST s () -> Lazy (ST s b) -> ST s b
+ma >> mb = stBind ma (\_ => Force mb)
+
+unwrapSTRes : (1 r : STRes () a) -> a
+unwrapSTRes (MkSTRes x ()) = x
 
 ||| Discharge a region-polymorphic `ST` computation into a pure value. The
 ||| rank-2 erased region `0 s` guarantees no `STRef`, `STArray`, `STVec`,
 ||| `STTable`, `STBitSet`, `Borrow`, or `ST s` closure can escape.
 export
 runST : ((0 s : Type) -> ST s a) -> a
-runST f =
-  let MkSTRes x () = execST (f ()) ()
-  in x
+runST f = unwrapSTRes (execST (f ()) ())
 
 ||| Run `act` only when `cond` holds, specializing directly on `act` without
 ||| boxing a runtime `ST` closure across the branch.
-export
-whenST : Bool -> ST s () -> ST s ()
-whenST cond act = MkST (\st => if cond then execST (act) st else MkSTRes () st)
+export %inline
+whenST : Bool -> Lazy (ST s ()) -> ST s ()
+whenST cond act = ifThenElse cond (Delay (Force act)) (Delay (pureST ()))
 
 ||| Run `act` only when `cond` is `False`, without boxing a runtime `ST` closure.
-export
-unlessST : Bool -> ST s () -> ST s ()
-unlessST cond act = MkST (\st => if cond then MkSTRes () st else execST (act) st)
+export %inline
+unlessST : Bool -> Lazy (ST s ()) -> ST s ()
+unlessST cond act = ifThenElse cond (Delay (pureST ())) (Delay (Force act))
 
 ||| Branch between two `ST` actions while keeping both arms specialized.
-export
-ifST : Bool -> ST s a -> ST s a -> ST s a
-ifST cond t f = MkST (\st => if cond then execST (t) st else execST (f) st)
+export %inline
+ifST : Bool -> Lazy (ST s a) -> Lazy (ST s a) -> ST s a
+ifST cond t f = ifThenElse cond (Delay (Force t)) (Delay (Force f))
 
 ||| Run `f x` when the `Maybe` holds `Just x`, specializing directly on `f`.
-export
+export %inline
 whenJustST : Maybe a -> (a -> ST s ()) -> ST s ()
-whenJustST m f = MkST (\st => case m of Nothing => MkSTRes () st; Just x => execST (f x) st)
+whenJustST m f = maybe (pureST ()) f m
 
 ------------------------------------------------------------------------------
 -- Low-Level Anchored Primitive Helpers
@@ -762,26 +773,30 @@ ctzNonZero64 w =
   let lowBit = prim__and_Bits64 w (0 - w)
   in cast (countBits64 (lowBit - 1))
 
+%inline
+readWordST : ArrayData Bits64 -> Int -> ST s Bits64
+readWordST words slot = MkST (\st =>
+  MkSTRes (unsafePerformIO (fromPrim (prim__arrayGet words slot))) st)
+
 forEachBitInWord : (base : Int) -> (word : Bits64) -> (left : Nat) ->
-                   (Nat -> ST s ()) -> (1 st : s) -> STRes s ()
-forEachBitInWord _ _ Z _ st = MkSTRes () st
-forEachBitInWord base word (S left) f st =
+                   (Nat -> ST s ()) -> ST s ()
+forEachBitInWord _ _ Z _ = pureST ()
+forEachBitInWord base word (S left) f =
   if word == 0
-    then MkSTRes () st
+    then pureST ()
     else let bit = base + ctzNonZero64 word
              next = prim__and_Bits64 word (word - 1)
-             MkSTRes () st1 = execST (f (cast bit)) st
-         in forEachBitInWord base next left f st1
+         in stBind (f (cast bit)) (\_ => forEachBitInWord base next left f)
 
 forEachWordGo : ArrayData Bits64 -> (slot : Int) -> (base : Int) -> (left : Nat) ->
-                (Nat -> ST s ()) -> (1 st : s) -> STRes s ()
-forEachWordGo _ _ _ Z _ st = MkSTRes () st
-forEachWordGo words slot base (S left) f st =
-  let word = unsafePerformIO (fromPrim (prim__arrayGet words slot))
-  in if word == 0
-       then forEachWordGo words (slot + 1) (base + 64) left f st
-       else let MkSTRes () st1 = forEachBitInWord base word 64 f st
-            in forEachWordGo words (slot + 1) (base + 64) left f st1
+                (Nat -> ST s ()) -> ST s ()
+forEachWordGo _ _ _ Z _ = pureST ()
+forEachWordGo words slot base (S left) f =
+  stBind (readWordST words slot) (\word =>
+    if word == 0
+      then forEachWordGo words (slot + 1) (base + 64) left f
+      else stBind (forEachBitInWord base word 64 f) (\_ =>
+             forEachWordGo words (slot + 1) (base + 64) left f))
 
 ||| Allocate an empty dense bitset covering bits `[0, nBits)`.
 export
@@ -869,7 +884,7 @@ countBitsST (MkSTBitSet _ nw words) = MkST (\st =>
 ||| 64-bit words in one check.
 export
 forEachBitST : STBitSet s -> (Nat -> ST s ()) -> ST s ()
-forEachBitST (MkSTBitSet _ nw words) f = MkST (\st => forEachWordGo words 0 0 nw f st)
+forEachBitST (MkSTBitSet _ nw words) f = forEachWordGo words 0 0 nw f
 
 ------------------------------------------------------------------------------
 -- Scoped Zero-Copy Read-Only Borrows
@@ -968,58 +983,39 @@ lenBorrowVec (MkBorrowVec len _) = len
 -- Strictly Tail-Recursive Loop Combinators
 ------------------------------------------------------------------------------
 
-forRangeGo : (i, left : Nat) -> (Nat -> ST s ()) -> (1 st : s) -> STRes s ()
-forRangeGo _ Z _ st = MkSTRes () st
-forRangeGo i (S left) f st =
-  let MkSTRes () st1 = execST (f i) st
-  in forRangeGo (S i) left f st1
+forRangeGo : (i, left : Nat) -> (Nat -> ST s ()) -> ST s ()
+forRangeGo _ Z _ = pureST ()
+forRangeGo i (S left) f = stBind (f i) (\_ => forRangeGo (S i) left f)
 
 ||| Run `f i` for every `i` in the half-open interval `[lo, hi)`.
-export
+export %inline
 forRangeST : (lo, hi : Nat) -> (Nat -> ST s ()) -> ST s ()
-forRangeST lo hi f = MkST (\st => forRangeGo lo (minus hi lo) f st)
-
-forDownGo : (left : Nat) -> (Nat -> ST s ()) -> (1 st : s) -> STRes s ()
-forDownGo Z _ st = MkSTRes () st
-forDownGo (S k) f st =
-  let MkSTRes () st1 = execST (f k) st
-  in forDownGo k f st1
+forRangeST lo hi f = MkST (\st => execST (forRangeGo lo (minus hi lo) f) st)
 
 ||| Run `f i` in descending order `hi - 1, hi - 2, ..., 0`.
 export
 forDownST : (hi : Nat) -> (Nat -> ST s ()) -> ST s ()
-forDownST hi f = MkST (\st => forDownGo hi f st)
-
-forEachGo : List a -> (a -> ST s ()) -> (1 st : s) -> STRes s ()
-forEachGo [] _ st = MkSTRes () st
-forEachGo (x :: xs) f st =
-  let MkSTRes () st1 = execST (f x) st
-  in forEachGo xs f st1
+forDownST Z _ = pureST ()
+forDownST (S k) f = stBind (f k) (\_ => forDownST k f)
 
 ||| Run `f x` for each element `x` of a list in order.
 export
 forEachST : List a -> (a -> ST s ()) -> ST s ()
-forEachST xs f = MkST (\st => forEachGo xs f st)
+forEachST [] _ = pureST ()
+forEachST (x :: xs) f = stBind (f x) (\_ => forEachST xs f)
 
-foldRangeGo : (i, left : Nat) -> acc -> (acc -> Nat -> ST s acc) -> (1 st : s) -> STRes s acc
-foldRangeGo _ Z acc _ st = MkSTRes acc st
-foldRangeGo i (S left) acc f st =
-  let MkSTRes acc1 st1 = execST (f acc i) st
-  in foldRangeGo (S i) left acc1 f st1
+foldRangeGo : (i, left : Nat) -> acc -> (acc -> Nat -> ST s acc) -> ST s acc
+foldRangeGo _ Z acc _ = pureST acc
+foldRangeGo i (S left) acc f = stBind (f acc i) (\acc1 => foldRangeGo (S i) left acc1 f)
 
 ||| Fold `f` across the half-open interval `[lo, hi)` starting from `init`.
-export
+export %inline
 foldRangeST : (lo, hi : Nat) -> acc -> (acc -> Nat -> ST s acc) -> ST s acc
-foldRangeST lo hi init f = MkST (\st => foldRangeGo lo (minus hi lo) init f st)
-
-whileFuelGo : Nat -> ST s Bool -> (1 st : s) -> STRes s ()
-whileFuelGo Z _ st = MkSTRes () st
-whileFuelGo (S k) cond st =
-  let MkSTRes keepGoing st1 = execST (cond) st
-  in if keepGoing then whileFuelGo k cond st1 else MkSTRes () st1
+foldRangeST lo hi init f = MkST (\st => execST (foldRangeGo lo (minus hi lo) init f) st)
 
 ||| Repeatedly execute `cond` up to `fuel` times, stopping as soon as it
 ||| returns `False`.
 export
 whileFuelST : Nat -> ST s Bool -> ST s ()
-whileFuelST fuel cond = MkST (\st => whileFuelGo fuel cond st)
+whileFuelST Z _ = pureST ()
+whileFuelST (S k) cond = stBind cond (\keepGoing => if keepGoing then whileFuelST k cond else pureST ())

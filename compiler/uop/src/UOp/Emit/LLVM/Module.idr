@@ -14,6 +14,7 @@ import Data.List
 import Data.Maybe
 import Data.String
 import Linear.ST
+import UOp.DisplayName
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.Analysis
@@ -65,10 +66,7 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
       (do relSym <- emitHelperFn mod "__idris_release_cells" lVoid "" [] CCC OptColdSize False (\ctx, _ => do
             -- Each CAF owns its current payload, never its static header.
             (_, roots) <- readSTRef mod.cafGlobals
-            forEachST roots (\(cell, sid) => do
-              let ty = TSum sid
-              value <- loadAt ctx (llvmTy mod.layouts ty) cell cellHeaderBytes wordBytes
-              emitDropOfTy ctx value ty DropFull)
+            emitReleaseCafRoots ctx roots
             emitRetVoid ctx)
           pure ("@__idris_program = private constant { ptr, i64, ptr } { ptr " ++ llvmGlobalRef bodySym
                 ++ ", i64 0, ptr " ++ llvmGlobalRef relSym ++ " }, align 8"))
@@ -168,18 +166,26 @@ emitModuleFn mod hasMainEntry idx = do
       retAttrs       = valueAttrs mod.layouts fg.retTy
   (fnTier, fnNoInline) <- map (fromMaybe (OptHot, False)) (readSTVec mod.fnOptTiers idx)
   let baseAttrs      = targetFnAttrs mod.opts fnTier fnNoInline
+      isOptHot       = case fnTier of OptHot => True; _ => False
+      isHotFn        = isOptHot && fnHotness mod.opts.profileHints fg.fnName == HotHint
       fullAttrs      = fmtAttrs
                          [ if baseAttrs == "" then Nothing else Just baseAttrs
                          , if noFree then Just "nofree" else Nothing
                          , if noFree && noSy then Just "nosync" else Nothing
                          , if mustProg then Just "mustprogress" else Nothing
+                         , if isHotFn then Just "hot" else Nothing
                          ]
   mGrp <- internAttrGroup mod fullAttrs
-  let dispName = demangleCrashFnName fg.fnName
+  let dispName = displayFnName fg.fnName
       mDbgLoc  = case mod.debugCtx of
                    Nothing => Nothing
                    Just _  => firstRealLoc fg.nodes <|> moduleFileFromDispName dispName
   (dbgHdr, dbgLoc) <- attachFnDebug mod dispName fg.fnName mDbgLoc
+  profMd <- case fnEntryCountHint mod.opts.profileHints fg.fnName of
+    Nothing => pure ""
+    Just cnt => do
+      mid <- internMd mod ("!{!\"function_entry_count\", i64 " ++ show cnt ++ "}")
+      pure (" !prof !" ++ show mid)
   let qual = case mod.shardRole of
                ShardSingle =>
                  (if hasMainEntry then "internal " else "")
@@ -190,7 +196,7 @@ emitModuleFn mod hasMainEntry idx = do
       ps   = formatParamList mod.layouts fg.params
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
-             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ " {"
+             ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ profMd ++ " {"
   withEmittedFnBuf mod hdr dbgLoc (\fb => case job of
     Just task => emitOrderedJob (MkEmitCtx mod fb) task
     Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC FreshCells)

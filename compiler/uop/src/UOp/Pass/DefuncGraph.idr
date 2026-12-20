@@ -87,6 +87,7 @@ mutual
   convert _ t@TF8E4M3 = pure (Just (Element t Refl))
   convert _ t@TF8E5M2 = pure (Just (Element t Refl))
   convert _ t@(TPacked4 _) = pure (Just (Element t Refl))
+  convert _ t@(TFin _) = pure (Just (Element t Refl))
 
   convertList : Closing s k -> List Ty ->
                 ST s (Maybe (Subset (List Ty) (\ts => closedTys k ts = True)))

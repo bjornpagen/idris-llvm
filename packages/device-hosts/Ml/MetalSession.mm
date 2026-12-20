@@ -352,6 +352,12 @@ struct MetalSession::Impl {
         });
       }
 
+      if (!buf.gpuAddress || buf.gpuAddress % pb.alignment != 0u) {
+        return std::unexpected(PlanError{
+            "Metal buffer does not satisfy the declared alignment", where,
+            ErrorRule::InvalidAlignment, "Use a supported backing alignment",
+        });
+      }
       ++made;
       total_bytes += alloc_len;
       role_bytes[static_cast<size_t>(pb.role)] += alloc_len;
@@ -434,7 +440,11 @@ struct MetalSession::Impl {
 
     const auto t0 = Clock::now();
     @autoreleasepool {
-      MTLCompileOptions* opts = makeCompileOptions(k.arith_contract);
+      // Compiled arrays already encode permitted contractions and reduction
+      // trees in MSL. Reassociation alone never licenses relaxed Metal math.
+      MTLCompileOptions* opts = makeCompileOptions(
+          std::holds_alternative<ArrayLaunch>(k.launch_abi) ? ArithContract::StrictOrder
+                                                         : k.arith_contract);
       NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
                                                   length:src.size()
                                                 encoding:NSUTF8StringEncoding];
@@ -733,27 +743,32 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
 
     const CachedPipeline& cp = impl_->pipeline_storage[*p_res];
     const KernelSpec& k = impl_->plan.kernels()[kidx];
-    const uint64_t tg_threads = static_cast<uint64_t>(launch->tg_x) *
-                                static_cast<uint64_t>(launch->tg_y) *
-                                static_cast<uint64_t>(launch->tg_z);
-    if (tg_threads > cp.max_total_threads_per_threadgroup) {
+    const auto limit = impl_->device.maxThreadsPerThreadgroup;
+    const uint64_t xy = static_cast<uint64_t>(launch->tg_x) * launch->tg_y;
+    if (launch->tg_x > limit.width || launch->tg_y > limit.height ||
+        launch->tg_z > limit.depth ||
+        xy > cp.max_total_threads_per_threadgroup / launch->tg_z) {
       return std::unexpected(PlanError{
-          "threadgroup thread count " + std::to_string(tg_threads) +
-              " exceeds pipeline maxTotalThreadsPerThreadgroup=" +
-              std::to_string(cp.max_total_threads_per_threadgroup),
+          "threadgroup exceeds the device axes or pipeline thread limit",
           "kernel." + k.id,
           ErrorRule::ThreadgroupExceeded,
           "reduce tg_x * tg_y * tg_z to <= maxTotalThreadsPerThreadgroup",
       });
     }
-    const uint64_t total_tg_mem =
-        k.threadgroup_mem_bytes + cp.static_threadgroup_memory_length;
-    if (total_tg_mem > impl_->device_info.max_threadgroup_memory_length) {
+    const uint64_t available = impl_->device_info.max_threadgroup_memory_length;
+    const auto* array = std::get_if<ArrayLaunch>(&k.launch_abi);
+    if (array && array->simd_width != cp.thread_execution_width) {
       return std::unexpected(PlanError{
-          "threadgroup memory " + std::to_string(total_tg_mem) +
-              "B exceeds device maxThreadgroupMemoryLength=" +
-              std::to_string(impl_->device_info.max_threadgroup_memory_length) +
-              "B",
+          "Metal SIMD width differs from the compiled schedule", "kernel." + k.id,
+          ErrorRule::DeviceUnsupported, "Compile for this Metal device",
+      });
+    }
+    if (cp.static_threadgroup_memory_length > available ||
+        (array ? array->static_scratch > available
+               : std::get<SessionLaunch>(k.launch_abi).dynamic_scratch >
+                     available - cp.static_threadgroup_memory_length)) {
+      return std::unexpected(PlanError{
+          "threadgroup memory exceeds the device limit",
           "kernel." + k.id,
           ErrorRule::ThreadgroupExceeded,
           "reduce dynamic or static threadgroup memory allocation",
@@ -817,8 +832,12 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
         for (const KernelBinding& b : k.bindings) {
           if (const auto* ba = std::get_if<BufferArg>(&b.payload)) {
             const PhysBufIdx pidx = impl_->plan.viewPhysicalBuffer(ba->view_idx);
-            const uint64_t off =
-                impl_->plan.viewPhysicalByteOffset(ba->view_idx);
+            // Array views keep their full footprint for validation. Their
+            // element offset is already present in the compiled index.
+            const auto& view = impl_->plan.views()[ba->view_idx];
+            const uint64_t off = std::holds_alternative<ArrayLaunch>(k.launch_abi)
+                ? impl_->plan.resolvedAllocs()[view.alloc_idx].phys_byte_offset
+                : impl_->plan.viewPhysicalByteOffset(ba->view_idx);
             [enc setBuffer:impl_->phys_buffers[pidx]
                     offset:static_cast<NSUInteger>(off)
                    atIndex:static_cast<NSUInteger>(b.slot)];
@@ -851,9 +870,9 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
               s.value);
         }
 
-        if (k.threadgroup_mem_bytes > 0u) {
-          [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(
-                                              k.threadgroup_mem_bytes)
+        if (const auto* session = std::get_if<SessionLaunch>(&k.launch_abi);
+            session && session->dynamic_scratch) {
+          [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(session->dynamic_scratch)
                                   atIndex:0u];
         }
 

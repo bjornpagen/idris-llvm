@@ -39,16 +39,19 @@ dumpLayoutTable lt =
     dumpSum si =
       let (untagged, niches) : (Nat, Nat) =
             case si.repr of
-              SLZeroWord                 => (0, 0)
-              SLPureEnum n               => (0, n)
-              SLNullPtrOption _ _ _ _    => (0, 1)
-              SLInlineProd _ _           => (0, 0)
-              SLInlineOption _ _ _ _     => (0, 1)
-              SLInlineEither _ _ _ _ _   => (0, 0)
-              SLSingle                   => (0, 0)
-              SLPtrNiche u n             => (u, n)
-              SLTagged                   => (0, 0)
+              SLZeroWord                   => (0, 0)
+              SLPureEnum n                 => (0, n)
+              SLNullPtrOption _ _ _ _      => (0, 1)
+              SLScalarNiche _ _ _ _ _ _    => (0, 1)
+              SLScalarEither _ _ _ _ _ _ _ => (0, 0)
+              SLBitPacked _ _ _            => (0, 0)
+              SLInlineProd _ _             => (0, 0)
+              SLInlineOption _ _ _ _       => (0, 1)
+              SLInlineEither _ _ _ _ _     => (0, 0)
+              SLSingle                     => (0, 0)
+              SLPtrNiche u n               => (u, n)
+              SLTagged                     => (0, 0)
       in "sum #" ++ show si.sumId ++ " [" ++ show (sumKind si) ++ "] maxCell="
          ++ show si.maxCellBytes ++ "B untagged=" ++ show untagged
-         ++ " niches=" ++ show niches ++ "\n"
+         ++ " niches=" ++ show niches ++ " repr=" ++ show si.repr ++ "\n"
          ++ concatMap dumpCtor si.ctors

@@ -1047,6 +1047,7 @@ justInj Refl = Refl
 literalMatchesScalar (CBits w s n) = literalOfConst (CBits w s n)
 literalMatchesScalar (CBool _)     = Refl
 literalMatchesScalar (CChar _)     = Refl
+literalMatchesScalar (CFin _ _)    = Refl
 literalMatchesScalar (CBig _)      = Refl
 literalMatchesScalar (CF64 _)      = Refl
 literalMatchesScalar CUnit         = Refl

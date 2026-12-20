@@ -121,6 +121,7 @@ scalarConst : ConstVal -> Maybe ConstVal
 scalarConst (CBits w s n) = Just (CBits w s (maskBits w n))
 scalarConst (CBool b)     = Just (CBool b)
 scalarConst (CChar c)     = Just (CChar c)
+scalarConst (CFin b v)    = Just (CFin b v)
 scalarConst (CBig n)      = Just (CBig n)
 scalarConst (CF64 b)      = Just (CF64 b)
 scalarConst _             = Nothing
@@ -130,6 +131,7 @@ public export
 scalarConstTy (CBits _ _ _) _ Refl = Refl
 scalarConstTy (CBool _)     _ Refl = Refl
 scalarConstTy (CChar _)     _ Refl = Refl
+scalarConstTy (CFin _ _)    _ Refl = Refl
 scalarConstTy (CBig _)      _ Refl = Refl
 scalarConstTy (CF64 _)      _ Refl = Refl
 scalarConstTy CUnit         _ Refl impossible
@@ -155,6 +157,7 @@ intConstShape (CChar _)     Refl impossible
 intConstShape (CBig _)      Refl impossible
 intConstShape (CStr _)      Refl impossible
 intConstShape (CAtom _ _)   Refl impossible
+intConstShape (CFin _ _)    Refl impossible
 
 public export
 0 boolConstShape : (c : ConstVal) -> constTy c = TBool -> (b : Bool ** c = CBool b)
@@ -166,6 +169,7 @@ boolConstShape (CChar _)     Refl impossible
 boolConstShape (CBig _)      Refl impossible
 boolConstShape (CStr _)      Refl impossible
 boolConstShape (CAtom _ _)   Refl impossible
+boolConstShape (CFin _ _)    Refl impossible
 
 0 charConstShape : (c : ConstVal) -> constTy c = TChar -> (ch : Char ** c = CChar ch)
 charConstShape (CChar ch)    Refl = (ch ** Refl)
@@ -176,6 +180,18 @@ charConstShape (CF64 _)      Refl impossible
 charConstShape (CBig _)      Refl impossible
 charConstShape (CStr _)      Refl impossible
 charConstShape (CAtom _ _)   Refl impossible
+charConstShape (CFin _ _)    Refl impossible
+
+0 finConstShape : (c : ConstVal) -> constTy c = TFin b -> (v : Bits64 ** c = CFin b v)
+finConstShape (CFin _ v)    Refl = (v ** Refl)
+finConstShape CUnit         Refl impossible
+finConstShape (CBool _)     Refl impossible
+finConstShape (CBits _ _ _) Refl impossible
+finConstShape (CF64 _)      Refl impossible
+finConstShape (CChar _)     Refl impossible
+finConstShape (CBig _)      Refl impossible
+finConstShape (CStr _)      Refl impossible
+finConstShape (CAtom _ _)   Refl impossible
 
 0 vecConstAbsurd : (c : ConstVal) -> constTy c = TVec n el -> Void
 vecConstAbsurd CUnit         Refl impossible
@@ -186,6 +202,7 @@ vecConstAbsurd (CChar _)     Refl impossible
 vecConstAbsurd (CBig _)      Refl impossible
 vecConstAbsurd (CStr _)      Refl impossible
 vecConstAbsurd (CAtom _ _)   Refl impossible
+vecConstAbsurd (CFin _ _)    Refl impossible
 
 0 floatConstShape : (0 flt : IsArithFloat t) -> (c : ConstVal) -> constTy c = t ->
                     (b : Bits64 ** (t = TF64, c = CF64 b))
@@ -197,6 +214,7 @@ floatConstShape AFF64  (CChar _)     Refl impossible
 floatConstShape AFF64  (CBig _)      Refl impossible
 floatConstShape AFF64  (CStr _)      Refl impossible
 floatConstShape AFF64  (CAtom _ _)   Refl impossible
+floatConstShape AFF64  (CFin _ _)    Refl impossible
 floatConstShape AFF16  CUnit         Refl impossible
 floatConstShape AFF16  (CBool _)     Refl impossible
 floatConstShape AFF16  (CBits _ _ _) Refl impossible
@@ -205,6 +223,7 @@ floatConstShape AFF16  (CChar _)     Refl impossible
 floatConstShape AFF16  (CBig _)      Refl impossible
 floatConstShape AFF16  (CStr _)      Refl impossible
 floatConstShape AFF16  (CAtom _ _)   Refl impossible
+floatConstShape AFF16  (CFin _ _)    Refl impossible
 floatConstShape AFBF16 CUnit         Refl impossible
 floatConstShape AFBF16 (CBool _)     Refl impossible
 floatConstShape AFBF16 (CBits _ _ _) Refl impossible
@@ -213,6 +232,7 @@ floatConstShape AFBF16 (CChar _)     Refl impossible
 floatConstShape AFBF16 (CBig _)      Refl impossible
 floatConstShape AFBF16 (CStr _)      Refl impossible
 floatConstShape AFBF16 (CAtom _ _)   Refl impossible
+floatConstShape AFBF16 (CFin _ _)    Refl impossible
 floatConstShape AFF32  CUnit         Refl impossible
 floatConstShape AFF32  (CBool _)     Refl impossible
 floatConstShape AFF32  (CBits _ _ _) Refl impossible
@@ -221,6 +241,7 @@ floatConstShape AFF32  (CChar _)     Refl impossible
 floatConstShape AFF32  (CBig _)      Refl impossible
 floatConstShape AFF32  (CStr _)      Refl impossible
 floatConstShape AFF32  (CAtom _ _)   Refl impossible
+floatConstShape AFF32  (CFin _ _)    Refl impossible
 
 0 evalAluUnaryTy : {0 tenv : TypeEnv} -> {0 op : AluOp} -> {0 a, r : Ty} ->
                    (0 tyOk : AluUnaryTyping op a r) -> (c : ConstVal) -> (0 cTy : constTy c = a) ->
@@ -252,7 +273,7 @@ evalAluUnaryTy (AUTLog2  {flt}) c cTy _ eq = let (_ ** (Refl, Refl)) = floatCons
 evalAluUnaryTy (AUTRsqrt {flt}) c cTy _ eq = let (_ ** (Refl, Refl)) = floatConstShape flt c cTy in case eq of Refl impossible
 evalAluUnaryTy AUTSplat         c _   _ eq = case c of
   CUnit => absurd eq; CBool _ => absurd eq; CBits _ _ _ => absurd eq; CF64 _ => absurd eq
-  CChar _ => absurd eq; CBig _ => absurd eq; CStr _ => absurd eq; CAtom _ _ => absurd eq
+  CChar _ => absurd eq; CBig _ => absurd eq; CStr _ => absurd eq; CAtom _ _ => absurd eq; CFin _ _ => absurd eq
 
 0 unguardBin : {0 op : AluOp} -> {0 w : Width} -> {0 s : Signedness} -> {0 a, b : Integer} -> {0 res : ConstVal} ->
                evalAluConst op [CBits w s a, CBits w s b] = Just res ->
@@ -326,6 +347,12 @@ evalAluBinTy ABTEqBool   c1 c2 t1 t2 _ eq = let (_ ** Refl) = boolConstShape c1 
 evalAluBinTy ABTNeBool   c1 c2 t1 t2 _ eq = let (_ ** Refl) = boolConstShape c1 t1; (_ ** Refl) = boolConstShape c2 t2 in case eq of Refl => (Refl, Refl)
 evalAluBinTy ABTEqChar   c1 c2 t1 t2 _ eq = let (_ ** Refl) = charConstShape c1 t1; (_ ** Refl) = charConstShape c2 t2 in case eq of Refl => (Refl, Refl)
 evalAluBinTy ABTNeChar   c1 c2 t1 t2 _ eq = let (_ ** Refl) = charConstShape c1 t1; (_ ** Refl) = charConstShape c2 t2 in case eq of Refl => (Refl, Refl)
+evalAluBinTy (ABTEqFin {b}) c1 c2 t1 t2 _ eq =
+  let (_ ** Refl) = finConstShape c1 t1; (_ ** Refl) = finConstShape c2 t2
+  in rewrite sym (guardJustElim (b == b) eq) in (Refl, Refl)
+evalAluBinTy (ABTNeFin {b}) c1 c2 t1 t2 _ eq =
+  let (_ ** Refl) = finConstShape c1 t1; (_ ** Refl) = finConstShape c2 t2
+  in rewrite sym (guardJustElim (b == b) eq) in (Refl, Refl)
 evalAluBinTy (ABTFEq {flt}) c1 c2 t1 t2 _ eq =
   let (_ ** (Refl, Refl)) = floatConstShape flt c1 t1; (_ ** (_, Refl)) = floatConstShape flt c2 t2 in case eq of Refl => (Refl, Refl)
 evalAluBinTy (ABTFNe {flt}) c1 c2 t1 t2 _ eq =
@@ -411,6 +438,7 @@ bigConstShape (CF64 _)      Refl impossible
 bigConstShape (CChar _)     Refl impossible
 bigConstShape (CStr _)      Refl impossible
 bigConstShape (CAtom _ _)   Refl impossible
+bigConstShape (CFin _ _)    Refl impossible
 
 0 hasConstTy : Ty -> Bool
 hasConstTy TUnit      = True
@@ -421,6 +449,7 @@ hasConstTy TChar      = True
 hasConstTy TBig       = True
 hasConstTy TStr       = True
 hasConstTy (TSum _)   = True
+hasConstTy (TFin _)   = True
 hasConstTy _          = False
 
 0 constAlwaysHasConstTy : (c : ConstVal) -> hasConstTy (constTy c) = True
@@ -432,6 +461,7 @@ constAlwaysHasConstTy (CChar _)     = Refl
 constAlwaysHasConstTy (CBig _)      = Refl
 constAlwaysHasConstTy (CStr _)      = Refl
 constAlwaysHasConstTy (CAtom _ _)   = Refl
+constAlwaysHasConstTy (CFin _ _)    = Refl
 
 0 noConstOf : {0 t : Ty} -> (0 no : hasConstTy t = False) -> (c : ConstVal) -> constTy c = t -> Void
 noConstOf no c eq = absurd (trans (sym (constAlwaysHasConstTy c)) (trans (cong hasConstTy eq) no))
@@ -439,6 +469,15 @@ noConstOf no c eq = absurd (trans (sym (constAlwaysHasConstTy c)) (trans (cong h
 0 justCF64Ty : {0 tenv : TypeEnv} -> {0 b : Bits64} -> {0 res : ConstVal} ->
                Just (CF64 b) = Just res -> (constTy res = TF64, constValid tenv res = True)
 justCF64Ty Refl = (Refl, Refl)
+
+0 finBitcastHelp : {0 tenv : TypeEnv} -> {0 b, v : Bits64} -> {0 res : ConstVal} ->
+                   (w : Width) ->
+                   evalCastConst CastBitcast (TInt w Unsigned) (CFin b v) = Just res ->
+                   (constTy res = TInt w Unsigned, constValid tenv res = True)
+finBitcastHelp W8  eq = rewrite sym (guardJustElim (finBoundWidth b == W8)  eq) in (Refl, Refl)
+finBitcastHelp W16 eq = rewrite sym (guardJustElim (finBoundWidth b == W16) eq) in (Refl, Refl)
+finBitcastHelp W32 eq = rewrite sym (guardJustElim (finBoundWidth b == W32) eq) in (Refl, Refl)
+finBitcastHelp W64 eq = rewrite sym (guardJustElim (finBoundWidth b == W64) eq) in (Refl, Refl)
 
 0 evalBitcastTy : {0 tenv : TypeEnv} -> {0 a, r : Ty} -> (0 cb : CanBitcast a r) ->
                   (c : ConstVal) -> (0 cTy : constTy c = a) -> (res : ConstVal) ->
@@ -462,6 +501,12 @@ evalBitcastTy BitcastF8E5M2I8   c cTy _ _  = void (noConstOf Refl c cTy)
 evalBitcastTy BitcastI8Packed4  c cTy _ eq = let (_ ** Refl) = intConstShape c cTy in absurd eq
 evalBitcastTy BitcastPacked4I8  c cTy _ _  = void (noConstOf Refl c cTy)
 evalBitcastTy BitcastCharU32    c cTy _ eq = let (_ ** Refl) = charConstShape c cTy in case eq of Refl => (Refl, Refl)
+evalBitcastTy (BitcastFinUInt {b}) c cTy _ eq =
+  let (_ ** Refl) = finConstShape c cTy
+  in finBitcastHelp (finBoundWidth b) eq
+evalBitcastTy (BitcastUIntFin {b}) c cTy _ eq =
+  let (_ ** Refl) = intConstShape c cTy
+  in rewrite sym (guardJustElim (finBoundWidth b == finBoundWidth b) eq) in (Refl, Refl)
 
 public export
 0 evalCastTy : {0 tenv : TypeEnv} -> {0 cop : CastOp} -> {0 a, resTy : Ty} ->
@@ -483,6 +528,7 @@ evalCastTy (CTFPToUI {flt} {w}) c cTy _ eq =
   in rewrite sym eqR in (Refl, Refl)
 evalCastTy (CTBitcast cb)      c cTy res eq = evalBitcastTy cb c cTy res eq
 evalCastTy CTNumWiden          c cTy _ eq = let (_ ** Refl) = intConstShape c cTy in case eq of Refl => (Refl, Refl)
+evalCastTy CTFinWiden          c cTy _ eq = let (_ ** Refl) = finConstShape c cTy in case eq of Refl => (Refl, Refl)
 evalCastTy (CTNumWidenFloat {fltA} {fltB}) c cTy _ eq =
   let (_ ** (Refl, Refl)) = floatConstShape fltA c cTy
   in case fltB of AFF16 => absurd eq; AFBF16 => absurd eq; AFF32 => absurd eq; AFF64 => absurd eq

@@ -12,15 +12,15 @@ opts = "--total"
 
 modules
   = UOp.Bits, UOp.Effects, UOp.Types, UOp.ExtSym, UOp.Module, UOp.Op
-  , UOp.Typed, UOp.Switch, UOp.HashName, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
-  , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.Layout
+  , UOp.Typed, UOp.Switch, UOp.HashName, UOp.DisplayName, UOp.Arena, UOp.Wire, UOp.Contract, UOp.Rust, UOp.Codec, UOp.Props, UOp.TargetProofs
+  , UOp.Request, UOp.Pass.STTables, UOp.Pass.STDbm, UOp.Pass.OptNotes, UOp.Pass.Layout, UOp.Pass.ProfileHints
   , UOp.Pass.DefuncTypes, UOp.Pass.DefuncGraph, UOp.Pass.DefuncLift
   , UOp.Pass.DefuncCollect, UOp.Pass.Defunc, UOp.Pass.Suspension
   , UOp.Pass.InlineUtil, UOp.Pass.InlineGraph, UOp.Pass.InlineScore
   , UOp.Pass.InlineFold, UOp.Pass.InlineSwitch, UOp.Pass.InlineClone
   , UOp.Pass.InlineJoinUnbox, UOp.Pass.InlineJoin, UOp.Pass.InlineMemo
   , UOp.Pass.InlineCaf, UOp.Pass.InlineEnv, UOp.Pass.InlineFuse
-  , UOp.Pass.Demand, UOp.Pass.InlineSpec, UOp.Pass.Inline, UOp.Pass.Transition
+  , UOp.Pass.Demand, UOp.Pass.InlineSpec, UOp.Pass.Inline, UOp.Pass.Transition, UOp.Pass.ScalarSplit
   , UOp.Pass.Zone, UOp.Pass.RewritePure, UOp.Pass.Dce, UOp.Pass.Rewrite
   , UOp.Pass.DivConst, UOp.Pass.Aegraph, UOp.Pass.StrWriter
   , UOp.Pass.SoAUnboxTypes, UOp.Pass.SoAUnboxPlan, UOp.Pass.SoAUnboxApply

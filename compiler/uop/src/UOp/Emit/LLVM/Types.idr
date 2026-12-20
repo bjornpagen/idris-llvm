@@ -46,10 +46,11 @@ record LlvmEmitOptions where
   debugInfo      : Bool
   programName    : String
   rustImports    : RustRegistry
+  profileHints   : ProfileHints
 
 public export
 defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports
+defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports emptyProfileHints
 
 -- 2. Closed LLVM IR Type & Value Representations
 
@@ -135,13 +136,16 @@ mutual
     TF64 => lF64; TF32 => lF32; TF16 => lF16; TBF16 => lBF16
     TF8E4M3 => lI8; TF8E5M2 => lI8; TPacked4 _ => lI8
     TVec n el => LVec n (llvmTyFuel k lays el)
-    TChar => lI32; TBig => lI64; TBuilder => lBuilderTy
+    TChar => lI32; TFin b => LInt (widthBits (finBoundWidth b)); TBig => lI64; TBuilder => lBuilderTy
     TSum sid => case findSum sid lays of
       Just si => case si.repr of
-        SLZeroWord                  => lI8
-        SLPureEnum nc               => LInt (enumBits nc)
-        SLNullPtrOption _ _ _ pty   => if pty == TBig then lI64 else lPtr
-        SLInlineProd slots _        => LStruct False (llvmTyListFuel k lays (map snd slots))
+        SLZeroWord                   => lI8
+        SLPureEnum nc                => LInt (enumBits nc)
+        SLNullPtrOption _ _ _ pty    => if pty == TBig then lI64 else lPtr
+        SLScalarNiche _ _ _ _ nw _   => LInt (widthBits nw)
+        SLScalarEither _ _ _ _ _ w _ => LInt (widthBits w)
+        SLBitPacked _ w _            => LInt (widthBits w)
+        SLInlineProd slots _         => LStruct False (llvmTyListFuel k lays (map snd slots))
         SLInlineOption _ _ slots _  => LStruct False (lI8 :: llvmTyListFuel k lays (map snd slots))
         SLInlineEither t0 _ _ _ _   => LStruct False [lI8, llvmTyFuel k lays t0]
         _                           => lPtr

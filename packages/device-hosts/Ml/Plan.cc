@@ -1854,7 +1854,7 @@ std::expected<ValidatedPlan, PlanError> parseExecutionPlan(
             "format: <tg_x>x<tg_y>x<tg_z>",
         });
       }
-      if (!parseU64Strict(trimView(cols[9]), k.threadgroup_mem_bytes)) {
+      if (!parseU64Strict(trimView(cols[9]), std::get<SessionLaunch>(k.launch_abi).dynamic_scratch)) {
         return std::unexpected(PlanError{
             "invalid threadgroup_mem_bytes",
             where,

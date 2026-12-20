@@ -144,8 +144,11 @@ C
   [ -z "$msg" ] || { echo "$msg" >&2; exit 1; }
   "$llvm_bin/llc" -filetype=obj "$d/opt.bc" -o "$d/add.o" || exit 1
   "$llvm_bin/wasm-ld" -mwasm64 --no-entry --export=add "$d/add.o" -o "$d/add.wasm" || exit 1
-  "$llvm_bin/llvm-readobj" --file-headers "$d/add.wasm" | grep -q '^Arch: wasm64$' &&
-    "$llvm_bin/llvm-objdump" -d "$d/add.wasm" | grep -q 'f32x4\.add'
+  # An early grep match can close the pipe while LLVM is still writing.
+  "$llvm_bin/llvm-readobj" --file-headers "$d/add.wasm" > "$d/headers" &&
+    grep -q '^Arch: wasm64$' "$d/headers" &&
+    "$llvm_bin/llvm-objdump" -d "$d/add.wasm" > "$d/disassembly" &&
+    grep -q 'f32x4\.add' "$d/disassembly"
 )
 
 llvm_stage2_current() {

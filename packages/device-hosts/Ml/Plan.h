@@ -273,6 +273,17 @@ struct KernelBinding {
       ScalarConstArg{};
 };
 
+// An emitted kernel indexes original backings itself and declares scratch
+// in the shader. A hand-authored session binds views and dynamic scratch.
+struct ArrayLaunch {
+  uint32_t simd_width;
+  uint64_t static_scratch;
+};
+
+struct SessionLaunch {
+  uint64_t dynamic_scratch = 0;
+};
+
 struct KernelSpec {
   std::string id;
   std::string msl_source_path;
@@ -287,7 +298,7 @@ struct KernelSpec {
   uint32_t tg_x = 1;
   uint32_t tg_y = 1;
   uint32_t tg_z = 1;
-  uint64_t threadgroup_mem_bytes = 0;
+  std::variant<SessionLaunch, ArrayLaunch> launch_abi;
   std::vector<KernelIdx> depends_on;
 };
 

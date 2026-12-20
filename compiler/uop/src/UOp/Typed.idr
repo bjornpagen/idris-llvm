@@ -57,6 +57,7 @@ data ConstVal : Type where
   CBig          : Integer -> ConstVal
   CStr          : String -> ConstVal
   CAtom         : (sumId : Nat) -> (ctorTag : Nat) -> ConstVal
+  CFin          : (bound : Bits64) -> (val : Bits64) -> ConstVal
 
 ||| Dispatch observes the represented value, including the sign bit.
 public export
@@ -64,6 +65,7 @@ switchKey : ConstVal -> Maybe Integer
 switchKey (CBits w s raw) = Just (interpBits w s raw)
 switchKey (CBool b) = Just (if b then 1 else 0)
 switchKey (CChar c) = Just (cast (ord c))
+switchKey (CFin _ v) = Just (cast v)
 switchKey _ = Nothing
 
 public export
@@ -81,6 +83,7 @@ constTy (CChar _)       = TChar
 constTy (CBig _)        = TBig
 constTy (CStr _)        = TStr
 constTy (CAtom sid _)   = TSum sid
+constTy (CFin b _)      = TFin b
 
 public export
 constValid : TypeEnv -> ConstVal -> Bool
@@ -97,6 +100,7 @@ eqConstVal (CChar a) (CChar b) = a == b
 eqConstVal (CBig a) (CBig b) = a == b
 eqConstVal (CStr a) (CStr b) = a == b
 eqConstVal (CAtom s1 c1) (CAtom s2 c2) = s1 == s2 && c1 == c2
+eqConstVal (CFin b1 v1) (CFin b2 v2) = b1 == b2 && v1 == v2
 eqConstVal _ _ = False
 
 public export
@@ -171,6 +175,8 @@ evalAluConst AluEq [CBool a, CBool b] = Just (CBool (a == b))
 evalAluConst AluNe [CBool a, CBool b] = Just (CBool (a /= b))
 evalAluConst AluEq [CChar a, CChar b] = Just (CBool (a == b))
 evalAluConst AluNe [CChar a, CChar b] = Just (CBool (a /= b))
+evalAluConst AluEq [CFin b1 a, CFin b2 b] = guardJust (b1 == b2) (CBool (a == b))
+evalAluConst AluNe [CFin b1 a, CFin b2 b] = guardJust (b1 == b2) (CBool (a /= b))
 evalAluConst _ _ = Nothing
 
 public export
@@ -187,7 +193,12 @@ evalCastConst CastBitcast TF64 (CBits W64 _ a) = Just (CF64 (cast (maskBits W64 
 evalCastConst CastBitcast (TInt W64 s2) (CF64 bits) = Just (canonicalBits W64 s2 (cast bits))
 evalCastConst CastNumNarrow TChar (CBits w s a) = Just (CChar (chr (cast (intToCharCode w s a))))
 evalCastConst CastBitcast (TInt W32 Unsigned) (CChar c) = Just (canonicalBits W32 Unsigned (cast (ord c)))
+evalCastConst CastBitcast (TInt w Unsigned) (CFin b v) =
+  guardJust (finBoundWidth b == w) (canonicalBits w Unsigned (cast v))
+evalCastConst CastBitcast (TFin b) (CBits w Unsigned a) =
+  guardJust (finBoundWidth b == w) (CFin b (cast (maskBits w a)))
 evalCastConst CastNumWiden TBig (CBits w s a) = Just (CBig (interpBits w s a))
+evalCastConst CastNumWiden TBig (CFin _ v) = Just (CBig (cast v))
 evalCastConst CastNumNarrow (TInt w s) (CBig n) = Just (canonicalBits w s n)
 evalCastConst CastFPToUI (TInt w Unsigned) (CF64 b) = map (canonicalBits w Unsigned) (finiteF64ToBits w b)
 evalCastConst CastFPToSI (TInt w Signed) (CF64 b) = map (canonicalBits w Signed) (finiteF64ToBits w b)

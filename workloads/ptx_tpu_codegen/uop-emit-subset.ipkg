@@ -22,9 +22,11 @@ modules
   , UOp.Arena
   , UOp.TargetProofs
   , UOp.Wire
+  , UOp.Pass.OptNotes
   , UOp.Pass.Layout
   , UOp.Pass.Borrow
   , UOp.Pass.InlineUtil
+  , UOp.Pass.InlineGraph
   , UOp.Pass.STTables
   , UOp.Pass.TailLoop
   , UOp.Pass.ArraysFuse

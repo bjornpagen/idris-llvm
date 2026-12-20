@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
 # T02 regression: five-step fixed-timestamp transitive public import soundness
-# (Leaf -> Via -> Main) plus cold-oracle parity.
+# (direct `import public Leaf` and `Via.same = value`) plus cold-oracle parity.
 set -eu
 
 COMPILER="${IDRIS_LLVM_COMPILER:-}"
 PREFIX="${IDRIS_LLVM_PREFIX:-}"
-if [ -z "$COMPILER" ]; then
+if [ -z "$COMPILER" ] || [ -z "$PREFIX" ]; then
   echo "Set IDRIS_LLVM_COMPILER and IDRIS_LLVM_PREFIX" >&2
   exit 2
 fi
@@ -15,23 +15,24 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/checker-ttc-inputs.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-run_step() {
-  mode="$1"
-  leaf_val="$2"
-  expect_val="$3"
-  dir="$TMP/$mode"
-  mkdir -p "$dir"
+write_sources() {
+  variant="$1"
+  dir="$2"
+  leaf_val="$3"
+  expect_val="$4"
   cat > "$dir/Leaf.idr" <<EOF
 module Leaf
 public export
 value : Nat
 value = $leaf_val
 EOF
-  cat > "$dir/Via.idr" <<'EOF'
+  case "$variant" in
+    direct)
+      cat > "$dir/Via.idr" <<'EOF'
 module Via
 import public Leaf
 EOF
-  cat > "$dir/Main.idr" <<EOF
+      cat > "$dir/Main.idr" <<EOF
 module Main
 import Via
 %unbound_implicits off
@@ -40,25 +41,71 @@ ok = Refl
 main : IO ()
 main = putStrLn "ok"
 EOF
+      ;;
+    via-same)
+      cat > "$dir/Via.idr" <<'EOF'
+module Via
+import public Leaf
+public export
+same : Nat
+same = value
+EOF
+      cat > "$dir/Main.idr" <<EOF
+module Main
+import Via
+ok : Via.same = $expect_val
+ok = Refl
+main : IO ()
+main = printLn same
+EOF
+      ;;
+    *)
+      echo "unknown variant: $variant" >&2
+      exit 2
+      ;;
+  esac
+}
+
+run_step() {
+  variant="$1"
+  mode="$2"
+  leaf_val="$3"
+  expect_val="$4"
+  dir="$TMP/$variant/$mode"
+  mkdir -p "$dir"
+  write_sources "$variant" "$dir" "$leaf_val" "$expect_val"
   touch -t 200101010000 "$dir/Leaf.idr" "$dir/Via.idr" "$dir/Main.idr"
   if [ "$mode" = "cold" ]; then
     rm -rf "$dir/out.uir" "$dir/out.uir.idris-build"
   fi
-  if "$COMPILER" --prefix "$PREFIX" --total --emit=request -o "$dir/out.uir" "$dir/Main.idr" >"$dir/out.log" 2>&1; then
-    echo "$mode $leaf_val $expect_val accepted"
-  else
-    if grep -q "ok" "$dir/out.log"; then
-      echo "$mode $leaf_val $expect_val refused(ok)"
-    else
-      echo "$mode $leaf_val $expect_val refused(other)"
+  code=0
+  "$COMPILER" --prefix "$PREFIX" --total --emit=request -o "$dir/out.uir" "$dir/Main.idr" >"$dir/out.log" 2>&1 || code=$?
+  case "$code" in
+    0)
+      echo "$variant $mode $leaf_val $expect_val accepted"
+      ;;
+    3)
+      if grep -Fq 'While processing right hand side of ok' "$dir/out.log"; then
+        echo "$variant $mode $leaf_val $expect_val refused(ok)"
+      else
+        echo "unexpected exit 3 without ok RHS diagnostic ($variant $mode $leaf_val $expect_val)" >&2
+        cat "$dir/out.log" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "unexpected exit $code ($variant $mode $leaf_val $expect_val)" >&2
       cat "$dir/out.log" >&2
-    fi
-  fi
+      exit 1
+      ;;
+  esac
 }
 
-for mode in warm cold; do
-  for pair in "1 1" "2 1" "2 2" "1 2" "1 1"; do
-    set -- $pair
-    run_step "$mode" "$1" "$2"
+for variant in direct via-same; do
+  for mode in warm cold; do
+    for pair in "1 1" "2 1" "2 2" "1 2" "1 1"; do
+      set -- $pair
+      run_step "$variant" "$mode" "$1" "$2"
+    done
   done
 done

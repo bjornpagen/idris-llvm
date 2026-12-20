@@ -285,6 +285,33 @@ decodeBits64LE (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: bs) =
   in Right (cast n, bs)
 decodeBits64LE _ = Left ErrEOF
 
+export
+0 decodeBits64LELe : (bs : List Bits8) -> (v : Bits64) -> (r : List Bits8) ->
+                     decodeBits64LE bs = Right (v, r) -> LTE (length r) (length bs)
+decodeBits64LELe (_ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _) _ _ Refl =
+  lteSuccRight (lteSuccRight (lteSuccRight (lteSuccRight
+    (lteSuccRight (lteSuccRight (lteSuccRight (lteSuccRight reflexive)))))))
+decodeBits64LELe [] _ _ prf = absurd prf
+decodeBits64LELe [_] _ _ prf = absurd prf
+decodeBits64LELe [_, _] _ _ prf = absurd prf
+decodeBits64LELe [_, _, _] _ _ prf = absurd prf
+decodeBits64LELe [_, _, _, _] _ _ prf = absurd prf
+decodeBits64LELe [_, _, _, _, _] _ _ prf = absurd prf
+decodeBits64LELe [_, _, _, _, _, _] _ _ prf = absurd prf
+decodeBits64LELe [_, _, _, _, _, _, _] _ _ prf = absurd prf
+
+public export
+decodeBits64LEBoundAux : (bs : List Bits8) -> (res : Either WireError (Bits64, List Bits8)) ->
+                         (0 eq : decodeBits64LE bs = res) ->
+                         Either WireError (Bits64, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+decodeBits64LEBoundAux _  (Left err)     _  = Left err
+decodeBits64LEBoundAux bs (Right (v, r)) eq = Right (v, Element r (decodeBits64LELe bs v r eq))
+
+public export
+decodeBits64LEBound : (bs : List Bits8) ->
+                      Either WireError (Bits64, Subset (List Bits8) (\r => LTE (length r) (length bs)))
+decodeBits64LEBound bs = decodeBits64LEBoundAux bs (decodeBits64LE bs) Refl
+
 encodeIntegerMag : Nat -> Integer -> List Bits8
 encodeIntegerMag Z _ = []
 encodeIntegerMag (S k) n =
@@ -482,7 +509,7 @@ data TyTag
   = TyTUnit | TyTBool | TyTInt | TyTF64 | TyTChar | TyTBig | TyTStr | TyTBuilder
   | TyTSum | TyTProd | TyTArray | TyTLArray | TyTBuffer | TyTIORef | TyTIOArray
   | TyTClosure | TyTMemo | TyTHolePtr | TyTReuseTok | TyTF32 | TyTF16 | TyTBF16
-  | TyTF8E4M3 | TyTF8E5M2 | TyTPacked4 | TyTVec
+  | TyTF8E4M3 | TyTF8E5M2 | TyTPacked4 | TyTVec | TyTFin
 
 public export
 tyTagCode : TyTag -> Bits8
@@ -512,6 +539,7 @@ tyTagCode TyTF8E4M3   = 24
 tyTagCode TyTF8E5M2   = 25
 tyTagCode TyTPacked4  = 26
 tyTagCode TyTVec      = 27
+tyTagCode TyTFin      = 28
 
 public export
 allTyTags : List TyTag
@@ -519,7 +547,7 @@ allTyTags =
   [ TyTUnit, TyTBool, TyTInt, TyTF64, TyTChar, TyTBig, TyTStr, TyTBuilder
   , TyTSum, TyTProd, TyTArray, TyTLArray, TyTBuffer, TyTIORef, TyTIOArray
   , TyTClosure, TyTMemo, TyTHolePtr, TyTReuseTok, TyTF32, TyTF16, TyTBF16
-  , TyTF8E4M3, TyTF8E5M2, TyTPacked4, TyTVec
+  , TyTF8E4M3, TyTF8E5M2, TyTPacked4, TyTVec, TyTFin
   ]
 
 public export
@@ -578,6 +606,7 @@ encodeTyOnto TF8E4M3       acc = tyTagCode TyTF8E4M3 :: acc
 encodeTyOnto TF8E5M2       acc = tyTagCode TyTF8E5M2 :: acc
 encodeTyOnto (TPacked4 k)  acc = tyTagCode TyTPacked4 :: packed4Code k :: acc
 encodeTyOnto (TVec n a)    acc = tyTagCode TyTVec :: encodeNat n ++ encodeTyOnto a acc
+encodeTyOnto (TFin b)      acc = tyTagCode TyTFin :: encodeBits64LE b ++ acc
 
 encodeTyElemsOnto []        acc = acc
 encodeTyElemsOnto (t :: ts) acc = encodeTyOnto t (encodeTyElemsOnto ts acc)
@@ -672,6 +701,9 @@ decodeTyAcc (tag :: rest) (Access rec) =
       bindE (decodeNatBound rest) $ \(n, Element r1 q) =>
       bindE (decodeTyAcc r1 (rec r1 (LTESucc q))) $ \(el, Element r2 p2) =>
       Right (TVec n el, Element r2 (transitive p2 (lteSuccRight q)))
+    Just TyTFin =>
+      bindE (decodeBits64LEBound rest) $ \(b, Element r1 q) =>
+      Right (TFin b, Element r1 (LTESucc q))
 
 decodeTyListAcc Z bs _ = Right ([], Element bs reflexive)
 decodeTyListAcc (S n) bs (Access rec) =
@@ -700,7 +732,7 @@ decodeLoc bs =
   Right (MkLoc f ln cl, r3)
 
 public export
-data ConstTag = CTUnit | CTBool | CTBits | CTF64 | CTChar | CTBig | CTStr | CTAtom
+data ConstTag = CTUnit | CTBool | CTBits | CTF64 | CTChar | CTBig | CTStr | CTAtom | CTFin
 
 public export
 constTagCode : ConstTag -> Bits8
@@ -712,10 +744,11 @@ constTagCode CTChar = 4
 constTagCode CTBig  = 5
 constTagCode CTStr  = 6
 constTagCode CTAtom = 7
+constTagCode CTFin  = 8
 
 public export
 allConstTags : List ConstTag
-allConstTags = [CTUnit, CTBool, CTBits, CTF64, CTChar, CTBig, CTStr, CTAtom]
+allConstTags = [CTUnit, CTBool, CTBits, CTF64, CTChar, CTBig, CTStr, CTAtom, CTFin]
 
 public export
 constTagFromCode : Bits8 -> Maybe ConstTag
@@ -735,6 +768,7 @@ encodeConst (CChar c)     = constTagCode CTChar :: encodeChar c
 encodeConst (CBig n)      = constTagCode CTBig  :: encodeInteger n
 encodeConst (CStr s)      = constTagCode CTStr  :: encodeString s
 encodeConst (CAtom s c)   = constTagCode CTAtom :: encodeNat s ++ encodeNat c
+encodeConst (CFin b v)    = constTagCode CTFin  :: encodeBits64LE b ++ encodeBits64LE v
 
 public export
 checkCanonBitsDec : (w : Width) -> Signedness -> (n : Integer) -> List Bits8 ->
@@ -762,6 +796,10 @@ decodeConst bs =
       bindE (decodeNat rest) $ \(s, r1) =>
       bindE (decodeNat r1) $ \(c, r2) =>
       Right (CAtom s c, r2)
+    CTFin =>
+      bindE (decodeBits64LE rest) $ \(b, r1) =>
+      bindE (decodeBits64LE r1) $ \(v, r2) =>
+      Right (CFin b v, r2)
 
 public export
 encodeHoleKind : HoleKind -> List Bits8

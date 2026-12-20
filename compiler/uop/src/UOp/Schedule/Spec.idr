@@ -260,6 +260,7 @@ tyElemBytes (TInt W8 _)  = 1
 tyElemBytes (TInt W16 _) = 2
 tyElemBytes (TInt W32 _) = 4
 tyElemBytes (TInt W64 _) = 8
+tyElemBytes (TFin b)     = case finBoundWidth b of W8 => 1; W16 => 2; W32 => 4; W64 => 8
 tyElemBytes TF8E4M3      = 1
 tyElemBytes TF8E5M2      = 1
 tyElemBytes (TPacked4 _) = 1

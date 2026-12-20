@@ -33,7 +33,35 @@ Signal prints 1499. Audio prints 110 for that input.
 
 [Main](src/Main.idr) calls the typed operation interface. [Array.ML.Session](../../libs/idris-array/Array/ML/Session.idr) binds the data. [Array.Device](../../libs/idris-array-device/Array/Device.idr) lowers it through [Graph](../../libs/idris-array-device/Array/Device/Graph.idr) and the post-array verifier. This stock Idris client emits a kernel, a plan and the original allocation bytes. Automatic extraction of arbitrary device programs from the default frontend remains open.
 
-To inspect actual output, pass the generated files to the GPU checker.
+### Read every Metal result
+
+Build the Metal host with `./dev metal-run`. Use the directory written by
+`compileArray` for `TargetMetalApple` or the Metal workload above. Keep
+`plan.json`, `kernel.metal` and the numbered backing files from one invocation
+together. The host assumes that the shader and its manifest belong together.
+
+```sh
+build/dev/runtime/idris-ml-run --array "$metal_dir/plan.json" --output out=scores.f32
+```
+
+The file contains the full contiguous row-major result in little-endian F32,
+without a header. Select the output by its binding slot. For a row fold with
+both results use `--output out=raw.f32 --output scaled=scaled.f32`. An empty
+launch produces a zero-byte file without submitting work. With `--calls N`
+the same session executes N times and publishes the last completed results.
+
+The compiled array supplies its own inputs, arithmetic policy, extent and
+launch geometry. Tied views share a backing. Strided views use the shader's
+element offset exactly once. The separate `--plan` interface describes
+hand-authored multi-kernel sessions with their own bindings and dependencies.
+
+After `./dev devices` and `./dev metal-run`, run
+`tests/metal-array-plan/run` on a supported Mac to check full output values
+and rejected inputs. This standalone test requires a Metal device.
+
+### Inspect generated kernels
+
+Pass the generated files to the GPU checker.
 
 ```sh
 ./dev gpu-check "$metal_dir/kernel.metal" "$ptx_dir/kernel.ptx"

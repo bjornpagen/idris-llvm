@@ -9,16 +9,19 @@ module UOp.Pass.Rewrite
 
 import Data.List
 import Data.Maybe
+import Data.SortedMap as SM
 import Linear.ST
 import UOp.Arena
 import UOp.Bits
 import UOp.Effects
 import UOp.ExtSym
+import UOp.HashName
 import UOp.Op
 import UOp.Typed
 import UOp.Types
 import UOp.TargetProofs
 import UOp.Pass.Aegraph
+import UOp.Pass.InlineGraph
 import UOp.Pass.InlineUtil
 import UOp.Pass.STTables
 import public UOp.Pass.Zone
@@ -59,10 +62,90 @@ addRewriteStats a b = MkRewriteStats
 record RwST (0 s : Type) where
   constructor MkRwST
   hw : HwTarget
-  tenv : TypeEnv; nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
+  tenv : TypeEnv; csePure : SM.SortedMap HashedName (); nodes : STNatMap s UOpNode; args : STNatMap s BlockArg; rgns : STNatMap s RegionNode
   rgnCap : Nat; nextId : STRef s UOpId; aliases : STNatMap s UOpId
   keepBinding : STBitSet s; pureDone : STNatMap s ()
   foldedRef, csedRef, guardsRef, switchesRef : STRef s Nat
+
+-- Pure allocating math/string builtins allocate a fresh immutable value and
+-- never mutate any existing ADT cell or array, so they do not flush `heapCse`.
+isPureAllocatingBuiltin : BuiltinSym -> Bool
+isPureAllocatingBuiltin SymBigAdd        = True
+isPureAllocatingBuiltin SymBigSub        = True
+isPureAllocatingBuiltin SymBigMul        = True
+isPureAllocatingBuiltin SymBigNeg        = True
+isPureAllocatingBuiltin SymBigAnd        = True
+isPureAllocatingBuiltin SymBigOr         = True
+isPureAllocatingBuiltin SymBigXor        = True
+isPureAllocatingBuiltin SymBigShl        = True
+isPureAllocatingBuiltin SymBigShr        = True
+isPureAllocatingBuiltin SymBigPred       = True
+isPureAllocatingBuiltin SymNatFromBig    = True
+isPureAllocatingBuiltin SymBigFromIntS   = True
+isPureAllocatingBuiltin SymBigFromIntU   = True
+isPureAllocatingBuiltin SymBigFromDouble = True
+isPureAllocatingBuiltin SymBigFromStr    = True
+isPureAllocatingBuiltin SymStrTail       = True
+isPureAllocatingBuiltin SymStrReverse    = True
+isPureAllocatingBuiltin SymStrSubstr     = True
+isPureAllocatingBuiltin SymStrDropBytes  = True
+isPureAllocatingBuiltin _                = False
+
+-- Bottom-up Tarjan SCC classification of referentially transparent acyclic
+-- functions that read only immutable ADT cells and scalars (never mutable
+-- IORef/Buffer/Array storage, never crashing, never diverging, no Unique args).
+computeCsePureFns : List FnGraph -> SM.SortedMap HashedName ()
+computeCsePureFns fns = runST (\s => do
+  let n = length fns
+  ifST (n == 0) (pure SM.empty) $ do
+    arr <- newSTVec {s} n
+    nmRef <- newSTRef (the (SM.SortedMap HashedName Nat) SM.empty)
+    idxRef <- newSTRef (the Nat 0)
+    forEachST fns (\fg => do
+      i <- readSTRef idxRef; writeSTRef idxRef (S i)
+      _ <- pushSTVec arr fg
+      let hk = hashName fg.fnName
+      modifySTRef nmRef (\m => maybe (SM.insert hk i m) (const m) (SM.lookup hk m)))
+    fnIdx <- readSTRef nmRef
+    adj <- newSTIdTable n (the (List Nat) [])
+    forRangeST 0 n (\i => whenJustST !(readSTVec arr i) (\fg =>
+      forEachST fg.nodes (\nd => whenJustST (directCall nd) (\ct =>
+        whenJustST (SM.lookup (hashName ct.callee) fnIdx) (\j => modifyIdTable adj i (j ::))))))
+    comps <- strongComponentsST adj
+    pureBits <- newSTBitSet n
+    pureMapRef <- newSTRef (the (SM.SortedMap HashedName ()) SM.empty)
+    forEachST comps (\comp => case comp of
+      [i] => do
+        deps <- readIdTableOr adj i []
+        unlessST (elem i deps) $ whenJustST !(readSTVec arr i) (\fg => do
+          let okSig = not (isStrictlyLinearTy fg.retTy)
+                   && all (\r => all (\a => a.argMode /= Unique && not (isStrictlyLinearTy a.argTy)) r.args) fg.regions
+                   && acyclicTransfers fg
+          whenST okSig $ do
+            okBody <- allListST (\nd => case nd.instr of
+              InstConst _          => pure True
+              InstWhere            => pure True
+              InstTag              => pure True
+              InstField _ _ _      => pure True
+              InstCon _ _ FreshCell => pure True
+              InstReturn           => pure True
+              InstSwitch _ _       => pure True
+              InstJump _           => pure True
+              InstAlu op           => pure (not (aluRequiresNonZero op))
+              InstCast op          => pure (not (castNeedsFinite op))
+              InstExtCall (BuiltinCall bs) => pure (isPureExtNode nd || isPureAllocatingBuiltin bs)
+              InstCall nm          => case SM.lookup (hashName nm) fnIdx of
+                Just ci => testBitST pureBits ci
+                Nothing => pure False
+              InstTailCall nm      => case SM.lookup (hashName nm) fnIdx of
+                Just ci => testBitST pureBits ci
+                Nothing => pure False
+              _                    => pure False) fg.nodes
+            whenST okBody $ do
+              setBitST pureBits i
+              modifySTRef pureMapRef (SM.insert (hashName fg.fnName) ()))
+      _ => pure ())
+    readSTRef pureMapRef)
 
 resolveSt : RwST s -> UOpId -> ST s UOpId
 resolveSt st u = do n <- readSTRef st.nextId; resolveAliasST (S n) st.aliases u
@@ -379,7 +462,17 @@ mutual
             Nothing =>
               ifST (isPureExtNode nd1)
                 (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st; pure (if kept then Just sid else Nothing, sc2))
-                (pure (Just sid, if instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1))
+                (let keepHeap = case nd1.instr of
+                       InstExtCall (BuiltinCall bs) => isPureAllocatingBuiltin bs
+                       _ => False
+                 in pure (Just sid, if not keepHeap && instInvalidatesHeapReads nd1.instr then barrierHeapReads sc1 else sc1))
+      OpCall => case nd1.instr of
+        InstCall nm =>
+          ifST (isJust (SM.lookup (hashName nm) st.csePure))
+            (do (kept, _, sc2) <- cseOrKeepST curR nd1 False sc1 dbm st
+                pure (if kept then Just sid else Nothing, sc2))
+            (pure (Just sid, barrierHeapReads sc1))
+        _ => pure (Just sid, barrierHeapReads sc1)
       OpCon => do
         mEta <- checkConEtaST st nd1
         case mEta of
@@ -443,8 +536,8 @@ mutual
 
 -- Public entry points
 
-rewriteFnWithPermissions : HwTarget -> TypeEnv -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
-rewriteFnWithPermissions hw tenv permit fg =
+rewriteFnWithPermissions : HwTarget -> TypeEnv -> SM.SortedMap HashedName () -> CallPermissions -> FnGraph -> (FnGraph, RewriteStats)
+rewriteFnWithPermissions hw tenv csePure permit fg =
   let nCap = definitionCapacity fg
       rCap = regionCapacity fg
       (fg1, stRaw) = runST (\s => do
@@ -462,7 +555,7 @@ rewriteFnWithPermissions hw tenv permit fg =
           pure (used || usesBounds nd.instr)) False fg.nodes
         forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
         args <- argumentTableST nCap fg.regions
-        let st = MkRwST hw tenv nodes args rgns rCap nextRef aliases keep pDone fRef cRef gRef sRef
+        let st = MkRwST hw tenv csePure nodes args rgns rCap nextRef aliases keep pDone fRef cRef gRef sRef
         dbm <- ifST need (map Just newSTDbm) (pure Nothing)
         rewriteRegionST (S (S (length fg.regions))) fg.root [] dbm st
         rawNodes <- valuesNatMap nodes
@@ -481,8 +574,8 @@ moduleTypeEnv m = MkTypeEnv (map (\(sid, cs) => MkSumMeta sid cs False) m.sums)
 export
 rewriteModuleWithStats : HwTarget -> UIRModule -> (UIRModule, RewriteStats)
 rewriteModuleWithStats hw m =
-  let tenv = moduleTypeEnv m; permit = callPermissions m.fns
+  let tenv = moduleTypeEnv m; permit = callPermissions m.fns; csePure = computeCsePureFns m.fns
       (fnsRev, st) = foldl (\(acc, s), fg =>
-        let (f1, s1) = rewriteFnWithPermissions hw tenv permit fg
+        let (f1, s1) = rewriteFnWithPermissions hw tenv csePure permit fg
         in (f1 :: acc, addRewriteStats s s1)) (the (List FnGraph) [], zeroRewriteStats) m.fns
   in ({ fns := reverse fnsRev } m, st)

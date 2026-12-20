@@ -10,6 +10,7 @@ module UOp.Types
 
 import Data.List
 import Data.Maybe
+import Decidable.Equality
 import UOp.Bits
 
 %default total
@@ -24,6 +25,43 @@ public export
 decideBool : (b : Bool) -> BoolDec b
 decideBool True  = IsTrue Refl
 decideBool False = IsFalse Refl
+
+||| Finite five-class numeral storage classification derived from family height.
+public export
+data ByteClass = BCWord Width | BCBig
+
+public export
+Eq ByteClass where
+  BCWord a == BCWord b = a == b
+  BCBig    == BCBig    = True
+  _        == _        = False
+
+||| Map an exclusive upper bound on numeral values to its exact byte class.
+||| Uses `Integer` so 2^64 bounds stay O(1) at compile time.
+public export
+byteClassForBound : Integer -> ByteClass
+byteClassForBound n =
+  if n <= 256 then BCWord W8
+  else if n <= 65536 then BCWord W16
+  else if n <= 4294967296 then BCWord W32
+  else if n <= 18446744073709551616 then BCWord W64
+  else BCBig
+
+public export
+pow2Width : Width -> Integer
+pow2Width W8  = 256
+pow2Width W16 = 65536
+pow2Width W32 = 4294967296
+pow2Width W64 = 18446744073709551616
+
+||| Exact byte-class width for a strict sub-word `Fin` upper bound (`2 <= b < 2^64`).
+public export
+finBoundWidth : Bits64 -> Width
+finBoundWidth n =
+  if n <= 256 then W8
+  else if n <= 65536 then W16
+  else if n <= 4294967296 then W32
+  else W64
 
 ||| Packed 4-bit nibble pairs (1 byte = 2 packed 4-bit elements, unmanaged scalar).
 public export
@@ -97,6 +135,20 @@ data Ty : Type where
   TF8E5M2   : Ty
   TPacked4  : Packed4Kind -> Ty
   TVec      : (lanes : Nat) -> Ty -> Ty
+  TFin      : (bound : Bits64) -> Ty
+
+||| Canonical UOp representation for a closed `Fin n` bound.
+||| - `n <= 1`: `TUnit` (0 bytes; `Fin 0` uninhabited, `Fin 1` singleton 0)
+||| - full byte-class power of two (`256`, `65536`, `2^32`, `2^64`): `TInt w Unsigned`
+||| - strict sub-word bound (`2 <= n < 2^w`): `TFin (cast n)` (LLVM `range` + layout niches)
+||| - `n > 2^64`: `TBig`
+public export
+finTyForBound : Integer -> Ty
+finTyForBound n =
+  if n <= 1 then TUnit
+  else case byteClassForBound n of
+    BCWord w => if n == pow2Width w then TInt w Unsigned else TFin (cast n)
+    BCBig    => TBig
 
 public export
 tyTag : Ty -> Nat
@@ -126,6 +178,7 @@ tyTag TF8E4M3      = 24
 tyTag TF8E5M2      = 25
 tyTag (TPacked4 _) = 26
 tyTag (TVec _ _)   = 27
+tyTag (TFin _)     = 28
 
 -- A type identifier can be large. Compare the natural numbers once and
 -- keep the induction connecting that comparison to equality erased.
@@ -220,6 +273,10 @@ decEqTy a b with (decNat (tyTag a) (tyTag b))
       (Yes Refl, Yes Refl) => Yes Refl
       (No neq, _) => No (\case Refl => neq Refl)
       (_, No neq) => No (\case Refl => neq Refl)
+  decEqTy (TFin a) (TFin b) | Yes _ =
+    case decEq a b of
+      Yes Refl => Yes Refl
+      No neq   => No (\case Refl => neq Refl)
 
 decEqTyList [] [] = Yes Refl
 decEqTyList (x :: xs) (y :: ys) =
@@ -270,6 +327,7 @@ showTy TF8E4M3 = "f8e4m3"
 showTy TF8E5M2 = "f8e5m2"
 showTy (TPacked4 k) = "p4_" ++ packed4Name k
 showTy (TVec n a) = "vec<" ++ show n ++ "," ++ showTy a ++ ">"
+showTy (TFin b) = "fin<" ++ show b ++ ">"
 
 showTyList [] = ""
 showTyList [x] = showTy x
@@ -287,12 +345,14 @@ data IsScrutTy : Ty -> Type where
   ScrutBool : IsScrutTy TBool
   ScrutInt  : IsScrutTy (TInt w s)
   ScrutChar : IsScrutTy TChar
+  ScrutFin  : IsScrutTy (TFin b)
 
 public export
 isScrutTyBool : Ty -> Bool
 isScrutTyBool TBool      = True
 isScrutTyBool (TInt _ _) = True
 isScrutTyBool TChar      = True
+isScrutTyBool (TFin _)   = True
 isScrutTyBool _          = False
 
 ||| Bitcastable raw scalar pairs of equal bit width.
@@ -336,6 +396,8 @@ data CanBitcast : Ty -> Ty -> Type where
   BitcastI8Packed4  : CanBitcast (TInt W8 s) (TPacked4 k)
   BitcastPacked4I8  : CanBitcast (TPacked4 k) (TInt W8 s)
   BitcastCharU32    : CanBitcast TChar (TInt W32 Unsigned)
+  BitcastFinUInt    : CanBitcast (TFin b) (TInt (finBoundWidth b) Unsigned)
+  BitcastUIntFin    : CanBitcast (TInt (finBoundWidth b) Unsigned) (TFin b)
 
 ||| Whether values of a type carry no runtime heap count (unboxed scalars/atoms).
 public export
@@ -352,6 +414,7 @@ isUnboxedScalar TF8E5M2      = True
 isUnboxedScalar (TPacked4 _) = True
 isUnboxedScalar (TVec _ a)   = isUnboxedScalar a
 isUnboxedScalar TChar        = True
+isUnboxedScalar (TFin _)     = True
 isUnboxedScalar (THolePtr _) = True
 isUnboxedScalar TReuseTok    = True
 isUnboxedScalar _            = False
@@ -372,6 +435,7 @@ isManagedTy TF8E5M2      = False
 isManagedTy (TPacked4 _) = False
 isManagedTy (TVec _ a)   = isManagedTy a
 isManagedTy TChar        = False
+isManagedTy (TFin _)     = False
 isManagedTy _            = True
 
 public export

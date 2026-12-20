@@ -22,6 +22,7 @@ modules
   , UOp.Typed
   , UOp.Switch
   , UOp.HashName
+  , UOp.DisplayName
   , UOp.Arena
   , UOp.Wire
   , UOp.Contract
@@ -55,7 +56,9 @@ modules
   , UOp.Schedule.Test
   , UOp.Pass.STTables
   , UOp.Pass.STDbm
+  , UOp.Pass.OptNotes
   , UOp.Pass.Layout
+  , UOp.Pass.ProfileHints
   , UOp.Pass.DefuncTypes
   , UOp.Pass.DefuncGraph
   , UOp.Pass.DefuncLift
@@ -78,6 +81,7 @@ modules
   , UOp.Pass.InlineSpec
   , UOp.Pass.Inline
   , UOp.Pass.Transition
+  , UOp.Pass.ScalarSplit
   , UOp.Pass.Zone
   , UOp.Pass.RewritePure
   , UOp.Pass.Dce
@@ -120,6 +124,7 @@ modules
   , UOp.Pass.TestOpt
   , UOp.Pass.TestInline
   , UOp.Pass.TestPipe
+  , UOp.Pass.TestWave3
   , UOp.Pass.Test
   , UOp.Emit.Analysis
   , UOp.Emit.LLVM.PieceLayout

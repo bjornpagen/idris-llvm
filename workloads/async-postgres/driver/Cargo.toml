@@ -11,3 +11,4 @@ path = "lib.rs"
 
 [dependencies]
 idris-rt-reactor = { path = "../../../runtime/rust/reactor" }
+thiserror = { version = "=2.0.21", default-features = false }
