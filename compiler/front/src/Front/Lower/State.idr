@@ -150,7 +150,7 @@ Ord Ty where
 
 public export
 RelevanceKey : Type
-RelevanceKey = (Name, List (Nat, List KeyNode))
+RelevanceKey = ((Name, Bool), List (Nat, List KeyNode))
 
 public export
 TypeArguments : Type

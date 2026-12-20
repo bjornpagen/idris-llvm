@@ -255,6 +255,12 @@ isStuckDataCall fullN tm =
     Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
     returnsConcreteData gd.type
 
+-- Only inhabited finite bounds can specialize stored elements. An empty
+-- container at bound zero must also fit the open layout of a growing family.
+finLayoutIndex : Maybe Integer -> Term vs
+finLayoutIndex (Just n) = if n > 0 && n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
+finLayoutIndex Nothing = Erased EmptyFC Placeholder
+
 ||| Recursively replace representation-irrelevant TyCon indices/parameters anywhere
 ||| in a type term with `Placeholder` so equivalent types canonicalize to one `sumId`.
 public export
@@ -272,10 +278,7 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
                          Just n  => pure (Just n)
                          Nothing => evalClosedNat <$> normaliseIn env nTm
                   else pure Nothing
-          let arg' = case mb of
-                       Just n  => if n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
-                       Nothing => Erased EmptyFC Placeholder
-          pure (App afc h arg')
+          pure (App afc h (finLayoutIndex mb))
         (Just stc, _) => do
           args' <- maskArgList 0 (specialTyConRelPos stc) args
           pure (foldl (\acc, x => App afc acc x) h args')
@@ -378,12 +381,7 @@ mutual
           Ref _ (TyCon _) tn => do
             fullN <- toFullNames tn
             case (classifyTyConName fullN, args) of
-              (Just STFin, [nTm]) => do
-                mb <- closedNatBound nTm
-                let arg' = case mb of
-                             Just n  => if n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
-                             Nothing => Erased EmptyFC Placeholder
-                pure (App afc h arg')
+              (Just STFin, [nTm]) => App afc h . finLayoutIndex <$> closedNatBound nTm
               (Just stc, _) => do
                 args' <- maskNonParams 0 (specialTyConRelPos stc) args
                 pure (foldl (\acc, x => App afc acc x) h args')

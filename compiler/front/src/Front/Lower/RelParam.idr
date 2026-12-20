@@ -30,9 +30,6 @@ import Libraries.Data.NatSet
 
 %default covering
 
-relCacheKey : Name -> List (Nat, ClosedTerm) -> RelevanceKey
-relCacheKey fullN instArgs = (fullN, map (\(i, t) => (i, termKey t)) instArgs)
-
 public export
 returnsType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
 returnsType (TType _ _)                = pure True
@@ -183,6 +180,12 @@ Eq LeafSig where
 -- `IO`), `Lazy`, or closure type fixes the enclosing aggregate/ABI layout.
 data FinMode = FinNever | FinSpine | FinField | FinAlways
 
+-- A binder buried in a result index can change on each recursive step.
+-- Its Fin bound must stay open through nested records. Cache this query
+-- separately from the ordinary field layout at a fixed parameter.
+relCacheKey : FinMode -> Name -> List (Nat, ClosedTerm) -> RelevanceKey
+relCacheKey mode n args = ((n, case mode of FinNever => False; _ => True), map (\(i, t) => (i, termKey t)) args)
+
 upgradeForTyCon : FinMode -> FinMode
 upgradeForTyCon FinNever = FinNever
 upgradeForTyCon _        = FinAlways
@@ -194,10 +197,10 @@ relPosForSpecial _         stc   = specialTyConRelPos stc
 mutual
   discoverRelPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    {auto rb : Ref RelBatch Dependencies} ->
-                   Name -> List (Nat, ClosedTerm) -> Core NatSet
-  discoverRelPos fullN instArgs = do
+                   FinMode -> Name -> List (Nat, ClosedTerm) -> Core NatSet
+  discoverRelPos mode fullN instArgs = do
     st <- get LSt
-    let key = relCacheKey fullN instArgs
+    let key = relCacheKey mode fullN instArgs
     value <- case lookup key st.relParamMap of
       Just cached => pure cached
       Nothing => startRelPos key fullN instArgs
@@ -355,18 +358,20 @@ mutual
 
   scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  {auto rb : Ref RelBatch Dependencies} ->
-                 Name -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
+                 (Name, Bool) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
   scanCtorsRel _ _ [] acc = pure acc
-  scanCtorsRel tyName instArgs (cn :: cns) acc = do
+  scanCtorsRel query@(tyName, exact) instArgs (cn :: cns) acc = do
     defs <- get Ctxt
     fullC <- toFullNames cn
-    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => scanCtorsRel tyName instArgs cns acc
+    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => scanCtorsRel query instArgs cns acc
     cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-    let (depth, retArgs) = peelCtorRet 0 cTy
-    let barePairs = bareBinderPairs 0 depth retArgs
-    let allPairs  = barePairs ++ idxBinderPairs (map snd barePairs) 0 depth retArgs
-    acc' <- walkCtorBinders barePairs allPairs 0 cTy acc
-    let conPos = dataConPositions 0 retArgs
+    let (retArgs, recursive) = peelCtorRet 0 cTy
+    let barePairs = mapMaybe (\(i, b, _, _) => map (i,) b) retArgs
+    let bound = map snd barePairs
+    let allPairs = barePairs ++ concatMap (\(i, _, bs, _) => map (i,) (filter (not . flip elem bound) bs)) retArgs
+    let fieldMode = \p => if exact && (elem p barePairs || not (elem p recursive)) then FinField else FinNever
+    acc' <- walkCtorBinders barePairs (map (\p => (p, fieldMode p)) allPairs) 0 cTy acc
+    let conPos = mapMaybe (\(i, _, _, dc) => if dc then Just i else Nothing) retArgs
     acc'' <- if any (\p => not (NatSet.elem p acc')) conPos
                then do
                  let phKeys = replicate (length retArgs) [Form "_"]
@@ -375,7 +380,7 @@ mutual
                  ex <- walkExistential [(tyName, phKeys)] (retBoundPositions 0 cTy) tfBound IntMap.empty 0 cTy
                  pure (if ex then foldl (flip NatSet.insert) acc' conPos else acc')
                else pure acc'
-    scanCtorsRel tyName instArgs cns acc''
+    scanCtorsRel query instArgs cns acc''
     where
       isDataConArg : Term vs -> Bool
       isDataConArg (As _ _ _ p) = isDataConArg p
@@ -384,52 +389,38 @@ mutual
         Ref _ (DataCon _ _) _ => True
         _ => False
 
-      peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (Nat, List (Maybe Nat, List Nat, Bool))
-      peelCtorRet d (Bind _ _ (Pi {}) sc) = peelCtorRet (S d) sc
+      peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat))
+      peelCtorRet d (Bind _ _ (Pi _ rig _ dom) sc) =
+        let (args, rec) = peelCtorRet (S d) sc in
+        case unwindApp dom of
+          (Ref _ (TyCon _) n, xs) =>
+            if n == tyName && not (isErased rig)
+              then (args, mapMaybe (\(i, x) => case x of Local _ _ k _ => map (i,) (binderPos d k); _ => Nothing)
+                                   (zip [0 .. length xs] xs) ++ rec)
+              else (args, rec)
+          _ => (args, rec)
       peelCtorRet d tm =
-        (d, map (\a => (case a of Local _ _ dbIdx _ => Just dbIdx; _ => Nothing,
-                        freeIndicesTerm 0 a, isDataConArg a)) (snd (unwindApp tm)))
+        let args = snd (unwindApp tm) in
+        (zipWith (\i, a => (i, case a of Local _ _ k _ => binderPos d k; _ => Nothing,
+                            mapMaybe (binderPos d) (freeIndicesTerm 0 a), isDataConArg a)) [0 .. length args] args, [])
 
-      dataConPositions : Nat -> List (Maybe Nat, List Nat, Bool) -> List Nat
-      dataConPositions _ [] = []
-      dataConPositions i ((_, _, isDc) :: rs) =
-        if isDc then i :: dataConPositions (S i) rs else dataConPositions (S i) rs
-
-      bareBinderPairs : Nat -> Nat -> List (Maybe Nat, List Nat, Bool) -> List (Nat, Nat)
-      bareBinderPairs _ _ [] = []
-      bareBinderPairs argIdx depth ((mDb, _, _) :: rs) =
-        let rest = bareBinderPairs (S argIdx) depth rs in
-        maybe rest (\bp => (argIdx, bp) :: rest) (mDb >>= binderPos depth)
-
-      idxBinderPairs : List Nat -> Nat -> Nat -> List (Maybe Nat, List Nat, Bool) -> List (Nat, Nat)
-      idxBinderPairs _ _ _ [] = []
-      idxBinderPairs bareB argIdx depth ((Just _, _, _) :: rs) = idxBinderPairs bareB (S argIdx) depth rs
-      idxBinderPairs bareB argIdx depth ((Nothing, dbs, _) :: rs) =
-        let here = mapMaybe (\dbIdx =>
-              do bp <- binderPos depth dbIdx
-                 if elem bp bareB then Nothing else Just (argIdx, bp)) dbs
-        in here ++ idxBinderPairs bareB (S argIdx) depth rs
-
-      hoBindsAt : Nat -> List (Nat, Nat) -> List (Nat, ClosedTerm)
-      hoBindsAt pos = mapMaybe (\(argIdx, bPos) =>
-        if bPos < pos then map (\v => (minus (minus pos 1) bPos, v)) (lookup argIdx instArgs) else Nothing)
-
-      checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List (Nat, Nat) -> NatSet -> Core NatSet
+      checkPairsInDom : Nat -> Term vs -> List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
       checkPairsInDom pos dom bareP pairs acc = go pairs acc
         where
           hb : List (Nat, ClosedTerm)
-          hb = hoBindsAt pos bareP
+          hb = mapMaybe (\(i, b) => if b < pos then map (minus (minus pos 1) b,) (lookup i instArgs)
+                                               else Nothing) bareP
 
-          go : List (Nat, Nat) -> NatSet -> Core NatSet
+          go : List ((Nat, Nat), FinMode) -> NatSet -> Core NatSet
           go [] a = pure a
-          go ((argIdx, bPos) :: ps) a =
+          go (((argIdx, bPos), mode) :: ps) a =
             if NatSet.elem argIdx a || bPos >= pos
               then go ps a
               else do
-              rel <- isRelevantInTypeWith FinField [] hb (minus (minus pos 1) bPos) dom
-              go ps (if rel then NatSet.insert argIdx a else a)
+                rel <- isRelevantInTypeWith mode [] hb (minus (minus pos 1) bPos) dom
+                go ps (if rel then NatSet.insert argIdx a else a)
 
-      walkCtorBinders : List (Nat, Nat) -> List (Nat, Nat) -> Nat -> Term vs -> NatSet -> Core NatSet
+      walkCtorBinders : List (Nat, Nat) -> List ((Nat, Nat), FinMode) -> Nat -> Term vs -> NatSet -> Core NatSet
       walkCtorBinders bareP allP pos (Bind _ _ (Pi _ rig _ dom) sc) acc =
         if isErased rig then walkCtorBinders bareP allP (S pos) sc acc
         else checkPairsInDom pos dom bareP allP acc >>= walkCtorBinders bareP allP (S pos) sc
@@ -560,7 +551,7 @@ mutual
           Just stc   => checkParamArgs (upgradeForTyCon mode) 0 (specialTyConRelPos stc) as
           Nothing => do
             hoInst <- extractHoInst fullN hb as
-            relPos <- discoverRelPos fullN hoInst
+            relPos <- discoverRelPos mode fullN hoInst
             checkParamArgs (upgradeForTyCon mode) 0 relPos as
 
       checkLeafTyCon : List (Term vars) -> Nat -> Nat -> Term vs -> Core (Maybe (LeafSig, Bool))
@@ -575,7 +566,7 @@ mutual
                 hoPos <- hoParamPositions fullT
                 let subArgs = map (\a => fromMaybe (Erased EmptyFC Placeholder) (subArg callArgs depth a)) rhsArgs
                 hoInst <- extractAt hoPos hb subArgs
-                relPos <- discoverRelPos fullT hoInst
+                relPos <- discoverRelPos mode fullT hoInst
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing
         where
@@ -716,35 +707,28 @@ runRelBatchFixpoint = do
   ignore $ scanEntry key work (fromMaybe NatSet.empty (lookup key st.relParamMap))
   runRelBatchFixpoint
 
+settle : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+         {auto rb : Ref RelBatch Dependencies} -> Core a -> Core a
+settle query = do
+  result <- query
+  batch <- get RelBatch
+  case SortedMap.pop batch.pending of
+    Nothing => pure result
+    Just _ => runRelBatchFixpoint >> settle query
+
 public export
 relevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Name -> List (Nat, ClosedTerm) -> Core NatSet
 relevantParamPos fullN instArgs = do
-  st <- get LSt
-  let key = relCacheKey fullN instArgs
-  case lookup key st.relParamMap of
-    Just cached => pure cached
-    Nothing => do
-      rb <- newRef RelBatch freshBatch
-      initial <- startRelPos key fullN instArgs
-      runRelBatchFixpoint
-      st' <- get LSt
-      pure (fromMaybe initial (lookup key st'.relParamMap))
+  rb <- newRef RelBatch freshBatch
+  settle (discoverRelPos FinField fullN instArgs)
 
 public export
 isRelevantInType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Nat -> Term vars -> Core Bool
 isRelevantInType idx tm = do
   rb <- newRef RelBatch freshBatch
-  settle
-  where
-    settle : {auto rb : Ref RelBatch Dependencies} -> Core Bool
-    settle = do
-      result <- isRelevantInTypeWith FinSpine [] [] idx tm
-      batch <- get RelBatch
-      case SortedMap.pop batch.pending of
-        Nothing => pure result
-        Just _ => runRelBatchFixpoint >> settle
+  settle (isRelevantInTypeWith FinSpine [] [] idx tm)
 
 public export
 fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -763,14 +747,7 @@ fnRelevantParamPos fullN = do
               then pure Nothing
               else do
                 rb <- newRef RelBatch freshBatch
-                let settle : Core NatSet
-                    settle = do
-                      r <- walkTree body (\leaf, tree => scanFnTreeRel [fullN] True (length pmArgs) leaf 0 tree NatSet.empty)
-                      batch <- get RelBatch
-                      case SortedMap.pop batch.pending of
-                        Nothing => pure r
-                        Just _ => runRelBatchFixpoint >> settle
-                relPos <- settle
+                relPos <- settle $ walkTree body (\leaf, tree => scanFnTreeRel [fullN] True (length pmArgs) leaf 0 tree NatSet.empty)
                 pure (Just (length pmArgs, relPos))
           _ => pure Nothing
         Nothing => pure Nothing
@@ -781,16 +758,9 @@ settleExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -
                     ClosedTerm -> Core Bool
 settleExistential tm = do
   rb <- newRef RelBatch freshBatch
-  settle
-  where
-    settle : {auto rb : Ref RelBatch Dependencies} -> Core Bool
-    settle = do
-      ev <- newRef ExVisited empty
-      result <- typeHasExistentialWith [] tm
-      batch <- get RelBatch
-      case SortedMap.pop batch.pending of
-        Nothing => pure result
-        Just _ => runRelBatchFixpoint >> settle
+  settle $ do
+    ev <- newRef ExVisited empty
+    typeHasExistentialWith [] tm
 
 tyConCanBeExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                         Name -> Core Bool
