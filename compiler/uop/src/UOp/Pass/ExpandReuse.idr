@@ -377,7 +377,7 @@ NoShallow f = filter Destination.takesFields f.nodes = []
 -- preserve source order. The continuation records that fact at zero cost.
 commit : {0 source : List FnGraph} ->
          LayoutTable -> (graphs : List FnGraph) -> (batch : List Census) ->
-         (0 exact : mapChunks functionBatch DropSpec.measureBody graphs = batch) ->
+         (0 exact : map DropSpec.measureBody graphs = batch) ->
          (out, todo : List FnGraph) ->
          (0 resume : (xs, ys : List FnGraph) -> BodyEdits NoShallow graphs xs ys ->
                      BodyEdits NoShallow source (reverseOnto xs out) (reverseOnto ys todo)) ->
@@ -1238,7 +1238,7 @@ verifyIndexed layouts sigs fg =
 splitCensus Refl = (Refl, Refl)
 
 chargeRows : LayoutTable -> Callees -> (fs : List FnGraph) -> (batch : List Census) ->
-             (0 exact : mapChunks functionBatch DropSpec.measureBody fs = batch) -> Either OwnershipError ()
+             (0 exact : map DropSpec.measureBody fs = batch) -> Either OwnershipError ()
 chargeRows _ _ [] [] _ = Right ()
 chargeRows _ _ [] (_ :: _) Refl impossible
 chargeRows _ _ (_ :: _) [] Refl impossible
@@ -1249,7 +1249,7 @@ chargeRows table sigs (f :: fs) (c :: cs) exact =
     Right () => chargeRows table sigs fs cs (snd (splitCensus exact))
 
 0 chargedExactly : (table : LayoutTable) -> (sigs : Callees) -> (fs : List FnGraph) ->
-                   (batch : List Census) -> (same : mapChunks functionBatch DropSpec.measureBody fs = batch) ->
+                   (batch : List Census) -> (same : map DropSpec.measureBody fs = batch) ->
                    chargeRows table sigs fs batch same =
                    firstResult (verifyIndexed table sigs) fs
 chargedExactly table sigs [] _ Refl = Refl
@@ -1264,14 +1264,14 @@ chargedExactly table sigs (f :: fs) _ Refl with (verifyIndexed table sigs f) pro
 
 export
 data Charged : (0 table : LayoutTable) -> (0 sigs : Callees) -> (0 fs : List FnGraph) -> Type where
-  Accepted : (batch : List Census) -> (0 same : mapChunks functionBatch DropSpec.measureBody fs = batch) ->
+  Accepted : (batch : List Census) -> (0 same : map DropSpec.measureBody fs = batch) ->
              (0 paid : firstResult (verifyIndexed table sigs) fs = Right ()) -> Charged table sigs fs
 
 export
 verifyModulePerceus : (table : LayoutTable) -> (m : UIRModule) ->
                       (p : LinkedProof PhPostMemory imports m) ->
                       Either OwnershipError (Charged table (linkedSignatures p) m.fns)
-verifyModulePerceus table m p with (mapChunks functionBatch (\f => census Z Z Z Z f.nodes) m.fns) proof same
+verifyModulePerceus table m p with (map DropSpec.measureBody m.fns) proof same
   _ | batch with (chargeRows table (linkedSignatures p) m.fns batch same) proof valid
     _ | Left err = Left err
     _ | Right () = Right (Accepted batch same

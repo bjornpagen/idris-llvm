@@ -34,36 +34,12 @@ stop : (1 services : Sharded domain n key a) -> (1 gate : Gate domain Closed nex
        Res (Vect n b) (\_ => Gate domain Closed next rest)
 stop (Instances ticket xs) gate receipt finish = map finish xs # collect ticket gate receipt
 
-||| A closed register transition. Set uses scale zero and increment
-||| uses scale one. Its operands travel by value to the designated home.
+||| A closed owner-local register transition. Set uses scale zero and increment uses scale one.
 public export
 record WordUpdate where
   constructor Affine
   scale : Bits64
   offset : Bits64
-
-private
-at : Bits32 -> (Bits64 -> Bits64) -> Bits64 -> Bits64
-at _ op state = op state
-
-private
-applyWord : Bits32 -> Bits64 -> Bits64 -> Bits64 -> Bits64
-applyWord address factor delta state =
-  at address (\x => prim__add_Bits64 (prim__mul_Bits64 x factor) delta) state
-
--- The largest unsigned index is outside every representable grant.
--- A wider natural cannot silently wrap onto an unrelated service.
-private
-address : Fin n -> Bits32
-address i = cast (min (cast {to = Integer} (finToNat i)) 4294967295)
-
-private
-applyAt : Shard d n home -> WordUpdate -> (1 services : Sharded d n key Bits64) ->
-          Res Bits64 (\_ => Sharded d n key Bits64)
-applyAt dst (Affine factor delta) (Instances ticket states) =
-  let i = ordinal dst
-      result = applyWord (address i) factor delta (index i states)
-  in result # Instances ticket (replaceAt i result states)
 
 public export
 data Stage = Offered | Applied
@@ -89,8 +65,9 @@ requestAt gate dst change services =
 
 export
 claimAt : (1 request : Request d n home key call Offered) -> Request d n home key call Applied
-claimAt (WaitingAt ticket dst change services) =
-  let value # updated = applyAt dst change services
+claimAt (WaitingAt ticket dst (Affine factor delta) services) =
+  let step = \s => let r = prim__add_Bits64 (prim__mul_Bits64 s factor) delta in (r, r)
+      value # updated = invoke dst step services
   in AnswerAt ticket value updated
 
 export

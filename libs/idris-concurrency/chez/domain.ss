@@ -29,7 +29,6 @@
   (fields start collect (mutable key)))
 (define shard:current (make-thread-parameter #f))
 (define shard:worker (make-thread-parameter #f))
-(define shard:program (make-thread-parameter #f))
 
 (define (shard:check result operation)
   (when (zero? result)
@@ -117,6 +116,8 @@
     (foreign-free (shard:domain-scratch domain))))
 
 (define (idris-shard-open n)
+  (unless (and (integer? n) (exact? n) (< 0 n (expt 2 32)))
+    (error 'idris-shard-open "explicit positive worker width required" n))
   (unless (and (threaded?) (= (shard:abi) (+ (expt 2 32) 48)))
     (error 'idris-shard-open "incompatible scheduler or unthreaded Chez"))
   (let* ([descriptor (foreign-alloc 48)]
@@ -127,6 +128,9 @@
     (let* ([width (shard:width rt)]
            [domain (make-shard:domain rt width (shard:primary rt) descriptor
                                      (make-mutex) (make-condition) 0 #f)])
+      (unless (= width n)
+        (idris-shard-close! domain)
+        (error 'idris-shard-open "admitted width differs from request" n width))
       (guard (failure [else (idris-shard-close! domain) (raise failure)])
         (do ([id 1 (+ 1 id)]) ((= id width))
           (let ([scratch (foreign-alloc 48)])
@@ -138,6 +142,8 @@
         domain))))
 
 (define (idris-shard-map domain transform input)
+  (unless (shard:domain? domain)
+    (error 'idris-shard-map "missing explicit physical domain grant" domain))
   (let* ([n (vector-length input)]
          [width (shard:domain-width domain)]
          [pieces (min n (* 8 width))]
@@ -170,41 +176,13 @@
       (lambda () (parameterize ([shard:current domain]) (thunk)))
       (lambda () (idris-shard-close! domain)))))
 
-;; The program owns a single lazy grant. Entering a definition that might
-;; dispatch does not open a pool until the first reachable nonempty map.
-(define (call-with-idris-program thunk)
-  (let ([domain #f] [owner (get-thread-id)])
-    (define (acquire)
-      (and (= owner (get-thread-id))
-           (begin
-             (unless domain (set! domain (idris-shard-open 0)))
-             domain)))
-    (dynamic-wind void
-      (lambda () (parameterize ([shard:program acquire]) (thunk)))
-      (lambda ()
-        (when domain
-          (idris-shard-close! domain)
-          (set! domain #f))))))
-
-;; Reachable only for compiler-approved pure workers. A nested map without
-;; suspension can run on the current worker, retaining its outer claim.
-(define (idris-shard-map-ordered transform xs)
-  (cond
-    [(null? xs) '()]
-    [(shard:worker) (map transform xs)]
-    [(or (shard:current) (and (shard:program) ((shard:program))))
-     => (lambda (domain)
-          (vector->list (idris-shard-map domain transform (list->vector xs))))]
-    [else (call-with-idris-shards 0 (lambda () (idris-shard-map-ordered transform xs)))]))
-
-(define (idris-shard-fold-ordered transform step seed xs)
-  (fold-left (lambda (acc x) ((step acc) x)) seed (idris-shard-map-ordered transform xs)))
-
 ;; A submitted invocation is non-transferable. It runs at the exact home.
 (define shard:reserve (foreign-procedure "idris_rt_shard_reserve" (void* unsigned-32 unsigned-32 unsigned-64) unsigned-64))
 (define shard:submit (foreign-procedure "idris_rt_shard_submit" (void* unsigned-64 void*) unsigned-64))
 (define (shard:submit-at domain home transform value)
-  (unless (< -1 home (shard:domain-width domain))
+  (unless (shard:domain? domain)
+    (error 'shard:submit-at "missing explicit physical domain grant" domain))
+  (unless (and (integer? home) (< -1 home (shard:domain-width domain)))
     (error 'shard:submit-at "no physical grant for this home" home))
   (let* ([primary (shard:domain-primary domain)]
          [lock (shard:domain-lock domain)]
@@ -228,11 +206,3 @@
 
 (define (shard:await-at domain home start collect value)
   (shard:submit-at domain home (make-shard:operation start collect 0) value))
-
-;; The compiler has proved a pure register operation. Idris already selected
-;; the service slot and writes this result back to that same logical home.
-(define (idris-shard-apply-at home transform value)
-  (let ([domain (or (shard:current) (and (shard:program) ((shard:program))))])
-    (if (< home (shard:domain-width domain))
-        (shard:submit-at domain home transform value)
-        (transform value))))

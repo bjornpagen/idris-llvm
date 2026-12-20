@@ -7,11 +7,11 @@ import public Concurrent.Gate
 
 %default total
 
-||| Logical homes in one scope. Physical placement still needs an
-||| admissible worker grant. A number cannot be used as a Shard.
+||| Logical homes in one scope. Grants zero physical workers.
+||| A number cannot be used as a Shard.
 export
 data Domain : (0 domain : Type) -> (0 n : Nat) -> Type where
-  Grant : (n : Nat) -> Domain domain n
+  Logical : (n : Nat) -> Domain domain n
 
 export
 data Shard : (0 domain : Type) -> (0 n : Nat) -> (0 home : Nat) -> Type where
@@ -21,7 +21,7 @@ export
 withShards : (others : Nat) ->
              (1 use : (0 domain : Type) -> Domain domain (S others) ->
                       (1 gate : Gate domain Open Z []) -> Settled domain a) -> a
-withShards others use = withGate (\domain => use domain (Grant (S others)))
+withShards others use = withGate (\domain => use domain (Logical (S others)))
 
 export
 locate : Domain domain n -> (i : Fin n) -> Shard domain n (finToNat i)
@@ -33,4 +33,37 @@ ordinal (Place i) = i
 
 export
 width : Domain domain n -> Nat
-width (Grant n) = n
+width (Logical n) = n
+
+||| Root-admitted physical worker capability of nonzero width `S extra`.
+||| Constructor is private: neither logical domains nor library code can forge workers.
+export
+data PhysicalDomain : (0 root : Type) -> (0 w : Nat) -> Type where
+  Admitted : (extra : Nat) -> PhysicalDomain root (S extra)
+
+export
+physicalWidth : PhysicalDomain root w -> Nat
+physicalWidth (Admitted extra) = S extra
+
+export
+0 nonzeroPhysical : PhysicalDomain root Z -> Void
+nonzeroPhysical (Admitted _) impossible
+
+||| Physical home strictly below the admitted width (`home < w`).
+export
+data PhysicalHome : (0 root : Type) -> (0 w, home : Nat) -> Type where
+  AtHome : (i : Fin w) -> PhysicalHome root w (finToNat i)
+
+export
+physicalHome : PhysicalDomain root w -> (i : Fin w) -> PhysicalHome root w (finToNat i)
+physicalHome _ = AtHome
+
+export
+checkPhysicalHome : PhysicalDomain root w -> Nat ->
+                    Maybe (h : Nat ** PhysicalHome root w h)
+checkPhysicalHome (Admitted extra) h =
+  map (\i => (finToNat i ** AtHome i)) (natToFin h (S extra))
+
+export
+physicalOrdinal : PhysicalHome root w home -> Fin w
+physicalOrdinal (AtHome i) = i

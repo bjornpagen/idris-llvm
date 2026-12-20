@@ -149,9 +149,8 @@ cite no documents and no rule numbers.
 - **Pure `%default total` Idris 2 middle-end (`compiler/uop/`).** All IR passes
   live in `compiler/uop/src/UOp/Pass/` (layout, defunctionalization, inlining,
   constant/algebraic rewrites, flow-sensitive Miné DBM zones, array fusion and
-  Rangeify, explicit concurrency lowering in `Ordered.idr` for
-  `Concurrent.Parallel.mapChunks` and `Concurrent.Sharded.at`, borrow
-  inference, Perceus RC, FBIP reuse, static promotion, TRMC destination loops,
+  Rangeify, borrow inference, Perceus RC, FBIP reuse, static promotion,
+  TRMC destination loops,
   bounded native-stack fast path and headerless LIFO frame stacks), backed by
   machine-checked theorems in `UOp.Proof.*`, ownership/credit verifiers
   (`ExpandReuse.idr`, `Destination.idr`, `FrameCredits.idr`), and the

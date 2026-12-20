@@ -3437,51 +3437,16 @@ revisedSignatures {imports} m r (MkLinkedProof a old _) (MkLinkedProof b new _) 
            the (Either VerifyError VerifyIndex) (Right u) = Right v -> u.callees = v.callees
     same Refl = Refl
 
--- Compiler scheduling policy. Group independent function summaries into
--- pieces of up to 256 rows. The reactor grants capacity and drains each
--- submission before its caller consumes the ordered result.
-public export
-functionBatch : Bits32
-functionBatch = 255
-
--- Consume the independent measurements at the matching source position.
--- A failed row is returned once. No zipped graph or success list is built.
-measures : List FnGraph -> List Measure
-measures fs = mapChunks functionBatch (\f => measure Z Z Z f.nodes) fs
-
-0 splitMeasurements : {0 a,b : Measure} -> {0 xs,ys : List Measure} ->
-                      a :: xs = b :: ys -> (a = b, xs = ys)
-splitMeasurements Refl = (Refl, Refl)
-
-measuredRows : Phase -> VerifyIndex -> (work : List FnGraph) -> (batch : List Measure) ->
-               (0 exact : measures work = batch) -> Either VerifyError ()
-measuredRows _ _ [] [] _ = Right ()
-measuredRows _ _ [] (_ :: _) Refl impossible
-measuredRows _ _ (_ :: _) [] Refl impossible
-measuredRows ph ix (f :: fs) (cost :: rest) exact =
-  case checkMeasured ph ix f cost (fst (splitMeasurements exact)) of
-    Left err => Left (ErrInFunction f.fnName err)
-    Right () => measuredRows ph ix fs rest (snd (splitMeasurements exact))
-
-0 inOrder : (ph : Phase) -> (ix : VerifyIndex) -> (fs : List FnGraph) ->
-            measuredRows ph ix fs (measures fs) Refl = firstResult (checkDefinition ph ix) fs
-inOrder ph ix [] = Refl
-inOrder ph ix (f :: fs) with (checkFnAt ph ix f)
-  _ | Left _ = Refl
-  _ | Right () = inOrder ph ix fs
-
 -- A complete scan and a revision use the same ordered checker. Its
 -- agreement applies to precisely the rows still owed in this index.
 linkRows : (ph : Phase) -> (0 imports : RustRegistry) -> (m : UIRModule) -> (ix : VerifyIndex) ->
            (0 indexed : moduleVerifyIndex imports m = Right ix) ->
            (work : List FnGraph) -> (0 exact : checkFunctions ph ix work = checkProgram ph ix m) ->
            Either VerifyError (LinkedProof ph imports m)
-linkRows ph imports m ix indexed [] exact = Right (MkLinkedProof ix indexed (sym exact))
-linkRows ph imports m ix indexed (f :: fs) exact with (measuredRows ph ix (f :: fs) (measures (f :: fs)) Refl) proof answer
+linkRows ph imports m ix indexed work exact with (firstResult (checkDefinition ph ix) work) proof answer
   _ | Left err = Left err
   _ | Right () = Right (MkLinkedProof ix indexed
-      (trans (sym (trans (inOrder ph ix (f :: fs))
-                         (trans (originalOrder ph ix (f :: fs)) exact))) answer))
+      (trans (sym (trans (originalOrder ph ix work) exact)) answer))
 
 ||| Transport one revision without rebuilding the unchanged declaration
 ||| index. A phase, order, signature or import change cannot take this path.

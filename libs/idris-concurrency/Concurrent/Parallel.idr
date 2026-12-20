@@ -6,20 +6,6 @@ import public Concurrent.Partition
 
 %default total
 
-||| Request an ordered batch. Each piece has a first row and room for
-||| at most `additional` more. Only independently executable rows may
-||| run concurrently. Both hosts preserve this source order and result.
-public export
-mapChunks : {0 a, b : Type} -> (additional : Bits32) -> (a -> b) -> List a -> List b
-mapChunks additional f [] = []
-mapChunks additional f (x :: xs) = f x :: mapChunks additional f xs
-
-export
-0 sequential : (additional : Bits32) -> (f : a -> b) -> (xs : List a) ->
-               mapChunks additional f xs = map f xs
-sequential _ f [] = Refl
-sequential n f (x :: xs) = cong (f x ::) (sequential n f xs)
-
 export
 0 outputSize : (lo : Nat) -> (f : a -> b) -> (xs : List a) ->
                endAt lo (map f xs) = endAt lo xs
