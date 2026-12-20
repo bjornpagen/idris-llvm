@@ -7,7 +7,7 @@ license = "BSD-3-Clause (see LICENSE)"
 
 sourcedir = "src"
 
-depends = typecomb, idris-linear, idris-array
+depends = typecomb, idris-linear, idris-array, idris-hash
 
 modules =
     Algebra,

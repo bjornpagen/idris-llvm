@@ -267,24 +267,7 @@ readHeader path origin
             | Left err => throw (FileErr path err)
          pure (sb, !(headerFrom path origin sb))
 
-||| Determine if the TTC is outdated based on any of the given
-||| source or dependency source file names.
-export
-isTTCOutdated : {auto c : Ref Ctxt Defs} ->
-                (ttcFile : String) ->
-                (sourceFiles : List String) ->
-                Core Bool
-isTTCOutdated ttcFile sourceFiles
-  = do ttcTime  <- modTime ttcFile
-       srcTimes <- traverse modTime sourceFiles
-       log "module.hash" 20 $
-         unlines $
-           "Checking whether source code mod times are newer than \{show ttcTime}; src times:"
-           :: zipWith (\ src, tm => "\{src} : \{show tm}") sourceFiles srcTimes
-       pure $ any (>= ttcTime) srcTimes
-
-||| Process everything in the module, which the build decided to rebuild
-||| (`needsBuilding`), and give the errors found.
+||| Process the module and publish its input key only on success.
 export
 processMod : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
@@ -351,9 +334,9 @@ process : {auto c : Ref Ctxt Defs} ->
           (buildMsg : Doc IdrisAnn) ->
           FileName -> SourceBuf ->
           (moduleIdent : ModuleIdent) ->
-          (ttcFileName : String) ->
+          (ttcFileName : String) -> BuildKey ->
           Core (List Error)
-process msgPrefix buildMsg sourceFileName sb ident ttcFileName
+process msgPrefix buildMsg sourceFileName sb ident ttcFileName key
     =    catch (do (errs, _) <- logTime 1 ("Elaborating " ++ sourceFileName) $
                               processMod sourceFileName
                                          (msgPrefix <++> "Building" <++> buildMsg)
@@ -361,7 +344,7 @@ process msgPrefix buildMsg sourceFileName sb ident ttcFileName
                    if isNil errs
                       then
                         do makeBuildDirectory ident
-                           writeToTTC !(get Syn) sourceFileName !(moduleNumber (!(get Ctxt)).files ident) ttcFileName
+                           writeToTTC !(get Syn) key !(moduleNumber (!(get Ctxt)).files ident) ttcFileName
                            pure []
                       else do pure errs)
                (\err => pure [err])

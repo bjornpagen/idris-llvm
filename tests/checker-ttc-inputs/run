@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# The same output directory sees alternating snapshots, including an
+# imported module rebuilt in a separate invocation. The equality in Main
+# is true exactly when its expected value agrees with Leaf.
+. "$IDRIS_LLVM_ROOT/tools/testutils.sh"
+cd "$work" || exit 1
+cat > Via.idr <<'IDR'
+module Via
+import public Leaf
+public export
+same : Nat
+same = value
+IDR
+
+check() {
+  bounded "$idris_llvm" --prefix "$checkout_prefix" --total --emit=request -o program.uir Main.idr > log 2>&1
+  code=$?
+  case "$code" in
+    0) say "$1 accepted" ;;
+    3) if grep -q 'While processing right hand side of ok' log; then
+         say "$1 refused"
+       else cat log; exit 1; fi ;;
+    *) cat log; exit 1 ;;
+  esac
+}
+
+for pair in '1 1' '2 1' '2 2' '1 2' '1 1'; do
+  set -- $pair
+  cat > Leaf.idr <<IDR
+module Leaf
+public export
+value : Nat
+value = $1
+IDR
+  cat > Main.idr <<IDR
+module Main
+import Via
+ok : Via.same = $2
+ok = Refl
+main : IO ()
+main = printLn same
+IDR
+  touch -t 200101010000 Leaf.idr Via.idr Main.idr || exit 1
+  check "$pair"
+done

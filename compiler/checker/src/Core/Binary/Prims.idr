@@ -26,8 +26,6 @@ import public Libraries.Utils.Binary
 import public Libraries.Utils.String
 import Libraries.Data.WithDefault
 
-import System.File
-
 %default total
 
 -- A label for binary states
@@ -881,18 +879,6 @@ export
 TTC NatSet where
   toBuf ns = toBuf (NatSet.toWords ns)
   fromBuf = NatSet.fromWords <$> fromBuf
-
-||| Get a file's modified time. If it doesn't exist, return 0 (UNIX Epoch)
-export
-modTime : String -> Core Timestamp
-modTime fname
-  = do Right f <- coreLift $ openFile fname Read
-         | Left err => pure $ MkTimestamp 0 0 -- Beginning of Time :)
-       Right t <- coreLift $ fileTime f
-         | Left err => do coreLift $ closeFile f
-                          pure $ MkTimestamp 0 0
-       coreLift $ closeFile f
-       pure $ t.mtime
 
 export
 TTC a => TTC (SnocList a) where

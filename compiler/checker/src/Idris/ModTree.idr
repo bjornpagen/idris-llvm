@@ -21,8 +21,6 @@ import Typecomb.Core.Cursor
 import Libraries.Data.IntMap
 import Libraries.Data.NameMap
 
-import System.Directory
-
 import Data.SortedMap
 
 %default covering
@@ -84,17 +82,6 @@ buildOrder mains =
   let declared = foldr (\(name, file) => SortedMap.insert name (Declared file)) SortedMap.empty mains
   in walk (map (Discover . fst) mains) declared []
 
--- The default totality requirement applies to every locally checked
--- source. Changing only the package options leaves all timestamps intact.
-needsBuilding : {auto c : Ref Ctxt Defs} ->
-                (sourceFile, ttcFile : String) -> List String -> Core Bool
-needsBuilding sourceFile ttcFile depFiles = do
-  True <- coreLift (exists ttcFile) | False => pure True
-  False <- isTTCOutdated ttcFile (sourceFile :: depFiles) | True => pure True
-  expected <- totalReq <$> getSession
-  Just got <- readTotalReq ttcFile | Nothing => pure True
-  pure (got < expected)
-
 buildMod : {auto c : Ref Ctxt Defs} ->
            {auto s : Ref Syn SyntaxInfo} ->
            {auto o : Ref ROpts REPLOpts} ->
@@ -105,31 +92,22 @@ buildMod dirs num len mod
         let sourceFile = buildFile mod
         let modNamespace = buildNS mod
         ttcFile <- moduleFileName modNamespace "ttc"
-        -- We'd expect any errors in nsToPath to have been caught by now
-        -- since the imports have been built! But we still have to check.
         files <- (.files) <$> get Ctxt
-        depFilesE <- traverse (nsToPathWith files dirs EmptyFC) (imports mod)
-        let (ferrs, depChecked) = partitionEithers depFilesE
-        let depFiles = map (sourcePath . (.file)) depChecked
-
-        log "import" 20 $ unwords $
-          [ "Checking whether to rebuild "
-          , sourceFile
-          , "(" ++ ttcFile ++ ")"
-          , "with dependencies:"
-          ] ++ depFiles
-        rebuild <- needsBuilding sourceFile ttcFile depFiles
-
-        put Syn initSyntax
-        -- A reusable interface needs no primitives or metavariable store.
-        -- Missing imports still need a clean context for diagnostics.
-        if not rebuild && null ferrs then pure [] else do
-          clearCtxt
-          addPrimitives
-          lazyActive True
-          setUnboundImplicits True
-          errs <- ifThenElse (not rebuild) (pure []) $
-           do u <- newRef UST initUState
+        deps <- traverse (nsToPathWith files dirs EmptyFC) mod.imports
+        case partitionEithers deps of
+          (e :: es, _) => pure (e :: es)
+          ([], checked) => do
+            keys <- traverse importKey checked
+            let name = last (split (== '/') sourceFile)
+            key <- buildKey !getSession name mod.source keys
+            cached <- readBuildKey ttcFile
+            if cached == Just key then pure [] else do
+              put Syn initSyntax
+              clearCtxt
+              addPrimitives
+              lazyActive True
+              setUnboundImplicits True
+              u <- newRef UST initUState
               dl <- newRef DLY (the DelayedElabs [])
               let pad = minus (length $ show len) (length $ show num)
               let msgPrefix : Doc IdrisAnn
@@ -138,11 +116,9 @@ buildMod dirs num len mod
               let buildMsg : Doc IdrisAnn
                   = pretty0 mod.buildNS
                     <++> parens (pretty0 sourceFile)
-              log "import.file" 10 $ "Processing " ++ sourceFile
-              process {u} {dl} msgPrefix buildMsg sourceFile mod.source modNamespace ttcFile
-
-          ws <- emitWarningsAndErrors (if null errs then ferrs else errs)
-          pure (ws ++ if null errs then ferrs else ferrs ++ errs)
+              errs <- process {u} {dl} msgPrefix buildMsg sourceFile mod.source modNamespace ttcFile key
+              ws <- emitWarningsAndErrors errs
+              pure (ws ++ errs)
 
 buildMods : {auto c : Ref Ctxt Defs} ->
             {auto s : Ref Syn SyntaxInfo} ->

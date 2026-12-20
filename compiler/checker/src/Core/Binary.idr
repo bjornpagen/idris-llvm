@@ -13,6 +13,10 @@ import Core.TTC
 import Core.UnifyState
 import Idris.Syntax.Pragmas
 
+import Array.Core
+import Hash.XXH3
+import Linear.Bytes
+import Typecomb.Core.Cursor
 import System.File
 import System.File.Buffer
 
@@ -27,8 +31,8 @@ import public Libraries.Utils.Binary
 ||| Update with the current date in YYYY_MM_DD_00 format, or bump the auxiliary
 ||| version number if you're changing the version more than once in the same day.
 |||
-||| The checker writes a different TTC from upstream's (no compiled code, no
-||| source hash, no incremental code generator data), so it must refuse
+||| The checker writes a different TTC from upstream's (no compiled code,
+||| distinct build keys, no incremental code generator data), so it must refuse
 ||| every TTC a stock Idris writes, whatever the date of either. Stock
 ||| versions have ten digits; ours carry an eleventh, leading 1, so no
 ||| stock version can equal one of ours, and a stock prelude is rejected
@@ -36,7 +40,7 @@ import public Libraries.Utils.Binary
 ||| blob (`writeTTCFile`), which upstream's do not.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_13_00
+ttcVersion = 1_2026_12_19_00
 
 export
 checkTTCVersion : String -> Int -> Int -> Core ()
@@ -46,7 +50,6 @@ checkTTCVersion file ver exp
 record TTCFile ctx extra where
   constructor MkTTCFile
   version : Int
-  totalReq : TotalReq
   context : ctx
   autoHints : List (Name, Bool)
   typeHints : List (Name, Name, Bool)
@@ -119,13 +122,13 @@ HasNames (Name, Name, Bool) where
   resolved c (n1, n2, b) = pure (!(resolved c n1), !(resolved c n2), b)
 
 HasNames e => HasNames (TTCFile ctx e) where
-  full gam (MkTTCFile version totalReq
+  full gam (MkTTCFile version
                       context
                       autoHints typeHints
                       imported pragmaUses sourceSpelling nextVar currentNS nestedNS
                       pairnames rewritenames primnames
                       extra)
-      = pure $ MkTTCFile version totalReq
+      = pure $ MkTTCFile version
                          context
                          !(traverse (full gam) autoHints)
                          !(traverse (full gam) typeHints)
@@ -159,13 +162,13 @@ HasNames e => HasNames (TTCFile ctx e) where
   -- I don't think we ever actually want to call this, because after we read
   -- from the file we're going to add them to learn what the resolved names
   -- are supposed to be! But for completeness, let's do it right.
-  resolved gam (MkTTCFile version totalReq
+  resolved gam (MkTTCFile version
                       context
                       autoHints typeHints
                       imported pragmaUses sourceSpelling nextVar currentNS nestedNS
                       pairnames rewritenames primnames
                       extra)
-      = pure $ MkTTCFile version totalReq
+      = pure $ MkTTCFile version
                          context
                          !(traverse (resolved gam) autoHints)
                          !(traverse (resolved gam) typeHints)
@@ -210,19 +213,53 @@ decodeBlob tables blob
     = do b <- openBinary blob
          fromBuf {ids = tables}
 
-||| What a TTC file opens with, which a reader reads before the file's
-||| tables: the format, its version and the totality the module asked for,
-||| none of which holds an identifier, a name or a location.
-writeTTCHead : {auto b : BinCursor} -> TotalReq -> Core ()
-writeTTCHead req
+-- An editor image is private to its session and has no disk cache key.
+-- The two words are an incremental build fingerprint, never an authority
+-- for importing untrusted interfaces.
+export
+data BuildKey = Inputs Bits64 Bits64
+
+export
+Eq BuildKey where
+  Inputs l h == Inputs x y = l == x && h == y
+
+TTC BuildKey where
+  toBuf (Inputs lo hi) = do
+    toBuf @{Wasteful} (cast lo)
+    toBuf @{Wasteful} (cast hi)
+  fromBuf = do
+    lo <- fromBuf @{Wasteful}
+    hi <- fromBuf @{Wasteful}
+    pure (Inputs (cast lo) (cast hi))
+
+-- Frame the options, source filename (which selects literate syntax) and
+-- ordered import keys before the remaining bytes. Each import already
+-- accounts for its own dependencies. Never reopen the source after parsing.
+export
+buildKey : Session -> String -> SourceBuf -> List BuildKey -> Core BuildKey
+buildKey opts filename src deps = do
+  b <- initBinaryS (sourceLen src + 128)
+  sp <- emptySpelling
+  toBuf opts.totalReq
+  toBuf opts.noprelude
+  toBuf opts.warningsAsErrors
+  toBuf opts.showShadowingWarning
+  putText filename
+  toBuf deps
+  appendSlice (sourceBuffer src) 0 (sourceLen src)
+  input <- freezeBinary b
+  bytes <- coreLift (bufferBytes input.buf (cast input.used))
+  let key = xxh3_128 bytes
+  pure (Inputs key.low key.high)
+
+writeTTCHead : {auto b : BinCursor} -> Maybe BuildKey -> Core ()
+writeTTCHead key
     = do sp <- emptySpelling
          putText "TT2"
          toBuf @{Wasteful} ttcVersion
-         toBuf req
+         toBuf key
 
-||| A TTC file's head, as `writeTTCHead` writes it, its version checked:
-||| the session's initial totality requirement.
-readTTCHead : {auto b : BinCursor} -> (file : String) -> Core TotalReq
+readTTCHead : {auto b : BinCursor} -> (file : String) -> Core (Maybe BuildKey)
 readTTCHead file
     = do hdr <- getText
          when (hdr /= "TT2") $
@@ -307,7 +344,6 @@ tablesOfWith files idents m
 ||| already holds the definitions. The cursor points just past this prefix.
 record TTCPrefix where
   constructor MkTTCPrefix
-  requirement : TotalReq
   ids : FileTables
   dependencies : List Import
   uses : List PragmaUse
@@ -317,16 +353,16 @@ record TTCPrefix where
 readPrefix : Ref Files ModuleFiles -> Ref Interned Idents ->
              CheckedFile -> BinCursor -> Core TTCPrefix
 readPrefix files idents checked b
-    = do req <- readTTCHead (sourcePath checked.file)
+    = do ignore (readTTCHead (sourcePath checked.file))
          ids <- tablesOfWith files idents checked.numbered
          deps <- fromBuf
          uses <- fromBuf
          spelling <- fromBuf
          blob <- fromBuf
-         pure (MkTTCPrefix req ids deps uses spelling blob)
+         pure (MkTTCPrefix ids deps uses spelling blob)
 
 readBody : BinCursor -> TTCPrefix -> extra -> Core (TTCFile (List (Name, Binary)) extra)
-readBody b (MkTTCPrefix req ids imp uses spelling _) ex
+readBody b (MkTTCPrefix ids imp uses spelling _) ex
     = do defs <- fromBuf
          autohs <- fromBuf
          typehs <- fromBuf
@@ -336,7 +372,7 @@ readBody b (MkTTCPrefix req ids imp uses spelling _) ex
          pns <- fromBuf
          rws <- fromBuf
          prims <- fromBuf
-         pure (MkTTCFile ttcVersion req defs autohs typehs imp uses spelling
+         pure (MkTTCFile ttcVersion defs autohs typehs imp uses spelling
                          nextv cns nns pns rws prims ex)
 
 %prefix_record_projections off
@@ -443,8 +479,8 @@ writeSegmentsToFile fname segs
 encodeTTC : (HasNames extra, TTC extra) =>
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             extra -> Core (List Binary)
-encodeTTC extradata
+             Maybe BuildKey -> extra -> Core (List Binary)
+encodeTTC key extradata
     = do saveMetas
          defs <- get Ctxt
          ust <- get UST
@@ -457,7 +493,6 @@ encodeTTC extradata
          gdefs <- getSaveDefs scratch (savedNames defs) [] defs
          -- A later %default changes only the declarations that follow
          -- it. Reuse depends on the default in force before the first.
-         let totalReq = defs.options.session.totalReq
          -- `getSaveDefs` appends contiguously into `scratch` and prepends onto
          -- `gdefs`, so the head's `end` is the exact scratch extent written so far.
          let scratchExtent = case gdefs of
@@ -465,7 +500,7 @@ encodeTTC extradata
                                d :: _ => d.payload.end
          body <- initBinaryS (scratchExtent + 32768)
          writeTTCFile body (MkScratch scratch)
-                   (MkTTCFile ttcVersion totalReq
+                   (MkTTCFile ttcVersion
                               gdefs
                               (saveAutoHints defs)
                               (saveTypeHints defs)
@@ -487,7 +522,7 @@ encodeTTC extradata
          putTables {b = tables} sp
          tablesBin <- freezeBinary tables
          head <- initBinaryS 16384
-         writeTTCHead {b = head} totalReq
+         writeTTCHead {b = head} key
          putSpellings {b = head} sp
          headBin <- freezeBinary head
          pure [headBin, tablesBin, written]
@@ -507,7 +542,7 @@ keepTTC : (HasNames extra, TTC extra) =>
           {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} ->
           extra -> String -> ModuleIdent -> Core ()
 keepTTC extra path name
-    = do parts <- encodeTTC extra
+    = do parts <- encodeTTC Nothing extra
          buffer <- initBinaryS (sum (map (.used) parts))
          traverse_ (appendRaw {b = buffer}) parts
          image <- freezeBinary buffer
@@ -520,11 +555,11 @@ export
 writeToTTC : (HasNames extra, TTC extra) =>
              {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
-             extra -> (sourceFileName : String) ->
+             extra -> BuildKey ->
              ModuleNumber -> (ttcFileName : String) -> Core ()
-writeToTTC extradata sourceFileName m ttcFileName
+writeToTTC extradata key m ttcFileName
     = do log "ttc.write" 5 $ "Writing " ++ ttcFileName
-         parts <- encodeTTC extradata
+         parts <- encodeTTC (Just key) extradata
          defs <- get Ctxt
          Right ok <- coreLift $ writeSegmentsToFile ttcFileName parts
                | Left err => throw (InternalError (ttcFileName ++ ": " ++ show err))
@@ -658,13 +693,21 @@ readTTCAs nestedns loc modNS reexp importAs checked
                update UST { nextName := nextVar ttc }
                pure (loading, ex, hdr.dependencies)
 
+-- Missing, incompatible or truncated headers cannot license reuse.
 export
-readTotalReq : {auto c : Ref Ctxt Defs} ->
-               (fileName : String) -> -- file containing the module
-               Core (Maybe TotalReq)
-readTotalReq fileName
+readBuildKey : String -> Core (Maybe BuildKey)
+readBuildKey fileName
     = do Right buffer <- coreLift $ readFromFile fileName
             | Left err => pure Nothing
          b <- openBinary buffer
-         catch (Just <$> readTTCHead fileName)
-               (\err => pure Nothing)
+         catch (readTTCHead fileName) (\err => pure Nothing)
+
+-- An import must have a usable interface before any dependent can be
+-- published. The same decoding errors as an ordinary import apply here.
+export
+importKey : CheckedFile -> Core BuildKey
+importKey file = do
+  b <- openInterface file.file
+  Just key <- readTTCHead (sourcePath file.file)
+    | Nothing => corrupt "unkeyed import in a disk build"
+  pure key
