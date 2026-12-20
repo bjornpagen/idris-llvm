@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: 0BSD
+[package]
+name = "ordered-controls"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[[bin]]
+name = "controls"
+path = "main.rs"
+
+[dependencies]
+idris-rt-shard = { path = "../../runtime/rust/shard" }
+libc = { version = "=0.2.191", default-features = false }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

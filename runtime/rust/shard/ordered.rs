@@ -5,8 +5,8 @@
 //! links before publication and retains the input until all claims drain.
 
 use super::{
-    Admission, Hooks, Request, Runtime, Shard, Start, idris_rt_shard_attach,
-    idris_rt_shard_domain, idris_rt_shard_primary, idris_rt_shard_publish, idris_rt_shard_pull,
+    Hooks, Launch, Request, Shard, Start, admission, idris_rt_shard_attach,
+    idris_rt_shard_primary, idris_rt_shard_publish, idris_rt_shard_pull,
     idris_rt_shard_ready, idris_rt_shard_shutdown,
     idris_rt_shard_submit_all, pull, require,
 };
@@ -14,7 +14,7 @@ use core::{
     ffi::c_void,
     mem::MaybeUninit,
     num::NonZeroU64,
-    ptr::{self, null_mut},
+    ptr::{self, NonNull, null_mut},
 };
 
 unsafe extern "C" {
@@ -38,7 +38,7 @@ unsafe extern "C" {
 // mask only for process creation, then immediately reapply the primary pin.
 #[cfg(target_os = "linux")]
 unsafe extern "C" fn place<const INHERITED: bool>(raw: *mut c_void) -> i32 {
-    unsafe { &*raw.cast::<Runtime>() }.lease.as_ref().map_or(0, |lease| lease.place(INHERITED))
+    unsafe { &*raw.cast::<super::Runtime>() }.lease.as_ref().map_or(0, |lease| lease.place(INHERITED))
 }
 
 // The dispatcher reads every payload through a common family offset.
@@ -94,10 +94,8 @@ impl Drop for Pieces {
     }
 }
 
-// Only the owner of an admitted scope has an epoch to release. A direct
-// leaf is consumed once by the same generated dispatcher as a claimed leaf.
+// Only the caller of a nonempty submission has an epoch to release.
 enum Dispatch {
-    Direct(*mut Piece),
     Worker(*mut Shard),
     Submitted(*mut Shard, NonZeroU64),
     Drained,
@@ -137,8 +135,7 @@ unsafe fn runner(dispatch: Dispatch, destination: Destination) -> *mut Runner {
     }
 }
 
-// The generated dispatcher must observe the end of its stream, even
-// when one local call needed no epoch and no synchronization.
+// A nonempty submission must have drained before the owner takes its result.
 unsafe fn take(r: *mut Runner) -> Destination {
     let Runner { dispatch: Dispatch::Drained, destination, .. } = (unsafe { r.read() })
         else { unsafe { libc::abort() } };
@@ -181,35 +178,91 @@ pub unsafe extern "C" fn idris_rt_ordered_leave(r: *mut Runner) {
     }
 }
 
-unsafe fn primary(slot: *mut *mut Runtime, entry: Start) -> *mut Shard {
-    unsafe {
-        if (*slot).is_null() {
-            let mut report = Admission::default();
-            let hooks = Hooks { stack_bytes: Some(idris_rt_domain_stack), ..Hooks::default() };
-            *slot = idris_rt_shard_domain(&Request::default(), &hooks, &mut report, Some(entry));
-            if (*slot).is_null() {
-                if report.refusal == 6 || report.error == libc::ENOMEM {
-                    idris_rt_out_of_memory();
-                }
-                let why = report.reason();
-                idris_rt_domain_refused(why.as_ptr(), why.len(), report.error);
-            }
-            #[cfg(target_os = "linux")]
-            idris_rt_domain_affinity((*slot).cast(), Some(place::<true>), Some(place::<false>));
-        }
-        let shard = idris_rt_shard_primary(*slot);
-        require(!shard.is_null());
-        shard
+// The root owns the only slot. Its value borrows the primary's storage
+// until close, so neither worker creation nor a fresh grant is a job argument.
+#[derive(Clone, Copy)]
+pub struct Domain {
+    owner: NonNull<Shard>,
+    greatest_home: u32,
+}
+
+#[cold]
+fn refuse(reason: &'static str, error: i32) -> ! {
+    unsafe { idris_rt_domain_refused(reason.as_ptr(), reason.len(), error) }
+}
+
+// Zero would delegate sizing to pthreads. The executable must instead
+// supply the stack bound derived for its dispatcher and workers.
+unsafe extern "C" fn worker_stack() -> u64 {
+    match unsafe { idris_rt_domain_stack() } {
+        0 => refuse("missing ordered worker stack bound", 0),
+        bytes => bytes,
     }
 }
 
+// The executable supplies both sides of the checked contract before user
+// code starts. The primary participates even when there are no addressed jobs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Runtime) {
-    let rt = unsafe { slot.replace(null_mut()) };
-    if !rt.is_null() {
+pub unsafe extern "C" fn idris_rt_ordered_open(
+    slot: *mut *mut Domain, entry: Option<Start>, grant: u32, width: u32, greatest_home: u32,
+) {
+    unsafe {
+        // A second open must not replace a live domain or its affinity lease.
+        let Some(slot) = slot.as_mut() else { refuse("missing ordered domain slot", 0) };
+        if !slot.is_null() { refuse("ordered domain already open", 0) }
+        let Some(entry) = entry else { refuse("missing ordered worker entry", 0) };
+        // Zero has an automatic meaning in the lower-level tool API.
+        if width == 0 { refuse("zero ordered width", 0) }
+        if grant == 0 { refuse("missing ordered domain grant", 0) }
+        if width != grant { refuse("ordered width differs from grant", 0) }
+        if greatest_home >= width { refuse("ordered home outside requested width", 0) }
+
+        let request = Request { workers: width, minimum: width, auto_limit: 0, placement: 0 };
+        let hooks = Hooks {
+            start_thread: None, stack_bytes: Some(worker_stack),
+            scratch_bytes: super::DEFAULT_SCRATCH, create_thread: None,
+        };
+        let (rt, _) = admission::start(request, hooks, Launch::Native(entry)).unwrap_or_else(|a| {
+            // Keep the process OOM contract distinct from resource refusal.
+            if a.refusal == 6 || a.error == libc::ENOMEM { idris_rt_out_of_memory() }
+            refuse(a.reason(), a.error)
+        });
+        let owner = NonNull::new(idris_rt_shard_primary(rt)).unwrap_or_else(|| libc::abort());
+        require(owner.as_ref().count == width);
         #[cfg(target_os = "linux")]
-        unsafe { idris_rt_domain_affinity(null_mut(), None, None) };
-        unsafe { idris_rt_shard_shutdown(rt, None, null_mut()) };
+        idris_rt_domain_affinity(rt.cast(), Some(place::<true>), Some(place::<false>));
+        let domain = &raw mut (*exchange(owner.as_ptr())).domain;
+        domain.write(Domain { owner, greatest_home });
+        *slot = domain;
+    }
+}
+
+unsafe fn domain(slot: *const *mut Domain) -> Domain {
+    // Calls before open and after close have no admission to borrow.
+    let Some(d) = (unsafe { slot.as_ref().and_then(|p| p.as_ref()) }) else {
+        refuse("ordered domain is not open", 0)
+    };
+    unsafe { require(idris_rt_shard_primary(d.owner.as_ref().rt) == d.owner.as_ptr()) };
+    *d
+}
+
+unsafe fn primary(slot: *const *mut Domain, width: u32, home: u32) -> *mut Shard {
+    let d = unsafe { domain(slot) };
+    // A call can carry a dynamic home. Check its actual value before
+    // reserving output or exposing a descriptor to another thread.
+    if width != unsafe { d.owner.as_ref().count } { refuse("ordered call width differs from grant", 0) }
+    if home > d.greatest_home { refuse("ordered home outside admitted range", 0) }
+    d.owner.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Domain) {
+    unsafe {
+        let rt = domain(slot).owner.as_ref().rt;
+        slot.write(null_mut());
+        #[cfg(target_os = "linux")]
+        idris_rt_domain_affinity(null_mut(), None, None);
+        idris_rt_shard_shutdown(rt, None, null_mut());
     }
 }
 
@@ -217,9 +270,9 @@ pub unsafe extern "C" fn idris_rt_ordered_close(slot: *mut *mut Runtime) {
 // record. The interval borrows these pointers to initialize the payload.
 // A scalar returns in a register and requires no record.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_ordered_submit(
-    slot: *mut *mut Runtime,
-    entry: Start,
+pub unsafe extern "C" fn idris_rt_ordered_map(
+    slot: *const *mut Domain,
+    width: u32,
     family: u32,
     capture: *const u8,
     mut xs: *const u8,
@@ -233,6 +286,7 @@ pub unsafe extern "C" fn idris_rt_ordered_submit(
     additional: u32,
 ) -> *mut Runner {
     unsafe {
+        let shard = primary(slot, width, 0);
         let slot_fits = |offset: usize| {
             offset >= 8 && offset.is_multiple_of(8) && offset <= size.saturating_sub(8)
         };
@@ -264,9 +318,10 @@ pub unsafe extern "C" fn idris_rt_ordered_submit(
         // All backing, including the finisher, exists before any claim.
         let count = pieces.len as u64;
         let base = pieces.base;
-        let r = runner(Dispatch::Direct(base), Destination::List { pieces, root });
-        if count > 1 {
-            let shard = primary(slot, entry);
+        let r = runner(Dispatch::Drained, Destination::List { pieces, root });
+        // Empty inputs have no leaf to claim. Every other batch goes
+        // through the admitted domain, including a single piece.
+        if count != 0 {
             let epoch = admitted(idris_rt_shard_submit_all(
                 shard, count, family, base.expose_provenance() as u64, size_of::<Piece>() as u64,
             ));
@@ -283,11 +338,6 @@ pub unsafe extern "C" fn idris_rt_ordered_next(r: *mut Runner) -> *mut Piece {
     unsafe {
         let Some(r) = r.as_mut() else { return null_mut() };
         let shard = match &mut r.dispatch {
-            Dispatch::Direct(piece) => {
-                let job = core::mem::replace(piece, null_mut());
-                if job.is_null() { r.dispatch = Dispatch::Drained; }
-                return job;
-            }
             Dispatch::Worker(h) | Dispatch::Submitted(h, _) => *h,
             Dispatch::Drained => return null_mut(),
         };
@@ -343,6 +393,7 @@ const _: () = assert!(
 );
 
 pub(super) struct Exchange {
+    domain: Domain,
     runner: Runner,
     item: Register,
 }
@@ -351,37 +402,31 @@ unsafe fn exchange(shard: *mut Shard) -> *mut Exchange {
     unsafe { (*(*shard).rt).slot((*shard).id).service.get().cast() }
 }
 
-// Idris indexes the service state before lending us a register. A logical
-// home without a worker keeps this pure computation with the owner. Every
-// submitted descriptor still requires its exact, non-transferable home.
+// Logical owner computations never enter this API. A physical request
+// lends its register only to the exact non-transferable home.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn idris_rt_addressed_begin(
-    slot: *mut *mut Runtime,
-    entry: Start,
+pub unsafe extern "C" fn idris_rt_ordered_address(
+    slot: *const *mut Domain,
+    width: u32,
     family: u32,
     capture: *const u8,
     home: u32,
     value: u64,
 ) -> *mut Runner {
     unsafe {
-        let shard = primary(slot, entry);
+        let shard = primary(slot, width, home);
         let exchange = exchange(shard);
         let r = &raw mut (*exchange).runner;
         let item = &raw mut (*exchange).item;
-        let dispatch = if home < (*shard).count {
-            Dispatch::Submitted(shard, admitted(super::idris_rt_shard_reserve(shard, 1, 0, 0)))
-        } else {
-            Dispatch::Direct(item.cast())
-        };
+        let epoch = admitted(super::idris_rt_shard_reserve(shard, 1, 0, 0));
+        let dispatch = Dispatch::Submitted(shard, epoch);
         item.write(Register { capture, first: value, stop: 0, result: 0, family });
         r.write(Runner { dispatch, token: 0, destination: Destination::Register(item) });
-        if let Dispatch::Submitted(_, epoch) = (*r).dispatch {
-            let descriptor = super::Descriptor {
-                token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
-                family, home, flags: super::pull::LOCAL, group: 0,
-            };
-            require(super::idris_rt_shard_submit(shard, epoch.get(), &descriptor) != 0);
-        }
+        let descriptor = super::Descriptor {
+            token: 0, parent: 0, input: item.expose_provenance() as u64, output: 0,
+            family, home, flags: super::pull::LOCAL, group: 0,
+        };
+        require(super::idris_rt_shard_submit(shard, epoch.get(), &descriptor) != 0);
         r
     }
 }

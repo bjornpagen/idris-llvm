@@ -1,0 +1,29 @@
+owner owner 0 0 0
+one physical 1 1 0
+two physical 2 2 1
+zero reject 0 0 0
+no-grant reject 0 2 1
+small-grant reject 1 2 1
+large-grant reject 2 1 0
+equal reject 2 2 2
+far reject 2 2 99
+max reject 2 2 4294967295
+capacity reject 4294967295 4294967295 0
+zero-stack zero-stack 2 2 1
+deny-stack deny-stack 2 2 1
+deny-attach deny-attach 2 2 1
+no-entry no-entry 2 2 1
+no-slot no-slot 2 2 1
+missing-address missing-address 0 1 0
+missing-empty missing-map 0 1 0
+missing-single missing-map 0 1 1
+missing-multi missing-map 0 1 3
+duplicate duplicate 1 1 0
+late-width bad-call 1 1 0 2 0
+late-zero bad-call 1 1 0 0 0
+late-equal bad-call 1 1 0 1 1
+late-far bad-call 1 1 0 1 99
+late-map bad-map 1 1 0 2 3
+late-empty bad-map 1 1 0 0 0
+after-close after-close 2 2 1
+double-close double-close 1 1 0

@@ -1,0 +1,27 @@
+-- SPDX-License-Identifier: 0BSD
+module Sequence
+
+%default total
+
+public export
+data Packet : Type -> Nat -> Type where
+  Empty : Packet a Z
+  Cons : {0 k : Nat} -> a -> Packet a k -> Packet a (S k)
+
+public export
+casePacket : (0 p : {0 k : Nat} -> Packet a k -> Type) ->
+             p Empty ->
+             ({0 k : Nat} -> (x : a) -> (xs : Packet a k) -> p (Cons x xs)) ->
+             (xs : Packet a n) -> p xs
+casePacket p z s Empty = z
+casePacket p z s (Cons x xs) = s x xs
+
+public export
+forget : Packet a n -> List a
+forget Empty = []
+forget (Cons x xs) = x :: forget xs
+
+public export
+remember : (xs : List a) -> Packet a (length xs)
+remember [] = Empty
+remember (x :: xs) = Cons x (remember xs)

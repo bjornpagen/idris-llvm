@@ -1,0 +1,7 @@
+package packet-witness
+version = 0.1.0
+depends = packet-consumer
+sourcedir = "src"
+modules = Witness, Main
+main = Main
+executable = packet-witness

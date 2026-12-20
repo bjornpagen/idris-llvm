@@ -7,7 +7,7 @@ license = "0BSD"
 brief = "Idris 2 compiler with direct typed planning and explicit request replay"
 
 sourcedir = "src"
-depends = base, typecomb, idris-llvm-checker, idris-llvm-pipeline, idris-llvm-emit, idris-linear, idris-array, idris-concurrency
+depends = base, typecomb, idris-llvm-checker, idris-llvm-pipeline, idris-llvm-emit, idris-linear, idris-array, idris-concurrency, idris-hash
 
 main = Front.Main
 executable = idris-llvm
@@ -39,4 +39,5 @@ modules
   , Front.Lower.Tail
   , Front.Lower
   , Front.Contract
+  , Front.Replay
   , Front.Main
