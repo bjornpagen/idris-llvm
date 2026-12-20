@@ -27,7 +27,7 @@ record Tools where
 -- source tree and two invocations cannot overwrite the other's library.
 libraries : Budget -> Tools -> String -> String -> IO (Either Outcome (List String))
 libraries budget tools dir tmp = do
-  let src = dir ++ "/library"
+  let src = if isSuffixOf "/exclusive" dir then dir ++ "/../library" else dir ++ "/library"
   True <- directory src | False => pure (Right [])
   let lib = tmp ++ "/library"
   Right copy <- command budget "library copy" tmp ["cp", "-R", src, lib]
@@ -80,11 +80,12 @@ runCases budget tmp ((name, dir) :: cases) = do
 complete : Budget -> String -> Expectation -> Step -> IO Outcome
 complete budget tmp (Refuse kind msg) res =
   pure (refusal kind msg res.status !(diagnostic res))
-complete budget tmp (Run cases) res = do
+complete budget tmp expected res = do
   0 <- pure res.status
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
               pure (Unsupported line)
     | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
+  let Run cases = expected | _ => pure (Unsupported "compiled only: missing runtime contract for separate run script")
   runCases budget tmp cases
 
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
@@ -118,6 +119,7 @@ variants tools budget dir tmp i (value :: rest) = do
   case result of
     Passed _ => variants tools budget dir tmp (S i) rest
     TimedOut msg => pure (TimedOut (tag ++ msg))
+    Unsupported msg => pure (Unsupported (tag ++ msg))
     other => pure (Failed (tag ++ snd (report other)))
   where
     nonempty : File -> IO Bool

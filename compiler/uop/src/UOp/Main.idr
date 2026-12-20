@@ -28,6 +28,8 @@ import UOp.Pass.SoAUnboxTest
 import UOp.Pass.DivConstTest
 import UOp.Pass.TailTrmcTest
 import UOp.Schedule.Test
+import UOp.DecideTest
+import UOp.Emit.PTX.BlackwellTest
 import UOp.Emit.TPU.Test
 import UOp.Pass.Test
 import UOp.Proofs
@@ -593,9 +595,7 @@ contracts = do
   counts <- traverse arithmetic
               [(a, b, f) | a <- [0, 1, -1, 42, 9223372036854775807],
                            b <- [0, 1, -1, 7, -9223372036854775808], f <- [False, True]]
-  let count = sum counts
-  report <- assertEq "200 arithmetic inputs through the physical module" 200 count
-  Right [report]
+  pure <$> assertEq "200 arithmetic inputs through the physical module" 200 (sum counts)
 
 run : Nat -> List (Lazy (Either String (List String))) -> IO ()
 run count [] = putStrLn ("ALL " ++ show count ++ " UOP CONTRACT CHECKS PASSED")
@@ -611,10 +611,8 @@ main = do
   putStrLn ""
   putStrLn "--- Lowered keep_odd_trmc ---"
   putStr (printFn (lowerToArena fnKeepOddTRMC))
-  boundsRes <- runBoundsCheck
-  case boundsRes of
-    Left err => do putStrLn ("FAIL: UOp core bounds\n" ++ err); exitFailure
-    Right ok => putStrLn ok
+  Right ok <- runBoundsCheck | Left err => die ("FAIL: UOp core bounds\n" ++ err)
+  putStrLn ok
   run 1
     [Delay checkPrimitives,
      Delay checkHostCalls,
@@ -633,6 +631,10 @@ main = do
      Delay runDivConstSuite,
      Delay runTailTrmcSuite,
      Delay runScheduleTestSuite,
+     Delay (sequence runContractSuite),
+     Delay runDequantSimSuite,
+     Delay runRouterSimSuite,
+     Delay runPtxContractSuite,
      Delay UOp.Emit.TPU.Test.runSuite,
      Delay runDropSpecSuite,
      Delay runSoAUnboxSuite,

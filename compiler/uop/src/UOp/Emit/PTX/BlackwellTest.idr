@@ -176,6 +176,7 @@ simE4M3Word w =
                      in simMulF16x2Pow2 (simLop3EA t 0x80008000 (shiftR (t .&. 0x7F007F00) 1)) 8
   in [step 0x1404, step 0x3424]
 
+export
 runDequantSimSuite : Either String (List String)
 runDequantSimSuite =
   let all16 : List Bits8 = map cast (natRange 16)
@@ -249,6 +250,7 @@ checkRouterCase scoreAt =
 lcg32 : Bits32 -> Bits32
 lcg32 x = x * 1664525 + 1013904223
 
+export
 runRouterSimSuite : Either String (List String)
 runRouterSimSuite =
   let zeroOneOk = allList (\mask =>
@@ -275,6 +277,7 @@ runRouterSimSuite =
 
 -- 5. 3-Tier PTX Directive, Exact Instruction Budget & Zero-Spill Contract Suite
 
+export
 runPtxContractSuite : Either String (List String)
 runPtxContractSuite =
   let k86Shift = emitTierMxf4GemmKernel NvSm86   "gemm_mxf4_sm86_shift" Mxf4ShiftFusedScale

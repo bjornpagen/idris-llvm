@@ -18,14 +18,14 @@ import System.Escape
 record Options where
   constructor Opt
   unit, suite, compiler, packageRoot : Maybe String
-  glob : String
+  glob : Maybe String
   timeout : Maybe Integer
   jobs : Maybe Nat
   flags : List String
   verbose : Bool
 
 defaults : Options
-defaults = Opt Nothing Nothing Nothing Nothing "*" Nothing Nothing [] False
+defaults = Opt Nothing Nothing Nothing Nothing Nothing Nothing Nothing [] False
 
 usage : String
 usage = "contracts [--uop-tests BIN] [--suite DIR --compiler BIN] " ++
@@ -39,7 +39,7 @@ option Direct o "--suite" value = Right ({ suite := Just value } o)
 option Direct o "--compiler" value = Right ({ compiler := Just value } o)
 option Direct o "--prefix" value = Right ({ packageRoot := Just value } o)
 option _ o "--filter" "" = Left "expected a nonempty filter"
-option _ o "--filter" value = Right ({ glob := value } o)
+option _ o "--filter" value = Right ({ glob := Just value } o)
 option _ o "--timeout" value = do
   Just n <- pure (parseDouble value) | _ => Left "invalid timeout"
   let us = n * 1000000
@@ -73,8 +73,8 @@ options mode o (flag :: xs) =
 
 -- The build supplies the suite, tool paths and packages for ./dev test.
 export
-testOptions : List String -> Either String ()
-testOptions args = options Test defaults args $> ()
+unfiltered : List String -> Either String Bool
+unfiltered args = isNothing . glob <$> options Test defaults args
 
 record Counts where
   constructor Totals
@@ -99,7 +99,7 @@ advance verbose [] results c = pure (Pending [] results c)
 advance verbose names@(name :: xs) results c = do
   let Just line = lookup name results | Nothing => pure (Pending names results c)
   let tag :: _ = words line | [] => die ("empty worker result for " ++ name)
-  when (verbose || not (elem tag ["[PASSED]", "[UNSUPPORTED]"])) $ do
+  when (verbose || tag /= "[PASSED]") $ do
     putStr line
     fflush stdout
   advance verbose xs (delete name results) (tally c tag)
@@ -109,6 +109,7 @@ receive verbose progress line = do
   let (name, recordLine) = break (== '\t') line
   unless (null name) $ do
     p <- readIORef progress
+    when (isJust (lookup name p.ready)) (die ("duplicate worker result for " ++ name))
     let ready = insert name (pack (drop 1 (unpack recordLine))) p.ready
     writeIORef progress !(advance verbose p.remaining ready p.counts)
 
@@ -159,14 +160,18 @@ suite start o timer dir args = do
   True <- directory dir | False => error ("suite directory not found: " ++ dir)
   Just cwd <- currentDir | Nothing => error "cannot determine working directory"
   let path = absolute cwd dir
+      pattern = fromMaybe "*" o.glob
   (found, 0) <- System.run (escapeCmd ["find", path, "-mindepth", "1", "-maxdepth", "1",
-                                       "-type", "d", "-name", o.glob, "-print"])
+                                       "-type", "d", "-name", pattern, "-print"])
     | _ => error ("cannot enumerate " ++ path)
-  names <- for (sort (lines found)) $ \entry => do
-    candidate <- firstExists (map ((entry ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
-    pure (map (const (last (split (== '/') entry))) candidate)
-  let entries = catMaybes names
-  False <- pure (null entries) | True => error ("no contract fixtures in " ++ dir ++ " matching " ++ show o.glob)
+  groups <- for (sort (lines found)) $ \entry => do
+    let name = last (split (== '/') entry)
+    when !(exists (entry ++ "/run")) (putStrLn ("[UNRUN] " ++ name ++ "/run (separate script)"))
+    for [name, name ++ "/near", name ++ "/exclusive"] $ \n => do
+      file <- firstExists (map ((path ++ "/" ++ n ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
+      pure (map (const n) file)
+  let entries = catMaybes (concat groups)
+  False <- pure (null entries) | True => error ("no contract fixtures in " ++ dir ++ " matching " ++ show pattern)
   jobs <- maybe defaultJobs pure o.jobs
   self :: _ <- getArgs | [] => error "missing tool path"
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
@@ -187,7 +192,7 @@ suite start o timer dir args = do
             " (" ++ duration (elapsed - start) ++ ")")
   if status /= 0 || not (null missing) || not (null (Data.SortedMap.toList ready))
     then error ("incomplete contract worker results, exit " ++ show status ++ ", waiting for " ++ show (take 3 missing))
-    else pure (if c.failed + c.timedOut == 0 then 0 else 1)
+    else pure (if c.failed + c.unsupported + c.timedOut == 0 then 0 else 1)
 
 unitCheck : String -> Maybe Integer -> String -> IO Int
 unitCheck timer timeout bin = do

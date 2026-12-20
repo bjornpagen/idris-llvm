@@ -12,7 +12,7 @@ import System.Directory
 %default total
 
 public export
-data Expectation = Refuse String String | Run (List (String, String))
+data Expectation = Refuse String String | Manual | Run (List (String, String))
 
 -- Only leading comments describe the contract. A line annotation is
 -- advisory. Kind and optional message are the observable refusal.
@@ -38,19 +38,21 @@ discover dir main = do
   if !(directory cases)
    then do
     Right names <- listDir cases | Left e => pure (Left (show e))
-    dirs <- for (sort names) $ \n => do
-      let path = cases ++ "/" ++ n
-      pure (if !(directory path) then Just (n, path) else Nothing)
-    let cs = catMaybes dirs
-    pure (if null cs then Left "empty cases directory" else Right (Run cs))
+    let fields = ["stdin", "expected-stdout", "expected-stderr", "expected-ending", "libm-lines"]
+    problems <- for names $ \name => do
+      Right files <- listDir (cases ++ "/" ++ name) | Left _ => pure [name]
+      pure (map ((name ++ "/") ++) (filter (not . flip elem fields) files))
+    [] <- pure (concat problems) | bad => pure (Left ("invalid case entries: " ++ show bad))
+    False <- pure (null names) | True => pure (Left "empty cases directory")
+    pure (Right (Run (map (\n => (n, cases ++ "/" ++ n)) (sort names))))
    else do
-    let outputs = [dir ++ "/expected-stdout", dir ++ "/expected-ending"]
-    explicit <- firstExists outputs
-    let expected = dir ++ "/expected"
-    manual <- exists (dir ++ "/run")
-    spec <- exists expected
-    let compileOnly = manual || (spec && not (isInfixOf "cases:" !(optional expected)))
-    pure (Right (Run (if isNothing explicit && compileOnly then [] else [("default", dir)])))
+    let fields = ["expected-stdout", "expected-stderr", "expected-ending"]
+    explicit <- firstExists (map ((dir ++ "/") ++) fields)
+    let run = Run [("default", dir)]
+    if isJust explicit then pure (Right run)
+     else if !(exists (dir ++ "/run")) then pure (Right Manual)
+     else if !(exists (dir ++ "/compile-only")) then pure (Right (Run []))
+     else pure (Right run)
 
 export
 refusal : String -> String -> Int -> String -> Outcome

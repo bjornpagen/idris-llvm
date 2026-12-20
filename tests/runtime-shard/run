@@ -5,25 +5,25 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:-$root/build/dev}/runtime}
 target=$(stamp_field "$llvm_prefix" triple)
 cxx="$toolchain/runtimes"
 work=$(mktemp -d "${TMPDIR:-/tmp}/idris-shard.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-timeout 60 "$idris2" --source-dir "$here" --build-dir "$work/ttc" \
+"$timeout_cmd" 60 "$idris2" --source-dir "$here" --build-dir "$work/ttc" \
   --total --check "$here/PartitionProof.idr" > "$work/proof.log" ||
   { cat "$work/proof.log" >&2; exit 1; }
 echo 'shard-partition-proof: ok'
 printf '#include "rust/shard/Pull.h"\n_Static_assert(sizeof(IdrisRtShardMsg) == 32, "message ABI");\n' |
-  timeout 20 "$llvm_bin/clang" --target="$target" -std=c11 -Wall -Wextra -Wpedantic \
+  "$timeout_cmd" 20 "$llvm_bin/clang" --target="$target" -std=c11 -Wall -Wextra -Wpedantic \
     -Werror -I"$root/runtime" -x c -fsyntax-only -
 echo 'shard-c11-header: ok'
 
 rustc=$(project_rustc)
-timeout 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-name reactor --crate-type rlib \
+"$timeout_cmd" 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-name reactor --crate-type rlib \
   "$root/runtime/rust/reactor/lib.rs" -o "$work/libreactor.rlib"
-timeout 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-type lib --emit=obj \
+"$timeout_cmd" 40 "$rustc" --edition 2024 -Dwarnings -O -Cpanic=abort --crate-type lib --emit=obj \
   --extern "reactor=$work/libreactor.rlib" "$here/turn.rs" -o "$work/turn.o"
 
 rustlib=$("$rustc" --print target-libdir)
@@ -32,11 +32,11 @@ case "$target" in
   *-linux-gnu) set -- -Wl,--gc-sections -lpthread --unwindlib=none ;;
 esac
 for lib in idris_rt idris_rt_checked; do
-  timeout 60 "$llvm_bin/clang++" --target="$target" -std=c++23 -O2 -UNDEBUG \
+  "$timeout_cmd" 60 "$llvm_bin/clang++" --target="$target" -std=c++23 -O2 -UNDEBUG \
     -Wall -Wextra -Werror -fuse-ld=lld -nostdinc++ -nostdlib++ \
     -isystem "$cxx/include/c++/v1" -I"$root/runtime" -I"$root/runtime/Tables" \
     -I"$sysroot/usr/include" "$here/shard.cc" "$work/turn.o" \
     "$work/libreactor.rlib" "$rustlib"/libcore-*.rlib "$runtime/lib$lib.a" \
     "$sysroot/usr/lib/libgmp.a" "$cxx/lib/libc++.a" "$cxx/lib/libc++abi.a" "$@" -o "$work/shard"
-  timeout 60 "$work/shard"
+  "$timeout_cmd" 60 "$work/shard"
 done

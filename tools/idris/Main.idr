@@ -20,16 +20,13 @@ import System
 
 %default covering
 
-contracts : List String -> IO ()
-contracts args = do
-  0 <- runContracts args | _ => exitFailure
-  pure ()
-
 usage : IO ()
 usage = putStrLn $ unlines
   [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run"
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
   , "./dev contracts --help | check-archive | verify-prefix"
+  , "./dev configure | archive-test ARCHIVE | archive-check | wasm-check | checker-test"
+  , "./dev self-plan FILE | bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | gpu-check FILE... | devices"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
 
@@ -44,7 +41,7 @@ dispatch ["--help"] = usage
 dispatch ["self-plan", path] = SelfPlan.freeze path
 dispatch ("archive-test" :: args) = require (ArchiveTest.run args)
 dispatch ("wasm-check" :: args) = require (Wasm.run args)
-dispatch ("contracts" :: args) = contracts args
+dispatch ("contracts" :: args) = require ((== 0) <$> runContracts args)
 dispatch ("archive-check" :: args) = require (Archive.check args)
 dispatch ("checker-test" :: compiler :: packages :: _) = require (CheckerTest.run compiler packages)
 dispatch ("checker-test" :: _) = do
@@ -59,15 +56,22 @@ dispatch ("contractions" :: args) = do
   require (Contractions.run !hostCommand args)
 dispatch ("gpu-check" :: args) = require (GpuGate.run args)
 dispatch ("test" :: args) = do
-  let Right () = testOptions args | Left msg => die msg
+  let Right full = unfiltered args | Left msg => die msg
   runBuild "test"
   Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => die "missing private compiler"
   let compiler = dir ++ "/exec/idris-llvm"
       packages = dir ++ "/prefix"
-  unless (elem "--filter" args) $ do
+  when full $ do
     require (PackageTest.run compiler packages)
     require (CheckerTest.run compiler packages)
-  contracts (["--suite","tests","--compiler",compiler,"--prefix",packages,"--checked"] ++ args)
+    require ((== 0) <$> System.system "sh tests/harness-cases/run")
+  let suite = ["--suite","tests","--compiler",compiler,"--prefix",packages] ++ args
+  putStrLn "Checked runtime"
+  checked <- runContracts ("--checked" :: suite)
+  release <- if full && not (elem "--checked" args)
+                then putStrLn "Release runtime" *> runContracts suite
+                else pure 0
+  unless (checked == 0 && release == 0) exitFailure
 dispatch [goal] = runBuild goal
 dispatch _ = usage >> exitFailure
 

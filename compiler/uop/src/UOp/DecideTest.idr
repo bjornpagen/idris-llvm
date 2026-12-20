@@ -11,6 +11,7 @@
 module UOp.DecideTest
 
 import Data.Bits
+import Data.Either
 import Data.Fin
 import Data.List
 import Data.Maybe
@@ -160,6 +161,7 @@ checkTheoremCodegen th =
      , assertOk  (th.name ++ " PTX certificate outcome matches") (map (.firstCounterexample) certP == Right th.expectedFail)
      ]
 
+export
 runContractSuite : List (Either String String)
 runContractSuite =
   concatMap checkTheoremCodegen allDecideTheorems ++
@@ -234,11 +236,6 @@ runCpuBench = do
   benchOneCpu utf8BranchlessTheorem 16777216
   benchOneCpu bugInject24Theorem 16777216
 
-printResults : List (Either String String) -> IO Bool
-printResults [] = pure True
-printResults (Right msg :: rs) = do putStrLn msg; printResults rs
-printResults (Left err :: rs)  = do putStrLn err; _ <- printResults rs; pure False
-
 main : IO ()
 main = do
   args <- getArgs
@@ -246,7 +243,7 @@ main = do
     ["--dump-dir", dir] => dumpAll dir
     ["--cpu-bench"]     => runCpuBench
     _ => do
-      ok <- printResults runContractSuite
-      if ok
+      traverse_ (putStrLn . either id id) runContractSuite
+      if all isRight runContractSuite
         then putStrLn ("ALL " ++ show (length runContractSuite) ++ " UOp.Decide CONTRACT & ORACLE CHECKS PASSED")
         else exitFailure

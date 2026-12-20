@@ -4,15 +4,15 @@
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$root/tools/toolchain.sh"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+runtime=${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_HOSTED:-$root/build/dev}/runtime}
 rustc=$(project_rustc)
 work=$(mktemp -d "${TMPDIR:-/tmp}/idris-reactor.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-timeout 40 "$rustc" --edition 2024 -Dwarnings -O --crate-name reactor --crate-type rlib \
+"$timeout_cmd" 40 "$rustc" --edition 2024 -Dwarnings -O --crate-name reactor --crate-type rlib \
   "$root/runtime/rust/reactor/lib.rs" -o "$work/libreactor.rlib"
 for archive in idris_rt idris_rt_checked; do
-  timeout 60 "$rustc" --edition 2024 -Dwarnings -O -C "linker=$llvm_bin/clang" -C link-arg=-fuse-ld=lld \
+  "$timeout_cmd" 60 "$rustc" --edition 2024 -Dwarnings -O -C "linker=$llvm_bin/clang" -C link-arg=-fuse-ld=lld \
     --extern "reactor=$work/libreactor.rlib" -C "link-arg=$runtime/lib$archive.a" \
     -C "link-arg=$sysroot/usr/lib/libgmp.a" "$root/tests/runtime-reactors/main.rs" -o "$work/probe"
-  timeout 45 "$work/probe"
+  "$timeout_cmd" 45 "$work/probe"
 done

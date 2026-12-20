@@ -44,7 +44,7 @@ if [ -n "$product" ] || [ "${1-}" = self ]; then
   mkdir -p "$work/hosted"
   export IDRIS_LLVM_PREVIOUS IDRIS_LLVM_HOSTED="$work/hosted"
   export IDRIS_LLVM_RUNTIME_DIR="$work/hosted/runtime"
-elif [ "${1-}" = runtime ] || [ "${1-}" = metal-run ] || [ "${1-}" = check-archive ]; then
+elif [ "${1-}" = runtime ] || [ "${1-}" = metal-run ]; then
   export IDRIS_LLVM_RUNTIME_DIR="$dev_prefix/runtime"
 elif [ -n "${IDRIS_LLVM_HOSTED:-}" ]; then
   export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-$IDRIS_LLVM_HOSTED/runtime}"

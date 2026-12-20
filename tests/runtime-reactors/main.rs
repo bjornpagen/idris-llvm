@@ -58,7 +58,7 @@ fn run(shard: usize, barrier: &Barrier) {
         copy.wake_by_ref();
         copy.wake();
     });
-    assert_eq!(JOB.ticket(key).wait().unwrap(), shard);
+    assert_eq!(JOB.ticket(key).wait().unwrap(), Some(shard));
     remote.join().unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(idle.cancel().unwrap(), None);
@@ -76,7 +76,7 @@ fn run(shard: usize, barrier: &Barrier) {
         rx.recv().unwrap();
         JOB.request_cancel(pending).unwrap();
     });
-    assert!(JOB.ticket(pending).wait().is_err());
+    assert_eq!(JOB.ticket(pending).wait(), Ok(None));
     cancel.join().unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 
@@ -97,12 +97,12 @@ fn run(shard: usize, barrier: &Barrier) {
     }) }.unwrap();
     assert!(transfer.poll().unwrap().is_pending());
     write.write_all(&[123]).unwrap();
-    assert_eq!(transfer.wait().unwrap(), 123);
+    assert_eq!(transfer.wait().unwrap(), Some(123));
     for (i, timer) in children.into_iter().rev() {
         if i % 3 == 0 {
             drop(timer);
         } else {
-            assert_eq!(timer.wait().unwrap(), i);
+            assert_eq!(timer.wait().unwrap(), Some(i));
         }
     }
     let stranded = DropRecord(drops.clone());

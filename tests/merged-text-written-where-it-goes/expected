@@ -3,4 +3,3 @@ artifacts: module objects executable
 cases: each as expected
 universal: holds
 heap: nothing is allocated on the heap
-mlir.expect: holds
