@@ -1,111 +1,111 @@
 #!/bin/sh
 # SPDX-License-Identifier: 0BSD
 # Copyright (c) 2026 Bjorn Pagen
-# T02 regression: five-step fixed-timestamp transitive public import soundness
-# (direct `import public Leaf` and `Via.same = value`) plus cold-oracle parity.
 set -eu
+compiler=${IDRIS_LLVM_COMPILER:?set IDRIS_LLVM_COMPILER}
+prefix=${IDRIS_LLVM_PREFIX:?set IDRIS_LLVM_PREFIX}
+timer=${IDRIS_LLVM_TIMEOUT:-timeout}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/checker-ttc-inputs.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
 
-COMPILER="${IDRIS_LLVM_COMPILER:-}"
-PREFIX="${IDRIS_LLVM_PREFIX:-}"
-if [ -z "$COMPILER" ] || [ -z "$PREFIX" ]; then
-  echo "Set IDRIS_LLVM_COMPILER and IDRIS_LLVM_PREFIX" >&2
-  exit 2
-fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/checker-ttc-inputs.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-write_sources() {
-  variant="$1"
-  dir="$2"
-  leaf_val="$3"
-  expect_val="$4"
-  cat > "$dir/Leaf.idr" <<EOF
-module Leaf
-public export
-value : Nat
-value = $leaf_val
-EOF
-  case "$variant" in
-    direct)
-      cat > "$dir/Via.idr" <<'EOF'
-module Via
-import public Leaf
-EOF
-      cat > "$dir/Main.idr" <<EOF
-module Main
-import Via
-%unbound_implicits off
-ok : value = $expect_val
-ok = Refl
-main : IO ()
-main = putStrLn "ok"
-EOF
-      ;;
-    via-same)
-      cat > "$dir/Via.idr" <<'EOF'
-module Via
-import public Leaf
-public export
-same : Nat
-same = value
-EOF
-      cat > "$dir/Main.idr" <<EOF
-module Main
-import Via
-ok : Via.same = $expect_val
-ok = Refl
-main : IO ()
-main = printLn same
-EOF
-      ;;
-    *)
-      echo "unknown variant: $variant" >&2
-      exit 2
-      ;;
-  esac
+compile() {
+  "$timer" 90 "$compiler" "$@"
 }
 
-run_step() {
-  variant="$1"
-  mode="$2"
-  leaf_val="$3"
-  expect_val="$4"
-  dir="$TMP/$variant/$mode"
+require_success() {
+  "$@" > "$tmp/setup.log" 2>&1 || { cat "$tmp/setup.log" >&2; exit 1; }
+}
+
+# Keep timestamps fixed. A cold request gets a fresh output directory.
+step() {
+  dir="$tmp/$variant/$mode"
   mkdir -p "$dir"
-  write_sources "$variant" "$dir" "$leaf_val" "$expect_val"
-  touch -t 200101010000 "$dir/Leaf.idr" "$dir/Via.idr" "$dir/Main.idr"
-  if [ "$mode" = "cold" ]; then
-    rm -rf "$dir/out.uir" "$dir/out.uir.idris-build"
-  fi
-  code=0
-  "$COMPILER" --prefix "$PREFIX" --total --emit=request -o "$dir/out.uir" "$dir/Main.idr" >"$dir/out.log" 2>&1 || code=$?
-  case "$code" in
-    0)
-      echo "$variant $mode $leaf_val $expect_val accepted"
-      ;;
-    3)
-      if grep -Fq 'While processing right hand side of ok' "$dir/out.log"; then
-        echo "$variant $mode $leaf_val $expect_val refused(ok)"
-      else
-        echo "unexpected exit 3 without ok RHS diagnostic ($variant $mode $leaf_val $expect_val)" >&2
-        cat "$dir/out.log" >&2
-        exit 1
-      fi
-      ;;
-    *)
-      echo "unexpected exit $code ($variant $mode $leaf_val $expect_val)" >&2
-      cat "$dir/out.log" >&2
-      exit 1
-      ;;
+  printf '%s\n' 'module Leaf' 'public export' 'value : Nat' "value = $1" > "$dir/Leaf.idr"
+  printf '%s\n' 'module Via' 'import public Leaf' > "$dir/Via.idr"
+  printf '%s\n' 'module Main' 'import Via' > "$dir/Main.idr"
+  case "$variant" in
+    direct)
+      echo '%unbound_implicits off' >> "$dir/Main.idr"
+      subject=value
+      action='putStrLn "ok"' ;;
+    via-same)
+      printf '%s\n' 'public export' 'same : Nat' 'same = value' >> "$dir/Via.idr"
+      subject=Via.same
+      action='printLn same' ;;
   esac
+  printf '%s\n' "ok : $subject = $2" 'ok = Refl' 'main : IO ()' "main = $action" >> "$dir/Main.idr"
+  touch -t 200101010000 "$dir"/*.idr
+  out=$dir
+  if [ "$mode" = cold ]; then out=$(mktemp -d "$tmp/cold.XXXXXX"); fi
+  rc=0
+  compile --prefix "$prefix" --total --emit=request -o "$out/out.uir" "$dir/Main.idr" >"$out/log" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] && [ "$1" = "$2" ]; then
+    echo "$variant $mode $1 $2 accepted"
+  elif [ "$rc" = 3 ] && [ "$1" != "$2" ] && grep -Fq 'While processing right hand side of ok' "$out/log"; then
+    echo "$variant $mode $1 $2 refused(ok)"
+  else
+    echo "unexpected $variant $mode $1 $2 exit $rc" >&2
+    cat "$out/log" >&2
+    exit 1
+  fi
 }
 
 for variant in direct via-same; do
   for mode in warm cold; do
     for pair in "1 1" "2 1" "2 2" "1 2" "1 1"; do
-      set -- $pair
-      run_step "$variant" "$mode" "$1" "$2"
+      step "${pair% *}" "${pair#* }"
     done
   done
 done
+
+# Install the same module and package version with opposite projections.
+# Laws proves the first projection. A consumer must see a coherent graph.
+set -- "$prefix"/idris2-*
+[ "$#" = 1 ] && [ -d "$1" ] || exit 2
+stdlib=$1
+version=${stdlib##*/}
+for arg in x y; do
+  mkdir "$tmp/$arg"
+  printf '%s\n' 'module Actions' '%default total' 'public export' 'pick : Int -> Int -> Int' "pick x y = $arg" > "$tmp/$arg/Actions.idr"
+  printf '%s\n' 'package actions' 'version = 0.1.0' 'depends = base' 'modules = Actions' > "$tmp/$arg/a.ipkg"
+  require_success compile --prefix "$tmp/$arg" --package-path "$stdlib" --install-pkg "$tmp/$arg/a.ipkg"
+done
+mkdir "$tmp/laws"
+printf '%s\n' 'module Laws' 'import public Actions' '%default total' 'export' \
+  '0 rule : (x,y : Int) -> pick x y = x' 'rule x y = Refl' > "$tmp/laws/Laws.idr"
+printf '%s\n' 'package laws' 'version = 0.1.0' 'depends = base, actions' 'modules = Laws' > "$tmp/laws/b.ipkg"
+require_success compile --prefix "$tmp/b" --package-path "$stdlib" --package-path "$tmp/x/$version" --install-pkg "$tmp/laws/b.ipkg"
+
+client() {
+  producer=$1
+  shift
+  compile --prefix "$tmp/$producer" --package-path "$stdlib" --package-path "$tmp/b/$version" "$@"
+}
+
+for mode in warm cold; do
+  mkdir "$tmp/$mode"
+  printf '%s\n' 'module Proof' 'import Laws' '%default total' 'export' \
+    '0 valid : pick 9 0 = the Int 9' 'valid = Refl' > "$tmp/$mode/Proof.idr"
+  printf '%s\n' 'package receipt' 'version = 0.1.0' 'depends = base, actions, laws' 'modules = Proof' > "$tmp/$mode/c.ipkg"
+done
+printf '%s\n' 'module Claim' 'import Laws' '%default total' '0 claim : the Int 0 = the Int 9' 'claim = rule 9 0' > "$tmp/cold/Claim.idr"
+failed=0
+reject() {
+  label=$1
+  shift
+  rc=0
+  client y "$@" > "$tmp/$label.log" 2>&1 || rc=$?
+  case "$rc" in
+    1|3) if grep -i 'stale' "$tmp/$label.log" | grep -q 'Laws'; then return; fi ;;
+  esac
+  echo "$label expected stale Laws refusal, got exit $rc" >&2
+  cat "$tmp/$label.log" >&2
+  failed=1
+}
+require_success client x --build-pkg "$tmp/warm/c.ipkg"
+require_success client x -p actions -p laws --check "$tmp/warm/Proof.idr"
+reject warm --build-pkg "$tmp/warm/c.ipkg"
+reject cold --build-pkg "$tmp/cold/c.ipkg"
+reject claim -p actions -p laws --check "$tmp/cold/Claim.idr"
+require_success client x --build-pkg "$tmp/warm/c.ipkg"
+exit "$failed"
