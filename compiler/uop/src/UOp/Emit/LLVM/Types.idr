@@ -23,9 +23,9 @@ import UOp.ExtSym
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
+import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
-import public UOp.Pass.Ordered
-import UOp.Pass.Pipeline
+import UOp.Pass.ProfileHints
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 
@@ -573,7 +573,6 @@ record ModCtx (0 s : Type) where
   constructor MkModCtx
   uir                 : UIRModule
   layouts             : LayoutTable
-  dispatch            : Dispatch uir layouts
   opts                : LlvmEmitOptions
   unsizedCells        : SumTable s (UnsizedCells s)
   fnSigsByIdx         : STVec s FnEmitSig
@@ -611,14 +610,6 @@ record EmitCtx (0 s : Type) where
   mod : ModCtx s
   fb  : STFnBuf s
 
--- A certified scan fills a single preassigned result. No other constructor
--- is permitted to allocate inside that leaf.
-public export
-data CellSource : (0 body : FnGraph) -> Type where
-  FreshCells : CellSource g
-  ReservedCell : (make : UOpId) -> (items, dst : LlvmVal) ->
-                 {0 counted : CounterScan m lays srcSum dstSum f sel g make cl} -> CellSource g
-
 ||| Per-function UOp lowering context with flat O(1) tables and an undo trail
 ||| that isolates inline loop/update sub-region SSA bindings with zero top-level cost.
 public export
@@ -627,7 +618,6 @@ record FnCtx (0 s : Type) where
   emit         : EmitCtx s
   fg           : FnGraph
   fnCC         : CallConv
-  cells        : CellSource fg
   nodeCap      : Nat
   rgnCap       : Nat
   nodeMap      : STNatMap s UOpNode
@@ -1025,8 +1015,8 @@ splitDebugPath path =
 
 public export
 newModCtxFromShared : (uir : UIRModule) -> (lays : LayoutTable) -> LlvmEmitOptions ->
-                      Dispatch uir lays -> SharedModMeta s uir lays -> Nat -> ST s (ModCtx s)
-newModCtxFromShared uir lays opts jobs shared fnHint = do
+                      SharedModMeta s uir lays -> Nat -> ST s (ModCtx s)
+newModCtxFromShared uir lays opts shared fnHint = do
   externSeenRef <- newSTRef (the (StrMap ()) smEmpty)
   externDecls <- newSTVec 32
   globals <- newSTVec 32
@@ -1059,7 +1049,7 @@ newModCtxFromShared uir lays opts jobs shared fnHint = do
   attrGroupList <- newSTVec 16
   uniqueCounterRef <- newSTRef (the Nat 0)
   errRef <- newSTRef (the (Maybe String) Nothing)
-  pure (MkModCtx uir lays jobs opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName shared.fnOptTiers
+  pure (MkModCtx uir lays opts shared.unsizedCells shared.fnSigsByIdx shared.fnSigByName shared.fnOptTiers
           externSeenRef externDecls globals helperFns emittedFns nvptxKernels
           strPoolRef textPoolRef atomPool
           sumReleaseKnown sumReleaseChildDone shared.steps
@@ -1070,7 +1060,7 @@ public export
 newModCtx : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (ModCtx s)
 newModCtx uir lays opts = do
   shared <- newSharedModMeta uir lays opts
-  newModCtxFromShared uir lays opts serial shared (length uir.fns)
+  newModCtxFromShared uir lays opts shared (length uir.fns)
 
 ||| Bind an SSA value in `fc.vals`, logging to `valTrail` only inside inline scopes.
 public export

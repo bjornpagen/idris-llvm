@@ -90,16 +90,13 @@ editedCalls edits f = do
   rs <- mapListST (\r => map (retainBindings r) (filterListST keep r.stmts)) f.regions
   pure (Just ({ nodes := reverse ns, regions := rs } f))
 
--- The compiler calls a retained leaf through a known signature. Its
--- parameters must survive even when unused, but their ownership can
--- still be inferred from all callers. An outside ABI fixes both.
-data Boundary = PrivateCall | Retained | FixedABI
+-- An outside ABI fixes both parameters and ownership.
+data Boundary = PrivateCall | FixedABI
 
 combine : Boundary -> Boundary -> Boundary
 combine FixedABI _ = FixedABI
 combine _ FixedABI = FixedABI
 combine PrivateCall b = b
-combine Retained _ = Retained
 
 -- Self tail edges preserve the boundary. A regular recursive call observes
 -- its own result, and a tail caller requires the original return convention.
@@ -157,13 +154,9 @@ soleConsumer (Observed _ uses) name = case smLookup name uses of
   _ => False
 
 public export
-placementCandidate : FnGraph -> Bool
-placementCandidate f = isAtRoot f.fnName || isBatchRoot f.fnName
-
-public export
 exposedRoot : String -> FnGraph -> Bool
 exposedRoot entry f = f.fnName == entry || f.fnName == "idris_main" || isLibraryRoot f.fnName ||
-                      placementCandidate f || isGpuKernelFn f
+                      isGpuKernelFn f
 
 -- Every decision uses names, never node ids that compaction could renumber.
 -- Recompute after topology changes. A retained interface can never become
@@ -194,20 +187,8 @@ observeCalls m =
 
     visit : (Bool, StrMap Uses) -> FnGraph -> (Bool, StrMap Uses)
     visit (found, acc) f =
-      let scheduled = placementCandidate f
-          isRoot = scheduled || f.fnName == m.entryName || f.fnName == "idris_main"
-                   || isLibraryRoot f.fnName || isGpuKernelFn f
-          next = if isRoot then pin f.fnName acc else acc
-          -- A closed dispatcher's call is explicit. Only after inference
-          -- and leaf verification can it become a placement.
-          fixed = if scheduled then foldl pinDispatch next f.nodes else next
+      let fixed = if exposedRoot m.entryName f then pin f.fnName acc else acc
       in (found || (m.entryName /= "" && f.fnName == m.entryName), foldl (recordUse f.fnName) fixed f.nodes)
-      where
-        pinDispatch : StrMap Uses -> UOpNode -> StrMap Uses
-        pinDispatch acc nd = case nd.instr of
-          InstCall name => use name (Seen 0 Retained True) acc
-          InstTailCall name => use name (Seen 0 Retained True) acc
-          _ => acc
 
 -- A single-constructor, single-field sum with a non-unit, non-strictly-linear
 -- payload can be unwrapped directly to its payload type everywhere (including

@@ -38,7 +38,6 @@ import public UOp.Pass.Borrow
 import public UOp.Pass.Perceus
 import public UOp.Pass.DropSpec
 import public UOp.Pass.ExpandReuse
-import public UOp.Pass.Ordered
 import public UOp.Pass.Tail
 import public UOp.Pass.FrameCycles
 
@@ -273,7 +272,6 @@ record MemoryPlan (0 imports : RustRegistry) where
   noteCfg : OptNotesConfig
   0 selected : Demands
   0 linked : LinkedProof PhPostArrays imports (demandProgram selected)
-  maps : List (MapSite (demandProgram selected))
   0 original : Maybe Demands
   0 allocated : allocate noteCfg imports returns original selected layouts = Right (program, counts, notes)
 
@@ -284,7 +282,7 @@ bindMemory : OptNotesConfig -> (imports : RustRegistry) -> (selected : Demands) 
 bindMemory noteCfg imports selected linked original lays results n preNotes with (allocate noteCfg imports results original selected lays) proof ran
   _ | Left e = Left e
   _ | Right (program, stats, mNotes) =
-    Right (MkMemoryPlan program lays results stats mNotes noteCfg selected linked (mapSites (demandProgram selected)) original ran, n)
+    Right (MkMemoryPlan program lays results stats mNotes noteCfg selected linked original ran, n)
 
 lowerMemory : OptNotesConfig -> HwTarget -> (imports : RustRegistry) -> VerifiedModule PhPostArrays imports ->
               Either PipelineError (MemoryPlan imports, Nat, List OptNote)
@@ -317,30 +315,6 @@ lowerFrames target imports plan = do
   _ <- mapLeft ErrDirectResult (checkDirectReturns plan.returns frames loans)
   Right (MkVerifiedModule frames linked, ts, fs, tNotes)
 
--- The two passes may introduce joins and frame dispatchers. Only a site
--- selected on the exact input of this run can reach the emitter.
-export
-data Route : (0 m : UIRModule) -> (0 lays : LayoutTable) -> (input : UIRModule) -> Type where
-  Lowered : {0 imports : RustRegistry} -> (0 plan : MemoryPlan imports) -> (0 target : HwTarget) ->
-            (0 ts : TailStats) -> (0 fs : FrameStats) -> (0 tNotes : List OptNote) ->
-            (0 linked : LinkedProof PhPostFrames imports m) ->
-            (0 framed : lowerFrames target imports plan = Right (MkVerifiedModule m linked, ts, fs, tNotes)) ->
-            Route m plan.layouts (demandProgram plan.selected)
-
--- Only the pipeline can couple resolved workers with the memory and frame
--- transformations that produced their emission graph.
-export
-data Dispatch : (0 m : UIRModule) -> (0 lays : LayoutTable) -> Type where
-  BoundWorkers : List (OrderedJob m lays (Route m lays)) -> Dispatch m lays
-
-export
-serial : Dispatch m lays
-serial = BoundWorkers []
-
-export
-workers : Dispatch m lays -> List (OrderedJob m lays (Route m lays))
-workers (BoundWorkers xs) = xs
-
 ||| Ownership, frame planning and emission agree on the exact same table.
 ||| Only this module can construct the pair after discharging its obligations.
 export
@@ -349,7 +323,6 @@ record PipelineResult (0 imports : RustRegistry) where
   layouts : LayoutTable
   postTail : VerifiedModule PhPostFrames imports
   stats    : PipelineStats
-  dispatch : Dispatch postTail.mod layouts
   notes    : List OptNote
 
 ||| The last portable program, before introducing native stack addresses.
@@ -415,13 +388,10 @@ prepareMiddleEnd = prepareMiddleEndWith defaultPipelineOptions
 
 export
 finishMiddleEnd : PreparedProgram imports -> Either PipelineError (PipelineResult imports)
-finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted preNotes) with (lowerFrames target imports plan) proof ran
-  _ | Left e = Left e
-  _ | Right (frames@(MkVerifiedModule m linked), ts, fs, tNotes) =
-    let stats = MkPipelineStats ds is1 rs sw as0 promoted plan.counts ts fs
-        jobs = resolveJobs {accepts = Route m plan.layouts}
-                 (Lowered plan target ts fs tNotes linked ran) plan.maps plan.layouts m linked
-    in Right (MkPipelineResult plan.layouts frames stats (BoundWorkers jobs) (preNotes ++ tNotes))
+finishMiddleEnd (Prepared target imports plan ds is1 rs sw as0 promoted preNotes) = do
+  (frames, ts, fs, tNotes) <- lowerFrames target imports plan
+  let stats = MkPipelineStats ds is1 rs sw as0 promoted plan.counts ts fs
+  Right (MkPipelineResult plan.layouts frames stats (preNotes ++ tNotes))
 
 export
 runMiddleEndWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> SourceGraph imports ->
@@ -439,10 +409,6 @@ emissionModule res = res.postTail.mod
 export
 emissionLayouts : PipelineResult imports -> LayoutTable
 emissionLayouts res = res.layouts
-
-export
-orderedJobs : (p : PipelineResult imports) -> Dispatch (emissionModule p) (emissionLayouts p)
-orderedJobs p = p.dispatch
 
 export
 pipelineStats : PipelineResult imports -> PipelineStats

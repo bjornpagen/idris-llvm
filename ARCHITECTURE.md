@@ -144,12 +144,12 @@ occurrence as soon as it sees one.
 
 ## Parallel execution and foreign calls
 
-[Worker admission](compiler/uop/src/UOp/Pass/Ordered.idr) starts from the
-argument and result flow of a map, search or addressed call. The route to
-the final worker is tied to the selected module, layouts and lowering run.
-For example, an empty search can return the advanced index or a supplied
-limit. Both have the same type. The source equation fixes which one the
-emitter must use, even if the function table has been renumbered.
+Function names carry no worker permissions. [Request replay](compiler/uop/src/UOp/Request.idr)
+rejects the two reserved symbol prefixes used by obsolete dispatchers.
+Ordinary maps and logical service updates execute their Idris bodies.
+The compiler currently emits no ordered worker launches. A future physical
+request requires checked provenance, an exact executable grant, preservation
+through each graph revision and a verified body for the selected target.
 
 For an [ordered list map](runtime/rust/shard/ordered.rs), the owner builds
 the result spine before publication. Workers fill disjoint intervals. After
@@ -158,23 +158,10 @@ Preallocation prevents a later result from holding the only storage an
 earlier result needs. Completed intervals suffice for an admitted total
 map. There is no need for a separate success bit per element.
 
-The compiler itself maps over functions to count properties of their
-instructions. The [counting proof](compiler/uop/src/UOp/Pass/Loan.idr)
-ties each counter to a zero seed and at most one increment per visited
-cell. Distinct aligned cells on a finite spine bound the count. The private
-worker takes just the input and a reserved result address. It can advance
-a tagged immediate by adding two and omit the old counter's release.
-The ordinary function still accepts arbitrary initial values.
-
-A search needs only the first rejected position. A direct cursor can
-stop without indexing the suffix. For a split search, each interval
-reports the successor of its first rejected index, or the successor of
-the full length. Zero signals a missing or invalid report and survives
-the minimum reduction. Every claim must retire. After the drain the owner
-checks for zero, distinguishes a hit from exhaustion and applies the
-relative displacement to the original arbitrary-precision base. Only
-physical offsets are machine sized. A pure join must leave unrelated
-reactor actions at the same source observation point.
+Native ordered work requires an explicit open before user code. The runtime
+checks a nonzero width equal to the grant and a maximum home below that width.
+A launch must present the open domain and the same width. An invalid home
+fails before the callback. Tests cover both empty and nonempty inputs.
 
 A child finishing, an external loan returning and a runtime scope becoming
 reclaimable are separate events. Joining children waits for the children.
@@ -218,6 +205,6 @@ It cannot establish correctness for every accepted source program.
 | [Arena](compiler/uop/src/UOp/Arena.idr), [lowering](compiler/uop/src/UOp/LowerProofs.idr) | Fixed arity, result and remapping facts, typed lowering invariants and zero exclusion for the represented divisor observations. | Dynamic operand typing, visibility and availability are checked against each graph. |
 | [Switch](compiler/uop/src/UOp/Switch.idr) | `once`, `complete`, `noExtra` and `everyArrival` connect the actual grouping algorithm to dispatch. | The producer uses mathematical keys. Admission and backend encoding must agree on their widths. |
 | [Perceus](compiler/uop/src/UOp/Pass/Perceus.idr), [reuse](compiler/uop/src/UOp/Pass/ExpandReuse.idr) | Path separation, projection grants and the remaining-credit arithmetic for dispatch. | The control history, layout and physical activation must match the actual execution. |
-| [Ordered](compiler/uop/src/UOp/Pass/Ordered.idr), [loan](compiler/uop/src/UOp/Pass/Loan.idr) | Recognized equations and eligible worker bodies carry evidence indexed by their input or final code. | Pass semantics, the native ABI and worker memory ordering still require independent validation. |
+| [Ordered admission](tests/ordered-admission/) | Native calls exercise opens, exact domains, missing grants and shutdown. | The fixture supplies host callbacks. End-to-end compiler authority and worker memory ordering remain open. |
 | [Concurrency](libs/idris-concurrency/Concurrent/Proof.idr) | Interval coverage, ticket retirement, first rejection under arbitrary return order, receipt codes and the direct-child relation. | A well-formed result word alone cannot establish that the worker evaluated its predicate. The retirement theorem requires the actual worker steps, complete coverage and a drain. The Rust handoff and memory ordering remain implementation obligations. |
 | [LLVM](compiler/uop/src/UOp/Emit/LLVM/PieceLayout.idr) | Projecting an exit to the driver's return classification preserves the transfer decision. | Native stack bounds also depend on target calling conventions, complete frame measurements, linker behavior and runtime stack accounting. |

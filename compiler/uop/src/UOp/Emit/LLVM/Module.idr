@@ -24,7 +24,6 @@ import UOp.Emit.LLVM.Constants
 import UOp.Emit.LLVM.RcFast
 import UOp.Emit.LLVM.Drop
 import UOp.Emit.LLVM.Control
-import UOp.Emit.LLVM.Ordered
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Contraction
 import UOp.Emit.LLVM.Shard
@@ -58,7 +57,6 @@ emitRuntimeEntry mod entryName entryCC entryRetTy = do
   let entryRetLlvm = llvmTy mod.layouts entryRetTy
   bodySym <- emitHelperFn mod bodyName lVoid "" [] CCC OptHot False (\ctx, _ => do
     cr <- emitCall ctx entryCC entryRetLlvm entryName []
-    closeOrderedDomain ctx
     whenST (isManagedTy entryRetTy) (emitDropOfTy ctx cr entryRetTy DropFull)
     emitRetVoid ctx)
   progDef <-
@@ -107,7 +105,7 @@ emitCrossCguFnDecl mod idx = do
   Just sig <- readSTVec mod.fnSigsByIdx idx
     | Nothing => recordError mod "missing cross-unit function"
   let fg = sig.graph
-  let localOnly      = not mod.opts.emitNvptxIr && isNothing (orderedAt mod idx)
+  let localOnly      = not mod.opts.emitNvptxIr
       (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
       mustProg       = localOnly && fnIsMustProgress fg
       retAttrs       = valueAttrs mod.layouts fg.retTy
@@ -159,8 +157,7 @@ emitModuleFn mod hasMainEntry idx = do
       fnCC           = sig.cc
       fnGlobalRef    = sig.globalRef
       retLlvm        = sig.retTy
-      job            = orderedAt mod idx
-      localOnly      = not mod.opts.emitNvptxIr && isNothing job
+      localOnly      = not mod.opts.emitNvptxIr
       (noFree, noSy) = if localOnly then fnIsNoFree fg else (False, False)
       mustProg       = localOnly && fnIsMustProgress fg
       retAttrs       = valueAttrs mod.layouts fg.retTy
@@ -197,9 +194,7 @@ emitModuleFn mod hasMainEntry idx = do
       ga   = maybe "" (\g => " #" ++ show g) mGrp
       hdr  = "define " ++ qual ++ targetCC mod.opts fnCC ++ ra ++ showLlvmTy retLlvm
              ++ " " ++ fnGlobalRef ++ "(" ++ ps ++ ")" ++ ga ++ dbgHdr ++ profMd ++ " {"
-  withEmittedFnBuf mod hdr dbgLoc (\fb => case job of
-    Just task => emitOrderedJob (MkEmitCtx mod fb) task
-    Nothing => emitFunctionBody (MkEmitCtx mod fb) fg fnCC FreshCells)
+  withEmittedFnBuf mod hdr dbgLoc (\fb => emitFunctionBody (MkEmitCtx mod fb) fg fnCC)
   whenST (mod.opts.emitNvptxIr && isGpuKernelFn fg) $ do
     _ <- pushSTVec mod.nvptxKernels fg.fnName
     pure ()
@@ -220,7 +215,6 @@ emitShardST base hasSharedPop shard = do
     | Left err => recordError mod (show err)
   let hasMain = case entryMode of ExecutableEntry _ => True; LibraryOrKernel => False
   emitSumReleases mod hasSharedPop shard.releases
-  whenST (mod.shardRole /= ShardMultiLeaf) (emitOrderedDomain mod)
   forEachST shard.externCallees (emitCrossCguFnDecl mod)
   forEachST shard.fnEntries (\(idx, _) => do
     err <- hasError mod
@@ -365,7 +359,7 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
   let hasSharedPop = any (any needsSharedPop . releases) (codeUnits plan)
       baseSrc = if opts.programName == "" then "idris_module" else opts.programName
   emitOrdered (codeUnits plan) (\shard => do
-    ctx <- newModCtxFromShared uir tbl opts (planJobs plan) shared (length shard.fnEntries)
+    ctx <- newModCtxFromShared uir tbl opts shared (length shard.fnEntries)
     emitShardST ctx hasSharedPop shard
     mErr <- readSTRef ctx.errRef
     case mErr of
@@ -380,7 +374,7 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
 public export
 emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
 emitLlvmModule mod tbl opts =
-  case emitLlvmShards mod tbl opts (partitionModule mod tbl (releaseGroups tbl opts) serial (PrimaryPlus 0) (CguFixed 1) True) of
+  case emitLlvmShards mod tbl opts (partitionModule mod tbl (releaseGroups tbl opts) (PrimaryPlus 0) (CguFixed 1) True) of
     Left err           => Left err
     Right (Emitted (unit :: _) _) => Right unit.llvmIr
     Right (Emitted [] _) => Left "empty CGU shard plan"

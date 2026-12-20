@@ -102,8 +102,8 @@ buildBitPacked ctx bw items =
                 Just acc => emitBinOp ctx "or" acc piece
       go (Just next) rest
 
-public export emitCon : EmitCtx s -> CellSource g -> UOpNode -> List LlvmVal -> ST s LlvmVal
-emitCon ctx cells nd srcs = case nd.instr of
+public export emitCon : EmitCtx s -> UOpNode -> List LlvmVal -> ST s LlvmVal
+emitCon ctx nd srcs = case nd.instr of
   InstCon sid cid formation => do
     let msi = findSum sid ctx.mod.layouts
     case msi >>= (\si => map (\cl => (si, cl)) (findCtor cid si)) of
@@ -171,10 +171,7 @@ emitCon ctx cells nd srcs = case nd.instr of
               (atomConstant ctx si cl)
               (ifST static
                  (emitStaticCellConstant ctx.mod cl srcs)
-                 (do cell <- case cells of
-                       FreshCells => emitAllocCell ctx (ci64 (ctorTotalBytes cl))
-                       ReservedCell make _ raw => if make == nd.nodeId then emitLaunderInvGroup ctx raw
-                         else failEmitVal ctx "unexpected allocation in reserved scan"
+                 (do cell <- emitAllocCell ctx (ci64 (ctorTotalBytes cl))
                      initCtorHeader ctx cell cl
                      storeCtorFieldsWithHoles ctx cell cl srcs 0 (holeMask formation)
                      pure cell))

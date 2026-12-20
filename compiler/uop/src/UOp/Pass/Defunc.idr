@@ -15,7 +15,6 @@ import UOp.ExtSym
 import UOp.Op
 import public UOp.Pass.DefuncCollect
 import UOp.Pass.DefuncLift
-import UOp.Pass.Ordered
 import UOp.Pass.Perceus
 import UOp.Pass.STTables
 import UOp.Typed
@@ -59,18 +58,6 @@ liftAll families sites originals = do
     pure (Right out)) indexed | Left e => pure (Left e)
   pure (Right (fns ++ lifted))
 
--- A first-order traversal can still have a terminal case helper.
--- Expose it at the same boundary as lifted closure applications.
-place : UIRModule -> List ResolvedFamily -> Nat -> Nat -> Nat ->
-        ST s (Either DefuncError (UIRModule, DefuncStats))
-place typed needed lambdas calls layouts = do
-  splits <- newSplits typed needed
-  specialized <- case splits of
-    Nothing => pure typed.fns
-    Just _ => mapListST (splitCalls splits typed) typed.fns
-  (output, n) <- finishSplits splits ({ fns := specialized } typed)
-  pure (Right (output, MkDefuncStats lambdas calls (layouts + n) (length needed + n)))
-
 -- Admission fixes the full closure table before the direct-parameter
 -- projection. That projection changes neither lambda nor apply signatures.
 -- Every family has a layout. Only an application needs a dispatcher.
@@ -85,7 +72,7 @@ defunctionalizeModuleChecked input = runST (\s => do
     pure (Right g)) rows) | Left err => pure (Left err)
   let m = eliminateDeadParams ({ fns := packed } input.mod)
   Right (originals, families, needed, calls) <- collectPlan {s} m | Left err => pure (Left err)
-  ifST (null families) (place ({ fns := originals } m) [] 0 0 0) $ do
+  ifST (null families) (pure (Right ({ fns := originals } m, MkDefuncStats 0 0 0 0))) $ do
     let sites = concatMap (.sites) families
         layouts = map (\f => (f.sumId, map (map fst . capParams) f.sites)) families
     table <- newSTTable (length families)
@@ -98,4 +85,4 @@ defunctionalizeModuleChecked input = runST (\s => do
       Just graph <- rewriteBody table f | _ => pure (Left (InvalidBody f.fnName "unbound closure"))
       pure (Right graph)) (lifted ++ workers) | Left err => pure (Left err)
     let typed = MkUIRModule m.entryName sums [] fs
-    place typed needed (length sites) calls (length layouts))
+    pure (Right (typed, MkDefuncStats (length sites) calls (length layouts) (length needed))))

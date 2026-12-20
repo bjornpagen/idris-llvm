@@ -368,7 +368,7 @@ mutual
         _ => recordError ctx.mod "invalid tag projection"
       InstArrayIndex => emitArrayIndex fc nd (materializeVal fc) (checkArray fc) >>= bindVal fc uid
       InstArrayView _ => emitArrayView fc nd
-      InstCon _ _ _ => emitCon ctx fc.cells nd srcs >>= bindVal fc uid
+      InstCon _ _ _ => emitCon ctx nd srcs >>= bindVal fc uid
       InstLambda _ _ => recordError ctx.mod "lambda after defunctionalization"
       InstApply => recordError ctx.mod "apply after defunctionalization"
       InstMemoDelay _ _ => recordError ctx.mod "memo delay after closure conversion"
@@ -397,16 +397,13 @@ mutual
       InstDup => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitDup ctx v ty >> bindVal fc uid unitVal
-      InstDrop dk => case fc.cells of
-        -- The only release in the scan is the old immediate at a tick.
-        ReservedCell {} => bindVal fc uid unitVal
-        FreshCells => do
-          Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
-          tag <- knownTokenCell fc nd
-          case tag of
-            Just kt => freeSumCell ctx v kt.sumId kt.ctor
-            Nothing => emitDropOfTy ctx v ty dk
-          bindVal fc uid unitVal
+      InstDrop dk => do
+        Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
+        tag <- knownTokenCell fc nd
+        case tag of
+          Just kt => freeSumCell ctx v kt.sumId kt.ctor
+          Nothing => emitDropOfTy ctx v ty dk
+        bindVal fc uid unitVal
       InstIsUnique => do
         Just (v, ty) <- firstSrcWithTy fc nd srcs | Nothing => pure ()
         emitIsUnique ctx v ty >>= bindVal fc uid
@@ -419,8 +416,7 @@ mutual
       InstHole _ => emitHole fc nd srcs >>= bindVal fc uid
       InstFrameOp _ _ => emitFrameOp ctx nd srcs >>= bindVal fc uid
       InstExtCall (RustCall key) => emitRust fc nd key srcs >>= bindVal fc uid
-      InstExtCall (BuiltinCall sym) => case fc.cells of
-        FreshCells => case (sym, srcs) of
+      InstExtCall (BuiltinCall sym) => case (sym, srcs) of
           (SymBigCmp, [va, vb]) => do
             eqOnly <- containsNatMap fc.bigCmpEqOnly uid
             ifST eqOnly
@@ -429,9 +425,6 @@ mutual
                   bindVal fc uid (ci32 0))
               (emitExtCall ctx nd sym srcs >>= bindVal fc uid)
           _ => emitExtCall ctx nd sym srcs >>= bindVal fc uid
-        ReservedCell {} => case (sym, srcs) of
-          (SymBigAdd, [v,_]) => emitBinOp ctx "add" v (ci64 2) >>= bindVal fc uid
-          _ => recordError ctx.mod "unexpected builtin in reserved scan"
 
   emitStmtsList : List RegionNode -> FnCtx s -> List UOpId -> List UOpId ->
                   RegionExit -> ST s ()
@@ -537,12 +530,7 @@ mutual
       bindFnParams : LayoutTable -> Nat -> List BlockArg -> ST s ()
       bindFnParams _ _ [] = pure ()
       bindFnParams t i (a :: ps) = do
-        -- The reserved helper takes just the spine and output. Bind its
-        -- preceding counters locally to tagged zero, as in the adapter.
-        let value = case fc.cells of
-              FreshCells => mkReg (llvmTy t a.argTy) ("%arg" ++ show i)
-              ReservedCell _ items _ => if null ps then items else ci64 1
-        bindVal fc a.argId value
+        bindVal fc a.argId (mkReg (llvmTy t a.argTy) ("%arg" ++ show i))
         bindFnParams t (S i) ps
 
       createRegionPhis : EmitCtx s -> LayoutTable -> BlockId -> List BlockArg -> List PhiId -> ST s (List PhiId)
@@ -593,8 +581,8 @@ lowerRegionTree fc treeRoot retMode =
 
 ||| Lower a complete `FnGraph` into the active `EmitCtx` reusing module `FnScratch` tables.
 public export
-emitFunctionBody : EmitCtx s -> (fg : FnGraph) -> CallConv -> CellSource fg -> ST s ()
-emitFunctionBody ctx fg fnCC cells = do
+emitFunctionBody : EmitCtx s -> FnGraph -> CallConv -> ST s ()
+emitFunctionBody ctx fg fnCC = do
   let sc      = ctx.mod.scratch
       nodeCap = definitionCapacity fg
       rgnCap  = regionCapacity fg
@@ -648,5 +636,5 @@ emitFunctionBody ctx fg fnCC cells = do
             ok <- ifST (a == cid) (isZero32 b) (ifST (b == cid) (isZero32 a) (pure False))
             whenST ok (insertNatMap sc.bigCmpEqOnly cid ())
           _ => pure ())
-  let fc0 = MkFnCtx ctx fg fnCC cells nodeCap rgnCap sc.nodeMap sc.argMap sc.rgnMap sc.recipes sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis sc.bigCmpEqOnly sc.bigCmpEqRes
+  let fc0 = MkFnCtx ctx fg fnCC nodeCap rgnCap sc.nodeMap sc.argMap sc.rgnMap sc.recipes sc.vals sc.valTrail sc.scopeDepth sc.rgnEntryBB sc.rgnPhis sc.bigCmpEqOnly sc.bigCmpEqRes
   lowerRegionTreeWith fg.regions fc0 fg.root RMFnReturn

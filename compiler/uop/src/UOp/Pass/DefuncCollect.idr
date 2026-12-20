@@ -337,8 +337,7 @@ resolveFn consumers makers families environments (i, fg) =
 -- Flow-based closure-family partitioning (Parametric Directed 0-CFA)
 -- Tracks closure values through TClosure and TMemo wrappers, intra/interprocedural
 -- edges, sum fields, and context-sensitive return-parameter forwarding (e.g. `when`).
--- Any closure in a non-TMemo compound type, exposed root parameter, placement
--- candidate (`Ordered`), or unhandled op falls back conservatively to its full family.
+-- Compound escapes, external parameters and unknown uses retain the full family.
 
 trackedClos : Ty -> Maybe Nat
 trackedClos (TClosure c) = Just c
@@ -362,9 +361,6 @@ mutual
   compoundClosuresList : List Ty -> List Nat
   compoundClosuresList []        = []
   compoundClosuresList (t :: ts) = compoundClosures True t ++ compoundClosuresList ts
-
-isPlacementFn : FnGraph -> Bool
-isPlacementFn fg = isAtRoot fg.fnName || isBatchRoot fg.fnName
 
 isExposedFn : String -> FnGraph -> Bool
 isExposedFn entry fg =
@@ -611,7 +607,7 @@ initFlowCtxST m indexed families = do
   forEachST indexed (\(fi, fg) => do
     modifySTRef fnIdxRef (smInsert fg.fnName fi)
     markCompoundST opaqueCids fg.retTy
-    let mustPin = isExposedFn m.entryName fg || isPlacementFn fg
+    let mustPin = isExposedFn m.entryName fg
     whenJustST (fastRootRegion fg) (\root => do
       psRef <- newSTRef (the (List (Nat, Nat, UOpId, Nat)) [])
       forEachST (indexFrom 0 root.args) (\(pos, a) => do
@@ -785,7 +781,6 @@ buildFlowFnST ctx (fi, fg) = do
   mFnRet <- readIdTableOr ctx.fnRetTbl fi Nothing
   whenST (hasAny || isJust mFnRet) $ do
     let hasLoc = isJust mFnRet
-        placed = isPlacementFn fg
     glbTbl <- newSTTable cap
     locTbl <- newSTTable (if hasLoc then cap else 1)
     forEachST !(readIdTableOr ctx.fnParamsTbl fi []) (\(_, _, aid, fid) => insertST glbTbl aid fid)
@@ -835,7 +830,6 @@ buildFlowFnST ctx (fi, fg) = do
             whenJustST !(lookupST closTbl ca.argId) (\_ => addG su ca.argId)))
       InstApply => case nd.src of
         (fnUid :: argUids) => whenJustST !(lookupST closTbl fnUid) (\cid => do
-          whenST placed (setBitST fl.opaqueCids cid)
           fnG <- getGlb fnUid
           hoARef <- newSTRef (the (List (Nat, Nat)) [])
           forEachST (indexFrom 0 argUids) (\(pos, su) =>

@@ -31,7 +31,6 @@ modules
   , UOp.Emit.LLVM.MemoStr
   , UOp.Emit.LLVM.Loops
   , UOp.Emit.LLVM.Control
-  , UOp.Emit.LLVM.Ordered
   , UOp.Emit.LLVM.Module
   , UOp.Emit.Wasm
   , UOp.Emit.Main

@@ -21,23 +21,6 @@ export
 isLibraryRoot : String -> Bool
 isLibraryRoot = fastHasPrefix "idris_export_"
 
--- These symbols are minted only for the installed scheduling API.
-export
-batchRoot : Nat -> String
-batchRoot n = "idris_batch_" ++ show n
-
-export
-isBatchRoot : String -> Bool
-isBatchRoot = fastHasPrefix "idris_batch_"
-
-export
-atRoot : Nat -> String
-atRoot n = "idris_at_home_" ++ show n
-
-export
-isAtRoot : String -> Bool
-isAtRoot = fastHasPrefix "idris_at_home_"
-
 public export
 libraryMagic : List Bits8
 libraryMagic = [85, 73, 82, 76, 1]

@@ -86,7 +86,10 @@ trillion instructions. This excludes source elaboration, LLVM and link.
 The diagnostic and ordinary builds emitted identical statistics and
 221,718,239 bytes of identical UIR. These are observations under shared load.
 
-### Automatic placement
+### Historical automatic placement
+
+These measurements predate removal of the placement switches and the
+symbol-based worker path. They cannot qualify the current compiler.
 
 We built the emitter twice from the same 101 production modules and replay
 entry point, once with `--shards=1` and once with `--shards=auto`. Both

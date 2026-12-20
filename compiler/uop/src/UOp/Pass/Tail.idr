@@ -23,7 +23,6 @@ import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.Borrow
 import UOp.Pass.InlineGraph
-import UOp.Pass.Ordered
 import UOp.Pass.STTables
 import public UOp.Pass.TailLoop
 import public UOp.Pass.TailTrmc
@@ -140,9 +139,7 @@ exposeTailCalls mod = runST (\s => do
   let sigMap = buildFnSigMap mod.fns smEmpty
   outVec <- newSTVec (max 4 (length mod.fns))
   forEachST mod.fns (\fg => do
-    fg1 <- case retainAddressed mod sigMap fg of
-      Just joined => pure joined
-      Nothing => markTailCallsInFnST {s} sigMap fg
+    fg1 <- markTailCallsInFnST {s} sigMap fg
     _ <- pushSTVec outVec fg1
     pure ())
   fns' <- toListSTVec outVec

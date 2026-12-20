@@ -8,7 +8,6 @@ import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
-import Core.Directory
 import Core.FC
 import Core.Name
 import Core.Name.Namespace
@@ -128,21 +127,6 @@ describeGrowth nm ty sas env args slot prev next = do
       _ => ""
     rankChange _ _ = ""
 
--- An ordinary recursive definition never requests a worker. Authenticate
--- both the defining module and its installation before minting the root.
-scheduledRoot : {auto c : Ref Ctxt Defs} -> Name -> FC -> Nat -> Core (Maybe String)
-scheduledRoot nm loc@(MkFC (PhysicalIdrSrc source) _ _) i = do
-  let Just symbol = (case (show nm, show source) of
-        ("Concurrent.Parallel.mapChunks", "Concurrent.Parallel") => Just (batchRoot i)
-        ("Concurrent.Sharded.at", "Concurrent.Sharded") => Just (atRoot i)
-        _ => Nothing)
-    | _ => pure Nothing
-  Right (MkCheckedFile (OnDisk _) (InPackage pkg) _) <- nsToPath loc source
-    | _ => pure Nothing
-  installed <- libInstallDirectory "idris-concurrency-0.1.0"
-  pure (if pkg.name == "idris-concurrency" && pkg.dir == installed then Just symbol else Nothing)
-scheduledRoot _ _ _ = pure Nothing
-
 -- An expanded dispatcher can reuse an old node number for a different
 -- application. Publish the finished graph and replace its origins together.
 installBody : FnInfo -> FnBuilder -> FnGraph -> LowerState -> LowerState
@@ -216,11 +200,8 @@ mutual
                   let current = functionScope fullN gdef origin fnTy (length pmArgs)
                   (info, saved) <- do
                     st1 <- get LSt
-                    candidate <- if isIOFn || origin.inUser then pure Nothing else scheduledRoot fullN gdef.location st1.nextFn
                     let fnIdx   = st1.nextFn
-                        mangled = case candidate of
-                          Just sym => sym
-                          Nothing => "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
+                        mangled = "idr_" ++ mangleIdent (show fullN) ++ (if isIOFn then "__io__f" else "__f") ++ show fnIdx
                         fnInfo  = MkFnInfo fnIdx mangled rtParams retTy
                     when (st1.traceLower && mod (cast {to = Int} fnIdx) 1000 == 0) $
                       coreLift (ignore $ fPutStrLn stderr ("[trace] fn#" ++ show fnIdx ++ " sums=" ++ show st1.nextSum ++ " " ++ show fullN))

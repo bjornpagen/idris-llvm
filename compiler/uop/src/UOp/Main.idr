@@ -32,6 +32,7 @@ import UOp.Emit.TPU.Test
 import UOp.Pass.Test
 import UOp.Proofs
 import UOp.Props
+import UOp.Request
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -472,6 +473,15 @@ checkUpdates = do
 checkRewrites : Either String (List String)
 checkRewrites = do
   let g = lowerToArena fnConstFoldTarget
+      replay = \name => let f = { fnName := name } g
+                            graph = MkUIRModule name sums [] [f]
+                        in decodeRequest targetAppleM6
+                             (encodeRequestHeader targetAppleM6 "test" graph ++ encodeFnBody f)
+  batch <- assertLeftEq "a retired batch symbol cannot dispatch or fall back"
+             (ErrUnboundPlacement "idris_batch_0") (replay "idris_batch_0")
+  home <- assertLeftEq "a retired home symbol cannot dispatch or fall back"
+            (ErrUnboundPlacement "idris_at_home_1") (replay "idris_at_home_1")
+  _ <- assertRight "user names containing placement text remain ordinary" (replay "idr_idris_batch_0")
   m <- compile [] g
   out <- invoke m [mkVBits W64 Signed 9] emptyHeap
   OutReturned (VBits W64 Signed x) _ <- pure out
@@ -483,7 +493,7 @@ checkRewrites = do
     [effIO, effExit, effCrash, pureEff]
     (map localEffects [InstExtCall (BuiltinCall SymIoPutStr), InstExtCall (BuiltinCall SymExit),
        InstGuard GuardNonZero CrashDivisionByZero (MkLoc "divide" 1 1), InstAlu AluAdd])
-  Right [r53, r54]
+  Right [batch, home, r53, r54]
 
 reject : {0 ph : Phase} -> {0 tenv : TypeEnv} -> {0 cenv : ClosEnv} -> {0 sigs : List FnSig} ->
          String -> VerifyError -> Either VerifyError (VerifiedFn ph tenv cenv sigs) -> Either String String

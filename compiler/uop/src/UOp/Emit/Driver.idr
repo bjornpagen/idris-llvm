@@ -21,7 +21,6 @@ import UOp.Emit.LLVM.Shard
 import UOp.Emit.LLVM.PieceLayout
 import UOp.Emit.LLVM.Release
 import UOp.Emit.TimeTrace
-import UOp.Pass.Ordered
 import UOp.Pass.Pipeline
 import UOp.Op
 import UOp.Pass.STTables
@@ -217,11 +216,6 @@ Eq LtoCachePolicy where
   LtoCacheDisabled == LtoCacheDisabled = True
   _                == _                = False
 
-||| Static placement is independent of compilation parallelism. A domain
-||| receiving one CPU at startup still has the admission protocol.
-public export
-data ShardPolicy = SingleShard | AdmittedShards
-
 public export
 record CompileCli where
   constructor MkCompileCli
@@ -230,7 +224,6 @@ record CompileCli where
   targetSpec     : TargetSpec
   emit           : EmitKind
   cguPolicy      : CguPolicy
-  placement      : ShardPolicy
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
@@ -285,7 +278,6 @@ record RawCli where
   selection      : Maybe Selection
   source         : SourceOptions
   cguPolicy      : CguPolicy
-  placement      : ShardPolicy
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
@@ -302,7 +294,7 @@ record RawCli where
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] False False False False)
-  CguAuto AdmittedShards False False False OptNotesNone Nothing True True LtoCacheDefault False Nothing [] []
+  CguAuto False False False OptNotesNone Nothing True True LtoCacheDefault False Nothing [] []
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -329,7 +321,6 @@ usageText =
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
-  ++ "  --shards=1                    Run explicit requests on the owner alone\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
@@ -381,10 +372,7 @@ parseCli args = go args emptyRawCli
                         BackendCpu    => EmitExe
                         BackendWasm64 => EmitExe
                         BackendTPU    => EmitExe
-          placement = case bk of
-                        BackendCpu => r.placement
-                        _          => SingleShard
-          cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy placement
+          cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy
                     r.checkedRuntime r.showStats r.dumpLayout r.optNotes r.profilePath
                     r.optimize r.enableLto r.ltoCache r.debugInfo r.timeTrace r.rustPackages r.hostPackages
           inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
@@ -460,7 +448,6 @@ parseCli args = go args emptyRawCli
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
     go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
-    go ("--shards=1" :: rest) r            = go rest ({ placement := SingleShard } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
     go ("--host-package" :: d :: rest) r   = go rest ({ hostPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
@@ -1076,24 +1063,6 @@ callsST g slots tailCC i f = do
       InstStore => whenJustST (head' (reverse nd.src)) release
       _ => pure ())
 
--- The initiating caller drains synchronously. A pthread starts at worker
--- instead. Both use the same pull switch and the same allocated stack size.
-orderedRootsST : LayoutTable -> TargetProfile -> Vertices s -> List WorkerABI -> ST s ()
-orderedRootsST _ _ _ [] = pure ()
-orderedRootsST lays tp rows jobs = do
-  pull <- pushSTVec rows [Calls pullName 0 []]
-  _ <- pushSTVec rows [Calls workerName 0 [(pull, RetainFrame)]]
-  targets <- mapListST (\abi => do
-    dest <- case abi.invocation of
-      OnList _ _ _ _ (IntoCell selector body _ _) => do
-        let area = incomingArea (Just lays) tp CCC body.retTy [(selector.ty, ()), (body.retTy, ())]
-        pushSTVec rows [Calls (scanName abi.mapId) area []]
-      OnList _ _ _ _ ByValue => pure abi.workerId
-      OnHome _ => pure abi.workerId
-    pure (dest, RetainFrame)) jobs
-  _ <- replaceSTVec rows pull [Calls pullName 0 targets]
-  pure ()
-
 export
 planStack : {lays : LayoutTable} -> TargetProfile -> Bool -> (m : UIRModule) -> ShardPlan m lays ->
             Either String StackPlan
@@ -1101,19 +1070,15 @@ planStack {lays} tp checked m plan = runST (\s => do
   let slots = linkedSlots m.fns
       isWasm = hwBackend tp.hw == BackendWasm64
       isPtx  = hwBackend tp.hw == BackendPTX
-      jobs = if isWasm then [] else map workerABI (workers (planJobs plan))
       n = length m.fns
   tailCC <- if isPtx then newSTBitSet {s} n else markTailST slots m
-  wrappers <- newSTBitSet n
-  forEachST jobs (\abi => setBitST wrappers abi.mapId)
-  rows <- newSTVec (n + length jobs + 3)
+  rows <- newSTVec (n + 2)
   forEachST m.fns (\f => do
     i <- lenSTVec rows
     tail <- testBitST tailCC i
     let incoming = incomingArea (Just lays) tp (if tail then CCTail else CCC) f.retTy f.params
     _ <- pushSTVec rows [Calls f.fnName incoming []]
     pure ())
-  orderedRootsST lays tp rows jobs
   let groups = concatMap (.releases) (codeUnits plan)
   let entry = if isWasm || isPtx || m.entryName == ""
                  then Nothing else smLookup m.entryName slots
@@ -1128,27 +1093,11 @@ planStack {lays} tp checked m plan = runST (\s => do
   g <- Graph rows finalizer <$> newSumTable lays <*> newSTRef Nothing
   releaseGraph (returnSlot tp) g groups
   whenJustST root (\(body,ty) => dropValue g body ty)
-  forEachST jobs $ \abi => do
-    -- Admission returns before the wrapper pulls work. Charge its
-    -- scalar argument area on this edge, independently of worker depth.
-    let launch = launchFor abi.invocation
-        word = TInt W64 Unsigned
-        area = incomingArea Nothing tp CCC word (replicate (launchWords launch) (word, ()))
-    admission <- pushSTVec rows [Calls ("idris_rt_" ++ launchName launch) area []]
-    connect g abi.mapId admission RetainFrame
-    connect g abi.mapId n RetainFrame
-    let release = \mode, ty => whenST (mode /= Borrow) (dropValue g abi.mapId ty)
-    case abi.invocation of
-      OnHome env => release env abi.captures
-      OnList src _ env xs _ => do
-        release xs (TSum src.sid)
-        whenJustST env (\mode => release mode abi.captures)
   position <- newSTRef (the Nat 0)
   forEachST m.fns (\f => do
     i <- readSTRef position
     writeSTRef position (S i)
-    wrap <- testBitST wrappers i
-    unlessST wrap (callsST g slots tailCC i f))
+    callsST g slots tailCC i f)
   fnVec <- fromListSTVec m.fns
   Nothing <- readSTRef g.failed | Just msg => pure (Left msg)
   sealStackST tp roots fnVec n slots tailCC rows)

@@ -99,15 +99,12 @@ before spilling pending activations onto a separate contiguous LIFO frame stack
 Native stack depth is computed at build time from LLVM `.stack_sizes` and
 frame-size reports across the remaining call graph.
 
-**Parallelism.** Explicit authenticated primitives in
-[libs/idris-concurrency](libs/idris-concurrency/) express concurrent work:
-`Concurrent.Parallel.mapChunks` runs order-preserving chunked list maps
-lowered by [UOp/Pass/Ordered.idr](compiler/uop/src/UOp/Pass/Ordered.idr), and
-`Concurrent.Sharded.at` performs home-addressed shard updates.
-`Concurrent.Parallel.firstResult` runs sequentially on the owner and returns
-the first diagnostic directly. The compiler itself uses
-`Concurrent.Parallel.mapChunks` in `UOp.Arena.measures` and
-`UOp.Pass.ExpandReuse.verifyModulePerceus`.
+**Parallelism.** The compiler lowers the Idris definitions of ordered maps and
+logical shard updates in [idris-concurrency](libs/idris-concurrency/). Neither
+operation authorizes worker creation. Compiler-generated physical dispatch
+is unavailable until a checked request and executable grant can reach emission
+together. [Runtime admission tests](tests/ordered-admission/) exercise the
+native ABI directly. Code-generation units only partition the compiler's work.
 
 ## Language & compiler guarantees
 

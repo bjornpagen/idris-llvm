@@ -4,8 +4,10 @@
 ||| its own plan, so a serialized flag cannot stand in for verification.
 module UOp.Request
 
+import Data.List
 import UOp.Arena
 import UOp.Contract
+import UOp.HashName
 import UOp.TargetProofs
 import UOp.Wire
 
@@ -17,12 +19,14 @@ data RequestError
   = ErrRequestWire WireError
   | ErrTargetMismatch ConcreteTarget (Maybe ConcreteTarget) Bits8
   | ErrLibraryContract ContractError
+  | ErrUnboundPlacement String
 
 public export
 Eq RequestError where
   ErrRequestWire a           == ErrRequestWire b           = a == b
   ErrTargetMismatch e1 g1 b1 == ErrTargetMismatch e2 g2 b2 = e1 == e2 && g1 == g2 && b1 == b2
   ErrLibraryContract a       == ErrLibraryContract b       = a == b
+  ErrUnboundPlacement a      == ErrUnboundPlacement b      = a == b
   _                          == _                          = False
 
 public export
@@ -32,6 +36,8 @@ Show RequestError where
     "frontend and emitter disagree on target " ++ targetName expected
     ++ " (got " ++ maybe ("code " ++ show raw) targetName got ++ ")"
   show (ErrLibraryContract e) = show e
+  show (ErrUnboundPlacement f) =
+    "obsolete placement symbol @" ++ f ++ " has no checked domain; rebuild the request from source"
 
 -- Canonical single-byte wire identity from the closed `ConcreteTarget` sum.
 -- Source names belong to diagnostics, outside the computational identity.
@@ -63,5 +69,10 @@ decodeRequest hw bytes = do
     then do
       (source, body) <- mapWire (decodeString rest)
       m <- mapWire (decodeModule body)
+      -- These reserved wire namespaces once selected replacement bodies.
+      -- Replaying one as ordinary code would silently lose the request.
+      Nothing <- pure (find (\f => fastHasPrefix "idris_batch_" f.fnName ||
+                                   fastHasPrefix "idris_at_home_" f.fnName) m.fns)
+        | Just f => Left (ErrUnboundPlacement f.fnName)
       Right (source, m)
     else Left (ErrTargetMismatch expected (concreteTargetFromCode gotByte) gotByte)

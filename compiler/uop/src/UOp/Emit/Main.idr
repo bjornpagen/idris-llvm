@@ -336,16 +336,13 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned 
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
-          jobs        = case cli.placement of
-                          SingleShard => serial
-                          AdmittedShards => orderedJobs planned
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           isPtx cli.debugInfo progName imports prof
           forceSingle = cli.emit /= EmitExe || isPtx || isWasm
       plan <- tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)
-                          (releaseGroups layouts emitOpts) jobs tc.grant cli.cguPolicy forceSingle)
+                          (releaseGroups layouts emitOpts) tc.grant cli.cguPolicy forceSingle)
       shards <- case product of
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"

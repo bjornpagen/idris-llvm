@@ -7,57 +7,14 @@ import Data.Maybe
 import UOp.Arena
 import UOp.Op
 import UOp.Pass.Layout
-import UOp.Pass.Ordered
 import UOp.Pass.TailLoop
 import UOp.Types
 
 %hide Prelude.(>>)
 %default total
 
--- Both scalar and interval dispatch read the same capture and family.
--- The scalar payload occupies the input and output pointer slots.
 public export
-data PieceField = CapturePtr | FirstCell | StopCell | HeadLink | FamilyId
-
-public export
-pieceOffset : PieceField -> Nat
-pieceOffset CapturePtr = 0
-pieceOffset FirstCell = 8
-pieceOffset StopCell = 16
-pieceOffset HeadLink = 24
-pieceOffset FamilyId = 32
-
--- The owner supplies four common operands. Physical argument words
--- include the two u32 operands at their native integer argument slots.
-public export
-data Launch = BeginMap | BeginAddressed
-
-public export
-launchFor : Invocation -> Launch
-launchFor (OnList _ _ _ _ _) = BeginMap
-launchFor (OnHome _) = BeginAddressed
-
-public export
-launchName : Launch -> String
-launchName BeginMap = "ordered_submit"
-launchName BeginAddressed = "addressed_begin"
-
-public export
-launchArity : Launch -> Nat
-launchArity BeginMap = 9
-launchArity BeginAddressed = 2
-
-public export
-launchWords : Launch -> Nat
-launchWords kind = 4 + launchArity kind
-
-public export
-scanName : Nat -> String
-scanName i = "__idris_scan_" ++ show i
-
-public export workerName, pullName, bodyName : String
-workerName = "__idris_worker"
-pullName = "__idris_pull"
+bodyName : String
 bodyName = "__idris_body"
 
 -- The LLVM exit carries its branch target and optional phi. The stack
@@ -109,9 +66,7 @@ linkedSlots = go 0 smEmpty
     go _ acc [] = acc
     go i acc (f :: fs) = go (S i) (smInsert f.fnName (i, f.retTy) acc) fs
 
--- Conventions belong to symbols. A continuation or a replaced worker
--- body may mark a symbol too, but only the actual call site can discharge
--- the frame.
+-- Only the call site can discharge a frame, even for a tail-call symbol.
 export
 markTailST : StrMap (Nat, Ty) -> UIRModule -> ST s (STBitSet s)
 markTailST index m = do
