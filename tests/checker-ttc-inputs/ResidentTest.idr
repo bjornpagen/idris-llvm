@@ -24,21 +24,17 @@ module Main
 
 import Core.Binary
 import Core.BuildKey
-import Core.Context
 import Core.Core
-import Core.Name.Namespace
+import Core.FC
 import Core.Options
 import Core.TT
 import Data.List
-import Data.List1
-import Data.Maybe
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
 import Idris.Resident
 import Idris.Snapshot
 import System
-import System.Directory
 import System.File
 
 %default covering
@@ -55,30 +51,31 @@ writeStr p s = do
 runCore : Core a -> IO a
 runCore act = coreRun act (\e => die ("Core error at " ++ show (getErrorLoc e))) pure
 
+modSrc : String -> String -> String -> String
+modSrc m fn rhs = unlines ["module " ++ m, "import public Shared", "public export", fn ++ " : Nat", fn ++ " = " ++ rhs]
+
+mainSrc : Nat -> String
+mainSrc n = unlines ["module Main", "import ModA", "import ModB", "%unbound_implicits off",
+                     "proofAB : valA + valB = " ++ show n, "proofAB = Refl",
+                     "main : IO ()", "main = putStrLn \"ok\""]
+
 main : IO ()
 main = do
   args <- getArgs
   let (workDir, pkgRoot) = case args of
         (_ :: wd :: pr :: _) => (wd, pr)
         _ => (".", "")
+      mShared = "Shared"
+      mA      = "ModA"
+      mB      = "ModB"
+      mMain   = "Main"
 
   -- Write base project on disk: Shared, ModA (imports Shared), ModB (imports Shared), Main (imports ModA, ModB)
   writeStr (workDir ++ "/Shared.idr")
     (unlines ["module Shared", "public export", "base : Nat", "base = 10"])
-  writeStr (workDir ++ "/ModA.idr")
-    (unlines ["module ModA", "import public Shared", "public export", "valA : Nat", "valA = base + 1"])
-  writeStr (workDir ++ "/ModB.idr")
-    (unlines ["module ModB", "import public Shared", "public export", "valB : Nat", "valB = base + 2"])
-  writeStr (workDir ++ "/Main.idr")
-    (unlines ["module Main", "import ModA", "import ModB",
-              "%unbound_implicits off",
-              "proofAB : valA + valB = 23", "proofAB = Refl",
-              "main : IO ()", "main = putStrLn \"ok\""])
-
-  let mShared = "Shared"
-      mA      = "ModA"
-      mB      = "ModB"
-      mMain   = "Main"
+  writeStr (workDir ++ "/ModA.idr") (modSrc mA "valA" "base + 1")
+  writeStr (workDir ++ "/ModB.idr") (modSrc mB "valB" "base + 2")
+  writeStr (workDir ++ "/Main.idr") (mainSrc 23)
 
   let mPrefix : Maybe String = if null pkgRoot then Nothing else Just pkgRoot
       pkgDirs : List PackageDir = []
@@ -117,10 +114,15 @@ main = do
   Right subAEnv <- subscribe svc vidA | Left e => die (show e)
   let subA = subAEnv.payload
 
-  Right chkA0 <- runCore (snapshotCheck svc vidA Nothing) | Left e => die (show e)
+  -- Unchecked revision 0 MUST run snapshotCheck (never conflated with Checked 0), then cache hit!
+  Right chkA0 <- runCore (awaitRevision svc vidA 0) | Left e => die (show e)
   let (delta0, stats0) = chkA0.payload
-  require (chkA0.coverage == CovComplete && null delta0.added && null delta0.active && stats0.modulesElaborated == 4)
-          ("initial view A check: elab=" ++ show stats0.modulesElaborated)
+  require (chkA0.action == ActAwaitRevision && chkA0.coverage == CovComplete && chkA0.revision == 0
+           && chkA0.snapshot == vAEnv.snapshot && null delta0.added && null delta0.active && stats0.modulesElaborated == 4)
+          ("initial view A awaitRevision 0: elab=" ++ show stats0.modulesElaborated)
+  Right hitA0 <- runCore (awaitRevision svc vidA 0) | Left e => die (show e)
+  require (hitA0.revision == 0 && hitA0.snapshot == vAEnv.snapshot && (snd hitA0.payload).modulesElaborated == 0)
+          "second awaitRevision 0 should reuse delivered state"
 
   -- Check view B with NO edits -> MUST reuse all 4 immutable modules from TrustScope memory cache!
   Right chkB0 <- runCore (snapshotCheck svc vidB Nothing) | Left e => die (show e)
@@ -128,26 +130,26 @@ main = do
   require (statsB0.modulesReusedMem == 4 && statsB0.modulesElaborated == 0)
           ("view B expected 4 mem hits, got mem=" ++ show statsB0.modulesReusedMem ++ " elab=" ++ show statsB0.modulesElaborated)
 
-  -- Edit view A: break proofAB (change ModA valA = base + 10) -> must emit added diagnostic with range + coordConvention!
-  Right _ <- applyBatch svc vidA 1001
-    [EditPut mA (workDir ++ "/ModA.idr") (unlines ["module ModA", "import public Shared", "public export", "valA : Nat", "valA = base + 10"])]
+  -- Edit view A: break proofAB -> before checking rev 1, awaitRevision 0 MUST still pair rev 0 with snap 0!
+  Right rA1 <- applyBatch svc vidA 1001 [EditPut mA (workDir ++ "/ModA.idr") (modSrc mA "valA" "base + 10")]
     | Left e => die (show e)
+  Right pairA0 <- runCore (awaitRevision svc vidA 0) | Left e => die (show e)
+  require (pairA0.revision == 0 && pairA0.snapshot == vAEnv.snapshot && pairA0.snapshot /= rA1.snapshot)
+          "awaitRevision 0 leaked unchecked revision 1 snapshotId"
   Right chkA1 <- runCore (snapshotCheck svc vidA Nothing) | Left e => die (show e)
   let (delta1, _) = chkA1.payload
   require (not (null delta1.added) && all (\d => d.range.convention == coordConventionV1) delta1.added)
           "expected added diagnostic with coordConventionV1"
+  Right covA1 <- runCore (awaitRevision svc vidA 1) | Left e => die (show e)
+  require (covA1.coverage == CovExpandedIncompleteGraph && covA1.snapshot == rA1.snapshot)
+          "awaitRevision 1 dropped delivered incomplete-graph coverage"
 
   -- View A affected-modules on incomplete graph MUST conservatively expand!
   Right affInc <- affectedModules svc vidA [mShared] | Left e => die (show e)
   require (affInc.coverage == CovExpandedIncompleteGraph) "incomplete graph must report CovExpandedIncompleteGraph"
 
   -- Fix view A: update Main proofAB to 32 -> previous error MUST appear in `cleared`!
-  Right rA2 <- applyBatch svc vidA 1001
-    [EditPut mMain (workDir ++ "/Main.idr")
-      (unlines ["module Main", "import ModA", "import ModB",
-                "%unbound_implicits off",
-                "proofAB : valA + valB = 32", "proofAB = Refl",
-                "main : IO ()", "main = putStrLn \"ok\""])]
+  Right rA2 <- applyBatch svc vidA 1001 [EditPut mMain (workDir ++ "/Main.idr") (mainSrc 32)]
     | Left e => die (show e)
   Right chkA2 <- runCore (awaitRevision svc vidA rA2.revision) | Left e => die (show e)
   let (delta2, statsA2) = chkA2.payload
@@ -163,11 +165,14 @@ main = do
   require (affComp.coverage == CovPartialAffected && elem mB affComp.payload && elem mMain affComp.payload && not (elem mShared affComp.payload))
           "complete graph affected-modules mismatch"
 
-  -- 5. Reverse completion order fencing: delivering rev 1 after rev 2 MUST be fenced (`CovStaleFenced`)!
+  -- 5. Reverse completion order fencing after an unchecked batch: MUST report delivered (rev 2, snap 2), NOT unchecked snap 3!
+  logEntries <- exportReplayLog svc
+  Right rA3 <- applyBatch svc vidA 1001 [EditPut mB (workDir ++ "/ModB.idr") (modSrc mB "valB" "base + 3")]
+    | Left e => die (show e)
   Right fenced <- deliverCheckedDiagnostics svc vidA vAEnv.epoch 1 "stale-snap" CovComplete SortedMap.empty SortedSet.empty
     | Left e => die (show e)
-  require (fenced.coverage == CovStaleFenced && fenced.revision == rA2.revision)
-          "reverse completion order was not fenced!"
+  require (fenced.coverage == CovStaleFenced && fenced.revision == rA2.revision && fenced.snapshot == rA2.snapshot && fenced.snapshot /= rA3.snapshot)
+          "reverse completion order was not fenced with delivered snapshot!"
 
   -- 6. Shared in-flight work with cancellable waiters
   let sharedKey = MkCacheKey scopeTotal mShared (buildKeyFromWordsLE 1 2 3 4)
@@ -195,13 +200,13 @@ main = do
   require (statsCov.modulesReusedMem == 0 && statsCov.modulesElaborated == 4)
           ("TrustScope mismatch reused cache! mem=" ++ show statsCov.modulesReusedMem)
 
-  -- 9. Bounded LRU eviction (`maxCachedModules = 1`): eviction changes ONLY latency, NEVER SnapshotId or diagnostics!
-  svcTight <- newResidentService (MkResidentLimits 2 4 1 16777216 16 16 65536)
+  -- 9. Bounded LRU eviction (`maxCachedModules = 1`) & bounded subscriber overflow (`maxSubscriberQueue = 2`)
+  svcTight <- newResidentService (MkResidentLimits 2 4 1 16777216 16 2 65536)
   Right ptEnv <- projectOpen svcTight workDir Nothing mPrefix pkgDirs scopeTotal [(mMain, Just (workDir ++ "/Main.idr"))]
     | Left e => die (show e)
   Right vtEnv <- viewOpen svcTight ptEnv.payload 3001 | Left e => die (show e)
+  Right subT <- subscribe svcTight vtEnv.payload | Left e => die (show e)
   -- Replay view A's exact edit log into fresh tight service (proves BOTH crash+replay AND eviction invariance!)
-  logEntries <- exportReplayLog svc
   let replayForA = filter (\e => e.viewId == vidA) logEntries
   for_ replayForA $ \entry => do
     Right _ <- applyBatch svcTight vtEnv.payload 3001 entry.edits | Left e => die (show e)
@@ -210,6 +215,14 @@ main = do
   tightRet <- retainedStats svcTight
   require (chkReplay.snapshot == chkA2.snapshot && null (fst chkReplay.payload).active && tightRet.evictions >= 3 && tightRet.cachedModules <= 1)
           ("crash+replay / eviction mismatch: snapEq=" ++ show (chkReplay.snapshot == chkA2.snapshot) ++ " evict=" ++ show tightRet.evictions)
+  Right _ <- deliverCheckedDiagnostics svcTight vtEnv.payload vtEnv.epoch 2 chkReplay.snapshot CovComplete SortedMap.empty SortedSet.empty | Left e => die (show e)
+  Right _ <- deliverCheckedDiagnostics svcTight vtEnv.payload vtEnv.epoch 3 "snap3" CovComplete SortedMap.empty SortedSet.empty | Left e => die (show e)
+  Right _ <- deliverCheckedDiagnostics svcTight vtEnv.payload vtEnv.epoch 4 "snap4" CovComplete SortedMap.empty SortedSet.empty | Left e => die (show e)
+  [ovEv, nextEv] <- pollSubscription svcTight vtEnv.payload subT.payload
+    | evs => die ("FAIL(resident): expected [resync, next] on subscriber overflow, got " ++ show (length evs))
+  require (ovEv.coverage == CovRefusedCapacity && ovEv.revision == 3 && ovEv.snapshot == "snap3"
+           && nextEv.coverage == CovComplete && nextEv.revision == 4 && nextEv.snapshot == "snap4")
+          "subscriber queue overflow dropped newest event or omitted CovRefusedCapacity"
 
   -- 10. Release ALL views and record retained memory stats (zero views, zero waiters, zero subscriber queues!)
   Right _ <- release svc vidA 1001 | Left e => die (show e)

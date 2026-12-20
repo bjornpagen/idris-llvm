@@ -92,7 +92,7 @@ storage for a compatible result while leaving shared values intact.
 **Recursion.** Proper tail calls keep the native stack flat. Eligible tail
 calls under constructors become [TRMC destination loops](compiler/uop/src/UOp/Pass/TailTrmc.idr)
 that fill the result directly. Eligible non-tail recursive SCCs use a
-statically verified bounded native-stack fast path (`nativeFastBudget = 64`
+statically verified bounded native-stack fast path (`nativeFastBudget = 192`
 frames in [UOp/Pass/FrameCycles.idr](compiler/uop/src/UOp/Pass/FrameCycles.idr))
 before spilling pending activations onto a separate contiguous LIFO frame stack
 ([UOp/Pass/FrameTransform.idr](compiler/uop/src/UOp/Pass/FrameTransform.idr)).

@@ -109,7 +109,7 @@ cite no documents and no rule numbers.
 - **Proper tail calls, TRMC, and statically bounded native stacks.** Tail
   calls (`tailcc`/`musttail`) never grow the stack; TRMC self-calls become
   destination loops; eligible non-tail recursive SCCs take a statically
-  verified bounded native-stack fast path (`nativeFastBudget = 64` frames in
+  verified bounded native-stack fast path (`nativeFastBudget = 192` frames in
   `UOp.Pass.FrameCycles`) before spilling to headerless, linkless contiguous
   LIFO frame stacks (`runtime/rust/frames.rs`). Acyclic native stack depth is
   computed at build time from LLVM `.stack_sizes` sections and frame-size

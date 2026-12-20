@@ -23,17 +23,13 @@
 |||   after closing all views.
 module Idris.Resident
 
-import Core.Binary
 import Core.BuildKey
 import Core.Context
 import Core.Core
 import Core.Directory
 import Core.FC
-import Core.InitPrimitives
 import Core.Name.Namespace
 import Core.Options
-import Core.TT
-import Data.Bits
 import Data.Buffer
 import Data.List
 import Data.List1
@@ -45,13 +41,11 @@ import Hash.KT128
 import Idris.Error
 import Idris.Package.Types
 import Idris.Pretty
-import Idris.ProcessIdr
 import Idris.REPL.Common
 import Idris.REPL.Opts
 import Idris.SetOptions
 import Idris.Snapshot
 import Idris.Syntax
-import Libraries.Utils.Path
 import Typecomb.Core.Cursor
 
 %default covering
@@ -145,22 +139,17 @@ totalReqOrd PartialOK    = 0
 totalReqOrd CoveringOnly = 1
 totalReqOrd Total        = 2
 
+scopeKey : TrustScope -> (Int, Int, Bool, Bool, Bool, Maybe String)
+scopeKey a = (a.scopeTtcVersion, totalReqOrd a.scopeTotalReq, a.scopeNoPrelude,
+              a.scopeWarningsAsErr, a.scopeShowShadowing, a.scopeNativeSourceKey)
+
 public export
 Eq TrustScope where
-  a == b = a.scopeTtcVersion == b.scopeTtcVersion
-        && totalReqOrd a.scopeTotalReq == totalReqOrd b.scopeTotalReq
-        && a.scopeNoPrelude == b.scopeNoPrelude
-        && a.scopeWarningsAsErr == b.scopeWarningsAsErr
-        && a.scopeShowShadowing == b.scopeShowShadowing
-        && a.scopeNativeSourceKey == b.scopeNativeSourceKey
+  a == b = scopeKey a == scopeKey b
 
 public export
 Ord TrustScope where
-  compare a b =
-    compare (a.scopeTtcVersion, totalReqOrd a.scopeTotalReq, a.scopeNoPrelude,
-             a.scopeWarningsAsErr, a.scopeShowShadowing, a.scopeNativeSourceKey)
-            (b.scopeTtcVersion, totalReqOrd b.scopeTotalReq, b.scopeNoPrelude,
-             b.scopeWarningsAsErr, b.scopeShowShadowing, b.scopeNativeSourceKey)
+  compare a b = compare (scopeKey a) (scopeKey b)
 
 public export
 record SourceRange where
@@ -172,32 +161,31 @@ record SourceRange where
   endCol     : Int
   convention : String
 
+rangeKey : SourceRange -> (String, Int, Int, Int, Int, String)
+rangeKey a = (a.file, a.startLine, a.startCol, a.endLine, a.endCol, a.convention)
+
 public export
 Eq SourceRange where
-  a == b = a.file == b.file && a.startLine == b.startLine && a.startCol == b.startCol
-        && a.endLine == b.endLine && a.endCol == b.endCol && a.convention == b.convention
+  a == b = rangeKey a == rangeKey b
 
 public export
 Ord SourceRange where
-  compare a b =
-    compare (a.file, a.startLine, a.startCol, a.endLine, a.endCol)
-            (b.file, b.startLine, b.startCol, b.endLine, b.endCol)
+  compare a b = compare (rangeKey a) (rangeKey b)
 
 public export
 data DiagSeverity = DiagError | DiagWarning
 
+severityOrd : DiagSeverity -> Int
+severityOrd DiagError   = 0
+severityOrd DiagWarning = 1
+
 public export
 Eq DiagSeverity where
-  DiagError   == DiagError   = True
-  DiagWarning == DiagWarning = True
-  _           == _           = False
+  a == b = severityOrd a == severityOrd b
 
 public export
 Ord DiagSeverity where
-  compare DiagError   DiagError   = EQ
-  compare DiagError   DiagWarning = LT
-  compare DiagWarning DiagError   = GT
-  compare DiagWarning DiagWarning = EQ
+  compare a b = compare (severityOrd a) (severityOrd b)
 
 public export
 Show DiagSeverity where
@@ -212,15 +200,16 @@ record Diagnostic where
   range       : SourceRange
   message     : String
 
+diagKey : Diagnostic -> (DiagSeverity, String, SourceRange, String)
+diagKey a = (a.severity, a.moduleIdent, a.range, a.message)
+
 public export
 Eq Diagnostic where
-  a == b = a.severity == b.severity && a.moduleIdent == b.moduleIdent
-        && a.range == b.range && a.message == b.message
+  a == b = diagKey a == diagKey b
 
 public export
 Ord Diagnostic where
-  compare a b = compare (a.severity, a.moduleIdent, a.range, a.message)
-                        (b.severity, b.moduleIdent, b.range, b.message)
+  compare a b = compare (diagKey a) (diagKey b)
 
 public export
 record DiagnosticDelta where
@@ -241,6 +230,10 @@ record ResidentEnvelope (a : Type) where
   coverage : Coverage
   action   : ActionKind
   payload  : a
+
+public export
+Functor ResidentEnvelope where
+  map f env = MkEnvelope env.project env.view env.epoch env.revision env.snapshot env.coverage env.action (f env.payload)
 
 public export
 data ResidentError
@@ -353,7 +346,7 @@ record ViewState where
   ownerToken       : Bits64
   epoch            : Bits64
   revision         : Bits64
-  lastDeliveredRev : Bits64
+  delivered        : Maybe (Bits64, String, Coverage)
   snapshotId       : String
   overlays         : SortedMap String (String, SourceBuf)
   overlayTextHash  : SortedMap String Digest
@@ -383,6 +376,21 @@ record ResidentState where
 export
 data ResidentService : Type where
   MkResidentService : IORef ResidentState -> ResidentService
+
+withView : HasIO io => ResidentService -> Bits64 ->
+           (IORef ResidentState -> ResidentState -> ViewState -> IO (Either ResidentError a)) ->
+           io (Either ResidentError a)
+withView (MkResidentService ref) vid k = liftIO $ do
+  st <- readIORef ref
+  case SortedMap.lookup vid st.views of
+    Nothing => pure (Left (ErrUnknownView vid))
+    Just vw => k ref st vw
+
+withOwnedView : HasIO io => ResidentService -> Bits64 -> Bits64 ->
+                (IORef ResidentState -> ResidentState -> ViewState -> IO (Either ResidentError a)) ->
+                io (Either ResidentError a)
+withOwnedView svc vid ownerTok k = withView svc vid $ \ref, st, vw =>
+  if vw.ownerToken /= ownerTok then pure (Left (ErrNotViewOwner vid ownerTok)) else k ref st vw
 
 ------------------------------------------------------------------------------
 -- Deterministic Snapshot Identity (KT128 over Overlay + Tombstones + Scope)
@@ -609,7 +617,7 @@ viewOpen (MkResidentService ref) pid ownerTok = liftIO $ do
       let vid = st.nextId
           ep  = st.tick + 1
       snap <- computeSnapshotId pid 0 proj.trustScope SortedMap.empty SortedSet.empty
-      let vw = MkViewState vid pid ownerTok ep 0 0 snap SortedMap.empty SortedMap.empty
+      let vw = MkViewState vid pid ownerTok ep 0 Nothing snap SortedMap.empty SortedMap.empty
                            SortedSet.empty SortedMap.empty SortedSet.empty SortedMap.empty SortedSet.empty
           st' = { nextId := vid + 1
                 , tick := ep
@@ -627,28 +635,22 @@ applyBatch : HasIO io =>
              (ownerToken : Bits64) ->
              List FileEdit ->
              io (Either ResidentError (ResidentEnvelope Bits64))
-applyBatch (MkResidentService ref) vid ownerTok edits = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
-  if vw.ownerToken /= ownerTok
-    then pure (Left (ErrNotViewOwner vid ownerTok))
-    else do
-      Just proj <- pure (SortedMap.lookup vw.projectId st.projects)
-        | Nothing => pure (Left (ErrUnknownProject vw.projectId))
-      (ovs', hashes', dels') <- applyEdits edits vw.overlays vw.overlayTextHash vw.deleted
-      let rev' = vw.revision + 1
-      snap' <- computeSnapshotId vw.projectId rev' proj.trustScope hashes' dels'
-      let vw' = { revision := rev'
-                , snapshotId := snap'
-                , overlays := ovs'
-                , overlayTextHash := hashes'
-                , deleted := dels' } vw
-          entry = MkReplayEntry vw.projectId vid ownerTok rev' edits
-          st' = { views $= SortedMap.insert vid vw'
-                , replayLog $= (++ [entry]) } st
-      writeIORef ref st'
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch rev' snap' CovComplete ActApplyBatch rev'))
+applyBatch svc vid ownerTok edits = withOwnedView svc vid ownerTok $ \ref, st, vw => do
+  Just proj <- pure (SortedMap.lookup vw.projectId st.projects)
+    | Nothing => pure (Left (ErrUnknownProject vw.projectId))
+  (ovs', hashes', dels') <- applyEdits edits vw.overlays vw.overlayTextHash vw.deleted
+  let rev' = vw.revision + 1
+  snap' <- computeSnapshotId vw.projectId rev' proj.trustScope hashes' dels'
+  let vw' = { revision := rev'
+            , snapshotId := snap'
+            , overlays := ovs'
+            , overlayTextHash := hashes'
+            , deleted := dels' } vw
+      entry = MkReplayEntry vw.projectId vid ownerTok rev' edits
+      st' = { views $= SortedMap.insert vid vw'
+            , replayLog $= (++ [entry]) } st
+  writeIORef ref st'
+  pure (Right (MkEnvelope vw.projectId vid vw.epoch rev' snap' CovComplete ActApplyBatch rev'))
   where
     applyEdits : List FileEdit ->
                  SortedMap String (String, SourceBuf) ->
@@ -676,10 +678,7 @@ affectedModules : HasIO io =>
                   (viewId : Bits64) ->
                   (changed : List String) ->
                   io (Either ResidentError (ResidentEnvelope (List String)))
-affectedModules (MkResidentService ref) vid changed = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
+affectedModules svc vid changed = withView svc vid $ \_, st, vw => do
   Just proj <- pure (SortedMap.lookup vw.projectId st.projects)
     | Nothing => pure (Left (ErrUnknownProject vw.projectId))
   let (aff, cov) = computeAffected vw.depFacts (map fst proj.rootModules) changed
@@ -716,10 +715,7 @@ cancel : HasIO io =>
          (viewId : Bits64) ->
          (waiterId : Bits64) ->
          io (Either ResidentError (ResidentEnvelope Bool))
-cancel (MkResidentService ref) vid wid = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
+cancel svc vid wid = withView svc vid $ \ref, st, vw => do
   let vw' = { cancelledWaiters $= SortedSet.insert wid } vw
   case SortedMap.lookup wid st.waiterToKey of
     Nothing => do
@@ -741,10 +737,7 @@ subscribe : HasIO io =>
             ResidentService ->
             (viewId : Bits64) ->
             io (Either ResidentError (ResidentEnvelope Bits64))
-subscribe (MkResidentService ref) vid = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
+subscribe svc vid = withView svc vid $ \ref, st, vw => do
   let sid = st.nextId
       vw' = { subscribers $= SortedMap.insert sid [] } vw
       st' = { nextId := sid + 1
@@ -793,27 +786,29 @@ deliverCheckedDiagnostics : HasIO io =>
                             (newDeps : SortedMap String ResidentDepFact) ->
                             (newDiags : SortedSet Diagnostic) ->
                             io (Either ResidentError (ResidentEnvelope DiagnosticDelta))
-deliverCheckedDiagnostics (MkResidentService ref) vid expEpoch rev snap cov newDeps newDiags = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
-  case (vw.epoch /= expEpoch, rev < vw.lastDeliveredRev) of
+deliverCheckedDiagnostics svc vid expEpoch rev snap cov newDeps newDiags = withView svc vid $ \ref, st, vw => do
+  let stale = case vw.delivered of
+                Just (dr, ds, _) => if rev < dr then Just (dr, ds) else Nothing
+                Nothing          => Nothing
+  case (vw.epoch /= expEpoch, stale) of
     (True, _) => do
       writeIORef ref ({ fencedStale $= S } st)
       pure (Left (ErrStaleEpoch expEpoch vw.epoch))
-    (False, True) => do
+    (False, Just (dr, ds)) => do
       writeIORef ref ({ fencedStale $= S } st)
       let emptyDelta = MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics)
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.lastDeliveredRev vw.snapshotId CovStaleFenced ActSnapshotCheck emptyDelta))
-    (False, False) => do
+      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds CovStaleFenced ActSnapshotCheck emptyDelta))
+    (False, Nothing) => do
       let delta = computeDelta vw.diagnostics newDiags
           env = MkEnvelope vw.projectId vid vw.epoch rev snap cov ActSnapshotCheck delta
+          resync = MkEnvelope vw.projectId vid vw.epoch rev snap CovRefusedCapacity ActSnapshotCheck
+                     (MkDiagnosticDelta delta.active [] delta.active)
           cap = st.limits.maxSubscriberQueue
-          subs' = map (\q => take cap (q ++ [env])) vw.subscribers
-          vw' = { lastDeliveredRev := rev
+          pushSub = \q => if cap == 0 then [] else if length q < cap then q ++ [env] else [resync]
+          vw' = { delivered := Just (rev, snap, cov)
                 , depFacts := newDeps
                 , diagnostics := newDiags
-                , subscribers := subs' } vw
+                , subscribers $= map pushSub } vw
       writeIORef ref ({ views $= SortedMap.insert vid vw' } st)
       pure (Right env)
 
@@ -892,15 +887,13 @@ snapshotCheck svc@(MkResidentService ref) vid mWid = do
                                 checked.warnings
           let diagSet = SortedSet.fromList warnDiags
               strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
-          Right env <- coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovComplete strDeps diagSet)
-            | Left err => pure (Left err)
-          pure (Right (MkEnvelope env.project env.view env.epoch env.revision env.snapshot env.coverage ActSnapshotCheck (env.payload, checked.stats)))
+          map (map (\d => (d, checked.stats))) <$>
+            coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovComplete strDeps diagSet)
         Left errDiag => do
           let diagSet = SortedSet.singleton errDiag
               incDeps = foldl (\acc, (m, _) => SortedMap.insert m (ResGraphIncomplete [] errDiag.message) acc) vw0.depFacts proj.rootModules
-          Right env <- coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovExpandedIncompleteGraph incDeps diagSet)
-            | Left err => pure (Left err)
-          pure (Right (MkEnvelope env.project env.view env.epoch env.revision env.snapshot env.coverage ActSnapshotCheck (env.payload, emptyCheckStats)))
+          map (map (\d => (d, emptyCheckStats))) <$>
+            coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovExpandedIncompleteGraph incDeps diagSet)
   where
     internModName : {auto c : Ref Ctxt Defs} -> String -> Core ModuleIdent
     internModName nm = do
@@ -922,13 +915,13 @@ awaitRevision svc@(MkResidentService ref) vid targetRev = do
   st <- coreLift (readIORef ref)
   Just vw <- pure (SortedMap.lookup vid st.views)
     | Nothing => pure (Left (ErrUnknownView vid))
-  if vw.lastDeliveredRev >= targetRev && vw.revision >= targetRev
-    then do
-      let delta = MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics)
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.lastDeliveredRev vw.snapshotId CovComplete ActAwaitRevision (delta, emptyCheckStats)))
-    else do
-      Right env <- snapshotCheck svc vid Nothing | Left err => pure (Left err)
-      pure (Right ({ action := ActAwaitRevision } env))
+  case vw.delivered of
+    Just (dr, ds, dcov) =>
+      if dr >= targetRev && vw.revision >= targetRev
+        then pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision
+                           (MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics), emptyCheckStats)))
+        else map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
+    Nothing => map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
 
 ||| Exact retained-memory and queue statistics (used to verify zero view leak
 ||| after closing all views, and bounded cache eviction).
@@ -956,18 +949,12 @@ release : HasIO io =>
           (viewId : Bits64) ->
           (ownerToken : Bits64) ->
           io (Either ResidentError (ResidentEnvelope RetainedStats))
-release svc@(MkResidentService ref) vid ownerTok = liftIO $ do
-  st <- readIORef ref
-  Just vw <- pure (SortedMap.lookup vid st.views)
-    | Nothing => pure (Left (ErrUnknownView vid))
-  if vw.ownerToken /= ownerTok
-    then pure (Left (ErrNotViewOwner vid ownerTok))
-    else do
-      let st' = { views $= SortedMap.delete vid
-                , fairOrder $= filter (/= vid) } st
-      writeIORef ref st'
-      stats <- retainedStats svc
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovComplete ActRelease stats))
+release svc vid ownerTok = withOwnedView svc vid ownerTok $ \ref, st, vw => do
+  let st' = { views $= SortedMap.delete vid
+            , fairOrder $= filter (/= vid) } st
+  writeIORef ref st'
+  stats <- retainedStats svc
+  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovComplete ActRelease stats))
 
 ||| Export the authoritative replay log for crash-and-replay verification.
 export
