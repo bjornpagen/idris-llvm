@@ -46,11 +46,6 @@ invert : Packet Bool n -> Packet Bool n
 invert Empty = Empty
 invert (Cons x xs) = Cons (not x) (invert xs)
 
-nested : Packet Bool n -> Packet Bool n -> String
-nested p changed =
-  let row = Cons p (Cons changed (Cons (invert changed) (Cons p Empty)))
-   in concatMap (\xs => "/" ++ bits (forget xs)) (forget row)
-
 export
 trace : List Bool -> Packet Bool n -> String
 trace input p =
@@ -60,4 +55,5 @@ trace input p =
    in bits input ++ "|" ++ show (size p) ++ "|" ++ heads p ++ "|" ++
       view (splitPacket p) ++ "|" ++ bits (map (\i => pick i p) indices) ++ "|" ++
       bits (forget changed) ++ "|" ++ bits (map saved.later indices) ++ "|" ++
-      bits (forget saved.original) ++ "|" ++ bits (forget p) ++ "|" ++ nested p changed
+      bits (forget saved.original) ++ "|" ++ bits (forget p) ++ "|" ++
+      concatMap (\xs => "/" ++ bits (forget xs)) (forget (nested (Packet Bool) invert p changed))

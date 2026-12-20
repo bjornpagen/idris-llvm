@@ -15,3 +15,7 @@ record Snapshot (n : Nat) where
 export
 capture : Packet Bool n -> Snapshot n
 capture xs = Keep xs (\i => pick i xs) (\i => Refl)
+
+export
+nested : (0 f : Nat -> Type) -> (f n -> f n) -> f n -> f n -> Packet (f n) 4
+nested f invert p changed = Cons p (Cons changed (Cons (invert changed) (Cons p Empty)))
