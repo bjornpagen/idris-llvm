@@ -106,7 +106,6 @@ modules =
     Idris.Syntax.Pragmas,
     Idris.Syntax.TTC,
     Idris.Syntax.Traversals,
-    Idris.Syntax.Tree,
     Idris.Version,
     IdrisPaths,
     Libraries.Data.ANameMap,
