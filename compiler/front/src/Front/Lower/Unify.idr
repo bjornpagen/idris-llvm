@@ -176,12 +176,17 @@ peelPiBinders : {0 bs : Scope} -> Nat -> Term bs -> ({0 vs : Scope} -> Nat -> Te
 peelPiBinders d (Bind _ _ (Pi {}) sc) k = peelPiBinders (S d) sc k
 peelPiBinders d tm                    k = k d tm
 
+public export
+stripWrap : {0 vs : Scope} -> Term vs -> Term vs
+stripWrap (As _ _ _ p)          = stripWrap p
+stripWrap (Erased _ (Dotted p)) = stripWrap p
+stripWrap t                     = t
+
 outerIndexRef : {0 ss : Scope} -> Term ss -> Maybe Nat
-outerIndexRef (Local _ _ outIdx _)      = Just outIdx
-outerIndexRef (Ref _ Bound (MN _ outI)) = if outI >= 0 then Just (cast outI) else Nothing
-outerIndexRef (As _ _ _ p)              = outerIndexRef p
-outerIndexRef (Erased _ (Dotted p))     = outerIndexRef p
-outerIndexRef _                         = Nothing
+outerIndexRef tm = case stripWrap tm of
+  Local _ _ outIdx _      => Just outIdx
+  Ref _ Bound (MN _ outI) => if outI >= 0 then Just (cast outI) else Nothing
+  _                       => Nothing
 
 -- Match bare arguments of the same nominal family. Decomposing a type
 -- function here would assume that it was injective.
@@ -236,27 +241,16 @@ collectCtorRefinements ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
 ||| constructor injectivity (e.g. `Found x` and `Found y` yield `(x, y)`).
 public export covering
 injectiveEqualities : {0 ss : Scope} -> Term ss -> Term ss -> List (Nat, Nat)
-injectiveEqualities (As _ _ _ p1) t2 = injectiveEqualities p1 t2
-injectiveEqualities t1 (As _ _ _ p2) = injectiveEqualities t1 p2
-injectiveEqualities (Erased _ (Dotted p1)) t2 = injectiveEqualities p1 t2
-injectiveEqualities t1 (Erased _ (Dotted p2)) = injectiveEqualities t1 p2
-injectiveEqualities (TDelayed _ _ a) (TDelayed _ _ b) = injectiveEqualities a b
-injectiveEqualities t1 t2 =
-  case (outerIndexRef t1, outerIndexRef t2) of
+injectiveEqualities raw1 raw2 = case (stripWrap raw1, stripWrap raw2) of
+  (TDelayed _ _ a, TDelayed _ _ b) => injectiveEqualities a b
+  (t1, t2) => case (outerIndexRef t1, outerIndexRef t2) of
     (Just i1, Just i2) => if i1 == i2 then [] else [(i1, i2), (i2, i1)]
-    _ =>
-      let (h1, as1) = unwindApp t1
-          (h2, as2) = unwindApp t2
-      in case (h1, h2) of
-           (Ref _ (DataCon tag1 _) n1, Ref _ (DataCon tag2 _) n2) =>
-             if tag1 == tag2 && n1 == n2 && length as1 == length as2
-               then concat (zipWith injectiveEqualities as1 as2)
-               else []
-           (Ref _ (TyCon _) n1, Ref _ (TyCon _) n2) =>
-             if n1 == n2 && length as1 == length as2
-               then concat (zipWith injectiveEqualities as1 as2)
-               else []
-           _ => []
+    _ => case (unwindApp t1, unwindApp t2) of
+      ((Ref _ (DataCon tag1 _) n1, as1), (Ref _ (DataCon tag2 _) n2, as2)) =>
+        if tag1 == tag2 && n1 == n2 && length as1 == length as2 then concat (zipWith injectiveEqualities as1 as2) else []
+      ((Ref _ (TyCon _) n1, as1), (Ref _ (TyCon _) n2, as2)) =>
+        if n1 == n2 && length as1 == length as2 then concat (zipWith injectiveEqualities as1 as2) else []
+      _ => []
 
 ||| Match a constructor's return type against a scrutinee type to collect outer
 ||| variable equalities implied by repeated constructor binders (e.g. `Refl`
@@ -264,17 +258,13 @@ injectiveEqualities t1 t2 =
 public export covering
 collectCtorEqualities : ClosedTerm -> Term vars -> List (Nat, Nat)
 collectCtorEqualities ctorTy scrutTy =
-  let binds = peelPiBinders 0 ctorTy (\d, retPat => matchBinds d retPat scrutTy)
-  in pairEqual binds
+  pairEqual (peelPiBinders 0 ctorTy (\d, retPat => matchBinds d retPat scrutTy))
   where
     matchBinds : {0 bs, ss : Scope} -> Nat -> Term bs -> Term ss -> List (Nat, Term ss)
-    matchBinds k (Local _ _ dbIdx _) t2 = maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
-    matchBinds k (App _ f1 a1) (App _ f2 a2) = matchBinds k f1 f2 ++ matchBinds k a1 a2
-    matchBinds k (As _ _ _ p1) t2            = matchBinds k p1 t2
-    matchBinds k t1 (As _ _ _ p2)            = matchBinds k t1 p2
-    matchBinds k (Erased _ (Dotted p1)) t2   = matchBinds k p1 t2
-    matchBinds k t1 (Erased _ (Dotted p2))   = matchBinds k t1 p2
-    matchBinds _ _ _                         = []
+    matchBinds k raw1 raw2 = case (stripWrap raw1, stripWrap raw2) of
+      (Local _ _ dbIdx _, t2) => maybe [] (\bp => [(bp, t2)]) (binderPos k dbIdx)
+      (App _ f1 a1, App _ f2 a2) => matchBinds k f1 f2 ++ matchBinds k a1 a2
+      _ => []
 
     pairEqual : {0 ss : Scope} -> List (Nat, Term ss) -> List (Nat, Nat)
     pairEqual [] = []
@@ -309,10 +299,12 @@ ctorEqWitnesses skipped = go 0 []
 
     eqSides : {0 vs : Scope} -> Term vs -> Maybe (Term vs, Term vs)
     eqSides dom = case unwindApp dom of
-      (Ref _ (TyCon _) tn, [_, _, lhs, rhs]) => if isEqName tn then Just (lhs, rhs) else Nothing
-      (Ref _ (TyCon _) tn, [_, lhs, rhs])    => if isEqName tn then Just (lhs, rhs) else Nothing
-      (Ref _ Func tn,      [_, _, lhs, rhs]) => if isEqName tn then Just (lhs, rhs) else Nothing
-      (Ref _ Func tn,      [_, lhs, rhs])    => if isEqName tn then Just (lhs, rhs) else Nothing
+      (Ref _ nt tn, args) => case (nt, isEqName tn, args) of
+        (TyCon _, True, [_, _, lhs, rhs]) => Just (lhs, rhs)
+        (TyCon _, True, [_, lhs, rhs])    => Just (lhs, rhs)
+        (Func,    True, [_, _, lhs, rhs]) => Just (lhs, rhs)
+        (Func,    True, [_, lhs, rhs])    => Just (lhs, rhs)
+        _ => Nothing
       _ => Nothing
 
     go : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> List (ClosedTerm, ClosedTerm)
@@ -388,40 +380,31 @@ binderParamMap relPos tyArgs = peel 0
     matchPat : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     matchList : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
 
-    matchPat depth (As _ _ _ p) val acc = matchPat depth p val acc
-    matchPat depth pat (As _ _ _ v) acc = matchPat depth pat v acc
-    matchPat depth (Erased _ (Dotted p)) val acc = matchPat depth p val acc
-    matchPat depth pat (Erased _ (Dotted v)) acc = matchPat depth pat v acc
-    -- The same binder may occur again under a masked index.
-    matchPat _ _ (Erased _ _) acc = Just acc
-    matchPat depth (Local _ _ dbIdx _) val acc =
-      maybe (Just acc) (\bp => Just (insert (cast bp) val acc)) (binderPos depth dbIdx)
-    matchPat depth (TDelayed _ r a) (TDelayed _ s b) acc =
-      if r == s then matchPat depth a b acc
-      else if compatible r s then Just acc else Nothing
-    matchPat depth pat val acc =
-      let (ph, pArgs) = unwindApp pat
-          (vh, vArgs) = unwindApp val
-      in case (ph, vh) of
-           (Ref _ (DataCon ptag _) _, Ref _ (DataCon vtag _) _) =>
-             if ptag == vtag && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
-           (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
-             if pn == vn && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
-           (PrimVal _ c1, PrimVal _ c2) =>
-             if c1 == c2 then Just acc else Nothing
-           (Ref _ (TyCon _) _, PrimVal _ _) => Nothing
-           (PrimVal _ _, Ref _ (TyCon _) _) => Nothing
-           (Ref _ (TyCon _) _, Ref _ (DataCon _ _) _) => Nothing
-           (Ref _ (DataCon _ _) _, Ref _ (TyCon _) _) => Nothing
-           (Ref _ (TyCon _) _, Bind _ _ (Pi {}) _) => Nothing
-           (Bind _ _ (Pi {}) _, Ref _ (TyCon _) _) => Nothing
-           (Ref _ (TyCon _) _, TDelayed {}) => Nothing
-           (TDelayed {}, Ref _ (TyCon _) _) => Nothing
-           (PrimVal _ _, Ref _ (DataCon _ _) _) => Nothing
-           (Ref _ (DataCon _ _) _, PrimVal _ _) => Nothing
-           (PrimVal _ _, Bind _ _ (Pi {}) _) => Nothing
-           (Bind _ _ (Pi {}) _, PrimVal _ _) => Nothing
-           _ => Just acc
+    matchPat depth rawPat rawVal acc = case (stripWrap rawPat, stripWrap rawVal) of
+      -- The same binder may occur again under a masked index.
+      (_, Erased _ _) => Just acc
+      (Local _ _ dbIdx _, val) => maybe (Just acc) (\bp => Just (insert (cast bp) val acc)) (binderPos depth dbIdx)
+      (TDelayed _ r a, TDelayed _ s b) => if r == s then matchPat depth a b acc else if compatible r s then Just acc else Nothing
+      (pat, val) => case (unwindApp pat, unwindApp val) of
+        ((Ref _ (DataCon ptag _) _, pArgs), (Ref _ (DataCon vtag _) _, vArgs)) =>
+          if ptag == vtag && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
+        ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
+          if pn == vn && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
+        ((PrimVal _ c1, _), (PrimVal _ c2, _)) => if c1 == c2 then Just acc else Nothing
+        ((ph, _), (vh, _)) => if headConflict ph vh then Nothing else Just acc
+      where
+        headKind : {0 ws : Scope} -> Term ws -> Maybe Nat
+        headKind (Ref _ (TyCon _) _)     = Just 0
+        headKind (Ref _ (DataCon _ _) _) = Just 1
+        headKind (PrimVal _ _)           = Just 2
+        headKind (Bind _ _ (Pi {}) _)    = Just 3
+        headKind (TDelayed {})           = Just 4
+        headKind _                       = Nothing
+
+        headConflict : {0 ws1, ws2 : Scope} -> Term ws1 -> Term ws2 -> Bool
+        headConflict a b = case (headKind a, headKind b) of
+          (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
+          _ => False
 
     matchList _ [] [] acc = Just acc
     matchList depth (p :: ps) (v :: vs) acc = matchPat depth p v acc >>= matchList depth ps vs

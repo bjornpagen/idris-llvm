@@ -203,7 +203,48 @@ lowerExternalHook cb fc (HookStrNat sh) fullN args lenv expTy b0 =
   let ar = strNatArity sh in
   if length args < ar then lowerPartialApp cb fc Func fullN ar args lenv expTy b0
   else lowerStrNatHook cb fc sh args lenv expTy b0
-lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
+lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 =
+  let coerceBig : CrashCause -> Maybe Integer -> UOpId -> FnBuilder -> Core (Either FrontErr (UOpId, FnBuilder))
+      coerceBig cause mBnd u b1 =
+        if expTy == TBig then ok (u, b1)
+        else bindL (emitFinCoerce {cause} fc True mBnd u TBig expTy b1) $ \case
+          Just res => ok res
+          Nothing  => ok (u, b1)
+      constFin : Bool -> Integer -> Maybe ConstVal
+      constFin reqZ k = case expTy of
+        TUnit           => if not reqZ || k == 0 then Just CUnit else Nothing
+        TFin b          => if k < cast b then Just (CFin b (cast k)) else Nothing
+        TInt w Unsigned => if maybe False (k <) (finBoundOfTy (TInt w Unsigned)) then Just (CBits w Unsigned k) else Nothing
+        _               => Nothing
+      lowerMaybeFin : String -> Term vars -> Term vars -> Bool -> Core (Either FrontErr (UOpId, FnBuilder))
+      lowerMaybeFin label nTm xTm isStrengthen =
+        let bad = failE (refuse RefPrimitive fc (label ++ " expects Maybe (Fin n)") "check return type") in
+        case expTy of
+          TSum maySid => bindL (lookupSumInfo maySid) $ \case
+            Just (MkSumInfo _ _ [cN, cJ] False) => case (cN.fieldTys, cJ.fieldTys) of
+              ([], [dstFinTy]) => do
+                mBnd <- closedNatBound (substStaticEnv lenv nTm)
+                inertN <- inertValue lenv nTm
+                let call = \srcTy, callArgs, bEnd =>
+                      bindL (ensureFinStrengthenFn fc maySid srcTy dstFinTy mBnd) $ \info => pure (emitCall (fcToLoc fc) info callArgs bEnd)
+                case (isStrengthen, mBnd) of
+                  (False, Just _) =>
+                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
+                    bindL (if inertN then ok b1 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b1) $ call TBig [xU]
+                  (False, Nothing) =>
+                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
+                    bindL (cb.cbLowerExpr fc lenv nTm TBig b1) $ \(nU, b2) => call TBig [nU, xU] b2
+                  (True, Just bnd) =>
+                    let srcTy = finTyForBound (bnd + 1) in
+                    bindL (if inertN then ok b0 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b0) $ \b1 =>
+                    bindL (cb.cbLowerExpr fc lenv xTm srcTy b1) $ \(xU, b2) => call srcTy [xU] b2
+                  (True, Nothing) =>
+                    bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
+                    bindL (cb.cbLowerExpr fc lenv xTm TBig b1) $ \(xU, b2) => call TBig [nU, xU] b2
+              _ => bad
+            _ => bad
+          _ => bad
+  in case fh of
   FinToBig => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
     else case args of
       (_ :: xTm :: _) =>
@@ -218,26 +259,9 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
     else case args of
       (nTm :: _) => do
         inertN <- inertValue lenv nTm
-        let nCl = substStaticEnv lenv nTm
-            lowerLastBig : Core (Either FrontErr (UOpId, FnBuilder))
-            lowerLastBig =
-              bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(u, b1) =>
-                if expTy == TBig
-                  then ok (u, b1)
-                  else bindL (emitFinCoerce fc True Nothing u TBig expTy b1) $ \case
-                    Just res => ok res
-                    Nothing  => ok (u, b1)
-        case (inertN, expTy, evalClosedNat nCl) of
-          (True, TUnit, Just _) => ok (emitConst CUnit b0)
-          (True, TFin b, Just k) =>
-            if k < cast b
-              then ok (emitConst (CFin b (cast k)) b0)
-              else lowerLastBig
-          (True, TInt w Unsigned, Just k) =>
-            if maybe False (k <) (finBoundOfTy (TInt w Unsigned))
-              then ok (emitConst (CBits w Unsigned k) b0)
-              else lowerLastBig
-          _ => lowerLastBig
+        case (inertN, evalClosedNat (substStaticEnv lenv nTm) >>= constFin False) of
+          (True, Just cv) => ok (emitConst cv b0)
+          _ => bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(u, b1) => coerceBig CrashPremiseFalse Nothing u b1
       _ => failE (refuse RefPrimitive fc "Data.Fin.last missing Nat argument" "check arguments")
   FinShift => if length args < 3 then lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
     else case args of
@@ -245,93 +269,32 @@ lowerExternalHook cb fc (HookFin fh) fullN args lenv expTy b0 = case fh of
              bindL (cb.cbLowerExpr fc lenv mTm TBig b0) $ \(mU, b1) =>
              bindL (cb.cbLowerExpr fc lenv fTm TBig b1) $ \(fU, b2) =>
              bindL (pure (emitBuiltin (fcToLoc fc) SymBigAdd [mU, fU] b2)) $ \(sumU, b3) =>
-               if expTy == TBig
-                 then ok (sumU, b3)
-                 else bindL (emitFinCoerce fc True Nothing sumU TBig expTy b3) $ \case
-                   Just res => ok res
-                   Nothing  => ok (sumU, b3)
+               coerceBig CrashPremiseFalse Nothing sumU b3
            _ => failE (refuse RefPrimitive fc "Data.Fin.shift expects Nat and Fin" "check arguments")
   FinFromNat => if length args < 3 then lowerPartialApp cb fc Func fullN 3 args lenv expTy b0
     else case args of
       (xTm :: nTm :: prf :: _) => do
         st <- get LSt
-        let isUser = isUserFC st.userMods fc
-        trusted <- if not isUser then pure True else isProofTermTrusted (substStaticEnv lenv prf)
+        trusted <- if not (isUserFC st.userMods fc) then pure True else isProofTermTrusted (substStaticEnv lenv prf)
         bound <- closedNatBound (substStaticEnv lenv nTm)
         inertX <- inertValue lenv xTm
-        let xCl = substStaticEnv lenv xTm
-            lowerFromBig : Bool -> Core (Either FrontErr (UOpId, FnBuilder))
+        let lowerFromBig : Bool -> Core (Either FrontErr (UOpId, FnBuilder))
             lowerFromBig markCoord =
               bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(u, b1) =>
-                let b2 = if markCoord then remember (Coordinate (fcToLoc fc) bound) u b1 else b1 in
-                if expTy == TBig
-                  then ok (u, b2)
-                  else let cause = if markCoord && isJust bound then CrashIndexOutOfBounds else CrashPremiseFalse in
-                       bindL (emitFinCoerce {cause} fc True bound u TBig expTy b2) $ \case
-                         Just res => ok res
-                         Nothing  => ok (u, b2)
+                let b2 = if markCoord then remember (Coordinate (fcToLoc fc) bound) u b1 else b1
+                    cause = if markCoord && isJust bound then CrashIndexOutOfBounds else CrashPremiseFalse
+                in coerceBig cause bound u b2
         if trusted && inertX
-          then case (expTy, evalClosedNat xCl) of
-            (TUnit, Just 0) => ok (emitConst CUnit b0)
-            (TFin b, Just k) =>
-              if k < cast b
-                then ok (emitConst (CFin b (cast k)) b0)
-                else lowerFromBig False
-            (TInt w Unsigned, Just k) =>
-              if maybe False (k <) (finBoundOfTy (TInt w Unsigned))
-                then ok (emitConst (CBits w Unsigned k) b0)
-                else lowerFromBig False
-            _ => lowerFromBig False
+          then maybe (lowerFromBig False) (ok . flip emitConst b0) (evalClosedNat (substStaticEnv lenv xTm) >>= constFin True)
           else lowerFromBig (not trusted)
       _ => failE (refuse RefPrimitive fc (show fullN ++ " missing Nat argument") "check arguments")
   FinNatToFin => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-    else case (args, expTy) of
-      ([xTm, nTm], TSum maySid) =>
-        bindL (lookupSumInfo maySid) $ \case
-          Just sinfo => case (sinfo.isUnion, sinfo.ctors) of
-            (False, [cNothing, cJust]) => case (cNothing.fieldTys, cJust.fieldTys) of
-              ([], [finTy]) => do
-                mBnd <- closedNatBound (substStaticEnv lenv nTm)
-                inertN <- inertValue lenv nTm
-                case mBnd of
-                  Just bnd =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
-                    bindL (if inertN then ok b1 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b1) $ \b2 =>
-                    bindL (ensureNatToFinFn fc maySid finTy (Just bnd)) $ \info =>
-                      pure (emitCall (fcToLoc fc) info [xU] b2)
-                  Nothing =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b0) $ \(xU, b1) =>
-                    bindL (cb.cbLowerExpr fc lenv nTm TBig b1) $ \(nU, b2) =>
-                    bindL (ensureNatToFinFn fc maySid finTy Nothing) $ \info =>
-                      pure (emitCall (fcToLoc fc) info [xU, nU] b2)
-              _ => failE (refuse RefPrimitive fc "Data.Fin.natToFin expects Maybe (Fin n)" "check return type")
-            _ => failE (refuse RefPrimitive fc "Data.Fin.natToFin expects Maybe (Fin n)" "check return type")
-          Nothing => failE (refuse RefPrimitive fc "Data.Fin.natToFin missing Maybe layout" "check return type")
+    else case args of
+      [xTm, nTm] => lowerMaybeFin "Data.Fin.natToFin" nTm xTm False
       _ => failE (refuse RefPrimitive fc "Data.Fin.natToFin expects Nat and bound" "check arguments")
   FinStrengthen => if length args < 2 then lowerPartialApp cb fc Func fullN 2 args lenv expTy b0
-    else case (args, expTy) of
-      ([nTm, xTm], TSum maySid) =>
-        bindL (lookupSumInfo maySid) $ \case
-          Just sinfo => case (sinfo.isUnion, sinfo.ctors) of
-            (False, [cNothing, cJust]) => case (cNothing.fieldTys, cJust.fieldTys) of
-              ([], [dstFinTy]) => do
-                mBnd <- closedNatBound (substStaticEnv lenv nTm)
-                inertN <- inertValue lenv nTm
-                case mBnd of
-                  Just bnd =>
-                    let srcTy = finTyForBound (bnd + 1) in
-                    bindL (if inertN then ok b0 else map snd <$> cb.cbLowerExpr fc lenv nTm TBig b0) $ \b1 =>
-                    bindL (cb.cbLowerExpr fc lenv xTm srcTy b1) $ \(xU, b2) =>
-                    bindL (ensureFinStrengthenFn fc maySid srcTy dstFinTy (Just bnd)) $ \info =>
-                      pure (emitCall (fcToLoc fc) info [xU] b2)
-                  Nothing =>
-                    bindL (cb.cbLowerExpr fc lenv nTm TBig b0) $ \(nU, b1) =>
-                    bindL (cb.cbLowerExpr fc lenv xTm TBig b1) $ \(xU, b2) =>
-                    bindL (ensureFinStrengthenFn fc maySid TBig dstFinTy Nothing) $ \info =>
-                      pure (emitCall (fcToLoc fc) info [nU, xU] b2)
-              _ => failE (refuse RefPrimitive fc "Data.Fin.strengthen expects Maybe (Fin n)" "check return type")
-            _ => failE (refuse RefPrimitive fc "Data.Fin.strengthen expects Maybe (Fin n)" "check return type")
-          Nothing => failE (refuse RefPrimitive fc "Data.Fin.strengthen missing Maybe layout" "check return type")
+    else case args of
+      [nTm, xTm] => lowerMaybeFin "Data.Fin.strengthen" nTm xTm True
       _ => failE (refuse RefPrimitive fc "Data.Fin.strengthen expects bound and Fin" "check arguments")
 lowerExternalHook _ fc _ fullN _ _ _ _ =
   failE (refuse RefPrimitive fc (show fullN ++ " received unexpected arity") "check primitive arguments")

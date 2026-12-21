@@ -34,6 +34,7 @@ modules
   , Front.Lower.Refine
   , Front.Lower.Case
   , Front.Lower.Audit
+  , Front.Representation.Sequence
   , Front.Lower.Call
   , Front.Lower.Expr
   , Front.Lower.Tail

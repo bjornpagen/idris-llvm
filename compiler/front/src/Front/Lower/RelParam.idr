@@ -250,39 +250,33 @@ mutual
   natSetUpTo Z = NatSet.empty
   natSetUpTo (S k) = NatSet.insert k (natSetUpTo k)
 
+  addFreeBinders : {0 ws : Scope} -> Nat -> Term ws -> NatSet -> NatSet
+  addFreeBinders k tm acc =
+    foldl (\s, db => maybe s (\bp => NatSet.insert bp s) (binderPos k db)) acc (freeIndicesTerm 0 tm)
+
   retBoundPositions : {0 vs : Scope} -> Nat -> Term vs -> NatSet
   retBoundPositions d (Bind _ _ (Pi {}) sc) = retBoundPositions (S d) sc
-  retBoundPositions d ret =
-    foldl (\s, db => maybe s (\bp => NatSet.insert bp s) (binderPos d db)) NatSet.empty (freeIndicesTerm 0 ret)
+  retBoundPositions d ret = addFreeBinders d ret NatSet.empty
 
   tyFnBoundPositions : {auto c : Ref Ctxt Defs} -> {0 vs : Scope} -> Nat -> Term vs -> Core NatSet
   tyFnBoundPositions d (Bind _ _ (Pi {}) sc) = tyFnBoundPositions (S d) sc
   tyFnBoundPositions d ret = collect d ret NatSet.empty
     where
-      addFree : {0 ws : Scope} -> Nat -> Term ws -> NatSet -> NatSet
-      addFree k tm acc =
-        foldl (\s, db => maybe s (\bp => NatSet.insert bp s) (binderPos k db)) acc (freeIndicesTerm 0 tm)
-
       collect : {0 ws : Scope} -> Nat -> Term ws -> NatSet -> Core NatSet
       collectAll : {0 ws : Scope} -> Nat -> List (Term ws) -> NatSet -> Core NatSet
 
       collectAll _ [] acc = pure acc
       collectAll k (a :: as) acc = collect k a acc >>= collectAll k as
 
-      collect k (As _ _ _ p) acc = collect k p acc
-      collect k (Erased _ (Dotted p)) acc = collect k p acc
-      collect k tm@(App {}) acc = case unwindApp tm of
-        (Ref _ Func fn, args) => do
-          fullN <- toFullNames fn
-          defs <- get Ctxt
-          isTyFn <- case !(lookupCtxtExact fullN defs.gamma) of
-                      Just gd => returnsType gd.type
-                      Nothing => pure False
-          if isTyFn
-            then pure (foldl (\s, a => addFree k a s) acc args)
-            else collectAll k args acc
-        (_, args) => collectAll k args acc
-      collect _ _ acc = pure acc
+      collect k raw acc = case stripWrap raw of
+        tm@(App {}) => case unwindApp tm of
+          (Ref _ Func fn, args) => do
+            fullN <- toFullNames fn
+            defs <- get Ctxt
+            isTyFn <- maybe (pure False) (returnsType . (.type)) !(lookupCtxtExact fullN defs.gamma)
+            if isTyFn then pure (foldl (\s, a => addFreeBinders k a s) acc args) else collectAll k args acc
+          (_, args) => collectAll k args acc
+        _ => pure acc
 
   keyWeight : TypeArguments -> Nat
   keyWeight = foldl (\acc, ks => acc + length ks) 0
@@ -383,11 +377,7 @@ mutual
     scanCtorsRel query instArgs cns acc''
     where
       isDataConArg : Term vs -> Bool
-      isDataConArg (As _ _ _ p) = isDataConArg p
-      isDataConArg (Erased _ (Dotted p)) = isDataConArg p
-      isDataConArg tm = case fst (unwindApp tm) of
-        Ref _ (DataCon _ _) _ => True
-        _ => False
+      isDataConArg tm = case fst (unwindApp (stripWrap tm)) of Ref _ (DataCon _ _) _ => True; _ => False
 
       peelCtorRet : {0 vs : Scope} -> Nat -> Term vs -> (List (Nat, Maybe Nat, List Nat, Bool), List (Nat, Nat))
       peelCtorRet d (Bind _ _ (Pi _ rig _ dom) sc) =
@@ -603,13 +593,8 @@ mutual
         where
           goAlts : List (CaseAlt' t vs) -> Maybe LeafSig -> Bool -> Core (Maybe (Maybe LeafSig, Bool))
           goAlts [] mSig anyR = pure (Just (mSig, anyR))
-          goAlts (alt :: rs) mSig anyR = do
-            res <- case alt of
-                     ConCase _ _ cargs sc => walkCaseLeaves leaf callArgs pmLen (d + length cargs) sc
-                     DelayCase _ _ sc     => walkCaseLeaves leaf callArgs pmLen (S (S d)) sc
-                     ConstCase _ sc       => walkCaseLeaves leaf callArgs pmLen d sc
-                     DefaultCase sc       => walkCaseLeaves leaf callArgs pmLen d sc
-            case res of
+          goAlts (alt :: rs) mSig anyR =
+            withAltTree d alt (\d', sc => walkCaseLeaves leaf callArgs pmLen d' sc) >>= \case
               Nothing => pure Nothing
               Just (Nothing, r) => goAlts rs mSig (anyR || r)
               Just (Just sig, r) => case mSig of
@@ -681,21 +666,20 @@ mutual
     where
       goAlts : List (CaseAlt' t vs) -> NatSet -> Core NatSet
       goAlts [] a = pure a
-      goAlts (alt :: rs) a = do
-        a' <- case alt of
-                ConCase _ _ cargs sc => scanFnTreeRel seen isTy pmLen leaf (d + length cargs) sc a
-                DelayCase _ _ sc     => scanFnTreeRel seen isTy pmLen leaf (S (S d)) sc a
-                ConstCase _ sc       => scanFnTreeRel seen isTy pmLen leaf d sc a
-                DefaultCase sc       => scanFnTreeRel seen isTy pmLen leaf d sc a
-        goAlts rs a'
+      goAlts (alt :: rs) a = withAltTree d alt (\d', sc => scanFnTreeRel seen isTy pmLen leaf d' sc a) >>= goAlts rs
   scanFnTreeRel _ _ _ _ _ _ acc = pure acc
 
   checkPair : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
               {auto rb : Ref RelBatch Dependencies} ->
               FinMode -> List Name -> List (Nat, ClosedTerm) -> Nat -> Term vars -> Core Bool -> Core Bool
-  checkPair mode seen hb idx t k = do
-    r1 <- isRelevantInTypeWith mode seen hb idx t
-    if r1 then pure True else k
+  checkPair mode seen hb idx t k = if !(isRelevantInTypeWith mode seen hb idx t) then pure True else k
+
+  withAltTree : {0 t : Scoped} -> {0 vs : Scope} -> Nat -> CaseAlt' t vs ->
+                ({0 ws : Scope} -> Nat -> CaseTree' t ws -> r) -> r
+  withAltTree d (ConCase _ _ cargs sc) k = k (d + length cargs) sc
+  withAltTree d (DelayCase _ _ sc)     k = k (S (S d)) sc
+  withAltTree d (ConstCase _ sc)       k = k d sc
+  withAltTree d (DefaultCase sc)       k = k d sc
 
 runRelBatchFixpoint : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                       {auto rb : Ref RelBatch Dependencies} -> Core ()
@@ -730,29 +714,26 @@ isRelevantInType idx tm = do
   rb <- newRef RelBatch freshBatch
   settle (isRelevantInTypeWith FinSpine [] [] idx tm)
 
+cachedNameMap : {auto ls : Ref LSt LowerState} ->
+                (LowerState -> NameMap a) -> ((NameMap a -> NameMap a) -> LowerState -> LowerState) ->
+                Name -> Core a -> Core a
+cachedNameMap getM updM key compute = do
+  st <- get LSt
+  case NameMap.lookup key (getM st) of
+    Just cached => pure cached
+    Nothing => do res <- compute; update LSt (updM (NameMap.insert key res)); pure res
+
 public export
 fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                      Name -> Core (Maybe (Nat, NatSet))
-fnRelevantParamPos fullN = do
-  st <- get LSt
-  case NameMap.lookup fullN st.fnRelParamMap of
-    Just cached => pure cached
-    Nothing => do
-      defs <- get Ctxt
-      res <- case !(lookupCtxtExact fullN defs.gamma) of
-        Just gd => case gd.definition of
-          PMDef _ pmArgs body => do
-            isTy <- returnsType gd.type
-            if not isTy || isNil pmArgs
-              then pure Nothing
-              else do
-                rb <- newRef RelBatch freshBatch
-                relPos <- settle $ walkTree body (\leaf, tree => scanFnTreeRel [fullN] True (length pmArgs) leaf 0 tree NatSet.empty)
-                pure (Just (length pmArgs, relPos))
-          _ => pure Nothing
-        Nothing => pure Nothing
-      update LSt { fnRelParamMap $= NameMap.insert fullN res }
-      pure res
+fnRelevantParamPos fullN = cachedNameMap (.fnRelParamMap) (\f, s => { fnRelParamMap $= f } s) fullN $ do
+  defs <- get Ctxt
+  Just gd <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+  PMDef _ pmArgs body <- pure gd.definition | _ => pure Nothing
+  if not !(returnsType gd.type) || isNil pmArgs then pure Nothing else do
+    rb <- newRef RelBatch freshBatch
+    relPos <- settle $ walkTree body (\leaf, tree => scanFnTreeRel [fullN] True (length pmArgs) leaf 0 tree NatSet.empty)
+    pure (Just (length pmArgs, relPos))
 
 settleExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                     ClosedTerm -> Core Bool
@@ -765,23 +746,13 @@ settleExistential tm = do
 tyConCanBeExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                         Name -> Core Bool
 tyConCanBeExistential fullN =
-  if isJust (classifyTyConName fullN)
-    then pure False
-    else do
-      st <- get LSt
-      case NameMap.lookup fullN st.mayExistentialMap of
-        Just cached => pure cached
-        Nothing => do
-          defs <- get Ctxt
-          Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
-          TCon ar _ _ fl _ (Just _) _ <- pure tdef.definition | _ => pure False
-          res <- if fl.external
-                   then pure False
-                   else let phs = replicate ar (Erased EmptyFC Placeholder)
-                            app = foldl (App EmptyFC) (Ref EmptyFC (TyCon ar) fullN) phs
-                        in settleExistential app
-          update LSt { mayExistentialMap $= NameMap.insert fullN res }
-          pure res
+  if isJust (classifyTyConName fullN) then pure False
+  else cachedNameMap (.mayExistentialMap) (\f, s => { mayExistentialMap $= f } s) fullN $ do
+    defs <- get Ctxt
+    Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
+    TCon ar _ _ fl _ (Just _) _ <- pure tdef.definition | _ => pure False
+    if fl.external then pure False
+      else settleExistential (foldl (App EmptyFC) (Ref EmptyFC (TyCon ar) fullN) (replicate ar (Erased EmptyFC Placeholder)))
 
 mutual
   hasExistentialTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->

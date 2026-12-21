@@ -26,6 +26,7 @@ import Front.Diag
 import Front.Lower.Env
 import Front.Lower.State
 import Front.Prims.Arith
+import Front.Representation.Sequence
 import Libraries.Data.IntMap
 import UOp.Arena
 import UOp.Bits
@@ -43,13 +44,13 @@ constToSwitchKey (I32 n) = Just (cast n); constToSwitchKey (I64 n) = Just (cast 
 constToSwitchKey (B16 n) = Just (cast n); constToSwitchKey (B32 n) = Just (cast n); constToSwitchKey (B64 n) = Just (cast n)
 constToSwitchKey (Ch c) = Just (cast (ord c)); constToSwitchKey _ = Nothing
 
-||| Project all non-erased fields of a matched constructor arm, keeping
-||| constructor ID, erased positions, and field types tied to `CtorInfo`.
+||| Project all non-erased fields of a matched constructor arm using an explicit
+||| source erased-argument mask (supporting certified sequence representations).
 public export total
-bindConFields : FC -> CtorInfo -> UOpId -> FnBuilder -> Either FrontErr (List LocalVal, FnBuilder)
-bindConFields fc ci scrut b = do
+bindConFieldsWith : FC -> CtorInfo -> List Bool -> UOpId -> FnBuilder -> Either FrontErr (List LocalVal, FnBuilder)
+bindConFieldsWith fc ci erasedMask scrut b = do
   (fields, b1) <- emitFields (fcToLoc fc) ci scrut b
-  Just vals <- pure (go ci.erasedPos fields)
+  Just vals <- pure (go erasedMask fields)
     | Nothing => Left (refuse RefType fc ("constructor " ++ show ci.ctorName ++ " field layout mismatch in sum#" ++ show ci.ctorSum)
                          "report this internal constructor layout mismatch")
   Right (vals, b1)
@@ -214,6 +215,20 @@ equalRefinement pairs ((ri, u, t) :: rs) p@(outIdx, bPos, Z) =
   else equalRefinement pairs rs p
 equalRefinement _ _ _ = Nothing
 
+||| Resolve a source data constructor against a lowered `SumInfo`, mapping
+||| certified sequence constructors onto their verified `List` carrier constructors.
+public export
+resolveSumCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                 FC -> SumInfo -> Name -> Core (Either FrontErr (Maybe (CtorInfo, Name, List Bool)))
+resolveSumCtor fc sinfo fullC = case find (\ci => ci.ctorName == fullC) sinfo.ctors of
+  Just ci => ok (Just (ci, ci.ctorName, ci.erasedPos))
+  Nothing => case !(lookupSequenceCtor fullC) of
+    Left rej => failE (refuseSequenceRep fc rej)
+    Right (Just (rep, role)) =>
+      let (cName, _, srcEr) = sequenceCtorSpec rep role in
+      ok (map (\ci => (ci, fullC, srcEr)) (find (\ci => ci.ctorName == cName) sinfo.ctors))
+    Right Nothing => ok Nothing
+
 -- A type index can identify a constructor on a different runtime
 -- value from the one just matched. Establish the layout on the cell
 -- actually projected, including closed type-family results.
@@ -338,16 +353,16 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
                 fullCn <- toFullNames cn
                 st <- get LSt
                 let Just sinfo = lookup (cast sid) st.sumInfos | Nothing => ok (rest, b1)
-                case find (\ci => ci.ctorName == fullCn) sinfo.ctors of
-                  Just ci =>
-                    let trimE    = drop (minus (length ci.erasedPos) nCArgs) ci.erasedPos
+                bindL (resolveSumCtor fc sinfo fullCn) $ \case
+                  Nothing => ok (rest, b1)
+                  Just (ci, _, erasedMask) =>
+                    let trimE    = drop (minus (length erasedMask) nCArgs) erasedMask
                         rtBefore = length (filter not (take argIdx trimE))
                     in case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
                          (Just False, Just fTy) =>
                            bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) =>
                              ok ((outIdx, fUid, fTy) :: rest, b2)
                          _ => ok (rest, b1)
-                  Nothing => ok (rest, b1)
               Just (u, TBig) => do
                 fullCn <- toFullNames cn
                 case knownRoot (dropAllNS fullCn) of

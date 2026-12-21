@@ -51,10 +51,6 @@ record UnsupportedDiag where
 public export
 data FrontErr = ErrDiag UnsupportedDiag | ErrUsage String | ErrIO String
 
-public export
-exitCodeUnsupported : Int
-exitCodeUnsupported = 3
-
 originFileName : OriginDesc -> String
 originFileName (PhysicalIdrSrc mi) = ModuleIdent.toPath mi ++ ".idr"
 originFileName (PhysicalPkgSrc fn) = fn

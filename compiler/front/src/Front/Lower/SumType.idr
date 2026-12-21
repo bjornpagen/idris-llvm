@@ -28,8 +28,10 @@ import Front.Lower.Env
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.Types
+import Front.Lower.Unify
 import Front.Prims.Hooks
 import Front.Prims.Types
+import Front.Representation.Sequence
 import Libraries.Data.IntMap
 import Data.SortedMap
 import Libraries.Data.NameMap
@@ -237,30 +239,23 @@ closedPatArg tm =
 
 mutual
   leafMatchesVal : ClosedTerm -> ClosedTerm -> Bool
-  leafMatchesVal (As _ _ _ p) v = leafMatchesVal p v
-  leafMatchesVal p (As _ _ _ v) = leafMatchesVal p v
-  leafMatchesVal (Erased _ (Dotted p)) v = leafMatchesVal p v
-  leafMatchesVal p (Erased _ (Dotted v)) = leafMatchesVal p v
-  leafMatchesVal (Erased _ _) _ = True
-  leafMatchesVal _ (Erased _ _) = True
-  leafMatchesVal (PrimVal _ c1) (PrimVal _ c2) = c1 == c2
-  leafMatchesVal (PrimVal _ _) (Ref _ (TyCon _) _) = False
-  leafMatchesVal (Ref _ (TyCon _) _) (PrimVal _ _) = False
-  leafMatchesVal (TDelayed _ r1 a) (TDelayed _ r2 b) =
-    if r1 == r2 then leafMatchesVal a b else compatible r1 r2
-  leafMatchesVal pat val =
-    let (ph, pArgs) = unwindApp pat
-        (vh, vArgs) = unwindApp val
-    in case (ph, vh) of
-         (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
-           pn == vn && length pArgs == length vArgs && listMatches pArgs vArgs
-         (Ref _ (DataCon ptag _) _, Ref _ (DataCon vtag _) _) =>
-           ptag == vtag && length pArgs == length vArgs && listMatches pArgs vArgs
-         (Ref _ (TyCon _) _, Ref _ (DataCon _ _) _) => False
-         (Ref _ (DataCon _ _) _, Ref _ (TyCon _) _) => False
-         (Ref _ (TyCon _) _, Bind _ _ (Pi {}) _) => False
-         (Bind _ _ (Pi {}) _, Ref _ (TyCon _) _) => False
-         _ => True
+  leafMatchesVal rawP rawV = case (stripWrap rawP, stripWrap rawV) of
+    (Erased _ _, _) => True
+    (_, Erased _ _) => True
+    (PrimVal _ c1, PrimVal _ c2) => c1 == c2
+    (PrimVal _ _, Ref _ (TyCon _) _) => False
+    (Ref _ (TyCon _) _, PrimVal _ _) => False
+    (TDelayed _ r1 a, TDelayed _ r2 b) => if r1 == r2 then leafMatchesVal a b else compatible r1 r2
+    (pat, val) => case (unwindApp pat, unwindApp val) of
+      ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
+        pn == vn && length pArgs == length vArgs && listMatches pArgs vArgs
+      ((Ref _ (DataCon ptag _) _, pArgs), (Ref _ (DataCon vtag _) _, vArgs)) =>
+        ptag == vtag && length pArgs == length vArgs && listMatches pArgs vArgs
+      ((Ref _ (TyCon _) _, _), (Ref _ (DataCon _ _) _, _)) => False
+      ((Ref _ (DataCon _ _) _, _), (Ref _ (TyCon _) _, _)) => False
+      ((Ref _ (TyCon _) _, _), (Bind _ _ (Pi {}) _, _)) => False
+      ((Bind _ _ (Pi {}) _, _), (Ref _ (TyCon _) _, _)) => False
+      _ => True
 
   listMatches : List ClosedTerm -> List ClosedTerm -> Bool
   listMatches [] [] = True
@@ -273,46 +268,34 @@ tyFnPatternsMatch fc paramPos tyArgs = peel
     checkOne : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
     checkList : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
 
-    checkOne (As _ _ _ p) val = checkOne p val
-    checkOne pat (As _ _ _ v) = checkOne pat v
-    checkOne (Erased _ (Dotted p)) val = checkOne p val
-    checkOne pat (Erased _ (Dotted v)) = checkOne pat v
-    checkOne _ (Erased _ _) = pure True
-    checkOne pat val = do
-      val' <- normaliseHead val
-      let (ph, pArgs) = unwindApp pat
-          (vh, vArgs) = unwindApp val'
-      case ph of
-        Ref _ Func fn => do
-          fullN <- toFullNames fn
-          defs <- get Ctxt
-          Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure True
-          case gdef.definition of
-            PMDef _ pmArgs body =>
-              if length pArgs < length pmArgs then pure True
-              else do
-                let cArgs = map closedPatArg pArgs
-                    (pAs, extra) = splitAt (length pmArgs) cArgs
-                    toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
-                Just env0 <- pure (prependLocalsExact pmArgs (map toVal pAs) LNil) | Nothing => pure True
-                let initEnv : LocalEnv pmArgs = replace {p = LocalEnv} (appendNilRightNeutral pmArgs) env0
-                leaves <- walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree)
-                leavesFull <- traverse (\t => normaliseHead t >>= toFullNames) leaves
-                if isNil leavesFull || any (mentionsFnName fullN) leavesFull
-                  then pure True
-                  else pure (any (\lf => leafMatchesVal lf val') leavesFull)
+    checkOne rawP rawV = case (stripWrap rawP, stripWrap rawV) of
+      (_, Erased _ _) => pure True
+      (pat, val) => do
+        val' <- normaliseHead val
+        let (ph, pArgs) = unwindApp pat
+            (vh, vArgs) = unwindApp val'
+        case ph of
+          Ref _ Func fn => do
+            fullN <- toFullNames fn; defs <- get Ctxt
+            Just gdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure True
+            case gdef.definition of
+              PMDef _ pmArgs body =>
+                if length pArgs < length pmArgs then pure True else do
+                  let (pAs, extra) = splitAt (length pmArgs) (map closedPatArg pArgs)
+                      toVal = \a => case a of Erased _ _ => VErased; _ => VStatic a
+                  Just env0 <- pure (prependLocalsExact pmArgs (map toVal pAs) LNil) | Nothing => pure True
+                  let initEnv : LocalEnv pmArgs = replace {p = LocalEnv} (appendNilRightNeutral pmArgs) env0
+                  leaves <- walkTree body (\leaf, tree => collectTyFnLeaves fc leaf initEnv extra tree)
+                  leavesFull <- traverse (\t => normaliseHead t >>= toFullNames) leaves
+                  pure (isNil leavesFull || any (mentionsFnName fullN) leavesFull || any (\lf => leafMatchesVal lf val') leavesFull)
+              _ => pure True
+          Ref _ (TyCon _) pn => case vh of
+            Ref _ (TyCon _) vn => if pn == vn && length pArgs == length vArgs then checkList pArgs vArgs else pure False
             _ => pure True
-        Ref _ (TyCon _) pn =>
-          case vh of
-            Ref _ (TyCon _) vn =>
-              if pn == vn && length pArgs == length vArgs then checkList pArgs vArgs else pure False
+          Ref _ (DataCon ptag _) _ => case vh of
+            Ref _ (DataCon vtag _) _ => if ptag == vtag && length pArgs == length vArgs then checkList pArgs vArgs else pure False
             _ => pure True
-        Ref _ (DataCon ptag _) _ =>
-          case vh of
-            Ref _ (DataCon vtag _) _ =>
-              if ptag == vtag && length pArgs == length vArgs then checkList pArgs vArgs else pure False
-            _ => pure True
-        _ => pure True
+          _ => pure True
 
     checkList [] [] = pure True
     checkList (p :: ps) (v :: vs) = do
@@ -333,58 +316,57 @@ tyFnPatternsMatch fc paramPos tyArgs = peel
 
     peel : {0 vs : Scope} -> Term vs -> Core Bool
     peel (Bind _ _ (Pi {}) sc) = peel sc
-    peel (As _ _ _ p) = peel p
-    peel (Erased _ (Dotted p)) = peel p
-    peel tm = goArgs 0 (snd (unwindApp tm))
+    peel tm                    = goArgs 0 (snd (unwindApp (stripWrap tm)))
 
-binderPosAt : Nat -> Nat -> Maybe Nat
-binderPosAt depth dbIdx = if dbIdx < depth then Just (minus (minus depth 1) dbIdx) else Nothing
+normHeadIn : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core (Term vs)
+normHeadIn env raw = case getFn raw of
+  Ref _ Func _ => normaliseIn env raw
+  Meta {}      => normaliseIn env raw
+  _            => toFullNames raw
+
+cachedLookup : {auto ls : Ref LSt LowerState} ->
+               (LowerState -> NameMap a) ->
+               ((NameMap a -> NameMap a) -> LowerState -> LowerState) ->
+               Name -> Core a -> Core a
+cachedLookup getMap updMap key compute = do
+  st <- get LSt
+  case NameMap.lookup key (getMap st) of
+    Just cached => pure cached
+    Nothing => do
+      res <- compute
+      update LSt (updMap (NameMap.insert key res))
+      pure res
+
+isUnitHead : {auto c : Ref Ctxt Defs} -> Term vs -> Core Bool
+isUnitHead (PrimVal _ (PrT WorldType)) = pure True
+isUnitHead ty = case unwindApp ty of
+  (Ref _ (TyCon _) tn, []) => pure (classifyTyConName !(toFullNames tn) == Just STUnit)
+  _ => pure False
 
 public export
 isUnitTokenType : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core Bool
-isUnitTokenType raw = do
-  ty <- normaliseHead raw
-  case ty of
-    PrimVal _ (PrT WorldType) => pure True
-    _ => case unwindApp ty of
-      (Ref _ (TyCon _) tn, []) => pure (classifyTyConName !(toFullNames tn) == Just STUnit)
-      _ => pure False
+isUnitTokenType raw = normaliseHead raw >>= isUnitHead
 
 isUnitTokenTerm : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Env Term vs -> Term vs -> Core Bool
-isUnitTokenTerm env raw = do
-  ty <- case getFn raw of
-          Ref _ Func _ => normaliseIn env raw
-          Meta {}      => normaliseIn env raw
-          _            => toFullNames raw
-  case ty of
-    PrimVal _ (PrT WorldType) => pure True
-    _ => case unwindApp ty of
-      (Ref _ (TyCon _) tn, []) => pure (classifyTyConName !(toFullNames tn) == Just STUnit)
-      _ => pure False
+isUnitTokenTerm env raw = normHeadIn env raw >>= isUnitHead
+
+isUnitAt : {auto c : Ref Ctxt Defs} -> Maybe Nat -> (a -> ClosedTerm) -> List a -> Core Bool
+isUnitAt Nothing _ _ = pure True
+isUnitAt (Just i) toCl xs = maybe (pure False) (isUnitTokenType . toCl) (getAt i xs)
 
 public export
 condHoldsForTyArgs : {auto c : Ref Ctxt Defs} -> UnitTokenCond -> List ClosedTerm -> Core Bool
 condHoldsForTyArgs TokAlwaysUnit _ = pure True
-condHoldsForTyArgs (TokParamUnit tyP _) tyArgs =
-  case getAt tyP tyArgs of
-    Just sTy => isUnitTokenType sTy
-    Nothing  => pure False
+condHoldsForTyArgs (TokParamUnit tyP _) xs = isUnitAt (Just tyP) id xs
 
 public export
 condHoldsForDConArgs : {auto c : Ref Ctxt Defs} -> UnitTokenCond -> LocalEnv vars -> List (Term vars) -> Core Bool
 condHoldsForDConArgs TokAlwaysUnit _ _ = pure True
-condHoldsForDConArgs (TokParamUnit _ dconP) lenv dconArgs =
-  case getAt dconP dconArgs of
-    Just sTm => isUnitTokenType (substStaticEnv lenv sTm)
-    Nothing  => pure False
+condHoldsForDConArgs (TokParamUnit _ dconP) lenv xs = isUnitAt (Just dconP) (substStaticEnv lenv) xs
 
 public export
 condHoldsForFnArgs : {auto c : Ref Ctxt Defs} -> Maybe Nat -> LocalEnv vars -> List (Term vars) -> Core Bool
-condHoldsForFnArgs Nothing _ _ = pure True
-condHoldsForFnArgs (Just fnP) lenv fnArgs =
-  case getAt fnP fnArgs of
-    Just sTm => isUnitTokenType (substStaticEnv lenv sTm)
-    Nothing  => pure False
+condHoldsForFnArgs mP lenv = isUnitAt mP (substStaticEnv lenv)
 
 matchParamRetArgs : Nat -> List Nat -> List (Term vs) -> Maybe (List (Nat, Nat))
 matchParamRetArgs dArity erasedPos retArgs = go 0 [] retArgs
@@ -392,7 +374,7 @@ matchParamRetArgs dArity erasedPos retArgs = go 0 [] retArgs
     go : Nat -> List (Nat, Nat) -> List (Term vs) -> Maybe (List (Nat, Nat))
     go _ acc [] = Just acc
     go tyP acc (Local _ _ dbIdx _ :: rest) = do
-      bp <- binderPosAt dArity dbIdx
+      bp <- binderPos dArity dbIdx
       if elem bp erasedPos && isNothing (lookup bp acc)
         then go (S tyP) ((bp, tyP) :: acc) rest
         else Nothing
@@ -421,6 +403,46 @@ instantiateDConField dconName paramBinds targetIdx tyArgs = do
         else let sub = fromMaybe (Erased EmptyFC Placeholder) (lookup pos paramBinds >>= flip getAt tyArgs)
              in peel (S pos) (subst sub cod)
 
+singleCtorTCon : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Core (Maybe (Name, Nat, Nat, ClosedTerm))
+singleCtorTCon fullN extraFields = do
+  defs <- get Ctxt
+  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
+  TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tdef.definition | _ => pure Nothing
+  if fl.external || NatSet.size paramPos /= arity then pure Nothing else do
+    fullD <- toFullNames dcon
+    Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
+    DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
+    if dArity /= arity + extraFields then pure Nothing else do
+      cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+      pure (Just (fullD, arity, dArity, cTy))
+
+lookupDConSpec : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                 (LowerState -> NameMap (Maybe a)) ->
+                 ((NameMap (Maybe a) -> NameMap (Maybe a)) -> LowerState -> LowerState) ->
+                 (Name -> Core (Maybe a)) -> (a -> Name) -> (a -> Nat) -> Name -> Core (Maybe a)
+lookupDConSpec getMap updMap lookupTy getDCon getAr rawD = do
+  fullD <- toFullNames rawD
+  if isJust (classifyDataCon fullD)
+    then pure Nothing
+    else cachedLookup getMap updMap fullD $ do
+    defs <- get Ctxt
+    Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
+    DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
+    Just tn <- dconRetTyCon cdef.type | Nothing => pure Nothing
+    Just spec <- lookupTy tn | Nothing => pure Nothing
+    pure (if getDCon spec == fullD && dArity == getAr spec then Just spec else Nothing)
+
+classifyUnitDom : {auto c : Ref Ctxt Defs} -> {vs : Scope} -> Nat -> Env Term vs -> Term vs -> Core (Maybe (Maybe Nat))
+classifyUnitDom pos _   (Local _ _ dbIdx _) = pure (map Just (binderPos pos dbIdx))
+classifyUnitDom _   env dom                 = (\u => if u then Just Nothing else Nothing) <$> isUnitTokenTerm env dom
+
+checkRetParams : {auto c : Ref Ctxt Defs} -> Name -> Nat -> Nat -> List Nat -> Term vs -> Core (Maybe (List (Nat, Nat)))
+checkRetParams fullN arity dArity erased ret = case unwindApp ret of
+  (Ref _ (TyCon _) retTn, retArgs) =>
+    if !(toFullNames retTn) == fullN && length retArgs == arity
+      then pure (matchParamRetArgs dArity erased retArgs) else pure Nothing
+  _ => pure Nothing
+
 ||| Classify a non-indexed single-constructor receipt pairing an unrestricted
 ||| payload with a linear state token (such as `Linear.ST.STRes`).
 public export
@@ -430,103 +452,37 @@ lookupReceiptTy rawN = do
   fullN <- toFullNames rawN
   if isJust (classifyTyConName fullN)
     then pure Nothing
-    else do
-      st <- get LSt
-      case NameMap.lookup fullN st.receiptTyMap of
-        Just cached => pure cached
-        Nothing => do
-          res <- compute fullN
-          st' <- get LSt
-          put LSt ({ receiptTyMap $= NameMap.insert fullN res } st')
-          pure res
+    else cachedLookup (.receiptTyMap) (\f, s => { receiptTyMap $= f } s) fullN $ do
+      Just (fullD, arity, dArity, cTy) <- singleCtorTCon fullN 2 | Nothing => pure Nothing
+      walkBinders fullN fullD arity dArity Env.empty 0 [] Nothing Nothing cTy
   where
     walkBinders : {vs : Scope} -> Name -> Name -> Nat -> Nat -> Env Term vs -> Nat ->
-                  List Nat -> Maybe (Nat, NatSet) -> Maybe (Nat, Core (Maybe (Either Bool Nat))) ->
+                  List Nat -> Maybe (Nat, NatSet) -> Maybe (Nat, Core (Maybe (Maybe Nat))) ->
                   Term vs -> Core (Maybe ReceiptSpec)
     walkBinders fullN fullD arity dArity env pos erased mVal mTok (Bind _ _ b@(Pi _ rig _ dom) cod) =
-      if isErased rig
-        then walkBinders fullN fullD arity dArity (b :: env) (S pos) (pos :: erased) mVal mTok cod
-        else if isLinear rig
-          then case mTok of
-            Just _ => pure Nothing
-            Nothing =>
-              let tokCheck : Core (Maybe (Either Bool Nat))
-                  tokCheck = case dom of
-                    Local _ _ dbIdx _ => pure (map Right (binderPosAt pos dbIdx))
-                    _ => do
-                      isU <- isUnitTokenTerm env dom
-                      pure (if isU then Just (Left True) else Nothing)
-              in walkBinders fullN fullD arity dArity (b :: env) (S pos) erased mVal (Just (pos, tokCheck)) cod
-          else case mVal of
-            Just _ => pure Nothing
-            Nothing => walkBinders fullN fullD arity dArity (b :: env) (S pos) erased (Just (pos, freeIndicesSet 0 dom)) mTok cod
+      if isErased rig then walkBinders fullN fullD arity dArity (b :: env) (S pos) (pos :: erased) mVal mTok cod
+      else if isLinear rig then case mTok of
+        Just _ => pure Nothing
+        Nothing =>
+          walkBinders fullN fullD arity dArity (b :: env) (S pos) erased mVal (Just (pos, classifyUnitDom pos env dom)) cod
+      else case mVal of
+        Just _ => pure Nothing
+        Nothing => walkBinders fullN fullD arity dArity (b :: env) (S pos) erased (Just (pos, freeIndicesSet 0 dom)) mTok cod
     walkBinders fullN fullD arity dArity _ pos erased (Just (valIdx, valFree)) (Just (tokIdx, tokCheck)) ret =
-      if pos /= dArity || length erased /= arity
-        then pure Nothing
-        else if tokIdx < valIdx && NatSet.elem (minus (minus valIdx 1) tokIdx) valFree
-          then pure Nothing
-          else case unwindApp ret of
-            (Ref _ (TyCon _) retTn, retArgs) => do
-              retFull <- toFullNames retTn
-              if retFull == fullN && length retArgs == arity
-                then case matchParamRetArgs dArity erased retArgs of
-                  Nothing => pure Nothing
-                  Just pBinds => do
-                    mTok <- tokCheck
-                    case mTok of
-                      Just (Left True) =>
-                        pure (Just (MkReceiptSpec fullN fullD arity dArity valIdx tokIdx pBinds TokAlwaysUnit))
-                      Just (Right bp) =>
-                        case lookup bp pBinds of
-                          Just tyP => pure (Just (MkReceiptSpec fullN fullD arity dArity valIdx tokIdx pBinds (TokParamUnit tyP bp)))
-                          Nothing  => pure Nothing
-                      _ => pure Nothing
-                else pure Nothing
-            _ => pure Nothing
-    walkBinders _ _ _ _ _ _ _ _ _ _ = pure Nothing
-
-    compute : Name -> Core (Maybe ReceiptSpec)
-    compute fullN = do
-      defs <- get Ctxt
-      Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
-      TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tdef.definition | _ => pure Nothing
-      if fl.external || NatSet.size paramPos /= arity
+      if pos /= dArity || length erased /= arity || (tokIdx < valIdx && NatSet.elem (minus (minus valIdx 1) tokIdx) valFree)
         then pure Nothing
         else do
-          fullD <- toFullNames dcon
-          Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
-          DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
-          if dArity /= arity + 2
-            then pure Nothing
-            else do
-              cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-              walkBinders fullN fullD arity dArity Env.empty 0 [] Nothing Nothing cTy
+          Just pBinds <- checkRetParams fullN arity dArity erased ret | Nothing => pure Nothing
+          case !tokCheck of
+            Just Nothing   => pure (Just (MkReceiptSpec fullN fullD arity dArity valIdx tokIdx pBinds TokAlwaysUnit))
+            Just (Just bp) => pure (map (\tyP => MkReceiptSpec fullN fullD arity dArity valIdx tokIdx pBinds (TokParamUnit tyP bp)) (lookup bp pBinds))
+            Nothing => pure Nothing
+    walkBinders _ _ _ _ _ _ _ _ _ _ = pure Nothing
 
 public export
 lookupReceiptCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                    Name -> Core (Maybe ReceiptSpec)
-lookupReceiptCon rawD = do
-  fullD <- toFullNames rawD
-  if isJust (classifyDataCon fullD)
-    then pure Nothing
-    else do
-      st <- get LSt
-      case NameMap.lookup fullD st.receiptConMap of
-        Just cached => pure cached
-        Nothing => do
-          res <- compute fullD
-          st' <- get LSt
-          put LSt ({ receiptConMap $= NameMap.insert fullD res } st')
-          pure res
-  where
-    compute : Name -> Core (Maybe ReceiptSpec)
-    compute fullD = do
-      defs <- get Ctxt
-      Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
-      DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
-      Just tn <- dconRetTyCon cdef.type | Nothing => pure Nothing
-      Just spec <- lookupReceiptTy tn | Nothing => pure Nothing
-      pure (if spec.dconName == fullD && dArity == spec.dconArity then Just spec else Nothing)
+lookupReceiptCon = lookupDConSpec (.receiptConMap) (\f, s => { receiptConMap $= f } s) lookupReceiptTy (.dconName) (.dconArity)
 
 public export
 instantiateUnitReceipt : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -556,38 +512,29 @@ mutual
                      {vs : Scope} -> List Name -> Nat -> List (Nat, Nat) ->
                      Env Term vs -> Term vs -> Core (Maybe UnitTokenCond)
   analyzeActionDom visited depth paramBinds env rawDom = do
-    dom <- case getFn rawDom of
-             Ref _ Func _ => normaliseIn env rawDom
-             Meta {}      => normaliseIn env rawDom
-             _            => toFullNames rawDom
+    dom <- normHeadIn env rawDom
     case dom of
       Bind _ _ b@(Pi _ rig _ pDom0) pCod0 => do
-        pDom <- case getFn pDom0 of
-                  Ref _ Func _ => normaliseIn env pDom0
-                  Meta {}      => normaliseIn env pDom0
-                  _            => toFullNames pDom0
+        pDom <- normHeadIn env pDom0
         case pDom of
           PrimVal _ (PrT WorldType) => pure (Just TokAlwaysUnit)
           _ => if not (isLinear rig) then pure Nothing
                else do
-                 pCod <- case getFn pCod0 of
-                           Ref _ Func _ => normaliseIn (b :: env) pCod0
-                           Meta {}      => normaliseIn (b :: env) pCod0
-                           _            => toFullNames pCod0
+                 pCod <- normHeadIn (b :: env) pCod0
                  let (rHead, rArgs) = unwindApp pCod
                  case rHead of
                    Ref _ (TyCon _) rTn => do
                      rFull <- toFullNames rTn
                      case pDom of
                        Local _ _ dbIdx _ =>
-                         case binderPosAt depth dbIdx >>= \bp => map (\tyP => (bp, tyP)) (lookup bp paramBinds) of
+                         case binderPos depth dbIdx >>= \bp => map (\tyP => (bp, tyP)) (lookup bp paramBinds) of
                            Nothing => pure Nothing
                            Just (bp, tyP) => case !(lookupReceiptTy rFull) of
                              Just rSpec => case rSpec.tokenCond of
                                TokParamUnit rTyP _ =>
                                  case getAt rTyP rArgs of
                                    Just (Local _ _ rDb _) =>
-                                     pure (if binderPosAt (S depth) rDb == Just bp
+                                     pure (if binderPos (S depth) rDb == Just bp
                                              then Just (TokParamUnit tyP bp)
                                              else Nothing)
                                    _ => pure Nothing
@@ -601,34 +548,23 @@ mutual
                              Nothing => case !(lookupReceiptTy rFull) of
                                Just rSpec => case rSpec.tokenCond of
                                  TokAlwaysUnit => pure (Just TokAlwaysUnit)
-                                 TokParamUnit rTyP _ =>
-                                   case getAt rTyP rArgs of
-                                     Just sArg => do
-                                       isU <- isUnitTokenTerm (b :: env) sArg
-                                       pure (if isU then Just TokAlwaysUnit else Nothing)
-                                     Nothing => pure Nothing
+                                 TokParamUnit rTyP _ => maybe (pure Nothing) (\sArg => (\u => if u then Just TokAlwaysUnit else Nothing) <$> isUnitTokenTerm (b :: env) sArg) (getAt rTyP rArgs)
                                Nothing => pure Nothing
                            else pure Nothing
                    _ => pure Nothing
       _ => case unwindApp dom of
         (Ref _ (TyCon _) tn, args) => do
           fullT <- toFullNames tn
-          if classifyTyConName fullT == Just STIO
-            then pure (Just TokAlwaysUnit)
+          if classifyTyConName fullT == Just STIO then pure (Just TokAlwaysUnit)
             else case !(lookupIONewtypeTyVisited visited fullT) of
               Just innerSpec => case innerSpec.tokenCond of
                 TokAlwaysUnit => pure (Just TokAlwaysUnit)
-                TokParamUnit innerTyP _ =>
-                  case getAt innerTyP args of
-                    Just (Local _ _ dbIdx _) =>
-                      pure $ do
-                        bp <- binderPosAt depth dbIdx
-                        tyP <- lookup bp paramBinds
-                        Just (TokParamUnit tyP bp)
-                    Just sArg => do
-                      isU <- isUnitTokenTerm env sArg
-                      pure (if isU then Just TokAlwaysUnit else Nothing)
-                    Nothing => pure Nothing
+                TokParamUnit innerTyP _ => case getAt innerTyP args of
+                  Nothing => pure Nothing
+                  Just sArg => case !(classifyUnitDom depth env sArg) of
+                    Just Nothing   => pure (Just TokAlwaysUnit)
+                    Just (Just bp) => pure (map (\tyP => TokParamUnit tyP bp) (lookup bp paramBinds))
+                    Nothing        => pure Nothing
               Nothing => pure Nothing
         _ => pure Nothing
 
@@ -638,15 +574,9 @@ mutual
     fullN <- toFullNames rawN
     if isJust (classifyTyConName fullN) || elem fullN visited
       then pure Nothing
-      else do
-        st <- get LSt
-        case NameMap.lookup fullN st.ioNewtypeTyMap of
-          Just cached => pure cached
-          Nothing => do
-            res <- compute fullN
-            st' <- get LSt
-            put LSt ({ ioNewtypeTyMap $= NameMap.insert fullN res } st')
-            pure res
+      else cachedLookup (.ioNewtypeTyMap) (\f, s => { ioNewtypeTyMap $= f } s) fullN $ do
+        Just (fullD, arity, dArity, cTy) <- singleCtorTCon fullN 1 | Nothing => pure Nothing
+        walkBinders fullN fullD arity dArity Env.empty 0 [] Nothing cTy
     where
       walkBinders : {vs : Scope} -> Name -> Name -> Nat -> Nat -> Env Term vs -> Nat ->
                     List Nat -> Maybe (Nat, List (Nat, Nat) -> Core (Maybe UnitTokenCond)) ->
@@ -663,37 +593,10 @@ mutual
                     checkDom pBinds = analyzeActionDom (fullN :: visited) pos pBinds env dom
                 in walkBinders fullN fullD arity dArity (b :: env) (S pos) erased (Just (pos, checkDom)) cod
       walkBinders fullN fullD arity dArity _ pos erased (Just (fieldIdx, checkDom)) ret =
-        if pos /= dArity || length erased /= arity
-          then pure Nothing
-          else case unwindApp ret of
-            (Ref _ (TyCon _) retTn, retArgs) => do
-              retFull <- toFullNames retTn
-              if retFull == fullN && length retArgs == arity
-                then case matchParamRetArgs dArity erased retArgs of
-                  Nothing => pure Nothing
-                  Just pBinds => do
-                    Just cond <- checkDom pBinds | Nothing => pure Nothing
-                    pure (Just (MkIONewtypeSpec fullN fullD arity fieldIdx pBinds cond))
-                else pure Nothing
-            _ => pure Nothing
+        if pos /= dArity || length erased /= arity then pure Nothing else do
+          Just pBinds <- checkRetParams fullN arity dArity erased ret | Nothing => pure Nothing
+          map (MkIONewtypeSpec fullN fullD arity fieldIdx pBinds) <$> checkDom pBinds
       walkBinders _ _ _ _ _ _ _ _ _ = pure Nothing
-
-      compute : Name -> Core (Maybe IONewtypeSpec)
-      compute fullN = do
-        defs <- get Ctxt
-        Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure Nothing
-        TCon arity paramPos _ fl _ (Just [dcon]) _ <- pure tdef.definition | _ => pure Nothing
-        if fl.external || NatSet.size paramPos /= arity
-          then pure Nothing
-          else do
-            fullD <- toFullNames dcon
-            Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
-            DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
-            if dArity /= S arity
-              then pure Nothing
-              else do
-                cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-                walkBinders fullN fullD arity dArity Env.empty 0 [] Nothing cTy
 
 ||| Classify a non-indexed single-constructor wrapper over a unit-state action
 ||| (such as `Core.Core.Core`, `Control.Monad.ST.ST`, or `Linear.ST.ST`).
@@ -711,28 +614,21 @@ instantiateIONewtypeField spec args =
 public export
 lookupIONewtypeCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                      Name -> Core (Maybe IONewtypeSpec)
-lookupIONewtypeCon rawD = do
-  fullD <- toFullNames rawD
-  if isJust (classifyDataCon fullD)
-    then pure Nothing
-    else do
-    st <- get LSt
-    case NameMap.lookup fullD st.ioNewtypeConMap of
-      Just cached => pure cached
-      Nothing => do
-        res <- compute fullD
-        st' <- get LSt
-        put LSt ({ ioNewtypeConMap $= NameMap.insert fullD res } st')
-        pure res
-  where
-    compute : Name -> Core (Maybe IONewtypeSpec)
-    compute fullD = do
-      defs <- get Ctxt
-      Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure Nothing
-      DCon _ dArity _ <- pure cdef.definition | _ => pure Nothing
-      Just tn <- dconRetTyCon cdef.type | Nothing => pure Nothing
-      Just spec <- lookupIONewtypeTy tn | Nothing => pure Nothing
-      pure (if spec.dconName == fullD && dArity == S spec.numParams then Just spec else Nothing)
+lookupIONewtypeCon = lookupDConSpec (.ioNewtypeConMap) (\f, s => { ioNewtypeConMap $= f } s) lookupIONewtypeTy (.dconName) (S . (.numParams))
+
+||| Unwrap a `MkIO` or certified `IONewtypeSpec` constructor application, returning
+||| its inner action term and optional parameter-index condition.
+public export
+unwrapIOCon : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+              {0 vs : Scope} -> Name -> List (Term vs) -> Core (Maybe (Term vs, UnitTokenCond))
+unwrapIOCon dn dArgs = do
+  fullD <- toFullNames dn
+  case (classifyDataCon fullD, dArgs) of
+    (Just DCMkIO, [_, fnTm]) => pure (Just (fnTm, TokAlwaysUnit))
+    _ => case !(lookupIONewtypeCon fullD) of
+      Just spec => if length dArgs == S spec.numParams
+        then pure (map (, spec.tokenCond) (getAt spec.fieldIdx dArgs)) else pure Nothing
+      Nothing => pure Nothing
 
 ||| If `rawTy` is a unit-state action (`PrimIO a`, `IO a`, `(1 st : ()) -> UnitReceipt a`,
 ||| or an instantiated `IONewtypeSpec` whose state parameter normalizes to unit),
@@ -799,29 +695,21 @@ extractAliasArgs extra tm = case unwindApp tm of
 
 mapAliasPos : Nat -> Nat -> List (Either Nat Bool) -> Nat -> Maybe Nat
 mapAliasPos ar extra argIdxs tIdx =
-  let totalAr = ar + extra
-      nSupplied = length argIdxs
-  in if tIdx < nSupplied
-       then case getAt tIdx argIdxs of
-              Just (Left rawIdx) =>
-                let pos = if rawIdx < extra then ar + minus extra (S rawIdx) else minus rawIdx extra
-                in if pos < totalAr then Just pos else Nothing
-              _ => Nothing
-       else Just (totalAr + minus tIdx nSupplied)
+  let totalAr = ar + extra; nSupplied = length argIdxs in
+  if tIdx < nSupplied
+    then case getAt tIdx argIdxs of
+      Just (Left rawIdx) =>
+        let pos = if rawIdx < extra then ar + minus extra (S rawIdx) else minus rawIdx extra
+        in if pos < totalAr then Just pos else Nothing
+      _ => Nothing
+    else Just (totalAr + minus tIdx nSupplied)
 
 mapAliasUnitPos : Nat -> Nat -> List (Either Nat Bool) -> Maybe Nat -> Maybe (Maybe Nat)
 mapAliasUnitPos _ _ _ Nothing = Just Nothing
 mapAliasUnitPos ar extra argIdxs (Just tIdx) =
-  let totalAr = ar + extra
-      nSupplied = length argIdxs
-  in if tIdx < nSupplied
-       then case getAt tIdx argIdxs of
-              Just (Left rawIdx) =>
-                let pos = if rawIdx < extra then ar + minus extra (S rawIdx) else minus rawIdx extra
-                in if pos < totalAr then Just (Just pos) else Nothing
-              Just (Right True) => Just Nothing
-              _ => Nothing
-       else Just (Just (totalAr + minus tIdx nSupplied))
+  if tIdx < length argIdxs && getAt tIdx argIdxs == Just (Right True)
+    then Just Nothing
+    else Just <$> mapAliasPos ar extra argIdxs tIdx
 
 ||| Recognize a pure single-argument action unwrap (`runCore act`, `runSTAct act`),
 ||| a two-argument state-execution unwrap (`execST act st`), or an eta-expanded
@@ -832,35 +720,16 @@ lookupIOUnwrapFnVisited visited rawF = do
   fullF <- toFullNames rawF
   if elem fullF visited
     then pure Nothing
-    else do
-      st <- get LSt
-      case NameMap.lookup fullF st.ioUnwrapFnMap of
-        Just cached => pure cached
-        Nothing => do
-          res <- compute fullF
-          st' <- get LSt
-          put LSt ({ ioUnwrapFnMap $= NameMap.insert fullF res } st')
-          pure res
+    else cachedLookup (.ioUnwrapFnMap) (\f, s => { ioUnwrapFnMap $= f } s) fullF (compute fullF)
   where
     extractDomUnitParam : {vs : Scope} -> Nat -> Env Term vs -> IONewtypeSpec -> Term vs -> Core (Maybe (Maybe Nat))
     extractDomUnitParam pos env spec rawDom = case spec.tokenCond of
       TokAlwaysUnit => pure (Just Nothing)
-      TokParamUnit tyP _ => do
-        dom <- case getFn rawDom of
-                 Ref _ Func _ => normaliseIn env rawDom
-                 Meta {}      => normaliseIn env rawDom
-                 _            => toFullNames rawDom
-        case unwindApp dom of
-          (Ref _ (TyCon _) tn, dArgs) =>
-            if !(toFullNames tn) == spec.tyConName
-              then case getAt tyP dArgs of
-                Just (Local _ _ dbIdx _) => pure (map Just (binderPosAt pos dbIdx))
-                Just sArg => do
-                  isU <- isUnitTokenTerm env sArg
-                  pure (if isU then Just Nothing else Nothing)
-                Nothing => pure Nothing
-              else pure Nothing
-          _ => pure Nothing
+      TokParamUnit tyP _ => case unwindApp !(normHeadIn env rawDom) of
+        (Ref _ (TyCon _) tn, dArgs) =>
+          if !(toFullNames tn) == spec.tyConName
+            then maybe (pure Nothing) (classifyUnitDom pos env) (getAt tyP dArgs) else pure Nothing
+        _ => pure Nothing
 
     checkUnwrapType : {vs : Scope} -> Nat -> Nat -> Nat -> Maybe Nat -> Maybe IONewtypeSpec ->
                       Env Term vs -> Term vs -> Maybe (Maybe Nat) -> Maybe (Maybe Nat) ->
@@ -868,39 +737,23 @@ lookupIOUnwrapFnVisited visited rawF = do
     checkUnwrapType pos rem actIdx mStIdx mSpec env rawTy mActU mStU =
       case rem of
         Z => case (mStIdx, mSpec) of
-          (Nothing, Just _) => pure mActU
+          (Nothing, Just _)  => pure mActU
           (Nothing, Nothing) => pure (Just Nothing)
-          (Just _, Just _) => case (mActU, mStU) of
-            (Just aU, Just sU) => pure (if aU == sU then Just aU else Nothing)
-            _ => pure Nothing
-          (Just _, Nothing) => pure mStU
+          (Just _, Just _)   => pure (case (mActU, mStU) of (Just aU, Just sU) => if aU == sU then Just aU else Nothing; _ => Nothing)
+          (Just _, Nothing)  => pure mStU
         S rem' => do
-          ty <- case rawTy of
-                  Bind _ _ (Pi {}) _ => pure rawTy
-                  _ => normaliseIn env rawTy
+          ty <- case rawTy of Bind _ _ (Pi {}) _ => pure rawTy; _ => normaliseIn env rawTy
           Bind _ _ b@(Pi _ rig _ dom) cod <- pure ty | _ => pure Nothing
           if pos == actIdx
-            then if isErased rig || isLinear rig then pure Nothing
-                 else do
-                   mAU <- case mSpec of
-                            Just spec => extractDomUnitParam pos env spec dom
-                            Nothing   => pure (Just Nothing)
-                   case mAU of
-                     Nothing => pure Nothing
-                     Just _  => checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod mAU mStU
-            else if mStIdx == Just pos
-              then if not (isLinear rig) then pure Nothing
-                   else do
-                     mSU <- case dom of
-                              Local _ _ dbIdx _ => pure (map Just (binderPosAt pos dbIdx))
-                              _ => do
-                                isU <- isUnitTokenTerm env dom
-                                pure (if isU then Just Nothing else Nothing)
-                     case mSU of
-                       Nothing => pure Nothing
-                       Just _  => checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod mActU mSU
-              else if not (isErased rig) then pure Nothing
-                   else checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod mActU mStU
+            then if isErased rig || isLinear rig then pure Nothing else do
+              Just aU <- maybe (pure (Just Nothing)) (\spec => extractDomUnitParam pos env spec dom) mSpec | Nothing => pure Nothing
+              checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod (Just aU) mStU
+            else if mStIdx == Just pos then
+              if not (isLinear rig) then pure Nothing else do
+                Just sU <- classifyUnitDom pos env dom | Nothing => pure Nothing
+                checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod mActU (Just sU)
+            else if not (isErased rig) then pure Nothing
+            else checkUnwrapType (S pos) rem' actIdx mStIdx mSpec (b :: env) cod mActU mStU
 
     compute : Name -> Core (Maybe IOUnwrapKind)
     compute fullF = do
@@ -944,30 +797,23 @@ lookupIOUnwrapFnVisited visited rawF = do
             Just stParam => Just (IOExec ar idx stParam mUnitP)
         Just (Right (target, extra, argIdxs)) => do
           Just kind <- lookupIOUnwrapFnVisited (fullF :: visited) target | Nothing => pure Nothing
-          let totalAr = ar + extra
-              nSupplied = length argIdxs
+          let totalAr = ar + extra; nSupplied = length argIdxs
+              finishAlias : Nat -> Nat -> Maybe Nat -> Maybe Nat -> (Nat -> Maybe Nat -> IOUnwrapKind) -> Core (Maybe IOUnwrapKind)
+              finishAlias uAr pos mStPos mappedU mk = do
+                let finalAr = totalAr + minus uAr nSupplied
+                gTy <- unfoldPiSpine Env.empty gdef.type >>= toFullNames
+                maybe Nothing (\_ => Just (mk finalAr mappedU)) <$> checkUnwrapType 0 finalAr pos mStPos Nothing Env.empty gTy Nothing Nothing
           case kind of
             IOUnwrap uAr uIdx uUnitP =>
               if nSupplied > uAr then pure Nothing
                 else case (mapAliasPos ar extra argIdxs uIdx, mapAliasUnitPos ar extra argIdxs uUnitP) of
-                  (Just pos, Just mappedU) => do
-                    let finalAr = totalAr + minus uAr nSupplied
-                    gTy <- unfoldPiSpine Env.empty gdef.type >>= toFullNames
-                    Just _ <- checkUnwrapType 0 finalAr pos Nothing Nothing Env.empty gTy Nothing Nothing
-                      | Nothing => pure Nothing
-                    pure (Just (IOUnwrap finalAr pos mappedU))
+                  (Just pos, Just mappedU) => finishAlias uAr pos Nothing mappedU (\fAr, mU => IOUnwrap fAr pos mU)
                   _ => pure Nothing
             IOExec uAr uAct uSt uUnitP =>
               if nSupplied > uAr then pure Nothing
                 else case (mapAliasPos ar extra argIdxs uAct, mapAliasPos ar extra argIdxs uSt, mapAliasUnitPos ar extra argIdxs uUnitP) of
                   (Just actPos, Just stPos, Just mappedU) =>
-                    if actPos == stPos then pure Nothing
-                      else do
-                        let finalAr = totalAr + minus uAr nSupplied
-                        gTy <- unfoldPiSpine Env.empty gdef.type >>= toFullNames
-                        Just _ <- checkUnwrapType 0 finalAr actPos (Just stPos) Nothing Env.empty gTy Nothing Nothing
-                          | Nothing => pure Nothing
-                        pure (Just (IOExec finalAr actPos stPos mappedU))
+                    if actPos == stPos then pure Nothing else finishAlias uAr actPos (Just stPos) mappedU (\fAr, mU => IOExec fAr actPos stPos mU)
                   _ => pure Nothing
 
 public export
@@ -993,33 +839,17 @@ lookupIOBindFnVisited visited rawF = do
   fullF <- toFullNames rawF
   if elem fullF visited
     then pure Nothing
-    else do
-      st <- get LSt
-      case NameMap.lookup fullF st.ioBindFnMap of
-        Just cached => pure cached
-        Nothing => do
-          res <- compute fullF
-          st' <- get LSt
-          put LSt ({ ioBindFnMap $= NameMap.insert fullF res } st')
-          pure res
+    else cachedLookup (.ioBindFnMap) (\f, s => { ioBindFnMap $= f } s) fullF (compute fullF)
   where
-    checkBindRigs : Nat -> Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
-    checkBindRigs _ Z _ _ _ = pure True
-    checkBindRigs pos (S rem) actIdx kIdx rawTy = do
+    checkRigsWith : Bool -> Nat -> Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
+    checkRigsWith _ _ Z _ _ _ = pure True
+    checkRigsWith allowLinFirst pos (S rem) firstIdx kIdx rawTy = do
       Bind _ _ (Pi _ rig _ _) cod <- normaliseHead rawTy | _ => pure False
-      let okHere = if pos == actIdx || pos == kIdx then not (isErased rig) && not (isLinear rig) else isErased rig
-      if not okHere then pure False
-        else checkBindRigs (S pos) rem actIdx kIdx (subst (Erased EmptyFC Placeholder) cod)
-
-    checkHelperRigs : Nat -> Nat -> Nat -> Nat -> ClosedTerm -> Core Bool
-    checkHelperRigs _ Z _ _ _ = pure True
-    checkHelperRigs pos (S rem) scrutIdx kIdx rawTy = do
-      Bind _ _ (Pi _ rig _ _) cod <- normaliseHead rawTy | _ => pure False
-      let okHere = if pos == scrutIdx then not (isErased rig)
+      let okHere = if pos == firstIdx then not (isErased rig) && (allowLinFirst || not (isLinear rig))
                    else if pos == kIdx then not (isErased rig) && not (isLinear rig)
                    else isErased rig
       if not okHere then pure False
-        else checkHelperRigs (S pos) rem scrutIdx kIdx (subst (Erased EmptyFC Placeholder) cod)
+        else checkRigsWith allowLinFirst (S pos) rem firstIdx kIdx (subst (Erased EmptyFC Placeholder) cod)
 
     primitiveIOBind : Name -> GlobalDef -> Core Bool
     primitiveIOBind n decl = do
@@ -1030,29 +860,17 @@ lookupIOBindFnVisited visited rawF = do
       st <- get LSt
       True <- pure (nsAsModuleIdent ns == source && not (isUserFC st.userMods decl.location)
                     && !(toFullNames decl.fullname) == n) | False => pure False
-      checkBindRigs 0 4 2 3 decl.type
+      checkRigsWith False 0 4 2 3 decl.type
 
     unwrapWrapperCon : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Term vs, Maybe Nat))
     unwrapWrapperCon actIdx tm = case unwindApp tm of
-      (Ref _ (DataCon _ _) dn, dArgs) => do
-        fullD <- toFullNames dn
-        case (classifyDataCon fullD, dArgs) of
-          (Just DCMkIO, [_, fnTm]) => pure (Just (fnTm, Nothing))
-          _ => case !(lookupIONewtypeCon fullD) of
-            Just spec =>
-              if length dArgs == S spec.numParams
-                then case getAt spec.fieldIdx dArgs of
-                  Nothing => pure Nothing
-                  Just fnTm => case spec.tokenCond of
-                    TokAlwaysUnit => pure (Just (fnTm, Nothing))
-                    TokParamUnit _ dconP => case getAt dconP dArgs of
-                      Just (Local _ _ pIdx _) => pure (if pIdx < actIdx then Just (fnTm, Just pIdx) else Nothing)
-                      Just sArg => do
-                        isU <- isUnitTokenTerm Env.empty (closedPatArg sArg)
-                        pure (if isU then Just (fnTm, Nothing) else Nothing)
-                      Nothing => pure Nothing
-                else pure Nothing
-            Nothing => pure Nothing
+      (Ref _ (DataCon _ _) dn, dArgs) => case !(unwrapIOCon dn dArgs) of
+        Just (fnTm, TokAlwaysUnit) => pure (Just (fnTm, Nothing))
+        Just (fnTm, TokParamUnit _ dconP) => case getAt dconP dArgs of
+          Just (Local _ _ pIdx _) => pure (if pIdx < actIdx then Just (fnTm, Just pIdx) else Nothing)
+          Just sArg => (\u => if u then Just (fnTm, Nothing) else Nothing) <$> isUnitTokenTerm Env.empty (closedPatArg sArg)
+          Nothing => pure Nothing
+        Nothing => pure Nothing
       _ => pure Nothing
 
     inspectReceiptHelper : Name -> Nat -> Core (Maybe (Nat, Nat))
@@ -1096,9 +914,7 @@ lookupIOBindFnVisited visited rawF = do
                        else pure Nothing
             _ => pure Nothing
           case mRes of
-            Just (scrutIdx, hKIdx) => do
-              okH <- checkHelperRigs 0 hAr scrutIdx hKIdx hdef.type
-              pure (if okH then Just (scrutIdx, hKIdx) else Nothing)
+            Just (scrutIdx, hKIdx) => (\okH => if okH then Just (scrutIdx, hKIdx) else Nothing) <$> checkRigsWith True 0 hAr scrutIdx hKIdx hdef.type
             Nothing => pure Nothing
 
     matchStructuralBind : {0 vs : Scope} -> Nat -> Term vs -> Core (Maybe (Maybe Nat))
@@ -1156,27 +972,21 @@ lookupIOBindFnVisited visited rawF = do
             _ => pure Nothing
           case mRes of
             Nothing => pure Nothing
-            Just (Left mUnitP) => do
-              let actIdx = minus ar 2
-                  kIdx   = minus ar 1
-              okRigs <- checkBindRigs 0 ar actIdx kIdx gdef.type
-              pure (if okRigs then Just (MkIOBindSpec ar actIdx kIdx mUnitP) else Nothing)
+            Just (Left mUnitP) =>
+              let actIdx = minus ar 2; kIdx = minus ar 1 in
+              (\okR => if okR then Just (MkIOBindSpec ar actIdx kIdx mUnitP) else Nothing) <$> checkRigsWith False 0 ar actIdx kIdx gdef.type
             Just (Right (target, extra, argIdxs)) => do
               Just tSpec <- lookupIOBindFnVisited (fullF :: visited) target | Nothing => pure Nothing
-              let totalAr = ar + extra
-                  nSupplied = length argIdxs
-              if nSupplied > tSpec.bindArity
-                then pure Nothing
+              let totalAr = ar + extra; nSupplied = length argIdxs
+              if nSupplied > tSpec.bindArity then pure Nothing
                 else case (mapAliasPos ar extra argIdxs tSpec.actArgIdx,
                            mapAliasPos ar extra argIdxs tSpec.contArgIdx,
                            mapAliasUnitPos ar extra argIdxs tSpec.mUnitParamIdx) of
                   (Just actPos, Just kPos, Just mappedU) =>
-                    let finalAr = totalAr + minus tSpec.bindArity nSupplied
-                    in if finalAr >= 2 && actPos == minus finalAr 2 && kPos == minus finalAr 1
-                         then do
-                           okRigs <- checkBindRigs 0 finalAr actPos kPos gdef.type
-                           pure (if okRigs then Just (MkIOBindSpec finalAr actPos kPos mappedU) else Nothing)
-                         else pure Nothing
+                    let finalAr = totalAr + minus tSpec.bindArity nSupplied in
+                    if finalAr >= 2 && actPos == minus finalAr 2 && kPos == minus finalAr 1
+                      then (\okR => if okR then Just (MkIOBindSpec finalAr actPos kPos mappedU) else Nothing) <$> checkRigsWith False 0 finalAr actPos kPos gdef.type
+                      else pure Nothing
                   _ => pure Nothing
 
 public export
@@ -1291,18 +1101,13 @@ mutual
       | _ => failE (refuse RefType fc ("expected a data constructor for " ++ show fullC)
                       "check this data declaration")
     cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-    case binderParamMap paramPos tyArgs cTy of
-      Nothing =>
-        bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
-          ok (MkCtorInfo sid fullC cid ar [] [] True :: rest)
-      Just bMap => do
-        fnOk <- tyFnPatternsMatch fc paramPos tyArgs cTy
-        if not fnOk
-          then bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
-                 ok (MkCtorInfo sid fullC cid ar [] [] True :: rest)
-          else bindL (lowerCtorFields fc fullC bMap 0 cTy) $ \(erasedPos, fieldTys) =>
-               bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
-                 ok (MkCtorInfo sid fullC cid ar erasedPos fieldTys False :: rest)
+    let impCtor = MkCtorInfo sid fullC cid ar [] [] True
+    mFields <- case binderParamMap paramPos tyArgs cTy of
+      Nothing   => ok Nothing
+      Just bMap => if !(tyFnPatternsMatch fc paramPos tyArgs cTy)
+                     then map Just <$> lowerCtorFields fc fullC bMap 0 cTy else ok Nothing
+    bindL (pure mFields) $ \mf => bindL (lowerCtors fc sid paramPos tyArgs (S cid) cns) $ \rest =>
+      ok (maybe impCtor (\(es, fs) => MkCtorInfo sid fullC cid ar es fs False) mf :: rest)
 
   public export
   ensureSum : FC -> Name -> List ClosedTerm -> LowerM Nat
@@ -1447,7 +1252,21 @@ mutual
                            Just fieldTy => representation fc fieldTy
                            Nothing      => map (Whole . TSum) <$> ensureSum fc fullN args
                     else map (Whole . TSum) <$> ensureSum fc fullN args
-                Nothing => map (Whole . TSum) <$> ensureSum fc fullN args
+                Nothing =>
+                  let lowerListArg : Name -> ClosedTerm -> Core (Either FrontErr Representation)
+                      lowerListArg listTy a = do
+                        Right a' <- canonicalizeSeqType normaliseHead a | Left rej => failE (refuseSequenceRep fc rej)
+                        map (Whole . TSum) <$> ensureSum fc listTy [a']
+                  in case !(discoverSequenceRep fullN) of
+                    Left rej => failE (refuseSequenceRep fc rej)
+                    Right (Just rep) => case args of
+                      [a, _] => lowerListArg (carrierTyCon rep) a
+                      _ => failE (refuseSequenceRep fc (RejPartialFamily fullN (length args)))
+                    Right Nothing =>
+                      if isPreludeList fullN then case args of
+                        [a] => lowerListArg fullN a
+                        _   => map (Whole . TSum) <$> ensureSum fc fullN args
+                      else map (Whole . TSum) <$> ensureSum fc fullN args
         (Ref _ Func fn, args) => lowerTypeFnUnion fc fn args ty
         (Local {}, _) =>
           failE (refuse RefPolymorphism fc ("unresolved polymorphic type variable in " ++ show ty)

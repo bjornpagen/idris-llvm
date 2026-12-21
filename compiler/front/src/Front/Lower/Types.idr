@@ -261,6 +261,21 @@ finLayoutIndex : Maybe Integer -> Term vs
 finLayoutIndex (Just n) = if n > 0 && n <= 18446744073709551616 then PrimVal EmptyFC (BI n) else Erased EmptyFC Placeholder
 finLayoutIndex Nothing = Erased EmptyFC Placeholder
 
+maskPosList : (Nat -> Bool) -> (Term vs -> Core (Term vs)) -> Nat -> List (Term vs) -> Core (List (Term vs))
+maskPosList _ _ _ [] = pure []
+maskPosList keep f i (x :: xs) = do
+  x' <- if keep i then f x else pure (Erased EmptyFC Placeholder)
+  (x' ::) <$> maskPosList keep f (S i) xs
+
+etaDrop : {0 x : Name} -> {0 vs : Scope} -> Term (x :: vs) -> Maybe (Term vs)
+etaDrop (App _ f (Local _ _ 0 _)) =
+  if not (NatSet.elem 0 (freeIndicesSet 0 f)) then Just (subst (Erased EmptyFC Placeholder) f) else Nothing
+etaDrop _ = Nothing
+
+etaWrapLam : {0 vs : Scope} -> FC -> (x : Name) -> FC -> RigCount -> PiInfo (Term vs) ->
+             Term (x :: vs) -> Term vs
+etaWrapLam fc x bfc r info sc = fromMaybe (Bind fc x (Lam bfc r info (Erased EmptyFC Placeholder)) sc) (etaDrop sc)
+
 ||| Recursively replace representation-irrelevant TyCon indices/parameters anywhere
 ||| in a type term with `Placeholder` so equivalent types canonicalize to one `sumId`.
 public export
@@ -279,13 +294,11 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
                          Nothing => evalClosedNat <$> normaliseIn env nTm
                   else pure Nothing
           pure (App afc h (finLayoutIndex mb))
-        (Just stc, _) => do
-          args' <- maskArgList 0 (specialTyConRelPos stc) args
-          pure (foldl (\acc, x => App afc acc x) h args')
+        (Just stc, _) =>
+          foldl (\acc, x => App afc acc x) h <$> maskPosList (\i => NatSet.elem i (specialTyConRelPos stc)) (maskIndicesDeep unfoldPriv env) 0 args
         (Nothing, _) => do
           relPos <- extractHoInst fullN [] args >>= relevantParamPos fullN
-          args' <- maskArgList 0 relPos args
-          pure (foldl (\acc, x => App afc acc x) h args')
+          foldl (\acc, x => App afc acc x) h <$> maskPosList (\i => NatSet.elem i relPos) (maskIndicesDeep unfoldPriv env) 0 args
     Bind _ _ (Lam {}) sc => case args of
       (a :: rest) => maskIndicesDeep unfoldPriv env (foldl (\acc, x => App afc acc x) (subst a sc) rest)
       []          => pure tm
@@ -295,11 +308,9 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
             Just (pmLen, relPos) <- fnRelevantParamPos fullN
               | Nothing => do
                   stuck <- if unfoldPriv then isStuckDataCall fullN tm else pure False
-                  if stuck
-                    then pure (Erased EmptyFC Placeholder)
+                  if stuck then pure (Erased EmptyFC Placeholder)
                     else foldl (\acc, x => App afc acc x) h <$> traverse (maskIndicesDeep unfoldPriv env) args
-            args' <- maskFnArgs 0 pmLen relPos args
-            pure (foldl (\acc, x => App afc acc x) h args')
+            foldl (\acc, x => App afc acc x) h <$> maskPosList (\i => i >= pmLen || NatSet.elem i relPos) (maskIndicesDeep unfoldPriv env) 0 args
       case (isBasicsCompose fullN, args) of
         (True, [_, _, _, f, g]) => maskIndicesDeep unfoldPriv env (mkComposeLam afc f g)
         _ => if !(isNonRecTypeAlias fullN)
@@ -313,54 +324,27 @@ maskIndicesDeep unfoldPriv env tm@(App afc _ _) =
     _ => do
       h' <- maskIndicesDeep unfoldPriv env h
       foldl (\acc, x => App afc acc x) h' <$> traverse (maskIndicesDeep unfoldPriv env) args
-  where
-    maskArgList : Nat -> NatSet -> List (Term vs) -> Core (List (Term vs))
-    maskArgList _ _ [] = pure []
-    maskArgList i ppos (x :: xs) = do
-      x' <- if NatSet.elem i ppos then maskIndicesDeep unfoldPriv env x else pure (Erased EmptyFC Placeholder)
-      (x' ::) <$> maskArgList (S i) ppos xs
-
-    maskFnArgs : Nat -> Nat -> NatSet -> List (Term vs) -> Core (List (Term vs))
-    maskFnArgs _ _ _ [] = pure []
-    maskFnArgs i pmLen ppos (x :: xs) = do
-      x' <- if i >= pmLen || NatSet.elem i ppos
-              then maskIndicesDeep unfoldPriv env x
-              else pure (Erased EmptyFC Placeholder)
-      (x' ::) <$> maskFnArgs (S i) pmLen ppos xs
-maskIndicesDeep unfoldPriv env (Bind fc x b@(Pi bfc rig info dom) sc) = do
-  dom' <- maskIndicesDeep unfoldPriv env dom; sc' <- maskIndicesDeep unfoldPriv (b :: env) sc
-  pure (Bind fc x (Pi bfc rig info dom') sc')
+maskIndicesDeep unfoldPriv env (Bind fc x b@(Pi bfc rig info dom) sc) =
+  Bind fc x (Pi bfc rig info !(maskIndicesDeep unfoldPriv env dom)) <$> maskIndicesDeep unfoldPriv (b :: env) sc
 maskIndicesDeep unfoldPriv env (Bind fc x b@(Lam bfc rig info _) sc) =
-  let r' = if unfoldPriv then top else rig
-      wrap : Term (x :: vs) -> Term vs
-      wrap sc' = case sc' of
-        App _ f' (Local _ _ 0 _) =>
-          if not (NatSet.elem 0 (freeIndicesSet 0 f'))
-            then subst (Erased EmptyFC Placeholder) f'
-            else Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc'
-        _ => Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc'
-  in case sc of
-    App _ f (Local _ _ 0 _) =>
-      if not (NatSet.elem 0 (freeIndicesSet 0 f))
-        then maskIndicesDeep unfoldPriv env (subst (Erased EmptyFC Placeholder) f)
-        else wrap <$> maskIndicesDeep unfoldPriv (b :: env) sc
-    _ => wrap <$> maskIndicesDeep unfoldPriv (b :: env) sc
+  let r' = if unfoldPriv then top else rig in
+  case etaDrop sc of
+    Just f' => maskIndicesDeep unfoldPriv env f'
+    Nothing => etaWrapLam fc x bfc r' info <$> maskIndicesDeep unfoldPriv (b :: env) sc
 maskIndicesDeep unfoldPriv env (TDelayed fc r t)      = TDelayed fc r <$> maskIndicesDeep unfoldPriv env t
 maskIndicesDeep unfoldPriv env (As fc u a p)          = As fc u a <$> maskIndicesDeep unfoldPriv env p
 maskIndicesDeep unfoldPriv env (Erased fc (Dotted t)) = Erased fc . Dotted <$> maskIndicesDeep unfoldPriv env t
 maskIndicesDeep unfoldPriv env (Ref rfc Func fn) = do
   fullN <- toFullNames fn
   t' <- normaliseFullTerm (Ref rfc Func fullN)
-  let progressed = case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
-  if progressed then maskIndicesDeep unfoldPriv env (Core.Name.Scoped.embed t') else pure (Ref rfc Func fn)
+  if case fst (unwindApp t') of Ref _ Func fn' => fn' /= fullN; _ => True
+    then maskIndicesDeep unfoldPriv env (Core.Name.Scoped.embed t')
+    else pure (Ref rfc Func fn)
 maskIndicesDeep unfoldPriv env tm@(Meta _ _ _ _) = do
-  defs <- get Ctxt
-  tmR <- toResolvedNames tm
+  defs <- get Ctxt; tmR <- toResolvedNames tm
   v <- nfOpts (evaluationOf OfNormaliseTypes) defs env tmR
   tm' <- quote (clearDefs defs) env v >>= toFullNames
-  case tm' of
-    Meta {} => pure tm'
-    _       => maskIndicesDeep unfoldPriv env tm'
+  case tm' of Meta {} => pure tm'; _ => maskIndicesDeep unfoldPriv env tm'
 maskIndicesDeep _ _ other = pure other
 
 mutual
@@ -382,31 +366,23 @@ mutual
             fullN <- toFullNames tn
             case (classifyTyConName fullN, args) of
               (Just STFin, [nTm]) => App afc h . finLayoutIndex <$> closedNatBound nTm
-              (Just stc, _) => do
-                args' <- maskNonParams 0 (specialTyConRelPos stc) args
-                pure (foldl (\acc, x => App afc acc x) h args')
+              (Just stc, _) => foldl (\acc, x => App afc acc x) h <$> maskNonParams 0 (specialTyConRelPos stc) args
               (Nothing, _) => do
                 relPos <- extractHoInstClosed fullN args >>= relevantParamPos fullN
-                args' <- maskNonParams 0 relPos args
-                pure (foldl (\acc, x => App afc acc x) h args')
+                foldl (\acc, x => App afc acc x) h <$> maskNonParams 0 relPos args
           Ref _ (DataCon _ _) dn => do
-            fullD <- toFullNames dn
-            defs <- get Ctxt
+            fullD <- toFullNames dn; defs <- get Ctxt
             erFlags <- case !(lookupCtxtExact fullD defs.gamma) of
                          Just cdef => ctorErasedFlags (length args) cdef.type
                          Nothing   => pure (replicate (length args) False)
-            args' <- traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed unfoldPriv x)
-                              (zip erFlags args)
-            pure (foldl (\acc, x => App afc acc x) h args')
+            foldl (\acc, x => App afc acc x) h <$>
+              traverse (\(isEr, x) => if isEr then pure (Erased EmptyFC Placeholder) else maskIndicesClosed unfoldPriv x) (zip erFlags args)
           Ref _ Func fn => do
             fullN <- toFullNames fn
             let maskFn = do
                   Just (pmLen, relPos) <- fnRelevantParamPos fullN
-                    | Nothing => do
-                        stuck <- if unfoldPriv then isStuckDataCall fullN tm else pure False
-                        pure (if stuck then Erased EmptyFC Placeholder else tm)
-                  args' <- maskFnClosed unfoldPriv 0 pmLen relPos args
-                  pure (foldl (\acc, x => App afc acc x) h args')
+                    | Nothing => pure (if unfoldPriv && !(isStuckDataCall fullN tm) then Erased EmptyFC Placeholder else tm)
+                  foldl (\acc, x => App afc acc x) h <$> maskPosList (\i => i >= pmLen || NatSet.elem i relPos) (maskIndicesClosed unfoldPriv) 0 args
             case args of
               [_, _, v] =>
                 if isBasicsConst fullN
@@ -415,49 +391,26 @@ mutual
               [_, _, _, f, g] => if isBasicsCompose fullN then maskIndicesClosed unfoldPriv (mkComposeLam afc f g) else maskFn
               _ => maskFn
           _ => pure tm
-      Bind fc x b@(Pi bfc rig info dom) sc =>
-        do dom' <- maskIndicesClosed unfoldPriv dom
-           sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
-                    then maskIndicesDeep unfoldPriv (b :: Env.empty) sc
-                    else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-           pure (Bind fc x (Pi bfc rig info dom') sc')
+      Bind fc x b@(Pi bfc rig info dom) sc => do
+        dom' <- maskIndicesClosed unfoldPriv dom
+        sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
+                 then maskIndicesDeep unfoldPriv (b :: Env.empty) sc
+                 else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
+        pure (Bind fc x (Pi bfc rig info dom') sc')
       Bind fc x b@(Lam bfc rig info _) sc =>
-        let r' = if unfoldPriv then top else rig
-            wrap : Term [x] -> ClosedTerm
-            wrap sc' = case sc' of
-              App _ f' (Local _ _ 0 _) =>
-                if not (NatSet.elem 0 (freeIndicesSet 0 f'))
-                  then subst (Erased EmptyFC Placeholder) f'
-                  else Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc'
-              _ => Bind fc x (Lam bfc r' info (Erased EmptyFC Placeholder)) sc'
-        in case sc of
-          App _ f (Local _ _ 0 _) =>
-            if not (NatSet.elem 0 (freeIndicesSet 0 f))
-              then maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) f)
-              else wrap <$> maskIndicesDeep unfoldPriv (b :: Env.empty) sc
-          _ => do
-            sc' <- if NatSet.elem 0 (freeIndicesSet 0 sc)
-                     then maskIndicesDeep unfoldPriv (b :: Env.empty) sc
-                     else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
-            pure (wrap sc')
+        let r' = if unfoldPriv then top else rig in
+        case etaDrop sc of
+          Just f' => maskIndicesClosed unfoldPriv f'
+          Nothing => etaWrapLam fc x bfc r' info <$>
+            if NatSet.elem 0 (freeIndicesSet 0 sc)
+              then maskIndicesDeep unfoldPriv (b :: Env.empty) sc
+              else weaken <$> maskIndicesClosed unfoldPriv (subst (Erased EmptyFC Placeholder) sc)
       TDelayed fc r t      => TDelayed fc r <$> maskIndicesClosed unfoldPriv t
       As fc u a p          => As fc u a <$> maskIndicesClosed unfoldPriv p
       Erased fc (Dotted t) => Erased fc . Dotted <$> maskIndicesClosed unfoldPriv t
       other                => pure other
 
-  maskFnClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                 Bool -> Nat -> Nat -> NatSet -> List ClosedTerm -> Core (List ClosedTerm)
-  maskFnClosed _ _ _ _ [] = pure []
-  maskFnClosed unfoldPriv i pmLen ppos (x :: xs) = do
-    x' <- if i >= pmLen || NatSet.elem i ppos
-            then maskIndicesClosed unfoldPriv x
-            else pure (Erased EmptyFC Placeholder)
-    (x' ::) <$> maskFnClosed unfoldPriv (S i) pmLen ppos xs
-
   public export
   maskNonParams : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                   Nat -> NatSet -> List ClosedTerm -> Core (List ClosedTerm)
-  maskNonParams _ _ [] = pure []
-  maskNonParams idx ppos (a :: as) = do
-    a' <- if NatSet.elem idx ppos then maskIndicesClosed True a else pure (Erased EmptyFC Placeholder)
-    (a' ::) <$> maskNonParams (S idx) ppos as
+  maskNonParams idx ppos = maskPosList (\i => NatSet.elem i ppos) (maskIndicesClosed True) idx

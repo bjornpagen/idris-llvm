@@ -117,14 +117,16 @@ atSlot (S i) (LIndex _ rest) = Var.later <$> atSlot i rest
 atSlot (S i) (LTerm _ _ rest) = Var.later <$> atSlot i rest
 atSlot i (LWitness _ rest) = atSlot i rest
 
+mapBoundRefs : (FC -> Ident -> Int -> ClosedTerm) -> ClosedTerm -> ClosedTerm
+mapBoundRefs f t@(Ref fc Bound (MN nm k)) = if k >= 0 then f fc nm k else t
+mapBoundRefs f (App fc fn a) = App fc (mapBoundRefs f fn) (mapBoundRefs f a)
+mapBoundRefs f (As fc u a p) = As fc u (mapBoundRefs f a) (mapBoundRefs f p)
+mapBoundRefs f (Erased fc (Dotted p)) = Erased fc (Dotted (mapBoundRefs f p))
+mapBoundRefs f (TDelayed fc r t) = TDelayed fc r (mapBoundRefs f t)
+mapBoundRefs _ t = t
+
 shiftBoundRefs : Nat -> ClosedTerm -> ClosedTerm
-shiftBoundRefs d t@(Ref fc Bound (MN nm k)) =
-  if k >= 0 then Ref fc Bound (MN nm (k + cast d)) else t
-shiftBoundRefs d (App fc f a) = App fc (shiftBoundRefs d f) (shiftBoundRefs d a)
-shiftBoundRefs d (As fc u a p) = As fc u (shiftBoundRefs d a) (shiftBoundRefs d p)
-shiftBoundRefs d (Erased fc (Dotted p)) = Erased fc (Dotted (shiftBoundRefs d p))
-shiftBoundRefs d (TDelayed fc r t) = TDelayed fc r (shiftBoundRefs d t)
-shiftBoundRefs _ t = t
+shiftBoundRefs d = mapBoundRefs (\fc, nm, k => Ref fc Bound (MN nm (k + cast d)))
 
 export
 linkIndex : Nat -> Nat -> LocalEnv vs -> LocalEnv vs
@@ -176,18 +178,18 @@ derefIndex i env = go 0 i env
     go base k     (LWitness _ vs) = go base k vs
     go base k     _               = base + k
 
+canRefineVal : LocalVal -> Bool
+canRefineVal VErased           = True
+canRefineVal (VStatic _)       = True
+canRefineVal (VStaticCap _ []) = True
+canRefineVal _                 = False
+
 ||| True when slot `i` can still be refined from erased/static to a runtime value.
 public export
 canRefineLocal : Nat -> LocalEnv vars -> Bool
 canRefineLocal _ LNil = False
-canRefineLocal Z (LCons VErased _) = True
-canRefineLocal Z (LCons (VStatic _) _) = True
-canRefineLocal Z (LCons (VStaticCap _ []) _) = True
-canRefineLocal Z (LCons _ _) = False
-canRefineLocal Z (LTerm _ VErased _) = True
-canRefineLocal Z (LTerm _ (VStatic _) _) = True
-canRefineLocal Z (LTerm _ (VStaticCap _ []) _) = True
-canRefineLocal Z (LTerm _ _ _) = False
+canRefineLocal Z (LCons v _) = canRefineVal v
+canRefineLocal Z (LTerm _ v _) = canRefineVal v
 canRefineLocal Z (LIndex ref vs) = canRefineLocal ref.varIdx vs
 canRefineLocal (S k) (LCons _ vs) = canRefineLocal k vs
 canRefineLocal (S k) (LIndex _ vs) = canRefineLocal k vs
@@ -239,38 +241,27 @@ substClosedAt (S k) (_ :: ts) fallback = substClosedAt k ts fallback
 substClosedAt _     []        fallback = fallback
 
 expandBoundRefs : SubstEnv vs [] -> ClosedTerm -> ClosedTerm
-expandBoundRefs sub t@(Ref _ Bound (MN _ k)) = if k >= 0 then substClosedAt (cast k) sub t else t
-expandBoundRefs sub (App afc f a) = App afc (expandBoundRefs sub f) (expandBoundRefs sub a)
-expandBoundRefs sub (As afc u a p) = As afc u (expandBoundRefs sub a) (expandBoundRefs sub p)
-expandBoundRefs sub (Erased afc (Dotted p)) = Erased afc (Dotted (expandBoundRefs sub p))
-expandBoundRefs sub (TDelayed afc r t) = TDelayed afc r (expandBoundRefs sub t)
-expandBoundRefs _ t = t
+expandBoundRefs sub = mapBoundRefs (\fc, nm, k => substClosedAt (cast k) sub (Ref fc Bound (MN nm k)))
+
+refinedTermOf : LocalVal -> ClosedTerm -> ClosedTerm
+refinedTermOf (VRefined _ _ sh) fb = if concreteRefined sh then sh else fb
+refinedTermOf (VStatic stm) fb     = if concreteRefined stm then stm else fb
+refinedTermOf _ fb                 = fb
 
 buildRefinedSubst : FC -> Nat -> LocalEnv vs -> (SubstEnv vs [], List (ClosedTerm, ClosedTerm))
 buildRefinedSubst _ _ LNil = ([], [])
-buildRefinedSubst fc i (LCons (VRefined _ _ sh) vs) =
+buildRefinedSubst fc i (LCons v vs) =
   let (rest, eqs) = buildRefinedSubst fc (S i) vs
-  in ((if concreteRefined sh then sh else Ref fc Bound (MN (known Kx) (cast i))) :: rest, eqs)
-buildRefinedSubst fc i (LCons (VStatic stm) vs) =
-  let (rest, eqs) = buildRefinedSubst fc (S i) vs
-  in ((if concreteRefined stm then stm else Ref fc Bound (MN (known Kx) (cast i))) :: rest, eqs)
-buildRefinedSubst fc i (LCons _ vs) =
-  let (rest, eqs) = buildRefinedSubst fc (S i) vs
-  in (Ref fc Bound (MN (known Kx) (cast i)) :: rest, eqs)
+  in (refinedTermOf v (Ref fc Bound (MN (known Kx) (cast i))) :: rest, eqs)
 buildRefinedSubst fc i (LIndex x vs) =
   let (rest, eqs) = buildRefinedSubst fc (S i) vs
   in (lookupClosedSubst x.varIdx rest x.varPrf :: rest, eqs)
 buildRefinedSubst fc i (LTerm t v vs) =
   let (rest, eqs) = buildRefinedSubst fc (S i) vs
-      tm = case v of
-             VRefined _ _ sh => if concreteRefined sh then sh else expandBoundRefs rest t
-             VStatic stm     => if concreteRefined stm then stm else expandBoundRefs rest t
-             _               => expandBoundRefs rest t
-  in (tm :: rest, eqs)
+  in (refinedTermOf v (expandBoundRefs rest t) :: rest, eqs)
 buildRefinedSubst fc i (LWitness eqs vs) =
   let (sub, more) = buildRefinedSubst fc i vs
-      expanded = map (\(l, r) => (expandBoundRefs sub l, expandBoundRefs sub r)) eqs
-  in (sub, expanded ++ more)
+  in (sub, map (\(l, r) => (expandBoundRefs sub l, expandBoundRefs sub r)) eqs ++ more)
 
 ||| Like `closeWithIndexRefs`, but expands concrete constructor refinements
 ||| (`VRefined _ _ sh` without placeholders), `VStatic` terms, and `LTerm`
@@ -334,23 +325,18 @@ collectCaptureSlotsWith keepIdx = go 0
     tagCaps _ _ []             = []
     tagCaps i j ((u, t) :: rs) = (i, j, u, t) :: tagCaps i (S j) rs
 
+    valSlots : Nat -> LocalVal -> List (Nat, Nat, UOpId, Ty)
+    valSlots i v = if not (keepIdx i) then [] else case v of
+      VRuntime u t      => [(i, 0, u, t)]
+      VRefined u t _    => [(i, 0, u, t)]
+      VStaticCap _ caps => tagCaps i 0 caps
+      _                 => []
+
     go : Nat -> LocalEnv vs -> List (Nat, Nat, UOpId, Ty)
-    go _ LNil = []
-    go i (LCons v rest) =
-      if not (keepIdx i) then go (S i) rest
-      else case v of
-        VRuntime u t    => (i, 0, u, t) :: go (S i) rest
-        VRefined u t _    => (i, 0, u, t) :: go (S i) rest
-        VStaticCap _ caps => tagCaps i 0 caps ++ go (S i) rest
-        _                 => go (S i) rest
-    go i (LIndex _ rest) = go (S i) rest
-    go i (LTerm _ v rest) =
-      if not (keepIdx i) then go (S i) rest
-      else case v of
-        VRuntime u t      => (i, 0, u, t) :: go (S i) rest
-        VRefined u t _    => (i, 0, u, t) :: go (S i) rest
-        VStaticCap _ caps => tagCaps i 0 caps ++ go (S i) rest
-        _                 => go (S i) rest
+    go _ LNil             = []
+    go i (LCons v rest)   = valSlots i v ++ go (S i) rest
+    go i (LIndex _ rest)  = go (S i) rest
+    go i (LTerm _ v rest) = valSlots i v ++ go (S i) rest
     go i (LWitness _ rest) = go i rest
 
 ||| Collect every capture slot `(envIdx, subIdx, uid, ty)` referenced by `freeSet`,
@@ -371,24 +357,18 @@ remapEnvCaps mapping = go 0
     remapCaps _ _ []             = []
     remapCaps i j ((u, t) :: rs) = fromMaybe (u, t) (findSlot i j mapping) :: remapCaps i (S j) rs
 
+    remapVal : Nat -> LocalVal -> LocalVal
+    remapVal i (VRuntime u t)      = let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t'
+    remapVal i (VRefined u t stm)  = let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRefined u' t' stm
+    remapVal i (VStaticCap stm cs) = VStaticCap stm (remapCaps i 0 cs)
+    remapVal _ v                   = v
+
     go : Nat -> LocalEnv vs -> LocalEnv vs
-    go _ LNil = LNil
+    go _ LNil              = LNil
     go i (LIndex ref rest) = LIndex ref (go (S i) rest)
-    go i (LTerm t v rest) =
-      let v' = case v of
-                 VRuntime u ty       => let (u', ty') = fromMaybe (u, ty) (findSlot i 0 mapping) in VRuntime u' ty'
-                 VRefined u ty stm   => let (u', ty') = fromMaybe (u, ty) (findSlot i 0 mapping) in VRefined u' ty' stm
-                 VStaticCap stm caps => VStaticCap stm (remapCaps i 0 caps)
-                 _                   => v
-      in LTerm t v' (go (S i) rest)
+    go i (LTerm t v rest)  = LTerm t (remapVal i v) (go (S i) rest)
     go i (LWitness eqs rest) = LWitness eqs (go i rest)
-    go i (LCons v rest) =
-      let v' = case v of
-                 VRuntime u t      => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRuntime u' t'
-                 VRefined u t stm    => let (u', t') = fromMaybe (u, t) (findSlot i 0 mapping) in VRefined u' t' stm
-                 VStaticCap stm caps => VStaticCap stm (remapCaps i 0 caps)
-                 _                   => v
-      in LCons v' (go (S i) rest)
+    go i (LCons v rest)    = LCons (remapVal i v) (go (S i) rest)
 
 public export
 peelCapLams : {0 vars : Scope} -> LocalEnv vars -> Term vars -> List (UOpId, Ty) -> List (Term vars) ->
