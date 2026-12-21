@@ -8,8 +8,8 @@ module FuzzWire
 import Data.Bits
 import Data.Fin
 import Data.List
-import Data.Maybe
 import Data.Nat
+import Data.SortedMap as SM
 import Data.String
 import Data.Vect
 import Test.Search
@@ -559,7 +559,7 @@ record ArenaModel where
   conIds    : List UOpId
 
 initArenaModel : ArenaModel
-initArenaModel = MkArenaModel 3 [[]] 0 []  -- node 0 = i64 param, node 1 = TSum 1 param, node 2 = TArray 1 i64 param
+initArenaModel = MkArenaModel 3 [SM.empty] 0 []  -- node 0 = i64 param, node 1 = TSum 1 param, node 2 = TArray 1 i64 param
 
 data ArenaCmd : ArenaModel -> Type where
   AConst     : ConstChoice -> ArenaCmd s
@@ -785,7 +785,7 @@ execArenaStep mut st _ (ABarrier bk) _ _ =
   let (op, ty, srcs, arg) = barrierOpInfo bk
       stEvicted = case (mut, bk) of
         (ArenaSkipBarrierEvict, BKBarrier) => st
-        (ArenaEvictPureAlu, _) => setScopes (map (const []) st.scopes) st
+        (ArenaEvictPureAlu, _) => setScopes (map (const SM.empty) st.scopes) st
         _ => barrierScopes st
       (_, st1) = allocNode op 0 ty 0 srcs arg stEvicted
   in Right (st1, StepAccepted)
