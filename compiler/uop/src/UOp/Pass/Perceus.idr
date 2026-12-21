@@ -104,6 +104,7 @@ record FnMutEnv (0 s : Type) where
   nextIdRef         : STRef s Nat
   newNodesVec       : STVec s UOpNode
   rgnCount, rgnCap  : Nat
+  paramCtors        : List (UOpId, Nat)
   counters          : MemCounters s
   optNotes          : OptNoteLog s
 
@@ -413,8 +414,8 @@ visitDrops env layouts stmts visit = walk 0 Nothing stmts
         let Just si = findSum sid layouts | Nothing => pure ()
         -- Establish the source at retirement. A later choice of arm
         -- cannot justify a reset that executes before the switch.
-        Just cid <- findKnownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl)
-                      (S env.rgnCount) nd.home x
+        Just cid <- map (<|> lookup x env.paramCtors)
+                      (findKnownCtorIdST si (resultAtST env.defs) (lookupST env.rgnTbl) (S env.rgnCount) nd.home x)
           | Nothing => whenST (sumHasHeapCell si.repr)
                          (emitOptNoteST env.optNotes PassPerceusReuse env.fnName (SubjNode x) (OptDeclined DeclReuseUnknownTag))
         Just bytes <- pure (cellBytes si cid) | Nothing => pure ()
@@ -1105,7 +1106,9 @@ aliases n = case n.ty of
 extra : Nat -> UOpNode -> Nat
 extra k n = case fieldsOf n of
   Just (_,_,xs) => S (k + length xs)
-  Nothing => if isNil (aliases n) then k else S k
+  Nothing => case n.instr of
+    InstReset _ => S k
+    _ => if isNil (aliases n) then k else S k
 
 -- A direct result is known only when every possible return is covered.
 -- Forwarded and multiple returns are left open.
@@ -1515,8 +1518,8 @@ indexSupply names links f = do
             path <- siteOf r p
             pure ({ afterCut $= ((path,dst) ::) } g)
           ReturnedCell => pending from dst p g
-      offer : RegionId -> Nat -> UOpId -> ST s ()
-      offer r dst u = do
+      offer : Bool -> RegionId -> Nat -> UOpId -> ST s ()
+      offer checkChildren r dst u = do
         -- Only a single direct offer in a non-reentrant scope can
         -- exclude a sibling projection. A second offer or any unproven
         -- retirement widens the path permanently.
@@ -1531,11 +1534,11 @@ indexSupply names links f = do
           insertNatMap offers p !(projected r dst p !(readUses p))
           Just (_,src) <- lookupNatMap origin p | Nothing => pure ()
           whenST !(testBitST links.loans src) (consNatMap links.upstream dst (BorrowedParent src))
-        forEachST !(lookupNatMapOr nested u []) $ \(leaf,pc,threat) => do
-          use <- siteOf r root
-          case overlap threat use of
-            Apart _ => pure ()
-            Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnName u SharedChild) ::)
+        whenST checkChildren $ forEachST !(lookupNatMapOr nested u []) $ \(leaf,pc,threat) => do
+            use <- siteOf r root
+            case overlap threat use of
+              Apart _ => pure ()
+              Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnName u SharedChild) ::)
         Just (home, source) <- lookupNatMap origin root | Nothing => do
           Just v <- resultAtST defs u | Nothing => refuse dst root Unproven
           let AtCtor c = directTag v | EveryCtor => refuse dst root Unproven
@@ -1550,7 +1553,7 @@ indexSupply names links f = do
         intact r dst root home
       actuals : RegionId -> Nat -> List UOpId -> ST s ()
       actuals _ _ [] = pure ()
-      actuals r dst (u :: us) = offer r dst u >> actuals r (S dst) us
+      actuals r dst (u :: us) = offer True r dst u >> actuals r (S dst) us
   forEachST f.regions $ \r => do
     whenJustST r.parent (\p => consNatMap children p r.rgnId)
     pos <- readSTRef next
@@ -1573,11 +1576,10 @@ indexSupply names links f = do
       unlessST (supplied && a.argMode /= Borrow) $
         refuse k a.argId (if a.argMode == Borrow then BorrowedInput else UnknownInput)
   forEachST f.nodes $ \n => do
-    let TSum _ = n.ty | _ => pure ()
     let add = \k => insertNatMap origin n.nodeId (n.home,k)
-    case (n.instr,n.src) of
-      (InstCall name, _) => whenJustST (smLookup name names) (add . (.result))
-      (InstField _ _ _, [_]) => pure ()
+    case (n.ty,n.instr,n.src) of
+      (TSum _, InstCall name, _) => whenJustST (smLookup name names) (add . (.result))
+      (_, InstField _ _ _, [_]) => pure ()
       _ => do
         k <- readSTRef next
         let new = extra k n
@@ -1642,18 +1644,27 @@ indexSupply names links f = do
 
       case n.instr of
         InstReset _ => whenJustST (head' n.src) $ \u => do
-          Just (home,k) <- lookupNatMap origin u | _ => pure ()
           tag <- resetDemand blocks decisions f.regions n.home u
           let demand = maybe EveryCtor AtCtor tag
-          modifyNatMap links.resetTags k (\old => Just (maybe demand (cover demand) old))
-          _ <- pushWorklist links.recycled k
-          g <- readUses u
-          once <- dominates f.root n.home
-          borrowed <- testBitST links.loans k
-          -- Only disjoint retirements can share an obligation.
-          cut <- ifST (once && not borrowed) (map Just (siteOf n.home u)) (pure Nothing)
-          insertNatMap offers u (recordReset cut k g)
-          intact n.home k u home
+              mark = \k => do
+                modifyNatMap links.resetTags k (\old => Just (maybe demand (cover demand) old))
+                _ <- pushWorklist links.recycled k
+                pure ()
+          case !(lookupNatMap origin u) of
+            Just (home,k) => do
+              mark k
+              g <- readUses u
+              once <- dominates f.root n.home
+              borrowed <- testBitST links.loans k
+              -- Only disjoint retirements can share an obligation.
+              cut <- ifST (once && not borrowed) (map Just (siteOf n.home u)) (pure Nothing)
+              insertNatMap offers u (recordReset cut k g)
+              intact n.home k u home
+            Nothing => whenJustST !(lookupNatMap origin n.nodeId) $ \(_,k) => do
+              offer False n.home k u
+              edges <- ancestry f.nodes u []
+              whenJustST !(lookupNatMap origin (sourceOf u edges)) (\(_,src) => consNatMap links.downstream src k)
+              mark k
         InstJump r => do
           Just slot <- lookupNatMap sites r | Nothing => pure ()
           actuals n.home slot n.src
@@ -1664,10 +1675,10 @@ indexSupply names links f = do
           whenST exits (link fn.result dst.result))
         InstReturn => do
           exits <- testBitST returns n.home
-          whenST exits (forEachST n.src (offer n.home fn.result))
+          whenST exits (forEachST n.src (offer True n.home fn.result))
         _ => unlessST (isNil (aliases n)) $ do
           Just (_,k) <- lookupNatMap origin n.nodeId | _ => pure ()
-          forEachST (aliases n) (offer n.home k)
+          forEachST (aliases n) (offer True n.home k)
 
   groups <- readSTRef links.uses
   writeSTRef links.uses !(foldNatMap (\acc, v, g => case g of
@@ -1890,7 +1901,7 @@ runPerceusOnFnST calls layouts counters noteLog fg =
   ifST (isNil fg.nodes || isNil fg.regions) (pure fg) $ do
     idx <- buildFnIndexST layouts fg
     nxtRef <- newSTRef idx.nodeCap; newVec <- newSTVec 32
-    let env = MkFnMutEnv fg.fnName fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap counters noteLog
+    let env = MkFnMutEnv fg.fnName fg.retTy idx.defs idx.rgnTbl nxtRef newVec idx.rgnCount idx.rgnCap (calleeParamCtors fg.fnName calls) counters noteLog
     let isoRoots = map (.rgnId) (filter (\rn => rn.rgnId /= fg.root && isIsolatedKind rn.kind) fg.regions)
     forEachST (fg.root :: isoRoots) (runPerceusForScopeST calls idx env)
     runReusePairingOnEnvST env layouts (map (.rgnId) fg.regions)
@@ -1902,7 +1913,8 @@ runPerceusOnFnST calls layouts counters noteLog fg =
 -- compares represented words, so also check the original integer bits.
 sameInputs : CalleeModes -> CalleeModes -> FnGraph -> FnGraph -> FnGraph -> Bool
 sameInputs earlier current f g result =
-  result.fnName == f.fnName && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
+  result.fnName == f.fnName && calleeParamCtors f.fnName earlier == calleeParamCtors f.fnName current
+    && { nodes := [] } f == { nodes := [] } g && agree f.nodes g.nodes
   where
     same : UOpNode -> UOpNode -> Bool
     same x y = case directCall x of

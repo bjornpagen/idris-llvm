@@ -173,9 +173,8 @@ unpackResult env owner scope caller cal site = do
 -- callees: a `musttail` jump costs one branch, whereas splicing hundreds of
 -- large arms inflates frames, drags non-cyclic callees into cyclic SCCs,
 -- and triggers superlinear backend codegen.
-wholeBody : ProfileHints -> String -> FnInlineInfo -> FnGraph -> Nat -> Nat -> Nat -> Bool -> Bool -> Bool -> Maybe Expansion
-wholeBody prof callerNm info cal callerNodes callerRgns count tail retained allowRetained =
-  if retained && not allowRetained then Nothing else
+wholeBody : ProfileHints -> String -> FnInlineInfo -> FnGraph -> Nat -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
+wholeBody prof callerNm info cal callerNodes callerRgns count tail retained =
   let hotCaller = fnHotness prof callerNm == HotHint
       callerFits = (callerNodes <= 256 && callerRgns <= 16)
                    || (hotCaller && callerNodes <= 384 && callerRgns <= 32) in
@@ -302,13 +301,13 @@ explainInlineDecline info count tail retained =
 -- moderate-sized callee even across joins or multiple call sites. Never retires
 -- a retained function, never bypasses `hasSingleUseBlock` or `hasBlockOp`, and
 -- only copies a retained callee when the pre-inline boundary will also be checked.
-hotProfileChoice : ProfileHints -> String -> FnGraph -> FnInlineInfo -> Nat -> Nat -> Bool -> Bool -> Bool -> Maybe Expansion
-hotProfileChoice prof callerNm cal info callerNodes callerRgns tail retained allowRetained =
+hotProfileChoice : ProfileHints -> String -> FnGraph -> FnInlineInfo -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
+hotProfileChoice prof callerNm cal info callerNodes callerRgns tail retained =
   if isHotCallEdge prof callerNm cal.fnName
      && callerNodes <= 384 && callerRgns <= 24
      && not info.hasSingleUseBlock && not info.hasBlockOp
      && info.hasExitVal && info.rgnCount <= 20 && info.nodeCount <= 128
-     && (not retained || (allowRetained && tail))
+     && (not retained || tail)
     then Just (Body False)
     else Nothing
 
@@ -332,10 +331,10 @@ visit env owner sweep arm u = do
   retained <- testBitST env.retained ci
   cNodes <- readSTRef sweep.curNodes
   cRgns  <- readSTRef sweep.curRgns
-  (mChoice, hotBoosted) <- case arm of
+  (mChoice, hotBoosted) <- ifST (retained && not env.allowRetained) (pure (Nothing, False)) $ case arm of
     Just _ => map (\x => (x, False)) (peel env sweep.scope key cal info n arm)
     Nothing =>
-      case wholeBody env.profile caller.fnName info cal cNodes cRgns count tail retained env.allowRetained of
+      case wholeBody env.profile caller.fnName info cal cNodes cRgns count tail retained of
         Just w => pure (Just w, False)
         Nothing => do
           cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
@@ -356,7 +355,7 @@ visit env owner sweep arm u = do
             (do peeled <- peel env sweep.scope key cal info n Nothing
                 case peeled of
                   Just p => pure (Just p, False)
-                  Nothing => case hotProfileChoice env.profile caller.fnName cal info cNodes cRgns tail retained env.allowRetained of
+                  Nothing => case hotProfileChoice env.profile caller.fnName cal info cNodes cRgns tail retained of
                     Just hp => pure (Just hp, True)
                     Nothing => pure (Nothing, False))
   Just choice <- pure mChoice
@@ -378,8 +377,7 @@ visit env owner sweep arm u = do
       | Nothing =>
           emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName) (OptDeclined DeclInlineSpliceFailed)
     let retire = case choice of Body unique => unique; Arm _ _ _ => False
-    whenST (retained && case choice of Body _ => True; Arm _ _ _ => False)
-      (writeSTRef env.copiedRetained True)
+    whenST retained (writeSTRef env.copiedRetained True)
     retireOrDecST env ci retire (additions edit)
     -- Once the cycle closes, do not copy the same switch into its
     -- non-recursive entry. Its call count and graph remain authoritative.

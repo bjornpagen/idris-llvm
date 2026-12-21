@@ -19,6 +19,8 @@ import UOp.Pass.Inline
 import UOp.Pass.InlineCaf
 import UOp.Pass.InlineEnv
 import UOp.Pass.InlineSpec
+import UOp.Pass.Layout
+import UOp.Pass.Perceus
 import UOp.Pass.Pipeline
 import UOp.Pass.Rewrite
 import UOp.Pass.StrWriter
@@ -40,27 +42,52 @@ twoInts = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 i64Ty Borrow]
 flagAndInt : List BlockArg
 flagAndInt = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
 
+cStr : UOpId -> RegionId -> String -> UOpNode
+cStr id r s = bindNode id TStr r [] (InstConst (CStr s))
+
+cI64 : UOpId -> RegionId -> Integer -> UOpNode
+cI64 id r n = bindNode id i64Ty r [] (InstConst (CBits W64 Signed n))
+
+catStr : UOpId -> RegionId -> List UOpId -> UOpNode
+catStr id r xs = bindNode id TStr r xs (InstExtCall (BuiltinCall SymStrConcat))
+
+retN : UOpId -> RegionId -> UOpId -> UOpNode
+retN id r v = (mkTermNode id r [v] InstReturn).node
+
+fnRoot : List BlockArg -> List UOpId -> UOpId -> RegionNode
+fnRoot args ss t = MkRegionNode 0 Nothing RgnFnBody args [] ss t
+
+swArm : RegionId -> RegionId -> List UOpId -> UOpId -> RegionNode
+swArm r p ss t = MkRegionNode r (Just p) RgnSwitchArm [] [] ss t
+
+wrapParen : UOpId -> RegionId -> String -> String -> UOpId -> List UOpNode
+wrapParen base r l rS mid =
+  [ cStr base r l, cStr (base + 1) r rS
+  , catStr (base + 2) r [base, mid, base + 1], retN (base + 3) r (base + 2) ]
+
+swRecHead : UOpId -> UOpId -> UOpNode -> UOpId -> List UOpNode
+swRecHead eq0 nArg baseTerm sub0 =
+  [ cI64 eq0 0 0, bindNode (eq0 + 1) TBool 0 [nArg, eq0] (InstAlu AluEq)
+  , (mkTermNode (eq0 + 2) 0 [eq0 + 1] (InstSwitch [(1, 1)] 2)).node, baseTerm
+  , cI64 sub0 2 1, bindNode (sub0 + 1) i64Ty 2 [nArg, sub0] (InstAlu AluSub) ]
+
 mkGuardLeafMod : UIRModule
 mkGuardLeafMod =
   let safeDiv = MkFnGraph "safe_div" i64Ty 0
         [ bindNode 2 i64Ty 0 [1] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
-        , bindNode 3 i64Ty 0 [0, 2] (InstAlu AluEuclidDiv)
-        , (mkTermNode 4 0 [3] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody twoInts [] [2] 4 ]
+        , bindNode 3 i64Ty 0 [0, 2] (InstAlu AluEuclidDiv), retN 4 0 3 ]
+        [ fnRoot twoInts [2] 4 ]
       caller = MkFnGraph "main_div" i64Ty 0
-        [ bindNode 2 i64Ty 0 [0, 1] (InstCall "safe_div")
-        , (mkTermNode 3 0 [2] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody twoInts [] [2] 3 ]
+        [ bindNode 2 i64Ty 0 [0, 1] (InstCall "safe_div"), retN 3 0 2 ]
+        [ fnRoot twoInts [2] 3 ]
   in MkUIRModule caller.fnName [] [] [safeDiv, caller]
 
 mkConEtaMod : UIRModule
 mkConEtaMod =
   let fg = MkFnGraph "id_pair" pairTy 0
-        [ bindNode 1 i64Ty 0 [0] (InstField 0 0 0)
-        , bindNode 2 i64Ty 0 [0] (InstField 0 0 1)
-        , bindNode 3 pairTy 0 [1, 2] (InstCon 0 0 FreshCell)
-        , (mkTermNode 4 0 [3] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 pairTy Owned] [] [1, 2, 3] 4 ]
+        [ bindNode 1 i64Ty 0 [0] (InstField 0 0 0), bindNode 2 i64Ty 0 [0] (InstField 0 0 1)
+        , bindNode 3 pairTy 0 [1, 2] (InstCon 0 0 FreshCell), retN 4 0 3 ]
+        [ fnRoot [MkBlockArg 0 pairTy Owned] [1, 2, 3] 4 ]
   in MkUIRModule fg.fnName testSums [] [fg]
 
 -- Subtraction distinguishes the two orders of the unboxed join arguments.
@@ -69,59 +96,38 @@ mkProductJoinMod =
   let args = flagAndInt ++ [MkBlockArg 2 i64Ty Borrow]
       fg = MkFnGraph "pick_pair" i64Ty 0
         [ (mkTermNode 3 0 [0] (InstSwitch [(1, 2)] 3)).node
-        , bindNode 5 i64Ty 1 [4] (InstField 0 0 0)
-        , bindNode 6 i64Ty 1 [4] (InstField 0 0 1)
-        , bindNode 7 i64Ty 1 [5, 6] (InstAlu AluSub)
-        , (mkTermNode 8 1 [7] InstReturn).node
-        , bindNode 9 pairTy 2 [1, 2] (InstCon 0 0 FreshCell)
-        , (mkTermNode 10 2 [9] (InstJump 1)).node
-        , bindNode 11 pairTy 3 [2, 1] (InstCon 0 0 FreshCell)
-        , (mkTermNode 12 3 [11] (InstJump 1)).node ]
-        [ MkRegionNode 0 Nothing  RgnFnBody args [(0, 1)] [] 3
+        , bindNode 5 i64Ty 1 [4] (InstField 0 0 0), bindNode 6 i64Ty 1 [4] (InstField 0 0 1)
+        , bindNode 7 i64Ty 1 [5, 6] (InstAlu AluSub), retN 8 1 7
+        , bindNode 9 pairTy 2 [1, 2] (InstCon 0 0 FreshCell), (mkTermNode 10 2 [9] (InstJump 1)).node
+        , bindNode 11 pairTy 3 [2, 1] (InstCon 0 0 FreshCell), (mkTermNode 12 3 [11] (InstJump 1)).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody args [(0, 1)] [] 3
         , MkRegionNode 1 (Just 0) RgnJoin [MkBlockArg 4 pairTy Owned] [] [5, 6] 8
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9] 10
-        , MkRegionNode 3 (Just 0) RgnSwitchArm [] [] [11] 12 ]
+        , swArm 2 0 [9] 10, swArm 3 0 [11] 12 ]
   in MkUIRModule fg.fnName testSums [] [fg]
 
 mkTagWhereMod : UIRModule
 mkTagWhereMod =
   let fg = MkFnGraph "is_just_cond" TBool 0
-        [ bindNode 2 maybeTy 0 [1] (InstCon 1 1 FreshCell)
-        , bindNode 3 maybeTy 0 [] (InstConst (CAtom 1 0))
-        , bindNode 4 maybeTy 0 [0, 2, 3] InstWhere
-        , bindNode 5 u32Ty 0 [4] InstTag
+        [ bindNode 2 maybeTy 0 [1] (InstCon 1 1 FreshCell), bindNode 3 maybeTy 0 [] (InstConst (CAtom 1 0))
+        , bindNode 4 maybeTy 0 [0, 2, 3] InstWhere, bindNode 5 u32Ty 0 [4] InstTag
         , (mkTermNode 6 0 [5] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 7 TBool 1 [] (InstConst (CBool True))
-        , (mkTermNode 8 1 [7] InstReturn).node
-        , bindNode 9 TBool 2 [] (InstConst (CBool False))
-        , (mkTermNode 10 2 [9] InstReturn).node ]
-        [ MkRegionNode 0 Nothing  RgnFnBody flagAndInt [] [2, 4, 5] 6
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 8
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 10 ]
+        , bindNode 7 TBool 1 [] (InstConst (CBool True)), retN 8 1 7
+        , bindNode 9 TBool 2 [] (InstConst (CBool False)), retN 10 2 9 ]
+        [ fnRoot flagAndInt [2, 4, 5] 6, swArm 1 0 [] 8, swArm 2 0 [] 10 ]
   in MkUIRModule fg.fnName testSums [] [fg]
 
 mkThreadJoinMod : UIRModule
 mkThreadJoinMod =
   let fg = MkFnGraph "thread_maybe" i64Ty 0
         [ (mkTermNode 2 0 [0] (InstSwitch [(1, 4)] 5)).node
-        , bindNode 4 u32Ty 1 [3] InstTag
-        , (mkTermNode 5 1 [4] (InstSwitch [(1, 2)] 3)).node
-        , bindNode 6 i64Ty 2 [3] (InstField 1 1 0)
-        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 10))
-        , bindNode 8 i64Ty 2 [6, 7] (InstAlu AluAdd)
-        , (mkTermNode 9 2 [8] InstReturn).node
-        , bindNode 10 i64Ty 3 [] (InstConst (CBits W64 Signed 0))
-        , (mkTermNode 11 3 [10] InstReturn).node
-        , bindNode 12 maybeTy 4 [1] (InstCon 1 1 FreshCell)
-        , (mkTermNode 13 4 [12] (InstJump 1)).node
-        , bindNode 14 maybeTy 5 [] (InstConst (CAtom 1 0))
-        , (mkTermNode 15 5 [14] (InstJump 1)).node ]
-        [ MkRegionNode 0 Nothing  RgnFnBody flagAndInt [(0, 1)] [] 2
+        , bindNode 4 u32Ty 1 [3] InstTag, (mkTermNode 5 1 [4] (InstSwitch [(1, 2)] 3)).node
+        , bindNode 6 i64Ty 2 [3] (InstField 1 1 0), cI64 7 2 10
+        , bindNode 8 i64Ty 2 [6, 7] (InstAlu AluAdd), retN 9 2 8, cI64 10 3 0, retN 11 3 10
+        , bindNode 12 maybeTy 4 [1] (InstCon 1 1 FreshCell), (mkTermNode 13 4 [12] (InstJump 1)).node
+        , bindNode 14 maybeTy 5 [] (InstConst (CAtom 1 0)), (mkTermNode 15 5 [14] (InstJump 1)).node ]
+        [ MkRegionNode 0 Nothing RgnFnBody flagAndInt [(0, 1)] [] 2
         , MkRegionNode 1 (Just 0) RgnJoin [MkBlockArg 3 maybeTy Owned] [] [4] 5
-        , MkRegionNode 2 (Just 1) RgnSwitchArm [] [] [6] 9
-        , MkRegionNode 3 (Just 1) RgnSwitchArm [] [] [] 11
-        , MkRegionNode 4 (Just 0) RgnSwitchArm [] [] [12] 13
-        , MkRegionNode 5 (Just 0) RgnSwitchArm [] [] [] 15 ]
+        , swArm 2 1 [6] 9, swArm 3 1 [] 11, swArm 4 0 [12] 13, swArm 5 0 [] 15 ]
   in MkUIRModule fg.fnName testSums [] [fg]
 
 -- The captured addend stays fixed across the recursive call.
@@ -129,48 +135,30 @@ mkSpecClosMod : UIRModule
 mkSpecClosMod =
   let args = [MkBlockArg 0 closTy Borrow, MkBlockArg 1 i64Ty Borrow]
       applyClos = MkFnGraph "apply_clos" i64Ty 0
-        [ bindNode 2 u32Ty 0 [0] InstTag
-        , (mkTermNode 3 0 [2] (InstSwitch [(0, 1)] 2)).node
-        , bindNode 4 i64Ty 1 [0] (InstField 2 0 0)
-        , bindNode 5 i64Ty 1 [1, 4] (InstAlu AluAdd)
-        , (mkTermNode 6 1 [5] InstReturn).node
+        [ bindNode 2 u32Ty 0 [0] InstTag, (mkTermNode 3 0 [2] (InstSwitch [(0, 1)] 2)).node
+        , bindNode 4 i64Ty 1 [0] (InstField 2 0 0), bindNode 5 i64Ty 1 [1, 4] (InstAlu AluAdd), retN 6 1 5
         , (mkTermNode 7 2 [] (InstCrash CrashPremiseFalse (MkLoc "" 0 0))).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [2] 3
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [4] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 7 ]
+        [ fnRoot args [2] 3, swArm 1 0 [4] 6, swArm 2 0 [] 7 ]
       sumWith = MkFnGraph "sum_with" i64Ty 0
-        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 4 TBool 0 [1, 3] (InstAlu AluEq)
-        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
-        , (mkTermNode 6 1 [2] InstReturn).node
-        , bindNode 7 i64Ty 2 [0, 1] (InstCall "apply_clos")
-        , bindNode 8 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 9 i64Ty 2 [1, 8] (InstAlu AluSub)
-        , bindNode 10 i64Ty 2 [2, 7] (InstAlu AluAdd)
-        , (mkTermNode 11 2 [0, 9, 10] (InstTailCall "sum_with")).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody (args ++ [MkBlockArg 2 i64Ty Borrow]) [] [] 5
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [7] 11 ]
+        (swRecHead 3 1 (retN 6 1 2) 8 ++
+         [ bindNode 7 i64Ty 2 [0, 1] (InstCall "apply_clos")
+         , bindNode 10 i64Ty 2 [2, 7] (InstAlu AluAdd)
+         , (mkTermNode 11 2 [0, 9, 10] (InstTailCall "sum_with")).node ])
+        [ fnRoot (args ++ [MkBlockArg 2 i64Ty Borrow]) [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 11 ]
       entry = MkFnGraph "spec_entry" i64Ty 0
-        [ bindNode 2 closTy 0 [0] (InstCon 2 0 FreshCell)
-        , bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 4 i64Ty 0 [2, 1, 3] (InstCall "sum_with")
-        , (mkTermNode 5 0 [4] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody twoInts [] [2, 4] 5 ]
+        [ bindNode 2 closTy 0 [0] (InstCon 2 0 FreshCell), cI64 3 0 0
+        , bindNode 4 i64Ty 0 [2, 1, 3] (InstCall "sum_with"), retN 5 0 4 ]
+        [ fnRoot twoInts [2, 4] 5 ]
   in MkUIRModule entry.fnName testSums [] [applyClos, sumWith, entry]
 
 mkNonEscapingMemoMod : UIRModule
 mkNonEscapingMemoMod =
   let fg = MkFnGraph "force_local" i64Ty 0
         [ bindNode 1 (TMemo i64Ty) 0 [0] (InstMemoDelay False 1)
-        , bindNode 2 i64Ty 0 [1] (InstMemoForce (MkLoc "" 0 0))
-        , (mkTermNode 3 0 [2] InstReturn).node
-        , bindNode 5 i64Ty 1 [] (InstConst (CBits W64 Signed 3))
-        , bindNode 6 i64Ty 1 [4, 5] (InstAlu AluMul)
-        , bindNode 7 i64Ty 1 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 8 i64Ty 1 [6, 7] (InstAlu AluAdd)
-        , (mkTermNode 9 1 [8] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [1, 2] 3
+        , bindNode 2 i64Ty 0 [1] (InstMemoForce (MkLoc "" 0 0)), retN 3 0 2
+        , cI64 5 1 3, bindNode 6 i64Ty 1 [4, 5] (InstAlu AluMul)
+        , cI64 7 1 1, bindNode 8 i64Ty 1 [6, 7] (InstAlu AluAdd), retN 9 1 8 ]
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [1, 2] 3
         , MkRegionNode 1 (Just 0) RgnMemo [MkBlockArg 4 i64Ty Owned] [] [] 9 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
@@ -178,9 +166,7 @@ signed : Integer -> Val
 signed = mkVBits W64 Signed
 
 checkedEntry : UIRModule -> Either String FnGraph
-checkedEntry m = do
-  _ <- assertOk ("verify @" ++ m.entryName) (verifyModule PhPostDefunc noImports m)
-  findFn m.entryName m
+checkedEntry m = assertOk ("verify @" ++ m.entryName) (verifyModule PhPostDefunc noImports m) *> findFn m.entryName m
 
 eval : UIRModule -> FnGraph -> List Val -> Heap -> Either String Val
 eval m f args heap = map fst (evalFn m f.fnName args heap)
@@ -198,211 +184,100 @@ inlined m = do
 mkPureCafMod : UIRModule
 mkPureCafMod =
   let work = MkFnGraph "work_fn" i64Ty 0
-        [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 2))
-        , bindNode 2 i64Ty 0 [0, 1] (InstAlu AluMul)
-        , (mkTermNode 3 0 [2] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [] 3 ]
+        [ cI64 1 0 2, bindNode 2 i64Ty 0 [0, 1] (InstAlu AluMul), retN 3 0 2 ]
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [] 3 ]
       caf = MkFnGraph "big_const" i64Ty 0
-        [ bindNode 0 i64Ty 0 [] (InstConst (CBits W64 Signed 21))
-        , bindNode 1 i64Ty 0 [0] (InstCall "work_fn")
-        , (mkTermNode 2 0 [1] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [] [] [1] 2 ]
+        [ cI64 0 0 21, bindNode 1 i64Ty 0 [0] (InstCall "work_fn"), retN 2 0 1 ]
+        [ fnRoot [] [1] 2 ]
       entry = MkFnGraph "caf_entry" i64Ty 0
-        [ bindNode 0 i64Ty 0 [] (InstCall "big_const")
-        , bindNode 1 i64Ty 0 [] (InstCall "big_const")
-        , bindNode 2 i64Ty 0 [0, 1] (InstAlu AluAdd)
-        , (mkTermNode 3 0 [2] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [] [] [0, 1] 3 ]
+        [ bindNode 0 i64Ty 0 [] (InstCall "big_const"), bindNode 1 i64Ty 0 [] (InstCall "big_const")
+        , bindNode 2 i64Ty 0 [0, 1] (InstAlu AluAdd), retN 3 0 2 ]
+        [ fnRoot [] [0, 1] 3 ]
   in MkUIRModule entry.fnName [] [] [work, caf, entry]
 
 mkTailAccStrMod : UIRModule
 mkTailAccStrMod =
   let args = [MkBlockArg 0 i64Ty Borrow, MkBlockArg 1 TStr Borrow, MkBlockArg 2 TStr Owned]
       rep = MkFnGraph "rep_tail" TStr 0
-        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 4 TBool 0 [0, 3] (InstAlu AluEq)
-        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
-        , (mkTermNode 6 1 [2] InstReturn).node
-        , bindNode 7 TStr 2 [2, 1] (InstExtCall (BuiltinCall SymStrConcat))
-        , bindNode 8 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 9 i64Ty 2 [0, 8] (InstAlu AluSub)
-        , (mkTermNode 10 2 [9, 1, 7] (InstTailCall "rep_tail")).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 5
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [7] 10 ]
+        (swRecHead 3 0 (retN 6 1 2) 8 ++
+         [ catStr 7 2 [2, 1], (mkTermNode 10 2 [9, 1, 7] (InstTailCall "rep_tail")).node ])
+        [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [7] 10 ]
   in MkUIRModule rep.fnName [] [] [rep]
 
 mkSelfRecStrMod : UIRModule
 mkSelfRecStrMod =
   let wrap = MkFnGraph "wrap_rec" TStr 0
-        [ bindNode 1 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 2 TBool 0 [0, 1] (InstAlu AluEq)
-        , (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 4 TStr 1 [] (InstConst (CStr "*"))
-        , (mkTermNode 5 1 [4] InstReturn).node
-        , bindNode 6 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 7 i64Ty 2 [0, 6] (InstAlu AluSub)
-        , bindNode 8 TStr 2 [7] (InstCall "wrap_rec")
-        , bindNode 9 TStr 2 [] (InstConst (CStr "("))
-        , bindNode 10 TStr 2 [] (InstConst (CStr ")"))
-        , bindNode 11 TStr 2 [9, 8, 10] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 12 2 [11] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 i64Ty Borrow] [] [] 3
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 5
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8, 11] 12 ]
+        (swRecHead 1 0 (retN 5 1 4) 6 ++
+         [ cStr 4 1 "*", bindNode 8 TStr 2 [7] (InstCall "wrap_rec") ] ++ wrapParen 9 2 "(" ")" 8)
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [] 3, swArm 1 0 [] 5, swArm 2 0 [8, 11] 12 ]
   in MkUIRModule wrap.fnName [] [] [wrap]
 
 mkShowParensSelfRecMod : UIRModule
 mkShowParensSelfRecMod =
-  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
-      showN = MkFnGraph "show_nest" TStr 0
-        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
-        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 5 TStr 1 [] (InstConst (CStr "Open"))
-        , (mkTermNode 6 1 [5] InstReturn).node
-        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
-        , bindNode 9 TBool 2 [] (InstConst (CBool True))
-        , bindNode 10 TStr 2 [9, 8] (InstCall "show_nest")
-        , bindNode 11 TStr 2 [] (InstConst (CStr "Wrap "))
-        , bindNode 12 TStr 2 [11, 10] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 13 2 [0] (InstSwitch [(1, 4)] 3)).node
-        , (mkTermNode 14 3 [12] InstReturn).node
-        , bindNode 15 TStr 4 [] (InstConst (CStr "("))
-        , bindNode 16 TStr 4 [] (InstConst (CStr ")"))
-        , bindNode 17 TStr 4 [15, 12, 16] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 18 4 [17] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [10, 12] 13
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 14
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [17] 18 ]
-  in MkUIRModule showN.fnName [] [] [showN]
+  let fg = MkFnGraph "show_nest" TStr 0
+        (swRecHead 2 1 (retN 6 1 5) 7 ++
+         [ cStr 5 1 "Open", bindNode 9 TBool 2 [] (InstConst (CBool True))
+         , bindNode 10 TStr 2 [9, 8] (InstCall "show_nest")
+         , cStr 11 2 "Wrap ", catStr 12 2 [11, 10]
+         , (mkTermNode 13 2 [0] (InstSwitch [(1, 4)] 3)).node, retN 14 3 12 ] ++
+         wrapParen 15 4 "(" ")" 12)
+        [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [10, 12] 13, swArm 3 2 [] 14, swArm 4 2 [17] 18 ]
+  in MkUIRModule fg.fnName [] [] [fg]
 
 -- An arm that discards the recursive call must refuse lowering so eager
 -- crashes or divergence inside the call are never skipped.
 mkSwitchSkipSelfMod : UIRModule
 mkSwitchSkipSelfMod =
-  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
-      fg = MkFnGraph "skip_rec" TStr 0
-        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
-        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
-        , (mkTermNode 5 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node
-        , bindNode 6 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 7 i64Ty 2 [1, 6] (InstAlu AluSub)
-        , bindNode 8 TStr 2 [0, 7] (InstCall "skip_rec")
-        , (mkTermNode 9 2 [0] (InstSwitch [(1, 4)] 3)).node
-        , bindNode 10 TStr 3 [] (InstConst (CStr "("))
-        , bindNode 11 TStr 3 [] (InstConst (CStr ")"))
-        , bindNode 12 TStr 3 [10, 8, 11] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 13 3 [12] InstReturn).node
-        , bindNode 14 TStr 4 [] (InstConst (CStr "dropped"))
-        , (mkTermNode 15 4 [14] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 5
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [8] 9
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [12] 13
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [] 15 ]
+  let fg = MkFnGraph "skip_rec" TStr 0
+        (swRecHead 2 1 (mkTermNode 5 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node 6 ++
+         [ bindNode 8 TStr 2 [0, 7] (InstCall "skip_rec")
+         , (mkTermNode 9 2 [0] (InstSwitch [(1, 4)] 3)).node ] ++
+         wrapParen 10 3 "(" ")" 8 ++ [ cStr 14 4 "dropped", retN 15 4 14 ])
+        [ fnRoot flagAndInt [] 4, swArm 1 0 [] 5, swArm 2 0 [8] 9, swArm 3 2 [12] 13, swArm 4 2 [] 15 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
 -- A non-concat statement after the self-call before the switch must refuse
 -- lowering instead of hoisting or dropping effects.
 mkSwitchGuardAfterSelfMod : UIRModule
 mkSwitchGuardAfterSelfMod =
-  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
-      fg = MkFnGraph "guard_after_rec" TStr 0
-        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
-        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 5 TStr 1 [] (InstConst (CStr "*"))
-        , (mkTermNode 6 1 [5] InstReturn).node
-        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
-        , bindNode 9 TStr 2 [0, 8] (InstCall "guard_after_rec")
-        , bindNode 10 i64Ty 2 [8] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
-        , (mkTermNode 11 2 [0] (InstSwitch [(1, 4)] 3)).node
-        , (mkTermNode 12 3 [9] InstReturn).node
-        , bindNode 13 TStr 4 [] (InstConst (CStr "("))
-        , bindNode 14 TStr 4 [] (InstConst (CStr ")"))
-        , bindNode 15 TStr 4 [13, 9, 14] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 16 4 [15] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9, 10] 11
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 12
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [15] 16 ]
+  let fg = MkFnGraph "guard_after_rec" TStr 0
+        (swRecHead 2 1 (retN 6 1 5) 7 ++
+         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall "guard_after_rec")
+         , bindNode 10 i64Ty 2 [8] (InstGuard GuardNonZero CrashDivisionByZero (MkLoc "" 0 0))
+         , (mkTermNode 11 2 [0] (InstSwitch [(1, 4)] 3)).node, retN 12 3 9 ] ++
+         wrapParen 13 4 "(" ")" 9)
+        [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [9, 10] 11, swArm 3 2 [] 12, swArm 4 2 [15] 16 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
 -- Reusing the self-call twice in a switch arm must refuse lowering.
 mkSwitchDupSelfMod : UIRModule
 mkSwitchDupSelfMod =
-  let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 i64Ty Borrow]
-      fg = MkFnGraph "dup_rec" TStr 0
-        [ bindNode 2 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 3 TBool 0 [1, 2] (InstAlu AluEq)
-        , (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 5 TStr 1 [] (InstConst (CStr "*"))
-        , (mkTermNode 6 1 [5] InstReturn).node
-        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 8 i64Ty 2 [1, 7] (InstAlu AluSub)
-        , bindNode 9 TStr 2 [0, 8] (InstCall "dup_rec")
-        , bindNode 10 TStr 2 [] (InstConst (CStr "a"))
-        , bindNode 11 TStr 2 [10, 9] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 12 2 [0] (InstSwitch [(1, 4)] 3)).node
-        , (mkTermNode 13 3 [11] InstReturn).node
-        , bindNode 14 TStr 4 [11, 11] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 15 4 [14] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 4
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9, 11] 12
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 13
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [14] 15 ]
+  let fg = MkFnGraph "dup_rec" TStr 0
+        (swRecHead 2 1 (retN 6 1 5) 7 ++
+         [ cStr 5 1 "*", bindNode 9 TStr 2 [0, 8] (InstCall "dup_rec")
+         , cStr 10 2 "a", catStr 11 2 [10, 9]
+         , (mkTermNode 12 2 [0] (InstSwitch [(1, 4)] 3)).node
+         , retN 13 3 11, catStr 14 4 [11, 11], retN 15 4 14 ])
+        [ fnRoot flagAndInt [] 4, swArm 1 0 [] 6, swArm 2 0 [9, 11] 12, swArm 3 2 [] 13, swArm 4 2 [14] 15 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
--- Depth-2 nested switch after a single self-call (double showParens / nested
--- conditional wrapper) with intermediate concat in arm 4 and mixed tail/framed leaves.
+-- Depth-2 nested switch after a single self-call with mixed tail/framed leaves.
 mkNestedShowParensSelfRecMod : UIRModule
 mkNestedShowParensSelfRecMod =
   let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
       fg = MkFnGraph "show_nested" TStr 0
-        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 4 TBool 0 [2, 3] (InstAlu AluEq)
-        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
-        , bindNode 6 TStr 1 [] (InstConst (CStr "Open"))
-        , (mkTermNode 7 1 [6] InstReturn).node
-        , bindNode 8 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 9 i64Ty 2 [2, 8] (InstAlu AluSub)
-        , bindNode 10 TBool 2 [] (InstConst (CBool True))
-        , bindNode 11 TStr 2 [10, 1, 9] (InstCall "show_nested")
-        , bindNode 12 TStr 2 [] (InstConst (CStr "Tag "))
-        , bindNode 13 TStr 2 [12, 11] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 14 2 [1] (InstSwitch [(1, 4)] 3)).node
-        , (mkTermNode 15 3 [0] (InstSwitch [(1, 6)] 5)).node
-        , (mkTermNode 16 5 [13] InstReturn).node
-        , bindNode 17 TStr 6 [] (InstConst (CStr "("))
-        , bindNode 18 TStr 6 [] (InstConst (CStr ")"))
-        , bindNode 19 TStr 6 [17, 13, 18] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 20 6 [19] InstReturn).node
-        , bindNode 21 TStr 4 [] (InstConst (CStr "["))
-        , bindNode 22 TStr 4 [] (InstConst (CStr "]"))
-        , bindNode 23 TStr 4 [21, 13, 22] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 24 4 [0] (InstSwitch [(1, 8)] 7)).node
-        , (mkTermNode 25 7 [23] InstReturn).node
-        , bindNode 26 TStr 8 [] (InstConst (CStr "("))
-        , bindNode 27 TStr 8 [] (InstConst (CStr ")"))
-        , bindNode 28 TStr 8 [26, 23, 27] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 29 8 [28] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 5
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 7
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [11, 13] 14
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 15
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [23] 24
-        , MkRegionNode 5 (Just 3) RgnSwitchArm [] [] [] 16
-        , MkRegionNode 6 (Just 3) RgnSwitchArm [] [] [19] 20
-        , MkRegionNode 7 (Just 4) RgnSwitchArm [] [] [] 25
-        , MkRegionNode 8 (Just 4) RgnSwitchArm [] [] [28] 29 ]
+        (swRecHead 3 2 (retN 7 1 6) 8 ++
+         [ cStr 6 1 "Open", bindNode 10 TBool 2 [] (InstConst (CBool True))
+         , bindNode 11 TStr 2 [10, 1, 9] (InstCall "show_nested")
+         , cStr 12 2 "Tag ", catStr 13 2 [12, 11]
+         , (mkTermNode 14 2 [1] (InstSwitch [(1, 4)] 3)).node
+         , (mkTermNode 15 3 [0] (InstSwitch [(1, 6)] 5)).node, retN 16 5 13 ] ++
+         wrapParen 17 6 "(" ")" 13 ++
+         [ cStr 21 4 "[", cStr 22 4 "]", catStr 23 4 [21, 13, 22]
+         , (mkTermNode 24 4 [0] (InstSwitch [(1, 8)] 7)).node, retN 25 7 23 ] ++
+         wrapParen 26 8 "(" ")" 23)
+        [ fnRoot args [] 5, swArm 1 0 [] 7, swArm 2 0 [11, 13] 14, swArm 3 2 [] 15
+        , swArm 4 2 [23] 24, swArm 5 3 [] 16, swArm 6 3 [19] 20, swArm 7 4 [] 25, swArm 8 4 [28] 29 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
 -- A depth-2 leaf discarding the self-call must refuse lowering and preserve
@@ -411,44 +286,69 @@ mkNestedSwitchSkipSelfMod : UIRModule
 mkNestedSwitchSkipSelfMod =
   let args = [MkBlockArg 0 TBool Borrow, MkBlockArg 1 TBool Borrow, MkBlockArg 2 i64Ty Borrow]
       fg = MkFnGraph "skip_nested" TStr 0
-        [ bindNode 3 i64Ty 0 [] (InstConst (CBits W64 Signed 0))
-        , bindNode 4 TBool 0 [2, 3] (InstAlu AluEq)
-        , (mkTermNode 5 0 [4] (InstSwitch [(1, 1)] 2)).node
-        , (mkTermNode 6 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node
-        , bindNode 7 i64Ty 2 [] (InstConst (CBits W64 Signed 1))
-        , bindNode 8 i64Ty 2 [2, 7] (InstAlu AluSub)
-        , bindNode 9 TStr 2 [0, 1, 8] (InstCall "skip_nested")
-        , (mkTermNode 10 2 [1] (InstSwitch [(1, 4)] 3)).node
-        , (mkTermNode 11 3 [0] (InstSwitch [(1, 6)] 5)).node
-        , bindNode 12 TStr 5 [] (InstConst (CStr "("))
-        , bindNode 13 TStr 5 [] (InstConst (CStr ")"))
-        , bindNode 14 TStr 5 [12, 9, 13] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 15 5 [14] InstReturn).node
-        , bindNode 16 TStr 6 [] (InstConst (CStr "dropped"))
-        , (mkTermNode 17 6 [16] InstReturn).node
-        , bindNode 18 TStr 4 [] (InstConst (CStr "["))
-        , bindNode 19 TStr 4 [] (InstConst (CStr "]"))
-        , bindNode 20 TStr 4 [18, 9, 19] (InstExtCall (BuiltinCall SymStrConcat))
-        , (mkTermNode 21 4 [20] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody args [] [] 5
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 6
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [9] 10
-        , MkRegionNode 3 (Just 2) RgnSwitchArm [] [] [] 11
-        , MkRegionNode 4 (Just 2) RgnSwitchArm [] [] [20] 21
-        , MkRegionNode 5 (Just 3) RgnSwitchArm [] [] [14] 15
-        , MkRegionNode 6 (Just 3) RgnSwitchArm [] [] [] 17 ]
+        (swRecHead 3 2 (mkTermNode 6 1 [] (InstCrash CrashNoClauseMatched (MkLoc "" 0 0))).node 7 ++
+         [ bindNode 9 TStr 2 [0, 1, 8] (InstCall "skip_nested")
+         , (mkTermNode 10 2 [1] (InstSwitch [(1, 4)] 3)).node
+         , (mkTermNode 11 3 [0] (InstSwitch [(1, 6)] 5)).node ] ++
+         wrapParen 12 5 "(" ")" 9 ++ [ cStr 16 6 "dropped", retN 17 6 16 ] ++
+         wrapParen 18 4 "[" "]" 9)
+        [ fnRoot args [] 5, swArm 1 0 [] 6, swArm 2 0 [9] 10, swArm 3 2 [] 11
+        , swArm 4 2 [20] 21, swArm 5 3 [14] 15, swArm 6 3 [] 17 ]
   in MkUIRModule fg.fnName [] [] [fg]
+
+-- Bug #1: arm-peeling a retained Unique callee must trigger verifyPreRetained
+-- and enforce exclusivity after switch collapse (both with and without InstField).
+mkRetainedPeelMod : Bool -> Bool -> UIRModule
+mkRetainedPeelMod readField shared =
+  let arm1 = if readField
+        then [ bindNode 3 i64Ty 1 [0] (InstField 0 0 0), cI64 4 1 1, bindNode 5 i64Ty 1 [3, 4] (InstAlu AluAdd)
+             , bindNode 6 (TSum 0) 1 [5, 4] (InstCon 0 0 FreshCell), retN 7 1 6 ]
+        else [ cI64 4 1 1, bindNode 6 (TSum 0) 1 [4, 4] (InstCon 0 0 FreshCell), retN 7 1 6 ]
+      bump = MkFnGraph "bump_box" (TSum 0) 0
+        ([ bindNode 1 u32Ty 0 [0] InstTag, (mkTermNode 2 0 [1] (InstSwitch [(0, 1)] 2)).node ] ++ arm1 ++
+         [ cI64 8 2 0, bindNode 9 (TSum 0) 2 [8] (InstCon 0 1 FreshCell), retN 10 2 9 ])
+        [ fnRoot [MkBlockArg 0 (TSum 0) Unique] [1] 2
+        , swArm 1 0 (if readField then [3, 6] else [6]) 7, swArm 2 0 [9] 10 ]
+      caller = MkFnGraph "peel_entry" (TSum 1) 0
+        ([ bindNode 1 (TSum 0) 0 [0, 0] (InstCon 0 0 FreshCell), bindNode 2 (TSum 0) 0 [1] (InstCall "bump_box") ] ++
+         (if shared
+            then [ bindNode 3 (TSum 1) 0 [2, 1] (InstCon 1 0 FreshCell), retN 4 0 3 ]
+            else [ bindNode 3 (TSum 1) 0 [2, 2] (InstCon 1 1 FreshCell), retN 4 0 3 ]))
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] [1, 2, 3] 4 ]
+  in MkUIRModule caller.fnName [(0, [[i64Ty, i64Ty], [i64Ty]]), (1, [[TSum 0, TSum 0], [TSum 0, TSum 0]])] [] [bump, caller]
+
+-- Bug #2: InstReset on a promoted InstField must enforce child exclusivity
+-- while keeping in-place reuse when both outer shell and inner child are unique.
+mkNestedFieldResetMod : Bool -> UIRModule
+mkNestedFieldResetMod shared =
+  let bump = MkFnGraph "bump_nested" (TSum 0) 0
+        [ bindNode 1 i64Ty 0 [0] (InstField 0 0 0), bindNode 2 (TSum 1) 0 [0] (InstField 0 0 3)
+        , bindNode 3 u32Ty 0 [2] InstTag, (mkTermNode 4 0 [3] (InstSwitch [(1, 1)] 2)).node
+        , bindNode 5 i64Ty 1 [2] (InstField 1 1 0), bindNode 14 (TSum 1) 1 [2] (InstField 1 1 1)
+        , cI64 6 1 1, bindNode 7 i64Ty 1 [5, 6] (InstAlu AluAdd)
+        , bindNode 8 (TSum 1) 1 [7, 14] (InstCon 1 1 FreshCell)
+        , bindNode 9 (TSum 0) 1 [1, 1, 1, 8] (InstCon 0 0 FreshCell), retN 10 1 9
+        , bindNode 11 (TSum 1) 2 [] (InstConst (CAtom 1 0))
+        , bindNode 12 (TSum 0) 2 [1, 1, 1, 11] (InstCon 0 0 FreshCell), retN 13 2 12 ]
+        [ fnRoot [MkBlockArg 0 (TSum 0) Unique] [1, 2, 3] 4, swArm 1 0 [5, 14, 8, 9] 10, swArm 2 0 [12] 13 ]
+      entry = MkFnGraph "nested_entry" (TSum 0) 0
+        ([ bindNode 9 (TSum 1) 0 [] (InstConst (CAtom 1 0))
+         , bindNode 1 (TSum 1) 0 [0, 9] (InstCon 1 1 FreshCell)
+         , bindNode 2 (TSum 0) 0 [0, 0, 0, 1] (InstCon 0 0 FreshCell)
+         , bindNode 3 (TSum 0) 0 [2] (InstCall "bump_nested") ] ++
+         (if shared
+            then [ bindNode 4 i64Ty 0 [3] (InstField 0 0 0)
+                 , bindNode 5 (TSum 0) 0 [4, 0, 0, 1] (InstCon 0 0 FreshCell), retN 6 0 5 ]
+            else [ retN 4 0 3 ]))
+        [ fnRoot [MkBlockArg 0 i64Ty Borrow] (if shared then [1, 2, 3, 4, 5] else [1, 2, 3]) (if shared then 6 else 4) ]
+  in MkUIRModule entry.fnName [(0, [[i64Ty, i64Ty, i64Ty, TSum 1]]), (1, [[], [i64Ty, TSum 1]])] [] [bump, entry]
 
 mkIfConvMinMod : UIRModule
 mkIfConvMinMod =
   let fg = MkFnGraph "min_i64" i64Ty 0
-        [ bindNode 2 TBool 0 [0, 1] (InstAlu AluSLt)
-        , (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
-        , (mkTermNode 4 1 [0] InstReturn).node
-        , (mkTermNode 5 2 [1] InstReturn).node ]
-        [ MkRegionNode 0 Nothing RgnFnBody twoInts [] [] 3
-        , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] [] 4
-        , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [] 5 ]
+        [ bindNode 2 TBool 0 [0, 1] (InstAlu AluSLt), (mkTermNode 3 0 [2] (InstSwitch [(1, 1)] 2)).node
+        , retN 4 1 0, retN 5 2 1 ]
+        [ fnRoot twoInts [] 3, swArm 1 0 [] 4, swArm 2 0 [] 5 ]
   in MkUIRModule fg.fnName [] [] [fg]
 
 -- Follow the wrapper's call. The worker's generated name is immaterial.
@@ -556,4 +456,26 @@ runInlineAndStrWriterSuite = do
     (0, 1, 0, True, signed (-3), signed (-4))
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
-  Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11]
+
+  let runPipe = \nm, m => either (Left . show) (Right . runMiddleEnd targetAppleM6 noImports) (admitSource noImports (LibraryImage []) nm m)
+      refused = \r => case r of Left (ErrRefusal _) => True; _ => False
+  d12 <- discoverDemands (mkRetainedPeelMod True True)
+  p12 <- planConstructorDemands (moduleTypeEnv (demandProgram d12)) d12
+  let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 smEmpty
+      (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 smEmpty
+  preEntry12 <- checkedEntry pre12
+  badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
+  badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)
+  okPeel <- runPipe "peel_entry" (mkRetainedPeelMod True False)
+  c12 <- assertEq "Retained Unique arm-peeling enforces exclusivity end-to-end with or without field reads"
+    (True, True, 0, False, 1, True, True, True)
+    (st12.armsPeeled > 0, copied12, preSt12.armsPeeled, preCopied12, countOp OpCall preEntry12,
+     refused badPeelField, refused badPeelNoField, either (const False) (const True) okPeel)
+
+  badNested <- runPipe "nested_entry" (mkNestedFieldResetMod True)
+  okNested <- runPipe "nested_entry" (mkNestedFieldResetMod False)
+  c13 <- assertEq "Direct nested InstField reset refuses shared child and reuses unique child"
+    (True, True)
+    (refused badNested,
+     case okNested of Right res => (pipelineStats res).memStats.resetsInserted >= 2 && (pipelineStats res).memStats.reusesPaired >= 2; _ => False)
+  Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11, c12, c13]

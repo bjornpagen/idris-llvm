@@ -190,46 +190,26 @@ classifyNodeOperandsST fnParamsMap idx consVec borVec nd = do
 
 -- 3. Scope ancestors, field promotion, and O(1) worklist backward liveness
 
-public export
-anyScopeAncestorST : Nat -> STTable s RegionNode -> RegionId -> Bool ->
-                     (RegionNode -> ST s Bool) -> ST s Bool
-anyScopeAncestorST rgnCount rgnTbl startR includeSelf pred = do
-  curRef <- newSTRef (Just startR); firstRef <- newSTRef True; hitRef <- newSTRef False
-  whileFuelST (S rgnCount) $ do
-    mCur <- readSTRef curRef
-    case mCur of
-      Nothing => pure False
-      Just cur => do
-        mRn <- lookupST rgnTbl cur
-        case mRn of
-          Nothing => writeSTRef curRef Nothing >> pure False
-          Just rn => do
-            first <- readSTRef firstRef
-            ok <- ifST (includeSelf || not first) (pred rn) (pure False)
-            ifST ok (writeSTRef hitRef True >> pure False) $
-              ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
-                (writeSTRef firstRef False >> writeSTRef curRef rn.parent >> pure True)
-  readSTRef hitRef
-
 scopeAncestorsIntoST : Nat -> STTable s RegionNode -> RegionId -> STBitSet s -> ST s ()
 scopeAncestorsIntoST rgnCount rgnTbl startR out = do
   clearAllST out; curRef <- newSTRef (Just startR)
   whileFuelST (S rgnCount) $ do
-    mCur <- readSTRef curRef
-    case mCur of
-      Nothing => pure False
-      Just cur => do
-        mRn <- lookupST rgnTbl cur
-        case mRn of
-          Nothing => writeSTRef curRef Nothing >> pure False
-          Just rn => do
-            setBitST out cur
-            ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
-              (writeSTRef curRef rn.parent >> pure True)
+    Just cur <- readSTRef curRef | Nothing => pure False
+    Just rn <- lookupST rgnTbl cur | Nothing => writeSTRef curRef Nothing >> pure False
+    setBitST out cur
+    ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
+      (writeSTRef curRef rn.parent >> pure True)
 
 hasScopeAncestorST : FnIndexST s -> RegionId -> RegionId -> ST s Bool
-hasScopeAncestorST idx startR target =
-  anyScopeAncestorST idx.rgnCount idx.rgnTbl startR True (\a => pure (a.rgnId == target))
+hasScopeAncestorST idx startR target = do
+  curRef <- newSTRef (Just startR); hitRef <- newSTRef False
+  whileFuelST (S idx.rgnCount) $ do
+    Just cur <- readSTRef curRef | Nothing => pure False
+    Just rn <- lookupST idx.rgnTbl cur | Nothing => writeSTRef curRef Nothing >> pure False
+    ifST (rn.rgnId == target) (writeSTRef hitRef True >> pure False) $
+      ifST (isIsolatedKind rn.kind) (writeSTRef curRef Nothing >> pure False)
+        (writeSTRef curRef rn.parent >> pure True)
+  readSTRef hitRef
 
 public export
 record PerceusScopeST (0 s : Type) where
