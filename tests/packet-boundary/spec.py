@@ -9,7 +9,7 @@ def words():
     for size in range(6):
         for word in product("01", repeat=size):
             yield "".join(word)
-    yield from ("10" * 3, "01" * 4 + "0", "10" * 8 + "1")
+    yield from ("10" * 3, "01" * 4 + "0", "10" * 8 + "1", "10" * 32)
 
 
 def flip(word):

@@ -26,6 +26,7 @@ import public Front.Builder
 import Front.Diag
 import Front.Lower.Env
 import Front.Prims.Types
+import Hash.KT128
 import public Idris.Syntax
 import Libraries.Data.ANameMap
 import Libraries.Data.IntMap
@@ -290,6 +291,33 @@ inspectAction previous table g = do
     runs _ _ _ _ _ = False
 
 public export
+record ConsShape where
+  constructor MkConsShape
+  ctorName : Name
+  ctorArity, aPos, headPos, tailPos : Nat
+
+public export
+record CarrierInfo where
+  constructor MkCarrierInfo
+  carrierTy, carrierNil : Name
+  carrierCons : ConsShape
+
+-- Never shared between lowering contexts. Each key pairs the producer's
+-- verified dependency closure with the carrier's, without folding either away.
+public export
+record SeqCache where
+  constructor MkSeqCache
+  modules : SortedMap ModuleIdent (Maybe Digest)
+  owners : Maybe (SortedMap Namespace (List Name))
+  ordinary : NameMap ()
+  layouts : SortedMap (Name, Digest, Digest) (Name, ConsShape, CarrierInfo)
+  conversions : SortedMap (Name, Digest) (Maybe Nat)
+
+public export
+emptySeqCache : SeqCache
+emptySeqCache = MkSeqCache empty Nothing NameMap.empty empty empty
+
+public export
 record LowerState where
   constructor MkLowerState
   scratchBuf  : Buffer
@@ -324,6 +352,7 @@ record LowerState where
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
+  seqCache : SeqCache
 
 public export
 data LSt : Type where

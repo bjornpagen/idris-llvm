@@ -615,7 +615,7 @@ main = do
       c <- newRef Ctxt defs
       s <- newRef Syn initSyntax
       Just buf <- coreLift (newBuffer 8) | Nothing => coreLift (putStrLn "SETUP_FAIL: newBuffer" >> exitFailure)
-      let st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty [] (MkFnScope True False Nothing Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty False empty empty empty empty noImports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+      let st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty [] (MkFnScope True False Nothing Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty False empty empty empty empty noImports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty emptySeqCache
       ls <- newRef LSt st0
       pureCases <- runPureWitnesses
       (admCases, w5Cases) <- runCompilerNativeWitnesses

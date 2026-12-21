@@ -1,15 +1,14 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Checked indexed-sequence representation discovery and boundary-identity
-||| verification directly over elaborated `Core.Context.Defs` and
-||| `Front.Lower.Audit`. No public seal constructors, source spelling checks,
-||| hex digests, or purported inverse functions confer authority.
+||| A resolved sequence declaration licenses one physical List layout. Each
+||| forward still requires a saturated use of a verified conversion.
 module Front.Representation.Sequence
 
 import Algebra
 import Core.Case.CaseTree
 import Core.Context
 import Core.Core
+import Core.Directory
 import Core.Env
 import Core.FC
 import Core.Name
@@ -20,6 +19,8 @@ import Core.TT
 import Core.TT.Binder
 import Core.TT.Term
 import Data.List
+import Data.IORef
+import Data.SortedMap
 import Data.Maybe
 import Front.Diag
 import Front.Lower.Audit
@@ -28,20 +29,15 @@ import Front.Lower.Unify
 import Front.Prims.Types
 import Libraries.Data.NameMap
 import Libraries.Data.NatSet
-import Libraries.Data.WithDefault
+import Hash.KT128
+import Idris.ProcessIdr
 
-%default covering
+%default total
 
 data ElimStepKind = OneLayerCase | InductiveStrict | InductiveDelayed
 
 public export
 data SequenceCtorRole = CtorNil | CtorCons
-
-public export
-Eq SequenceCtorRole where
-  CtorNil == CtorNil = True
-  CtorCons == CtorCons = True
-  _ == _ = False
 
 data BoundaryDirection = ToCarrier | FromCarrier
 
@@ -59,14 +55,13 @@ data RepReject
   | RejStrictnessMismatch Name String
   | RejNonDescendingRec Name
   | RejAmbiguousRealization Name Name
-  | RejOrphanRealization Name Name
   | RejMissingCarrier Name
   | RejPartialFamily Name Nat
 
 public export
 Show RepReject where
   show (RejNotOwnerScoped n) = "family " ++ show n ++ " lacks a module-owned declaration"
-  show (RejUntrustedFamily n) = "family or constructor " ++ show n ++ " failed transitive totality/positivity audit"
+  show (RejUntrustedFamily n) = "declaration " ++ show n ++ " failed transitive totality/positivity audit"
   show (RejBadCtorTag n got exp) = "constructor " ++ show n ++ " has tag " ++ show got ++ ", required " ++ show exp
   show (RejRetainedIndex n) = "constructor " ++ show n ++ " retains runtime Nat index"
   show (RejBadCtorTelescope n why) = "constructor " ++ show n ++ " telescope invalid: " ++ why
@@ -77,7 +72,6 @@ Show RepReject where
   show (RejStrictnessMismatch n why) = "eliminator " ++ show n ++ " violates strictness law: " ++ why
   show (RejNonDescendingRec n) = "eliminator " ++ show n ++ " fails strict structural descent"
   show (RejAmbiguousRealization a b) = "ambiguous sequence realizations: " ++ show a ++ " and " ++ show b
-  show (RejOrphanRealization f e) = "orphan realization " ++ show e ++ " outside defining module of " ++ show f
   show (RejMissingCarrier n) = "verified List carrier unavailable for " ++ show n
   show (RejPartialFamily n got) = "sequence family " ++ show n ++ " requires exact saturation (2 args), got " ++ show got
 
@@ -87,18 +81,7 @@ refuseSequenceRep fc rej =
   refuse RefType fc ("invalid custom sequence representation: " ++ show rej)
     "satisfy the indexed-sequence representation contract or remove the malformed eliminator"
 
-record NilShape where
-  constructor MkNilShape
-  ctorName : Name
-  ctorArity, aPos : Nat
-
-record ConsShape where
-  constructor MkConsShape
-  ctorName : Name
-  ctorArity, aPos, headPos, tailPos : Nat
-
 -- The erased index can sit between the two fields. Project only a saturated application.
-total
 fields : ConsShape -> List a -> Maybe (a, a)
 fields s args = if length args /= s.ctorArity then Nothing
                 else [| MkPair (getAt s.headPos args) (getAt s.tailPos args) |]
@@ -106,31 +89,17 @@ fields s args = if length args /= s.ctorArity then Nothing
 record ElimSig where
   constructor MkElimSig
   elimName : Name
-  totalArgs, aPos, nPos, pPos, zPos, sPos, scrutPos : Nat
+  totalArgs, pPos, zPos, sPos, scrutPos : Nat
   stepKind : ElimStepKind
 
-record CarrierInfo where
-  constructor MkCarrierInfo
-  carrierTy, carrierNil : Name
-  carrierCons : ConsShape
-
-||| Sealed representation witness. Its constructor is private to this module
-||| and minted only after checking elaborated declarations, CaseTrees, strictness,
-||| descent, ownership, owner scope, uniqueness, and `Front.Lower.Audit`.
+-- Only this module seals layouts after checking their declaration closure.
 export
 data SequenceRep : Type where
-  MkSequenceRep : Name -> NilShape -> ConsShape -> CarrierInfo -> SequenceRep
+  MkSequenceRep : Name -> Name -> ConsShape -> CarrierInfo -> SequenceRep
 
 export total
 carrierTyCon : SequenceRep -> Name
 carrierTyCon (MkSequenceRep _ _ _ c) = c.carrierTy
-
-export total
-ctorRoleOf : SequenceRep -> Name -> Maybe SequenceCtorRole
-ctorRoleOf (MkSequenceRep _ nilS consS _) n =
-  if n == nilS.ctorName then Just CtorNil
-  else if n == consS.ctorName then Just CtorCons
-  else Nothing
 
 export total
 isPreludeList : Name -> Bool
@@ -138,61 +107,45 @@ isPreludeList n = case splitLeaf n of
   Just ([b, a], leaf) => a.text == "Prelude" && b.text == "Basics" && leaf.text == "List"
   _ => False
 
-||| Carrier constructor name, source arity, and source erased-argument mask for a
-||| certified sequence constructor role.
 export total
 sequenceCtorSpec : SequenceRep -> SequenceCtorRole -> (Name, Nat, List Bool)
-sequenceCtorSpec (MkSequenceRep _ nilS _ c) CtorNil =
-  (c.carrierNil, nilS.ctorArity, replicate nilS.ctorArity True)
-sequenceCtorSpec (MkSequenceRep _ _ consS c) CtorCons =
-  (c.carrierCons.ctorName, consS.ctorArity, mask 0 consS.ctorArity)
-  where
-    mask : Nat -> Nat -> List Bool
-    mask _ Z = []
-    mask i (S rem) = (i /= consS.headPos && i /= consS.tailPos) :: mask (S i) rem
+sequenceCtorSpec (MkSequenceRep _ _ _ c) CtorNil = (c.carrierNil, 1, [True])
+sequenceCtorSpec (MkSequenceRep _ _ s c) CtorCons =
+  (c.carrierCons.ctorName, s.ctorArity, map (\i => i /= s.headPos && i /= s.tailPos) [0,1,2,3])
 
-||| Project source constructor arguments onto the verified `List` carrier
-||| constructor argument positions (`[a]` for `Nil`, `[a, head, tail]` for `(::)`).
 export total
 sequenceCarrierArgs : SequenceRep -> SequenceCtorRole -> List a -> Maybe (List a)
-sequenceCarrierArgs (MkSequenceRep _ nilS _ _) CtorNil args = map (\a => [a]) (getAt nilS.aPos args)
+sequenceCarrierArgs _ CtorNil args = case args of [_] => Just args; _ => Nothing
 sequenceCarrierArgs (MkSequenceRep _ _ consS _) CtorCons args =
   [| (\a, (h,t) => [a,h,t]) (getAt consS.aPos args) (fields consS args) |]
 
-total
 isTypeTerm : Term vs -> Bool
 isTypeTerm tm = case stripWrap tm of TType _ _ => True; _ => False
 
-total
 isNatTy : Term vs -> Bool
 isNatTy tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, []) => classifyTyConName tn == Just STNat
   _ => False
 
-total
 isZeroTerm : Term vs -> Bool
 isZeroTerm tm = case stripWrap tm of
   Ref _ (DataCon 0 0) zn => classifyDataCon zn == Just DCZ
   PrimVal _ (BI 0) => True
   _ => False
 
-total
 isLocalPos : Nat -> Nat -> Term vs -> Bool
 isLocalPos depth targetPos tm = case stripWrap tm of
   Local _ _ db _ => binderPos depth db == Just targetPos
   _ => False
 
-total
 isSuccOf : Nat -> Nat -> Term vs -> Bool
 isSuccOf depth targetPos tm = case unwindApp (stripWrap tm) of
   (Ref _ (DataCon 1 1) sn, [arg]) => classifyDataCon sn == Just DCS && isLocalPos depth targetPos arg
   _ => False
 
-total
 isLocalIdx : Nat -> Term vs -> Bool
 isLocalIdx want tm = case stripWrap tm of Local _ _ i _ => i == want; _ => False
 
-total
 isEtaLocalIdx : Nat -> Term vs -> Bool
 isEtaLocalIdx want = peel 0
   where
@@ -207,106 +160,122 @@ isEtaLocalIdx want = peel 0
     peel d (Bind _ _ (Lam {}) sc) = peel (S d) sc
     peel d tm = let (h, args) = unwindApp tm in isLocalIdx (want + d) h && checkArgs d args
 
-total
 isFamilyApp : Name -> Nat -> Nat -> Nat -> Term vs -> Bool
 isFamilyApp fam depth aPos idxPos tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, [argA, argN]) => tn == fam && isLocalPos depth aPos argA && isLocalPos depth idxPos argN
   _ => False
 
-total
 isUnaryTyApp : Name -> Nat -> Nat -> Term vs -> Bool
 isUnaryTyApp tyCon depth aPos tm = case unwindApp (stripWrap tm) of
   (Ref _ (TyCon _) tn, [argA]) => tn == tyCon && isLocalPos depth aPos argA
   _ => False
 
-total
 isMotiveApp : Nat -> Nat -> (Term vs -> Bool) -> (Term vs -> Bool) -> Term vs -> Bool
 isMotiveApp depth pPos checkK checkX tm = case unwindApp (stripWrap tm) of
   (h, [argK, argX]) => isLocalPos depth pPos h && checkK argK && checkX argX
   (h, [argX]) => isLocalPos depth pPos h && checkX argX
   _ => False
 
-total
-ownerOfName : Name -> GlobalDef -> Maybe Namespace
-ownerOfName (NS ns (UN (Basic _))) gd =
-  let fcMod = case gd.location of
-        MkFC (PhysicalIdrSrc m) _ _ => Just m
-        MkVirtualFC (PhysicalIdrSrc m) _ _ => Just m
-        _ => Nothing
-  in if maybe True (== nsAsModuleIdent ns) fcMod then Just ns else Nothing
-ownerOfName _ _ = Nothing
+sourceOf : FC -> Maybe ModuleIdent
+sourceOf (MkFC (PhysicalIdrSrc m) _ _) = Just m
+sourceOf (MkVirtualFC (PhysicalIdrSrc m) _ _) = Just m
+sourceOf _ = Nothing
+%default covering
 
-total
-inOwnerNS : Namespace -> Name -> Bool
-inOwnerNS owner (NS ns (UN (Basic _))) = ns == owner
-inOwnerNS _ _ = False
+-- Only completed transitive checks enter the lowering snapshot.
+authenticate : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> ModuleIdent -> Core Digest
+authenticate m = do
+  seen <- seqCache <$> get LSt
+  case lookup m seen.modules of
+    Just (Just d) => pure d
+    _ => do
+      defs <- get Ctxt
+      table <- coreLift (newIORef seen.modules)
+      d <- installedKey defs.files defs.gamma.idents !ttcSearchDirectories table EmptyFC m
+      verified <- coreLift (readIORef table)
+      update LSt { seqCache->modules := verified }
+      pure d
+
+-- Include default terms, dotted patterns and both sides of aliases. A meta
+-- has no declaration to authenticate, even when its argument list is empty.
+typeRefs : Term vs -> Maybe (List Name)
+typeRefs (Meta {}) = Nothing
+typeRefs (Ref _ _ n) = Just [n]
+typeRefs (Bind _ _ b sc) = [| (++) (map concat (traverse typeRefs (toList b))) (typeRefs sc) |]
+typeRefs (App _ f a) = [| (++) (typeRefs f) (typeRefs a) |]
+typeRefs (As _ _ x y) = [| (++) (typeRefs x) (typeRefs y) |]
+typeRefs (TDelay _ _ t a) = [| (++) (typeRefs t) (typeRefs a) |]
+typeRefs (TDelayed _ _ t) = typeRefs t
+typeRefs (TForce _ _ t) = typeRefs t
+typeRefs (Erased _ (Dotted t)) = typeRefs t
+typeRefs _ = Just []
+
+trusted : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> List Name -> Core Bool
+trusted = visit NameMap.empty
+  where
+    visit : NameMap () -> List Name -> Core Bool
+    visit _ [] = pure True
+    visit seen (raw :: work) = do
+      n <- toFullNames raw
+      Nothing <- pure (lookup n seen) | Just _ => visit seen work
+      Just gd <- lookupCtxtExact n (!(get Ctxt)).gamma | Nothing => pure False
+      False <- pure (n == NS builtinNS (knownUN Kassert_total) || findSetTotal gd.flags == Just PartialOK)
+        | True => pure False
+      Just refs <- pure (typeRefs gd.type) | Nothing => pure False
+      True <- isProofTermTrusted (Ref EmptyFC Func n) | False => pure False
+      maybe (pure ()) (\m => const () <$> authenticate m) (sourceOf gd.location)
+      let next = insert n () seen
+      let rest = refs ++ keys (refersTo gd) ++ work
+      case gd.definition of
+        TCon _ _ _ fl _ cs _ => if fl.external then pure False else visit next (fromMaybe [] cs ++ rest)
+        _ => visit next rest
 
 checkFamilyKind : {0 vs : Scope} -> Term vs -> Bool
 checkFamilyKind (Bind _ _ (Pi _ _ _ domA) (Bind _ _ (Pi _ _ _ domN) ret)) =
   isTypeTerm domA && isNatTy domN && isTypeTerm ret
 checkFamilyKind _ = False
 
-lookupDConTag : {auto c : Ref Ctxt Defs} -> Int -> Name -> Core (Either RepReject (Name, Nat, NatSet, ClosedTerm))
-lookupDConTag wantTag cn = do
-  defs <- get Ctxt; fullC <- toFullNames cn
-  Just gd <- lookupCtxtExact fullC defs.gamma | Nothing => pure (Left (RejUntrustedFamily fullC))
-  DCon tag ar _ <- pure gd.definition | _ => pure (Left (RejBadCtorTelescope fullC "not a data constructor"))
-  if tag /= wantTag
-    then pure (Left (RejBadCtorTag fullC tag wantTag))
-    else Right . (fullC, ar, gd.eraseArgs,) <$> (unfoldPiSpine Env.empty gd.type >>= toFullNames)
+-- First recognize the unordered telescope. Keep layout defects as evidence
+-- until a motive is found, so an unrelated tree stays an ordinary ADT.
+ctor : {auto c : Ref Ctxt Defs} -> Name -> Core (Maybe (Name, Int, Nat, NatSet, ClosedTerm))
+ctor raw = do
+  n <- toFullNames raw
+  Just gd <- lookupCtxtExact n (!(get Ctxt)).gamma | Nothing => pure Nothing
+  DCon tag ar _ <- pure gd.definition | _ => pure Nothing
+  ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+  pure (Just (n, tag, ar, gd.eraseArgs, ty))
 
--- Verify `Empty : {0 a : Type} -> F a Z` (tag 0, zero runtime fields)
-checkNilCtorWithTag : {auto c : Ref Ctxt Defs} -> Int -> Name -> Name -> Core (Either RepReject NilShape)
-checkNilCtorWithTag wantTag fam cn = do
-  Right (fullC, ar, _, ty) <- lookupDConTag wantTag cn | Left err => pure (Left err)
-  pure (go 0 Nothing ty ar fullC)
-  where
-    go : {0 vs : Scope} -> Nat -> Maybe Nat -> Term vs -> Nat -> Name -> Either RepReject NilShape
-    go d mA (Bind _ _ (Pi _ rig _ dom) sc) ar nm =
-      if not (isErased rig) then Left (RejBadCtorTelescope nm "nil constructor has a runtime field")
-      else if isTypeTerm dom && isNothing mA then go (S d) (Just d) sc ar nm
-      else Left (RejBadCtorTelescope nm "unexpected erased binder on nil constructor")
-    go d (Just aPos) ret ar nm =
-      if d /= ar then Left (RejBadCtorTelescope nm "arity mismatch")
-      else case unwindApp (stripWrap ret) of
-        (Ref _ (TyCon _) tn, [argA, argZ]) =>
-          if tn == fam && isLocalPos d aPos argA && isZeroTerm argZ then Right (MkNilShape nm ar aPos)
-          else Left (RejBadCtorTelescope nm "nil return type must be F a Z")
-        _ => Left (RejBadCtorTelescope nm "nil return head is not family")
-    go _ Nothing _ _ nm = Left (RejBadCtorTelescope nm "missing erased element type parameter")
+emptyCase : Name -> ClosedTerm -> Bool
+emptyCase f (Bind _ _ (Pi _ q _ a) t) = case unwindApp (stripWrap t) of
+  (Ref _ (TyCon _) n, [x,z]) => isErased q && isTypeTerm a && n == f && isLocalPos 1 0 x && isZeroTerm z
+  _ => False
+emptyCase _ _ = False
 
--- Verify `Cons : {0 a : Type} -> {0 k : Nat} -> a -> F a k -> F a (S k)` (tag 1, exact [head, tail])
-checkConsCtor : {auto c : Ref Ctxt Defs} -> Name -> Name -> Core (Either RepReject ConsShape)
-checkConsCtor fam cn = do
-  Right (fullC, ar, erSet, ty) <- lookupDConTag 1 cn | Left err => pure (Left err)
-  pure (go 0 Nothing Nothing Nothing Nothing ty ar fullC erSet)
+stepCase : Name -> Name -> NatSet -> ClosedTerm -> Maybe (Either RepReject ConsShape)
+stepCase f n erased = go 0 Nothing Nothing Nothing Nothing Nothing
   where
     go : {0 vs : Scope} -> Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat -> Maybe Nat ->
-         Term vs -> Nat -> Name -> NatSet -> Either RepReject ConsShape
-    go d mA mK mH mT (Bind _ _ (Pi _ rig _ dom) sc) ar nm erSet =
-      if isErased rig then
-        if isTypeTerm dom && isNothing mA then go (S d) (Just d) mK mH mT sc ar nm erSet
-        else if isNatTy dom && isNothing mK then go (S d) mA (Just d) mH mT sc ar nm erSet
-        else Left (RejBadCtorTelescope nm "unexpected erased binder on cons constructor")
-      else if isNatTy dom then Left (RejRetainedIndex nm)
-      else if isLinear rig then Left (RejOwnershipMismatch nm)
-      else case (mA, mK, mH, mT) of
-        (Just aPos, _, Nothing, Nothing) =>
-          if isLocalPos d aPos dom then go (S d) mA mK (Just d) Nothing sc ar nm erSet
-          else Left (RejBadCtorTelescope nm "first runtime field must be element type a (rejects swapped fields)")
-        (Just aPos, Just kPos, Just _, Nothing) =>
-          if isFamilyApp fam d aPos kPos dom then go (S d) mA mK mH (Just d) sc ar nm erSet
-          else Left (RejBadCtorTelescope nm "second runtime field must be recursive tail F a k")
-        _ => Left (RejBadCtorTelescope nm "unexpected runtime field count or order on cons")
-    go d (Just aPos) (Just kPos) (Just hPos) (Just tPos) ret ar nm erSet =
-      if d /= ar then Left (RejBadCtorTelescope nm "arity mismatch")
-      else if NatSet.elem hPos erSet || NatSet.elem tPos erSet then Left (RejBadCtorTelescope nm "runtime field marked erased")
-      else case unwindApp (stripWrap ret) of
-        (Ref _ (TyCon _) tn, [argA, argS]) =>
-          if tn == fam && isLocalPos d aPos argA && isSuccOf d kPos argS then Right (MkConsShape nm ar aPos hPos tPos)
-          else Left (RejBadCtorTelescope nm "cons return type must be F a (S k)")
-        _ => Left (RejBadCtorTelescope nm "cons return head is not family")
-    go _ _ _ _ _ _ _ nm _ = Left (RejBadCtorTelescope nm "incomplete cons telescope")
+         Maybe RepReject -> Term vs -> Maybe (Either RepReject ConsShape)
+    go d a k h t err (Bind _ _ (Pi _ q _ dom) sc) =
+      let next = go (S d)
+          field = if isLinear q then Just (RejOwnershipMismatch n) else err in
+      if isTypeTerm dom && isErased q && isNothing a then next (Just d) k h t err sc
+      else if isNatTy dom && isNothing k then next a (Just d) h t (if isErased q then err else Just (RejRetainedIndex n)) sc
+      else do
+        i <- a
+        guard (not (isErased q))
+        if isLocalPos d i dom && isNothing h then next a k (Just d) t field sc
+          else if isNothing t && maybe False (\j => isFamilyApp f d i j dom) k then next a k h (Just d) field sc
+          else Nothing
+    go 4 (Just i) (Just j) (Just h) (Just t) err ret = do
+      (Ref _ (TyCon _) fam, [x,s]) <- pure (unwindApp (stripWrap ret)) | _ => Nothing
+      guard (fam == f && isLocalPos 4 i x && isSuccOf 4 j s)
+      Just $ case err of
+        Just e => Left e
+        Nothing => if h > t || NatSet.elem h erased || NatSet.elem t erased
+                     then Left (RejBadCtorTelescope n "requires runtime head then tail")
+                     else Right (MkConsShape n 4 i h t)
+    go _ _ _ _ _ _ _ = Nothing
 
 -- Verify carrier `Prelude.Basics.List` structurally (tag 0 = [], tag 1 = [a, Self], Owned, trusted)
 verifyListCarrier : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
@@ -319,9 +288,8 @@ verifyListCarrier fam = do
   Just tdef <- lookupCtxtExact listN defs.gamma | Nothing => pure (Left (RejMissingCarrier fam))
   TCon 1 _ _ fl [] (Just [c0, c1]) _ <- pure tdef.definition | _ => pure (Left (RejMissingCarrier fam))
   if fl.external then pure (Left (RejMissingCarrier fam)) else do
-    True <- isProofTermTrusted (Ref EmptyFC (TyCon 1) listN) | False => pure (Left (RejMissingCarrier fam))
-    Right (full0, 1, _, ty0) <- lookupDConTag 0 c0 | _ => pure (Left (RejMissingCarrier fam))
-    Right (full1, 3, erased, ty1) <- lookupDConTag 1 c1 | _ => pure (Left (RejMissingCarrier fam))
+    Just (full0, 0, 1, _, ty0) <- ctor c0 | _ => pure (Left (RejMissingCarrier fam))
+    Just (full1, 1, 3, erased, ty1) <- ctor c1 | _ => pure (Left (RejMissingCarrier fam))
     pure (if isListNil listN ty0 && isListCons listN ty1 && not (any (\i => NatSet.elem i erased) [1,2])
             then Right (MkCarrierInfo listN full0 (MkConsShape full1 3 0 1 2))
             else Left (RejMissingCarrier fam))
@@ -342,29 +310,36 @@ isMotiveType reqErasedK fam depth aPos (Bind _ _ (Pi _ rigK _ domK) (Bind _ _ (P
   (not reqErasedK || isErased rigK) && isNatTy domK && isFamilyApp fam (S depth) aPos depth domX && isTypeTerm ret
 isMotiveType _ _ _ _ _ = False
 
-ownerPublicPMDefs : {auto c : Ref Ctxt Defs} -> Namespace -> Core (List (Name, GlobalDef, ClosedTerm))
-ownerPublicPMDefs ownerNS = do
+-- Index names once, forcing lazy definitions only for the requested owner.
+-- Private methods participate in uniqueness just like exported ones.
+methods : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+          Namespace -> Name -> Core (List (Name, GlobalDef, ClosedTerm))
+methods ns f = do
   defs <- get Ctxt
-  go defs (sortBy contentOrder (filter (inOwnerNS ownerNS) (keys defs.gamma.resolvedAs))) []
+  index <- case (!(get LSt)).seqCache.owners of
+    Just table => pure table
+    Nothing => do
+      let table = foldl add SortedMap.empty (keys defs.gamma.resolvedAs)
+      update LSt { seqCache->owners := Just table }
+      pure table
+  scan defs (sortBy contentOrder (fromMaybe [] (lookup ns index))) []
   where
-    go : Defs -> List Name -> List (Name, GlobalDef, ClosedTerm) -> Core (List (Name, GlobalDef, ClosedTerm))
-    go _ [] acc = pure (reverse acc)
-    go defs (nm :: rest) acc = case !(lookupCtxtExact nm defs.gamma) of
-      Just gd => case (gd.definition, gd.belongsTo, collapseDefault gd.visibility /= Private) of
-        (PMDef {}, OwnDefinition, True) => do
-          fullN <- toFullNames nm; ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-          go defs rest ((fullN, gd, ty) :: acc)
-        _ => go defs rest acc
-      Nothing => go defs rest acc
+    add : SortedMap Namespace (List Name) -> Name -> SortedMap Namespace (List Name)
+    add m n@(NS owner (UN (Basic _))) = insert owner (n :: fromMaybe [] (lookup owner m)) m
+    add m _ = m
 
-hasCandidateEliminator : Name -> List (Name, GlobalDef, ClosedTerm) -> Bool
-hasCandidateEliminator fam = any (\(_, _, ty) => hasMotive 0 Nothing ty)
-  where
-    hasMotive : {0 vs : Scope} -> Nat -> Maybe Nat -> Term vs -> Bool
-    hasMotive d mA (Bind _ _ (Pi _ rig _ dom) sc) =
-      if isErased rig && isTypeTerm dom && isNothing mA then hasMotive (S d) (Just d) sc
-      else maybe False (\aPos => isMotiveType False fam d aPos dom) mA || hasMotive (S d) mA sc
-    hasMotive _ _ _ = False
+    motive : {0 vs : Scope} -> Nat -> List Nat -> Term vs -> Bool
+    motive d as (Bind _ _ (Pi _ _ _ t) sc) =
+      any (\a => isMotiveType False f d a t) as || motive (S d) (if isTypeTerm t then d :: as else as) sc
+    motive _ _ _ = False
+
+    scan : Defs -> List Name -> List (Name, GlobalDef, ClosedTerm) -> Core (List (Name, GlobalDef, ClosedTerm))
+    scan _ [] acc = pure (reverse acc)
+    scan defs (n :: rest) acc = do
+      Just gd <- lookupCtxtExact n defs.gamma | Nothing => throw (GenericMsg EmptyFC ("missing declaration " ++ show n))
+      (PMDef {}, OwnDefinition) <- pure (gd.definition, gd.belongsTo) | _ => scan defs rest acc
+      ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+      scan defs rest (if motive 0 [] ty then (n,gd,ty) :: acc else acc)
 
 total
 classifyConsMethod : Name -> ConsShape -> Nat -> Nat -> Nat -> Term vs -> Maybe ElimStepKind
@@ -375,15 +350,11 @@ classifyConsMethod fam consCon depth aPos pPos
           && not (isErased rXs) && isFamilyApp fam xsP aPos kP dXs)
     then Nothing
     else case rest of
-      Bind _ _ (Pi _ rIH _ dIH) ret =>
-        if isErased rIH then Nothing
-        else case stripWrap dIH of
-          TDelayed _ _ inner =>
-            if isMotiveApp dAfter pPos (isLocalPos dAfter kP) (isLocalPos dAfter xsP) inner && isPCons (S dAfter) kP xP xsP ret
-              then Just InductiveDelayed else Nothing
-          _ =>
-            if isMotiveApp dAfter pPos (isLocalPos dAfter kP) (isLocalPos dAfter xsP) dIH && isPCons (S dAfter) kP xP xsP ret
-              then Just InductiveStrict else Nothing
+      Bind _ _ (Pi _ r _ ih) ret => do
+        let (step, t) = case stripWrap ih of TDelayed _ _ x => (InductiveDelayed, x); _ => (InductiveStrict, ih)
+        guard (not (isErased r) && isMotiveApp dAfter pPos (isLocalPos dAfter kP) (isLocalPos dAfter xsP) t)
+        guard (isPCons (S dAfter) kP xP xsP ret)
+        Just step
       ret => if isPCons dAfter kP xP xsP ret then Just OneLayerCase else Nothing
   where
     isPCons : Nat -> Nat -> Nat -> Nat -> Term ws -> Bool
@@ -407,26 +378,27 @@ classifyElimTelescope fam nilCon consCon fnName = go 0 Nothing Nothing Nothing N
     go d mA mN mP mZ mS mX (Bind _ _ (Pi _ rig _ dom) sc) =
       if isErased rig && isTypeTerm dom && isNothing mA then go (S d) (Just d) mN mP mZ mS mX sc
       else if isErased rig && isNatTy dom && isNothing mN then go (S d) mA (Just d) mP mZ mS mX sc
-      else case mA of
-        Nothing => Nothing
-        Just aPos => case (mP, mZ, mS) of
-          (Nothing, _, _) =>
-            if isMotiveType True fam d aPos dom then go (S d) mA mN (Just (d, isErased rig)) mZ mS mX sc else Nothing
-          (Just (pPos, _), Nothing, _) =>
-            if not (isErased rig) && isMotiveApp d pPos isZeroTerm (isNilApp d aPos) dom
-              then go (S d) mA mN mP (Just d) mS mX sc else Nothing
-          (Just (pPos, _), Just _, Nothing) =>
-            case (not (isErased rig), classifyConsMethod fam consCon d aPos pPos dom) of
-              (True, Just kind) => go (S d) mA mN mP mZ (Just (d, kind)) mX sc
-              _ => Nothing
-          (Just _, Just _, Just _) => case (mN, mX) of
-            (Just nPos, Nothing) =>
-              if not (isErased rig) && isFamilyApp fam d aPos nPos dom then go (S d) mA mN mP mZ mS (Just d) sc else Nothing
-            _ => Nothing
+      else do
+        a <- mA
+        let next = go (S d) mA mN
+        case (mP,mZ,mS,mX) of
+          (Nothing,_,_,_) => if isMotiveType True fam d a dom then next (Just (d,isErased rig)) mZ mS mX sc else Nothing
+          (Just (p,_),Nothing,_,_) => do
+            guard (not (isErased rig) && isMotiveApp d p isZeroTerm (isNilApp d a) dom)
+            next mP (Just d) mS mX sc
+          (Just (p,_),_,Nothing,_) => do
+            guard (not (isErased rig))
+            k <- classifyConsMethod fam consCon d a p dom
+            next mP mZ (Just (d,k)) mX sc
+          (_,_,_,Nothing) => do
+            n <- mN
+            guard (not (isErased rig) && isFamilyApp fam d a n dom)
+            next mP mZ mS (Just d) sc
+          _ => Nothing
     go d (Just aPos) (Just nPos) (Just (pPos, pErased)) (Just zPos) (Just (sPos, kind)) (Just xPos) ret =
       if not (isMotiveApp d pPos (isLocalPos d nPos) (isLocalPos d xPos) ret) then Nothing
       else if not pErased then Just (Left (RejNonErasedMotive fnName))
-      else Just (Right (MkElimSig fnName d aPos nPos pPos zPos sPos xPos kind))
+      else Just (Right (MkElimSig fnName d pPos zPos sPos xPos kind))
     go _ _ _ _ _ _ _ _ = Nothing
 
 -- Shared strict two-branch constructor CaseTree verifier (no lets, defaults, or swapped tags).
@@ -444,127 +416,103 @@ matchTwoCtorCase body scrutPos nilCon shape mkErr checkNil checkCons =
         pure (if r1 /= r2 then Right () else Left (mkErr "duplicate constructor branch"))
     _ => pure (Left (mkErr "body must be a direct 2-branch constructor case without lets or defaults"))
   where
-    checkAlt : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseAlt' t vs -> Core (Either e SequenceCtorRole)
+    checkAlt : {0 t : Scoped} -> {0 vs : Scope} -> Leaves t -> CaseAlt' t vs -> Core (Either e Int)
     checkAlt leaf (ConCase cn tag cargs (STerm _ rhs)) = do
       fullC <- toFullNames cn
       rtm <- leafTerm leaf rhs >>= toFullNames
       let nCargs = length cargs
       if fullC == nilCon && tag == 0
-        then pure (map (const CtorNil) (checkNil nCargs rtm))
+        then pure (map (const tag) (checkNil nCargs rtm))
         else if fullC == shape.ctorName && tag == 1 && nCargs <= shape.ctorArity then
           let skipped = minus shape.ctorArity nCargs in
           if shape.headPos >= skipped && shape.tailPos >= skipped
-            then pure (map (const CtorCons) (checkCons nCargs (minus shape.headPos skipped) (minus shape.tailPos skipped) rtm))
+            then pure (map (const tag) (checkCons nCargs (minus shape.headPos skipped) (minus shape.tailPos skipped) rtm))
             else pure (Left (mkErr "cons pattern skipped runtime field"))
         else pure (Left (mkErr ("unexpected constructor or swapped tag in arm: " ++ show fullC)))
     checkAlt _ _ = pure (Left (mkErr "non-constructor or nested case arm forbidden"))
 
--- Verify eliminator CaseTree strictly matches beta laws, strictness, descent,
--- exact tag/field order, and has zero extra/discarded lets or self-calls.
-verifyElimBody : {auto c : Ref Ctxt Defs} -> NilShape -> ConsShape -> ElimSig -> GlobalDef -> Core (Either RepReject ())
-verifyElimBody nilS consS sig gd = do
-  PMDef _ pmArgs body <- pure gd.definition
-    | _ => pure (Left (RejBadElimBody sig.elimName "eliminator is not a pattern-matching definition"))
-  if length pmArgs /= sig.totalArgs
-    then pure (Left (RejBadElimBody sig.elimName "pattern-matching arity disagrees with telescope"))
-    else matchTwoCtorCase body sig.scrutPos nilS.ctorName consS
-           (RejBadElimBody sig.elimName)
-           (\nCargs, rtm =>
-             if isLocalIdx (nCargs + sig.zPos) rtm then Right ()
-             else Left (RejBadElimBody sig.elimName "nil arm must return z directly"))
-           checkConsRhs
+-- No default, let, hidden recursion or change to the motive/methods.
+verifyElimBody : {auto c : Ref Ctxt Defs} -> Name -> ConsShape -> ElimSig -> GlobalDef -> Core (Either RepReject ())
+verifyElimBody z s sig gd = do
+  PMDef _ args body <- pure gd.definition | _ => pure (Left (bad "expected a pattern definition"))
+  True <- pure (length args == sig.totalArgs) | False => pure (Left (bad "wrong arity"))
+  matchTwoCtorCase body sig.scrutPos z s bad
+    (\n,t => if isLocalIdx (n + sig.zPos) t then Right () else Left (bad "expected base method")) step
   where
-    isSelfRecOn : Nat -> Nat -> Term vs -> Either RepReject ()
-    isSelfRecOn nCargs tailVar tm = case unwindApp (stripWrap tm) of
-      (Ref _ Func fn, args) =>
-        if fn /= sig.elimName then Left (RejBadElimBody sig.elimName "recursive hypothesis calls foreign function")
-        else if length args /= sig.totalArgs then Left (RejBadElimBody sig.elimName "recursive call arity mismatch")
-        else case (getAt sig.pPos args, getAt sig.zPos args, getAt sig.sPos args, getAt sig.scrutPos args) of
-          (Just pA, Just zA, Just sA, Just scA) =>
-            if not (isLocalIdx tailVar scA) then Left (RejNonDescendingRec sig.elimName)
-            else if isEtaLocalIdx (nCargs + sig.pPos) pA && isEtaLocalIdx (nCargs + sig.zPos) zA && isEtaLocalIdx (nCargs + sig.sPos) sA
-              then Right ()
-              else Left (RejBadElimBody sig.elimName "recursive call alters motive or methods")
-          _ => Left (RejBadElimBody sig.elimName "missing recursive call arguments")
-      _ => Left (RejBadElimBody sig.elimName "recursive hypothesis is not a direct self-call")
+    bad : String -> RepReject
+    bad = RejBadElimBody sig.elimName
 
-    checkConsRhs : {0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either RepReject ()
-    checkConsRhs nCargs headVar tailVar raw = case stripWrap raw of
-      Bind _ _ (Let {}) _ => Left (RejStrictnessMismatch sig.elimName "extra let binding forbidden in cons arm")
-      Bind _ _ (PLet {}) _ => Left (RejStrictnessMismatch sig.elimName "extra plet binding forbidden in cons arm")
-      tm => case unwindApp tm of
-        (h, args) =>
-          if not (isLocalIdx (nCargs + sig.sPos) h)
-            then Left (RejBadElimBody sig.elimName "cons arm must directly apply step method s")
-            else case drop 1 args of
-              (hA :: tA :: rest) =>
-                if not (isLocalIdx headVar hA && isLocalIdx tailVar tA)
-                  then Left (RejBadElimBody sig.elimName "cons arm must pass (head, tail) in exact order")
-                  else case (sig.stepKind, rest) of
-                    (OneLayerCase, []) => Right ()
-                    (InductiveStrict, [ihA]) => case stripWrap ihA of
-                      TDelay {} => Left (RejStrictnessMismatch sig.elimName "strict inductive step received delayed hypothesis")
-                      _ => isSelfRecOn nCargs tailVar ihA
-                    (InductiveDelayed, [ihA]) => case stripWrap ihA of
-                      TDelay _ _ _ inner => isSelfRecOn nCargs tailVar inner
-                      _ => Left (RejStrictnessMismatch sig.elimName "delayed inductive step eagerly forced recursive call")
-                    _ => Left (RejBadElimBody sig.elimName "cons arm step application arity mismatch")
-              _ => Left (RejBadElimBody sig.elimName "cons arm step application arity mismatch")
+    recur : Nat -> Nat -> Term vs -> Either RepReject ()
+    recur n t tm = do
+      (Ref _ Func fn, args) <- pure (unwindApp (stripWrap tm)) | _ => Left (bad "expected direct self-call")
+      True <- pure (fn == sig.elimName && length args == sig.totalArgs) | False => Left (bad "wrong callee or arity")
+      True <- pure (maybe False (isLocalIdx t) (getAt sig.scrutPos args)) | False => Left (RejNonDescendingRec fn)
+      if all (\i => maybe False (isEtaLocalIdx (n + i)) (getAt i args)) [sig.pPos,sig.zPos,sig.sPos]
+        then Right () else Left (bad "recursive call alters motive or methods")
 
-discoverEliminator : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                     List (Name, GlobalDef, ClosedTerm) -> Name -> NilShape -> ConsShape ->
-                     Core (Either RepReject (Maybe ElimSig))
-discoverEliminator pubDefs fam nilS consS =
-  case scan pubDefs [] of
-    Left err => pure (Left err)
-    Right [] => pure (Right Nothing)
-    Right [(only, gd)] => do
-      True <- isProofTermTrusted (Ref EmptyFC Func only.elimName) | False => pure (Left (RejUntrustedEliminator only.elimName))
-      Right () <- verifyElimBody nilS consS only gd | Left err => pure (Left err)
-      pure (Right (Just only))
-    Right ((a, _) :: (b, _) :: _) => pure (Left (RejAmbiguousRealization a.elimName b.elimName))
-  where
-    scan : List (Name, GlobalDef, ClosedTerm) -> List (ElimSig, GlobalDef) -> Either RepReject (List (ElimSig, GlobalDef))
-    scan [] acc = Right (reverse acc)
-    scan ((fullN, gd, ty) :: rest) acc = case classifyElimTelescope fam nilS.ctorName consS fullN ty of
-      Nothing => scan rest acc
-      Just (Left rej) => Left rej
-      Just (Right sig) => scan rest ((sig, gd) :: acc)
+    step : {0 vs : Scope} -> Nat -> Nat -> Nat -> Term vs -> Either RepReject ()
+    step n h t tm = do
+      (f,_ :: x :: xs :: rest) <- pure (unwindApp (stripWrap tm)) | _ => Left (bad "expected direct step application")
+      True <- pure (isLocalIdx (n + sig.sPos) f && isLocalIdx h x && isLocalIdx t xs)
+        | False => Left (bad "step must receive head then tail")
+      case (sig.stepKind, map stripWrap rest) of
+        (OneLayerCase, []) => Right ()
+        (InductiveDelayed, [TDelay _ _ _ ih]) => recur n t ih
+        (InductiveStrict, [TDelay {}]) => Left (RejStrictnessMismatch sig.elimName "unexpected delay")
+        (InductiveStrict, [ih]) => recur n t ih
+        (InductiveDelayed, [_]) => Left (RejStrictnessMismatch sig.elimName "expected delay")
+        _ => Left (bad "step application arity mismatch")
 
-||| Discover and certify a unique owner-scoped indexed-sequence realization for
-||| `tyConName` directly from the elaborated `Core.Context.Defs` and
-||| `Front.Lower.Audit`.
 export
 discoverSequenceRep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                       Name -> Core (Either RepReject (Maybe SequenceRep))
-discoverSequenceRep rawTy = do
-  fullT <- toFullNames rawTy
-  if isJust (classifyTyConName fullT) then pure (Right Nothing) else do
-    defs <- get Ctxt
-    Just tdef <- lookupCtxtExact fullT defs.gamma | Nothing => pure (Right Nothing)
-    TCon 2 _ _ fl [] (Just [c0, c1]) _ <- pure tdef.definition | _ => pure (Right Nothing)
-    if fl.external then pure (Right Nothing) else do
-      famTy <- unfoldPiSpine Env.empty tdef.type >>= toFullNames
-      if not (checkFamilyKind famTy) then pure (Right Nothing) else do
-        Just ownerNS <- pure (ownerOfName fullT tdef) | Nothing => pure (Left (RejNotOwnerScoped fullT))
-        pubDefs <- ownerPublicPMDefs ownerNS
-        Right nilS <- checkNilCtorWithTag 0 fullT c0
-          | Left err =>
-              if not (hasCandidateEliminator fullT pubDefs) then pure (Right Nothing)
-              else case !(checkNilCtorWithTag 1 fullT c1) of
-                Right sn => pure (Left (RejBadCtorTag sn.ctorName 1 0))
-                Left _ => pure (Left err)
-        Right consS <- checkConsCtor fullT c1
-          | Left err => pure (if hasCandidateEliminator fullT pubDefs then Left err else Right Nothing)
-        Right (Just _) <- discoverEliminator pubDefs fullT nilS consS
-          | Left err => pure (Left err)
-          | Right Nothing => pure (Right Nothing)
-        okFam <- isProofTermTrusted (Ref EmptyFC (TyCon 2) fullT)
-        okNil <- isProofTermTrusted (Ref EmptyFC (DataCon 0 nilS.ctorArity) nilS.ctorName)
-        okCons <- isProofTermTrusted (Ref EmptyFC (DataCon 1 consS.ctorArity) consS.ctorName)
-        if not (okFam && okNil && okCons) then pure (Left (RejUntrustedFamily fullT)) else do
-          Right carrier <- verifyListCarrier fullT | Left err => pure (Left err)
-          pure (Right (Just (MkSequenceRep fullT nilS consS carrier)))
+discoverSequenceRep raw = do
+  f <- toFullNames raw
+  cache <- seqCache <$> get LSt
+  Nothing <- pure (lookup f cache.ordinary) | Just _ => pure (Right Nothing)
+  NS ns (UN (Basic _)) <- pure f | _ => pure (Right Nothing)
+  Nothing <- pure (classifyTyConName f) | _ => pure (Right Nothing)
+  let owner = nsAsModuleIdent ns
+  let list = nsAsModuleIdent !(mkNS ["Prelude", "Basics"])
+  case (lookup owner cache.modules, lookup list cache.modules) of
+    (Just (Just a), Just (Just b)) => case lookup (f,a,b) cache.layouts of
+      Just (z,s,l) => pure (Right (Just (MkSequenceRep f z s l)))
+      Nothing => classify f ns owner list
+    _ => classify f ns owner list
+  where
+    ordinary : Name -> Core (Either RepReject (Maybe SequenceRep))
+    ordinary f = update LSt { seqCache->ordinary $= insert f () } >> pure (Right Nothing)
+
+    classify : Name -> Namespace -> ModuleIdent -> ModuleIdent -> Core (Either RepReject (Maybe SequenceRep))
+    classify f ns owner list = do
+      Just gd <- lookupCtxtExact f (!(get Ctxt)).gamma | Nothing => ordinary f
+      TCon 2 _ _ fl [] (Just [c0,c1]) _ <- pure gd.definition | _ => ordinary f
+      ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+      True <- pure (checkFamilyKind ty && not fl.external) | False => ordinary f
+      Just x@(_,_,arity,_,_) <- ctor c0 | _ => pure (Left (RejUntrustedFamily f))
+      Just y <- ctor c1 | _ => pure (Left (RejUntrustedFamily f))
+      ((z,zt,1,_,ztp),(s,st,4,er,stp)) <- pure (if arity == 1 then (x,y) else (y,x))
+        | _ => ordinary f
+      True <- pure (emptyCase f ztp) | False => ordinary f
+      Just step <- pure (stepCase f s er stp) | Nothing => ordinary f
+      [(n,elim,sig)] <- methods ns f
+        | [] => ordinary f
+        | ((n,_,_) :: (m,_,_) :: _) => pure (Left (RejAmbiguousRealization n m))
+      True <- pure (sourceOf gd.location == Just owner) | False => pure (Left (RejNotOwnerScoped f))
+      True <- pure (sourceOf elim.location == Just owner) | False => pure (Left (RejNotOwnerScoped n))
+      True <- pure (zt == 0) | False => pure (Left (RejBadCtorTag z zt 0))
+      True <- pure (st == 1) | False => pure (Left (RejBadCtorTag s st 1))
+      Right shape <- pure step | Left err => pure (Left err)
+      Just (Right e) <- pure (classifyElimTelescope f z shape n sig)
+        | Just (Left err) => pure (Left err)
+        | Nothing => pure (Left (RejBadElimBody n "invalid motive, methods or argument order"))
+      Right () <- verifyElimBody z shape e elim | Left err => pure (Left err)
+      Right l <- verifyListCarrier f | Left err => pure (Left err)
+      True <- trusted [f,l.carrierTy,n] | False => pure (Left (RejUntrustedEliminator n))
+      a <- authenticate owner
+      b <- authenticate list
+      update LSt { seqCache->layouts $= insert (f,a,b) (z,shape,l) }
+      pure (Right (Just (MkSequenceRep f z shape l)))
 
 ||| Canonicalize any certified sequence family `F a n` (or nested `List (F a n)`)
 ||| inside a carrier element type term so `Packet (Packet Bool n) m`,
@@ -594,18 +542,16 @@ lookupSequenceCtor : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} 
                      Name -> Core (Either RepReject (Maybe (SequenceRep, SequenceCtorRole)))
 lookupSequenceCtor rawD = do
   fullD <- toFullNames rawD
-  if isJust (classifyDataCon fullD) then pure (Right Nothing) else do
-    defs <- get Ctxt
-    Just cdef <- lookupCtxtExact fullD defs.gamma | Nothing => pure (Right Nothing)
-    DCon tag _ _ <- pure cdef.definition | _ => pure (Right Nothing)
-    if tag /= 0 && tag /= 1 then pure (Right Nothing) else do
-      Just rawTyCon <- pure (peelRetTyCon cdef.type) | Nothing => pure (Right Nothing)
-      fullT <- toFullNames rawTyCon
-      if isJust (classifyTyConName fullT) || isPreludeList fullT then pure (Right Nothing) else do
-        Right (Just rep) <- discoverSequenceRep fullT
-          | Left rej => pure (Left rej)
-          | Right Nothing => pure (Right Nothing)
-        pure (Right (map (\role => (rep, role)) (ctorRoleOf rep fullD)))
+  Nothing <- pure (classifyDataCon fullD) | _ => pure (Right Nothing)
+  Just gd <- lookupCtxtExact fullD (!(get Ctxt)).gamma | Nothing => pure (Right Nothing)
+  DCon tag _ _ <- pure gd.definition | _ => pure (Right Nothing)
+  True <- pure (tag == 0 || tag == 1) | False => pure (Right Nothing)
+  Just f <- pure (peelRetTyCon gd.type) | Nothing => pure (Right Nothing)
+  Right (Just rep@(MkSequenceRep _ z s _)) <- discoverSequenceRep f
+    | Left err => pure (Left err)
+    | Right Nothing => pure (Right Nothing)
+  pure $ Right $ if tag == 0 && fullD == z then Just (rep,CtorNil)
+                 else if tag == 1 && fullD == s.ctorName then Just (rep,CtorCons) else Nothing
   where
     peelRetTyCon : {0 vs : Scope} -> Term vs -> Maybe Name
     peelRetTyCon (Bind _ _ (Pi {}) sc) = peelRetTyCon sc
@@ -637,11 +583,18 @@ tryCarrierIdentityCall fn actuals = do
       | Right Nothing => pure (Right Nothing)
     Just x <- pure (getAt pos actuals) | Nothing => pure (Right Nothing)
     False <- pure (NatSet.elem pos gd.eraseArgs) | True => pure (Right Nothing)
-    True <- isProofTermTrusted (Ref EmptyFC Func fn) | False => pure (Right Nothing)
-    ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
-    True <- pure (checkIdSig fam carrier.carrierTy dir ar pos ty) | False => pure (Right Nothing)
-    Right () <- verifyIdBody rep dir ar pos body | Left () => pure (Right Nothing)
-    pure (Right (Just (Forward fn rep dir x)))
+    Just m <- pure (sourceOf gd.location) | Nothing => pure (Left (RejNotOwnerScoped fn))
+    d <- authenticate m
+    case lookup (fn,d) (!(get LSt)).seqCache.conversions of
+      Just p => pure (Right (if p == Just pos then Just (Forward fn rep dir x) else Nothing))
+      Nothing => do
+        ty <- unfoldPiSpine Env.empty gd.type >>= toFullNames
+        True <- pure (checkIdSig fam carrier.carrierTy dir ar pos ty) | False => pure (Right Nothing)
+        Right () <- verifyIdBody rep dir ar pos body
+          | Left () => update LSt { seqCache->conversions $= insert (fn,d) Nothing } >> pure (Right Nothing)
+        True <- trusted [fn] | False => pure (Left (RejUntrustedFamily fn))
+        update LSt { seqCache->conversions $= insert (fn,d) (Just pos) }
+        pure (Right (Just (Forward fn rep dir x)))
   where
     candidate : {0 ws : Scope} -> Nat -> Maybe (Nat, Name, Nat) -> Term ws -> Maybe (Name, Name, BoundaryDirection, Nat)
     candidate d sel (Bind _ _ (Pi _ q _ dom) sc) =
@@ -678,8 +631,8 @@ tryCarrierIdentityCall fn actuals = do
     verifyIdBody : {0 pmArgs : Scope} -> SequenceRep -> BoundaryDirection -> Nat -> Nat -> Body pmArgs -> Core (Either () ())
     verifyIdBody (MkSequenceRep _ nilS consS carrier) dir ar scIdx body =
       case dir of
-        ToCarrier => run nilS.ctorName consS carrier.carrierNil carrier.carrierCons
-        FromCarrier => run carrier.carrierNil carrier.carrierCons nilS.ctorName consS
+        ToCarrier => run nilS consS carrier.carrierNil carrier.carrierCons
+        FromCarrier => run carrier.carrierNil carrier.carrierCons nilS consS
       where
         run : Name -> ConsShape -> Name -> ConsShape -> Core (Either () ())
         run srcNil srcCons dstNil dstCons = matchTwoCtorCase body scIdx srcNil srcCons (const ())

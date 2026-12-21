@@ -17,7 +17,7 @@ stripe (S k) x = x :: stripe k (not x)
 export
 examples : List (List Bool)
 examples = concatMap binary [0, 1, 2, 3, 4, 5] ++
-           [stripe 6 True, stripe 9 False, stripe 17 True]
+           [stripe 6 True, stripe 9 False, stripe 17 True, stripe 64 True]
 
 digit : Bool -> Char
 digit False = '0'
