@@ -30,8 +30,21 @@ bounded sh "$root/tools/chez-support.sh" "$work/image"
 cat >explicit.ss <<SCM
 (load-shared-object "$(echo "$work"/image/libidris2_support.*)")
 (load "$root/libs/idris-concurrency/chez/domain.ss")
+(define (check-owner domain)
+  (let ([lock (make-mutex)] [done (make-condition)] [result #f])
+    (define (refused? who thunk)
+      (guard (e [else (and (who-condition? e) (eq? who (condition-who e)))])
+        (thunk) #f))
+    (with-mutex lock
+      (fork-thread (lambda ()
+        (let* ([m (refused? 'idris-shard-map (lambda () (idris-shard-map domain values '#())))]
+               [c (refused? 'idris-shard-close! (lambda () (idris-shard-close! domain)))])
+          (with-mutex lock (set! result (list m c)) (condition-signal done)))))
+      (let wait () (unless result (condition-wait done lock) (wait))))
+    (unless (equal? result '(#t #t)) (error 'ordered "non-owner was not refused" result))))
 (call-with-idris-shards 2
   (lambda ()
+    (check-owner (shard:current))
     (let* ([domain (shard:current)] [xs (list->vector (iota 131072))]
            [ys (idris-shard-map domain (lambda (x) (* x 3)) xs)]
            [zs (idris-shard-map domain (lambda (x) (* x 2)) ys)])
