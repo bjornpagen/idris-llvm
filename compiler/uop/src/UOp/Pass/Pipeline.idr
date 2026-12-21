@@ -111,14 +111,6 @@ checkStage : String -> (ph : Phase) -> (imports : RustRegistry) ->
              UIRModule -> Either PipelineError (VerifiedModule ph imports)
 checkStage stage ph imports m = mapLeft (ErrVerifyStage stage) (verifyModule ph imports m)
 
-closeFunctions : (imports : RustRegistry) -> VerifiedModule PhPreDefunc imports ->
-                 Either PipelineError (VerifiedModule PhPostDefunc imports, DefuncStats)
-closeFunctions imports input = do
-  -- Strip unused direct-call operands before turning captures into fields.
-  (closed, stats) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input)
-  verified <- checkStage "defunc(PostDefunc)" PhPostDefunc imports closed
-  Right (verified, stats)
-
 public export
 record PipelineOptions where
   constructor MkPipelineOptions
@@ -155,27 +147,39 @@ export
 arrayModule : ArrayProgram imports chip startGraph -> UIRModule
 arrayModule p = p.body.mod
 
-refineInline : PipelineOptions -> Bool -> Nat -> StrMap () -> UIRModule -> InlineStats -> List OptNote -> Bool ->
-               Either PipelineError (UIRModule, InlineStats, List OptNote, Bool)
-refineInline _ _ Z _ cur acc notes copied = Right (cur, acc, notes, copied)
-refineInline opts allowRet (S rem) pinned cur acc notes copied = do
-  demands <- mapLeft ErrDemand (discoverDemands cur)
-  let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
-  (p, sNotes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes opts.optNotes tenv demands)
-  let ps = constructorStats p
-  if ps.specsCreated == 0 && ps.dispatchesFused == 0
-    then Right (cur, acc, notes ++ sNotes, copied)
-    else do
-      let (inlined, stats, nextPinned, iNotes, didCopy) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p pinned
-      refineInline opts allowRet rem nextPinned inlined (combineInlineStats acc stats) (notes ++ sNotes ++ iNotes) (copied || didCopy)
+||| Every worker round starts on admitted code and closes its own new calls.
+export
+planWorkers : OptNotesConfig -> (imports : RustRegistry) -> VerifiedModule PhPostDefunc imports ->
+              Either PipelineError (Subset (ConstructorPlan, List OptNote)
+                (\pair => LinkedProof PhPostDefunc imports (plannedConstructors (fst pair))))
+planWorkers cfg imports closed = do
+  demands <- mapLeft ErrDemand (discoverDemands closed)
+  (p, notes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes cfg closed (the (WorkerInputs closed) demands))
+  ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)") (checkLinked PhPostDefunc imports (plannedConstructors p))
+  Right (Element (p, notes) ok)
+
+refineInline : PipelineOptions -> (imports : RustRegistry) -> Bool -> Nat -> StrMap () -> (p : ConstructorPlan) ->
+               (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> InlineStats -> List OptNote -> Bool ->
+               Either PipelineError (m : UIRModule ** (LinkedProof PhPostDefunc imports m, InlineStats, List OptNote, Bool))
+refineInline opts imports allowRet rounds pinned p ok acc prior copied = do
+  let (m, stats, next, notes, didCopy) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p ok pinned
+      totalStats = combineInlineStats acc stats
+      copiedAny = copied || didCopy
+  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports m)
+  case rounds of
+    Z => Right (m ** (linked, totalStats, prior ++ notes, copiedAny))
+    S k => do
+      Element (q, more) valid <- planWorkers opts.optNotes imports (MkVerifiedModule m linked)
+      let ps = constructorStats q
+      if ps.specsCreated == 0 && ps.dispatchesFused == 0
+        then Right (m ** (linked, totalStats, prior ++ notes ++ more, copiedAny))
+        else refineInline opts imports allowRet k next q valid totalStats (prior ++ notes ++ more) copiedAny
 
 realizePass : PipelineOptions -> (imports : RustRegistry) -> Bool -> HwTarget -> (p : ConstructorPlan) ->
               (0 ok : LinkedProof PhPostDefunc imports (plannedConstructors p)) -> List OptNote ->
               Either PipelineError (VerifiedModule PhPostArrays imports, InlineStats, ArraysStats, List OptNote, Bool)
-realizePass opts imports allowRet target p _ sNotes0 = do
-  let (inlined0, stats0, pinned0, iNotes0, copied0) = inlineModuleWithOpts opts.optNotes opts.profile allowRet p smEmpty
-  (inlined, stats, notes, copied) <- refineInline opts allowRet 4 pinned0 inlined0 stats0 (sNotes0 ++ iNotes0) copied0
-  linked <- mapLeft (ErrVerifyStage "inline(PostDefunc)") (checkLinked PhPostDefunc imports inlined)
+realizePass opts imports allowRet target p ok sNotes0 = do
+  (inlined ** (linked, stats, notes, copied)) <- refineInline opts imports allowRet 4 smEmpty p ok emptyInlineStats sNotes0 False
   edits <- mapLeft ErrDemand (optimizeTransitions inlined)
   accepted <- mapLeft (ErrVerifyStage "transitions(PostDefunc)")
     (checkRevision PhPostDefunc imports inlined linked edits)
@@ -189,11 +193,9 @@ scheduleInput : PipelineOptions -> (target : HwTarget) -> (imports : RustRegistr
                 (0 origin : ArrayOrigin imports) -> (input : VerifiedModule PhPreDefunc imports) ->
                 (0 same : input.mod = inputGraph origin) -> Either PipelineError (ArrayProgram imports target origin)
 scheduleInput opts target imports origin input same = do
-  (closed, ds) <- closeFunctions imports input
-  demands <- mapLeft ErrDemand (discoverDemands closed.mod)
-  let tenv = UOp.Pass.Rewrite.moduleTypeEnv (demandProgram demands)
-  (p, sNotes) <- mapLeft ErrDemand (planConstructorDemandsWithNotes opts.optNotes tenv demands)
-  ok <- mapLeft (ErrVerifyStage "constructor-plan(PostDefunc)") (checkLinked PhPostDefunc imports (plannedConstructors p))
+  (graph, ds) <- mapLeft ErrDefunc (defunctionalizeModuleChecked input)
+  closed <- checkStage "defunc(PostDefunc)" PhPostDefunc imports graph
+  Element (p, sNotes) ok <- planWorkers opts.optNotes imports closed
   (scheduled, stats, counts, notes, copied) <- realizePass opts imports True target p ok sNotes
   pre <- if copied && any hasUniqueSumParam (plannedConstructors p).fns
     then map (\(m, _, _, _, _) => Just m) (realizePass ({ optNotes := OptNotesOff } opts) imports False target p ok [])

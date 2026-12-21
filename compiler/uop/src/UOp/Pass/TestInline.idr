@@ -4,6 +4,7 @@
 ||| Each optimized entry must validate and give the specified result.
 module UOp.Pass.TestInline
 
+import Data.DPair
 import Data.List
 import Data.Maybe
 import UOp.Arena
@@ -14,11 +15,8 @@ import UOp.Op
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
-import UOp.Pass.Demand
 import UOp.Pass.Inline
 import UOp.Pass.InlineCaf
-import UOp.Pass.InlineEnv
-import UOp.Pass.InlineSpec
 import UOp.Pass.Layout
 import UOp.Pass.Perceus
 import UOp.Pass.Pipeline
@@ -174,10 +172,9 @@ eval m f args heap = map fst (evalFn m f.fnName args heap)
 inlined : UIRModule -> Either String (UIRModule, FnGraph, InlineStats)
 inlined m = do
   _ <- assertOk ("input @" ++ m.entryName) (verifyModule PhPreDefunc noImports m)
-  demands <- discoverDemands m
-  plan <- planConstructorDemands (moduleTypeEnv (demandProgram demands)) demands
-  _ <- assertOk "verify constructor plan" (verifyModule PhPostDefunc noImports (plannedConstructors plan))
-  let (out, stats) = inlineModuleWithStats plan
+  closed <- assertOk "verify closed input" (verifyModule PhPostDefunc noImports m)
+  Element (plan, _) ok <- assertOk "verify constructor plan" (planWorkers OptNotesOff noImports closed)
+  let (out, stats, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan ok smEmpty
   entry <- checkedEntry out
   Right (out, entry, stats)
 
@@ -460,10 +457,10 @@ runInlineAndStrWriterSuite = do
   let runPipe = \nm, m => either (Left . show) (\s => Right (map pipelineStats (runMiddleEnd targetAppleM6 noImports s)))
                                   (admitSource noImports (LibraryImage []) nm m)
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
-  d12 <- discoverDemands (mkRetainedPeelMod True True)
-  p12 <- planConstructorDemands (moduleTypeEnv (demandProgram d12)) d12
-  let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 smEmpty
-      (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 smEmpty
+  closed12 <- assertOk "verify retained input" (verifyModule PhPostDefunc noImports (mkRetainedPeelMod True True))
+  Element (p12, _) ok12 <- assertOk "verify retained plan" (planWorkers OptNotesOff noImports closed12)
+  let (_, st12, _, _, copied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints True p12 ok12 smEmpty
+      (pre12, preSt12, _, _, preCopied12) = inlineModuleWithOpts OptNotesOff emptyProfileHints False p12 ok12 smEmpty
   preEntry12 <- checkedEntry pre12
   badPeelField <- runPipe "peel_entry" (mkRetainedPeelMod True True)
   badPeelNoField <- runPipe "peel_entry" (mkRetainedPeelMod False True)
