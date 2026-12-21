@@ -12,7 +12,7 @@
 # per property; the classes each reached go to the report.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
-build_program "$here/doubles.cc" "$work/doubles" || exit 0
+build_program "$here/doubles.cc" "$work/doubles" || exit "$?"
 # The case count is debt: 1000 cases took 3 s on an arm64 Mac (host clang,
 # -O1); set it on the owner's build so the program ends well within
 # step_limit on both targets.

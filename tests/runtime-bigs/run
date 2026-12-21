@@ -12,7 +12,7 @@
 # report beside the transcript says how the cases fell into classes.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
-build_program "$here/bigs.cc" "$work/bigs" || exit 0
+build_program "$here/bigs.cc" "$work/bigs" || exit "$?"
 # Debt: 20000 cases a property ran in under a second on the coding machine
 # (the host's clang, arm64 macOS); the owner's build sets the number so
 # that the program ends well within step_limit on both targets.

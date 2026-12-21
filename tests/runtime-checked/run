@@ -6,7 +6,7 @@
 # the compiler knows its size. Valid releases must return normally.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/prop/prop.sh"
-build_program "$here/checked.c" "$work/checked" || exit 0
+build_program "$here/checked.c" "$work/checked" || exit "$?"
 for mode in held twice holder leak claimed claimed-token claimed-maybe single static static-token; do
   bounded "$work/checked" "$mode" > "$work/mode.out" 2> "$work/mode.err"
   say "checked $mode: exit $?"
