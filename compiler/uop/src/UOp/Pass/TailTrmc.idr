@@ -458,12 +458,6 @@ lowerTrmcPlanInFnWithNotesST noteLog usedNames layouts fg0 = do
             pure (Just (TrmcSingleLoop fg1)))
 
 public export
-lowerTrmcPlanInFnST : StrMap Nat -> LayoutTable -> FnGraph -> ST s (Maybe TrmcPlan)
-lowerTrmcPlanInFnST usedNames layouts fg0 = do
-  noteLog <- newOptNoteLog OptNotesOff
-  lowerTrmcPlanInFnWithNotesST noteLog usedNames layouts fg0
-
-public export
 lowerTrmcInFn : LayoutTable -> FnGraph -> Maybe FnGraph
 lowerTrmcInFn layouts fg0 = runST (\s => do
   Just an <- analyzeTrmcInFnST {s} layouts fg0 | Nothing => pure Nothing

@@ -15,37 +15,6 @@ import public UOp.Pass.ArraysFuse
 
 %default total
 
--- Region ancestry for schedule application
-
-public export
-isDescendantOfRgn : FnGraph -> RegionId -> RegionId -> Bool
-isDescendantOfRgn fg child anc = go (S (length fg.regions)) child
-  where
-    go : Nat -> RegionId -> Bool
-    go Z _ = False
-    go (S fuel) cur =
-      if cur == anc then True
-      else case lookupRegion cur fg.regions of
-        Nothing => False
-        Just rn => case rn.parent of
-          Nothing => False
-          Just p  => go fuel p
-
-public export
-rangeNestingDepth : FnGraph -> RegionId -> Nat
-rangeNestingDepth fg startR = go (S (length fg.regions)) startR 0
-  where
-    go : Nat -> RegionId -> Nat -> Nat
-    go Z _ acc = acc
-    go (S fuel) cur acc =
-      case lookupRegion cur fg.regions of
-        Nothing => acc
-        Just rn =>
-          let acc1 = if rn.kind == RgnRangeBody then S acc else acc
-          in case rn.parent of
-            Nothing => acc1
-            Just p  => go fuel p acc1
-
 -- GPU admissibility check (zero-GC, closed-op predicate over `UOp.TargetProofs`)
 
 public export

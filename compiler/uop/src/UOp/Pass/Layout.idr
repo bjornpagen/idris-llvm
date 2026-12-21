@@ -926,10 +926,6 @@ denseArrayLimit : (rank, elementBytes : Nat) -> Integer
 denseArrayLimit rank = allocationLimit (denseArrayHeader rank)
 
 public export
-tyAlign : Ty -> Align
-tyAlign t = (tySizeAlign t).align
-
-public export
 sumReprIsUnboxed : SumRepr -> Bool
 sumReprIsUnboxed SLZeroWord                 = True
 sumReprIsUnboxed (SLPureEnum _)                  = True
@@ -940,10 +936,6 @@ sumReprIsUnboxed (SLInlineProd _ _)              = True
 sumReprIsUnboxed (SLInlineOption _ _ _ _)   = True
 sumReprIsUnboxed (SLInlineEither _ _ _ _ _) = True
 sumReprIsUnboxed _                          = False
-
-public export
-sumIsUnboxed : SumLayoutInfo -> Bool
-sumIsUnboxed si = sumReprIsUnboxed si.repr
 
 public export
 sumReprSizeAlign : SumRepr -> SizeAlign
@@ -965,14 +957,6 @@ tySizeAlignWithReprs rm = sizeAlignUsing (\sid => maybe (MkSizeAlign wordBytes A
 public export
 layoutTySizeAlign : LayoutTable -> Ty -> SizeAlign
 layoutTySizeAlign tbl = tySizeAlignWithReprs (\sid => map (.repr) (findSum sid tbl))
-
-public export
-layoutTySize : LayoutTable -> Ty -> Nat
-layoutTySize tbl t = (layoutTySizeAlign tbl t).byteSize
-
-public export
-layoutTyAlign : LayoutTable -> Ty -> Align
-layoutTyAlign tbl t = (layoutTySizeAlign tbl t).align
 
 -- A zero-word field can be omitted in a constructor. An addressable
 -- reference or array slot instead holds the one-byte SSA value.

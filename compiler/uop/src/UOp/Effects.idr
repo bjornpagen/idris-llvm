@@ -72,10 +72,6 @@ effCrash : Effects
 effCrash = MkEffects False True False False False
 
 public export
-effDiverge : Effects
-effDiverge = MkEffects False False True False False
-
-public export
 effExit : Effects
 effExit = MkEffects False False False True False
 

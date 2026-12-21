@@ -21,20 +21,11 @@ import UOp.Pass.Layout
 import UOp.Pass.SoAUnbox
 import UOp.Pass.Pipeline as Pipeline
 import UOp.Pass.Demand
+import UOp.Pass.TestPipe
 
 %default total
 
--- Contract Assertion, Verifier & Evaluator Helpers
-
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl expected actual =
-  if expected == actual
-    then Right ("PASS: " ++ lbl)
-    else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _   (Right x)  = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
+-- Contract Verifier & Evaluator Helpers
 
 verifyMod : Phase -> UIRModule -> Either VerifyError ()
 verifyMod ph m = map (const ()) (verifyModule ph noImports m)
@@ -44,16 +35,6 @@ verifyModPerceus m = do
   linked <- assertOk "linked linear graph" (checkLinked PhPostMemory noImports m)
   _ <- assertOk "linear graph ownership" (verifyModulePerceus (computeLayouts m targetAppleM6) m linked)
   Right ()
-
-findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = go m.fns
-  where
-    go : List FnGraph -> Either String FnGraph
-    go [] = Left ("missing function @" ++ nm)
-    go (fg :: rest) = if fg.fnName == nm then Right fg else go rest
-
-countOp : Op -> FnGraph -> Nat
-countOp o fg = length (filter (\n => n.op == o) fg.nodes)
 
 countOpWithTy : Op -> Ty -> FnGraph -> Nat
 countOpWithTy o t fg = length (filter (\n => n.op == o && n.ty == t) fg.nodes)
@@ -100,17 +81,8 @@ fnIsGpuSimdReady fg =
             InstAlloc _          => False
             _                    => True)
 
-evalFn : UIRModule -> String -> List Val -> Either String (Val, Heap)
-evalFn m fnNm args = do
-  fg <- findFn fnNm m
-  case runFn 4000 m.fns fg args emptyHeap of
-    OutReturned v h  => Right (v, h)
-    OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
-    OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
-    OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
-
-i64Ty : Ty
-i64Ty = TInt W64 Signed
+evalEmpty : UIRModule -> String -> List Val -> Either String (Val, Heap)
+evalEmpty m fnNm args = evalFn m fnNm args emptyHeap
 
 i32Ty : Ty
 i32Ty = TInt W32 Signed
@@ -118,9 +90,6 @@ i32Ty = TInt W32 Signed
 -- IEEE-754 double bit constants
 f64Zero : Bits64
 f64Zero = 0x0000000000000000
-
-f64One : Bits64
-f64One = 0x3FF0000000000000
 
 f64Two : Bits64
 f64Two = 0x4000000000000000
@@ -826,7 +795,7 @@ checkSizes m name term = traverse_ check
   where
     check : Integer -> Either String ()
     check n = do
-      (v, h) <- evalFn m name [mkVBits W64 Signed n]
+      (v, h) <- evalEmpty m name [mkVBits W64 Signed n]
       _ <- assertEq (name ++ " size " ++ show n)
              (mkVBits W64 Signed (sum (map term (take (cast n) [0..n]))), 0) (v, length h.cells)
       Right ()
@@ -869,7 +838,7 @@ checkLinear m args expected = do
   let lays  = computeLayouts out targetAppleM6
       owned = runMemoryPass (observeCalls out) lays
   _ <- verifyModPerceus owned
-  (v, h) <- evalFn owned m.entryName args
+  (v, h) <- evalEmpty owned m.entryName args
   msg <- assertEq (m.entryName ++ " observes the old fields and releases all storage")
            (mkVBits W64 Signed expected,0) (v,liveHeapCount lays h)
   Right (out,owned,msg)
@@ -1000,7 +969,7 @@ runSoAUnboxSuite = do
   where
     checkChain : Integer -> Either String ()
     checkChain n = do
-      (v, _) <- evalFn mkChainedPassThroughMod "chained_nested" [mkVBits W64 Signed n]
+      (v, _) <- evalEmpty mkChainedPassThroughMod "chained_nested" [mkVBits W64 Signed n]
       _ <- assertEq "whole nested product" (mkVBits W64 Signed (2 * n * n + 9 * n)) v
       Right ()
 

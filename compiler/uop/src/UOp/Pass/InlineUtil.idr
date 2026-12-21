@@ -116,11 +116,6 @@ replaceRegion _ [] = []
 replaceRegion rn (x :: xs) =
   if x.rgnId == rn.rgnId then rn :: xs else x :: replaceRegion rn xs
 
-public export
-findSumCtors : Nat -> List (Nat, List (List Ty)) -> Maybe (List (List Ty))
-findSumCtors _ [] = Nothing
-findSumCtors sid ((s, cs) :: rest) = if s == sid then Just cs else findSumCtors sid rest
-
 -- Op classification, managed-value predicate & machine-checked structural proofs
 
 public export

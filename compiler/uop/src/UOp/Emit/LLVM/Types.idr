@@ -48,10 +48,6 @@ record LlvmEmitOptions where
   rustImports    : RustRegistry
   profileHints   : ProfileHints
 
-public export
-defaultEmitOptions : TargetProfile -> LlvmEmitOptions
-defaultEmitOptions tp = MkLlvmEmitOptions tp False True (hwBackend tp.hw == BackendPTX) False "a.out" noImports emptyProfileHints
-
 -- 2. Closed LLVM IR Type & Value Representations
 
 public export
@@ -108,14 +104,6 @@ public export
 llvmIntBits : LlvmTy -> Maybe Nat
 llvmIntBits (LInt bw) = Just bw
 llvmIntBits _         = Nothing
-
-public export
-llvmFloatBits : LlvmTy -> Maybe Nat
-llvmFloatBits LF16  = Just 16
-llvmFloatBits LBF16 = Just 16
-llvmFloatBits LF32  = Just 32
-llvmFloatBits LF64  = Just 64
-llvmFloatBits _     = Nothing
 
 public export
 llvmIntrSuffix : LlvmTy -> String
@@ -293,10 +281,6 @@ llvmIdent s =
 public export
 llvmGlobalRef : String -> String
 llvmGlobalRef s = "@" ++ llvmIdent s
-
-public export
-llvmLocalRef : String -> String
-llvmLocalRef s = "%" ++ llvmIdent s
 
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 

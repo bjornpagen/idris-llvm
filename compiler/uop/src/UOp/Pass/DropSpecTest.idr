@@ -27,6 +27,7 @@ import UOp.Pass.Demand
 import UOp.Pass.Perceus
 import UOp.Pass.DropSpec
 import UOp.Pass.ExpandReuse
+import UOp.Pass.TestPipe
 
 %default total
 
@@ -58,13 +59,6 @@ rootTag u = bindNode u (TInt W32 Unsigned) 0 [0] InstTag
 literal : UOpId -> RegionId -> ConstVal -> UOpNode
 literal u r v = bindNode u (constTy v) r [] (InstConst v)
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl exp act = if exp == act then Right ("PASS: " ++ lbl) else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show exp ++ "\n  actual:   " ++ show act)
-
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _ (Right x) = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
-
 -- Shallow field transfers require the post-expansion ownership check.
 specialize : LayoutTable -> UIRModule -> Either String UIRModule
 specialize layouts m = do
@@ -90,22 +84,6 @@ stable table m =
   let (done, es, ds) = componentEdits table m
   in es == zeroExpandReuseStats && ds == zeroDropSpecStats && done == m
 
-findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = go m.fns
-  where
-    go : List FnGraph -> Either String FnGraph
-    go [] = Left ("missing @" ++ nm)
-    go (f :: fs) = if f.fnName == nm then Right f else go fs
-
-evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
-evalFn m fnNm args h = do
-  fg <- findFn fnNm m
-  case runFn 5000 m.fns fg args h of
-    OutReturned v h1 => Right (v, h1)
-    OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
-    OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
-    OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
-
 showM : ReuseMetrics -> String
 showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), drops=" ++ show m.totalDrops
        ++ "(hot=" ++ show m.hotPathDrops ++ "), unexpReset=" ++ show m.unexpandedResets
@@ -114,9 +92,8 @@ showM m = "dups=" ++ show m.totalDups ++ "(hot=" ++ show m.hotPathDups ++ "), dr
        ++ ", isUniqSw=" ++ show m.isUniqueSwitches ++ ", maxMask=" ++ show m.maxMaskPopcount
        ++ ", minWr=" ++ show m.minHotFieldWrites
 
-i64Ty, treeTy, boxTy, listTy, exprTy : Ty
-i64Ty = TInt W64 Signed
-treeTy = TSum 1; boxTy = TSum 2; listTy = TSum 1; exprTy = TSum 1
+treeTy, boxTy, exprTy : Ty
+treeTy = TSum 1; boxTy = TSum 2; exprTy = TSum 1
 
 mkStaticCell : Nat -> Nat -> List Val -> Heap -> (Val, Heap)
 mkStaticCell sid cid fs h =
@@ -147,18 +124,6 @@ readTreeH (S d) h (VCell a) = case lookup a h.cells of
   Just (CellStatic 1 1 [VBool _, l, kb, vb, r]) => do ls <- readTreeH d h l; k <- readBoxH h kb; v <- readBoxH h vb; rs <- readTreeH d h r; Right (ls ++ [(k, v)] ++ rs)
   _ => Left ("bad tree@" ++ show a)
 readTreeH _ _ v = Left ("not tree: " ++ show v)
-
-mkListH : List Integer -> Heap -> (Val, Heap)
-mkListH [] h = (VAtom 1 0, h)
-mkListH (x :: xs) h = let (t, h1) = mkListH xs h; (a, h2) = allocCell 1 1 [mkVBits W64 Signed x, t] h1 in (VCell a, h2)
-
-readListH : Nat -> Heap -> Val -> Either String (List Integer)
-readListH Z _ _ = Left "list depth"
-readListH (S _) _ (VAtom 1 0) = Right []
-readListH (S d) h (VCell a) = case lookup a h.cells of
-  Just (CellLive _ 1 1 [VBits W64 Signed x, t]) => map (toSignedWord W64 x ::) (readListH d h t)
-  _ => Left ("bad list@" ++ show a)
-readListH _ _ v = Left ("not list: " ++ show v)
 
 evalAstVal : Nat -> Heap -> Val -> Either String Integer
 evalAstVal Z _ _ = Left "ast depth"
@@ -350,15 +315,15 @@ runDropSpecSuite = do
            [lmM.unexpandedResets, lmM.unexpandedReuses, lmM.knownNonNullReuses, lmM.sameCtorReuses, lmM.hotPathDups],
            [ihM.unexpandedResets, ihM.unexpandedReuses, ihM.knownNonNullReuses, ihM.maxMaskPopcount, ihM.minHotFieldWrites])
 
-  let (lu, hLu0) = mkListH [10, 20, 30, 40] emptyHeap; allocsLu = hLu0.allocsMade
+  let (lu, hLu0) = buildListHeap [10, 20, 30, 40] emptyHeap; allocsLu = hLu0.allocsMade
   (luPreV, hLuPre) <- evalFn lmPre "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
   (luOptV, hLuOpt) <- evalFn lmOpt "list_map_inc" [lu, mkVBits W64 Signed 5] hLu0
-  lPre <- readListH 20 hLuPre luPreV; lOpt <- readListH 20 hLuOpt luOptV
+  lPre <- readListVal 20 hLuPre luPreV; lOpt <- readListVal 20 hLuOpt luOptV
   hLuCl <- assertOk "drop list unique" (dropVal DropFull luOptV hLuOpt)
-  let (ls, hLs0) = mkListH [10, 20, 30, 40] emptyHeap
+  let (ls, hLs0) = buildListHeap [10, 20, 30, 40] emptyHeap
   hLs1 <- assertOk "dup shared list" (dupVal ls hLs0)
   (lsOptV, hLsOpt) <- evalFn lmOpt "list_map_inc" [ls, mkVBits W64 Signed 5] hLs1
-  lNewS <- readListH 20 hLsOpt lsOptV; lOrigS <- readListH 20 hLsOpt ls
+  lNewS <- readListVal 20 hLsOpt lsOptV; lOrigS <- readListVal 20 hLsOpt ls
   hLsC1 <- assertOk "drop list shared new" (dropVal DropFull lsOptV hLsOpt)
   hLsC2 <- assertOk "drop list shared orig" (dropVal DropFull ls hLsC1)
   r7 <- assertEq "List.map UNIQUE (0 allocs, 0 RC, same addr, 0 leaks) & SHARED (orig intact, 0 leaks)"
@@ -402,7 +367,7 @@ runDropSpecSuite = do
   -- 4. Safety negatives (barrier + self-recursive tail-drop guard) & universal idempotence
   let negPre = mkSafetyNegMod; negLay = computeLayouts negPre targetAppleM6
   negOpt <- specialize negLay negPre
-  let (bList, hB0) = mkListH [1, 2] emptyHeap
+  let (bList, hB0) = buildListHeap [1, 2] emptyHeap
   hB1 <- assertOk "dup barrier list" (dupVal bList hB0)
   (bRes, hB2) <- evalFn negOpt "barrier_test" [bList] hB1
   hB3 <- assertOk "drop barrier orig" (dropVal DropFull bList hB2)

@@ -21,10 +21,6 @@ import UOp.Types
 nextSeed : Bits64 -> Bits64
 nextSeed s = s * 6364136223846793005 + 1442695040888963407
 
-allL : (a -> Bool) -> List a -> Bool
-allL _ []        = True
-allL p (x :: xs) = if p x then allL p xs else False
-
 -- 1. DivConst: exhaustive & edge-case bit-exact verification against UOp.Bits
 trickyDivs : List Integer
 trickyDivs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127, 255, 1000]
@@ -36,12 +32,12 @@ edgeInputs w d =
 
 checkUnsignedDiv : Width -> Integer -> List Integer -> Bool
 checkUnsignedDiv w d xs = case (planUDivConst w d (widthMod w - 1), planURemConst w d (widthMod w - 1), planDivisibleConst w d) of
-  (Just dp, Just rp, Just vp) => allL (\n => evalUDivPlan w dp n == bitUDiv w n d && evalURemPlan w rp n == bitURem w n d && evalDivisibilityPlan w vp n == (bitURem w n d == 0)) xs
+  (Just dp, Just rp, Just vp) => all (\n => evalUDivPlan w dp n == bitUDiv w n d && evalURemPlan w rp n == bitURem w n d && evalDivisibilityPlan w vp n == (bitURem w n d == 0)) xs
   _ => False
 
 checkSignedEuclid : Width -> Integer -> List Integer -> Bool
 checkSignedEuclid w d xs = case (planEuclidDivConst w d, planEuclidModConst w d) of
-  (Just dp, Just ep) => allL (\a => let (qR, rR) = bitEuclidDivMod w a d in evalEuclidDivPlan w dp a == qR && evalEuclidModPlan w ep a == rR) xs
+  (Just dp, Just ep) => all (\a => let (qR, rR) = bitEuclidDivMod w a d in evalEuclidDivPlan w dp a == qR && evalEuclidModPlan w ep a == rR) xs
   _ => False
 
 rangeInts : Nat -> Integer -> List Integer -> List Integer
@@ -55,7 +51,7 @@ testDivConstExact =
       allU8 = rangeInts 256 0 []
       u8Divs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 24, 31, 32, 63, 64, 100, 127, 128, 129, 254, 255]
       s8Divs = [-128, -127, -100, -64, -63, -32, -31, -16, -12, -10, -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 31, 32, 63, 64, 100, 127]
-      okW8 = allL (\d => checkUnsignedDiv W8 d allU8) u8Divs && allL (\d => checkSignedEuclid W8 d allU8) s8Divs
+      okW8 = all (\d => checkUnsignedDiv W8 d allU8) u8Divs && all (\d => checkSignedEuclid W8 d allU8) s8Divs
       goRnd : Nat -> Bits64 -> List Integer -> List Integer
       goRnd Z _ acc = acc; goRnd (S k) sd acc = let s1 = nextSeed sd in goRnd k s1 (cast s1 :: acc)
       rnd64 = goRnd 16 0x9e3779b97f4a7c15 []
@@ -63,9 +59,9 @@ testDivConstExact =
       checkW w =
         let maxU = widthMod w - 1; maxS = widthSignBit w - 1; minS = negate (widthSignBit w)
             uDs = trickyDivs ++ [maxS, maxS + 1, maxU]; sDs = minS :: maxS :: (trickyDivs ++ map negate trickyDivs)
-        in allL (\d => checkUnsignedDiv w d (edgeInputs w d ++ rnd64)) uDs && allL (\d => checkSignedEuclid w d (edgeInputs w d ++ rnd64)) sDs
+        in all (\d => checkUnsignedDiv w d (edgeInputs w d ++ rnd64)) uDs && all (\d => checkSignedEuclid w d (edgeInputs w d ++ rnd64)) sDs
       fast7 = case planUDivConst W64 7 (widthSignBit W64 - 1) of
-        Just p@(UDivFastMul _ _) => allL (\n => evalUDivPlan W64 p n == bitUDiv W64 n 7) [0, 1, 6, 7, 8, 13, 14, widthSignBit W64 - 2, widthSignBit W64 - 1]
+        Just p@(UDivFastMul _ _) => all (\n => evalUDivPlan W64 p n == bitUDiv W64 n 7) [0, 1, 6, 7, 8, 13, 14, widthSignBit W64 - 2, widthSignBit W64 - 1]
         _ => False
   in if zeroNone && okW8 && checkW W16 && checkW W32 && checkW W64 && fast7
        then Right "PASS: DivConst exact UDiv/URem/fastmod/Divisible/EuclidDivMod (W8 exhaustive + W16/W32/W64)"
@@ -154,7 +150,7 @@ reachAny p fg = case lookupRegion fg.root fg.regions of
     go (S f) u = case lookupNode u fg.nodes of Nothing => False; Just nd => p nd || any (go f) nd.src
 
 sameEval : FnGraph -> FnGraph -> List (List PVal) -> Bool
-sameEval orig opt inputs = allL (\xs => evalPureFn orig xs == evalPureFn opt xs && isJust (evalPureFn opt xs)) inputs
+sameEval orig opt inputs = all (\xs => evalPureFn orig xs == evalPureFn opt xs && isJust (evalPureFn opt xs)) inputs
 
 -- The scalar selector can decline an expensive replacement. Check
 -- recognition at the returned expression independently of that price.

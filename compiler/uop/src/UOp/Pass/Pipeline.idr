@@ -362,10 +362,6 @@ scheduleSourceWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> 
 scheduleSourceWith opts target imports source = scheduleInput opts target imports source.input
 
 export
-scheduleSource : HwTarget -> (imports : RustRegistry) -> SourceGraph imports -> Either PipelineError (ArrayProgram imports)
-scheduleSource = scheduleSourceWith defaultPipelineOptions
-
-export
 rewriteArraysWith : PipelineOptions -> (imports : RustRegistry) -> ArrayProgram imports ->
                     Either PipelineError (RewrittenProgram imports)
 rewriteArraysWith opts imports p = do
@@ -373,10 +369,6 @@ rewriteArraysWith opts imports p = do
   pre <- traverse (\m => map (\(r, _, _, _, _) => r) (rewriteFunctions OptNotesOff p.hardware imports m)) p.preRetained
   let is1 = { cafsMemoized $= (+ n) } p.counts
   Right (Rewritten p.hardware imports rewritten pre p.closed is1 rs sw p.arrays (p.notes ++ sNotes))
-
-export
-rewriteArrays : (imports : RustRegistry) -> ArrayProgram imports -> Either PipelineError (RewrittenProgram imports)
-rewriteArrays = rewriteArraysWith defaultPipelineOptions
 
 -- Copying a retained body can fold away its Unique boundary before Perceus
 -- runs; check the pre-copy graph at the same uniqueness boundary first.
@@ -393,10 +385,6 @@ lowerPreparedMemoryWith opts (Rewritten target imports rewritten pre ds is1 rs s
   traverse_ (verifyPreRetained target imports) pre
   (plan, promoted, mNotes) <- lowerMemory opts.optNotes target imports rewritten
   Right (Prepared target imports plan ds is1 rs sw as0 promoted (preNotes ++ mNotes))
-
-export
-lowerPreparedMemory : RewrittenProgram imports -> Either PipelineError (PreparedProgram imports)
-lowerPreparedMemory = lowerPreparedMemoryWith defaultPipelineOptions
 
 export
 prepareMiddleEndWith : PipelineOptions -> HwTarget -> (imports : RustRegistry) -> SourceGraph imports ->

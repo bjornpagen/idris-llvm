@@ -405,10 +405,6 @@ runModuleTraced tracer cli inputs source = do
   emitProgram tracer cli prof inputs source.product planned
 
 export
-runModule : CompileCli -> (inputs : BuildInputs) -> SourceGraph inputs.leaves -> IO ()
-runModule = runModuleTraced TracerOff
-
-export
 replay : CompileCli -> IO ()
 replay cli = do
   tracer <- startTracer cli.timeTrace

@@ -345,18 +345,6 @@ loadCtorTag ctx cell si =
   loadWithRange ctx lI32 cell ctorTagOffset 4 True 32 0 (cast (length si.ctors))
 
 public export
-emitSumCtorFieldSwitch : EmitCtx s -> LlvmVal -> SumLayoutInfo -> String -> BlockId ->
-                         (CtorLayout -> ST s ()) -> ST s ()
-emitSumCtorFieldSwitch ctx cell si armPfx defBB onCtor = case filter (not . ctorIsAtom) si.ctors of
-  [] => emitBr ctx defBB
-  [cl] => onCtor cl
-  pCtors => do
-    tag <- loadCtorTag ctx cell si
-    armList <- mapListST (\cl => do bb <- mkBB ctx (armPfx ++ show cl.ctorId); pure (cl, bb)) pCtors
-    emitSwitch ctx tag defBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) armList)
-    forEachST armList (\(cl, bb) => do setInsertPoint ctx bb; onCtor cl)
-
-public export
 emitRet : EmitCtx s -> LlvmVal -> ST s ()
 emitRet ctx v = emitTerm ctx ("ret " ++ showLlvmTy v.ty ++ " " ++ v.repr)
 

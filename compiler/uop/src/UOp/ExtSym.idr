@@ -735,26 +735,6 @@ public export
 Show BuiltinSym where
   show = symName
 
-public export
-builtinEffects : BuiltinSym -> Effects
-builtinEffects bs = (builtinExtSym bs).effects
-
-public export
-builtinMem : BuiltinSym -> MemEffect
-builtinMem bs = (builtinExtSym bs).mem
-
-public export
-builtinAllocates : BuiltinSym -> Bool
-builtinAllocates bs = (builtinExtSym bs).allocates
-
-public export
-builtinCanHashCons : BuiltinSym -> Bool
-builtinCanHashCons bs = extCanHashCons (builtinExtSym bs)
-
-public export
-builtinInvalidatesHeapReads : BuiltinSym -> Bool
-builtinInvalidatesHeapReads bs = extSymInvalidatesHeapReads (builtinExtSym bs)
-
 ||| Single-source parameter (type, ownership) list for any builtin call of arity `arity`.
 ||| Dispatches uniformly on `BuiltinParams` across verification, borrow inference,
 ||| Perceus liveness, and reuse analysis.

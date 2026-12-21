@@ -36,41 +36,12 @@ import UOp.Types
 
 %default total
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl expected actual =
-  if expected == actual
-    then Right ("PASS: " ++ lbl)
-    else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _ (Right x) = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
-
-i64Ty, u32Ty, u8Ty, pairTy, listTy : Ty
-i64Ty  = TInt W64 Signed
-u32Ty  = TInt W32 Unsigned
-u8Ty   = TInt W8 Unsigned
+pairTy : Ty
 pairTy = TSum 0
-listTy = TSum 1
 
 bn : UOpId -> Ty -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
      {auto 0 arity : Fits ins xs} -> UOpNode
 bn u t h xs ins {arity} = allocatedNode u t h xs ins {arity}
-
-countOp : Op -> FnGraph -> Nat
-countOp o fg = length (filter (\n => n.op == o) fg.nodes)
-
-findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = maybe (Left ("missing function " ++ nm)) Right (find (\f => f.fnName == nm) m.fns)
-
-evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
-evalFn m fnNm args h = do
-  fg <- findFn fnNm m
-  case runFn 4000 m.fns fg args h of
-    OutReturned v h1 => Right (v, h1)
-    OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
-    OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
-    OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
 
 -- 1. OptNotes: structured emission, filtering, and zero codegen delta.
 checkOptNotes : Either String (List String)

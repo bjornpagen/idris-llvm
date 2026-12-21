@@ -384,8 +384,3 @@ partitionModuleWithProfile prof uir lays helpers grant policy forceSingle with (
            case result of
              [sh] => pure (Partition [{ role := ShardSingle, releases := helpers } sh])
              _ => pure (Partition result))
-
-public export
-partitionModule : (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
-                  CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
-partitionModule = partitionModuleWithProfile emptyProfileHints

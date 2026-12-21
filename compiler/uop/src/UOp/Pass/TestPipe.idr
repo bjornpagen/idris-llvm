@@ -22,56 +22,54 @@ import UOp.Pass.Pipeline
 
 %default total
 
+public export
 assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
 assertEq lbl expected actual =
   if expected == actual
     then Right ("PASS: " ++ lbl)
     else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
 
+public export
 assertOk : Show e => String -> Either e a -> Either String a
 assertOk _ (Right x) = Right x
 assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ " -> " ++ show err)
 
+public export
 countOp : Op -> FnGraph -> Nat
 countOp o fg = length (filter (\n => n.op == o) fg.nodes)
 
+public export
 findFn : String -> UIRModule -> Either String FnGraph
-findFn nm m = go m.fns
-  where
-    go : List FnGraph -> Either String FnGraph
-    go [] = Left ("missing function " ++ nm)
-    go (fg :: rest) = if fg.fnName == nm then Right fg else go rest
+findFn nm m = maybe (Left ("missing function " ++ nm)) Right (find (\fg => fg.fnName == nm) m.fns)
 
+public export
 evalFn : UIRModule -> String -> List Val -> Heap -> Either String (Val, Heap)
 evalFn m fnNm args h = do
   fg <- findFn fnNm m
-  case runFn 3000 m.fns fg args h of
+  case runFn 20000 m.fns fg args h of
     OutReturned v h1 => Right (v, h1)
     OutFault f _     => Left ("eval fault in " ++ fnNm ++ ": " ++ show f)
     OutExited c _    => Left ("eval exit in " ++ fnNm ++ ": " ++ show c)
     OutCrashed c _ _ => Left ("eval crash in " ++ fnNm ++ ": " ++ show c)
 
-i64Ty : Ty
-i64Ty = TInt W64 Signed
-
-u32Ty : Ty
-u32Ty = TInt W32 Unsigned
-
-u8Ty : Ty
-u8Ty = TInt W8 Unsigned
-
-listTy : Ty
+public export
+i64Ty, u32Ty, u8Ty, listTy : Ty
+i64Ty  = TInt W64 Signed
+u32Ty  = TInt W32 Unsigned
+u8Ty   = TInt W8 Unsigned
 listTy = TSum 1
 
 listSums : List (Nat, List (List Ty))
 listSums = [(1, [[], [i64Ty, listTy]])]
 
+public export
 loc0 : Loc
 loc0 = MkLoc "TestPipe.idr" 1 1
 
 extCall : BuiltinSym -> Instruction
 extCall bs = InstExtCall (BuiltinCall bs)
 
+public export
 readListVal : Nat -> Heap -> Val -> Either String (List Integer)
 readListVal Z _ _ = Left "readListVal depth exceeded"
 readListVal (S k) _ (VAtom 1 0) = Right []
@@ -87,6 +85,7 @@ readListVal (S k) h (VCell a) =
     _ => Left ("unexpected cell at addr " ++ show a)
 readListVal _ _ v = Left ("unexpected list val: " ++ show v)
 
+public export
 buildListHeap : List Integer -> Heap -> (Val, Heap)
 buildListHeap [] h = (VAtom 1 0, h)
 buildListHeap (x :: xs) h =
@@ -185,6 +184,7 @@ buildRangeFg = MkFnGraph "build_range" listTy 0
   , MkRegionNode 1 (Just 0) RgnSwitchArm [] [] []  5
   , MkRegionNode 2 (Just 0) RgnSwitchArm [] [] [6] 9 ]
 
+public export
 incHdFg : FnGraph
 incHdFg = MkFnGraph "inc_hd" listTy 0
   [ bindNode 1 u32Ty  0 [0] InstTag

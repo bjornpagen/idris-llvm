@@ -574,11 +574,6 @@ mutual
         setupRegionBlocks fc treeRoot retMode order
         emitRegionBodies remRgns fc order retMode
 
-public export
-lowerRegionTree : LowerRegionFn s
-lowerRegionTree fc treeRoot retMode =
-  lowerRegionTreeWith fc.fg.regions fc treeRoot retMode
-
 ||| Lower a complete `FnGraph` into the active `EmitCtx` reusing module `FnScratch` tables.
 public export
 emitFunctionBody : EmitCtx s -> FnGraph -> CallConv -> ST s ()

@@ -206,11 +206,6 @@ buildInitialEnvWithOptsST noteCfg prof allowRet mod sumTbl initial originals roo
     unlessST reached (do clearBitST retained i; deleteST fnsTbl i))
   pure (env, components)
 
-public export
-buildInitialEnvST : UIRModule -> ConstructorRows -> InlineStats -> Nat -> List Nat -> List Nat ->
-                    ST s (STInlineEnv s, List (List Nat))
-buildInitialEnvST = buildInitialEnvWithOptsST OptNotesOff emptyProfileHints True
-
 export
 callInputs : SwitchInput -> List UOpId -> (Nat, Maybe UOpId)
 callInputs OtherSwitch xs = (length xs, Nothing)

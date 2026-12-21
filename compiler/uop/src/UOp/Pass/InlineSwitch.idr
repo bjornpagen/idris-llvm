@@ -158,10 +158,6 @@ ifConvertPureSwitchesST fg0 =
         gOut <- readSTRef gRef; anyC <- readSTRef anyCRef
         pure (gOut, anyC))
 
-public export
-ifConvertPureSwitches : FnGraph -> (FnGraph, Bool)
-ifConvertPureSwitches fg = runST (\s => ifConvertPureSwitchesST {s} fg)
-
 -- 2. Boolean switch collapse (CBits, TBool, Where, Tag(Con/Atom/Where))
 
 nodeConstBool : Maybe UOpNode -> Maybe Bool
@@ -313,7 +309,3 @@ collapseBoolSwitchesST fg =
       added <- toListSTVec addedVec
       nds' <- mapListST (\nd => do mu <- lookupST upds nd.nodeId; pure (fromMaybe nd mu)) fg.nodes
       pure ({ nodes := nds' ++ added } fg, True)))
-
-public export
-collapseBoolSwitches : FnGraph -> (FnGraph, Bool)
-collapseBoolSwitches fg = runST (\s => collapseBoolSwitchesST {s} fg)

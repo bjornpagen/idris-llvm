@@ -2639,10 +2639,6 @@ decideDropTyping DropMaybeToken ts = case ts of
     No  _    => Nothing
   _   => Nothing
 
-public export
-dropTypesOk : DropKind -> List Ty -> Bool
-dropTypesOk dk ts = isJust (decideDropTyping dk ts)
-
 ||| Linear TRMC destination hole sub-operations (eliminating `CHole`,
 ||| `FieldHoleAddr`, and dummy index 0 on `Load`/`Store`).
 public export

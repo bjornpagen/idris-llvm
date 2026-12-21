@@ -12,6 +12,7 @@ import UOp.Eval
 import UOp.ExtSym
 import UOp.Op
 import UOp.Pass.Rewrite
+import UOp.Pass.TestPipe
 import UOp.TargetProofs
 import UOp.Typed
 import UOp.Types
@@ -63,11 +64,9 @@ count : FnGraph -> Instruction -> Nat
 count g ins = length (filter (\n => n.instr == ins) g.nodes)
 
 returns : FnGraph -> List Val -> Val -> Either String ()
-returns g args wanted = case runFn 128 [g] g args emptyHeap of
-  OutReturned v _ => expect (g.fnName ++ show args ++ " got " ++ show v ++ " expected " ++ show wanted) (v == wanted)
-  OutCrashed cause _ _ => Left (g.fnName ++ " crashed " ++ show cause)
-  OutExited code _ => Left (g.fnName ++ " exited " ++ show code)
-  OutFault err _ => Left (g.fnName ++ " fault " ++ show err)
+returns g args wanted = do
+  (v, _) <- evalFn (MkUIRModule g.fnName [] [] [g]) g.fnName args emptyHeap
+  map (const ()) (assertEq (g.fnName ++ show args) wanted v)
 
 edges : List (Integer, Integer)
 edges = [(0,0), (1,-1), (-3,12), (42,-17), (9223372036854775807,-9223372036854775808)]

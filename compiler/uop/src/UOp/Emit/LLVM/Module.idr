@@ -369,12 +369,3 @@ emitLlvmShards uir tbl opts plan = runST (\s => do
                         ShardSingle => baseSrc
                         _ => baseSrc ++ ".cgu" ++ show shard.shardIdx
         in map Right (renderModuleWithNameST ctx srcName)))
-
-||| Top-level single-module pure-Idris LLVM 24 IR emitter.
-public export
-emitLlvmModule : UIRModule -> LayoutTable -> LlvmEmitOptions -> Either String String
-emitLlvmModule mod tbl opts =
-  case emitLlvmShards mod tbl opts (partitionModule mod tbl (releaseGroups tbl opts) (PrimaryPlus 0) (CguFixed 1) True) of
-    Left err           => Left err
-    Right (Emitted (unit :: _) _) => Right unit.llvmIr
-    Right (Emitted [] _) => Left "empty CGU shard plan"

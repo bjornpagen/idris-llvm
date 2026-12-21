@@ -48,10 +48,6 @@ Show FrameStats where
   show s = "FrameStats{cycles=" ++ show s.frameCyclesFound
         ++ ", frameOps=" ++ show s.frameOpsMarked ++ "}"
 
-public export
-zeroFrameStats : FrameStats
-zeroFrameStats = MkFrameStats 0 0
-
 -- Keep restoration rights attached to the generated dispatcher, even
 -- while removing inlined continuations and renumbering functions.
 plain : FnGraph -> Fragment

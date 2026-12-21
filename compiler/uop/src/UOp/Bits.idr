@@ -551,14 +551,6 @@ bitEuclidDivModChecked w (MkBitsWord ua) (MkNonZeroWord (MkBitsWord ub) _) =
             else (bitsWord w (q + 1), bitsWord w (r - sb))
           else (bitsWord w q, bitsWord w r)
 
-export
-bitEuclidDivChecked : (w : Width) -> BitsWord w -> NonZeroWord w -> BitsWord w
-bitEuclidDivChecked w a b = fst (bitEuclidDivModChecked w a b)
-
-export
-bitEuclidModChecked : (w : Width) -> BitsWord w -> NonZeroWord w -> BitsWord w
-bitEuclidModChecked w a b = snd (bitEuclidDivModChecked w a b)
-
 ||| Unsigned division (caller has guarded `b /= 0`).
 public export
 bitUDiv : Width -> Integer -> Integer -> Integer

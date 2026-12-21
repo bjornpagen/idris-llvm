@@ -21,21 +21,16 @@ import UOp.Pass.Layout
 import UOp.Pass.Tail
 import UOp.Pass.TailLoop
 import UOp.Pass.TailTrmc
+import UOp.Pass.TestPipe
 
 %default total
 %hide Prelude.count
 
 expect : (Eq a, Show a) => String -> a -> a -> Either String ()
-expect label wanted got =
-  if wanted == got then Right ()
-  else Left (label ++ " expected " ++ show wanted ++ ", got " ++ show got)
-
-checked : Show e => String -> Either e a -> Either String a
-checked _ (Right x) = Right x
-checked label (Left e) = Left (label ++ " failed with " ++ show e)
+expect label wanted got = map (const ()) (assertEq label wanted got)
 
 i64 : Ty
-i64 = TInt W64 Signed
+i64 = i64Ty
 
 tree : Ty
 tree = TSum 1
@@ -90,7 +85,7 @@ encode (PairWrap l r x) h =
   in cell 1 5 [a,b,c] h3
 
 resolve : Heap -> Val -> Either String Val
-resolve h (VHole a) = checked "read initialized destination" (peekHole a h)
+resolve h (VHole a) = assertOk "read initialized destination" (peekHole a h)
 resolve _ v = Right v
 
 decode : Nat -> Heap -> Val -> Either String Tree
@@ -266,16 +261,10 @@ insertTree = MkUIRModule "insert" trees [] [MkFnGraph "insert" tree 0
    arm 5 4 [19,18,20] 21, arm 6 4 [22,23,24] 25]]
 
 entry : UIRModule -> Either String FnGraph
-entry m = maybe (Left "no entry") Right (find (\f => f.fnName == m.entryName) m.fns)
+entry m = findFn m.entryName m
 
 evaluate : UIRModule -> List Val -> Heap -> Either String (Val, Heap)
-evaluate m args h = do
-  f <- entry m
-  case runFn 20000 m.fns f args h of
-    OutReturned v h1 => Right (v,h1)
-    OutFault e _ => Left (show e)
-    OutExited n _ => Left ("exit " ++ show n)
-    OutCrashed e _ _ => Left (show e)
+evaluate m args h = evalFn m m.entryName args h
 
 checkTree : String -> UIRModule -> (Tree -> Tree) -> (Tree -> String) -> Tree -> Either String ()
 checkTree label m expected output t = do
@@ -285,10 +274,10 @@ checkTree label m expected output t = do
   expect label (expected t) actual
   let stdout = concatMap (\e => case e of EvStdout s => s; _ => "") (reverse h1.traceRev)
   expect (label ++ " stdout") (output t) stdout
-  h2 <- checked "drop output" (dropVal DropFull val h1)
+  h2 <- assertOk "drop output" (dropVal DropFull val h1)
   f <- entry m
   h3 <- case f.params of
-    [(_,Borrow)] => checked "drop input" (dropVal DropFull arg h2)
+    [(_,Borrow)] => assertOk "drop input" (dropVal DropFull arg h2)
     [(_,Owned)] => Right h2
     _ => Left "unexpected tree calling convention"
   expect (label ++ " live cells") 0 h3.liveAllocCount
@@ -298,11 +287,11 @@ checkInsert m = go [5,2,8,1,3,7,9,4,6,8,2] Leaf (VAtom 1 0) emptyHeap
   where
     go : List Integer -> Tree -> Val -> Heap -> Either String ()
     go [] _ current h = do
-      done <- checked "drop final tree" (dropVal DropFull current h)
+      done <- assertOk "drop final tree" (dropVal DropFull current h)
       expect "insertion live cells" 0 done.liveAllocCount
     go (k :: ks) expected current h = do
       (next,h1) <- evaluate m [integer k,current] h
-      h2 <- checked "drop old tree" (dropVal DropFull current h1)
+      h2 <- assertOk "drop old tree" (dropVal DropFull current h1)
       actual <- decode 200 h2 next
       expect "insert" (insertKey k expected) actual
       go ks actual next h2
@@ -320,11 +309,11 @@ loops g = length (filter (\r => r.kind == RgnLoop) g.regions)
 framed : Nat -> UIRModule -> Either String UIRModule
 framed cycles m = do
   let layouts = computeLayouts m targetAppleM6
-  linked <- checked "post TRMC" (checkLinked PhPostTRMC noImports m)
-  paid <- checked "destination and credit" (verifySpecializations layouts m linked)
+  linked <- assertOk "post TRMC" (checkLinked PhPostTRMC noImports m)
+  paid <- assertOk "destination and credit" (verifySpecializations layouts m linked)
   (output ** (stats,loans)) <- runFrameCyclePlanningWithStats m layouts paid
-  after <- checked "post frames" (checkLinked PhPostFrames noImports output)
-  _ <- checked "frame ownership" (verifyFrameCredits layouts paid output after loans)
+  after <- assertOk "post frames" (checkLinked PhPostFrames noImports output)
+  _ <- assertOk "frame ownership" (verifyFrameCredits layouts paid output after loans)
   let cg = computeCallGraphSccs output
   let isFastNm : String -> Bool
       isFastNm s = isSuffixOf (unpack "__fast") (unpack s)
@@ -345,8 +334,8 @@ framed cycles m = do
 lower : UIRModule -> Either String UIRModule
 lower m = do
   let layouts = computeLayouts m targetAppleM6
-  linked <- checked "post memory" (checkLinked PhPostMemory noImports m)
-  _ <- checked "source ownership" (verifyModulePerceus layouts m linked)
+  linked <- assertOk "post memory" (checkLinked PhPostMemory noImports m)
+  _ <- assertOk "source ownership" (verifyModulePerceus layouts m linked)
   let (result, stats) = runTailPassWithStats m layouts
   expect "one TRMC plan" 1 stats.trmcLoopsLowered
   Right result
@@ -368,8 +357,8 @@ runTailTrmcSuite = do
   f <- entry source
   Just g <- pure (lowerTrmcInFn layouts f) | Nothing => Left "missing single loop"
   let one = { fns := [g] } source
-  _ <- checked "single loop" (verifyModule PhPostTRMC noImports one)
-  _ <- checked "single loop post frames" (verifyModule PhPostFrames noImports one)
+  _ <- assertOk "single loop" (verifyModule PhPostTRMC noImports one)
+  _ <- assertOk "single loop post frames" (verifyModule PhPostFrames noImports one)
   expect "single loop, left call and right destination" [1,1,1,2,1,1]
     [loops g, count (\n => n.op == OpCall) g, holes HoleRoot g, holes HoleFill g,
      holes (HoleField 2) g, holes HoleTake g]
@@ -428,9 +417,9 @@ runTailTrmcSuite = do
   -- is unchanged, even if the allocator happens to return the same address.
   let valid = walk (Recycle 2)
       stale = walk (Recycle 6)
-  good <- checked "valid reuse shape" (checkLinked PhPostMemory noImports valid)
-  _ <- checked "valid unchanged scalar" (verifyModulePerceus layouts valid good)
-  shape <- checked "reuse mask shape" (checkLinked PhPostMemory noImports stale)
+  good <- assertOk "valid reuse shape" (checkLinked PhPostMemory noImports valid)
+  _ <- assertOk "valid unchanged scalar" (verifyModulePerceus layouts valid good)
+  shape <- assertOk "reuse mask shape" (checkLinked PhPostMemory noImports stale)
   Left (ErrOwnershipInFunction _ (ErrUnverifiedCredit _ _)) <- pure (verifyModulePerceus layouts stale shape)
     | Left err => Left ("wrong reuse refusal " ++ show err)
     | Right _ => Left "accepted a replaced subtree as unchanged"

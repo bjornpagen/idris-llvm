@@ -27,17 +27,8 @@ import UOp.Wire
 
 %default total
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq label expected actual =
-  if expected == actual then Right ("PASS: " ++ label)
-  else Left ("FAIL: " ++ label ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-checked : Show e => String -> Either e a -> Either String a
-checked _ (Right x) = Right x
-checked label (Left e) = Left (label ++ " failed with " ++ show e)
-
 word : Ty
-word = TInt W64 Signed
+word = i64Ty
 
 unary : List (Ty, OwnershipMode)
 unary = [(word, Owned)]
@@ -45,7 +36,7 @@ unary = [(word, Owned)]
 family : ClosSig
 family = MkClosSig unary word
 
--- Signatures, block arguments and captures are checked at construction.
+-- Signatures, block arguments and captures are assertOk at construction.
 program : (families : ClosEnv) -> TypedFn UOp.Types.emptyTypeEnv [] families PhPreDefunc -> UIRModule
 program families f = MkUIRModule f.fnName [] families [lowerToArena f]
 
@@ -113,9 +104,9 @@ runValue m args = do
 
 close : UIRModule -> Either String (UIRModule,DefuncStats)
 close m = do
-  input <- checked m.entryName (verifyModule PhPreDefunc noImports m)
-  (result,stats) <- checked "defunctionalization" (defunctionalizeModuleChecked input)
-  _ <- checked "verify closed module" (verifyModule PhPostDefunc noImports result)
+  input <- assertOk m.entryName (verifyModule PhPreDefunc noImports m)
+  (result,stats) <- assertOk "defunctionalization" (defunctionalizeModuleChecked input)
+  _ <- assertOk "verify closed module" (verifyModule PhPostDefunc noImports result)
   _ <- assertEq "all definitions, block arguments and constructors closed" True
     (null result.closures && all (allClosed Functions) result.fns &&
      all (all (closedTys Functions) . snd) result.sums)
@@ -136,7 +127,7 @@ closureChecks = do
   (pruned, _) <- close deadCapture
   (unused, s5) <- close uninhabitedClosure
   let promoted = exposeTailCalls first
-  _ <- checked "tail transfer" (verifyModule PhPostDefunc noImports promoted)
+  _ <- assertOk "tail transfer" (verifyModule PhPostDefunc noImports promoted)
   tail <- entry promoted
   body <- entry joined
   let isTag = \f => any (\n => n.op == OpTag) f.nodes
@@ -148,7 +139,7 @@ closureChecks = do
   [(sid, _)] <- pure joined.sums | _ => Left "expected one closure family"
   Just layout <- pure (findSum sid (computeLayouts joined targetAppleM6))
     | Nothing => Left "missing closure layout"
-  copy <- checked "decode closed module" (decodeModule (encodeModule joined))
+  copy <- assertOk "decode closed module" (decodeModule (encodeModule joined))
   let malformed = { closures := [MkClosSig unary TBool] } single
   traverse id
     [ assertEq "known lambda enters its worker directly" (MkDefuncStats 1 0 1 0) s1

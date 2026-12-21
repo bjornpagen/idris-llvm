@@ -22,22 +22,11 @@ import UOp.Pass.InlineSpec
 import UOp.Pass.Pipeline
 import UOp.Pass.Rewrite
 import UOp.Pass.StrWriter
+import UOp.Pass.TestPipe
 
 %default total
 
-assertEq : (Eq a, Show a) => String -> a -> a -> Either String String
-assertEq lbl expected actual =
-  if expected == actual
-    then Right ("PASS: " ++ lbl)
-    else Left ("FAIL: " ++ lbl ++ "\n  expected: " ++ show expected ++ "\n  actual:   " ++ show actual)
-
-assertOk : Show e => String -> Either e a -> Either String a
-assertOk _ (Right x) = Right x
-assertOk lbl (Left err) = Left ("FAIL: " ++ lbl ++ ": " ++ show err)
-
-i64Ty, u32Ty, pairTy, maybeTy, closTy : Ty
-i64Ty = TInt W64 Signed
-u32Ty = TInt W32 Unsigned
+pairTy, maybeTy, closTy : Ty
 pairTy = TSum 0
 maybeTy = TSum 1
 closTy = TSum 2
@@ -188,25 +177,13 @@ mkNonEscapingMemoMod =
 signed : Integer -> Val
 signed = mkVBits W64 Signed
 
-countOp : Op -> FnGraph -> Nat
-countOp target fg = length (filter (\nd => nd.op == target) fg.nodes)
-
-findFn : String -> UIRModule -> Either String FnGraph
-findFn name m = case find (\f => f.fnName == name) m.fns of
-  Nothing => Left ("missing function @" ++ name)
-  Just f => Right f
-
 checkedEntry : UIRModule -> Either String FnGraph
 checkedEntry m = do
   _ <- assertOk ("verify @" ++ m.entryName) (verifyModule PhPostDefunc noImports m)
   findFn m.entryName m
 
 eval : UIRModule -> FnGraph -> List Val -> Heap -> Either String Val
-eval m f args heap = case runFn 512 m.fns f args heap of
-  OutReturned v _ => Right v
-  OutCrashed c _ _ => Left ("eval @" ++ f.fnName ++ " crashed: " ++ show c)
-  OutExited c _ => Left ("eval @" ++ f.fnName ++ " exited: " ++ show c)
-  OutFault fault _ => Left ("eval @" ++ f.fnName ++ " fault: " ++ show fault)
+eval m f args heap = map fst (evalFn m f.fnName args heap)
 
 inlined : UIRModule -> Either String (UIRModule, FnGraph, InlineStats)
 inlined m = do

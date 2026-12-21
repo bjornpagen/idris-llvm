@@ -641,9 +641,3 @@ runBorrowInferenceWithNotes noteCfg protected boundaries mod layouts = runST (\s
     calls <- freezeSTArray slots
     notes <- readOptNotesST env.optNotes
     pure (Resolved env.fnIdByName (MkDenseIndex calls), { fns := fns' } mod, cnt, notes))
-
-export
-runBorrowInference : (String -> Bool) -> Demands -> UIRModule -> LayoutTable -> (CalleeModes, UIRModule, Nat)
-runBorrowInference protected boundaries mod layouts =
-  let (calls, m, cnt, _) = runBorrowInferenceWithNotes OptNotesOff protected boundaries mod layouts
-  in (calls, m, cnt)
