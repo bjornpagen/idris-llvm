@@ -55,12 +55,6 @@ public export
 exitCodeUnsupported : Int
 exitCodeUnsupported = 3
 
-public export
-frontErrExitCode : FrontErr -> Int
-frontErrExitCode (ErrDiag _)  = exitCodeUnsupported
-frontErrExitCode (ErrUsage _) = 2
-frontErrExitCode (ErrIO _)    = 1
-
 originFileName : OriginDesc -> String
 originFileName (PhysicalIdrSrc mi) = ModuleIdent.toPath mi ++ ".idr"
 originFileName (PhysicalPkgSrc fn) = fn

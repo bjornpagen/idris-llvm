@@ -28,14 +28,6 @@ unwindApp = go []
     go acc (App _ f a) = go (a :: acc) f
     go acc t           = (t, acc)
 
-public export
-nubNat : List Nat -> List Nat
-nubNat = go []
-  where
-    go : List Nat -> List Nat -> List Nat
-    go acc []        = reverse acc
-    go acc (x :: xs) = if elem x acc then go acc xs else go (x :: acc) xs
-
 mutual
   public export
   termSize : Term vars -> Nat
@@ -108,10 +100,6 @@ liveFreeIndicesSet d tm = popN d (freeVarsSet FVLive tm)
 public export
 freeIndicesTerm : Nat -> Term vars -> List Nat
 freeIndicesTerm d tm = NatSet.toList (freeIndicesSet d tm)
-
-public export
-liveFreeIndices : Nat -> Term vars -> List Nat
-liveFreeIndices d tm = NatSet.toList (liveFreeIndicesSet d tm)
 
 rigTag : RigCount -> String
 rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"

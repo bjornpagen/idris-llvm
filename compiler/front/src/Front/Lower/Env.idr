@@ -359,12 +359,6 @@ public export
 collectCaptureSlotsSet : NatSet -> LocalEnv vars -> List (Nat, Nat, UOpId, Ty)
 collectCaptureSlotsSet freeSet = collectCaptureSlotsWith (\i => NatSet.elem i freeSet)
 
-||| Collect every capture slot `(envIdx, subIdx, uid, ty)` referenced by `freeIdxs`,
-||| including multi-capture `VStaticCap` bindings.
-public export
-collectCaptureSlots : List Nat -> LocalEnv vars -> List (Nat, Nat, UOpId, Ty)
-collectCaptureSlots freeIdxs = collectCaptureSlotsWith (\i => elem i freeIdxs)
-
 public export
 remapEnvCaps : List (Nat, Nat, UOpId, Ty) -> LocalEnv vars -> LocalEnv vars
 remapEnvCaps mapping = go 0
