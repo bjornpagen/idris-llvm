@@ -110,22 +110,22 @@ rigTag r = if isErased r then "0" else if isLinear r then "1" else "w"
 public export
 data KeyNode = Form String | Bound Nat | GlobalRef Name | MetaHead Name Nat | Literal Constant
 
+keyTag : KeyNode -> Nat
+keyTag (Form _)       = 0
+keyTag (Bound _)      = 1
+keyTag (GlobalRef _)  = 2
+keyTag (MetaHead _ _) = 3
+keyTag (Literal _)    = 4
+
 keyOrder : KeyNode -> KeyNode -> Ordering
 keyOrder (Form x) (Form y) = compare x y
-keyOrder (Form _) _ = LT
-keyOrder _ (Form _) = GT
 keyOrder (Bound x) (Bound y) = compare x y
-keyOrder (Bound _) _ = LT
-keyOrder _ (Bound _) = GT
 keyOrder (GlobalRef x) (GlobalRef y) = compare x y
-keyOrder (GlobalRef _) _ = LT
-keyOrder _ (GlobalRef _) = GT
 keyOrder (MetaHead x n) (MetaHead y m) = compare (x, n) (y, m)
-keyOrder (MetaHead _ _) _ = LT
-keyOrder _ (MetaHead _ _) = GT
 keyOrder (Literal x@(Db a)) (Literal y@(Db b)) =
   if a == b && not (identicalConstants x y) then compare (1.0 / a) (1.0 / b) else compare a b
 keyOrder (Literal x) (Literal y) = compare x y
+keyOrder x y = compare (keyTag x) (keyTag y)
 
 public export
 Eq KeyNode where
@@ -300,11 +300,11 @@ ctorEqWitnesses skipped = go 0 []
     eqSides : {0 vs : Scope} -> Term vs -> Maybe (Term vs, Term vs)
     eqSides dom = case unwindApp dom of
       (Ref _ nt tn, args) => case (nt, isEqName tn, args) of
-        (TyCon _, True, [_, _, lhs, rhs]) => Just (lhs, rhs)
-        (TyCon _, True, [_, lhs, rhs])    => Just (lhs, rhs)
-        (Func,    True, [_, _, lhs, rhs]) => Just (lhs, rhs)
-        (Func,    True, [_, lhs, rhs])    => Just (lhs, rhs)
-        _ => Nothing
+        (TyCon _, True, [_, _, l, r]) => Just (l, r)
+        (Func,    True, [_, _, l, r]) => Just (l, r)
+        (TyCon _, True, [_, l, r])    => Just (l, r)
+        (Func,    True, [_, l, r])    => Just (l, r)
+        _                             => Nothing
       _ => Nothing
 
     go : {0 vs : Scope} -> Nat -> List (Maybe ClosedTerm) -> Term vs -> List (ClosedTerm, ClosedTerm)
@@ -371,6 +371,78 @@ collectCtorExtractions ctorTy scrutTy = peelPiBinders 0 ctorTy (\d, retPat => ma
         _ => []
     matchEx _ _ _ = []
 
+||| Three-state index compatibility separating proved constructor/literal
+||| disjointness, proved syntactic match, and open/unevaluated comparisons.
+public export
+data IndexCompat = IdxDisjoint | IdxMatch | IdxUnknown
+
+public export
+Eq IndexCompat where
+  IdxDisjoint == IdxDisjoint = True
+  IdxMatch    == IdxMatch    = True
+  IdxUnknown  == IdxUnknown  = True
+  _           == _           = False
+
+public export
+andCompat : IndexCompat -> IndexCompat -> IndexCompat
+andCompat IdxDisjoint _           = IdxDisjoint
+andCompat _           IdxDisjoint = IdxDisjoint
+andCompat IdxMatch    IdxMatch    = IdxMatch
+andCompat _           _           = IdxUnknown
+
+||| Compare a `Nat` constructor (`Z`/`S`) against a nonnegative integer literal.
+public export
+natConVsInt : {0 vs : Scope} -> Name -> List (Term vs) -> Integer -> Maybe (Either Bool (Term vs, Integer))
+natConVsInt cn args n =
+  if n < 0 then Nothing
+  else case (knownRoot (dropAllNS cn), args) of
+    (Just KZ, [])  => Just (Left (n == 0))
+    (Just KS, [p]) => Just (if n == 0 then Left False else Right (p, n - 1))
+    _              => Nothing
+
+headKind : {0 ws : Scope} -> Term ws -> Maybe Nat
+headKind (Ref _ (TyCon _) _)     = Just 0
+headKind (Ref _ (DataCon _ _) _) = Just 1
+headKind (PrimVal _ _)           = Just 2
+headKind (Bind _ _ (Pi {}) _)    = Just 3
+headKind (TDelayed {})           = Just 4
+headKind _                       = Nothing
+
+public export
+headConflict : {0 ws1, ws2 : Scope} -> Term ws1 -> Term ws2 -> Bool
+headConflict a b = case (headKind a, headKind b) of
+  (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
+  _ => False
+
+||| Pure three-state structural compatibility between two terms.
+public export covering
+termCompat : {0 vs, ws : Scope} -> Term vs -> Term ws -> IndexCompat
+termCompat rawP rawV = case (stripWrap rawP, stripWrap rawV) of
+  (Erased _ _, _) => IdxUnknown
+  (_, Erased _ _) => IdxUnknown
+  (TDelayed _ r1 a, TDelayed _ r2 b) =>
+    if r1 == r2 then termCompat a b else if compatible r1 r2 then IdxUnknown else IdxDisjoint
+  (pat, val) => case (unwindApp pat, unwindApp val) of
+    ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
+      if pn == vn && length pArgs == length vArgs then listCompat pArgs vArgs else IdxDisjoint
+    ((Ref _ (DataCon ptag _) pn, pArgs), (Ref _ (DataCon vtag _) vn, vArgs)) =>
+      if ptag == vtag && pn == vn && length pArgs == length vArgs then listCompat pArgs vArgs else IdxDisjoint
+    ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
+      case natConVsInt pn pArgs n of
+        Just (Left True)       => IdxMatch
+        Just (Right (subP, m)) => termCompat {ws = []} subP (PrimVal EmptyFC (BI m))
+        _                      => IdxDisjoint
+    ((PrimVal _ (BI _), []), (Ref _ (DataCon _ _) _, _)) => termCompat val pat
+    ((PrimVal _ c1, []), (PrimVal _ c2, [])) => if c1 == c2 then IdxMatch else IdxDisjoint
+    ((ph, _), (vh, _)) => if headConflict ph vh then IdxDisjoint else IdxUnknown
+  where
+    listCompat : {0 xs, ys : Scope} -> List (Term xs) -> List (Term ys) -> IndexCompat
+    listCompat [] [] = IdxMatch
+    listCompat (p :: ps) (v :: vs) = case termCompat p v of
+      IdxDisjoint => IdxDisjoint
+      c1 => andCompat c1 (listCompat ps vs)
+    listCompat _ _ = IdxUnknown
+
 ||| Match a constructor's return-type arguments at relevant positions against concrete
 ||| `tyArgs`, returning `Nothing` when the return pattern conflicts (impossible ctor).
 public export covering
@@ -379,6 +451,13 @@ binderParamMap relPos tyArgs = peel 0
   where
     matchPat : {0 vs : Scope} -> Nat -> Term vs -> ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     matchList : {0 vs : Scope} -> Nat -> List (Term vs) -> List ClosedTerm -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
+
+    matchNat : {0 ws : Scope} -> (Term ws -> Integer -> Maybe (IntMap ClosedTerm)) ->
+               Name -> List (Term ws) -> Integer -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
+    matchNat step cn args n acc = case natConVsInt cn args n of
+      Just (Left True)      => Just acc
+      Just (Right (sub, m)) => step sub m
+      _                     => Nothing
 
     matchPat depth rawPat rawVal acc = case (stripWrap rawPat, stripWrap rawVal) of
       -- The same binder may occur again under a masked index.
@@ -390,21 +469,12 @@ binderParamMap relPos tyArgs = peel 0
           if ptag == vtag && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
         ((Ref _ (TyCon _) pn, pArgs), (Ref _ (TyCon _) vn, vArgs)) =>
           if pn == vn && length pArgs == length vArgs then matchList depth pArgs vArgs acc else Nothing
+        ((Ref _ (DataCon _ _) pn, pArgs), (PrimVal _ (BI n), [])) =>
+          matchNat (\subP, m => matchPat depth subP (PrimVal EmptyFC (BI m)) acc) pn pArgs n acc
+        ((PrimVal _ (BI n), []), (Ref _ (DataCon _ _) vn, vArgs)) =>
+          matchNat (\subV, m => matchPat {vs = []} depth (PrimVal EmptyFC (BI m)) subV acc) vn vArgs n acc
         ((PrimVal _ c1, _), (PrimVal _ c2, _)) => if c1 == c2 then Just acc else Nothing
         ((ph, _), (vh, _)) => if headConflict ph vh then Nothing else Just acc
-      where
-        headKind : {0 ws : Scope} -> Term ws -> Maybe Nat
-        headKind (Ref _ (TyCon _) _)     = Just 0
-        headKind (Ref _ (DataCon _ _) _) = Just 1
-        headKind (PrimVal _ _)           = Just 2
-        headKind (Bind _ _ (Pi {}) _)    = Just 3
-        headKind (TDelayed {})           = Just 4
-        headKind _                       = Nothing
-
-        headConflict : {0 ws1, ws2 : Scope} -> Term ws1 -> Term ws2 -> Bool
-        headConflict a b = case (headKind a, headKind b) of
-          (Just x, Just y) => x /= y && (x == 0 || y == 0 || ((x == 2 || y == 2) && x /= 4 && y /= 4))
-          _ => False
 
     matchList _ [] [] acc = Just acc
     matchList depth (p :: ps) (v :: vs) acc = matchPat depth p v acc >>= matchList depth ps vs
@@ -413,14 +483,9 @@ binderParamMap relPos tyArgs = peel 0
     go : {0 vs : Scope} -> Nat -> Nat -> List (Term vs) -> IntMap ClosedTerm -> Maybe (IntMap ClosedTerm)
     go _ _ [] acc = Just acc
     go argIdx depth (rArg :: rest) acc =
-      if NatSet.elem argIdx relPos
-        then case getAt argIdx tyArgs of
-               Just val => matchPat depth rArg val acc >>= go (S argIdx) depth rest
-               Nothing  => go (S argIdx) depth rest acc
-        else go (S argIdx) depth rest acc
+      let next = if NatSet.elem argIdx relPos then maybe (Just acc) (\v => matchPat depth rArg v acc) (getAt argIdx tyArgs) else Just acc in
+      next >>= go (S argIdx) depth rest
 
     peel : {0 vs : Scope} -> Nat -> Term vs -> Maybe (IntMap ClosedTerm)
     peel d (Bind _ _ (Pi {}) sc) = peel (S d) sc
-    peel d (As _ _ _ p)          = peel d p
-    peel d (Erased _ (Dotted p)) = peel d p
-    peel d tm                    = go 0 d (snd (unwindApp tm)) empty
+    peel d tm = go 0 d (snd (unwindApp (stripWrap tm))) empty

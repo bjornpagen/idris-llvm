@@ -85,16 +85,17 @@ emitUnmatchedCrash fc b = do
   let cause = if st.activeFn.inCovering then CrashPremiseFalse else CrashNoClauseMatched
   ok (CrashAt cause (crashLoc st fc), b)
 
-||| Check whether a constructor's return-type indices are compatible with a closed scrutinee type.
+||| Three-state compatibility check between a constructor's return-type indices
+||| and a closed scrutinee type. Only `IdxDisjoint` proves an arm impossible.
 public export
-ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core Bool
+ctorIndexCompat : {auto c : Ref Ctxt Defs} -> ClosedTerm -> ClosedTerm -> Core IndexCompat
 ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
   where
     normClosed : ClosedTerm -> Core ClosedTerm
     normClosed t = case fst (unwindApp t) of Ref _ Func _ => normaliseFullTerm t; _ => pure t
 
-    goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core Bool
-    compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
+    goArgs : {0 vs : Scope} -> List (Term vs) -> List ClosedTerm -> Core IndexCompat
+    compatArg : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core IndexCompat
 
     etaTerm : {0 vs : Scope} -> Term vs -> Term vs
     etaTerm tm@(Bind _ _ (Lam {}) (App _ f (Local _ _ 0 _))) =
@@ -104,58 +105,55 @@ ctorIndexCompat cTy closedScrut = peelAndGo cTy closedScrut
     unfoldFuncLam : {0 vs : Scope} -> Term vs -> Core (Term vs)
     unfoldFuncLam tm@(Ref _ Func fn) = do
       defs <- get Ctxt
-      fullN <- toFullNames fn
-      case !(lookupCtxtExact fullN defs.gamma) of
-        Just gd => case gd.definition of
-          PMDef _ [] body => walkTree body (\leaf, tree => case tree of
-            STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= normClosed)
-            _ => pure tm)
-          PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
-            STerm _ rhs => do
-              rhsTm <- leafTerm leaf rhs >>= toFullNames
-              let lamClosed : ClosedTerm =
-                    Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) rhsTm
-              pure (Core.Name.Scoped.embed lamClosed)
-            _ => pure tm)
-          _ => pure tm
-        Nothing => pure tm
+      Just gd <- lookupCtxtExact !(toFullNames fn) defs.gamma | Nothing => pure tm
+      case gd.definition of
+        PMDef _ [] body => walkTree body (\leaf, tree => case tree of
+          STerm _ rhs => Core.Name.Scoped.embed <$> (leafTerm leaf rhs >>= toFullNames >>= normClosed); _ => pure tm)
+        PMDef _ [p0] body => walkTree body (\leaf, tree => case tree of
+          STerm _ rhs => Core.Name.Scoped.embed . Bind EmptyFC p0 (Lam EmptyFC top Explicit (Erased EmptyFC Placeholder)) <$> (leafTerm leaf rhs >>= toFullNames)
+          _ => pure tm)
+        _ => pure tm
     unfoldFuncLam tm = pure tm
 
+    compatNatLit : {0 ws : Scope} -> (Term ws -> Integer -> Core IndexCompat) ->
+                   Name -> List (Term ws) -> Integer -> Core IndexCompat
+    compatNatLit step cn args n = case natConVsInt !(toFullNames cn) args n of
+      Just (Left True)      => pure IdxMatch
+      Just (Right (sub, m)) => step sub m
+      _                     => pure IdxDisjoint
+
     compatArg pat0 val0 = do
-      pat1 <- unfoldFuncLam (etaTerm pat0)
-      val1 <- normClosed (etaTerm val0) >>= unfoldFuncLam
-      let pat = etaTerm pat1
-          val = etaTerm val1
-          (ph, pArgs) = unwindApp pat
-          (vh, vArgs) = unwindApp val
+      pat1 <- unfoldFuncLam (etaTerm (stripWrap pat0))
+      val1 <- normClosed (etaTerm (stripWrap val0)) >>= unfoldFuncLam
+      let (ph, pArgs) = unwindApp (stripWrap (etaTerm pat1))
+          (vh, vArgs) = unwindApp (stripWrap (etaTerm val1))
       case (ph, vh) of
-        (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) => do
-          pFull <- toFullNames pn; vFull <- toFullNames vn
-          if pFull == vFull && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
-        (Ref _ (DataCon pt _) _, Ref _ (DataCon vt _) _) =>
-          if pt == vt && length pArgs == length vArgs then goArgs pArgs vArgs else pure False
-        (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure False
-        (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure False
-        (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) =>
-          compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
-        (Ref _ (TyCon _) _, PrimVal _ _)         => pure False
-        (PrimVal _ _, Ref _ (TyCon _) _)         => pure False
-        (PrimVal _ c1, PrimVal _ c2)             => pure (c1 == c2)
-        _                                        => pure True
+        (Ref _ (TyCon _) pn, Ref _ (TyCon _) vn) =>
+          if !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure IdxDisjoint
+        (Ref _ (DataCon pt _) pn, Ref _ (DataCon vt _) vn) =>
+          if pt == vt && !(toFullNames pn) == !(toFullNames vn) && length pArgs == length vArgs then goArgs pArgs vArgs else pure IdxDisjoint
+        (Ref _ (DataCon _ _) pn, PrimVal _ (BI n)) => compatNatLit (\subP, m => compatArg subP (PrimVal EmptyFC (BI m))) pn pArgs n
+        (PrimVal _ (BI n), Ref _ (DataCon _ _) vn) => compatNatLit (\subV, m => compatArg {vs = []} (PrimVal EmptyFC (BI m)) subV) vn vArgs n
+        (Bind _ _ (Lam {}) pSc, Bind _ _ (Lam {}) vSc) => compatArg pSc (subst (Erased EmptyFC Placeholder) vSc)
+        (Ref _ (TyCon _) _, Bind _ _ (Lam {}) _) => pure IdxDisjoint
+        (Bind _ _ (Lam {}) _, Ref _ (TyCon _) _) => pure IdxDisjoint
+        (PrimVal _ c1, PrimVal _ c2) => pure (if c1 == c2 then IdxMatch else IdxDisjoint)
+        _ => pure (if headConflict ph vh then IdxDisjoint else IdxUnknown)
 
-    goArgs (p :: ps) (v :: vs) = do ok1 <- compatArg p v; if ok1 then goArgs ps vs else pure False
-    goArgs _ _                 = pure True
+    goArgs [] [] = pure IdxMatch
+    goArgs (p :: ps) (v :: vs) = case !(compatArg p v) of
+      IdxDisjoint => pure IdxDisjoint
+      c1          => andCompat c1 <$> goArgs ps vs
+    goArgs _ _ = pure IdxUnknown
 
-    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core Bool
+    peelAndGo : {0 vs : Scope} -> Term vs -> ClosedTerm -> Core IndexCompat
     peelAndGo (Bind _ _ (Pi {}) sc) scrut = peelAndGo sc scrut
     peelAndGo tm scrut =
-      let (ch, cArgs) = unwindApp tm
-          (sh, sArgs) = unwindApp scrut
-      in case (ch, sh) of
-           (Ref _ (TyCon _) cn, Ref _ (TyCon _) sn) => do
-             cFull <- toFullNames cn; sFull <- toFullNames sn
-             if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure True
-           _ => pure True
+      case (unwindApp (stripWrap tm), unwindApp (stripWrap scrut)) of
+        ((Ref _ (TyCon _) cn, cArgs), (Ref _ (TyCon _) sn, sArgs)) => do
+          cFull <- toFullNames cn; sFull <- toFullNames sn
+          if cFull == sFull && length cArgs == length sArgs then goArgs cArgs sArgs else pure IdxUnknown
+        _ => pure IdxUnknown
 
 ||| True when substituting the current branch's refined parameter values into
 ||| the enclosing function's telescope renders an erased indexed data parameter
@@ -183,27 +181,22 @@ hasEmptyErasedWitness lenv = do
       fullC <- toFullNames cn
       Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => pure True
       cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-      if !(ctorIndexCompat cTy domTy) then pure True else anyCtorCompat domTy rs
+      if !(ctorIndexCompat cTy domTy) /= IdxDisjoint then pure True else anyCtorCompat domTy rs
 
     isUninhabited : ClosedTerm -> Core Bool
-    isUninhabited rawDom = case unwindApp !(normaliseTypeTerm rawDom) of
-      (Ref _ (TyCon _) tn, dArgs@(_ :: _)) =>
-        if all isPlaceholder dArgs then pure False
-        else do defs <- get Ctxt; fullT <- toFullNames tn
-                case !(lookupCtxtExact fullT defs.gamma) of
-                  Just tdef => case tdef.definition of
-                    TCon _ _ _ _ _ (Just dcons@(_ :: _)) _ => not <$> anyCtorCompat !(normaliseTypeTerm rawDom) dcons
-                    _ => pure False
-                  Nothing => pure False
-      _ => pure False
+    isUninhabited rawDom = do
+      normDom <- normaliseTypeTerm rawDom
+      (Ref _ (TyCon _) tn, dArgs@(_ :: _)) <- pure (unwindApp normDom) | _ => pure False
+      if all isPlaceholder dArgs then pure False else do
+        defs <- get Ctxt
+        Just (TCon _ _ _ _ _ (Just dcons@(_ :: _)) _) <- lookupDefExact !(toFullNames tn) defs.gamma | _ => pure False
+        not <$> anyCtorCompat normDom dcons
 
     walkTele : ClosedTerm -> List ClosedTerm -> Core Bool
     walkTele _ [] = pure False
-    walkTele rawTy (v :: vs) = case !(normaliseTypeTerm rawTy) of
-      Bind _ _ (Pi _ rig _ dom) sc =>
-        if isErased rig then if !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
-        else walkTele (subst v sc) vs
-      _ => pure False
+    walkTele rawTy (v :: vs) = do
+      Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm rawTy | _ => pure False
+      if isErased rig && !(isUninhabited dom) then pure True else walkTele (subst v sc) vs
 
 -- Two outer indices that name the same unshifted constructor binder agree.
 -- Prefer the first other runtime variable in lexical order.
@@ -251,34 +244,25 @@ refineFromEqWitnesses fc lenv =
   if not (hasEqWitnesses lenv) then pure lenv else step lenv
   where
     hasFunc : ClosedTerm -> Bool
-    hasFunc (Ref _ Func _) = True
-    hasFunc (App _ f a) = hasFunc f || hasFunc a
-    hasFunc (As _ _ _ p) = hasFunc p
-    hasFunc (Erased _ (Dotted p)) = hasFunc p
-    hasFunc _ = False
+    hasFunc tm = case stripWrap tm of
+      Ref _ Func _ => True
+      App _ f a    => hasFunc f || hasFunc a
+      _            => False
 
     normSide : ClosedTerm -> Core ClosedTerm
     normSide t = if hasFunc t then normaliseFullTerm t else toFullNames t
-
-    resolveWit : (ClosedTerm, ClosedTerm) -> Core (List (Nat, Nat))
-    resolveWit (lhs, rhs) = do
-      l' <- normSide lhs
-      r' <- normSide rhs
-      pure (injectiveEqualities l' r')
 
     step : LocalEnv vars -> Core (LocalEnv vars)
     step cur = case collectEqWitnesses fc cur of
       [] => pure cur
       wits => do
-        rawPairs <- concat <$> traverse resolveWit wits
+        rawPairs <- concat <$> traverse (\(l, r) => [| injectiveEqualities (normSide l) (normSide r) |]) wits
         let eqPairs = map (\(a, b) => (derefIndex a cur, derefIndex b cur)) rawPairs
             rtVars = collectRuntimeVars cur
             newRefs = mapMaybe (\(outIdx, otherIdx) =>
                         if not (canRefineLocal outIdx cur) then Nothing
                         else map (\(u, t) => (outIdx, u, t)) (lookup otherIdx rtVars)) eqPairs
-        case newRefs of
-          [] => pure cur
-          _ => step (refineLocalEnv newRefs cur)
+        if isNil newRefs then pure cur else step (refineLocalEnv newRefs cur)
 
 ||| Refine lexical environment and constructor fields for a matched GADT constructor branch.
 ||| Returns `Nothing` when the constructor's index pattern conflicts with the scrutinee type.
@@ -293,7 +277,7 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
   cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
   let rawScrut = substStaticEnv lenv scrutTyTerm
   closedScrut0 <- normaliseTypeTerm rawScrut
-  True <- ctorIndexCompat cTy closedScrut0 | False => ok Nothing
+  False <- (== IdxDisjoint) <$> ctorIndexCompat cTy closedScrut0 | True => ok Nothing
   -- All three environments must see the same exposed index heads. A
   -- constructor can force a type family even when no bound refs remain.
   let normArgs : ClosedTerm -> Core ClosedTerm
@@ -343,33 +327,25 @@ refineEnvForCtor fc lenv scrutTyTerm fullC fVals bIn = do
       resolveExtract [] b = ok ([], b)
       resolveExtract ((outIdx, bPos, d) :: ps) b = do
         Right (rest, b1) <- resolveExtract ps b | Left err => failE err
-        if d /= 0 || isJust (lookup outIdx known)
-          then ok (rest, b1)
-          else case find (\(ri, bp, _, _, _) => bp == bPos && isJust (lookup ri rtVars)) exts of
-          Nothing => ok (rest, b1)
-          Just (rtIdx, _, cn, argIdx, nCArgs) =>
-            case lookup rtIdx rtVars of
-              Just (u, TSum sid) => do
-                fullCn <- toFullNames cn
-                st <- get LSt
-                let Just sinfo = lookup (cast sid) st.sumInfos | Nothing => ok (rest, b1)
-                bindL (resolveSumCtor fc sinfo fullCn) $ \case
-                  Nothing => ok (rest, b1)
-                  Just (ci, _, erasedMask) =>
-                    let trimE    = drop (minus (length erasedMask) nCArgs) erasedMask
-                        rtBefore = length (filter not (take argIdx trimE))
-                    in case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
-                         (Just False, Just fTy) =>
-                           bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) =>
-                             ok ((outIdx, fUid, fTy) :: rest, b2)
-                         _ => ok (rest, b1)
-              Just (u, TBig) => do
-                fullCn <- toFullNames cn
-                case knownRoot (dropAllNS fullCn) of
-                  Just KS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) =>
-                               ok ((outIdx, pu, TBig) :: rest, b2)
-                  _       => ok (rest, b1)
-              _ => ok (rest, b1)
+        let skip = ok (rest, b1)
+        if d /= 0 || isJust (lookup outIdx known) then skip else do
+          Just (rtIdx, _, cn, argIdx, nCArgs) <- pure (find (\(ri, bp, _, _, _) => bp == bPos && isJust (lookup ri rtVars)) exts) | Nothing => skip
+          case lookup rtIdx rtVars of
+            Just (u, TSum sid) => do
+              fullCn <- toFullNames cn; st <- get LSt
+              Just sinfo <- pure (lookup (cast sid) st.sumInfos) | Nothing => skip
+              bindL (resolveSumCtor fc sinfo fullCn) $ \case
+                Nothing => skip
+                Just (ci, _, erasedMask) =>
+                  let trimE = drop (minus (length erasedMask) nCArgs) erasedMask
+                      rtBefore = length (filter not (take argIdx trimE)) in
+                  case (getAt argIdx trimE, getAt rtBefore ci.fieldTys) of
+                    (Just False, Just fTy) => bindL (pure (projectIndexed (fcToLoc fc) sinfo ci rtBefore u b1)) $ \(fUid, b2) => ok ((outIdx, fUid, fTy) :: rest, b2)
+                    _ => skip
+            Just (u, TBig) => case knownRoot (dropAllNS !(toFullNames cn)) of
+              Just KS => bindL (pure (emitBuiltin (fcToLoc fc) SymBigPred [u] b1)) $ \(pu, b2) => ok ((outIdx, pu, TBig) :: rest, b2)
+              _       => skip
+            _ => skip
   bindL (resolveExtract pairs bOut) $ \(fromExt, bOut2) =>
     let refEnv0 = addEqWitnesses deferredEqs (refineLocalEnv (known ++ fromExt) lenv) in
     ok (Just (refEnv0, fVals', indexLinks cTy normScrut, Just cTy, bOut2))
@@ -379,6 +355,11 @@ quoteClosedArg (_, cl) = do
   defs <- get Ctxt
   quote (clearDefs defs) Env.empty cl >>= toFullNames
 
+quoteStaticArgs : {auto c : Ref Ctxt Defs} -> List (FC, Closure []) -> Scope -> Core (Maybe (List LocalVal))
+quoteStaticArgs args cargs = do
+  qArgs <- traverse quoteClosedArg args
+  pure (Just (map VStatic (drop (minus (length qArgs) (length cargs)) qArgs)))
+
 ||| Match one static `CaseAlt'` against a normalised compile-time value `NF []`,
 ||| returning the list of `LocalVal` bindings for the alternative when it matches.
 public export
@@ -386,41 +367,23 @@ matchStaticAlt : {auto c : Ref Ctxt Defs} -> {0 t : Scoped} ->
                  FC -> NF [] -> CaseAlt' t vars -> Core (Maybe (List LocalVal))
 matchStaticAlt _ _ (DefaultCase _) = pure (Just [])
 matchStaticAlt _ (NDCon _ dname dtag _ dargs) (ConCase cname ctag cargs _) = do
-  fullD <- toFullNames dname
-  fullC <- toFullNames cname
-  if fullD == fullC || dtag == ctag
-    then do
-      qArgs <- traverse quoteClosedArg dargs
-      pure (Just (map VStatic (drop (minus (length qArgs) (length cargs)) qArgs)))
-    else pure Nothing
+  if !(toFullNames dname) == !(toFullNames cname) || dtag == ctag
+    then quoteStaticArgs dargs cargs else pure Nothing
 matchStaticAlt _ (NTCon _ tname _ targs) (ConCase cname _ cargs _) = do
-  fullT <- toFullNames tname
-  fullC <- toFullNames cname
-  if fullT == fullC
-    then do
-      qArgs <- traverse quoteClosedArg targs
-      pure (Just (map VStatic (drop (minus (length qArgs) (length cargs)) qArgs)))
-    else pure Nothing
-matchStaticAlt _ (NType _ _) (ConCase cname _ cargs _) = do
-  fullC <- toFullNames cname
-  pure (if fullC == knownUN KType then Just (replicate (length cargs) VErased) else Nothing)
-matchStaticAlt _ (NPrimVal _ (PrT pt)) (ConCase cname _ cargs _) = do
-  fullC <- toFullNames cname
-  pure (if fullC == knownUN (primTypeKnown pt) then Just (replicate (length cargs) VErased) else Nothing)
+  if !(toFullNames tname) == !(toFullNames cname)
+    then quoteStaticArgs targs cargs else pure Nothing
+matchStaticAlt _ (NType _ _) (ConCase cname _ cargs _) =
+  (\f => if f == knownUN KType then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
+matchStaticAlt _ (NPrimVal _ (PrT pt)) (ConCase cname _ cargs _) =
+  (\f => if f == knownUN (primTypeKnown pt) then Just (replicate (length cargs) VErased) else Nothing) <$> toFullNames cname
 matchStaticAlt fc v@(NBind _ _ (Pi {}) _) (ConCase cname _ cargs _) = do
-  fullC <- toFullNames cname
-  if fullC == knownUN KArrow
-    then do
-      defs <- get Ctxt
-      qPi <- quote (clearDefs defs) Env.empty v >>= toFullNames
-      let arrowArgs = case qPi of
-                        Bind _ _ (Pi _ _ _ d) c => [VStatic d, VStatic (subst (Erased fc Placeholder) c)]
-                        _                       => replicate (length cargs) VErased
-      pure (Just arrowArgs)
-    else pure Nothing
+  True <- (== knownUN KArrow) <$> toFullNames cname | False => pure Nothing
+  defs <- get Ctxt
+  qPi <- quote (clearDefs defs) Env.empty v >>= toFullNames
+  pure $ Just $ case qPi of
+    Bind _ _ (Pi _ _ _ d) c => [VStatic d, VStatic (subst (Erased fc Placeholder) c)]
+    _                       => replicate (length cargs) VErased
 matchStaticAlt _ (NPrimVal _ vc) (ConstCase cc _) = pure (if vc == cc then Just [] else Nothing)
-matchStaticAlt fc (NDelay _ _ tyCl argCl) (DelayCase _ _ _) = do
-  qTy <- quoteClosedArg (fc, tyCl)
-  qArg <- quoteClosedArg (fc, argCl)
-  pure (Just [VStatic qTy, VStatic qArg])
+matchStaticAlt fc (NDelay _ _ tyCl argCl) (DelayCase _ _ _) =
+  (\qTy, qArg => Just [VStatic qTy, VStatic qArg]) <$> quoteClosedArg (fc, tyCl) <*> quoteClosedArg (fc, argCl)
 matchStaticAlt _ _ _ = pure Nothing

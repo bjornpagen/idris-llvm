@@ -70,24 +70,6 @@ peelClosTerms fc rawTy = do
           else pure (Erased fc Placeholder, Erased fc Placeholder)
       _ => pure (Erased fc Placeholder, Erased fc Placeholder)
 
--- Recover instantiated runtime field type terms for one constructor of a sum type.
-ctorFieldTerms : {auto c : Ref Ctxt Defs} -> FC -> ClosedTerm -> Name -> Core (List ClosedTerm)
-ctorFieldTerms fc sumTyTm ctorName = do
-  let tArgs = snd (unwindApp !(normaliseHead sumTyTm))
-  defs <- get Ctxt
-  Just cdef <- lookupCtxtExact ctorName defs.gamma | Nothing => pure []
-  cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
-  let bMap = fromMaybe IntMap.empty (binderParamMap (foldl (flip NatSet.insert) NatSet.empty [0 .. length tArgs]) tArgs cTy)
-  peel bMap 0 cTy
-  where
-    peel : IntMap ClosedTerm -> Nat -> ClosedTerm -> Core (List ClosedTerm)
-    peel bMap pos rawTy = case !(normaliseTypeTerm rawTy) of
-      Bind _ _ (Pi _ rig _ dom) cod =>
-        let sub = fromMaybe (Erased fc Placeholder) (IntMap.lookup (cast pos) bMap) in
-        if isErased rig then peel bMap (S pos) (subst sub cod)
-        else (dom ::) <$> peel bMap (S pos) (subst sub cod)
-      _ => pure []
-
 mutual
   coerceFields : FC -> Bool -> UOpId -> CtorInfo -> Nat -> List (ClosedTerm, Ty, ClosedTerm, Ty) ->
                  FnBuilder -> LowerM (List UOpId, FnBuilder)
@@ -110,8 +92,8 @@ mutual
           if length sCtor.fieldTys /= length dCtor.fieldTys
             then ok (CrashAt CrashPremiseFalse loc, b0)
             else do
-              sTms0 <- ctorFieldTerms fc srcTyTm sCtor.ctorName
-              dTms0 <- ctorFieldTerms fc dstTyTm dCtor.ctorName
+              sTms0 <- sumCtorFieldTerms fc srcTyTm sCtor.ctorName
+              dTms0 <- sumCtorFieldTerms fc dstTyTm dCtor.ctorName
               let pad : List ClosedTerm -> Nat -> List ClosedTerm
                   pad xs n = take n (xs ++ replicate n (Erased fc Placeholder))
                   nFields = length sCtor.fieldTys
@@ -243,8 +225,8 @@ ctorFields ci args = go (minus (length ci.erasedPos) (length args)) ci.erasedPos
 
 ||| Inject into or project out of a closed type-function union sum when a
 ||| statically refined branch meets a generalized type-function boundary.
-||| Refuses non-unit, non-union type mismatches instead of silently forwarding
-||| an ill-typed SSA value.
+||| Rebuild indexed sums only after checking both producers and all live fields.
+||| Use the same field instantiation for admission and transport.
 public export
 coerceUnionVal : FC -> UOpId -> Ty -> Ty -> FnBuilder -> LowerM (UOpId, FnBuilder)
 coerceUnionVal fc uid actTy expTy b0 =
@@ -256,9 +238,11 @@ coerceUnionVal fc uid actTy expTy b0 =
       Just (as, ci) => pure (projectIndexed (fcToLoc fc) as ci 0 uid b0)
       Nothing => bindL (emitFinCoerce fc True Nothing uid actTy expTy b0) $ \case
         Just res => ok res
-        Nothing  => failE (refuse RefType fc
-          ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
-          "ensure expressions have consistent concrete types across calls and branches")
+        Nothing => bindL (finRefinementTerms fc actTy expTy) $ \case
+          Just (srcTm, dstTm) => coerceTransport fc False uid srcTm actTy dstTm expTy b0
+          Nothing => failE (refuse RefType fc
+            ("type mismatch: value has type " ++ show actTy ++ ", expected " ++ show expTy)
+            "ensure expressions have consistent concrete types across calls and branches")
   where
     findUnionMember : Ty -> Ty -> Core (Either FrontErr (Maybe (SumInfo, CtorInfo)))
     findUnionMember (TSum sid) memTy = bindL (lookupSumInfo sid) $ \case
