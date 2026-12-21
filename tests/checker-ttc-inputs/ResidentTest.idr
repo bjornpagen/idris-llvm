@@ -356,7 +356,8 @@ main = do
   ignore (removeFile (deepTtc ++ "/Obs.ttc"))
   awMiss1 <- await svcP vP 0
   awMiss2 <- await svcP vP 0
-  require (awMiss1.coverage == CovExpandedIncompleteGraph && awMiss2.coverage == CovExpandedIncompleteGraph) "missing TTC fail-closed"
+  require (awMiss1.coverage == CovExpandedIncompleteGraph && awMiss2.coverage == CovExpandedIncompleteGraph
+           && awStale.snapshot /= awMiss1.snapshot && awMiss1.snapshot == awMiss2.snapshot) "missing TTC or aliased failures"
   installVer v1Ttc deepTtc
   awRoll <- await svcP vP 0
   require (awRoll.coverage == CovComplete && awRoll.snapshot == aw1.snapshot) "rollback after in-place prefix change"

@@ -334,8 +334,8 @@ record ViewState where
   epoch            : Bits64
   revision         : Bits64
   delivered        : Maybe (Bits64, String, Coverage, Maybe InstalledDeps)
-  -- The first check binds the revision even if its imports were incomplete.
-  baseInstalled    : Maybe (Maybe InstalledDeps)
+  -- An incomplete check has a service-local observation ID, never a reusable import proof.
+  baseInstalled    : Maybe (Either Bits64 InstalledDeps)
   baseSnapshot     : String
   snapshotId       : String
   workKey          : CacheKey
@@ -492,11 +492,10 @@ viewIdentity proj rev ovs dels = do
   wdig <- snapshotDigest 0x52 proj.projectId Nothing proj.trustScope roots ovs dels
   pure (snap, MkCacheKey proj.trustScope (fastConcat (intersperse "," roots)) (buildKeyFromDigest wdig))
 
-snapshotWithInstalled : String -> Maybe InstalledDeps -> IO String
-snapshotWithInstalled baseSnap mInst = toHex . snd <$> withTtcInput (\_, h => do
-  updateU8 h (if isJust mInst then 0x54 else 0x55)
-  hashStr h baseSnap
-  whenJust mInst (hashList h (\(m, d) => hashStr h m *> hashDig h d)))
+snapshotWithInstalled : String -> Either Bits64 InstalledDeps -> IO String
+snapshotWithInstalled base obs = toHex . snd <$> withTtcInput (\_, h => case obs of
+  Left serial => updateU8 h 0x55 *> hashStr h base *> updateU64LE h serial
+  Right ds => updateU8 h 0x54 *> hashStr h base *> hashList h (\(m, d) => hashStr h m *> hashDig h d) ds)
 
 hashOverlayBuf : SourceBuf -> IO Digest
 hashOverlayBuf sb = snd <$> withTtcInput (\_, h => updateU8 h 0x51 *> hashBuf h (sourceBuffer sb) (sourceLen sb))
@@ -796,19 +795,18 @@ deliverChecked svc vid expEpoch rev expected cov newDeps newDiags mSrc = withVie
       pure (Right (MkEnvelope vw.projectId vid vw.epoch fr fs CovStaleFenced ActSnapshotCheck (unchangedDelta vw)))
     (False, False) => do
       Just installed <- pure mSrc | Nothing => pure (Right (viewEnv vw cov ActSnapshotCheck (unchangedDelta vw)))
-      let initial = fromMaybe installed vw.baseInstalled
-      snap <- if installed == initial then pure vw.baseSnapshot else snapshotWithInstalled vw.baseSnapshot installed
+      let obs = maybe (Left st.tick) Right installed
+          initial = fromMaybe obs vw.baseInstalled
+          sameErr = isNothing installed && isNothing saved && isJust vw.baseInstalled && vw.diagnostics == newDiags
+      snap <- if sameErr then pure expected else if obs == initial then pure vw.baseSnapshot else snapshotWithInstalled vw.baseSnapshot obs
       let delta = computeDelta vw.diagnostics newDiags
           env = MkEnvelope vw.projectId vid vw.epoch rev snap cov ActSnapshotCheck delta
-          resync = MkEnvelope vw.projectId vid vw.epoch rev snap CovRefusedCapacity ActSnapshotCheck
-                     (MkDiagnosticDelta delta.active [] delta.active)
+          resync = { coverage := CovRefusedCapacity, payload := MkDiagnosticDelta delta.active [] delta.active } env
           cap = st.limits.maxSubscriberQueue
           pushSub = \q => if cap == 0 then [] else if length q < cap then q ++ [env] else [resync]
-          sameErr = cov == CovExpandedIncompleteGraph && vw.diagnostics == newDiags
-                    && maybe False (\(dr, ds, dc, _) => dr == rev && ds == snap && dc == cov) vw.delivered
           vw' = { delivered := Just (rev, snap, cov, installed), depFacts := newDeps, snapshotId := snap, baseInstalled := Just initial
                 , diagnostics := newDiags, subscribers $= (if sameErr then id else map pushSub) } vw
-      putView ref (if expected == snap then st else detachViewWaiters vid st) vw' *> pure (Right env)
+      putView ref ({ tick $= (+ 1) } (if expected == snap then st else detachViewWaiters vid st)) vw' *> pure (Right env)
 
 ||| Only a verified, unchanged result can be acknowledged externally. A caller
 ||| cannot supply dependency facts or replace diagnostics issued by the checker.
