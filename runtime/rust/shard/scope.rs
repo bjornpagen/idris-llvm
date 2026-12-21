@@ -7,6 +7,7 @@ use super::{
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
+    num::NonZeroU32,
     ptr::{self, NonNull},
     slice,
 };
@@ -38,10 +39,9 @@ impl<T> Chunk<'_, T> {
 }
 
 impl Pool {
-    /// Admit an exact physical width. With zero workers, choose the host
-    /// grant up to auto_limit (zero leaves that limit unrestricted).
-    pub fn admit(workers: u32, auto_limit: u32) -> Result<Self, super::Admission> {
-        let request = super::Request { workers, auto_limit, ..super::Request::default() };
+    /// Admit an exact physical width including the caller.
+    pub fn admit(workers: NonZeroU32) -> Result<Self, super::Admission> {
+        let request = super::Request { workers: workers.get(), ..super::Request::default() };
         let (raw, _) = super::admission::start(request, super::Hooks::default(), super::Launch::Batch)?;
         Ok(Self(unsafe { NonNull::new_unchecked(raw) }))
     }
@@ -50,9 +50,9 @@ impl Pool {
         unsafe { self.0.as_ref().count }
     }
 
-    /// The count includes the caller. Zero selects the host's default.
-    pub fn new(count: u32) -> Option<Self> {
-        NonNull::new(unsafe { idris_rt_shard_open(count, ptr::null()) }).map(Self)
+    /// Open a floating batch including the caller.
+    pub fn new(count: NonZeroU32) -> Option<Self> {
+        NonNull::new(unsafe { idris_rt_shard_open(count.get(), ptr::null()) }).map(Self)
     }
 
     /// Borrow captures across the entire dispatch. Each nonempty interval

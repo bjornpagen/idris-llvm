@@ -30,6 +30,7 @@ impl Admission {
             8 => "worker affinity refused",
             9 => "worker creation failed",
             10 => "worker initialization failed",
+            12 => "nonzero reserved worker request field",
             _ => "missing program entry",
         }
     }

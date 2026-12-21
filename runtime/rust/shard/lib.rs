@@ -23,8 +23,6 @@ use core::{
 };
 use libc::{pthread_attr_t, pthread_cond_t, pthread_key_t, pthread_mutex_t, pthread_t};
 
-#[path = "../../Platform/Posix/Monotonic.rs"]
-mod monotonic;
 mod admission;
 mod batch;
 mod hosted;
@@ -303,6 +301,7 @@ enum Work {
     Idle,
     Whole(Job, *mut c_void),
     Range(RangeJob, u64, *mut c_void),
+    Rows(u64, *const rows::Call),
     Jobs(RangeJob, u64, *mut c_void),
 }
 
@@ -316,6 +315,10 @@ impl Work {
                 Self::Range(job, total, ctx) => {
                     let range = batch::interval(total, (*handle).id, (*handle).count);
                     job(handle, range.start, range.end, ctx);
+                }
+                Self::Rows(total, call) => {
+                    let range = batch::interval(total, (*handle).id, (*handle).count);
+                    (*call).run(range.start as i64, range.end as i64);
                 }
                 Self::Jobs(job, total, ctx) => {
                     let rt = &*(*handle).rt;
@@ -542,23 +545,27 @@ fn increment(count: &AtomicU64, single_writer: bool) {
     }
 }
 
-fn dispatch(raw: *mut Runtime, work: Work) {
+fn dispatch(raw: *mut Runtime, work: Work) -> bool {
     let Some(rt) = (unsafe { raw.as_ref() }) else {
-        return;
+        return false;
     };
     require(matches!(rt.launch, Launch::Batch));
+    // A prepared row call requires the admitted partition, even under contention.
+    let exclusive = matches!(work, Work::Rows(..));
     let outer = rt.context.current();
     let parent = unsafe { outer.as_ref() };
     if let Some(frame) = parent.filter(|frame| unsafe { (*frame.handle).rt == raw }) {
+        if exclusive { return false; }
         rt.dispatches.0.fetch_add(1, Relaxed);
         nested(raw, frame, work);
-        return;
+        return true;
     }
     if rt.count == 1 {
         // Only the first caller owns slot zero. A simultaneous caller needs
         // private scratch, and shutdown must wake a parked single receiver.
         let first = rt.single_calls.fetch_add(1, SeqCst) == 0;
-        if !rt.shutting_down.load(SeqCst) {
+        let run = (first || !exclusive) && !rt.shutting_down.load(SeqCst);
+        if run {
             rt.dispatches.0.fetch_add(1, Relaxed);
             if first {
                 let slot = rt.slot(0);
@@ -570,12 +577,12 @@ fn dispatch(raw: *mut Runtime, work: Work) {
             }
         }
         rt.single_calls.fetch_sub(1, Release);
-        return;
+        return run;
     }
     let pool = &rt.pool.0;
     let mut state = pool.lock();
-    if state.life != Life::Running {
-        return;
+    if state.life != Life::Running || (exclusive && (state.active || state.inline != 0)) {
+        return false;
     }
     rt.dispatches.0.fetch_add(1, Relaxed);
     if state.active {
@@ -592,7 +599,7 @@ fn dispatch(raw: *mut Runtime, work: Work) {
         if state.inline == 0 && !state.active {
             rt.idle.all();
         }
-        return;
+        return true;
     }
     state.active = true;
     state.work = work;
@@ -611,6 +618,7 @@ fn dispatch(raw: *mut Runtime, work: Work) {
     if state.inline == 0 {
         rt.idle.all();
     }
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -882,7 +890,7 @@ impl Runtime {
 }
 
 fn open(plan: &mut admission::Plan, mut hooks: Hooks, launch: Launch) -> Option<*mut Runtime> {
-    let count = plan.count;
+    let count = plan.count.get();
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     if !page.is_power_of_two() || page < align_of::<Runtime>() {
         return None;

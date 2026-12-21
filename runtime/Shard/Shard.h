@@ -67,7 +67,7 @@ typedef struct IdrisRtShard {
 typedef void (*IdrisRtShardFn)(IdrisRtShard *self, void *ctx);
 typedef void (*IdrisRtShardRangeFn)(IdrisRtShard *self, uint64_t begin, uint64_t end, void *ctx);
 
-uint32_t idris_rt_shard_default_count(void);
+// Exact floating width including the caller. Zero is refused.
 IdrisRtShardRuntime *idris_rt_shard_open(uint32_t num_shards, const IdrisRtShardHooks *hooks);
 void idris_rt_shard_shutdown(IdrisRtShardRuntime *rt,
                              IdrisRtShardMsgDropFn drop_unconsumed,
@@ -86,11 +86,12 @@ void idris_rt_shard_dispatch_range(IdrisRtShardRuntime *rt,
                                    IdrisRtShardRangeFn fn,
                                    void *ctx);
 
-// Prepare successfully before use. Use one exclusive plan per kernel, shape
-// and pool. Keep args and inputs immutable and lend disjoint output rows
-// until return. Results must be independent of span boundaries and order.
+// Prepare successfully before use. Keep the plan, args and inputs immutable
+// and lend disjoint output rows until return. Results must be independent
+// of span boundaries and order.
 // No barrier, cross-row dependency or retained pointer is permitted.
-// Finish every run before shutdown. Serial runs bypass pool admission.
+// Finish every run before shutdown. Nonempty calls require the admitted
+// partition. Busy pools refuse without invoking the kernel.
 typedef void (*IdrisRtRowFn)(void **args, int64_t begin, int64_t end);
 typedef struct IdrisRtRowPlan {
   uint64_t private_storage[8];
@@ -98,7 +99,7 @@ typedef struct IdrisRtRowPlan {
 
 bool idris_rt_shard_prepare_rows(IdrisRtRowPlan *plan, int64_t rows, int64_t span,
                                  IdrisRtRowFn entry);
-bool idris_rt_shard_run_rows(IdrisRtShardRuntime *rt, IdrisRtRowPlan *plan,
+bool idris_rt_shard_run_rows(IdrisRtShardRuntime *rt, const IdrisRtRowPlan *plan,
                              void **args);
 
 // Exclusive per-shard bump scratch arena (0 locks, O(1) reset).

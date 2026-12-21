@@ -6,14 +6,15 @@
 #import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
+#include <string_view>
 #include <vector>
 #ifdef ARRAY_ENTRY
 #include <memory>
-#include "Shard.h"
+#include "rust/shard/Pull.h"
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -74,9 +75,20 @@ static MTLSize sizeOf(NSArray<NSNumber *> *a) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2 && argc != 3) return 2;
-    const auto iterations = strtoul(argv[1], nullptr, 10);
-    if (iterations < 2) return 2;
+    auto positive = [](std::string_view s, auto &value) {
+      auto end = s.data() + s.size();
+      auto [p, error] = std::from_chars(s.data(), end, value);
+      return error == std::errc{} && p == end && value > 0;
+    };
+    unsigned long iterations;
+    if (argc < 2 || !positive(argv[1], iterations) || iterations < 2) return 2;
+#ifdef ARRAY_ENTRY
+    uint32_t width;
+    if ((argc != 3 && argc != 4) || !std::string_view(argv[2]).starts_with("--workers=") ||
+        !positive(argv[2] + 10, width)) return 2;
+#else
+    if (argc != 2) return 2;
+#endif
     const auto start = Clock::now();
     size_t complete = 0;
     auto fail = [&](NSString *reason) {
@@ -94,7 +106,6 @@ int main(int argc, char **argv) {
     if (![op[@"target"] isEqual:@"cpu"]) return fail(@"expected a CPU product");
 #else
     if (![op[@"target"] isEqual:@"metal"]) return fail(@"expected a Metal product");
-    if (argc != 2) return fail(@"Metal uses the compiled launch grid");
     // An empty launch has a manifest only. It publishes no backing files.
     if ([plan[@"empty"] boolValue]) {
       for (NSDictionary *b in bindings)
@@ -159,14 +170,17 @@ int main(int argc, char **argv) {
       args.push_back(base);
     }
     const int64_t rows = [op[@"op"][@"m"] longLongValue];
-    const int64_t span = argc == 3 ? strtoll(argv[2], nullptr, 10) : std::max<int64_t>(1, rows);
+    int64_t span = std::max<int64_t>(1, rows);
+    if (argc == 4 && !positive(argv[3], span)) return 2;
     IdrisRtRowPlan rowPlan{};
     if (!idris_rt_shard_prepare_rows(&rowPlan, rows, span, ARRAY_ENTRY))
       return fail(@"invalid CPU row plan");
     auto closePool = [](IdrisRtShardRuntime *rt) { idris_rt_shard_shutdown(rt, nullptr, nullptr); };
-    std::unique_ptr<IdrisRtShardRuntime, decltype(closePool)> pool(idris_rt_shard_open(0, nullptr));
-    if (!pool) return fail(@"cannot open CPU worker pool");
-    printf("row_span=%lld ", span);
+    IdrisRtShardRequest request{width, width, 0, 0};
+    IdrisRtShardAdmission grant{};
+    std::unique_ptr<IdrisRtShardRuntime, decltype(closePool)> pool(idris_rt_shard_admit(&request, nullptr, &grant));
+    if (!pool) return fail([NSString stringWithFormat:@"CPU width %u refused (%u)", width, grant.refusal]);
+    printf("workers=%u row_span=%lld ", grant.admitted, span);
 #else
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) return fail(@"no Metal device");

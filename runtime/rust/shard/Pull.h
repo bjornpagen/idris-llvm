@@ -11,9 +11,9 @@ extern "C" {
 #endif
 
 typedef struct IdrisRtShardRequest {
-  uint32_t workers;       // positive for domains, 0 selects automatic sizing for batches
+  uint32_t workers;       // exact positive width including the caller
   uint32_t minimum;       // minimum simultaneous participants
-  uint32_t auto_limit;    // optional smaller host budget
+  uint32_t reserved;      // must be zero
   uint32_t placement;     // 0 physical, 1 explicitly floating
 } IdrisRtShardRequest;
 

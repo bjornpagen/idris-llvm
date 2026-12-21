@@ -5,17 +5,15 @@
 Run `./dev runtime` and `./dev devices` at the repository root on arm64 macOS. The runner uses its stock Idris packages and native runtime. Each invocation compiles the client against those packages in a private directory. The first line gives the artifact directory. Keep it to run the consumer again without rebuilding.
 
 ```sh
-workloads/resident_projection/run.sh cpu dynamic product 17 53 37
+workloads/resident_projection/run.sh cpu dynamic product 17 53 37 --workers=2
 workloads/resident_projection/run.sh metal dynamic scatter 17 53 23
 workloads/resident_projection/run.sh sm_86 static relaxed-half 32 64 32
 workloads/resident_projection/run.sh tpu static relaxed-product 17 53 37
 ```
 
-The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. In the artifact directory run `./consume 41` for CPU or Metal. The GPU grid comes from the verified kernel. PTX and StableHLO stop at source emission.
+The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. CPU also requires an exact worker count including the caller. In the artifact directory run `./consume 41 --workers=2` for CPU or `./consume 41` for Metal. The GPU grid comes from the verified kernel. PTX and StableHLO stop at source emission.
 
-The CPU launcher links the shared Rust workers from the unified runtime archive `build/dev/runtime/libidris_rt.a`. Build that archive from the current checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. An optional second number limits each callback to that many rows, as in `./consume 41 5`. Each range keeps the original backing addresses and owns complete output rows. The worker pool joins before the next call can reuse any output.
-
-One prepared CPU plan serves a single invocation. When parallel work is possible, it uses real requested calls to measure serial and pooled execution after a cold first call. It chooses by median time and never replays a call to collect a sample. Setup includes opening the pool. The reported warm percentiles include the measured calls after the first, so short series include the cost of learning. A fresh process starts a new plan.
+Build `build/dev/runtime/libidris_rt.a` from this checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. Use `--workers=1` for the caller alone. A missing, zero or unavailable physical width fails. Setup includes opening the pool. Each nonempty call uses the admitted partition and joins before output reuse. An optional span limits each callback to whole rows with the original backing addresses, as in `./consume 41 --workers=2 5`.
 
 ## Two entry points
 

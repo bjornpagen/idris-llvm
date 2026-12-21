@@ -7,8 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 tc=$root/.toolchain
 export PATH="$tc/idris2/bin:$tc/chez/bin:$tc/llvm/bin:$PATH"
-if [ "$#" -ne 6 ]; then
-  echo 'usage: run.sh cpu|metal|sm_86|tpu static|dynamic OP M K N' >&2
+if [[ ${1:-} == cpu && ( $# != 7 || ! ${7:-} =~ ^--workers=[1-9][0-9]*$ ) ||
+      ${1:-} != cpu && $# != 6 ]]; then
+  echo 'usage: run.sh cpu|metal|sm_86|tpu static|dynamic OP M K N [--workers=N required for CPU]' >&2
   exit 2
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/array-kernel.XXXXXXXX")
@@ -20,7 +21,7 @@ export IDRIS2_PACKAGE_PATH="$devices/host/$api:$tc/idris2/$api"
 "$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$here/resident_projection.ipkg"
 cd "$work"
-time bin/resident_projection . "$@"
+time bin/resident_projection . "${@:1:6}"
 args=()
 case "$1" in
   cpu)
@@ -28,7 +29,7 @@ case "$1" in
     "$tc/llvm/bin/opt" -passes='verify,default<O3>' kernel.ll -o kernel.bc
     "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
     runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
-    args=("-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime/Shard" kernel.o
+    args=("-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime" kernel.o
           "$runtime/libidris_rt.a" "$tc/sysroot/usr/lib/libgmp.a")
     ;;
   metal) ;;
@@ -39,4 +40,5 @@ lib=$tc/llvm/lib
   -mmacosx-version-min=15.0 -O3 -std=c++23 -fobjc-arc -Wall -Wextra -Werror \
   -fuse-ld=lld -nostdlib++ "$here/consume.mm" ${args[@]+"${args[@]}"} \
   "$lib/libc++.a" "$lib/libc++abi.a" -framework Metal -framework Foundation -o consume
-./consume 41
+shift 6
+./consume 41 "$@"

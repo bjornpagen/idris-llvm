@@ -372,7 +372,7 @@ extern "C" fn idris_rt_io_grant() -> i64 {
         return -i64::from(e);
     }
     match budget(0) {
-        Ok(grant) if grant.refusal == 0 => i64::from(grant.admitted),
+        Ok(capacity) if capacity.refusal == 0 => i64::from(capacity.available),
         Ok(grant) => -i64::from(if grant.error == 0 { libc::EINVAL } else { grant.error }),
         Err(e) => -i64::from(e),
     }

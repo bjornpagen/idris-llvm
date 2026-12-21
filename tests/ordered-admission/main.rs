@@ -202,11 +202,19 @@ fn main() {
     match mode.as_str() {
         "raw" => unsafe {
             let zero = shard::Request::default();
+            assert!(shard::budget(zero).is_err());
+            let capacity = shard::idris_rt_tool_budget(0);
+            assert!(capacity.available > 0 && capacity.admitted == 0);
+            assert_eq!(shard::idris_rt_tool_budget(1).admitted, 1);
             for req in [null(), &zero] {
                 let mut report = shard::Admission::default();
+                assert!(shard::idris_rt_shard_admit(req, null(), &mut report).is_null());
+                assert_eq!((report.refusal, report.admitted), (4, 0));
                 assert!(shard::idris_rt_shard_domain(req, null(), &mut report, Some(worker)).is_null());
                 assert_eq!((report.refusal, report.admitted), (4, 0));
             }
+            let invalid = shard::Request { workers: 1, reserved: 1, ..zero };
+            assert!(matches!(shard::budget(invalid), Err(a) if a.refusal == 12 && a.admitted == 0));
             for n in [0, u32::MAX] { assert!(shard::idris_rt_shard_host_open(n).is_null()); }
             counts();
             return

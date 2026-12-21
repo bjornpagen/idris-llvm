@@ -211,13 +211,12 @@ pub unsafe extern "C" fn idris_rt_ordered_open(
         let Some(slot) = slot.as_mut() else { refuse("missing ordered domain slot", 0) };
         if !slot.is_null() { refuse("ordered domain already open", 0) }
         let Some(entry) = entry else { refuse("missing ordered worker entry", 0) };
-        // Zero has an automatic meaning in the lower-level tool API.
         if width == 0 { refuse("zero ordered width", 0) }
         if grant == 0 { refuse("missing ordered domain grant", 0) }
         if width != grant { refuse("ordered width differs from grant", 0) }
         if greatest_home >= width { refuse("ordered home outside requested width", 0) }
 
-        let request = Request { workers: width, minimum: width, auto_limit: 0, placement: 0 };
+        let request = Request { workers: width, minimum: width, ..Request::default() };
         let hooks = Hooks {
             start_thread: None, stack_bytes: Some(worker_stack),
             scratch_bytes: super::DEFAULT_SCRATCH, create_thread: None,

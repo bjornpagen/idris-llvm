@@ -1309,13 +1309,47 @@ void *concurrentRuntimeThread(void *raw) noexcept {
   return nullptr;
 }
 
-bool testBarrierAndConcurrentRuntimes() noexcept {
-  // Default-count open (`0` -> P-cores / online CPUs) smoke check + 64-epoch barrier on 8 shards.
+bool testRowGrant() noexcept {
+  struct Probe {
+    IdrisRtRowPlan plan{};
+    std::atomic<unsigned> hits[10]{};
+    int64_t rows, span;
+  };
+  auto mark = [](void **args, int64_t begin, int64_t end) {
+    auto &p = *static_cast<Probe *>(args[0]);
+    if (begin < 0 || begin >= end || end > p.rows || end - begin > p.span) std::abort();
+    for (auto i = begin; i < end; ++i) ++p.hits[i];
+  };
   IdrisRtShardHooks hooks = makeHooks();
-  IdrisRtShardRuntime *def_rt = idris_rt_shard_open(0, &hooks);
-  if (def_rt == nullptr) return false;
-  idris_rt_shard_shutdown(def_rt, nullptr, nullptr);
+  auto starts = g_start_thread_calls.load();
+  if (idris_rt_shard_open(0, &hooks) || g_start_thread_calls.load() != starts) return false;
+  for (unsigned width : {1, 2, 4}) {
+    auto *rt = idris_rt_shard_open(width, &hooks);
+    if (!rt) return false;
+    uint64_t expected = 0;
+    for (int rows : {0, 1, 3, 10}) for (int span : {1, 2, 7}) {
+      Probe p{.rows = rows, .span = span};
+      void *args[] = {&p};
+      if (idris_rt_shard_prepare_rows(&p.plan, rows, 0, mark) ||
+          !idris_rt_shard_prepare_rows(&p.plan, rows, span, mark)) return false;
+      if (rows && idris_rt_shard_run_rows(rt, &p.plan, nullptr)) return false;
+      if (rows) idris_rt_shard_dispatch(rt, [](IdrisRtShard *s, void *ctx) {
+        if (idris_rt_shard_run_rows(s->rt, &static_cast<Probe *>(ctx)->plan, &ctx)) std::abort();
+      }, &p);
+      for (int i = 0; i < 9; ++i)
+        if (!idris_rt_shard_run_rows(rt, &p.plan, args)) return false;
+      if (rows) expected += 10;
+      for (int i = 0; i < rows; ++i) if (p.hits[i] != 9) return false;
+    }
+    IdrisRtShardStats stats{};
+    idris_rt_shard_shutdown_with_stats(rt, nullptr, nullptr, &stats);
+    if (stats.dispatches != expected) return false;
+  }
+  return true;
+}
 
+bool testBarrierAndConcurrentRuntimes() noexcept {
+  IdrisRtShardHooks hooks = makeHooks();
   IdrisRtShardRuntime *rt = idris_rt_shard_open(kStressShards, &hooks);
   if (rt == nullptr) return false;
   BarrierCtx bctx{};
@@ -1395,8 +1429,8 @@ bool timerProgress() {
 }
 
 int runAllSuites() noexcept {
-  if (idris_rt_shard_default_count() == 0) {
-    std::fprintf(stderr, "FAIL: idris_rt_shard_default_count returned 0\n");
+  if (!idris_rt_shard_physical_count() || !testRowGrant()) {
+    std::fprintf(stderr, "FAIL: shard-explicit-row-grant\n");
     return 1;
   }
 
