@@ -8,7 +8,6 @@ import public Concurrent.Gate
 %default total
 
 ||| Logical homes in one scope. Grants zero physical workers.
-||| A number cannot be used as a Shard.
 export
 data Domain : (0 domain : Type) -> (0 n : Nat) -> Type where
   Logical : (n : Nat) -> Domain domain n
@@ -36,7 +35,7 @@ width : Domain domain n -> Nat
 width (Logical n) = n
 
 ||| Root-admitted physical worker capability of nonzero width `S extra`.
-||| Constructor is private: neither logical domains nor library code can forge workers.
+||| Private constructor: neither logical domains nor library code can forge workers.
 export
 data PhysicalDomain : (0 root : Type) -> (0 w : Nat) -> Type where
   Admitted : (extra : Nat) -> PhysicalDomain root (S extra)
@@ -49,7 +48,7 @@ export
 0 nonzeroPhysical : PhysicalDomain root Z -> Void
 nonzeroPhysical (Admitted _) impossible
 
-||| Physical home strictly below the admitted width (`home < w`).
+||| Physical home strictly below the admitted width (`home < w`), bound to `root`.
 export
 data PhysicalHome : (0 root : Type) -> (0 w, home : Nat) -> Type where
   AtHome : (i : Fin w) -> PhysicalHome root w (finToNat i)
@@ -67,3 +66,22 @@ checkPhysicalHome (Admitted extra) h =
 export
 physicalOrdinal : PhysicalHome root w home -> Fin w
 physicalOrdinal (AtHome i) = i
+
+public export
+data PhysicalRefusal = MissingCompilerLink | WidthRefused | DuplicateRoot | BusyDomain | AttachFailed
+
+||| Rank-scoped physical root requiring exact nonzero width (`S extra`).
+||| Stops at a refusal with zero kernel work when the typed compiler link is absent.
+export
+withPhysicalDomain :
+  (extra : Nat) ->
+  (use : (0 root : Type) -> PhysicalDomain root (S extra) ->
+         (1 gate : Gate root Open Z []) -> Settled root a) ->
+  IO (Either PhysicalRefusal a)
+withPhysicalDomain _ _ = pure (Left MissingCompilerLink)
+
+||| Same-domain physical home dispatch; cross-domain homes are rejected by `root`.
+export
+atPhysicalHome : PhysicalDomain root w -> PhysicalHome root w home ->
+                 (a -> b) -> a -> Either PhysicalRefusal b
+atPhysicalHome _ _ _ _ = Left MissingCompilerLink

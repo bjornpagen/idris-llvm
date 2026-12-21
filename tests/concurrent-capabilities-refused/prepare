@@ -17,6 +17,16 @@ case "$1" in
   forge-grant) set -- 'Concurrent.Shard.Admitted is private' 'PhysicalDomain () 4' 'bad = Admitted 3' ;;
   removed-mapchunks) set -- 'Undefined name mapChunks' 'List Nat' 'bad = mapChunks 255 S [1, 2, 3]' ;;
   removed-sharded-at) set -- 'Undefined name Concurrent.Sharded.at' Bits64 'bad = Concurrent.Sharded.at 0 (+ 1) 10' ;;
+  cross-domain-home) set -- 'Mismatch between: r2 and r1' \
+    '{0 r1, r2 : Type} -> PhysicalDomain r1 2 -> PhysicalHome r2 2 0 -> Either PhysicalRefusal Nat' \
+    'bad d h = atPhysicalHome d h S 0' ;;
+  escape-physical-domain) set -- 'Mismatch between' \
+    'IO (Either PhysicalRefusal (PhysicalDomain () 2))' \
+    'bad = withPhysicalDomain 1 (\_, d, g => settle (close g) d)' ;;
+  forge-process-budget) set -- 'Concurrent.Process.AdmittedBudget is private' 'ProcessBudget' \
+    'bad = AdmittedBudget 3' ;;
+  removed-discover-grant) set -- 'Undefined name discoverGrant' 'IO (Either String ProcessBudget)' \
+    'bad = discoverGrant' ;;
   *) echo "unknown variant: $1" >&2; exit 2 ;;
 esac
 cat <<IDR
@@ -24,6 +34,7 @@ cat <<IDR
 -- message: $1
 module Main
 import Concurrent.Parallel
+import Concurrent.Process
 import Concurrent.Sharded
 import Data.Fin
 %default total

@@ -5,3 +5,7 @@ fake-namespace
 forge-grant
 removed-mapchunks
 removed-sharded-at
+cross-domain-home
+escape-physical-domain
+forge-process-budget
+removed-discover-grant

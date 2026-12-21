@@ -145,14 +145,7 @@ discoverToolchain = do
   rtDir <- discoverRuntimeDir root
   let gmp = root ++ "/.toolchain/sysroot/usr/lib/libgmp.a"
   hasGmp <- exists gmp
-  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing) (PrimaryPlus 0))
-
--- Verifying a provider needs the chosen runtime, never a link grant.
-withGrant : Bool -> ToolchainPaths -> IO ToolchainPaths
-withGrant False tc = pure tc
-withGrant True tc = do
-  grant <- discoverGrant >>= either failExit pure
-  pure ({ grant := grant } tc)
+  pure (MkToolchainPaths (root ++ "/.toolchain/llvm/bin") rtDir (if hasGmp then Just gmp else Nothing))
 
 -- Output sent to stdout must not borrow a filename beside the input. Two
 -- compilers can read the same module, including from a read-only directory.
@@ -194,13 +187,13 @@ runQuery QueryTargetTriple SpecHost = do
   tp <- resolveRuntimeTarget tc SpecHost
   putStrLn (targetTriple tp.targetId)
 runQuery QueryTargetTriple (SpecConcrete tid) = putStrLn (targetTriple tid)
-runQuery QueryLinkFlags spec = do
+runQuery (QueryLinkFlags request) spec = do
   tc <- discoverToolchain
   tp <- resolveRuntimeTarget tc spec
   let isWasm = hwBackend tp.hw == BackendWasm64
-  tc <- withGrant (not isWasm) tc
+  flags <- either failExit pure (linkFlagsForTarget tp request)
   let gmpSuf = if isWasm then "" else maybe "" (\g => " " ++ g) tc.gmpArchive
-  putStrLn (linkFlagsForTarget tp tc.grant ++ gmpSuf)
+  putStrLn (flags ++ gmpSuf)
 
 trimTrailingSlashes : String -> String
 trimTrailingSlashes s =
@@ -332,17 +325,23 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned 
     _ => do
       let isWasm = hwBackend tp.hw == BackendWasm64
           isPtx  = hwBackend tp.hw == BackendPTX
-      tc <- maybe discoverToolchain (pure . (.tools)) bindings >>= withGrant (cli.emit == EmitExe && not isWasm)
+      budget <- if cli.emit == EmitExe && hwBackend tp.hw == BackendCpu
+                   then admitProcessBudget cli.toolProcesses >>= either failExit (pure . Just)
+                   else pure Nothing
+      count <- either failExit pure (resolveCguCount budget cli.cguPolicy (length mod.fns))
+      tc <- maybe discoverToolchain (pure . (.tools)) bindings
       let wantStdout  = (cli.emit == EmitLlvm || cli.emit == EmitAsm)
                         && (cli.outputPath == "" || cli.outputPath == "-")
           progName    = if wantStdout then "a.out" else basenameOfPath cli.outputPath
           emitOpts    = MkLlvmEmitOptions tp cli.checkedRuntime cli.optimize
                           isPtx cli.debugInfo progName imports prof
-          forceSingle = cli.emit /= EmitExe || isPtx || isWasm
       plan <- tracePure tracer "llvm.partition_shards" "llvm"
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)
-                          (releaseGroups layouts emitOpts) tc.grant cli.cguPolicy forceSingle)
+                          (releaseGroups layouts emitOpts) count)
+      case cli.cguPolicy of
+        ExactUnits n => when (length (codeUnits plan) /= n) $ failExit "cannot produce requested nonempty CGUs"
+        WithinBudget => pure ()
       shards <- case product of
         LibraryImage contract => do
           when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
@@ -361,14 +360,14 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned 
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
-                                cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc False packages reactor
+                                cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc budget False packages reactor
           Right res <- runLlvmPipeline (emissionModule planned) plan shards drvOpts
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cpus=" ++ show (processors tc.grant) ++ " cgu=" ++ show (length (codeUnits plan))
+                     ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show (length (codeUnits plan))
                      ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut

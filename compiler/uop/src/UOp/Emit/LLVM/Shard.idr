@@ -26,47 +26,15 @@ import UOp.Types
 
 -- 1. Closed CGU Policy and Shard Role ADTs (illegal states unrepresentable)
 
-||| Codegen-unit sharding policy parsed once at the CLI boundary.
-||| Eliminates the ambiguous `0 = auto` sentinel downstream.
+||| A requested partition count never grants authority to run a tool.
 public export
-data CguPolicy
-  = CguAuto
-  | CguFixed Nat
+data CguPolicy = WithinBudget | ExactUnits Nat
 
-public export
-Eq CguPolicy where
-  CguAuto    == CguAuto    = True
-  CguFixed a == CguFixed b = a == b
-  _          == _          = False
-
-public export
-Show CguPolicy where
-  show CguAuto      = "auto"
-  show (CguFixed n) = show n
-
-parseDecNatLocal : String -> Maybe Nat
-parseDecNatLocal s =
-  case unpack (trim s) of
-    [] => Nothing
-    cs => go 0 cs
-  where
-    go : Nat -> List Char -> Maybe Nat
-    go acc [] = Just acc
-    go acc (c :: rest) =
-      if c >= '0' && c <= '9'
-        then go (acc * 10 + cast (ord c - ord '0')) rest
-        else Nothing
-
-||| Parse `--cgu` argument: `"auto"` or `"0"` -> `CguAuto`; positive integer -> `CguFixed n`.
-public export
+export
 parseCguPolicy : String -> Either String CguPolicy
-parseCguPolicy raw =
-  let t = trim raw
-  in if t == "auto" || t == "0" then Right CguAuto
-     else case parseDecNatLocal t of
-       Just n => if n >= 1 then Right (CguFixed n)
-                 else Left ("invalid --cgu value: " ++ raw)
-       Nothing => Left ("invalid --cgu value: " ++ raw ++ " (expected auto, 0, or positive integer)")
+parseCguPolicy raw = case parseProcessRequest raw of
+  Right n => Right (ExactUnits (requestedProcesses n))
+  Left _ => Left ("invalid --cgu value: " ++ raw ++ " (expected positive integer)")
 
 ||| Disjoint shard emission role: prevents contradictory `(isMulti=False, isRoot=False)` states.
 public export
@@ -88,24 +56,15 @@ Show ShardRole where
   show ShardMultiRoot = "root"
   show ShardMultiLeaf = "leaf"
 
--- 2. Codegen unit count
-
-||| Keep small modules in a single CGU so `musttail` and cross-function calls
-||| inline cleanly without cross-CGU barriers. Large modules still fan out up
-||| to the available processor grant.
-public export
-autoCguCount : CpuGrant -> Nat -> Nat
-autoCguCount grant fnCount =
-  if fnCount < 160 then 1
-  else min (processors grant) (max 2 (divNatNZ fnCount 128 ItIsSucc))
-
-||| Resolve requested `CguPolicy` against module function count (`>= 1`).
-public export
-resolveCguCount : CpuGrant -> CguPolicy -> Nat -> Nat
-resolveCguCount _ _              Z       = 1
-resolveCguCount g CguAuto        fnCount = autoCguCount g fnCount
-resolveCguCount _ (CguFixed req) fnCount =
-  if req <= 1 then 1 else min req fnCount
+||| Single-artifact jobs have no executor. A fixed partition is exact.
+export
+resolveCguCount : Maybe ProcessBudget -> CguPolicy -> Nat -> Either String Nat
+resolveCguCount budget policy functions =
+  let limit = min (maybe 1 budgetProcesses budget) (max 1 functions)
+  in case policy of
+       WithinBudget => Right limit
+       ExactUnits n => if n > 0 && n <= limit then Right n
+                       else Left ("--cgu exceeds available partitions: " ++ show limit)
 
 -- 3. Shard Plan & Total O(N log N) Bottom-Up Merge Sort
 
@@ -353,11 +312,10 @@ singleUnit uir helpers = MkCguShard 0 ShardSingle (zipFnIdx 0 uir.fns) helpers [
 ||| is non-empty (except for an empty 0-function module, which yields 1 `ShardSingle`).
 public export
 partitionModuleWithProfile : ProfileHints -> (uir : UIRModule) -> (0 lays : LayoutTable) -> List ReleaseGroup ->
-                             CpuGrant -> CguPolicy -> Bool -> ShardPlan uir lays
-partitionModuleWithProfile prof uir lays helpers grant policy forceSingle with (length uir.fns) proof count
+                             Nat -> ShardPlan uir lays
+partitionModuleWithProfile prof uir lays helpers reqK with (length uir.fns) proof count
  _ | nFns =
-  let reqK = if forceSingle then 1 else resolveCguCount grant policy nFns
-  in if reqK <= 1
+  if reqK <= 1
        then Partition [singleUnit uir helpers]
        else
          runST (\s => do

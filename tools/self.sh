@@ -109,7 +109,7 @@ compile() {
   name=$1
   main=$2
   shift 2
-  phase "$name" "$prev/idris-llvm" --stats --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" \
+  phase "$name" "$prev/idris-llvm" --tool-processes=1 --stats --source-dir "$PWD" --prefix "$IDRIS2_PREFIX" \
     "$@" --save-request="$out/$name.uirm" "$PWD/$main" -o "$out/$name"
 }
 

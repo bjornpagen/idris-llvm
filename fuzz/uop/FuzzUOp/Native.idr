@@ -154,9 +154,9 @@ checkNativeCaseIO binPath workDir idx mutateCgu4 nc = do
           Right () <- writeBytes uirmPath uirmBytes
             | Left wErr => pure (Left wErr)
           -- 3. Sides 2, 3, 4: Compile & execute 3 native ARM64 checked binaries!
-          r1 <- compileAndRunVariant binPath uirmPath caseDir "cgu1"  ["--checked", "--cgu=1"]
-          r4 <- compileAndRunVariant binPath uirmPath caseDir "cgu4"  ["--checked", "--cgu=4"]
-          r0 <- compileAndRunVariant binPath uirmPath caseDir "noopt" ["--checked", "--no-opt"]
+          r1 <- compileAndRunVariant binPath uirmPath caseDir "cgu1"  ["--tool-processes=1", "--checked", "--cgu=1"]
+          r4 <- compileAndRunVariant binPath uirmPath caseDir "cgu4"  ["--tool-processes=4", "--checked", "--cgu=4"]
+          r0 <- compileAndRunVariant binPath uirmPath caseDir "noopt" ["--tool-processes=1", "--checked", "--no-opt"]
           ignore (system ("rm -rf " ++ escapeArg caseDir))
           case (r1, r4, r0) of
             (Left e, _, _) => pure (Left e)

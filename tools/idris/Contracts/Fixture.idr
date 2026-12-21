@@ -94,7 +94,7 @@ execute tools budget dir tmp main = do
   Right expected <- discover dir main | Left msg => pure (Failed msg)
   packages <- words <$> optional (dir ++ "/packages")
   Right libraries <- libraries budget tools dir tmp | Left e => pure e
-  let args = [tools.compiler, main, "-o", tmp ++ "/prog"] ++ tools.flags ++
+  let args = [tools.compiler, "--tool-processes=1", main, "-o", tmp ++ "/prog"] ++ tools.flags ++
              concatMap (\p => ["-p", p]) packages ++ libraries
   Right compiled <- command budget "compiler" tmp args | Left e => pure e
   complete budget tmp expected compiled

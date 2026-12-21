@@ -58,7 +58,7 @@ compiler root cid = do
       dir <- environment snapshot
       let driver = release dir ++ [dir ++ "/stage3/idris-llvm"]
       cpu <- query (driver ++ ["--print-cpu-flags"])
-      link <- query (driver ++ ["--print-link-flags"])
+      link <- query (driver ++ ["--tool-processes=1","--print-link-flags"])
       -- The driver appends an absolute GMP archive path after all switches.
       -- The only C client requiring it is pidigits.
       pure (Clang clang (["-O3"] ++ words cpu ++ ["-ffp-contract=off"])
@@ -79,7 +79,7 @@ compiler root cid = do
 
 chezFlags, emitFlags : List String
 chezFlags = ["--quiet","--no-color","--cg","chez"]
-emitFlags = ["--no-lto-cache"]
+emitFlags = ["--tool-processes=1","--no-lto-cache"]
 
 gmp : String -> Compiler -> List String
 gmp base (Clang _ _ _) = ["-I",base ++ "/include",base ++ "/lib/libgmp.a"]

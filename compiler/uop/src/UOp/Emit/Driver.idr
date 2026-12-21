@@ -111,12 +111,15 @@ executableLayoutArgs tp =
 
 ||| Default link flags across all CPU targets: single-pass ThinLTO O3 + lld everywhere (never mold).
 public export
-linkFlagsForTarget : TargetProfile -> CpuGrant -> String
-linkFlagsForTarget tp grant =
-  "--target=" ++ targetTriple tp.targetId ++ case hwBackend tp.hw of
-    BackendWasm64 => " -nostdlib -Wl,--no-entry -Wl,--export-memory"
-    _ => " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--threads=" ++ show (processors grant) ++ " "
-         ++ joinBy " " (executableLayoutArgs tp)
+linkFlagsForTarget : TargetProfile -> Maybe ProcessRequest -> Either String String
+linkFlagsForTarget tp request =
+  let triple = "--target=" ++ targetTriple tp.targetId in
+  case (hwBackend tp.hw, request) of
+    (BackendWasm64, Nothing) => Right (triple ++ " -nostdlib -Wl,--no-entry -Wl,--export-memory")
+    (BackendCpu, Just n) => Right (triple ++ " -flto=thin -fuse-ld=lld -Wl,--lto-O3 -Wl,--lto-CGO3 -Wl,--threads="
+                               ++ show (requestedProcesses n) ++ " " ++ joinBy " " (executableLayoutArgs tp))
+    (BackendCpu, Nothing) => Left "native link flags require --tool-processes=N"
+    _ => Left "unsupported link flags for this target or process request"
 
 public export
 describeTargetProfile : TargetProfile -> String
@@ -191,15 +194,7 @@ parseEmitKind "ptx"   = Just EmitPtx
 parseEmitKind _       = Nothing
 
 public export
-data QueryKind = QueryHelp | QueryCpuFlags | QueryTargetTriple | QueryLinkFlags
-
-public export
-Eq QueryKind where
-  QueryHelp         == QueryHelp         = True
-  QueryCpuFlags     == QueryCpuFlags     = True
-  QueryTargetTriple == QueryTargetTriple = True
-  QueryLinkFlags    == QueryLinkFlags    = True
-  _                 == _                 = False
+data QueryKind = QueryHelp | QueryCpuFlags | QueryTargetTriple | QueryLinkFlags (Maybe ProcessRequest)
 
 ||| ThinLTO incremental disk cache policy parsed once at the CLI boundary.
 ||| Eliminates sentinel empty strings and contradictory flag combinations.
@@ -224,6 +219,7 @@ record CompileCli where
   targetSpec     : TargetSpec
   emit           : EmitKind
   cguPolicy      : CguPolicy
+  toolProcesses  : Maybe ProcessRequest
   checkedRuntime : Bool
   showStats      : Bool
   dumpLayout     : Bool
@@ -271,30 +267,17 @@ record RawCli where
   constructor MkRawCli
   query          : Maybe QueryKind
   inputPath      : Maybe String
-  outputPath     : String
-  targetSpec     : TargetSpec
   output         : OutputSelection
   saveRequest    : Maybe String
   selection      : Maybe Selection
   source         : SourceOptions
-  cguPolicy      : CguPolicy
-  checkedRuntime : Bool
-  showStats      : Bool
-  dumpLayout     : Bool
-  optNotes       : OptNotesTarget
-  profilePath    : Maybe String
-  optimize       : Bool
-  enableLto      : Bool
-  ltoCache       : LtoCachePolicy
-  debugInfo      : Bool
-  timeTrace      : Maybe String
-  rustPackages   : List String
-  hostPackages   : List String
+  config         : CompileCli
 
 emptyRawCli : RawCli
-emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
+emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] [] False False False False)
-  CguAuto False False False OptNotesNone Nothing True True LtoCacheDefault False Nothing [] []
+  (MkCompileCli "" "" SpecHost EmitExe WithinBudget Nothing False False False
+                OptNotesNone Nothing True True LtoCacheDefault False Nothing [] [])
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -321,7 +304,8 @@ usageText =
   ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m1..m6|ptx-sm86|ptx-sm100a|ptx-sm120a|tpu-v6e|tpu-v7|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
-  ++ "  --cgu=<auto|N>                Codegen unit shards (default: auto; 0=auto, 1=single)\n"
+  ++ "  --tool-processes=N            Positive tool budget for native links and link flags\n"
+  ++ "  --cgu=N                       Exact nonempty codegen units within the budget\n"
   ++ "  -o <path>                     Output file path\n"
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
@@ -349,10 +333,10 @@ parseCli args = go args emptyRawCli
     delivery : RawCli -> Either String Delivery
     delivery r = case (r.output, r.saveRequest) of
       (RequestFile, Just _) => Left "--save-request and --emit=request are mutually exclusive"
-      (RequestFile, Nothing) => if r.outputPath == "" || r.outputPath == "-"
+      (RequestFile, Nothing) => if r.config.outputPath == "" || r.config.outputPath == "-"
                                   then Left "--emit=request requires -o <path>"
                                   else Right RequestOnly
-      (_, Just path) => if path == r.outputPath || trim path == "" || path == "-"
+      (_, Just path) => if path == r.config.outputPath || trim path == "" || path == "-"
                             then Left "--save-request requires a distinct file path"
                             else Right (GenerateCode (Just path))
       _ => Right (GenerateCode Nothing)
@@ -364,7 +348,7 @@ parseCli args = go args emptyRawCli
 
     finishInput : RawCli -> String -> Either String CliAction
     finishInput r inp =
-      let bk = targetBackend (resolveHost r.targetSpec)
+      let bk = targetBackend (resolveHost r.config.targetSpec)
           em = case r.output of
                  OutputKind kind => kind
                  _ => case bk of
@@ -373,14 +357,18 @@ parseCli args = go args emptyRawCli
                         BackendCpu    => EmitExe
                         BackendWasm64 => EmitExe
                         BackendTPU    => EmitExe
-          cli = MkCompileCli inp r.outputPath r.targetSpec em r.cguPolicy
-                    r.checkedRuntime r.showStats r.dumpLayout r.optNotes r.profilePath
-                    r.optimize r.enableLto r.ltoCache r.debugInfo r.timeTrace r.rustPackages r.hostPackages
-          inspect = \cmd => case (r.output, r.saveRequest, r.outputPath) of
+          cli = {inputPath := inp, emit := em} r.config
+          noLink = case (r.selection, r.output) of
+                     (Just SelectCheck, _) => True
+                     (Just SelectInterface, _) => True
+                     (_, RequestFile) => True
+                     _ => bk /= BackendCpu || em /= EmitExe
+          inspect = \cmd => case (r.output, r.saveRequest, r.config.outputPath) of
                   (ByTarget, Nothing, "") => Right (ActSource r.source cmd cli)
                   _ => Left "checking and interface queries do not write output files"
-      in case r.selection of
-          Just (SelectPkg cmd _) => case (r.output, r.saveRequest, r.outputPath) of
+      in if noLink && isJust cli.toolProcesses then Left "--tool-processes requires a native link"
+         else case r.selection of
+          Just (SelectPkg cmd _) => case (r.output, r.saveRequest, r.config.outputPath) of
             (ByTarget, Nothing, "") =>
               if em == EmitExe && bk == BackendCpu
                 then Right (ActPackage r.source cmd cli)
@@ -394,11 +382,16 @@ parseCli args = go args emptyRawCli
                        else case (r.output, r.saveRequest) of
                               (RequestFile, _) => Left "--emit=request expects an Idris source"
                               (_, Just _) => Left "--save-request expects an Idris source"
-                              _ => Right (ActReplay cli)
+                              _ => case r.source of
+                                MkSourceOptions Nothing Nothing [] [] [] False False False False =>
+                                  Right (ActReplay cli)
+                                _ => Left "saved requests cannot validate source, package or rewrite options"
 
     finish : RawCli -> Either String CliAction
     finish r = case (r.query, r.inputPath, r.selection) of
-      (Just q, _, _) => Right (ActQuery q r.targetSpec)
+      (Just (QueryLinkFlags _), _, _) => Right (ActQuery (QueryLinkFlags r.config.toolProcesses) r.config.targetSpec)
+      (Just q, _, _) => if isJust r.config.toolProcesses then Left "--tool-processes requires a native link"
+                       else Right (ActQuery q r.config.targetSpec)
       (_, Nothing, Just (SelectPkg _ path)) => finishInput r path
       (_, Just _, Just (SelectPkg _ _)) => Left "a package action takes only a package file"
       (_, Nothing, _) => Left "expected an Idris source or a binary request (try --help)"
@@ -425,10 +418,37 @@ parseCli args = go args emptyRawCli
     setOptFilter pat (OptNotesStderr _) = OptNotesStderr (Just pat)
     setOptFilter pat (OptNotesFile p _) = OptNotesFile p (Just pat)
 
+    acceptsValue : String -> Bool
+    acceptsValue k = elem k (the (List String) ["--target", "--emit", "--cgu", "--lto-cache", "--save-request",
+                             "--time-trace", "--opt-notes-filter", "--profile", "--rewrite-rule"])
+
+    option : String -> String -> String -> RawCli -> Either String RawCli
+    option k v whereArg r =
+      let path = if trim v == "" then Left ("empty path " ++ whereArg) else Right v
+      in case k of
+        "--tool-processes" => case r.config.toolProcesses of
+          Just _ => Left "duplicate --tool-processes"
+          Nothing => do n <- parseProcessRequest v
+                        pure ({config->toolProcesses := Just n} r)
+        "--target" => case parseTargetSpec v of
+          Just t => Right ({ config->targetSpec := t } r)
+          Nothing => Left ("unknown target: " ++ v)
+        "--emit" => setOutput v r
+        "--cgu" => parseCguPolicy v >>= \c => Right ({ config->cguPolicy := c } r)
+        "--lto-cache" => path >>= \d => Right ({ config->ltoCache := LtoCacheDir d } r)
+        "--save-request" => Right ({ saveRequest := Just v } r)
+        "--time-trace" => path >>= \d => Right ({ config->timeTrace := Just d } r)
+        "--opt-notes" => path >>= \d => Right ({ config->optNotes := OptNotesFile d (optFilter r.config.optNotes) } r)
+        "--opt-notes-filter" => Right ({ config->optNotes := setOptFilter v r.config.optNotes } r)
+        "--profile" => path >>= \d => Right ({ config->profilePath := Just d } r)
+        "--rewrite-rule" => if trim v == "" then Left ("empty name " ++ whereArg)
+                            else Right ({ source->rewriteRules $= (++ [trim v]) } r)
+        _ => Left ("unknown option: " ++ k ++ "=" ++ v)
+
     go : List String -> RawCli -> Either String CliAction
     go [] r = finish r
-    go ("--help" :: _) r = Right (ActQuery QueryHelp r.targetSpec)
-    go ("-h" :: _) r     = Right (ActQuery QueryHelp r.targetSpec)
+    go ("--help" :: _) r = Right (ActQuery QueryHelp r.config.targetSpec)
+    go ("-h" :: _) r     = Right (ActQuery QueryHelp r.config.targetSpec)
     go ("--interface" :: rest) r          = select SelectInterface r >>= go rest
     go ("--check" :: rest) r              = select SelectCheck r >>= go rest
     go ("-c" :: rest) r                   = select SelectCheck r >>= go rest
@@ -444,106 +464,37 @@ parseCli args = go args emptyRawCli
     go ("--no-prelude" :: rest) r         = go rest ({ source->noPrelude := True } r)
     go ("--dump-uir" :: rest) r           = go rest ({ source->dumpUir := True } r)
     go ("--trace" :: rest) r              = go rest ({ source->traceLower := True } r)
-    go ("--rewrite-rule" :: nm :: rest) r = if trim nm == ""
-                                              then Left "empty name after --rewrite-rule"
-                                              else go rest ({ source->rewriteRules $= (++ [trim nm]) } r)
-    go ("--rewrite-rule" :: []) _         = Left "missing rule name after --rewrite-rule"
-    go ("--save-request" :: p :: rest) r  = go rest ({ saveRequest := Just p } r)
     go ("--print-cpu-flags" :: rest) r     = go rest ({ query := Just QueryCpuFlags } r)
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
-    go ("--print-link-flags" :: rest) r    = go rest ({ query := Just QueryLinkFlags } r)
-    go ("--checked" :: rest) r             = go rest ({ checkedRuntime := True } r)
-    go ("--rust-package" :: d :: rest) r   = go rest ({ rustPackages $= (++ [d]) } r)
-    go ("--host-package" :: d :: rest) r   = go rest ({ hostPackages $= (++ [d]) } r)
-    go ("--stats" :: rest) r               = go rest ({ showStats := True } r)
-    go ("--debug" :: rest) r               = go rest ({ debugInfo := True } r)
-    go ("-g" :: rest) r                    = go rest ({ debugInfo := True } r)
-    go ("--time-trace" :: p :: rest) r     = if trim p == ""
-                                               then Left "empty path after --time-trace"
-                                               else go rest ({ timeTrace := Just p } r)
-    go ("--time-trace" :: []) _            = Left "missing argument after --time-trace"
-    go ("--dump-layout" :: rest) r         = go rest ({ dumpLayout := True } r)
-    go ("--opt-notes" :: rest) r           = go rest ({ optNotes := OptNotesStderr (optFilter r.optNotes) } r)
-    go ("--opt-notes-filter" :: p :: rest) r = go rest ({ optNotes := setOptFilter p r.optNotes } r)
-    go ("--opt-notes-filter" :: []) _      = Left "missing argument after --opt-notes-filter"
-    go ("--profile" :: p :: rest) r        = if trim p == ""
-                                               then Left "empty path after --profile"
-                                               else go rest ({ profilePath := Just p } r)
-    go ("--profile" :: []) _               = Left "missing argument after --profile"
-    go ("--no-opt" :: rest) r              = go rest ({ optimize := False } r)
-    go ("--no-lto" :: rest) r              = go rest ({ enableLto := False } r)
-    go ("--no-lto-cache" :: rest) r        = go rest ({ ltoCache := LtoCacheDisabled } r)
-    go ("--lto-cache" :: d :: rest) r      = if trim d == ""
-                                               then Left "empty path after --lto-cache"
-                                               else go rest ({ ltoCache := LtoCacheDir d } r)
-    go ("--lto-cache" :: []) _             = Left "missing argument after --lto-cache"
+    go ("--print-link-flags" :: rest) r    = go rest ({ query := Just (QueryLinkFlags Nothing) } r)
+    go ("--checked" :: rest) r             = go rest ({ config->checkedRuntime := True } r)
+    go ("--rust-package" :: d :: rest) r   = go rest ({ config->rustPackages $= (++ [d]) } r)
+    go ("--host-package" :: d :: rest) r   = go rest ({ config->hostPackages $= (++ [d]) } r)
+    go ("--stats" :: rest) r               = go rest ({ config->showStats := True } r)
+    go ("--debug" :: rest) r               = go rest ({ config->debugInfo := True } r)
+    go ("-g" :: rest) r                    = go rest ({ config->debugInfo := True } r)
+    go ("--dump-layout" :: rest) r         = go rest ({ config->dumpLayout := True } r)
+    go ("--opt-notes" :: rest) r           = go rest ({ config->optNotes := OptNotesStderr (optFilter r.config.optNotes) } r)
+    go ("--no-opt" :: rest) r              = go rest ({ config->optimize := False } r)
+    go ("--no-lto" :: rest) r              = go rest ({ config->enableLto := False } r)
+    go ("--no-lto-cache" :: rest) r        = go rest ({ config->ltoCache := LtoCacheDisabled } r)
     go ("--emit-llvm" :: rest) r           = setOutput "llvm" r >>= go rest
     go ("-emit-llvm" :: rest) r            = setOutput "llvm" r >>= go rest
     go ("--emit-ir" :: rest) r             = setOutput "llvm" r >>= go rest
-    go ("--cgu" :: c :: rest) r            = case parseCguPolicy c of
-                                               Right pol => go rest ({ cguPolicy := pol } r)
-                                               Left err  => Left err
-    go ("--cgu" :: []) _                   = Left "missing argument after --cgu"
-    go ("--target" :: t :: rest) r         = case parseTargetSpec t of
-                                               Just spec => go rest ({ targetSpec := spec } r)
-                                               Nothing   => Left ("unknown target: " ++ t)
-    go ("--target" :: []) _                = Left "missing argument after --target"
-    go ("--emit" :: e :: rest) r           = setOutput e r >>= go rest
-    go ("--emit" :: []) _                  = Left "missing argument after --emit"
-    go ("-o" :: p :: rest) r               = go rest ({ outputPath := p } r)
+    go ("-o" :: p :: rest) r               = go rest ({ config->outputPath := p } r)
     go ("-o" :: []) _                      = Left "missing argument after -o"
     go (arg :: rest) r =
-      case stripPrefixStr "--target=" arg of
-        Just t =>
-          case parseTargetSpec t of
-            Just spec => go rest ({ targetSpec := spec } r)
-            Nothing   => Left ("unknown target: " ++ t)
-        Nothing =>
-          case stripPrefixStr "--emit=" arg of
-            Just e => setOutput e r >>= go rest
-            Nothing =>
-              case stripPrefixStr "--cgu=" arg of
-                Just c =>
-                  case parseCguPolicy c of
-                    Right pol => go rest ({ cguPolicy := pol } r)
-                    Left err  => Left err
-                Nothing =>
-                  case stripPrefixStr "--lto-cache=" arg of
-                    Just d =>
-                      if trim d == ""
-                        then Left "empty path for --lto-cache="
-                        else go rest ({ ltoCache := LtoCacheDir d } r)
-                    Nothing =>
-                      case stripPrefixStr "--save-request=" arg of
-                        Just path => go rest ({ saveRequest := Just path } r)
-                        Nothing =>
-                          case stripPrefixStr "--time-trace=" arg of
-                            Just path =>
-                              if trim path == ""
-                                then Left "empty path for --time-trace="
-                                else go rest ({ timeTrace := Just path } r)
-                            Nothing =>
-                              case stripPrefixStr "--opt-notes=" arg of
-                                Just p => if trim p == ""
-                                            then Left "empty path for --opt-notes="
-                                            else go rest ({ optNotes := OptNotesFile p (optFilter r.optNotes) } r)
-                                Nothing =>
-                                  case stripPrefixStr "--opt-notes-filter=" arg of
-                                    Just pat => go rest ({ optNotes := setOptFilter pat r.optNotes } r)
-                                    Nothing =>
-                                      case stripPrefixStr "--profile=" arg of
-                                        Just p => if trim p == ""
-                                                    then Left "empty path for --profile="
-                                                    else go rest ({ profilePath := Just p } r)
-                                        Nothing =>
-                                          case stripPrefixStr "--rewrite-rule=" arg of
-                                            Just nm => if trim nm == ""
-                                                         then Left "empty name for --rewrite-rule="
-                                                         else go rest ({ source->rewriteRules $= (++ [trim nm]) } r)
-                                            Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-                                              else case r.inputPath of
-                                                     Nothing => go rest ({ inputPath := Just arg } r)
-                                                     Just _  => Left "multiple input files specified"
+      if acceptsValue arg then case rest of
+        v :: more => option arg v ("after " ++ arg) r >>= go more
+        [] => Left (if arg == "--rewrite-rule" then "missing rule name after --rewrite-rule"
+                    else "missing argument after " ++ arg)
+      else if isPrefixOf "-" arg then
+        case break (== '=') (unpack arg) of
+          (k, '=' :: cs) => option (pack k) (pack cs) ("for " ++ pack k ++ "=") r >>= go rest
+          _ => Left ("unknown option: " ++ arg)
+      else case r.inputPath of
+        Nothing => go rest ({ inputPath := Just arg } r)
+        Just _ => Left "multiple input files specified"
 
 -- 3. Pure Stack-Size Parsers & Compile-Time Acyclic Stack-Depth Verification
 
@@ -1288,7 +1239,6 @@ record ToolchainPaths where
   llvmDir    : String
   runtimeDir : String
   gmpArchive : Maybe String
-  grant : CpuGrant
 
 public export
 record RustStack where
@@ -1322,6 +1272,7 @@ record DriverOptions where
   programName    : String
   outputPath     : String
   toolchain      : ToolchainPaths
+  budget         : Maybe ProcessBudget
   keepTemps      : Bool
   imports        : List RustPackage
   reactor        : RustStack
@@ -1426,8 +1377,8 @@ linkInputs opts =
   in map (.archive) opts.imports ++ maybe [] pure (runtimeImport opts)
      ++ [opts.toolchain.runtimeDir ++ lib] ++ maybe [] (\g => if g == "" then [] else [g]) opts.toolchain.gmpArchive
 
-linkExeArgsWithLtoObj : DriverOptions -> Maybe String -> List String -> String -> List String
-linkExeArgsWithLtoObj opts ltoObjDir progInputs builtInput =
+linkExeArgsWithLtoObj : ProcessBudget -> DriverOptions -> Maybe String -> List String -> String -> List String
+linkExeArgsWithLtoObj budget opts ltoObjDir progInputs builtInput =
   let tc     = opts.toolchain
       tp     = opts.target
       ltoLvl = if opts.optimize then "3" else "0"
@@ -1447,7 +1398,7 @@ linkExeArgsWithLtoObj opts ltoObjDir progInputs builtInput =
      , "--target=" ++ targetTriple tp.targetId
      , "-Wno-override-module"
      , "-fuse-ld=lld"
-     , "-Wl,--threads=" ++ show (processors tc.grant)
+     , "-Wl,--threads=" ++ show (budgetProcesses budget)
      ]
      ++ ltoArg
      ++ tp.mitigationFlags
@@ -1457,12 +1408,6 @@ linkExeArgsWithLtoObj opts ltoObjDir progInputs builtInput =
      ++ linkInputs opts
      ++ executableLayoutArgs tp
      ++ ["-o", opts.outputPath]
-
-||| Stage 5: Link executable with single-pass parallel ThinLTO O3 + bounded
-||| incremental cache + lld everywhere (never mold).
-public export
-linkExeArgs : DriverOptions -> List String -> String -> List String
-linkExeArgs opts = linkExeArgsWithLtoObj opts Nothing
 
 -- 6. Stack-Report Sidecar Codecs & Unboxed 128-Bit Cache Fingerprinting
 
@@ -1614,8 +1559,8 @@ writeAllShards ((w, ir) :: rest) = do
     | Left err => pure (Left ("cannot write temporary IR " ++ w.rawLl ++ ": " ++ show err))
   writeAllShards rest
 
-runParallelJobs : DriverOptions -> List ParallelJob -> IO (Either String (List String))
-runParallelJobs opts = runJobs opts.toolchain.grant Nothing environment
+runParallelJobs : ProcessBudget -> DriverOptions -> List ParallelJob -> IO (Either String (List String))
+runParallelJobs budget opts = runJobs budget Nothing environment
   where
     environment : Fingerprints
     environment =
@@ -1841,6 +1786,7 @@ compileShards plan shards opts dir = do
     (BackendWasm64, _, [sh]) => compileWasm plan sh.llvmIr opts outPath baseTmp
     (BackendWasm64, _, _) => pure (Left "wasm64 expects one library module")
     (_, EmitExe, _ :: _) => do
+      Just budget <- pure opts.budget | Nothing => pure (Left "missing native tool budget")
       let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
           works       = map Builtin.fst workPairs
           builtLl     = baseTmp ++ ".built.ll"
@@ -1875,7 +1821,7 @@ compileShards plan shards opts dir = do
           let jobs = map (buildCguJob opts') works ++
                      [MkParallelJob "built.o" builtErr Nothing (Invoke object Together) []]
           Right keys <- traceIO opts.tracer "driver.opt_cgus" "driver"
-                          [("cgus", show (length works))] (runParallelJobs opts' jobs)
+                          [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
             | Left err => pure (Left err)
           Right cache <- traceIO opts.tracer "driver.lto_cache" "driver" []
                            (prepareLinkCache opts' dir works keys)
@@ -1888,7 +1834,7 @@ compileShards plan shards opts dir = do
           relinkPaths <- case cache of
             Just _  => pure (Just dir)
             Nothing => let d = dir ++ "/lto_relink" in do ignore (createDir d); pure (Just d)
-          let link = linkExeArgsWithLtoObj ({ ltoCacheDir := relinkPaths } opts') ltoObjDir cguOuts builtObj
+          let link = linkExeArgsWithLtoObj budget ({ ltoCacheDir := relinkPaths } opts') ltoObjDir cguOuts builtObj
           Right _ <- (if bounds before == bounds initial then pure (Right "") else update before)
             | Left err => pure (Left err)
           Right log <- traceIO opts.tracer "driver.thinlto_link" "driver"
@@ -1918,7 +1864,7 @@ compileShards plan shards opts dir = do
         else do
           let jobs = map (buildCguJob opts') works
           Right [] <- traceIO opts.tracer "driver.compile_cgus" "driver"
-                        [("cgus", show (length works))] (runParallelJobs opts' jobs)
+                        [("cgus", show (length works))] (runParallelJobs budget opts' jobs)
             | Left err => pure (Left err)
             | Right _ => pure (Left "unexpected fingerprints for object jobs")
           Right frames <- collectCguStackFrames jobs
@@ -1930,7 +1876,7 @@ compileShards plan shards opts dir = do
           Right _ <- runStep "clang(built.o)" (emitObjArgs tc tp False builtLl builtObj)
             | Left err => pure (Left err)
           linkRes <- traceIO opts.tracer "driver.lld_link" "driver" []
-                       (runStep "clang(lld)" (linkExeArgs opts' cguOuts builtObj))
+                       (runStep "clang(lld)" (linkExeArgsWithLtoObj budget opts' Nothing cguOuts builtObj))
           case linkRes of
             Left err => pure (Left err)
             Right _ => do
