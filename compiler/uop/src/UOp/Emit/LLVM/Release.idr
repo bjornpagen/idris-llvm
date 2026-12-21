@@ -45,27 +45,25 @@ sumReleaseChildName sid = "__idris_release_children_sum_" ++ show sid
 -- only heap-backed sums start their own release step.
 mutual
   releaseTargetsFuel : Nat -> LayoutTable -> Ty -> List Nat
-  releaseTargetsFuel Z _ _ = []
-  releaseTargetsFuel (S k) lays ty = case ty of
-    TSum sid => case findSum sid lays of
-      Just si => case si.repr of
-        SLZeroWord                   => []
-        SLPureEnum _                 => []
-        SLScalarNiche _ _ _ _ _ _    => []
-        SLScalarEither _ _ _ _ _ _ _ => []
-        SLBitPacked _ _ _            => []
-        SLNullPtrOption _ _ _ pty    => releaseTargetsFuel k lays pty
-        SLInlineProd slots _      => fields k lays (map snd slots)
-        SLInlineOption _ _ slots _ => fields k lays (map snd slots)
-        SLInlineEither t0 _ t1 _ _ => releaseTargetsFuel k lays t0 ++ releaseTargetsFuel k lays t1
-        _                         => [sid]
-      Nothing => [sid]
-    TIORef t     => releaseTargetsFuel k lays t
-    TIOArray t   => releaseTargetsFuel k lays t
-    TArray _ t   => releaseTargetsFuel k lays t
-    TLArray _ t  => releaseTargetsFuel k lays t
-    TProd ts     => fields k lays ts
-    _            => []
+  releaseTargetsFuel k lays (TSum sid) = case findSum sid lays of
+    Just si => case si.repr of
+      SLZeroWord                   => []
+      SLPureEnum _                 => []
+      SLScalarNiche _ _ _ _ _ _    => []
+      SLScalarEither _ _ _ _ _ _ _ => []
+      SLBitPacked _ _ _            => []
+      SLNullPtrOption _ _ _ pty    => case k of Z => []; S k' => releaseTargetsFuel k' lays pty
+      SLInlineProd slots _         => case k of Z => []; S k' => fields k' lays (map snd slots)
+      SLInlineOption _ _ slots _   => case k of Z => []; S k' => fields k' lays (map snd slots)
+      SLInlineEither t0 _ t1 _ _   => case k of Z => []; S k' => releaseTargetsFuel k' lays t0 ++ releaseTargetsFuel k' lays t1
+      _                            => [sid]
+    Nothing => [sid]
+  releaseTargetsFuel k lays (TIORef t)    = releaseTargetsFuel k lays t
+  releaseTargetsFuel k lays (TIOArray t)  = releaseTargetsFuel k lays t
+  releaseTargetsFuel k lays (TArray _ t)  = releaseTargetsFuel k lays t
+  releaseTargetsFuel k lays (TLArray _ t) = releaseTargetsFuel k lays t
+  releaseTargetsFuel k lays (TProd ts)    = fields k lays ts
+  releaseTargetsFuel _ _    _             = []
 
   fields : Nat -> LayoutTable -> List Ty -> List Nat
   fields _ _ [] = []

@@ -295,13 +295,28 @@ pub(crate) unsafe extern "C" fn cells_held() -> u64 {
 // the cell's original size class just before its header and clears that
 // word on quarantine. The extra word never enters the size comparison.
 #[cfg(idris_rt_checked)]
+const CAF_WALKED: usize = 1 << (usize::BITS - 1);
+
+#[cfg(idris_rt_checked)]
 #[inline]
 pub(super) unsafe fn cell_class(cell: *mut u8) -> usize {
-    let size = unsafe { cell.cast::<usize>().sub(1).read() };
-    if size == 0 {
-        end::count_of_dead_cell();
-    }
+    let size = unsafe { cell.cast::<usize>().sub(1).read() } & !CAF_WALKED;
+    if size == 0 { end::count_of_dead_cell(); }
     size
+}
+
+#[cfg(idris_rt_checked)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn idris_rt_caf_enter(cell: *mut u8) -> bool {
+    unsafe {
+        if (*cell.cast::<super::Header>()).count == 0 { return true; }
+        let slot = cell.cast::<usize>().sub(1);
+        let word = slot.read();
+        if word == 0 { end::count_of_dead_cell(); }
+        if word & CAF_WALKED != 0 { return false; }
+        slot.write(word | CAF_WALKED);
+        true
+    }
 }
 
 // Single unified cold fallback for multi-shard allocations and empty bins so
@@ -340,7 +355,7 @@ pub(super) unsafe fn new_block(size: usize) -> *mut u8 {
     #[cfg(idris_rt_checked)]
     unsafe {
         let class = class_size(size);
-        if class < size || class == 0 {
+        if class < size || class == 0 || class & CAF_WALKED != 0 {
             end::oom();
         }
         let bytes = class

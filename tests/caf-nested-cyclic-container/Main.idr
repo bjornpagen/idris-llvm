@@ -19,6 +19,19 @@ powers = 1 :: Delay (map (* 2) powers)
 unforcedCaf : Stream Int
 unforcedCaf = 7 :: Delay (map (+ 1) unforcedCaf)
 
+data DTree = DLeaf Int (Lazy DTree) | DNode DTree DTree
+
+mkDag : Nat -> DTree -> DTree
+mkDag Z t = t
+mkDag (S k) t = let sub = mkDag k t in DNode sub sub
+
+cycDag : Lazy DTree
+cycDag = Delay (mkDag 30 (DLeaf 7 cycDag))
+
+leftmost : DTree -> Int
+leftmost (DLeaf x _) = x
+leftmost (DNode l _) = leftmost l
+
 cafList : Lazy (List (Stream Int))
 cafList = Delay [fibs, powers, fibs]
 
@@ -36,5 +49,5 @@ main : IO ()
 main = do
   n <- parseNat <$> getLine
   case (force cafList, force cafOpt) of
-    ([a, b, c], Just d) => printLn (atS n a, atS n b, atS n c, atS n d)
+    ([a, b, c], Just d) => printLn (atS n a, atS n b, atS n c, atS n d, leftmost (force cycDag))
     _ => putStrLn "bad"
