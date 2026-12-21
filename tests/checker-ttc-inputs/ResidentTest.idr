@@ -13,29 +13,36 @@
 |||   `coordConventionV1`
 ||| - Conservative `affected-modules` (complete vs incomplete graph expansion)
 ||| - Exclusive mutable owner enforcement (`ErrNotViewOwner`)
-||| - Reverse completion order fencing (`CovStaleFenced`)
+||| - Reverse completion order, stale `apply r2` before `r1`, and wrong-snapshot fencing (`CovStaleFenced`)
 ||| - Shared in-flight work with cancellable waiters (partial vs full cancel)
 ||| - Fair round-robin scheduling (`nextFairView`)
 ||| - Bounded capacity refusals + LRU eviction (`maxCachedModules = 1`) proving
 |||   eviction changes only latency, never snapshot/diagnostics/build keys
 ||| - Crash & replay (`exportReplayLog` -> fresh `ResidentService`)
+||| - In-place installed-prefix replacement (depth > 16, valid transitive TTCs, stale & unreadable refusal)
 ||| - Zero view/waiter/subscriber retention after closing all views (`release`)
 module Main
 
 import Core.Binary
 import Core.BuildKey
+import Core.Context
 import Core.Core
-import Core.FC
+import Idris.Package.Types
+import Core.Name.Namespace
 import Core.Options
-import Core.TT
+import Data.Buffer
 import Data.List
 import Data.SortedMap
 import Data.SortedSet
 import Data.String
+import Idris.REPL.Opts
 import Idris.Resident
 import Idris.Snapshot
+import Idris.Syntax
 import System
+import System.Directory
 import System.File
+import System.File.Buffer
 
 %default covering
 
@@ -44,9 +51,17 @@ require True  _   = pure ()
 require False msg = die ("FAIL(resident): " ++ msg)
 
 writeStr : String -> String -> IO ()
-writeStr p s = do
-  Right () <- writeFile p s | Left e => die (p ++ ": " ++ show e)
-  pure ()
+writeStr p s = writeFile p s >>= either (\e => die (p ++ ": " ++ show e)) pure
+
+copyFile : String -> String -> IO ()
+copyFile src dst = do
+  Right buf <- createBufferFromFile src | Left e => die ("read " ++ src ++ ": " ++ show e)
+  n <- rawSize buf
+  writeBufferToFile dst buf n >>= either (\(e, _) => die ("write " ++ dst ++ ": " ++ show e)) pure
+
+mkDirs : List String -> String -> IO String
+mkDirs [] cur = pure cur
+mkDirs (p :: ps) cur = let nxt = cur ++ "/" ++ p in ignore (createDir nxt) *> mkDirs ps nxt
 
 runCore : Core a -> IO a
 runCore act = coreRun act (\e => die ("Core error at " ++ show (getErrorLoc e))) pure
@@ -59,44 +74,63 @@ expectErr msg pred act = do
   Left e <- act | Right _ => die ("FAIL(resident): expected error (" ++ msg ++ ")")
   require (pred e) ("unexpected error (" ++ msg ++ "): " ++ show e)
 
-isNotOwner : ResidentError -> Bool
-isNotOwner (ErrNotViewOwner _ _) = True
-isNotOwner _                     = False
-
-isUnknownView : ResidentError -> Bool
-isUnknownView (ErrUnknownView _) = True
-isUnknownView _                  = False
-
 modSrc : String -> String -> String -> String
 modSrc m fn rhs = unlines ["module " ++ m, "import public Shared", "public export", fn ++ " : Nat", fn ++ " = " ++ rhs]
 
 mainSrc : Nat -> String
 mainSrc n = unlines ["module Main", "import ModA", "import ModB", "%unbound_implicits off",
-                     "proofAB : valA + valB = " ++ show n, "proofAB = Refl",
-                     "main : IO ()", "main = putStrLn \"ok\""]
+                     "proofAB : valA + valB = " ++ show n, "proofAB = Refl", "main : IO ()", "main = putStrLn \"ok\""]
+
+buildPkgTtc : String -> String -> IO String
+buildPkgTtc bdir seqDecl = do
+  ignore (createDir bdir)
+  writeStr (bdir ++ "/Seq.idr") (unlines ["module Seq", "public export", seqDecl])
+  writeStr (bdir ++ "/Obs.idr") (unlines ["module Obs", "import public Seq", "public export", "obsVal : V", "obsVal = A"])
+  runCore $ do
+    c <- newRef Ctxt !initDefs
+    s <- newRef Syn initSyntax
+    o <- newRef ROpts (Idris.REPL.Opts.defaultOpts NoneLvl)
+    setWorkingDir bdir
+    setBuildDir bdir
+    updateSession ({ noprelude := True })
+    mObs <- nsAsModuleIdent . nsOf . pure <$> intern "Obs"
+    ignore (checkSnapshot (emptySnapshot Nothing) PublishDisk noExtraObservables noMemoryCache Nothing [(mObs, Just (bdir ++ "/Obs.idr"))])
+  pure (bdir ++ "/ttc/" ++ show ttcVersion)
 
 main : IO ()
 main = do
   args <- getArgs
-  let (workDir, pkgRoot) = case args of
-        (_ :: wd :: pr :: _) => (wd, pr)
-        _ => (".", "")
-      mShared = "Shared"
-      mA      = "ModA"
-      mB      = "ModB"
-      mMain   = "Main"
+  let (workDir, pkgRoot) =
+        case args of
+          (_ :: wd :: pr :: _) => (wd, pr)
+          _                    => (".", "")
+      srcPath = \m => workDir ++ "/" ++ m ++ ".idr"
 
   -- Write base project on disk: Shared, ModA (imports Shared), ModB (imports Shared), Main (imports ModA, ModB)
-  writeStr (workDir ++ "/Shared.idr")
-    (unlines ["module Shared", "public export", "base : Nat", "base = 10"])
-  writeStr (workDir ++ "/ModA.idr") (modSrc mA "valA" "base + 1")
-  writeStr (workDir ++ "/ModB.idr") (modSrc mB "valB" "base + 2")
-  writeStr (workDir ++ "/Main.idr") (mainSrc 23)
+  writeStr (srcPath "Shared") (unlines ["module Shared", "public export", "base : Nat", "base = 10"])
+  writeStr (srcPath "ModA") (modSrc "ModA" "valA" "base + 1")
+  writeStr (srcPath "ModB") (modSrc "ModB" "valB" "base + 2")
+  writeStr (srcPath "Main") (mainSrc 23)
 
   let mPrefix : Maybe String = if null pkgRoot then Nothing else Just pkgRoot
       scopeTotal = MkTrustScope ttcVersion Total False False True Nothing
       scopeCov   = MkTrustScope ttcVersion CoveringOnly False False True Nothing
-      openProj = \s, sc => ok (projectOpen s workDir Nothing mPrefix [] sc [(mMain, Just (workDir ++ "/Main.idr"))])
+      openProj = \s, sc => ok (projectOpen s workDir Nothing mPrefix [] sc [("Main", Just (srcPath "Main"))])
+      chk = \s, v, mw => ok (runCore (snapshotCheck s v mw))
+      await = \s, v, r => ok (runCore (awaitRevision s v r))
+      deliv = \s, v, ep, r, sn => deliverCheckedDiagnostics {io = IO} s v ep r sn CovComplete SortedMap.empty SortedSet.empty
+      isNotOwner : ResidentError -> Bool
+      isNotOwner (ErrNotViewOwner _ _) = True
+      isNotOwner _                     = False
+      isUnknownView : ResidentError -> Bool
+      isUnknownView (ErrUnknownView _) = True
+      isUnknownView _                  = False
+      isInvalidWaiter : ResidentError -> Bool
+      isInvalidWaiter (ErrInvalidWaiter _ _) = True
+      isInvalidWaiter _                      = False
+      isCapacity : ResidentError -> Bool
+      isCapacity (ErrCapacityExceeded _) = True
+      isCapacity _                       = False
 
   svc <- newResidentService (MkResidentLimits 4 8 64 16777216 32 16 65536)
 
@@ -104,154 +138,226 @@ main = do
   pEnv <- openProj svc scopeTotal
   require (pEnv.project == pEnv.payload && pEnv.action == ActProjectOpen && pEnv.coverage == CovComplete) "projectOpen envelope"
   let pid = pEnv.payload
-
   vAEnv <- ok (viewOpen svc pid 1001)
   vidB <- (.payload) <$> ok (viewOpen svc pid 1002)
   vidAB <- (.payload) <$> ok (viewOpen svc pid 1003)
   let vidA = vAEnv.payload
+      editA = \es => ok (applyBatch svc vidA 1001 es)
+      editB = \es => ok (applyBatch svc vidB 1002 es)
+      canc  = \v, w => (.payload) <$> ok (cancel svc v w)
 
-  -- 2. Exclusive mutable owner enforcement
-  expectErr "non-owner applyBatch" isNotOwner (applyBatch svc vidA 9999 [EditPut mA (workDir ++ "/ModA.idr") "module ModA\n"])
+  -- 2. Exclusive mutable owner enforcement & bounded wire frame guard
+  expectErr "non-owner applyBatch" isNotOwner (applyBatch svc vidA 9999 [EditPut "ModA" (srcPath "ModA") "module ModA\n"])
   expectErr "non-owner release" isNotOwner (release svc vidA 9999)
-
-  -- 3. Bounded wire frame guard
   Left (ErrWireFrameTooLarge _ _) <- pure (admitWireFrame (MkResidentLimits 1 1 1 1 1 1 8) "0123456789")
     | _ => die "FAIL: expected ErrWireFrameTooLarge"
 
-  -- 4. Subscribe to view A, check clean base snapshot, then introduce & clear an error
-  subAEnv <- ok (subscribe svc vidA)
-  let subA = subAEnv.payload
-  -- Polling an unknown subscriber ID must return [] and MUST NOT register a phantom subscriber queue!
-  unknownEvs <- pollSubscription svc vidA 999999
-  require (null unknownEvs) "unknown subscriber poll should return empty list"
-
-  -- Unchecked revision 0 MUST run snapshotCheck (never conflated with Checked 0), then cache hit!
-  chkA0 <- ok (runCore (awaitRevision svc vidA 0))
+  -- 3. Subscribe to view A, check clean base snapshot, then introduce & clear an error
+  subA <- (.payload) <$> ok (subscribe svc vidA)
+  require (isNil !(pollSubscription svc vidA 999999)) "unknown subscriber poll should return empty list"
+  chkA0 <- await svc vidA 0
   let (delta0, stats0) = chkA0.payload
   require (chkA0.action == ActAwaitRevision && chkA0.coverage == CovComplete && chkA0.revision == 0
            && chkA0.snapshot == vAEnv.snapshot && null delta0.added && null delta0.active && stats0.modulesElaborated == 4)
           ("initial view A awaitRevision 0: elab=" ++ show stats0.modulesElaborated)
-  hitA0 <- ok (runCore (awaitRevision svc vidA 0))
-  require (hitA0.revision == 0 && hitA0.snapshot == vAEnv.snapshot && (snd hitA0.payload).modulesElaborated == 0)
-          "second awaitRevision 0 should reuse delivered state"
+  hitA0 <- await svc vidA 0
+  require (hitA0.revision == 0 && hitA0.snapshot == vAEnv.snapshot && (snd hitA0.payload).modulesElaborated == 0) "awaitRevision 0 cache hit"
 
-  -- Check view B with NO edits -> MUST reuse all 4 immutable modules from TrustScope memory cache!
-  chkB0 <- ok (runCore (snapshotCheck svc vidB Nothing))
-  let (_, statsB0) = chkB0.payload
-  require (statsB0.modulesReusedMem == 4 && statsB0.modulesElaborated == 0)
-          ("view B expected 4 mem hits, got mem=" ++ show statsB0.modulesReusedMem ++ " elab=" ++ show statsB0.modulesElaborated)
+  -- View B with NO edits reuses all 4 immutable modules from TrustScope memory cache
+  chkB0 <- chk svc vidB Nothing
+  require ((snd chkB0.payload).modulesReusedMem == 4 && (snd chkB0.payload).modulesElaborated == 0) "view B mem reuse"
 
   -- EditDelete tombstone on view B must fail checking, and EditPut restores clean check
-  _ <- ok (applyBatch svc vidB 1002 [EditDelete mA])
-  chkBDel <- ok (runCore (snapshotCheck svc vidB Nothing))
-  require (chkBDel.coverage == CovExpandedIncompleteGraph && not (null (fst chkBDel.payload).added)) "EditDelete tombstone should fail check"
-  _ <- ok (applyBatch svc vidB 1002 [EditPut mA (workDir ++ "/ModA.idr") (modSrc mA "valA" "base + 1")])
-  chkBRest <- ok (runCore (snapshotCheck svc vidB Nothing))
-  require (chkBRest.coverage == CovComplete && not (null (fst chkBRest.payload).cleared) && null (fst chkBRest.payload).active)
-          "EditPut after EditDelete should restore clean check"
+  _ <- editB [EditDelete "ModA"]
+  chkBDel <- chk svc vidB Nothing
+  require (chkBDel.coverage == CovExpandedIncompleteGraph && not (isNil (fst chkBDel.payload).added)) "EditDelete tombstone should fail check"
+  _ <- editB [EditPut "ModA" (srcPath "ModA") (modSrc "ModA" "valA" "base + 1")]
+  chkBRest <- chk svc vidB Nothing
+  require (chkBRest.coverage == CovComplete && not (isNil (fst chkBRest.payload).cleared) && isNil (fst chkBRest.payload).active) "EditPut restore"
 
   -- Edit view A: break proofAB -> before checking rev 1, awaitRevision 0 MUST still pair rev 0 with snap 0!
-  rA1 <- ok (applyBatch svc vidA 1001 [EditPut mA (workDir ++ "/ModA.idr") (modSrc mA "valA" "base + 10")])
-  pairA0 <- ok (runCore (awaitRevision svc vidA 0))
-  require (pairA0.revision == 0 && pairA0.snapshot == vAEnv.snapshot && pairA0.snapshot /= rA1.snapshot)
-          "awaitRevision 0 leaked unchecked revision 1 snapshotId"
-  chkA1 <- ok (runCore (snapshotCheck svc vidA Nothing))
+  rA1 <- editA [EditPut "ModA" (srcPath "ModA") (modSrc "ModA" "valA" "base + 10")]
+  pairA0 <- await svc vidA 0
+  require (pairA0.revision == 0 && pairA0.snapshot == vAEnv.snapshot && pairA0.snapshot /= rA1.snapshot) "awaitRevision 0 leaked rev 1 snap"
+  chkA1 <- chk svc vidA Nothing
   let (delta1, _) = chkA1.payload
-  require (not (null delta1.added) && all (\d => d.range.convention == coordConventionV1) delta1.added)
-          "expected added diagnostic with coordConventionV1"
-  covA1 <- ok (runCore (awaitRevision svc vidA 1))
-  require (covA1.coverage == CovExpandedIncompleteGraph && covA1.snapshot == rA1.snapshot)
-          "awaitRevision 1 dropped delivered incomplete-graph coverage"
-
-  -- View A affected-modules on incomplete graph MUST conservatively expand!
-  affInc <- ok (affectedModules svc vidA [mShared])
+  require (not (null delta1.added) && all (\d => d.range.convention == coordConventionV1) delta1.added) "added diag coordConventionV1"
+  covA1 <- await svc vidA 1
+  require (covA1.coverage == CovExpandedIncompleteGraph && covA1.snapshot == rA1.snapshot) "awaitRevision 1 incomplete-graph coverage"
+  affInc <- ok (affectedModules svc vidA ["Shared"])
   require (affInc.coverage == CovExpandedIncompleteGraph) "incomplete graph must report CovExpandedIncompleteGraph"
 
   -- Fix view A: update Main proofAB to 32 -> previous error MUST appear in `cleared`!
-  rA2 <- ok (applyBatch svc vidA 1001 [EditPut mMain (workDir ++ "/Main.idr") (mainSrc 32)])
-  chkA2 <- ok (runCore (awaitRevision svc vidA rA2.revision))
+  rA2 <- editA [EditPut "Main" (srcPath "Main") (mainSrc 32)]
+  chkA2 <- await svc vidA rA2.revision
   let (delta2, statsA2) = chkA2.payload
-  require (null delta2.added && not (null delta2.cleared) && null delta2.active && statsA2.modulesReusedMem >= 2)
-          ("expected cleared diagnostic + Shared/ModB mem reuse, got cleared=" ++ show (length delta2.cleared) ++ " mem=" ++ show statsA2.modulesReusedMem)
-
-  -- Verify subscriber received delta events and polling unknown sid leaked zero phantom queues
+  require (null delta2.added && not (null delta2.cleared) && null delta2.active && statsA2.modulesReusedMem >= 2) "cleared diag + mem reuse"
   subEvs <- pollSubscription svc vidA subA
-  require (length subEvs == 3) ("expected 3 subscriber delta events, got " ++ show (length subEvs))
   midRet <- retainedStats svc
-  require (midRet.subscriberEvents == 0) ("unknown pollSubscription leaked subscriber events=" ++ show midRet.subscriberEvents)
-
-  -- View A complete graph affected-modules: editing ModB affects ModB and Main, NOT Shared or ModA!
-  affComp <- ok (affectedModules svc vidA [mB])
-  require (affComp.coverage == CovPartialAffected && elem mB affComp.payload && elem mMain affComp.payload && not (elem mShared affComp.payload))
+  require (length subEvs == 3 && midRet.subscriberEvents == 0) ("subscriber events=" ++ show (length subEvs))
+  affComp <- ok (affectedModules svc vidA ["ModB"])
+  require (affComp.coverage == CovPartialAffected && elem "ModB" affComp.payload && elem "Main" affComp.payload && not (elem "Shared" affComp.payload))
           "complete graph affected-modules mismatch"
 
-  -- 5. Reverse completion order fencing & stale epoch refusal after an unchecked batch
+  -- 4. Reverse completion order, stale apply r2 before r1, wrong-snapshot & stale epoch fencing
   logEntries <- exportReplayLog svc
-  rA3 <- ok (applyBatch svc vidA 1001 [EditPut mB (workDir ++ "/ModB.idr") (modSrc mB "valB" "base + 3")])
-  Left (ErrStaleEpoch _ _) <- deliverCheckedDiagnostics svc vidA (vAEnv.epoch + 999) rA2.revision "bad-ep" CovComplete SortedMap.empty SortedSet.empty
-    | _ => die "FAIL: expected ErrStaleEpoch on wrong epoch"
-  fenced <- ok (deliverCheckedDiagnostics svc vidA vAEnv.epoch 1 "stale-snap" CovComplete SortedMap.empty SortedSet.empty)
-  require (fenced.coverage == CovStaleFenced && fenced.revision == rA2.revision && fenced.snapshot == rA2.snapshot && fenced.snapshot /= rA3.snapshot)
-          "reverse completion order was not fenced with delivered snapshot!"
+  rA3 <- editA [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")]
+  Left (ErrStaleEpoch _ _) <- deliv svc vidA (vAEnv.epoch + 999) rA2.revision "bad-ep"
+    | _ => die "FAIL: expected ErrStaleEpoch"
+  fenced <- ok (deliv svc vidA vAEnv.epoch 1 "stale-snap")
+  fBadSnap <- ok (deliv svc vidA vAEnv.epoch rA3.revision "wrong-snap")
+  require (fenced.coverage == CovStaleFenced && fenced.revision == rA2.revision && fenced.snapshot == rA2.snapshot
+           && fenced.snapshot /= rA3.snapshot && fBadSnap.coverage == CovStaleFenced && isNil !(pollSubscription svc vidA subA))
+          "reverse completion order or wrong snapshot was not fenced!"
+  vUnch <- ok (viewOpen svc pid 1004)
+  subU <- (.payload) <$> ok (subscribe svc vUnch.payload)
+  rU1 <- ok (applyBatch svc vUnch.payload 1004 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
+  rU2 <- ok (applyBatch svc vUnch.payload 1004 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 2")])
+  fR1 <- ok (deliv svc vUnch.payload vUnch.epoch rU1.revision rU1.snapshot)
+  require (fR1.coverage == CovStaleFenced && fR1.revision == rU2.revision && isNil !(pollSubscription svc vUnch.payload subU)) "apply r2 before r1 fenced"
+  chkU2 <- await svc vUnch.payload rU2.revision
+  require (chkU2.coverage == CovComplete && chkU2.revision == rU2.revision && chkU2.snapshot == rU2.snapshot) "await r2 after fenced r1"
+  _ <- ok (release svc vUnch.payload 1004)
 
-  -- 6. Shared in-flight work: view ownership, double-cancel idempotence, cross-view refusal, cancelled snapshotCheck
-  let sharedKey = MkCacheKey scopeTotal mShared (buildKeyFromWordsLE 1 2 3 4)
+  -- 5. Shared in-flight work, centralized waiter authorization, per-call reclamation, & bounded cancel history
+  let sharedKey = MkCacheKey scopeTotal "Shared" (buildKeyFromWordsLE 1 2 3 4)
   expectErr "unknown view registerWaiter" isUnknownView (registerWaiter svc 999999 sharedKey)
+  expectErr "wrong trustScope registerWaiter" isInvalidWaiter (registerWaiter svc vidA (MkCacheKey scopeCov "Main" (buildKeyFromWordsLE 2 3 4 5)))
   (w1, j1) <- ok (registerWaiter svc vidA sharedKey)
   (w2, j2) <- ok (registerWaiter svc vidB sharedKey)
   require (not j1 && j2) "expected second waiter to join shared in-flight work"
+  expectErr "foreign live waiter in snapshotCheck" isNotOwner (runCore (snapshotCheck svc vidA (Just w2)))
+  expectErr "unknown future waiter in snapshotCheck" isInvalidWaiter (runCore (snapshotCheck svc vidA (Just 999999)))
+  expectErr "unrelated buildKey waiter in snapshotCheck" isInvalidWaiter (runCore (snapshotCheck svc vidA (Just w1)))
+  require (isNil !(pollSubscription svc vidA subA)) "invalid waiters must not emit subscriber events"
   expectErr "cross-view cancel" isNotOwner (cancel svc vidA w2)
-  c1 <- ok (cancel svc vidA w1)
-  c1Dup <- ok (cancel svc vidA w1)
-  require (not c1.payload && not c1Dup.payload) "cancelling A once or twice while B waits must NOT stop shared work"
-  chkCanc <- ok (runCore (snapshotCheck svc vidA (Just w1)))
-  require (chkCanc.coverage == CovCancelled && (snd chkCanc.payload).modulesElaborated == 0 && (snd chkCanc.payload).modulesReusedMem == 0)
-          "cancelled waiter must short-circuit snapshotCheck with CovCancelled"
-  c2 <- ok (cancel svc vidB w2)
-  c2Dup <- ok (cancel svc vidB w2)
-  require (c2.payload && not c2Dup.payload) "cancelling last waiter must stop work once and return False on repeat"
-  cFut <- ok (cancel svc vidB (w2 + 1))
-  (wNext, _) <- ok (registerWaiter svc vidB sharedKey)
-  chkNext <- ok (runCore (snapshotCheck svc vidB (Just wNext)))
-  cNext <- ok (cancel svc vidB wNext)
-  require (not cFut.payload && wNext == w2 + 1 && chkNext.coverage == CovComplete && cNext.payload)
-          "cancelling unallocated next waiter ID must not poison subsequent registration"
+  require (not !(canc vidA w1) && not !(canc vidA w1)) "cancelling A while B waits must NOT stop shared work"
+  chkCanc <- chk svc vidA (Just w1)
+  require (chkCanc.coverage == CovCancelled && (snd chkCanc.payload).modulesElaborated == 0 && (snd chkCanc.payload).modulesReusedMem == 0) "CovCancelled"
+  expectErr "duplicate cancelled waiter after consumption" isInvalidWaiter (runCore (snapshotCheck svc vidA (Just w1)))
+  require (!(canc vidB w2) && not !(canc vidB w2)) "cancelling last waiter must stop work once and return False on repeat"
+  cFut <- canc vidB (w2 + 1)
+  keyB <- ok (snapshotCacheKey svc vidB)
+  (wNext, _) <- ok (registerWaiter svc vidB keyB)
+  chkNext <- chk svc vidB (Just wNext)
+  require (not cFut && wNext == w2 + 1 && chkNext.coverage == CovComplete) "next waiter ID non-poisoning"
+  require ((!(retainedStats svc)).activeWaiters == 0) "per-call CovComplete must reclaim waiter immediately"
+  expectErr "completed waiter rejected on delayed duplicate" isInvalidWaiter (runCore (snapshotCheck svc vidB (Just wNext)))
+  -- Waiter surviving applyBatch edit is detached and rejected; CovExpandedIncompleteGraph also reclaims promptly
+  (wSurv, _) <- ok (registerWaiter svc vidB keyB)
+  _ <- editB [EditDelete "ModA"]
+  require ((!(retainedStats svc)).activeWaiters == 0) "applyBatch must detach superseded waiters"
+  expectErr "waiter surviving view edit" isInvalidWaiter (runCore (snapshotCheck svc vidB (Just wSurv)))
+  keyBDel <- ok (snapshotCacheKey svc vidB)
+  (wFail, _) <- ok (registerWaiter svc vidB keyBDel)
+  chkBFail <- chk svc vidB (Just wFail)
+  require (chkBFail.coverage == CovExpandedIncompleteGraph && (!(retainedStats svc)).activeWaiters == 0) "CovExpandedIncompleteGraph reclaims waiter"
+  expectErr "failed-check waiter rejected on duplicate" isInvalidWaiter (runCore (snapshotCheck svc vidB (Just wFail)))
+  _ <- editB [EditPut "ModA" (srcPath "ModA") (modSrc "ModA" "valA" "base + 1")]
+  -- Repeated register+cancel > maxQueueDepth (10 > 4), counting live mappings + cancelled IDs, exhaustion & release/reopen
+  svcQ <- newResidentService (MkResidentLimits 2 4 8 16777216 4 4 65536)
+  pQ <- openProj svcQ scopeTotal
+  vQ <- (.payload) <$> ok (viewOpen svcQ pQ.payload 4001)
+  keyQ <- ok (snapshotCacheKey svcQ vQ)
+  loopIds <- traverse (\_ => do
+    (w, _) <- ok (registerWaiter svcQ vQ keyQ)
+    _ <- ok (cancel svcQ vQ w)
+    pure w) [1..10]
+  (liveQ, inFlQ, cancQ) <- waiterCounts svcQ
+  require (liveQ == 0 && inFlQ == 0 && cancQ == 4) ("bounded cancelled history=" ++ show cancQ)
+  let firstQ = fromMaybe 0 (head' loopIds)
+      lastQ  = fromMaybe 0 (last' loopIds)
+  expectErr "evicted old cancelled ID" isInvalidWaiter (runCore (snapshotCheck svcQ vQ (Just firstQ)))
+  chkLastQ <- chk svcQ vQ (Just lastQ)
+  require (chkLastQ.coverage == CovCancelled) "live retained cancellation must not be forgotten"
+  expectErr "consumed retained cancellation duplicate" isInvalidWaiter (runCore (snapshotCheck svcQ vQ (Just lastQ)))
+  _ <- traverse (\_ => ok (registerWaiter svcQ vQ keyQ)) [1..4]
+  expectErr "maxQueueDepth exhaustion" isCapacity (registerWaiter svcQ vQ keyQ)
+  _ <- ok (release svcQ vQ 4001)
+  require (!(waiterCounts svcQ) == (0, 0, 0)) "release after exhaustion reclaims all waiters"
+  vQ2 <- (.payload) <$> ok (viewOpen svcQ pQ.payload 4002)
+  keyQ2 <- ok (snapshotCacheKey svcQ vQ2)
+  (wReopen, _) <- ok (registerWaiter svcQ vQ2 keyQ2)
+  chkReopen <- chk svcQ vQ2 (Just wReopen)
+  require (chkReopen.coverage == CovComplete && !(waiterCounts svcQ) == (0, 0, 0)) "release/reopen waiter lifecycle"
+  _ <- ok (release svcQ vQ2 4002)
 
-  -- 7. Fair round-robin scheduling rotates views A -> B -> AB -> A
+  -- 6. Fair round-robin scheduling & explicit TrustScope isolation
   fvs <- traverse (\_ => nextFairView svc) [1..4]
   require (fvs == [Just vidA, Just vidB, Just vidAB, Just vidA]) "fair scheduling rotation failed"
-
-  -- 8. Explicit TrustScope isolation: project 2 with CoveringOnly MUST NOT reuse Total cache entries!
   p2Env <- openProj svc scopeCov
   vCovEnv <- ok (viewOpen svc p2Env.payload 2001)
-  chkCov <- ok (runCore (snapshotCheck svc vCovEnv.payload Nothing))
-  let (_, statsCov) = chkCov.payload
-  require (statsCov.modulesReusedMem == 0 && statsCov.modulesElaborated == 4)
-          ("TrustScope mismatch reused cache! mem=" ++ show statsCov.modulesReusedMem)
+  chkCov <- chk svc vCovEnv.payload Nothing
+  require ((snd chkCov.payload).modulesReusedMem == 0 && (snd chkCov.payload).modulesElaborated == 4) "TrustScope mismatch reused cache!"
 
-  -- 9. Bounded LRU eviction (`maxCachedModules = 1`) & bounded subscriber overflow (`maxSubscriberQueue = 2`)
+  -- 7. Bounded LRU eviction (`maxCachedModules = 1`), crash+replay, & genuine-edit subscriber overflow
   svcTight <- newResidentService (MkResidentLimits 2 4 1 16777216 16 2 65536)
   ptEnv <- openProj svcTight scopeTotal
   vtEnv <- ok (viewOpen svcTight ptEnv.payload 3001)
   subT <- ok (subscribe svcTight vtEnv.payload)
-  -- Replay view A's exact edit log into fresh tight service (proves BOTH crash+replay AND eviction invariance!)
-  for_ (filter (\e => e.viewId == vidA) logEntries) $ \entry =>
-    ignore (ok (applyBatch svcTight vtEnv.payload 3001 entry.edits))
-  chkReplay <- ok (runCore (snapshotCheck svcTight vtEnv.payload Nothing))
+  for_ (filter (\e => e.viewId == vidA) logEntries) $ \entry => ignore (ok (applyBatch svcTight vtEnv.payload 3001 entry.edits))
+  chkReplay <- chk svcTight vtEnv.payload Nothing
   tightRet <- retainedStats svcTight
-  require (chkReplay.snapshot == chkA2.snapshot && null (fst chkReplay.payload).active && tightRet.evictions >= 3 && tightRet.cachedModules <= 1)
-          ("crash+replay / eviction mismatch: snapEq=" ++ show (chkReplay.snapshot == chkA2.snapshot) ++ " evict=" ++ show tightRet.evictions)
-  for_ (the (List (Bits64, String)) [(2, chkReplay.snapshot), (3, "snap3"), (4, "snap4")]) $ \(rev, sn) =>
-    ignore (ok (deliverCheckedDiagnostics svcTight vtEnv.payload vtEnv.epoch rev sn CovComplete SortedMap.empty SortedSet.empty))
-  [ovEv, nextEv] <- pollSubscription svcTight vtEnv.payload subT.payload
-    | evs => die ("FAIL(resident): expected [resync, next] on subscriber overflow, got " ++ show (length evs))
-  require (ovEv.coverage == CovRefusedCapacity && ovEv.revision == 3 && ovEv.snapshot == "snap3"
-           && nextEv.coverage == CovComplete && nextEv.revision == 4 && nextEv.snapshot == "snap4")
-          "subscriber queue overflow dropped newest event or omitted CovRefusedCapacity"
+  require (chkReplay.snapshot == chkA2.snapshot && isNil (fst chkReplay.payload).active && tightRet.evictions >= 3 && not (tightRet.cachedModules >= 2)) "replay/evict"
+  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch 2 chkReplay.snapshot))
+  rT3 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
+  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch rT3.revision rT3.snapshot))
+  rT4 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 4")])
+  fT3 <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT3.revision rT3.snapshot)
+  fT4Bad <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT4.revision "wrong-snap")
+  require (fT3.coverage == CovStaleFenced && fT4Bad.coverage == CovStaleFenced) "stale or wrong-snap not fenced on tight view"
+  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch rT4.revision rT4.snapshot))
+  [ovEv, nextEv] <- pollSubscription svcTight vtEnv.payload subT.payload | evs => die ("FAIL(resident): overflow len=" ++ show (length evs))
+  require (ovEv.coverage == CovRefusedCapacity && ovEv.revision == 3 && ovEv.snapshot == rT3.snapshot
+           && nextEv.coverage == CovComplete && nextEv.revision == 4 && nextEv.snapshot == rT4.snapshot) "subscriber overflow"
 
-  -- 10. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!
-  let soleKey = MkCacheKey scopeTotal mA (buildKeyFromWordsLE 5 6 7 8)
-      relKey  = MkCacheKey scopeTotal mB (buildKeyFromWordsLE 9 10 11 12)
+  -- 8. In-place installed-prefix changes at depth > 16: valid replaced transitive TTCs, same-process snapshot,
+  --    stale transitive mismatch, stale delivery after registration, unreadable prefix fail-closed, & rollback
+  let cDir = workDir ++ "/cproj"
+      scopeNoPrel = MkTrustScope ttcVersion Total True False True Nothing
+      installVer = \vDir, dst => copyFile (vDir ++ "/Seq.ttc") (dst ++ "/Seq.ttc") *> copyFile (vDir ++ "/Obs.ttc") (dst ++ "/Obs.ttc")
+  ignore (createDir cDir)
+  deepPkg <- mkDirs (replicate 18 "d" ++ ["pkg"]) workDir
+  deepTtc <- mkDirs [show ttcVersion] deepPkg
+  v1Ttc <- buildPkgTtc (workDir ++ "/b1") "data V = A"
+  v2Ttc <- buildPkgTtc (workDir ++ "/b2") "data V = A | B"
+  installVer v1Ttc deepTtc
+  writeStr (cDir ++ "/Client.idr") (unlines ["module Client", "import Obs", "public export", "useObs : V", "useObs = obsVal"])
+  svcP <- newResidentService (MkResidentLimits 2 4 8 16777216 8 8 65536)
+  pP <- ok (projectOpen svcP cDir Nothing Nothing [MkPackageDir "dep" Nothing deepPkg] scopeNoPrel [("Client", Just (cDir ++ "/Client.idr"))])
+  vPEnv <- ok (viewOpen svcP pP.payload 5001)
+  let vP = vPEnv.payload
+  aw1 <- await svcP vP 0
+  aw1Hit <- await svcP vP 0
+  require (aw1.coverage == CovComplete && aw1Hit.snapshot == aw1.snapshot && (snd aw1Hit.payload).modulesElaborated == 0) "deep pkg await"
+  subP <- (.payload) <$> ok (subscribe svcP vP)
+  keyP <- ok (snapshotCacheKey svcP vP)
+  (wPre, _) <- ok (registerWaiter svcP vP keyP)
+  require ((!(retainedStats svcP)).activeWaiters == 1) "waiter registered before replacement"
+  installVer v2Ttc deepTtc
+  fPreAwait <- ok (deliv svcP vP vPEnv.epoch 0 aw1.snapshot)
+  require (fPreAwait.coverage == CovStaleFenced && isNil !(pollSubscription svcP vP subP) && (!(retainedStats svcP)).activeWaiters == 0) "pre-await stale fenced"
+  expectErr "detached pre-await waiter rejected" isInvalidWaiter (runCore (snapshotCheck svcP vP (Just wPre)))
+  _ <- ok (registerWaiter svcP vP keyP)
+  aw2 <- await svcP vP 0
+  fPostAwait <- ok (deliv svcP vP vPEnv.epoch 0 aw1.snapshot)
+  require (aw2.coverage == CovComplete && aw2.snapshot /= aw1.snapshot && (snd aw2.payload).modulesElaborated >= 1
+           && (snd aw2.payload).modulesReusedMem == 0 && (!(retainedStats svcP)).activeWaiters == 0 && fPostAwait.coverage == CovStaleFenced) "depth>16 replaced TTC"
+  copyFile (v1Ttc ++ "/Obs.ttc") (deepTtc ++ "/Obs.ttc")
+  awStale <- await svcP vP 0
+  require (awStale.coverage == CovExpandedIncompleteGraph && awStale.snapshot /= aw1.snapshot && not (isNil (fst awStale.payload).added)) "stale transitive TTC"
+  ignore (removeFile (deepTtc ++ "/Obs.ttc"))
+  awMiss1 <- await svcP vP 0
+  awMiss2 <- await svcP vP 0
+  require (awMiss1.coverage == CovExpandedIncompleteGraph && awMiss2.coverage == CovExpandedIncompleteGraph) "missing TTC fail-closed"
+  installVer v1Ttc deepTtc
+  awRoll <- await svcP vP 0
+  require (awRoll.coverage == CovComplete && awRoll.snapshot == aw1.snapshot) "rollback after in-place prefix change"
+  _ <- ok (release svcP vP 5001)
+
+  -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!
+  let soleKey = MkCacheKey scopeTotal "ModA" (buildKeyFromWordsLE 5 6 7 8)
+      relKey  = MkCacheKey scopeTotal "ModB" (buildKeyFromWordsLE 9 10 11 12)
   _ <- ok (registerWaiter svc vidAB soleKey)
   _ <- ok (registerWaiter svc vidA relKey)
   (wRelB, jRel) <- ok (registerWaiter svc vidB relKey)
@@ -261,14 +367,12 @@ main = do
   expectErr "released view registerWaiter" isUnknownView (registerWaiter svc vidAB soleKey)
   relA <- ok (release svc vidA 1001)
   require (relA.payload.activeWaiters == 1) ("release vidA leaked shared waiter: " ++ show relA.payload.activeWaiters)
-  cRelB <- ok (cancel svc vidB wRelB)
-  require cRelB.payload "surviving waiter cancel must stop shared work after co-waiter view release"
+  require !(canc vidB wRelB) "surviving waiter cancel must stop shared work after co-waiter view release"
   _ <- ok (registerWaiter svc vidB soleKey)
   _ <- ok (release svc vidB 1002)
   relEnd <- ok (release svc vCovEnv.payload 2001)
   let ret = relEnd.payload
-  require (ret.openViews == 0 && ret.activeWaiters == 0 && ret.subscriberEvents == 0 && ret.fencedStaleCount >= 1 && ret.sharedInFlightHit >= 2)
-          ("retained stats after closing all views invalid: views=" ++ show ret.openViews ++ " waiters=" ++ show ret.activeWaiters)
+  require (ret.openViews == 0 && ret.activeWaiters == 0 && ret.subscriberEvents == 0 && ret.fencedStaleCount >= 3 && ret.sharedInFlightHit >= 2)
+          ("retained stats invalid: views=" ++ show ret.openViews ++ " waiters=" ++ show ret.activeWaiters)
   putStrLn ("PASS: resident_snapshot_all_9_ops_and_adversarial_search retainedCachedModules="
-            ++ show ret.cachedModules ++ " retainedCacheBytes=" ++ show ret.cachedBytes
-            ++ " evictionsTight=" ++ show tightRet.evictions)
+            ++ show ret.cachedModules ++ " retainedCacheBytes=" ++ show ret.cachedBytes ++ " evictionsTight=" ++ show tightRet.evictions)
