@@ -457,7 +457,8 @@ runInlineAndStrWriterSuite = do
     (countOp OpSwitch branch, countOp OpWhere branch, countOp OpWhere f11,
      any (\n => n.instr == InstAlu AluMin) f11.nodes, right, left)
 
-  let runPipe = \nm, m => either (Left . show) (Right . runMiddleEnd targetAppleM6 noImports) (admitSource noImports (LibraryImage []) nm m)
+  let runPipe = \nm, m => either (Left . show) (\s => Right (map pipelineStats (runMiddleEnd targetAppleM6 noImports s)))
+                                  (admitSource noImports (LibraryImage []) nm m)
       refused = \r => case r of Left (ErrRefusal _) => True; _ => False
   d12 <- discoverDemands (mkRetainedPeelMod True True)
   p12 <- planConstructorDemands (moduleTypeEnv (demandProgram d12)) d12
@@ -477,5 +478,5 @@ runInlineAndStrWriterSuite = do
   c13 <- assertEq "Direct nested InstField reset refuses shared child and reuses unique child"
     (True, True)
     (refused badNested,
-     case okNested of Right res => (pipelineStats res).memStats.resetsInserted >= 2 && (pipelineStats res).memStats.reusesPaired >= 2; _ => False)
+     case okNested of Right res => res.memStats.resetsInserted >= 2 && res.memStats.reusesPaired >= 2; _ => False)
   Right [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c10a, c10b, c10c, c10d, c10e, c10f, c11, c12, c13]

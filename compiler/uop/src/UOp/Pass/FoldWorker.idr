@@ -219,14 +219,15 @@ requireAt st u name = case SM.lookup u st.seen of
   Nothing => Just ({work $= ((u,name) ::), seen $= SM.insert u name} st)
 
 export
-data Reading = ReadWith (SM.SortedMap UOpId Equation) (List (UOpId, (String,String)))
+data Reading : (0 rules : SM.SortedMap String FoldSpec) -> (0 observer : String) -> (0 producer : FnGraph) -> Type where
+  ReadWith : FoldSpec -> SM.SortedMap UOpId Equation -> List (UOpId, (String,String)) -> Reading rules observerKey producer
 
 export
-dependencies : Reading -> List (String,String)
-dependencies (ReadWith _ links) = map snd links
+dependencies : Reading rules observerKey producer -> List (String,String)
+dependencies (ReadWith _ _ links) = map snd links
 
 export
-projected : SM.SortedMap String FoldSpec -> String -> FnGraph -> Maybe Reading
+projected : (folds : SM.SortedMap String FoldSpec) -> (observer : String) -> (g : FnGraph) -> Maybe (Reading folds observer g)
 projected folds observer g = do
   spec <- SM.lookup observer folds
   _ <- guard (g.retTy == TSum spec.sid && all localRegion g.regions)
@@ -235,7 +236,7 @@ projected folds observer g = do
   let defs = SM.fromList (map (\n => (n.nodeId, n)) g.nodes)
   done <- drain defs spec.result g.nodes first
   _ <- guard (all (legal done) g.nodes)
-  pure (ReadWith done.cells (reverse done.links))
+  pure (ReadWith spec done.cells (reverse done.links))
   where
     localRegion : RegionNode -> Bool
     localRegion r = null r.decls && (r.kind == RgnFnBody || (r.kind == RgnSwitchArm && null r.args))
@@ -345,9 +346,9 @@ finish g out = do
     redirect n = map (withNodeSrc n) (remapSrcM (follow g.nodes) n.src)
 
 export
-summarizeProducer : FnGraph -> FoldSpec -> String -> Reading ->
-                    ((String,String) -> Maybe String) -> Maybe (FnGraph, FoldForm)
-summarizeProducer g spec name (ReadWith bodies links) resolve = do
+summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap String FoldSpec) -> (0 observer : String) ->
+                    String -> Reading rules observer g -> ((String,String) -> Maybe String) -> Maybe (FnGraph, Ty, FoldForm)
+summarizeProducer g _ _ name (ReadWith spec bodies links) resolve = do
   root <- fastRootRegion g
   routes <- traverse (\(u, key) => map (u,) (resolve key)) links
   let targets = SM.fromList routes
@@ -361,14 +362,14 @@ summarizeProducer g spec name (ReadWith bodies links) resolve = do
   out <- foldlM (lower targets) start g.nodes
   worker <- finish ({fnName := name, retTy := spec.result} g) out
   case spec.basis >>= (\(op, seed) => closeFold op seed worker) of
-    Just loop => pure (loop, if isClosedLoop loop then ClosedLoop else ScalarWorker)
+    Just loop => pure (loop, spec.result, if isClosedLoop loop then ClosedLoop else ScalarWorker)
     Nothing => do
       let body = normalizeDenseIds worker
       case (whole && not (null calls), spec.result) of
         (True, TInt w sign) => case affineLoop w sign body of
-          Just loop => pure (loop, ClosedLoop)
-          Nothing => pure (body, ScalarWorker)
-        _ => pure (body, ScalarWorker)
+          Just loop => pure (loop, spec.result, ClosedLoop)
+          Nothing => pure (body, spec.result, ScalarWorker)
+        _ => pure (body, spec.result, ScalarWorker)
   where
     scalar : (Ty, OwnershipMode) -> Bool
     scalar (TInt _ _, Owned) = True

@@ -391,9 +391,9 @@ routeDirect demands = do
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
 export
-routeResults : TypeEnv -> Demands -> Either String (Maybe (Demands, DirectReturns))
-routeResults tenv demands = do
-  Just (m, observed) <- pure (synthesizeFolds tenv demands) | Nothing => routeDirect demands
+routeResults : Demands -> Either String (Maybe (Demands, DirectReturns))
+routeResults demands = do
+  Just (m, observed) <- pure (synthesizeFolds demands) | Nothing => routeDirect demands
   let next = observeCalls m
   routed <- routeDirect next
   let (out, CheckedReturns transfers) = fromMaybe (next, noDirectReturns) routed

@@ -308,9 +308,11 @@ loadProfileHints (Just path) = do
     | Left err => failExit ("cannot read profile file '" ++ path ++ "': " ++ show err)
   pure (parseProfileHints txt)
 
-emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> ImageKind -> PipelineResult inputs.leaves -> IO ()
-emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned = do
-  let packages = maybe [] (.providers) bindings
+emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> (src : SourceGraph inputs.leaves) ->
+              PipelineResult inputs.leaves inputs.profile.hw src -> IO ()
+emitProgram tracer cli prof (MkBuildInputs tp imports bindings) src planned = do
+  let product = src.product
+      packages = maybe [] (.providers) bindings
       mod = emissionModule planned
       layouts = emissionLayouts planned
   when cli.showStats $
@@ -378,7 +380,7 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned 
               Left err => failExit ("cannot read temp output: " ++ show err)
               Right s => putStr s
 
-failPipeline : SourceGraph imports -> PipelineError -> IO a
+failPipeline : SourceGraph registeredRust -> PipelineError -> IO a
 failPipeline source (ErrRefusal r) = do
   ignore (fPutStrLn stderr (uniquenessDiagnostic source.origin r))
   exitWith (ExitFailure 3)
@@ -403,7 +405,7 @@ runModuleTraced tracer cli inputs source = do
   Right planned <- tracePure tracer "middle.tail_frames_verify" "middle" []
                      (\() => finishMiddleEnd prepared)
     | Left err => failPipeline source err
-  emitProgram tracer cli prof inputs source.product planned
+  emitProgram tracer cli prof inputs source planned
 
 export
 replay : CompileCli -> IO ()

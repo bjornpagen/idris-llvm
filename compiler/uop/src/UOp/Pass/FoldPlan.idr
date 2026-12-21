@@ -118,14 +118,13 @@ family _ Z (_, _ :: _) = Nothing
 family sources (S fuel) (plan, key@(producer, consumer) :: rest) = do
   name <- reserved plan key
   g <- SM.lookup producer sources.defs
-  spec <- SM.lookup consumer sources.folds
   guard (privateBoundary sources.scope producer && not (isGpuKernelFn g) &&
          all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
   slice <- projected sources.folds consumer g
   (next, todo) <- foldlM (reserve sources) (plan, rest) (dependencies slice)
-  (body, form) <- summarizeProducer g spec name slice (reserved next)
+  (body, law) <- summarizeProducer g sources.folds consumer name slice (reserved next)
   let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
-      laws = SM.insert name (Just (spec.result, form)) old
+      laws = SM.insert name (Just law) old
   family sources fuel (({generated $= (body ::), projected := laws} next), todo)
 
 select : Sources -> Request -> Plan -> (Plan, Maybe String)
@@ -158,10 +157,10 @@ rewriteCaller sources (plan, done) (g, sites) =
     pure (p, maybe g normalizeDenseIds changed :: done))
 
 export
-synthesizeFolds : TypeEnv -> Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
-synthesizeFolds tenv demands = do
+synthesizeFolds : Demands -> Maybe (UIRModule, List (String, Ty, FoldForm))
+synthesizeFolds demands = do
   let m = demandProgram demands
-      sums = foldl (\ix, s => SM.insert s.sumId s ix) SM.empty tenv.sums
+      sums = foldl (\ix, (sid, cs) => SM.insert sid (MkSumMeta sid cs False) ix) SM.empty m.sums
       folds = SM.fromList (mapMaybe (observer sums) m.fns)
   guard (not (null folds))
   let count = length m.fns

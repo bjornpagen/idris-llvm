@@ -558,12 +558,13 @@ portModes _ _ = True
 ||| The graph, its classification and the target come from the same plan.
 export
 data VerifiedKernel : Type where
-  MkVerifiedKernel : ArrayProgram UOp.ExtSym.noImports -> (fg : FnGraph) -> (form : KernelForm) ->
+  MkVerifiedKernel : (chip : HwTarget) -> (0 plan : ArrayProgram UOp.ExtSym.noImports chip (DeviceGraph raw)) ->
+                     (fg : FnGraph) -> (0 exact : (arrayModule plan).fns = [fg]) -> (form : KernelForm) ->
                      (0 owned : portModes fg form = True) -> VerifiedKernel
 
 export
 kernelTarget : VerifiedKernel -> HwTarget
-kernelTarget (MkVerifiedKernel plan _ _ _) = arrayTarget plan
+kernelTarget (MkVerifiedKernel chip _ _ _ _ _) = chip
 
 export
 isTpuKernel : VerifiedKernel -> Bool
@@ -571,21 +572,16 @@ isTpuKernel kernel = hwBackend (kernelTarget kernel) == BackendTPU
 
 export
 (.graph) : VerifiedKernel -> FnGraph
-(.graph) (MkVerifiedKernel _ fg _ _) = fg
+(.graph) (MkVerifiedKernel _ _ fg _ _ _) = fg
 
 export
 kernelForm : VerifiedKernel -> KernelForm
-kernelForm (MkVerifiedKernel _ _ form _) = form
+kernelForm (MkVerifiedKernel _ _ _ _ form _) = form
 
-||| Array builders supply one closed entry with an external buffer ABI.
-||| Preserve every parameter and classify the selected graph once.
-export
-verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
-verifyKernel target fg = do
-  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [] [fg]))
-    | Left err => Left (fg.fnName ++ ": " ++ show err)
-  let [entry] = (arrayModule plan).fns
-    | _ => Left (fg.fnName ++ ": device entry must be closed after planning")
+admitEntry : (target : HwTarget) -> (fg : FnGraph) ->
+             ArrayProgram UOp.ExtSym.noImports target (DeviceGraph (MkUIRModule fg.fnName [] [] [fg])) -> Either String VerifiedKernel
+admitEntry target fg plan with ((arrayModule plan).fns) proof exact
+ admitEntry target fg plan | [entry] = do
   if graphSignature entry /= graphSignature fg
     then Left (fg.fnName ++ ": planning changed the device entry signature")
     else Right ()
@@ -596,8 +592,16 @@ verifyKernel target fg = do
   form <- classify entry
   let IsTrue owned = decideBool (portModes entry form)
         | IsFalse _ => Left (fg.fnName ++ ": product requires borrowed inputs and a unique output")
-  Right (MkVerifiedKernel plan entry form owned)
+  Right (MkVerifiedKernel target plan entry exact form owned)
   where
     external : (Ty, OwnershipMode) -> Bool
     external (t, Owned) = isGpuScalarTy t
     external _ = True
+ admitEntry target fg plan | _ = Left (fg.fnName ++ ": device entry must be closed after planning")
+
+export
+verifyKernel : HwTarget -> FnGraph -> Either String VerifiedKernel
+verifyKernel target fg = do
+  Right plan <- pure (prepareArrays target noImports (MkUIRModule fg.fnName [] [] [fg]))
+    | Left err => Left (fg.fnName ++ ": " ++ show err)
+  admitEntry target fg plan
