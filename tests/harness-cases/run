@@ -5,12 +5,12 @@
 set -e
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 fixture() {
-  dir=$work/$1/cases${2:+/$2}
+  dir=$work/$1${2:+/$2}
   mkdir -p "$dir"
   cp "$here/Main.idr" "$work/$1/"
 }
 case_of() {
-  fixture "$1" input
+  fixture "$1" cases/input
   printf '%s\n' "$2" > "$dir/stdin"
   shift 2
   while [ "$#" -gt 0 ]; do
@@ -31,9 +31,11 @@ case_of wrong-site 0 expected-ending 'crashed division_by_zero' \
 case_of no-crash 5 expected-stdout 20 expected-ending 'crashed division_by_zero' expected-stderr "$fatal"
 case_of no-ending 5 expected-stdout 20 expected-ending 'ended somehow'
 case_of misspelt 5 expected-stdot 20
-fixture unread
+fixture manual
+: > "$dir/run"
+fixture unread cases
 : > "$work/unread/cases/a-file"
-fixture none
+fixture none cases
 case_of holds-output/near 5 expected-stdout 21
 
 host=${IDRIS_LLVM_HOSTED:-$root/build/hosted/current}

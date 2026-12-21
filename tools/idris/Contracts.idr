@@ -78,12 +78,13 @@ unfiltered args = isNothing . glob <$> options Test defaults args
 
 record Counts where
   constructor Totals
-  passed, failed, unsupported, timedOut : Nat
+  passed, failed, unsupported, timedOut, unrun : Nat
 
 tally : Counts -> String -> Counts
 tally c "[PASSED]" = { passed $= S } c
 tally c "[UNSUPPORTED]" = { unsupported $= S } c
 tally c "[TIMED_OUT]" = { timedOut $= S } c
+tally c "[UNRUN]" = { unrun $= S } c
 tally c _ = { failed $= S } c
 
 -- Print each result once in discovery order. A missing worker cannot be
@@ -121,37 +122,27 @@ error msg = do
   ignore (fPutStrLn stderr ("error: " ++ msg))
   pure 2
 
-toolsFor : String -> Options -> IO Tools
-toolsFor timer o = do
-  Just cwd <- currentDir | Nothing => die "cannot determine working directory"
-  let path = absolute cwd
-  let Just compiler = o.compiler | Nothing => die "--suite requires --compiler"
-  pfx <- case o.packageRoot of
-    Just dir => pure (Just (path dir))
-    Nothing => do
-      Just dir <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => pure Nothing
-      pure (if null dir then Nothing else Just (dir ++ "/prefix"))
-  let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
-  pure (Programs (path compiler) pfx flags timer o.timeout)
-
 worker : String -> String -> Options -> IO Int
 worker timer name o = do
   let Just dir = o.suite | Nothing => error "worker needs a suite"
+  let Just compiler = o.compiler | Nothing => error "--suite requires --compiler"
   Just cwd <- currentDir | Nothing => error "cannot resolve suite path"
-  tools <- toolsFor timer o
+  let path = absolute cwd
+  pfx <- case o.packageRoot of
+    Just root => pure (Just (path root))
+    Nothing => do
+      Just host <- getEnv "IDRIS_LLVM_HOSTED" | Nothing => pure Nothing
+      pure (if null host then Nothing else Just (host ++ "/prefix"))
+  let flags = maybe [] (\p => ["--prefix", p]) pfx ++ o.flags
+      tools = Programs (path compiler) pfx flags timer o.timeout
   start <- now
   scratch $ \tmp => do
-    outcome <- fixture tools (absolute cwd dir ++ "/" ++ name) tmp start
+    outcome <- fixture tools (path dir ++ "/" ++ name) tmp start
     elapsed <- now
     let (tag, msg) = report outcome
         detail = if null msg then "" else " -- " ++ joinBy " " (lines msg)
     putStr (name ++ "\t[" ++ tag ++ "] " ++ name ++ " (" ++ duration (elapsed - start) ++ ")" ++ detail ++ "\n")
     pure 0
-
-defaultJobs : IO Nat
-defaultJobs = do
-  Just count <- getEnv "IDRIS_LLVM_NCPU" | Nothing => pure 1
-  pure (max 1 (fromMaybe 1 (parsePositive count)))
 
 -- The processes run this same Idris driver. No fixture name becomes an
 -- option or shell expression, and the timer covers every compiler and case.
@@ -166,18 +157,20 @@ suite start o timer dir args = do
     | _ => error ("cannot enumerate " ++ path)
   groups <- for (sort (lines found)) $ \entry => do
     let name = last (split (== '/') entry)
-    when !(exists (entry ++ "/run")) (putStrLn ("[UNRUN] " ++ name ++ "/run (separate script)"))
+    for_ ["run", "check.py", "spec.py", "check.mjs"] $ \file =>
+      when !(exists (entry ++ "/" ++ file)) (putStrLn ("[SEPARATE] " ++ name ++ "/" ++ file ++ " (outside contracts)"))
     for [name, name ++ "/near", name ++ "/exclusive"] $ \n => do
       file <- firstExists (map ((path ++ "/" ++ n ++ "/") ++) ["Main.idr", "Main.idr.in", "variants"])
       pure (map (const n) file)
   let entries = catMaybes (concat groups)
   False <- pure (null entries) | True => error ("no contract fixtures in " ++ dir ++ " matching " ++ show pattern)
-  jobs <- maybe defaultJobs pure o.jobs
+  ncpu <- getEnv "IDRIS_LLVM_NCPU"
+  let jobs = max 1 (fromMaybe 1 (o.jobs <|> (ncpu >>= parsePositive)))
   self :: _ <- getArgs | [] => error "missing tool path"
   tool <- fromMaybe self <$> getEnv "IDRIS_LLVM_TOOL"
   False <- pure (isSuffixOf ".so" tool)
     | True => error "set IDRIS_LLVM_TOOL to the absolute path of the driver launcher"
-  progress <- newIORef (Pending entries empty (Totals 0 0 0 0))
+  progress <- newIORef (Pending entries empty (Totals 0 0 0 0 0))
   -- Own the worker workspace here too, so a worker that exits before
   -- reporting its result cannot strand its build directory.
   status <- scratch $ \tmp => do
@@ -189,10 +182,10 @@ suite start o timer dir args = do
   elapsed <- now
   putStrLn ("suite summary: passed=" ++ show c.passed ++ " failed=" ++ show c.failed ++
             " unsupported=" ++ show c.unsupported ++ " timed_out=" ++ show c.timedOut ++
-            " (" ++ duration (elapsed - start) ++ ")")
+            " unrun=" ++ show c.unrun ++ " (" ++ duration (elapsed - start) ++ ")")
   if status /= 0 || not (null missing) || not (null (Data.SortedMap.toList ready))
     then error ("incomplete contract worker results, exit " ++ show status ++ ", waiting for " ++ show (take 3 missing))
-    else pure (if c.failed + c.unsupported + c.timedOut == 0 then 0 else 1)
+    else pure (if c.failed + c.unsupported + c.timedOut + c.unrun == 0 then 0 else 1)
 
 unitCheck : String -> Maybe Integer -> String -> IO Int
 unitCheck timer timeout bin = do

@@ -85,7 +85,7 @@ complete budget tmp expected res = do
     | 3 => do line :: _ <- lines <$> diagnostic res | [] => pure (Unsupported "unsupported")
               pure (Unsupported line)
     | code => pure (Failed ("compiler exit " ++ show code ++ ": " ++ substr 0 200 !(diagnostic res)))
-  let Run cases = expected | _ => pure (Unsupported "compiled only: missing runtime contract for separate run script")
+  let Run cases = expected | _ => pure (Unrun "compiled only: runtime checks require the separate run script")
   runCases budget tmp cases
 
 execute : Tools -> Budget -> String -> String -> String -> IO Outcome
@@ -120,6 +120,7 @@ variants tools budget dir tmp i (value :: rest) = do
     Passed _ => variants tools budget dir tmp (S i) rest
     TimedOut msg => pure (TimedOut (tag ++ msg))
     Unsupported msg => pure (Unsupported (tag ++ msg))
+    Unrun msg => pure (Unrun (tag ++ msg))
     other => pure (Failed (tag ++ snd (report other)))
   where
     nonempty : File -> IO Bool

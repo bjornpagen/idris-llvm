@@ -1,8 +1,10 @@
+[SEPARATE] manual/run (outside contracts)
 [PASSED] holds-cause
 [PASSED] holds-crash
 [PASSED] holds-exit
 [PASSED] holds-output
 [FAILED] holds-output/near -- case input: stdout mismatch (got "20\n", want "21\n")
+[UNRUN] manual -- compiled only: runtime checks require the separate run script
 [FAILED] misspelt -- invalid case entries: ["input/expected-stdot"]
 [FAILED] no-crash -- case input: expected exit 1, got 0 (stderr="")
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
@@ -12,4 +14,4 @@
 [FAILED] wrong-exit -- case input: expected exit 0, got 7 (stderr="")
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
-suite summary: passed=4 failed=10 unsupported=0 timed_out=0
+suite summary: passed=4 failed=10 unsupported=0 timed_out=0 unrun=1

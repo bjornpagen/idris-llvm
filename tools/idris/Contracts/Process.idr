@@ -14,7 +14,7 @@ import System.File.Buffer
 %default total
 
 public export
-data Outcome = Passed String | Failed String | Unsupported String | TimedOut String
+data Outcome = Passed String | Failed String | Unsupported String | TimedOut String | Unrun String
 
 export
 report : Outcome -> (String, String)
@@ -22,6 +22,7 @@ report (Passed s) = ("PASSED", s)
 report (Failed s) = ("FAILED", s)
 report (Unsupported s) = ("UNSUPPORTED", s)
 report (TimedOut s) = ("TIMED_OUT", s)
+report (Unrun s) = ("UNRUN", s)
 
 export
 now : IO Integer
