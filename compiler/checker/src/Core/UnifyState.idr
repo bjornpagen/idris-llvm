@@ -806,7 +806,7 @@ newDelayed {vars} fc rig env n ty
 |||   `recover`.
 ||| - `Ctxt` (`Defs`: `gamma` staged overlay + `branchDepth`, `frontiers`,
 |||   hints, warnings, namespaces, options) is branched before the trial so
-|||   context writes stay in persistent `staging`/`overlayResolved` and cannot
+|||   context writes stay in persistent `staging`/`resolvedAs` and cannot
 |||   leak into the base array on rollback.
 ||| - Every extra `Ref` mutated inside the trial (`DLY`, `EST`, `Syn`, etc.)
 |||   MUST be listed in the `Ledger` passed to `speculate`/`attempt`/`recover`

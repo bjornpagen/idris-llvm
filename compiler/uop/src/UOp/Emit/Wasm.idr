@@ -439,7 +439,7 @@ boundary ctx attrs ops ds =
     branch i = ["call" ++ i ++ ":", "%r" ++ i ++ " = call i32 @__idris_invoke_" ++ i ++ "()", "ret i32 %r" ++ i]
 
 export
-emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either WasmError String
+emitWasm : UIRModule -> LayoutTable -> LlvmEmitOptions -> List Bits8 -> Either WasmError (List String)
 emitWasm m layouts opts contract = do
   (ops, defs) <- either (Left . ErrWasmContract) Right (decodeRelease contract)
   () <- traverse_ (\f => traverse_ (checkNode f.fnName) f.nodes) m.fns

@@ -39,6 +39,7 @@ import Idris.REPL.Opts
 import Idris.Resident
 import Idris.Snapshot
 import Idris.Syntax
+import Libraries.Data.NameMap as Names
 import System
 import System.Directory
 import System.File
@@ -97,8 +98,43 @@ buildPkgTtc bdir seqDecl = do
     ignore (checkSnapshot (emptySnapshot Nothing) PublishDisk noExtraObservables noMemoryCache Nothing [(mObs, Just (bdir ++ "/Obs.idr"))])
   pure (bdir ++ "/ttc/" ++ show ttcVersion)
 
+-- Three distinct generated names deliberately share a trie path. Restoring
+-- a trial must forget its shadow and permit a different use of the slot.
+resolution : IO ()
+resolution = runCore $ do
+  c <- newRef Ctxt !initDefs
+  stem <- intern "trial"
+  let a = MN stem 7
+      b = MN stem 4294967303
+      d = MN stem 8589934599
+  coreLift $ require (Names.hashName a == Names.hashName b && Names.hashName b == Names.hashName d)
+    "collision control"
+  i <- resolveName a
+  saved <- branch
+  j <- addName a
+  ignore branch
+  k <- resolveName b
+  commit
+  nested <- get Ctxt
+  coreLift $ require (j /= i && k /= j && getNameID a nested.gamma == Just j &&
+    getNameID b nested.gamma == Just k && getNameID a saved.gamma == Just i)
+    "nested shadow"
+  put Ctxt saved
+  ignore branch
+  u <- resolveName d
+  commit
+  restored <- get Ctxt
+  coreLift $ require (u == j && getNameID a restored.gamma == Just i &&
+    getNameID b restored.gamma == Nothing && getNameID d restored.gamma == Just u)
+    "name leaked across rollback"
+  v <- resolveName b
+  allNames <- get Ctxt
+  coreLift $ require (map (\n => getNameID n allNames.gamma) [a,b,d] == map Just [i,v,u])
+    "collision bucket lost a name"
+
 main : IO ()
 main = do
+  resolution
   args <- getArgs
   let (workDir, pkgRoot) =
         case args of

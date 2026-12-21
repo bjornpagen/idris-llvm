@@ -231,7 +231,8 @@ emitAllST mod =
   in do indexSteps mod.sumSccGroup sh.releases
         emitShardST mod (any needsSharedPop sh.releases) sh
 
--- 3. Canonical Linear-Time LLVM 24 `.ll` Module Rendering (`fastConcat`)
+-- Preserve function boundaries through the file sink. Joining the functions
+-- here would keep several complete copies of the largest section live.
 
 resolveTripleAndDL : LlvmEmitOptions -> (String, String)
 resolveTripleAndDL opts =
@@ -239,7 +240,7 @@ resolveTripleAndDL opts =
     then (targetTriple (TgtPtx PtxSm86), targetDataLayout (TgtPtx PtxSm86))
     else (targetTriple opts.target.targetId, opts.target.dataLayout)
 
-renderModuleWithNameST : ModCtx s -> String -> ST s String
+renderModuleWithNameST : ModCtx s -> String -> ST s (List String)
 renderModuleWithNameST mod srcName = do
   let (triple, dl) = resolveTripleAndDL mod.opts
   chunks <- newSTVec 16
@@ -252,10 +253,12 @@ renderModuleWithNameST mod srcName = do
   unlessST (isNil gs) (do _ <- pushSTVec chunks "\n"; _ <- pushSTVec chunks (fastUnlines gs); pure ())
   ds <- toListSTVec mod.externDecls
   unlessST (isNil ds) (do _ <- pushSTVec chunks "\n"; _ <- pushSTVec chunks (fastUnlines ds); pure ())
-  hs <- toListSTVec mod.helperFns
-  unlessST (isNil hs) (do _ <- pushSTVec chunks "\n"; _ <- pushSTVec chunks (fastJoinBy "\n" hs); pure ())
-  fs <- toListSTVec mod.emittedFns
-  unlessST (isNil fs) (do _ <- pushSTVec chunks "\n"; _ <- pushSTVec chunks (fastJoinBy "\n" fs); pure ())
+  let emitFn = \body => do
+        _ <- pushSTVec chunks "\n"
+        _ <- pushSTVec chunks body
+        pure ()
+  forEachVecST mod.helperFns emitFn
+  forEachVecST mod.emittedFns emitFn
   nAttrs <- lenSTVec mod.attrGroupList
   whenST (nAttrs > 0) $ do
     attrLines <- newSTVec nAttrs
@@ -320,11 +323,10 @@ renderModuleWithNameST mod srcName = do
     _ <- pushSTVec chunks "\n"
     _ <- pushSTVec chunks (fastUnlines ml)
     pure ()
-  allChunks <- toListSTVec chunks
-  pure (fastConcat allChunks)
+  toListSTVec chunks
 
 public export
-renderModuleST : ModCtx s -> ST s String
+renderModuleST : ModCtx s -> ST s (List String)
 renderModuleST mod =
   let srcName = if mod.opts.programName == "" then "idris_module" else mod.opts.programName
   in renderModuleWithNameST mod srcName
@@ -336,7 +338,7 @@ record Emission (0 plan : List CguShard) where
   units : List EmittedShard
   0 ordered : map (.shardIdx) units = map (.shardIdx) plan
 
-emitOrdered : (shards : List CguShard) -> (CguShard -> ST s (Either String String)) ->
+emitOrdered : (shards : List CguShard) -> (CguShard -> ST s (Either String (List String))) ->
               ST s (Either String (Emission shards))
 emitOrdered [] _ = pure (Right (Emitted [] Refl))
 emitOrdered (sh :: rest) render = do

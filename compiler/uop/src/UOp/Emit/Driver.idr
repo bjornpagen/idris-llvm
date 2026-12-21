@@ -1415,7 +1415,7 @@ public export
 record EmittedShard where
   constructor MkEmittedShard
   shardIdx : Nat
-  llvmIr   : String
+  llvmIr   : List String
 
 hexNibble32 : Bits32 -> Char
 hexNibble32 n =
@@ -1552,10 +1552,20 @@ buildCguJob opts w =
         then job (Invoke (optThinBcArgs tc tp w.rawLl w.activeOut) Together) []
         else job (Invoke (emitObjArgs tc tp opts.optimize w.rawLl w.activeOut) (SaveStderr w.warnLog)) sizes
 
-writeAllShards : List (CguWork, String) -> IO (Either String ())
+export
+putIr : File -> List String -> IO (Either FileError ())
+putIr file [] = pure (Right ())
+putIr file (chunk :: rest) = do
+  Right () <- fPutStr file chunk | Left err => pure (Left err)
+  putIr file rest
+
+writeIr : String -> List String -> IO (Either FileError ())
+writeIr path ir = withFile path WriteTruncate pure (\file => putIr file ir)
+
+writeAllShards : List (CguWork, List String) -> IO (Either String ())
 writeAllShards [] = pure (Right ())
 writeAllShards ((w, ir) :: rest) = do
-  Right () <- writeFile w.rawLl ir
+  Right () <- writeIr w.rawLl ir
     | Left err => pure (Left ("cannot write temporary IR " ++ w.rawLl ++ ": " ++ show err))
   writeAllShards rest
 
@@ -1698,7 +1708,7 @@ nativeStack opts plan frames =
     chargePackage acc pkg = foldl chargeLeaf (foldl charge acc pkg.helpers) pkg.leaves
 
 covering
-runSingleArtifactPipeline : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
+runSingleArtifactPipeline : StackPlan -> List String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
 runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
   let tc       = opts.toolchain
       tp       = opts.target
@@ -1706,11 +1716,11 @@ runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
       postBc   = baseTmp ++ ".post.bc"
   if opts.emit == EmitLlvm && not opts.optimize
     then do
-      Right () <- writeFile outPath llvmIrText
+      Right () <- writeIr outPath llvmIrText
         | Left err => pure (Left ("cannot write " ++ outPath ++ ": " ++ show err))
       pure (Right (MkDriverResult outPath (MkStackReport 0 0)))
     else do
-      Right () <- writeFile rawLl llvmIrText
+      Right () <- writeIr rawLl llvmIrText
         | Left err => pure (Left ("cannot write temporary IR " ++ rawLl ++ ": " ++ show err))
       -- LLVM copies its input path into ModuleID. Read from stdin so that
       -- temporary names never leak into the emitted text.
@@ -1743,14 +1753,14 @@ runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
 -- No host startup, sysroot, hidden imports or native stack probes are
 -- legal in a freestanding library. Its closed runtime links with wasm-ld.
 covering
-compileWasm : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
+compileWasm : StackPlan -> List String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
 compileWasm plan ir opts out tmp = do
   let tc = opts.toolchain
       tp = opts.target
       src = tmp ++ ".ll"
       bc = tmp ++ ".bc"
       obj = if opts.emit == EmitExe then tmp ++ ".o" else out
-  Right () <- writeFile src ir | Left err => pure (Left ("cannot write " ++ src ++ ": " ++ show err))
+  Right () <- writeIr src ir | Left err => pure (Left ("cannot write " ++ src ++ ": " ++ show err))
   Right _ <- runStep "opt(wasm64)" (optO3Args tc tp opts.optimize False src bc)
     | Left err => pure (Left err)
   let codegen = [tc.llvmDir ++ "/llc", if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",

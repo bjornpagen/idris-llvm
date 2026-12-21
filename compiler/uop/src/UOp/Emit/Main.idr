@@ -354,7 +354,9 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) product planned 
                    (\() => emitLlvmShards (emissionModule planned) (emissionLayouts planned) emitOpts plan)
           either failExit (pure . units) res
       case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
-        (True, first :: _) => putStr first.llvmIr
+        (True, first :: _) => do
+          Right () <- putIr stdout first.llvmIr | Left err => failExit (show err)
+          pure ()
         _ => do
           Right reactor <- reactorFrames tc packages | Left err => failExit err
           cacheDir <- resolveLtoCacheDir cli.ltoCache

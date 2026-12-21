@@ -352,7 +352,17 @@ record LowerState where
   ioUnwrapFnMap    : NameMap (Maybe IOUnwrapKind)
   ioBindFnMap      : NameMap (Maybe IOBindSpec)
   inlineAcyclicMap : NameMap Bool
+  constructorTypes : NameMap ClosedTerm
   seqCache : SeqCache
+
+export
+initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerState
+initialLowerState buf mods tracing imports =
+  MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty
+    empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False Nothing 0)
+    empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
+    imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
+    NameMap.empty NameMap.empty NameMap.empty emptySeqCache
 
 public export
 data LSt : Type where

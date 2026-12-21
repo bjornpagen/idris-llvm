@@ -2,11 +2,11 @@
 -- Copyright (c) 2020 Edwin Brady
 module Libraries.Data.NameMap
 
--- Persistent binary PATRICIA hash trie over `Name` with 60-bit fixnum hashes.
+-- Persistent binary PATRICIA hash trie over interned names.
 --
 -- Every `Branch` holds exactly two immutable children (`left` and `right`),
 -- `Leaf1` holds a single entry with zero list allocation, and `LeafMany` holds
--- at least two distinct entries sharing a 60-bit hash. No bitmap/length
+-- at least two distinct entries sharing a hash. No bitmap/length
 -- convention, no `Vect` walks, no level-fuel bound, no partial index lookups,
 -- and no mutable reference cycles.
 
@@ -17,34 +17,19 @@ import Core.Name
 Key : Type
 Key = Name
 
--- Fast deterministic structural hash over interned Ids and tags
--- (zero string hashing). Matches `Eq Name` exactly: `DN _ n` ignores its
--- display identifier. Finalized with splitmix64 and masked to 60 bits so every
--- hash fits in a non-negative Chez fixnum while staying collision-free in
--- practice (and exact on any 60-bit collision via `LeafMany`).
-mixConst : Bits64
-mixConst = 0x9E3779B97F4A7C15
-
+-- A hash selects a path. At the leaf even a collision compares full names.
+-- The intermediate products fit in a fixnum on the bootstrap host.
 %inline
-stepHash : Bits64 -> Bits64 -> Bits64
-stepHash h x =
-  let z = prim__xor_Bits64 h (x + mixConst + prim__shl_Bits64 h 6 + prim__shr_Bits64 h 2)
-  in z * mixConst
-
-%inline
-fmix64 : Bits64 -> Bits64
-fmix64 z0 =
-  let z1 = prim__xor_Bits64 z0 (prim__shr_Bits64 z0 30) * 0xBF58476D1CE4E5B9
-      z2 = prim__xor_Bits64 z1 (prim__shr_Bits64 z1 27) * 0x94D049BB133111EB
-  in prim__xor_Bits64 z2 (prim__shr_Bits64 z2 31)
+stepHash : Bits32 -> Bits32 -> Bits32
+stepHash h x = prim__xor_Bits32 h x * 16777619
 
 -- Tail-recursive accumulator hash over `Name` using cached O(1) `nsHash`.
 -- Matches `Eq Name` exactly: `DN _ n` ignores its display identifier.
-hashRawAcc : Bits64 -> Name -> Bits64
+hashRawAcc : Bits32 -> Name -> Bits32
 hashRawAcc acc (NS ns (UN (Basic i))) =
-  stepHash (stepHash (stepHash acc 0) (nsHash ns)) (cast (identId i))
+  stepHash (stepHash (stepHash acc 0) (cast (nsHash ns))) (cast (identId i))
 hashRawAcc acc (NS ns n) =
-  hashRawAcc (stepHash (stepHash acc 1) (nsHash ns)) n
+  hashRawAcc (stepHash (stepHash acc 1) (cast (nsHash ns))) n
 hashRawAcc acc (UN (Basic i)) =
   stepHash (stepHash acc 2) (cast (identId i))
 hashRawAcc acc (UN (Field i)) =
@@ -68,9 +53,9 @@ hashRawAcc acc (Resolved x) =
 
 export %inline
 hashName : Name -> Int
-hashName n = cast (prim__and_Bits64 (fmix64 (hashRawAcc mixConst n)) 0x0FFFFFFFFFFFFFFF)
+hashName n = cast (hashRawAcc 2166136261 n)
 
--- Highest set bit (power of two in `{2^0 .. 2^59}`) of positive `Int` `h1 `xor` h2`.
+-- Highest differing bit of two paths.
 %inline
 highestBitPos : Int -> Int
 highestBitPos x0 =
@@ -79,8 +64,7 @@ highestBitPos x0 =
       x3 = prim__or_Int x2 (prim__shr_Int x2 4)
       x4 = prim__or_Int x3 (prim__shr_Int x3 8)
       x5 = prim__or_Int x4 (prim__shr_Int x4 16)
-      x6 = prim__or_Int x5 (prim__shr_Int x5 32)
-  in prim__xor_Int x6 (prim__shr_Int x6 1)
+  in prim__xor_Int x5 (prim__shr_Int x5 1)
 
 %inline
 maskPrefix : Int -> Int -> Int

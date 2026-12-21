@@ -45,15 +45,15 @@ returnsType rawTm = case fst (unwindApp rawTm) of
 data PiHead : Type where
   NonPi : PiHead
   Arrow : {0 vs : Scope} -> {0 x : Name} ->
-          SizeOf vs -> SubstEnv vs [] -> Term vs -> Term (x :: vs) -> PiHead
+          SizeOf vs -> SubstEnv vs [] -> RigCount -> Term vs -> Term (x :: vs) -> PiHead
 
 piHead : {auto c : Ref Ctxt Defs} -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core PiHead
-piHead sz env (Bind _ _ (Pi _ _ _ dom) sc) = pure (Arrow sz env dom sc)
+piHead sz env (Bind _ _ (Pi _ rig _ dom) sc) = pure (Arrow sz env rig dom sc)
 piHead _ _ (TType {}) = pure NonPi
 piHead sz env t = do
-  Bind _ _ (Pi _ _ _ dom) sc <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed t))
+  Bind _ _ (Pi _ rig _ dom) sc <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed t))
     | _ => pure NonPi
-  pure (Arrow zero [] dom sc)
+  pure (Arrow zero [] rig dom sc)
 
 ||| Positions in a TyCon's Pi telescope whose domain is itself a function.
 hoParamPositions : {auto c : Ref Ctxt Defs} -> Name -> Core NatSet
@@ -64,7 +64,7 @@ hoParamPositions fullN = do
   where
     scan : Nat -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core NatSet
     scan i sz env rawTy = do
-      Arrow n sub dom sc <- piHead sz env rawTy | NonPi => pure NatSet.empty
+      Arrow n sub _ dom sc <- piHead sz env rawTy | NonPi => pure NatSet.empty
       domain <- piHead n sub dom
       rest <- scan (S i) (suc n) (Erased EmptyFC Placeholder :: sub) sc
       pure $ case domain of
@@ -139,6 +139,19 @@ extractHoInstClosed fullN args = do
 data RelBatch : Type where
 
 data ExVisited : Type where
+
+-- The declaration is closed and fixed throughout lowering. Relevance
+-- depends on the current arguments and fixed point, so only share the type.
+constructorType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                  Name -> Core (Maybe ClosedTerm)
+constructorType cn = do
+  name <- toFullNames cn
+  Nothing <- pure (NameMap.lookup name (!(get LSt)).constructorTypes)
+    | Just ty => pure (Just ty)
+  Just def <- lookupCtxtExact name (!(get Ctxt)).gamma | Nothing => pure Nothing
+  ty <- unfoldPiSpine Env.empty def.type >>= toFullNames
+  update LSt { constructorTypes $= NameMap.insert name ty }
+  pure (Just ty)
 
 -- The first visit follows source order and publishes an empty lower
 -- bound before descending. Only a reader of an improved bound needs to
@@ -289,30 +302,29 @@ mutual
   walkExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                     {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
                     List (Name, TypeArguments) -> NatSet -> NatSet -> IntMap ClosedTerm -> Nat -> ClosedTerm -> Core Bool
-  walkExistential seen retBound tyFnBound bMap pos rawTy = do
-    ty <- normaliseTypeTerm rawTy
-    case ty of
-      Bind _ _ (Pi _ rig _ dom) sc =>
-        let sub = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) in
-        if isErased rig
-          then do
-            ex <- if NatSet.elem pos retBound then pure False else isRelevantInTypeWith FinSpine [] [] 0 sc
-            if ex then pure True else walkExistential seen retBound tyFnBound bMap (S pos) (subst sub sc)
-          else if NatSet.elem pos tyFnBound then pure True
-          else do
-            ex <- typeHasExistentialWith seen dom
-            if ex then pure True else walkExistential seen retBound tyFnBound bMap (S pos) (subst sub sc)
-      _ => pure False
+  walkExistential seen retBound tyFnBound bMap = walk zero []
+    where
+      -- Keep the original telescope. Only a free erased binder asks about
+      -- its entire scope. A stored field asks about its own domain.
+      walk : SizeOf vs -> SubstEnv vs [] -> Nat -> Term vs -> Core Bool
+      walk sz env pos raw = do
+        Arrow n sub rig dom sc <- piHead sz env raw | NonPi => pure False
+        let value = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
+        ex <- if isErased rig then
+                if NatSet.elem pos retBound then pure False else do
+                  Bind _ _ (Pi {}) body <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed raw))
+                    | _ => throw (InternalError "lost constructor binder during relevance analysis")
+                  isRelevantInTypeWith FinSpine [] [] 0 body
+              else if NatSet.elem pos tyFnBound then pure True
+              else typeHasExistentialWith seen (substs n sub (Core.Name.Scoped.embed dom))
+        if ex then pure True else walk (suc n) (value :: sub) (S pos) sc
 
   anyCtorExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                        {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
                        List (Name, TypeArguments) -> NatSet -> List ClosedTerm -> List Name -> Core Bool
   anyCtorExistential _ _ _ [] = pure False
   anyCtorExistential seen allPos args (cn :: cns) = do
-    defs <- get Ctxt
-    fullC <- toFullNames cn
-    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => anyCtorExistential seen allPos args cns
-    cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+    Just cTy <- constructorType cn | Nothing => anyCtorExistential seen allPos args cns
     case binderParamMap allPos args cTy of
       Nothing => anyCtorExistential seen allPos args cns
       Just bMap => do
@@ -355,10 +367,7 @@ mutual
                  (Name, Bool) -> List (Nat, ClosedTerm) -> List Name -> NatSet -> Core NatSet
   scanCtorsRel _ _ [] acc = pure acc
   scanCtorsRel query@(tyName, exact) instArgs (cn :: cns) acc = do
-    defs <- get Ctxt
-    fullC <- toFullNames cn
-    Just cdef <- lookupCtxtExact fullC defs.gamma | Nothing => scanCtorsRel query instArgs cns acc
-    cTy <- unfoldPiSpine Env.empty cdef.type >>= toFullNames
+    Just cTy <- constructorType cn | Nothing => scanCtorsRel query instArgs cns acc
     let (retArgs, recursive) = peelCtorRet 0 cTy
     let barePairs = mapMaybe (\(i, b, _, _) => map (i,) b) retArgs
     let bound = map snd barePairs

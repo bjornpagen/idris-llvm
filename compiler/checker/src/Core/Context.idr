@@ -64,16 +64,12 @@ initSize = 10000
 initCtxtS : Ref Interned Idents -> Ref Tally WorkDone -> Int -> Core Context
 initCtxtS ids work s
     = do aref <- coreLift (Array.World.new s)
-         baseRes <- coreLift newBaseResolved
          resolving <- coreLift (Array.World.new 64)
          unimporting <- coreLift (newIORef noneUnimported)
          pure $ MkContext
             { firstEntry = 0
             , nextEntry = 0
             , resolvedAs = empty
-            , baseResolved = baseRes
-            , baseWatermark = 0
-            , overlayResolved = empty
             , possibles = empty
             , content = aref
             , branchDepth = 0
@@ -114,41 +110,14 @@ written ctxt idx slot = do
     | NoSlot => throw (InternalError ("the context's table has no slot for the index " ++ show idx))
   pure ()
 
-newEntryHashed : Bits64 -> Name -> Context -> Core (Int, Context)
-newEntryHashed h n ctxt
+newEntry : Name -> Context -> Core (Int, Context)
+newEntry n ctxt
     = do let idx = nextEntry ctxt
          -- An index a restored Defs hands out again is claimed afresh; a
          -- fresh one is one past the last.
          written ctxt idx (ClaimedFor n)
-         if branchDepth ctxt == 0
-            then case lookup n (overlayResolved ctxt) of
-                      Just _ =>
-                        pure (idx, { nextEntry := idx + 1,
-                                     resolvedAs $= insert n idx,
-                                     overlayResolved $= insert n idx,
-                                     possibles $= addPossible n idx
-                                   } ctxt)
-                      Nothing => do
-                        inserted <- coreLift (baseTryInsert ctxt.baseResolved h n idx ctxt.baseWatermark)
-                        if inserted
-                           then pure (idx, { nextEntry := idx + 1,
-                                             resolvedAs $= insert n idx,
-                                             baseWatermark := idx + 1,
-                                             possibles $= addPossible n idx
-                                           } ctxt)
-                           else pure (idx, { nextEntry := idx + 1,
-                                             resolvedAs $= insert n idx,
-                                             overlayResolved $= insert n idx,
-                                             possibles $= addPossible n idx
-                                           } ctxt)
-            else pure (idx, { nextEntry := idx + 1,
-                              resolvedAs $= insert n idx,
-                              overlayResolved $= insert n idx,
-                              possibles $= addPossible n idx
-                            } ctxt)
-
-newEntry : Name -> Context -> Core (Int, Context)
-newEntry n ctxt = newEntryHashed (hashName n) n ctxt
+         pure (idx, { nextEntry := idx + 1, resolvedAs $= insert n idx,
+                      possibles $= addPossible n idx } ctxt)
 
 ||| The slot at `idx`: none for an index the context never made. Its type is
 ||| written here, since the table's type, abstract, fixes no element type a
@@ -171,41 +140,16 @@ setEntry : Context -> Int -> ContextEntry -> Core ()
 setEntry ctxt idx entry
     = written ctxt idx (HoldsEntry entry)
 
--- Fast `Core` name-to-id lookup via the two-tier overlay + monotonic flat
--- `BaseResolved` table; always agrees with pure `getNameID`.
-lookupNameIDM : Name -> Context -> Core (Maybe Int)
-lookupNameIDM (Resolved idx) _ = pure (Just idx)
-lookupNameIDM n ctxt
-    = case lookup n (overlayResolved ctxt) of
-           Just idx => pure (Just idx)
-           Nothing => coreLift (baseLookup ctxt.baseResolved n ctxt.baseWatermark)
-
--- Get the position of the next entry in the context array, growing the
--- array if it's out of bounds.
--- Updates the context with the mapping from name to index
-export
-getPosition : Name -> Context -> Core (Int, Context)
-getPosition (Resolved idx) ctxt = pure (idx, ctxt)
-getPosition n ctxt
-    = case lookup n (overlayResolved ctxt) of
-           Just idx => pure (idx, ctxt)
-           Nothing => do
-             let h = hashName n
-             Just idx <- coreLift (baseLookupHashed ctxt.baseResolved h n ctxt.baseWatermark)
-               | Nothing => newEntryHashed h n ctxt
-             pure (idx, ctxt)
-
-newAlias : Name -> Name -> Context -> Core Context
-newAlias alias full ctxt
-    = do (idx, ctxt) <- getPosition full ctxt
-         pure $ { possibles $= addAlias alias full idx } ctxt
-
--- Public, so that a proof over the context reads off this definition that
--- a resolved name is its own entry.
 public export
 getNameID : Name -> Context -> Maybe Int
-getNameID (Resolved idx) ctxt = Just idx
+getNameID (Resolved idx) _ = Just idx
 getNameID n ctxt = lookup n (resolvedAs ctxt)
+
+export
+getPosition : Name -> Context -> Core (Int, Context)
+getPosition n ctxt = case getNameID n ctxt of
+    Just idx => pure (idx, ctxt)
+    Nothing => newEntry n ctxt
 
 -- Add the name to the context, or update the existing entry if it's already
 -- there.
@@ -276,16 +220,12 @@ export
 lookupCtxtExactById : Int -> Context -> Core (Maybe GlobalDef)
 lookupCtxtExactById idx ctxt = lookupCtxtExactByIdWith (lookupReturns ctxt) idx ctxt
 
--- A name's entry: the name is turned into its index once (`lookupNameIDM`),
+-- A name's entry: the name is turned into its index once,
 -- and the entry at the index is a staged one if there is one.
 export
 lookupContextEntry : Name -> Context -> Core (Maybe (Int, ContextEntry))
-lookupContextEntry (Resolved idx) ctxt
-    = do Just entry <- entryById idx ctxt
-              | Nothing => pure Nothing
-         pure (Just (idx, entry))
 lookupContextEntry n ctxt
-    = do Just idx <- lookupNameIDM n ctxt
+    = do Just idx <- pure (getNameID n ctxt)
               | Nothing => pure Nothing
          Just entry <- entryById idx ctxt
               | Nothing => pure Nothing
@@ -293,12 +233,8 @@ lookupContextEntry n ctxt
 
 export
 lookupCtxtExactI : Name -> Context -> Core (Maybe (Int, GlobalDef))
-lookupCtxtExactI (Resolved idx) ctxt
-    = do Just def <- lookupCtxtExactById idx ctxt
-              | Nothing => pure Nothing
-         pure (Just (idx, def))
 lookupCtxtExactI n ctxt
-    = do Just idx <- lookupNameIDM n ctxt
+    = do Just idx <- pure (getNameID n ctxt)
               | Nothing => pure Nothing
          Just def <- lookupCtxtExactById idx ctxt
               | Nothing => pure Nothing
@@ -339,9 +275,8 @@ lookupUnimportedWith _ _ _ = pure Nothing
 
 export
 lookupCtxtExactWith : LookupScope -> Name -> Context -> Core (Maybe GlobalDef)
-lookupCtxtExactWith scope (Resolved idx) ctxt = lookupCtxtExactByIdWith scope idx ctxt
 lookupCtxtExactWith scope n ctxt
-    = case !(lookupNameIDM n ctxt) of
+    = case getNameID n ctxt of
            Just idx => lookupCtxtExactByIdWith scope idx ctxt
            Nothing => lookupUnimportedWith scope n ctxt
 
@@ -430,17 +365,7 @@ commitCtxt ctxt
                       -- branch
                       do traverse_ (\(idx, val) => setEntry ctxt idx val)
                                    (toList (staging ctxt))
-                         if NameMap.null (overlayResolved ctxt)
-                            then pure ({ staging := empty,
-                                         branchDepth := 0 } ctxt)
-                            else do (wm', ov') <- coreLift (baseCommitOverlay ctxt.baseResolved
-                                                                              ctxt.baseWatermark
-                                                                              ctxt.nextEntry
-                                                                              ctxt.overlayResolved)
-                                    pure ({ staging := empty,
-                                            branchDepth := 0,
-                                            baseWatermark := wm',
-                                            overlayResolved := ov' } ctxt)
+                         pure ({ staging := empty, branchDepth := 0 } ctxt)
                  else pure ({ branchDepth := d - 1 } ctxt)
 
 ||| Produce a new global definition with a lot of default values
@@ -501,7 +426,7 @@ interface HasNames a where
 -- Resolving a name is a lookup of its index, and looks up no definition.
 indexedNameM : Context -> Name -> Core Name
 indexedNameM _ n@(Resolved _) = pure n
-indexedNameM gam n = maybe n Resolved <$> lookupNameIDM n gam
+indexedNameM gam n = pure (maybe n Resolved (getNameID n gam))
 
 ||| The context's names of a module's file (`resolvedIn`), each slot the
 ||| entry a name of the file's table resolves to: made empty the first time
@@ -532,7 +457,7 @@ resolvedName gam names tables k
          Nothing <- coreLift (readArray names at)
            | Just r => pure r
          let n = tableName tables k
-         case !(lookupNameIDM n gam) of
+         case getNameID n gam of
               Just i => do let r = Resolved i
                            ignore (coreLift (writeArray names at r))
                            pure r
@@ -675,7 +600,7 @@ resolvedNames : Context -> OnNames
 resolvedNames gam = MkOnNames (indexedNameM gam) resolveMeta
   where
     resolveMeta : Name -> Int -> Core (Name, Int)
-    resolveMeta x i = maybe (x, i) (MkPair x) <$> lookupNameIDM x gam
+    resolveMeta x i = pure (maybe (x, i) (MkPair x) (getNameID x gam))
 
 export
 HasNames (Term vars) where
@@ -1654,8 +1579,8 @@ addContextAlias alias full
          -- Check presence without decoding an existing coded TTC entry.
          Nothing <- lookupContextEntry alias (gamma defs)
              | _ => pure () -- Don't add the alias if the name exists already
-         gam' <- newAlias alias full (gamma defs)
-         put Ctxt ({ gamma := gam' } defs)
+         (idx, gam) <- getPosition full (gamma defs)
+         put Ctxt ({ gamma := { possibles $= addAlias alias full idx } gam } defs)
 
 export
 addBuiltin : {arity : _} ->
