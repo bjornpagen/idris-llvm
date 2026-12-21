@@ -25,7 +25,7 @@ usage = putStrLn $ unlines
   [ "./dev bootstrap | doctor | runtime | build | compiler | metal-run"
   , "./dev test [--filter GLOB] [-j N] [-v] | uop-check | wasm-test | self"
   , "./dev contracts --help | check-archive | verify-prefix"
-  , "./dev configure | archive-test ARCHIVE | archive-check | wasm-check | checker-test"
+  , "./dev configure | archive-test ARCHIVE | archive-check | wasm-check | checker-test | resident-test"
   , "./dev self-plan FILE | bench-build DIR NAME ID SECONDS"
   , "./dev package-check FILE.ipkg | gpu-check FILE... | devices"
   , "./dev contractions [--warmups N] [--runs N] | bench --help" ]
@@ -34,6 +34,12 @@ require : IO Bool -> IO ()
 require run = do
   True <- run | False => exitFailure
   pure ()
+
+hostedDir : IO String
+hostedDir = do
+  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
+  let fallback = root ++ "/build/hosted/current"
+  maybe fallback (\d => if null d then fallback else d) <$> getEnv "IDRIS_LLVM_HOSTED"
 
 dispatch : List String -> IO ()
 dispatch [] = usage
@@ -44,10 +50,10 @@ dispatch ("wasm-check" :: args) = require (Wasm.run args)
 dispatch ("contracts" :: args) = require ((== 0) <$> runContracts args)
 dispatch ("archive-check" :: args) = require (Archive.check args)
 dispatch ("checker-test" :: compiler :: packages :: _) = require (CheckerTest.run compiler packages)
-dispatch ("checker-test" :: _) = do
-  Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => die "missing IDRIS_LLVM_ROOT"
-  let dir = root ++ "/build/hosted/current"
-  require (CheckerTest.run (dir ++ "/exec/idris-llvm") (dir ++ "/prefix"))
+dispatch ("checker-test" :: _) =
+  hostedDir >>= \d => require (CheckerTest.run (d ++ "/exec/idris-llvm") (d ++ "/prefix"))
+dispatch ("resident-test" :: dir :: _) = require (CheckerTest.runResident dir)
+dispatch ("resident-test" :: _) = hostedDir >>= require . CheckerTest.runResident
 dispatch ("package-check" :: args) = require (checkPackage args)
 dispatch ("bench" :: args) = require (Bench.run args)
 dispatch ["bench-build", dir, name, cid, secs] = require (Bench.Compile.build dir name cid secs)
@@ -64,6 +70,7 @@ dispatch ("test" :: args) = do
   when full $ do
     require (PackageTest.run compiler packages)
     require (CheckerTest.run compiler packages)
+    require (CheckerTest.runResident dir)
     require ((== 0) <$> System.system "sh tests/harness-cases/run")
   let suite = ["--suite","tests","--compiler",compiler,"--prefix",packages] ++ args
   putStrLn "Checked runtime"

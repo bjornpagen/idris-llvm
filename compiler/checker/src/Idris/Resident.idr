@@ -717,19 +717,15 @@ cancel : HasIO io =>
          io (Either ResidentError (ResidentEnvelope Bool))
 cancel svc vid wid = withView svc vid $ \ref, st, vw => do
   let vw' = { cancelledWaiters $= SortedSet.insert wid } vw
-  case SortedMap.lookup wid st.waiterToKey of
-    Nothing => do
-      writeIORef ref ({ views $= SortedMap.insert vid vw' } st)
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovCancelled ActCancel True))
-    Just key => do
-      let rem = filter (/= wid) (fromMaybe [] (SortedMap.lookup key st.inFlight))
-          stopWork = null rem
-          inFl' = if stopWork then SortedMap.delete key st.inFlight else SortedMap.insert key rem st.inFlight
-          st' = { views $= SortedMap.insert vid vw'
-                , inFlight := inFl'
-                , waiterToKey $= SortedMap.delete wid } st
-      writeIORef ref st'
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovCancelled ActCancel stopWork))
+      (stopWork, st') = case SortedMap.lookup wid st.waiterToKey of
+        Nothing => (True, { views $= SortedMap.insert vid vw' } st)
+        Just key =>
+          let rem = filter (/= wid) (fromMaybe [] (SortedMap.lookup key st.inFlight))
+              stop = null rem
+              inFl' = if stop then SortedMap.delete key st.inFlight else SortedMap.insert key rem st.inFlight
+          in (stop, { views $= SortedMap.insert vid vw', inFlight := inFl', waiterToKey $= SortedMap.delete wid } st)
+  writeIORef ref st'
+  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovCancelled ActCancel stopWork))
 
 ||| 6. `subscribe`: Attach a bounded diagnostic delta subscriber to a view.
 export
@@ -754,13 +750,11 @@ pollSubscription : HasIO io =>
                    io (List (ResidentEnvelope DiagnosticDelta))
 pollSubscription (MkResidentService ref) vid sid = liftIO $ do
   st <- readIORef ref
-  case SortedMap.lookup vid st.views of
+  case SortedMap.lookup vid st.views >>= (\vw => map (vw,) (SortedMap.lookup sid vw.subscribers)) of
     Nothing => pure []
-    Just vw =>
-      let evs = fromMaybe [] (SortedMap.lookup sid vw.subscribers)
-          vw' = { subscribers $= SortedMap.insert sid [] } vw
-      in do writeIORef ref ({ views $= SortedMap.insert vid vw' } st)
-            pure evs
+    Just (vw, evs) => do
+      writeIORef ref ({ views $= SortedMap.insert vid ({ subscribers $= SortedMap.insert sid [] } vw) } st)
+      pure evs
 
 ||| Fair round-robin next-view picker (rotates `fairOrder` so no view starves).
 export
@@ -878,22 +872,20 @@ snapshotCheck svc@(MkResidentService ref) vid mWid = do
                       txt <- Idris.Error.errorText err
                       let rng = fcToRange proj.workDir (fromMaybe EmptyFC (getErrorLoc err))
                       pure (Left (MkDiagnostic DiagError rng.file rng txt)))
-      case res of
+      (cov, deps, diagSet, stats) <- case res of
         Right checked => do
           warnDiags <- traverse (\w => do
                                    txt <- render <$> displayWarning w
                                    let rng = fcToRange proj.workDir (warningLoc w)
                                    pure (MkDiagnostic DiagWarning rng.file rng txt))
                                 checked.warnings
-          let diagSet = SortedSet.fromList warnDiags
-              strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
-          map (map (\d => (d, checked.stats))) <$>
-            coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovComplete strDeps diagSet)
+          let strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
+          pure (CovComplete, strDeps, SortedSet.fromList warnDiags, checked.stats)
         Left errDiag => do
-          let diagSet = SortedSet.singleton errDiag
-              incDeps = foldl (\acc, (m, _) => SortedMap.insert m (ResGraphIncomplete [] errDiag.message) acc) vw0.depFacts proj.rootModules
-          map (map (\d => (d, emptyCheckStats))) <$>
-            coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId CovExpandedIncompleteGraph incDeps diagSet)
+          let incDeps = foldl (\acc, (m, _) => SortedMap.insert m (ResGraphIncomplete [] errDiag.message) acc) vw0.depFacts proj.rootModules
+          pure (CovExpandedIncompleteGraph, incDeps, SortedSet.singleton errDiag, emptyCheckStats)
+      map (map (\d => (d, stats))) <$>
+        coreLift (deliverCheckedDiagnostics svc vid vw0.epoch vw0.revision vw0.snapshotId cov deps diagSet)
   where
     internModName : {auto c : Ref Ctxt Defs} -> String -> Core ModuleIdent
     internModName nm = do
@@ -915,12 +907,10 @@ awaitRevision svc@(MkResidentService ref) vid targetRev = do
   st <- coreLift (readIORef ref)
   Just vw <- pure (SortedMap.lookup vid st.views)
     | Nothing => pure (Left (ErrUnknownView vid))
-  case vw.delivered of
+  case vw.delivered >>= (\d@(dr, _, _) => if dr >= targetRev && vw.revision >= targetRev then Just d else Nothing) of
     Just (dr, ds, dcov) =>
-      if dr >= targetRev && vw.revision >= targetRev
-        then pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision
-                           (MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics), emptyCheckStats)))
-        else map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
+      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision
+                     (MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics), emptyCheckStats)))
     Nothing => map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
 
 ||| Exact retained-memory and queue statistics (used to verify zero view leak
