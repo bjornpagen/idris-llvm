@@ -71,19 +71,6 @@ data ActionKind
   | ActRelease
 
 public export
-Eq ActionKind where
-  ActProjectOpen     == ActProjectOpen     = True
-  ActViewOpen        == ActViewOpen        = True
-  ActApplyBatch      == ActApplyBatch      = True
-  ActSnapshotCheck   == ActSnapshotCheck   = True
-  ActAffectedModules == ActAffectedModules = True
-  ActSubscribe       == ActSubscribe       = True
-  ActAwaitRevision   == ActAwaitRevision   = True
-  ActCancel          == ActCancel          = True
-  ActRelease         == ActRelease         = True
-  _                  == _                  = False
-
-public export
 Show ActionKind where
   show ActProjectOpen     = "project-open"
   show ActViewOpen        = "view-open"
@@ -96,6 +83,10 @@ Show ActionKind where
   show ActRelease         = "release"
 
 public export
+Eq ActionKind where
+  a == b = show a == show b
+
+public export
 data Coverage
   = CovComplete
   | CovPartialAffected
@@ -105,16 +96,6 @@ data Coverage
   | CovStaleFenced
 
 public export
-Eq Coverage where
-  CovComplete                == CovComplete                = True
-  CovPartialAffected         == CovPartialAffected         = True
-  CovExpandedIncompleteGraph == CovExpandedIncompleteGraph = True
-  CovCancelled               == CovCancelled               = True
-  CovRefusedCapacity         == CovRefusedCapacity         = True
-  CovStaleFenced             == CovStaleFenced             = True
-  _                          == _                          = False
-
-public export
 Show Coverage where
   show CovComplete                = "complete"
   show CovPartialAffected         = "partial-affected"
@@ -122,6 +103,10 @@ Show Coverage where
   show CovCancelled               = "cancelled"
   show CovRefusedCapacity         = "refused-capacity"
   show CovStaleFenced             = "stale-fenced"
+
+public export
+Eq Coverage where
+  a == b = show a == show b
 
 ||| Explicit trust scope governing immutable checked-artifact reuse across views.
 public export
@@ -367,8 +352,8 @@ record ResidentState where
   cache             : SortedMap CacheKey CacheEntry
   cacheBytes        : Nat
   evictions         : Nat
-  inFlight          : SortedMap CacheKey (List Bits64)   -- shared key -> live waiter IDs
-  waiterToKey       : SortedMap Bits64 CacheKey
+  inFlight          : SortedMap CacheKey (List Bits64)      -- shared key -> live waiter IDs
+  waiterToKey       : SortedMap Bits64 (Bits64, CacheKey)   -- waiterId -> (ownerViewId, shared key)
   sharedHits        : Nat
   fencedStale       : Nat
   replayLog         : List ReplayEntry
@@ -391,6 +376,19 @@ withOwnedView : HasIO io => ResidentService -> Bits64 -> Bits64 ->
                 io (Either ResidentError a)
 withOwnedView svc vid ownerTok k = withView svc vid $ \ref, st, vw =>
   if vw.ownerToken /= ownerTok then pure (Left (ErrNotViewOwner vid ownerTok)) else k ref st vw
+
+viewEnv : ViewState -> Coverage -> ActionKind -> a -> ResidentEnvelope a
+viewEnv vw = MkEnvelope vw.projectId vw.viewId vw.epoch vw.revision vw.snapshotId
+
+unchangedDelta : ViewState -> DiagnosticDelta
+unchangedDelta vw = MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics)
+
+detachWaiter : Bits64 -> CacheKey -> ResidentState -> (Bool, ResidentState)
+detachWaiter wid key st =
+  let rem = filter (/= wid) (fromMaybe [] (SortedMap.lookup key st.inFlight))
+      stop = null rem
+      inFl' = if stop then SortedMap.delete key st.inFlight else SortedMap.insert key rem st.inFlight
+  in (stop, { inFlight := inFl', waiterToKey $= SortedMap.delete wid } st)
 
 ------------------------------------------------------------------------------
 -- Deterministic Snapshot Identity (KT128 over Overlay + Tombstones + Scope)
@@ -497,20 +495,15 @@ cacheInsert k img st =
 ------------------------------------------------------------------------------
 
 reverseAdj : SortedMap String ResidentDepFact -> SortedMap String (List String)
-reverseAdj facts =
-  foldl addMod SortedMap.empty (SortedMap.toList facts)
+reverseAdj facts = foldl addMod SortedMap.empty (SortedMap.toList facts)
   where
     depsOf : ResidentDepFact -> List String
     depsOf (ResGraphComplete ds)     = ds
     depsOf (ResGraphIncomplete ds _) = ds
 
-    addEdge : String -> SortedMap String (List String) -> String -> SortedMap String (List String)
-    addEdge src acc dep =
-      let prev = fromMaybe [] (SortedMap.lookup dep acc)
-      in SortedMap.insert dep (src :: prev) acc
-
     addMod : SortedMap String (List String) -> (String, ResidentDepFact) -> SortedMap String (List String)
-    addMod acc (m, f) = foldl (addEdge m) acc (depsOf f)
+    addMod acc (m, f) =
+      foldl (\g, dep => SortedMap.insert dep (m :: fromMaybe [] (SortedMap.lookup dep g)) g) acc (depsOf f)
 
 computeAffected : SortedMap String ResidentDepFact ->
                   List String ->
@@ -524,9 +517,7 @@ computeAffected facts knownRoots changed =
                                 (SortedMap.toList facts)
       unknownRoots = filter (\r => isNothing (SortedMap.lookup r facts)) knownRoots
       hasIncomplete = not (null incompleteMods) || not (null unknownRoots)
-      seeds = if hasIncomplete
-                then changed ++ incompleteMods ++ unknownRoots
-                else changed
+      seeds = if hasIncomplete then changed ++ incompleteMods ++ unknownRoots else changed
       reached = bfs rev seeds SortedSet.empty
       cov = if hasIncomplete then CovExpandedIncompleteGraph else CovPartialAffected
   in (SortedSet.toList reached, cov)
@@ -593,9 +584,7 @@ projectOpen (MkResidentService ref) workDir sourceDir prefixDir pkgDirs scope ro
     else do
       let pid = st.nextId
           proj = MkProjectState pid workDir sourceDir prefixDir pkgDirs scope roots
-          st' = { nextId := pid + 1
-                , projects $= SortedMap.insert pid proj } st
-      writeIORef ref st'
+      writeIORef ref ({ nextId := pid + 1, projects $= SortedMap.insert pid proj } st)
       snap <- computeSnapshotId pid 0 scope SortedMap.empty SortedSet.empty
       pure (Right (MkEnvelope pid 0 0 0 snap CovComplete ActProjectOpen pid))
 
@@ -619,12 +608,11 @@ viewOpen (MkResidentService ref) pid ownerTok = liftIO $ do
       snap <- computeSnapshotId pid 0 proj.trustScope SortedMap.empty SortedSet.empty
       let vw = MkViewState vid pid ownerTok ep 0 Nothing snap SortedMap.empty SortedMap.empty
                            SortedSet.empty SortedMap.empty SortedSet.empty SortedMap.empty SortedSet.empty
-          st' = { nextId := vid + 1
-                , tick := ep
-                , views $= SortedMap.insert vid vw
-                , fairOrder $= (++ [vid]) } st
-      writeIORef ref st'
-      pure (Right (MkEnvelope pid vid ep 0 snap CovComplete ActViewOpen vid))
+      writeIORef ref ({ nextId := vid + 1
+                      , tick := ep
+                      , views $= SortedMap.insert vid vw
+                      , fairOrder $= (++ [vid]) } st)
+      pure (Right (viewEnv vw CovComplete ActViewOpen vid))
 
 ||| 3. `apply-batch`: Atomically apply a batch of file puts/deletes to an owned view,
 ||| advancing `revision`, updating `SnapshotId`, and appending to the replay log.
@@ -638,38 +626,25 @@ applyBatch : HasIO io =>
 applyBatch svc vid ownerTok edits = withOwnedView svc vid ownerTok $ \ref, st, vw => do
   Just proj <- pure (SortedMap.lookup vw.projectId st.projects)
     | Nothing => pure (Left (ErrUnknownProject vw.projectId))
-  (ovs', hashes', dels') <- applyEdits edits vw.overlays vw.overlayTextHash vw.deleted
+  vwEd <- foldlM applyEdit vw edits
   let rev' = vw.revision + 1
-  snap' <- computeSnapshotId vw.projectId rev' proj.trustScope hashes' dels'
-  let vw' = { revision := rev'
-            , snapshotId := snap'
-            , overlays := ovs'
-            , overlayTextHash := hashes'
-            , deleted := dels' } vw
+  snap' <- computeSnapshotId vw.projectId rev' proj.trustScope vwEd.overlayTextHash vwEd.deleted
+  let vw' = { revision := rev', snapshotId := snap' } vwEd
       entry = MkReplayEntry vw.projectId vid ownerTok rev' edits
-      st' = { views $= SortedMap.insert vid vw'
-            , replayLog $= (++ [entry]) } st
-  writeIORef ref st'
-  pure (Right (MkEnvelope vw.projectId vid vw.epoch rev' snap' CovComplete ActApplyBatch rev'))
+  writeIORef ref ({ views $= SortedMap.insert vid vw', replayLog $= (++ [entry]) } st)
+  pure (Right (viewEnv vw' CovComplete ActApplyBatch rev'))
   where
-    applyEdits : List FileEdit ->
-                 SortedMap String (String, SourceBuf) ->
-                 SortedMap String Digest ->
-                 SortedSet String ->
-                 IO (SortedMap String (String, SourceBuf),
-                     SortedMap String Digest,
-                     SortedSet String)
-    applyEdits [] ovs hs dels = pure (ovs, hs, dels)
-    applyEdits (EditPut ident path txt :: rest) ovs hs dels = do
+    applyEdit : ViewState -> FileEdit -> IO ViewState
+    applyEdit v (EditPut ident path txt) = do
       sb <- sourceFromString txt
       dig <- hashOverlayBuf sb
-      applyEdits rest (SortedMap.insert ident (path, sb) ovs)
-                      (SortedMap.insert ident dig hs)
-                      (SortedSet.delete ident dels)
-    applyEdits (EditDelete ident :: rest) ovs hs dels =
-      applyEdits rest (SortedMap.delete ident ovs)
-                      (SortedMap.delete ident hs)
-                      (SortedSet.insert ident dels)
+      pure ({ overlays $= SortedMap.insert ident (path, sb)
+            , overlayTextHash $= SortedMap.insert ident dig
+            , deleted $= SortedSet.delete ident } v)
+    applyEdit v (EditDelete ident) =
+      pure ({ overlays $= SortedMap.delete ident
+            , overlayTextHash $= SortedMap.delete ident
+            , deleted $= SortedSet.insert ident } v)
 
 ||| 4. `affected-modules`: Compute conservative reverse-transitive affected modules.
 export
@@ -682,50 +657,48 @@ affectedModules svc vid changed = withView svc vid $ \_, st, vw => do
   Just proj <- pure (SortedMap.lookup vw.projectId st.projects)
     | Nothing => pure (Left (ErrUnknownProject vw.projectId))
   let (aff, cov) = computeAffected vw.depFacts (map fst proj.rootModules) changed
-  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId cov ActAffectedModules aff))
+  pure (Right (viewEnv vw cov ActAffectedModules aff))
 
-||| Register a cancellable waiter for a shared in-flight `(TrustScope, ModuleIdent, BuildKey)`.
-||| Returns `(waiterId, joinedExistingSharedWork)`.
+||| Register a view-owned cancellable waiter for a shared in-flight
+||| `(TrustScope, ModuleIdent, BuildKey)`. Returns `(waiterId, joinedExistingSharedWork)`.
 export
 registerWaiter : HasIO io =>
                  ResidentService ->
+                 (viewId : Bits64) ->
                  CacheKey ->
                  io (Either ResidentError (Bits64, Bool))
-registerWaiter (MkResidentService ref) key = liftIO $ do
-  st <- readIORef ref
+registerWaiter svc vid key = withView svc vid $ \ref, st, _ =>
   if length (SortedMap.toList st.waiterToKey) >= st.limits.maxQueueDepth
     then pure (Left (ErrCapacityExceeded "maxQueueDepth reached"))
     else do
       let wid = st.nextId
           existing = fromMaybe [] (SortedMap.lookup key st.inFlight)
           joined = not (null existing)
-          st' = { nextId := wid + 1
-                , inFlight $= SortedMap.insert key (wid :: existing)
-                , waiterToKey $= SortedMap.insert wid key
-                , sharedHits $= (if joined then S else id) } st
-      writeIORef ref st'
+      writeIORef ref ({ nextId := wid + 1
+                      , inFlight $= SortedMap.insert key (wid :: existing)
+                      , waiterToKey $= SortedMap.insert wid (vid, key)
+                      , sharedHits $= (if joined then S else id) } st)
       pure (Right (wid, joined))
 
-||| 5. `cancel`: Cancel a waiter or view check. Cancelling one waiter on shared
-||| in-flight work preserves the shared check for remaining waiters; returns
-||| `True` iff the underlying work has zero remaining waiters and should stop.
+||| 5. `cancel`: Cancel a view-owned waiter or view check. Cancelling one waiter on
+||| shared in-flight work preserves the shared check for remaining waiters; returns
+||| `True` iff this call removed the last live waiter and work should stop.
 export
 cancel : HasIO io =>
          ResidentService ->
          (viewId : Bits64) ->
          (waiterId : Bits64) ->
          io (Either ResidentError (ResidentEnvelope Bool))
-cancel svc vid wid = withView svc vid $ \ref, st, vw => do
-  let vw' = { cancelledWaiters $= SortedSet.insert wid } vw
-      (stopWork, st') = case SortedMap.lookup wid st.waiterToKey of
-        Nothing => (True, { views $= SortedMap.insert vid vw' } st)
-        Just key =>
-          let rem = filter (/= wid) (fromMaybe [] (SortedMap.lookup key st.inFlight))
-              stop = null rem
-              inFl' = if stop then SortedMap.delete key st.inFlight else SortedMap.insert key rem st.inFlight
-          in (stop, { views $= SortedMap.insert vid vw', inFlight := inFl', waiterToKey $= SortedMap.delete wid } st)
-  writeIORef ref st'
-  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovCancelled ActCancel stopWork))
+cancel svc vid wid = withView svc vid $ \ref, st, vw =>
+  case SortedMap.lookup wid st.waiterToKey of
+    Just (ownerVid, key) =>
+      if ownerVid /= vid
+        then pure (Left (ErrNotViewOwner ownerVid vid))
+        else do
+          let (stopWork, st1) = detachWaiter wid key st
+          writeIORef ref ({ views $= SortedMap.insert vid ({ cancelledWaiters $= SortedSet.insert wid } vw) } st1)
+          pure (Right (viewEnv vw CovCancelled ActCancel stopWork))
+    Nothing => pure (Right (viewEnv vw CovCancelled ActCancel False))
 
 ||| 6. `subscribe`: Attach a bounded diagnostic delta subscriber to a view.
 export
@@ -735,11 +708,8 @@ subscribe : HasIO io =>
             io (Either ResidentError (ResidentEnvelope Bits64))
 subscribe svc vid = withView svc vid $ \ref, st, vw => do
   let sid = st.nextId
-      vw' = { subscribers $= SortedMap.insert sid [] } vw
-      st' = { nextId := sid + 1
-            , views $= SortedMap.insert vid vw' } st
-  writeIORef ref st'
-  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovComplete ActSubscribe sid))
+  writeIORef ref ({ nextId := sid + 1, views $= SortedMap.insert vid ({ subscribers $= SortedMap.insert sid [] } vw) } st)
+  pure (Right (viewEnv vw CovComplete ActSubscribe sid))
 
 ||| Pop queued diagnostic delta notifications for subscriber `subId`.
 export
@@ -781,17 +751,14 @@ deliverCheckedDiagnostics : HasIO io =>
                             (newDiags : SortedSet Diagnostic) ->
                             io (Either ResidentError (ResidentEnvelope DiagnosticDelta))
 deliverCheckedDiagnostics svc vid expEpoch rev snap cov newDeps newDiags = withView svc vid $ \ref, st, vw => do
-  let stale = case vw.delivered of
-                Just (dr, ds, _) => if rev < dr then Just (dr, ds) else Nothing
-                Nothing          => Nothing
+  let stale = vw.delivered >>= (\(dr, ds, _) => if rev < dr then Just (dr, ds) else Nothing)
   case (vw.epoch /= expEpoch, stale) of
     (True, _) => do
       writeIORef ref ({ fencedStale $= S } st)
       pure (Left (ErrStaleEpoch expEpoch vw.epoch))
     (False, Just (dr, ds)) => do
       writeIORef ref ({ fencedStale $= S } st)
-      let emptyDelta = MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics)
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds CovStaleFenced ActSnapshotCheck emptyDelta))
+      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds CovStaleFenced ActSnapshotCheck (unchangedDelta vw)))
     (False, Nothing) => do
       let delta = computeDelta vw.diagnostics newDiags
           env = MkEnvelope vw.projectId vid vw.epoch rev snap cov ActSnapshotCheck delta
@@ -821,11 +788,8 @@ snapshotCheck svc@(MkResidentService ref) vid mWid = do
     | Nothing => pure (Left (ErrUnknownView vid))
   Just proj <- pure (SortedMap.lookup vw0.projectId st0.projects)
     | Nothing => pure (Left (ErrUnknownProject vw0.projectId))
-  let isCancelled = maybe False (\w => SortedSet.contains w vw0.cancelledWaiters) mWid
-  if isCancelled
-    then do
-      let delta = MkDiagnosticDelta [] [] (SortedSet.toList vw0.diagnostics)
-      pure (Right (MkEnvelope vw0.projectId vid vw0.epoch vw0.revision vw0.snapshotId CovCancelled ActSnapshotCheck (delta, emptyCheckStats)))
+  if maybe False (\w => SortedSet.contains w vw0.cancelledWaiters) mWid
+    then pure (Right (viewEnv vw0 CovCancelled ActSnapshotCheck (unchangedDelta vw0, emptyCheckStats)))
     else do
       let scope = proj.trustScope
           memHooks : MemoryCacheHooks
@@ -909,8 +873,7 @@ awaitRevision svc@(MkResidentService ref) vid targetRev = do
     | Nothing => pure (Left (ErrUnknownView vid))
   case vw.delivered >>= (\d@(dr, _, _) => if dr >= targetRev && vw.revision >= targetRev then Just d else Nothing) of
     Just (dr, ds, dcov) =>
-      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision
-                     (MkDiagnosticDelta [] [] (SortedSet.toList vw.diagnostics), emptyCheckStats)))
+      pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision (unchangedDelta vw, emptyCheckStats)))
     Nothing => map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
 
 ||| Exact retained-memory and queue statistics (used to verify zero view leak
@@ -940,11 +903,12 @@ release : HasIO io =>
           (ownerToken : Bits64) ->
           io (Either ResidentError (ResidentEnvelope RetainedStats))
 release svc vid ownerTok = withOwnedView svc vid ownerTok $ \ref, st, vw => do
-  let st' = { views $= SortedMap.delete vid
-            , fairOrder $= filter (/= vid) } st
-  writeIORef ref st'
+  let owned = filter (\(_, (v, _)) => v == vid) (SortedMap.toList st.waiterToKey)
+      stDetached = foldl (\acc, (wid, (_, key)) => snd (detachWaiter wid key acc)) st owned
+  writeIORef ref ({ views $= SortedMap.delete vid
+                  , fairOrder $= filter (/= vid) } stDetached)
   stats <- retainedStats svc
-  pure (Right (MkEnvelope vw.projectId vid vw.epoch vw.revision vw.snapshotId CovComplete ActRelease stats))
+  pure (Right (viewEnv vw CovComplete ActRelease stats))
 
 ||| Export the authoritative replay log for crash-and-replay verification.
 export
