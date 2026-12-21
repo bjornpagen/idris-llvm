@@ -7,36 +7,19 @@ authors = "Bjorn Pagen"
 license = "0BSD"
 
 sourcedir = "../../compiler/uop/src"
-depends = base, idris-linear, idris-array
+depends = base, idris-linear, idris-array, idris-concurrency, idris-llvm-pipeline
 opts = "--total"
 
 modules
-  = UOp.Bits
-  , UOp.Effects
-  , UOp.Types
-  , UOp.ExtSym
-  , UOp.Module
-  , UOp.Op
-  , UOp.Typed
-  , UOp.HashName
-  , UOp.Arena
-  , UOp.TargetProofs
-  , UOp.Wire
-  , UOp.Pass.OptNotes
-  , UOp.Pass.Layout
-  , UOp.Pass.Borrow
-  , UOp.Pass.InlineUtil
-  , UOp.Pass.InlineGraph
-  , UOp.Pass.STTables
-  , UOp.Pass.TailLoop
-  , UOp.Pass.ArraysFuse
-  , UOp.Pass.Rangeify
-  , UOp.Proof.TensorCore
+  = UOp.Proof.TensorCore
+  , UOp.Proof.TpuV7
   , UOp.Schedule.Spec
   , UOp.Schedule.Legality
   , UOp.Schedule.CostModel
   , UOp.Schedule.Apply
   , UOp.Schedule.Search
+  , UOp.Schedule.Contraction
+  , UOp.Schedule.Physical
   , UOp.Emit.GpuCommon
   , UOp.Emit.PTX.Types
   , UOp.Emit.PTX.Alu
@@ -44,6 +27,6 @@ modules
   , UOp.Emit.PTX.Reduce
   , UOp.Emit.PTX.Kernel
   , UOp.Emit.PTX
-  , UOp.Proof.TpuV7
   , UOp.Emit.TPU.Types
   , UOp.Emit.TPU.StableHLO
+  , UOp.Emit.TPU.Mosaic
