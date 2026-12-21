@@ -52,10 +52,6 @@ buildKeyFromDigest : Digest -> BuildKey
 buildKeyFromDigest = MkBuildKey
 
 export
-buildKeyToWordsLE : BuildKey -> (Bits64, Bits64, Bits64, Bits64)
-buildKeyToWordsLE (MkBuildKey d) = toWordsLE d
-
-export
 buildKeyFromWordsLE : Bits64 -> Bits64 -> Bits64 -> Bits64 -> BuildKey
 buildKeyFromWordsLE w0 w1 w2 w3 = MkBuildKey (fromWordsLE w0 w1 w2 w3)
 
@@ -94,19 +90,9 @@ classifyLitSource path =
       else if isSuffixOf ".typ" path then LitTypst
       else LitOther
 
-||| Tagged identity of one direct dependency resolved for a module snapshot.
+||| Only a resolved import can contribute to a build key or a published TTC.
 public export
-data DepKey
-  = DepLocal BuildKey
-  | DepInstalled Digest
-  | DepMissing
-
-public export
-Eq DepKey where
-  DepLocal a     == DepLocal b     = a == b
-  DepInstalled a == DepInstalled b = a == b
-  DepMissing     == DepMissing     = True
-  _              == _              = False
+data DepOrigin = LocalSource | InstalledTTC
 
 ||| Named direct import edge entering a module's build identity.
 public export
@@ -115,7 +101,8 @@ record DepKeyEntry where
   depIdent    : ModuleIdent
   depReexport : Bool
   depNameAs   : Namespace
-  depKey      : DepKey
+  depOrigin   : DepOrigin
+  depDigest   : Digest
 
 ||| Semantic compiler/session options that affect elaboration or diagnostics.
 public export
@@ -188,21 +175,10 @@ feedDep h dep = do
   feedString h (show dep.depIdent)
   updateU8 h (boolByte dep.depReexport)
   feedString h (show dep.depNameAs)
-  case dep.depKey of
-    DepLocal (MkBuildKey d) => do
-      updateU8 h 0x10
-      feedDigest h d
-    DepInstalled d => do
-      updateU8 h 0x11
-      feedDigest h d
-    DepMissing =>
-      updateU8 h 0x12
-
-feedDeps : Hasher s -> List DepKeyEntry -> IO ()
-feedDeps _ [] = pure ()
-feedDeps h (d :: ds) = do
-  feedDep h d
-  feedDeps h ds
+  case dep.depOrigin of
+    LocalSource => updateU8 h 0x10
+    InstalledTTC => updateU8 h 0x11
+  feedDigest h dep.depDigest
 
 ||| Compute the canonical 32-byte KT128 `BuildKey` for a module snapshot by
 ||| streaming every semantic input directly into `Hash.KT128.withTtcInput`.
@@ -250,18 +226,6 @@ computeBuildKey opts modIdent litClass sb deps = liftIO $ do
     -- 0x07: Ordered named direct effective dependencies
     updateU8 h 0x07
     updateU64LE h (cast (length deps))
-    feedDeps h deps
+    traverse_ (feedDep h) deps
     pure bytes
   pure (MkBuildKey dig, srcBytes)
-
-||| Hash a borrowed byte range `[off, off + len)` of a loaded TTC buffer under
-||| the `idris-llvm/ttc-input/v1` domain (used for installed TTC-only deps).
-export
-hashTtcBytes : HasIO io => Buffer -> (off : Int) -> (len : Int) -> io (Maybe Digest)
-hashTtcBytes buf off len = liftIO $ do
-  Just sl <- slice buf off len | Nothing => pure Nothing
-  (_, dig) <- withTtcInput $ \_, h => do
-    updateU8 h 0x20
-    updateU64LE h (cast len)
-    update h sl
-  pure (Just dig)

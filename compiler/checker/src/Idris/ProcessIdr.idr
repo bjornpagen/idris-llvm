@@ -7,6 +7,7 @@ module Idris.ProcessIdr
 -- upstream's driver reached it through the REPL.
 import Core.AutoSearch
 import Core.Binary
+import Core.BuildKey
 import Core.Directory
 import Core.Env
 import Core.InitPrimitives
@@ -76,6 +77,40 @@ processDecls decls
              | Just err => pure (if null errs then [err] else errs)
          pure errs
 
+-- Pending local modules and active ancestors cannot be satisfied by a
+-- same-named installed module. Only a fully checked closure gets a digest.
+public export
+CheckedDeps : Type
+CheckedDeps = IORef (SortedMap ModuleIdent (Maybe Digest))
+
+verifyDepClosure : Ref Files ModuleFiles -> Ref Interned Idents -> List (String, Found) ->
+                   CheckedDeps -> FC -> ModuleIdent -> List (ModuleIdent, Digest) -> Core ()
+
+export
+installedKey : Ref Files ModuleFiles -> Ref Interned Idents -> List (String, Found) ->
+               CheckedDeps -> FC -> ModuleIdent -> Core Digest
+installedKey files idents dirs seen loc ident = do
+  known <- coreLift (readIORef seen)
+  case lookup ident known of
+    Just (Just d) => pure d
+    Just Nothing => throw (GenericMsg loc ("unresolved or cyclic interface " ++ show ident))
+    Nothing => do
+      Right checked <- nsToPathWith files dirs loc ident | Left err => throw err
+      Just (hd, deps) <- verifyTTCSource idents checked.file
+        | Nothing => throw (GenericMsg loc ("corrupt or unreadable interface " ++ show ident))
+      coreLift (modifyIORef seen (insert ident Nothing))
+      verifyDepClosure files idents dirs seen loc ident deps
+      let digest = buildKeyDigest hd.headBuildKey
+      coreLift (modifyIORef seen (insert ident (Just digest)))
+      pure digest
+
+verifyDepClosure files idents dirs seen loc owner deps =
+  for_ deps $ \(child, expected) => do
+    actual <- installedKey files idents dirs seen loc child
+    unless (actual == expected) $
+      throw (GenericMsg loc ("stale interface " ++ show owner ++ ": dependency " ++
+                             show child ++ " changed; rebuild dependent package"))
+
 -- A module that a module this load reads imports, and that the load does not
 -- read: the import is private and the load not a full one, so its names stay
 -- out of the source's reach. A public export definition of its importer may
@@ -112,6 +147,8 @@ walkUnimported files idents dirs imported loc imp =
              Right checked <- nsToPathWith files dirs loc imp
                | Left err => throw err
              file <- readDefinitionsWith files idents checked
+             cache <- coreLift (newIORef empty)
+             verifyDepClosure files idents dirs cache loc imp file.depDigests
              let read = MkReadUnimported (map path file.imports)
                           (map (\(n, bin) => (n, Coded m n file.tables bin)) file.definitions)
              update Files @{files} { reached $= insert m.number read }
@@ -130,6 +167,7 @@ walkUnimported files idents dirs imported loc imp =
     failure (ModuleNotFound _ m) = "no TTC of " ++ show m ++ " is found"
     failure (InternalError msg) = msg
     failure (TTCError msg) = show msg
+    failure (GenericMsg _ msg) = msg
     failure _ = "its TTC cannot be read"
 
 reachImport : {auto c : Ref Ctxt Defs} ->
@@ -148,20 +186,23 @@ reachImport loc here imp
 readModule : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
+             CheckedDeps ->
              (full : Bool) -> -- load everything transitively (needed for REPL and compiling)
              FC ->
              (visible : Bool) -> -- Is import visible to top level module?
              (imp : ModuleIdent) -> -- Module name to import
              (as : Namespace) -> -- Namespace to import into
              Core ()
-readModule full loc vis imp as
+readModule cache full loc vis imp as
     = do defs <- get Ctxt
          let False = any (\l => l.ident == imp && l.reexported == vis && l.readAs == as)
                          (allImported defs)
              | True => when vis (setVisible (miAsNamespace imp))
          Right checked <- nsToPath loc imp
                | Left err => throw err
-         (_, syn, more) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
+         (_, syn, more, depDigs) <- readTTCAs False {extra = SyntaxInfo} loc imp vis as checked
+         dirs <- ttcSearchDirectories
+         verifyDepClosure defs.files defs.gamma.idents dirs cache loc imp depDigs
          extendSyn syn
 
          defs <- get Ctxt
@@ -169,16 +210,16 @@ readModule full loc vis imp as
          when vis $ setVisible (miAsNamespace imp)
          traverse_ (\ mimp =>
                        if reexport mimp || full
-                          then readModule full loc (reexport mimp) (path mimp) (nameAs mimp)
+                          then readModule cache full loc (reexport mimp) (path mimp) (nameAs mimp)
                           else reachImport loc defs.gamma.unimported (path mimp)) more
          setNS modNS
 
 readImport : {auto c : Ref Ctxt Defs} ->
              {auto u : Ref UST UState} ->
              {auto s : Ref Syn SyntaxInfo} ->
-             Bool -> Import -> Core ()
-readImport full imp
-    = do readModule full (loc imp) True (path imp) (nameAs imp)
+             CheckedDeps -> Bool -> Import -> Core ()
+readImport cache full imp
+    = do readModule cache full (loc imp) True (path imp) (nameAs imp)
          addImported imp
 
 prelude : Import
@@ -200,10 +241,14 @@ readAsMain : {auto c : Ref Ctxt Defs} ->
              (mainIdent : ModuleIdent) -> TTCSource -> Core Loaded
 readAsMain mainIdent source
     = do clearCtxt; addPrimitives
-         number <- moduleNumber (!(get Ctxt)).files mainIdent
-         (loading, syn, more) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
+         defs0 <- get Ctxt
+         number <- moduleNumber defs0.files mainIdent
+         (loading, syn, more, depDigs) <- readTTCAs {extra = SyntaxInfo} True EmptyFC
                                   mainIdent True (miAsNamespace mainIdent)
                                   (MkCheckedFile source InBuild number)
+         cache <- coreLift (newIORef empty)
+         dirs <- ttcSearchDirectories
+         verifyDepClosure defs0.files defs0.gamma.idents dirs cache EmptyFC mainIdent depDigs
 
          replNS <- getNS
          replNestedNS <- getNestedNS
@@ -213,7 +258,7 @@ readAsMain mainIdent source
          -- to their names (and any of their public imports)
          ustm <- get UST
          traverse_ (\ mimp =>
-                       do readModule True emptyFC True (path mimp) (nameAs mimp)
+                       do readModule cache True emptyFC True (path mimp) (nameAs mimp)
                           addImported ({ reexport := True } mimp)) more
 
          -- also load the prelude, if required, so that we have access to it
@@ -221,7 +266,7 @@ readAsMain mainIdent source
          -- import of the prelude the main module's TTC holds is among those
          -- above.
          when (not (noprelude !getSession)) $
-              readModule True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
+              readModule cache True emptyFC True (nsAsModuleIdent preludeNS) preludeNS
 
          -- We're in the namespace from the first TTC, so use the next name
          -- from that for the fresh metavariable name generation
@@ -313,8 +358,9 @@ processMod sourceFileName msg sourcebytes origin
         -- read import ttcs in full here
         -- Note: We should only import .ttc - assumption is that there's
         -- a phase before this which builds the dependency graph
-        logTime 2 "Reading imports" $
-           traverse_ (readImport False) allImports
+        logTime 2 "Reading imports" $ do
+           cache <- coreLift (newIORef empty)
+           traverse_ (readImport cache False) allImports
 
         setNS (miAsNamespace ns)
         errs <- logTime 2 "Processing decls" $

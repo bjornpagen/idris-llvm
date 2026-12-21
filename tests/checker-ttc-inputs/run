@@ -73,7 +73,8 @@ done
 mkdir "$tmp/laws"
 printf '%s\n' 'module Laws' 'import public Actions' '%default total' 'export' \
   '0 rule : (x,y : Int) -> pick x y = x' 'rule x y = Refl' > "$tmp/laws/Laws.idr"
-printf '%s\n' 'package laws' 'version = 0.1.0' 'depends = base, actions' 'modules = Laws' > "$tmp/laws/b.ipkg"
+printf '%s\n' 'module Facade' 'import public Laws' > "$tmp/laws/Facade.idr"
+printf '%s\n' 'package laws' 'version = 0.1.0' 'depends = base, actions' 'modules = Laws, Facade' > "$tmp/laws/b.ipkg"
 require_success compile --prefix "$tmp/b" --package-path "$stdlib" --package-path "$tmp/x/$version" --install-pkg "$tmp/laws/b.ipkg"
 
 client() {
@@ -103,9 +104,62 @@ reject() {
   failed=1
 }
 require_success client x --build-pkg "$tmp/warm/c.ipkg"
+for mode in warm cold; do
+  printf '%s\n' 'module Deep' 'import Facade' '0 ok : pick 9 0 = the Int 9' 'ok = Refl' > "$tmp/$mode/Deep.idr"
+  printf '%s\n' 'package deep' 'version = 0.1.0' 'depends = base, actions, laws' 'modules = Deep' > "$tmp/$mode/deep.ipkg"
+done
+require_success client x --build-pkg "$tmp/warm/deep.ipkg"
+reject deep-warm --build-pkg "$tmp/warm/deep.ipkg"
+reject deep-cold --build-pkg "$tmp/cold/deep.ipkg"
+require_success client x --build-pkg "$tmp/warm/deep.ipkg"
 require_success client x -p actions -p laws --check "$tmp/warm/Proof.idr"
 reject warm --build-pkg "$tmp/warm/c.ipkg"
 reject cold --build-pkg "$tmp/cold/c.ipkg"
 reject claim -p actions -p laws --check "$tmp/cold/Claim.idr"
 require_success client x --build-pkg "$tmp/warm/c.ipkg"
+
+# Keep names and package versions fixed. A stale projection would read
+# the newly inserted False bit instead of the True element.
+for rev in old new; do
+  a="$tmp/$rev"
+  b="$tmp/$rev-b"
+  mkdir "$a" "$b"
+  field='' value='' pat=''
+  if [ "$rev" = new ]; then field='Bool -> '; value='False '; pat='_ '; fi
+  printf '%s\n' 'module Sequence' '%default total' 'public export' \
+    'data Packet : Type -> Nat -> Type where' '  Empty : Packet a Z' \
+    "  Cons : {0 k : Nat} -> a -> ${field}Packet a k -> Packet a (S k)" \
+    'export' 'sample : Bool -> Packet Bool 1' "sample x = Cons x ${value}Empty" > "$a/Sequence.idr"
+  printf '%s\n' 'package family' 'version = 0.1.0' 'depends = base' 'modules = Sequence' > "$a/a.ipkg"
+  require_success compile --prefix "$a" --package-path "$stdlib" --install-pkg "$a/a.ipkg"
+  printf '%s\n' 'module Observe' 'import public Sequence' '%default total' 'export' \
+    'first : Packet a (S n) -> a' "first (Cons x ${pat}_) = x" > "$b/Observe.idr"
+  printf '%s\n' 'package consumer' 'version = 0.1.0' 'depends = base, family' 'modules = Observe' > "$b/b.ipkg"
+  require_success compile --prefix "$b" --package-path "$stdlib" --package-path "$a/$version" --install-pkg "$b/b.ipkg"
+done
+layout() {
+  compile --prefix "$tmp/$1" --package-path "$stdlib" --package-path "$tmp/$2-b/$version" \
+    -p family -p consumer --checked -o "$target" "$tmp/Main.idr"
+}
+run_checked() {
+  "$timer" 10 "$target" > "$tmp/actual" 2> "$tmp/errors" || { cat "$tmp/errors" >&2; exit 1; }
+  test ! -s "$tmp/errors" && printf 'True\n' | cmp - "$tmp/actual"
+}
+printf '%s\n' 'module Main' 'import Observe' 'main : IO ()' 'main = printLn (first (sample True))' > "$tmp/Main.idr"
+target="$tmp/warm/program"
+require_success layout old old
+run_checked
+cp "$target" "$tmp/before"
+for mode in warm cold; do
+  target="$tmp/$mode/program"
+  rc=0
+  layout new old > "$tmp/layout.log" 2>&1 || rc=$?
+  if [ "$rc" != 3 ] || ! grep -q 'stale interface Observe.*Sequence' "$tmp/layout.log"; then
+    cat "$tmp/layout.log" >&2
+    exit 1
+  fi
+  if [ "$mode" = warm ]; then cmp "$target" "$tmp/before"; else [ ! -e "$target" ]; fi
+  require_success layout new new
+  run_checked
+done
 exit "$failed"

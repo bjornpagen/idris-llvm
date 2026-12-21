@@ -106,7 +106,7 @@ testCorruptAndTruncatedTtc budget cli tmp = do
   Right (0, _) <- compileReq budget cli dir ["--total"]
     | Left err => issue "corrupt" err
     | Right (rc, msg) => issue "corrupt" ("initial build failed rc=" ++ show rc ++ "\n" ++ msg)
-  let viaTtc = dir ++ "/out.uir.idris-build/ttc/12026121900/Via.ttc"
+  let viaTtc = dir ++ "/out.uir.idris-build/ttc/12026122100/Via.ttc"
   True <- exists viaTtc | False => issue "corrupt" ("expected TTC at " ++ viaTtc)
 
   -- (a) Truncate Via.ttc to 16 bytes -> must rebuild cleanly and still catch invalid Leaf=2!
@@ -196,7 +196,7 @@ testDeletedImport budget cli tmp = do
     | Right (rc, msg) => issue "delimp" ("initial build failed: " ++ show rc ++ "\n" ++ msg)
   -- Remove Leaf.idr AND its cached Leaf.ttc (deleted module!) -> Via/Main MUST fail!
   ignore (removeFile (dir ++ "/Leaf.idr"))
-  ignore (removeFile (dir ++ "/out.uir.idris-build/ttc/12026121900/Leaf.ttc"))
+  ignore (removeFile (dir ++ "/out.uir.idris-build/ttc/12026122100/Leaf.ttc"))
   Right (rc, _) <- compileReq budget cli dir ["--total"] | Left err => issue "delimp" err
   True <- pure (rc /= 0)
     | False => issue "delimp" "deleted Leaf module was still accepted via stale Via/Main TTC!"
