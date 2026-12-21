@@ -5,7 +5,7 @@
  * each check reads: counts, each kind of counted word's entry on the words
  * its kind admits (one more, and one less saying whether it was the last),
  * saturation, a dead cell freed by free_token, arrays born with NULL slots,
- * the copy of a memref's view, and reuse. The runtime frees nothing by what
+ * byte buffer copies, and reuse. The runtime frees nothing by what
  * a cell holds: a dead cell is released by its type's release, which the
  * compiler generates and the suite's compiled programs check under this
  * runtime, so a cell here that holds references is given up by the release
@@ -144,73 +144,50 @@ static void saturation(void) {
   check(live() == before, "the cell taken back is freed");
 }
 
-/* Descriptors as LLVM lays one out: idris_rt_memref's three words, then the
- * sizes, then the strides, in elements. */
-typedef struct {
-  idris_rt_memref m;
-  int64_t sizes[1], strides[1];
-} memref1;
-typedef struct {
-  idris_rt_memref m;
-  int64_t sizes[2], strides[2];
-} memref2;
-
 static double *doubleAt(idris_rt_array *a, size_t i) {
   return (double *)(void *)(idris_rt_array_bytes(a) + 8 * i);
 }
 
-static memref2 rows(idris_rt_array *a, int64_t rowsOf, int64_t cols) {
-  memref2 d = {{a, idris_rt_array_bytes(a), 0}, {rowsOf, cols}, {cols, 1}};
-  return d;
-}
-
-/* idris_rt_memref_copy, memref.copy of elements that hold no reference
- * that no memcpy covers: each element of one view written over the same
- * place of another, in row-major order, whatever each view's strides, and
- * nothing counted, since a copy of elements that hold references is the
- * compiler's loads and exchanges. */
-static void memrefCopies(void) {
+/* The buffer ABI copies byte ranges. A strided column uses one range per row. */
+static void bufferCopies(void) {
   uint64_t before = live();
   idris_rt_array *grid = prop_array(9 * 8);
   idris_rt_array *column = prop_array(3 * 8);
   idris_rt_array *block = prop_array(6 * 8);
   for (size_t i = 0; i < 9; ++i)
     *doubleAt(grid, i) = (double)i;
-  memref1 middle = {{grid, idris_rt_array_bytes(grid), 1}, {3}, {3}};
-  memref1 contiguous = {{column, idris_rt_array_bytes(column), 0}, {3}, {1}};
-  idris_rt_memref_copy(1, 8, &middle.m, &contiguous.m);
+  for (int64_t i = 0; i < 3; ++i)
+    idris_rt_io_buffer_copy(grid, (3 * i + 1) * 8, 8, column, i * 8);
   check(*doubleAt(column, 0) == 1.0 && *doubleAt(column, 1) == 4.0 && *doubleAt(column, 2) == 7.0,
         "doubles copied from a column view (stride 3) land in row-major order");
   for (size_t i = 0; i < 3; ++i)
     *doubleAt(column, i) = 10.0 + (double)i;
-  memref1 last = {{grid, idris_rt_array_bytes(grid), 2}, {3}, {3}};
-  idris_rt_memref_copy(1, 8, &contiguous.m, &last.m);
-  check(*doubleAt(grid, 2) == 10.0 && *doubleAt(grid, 5) == 11.0 && *doubleAt(grid, 8) == 12.0 &&
-            *doubleAt(grid, 1) == 1.0 && *doubleAt(grid, 4) == 4.0,
+  for (int64_t i = 0; i < 3; ++i)
+    idris_rt_io_buffer_copy(column, i * 8, 8, grid, (3 * i + 2) * 8);
+  const double wanted[] = {0, 1, 10, 3, 4, 11, 6, 7, 12};
+  check(memcmp(idris_rt_array_bytes(grid), wanted, sizeof wanted) == 0,
         "doubles copied onto a column view (stride 3) land in its column alone");
 
-  memref2 top = rows(grid, 2, 3), whole = rows(block, 2, 3);
-  idris_rt_memref_copy(2, 8, &top.m, &whole.m);
-  int same = 1;
-  for (size_t i = 0; i < 6; ++i)
-    same = same && *doubleAt(block, i) == *doubleAt(grid, i);
-  check(same, "a 2x3 view of doubles copied onto another lands at the same places");
-  idris_rt_memref_copy(2, 8, &whole.m, &whole.m);
-  same = 1;
-  for (size_t i = 0; i < 6; ++i)
-    same = same && *doubleAt(block, i) == *doubleAt(grid, i);
-  check(same, "a view copied onto itself is left as it was");
+  char *p = idris_rt_array_bytes(block);
+  idris_rt_io_buffer_copy(grid, 0, 6 * 8, block, 0);
+  check(memcmp(p, wanted, 6 * 8) == 0, "the first two rows of doubles are copied in order");
+  idris_rt_io_buffer_copy(block, 0, 6 * 8, block, 0);
+  check(memcmp(p, wanted, 6 * 8) == 0, "a buffer copied onto itself is unchanged");
 
   *doubleAt(block, 0) = -1.0;
-  memref2 empty = {{grid, idris_rt_array_bytes(grid), 0}, {0, 3}, {3, 1}};
-  memref2 emptyTarget = {{block, idris_rt_array_bytes(block), 0}, {0, 3}, {3, 1}};
-  idris_rt_memref_copy(2, 8, &empty.m, &emptyTarget.m);
+  idris_rt_io_buffer_copy(grid, 0, 0, block, 0);
   check(*doubleAt(block, 0) == -1.0, "a copy with a size of 0 touches nothing");
 
-  idris_rt_memref scalarFrom = {grid, idris_rt_array_bytes(grid), 4};
-  idris_rt_memref scalarTo = {column, idris_rt_array_bytes(column), 0};
-  idris_rt_memref_copy(0, 8, &scalarFrom, &scalarTo);
-  check(*doubleAt(column, 0) == 4.0, "a rank-0 copy writes one element");
+  idris_rt_io_buffer_copy(grid, 4 * 8, 8, column, 0);
+  check(*doubleAt(column, 0) == 4.0 && *doubleAt(column, 1) == 11.0 && *doubleAt(column, 2) == 12.0,
+        "a scalar copy writes one element");
+  memcpy(p, "0123456789", 10);
+  idris_rt_io_buffer_copy(block, 0, 8, block, 1);
+  check(memcmp(p, "0012345679", 10) == 0, "overlapping copy to a higher byte offset");
+  idris_rt_io_buffer_copy(block, 1, 8, block, 0);
+  check(memcmp(p, "0123456779", 10) == 0, "overlapping copy to a lower byte offset");
+  check(grid->length == 72 && column->length == 24 && block->length == 48, "copies preserve lengths");
+  check(count(grid) == 1 && count(column) == 1 && count(block) == 1, "copies preserve all counts");
   check(live() == before + 3, "a copy of words makes no cell and frees none");
 
   prop_drop_cell(grid);
@@ -229,16 +206,28 @@ static const idris_rt_str *joined(const idris_rt_str *a, const idris_rt_str *b) 
   return s;
 }
 
+/* The emitter releases a dead string using its native allocation hint. */
+extern void idris_rt_free_str(idris_rt_header *cell);
+
 static void stringsAndBignums(void) {
   uint64_t before = live();
+  char bytes[129 - sizeof(idris_rt_str)];
+  memset(bytes, 'x', sizeof bytes);
+  for (size_t n = sizeof bytes - 1; n <= sizeof bytes; ++n) {
+    const idris_rt_str *s = idris_rt_str_from_utf8(bytes, n);
+    check(s->header.info == (n == sizeof bytes ? 0u : 128u), "string size hint ends at 128 bytes");
+    if (idris_rt_last_cell(header(s)))
+      idris_rt_free_str(header(s));
+    check(live() == before, "both sized and unsized string releases free the cell");
+  }
   const idris_rt_str *a = text("héllo"), *b = text(" wörld"), *ascii = text("ascii");
   const idris_rt_str *empty = text("");
-  check(count(a) == 1 && header(a)->info == IDRIS_RT_INFO_UNTAGGED,
-        "a new string is a cell of fields, tag 0, no object slot");
-  check(header(ascii)->info == IDRIS_RT_INFO_UNTAGGED &&
+  check(count(a) == 1 && a->bytes == 6 && a->header.info == sizeof(*a) + a->bytes,
+        "a new short string records its allocation size in bytes");
+  check(ascii->header.info == sizeof(*ascii) + ascii->bytes &&
             ascii->scalars == ascii->bytes,
         "an ASCII string is a string like any other, its scalars its bytes");
-  check(count(empty) == 0 && live() == before + 3, "the empty string is persistent");
+  check(count(empty) == 0 && empty->header.info == 0 && live() == before + 3, "the empty string is persistent");
   const idris_rt_str *ab = joined(a, b);
   check(count(ab) == 1 && live() == before + 4, "a string built of two is a new string");
   const idris_rt_str *ae = joined(a, empty), *ea = joined(empty, a);
@@ -258,8 +247,8 @@ static void stringsAndBignums(void) {
   const idris_rt_str *rest = idris_rt_str_drop_bytes(a, 2);
   check(rest != a && count(rest) == 1 && rest->bytes == 5 && rest->scalars == 4 &&
             memcmp(idris_rt_str_bytes(rest), "\xC3\xA9llo", 5) == 0 &&
-            header(rest)->info == header(a)->info,
-        "dropping some bytes returns a new string with the flag of its source");
+            rest->header.info == sizeof(*rest) + rest->bytes,
+        "dropping some bytes returns a new string with its own allocation size");
   const idris_rt_str *strings[] = {ae, ea, ab, a, b, ascii, empty, r, whole, none, rest};
   for (size_t i = 0; i < sizeof strings / sizeof strings[0]; ++i)
     prop_drop_cell(strings[i]);
@@ -355,7 +344,7 @@ static void body(void) {
   noOps();
   balance();
   saturation();
-  memrefCopies();
+  bufferCopies();
   stringsAndBignums();
   tokens();
   report();

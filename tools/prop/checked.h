@@ -30,8 +30,10 @@ inline void *prop_cell(size_t bytes, uint32_t tag) {
 }
 
 inline idris_rt_array *prop_array(uint64_t bytes) {
-  return static_cast<idris_rt_array *>(
+  auto *a = static_cast<idris_rt_array *>(
       prop_cell(sizeof(idris_rt_array) + static_cast<size_t>(bytes), IDRIS_RT_INFO_UNTAGGED));
+  a->length = bytes;
+  return a;
 }
 
 inline void prop_drop_cell(const void *o) {
@@ -62,8 +64,9 @@ static inline void *prop_cell(size_t bytes, uint32_t tag) {
 }
 
 static inline idris_rt_array *prop_array(uint64_t bytes) {
-  return (idris_rt_array *)prop_cell(sizeof(idris_rt_array) + (size_t)bytes,
-                                     IDRIS_RT_INFO_UNTAGGED);
+  idris_rt_array *a = prop_cell(sizeof(*a) + (size_t)bytes, IDRIS_RT_INFO_UNTAGGED);
+  a->length = bytes;
+  return a;
 }
 
 static inline void prop_drop_cell(const void *o) {
