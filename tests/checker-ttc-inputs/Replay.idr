@@ -2,20 +2,23 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module Replay
 
+import Core.Binary
+import Core.BuildKey
+import Core.Context
+import Core.Core
 import Core.TT
 import Data.Buffer
 import Data.Fin
 import Data.List
 import Data.List1
 import Front.Replay
-import Hash.KT128
 import Libraries.Data.NatSet
+import Libraries.Utils.Binary
 import System
-import System.File.Buffer
+import System.File.Error
 import UOp.Arena
-import UOp.Bits
+import UOp.Effects
 import UOp.ExtSym
-import UOp.Module
 import UOp.Op
 import UOp.Request
 import UOp.TargetProofs
@@ -24,179 +27,174 @@ import UOp.Wire
 
 %default total
 
-readBytes : String -> IO (List1 Bits8)
-readBytes path = do
-  Right buf <- createBufferFromFile path | Left _ => die ("cannot read " ++ path)
-  n <- rawSize buf
-  first :: rest <- gather buf (cast n) [] | [] => die ("empty input " ++ path)
+bytes : Binary -> IO (List1 Bits8)
+bytes file = do
+  first :: rest <- traverse (getBits8 file.buf) [0 .. file.used - 1] | [] => die "empty image"
   pure (first ::: rest)
-  where
-    gather : Buffer -> Nat -> List Bits8 -> IO (List Bits8)
-    gather _ Z acc = pure acc
-    gather buf (S i) acc = do
-      byte <- getBits8 buf (cast i)
-      gather buf i (byte :: acc)
 
--- Manufacture independent sessions so the same integer can denote different
--- identifiers, and the same identifier can have two different integers.
+-- Deliberately use independent name tables. Same integers, distinct texts.
 ident : String -> Ident
 ident text = fst (internIn text seeded)
 
-namespaceOf : String -> Namespace
-namespaceOf n = unsafeFoldNamespace [ident n]
+load : String -> String -> String -> IO Image
+load name desc path = do
+  Right file <- readFromFile path | _ => die path
+  Right pkg <- readFromFile desc | _ => die desc
+  let verify : Core (Maybe (TTCHead, List (ModuleIdent, Digest)))
+      verify = do ids <- newRef Interned !(coreLift seededSession)
+                  verifyTTCSource ids (InSession path file)
+  Just (hd, deps) <- coreRun verify (const (die path)) pure | _ => die ("invalid TTC " ++ path)
+  pure (MkImage (unsafeFoldModuleIdent [ident name]) !(bytes pkg)
+                (buildKeyDigest hd.headBuildKey) deps !(bytes file))
 
-named : String -> Name
-named n = NS (namespaceOf "Cells") (UN (Basic (ident n)))
+named : String -> String -> Name
+named ns n = NS (unsafeFoldNamespace [ident ns]) (UN (Basic (ident n)))
 
-cell : ClosedTerm
-cell = Ref EmptyFC (TyCon 0) (named "Cell")
+family : ClosedTerm
+family = Ref EmptyFC (TyCon 2) (named "Sequence" "Packet")
 
--- The numerical type and ownership of both fields deliberately coincide.
-two : ClosedTerm
-two = Bind EmptyFC (UN (Basic (ident "x"))) (Pi EmptyFC RigW Explicit (PrimVal EmptyFC (PrT Bits64Type)))
-     (Bind EmptyFC (UN (Basic (ident "y"))) (Pi EmptyFC RigW Explicit (PrimVal EmptyFC (PrT Bits64Type)))
-       (Ref EmptyFC (TyCon 0) (named "Cell")))
+carrier : ClosedTerm
+carrier = Ref EmptyFC (TyCon 1) (named "Prelude" "List")
 
-receiver : RigCount -> PiInfo ClosedTerm -> ClosedTerm -> ClosedTerm
-receiver rig info arg = Bind EmptyFC (UN (Basic (ident "self"))) (Pi EmptyFC rig info arg)
-                         (PrimVal EmptyFC (PrT Bits64Type))
+arrow : RigCount -> PiInfo ClosedTerm -> ClosedTerm -> ClosedTerm -> ClosedTerm
+arrow q info t u = Bind EmptyFC (UN (Basic (ident "x"))) (Pi EmptyFC q info t) (weaken u)
 
-signature : String -> ClosedTerm -> Signature
-signature n t = MkSignature (named n) t RigW NatSet.empty
+signature : String -> String -> ClosedTerm -> Signature
+signature ns n t = MkSignature (named ns n) t RigW NatSet.empty
 
-word : Ty
-word = TInt W64 Unsigned
-
-body : Nat -> UIRModule
-body result =
-  let f = MkFnGraph "project" word 0 [(mkTermNode 2 0 [result] InstReturn).node]
-            [MkRegionNode 0 Nothing RgnFnBody [MkBlockArg 0 word Borrow, MkBlockArg 1 word Borrow] [] [] 2]
-  in MkUIRModule f.fnName [] [] [f]
-
+-- Physical order stays head then tail even when logical positions move.
 slots : List Nat -> Realization
-slots positions = MkRealization (signature "Pair" two) (map (\i => (i, word, Owned)) positions)
+slots positions = MkRealization (signature "Prelude" "List" carrier)
+                     (zipWith (\i,t => (i,t,Owned)) positions [TChar,TSum 0,TChar])
 
-record Inputs where
-  constructor Loaded
-  pkg, ownerBytes, proofBytes, revisedProof : List1 Bits8
+fixture : Image -> Image -> Evidence
+fixture b a =
+  let char = PrimVal EmptyFC (PrT CharType)
+      fn = arrow RigW Explicit
+  in RoundTrip ttcVersion buildKeySchemaVersion (TgtMac MacHost) b [a]
+       (signature "Sequence" "Cons" (fn char (fn family family)))
+       (signature "Sequence" "remember" (fn carrier family))
+       (signature "Sequence" "forget" (fn family carrier))
+       (signature "Bridge" "boundary" (fn carrier carrier))
+       [slots [0,1]] Owned Transfer pureEff LocalOnly (identity Owned)
 
--- This arbitrary value is held fixed across mutations. It is never evidence
--- that any of the images was produced from an authentic set of inputs.
-claim : Digest
-claim = fromWordsLE 1 2 3 4
+agree : Evidence -> Evidence -> IO ()
+agree a b = do
+  Right () <- pure (compareInputs a b) | _ => die "unexpected invalidation"
+  Right bytes <- pure (requestKey a) | _ => die "missing key"
+  either (const (die "stale after rebuild")) pure (replay b bytes)
 
-observations : Inputs -> Observation
-observations f =
-  let moduleId = \s => unsafeFoldModuleIdent [ident s, ident "Concurrent"]
-      a = MkImage (moduleId "Parallel") f.pkg claim f.ownerBytes
-      dep = MkImage (moduleId "Partition") f.pkg claim f.proofBytes
-  in Observe 1_2026_12_19_00 1 (TgtMac MacHost) a (signature "MkCell" two)
-       [slots [0,1]] (signature "first" (receiver Rig1 Explicit cell)) Unique [dep]
-       (signature "run" two) (AtHome (named "scope") 1 FZ) (body 0)
-
-agree : String -> Observation -> Observation -> IO ()
-agree label a b = do
-  Right () <- pure (compareInputs a b) | Left _ => die ("unexpected invalidation " ++ label)
-  putStrLn ("equal " ++ label)
-
-differ : String -> Observation -> Observation -> IO ()
-differ label a b = do
-  Left _ <- pure (compareInputs a b) | Right _ => die ("missed change " ++ label)
+differ : Evidence -> String -> Evidence -> IO ()
+differ a label b = do
+  Left _ <- pure (compareInputs a b) | _ => die ("accepted " ++ label)
+  Right old <- pure (requestKey a) | _ => die "bad baseline"
+  Left _ <- pure (replay b old) | _ => die ("reused " ++ label)
   putStrLn ("rejected " ++ label)
 
--- Exhaust every length 0..3 list of positions in {0,1,2}. The sole matching
--- assignment is [0,1]. Only it and [1,0] are bijective on a two-field cell.
 orders : Nat -> List (List Nat)
 orders Z = [[]]
 orders (S k) = [x :: xs | x <- [0,1,2], xs <- orders k]
 
-checkSlots : Observation -> IO ()
+checkSlots : Evidence -> IO ()
 checkSlots base = do
+  False <- pure (field (0,TChar,Owned) == field (1,TChar,Owned)) | _ => die "collapsed equal fields"
   let all = concatMap orders [0,1,2,3]
   for_ all $ \xs => do
     let other = {realizations := [slots xs]} base
     case (xs, compareInputs base other) of
       ([0,1], Right ()) => pure ()
-      ([1,0], Left FieldOrder) => agree "reordered physical facts after rebuild" other other
+      ([1,0], Left FieldOrder) => agree other other
       (_, Left FieldCoverage) =>
         if xs == [0,1] || xs == [1,0] then die "missed bijection" else pure ()
       _ => die ("bad disposition for " ++ show xs)
   putStrLn ("slot assignments " ++ show (length all))
 
-requests : Observation -> IO ()
+requests : Evidence -> IO ()
 requests base = do
   let hw = targetAppleHost
       req = encodeRequestHeader hw "B" base.graph ++ concatMap encodeFnBody base.graph.fns
   Right _ <- pure (verifyModule PhPreDefunc noImports base.graph) | _ => die "invalid UIR"
   Right (_, m) <- pure (decodeRequest hw req) | _ => die "base decoder rejected UIRQ"
   True <- pure (m == base.graph) | _ => die "changed UIR"
-  MissingEvidence 17 <- pure (inspectRequest hw req) | _ => die "missed stale UIRQ"
-  InvalidRequest (ErrTargetMismatch _ _ _) <- pure (inspectRequest targetWasm64 req)
-    | _ => die "accepted wrong target"
-  InvalidRequest _ <- pure (inspectRequest hw (req ++ [0])) | _ => die "accepted trailing byte"
-  putStrLn ("base verified and decoded, stale for replay " ++ show req)
+  Left (ErrTargetMismatch _ _ _) <- pure (decodeRequest targetWasm64 req) | _ => die "target"
+  Left _ <- pure (decodeRequest hw (req ++ [0])) | _ => die "trailing byte"
+  Right key <- pure (requestKey base) | _ => die "key"
+  Left _ <- pure (decodeRequest hw key) | _ => die "v17 accepted v18"
+  for_ [req, take 6 key, take 5 key ++ drop 6 key, key ++ [0], key ++ key,
+        take 4 key ++ [17] ++ drop 5 key, take 5 key ++ [255] ++ drop 6 key] $ \bad => do
+    Left _ <- pure (replay base bad) | _ => die "accepted foreign wire"
+    pure ()
+  putStrLn "request version, target, truncation and framing"
 
 main : IO ()
 main = do
-  [_, descriptor, ownerPath, proofPath, changedPath] <- getArgs
-    | _ => die "expected package descriptor, owner TTC, proof TTC and proof-only revision TTC"
-  files <- [| Loaded (readBytes descriptor) (readBytes ownerPath)
-                     (readBytes proofPath) (readBytes changedPath) |]
-  putStrLn ("descriptor, owner, original proof, changed proof bytes " ++
-    show (map (length . forget) [files.pkg, files.ownerBytes, files.proofBytes, files.revisedProof]))
-  let a = observations files
-  [p] <- pure a.proofs | _ => die "missing input"
-  let changed = {payload := files.revisedProof} p
-      updated = {proofs := [changed]} a
-      test = differ "stale proof" a
-  agree "same inputs" a (observations files)
+  [_, b, aPkg, ownerPath, proofPath, changedPath, rebuilt] <- getArgs
+    | _ => die "expected B and A descriptors, original B A and revised A B interfaces"
+  owner <- load "Bridge" b ownerPath
+  p <- load "Sequence" aPkg proofPath
+  changed <- load "Sequence" aPkg changedPath
+  freshOwner <- load "Bridge" b rebuilt
+  let a = fixture owner p
+      updated = fixture owner changed
+      reject = differ a
+  agree a (fixture owner p)
   Left ProofClosure <- pure (compareInputs a updated) | _ => die "missed proof-only change"
-  test updated
-  agree "new proof on both sides" updated updated
-  differ "missing proof" a ({proofs := []} a)
-  differ "duplicate proof" a ({proofs := [p,p]} a)
-  differ "ambiguous proof" a ({proofs := [changed,p]} a)
-  differ "missing realization" a ({realizations := []} a)
-  differ "duplicate realization" a ({realizations := [slots [0,1],slots [0,1]]} a)
-  differ "ambiguous realization" a ({realizations := [slots [1,0],slots [0,1]]} a)
+  Right _ <- pure (physical updated) | _ => die "proof became ABI"
+  reject "stale proof" updated
+  Left ProofClosure <- pure (requestKey updated) | _ => die "stale edge accepted twice"
+  agree (fixture freshOwner changed) (fixture freshOwner changed)
+  reject "missing proof" ({proofs := []} a)
+  reject "duplicate proof" ({proofs := [p,p]} a)
+  reject "ambiguous proof" ({proofs := [changed,p]} a)
+  reject "self edge" ({proofs := [owner]} a)
+  reject "missing realization" ({realizations := []} a)
+  reject "duplicate realization" ({realizations := [slots [0,1],slots [0,1]]} a)
+  reject "ambiguous realization" ({realizations := [slots [1,0],slots [0,1]]} a)
   checkSlots a
   let first ::: rest = a.owner.payload
       forged = {owner.payload := (first + 1) ::: rest} a
   True <- pure (forged.owner.inputDigest == a.owner.inputDigest) | _ => die "not same claim"
   Left Artifact <- pure (compareInputs a forged) | _ => die "accepted transplanted digest"
-  differ "forged bytes under same digest" a forged
-  differ "digest changed alone" a ({owner.inputDigest := fromWordsLE 1 2 3 5} a)
-  differ "package" a ({owner.descriptor := p.payload} a)
-  differ "module" a ({owner.origin := p.origin} a)
-  differ "TTC" a ({ttcFormat := 2_025_081_600} a)
-  differ "key schema" a ({keyFormat := 0} a)
-  differ "carrier" a ({realizations := [{carrier.full := named "Reversed"} (slots [0,1])]} a)
-  differ "declaration quantity" a ({cons.quantity := Rig0} a)
-  differ "receiver 1 to omega" a ({method.ty := receiver RigW Explicit cell} a)
-  differ "receiver 1 to 0" a ({method.ty := receiver Rig0 Explicit cell} a)
-  differ "receiver implicit" a ({method.ty := receiver Rig1 Implicit cell} a)
-  differ "receiver ownership" a ({receiving := Borrow} a)
-  let altered = Ref EmptyFC (TyCon 1) (named "Cell")
-  True <- pure (eqTerm cell altered) | _ => die "control did not reach weak comparator"
-  differ "reference kind same checker equality" a ({method.ty := receiver Rig1 Explicit altered} a)
-  let rename = named "other"
-  True <- pure (a.method.full == rename) | _ => die "different test indices"
-  differ "same session indices different texts" a ({method.full := rename} a)
+  reject "forged bytes under same digest" forged
+  reject "digest" ({owner.inputDigest := fromWordsLE 1 2 3 5} a)
+  reject "package" ({owner.descriptor := p.payload} a)
+  reject "module" ({owner.origin := p.origin} a)
+  reject "TTC" ({ttcFormat := 2_025_081_600} a)
+  reject "key schema" ({keyFormat := 0} a)
+  reject "carrier" ({realizations := [{carrier.full := a.cons.full} (slots [0,1])]} a)
+  reject "declaration quantity" ({cons.quantity := Rig0} a)
+  let receiver = \q,i,t => {outOf.ty := arrow q i t carrier} a
+  let linear = receiver Rig1 Explicit family
+  differ linear "1 to omega" a
+  differ linear "1 to 0" (receiver Rig0 Explicit family)
+  reject "implicit" (receiver RigW Implicit family)
+  reject "ownership" ({receiving := Borrow} a)
+  reject "drop" ({release := Drop} a)
+  for_ [effIO,effCrash,MkEffects False False True False False,effExit,effWait] $ \e => reject (show e) ({effects := e} a)
+  let altered = Ref EmptyFC (TyCon 1) (named "Sequence" "Packet")
+  True <- pure (eqTerm family altered) | _ => die "weak comparator control"
+  reject "reference kind" (receiver RigW Explicit altered)
+  let rename = named "Sequence" "other"
+  True <- pure (a.outOf.full == rename) | _ => die "different test indices"
+  reject "same interned id" ({outOf.full := rename} a)
   let (_, fresh) = internIn "reserve" seeded
-      later = NS (namespaceOf "Cells") (UN (Basic (fst (internIn "first" fresh))))
-  False <- pure (later == a.method.full) | _ => die "expected relocated index"
-  agree "same component texts different session indices" a ({method.full := later} a)
-  differ "root" a ({root.full := named "otherRoot"} a)
-  differ "logical only" a ({required := LocalOnly} a)
-  differ "width" a ({required := AtHome (named "scope") 2 FZ} a)
-  differ "home" a ({required := AtHome (named "scope") 1 (FS FZ)} a)
-  differ "domain" a ({required := AtHome (named "foreign") 1 FZ} a)
-  differ "graph" a ({graph := body 1} a)
+      later = NS (unsafeFoldNamespace [ident "Sequence"]) (UN (Basic (fst (internIn "forget" fresh))))
+  False <- pure (later == a.outOf.full) | _ => die "expected relocated index"
+  agree a ({outOf.full := later} a)
+  reject "root" ({root.full := rename} a)
+  let scope = named "Bridge" "scope"
+      demands = [AtHome scope 1 FZ, AtHome scope 2 FZ, AtHome scope 1 (FS FZ), AtHome rename 1 FZ]
+  Right keys <- pure (traverse demand (LocalOnly :: demands)) | _ => die "grant"
+  True <- pure (length (nub keys) == 5) | _ => die "collapsed domain, home or width"
+  for_ demands $ \g => reject "unrequested grant" ({required := g} a)
+  reject "graph" ({graph := identity Borrow} a)
+  reject "tag layout" ({graph.sums := [(0,[[TChar,TSum 0],[]])]} a)
+  reject "aliased occurrences" ({into := a.outOf} a)
   let profiles = mapMaybe concreteTargetFromCode (map cast [0..255])
   for_ profiles $ \t => case (t, compareInputs a ({target := t} a)) of
     (TgtMac MacHost, Right ()) => pure ()
     (TgtMac MacHost, Left _) => die "same target"
-    (_, Left Hardware) => pure ()
+    (_, Left Hardware) => reject "hardware" ({target := t} a)
     _ => die "different target"
   putStrLn ("concrete targets " ++ show (length profiles))
   requests a
