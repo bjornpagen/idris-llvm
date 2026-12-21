@@ -292,6 +292,18 @@ export
 tyOfNode : FnBuilder -> UOpId -> Maybe Ty
 tyOfNode b uid = bindingTy <$> binding b uid
 
+export
+builderFnName : FnBuilder -> String
+builderFnName b = b.fnName
+
+export
+builderRegionId : FnBuilder -> RegionId
+builderRegionId b = b.current.rgnId
+
+export
+builderStepsRev : FnBuilder -> List UOpId
+builderStepsRev b = b.current.stepsRev
+
 -- A call between a witness and this import could split them into separate
 -- continuations. Reuse only an adjacent extent or extent-and-guard pair.
 export

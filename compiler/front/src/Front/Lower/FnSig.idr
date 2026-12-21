@@ -222,6 +222,7 @@ data BinderSlot
   | SlotDependent
   | SlotRuntime
 
+export
 classifyPiSlot : RigCount -> ClosedTerm -> Term [x] -> LowerM BinderSlot
 classifyPiSlot rig dom cod =
   if isErased rig

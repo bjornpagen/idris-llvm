@@ -347,6 +347,15 @@ record LowerCallbacks where
                   FnBuilder -> LowerM (UOpId, FnBuilder)
   cbLowerInlineIO : {0 vars : Scope} -> FC -> LocalEnv vars -> Name -> List (Term vars) ->
                     Nat -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+  cbTryRewriteExpr : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe (UOpId, FnBuilder))
+  cbTryRewriteTail : {0 vars : Scope} -> FC -> Name -> List (Term vars) -> List StaticArg ->
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM (Maybe RegionEnd)
+  cbRecordPureCall : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) -> List StaticArg ->
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM ()
+  cbRecordPureCon  : {0 vars : Scope} -> UOpId -> Name -> List (Term vars) ->
+                     LocalEnv vars -> List UOpId -> Ty -> FnBuilder -> LowerM ()
+  cbRecordConst    : UOpId -> Constant -> Ty -> FnBuilder -> LowerM ()
 
 public export
 ok : a -> Core (Either FrontErr a)

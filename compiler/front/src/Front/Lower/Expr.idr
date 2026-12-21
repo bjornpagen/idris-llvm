@@ -319,9 +319,10 @@ mutual
                     "do not return erased values in non-unit positions")
     VRuntime uid ty => coerceUnionVal fc uid ty expTy b0
     VRefined uid ty _ => coerceUnionVal fc uid ty expTy b0
-  lowerExpr _ fc _ (PrimVal _ c) expTy b0 =
+  lowerExpr cb fc _ (PrimVal _ c) expTy b0 =
     bindL (lowerConstant fc c b0) $ \(u, b1) =>
-    bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty =>
+    bindL (pure (operandTy (fcToLoc fc) b1 u)) $ \ty => do
+      ignore (cb.cbRecordConst u c ty b1)
       coerceUnionVal fc u ty expTy b1
   lowerExpr cb fc lenv tm@(Bind _ _ (Lam _ rig _ dom) sc) e b = lowerLambda cb fc lenv tm rig dom sc e b
   lowerExpr cb fc lenv (Bind _ x (Let _ rig v t) sc) e b   = lowerLet cb fc lenv x rig v t sc e b

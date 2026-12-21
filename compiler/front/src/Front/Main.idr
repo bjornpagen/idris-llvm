@@ -252,9 +252,9 @@ endSpan tr name cat detail t0 = do
   t1 <- coreLift nowMicros
   coreLift (recordSpanUs tr name cat t0 t1 detail)
 
-compileFile : TimeTracer -> SourceOptions -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
+compileFile : TimeTracer -> SourceOptions -> Bool -> (inputs : BuildInputs) -> SourceProduct -> String -> String ->
               Core (Either FrontErr (SourceGraph inputs.leaves))
-compileFile tracer cfg inputs product inputPath buildDir = do
+compileFile tracer cfg optimize inputs product inputPath buildDir = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts ErrorLvl)
@@ -276,7 +276,7 @@ compileFile tracer cfg inputs product inputPath buildDir = do
         pure (Program, ProgramImage)
     endSpan tracer "front.elaborate" "front" [("file", inputPath)] tElab
     tLow <- beginSpan tracer
-    Right mod <- lowerModule entry mainMod cfg.traceLower inputs.leaves
+    Right mod <- lowerModule entry mainMod cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
       | Left ferr => pure (Left ferr)
     endSpan tracer "front.lower" "front" [] tLow
     tAdm <- beginSpan tracer
@@ -289,9 +289,9 @@ compileFile tracer cfg inputs product inputPath buildDir = do
 
 -- Only the lowered program and resolved installation paths survive the
 -- session. The linker runs in the caller's directory, as for source files.
-compilePackage : TimeTracer -> SourceOptions -> PackageAction -> String -> (inputs : BuildInputs) ->
+compilePackage : TimeTracer -> SourceOptions -> Bool -> PackageAction -> String -> (inputs : BuildInputs) ->
                  Core (Either FrontErr (Maybe (String, SourceGraph inputs.leaves), Core ()))
-compilePackage tracer cfg cmd file inputs = do
+compilePackage tracer cfg optimize cmd file inputs = do
   c <- newRef Ctxt !initDefs
   s <- newRef Syn initSyntax
   o <- newRef ROpts (defaultOpts InfoLvl)
@@ -307,7 +307,7 @@ compilePackage tracer cfg cmd file inputs = do
       Nothing => pure (Right (Nothing, publish))
       Just app => do
         tLow <- beginSpan tracer
-        Right mod <- lowerModule Program app.entry cfg.traceLower inputs.leaves
+        Right mod <- lowerModule Program app.entry cfg.traceLower (if optimize then cfg.rewriteRules else []) inputs.leaves
           | Left ferr => pure (Left ferr)
         endSpan tracer "front.lower" "front" [] tLow
         tAdm <- beginSpan tracer
@@ -363,7 +363,7 @@ buildSource cfg product delivery cli inputs path = do
   Just cwd <- currentDir | Nothing => failExit "cannot determine working directory"
   let out = if cli.outputPath == "" || cli.outputPath == "-" then "a.out" else cli.outputPath
   buildDir <- resolveOutputPath (out ++ ".idris-build")
-  source <- coreRun (compileFile tracer cfg inputs product path buildDir)
+  source <- coreRun (compileFile tracer cfg cli.optimize inputs product path buildDir)
     (\err => finishCoreErr (\e => "unsupported (elaboration): checker error at " ++ show (getErrorLoc e)) (ExitFailure 3) err)
     finishCoreOk
   True <- changeDir cwd | False => failExit "cannot return to the output directory"
@@ -386,7 +386,7 @@ main = do
       tracer <- startTracer cli.timeTrace
       cfg <- resolvePkgPaths False opts
       inputs <- loadInputs cli
-      (program, publish) <- coreRun (compilePackage tracer cfg cmd cli.inputPath inputs)
+      (program, publish) <- coreRun (compilePackage tracer cfg cli.optimize cmd cli.inputPath inputs)
         (\err => finishCoreErr packageError (ExitFailure 1) err)
         finishCoreOk
       for_ program $ \(out, source) => do

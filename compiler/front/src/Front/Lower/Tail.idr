@@ -1248,7 +1248,9 @@ mutual
                               bindL (cb.cbEnsureFn callFc fullN sArgs lenv args) $ \fnInfo =>
                               bindL (lowerRtArgList cb callFc rtTerms b0) $ \(aUids, b1) => do
                                 marked <- noteTransport gdef args lenv b1
-                                finishNamedCall ExecTail callFc fnInfo aUids retTy marked
+                                bindL (cb.cbTryRewriteTail callFc fullN args sArgs lenv aUids retTy marked) $ \case
+                                  Just end => ok end
+                                  Nothing  => finishNamedCall ExecTail callFc fnInfo aUids retTy marked
                       in case retTy of
                         TClosure cid =>
                           bindL (lowerInlineIOValue cb callFc lenv fullN args cid b0) $ \case

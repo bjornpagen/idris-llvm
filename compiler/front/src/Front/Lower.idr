@@ -26,6 +26,7 @@ import Front.Builder
 import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Case
+import Front.Lower.CheckedRewrite
 import Front.Lower.Env
 import Front.Lower.Expr
 import Front.Lower.FnSig
@@ -34,6 +35,7 @@ import Front.Lower.SumType
 import Front.Lower.Tail
 import Front.Lower.Types
 import Front.Prims.Types
+import Front.Representation.Sequence
 import Idris.Syntax
 import Libraries.Data.IntMap
 import Libraries.Data.List.SizeOf
@@ -139,17 +141,46 @@ installBody info builder graph st =
    in { fnGraphs $= IntMap.insert key graph, premiseSites $= recordSites } st
 
 mutual
-  cbs : LowerCallbacks
+  rwHooks : Ref RW RewriteSession -> RewriteHooks
+  rwHooks rw = MkRewriteHooks
+    (\fc, fn, erasedSArgs => do
+      Just fullSArgs <- expandErasedStaticArgs fn erasedSArgs
+        | Nothing => ok Nothing
+      map Just <$> ensureFnMode rw False fc fn fullSArgs LNil [])
+    (\_, cn, wantTy => case wantTy of
+      TSum sid => do
+        st <- get LSt
+        case lookup (cast sid) st.sumInfos of
+          Nothing => ok Nothing
+          Just sinfo => case find (\ci => ci.ctorName == cn && not ci.isImpossible) sinfo.ctors of
+            Just ci => ok (Just ci)
+            Nothing => case !(lookupSequenceCtor cn) of
+              Right (Just (rep, role)) =>
+                let (cName, _, _) = sequenceCtorSpec rep role in
+                ok (find (\ci => ci.ctorName == cName && not ci.isImpossible) sinfo.ctors)
+              _ => ok Nothing
+      _ => ok Nothing)
+
+  cbs : Ref RW RewriteSession -> LowerCallbacks
   -- Partial applications evaluate their supplied arguments eagerly. Request
   -- the recursive callbacks only when a lowering operation actually runs.
-  cbs = MkCallbacks (ensureFnMode False) (ensureFnMode True)
-          (\fc, env, tm, ty, b => lowerExpr cbs fc env tm ty b)
-          (\fc, env, tm, tgt, b => lowerTail cbs fc env tm tgt b)
-          (\fc, env, tm, ty, b => lowerExecIO cbs fc env tm ty b)
-          (\fc, env, fn, args, cid, b => lowerInlineIOValue cbs fc env fn args cid b)
+  cbs rw = MkCallbacks (ensureFnMode rw False) (ensureFnMode rw True)
+             (\fc, env, tm, ty, b => lowerExpr (cbs rw) fc env tm ty b)
+             (\fc, env, tm, tgt, b => lowerTail (cbs rw) fc env tm tgt b)
+             (\fc, env, tm, ty, b => lowerExecIO (cbs rw) fc env tm ty b)
+             (\fc, env, fn, args, cid, b => lowerInlineIOValue (cbs rw) fc env fn args cid b)
+             (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
+                runSessionRewrite ExprPos rw (rwHooks rw) fc fn callArgs sArgs lenv rtUids expTy b)
+             (\fc, fn, callArgs, sArgs, lenv, rtUids, expTy, b =>
+                runSessionRewrite TailPos rw (rwHooks rw) fc fn callArgs sArgs lenv rtUids expTy b)
+             (\u, fn, callArgs, sArgs, lenv, rtUids, retTy, b =>
+                recordSessionCall rw u fn callArgs sArgs lenv rtUids retTy b)
+             (\u, cn, args, lenv, rtUids, retTy, b =>
+                recordSessionCon rw u cn args lenv rtUids retTy b)
+             (\u, c, ty, b => recordSessionConst rw u c ty b)
 
-  ensureFnMode : {0 vs : Scope} -> Bool -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
-  ensureFnMode execIO fc fullN staticArgs lenv args = do
+  ensureFnMode : {0 vs : Scope} -> Ref RW RewriteSession -> Bool -> FC -> Name -> List StaticArg -> LocalEnv vs -> List (Term vs) -> LowerM FnInfo
+  ensureFnMode rw execIO fc fullN staticArgs lenv args = do
     defs <- get Ctxt
     Just gdef <- lookupCtxtExact fullN defs.gamma
       | Nothing => failE (refuse RefUnsupported fc ("undefined function " ++ show fullN)
@@ -186,7 +217,7 @@ mutual
                              RuntimeBinder TUnit Owned => ok (True, h.retTy)
                              _ => ok (False, rawRetTy)
                        _ => ok (False, rawRetTy)) $ \(isIOFn, retTy) =>
-              if execIO && not isIOFn then ensureFnMode False fc fullN staticArgs lenv args else do
+              if execIO && not isIOFn then ensureFnMode rw False fc fullN staticArgs lenv args else do
               let rtParams = concatMap (\case PRuntime t m _ => [(t, m)]
                                               PStaticCap _ ts => map (\t => (t, Owned)) ts
                                               _ => []) pClasses
@@ -214,7 +245,7 @@ mutual
                       bodyTgt = if isIOFn then TargetIOReturn retTy else TargetReturn retTy
                   res <- bindL (bindPmArgs bodyFc pmArgs pClasses paramUids) $ \env =>
                     walkProjected body (\leaf, tree =>
-                      lowerTree cbs bodyFc leaf env tree bodyTgt b0)
+                      lowerTree (cbs rw) bodyFc leaf env tree bodyTgt b0)
                   st2 <- get LSt
                   put LSt ({ specStack := curStack, activeFn := saved } st2)
                   case res of
@@ -246,8 +277,8 @@ mutual
           _              => rejectSpec key (refuse RefUnsupported fc ("cannot compile non-function definition " ++ show fullN)
                               "ensure called definitions have executable pattern-matching bodies")
 
-  lowerPolySite : ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
-  lowerPolySite key site mems = do
+  lowerPolySite : Ref RW RewriteSession -> ApplyKey -> PolyApplySite -> List PolyMember -> LowerM ()
+  lowerPolySite rw key site mems = do
     let info = site.function
     let (polyUid :: rtUids, b0) = initFnBuilder info.mangledName info.paramTys info.retTy
       | _ => failE (ErrIO ("missing closure argument for " ++ info.mangledName))
@@ -270,19 +301,19 @@ mutual
           let target = TargetReturn site.function.retTy
               invoke = case (site.paArgument, rtUids) of
                 (Left arg, []) =>
-                  lowerTail cbs m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
+                  lowerTail (cbs rw) m.pmFc capEnv (App m.pmFc bodyTm (weakenClosed capEnv arg)) target ba1
                 (Right ty, [u]) =>
                   let nm = MN (known Kx) 0
                       env = LCons {x = nm} (VRuntime u ty) capEnv
-                  in lowerTail cbs m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
+                  in lowerTail (cbs rw) m.pmFc env (App m.pmFc (weaken bodyTm) (Local m.pmFc Nothing 0 First)) target ba1
                 _ => failE (refuse RefType m.pmFc "polymorphic call does not match its specialized signature"
                               "supply one operand for a runtime parameter")
           in bindL invoke $ \term =>
             bindL (finishSubRegionM term) $ \(armR, ba3) =>
             bindL (buildArms pUid rtUids ms ba3) $ \(rest, bFin) => ok ((cast m.pmCtor.ctorId, armR) :: rest, bFin)
 
-  lowerPendingPolySites : LowerM ()
-  lowerPendingPolySites = do
+  lowerPendingPolySites : Ref RW RewriteSession -> LowerM ()
+  lowerPendingPolySites rw = do
     st <- get LSt
     let pending = filter (\(k, s) =>
           let cnt = length (fromMaybe [] (lookup (cast s.paPolySid) st.polyMems))
@@ -291,7 +322,7 @@ mutual
       [] => ok ()
       ((k, s) :: _) =>
         let mems = fromMaybe [] (lookup (cast s.paPolySid) st.polyMems) in
-        bindL (lowerPolySite k s mems) $ \() => lowerPendingPolySites
+        bindL (lowerPolySite rw k s mems) $ \() => lowerPendingPolySites rw
 
 buildEntryWrapper : FC -> FnInfo -> LowerM FnGraph
 buildEntryWrapper fc mainInfo = do
@@ -489,24 +520,24 @@ exportWrapper fc i info =
     in bindL (pure (emitCall (fcToLoc fc) info direct b0)) $ \(value, b1) =>
        finishExport fc groups value trailing b1
 
-otherExports : FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
-otherExports _ _ [] acc = ok (reverse acc)
-otherExports fc i (name :: names) acc =
-  bindL (ensureFnMode False fc name [] LNil []) $ \callee =>
+otherExports : Ref RW RewriteSession -> FC -> Nat -> List Name -> List FnGraph -> LowerM (List FnGraph)
+otherExports _ _ _ [] acc = ok (reverse acc)
+otherExports rw fc i (name :: names) acc =
+  bindL (ensureFnMode rw False fc name [] LNil []) $ \callee =>
   bindL (exportWrapper fc i callee) $ \wrapper =>
-  otherExports fc (S i) names (wrapper :: acc)
+  otherExports rw fc (S i) names (wrapper :: acc)
 
-entryFunction : Entry -> FC -> FnInfo -> LowerM (String, List FnGraph)
-entryFunction Program fc info =
+entryFunction : Ref RW RewriteSession -> Entry -> FC -> FnInfo -> LowerM (String, List FnGraph)
+entryFunction _ Program fc info =
   bindL (buildEntryWrapper fc info) $ \wrapper => ok (wrapper.fnName, [wrapper])
-entryFunction (Library _ rest) fc info =
+entryFunction rw (Library _ rest) fc info =
   bindL (exportWrapper fc 0 info) $ \first =>
-  bindL (otherExports fc 1 rest [first]) $ \wrappers => ok (first.fnName, wrappers)
+  bindL (otherExports rw fc 1 rest [first]) $ \wrappers => ok (first.fnName, wrappers)
 
 export
 lowerModule : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
-              Entry -> ModuleIdent -> Bool -> RustRegistry -> Core (Either FrontErr UIRModule)
-lowerModule entry mainMod doTrace imports = do
+              Entry -> ModuleIdent -> Bool -> List String -> RustRegistry -> Core (Either FrontErr UIRModule)
+lowerModule entry mainMod doTrace rewriteRules imports = do
   defs <- get Ctxt
   Just buf <- coreLift (newBuffer 8)
     | Nothing => failE (ErrIO "failed to allocate 8-byte float conversion buffer")
@@ -527,9 +558,16 @@ lowerModule entry mainMod doTrace imports = do
       let buildMods = mapMaybe (\l => map (const l.ident) l.localSource) defs.allImported
           st0 = MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty empty empty NameMap.empty (mainMod :: buildMods) (MkFnScope True False Nothing Nothing False Nothing 0) empty NameMap.empty NameMap.empty empty NameMap.empty doTrace empty empty empty empty imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
       ls <- newRef LSt st0
-      bindL (ensureFnMode execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
-        bindL (entryFunction entry mainDef.location mainInfo) $ \(root, wrappers) =>
-        bindL lowerPendingPolySites $ \() => do
+      Right rwRules <- (if isNil rewriteRules
+                          then pure (Right emptyRuleSet)
+                          else resolveAndAdmitRules rewriteRules)
+        | Left rej => failE (refuse RefUnsupported mainDef.location
+                               ("checked rewrite rule rejected: " ++ show rej)
+                               "fix or remove the invalid --rewrite-rule declaration")
+      rw <- newRef RW (initRewriteSession rwRules)
+      bindL (ensureFnMode rw execIO mainDef.location mainName [] LNil []) $ \mainInfo =>
+        bindL (entryFunction rw entry mainDef.location mainInfo) $ \(root, wrappers) =>
+        bindL (lowerPendingPolySites rw) $ \() => do
         when doTrace $ do
           stD <- get LSt
           coreLift (ignore $ fPutStrLn stderr ("[trace] lowered " ++ show stD.nextFn ++ " fns, " ++ show stD.nextSum ++ " sums"))

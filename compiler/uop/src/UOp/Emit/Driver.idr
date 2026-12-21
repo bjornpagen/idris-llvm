@@ -241,7 +241,7 @@ public export
 record SourceOptions where
   constructor MkSourceOptions
   sourceDir, prefixDir : Maybe String
-  pkgPaths, packages : List String
+  pkgPaths, packages, rewriteRules : List String
   noPrelude, dumpUir, totalDefault, traceLower : Bool
 
 public export
@@ -293,7 +293,7 @@ record RawCli where
 
 emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing "" SpecHost ByTarget Nothing Nothing
-  (MkSourceOptions Nothing Nothing [] [] False False False False)
+  (MkSourceOptions Nothing Nothing [] [] [] False False False False)
   CguAuto False False False OptNotesNone Nothing True True LtoCacheDefault False Nothing [] []
 
 stripPrefixStr : String -> String -> Maybe String
@@ -314,6 +314,7 @@ usageText =
   ++ "  --source-dir <path>           Set the root of the source namespace\n"
   ++ "  -p, --package <name>          Import a package\n"
   ++ "  --no-prelude, --total         Suppress the Prelude or require totality\n"
+  ++ "  --rewrite-rule <name>         Admit and apply a proof-checked rewrite rule\n"
   ++ "  --trace, --dump-uir           Trace lowering or print the source graph\n"
   ++ "  --emit=request -o <path>      Write the canonical request and stop\n"
   ++ "  --save-request=<path>         Save the canonical request and continue\n"
@@ -443,6 +444,10 @@ parseCli args = go args emptyRawCli
     go ("--no-prelude" :: rest) r         = go rest ({ source->noPrelude := True } r)
     go ("--dump-uir" :: rest) r           = go rest ({ source->dumpUir := True } r)
     go ("--trace" :: rest) r              = go rest ({ source->traceLower := True } r)
+    go ("--rewrite-rule" :: nm :: rest) r = if trim nm == ""
+                                              then Left "empty name after --rewrite-rule"
+                                              else go rest ({ source->rewriteRules $= (++ [trim nm]) } r)
+    go ("--rewrite-rule" :: []) _         = Left "missing rule name after --rewrite-rule"
     go ("--save-request" :: p :: rest) r  = go rest ({ saveRequest := Just p } r)
     go ("--print-cpu-flags" :: rest) r     = go rest ({ query := Just QueryCpuFlags } r)
     go ("--print-target-triple" :: rest) r = go rest ({ query := Just QueryTargetTriple } r)
@@ -530,10 +535,15 @@ parseCli args = go args emptyRawCli
                                         Just p => if trim p == ""
                                                     then Left "empty path for --profile="
                                                     else go rest ({ profilePath := Just p } r)
-                                        Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
-                                          else case r.inputPath of
-                                                 Nothing => go rest ({ inputPath := Just arg } r)
-                                                 Just _  => Left "multiple input files specified"
+                                        Nothing =>
+                                          case stripPrefixStr "--rewrite-rule=" arg of
+                                            Just nm => if trim nm == ""
+                                                         then Left "empty name for --rewrite-rule="
+                                                         else go rest ({ source->rewriteRules $= (++ [trim nm]) } r)
+                                            Nothing => if isPrefixOf "-" arg then Left ("unknown option: " ++ arg)
+                                              else case r.inputPath of
+                                                     Nothing => go rest ({ inputPath := Just arg } r)
+                                                     Just _  => Left "multiple input files specified"
 
 -- 3. Pure Stack-Size Parsers & Compile-Time Acyclic Stack-Depth Verification
 

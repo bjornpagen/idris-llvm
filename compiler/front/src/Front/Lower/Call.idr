@@ -501,8 +501,10 @@ lowerNamedCon cb fc fullN kind origin tag arity args lenv expTy b0 = do
           Just fields <- pure (ctorFields ci physArgs)
             | Nothing => failE (refuse RefUnsupported fc ("constructor argument mismatch for " ++ show fullN)
                            "check the constructor arguments and erased parameters")
-          bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) =>
-            pure (emitCon (fcToLoc fc) ci fUids b1)
+          bindL (lowerExprListH cb fc lenv fields b0) $ \(fUids, b1) => do
+            Right (cUid, b2) <- pure (emitCon (fcToLoc fc) ci fUids b1) | Left err => failE err
+            ignore (cb.cbRecordPureCon cUid fullN args lenv fUids expTy b2)
+            ok (cUid, b2)
         Nothing => failE (refuse RefUnsupported fc ("constructor " ++ show physC ++ " unavailable in sum#" ++ show sid)
                             "check constructor declaration and type arguments")
 
@@ -939,11 +941,20 @@ lowerFuncApp cb callFc refFc fnName args lenv expTy b0 = do
                                 pure (if fnInfo.retTy /= TBig && isUserFC st.userMods fc
                                         then rememberResult (Transport (fcToLoc fc)) raw else raw)
                               Nothing => noteTransport gdef callArgs lenv raw
-                      bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(resUid, b2) =>
-                        let checked = case mUntrustedRw of
-                                        Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
-                                        Nothing  => ok (resUid, b2)
-                        in bindL checked $ \(chkUid, b3) => applyAndCoerce chkUid fnInfo.retTy b3
+                      let emitRegular : Core (Either FrontErr (UOpId, FnBuilder))
+                          emitRegular = do
+                            Right (resUid, b2) <- pure (emitCall (fcToLoc fc) fnInfo aUids b1) | Left err => failE err
+                            when (isNothing mUntrustedRw) $
+                              ignore (cb.cbRecordPureCall resUid fullN callArgs sArgs lenv aUids fnInfo.retTy b2)
+                            let checked = case mUntrustedRw of
+                                            Just rwK => emitUntrustedFinCheck fc resUid (rwTargetTy rwK retT) fnInfo.retTy b2
+                                            Nothing  => ok (resUid, b2)
+                            bindL checked $ \(chkUid, b3) => applyAndCoerce chkUid fnInfo.retTy b3
+                      if isNil extraArgs && isNothing mUntrustedRw
+                        then bindL (cb.cbTryRewriteExpr fc fullN callArgs sArgs lenv aUids fnInfo.retTy b1) $ \case
+                               Just (rwUid, b2) => coerceUnionVal fc rwUid fnInfo.retTy expTy b2
+                               Nothing          => emitRegular
+                        else emitRegular
                   regular : Core (Either FrontErr (UOpId, FnBuilder))
                   regular = do
                     mUntrustedRw <- checkUntrustedPremise fullN gdef callArgs lenv
