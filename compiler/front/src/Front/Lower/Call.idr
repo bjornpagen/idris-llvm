@@ -794,9 +794,9 @@ peelCallAction fc fullN args lenv =
         if length args < ar then ok PeelNone
         else let (uArgs, extraU) = splitAt ar args in
              ok (maybe PeelNone (\t => PeelTerm (foldl (\acc, a => App fc acc a) t extraU)) (getAt idx uArgs))
-  in case !(tryCarrierIdentityCall fullN) of
+  in case !(tryCarrierIdentityCall fullN args) of
     Left rej => failE (refuseSequenceRep fc rej)
-    Right (Just (idAr, scIdx)) => peelAt idAr scIdx
+    Right (Just use) => ok (PeelTerm (forwarded use))
     Right Nothing => case !(lookupIOUnwrapFn fullN) of
       Just (IOUnwrap uAr idx mUnitP) =>
         if length args >= uAr && !(condHoldsForFnArgs mUnitP lenv args) then peelAt uAr idx else ok PeelNone
