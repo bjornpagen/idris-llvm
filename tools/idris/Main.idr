@@ -71,7 +71,7 @@ dispatch ("test" :: args) = do
     require (PackageTest.run compiler packages)
     require (CheckerTest.run compiler packages)
     require (CheckerTest.runResident dir)
-    require ((== 0) <$> System.system "sh tests/harness-cases/run")
+    require ((== 0) <$> System.runProcessingOutput putStr "sh tests/harness-cases/run")
   let suite = ["--suite","tests","--compiler",compiler,"--prefix",packages] ++ args
   putStrLn "Checked runtime"
   checked <- runContracts ("--checked" :: suite)
