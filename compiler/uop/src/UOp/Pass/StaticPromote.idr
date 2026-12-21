@@ -34,10 +34,10 @@ staticDependencies nodeAt needed spine = do
       modifySTRef cells (n ::))
   readSTRef cells
 
--- The worklist visits declaration ordinals. Its final visited set is the
--- closure of linear fields and Unique boundaries under containment.
-buildPromFreeST : TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
-buildPromFreeST env fns = do
+-- Propagate rejected fields back to their containers once, including
+-- across cycles. Only promotion also seeds the Unique ABI boundaries.
+export closedSumsST : (SumMeta -> Maybe (List Nat)) -> TypeEnv -> List FnGraph -> ST s (Nat -> ST s Bool)
+closedSumsST dependencies env fns = do
   let cap = length env.sums
       keys = ranks (.sumId) env.sums
   outer <- newSTNatMap cap
@@ -46,7 +46,7 @@ buildPromFreeST env fns = do
       forbid i = do _ <- pushWorklist blocked i; pure ()
       register : Nat -> SumMeta -> ST s Nat
       register i sm = do
-        case promotionDependencies sm of
+        case dependencies sm of
           Nothing => forbid i
           Just deps => forEachST deps $ \sid => case lookupKey sid keys of
             Nothing => forbid i
@@ -121,7 +121,7 @@ runStaticPromotion : TypeEnv -> VerifiedModule PhPostArrays imports -> (UIRModul
 runStaticPromotion tenv (MkVerifiedModule mod _) =
   if isNil mod.fns then (mod, 0)
   else runST (\s => do
-    pf <- buildPromFreeST {s} tenv mod.fns
+    pf <- closedSumsST {s} promotionDependencies tenv mod.fns
     outFns <- newSTVec (length mod.fns)
     totRef <- newSTRef (the Nat 0)
     forEachST mod.fns (\fg => do

@@ -19,6 +19,8 @@ import UOp.Pass.DefuncGraph
 import UOp.Pass.DefuncTypes
 import UOp.Pass.InlineGraph
 import UOp.Pass.Layout
+import UOp.Pass.Rewrite
+import UOp.Pass.StaticPromote
 import UOp.Pass.TailLoop
 import UOp.Props
 import UOp.Typed
@@ -233,14 +235,21 @@ unboxFnST zSums tbl fg = do
     ifST (emptyRm && emptyUn) (pure (Right out)) $ compactFnGraphCheckedST out removed !(newSTBitSet (regionCapacity fg)) (testBitST unsched)
 
 -- Sound pure-value reuse: total, non-crashing, no IO/exit/wait/mutable/drop/Unique.
-reusableValTy : SM.SortedMap Nat (List (List Ty)) -> Nat -> SM.SortedMap Nat () -> Ty -> Bool
-reusableValTy sums (S k) seen (TVec _ t) = reusableValTy sums k seen t
-reusableValTy sums (S k) seen (TProd ts) = all (reusableValTy sums k seen) ts
-reusableValTy sums (S k) seen (TSum sid) =
-  isJust (SM.lookup sid seen) || maybe False (all (all (reusableValTy sums k (SM.insert sid () seen)))) (SM.lookup sid sums)
-reusableValTy _ _ _ TBig = True
-reusableValTy _ _ _ TStr = True
-reusableValTy _ _ _ t = not (isManagedTy t) && not (isStrictlyLinearTy t)
+reusableValTy : (Nat -> Bool) -> Ty -> Bool
+reusableValTy ok (TVec _ t) = reusableValTy ok t
+reusableValTy ok (TProd ts) = fields ts
+  where
+    fields : List Ty -> Bool
+    fields [] = True
+    fields (t :: rest) = reusableValTy ok t && fields rest
+reusableValTy ok (TSum sid) = ok sid
+reusableValTy _ TBig = True
+reusableValTy _ TStr = True
+reusableValTy _ t = not (isManagedTy t) && not (isStrictlyLinearTy t)
+
+reuseDeps : SumMeta -> Maybe (List Nat)
+reuseDeps sm = let fs = concat sm.ctors in
+  if all (reusableValTy (const True)) fs then Just (collectSumIdsList fs []) else Nothing
 safeBuiltin : BuiltinSym -> Bool
 safeBuiltin b = canEliminate (builtinExtSym b).effects && elem b
   [ SymBigAdd, SymBigSub, SymBigMul, SymBigNeg, SymBigAnd, SymBigOr, SymBigXor, SymBigCmp
@@ -296,32 +305,39 @@ strictlyDecreases fg = maybe False checkRoot (fastRootRegion fg)
             _ => False
       in not (null selfCalls) && any (uncurry okArg) (zip [0 .. length root.args] root.args)
 
-reusableFns : UIRModule -> SM.SortedMap Nat (List (List Ty)) -> (StrMap Bool, Bool)
-reusableFns m sums = runST (\s => do
-  let n = length m.fns; fuel = S (length m.sums)
-  ifST (n == 0) (pure (smEmpty, False)) $ do
-    arr <- newSTVec {s} n; nmRef <- newSTRef (the (StrMap Nat) smEmpty); idxRef <- newSTRef (the Nat 0)
-    forEachST m.fns (\fg => do
-      i <- readSTRef idxRef; writeSTRef idxRef (S i); _ <- pushSTVec arr fg
-      modifySTRef nmRef (\mp => maybe (smInsert fg.fnName i mp) (const mp) (smLookup fg.fnName mp)))
-    fnIdx <- readSTRef nmRef; adj <- newSTIdTable n (the (List Nat) [])
-    forRangeST 0 n (\i => whenJustST !(readSTVec arr i) (\fg =>
-      forEachST fg.nodes (\nd => whenJustST (directCall nd >>= (\ct => smLookup ct.callee fnIdx)) (\j => modifyIdTable adj i (j ::)))))
-    comps <- strongComponentsST adj; pureBits <- newSTBitSet n; outRef <- newSTRef (the (StrMap Bool) smEmpty); anyRef <- newSTRef False
+export indexFnsST : Nat -> List FnGraph -> ST s (STTable s FnGraph, StrMap Nat)
+indexFnsST n fs = do
+  tbl <- newSTTable n
+  (_, names) <- foldListST (\(i, acc), f => insertST tbl i f >> pure (S i, smInsert f.fnName i acc)) (0, smEmpty) fs
+  pure (tbl, names)
+
+-- Count every call occurrence, including tail calls inside nested regions.
+export targetsST : StrMap Nat -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
+targetsST names ns visit = forEachST ns (\n => whenJustST (directCall n >>= (\ct => smLookup ct.callee names)) visit)
+
+reusableFns : UIRModule -> (Ty -> Bool) -> StrMap Bool
+reusableFns m safe = runST (\s => do
+  let n = length m.fns
+  ifST (n == 0) (pure smEmpty) $ do
+    (arr, fnIdx) <- indexFnsST {s} n m.fns
+    adj <- newSTIdTable n (the (List Nat) [])
+    forRangeST 0 n (\i => whenJustST !(lookupST arr i) (\fg => targetsST fnIdx fg.nodes (\j => modifyIdTable adj i (j ::))))
+    comps <- strongComponentsST adj; outRef <- newSTRef (the (StrMap Bool) smEmpty)
     forEachST comps (\comp => case comp of
-      [i] => whenJustST !(readSTVec arr i) (\fg => do
+      [i] => whenJustST !(lookupST arr i) (\fg => do
         let selfRec = elem i !(readIdTableOr adj i [])
-            sigOk = not (isGpuKernelFn fg) && acyclicTransfers fg && reusableValTy sums fuel SM.empty fg.retTy
-                 && all (all (\a => a.argMode /= Unique && reusableValTy sums fuel SM.empty a.argTy) . (.args)) fg.regions
+            sigOk = not (isGpuKernelFn fg) && acyclicTransfers fg && safe fg.retTy
+                 && all (all (\a => a.argMode /= Unique && safe a.argTy) . (.args)) fg.regions
                  && (not selfRec || strictlyDecreases fg)
         whenST sigOk $ do
-          let okCallee = \nm => if nm == fg.fnName then pure True else maybe (pure False) (testBitST pureBits) (smLookup nm fnIdx)
+          proven <- readSTRef outRef
+          let okCallee = \nm => nm == fg.fnName || isJust (smLookup nm proven)
               nonTriv = any (\nd => isCallNode nd || nd.op == OpSwitch) fg.nodes
-          bodyOk <- allListST (\nd => case nd.instr of
-            InstCall nm => okCallee nm; InstTailCall nm => okCallee nm; ins => pure (isPureImmInstr ins)) fg.nodes
-          whenST bodyOk $ setBitST pureBits i >> writeSTRef anyRef True >> modifySTRef outRef (smInsert fg.fnName nonTriv))
+          whenST (all (\nd => case nd.instr of
+            InstCall nm => okCallee nm; InstTailCall nm => okCallee nm; ins => isPureImmInstr ins) fg.nodes) $
+            writeSTRef outRef (smInsert fg.fnName nonTriv proven))
       _ => pure ())
-    pure (!(readSTRef outRef), !(readSTRef anyRef)))
+    readSTRef outRef)
 
 reuseDominatedFnST : StrMap Bool -> FnGraph -> ST s (Either String FnGraph)
 reuseDominatedFnST reusable fg = do
@@ -374,8 +390,8 @@ reuseDominatedFnST reusable fg = do
       nds <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM (resolveSubstST cap subst) nd.src)) fg.nodes
       compactFnGraphCheckedST ({ nodes := nds } fg) removed !(newSTBitSet (regionCapacity fg)) (\_ => pure False)
 
-shareSelfRecST : SM.SortedMap Nat (List (List Ty)) -> Nat -> StrMap Bool -> StrMap () -> FnGraph -> ST s (Either String (FnGraph, Maybe FnGraph))
-shareSelfRecST sums fuel reusable occupied fg = do
+shareSelfRecST : (Ty -> Bool) -> StrMap Bool -> StrMap () -> FnGraph -> ST s (Either String (FnGraph, Maybe FnGraph))
+shareSelfRecST safe reusable occupied fg = do
   let wName = fg.fnName ++ "__d"; isSelf = \n => maybe False ((== fg.fnName) . (.callee)) (directCall n); selfCalls = filter isSelf fg.nodes
       cleanFn = not (isGpuKernelFn fg) && not (isSuffixOf "__d" fg.fnName) && isNothing (smLookup wName occupied)
              && not (hasUniqueSumParam fg) && acyclicTransfers fg && not (null selfCalls)
@@ -403,7 +419,7 @@ shareSelfRecST sums fuel reusable occupied fg = do
                 then Just (jr, tn.src) else Nothing))
             _ => Nothing))
           pick = \nd => case nd.instr of
-            InstCall nm => if nm /= fg.fnName && smLookup nm reusable == Just True && reusableValTy sums fuel SM.empty nd.ty
+            InstCall nm => if nm /= fg.fnName && smLookup nm reusable == Just True && safe nd.ty
                               && all (invOp nLim) nd.src && maybe False (\r => elem r.kind [RgnFnBody, RgnSwitchArm, RgnJoin]) (SM.lookup nd.home rMap)
               then if any (domSelf nd) selfCalls then Just (nd, Nothing) else map (MkPair nd . Just) (joinTarget nd) else Nothing
             _ => Nothing
@@ -430,14 +446,17 @@ shareSelfRecST sums fuel reusable occupied fg = do
 export discoverDemandsWith : Bool -> UIRModule -> Either String Demands
 discoverDemandsWith doReuse m0 = do
   m1 <- if not doReuse then Right m0 else runST (\s => do
-    let sums = SM.fromList m0.sums; fuel = S (length m0.sums); (reusable, hasAny) = reusableFns m0 sums
-    ifST (not hasAny) (pure (Right m0)) $ do
+    eligible <- closedSumsST {s} reuseDeps (moduleTypeEnv m0) []
+    good <- filterListST eligible (map fst m0.sums)
+    let keys = ranks id good; safe = reusableValTy (\sid => isJust (lookupKey sid keys))
+    let reusable@(SMT _ _ _ _ _ _) = reusableFns m0 safe | SME => pure (Right m0)
+    do
       Right fns1 <- mapCheckedST (reuseDominatedFnST reusable) m0.fns | Left err => pure (Left err)
       let occ0 = foldl (\acc, f => smInsert f.fnName () acc) smEmpty fns1
       Right (fns2, extra, _) <- foldListST (\st, fg => case st of
         Left err => pure (Left err)
         Right (acc, extras, occ) => do
-          Right (fg', mw) <- shareSelfRecST sums fuel reusable occ fg | Left err => pure (Left err)
+          Right (fg', mw) <- shareSelfRecST safe reusable occ fg | Left err => pure (Left err)
           pure (Right (fg' :: acc, maybe extras (:: extras) mw, maybe occ (\w => smInsert w.fnName () occ) mw))) (Right ([], [], occ0)) fns1 | Left err => pure (Left err)
       pure (Right ({ fns := reverse fns2 ++ reverse extra } m0)))
   let d = observeCalls m1

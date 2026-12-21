@@ -106,13 +106,6 @@ conservativeDce : FnGraph -> FnGraph
 conservativeDce fg =
   Builtin.fst (dceAndCompactFn noCallPermissions fg)
 
--- Each occurrence contributes a call, including tail calls in nested regions.
-targetsST : StrMap Nat -> List UOpNode -> (Nat -> ST s ()) -> ST s ()
-targetsST names nds visit =
-  forEachST nds (\nd => case directCall nd of
-    Just ct => whenJustST (smLookup ct.callee names) visit
-    _ => pure ())
-
 incCallCountST : STInlineEnv s -> Nat -> ST s ()
 incCallCountST env ci = modifyST env.callCountTbl ci (\cur => Just (S (fromMaybe 0 cur)))
 
@@ -152,18 +145,6 @@ rootWorklist env roots = do
     root <- testBitST env.retained i
     whenST root (do _ <- pushWorklist live i; pure ()))
   pure live
-
-indexFnsST : Nat -> List FnGraph -> ST s (STTable s FnGraph, StrMap Nat)
-indexFnsST nFns fs = do
-  fnsTbl <- newSTTable nFns
-  nmRef    <- newSTRef (the (StrMap Nat) smEmpty)
-  idxRef   <- newSTRef (the Nat 0)
-  forEachST fs (\fg => do
-    i <- readSTRef idxRef; writeSTRef idxRef (S i)
-    insertST fnsTbl i fg
-    modifySTRef nmRef (smInsert fg.fnName i))
-  fnByName <- readSTRef nmRef
-  pure (fnsTbl, fnByName)
 
 public export
 buildInitialEnvWithOptsST : OptNotesConfig -> ProfileHints -> Bool -> UIRModule -> ConstructorRows ->
