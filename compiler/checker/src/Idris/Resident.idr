@@ -227,6 +227,7 @@ data ResidentError
   | ErrWireFrameTooLarge Nat Nat
   | ErrWireSyntax String
   | ErrInvalidWaiter Bits64 String
+  | ErrFutureRevision Bits64 Bits64
 
 public export
 Show ResidentError where
@@ -239,6 +240,7 @@ Show ResidentError where
   show (ErrWireFrameTooLarge n m) = "wire frame " ++ show n ++ " exceeds limit " ++ show m
   show (ErrWireSyntax msg)        = "wire syntax error: " ++ msg
   show (ErrInvalidWaiter w msg)   = "invalid waiter " ++ show w ++ ": " ++ msg
+  show (ErrFutureRevision r now)   = "revision " ++ show r ++ " not applied (live=" ++ show now ++ ")"
 
 ------------------------------------------------------------------------------
 -- Bounded Limits, Edits, Shared In-Flight Work, & Retained Memory Accounting
@@ -332,7 +334,8 @@ record ViewState where
   epoch            : Bits64
   revision         : Bits64
   delivered        : Maybe (Bits64, String, Coverage, Maybe InstalledDeps)
-  baseInstalled    : Maybe InstalledDeps
+  -- The first check binds the revision even if its imports were incomplete.
+  baseInstalled    : Maybe (Maybe InstalledDeps)
   baseSnapshot     : String
   snapshotId       : String
   workKey          : CacheKey
@@ -392,11 +395,9 @@ withViewProj svc vid k = withView svc vid $ \ref, st, vw =>
 withViewProjCore : ResidentService -> Bits64 ->
                    (IORef ResidentState -> ResidentState -> ViewState -> ProjectState -> Core (Either ResidentError a)) ->
                    Core (Either ResidentError a)
-withViewProjCore (MkResidentService ref) vid k = do
-  st <- coreLift (readIORef ref)
-  Just vw <- pure (SortedMap.lookup vid st.views) | Nothing => pure (Left (ErrUnknownView vid))
-  Just proj <- pure (SortedMap.lookup vw.projectId st.projects) | Nothing => pure (Left (ErrUnknownProject vw.projectId))
-  k ref st vw proj
+withViewProjCore svc vid k = do
+  act <- coreLift (withViewProj svc vid $ \ref, st, vw, proj => pure (Right (k ref st vw proj)))
+  either (pure . Left) id act
 
 viewEnv : ViewState -> Coverage -> ActionKind -> a -> ResidentEnvelope a
 viewEnv vw = MkEnvelope vw.projectId vw.viewId vw.epoch vw.revision vw.snapshotId
@@ -416,41 +417,33 @@ detachViewWaiters vid st =
   foldl (\acc, (wid, e) => if e.waiterView == vid then snd (detachWaiter wid e.waiterKey acc) else acc)
         st (SortedMap.toList st.waiterToKey)
 
-recordCancelled : Nat -> Bits64 -> List Bits64 -> List Bits64
-recordCancelled cap wid xs = take cap (wid :: filter (/= wid) xs)
-
 data WaiterAuth
   = AuthUnregistered
   | AuthCancelled Bits64
-  | AuthLive Bits64 WaiterEntry
+  | AuthLive Bits64
 
-authorizeWaiter : ResidentState -> ViewState -> ProjectState -> Maybe Bits64 -> Either ResidentError WaiterAuth
-authorizeWaiter _ _ _ Nothing = Right AuthUnregistered
-authorizeWaiter st vw proj (Just wid) =
+authorizeWaiter : ResidentState -> ViewState -> Maybe Bits64 -> Either ResidentError WaiterAuth
+authorizeWaiter _ _ Nothing = Right AuthUnregistered
+authorizeWaiter st vw (Just wid) =
   if elem wid vw.cancelledWaiters then Right (AuthCancelled wid)
   else case SortedMap.lookup wid st.waiterToKey of
     Nothing => Left (ErrInvalidWaiter wid "unknown, completed, or superseded")
     Just e  =>
       if e.waiterView /= vw.viewId || e.waiterEpoch /= vw.epoch then Left (ErrNotViewOwner e.waiterView vw.viewId)
       else if e.waiterRevision /= vw.revision || e.waiterSnapshot /= vw.snapshotId then Left (ErrInvalidWaiter wid "stale revision or snapshot")
-      else if e.waiterKey.scope /= proj.trustScope then Left (ErrInvalidWaiter wid "trust scope mismatch")
       else if e.waiterKey /= vw.workKey then Left (ErrInvalidWaiter wid "cache key mismatch")
-      else Right (AuthLive wid e)
+      else Right (AuthLive wid)
 
-completeWaiter : IORef ResidentState -> Bits64 -> Bits64 -> Bits64 -> String -> WaiterAuth -> IO Bool
-completeWaiter ref vid ep rev baseSnap (AuthLive wid _) = do
+completeWaiter : IORef ResidentState -> ViewState -> WaiterAuth -> IO Bool
+completeWaiter ref request (AuthLive wid) = do
   st <- readIORef ref
-  case (SortedMap.lookup vid st.views, SortedMap.lookup wid st.waiterToKey) of
-    (Just vw, _) =>
-      if elem wid vw.cancelledWaiters
-        then putView ref st ({ cancelledWaiters $= filter (/= wid) } vw) *> pure False
-        else case SortedMap.lookup wid st.waiterToKey of
-          Just e  => writeIORef ref (snd (detachWaiter wid e.waiterKey st))
-                     *> pure (vw.epoch == ep && vw.revision == rev && vw.baseSnapshot == baseSnap && e.waiterView == vid)
-          Nothing => pure False
-    (Nothing, Just e) => writeIORef ref (snd (detachWaiter wid e.waiterKey st)) *> pure False
-    (Nothing, Nothing) => pure False
-completeWaiter _ _ _ _ _ _ = pure True
+  Just vw <- pure (SortedMap.lookup request.viewId st.views) | Nothing => pure False
+  case authorizeWaiter st vw (Just wid) of
+    Right (AuthLive _) => writeIORef ref (snd (detachWaiter wid request.workKey st))
+                       *> pure (vw.epoch == request.epoch && vw.snapshotId == request.snapshotId)
+    Right (AuthCancelled _) => putView ref st ({ cancelledWaiters $= filter (/= wid) } vw) *> pure False
+    _ => pure False
+completeWaiter _ _ _ = pure True
 
 ------------------------------------------------------------------------------
 -- Deterministic Snapshot Identity (KT128 over Overlay + Tombstones + Scope)
@@ -729,8 +722,8 @@ snapshotCacheKey svc vid = withView svc vid (\_, _, vw => pure (Right vw.workKey
 export
 registerWaiter : HasIO io => ResidentService -> (viewId : Bits64) -> CacheKey ->
                  io (Either ResidentError (Bits64, Bool))
-registerWaiter svc vid key = withViewProj svc vid $ \ref, st, vw, proj =>
-  if key.scope /= proj.trustScope then pure (Left (ErrInvalidWaiter 0 "trust scope mismatch"))
+registerWaiter svc vid key = withView svc vid $ \ref, st, vw =>
+  if key /= vw.workKey then pure (Left (ErrInvalidWaiter 0 "cache key mismatch"))
   else if length (SortedMap.toList st.waiterToKey) >= st.limits.maxQueueDepth
     then pure (Left (ErrCapacityExceeded "maxQueueDepth reached"))
     else do
@@ -754,7 +747,7 @@ cancel svc vid wid = withView svc vid $ \ref, st, vw =>
       if e.waiterView /= vid then pure (Left (ErrNotViewOwner e.waiterView vid))
       else do
         let (stopWork, st1) = detachWaiter wid e.waiterKey st
-        putView ref st1 ({ cancelledWaiters $= recordCancelled st.limits.maxQueueDepth wid } vw)
+        putView ref st1 ({ cancelledWaiters $= take st.limits.maxQueueDepth . (wid ::) } vw)
         pure (Right (viewEnv vw CovCancelled ActCancel stopWork))
     Nothing => pure (Right (viewEnv vw CovCancelled ActCancel False))
 
@@ -788,12 +781,12 @@ nextFairView (MkResidentService ref) = liftIO $ do
 deliverChecked : ResidentService -> Bits64 -> Bits64 -> Bits64 -> String -> Coverage ->
                  SortedMap String ResidentDepFact -> SortedSet Diagnostic -> Maybe (Maybe InstalledDeps) ->
                  IO (Either ResidentError (ResidentEnvelope DiagnosticDelta))
-deliverChecked svc vid expEpoch rev snap cov newDeps newDiags mSrc = withViewProj svc vid $ \ref, st, vw, proj => do
-  prefOk <- case (mSrc, vw.delivered) of
-    (Nothing, Just (_, _, _, Just savedDigs)) => coreRun (verifyInstalled proj savedDigs) (\_ => pure False) pure
-    _ => pure True
-  let bad = not prefOk || rev /= vw.revision || snap /= vw.snapshotId
-            || maybe False (\(dr, _, _, _) => rev < dr) vw.delivered
+deliverChecked svc vid expEpoch rev expected cov newDeps newDiags mSrc = withViewProj svc vid $ \ref, st, vw, proj => do
+  let saved = vw.delivered >>= \(_, _, _, ds) => ds
+  prefOk <- maybe (pure True) (\ds => coreRun (verifyInstalled proj ds) (\_ => pure False) pure) (fromMaybe saved mSrc)
+  let replay = maybe False (\(r, s, c, ds) => r == rev && s == expected && c == cov && isJust ds) vw.delivered
+      bad = not prefOk || rev /= vw.revision || expected /= vw.snapshotId
+            || (isNothing mSrc && not (replay && vw.diagnostics == newDiags && null (SortedMap.toList newDeps)))
   case (vw.epoch /= expEpoch, bad) of
     (True, _) => writeIORef ref ({ fencedStale $= S } st) *> pure (Left (ErrStaleEpoch expEpoch vw.epoch))
     (False, True) => do
@@ -802,6 +795,9 @@ deliverChecked svc vid expEpoch rev snap cov newDeps newDiags mSrc = withViewPro
       let (fr, fs) = maybe (vw.revision, vw.snapshotId) (\(dr, ds, _, _) => (dr, ds)) vw.delivered
       pure (Right (MkEnvelope vw.projectId vid vw.epoch fr fs CovStaleFenced ActSnapshotCheck (unchangedDelta vw)))
     (False, False) => do
+      Just installed <- pure mSrc | Nothing => pure (Right (viewEnv vw cov ActSnapshotCheck (unchangedDelta vw)))
+      let initial = fromMaybe installed vw.baseInstalled
+      snap <- if installed == initial then pure vw.baseSnapshot else snapshotWithInstalled vw.baseSnapshot installed
       let delta = computeDelta vw.diagnostics newDiags
           env = MkEnvelope vw.projectId vid vw.epoch rev snap cov ActSnapshotCheck delta
           resync = MkEnvelope vw.projectId vid vw.epoch rev snap CovRefusedCapacity ActSnapshotCheck
@@ -810,12 +806,12 @@ deliverChecked svc vid expEpoch rev snap cov newDeps newDiags mSrc = withViewPro
           pushSub = \q => if cap == 0 then [] else if length q < cap then q ++ [env] else [resync]
           sameErr = cov == CovExpandedIncompleteGraph && vw.diagnostics == newDiags
                     && maybe False (\(dr, ds, dc, _) => dr == rev && ds == snap && dc == cov) vw.delivered
-          vw' = { delivered := Just (rev, snap, cov, fromMaybe Nothing mSrc), depFacts := newDeps
+          vw' = { delivered := Just (rev, snap, cov, installed), depFacts := newDeps, snapshotId := snap, baseInstalled := Just initial
                 , diagnostics := newDiags, subscribers $= (if sameErr then id else map pushSub) } vw
-      putView ref st vw' *> pure (Right env)
+      putView ref (if expected == snap then st else detachViewWaiters vid st) vw' *> pure (Right env)
 
-||| Fence and publish a revision's check result (rejecting stale epochs, wrong
-||| snapshots, or stale/reverse-order revisions so newer diagnostics are never overwritten).
+||| Only a verified, unchanged result can be acknowledged externally. A caller
+||| cannot supply dependency facts or replace diagnostics issued by the checker.
 export
 deliverCheckedDiagnostics : HasIO io => ResidentService -> (viewId, expectedEpoch, checkedRev : Bits64) ->
                             (checkedSnap : String) -> Coverage -> SortedMap String ResidentDepFact ->
@@ -829,25 +825,20 @@ deliverCheckedDiagnostics svc vid ep rev snap cov deps diags = liftIO (deliverCh
 export
 snapshotCheck : ResidentService -> (viewId : Bits64) -> (waiterId : Maybe Bits64) ->
                 Core (Either ResidentError (ResidentEnvelope (DiagnosticDelta, CheckStats)))
-snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, stInit, vwInit, proj => do
-  (st0, vw0) <- case vwInit.delivered of
-    Just (_, _, _, Just savedDigs) =>
-      if !(verifyInstalled proj savedDigs) then pure (stInit, vwInit) else do
-        snapInv <- coreLift (snapshotWithInstalled vwInit.baseSnapshot Nothing)
-        let vw' = { snapshotId := snapInv, cancelledWaiters := [] } vwInit
-            st' = { views $= SortedMap.insert vid vw' } (detachViewWaiters vid stInit)
-        coreLift (writeIORef ref st')
-        pure (st', vw')
-    _ => pure (stInit, vwInit)
-  case authorizeWaiter st0 vw0 proj mWid of
-    Left err => pure (Left err)
-    Right (AuthCancelled wid) => do
-      coreLift (putView ref st0 ({ cancelledWaiters $= filter (/= wid) } vw0))
-      pure (Right (viewEnv vw0 CovCancelled ActSnapshotCheck (unchangedDelta vw0, emptyCheckStats)))
-    Right auth => catch (runCheck ref vw0 proj auth)
-                        (\err => do
-                          coreLift (ignore (completeWaiter ref vid vw0.epoch vw0.revision vw0.baseSnapshot auth))
-                          throw err)
+snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, st, vw, proj => do
+  Right auth <- pure (authorizeWaiter st vw mWid) | Left err => pure (Left err)
+  case auth of
+    AuthCancelled wid => do
+      coreLift (putView ref st ({ cancelledWaiters $= filter (/= wid) } vw))
+      pure (Right (viewEnv vw CovCancelled ActSnapshotCheck (unchangedDelta vw, emptyCheckStats)))
+    _ => do
+      let check = \_ => catch (runCheck ref vw proj auth)
+                        (\err => coreLift (ignore (completeWaiter ref vw auth)) *> throw err)
+      case vw.delivered of
+        Just (_, _, _, Just ds) => if !(verifyInstalled proj ds) then check () else do
+          coreLift (putView ref (detachViewWaiters vid st) ({ cancelledWaiters := [] } vw))
+          maybe (check ()) (\w => pure (Left (ErrInvalidWaiter w "installed inputs changed"))) mWid
+        _ => check ()
   where
     depList : DepGraphFact -> List ModuleIdent
     depList (GraphComplete ds)     = ds
@@ -879,7 +870,7 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, stInit, vwInit, pr
         let snap = MkSourceSnapshot (SortedMap.fromList ovList) (SortedSet.fromList delList) scope.scopeNativeSourceKey
         res <- catch (Right <$> checkSnapshot snap PublishSessionOnly (MkObservableNeeds Nothing False True) memHooks Nothing rootMods)
                      (\err => Left . mkDiag proj.workDir DiagError (fromMaybe EmptyFC (getErrorLoc err)) <$> Idris.Error.errorText err)
-        ((cov, deps, diagSet), (stats, mInst, baseInst', effSnap)) <- case res of
+        ((cov, deps, diagSet), stats, mInst) <- case res of
           Right checked => do
             warnDiags <- traverse (\w => mkDiag proj.workDir DiagWarning (warningLoc w) . render <$> displayWarning w) checked.warnings
             let strDeps = SortedMap.fromList (map (\(m, df) => (show m, toResDepFact df)) (SortedMap.toList checked.depFacts))
@@ -887,37 +878,28 @@ snapshotCheck svc vid mWid = withViewProjCore svc vid $ \ref, stInit, vwInit, pr
                 instNames = SortedSet.toList (SortedSet.fromList (mapMaybe (\d => if SortedSet.contains d locals then Nothing else Just (show d))
                               (concatMap (depList . snd) (SortedMap.toList checked.depFacts))))
             instDigs <- collectInstalled instNames
-            let bInst = fromMaybe instDigs vw0.baseInstalled
-            eff <- if instDigs == bInst then pure vw0.baseSnapshot else coreLift (snapshotWithInstalled vw0.baseSnapshot (Just instDigs))
-            pure ((CovComplete, strDeps, SortedSet.fromList warnDiags), (checked.stats, Just instDigs, Just bInst, eff))
+            pure ((CovComplete, strDeps, SortedSet.fromList warnDiags), checked.stats, Just instDigs)
           Left errDiag => do
             let incDeps = foldl (\acc, (m, _) => SortedMap.insert m (ResGraphIncomplete [] errDiag.message) acc) vw0.depFacts proj.rootModules
-            eff <- if isJust vw0.baseInstalled then coreLift (snapshotWithInstalled vw0.baseSnapshot Nothing) else pure vw0.baseSnapshot
-            pure ((CovExpandedIncompleteGraph, incDeps, SortedSet.singleton errDiag), (emptyCheckStats, Nothing, vw0.baseInstalled, eff))
-        stillAuth <- coreLift (completeWaiter ref vid vw0.epoch vw0.revision vw0.baseSnapshot auth)
-        if not stillAuth
-          then pure (Right (viewEnv vw0 CovCancelled ActSnapshotCheck (unchangedDelta vw0, emptyCheckStats)))
-          else do
-            coreLift $ do
-              stCur <- readIORef ref
-              whenJust (SortedMap.lookup vid stCur.views) $ \vwCur =>
-                when (vwCur.epoch == vw0.epoch && vwCur.revision == vw0.revision && vwCur.baseSnapshot == vw0.baseSnapshot) $
-                  putView ref stCur ({ snapshotId := effSnap, baseInstalled := baseInst' } vwCur)
-            map (map (\d => (d, stats))) <$>
-              coreLift (deliverChecked svc vid vw0.epoch vw0.revision effSnap cov deps diagSet (Just mInst))
+            pure ((CovExpandedIncompleteGraph, incDeps, SortedSet.singleton errDiag), emptyCheckStats, Nothing)
+        stillAuth <- coreLift (completeWaiter ref vw0 auth)
+        if stillAuth then map (map (\d => (d, stats))) <$>
+                            coreLift (deliverChecked svc vid vw0.epoch vw0.revision vw0.snapshotId cov deps diagSet (Just mInst))
+                     else pure (Right (viewEnv vw0 CovCancelled ActSnapshotCheck (unchangedDelta vw0, emptyCheckStats)))
 
 ||| 8. `await-revision`: Ensure the view has checked at least `targetRev` and
 ||| return the verified envelope for that revision.
 export
 awaitRevision : ResidentService -> (viewId : Bits64) -> (targetRev : Bits64) ->
                 Core (Either ResidentError (ResidentEnvelope (DiagnosticDelta, CheckStats)))
-awaitRevision svc vid targetRev = withViewProjCore svc vid $ \_, _, vw, proj =>
-  case vw.delivered of
-    Just (dr, ds, dcov, Just savedDigs) =>
-      if dr >= targetRev && vw.revision >= targetRev && !(verifyInstalled proj savedDigs)
+awaitRevision svc vid targetRev = withViewProjCore svc vid $ \_, _, vw, proj => do
+  if targetRev > vw.revision then pure (Left (ErrFutureRevision targetRev vw.revision)) else do
+    let check = \_ => map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
+    case vw.delivered of
+      Just (dr, ds, dcov, Just dsigs) => if dr >= targetRev && !(verifyInstalled proj dsigs)
         then pure (Right (MkEnvelope vw.projectId vid vw.epoch dr ds dcov ActAwaitRevision (unchangedDelta vw, emptyCheckStats)))
-        else map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
-    _ => map ({ action := ActAwaitRevision }) <$> snapshotCheck svc vid Nothing
+        else check ()
+      _ => check ()
 
 ||| Exact retained-memory and queue statistics (used to verify zero view leak
 ||| after closing all views, and bounded cache eviction).

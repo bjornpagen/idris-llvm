@@ -119,16 +119,13 @@ main = do
       chk = \s, v, mw => ok (runCore (snapshotCheck s v mw))
       await = \s, v, r => ok (runCore (awaitRevision s v r))
       deliv = \s, v, ep, r, sn => deliverCheckedDiagnostics {io = IO} s v ep r sn CovComplete SortedMap.empty SortedSet.empty
-      isNotOwner : ResidentError -> Bool
+      isNotOwner, isUnknownView, isInvalidWaiter, isCapacity : ResidentError -> Bool
       isNotOwner (ErrNotViewOwner _ _) = True
       isNotOwner _                     = False
-      isUnknownView : ResidentError -> Bool
       isUnknownView (ErrUnknownView _) = True
       isUnknownView _                  = False
-      isInvalidWaiter : ResidentError -> Bool
       isInvalidWaiter (ErrInvalidWaiter _ _) = True
       isInvalidWaiter _                      = False
-      isCapacity : ResidentError -> Bool
       isCapacity (ErrCapacityExceeded _) = True
       isCapacity _                       = False
 
@@ -220,15 +217,20 @@ main = do
   _ <- ok (release svc vUnch.payload 1004)
 
   -- 5. Shared in-flight work, centralized waiter authorization, per-call reclamation, & bounded cancel history
-  let sharedKey = MkCacheKey scopeTotal "Shared" (buildKeyFromWordsLE 1 2 3 4)
+  let same = [EditPut "ModA" (srcPath "ModA") (modSrc "ModA" "valA" "base + 1"),
+              EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 2"), EditPut "Main" (srcPath "Main") (mainSrc 23)]
+  oldKey <- ok (snapshotCacheKey svc vidA)
+  traverse_ (\edit => edit same) [editA, editB]
+  sharedKey <- ok (snapshotCacheKey svc vidB)
   expectErr "unknown view registerWaiter" isUnknownView (registerWaiter svc 999999 sharedKey)
   expectErr "wrong trustScope registerWaiter" isInvalidWaiter (registerWaiter svc vidA (MkCacheKey scopeCov "Main" (buildKeyFromWordsLE 2 3 4 5)))
+  for_ [1..33] $ \_ => expectErr "obsolete key admitted" isInvalidWaiter (registerWaiter svc vidA oldKey)
+  require (!(waiterCounts svc) == (0,0,0)) "refused requests consumed credits"
   (w1, j1) <- ok (registerWaiter svc vidA sharedKey)
   (w2, j2) <- ok (registerWaiter svc vidB sharedKey)
   require (not j1 && j2) "expected second waiter to join shared in-flight work"
   expectErr "foreign live waiter in snapshotCheck" isNotOwner (runCore (snapshotCheck svc vidA (Just w2)))
   expectErr "unknown future waiter in snapshotCheck" isInvalidWaiter (runCore (snapshotCheck svc vidA (Just 999999)))
-  expectErr "unrelated buildKey waiter in snapshotCheck" isInvalidWaiter (runCore (snapshotCheck svc vidA (Just w1)))
   require (isNil !(pollSubscription svc vidA subA)) "invalid waiters must not emit subscriber events"
   expectErr "cross-view cancel" isNotOwner (cancel svc vidA w2)
   require (not !(canc vidA w1) && not !(canc vidA w1)) "cancelling A while B waits must NOT stop shared work"
@@ -299,14 +301,16 @@ main = do
   chkReplay <- chk svcTight vtEnv.payload Nothing
   tightRet <- retainedStats svcTight
   require (chkReplay.snapshot == chkA2.snapshot && isNil (fst chkReplay.payload).active && tightRet.evictions >= 3 && not (tightRet.cachedModules >= 2)) "replay/evict"
-  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch 2 chkReplay.snapshot))
+  ack <- ok (deliv svcTight vtEnv.payload vtEnv.epoch 2 chkReplay.snapshot)
+  require (ack.coverage == CovComplete && (!(retainedStats svcTight)).subscriberEvents == 1) "replay must only acknowledge"
+  _ <- chk svcTight vtEnv.payload Nothing
   rT3 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 3")])
-  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch rT3.revision rT3.snapshot))
-  rT4 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 4")])
+  _ <- chk svcTight vtEnv.payload Nothing
+  rT4 <- ok (applyBatch svcTight vtEnv.payload 3001 [EditPut "ModB" (srcPath "ModB") (modSrc "ModB" "valB" "base + 2 + 0")])
   fT3 <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT3.revision rT3.snapshot)
   fT4Bad <- ok (deliv svcTight vtEnv.payload vtEnv.epoch rT4.revision "wrong-snap")
   require (fT3.coverage == CovStaleFenced && fT4Bad.coverage == CovStaleFenced) "stale or wrong-snap not fenced on tight view"
-  ignore (ok (deliv svcTight vtEnv.payload vtEnv.epoch rT4.revision rT4.snapshot))
+  _ <- chk svcTight vtEnv.payload Nothing
   [ovEv, nextEv] <- pollSubscription svcTight vtEnv.payload subT.payload | evs => die ("FAIL(resident): overflow len=" ++ show (length evs))
   require (ovEv.coverage == CovRefusedCapacity && ovEv.revision == 3 && ovEv.snapshot == rT3.snapshot
            && nextEv.coverage == CovComplete && nextEv.revision == 4 && nextEv.snapshot == rT4.snapshot) "subscriber overflow"
@@ -327,6 +331,7 @@ main = do
   pP <- ok (projectOpen svcP cDir Nothing Nothing [MkPackageDir "dep" Nothing deepPkg] scopeNoPrel [("Client", Just (cDir ++ "/Client.idr"))])
   vPEnv <- ok (viewOpen svcP pP.payload 5001)
   let vP = vPEnv.payload
+  Left (ErrFutureRevision 1 0) <- runCore (awaitRevision svcP vP 1) | _ => die "FAIL: answered a future revision"
   aw1 <- await svcP vP 0
   aw1Hit <- await svcP vP 0
   require (aw1.coverage == CovComplete && aw1Hit.snapshot == aw1.snapshot && (snd aw1Hit.payload).modulesElaborated == 0) "deep pkg await"
@@ -335,6 +340,8 @@ main = do
   (wPre, _) <- ok (registerWaiter svcP vP keyP)
   require ((!(retainedStats svcP)).activeWaiters == 1) "waiter registered before replacement"
   installVer v2Ttc deepTtc
+  expectErr "unknown waiter" isInvalidWaiter (runCore (snapshotCheck svcP vP (Just 999999)))
+  require ((!(retainedStats svcP)).activeWaiters == 1) "invalid caller detached the owner's waiter"
   fPreAwait <- ok (deliv svcP vP vPEnv.epoch 0 aw1.snapshot)
   require (fPreAwait.coverage == CovStaleFenced && isNil !(pollSubscription svcP vP subP) && (!(retainedStats svcP)).activeWaiters == 0) "pre-await stale fenced"
   expectErr "detached pre-await waiter rejected" isInvalidWaiter (runCore (snapshotCheck svcP vP (Just wPre)))
@@ -353,11 +360,22 @@ main = do
   installVer v1Ttc deepTtc
   awRoll <- await svcP vP 0
   require (awRoll.coverage == CovComplete && awRoll.snapshot == aw1.snapshot) "rollback after in-place prefix change"
+  _ <- ok (applyBatch svcP vP 5001 [EditPut "Client" (cDir ++ "/Client.idr")
+             (unlines ["module Client", "import Obs", "useObs : V", "useObs = B"])])
+  bad <- await svcP vP 1
+  installVer v2Ttc deepTtc
+  good <- await svcP vP 1
+  _ <- pollSubscription svcP vP subP
+  late <- ok (deliverCheckedDiagnostics svcP vP bad.epoch bad.revision bad.snapshot bad.coverage SortedMap.empty
+                (SortedSet.fromList (fst bad.payload).active))
+  require (bad.coverage == CovExpandedIncompleteGraph && good.coverage == CovComplete && bad.snapshot /= good.snapshot
+           && not (isNil (fst good.payload).cleared) && late.coverage == CovStaleFenced
+           && isNil !(pollSubscription svcP vP subP)) "old package error republished after coherent repair"
   _ <- ok (release svcP vP 5001)
 
   -- 9. Release views WITH live sole and shared in-flight waiters -> must reclaim waiters immediately!
-  let soleKey = MkCacheKey scopeTotal "ModA" (buildKeyFromWordsLE 5 6 7 8)
-      relKey  = MkCacheKey scopeTotal "ModB" (buildKeyFromWordsLE 9 10 11 12)
+  soleKey <- ok (snapshotCacheKey svc vidAB)
+  relKey <- ok (snapshotCacheKey svc vidA)
   _ <- ok (registerWaiter svc vidAB soleKey)
   _ <- ok (registerWaiter svc vidA relKey)
   (wRelB, jRel) <- ok (registerWaiter svc vidB relKey)
@@ -368,7 +386,7 @@ main = do
   relA <- ok (release svc vidA 1001)
   require (relA.payload.activeWaiters == 1) ("release vidA leaked shared waiter: " ++ show relA.payload.activeWaiters)
   require !(canc vidB wRelB) "surviving waiter cancel must stop shared work after co-waiter view release"
-  _ <- ok (registerWaiter svc vidB soleKey)
+  _ <- ok (registerWaiter svc vidB relKey)
   _ <- ok (release svc vidB 1002)
   relEnd <- ok (release svc vCovEnv.payload 2001)
   let ret = relEnd.payload
