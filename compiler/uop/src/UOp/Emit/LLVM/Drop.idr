@@ -1097,15 +1097,37 @@ emitReset = emitResetWith ensureSumReleaseChildrenHelper
 
 -- 4. Checked-runtime CAF teardown across co-recursive suspension cycles
 
+data CafOwnership = CafOwned | CafBorrowed
+data CafArrAction = ArrClearDetach | ArrDupDetach | ArrWalk
+
+record CafTeardown (0 s : Type) where
+  constructor MkCafTeardown
+  idxTable  : SumTable s Nat
+  pushFn    : String
+  depthSlot : LlvmVal
+
 zeroLlvmVal : LlvmTy -> LlvmVal
-zeroLlvmVal LPtr = nullPtr
+zeroLlvmVal LPtr      = nullPtr
 zeroLlvmVal (LInt bw) = mkConstInt bw 0
-zeroLlvmVal t = mkConst t "zeroinitializer"
+zeroLlvmVal t         = mkConst t "zeroinitializer"
 
 emitIsClearHeapCell : EmitCtx s -> LlvmVal -> SumLayoutInfo -> ST s LlvmVal
 emitIsClearHeapCell ctx val si = case si.repr of
   SLPtrNiche _ _ => emitIsHeapCell ctx val si
   _              => emitICmp ctx "ne" val nullPtr
+
+reachesClear : SumTable s Nat -> LayoutTable -> Ty -> ST s Bool
+reachesClear idxTable lays t =
+  anyListST (\tid => isJust <$> lookupSumEntry idxTable tid) (releaseTargets lays t)
+
+pushCafFrame : EmitCtx s -> CafTeardown s -> LlvmVal -> Nat -> ST s ()
+pushCafFrame ctx td val code = do
+  frame <- emitCall ctx CCC lPtr td.pushFn [ci64 16]
+  storeAt ctx val frame 0 8
+  storeAt ctx (ci64 code) frame 8 8
+  old <- loadAt ctx lI64 td.depthSlot 0 8
+  more <- emitBinOpFlags ctx "add" "nuw" old (ci64 1)
+  storeAt ctx more td.depthSlot 0 8
 
 tyHasMutableTargetFuel : Nat -> LayoutTable -> STBitSet s -> Ty -> ST s Bool
 tyHasMutableTargetFuel Z _ _ _ = pure False
@@ -1190,6 +1212,163 @@ cafClearPlan lays roots = do
     items <- toListSTVec out
     pure (items, idxTable)
 
+mutual
+  visitCafVal : Nat -> CafTeardown s -> EmitCtx s -> CafOwnership -> LlvmVal -> Ty -> ST s ()
+  visitCafVal Z _ _ _ _ _ = pure ()
+  visitCafVal (S fuel) td ctx own val ty = do
+    let lays = ctx.mod.layouts
+    active <- case own of
+      CafOwned    => pure (isManagedTy ty)
+      CafBorrowed => reachesClear td.idxTable lays ty
+    whenST active $
+      let dropUnused : ST s ()
+          dropUnused = case own of
+            CafOwned    => emitDropIfNonNull ctx val ty
+            CafBorrowed => pure ()
+          arrayAction = case own of CafOwned => ArrDupDetach; CafBorrowed => ArrWalk
+          container : String -> Ty -> ST s () -> ST s ()
+          container label el visit = do
+            True <- reachesClear td.idxTable lays el | False => dropUnused
+            nn <- emitICmp ctx "ne" val nullPtr
+            emitIfTrue ctx nn label $ do
+              visit
+              case own of
+                CafOwned    => emitDropOfTy ctx val ty DropFull
+                CafBorrowed => pure ()
+      in case ty of
+        TSum sid => case findSum sid lays of
+          Just si => do
+            mIdx <- lookupSumEntry td.idxTable sid
+            case mIdx of
+              Just idx => do
+                ok <- emitIsClearHeapCell ctx val si
+                emitIfTrue ctx ok (case own of CafOwned => "caf.det"; CafBorrowed => "caf.wk") $
+                  case own of
+                    CafOwned => do
+                      pushCafFrame ctx td val (S (2 * idx))
+                      pushCafFrame ctx td val (2 * idx)
+                    CafBorrowed => pushCafFrame ctx td val (2 * idx)
+              Nothing => whenST si.needsRC $ case si.repr of
+                SLNullPtrOption _ _ _ pty => do
+                  nn <- emitICmp ctx "ne" val (nullOptionVal pty)
+                  emitIfTrue ctx nn "caf.opt" (visitCafVal fuel td ctx own val pty)
+                SLInlineProd slots _ => visitCafProd fuel td ctx own val 0 (map snd slots)
+                SLInlineOption _ _ slots _ => do
+                  tag8 <- emitExtractValue ctx val 0 lI8
+                  isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
+                  emitIfTrue ctx isP "caf.iopt" (visitCafProd fuel td ctx own val 1 (map snd slots))
+                SLInlineEither t0 _ t1 _ _ => do
+                  fv <- emitExtractValue ctx val 1 (llvmTy lays t0)
+                  ifST (t0 == t1)
+                    (visitCafVal fuel td ctx own fv t0)
+                    (do tag8 <- emitExtractValue ctx val 0 lI8
+                        is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
+                        emitIfElse ctx is0 "caf.eith"
+                          (visitCafVal fuel td ctx own fv t0)
+                          (visitCafVal fuel td ctx own fv t1))
+                _ => dropUnused
+          Nothing => dropUnused
+        TProd els => visitCafProd fuel td ctx own val 0 els
+        TIORef el    => container "caf.iref" el (detachRefSlot fuel td ctx val el)
+        TIOArray el  => container "caf.ioa" el (visitCafArray fuel td ctx ArrClearDetach val ty el)
+        TArray _ el  => container "caf.arr" el (visitCafArray fuel td ctx arrayAction val ty el)
+        TLArray _ el => container "caf.larr" el (visitCafArray fuel td ctx arrayAction val ty el)
+        _ => dropUnused
+
+  visitCafProd : Nat -> CafTeardown s -> EmitCtx s -> CafOwnership -> LlvmVal -> Nat -> List Ty -> ST s ()
+  visitCafProd _ _ _ _ _ _ [] = pure ()
+  visitCafProd fuel td ctx own agg i (t :: ts) = do
+    goField <- case own of
+      CafOwned    => pure (isManagedTy t)
+      CafBorrowed => reachesClear td.idxTable ctx.mod.layouts t
+    whenST goField $ do
+      fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
+      visitCafVal fuel td ctx own fv t
+    visitCafProd fuel td ctx own agg (S i) ts
+
+  visitCafArray : Nat -> CafTeardown s -> EmitCtx s -> CafArrAction -> LlvmVal -> Ty -> Ty -> ST s ()
+  visitCafArray fuel td ctx act arr arrTy elTy = do
+    let lays = ctx.mod.layouts
+        slot = slotLayout lays elTy
+    len    <- loadAt ctx lI64 arr cellHeaderBytes wordBytes
+    preBB  <- getInsertBlock ctx
+    condBB <- mkBB ctx "caf.arr.cond"
+    bodyBB <- mkBB ctx "caf.arr.body"
+    doneBB <- mkBB ctx "caf.arr.done"
+    emitBr ctx condBB
+    setInsertPoint ctx condBB
+    (ivPhi, iv) <- createPhi ctx lI64 "caf.arr.i"
+    addPhiIncoming ctx ivPhi (ci64 0) preBB
+    lt <- emitICmp ctx "slt" iv len
+    emitCondBr ctx lt bodyBB doneBB
+    setInsertPoint ctx bodyBB
+    ep <- emitElemPtr ctx arr iv slot (arrayHeaderBytes arrTy)
+    el <- loadAt ctx (llvmTy lays elTy) ep 0 (slotAlign slot)
+    case act of
+      ArrClearDetach => do
+        storeAt ctx (zeroLlvmVal (llvmTy lays elTy)) ep 0 (slotAlign slot)
+        visitCafVal fuel td ctx CafOwned el elTy
+      ArrDupDetach => do
+        emitDup ctx el elTy
+        visitCafVal fuel td ctx CafOwned el elTy
+      ArrWalk => visitCafVal fuel td ctx CafBorrowed el elTy
+    nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1)
+    bEnd <- getInsertBlock ctx
+    addPhiIncoming ctx ivPhi nxt bEnd
+    emitBr ctx condBB
+    setInsertPoint ctx doneBB
+
+  detachRefSlot : Nat -> CafTeardown s -> EmitCtx s -> LlvmVal -> Ty -> ST s ()
+  detachRefSlot Z _ _ _ _ = pure ()
+  detachRefSlot (S fuel) td ctx ref elTy = do
+    let lays   = ctx.mod.layouts
+        slot   = slotLayout lays elTy
+        elLlvm = llvmTy lays elTy
+        al     = slotAlign slot
+    old <- loadAt ctx elLlvm ref cellHeaderBytes al
+    let detach : ST s ()
+        detach = do
+          storeAt ctx (zeroLlvmVal elLlvm) ref cellHeaderBytes al
+          visitCafVal fuel td ctx CafOwned old elTy
+    case elLlvm of
+      LPtr => do
+        let layout = case elTy of TSum sid => findSum sid lays; _ => Nothing
+        live <- maybe (emitICmp ctx "ne" old nullPtr) (emitIsClearHeapCell ctx old) layout
+        emitIfTrue ctx live "caf.ref" detach
+      _ => detach
+
+walkCafSumCell : Nat -> CafTeardown s -> EmitCtx s -> SumLayoutInfo -> LlvmVal -> BlockId -> ST s ()
+walkCafSumCell fuel td ctx si cell loopBB = do
+  let lays = ctx.mod.layouts
+  relVec <- newSTVec (length si.ctors)
+  forEachST si.ctors (\cl =>
+    unlessST (ctorIsAtom cl) $ do
+      hit <- anyListST (\sl =>
+        ifST (managedSlot lays sl) (reachesClear td.idxTable lays sl.ty) (pure False)) (ctorFields cl)
+      whenST hit (do _ <- pushSTVec relVec cl; pure ()))
+  relCtors <- toListSTVec relVec
+  let walkFields : CtorLayout -> ST s ()
+      walkFields cl = do
+        forEachST (ctorFields cl) (\sl =>
+          whenST (managedSlot lays sl) $
+            whenST !(reachesClear td.idxTable lays sl.ty) $ do
+              fv <- loadDecorated ctx (llvmTy lays sl.ty) sl.ty cell sl.byteOffset (max (alignBytes sl.align) 1) False True
+              visitCafVal fuel td ctx CafBorrowed fv sl.ty)
+        emitBr ctx loopBB
+  -- Tagged sums can hold static atoms even when only one constructor needs walking.
+  let direct = case si.repr of
+        SLSingle => True
+        SLPtrNiche _ _ => length (filter (not . ctorIsAtom) si.ctors) == 1
+        _ => False
+  case (direct, relCtors) of
+    (_, []) => emitBr ctx loopBB
+    (True, [cl]) => walkFields cl
+    _ => do
+      tag <- loadCtorTag ctx cell si
+      arms <- mapListST (\cl => do bb <- mkBB ctx ("caf.w" ++ show si.sumId ++ ".c" ++ show cl.ctorId); pure (cl, bb)) relCtors
+      emitSwitch ctx tag loopBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) arms)
+      forEachST arms (\(cl, bb) => do setInsertPoint ctx bb; walkFields cl)
+
 public export
 emitReleaseCafRoots : EmitCtx s -> List (LlvmVal, Nat) -> ST s ()
 emitReleaseCafRoots ctx roots = do
@@ -1207,47 +1386,15 @@ emitReleaseCafRoots ctx roots = do
       popFn     <- declRt ctx.mod "idris_rt_frame_pop" lVoid [lI64] EffDefault False False False
       depthSlot <- emitEntryAlloca ctx "caf.n" lI64 8
       storeAt ctx (ci64 0) depthSlot 0 8
-      let tyReachesClear : Ty -> ST s Bool
-          tyReachesClear t = anyListST (\tid => isJust <$> lookupSumEntry idxTable tid) (releaseTargets lays t)
-      let pushFrame : LlvmVal -> Nat -> ST s ()
-          pushFrame val code = do
-            frame <- emitCall ctx CCC lPtr pushFn [ci64 16]
-            storeAt ctx val frame 0 8
-            storeAt ctx (ci64 code) frame 8 8
-            old <- loadAt ctx lI64 depthSlot 0 8
-            more <- emitBinOpFlags ctx "add" "nuw" old (ci64 1)
-            storeAt ctx more depthSlot 0 8
-      let forEachArrElem : LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()
-          forEachArrElem arr arrTy elTy body = do
-            let slot = slotLayout lays elTy
-            len <- loadAt ctx lI64 arr cellHeaderBytes wordBytes
-            preBB  <- getInsertBlock ctx
-            condBB <- mkBB ctx "caf.arr.cond"
-            bodyBB <- mkBB ctx "caf.arr.body"
-            doneBB <- mkBB ctx "caf.arr.done"
-            emitBr ctx condBB
-            setInsertPoint ctx condBB
-            (ivPhi, iv) <- createPhi ctx lI64 "caf.arr.i"
-            addPhiIncoming ctx ivPhi (ci64 0) preBB
-            lt <- emitICmp ctx "slt" iv len
-            emitCondBr ctx lt bodyBB doneBB
-            setInsertPoint ctx bodyBB
-            ep <- emitElemPtr ctx arr iv slot (arrayHeaderBytes arrTy)
-            el <- loadAt ctx (llvmTy lays elTy) ep 0 (slotAlign slot)
-            body ep el
-            nxt <- emitBinOpFlags ctx "add" "nuw nsw" iv (ci64 1)
-            bEnd <- getInsertBlock ctx
-            addPhiIncoming ctx ivPhi nxt bEnd
-            emitBr ctx condBB
-            setInsertPoint ctx doneBB
-      let fuel0 = S (sumCount lays)
+      let td    = MkCafTeardown idxTable pushFn depthSlot
+          fuel0 = S (sumCount lays)
       -- Each detached payload pushes DROP before WALK onto the LIFO frame stack,
       -- so every borrowed cell walked by WALK remains owned by an underlying DROP
       -- until all nested slot detachments finish.
       forEachST roots (\(cell, sid) => do
         let ty = TSum sid
-        ifST !(tyReachesClear ty)
-          (detachRefSlotFuel fuel0 idxTable pushFrame forEachArrElem ctx cell ty)
+        ifST !(reachesClear idxTable lays ty)
+          (detachRefSlot fuel0 td ctx cell ty)
           (do value <- loadAt ctx (llvmTy lays ty) cell cellHeaderBytes wordBytes
               emitDropOfTy ctx value ty DropFull))
       loopBB <- mkBB ctx "caf.loop"
@@ -1275,240 +1422,8 @@ emitReleaseCafRoots ctx roots = do
       emitSwitch ctx code loopBB swPairs
       forEachST arms (\(_, si, wBB, dBB) => do
         setInsertPoint ctx wBB
-        walkSumCell fuel0 idxTable pushFrame forEachArrElem ctx si val loopBB
+        walkCafSumCell fuel0 td ctx si val loopBB
         setInsertPoint ctx dBB
         emitDropOfTy ctx val (TSum si.sumId) DropFull
         emitBr ctx loopBB)
       setInsertPoint ctx doneBB
-  where
-    reachesClear : SumTable s Nat -> LayoutTable -> Ty -> ST s Bool
-    reachesClear idxTable lays t =
-      anyListST (\tid => isJust <$> lookupSumEntry idxTable tid) (releaseTargets lays t)
-
-    mutual
-      detachOwnedFuel : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                        (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                        EmitCtx s -> LlvmVal -> Ty -> ST s ()
-      detachOwnedFuel Z _ _ _ _ _ _ = pure ()
-      detachOwnedFuel (S fuel) idxTable pushF eachArr ctx val ty =
-        whenST (isManagedTy ty) $
-          let lays = ctx.mod.layouts in case ty of
-            TSum sid => case findSum sid lays of
-              Just si => do
-                mIdx <- lookupSumEntry idxTable sid
-                case mIdx of
-                  Just idx => do
-                    ok <- emitIsClearHeapCell ctx val si
-                    emitIfTrue ctx ok "caf.det" $ do
-                      pushF val (S (2 * idx))
-                      pushF val (2 * idx)
-                  Nothing => whenST si.needsRC $ case si.repr of
-                    SLNullPtrOption _ _ _ pty => do
-                      nn <- emitICmp ctx "ne" val (nullOptionVal pty)
-                      emitIfTrue ctx nn "caf.dopt" (detachOwnedFuel fuel idxTable pushF eachArr ctx val pty)
-                    SLInlineProd slots _ =>
-                      detachProdFuel fuel idxTable pushF eachArr ctx val 0 (map snd slots)
-                    SLInlineOption _ _ slots _ => do
-                      tag8 <- emitExtractValue ctx val 0 lI8
-                      isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-                      emitIfTrue ctx isP "caf.diopt" (detachProdFuel fuel idxTable pushF eachArr ctx val 1 (map snd slots))
-                    SLInlineEither t0 _ t1 _ _ => do
-                      fv <- emitExtractValue ctx val 1 (llvmTy lays t0)
-                      ifST (t0 == t1)
-                        (detachOwnedFuel fuel idxTable pushF eachArr ctx fv t0)
-                        (do tag8 <- emitExtractValue ctx val 0 lI8
-                            is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-                            emitIfElse ctx is0 "caf.deith"
-                              (detachOwnedFuel fuel idxTable pushF eachArr ctx fv t0)
-                              (detachOwnedFuel fuel idxTable pushF eachArr ctx fv t1))
-                    _ => emitDropIfNonNull ctx val ty
-              Nothing => emitDropIfNonNull ctx val ty
-            TProd els => detachProdFuel fuel idxTable pushF eachArr ctx val 0 els
-            TIORef el =>
-              ifST !(reachesClear idxTable lays el)
-                (do nn <- emitICmp ctx "ne" val nullPtr
-                    emitIfTrue ctx nn "caf.dref" $ do
-                      detachRefSlotFuel fuel idxTable pushF eachArr ctx val el
-                      emitDropOfTy ctx val ty DropFull)
-                (emitDropIfNonNull ctx val ty)
-            TIOArray el =>
-              ifST !(reachesClear idxTable lays el)
-                (do nn <- emitICmp ctx "ne" val nullPtr
-                    emitIfTrue ctx nn "caf.dioa" $ do
-                      let slot = slotLayout lays el
-                          zVal = zeroLlvmVal (llvmTy lays el)
-                      eachArr val ty el (\ep, ev => do
-                        storeAt ctx zVal ep 0 (slotAlign slot)
-                        detachOwnedFuel fuel idxTable pushF eachArr ctx ev el)
-                      emitDropOfTy ctx val ty DropFull)
-                (emitDropIfNonNull ctx val ty)
-            TArray _ el =>
-              ifST !(reachesClear idxTable lays el)
-                (do nn <- emitICmp ctx "ne" val nullPtr
-                    emitIfTrue ctx nn "caf.darr" $ do
-                      eachArr val ty el (\_, ev => do
-                        emitDup ctx ev el
-                        detachOwnedFuel fuel idxTable pushF eachArr ctx ev el)
-                      emitDropOfTy ctx val ty DropFull)
-                (emitDropIfNonNull ctx val ty)
-            TLArray _ el =>
-              ifST !(reachesClear idxTable lays el)
-                (do nn <- emitICmp ctx "ne" val nullPtr
-                    emitIfTrue ctx nn "caf.dlarr" $ do
-                      eachArr val ty el (\_, ev => do
-                        emitDup ctx ev el
-                        detachOwnedFuel fuel idxTable pushF eachArr ctx ev el)
-                      emitDropOfTy ctx val ty DropFull)
-                (emitDropIfNonNull ctx val ty)
-            _ => emitDropIfNonNull ctx val ty
-
-      detachProdFuel : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                       (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                       EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
-      detachProdFuel _ _ _ _ _ _ _ [] = pure ()
-      detachProdFuel fuel idxTable pushF eachArr ctx agg i (t :: ts) = do
-        whenST (isManagedTy t) $ do
-          fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
-          detachOwnedFuel fuel idxTable pushF eachArr ctx fv t
-        detachProdFuel fuel idxTable pushF eachArr ctx agg (S i) ts
-
-      detachRefSlotFuel : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                          (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                          EmitCtx s -> LlvmVal -> Ty -> ST s ()
-      detachRefSlotFuel Z _ _ _ _ _ _ = pure ()
-      detachRefSlotFuel (S fuel) idxTable pushF eachArr ctx ref elTy = do
-        let lays   = ctx.mod.layouts
-            slot   = slotLayout lays elTy
-            elLlvm = llvmTy lays elTy
-            al     = slotAlign slot
-        old <- loadAt ctx elLlvm ref cellHeaderBytes al
-        case (elLlvm, elTy) of
-          (LPtr, TSum sid) => do
-            live <- case findSum sid lays of
-              Just si => emitIsClearHeapCell ctx old si
-              Nothing => emitICmp ctx "ne" old nullPtr
-            emitIfTrue ctx live "caf.ref" $ do
-              storeAt ctx nullPtr ref cellHeaderBytes al
-              detachOwnedFuel fuel idxTable pushF eachArr ctx old elTy
-          (LPtr, _) => do
-            live <- emitICmp ctx "ne" old nullPtr
-            emitIfTrue ctx live "caf.ref" $ do
-              storeAt ctx nullPtr ref cellHeaderBytes al
-              detachOwnedFuel fuel idxTable pushF eachArr ctx old elTy
-          _ => do
-            storeAt ctx (zeroLlvmVal elLlvm) ref cellHeaderBytes al
-            detachOwnedFuel fuel idxTable pushF eachArr ctx old elTy
-
-      walkBorrowedFuel : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                         (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                         EmitCtx s -> LlvmVal -> Ty -> ST s ()
-      walkBorrowedFuel Z _ _ _ _ _ _ = pure ()
-      walkBorrowedFuel (S fuel) idxTable pushF eachArr ctx val ty =
-        let lays = ctx.mod.layouts in
-        whenST !(reachesClear idxTable lays ty) $ case ty of
-          TSum sid => case findSum sid lays of
-            Just si => do
-              mIdx <- lookupSumEntry idxTable sid
-              case mIdx of
-                Just idx => do
-                  ok <- emitIsClearHeapCell ctx val si
-                  emitIfTrue ctx ok "caf.wk" (pushF val (2 * idx))
-                Nothing => case si.repr of
-                  SLNullPtrOption _ _ _ pty => do
-                    nn <- emitICmp ctx "ne" val (nullOptionVal pty)
-                    emitIfTrue ctx nn "caf.wopt" (walkBorrowedFuel fuel idxTable pushF eachArr ctx val pty)
-                  SLInlineProd slots _ =>
-                    walkProdFuel fuel idxTable pushF eachArr ctx val 0 (map snd slots)
-                  SLInlineOption _ _ slots _ => do
-                    tag8 <- emitExtractValue ctx val 0 lI8
-                    isP <- emitICmp ctx "ne" tag8 (mkConstInt 8 0)
-                    emitIfTrue ctx isP "caf.wiopt" (walkProdFuel fuel idxTable pushF eachArr ctx val 1 (map snd slots))
-                  SLInlineEither t0 _ t1 _ _ => do
-                    fv <- emitExtractValue ctx val 1 (llvmTy lays t0)
-                    ifST (t0 == t1)
-                      (walkBorrowedFuel fuel idxTable pushF eachArr ctx fv t0)
-                      (do tag8 <- emitExtractValue ctx val 0 lI8
-                          is0 <- emitICmp ctx "eq" tag8 (mkConstInt 8 0)
-                          emitIfElse ctx is0 "caf.weith"
-                            (walkBorrowedFuel fuel idxTable pushF eachArr ctx fv t0)
-                            (walkBorrowedFuel fuel idxTable pushF eachArr ctx fv t1))
-                  _ => pure ()
-            Nothing => pure ()
-          TProd els => walkProdFuel fuel idxTable pushF eachArr ctx val 0 els
-          TIORef el => do
-            nn <- emitICmp ctx "ne" val nullPtr
-            emitIfTrue ctx nn "caf.wref" (detachRefSlotFuel fuel idxTable pushF eachArr ctx val el)
-          TIOArray el => do
-            nn <- emitICmp ctx "ne" val nullPtr
-            emitIfTrue ctx nn "caf.wioa" $ do
-              let slot = slotLayout lays el
-                  zVal = zeroLlvmVal (llvmTy lays el)
-              eachArr val ty el (\ep, ev => do
-                storeAt ctx zVal ep 0 (slotAlign slot)
-                detachOwnedFuel fuel idxTable pushF eachArr ctx ev el)
-          TArray _ el => do
-            nn <- emitICmp ctx "ne" val nullPtr
-            emitIfTrue ctx nn "caf.warr" (eachArr val ty el (\_, ev => walkBorrowedFuel fuel idxTable pushF eachArr ctx ev el))
-          TLArray _ el => do
-            nn <- emitICmp ctx "ne" val nullPtr
-            emitIfTrue ctx nn "caf.wlarr" (eachArr val ty el (\_, ev => walkBorrowedFuel fuel idxTable pushF eachArr ctx ev el))
-          _ => pure ()
-
-      walkProdFuel : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                     (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                     EmitCtx s -> LlvmVal -> Nat -> List Ty -> ST s ()
-      walkProdFuel _ _ _ _ _ _ _ [] = pure ()
-      walkProdFuel fuel idxTable pushF eachArr ctx agg i (t :: ts) = do
-        whenST !(reachesClear idxTable ctx.mod.layouts t) $ do
-          fv <- emitExtractValue ctx agg i (llvmTy ctx.mod.layouts t)
-          walkBorrowedFuel fuel idxTable pushF eachArr ctx fv t
-        walkProdFuel fuel idxTable pushF eachArr ctx agg (S i) ts
-
-    walkSumCell : Nat -> SumTable s Nat -> (LlvmVal -> Nat -> ST s ()) ->
-                  (LlvmVal -> Ty -> Ty -> (LlvmVal -> LlvmVal -> ST s ()) -> ST s ()) ->
-                  EmitCtx s -> SumLayoutInfo -> LlvmVal -> BlockId -> ST s ()
-    walkSumCell fuel idxTable pushF eachArr ctx si cell loopBB = do
-      let lays = ctx.mod.layouts
-      relCtors <- filterM (\cl =>
-        ifST (ctorIsAtom cl) (pure False)
-          (anyListST (\sl => ifST (managedSlot lays sl) (reachesClear idxTable lays sl.ty) (pure False)) (ctorFields cl))) si.ctors
-      let walkFields : CtorLayout -> ST s ()
-          walkFields cl = do
-            forEachST (ctorFields cl) (\sl =>
-              whenST (managedSlot lays sl) $
-                whenST !(reachesClear idxTable lays sl.ty) $ do
-                  fv <- loadDecorated ctx (llvmTy lays sl.ty) sl.ty cell sl.byteOffset (max (alignBytes sl.align) 1) False True
-                  walkBorrowedFuel fuel idxTable pushF eachArr ctx fv sl.ty)
-            emitBr ctx loopBB
-      case relCtors of
-        [] => emitBr ctx loopBB
-        [cl] => case si.repr of
-          SLSingle => walkFields cl
-          SLPtrNiche _ _ =>
-            if length (filter (not . ctorIsAtom) si.ctors) == 1
-              then walkFields cl
-              else do
-                tag <- loadCtorTag ctx cell si
-                armBB <- mkBB ctx ("caf.w" ++ show si.sumId ++ ".c" ++ show cl.ctorId)
-                emitSwitch ctx tag loopBB [(ci32 cl.ctorId, armBB)]
-                setInsertPoint ctx armBB
-                walkFields cl
-          _ => do
-            -- Tagged sums can hold static 8-byte atoms alongside payload constructors.
-            tag <- loadCtorTag ctx cell si
-            armBB <- mkBB ctx ("caf.w" ++ show si.sumId ++ ".c" ++ show cl.ctorId)
-            emitSwitch ctx tag loopBB [(ci32 cl.ctorId, armBB)]
-            setInsertPoint ctx armBB
-            walkFields cl
-        _ => do
-          tag <- loadCtorTag ctx cell si
-          arms <- mapListST (\cl => do bb <- mkBB ctx ("caf.w" ++ show si.sumId ++ ".c" ++ show cl.ctorId); pure (cl, bb)) relCtors
-          emitSwitch ctx tag loopBB (map (\(cl, bb) => (ci32 cl.ctorId, bb)) arms)
-          forEachST arms (\(cl, bb) => do setInsertPoint ctx bb; walkFields cl)
-      where
-        filterM : (a -> ST s Bool) -> List a -> ST s (List a)
-        filterM _ [] = pure []
-        filterM p (x :: xs) = do
-          keep <- p x
-          rest <- filterM p xs
-          pure (if keep then x :: rest else rest)
