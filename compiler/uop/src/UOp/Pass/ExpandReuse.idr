@@ -332,7 +332,6 @@ public export expandResetReuseWithStats : LayoutTable -> UIRModule -> (UIRModule
 expandResetReuseWithStats layouts mod =
   let (fns', st) = foldl (\(fs, acc), fg => let (fg', es) = expandResetReuseFnWithStats layouts fg in (fg' :: fs, addExpandReuseStats acc es)) (the (List FnGraph) [], zeroExpandReuseStats) mod.fns
   in ({ fns := reverse fns' } mod, st)
-public export expandResetReuse : LayoutTable -> UIRModule -> UIRModule; expandResetReuse layouts mod = Builtin.fst (expandResetReuseWithStats layouts mod)
 
 -- The editor may split the root's body but cannot issue new binders.
 -- Retain the original arguments at their actual position in the inventory.

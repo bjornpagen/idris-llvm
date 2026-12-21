@@ -682,13 +682,7 @@ inlineModuleWithOpts noteCfg prof allowRet plan pinned = runST (\s => do
   pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0, nextPinned, notes, copied))
 
 export
-inlineModuleRetained : ConstructorPlan -> StrMap () -> (UIRModule, InlineStats, StrMap ())
-inlineModuleRetained plan pinned =
-  let (m, st, np, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan pinned
-  in (m, st, np)
-
-export
 inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
 inlineModuleWithStats plan =
-  let (m, st, _) = inlineModuleRetained plan smEmpty
+  let (m, st, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan smEmpty
   in (m, st)

@@ -1091,6 +1091,7 @@ record Supply (0 s : Type) where
   resetTags : STNatMap s Domain
   projections : STRef s (SortedMap FieldKey Domain)
   sealedInputs : STRef s Bool
+  childLost : STRef s (List (Nat,FieldKey,Nat,Obstacle))
 
 -- A selector can expose either input under another identity.
 aliases : UOpNode -> List UOpId
@@ -1382,7 +1383,7 @@ indexSupply names links f = do
   defs <- definitionTableST f
   released <- newSTNatMap {a = List ((RegionId,Nat),Retirement)} cap
   exposures <- newSTNatMap {a = Copies} cap
-  nested <- newSTNatMap {a = Exposure} cap
+  nested <- newSTNatMap {a = List (FieldKey,Nat,Exposure)} cap
   children <- newSTNatMap height
   histories <- newSTNatMap height
   paths <- newSTRef (the (SortedMap FieldKey Copies) Data.SortedMap.empty)
@@ -1441,9 +1442,10 @@ indexSupply names links f = do
         -- A projection inside a loop can expose the same outer cell on
         -- every iteration. Only its ultimate owner anchors the decision.
         site <- siteOf r (sourceOf u edges)
-        forEachST edges $ \(p,_) => do
-          retainedLoan p
-          modifyNatMap nested p (unionSite site)
+        whenJustST (last' edges) $ \(_,_,leaf) =>
+          forEachST edges $ \(p,_,(_,pc,_)) => do
+            retainedLoan p
+            consNatMap nested p (leaf,pc,site)
         retainedLoan u
         if isNil edges then modifyNatMap copies u (unionSite site)
            else modifyNatMap exposures u (if dup then retainAt site else const (Just Escaped))
@@ -1529,11 +1531,11 @@ indexSupply names links f = do
           insertNatMap offers p !(projected r dst p !(readUses p))
           Just (_,src) <- lookupNatMap origin p | Nothing => pure ()
           whenST !(testBitST links.loans src) (consNatMap links.upstream dst (BorrowedParent src))
-        whenJustST !(lookupNatMap nested u) $ \threat => do
+        forEachST !(lookupNatMapOr nested u []) $ \(leaf,pc,threat) => do
           use <- siteOf r root
           case overlap threat use of
             Apart _ => pure ()
-            Possible => refuse dst u SharedChild
+            Possible => modifySTRef links.childLost ((dst,leaf,pc,AtValue f.fnName u SharedChild) ::)
         Just (home, source) <- lookupNatMap origin root | Nothing => do
           Just v <- resultAtST defs u | Nothing => refuse dst root Unproven
           let AtCtor c = directTag v | EveryCtor => refuse dst root Unproven
@@ -1817,8 +1819,9 @@ checkUniquenessPromises m _ =
     tags <- newSTNatMap size
     projects <- newSTRef (the (SortedMap FieldKey Domain) Data.SortedMap.empty)
     sealed <- newSTRef True
+    childLost <- newSTRef []
     let variants = keyIndex fst (map (\(t,cs) => (t,length cs)) m.sums)
-    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags projects sealed
+    let links = Links up down lost starts ends retains loans uses selected variants fields outside failures tags projects sealed childLost
     forEachST m.fns (indexSupply names links)
     closeLoans links
     spread starts down
@@ -1870,6 +1873,11 @@ checkUniquenessPromises m _ =
     forEachST roots $ \(t,k) =>
       whenST (any (\(a,_,_) => a == t) active && !(containsNatMap required.scope k))
         (writeSTRef fault (Just (k,AtBoundary)))
+    forEachST !(readSTRef childLost) $ \(k,leaf,pc,why) => do
+      Just want <- lookupNatMap required.scope k | Nothing => pure ()
+      let PossibleSite = arrival want pc | ExcludedSite _ => pure ()
+      whenST (maybe False (isJust . fst) (Data.SortedMap.lookup leaf keys))
+        (writeSTRef fault (Just (k,why)))
     case !(readSTRef fault) of
       Nothing => pure (Right ())
       Just (k,why) => pure (Left (refusal names m.fns k why))
@@ -1962,11 +1970,6 @@ preparedCallsWithNotes : OptNotesConfig -> (String -> Bool) -> Demands -> Layout
 preparedCallsWithNotes noteCfg protected demands layouts =
   runBorrowInferenceWithNotes noteCfg protected demands (exposeTailCalls (prepareCalls demands)) layouts
 
-preparedCalls : (String -> Bool) -> Demands -> LayoutTable -> (CalleeModes, UIRModule, Nat)
-preparedCalls protected demands layouts =
-  let (calls, m, cnt, _) = preparedCallsWithNotes OptNotesOff protected demands layouts
-  in (calls, m, cnt)
-
 -- Keep the input and its actual result together only while discharging
 -- the original promise. Stats always come from the selected module.
 export
@@ -1988,10 +1991,6 @@ allocateRowsWithNotes noteCfg protected demands layouts =
       in Rows calls source count (runMemoryModule calls source layouts count Nothing) (bNotes ++ mNotes) Refl
 
 export
-allocateRows : (String -> Bool) -> Demands -> (layouts : LayoutTable) -> MemoryRun layouts
-allocateRows = allocateRowsWithNotes OptNotesOff
-
-export
 memoryOutput : MemoryRun layouts -> (UIRModule, MemoryStats)
 memoryOutput (Rows _ _ _ result _ _) = result
 
@@ -2002,13 +2001,13 @@ memoryNotes (Rows _ _ _ _ notes _) = notes
 export
 originalMemory : Demands -> (layouts : LayoutTable) -> MemoryRun layouts -> UIRModule
 originalMemory demands layouts (Rows current source _ (owned, _) _ _) =
-  let (earlier, original, count) = preparedCalls (const False) demands layouts
+  let (earlier, original, count, _) = preparedCallsWithNotes OptNotesOff (const False) demands layouts
       rows = foldl (\acc, (g, f) => smInsert g.fnName (g, f) acc) smEmpty (zip source.fns owned.fns)
   in fst (runMemoryModule earlier original layouts count (Just (Finished current rows)))
 
 public export
 runMemoryPassWithStats : Demands -> LayoutTable -> (UIRModule, MemoryStats)
-runMemoryPassWithStats demands layouts = memoryOutput (allocateRows (const False) demands layouts)
+runMemoryPassWithStats demands layouts = memoryOutput (allocateRowsWithNotes OptNotesOff (const False) demands layouts)
 
 public export
 runMemoryPass : Demands -> LayoutTable -> UIRModule

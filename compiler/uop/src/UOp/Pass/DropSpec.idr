@@ -699,6 +699,3 @@ public export specializeDropsWithStats : LayoutTable -> UIRModule -> (UIRModule,
 specializeDropsWithStats layouts mod =
   let (fns', st) = foldl (\(fs, acc), fg => let (fg', ds) = specializeDropsFnWithStats layouts fg in (the (List FnGraph) (fg' :: fs), addDropSpecStats acc ds)) ([], zeroDropSpecStats) mod.fns
   in ({ fns := reverse fns' } mod, st)
-
-public export specializeDrops : LayoutTable -> UIRModule -> UIRModule
-specializeDrops layouts mod = Builtin.fst (specializeDropsWithStats layouts mod)
