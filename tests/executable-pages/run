@@ -18,7 +18,7 @@ case $page in
     exit 0 ;;
 esac
 program=$work/start
-build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit 0
+build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit "$?"
 
 # Each loaded segment as `NAME ADDRESS OFFSET ALIGN` (decimal; ALIGN 0 where
 # the format has none), from the object format's own headers.

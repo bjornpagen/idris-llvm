@@ -15,7 +15,7 @@
 # each tree alike, and one transcript holds for all four.
 # tests/memory-limit holds a program to the limit of a host that has one.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build_program "$here/commit-limit.c" "$work/commit-limit" || exit 0
+build_program "$here/commit-limit.c" "$work/commit-limit" || exit "$?"
 
 # plant HOST PATH TEXT: the file PATH of the planted host HOST, holding
 # TEXT and a newline, as the kernel's files end.

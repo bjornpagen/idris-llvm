@@ -17,7 +17,7 @@
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 build=${idris_llvm%/core/idris-llvm}
 program=$work/start
-build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit 0
+build_program "$root/tests/page-size-mismatch/start.c" "$program" || exit "$?"
 
 # outside_macho, outside_elf: of the shared libraries on stdin, one a
 # line, as a Mach-O file names them or as an ELF file's NEEDED entries do,

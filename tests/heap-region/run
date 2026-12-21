@@ -10,7 +10,7 @@
 # MiB, and releases every one: a cell still held ends it as an internal
 # error.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
-build_program "$here/region.c" "$work/region" || exit 0
+build_program "$here/region.c" "$work/region" || exit "$?"
 ( bounded "$work/region" ) > "$work/out" 2> "$work/err"
 status=$?
 cat "$work/out"

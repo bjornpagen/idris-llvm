@@ -3,4 +3,4 @@
 # Copyright (c) 2026 Bjorn Pagen
 host=${IDRIS_LLVM_HOSTED:-$IDRIS_LLVM_ROOT/build/hosted/current}
 exec "${IDRIS_LLVM_TOOL:-$IDRIS_LLVM_ROOT/dev}" contracts --suite "$IDRIS_LLVM_ROOT/tests" \
-  --filter every-types-export --compiler "$host/exec/idris-llvm" --prefix "$host/prefix" --checked -v
+  --filter every-types-export --compiler "$host/exec/idris-llvm" --prefix "${IDRIS_LLVM_PREFIX:-$host/prefix}" --checked -v

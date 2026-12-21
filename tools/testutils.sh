@@ -26,14 +26,14 @@ bounded() {
 }
 
 build_program() {
-  src=$1
-  out=$2
+  src=$1 out=$2
   shift 2
+  archive=${IDRIS_RT_TEST_ARCHIVE:-"$root/build/dev/runtime/libidris_rt_checked.a"}
+  if [ ! -f "$archive" ]; then
+    say "SKIP: runtime archive not built yet ($archive)"
+    return 1
+  fi
   cc=${IDRIS_LLVM_PINNED_CC:-${CC:-cc}}
-  "$cc" -O2 -I"$root/runtime" -o "$out" "$src" "$@" \
-    "$root/build/dev/runtime/libidris_rt_checked.a" 2>/dev/null \
-    || {
-      say "SKIP: runtime archive not built yet (Rung 0)"
-      return 1
-    }
+  "$cc" -O2 -I"$root/runtime" -I"$root/tools/prop" -o "$out" "$src" "$@" "$archive" ||
+    { say "FAIL: could not compile $src"; return 1; }
 }
