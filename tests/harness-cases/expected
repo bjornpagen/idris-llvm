@@ -1,3 +1,4 @@
+[PASSED] holds-cause
 [PASSED] holds-crash
 [PASSED] holds-exit
 [PASSED] holds-output
@@ -7,7 +8,8 @@
 [FAILED] no-ending -- case input: unrecognized expected-ending "ended somehow\n"
 [FAILED] none -- empty cases directory
 [FAILED] unread -- invalid case entries: ["a-file"]
+[FAILED] wrong-cause -- case input: expected crash head_of_empty_string, got "prog: fatal: Main.idr:15:12: division by zero"
 [FAILED] wrong-exit -- case input: expected exit 0, got 7 (stderr="")
 [FAILED] wrong-output -- case input: stdout mismatch (got "25\n", want "20\n")
 [FAILED] wrong-site -- case input: stderr mismatch (got "prog: fatal: Main.idr:15:12: division by zero\n", want "prog: fatal: Main.idr:16:3: division by zero\n")
-suite summary: passed=3 failed=9 unsupported=0 timed_out=0
+suite summary: passed=4 failed=10 unsupported=0 timed_out=0

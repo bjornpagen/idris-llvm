@@ -65,7 +65,7 @@ refusal kind msg code diag =
   else if not (null msg) && not (isInfixOf msg diag) then bad ("missing message " ++ show msg)
   else Passed ""
 
-data Ending = Status Int | Crash
+data Ending = Status Int | Crash String
 
 ending : String -> Either String Ending
 ending contents = case words contents of
@@ -73,7 +73,7 @@ ending contents = case words contents of
   ["returned"] => Right (Status 0)
   ["out_of_memory"] => Right (Status 111)
   ["exited", code] => maybe (Left "invalid exit code") (Right . Status) (parseInteger code)
-  "crashed" :: _ => Right Crash
+  ["crashed", cause] => Right (Crash cause)
   _ => Left ("unrecognized expected-ending " ++ show contents)
 
 raw : List Bits8 -> String
@@ -124,24 +124,21 @@ checkCase : String -> Step -> IO (Maybe String)
 checkCase dir result = do
   Right finish <- pure (ending !(optional (dir ++ "/expected-ending")))
     | Left err => pure (Just err)
-  let code = case finish of Crash => 1; Status n => n
-  if result.status /= code
-   then do
-    err <- bytes result.errors
-    pure (Just ("expected exit " ++ show code ++ ", got " ++ show result.status
-                ++ " (stderr=" ++ show (raw (take 160 err)) ++ ")"))
-   else do
-    let out = dir ++ "/expected-stdout"
-        err = dir ++ "/expected-stderr"
-    Just indices <- pure (traverse (parsePositive {a=Nat}) (words !(optional (dir ++ "/libm-lines"))))
-      | Nothing => pure (Just "invalid libm-lines")
-    mismatch <- if !(exists out) then compareFile "stdout" result.output out indices else pure Nothing
-    let Nothing = mismatch
-      | Just msg => pure (Just msg)
-    if !(exists err) then compareFile "stderr" result.errors err []
-     else case finish of
-      Status _ => pure Nothing
-      Crash => do
-        log <- bytes result.errors
-        pure $ if isInfixOf (unpack "fatal:") (unpack (raw log)) then Nothing
-               else Just ("crashed without fatal stderr (" ++ show (raw (take 120 log)) ++ ")")
+  let code = case finish of Crash _ => 1; Status n => n
+      out = dir ++ "/expected-stdout"
+      err = dir ++ "/expected-stderr"
+  True <- pure (result.status == code)
+    | False => pure (Just ("expected exit " ++ show code ++ ", got " ++ show result.status
+                           ++ " (stderr=" ++ show (raw (take 160 !(bytes result.errors))) ++ ")"))
+  Just indices <- pure (traverse (parsePositive {a=Nat}) (words !(optional (dir ++ "/libm-lines"))))
+    | Nothing => pure (Just "invalid libm-lines")
+  mismatch <- if !(exists out) then compareFile "stdout" result.output out indices else pure Nothing
+  let Nothing = mismatch | Just msg => pure (Just msg)
+  if !(exists err) then compareFile "stderr" result.errors err [] else do
+    let Crash cause = finish | _ => pure Nothing
+    let Just why = lookup cause [("division_by_zero", "division by zero"),
+                                 ("head_of_empty_string", "head of an empty string")]
+          | Nothing => pure (Just ("missing expected-stderr for " ++ cause))
+    [msg] <- lines <$> text result.errors | _ => pure (Just ("expected crash " ++ cause))
+    pure (if isPrefixOf "prog: fatal: " msg && isSuffixOf (": " ++ why) msg
+             then Nothing else Just ("expected crash " ++ cause ++ ", got " ++ show msg))

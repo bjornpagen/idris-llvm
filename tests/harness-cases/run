@@ -5,13 +5,12 @@
 set -e
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 fixture() {
-  mkdir -p "$work/$1/cases"
+  dir=$work/$1/cases${2:+/$2}
+  mkdir -p "$dir"
   cp "$here/Main.idr" "$work/$1/"
 }
 case_of() {
-  fixture "$1"
-  dir=$work/$1/cases/input
-  mkdir "$dir"
+  fixture "$1" input
   printf '%s\n' "$2" > "$dir/stdin"
   shift 2
   while [ "$#" -gt 0 ]; do
@@ -23,6 +22,8 @@ fatal='prog: fatal: Main.idr:15:12: division by zero'
 case_of holds-output 5 expected-stdout 20
 case_of holds-exit 7 expected-stdout 14 expected-ending 'exited 7'
 case_of holds-crash 0 expected-ending 'crashed division_by_zero' expected-stderr "$fatal"
+case_of holds-cause 0 expected-ending 'crashed division_by_zero'
+case_of wrong-cause 0 expected-ending 'crashed head_of_empty_string'
 case_of wrong-output 4 expected-stdout 20
 case_of wrong-exit 7 expected-stdout 14
 case_of wrong-site 0 expected-ending 'crashed division_by_zero' \
