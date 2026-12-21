@@ -26,6 +26,13 @@ code : Withdrawal -> Bits64
 code Withdrawn = 1
 code (AlreadyApplied v) = v
 
+cap3 : Bits64 -> Bits64 -> Bits64 -> List Bits64 -> List Bits64 -> List Bits64
+cap3 a b c l r =
+  withOutput (\_, out => mapSchedule (\x => x * a + b + c) (Beside (Slice l) (Slice r)) out)
+
+cap4 : Bits64 -> Bits64 -> Bits64 -> Bits64 -> List Bits64 -> Bits64
+cap4 a b c d = foldOrdered (\x => x * a + b + c + d) (\acc, v => acc * 100 + v) 0
+
 main : IO ()
 main = printLn $ withShards 3 $ \_, dom, gate =>
   let ticket # g1 = admit gate
@@ -38,4 +45,6 @@ main = printLn $ withShards 3 $ \_, dom, gate =>
       wa # (svcs3 # g6) = abortAt sigB (claimAt reqB) g5 First
       fs # g7 = stop svcs3 (close g6) First id
       err = either id (const (the Bits64 9)) (firstResult (\x => if x == 0 then Left (the Bits64 0) else Right ()) [2, 0, 5])
-  in settle g7 (the (List Bits64) [r1, code wb, code wa, index (FS FZ) fs, index (FS (FS (FS FZ))) fs, err])
+      c3 = foldl (\acc, v => acc * 100 + v) 0 (cap3 2 3 5 [1, 2] [3])
+      c4 = cap4 2 3 5 7 [1, 2, 3]
+  in settle g7 (the (List Bits64) [r1, code wb, code wa, index (FS FZ) fs, index (FS (FS (FS FZ))) fs, err, c3, c4])

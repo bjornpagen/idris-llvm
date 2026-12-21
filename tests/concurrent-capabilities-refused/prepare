@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+set -eu
+case "$1" in
+  missing-grant) set -- 'Mismatch between: Domain _ 4 and PhysicalDomain' Nat \
+    'bad = withShards 3 $ \_, d, g => let _ = physicalHome d FZ in settle (close g) 0' ;;
+  zero-width) set -- 'Fin 0' '{0 root : Type} -> PhysicalDomain root 0 -> PhysicalHome root 0 0' \
+    'bad g = physicalHome g FZ' ;;
+  home-eq-width) set -- 'Fin 0' '{0 root : Type} -> PhysicalDomain root 4 -> PhysicalHome root 4 4' \
+    'bad g = physicalHome g (FS (FS (FS (FS FZ))))' ;;
+  fake-namespace) set -- 'Mismatch between: PhysicalDomain' 'PhysicalHome () 4 0' \
+    'bad = physicalHome (Fake.Forged {root = ()} {w = 4}) FZ' 'namespace Fake
+  public export
+  data PhysicalDomain : (0 root : Type) -> (0 w : Nat) -> Type where
+    Forged : PhysicalDomain root w' ;;
+  forge-grant) set -- 'Concurrent.Shard.Admitted is private' 'PhysicalDomain () 4' 'bad = Admitted 3' ;;
+  removed-mapchunks) set -- 'Undefined name mapChunks' 'List Nat' 'bad = mapChunks 255 S [1, 2, 3]' ;;
+  removed-sharded-at) set -- 'Undefined name Concurrent.Sharded.at' Bits64 'bad = Concurrent.Sharded.at 0 (+ 1) 10' ;;
+  *) echo "unknown variant: $1" >&2; exit 2 ;;
+esac
+cat <<IDR
+-- expect: elaboration
+-- message: $1
+module Main
+import Concurrent.Parallel
+import Concurrent.Sharded
+import Data.Fin
+%default total
+${4-}
+bad : $2
+$3
+main : IO ()
+main = pure ()
+IDR

@@ -4,34 +4,39 @@
 set -eu
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 . "$root/tools/toolchain.sh"
-dir=$root/upstream/176-idris-chez-ordered
-export IDRIS2_PREFIX="$host_prefix" CHEZ="$chez_prefix/bin/scheme" PATH="$chez_prefix/bin:$PATH"
-version=$(awk '$1 == "version" {print $3; exit}' "$idris_export/libs/prelude/prelude.ipkg")
-api=idris2-$version
-export IDRIS2_PACKAGE_PATH="$host_prefix/$api:$idris_prefix/$api"
-export IDRIS2_LIBS="$idris_prefix/$api/lib" IDRIS2_DATA="$idris_prefix/$api/support"
-cat "$root/libs/idris-concurrency/chez/domain.ss" "$dir/observe.ss" >"$work/domain.ss"
-bounded sh "$root/tools/chez-support.sh" "$work/image" 2>"$work/image.log" ||
-  { cat "$work/image.log" >&2; exit 1; }
-build() (
-  cd "$work/$1"
-  shift
-  cp "$dir/Main.idr" .
-  bounded "$idris2" "$@" --cg chez --directive idris-shard-domain \
-    --directive "extraRuntime=$work/domain.ss" -o program Main.idr
-  cp "$work"/image/libidris2_support.* build/exec/program_app/
-  bounded ./build/exec/program
-)
-mkdir -p "$work/installed" "$work/shadow/Concurrent"
-# A local module with the same spelling and the same erased equations is
-# not an installed library binding.
-cat > "$work/shadow/Concurrent/Parallel.idr" <<'IDR'
+export CHEZ="$chez_prefix/bin/scheme" PATH="$chez_prefix/bin:$PATH"
+cd "$work"
+mkdir Concurrent
+cat >Concurrent/Parallel.idr <<'IDR'
 module Concurrent.Parallel
-%default total
-public export
-mapOrdered : {0 a, b : Type} -> (a -> b) -> List a -> List b
+mapOrdered : (a -> b) -> List a -> List b
 mapOrdered f [] = []
 mapOrdered f (x :: xs) = f x :: mapOrdered f xs
+scaled : Int -> List Int -> List Int
+scaled k xs = mapOrdered (\x => k * x) xs
+partial positive : Int -> Int
+positive x = if x < 1 then idris_crash "positive input required" else x + 1
+dynamic : (Int -> Int) -> List Int -> List Int
+dynamic f xs = mapOrdered f xs
+partial main : IO ()
+main = do
+  let xs = [0..131071]
+  let zs = scaled 2 (scaled 3 xs)
+  printLn ((length zs, foldl (+) 0 zs, zs == map (*6) xs), (mapOrdered positive [1,2,3], dynamic (*5) [1,2,3]))
 IDR
-build installed -p idris-concurrency
-build shadow
+bounded "$idris2" --cg chez --directive idris-shard-domain -o shadow Concurrent/Parallel.idr
+bounded ./build/exec/shadow
+bounded sh "$root/tools/chez-support.sh" "$work/image"
+cat >explicit.ss <<SCM
+(load-shared-object "$(echo "$work"/image/libidris2_support.*)")
+(load "$root/libs/idris-concurrency/chez/domain.ss")
+(call-with-idris-shards 2
+  (lambda ()
+    (let* ([domain (shard:current)] [xs (list->vector (iota 131072))]
+           [ys (idris-shard-map domain (lambda (x) (* x 3)) xs)]
+           [zs (idris-shard-map domain (lambda (x) (* x 2)) ys)])
+      (unless (and (eq? domain (shard:current))
+                   (equal? zs (vector-map (lambda (x) (* x 6)) xs)))
+        (error 'ordered "wrong domain or order")))))
+SCM
+bounded "$CHEZ" --script explicit.ss
