@@ -1,3 +1,0 @@
-# Generated release archive is 69 MiB; reproduced offline via ./build-host.sh
-dist/native/*.a
-rust/target/

@@ -216,7 +216,7 @@ computeBuildKey opts modIdent litClass sb deps = liftIO $ do
     updateU8 h (boolByte opts.unboundImplicits)
     updateU64LE h (cast opts.nfThreshold)
     updateU8 h (boolByte opts.prefixProjections)
-    -- 0x06: External native/host binding source key
+    -- 0x06: Verified Rust package binding key
     updateU8 h 0x06
     case opts.nativeSourceKey of
       Nothing => updateU8 h 0

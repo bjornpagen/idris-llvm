@@ -156,7 +156,7 @@ compileBinding cfg dir pkg = do
 
 rustBindings : {auto c : Ref Ctxt Defs} -> SourceOptions -> BuildInputs -> Core ()
 rustBindings cfg inputs = whenJust inputs.bindings $ \native => do
-  -- Record the verified native/host source key on the checker session so every
+  -- Record the verified Rust package key on the checker session so every
   -- module's KT128 BuildKey invalidates automatically when a provider changes.
   updateSession ({ nativeSourceKey := Just native.sourceKey })
   dirs <- getDirs

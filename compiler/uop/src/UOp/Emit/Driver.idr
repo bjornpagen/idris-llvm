@@ -231,7 +231,6 @@ record CompileCli where
   debugInfo      : Bool
   timeTrace      : Maybe String
   rustPackages   : List String
-  hostPackages   : List String
 
 public export
 record SourceOptions where
@@ -277,7 +276,7 @@ emptyRawCli : RawCli
 emptyRawCli = MkRawCli Nothing Nothing ByTarget Nothing Nothing
   (MkSourceOptions Nothing Nothing [] [] [] False False False False)
   (MkCompileCli "" "" SpecHost EmitExe WithinBudget Nothing False False False
-                OptNotesNone Nothing True True LtoCacheDefault False Nothing [] [])
+                OptNotesNone Nothing True True LtoCacheDefault False Nothing [])
 
 stripPrefixStr : String -> String -> Maybe String
 stripPrefixStr pfx s =
@@ -310,7 +309,6 @@ usageText =
   ++ "  --checked                     Link libidris_rt_checked.a (leak/UAF checks)\n"
   ++ "  --no-opt                      Disable LLVM O3 optimization\n"
   ++ "  --rust-package <dir>          Verify and link a Rust2Idris native package\n"
-  ++ "  --host-package <dir>          Verify and link a separately verified native host component\n"
   ++ "  --no-lto                      Disable ThinLTO (still links with lld)\n"
   ++ "  --lto-cache=<dir>             ThinLTO incremental cache directory (default: $TMPDIR/idris-llvm-lto-cache)\n"
   ++ "  --no-lto-cache                Disable incremental ThinLTO cache\n"
@@ -469,7 +467,6 @@ parseCli args = go args emptyRawCli
     go ("--print-link-flags" :: rest) r    = go rest ({ query := Just (QueryLinkFlags Nothing) } r)
     go ("--checked" :: rest) r             = go rest ({ config->checkedRuntime := True } r)
     go ("--rust-package" :: d :: rest) r   = go rest ({ config->rustPackages $= (++ [d]) } r)
-    go ("--host-package" :: d :: rest) r   = go rest ({ config->hostPackages $= (++ [d]) } r)
     go ("--stats" :: rest) r               = go rest ({ config->showStats := True } r)
     go ("--debug" :: rest) r               = go rest ({ config->debugInfo := True } r)
     go ("-g" :: rest) r                    = go rest ({ config->debugInfo := True } r)

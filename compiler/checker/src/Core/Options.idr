@@ -116,7 +116,7 @@ record Session where
   -- Warnings
   warningsAsErrors : Bool
   showShadowingWarning : Bool
-  -- External native/host binding source key (for TTC BuildKey invalidation)
+  -- Verified Rust package key for TTC invalidation
   nativeSourceKey : Maybe String
 
 public export
