@@ -5,15 +5,11 @@
 ||| `UOp.Pass.Inline` (100% total, zero escape hatches).
 module UOp.Pass.InlineUtil
 
-import Data.Bits
 import Data.List
 import Data.Maybe
-import Data.String
 import Linear.ST
 import UOp.Arena
-import UOp.Bits
 import UOp.ExtSym
-import UOp.HashName
 import UOp.Op
 import public UOp.Pass.STTables
 import UOp.Typed
@@ -26,8 +22,7 @@ import UOp.Types
 
 public export
 lookupAssoc : Eq k => k -> List (k, v) -> Maybe v
-lookupAssoc _ [] = Nothing
-lookupAssoc k ((a, b) :: rest) = if k == a then Just b else lookupAssoc k rest
+lookupAssoc = lookup
 
 public export
 nthList : Nat -> List a -> Maybe a
@@ -55,10 +50,7 @@ removeAt (S k) (x :: xs) = x :: removeAt k xs
 
 public export
 splitAtN : Nat -> List a -> (List a, List a)
-splitAtN Z xs = ([], xs)
-splitAtN _ [] = ([], [])
-splitAtN (S k) (x :: xs) =
-  let (l, r) = splitAtN k xs in (x :: l, r)
+splitAtN = splitAt
 
 ||| Preserve the first header and the second exit. Declarations at the
 ||| end of the first body remain before declarations opening the second.
@@ -76,7 +68,7 @@ splitAtStatement : Nat -> RegionNode -> (RegionNode, RegionNode)
 splitAtStatement i r =
   let (before, rest) = splitAtN i r.stmts
       (left, right) = span (\(j, _) => j <= i) r.decls
-      after = case rest of [] => []; _ :: xs => xs
+      after = drop 1 rest
   in ({ stmts := before, decls := left } r,
       { stmts := after, decls := map (\(j, k) => (minus j (S i), k)) right } r)
 
@@ -106,25 +98,19 @@ findStmtIdx target xs = go 0 xs
 
 public export
 replaceNode : UOpNode -> List UOpNode -> List UOpNode
-replaceNode _ [] = []
-replaceNode nd (x :: xs) =
-  if x.nodeId == nd.nodeId then nd :: xs else x :: replaceNode nd xs
+replaceNode nd = map (\x => if x.nodeId == nd.nodeId then nd else x)
 
 public export
 replaceRegion : RegionNode -> List RegionNode -> List RegionNode
-replaceRegion _ [] = []
-replaceRegion rn (x :: xs) =
-  if x.rgnId == rn.rgnId then rn :: xs else x :: replaceRegion rn xs
+replaceRegion rn = map (\x => if x.rgnId == rn.rgnId then rn else x)
 
 -- Op classification, managed-value predicate & machine-checked structural proofs
 
 public export
 isNoClauseCrash : UOpNode -> Bool
-isNoClauseCrash nd =
-  nd.op == OpCrash &&
-  case nd.instr of
-    InstCrash CrashNoClauseMatched _ => True
-    _ => False
+isNoClauseCrash nd = case nd.instr of
+  InstCrash CrashNoClauseMatched _ => True
+  _ => False
 
 public export
 isBlockOp : Op -> Bool
@@ -143,6 +129,7 @@ isBlockOp OpDrop        = True
 isBlockOp OpReset       = True
 isBlockOp OpReuse       = True
 isBlockOp OpIsUnique    = True
+isBlockOp OpBarrier     = True
 isBlockOp _             = False
 
 ||| Machine-checked invariant: `OpGuard` is never a blocking op (Guard is a leaf
@@ -150,6 +137,12 @@ isBlockOp _             = False
 public export
 0 guardNotBlockOp : isBlockOp OpGuard = False
 guardNotBlockOp = Refl
+
+||| Machine-checked invariant: `OpBarrier` is always both a blocking op and
+||| a hard inline blocker (synchronization barriers never cross call boundaries).
+public export
+0 barrierIsBlockOp : isBlockOp OpBarrier = True
+barrierIsBlockOp = Refl
 
 public export
 isCallNode : UOpNode -> Bool
@@ -162,37 +155,13 @@ retargetCall nd name args = case nd.instr of
   InstTailCall _ => (mkTermNode nd.nodeId nd.home args (InstTailCall name)).node
   _ => nd
 
-startsWithStr : String -> String -> Bool
-startsWithStr = fastHasPrefix
-
-containsSubstr : String -> String -> Bool
-containsSubstr = fastHasSubstr
-
-public export
-isCaseOrWithHelper : String -> Bool
-isCaseOrWithHelper n =
-     containsSubstr "_case_block_in_" n
-  || containsSubstr "_with_block_in_" n
-
-public export
-isHelperName : String -> Bool
-isHelperName n =
-     startsWithStr "__idris_lam_" n
-  || startsWithStr "__idris_apply_clos_" n
-  || isCaseOrWithHelper n
-
-public export
-isLamHelperName : String -> Bool
-isLamHelperName = startsWithStr "__idris_lam_"
-
 public export
 matchConOrAtom : UOpNode -> Maybe (Nat, Nat)
-matchConOrAtom nd =
-  case nd.instr of
-    InstCon sid cid (OpenFields _ _) => Nothing
-    InstCon sid cid _ => Just (sid, cid)
-    InstConst (CAtom sid cid) => Just (sid, cid)
-    _ => Nothing
+matchConOrAtom nd = case nd.instr of
+  InstCon _ _ (OpenFields _ _) => Nothing
+  InstCon sid cid _ => Just (sid, cid)
+  InstConst (CAtom sid cid) => Just (sid, cid)
+  _ => Nothing
 
 -- Capabilities have transfer obligations even when stored in a single word.
 export

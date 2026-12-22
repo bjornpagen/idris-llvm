@@ -26,6 +26,7 @@ import public UOp.Pass.InlineSpec
 import UOp.Pass.Layout
 import UOp.Pass.OptNotes
 import UOp.Pass.ProfileHints
+import UOp.Rust
 import UOp.Typed
 import UOp.Types
 
@@ -153,7 +154,7 @@ unpackResult env owner scope caller cal site = do
   InstCall _ <- pure producer.instr | _ => pure False
   True <- pure (producer.home == site.home) | False => pure False
   Just (_, _, info, _) <- findCalleeTargetST env owner producer producer.ty | Nothing => pure False
-  Just key <- pure info.product | Nothing => pure False
+  Just key <- pure (carriedProduct info) | Nothing => pure False
   Just body <- indexedRegion scope site.home | Nothing => pure False
   True <- pure (take 1 (reverse body.stmts) == [u]) | False => pure False
   True <- onlyCallerSite scope cal.fnName | False => pure False
@@ -167,36 +168,102 @@ unpackResult env owner scope caller cal site = do
         _ => False
   pure (not (null uses) && all projection uses)
 
--- Only an unshared complete body may retire its original function. A
--- proof root still pays for its original body even with a single caller.
--- Keep giant multi-arm dispatchers from absorbing non-tiny single-use tail
--- callees: a `musttail` jump costs one branch, whereas splicing hundreds of
--- large arms inflates frames, drags non-cyclic callees into cyclic SCCs,
--- and triggers superlinear backend codegen.
-wholeBody : ProfileHints -> String -> FnInlineInfo -> FnGraph -> Nat -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
-wholeBody prof callerNm info cal callerNodes callerRgns count tail retained =
-  let hotCaller = fnHotness prof callerNm == HotHint
-      callerFits = (callerNodes <= 256 && callerRgns <= 16)
-                   || (hotCaller && callerNodes <= 384 && callerRgns <= 32) in
-  if tail then
-    let calSmall = length cal.nodes <= 48 && length cal.regions <= 4
-        single = not retained && count == 1 && not info.hasSingleUseBlock && (calSmall || callerFits)
-        safeRetainedCopy = retained && callerFits && length cal.nodes <= 48 && length cal.regions <= 8
-                           && (info.isTrivialTail || info.isTinyCaseSwitch) in
-    if single || info.isLeafTiny1Rgn || info.isLeafTinySwitch || info.isTinyLam1Rgn
-       || (not retained && (info.isTrivialTail || info.isTinyCaseSwitch))
-       || safeRetainedCopy
-      then Just (Body single) else Nothing
-  else
-    let stmts = maybe 0 (\r => length r.stmts) (fastRootRegion cal)
-        calTinySw = length cal.nodes <= 24 && length cal.regions <= 4
-        callerFits = callerNodes <= 256 && callerRgns <= 16
-        single = not retained && count == 1 &&
-                 (info.isSingleUse1Rgn || (info.isSingleUseSwitch && (calTinySw || callerFits)))
-        leaf = info.isLeafTiny1Rgn && (stmts <= 16 || count <= 16)
-        branches = info.isLeafTinySwitch && info.hasExitVal &&
-                   (info.hasMemoForce || count <= 16 || length cal.nodes <= 32)
-    in if single || leaf || branches || (callerFits && info.isTinyLam1Rgn) || info.isTinyDelay || (not retained && info.isTrivialTail) then Just (Body single) else Nothing
+-- Whole-body admissibility (legality) is checked once purely from body,
+-- effect, scope, ownership, and use facts — never from spelling, profile, or
+-- size. Erased 0-quantity proofs make illegal transitions unrepresentable
+-- with zero runtime traversal or wrapper overhead.
+0 LegalOp : OpClass -> Type
+LegalOp HardBlocked = Void
+LegalOp _           = ()
+
+0 LegalUse : UniqueUse -> Type
+LegalUse ConsumesUnique = Void
+LegalUse _              = ()
+
+data Admitted : (0 op : OpClass) -> (0 u : UniqueUse) -> (0 ex : Bool) ->
+                (0 ret : Bool) -> (0 cnt : Nat) -> Type where
+  AdmitRetire : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) ->
+                (softTail : Bool) -> Admitted op u ex False 1
+  AdmitCopy   : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> (0 _ : ex = True) ->
+                Admitted op u ex ret cnt
+
+0 admittedSound : Admitted op u ex ret cnt -> (LegalOp op, LegalUse u, ex = True)
+admittedSound (AdmitRetire o u e _) = (o, u, e)
+admittedSound (AdmitCopy o u e)     = (o, u, e)
+
+admitClean : (0 _ : LegalOp op) -> (0 _ : LegalUse u) -> Bool ->
+             ScopeShape -> (tail, ret : Bool) -> (cnt : Nat) ->
+             Either OptDeclineReason (Admitted op u True ret cnt)
+admitClean _   _   _     HasScopedArgs False _     _ = Left DeclInlineHasJoin
+admitClean _   _   _     HasJoins      False True  _ = Left DeclInlineRetained
+admitClean okO okU _     HasJoins      False False _ = Right (AdmitCopy okO okU Refl)
+admitClean okO okU _     _             _     False 1 = Right (AdmitRetire okO okU Refl False)
+admitClean okO okU _     _             _     False _ = Right (AdmitCopy okO okU Refl)
+admitClean okO okU True  _             _     True  _ = Right (AdmitCopy okO okU Refl)
+admitClean okO okU False _             True  True  _ = Right (AdmitCopy okO okU Refl)
+admitClean _   _   False _             False True  _ = Left DeclInlineRetained
+
+admitOp : (op : OpClass) -> (0 _ : LegalUse u) -> (ex : Bool) ->
+          ScopeShape -> (tail, ret : Bool) -> (cnt : Nat) ->
+          Either OptDeclineReason (Admitted op u ex ret cnt)
+admitOp HardBlocked  _   _     _  _    _     _ = Left DeclInlineSingleUseBlock
+admitOp _            _   False _  _    _     _ = Left DeclInlineNoExitVal
+admitOp SoftBlocked  okU True  _  True False 1 = Right (AdmitRetire () okU Refl True)
+admitOp SoftBlocked  _   True  _  _    _     _ = Left DeclInlineHasBlockOp
+admitOp SingleDelay  okU True  _  _    False _ = Right (AdmitCopy () okU Refl)
+admitOp SingleDelay  _   True  _  _    True  _ = Left DeclInlineRetained
+admitOp NonLeafClean okU True  sc tail ret   c = admitClean () okU False sc tail ret c
+admitOp LeafClean    okU True  sc tail ret   c = admitClean () okU True  sc tail ret c
+
+admitWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) -> (cnt : Nat) ->
+                 Either OptDeclineReason (Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt)
+admitWholeBody (MkFnInlineInfo HardBlocked _ _ _ _ _ _ _ _ _ _) _ _ _ = Left DeclInlineSingleUseBlock
+admitWholeBody (MkFnInlineInfo _ _ ConsumesUnique _ _ _ _ _ _ _ _) _ _ _ = Left DeclInlineRetained
+admitWholeBody (MkFnInlineInfo op sc NoUnique _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
+admitWholeBody (MkFnInlineInfo op sc Preserved _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
+admitWholeBody (MkFnInlineInfo op sc (Carries _ _) _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
+admitWholeBody (MkFnInlineInfo op sc Forwarded _ ex _ _ _ _ _ _) t r c = admitOp op () ex sc t r c
+
+-- Profitability / cost over an already-checked `Admitted` witness.
+priceWholeBody : (info : FnInlineInfo) -> (tail, ret : Bool) ->
+                 (cnt, cNodes, cRgns : Nat) -> (hotCaller, hotEdge : Bool) ->
+                 Admitted info.opClass info.uniqueUse info.hasExitVal ret cnt ->
+                 Either OptDeclineReason (Expansion, Bool)
+priceWholeBody info tail ret cnt cNodes cRgns hotCaller hotEdge adm =
+  let fits = (cNodes <= 256 && cRgns <= 16) || (tail && hotCaller && cNodes <= 384 && cRgns <= 32)
+      small = info.nodeCount <= 48 && info.rgnCount <= 4
+      retTailOk = ret && tail && fits && info.rgnCount <= 8 && info.nodeCount <= 48
+                  && (cnt == 1 || (case info.uniqueUse of
+                       Forwarded => cnt <= 4
+                       _ => False))
+      copyOk = (info.isLeafTiny1Rgn && (tail || info.rootStmts <= 16 || cnt <= 16)) || retTailOk
+               || (case (info.opClass, info.scopeShape, info.rootShape) of
+                    (LeafClean, TreeRegions, _) =>
+                      isLeafPreserved info.uniqueUse && info.rgnCount >= 2 && info.rgnCount <= 8
+                      && info.nodeCount <= 40 && (tail || info.hasMemoForce || cnt <= 16 || info.nodeCount <= 32)
+                    (SingleDelay, _, _) => info.nodeCount <= 12
+                    (_, _, RootTrivialTail) => info.nodeCount <= 8 && (not ret || (tail && fits))
+                    (_, SingleRegion, RootReturn) =>
+                      not ret && info.rootStmts <= 2 && info.nodeCount <= 8 && cnt <= 4 && (tail || fits)
+                    _ => False)
+      hotOk = hotEdge && cNodes <= 384 && cRgns <= 24 && info.rgnCount <= 20 && info.nodeCount <= 128 && (not ret || tail)
+      tooBig = Left (case (tail, info.scopeShape) of
+        (False, HasJoins) => DeclInlineHasJoin
+        _ => DeclInlineMultiUseTooLarge cnt info.rgnCount info.nodeCount)
+      tryCopy = \ok => if ok && copyOk then Right (Body False, False)
+                       else if hotOk then Right (Body False, True) else tooBig
+  in case adm of
+    AdmitRetire _ _ _ True => if small || fits then Right (Body True, False) else tooBig
+    AdmitRetire _ _ _ False =>
+      let retireOk = if tail then small || fits else case info.scopeShape of
+            SingleRegion => info.nodeCount <= 80 || fits
+            TreeRegions  => info.rgnCount <= 16 && info.nodeCount <= 80
+                            && ((info.nodeCount <= 24 && info.rgnCount <= 4) || fits)
+            _            => False
+      in if retireOk then Right (Body True, False) else tryCopy True
+    AdmitCopy _ _ _ => tryCopy (case (tail, info.scopeShape) of
+      (False, HasJoins) => False
+      _ => True)
 
 -- Payloads here are immutable observations of constructors, never SSA ids.
 -- A join preserves a tag on unanimous arrivals. Keep all of their producer
@@ -285,121 +352,97 @@ record Sweep (0 s : Type) where
   history : STRef s (SM.SortedMap Action ())
   changed : STRef s Progress
 
--- Explain why `wholeBody` declined a candidate callee (only evaluated when
--- `--opt-notes` is enabled and matches the caller).
-explainInlineDecline : FnInlineInfo -> Nat -> Bool -> Bool -> OptDeclineReason
-explainInlineDecline info count tail retained =
-  if retained && (count == 1 || info.isTrivialTail || info.isTinyCaseSwitch) then DeclInlineRetained
-  else if info.hasSingleUseBlock then DeclInlineSingleUseBlock
-  else if info.hasBlockOp then DeclInlineHasBlockOp
-  else if info.hasJoinRgn && not (tail && info.isTinyCaseSwitch) then DeclInlineHasJoin
-  else if not info.hasExitVal then DeclInlineNoExitVal
-  else DeclInlineMultiUseTooLarge count info.rgnCount info.nodeCount
-
--- Untrusted profile-guided inlining boost: when a loaded profile identifies a
--- hot caller -> callee edge, allow inlining a copy (`Body False`) of a clean
--- moderate-sized callee even across joins or multiple call sites. Never retires
--- a retained function, never bypasses `hasSingleUseBlock` or `hasBlockOp`, and
--- only copies a retained callee when the pre-inline boundary will also be checked.
-hotProfileChoice : ProfileHints -> String -> FnGraph -> FnInlineInfo -> Nat -> Nat -> Bool -> Bool -> Maybe Expansion
-hotProfileChoice prof callerNm cal info callerNodes callerRgns tail retained =
-  if isHotCallEdge prof callerNm cal.fnName
-     && callerNodes <= 384 && callerRgns <= 24
-     && not info.hasSingleUseBlock && not info.hasBlockOp
-     && info.hasExitVal && info.rgnCount <= 20 && info.nodeCount <= 128
-     && (not retained || tail)
-    then Just (Body False)
-    else Nothing
-
 visit : STInlineEnv s -> Nat -> Sweep s -> Maybe KnownArm -> UOpId -> ST s ()
 visit env owner sweep arm u = do
   Just n <- indexedNode sweep.scope u | Nothing => pure ()
   let caller = sweep.source
       tail = n.op == OpTailCall
+      note = \nm, out => emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee nm) out
   mTarget <- findCalleeTargetST env owner n (if tail then caller.retTy else n.ty)
   Just (ci, cal, info, key) <- pure mTarget
     | Nothing =>
         whenST (optNotesMatches env.optNotes.cfg caller.fnName) $
           whenJustST (directCall n) (\ct =>
             whenJustST (smLookup ct.callee env.fnByName) (\tci =>
-              ifST (tci == owner)
-                (emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee ct.callee) (OptDeclined DeclInlineSelfRec))
-                (whenST !(testBitST env.fixed tci)
-                  (emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee ct.callee) (OptDeclined DeclInlineFixed)))))
+              ifST (tci == owner) (note ct.callee (OptDeclined DeclInlineSelfRec))
+                (whenST !(testBitST env.fixed tci) (note ct.callee (OptDeclined DeclInlineFixed)))))
   True <- originalSite sweep.scope u | False => pure ()
   count <- lookupOrST env.callCountTbl ci 0
   retained <- testBitST env.retained ci
   cNodes <- readSTRef sweep.curNodes
   cRgns  <- readSTRef sweep.curRgns
+  let wholeRes = admitWholeBody info tail retained count
+                 >>= priceWholeBody info tail retained count cNodes cRgns
+                       (fnHotness env.profile caller.fnName == HotHint)
+                       (isHotCallEdge env.profile caller.fnName cal.fnName)
+      notHard = case info.opClass of
+        HardBlocked => False
+        _ => True
   (mChoice, hotBoosted) <- ifST (retained && not env.allowRetained) (pure (Nothing, False)) $ case arm of
     Just _ => map (\x => (x, False)) (peel env sweep.scope key cal info n arm)
     Nothing =>
-      case wholeBody env.profile caller.fnName info cal cNodes cRgns count tail retained of
-        Just w => pure (Just w, False)
-        Nothing => do
+      case wholeRes of
+        Right (w, False) => pure (Just w, False)
+        _ => do
           cyclic <- closesCycle env sweep.scope ci caller cal n info.switchInput key
           forward <- ifST (tail && not retained && not cyclic)
                        (forwardsArgs sweep.scope caller cal n) (pure False)
           rebuild <- ifST (tail && retained && count == 1)
                        (unpackFresh sweep.scope caller cal n) (pure False)
-          unpack <- ifST (tail && retained && not rebuild && not info.hasSingleUseBlock)
+          unpack <- ifST (tail && retained && not rebuild && notHard)
                      (unpackResult env owner sweep.scope caller cal n) (pure False)
-          split <- case (tail,info.product) of
+          split <- case (tail, carriedProduct info) of
             (False, Just ctor) => do
               Just root <- indexedRegion sweep.scope caller.root | Nothing => pure False
               True <- allListST (bound sweep.scope root) n.src | False => pure False
               onlyFields sweep.scope n ctor
             _ => pure False
-          ifST (cyclic || forward || rebuild || unpack || split)
-            (pure (Just (Body False), False))
-            (do peeled <- peel env sweep.scope key cal info n Nothing
-                case peeled of
-                  Just p => pure (Just p, False)
-                  Nothing => case hotProfileChoice env.profile caller.fnName cal info cNodes cRgns tail retained of
-                    Just hp => pure (Just hp, True)
-                    Nothing => pure (Nothing, False))
+          ifST (cyclic || forward || rebuild || unpack || split) (pure (Just (Body False), False)) $
+            map (maybe (case wholeRes of
+                          Right (hp, True) => (Just hp, True)
+                          _ => (Nothing, False)) (\p => (Just p, False)))
+                (peel env sweep.scope key cal info n Nothing)
   Just choice <- pure mChoice
-    | Nothing =>
-        emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName)
-          (OptDeclined (explainInlineDecline info count tail retained))
+    | Nothing => note cal.fnName (OptDeclined (if retained && not env.allowRetained then DeclInlineRetained
+                   else either id (const (DeclInlineMultiUseTooLarge count info.rgnCount info.nodeCount)) wholeRes))
   let label : Action
-      label = (ci, case choice of Body _ => Nothing; Arm c _ _ => Just c)
-      leaf = case choice of
-        Body _ => info.isLeafTiny1Rgn || info.isLeafTinySwitch || isJust info.product
-        Arm _ _ _ => False
+      label = (ci, case choice of
+        Body _ => Nothing
+        Arm c _ _ => Just c)
+      leaf = case (choice, info.opClass) of
+        (Body _, LeafClean) => True
+        _ => False
   -- Every sibling in the snapshot sees the same history. Only a descendant
   -- exposed by this expansion can re-enter the action on a later sweep.
   ifST (leaf || isNothing (SM.lookup label sweep.prior)) (do
     mEdit <- case choice of
       Body _ => spliceAt sweep.scope cal n cal.root Nothing
       Arm _ entry plan => spliceAt sweep.scope cal n entry (Just plan)
-    Just edit <- pure mEdit
-      | Nothing =>
-          emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName) (OptDeclined DeclInlineSpliceFailed)
-    let retire = case choice of Body unique => unique; Arm _ _ _ => False
+    Just edit <- pure mEdit | Nothing => note cal.fnName (OptDeclined DeclInlineSpliceFailed)
     whenST retained (writeSTRef env.copiedRetained True)
-    retireOrDecST env ci retire (additions edit)
+    retireOrDecST env ci (case choice of
+      Body unique => unique
+      Arm _ _ _ => False) (additions edit)
     -- Once the cycle closes, do not copy the same switch into its
     -- non-recursive entry. Its call count and graph remain authoritative.
     case (info.switchInput, choice) of
       (ForwardTo _ _, Body False) => deleteST env.infoTbl ci
       _ => pure ()
-    let appKind : OptAppliedKind
-        appKind = if hotBoosted then AppInlineHotBoost
-                  else case choice of
-                    Arm _ _ _ => AppInlinePeel
-                    Body _ => if tail then AppInlineTail else AppInlineCall
-    emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName) (OptApplied appKind)
+    note cal.fnName (OptApplied (if hotBoosted then AppInlineHotBoost else case choice of
+      Arm _ _ _ => AppInlinePeel
+      Body _ => if tail then AppInlineTail else AppInlineCall))
     modifySTRef env.statsRef (\a => case choice of
       Arm _ _ _ => { armsPeeled $= S } a
       Body _ => if tail then { tailCallsInlined $= S } a else { callsInlined $= S } a)
     ifST leaf
-      (modifySTRef sweep.changed (\p => case p of Stable => FewerCalls; _ => p))
+      (modifySTRef sweep.changed (\p => case p of
+        Stable => FewerCalls
+        _ => p))
       (modifySTRef sweep.history (SM.insert label ()) >> writeSTRef sweep.changed Expanded)
     modifySTRef sweep.curNodes (+ length cal.nodes)
     modifySTRef sweep.curRgns (+ length cal.regions)
     publish sweep.scope edit)
-    (emitOptNoteST env.optNotes PassInline caller.fnName (SubjCallee cal.fnName) (OptDeclined DeclInlineHistorySeen))
+    (note cal.fnName (OptDeclined DeclInlineHistorySeen))
 
 -- Process every site in the snapshot, even when an earlier splice moves
 -- it to a join. Only a new action can expose another set of sites.
@@ -422,12 +465,10 @@ sweepCaller env i history sites = do
   after <- case progress of
     Stable => pure f
     _ => readBody scope f
-  live <- case (sites, progress) of
-    (_, Stable) => pure sites
-    (LocalCalls, _) => pure sites
-    (Inherited _ facts, _) => do
-      current <- filterListST (originalSite scope . fst) (SM.toList facts)
-      pure (Inherited [] (SM.fromList current))
+  live <- case (progress, sites) of
+    (Stable, _) => pure sites
+    (_, Inherited _ facts) => map (Inherited [] . SM.fromList) (filterListST (originalSite scope . fst) (SM.toList facts))
+    _ => pure sites
   let (body, tagged) = applyTags live after
   ifST (case progress of Stable => tagged; _ => True) (do
     subCallCountsST env body.nodes
@@ -458,16 +499,10 @@ arrivalsAt g = do
     forEachST g.nodes (\n => do
       InstJump r <- pure n.instr | _ => pure ()
       Just args <- lookupST joins r | Nothing => pure ()
-      send incoming args n.src))
+      forEachST (zip args n.src) (\(a, v) => case a.argTy of
+        TSum _ => consNatMap incoming a.argId v
+        _ => pure ())))
   pure incoming
-  where
-    send : STTable s (List UOpId) -> List BlockArg -> List UOpId -> ST s ()
-    send into (a :: rest) (v :: vs) = do
-      case a.argTy of
-        TSum _ => consNatMap into a.argId v
-        _ => pure ()
-      send into rest vs
-    send _ _ _ = pure ()
 
 -- A producer is stored once, even in a shared DAG. Projection follows
 -- direct slots of that producer set without expanding other subtrees.
@@ -506,13 +541,8 @@ inherit : FnGraph -> List Value -> STTable s Value -> ST s ()
 inherit g args vs = do
   Just root <- pure (fastRootRegion g) | Nothing => pure ()
   forEachST (zip root.params args) (\(u, v) => insertST vs u v)
-  forEachST (mapMaybe selfArgs g.nodes) (\xs =>
-    forEachST (zip root.params xs) (\(u, x) => unlessST (u == x) (deleteST vs u)))
-  where
-    selfArgs : UOpNode -> Maybe (List UOpId)
-    selfArgs n = case directCall n of
-      Just ct => if ct.callee == g.fnName then Just n.src else Nothing
-      _ => Nothing
+  forEachST g.nodes (\n => whenJustST (directCall n) (\ct => whenST (ct.callee == g.fnName) $
+    forEachST (zip root.params n.src) (\(u, x) => unlessST (u == x) (deleteST vs u))))
 
 -- Walk callers first over a frozen graph. A missing input (including a
 -- backedge in a mutual component) conveys no information. Compute all
@@ -537,11 +567,9 @@ supplies env components = do
       tags <- newSTRef (the (SM.SortedMap UOpId Nat) SM.empty)
       let value = resolve (Origins ns vs payloads arrivals) (S capacity)
           observe : UOpId -> ST s ()
-          observe u = do
-            v <- value u
-            case v of
-              Unknown => pure ()
-              Cells _ c _ => modifySTRef tags (SM.insert u c)
+          observe u = value u >>= \v => case v of
+            Cells _ c _ => modifySTRef tags (SM.insert u c)
+            Unknown => pure ()
       forEachST g.regions (\r => forEachST (r.stmts ++ [r.term]) (\id => do
         Just n <- lookupST ns id | Nothing => pure ()
         whenST (n.op == OpTag) (forEachST n.src observe)
@@ -588,41 +616,29 @@ runInlinePeelST env components = do
   -- each leaf-only sweep strictly decreases the current number of calls.
   let width = foldl (\n, (_, ctors) => max n (length ctors)) 0 env.sums
       actions = env.fnCount * S width
-  forEachST components (\component =>
-    let sz = length component in
-    if sz >= 2 && sz <= 8
-      then do
-        -- Small multi-node SCC (e.g. mutual tail-recursion through `case_block_in_*`
-        -- helpers): a caller visited before its helper cannot see cleaned-up
-        -- `memo_delay`s (`&&`/`||`). Re-sweep up to 2 passes with persistent
-        -- per-member history so helper cleanup exposes cycle-collapsing tail inlines.
-        histories <- newSTTable env.fnCount
-        forEachST component (\i => do
-          h <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-          insertST histories i h)
-        whileFuelST 2 (do
-          anyChanged <- newSTRef False
-          forEachST component (\i => do
-            Just h <- lookupST histories i | Nothing => pure ()
-            whileFuelST (S actions) (do
-              Just g <- lookupST env.fnsTbl i | Nothing => pure False
-              ch <- expand h i g.nodes
-              whenST ch (writeSTRef anyChanged True)
-              pure ch))
-          readSTRef anyChanged)
-      else
-        forEachST component (\i => do
-          history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-          whileFuelST (S actions) (do
-            Just g <- lookupST env.fnsTbl i | Nothing => pure False
-            expand history i g.nodes)))
+      drain : STRef s (SM.SortedMap Action ()) -> Nat -> ST s Bool
+      drain h i = do
+        did <- newSTRef False
+        whileFuelST (S actions) (do
+          Just g <- lookupST env.fnsTbl i | Nothing => pure False
+          ch <- expand h i g.nodes
+          whenST ch (writeSTRef did True)
+          pure ch)
+        readSTRef did
+  -- Small multi-node SCCs (e.g. mutual tail-recursion through lifted helpers)
+  -- get 2 passes with persistent per-member history so cleanup exposes tail inlines.
+  forEachST components (\component => do
+    let sz = length component
+    hs <- mapListST (\i => map (i,) (newSTRef (the (SM.SortedMap Action ()) SM.empty))) component
+    whileFuelST (if sz >= 2 && sz <= 8 then 2 else 1) (do
+      anyChanged <- newSTRef False
+      forEachST hs (\(i, h) => whenST !(drain h i) (writeSTRef anyChanged True))
+      readSTRef anyChanged))
   pending <- supplies env components
   forEachST pending (\(i, atoms) => do
-    history <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
-    _ <- sweepCaller env i history atoms
-    whileFuelST (S actions) (do
-      Just g <- lookupST env.fnsTbl i | Nothing => pure False
-      expand history i g.nodes))
+    h <- newSTRef (the (SM.SortedMap Action ()) SM.empty)
+    _ <- sweepCaller env i h atoms
+    ignore (drain h i))
   where
     expand : STRef s (SM.SortedMap Action ()) -> Nat -> List UOpNode -> ST s Bool
     expand _ _ [] = pure False
@@ -632,55 +648,38 @@ runInlinePeelST env components = do
         Expanded => pure True
         FewerCalls => expand history i rest
 
-||| A constructor plan is required even for a module with no eligible sites.
+||| A verified linked constructor plan is required even for a module with no eligible sites.
 export
-inlineModuleWithOpts : OptNotesConfig -> ProfileHints -> Bool -> ConstructorPlan -> StrMap () ->
+inlineModuleWithOpts : {0 reg : RustRegistry} -> OptNotesConfig -> ProfileHints -> Bool ->
+                       (p : ConstructorPlan) ->
+                       (0 ok : LinkedProof PhPostDefunc reg (plannedConstructors p)) ->
+                       StrMap () ->
                        (UIRModule, InlineStats, StrMap (), List OptNote, Bool)
-inlineModuleWithOpts noteCfg prof allowRet plan pinned = runST (\s => do
+inlineModuleWithOpts noteCfg prof allowRet plan _ pinned = runST (\s => do
   let mod0 = plannedConstructors plan
       sumTbl = plannedRows plan
-  initFnsVec <- newSTVec {s} (length mod0.fns)
-  j0Ref      <- newSTRef (the Nat 0)
-  forEachST mod0.fns (\fg => do
-    let g1 = normalizeDenseIds fg
-    (g2, c2)  <- foldLocalConFieldsST sumTbl g1
+  j0Ref <- newSTRef {s} (the Nat 0)
+  initFns <- mapListST (\fg => do
+    (g2, c2)  <- foldLocalConFieldsST sumTbl (normalizeDenseIds fg)
     (g3, j)   <- simplifyJoinsST g2
     (g3b, c3) <- ifConvertPureSwitchesST g3
     (g4, c4)  <- collapseBoolSwitchesST g3b
-    let g5 = if c2 || j > 0 || c3 || c4 then conservativeDce g4 else g4
     modifySTRef j0Ref (+ j)
-    _ <- pushSTVec initFnsVec g5; pure ())
-  initFns <- toListSTVec initFnsVec
-  j0      <- readSTRef j0Ref
-  let extraRetained : Nat -> List FnGraph -> List Nat -> List Nat
-      extraRetained _ [] acc = acc
-      extraRetained i (f :: fs) acc =
-        extraRetained (S i) fs (if isJust (smLookup f.fnName pinned) then i :: acc else acc)
+    pure (if c2 || j > 0 || c3 || c4 then conservativeDce g4 else g4)) mod0.fns
   (env, components) <- buildInitialEnvWithOptsST noteCfg prof allowRet ({ fns := initFns } mod0) sumTbl
-               ({ joinsSimplified := j0 } (constructorStats plan)) (originalCount plan)
-               (fixedFunctions plan) (extraRetained 0 initFns [])
+               ({ joinsSimplified := !(readSTRef j0Ref) } (constructorStats plan)) (originalCount plan)
+               (fixedFunctions plan)
+               (mapMaybe (\(i, f) => map (const i) (smLookup f.fnName pinned)) (zip [0 .. length initFns] initFns))
   nextPinnedRef <- newSTRef pinned
   forRangeST 0 env.fnCount (\i => whenST !(testBitST env.retained i) $
     whenJustST !(lookupST env.fnsTbl i) (\fg => modifySTRef nextPinnedRef (smInsert fg.fnName ())))
   runInlinePeelST env components
   mod2 <- compactLiveFunctionsST env
-  finalVec  <- newSTVec (length mod2.fns)
   mFinalRef <- newSTRef (the Nat 0)
-  forEachST mod2.fns (\fg => do
+  fnsFinal <- mapListST (\fg => do
     (fg1, m1) <- inlineNonEscapingMemosST fg
-    let fg2 = if m1 > 0 then conservativeDce fg1 else fg1
     modifySTRef mFinalRef (+ m1)
-    _ <- pushSTVec finalVec fg2; pure ())
-  fnsFinal <- toListSTVec finalVec
-  mFinal   <- readSTRef mFinalRef
-  st0      <- readSTRef env.statsRef
-  nextPinned <- readSTRef nextPinnedRef
-  notes    <- readOptNotesST env.optNotes
-  copied   <- readSTRef env.copiedRetained
-  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } st0, nextPinned, notes, copied))
-
-export
-inlineModuleWithStats : ConstructorPlan -> (UIRModule, InlineStats)
-inlineModuleWithStats plan =
-  let (m, st, _, _, _) = inlineModuleWithOpts OptNotesOff emptyProfileHints True plan smEmpty
-  in (m, st)
+    pure (if m1 > 0 then conservativeDce fg1 else fg1)) mod2.fns
+  mFinal <- readSTRef mFinalRef
+  pure ({ fns := fnsFinal } mod2, { memosInlined $= (+ mFinal) } !(readSTRef env.statsRef),
+        !(readSTRef nextPinnedRef), !(readOptNotesST env.optNotes), !(readSTRef env.copiedRetained)))
