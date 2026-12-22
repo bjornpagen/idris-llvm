@@ -6,6 +6,7 @@ module UOp.Emit.Main
 
 import Data.Buffer
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.String
 import System
@@ -279,6 +280,21 @@ loadProfileHints (Just path) = do
     | Left err => failExit ("cannot read profile file '" ++ path ++ "': " ++ show err)
   pure (parseProfileHints txt)
 
+emitImage : {0 f : CguShard -> Type} -> TimeTracer -> ImageKind -> (m : UIRModule) -> (tbl : LayoutTable) ->
+            LlvmEmitOptions -> (plan : ShardPlan m tbl) ->
+            ((sh : CguShard) -> List String -> IO (Either String (f sh))) ->
+            IO (Either String (All f (codeUnits plan)))
+emitImage tr ProgramImage m tbl opts plan sink =
+  traceIO tr "llvm.emit_write_shards" "llvm" [("fns", show (length m.fns)), ("cgus", show (length (codeUnits plan)))] $
+    map (map unitPayloads) (consumeLlvmShards m tbl opts plan sink)
+emitImage tr (LibraryImage contract) m tbl opts plan sink with (codeUnits plan)
+  _ | [sh] = do
+    Right ir <- tracePure tr "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm m tbl opts contract)
+      | Left err => pure (Left (show err))
+    Right w <- sink sh ir | Left err => pure (Left err)
+    pure (Right [w])
+  _ | _ = pure (Left "wasm64 expects one library module")
+
 emitProgram : TimeTracer -> CompileCli -> ProfileHints -> (inputs : BuildInputs) -> (src : SourceGraph inputs.leaves) ->
               PipelineResult inputs.leaves inputs.profile.hw src -> IO ()
 emitProgram tracer cli prof (MkBuildInputs tp imports bindings) src planned = do
@@ -312,37 +328,32 @@ emitProgram tracer cli prof (MkBuildInputs tp imports bindings) src planned = do
                 [("fns", show (length mod.fns))]
                 (\() => partitionModuleWithProfile prof (emissionModule planned) (emissionLayouts planned)
                           (releaseGroups layouts emitOpts) count)
+      let cguCount = length (codeUnits plan)
       case cli.cguPolicy of
-        ExactUnits n => when (length (codeUnits plan) /= n) $ failExit "cannot produce requested nonempty CGUs"
+        ExactUnits n => when (cguCount /= n) $ failExit "cannot produce requested nonempty CGUs"
         WithinBudget => pure ()
-      shards <- case product of
-        LibraryImage contract => do
-          when cli.checkedRuntime $ failExit "the native checked runtime cannot be linked into wasm64"
-          Right ir <- tracePure tracer "llvm.emit_wasm_ir" "llvm" [] (\() => emitWasm mod layouts emitOpts contract)
-            | Left err => failExit (show err)
-          pure [MkEmittedShard 0 ir]
-        ProgramImage => do
-          res <- tracePure tracer "llvm.emit_ir" "llvm"
-                   [("fns", show (length mod.fns)), ("cgus", show (length (codeUnits plan)))]
-                   (\() => emitLlvmShards (emissionModule planned) (emissionLayouts planned) emitOpts plan)
-          either failExit (pure . units) res
-      case (wantStdout && cli.emit == EmitLlvm && not cli.optimize, shards) of
-        (True, first :: _) => do
-          Right () <- putIr stdout first.llvmIr | Left err => failExit (show err)
+      when (cguCount == 0 || (cli.emit /= EmitExe && cguCount /= 1)) $ failExit "invalid code generation unit count"
+      when (isWasm && cli.checkedRuntime) $ failExit "the native checked runtime cannot be linked into wasm64"
+      if wantStdout && cli.emit == EmitLlvm && not cli.optimize
+        then do
+          Right _ <- emitImage {f=const ()} tracer product (emissionModule planned) (emissionLayouts planned)
+                       emitOpts plan (\_, ir => map (either (Left . show) Right) (putIr stdout ir))
+            | Left err => failExit err
           pure ()
-        _ => do
+        else do
           Right reactor <- reactorFrames tc packages | Left err => failExit err
           cacheDir <- resolveLtoCacheDir cli.ltoCache
           actualOut <- if wantStdout then stdoutTemp else pure cli.outputPath
           let drvOpts = MkDriverOptions tp cli.emit cli.optimize cli.checkedRuntime
                                 cli.enableLto cacheDir cli.debugInfo tracer progName actualOut tc budget False packages reactor
-          Right res <- runLlvmPipeline (emissionModule planned) plan shards drvOpts
+          Right res <- runStagedPipeline (emissionModule planned) plan drvOpts
+                         (\_, sink => emitImage tracer product (emissionModule planned) (emissionLayouts planned) emitOpts plan sink)
             | Left err => do
                 when wantStdout $ ignore (removeFile actualOut)
                 failExit err
           when cli.showStats $
             ignore (fPutStr stderr (describeTargetProfile tp
-                     ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show (length (codeUnits plan))
+                     ++ "llvm: cpus=" ++ maybe "none" (show . budgetProcesses) budget ++ " cgu=" ++ show cguCount
                      ++ (if isWasm then "" else " " ++ show res.stackReport) ++ "\n"))
           when wantStdout $ do
             txt <- readFile actualOut

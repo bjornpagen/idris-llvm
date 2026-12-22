@@ -7,6 +7,7 @@ module UOp.Emit.Driver
 
 import Data.Bits
 import Data.List
+import Data.List.Quantifiers
 import Data.Maybe
 import Data.Nat
 import Data.String
@@ -34,6 +35,8 @@ import UOp.Types
 
 %hide StrIter.unpack
 %hide StrIter.foldl
+%hide Data.List.Quantifiers.Right
+%hide Data.List.Quantifiers.Left
 %default total
 
 -- 1. Hardware Target Profiles (single source of truth from UOp.TargetProofs)
@@ -1408,12 +1411,6 @@ linkExeArgsWithLtoObj budget opts ltoObjDir progInputs builtInput =
 
 -- 6. Stack-Report Sidecar Codecs & Unboxed 128-Bit Cache Fingerprinting
 
-public export
-record EmittedShard where
-  constructor MkEmittedShard
-  shardIdx : Nat
-  llvmIr   : List String
-
 hexNibble32 : Bits32 -> Char
 hexNibble32 n =
   let d = n .&. 15
@@ -1526,14 +1523,14 @@ record CguWork where
   warnLog   : String
   roLog     : String
 
-mkCguWork : String -> EmittedShard -> CguWork
-mkCguWork baseTmp sh =
-  let pfx = baseTmp ++ ".cgu" ++ show sh.shardIdx
-  in MkCguWork sh.shardIdx
-       (pfx ++ ".ll")
-       (pfx ++ ".o")
-       (pfx ++ ".warn.log")
-       (pfx ++ ".ro.log")
+-- Only successful writes can supply the ordered inputs for this invocation.
+export
+data Written : (0 plan : ShardPlan modUir lays) -> (0 folder : String) -> (0 sh : CguShard) -> Type where
+  Saved : (w : CguWork) -> (0 same : w.shardIdx = sh.shardIdx) -> Written plan folder sh
+
+workList : All (\sh => Written plan folder sh) units -> List CguWork
+workList [] = []
+workList (Saved w _ :: ws) = w :: workList ws
 
 fingerprint : DriverOptions -> Bool
 fingerprint opts = opts.enableLto && maybe False (/= "") opts.ltoCacheDir
@@ -1559,12 +1556,16 @@ putIr file (chunk :: rest) = do
 writeIr : String -> List String -> IO (Either FileError ())
 writeIr path ir = withFile path WriteTruncate pure (\file => putIr file ir)
 
-writeAllShards : List (CguWork, List String) -> IO (Either String ())
-writeAllShards [] = pure (Right ())
-writeAllShards ((w, ir) :: rest) = do
-  Right () <- writeIr w.rawLl ir
-    | Left err => pure (Left ("cannot write temporary IR " ++ w.rawLl ++ ": " ++ show err))
-  writeAllShards rest
+stageUnit : DriverOptions -> (dir : String) -> (sh : CguShard) -> List String ->
+            IO (Either String (Written plan dir sh))
+stageUnit opts dir sh ir = do
+  let base = dir ++ "/module"
+      stem = base ++ ".cgu" ++ show sh.shardIdx
+      path = if opts.emit == EmitLlvm && not opts.optimize then opts.outputPath
+             else if hwBackend opts.target.hw == BackendWasm64 && opts.emit /= EmitLlvm then base ++ ".ll"
+             else if opts.emit == EmitExe then stem ++ ".ll" else base ++ ".raw.ll"
+  Right () <- writeIr path ir | Left err => pure (Left ("cannot write " ++ path ++ ": " ++ show err))
+  pure (Right (Saved (MkCguWork sh.shardIdx path (stem ++ ".o") (stem ++ ".warn.log") (stem ++ ".ro.log")) Refl))
 
 runParallelJobs : ProcessBudget -> DriverOptions -> List ParallelJob -> IO (Either String (List String))
 runParallelJobs budget opts = runJobs budget Nothing environment
@@ -1705,20 +1706,14 @@ nativeStack opts plan frames =
     chargePackage acc pkg = foldl chargeLeaf (foldl charge acc pkg.helpers) pkg.leaves
 
 covering
-runSingleArtifactPipeline : StackPlan -> List String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
-runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
+runSingleArtifactPipeline : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
+runSingleArtifactPipeline plan rawLl opts outPath baseTmp = do
   let tc       = opts.toolchain
       tp       = opts.target
-      rawLl    = baseTmp ++ ".raw.ll"
       postBc   = baseTmp ++ ".post.bc"
   if opts.emit == EmitLlvm && not opts.optimize
-    then do
-      Right () <- writeIr outPath llvmIrText
-        | Left err => pure (Left ("cannot write " ++ outPath ++ ": " ++ show err))
-      pure (Right (MkDriverResult outPath (MkStackReport 0 0)))
+    then pure (Right (MkDriverResult outPath (MkStackReport 0 0)))
     else do
-      Right () <- writeIr rawLl llvmIrText
-        | Left err => pure (Left ("cannot write temporary IR " ++ rawLl ++ ": " ++ show err))
       -- LLVM copies its input path into ModuleID. Read from stdin so that
       -- temporary names never leak into the emitted text.
       let emitText = opts.emit == EmitLlvm
@@ -1750,14 +1745,12 @@ runSingleArtifactPipeline plan llvmIrText opts outPath baseTmp = do
 -- No host startup, sysroot, hidden imports or native stack probes are
 -- legal in a freestanding library. Its closed runtime links with wasm-ld.
 covering
-compileWasm : StackPlan -> List String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
-compileWasm plan ir opts out tmp = do
+compileWasm : StackPlan -> String -> DriverOptions -> String -> String -> IO (Either String DriverResult)
+compileWasm plan src opts out tmp = do
   let tc = opts.toolchain
       tp = opts.target
-      src = tmp ++ ".ll"
       bc = tmp ++ ".bc"
       obj = if opts.emit == EmitExe then tmp ++ ".o" else out
-  Right () <- writeIr src ir | Left err => pure (Left ("cannot write " ++ src ++ ": " ++ show err))
   Right _ <- runStep "opt(wasm64)" (optO3Args tc tp opts.optimize False src bc)
     | Left err => pure (Left err)
   let codegen = [tc.llvmDir ++ "/llc", if opts.emit == EmitAsm then "-filetype=asm" else "-filetype=obj",
@@ -1774,8 +1767,8 @@ compileWasm plan ir opts out tmp = do
     pure (report <$ linked)
 
 covering
-compileShards : StackPlan -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
-compileShards plan shards opts dir = do
+compileShards : StackPlan -> List CguWork -> DriverOptions -> String -> IO (Either String DriverResult)
+compileShards plan works opts dir = do
   let baseTmp  = dir ++ "/module"
       tc       = opts.toolchain
       tp       = opts.target
@@ -1788,20 +1781,15 @@ compileShards plan shards opts dir = do
                           _        => "a.out"
                    else opts.outputPath
       progName = if opts.programName == "" then basenameOf outPath else opts.programName
-  case (hwBackend tp.hw, opts.emit, shards) of
-    (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan sh.llvmIr opts outPath baseTmp
-    (BackendWasm64, _, [sh]) => compileWasm plan sh.llvmIr opts outPath baseTmp
+  case (hwBackend tp.hw, opts.emit, works) of
+    (BackendWasm64, EmitLlvm, [sh]) => runSingleArtifactPipeline plan sh.rawLl opts outPath baseTmp
+    (BackendWasm64, _, [sh]) => compileWasm plan sh.rawLl opts outPath baseTmp
     (BackendWasm64, _, _) => pure (Left "wasm64 expects one library module")
     (_, EmitExe, _ :: _) => do
       Just budget <- pure opts.budget | Nothing => pure (Left "missing native tool budget")
-      let workPairs   = map (\sh => (mkCguWork baseTmp sh, sh.llvmIr)) shards
-          works       = map Builtin.fst workPairs
-          builtLl     = baseTmp ++ ".built.ll"
+      let builtLl     = baseTmp ++ ".built.ll"
           builtObj    = baseTmp ++ ".built.o"
           builtErr    = baseTmp ++ ".built.err.log"
-      Right () <- traceIO opts.tracer "driver.write_shards" "driver"
-                    [("cgus", show (length shards))] (writeAllShards workPairs)
-        | Left err => pure (Left err)
       let opts'   = { outputPath := outPath, programName := progName } opts
           cguOuts = map (.activeOut) works
           runDsym : IO (Either String ())
@@ -1889,10 +1877,8 @@ compileShards plan shards opts dir = do
             Right _ => do
               Right () <- runDsym | Left err => pure (Left err)
               pure (Right (MkDriverResult outPath report))
-    (_, _, sh0 :: _) =>
-      runSingleArtifactPipeline plan sh0.llvmIr opts outPath baseTmp
-    (_, _, []) =>
-      pure (Left "empty CGU shard list")
+    (_, _, [sh]) => runSingleArtifactPipeline plan sh.rawLl opts outPath baseTmp
+    _ => pure (Left "expected one code generation unit")
 
 -- The ISA flag lets LLVM use MTE. Process enforcement comes from the
 -- signature on the final executable, after any stack-size relink.
@@ -1906,7 +1892,7 @@ taggedEntitlements =
   "</dict></plist>"
 
 covering
-taggedExecutable : StackPlan -> List EmittedShard -> DriverOptions -> String -> IO (Either String DriverResult)
+taggedExecutable : StackPlan -> List CguWork -> DriverOptions -> String -> IO (Either String DriverResult)
 taggedExecutable plan shards opts dir = do
   let dest = if opts.outputPath == "" then "a.out" else opts.outputPath
       name = if opts.programName == "" then basenameOf dest else opts.programName
@@ -1932,20 +1918,26 @@ taggedExecutable plan shards opts dir = do
 
 -- Intermediate files belong to this invocation. Names beside the requested
 -- output can already belong to the caller, even on a failed compilation.
-public export
+export
 covering
-runLlvmPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> ShardPlan mod lays ->
-                  List EmittedShard -> DriverOptions -> IO (Either String DriverResult)
-runLlvmPipeline {lays} mod jobs shards opts = do
+runStagedPipeline : {lays : LayoutTable} -> (mod : UIRModule) -> (jobs : ShardPlan mod lays) ->
+                    DriverOptions -> ((0 dir : String) ->
+                      ((sh : CguShard) -> List String -> IO (Either String (Written jobs dir sh))) ->
+                      IO (Either String (All (\sh => Written jobs dir sh) (codeUnits jobs)))) ->
+                    IO (Either String DriverResult)
+runStagedPipeline {lays} mod jobs opts stage = do
   Right plan <- tracePure opts.tracer "driver.plan_stack" "driver" []
                   (\() => planStack {lays} opts.target opts.checkedRuntime mod jobs)
     | Left err => pure (Left err)
   Right path <- runStep "compiler working directory" ["mktemp", "-d"]
     | _ => pure (Left "cannot create compiler working directory")
   let dir = trim path
-  result <- if opts.emit == EmitExe && isTaggedMacTarget opts.target.targetId
-               then taggedExecutable plan shards opts dir
-               else compileShards plan shards opts dir
+  result <- case !(stage dir (stageUnit opts dir)) of
+    Left err => pure (Left err)
+    Right saved =>
+      if opts.emit == EmitExe && isTaggedMacTarget opts.target.targetId
+         then taggedExecutable plan (workList saved) opts dir
+         else compileShards plan (workList saved) opts dir
   unless opts.keepTemps $ do
     let cleanSubdir : String -> IO ()
         cleanSubdir sub = case !(listDir sub) of
