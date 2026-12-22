@@ -521,28 +521,15 @@ isFirstOrderTyHead tn =
     Just STHandle => False; Just STRefuseFinalizer => False; Just STRefuseThread => False
     _ => True
 
-mutual
-  isFirstOrderTermTy : Term vs -> Bool
-  isFirstOrderTermTy (Bind _ _ (Pi {}) _)        = False
-  isFirstOrderTermTy (TDelayed {})               = False
-  isFirstOrderTermTy (TDelay {})                 = False
-  isFirstOrderTermTy (TForce {})                 = False
-  isFirstOrderTermTy (Meta {})                   = False
-  isFirstOrderTermTy (PrimVal _ (PrT WorldType)) = False
-  isFirstOrderTermTy (PrimVal _ (PrT _))         = True
-  isFirstOrderTermTy (Local {})                  = True
-  isFirstOrderTermTy (As _ _ _ p)                = isFirstOrderTermTy p
-  isFirstOrderTermTy (Erased _ (Dotted t))       = isFirstOrderTermTy t
-  isFirstOrderTermTy (Ref _ (TyCon _) tn)        = isFirstOrderTyHead tn
-  isFirstOrderTermTy (App _ f a)                 = isFirstOrderAppHead f && isFirstOrderTermTy a
-  isFirstOrderTermTy _                           = False
-
-  isFirstOrderAppHead : Term vs -> Bool
-  isFirstOrderAppHead (Ref _ (TyCon _) tn)       = isFirstOrderTyHead tn
-  isFirstOrderAppHead (App _ f a)                = isFirstOrderAppHead f && isFirstOrderTermTy a
-  isFirstOrderAppHead (As _ _ _ p)               = isFirstOrderAppHead p
-  isFirstOrderAppHead (Erased _ (Dotted t))      = isFirstOrderAppHead t
-  isFirstOrderAppHead _                          = False
+firstOrder : (applied : Bool) -> Term vs -> Bool
+firstOrder False (PrimVal _ (PrT WorldType)) = False
+firstOrder False (PrimVal _ (PrT _)) = True
+firstOrder False (Local {}) = True
+firstOrder app (As _ _ _ p) = firstOrder app p
+firstOrder app (Erased _ (Dotted t)) = firstOrder app t
+firstOrder _ (Ref _ (TyCon _) tn) = isFirstOrderTyHead tn
+firstOrder _ (App _ f a) = firstOrder True f && firstOrder False a
+firstOrder _ _ = False
 
 ------------------------------------------------------------------------
 -- 4. Pattern Catamorphisms, LPO Termination & Overlap Joinability
@@ -794,15 +781,21 @@ checkPatternOverlaps uBudget nBudget rules = checkOuter rules
 -- 5. Single FnSig-Backed Slot Classifier & Real `Core.Context.Defs` Admission
 ------------------------------------------------------------------------
 
-isErasedStaticArg : StaticArg -> Bool
-isErasedStaticArg (SAStatic _) = True
-isErasedStaticArg SAErased     = True
-isErasedStaticArg _            = False
+-- An erased value may be partial even when the law itself is total.
+-- Only a universe binder is unconditional under arbitrary instantiation.
+data RuleBinder : RigCount -> Term vs -> Type where
+  Universal : RuleBinder Rig0 (TType originFC univ)
+  OnceArg : RuleBinder Rig1 dom
+  ManyArg : RuleBinder RigW dom
 
-||| Single authoritative first-order slot classifier backed directly by
-||| `Front.Lower.FnSig.classifyPiSlot`. Accepts only `SlotErased` and
-||| `SlotRuntime`; refuses `SlotTemplate` and `SlotDependent` identically across
-||| rule admission, call-site extraction, and RHS callee specialization.
+0 erasedDomain : {0 dom : Term vs} -> RuleBinder Rig0 dom -> (originFC ** univ ** dom = TType originFC univ)
+erasedDomain (Universal {originFC} {univ}) = (originFC ** univ ** Refl)
+
+universalArg : (dom : Term vs) -> Maybe (RuleBinder Rig0 dom)
+universalArg (TType {}) = Just Universal
+universalArg _ = Nothing
+
+||| Reject value premises before inspecting their erased arguments.
 covering
 walkHeadPi : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
              {auto ls : Ref LSt LowerState} ->
@@ -819,16 +812,16 @@ walkHeadPi mSas rawN ar = do
     go (S k) raw sas = do
       Bind fc _ (Pi _ rig _ dom) cod <- normaliseHead raw | _ => pure Nothing
       Right slot <- classifyPiSlot rig dom cod | Left _ => pure Nothing
-      case (slot, sas) of
-        (SlotRuntime, _) =>
-          map (False ::) <$> go k (subst (Erased fc Placeholder) cod) sas
-        (SlotErased, Nothing) => do
-          sub <- (\case TType {} => PrimVal fc (PrT IntType); _ => Erased fc Placeholder) <$> normaliseHead dom
-          map (True ::) <$> go k (subst sub cod) Nothing
-        (SlotErased, Just (sa :: rest)) =>
-          if isErasedStaticArg sa
-            then map (True ::) <$> go k (subst (staticArgCodSubst fc sa) cod) (Just rest)
-            else pure Nothing
+      case slot of
+        SlotRuntime => map (False ::) <$> go k (subst (Erased fc Placeholder) cod) sas
+        SlotErased => do
+          Just Universal <- pure (universalArg dom) | Nothing => pure Nothing
+          case sas of
+            -- Keep each open type neutral and distinct while classifying the remaining slots.
+            Nothing => map (True ::) <$> go k (subst (Ref fc Bound (MN (known Kx) (cast k))) cod) Nothing
+            Just (SAStatic v :: rest) => map (True ::) <$> go k (subst v cod) (Just rest)
+            Just (SAErased :: rest) => map (True ::) <$> go k (subst (Erased fc Placeholder) cod) (Just rest)
+            _ => pure Nothing
         _ => pure Nothing
 
 ||| Only quantity-zero slots can be reconstructed from a first-order rule.
@@ -921,12 +914,17 @@ authenticateCarrier rName rawRet = case unwindApp rawRet of
                 else reject rName RjInvalidCarrier "carrier constructor does not bind exact homogeneous Equal endpoints")
         _ => pure (reject rName RjInvalidCarrier "unsupported carrier shape")
 
-record BinderDesc where
-  constructor MkBinderDesc
-  bPos     : Nat
-  bRig     : RigCount
-  bIsEqDom : Bool
-  bFirstO  : Bool
+data BinderDesc : Type where
+  BoundArg : Nat -> RuleBinder q dom -> BinderDesc
+
+ruleBinder : Name -> Nat -> (q : RigCount) -> (dom : Term vs) -> Either RewriteReject (RuleBinder q dom)
+ruleBinder n i q t = case q of
+  Rig0 => maybe (reject n (RjConditionalPremise i) "erased rule argument must range over Type") Right (universalArg t)
+  Rig1 => runtime OnceArg
+  RigW => runtime ManyArg
+  where
+    runtime : RuleBinder r t -> Either RewriteReject (RuleBinder r t)
+    runtime arg = if firstOrder False t then Right arg else reject n (RjHigherOrderVar i) "non-first-order binder"
 
 covering
 parseTermFO : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
@@ -1074,48 +1072,37 @@ parseCandidateRule rawN = do
     _                       => unfoldPiSpine Env.empty gd.type >>= toFullNames
   peel fullN gd 0 [] ty
   where
-    domIsEq : Term vs -> Core Bool
-    domIsEq dom = case fst (unwindApp dom) of
-      Ref _ _ tn => isAnyEqTyCon <$> toFullNames tn
-      _ => pure False
-
     collectErasedPats : FOPat -> List FOPat
     collectErasedPats (PApp _ _ es rs) = es ++ concatMap collectErasedPats rs
     collectErasedPats _ = []
 
     checkErasedArgShape : Name -> List FOPat -> List BinderDesc -> Either RewriteReject (List Nat)
     checkErasedArgShape _ [] _ = Right []
-    checkErasedArgShape rn (PVar i :: rest) descs = case find (\d => d.bPos == i) descs of
-      Just d => if isErased d.bRig then (i ::) <$> checkErasedArgShape rn rest descs
-                else reject rn (RjTypeSpecialized i) "runtime variable in erased slot"
+    checkErasedArgShape rn (PVar i :: rest) descs = case find (\(BoundArg k _) => k == i) descs of
+      Just (BoundArg _ Universal) => (i ::) <$> checkErasedArgShape rn rest descs
+      Just _ => reject rn (RjTypeSpecialized i) "runtime variable in erased slot"
       Nothing => reject rn (RjAbsentPremise i) "unbound erased variable"
     checkErasedArgShape rn (_ :: _) _ = reject rn (RjTypeSpecialized 0) "type-specialized erased argument"
 
     checkBinders : Name -> List BinderDesc -> List Nat -> FOPat -> FOPat -> Either RewriteReject (List Nat)
     checkBinders _ [] _ _ _ = Right []
-    checkBinders rn (d :: ds) lhsErVars lhsPat rhsPat =
-      let lRt = patCountVar d.bPos lhsPat
-          rRt = patCountVar d.bPos rhsPat
-      in if isErased d.bRig then
-           if d.bIsEqDom then reject rn (RjConditionalPremise d.bPos) "conditional equality premise"
-           else if not (elem d.bPos lhsErVars) then reject rn (RjAbsentPremise d.bPos) "absent erased premise"
-           else if rRt > 0 then reject rn (RjErasedInRuntime d.bPos) "erased binder in runtime RHS"
-           else checkBinders rn ds lhsErVars lhsPat rhsPat
-         else if not d.bFirstO then reject rn (RjHigherOrderVar d.bPos) "non-first-order binder"
-         else if lRt == 0 then reject rn (RjAbsentPremise d.bPos) "absent runtime binder"
-         else if lRt > 1 then reject rn (RjNonLinearLHS d.bPos) "non-linear LHS binder"
-         else if isLinear d.bRig then
-           if rRt == 1 then checkBinders rn ds lhsErVars lhsPat rhsPat
-           else reject rn (RjLinearViolation d.bPos rRt) "quantity-1 binder not used exactly once in RHS"
-         else if rRt > 1 then reject rn (RjNonAffineRHS d.bPos rRt) "runtime binder duplicated in RHS"
-         else do
-           more <- checkBinders rn ds lhsErVars lhsPat rhsPat
-           Right (if rRt == 0 then d.bPos :: more else more)
+    checkBinders rn (BoundArg i Universal :: ds) es lhs rhs =
+      if not (elem i es) then reject rn (RjAbsentPremise i) "absent erased premise"
+      else if patCountVar i rhs > 0 then reject rn (RjErasedInRuntime i) "erased binder in runtime RHS"
+      else checkBinders rn ds es lhs rhs
+    checkBinders rn (BoundArg i arg :: ds) es lhs rhs = case patCountVar i lhs of
+      0 => reject rn (RjAbsentPremise i) "absent runtime binder"
+      1 => case (arg, patCountVar i rhs) of
+        (_, 1) => checkBinders rn ds es lhs rhs
+        (OnceArg, n) => reject rn (RjLinearViolation i n) "quantity-1 binder not used exactly once in RHS"
+        (_, 0) => (i ::) <$> checkBinders rn ds es lhs rhs
+        (_, n) => reject rn (RjNonAffineRHS i n) "runtime binder duplicated in RHS"
+      _ => reject rn (RjNonLinearLHS i) "non-linear LHS binder"
 
     peel : {0 vs : Scope} -> Name -> GlobalDef -> Nat -> List BinderDesc -> Term vs -> Core (Either RewriteReject AdmittedRule)
     peel rn rDef k acc (Bind _ _ (Pi _ rig _ dom) sc) = do
-      eqDom <- domIsEq dom
-      peel rn rDef (S k) (MkBinderDesc k rig eqDom (isFirstOrderTermTy dom) :: acc) sc
+      Right arg <- pure (ruleBinder rn k rig dom) | Left err => pure (Left err)
+      peel rn rDef (S k) (BoundArg k arg :: acc) sc
     peel rn rDef k acc retTy = do
       let descs = reverse acc
       Right (_, lhsTm, rhsTm) <- authenticateCarrier rn retTy | Left err => pure (Left err)

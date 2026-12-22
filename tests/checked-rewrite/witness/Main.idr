@@ -130,7 +130,7 @@ nestSTerm sNm (S k) t = App fc0 (Ref fc0 (DataCon 1 1) sNm) (nestSTerm sNm k t)
 ------------------------------------------------------------------------
 
 expectedPureCount, expectedAdmCount, expectedW5Count, expectedTotalCount : Nat
-expectedPureCount = 11; expectedAdmCount = 37; expectedW5Count = 16; expectedTotalCount = 64
+expectedPureCount = 11; expectedAdmCount = 40; expectedW5Count = 16; expectedTotalCount = 67
 
 w5Labels : List String
 w5Labels =
@@ -496,6 +496,15 @@ runCompilerNativeWitnesses = do
   rPrec1 <- mkN "r_prec_fg"; rPrec2 <- mkN "r_prec_gf"; rOv1 <- mkN "r_ov_fg"; rOv2 <- mkN "r_ov_gh"
   addPM rCond (piB top tBool (piB erased (eqTm tBool (ap1 flipFn loc0) loc0) (eqTm tBool (ap1 flipFn loc1) loc1))) [x0, x1] [flipFn, boolTy]
   addPM rAbsentEr (piB erased tNat (piB top tBool (eqTm tBool (ap1 flipFn (ap1 flipFn loc0)) loc0))) [x0, x1] [flipFn, boolTy, natTy]
+  absentTy <- mkN "absentTy"
+  addPM absentTy (piB erased tType (piB top tBool (eqTm tBool (ap1 flipFn (ap1 flipFn loc0)) loc0))) [x0, x1] [flipFn, boolTy]
+  emptyFn <- mkN "emptyFn"; emptyLaw <- mkN "emptyLaw"
+  familyFn <- mkN "familyFn"; familyLaw <- mkN "familyLaw"
+  addPM emptyFn (piB top tNat (piB erased tBool tNat)) [x0,x1] [natTy,boolTy]
+  addPM emptyLaw (piB top tNat (piB erased tBool (eqTm tNat (app2 (Ref fc0 Func emptyFn) loc1 loc0) loc1))) [x0,x1] [emptyFn]
+  let cond : {0 vs : Scope} -> Term vs -> Term vs; cond x = app3 (Ref fc0 (TyCon 3) goodCar) tNat x zTm
+  addPM familyFn (piB top tNat (piB erased (cond loc0) tNat)) [x0,x1] [natTy,goodCar]
+  addPM familyLaw (piB top tNat (piB erased (cond loc0) (eqTm tNat (app2 (Ref fc0 Func familyFn) loc1 loc0) loc1))) [x0,x1] [familyFn]
   addPM rBadCar (piB erased tType (piB top loc0 (app3 (Ref fc0 (TyCon 3) badCar) loc1 (app2 (Ref fc0 Func idFn) loc1 loc0) loc0))) [x0, x1] [idFn, badCar]
   addPM rHet (piB top tNat (app4 (Ref fc0 (TyCon 4) hetTyCon) tNat tNat (ap1 fFn loc0) loc0)) [x0] [fFn, natTy]
   addPM rTySpec (piB top tNat (eqTm tNat (app2 (Ref fc0 Func idFn) tNat loc0) loc0)) [x0] [idFn, natTy]
@@ -543,6 +552,7 @@ runCompilerNativeWitnesses = do
   resJ12 <- admitRuleSet [rJoin1, rJoin2]; resJ21 <- admitRuleSet [rJoin2, rJoin1]
   resTriA <- admitRuleSet [rTriIdemA, rTriFFzZ, rJoin2]; resTriB <- admitRuleSet [rJoin2, rTriFFzA, rTriIdemZ]
   resCond <- admitRuleSet [rCond]; resAbs <- admitRuleSet [rAbsentEr]; resBadC <- admitRuleSet [rBadCar]
+  resTy <- admitRuleSet [absentTy]; resEmpty <- admitRuleSet [emptyLaw]; resFamily <- admitRuleSet [familyLaw]
   resHet <- admitRuleSet [rHet]; resSpec <- admitRuleSet [rTySpec]; resLDup <- admitRuleSet [rLinDup]
   resLDrp <- admitRuleSet [rLinDrop]; resADup <- admitRuleSet [rAffDup]; resEsc <- admitRuleSet [rUntrusted]
   resPart <- admitRuleSet [rPartial]; resNCov <- admitRuleSet [rNonCov]; resDiv <- admitRuleSet [rImpureDiv]
@@ -576,7 +586,10 @@ runCompilerNativeWitnesses = do
      , ("W2-pos6 live Defs 65-eq deep joinable overlap + permutation invariance", permSame resDeepJ1 resDeepJ2 3)
      , ("W2-pos7 live Defs 65-eq deep disjointness f(S^63 Z) vs f(S^63 (S y)) admitted", isRightE resDeepDj)
      , ("W2-neg1 P0.1 conditional equality premise rejected", isRejectKind (RjConditionalPremise 1) resCond)
-     , ("W2-neg2 absent erased premise rejected", isRejectKind (RjAbsentPremise 0) resAbs)
+     , ("W2-neg2 unused erased value premise rejected at its binder", isRejectKind (RjConditionalPremise 0) resAbs)
+     , ("W2-neg2a absent erased type parameter rejected", isRejectKind (RjAbsentPremise 0) resTy)
+     , ("W2-neg2b erased empty argument present on LHS", isRejectKind (RjConditionalPremise 1) resEmpty)
+     , ("W2-neg2c erased indexed premise present on LHS", isRejectKind (RjConditionalPremise 1) resFamily)
      , ("W2-neg3 P0.2 forged reflexive carrier rejected", isRejectKind RjInvalidCarrier resBadC)
      , ("W2-neg4 heterogeneous (~=~) carrier rejected", isRejectKind RjInvalidCarrier resHet)
      , ("W2-neg5 type-specialized id {a=Nat} rejected", isRejectKind (RjTypeSpecialized 0) resSpec)
