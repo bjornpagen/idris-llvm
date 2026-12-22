@@ -480,7 +480,7 @@ normalisedIn : (form : NormalForm) -> (ctx : Frozen) -> {vars : Scope} -> (env :
                (t : Term vars) -> Core (Normalised form ctx env t)
 normalisedIn form ctx env _ t
     = do Element v rv <- normalRun {c = ctx.reference} (defsOf ctx) (evaluationOf form) (Fixed (frozenTable ctx)) env t
-         Element u ru <- readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) 0 None env v
+         Element u ru <- readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) 0 None (emptyQuoteBounds 0) env v
          pure (MkNormalised u (RunsTo rv ru))
 
 ------------------------------------------------------------------------------
@@ -678,7 +678,7 @@ record At (bound : Scope) where
   constructor MkAt
   level : Int
   bounds : Bounds bound
-  qb : QuoteBounds level bound
+  qb : QuoteBounds level bounds
   crossed : Crossed bound
 
 -- The walk past one more binder, of a quantity.
@@ -976,7 +976,7 @@ formOf ctx reading root env v = formQuote root (MkAt 0 None (emptyQuoteBounds 0)
 
     covering
     whole : {bound : Scope} -> At bound -> NF vars -> Core (Term (bound ++ vars))
-    whole at v = (.fst) <$> readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) at.level at.bounds env v
+    whole at v = (.fst) <$> readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) at.level at.bounds at.qb env v
 
     -- An argument read as its `RootRead` says: in the form, or in head
     -- form (`ArgumentInHead`).
@@ -1013,7 +1013,7 @@ formOf ctx reading root env v = formQuote root (MkAt 0 None (emptyQuoteBounds 0)
     closureWritten : Int -> Closure vars -> Core (Term vars)
     closureWritten level =
       closureUnder (\cl => do v <- run cl
-                              (.fst) <$> readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) level None env v)
+                              (.fst) <$> readBackRun {c = ctx.reference} (defsOf ctx) (Fixed (frozenTable ctx)) level None (emptyQuoteBounds level) env v)
                    zero
 
     -- A stuck function's argument in an index form (`InFormOnce`), with its

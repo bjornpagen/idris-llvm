@@ -35,6 +35,7 @@ import Data.List.Quantifiers
 import Data.Nat
 import Data.So
 import Data.Vect
+import Decidable.Equality
 
 import Libraries.Data.List.SizeOf
 import Libraries.Data.WithDefault
@@ -283,21 +284,6 @@ public export
 isShared : Closure free -> Bool
 isShared (MkSharedClosure _ _) = True
 isShared _ = False
-
-||| A closure as a read back sees it: a `let`'s shared variable, or not.
-public export
-data SharedClosure : Closure free -> Type where
-  IsShared : (var, val : Closure free) -> SharedClosure (MkSharedClosure var val)
-  NotSharedClosure : (0 _ : isShared a = False) -> SharedClosure a
-
-||| A closure seen as a read back sees it (`SharedClosure`).
-public export
-sharedClosure : (a : Closure free) -> SharedClosure a
-sharedClosure (MkSharedClosure var val) = IsShared var val
-sharedClosure (MkClosure {}) = NotSharedClosure Refl
-sharedClosure (MkNFClosure {}) = NotSharedClosure Refl
-sharedClosure (MkNatClosure {}) = NotSharedClosure Refl
-sharedClosure (MkReadClosure {}) = NotSharedClosure Refl
 
 solvesEveryHole : Asked -> Bool
 solvesEveryHole (AnUnknown _) = True
@@ -1060,90 +1046,104 @@ boundIsVarAt {bound = x :: _} (S _) Z (LTESucc _) = First
 boundIsVarAt {bound = _ :: _} (S hl) (S k) (LTESucc lt) = Later (boundIsVarAt hl k lt)
 boundIsVarAt {bound = []} Z _ lt = absurd lt
 
-0 minusSuccLT : (off, depth : Nat) -> LT off depth -> LT (minus depth (S off)) depth
-minusSuccLT Z (S d) _ = rewrite minusZeroRight d in reflexive
-minusSuccLT (S o) (S d) (LTESucc lt) = lteSuccRight (minusSuccLT o d lt)
-minusSuccLT _ Z lt = absurd lt
-
 0 soLT : {a, b : Nat} -> So (a < b) -> LT a b
 soLT {a = Z} {b = S _} Oh = LTESucc LTEZero
 soLT {a = S j} {b = S k} so = LTESucc (soLT {a = j} {b = k} so)
 soLT {a = Z} {b = Z} Oh impossible
 soLT {a = S _} {b = Z} Oh impossible
 
-||| How the binders crossed by a read-back are held:
-||| - `QLevels base depth hl`: binders were added sequentially as
-|||   `levelName base .. levelName (base + depth - 1)`, resolving both
-|||   `headLocalQB` and `headRefQB` in O(1) arithmetic with zero `Bounds` walk.
-||| - `QGeneral depth hl bs`: arbitrary external `Bounds`, still resolving
-|||   `headLocalQB` in O(1) and falling back to `headRef bs` for bound refs.
+||| Erased proof that `bs` binds `depth` consecutive `levelName`s ending at `next - 1`.
 public export
-data QuoteBounds : (nextLevel : Int) -> Scope -> Type where
-  QLevels : (base : Int) -> (depth : Nat) -> (0 _ : HasLength depth bound) ->
-            QuoteBounds nextLevel bound
-  QGeneral : (depth : Nat) -> (0 _ : HasLength depth bound) ->
-             Bounds bound -> QuoteBounds nextLevel bound
+data SeqBounds : (next : Int) -> (depth : Nat) -> {0 bound : Scope} -> Bounds bound -> Type where
+  SeqNone : SeqBounds next Z None
+  SeqAdd  : SeqBounds lvl d rest -> SeqBounds (lvl + 1) (S d) (Add x (levelName lvl) rest)
 
-||| Empty `QuoteBounds` starting at `base`.
-public export
-emptyQuoteBounds : (base : Int) -> QuoteBounds base Scope.empty
-emptyQuoteBounds base = QLevels base Z Z
+0 seqLength : {0 bound : Scope} -> {0 bs : Bounds bound} -> SeqBounds next depth bs -> HasLength depth bound
+seqLength SeqNone = Z
+seqLength (SeqAdd rest) = S (seqLength rest)
 
-||| Advance `QuoteBounds` across one more binder at `level`.
-public export
-pushBound : (x : Name) -> (level : Int) -> QuoteBounds level bound ->
-            QuoteBounds (level + 1) (x :: bound)
-pushBound _ _ (QLevels base depth hl) = QLevels base (S depth) (S hl)
+||| Sealed binder lookup for a read-back at `next` over the exact erased `bs : Bounds bound`.
+export
+data QuoteBounds : (next : Int) -> {0 bound : Scope} -> (0 bs : Bounds bound) -> Type where
+  QLevels  : (next : Int) -> (depth : Nat) -> (0 _ : SeqBounds next depth bs) -> QuoteBounds next bs
+  QGeneral : (depth : Nat) -> (0 _ : HasLength depth bound) -> (bs : Bounds bound) -> QuoteBounds next bs
+
+export
+emptyQuoteBounds : (base : Int) -> QuoteBounds base None
+emptyQuoteBounds base = QLevels base Z SeqNone
+export
+pushBound : (x : Name) -> (level : Int) -> {0 bound : Scope} -> {0 bs : Bounds bound} ->
+            QuoteBounds level bs -> QuoteBounds (level + 1) (Add x (levelName level) bs)
+pushBound x level (QLevels _ depth seq) = QLevels (level + 1) (S depth) (SeqAdd seq)
 pushBound x level (QGeneral depth hl bs) = QGeneral (S depth) (S hl) (Add x (levelName level) bs)
 
-||| Parse an external `Bounds bound` at `level` into `QuoteBounds` once at the
-||| boundary: empty `None` is immediately `QLevels level Z Z`, and sequential
-||| `levelName (level - 1) .. levelName base` becomes `QLevels base depth hl`.
-public export
-parseBounds : (level : Int) -> (bounds : Bounds bound) -> QuoteBounds level bound
-parseBounds level None = QLevels level Z Z
-parseBounds level bs = case checkLevels level bs of
-  Just (base, MkSizeOf depth hl) => QLevels base depth hl
-  Nothing => let MkSizeOf depth hl = Bounds.sizeOf bs in QGeneral depth hl bs
-  where
-    checkLevels : Int -> Bounds b -> Maybe (Int, SizeOf b)
-    checkLevels cur None = Just (cur, zero)
-    checkLevels cur (Add _ nm rest) =
-      let prev = cur - 1 in
-      if nm == levelName prev
-         then do (base, sz) <- checkLevels prev rest
-                 pure (base, suc sz)
-         else Nothing
+data SeqParse : (cur : Int) -> {0 b : Scope} -> (0 bs : Bounds b) -> Type where
+  IsSeq  : (depth : Nat) -> (0 _ : SeqBounds cur depth bs) -> SeqParse cur bs
+  NotSeq : (depth : Nat) -> (0 _ : HasLength depth b) -> SeqParse cur {b} bs
 
-||| A free variable read back under `QuoteBounds` in O(1).
-public export
-headLocalQB : QuoteBounds level bound -> FC -> Maybe Bool ->
-              {idx : Nat} -> (0 _ : IsVar nm idx free) ->
+||| Parse an external `Bounds bound` at `level` into a sealed `QuoteBounds` once at the boundary.
+export
+parseBounds : (level : Int) -> {0 bound : Scope} -> (bounds : Bounds bound) -> QuoteBounds level bounds
+parseBounds level None = QLevels level Z SeqNone
+parseBounds level bs = case parseSeq level bs of
+  IsSeq depth seq => QLevels level depth seq
+  NotSeq depth hl => QGeneral depth hl bs
+  where
+    notSeq : {0 x, n : Name} -> {0 b : Scope} -> {0 cur : Int} -> (rest : Bounds b) -> SeqParse cur (Add x n rest)
+    notSeq rest = let MkSizeOf d hl = Bounds.sizeOf rest in NotSeq (S d) (S hl)
+    parseSeq : (cur : Int) -> {0 b : Scope} -> (bs : Bounds b) -> SeqParse cur bs
+    parseSeq cur None = IsSeq Z SeqNone
+    parseSeq cur (Add x (MN ident i) rest) =
+      let prev = cur - 1 in
+      case decEq i prev of
+        Yes iEq => case decEq ident levelIdent of
+          Yes idEq => case decEq (prev + 1) cur of
+            Yes stepEq => case parseSeq prev rest of
+              IsSeq d seq => IsSeq (S d) (rewrite sym stepEq in rewrite iEq in rewrite idEq in SeqAdd seq)
+              NotSeq d hl => NotSeq (S d) (S hl)
+            No _ => notSeq rest
+          No _ => notSeq rest
+        No _ => notSeq rest
+    parseSeq cur (Add _ _ rest) = notSeq rest
+
+export
+headLocalQB : {0 next : Int} -> {0 bound, free : Scope} -> {0 bs : Bounds bound} ->
+              QuoteBounds next bs -> FC -> Maybe Bool -> {idx : Nat} -> (0 _ : IsVar nm idx free) ->
               Term (bound ++ free)
-headLocalQB (QLevels _ depth hl) fc mrig p = headLocalAt depth hl fc mrig p
+headLocalQB (QLevels _ depth seq) fc mrig p = headLocalAt depth (seqLength seq) fc mrig p
 headLocalQB (QGeneral depth hl _) fc mrig p = headLocalAt depth hl fc mrig p
 
-||| A reference read back under `QuoteBounds` in O(1) for sequential level
-||| binders (`QLevels`): checks `ident == levelIdent` (never colliding with
-||| `Kconv`/`Kx`/`Ktmp`) and computes De Bruijn index `minus depth (S off)`
-||| directly with an erased `IsVar` witness.
-public export
-headRefQB : {0 free : Scope} -> QuoteBounds level bound -> FC -> NameType -> Name ->
-            Term (bound ++ free)
+0 hasLengthDet : {0 ys : List a} -> {0 m, n : Nat} -> (h1 : HasLength m ys) -> (h2 : HasLength n ys) ->
+                 (the (k : Nat ** HasLength k ys) (m ** h1)) = (n ** h2)
+hasLengthDet Z Z = Refl
+hasLengthDet {ys = x :: xs} (S h1) (S h2) = cong (\(k ** h) => the (j : Nat ** HasLength j (x :: xs)) (S k ** HasLength.S h)) (hasLengthDet h1 h2)
+export
+0 headLocalQBEq : {0 next : Int} -> {0 bound, free : Scope} -> {0 bs : Bounds bound} -> {0 nm : Name} ->
+                  (qb : QuoteBounds next bs) -> (fc : FC) -> (mrig : Maybe Bool) ->
+                  {idx : Nat} -> (0 p : IsVar nm idx free) -> headLocalQB qb fc mrig p = headLocal bound fc mrig p
+headLocalQBEq {bound} (QLevels _ _ seq) fc mrig p = cong (\(k ** h) => headLocalAt k h fc mrig p) (hasLengthDet (seqLength seq) (hasLength bound))
+headLocalQBEq {bound} (QGeneral _ hl _) fc mrig p = cong (\(k ** h) => headLocalAt k h fc mrig p) (hasLengthDet hl (hasLength bound))
+
+||| A reference read back under `QuoteBounds` in O(1) for sequential level binders (`QLevels`).
+export
+headRefQB : {0 next : Int} -> {0 bound, free : Scope} -> {0 bs : Bounds bound} ->
+            QuoteBounds next bs -> FC -> NameType -> Name -> Term (bound ++ free)
 headRefQB (QLevels _ Z _) fc nt n = Ref fc nt n
-headRefQB (QLevels base depth hl) fc Bound n@(MN ident lvl) =
-  if ident == levelIdent && lvl >= base
-     then let off : Nat = cast (lvl - base) in
-          case choose (off < depth) of
-            Left lt =>
-              if base + cast off == lvl
-                 then Local fc Nothing (minus depth (S off))
-                        (boundIsVarAt hl (minus depth (S off)) (minusSuccLT off depth (soLT lt)))
-                 else Ref fc Bound n
+headRefQB (QLevels next depth seq) fc Bound n@(MN ident lvl) =
+  if ident == levelIdent
+     then let idx : Nat = cast (cast {from = Int, to = Bits64} ((next - 1) - lvl)) in
+          case choose (idx < depth) of
+            Left lt => Local fc Nothing idx (boundIsVarAt (seqLength seq) idx (soLT lt))
             Right _ => Ref fc Bound n
      else Ref fc Bound n
 headRefQB (QLevels _ _ _) fc nt n = Ref fc nt n
 headRefQB (QGeneral _ _ bs) fc nt n = headRef bs fc nt n
+
+export
+0 headRefQBNil : {0 next : Int} -> {0 free : Scope} -> (qb : QuoteBounds next None) -> (fc : FC) ->
+                 (nt : NameType) -> (n : Name) -> headRefQB {free} qb fc nt n = Ref fc nt n
+headRefQBNil (QLevels _ Z SeqNone) fc nt n = Refl
+headRefQBNil (QGeneral Z Z None) fc nt n = Refl
 
 ||| Whether a head is a reference.
 public export
@@ -2139,9 +2139,8 @@ mutual
   public export
   data HeadReadsBack : Source -> Defs -> (mode : ReadMode) -> (level : Int) -> {0 bound, free : Scope} ->
                        Bounds bound -> Env Term free -> FC -> NHead free -> Term (bound ++ free) -> Type where
-    HLocal : {0 qb : QuoteBounds level bound} ->
-             HeadReadsBack src defs mode level bounds env fc (NLocal mrig idx p) (headLocalQB qb fc mrig p)
-    HRef : {0 qb : QuoteBounds level bound} ->
+    HLocal : HeadReadsBack src defs mode level bounds env fc (NLocal mrig idx p) (headLocal bound fc mrig p)
+    HRef : {0 qb : QuoteBounds level bounds} ->
            HeadReadsBack src defs mode level bounds env fc (NRef k n) (headRefQB qb fc (nameTypeOf k) n)
     HMeta : ArgsReadBack src defs mode level bounds env args args' ->
             HeadReadsBack src defs mode level bounds env fc (NMeta n i args) (Meta fc n i args')
