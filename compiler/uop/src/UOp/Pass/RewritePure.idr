@@ -68,6 +68,7 @@ readyValuesST nodes args cap scheduled roots = do
       AluFDiv => False; AluRecip => False; AluFPow => False; AluSqrt => False
       AluSin => False; AluCos => False; AluTan => False; AluASin => False
       AluACos => False; AluATan => False; AluExp => False; AluLog => False
+      AluExp2 => False; AluLog2 => False; AluRsqrt => False
       _ => True
     scalar _ = False
 
@@ -158,22 +159,17 @@ cseKeyTag (CKConstInt _ _)  = 1
 cseKeyTag (CKConstAtom _ _) = 2
 cseKeyTag (CKOp _ _)        = 3
 
+thenCmp : Ordering -> Lazy Ordering -> Ordering
+thenCmp EQ y = y
+thenCmp r  _ = r
+
 public export
 Ord CseKey where
-  compare (CKConstStr a) (CKConstStr b) = compare a b
-  compare (CKConstInt t1 v1) (CKConstInt t2 v2) =
-    case compare t1 t2 of
-      EQ => compare v1 v2
-      r  => r
-  compare (CKConstAtom s1 c1) (CKConstAtom s2 c2) =
-    case compare s1 s2 of
-      EQ => compare c1 c2
-      r  => r
-  compare (CKOp o1 ss1) (CKOp o2 ss2) =
-    case compare o1 o2 of
-      EQ => compare ss1 ss2
-      r  => r
-  compare a b = compare (cseKeyTag a) (cseKeyTag b)
+  compare (CKConstStr a)      (CKConstStr b)      = compare a b
+  compare (CKConstInt t1 v1)  (CKConstInt t2 v2)  = thenCmp (compare t1 t2) (compare v1 v2)
+  compare (CKConstAtom s1 c1) (CKConstAtom s2 c2) = thenCmp (compare s1 s2) (compare c1 c2)
+  compare (CKOp o1 ss1)       (CKOp o2 ss2)       = thenCmp (compare o1 o2) (compare ss1 ss2)
+  compare a                   b                   = compare (cseKeyTag a) (cseKeyTag b)
 
 public export
 cseKeyOf : Instruction -> List UOpId -> CseKey
@@ -219,11 +215,7 @@ pushScopeLayer : RegionId -> Bool -> ScopeStack -> ScopeStack
 pushScopeLayer rid iso sc = MkScopeLayer rid iso EmptyMap EmptyMap EmptyMap :: sc
 
 insertBucket : CseKey -> UOpNode -> OptMap CseKey (List UOpNode) -> OptMap CseKey (List UOpNode)
-insertBucket k e m =
-  let prev = case lookupOptMap k m of
-               Just es => es
-               Nothing => []
-  in insertOptMap k (e :: prev) m
+insertBucket k e m = insertOptMap k (e :: maybe [] id (lookupOptMap k m)) m
 
 public export
 insertCseLayer : UOpNode -> ScopeLayer -> ScopeLayer
@@ -312,28 +304,32 @@ public export
 utf8ByteLength : String -> Nat
 utf8ByteLength s = foldl (\acc, c => acc + utf8ScalarBytes c) 0 (unpack s)
 
+ordToI32 : Ordering -> ConstVal
+ordToI32 LT = canonicalBits W32 Signed (-1)
+ordToI32 EQ = canonicalBits W32 Signed 0
+ordToI32 GT = canonicalBits W32 Signed 1
+
 ||| Constant folding of pure operations with a known builtin identity.
+||| Enforces the builtin's exact ABI operand and result types at the boundary.
 public export
 foldBuiltinExtCallWithTy : BuiltinSym -> Ty -> List ConstVal -> Maybe ConstVal
-foldBuiltinExtCallWithTy SymNatFromBig _ [CBig n] = Just (CBig (if n < 0 then 0 else n))
-foldBuiltinExtCallWithTy SymBigAdd _ [CBig a, CBig b] = Just (CBig (a + b))
-foldBuiltinExtCallWithTy SymBigSub _ [CBig a, CBig b] = Just (CBig (a - b))
-foldBuiltinExtCallWithTy SymBigMul _ [CBig a, CBig b] = Just (CBig (a * b))
-foldBuiltinExtCallWithTy SymBigNeg _ [CBig a] = Just (CBig (negate a))
-foldBuiltinExtCallWithTy SymBigPred _ [CBig a] = Just (CBig (if a > 0 then a - 1 else 0))
-foldBuiltinExtCallWithTy SymBigCmp _ [CBig a, CBig b] =
-  let r : Integer = if a < b then -1 else if a > b then 1 else 0
-  in Just (canonicalBits W32 Signed r)
-foldBuiltinExtCallWithTy SymBigFromIntS _ [CBits w _ a] = Just (CBig (toSigned w a))
-foldBuiltinExtCallWithTy SymBigFromIntU _ [CBits w _ a] = Just (CBig (maskBits w a))
-foldBuiltinExtCallWithTy SymBigToInt (TInt w s) [CBig a] = Just (canonicalBits w s a)
-foldBuiltinExtCallWithTy SymStrLength _ [CStr s] = Just (canonicalBits W64 Signed (cast (length s)))
-foldBuiltinExtCallWithTy SymStrBytesLength _ [CStr s] = Just (canonicalBits W64 Signed (cast (utf8ByteLength s)))
-foldBuiltinExtCallWithTy SymStrScalarBytes _ [CChar c] = Just (canonicalBits W64 Signed (cast (utf8ScalarBytes c)))
-foldBuiltinExtCallWithTy SymStrCmp _ [CStr a, CStr b] =
-  let r : Integer = if a < b then -1 else if a > b then 1 else 0
-  in Just (canonicalBits W32 Signed r)
-foldBuiltinExtCallWithTy _ _ _ = Nothing
+foldBuiltinExtCallWithTy bs ty args =
+  if ty /= (builtinExtSym bs).ret then Nothing else case (bs, args) of
+    (SymNatFromBig,     [CBig n])               => Just (CBig (if n < 0 then 0 else n))
+    (SymBigAdd,         [CBig a, CBig b])       => Just (CBig (a + b))
+    (SymBigSub,         [CBig a, CBig b])       => Just (CBig (a - b))
+    (SymBigMul,         [CBig a, CBig b])       => Just (CBig (a * b))
+    (SymBigNeg,         [CBig a])               => Just (CBig (negate a))
+    (SymBigPred,        [CBig a])               => Just (CBig (if a > 0 then a - 1 else 0))
+    (SymBigCmp,         [CBig a, CBig b])       => Just (ordToI32 (compare a b))
+    (SymBigFromIntS,    [CBits W64 Signed a])   => Just (CBig (toSigned W64 a))
+    (SymBigFromIntU,    [CBits W64 Unsigned a]) => Just (CBig (maskBits W64 a))
+    (SymBigToInt,       [CBig a])               => Just (canonicalBits W64 Signed a)
+    (SymStrLength,      [CStr s])               => Just (canonicalBits W64 Signed (cast (length s)))
+    (SymStrBytesLength, [CStr s])               => Just (canonicalBits W64 Signed (cast (utf8ByteLength s)))
+    (SymStrScalarBytes, [CChar c])              => Just (canonicalBits W64 Signed (cast (utf8ScalarBytes c)))
+    (SymStrCmp,         [CStr a, CStr b])       => Just (ordToI32 (compare a b))
+    _                                           => Nothing
 
 -- Pure algebraic simplification (closed outcome ADT replaces in-place mutation + Maybe)
 
@@ -348,57 +344,39 @@ data SimplifyOutcome : Type where
                     {auto 0 contextual : intrinsicResult ins = Nothing} -> SimplifyOutcome
   SimpRecipe : PeepExpr -> SimplifyOutcome
 
-countInitBefore : Bits64 -> Nat -> Nat -> Nat
-countInitBefore _ _ Z = 0
-countInitBefore mask idx (S rem) =
-  let bit : Bits64 = cast (pow2 idx)
-      here : Nat = if (mask .&. bit) == 0 then 1 else 0
-  in here + countInitBefore mask (S idx) rem
-  where
-    pow2 : Nat -> Integer
-    pow2 Z     = 1
-    pow2 (S k) = 2 * pow2 k
+-- Walk the TRMC hole mask and packed initialized-field list in lockstep so
+-- masked-out hole slots can never be misindexed or folded as initialized.
+lookupInitField : Bits64 -> Nat -> List UOpId -> Maybe UOpId
+lookupInitField 0    idx   fs        = listNth idx fs
+lookupInitField _    _     []        = Nothing
+lookupInitField mask Z     (f :: _)  = if (mask .&. 1) == 0 then Just f else Nothing
+lookupInitField mask (S k) (f :: fs) =
+  lookupInitField (shiftR mask 1) k (if (mask .&. 1) == 0 then fs else f :: fs)
 
-bitIsZero : Bits64 -> Nat -> Bool
-bitIsZero mask idx = idx >= 64 || (mask .&. cast (pow2 idx)) == 0
-  where
-    pow2 : Nat -> Integer
-    pow2 Z     = 1
-    pow2 (S k) = 2 * pow2 k
+-- Ordering comparisons fix signedness independently of the `Where` result type;
+-- `AluMin`/`AluMax` take signedness from `nd.ty`, so the two must agree.
+ordCmpSign : AluOp -> Maybe Signedness
+ordCmpSign AluSLt = Just Signed
+ordCmpSign AluSLe = Just Signed
+ordCmpSign AluULt = Just Unsigned
+ordCmpSign AluULe = Just Unsigned
+ordCmpSign _      = Nothing
 
-allConsts : (UOpId -> Maybe ConstVal) -> List UOpId -> Maybe (List ConstVal)
-allConsts _ [] = Just []
-allConsts getC (u :: us) =
-  case (getC u, allConsts getC us) of
-    (Just c, Just cs) => Just (c :: cs)
-    _ => Nothing
+constBits : Width -> Signedness -> Maybe ConstVal -> Maybe Integer
+constBits w s (Just (CBits cw cs raw)) =
+  if cw == w && cs == s then Just (maskBits w raw) else Nothing
+constBits _ _ _ = Nothing
 
-isBitsZero : Maybe ConstVal -> Bool
-isBitsZero (Just (CBits w _ raw)) = maskBits w raw == 0
-isBitsZero _                      = False
-
-isBitsOne : Maybe ConstVal -> Bool
-isBitsOne (Just (CBits w _ raw)) = maskBits w raw == 1
-isBitsOne _                      = False
-
-isBitsAllOnes : Maybe ConstVal -> Bool
-isBitsAllOnes (Just (CBits w _ raw)) = maskBits w raw == widthMod w - 1
-isBitsAllOnes _                      = False
-
-mkZeroConst : Ty -> SimplifyOutcome
-mkZeroConst (TInt w s) = SimpConst (CBits w s 0)
-mkZeroConst _          = SimpNone
-
-||| A widening preserves all source bits. The caller checks the resolved
-||| source has the exact result type, including signedness.
+||| A widening preserves all source bits when the intermediate width strictly
+||| exceeds the truncated target. The caller checks exact result-type equality.
 public export
 integerRoundTrip : CastOp -> Ty -> UOpNode -> Maybe UOpId
-integerRoundTrip CastTrunc (TInt _ _) inner =
+integerRoundTrip CastTrunc (TInt wDst _) inner =
   case (inner.ty, inner.instr, inner.src) of
-    (TInt _ _, InstCast CastSExt, [x]) => Just x
-    (TInt _ _, InstCast CastZExt, [x]) => Just x
+    (TInt wMid _, InstCast CastSExt, [x]) => if widthBits wDst < widthBits wMid then Just x else Nothing
+    (TInt wMid _, InstCast CastZExt, [x]) => if widthBits wDst < widthBits wMid then Just x else Nothing
     _                                     => Nothing
-integerRoundTrip CastBitcast dst inner =
+integerRoundTrip CastBitcast _ inner =
   case (inner.instr, inner.src) of
     (InstCast CastBitcast, [x]) => Just x
     _                           => Nothing
@@ -413,168 +391,180 @@ integerRoundTrip _ _ _ = Nothing
 public export
 trySimplifyPureWith : (UOpId -> Maybe Ty) -> (UOpId -> Maybe UOpNode) -> (UOpId -> UOpId) -> ScopeStack -> UOpNode -> SimplifyOutcome
 trySimplifyPureWith getTy getNd resolve sc nd =
-  let getC : UOpId -> Maybe ConstVal
-      getC u = case getNd (resolve u) of
-                 Just cn => case cn.instr of InstConst cv => Just cv; _ => Nothing
-                 Nothing => Nothing
-      isUnaryAlu : UOpId -> AluOp -> Maybe UOpId
-      isUnaryAlu u target =
-        case getNd u of
-          Just un =>
-            case (un.instr, un.src) of
-              (InstAlu a, [inner]) => if a == target then Just (resolve inner) else Nothing
-              _ => Nothing
-          Nothing => Nothing
-  in case (nd.instr, nd.src) of
-    (InstAlu aop, srcs) =>
-      case allConsts getC srcs of
-        Just cvals@(_ :: _) =>
-          case evalAluConst aop cvals of
-            Just cv => SimpConst cv
-            Nothing => tryAluAlgebra getC isUnaryAlu aop srcs
-        _ => tryAluAlgebra getC isUnaryAlu aop srcs
+  case (nd.instr, nd.src) of
+    (InstAlu aop, [s0]) =>
+      case getNd (resolve s0) of
+        Nothing    => SimpNone
+        Just inner => case inner.instr of
+          InstConst c0 => foldAlu aop [c0]
+          _            => tryUnaryAlu aop inner
+    (InstAlu aop, [x, y]) =>
+      let cx = getC x; cy = getC y
+      in case (cx, cy) of
+        (Just vx, Just vy) => case foldAlu aop [vx, vy] of
+          SimpNone => tryBinAlu aop x y cx cy
+          hit      => hit
+        _ => tryBinAlu aop x y cx cy
+    (InstAlu aop, [a, b, c]) =>
+      case (getC a, getC b, getC c) of
+        (Just va, Just vb, Just vc) => foldAlu aop [va, vb, vc]
+        _                           => SimpNone
     (InstCast cop, [s0]) =>
-      let sameTy = getTy s0 == Just nd.ty
-      in if sameTy && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
-           then SimpAlias s0
-         else case getNd s0 >>= integerRoundTrip cop nd.ty of
-           Just xRaw =>
-             let x = resolve xRaw in case getTy x of
-               Just ty =>
-                 if ty == nd.ty then SimpAlias x
-                 else case (cop, ty, nd.ty) of
-                   (CastNumNarrow, TInt w1 Unsigned, TInt w2 _) =>
-                     if widthBits w1 < widthBits w2
-                       then SimpRewriteNode (InstCast CastZExt) [x]
-                     else if w1 == w2
-                       then SimpRewriteNode (InstCast CastBitcast) [x]
-                     else foldCastConst getC cop s0
-                   _ => foldCastConst getC cop s0
-               _ => foldCastConst getC cop s0
-           _ => foldCastConst getC cop s0
+      if getTy s0 == Just nd.ty && (cop == CastBitcast || cop == CastSExt || cop == CastZExt || cop == CastTrunc)
+        then SimpAlias s0
+        else case getNd (resolve s0) of
+          Nothing    => SimpNone
+          Just inner => case tryRoundTrip cop inner of
+            SimpNone => case inner.instr of
+              InstConst cv => maybe SimpNone SimpConst (evalCastConst cop nd.ty cv)
+              _            => SimpNone
+            hit => hit
     (InstWhere, [c, t, f]) =>
-      case getC c of
-        Just (CBool True)  => SimpAlias t
-        Just (CBool False) => SimpAlias f
-        _ =>
-          if t == f then SimpAlias t
-          else case (getC t, getC f) of
-            (Just (CBool True),  Just (CBool False)) => SimpAlias c
-            (Just (CBool False), Just (CBool True))  => SimpRewriteNode (InstAlu AluNot) [c]
-            _ =>
-              let tryMinMax : SimplifyOutcome
-                  tryMinMax =
-                    case (nd.ty, getNd c) of
-                      (TInt _ _, Just cnd) =>
-                        case (cnd.instr, cnd.src) of
-                          (InstAlu cmp, [xRaw, yRaw]) =>
-                            let isOrdCmp = cmp == AluSLt || cmp == AluSLe || cmp == AluULt || cmp == AluULe
-                                x = resolve xRaw
-                                y = resolve yRaw
-                            in if isOrdCmp then
-                                 if x == t && y == f then SimpRewriteNode (InstAlu AluMin) [x, y]
-                                 else if x == f && y == t then SimpRewriteNode (InstAlu AluMax) [x, y]
-                                 else SimpNone
-                               else SimpNone
-                          _ => SimpNone
-                      _ => SimpNone
-              in case tryMinMax of
-                   SimpNone =>
-                     case isUnaryAlu c AluNot of
-                       Just cInner => SimpRewriteNode InstWhere [cInner, f, t]
-                       Nothing     => SimpNone
-                   hit => hit
+      let mc = getNd (resolve c)
+      in case mc of
+        Just cn => case cn.instr of
+          InstConst (CBool True)  => SimpAlias t
+          InstConst (CBool False) => SimpAlias f
+          _                       => simplifyWhere mc c t f
+        Nothing => simplifyWhere Nothing c t f
     (InstField sid cid fidx, [cell]) =>
       case lookupCon sc cell of
         Just ci =>
-          if ci.sumId == sid && ci.ctorId == cid && bitIsZero ci.holeMask fidx
-            then let pk = countInitBefore ci.holeMask 0 fidx
-                 in case listNth pk ci.fields of
-                      Just fv => SimpAlias (resolve fv)
-                      Nothing => SimpNone
+          if ci.sumId == sid && ci.ctorId == cid
+            then maybe SimpNone (\fv => SimpAlias (resolve fv)) (lookupInitField ci.holeMask fidx ci.fields)
             else SimpNone
         Nothing => SimpNone
     (InstTag, [cell]) =>
       case lookupCon sc cell of
-        Just ci => SimpConst (CBits W32 Unsigned (cast ci.ctorId))
-        Nothing =>
-          case getNd cell of
-            Just cn =>
-              case cn.instr of
-                InstReuse _ cid _     => SimpConst (CBits W32 Unsigned (cast cid))
-                InstConst (CAtom _ cid) => SimpConst (CBits W32 Unsigned (cast cid))
-                _ => SimpNone
-            Nothing => SimpNone
+        Just ci => tagConst ci.ctorId
+        Nothing => case getNd cell of
+          Just cn => case cn.instr of
+            InstReuse _ cid _       => tagConst cid
+            InstConst (CAtom _ cid) => tagConst cid
+            _ => SimpNone
+          Nothing => SimpNone
     _ => SimpNone
   where
-    foldCastConst : (UOpId -> Maybe ConstVal) -> CastOp -> UOpId -> SimplifyOutcome
-    foldCastConst getC cop s0 =
-      case getC s0 of
-        Just cv =>
-          case evalCastConst cop nd.ty cv of
-            Just res => SimpConst res
-            Nothing  => SimpNone
-        Nothing => SimpNone
+    getC : UOpId -> Maybe ConstVal
+    getC u = case getNd (resolve u) of
+      Just cn => case cn.instr of InstConst cv => Just cv; _ => Nothing
+      Nothing => Nothing
 
-    notFloat : UOpId -> Bool
-    notFloat u =
-      case getTy u of
-        Just ty => not (isFloatTy ty)
-        Nothing => False
+    foldAlu : AluOp -> List ConstVal -> SimplifyOutcome
+    foldAlu aop cvals = case evalAluConst aop cvals of
+      Just cv => if constTy cv == nd.ty then SimpConst cv else SimpNone
+      Nothing => SimpNone
 
-    tryAluAlgebra : (UOpId -> Maybe ConstVal) -> (UOpId -> AluOp -> Maybe UOpId) ->
-                    AluOp -> List UOpId -> SimplifyOutcome
-    tryAluAlgebra _ isUnary aop [s0] =
-      if aop == AluNot || aop == AluNeg || aop == AluBitNot then
-        case isUnary s0 aop of
-          Just inner => SimpAlias inner
-          Nothing =>
-            if aop == AluNot then
-              case getNd s0 of
-                Just inner =>
-                  case (inner.instr, inner.src) of
-                    (InstAlu AluEq, [a, b]) => SimpRewriteNode (InstAlu AluNe) [resolve a, resolve b]
-                    (InstAlu AluNe, [a, b]) => SimpRewriteNode (InstAlu AluEq) [resolve a, resolve b]
-                    _ => SimpNone
-                Nothing => SimpNone
-            else SimpNone
-      else SimpNone
-    tryAluAlgebra getC _ aop [x, y] =
-      let cx = getC x
-          cy = getC y
+    tagConst : Nat -> SimplifyOutcome
+    tagConst cid = SimpConst (canonicalBits W32 Unsigned (cast cid))
+
+    isScrut : UOpId -> Bool
+    isScrut u = maybe False isScrutTyBool (getTy u)
+
+    hasIntSign : Signedness -> UOpId -> Bool
+    hasIntSign s u = case getTy u of
+      Just (TInt _ su) => su == s
+      _                => False
+
+    tryRoundTrip : CastOp -> UOpNode -> SimplifyOutcome
+    tryRoundTrip cop inner = case integerRoundTrip cop nd.ty inner of
+      Nothing => SimpNone
+      Just xRaw =>
+        let x = resolve xRaw
+        in case getTy x of
+          Nothing => SimpNone
+          Just ty =>
+            if ty == nd.ty then SimpAlias x
+            else case (cop, ty, nd.ty) of
+              (CastNumNarrow, TInt w1 Unsigned, TInt w2 _) =>
+                if widthBits w1 < widthBits w2 then SimpRewriteNode (InstCast CastZExt) [x]
+                else if w1 == w2 then SimpRewriteNode (InstCast CastBitcast) [x]
+                else SimpNone
+              _ => SimpNone
+
+    simplifyWhere : Maybe UOpNode -> UOpId -> UOpId -> UOpId -> SimplifyOutcome
+    simplifyWhere mc c t f =
+      if t == f then SimpAlias t
+      else case nd.ty of
+        TBool => case (getC t, getC f) of
+          (Just (CBool True),  Just (CBool False)) => SimpAlias c
+          (Just (CBool False), Just (CBool True))  => SimpRewriteNode (InstAlu AluNot) [c]
+          _                                        => tryWhereCond mc t f
+        _ => tryWhereCond mc t f
+      where
+        tryWhereCond : Maybe UOpNode -> UOpId -> UOpId -> SimplifyOutcome
+        tryWhereCond Nothing _ _ = SimpNone
+        tryWhereCond (Just cn) t f = case (nd.ty, cn.instr, cn.src) of
+          (TInt _ s, InstAlu cmp, [xRaw, yRaw]) =>
+            let x = resolve xRaw; y = resolve yRaw
+            in if ordCmpSign cmp == Just s then
+                 if x == t && y == f then SimpRewriteNode (InstAlu AluMin) [x, y]
+                 else if x == f && y == t then SimpRewriteNode (InstAlu AluMax) [x, y]
+                 else SimpNone
+               else SimpNone
+          (_, InstAlu AluNot, [inner]) => SimpRewriteNode InstWhere [resolve inner, f, t]
+          _                            => SimpNone
+
+    tryIntBin : Width -> Signedness -> AluOp -> UOpId -> UOpId -> Maybe ConstVal -> Maybe ConstVal -> SimplifyOutcome
+    tryIntBin w s aop x y cx cy =
+      let bx = constBits w s cx
+          by = constBits w s cy
+          zero = SimpConst (CBits w s 0)
+          ones = Just (widthMod w - 1)
       in case aop of
-        AluAdd => if isBitsZero cy then SimpAlias x else if isBitsZero cx then SimpAlias y else SimpNone
-        AluSub => if isBitsZero cy then SimpAlias x else if x == y then mkZeroConst nd.ty else SimpNone
-        AluMul => if isBitsOne cy then SimpAlias x
-                  else if isBitsOne cx then SimpAlias y
-                  else if isBitsZero cy || isBitsZero cx then mkZeroConst nd.ty
+        AluAdd => if by == Just 0 then SimpAlias x else if bx == Just 0 then SimpAlias y else SimpNone
+        AluSub => if by == Just 0 then SimpAlias x else if x == y then zero else SimpNone
+        AluMul => if by == Just 1 then SimpAlias x
+                  else if bx == Just 1 then SimpAlias y
+                  else if by == Just 0 || bx == Just 0 then zero
                   else SimpNone
-        AluEuclidDiv => if isBitsOne cy then SimpAlias x else SimpNone
-        AluUDiv      => if isBitsOne cy then SimpAlias x else SimpNone
-        AluEuclidMod => if isBitsOne cy then mkZeroConst nd.ty else SimpNone
-        AluURem      => if isBitsOne cy then mkZeroConst nd.ty else SimpNone
-        AluAnd => if x == y || isBitsAllOnes cy then SimpAlias x
-                  else if isBitsAllOnes cx then SimpAlias y
-                  else if isBitsZero cy || isBitsZero cx then mkZeroConst nd.ty
+        AluEuclidDiv => if s == Signed && by == Just 1 then SimpAlias x else SimpNone
+        AluUDiv      => if s == Unsigned && by == Just 1 then SimpAlias x else SimpNone
+        AluEuclidMod => if s == Signed && by == Just 1 then zero else SimpNone
+        AluURem      => if s == Unsigned && by == Just 1 then zero else SimpNone
+        AluAnd => if x == y || by == ones then SimpAlias x
+                  else if bx == ones then SimpAlias y
+                  else if by == Just 0 || bx == Just 0 then zero
                   else SimpNone
-        AluOr  => if x == y || isBitsZero cy || isBitsAllOnes cx then SimpAlias x
-                  else if isBitsZero cx || isBitsAllOnes cy then SimpAlias y
+        AluOr  => if x == y || by == Just 0 || bx == ones then SimpAlias x
+                  else if bx == Just 0 || by == ones then SimpAlias y
                   else SimpNone
-        AluXor => if x == y then mkZeroConst nd.ty
-                  else if isBitsZero cy then SimpAlias x
-                  else if isBitsZero cx then SimpAlias y
+        AluXor => if x == y then zero
+                  else if by == Just 0 then SimpAlias x
+                  else if bx == Just 0 then SimpAlias y
                   else SimpNone
-        AluShlS => if isBitsZero cy then SimpAlias x else SimpNone
-        AluShlU => if isBitsZero cy then SimpAlias x else SimpNone
-        AluShrS => if isBitsZero cy then SimpAlias x else SimpNone
-        AluShrU => if isBitsZero cy then SimpAlias x else SimpNone
-        AluMin => case nd.ty of TInt _ _ => if x == y then SimpAlias x else SimpNone; _ => SimpNone
-        AluMax => case nd.ty of TInt _ _ => if x == y then SimpAlias x else SimpNone; _ => SimpNone
-        AluEq  => if x == y && notFloat x then SimpConst (CBool True) else SimpNone
-        AluSLe => if x == y then SimpConst (CBool True) else SimpNone
-        AluULe => if x == y then SimpConst (CBool True) else SimpNone
-        AluNe  => if x == y && notFloat x then SimpConst (CBool False) else SimpNone
-        AluSLt => if x == y then SimpConst (CBool False) else SimpNone
-        AluULt => if x == y then SimpConst (CBool False) else SimpNone
+        AluShlS => if s == Signed && by == Just 0 then SimpAlias x else SimpNone
+        AluShlU => if s == Unsigned && by == Just 0 then SimpAlias x else SimpNone
+        AluShrS => if s == Signed && by == Just 0 then SimpAlias x else SimpNone
+        AluShrU => if s == Unsigned && by == Just 0 then SimpAlias x else SimpNone
+        AluMin  => if x == y then SimpAlias x else SimpNone
+        AluMax  => if x == y then SimpAlias x else SimpNone
         _ => SimpNone
-    tryAluAlgebra _ _ _ _ = SimpNone
+
+    tryUnaryAlu : AluOp -> UOpNode -> SimplifyOutcome
+    tryUnaryAlu aop inner = case (aop, nd.ty, inner.instr, inner.src) of
+      (AluNot, TBool, InstAlu AluNot, [x]) => SimpAlias (resolve x)
+      (AluNeg, TInt _ _, InstAlu AluNeg, [x]) =>
+        if inner.ty == nd.ty then SimpAlias (resolve x) else SimpNone
+      (AluBitNot, TInt _ _, InstAlu AluBitNot, [x]) =>
+        if inner.ty == nd.ty then SimpAlias (resolve x) else SimpNone
+      (AluNot, TBool, InstAlu AluEq, [a, b]) =>
+        let ra = resolve a; rb = resolve b
+        in if isScrut ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluNe) [ra, rb] else SimpNone
+      (AluNot, TBool, InstAlu AluNe, [a, b]) =>
+        let ra = resolve a; rb = resolve b
+        in if isScrut ra && getTy ra == getTy rb then SimpRewriteNode (InstAlu AluEq) [ra, rb] else SimpNone
+      _ => SimpNone
+
+    tryBinAlu : AluOp -> UOpId -> UOpId -> Maybe ConstVal -> Maybe ConstVal -> SimplifyOutcome
+    tryBinAlu aop x y cx cy = case nd.ty of
+      TInt w s => tryIntBin w s aop x y cx cy
+      TBool => if x /= y then SimpNone else case aop of
+        AluEq  => if isScrut x then SimpConst (CBool True) else SimpNone
+        AluNe  => if isScrut x then SimpConst (CBool False) else SimpNone
+        AluSLe => if hasIntSign Signed x then SimpConst (CBool True) else SimpNone
+        AluSLt => if hasIntSign Signed x then SimpConst (CBool False) else SimpNone
+        AluULe => if hasIntSign Unsigned x then SimpConst (CBool True) else SimpNone
+        AluULt => if hasIntSign Unsigned x then SimpConst (CBool False) else SimpNone
+        _ => SimpNone
+      _ => SimpNone

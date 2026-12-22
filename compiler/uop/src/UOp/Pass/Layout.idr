@@ -789,10 +789,6 @@ indexFields i (x :: xs) = (i, x) :: indexFields (S i) xs
 zeroSlotsIndex _ []        = Refl
 zeroSlotsIndex i (t :: ts) = cong ((i, t) ::) (zeroSlotsIndex (S i) ts)
 
-0 zeroStorage : (i : Nat) -> (fs : List Ty) -> SlotsValid 0 0 (zeroSlots i fs)
-zeroStorage _ []        = SVNil LTEZero
-zeroStorage i (_ :: ts) = SVCons LTEZero (zeroStorage (S i) ts)
-
 0 zeroSlotsScalar : (i : Nat) -> (fs : List Ty) -> SlotsScalarOnly (zeroSlots i fs)
 zeroSlotsScalar _ []        = SSNil
 zeroSlotsScalar i (_ :: ts) = SSCons Refl (zeroSlotsScalar (S i) ts)
@@ -1003,7 +999,8 @@ isHeapDmpPtrWithReprs rm t =
         Nothing => True
     _ => True
 
--- Generalized DMP pointer-first ordering and packing proofs over two-pass `isPtr`
+-- Single-pass indexed 5-bucket layout partition, field-order / permutation
+-- correspondence, and physical packing proofs
 
 public export
 data AllBool : {0 a : Type} -> (p : a -> Bool) -> List a -> Type where
@@ -1017,48 +1014,65 @@ data PredPtrFirst : (p : Ty -> Bool) -> List (Nat, Ty) -> Type where
   PPFPtrCons : {0 p : Ty -> Bool} -> {0 x : (Nat, Ty)} -> {0 xs : List (Nat, Ty)} ->
                (0 ok : p (Builtin.snd x) = True) -> PredPtrFirst p xs -> PredPtrFirst p (x :: xs)
 
+||| Closed 5-way layout bucket: DMP heap pointers precede scalars in descending alignment.
 public export
-predPtrFields : (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
-predPtrFields _ [] = []
-predPtrFields p ((i, t) :: rest) =
-  if p t then (i, t) :: predPtrFields p rest else predPtrFields p rest
+data FieldBucket = BPtr | BScalar Align
 
 public export
-predScalarsWithAlign : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Align -> List (Nat, Ty) -> List (Nat, Ty)
-predScalarsWithAlign _  _ _ [] = []
-predScalarsWithAlign rm p a ((i, t) :: rest) =
-  if not (p t) && (tySizeAlignWithReprs rm t).align == a
-    then (i, t) :: predScalarsWithAlign rm p a rest
-    else predScalarsWithAlign rm p a rest
+Eq FieldBucket where
+  BPtr      == BPtr      = True
+  BScalar a == BScalar b = a == b
+  _         == _         = False
 
 public export
-sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
-sortFieldsWithReprs rm p xs =
-     predPtrFields p xs
-  ++ predScalarsWithAlign rm p A8 xs
-  ++ predScalarsWithAlign rm p A4 xs
-  ++ predScalarsWithAlign rm p A2 xs
-  ++ predScalarsWithAlign rm p A1 xs
+fieldBucket : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Ty -> FieldBucket
+fieldBucket rm p t = if p t then BPtr else BScalar (tySizeAlignWithReprs rm t).align
 
-0 allBoolApp : AllBool q xs -> AllBool q ys -> AllBool q (xs ++ ys)
-allBoolApp ABNil         qy = qy
-allBoolApp (ABCons px r) qy = ABCons px (allBoolApp r qy)
+public export
+fieldKey : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> (Nat, Ty) -> FieldBucket
+fieldKey rm p ft = fieldBucket rm p (Builtin.snd ft)
 
-0 predPtrsSound : (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
-                  AllBool (\ft => p (Builtin.snd ft)) (predPtrFields p xs)
-predPtrsSound _ [] = ABNil
-predPtrsSound p ((_, t) :: rest) with (p t) proof pt
-  _ | True  = ABCons pt (predPtrsSound p rest)
-  _ | False = predPtrsSound p rest
+0 fieldKeyIsPtr : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (ft : (Nat, Ty)) ->
+                  fieldKey rm p ft = BPtr -> p (Builtin.snd ft) = True
+fieldKeyIsPtr rm p (_, t) with (p t)
+  _ | True  = \_ => Refl
+  _ | False = \case Refl impossible
 
-0 predScalarsNotPtr : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (a : Align) -> (xs : List (Nat, Ty)) ->
-                      AllBool (\ft => not (p (Builtin.snd ft))) (predScalarsWithAlign rm p a xs)
-predScalarsNotPtr _ _ _ [] = ABNil
-predScalarsNotPtr rm p a ((_, t) :: rest) with (p t) proof pt
-  _ | True  = predScalarsNotPtr rm p a rest
-  _ | False with ((tySizeAlignWithReprs rm t).align == a)
-    _ | True  = ABCons (rewrite pt in Refl) (predScalarsNotPtr rm p a rest)
-    _ | False = predScalarsNotPtr rm p a rest
+0 fieldKeyNotPtr : {0 al : Align} -> (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (ft : (Nat, Ty)) ->
+                   fieldKey rm p ft = BScalar al -> not (p (Builtin.snd ft)) = True
+fieldKeyNotPtr rm p (_, t) with (p t)
+  _ | True  = \case Refl impossible
+  _ | False = \_ => Refl
+
+||| Inductive single-element insertion witness.
+public export
+data FieldInsert : {0 a : Type} -> a -> List a -> List a -> Type where
+  FInsHere  : FieldInsert x xs (x :: xs)
+  FInsThere : FieldInsert x xs ys -> FieldInsert x (y :: xs) (y :: ys)
+
+||| Inductive permutation correspondence: preserves every field with zero drops or duplicates.
+public export
+data FieldPerm : {0 a : Type} -> List a -> List a -> Type where
+  FPermNil  : FieldPerm [] []
+  FPermCons : FieldInsert x ys zs -> FieldPerm xs ys -> FieldPerm (x :: xs) zs
+
+0 insAppL : (xs : List a) -> FieldInsert y ys zs -> FieldInsert y (xs ++ ys) (xs ++ zs)
+insAppL []        ins = ins
+insAppL (_ :: xs) ins = FInsThere (insAppL xs ins)
+
+0 insertLength : FieldInsert x ys zs -> length zs = S (length ys)
+insertLength FInsHere      = Refl
+insertLength (FInsThere i) = cong S (insertLength i)
+
+public export
+0 fieldPermLength : FieldPerm xs ys -> length ys = length xs
+fieldPermLength FPermNil           = Refl
+fieldPermLength (FPermCons ins pr) = trans (insertLength ins) (cong S (fieldPermLength pr))
+
+0 allBoolInsert : {0 a : Type} -> {0 q : a -> Bool} -> {0 x : a} -> {0 ys, zs : List a} ->
+                  (0 px : q x = True) -> FieldInsert x ys zs -> AllBool q ys -> AllBool q zs
+allBoolInsert px FInsHere      ys             = ABCons px ys
+allBoolInsert px (FInsThere i) (ABCons py ys) = ABCons py (allBoolInsert px i ys)
 
 0 predPtrFirstConcat : AllBool (\ft => p (Builtin.snd ft)) ps ->
                        AllBool (\ft => not (p (Builtin.snd ft))) ss ->
@@ -1066,111 +1080,103 @@ predScalarsNotPtr rm p a ((_, t) :: rest) with (p t) proof pt
 predPtrFirstConcat ABNil           okS = PPFScalars okS
 predPtrFirstConcat (ABCons okP rs) okS = PPFPtrCons okP (predPtrFirstConcat rs okS)
 
+||| Single-pass indexed 5-bucket layout partition carrying erased (`0`) proofs of
+||| exact element-preserving permutation, DMP pointer-first ordering, and exact
+||| per-bucket stability (`ptrs`, `a8s`, `a4s`, `a2s`, `a1s`).
 public export
-0 sortFieldsWithReprsPtrFirst : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
-                                PredPtrFirst p (sortFieldsWithReprs rm p xs)
-sortFieldsWithReprsPtrFirst rm p xs =
-  predPtrFirstConcat (predPtrsSound p xs)
-    (allBoolApp (predScalarsNotPtr rm p A8 xs)
-      (allBoolApp (predScalarsNotPtr rm p A4 xs)
-        (allBoolApp (predScalarsNotPtr rm p A2 xs)
-          (predScalarsNotPtr rm p A1 xs))))
+record FieldBuckets (0 rm : Nat -> Maybe SumRepr) (0 p : Ty -> Bool) (0 xs : List (Nat, Ty)) where
+  constructor MkFieldBuckets
+  ptrs, a8s, a4s, a2s, a1s : List (Nat, Ty)
+  0 fieldPerm    : FieldPerm xs (ptrs ++ a8s ++ a4s ++ a2s ++ a1s)
+  0 ptrAll       : AllBool (\ft => p (Builtin.snd ft)) ptrs
+  0 scalarAll    : AllBool (\ft => not (p (Builtin.snd ft))) (a8s ++ a4s ++ a2s ++ a1s)
+  0 exactFilters : ( ptrs = filter (\ft => fieldKey rm p ft == BPtr) xs
+                   , a8s  = filter (\ft => fieldKey rm p ft == BScalar A8) xs
+                   , a4s  = filter (\ft => fieldKey rm p ft == BScalar A4) xs
+                   , a2s  = filter (\ft => fieldKey rm p ft == BScalar A2) xs
+                   , a1s  = filter (\ft => fieldKey rm p ft == BScalar A1) xs )
 
-0 lenAppLayout : (xs, ys : List a) -> length (xs ++ ys) = length xs + length ys
-lenAppLayout []        _  = Refl
-lenAppLayout (_ :: xs) ys = cong S (lenAppLayout xs ys)
+consBucket : {0 rm : Nat -> Maybe SumRepr} -> {0 p : Ty -> Bool} -> {0 xs : List (Nat, Ty)} ->
+             (ft : (Nat, Ty)) -> (bk : FieldBucket) -> (0 isB : fieldKey rm p ft = bk) ->
+             FieldBuckets rm p xs -> FieldBuckets rm p (ft :: xs)
+consBucket {rm} {p} ft BPtr eq (MkFieldBuckets ps a8 a4 a2 a1 pm bp bs ef) =
+  MkFieldBuckets (ft :: ps) a8 a4 a2 a1 (FPermCons FInsHere pm)
+    (ABCons (fieldKeyIsPtr rm p ft eq) bp) bs
+    (let (ep, e8, e4, e2, e1) = ef in rewrite eq in (cong (ft ::) ep, e8, e4, e2, e1))
+consBucket {rm} {p} ft (BScalar A8) eq (MkFieldBuckets ps a8 a4 a2 a1 pm bp bs ef) =
+  MkFieldBuckets ps (ft :: a8) a4 a2 a1 (FPermCons (insAppL ps FInsHere) pm)
+    bp (ABCons (fieldKeyNotPtr rm p ft eq) bs)
+    (let (ep, e8, e4, e2, e1) = ef in rewrite eq in (ep, cong (ft ::) e8, e4, e2, e1))
+consBucket {rm} {p} ft (BScalar A4) eq (MkFieldBuckets ps a8 a4 a2 a1 pm bp bs ef) =
+  MkFieldBuckets ps a8 (ft :: a4) a2 a1 (FPermCons (insAppL ps (insAppL a8 FInsHere)) pm)
+    bp (allBoolInsert (fieldKeyNotPtr rm p ft eq) (insAppL a8 FInsHere) bs)
+    (let (ep, e8, e4, e2, e1) = ef in rewrite eq in (ep, e8, cong (ft ::) e4, e2, e1))
+consBucket {rm} {p} ft (BScalar A2) eq (MkFieldBuckets ps a8 a4 a2 a1 pm bp bs ef) =
+  MkFieldBuckets ps a8 a4 (ft :: a2) a1 (FPermCons (insAppL ps (insAppL a8 (insAppL a4 FInsHere))) pm)
+    bp (allBoolInsert (fieldKeyNotPtr rm p ft eq) (insAppL a8 (insAppL a4 FInsHere)) bs)
+    (let (ep, e8, e4, e2, e1) = ef in rewrite eq in (ep, e8, e4, cong (ft ::) e2, e1))
+consBucket {rm} {p} ft (BScalar A1) eq (MkFieldBuckets ps a8 a4 a2 a1 pm bp bs ef) =
+  MkFieldBuckets ps a8 a4 a2 (ft :: a1) (FPermCons (insAppL ps (insAppL a8 (insAppL a4 (insAppL a2 FInsHere)))) pm)
+    bp (allBoolInsert (fieldKeyNotPtr rm p ft eq) (insAppL a8 (insAppL a4 (insAppL a2 FInsHere))) bs)
+    (let (ep, e8, e4, e2, e1) = ef in rewrite eq in (ep, e8, e4, e2, cong (ft ::) e1))
 
-0 plusSuccRL : (a, b : Nat) -> a + S b = S (a + b)
-plusSuccRL Z     _ = Refl
-plusSuccRL (S a) b = cong S (plusSuccRL a b)
+public export
+partitionFields : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
+                  FieldBuckets rm p xs
+partitionFields _  _ []        = MkFieldBuckets [] [] [] [] [] FPermNil ABNil ABNil (Refl, Refl, Refl, Refl, Refl)
+partitionFields rm p (x :: xs) = consBucket x (fieldKey rm p x) Refl (partitionFields rm p xs)
 
-0 bucketSumLength :
+public export
+flattenBuckets : {0 rm : Nat -> Maybe SumRepr} -> {0 p : Ty -> Bool} -> {0 xs : List (Nat, Ty)} ->
+                 FieldBuckets rm p xs -> List (Nat, Ty)
+flattenBuckets (MkFieldBuckets ps a8 a4 a2 a1 _ _ _ _) = ps ++ a8 ++ a4 ++ a2 ++ a1
+
+public export
+sortFieldsWithReprs : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> List (Nat, Ty) -> List (Nat, Ty)
+sortFieldsWithReprs rm p xs = flattenBuckets (partitionFields rm p xs)
+
+||| Complete field-order correspondence: element-preserving permutation (`FieldPerm`),
+||| DMP pointer-first ordering (`PredPtrFirst`), and exact stable 5-bucket order
+||| (`BPtr`, `A8`, `A4`, `A2`, `A1`) pinning both cross-bucket alignment and within-bucket stability.
+public export
+record FieldOrderSpec (rm : Nat -> Maybe SumRepr) (p : Ty -> Bool)
+                      (xs, ys : List (Nat, Ty)) where
+  constructor MkFieldOrderSpec
+  0 fieldPerm    : FieldPerm xs ys
+  0 ptrFirst     : PredPtrFirst p ys
+  0 exactBuckets :
+    ys = filter (\ft => fieldKey rm p ft == BPtr) xs
+      ++ filter (\ft => fieldKey rm p ft == BScalar A8) xs
+      ++ filter (\ft => fieldKey rm p ft == BScalar A4) xs
+      ++ filter (\ft => fieldKey rm p ft == BScalar A2) xs
+      ++ filter (\ft => fieldKey rm p ft == BScalar A1) xs
+
+public export
+0 partitionSpec :
+  {0 rm : Nat -> Maybe SumRepr} -> {0 p : Ty -> Bool} -> {0 xs : List (Nat, Ty)} ->
+  (b : FieldBuckets rm p xs) -> FieldOrderSpec rm p xs (flattenBuckets b)
+partitionSpec (MkFieldBuckets _ _ _ _ _ pm bp bs (ep, e8, e4, e2, e1)) =
+  MkFieldOrderSpec pm (predPtrFirstConcat bp bs)
+    (rewrite ep in rewrite e8 in rewrite e4 in rewrite e2 in rewrite e1 in Refl)
+
+public export
+0 sortFieldsWithReprsSpec :
   (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
-  length (predPtrFields p xs)
-    + (length (predScalarsWithAlign rm p A8 xs)
-      + (length (predScalarsWithAlign rm p A4 xs)
-        + (length (predScalarsWithAlign rm p A2 xs)
-          + length (predScalarsWithAlign rm p A1 xs)))) = length xs
-bucketSumLength _  _ [] = Refl
-bucketSumLength rm p ((_, t) :: rest) with (p t)
-  _ | True = cong S (bucketSumLength rm p rest)
-  _ | False with ((tySizeAlignWithReprs rm t).align)
-    _ | A8 =
-      rewrite plusSuccRL (length (predPtrFields p rest))
-                (length (predScalarsWithAlign rm p A8 rest)
-                  + (length (predScalarsWithAlign rm p A4 rest)
-                    + (length (predScalarsWithAlign rm p A2 rest)
-                      + length (predScalarsWithAlign rm p A1 rest)))) in
-      cong S (bucketSumLength rm p rest)
-    _ | A4 =
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A8 rest))
-                (length (predScalarsWithAlign rm p A4 rest)
-                  + (length (predScalarsWithAlign rm p A2 rest)
-                    + length (predScalarsWithAlign rm p A1 rest))) in
-      rewrite plusSuccRL (length (predPtrFields p rest))
-                (length (predScalarsWithAlign rm p A8 rest)
-                  + (length (predScalarsWithAlign rm p A4 rest)
-                    + (length (predScalarsWithAlign rm p A2 rest)
-                      + length (predScalarsWithAlign rm p A1 rest)))) in
-      cong S (bucketSumLength rm p rest)
-    _ | A2 =
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A4 rest))
-                (length (predScalarsWithAlign rm p A2 rest)
-                  + length (predScalarsWithAlign rm p A1 rest)) in
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A8 rest))
-                (length (predScalarsWithAlign rm p A4 rest)
-                  + (length (predScalarsWithAlign rm p A2 rest)
-                    + length (predScalarsWithAlign rm p A1 rest))) in
-      rewrite plusSuccRL (length (predPtrFields p rest))
-                (length (predScalarsWithAlign rm p A8 rest)
-                  + (length (predScalarsWithAlign rm p A4 rest)
-                    + (length (predScalarsWithAlign rm p A2 rest)
-                      + length (predScalarsWithAlign rm p A1 rest)))) in
-      cong S (bucketSumLength rm p rest)
-    _ | A1 =
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A2 rest))
-                (length (predScalarsWithAlign rm p A1 rest)) in
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A4 rest))
-                (length (predScalarsWithAlign rm p A2 rest)
-                  + length (predScalarsWithAlign rm p A1 rest)) in
-      rewrite plusSuccRL (length (predScalarsWithAlign rm p A8 rest))
-                (length (predScalarsWithAlign rm p A4 rest)
-                  + (length (predScalarsWithAlign rm p A2 rest)
-                    + length (predScalarsWithAlign rm p A1 rest))) in
-      rewrite plusSuccRL (length (predPtrFields p rest))
-                (length (predScalarsWithAlign rm p A8 rest)
-                  + (length (predScalarsWithAlign rm p A4 rest)
-                    + (length (predScalarsWithAlign rm p A2 rest)
-                      + length (predScalarsWithAlign rm p A1 rest)))) in
-      cong S (bucketSumLength rm p rest)
+  FieldOrderSpec rm p xs (sortFieldsWithReprs rm p xs)
+sortFieldsWithReprsSpec rm p xs = partitionSpec (partitionFields rm p xs)
 
-||| Universal length-preservation theorem for the real 5-bucket layout sorter.
+public export
+0 sortFieldsWithReprsPtrFirst :
+  (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
+  PredPtrFirst p (sortFieldsWithReprs rm p xs)
+sortFieldsWithReprsPtrFirst rm p xs = (sortFieldsWithReprsSpec rm p xs).ptrFirst
+
+||| Universal length-preservation theorem derived directly from `FieldPerm`.
 public export
 0 sortFieldsWithReprsLength :
   (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (xs : List (Nat, Ty)) ->
   length (sortFieldsWithReprs rm p xs) = length xs
-sortFieldsWithReprsLength rm p xs =
-  rewrite lenAppLayout (predPtrFields p xs)
-            (predScalarsWithAlign rm p A8 xs
-              ++ predScalarsWithAlign rm p A4 xs
-              ++ predScalarsWithAlign rm p A2 xs
-              ++ predScalarsWithAlign rm p A1 xs) in
-  rewrite lenAppLayout (predScalarsWithAlign rm p A8 xs)
-            (predScalarsWithAlign rm p A4 xs
-              ++ predScalarsWithAlign rm p A2 xs
-              ++ predScalarsWithAlign rm p A1 xs) in
-  rewrite lenAppLayout (predScalarsWithAlign rm p A4 xs)
-            (predScalarsWithAlign rm p A2 xs
-              ++ predScalarsWithAlign rm p A1 xs) in
-  rewrite lenAppLayout (predScalarsWithAlign rm p A2 xs)
-            (predScalarsWithAlign rm p A1 xs) in
-  bucketSumLength rm p xs
-
-public export
-packStepWith : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-               (0 alPrf : MultipleOf (alignBytes al) off) -> PackResult -> PackResult
-packStepWith p li off bsz al t alPrf (MkPackResult endOff' maxAl' slots') =
-  MkPackResult endOff' maxAl' (MkFieldSlot li off bsz al (p t) t alPrf :: slots')
+sortFieldsWithReprsLength rm p xs = fieldPermLength (sortFieldsWithReprsSpec rm p xs).fieldPerm
 
 public export
 packFieldsWith : (Nat -> Maybe SumRepr) -> (Ty -> Bool) -> Nat -> Align -> List (Nat, Ty) -> PackResult
@@ -1178,13 +1184,19 @@ packFieldsWith _  _ cur maxAl [] = MkPackResult cur maxAl []
 packFieldsWith rm p cur maxAl ((li, t) :: rest) =
   case tySizeAlignWithReprs rm t of
     MkSizeAlign bsz al =>
-      packStepWith p li (alignUp cur al) bsz al t (alignUpAligned cur al)
-        (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign maxAl al) rest)
+      let slot = MkFieldSlot li (alignUp cur al) bsz al (p t) t (alignUpAligned cur al)
+          r    = packFieldsWith rm p (slot.byteOffset + bsz) (maxAlign maxAl al) rest
+      in MkPackResult r.endOff r.maxAlign (slot :: r.slots)
 
-0 packStepWithLength : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                       (0 prf : MultipleOf (alignBytes al) off) -> (r : PackResult) ->
-                       length (packStepWith p li off bsz al t prf r).slots = S (length r.slots)
-packStepWithLength _ _ _ _ _ _ _ (MkPackResult _ _ _) = Refl
+public export
+0 packFieldsWithSlots :
+  (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
+  (fs : List (Nat, Ty)) ->
+  map (\s => (s.logicalIdx, s.ty)) (packFieldsWith rm p cur ma fs).slots = fs
+packFieldsWithSlots _  _ _   _  [] = Refl
+packFieldsWithSlots rm p cur ma ((li, t) :: rest) with (tySizeAlignWithReprs rm t)
+  _ | MkSizeAlign bsz al =
+    cong ((li, t) ::) (packFieldsWithSlots rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
 
 public export
 0 packFieldsWithLength : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
@@ -1192,49 +1204,24 @@ public export
 packFieldsWithLength _  _ _   _  [] = Refl
 packFieldsWithLength rm p cur ma ((li, t) :: rest) with (tySizeAlignWithReprs rm t)
   _ | MkSizeAlign bsz al =
-    trans (packStepWithLength p li (alignUp cur al) bsz al t (alignUpAligned cur al)
-            (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest))
-          (cong S (packFieldsWithLength rm p (alignUp cur al + bsz) (maxAlign ma al) rest))
-
-0 packStepWithValid : (p : Ty -> Bool) -> (cur, li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                      (0 le : LTE cur off) -> (0 prf : MultipleOf (alignBytes al) off) ->
-                      (r : PackResult) -> SlotsValid (off + bsz) r.endOff r.slots ->
-                      SlotsValid cur (packStepWith p li off bsz al t prf r).endOff
-                                     (packStepWith p li off bsz al t prf r).slots
-packStepWithValid _ _ _ _ _ _ _ le _ (MkPackResult _ _ _) rv = SVCons le rv
+    cong S (packFieldsWithLength rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
 
 0 packFieldsWithValid : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
                         (fs : List (Nat, Ty)) ->
                         SlotsValid cur (packFieldsWith rm p cur ma fs).endOff
                                        (packFieldsWith rm p cur ma fs).slots
-packFieldsWithValid _ _ cur _ [] = SVNil reflexive
+packFieldsWithValid _  _ cur _  [] = SVNil reflexive
 packFieldsWithValid rm p cur ma ((li, t) :: rest) with (tySizeAlignWithReprs rm t)
   _ | MkSizeAlign bsz al =
-    packStepWithValid p cur li (alignUp cur al) bsz al t (alignUpGe cur al) (alignUpAligned cur al)
-      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packFieldsWithValid rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
-
-0 packStepWithScalar : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                       (0 okS : not (p t) = True) -> (0 prf : MultipleOf (alignBytes al) off) ->
-                       (r : PackResult) -> SlotsScalarOnly r.slots ->
-                       SlotsScalarOnly (packStepWith p li off bsz al t prf r).slots
-packStepWithScalar _ _ _ _ _ _ okS _ (MkPackResult _ _ _) rs = SSCons okS rs
-
-0 packStepWithPtr : (p : Ty -> Bool) -> (li, off, bsz : Nat) -> (al : Align) -> (t : Ty) ->
-                    (0 okP : p t = True) -> (0 prf : MultipleOf (alignBytes al) off) ->
-                    (r : PackResult) -> SlotsPtrFirst r.slots ->
-                    SlotsPtrFirst (packStepWith p li off bsz al t prf r).slots
-packStepWithPtr _ _ _ _ _ _ okP _ (MkPackResult _ _ _) rp = SPFPtrCons okP rp
+    SVCons (alignUpGe cur al) (packFieldsWithValid rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
 
 0 packScalarsAllNotPtrWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
                              (fs : List (Nat, Ty)) -> AllBool (\ft => not (p (Builtin.snd ft))) fs ->
                              SlotsScalarOnly (packFieldsWith rm p cur ma fs).slots
-packScalarsAllNotPtrWith _ _ _ _ [] ABNil = SSNil
+packScalarsAllNotPtrWith _  _ _   _  [] ABNil = SSNil
 packScalarsAllNotPtrWith rm p cur ma ((li, t) :: rest) (ABCons okH okR) with (tySizeAlignWithReprs rm t)
   _ | MkSizeAlign bsz al =
-    packStepWithScalar p li (alignUp cur al) bsz al t okH (alignUpAligned cur al)
-      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packScalarsAllNotPtrWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest okR)
+    SSCons okH (packScalarsAllNotPtrWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest okR)
 
 public export
 0 packFieldsWithPtrFirst : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
@@ -1244,9 +1231,17 @@ packFieldsWithPtrFirst rm p cur ma fs (PPFScalars okS) =
   SPFScalars (packScalarsAllNotPtrWith rm p cur ma fs okS)
 packFieldsWithPtrFirst rm p cur ma ((li, t) :: rest) (PPFPtrCons okP pfR) with (tySizeAlignWithReprs rm t)
   _ | MkSizeAlign bsz al =
-    packStepWithPtr p li (alignUp cur al) bsz al t okP (alignUpAligned cur al)
-      (packFieldsWith rm p (alignUp cur al + bsz) (maxAlign ma al) rest)
-      (packFieldsWithPtrFirst rm p (alignUp cur al + bsz) (maxAlign ma al) rest pfR)
+    SPFPtrCons okP (packFieldsWithPtrFirst rm p (alignUp cur al + bsz) (maxAlign ma al) rest pfR)
+
+public export
+0 packSortedFieldsSpec :
+  (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> (cur : Nat) -> (ma : Align) ->
+  (xs : List (Nat, Ty)) ->
+  FieldOrderSpec rm p xs
+    (map (\s => (s.logicalIdx, s.ty)) (packFieldsWith rm p cur ma (sortFieldsWithReprs rm p xs)).slots)
+packSortedFieldsSpec rm p cur ma xs =
+  rewrite packFieldsWithSlots rm p cur ma (sortFieldsWithReprs rm p xs) in
+  sortFieldsWithReprsSpec rm p xs
 
 isZeroWordTy : (Nat -> Bool) -> Ty -> Bool
 isZeroWordTy _ TUnit = True
@@ -1282,29 +1277,21 @@ public export
 classifySum : List (List Ty) -> SumRepr
 classifySum = classifySumWith (const False)
 
-finishCtorWith : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
-                 (ordered : List (Nat, Ty)) -> Nat -> (packed : PackResult) ->
-                 (0 eqP : packed = packFieldsWith rm p 8 A8 ordered) ->
-                 (0 pOrd : PredPtrFirst p ordered) -> CtorLayout
-finishCtorWith rm p cid ordered ptrCnt (MkPackResult endOff' maxAl' slots') eqP pOrd =
-  let 0 rawVal : SlotsValid 8 (packFieldsWith rm p 8 A8 ordered).endOff
-                              (packFieldsWith rm p 8 A8 ordered).slots
-      rawVal = packFieldsWithValid rm p 8 A8 ordered
-      0 valEnd : SlotsValid 8 endOff' slots'
-      valEnd = replace {p = \pr => SlotsValid 8 pr.endOff pr.slots} (sym eqP) rawVal
-      0 pVal : SlotsValid 8 (alignUp endOff' A8) slots'
-      pVal   = slotsValidWeakenEnd valEnd (alignUpGe endOff' A8)
-      0 rawPtr : SlotsPtrFirst (packFieldsWith rm p 8 A8 ordered).slots
-      rawPtr = packFieldsWithPtrFirst rm p 8 A8 ordered pOrd
-      0 pPtr : SlotsPtrFirst slots'
-      pPtr   = replace {p = \pr => SlotsPtrFirst pr.slots} (sym eqP) rawPtr
-  in MkCtorLayout cid (CRPayload (alignUp endOff' A8) maxAl' ptrCnt slots'
-                         {aligned8 = alignUpAligned endOff' A8} {noOverlap = pVal} {ptrFirst = pPtr})
-
-buildCtorOrdered : (rm : Nat -> Maybe SumRepr) -> (p : Ty -> Bool) -> Nat ->
-                   (ordered : List (Nat, Ty)) -> Nat -> (0 pOrd : PredPtrFirst p ordered) -> CtorLayout
-buildCtorOrdered rm p cid ordered ptrCnt pOrd =
-  finishCtorWith rm p cid ordered ptrCnt (packFieldsWith rm p 8 A8 ordered) Refl pOrd
+buildCtorPayload : (Nat -> Maybe SumRepr) -> Nat -> List Ty -> CtorLayout
+buildCtorPayload rm cid fs =
+  let isPtr = isHeapDmpPtrWithReprs rm
+      part  = partitionFields rm isPtr (indexFields 0 fs)
+  in finish (packFieldsWith rm isPtr 8 A8 (flattenBuckets part)) (length part.ptrs)
+       (packFieldsWithValid rm isPtr 8 A8 (flattenBuckets part))
+       (packFieldsWithPtrFirst rm isPtr 8 A8 (flattenBuckets part) (partitionSpec part).ptrFirst)
+  where
+    finish : (pr : PackResult) -> Nat -> (0 _ : SlotsValid 8 pr.endOff pr.slots) -> (0 _ : SlotsPtrFirst pr.slots) -> CtorLayout
+    finish pr nPtrs noOv pf =
+      MkCtorLayout cid
+        (CRPayload (alignUp pr.endOff A8) pr.maxAlign nPtrs pr.slots
+          {aligned8  = alignUpAligned pr.endOff A8}
+          {noOverlap = slotsValidWeakenEnd noOv (alignUpGe pr.endOff A8)}
+          {ptrFirst  = pf})
 
 buildCtorWith : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> SumRepr -> Nat -> List Ty -> CtorLayout
 buildCtorWith _ _ SLZeroWord cid fs = MkCtorLayout cid (CRAtomZero fs)
@@ -1313,30 +1300,15 @@ buildCtorWith _ _ (SLNullPtrOption atomCid _ _ _) cid fs =
   if cid == atomCid then MkCtorLayout cid (CRAtomNiched fs) else MkCtorLayout cid (CRInline fs)
 buildCtorWith _ _ (SLScalarNiche atomCid _ _ _ _ _) cid fs =
   if cid == atomCid then MkCtorLayout cid (CRAtomNiched fs) else MkCtorLayout cid (CRInline fs)
-buildCtorWith _ _ (SLScalarEither _ _ _ _ _ _ _) cid fs = MkCtorLayout cid (CRInline fs)
-buildCtorWith _ _ (SLBitPacked _ _ _) cid fs = MkCtorLayout cid (CRInline fs)
-buildCtorWith _ _ (SLInlineProd _ _) cid fs = MkCtorLayout cid (CRInline fs)
 buildCtorWith _ _ (SLInlineOption atomCid _ _ _) cid fs =
   if cid == atomCid then MkCtorLayout cid (CRAtomNiched fs) else MkCtorLayout cid (CRInline fs)
-buildCtorWith _ _ (SLInlineEither _ _ _ _ _) cid fs = MkCtorLayout cid (CRInline fs)
-buildCtorWith z rm sr@(SLPtrNiche _ _) cid fs =
-  if ctorAllZero z fs then MkCtorLayout cid (CRAtomNiched fs)
-  else let indexed = indexFields 0 fs
-           isPtr   = isHeapDmpPtrWithReprs rm
-       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
-            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+buildCtorWith z rm (SLPtrNiche _ _) cid fs =
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomNiched fs) else buildCtorPayload rm cid fs
 buildCtorWith z rm SLSingle cid fs =
-  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs)
-  else let indexed = indexFields 0 fs
-           isPtr   = isHeapDmpPtrWithReprs rm
-       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
-            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs) else buildCtorPayload rm cid fs
 buildCtorWith z rm SLTagged cid fs =
-  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs)
-  else let indexed = indexFields 0 fs
-           isPtr   = isHeapDmpPtrWithReprs rm
-       in buildCtorOrdered rm isPtr cid (sortFieldsWithReprs rm isPtr indexed)
-            (length (predPtrFields isPtr indexed)) (sortFieldsWithReprsPtrFirst rm isPtr indexed)
+  if ctorAllZero z fs then MkCtorLayout cid (CRAtomHeader fs) else buildCtorPayload rm cid fs
+buildCtorWith _ _ _ cid fs = MkCtorLayout cid (CRInline fs)
 
 0 logicalSlots : (fs : List Ty) ->
                  map (\s => (s.logicalIdx,s.ty)) (ctorFields (buildCtorWith z rm SLZeroWord 0 fs)) =
@@ -1661,14 +1633,12 @@ classifyAllSumsWithNotes noteCfg mod tgt isZero =
     nonZeroSlots isZ fs = filter (not . isZeroWordTy isZ . snd) (indexFields 0 fs)
 
     sortInlineDesc : (Nat -> Maybe SumRepr) -> List (Nat, Ty) -> List (Nat, Ty)
-    sortInlineDesc rm xs =
-      let byAl = \a => filter (\p => (tySizeAlignWithReprs rm (snd p)).align == a) xs
-      in byAl A8 ++ byAl A4 ++ byAl A2 ++ byAl A1
+    sortInlineDesc rm = sortFieldsWithReprs rm (const False)
 
     sortInlineAsc : (Nat -> Maybe SumRepr) -> List (Nat, Ty) -> List (Nat, Ty)
     sortInlineAsc rm xs =
-      let byAl = \a => filter (\p => (tySizeAlignWithReprs rm (snd p)).align == a) xs
-      in byAl A1 ++ byAl A2 ++ byAl A4 ++ byAl A8
+      let MkFieldBuckets _ a8 a4 a2 a1 _ _ _ _ = partitionFields rm (const False) xs
+      in a1 ++ a2 ++ a4 ++ a8
 
     pickCyclicNullPtr : (Nat -> Bool) -> (Nat -> Maybe SumRepr) -> Nat -> SumRepr -> List (List Ty) -> SumRepr
     pickCyclicNullPtr isZ coarseFn sid fallback [fs0, fs1] =
