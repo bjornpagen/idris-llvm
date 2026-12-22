@@ -104,7 +104,7 @@ reserve sources pending@(plan, todo) key = case SM.lookup key plan.cache of
   Just (Just _) => Just pending
   Nothing => do
     let name = "__idris_fold_" ++ show plan.next
-    guard (isNothing (SM.lookup name sources.defs) && privateBoundary sources.scope name)
+    guard (symbolAvailable sources.scope name)
     pure (({next $= S, cache $= SM.insert key (Just name)} plan), key :: todo)
 
 reserved : Plan -> PairKey -> Maybe String
