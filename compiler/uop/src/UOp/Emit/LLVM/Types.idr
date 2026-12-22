@@ -94,10 +94,9 @@ Show LlvmTy where show = showLlvmTy
 public export
 Eq LlvmTy where (==) = eqLlvmTy
 
-public export lVoid, lPtr, lI1, lI8, lI16, lI32, lI64, lF16, lBF16, lF32, lF64, lHeaderTy, lBuilderTy : LlvmTy
-lVoid = LVoid; lPtr = LPtr; lI1 = LInt 1; lI8 = LInt 8; lI16 = LInt 16; lI32 = LInt 32; lI64 = LInt 64
+public export lVoid, lPtr, lI1, lI8, lI32, lI64, lF16, lBF16, lF32, lF64, lBuilderTy : LlvmTy
+lVoid = LVoid; lPtr = LPtr; lI1 = LInt 1; lI8 = LInt 8; lI32 = LInt 32; lI64 = LInt 64
 lF16 = LF16; lBF16 = LBF16; lF32 = LF32; lF64 = LF64
-lHeaderTy  = LStruct False [lI32, lI32]
 lBuilderTy = LStruct False [lPtr, lI64, lI64, lI64]
 
 public export
@@ -284,7 +283,6 @@ llvmGlobalRef s = "@" ++ llvmIdent s
 
 -- 3. Conventions, Extern Declarations & Function Signature Summary
 
-public export data Linkage    = LinkExternal | LinkInternal | LinkPrivate
 public export data HelperVis  = VisInternal | VisHidden
 public export data LlvmMemEff = EffDefault | EffNone | EffReadOnly | EffArgMemRead
 
@@ -322,19 +320,9 @@ record ExternDecl where
   dsoLocal : Bool
   cc       : CallConv
 
-public export
-formatExternDecl : Maybe Nat -> ExternDecl -> String
-formatExternDecl mGrp d =
-  let dso = if d.dsoLocal then "dso_local " else ""
-      ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
-      ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
-      ga  = maybe "" (\g => " #" ++ show g) mGrp
-  in "declare " ++ dso ++ showCC d.cc ++ ra ++ showLlvmTy d.retTy ++ " " ++ llvmGlobalRef d.name ++ "(" ++ ps ++ ")" ++ ga
-
-public export
-formatHiddenExternDecl : Maybe Nat -> ExternDecl -> String
-formatHiddenExternDecl mGrp d =
-  let vis = if d.dsoLocal then "dso_local hidden " else "hidden "
+formatExternDecl : Bool -> Maybe Nat -> ExternDecl -> String
+formatExternDecl hidden mGrp d =
+  let vis = (if d.dsoLocal then "dso_local " else "") ++ (if hidden then "hidden " else "")
       ra  = if d.retAttrs == "" then "" else d.retAttrs ++ " "
       ps  = fastJoinBy ", " (map (\(t, a) => if a == "" then showLlvmTy t else showLlvmTy t ++ " " ++ a) d.params)
       ga  = maybe "" (\g => " #" ++ show g) mGrp
@@ -392,7 +380,7 @@ record STFnBuf (0 s : Type) where
   blocks       : STVec s (STBlock s)
   phis         : STVec s (STPhi s)
   entryAllocas : STVec s String
-  dbgLocRef    : STRef s (Maybe Nat)
+  dbgSuffix    : Maybe String
 
 public export
 forEachVecST : STVec s a -> (a -> ST s ()) -> ST s ()
@@ -417,11 +405,10 @@ newSTFnBuf hdr initDbgLoc = do
   _ <- pushSTVec bs bb0
   ps <- newSTVec 8
   as <- newSTVec 4
-  dl <- newSTRef initDbgLoc
-  pure (MkSTFnBuf hdr nr cb bs ps as dl)
+  pure (MkSTFnBuf hdr nr cb bs ps as (map (\lid => ", !dbg !" ++ show lid) initDbgLoc))
 
-||| Reusable per-function scratch tables allocated once per module and cleared
-||| in O(high-water mark) between top-level functions (zero per-fn table churn).
+||| Reusable per-function lowering scratch tables allocated once per module and
+||| cleared on entry and exit of each function via `withFnCtx`.
 public export
 record FnScratch (0 s : Type) where
   constructor MkFnScratch
@@ -437,8 +424,6 @@ record FnScratch (0 s : Type) where
   bfsChildMap  : STNatMap s (List RegionId)
   views        : STNatMap s StridedView
   bfsQueue     : STVec s RegionId
-  renderLines  : STVec s String
-  renderIncBuf : STVec s String
   bigCmpEqOnly : STNatMap s ()
   bigCmpEqRes  : STNatMap s LlvmVal
 
@@ -456,43 +441,49 @@ newFnScratch = do
   bc <- newSTNatMap 32
   views <- newSTNatMap 0
   bq <- newSTVec 32
-  rl <- newSTVec 64
-  ri <- newSTVec 8
   bce <- newSTNatMap 8
   bcr <- newSTNatMap 8
-  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq rl ri bce bcr)
+  pure (MkFnScratch nm am rm recipes vs vt sd rb rp bc views bq bce bcr)
 
 ||| O(V + E) dead-block pruning via `STWorklist s VisitOnce` + `STBitSet` and
-||| linear single-pass LLVM text rendering via `fastUnlines`.
+||| linear single-pass LLVM text rendering via `fastUnlines`. Render buffers
+||| stay function-scoped so giant functions never pin peak line arrays.
 public export
-renderFnBufST : FnScratch s -> STFnBuf s -> ST s String
-renderFnBufST sc fb = do
+renderFnBufST : STFnBuf s -> ST s String
+renderFnBufST fb = do
   nBlocks <- lenSTVec fb.blocks
-  let outLines = sc.renderLines
-      incBuf   = sc.renderIncBuf
-  clearSTVec outLines
-  _ <- pushSTVec outLines fb.header
-  ifST (nBlocks <= 1)
-    (do mbb <- readSTVec fb.blocks 0
+  outLines <- newSTVec 32
+  let renderBlock : Maybe (STBitSet s) -> BlockId -> ST s ()
+      renderBlock mReach bid = do
+        mbb <- readSTVec fb.blocks bid
         whenJustST mbb (\bb => do
-          _ <- pushSTVec outLines (bb.label ++ ":")
+          ignore (pushSTVec outLines (bb.label ++ ":"))
           forEachVecST bb.phiIds (\pid => do
             mpn <- readSTVec fb.phis pid
             whenJustST mpn (\pn => do
-              clearSTVec incBuf
-              forEachVecST pn.incoming (\(vStr, predId) =>
-                whenST (predId == 0) (do _ <- pushSTVec incBuf ("[ " ++ vStr ++ ", %entry ]"); pure ()))
+              incBuf <- newSTVec 4
+              forEachVecST pn.incoming (\(vStr, predId) => case mReach of
+                Nothing =>
+                  whenST (predId == 0) (ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", %entry ]")))
+                Just reach => do
+                  pl <- testBitST reach predId
+                  whenST pl $ do
+                    mpb <- readSTVec fb.blocks predId
+                    let plbl = maybe "%entry" (.labelRef) mpb
+                    ignore (pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]")))
               pairs <- toListSTVec incBuf
               let rhs = case pairs of [] => "[ poison, %entry ]"; xs => fastJoinBy ", " xs
-              _ <- pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)
-              pure ()))
-          forEachVecST fb.entryAllocas (\al => do _ <- pushSTVec outLines al; pure ())
-          forEachVecST bb.insts (\inst => do _ <- pushSTVec outLines inst; pure ())
+              ignore (pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs))))
+          whenST (bid == 0) $
+            forEachVecST fb.entryAllocas (\al => ignore (pushSTVec outLines al))
+          forEachVecST bb.insts (\inst => ignore (pushSTVec outLines inst))
           mt <- readSTRef bb.termRef
-          _ <- pushSTVec outLines (maybe "  unreachable" (.line) mt)
-          pure ()))
+          ignore (pushSTVec outLines (maybe "  unreachable" (.line) mt)))
+  ignore (pushSTVec outLines fb.header)
+  ifST (nBlocks <= 1)
+    (renderBlock Nothing 0)
     (do wl <- newVisitWorklist nBlocks
-        _ <- pushWorklist wl 0
+        ignore (pushWorklist wl 0)
         drainVisitOnce wl (\bid => do
           mbb <- readSTVec fb.blocks bid
           whenJustST mbb (\bb => do
@@ -501,34 +492,8 @@ renderFnBufST sc fb = do
         let reach = visitedSet wl
         forRangeST 0 nBlocks (\bid => do
           live <- testBitST reach bid
-          whenST live $ do
-            mbb <- readSTVec fb.blocks bid
-            whenJustST mbb (\bb => do
-              _ <- pushSTVec outLines (bb.label ++ ":")
-              forEachVecST bb.phiIds (\pid => do
-                mpn <- readSTVec fb.phis pid
-                whenJustST mpn (\pn => do
-                  clearSTVec incBuf
-                  forEachVecST pn.incoming (\(vStr, predId) => do
-                    pl <- testBitST reach predId
-                    whenST pl $ do
-                      mpb <- readSTVec fb.blocks predId
-                      let plbl = maybe "%entry" (.labelRef) mpb
-                      _ <- pushSTVec incBuf ("[ " ++ vStr ++ ", " ++ plbl ++ " ]")
-                      pure ())
-                  pairs <- toListSTVec incBuf
-                  let rhs = case pairs of
-                              [] => "[ poison, %entry ]"
-                              xs => fastJoinBy ", " xs
-                  _ <- pushSTVec outLines ("  " ++ pn.reg ++ " = phi " ++ showLlvmTy pn.ty ++ " " ++ rhs)
-                  pure ()))
-              whenST (bid == 0) $
-                forEachVecST fb.entryAllocas (\al => do _ <- pushSTVec outLines al; pure ())
-              forEachVecST bb.insts (\inst => do _ <- pushSTVec outLines inst; pure ())
-              mt <- readSTRef bb.termRef
-              _ <- pushSTVec outLines (maybe "  unreachable" (.line) mt)
-              pure ())))
-  _ <- pushSTVec outLines "}"
+          whenST live (renderBlock (Just reach) bid)))
+  ignore (pushSTVec outLines "}")
   lines <- toListSTVec outLines
   pure (fastUnlines lines)
 
@@ -594,33 +559,57 @@ record EmitCtx (0 s : Type) where
   mod : ModCtx s
   fb  : STFnBuf s
 
-||| Per-function UOp lowering context with flat O(1) tables and an undo trail
-||| that isolates inline loop/update sub-region SSA bindings with zero top-level cost.
+||| Per-function UOp lowering context borrowing the module's single `FnScratch`
+||| owner via direct projection, with an undo trail isolating inline scopes.
 public export
 record FnCtx (0 s : Type) where
   constructor MkFnCtx
-  emit         : EmitCtx s
-  fg           : FnGraph
-  fnCC         : CallConv
-  nodeCap      : Nat
-  rgnCap       : Nat
-  nodeMap      : STNatMap s UOpNode
-  argMap       : STNatMap s BlockArg
-  rgnMap       : STNatMap s RegionNode
-  recipes      : STVec s UOpId
-  vals         : STNatMap s LlvmVal
-  valTrail     : STVec s (UOpId, Maybe LlvmVal)
-  scopeDepth   : STRef s Nat
-  rgnEntryBB   : STNatMap s BlockId
-  rgnPhis      : STNatMap s (List PhiId)
-  bigCmpEqOnly : STNatMap s ()
-  bigCmpEqRes  : STNatMap s LlvmVal
+  emit    : EmitCtx s
+  fg      : FnGraph
+  fnCC    : CallConv
+  rgnCap  : Nat
+  scratch : FnScratch s
+
+namespace FnCtx
+  public export (.nodeMap)     : FnCtx s -> STNatMap s UOpNode
+  (.nodeMap) fc = fc.scratch.nodeMap
+
+  public export (.rgnMap)      : FnCtx s -> STNatMap s RegionNode
+  (.rgnMap) fc = fc.scratch.rgnMap
+
+  public export (.rgnEntryBB)  : FnCtx s -> STNatMap s BlockId
+  (.rgnEntryBB) fc = fc.scratch.rgnEntryBB
+
+  public export (.bigCmpEqRes) : FnCtx s -> STNatMap s LlvmVal
+  (.bigCmpEqRes) fc = fc.scratch.bigCmpEqRes
+
+||| Clear all 14 per-function lowering scratch tables.
+public export
+resetFnScratch : FnScratch s -> ST s ()
+resetFnScratch sc = do
+  clearNatMap sc.nodeMap; clearNatMap sc.argMap; clearNatMap sc.rgnMap
+  clearSTVec sc.recipes; clearNatMap sc.vals; clearSTVec sc.valTrail
+  writeSTRef sc.scopeDepth 0
+  clearNatMap sc.rgnEntryBB; clearNatMap sc.rgnPhis
+  clearNatMap sc.bfsChildMap; clearNatMap sc.views; clearSTVec sc.bfsQueue
+  clearNatMap sc.bigCmpEqOnly; clearNatMap sc.bigCmpEqRes
+
+||| Run `body` with a cleanly reset `FnCtx` over `ctx.mod.scratch` and release
+||| all per-function scratch references on exit.
+public export
+withFnCtx : EmitCtx s -> FnGraph -> CallConv -> (FnCtx s -> ST s a) -> ST s a
+withFnCtx ctx fg fnCC body = do
+  let sc = ctx.mod.scratch
+  resetFnScratch sc
+  res <- body (MkFnCtx ctx fg fnCC (regionCapacity fg) sc)
+  resetFnScratch sc
+  pure res
 
 -- Arguments and instruction results share an ID space. Only results
 -- have an instruction to inspect when choosing a lowering.
 public export
 lookupValueTy : FnCtx s -> UOpId -> ST s (Maybe Ty)
-lookupValueTy fc = lookupValueTyST fc.nodeMap fc.argMap
+lookupValueTy fc = lookupValueTyST fc.scratch.nodeMap fc.scratch.argMap
 
 buildFnSigsST : UIRModule -> LayoutTable -> LlvmEmitOptions -> ST s (STVec s FnEmitSig, StrMap FnEmitSig)
 buildFnSigsST uir lays opts = do
@@ -848,9 +837,8 @@ newSharedModMeta uir lays opts = do
       whenST (any (\nd => nd.op == OpFrameOp) fg.nodes) $ do
         defs <- definitionTableST fg
         grp <- findUF uf fi
-        forEachST fg.regions (\rn => do
-          let hasTokStore = any (\u => True) rn.stmts
-          whenST hasTokStore $ do
+        forEachST fg.regions (\rn =>
+          unlessST (isNil rn.stmts) $ do
             pushRef <- newSTRef (the (Maybe (UOpId, Nat)) Nothing)
             multiPush <- newSTRef False
             tokStores <- newSTVec 4
@@ -1046,32 +1034,33 @@ newModCtx uir lays opts = do
   shared <- newSharedModMeta uir lays opts
   newModCtxFromShared uir lays opts shared (length uir.fns)
 
-||| Bind an SSA value in `fc.vals`, logging to `valTrail` only inside inline scopes.
+||| Bind an SSA value in `fc.scratch.vals`, logging to `valTrail` only inside inline scopes.
 public export
 bindVal : FnCtx s -> UOpId -> LlvmVal -> ST s ()
 bindVal fc uid val = do
-  d <- readSTRef fc.scopeDepth
+  let sc = fc.scratch
+  d <- readSTRef sc.scopeDepth
   whenST (d > 0) $ do
-    prev <- lookupNatMap fc.vals uid
-    _ <- pushSTVec fc.valTrail (uid, prev)
-    pure ()
-  insertNatMap fc.vals uid val
+    prev <- lookupNatMap sc.vals uid
+    ignore (pushSTVec sc.valTrail (uid, prev))
+  insertNatMap sc.vals uid val
 
 ||| Isolate inner `vals` mutations inside an inline loop/update sub-region so
 ||| inner SSA definitions can never escape to violate outer LLVM dominance.
 public export
 withInlineScope : FnCtx s -> ST s a -> ST s a
 withInlineScope fc act = do
-  mark <- lenSTVec fc.valTrail
-  modifySTRef fc.scopeDepth S
+  mark <- lenSTVec fc.scratch.valTrail
+  modifySTRef fc.scratch.scopeDepth S
   res <- act
-  modifySTRef fc.scopeDepth pred
-  curLen <- lenSTVec fc.valTrail
+  let sc = fc.scratch
+  modifySTRef sc.scopeDepth pred
+  curLen <- lenSTVec sc.valTrail
   forRangeST mark curLen (\_ => do
-    mp <- popSTVec fc.valTrail
+    mp <- popSTVec sc.valTrail
     whenJustST mp (\(uid, mPrev) => case mPrev of
-      Just old => insertNatMap fc.vals uid old
-      Nothing  => deleteNatMap fc.vals uid))
+      Just old => insertNatMap sc.vals uid old
+      Nothing  => deleteNatMap sc.vals uid))
   pure res
 
 -- 6. Module-Level and Hot Per-Function IR Builder Primitives
@@ -1133,29 +1122,24 @@ freshSelfRefLoopMd mod extras = do
   _ <- pushSTVec mod.mdList ("distinct !{" ++ refs ++ "}")
   pure lid
 
-public export
-declareExtern : ModCtx s -> ExternDecl -> ST s String
-declareExtern mod decl = do
+declareExternWith : Bool -> ModCtx s -> ExternDecl -> ST s String
+declareExternWith hidden mod decl = do
   seen <- readSTRef mod.externSeenRef
   case smLookup decl.name seen of
     Just _  => pure decl.name
     Nothing => do
       mGrp <- internAttrGroup mod decl.fnAttrs
-      _ <- pushSTVec mod.externDecls (formatExternDecl mGrp decl)
+      ignore (pushSTVec mod.externDecls (formatExternDecl hidden mGrp decl))
       modifySTRef mod.externSeenRef (smInsert decl.name ())
       pure decl.name
 
 public export
+declareExtern : ModCtx s -> ExternDecl -> ST s String
+declareExtern = declareExternWith False
+
+public export
 declareHiddenExtern : ModCtx s -> ExternDecl -> ST s String
-declareHiddenExtern mod decl = do
-  seen <- readSTRef mod.externSeenRef
-  case smLookup decl.name seen of
-    Just _  => pure decl.name
-    Nothing => do
-      mGrp <- internAttrGroup mod decl.fnAttrs
-      _ <- pushSTVec mod.externDecls (formatHiddenExternDecl mGrp decl)
-      modifySTRef mod.externSeenRef (smInsert decl.name ())
-      pure decl.name
+declareHiddenExtern = declareExternWith True
 
 public export
 addGlobal : ModCtx s -> String -> ST s ()
@@ -1219,18 +1203,16 @@ withHelperFnBuf mod hdr dbgLoc body = do
                  VisHidden   => promoteInternalToHidden hdr
   fb <- newSTFnBuf effHdr dbgLoc
   body (MkEmitCtx mod fb)
-  ir <- renderFnBufST mod.scratch fb
-  _ <- pushSTVec mod.helperFns ir
-  pure ()
+  ir <- renderFnBufST fb
+  ignore (pushSTVec mod.helperFns ir)
 
 public export
 withEmittedFnBuf : ModCtx s -> String -> Maybe Nat -> (STFnBuf s -> ST s ()) -> ST s ()
 withEmittedFnBuf mod hdr dbgLoc body = do
   fb <- newSTFnBuf hdr dbgLoc
   body fb
-  ir <- renderFnBufST mod.scratch fb
-  _ <- pushSTVec mod.emittedFns ir
-  pure ()
+  ir <- renderFnBufST fb
+  ignore (pushSTVec mod.emittedFns ir)
 
 public export
 freshReg : EmitCtx s -> String -> ST s String
@@ -1277,28 +1259,23 @@ hasTerminator ctx = do
   mt <- readSTRef bb.termRef
   pure (isJust mt)
 
+decorateDbg : Maybe String -> String -> String
+decorateDbg Nothing  body = "  " ++ body
+decorateDbg (Just d) body = "  " ++ body ++ d
+
 public export
 emitLine : EmitCtx s -> String -> ST s ()
 emitLine ctx line = do
   bb <- readSTRef ctx.fb.curBlockRef
-  mLoc <- readSTRef ctx.fb.dbgLocRef
-  let text = case mLoc of
-               Nothing  => "  " ++ line
-               Just lid => "  " ++ line ++ ", !dbg !" ++ show lid
-  _ <- pushSTVec bb.insts text
-  pure ()
+  ignore (pushSTVec bb.insts (decorateDbg ctx.fb.dbgSuffix line))
 
 public export
 emitTermWithSuccs : EmitCtx s -> String -> List BlockId -> ST s ()
 emitTermWithSuccs ctx line scs = do
   bb <- readSTRef ctx.fb.curBlockRef
   mt <- readSTRef bb.termRef
-  whenST (isNothing mt) $ do
-    mLoc <- readSTRef ctx.fb.dbgLocRef
-    let text = case mLoc of
-                 Nothing  => "  " ++ line
-                 Just lid => "  " ++ line ++ ", !dbg !" ++ show lid
-    writeSTRef bb.termRef (Just (MkBlockTerm text scs))
+  whenST (isNothing mt) $
+    writeSTRef bb.termRef (Just (MkBlockTerm (decorateDbg ctx.fb.dbgSuffix line) scs))
 
 public export
 emitTerm : EmitCtx s -> String -> ST s ()
@@ -1308,10 +1285,8 @@ public export
 emitEntryAlloca : EmitCtx s -> String -> LlvmTy -> Nat -> ST s LlvmVal
 emitEntryAlloca ctx tag ty align = do
   reg <- freshReg ctx tag
-  mLoc <- readSTRef ctx.fb.dbgLocRef
   let al = if align > 1 then ", align " ++ show align else ""
-      dbg = maybe "" (\lid => ", !dbg !" ++ show lid) mLoc
-  _ <- pushSTVec ctx.fb.entryAllocas ("  " ++ reg ++ " = alloca " ++ showLlvmTy ty ++ al ++ dbg)
+  ignore (pushSTVec ctx.fb.entryAllocas (decorateDbg ctx.fb.dbgSuffix (reg ++ " = alloca " ++ showLlvmTy ty ++ al)))
   pure (mkReg lPtr reg)
 
 public export
