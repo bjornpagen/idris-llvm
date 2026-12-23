@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package idris-ml
+version = 0.1.0
+license = "0BSD"
+authors = "Bjorn Pagen"
+depends = base
+opts = "--total"
+modules = ML.UNet

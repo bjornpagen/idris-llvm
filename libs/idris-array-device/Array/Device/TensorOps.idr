@@ -97,30 +97,6 @@ poolOutDim dim k stride =
     then 0
     else S (natDiv (minus dim k) stride)
 
-||| Choose the smallest power-of-two strip count `s` dividing `hOut` such that
-||| an `im2col` strip `[hOut/s * wOut, kh * kw * cin]` of F32 elements fits
-||| within `maxScratchBytes` (useful for keeping temporary im2col buffers inside
-||| last-level cache and bounding peak scratch workspace memory).
-public export
-chooseIm2colRowStrips : (hOut, wOut, cin, kh, kw, maxScratchBytes : Nat) -> Nat
-chooseIm2colRowStrips hOut wOut cin kh kw maxScratchBytes =
-  if hOut == 0 || wOut == 0 || cin == 0 || kh == 0 || kw == 0 || maxScratchBytes == 0
-    then 1
-    else pick [1, 2, 4, 8, 16, 32]
-  where
-    fits : Nat -> Bool
-    fits s =
-      case s of
-        Z   => False
-        S m =>
-          modNatNZ hOut (S m) ItIsSucc == 0 &&
-          let sh = divNatNZ hOut (S m) ItIsSucc
-          in sh * wOut * kh * kw * cin * 4 <= maxScratchBytes
-
-    pick : List Nat -> Nat
-    pick []        = 1
-    pick (s :: ss) = if fits s then s else pick ss
-
 ------------------------------------------------------------------------------
 -- Pure Total Local UOp Graph Builder (Supports InstWhere, AllocLocal, Loops)
 ------------------------------------------------------------------------------
