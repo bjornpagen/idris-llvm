@@ -685,10 +685,25 @@ physicalSlots b = case b.space of
   LaneSlices threads => b.count * threads
   BlockTile => b.count
 
--- Serial reductions and shifts can access more memory without changing
--- the launch grid. Keep their bounds until the scalar bindings are known.
+-- Serial reductions, shifts, and index arithmetic can access memory without
+-- changing the launch grid. Keep their bounds until scalar bindings are known.
 data IndexValue = FixedIndex Integer | ScalarAt Nat
-data Coordinate = Point IndexValue | Sweep IndexValue | Gather Nat Coordinate
+
+data CoordBinOp
+  = CAdd
+  | CSub
+  | CMul
+  | CMin
+  | CMax
+  | CEuclidDiv
+  | CEuclidMod
+
+data Coordinate
+  = Point IndexValue
+  | Sweep IndexValue
+  | Gather Nat Coordinate
+  | CoordBin CoordBinOp Coordinate Coordinate
+  | CoordSelect Coordinate Coordinate
 
 -- A raw vector has one coordinate. An explicit view can also be
 -- zero-dimensional, in which case its origin is the complete address.
@@ -733,14 +748,70 @@ checkFootprint env (OnTrips trips u access) = do
       n <- value bound
       unless (natMod (cast n) size == 0) (Left "partial GPU collective")
 
+    i64Min : Integer
+    i64Min = -9223372036854775808
+
+    i64Max : Integer
+    i64Max = 9223372036854775807
+
+    checkedI64Range : (Integer, Integer) -> Either String (Integer, Integer)
+    checkedI64Range (lo, hi) =
+      if lo >= i64Min && hi <= i64Max
+        then Right (lo, hi)
+        else Left "GPU coordinate arithmetic overflows signed i64"
+
+    -- Exact Euclidean floor division for strictly positive divisor d > 0.
+    -- Uses abs so semantics are independent of host Integer div rounding.
+    euclidDivPos : Integer -> Integer -> Integer
+    euclidDivPos a d =
+      if a >= 0 then a `div` d
+      else let aa = negate a
+               q = aa `div` d
+               r = aa `mod` d
+           in if r == 0 then negate q else negate (q + 1)
+
     range : Coordinate -> Either String (Integer, Integer)
-    range (Point x) = map (\i => (i,i)) (value x)
-    range (Sweep n) = map (\m => (0,m-1)) (value n)
+    range (Point x) = do
+      i <- value x
+      checkedI64Range (i, i)
+    range (Sweep n) = do
+      m <- value n
+      unless (m > 0) (Left "non-positive GPU sweep extent")
+      checkedI64Range (0, m - 1)
     range (Gather slot positions) = do
       (lo, hi) <- range positions
       unless (lo >= 0 && lo <= hi) (Left "invalid GPU gather positions")
       Just keys <- env.indexBounds slot (cast lo) (S (cast hi)) | Nothing => Left "unbound GPU indices"
-      Right (cast keys.low, cast keys.high)
+      checkedI64Range (cast keys.low, cast keys.high)
+    range (CoordSelect t f) = do
+      (t0, t1) <- range t
+      (f0, f1) <- range f
+      Right (min t0 f0, max t1 f1)
+    range (CoordBin op x y) = do
+      (a0, a1) <- range x
+      (b0, b1) <- range y
+      case op of
+        CAdd => checkedI64Range (a0 + b0, a1 + b1)
+        CSub => checkedI64Range (a0 - b1, a1 - b0)
+        CMul =>
+          let p0 = a0 * b0
+              p1 = a0 * b1
+              p2 = a1 * b0
+              p3 = a1 * b1
+          in checkedI64Range (min (min p0 p1) (min p2 p3), max (max p0 p1) (max p2 p3))
+        CMin => Right (min a0 b0, min a1 b1)
+        CMax => Right (max a0 b0, max a1 b1)
+        CEuclidDiv => do
+          unless (b0 > 0) (Left "non-positive divisor in GPU coordinate")
+          let q0 = euclidDivPos a0 b0
+              q1 = euclidDivPos a0 b1
+              q2 = euclidDivPos a1 b0
+              q3 = euclidDivPos a1 b1
+          checkedI64Range (min (min q0 q1) (min q2 q3), max (max q0 q1) (max q2 q3))
+        CEuclidMod => do
+          unless (b0 > 0) (Left "non-positive modulus in GPU coordinate")
+          let hi = if a0 >= 0 then min a1 (b1 - 1) else b1 - 1
+          Right (0, max 0 hi)
 
     source : Coordinate -> Either String ()
     source ix = do
@@ -1224,6 +1295,16 @@ footprints fg ig root scratch written launch partitioned =
       let outer = maybe [] (trips counts rest) (findRgnM ig rid >>= parent)
       in maybe outer (:: outer) (SM.lookup rid counts >>= (value . extent))
 
+    coordBinOp : AluOp -> Maybe CoordBinOp
+    coordBinOp AluAdd       = Just CAdd
+    coordBinOp AluSub       = Just CSub
+    coordBinOp AluMul       = Just CMul
+    coordBinOp AluMin       = Just CMin
+    coordBinOp AluMax       = Just CMax
+    coordBinOp AluEuclidDiv = Just CEuclidDiv
+    coordBinOp AluEuclidMod = Just CEuclidMod
+    coordBinOp _            = Nothing
+
     coord : Spans -> UOpId -> Maybe Coordinate
     coord counts = follow fg.nodes
       where
@@ -1235,6 +1316,11 @@ footprints fg ig root scratch written launch partitioned =
           _ => case map viewNode (findNodeM ig u) of
             Just (TInt W64 Signed, [src, pos], InstLoad) =>
               [| Gather (rootSlotM ig root Borrow src) (follow rest pos) |]
+            Just (TInt W64 Signed, [a, b], InstAlu op) => do
+              cop <- coordBinOp op
+              [| CoordBin (pure cop) (follow rest a) (follow rest b) |]
+            Just (TInt W64 Signed, [_, t, f], InstWhere) =>
+              [| CoordSelect (follow rest t) (follow rest f) |]
             _ => Point <$> value u
 
     immutable : Spans -> UOpId -> List UOpId -> Maybe Access

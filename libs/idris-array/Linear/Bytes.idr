@@ -17,6 +17,7 @@
 module Linear.Bytes
 
 import Array
+import Data.Bits
 import Data.Buffer
 import Data.Nat
 import Linear.Notation
@@ -115,6 +116,142 @@ export
 sliceUtf8 : SourceBytes -> (off, len : Int) -> String
 sliceUtf8 sb off len =
   if len <= 0 then "" else unsafePerformIO (getString sb.buf off len)
+
+||| Byte length of `SourceBytes` as a machine `Int` (O(1), zero `Nat`).
+export
+sourceLenInt : SourceBytes -> Int
+sourceLenInt sb = unsafePerformIO (rawSize sb.buf)
+
+||| Direct O(1) `Int`-indexed byte read from `SourceBytes`'s immutable backing
+||| `Buffer`, returning `0` past the end. Zero `Nat`, zero `Fin`.
+export
+readByteInt : SourceBytes -> Int -> Bits8
+readByteInt sb i =
+  let sz = unsafePerformIO (rawSize sb.buf) in
+  if i >= 0 && i < sz then unsafePerformIO (getBits8 sb.buf i) else 0
+
+||| Direct O(1) little-endian 16-bit read as `Bits32` (zero past end).
+export
+readU16LEInt : SourceBytes -> Int -> Bits32
+readU16LEInt sb i =
+  let sz = unsafePerformIO (rawSize sb.buf) in
+  if i >= 0 && i + 2 <= sz
+    then cast (unsafePerformIO (getBits16 sb.buf i))
+    else cast (readByteInt sb i) .|. (cast (readByteInt sb (i + 1)) `shiftL` 8)
+
+||| Direct O(1) little-endian 32-bit read as `Bits32` (zero past end).
+export
+readU32LEInt : SourceBytes -> Int -> Bits32
+readU32LEInt sb i =
+  let sz = unsafePerformIO (rawSize sb.buf) in
+  if i >= 0 && i + 4 <= sz
+    then unsafePerformIO (getBits32 sb.buf i)
+    else cast (readByteInt sb i)
+         .|. (cast (readByteInt sb (i + 1)) `shiftL` 8)
+         .|. (cast (readByteInt sb (i + 2)) `shiftL` 16)
+         .|. (cast (readByteInt sb (i + 3)) `shiftL` 24)
+
+||| Direct O(1) little-endian 64-bit read as `Bits64` (zero past end).
+export
+readU64LEInt : SourceBytes -> Int -> Bits64
+readU64LEInt sb i =
+  let sz = unsafePerformIO (rawSize sb.buf) in
+  if i >= 0 && i + 8 <= sz
+    then unsafePerformIO (getBits64 sb.buf i)
+    else cast (readU32LEInt sb i) .|. (cast (readU32LEInt sb (i + 4)) `shiftL` 32)
+
+||| Direct O(1) little-endian IEEE-754 binary64 read as `Double` (0.0 past end).
+export
+readF64LEInt : SourceBytes -> Int -> Double
+readF64LEInt sb i =
+  let sz = unsafePerformIO (rawSize sb.buf) in
+  if i >= 0 && i + 8 <= sz then unsafePerformIO (getDouble sb.buf i) else 0.0
+
+||| Immutable flat byte buffer loaded directly from disk with zero secondary
+||| `Vector` copy. Supports O(1) machine-`Int` reads of bytes and LE scalars.
+public export
+record RawBytes where
+  constructor MkRawBytes
+  len : Int
+  buf : Buffer
+
+||| Byte length of `RawBytes` as a machine `Int`.
+export
+rawLen : RawBytes -> Int
+rawLen rb = rb.len
+
+||| View an existing `SourceBytes` as `RawBytes` in O(1) with zero copy.
+export
+sourceAsRaw : SourceBytes -> RawBytes
+sourceAsRaw sb = MkRawBytes (unsafePerformIO (rawSize sb.buf)) sb.buf
+
+||| Read a file directly into `RawBytes` in a single `readBufferData` syscall
+||| with zero byte-by-byte copying.
+export
+fileRawBytes : HasIO io => String -> io (Either FileError RawBytes)
+fileRawBytes path = do
+  Right fh <- openFile path Read
+    | Left err => pure (Left err)
+  Right sz <- fileSize fh
+    | Left err => do closeFile fh; pure (Left err)
+  let cap = if sz > 0 then sz else 0
+  Just buf <- newBuffer cap
+    | Nothing => do closeFile fh; pure (Left FileReadError)
+  res <- if cap == 0
+           then pure {f = io} (Right {a = FileError} (the Int 0))
+           else readBufferData {io} fh buf 0 cap
+  closeFile fh
+  case res of
+    Left err => pure (Left err)
+    Right got => pure (Right (MkRawBytes (if got > 0 then got else 0) buf))
+
+||| Direct O(1) byte read from an immutable `Buffer`, returning `0` if out of
+||| range. Uses `rawSize` directly so LLVM collapses the bounds check with
+||| `getBits8`.
+export
+bufByteAt : Buffer -> Int -> Bits8
+bufByteAt buf i =
+  let sz = unsafePerformIO (rawSize buf) in
+  if i >= 0 && i < sz then unsafePerformIO (getBits8 buf i) else 0
+
+||| Direct O(1) byte read from `RawBytes`, returning `0` if out of range.
+export
+rawByteAt : RawBytes -> Int -> Bits8
+rawByteAt rb i =
+  if i >= 0 && i < rb.len then unsafePerformIO (getBits8 rb.buf i) else 0
+
+||| Direct O(1) little-endian 16-bit read from `RawBytes` as `Bits32`.
+export
+rawU16LE : RawBytes -> Int -> Bits32
+rawU16LE rb i =
+  if i >= 0 && i + 2 <= rb.len
+    then cast (unsafePerformIO (getBits16 rb.buf i))
+    else cast (rawByteAt rb i) .|. (cast (rawByteAt rb (i + 1)) `shiftL` 8)
+
+||| Direct O(1) little-endian 32-bit read from `RawBytes` as `Bits32`.
+export
+rawU32LE : RawBytes -> Int -> Bits32
+rawU32LE rb i =
+  if i >= 0 && i + 4 <= rb.len
+    then unsafePerformIO (getBits32 rb.buf i)
+    else cast (rawByteAt rb i)
+         .|. (cast (rawByteAt rb (i + 1)) `shiftL` 8)
+         .|. (cast (rawByteAt rb (i + 2)) `shiftL` 16)
+         .|. (cast (rawByteAt rb (i + 3)) `shiftL` 24)
+
+||| Direct O(1) little-endian 64-bit read from `RawBytes` as `Bits64`.
+export
+rawU64LE : RawBytes -> Int -> Bits64
+rawU64LE rb i =
+  if i >= 0 && i + 8 <= rb.len
+    then unsafePerformIO (getBits64 rb.buf i)
+    else cast (rawU32LE rb i) .|. (cast (rawU32LE rb (i + 4)) `shiftL` 32)
+
+||| Direct O(1) little-endian IEEE-754 binary64 read from `RawBytes`.
+export
+rawF64LE : RawBytes -> Int -> Double
+rawF64LE rb i =
+  if i >= 0 && i + 8 <= rb.len then unsafePerformIO (getDouble rb.buf i) else 0.0
 
 writeBytesLoop : Buffer -> Vector n Bits8 -> (slot : Int) -> (i, left : Nat) -> (0 _ : i + left = n) -> IO ()
 writeBytesLoop _ _ _ _ Z _ = pure ()

@@ -250,6 +250,26 @@ MTLCompileOptions* makeCompileOptions(ArithContract contract) {
   return opts;
 }
 
+struct LibraryCacheKey {
+  std::string msl_sha256;
+  ArithContract arith_contract = ArithContract::StrictOrder;
+
+  bool operator==(const LibraryCacheKey&) const = default;
+};
+
+struct LibraryCacheKeyHash {
+  size_t operator()(const LibraryCacheKey& k) const noexcept {
+    size_t h = std::hash<std::string>{}(k.msl_sha256);
+    const size_t c = std::hash<uint8_t>{}(static_cast<uint8_t>(k.arith_contract));
+    return h ^ (c + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
+  }
+};
+
+struct CachedLibrary {
+  id<MTLLibrary> library = nil;
+  std::string warnings;
+};
+
 struct CachedPipeline {
   ProgramCacheKey key;
   id<MTLLibrary> library = nil;
@@ -299,6 +319,8 @@ struct MetalSession::Impl {
   uint64_t total_allocated_bytes = 0;
   std::vector<bool> weight_initialized;
 
+  std::unordered_map<LibraryCacheKey, CachedLibrary, LibraryCacheKeyHash>
+      library_map;
   std::vector<CachedPipeline> pipeline_storage;
   std::unordered_map<ProgramCacheKey, size_t, ProgramCacheKeyHash> pipeline_map;
   std::vector<std::optional<size_t>> kernel_pipeline_idx;
@@ -442,45 +464,57 @@ struct MetalSession::Impl {
     @autoreleasepool {
       // Compiled arrays already encode permitted contractions and reduction
       // trees in MSL. Reassociation alone never licenses relaxed Metal math.
-      MTLCompileOptions* opts = makeCompileOptions(
-          std::holds_alternative<ArrayLaunch>(k.launch_abi) ? ArithContract::StrictOrder
-                                                         : k.arith_contract);
-      NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
-                                                  length:src.size()
-                                                encoding:NSUTF8StringEncoding];
-      if (!ns_src) {
-        return std::unexpected(PlanError{
-            "Metal source is not valid UTF-8",
-            "kernel." + k.id,
-            ErrorRule::ShaderCompileFailed,
-            "emit valid UTF-8 Metal Shading Language source",
-        });
-      }
+      const ArithContract effective_contract =
+          std::holds_alternative<ArrayLaunch>(k.launch_abi)
+              ? ArithContract::StrictOrder
+              : k.arith_contract;
+      const LibraryCacheKey lib_key{key.msl_sha256, effective_contract};
 
-      NSError* comp_err = nil;
-      id<MTLLibrary> lib =
-          [device newLibraryWithSource:ns_src options:opts error:&comp_err];
-      if (!lib) {
-        const double ms =
-            std::chrono::duration<double, std::milli>(Clock::now() - t0)
-                .count();
-        metrics.compile_ms += ms;
-        const std::string msg =
-            comp_err ? sanitizeMessage(
-                           nsStringToStd([comp_err localizedDescription]))
-                     : "unknown Metal compiler failure";
-        return std::unexpected(PlanError{
-            "Metal library compilation failed: " + msg,
-            "kernel." + k.id + " (" + k.msl_source_path + ")",
-            ErrorRule::ShaderCompileFailed,
-            "inspect emitted MSL syntax and Metal 3.2 diagnostics",
-        });
-      }
-
+      id<MTLLibrary> lib = nil;
       std::string warnings;
-      if (comp_err) {
-        warnings =
-            sanitizeMessage(nsStringToStd([comp_err localizedDescription]));
+      if (const auto lit = library_map.find(lib_key);
+          lit != library_map.end()) {
+        lib = lit->second.library;
+        warnings = lit->second.warnings;
+      } else {
+        MTLCompileOptions* opts = makeCompileOptions(effective_contract);
+        NSString* ns_src =
+            [[NSString alloc] initWithBytes:src.data()
+                                     length:src.size()
+                                   encoding:NSUTF8StringEncoding];
+        if (!ns_src) {
+          return std::unexpected(PlanError{
+              "Metal source is not valid UTF-8",
+              "kernel." + k.id,
+              ErrorRule::ShaderCompileFailed,
+              "emit valid UTF-8 Metal Shading Language source",
+          });
+        }
+
+        NSError* comp_err = nil;
+        lib = [device newLibraryWithSource:ns_src options:opts error:&comp_err];
+        if (!lib) {
+          const double ms =
+              std::chrono::duration<double, std::milli>(Clock::now() - t0)
+                  .count();
+          metrics.compile_ms += ms;
+          const std::string msg =
+              comp_err ? sanitizeMessage(
+                             nsStringToStd([comp_err localizedDescription]))
+                       : "unknown Metal compiler failure";
+          return std::unexpected(PlanError{
+              "Metal library compilation failed: " + msg,
+              "kernel." + k.id + " (" + k.msl_source_path + ")",
+              ErrorRule::ShaderCompileFailed,
+              "inspect emitted MSL syntax and Metal 3.2 diagnostics",
+          });
+        }
+
+        if (comp_err) {
+          warnings =
+              sanitizeMessage(nsStringToStd([comp_err localizedDescription]));
+        }
+        library_map.emplace(lib_key, CachedLibrary{lib, warnings});
       }
 
       NSString* ns_entry =
@@ -755,12 +789,35 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
           "reduce tg_x * tg_y * tg_z to <= maxTotalThreadsPerThreadgroup",
       });
     }
+    constexpr uint32_t kMaxMetalBufferSlots = 31u;
+    for (const KernelBinding& b : k.bindings) {
+      if (b.slot >= kMaxMetalBufferSlots) {
+        return std::unexpected(PlanError{
+            "Metal buffer argument slot " + std::to_string(b.slot) +
+                " exceeds Metal compute limit (0..30)",
+            "kernel." + k.id,
+            ErrorRule::BindingConflict,
+            "keep all buffer and scalar binding slots in range 0..30",
+        });
+      }
+    }
     const uint64_t available = impl_->device_info.max_threadgroup_memory_length;
     const auto* array = std::get_if<ArrayLaunch>(&k.launch_abi);
     if (array && array->simd_width != cp.thread_execution_width) {
       return std::unexpected(PlanError{
           "Metal SIMD width differs from the compiled schedule", "kernel." + k.id,
           ErrorRule::DeviceUnsupported, "Compile for this Metal device",
+      });
+    }
+    if (const auto* session = std::get_if<SessionLaunch>(&k.launch_abi);
+        session && (session->dynamic_scratch % 16u) != 0u) {
+      return std::unexpected(PlanError{
+          "dynamic threadgroup memory length " +
+              std::to_string(session->dynamic_scratch) +
+              " is not a multiple of 16 bytes",
+          "kernel." + k.id,
+          ErrorRule::InvalidAlignment,
+          "round dynamic threadgroup memory allocation to a multiple of 16 bytes",
       });
     }
     if (cp.static_threadgroup_memory_length > available ||
@@ -807,6 +864,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
 
       bool pending_barrier = false;
       uint64_t dispatched = 0;
+      uint64_t bound_dynamic_scratch = 0;
       for (size_t t = 0; t < topo.size(); ++t) {
         pending_barrier =
             pending_barrier || impl_->plan.needsBarrierBeforeTopo()[t];
@@ -870,10 +928,12 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
               s.value);
         }
 
-        if (const auto* session = std::get_if<SessionLaunch>(&k.launch_abi);
-            session && session->dynamic_scratch) {
-          [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(session->dynamic_scratch)
+        const auto* session = std::get_if<SessionLaunch>(&k.launch_abi);
+        const uint64_t req_scratch = session ? session->dynamic_scratch : 0u;
+        if (req_scratch != bound_dynamic_scratch) {
+          [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(req_scratch)
                                   atIndex:0u];
+          bound_dynamic_scratch = req_scratch;
         }
 
         [enc dispatchThreadgroups:MTLSizeMake(launch->grid_x, launch->grid_y,

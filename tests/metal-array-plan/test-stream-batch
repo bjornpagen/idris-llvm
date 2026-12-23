@@ -1,0 +1,408 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Standalone Metal test for resident multi-item streaming (--stream-in/--stream-out/--count),
+# batch manifests (--batch-manifest), and large multi-kernel DAG execution with
+# ScratchWorkspace pooling, SafetensorsSlice weights, and SessionLaunch view offsets.
+set -eu
+
+root=$(cd "$(dirname "$0")/../.." && pwd -P)
+. "$root/tools/toolchain.sh"
+: "${timeout_cmd:?${timeout_missing}}"
+export LC_ALL=C
+
+runner=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}/idris-ml-run
+if [ ! -x "$runner" ]; then
+  echo "missing runner binary: $runner (run ./dev metal-run first)" >&2
+  exit 1
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/metal-stream-batch.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# ---------------------------------------------------------------------------
+# Test 1: 2-kernel plan.tsv with --stream-in, --stream-out, --count 8
+#   Combines SafetensorsSlice weight, CLI --weight, static --input,
+#   streamed --stream-in, dynamic --extent, ScratchWorkspace, dynamic
+#   threadgroup memory (16B -> 0B reset), and two --stream-out outputs.
+# ---------------------------------------------------------------------------
+t1="$work/two_kernel"
+mkdir -p "$t1"
+
+cat >"$t1/kernels.metal" <<'EOF'
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void stage1(
+    device const float* x [[buffer(0)]],
+    device const float* w_st [[buffer(1)]],
+    device const float* b_static [[buffer(2)]],
+    device float* tmp [[buffer(3)]],
+    constant uint& n [[buffer(4)]],
+    threadgroup float* tg_buf [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  if (gid < n) {
+    tg_buf[tid] = x[gid] * w_st[gid] + b_static[gid];
+    tmp[gid] = tg_buf[tid];
+  }
+}
+
+kernel void stage2(
+    device const float* tmp [[buffer(0)]],
+    device const float* w_cli [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device float* y2 [[buffer(3)]],
+    constant uint& n [[buffer(4)]],
+    constant float& bias [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid < n) {
+    float out_val = tmp[gid] * w_cli[gid] + bias;
+    y[gid] = out_val;
+    y2[gid] = tmp[gid] - out_val;
+  }
+}
+EOF
+
+# Generate safetensors shard with tensor "w_st" = [2.0, 0.5, 4.0, -2.0] (F32),
+# plus CLI weight w_cli, static input b_static, 8-item stream input x_stream,
+# and exact expected outputs y_expected and y2_expected.
+"$timeout_cmd" 10 perl - "$t1" <<'EOF'
+use strict;
+use warnings;
+
+my ($dir) = @ARGV;
+
+sub write_bin {
+  my ($path, $bytes) = @_;
+  open my $fh, '>:raw', $path or die "open $path: $!";
+  print {$fh} $bytes or die "write $path: $!";
+  close $fh or die "close $path: $!";
+}
+
+sub write_safetensors {
+  my ($path, $tensors) = @_;
+  my $offset = 0;
+  my @entries;
+  my $payload = '';
+  for my $t (@$tensors) {
+    my ($name, $dtype, $shape, $bytes) = @$t;
+    my $len = length($bytes);
+    my $end = $offset + $len;
+    my $shape_json = join(',', @$shape);
+    push @entries, qq{"$name":{"dtype":"$dtype","shape":[$shape_json],"data_offsets":[$offset,$end]}};
+    $payload .= $bytes;
+    $offset = $end;
+  }
+  my $hdr = '{' . join(',', @entries) . '}';
+  write_bin($path, pack('Q<', length($hdr)) . $hdr . $payload);
+}
+
+my @w_st     = (2.0, 0.5, 4.0, -2.0);
+my @b_static = (1.0, 2.0, -0.5, 0.25);
+my @w_cli    = (0.5, 4.0, 0.25, -0.5);
+my $bias     = 0.75;
+
+write_safetensors("$dir/weights.safetensors", [
+  ['w_st', 'F32', [4], pack('f<*', @w_st)],
+]);
+write_bin("$dir/b_static.bin", pack('f<*', @b_static));
+write_bin("$dir/w_cli.bin",    pack('f<*', @w_cli));
+
+my (@x_all, @y_all, @y2_all);
+for my $item (0 .. 7) {
+  my (@xi, @yi, @y2i);
+  for my $j (0 .. 3) {
+    my $xv   = ($item + 1) * 0.25 + $j * 0.5;
+    my $tmp  = $xv * $w_st[$j] + $b_static[$j];
+    my $yv   = $tmp * $w_cli[$j] + $bias;
+    my $y2v  = $tmp - $yv;
+    push @xi,  $xv;
+    push @yi,  $yv;
+    push @y2i, $y2v;
+  }
+  push @x_all,  @xi;
+  push @y_all,  @yi;
+  push @y2_all, @y2i;
+  write_bin("$dir/in_x_$item.bin",    pack('f<*', @xi));
+  write_bin("$dir/exp_y_$item.bin",   pack('f<*', @yi));
+  write_bin("$dir/exp_y2_$item.bin",  pack('f<*', @y2i));
+}
+write_bin("$dir/x_stream.bin",   pack('f<*', @x_all));
+write_bin("$dir/y_expected.bin", pack('f<*', @y_all));
+write_bin("$dir/y2_expected.bin",pack('f<*', @y2_all));
+
+# Also write an alternate b_static override for manifest item 2 (0-indexed).
+my @b_alt = (-1.0, 0.5, 1.5, -0.75);
+write_bin("$dir/b_alt.bin", pack('f<*', @b_alt));
+my (@y_alt, @y2_alt);
+for my $j (0 .. 3) {
+  my $xv  = (2 + 1) * 0.25 + $j * 0.5;
+  my $tmp = $xv * $w_st[$j] + $b_alt[$j];
+  my $yv  = $tmp * $w_cli[$j] + $bias;
+  my $y2v = $tmp - $yv;
+  push @y_alt,  $yv;
+  push @y2_alt, $y2v;
+}
+write_bin("$dir/exp_y_alt.bin",  pack('f<*', @y_alt));
+write_bin("$dir/exp_y2_alt.bin", pack('f<*', @y2_alt));
+EOF
+
+cat >"$t1/plan.tsv" <<'EOF'
+plan	two_kernel_stream_test
+extent	N
+alloc	x	caller_input	16	16	caller
+alloc	b_static	caller_input	16	16	caller
+alloc	w_st	readonly_weight	16	16	safetensors:weights.safetensors#w_st
+alloc	w_cli	readonly_weight	16	16	caller
+alloc	tmp	scratch_workspace	16	16	zero
+alloc	y	caller_output	16	16	zero
+alloc	y2	caller_output	16	16	zero
+view	vx	x	f32	1	4	4	1	0	0
+view	vb	b_static	f32	1	4	4	1	0	0
+view	vw_st	w_st	f32	1	4	4	1	0	0
+view	vw_cli	w_cli	f32	1	4	4	1	0	0
+view	vtmp	tmp	f32	1	4	4	1	0	0
+view	vy	y	f32	1	4	4	1	0	0
+view	vy2	y2	f32	1	4	4	1	0	0
+kernel	k1	kernels.metal	stage1	strict_order	s1	vec4	extent:N:div:4;const:1;const:1	4x1x1	16	-	buf:0:vx:r,buf:1:vw_st:r,buf:2:vb:r,buf:3:vtmp:w,ext:4:u32:N
+kernel	k2	kernels.metal	stage2	strict_order	s2	vec4	extent:N:div:4;const:1;const:1	4x1x1	0	k1	buf:0:vtmp:r,buf:1:vw_cli:r,buf:2:vy:w,buf:3:vy2:w,ext:4:u32:N,f32:5:0.75
+EOF
+
+"$timeout_cmd" 30 "$runner" \
+  --plan "$t1/plan.tsv" \
+  --extent N=4 \
+  --weight "w_cli=$t1/w_cli.bin" \
+  --input "b_static=$t1/b_static.bin" \
+  --stream-in "x=$t1/x_stream.bin" \
+  --stream-out "y=$t1/y_stream.bin" \
+  --stream-out "y2=$t1/y2_stream.bin" \
+  --count 8 >"$t1/stream.log"
+
+cmp "$t1/y_expected.bin" "$t1/y_stream.bin"
+cmp "$t1/y2_expected.bin" "$t1/y2_stream.bin"
+
+grep -Fq '[call 1] allocs=7 ' "$t1/stream.log"
+grep -F '[call 1]' "$t1/stream.log" | grep -Fq 'compiles=2 '
+grep -F '[call 1]' "$t1/stream.log" | grep -Fq 'weight_xfer=32 '
+for c in 2 3 4 5 6 7 8; do
+  grep -F "[call $c]" "$t1/stream.log" | grep -Fq 'allocs=0 '
+  grep -F "[call $c]" "$t1/stream.log" | grep -Fq 'compiles=0 '
+  grep -F "[call $c]" "$t1/stream.log" | grep -Fq 'weight_xfer=0 '
+done
+grep -Fq '[batch] count=8 total_gpu_ms=' "$t1/stream.log"
+grep -F '[batch]' "$t1/stream.log" | grep -Fq 'total_wall_ms='
+grep -F '[batch]' "$t1/stream.log" | grep -Fq 'total_allocs=7 total_compiles=2 total_weight_xfer=32 '
+
+# Also verify --prepare + --quiet with streaming mode produces identical binary outputs.
+"$timeout_cmd" 30 "$runner" \
+  --plan "$t1/plan.tsv" \
+  --extent N=4 \
+  --weight "w_cli=$t1/w_cli.bin" \
+  --input "b_static=$t1/b_static.bin" \
+  --stream-in "x=$t1/x_stream.bin" \
+  --stream-out "y=$t1/y_stream_q.bin" \
+  --count 8 \
+  --prepare --quiet >"$t1/stream_quiet.log"
+
+cmp "$t1/y_expected.bin" "$t1/y_stream_q.bin"
+grep -Fq '[prepare] allocs=7 ' "$t1/stream_quiet.log"
+grep -Fq '[batch] count=8 ' "$t1/stream_quiet.log"
+if grep -Fq '[call ' "$t1/stream_quiet.log"; then
+  echo "--quiet should suppress per-call metrics" >&2
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Test 2: Mode B (--batch-manifest) with comments, blank lines, multiple in/out
+#         columns, per-line override of static --input, and ext: override.
+# ---------------------------------------------------------------------------
+cat >"$t1/manifest.tsv" <<EOF
+# Batch manifest test (comments and blank lines ignored)
+
+in:x=$t1/in_x_0.bin	out:y=$t1/m_y_0.bin	out:y2=$t1/m_y2_0.bin
+in:x=$t1/in_x_1.bin	out:y=$t1/m_y_1.bin	out:y2=$t1/m_y2_1.bin
+# Override b_static for this call only:
+in:x=$t1/in_x_2.bin	in:b_static=$t1/b_alt.bin	out:y=$t1/m_y_2.bin	out:y2=$t1/m_y2_2.bin
+# Reverts to CLI --input b_static and sets ext:N=4:
+in:x=$t1/in_x_3.bin	out:y=$t1/m_y_3.bin	out:y2=$t1/m_y2_3.bin	ext:N=4
+EOF
+
+"$timeout_cmd" 30 "$runner" \
+  --plan "$t1/plan.tsv" \
+  --extent N=4 \
+  --weight "w_cli=$t1/w_cli.bin" \
+  --input "b_static=$t1/b_static.bin" \
+  --batch-manifest "$t1/manifest.tsv" >"$t1/manifest.log"
+
+cmp "$t1/exp_y_0.bin"  "$t1/m_y_0.bin"
+cmp "$t1/exp_y2_0.bin" "$t1/m_y2_0.bin"
+cmp "$t1/exp_y_1.bin"  "$t1/m_y_1.bin"
+cmp "$t1/exp_y2_1.bin" "$t1/m_y2_1.bin"
+cmp "$t1/exp_y_alt.bin"  "$t1/m_y_2.bin"
+cmp "$t1/exp_y2_alt.bin" "$t1/m_y2_2.bin"
+cmp "$t1/exp_y_3.bin"  "$t1/m_y_3.bin"
+cmp "$t1/exp_y2_3.bin" "$t1/m_y2_3.bin"
+
+for c in 2 3 4; do
+  grep -F "[call $c]" "$t1/manifest.log" | grep -Fq 'allocs=0 '
+  grep -F "[call $c]" "$t1/manifest.log" | grep -Fq 'compiles=0 '
+  grep -F "[call $c]" "$t1/manifest.log" | grep -Fq 'weight_xfer=0 '
+done
+grep -Fq '[batch] count=4 total_gpu_ms=' "$t1/manifest.log"
+
+# ---------------------------------------------------------------------------
+# Test 3: 90-kernel DAG with ScratchWorkspace pooling, SafetensorsSlice weights,
+#         and non-zero SessionLaunch view byte_offsets across 4 streamed items.
+# ---------------------------------------------------------------------------
+t3="$work/dag90"
+mkdir -p "$t3"
+
+cat >"$t3/step.metal" <<'EOF'
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void affine_step(
+    device const float* inp [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device const float* add [[buffer(2)]],
+    device float* outp [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid < 4u) {
+    outp[gid] = inp[gid] * scale[0] + add[0];
+  }
+}
+EOF
+
+"$timeout_cmd" 10 perl - "$t3" <<'EOF'
+use strict;
+use warnings;
+
+my ($dir) = @ARGV;
+my $K = 90;
+
+sub write_bin {
+  my ($path, $bytes) = @_;
+  open my $fh, '>:raw', $path or die "open $path: $!";
+  print {$fh} $bytes or die "write $path: $!";
+  close $fh or die "close $path: $!";
+}
+
+# Build safetensors shard with two 90-element F32 tensors: scales (all 1.0) and adds (all 0.25).
+my $scales_bytes = pack('f<*', (1.0) x $K);
+my $adds_bytes   = pack('f<*', (0.25) x $K);
+my $nbytes       = $K * 4;
+my $end2         = $nbytes * 2;
+my $hdr = qq({"scales":{"dtype":"F32","shape":[$K],"data_offsets":[0,$nbytes]},"adds":{"dtype":"F32","shape":[$K],"data_offsets":[$nbytes,$end2]}});
+write_bin("$dir/dag_weights.safetensors", pack('Q<', length($hdr)) . $hdr . $scales_bytes . $adds_bytes);
+
+open my $pfh, '>', "$dir/plan.tsv" or die "open plan.tsv: $!";
+print {$pfh} "plan\tdag90_pool_test\n";
+print {$pfh} "alloc\tx\tcaller_input\t16\t16\tcaller\n";
+print {$pfh} "alloc\ty\tcaller_output\t16\t16\tzero\n";
+print {$pfh} "alloc\tscales\treadonly_weight\t$nbytes\t16\tsafetensors:dag_weights.safetensors#scales\n";
+print {$pfh} "alloc\tadds\treadonly_weight\t$nbytes\t16\tsafetensors:dag_weights.safetensors#adds\n";
+for my $s (0 .. $K - 2) {
+  print {$pfh} "alloc\ts_$s\tscratch_workspace\t16\t16\tzero\n";
+}
+print {$pfh} "view\tvx\tx\tf32\t1\t4\t4\t1\t0\t0\n";
+print {$pfh} "view\tvy\ty\tf32\t1\t4\t4\t1\t0\t0\n";
+for my $s (0 .. $K - 2) {
+  print {$pfh} "view\tvs_$s\ts_$s\tf32\t1\t4\t4\t1\t0\t0\n";
+}
+for my $m (0 .. $K - 1) {
+  my $off = $m * 4;
+  print {$pfh} "view\tvsc_$m\tscales\tf32\t1\t1\t1\t1\t$off\t0\n";
+  print {$pfh} "view\tvad_$m\tadds\tf32\t1\t1\t1\t1\t$off\t0\n";
+}
+for my $m (0 .. $K - 1) {
+  my $in_v  = ($m == 0) ? 'vx' : ('vs_' . ($m - 1));
+  my $out_v = ($m == $K - 1) ? 'vy' : "vs_$m";
+  my $dep   = ($m == 0) ? '-' : ('k_' . ($m - 1));
+  print {$pfh} "kernel\tk_$m\tstep.metal\taffine_step\tstrict_order\tstep\tvec4\tconst:1;const:1;const:1\t4x1x1\t0\t$dep\tbuf:0:$in_v:r,buf:1:vsc_$m:r,buf:2:vad_$m:r,buf:3:$out_v:w\n";
+}
+close $pfh or die "close plan.tsv: $!";
+
+my (@x_all, @y_all);
+for my $item (0 .. 3) {
+  for my $j (0 .. 3) {
+    my $xv = $item * 2.0 + $j * 0.5 - 3.0;
+    push @x_all, $xv;
+    push @y_all, $xv + $K * 0.25;
+  }
+}
+write_bin("$dir/x_stream.bin",   pack('f<*', @x_all));
+write_bin("$dir/y_expected.bin", pack('f<*', @y_all));
+EOF
+
+"$timeout_cmd" 30 "$runner" \
+  --plan "$t3/plan.tsv" \
+  --stream-in "x=$t3/x_stream.bin" \
+  --stream-out "y=$t3/y_stream.bin" \
+  --count 4 >"$t3/dag90.log"
+
+cmp "$t3/y_expected.bin" "$t3/y_stream.bin"
+# 89 scratch_workspace allocs must pool into 2 physical buffers -> 6 total allocs (x, y, scales, adds, pool0, pool1).
+grep -Fq '[call 1] allocs=6 ' "$t3/dag90.log"
+grep -F '[call 1]' "$t3/dag90.log" | grep -Fq 'dispatches=90 '
+grep -F '[call 1]' "$t3/dag90.log" | grep -Fq 'weight_xfer=720 '
+for c in 2 3 4; do
+  grep -F "[call $c]" "$t3/dag90.log" | grep -Fq 'allocs=0 '
+  grep -F "[call $c]" "$t3/dag90.log" | grep -Fq 'compiles=0 '
+  grep -F "[call $c]" "$t3/dag90.log" | grep -Fq 'weight_xfer=0 '
+  grep -F "[call $c]" "$t3/dag90.log" | grep -Fq 'dispatches=90 '
+done
+grep -Fq '[batch] count=4 total_gpu_ms=' "$t3/dag90.log"
+
+# ---------------------------------------------------------------------------
+# Test 4: Strict error rejections
+# ---------------------------------------------------------------------------
+expect_fail() {
+  expected_code="$1"
+  expected_msg="$2"
+  shift 2
+  code=0
+  "$timeout_cmd" 10 "$runner" "$@" >"$work/fail.out" 2>"$work/fail.err" || code=$?
+  if [ "$code" != "$expected_code" ] || ! grep -Fq "$expected_msg" "$work/fail.err"; then
+    echo "expected exit=$expected_code with '$expected_msg', got exit=$code:" >&2
+    cat "$work/fail.err" >&2
+    exit 1
+  fi
+}
+
+# Wrong stream file size (passing 16B single input with --count 8 expects 128B)
+expect_fail 1 'expected a 128-byte stream' \
+  --plan "$t1/plan.tsv" --extent N=4 --weight "w_cli=$t1/w_cli.bin" \
+  --input "b_static=$t1/b_static.bin" --stream-in "x=$t1/in_x_0.bin" \
+  --stream-out "y=$t1/should_not_exist.bin" --count 8
+if [ -e "$t1/should_not_exist.bin" ]; then
+  echo "stream-out file should not have been created on input validation error" >&2
+  exit 1
+fi
+
+# Missing --count with --stream-in
+expect_fail 2 'requires --count' \
+  --plan "$t1/plan.tsv" --stream-in "x=$t1/x_stream.bin"
+
+# Combining --batch-manifest with --stream-in
+expect_fail 2 'cannot combine --batch-manifest' \
+  --plan "$t1/plan.tsv" --batch-manifest "$t1/manifest.tsv" --stream-in "x=$t1/x_stream.bin" --count 8
+
+# Combining --calls with --count
+expect_fail 2 'cannot combine --calls' \
+  --plan "$t1/plan.tsv" --stream-in "x=$t1/x_stream.bin" --count 8 --calls 2
+
+# Bad column in --batch-manifest
+printf 'bogus:x=%s\n' "$t1/in_x_0.bin" >"$t1/bad_manifest.tsv"
+expect_fail 1 'unrecognized column' \
+  --plan "$t1/plan.tsv" --extent N=4 --weight "w_cli=$t1/w_cli.bin" \
+  --input "b_static=$t1/b_static.bin" --batch-manifest "$t1/bad_manifest.tsv"
+
+echo '--- Test 1 (2-kernel stream x8) ---'
+cat "$t1/stream.log"
+echo '--- Test 2 (2-kernel batch-manifest x4) ---'
+cat "$t1/manifest.log"
+echo '--- Test 3 (90-kernel DAG stream x4) ---'
+cat "$t3/dag90.log"
+echo 'Metal streaming, batch manifest, and 90-kernel DAG pooling tests passed'

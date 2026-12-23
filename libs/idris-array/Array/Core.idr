@@ -1272,3 +1272,340 @@ tabulateIO ([<] :< S m) act = fromPrim (actFrom1 m act)
 tabulateIO e act = case start e of
   Elementless empty => pure (Empty e empty)
   From i => fromPrim (actFrom e act i)
+
+------------------------------------------------------------------------------
+-- Direct-Style Linear Region Kernel (Zero-Closure, Int-Indexed, Zero-Copy)
+------------------------------------------------------------------------------
+
+-- Zero-byte linear capability token and erased-extent flat array handles.
+-- Private constructors guarantee rank-2 region confinement and prevent forging
+-- or mutating arrays after `closeRegion` permanently consumes `Tok r`.
+
+||| Zero-byte linear capability token for region `r`. Threaded at quantity 1
+||| through direct-style functions so every mutation is strictly sequenced with
+||| zero monadic closure allocation.
+export
+data Tok : (0 r : Type) -> Type where
+  MkTok : Tok r
+
+||| Witness that region `r`'s linear capability `Tok r` has been permanently
+||| consumed. Because no handle in `r` can ever be written again, every `Flat`
+||| in `r` may be frozen into an immutable `Vector` in O(1) with zero copy.
+export
+data Closed : (0 r : Type) -> Type where
+  MkClosed : Closed r
+
+||| Unboxed mutable flat array of `cap` elements scoped to erased region `r`.
+||| Both `r` and `cap` are quantity-0 erased; at runtime this is a single raw
+||| `ArrayData a` pointer with zero wrapper boxing.
+export
+data Flat : (0 r : Type) -> (0 cap : Nat) -> Type -> Type where
+  MkFlat : (slots : ArrayData a) -> Flat r cap a
+
+||| Read-only zero-wrapper view over a non-empty immutable `Vector n a`,
+||| supporting O(1) `Int`-indexed reads with zero `Nat`/`Fin` overhead.
+export
+data ROFlat : (0 n : Nat) -> Type -> Type where
+  MkROFlat : (slots : ArrayData a) -> ROFlat n a
+
+||| Uniquely owned linear unboxed flat array of `cap` elements (`0 cap` erased),
+||| supporting in-place `Int`-indexed mutation and O(1) zero-copy `freezeLFlat`.
+export
+data LFlat : (0 cap : Nat) -> Type -> Type where
+  MkLFlat : (slots : ArrayData a) -> LFlat cap a
+
+seqTok : Int -> (1 _ : Tok r) -> Tok r
+seqTok _ tok = tok
+
+pairTok : a -> (1 _ : Tok r) -> Res a (const (Tok r))
+pairTok x tok = x # tok
+
+writeFlatPrim : ArrayData a -> Int -> a -> PrimIO Int
+writeFlatPrim slots i v w =
+  let MkIORes _ w1 = prim__arraySet slots i v w
+  in MkIORes 0 w1
+
+swapFlatPrim : ArrayData a -> Int -> Int -> PrimIO Int
+swapFlatPrim slots i j w =
+  let MkIORes _ w1 = swapSlots slots i j w
+  in MkIORes 0 w1
+
+unwrapRegion : (1 _ : Res a (const (Tok ()))) -> a
+unwrapRegion (x # MkTok) = x
+
+||| Run a rank-2 region-polymorphic direct-style linear computation, discharging
+||| the linear `Tok r` at scope exit.
+export
+runRegion : ((0 r : Type) -> (1 _ : Tok r) -> Res a (const (Tok r))) -> a
+runRegion f = unwrapRegion (f () MkTok)
+
+||| Run a rank-2 region-polymorphic computation that permanently closes its
+||| linear `Tok r` (via `closeRegion`) before returning an unrestricted result
+||| (such as zero-copy frozen `Vector`s).
+export
+runRegionClosed : ((0 r : Type) -> (1 _ : Tok r) -> !* a) -> a
+runRegionClosed f = unrestricted (f () MkTok)
+
+||| Permanently consume region `r`'s linear write token `Tok r`, producing an
+||| unrestricted `Closed r` witness authorizing O(1) zero-copy freezing of any
+||| `Flat r cap a` allocated in region `r`.
+export
+closeRegion : (1 _ : Tok r) -> !* (Closed r)
+closeRegion MkTok = MkBang MkClosed
+
+||| Allocate a fresh `Flat r cap a` of `cap` elements initialized to `v`.
+export
+newFlat : (cap : Nat) -> a -> (1 _ : Tok r) -> Res (Flat r cap a) (const (Tok r))
+newFlat cap v tok =
+  pairTok (MkFlat (unsafePerformIO (fromPrim (prim__newArray (cast cap) v)))) tok
+
+public export
+clampNonNegInt : Int -> Int
+clampNonNegInt n = if n < 0 then 0 else n
+
+||| Allocate a fresh `Flat r (cast (clampNonNegInt n)) a` using a machine `Int`
+||| capacity (clamped to `>= 0`).
+export
+newFlatInt : (n : Int) -> a -> (1 _ : Tok r) -> Res (Flat r (cast (clampNonNegInt n)) a) (const (Tok r))
+newFlatInt n v tok =
+  pairTok (MkFlat (unsafePerformIO (fromPrim (prim__newArray (clampNonNegInt n) v)))) tok
+
+||| Read element at machine `Int` index `i` from a region-scoped `Flat`.
+export
+readFlat : Flat r cap a -> Int -> (1 _ : Tok r) -> Res a (const (Tok r))
+readFlat (MkFlat slots) i tok =
+  pairTok (unsafePerformIO (fromPrim (prim__arrayGet slots i))) tok
+
+||| Write `v` at machine `Int` index `i` in a region-scoped `Flat`.
+export
+writeFlat : Flat r cap a -> Int -> a -> (1 _ : Tok r) -> Tok r
+writeFlat (MkFlat slots) i v tok =
+  seqTok (unsafePerformIO (fromPrim (writeFlatPrim slots i v))) tok
+
+||| Swap elements at machine `Int` indices `i` and `j` in place.
+export
+swapFlat : Flat r cap a -> Int -> Int -> (1 _ : Tok r) -> Tok r
+swapFlat (MkFlat slots) i j tok =
+  seqTok (unsafePerformIO (fromPrim (swapFlatPrim slots i j))) tok
+
+||| Atomically swap `v` into index `i`, returning the previous element.
+export
+exchangeFlat : Flat r cap a -> Int -> a -> (1 _ : Tok r) -> Res a (const (Tok r))
+exchangeFlat (MkFlat slots) i v tok =
+  pairTok (unsafePerformIO (fromPrim (exchangeRaw slots i v))) tok
+
+||| Freeze a `Flat r cap a` into an immutable `Vector k a` in O(1) with ZERO
+||| copy, justified by `Closed r` (write token permanently consumed) and erased
+||| length proof `LTE k cap`.
+export
+freezeClosed : Closed r -> (k : Nat) -> {auto 0 fits : LTE k cap} -> Flat r cap a -> Vector k a
+freezeClosed _ Z _ = Empty ([<] :< Z) Refl
+freezeClosed _ (S m) (MkFlat slots) = Stored ([<] :< S m) slots
+
+||| Freeze all `cap` elements of a `Flat r cap a` into `Vector cap a` in O(1)
+||| with ZERO copy.
+export
+freezeClosedAll : Closed r -> (cap : Nat) -> Flat r cap a -> Vector cap a
+freezeClosedAll c cap arr = freezeClosed c cap {fits = reflexive} arr
+
+||| Obtain a zero-copy, zero-wrapper `ROFlat n a` for direct `Int`-indexed reads
+||| from an immutable `Vector n a`. Returns `Nothing` iff the vector is empty.
+export
+asROFlat : Vector n a -> Maybe (ROFlat n a)
+asROFlat (Empty _ _) = Nothing
+asROFlat (Stored _ slots) = Just (MkROFlat slots)
+
+||| Direct O(1) `Int`-indexed read from a read-only `ROFlat n a`.
+export
+readRO : ROFlat n a -> Int -> a
+readRO (MkROFlat slots) i = readSlot slots i
+
+||| Run a linear continuation with a fresh uniquely owned `LFlat cap a`.
+export
+withLFlat : (cap : Nat) -> a -> (1 _ : (1 _ : LFlat cap a) -> !* b) -> !* b
+withLFlat cap v k =
+  k (MkLFlat (unsafePerformIO (fromPrim (prim__newArray (cast cap) v))))
+
+||| Read element at machine `Int` index `i` from a linear `LFlat`, returning it
+||| with the array.
+export
+readLFlat : (1 _ : LFlat cap a) -> Int -> Res a (const (LFlat cap a))
+readLFlat (MkLFlat slots) i = readSlot slots i # MkLFlat slots
+
+||| Write `v` at machine `Int` index `i` in a linear `LFlat` in place.
+export
+writeLFlat : (1 _ : LFlat cap a) -> Int -> a -> LFlat cap a
+writeLFlat (MkLFlat slots) i v =
+  MkLFlat (unsafePerformIO (fromPrim (writeSlot slots i v)))
+
+||| Swap elements `i` and `j` in a linear `LFlat` in place.
+export
+swapLFlat : (1 _ : LFlat cap a) -> Int -> Int -> LFlat cap a
+swapLFlat (MkLFlat slots) i j =
+  MkLFlat (unsafePerformIO (fromPrim (swapSlots slots i j)))
+
+||| Consume a linear `LFlat cap a` and freeze its leading `k <= cap` elements
+||| into an immutable `Vector k a` in O(1) with ZERO copy.
+export
+freezeLFlat : (k : Nat) -> {auto 0 fits : LTE k cap} -> (1 _ : LFlat cap a) -> !* (Vector k a)
+freezeLFlat Z (MkLFlat _) = MkBang (Empty ([<] :< Z) Refl)
+freezeLFlat (S m) (MkLFlat slots) = MkBang (Stored ([<] :< S m) slots)
+
+fillFlatPrim : ArrayData a -> Int -> Int -> a -> PrimIO Int
+fillFlatPrim slots i end v w =
+  if i >= end then MkIORes 0 w
+  else let MkIORes _ w1 = prim__arraySet slots i v w
+       in fillFlatPrim slots (assert_smaller i (i + 1)) end v w1
+
+copyFlatPrim : ArrayData a -> Int -> ArrayData a -> Int -> Int -> PrimIO Int
+copyFlatPrim src si dst di left w =
+  if left <= 0 then MkIORes 0 w
+  else let MkIORes x w1 = prim__arrayGet src si w
+           MkIORes _ w2 = prim__arraySet dst di x w1
+       in copyFlatPrim src (si + 1) dst (di + 1) (assert_smaller left (left - 1)) w2
+
+||| Fill `[start, start + count)` of a `Flat` array with `v` in a tight unboxed
+||| `Int` loop.
+export
+fillFlatRange : Flat r cap a -> (start, count : Int) -> a -> (1 _ : Tok r) -> Tok r
+fillFlatRange (MkFlat slots) start count v tok =
+  if count <= 0 then tok
+  else seqTok (unsafePerformIO (fromPrim (fillFlatPrim slots start (start + count) v))) tok
+
+||| Copy `count` elements from `src[srcOff..]` into `dst[dstOff..]` in a tight
+||| unboxed `Int` loop.
+export
+copyFlatRange : Flat r capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
+                (1 _ : Tok r) -> Tok r
+copyFlatRange (MkFlat src) srcOff (MkFlat dst) dstOff count tok =
+  if count <= 0 then tok
+  else seqTok (unsafePerformIO (fromPrim (copyFlatPrim src srcOff dst dstOff count))) tok
+
+||| Copy `count` elements from immutable `ROFlat` `src[srcOff..]` into `dst[dstOff..]`.
+export
+copyROToFlat : ROFlat capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
+               (1 _ : Tok r) -> Tok r
+copyROToFlat (MkROFlat src) srcOff (MkFlat dst) dstOff count tok =
+  if count <= 0 then tok
+  else seqTok (unsafePerformIO (fromPrim (copyFlatPrim src srcOff dst dstOff count))) tok
+
+------------------------------------------------------------------------------
+-- Direct-Style Zero-Box Linear Region Kernel (`PrimIO` / `IORes` Receipt)
+------------------------------------------------------------------------------
+
+||| Run a rank-2 region-polymorphic direct-style computation using Idris 2's
+||| zero-box linear `PrimIO` / `IORes` receipt threading. Every `readFlatW`,
+||| `writeFlatW`, and scalar-record return lowers directly to unboxed loads,
+||| stores, and CPU registers with zero receipt cells and zero closures.
+export
+runFlatW : ((0 r : Type) -> PrimIO a) -> a
+runFlatW f = unsafePerformIO (fromPrim (f ()))
+
+||| Two-phase rank-2 region runner: `build` mutates region-scoped `Flat r`
+||| arrays via zero-box `PrimIO`, permanently ending the mutable phase upon
+||| returning `res r`, then passes `Closed r` to `freeze` for O(1) zero-copy
+||| `freezeClosed` / `freezeClosedAll`.
+export
+runFlatWClosed : {0 res : (0 r : Type) -> Type} ->
+                 ((0 r : Type) -> PrimIO (res r)) ->
+                 ((0 r : Type) -> Closed r -> res r -> a) -> a
+runFlatWClosed build freeze =
+  let r = unsafePerformIO (fromPrim (build ()))
+  in freeze () MkClosed r
+
+||| Allocate a fresh `Flat r cap a` of `cap` elements initialized to `v`.
+export
+newFlatW : (cap : Nat) -> a -> PrimIO (Flat r cap a)
+newFlatW cap v w0 =
+  let MkIORes slots w1 = prim__newArray (cast cap) v w0
+  in MkIORes (MkFlat slots) w1
+
+||| Allocate a fresh `Flat r (cast (clampNonNegInt n)) a` using a machine `Int`
+||| capacity (clamped to `>= 0`).
+export
+newFlatWInt : (n : Int) -> a -> PrimIO (Flat r (cast (clampNonNegInt n)) a)
+newFlatWInt n v w0 =
+  let MkIORes slots w1 = prim__newArray (clampNonNegInt n) v w0
+  in MkIORes (MkFlat slots) w1
+
+||| Read element at machine `Int` index `i` from a region-scoped `Flat`.
+export
+readFlatW : Flat r cap a -> Int -> PrimIO a
+readFlatW (MkFlat slots) i w = prim__arrayGet slots i w
+
+||| Write `v` at machine `Int` index `i` in a region-scoped `Flat`.
+export
+writeFlatW : Flat r cap a -> Int -> a -> PrimIO ()
+writeFlatW (MkFlat slots) i v w = prim__arraySet slots i v w
+
+||| Swap elements at machine `Int` indices `i` and `j` in place.
+export
+swapFlatW : Flat r cap a -> Int -> Int -> PrimIO ()
+swapFlatW (MkFlat slots) i j w =
+  let MkIORes _ w1 = swapSlots slots i j w
+  in MkIORes () w1
+
+||| Atomically swap `v` into index `i`, returning the previous element.
+export
+exchangeFlatW : Flat r cap a -> Int -> a -> PrimIO a
+exchangeFlatW (MkFlat slots) i v w = exchangeRaw slots i v w
+
+fillFlatWPrim : ArrayData a -> Int -> Int -> a -> PrimIO ()
+fillFlatWPrim slots i end v w =
+  if i >= end then MkIORes () w
+  else let MkIORes _ w1 = prim__arraySet slots i v w
+       in fillFlatWPrim slots (assert_smaller i (i + 1)) end v w1
+
+copyFlatWPrim : ArrayData a -> Int -> ArrayData a -> Int -> Int -> PrimIO ()
+copyFlatWPrim src si dst di left w =
+  if left <= 0 then MkIORes () w
+  else let MkIORes x w1 = prim__arrayGet src si w
+           MkIORes _ w2 = prim__arraySet dst di x w1
+       in copyFlatWPrim src (si + 1) dst (di + 1) (assert_smaller left (left - 1)) w2
+
+||| Fill `[start, start + count)` of a `Flat` array with `v` in a tight unboxed
+||| `Int` loop.
+export
+fillFlatWRange : Flat r cap a -> (start, count : Int) -> a -> PrimIO ()
+fillFlatWRange (MkFlat slots) start count v w =
+  if count <= 0 then MkIORes () w
+  else fillFlatWPrim slots start (start + count) v w
+
+||| Copy `count` elements from `src[srcOff..]` into `dst[dstOff..]` in a tight
+||| unboxed `Int` loop.
+export
+copyFlatWRange : Flat r capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
+                 PrimIO ()
+copyFlatWRange (MkFlat src) srcOff (MkFlat dst) dstOff count w =
+  if count <= 0 then MkIORes () w
+  else copyFlatWPrim src srcOff dst dstOff count w
+
+||| Copy `count` elements from immutable `ROFlat` `src[srcOff..]` into `dst[dstOff..]`.
+export
+copyROToFlatW : ROFlat capS a -> (srcOff : Int) -> Flat r capD a -> (dstOff, count : Int) ->
+                PrimIO ()
+copyROToFlatW (MkROFlat src) srcOff (MkFlat dst) dstOff count w =
+  if count <= 0 then MkIORes () w
+  else copyFlatWPrim src srcOff dst dstOff count w
+
+tabIntAfter : (Int -> IO a) -> ArrayData a -> Int -> Int -> PrimIO ()
+tabIntAfter act slots i end w =
+  if i >= end then MkIORes () w
+  else let MkIORes v w1 = toPrim (act i) w
+           MkIORes _ w2 = prim__arraySet slots i v w1
+       in tabIntAfter act slots (assert_smaller i (i + 1)) end w2
+
+tabIntInit : (m : Nat) -> (Int -> IO a) -> PrimIO (Vector (S m) a)
+tabIntInit m act w =
+  let len : Int = cast (S m)
+      MkIORes v0 w1 = toPrim (act 0) w
+      MkIORes slots w2 = prim__newArray len v0 w1
+      MkIORes _ w3 = tabIntAfter act slots 1 len w2
+  in MkIORes (Stored ([<] :< S m) slots) w3
+
+||| Build a 1D `Vector n a` in `IO` using a tight raw-`Int` index loop `[0..n-1]`,
+||| with zero `Nat`/`Fin` index allocation and zero secondary copy.
+export
+tabulateIntIO : (n : Nat) -> (Int -> IO a) -> IO (Vector n a)
+tabulateIntIO Z _ = pure (Empty ([<] :< Z) Refl)
+tabulateIntIO (S m) act = fromPrim (tabIntInit m act)
