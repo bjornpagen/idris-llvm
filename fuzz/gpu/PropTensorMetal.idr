@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Property 1: Swarm-generated fused elementwise, reduction, online softmax,
-||| Welford layernorm, GEMV, and multi-tile GEMM tensor kernels lowered through
-||| `UOp.Pass.Rangeify` + `UOp.Schedule` + `UOp.Emit.Metal` and verified LIVE on
-||| Apple Silicon GPU against an exact FP64 CPU reference oracle (`Oracle.withinUlp`)
-||| with bit-exact 2-dispatch determinism (`DET=1`) and zero NaN/Inf drift.
+||| Generated elementwise, GEMV, GEMM, reduction, softmax and layernorm graphs.
+||| Exercise the production scheduler and Metal emitter on M2 Max. Check two
+||| separately poisoned outputs bit-for-bit and compare to a CPU FP64 reference.
 module PropTensorMetal
 
 import Data.Bits
+import Array.Device.Graph
+import Data.Either
 import Data.Fin
 import Data.List
 import Data.Maybe
@@ -22,7 +22,7 @@ import UOp.Emit.GpuCommon
 import UOp.Emit.Metal
 import UOp.Module
 import UOp.Op
-import UOp.Pass.Rangeify
+import UOp.Schedule.Contraction
 import UOp.Schedule.Legality
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -168,30 +168,20 @@ Finite TensorFeat where
 ------------------------------------------------------------------------------
 
 public export
-data GemmPlanKind = PlanDirectM2 | PlanDirectM6 | PlanTgSwizzleM6 | PlanMetal4
-
-public export
-Eq GemmPlanKind where
-  PlanDirectM2    == PlanDirectM2    = True
-  PlanDirectM6    == PlanDirectM6    = True
-  PlanTgSwizzleM6 == PlanTgSwizzleM6 = True
-  PlanMetal4      == PlanMetal4      = True
-  _               == _               = False
+data GemmPlanKind = Direct | Matrix
 
 public export
 Show GemmPlanKind where
-  show PlanDirectM2    = "M2-Direct"
-  show PlanDirectM6    = "M6-Direct"
-  show PlanTgSwizzleM6 = "M6-TgSwizzle"
-  show PlanMetal4      = "M4-Coop"
+  show Direct = "strict"
+  show Matrix = "matrix"
 
 public export
 data TensorCase : Type where
   TCaseElem1D    : ElemDType -> (len, bcastM, padW : Nat) -> (usePad : Bool) -> List ElemOp
                  -> (scale, shift : Double) -> Bits64 -> TensorCase
   TCaseReduceRow : RowRedOp -> (rows, cols : Nat) -> Bits64 -> TensorCase
-  TCaseSoftmax   : ElemDType -> (rows, cols, tgX : Nat) -> Bits64 -> TensorCase
-  TCaseLayerNorm : (withAffine : Bool) -> (rows, cols, tgX : Nat) -> Bits64 -> TensorCase
+  TCaseSoftmax   : ElemDType -> (rows, cols : Nat) -> Bits64 -> TensorCase
+  TCaseLayerNorm : (withAffine : Bool) -> (rows, cols : Nat) -> Bits64 -> TensorCase
   TCaseGemm      : GemmMode -> GemmPlanKind -> (m, n, k : Nat) -> Bits64 -> TensorCase
   TCaseGemv      : ElemDType -> (rows, cols : Nat) -> Bits64 -> TensorCase
 
@@ -204,11 +194,11 @@ Show TensorCase where
     ++ ", seed=" ++ show sd ++ ")"
   show (TCaseReduceRow op r c sd) =
     "ReduceRow(" ++ show op ++ ", " ++ show r ++ "x" ++ show c ++ ", seed=" ++ show sd ++ ")"
-  show (TCaseSoftmax dt r c tg sd) =
-    "Softmax(" ++ show dt ++ ", " ++ show r ++ "x" ++ show c ++ ", tg=" ++ show tg ++ ", seed=" ++ show sd ++ ")"
-  show (TCaseLayerNorm aff r c tg sd) =
+  show (TCaseSoftmax dt r c sd) =
+    "Softmax(" ++ show dt ++ ", " ++ show r ++ "x" ++ show c ++ ", seed=" ++ show sd ++ ")"
+  show (TCaseLayerNorm aff r c sd) =
     "LayerNorm(" ++ (if aff then "affine" else "plain") ++ ", " ++ show r ++ "x" ++ show c
-    ++ ", tg=" ++ show tg ++ ", seed=" ++ show sd ++ ")"
+    ++ ", seed=" ++ show sd ++ ")"
   show (TCaseGemm md pl m n k sd) =
     "GEMM(" ++ show md ++ ", " ++ show pl ++ ", " ++ show m ++ "x" ++ show n ++ "x" ++ show k
     ++ ", seed=" ++ show sd ++ ")"
@@ -218,28 +208,6 @@ Show TensorCase where
 ------------------------------------------------------------------------------
 -- 3. Emit + Schedule + Live M2 Max Execution
 ------------------------------------------------------------------------------
-
-ceilDivN : Nat -> Nat -> Nat
-ceilDivN _ Z = 1
-ceilDivN a b = max 1 (natCeilDiv a b)
-
-metalCfgFor : GemmPlanKind -> MetalEmitConfig
-metalCfgFor PlanDirectM2    = defaultMetalM2Config
-metalCfgFor PlanDirectM6    = defaultMetalM6Config
-metalCfgFor PlanTgSwizzleM6 = MkMetalEmitConfig GpuMetalM6 (PlanSimdgroup StageThreadgroup (RasterSerpentineM 31)) True Nothing
-metalCfgFor PlanMetal4      = metal4CoopTensorConfig
-
-emitVerifiedMetal : MetalEmitConfig -> FnGraph -> Either String String
-emitVerifiedMetal cfg fg0 =
-  let (fg, _) = scheduleRangeifyAxes targetMetalM6 fg0
-  in case verifyFn PhPostArrays emptyTypeEnv [] fg of
-       Left err => Left ("verifyFn failed for " ++ fg.fnName ++ ": " ++ show err)
-       Right _ =>
-         case extractGpuKernelFromFn targetMetalM6 Nothing fg of
-           Nothing => Left ("extractGpuKernelFromFn returned Nothing for " ++ fg.fnName)
-           Just sp => do
-             res <- emitMetalWithConfig cfg (MkUIRModule fg.fnName [] [fg]) [sp] targetMetalM6
-             Right res.mslSource
 
 record EmittedPlan where
   constructor MkEmittedPlan
@@ -259,84 +227,61 @@ record EmittedPlan where
   absFloor : Double
   mslSrc   : String
 
-checkGemmSched : (hw : HwProfile) -> (sh : KernelShape) -> Either String ()
-checkGemmSched hw sh =
-  case checkSchedule hw sh [] of
-    Left err => Left ("checkSchedule failed: " ++ show err)
-    Right _  => Right ()
+-- Use fixed dimensions in the checked graph. The host supplies only
+-- buffers, and receives the launch geometry from bindLaunch.
+ro : Nat -> ElemDType -> Nat -> LaunchArg
+ro slot dt n = BufferArg slot ParamReadOnly (TLArray 1 (elemTyOf dt)) (n * (if dt == EF16 then 2 else 4))
+
+rw : Nat -> ElemDType -> Nat -> LaunchArg
+rw slot dt n = BufferArg slot ParamReadWrite (TLArray 1 (elemTyOf dt)) (n * (if dt == EF16 then 2 else 4))
+
+prepare : String -> String -> FnGraph -> List LaunchArg -> PlanRequest ProfMetalM2Max ->
+          Nat -> Nat -> Nat -> Bits64 -> Double -> Double -> String ->
+          Bool -> Bits64 -> Double -> Either String EmittedPlan
+prepare kind dt fg args req m n k seed a b ops half ulps eps = do
+  vk <- verifyKernel (gpuProfileTarget ProfMetalM2Max) fg
+  spec <- mapFst show (planGpuKernel ProfMetalM2Max req vk)
+  bound <- mapFst show (bindLaunch spec args)
+  let DispatchRun gx gy 1 tx ty 1 = boundGrid bound | _ => Left "expected nonempty 2D dispatch"
+  msl <- emitMetal [boundSpec bound]
+  pure (MkEmittedPlan kind dt fg.fnName m n k seed a b ops tx ty gx gy 40 half ulps eps msl)
 
 compileTensorCase : TensorCase -> Either String EmittedPlan
-compileTensorCase (TCaseElem1D dt len bcastM padW usePad ops sc sh sd) =
-  let fnName = "fuzz_elem_" ++ show dt
-      fg     = mkElem1DFn fnName dt padW usePad ops
-      pref : List String
-      pref   = if usePad then ["PADSLICE"] else []
-      chain  = joinBy "," (pref ++ map show ops)
-      tgX : Nat
-      tgX    = 64
-      gdX    = ceilDivN len tgX
-      is16   = dt == DtF16
-  in do
-    msl <- emitVerifiedMetal defaultMetalM6Config fg
-    Right (MkEmittedPlan "ELEM1D" (show dt) fnName bcastM len padW sd sc sh chain
-                         tgX 1 gdX 1 32 is16 (if is16 then 4 else 8) (if is16 then 4.0e-3 else 1.0e-6) msl)
-compileTensorCase (TCaseReduceRow rop rows cols sd) =
-  let fnName = "fuzz_reduce_" ++ show rop
-      fg     = mkReduceRowFn fnName rop
-      tgX : Nat
-      tgX    = 256
-      gdX    = ceilDivN rows 8
-  in do
-    msl <- emitVerifiedMetal defaultMetalM6Config fg
-    Right (MkEmittedPlan "REDUCE_ROW" "F32" fnName rows cols 1 sd 0.0 0.0 (show rop)
-                         tgX 1 gdX 1 32 False 12 1.5e-6 msl)
-compileTensorCase (TCaseSoftmax dt rows cols tgX sd) =
-  let fnName = "fuzz_softmax_" ++ show dt
-      fg     = mkSoftmaxFn fnName dt
-      is16   = dt == DtF16
-  in do
-    msl <- emitVerifiedMetal defaultMetalM6Config fg
-    Right (MkEmittedPlan "SOFTMAX" (show dt) fnName rows cols 1 sd 0.0 0.0 "-"
-                         tgX 1 rows 1 32 is16 (if is16 then 4 else 12) (if is16 then 4.0e-3 else 1.5e-6) msl)
-compileTensorCase (TCaseLayerNorm withAff rows cols tgX sd) =
-  let fnName = if withAff then "fuzz_ln_aff" else "fuzz_ln_plain"
-      fg     = mkLayerNormFn fnName withAff
-      kStr   = if withAff then "LAYERNORM_AFFINE" else "LAYERNORM"
-  in do
-    msl <- emitVerifiedMetal defaultMetalM6Config fg
-    Right (MkEmittedPlan kStr "F32" fnName rows cols 1 sd 1.0e-5 0.0 "-"
-                         tgX 1 rows 1 32 False 24 2.0e-6 msl)
-compileTensorCase (TCaseGemm mode plan m n k sd) =
-  let fnName = "fuzz_gemm_" ++ show mode
-      cfg    = metalCfgFor plan
-      inTy   = case mode of GmF16 => TF16; GmF16F32 => TF16; _ => TF32
-      tc     = tileConfigForMetal cfg.tier inTy Nothing
-      tgX    = tc.sgM * tc.sgN * 32
-      gdX    = ceilDivN n tc.tileN
-      gdY    = ceilDivN m tc.tileM
-      fg     = mkGemmFn fnName mode
-      kStr   = case mode of GmBiasReluF32 => "GEMM_BIAS_RELU"; _ => "GEMM"
-      dtStr  = case mode of GmF16 => "F16"; GmF16F32 => "F16_F32"; _ => "F32"
-      is16   = mode == GmF16
-      mslVer : Nat
-      mslVer = if plan == PlanMetal4 then 40 else 32
-  in do
-    checkGemmSched (hwProfileFor HwMetalM6) (shapeForKind KGemm)
-    msl <- emitVerifiedMetal cfg fg
-    Right (MkEmittedPlan kStr dtStr fnName m n k sd 0.0 0.0 "-"
-                         tgX 1 gdX gdY mslVer is16 (if is16 then 8 else 24) (if is16 then 6.0e-3 else 2.0e-6) msl)
-compileTensorCase (TCaseGemv dt rows cols sd) =
-  let fnName = "fuzz_gemv_" ++ show dt
-      fg     = mkGemvFn fnName dt
-      tgX : Nat
-      tgX    = 256
-      gdX    = ceilDivN rows 8
-      is16   = dt == DtF16
-  in do
-    msl <- emitVerifiedMetal defaultMetalM6Config fg
-    Right (MkEmittedPlan "GEMV" (show dt) fnName rows 1 cols sd 0.0 0.0 "-"
-                         tgX 1 gdX 1 32 is16 (if is16 then 8 else 24) (if is16 then 6.0e-3 else 2.0e-6) msl)
-
+compileTensorCase (TCaseElem1D dt n m pad padded ops a b seed) =
+  let fg = mkElem1DFn "fuzz_elem" dt n m pad padded ops a b
+      chain = joinBy "," ((if padded then ["PADSLICE"] else []) ++ map show ops)
+  in prepare "ELEM1D" (show dt) fg [ro 1 dt n, ro 2 dt m, rw 3 dt n] ReqElement
+             m n pad seed a b chain (dt==EF16) (if dt==EF16 then 4 else 8) (if dt==EF16 then 4.0e-3 else 1.0e-6)
+compileTensorCase (TCaseReduceRow op m n seed) =
+  prepare "REDUCE_ROW" "F32" (mkRowReduce "fuzz_reduce" EF32 m n op False)
+          [ro 1 EF32 (m*n),rw 2 EF32 m] ReqWarpReduce
+          m n 1 seed 0.0 0.0 (show op) False 12 1.5e-6
+compileTensorCase (TCaseSoftmax dt m n seed) =
+  prepare "SOFTMAX" (show dt) (mkNorm "fuzz_softmax" dt m n True False)
+          [ro 1 dt (m*n),rw 2 dt (m*n)] ReqGroupReduce
+          m n 1 seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 4 else 12) (if dt==EF16 then 4.0e-3 else 1.5e-6)
+compileTensorCase (TCaseLayerNorm affine m n seed) =
+  prepare (if affine then "LAYERNORM_AFFINE" else "LAYERNORM") "F32"
+          (mkNorm "fuzz_norm" EF32 m n False affine)
+          (if affine then [ro 1 EF32 (m*n),ro 2 EF32 n,ro 3 EF32 n,rw 4 EF32 (m*n)]
+           else [ro 1 EF32 (m*n),rw 2 EF32 (m*n)]) ReqGroupReduce
+          m n 1 seed 1.0e-5 0.0 "-" False 24 2.0e-6
+compileTensorCase (TCaseGemm mode plan m n k seed) =
+  let bias = mode == GmBiasReluF32
+      dt = if mode == GmF16 || mode == GmF16F32 then EF16 else EF32
+      out = if mode == GmF16 then EF16 else EF32
+      args = [ro 1 dt (m*k),ro 2 dt (k*n),rw 3 out (m*n)] ++ (if bias then [ro 4 EF32 n] else [])
+      prec = case mode of GmF16 => PrecF16F32CastF16; GmF16F32 => PrecF16F32; _ => PrecF32
+      fp = case plan of Direct => fpContractStrict; Matrix => MkFpContract True True False False False
+      fg = if bias then mkBiased "fuzz_biased" m n k
+           else denseGraph "fuzz_gemm" (FixedRows m) n k prec RhsNormal fp 0
+      req = case plan of Direct => ReqElement; Matrix => ReqMatrixAuto
+  in prepare (if bias then "GEMM_BIAS_RELU" else "GEMM") (if mode == GmF16F32 then "F16_F32" else show dt)
+             fg args req m n k seed 0.0 0.0 "-" (out==EF16) (if out==EF16 then 8 else 24) (if out==EF16 then 6.0e-3 else 2.0e-6)
+compileTensorCase (TCaseGemv dt m k seed) =
+  prepare "GEMV" (show dt) (mkRowReduce "fuzz_gemv" dt m k RedAdd True)
+          [ro 1 dt (m*k),ro 2 dt k,rw 3 dt m] ReqWarpReduce
+          m 1 k seed 0.0 0.0 "-" (dt==EF16) (if dt==EF16 then 8 else 24) (if dt==EF16 then 6.0e-3 else 2.0e-6)
 isOddDim : Nat -> Bool
 isOddDim n = mod n 2 == 1
 
@@ -369,9 +314,9 @@ situationsOf tc =
       ++ (if isOddDim n then [FtOddTailShape] else [])
     rawFeats (TCaseReduceRow _ r c _) =
       FtReduceRow :: (if isOddDim r || isOddDim c then [FtOddTailShape] else [])
-    rawFeats (TCaseSoftmax _ r c _ _) =
+    rawFeats (TCaseSoftmax _ r c _) =
       FtSoftmax :: (if isOddDim r || isOddDim c then [FtOddTailShape] else [])
-    rawFeats (TCaseLayerNorm _ r c _ _) =
+    rawFeats (TCaseLayerNorm _ r c _) =
       FtLayerNorm :: (if isOddDim r || isOddDim c then [FtOddTailShape] else [])
     rawFeats (TCaseGemm md pl m n k _) =
       let f0 = case md of
@@ -382,7 +327,7 @@ situationsOf tc =
           fOdd : List TensorFeat
           fOdd = if isOddDim m || isOddDim n || isOddDim k then [FtOddTailShape] else []
           fMul : List TensorFeat
-          fMul = if m > 64 || n > 64 || pl == PlanTgSwizzleM6 then [FtMultiTileSwizzle] else []
+          fMul = if m > 64 || n > 64 then [FtMultiTileSwizzle] else []
       in f0 :: (fOdd ++ fMul)
     rawFeats (TCaseGemv _ r c _) =
       FtGemv :: (if isOddDim r || isOddDim c then [FtOddTailShape] else [])
@@ -391,9 +336,18 @@ runPlanOnMetal : MetalServer -> (String -> String) -> TensorCase -> Either Strin
 runPlanOnMetal srv mutateMsl tc = do
   plan <- compileTensorCase tc
   let msl = mutateMsl plan.mslSrc
+  -- Reject a missing team arrival before submitting a racy shader.
+  let arrivals = \src => length (filter (isPrefixOf "threadgroup_barrier(") (words src))
+  unless (arrivals msl == arrivals plan.mslSrc) (Left "missing threadgroup barrier")
   res <- execTensorSync srv plan.kindStr plan.dtStr plan.fnName
                         plan.m plan.n plan.k plan.seed plan.auxA plan.auxB plan.chain
-                        plan.tgX plan.tgY plan.gdX plan.gdY plan.mslVer msl
+                        plan.tgX plan.tgY plan.gdX plan.gdY plan.mslVer plan.absFloor msl
+  let expected = case tc of
+        TCaseElem1D _ n _ _ _ _ _ _ _ => n
+        TCaseReduceRow _ r _ _ => r
+        _ => plan.m * plan.n
+  unless (expected > 0 && expected == res.totalElems && res.worstIdx < expected &&
+          res.psoMaxThreads >= plan.tgX * plan.tgY) (Left "unverified Metal launch or result count")
   judgeTensorRes (show tc) plan.isF16Out plan.ulpTol plan.absFloor res
   Right (situationsOf tc)
 
@@ -428,8 +382,6 @@ gemvRowSizes = [1, 7, 17, 31, 33, 63, 64, 65, 129]
 gemmDims : List Nat
 gemmDims = [1, 7, 17, 31, 33, 63, 64, 65, 96, 129]
 
-tgSizes : List Nat
-tgSizes = [32, 64, 128, 256]
 
 elemScales : List Double
 elemScales = [-0.75, -0.5, -0.25, 0.25, 0.5, 0.75]
@@ -438,7 +390,7 @@ elemShifts : List Double
 elemShifts = [-0.5, -0.25, 0.0, 0.25, 0.5]
 
 dtChoices : List ElemDType
-dtChoices = [DtF32, DtF16]
+dtChoices = [EF32, EF16]
 
 transcendOps : List ElemOp
 transcendOps = [OpExp2, OpLog2, OpRsqrt]
@@ -446,11 +398,6 @@ transcendOps = [OpExp2, OpLog2, OpRsqrt]
 redOps : List RowRedOp
 redOps = [RedAdd, RedMax, RedMin]
 
-gemmPlansAll : List GemmPlanKind
-gemmPlansAll = [PlanDirectM2, PlanDirectM6, PlanTgSwizzleM6, PlanMetal4]
-
-gemmPlansM6 : List GemmPlanKind
-gemmPlansM6 = [PlanDirectM6, PlanTgSwizzleM6, PlanMetal4]
 
 gemmF16Modes : List GemmMode
 gemmF16Modes = [GmF16, GmF16F32]
@@ -477,7 +424,7 @@ famSwarmArms =
 
 genElemCase : Swarm TensorFeat -> Gen TensorCase
 genElemCase sw = do
-  dt     <- pickList DtF32 dtChoices
+  dt     <- pickList EF32 dtChoices
   len    <- pickList 33 oddAndPow2Sizes
   bcastM <- pickList 7 bcastSizes
   usePad <- swarmKeep sw FtElemPadSlice
@@ -520,21 +467,19 @@ genTensorCaseSwarm = do
       sd <- pickBits64
       pure (TCaseReduceRow op r c sd)
     FtSoftmax => do
-      dt <- pickList DtF32 dtChoices
+      dt <- pickList EF32 dtChoices
       r  <- pickList 7 normRowSizes
       c  <- pickList 33 oddAndPow2Sizes
-      tg <- pickList 64 tgSizes
       sd <- pickBits64
-      pure (TCaseSoftmax dt r c tg sd)
+      pure (TCaseSoftmax dt r c sd)
     FtLayerNorm => do
       aff <- genBool
       r   <- pickList 7 normRowSizes
       c   <- pickList 33 oddAndPow2Sizes
-      tg  <- pickList 64 tgSizes
       sd  <- pickBits64
-      pure (TCaseLayerNorm aff r c tg sd)
+      pure (TCaseLayerNorm aff r c sd)
     FtGemmF32 => do
-      pl <- pickList PlanDirectM6 gemmPlansAll
+      let pl = Direct
       m  <- pickList 33 gemmDims
       n  <- pickList 33 gemmDims
       k  <- pickList 17 gemmDims
@@ -542,21 +487,21 @@ genTensorCaseSwarm = do
       pure (TCaseGemm GmF32 pl m n k sd)
     FtGemmF16 => do
       md <- pickList GmF16 gemmF16Modes
-      pl <- pickList PlanDirectM6 gemmPlansAll
+      pl <- pickList Direct [Direct,Matrix]
       m  <- pickList 33 gemmDims
       n  <- pickList 33 gemmDims
       k  <- pickList 17 gemmDims
       sd <- pickBits64
       pure (TCaseGemm md pl m n k sd)
     FtGemmBiasRelu => do
-      pl <- pickList PlanDirectM6 gemmPlansM6
+      let pl = Direct
       m  <- pickList 33 gemmDims
       n  <- pickList 33 gemmDims
       k  <- pickList 17 gemmDims
       sd <- pickBits64
       pure (TCaseGemm GmBiasReluF32 pl m n k sd)
     FtGemv => do
-      dt <- pickList DtF32 dtChoices
+      dt <- pickList EF32 dtChoices
       r  <- pickList 17 gemvRowSizes
       c  <- pickList 33 oddAndPow2Sizes
       sd <- pickBits64
@@ -564,22 +509,22 @@ genTensorCaseSwarm = do
     _ => genElemCase sw
 
 genForSit : TensorFeat -> Gen TensorCase
-genForSit FtElemAffine       = pure (TCaseElem1D DtF32 33 7 0 False [OpAffine] 0.5 0.25 11)
-genForSit FtElemRelu         = pure (TCaseElem1D DtF32 31 7 0 False [OpRelu] 0.5 0.0 12)
-genForSit FtElemSilu         = pure (TCaseElem1D DtF32 65 7 0 False [OpSilu] 0.5 0.0 13)
-genForSit FtElemGelu         = pure (TCaseElem1D DtF16 63 7 0 False [OpGelu] 0.5 0.0 14)
-genForSit FtElemTranscend    = pure (TCaseElem1D DtF32 129 7 0 False [OpExp2, OpLog2, OpRsqrt] 0.5 0.0 15)
-genForSit FtElemBcast        = pure (TCaseElem1D DtF32 65 7 0 False [OpBcast] 0.5 0.0 16)
-genForSit FtElemPadSlice     = pure (TCaseElem1D DtF32 33 7 2 True  [OpAffine] 0.5 0.25 17)
+genForSit FtElemAffine       = pure (TCaseElem1D EF32 33 7 0 False [OpAffine] 0.5 0.25 11)
+genForSit FtElemRelu         = pure (TCaseElem1D EF32 31 7 0 False [OpRelu] 0.5 0.0 12)
+genForSit FtElemSilu         = pure (TCaseElem1D EF32 65 7 0 False [OpSilu] 0.5 0.0 13)
+genForSit FtElemGelu         = pure (TCaseElem1D EF16 63 7 0 False [OpGelu] 0.5 0.0 14)
+genForSit FtElemTranscend    = pure (TCaseElem1D EF32 129 7 0 False [OpExp2, OpLog2, OpRsqrt] 0.5 0.0 15)
+genForSit FtElemBcast        = pure (TCaseElem1D EF32 65 7 0 False [OpBcast] 0.5 0.0 16)
+genForSit FtElemPadSlice     = pure (TCaseElem1D EF32 33 7 2 True  [OpAffine] 0.5 0.25 17)
 genForSit FtReduceRow        = pure (TCaseReduceRow RedAdd 17 65 18)
-genForSit FtSoftmax          = pure (TCaseSoftmax DtF32 7 65 256 19)
-genForSit FtLayerNorm        = pure (TCaseLayerNorm True 7 65 256 20)
-genForSit FtGemmF32          = pure (TCaseGemm GmF32 PlanDirectM6 65 33 17 21)
-genForSit FtGemmF16          = pure (TCaseGemm GmF16 PlanTgSwizzleM6 65 129 33 22)
-genForSit FtGemmBiasRelu     = pure (TCaseGemm GmBiasReluF32 PlanMetal4 33 65 31 23)
-genForSit FtGemv             = pure (TCaseGemv DtF16 33 129 24)
-genForSit FtOddTailShape     = pure (TCaseGemm GmF32 PlanDirectM6 17 31 7 25)
-genForSit FtMultiTileSwizzle = pure (TCaseGemm GmF16 PlanTgSwizzleM6 129 129 33 26)
+genForSit FtSoftmax          = pure (TCaseSoftmax EF32 7 65 19)
+genForSit FtLayerNorm        = pure (TCaseLayerNorm True 7 65 20)
+genForSit FtGemmF32          = pure (TCaseGemm GmF32 Direct 65 33 17 21)
+genForSit FtGemmF16          = pure (TCaseGemm GmF16 Matrix 65 129 33 22)
+genForSit FtGemmBiasRelu     = pure (TCaseGemm GmBiasReluF32 Direct 33 65 31 23)
+genForSit FtGemv             = pure (TCaseGemv EF16 33 129 24)
+genForSit FtOddTailShape     = pure (TCaseGemm GmF32 Direct 17 31 7 25)
+genForSit FtMultiTileSwizzle = pure (TCaseGemm GmF16 Matrix 129 129 33 26)
 
 ------------------------------------------------------------------------------
 -- 5. Planted Kill Mutators (Verified 100% Killed on Witness Phase)

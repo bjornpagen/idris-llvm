@@ -57,7 +57,9 @@ export
 covering
 startMetalServer : String -> IO (Either String MetalServer)
 startMetalServer binPath = do
-  Right sp <- popen2 (binPath ++ " --server")
+  let True = isPrefixOf "/" binPath && not (isInfixOf "'" binPath)
+    | False => pure (Left "expected an absolute Metal peer path without apostrophes")
+  Right sp <- popen2 ("exec '" ++ binPath ++ "' --server")
     | Left err => pure (Left ("failed to launch metal_oracle: " ++ show err))
   Right () <- fPutStr sp.input "PING\n"
     | Left err => pure (Left ("failed PING write: " ++ show err))
@@ -81,15 +83,17 @@ queryMetalStats srv = do
 
 export
 covering
-stopMetalServer : MetalServer -> IO ()
+stopMetalServer : MetalServer -> IO Bool
 stopMetalServer srv = do
-  _ <- fPutStr srv.proc.input "QUIT\n"
+  sent <- fPutStr srv.proc.input "QUIT\n"
   fflush srv.proc.input
-  _ <- fGetLine srv.proc.output
+  line <- fGetLine srv.proc.output
   closeFile srv.proc.input
   closeFile srv.proc.output
-  _ <- popen2Wait srv.proc
-  pure ()
+  status <- popen2Wait srv.proc
+  pure $ case (sent,line) of
+    (Right (), Right ans) => status == 0 && trim ans == "BYE"
+    _ => False
 
 ------------------------------------------------------------------------------
 -- Single Localized IPC Boundary Helper
@@ -108,13 +112,21 @@ runRpcSync : MetalServer -> String -> String -> Either String String
 runRpcSync srv header mslSrc = unsafePerformIO (rpcIO srv header mslSrc)
 
 parseNatTok : String -> Maybe Nat
-parseNatTok s = parsePositive {a = Nat} s <|> (if s == "0" then Just 0 else Nothing)
+parseNatTok s = do
+  guard (not (null (unpack s)) && all isDigit (unpack s))
+  parsePositive {a = Nat} s <|> (if s == "0" then Just 0 else Nothing)
 
 parseBits64Tok : String -> Maybe Bits64
-parseBits64Tok s = map cast (parsePositive {a = Integer} s) <|> (if s == "0" then Just 0 else Nothing)
+parseBits64Tok s = do
+  n <- parseNatTok s
+  guard (cast {to = Integer} n <= 18446744073709551615)
+  pure (cast n)
 
 parseBits32Tok : String -> Maybe Bits32
-parseBits32Tok s = map cast (parsePositive {a = Integer} s) <|> (if s == "0" then Just 0 else Nothing)
+parseBits32Tok s = do
+  n <- parseNatTok s
+  guard (cast {to = Integer} n <= 4294967295)
+  pure (cast n)
 
 parseDoubleTok : String -> Maybe Double
 parseDoubleTok s = parseDouble s
@@ -128,22 +140,22 @@ execTensorSync :
   MetalServer ->
   (kind : String) -> (dtype : String) -> (fnName : String) ->
   (m, n, k : Nat) -> (seed : Bits64) -> (auxA, auxB : Double) ->
-  (chain : String) -> (tgX, tgY, gridX, gridY : Nat) -> (mslVer : Nat) ->
+  (chain : String) -> (tgX, tgY, gridX, gridY : Nat) -> (mslVer : Nat) -> Double ->
   (mslSrc : String) ->
   Either String MetalTensorRes
-execTensorSync srv kind dtype fnName m n k seed auxA auxB chain tgX tgY gridX gridY mslVer mslSrc =
+execTensorSync srv kind dtype fnName m n k seed auxA auxB chain tgX tgY gridX gridY mslVer absFloor mslSrc =
   let hdr = unwords
         [ "TENSOR", kind, dtype, fnName
         , show m, show n, show k, show seed
         , show auxA, show auxB
         , if null chain then "-" else chain
         , show tgX, show tgY, show gridX, show gridY
-        , show mslVer, show (length mslSrc)
+        , show mslVer, show absFloor, show (length mslSrc)
         ]
   in do
     line <- runRpcSync srv hdr mslSrc
     case words line of
-      ("OK" :: sTot :: sDet :: sNan :: sUlp :: sAbs :: sIdx :: sGpu :: sRef :: sTh :: sSw :: sMem :: _) =>
+      ("OK" :: sTot :: sDet :: sNan :: sUlp :: sAbs :: sIdx :: sGpu :: sRef :: sTh :: sSw :: sMem :: []) =>
         let parsed : Maybe MetalTensorRes
             parsed = do
               tot  <- parseNatTok sTot
@@ -173,7 +185,7 @@ execDecideSync srv fnName domN pts tg mslSrc =
   in do
     line <- runRpcSync srv hdr mslSrc
     case words line of
-      ("OK" :: sFail :: sDet :: sTh :: sSw :: sMem :: _) =>
+      ("OK" :: sFail :: sDet :: sTh :: sSw :: sMem :: []) =>
         let parsed : Maybe MetalDecideRes
             parsed = do
               f   <- parseBits32Tok sFail

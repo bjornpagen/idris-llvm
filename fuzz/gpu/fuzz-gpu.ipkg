@@ -3,11 +3,11 @@
 package fuzz-gpu
 version = 0.1.0
 
-brief = "Generative live-Metal and cross-target PTX/TPU differential fuzzer"
+brief = "Checked M2 Max differential and three-tier PTX contract fuzzer"
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-depends = base, contrib, test, idris-test, idris-llvm-uop, idris-linear, idris-array
+depends = base, contrib, test, idris-test, idris-llvm-uop, idris-linear, idris-array, idris-array-device, idris-concurrency
 
 main = HostMain
 executable = fuzz-gpu

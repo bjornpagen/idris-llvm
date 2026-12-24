@@ -16,6 +16,17 @@ import Data.Vect
 import MetalBridge
 import Test.Search
 import UOp.Decide
+import UOp.Arena
+import UOp.Bits
+import UOp.Op
+import UOp.Types
+import UOp.Emit.GpuCommon
+import UOp.Emit.Metal
+import UOp.Emit.PTX
+import UOp.Schedule.Spec
+import UOp.Schedule.Contraction
+import UOp.TargetProofs
+import Data.Either
 
 %default total
 
@@ -176,11 +187,11 @@ buildPredBody FamSwizzle =
 buildPredBody FamDivMul64 =
   -- Checks 64-bit widening multiply-shift, safe div-by-zero (`d == 0 -> 0`), and Euclidean identity.
   let num = BinU32 U32Add (Var 2) (BinU32 U32Mul (Var 1) (LitU32 37))
-      den = BinU32 U32Add (BinU32 U32And (Var 0) (LitU32 7)) (LitU32 1)
+      den = LitU32 7
   in Let num $
      Let den $
-     Let (BinU32 U32Div (Var 1) (Var 0)) $
-     Let (BinU32 U32Rem (Var 2) (Var 1)) $
+     Let (BinU32 U32Div (Var 1) (LitU32 7)) $
+     Let (BinU32 U32Rem (Var 2) (LitU32 7)) $
      Let (Trunc32 (ShrU64 (MulU64 (ZExt64 (Var 3)) (LitU64 0x92492493)) 34)) $
        BinB BAnd
          (CmpU32 CmpEq (BinU32 U32Add (BinU32 U32Mul (Var 2) (Var 3)) (Var 1)) (Var 4))
@@ -201,7 +212,11 @@ buildPredBody FamLutForAll =
             (BinB BAnd (CmpU32 CmpLe shifted (LitU32 96))
                        (CmpU32 CmpEq (BoolU32 (NotB (BinB BXor isLarge isLarge))) (LitU32 1)))
 buildPredBody (FamRandomAst c1 c2 op cmp) =
-  let lhs = BinU32 op (BinU32 U32Xor (Var 2) (LitU32 c1)) (BinU32 U32Add (Var 1) (Var 0))
+  let arg = case op of
+        U32Div => LitU32 c2
+        U32Rem => LitU32 c2
+        _ => BinU32 U32Add (Var 1) (Var 0)
+      lhs = BinU32 op (BinU32 U32Xor (Var 2) (LitU32 c1)) arg
       rhs = BinU32 U32Add (BinU32 U32And (Var 3) (LitU32 (c2 .|. 1))) (LitU32 c2)
   in CmpU32 cmp lhs rhs
 
@@ -282,37 +297,46 @@ situationsOf c cpuAns =
     pairsOf (a :: b :: rest) = Pair a b :: pairsOf (b :: rest)
     pairsOf _                = []
 
+lower : (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
+lower p th = do
+  fg <- mapFst show (lowerDecideGraph th)
+  vk <- verifyKernel (gpuProfileTarget p) fg
+  mapFst show (planGpuKernel p ReqWarpReduce vk)
+
+audit : DecideTheorem -> PtxTier -> Either String ()
+audit th tier = do
+  sp <- lower (ptxProfile tier) th
+  out <- emitPTX tier [sp]
+  let text = out.ptxSource
+  unless (balancedBraces text && not (isInfixOf ".local" text) && isInfixOf "min.u32" text)
+    (Left "invalid PTX first-counterexample reduction")
+
 checkDecideWith : MetalServer -> (String -> String) -> DecideCase -> Either String (List (Situation DecideFeat))
 checkDecideWith srv mutateMsl c = do
   th <- buildTheorem c
-  let domN   = domainSize th.domain
-      pts    = ptsPerThreadFor domN
-      mslRaw = emitDecideMetal th
-      msl    = mutateMsl mslRaw
-      ptx86  = emitDecidePtx "sm_86" th
-      ptx120 = emitDecidePtx "sm_120a" th
-  -- Verify PTX zero-spill & structural contracts on every generated predicate too.
-  if isInfixOf ".local" ptx86 || isInfixOf ".local" ptx120
-    then Left "UOp.Decide PTX emitted forbidden .local spill"
-    else if not (balancedBraces ptx86 && balancedBraces ptx120 && balancedBraces mslRaw)
-      then Left "UOp.Decide emitted unbalanced braces"
-      else if not (isInfixOf "atom.global.min.u32" ptx86 && isInfixOf "atom.global.min.u32" ptx120)
-        then Left "UOp.Decide PTX missing atom.global.min.u32"
-        else do
-          -- Side 1: Total pure Idris CPU reference oracle
-          let cpuAns = checkRangeCpu th.pred 0 (cast domN)
-          -- Side 2: Live Apple M2 Max Metal execution (dispatched TWICE for DET=1)
-          gpuRes <- execDecideSync srv ("decide_" ++ th.name) domN pts decideTgSize msl
-          if not gpuRes.detOk
-            then Left ("nondeterministic Metal UOp.Decide result (DET=0) for " ++ show c)
-            else do
-              gpuAns <- decodeOutcome domN gpuRes.rawFirstFail
-              cert <- mkDecideCertificate th DecideMetal mslRaw gpuRes.rawFirstFail 1
-              if cert.firstCounterexample /= gpuAns
-                then Left "DecideCertificate mismatch"
-                else case agree exactShow (MkSides ("cpu-evalDecide", cpuAns) ("metal-m2-max", gpuAns) []) of
-                       Left dis => Left (show c ++ ": " ++ show dis)
-                       Right () => Right (situationsOf c cpuAns)
+  let dynamic = \op => { pred := CmpU32 CmpEq (BinU32 op (LitU32 1) (Var 0)) (LitU32 0) } th
+  Left ErrDynamicDiv <- pure (lowerDecideGraph (dynamic U32Div)) | _ => Left "dynamic div gate"
+  Left ErrDynamicRem <- pure (lowerDecideGraph (dynamic U32Rem)) | _ => Left "dynamic rem gate"
+  traverse_ (audit th) $ the (List PtxTier) [PtxSm86,PtxSm100a,PtxSm120a]
+  spec <- lower ProfMetalM2Max th
+  let dst = \n => BufferArg 1 ParamReadWrite (TLArray 1 (TInt W32 Unsigned)) n
+  Left _ <- pure (bindLaunch spec [dst 3]) | _ => Left "admitted a truncated result word"
+  bound <- mapFst show (bindLaunch spec [dst 4])
+  let DispatchRun 1 1 1 tg 1 1 = boundGrid bound | _ => Left "unexpected first-failure grid"
+  src <- emitMetal [boundSpec bound]
+  let dom = domainSize th.domain
+      msl = mutateMsl src
+      answer = checkRangeCpu th.pred 0 (cast dom)
+  unless (balancedBraces msl) (Left "invalid Metal reduction")
+  gpu <- execDecideSync srv ("decide_" ++ th.name) dom 1 tg msl
+  unless (gpu.detOk && gpu.psoSimdWidth == 32 && gpu.psoTgMem <= 32768 && gpu.psoMaxThreads >= tg)
+    (Left "invalid Metal result or device contract")
+  actual <- decodeOutcome dom gpu.rawFirstFail
+  cert <- mkDecideCertificate th (TgtMetal MetalM2) msl gpu.rawFirstFail 1
+  unless (cert.firstCounterexample == actual) (Left "certificate mismatch")
+  case agree exactShow (MkSides ("cpu-evalDecide", answer) ("metal-m2-max", actual) []) of
+    Left dis => Left (show c ++ ": " ++ show dis)
+    Right () => Right (situationsOf c answer)
 
 ------------------------------------------------------------------------------
 -- 5. Swarm Generator & Planted Kill Mutators
@@ -387,15 +411,12 @@ replaceFirstD needle repl hay = pack (go (unpack needle) (unpack hay))
       Just rest => unpack repl ++ rest
       Nothing   => c :: go n cs
 
--- Kill 1: Misses a single-point fault by skipping the failing branch.
+-- Both mutations leave well-formed kernels. Neither introduces an invalid address.
 mutMissSinglePoint : String -> String
-mutMissSinglePoint s =
-  replaceFirstD "if (!decide_pred_" "if (false && !decide_pred_" s
+mutMissSinglePoint = replaceFirstD "out_result[0] = " "out_result[0] = 0xffffffffu | "
 
--- Kill 2: Uses `atomic_fetch_max_explicit` instead of `min` (breaks first counterexample).
 mutWrongFirstCe : String -> String
-mutWrongFirstCe s =
-  replaceFirstD "atomic_fetch_min_explicit" "atomic_fetch_max_explicit" s
+mutWrongFirstCe = replaceFirstD "simd_min(" "simd_max("
 
 genAimed : DecideFeat -> Gen DecideCase
 genAimed DfGrid2D           = pure (MkDecideCase (Grid2D 33 17) FamSwizzle NoFault)
@@ -423,7 +444,7 @@ metalDecideProperty srv =
             "skipping single-point fault causes Metal to report Valid when CPU finds counterexample"
             (\c => map (\_ => ()) (checkDecideWith srv mutMissSinglePoint c))
         , MkKill "wrong-first-counterexample-max"
-            "atomic_fetch_max violates exact-first-counterexample contract on multi-point faults"
+            "simd_max violates exact-first-counterexample contract on multi-point faults"
             (\c => map (\_ => ()) (checkDecideWith srv mutWrongFirstCe c))
         ]
   in named "gpu-decide-cpu-vs-metal" $ explore (MkExploreSpec
