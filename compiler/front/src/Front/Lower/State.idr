@@ -336,6 +336,7 @@ record LowerState where
   activeFn    : FnScope
   relParamMap : SortedMap RelevanceKey NatSet
   fnRelParamMap : NameMap (Maybe (Nat, NatSet))
+  hoParamMap  : NameMap NatSet
   mayExistentialMap : NameMap Bool
   existentialMap    : SortedMap (Name, TypeArguments) Bool
   trustedMap  : NameMap Bool
@@ -360,7 +361,7 @@ initialLowerState : Buffer -> List ModuleIdent -> Bool -> RustRegistry -> LowerS
 initialLowerState buf mods tracing imports =
   MkLowerState buf 0 empty NameMap.empty empty emptyClosTable 0 empty NameMap.empty
     empty empty NameMap.empty mods (MkFnScope True False Nothing Nothing False Nothing 0)
-    empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
+    empty NameMap.empty NameMap.empty NameMap.empty empty NameMap.empty tracing empty empty empty empty
     imports NameMap.empty NameMap.empty NameMap.empty NameMap.empty NameMap.empty
     NameMap.empty NameMap.empty NameMap.empty emptySeqCache
 

@@ -55,11 +55,17 @@ piHead sz env t = do
     | _ => pure NonPi
   pure (Arrow zero [] rig dom sc)
 
+cachedNameMap : {auto ls : Ref LSt LowerState} ->
+                (LowerState -> NameMap a) -> ((NameMap a -> NameMap a) -> LowerState -> LowerState) ->
+                Name -> Core a -> Core a
+cachedNameMap getM updM key compute = case NameMap.lookup key (getM !(get LSt)) of
+  Just cached => pure cached
+  Nothing => do res <- compute; update LSt (updM (NameMap.insert key res)); pure res
+
 ||| Positions in a TyCon's Pi telescope whose domain is itself a function.
-hoParamPositions : {auto c : Ref Ctxt Defs} -> Name -> Core NatSet
-hoParamPositions fullN = do
-  defs <- get Ctxt
-  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure NatSet.empty
+hoParamPositions : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} -> Name -> Core NatSet
+hoParamPositions fullN = cachedNameMap (.hoParamMap) (\f, s => { hoParamMap $= f } s) fullN $ do
+  Just tdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure NatSet.empty
   scan 0 zero [] tdef.type
   where
     scan : Nat -> SizeOf vs -> SubstEnv vs [] -> Term vs -> Core NatSet
@@ -108,12 +114,13 @@ extractAt positions hoBinds args =
         _ => pure rest
 
 public export
-extractHoInst : {auto c : Ref Ctxt Defs} -> Name -> List (Nat, ClosedTerm) -> List (Term vars) ->
-                Core (List (Nat, ClosedTerm))
+extractHoInst : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                Name -> List (Nat, ClosedTerm) -> List (Term vars) -> Core (List (Nat, ClosedTerm))
 extractHoInst fullN hoBinds args = extractAt !(hoParamPositions fullN) hoBinds args
 
 public export
-extractHoInstClosed : {auto c : Ref Ctxt Defs} -> Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
+extractHoInstClosed : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+                      Name -> List ClosedTerm -> Core (List (Nat, ClosedTerm))
 extractHoInstClosed fullN args = do
   hoPos <- hoParamPositions fullN
   if NatSet.isEmpty hoPos then pure [] else go 0 hoPos args
@@ -159,14 +166,21 @@ constructorType cn = do
 RelWork : Type
 RelWork = (List (Nat, ClosedTerm), List Name)
 
+-- What a scan of one type does, in source order. Verdicts, visited marks
+-- and cuts depend on the path to the type, so none of them is kept.
+data Step : Type where
+  Asks   : {0 x : Name} -> Term [x] -> Step
+  Visits : (Name, TypeArguments) -> List ClosedTerm -> List Name -> Step
+
 record Dependencies where
   constructor Watching
   reader : Maybe (RelevanceKey, RelWork)
   readers : SortedMap RelevanceKey (SortedMap RelevanceKey RelWork)
   pending : SortedMap RelevanceKey RelWork
+  scans : SortedMap (Name, TypeArguments) (List ClosedTerm, List Step)
 
 freshBatch : Dependencies
-freshBatch = Watching Nothing empty empty
+freshBatch = Watching Nothing empty empty empty
 
 observe : {auto rb : Ref RelBatch Dependencies} -> RelevanceKey -> Core ()
 observe key = do
@@ -294,73 +308,74 @@ mutual
   keyWeight : TypeArguments -> Nat
   keyWeight = foldl (\acc, ks => acc + length ks) 0
 
-  visitedExistential : Name -> TypeArguments -> List (Name, TypeArguments) -> Bool
-  visitedExistential fullN argKeys seen =
+  visitedExistential : (Name, TypeArguments) -> List (Name, TypeArguments) -> Bool
+  visitedExistential (fullN, argKeys) seen =
     let w = keyWeight argKeys in
     any (\(n, prev) => n == fullN && (prev == argKeys || keyWeight prev < w)) seen
 
+  -- Adds the steps of one constructor, latest first. Nothing: one of them found a witness.
   walkExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                     {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
-                    List (Name, TypeArguments) -> NatSet -> NatSet -> IntMap ClosedTerm -> Nat -> ClosedTerm -> Core Bool
-  walkExistential seen retBound tyFnBound bMap = walk zero []
+                    List (Name, TypeArguments) -> IntMap ClosedTerm -> ClosedTerm -> List Step -> Core (Maybe (List Step))
+  walkExistential seen bMap cTy steps = do
+    tyFnBound <- tyFnBoundPositions 0 cTy
+    walk (retBoundPositions 0 cTy) tyFnBound zero [] 0 cTy steps
     where
       -- Keep the original telescope. Only a free erased binder asks about
       -- its entire scope. A stored field asks about its own domain.
-      walk : SizeOf vs -> SubstEnv vs [] -> Nat -> Term vs -> Core Bool
-      walk sz env pos raw = do
-        Arrow n sub rig dom sc <- piHead sz env raw | NonPi => pure False
-        let value = fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap)
-        ex <- if isErased rig then
-                if NatSet.elem pos retBound then pure False else do
-                  Bind _ _ (Pi {}) body <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed raw))
-                    | _ => throw (InternalError "lost constructor binder during relevance analysis")
-                  isRelevantInTypeWith FinSpine [] [] 0 body
-              else if NatSet.elem pos tyFnBound then pure True
-              else typeHasExistentialWith seen (substs n sub (Core.Name.Scoped.embed dom))
-        if ex then pure True else walk (suc n) (value :: sub) (S pos) sc
+      walk : NatSet -> NatSet -> SizeOf vs -> SubstEnv vs [] -> Nat -> Term vs -> List Step -> Core (Maybe (List Step))
+      walk retBound tyFnBound sz env pos raw acc = do
+        Arrow n sub rig dom sc <- piHead sz env raw | NonPi => pure (Just acc)
+        let False = not (isErased rig) && NatSet.elem pos tyFnBound | True => pure Nothing
+        step <- if isErased rig then
+                  if NatSet.elem pos retBound then pure Nothing else do
+                    Bind _ _ (Pi {}) body <- normaliseTypeTerm (substs sz env (Core.Name.Scoped.embed raw))
+                      | _ => throw (InternalError "lost constructor binder during relevance analysis")
+                    pure (Just (Asks body))
+                else fieldStep (substs n sub (Core.Name.Scoped.embed dom))
+        False <- maybe (pure False) (runStep seen) step | True => pure Nothing
+        walk retBound tyFnBound (suc n) (fromMaybe (Erased EmptyFC Placeholder) (IntMap.lookup (cast pos) bMap) :: sub) (S pos) sc (maybe acc (:: acc) step)
 
-  anyCtorExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                       {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
-                       List (Name, TypeArguments) -> NatSet -> List ClosedTerm -> List Name -> Core Bool
-  anyCtorExistential _ _ _ [] = pure False
-  anyCtorExistential seen allPos args (cn :: cns) = do
-    Just cTy <- constructorType cn | Nothing => anyCtorExistential seen allPos args cns
-    case binderParamMap allPos args cTy of
-      Nothing => anyCtorExistential seen allPos args cns
-      Just bMap => do
-        tfBound <- tyFnBoundPositions 0 cTy
-        ex <- walkExistential seen (retBoundPositions 0 cTy) tfBound bMap 0 cTy
-        if ex then pure True else anyCtorExistential seen allPos args cns
+  scanType : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+             {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
+             List (Name, TypeArguments) -> List ClosedTerm -> List Name -> List Step -> Core (Maybe (List Step))
+  scanType _ _ [] steps = pure (Just steps)
+  scanType seen args (cn :: cns) steps = do
+    Just cTy <- constructorType cn | Nothing => scanType seen args cns steps
+    let Just bMap = binderParamMap (natSetUpTo (length args)) args cTy | Nothing => scanType seen args cns steps
+    Just steps' <- walkExistential seen bMap cTy steps | Nothing => pure Nothing
+    scanType seen args cns steps'
 
-  typeHasExistentialWith : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                           {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
-                           List (Name, TypeArguments) -> ClosedTerm -> Core Bool
-  typeHasExistentialWith seen rawTy = do
-    ty <- normaliseHead rawTy
-    case ty of
-      TDelayed _ _ inner => typeHasExistentialWith seen inner
-      Erased _ (Dotted inner) => typeHasExistentialWith seen inner
-      _ => case unwindApp ty of
-        (Ref _ (TyCon _) tn, args) => do
-          fullN <- toFullNames tn
-          if isJust (classifyTyConName fullN)
-            then pure False
-            else do
-              normArgs <- traverse normaliseHead args
-              let argKeys = map termKey normArgs
-                  vkey = (fullN, argKeys)
-              vis <- get ExVisited
-              if isJust (lookup vkey vis) || visitedExistential fullN argKeys seen
-                then pure False
-                else do
-                  put ExVisited (insert vkey () vis)
-                  defs <- get Ctxt
-                  Just tdef <- lookupCtxtExact fullN defs.gamma | Nothing => pure False
-                  TCon _ _ _ fl _ (Just dcons) _ <- pure tdef.definition | _ => pure False
-                  if fl.external
-                    then pure False
-                    else anyCtorExistential (vkey :: seen) (natSetUpTo (length normArgs)) normArgs dcons
-        _ => pure False
+  fieldStep : {auto c : Ref Ctxt Defs} -> ClosedTerm -> Core (Maybe Step)
+  fieldStep rawTy = case !(normaliseHead rawTy) of
+    TDelayed _ _ inner => fieldStep inner
+    Erased _ (Dotted inner) => fieldStep inner
+    ty => do
+      let (Ref _ (TyCon _) tn, args) = unwindApp ty | _ => pure Nothing
+      fullN <- toFullNames tn
+      if isJust (classifyTyConName fullN) then pure Nothing else do
+        normArgs <- traverse normaliseHead args
+        Just tdef <- lookupCtxtExact fullN (!(get Ctxt)).gamma | Nothing => pure Nothing
+        TCon _ _ _ fl _ (Just dcons) _ <- pure tdef.definition | _ => pure Nothing
+        pure (if fl.external then Nothing else Just (Visits (fullN, map termKey normArgs) normArgs dcons))
+
+  -- True when the step finds a witness. The visited set and the path are
+  -- tested on every visit, before a recorded scan is run again.
+  runStep : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
+            {auto rb : Ref RelBatch Dependencies} -> {auto ev : Ref ExVisited (SortedMap (Name, TypeArguments) ())} ->
+            List (Name, TypeArguments) -> Step -> Core Bool
+  runStep _ (Asks body) = isRelevantInTypeWith FinSpine [] [] 0 body
+  runStep seen (Visits key args dcons) = do
+    vis <- get ExVisited
+    if isJust (lookup key vis) || visitedExistential key seen then pure False else do
+      put ExVisited (insert key () vis)
+      -- The key drops dotted wrappers, so the arguments must agree too.
+      batch <- get RelBatch
+      let Nothing = lookup key batch.scans >>= \(same, steps) => toMaybe (same == args) steps
+        | Just steps => anyM (runStep (key :: seen)) steps
+      Just steps <- scanType (key :: seen) args dcons [] | Nothing => pure True
+      update RelBatch { scans $= insert key (args, reverse steps) }
+      pure False
 
   scanCtorsRel : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                  {auto rb : Ref RelBatch Dependencies} ->
@@ -379,9 +394,8 @@ mutual
                then do
                  let phKeys = replicate (length retArgs) [Form "_"]
                  ev <- newRef ExVisited (insert (tyName, phKeys) () empty)
-                 tfBound <- tyFnBoundPositions 0 cTy
-                 ex <- walkExistential [(tyName, phKeys)] (retBoundPositions 0 cTy) tfBound IntMap.empty 0 cTy
-                 pure (if ex then foldl (flip NatSet.insert) acc' conPos else acc')
+                 Nothing <- walkExistential [(tyName, phKeys)] IntMap.empty cTy [] | Just _ => pure acc'
+                 pure (foldl (flip NatSet.insert) acc' conPos)
                else pure acc'
     scanCtorsRel query instArgs cns acc''
     where
@@ -723,15 +737,6 @@ isRelevantInType idx tm = do
   rb <- newRef RelBatch freshBatch
   settle (isRelevantInTypeWith FinSpine [] [] idx tm)
 
-cachedNameMap : {auto ls : Ref LSt LowerState} ->
-                (LowerState -> NameMap a) -> ((NameMap a -> NameMap a) -> LowerState -> LowerState) ->
-                Name -> Core a -> Core a
-cachedNameMap getM updM key compute = do
-  st <- get LSt
-  case NameMap.lookup key (getM st) of
-    Just cached => pure cached
-    Nothing => do res <- compute; update LSt (updM (NameMap.insert key res)); pure res
-
 public export
 fnRelevantParamPos : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                      Name -> Core (Maybe (Nat, NatSet))
@@ -750,7 +755,7 @@ settleExistential tm = do
   rb <- newRef RelBatch freshBatch
   settle $ do
     ev <- newRef ExVisited empty
-    typeHasExistentialWith [] tm
+    maybe (pure False) (runStep []) !(fieldStep tm)
 
 tyConCanBeExistential : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
                         Name -> Core Bool
@@ -775,13 +780,6 @@ mutual
         (Ref _ (TyCon _) tn, args) => toFullNames tn >>= \fullN => hasExistentialField fullN args
         _ => pure False
 
-  anyExistentialTerm : {auto c : Ref Ctxt Defs} -> {auto ls : Ref LSt LowerState} ->
-                       List ClosedTerm -> Core Bool
-  anyExistentialTerm [] = pure False
-  anyExistentialTerm (t :: ts) = do
-    r <- hasExistentialTerm t
-    if r then pure True else anyExistentialTerm ts
-
   ||| True when `fullN args` has an inhabited constructor that carries an erased
   ||| existential binder relevant in a stored runtime field (directly or transitively).
   ||| Such types cannot have a single monomorphic runtime layout and are specialized statically.
@@ -793,7 +791,7 @@ mutual
       then pure False
       else do
         maySelf <- tyConCanBeExistential fullN
-        if not maySelf && not !(anyExistentialTerm args)
+        if not maySelf && not !(anyM hasExistentialTerm args)
           then pure False
           else do
             normArgs <- traverse normaliseHead args
