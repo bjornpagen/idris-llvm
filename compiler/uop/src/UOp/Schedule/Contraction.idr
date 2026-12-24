@@ -156,17 +156,19 @@ checkSpan env port name ty count = do
 -- Require those extra elements at the far corner independently of pitch.
 checkMatrix : DomainEnv -> StoragePort -> String -> Ty -> Nat -> Nat ->
               AffineBound -> Maybe Integer -> Maybe Integer -> Nat -> Either String ()
-checkMatrix env port name ty (S i) (S j) pitch dr dc extra = do
+checkMatrix env port name ty rows cols pitch dr dc extra = do
   Just stride <- boundValue env.scalar pitch | Nothing => Right ()
-  when (stride < cast (S j)) (Left (name ++ " pitch smaller than row width"))
+  when (stride < cast cols) (Left (name ++ " pitch smaller than row width"))
   -- A valid origin is nonnegative. At planning time the unshifted
   -- rectangle is a lower bound until both signed shifts are known.
   let offset : Integer = case (dr, dc) of
         (Just r, Just c) => r * stride + c
         _ => 0
   when (offset < 0) (Left (name ++ " negative origin"))
-  checkSpan env port name ty (extra + storageSpan (S i) (S j) (cast stride) 1 (cast offset))
-checkMatrix _ _ _ _ _ _ _ _ _ _ = Right ()
+  -- A zero-area view may start one past its buffer, but cannot fabricate
+  -- an out-of-bounds origin or dispense with its backing identity.
+  checkSpan env port name ty (if rows == 0 || cols == 0 then cast offset
+                             else extra + storageSpan rows cols (cast stride) 1 (cast offset))
 
 -- Only the occupied lanes of the last tile contribute.
 interleavedSpan : Nat -> Nat -> Nat -> Nat
@@ -507,9 +509,9 @@ checkProduct env d b shape = do
   shift <- maybe (Right (Just 0)) arg d.rowOffSlot
   traverse_ (\outs => checkMatrix env ResultBuffers "output" d.outTy (S i) outs b.outPitch shift (Just 0) 0) output
   let Just (S j) = columns | _ => Right ()
-  Just (S k) <- boundExtent arg "reduction" b.inner | _ => Right ()
+  Just k <- boundExtent arg "reduction" b.inner | Nothing => Right ()
   checkMatrix env (AtSlot d.lhsSlot) "lhs" d.inputTy
-              (S i) (S k) b.lhsPitch shift (Just 0) 0
+              (S i) k b.lhsPitch shift (Just 0) 0
   cols <- case shape of
     SecondSlice offset => do
       Just off <- boundExtent arg "second slice" offset | Nothing => Right (S j)
@@ -519,9 +521,9 @@ checkProduct env d b shape = do
       reached : Nat
       reached = cols + extra
   case b.rhs of
-    RhsStrided True pitch => checkMatrix env port "rhs" d.inputTy reached (S k) pitch (Just 0) (Just 0) 0
-    RhsStrided False pitch => checkMatrix env port "rhs" d.inputTy (S k) cols pitch (Just 0) (Just 0) extra
-    RhsBlockedN width => checkSpan env port "rhs" d.inputTy (interleavedSpan reached (S k) width)
+    RhsStrided True pitch => checkMatrix env port "rhs" d.inputTy reached k pitch (Just 0) (Just 0) 0
+    RhsStrided False pitch => checkMatrix env port "rhs" d.inputTy k cols pitch (Just 0) (Just 0) extra
+    RhsBlockedN width => checkSpan env port "rhs" d.inputTy (interleavedSpan reached k width)
 
 -- The region trees are disjoint. A rejected match retains its diagnostic
 -- for specialized consumers while the graph remains available to others.
@@ -532,17 +534,13 @@ data KernelForm
   | OtherForm ContractionReject
 
 classify : FnGraph -> Either String KernelForm
-classify fg = case fg.regions of
-  [_, _, _] => do
-    let Right op = extractArray fg | Left err => Right (OtherForm err)
-    checkStorage planning op
-    Right (ArrayForm op)
-  _ :: _ :: _ :: _ :: _ => do
+classify fg = case extractArray fg of
+  Right op => checkStorage planning op $> ArrayForm op
+  Left _ => do
     let Right (vc, seed) = parseSeededContraction fg | Left err => Right (OtherForm err)
     let bounds = directBounds fg vc
     traverse_ (\b => checkProduct planning vc b SameWidth) bounds
     Right (ProductForm vc seed bounds)
-  _ => Right (OtherForm RejectNoContractionNest)
 
 -- Identify each product read and write by its real entry slot. The matcher
 -- checks element types and auxiliary stores. Distinct slots may still name

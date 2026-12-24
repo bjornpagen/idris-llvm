@@ -164,22 +164,23 @@ natList n = go 0 n
     go _ Z     = []
     go i (S k) = i :: go (S i) k
 
+rectify : RegionId -> UOpId -> BuildM UOpId
+rectify r v = do
+  z0 <- emitFloatBits TF32 f64PosZeroBits r
+  nonpos <- emitAlu AluFLe TBool r [v, z0]
+  emitWhere TF32 r nonpos z0 v
+
 applyActivation : Activation -> RegionId -> UOpId -> BuildM UOpId
 applyActivation ActLinear _ v = pure v
-applyActivation ActRelu r v = do
-  z0 <- emitFloatBits TF32 f64PosZeroBits r
-  pos <- emitAlu AluFLt TBool r [z0, v]
-  emitWhere TF32 r pos v z0
+applyActivation ActRelu r v = rectify r v
 applyActivation ActReluClamp01 r v = do
-  z0 <- emitFloatBits TF32 f64PosZeroBits r
+  relu <- rectify r v
   one <- emitFloatBits TF32 f64OneBits r
-  pos <- emitAlu AluFLt TBool r [z0, v]
-  relu <- emitWhere TF32 r pos v z0
-  ltOne <- emitAlu AluFLt TBool r [relu, one]
-  emitWhere TF32 r ltOne relu one
+  high <- emitAlu AluFLt TBool r [one, relu]
+  emitWhere TF32 r high one relu
 
-buildGrid2DKernel : String -> Vect n (Ty, OwnershipMode) -> Nat -> Nat ->
-                    (Vect n UOpId -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId ->
+buildGrid2DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat -> Nat ->
+                    (Vect arity UOpId -> RegionId -> RegionId -> UOpId -> UOpId -> UOpId ->
                      BuildM (List UOpId, List UOpId, List RegionNode)) ->
                     FnGraph
 buildGrid2DKernel nm params rows cols bodyFn =
@@ -203,8 +204,8 @@ buildGrid2DKernel nm params rows cols bodyFn =
               :: MkRegionNode r2 (Just r1) RgnRangeBody [pC] [] innerStmts r2t
               :: extraRgns)
 
-buildGrid1DKernel : String -> Vect n (Ty, OwnershipMode) -> Nat ->
-                    (Vect n UOpId -> RegionId -> UOpId ->
+buildGrid1DKernel : {0 arity : Nat} -> String -> Vect arity (Ty, OwnershipMode) -> Nat ->
+                    (Vect arity UOpId -> RegionId -> UOpId ->
                      BuildM (List UOpId, List RegionNode)) ->
                     FnGraph
 buildGrid1DKernel nm params count bodyFn =
@@ -783,7 +784,8 @@ accumRowTC r pW sAcc xVal wBaseCg rowOff (t :: ts) = do
   wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
   wv <- emitLoad TF32 r pW wIdx
   a0 <- emitLoad TF32 r sAcc cT
-  a1 <- emitAlu AluFma TF32 r [xVal, wv, a0]
+  prod <- emitAlu AluFMul TF32 r [xVal, wv]
+  a1 <- emitAlu AluFAdd TF32 r [a0, prod]
   st <- emitStore r sAcc cT a1
   rest <- accumRowTC r pW sAcc xVal wBaseCg rowOff ts
   pure (wv :: a0 :: st :: rest)
@@ -810,10 +812,12 @@ accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff (co :: cos) = do
   wIdx <- emitAlu AluAdd i64T r [wBaseCg, cOff]
   wv <- emitLoad TF32 r pW wIdx
   a0 <- emitLoad TF32 r sAcc c0
-  a0' <- emitAlu AluFma TF32 r [xL, wv, a0]
+  prodL <- emitAlu AluFMul TF32 r [xL, wv]
+  a0' <- emitAlu AluFAdd TF32 r [a0, prodL]
   st0 <- emitStore r sAcc c0 a0'
   a1 <- emitLoad TF32 r sAcc c1
-  a1' <- emitAlu AluFma TF32 r [xR, wv, a1]
+  prodR <- emitAlu AluFMul TF32 r [xR, wv]
+  a1' <- emitAlu AluFAdd TF32 r [a1, prodR]
   st1 <- emitStore r sAcc c1 a1'
   rest <- accumRowTW2 r pW sAcc cout xL xR wBaseCg rowOff cos
   pure (wv :: a0 :: st0 :: a1 :: st1 :: rest)
@@ -827,44 +831,33 @@ accumChannelsTW2 r pW sAcc cout wBaseCg ((xL, xR, rowOff) :: rest) cos = do
   more <- accumChannelsTW2 r pW sAcc cout wBaseCg rest cos
   pure (here ++ more)
 
--- Initialize `sAcc[t] = pBias[cBase + t]` for `t` in `ts`.
-initBiasTC : RegionId -> UOpId -> UOpId -> UOpId -> List Nat -> BuildM (List UOpId)
-initBiasTC _ _ _ _ [] = pure []
-initBiasTC r pBias sAcc cBase (t :: ts) = do
-  cT <- emitI64 (cast t) 0
-  bIdx <- emitAlu AluAdd i64T r [cBase, cT]
-  bv <- emitLoad TF32 r pBias bIdx
-  st <- emitStore r sAcc cT bv
-  rest <- initBiasTC r pBias sAcc cBase ts
-  pure (bv :: st :: rest)
+-- The seed, product and bias are three separate roundings. Bias is added
+-- only after the complete ordered fold, including for paired pixels.
+clearChannels : RegionId -> UOpId -> List Nat -> BuildM (List UOpId)
+clearChannels r acc lanes = do
+  z <- emitFloatBits TF32 f64PosZeroBits r
+  for lanes $ \t => do
+    ix <- emitI64 (cast t) 0
+    emitStore r acc ix z
 
--- Initialize `sAcc[co] = sAcc[cout + co] = pBias[co]` with a single bias load per channel.
-initBiasTW2 : RegionId -> UOpId -> UOpId -> Nat -> List Nat -> BuildM (List UOpId)
-initBiasTW2 _ _ _ _ [] = pure []
-initBiasTW2 r pBias sAcc cout (co :: cos) = do
-  c0 <- emitI64 (cast co) 0
-  c1 <- emitI64 (cast (cout + co)) 0
-  bv <- emitLoad TF32 r pBias c0
-  st0 <- emitStore r sAcc c0 bv
-  st1 <- emitStore r sAcc c1 bv
-  rest <- initBiasTW2 r pBias sAcc cout cos
-  pure (bv :: st0 :: st1 :: rest)
+finishChannels : RegionId -> UOpId -> UOpId -> UOpId -> List Nat -> List Nat ->
+                 BuildM (List UOpId)
+finishChannels r acc bias base pixels channels = map concat $ for channels $ \t => do
+  lane <- emitI64 (cast t) 0
+  ix <- emitAlu AluAdd i64T r [base, lane]
+  b <- emitLoad TF32 r bias ix
+  stores <- for pixels $ \pixel => do
+    dst <- emitI64 (cast (pixel + t)) 0
+    dot <- emitLoad TF32 r acc dst
+    out <- emitAlu AluFAdd TF32 r [dot, b]
+    st <- emitStore r acc dst out
+    pure [dot, st]
+  pure (b :: concat stores)
 
--- Lookup helper for small compile-time tap vectors (length <= 4).
-nthDefault : UOpId -> Nat -> List UOpId -> UOpId
-nthDefault def _ [] = def
-nthDefault _ Z (x :: _) = x
-nthDefault def (S k) (_ :: xs) = nthDefault def k xs
-
--- Build `(ok_j, pixBase_j)` for horizontal taps `j = 0 .. nTaps - 1` around `ox0`.
-buildHorizTaps : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
-                 UOpId -> UOpId -> UOpId -> UOpId -> List Nat ->
-                 BuildM (List (UOpId, UOpId))
-buildHorizTaps _ _ _ _ _ _ _ _ _ _ [] = pure []
-buildHorizTaps r ox0 yOk rowBase cW cWMax cCin cZero cPadW _ (j :: js) = do
-  cJ <- emitI64 (cast j) 0
-  ixRaw <- emitAlu AluAdd i64T r [ox0, cJ]
-  ix <- emitAlu AluSub i64T r [ixRaw, cPadW]
+horizontalTap : RegionId -> UOpId -> UOpId -> UOpId -> UOpId -> UOpId ->
+                UOpId -> UOpId -> UOpId -> BuildM (UOpId, UOpId)
+horizontalTap r ox yOk rowBase cW cWMax cCin cZero cPadW = do
+  ix <- emitAlu AluSub i64T r [ox, cPadW]
   xGe0 <- emitAlu AluSLe TBool r [cZero, ix]
   xLtW <- emitAlu AluSLt TBool r [ix, cW]
   xOk <- emitBoolAnd r xGe0 xLtW
@@ -873,32 +866,7 @@ buildHorizTaps r ox0 yOk rowBase cW cWMax cCin cZero cPadW _ (j :: js) = do
   safeX <- emitAlu AluMax i64T r [cZero, ixCap]
   yx <- emitAlu AluAdd i64T r [rowBase, safeX]
   pixBase <- emitAlu AluMul i64T r [yx, cCin]
-  rest <- buildHorizTaps r ox0 yOk rowBase cW cWMax cCin cZero cPadW cZero js
-  pure ((ok, pixBase) :: rest)
-
--- Load `uStep` input floats for each horizontal tap `(ok_j, pixBase_j)`.
-loadAllTapVecs : RegionId -> UOpId -> UOpId -> UOpId -> List Nat ->
-                 List (UOpId, UOpId) -> BuildM (List UOpId, List (List UOpId))
-loadAllTapVecs _ _ _ _ _ [] = pure ([], [])
-loadAllTapVecs r pX ciBase z0 us ((ok, pixBase) :: rest) = do
-  (lds, vals) <- loadMaskedInVec r pX pixBase ciBase ok z0 us
-  (restLds, restVals) <- loadAllTapVecs r pX ciBase z0 us rest
-  pure (lds ++ restLds, vals :: restVals)
-
--- Assemble `(x_left, x_right, rowOff)` triples for every `(kx, u)` in TW = 2 mode,
--- where `rowOff = (kx * cin + u) * cout` is a compile-time constant offset from `wBaseCg`.
-assembleTW2Triples : UOpId -> Nat -> Nat -> List (List UOpId) -> List Nat -> List Nat ->
-                     List (UOpId, UOpId, Nat)
-assembleTW2Triples _ _ _ _ [] _ = []
-assembleTW2Triples z0 cin cout tapVecs (kx :: kxs) us =
-  let leftVec  = case drop kx tapVecs of
-                   (v :: _) => v
-                   []       => []
-      rightVec = case drop (S kx) tapVecs of
-                   (v :: _) => v
-                   []       => []
-      here = map (\u => (nthDefault z0 u leftVec, nthDefault z0 u rightVec, (kx * cin + u) * cout)) us
-  in here ++ assembleTW2Triples z0 cin cout tapVecs kxs us
+  pure (ok, pixBase)
 
 -- TW = 2 horizontal pixel tiling + full `cout` channel tiling (`1 < cout <= 16`).
 directConv2dTW2 : (name : String) ->
@@ -915,9 +883,6 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
                   _ => cin
       us      = natList uStep
       cos     = natList cout
-      kxs     = natList kw
-      nTaps   = S kw -- 2 + kw - 1 horizontal input taps shared across 2 output pixels
-      tapsIdx = natList nTaps
   in buildGrid1DKernel name [(bufF32, Borrow), (bufF32, Borrow), (bufF32, Borrow), (bufF32, Unique)] nTiles $
        \[pX, pW, pBias, pOut], r1, tid => do
          rStore <- freshRgn
@@ -930,8 +895,8 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
          cH <- emitI64 (cast h) 0
          cW <- emitI64 (cast w) 0
          cCin <- emitI64 (cast cin) 0
-         cKh <- emitI64 (cast kh) 0
-         cWKyStride <- emitI64 (cast (kw * cin * cout)) 0
+         cKh <- emitI64 (cast (kh * kw)) 0
+         cWKyStride <- emitI64 (cast (cin * cout)) 0
          cWCgStride <- emitI64 (cast (uStep * cout)) 0
          cHMax <- emitI64 (cast (minus h 1)) 0
          cWMax <- emitI64 (cast (minus w 1)) 0
@@ -955,16 +920,17 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
          stOut <- emitStore rStore pOut outIdx outVal
          rStoreT <- emitUnitRet rStore
          rnStore <- emitRange AxisUnroll r1 cOutSpan rStore
-         -- Initialize accumulators with broadcast bias.
-         biasInitStmts <- initBiasTW2 r1 pBias sAcc cout cos
+         seeds <- clearChannels r1 sAcc (natList outSpan)
          -- Pixel coordinates anchored once per thread.
          (oy, oxTile) <- divModConst r1 tid wTiles
          cy <- emitAlu AluAdd i64T r1 [oy, cCropTop]
          oxPair <- emitAlu AluMul i64T r1 [oxTile, cTwo]
          ox0 <- emitAlu AluAdd i64T r1 [oxPair, cCropLeft]
-         -- Vertical kernel loop `ky = 0 .. kh - 1` (`#pragma unroll`).
+         -- Flatten the taps in row-major order. The channel loop must be
+         -- inside both spatial axes, even when two pixels share one weight.
+         (ky, kx) <- divModConst rKy pKy.argId kw
          cyS <- emitAlu AluMul i64T rKy [cy, cStrH]
-         iyRaw <- emitAlu AluAdd i64T rKy [cyS, pKy.argId]
+         iyRaw <- emitAlu AluAdd i64T rKy [cyS, ky]
          iy <- emitAlu AluSub i64T rKy [iyRaw, cPadH]
          yGe0 <- emitAlu AluSLe TBool rKy [cZero, iy]
          yLtH <- emitAlu AluSLt TBool rKy [iy, cH]
@@ -973,25 +939,30 @@ directConv2dTW2 name h w cin cout kh kw padH padW strideH hOut wOut cropTop crop
          safeY <- emitAlu AluMax i64T rKy [cZero, iyCap]
          rowBase <- emitAlu AluMul i64T rKy [safeY, cW]
          wBaseKy <- emitAlu AluMul i64T rKy [pKy.argId, cWKyStride]
-         taps <- buildHorizTaps rKy ox0 yOk rowBase cW cWMax cCin cZero cPadW cZero tapsIdx
-         let tapAnchors = concatMap (\(ok, pb) => [ok, pb]) taps
+         one <- emitI64 1 0
+         left <- emitAlu AluAdd i64T rKy [ox0, kx]
+         right <- emitAlu AluAdd i64T rKy [left, one]
+         (okL, baseL) <- horizontalTap rKy left yOk rowBase cW cWMax cCin cZero cPadW
+         (okR, baseR) <- horizontalTap rKy right yOk rowBase cW cWMax cCin cZero cPadW
          -- Input-channel loop `cg = 0 .. cGroups - 1` (unrolled by `uStep`) with a
          -- single shared weight base pointer `wBaseCg` + compile-time constant offsets.
          ciBase <- emitAlu AluMul i64T rCg [pCg.argId, cUStep]
          wCgOff <- emitAlu AluMul i64T rCg [pCg.argId, cWCgStride]
          wBaseCg <- emitAlu AluAdd i64T rCg [wBaseKy, wCgOff]
          z0 <- emitFloatBits TF32 f64PosZeroBits rCg
-         (xLds, tapVecs) <- loadAllTapVecs rCg pX ciBase z0 us taps
-         let triples = assembleTW2Triples z0 cin cout tapVecs kxs us
+         (loadsL, xs) <- loadMaskedInVec rCg pX baseL ciBase okL z0 us
+         (loadsR, ys) <- loadMaskedInVec rCg pX baseR ciBase okR z0 us
+         let triples = zipWith3 (\x,y,u => (x,y,u * cout)) xs ys us
          macStmts <- accumChannelsTW2 rCg pW sAcc cout wBaseCg triples cos
          rCgT <- emitUnitRet rCg
          rnCg <- emitRange AxisLoop rKy cCGroups rCg
          rKyT <- emitUnitRet rKy
          rnKy <- emitRange AxisUnroll r1 cKh rKy
-         pure (sAcc :: biasInitStmts ++ [cy, ox0, rnKy, rnStore],
+         bias <- finishChannels r1 sAcc pBias cZero [0,cout] cos
+         pure (sAcc :: seeds ++ [cy, ox0, rnKy] ++ bias ++ [rnStore],
                [ MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT
-               , MkRegionNode rKy (Just r1) RgnRangeBody [pKy] [] (wBaseKy :: tapAnchors ++ [rnCg]) rKyT
-               , MkRegionNode rCg (Just rKy) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: xLds ++ macStmts) rCgT
+               , MkRegionNode rKy (Just r1) RgnRangeBody [pKy] [] [wBaseKy,okL,baseL,okR,baseR,rnCg] rKyT
+               , MkRegionNode rCg (Just rKy) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: loadsL ++ loadsR ++ macStmts) rCgT
                ])
 
 -- General `TC`-channel register-tiled direct Conv2D (`TC in {16, 8, 4, 1}`).
@@ -1057,8 +1028,7 @@ directConv2dTC name h w cin cout kh kw padH padW strideH strideW hOut wOut cropT
          cy <- emitAlu AluAdd i64T r1 [oy, cCropTop]
          cx <- emitAlu AluAdd i64T r1 [ox, cCropLeft]
          cBase <- emitAlu AluMul i64T r1 [cgOut, cTc]
-         -- Initialize accumulators with bias slice `bias[cBase .. cBase + tc - 1]`.
-         biasInitStmts <- initBiasTC r1 pBias sAcc cBase ts
+         seeds <- clearChannels r1 sAcc ts
          -- Compute loops: fast zero-pad-free 1x1 path vs general `(kh, kw)` path.
          (compStmts, compRgns) <-
            if noPad1x1
@@ -1141,7 +1111,8 @@ directConv2dTC name h w cin cout kh kw padH padW strideH strideW hOut wOut cropT
                stOut <- emitStore r1 pOut tid outVal
                pure (the (List UOpId) [acc0, stOut])
              else pure storeStmts
-         pure (sAcc :: cBase :: cy :: cx :: biasInitStmts ++ compStmts ++ finalStoreStmts,
+         bias <- finishChannels r1 sAcc pBias cBase [0] ts
+         pure (sAcc :: cBase :: cy :: cx :: seeds ++ compStmts ++ bias ++ finalStoreStmts,
                storeRgns ++ compRgns)
 
 chooseDirectChannelTile : (cin, cout : Nat) -> Nat
@@ -1254,7 +1225,8 @@ projectChannel : (r, body : RegionId) -> Operand (TInt W64 Signed) ->
                  (input, weights, bias, base, offset, stride, ch : UOpId) ->
                  BuildM (UOpId, UOpId, RegionNode)
 projectChannel r body cin input weights bias base offset stride ch = do
-  seed <- loadValue TF32 r bias ch
+  seed <- floatValue TF32 f64PosZeroBits r
+  bv <- emitLoad TF32 r bias ch
   k <- reductionIndex body
   xi <- emitAlu AluAdd i64T body [base, k.counter]
   x <- emitLoad TF32 body input xi
@@ -1263,7 +1235,7 @@ projectChannel r body cin input weights bias base offset stride ch = do
   w <- emitLoad TF32 body weights wi
   item <- aluValue AluFMul TF32 body [x, w]
   (sum, region) <- emitReduce fpContractStrict AcAdd r cin seed body k [x,w] item
-  pure (seed.ref, sum.ref, region)
+  pure (bv, sum.ref, region)
 
 ||| Fused stride-`(sh, sw)` kernel-`(sh, sw)` transposed 2D convolution, bias
 ||| addition, and optional channel concatenation with a skip tensor in a single
@@ -1317,7 +1289,7 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  stOut <- emitStore rStore pOut outIdx accFinal
                  rStoreT <- emitUnitRet rStore
                  rnStore <- emitRange AxisUnroll r1 cCout rStore
-                 biasInitStmts <- initBiasTC r1 pBias sAcc cZero cos
+                 seeds <- clearChannels r1 sAcc cos
                  (oy, ox) <- divModConst r1 tid wOut
                  (iy, dy) <- divModConst r1 oy sh
                  (ix, dx) <- divModConst r1 ox sw
@@ -1332,7 +1304,8 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  macStmts <- accumChannelsTC rCg pW sAcc wBaseCg colsS (zip xVals us) cos
                  rCgT <- emitUnitRet rCg
                  rnCg <- emitRange AxisLoop r1 cCGroups rCg
-                 pure (sAcc :: biasInitStmts ++ [inBase, subOff, rnCg, rnStore],
+                 bias <- finishChannels r1 sAcc pBias cZero [0] cos
+                 pure (sAcc :: seeds ++ [inBase, subOff, rnCg] ++ bias ++ [rnStore],
                        [ MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT
                        , MkRegionNode rCg (Just r1) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: xLds ++ macStmts) rCgT
                        ])
@@ -1360,7 +1333,8 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                      subPix <- rowIndex r1 dy cSw dx
                      subOff <- emitAlu AluMul i64T r1 [subPix, cCout]
                      (bv, red, rgn) <- projectChannel r2 rRed cCin pX pW pBias inBase subOff cColsS ch
-                     st <- emitStore r2 pOut outIdx red
+                     value <- emitAlu AluFAdd TF32 r2 [red, bv]
+                     st <- emitStore r2 pOut outIdx value
                      pure ([inBase, subOff], [bv, red, st], [rgn])
        S _ =>
          if rows > 0 && cin > 0 && cout > 0 && cTotal <= 32
@@ -1388,7 +1362,7 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  stOut <- emitStore rStore pOut outIdx accFinal
                  rStoreT <- emitUnitRet rStore
                  rnStore <- emitRange AxisUnroll r1 cCTotal rStore
-                 biasInitStmts <- initBiasTC r1 pBias sAcc cZero cos
+                 seeds <- clearChannels r1 sAcc cos
                  (oy, ox) <- divModConst r1 tid wOut
                  (iy, dy) <- divModConst r1 oy sh
                  (ix, dx) <- divModConst r1 ox sw
@@ -1405,7 +1379,8 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                  rnCg <- emitRange AxisLoop r1 cCGroups rCg
                  skipBase <- emitAlu AluMul i64T r1 [tid, cCskip]
                  skipCopyStmts <- copySkipToAcc r1 pSkip sAcc skipBase cout skips
-                 pure (sAcc :: biasInitStmts ++ [inBase, subOff, rnCg, skipBase] ++ skipCopyStmts ++ [rnStore],
+                 bias <- finishChannels r1 sAcc pBias cZero [0] cos
+                 pure (sAcc :: seeds ++ [inBase, subOff, rnCg, skipBase] ++ bias ++ skipCopyStmts ++ [rnStore],
                        [ MkRegionNode rStore (Just r1) RgnRangeBody [pT] [] [accFinal, stOut] rStoreT
                        , MkRegionNode rCg (Just r1) RgnRangeBody [pCg] [] (ciBase :: wBaseCg :: xLds ++ macStmts) rCgT
                        ])
@@ -1449,6 +1424,7 @@ directConvTranspose2dBiasConcatGraph name h w sh sw cin cout cskip =
                        skipCh <- emitAlu AluMax i64T r2 [cZero, chSub]
                        skipIdx <- rowIndex r2 pos cCskip skipCh
                        sv <- emitLoad TF32 r2 pSkip skipIdx
-                       val <- emitWhere TF32 r2 isMain red sv
+                       value <- emitAlu AluFAdd TF32 r2 [red, bv]
+                       val <- emitWhere TF32 r2 isMain value sv
                        st <- emitStore r2 pOut outIdx val
                        pure ([inBase, subOff], [bv, red, sv, st], [rgn])

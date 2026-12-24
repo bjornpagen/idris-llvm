@@ -147,8 +147,8 @@ productDesc graph = do
   _ <- assertEq "positive zero accumulator" 0 bits
   Right desc
 
-widenedProduct : FpContract -> FnGraph
-widenedProduct contract = product TF32 TF16 contract (floatValue TF32 0 0) widen False 128 128 64
+widenedProduct : Nat -> FpContract -> FnGraph
+widenedProduct n contract = product TF32 TF16 contract (floatValue TF32 0 0) widen False 128 n 64
   where
     widen : UOpId -> UOpId -> BuildM (Operand TF32)
     widen x y = do
@@ -188,10 +188,10 @@ checkWinner g d = do
 -- Double buffering exceeds the static PTX limit. Halving K admits it.
 runLegalityTests : Either String (List String)
 runLegalityTests = do
-  let g = widenedProduct relaxed
+  let g = widenedProduct 128 relaxed
   d <- productDesc g
-  fma <- productDesc (widenedProduct (MkFpContract True False False False False))
-  reassoc <- productDesc (widenedProduct (MkFpContract False True False False False))
+  fma <- productDesc (widenedProduct 128 (MkFpContract True False False False False))
+  reassoc <- productDesc (widenedProduct 128 (MkFpContract False True False False False))
   let metal = ProfMetalM2Max
       ptx = ProfPtxSm86
       ampere = withExactSharedBytes ptx d (MkContractionSchedule 128 128 32 2 2 128 1 True True 1 2 False False 0 1 1 TileAmpereMma 0)
@@ -247,7 +247,7 @@ runLegalityTests = do
 
 checkBinding : Either String (List String)
 checkBinding = do
-  let g = widenedProduct relaxed
+  let g = widenedProduct 128 relaxed
       p = ProfPtxSm100a
   kernel <- verifyKernel (gpuProfileTarget p) g
   ProductForm d seed _ <- pure (kernelForm kernel) | _ => Left "lost contraction at planning"
@@ -268,8 +268,22 @@ checkBinding = do
   ok <- bindArguments [slot] [index]
   Just keys <- ok.indexBounds 0 0 1 | _ => Left "lost valid index"
   bad <- bindArguments [slot] [large]
+  let k0 = MkDenseBounds (BoundNat 1) (BoundNat 2) (BoundNat 0) (BoundNat 0)
+                         (RhsStrided False (BoundNat 2)) (BoundNat 2)
+      absent = {requireBytes := (\port, _ => case port of
+                     AtSlot _ => Left "missing backing"
+                     _ => Right ())} planning
+  _ <- checkProduct planning d k0 SameWidth
+  amp <- verifyKernel (gpuProfileTarget ProfPtxSm86) (widenedProduct 127 relaxed)
+  black <- verifyKernel (gpuProfileTarget ProfPtxSm120a) (widenedProduct 127 relaxed)
+  let packed = PlanStorageError "warp MMA requires tight ldB and N divisible by 8"
   traverse id
     [ assertEq "bound grid" (Just (2,1,1)) (boundBill launch).grid
+    , assertErr "zero-K still binds inputs" "missing backing" (checkProduct absent d k0 SameWidth)
+    , assertErr "zero-K still checks pitch" "rhs pitch smaller than row width"
+        (checkProduct planning d ({rhs := RhsStrided False (BoundNat 1)} k0) SameWidth)
+    , assertErr "SM86 packed N" packed (planGpuKernel ProfPtxSm86 ReqMatrixAuto amp)
+    , assertErr "SM120a packed N" packed (planGpuKernel ProfPtxSm120a ReqMatrixAuto black)
     , assertEq "signed index maximum" 2147483647 keys.high
     , assertErr "sign extension must not wrap" "index exceeds signed storage width" (bad.indexBounds 0 0 1)
     , assertErr "snapshot substitution" "ambiguous duplicate index snapshots" (bindArguments [slot,slot] [index,large])

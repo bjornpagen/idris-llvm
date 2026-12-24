@@ -1296,26 +1296,27 @@ scheduleMma p ig d vs = do
       RhsStrided _ ldB <- pure rhsStor | _ => Left (PlanUnsupported "Metal 4 coop requires strided RHS")
       when (any (> 2147483647) [m,n,k,ldA,cast ldB,ldC])
            (Left (PlanStorageError "Metal 4 coop dimensions or pitches exceed int32"))
-    AmpereMatrix _ => do
-      when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
-           (Left (PlanUnsupported "SM86 Ampere MMA requires dense FP32 accumulation and output"))
-      when (ldA /= k || ldC /= n || mod k 8 /= 0)
-           (Left (PlanStorageError "SM86 Ampere MMA requires tight ldA/ldC and K divisible by 8"))
-      case rhsStor of
-        RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (Left (PlanStorageError "SM86 row-major RHS requires tight ldB and N % 8 == 0"))
-        RhsStrided True  ldB => when (ldB /= cast k) (Left (PlanStorageError "SM86 transposed RHS requires tight ldB == K"))
-        RhsBlockedN _        => Left (PlanUnsupported "SM86 Ampere MMA requires strided RHS")
+    AmpereMatrix _ => warp kind k n ldA ldC rhsStor
     TcGen05Matrix _ => do
       RhsStrided _ _ <- pure rhsStor | _ => Left (PlanUnsupported "SM100a requires strided RHS")
       when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
            (Left (PlanUnsupported "SM100a tcgen05 MMA requires dense FP32 accumulation and output"))
       when (mod k 16 /= 0) (Left (PlanStorageError "SM100a tcgen05 requires K divisible by 16"))
-    BlackwellWarpMatrix _ => do
-      when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
-           (Left (PlanUnsupported "SM120a warp MMA requires dense FP32 accumulation and output"))
-      when (mod k 8 /= 0) (Left (PlanStorageError "SM120a warp MMA requires K divisible by 8"))
+    BlackwellWarpMatrix _ => warp kind k n ldA ldC rhsStor
   Right (MapTiledMma (MkCheckedContraction d vs (cast m) (cast n) (cast k)
                         (cast ldA) (cast ldC) kind rhsStor fmt selected engine))
+  where
+    warp : CheckedContractionKind -> Integer -> Integer -> Integer -> Integer ->
+           RhsStorage Nat -> Either PlanFailure ()
+    warp kind k n ldA ldC rhs = do
+      when (kind /= CkDenseSingle || d.accTy /= TF32 || d.outTy /= TF32)
+           (Left (PlanUnsupported "warp MMA requires dense FP32 accumulation and output"))
+      when (ldA /= k || ldC /= n || mod k 8 /= 0)
+           (Left (PlanStorageError "warp MMA requires tight ldA/ldC and K divisible by 8"))
+      case rhs of
+        RhsStrided False ldB => when (ldB /= cast n || mod n 8 /= 0) (Left (PlanStorageError "warp MMA requires tight ldB and N divisible by 8"))
+        RhsStrided True ldB => when (ldB /= cast k) (Left (PlanStorageError "warp MMA requires transposed ldB == K"))
+        RhsBlockedN _ => Left (PlanUnsupported "warp MMA requires strided RHS")
 
 onePerRow : AffineBound -> OutputWrites -> (Nat, Ty, StorageDomain)
 onePerRow count write = (write.slot, write.element, rectangle count (BoundNat 1) (BoundNat 1))
