@@ -107,7 +107,8 @@ metal root dest timer command = do
   objects <- traverse (device c ["-O2"]) ["Ml/Runner.mm","Ml/MetalSession.mm","Ml/Plan.cc"]
   archive c metalLib objects Nothing
   main <- device c ["-O2"] "Ml/Main.c"
-  command (clang c "clang" ++ ["-fuse-ld=lld","-nostdlib++",main,metalLib,lib ++ "libc++.a",
+  command (clang c "clang" ++ ["-fuse-ld=lld","-nostdlib++",main,metalLib,dest ++ "/libidris_rt.a",
+           root ++ "/.toolchain/sysroot/usr/lib/libgmp.a",lib ++ "libc++.a",
            lib ++ "libc++abi.a","-framework","Foundation","-framework","Metal","-lobjc","-o",
            dest ++ "/idris-ml-run"])
 

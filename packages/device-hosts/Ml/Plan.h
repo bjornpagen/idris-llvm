@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 // Copyright (c) 2026 Bjorn Pagen
-// Declarative Metal ML execution plan, strict extent resolution, DAG ordering,
+// Checked GPUPlan, strict extent resolution, DAG ordering,
 // zero-copy alias roots, and proof-carrying scratch buffer pooling.
 #ifndef IDRIS_ML_PLAN_H
 #define IDRIS_ML_PLAN_H
@@ -8,11 +8,11 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -40,13 +40,6 @@ enum class DType : uint8_t {
   I64,
   I32,
   U8,
-};
-
-enum class ArithContract : uint8_t {
-  StrictOrder,
-  ContractOnly,
-  ReassocOnly,
-  RelaxedMma,
 };
 
 enum class ScalarKind : uint8_t {
@@ -138,23 +131,6 @@ constexpr const char* bufferRoleName(BufferRole role) {
   }
 }
 
-constexpr const char* arithContractName(ArithContract c) {
-  switch (c) {
-    case ArithContract::StrictOrder:  return "strict_order";
-    case ArithContract::ContractOnly: return "contract_only";
-    case ArithContract::ReassocOnly:  return "reassoc_only";
-    case ArithContract::RelaxedMma:   return "relaxed_mma";
-  }
-}
-
-constexpr const char* bindingAccessName(BindingAccess a) {
-  switch (a) {
-    case BindingAccess::ReadOnly:  return "r";
-    case BindingAccess::WriteOnly: return "w";
-    case BindingAccess::ReadWrite: return "rw";
-  }
-}
-
 constexpr const char* errorRuleName(ErrorRule r) {
   switch (r) {
     case ErrorRule::ParseSyntax:            return "parse_syntax";
@@ -186,22 +162,18 @@ constexpr const char* errorRuleName(ErrorRule r) {
 
 std::string formatError(const PlanError& err);
 
-std::optional<BufferRole> parseBufferRole(std::string_view sv);
-std::optional<DType> parseDType(std::string_view sv);
-std::optional<ArithContract> parseArithContract(std::string_view sv);
-std::optional<ScalarKind> parseScalarKind(std::string_view sv);
-std::optional<BindingAccess> parseBindingAccess(std::string_view sv);
-
 // Closed sum type for logical allocation backing. Tied weights use AliasOf so
 // two logical views map to one physical Metal buffer with zero copy.
 struct ZeroInit {};
-struct CallerSupplied {};
+struct CallerSupplied { bool typed_file; };
+struct PinnedShard;
 struct SafetensorsSlice {
   std::string file;
   uint64_t offset = 0;
   uint64_t bytes = 0;
-  // When non-empty, verified against the shard JSON header at load time.
-  std::string verify_tensor;
+  DType dtype;
+  std::shared_ptr<const PinnedShard> shard;
+  bool read(void* dst) const;
 };
 struct AliasOf {
   AllocIdx parent_alloc_idx = 0;
@@ -229,27 +201,15 @@ struct ViewSpec {
   uint64_t col_stride_elems = 1;
   uint64_t byte_offset = 0;
   bool transposed = false;
+  uint8_t access = 0;
+  bool dense() const {
+    return !transposed && row_stride_elems == cols && col_stride_elems == 1;
+  }
 };
 
-// Closed per-axis grid rule. Unresolved is distinct from a constant 0 so
-// unresolved compiler extents are refused rather than silently skipped.
 struct GridAxisRule {
-  struct Const {
-    uint64_t value = 0;
-  };
-  struct CeilDivExtent {
-    ExtentIdx extent_idx = 0;
-    uint64_t divisor = 1;
-  };
-  struct Unresolved {};
-
-  std::variant<Const, CeilDivExtent, Unresolved> data = Unresolved{};
-
-  static constexpr GridAxisRule makeConst(uint64_t v) { return {Const{v}}; }
-  static constexpr GridAxisRule makeCeilDiv(ExtentIdx idx, uint64_t div) {
-    return {CeilDivExtent{idx, div}};
-  }
-  static constexpr GridAxisRule makeUnresolved() { return {Unresolved{}}; }
+  std::optional<ExtentIdx> extent;
+  uint64_t value;  // Workgroups, or a positive divisor for a dynamic extent.
 };
 
 using ScalarValue = std::variant<uint32_t, uint64_t, int64_t, float>;
@@ -274,49 +234,39 @@ struct KernelBinding {
       ScalarConstArg{};
 };
 
-// An emitted kernel indexes original backings itself and declares scratch
-// in the shader. A hand-authored session binds views and dynamic scratch.
-struct ArrayLaunch {
-  uint32_t simd_width;
-  uint64_t static_scratch;
+struct Program {
+  std::string entry, digest, source;
+  uint64_t features, static_scratch, dynamic_scratch;
+  uint32_t registers;
+  uint8_t numeric;
 };
 
-struct SessionLaunch {
-  uint64_t dynamic_scratch = 0;
-};
-
+enum class AddressBase { IndexedStorage, DenseView };
 struct KernelSpec {
   std::string id;
-  std::string msl_source_path;
-  std::string entry_name;
-  ArithContract arith_contract = ArithContract::StrictOrder;
-  std::string schedule_id;
-  std::string shape_class;
+  KernelIdx program;
+  AddressBase base;
   std::vector<KernelBinding> bindings;
-  GridAxisRule grid_x = GridAxisRule::makeConst(1u);
-  GridAxisRule grid_y = GridAxisRule::makeConst(1u);
-  GridAxisRule grid_z = GridAxisRule::makeConst(1u);
+  GridAxisRule grid_x, grid_y, grid_z;
   uint32_t tg_x = 1;
   uint32_t tg_y = 1;
   uint32_t tg_z = 1;
-  std::variant<SessionLaunch, ArrayLaunch> launch_abi;
   std::vector<KernelIdx> depends_on;
 };
 
-enum class MetalProfile : uint8_t { M2Max, M5Ultra };
-
-constexpr std::optional<MetalProfile> metalProfile(std::string_view name) {
-  if (name == "metal-m2-max") return MetalProfile::M2Max;
-  if (name == "metal-m5-ultra") return MetalProfile::M5Ultra;
-  return {};
-}
+enum class Profile : uint8_t { M2Max=1, M5Ultra, Sm86, Sm100a, Sm120a };
+struct ExtentLaw { uint64_t minimum, maximum, multiple; };
+struct IndexLaw { AllocIdx alloc; bool csr; uint64_t limit; };
 
 struct ExecutionPlan {
   std::string name;
-  std::optional<MetalProfile> profile;
+  Profile profile;
   std::vector<std::string> extent_names;
+  std::vector<ExtentLaw> laws;
+  std::vector<IndexLaw> checks;
   std::vector<AllocSpec> allocations;
   std::vector<ViewSpec> views;
+  std::vector<Program> programs;
   std::vector<KernelSpec> kernels;
 };
 
@@ -341,18 +291,18 @@ struct ResolvedAlloc {
   bool is_alias = false;
 };
 
-// Proof-carrying execution plan. Constructed only via finalizePlan(), so all
-// indices, alias roots, view bounds, DAG acyclicity, scratch pooling, and
-// read-only weight invariants hold by construction downstream.
+// Only a checked, externally bound artifact can create an execution plan.
 class ValidatedPlan {
  public:
-  static std::expected<ValidatedPlan, PlanError> finalize(ExecutionPlan raw);
+  static std::expected<ValidatedPlan, PlanError> decode(
+      std::string_view bytes, std::string_view expected, const std::filesystem::path& dir);
+  bool validPayload(AllocIdx idx, std::span<const uint8_t> bytes) const;
+  bool hasIndexLaw(AllocIdx idx) const;
 
   const std::string& name() const { return plan_.name; }
-  MetalProfile profile() const { return *plan_.profile; }
-  const std::string& source(KernelIdx k) const {
-    return sources_.at(plan_.kernels[k].msl_source_path);
-  }
+  Profile profile() const { return plan_.profile; }
+  const Program& program(const KernelSpec& k) const { return plan_.programs[k.program]; }
+  const std::vector<ExtentLaw>& laws() const { return plan_.laws; }
   const std::vector<std::string>& extentNames() const {
     return plan_.extent_names;
   }
@@ -368,37 +318,19 @@ class ValidatedPlan {
   const std::vector<PhysicalBufferSpec>& physicalBuffers() const {
     return physical_buffers_;
   }
-  const std::vector<KernelIdx>& topoOrder() const { return topo_order_; }
-  const std::string& viewLayoutSig(ViewIdx idx) const {
-    return view_layout_sigs_[idx];
-  }
-  const std::string& kernelViewLayoutSig(KernelIdx idx) const {
-    return kernel_view_layout_sigs_[idx];
-  }
-  const std::string& kernelScalarSpecSig(KernelIdx idx) const {
-    return kernel_scalar_spec_sigs_[idx];
-  }
-
   // Exact physical byte offset for a view inside its owning PhysicalBufferSpec.
   PhysBufIdx viewPhysicalBuffer(ViewIdx v) const;
-  uint64_t viewPhysicalByteOffset(ViewIdx v) const;
+  uint64_t bindingOffset(const KernelSpec& k, ViewIdx v) const;
 
   std::optional<AllocIdx> findAlloc(std::string_view id) const;
-  std::optional<ViewIdx> findView(std::string_view id) const;
-  std::optional<KernelIdx> findKernel(std::string_view id) const;
   std::optional<ExtentIdx> findExtent(std::string_view name) const;
 
  private:
   ValidatedPlan() = default;
 
   ExecutionPlan plan_;
-  std::unordered_map<std::string, std::string> sources_;
   std::vector<ResolvedAlloc> resolved_allocs_;
   std::vector<PhysicalBufferSpec> physical_buffers_;
-  std::vector<KernelIdx> topo_order_;
-  std::vector<std::string> view_layout_sigs_;
-  std::vector<std::string> kernel_view_layout_sigs_;
-  std::vector<std::string> kernel_scalar_spec_sigs_;
 };
 
 // Runtime extents supplied per execution call (indexed by ExtentIdx; std::nullopt
@@ -414,7 +346,7 @@ struct ExtentValues {
 
   bool setByName(const ValidatedPlan& plan, std::string_view name, int64_t v) {
     const auto idx = plan.findExtent(name);
-    if (!idx) return false;
+    if (!idx || values[*idx]) return false;
     values[*idx] = v;
     return true;
   }
@@ -441,7 +373,7 @@ struct LaunchDispatch {
 using KernelDispatch = std::variant<EmptyDispatch, LaunchDispatch>;
 
 struct ResolvedPlanDispatch {
-  // Ordered to match ValidatedPlan::topoOrder().
+  // One per dispatch, in the only admitted topological order.
   std::vector<KernelDispatch> per_topo_kernel;
 };
 
@@ -462,12 +394,8 @@ struct SafetensorsTensorInfo {
 std::expected<SafetensorsTensorInfo, PlanError> inspectSafetensorsTensor(
     const std::filesystem::path& shard_path, std::string_view tensor_name);
 
-// Declarative TSV/key-value plan parser (resolves relative paths against base_dir).
-std::expected<ValidatedPlan, PlanError> parseExecutionPlan(
-    std::string_view text, const std::filesystem::path& base_dir);
-
-std::expected<ValidatedPlan, PlanError> parseExecutionPlanFile(
-    const std::filesystem::path& plan_path);
+std::expected<ValidatedPlan, PlanError> readPlan(
+    const std::filesystem::path& path, std::string_view expected);
 
 }  // namespace idris::ml
 

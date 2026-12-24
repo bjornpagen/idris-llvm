@@ -247,7 +247,7 @@ plan cfg target =
   case target of
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
-    "metal-run" => Just [Configure, MetalRunner]
+    "metal-run" => Just [Configure, Runtime, MetalRunner]
     "devices" => Just [Seed (core ++ ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"]) []]
     "compiler" => Just build
     "uop-check" => Just [Seed core [Proofs]]

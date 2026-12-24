@@ -108,4 +108,6 @@ main = do
       Left err => report err
       Right (dir, target, mode, call) => do
         Right () <- compileArray dir target mode call | Left err => report err
-        putStrLn (dir ++ "/plan.json")
+        case target of
+          TargetCpuNative => putStrLn (dir ++ "/plan.json")
+          _ => pure () -- compileArray already returned the independent GPUP receipt.

@@ -4,15 +4,13 @@
 module ML.UNet.Metal
 
 import Data.Vect
-import Array.Device.DagPlan
+import Array.Device
 import Array.Device.Graph
 import Array.Device.TensorOps as TO
 import Data.List
 import Data.Nat
 import Data.String
 import ML.UNet
-import UOp.Schedule.Physical
-import UOp.Types
 import UOp.TargetProofs
 
 %default total
@@ -20,9 +18,6 @@ import UOp.TargetProofs
 ------------------------------------------------------------------------------
 -- Pure DAG Builder State
 ------------------------------------------------------------------------------
-
-f32BufTy : Ty
-f32BufTy = TLArray 1 TF32
 
 f32Bytes : Nat -> Nat
 f32Bytes elems = elems * 4
@@ -56,17 +51,17 @@ addKernel k st = { kernelsRev $= (k ::) } st
 allocScratch2D : (allocId, viewId : String) -> (rows, cols : Nat) ->
                  PlanState -> PlanState
 allocScratch2D aid vid rows cols st =
-  let a = MkDagAlloc aid RoleScratch (f32Bytes (rows * cols)) defaultAlign BackZero
-      v = contiguousView vid aid "f32" rows cols
+  let a = MkDagAlloc aid ScratchWorkspace (f32Bytes (rows * cols)) defaultAlign BackZero
+      v = contiguousView vid aid F32 rows cols
   in addView v (addScratchAlloc a st)
 
 ||| Register a read-only safetensors weight allocation and its contiguous 2D view.
 allocWeight2D : (safetensorsPath, tensorName, allocId, viewId : String) ->
                 (rows, cols : Nat) -> PlanState -> PlanState
 allocWeight2D stPath tensorName aid vid rows cols st =
-  let a = MkDagAlloc aid RoleWeight (f32Bytes (rows * cols)) defaultAlign
+  let a = MkDagAlloc aid ResidentReadOnly (f32Bytes (rows * cols)) defaultAlign
                      (BackSafetensors stPath tensorName)
-      v = contiguousView vid aid "f32" rows cols
+      v = contiguousView vid aid F32 rows cols
   in addView v (addFixedAlloc a st)
 
 ||| Insertion sort descending by `bytes` (tie-break by `id`) for First-Fit-
@@ -142,17 +137,12 @@ emitConv3x3Relu route stPath name cout inp st0 =
              kConv = MkDagKernel
                convId
                (TO.directConv2dBiasActGraph convId h w cin cout 3 3 1 1 1 1 TO.ActRelu)
-               [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (rows * cin))
-               , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (kCols * cout))
-               , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes cout)
-               , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes (rows * cout))
-               ]
                StrictOrder
                (optDeps inp.producerId)
-               [ BindBuf 0 inp.viewId AccRead
-               , BindBuf 1 wVid       AccRead
-               , BindBuf 2 bVid       AccRead
-               , BindBuf 3 outVid     AccWrite
+               [ BindBuf inp.viewId AccRead
+               , BindBuf wVid       AccRead
+               , BindBuf bVid       AccRead
+               , BindBuf outVid     AccWrite
                ]
              st4 = addKernel kConv st3
          in (MkTensorRef outVid (Just convId) h w cout, st4)
@@ -193,39 +183,28 @@ emitConv3x3Relu route stPath name cout inp st0 =
           kIm2col = MkDagKernel
             im2colId
             (TO.im2col2dSliceGraph im2colId h w cin 3 3 1 1 1 1 oyStart sh)
-            [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (rows * cin))
-            , BufferArg 1 ParamReadWrite f32BufTy (f32Bytes (sRows * kCols))
-            ]
             StrictOrder
             imDeps
-            [ BindBuf 0 inp.viewId AccRead
-            , BindBuf 1 imVid      AccWrite
+            [ BindBuf inp.viewId AccRead
+            , BindBuf imVid      AccWrite
             ]
           kGemm = MkDagKernel
             gemmId
             (denseGraph gemmId (FixedRows sRows) cout kCols PrecF32 RhsNormal TO.fpContractRelaxedMma 0)
-            [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (sRows * kCols))
-            , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (kCols * cout))
-            , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (sRows * cout))
-            ]
             relaxedMma
             gmDeps
-            [ BindBuf 0 imVid  AccRead
-            , BindBuf 1 wVid   AccRead
-            , BindBuf 2 preVid AccWrite
+            [ BindBuf imVid  AccRead
+            , BindBuf wVid   AccRead
+            , BindBuf preVid AccWrite
             ]
           kAct = MkDagKernel
             actId
             (TO.biasActSliceGraph actId sRows cout outRowStart TO.ActRelu)
-            [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (sRows * cout))
-            , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes cout)
-            , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (rows * cout))
-            ]
             StrictOrder
             acDeps
-            [ BindBuf 0 preVid AccRead
-            , BindBuf 1 bVid   AccRead
-            , BindBuf 2 outVid AccWrite
+            [ BindBuf preVid AccRead
+            , BindBuf bVid   AccRead
+            , BindBuf outVid AccWrite
             ]
           st' = addKernel kAct (addKernel kGemm (addKernel kIm2col st))
       in emitStrips h w cin rows kCols wVid bVid outVid k (S sIdx) sh sRows imVid preVid (Just (gemmId, actId)) st'
@@ -248,13 +227,10 @@ emitMaxPool2x2 idx inp st0 =
       kPool = MkDagKernel
         poolId
         (TO.pool2dGraph poolId TO.PoolMax h w c 2 2 2 2)
-        [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * c))
-        , BufferArg 1 ParamReadWrite f32BufTy (f32Bytes (ouRows * c))
-        ]
         StrictOrder
         (optDeps inp.producerId)
-        [ BindBuf 0 inp.viewId AccRead
-        , BindBuf 1 outVid     AccWrite
+        [ BindBuf inp.viewId AccRead
+        , BindBuf outVid     AccWrite
         ]
       st2 = addKernel kPool st1
   in (MkTensorRef outVid (Just poolId) outH outW c, st2)
@@ -288,19 +264,13 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
              kUpcat = MkDagKernel
                upId
                (TO.directConvTranspose2dBiasConcatGraph upId h w 2 2 cin cout cskip)
-               [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * cin))
-               , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (cin * cols4))
-               , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes cout)
-               , BufferArg 3 ParamReadOnly  f32BufTy (f32Bytes (outRows * cskip))
-               , BufferArg 4 ParamReadWrite f32BufTy (f32Bytes (outRows * cTotal))
-               ]
                StrictOrder
                upDeps
-               [ BindBuf 0 inp.viewId  AccRead
-               , BindBuf 1 wVid        AccRead
-               , BindBuf 2 bVid        AccRead
-               , BindBuf 3 skip.viewId AccRead
-               , BindBuf 4 outVid      AccWrite
+               [ BindBuf inp.viewId  AccRead
+               , BindBuf wVid        AccRead
+               , BindBuf bVid        AccRead
+               , BindBuf skip.viewId AccRead
+               , BindBuf outVid      AccWrite
                ]
              st4 = addKernel kUpcat st3
          in (MkTensorRef outVid (Just upId) outH outW cTotal, st4)
@@ -313,31 +283,22 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
              kGemm = MkDagKernel
                gemmId
                (denseGraph gemmId (FixedRows inRows) cols4 cin PrecF32 RhsNormal TO.fpContractRelaxedMma 0)
-               [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * cin))
-               , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (cin * cols4))
-               , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (inRows * cols4))
-               ]
                relaxedMma
                (optDeps inp.producerId)
-               [ BindBuf 0 inp.viewId AccRead
-               , BindBuf 1 wVid       AccRead
-               , BindBuf 2 preVid     AccWrite
+               [ BindBuf inp.viewId AccRead
+               , BindBuf wVid       AccRead
+               , BindBuf preVid     AccWrite
                ]
              upDeps = gemmId :: optDeps skip.producerId
              kUpcat = MkDagKernel
                upId
                (TO.pixelShuffleBiasConcatGraph upId h w 2 2 cout cskip)
-               [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * cols4))
-               , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes cout)
-               , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes (outRows * cskip))
-               , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes (outRows * cTotal))
-               ]
                StrictOrder
                upDeps
-               [ BindBuf 0 preVid      AccRead
-               , BindBuf 1 bVid        AccRead
-               , BindBuf 2 skip.viewId AccRead
-               , BindBuf 3 outVid      AccWrite
+               [ BindBuf preVid      AccRead
+               , BindBuf bVid        AccRead
+               , BindBuf skip.viewId AccRead
+               , BindBuf outVid      AccWrite
                ]
              st5 = addKernel kUpcat (addKernel kGemm st4)
          in (MkTensorRef outVid (Just upId) outH outW cTotal, st5)
@@ -365,17 +326,12 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
       kHead = MkDagKernel
         headId
         (TO.directConv2dCropBiasActGraph headId h w cin 1 1 1 0 0 1 1 crop crop crop crop TO.ActReluClamp01)
-        [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * cin))
-        , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes cin)
-        , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes 1)
-        , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes outRows)
-        ]
         StrictOrder
         (optDeps inp.producerId)
-        [ BindBuf 0 inp.viewId AccRead
-        , BindBuf 1 wVid       AccRead
-        , BindBuf 2 bVid       AccRead
-        , BindBuf 3 outViewId  AccWrite
+        [ BindBuf inp.viewId AccRead
+        , BindBuf wVid       AccRead
+        , BindBuf bVid       AccRead
+        , BindBuf outViewId  AccWrite
         ]
   in addKernel kHead st2
 
@@ -441,28 +397,28 @@ lower path budget (l :: rest) cur x st = do
     _ => Left ("unsupported stage " ++ l.name)
 
 export
-unetPlan : Schedule -> (planName, safetensorsPath : String) ->
+unetPlan : MetalTier -> Schedule -> (planName, safetensorsPath : String) ->
            (h, w, crop : Nat) -> Either String DagPlan
-unetPlan schedule planName safetensorsPath h w crop = do
+unetPlan tier schedule planName safetensorsPath h w crop = do
   when (planName == "") (Left "unetPlan: empty plan name")
   when (safetensorsPath == "") (Left "unetPlan: empty safetensors path")
   cfg <- validateTileDims h w crop
   let inRows  = cfg.height * cfg.width
       outRows = cfg.outH * cfg.outW
-      xInAlloc = MkDagAlloc "x_in"  RoleInput  (f32Bytes inRows)  defaultAlign BackCaller
-      yOuAlloc = MkDagAlloc "y_out" RoleOutput (f32Bytes outRows) defaultAlign BackZero
-      xInView  = contiguousView "v_x_in"  "x_in"  "f32" inRows  1
-      yOuView  = contiguousView "v_y_out" "y_out" "f32" outRows 1
+      xInAlloc = MkDagAlloc "x_in"  CallerInput  (f32Bytes inRows)  defaultAlign BackCaller
+      yOuAlloc = MkDagAlloc "y_out" CallerOutput (f32Bytes outRows) defaultAlign BackZero
+      xInView  = contiguousView "v_x_in"  "x_in"  F32 inRows  1
+      yOuView  = contiguousView "v_y_out" "y_out" F32 outRows 1
       st0 = addView yOuView (addView xInView (addFixedAlloc yOuAlloc (addFixedAlloc xInAlloc emptyState)))
       x0  = MkTensorRef "v_x_in" Nothing cfg.height cfg.width 1
       cursor = Walk (toList schedule.convs) (toList schedule.ups) 1 1 []
   done <- lower safetensorsPath schedule.patchBytes (unetSpecFromBase cfg.baseH cfg.baseW crop) cursor x0 st0
-  pure (MkDagPlan MetalM2 planName (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev))
+  pure (MkDagPlan tier planName (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev))
                            (reverse done.viewsRev) (reverse done.kernelsRev))
 
 export
-emitUNet : Schedule -> (h, w, crop : Nat) -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
-emitUNet schedule h w crop first others =
-  case unetPlan schedule first.planName first.safetensorsPath h w crop of
+emitUNet : MetalTier -> Schedule -> (h, w, crop : Nat) -> WeightSet -> List WeightSet -> IO (Either String (Nat, Nat))
+emitUNet tier schedule h w crop first others =
+  case unetPlan tier schedule first.planName first.safetensorsPath h w crop of
     Left err => pure (Left err)
     Right plan => emitWeightSets plan first others

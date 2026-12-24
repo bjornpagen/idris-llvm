@@ -9,11 +9,11 @@ import Data.Nat
 
 %default total
 
-||| Prepared U-Net stream ABI. The caller chooses the runner, plan and batch.
+||| The expected digest travels from the producer independently of the plan.
 export
-streamArgs : (runner, plan : String) -> Nat -> (input, output : String) -> List String
-streamArgs runner plan count input output =
-  [runner, "--plan", plan, "--prepare", "--count", show count,
+streamArgs : (runner, plan, digest : String) -> Nat -> (input, output : String) -> List String
+streamArgs runner plan digest count input output =
+  [runner, "--plan", plan, "--expect-plan", digest, "--prepare", "--count", show count,
    "--stream-in", "x_in=" ++ input, "--stream-out", "y_out=" ++ output]
 
 ||| Validated spatial geometry for a U-Net forward pass.

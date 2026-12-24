@@ -6,13 +6,9 @@
 
 #include "MetalSession.h"
 
-#include <CommonCrypto/CommonDigest.h>
-#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
-#include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cassert>
@@ -41,40 +37,12 @@ struct ProgramCacheKeyHash {
     auto mix = [](size_t h, size_t v) noexcept -> size_t {
       return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
     };
-    size_t h = std::hash<std::string>{}(k.msl_sha256);
-    h = mix(h, std::hash<std::string>{}(k.entry_name));
-    h = mix(h, std::hash<std::string>{}(k.schedule_id));
-    h = mix(h, std::hash<uint8_t>{}(static_cast<uint8_t>(k.arith_contract)));
-    h = mix(h, std::hash<uint64_t>{}(k.registry_id));
-    h = mix(h, std::hash<std::string>{}(k.shape_class));
-    h = mix(h, std::hash<std::string>{}(k.view_layout_sig));
-    h = mix(h, std::hash<std::string>{}(k.scalar_spec_sig));
+    const auto source = std::hash<std::string>{}(k.code_digest);
+    const auto entry = std::hash<std::string>{}(k.entry_name);
+    const auto h = mix(mix(source,entry),std::hash<uint64_t>{}(k.registry_id));
     return h;
   }
 };
-
-std::string sha256Hex(std::string_view data) {
-  unsigned char digest[CC_SHA256_DIGEST_LENGTH]{};
-  CC_SHA256_CTX ctx{};
-  CC_SHA256_Init(&ctx);
-  size_t pos = 0;
-  constexpr size_t kChunk = 1u << 24u;
-  while (pos < data.size()) {
-    const size_t n = std::min(kChunk, data.size() - pos);
-    CC_SHA256_Update(&ctx, data.data() + pos, static_cast<CC_LONG>(n));
-    pos += n;
-  }
-  CC_SHA256_Final(digest, &ctx);
-
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.resize(CC_SHA256_DIGEST_LENGTH * 2u);
-  for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
-    out[i * 2u] = kHex[(digest[i] >> 4u) & 0x0Fu];
-    out[i * 2u + 1u] = kHex[digest[i] & 0x0Fu];
-  }
-  return out;
-}
 
 std::string nsStringToStd(NSString* s) {
   if (!s) return {};
@@ -91,117 +59,6 @@ std::string sanitizeMessage(std::string s, size_t max_len = 512u) {
     s += "...";
   }
   return s;
-}
-
-bool preadExact(int fd, void* dst, uint64_t nbytes, uint64_t offset,
-                int& err_out) {
-  auto* out = static_cast<uint8_t*>(dst);
-  uint64_t done = 0;
-  while (done < nbytes) {
-    const uint64_t remain = nbytes - done;
-    const size_t chunk =
-        static_cast<size_t>(std::min<uint64_t>(remain, uint64_t{1} << 29u));
-    const ssize_t got =
-        ::pread(fd, out + done, chunk, static_cast<off_t>(offset + done));
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      err_out = errno;
-      return false;
-    }
-    if (got == 0) {
-      err_out = EIO;
-      return false;
-    }
-    done += static_cast<uint64_t>(got);
-  }
-  return true;
-}
-
-std::expected<void, PlanError> loadSafetensorsSlice(
-    const SafetensorsSlice& slice, void* dst, uint64_t dst_capacity,
-    const std::string& where) {
-  if (slice.bytes > dst_capacity) {
-    return std::unexpected(PlanError{
-        "safetensors slice bytes=" + std::to_string(slice.bytes) +
-            " exceeds destination buffer capacity=" +
-            std::to_string(dst_capacity),
-        where,
-        ErrorRule::SafetensorsIo,
-        "size the allocation to at least slice.bytes",
-    });
-  }
-
-  if (!slice.verify_tensor.empty()) {
-    const auto info =
-        inspectSafetensorsTensor(slice.file, slice.verify_tensor);
-    if (!info) return std::unexpected(info.error());
-    const uint64_t tensor_end = info->file_offset + info->byte_length;
-    if (slice.offset < info->file_offset || slice.offset > tensor_end ||
-        slice.bytes > tensor_end - slice.offset) {
-      return std::unexpected(PlanError{
-          "safetensors slice [" + std::to_string(slice.offset) + ", +" +
-              std::to_string(slice.bytes) + ") outside header-verified tensor '" +
-              slice.verify_tensor + "' [" + std::to_string(info->file_offset) +
-              ", +" + std::to_string(info->byte_length) + ")",
-          where,
-          ErrorRule::SafetensorsIo,
-          "recompute slice offset and length from safetensors header",
-      });
-    }
-  }
-
-  const int fd = ::open(slice.file.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return std::unexpected(PlanError{
-        "failed to open safetensors shard '" + slice.file +
-            "': " + std::string(std::strerror(errno)),
-        where,
-        ErrorRule::SafetensorsIo,
-        "ensure the shard path exists and is readable",
-    });
-  }
-
-  struct FdGuard {
-    int fd;
-    ~FdGuard() {
-      if (fd >= 0) ::close(fd);
-    }
-  } guard{fd};
-
-  struct stat st{};
-  if (::fstat(fd, &st) != 0 || st.st_size < 0) {
-    return std::unexpected(PlanError{
-        "fstat failed on safetensors shard '" + slice.file + "'",
-        where,
-        ErrorRule::SafetensorsIo,
-        "check filesystem permissions and shard health",
-    });
-  }
-  const uint64_t file_size = static_cast<uint64_t>(st.st_size);
-  if (slice.offset > file_size || slice.bytes > file_size - slice.offset) {
-    return std::unexpected(PlanError{
-        "safetensors slice [" + std::to_string(slice.offset) + ", +" +
-            std::to_string(slice.bytes) + ") exceeds shard size=" +
-            std::to_string(file_size),
-        where,
-        ErrorRule::SafetensorsIo,
-        "verify shard is complete and slice bounds fit in file",
-    });
-  }
-
-  if (slice.bytes > 0u) {
-    int io_err = 0;
-    if (!preadExact(fd, dst, slice.bytes, slice.offset, io_err)) {
-      return std::unexpected(PlanError{
-          "pread failed on safetensors shard '" + slice.file +
-              "': " + std::string(std::strerror(io_err)),
-          where,
-          ErrorRule::SafetensorsIo,
-          "verify shard integrity and available I/O bandwidth",
-      });
-    }
-  }
-  return {};
 }
 
 DeviceInfo queryDeviceInfo(id<MTLDevice> dev) {
@@ -313,8 +170,6 @@ struct MetalSession::Impl {
   std::vector<std::optional<size_t>> kernel_pipeline_idx;
 
   std::expected<void, PlanError> ensureResidentBuffers(CallMetrics& metrics) {
-    if (resident_buffers_allocated) return {};
-
     const auto& phys_specs = plan.physicalBuffers();
     const size_t n_phys = phys_specs.size();
     std::vector<id<MTLBuffer>> new_bufs;
@@ -380,8 +235,9 @@ struct MetalSession::Impl {
           std::memset(static_cast<uint8_t*>(ptr) + st->bytes, 0,
                       static_cast<size_t>(alloc_len - st->bytes));
         }
-        const auto loaded = loadSafetensorsSlice(*st, ptr, alloc_len, where);
-        if (!loaded) return std::unexpected(loaded.error());
+        if (!st->read(ptr)) return std::unexpected(PlanError{
+            "changed or unreadable safetensors payload",where,
+            ErrorRule::SafetensorsIo,"pin immutable weights through preparation"});
         h2d += st->bytes;
         if (pb.role == BufferRole::ReadOnlyWeight) {
           weight_xfer += st->bytes;
@@ -409,33 +265,10 @@ struct MetalSession::Impl {
 
   std::expected<size_t, PlanError> ensureKernelPipeline(KernelIdx kidx,
                                                         CallMetrics& metrics) {
-    if (kernel_pipeline_idx[kidx].has_value()) {
-      return *kernel_pipeline_idx[kidx];
-    }
-
     const KernelSpec& k = plan.kernels()[kidx];
-    // A session binding supplies only an offset pointer. Array kernels
-    // instead carry their validated strides in the compiled index.
-    if (std::holds_alternative<SessionLaunch>(k.launch_abi)) {
-      for (const auto& b : k.bindings) if (auto* arg = std::get_if<BufferArg>(&b.payload)) {
-        const auto& v = plan.views()[arg->view_idx];
-        if (v.transposed || v.row_stride_elems != v.cols || v.col_stride_elems != 1)
-          return std::unexpected(PlanError{"session requires contiguous row-major storage", v.id,
-              ErrorRule::InvalidLayout, "bind a dense view or compile an indexed array operation"});
-      }
-    }
-    const auto& src = plan.source(kidx);
-
-    ProgramCacheKey key{
-        .msl_sha256 = sha256Hex(src),
-        .entry_name = k.entry_name,
-        .schedule_id = k.schedule_id,
-        .arith_contract = k.arith_contract,
-        .registry_id = device_info.registry_id,
-        .shape_class = k.shape_class,
-        .view_layout_sig = plan.kernelViewLayoutSig(kidx),
-        .scalar_spec_sig = plan.kernelScalarSpecSig(kidx),
-    };
+    const auto& program = plan.program(k);
+    const auto& src = program.source;
+    ProgramCacheKey key{program.digest,program.entry,device_info.registry_id};
 
     if (const auto it = pipeline_map.find(key); it != pipeline_map.end()) {
       const auto& cached = pipeline_storage[it->second];
@@ -448,7 +281,7 @@ struct MetalSession::Impl {
     @autoreleasepool {
       id<MTLLibrary> lib = nil;
       std::string warnings;
-      if (const auto lit = library_map.find(key.msl_sha256);
+      if (const auto lit = library_map.find(key.code_digest);
           lit != library_map.end()) {
         lib = lit->second.library;
         warnings = lit->second.warnings;
@@ -485,7 +318,7 @@ struct MetalSession::Impl {
                        : "unknown Metal compiler failure";
           return std::unexpected(PlanError{
               "Metal library compilation failed: " + msg,
-              "kernel." + k.id + " (" + k.msl_source_path + ")",
+              "kernel." + k.id + " (" + program.digest + ")",
               ErrorRule::ShaderCompileFailed,
               "inspect emitted MSL syntax and Metal 4.0 diagnostics",
           });
@@ -495,11 +328,11 @@ struct MetalSession::Impl {
           warnings =
               sanitizeMessage(nsStringToStd([comp_err localizedDescription]));
         }
-        library_map.emplace(key.msl_sha256, CachedLibrary{lib, warnings});
+        library_map.emplace(key.code_digest, CachedLibrary{lib, warnings});
       }
 
       NSString* ns_entry =
-          [NSString stringWithUTF8String:k.entry_name.c_str()];
+          [NSString stringWithUTF8String:program.entry.c_str()];
       id<MTLFunction> fn = [lib newFunctionWithName:ns_entry];
       if (!fn || fn.functionType != MTLFunctionTypeKernel) {
         const double ms =
@@ -507,10 +340,10 @@ struct MetalSession::Impl {
                 .count();
         metrics.compile_ms += ms;
         return std::unexpected(PlanError{
-            "kernel entry '" + k.entry_name + "' not found in compiled library",
-            "kernel." + k.id + " (" + k.msl_source_path + ")",
+            "kernel entry '" + program.entry + "' not found in compiled library",
+            "kernel." + k.id + " (" + program.digest + ")",
             ErrorRule::PipelineFailed,
-            "match ExecutionPlan entry_name exactly to kernel void <entry>(...)",
+            "match the GPUP entry to kernel void <entry>(...)",
         });
       }
 
@@ -532,7 +365,7 @@ struct MetalSession::Impl {
                     : "unknown pipeline state failure";
         return std::unexpected(PlanError{
             "Metal pipeline creation failed: " + msg,
-            "kernel." + k.id + ":" + k.entry_name,
+            "kernel." + k.id + ":" + program.entry,
             ErrorRule::PipelineFailed,
             "check register pressure, threadgroup memory, and Metal 4.0 features",
         });
@@ -563,8 +396,8 @@ struct MetalSession::Impl {
       return PlanError{what, "kernel." + k.id, why, "match the compiled Metal pipeline"};
     };
     const auto limit = device.maxThreadsPerThreadgroup;
-    const auto* array = std::get_if<ArrayLaunch>(&k.launch_abi);
-    const uint64_t dynamic = array ? 0u : std::get<SessionLaunch>(k.launch_abi).dynamic_scratch;
+    const auto& program = plan.program(k);
+    const uint64_t dynamic = program.dynamic_scratch;
     const uint64_t available = device_info.max_threadgroup_memory_length;
     const uint64_t fixed = pso.staticThreadgroupMemoryLength;
     if (k.tg_x > limit.width || k.tg_y > limit.height || k.tg_z > limit.depth ||
@@ -575,11 +408,11 @@ struct MetalSession::Impl {
       if (req.width && (req.width != k.tg_x || req.height != k.tg_y || req.depth != k.tg_z))
         return bad("threadgroup differs from the pipeline", ErrorRule::ThreadgroupExceeded);
     }
-    if (fixed > available || dynamic > available - fixed ||
-        (array && (array->static_scratch > available || fixed > array->static_scratch)))
+    if (program.static_scratch > available || dynamic > available - program.static_scratch ||
+        fixed > program.static_scratch)
       return bad("threadgroup memory exceeds the plan or device", ErrorRule::ThreadgroupExceeded);
     if (dynamic % 16u) return bad("misaligned threadgroup memory", ErrorRule::InvalidAlignment);
-    if (pso.threadExecutionWidth != 32 || (array && array->simd_width != pso.threadExecutionWidth))
+    if (pso.threadExecutionWidth != 32)
       return bad("Metal SIMD width differs from the schedule", ErrorRule::DeviceUnsupported);
     if (!refl || std::ranges::any_of(k.bindings, [](const KernelBinding& b) { return b.slot > 30u; }))
       return bad("missing reflection or invalid Metal argument index");
@@ -594,8 +427,7 @@ struct MetalSession::Impl {
       const auto buf = static_cast<id<MTLBufferBinding>>(b);
       if (const auto* arg = std::get_if<BufferArg>(&it->payload)) {
         const auto v = arg->view_idx;
-        const auto a = plan.views()[v].alloc_idx;
-        const auto off = array ? plan.resolvedAllocs()[a].phys_byte_offset : plan.viewPhysicalByteOffset(v);
+        const auto off = plan.bindingOffset(k,v);
         const auto alignment = buf.bufferAlignment;
         if (alignment && (off % alignment || plan.physicalBuffers()[plan.viewPhysicalBuffer(v)].alignment % alignment))
           return bad("misaligned Metal buffer", ErrorRule::InvalidAlignment);
@@ -603,31 +435,36 @@ struct MetalSession::Impl {
           return bad("mutable shader argument on read-only binding", ErrorRule::ReadOnlyWriteViolation);
       } else {
         const auto* c = std::get_if<ScalarConstArg>(&it->payload);
-        const auto n = c ? std::visit([](auto x) { return sizeof(x); }, c->value)
-                         : scalarKindInfo(std::get<ScalarExtentArg>(it->payload).kind).byte_size;
-        if (buf.bufferDataSize != n || b.access != MTLBindingAccessReadOnly)
+        const auto kind = c ? std::visit(Overloaded{
+            [](float) { return ScalarKind::F32; }, [](int64_t) { return ScalarKind::I64; },
+            [](uint32_t) { return ScalarKind::U32; }, [](uint64_t) { return ScalarKind::U64; }
+        }, c->value) : std::get<ScalarExtentArg>(it->payload).kind;
+        const auto type = kind == ScalarKind::I64 ? MTLDataTypeLong :
+                          kind == ScalarKind::U64 ? MTLDataTypeULong :
+                          kind == ScalarKind::U32 ? MTLDataTypeUInt : MTLDataTypeFloat;
+        if (buf.bufferDataType != type || buf.bufferDataSize != scalarKindInfo(kind).byte_size ||
+            b.access != MTLBindingAccessReadOnly)
           return bad("Metal scalar argument mismatch");
       }
     }
     return {};
   }
 
-  // Compile every listed kernel or none: a failure forgets the pipelines this
-  // call cached, so a half-prepared plan never survives a refusal.
-  std::expected<void, PlanError> ensurePipelines(std::span<const KernelIdx> kernels,
-                                                 CallMetrics& metrics) {
-    const size_t cached = pipeline_storage.size();
-    for (KernelIdx kidx : kernels) {
-      if (const auto p = ensureKernelPipeline(kidx, metrics); !p) {
-        std::erase_if(pipeline_map, [cached](const auto& e) { return e.second >= cached; });
-        for (auto& i : kernel_pipeline_idx) {
-          if (i && *i >= cached) i.reset();
-        }
-        pipeline_storage.resize(cached);
-        return std::unexpected(p.error());
-      }
+  // Publish pipelines and resident weights together. A failed weight load
+  // must not expose a prepared pipeline or retain a staged library.
+  std::expected<void, PlanError> ensurePrepared(CallMetrics& metrics) {
+    if (resident_buffers_allocated) return {};
+    std::expected<void, PlanError> result;
+    for (KernelIdx k = 0; result && k < plan.kernels().size(); ++k)
+      if (auto p = ensureKernelPipeline(k,metrics); !p) result = std::unexpected(p.error());
+    library_map.clear();
+    pipeline_map.clear();
+    if (result) result = ensureResidentBuffers(metrics);
+    if (!result) {
+      pipeline_storage.clear();
+      for (auto& i : kernel_pipeline_idx) i.reset();
     }
-    return {};
+    return result;
   }
 };
 
@@ -638,32 +475,43 @@ MetalSession::~MetalSession() = default;
 MetalSession::MetalSession(MetalSession&&) noexcept = default;
 MetalSession& MetalSession::operator=(MetalSession&&) noexcept = default;
 
-std::expected<DeviceInfo, PlanError> MetalSession::probe() {
-  if (auto dev = MTLCreateSystemDefaultDevice()) return queryDeviceInfo(dev);
-  return std::unexpected(PlanError{"no Metal device", "probe", ErrorRule::DeviceUnsupported,
-                                   "select a machine with a Metal GPU"});
-}
-
-std::expected<MetalSession, PlanError> MetalSession::create(
-    ValidatedPlan plan) {
-  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+static std::expected<DeviceInfo, PlanError> probeDevice(id<MTLDevice> dev,
+                                                       std::optional<Profile> profile) {
+  if (!dev) return std::unexpected(PlanError{"no Metal device", "probe", ErrorRule::DeviceUnsupported,
+                                             "select a machine with a Metal GPU"});
   const DeviceInfo facts = queryDeviceInfo(dev);
+  if (!profile) return facts;
   // The SoC inventory confirms the requested SKU. Only the actual GPU and
   // pipeline can establish features, SIMD width, and dispatch limits.
   char soc[128]{};
   size_t len = sizeof(soc);
-  const bool m2 = plan.profile() == MetalProfile::M2Max;
-  if (!dev || !facts.registry_id || !facts.has_unified_memory || !facts.supports_metal4 ||
+  const bool m2 = *profile == Profile::M2Max;
+  if ((!m2 && *profile != Profile::M5Ultra) ||
+      !facts.registry_id || !facts.has_unified_memory || !facts.supports_metal4 ||
       (m2 ? !facts.supports_apple8 || facts.supports_apple9 : !facts.supports_apple10) ||
       sysctlbyname("machdep.cpu.brand_string", soc, &len, nullptr, 0) != 0 ||
       std::string_view(soc, strnlen(soc, sizeof(soc))) != (m2 ? "Apple M2 Max" : "Apple M5 Ultra")) {
     return std::unexpected(PlanError{
         "selected Metal profile does not match this machine or device",
-        "MetalSession::create",
+        "MetalSession::probe",
         ErrorRule::DeviceUnsupported,
         "run on the selected Apple SoC with Metal 4 capability",
     });
   }
+  return facts;
+}
+
+std::expected<DeviceInfo, PlanError> MetalSession::probe(std::optional<Profile> profile) {
+  return probeDevice(MTLCreateSystemDefaultDevice(),profile);
+}
+
+std::expected<MetalSession, PlanError> MetalSession::create(ValidatedPlan plan) {
+  id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+  auto facts = probeDevice(dev,plan.profile());
+  if (!facts) return std::unexpected(facts.error());
+  if (plan.kernels().empty()) return std::unexpected(PlanError{
+      "empty result needs no Metal session", "MetalSession::create", ErrorRule::InvalidLayout,
+      "probe the profile and return the empty result"});
   id<MTLCommandQueue> q = [dev newCommandQueue];
   if (!q) {
     return std::unexpected(PlanError{
@@ -674,7 +522,7 @@ std::expected<MetalSession, PlanError> MetalSession::create(
     });
   }
 
-  auto impl = std::make_unique<Impl>(std::move(plan), dev, q, facts);
+  auto impl = std::make_unique<Impl>(std::move(plan), dev, q, std::move(*facts));
   return MetalSession(std::move(impl));
 }
 
@@ -688,11 +536,7 @@ std::expected<CallMetrics, PlanError> MetalSession::prepare() {
   if (impl_->fault) return std::unexpected(*impl_->fault);
   const auto wall0 = Clock::now();
   CallMetrics metrics;
-  if (const auto p = impl_->ensurePipelines(impl_->plan.topoOrder(), metrics); !p) {
-    return std::unexpected(p.error());
-  }
-  const auto alloc_res = impl_->ensureResidentBuffers(metrics);
-  if (!alloc_res) return std::unexpected(alloc_res.error());
+  if (auto p = impl_->ensurePrepared(metrics); !p) return std::unexpected(p.error());
 
   const PhysFootprintSample fp = sampleProcessPhysFootprint();
   metrics.phys_footprint_bytes = fp.current_bytes;
@@ -750,8 +594,15 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
     return std::nullopt;
   };
   std::optional<PlanError> refused;
-  for (const auto& w : inputs.initial_weights) refused = refused ? refused : check(w.alloc_idx, w.data.size(), Weight);
-  for (const auto& in : inputs.caller_inputs) refused = refused ? refused : check(in.alloc_idx, in.data.size(), Input);
+  const auto validate = [&](const BufferUpload& upload, uint8_t kind) {
+    if (refused) return;
+    refused = check(upload.alloc_idx,upload.data.size(),kind);
+    if (!refused && !impl_->plan.validPayload(upload.alloc_idx,upload.data))
+      refused = PlanError{"invalid indirect indices",allocs[upload.alloc_idx].id,
+                          ErrorRule::InvalidLayout,"supply checked indices"};
+  };
+  for (const auto& w : inputs.initial_weights) validate(w,Weight);
+  for (const auto& in : inputs.caller_inputs) validate(in,Input);
   for (const auto& o : inputs.caller_outputs) refused = refused ? refused : check(o.alloc_idx, o.dst.size(), Output);
   for (AllocIdx i = 0; !refused && i < allocs.size(); ++i) {
     const AllocSpec& a = allocs[i];
@@ -766,11 +617,8 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   }
   if (refused) return std::unexpected(*refused);
 
-  // 3. Check every kernel before touching resident buffers.
-  const auto& topo = impl_->plan.topoOrder();
-  if (const auto p = impl_->ensurePipelines(topo, metrics); !p) return std::unexpected(p.error());
-  // 4. Allocate once, after launch and transfer validation.
-  if (const auto a = impl_->ensureResidentBuffers(metrics); !a) return std::unexpected(a.error());
+  // 3–4. Check every kernel before allocating resident buffers.
+  if (auto p = impl_->ensurePrepared(metrics); !p) return std::unexpected(p.error());
   // 5. Write weights and inputs into the resident buffers (zero allocation).
   const auto resident = [&](AllocIdx idx) {
     const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[idx];
@@ -791,7 +639,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   //    in-encoder MTLBarrierScopeBuffers between dependent kernels and ONE CPU wait.
   if (std::ranges::none_of(resolved->per_topo_kernel, [](const auto& d) {
         return std::holds_alternative<LaunchDispatch>(d); })) {
-    metrics.kernels_skipped_empty = topo.size();
+    metrics.kernels_skipped_empty = impl_->plan.kernels().size();
   } else {
     @autoreleasepool {
       const auto cb_wall0 = Clock::now();
@@ -816,15 +664,14 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
 
       uint64_t dispatched = 0;
       uint64_t bound_dynamic_scratch = 0;
-      for (size_t t = 0; t < topo.size(); ++t) {
+      for (KernelIdx kidx = 0; kidx < impl_->plan.kernels().size(); ++kidx) {
         const auto* launch =
-            std::get_if<LaunchDispatch>(&resolved->per_topo_kernel[t]);
+            std::get_if<LaunchDispatch>(&resolved->per_topo_kernel[kidx]);
         if (!launch) {
           ++metrics.kernels_skipped_empty;
           continue;
         }
 
-        const KernelIdx kidx = topo[t];
         const KernelSpec& k = impl_->plan.kernels()[kidx];
         if (dispatched && !k.depends_on.empty()) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const CachedPipeline& cp = impl_->pipeline_storage[*impl_->kernel_pipeline_idx[kidx]];
@@ -834,12 +681,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
         for (const KernelBinding& b : k.bindings) {
           if (const auto* ba = std::get_if<BufferArg>(&b.payload)) {
             const PhysBufIdx pidx = impl_->plan.viewPhysicalBuffer(ba->view_idx);
-            // Array views keep their full footprint for validation. Their
-            // element offset is already present in the compiled index.
-            const auto& view = impl_->plan.views()[ba->view_idx];
-            const uint64_t off = std::holds_alternative<ArrayLaunch>(k.launch_abi)
-                ? impl_->plan.resolvedAllocs()[view.alloc_idx].phys_byte_offset
-                : impl_->plan.viewPhysicalByteOffset(ba->view_idx);
+            const auto off = impl_->plan.bindingOffset(k,ba->view_idx);
             [enc setBuffer:impl_->phys_buffers[pidx]
                     offset:static_cast<NSUInteger>(off)
                    atIndex:static_cast<NSUInteger>(b.slot)];
@@ -872,8 +714,7 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
               s.value);
         }
 
-        const auto* session = std::get_if<SessionLaunch>(&k.launch_abi);
-        const uint64_t req_scratch = session ? session->dynamic_scratch : 0u;
+        const auto req_scratch = impl_->plan.program(k).dynamic_scratch;
         if (req_scratch != bound_dynamic_scratch) {
           [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(req_scratch)
                                   atIndex:0u];
@@ -934,43 +775,6 @@ std::expected<CallMetrics, PlanError> MetalSession::execute(
   metrics.host_wall_ms =
       std::chrono::duration<double, std::milli>(Clock::now() - wall0).count();
   return metrics;
-}
-
-std::expected<std::span<const uint8_t>, PlanError>
-MetalSession::readAllocationBytes(AllocIdx alloc_idx) const {
-  if (impl_->fault) return std::unexpected(*impl_->fault);
-  if (!impl_->resident_buffers_allocated) {
-    return std::unexpected(PlanError{
-        "resident buffers have not been allocated yet",
-        "MetalSession::readAllocationBytes",
-        ErrorRule::AllocationFailed,
-        "call prepare() or execute() before reading allocation bytes",
-    });
-  }
-  if (alloc_idx >= impl_->plan.allocations().size()) {
-    return std::unexpected(PlanError{
-        "alloc_idx out of range",
-        "MetalSession::readAllocationBytes",
-        ErrorRule::UnknownReference,
-        "use a valid AllocIdx from ValidatedPlan",
-    });
-  }
-  const AllocSpec& a = impl_->plan.allocations()[alloc_idx];
-  const ResolvedAlloc& ra = impl_->plan.resolvedAllocs()[alloc_idx];
-  const uint8_t* ptr =
-      static_cast<const uint8_t*>(
-          [impl_->phys_buffers[ra.phys_buf_idx] contents]) +
-      ra.phys_byte_offset;
-  return std::span<const uint8_t>(ptr, static_cast<size_t>(a.byte_size));
-}
-
-const void* MetalSession::nativeBufferIdentity(AllocIdx alloc_idx) const {
-  if (!impl_->resident_buffers_allocated ||
-      alloc_idx >= impl_->plan.allocations().size()) {
-    return nullptr;
-  }
-  const PhysBufIdx pidx = impl_->plan.resolvedAllocs()[alloc_idx].phys_buf_idx;
-  return (__bridge const void*)impl_->phys_buffers[pidx];
 }
 
 uint64_t MetalSession::physicalBufferCount() const {

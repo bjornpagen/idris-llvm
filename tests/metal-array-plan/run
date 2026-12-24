@@ -8,9 +8,16 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 : "${timeout_cmd:?${timeout_missing}}"
 export LC_ALL=C
 work=$(mktemp -d "${TMPDIR:-/tmp}/metal-array.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+echo "array-plan evidence $work"
 trap 'exit 1' HUP INT TERM
-runner=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}/idris-ml-run
+export IDRIS_LLVM_RUNTIME_DIR=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}
+runner=$IDRIS_LLVM_RUNTIME_DIR/idris-ml-run
+export PYTHONPATH="$root/tests/metal-array-plan" SDKROOT="$(xcrun --show-sdk-path)"
+if [ -z "${GPUP_HASH:-}" ]; then
+  export GPUP_HASH="$work/hash"
+  "$timeout_cmd" 30 "$llvm_bin/clang" -fuse-ld=lld "$PYTHONPATH/hash.c" \
+    "$IDRIS_LLVM_RUNTIME_DIR/libidris_rt.a" "$sysroot/usr/lib/libgmp.a" -o "$GPUP_HASH"
+fi
 export PATH="$toolchain/idris2/bin:$toolchain/chez/bin:$PATH"
 export IDRIS2_PREFIX="$toolchain/idris2" CHEZ="$toolchain/chez/bin/scheme"
 api=$(basename "$("$timeout_cmd" 10 idris2 --libdir)")
@@ -18,13 +25,21 @@ export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devic
 "$timeout_cmd" 180 idris2 --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$root/workloads/resident_projection/resident_projection.ipkg"
 
+app="$work/bin/resident_projection_app"
+[ -d "$app" ] && [ ! -L "$app" ] || exit 1
+"$timeout_cmd" 40 sh "$root/tools/chez-support.sh" "$app"
+# This test seals only its own producer and never resolves trust from a plan.
+export IDRIS_LLVM_GPU_BUILD_RECEIPT="$work/test-issuer"
+"$timeout_cmd" 10 shasum -a 256 "$app"/resident_projection.so "$app"/libidris2_support.dylib >"$IDRIS_LLVM_GPU_BUILD_RECEIPT"
 emit() {
   dir="$work/$2-$1-$3-$4-$5"
   mkdir "$dir"
-  "$timeout_cmd" 30 "$work/bin/resident_projection" "$dir" metal-m2-max "$@"
+  "$timeout_cmd" 30 "$work/bin/resident_projection" "$dir" metal-m2-max "$@" >"$dir/issued"
+  key=$(awk '$1=="GPUP"{print $2}' "$dir/issued")
+  test "${#key}" = 64 && test ! -e "$dir/plan.json" || exit 1
 }
 run_array() {
-  "$timeout_cmd" 30 "$runner" --array "$dir/plan.json" --calls 2 "$@" >"$dir/log"
+  "$timeout_cmd" 30 "$runner" --plan "$dir/plan.gpup" --expect-plan "$key" --calls 2 "$@" >"$dir/log"
 }
 # Compare the rounded binary32 results in output order, including signed zero.
 expect() {
@@ -50,27 +65,44 @@ for rows in static dynamic; do
   grep -Fq '[call 1] allocs=2 ' "$dir/log"
   grep -Fq '[call 2] allocs=0 ' "$dir/log"
 done
-# Corrupt independent parts of an otherwise executable launch.
-cp "$dir/plan.json" "$dir/original"
-change_number() {
-  plutil -replace "$1" -integer 7 -o "$dir/plan.json" "$dir/original"
-  reject "$2"
-}
-change_number operation.bindings.1.backingId 'why=invalid_layout'
-change_number operation.bindings.2.backingBytes 'why=invalid_layout'
-change_number args.0 'why=binding_conflict'
-change_number alignBytes.1 'why=invalid_alignment'
-change_number simdWidth 'why=device_unsupported'
-change_number operation.bindings.1.strides.0 'why=invalid_layout'
-plutil -replace profile -string unsupported -o "$dir/plan.json" "$dir/original"
-reject 'why=device_unsupported'
-plutil -replace profile -string metal-m5-ultra -o "$dir/plan.json" "$dir/original"
-reject 'why=device_unsupported'
-plutil -replace operation.target -string metal -o "$dir/plan.json" "$dir/original"
-reject 'why=device_unsupported'
-plutil -replace operation.arithPolicy.allowFma -bool YES -o "$dir/plan.json" "$dir/original"
-reject 'array arithmetic'
-
+# Reject tampering even when a test issuer re-seals a structurally bad body.
+"$timeout_cmd" 45 python3 -B - "$dir" "$runner" "$key" <<'PY'
+import gpup, subprocess, sys
+from pathlib import Path
+d,runner,issuer = sys.argv[1:]
+src = Path(d)/'plan.gpup'
+orig = gpup.read(src)
+if gpup.encode(orig) != src.read_bytes(): raise SystemExit('roundtrip')
+def corrupt(field, value, why, trust=True):
+    p = gpup.read(src)
+    q = p
+    *steps,last = field.split('.')
+    for s in steps: q = q[int(s) if s.isdigit() else s]
+    q[int(last) if last.lstrip('-').isdigit() else last] = value
+    out = src.with_suffix('.bad')
+    key = gpup.write(out,p)
+    refused = src.with_suffix('.refused')
+    r = subprocess.run([runner,'--plan',out,'--expect-plan',key if trust else issuer,
+                        '--output','out='+str(refused)],capture_output=True,text=True,timeout=5)
+    if r.returncode != 1 or why not in r.stderr or refused.exists() or 'dispatches=' in r.stdout:
+        raise SystemExit(f'{field} accepted or wrong error: {r}')
+corrupt('views.1.alloc',7,'why=invalid_layout')
+corrupt('allocs.1.size',7,'why=invalid_layout')
+corrupt('dispatches.0.args.-1',7,'why=binding_conflict')
+corrupt('kernels.0.params.1.align',7,'invalid argument declaration')
+corrupt('kernels.0.width',7,'SIMD width')
+corrupt('views.1.rs',7,'why=invalid_layout')
+corrupt('profile',0,'wrong GPU profile')
+corrupt('profile',2,'wrong GPU profile')
+corrupt('family',19,'wrong GPU profile')
+corrupt('kernels.0.fp',1,'untrusted GPUPlan digest',False)
+corrupt('kernels.0.fp',4,'invalid numerical policy')
+corrupt('dispatches.0.grid.0.value',7,'untrusted GPUPlan digest',False)
+corrupt('build',bytes(32),'missing producer identity')
+corrupt('requests',bytes(32),'missing producer identity')
+corrupt('wire',17,'wrong GPU profile')
+print('GPUPlan canonical round trip and 15 hostile replacements passed')
+PY
 emit dynamic transpose 3 5 2
 run_array --output "out=$dir/product"
 expect product 3.125 2.421875 1.5625 1.25 0 0.078125
@@ -109,4 +141,11 @@ expect seeds 1.5 1.5 1.5
 emit dynamic product 0 5 2
 run_array --output "out=$dir/empty"
 expect empty
+test ! -e "$dir/1.bin" && test ! -e "$dir/2.bin" || exit 1
+grep -Fq 'empty result, no GPU submission' "$dir/log"
+emit dynamic segments 0 3 2
+run_array --output "out=$dir/segments"
+expect segments
+test ! -e "$dir/1.bin"
+grep -Fq 'empty result, no GPU submission' "$dir/log"
 echo 'Metal array launch and full result contracts passed'

@@ -36,14 +36,9 @@ struct DeviceInfo {
 // Strictly excludes runtime data (token IDs, routing histograms, step numbers,
 // dynamic extent values).
 struct ProgramCacheKey {
-  std::string msl_sha256;
+  std::string code_digest;
   std::string entry_name;
-  std::string schedule_id;
-  ArithContract arith_contract = ArithContract::StrictOrder;
   uint64_t registry_id;
-  std::string shape_class;
-  std::string view_layout_sig;
-  std::string scalar_spec_sig;
 
   bool operator==(const ProgramCacheKey&) const = default;
 };
@@ -107,7 +102,7 @@ struct CallInputs {
 // unique ProgramCacheKey).
 class MetalSession {
  public:
-  static std::expected<DeviceInfo, PlanError> probe();
+  static std::expected<DeviceInfo, PlanError> probe(std::optional<Profile> profile = {});
   static std::expected<MetalSession, PlanError> create(ValidatedPlan plan);
 
   ~MetalSession();
@@ -128,15 +123,6 @@ class MetalSession {
   // uncached pipelines; subsequent calls reuse buffers and pipelines with zero
   // re-allocation, zero re-compilation, and zero weight re-transfer.
   std::expected<CallMetrics, PlanError> execute(const CallInputs& inputs);
-
-  // Zero-copy shared-memory view of an allocation's resident bytes (valid after
-  // first allocation / prepare()).
-  std::expected<std::span<const uint8_t>, PlanError> readAllocationBytes(
-      AllocIdx alloc_idx) const;
-
-  // Opaque pointer identity of the underlying id<MTLBuffer> backing alloc_idx,
-  // allowing tests to verify AliasOf tied weights share one Metal buffer.
-  const void* nativeBufferIdentity(AllocIdx alloc_idx) const;
 
   uint64_t physicalBufferCount() const;
   uint64_t cachedPipelineCount() const;

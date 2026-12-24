@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Bjorn Pagen
 #include "MetalSession.h"
 #include "Plan.h"
-#include "ArrayPlan.h"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -18,6 +18,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 #include <unistd.h>
 #include <vector>
@@ -157,15 +158,42 @@ bool readFileBytes(const std::filesystem::path& path, uint64_t expected,
 // result is published by one same-directory rename, including raw streams.
 namespace fs = std::filesystem;
 class Results {
+  // realpath cannot identify equivalent spellings of a nonexistent leaf.
+  // Ask the destination volume to compare them in a private sibling space.
+  struct Namespace {
+    fs::path dir;
+    std::vector<fs::path> claims;
+    ~Namespace() {
+      for (const auto& p : claims) unlink(p.c_str());
+      if (!dir.empty()) rmdir(dir.c_str());
+    }
+    bool claim(const fs::path& key) {
+      if (dir.empty()) {
+        const auto parent = key.parent_path();
+        const long sensitive = pathconf(parent.c_str(), _PC_CASE_SENSITIVE);
+        std::string tmp = (parent / ".idris-ml.names.XXXXXX").string();
+        if (sensitive < 0 || !mkdtemp(tmp.data())) return false;
+        dir = tmp;
+        if (pathconf(dir.c_str(), _PC_CASE_SENSITIVE) != sensitive) return false;
+      }
+      auto name = dir / key.filename();
+      const int fd = open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (fd < 0) return false;
+      claims.push_back(std::move(name));
+      return close(fd) == 0;
+    }
+  };
   struct Slot {
     fs::path path;
     std::string tmp;
+    bool fresh = false;
     FILE* file = nullptr;
     bool finish() { return !file || !fclose(std::exchange(file, nullptr)); }
     ~Slot() { finish(); if (!tmp.empty()) unlink(tmp.c_str()); }
   };
   std::map<fs::path, Slot> slots;
   std::map<fs::path, bool> used;
+  std::map<std::pair<dev_t,ino_t>, Namespace> missing;
  public:
   bool bind(const fs::path& p, bool out = false) {
     std::error_code ec;
@@ -178,7 +206,14 @@ class Results {
     const auto type = fs::symlink_status(p, ec).type();
     if ((type != fs::file_type::not_found && type != fs::file_type::regular) ||
         !fs::is_directory(key.parent_path(), ec) || ec) return false;
-    slots[p].path = key;
+    auto& s = slots[p];
+    s.path = key;
+    if (type == fs::file_type::not_found) {
+      struct stat parent{};
+      if (stat(key.parent_path().c_str(), &parent) ||
+          !missing[{parent.st_dev,parent.st_ino}].claim(key)) return false;
+      s.fresh = true;
+    }
     return true;
   }
   bool write(const fs::path& p, std::span<const uint8_t> bytes, bool stream = false) {
@@ -197,7 +232,7 @@ class Results {
   int publish() {
     for (auto& [_, s] : slots) if (!s.finish()) return 1;
     for (auto& [_, s] : slots) if (!s.tmp.empty()) {
-      if (rename(s.tmp.c_str(), s.path.c_str())) return 1;
+      if (renamex_np(s.tmp.c_str(), s.path.c_str(), s.fresh ? RENAME_EXCL : 0)) return 1;
       s.tmp.clear();
     }
     return 0;
@@ -207,15 +242,14 @@ class Results {
 void printUsage(const char* prog) {
   std::cerr
       << "Usage:\n"
-      << "  " << prog << " --array <plan.json> --output SLOT=FILE [--output SLOT=FILE]... [--calls N] [--prepare]\n"
       << "  " << prog
-      << " --plan <plan.tsv> [--extent NAME=VAL]... [--weight ID=FILE]...\n"
+      << " --plan FILE --expect-plan HEX [--extent NAME=VAL]... [--weight ID=FILE]...\n"
       << "     [--input ID=FILE]... [--output ID=FILE]... [--calls N] [--prepare] [--quiet]\n"
       << "  " << prog
-      << " --plan <plan.tsv> --count N [--extent NAME=VAL]... [--weight ID=FILE]...\n"
+      << " --plan FILE --expect-plan HEX --count N [--extent NAME=VAL]... [--weight ID=FILE]...\n"
       << "     [--input ID=FILE]... [--stream-in ID=FILE]... [--output ID=FILE]... [--stream-out ID=FILE]... [--prepare] [--quiet]\n"
       << "  " << prog
-      << " --plan <plan.tsv> --batch-manifest <manifest.tsv> [--extent NAME=VAL]... [--weight ID=FILE]...\n"
+      << " --plan FILE --expect-plan HEX --batch-manifest <manifest.tsv> [--extent NAME=VAL]... [--weight ID=FILE]...\n"
       << "     [--input ID=FILE]... [--output ID=FILE]... [--prepare] [--quiet]\n"
       << "  " << prog << " --device-info\n"
       << "  " << prog << " --inspect-safetensors <shard.safetensors> <tensor_name>\n";
@@ -228,7 +262,7 @@ int run(int argc, char** argv) {
   }
 
   std::optional<std::filesystem::path> plan_path;
-  std::optional<std::filesystem::path> array_path;
+  std::optional<std::string_view> expected;
   std::optional<std::filesystem::path> batch_manifest_path;
   std::vector<std::pair<std::string, int64_t>> cli_extents;
   std::vector<std::pair<std::string, std::filesystem::path>> cli_inputs;
@@ -246,8 +280,8 @@ int run(int argc, char** argv) {
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "--array" && !array_path && i + 1 < argc) {
-      array_path = std::filesystem::path(argv[++i]);
+    if (arg == "--expect-plan" && !expected && i + 1 < argc) {
+      expected = argv[++i];
     } else if (arg == "--plan" && !plan_path && i + 1 < argc) {
       plan_path = std::filesystem::path(argv[++i]);
     } else if (arg == "--batch-manifest" && !batch_manifest_path && i + 1 < argc) {
@@ -311,7 +345,7 @@ int run(int argc, char** argv) {
         return 2;
       }
       stream_count = n;
-    } else if (arg == "--calls" && i + 1 < argc) {
+    } else if (arg == "--calls" && !has_calls && i + 1 < argc) {
       const std::string_view count(argv[++i]);
       const auto [end, ec] = std::from_chars(count.data(), count.data() + count.size(), calls);
       if (ec != std::errc{} || end != count.data() + count.size() || calls < 1) {
@@ -342,10 +376,8 @@ int run(int argc, char** argv) {
                            stream_count.has_value();
   const bool manifest_mode = batch_manifest_path.has_value();
 
-  if (array_path && (plan_path || inspect_st || device_info_only || !cli_extents.empty() ||
-                     !cli_weights.empty() || !cli_inputs.empty() || cli_outputs.empty() ||
-                     stream_mode || manifest_mode)) {
-    std::cerr << "idris-ml-run: --array binds its inputs and extents and requires --output SLOT=FILE\n";
+  if ((inspect_st && argc != 4) || (device_info_only && argc != 2)) {
+    std::cerr << "idris-ml-run: inspection takes no execution options\n";
     return 2;
   }
   if (stream_mode && manifest_mode) {
@@ -393,21 +425,20 @@ int run(int argc, char** argv) {
     return 0;
   }
 
-  if (!plan_path && !array_path) {
-    std::cerr << "idris-ml-run: missing --array or --plan\n";
+  if (!plan_path || !expected) {
+    std::cerr << "idris-ml-run: require --plan and trusted --expect-plan\n";
     printUsage(argv[0]);
     return 2;
   }
 
-  auto vp = array_path ? array::read(*array_path) : parseExecutionPlanFile(*plan_path);
+  auto vp = readPlan(*plan_path,*expected);
   if (!vp) {
     std::cerr << "idris-ml-run: fatal: " << formatError(vp.error()) << "\n";
     return 1;
   }
   Results results;
-  if (!results.bind(array_path ? *array_path : *plan_path) ||
+  if (!results.bind(*plan_path) ||
       (batch_manifest_path && !results.bind(*batch_manifest_path))) return 1;
-  for (const auto& k : vp->kernels()) if (!results.bind(k.msl_source_path)) return 1;
   for (const auto& a : vp->allocations())
     if (auto* t = std::get_if<SafetensorsSlice>(&a.backing); t && !results.bind(t->file)) return 1;
   struct OutputSlot {
@@ -432,18 +463,21 @@ int run(int argc, char** argv) {
     }
     return results.publish();
   };
-  if (array_path) {
-    // An empty artifact only publishes the manifest. No buffers, shader
-    // or device are needed to deliver its zero-length results.
-    if (vp->kernels().empty()) {
-      std::cout << "empty result, no GPU submission\n";
-      return publish();
+  if (vp->kernels().empty()) {
+    if (auto device = MetalSession::probe(vp->profile()); !device) {
+      std::cerr << "idris-ml-run: fatal: " << formatError(device.error()) << "\n";
+      return 1;
     }
-    for (const auto& alloc : vp->allocations()) {
-      if (alloc.role == BufferRole::CallerOutput) continue;
-      auto& files = alloc.role == BufferRole::ReadOnlyWeight ? cli_weights : cli_inputs;
-      files.emplace_back(alloc.id, array_path->parent_path() / (alloc.id + ".bin"));
-    }
+    if (!cli_extents.empty() || !cli_inputs.empty() || !cli_weights.empty() || stream_mode || manifest_mode)
+      return 1;
+    std::cout << "empty result, no GPU submission\n";
+    return publish();
+  }
+  for (const auto& alloc : vp->allocations()) {
+    const auto* caller = std::get_if<CallerSupplied>(&alloc.backing);
+    if (!caller || !caller->typed_file) continue;
+    auto& files = alloc.role == BufferRole::ReadOnlyWeight ? cli_weights : cli_inputs;
+    files.emplace_back(alloc.id, plan_path->parent_path() / (alloc.id + ".bin"));
   }
   auto sess_res = MetalSession::create(std::move(*vp));
   if (!sess_res) {
@@ -466,6 +500,10 @@ int run(int argc, char** argv) {
   // Validate all host payloads before uploading any immutable weight.
   // A missing file must never silently turn into a tensor of zeros.
   const auto& slots = sess.plan().allocations();
+  for (const auto& slot : slots) if (slot.byte_size > sess.deviceInfo().max_buffer_length) {
+    std::cerr << "idris-ml-run: storage exceeds device buffer length\n";
+    return 1;
+  }
   std::vector<std::optional<std::vector<uint8_t>>> uploads(slots.size());
   const auto load = [&](const auto& files, BufferRole role) {
     for (const auto& [id, path] : files) {
@@ -479,6 +517,10 @@ int run(int argc, char** argv) {
       std::string error;
       if (!results.bind(path) || !readFileBytes(path, slots[*idx].byte_size, bytes, error)) {
         std::cerr << "idris-ml-run: " << error << "\n";
+        return false;
+      }
+      if (!sess.plan().validPayload(*idx,bytes)) {
+        std::cerr << "idris-ml-run: invalid indirect indices in backing " << id << "\n";
         return false;
       }
     }
@@ -540,6 +582,19 @@ int run(int argc, char** argv) {
       slot.path = path;
       slot.ifs = std::move(ifs);
       slot.buf.resize(static_cast<size_t>(item_bytes));
+      // Reject late invalid index payloads before the first submission.
+      // execute() validates again on the bytes actually submitted.
+      if (sess.plan().hasIndexLaw(*idx)) {
+        for (uint64_t i = 0; i < count; ++i) {
+          if (!slot.ifs.read(reinterpret_cast<char*>(slot.buf.data()),
+                             static_cast<std::streamsize>(item_bytes)) ||
+              !sess.plan().validPayload(*idx,slot.buf)) {
+            std::cerr << "idris-ml-run: invalid indirect indices in stream\n";
+            return 1;
+          }
+        }
+        if (!slot.ifs.seekg(0)) return 1;
+      }
       stream_in_slots.push_back(std::move(slot));
     }
 
@@ -716,6 +771,7 @@ int run(int argc, char** argv) {
           const auto idx = sess.plan().findAlloc(kv->first);
           if (!idx || slots[*idx].role != BufferRole::CallerInput ||
               !std::holds_alternative<CallerSupplied>(slots[*idx].backing) ||
+              std::get<CallerSupplied>(slots[*idx].backing).typed_file ||
               seen_in[*idx]) {
             std::cerr << "idris-ml-run: batch manifest line " << line_no
                       << ": invalid or duplicate input '" << kv->first << "'\n";
@@ -727,6 +783,10 @@ int run(int argc, char** argv) {
           if (!results.bind(kv->second) ||
               !readFileBytes(kv->second, slots[*idx].byte_size, bytes, err)) {
             std::cerr << "idris-ml-run: batch manifest line " << line_no << ": " << err << "\n";
+            return 1;
+          }
+          if (!sess.plan().validPayload(*idx,bytes)) {
+            std::cerr << "idris-ml-run: invalid indirect indices in batch\n";
             return 1;
           }
         } else if (tok.starts_with("out:")) {
@@ -899,10 +959,6 @@ int run(int argc, char** argv) {
     if (!uploads[idx]) {
       std::cerr << "idris-ml-run: expected one " << a.byte_size
                 << "-byte payload for '" << a.id << "'\n";
-      return 1;
-    }
-    if (array_path && !array::validIndices(sess.plan(), idx, *uploads[idx])) {
-      std::cerr << "idris-ml-run: invalid indirect indices in backing " << a.id << "\n";
       return 1;
     }
     auto& dest = a.role == BufferRole::CallerInput ? ci.caller_inputs : ci.initial_weights;

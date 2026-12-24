@@ -2,16 +2,17 @@
 <!-- Copyright (c) 2026 Bjorn Pagen -->
 # Resident array applications
 
-Run `./dev runtime` and `./dev devices` at the repository root on arm64 macOS. The runner uses its stock Idris packages and native runtime. Each invocation compiles the client against those packages in a private directory. The first line gives the artifact directory. Keep it to run the consumer again without rebuilding.
+Run `./dev runtime`, `./dev devices` and, for Metal, `./dev metal-run` at the repository root on arm64 macOS. The client is built privately. Supply a trusted absolute build receipt for GPU compilation. Keep the printed digest separately from the generated plan.
 
 ```sh
 workloads/resident_projection/run.sh cpu dynamic product 17 53 37 --workers=2
+export IDRIS_LLVM_GPU_BUILD_RECEIPT=/absolute/path/to/trusted-build-receipt
 workloads/resident_projection/run.sh metal-m2-max dynamic scatter 17 53 23
 workloads/resident_projection/run.sh sm_86 static relaxed-half 32 64 32
 workloads/resident_projection/run.sh sm_100a static relaxed-product 17 53 37
 ```
 
-The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. CPU requires an exact worker count including the caller. In the artifact directory run `./consume 41 --workers=2` for CPU. Metal requires `./dev metal-run` and uses the array runner below. The GPU grid comes from the verified kernel. PTX stops at source emission.
+The arguments select backend, row binding, operation, M, K and N. Only M may be dynamic. CPU requires a worker count including the caller. Replay from the artifact directory with `./consume 41 --workers=2`. The CPU producer writes `kernel.ll` and `plan.json`.
 
 Build `build/dev/runtime/libidris_rt.a` from this checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. Use `--workers=1` for the caller alone. A missing, zero or unavailable physical width fails. Setup includes opening the pool. Each nonempty call uses the admitted partition and joins before output reuse. An optional span limits each callback to whole rows with the original backing addresses, as in `./consume 41 --workers=2 5`.
 
@@ -29,44 +30,19 @@ printf 'abcdefghijk\n' | "$examples/build/exec/Audio"
 
 Signal prints 1499. Audio prints 110 for that input.
 
-[Main](src/Main.idr) calls the typed operation interface. [Array.ML.Session](../../libs/idris-array/Array/ML/Session.idr) binds the data. [Array.Device](../../libs/idris-array-device/Array/Device.idr) lowers it through [Graph](../../libs/idris-array-device/Array/Device/Graph.idr) and the post-array verifier. This stock Idris client emits a kernel, a plan and the original allocation bytes. Automatic extraction of arbitrary device programs from the default frontend remains open.
+[Main](src/Main.idr) declares the operation. [Array.ML.Session](../../libs/idris-array/Array/ML/Session.idr) binds storage. [Array.Device](../../libs/idris-array-device/Array/Device.idr) lowers the graph and verifies the launch. The bridge does not extract arbitrary kernels from the frontend.
 
-### Read every Metal result
+### Verify and read back a Metal plan
 
-Build the Metal host with `./dev metal-run`. Use the directory written by
-`compileArray` for `TargetMetalApple` or the Metal workload above. Keep
-`plan.json`, `kernel.metal` and the numbered backing files from one invocation
-together. The host assumes that the shader and its manifest belong together.
+GPU builds write `plan.gpup` and numbered backing files. Each binary plan embeds the exact source, binding order and launch geometry. Both Metal and PTX return `GPUP` followed by one lowercase 64-digit hex digest on the compiler's standard output. Record that value through the trusted caller. Never derive it by inspecting an incoming plan. PTX stops at emission.
 
 ```sh
-build/dev/runtime/idris-ml-run --array "$metal_dir/plan.json" --output out=scores.f32
+build/dev/runtime/idris-ml-run --plan "$metal_dir/plan.gpup" --expect-plan "$digest" --output out=scores.f32
 ```
 
-The file contains the full contiguous row-major result in little-endian F32,
-without a header. Select the output by its binding slot. For a row fold with
-both results use `--output out=raw.f32 --output scaled=scaled.f32`. An empty
-launch produces a zero-byte file without submitting work. With `--calls N`
-the same session executes N times and publishes the last completed results.
+Outputs are contiguous little-endian F32 in row-major order. Fanout selects `--output out=raw.f32 --output scaled=scaled.f32`. Empty outputs require no submission. With `--calls N` the same session publishes the last completed results. Tied views share their backing. Strided views apply the element offset once.
 
-The compiled array supplies its own inputs, arithmetic policy, extent and
-launch geometry. Tied views share a backing. Strided views use the shader's
-element offset exactly once. The separate `--plan` interface describes
-hand-authored multi-kernel sessions with their own bindings and dependencies.
-
-After `./dev devices` and `./dev metal-run`, run
-`tests/metal-array-plan/run` on a supported Mac to check full output values
-and rejected inputs. This standalone test requires a Metal device.
-
-### Inspect generated kernels
-
-Pass the generated files to the GPU checker.
-
-```sh
-./dev gpu-check "$metal_dir/kernel.metal" "$ptx_dir/kernel.ptx"
-```
-
-Set `metal_dir` and `ptx_dir` to the artifact directories printed for the Metal and sm_86 runs. The checker requires the offline Metal compiler for Metal inputs and `ptxas` for PTX. Running the consumer is a separate step.
-
+Run `tests/metal-array-plan/run` for full readback and rejection tests. Offline assembly and device execution are separate gates.
 The ordinary [pipeline](../../compiler/uop/src/UOp/Pass/Pipeline.idr) runs array fusion before ownership and tail transformation. [Counted](../../compiler/uop/src/UOp/Pass/Counted.idr) takes the narrow backedge form available after the tail pass, before frame planning. It keeps the original lowering when its conditions fail. This is CPU-only.
 
 The explicit bridge checks each concrete view against its backing. [Kernel verification](../../compiler/uop/src/UOp/Schedule/Contraction.idr) keeps the graph together with its array operation, seeded product or reason a specialized match failed. All three backends consume that classification. An unsupported contraction can still be a legal elementwise GPU loop.
@@ -101,11 +77,11 @@ With compiler revision `a0722343` on Apple M2 Max, the CPU and Metal consumers e
 | CPU | 868.250 | 0.792 | 0.042 | 20.709 | — | 1,900,952 |
 | Metal | 159,299.166 | 1,312.500 | 172.708 | 638.583 | 5.500 | 8,766,112 |
 
-Tiny CPU calls approach timer resolution. PTX emitted an ordered `add.rn.f32` loop followed by `mul.rn.f32`. StableHLO emitted a seven-step loop gathering eight values per iteration from the 14-element input. Neither device artifact was assembled or executed.
+Tiny CPU calls approach timer resolution. PTX emitted an ordered `add.rn.f32` loop followed by `mul.rn.f32`. This generated source was never assembled or executed.
 
 ## Historical measurements on Apple M2 Max
 
-The following results are from revision `ed53cd8`, before adaptive worker dispatch, wider CPU tiles and StableHLO half-input widening. One cold isolated Metal build for relaxed-half took 112.450 s through client build. Generating the product, packing its inputs and writing artifacts took another 0.282 s. This preparation is paid once per 41 calls, about 6.88 ms per call at that reuse count. Consumer setup took 91.948 ms on this cold run. Compilation and setup are excluded from the table. The separate consumer link is also excluded.
+The following results are from revision `ed53cd8`, before adaptive worker dispatch and wider CPU tiles. One cold isolated Metal build for relaxed-half took 112.450 s through client build. Generating the product, packing its inputs and writing artifacts took another 0.282 s. This preparation is paid once per 41 calls, about 6.88 ms per call at that reuse count. Consumer setup took 91.948 ms on this cold run. Compilation and setup are excluded from the table. The separate consumer link is also excluded.
 
 Each table row comes from a 41-call series. Host time includes submission and completion. The GPU column is the median device interval alone. Warm statistics use the last 40 calls. The live process footprint is Mach physical footprint in bytes after completion. Backing bytes include results and omit runtime scalar arguments. The consumer reads final outputs. Clocks on tiny CPU workloads approach timer resolution.
 
@@ -131,6 +107,5 @@ For 17×53×37, sequential five-row partitions had a 6.083 µs median versus 5.7
 | CPU | 19 inputs, two partition sizes | 1,558/1,558 host calls completed, including empty domains. |
 | Metal | 19 inputs | 17 nonempty products compiled and consumed, 697/697 submitted calls completed. Two empty results needed no submission. |
 | PTX sm_86 | 19 inputs | 17 emitted. Two empty grids refused with guidance to omit dispatch. No assembly or execution. |
-| StableHLO | 8 inputs | Five emitted. Strict floating dot, F16 dot and ragged weighted reads each refused explicitly. No downstream compilation or TPU execution. |
 
 Earlier in development two segmented CPU artifacts failed LLVM verification before execution due to an entry label collision. The corrected products were regenerated, verified, linked and executed. A separate Metal workload build emitted 77 shader sources including 47 matrix kernels. This is emission evidence only. No performance claim against another compiler follows from these measurements.

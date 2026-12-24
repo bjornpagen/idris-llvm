@@ -12,23 +12,35 @@ if [[ ${1:-} == cpu && ( $# != 7 || ! ${7:-} =~ ^--workers=[1-9][0-9]*$ ) ||
   echo 'usage: run.sh cpu|metal-m2-max|metal-m5-ultra|sm_86|sm_100a|sm_120a static|dynamic OP M K N [--workers=N required for CPU]' >&2
   exit 2
 fi
+if [[ $1 != cpu ]]; then
+  receipt=${IDRIS_LLVM_GPU_BUILD_RECEIPT:?supply the trusted compiler build receipt}
+  [[ $receipt == /* && -f $receipt && -s $receipt ]] || { echo "expected nonempty absolute receipt" >&2; exit 2; }
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/array-kernel.XXXXXXXX")
 echo "Artifacts in $work"
 timeout=$(command -v gtimeout || command -v timeout)
 api=$(basename "$("$timeout" 10 "$tc/idris2/bin/idris2" --libdir)")
 export IDRIS2_PREFIX="$tc/idris2"
-export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api:$tc/idris2/$api"
+export IDRIS2_PACKAGE_PATH="${IDRIS2_PACKAGE_PATH:+$IDRIS2_PACKAGE_PATH:}$tc/idris2/$api:${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api"
+export IDRIS_LLVM_RUNTIME_DIR=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+runtime=$IDRIS_LLVM_RUNTIME_DIR
 "$timeout" 180 "$tc/idris2/bin/idris2" --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$here/resident_projection.ipkg"
+"$timeout" 90 sh "$root/tools/chez-support.sh" "$work/bin/resident_projection_app"
 cd "$work"
-time "$timeout" 120 bin/resident_projection . "${@:1:6}"
-runtime=${IDRIS_LLVM_RUNTIME_DIR:-$root/build/dev/runtime}
+time "$timeout" 120 bin/resident_projection . "${@:1:6}" >producer.stdout
+if [[ $1 != cpu ]]; then
+  read -r tag key <producer.stdout
+  [[ $tag == GPUP && $key =~ ^[0-9a-f]{64}$ && -s plan.gpup && ! -e plan.json ]]
+  printf 'GPUP %s\n' "$key" | cmp -s - producer.stdout
+fi
+cat producer.stdout
 args=()
 case "$1" in
   cpu)
     entry=$(plutil -extract operation.planName raw plan.json)
-    "$tc/llvm/bin/opt" -passes='verify,default<O3>' kernel.ll -o kernel.bc
-    "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
+    "$timeout" 60 "$tc/llvm/bin/opt" -passes='verify,default<O3>' kernel.ll -o kernel.bc
+    "$timeout" 60 "$tc/llvm/bin/llc" -O3 -filetype=obj kernel.bc -o kernel.o
     args=("-DARRAY_ENTRY=${entry}_dispatch" "-I$root/runtime" kernel.o
           "$runtime/libidris_rt.a" "$tc/sysroot/usr/lib/libgmp.a")
     ;;
@@ -38,12 +50,12 @@ case "$1" in
       fanout) args=(--output out=out.f32 --output scaled=scaled.f32) ;;
       *) args=(--output out=out.f32) ;;
     esac
-    exec "$timeout" 180 "$runtime/idris-ml-run" --array "$work/plan.json" --calls 41 "${args[@]}" ;;
-  sm_86|sm_100a|sm_120a) echo "Source emitted only"; exit 0 ;;
+    exec "$timeout" 180 "$runtime/idris-ml-run" --plan plan.gpup --expect-plan "$key" --calls 41 "${args[@]}" ;;
+  sm_86|sm_100a|sm_120a) echo "PTX plan emitted only"; exit 0 ;;
   *) exit 2 ;;
 esac
 lib=$tc/llvm/lib
-"$tc/llvm/bin/clang++" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+"$timeout" 90 "$tc/llvm/bin/clang++" -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
   -mmacosx-version-min=15.0 -O3 -std=c++23 -fobjc-arc -Wall -Wextra -Werror \
   -fuse-ld=lld -nostdlib++ "$here/consume.mm" ${args[@]+"${args[@]}"} \
   "$lib/libc++.a" "$lib/libc++abi.a" -framework Foundation -o consume

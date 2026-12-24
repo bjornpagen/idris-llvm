@@ -555,15 +555,8 @@ planScale name target factor x =
        (uniformPrecision x.dtype) bs (computeAliasGroups bs)
 
 ------------------------------------------------------------------------------
--- TSV and JSON plan serialization
+-- CPU projection metadata
 ------------------------------------------------------------------------------
-
-formatDoubleToken : Double -> String
-formatDoubleToken d =
-  if d == negInf then "-inf"
-  else if d == posInf then "+inf"
-  else if d /= d then "nan"
-  else show d
 
 formatDoubleJson : Double -> String
 formatDoubleJson d =
@@ -586,80 +579,6 @@ escapeJsonChars (c :: cs)    = c :: escapeJsonChars cs
 
 jsonStr : String -> String
 jsonStr s = "\"" ++ pack (escapeJsonChars (unpack s)) ++ "\""
-
-renderBindingTsv : String -> TensorBindingDesc -> String
-renderBindingTsv pname b =
-  fastConcat $ intersperse "\t"
-    [ "BINDING"
-    , pname
-    , b.slotName
-    , bindingRoleTag b.role
-    , show b.backingId
-    , show b.rows
-    , show b.cols
-    , show b.offset
-    , show b.rowStride
-    , show b.colStride
-    , orientationTag b.orientation
-    , dtypeTag b.dtype
-    , placementTag b.placement
-    , packingTag b.packing
-    , show b.backingElems
-    , show b.backingBytes
-    , show b.extraPackBytes
-    ]
-
-renderAliasTsv : AliasGroupDesc -> String
-renderAliasTsv g =
-  fastConcat $ intersperse "\t"
-    [ "ALIAS"
-    , show g.backingId
-    , fastConcat (intersperse "," g.bindingNames)
-    ]
-
-opDimsTsv : OpKind -> List String
-opDimsTsv (OpProject m k n seed)    = [show m, show k, show n, formatDoubleToken seed]
-opDimsTsv (OpRowReduce _ m k seed outputs) = [show m, show k, "1", formatDoubleToken seed] ++
-  case outputs of
-    RawRows => []
-    ScaledRows f => ["scaled", formatDoubleToken f]
-    BothRows f => ["both", formatDoubleToken f]
-opDimsTsv (OpScale m n factor)      = [show m, "1", show n, formatDoubleToken factor]
-opDimsTsv (OpWeightedRows m entries samples seed) =
-  [show m, show entries, show samples, formatDoubleToken seed]
-
-||| Render a single execution plan as tab-separated records (`PLAN`, `BINDING`, `ALIAS`).
-public export
-renderPlanTsv : ExecutionPlanDesc -> String
-renderPlanTsv p =
-  let header = fastConcat $ intersperse "\t" $
-        [ "PLAN"
-        , p.planName
-        , opKindTag p.opKind
-        , deviceTargetTag p.target
-        , arithPolicyTag p.arithPolicy
-        , boolLower (allowsFmaContraction p.arithPolicy)
-        , boolLower (allowsReductionReassoc p.arithPolicy)
-        , boolLower (allowsApproxMath p.arithPolicy)
-        , boolLower (allowsScaleFactoring p.arithPolicy)
-        , boolLower (allowsAccumWidening p.arithPolicy)
-        , dtypeTag p.precision.storageDType
-        , dtypeTag p.precision.decodeDType
-        , dtypeTag p.precision.mulDType
-        , dtypeTag p.precision.accumDType
-        , dtypeTag p.precision.outputDType
-        ] ++ opDimsTsv p.opKind
-      bLines = map (renderBindingTsv p.planName) p.bindings
-      aLines = map renderAliasTsv p.aliasGroups
-  in unlines (header :: bLines ++ aLines)
-
-||| Render a bundle of execution plans as TSV, including cross-plan `ALIAS` rows.
-public export
-renderPlansTsv : List ExecutionPlanDesc -> String
-renderPlansTsv plans =
-  let planBlocks = map renderPlanTsv plans
-      bundleAliases = map (\g => "BUNDLE_" ++ renderAliasTsv g) (computeBundleAliasGroups plans)
-  in fastConcat planBlocks ++ unlines bundleAliases
 
 renderBindingJson : TensorBindingDesc -> String
 renderBindingJson b =
@@ -729,14 +648,3 @@ renderPlanJson p =
   "\"bindings\":[" ++ fastConcat (intersperse "," (map renderBindingJson p.bindings)) ++ "]," ++
   "\"aliasGroups\":[" ++ fastConcat (intersperse "," (map renderAliasJson p.aliasGroups)) ++ "]" ++
   "}"
-
-||| Render a bundle of execution plans as valid JSON with cross-plan alias groups.
-public export
-renderPlansJson : List ExecutionPlanDesc -> String
-renderPlansJson plans =
-  "{" ++
-  "\"plans\":[" ++ fastConcat (intersperse "," (map renderPlanJson plans)) ++ "]," ++
-  "\"bundleAliasGroups\":[" ++
-    fastConcat (intersperse "," (map renderAliasJson (computeBundleAliasGroups plans))) ++
-  "]" ++
-  "}\n"
