@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Verified externally-measured schedule winners and non-authoritative work
-||| summaries. All speculative heuristic latency/register ranking is deleted.
+||| Check externally measured schedules against an independent request.
 module UOp.Schedule.CostModel
 
 import Decidable.Equality
@@ -12,9 +11,8 @@ import UOp.Types
 
 %default total
 
-||| Complete provenance key binding an externally measured winner to its exact
-||| workload, profile, SKU, shapes, strides, address space, numeric contract,
-||| shared-memory ceiling, source, compiler, and tool/driver digests.
+||| The measured tile belongs to the key. It cannot be replaced with
+||| another legal implementation while reusing the old key and samples.
 public export
 record MeasuredKey where
   constructor MkMeasuredKey
@@ -29,6 +27,7 @@ record MeasuredKey where
   sourceDigest      : Bits64
   compilerDigest    : Bits64
   toolDriverDigest  : Bits64
+  schedule          : ContractionSchedule
 
 public export
 Eq MeasuredKey where
@@ -43,12 +42,12 @@ Eq MeasuredKey where
         && a.sourceDigest == b.sourceDigest
         && a.compilerDigest == b.compilerDigest
         && a.toolDriverDigest == b.toolDriverDigest
+        && a.schedule == b.schedule
 
 public export
 record MeasuredWinner where
   constructor MkMeasuredWinner
   key      : MeasuredKey
-  schedule : ContractionSchedule
   medianNs : Nat
   samples  : Nat
 
@@ -66,6 +65,7 @@ data WinnerError
   | ErrWinnerSourceDigest
   | ErrWinnerCompilerDigest
   | ErrWinnerToolDigest
+  | ErrWinnerSchedule
   | ErrWinnerInvalidMetric
   | ErrWinnerIllegal LegalErr
 
@@ -83,6 +83,7 @@ Eq WinnerError where
   ErrWinnerSourceDigest  == ErrWinnerSourceDigest  = True
   ErrWinnerCompilerDigest == ErrWinnerCompilerDigest = True
   ErrWinnerToolDigest    == ErrWinnerToolDigest    = True
+  ErrWinnerSchedule      == ErrWinnerSchedule      = True
   ErrWinnerInvalidMetric == ErrWinnerInvalidMetric = True
   ErrWinnerIllegal a     == ErrWinnerIllegal b     = a == b
   _                      == _                      = False
@@ -101,6 +102,7 @@ Show WinnerError where
   show ErrWinnerSourceDigest    = "stale winner source digest mismatch"
   show ErrWinnerCompilerDigest  = "stale winner compiler digest mismatch"
   show ErrWinnerToolDigest      = "stale winner tool/driver digest mismatch"
+  show ErrWinnerSchedule        = "stale winner schedule"
   show ErrWinnerInvalidMetric   = "invalid measured winner metric (medianNs/samples must be > 0)"
   show (ErrWinnerIllegal err)   = "measured winner failed legality: " ++ show err
 
@@ -130,33 +132,21 @@ verifyMeasuredWinner p desc seed exp w = do
   when (k.sku /= exp.sku) (Left (ErrWinnerSku k.sku exp.sku))
   when (k.shapes /= exp.shapes) (Left ErrWinnerShape)
   when (k.strides /= exp.strides) (Left ErrWinnerStride)
+  let (DimExact _, DimExact _, DimExact _) = k.shapes | _ => Left ErrWinnerShape
+  let (DimExact _, rhs, DimExact _) = k.strides | _ => Left ErrWinnerStride
+  case rhs of
+    RhsStrided _ (DimExact _) => Right ()
+    RhsBlockedN (S _) => Right ()
+    _ => Left ErrWinnerStride
   when (k.addressSpace /= exp.addressSpace) (Left (ErrWinnerAddrSpace k.addressSpace exp.addressSpace))
-  when (k.numericContract /= exp.numericContract) (Left ErrWinnerNumeric)
+  when (k.numericContract /= exp.numericContract || k.numericContract /= numericContractOf desc seed) (Left ErrWinnerNumeric)
+  let limit = maxStaticSharedOf (gpuLimits p).shared
+  when (k.staticSharedLimit /= limit) (Left (ErrWinnerLimit k.staticSharedLimit limit))
   when (k.staticSharedLimit /= exp.staticSharedLimit) (Left (ErrWinnerLimit k.staticSharedLimit exp.staticSharedLimit))
   when (k.sourceDigest /= exp.sourceDigest) (Left ErrWinnerSourceDigest)
   when (k.compilerDigest /= exp.compilerDigest) (Left ErrWinnerCompilerDigest)
   when (k.toolDriverDigest /= exp.toolDriverDigest) (Left ErrWinnerToolDigest)
-  let IsTrue eq = decideBool (w.key == exp) | IsFalse _ => Left ErrWinnerNumeric
-  case checkContractionSchedule p desc seed w.schedule of
+  let IsTrue eq = decideBool (w.key == exp) | IsFalse _ => Left ErrWinnerSchedule
+  case checkContractionSchedule p desc seed k.schedule of
     Left err => Left (ErrWinnerIllegal err)
     Right v  => Right (MkVerifiedWinner w v eq)
-
-||| Non-authoritative structural work diagnostic. Unknown/dynamic extents stay
-||| `SymbolicWork` and NEVER coerce to `1`.
-||| `ExactWork macs minBytes` or `SymbolicWork`.
-public export
-data WorkSummary = ExactWork Nat Nat | SymbolicWork
-
-public export
-Eq WorkSummary where
-  ExactWork m1 b1 == ExactWork m2 b2 = m1 == m2 && b1 == b2
-  SymbolicWork    == SymbolicWork    = True
-  _               == _               = False
-
-public export
-workSummary : (DimBound, DimBound, DimBound) -> ContractionDesc -> WorkSummary
-workSummary (DimExact m, DimExact n, DimExact k) d =
-  let inB  = tyElemBytes d.inputTy
-      outB = tyElemBytes d.outTy
-  in ExactWork (m * n * k) ((m * k + k * n) * inB + m * n * outB)
-workSummary _ _ = SymbolicWork

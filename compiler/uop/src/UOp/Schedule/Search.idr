@@ -1432,8 +1432,8 @@ resolveDimBound nm mRoot u = case constI64InMap nm u of
 ||| Build exact provenance key for external measured-winner verification.
 export
 buildMeasuredKey : (p : GpuProfileId) -> GpuTuningSku p -> FnGraph -> ContractionDesc -> Bits32 ->
-                   (srcDigest, compDigest, toolDigest : Bits64) -> MeasuredKey
-buildMeasuredKey p sku fg d seed srcD compD toolD =
+                   (srcDigest, compDigest, toolDigest : Bits64) -> ContractionSchedule -> MeasuredKey
+buildMeasuredKey p sku fg d seed srcD compD toolD tile =
   let nm    = foldl (\m, n => SM.insert n.nodeId n m) SM.empty fg.nodes
       mRoot = lookupRegion fg.root fg.regions
       dim   = resolveDimBound nm mRoot
@@ -1446,7 +1446,7 @@ buildMeasuredKey p sku fg d seed srcD compD toolD =
        (if gpuBackend p == BackendMetal then "metal_device" else "ptx_global")
        (numericContractOf d seed)
        (maxStaticSharedOf (gpuLimits p).shared)
-       srcD compD toolD
+       srcD compD toolD tile
 
 ||| Single deterministic canonical GPU matrix schedule per profile (zero speculative ranking).
 export

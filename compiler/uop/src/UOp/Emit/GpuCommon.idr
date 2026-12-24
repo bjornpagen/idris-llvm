@@ -166,7 +166,7 @@ data PlanRequest : GpuProfileId -> Type where
   ReqWarpReduce   : PlanRequest p
   ReqGroupReduce  : {auto 0 isMetal : gpuBackend p = BackendMetal} -> PlanRequest p
   ReqMatrixFixed  : ContractionSchedule -> PlanRequest p
-  ReqMatrixWinner : GpuTuningSku p -> (source, compiler, tool : Bits64) -> MeasuredWinner -> PlanRequest p
+  ReqMatrixWinner : GpuTuningSku p -> (source, compiler, tool : Bits64) -> ContractionSchedule -> MeasuredWinner -> PlanRequest p
   ReqMatrixAuto   : PlanRequest p
 
 public export
@@ -1527,8 +1527,8 @@ planGpuKernel p req kernel = do
       let Just doms = cooperativeDomains fg dests pick | Nothing => Left (PlanStorageError "cannot determine group reduction output domain")
       Right (pick, doms)
     ReqMatrixFixed sched => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed sched))
-    ReqMatrixWinner sku src comp tool w => planMatrix ig $ \vc, seed =>
-      let key = buildMeasuredKey p sku fg vc seed src comp tool
+    ReqMatrixWinner sku src comp tool tile w => planMatrix ig $ \vc, seed =>
+      let key = buildMeasuredKey p sku fg vc seed src comp tool tile
       in either (Left . PlanWinnerError) (Right . winnerSchedule) (verifyMeasuredWinner p vc seed key w)
     ReqMatrixAuto => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed (defaultGpuSchedule p vc)))
   let (bx, by, bz) = launchBlockDims lm

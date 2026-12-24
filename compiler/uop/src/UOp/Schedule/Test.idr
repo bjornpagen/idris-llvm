@@ -165,11 +165,13 @@ scalar = MkContractionSchedule 16 16 8 1 1 16 16 False False 0 1 False False 0 1
 checkWinner : FnGraph -> ContractionDesc -> Either String (List String)
 checkWinner g d = do
   let p = ProfPtxSm86
-      key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 g d 0 1 2 3
-      winner = MkMeasuredWinner key (defaultGpuSchedule p d) 211 9
+      key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 g d 0 1 2 3 (defaultGpuSchedule p d)
+      winner = MkMeasuredWinner key 211 9
       check = verifyMeasuredWinner p d 0 key
+      same = \k => map (const ()) (verifyMeasuredWinner p d 0 k ({key := k} winner))
   v <- assertOk "measured schedule" (check winner)
   let best = (winnerSchedule v).sched
+      alt = {schedule := withExactSharedBytes p d ({pipelineStages := 2} best)} key
   traverse id
     [ assertTrue "widened half inputs select staged PTX MMA"
         (d.accTy == TF32 && d.outTy == TF32 && best.tileKind == TileAmpereMma
@@ -184,7 +186,12 @@ checkWinner g d = do
     , assertErr "changed input conversion" ErrWinnerNumeric (check ({key.numericContract.inputEnc := (d.inputTy,InputViaF16)} winner))
     , assertErr "changed scale policy" ErrWinnerNumeric (check ({key.numericContract.permissions.allowScaleFactor $= not} winner))
     , assertErr "wrong arithmetic" ErrWinnerNumeric (check ({key.numericContract.seed := SeedNegZero} winner))
-    , assertErr "winner rechecked" (ErrWinnerIllegal (ErrBadTileFactor 0)) (check ({schedule.tileK := 0} winner)) ]
+    , assertErr "stale legal tile" ErrWinnerSchedule (check ({key := alt} winner))
+    , assertErr "same key, different seed" ErrWinnerNumeric (verifyMeasuredWinner p d 0x80000000 key winner)
+    , assertEq "requalified alternate plan" (Right ()) (same alt)
+    , assertErr "symbolic shape cannot authorize reuse" ErrWinnerShape (same ({shapes := (DimParam 0, DimExact 128, DimExact 64)} key))
+    , assertErr "missing pitch on both sides" ErrWinnerStride (same ({strides := (DimExact 64,RhsStrided False DimUnknown,DimExact 128)} key))
+    , assertErr "winner rechecked" (ErrWinnerIllegal (ErrBadTileFactor 0)) (same ({schedule.tileK := 0} key)) ]
 
 -- Two padded half-input tiles occupy 128*(64+1) + 64*(128+1) elements.
 -- Double buffering exceeds the static PTX limit. Halving K admits it.
@@ -253,14 +260,15 @@ checkBinding = do
       p = ProfPtxSm100a
   kernel <- verifyKernel (gpuProfileTarget p) g
   ProductForm d seed _ <- pure (kernelForm kernel) | _ => Left "lost contraction at planning"
-  let key = buildMeasuredKey ProfPtxSm100a SkuPtxSm100a kernel.graph d seed 1 2 3
-      winner = MkMeasuredWinner key (defaultGpuSchedule p d) 211 9
+  let tile = defaultGpuSchedule p d
+      key = buildMeasuredKey ProfPtxSm100a SkuPtxSm100a kernel.graph d seed 1 2 3 tile
+      winner = MkMeasuredWinner key 211 9
       input = TLArray 1 TF16
       output = TLArray 1 TF32
       lhs = SliceArg 0 0 16384 98304 16 ParamReadOnly input
       rhs = SliceArg 0 16384 16384 98304 16 ParamReadOnly input
       out = SliceArg 0 32768 65536 98304 16 ParamReadWrite output
-  spec <- assertOk "verified plan" (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 winner) kernel)
+  spec <- assertOk "verified plan" (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 tile winner) kernel)
   launch <- assertOk "adjacent slices" (bindLaunch spec [lhs,rhs,out])
   let facts = MkPostCompileFacts (Known 64) (Known 6176) UnknownPostCompile (Known 0) (Known 32)
   _ <- assertOk "matched compiled limits" (clearBoundLaunch launch facts)
@@ -293,7 +301,9 @@ checkBinding = do
     , assertErr "wrong profile" (PlanProfileError (RefusedProfileMismatch ProfPtxSm86 (TgtPtx PtxSm100a)))
         (planGpuKernel ProfPtxSm86 ReqElement kernel)
     , assertErr "no stale winner rescue" (PlanWinnerError ErrWinnerCompilerDigest)
-        (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 4 3 winner) kernel)
+        (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 4 3 tile winner) kernel)
+    , assertErr "altered pin does not replan" (PlanWinnerError ErrWinnerSchedule)
+        (planGpuKernel ProfPtxSm100a (ReqMatrixWinner SkuPtxSm100a 1 2 3 scalar winner) kernel)
     , assertErr "overlapping output" (PlanStorageError "overlapping or conflicting backing slice for p2")
         (bindLaunch spec [lhs,rhs,SliceArg 0 32752 65536 98304 16 ParamReadWrite output])
     , assertErr "short input" (PlanStorageError "buffer too small at slot 0")
@@ -317,7 +327,7 @@ runPropertySearch = do
    for_ permissions $ \contract =>
     for_ (the (List FnGraph) [floatProduct TF16 contract m n k, floatProduct TF32 contract m n k]) $ \graph => do
      d <- productDesc graph
-     let key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 graph d 0 1 2 3
+     let key = buildMeasuredKey ProfPtxSm86 SkuPtxSm86 graph d 0 1 2 3 scalar
      _ <- assertTrue "independent arithmetic permissions"
            (d.fpContract == contract && key.shapes == (DimExact m,DimExact n,DimExact k))
      for_ allGpuProfiles $ \p => do
