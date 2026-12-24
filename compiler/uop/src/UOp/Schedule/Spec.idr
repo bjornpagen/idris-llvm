@@ -395,51 +395,14 @@ Show MmaInputRounding where
   show InputViaF16 = "InputViaF16"
 
 public export
-data SeedLaw = SeedPosZero | SeedNegZero | SeedConstF32 Bits32 | SeedAnyExact
+data SeedLaw = SeedPosZero | SeedNegZero | SeedConstF32 Bits32
 
 public export
 Eq SeedLaw where
   SeedPosZero     == SeedPosZero     = True
   SeedNegZero     == SeedNegZero     = True
   SeedConstF32 a  == SeedConstF32 b  = a == b
-  SeedAnyExact    == SeedAnyExact    = True
   _               == _               = False
-
-public export
-data QuantEncoding = QuantFp8E4M3 | QuantFp8E5M2 | QuantMxf4E2M1
-
-public export
-Eq QuantEncoding where
-  QuantFp8E4M3  == QuantFp8E4M3  = True
-  QuantFp8E5M2  == QuantFp8E5M2  = True
-  QuantMxf4E2M1 == QuantMxf4E2M1 = True
-  _             == _             = False
-
-public export
-data InputEncoding
-  = EncF32 | EncF16 | EncBf16Exact | EncBf16ViaF16 | EncF64
-  | EncInt Width Signedness | EncQuant QuantEncoding
-
-public export
-Eq InputEncoding where
-  EncF32        == EncF32        = True
-  EncF16        == EncF16        = True
-  EncBf16Exact  == EncBf16Exact  = True
-  EncBf16ViaF16 == EncBf16ViaF16 = True
-  EncF64        == EncF64        = True
-  EncInt w1 s1  == EncInt w2 s2  = w1 == w2 && s1 == s2
-  EncQuant a    == EncQuant b    = a == b
-  _             == _             = False
-
-public export
-data ContractionLaw = NoFma | FmaPermitted | FmaRequired
-
-public export
-Eq ContractionLaw where
-  NoFma        == NoFma        = True
-  FmaPermitted == FmaPermitted = True
-  FmaRequired  == FmaRequired  = True
-  _            == _            = False
 
 public export
 data AccumLaw = AccExact Ty | AccWidenF16ToF32
@@ -499,14 +462,15 @@ Eq SpecialsLaw where
   RelaxedMmaSpecials == RelaxedMmaSpecials = True
   _                  == _                  = False
 
-||| Closed 9-dimension numeric contract binding every observable float/int law.
-||| Replaces any single "relax" bit with explicit independent dimensions.
+||| Matrix contracts retain the actual element type (including packing),
+||| input conversion and all five permissions, even if a particular tile
+||| cannot exploit them. Other graphs carry their own per-fold laws.
 public export
 record NumericContract where
   constructor MkNumericContract
   seed        : SeedLaw
-  inputEnc    : InputEncoding
-  contraction : ContractionLaw
+  inputEnc    : (Ty, MmaInputRounding)
+  permissions : FpContract
   accum       : AccumLaw
   narrowing   : NarrowingLaw
   subnormals  : SubnormalLaw
@@ -517,16 +481,10 @@ record NumericContract where
 public export
 Eq NumericContract where
   a == b = a.seed == b.seed && a.inputEnc == b.inputEnc
-        && a.contraction == b.contraction && a.accum == b.accum
+        && a.permissions == b.permissions && a.accum == b.accum
         && a.narrowing == b.narrowing && a.subnormals == b.subnormals
         && a.order == b.order && a.padding == b.padding
         && a.specials == b.specials
-
-public export
-strictNumericContract : InputEncoding -> Ty -> SeedLaw -> NumericContract
-strictNumericContract enc acc sd =
-  MkNumericContract sd enc NoFma (AccExact acc) NarrowNone
-    PreserveSubnormals OrderStrict NoPadding StrictIeee
 
 -- Contraction descriptors and physical storage layouts.
 
@@ -604,19 +562,6 @@ record ContractionDesc where
   fpContract                : FpContract
 
 public export
-inputEncodingOf : Ty -> MmaInputRounding -> InputEncoding
-inputEncodingOf TF32  _           = EncF32
-inputEncodingOf TF16  _           = EncF16
-inputEncodingOf TBF16 InputExact  = EncBf16Exact
-inputEncodingOf TBF16 InputViaF16 = EncBf16ViaF16
-inputEncodingOf TF64  _           = EncF64
-inputEncodingOf TF8E4M3 _         = EncQuant QuantFp8E4M3
-inputEncodingOf TF8E5M2 _         = EncQuant QuantFp8E5M2
-inputEncodingOf (TPacked4 _) _    = EncQuant QuantMxf4E2M1
-inputEncodingOf (TInt w s) _      = EncInt w s
-inputEncodingOf _ _               = EncF32
-
-public export
 seedLawOf : Bits32 -> SeedLaw
 seedLawOf 0x00000000 = SeedPosZero
 seedLawOf 0x80000000 = SeedNegZero
@@ -626,15 +571,14 @@ public export
 numericContractOf : ContractionDesc -> Bits32 -> NumericContract
 numericContractOf d seedBits =
   let c   = d.fpContract
-      enc = inputEncodingOf d.inputTy d.inputRounding
-      con = if c.allowFma then FmaPermitted else NoFma
+      enc = (d.inputTy, d.inputRounding)
       acc = if d.accTy == TF16 && c.allowAccWiden then AccWidenF16ToF32 else AccExact d.accTy
       nar = if d.outTy == d.accTy then NarrowNone else NarrowRneTo d.outTy
       sub = if fpContractAllowsMma c then SubnormalsUnspecified else PreserveSubnormals
       ord = if c.allowReassoc then OrderPaddedTree else OrderStrict
       pad = if c.allowReassoc then PadIdentity else NoPadding
       spc = if fpContractAllowsMma c then RelaxedMmaSpecials else StrictIeee
-  in MkNumericContract (seedLawOf seedBits) enc con acc nar sub ord pad spc
+  in MkNumericContract (seedLawOf seedBits) enc c acc nar sub ord pad spc
 
 public export
 data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native

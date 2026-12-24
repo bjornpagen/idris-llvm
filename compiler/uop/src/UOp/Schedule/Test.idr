@@ -181,6 +181,8 @@ checkWinner g d = do
     , assertErr "stale pitch" ErrWinnerStride (check ({key.strides := (DimUnknown, RhsStrided False DimUnknown, DimUnknown)} winner))
     , assertErr "wrong target" (ErrWinnerProfile ProfPtxSm120a p) (check ({key.profile := ProfPtxSm120a} winner))
     , assertErr "unmeasured" ErrWinnerInvalidMetric (check ({samples := 0} winner))
+    , assertErr "changed input conversion" ErrWinnerNumeric (check ({key.numericContract.inputEnc := (d.inputTy,InputViaF16)} winner))
+    , assertErr "changed scale policy" ErrWinnerNumeric (check ({key.numericContract.permissions.allowScaleFactor $= not} winner))
     , assertErr "wrong arithmetic" ErrWinnerNumeric (check ({key.numericContract.seed := SeedNegZero} winner))
     , assertErr "winner rechecked" (ErrWinnerIllegal (ErrBadTileFactor 0)) (check ({schedule.tileK := 0} winner)) ]
 
@@ -300,6 +302,9 @@ checkBinding = do
         (bindLaunch spec [SliceArg 0 1 16384 98304 16 ParamReadOnly input,rhs,out])
     , assertErr "unknown launch fact" (PlanLegalityError (ErrUnknownPostCompile "subgroup width"))
         (clearBoundLaunch launch unknownPostCompile)
+    , assertErr "strict request rejects relaxed matrix" "GPU arithmetic requires relaxed_mma, granted strict_order"
+        (requireArithmetic fpContractStrict spec)
+    , assertEq "matrix law stays narrow" (Right relaxed) (requireArithmetic ({allowApproxMath := True} relaxed) spec)
     , assertErr "intermediate multiply overflow" "GPU coordinate arithmetic overflows signed i64"
         (i64RangeMul (4,4) (4611686018427387904,4611686018427387904)) ]
 
@@ -419,6 +424,38 @@ checkApplication = do
     , assertEq "one array build lowered" 1 stats.arrayBuildsLowered
     , assertEq "array element 5 * 3 + 7" (i64Val 22) v ]
 
+checkArithmetic : Either String (List String)
+checkArithmetic = do
+  let sumLaw = MkFpContract False True False False False
+      both = {allowApproxMath := True} sumLaw
+      graph = buildFnGraph "chain" TUnit $ do
+        x <- blockParam (TLArray 1 TF32) Borrow
+        y <- blockParam (TLArray 1 TF32) Unique
+        n <- extent 3 0
+        i <- extent 0 0
+        inf <- floatValue TF32 f64NegInfBits 0
+        z <- floatValue TF32 f64NegZeroBits 0
+        j <- reductionIndex 1
+        a <- loadValue TF32 1 x.argId j.counter
+        (hi, m) <- emitReduce both AcMax 0 n inf 1 j [a.ref] a
+        k <- reductionIndex 2
+        b <- loadValue TF32 2 x.argId k.counter
+        c <- aluValue AluFSub TF32 2 [b.ref,hi.ref]
+        (v, s) <- emitReduce sumLaw AcAdd 0 n z 2 k [b.ref] c
+        st <- emitStore 0 y.argId i.ref v.ref
+        end <- emitUnitRet 0
+        pure [MkRegionNode 0 Nothing RgnFnBody [x,y] [] [hi.ref,v.ref,st] end,m,s]
+  k <- verifyKernel (gpuProfileTarget ProfMetalM2Max) graph
+  spec <- assertOk "group plan" (planGpuKernel ProfMetalM2Max ReqGroupReduce k)
+  MapSingleGroup _ chain <- pure spec.launch | _ => Left "lost group folds"
+  [mx, sm] <- pure chain.folds | _ => Left "lost reductions"
+  BySeed <- pure mx.padding | _ => Left "max must pad with its seed"
+  ByIdentity NegativeZero <- pure sm.padding | _ => Left "sum must pad with negative zero"
+  traverse id [assertTrue "no extra permissions for sum" (foldArithmetic sm.red.permission == sumLaw),
+               assertErr "reject omitted first fold rights" "GPU arithmetic requires reassoc+approx, granted reassoc_only"
+                 (requireArithmetic sumLaw spec),
+               assertEq "both arithmetic requirements" (Right both) (requireArithmetic both spec)]
+
 public export
 runScheduleTestSuite : Either String (List String)
 runScheduleTestSuite = do
@@ -426,4 +463,5 @@ runScheduleTestSuite = do
   binding <- checkBinding
   matrix <- runPropertySearch
   applications <- checkApplication
-  Right (legality ++ binding ++ [matrix] ++ applications)
+  arithmetic <- checkArithmetic
+  Right (legality ++ binding ++ [matrix] ++ applications ++ arithmetic)

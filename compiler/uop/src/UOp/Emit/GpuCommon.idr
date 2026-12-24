@@ -655,7 +655,7 @@ export
 data GpuKernelSpec : (p : GpuProfileId) -> Type where
   MkGpuKernelSpec :
     (fg : FnGraph) -> (ig : IndexedGraph) -> (ps : List KernelParam) ->
-    (lm : LaunchMapping p) -> (numeric : NumericContract) ->
+    (lm : LaunchMapping p) -> (rights : FpContract) ->
     (storage : LaunchStorage) -> (scratch : SM.SortedMap UOpId SharedBuffer) ->
     (bill : StaticBill) -> (admitted : StaticAdmitted p bill) -> GpuKernelSpec p
 
@@ -669,8 +669,6 @@ export (.params)         : GpuKernelSpec p -> List KernelParam
 (.params) (MkGpuKernelSpec _ _ ps _ _ _ _ _ _) = ps
 export (.launch)         : GpuKernelSpec p -> LaunchMapping p
 (.launch) (MkGpuKernelSpec _ _ _ lm _ _ _ _ _) = lm
-export (.numeric)        : GpuKernelSpec p -> NumericContract
-(.numeric) (MkGpuKernelSpec _ _ _ _ nc _ _ _ _) = nc
 export (.buffers)        : GpuKernelSpec p -> List SharedBuffer
 (.buffers) (MkGpuKernelSpec _ _ _ _ _ _ bs _ _) = SM.values bs
 export scratchAt         : GpuKernelSpec p -> UOpId -> Either String SharedBuffer
@@ -681,6 +679,28 @@ export (.staticAdmitted) : (spec : GpuKernelSpec p) -> StaticAdmitted p spec.sta
 (.staticAdmitted) (MkGpuKernelSpec _ _ _ _ _ _ _ _ adm) = adm
 export (.sharedMemBytes) : GpuKernelSpec p -> Nat
 (.sharedMemBytes) (MkGpuKernelSpec _ _ _ _ _ _ _ b _) = b.staticSharedBytes + b.dynamicSharedBytes
+
+-- This union is a requirement on the caller. It cannot authorize a
+-- transformation on another fold. Each fold keeps its own law and seed.
+combineRights : FpContract -> FpContract -> FpContract
+combineRights a b =
+  MkFpContract (a.allowFma || b.allowFma) (a.allowReassoc || b.allowReassoc)
+               (a.allowScaleFactor || b.allowScaleFactor) (a.allowApproxMath || b.allowApproxMath)
+               (a.allowAccWiden || b.allowAccWiden)
+
+requirements : (FpContract, Bool) -> UOpNode -> (FpContract, Bool)
+requirements state@(law, warp) node = case node.instr of
+  InstReduce _ fp _ => (combineRights law fp, warp)
+  InstAlu AluFma => ({allowFma := True} law, warp)
+  InstSync ArriveWarp => (law, True)
+  InstShuffle _ => (law, True)
+  _ => state
+
+export
+requireArithmetic : FpContract -> GpuKernelSpec p -> Either String FpContract
+requireArithmetic grant (MkGpuKernelSpec _ _ _ _ law _ _ _ _) =
+  if combineRights grant law == grant then Right law
+  else Left ("GPU arithmetic requires " ++ show law ++ ", granted " ++ show grant)
 
 public export
 sanitizeKernelName : String -> String
@@ -1486,7 +1506,7 @@ planGpuKernel p req kernel = do
   when (ig.hasImplicitOut && any isOutputParam ps) (Left (PlanStorageError "cannot mix implicit return output with writable buffer parameters"))
   let width = min lim.group.maxThreadsPerGroup (8 * lim.group.subgroupWidth)
       dests = SM.values written
-  (lm, domains, numeric) <- case req of
+  (lm, domains) <- case req of
     ReqElement => do
       -- Mandatory specialized forms cannot silently downgrade to ReqElement.
       case kernelForm kernel of
@@ -1495,21 +1515,17 @@ planGpuKernel p req kernel = do
           (_, FormOnlineVocabStage1 {}) => Left (PlanUnsupported "online vocab stage-1 requires matrix realization, not ReqElement")
           _                            => Right ()
         _ => Right ()
-      (pick, doms) <- elementLaunch {p} fg ig dests width
-      let nc = case kernelForm kernel of
-            ProductForm vc seed _ => numericContractOf vc seed
-            _ => strictNumericContract EncF32 fg.retTy SeedAnyExact
-      Right (pick, doms, nc)
+      elementLaunch {p} fg ig dests width
     ReqWarpReduce => do
       when (not (all (null . (.decls)) fg.regions)) (Left (PlanUnsupported "warp reduction requires straight-line regions"))
       pick <- matchWarpLaunch p fg ig width
       let Just doms = cooperativeDomains fg dests pick | Nothing => Left (PlanStorageError "cannot determine warp reduction output domain")
-      Right (pick, doms, strictNumericContract EncF32 fg.retTy SeedAnyExact)
+      Right (pick, doms)
     ReqGroupReduce {isMetal} => do
       when (not (all (null . (.decls)) fg.regions)) (Left (PlanUnsupported "group reduction requires straight-line regions"))
       pick <- matchMetalGroup p {isMetal} fg ig width
       let Just doms = cooperativeDomains fg dests pick | Nothing => Left (PlanStorageError "cannot determine group reduction output domain")
-      Right (pick, doms, strictNumericContract EncF32 fg.retTy SeedAnyExact)
+      Right (pick, doms)
     ReqMatrixFixed sched => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed sched))
     ReqMatrixWinner sku src comp tool w => planMatrix ig $ \vc, seed =>
       let key = buildMeasuredKey p sku fg vc seed src comp tool
@@ -1517,7 +1533,7 @@ planGpuKernel p req kernel = do
     ReqMatrixAuto => planMatrix ig (\vc, seed => either (Left . PlanLegalityError) Right (checkContractionSchedule p vc seed (defaultGpuSchedule p vc)))
   let (bx, by, bz) = launchBlockDims lm
       threads = bx * by * bz
-      hasWarpOp = any (\n => n.op == OpShuffle || n.instr == InstSync ArriveWarp) fg.nodes
+      (rights, hasWarpOp) = foldl requirements (fpContractStrict, False) fg.nodes
   scratch <- traverse (allocScratch ig threads) (filter (\n => n.op == OpAlloc) fg.nodes)
   let bs = SM.fromList (map (\b => (b.node, b)) scratch)
   storage <- case kernelForm kernel of
@@ -1538,7 +1554,7 @@ planGpuKernel p req kernel = do
       bufSlots = length ps + (if ig.hasImplicitOut then 1 else 0)
       bill     = MkStaticBill localB bx by bz (hasWarpOp || isMmaTile lm) stSh dynShared tmemCols 0 1 bufSlots Nothing
   Right adm <- pure (admitStaticBill p bill) | Left err => Left (PlanLegalityError err)
-  Right (MkGpuKernelSpec fg ig ps lm numeric storage bs bill adm)
+  Right (MkGpuKernelSpec fg ig ps lm rights storage bs bill adm)
   where
     isMmaTile : LaunchMapping p -> Bool
     isMmaTile (MapTiledMma _) = True
@@ -1546,13 +1562,13 @@ planGpuKernel p req kernel = do
 
     planMatrix : IndexedGraph ->
                   ((vc : ContractionDesc) -> Bits32 -> Either PlanFailure (ValidContractionSchedule p vc)) ->
-                  Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain), NumericContract)
+                  Either PlanFailure (LaunchMapping p, List (Nat, Ty, StorageDomain))
     planMatrix ig checkV = do
       when (not (all (null . (.decls)) kernel.graph.regions)) (Left (PlanUnsupported "matrix plan requires straight-line regions"))
       ProductForm vc seed _ <- pure (kernelForm kernel) | _ => Left (PlanUnsupported "kernel is not a verified contraction")
       vs <- checkV vc seed
       lm <- scheduleMma p ig vc vs
-      Right (lm, [], vs.numeric)
+      Right (lm, [])
 
     allocScratch : IndexedGraph -> Nat -> UOpNode -> Either PlanFailure SharedBuffer
     allocScratch ig threads n = maybe (Left (PlanStorageError "invalid scratch allocation")) Right $ do
