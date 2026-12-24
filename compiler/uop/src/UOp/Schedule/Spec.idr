@@ -1,170 +1,23 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Target resource profiles, contraction operands and arithmetic permissions.
+||| Exact GPU/CPU profile identity, separated hardware resource ceilings,
+||| 9-dimension numeric contracts, and contraction schedule descriptors.
 module UOp.Schedule.Spec
 
 import Data.Bits
 import Data.List
 import Data.Maybe
 import Data.Nat
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import public UOp.Op
-import UOp.TargetProofs
+import public UOp.TargetProofs
 import UOp.Types
 
 %default total
 
-||| A tree can be padded by an identity or by a proved repeatable seed.
-||| Number-preferred extrema can change an all-NaN lane when combined
-||| with infinity. The same infinity in the original seed makes that
-||| contribution mandatory, and every partial then contains a number.
-public export
-data FoldPadding = ByIdentity FoldIdentity | BySeed
-
-export
-foldPadding : Reduction -> Maybe Bits64 -> Maybe FoldPadding
-foldPadding red bits = case mergeIdentity red.permission of
-  Just pad => Just (ByIdentity pad)
-  Nothing =>
-    if mayReassociate red.permission && red.accTy == TF32
-      then case (red.combiner, bits) of
-        (AcMin, Just b) => if b == f64PosInfBits then Just BySeed else Nothing
-        (AcMax, Just b) => if b == f64NegInfBits then Just BySeed else Nothing
-        _ => Nothing
-      else Nothing
-
-||| Cost models shared by targets in the same family.
-public export
-data HwId = HwAppleM6 | HwAmdZen3 | HwMetalM6 | HwPtxSm86 | HwMetalM2Max
-
-public export
-allHwIds : List HwId
-allHwIds = [HwMetalM6, HwPtxSm86, HwAppleM6, HwAmdZen3, HwMetalM2Max]
-
-public export
-Eq HwId where
-  HwAppleM6    == HwAppleM6    = True
-  HwAmdZen3    == HwAmdZen3    = True
-  HwMetalM6    == HwMetalM6    = True
-  HwPtxSm86    == HwPtxSm86    = True
-  HwMetalM2Max == HwMetalM2Max = True
-  _            == _            = False
-
-public export
-Show HwId where
-  show HwAppleM6    = "apple-m6"
-  show HwAmdZen3    = "amd-zen3"
-  show HwMetalM6    = "metal-m6"
-  show HwPtxSm86    = "ptx-sm86"
-  show HwMetalM2Max = "metal-m2-max"
-
-public export
-hwConcreteTarget : HwId -> ConcreteTarget
-hwConcreteTarget HwAppleM6    = TgtMac MacM6
-hwConcreteTarget HwAmdZen3    = TgtX86 Zen3
-hwConcreteTarget HwMetalM6    = TgtMetal MetalM6
-hwConcreteTarget HwPtxSm86    = TgtPtx PtxSm86
-hwConcreteTarget HwMetalM2Max = TgtMetal MetalM2
-
-public export
-hwTargetOf : HwId -> HwTarget
-hwTargetOf = targetHardware . hwConcreteTarget
-
-public export
-isGpuBackend : BackendKind -> Bool
-isGpuBackend BackendMetal  = True
-isGpuBackend BackendPTX    = True
-isGpuBackend BackendCpu    = False
-isGpuBackend BackendWasm64 = False
-isGpuBackend BackendTPU    = False
-
-||| Explicit hardware resource ceilings for NVIDIA Ampere `sm_86`
-||| (Compute Capability 8.6 / RTX 3090, per NVIDIA Ampere Tuning Guide).
-public export
-record Sm86Limits where
-  constructor MkSm86Limits
-  archName              : String
-  ptxVersion            : String
-  warpSize              : Nat
-  maxGridX              : Nat
-  maxGridYZ             : Nat
-  maxBlockXY            : Nat
-  maxBlockZ             : Nat
-  maxThreadsPerBlock    : Nat
-  maxThreadsPerSm       : Nat
-  maxWarpsPerSm         : Nat
-  regsPerSm             : Nat
-  maxRegsPerThread      : Nat
-  maxStaticSharedBytes  : Nat
-  sharedAlignBytes      : Nat
-
-public export
-sm86Limits : Sm86Limits
-sm86Limits = MkSm86Limits
-  (targetCpuFlag (TgtPtx PtxSm86))
-  "8.0"
-  (ptxCaps PtxSm86).warpWidth
-  2147483647  -- max grid.x (2^31 - 1)
-  65535       -- max grid.y / grid.z
-  1024        -- max block.x / block.y
-  64          -- max block.z
-  1024        -- max threads per block
-  1536        -- max resident threads per SM on GA102 sm_86
-  48          -- max resident warps per SM (48 * 32 = 1536)
-  65536       -- 32-bit registers per SM
-  255         -- max 32-bit registers per thread
-  49152       -- 48 KiB static `.shared` limit without dynamic opt-in
-  16          -- 16-byte shared-memory alignment (vec4 / cp.async.cg)
-
-||| Erased compile-time consistency proof over `sm86Limits` (zero runtime cost).
-public export
-0 sm86LimitsConsistent :
-  ( UOp.Schedule.Spec.sm86Limits.maxWarpsPerSm * UOp.Schedule.Spec.sm86Limits.warpSize
-      = UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm
-  , (UOp.Schedule.Spec.sm86Limits.maxThreadsPerBlock <= UOp.Schedule.Spec.sm86Limits.maxThreadsPerSm) = True
-  , (UOp.Schedule.Spec.sm86Limits.maxRegsPerThread * UOp.Schedule.Spec.sm86Limits.warpSize
-      <= UOp.Schedule.Spec.sm86Limits.regsPerSm) = True
-  )
-sm86LimitsConsistent = (Refl, Refl, Refl)
-
-||| The concrete target determines shared memory, warp width, MMA geometry,
-||| vector width and async-copy capability. The model supplies cost estimates.
-public export
-record HwProfile where
-  constructor MkHwProfile
-  hwId                 : HwId
-  target               : HwTarget
-  peakFp32Gflops       : Nat
-  peakFp16Gflops       : Nat
-  memBandwidthGBs      : Nat
-  maxSharedBytes       : Nat
-  maxThreadsPerGroup   : Nat
-  warpWidth            : Nat
-  maxRegsPerThread     : Nat
-  sharedBanks          : Nat
-  sharedBankWidthBytes : Nat
-  smCount              : Nat
-  maxWarpsPerSm        : Nat
-  l2CacheBytes         : Nat
-  launchOverheadNs     : Nat
-  supportsCpAsync      : Bool
-  supportsTensorCore   : Bool
-  simdWidthBytes       : Nat
-  mmaM                 : Nat
-  mmaN                 : Nat
-  mmaK                 : Nat
-  isGpu                : Bool
-
-public export
-Eq HwProfile where
-  a == b = a.hwId == b.hwId && hwTargetId a.target == hwTargetId b.target
-
-public export
-Show HwProfile where
-  show p = targetName (hwTargetId p.target)
-
--- Fast O(1) total integer-backed Nat division/modulo (avoids unary O(n) subtraction)
+-- Fast O(1) total integer-backed Nat division/modulo.
 
 public export
 natDiv : Nat -> Nat -> Nat
@@ -180,78 +33,6 @@ public export
 natCeilDiv : Nat -> Nat -> Nat
 natCeilDiv _ Z = 0
 natCeilDiv a b = natDiv (a + minus b 1) b
-
-public export
-mkProfile : ConcreteTarget -> HwTarget -> HwId -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> HwProfile
-mkProfile tid t hid fp32 fp16 bw maxTh maxRegs banks sms warpsSm l2Bytes launchNs =
-  let c     = targetCaps tid
-      mma   = case c of
-                CapsCpu cc   => cc.mma
-                CapsMetal gc => gc.mma
-                CapsPtx gc   => gc.mma
-                _            => Nothing
-      hasTc = isJust mma
-      (mm, mn, mk) = case mma of
-                       Just g  => (g.m, g.n, g.k)
-                       Nothing => (0, 0, 0)
-      vecBits = case c of
-                  CapsCpu cc   => cc.vectorBits
-                  CapsWasm64   => 128
-                  CapsMetal gc => gc.vectorBits
-                  CapsPtx gc   => gc.vectorBits
-                  CapsTpu tc   => tc.vregSublanes * tc.vregLanes * 32
-      simdB = natDiv vecBits 8
-      rawShared = case c of
-                    CapsMetal gc => gc.sharedMemBytes
-                    CapsPtx gc   => gc.sharedMemBytes
-                    _            => 0
-      -- PTX emits static declarations only. The per-SM capacity is
-      -- available for occupancy estimates, never as a block budget.
-      shared = if hid == HwPtxSm86 then min rawShared sm86Limits.maxStaticSharedBytes
-               else rawShared
-      warp   = case c of
-                 CapsMetal gc => gc.warpWidth
-                 CapsPtx gc   => gc.warpWidth
-                 _            => 1
-      asyncC = case c of
-                 CapsMetal gc => gc.hasAsyncCopy
-                 CapsPtx gc   => gc.hasAsyncCopy
-                 CapsTpu _    => True
-                 _            => False
-  in MkHwProfile
-       hid t fp32 fp16 bw
-       shared maxTh warp maxRegs banks 4
-       sms warpsSm l2Bytes launchNs
-       asyncC hasTc simdB
-       mm mn mk (isGpuBackend (targetBackend tid))
-
-public export
-profileFor : ConcreteTarget -> HwTarget -> HwId -> HwProfile
-profileFor tid t HwAppleM6    = mkProfile tid t HwAppleM6    2400  9600  400 1    32  1  12 1  25165824 200
-profileFor tid t HwAmdZen3    = mkProfile tid t HwAmdZen3    640   640   64  1    16  1  8  1  33554432 250
-profileFor tid t HwMetalM6    = mkProfile tid t HwMetalM6    16000 32000 400 1024 128 32 40 32 25165824 3500
-profileFor tid t HwPtxSm86    = mkProfile tid t HwPtxSm86 35580 71000 936
-                                  sm86Limits.maxThreadsPerBlock sm86Limits.maxRegsPerThread
-                                  32 82 sm86Limits.maxWarpsPerSm 6291456 6000
-profileFor tid t HwMetalM2Max = mkProfile tid t HwMetalM2Max 13600 13600 400 1024 128 32 38 32 25165824 3500
-
-public export
-hwProfileFor : HwId -> HwProfile
-hwProfileFor hid = profileFor (hwConcreteTarget hid) (hwTargetOf hid) hid
-
-||| Targets without a dedicated cost model share the backend's estimates.
-public export
-profileId : HwTarget -> HwId
-profileId t = case hwTargetId t of
-  TgtMetal MetalM2 => HwMetalM2Max
-  TgtMetal _       => HwMetalM6
-  TgtPtx _         => HwPtxSm86
-  TgtX86 _         => HwAmdZen3
-  _                => HwAppleM6
-
-public export
-hwProfileForTarget : HwTarget -> HwProfile
-hwProfileForTarget t = profileFor (hwTargetId t) t (profileId t)
 
 public export
 tyElemBytes : Ty -> Nat
@@ -271,15 +52,312 @@ tyElemBytes TF32         = 4
 tyElemBytes TF64         = 8
 tyElemBytes _            = 8
 
+||| Physical GPU core-count SKU used strictly for measured tuning provenance;
+||| never enters shader or kernel identity.
 public export
-replaceAt : Nat -> a -> List a -> List a
-replaceAt _     _ []        = []
-replaceAt Z     v (_ :: xs) = v :: xs
-replaceAt (S k) v (x :: xs) = x :: replaceAt k v xs
+data AppleM5Cores = M5Cores64 | M5Cores80
 
-||| Truthful hardware MMA accumulator precision policy derived from declared
-||| `accTy` and `FpContract`. Hardware MMA never widens `TF16` accumulation to
-||| `TF32` unless `allowAccWiden` is explicitly granted.
+public export
+Eq AppleM5Cores where
+  M5Cores64 == M5Cores64 = True
+  M5Cores80 == M5Cores80 = True
+  _         == _         = False
+
+public export
+data GpuTuningSku : GpuProfileId -> Type where
+  SkuM2Max30   : GpuTuningSku ProfMetalM2Max
+  SkuM2Max38   : GpuTuningSku ProfMetalM2Max
+  SkuM5Ultra   : AppleM5Cores -> GpuTuningSku ProfMetalM5Ultra
+  SkuPtxSm86   : GpuTuningSku ProfPtxSm86
+  SkuPtxSm100a : GpuTuningSku ProfPtxSm100a
+  SkuPtxSm120a : GpuTuningSku ProfPtxSm120a
+
+public export
+showTuningSku : GpuTuningSku p -> String
+showTuningSku SkuM2Max30              = "metal-m2-max:30c"
+showTuningSku SkuM2Max38              = "metal-m2-max:38c"
+showTuningSku (SkuM5Ultra M5Cores64)  = "metal-m5-ultra:64c"
+showTuningSku (SkuM5Ultra M5Cores80)  = "metal-m5-ultra:80c"
+showTuningSku SkuPtxSm86              = "sm_86"
+showTuningSku SkuPtxSm100a            = "sm_100a"
+showTuningSku SkuPtxSm120a            = "sm_120a"
+
+||| Active CPU compilation profiles (retains MacM6 CPU key 6 and x86 Zen3/4/5).
+public export
+data CpuProfileId
+  = CpuMac MacTier
+  | CpuIos IosTier
+  | CpuArm64 Arm64LinuxTier
+  | CpuX86 X86Tier
+
+public export
+cpuConcreteTarget : CpuProfileId -> ConcreteTarget
+cpuConcreteTarget (CpuMac t)   = TgtMac t
+cpuConcreteTarget (CpuIos t)   = TgtIos t
+cpuConcreteTarget (CpuArm64 t) = TgtArm64Linux t
+cpuConcreteTarget (CpuX86 t)   = TgtX86 t
+
+public export
+cpuTargetOf : CpuProfileId -> HwTarget
+cpuTargetOf = targetHardware . cpuConcreteTarget
+
+public export
+Eq CpuProfileId where
+  a == b = cpuConcreteTarget a == cpuConcreteTarget b
+
+public export
+Show CpuProfileId where
+  show = targetName . cpuConcreteTarget
+
+public export
+cpuSimdBytes : CpuProfileId -> Nat
+cpuSimdBytes cpu = case targetCaps (cpuConcreteTarget cpu) of
+  CapsCpu cc => natDiv cc.vectorBits 8
+  _          => 16
+
+public export
+cpuMaxRegs : CpuProfileId -> Nat
+cpuMaxRegs (CpuX86 Zen3) = 16
+cpuMaxRegs (CpuX86 _)    = 32
+cpuMaxRegs _             = 32
+
+public export
+data ProfileRefusal
+  = RefusedRetiredTarget ConcreteTarget
+  | RefusedNonGpuTarget ConcreteTarget
+  | RefusedNonCpuTarget ConcreteTarget
+  | RefusedProfileMismatch GpuProfileId ConcreteTarget
+
+public export
+Eq ProfileRefusal where
+  RefusedRetiredTarget a     == RefusedRetiredTarget b     = a == b
+  RefusedNonGpuTarget a      == RefusedNonGpuTarget b      = a == b
+  RefusedNonCpuTarget a      == RefusedNonCpuTarget b      = a == b
+  RefusedProfileMismatch p a == RefusedProfileMismatch q b = p == q && a == b
+  _                          == _                          = False
+
+public export
+Show ProfileRefusal where
+  show (RefusedRetiredTarget t)     = "retired target refused: " ++ targetName t
+  show (RefusedNonGpuTarget t)      = "non-GPU target refused by GPU planner: " ++ targetName t
+  show (RefusedNonCpuTarget t)      = "non-CPU target refused by CPU planner: " ++ targetName t
+  show (RefusedProfileMismatch p t) = "target " ++ targetName t ++ " does not match profile " ++ show p
+
+||| Admit ONLY the five active GPU wire families (16, 19, 21, 22, 23).
+||| Refuses all CPU/Wasm targets (0..14) and all retired GPU keys (15,17,18,20,24,25).
+public export
+admitGpuProfile : ConcreteTarget -> Either ProfileRefusal GpuProfileId
+admitGpuProfile t = maybe (Left (RefusedNonGpuTarget t)) Right (executionProfile t)
+
+public export
+0 admitGpuProfileRoundtrip : (p : GpuProfileId) -> admitGpuProfile (gpuFamily p) = Right p
+admitGpuProfileRoundtrip ProfMetalM2Max   = Refl
+admitGpuProfileRoundtrip ProfMetalM5Ultra = Refl
+admitGpuProfileRoundtrip ProfPtxSm86      = Refl
+admitGpuProfileRoundtrip ProfPtxSm100a    = Refl
+admitGpuProfileRoundtrip ProfPtxSm120a    = Refl
+
+public export
+verifyGpuTarget : (p : GpuProfileId) -> (t : HwTarget) ->
+                  Either ProfileRefusal (hwTargetId t = gpuFamily p)
+verifyGpuTarget p t = case decEq (hwTargetId t) (gpuFamily p) of
+  Yes eq => Right eq
+  No _   => case admitGpuProfile (hwTargetId t) of
+    Left err => Left err
+    Right _  => Left (RefusedProfileMismatch p (hwTargetId t))
+
+public export
+admitCpuProfile : ConcreteTarget -> Either ProfileRefusal CpuProfileId
+admitCpuProfile (TgtMac t)        = Right (CpuMac t)
+admitCpuProfile (TgtIos t)        = Right (CpuIos t)
+admitCpuProfile (TgtArm64Linux t) = Right (CpuArm64 t)
+admitCpuProfile (TgtX86 t)        = Right (CpuX86 t)
+admitCpuProfile t                 = Left (RefusedNonCpuTarget t)
+
+-- Authoritative hardware limits separating per-thread, per-group, per-SM,
+-- static vs opt-in dynamic shared storage, and SM100a TMEM.
+
+||| A post-compile or driver-queried hardware fact. Modeled estimates cannot
+||| inhabit `Known` and cannot satisfy a launch clearance obligation.
+public export
+data CompileFact a = Known a | UnknownPostCompile
+
+public export
+Eq a => Eq (CompileFact a) where
+  Known a            == Known b            = a == b
+  UnknownPostCompile == UnknownPostCompile = True
+  _                  == _                  = False
+
+public export
+Show a => Show (CompileFact a) where
+  show (Known x)          = "known(" ++ show x ++ ")"
+  show UnknownPostCompile = "unknown_post_compile"
+
+public export
+record GridLimits where
+  constructor MkGridLimits
+  maxGridX, maxGridY, maxGridZ : Nat
+  maxGlobalCoord32             : Maybe Nat
+
+public export
+record GroupLimits where
+  constructor MkGroupLimits
+  maxBlockX, maxBlockY, maxBlockZ : Nat
+  maxThreadsPerGroup              : Nat
+  subgroupWidth                   : Nat
+  maxLocalBytesPerThread          : Nat
+  maxBufferSlots                  : Nat
+  maxNamedBarriers                : Nat
+  maxClusterBlocks                : Nat
+  allowsCrossBlockSpin            : Bool
+
+public export
+data SharedLimits
+  = ||| perSm, maxBlockOptIn, maxStatic, align, tmaAlign (bytes)
+    PtxSharedLim Nat Nat Nat Nat Nat
+  | ||| maxThreadgroup, align (bytes)
+    MetalTgLim Nat Nat
+
+public export
+record SmLimits where
+  constructor MkSmLimits
+  maxThreadsPerSm : Nat
+  maxWarpsPerSm   : Nat
+  regsPerSm       : Nat
+  maxRegsPerThread: Nat
+  regGranularity  : Nat
+  subPartitions   : Nat
+
+public export
+record TmemLimits where
+  constructor MkTmemLimits
+  bytesPerSm : Nat
+  maxCols    : Nat
+  minCols    : Nat
+
+public export
+record GpuLimits where
+  constructor MkGpuLimits
+  grid               : GridLimits
+  group              : GroupLimits
+  shared             : SharedLimits
+  sm                 : Maybe SmLimits
+  tmem               : Maybe TmemLimits
+  supportsCpAsync    : Bool
+  supportsTma        : Bool
+  supportsNativeBf16 : Bool
+  supportsMxf4Warp   : Bool
+  supportsTcgen05    : Bool
+  supportsMetal4Coop : Bool
+  mmaM, mmaN, mmaK   : Nat
+
+public export
+maxStaticSharedOf : SharedLimits -> Nat
+maxStaticSharedOf (PtxSharedLim _ _ st _ _) = st
+maxStaticSharedOf (MetalTgLim tg _)         = tg
+
+public export
+maxBlockSharedOf : SharedLimits -> Nat
+maxBlockSharedOf (PtxSharedLim _ opt _ _ _) = opt
+maxBlockSharedOf (MetalTgLim tg _)          = tg
+
+public export
+sharedAlignOf : SharedLimits -> Nat
+sharedAlignOf (PtxSharedLim _ _ _ al _) = al
+sharedAlignOf (MetalTgLim _ al)         = al
+
+public export
+gpuLimits : GpuProfileId -> GpuLimits
+gpuLimits ProfMetalM2Max = MkGpuLimits
+  (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
+  (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
+  (MetalTgLim 32768 16)
+  Nothing Nothing
+  False False False False False False
+  8 8 8
+gpuLimits ProfMetalM5Ultra = MkGpuLimits
+  (MkGridLimits 4294967295 4294967295 4294967295 (Just 4294967295))
+  (MkGroupLimits 1024 1024 1024 1024 32 16384 31 0 1 False)
+  (MetalTgLim 32768 16)
+  Nothing Nothing
+  False False True False False True
+  8 8 8
+gpuLimits ProfPtxSm86 = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
+  (PtxSharedLim 102400 101376 49152 16 0)
+  (Just (MkSmLimits 1536 48 65536 255 8 4))
+  Nothing
+  True False True False False False
+  16 8 16
+gpuLimits ProfPtxSm100a = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 16 False)
+  (PtxSharedLim 233472 232448 49152 16 128)
+  (Just (MkSmLimits 2048 64 65536 255 8 4))
+  (Just (MkTmemLimits 262144 512 32))
+  True True True False True False
+  16 16 16
+gpuLimits ProfPtxSm120a = MkGpuLimits
+  (MkGridLimits 2147483647 65535 65535 Nothing)
+  (MkGroupLimits 1024 1024 64 1024 32 0 128 16 1 False)
+  (PtxSharedLim 131072 101376 49152 16 128)
+  (Just (MkSmLimits 1536 48 65536 255 8 4))
+  Nothing
+  True True True True False False
+  16 8 16
+
+||| Erased compile-time consistency proof across all 5 active GPU profiles.
+public export
+0 allGpuLimitsConsistent :
+  ( maxStaticSharedOf (gpuLimits ProfPtxSm86).shared = 49152
+  , maxBlockSharedOf (gpuLimits ProfPtxSm86).shared = 101376
+  , maxBlockSharedOf (gpuLimits ProfPtxSm100a).shared = 232448
+  , maxBlockSharedOf (gpuLimits ProfPtxSm120a).shared = 101376
+  , maxStaticSharedOf (gpuLimits ProfMetalM2Max).shared = 32768
+  , isJust (gpuLimits ProfPtxSm100a).tmem = True
+  , isJust (gpuLimits ProfPtxSm120a).tmem = False
+  , isJust (gpuLimits ProfPtxSm86).tmem = False
+  , (gpuLimits ProfMetalM2Max).group.allowsCrossBlockSpin = False
+  , (gpuLimits ProfMetalM5Ultra).group.allowsCrossBlockSpin = False
+  )
+allGpuLimitsConsistent = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+-- Reduction padding and closed 9-dimension numeric contract.
+
+||| A tree can be padded by an identity or by a proved repeatable seed.
+public export
+data FoldPadding = ByIdentity FoldIdentity | BySeed
+
+
+export
+foldPadding : Reduction -> Maybe Bits64 -> Maybe FoldPadding
+foldPadding red bits = case mergeIdentity red.permission of
+  Just pad => Just (ByIdentity pad)
+  Nothing =>
+    if mayReassociate red.permission && red.accTy == TF32
+      then case (red.combiner, bits) of
+        (AcMin, Just b) => if b == f64PosInfBits then Just BySeed else Nothing
+        (AcMax, Just b) => if b == f64NegInfBits then Just BySeed else Nothing
+        _ => Nothing
+      else Nothing
+
+public export
+data DimBound = DimExact Nat | DimParam Nat | DimUnknown
+
+public export
+Eq DimBound where
+  DimExact a == DimExact b = a == b
+  DimParam a == DimParam b = a == b
+  DimUnknown == DimUnknown = True
+  _          == _          = False
+
+public export
+Show DimBound where
+  show (DimExact n) = show n
+  show (DimParam s) = "p" ++ show s
+  show DimUnknown   = "unknown"
+
 public export
 data MmaAccumPolicy = AccExactF32 | AccExactF16 | AccWidenedF16ToF32
 
@@ -302,16 +380,8 @@ resolveMmaAccumPolicy TF32 _ = Just AccExactF32
 resolveMmaAccumPolicy TF16 c = Just (if c.allowAccWiden then AccWidenedF16ToF32 else AccExactF16)
 resolveMmaAccumPolicy _    _ = Nothing
 
-||| Explicit MMA input rounding contract for hardware matrix tiles.
-||| - `InputExact`: preserves exact input precision (`F32`, `F16`, or exact
-|||   `BF16 -> F32` widen).
-||| - `InputViaF16`: selected ONLY when the UOp graph explicitly casts
-|||   `TBF16 -> TF32 -> TF16 -> TF32` inside the reduction (never silently
-|||   aliases BF16 to FP16).
 public export
-data MmaInputRounding
-  = InputExact
-  | InputViaF16
+data MmaInputRounding = InputExact | InputViaF16
 
 public export
 Eq MmaInputRounding where
@@ -324,15 +394,144 @@ Show MmaInputRounding where
   show InputExact  = "InputExact"
   show InputViaF16 = "InputViaF16"
 
-||| Closed physical storage layout of a verified contraction's RHS matrix.
-||| - `RhsStrided False ldB`: row-major `B[k * ldB + j]`.
-||| - `RhsStrided True  ldB`: transposed `B[j * ldB + k]`.
-||| - `RhsBlockedN bn`: tile-blocked `B_blk[(j / bn) * (K * bn) + k * bn + (j % bn)]`
-|||   with `bn` in `{32, 64, 128}`.
 public export
-data RhsStorage pitch
-  = RhsStrided Bool pitch
-  | RhsBlockedN Nat
+data SeedLaw = SeedPosZero | SeedNegZero | SeedConstF32 Bits32 | SeedAnyExact
+
+public export
+Eq SeedLaw where
+  SeedPosZero     == SeedPosZero     = True
+  SeedNegZero     == SeedNegZero     = True
+  SeedConstF32 a  == SeedConstF32 b  = a == b
+  SeedAnyExact    == SeedAnyExact    = True
+  _               == _               = False
+
+public export
+data QuantEncoding = QuantFp8E4M3 | QuantFp8E5M2 | QuantMxf4E2M1
+
+public export
+Eq QuantEncoding where
+  QuantFp8E4M3  == QuantFp8E4M3  = True
+  QuantFp8E5M2  == QuantFp8E5M2  = True
+  QuantMxf4E2M1 == QuantMxf4E2M1 = True
+  _             == _             = False
+
+public export
+data InputEncoding
+  = EncF32 | EncF16 | EncBf16Exact | EncBf16ViaF16 | EncF64
+  | EncInt Width Signedness | EncQuant QuantEncoding
+
+public export
+Eq InputEncoding where
+  EncF32        == EncF32        = True
+  EncF16        == EncF16        = True
+  EncBf16Exact  == EncBf16Exact  = True
+  EncBf16ViaF16 == EncBf16ViaF16 = True
+  EncF64        == EncF64        = True
+  EncInt w1 s1  == EncInt w2 s2  = w1 == w2 && s1 == s2
+  EncQuant a    == EncQuant b    = a == b
+  _             == _             = False
+
+public export
+data ContractionLaw = NoFma | FmaPermitted | FmaRequired
+
+public export
+Eq ContractionLaw where
+  NoFma        == NoFma        = True
+  FmaPermitted == FmaPermitted = True
+  FmaRequired  == FmaRequired  = True
+  _            == _            = False
+
+public export
+data AccumLaw = AccExact Ty | AccWidenF16ToF32
+
+public export
+Eq AccumLaw where
+  AccExact a       == AccExact b       = a == b
+  AccWidenF16ToF32 == AccWidenF16ToF32 = True
+  _                == _                = False
+
+public export
+data NarrowingLaw = NarrowNone | NarrowRneTo Ty
+
+public export
+Eq NarrowingLaw where
+  NarrowNone    == NarrowNone    = True
+  NarrowRneTo a == NarrowRneTo b = a == b
+  _             == _             = False
+
+public export
+data SubnormalLaw = PreserveSubnormals | SubnormalsUnspecified
+
+public export
+Eq SubnormalLaw where
+  PreserveSubnormals    == PreserveSubnormals    = True
+  SubnormalsUnspecified == SubnormalsUnspecified = True
+  _                     == _                     = False
+
+public export
+data OrderLaw = OrderStrict | OrderNonEmptyTree | OrderPaddedTree | OrderSplitK Bool
+
+public export
+Eq OrderLaw where
+  OrderStrict       == OrderStrict       = True
+  OrderNonEmptyTree == OrderNonEmptyTree = True
+  OrderPaddedTree   == OrderPaddedTree   = True
+  OrderSplitK a     == OrderSplitK b     = a == b
+  _                 == _                 = False
+
+public export
+data PaddingLaw = NoPadding | PadIdentity | PadRepeatableSeed
+
+public export
+Eq PaddingLaw where
+  NoPadding         == NoPadding         = True
+  PadIdentity       == PadIdentity       = True
+  PadRepeatableSeed == PadRepeatableSeed = True
+  _                 == _                 = False
+
+public export
+data SpecialsLaw = StrictIeee | NumberPreferred | RelaxedMmaSpecials
+
+public export
+Eq SpecialsLaw where
+  StrictIeee         == StrictIeee         = True
+  NumberPreferred    == NumberPreferred    = True
+  RelaxedMmaSpecials == RelaxedMmaSpecials = True
+  _                  == _                  = False
+
+||| Closed 9-dimension numeric contract binding every observable float/int law.
+||| Replaces any single "relax" bit with explicit independent dimensions.
+public export
+record NumericContract where
+  constructor MkNumericContract
+  seed        : SeedLaw
+  inputEnc    : InputEncoding
+  contraction : ContractionLaw
+  accum       : AccumLaw
+  narrowing   : NarrowingLaw
+  subnormals  : SubnormalLaw
+  order       : OrderLaw
+  padding     : PaddingLaw
+  specials    : SpecialsLaw
+
+public export
+Eq NumericContract where
+  a == b = a.seed == b.seed && a.inputEnc == b.inputEnc
+        && a.contraction == b.contraction && a.accum == b.accum
+        && a.narrowing == b.narrowing && a.subnormals == b.subnormals
+        && a.order == b.order && a.padding == b.padding
+        && a.specials == b.specials
+
+public export
+strictNumericContract : InputEncoding -> Ty -> SeedLaw -> NumericContract
+strictNumericContract enc acc sd =
+  MkNumericContract sd enc NoFma (AccExact acc) NarrowNone
+    PreserveSubnormals OrderStrict NoPadding StrictIeee
+
+-- Contraction descriptors and physical storage layouts.
+
+public export
+data RhsStorage pitch = RhsStrided Bool pitch | RhsBlockedN Nat
 
 public export
 Eq pitch => Eq (RhsStorage pitch) where
@@ -346,24 +545,20 @@ Show pitch => Show (RhsStorage pitch) where
   show (RhsStrided True  ldB) = "strided-t(ld=" ++ show ldB ++ ")"
   show (RhsBlockedN bn)       = "blocked-n(bn=" ++ show bn ++ ")"
 
-||| Masking a logit after the dot leaves its operand reads eager. Only
-||| clipping the address itself limits those reads to logical columns.
 public export
 data ColumnRead = LogicalColumns | WholeChunks
 
 public export
 Eq ColumnRead where
   LogicalColumns == LogicalColumns = True
-  WholeChunks == WholeChunks = True
-  _ == _ = False
+  WholeChunks    == WholeChunks    = True
+  _              == _              = False
 
 public export
 Show ColumnRead where
   show LogicalColumns = "logical"
-  show WholeChunks = "chunks"
+  show WholeChunks    = "chunks"
 
-||| Closed structural form of a graph-verified contraction.
-||| Every variant carries only the facts meaningful to that form.
 public export
 data ContractionForm : Type where
   FormDenseSingle : ContractionForm
@@ -375,47 +570,72 @@ data ContractionForm : Type where
 
 public export
 Eq ContractionForm where
-  FormDenseSingle       == FormDenseSingle       = True
+  FormDenseSingle    == FormDenseSingle    = True
   FormGateUpGeGlu n1 == FormGateUpGeGlu n2 = n1 == n2
   FormOnlineVocabStage1 c1 w1 t1 s1 r1 m1 ps1 pw1 pa1 f1 == FormOnlineVocabStage1 c2 w2 t2 s2 r2 m2 ps2 pw2 pa2 f2 =
     c1 == c2 && w1 == w2 && t1 == t2 && s1 == s2 && r1 == r2 && m1 == m2 && ps1 == ps2 && pw1 == pw2 && pa1 == pa2 && f1 == f2
-  _                     == _                     = False
+  _ == _ = False
 
 public export
 Show ContractionForm where
-  show FormDenseSingle        = "dense-single"
-  show (FormGateUpGeGlu n) =
-    "gateup-geglu(upOff=v" ++ show n ++ ")"
-  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg chunkContract) =
+  show FormDenseSingle     = "dense-single"
+  show (FormGateUpGeGlu n) = "gateup-geglu(upOff=v" ++ show n ++ ")"
+  show (FormOnlineVocabStage1 nc cc invT sc rhs msk pSum pW pArg ccFpc) =
     "online-vocab-stage1(chunks=v" ++ show nc ++ ",chunkCols=v" ++ show cc
-    ++ ",invT=p" ++ show invT
-    ++ ",softcap=p" ++ show sc
-    ++ ",rhs=" ++ show rhs
-    ++ maybe "" (\(m, read) => ",mask=p" ++ show m ++ "/" ++ show read) msk
-    ++ ",sum=p" ++ show pSum
-    ++ ",w=p" ++ show pW
-    ++ ",argmax=p" ++ show pArg
-    ++ ",chunkContract=" ++ show chunkContract ++ ")"
+    ++ ",invT=p" ++ show invT ++ ",softcap=p" ++ show sc ++ ",rhs=" ++ show rhs
+    ++ maybe "" (\(m, r) => ",mask=p" ++ show m ++ "/" ++ show r) msk
+    ++ ",sum=p" ++ show pSum ++ ",w=p" ++ show pW ++ ",argmax=p" ++ show pArg
+    ++ ",chunkContract=" ++ show ccFpc ++ ")"
 
-||| These slots, extents and pitches come from the same matched product.
-||| Both reads have the same element type and input rounding. Only the
-||| three hints used to rank schedules may stand in for dynamic extents.
+||| Graph-verified contraction descriptor carrying ONLY exact operand IDs,
+||| storage slots, types, rounding mode, form, and arithmetic contract.
+||| Speculative ranking hints (`mHint`/`nHint`/`kElemsHint`) are deleted.
 public export
 record ContractionDesc where
   constructor MkContractionDesc
   mExtent, nExtent, kExtent : UOpId
-  lhsStride, outStride : UOpId
-  rhsStorage : RhsStorage UOpId
-  rowOffSlot : Maybe Nat
-  mHint, nHint, kElemsHint : Nat
+  lhsStride, outStride      : UOpId
+  rhsStorage                : RhsStorage UOpId
+  rowOffSlot                : Maybe Nat
   lhsSlot, rhsSlot, outBufSlot : Nat
-  inputTy, outTy, accTy : Ty
-  inputRounding : MmaInputRounding
-  form : ContractionForm
-  fpContract : FpContract
+  inputTy, outTy, accTy     : Ty
+  inputRounding             : MmaInputRounding
+  form                      : ContractionForm
+  fpContract                : FpContract
 
-||| The fragment conversion selects arithmetic and register width. In
-||| particular, widening BF16 is different from rounding it through F16.
+public export
+inputEncodingOf : Ty -> MmaInputRounding -> InputEncoding
+inputEncodingOf TF32  _           = EncF32
+inputEncodingOf TF16  _           = EncF16
+inputEncodingOf TBF16 InputExact  = EncBf16Exact
+inputEncodingOf TBF16 InputViaF16 = EncBf16ViaF16
+inputEncodingOf TF64  _           = EncF64
+inputEncodingOf TF8E4M3 _         = EncQuant QuantFp8E4M3
+inputEncodingOf TF8E5M2 _         = EncQuant QuantFp8E5M2
+inputEncodingOf (TPacked4 _) _    = EncQuant QuantMxf4E2M1
+inputEncodingOf (TInt w s) _      = EncInt w s
+inputEncodingOf _ _               = EncF32
+
+public export
+seedLawOf : Bits32 -> SeedLaw
+seedLawOf 0x00000000 = SeedPosZero
+seedLawOf 0x80000000 = SeedNegZero
+seedLawOf b          = SeedConstF32 b
+
+public export
+numericContractOf : ContractionDesc -> Bits32 -> NumericContract
+numericContractOf d seedBits =
+  let c   = d.fpContract
+      enc = inputEncodingOf d.inputTy d.inputRounding
+      con = if c.allowFma then FmaPermitted else NoFma
+      acc = if d.accTy == TF16 && c.allowAccWiden then AccWidenF16ToF32 else AccExact d.accTy
+      nar = if d.outTy == d.accTy then NarrowNone else NarrowRneTo d.outTy
+      sub = if fpContractAllowsMma c then SubnormalsUnspecified else PreserveSubnormals
+      ord = if c.allowReassoc then OrderPaddedTree else OrderStrict
+      pad = if c.allowReassoc then PadIdentity else NoPadding
+      spc = if fpContractAllowsMma c then RelaxedMmaSpecials else StrictIeee
+  in MkNumericContract (seedLawOf seedBits) enc con acc nar sub ord pad spc
+
 public export
 data MmaInputFmt = FmtF32 | FmtF16 | FmtBf16Widen | FmtBf16ViaF16 | FmtBf16Native
 
@@ -437,67 +657,76 @@ Show MmaInputFmt where
   show FmtBf16Native = "bf16_native"
 
 public export
-mmaFragment : HwId -> ContractionDesc -> Maybe MmaInputFmt
-mmaFragment hw d = case (hw, d.inputRounding, d.inputTy) of
-  (HwAppleM6, _, _) => Nothing
-  (HwAmdZen3, _, _) => Nothing
-  (_, InputExact, TF16) => Just FmtF16
-  (HwPtxSm86, InputExact, TBF16) => Just FmtBf16Native
-  (HwPtxSm86, _, _) => Nothing
-  (_, InputExact, TF32) => Just FmtF32
-  (HwMetalM6, InputExact, TBF16) => Just FmtBf16Native
-  (HwMetalM2Max, InputExact, TBF16) => Just FmtBf16Widen
-  (HwMetalM2Max, InputViaF16, TBF16) => Just FmtBf16ViaF16
-  _ => Nothing
+mmaFragment : GpuProfileId -> ContractionDesc -> Maybe MmaInputFmt
+mmaFragment p d = case (p, d.inputRounding, d.inputTy) of
+  (_, InputExact, TF16)                 => Just FmtF16
+  (ProfMetalM2Max, InputExact, TF32)    => Just FmtF32
+  (ProfMetalM2Max, InputExact, TBF16)   => Just FmtBf16Widen
+  (ProfMetalM2Max, InputViaF16, TBF16)  => Just FmtBf16ViaF16
+  (ProfMetalM5Ultra, InputExact, TF32)  => Just FmtF32
+  (ProfMetalM5Ultra, InputExact, TBF16) => Just FmtBf16Native
+  (ProfPtxSm86, InputExact, TBF16)      => Just FmtBf16Native
+  (ProfPtxSm100a, InputExact, TBF16)    => Just FmtBf16Native
+  (ProfPtxSm120a, InputExact, TBF16)    => Just FmtBf16Native
+  _                                     => Nothing
 
-||| Closed backend execution tile strategy chosen by the scheduler for a `ContractionDesc`.
 public export
 data ContractionTileKind
-  = TileScalarExact       -- 1 thread/output fallback (no SRAM staging)
-  | TileSimdgroupMma      -- Apple Silicon `simdgroup_float8x8` / `simdgroup_half8x8` cooperative MMA
-  | TileAmpereMma         -- NVIDIA `sm_86` `mma.sync.aligned.m16n8k16` cooperative MMA
-  | TileCpuRegBlock       -- CPU register tiles over independent outputs
+  = TileScalarExact
+  | TileSimdgroupMma
+  | TileMetal4Coop
+  | TileAmpereMma
+  | TileBlackwellTcgen05
+  | TileBlackwellWarpMma
+  | TileCpuRegBlock
+
+tileKindCode : ContractionTileKind -> Bits8
+tileKindCode TileScalarExact      = 0
+tileKindCode TileSimdgroupMma     = 1
+tileKindCode TileMetal4Coop       = 2
+tileKindCode TileAmpereMma        = 3
+tileKindCode TileBlackwellTcgen05 = 4
+tileKindCode TileBlackwellWarpMma = 5
+tileKindCode TileCpuRegBlock      = 6
 
 public export
 Eq ContractionTileKind where
-  TileScalarExact     == TileScalarExact     = True
-  TileSimdgroupMma    == TileSimdgroupMma    = True
-  TileAmpereMma       == TileAmpereMma       = True
-  TileCpuRegBlock     == TileCpuRegBlock     = True
-  _                   == _                   = False
+  a == b = tileKindCode a == tileKindCode b
 
 public export
 Show ContractionTileKind where
-  show TileScalarExact     = "ScalarExact"
-  show TileSimdgroupMma    = "SimdgroupMma"
-  show TileAmpereMma       = "AmpereMma"
-  show TileCpuRegBlock     = "CpuRegBlock"
+  show TileScalarExact      = "ScalarExact"
+  show TileSimdgroupMma     = "SimdgroupMma"
+  show TileMetal4Coop       = "Metal4Coop"
+  show TileAmpereMma        = "AmpereMma"
+  show TileBlackwellTcgen05 = "BlackwellTcgen05"
+  show TileBlackwellWarpMma = "BlackwellWarpMma"
+  show TileCpuRegBlock      = "CpuRegBlock"
 
 public export
 isMmaTileKind : ContractionTileKind -> Bool
-isMmaTileKind TileSimdgroupMma = True
-isMmaTileKind TileAmpereMma    = True
-isMmaTileKind _                = False
+isMmaTileKind TileScalarExact = False
+isMmaTileKind TileCpuRegBlock = False
+isMmaTileKind _               = True
 
-||| Physical loops and launch geometry for LLVM, Metal and PTX.
+||| Exact physical tile and launch geometry (zero modeled register estimates).
 public export
 record ContractionSchedule where
   constructor MkContractionSchedule
-  tileM            : Nat
-  tileN            : Nat
-  tileK            : Nat    -- logical K elements per step, one for ordered CPU loops
-  sgM              : Nat    -- simdgroup / warp grid rows
-  sgN              : Nat    -- simdgroup / warp grid cols
-  threadsX         : Nat    -- authoritative launch block dim X (fixes PTX .maxntid drift)
-  threadsY         : Nat    -- authoritative launch block dim Y
-  stageLhsSmem     : Bool
-  stageRhsSmem     : Bool
-  smemPadElems     : Nat    -- bank-conflict-free row padding (e.g. +4 floats)
-  pipelineStages   : Nat    -- 1 (Metal/exact) or 2..4 (PTX cp.async)
-  useXorSwizzle    : Bool
-  tileKind         : ContractionTileKind
-  sharedBytes      : Nat
-  regsPerThread    : Nat
+  tileM, tileN, tileK   : Nat
+  sgM, sgN              : Nat
+  threadsX, threadsY    : Nat
+  stageLhsSmem          : Bool
+  stageRhsSmem          : Bool
+  smemPadElems          : Nat
+  pipelineStages        : Nat
+  useXorSwizzle         : Bool
+  dynamicSharedOptIn    : Bool
+  tmemCols              : Nat
+  clusterBlocks         : Nat
+  splitK                : Nat
+  tileKind              : ContractionTileKind
+  sharedBytes           : Nat
 
 public export
 Eq ContractionSchedule where
@@ -506,19 +735,20 @@ Eq ContractionSchedule where
         && a.threadsX == b.threadsX && a.threadsY == b.threadsY
         && a.stageLhsSmem == b.stageLhsSmem && a.stageRhsSmem == b.stageRhsSmem
         && a.smemPadElems == b.smemPadElems && a.pipelineStages == b.pipelineStages
-        && a.useXorSwizzle == b.useXorSwizzle && a.tileKind == b.tileKind
-        && a.sharedBytes == b.sharedBytes && a.regsPerThread == b.regsPerThread
+        && a.useXorSwizzle == b.useXorSwizzle && a.dynamicSharedOptIn == b.dynamicSharedOptIn
+        && a.tmemCols == b.tmemCols && a.clusterBlocks == b.clusterBlocks
+        && a.splitK == b.splitK && a.tileKind == b.tileKind
+        && a.sharedBytes == b.sharedBytes
 
 public export
 Show ContractionSchedule where
   show s = show s.tileKind ++ "(" ++ show s.tileM ++ "x" ++ show s.tileN ++ "x" ++ show s.tileK
         ++ ", th=" ++ show s.threadsX ++ "x" ++ show s.threadsY
         ++ ", sg=" ++ show s.sgM ++ "x" ++ show s.sgN
+        ++ ", stg=" ++ show s.pipelineStages
         ++ ", smem=" ++ show s.sharedBytes ++ "B"
-        ++ ", regs=" ++ show s.regsPerThread ++ ")"
+        ++ (if s.tmemCols > 0 then ", tmem=" ++ show s.tmemCols ++ "c" else "") ++ ")"
 
-||| Explicit rejection reason when a `FnGraph` cannot be parsed as a sound contraction.
-||| Prevents silent dropping of reachable indices, scales, masks, or side outputs.
 public export
 data ContractionReject
   = RejectNoOutputStore
@@ -530,13 +760,13 @@ data ContractionReject
 
 public export
 Eq ContractionReject where
-  RejectNoOutputStore          == RejectNoOutputStore          = True
-  RejectNoContractionNest      == RejectNoContractionNest      = True
-  RejectNoReductionMul         == RejectNoReductionMul         = True
-  RejectMissingOperand a       == RejectMissingOperand b       = a == b
-  RejectUnaccountedLoad a      == RejectUnaccountedLoad b      = a == b
-  RejectUnsupportedEpilogue a  == RejectUnsupportedEpilogue b  = a == b
-  _                            == _                            = False
+  RejectNoOutputStore         == RejectNoOutputStore         = True
+  RejectNoContractionNest     == RejectNoContractionNest     = True
+  RejectNoReductionMul        == RejectNoReductionMul        = True
+  RejectMissingOperand a      == RejectMissingOperand b      = a == b
+  RejectUnaccountedLoad a     == RejectUnaccountedLoad b     = a == b
+  RejectUnsupportedEpilogue a == RejectUnsupportedEpilogue b = a == b
+  _                           == _                           = False
 
 public export
 Show ContractionReject where
@@ -548,8 +778,6 @@ Show ContractionReject where
   show (RejectUnsupportedEpilogue s) = "unsupported epilogue: " ++ s
 
 ||| Pure bit-exact IEEE-754 binary64 -> binary32 round-to-nearest-even conversion.
-||| Shared as a single source of truth by `UOp.Schedule.Search` (constant DAG
-||| verification) and `UOp.Emit.GpuCommon` (PTX/MSL codecs).
 public export
 f64BitsToF32Bits : Bits64 -> Bits32
 f64BitsToF32Bits b =
@@ -563,7 +791,7 @@ f64BitsToF32Bits b =
          else sign32 .|. 0x7FC00000 .|. cast (shiftR frac64 29)
      else if exp64 == 0 then sign32
      else
-       let exp32 : Integer = cast exp64 - 896 -- (exp64 - 1023) + 127
+       let exp32 : Integer = cast exp64 - 896
        in if exp32 >= 255 then sign32 .|. 0x7F800000
           else if exp32 <= 0 then
             if exp32 >= (-23) then

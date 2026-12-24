@@ -17,6 +17,7 @@ import UOp.Emit.GpuCommon
 import UOp.Emit.Metal.Types
 import UOp.Op
 import UOp.Schedule.Spec
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
@@ -166,9 +167,9 @@ rhsSlicesOf (KindOnlineVocabStage1 _)    = [MkRhsSlice "acc" 0]
 
 ||| Metal rendering of the admitted tile, with its argument bindings and
 ||| the pair-load alignment implied by each pitch.
-record MetalMmaPlanInfo where
+record MetalMmaPlanInfo (p : GpuProfileId) where
   constructor MkMetalMmaPlanInfo
-  contr       : CheckedContraction
+  contr       : CheckedContraction p
   pA          : KernelParam
   pB          : KernelParam
   pC          : KernelParam
@@ -198,12 +199,12 @@ parseDenseStoreMode AccF16 outFmt  _       =
 
 -- Blocked addressing advances K by the tile width. A transposed
 -- view reads by pitch and never uses adjacent column pair loads.
-rhsPitch : CheckedContraction -> Nat
+rhsPitch : CheckedContraction p -> Nat
 rhsPitch m = case m.rhsStorage of
   RhsStrided _ pitch => pitch
   RhsBlockedN width => width
 
-alignedRhs : CheckedContraction -> Bool
+alignedRhs : CheckedContraction p -> Bool
 alignedRhs m = case m.rhsStorage of
   RhsStrided True _ => False
   _ => natMod (rhsPitch m) 2 == 0 && case m.kind of
@@ -212,9 +213,8 @@ alignedRhs m = case m.rhsStorage of
 
 -- The verifier tied each operand slot to the matching read or store.
 -- Resolve the binding names in that same kernel, including all partials.
-parseMetalMmaPlan : GpuKernelSpec -> CheckedContraction -> Either String MetalMmaPlanInfo
+parseMetalMmaPlan : GpuKernelSpec p -> CheckedContraction p -> Either String (MetalMmaPlanInfo p)
 parseMetalMmaPlan spec m = do
-  let AppleMatrix = m.engine | AmpereMatrix _ => Left "Metal kernel has a PTX tile"
   let param = paramAt spec
       acc = case m.accumulation of AccExactF16 => AccF16; _ => AccF32
       paired = natMod m.outStride 2 == 0
@@ -259,14 +259,8 @@ fmtZeroLit FmtBf16Widen  = "0.0f"
 fmtZeroLit FmtBf16ViaF16 = "half(0.0h)"
 fmtZeroLit FmtBf16Native = "bfloat(0.0f)"
 
-isDirectHwFmt : MmaInputFmt -> Bool
-isDirectHwFmt FmtF32        = True
-isDirectHwFmt FmtF16        = True
-isDirectHwFmt FmtBf16Native = True
-isDirectHwFmt FmtBf16Widen  = False
-isDirectHwFmt FmtBf16ViaF16 = False
 
-matrixDims : MetalMmaPlanInfo -> String
+matrixDims : MetalMmaPlanInfo p -> String
 matrixDims plan =
   let m = plan.contr
   in "constexpr uint dim_m = " ++ show m.rows
@@ -392,61 +386,37 @@ emitFormBOnlineHelpers fma =
        , "#endif"
        ]
 
-emitTileCoords : Nat -> TileRasterOrder -> String -> String -> MetalState -> MetalState
-emitTileCoords ind RasterLinear bmE bnE =
-  emitLine ind ("const uint row_base = tgid2.y * " ++ bmE ++ ", col_base = tgid2.x * " ++ bnE ++ ";")
-emitTileCoords ind (RasterSerpentineM bandM1) bmE bnE =
-  let gS = show (S bandM1) ++ "u"
-  in emitLines ind
-       [ "const uint num_m = 1u + (dim_m - 1u) / " ++ bmE ++ ", num_n = 1u + (dim_n - 1u) / " ++ bnE ++ ";"
-       , "uint tile_m = tgid2.y, tile_n = tgid2.x;"
-       , "if (num_m > 1u && num_n > 1u) {"
-       , "  const uint grp = tgid2.y / " ++ gS ++ ", fm = grp * " ++ gS ++ ", gm = min(num_m - fm, " ++ gS ++ ");"
-       , "  const ulong ig = ulong(tgid2.y - fm) * num_n + tgid2.x;"
-       , "  tile_m = fm + uint(ig % gm); tile_n = uint(ig / gm);"
-       , "  if (grp & 1u) tile_n = (num_n - 1u) - tile_n;"
-       , "}"
-       , "const uint row_base = tile_m * " ++ bmE ++ ", col_base = tile_n * " ++ bnE ++ ";"
-       ]
 
--- 3. Metal 4.0 Cooperative Tensor (`mpp::tensor_ops::matmul2d`) Emitter
+emitTileCoords : MetalState -> MetalState
+emitTileCoords = emitLine 1 "const uint row_base = tgid2.y * uint(BM), col_base = tgid2.x * uint(BN);"
 
-metal4RhsSpec : RhsStorage Nat -> CheckedContraction -> Either String (Nat, String, String, String)
-metal4RhsSpec (RhsStrided False _) m =
-  Right (m.cols, "dextents<int32_t, 2>(int32_t(dim_n), int32_t(dim_k))", "tB.slice(int32_t(col_base), 0)", "false")
-metal4RhsSpec (RhsStrided True _) m =
-  Right (m.inner, "dextents<int32_t, 2>(int32_t(dim_k), int32_t(dim_n))", "tB.slice(0, int32_t(col_base))", "true")
-metal4RhsSpec (RhsBlockedN bn) _ =
-  Left ("Metal 4 cooperative tensor matmul2d does not support blocked-N RHS layout (bn=" ++ show bn ++ ")")
+-- MPP assumes unit innermost stride even when a different stride is encoded.
+-- The contraction witness only admits affine views with one contiguous axis.
+tensorView : String -> String -> String -> String -> String -> String
+tensorView dst ty ptr dims pitch =
+  "auto t" ++ dst ++ " = tensor<device " ++ ty ++ ", dextents<int32_t, 2>, tensor_inline>("
+    ++ ptr ++ ", dextents<int32_t, 2>(" ++ dims ++ "), array<int32_t, 2>{1, int32_t(" ++ pitch ++ ")});"
 
-emitMetal4CoopTensorMma : TileRasterOrder -> MetalMmaPlanInfo -> MetalState -> Either String MetalState
-emitMetal4CoopTensorMma raster plan st2 = do
+emitMetal4CoopTensorMma : MetalMmaPlanInfo ProfMetalM5Ultra -> MetalState -> Either String MetalState
+emitMetal4CoopTensorMma plan st2 = do
   let m  = plan.contr
       tc = m.sched
-  outFmt <- case plan.kindPlan of
-              KindDenseSingle sm => Right (denseStoreOutFmt sm)
-              _ => Left "Metal 4 cooperative tensor matmul2d only supports dense single contractions"
-  (expLdB, tBExt, sBSlice, trRight) <- metal4RhsSpec plan.contr.rhsStorage m
-  require (max m.rows (max m.cols m.inner) <= 2147483647)
-    "Metal 4 cooperative tensor extents must fit int32_t"
-  require (m.lhsStride == m.inner && (rhsPitch plan.contr) == expLdB && m.outStride == m.cols)
-    "Metal 4 cooperative tensor matmul2d requires tight row strides"
-  require (isDirectHwFmt plan.contr.inputFormat)
-    "Metal 4 cooperative tensor matmul2d requires native input buffer format (metal-m6 for bfloat)"
-  let inTy  = fmtFragTy plan.contr.inputFormat
-      outTy = outScalarTy outFmt
-      accTy = accElemTy plan.accFmt
-      st2b  = emitTileCoords 1 raster "uint(BM)" "uint(BN)"
+  let RhsStrided tr _ = m.rhsStorage | _ => Left "blocked storage cannot form a Metal tensor"
+  let inTy  = fmtFragTy m.inputFormat
+      ptr   = \nm => "const_cast<device " ++ inTy ++ "*>(" ++ nm ++ ")"
+      bDims = if tr then "int32_t(dim_k), int32_t(dim_n)" else "int32_t(dim_n), int32_t(dim_k)"
+      bBase = if tr then "0, int32_t(col_base)" else "int32_t(col_base), 0"
+      st2b  = emitTileCoords
                 (emitLines 1 ["constexpr int32_t BM = " ++ show tc.tileM ++ ", BN = " ++ show tc.tileN ++ ";", matrixDims plan] st2)
   Right $ emitLine 0 "}" $ emitLines 1
     [ "if (row_base >= dim_m || col_base >= dim_n) { return; }"
-    , "auto tA = tensor<device " ++ inTy ++ ", dextents<int32_t, 2>, tensor_inline>(const_cast<device " ++ inTy ++ "*>(" ++ plan.pA.name ++ "), dextents<int32_t, 2>(int32_t(dim_k), int32_t(dim_m)));"
-    , "auto tB = tensor<device " ++ inTy ++ ", dextents<int32_t, 2>, tensor_inline>(const_cast<device " ++ inTy ++ "*>(" ++ plan.pB.name ++ "), " ++ tBExt ++ ");"
-    , "auto tC = tensor<device " ++ outTy ++ ", dextents<int32_t, 2>, tensor_inline>(" ++ plan.pC.name ++ ", dextents<int32_t, 2>(int32_t(dim_n), int32_t(dim_m)));"
-    , "constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_length_v<int>, false, " ++ trRight ++ ", false, matmul2d_descriptor::mode::multiply);"
+    , tensorView "A" inTy (ptr plan.pA.name) "int32_t(dim_k), int32_t(dim_m)" "ld_a"
+    , tensorView "B" inTy (ptr plan.pB.name) bDims "ld_b"
+    , tensorView "C" "float" plan.pC.name "int32_t(dim_n), int32_t(dim_m)" "ld_c"
+    , "constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_length_v<int>, false, " ++ (if tr then "true" else "false") ++ ", false, matmul2d_descriptor::mode::multiply);"
     , "matmul2d<desc, execution_simdgroups<" ++ show (tc.sgM * tc.sgN) ++ ">> matmulOp;"
-    , "auto sA = tA.slice(0, int32_t(row_base)); auto sB = " ++ sBSlice ++ "; auto sC = tC.slice(int32_t(col_base), int32_t(row_base));"
-    , "auto coopC = matmulOp.get_destination_cooperative_tensor<decltype(sA), decltype(sB), " ++ accTy ++ ">();"
+    , "auto sA = tA.slice(0, int32_t(row_base)); auto sB = tB.slice(" ++ bBase ++ "); auto sC = tC.slice(int32_t(col_base), int32_t(row_base));"
+    , "auto coopC = matmulOp.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();"
     , "matmulOp.run(sA, sB, coopC); coopC.store(sC);"
     ] st2b
 
@@ -492,7 +462,7 @@ emitMacLoop ind accName =
     , "for (uint mi = 0u; mi < TM; ++mi) simdgroup_multiply_accumulate(" ++ accName ++ "[mi][ni], mA[mi], mB, " ++ accName ++ "[mi][ni]);"
     ]
 
-streamRhsLoadLines : MetalMmaPlanInfo -> RhsSlice -> List String
+streamRhsLoadLines : MetalMmaPlanInfo p -> RhsSlice -> List String
 streamRhsLoadLines plan sl =
   case plan.contr.rhsStorage of
     (RhsStrided False _) =>
@@ -526,14 +496,14 @@ streamRhsLoadLines plan sl =
                    else "gB + " ++ show (natDiv sl.sliceOff bn) ++ "ul * (ulong(dim_k) * " ++ bnUl ++ ") + k * " ++ bnUl ++ " + ni * 8u"
       in loadPairAssign plan.contr.inputFormat True "mB" ptr
 
-emitStreamRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
+emitStreamRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitStreamRhsSlice ind plan sl st0 =
   let st1 = emitLine ind "{" st0
       st2 = emitLines (S ind) (streamRhsLoadLines plan sl) st1
       st3 = emitMacLoop (S ind) sl.accName st2
   in emitLine ind "}" st3
 
-emitStreamWmmaStep : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
+emitStreamWmmaStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitStreamWmmaStep ind plan st0 =
   let matIn = fmtMatIn plan.contr.inputFormat
       st1   = emitLines ind [matIn ++ " mA[TM];", "#pragma clang loop unroll(full)", "for (uint mi = 0u; mi < TM; ++mi) {"] st0
@@ -542,7 +512,7 @@ emitStreamWmmaStep ind plan st0 =
       st4   = foldl (\s, sl => emitStreamRhsSlice (S ind) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLine ind "}" st4
 
-interiorRhsPtrLines : MetalMmaPlanInfo -> String -> List String
+interiorRhsPtrLines : MetalMmaPlanInfo p -> String -> List String
 interiorRhsPtrLines plan bBufTy =
   case plan.contr.rhsStorage of
     (RhsStrided False _) =>
@@ -563,7 +533,7 @@ interiorRhsPtrLines plan bBufTy =
            ++ " + ulong(col_base / " ++ bnU ++ ") * (ulong(dim_k) * " ++ bnUl
            ++ ") + ulong(l_row) * " ++ bnUl ++ " + sg_c + l_col;" ]
 
-emitInteriorKLoop : Nat -> MetalMmaPlanInfo -> Bool -> MetalState -> MetalState
+emitInteriorKLoop : Nat -> MetalMmaPlanInfo p -> Bool -> MetalState -> MetalState
 emitInteriorKLoop ind plan hasKRem st0 =
   let aBufTy = (mslTyInfo plan.pA.ty).name
       bBufTy = (mslTyInfo plan.pB.ty).name
@@ -578,7 +548,7 @@ emitInteriorKLoop ind plan hasKRem st0 =
        then emitLine ind "}" (emitStreamWmmaStep (S ind) plan (emitLine ind "for (; kb + 8u <= dim_k; kb += 8u) { const ulong k = kb;" st2))
        else st2
 
-boundaryRhsExprs : MetalMmaPlanInfo -> RhsSlice -> (String, String)
+boundaryRhsExprs : MetalMmaPlanInfo p -> RhsSlice -> (String, String)
 boundaryRhsExprs plan sl =
   case plan.contr.rhsStorage of
     (RhsStrided False _) =>
@@ -594,7 +564,7 @@ boundaryRhsExprs plan sl =
       ( plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "cB0[ni]" "kr" ++ "]"
       , plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "cB1[ni]" "kr" ++ "]" )
 
-emitBoundaryRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
+emitBoundaryRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitBoundaryRhsSlice ind plan sl st0 =
   let zIn      = fmtZeroLit plan.contr.inputFormat
       (e0, e1) = boundaryRhsExprs plan sl
@@ -614,7 +584,7 @@ boundaryRhsSetup (RhsStrided True _) _ _ =
 boundaryRhsSetup (RhsBlockedN _) _ _ =
   ([], "  const ulong kr = k + ulong(l_row);")
 
-emitBoundaryKLoop : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
+emitBoundaryKLoop : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitBoundaryKLoop ind plan st0 =
   let matIn                  = fmtMatIn plan.contr.inputFormat
       zIn                    = fmtZeroLit plan.contr.inputFormat
@@ -641,7 +611,7 @@ emitBoundaryKLoop ind plan st0 =
       st4 = foldl (\s, sl => emitBoundaryRhsSlice (ind + 2) plan sl s) st3 (rhsSlicesOf plan.kindPlan)
   in emitLines ind ["  }", "}"] st4
 
-kTailRhsExprs : MetalMmaPlanInfo -> RhsSlice -> (String, String)
+kTailRhsExprs : MetalMmaPlanInfo p -> RhsSlice -> (String, String)
 kTailRhsExprs plan sl =
   case plan.contr.rhsStorage of
     (RhsStrided False _) =>
@@ -658,7 +628,7 @@ kTailRhsExprs plan sl =
       ( plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "gc0" "ulong(kr)" ++ "]"
       , plan.pB.name ++ "[" ++ blockedNIdxExpr bn sl.sliceOff "gc0 + 1u" "ulong(kr)" ++ "]" )
 
-emitKTailRhsSlice : Nat -> MetalMmaPlanInfo -> RhsSlice -> MetalState -> MetalState
+emitKTailRhsSlice : Nat -> MetalMmaPlanInfo p -> RhsSlice -> MetalState -> MetalState
 emitKTailRhsSlice ind plan sl st0 =
   let inTy     = fmtFragTy plan.contr.inputFormat
       zIn      = fmtZeroLit plan.contr.inputFormat
@@ -670,7 +640,7 @@ emitKTailRhsSlice ind plan sl st0 =
       st2      = emitMacLoop (S ind) sl.accName st1
   in emitLine ind "}" st2
 
-emitKTailStep : Nat -> MetalMmaPlanInfo -> MetalState -> MetalState
+emitKTailStep : Nat -> MetalMmaPlanInfo p -> MetalState -> MetalState
 emitKTailStep ind plan st0 =
   let matIn = fmtMatIn plan.contr.inputFormat
       inTy  = fmtFragTy plan.contr.inputFormat
@@ -794,7 +764,7 @@ data SimdgroupEpilogue
 
 -- Interior and boundary pointer bases require a complete eight-lane K tile.
 -- A shorter reduction can only use the predicated scalar tail.
-emitKTraversal : Nat -> MetalMmaPlanInfo -> Bool -> MetalState -> MetalState
+emitKTraversal : Nat -> MetalMmaPlanInfo p -> Bool -> MetalState -> MetalState
 emitKTraversal ind plan fullGrid st0 =
   let m = plan.contr
       hasKRem = natMod m.inner m.sched.tileK >= 8
@@ -810,8 +780,8 @@ emitKTraversal ind plan fullGrid st0 =
                 in emitLine ind "}" (emitBoundaryKLoop (S ind) plan (emitLine ind "} else {" sB))
   in if natMod m.inner 8 == 0 then tiles else emitKTailStep ind plan tiles
 
-emitSimdgroupMma : TileRasterOrder -> MetalMmaPlanInfo -> SimdgroupEpilogue -> MetalState -> MetalState
-emitSimdgroupMma raster plan epi st1 =
+emitSimdgroupMma : MetalMmaPlanInfo p -> SimdgroupEpilogue -> MetalState -> MetalState
+emitSimdgroupMma plan epi st1 =
   let m        = plan.contr
       tc       = m.sched
       fullGrid = natMod m.rows tc.tileM == 0 && natMod m.cols tc.tileN == 0
@@ -824,7 +794,7 @@ emitSimdgroupMma raster plan epi st1 =
                , "constexpr uint TM = (BM / SGM) / 8u, TN = (BN / SGN) / 8u;"
                , "const uint sg_r = (simd_id / SGN) * (TM * 8u), sg_c = (simd_id % SGN) * (TN * 8u);"
                , "const uint l_row = ((simd_lane >> 1u) & 3u) + ((simd_lane >> 4u) << 2u), l_col = ((simd_lane & 1u) << 1u) + (((simd_lane >> 3u) & 1u) << 2u);"
-               ] (emitTileCoords 1 raster "BM" "BN" st2)
+               ] (emitTileCoords st2)
       stT = emitKTraversal 1 plan fullGrid st3a
       stE = case epi of
               DenseEpi storeMode      => emitDirectStore 1 fullGrid storeMode plan.pC.name stT
@@ -871,7 +841,7 @@ emitVocabAccPush ind fma fullGrid pMask st0 =
                   , "  if (gr < dim_m) {" ] st0
        in emitLines ind ["  }", "}"] (innerNi (ind + 2) s1)
 
-emitOnlineVocabStage1Mma : MetalMmaPlanInfo -> OnlineVocabStage1Plan -> MetalState -> MetalState
+emitOnlineVocabStage1Mma : MetalMmaPlanInfo p -> OnlineVocabStage1Plan -> MetalState -> MetalState
 emitOnlineVocabStage1Mma plan vp st1 =
   let m        = plan.contr
       tc       = m.sched
@@ -955,7 +925,7 @@ emitOnlineVocabStage1Mma plan vp st1 =
               , "}" ] stP
   in emitLine 0 "}" stR
 
-mmaContractComment : MetalMmaPlanInfo -> String
+mmaContractComment : MetalMmaPlanInfo p -> String
 mmaContractComment plan =
   "// idris-mma-contract: in=" ++ show plan.contr.inputFormat
   ++ " acc=" ++ accMatTy plan.accFmt
@@ -967,21 +937,21 @@ mmaContractComment plan =
        _ => ""
 
 export
-emitTensorMmaKernel : MetalEmitConfig -> GpuKernelSpec -> MetalState -> Either String MetalState
-emitTensorMmaKernel cfg spec st0 = do
+emitTensorMmaKernel : GpuKernelSpec p -> MetalState -> Either String MetalState
+emitTensorMmaKernel spec st0 = do
   let MapTiledMma m = spec.launch | _ => Left "Metal kernel has no selected MMA tile"
       ig = indexKernel spec
   plan <- parseMetalMmaPlan spec m
   let emitHdr : MetalState -> MetalState
       emitHdr s = emitSignature spec ig False (emitLine 0 (mmaContractComment plan) (bindRootParams spec ig s))
-  case cfg.mmaPlan of
-    PlanMetal4Coop raster =>
-      emitMetal4CoopTensorMma raster plan (emitHdr st0)
-    PlanSimdgroup _ raster =>
+  case m.engine of
+    Metal4CoopMatrix => emitMetal4CoopTensorMma plan (emitHdr st0)
+    AppleMatrix =>
       case plan.kindPlan of
         KindDenseSingle storeMode =>
-          Right (emitSimdgroupMma raster plan (DenseEpi storeMode) (emitHdr st0))
+          Right (emitSimdgroupMma plan (DenseEpi storeMode) (emitHdr st0))
         KindGateUpGeGlu _ outFmt evenOut =>
-          Right (emitSimdgroupMma raster plan (GeGluEpi outFmt evenOut) (emitHdr (emitGeGluHelper st0)))
+          Right (emitSimdgroupMma plan (GeGluEpi outFmt evenOut) (emitHdr (emitGeGluHelper st0)))
         KindOnlineVocabStage1 vocabPlan =>
           Right (emitOnlineVocabStage1Mma plan vocabPlan (emitHdr (emitFormBOnlineHelpers vocabPlan.fmaMode st0)))
+    _ => Left "Metal kernel has a PTX tile"

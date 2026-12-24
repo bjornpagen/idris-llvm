@@ -14,15 +14,14 @@ runner=${IDRIS_LLVM_RUNTIME_DIR:-$dev_prefix/runtime}/idris-ml-run
 export PATH="$toolchain/idris2/bin:$toolchain/chez/bin:$PATH"
 export IDRIS2_PREFIX="$toolchain/idris2" CHEZ="$toolchain/chez/bin/scheme"
 api=$(basename "$("$timeout_cmd" 10 idris2 --libdir)")
-devices=$(cd "$root/build/hosted/devices" && pwd -P)
-export IDRIS2_PACKAGE_PATH="$devices/host/$api:$IDRIS2_PREFIX/$api"
+export IDRIS2_PACKAGE_PATH="${IDRIS_LLVM_DEVICE_PREFIX:-$root/build/hosted/devices/host}/$api:$IDRIS2_PREFIX/$api"
 "$timeout_cmd" 180 idris2 --quiet --build-dir "$work/ttc" --output-dir "$work/bin" \
   --build "$root/workloads/resident_projection/resident_projection.ipkg"
 
 emit() {
   dir="$work/$2-$1-$3-$4-$5"
   mkdir "$dir"
-  "$timeout_cmd" 30 "$work/bin/resident_projection" "$dir" metal "$@"
+  "$timeout_cmd" 30 "$work/bin/resident_projection" "$dir" metal-m2-max "$@"
 }
 run_array() {
   "$timeout_cmd" 30 "$runner" --array "$dir/plan.json" --calls 2 "$@" >"$dir/log"
@@ -62,6 +61,13 @@ change_number operation.bindings.2.backingBytes 'why=invalid_layout'
 change_number args.0 'why=binding_conflict'
 change_number alignBytes.1 'why=invalid_alignment'
 change_number simdWidth 'why=device_unsupported'
+change_number operation.bindings.1.strides.0 'why=invalid_layout'
+plutil -replace profile -string unsupported -o "$dir/plan.json" "$dir/original"
+reject 'why=device_unsupported'
+plutil -replace profile -string metal-m5-ultra -o "$dir/plan.json" "$dir/original"
+reject 'why=device_unsupported'
+plutil -replace operation.target -string metal -o "$dir/plan.json" "$dir/original"
+reject 'why=device_unsupported'
 plutil -replace operation.arithPolicy.allowFma -bool YES -o "$dir/plan.json" "$dir/original"
 reject 'array arithmetic'
 

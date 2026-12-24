@@ -255,23 +255,29 @@ public export
 data DeviceTarget
   = TargetCpuNative
   | TargetMetalApple
+  | TargetMetalM5Ultra
   | TargetNvidiaSm86
-  | TargetTpuStableHlo
+  | TargetNvidiaSm100a
+  | TargetNvidiaSm120a
 
 public export
 Eq DeviceTarget where
   TargetCpuNative    == TargetCpuNative    = True
   TargetMetalApple   == TargetMetalApple   = True
   TargetNvidiaSm86   == TargetNvidiaSm86   = True
-  TargetTpuStableHlo == TargetTpuStableHlo = True
+  TargetMetalM5Ultra == TargetMetalM5Ultra = True
+  TargetNvidiaSm100a == TargetNvidiaSm100a = True
+  TargetNvidiaSm120a == TargetNvidiaSm120a = True
   _                  == _                  = False
 
 public export
 deviceTargetTag : DeviceTarget -> String
 deviceTargetTag TargetCpuNative    = "cpu"
-deviceTargetTag TargetMetalApple   = "metal"
+deviceTargetTag TargetMetalApple   = "metal-m2-max"
+deviceTargetTag TargetMetalM5Ultra = "metal-m5-ultra"
 deviceTargetTag TargetNvidiaSm86   = "sm_86"
-deviceTargetTag TargetTpuStableHlo = "tpu"
+deviceTargetTag TargetNvidiaSm100a = "sm_100a"
+deviceTargetTag TargetNvidiaSm120a = "sm_120a"
 
 public export
 Show DeviceTarget where
@@ -346,15 +352,17 @@ Show Refusal where
 public export
 parseDeviceTarget : String -> Either Refusal DeviceTarget
 parseDeviceTarget "cpu"   = Right TargetCpuNative
-parseDeviceTarget "metal" = Right TargetMetalApple
+parseDeviceTarget "metal-m2-max" = Right TargetMetalApple
+parseDeviceTarget "metal-m5-ultra" = Right TargetMetalM5Ultra
 parseDeviceTarget "sm_86" = Right TargetNvidiaSm86
-parseDeviceTarget "tpu"   = Right TargetTpuStableHlo
+parseDeviceTarget "sm_100a" = Right TargetNvidiaSm100a
+parseDeviceTarget "sm_120a" = Right TargetNvidiaSm120a
 parseDeviceTarget other   =
   Left (MkRefusal
     ("unknown device target '" ++ other ++ "'")
     "Array.ML.Contract.parseDeviceTarget"
     UnsupportedTarget
-    "Pass one of: cpu, metal, sm_86, tpu.")
+    "Pass one of: cpu, metal-m2-max, metal-m5-ultra, sm_86, sm_100a, sm_120a.")
 
 ------------------------------------------------------------------------------
 -- Memory placement and explicit packing policy

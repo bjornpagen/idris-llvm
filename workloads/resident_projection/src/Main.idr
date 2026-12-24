@@ -15,7 +15,7 @@ import System.File
 %default total
 
 usage : String
-usage = "resident_projection DIR cpu|metal|sm_86|tpu static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
+usage = "resident_projection DIR cpu|metal-m2-max|metal-m5-ultra|sm_86|sm_100a|sm_120a static|dynamic product|relaxed-product|half|relaxed-half|bf16|transpose|gram|sum|parallel-sum|scaled|fanout|scale|windows|segments|scatter M K N"
 
 refuse : String -> Either Refusal a
 refuse msg = Left (MkRefusal msg "resident_projection" UnsupportedShape usage)

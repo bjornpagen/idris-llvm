@@ -151,6 +151,7 @@ EOF
 
 cat >"$t1/plan.tsv" <<'EOF'
 plan	two_kernel_stream_test
+profile	metal-m2-max
 extent	N
 alloc	x	caller_input	16	16	caller
 alloc	b_static	caller_input	16	16	caller
@@ -209,6 +210,7 @@ grep -F '[batch]' "$t1/stream.log" | grep -Fq 'total_allocs=7 total_compiles=2 t
 cmp "$t1/y_expected.bin" "$t1/y_stream_q.bin"
 grep -Fq '[prepare] allocs=7 ' "$t1/stream_quiet.log"
 grep -Fq '[batch] count=8 ' "$t1/stream_quiet.log"
+grep -Fq 'total_allocs=0 total_compiles=0 total_weight_xfer=16 ' "$t1/stream_quiet.log"
 if grep -Fq '[call ' "$t1/stream_quiet.log"; then
   echo "--quiet should suppress per-call metrics" >&2
   exit 1
@@ -298,7 +300,7 @@ my $hdr = qq({"scales":{"dtype":"F32","shape":[$K],"data_offsets":[0,$nbytes]},"
 write_bin("$dir/dag_weights.safetensors", pack('Q<', length($hdr)) . $hdr . $scales_bytes . $adds_bytes);
 
 open my $pfh, '>', "$dir/plan.tsv" or die "open plan.tsv: $!";
-print {$pfh} "plan\tdag90_pool_test\n";
+print {$pfh} "plan\tdag90_pool_test\nprofile\tmetal-m2-max\n";
 print {$pfh} "alloc\tx\tcaller_input\t16\t16\tcaller\n";
 print {$pfh} "alloc\ty\tcaller_output\t16\t16\tzero\n";
 print {$pfh} "alloc\tscales\treadonly_weight\t$nbytes\t16\tsafetensors:dag_weights.safetensors#scales\n";
@@ -370,6 +372,72 @@ expect_fail() {
     exit 1
   fi
 }
+
+# No missing, duplicate, foreign or locally unsupported device may launch.
+for edit in '/^profile/d' '/^profile/p' 's/metal-m2-max/sm_86/' 's/metal-m2-max/metal-m5-ultra/'; do
+  sed "$edit" "$t1/plan.tsv" >"$t1/bad.tsv"
+  expect_fail 1 'why=device_unsupported' --plan "$t1/bad.tsv"
+done
+
+# A bad later item may neither dispatch an earlier item nor replace its destination.
+printf sentinel >"$t1/keep"
+intact() {
+  test "$(cat "$t1/keep")" = sentinel
+  if grep -Fq '[call ' "$work/fail.out"; then exit 1; fi
+}
+manifest_fail() {
+  printf 'in:x=%s\tout:y=%s\n' "$t1/in_x_0.bin" "$t1/keep" >"$t1/bad.tsv"
+  printf 'in:x=%s\t%s\n' "$2" "$3" >>"$t1/bad.tsv"
+  expect_fail 1 "$1" --plan "$t1/plan.tsv" --extent N=4 --weight "w_cli=$t1/w_cli.bin" \
+    --input "b_static=$t1/b_static.bin" --batch-manifest "$t1/bad.tsv"
+  intact
+}
+manifest_fail '16-byte payload' "$t1/x_stream.bin" 'ext:N=4'
+manifest_fail 'duplicate output' "$t1/in_x_0.bin" "out:y2=$t1/./keep"
+manifest_fail 'empty dispatch' "$t1/in_x_0.bin" 'ext:N=0'
+expect_fail 1 'duplicate --output' --plan "$t1/plan.tsv" --output "y=$t1/keep" --output "y=$t1/other"
+expect_fail 1 'duplicate --output' --plan "$t1/plan.tsv" --output "y=$t1/keep" --output "y2=$t1/./keep"
+intact
+
+bad_plan() {
+  sed "$1" "$t1/plan.tsv" >"$t1/bad.tsv"
+  expect_fail 1 "$2" --plan "$t1/bad.tsv" --extent N=4 --weight "w_cli=$t1/w_cli.bin" \
+    --input "b_static=$t1/b_static.bin" --stream-in "x=$t1/x_stream.bin" \
+    --stream-out "y=$t1/keep" --count 8
+  intact
+}
+bad_plan 's/buf:3:vy2:w/buf:3:vy:w/' 'unordered overlapping'
+bad_plan 's/	k1	buf:/	-	buf:/' 'unordered overlapping'
+bad_plan 's/buf:0:vx:r/buf:0:vx:w/' 'why=readonly_write_violation'
+bad_plan 's/buf:3:vy2:w/buf:31:vy2:w/' 'why=binding_conflict'
+printf 'invalid metal' >"$t1/broken.metal"
+bad_plan '/stage2/s/kernels.metal/broken.metal/' 'why=shader_compile_failed'
+{ echo '#pragma clang fp contract(on)'; cat "$t1/kernels.metal"; } >"$t1/override.metal"
+bad_plan 's/kernels.metal/override.metal/' 'invalid Metal source directive'
+
+# Safe math alone contracts (1+2^-23)*(1-2^-23)-1 into -2^-46.
+cat >"$t1/mul.metal" <<'EOF'
+#include <metal_stdlib>
+using namespace metal;
+kernel void mul(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                device float* y [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  y[i] = x[i] * w[i] - 1.0f;
+}
+EOF
+sed '/^kernel/d' "$t1/plan.tsv" >"$t1/nonfused.tsv"
+printf '%s\n' 'kernel	mul	mul.metal	mul	reassoc_only	s	vec4	const:1;const:1;const:1	4x1x1	0	-	buf:0:vx:r,buf:1:vw_cli:r,buf:2:vy:w' >>"$t1/nonfused.tsv"
+perl -e 'print pack("f<*", 1+2**-23, 3, 4, 0)' >"$t1/x"
+perl -e 'print pack("f<*", 1-2**-23, 1, 1, 2)' >"$t1/w"
+perl -e 'print pack("f<*", 0, 2, 3, -1)' >"$t1/nonfused"
+"$timeout_cmd" 10 "$runner" --plan "$t1/nonfused.tsv" --extent N=4 --weight "w_cli=$t1/w" \
+  --input "b_static=$t1/b_static.bin" --input "x=$t1/x" --output "y=$t1/result" >"$t1/nonfused.log"
+cmp "$t1/nonfused" "$t1/result"
+
+# Every kernel is checked even when it shares the first compiled pipeline.
+sed '/^kernel	k_89	/s/4x1x1/1025x1x1/' "$t3/plan.tsv" >"$t3/bad.tsv"
+expect_fail 1 'why=threadgroup_exceeded' --plan "$t3/bad.tsv" --prepare \
+  --stream-in "x=$t3/x_stream.bin" --stream-out "y=$t3/bad.bin" --count 4
+test ! -s "$t3/bad.bin"
 
 # Wrong stream file size (passing 16B single input with --count 8 expects 128B)
 expect_fail 1 'expected a 128-byte stream' \

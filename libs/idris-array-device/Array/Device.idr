@@ -20,7 +20,6 @@ import UOp.Op
 import UOp.Emit.LLVM.Module
 import UOp.Emit.Metal
 import UOp.Emit.PTX
-import UOp.Emit.TPU.StableHLO
 import UOp.Schedule.Contraction
 import UOp.Schedule.Spec
 import UOp.TargetProofs
@@ -113,7 +112,7 @@ launchJson (DispatchRun x y z a b c) =
 
 -- Keep the actual ABI order, including runtime extents. The CPU worker
 -- emits byte-aligned accesses. Metal matrix tiles can load scalar pairs.
-metalAlignment : GpuKernelSpec -> KernelParam -> Nat
+metalAlignment : GpuKernelSpec p -> KernelParam -> Nat
 metalAlignment spec slot =
   let lanes : Nat = if spec.usesTensorMma && isArrayTy slot.ty then 2 else 1
   in lanes * deviceStride (arrayElemTy slot.ty)
@@ -124,64 +123,71 @@ executable slots alignment ext code fields =
     then Right (Emitted ext code ("\"alignBytes\":" ++ show alignment ++ "," ++ fields))
     else refuse CompileError "unsupported binding layout" "Supply an alignment for every argument."
 
-gpuProduct : {0 kernel : VerifiedKernel} -> (bindings : List LaunchArg) ->
-             BoundLaunch kernel bindings -> Either Refusal Product
-gpuProduct bindings (Submitted spec grid _ _) =
-  case spec.profile of
-    HwMetalM2Max => do
-      let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "metal-m2")
-      msl <- compiled (emitMetal [spec])
-      let width = (hwProfileFor spec.profile).warpWidth
-      executable bindings (map (metalAlignment spec) spec.params) "metal" msl
-        ("\"profile\":\"metal-m2\",\"simdWidth\":" ++ show width
-         ++ ",\"scratch\":" ++ show spec.sharedMemBytes ++ "," ++ launchJson grid)
-    HwPtxSm86 => do
-      let DispatchRun {} = grid | DispatchEmpty => Right (NoLaunch "sm_86")
-      ptx <- compiled (emitPTX [spec])
-      let [plan] = ptx.bindingPlans
-            | _ => refuse CompileError spec.name "Expected one PTX entry."
-      executable bindings (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
-        ("\"profile\":\"sm_86\",\"scratch\":" ++ show plan.staticSharedBytes
-         ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
-    _ => refuse UnsupportedTarget spec.name "Select an available device profile."
+metalProduct : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
+               GpuKernelSpec p -> List LaunchArg -> DispatchGrid -> Either Refusal Product
+metalProduct spec args grid = do
+  msl <- compiled (emitMetal [spec])
+  executable args (map (metalAlignment spec) spec.params) "metal" msl
+    ("\"profile\":" ++ show (show spec.profile) ++ ",\"simdWidth\":32,\"scratch\":" ++
+     show spec.sharedMemBytes ++ "," ++ launchJson grid)
 
-deviceTarget : DeviceTarget -> HwTarget
-deviceTarget TargetCpuNative = targetHardware (resolveHost SpecHost)
-deviceTarget TargetMetalApple = targetHardware (TgtMetal MetalM2)
-deviceTarget TargetNvidiaSm86 = targetPtxSm86
-deviceTarget TargetTpuStableHlo = targetTpuV7
+ptxProduct : (tier : PtxTier) -> GpuKernelSpec (ptxProfile tier) -> List LaunchArg ->
+             DispatchGrid -> Either Refusal Product
+ptxProduct tier spec args grid = do
+  ptx <- compiled (emitPTX tier [spec])
+  let [plan] = ptx.bindingPlans | _ => refuse CompileError spec.name "Expected one PTX entry."
+  executable args (map (.alignBytes) plan.params) "ptx" ptx.ptxSource
+    ("\"profile\":" ++ show (show (ptxProfile tier)) ++ ",\"scratch\":" ++ show plan.staticSharedBytes
+     ++ ",\"registerLimit\":" ++ show plan.maxRegsPerThread ++ "," ++ launchJson grid)
+
+gpuProduct : (p : GpuProfileId) -> GpuKernelSpec p -> List LaunchArg -> DispatchGrid -> Either Refusal Product
+gpuProduct ProfMetalM2Max   = metalProduct
+gpuProduct ProfMetalM5Ultra = metalProduct
+gpuProduct ProfPtxSm86      = ptxProduct PtxSm86
+gpuProduct ProfPtxSm100a    = ptxProduct PtxSm100a
+gpuProduct ProfPtxSm120a    = ptxProduct PtxSm120a
+
+deviceTarget : DeviceTarget -> Maybe GpuProfileId
+deviceTarget TargetCpuNative = Nothing
+deviceTarget TargetMetalApple = Just ProfMetalM2Max
+deviceTarget TargetMetalM5Ultra = Just ProfMetalM5Ultra
+deviceTarget TargetNvidiaSm86 = Just ProfPtxSm86
+deviceTarget TargetNvidiaSm100a = Just ProfPtxSm100a
+deviceTarget TargetNvidiaSm120a = Just ProfPtxSm120a
 
 emit : ExecutionPlanDesc -> List Input -> List Nat -> FnGraph -> Either Refusal Product
 emit p sources args fg = do
-  verified <- compiled (verifyKernel (deviceTarget p.target) fg)
   let fresh = S (foldl (\n, b => max n b.backingId) 0 p.bindings)
   buffers <- bind fresh p.bindings
   let bindings = buffers ++ map (IntArg W64 Signed . cast) args
-      hw = kernelTarget verified
-  case p.target of
-    TargetCpuNative => do
+  case deviceTarget p.target of
+    Nothing => do
+      let host = resolveHost SpecHost
+      verified <- compiled (verifyKernel (targetHardware host) fg)
       ir <- compiled (emitArrayModule verified bindings)
-      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show (targetName (hwTargetId hw)))
-    TargetTpuStableHlo =>
-      case lowerBoundRows verified bindings of
-        Left err => refuse UnsupportedTarget (show err) "Retain the source arithmetic contract on a supported backend."
-        Right hlo =>
-          let inputs = hlo.bindingPlan.argBindings
-              outputs = hlo.bindingPlan.outBindings
-          in executable bindings (map (.alignBytes) (inputs ++ outputs)) pjrtFormat hlo.stableHloText
-               ("\"profile\":\"stablehlo\",\"argumentShapes\":" ++ show (map (.physicalShape) inputs)
-                ++ ",\"resultShapes\":" ++ show (map (.physicalShape) outputs))
-    _ => case bindLaunch verified bindings of
-      Left (ErrNoSchedule name) => refuse UnsupportedTarget name "The graph has no legal device launch."
-      Left err => refuse InvalidBounds (show err) "Supply representable launch extents and matching storage."
-      Right receipt => gpuProduct bindings receipt
+      executable bindings (map (const 1) bindings) "ll" ir ("\"profile\":" ++ show (targetName host))
+    Just profile => do
+      verified <- compiled (verifyKernel (gpuProfileTarget profile) fg)
+      let request : PlanRequest profile = case (p.opKind, p.arithPolicy) of
+            (OpProject {}, RelaxedMma _) => ReqMatrixAuto
+            _ => ReqElement
+      Right spec <- pure (planGpuKernel profile request verified)
+        | Left err => refuse UnsupportedTarget (show err) "Supply a realizable kernel and arithmetic policy."
+      Right receipt <- pure (bindLaunch spec bindings)
+        | Left err => refuse InvalidBounds (show err) "Supply representable launch extents and matching storage."
+      case boundGrid receipt of
+        DispatchEmpty => Right (NoLaunch (show profile))
+        grid => gpuProduct profile (boundSpec receipt) (boundArgs receipt) grid
   where
+    indexInput : Nat -> List Input -> Either Refusal LaunchArg
+    indexInput key [] = refuse InvalidBounds (show key) "Bind the checked index vector."
+    indexInput key (Backing k Index64 xs :: rest) =
+      if key == k then Right (IndexArg W64 k xs) else indexInput key rest
+    indexInput key (_ :: rest) = indexInput key rest
+
     binding : Nat -> TensorBindingDesc -> Either Refusal LaunchArg
     binding fresh b = do
-      let False = b.dtype == I64 | True => do
-        let Just (Backing key Index64 xs) = find (\x => identity x == b.backingId) sources
-              | _ => refuse InvalidBounds b.slotName "Bind the checked index vector."
-        Right (IndexArg key xs)
+      let False = b.dtype == I64 | True => indexInput b.backingId sources
       t <- case b.dtype of
         F32 => Right TF32
         F16 => Right TF16

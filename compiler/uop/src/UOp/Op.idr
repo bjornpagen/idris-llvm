@@ -67,7 +67,7 @@ data Op
   | OpArrayView
   | OpRange
   | OpReduce
-  | OpBarrier
+  | OpSync
   | OpAlloc
   | OpLoad
   | OpStore
@@ -110,7 +110,7 @@ opCode OpArrayIndex  = 24
 opCode OpArrayView   = 25
 opCode OpRange       = 26
 opCode OpReduce      = 27
-opCode OpBarrier     = 28
+opCode OpSync     = 45
 opCode OpAlloc       = 29
 opCode OpLoad        = 30
 opCode OpStore       = 31
@@ -133,7 +133,7 @@ allOps =
   , OpJump, OpSwitch, OpReturn, OpCall, OpTailCall
   , OpGuard, OpCrash
   , OpCon, OpField, OpTag, OpLambda, OpApply, OpMemoDelay, OpMemoForce
-  , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpBarrier
+  , OpArrayBuild, OpArrayIndex, OpArrayView, OpRange, OpReduce, OpSync
   , OpAlloc, OpLoad, OpStore, OpExchange, OpArrayUpdate
   , OpShuffle
   , OpDup, OpDrop, OpIsUnique, OpReset, OpReuse, OpHole, OpFrameOp
@@ -177,7 +177,7 @@ opName OpArrayIndex  = "array_index"
 opName OpArrayView   = "array_view"
 opName OpRange       = "range"
 opName OpReduce      = "reduce"
-opName OpBarrier     = "barrier"
+opName OpSync     = "sync"
 opName OpAlloc       = "alloc"
 opName OpLoad        = "load"
 opName OpStore       = "store"
@@ -2431,6 +2431,44 @@ public export
 Show CacheHint where
   show = cacheHintName
 
+||| Fences order the issuing thread's memory accesses without waiting.
+||| Arrivals require the whole named team and acquire/release shared memory.
+||| There is no grid-wide arrival or partial participant mask.
+public export
+data Sync = FenceThread | FenceDevice | FenceSystem | ArriveWarp | ArriveCta
+
+public export
+syncCode : Sync -> Bits8
+syncCode FenceThread = 0
+syncCode FenceDevice = 1
+syncCode FenceSystem = 2
+syncCode ArriveWarp  = 3
+syncCode ArriveCta   = 4
+
+public export
+allSyncs : List Sync
+allSyncs = [FenceThread, FenceDevice, FenceSystem, ArriveWarp, ArriveCta]
+
+public export
+syncFromCode : Bits8 -> Maybe Sync
+syncFromCode = decodeCodeTable syncCode allSyncs
+
+public export
+0 syncFromCodeCanon : (b : Bits8) -> (s : Sync) -> syncFromCode b = Just s -> syncCode s = b
+syncFromCodeCanon = decodeCodeTableCanon syncCode allSyncs
+
+public export
+Eq Sync where
+  a == b = syncCode a == syncCode b
+
+public export
+Show Sync where
+  show FenceThread = "fence.thread"
+  show FenceDevice = "fence.device"
+  show FenceSystem = "fence.system"
+  show ArriveWarp  = "arrive.warp.shared"
+  show ArriveCta   = "arrive.cta.shared"
+
 public export
 data MemScope = ScopeThread | ScopeWarp | ScopeCta | ScopeDevice | ScopeSystem
 
@@ -3115,7 +3153,7 @@ opSpec OpArrayIndex  = stmtOpSpec MemEffectOnly   winAll        effCrash
 opSpec OpArrayView   = stmtOpSpec MemPure         winAll        pureEff
 opSpec OpRange       = stmtOpSpec MemBarrier      winAll        pureEff
 opSpec OpReduce      = stmtOpSpec MemBarrier      winAll        pureEff
-opSpec OpBarrier     = stmtOpSpec MemBarrier      winAll        pureEff
+opSpec OpSync     = stmtOpSpec MemBarrier      winAll        pureEff
 opSpec OpAlloc       = stmtOpSpec MemAlloc        winAll        effCrash
 opSpec OpLoad        = stmtOpSpec MemReadMut      winAll        pureEff
 opSpec OpStore       = stmtOpSpec MemWrite        winAll        pureEff

@@ -131,8 +131,8 @@ cellArgAttrs d = fmtAttrs
 public export
 targetFnAttrs : LlvmEmitOptions -> FnOptTier -> Bool -> String
 targetFnAttrs opts tier noInline =
-  let cpu      = if opts.emitNvptxIr then "sm_86" else targetCpuFlag opts.target.targetId
-      ft       = if opts.emitNvptxIr then "+ptx80" else opts.target.features
+  let cpu      = targetCpuFlag opts.target.targetId
+      ft       = opts.target.features
       isCpu    = not opts.emitNvptxIr && hwBackend opts.target.hw == BackendCpu
       -- Match `idris_rt.thin.o` (compiled with `-Zbranch-protection=bti,pac-ret`
       -- on Apple Silicon) so ThinLTO inlines runtime fast paths across modules,
@@ -170,7 +170,7 @@ fnIsNoFree fg = go fg.nodes True
       InstCall _      => (False, False)
       InstTailCall _  => (False, False)
       InstApply         => (False, False)
-      InstBarrier _     => go rest False
+      InstSync _     => go rest False
       InstExtCall (RustCall _) => (False, False)
       InstExtCall (BuiltinCall bs) =>
         let s = builtinExtSym bs in

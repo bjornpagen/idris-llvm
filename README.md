@@ -70,7 +70,7 @@ tools/compile.sh -p idris-linear -p idris-array Main.idr app
 | [Type checker](compiler/checker/) | Idris 2 elaboration, linearity and totality checking, with a linear-array lexer/parser and flat-buffer TTC codecs. |
 | [Frontend](compiler/front/src/Front/Lower/) | Erases proofs, specializes polymorphic functions and lowers typed terms to UOp. |
 | [Optimizer](compiler/uop/src/UOp/Pass/Pipeline.idr) | Converts closures to tagged data and direct calls, fuses array operations, infers borrows and plans Perceus RC, reuse and stack frames. |
-| [Code generation](compiler/uop/src/UOp/Emit/) | Pure Idris 2 emitters: LLVM IR for native CPU and Wasm64 via `idris-llvm`; Apple Metal, NVIDIA PTX and Google TPU StableHLO/Mosaic via `idris-llvm-device`. |
+| [Code generation](compiler/uop/src/UOp/Emit/) | Pure Idris 2 emitters produce LLVM IR for native CPU and Wasm64 via `idris-llvm` and Apple Metal and NVIDIA PTX via `idris-llvm-device`. |
 | [Runtime](runtime/rust/) | `#![no_std]` Rust runtime (`idris_rt.thin.o` ThinLTO fast paths plus static `snmalloc`, `simdutf` and GMP; TLS-free archive verified by `./dev check-archive`), providing counted cells, frame stacks, strings, arbitrary-precision arithmetic, I/O, worker threads and the I/O reactor. |
 
 [UOp](compiler/uop/src/UOp/Op.idr) has 38 instruction families (hard cap 45).
@@ -155,12 +155,11 @@ Stage 3 then builds and runs a client using `idris-json`, builds the native
 | ARM64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB or 16 KiB pages, glibc — native on Linux; cross-compiled and verified objects on macOS. |
 | x86-64 Linux | `idris-llvm` (LLVM) | Linux PIE executable, 4 KiB pages, AVX2/FMA/BMI2 (`zen3` default; `zen4`/`zen5`), startup baseline CPU probe exiting `126` on unsupported hosts, glibc — native on Linux; cross-compiled and verified objects on macOS. |
 | [WebAssembly](#wasm64-libraries) | `idris-llvm` (LLVM) | Freestanding `wasm64-unknown-unknown` library with Memory64, `+simd128,+bulk-memory,+tail-call` and zero imports — executed in Node (`./dev wasm-test`). |
-| Apple Metal | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Compute shaders with 8×8×8 `simdgroup_matrix` and Metal 4.0 cooperative tensors — executed on macOS via `./dev metal-run` / `./dev contractions`. |
-| NVIDIA PTX | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Ampere `sm_86` (`m16n8k16`) and Blackwell `sm_120a`/`sm_100a` kernels — source emission plus optional `ptxas` checks via `./dev gpu-check`. |
-| Google TPU | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Plain-text StableHLO MLIR and Mosaic for `tpu-v6e`/`tpu-v7`, plus freestanding PJRT host bridge in [packages/device-hosts/Tpu/](packages/device-hosts/Tpu/) — source emission. |
+| Apple Metal | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Separate `metal-m2-max` and `metal-m5-ultra` profiles. Verify emitted shaders on the corresponding device. |
+| NVIDIA PTX | `idris-llvm-device` (`./dev devices`, `libs/idris-array-device`) | Ampere `sm_86` and Blackwell `sm_120a`/`sm_100a` kernels. `./dev gpu-check` requires `ptxas` for PTX inputs. |
 
 The [resident projection workload](workloads/resident_projection/README.md)
-runs typed array operations on CPU or Metal and emits PTX or StableHLO. The
+runs typed array operations on CPU or Metal and emits PTX. The
 [async PostgreSQL workload](workloads/async-postgres/README.md) exercises
 owner-polled Rust futures over a live Unix socket with credit-bounded row
 pulls.
@@ -171,7 +170,7 @@ pulls.
 
 - [idris-linear](libs/idris-linear/) — linear lists, naturals, notation and string iterators.
 - [idris-array](libs/idris-array/) — shape-indexed arrays, `Array.ML` views/sessions, linear arrays/vectors/bytes/parsers and rank-2 `Linear.ST`.
-- [idris-array-device](libs/idris-array-device/) — typed array views lowered to verified CPU, Metal, PTX and TPU kernels.
+- [idris-array-device](libs/idris-array-device/) — typed array views lowered to verified CPU, Metal and PTX kernels.
 - [idris-concurrency](libs/idris-concurrency/) — scoped tasks, linear permits, ordered `firstResult`, logical shards and capability-checked physical homes.
 - [idris-hash](libs/idris-hash/) — XXH3 hashing and linear Robin Hood hash tables.
 - [idris-json](libs/idris-json/) — total JSON values, bounded lexer, parser and renderer (BSD-3-Clause, derived from Idris 2).
@@ -181,7 +180,7 @@ pulls.
 
 - [rust2idris](packages/rust2idris/) — typed Rust-to-Idris binding generator and verified LLVM bitcode packager.
 - [idris2ts](packages/idris2ts/) — TypeScript 7.1 content mapper and scoped Effect 4 host for Wasm64 libraries.
-- [device-hosts](packages/device-hosts/) — native Metal runner (`Ml/`) and freestanding TPU PJRT bridge (`Tpu/`).
+- [device-hosts](packages/device-hosts/) — native Metal runner (`Ml/`).
 
 ### Native Rust imports
 

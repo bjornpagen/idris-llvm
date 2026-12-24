@@ -2,6 +2,7 @@
 -- Copyright (c) 2026 Bjorn Pagen
 module GpuGate
 
+import Data.Buffer
 import Data.List
 import Data.List1
 import Data.String
@@ -9,6 +10,7 @@ import System
 import System.Directory
 import System.Escape
 import System.File
+import System.File.Buffer
 
 %default total
 
@@ -30,80 +32,113 @@ clean Line acc ('\n' :: xs) = clean Code ('\n' :: acc) xs
 clean Code acc (x :: xs) = clean Code (x :: acc) xs
 clean c acc (_ :: xs) = clean c acc xs
 
-balanced : Nat -> List Char -> Bool
-balanced n [] = n == 0
-balanced n ('{' :: xs) = balanced (S n) xs
-balanced Z ('}' :: xs) = False
-balanced (S n) ('}' :: xs) = balanced n xs
-balanced n (_ :: xs) = balanced n xs
+balanced : List Char -> List Char -> Bool
+balanced stack [] = null stack
+balanced stack ('{' :: xs) = balanced ('}' :: stack) xs
+balanced stack ('(' :: xs) = balanced (')' :: stack) xs
+balanced stack ('[' :: xs) = balanced (']' :: stack) xs
+balanced stack (c :: xs) =
+  if elem c ['}',')',']'] then case stack of
+    x :: rest => c == x && balanced rest xs
+    _ => False
+  else c /= '"' && c /= '\0' && balanced stack xs
 
 bounds : List String -> Bool
-bounds (".maxntid" :: dims) =
-  let parts = forget (split (== ',') (concat dims))
-      Just axes = traverse (parsePositive {a = Integer}) parts | Nothing => False
-      size = product axes
-  in length axes <= 3 && size > 0 && size <= 1024 && mod size 32 == 0
-bounds _ = True
+bounds (key :: dims) =
+  if elem key [".maxntid", ".reqntid"] then
+    let parts = map trim (forget (split (== ',') (unwords dims)))
+        Just axes = traverse (parsePositive {a = Integer}) parts | Nothing => False
+    in all (\s => not (s == "") && all isDigit (unpack s)) parts &&
+       length axes <= 3 && all (> 0) axes && product axes <= 1024 &&
+       (case axes of [_,_,z] => z <= 64; _ => True)
+  else True
+bounds [] = True
 
-version : List String -> Bool
-version [".version", v] = case forget (split (== '.') v) of
-  [a, b] => a /= "" && b /= "" && all isDigit (unpack (a ++ b))
-  _ => False
-version _ = False
-
+-- Require the assembler dialect produced by the designated tier. In
+-- particular sm_100a and sm_120a do not imply one another.
 target : String -> Either String String
 target source = do
   text <- clean Code [] (unpack source)
-  let rows = map words (lines text)
-  arch <- case mapMaybe readArch rows of
-    [a] => Right a
-    _ => Left "expected one .target sm_<arch>"
-  unless (any version rows && elem [".address_size", "64"] rows) $
-    Left "expected .version and .address_size 64"
-  unless (elem ".entry" (concat rows) && isInfixOf "{" text && balanced 0 (unpack text)) $
-    Left "missing .entry or unbalanced PTX braces"
+  let rows = filter (not . null) (map words (lines text))
+      tokens = concat rows
+      count = \k => length (filter (== k) tokens)
+  ([".version", isa] :: [".target", arch] :: [".address_size","64"] :: _) <- pure rows
+    | _ => Left "missing canonical PTX header"
+  unless (elem (arch,isa) [("sm_86","8.0"),("sm_100a","8.7"),("sm_120a","8.7")] &&
+          all (\key => count key == 1) [".version",".target",".address_size"]) $
+    Left "unsupported or ambiguous PTX profile"
+  unless (count ".entry" > 0 && isInfixOf "{" text && balanced [] (unpack text)) $
+    Left "missing .entry, quoted text or malformed PTX delimiters"
   when (isInfixOf ".local" text) $ Left "PTX uses local memory"
-  unless (all bounds rows) $ Left "invalid .maxntid"
-  when (arch == "sm_86" && isInfixOf "cp.async.bulk.tensor" text) $ Left "TMA on sm_86"
-  when (elem arch ["sm_86", "sm_120a"] && isInfixOf "tcgen05" text) $ Left ("tcgen05 on " ++ arch)
+  let req = filter (isPrefixOf [".reqntid"]) rows
+  unless (length req == count ".entry" && length req == count ".reqntid" &&
+          count ".maxntid" == 0 && all bounds req) $ Left "invalid .reqntid"
+  when (arch == "sm_86" && isInfixOf "cp.async.bulk" text) $ Left "TMA on sm_86"
+  when (arch /= "sm_100a" && isInfixOf "tcgen05" text) $ Left ("tcgen05 on " ++ arch)
   Right arch
-  where
-    readArch : List String -> Maybe String
-    readArch [".target", a] = case unpack a of
-      's' :: 'm' :: '_' :: d :: xs => if isDigit d && all isAlphaNum xs then Just a else Nothing
-      _ => Nothing
-    readArch _ = Nothing
+
+selfTest : Bool
+selfTest =
+  let body = ".visible .entry f()\n.reqntid 32, 1, 1\n{ ret; }\n"
+      hdr = ".version 8.0\n.target sm_86\n.address_size 64\n"
+      ok = hdr ++ body
+      invalid = [ "", hdr, hdr ++ "// " ++ body, hdr ++ hdr ++ body
+                , ".version 8.7\n.target sm_86\n.address_size 64\n" ++ body
+                , ".version 8.0\n.target sm_999bogus\n.address_size 64\n" ++ body
+                , ok ++ ".local", ok ++ ".target sm_86", ok ++ "}", ok ++ "/*"
+                , ok ++ "tcgen05", ok ++ "cp.async.bulk", ok ++ "x .maxntid 32"
+                , ok ++ ".reqntid 32", hdr ++ ".entry f()\n.reqntid 1,1,65\n{}"
+                , hdr ++ ".entry f()\n.reqntid 1025\n{}" ]
+  in target ok == Right "sm_86" && all (\s => case target s of Left _ => True; _ => False) invalid
 
 covering
 load : String -> IO (Either String Artifact)
 load path = do
   Right text <- readFile path | Left err => pure (Left (path ++ ": " ++ show err))
   if isSuffixOf ".metal" path
-    then pure (Right (Metal path (if isInfixOf "<metal_tensor>" text then "4.0" else "3.2")))
+    then case lines text of
+      "// metal-m2-max" :: _ =>
+        if isInfixOf "metal_tensor" text || isInfixOf "mpp::" text
+          then pure (Left "M2 cannot authorize cooperative tensors")
+          else pure (Right (Metal path "metal-m2-max"))
+      "// metal-m5-ultra" :: _ => pure (Right (Metal path "metal-m5-ultra"))
+      _ => pure (Left "missing explicit Metal profile")
     else if isSuffixOf ".ptx" path
       then case target text of
         Left err => pure (Left (path ++ ": " ++ err))
         Right arch => pure (Right (PTX path arch))
       else pure (Left ("expected .metal or .ptx: " ++ path))
 
--- Native tools receive separate arguments and write only to this invocation's directory.
 covering
 invoke : String -> List String -> IO Bool
 invoke timeout args = do
-  (out, status) <- System.Escaped.run (timeout :: "90" :: args)
+  (out, status) <- System.Escaped.run (timeout :: "-k" :: "2" :: "90" :: args)
   putStr out
   pure (status == 0)
+
+covering
+image : String -> List Bits8 -> IO Bool
+image path magic = do
+  Right buf <- createBufferFromFile path | Left _ => pure False
+  if !(rawSize buf) <= 64 then pure False else do
+    prefixBytes <- traverse (getBits8 buf) [0,1,2,3]
+    pure (prefixBytes == magic)
 
 covering
 ptx : String -> String -> List (String, String) -> IO Bool
 ptx _ _ [] = pure True
 ptx timeout dir files = do
-  traverse_ (\(path, arch) => putStrLn (path ++ " PTX source checked " ++ arch)) files
-  (_, 0) <- System.run "command -v ptxas"
-    | _ => do putStrLn "ptxas unavailable. Assembly and spill diagnostics skipped."; pure True
-  all id <$> traverse (\(path, arch) => invoke timeout ["ptxas", "-arch=" ++ arch, "-v",
-    "--warn-on-spills", "--Werror", "-o", dir ++ "/out.cubin", path]) files
-
+  (banner, 0) <- System.Escaped.run [timeout, "15", "ptxas", "--version"]
+    | _ => failure "BLOCKED: ptxas unavailable, no assembled image"
+  if not (isInfixOf "ptxas" banner) then failure "invalid assembler identity" else
+    all id <$> for (zip [1..length files] files) (\(i, (path, arch)) => do
+      let out = dir ++ "/" ++ show i ++ ".cubin"
+      True <- invoke timeout ["ptxas", "-arch=" ++ arch, "-v", "--fmad=false",
+        "--warn-on-spills", "--Werror", "-o", out, path] | False => failure (path ++ ": assembly failed")
+      True <- image out [127,69,76,70] | False => failure (path ++ ": missing ELF cubin")
+      ignore (removeFile out)
+      putStrLn (path ++ " assembled for " ++ arch)
+      pure True)
 resources : String -> Bool
 resources row = case words row of
   [_, width, threads, bytes, limit] =>
@@ -126,14 +161,15 @@ metal timeout root dir files = do
     | False => failure "Metal probe build failed"
   let compiler = ["xcrun", "--sdk", "macosx", "metal"]
   (_, offline) <- System.run (escapeCmd (timeout :: "15" :: compiler ++ ["--version"]) ++ " 2>&1")
-  when (offline /= 0) (putStrLn "Offline Metal compiler unavailable. -Werror skipped.")
+  True <- pure (offline == 0) | False => failure "BLOCKED: offline Metal compiler unavailable"
   putStrLn "Metal kernel SIMD max_threads static_bytes device_limit"
-  all id <$> for files (\(path, version) => do
-    True <- (if offline == 0
-      then invoke timeout (compiler ++ ["-std=metal" ++ version, "-Werror", "-c", path, "-o", dir ++ "/out.air"])
-      else pure True)
+  all id <$> for (zip [1..length files] files) (\(i, (path, profile)) => do
+    let air = dir ++ "/" ++ show i ++ ".air"
+    True <- invoke timeout (compiler ++ ["-std=metal4.0", "-fno-fast-math", "-Werror", "-c", path, "-o", air])
       | False => failure (path ++ ": Metal compilation failed")
-    (out, status) <- System.Escaped.run [timeout, "90", probe, path, version]
+    True <- image air [222,192,23,11] | False => failure (path ++ ": missing AIR image")
+    ignore (removeFile air)
+    (out, status) <- System.Escaped.run [timeout, "90", probe, path, profile]
     putStrLn path
     putStr out
     if status == 0 && not (null (lines out)) && all resources (lines out)
@@ -143,6 +179,8 @@ metal timeout root dir files = do
 export
 covering
 run : List String -> IO Bool
+run ["--self-test"] = if selfTest then putStrLn "GPU profile and launch mutations passed" *> pure True
+                       else failure "GPU parser accepted a mutation or rejected a valid source"
 run [] = failure "supply emitted .ptx or .metal files"
 run paths = do
   Just root <- getEnv "IDRIS_LLVM_ROOT" | Nothing => failure "missing IDRIS_LLVM_ROOT"
@@ -153,7 +191,7 @@ run paths = do
   let (nv, apple) = foldr groupFiles ([], []) files
   p <- ptx timeout dir nv
   m <- metal timeout root dir apple
-  traverse_ (\name => ignore (removeFile (dir ++ "/" ++ name))) ["probe", "out.air", "out.cubin"]
+  ignore (removeFile (dir ++ "/probe"))
   removeDir dir
   pure (p && m)
   where

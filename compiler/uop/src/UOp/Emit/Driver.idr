@@ -150,10 +150,6 @@ describeTargetProfile tp =
           "  page: " ++ show (pageSizeBytes g.pageSize) ++ "B, cache-line: "
           ++ show g.cacheLineBytes ++ "B, vector: " ++ show g.vectorBits ++ "b, warp: "
           ++ show g.warpWidth ++ ", shared-mem: " ++ show g.sharedMemBytes ++ "B" ++ fmtMma g.mma ++ "\n"
-        CapsTpu t =>
-          "  vmem/core: " ++ show t.vmemPerCoreMiB ++ "MiB, mxu: " ++ show t.mxuDim ++ "x" ++ show t.mxuDim
-          ++ ", vreg: " ++ show t.vregSublanes ++ "x" ++ show t.vregLanes
-          ++ ", tc: " ++ show t.tensorCores ++ ", sc: " ++ show t.sparseCores ++ "\n"
       flagsStr  =
            (if hwHasDmp h           then " dmp"           else "")
         ++ (if hwHasFastBmi2 h      then " fast-bmi2"     else "")
@@ -303,7 +299,7 @@ usageText =
   ++ "  --trace, --dump-uir           Trace lowering or print the source graph\n"
   ++ "  --emit=request -o <path>      Write the canonical request and stop\n"
   ++ "  --save-request=<path>         Save the canonical request and continue\n"
-  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m1..m6|ptx-sm86|ptx-sm100a|ptx-sm120a|tpu-v6e|tpu-v7|wasm64-unknown-unknown>\n"
+  ++ "  --target=<host|apple-m1..m6|apple-ipad|apple-iphone18-pro|aarch64-linux-4k|aarch64-linux-16k|zen3|zen4|zen5|metal-m2-max|metal-m5-ultra|sm_86|sm_100a|sm_120a|wasm64-unknown-unknown>\n"
   ++ "  --emit=<exe|obj|llvm|asm|uir|metal|ptx>\n"
   ++ "  --emit-llvm, --emit-ir        Alias for --emit=llvm (single-module dump)\n"
   ++ "  --tool-processes=N            Positive tool budget for native links and link flags\n"
@@ -357,7 +353,6 @@ parseCli args = go args emptyRawCli
                         BackendPTX    => EmitPtx
                         BackendCpu    => EmitExe
                         BackendWasm64 => EmitExe
-                        BackendTPU    => EmitExe
           cli = {inputPath := inp, emit := em} r.config
           noLink = case (r.selection, r.output) of
                      (Just SelectCheck, _) => True

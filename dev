@@ -11,6 +11,7 @@ case "${1-}" in
   doctor) shift; exec sh tools/doctor.sh "$@" ;;
 esac
 . tools/toolchain.sh
+: "${timeout_cmd:?$timeout_missing}"
 export IDRIS_LLVM_ROOT="$root" IDRIS_LLVM_TIMEOUT="$timeout_cmd" IDRIS_LLVM_NCPU="$ncpu"
 export PATH="$root/.toolchain/chez/bin:$PATH" CHEZ="$root/.toolchain/chez/bin/scheme"
 unset IDRIS2_PREFIX IDRIS2_PACKAGE_PATH IDRIS2_PATH IDRIS2_DATA IDRIS2_LIBS DESTDIR

@@ -696,11 +696,11 @@ mutual
                   (allPhasesAllowed ph OpReduce Refl Refl) w.inv1
         in stepComp (stepComp w p) (stepLowerRegion r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st2 p.inv1)
 
-  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st inv
-      with (allocNode TUnit r [] (InstBarrier sc) st) proof eq
+  stepLowerRegion r jEnv lEnv vEnv stmtsRev (SSync sc k) st inv
+      with (allocNode TUnit r [] (InstSync sc) st) proof eq
     _ | (u, st1) =
-      let 0 p = stepAllocWith TUnit r [] (InstBarrier sc) st u st1 eq
-                  (allPhasesAllowed ph OpBarrier Refl Refl) inv
+      let 0 p = stepAllocWith TUnit r [] (InstSync sc) st u st1 eq
+                  (allPhasesAllowed ph OpSync Refl Refl) inv
       in stepComp p (stepLowerRegion r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1 p.inv1)
 
   stepLowerRegion r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k {valid}) st inv

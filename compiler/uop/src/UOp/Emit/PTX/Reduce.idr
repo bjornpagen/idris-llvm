@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Ampere warp and CTA reductions. The shared extractor supplies the full
-||| ordered prelude, lane body and single-writer postlude.
+||| Unified NVIDIA PTX (`sm_86` / `sm_100a` / `sm_120a`) warp and CTA reductions.
+||| The shared extractor supplies the full ordered prelude, lane body and single-writer postlude.
 module UOp.Emit.PTX.Reduce
 
 import UOp.Arena
@@ -10,12 +10,11 @@ import UOp.Emit.PTX.Alu
 import UOp.Emit.PTX.Types
 import UOp.Op
 import UOp.Schedule.Spec
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
 
--- One warp per output row, or all warps collaborating on one result. The
--- latter needs a barrier between writing and reading the partials.
 public export
 data PtxReduction
   = RowPerWarp UOpId UOpId
@@ -26,8 +25,8 @@ emitCtaReduce : String -> String -> Nat -> AcOp -> PtxScalarTy -> String -> Stri
 emitCtaReduce lane warp nw ac ty acc pad st0 = do
   let (sm, s1) = r64 st0
       (skipWrite, s2) = freshLbl "skip_write" s1
-      (skipWarp, s3) = freshLbl "skip_warp" s2
-      (skipLoad, s4) = freshLbl "skip_load" s3
+      (skipWarp, s3)  = freshLbl "skip_warp" s2
+      (skipLoad, s4)  = freshLbl "skip_load" s3
       sh = ptxScalarShift ty
       s5 = brUnless "eq.u32" lane "0" skipWrite (mov ".u64" sm (sharedName WarpSums) s4)
       (dst, s6) = emitOffAddr32 sm warp sh s5
@@ -39,38 +38,39 @@ emitCtaReduce lane warp nw ac ty acc pad st0 = do
   s11 <- emitWarpButterflyP ac ty acc s10
   Right (label skipWarp s11)
 
--- All lanes in a warp take the same row mask. Tail warps leave before
--- reading the input. In single-CTA mode all lanes reach bar.sync.
 export
-emitWarpButterflyReducePlan : PtxKernelHeader ->
+emitWarpButterflyReducePlan : {profile : GpuProfileId} ->
+                              PtxKernelHeader profile ->
                               WarpReduceMatch -> PtxReduction ->
                               (List UOpId -> PtxState -> Either String PtxState) ->
                               (RegionId -> String -> AcOp -> PtxScalarTy -> PtxState -> Either String PtxState) ->
-                              PtxState -> Either String (PtxLaunchPlan, PtxState)
+                              PtxState -> Either String (PtxLaunchPlan profile, PtxState)
 emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
-  let spec = hdr.kernel
-      ig = indexKernel spec
-  let p = planMatch.reduction
+  let ig   = indexKernel hdr.kernel
+      warp = (gpuLimits profile).group.subgroupWidth
+      p    = planMatch.reduction
   sc <- parsePtxScalarTy p.red.accTy
-  let nw = natDiv spec.blockX sm86Limits.warpSize
+  let nw = natDiv hdr.kernel.blockX warp
       remMode = case mode of
         RowPerWarp _ _ => RemWarpLockstepMask
-        SingleCta _ => RemCtaWarpMask nw
+        SingleCta _    => RemCtaWarpMask nw
+      scratch : List PtxSharedAlloc
       scratch = case mode of
         RowPerWarp _ _ => []
-        SingleCta _ => [Reserve WarpSums (nw * ptxScalarBytes sc)]
-      plan = MkPtxLaunchPlan hdr scratch (ptxScalarBytes sc) remMode 0
+        SingleCta _    => [Reserve WarpSums (nw * ptxScalarBytes sc)]
+      plan : PtxLaunchPlan profile
+      plan = MkPtxLaunchPlan hdr scratch (ptxScalarBytes sc) remMode
   s1 <- loadValidatedParamsP hdr st0
   let (tid, s2) = r32 s1
       (lane, s3) = r32 s2
-      (warp, s4) = r32 s3
+      (warpR, s4) = r32 s3
       (done, s5) = freshLbl "red_done" s4
-      s6 = op3 "shr.u32" warp tid "5"
+      s6 = op3 "shr.u32" warpR tid "5"
          $ op3 "and.b32" lane tid "31"
          $ mov ".u32" tid "%tid.x" s5
   (first, stride, s7) <- case mode of
     RowPerWarp row rows => do
-      root <- demandP spec.body ig [rows] s6
+      root <- demandP hdr.kernel.body ig [rows] s6
       limit <- lookupRegP root rows
       let (cta, sa) = r32 root
           (index, sb) = r64 sa
@@ -78,25 +78,23 @@ emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
           se = bindP row index
              $ brUnless "lt.s64" index limit done
              $ op3 "add.u64" index index w
-             $ op2 "cvt.u64.u32" w warp
+             $ op2 "cvt.u64.u32" w warpR
              $ op3 "mul.wide.u32" index cta (show nw)
              $ mov ".u32" cta "%ctaid.x" sd
-      Right (lane, sm86Limits.warpSize, se)
+      Right (lane, warp, se)
     SingleCta _ =>
-      Right (tid, spec.blockX, s6)
+      Right (tid, hdr.kernel.blockX, s6)
   pre <- span planMatch.preS s7
-  s8 <- demandP spec.body ig [p.red.extent, p.red.seed] pre
+  s8 <- demandP hdr.kernel.body ig [p.red.extent, p.red.seed] pre
   limit <- lookupRegP s8 p.red.extent
   seed <- lookupRegP s8 p.red.seed
   pad <- case p.padding of
     ByIdentity x => maybe (Left "unsupported PTX reduction padding") Right (ptxIdentityLit x sc)
-    BySeed => Right seed
+    BySeed       => Right seed
   let (iv, s9) = r64 s8
       (acc, s10) = allocS (ptxScalarRegClass sc) s9
       (loopStart, s11) = freshLbl "red" s10
-      (loopEnd, s12) = freshLbl "red_end" s11
-      -- An unsigned cursor can cross INT64_MAX on its final step.
-      -- Reject nonpositive extents before entering the unsigned loop.
+      (loopEnd, s12)   = freshLbl "red_end" s11
       s13 = bindP p.ivId iv
           $ brUnless "lt.u64" iv limit loopEnd
           $ label loopStart
@@ -108,9 +106,7 @@ emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
   s16 <- emitWarpButterflyP p.red.combiner sc acc s15
   s17 <- case mode of
     RowPerWarp _ _ => Right s16
-    SingleCta _ => emitCtaReduce lane warp nw p.red.combiner sc acc pad s16
-  -- Identity padding is not a substitute for an empty reduction's seed.
-  -- Keep its bit pattern even for negative zero or a NaN payload.
+    SingleCta _    => emitCtaReduce lane warpR nw p.red.combiner sc acc pad s16
   let (value, s18) = allocS (ptxScalarRegClass sc) (brUnless "eq.u32" first "0" done s17)
       (finish, s19) = freshLbl "red_finish" s18
       s20 = brUnless "gt.s64" limit "0" finish (mov (ptxScalarMoveTy sc) value seed s19)
@@ -118,9 +114,9 @@ emitWarpButterflyReducePlan hdr planMatch mode span step st0 = do
   s22 <- span planMatch.postS (bindP p.redId value (label finish s21))
   s23 <- case mode of
     SingleCta (Just rv) => do
-      ready <- demandP spec.body ig [rv] s22
+      ready <- demandP hdr.kernel.body ig [rv] s22
       ret <- lookupRegP ready rv
-      retSc <- parsePtxScalarTy spec.body.retTy
+      retSc <- parsePtxScalarTy hdr.kernel.body.retTy
       Right (emitStoreScalarP retSc ready.outBufReg ret False ready)
     _ => Right s22
   Right (plan, insn "ret;" (label done s23))

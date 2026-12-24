@@ -65,7 +65,7 @@ seeded f st value =
   in nameOf st f.red.extent ++ " > 0l ? " ++ mslCombine f.red.step seed value ++ " : " ++ seed
 
 export
-emitMetalGroup : GpuKernelSpec -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
+emitMetalGroup : GpuKernelSpec p -> IndexedGraph -> RowFoldPlan -> Maybe (UOpId, UOpId) ->
                  (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                  (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->
                  MetalState -> Either String MetalState
@@ -116,7 +116,7 @@ emitMetalGroup spec ig plan domain stmt step st = do
       loops rest (bindVar f.redId rv next)
 
 export
-emitMetalWarp : GpuKernelSpec -> IndexedGraph -> WarpReduceMatch ->
+emitMetalWarp : GpuKernelSpec p -> IndexedGraph -> WarpReduceMatch ->
                 Either (Maybe UOpId) (UOpId, UOpId) ->
                 (UOpNode -> Nat -> MetalState -> Either String MetalState) ->
                 (Reduction -> Nat -> String -> MetalState -> Either String MetalState) ->

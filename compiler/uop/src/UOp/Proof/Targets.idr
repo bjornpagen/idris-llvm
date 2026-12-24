@@ -95,10 +95,10 @@ mtePreservesAlign8 strideDiv8 tag q = mul8Factor (finToNat tag) strideDiv8 q
 
 -- 2. Universal Architectural-Floor Proofs Directly Over `UOp.TargetProofs`
 
-||| All 26 concrete targets satisfy their machine-checked hardware geometry invariants.
+||| All 20 concrete targets satisfy their machine-checked hardware geometry invariants.
 public export
-0 all26TargetsGeomValid : (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)
-all26TargetsGeomValid = targetGeomValid
+0 all20TargetsGeomValid : (t : ConcreteTarget) -> TargetGeomValid (targetCaps t)
+all20TargetsGeomValid = targetGeomValid
 
 ||| Zen 3 (`znver3`) architectural floor strictly forbids AVX-512 (`hasAvx512 = False`).
 public export
@@ -115,15 +115,11 @@ public export
   , pageKiB (x86Caps Zen3).pageSize = 4 )
 zen3FloorContract = (Refl, Refl, Refl, Refl, Refl)
 
-||| ALL Metal tiers (M1..M6) forbid cross-TG spinlocks.
+||| Both Metal profiles forbid cross-TG spinlocks.
 public export
 0 metalForbidsCrossTgSpin : (t : MetalTier) -> metalAllowsCrossTgSpin t = False
-metalForbidsCrossTgSpin MetalM1 = Refl
 metalForbidsCrossTgSpin MetalM2 = Refl
-metalForbidsCrossTgSpin MetalM3 = Refl
-metalForbidsCrossTgSpin MetalM4 = Refl
 metalForbidsCrossTgSpin MetalM5 = Refl
-metalForbidsCrossTgSpin MetalM6 = Refl
 
 ||| ALL Metal tiers guarantee 32-wide SIMDgroups, 32 KiB TG SRAM, ICB, and unified memory.
 public export
@@ -133,23 +129,9 @@ public export
   , (metalCaps t).sharedMemBytes = 32768
   , (metalCaps t).hasUnifiedMemory = True
   , metalHasIcb t = True )
-allMetalFloorGeometry MetalM1 = (Refl, Refl, Refl, Refl)
 allMetalFloorGeometry MetalM2 = (Refl, Refl, Refl, Refl)
-allMetalFloorGeometry MetalM3 = (Refl, Refl, Refl, Refl)
-allMetalFloorGeometry MetalM4 = (Refl, Refl, Refl, Refl)
 allMetalFloorGeometry MetalM5 = (Refl, Refl, Refl, Refl)
-allMetalFloorGeometry MetalM6 = (Refl, Refl, Refl, Refl)
 
-||| EVERY supported Google TPU tier (`tpu-v6e` Trillium and `tpu-v7` Ironwood+)
-||| has a `256x256` systolic MXU and `(8, 128)` VREG geometry.
-public export
-0 allTpuProfiles256Mxu :
-  (t : TpuTier) ->
-  ( (tpuCaps t).mxuDim = 256
-  , (tpuCaps t).vregSublanes = 8
-  , (tpuCaps t).vregLanes = 128 )
-allTpuProfiles256Mxu TpuTierV6e = (Refl, Refl, Refl)
-allTpuProfiles256Mxu TpuTierV7  = (Refl, Refl, Refl)
 
 ||| Apple Silicon macOS & iOS floor across ALL Mac and iOS tiers:
 ||| 16 KiB pages, DMP raw ptrs, PAC/BTI, TBI-clean.
@@ -170,11 +152,11 @@ appleSiliconFloorContract =
           IosIPhone18Pro => (Refl, Refl, Refl, Refl) )
 
 ||| Blackwell PTX tiers (`sm_120a` and `sm_100a`) enable TMA and native `kind::mxf4`,
-||| with `sm_100a` adding TMEM, `tcgen05.mma.kind::mxf4`, 232448B SMEM, and NVLink 5.
+||| with `sm_100a` adding TMEM, `tcgen05.mma.kind::mxf4` and 232448B SMEM.
 public export
 0 blackwellNativeMxf4Proof :
   ( ptxHasTma PtxSm120a = True,    ptxMxf4Mode PtxSm120a = Mxf4NativeSm120
   , ptxHasTma PtxSm100a = True,    ptxHasTmem PtxSm100a = True
-  , ptxMxf4Mode PtxSm100a = Mxf4Tcgen05Sm100, ptxNvlink PtxSm100a = Nvlink5
+  , ptxMxf4Mode PtxSm100a = Mxf4Tcgen05Sm100
   , (ptxCaps PtxSm100a).sharedMemBytes = 232448 )
-blackwellNativeMxf4Proof = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+blackwellNativeMxf4Proof = (Refl, Refl, Refl, Refl, Refl, Refl)

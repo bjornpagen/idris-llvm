@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| General Apple Metal Shading Language (MSL 3.2 / 4.0) structured region &
-||| statement lowering, kernel dispatcher (`MMA -> cooperative reductions -> General`),
-||| and `emitMetal` / `emitMetalM6` / `emitMetal4CoopTensor` entrypoints.
+||| Lower the admitted placement directly to one Metal 4 translation unit.
 module UOp.Emit.Metal.Kernel
 
 import Data.List
@@ -25,7 +23,7 @@ import UOp.Types
 
 -- 1. Structured Region & Statement Lowering (Strictly Decreasing on Region Depth)
 
-rangeHeader : GpuKernelSpec -> RangeBinding -> String -> String -> List String
+rangeHeader : GpuKernelSpec p -> RangeBinding -> String -> String -> List String
 rangeHeader spec binding iv extent =
   let dim = \case ElementX => if usesGrid2 spec then "2.x" else ""
                   ElementY => "2.y"
@@ -72,7 +70,7 @@ copyJumpArgsM indent ((a, v) :: rest) s = do
   pure (emitLine indent (nameOf s a.argId ++ " = " ++ tmp ++ ";") next)
 
 mutual
-  emitStmtsListM : GpuKernelSpec -> IndexedGraph -> Nat -> List GpuSite -> Nat ->
+  emitStmtsListM : GpuKernelSpec p -> IndexedGraph -> Nat -> List GpuSite -> Nat ->
                    MetalState -> Either String MetalState
   emitStmtsListM _ _ _ [] _ st = Right st
   emitStmtsListM spec ig depth (site :: rest) indent st = do
@@ -82,32 +80,29 @@ mutual
     emitStmtsListM spec ig depth rest indent st1
 
   -- A range or reduction introduces its own jump scope.
-  emitBodyM : GpuKernelSpec -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
+  emitBodyM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalExit ->
               MetalState -> Either String MetalState
   emitBodyM spec ig depth rid indent out st = do
     s <- emitRegionM spec ig depth rid indent (Control out []) ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
 
-  emitReduceStepM : GpuKernelSpec -> IndexedGraph -> Nat -> Reduction -> Nat ->
+  emitReduceStepM : GpuKernelSpec p -> IndexedGraph -> Nat -> Reduction -> Nat ->
                     String -> MetalState -> Either String MetalState
   emitReduceStepM spec ig depth red indent acc =
     emitBodyM spec ig depth red.bodyId indent (ReduceExit red acc)
 
-  emitStmtM : GpuKernelSpec -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
+  emitStmtM : GpuKernelSpec p -> IndexedGraph -> Nat -> UOpNode -> Nat -> MetalState -> Either String MetalState
   emitStmtM _ _ Z _ _ _ = Left "region nesting exceeded graph region count"
   emitStmtM spec ig (S depth) nd indent st0 = do
     ready <- demandM spec.body ig indent nd.src st0
     let st = if nd.ty == TUnit then bindVar nd.nodeId "0u" ready else ready
     if gpuExpression nd then emitExpressionM ig indent nd st else case nd.instr of
       InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratch b indent st
-      InstBarrier ScopeThread => Right st
-      InstBarrier scope =>
-        let barStmt = case scope of
-              ScopeWarp   => "simdgroup_barrier(mem_flags::mem_threadgroup);"
-              ScopeDevice => "threadgroup_barrier(mem_flags::mem_device);"
-              ScopeSystem => "threadgroup_barrier(mem_flags::mem_device);"
-              _           => "threadgroup_barrier(mem_flags::mem_threadgroup);"
-        in Right (emitLine indent barStmt st)
+      InstSync FenceThread => Right st
+      InstSync FenceDevice => Left "Metal cannot represent a device ordering fence"
+      InstSync FenceSystem => Left "Metal cannot represent a system ordering fence"
+      InstSync ArriveWarp => Right (emitLine indent "simdgroup_barrier(mem_flags::mem_threadgroup);" st)
+      InstSync ArriveCta => Right (emitLine indent "threadgroup_barrier(mem_flags::mem_threadgroup);" st)
       InstShuffle sm =>
         case nd.src of
           [valId, laneId] =>
@@ -154,7 +149,7 @@ mutual
         Right (bindVar nd.nodeId av (emitLine indent "}" st2))
       _         => Left ("unsupported statement op in Metal kernel: " ++ opName nd.op)
 
-  emitSwitchArmsM : GpuKernelSpec -> IndexedGraph -> Nat -> Nat -> MetalControl ->
+  emitSwitchArmsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> MetalControl ->
                     List (RegionId, List Integer) -> MetalState -> Either String MetalState
   emitSwitchArmsM _ _ _ _ _ [] st = Right st
   emitSwitchArmsM spec ig depth indent control ((tgt, keys) :: rest) st0 = do
@@ -163,7 +158,7 @@ mutual
     let st3 = emitLine indent "} break;" st2
     emitSwitchArmsM spec ig depth indent control rest st3
 
-  flushPendingJoinsM : GpuKernelSpec -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
+  flushPendingJoinsM : GpuKernelSpec p -> IndexedGraph -> Nat -> Nat -> Nat -> MetalControl ->
                        MetalState -> Either String MetalState
   flushPendingJoinsM _ _ Z mark _ _ st =
     if length st.pendingJoins <= mark then Right st else Left "unemitted Metal join"
@@ -177,7 +172,7 @@ mutual
         let st3 = emitLine indent "}" st2
         flushPendingJoinsM spec ig d' joinMark indent control st3
 
-  emitRegionM : GpuKernelSpec -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
+  emitRegionM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> Nat -> MetalControl ->
                 MetalState -> Either String MetalState
   emitRegionM _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
   emitRegionM spec ig (S depth) rgnId indent control st0 =
@@ -195,7 +190,7 @@ mutual
             end <- flushPendingJoinsM spec ig depth joinMark indent control st2
             pure ({emitted := st0.emitted} end)
 
-  emitTermM : GpuKernelSpec -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
+  emitTermM : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionNode -> UOpNode -> Nat -> MetalControl ->
               MetalState -> Either String MetalState
   emitTermM spec ig depth rn term indent control st =
     case term.instr of
@@ -242,7 +237,7 @@ mutual
 
 -- 2. Single-Kernel & Module Entrypoints
 
-emitGeneralMetalKernel : GpuKernelSpec -> IndexedGraph -> MetalState -> Either String MetalState
+emitGeneralMetalKernel : GpuKernelSpec p -> IndexedGraph -> MetalState -> Either String MetalState
 emitGeneralMetalKernel spec ig st0 =
   let fg    = spec.body
       depth = S (S (length fg.regions) * 3)
@@ -252,72 +247,41 @@ emitGeneralMetalKernel spec ig st0 =
     st2 <- emitRegionM spec ig depth fg.root 1 (Control KernelExit []) st
     Right (emitLine 0 "}" st2)
 
-metalProfile : MetalMmaPlan -> HwId
-metalProfile (PlanSimdgroup GpuMetalM2 _) = HwMetalM2Max
-metalProfile (PlanSimdgroup GpuMetalM6 _) = HwMetalM6
-metalProfile (PlanMetal4Coop _) = HwMetalM6
+emitMetalKernel : GpuKernelSpec p -> Either String String
+emitMetalKernel spec = do
+  let ig = indexKernel spec
+  metalPrecision ig spec.body
+  let depth    = S (S (length spec.body.regions) * 3)
+      stmtFn   = \nd, ind, s => emitStmtM spec ig depth nd ind s
+      redStep  = emitReduceStepM spec ig depth
+      st0      = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
+      resSt    : Either String MetalState
+      resSt    = case spec.launch of
+                   MapTiledMma _ => emitTensorMmaKernel spec st0
+                   MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
+                   MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
+                   MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
+                   MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
+                   _ => emitGeneralMetalKernel spec ig st0
+  map finishMetalLines resSt
 
-public export
-emitMetalKernel : MetalEmitConfig -> GpuKernelSpec -> Either String String
-emitMetalKernel cfg spec =
-  if spec.profile /= metalProfile cfg.mmaPlan then
-    Left ("kernel '" ++ spec.name ++ "' was scheduled for " ++ show spec.profile
-           ++ ", requested " ++ show (metalProfile cfg.mmaPlan))
-  else do
-    metalPrecision (indexKernel spec) spec.body
-    let ig       = indexKernel spec
-        depth    = S (S (length spec.body.regions) * 3)
-        stmtFn   = \nd, ind, s => emitStmtM spec ig depth nd ind s
-        redStep  = emitReduceStepM spec ig depth
-        header   = emitLine 0 ("// " ++ spec.name ++ " " ++ formatLaunchDescriptor spec.launch) initMetalState
-        st0      = if cfg.emitResidency
-                     then emitLine 0 (formatResidencyMetadata (residencySpecFor spec ig.hasImplicitOut)) header
-                     else header
-        resSt    : Either String MetalState
-        resSt    = case spec.launch of
-                     MapTiledMma _ => emitTensorMmaKernel cfg spec st0
-                     MapSingleGroup _ plan => emitMetalGroup spec ig plan Nothing stmtFn redStep st0
-                     MapGroupPerRow _ _ rp rows plan => emitMetalGroup spec ig plan (Just (rp, rows)) stmtFn redStep st0
-                     MapWarpPerRow _ _ rp rows wm => emitMetalWarp spec ig wm (Right (rp, rows)) stmtFn redStep st0
-                     MapGlobalReduce _ out wm => emitMetalWarp spec ig wm (Left out) stmtFn redStep st0
-                     _ => emitGeneralMetalKernel spec ig st0
-    map finishMetalLines resSt
+usesMPP : GpuKernelSpec p -> Bool
+usesMPP spec = case spec.launch of
+  MapTiledMma m => case m.engine of
+    Metal4CoopMatrix => True
+    _ => False
+  _ => False
 
--- A module can mix scalar, cooperative and matrix kernels. Only a
--- selected matrix launch needs the corresponding matrix library.
-metalHeader : HwTarget -> Maybe MetalMmaPlan -> String
-metalHeader target mma =
-  let (includes, namespaceMma) = case mma of
-        Nothing => ("", "")
-        Just (PlanSimdgroup _ _) => ("#include <metal_simdgroup_matrix>\n", "")
-        Just (PlanMetal4Coop _) =>
-          ("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
-           "using namespace mpp::tensor_ops;\n")
-  in "// Generated by idris-llvm Metal backend (" ++ targetName (hwTargetId target)
-     ++ ", warp=" ++ show (fromMaybe 32 (hwWarpWidth target)) ++ ")\n"
-     ++ "#include <metal_stdlib>\n#include <metal_simdgroup>\n" ++ includes
-     ++ "#pragma clang fp contract(off)\nusing namespace metal;\n" ++ namespaceMma ++ "\n"
-
-public export
-emitMetalWithConfig : MetalEmitConfig -> List GpuKernelSpec -> Either String String
-emitMetalWithConfig cfg kernels = do
-  sources <- emitKernelBatch (emitMetalKernel cfg) kernels
-  let target = hwTargetOf (metalProfile cfg.mmaPlan)
-      mma = if any (.usesTensorMma) kernels then Just cfg.mmaPlan else Nothing
-  Right (metalHeader target mma ++ fastConcat sources)
-
-||| Standard MSL 3.2 emission targeting live Apple M2 Max execution.
-public export
-emitMetal : List GpuKernelSpec -> Either String String
-emitMetal = emitMetalWithConfig defaultMetalM2Config
-
-||| Bleeding-edge `metal-m6` emission (`bfloat`/`simdgroup_bfloat8x8`,
-||| dynamic-caching `64x128` 4x4 WMMA tiles, explicit `MTLResidencySet` metadata).
-public export
-emitMetalM6 : List GpuKernelSpec -> Either String String
-emitMetalM6 = emitMetalWithConfig defaultMetalM6Config
-
-||| Metal 4.0 cooperative tensor (`mpp::tensor_ops::matmul2d`) emission mode.
-public export
-emitMetal4CoopTensor : List GpuKernelSpec -> Either String String
-emitMetal4CoopTensor = emitMetalWithConfig metal4CoopTensorConfig
+-- A single M5 module can contain both cooperative and SIMD-group products.
+export
+emitMetal : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} ->
+            List (GpuKernelSpec p) -> Either String String
+emitMetal {p} kernels = do
+  sources <- emitKernelBatch emitMetalKernel kernels
+  let mpp = any usesMPP kernels
+  Right $ "// " ++ show p ++ "\n#include <metal_stdlib>\n#include <metal_simdgroup>\n"
+    ++ (if any (.usesTensorMma) kernels then "#include <metal_simdgroup_matrix>\n" else "")
+    ++ (if mpp then "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" else "")
+    ++ "#pragma clang fp contract(off)\nusing namespace metal;\n"
+    ++ (if mpp then "using namespace mpp::tensor_ops;\n" else "")
+    ++ fastConcat sources

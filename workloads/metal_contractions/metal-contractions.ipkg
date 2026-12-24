@@ -5,7 +5,7 @@ package metal-contractions
 version = 0.1.0
 authors = "Bjorn Pagen"
 license = "0BSD"
-brief = "Verified 45-op UOp contraction workload emitter for Apple Metal"
+brief = "Checked UOp contraction workload emitter for Apple Metal"
 
 builddir = "build/ttc"
 outputdir = "build/exec"

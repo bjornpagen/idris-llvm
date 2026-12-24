@@ -197,5 +197,4 @@ runtime root dest timer command = do
            [root ++ "/.toolchain/sysroot/usr/lib/libgmp.a","-o",check])
   command [check]
   True <- Archive.check ["wrapper",lib] | False => die "invalid runtime archive"
-  obj <- device c ["-O3"] "Tpu/Pjrt.cc"
-  archive c (dest ++ "/libidris_rt_tpu.a") [obj] Nothing
+  pure ()

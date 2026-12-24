@@ -948,7 +948,7 @@ charge l before n = do
         InstArrayView _ => Right stable
         InstRange _ _ => Right stable
         InstReduce _ _ _ => Right stable
-        InstBarrier _ => Right stable
+        InstSync _ => Right stable
         InstAlloc _ => Right (produce stable)
         InstLoad => Right ({freshLoad := if requiresCredit l.creditLayouts n.ty then Just u else Nothing} stable)
         InstStore => Right stable

@@ -119,7 +119,19 @@ requests base = do
   Left (ErrTargetMismatch _ _ _) <- pure (decodeRequest targetWasm64 req) | _ => die "target"
   Left _ <- pure (decodeRequest hw (req ++ [0])) | _ => die "trailing byte"
   Right key <- pure (requestKey base) | _ => die "key"
-  Left _ <- pure (decodeRequest hw key) | _ => die "v17 accepted v18"
+  Left _ <- pure (decodeRequest hw key) | _ => die "evidence treated as executable"
+  Left _ <- pure (decodeRequest hw (take 4 req ++ [17] ++ drop 5 req)) | _ => die "obsolete UIRQ"
+  for_ allGpuProfiles $ \p => do
+    let device = gpuProfileTarget p
+        packet = encodeRequestHeader device "B" base.graph ++ concatMap encodeFnBody base.graph.fns
+    Right _ <- pure (decodeRequest device packet) | _ => die "GPU request refused"
+    for_ (the (List Nat) [0..255]) $ \n => do
+      let b : Bits8 = cast n
+      case decodeRequest device (take 6 packet ++ [b] ++ drop 7 packet) of
+        Right _ => unless (b == gpuProfileCode p) (die "foreign GPU profile accepted")
+        Left (ErrProfileMismatch expected actual) =>
+          unless (expected == p && actual == b && b /= gpuProfileCode p) (die "wrong profile refusal")
+        _ => die "profile byte was not checked before payload"
   for_ [req, take 6 key, take 5 key ++ drop 6 key, key ++ [0], key ++ key,
         take 4 key ++ [17] ++ drop 5 key, take 5 key ++ [255] ++ drop 6 key] $ \bad => do
     Left _ <- pure (replay base bad) | _ => die "accepted foreign wire"
@@ -191,6 +203,8 @@ main = do
   reject "tag layout" ({graph.sums := [(0,[[TChar,TSum 0],[]])]} a)
   reject "aliased occurrences" ({into := a.outOf} a)
   let profiles = mapMaybe concreteTargetFromCode (map cast [0..255])
+  True <- pure (map concreteTargetCode profiles == map cast (the (List Nat) ([0..14] ++ [16,19,21,22,23])))
+    | _ => die "wrong target inventory"
   for_ profiles $ \t => case (t, compareInputs a ({target := t} a)) of
     (TgtMac MacHost, Right ()) => pure ()
     (TgtMac MacHost, Left _) => die "same target"

@@ -65,39 +65,6 @@ public export
 lop3OrAndImm : Bits8
 lop3OrAndImm = 0xEA
 
-hexDigit : Bits32 -> Char
-hexDigit n =
-  case n .&. 0xF of
-    0  => '0'; 1  => '1'; 2  => '2'; 3  => '3'
-    4  => '4'; 5  => '5'; 6  => '6'; 7  => '7'
-    8  => '8'; 9  => '9'; 10 => 'A'; 11 => 'B'
-    12 => 'C'; 13 => 'D'; 14 => 'E'; _  => 'F'
-
-public export
-hex32 : Bits32 -> String
-hex32 w =
-  "0x" ++ pack
-    [ hexDigit (shiftR w 28), hexDigit (shiftR w 24)
-    , hexDigit (shiftR w 20), hexDigit (shiftR w 16)
-    , hexDigit (shiftR w 12), hexDigit (shiftR w 8)
-    , hexDigit (shiftR w 4),  hexDigit w
-    ]
-
-public export
-hex8 : Bits8 -> String
-hex8 b =
-  let w : Bits32 = cast b
-  in "0x" ++ pack [hexDigit (shiftR w 4), hexDigit w]
-
-public export
-lop3 : String -> String -> String -> String -> Bits8 -> PtxState -> PtxState
-lop3 d a b c imm =
-  insn ("lop3.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ c ++ ", " ++ hex8 imm ++ ";")
-
-public export
-prmt : String -> String -> String -> String -> PtxState -> PtxState
-prmt d a b sel =
-  insn ("prmt.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ sel ++ ";")
 
 -- ============================================================================
 -- 2. Marlin INT4 (8x `u4` biased `-8` -> 4x `half2`) — Exact 9 PTX Insns

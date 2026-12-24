@@ -120,7 +120,7 @@ opLaws OpArrayIndex  = CheckedOp %search Refl Refl absurd absurd
 opLaws OpArrayView   = CheckedOp %search Refl Refl absurd absurd
 opLaws OpRange       = CheckedOp %search Refl Refl absurd absurd
 opLaws OpReduce      = CheckedOp %search Refl Refl absurd absurd
-opLaws OpBarrier     = CheckedOp %search Refl Refl absurd absurd
+opLaws OpSync     = CheckedOp %search Refl Refl absurd absurd
 opLaws OpAlloc       = CheckedOp %search Refl Refl absurd (\_,_ => Refl)
 opLaws OpLoad        = CheckedOp %search Refl Refl absurd absurd
 opLaws OpStore       = CheckedOp %search Refl Refl absurd absurd
@@ -756,14 +756,14 @@ public export
 0 storeNeverConsed : opCanHashCons OpStore = False
 storeNeverConsed = Refl
 
-||| Indirect closure invocation (`OpApply`) and memory barriers (`OpBarrier`)
+||| Indirect closure invocation (`OpApply`) and memory barriers (`OpSync`)
 ||| both invalidate cached heap reads under the single invalidation law.
 public export
 0 applyInvalidatesHeapReads : opInvalidatesHeapReads OpApply = True
 applyInvalidatesHeapReads = Refl
 
 public export
-0 barrierInvalidatesHeapReads : opInvalidatesHeapReads OpBarrier = True
+0 barrierInvalidatesHeapReads : opInvalidatesHeapReads OpSync = True
 barrierInvalidatesHeapReads = Refl
 
 public export
@@ -1505,6 +1505,14 @@ wireMemScopeRoundtrip ScopeWarp   = Refl
 wireMemScopeRoundtrip ScopeCta    = Refl
 wireMemScopeRoundtrip ScopeDevice = Refl
 wireMemScopeRoundtrip ScopeSystem = Refl
+
+public export
+0 wireSyncRoundtrip : (s : Sync) -> syncFromCode (syncCode s) = Just s
+wireSyncRoundtrip FenceThread = Refl
+wireSyncRoundtrip FenceDevice = Refl
+wireSyncRoundtrip FenceSystem = Refl
+wireSyncRoundtrip ArriveWarp  = Refl
+wireSyncRoundtrip ArriveCta   = Refl
 
 public export
 0 wireDropRoundtrip : (d : DropKind) -> dropKindFromCode (dropKindCode d) = Just d

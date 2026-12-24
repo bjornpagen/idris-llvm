@@ -18,6 +18,7 @@ public export
 data RequestError
   = ErrRequestWire WireError
   | ErrTargetMismatch ConcreteTarget (Maybe ConcreteTarget) Bits8
+  | ErrProfileMismatch GpuProfileId Bits8
   | ErrLibraryContract ContractError
   | ErrUnboundPlacement String
 
@@ -25,6 +26,7 @@ public export
 Eq RequestError where
   ErrRequestWire a           == ErrRequestWire b           = a == b
   ErrTargetMismatch e1 g1 b1 == ErrTargetMismatch e2 g2 b2 = e1 == e2 && g1 == g2 && b1 == b2
+  ErrProfileMismatch a i     == ErrProfileMismatch b j     = a == b && i == j
   ErrLibraryContract a       == ErrLibraryContract b       = a == b
   ErrUnboundPlacement a      == ErrUnboundPlacement b      = a == b
   _                          == _                          = False
@@ -32,6 +34,7 @@ Eq RequestError where
 public export
 Show RequestError where
   show (ErrRequestWire e) = show e
+  show (ErrProfileMismatch p code) = "expected GPU profile " ++ show p ++ ", got code " ++ show code
   show (ErrTargetMismatch expected got raw) =
     "frontend and emitter disagree on target " ++ targetName expected
     ++ " (got " ++ maybe ("code " ++ show raw) targetName got ++ ")"
@@ -39,11 +42,12 @@ Show RequestError where
   show (ErrUnboundPlacement f) =
     "obsolete placement symbol @" ++ f ++ " has no checked domain; rebuild the request from source"
 
--- Canonical single-byte wire identity from the closed `ConcreteTarget` sum.
--- Source names belong to diagnostics, outside the computational identity.
+-- A family byte alone cannot select a GPU configuration. Only GPU requests
+-- carry the mandatory second byte. No host or tuning properties are inferred.
 export
 targetKey : HwTarget -> List Bits8
-targetKey hw = [concreteTargetCode (hwTargetId hw)]
+targetKey hw = let t = hwTargetId hw in
+  concreteTargetCode t :: maybe [] (\p => [gpuProfileCode p]) (executionProfile t)
 
 -- UIRQ contains a pre-defunctionalization module. Inspection codecs for
 -- arbitrary functions and intermediate graphs are never entry points.
@@ -67,7 +71,12 @@ decodeRequest hw bytes = do
   let expected = hwTargetId hw
   if gotByte == concreteTargetCode expected
     then do
-      (source, body) <- mapWire (decodeString rest)
+      payload <- case executionProfile expected of
+        Nothing => Right rest
+        Just p => do
+          (code, tail) <- mapWire (decodeByte rest)
+          if code == gpuProfileCode p then Right tail else Left (ErrProfileMismatch p code)
+      (source, body) <- mapWire (decodeString payload)
       m <- mapWire (decodeModule body)
       -- These reserved wire namespaces once selected replacement bodies.
       -- Replaying one as ordinary code would silently lose the request.

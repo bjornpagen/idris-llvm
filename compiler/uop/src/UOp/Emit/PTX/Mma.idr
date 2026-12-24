@@ -1,14 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Specialized NVIDIA Ampere `sm_86` Tensor Core `m16n8k16` dense GEMM:
-||| - Schedule-driven CTA tiles (`BN = 64`, `BK = 32`, `BM` divisible by `sgM * 16`
-|||   and `threads / 4`, `2..4` `cp.async.cg` pipeline stages, static `.shared` <= 48 KiB)
-||| - 16B L1-bypass `cp.async.cg.shared.global` with PTX 7.5+ `.pred` `ignore-src`
-|||   zero-fill for out-of-bounds rows and K/N tails
-||| - Zero-padding alignment-preserving CuTe XOR swizzle:
-|||   `Swizzle<2,4,3>` on 64B A rows and `Swizzle<3,4,3>` on 128B B rows
-||| - `ldmatrix.sync.aligned.m8n8.x4.shared.b16` & `.x2.trans.shared.b16`
-||| - `mma.sync.aligned.m16n8k16.row.col.f32.{f16|bf16}.{f16|bf16}.f32`, zero `.local` spills.
+||| Stage halfword tiles according to the selected matrix engine.
+||| The RHS orientation determines both the warp load direction and the XOR swizzle.
 module UOp.Emit.PTX.Mma
 
 import Data.List
@@ -18,6 +11,8 @@ import UOp.Emit.GpuCommon
 import UOp.Emit.PTX.Types
 import UOp.Op
 import UOp.Schedule.Spec
+import UOp.Schedule.Legality
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
@@ -91,8 +86,12 @@ addRowChunk : String -> Nat -> PtxState -> PtxState
 addRowChunk _ Z = id
 addRowChunk r n = op3 "add.u32" r r (show n)
 
-emitAmperePlan : PtxKernelHeader -> CheckedContraction -> AmperePacking -> PtxState -> Either String PtxState
-emitAmperePlan hdr tile p st0 = do
+emitWarpPlan : PtxKernelHeader profile -> CheckedContraction profile -> AmperePacking -> PtxState -> Either String PtxState
+emitWarpPlan hdr tile p st0 = do
+  let RhsStrided tr ldB = tile.rhsStorage | _ => Left "PTX MMA requires strided inputs"
+  unless (tile.lhsStride == tile.inner && ldB == (if tr then tile.inner else tile.cols) &&
+          tile.outStride == tile.cols && natMod tile.inner 8 == 0 && (tr || natMod tile.cols 8 == 0))
+    (Left "warp MMA requires tight strides and complete eight-halfword packets")
   let mElem = amperePtxElem p.inTy
       sc = tile.sched
       stages = sc.pipelineStages
@@ -115,10 +114,11 @@ emitAmperePlan hdr tile p st0 = do
       (rOff, s20) = r32 s19; (rSwzT, s21) = r32 s20; (rSwz, s22) = r32 s21
       (rDstS, s23) = r32 s22; (rTmp, s24) = r32 s23
       (rRowL, s25) = r32 s24; (rColL, s26) = r32 s25
+      smem = if hdr.kernel.staticBill.dynamicSharedBytes > 0
+               then op3 "add.u32" rSmB0 rSmA0 (show (stages * p.stageBA)) (mov ".u32" rSmA0 "smem_dyn" s26)
+               else mov ".u32" rSmB0 (sharedName RightStages) (mov ".u32" rSmA0 (sharedName LeftStages) s26)
       s27 = mov ".u32" rStWr (show (minus stages 1))
           $ mov ".u32" rStCur "0"
-          $ mov ".u32" rSmB0 (sharedName RightStages)
-          $ mov ".u32" rSmA0 (sharedName LeftStages)
           $ op3 "mul.wide.u32" rdColB rCx (show sc.tileN)
           $ op3 "mul.wide.u32" rdRowB rCy (show sc.tileM)
           $ emitWarpOrigin p.columnShift sc.sgN rWarp rWm rWn p.warpM p.warpN
@@ -126,7 +126,7 @@ emitAmperePlan hdr tile p st0 = do
           $ op3 "shr.u32" rWarp rTid "5"
           $ mov ".u32" rTid "%tid.x"
           $ mov ".u32" rCy "%ctaid.y"
-          $ mov ".u32" rCx "%ctaid.x" s26
+          $ mov ".u32" rCx "%ctaid.x" smem
       tilePairs = [(mi, ni) | mi <- rangeN p.mTiles, ni <- rangeN p.nTiles]
       (accs, s28) = allocTileAccs tilePairs s27
       (a0, s29) = rB32 s28; (a1, s30) = rB32 s29; (a2, s31) = rB32 s30; (a3, s32) = rB32 s31
@@ -151,12 +151,11 @@ emitAmperePlan hdr tile p st0 = do
         in insn ("cp.async.cg.shared.global [" ++ rDstS ++ "], [" ++ rdSrc ++ "], 16, " ++ pIgnore ++ ";")
            $ insn ("selp.b64 " ++ rdSrc ++ ", " ++ base ++ ", " ++ rdSrc ++ ", " ++ pIgnore ++ ";")
            $ emitMatAddr rdT1 base rdRow stride rdCol "1" rdSrc bounds
-      emitChunk : CuteSwizzle -> String -> String -> Nat -> PtxState -> PtxState
-      emitChunk sw kbR stage ch s =
-        let (packets, bits) = rowPackets sw
-            (base, rows) = case sw of
-              Swizzle243 => (rSmA0, p.aRowsPerChunk)
-              Swizzle343 => (rSmB0, p.bRowsPerChunk)
+      emitChunk : Bool -> String -> String -> Nat -> PtxState -> PtxState
+      emitChunk lhs kbR stage ch s =
+        let sw = if lhs || tr then Swizzle243 else Swizzle343
+            (packets, bits) = rowPackets sw
+            (base, rows) = if lhs then (rSmA0, p.aRowsPerChunk) else (rSmB0, p.bRowsPerChunk)
             sa = op3 "shl.b32" rColL rTmp "3"
                $ op3 "and.b32" rTmp rTid (show (minus packets 1))
                $ addRowChunk rRowL (ch * rows)
@@ -168,13 +167,13 @@ emitAmperePlan hdr tile p st0 = do
                 $ op3 "add.u32" rDstS base stage
                 $ emitCuteSwizzlePtx sw rOff rSwzT rSwz sb
             sd = op2 "cvt.u64.u32" rdCol rColL (op2 "cvt.u64.u32" rdRow rRowL dst)
-        in case sw of
-          Swizzle243 => copyVector rdA rdM rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdRowB rdRow sd
-          Swizzle343 => copyVector rdB rdK rdN $ op3 "add.u64" rdCol rdColB rdCol $ op3 "add.u64" rdRow kbR rdRow sd
+        in if lhs then copyVector rdA rdM rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdRowB rdRow sd
+           else if tr then copyVector rdB rdN rdK $ op3 "add.u64" rdCol kbR rdCol $ op3 "add.u64" rdRow rdColB rdRow sd
+           else copyVector rdB rdK rdN $ op3 "add.u64" rdCol rdColB rdCol $ op3 "add.u64" rdRow kbR rdRow sd
       emitAsyncStage : String -> String -> String -> PtxState -> PtxState
       emitAsyncStage kbR stAOff stBOff s0 =
-        let sA = foldl (\s, ch => emitChunk Swizzle243 kbR stAOff ch s) s0 (rangeN p.aChunks)
-            sB = foldl (\s, ch => emitChunk Swizzle343 kbR stBOff ch s) sA (rangeN p.bChunks)
+        let sA = foldl (\s, ch => emitChunk True kbR stAOff ch s) s0 (rangeN p.aChunks)
+            sB = foldl (\s, ch => emitChunk False kbR stBOff ch s) sA (rangeN p.bChunks)
         in insn "cp.async.commit_group;" sB
       emitPrologueStage : Nat -> PtxState -> PtxState
       emitPrologueStage stIdx s0 =
@@ -198,15 +197,24 @@ emitAmperePlan hdr tile p st0 = do
                      $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets Swizzle243) + 4))
                      $ op3 "add.u32" rRowL rRowL rLan15
                      $ op3 "add.u32" rRowL rWm (show (mi * 16)) s
-                  sB = op2 "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16" bs ("[" ++ rDstS ++ "]")
+                  bRow = if tr
+                    then op3 "add.u32" rRowL rRowL rWn
+                       $ op3 "add.u32" rRowL rRowL (show (ni * 8))
+                       $ op3 "and.b32" rRowL rLane "7"
+                       $ op3 "add.u32" rTmp rTmp (show kByte)
+                       $ op3 "shl.b32" rTmp rTmp "1"
+                       $ op3 "and.b32" rTmp rLane "8" sA
+                    else op3 "shl.b32" rTmp rTmp "1"
+                       $ op3 "add.u32" rTmp rWn (show (ni * 8))
+                       $ op3 "add.u32" rRowL rLan15 (show kHalf) sA
+                  sw = if tr then Swizzle243 else Swizzle343
+                  bLoad = "ldmatrix.sync.aligned.m8n8.x2" ++ (if tr then "" else ".trans") ++ ".shared.b16"
+                  sB = op2 bLoad bs ("[" ++ rDstS ++ "]")
                      $ op3 "add.u32" rDstS rDstS rSwz
                      $ op3 "add.u32" rDstS rSmB0 rStBOff
-                     $ emitCuteSwizzlePtx Swizzle343 rOff rSwzT rSwz
+                     $ emitCuteSwizzlePtx sw rOff rSwzT rSwz
                      $ op3 "or.b32" rOff rOff rTmp
-                     $ op3 "shl.b32" rTmp rTmp "1"
-                     $ op3 "add.u32" rTmp rWn (show (ni * 8))
-                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets Swizzle343) + 4))
-                     $ op3 "add.u32" rRowL rLan15 (show kHalf) sA
+                     $ op3 "shl.b32" rOff rRowL (show (snd (rowPackets sw) + 4)) bRow
               in insn ("mma.sync.aligned.m16n8k16.row.col.f32." ++ mElem ++ "." ++ mElem ++ ".f32 "
                        ++ cs ++ ", " ++ as ++ ", " ++ bs ++ ", " ++ cs ++ ";") sB
         in foldl doTile s0 accs
@@ -267,14 +275,135 @@ emitAmperePlan hdr tile p st0 = do
         in stAcc rR1 rC1 c3 $ stAcc rR1 rC0 c2 $ stAcc rR0 rC1 c1 $ stAcc rR0 rC0 c0 sa
   Right (insn "ret;" (foldl storeTile s65 accs))
 
-export
-emitAmpereTensorMma : PtxKernelHeader -> Either String (PtxLaunchPlan, PtxState)
-emitAmpereTensorMma hdr = do
-  let MapTiledMma m = hdr.kernel.launch | _ => Left "PTX kernel has no selected MMA tile"
-      AmpereMatrix plan = m.engine | AppleMatrix => Left "PTX kernel has a Metal tile"
-  state <- emitAmperePlan hdr m plan initPtxState
+emitWarpMma : PtxKernelHeader p -> CheckedContraction p -> AmperePacking -> Either String (PtxLaunchPlan p, PtxState)
+emitWarpMma hdr m plan = do
+  state <- emitWarpPlan hdr m plan initPtxState
   let stages = m.sched.pipelineStages
       slabs = [Reserve LeftStages (stages * plan.stageBA), Reserve RightStages (stages * plan.stageBB)]
-      launch = MkPtxLaunchPlan hdr slabs 16
-                 (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK) m.sched.regsPerThread
+      launch = MkPtxLaunchPlan hdr slabs 16 (RemMmaCpAsyncZeroFill m.sched.tileN m.sched.tileK)
   Right (launch, state)
+
+-- Only a complete session can hand back instructions. Warp 0 allocates
+-- and frees the CTA's columns. Lane 0 issues, all four warps await the
+-- same epoch, and every lane drains its own row before release.
+data TensorPhase = Allocated | Complete | Drained
+data Session : TensorPhase -> Type where
+  Reserved : PtxState -> Session Allocated
+  Finished : PtxState -> Session Complete
+  Consumed : PtxState -> Session Drained
+
+writeOps : PtxState -> List String -> PtxState
+writeOps = foldl (flip insn)
+
+allocate : AmpereInputTy -> PtxState -> Session Allocated
+allocate fmt st = Reserved $ writeOps st
+  [ "{", ".reg .u32 %lane, %team, %col, %idx, %off, %tm, %phase, %desc, %addr;"
+  , ".reg .u64 %a, %b, %m, %n, %k, %x, %y, %loc, %ptr;"
+  , ".reg .pred %leader, %first, %again, %valid, %ready, %acc;"
+  , ".reg .b16 %half;", ".reg .b32 %value;"
+  , "mov.u32 %lane, %tid.x;", "setp.eq.u32 %leader, %lane, 0;"
+  , "setp.lt.u32 %first, %lane, 32;"
+  , "@%leader mbarrier.init.shared::cta.b64 [mbar_mma], 1;"
+  , "@%first tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmem_slot], 64;"
+  , "@%first tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;"
+  , "fence.proxy.async.shared::cta;", "bar.sync 0;", "ld.shared.u32 %tm, [tmem_slot];"
+  , "mov.u32 %idx, %ctaid.y;", "mul.wide.u32 %m, %idx, 128;"
+  , "mov.u32 %idx, %ctaid.x;", "mul.wide.u32 %n, %idx, 64;"
+  -- No swizzle. K-major 8x8 halfword atoms, with an 8-row stride and
+  -- the high half of K immediately after all rows of the low half.
+  , "mov.u32 %idx, smem_a;", "shr.u32 %idx, %idx, 4;", "cvt.u64.u32 %a, %idx;"
+  , "or.b64 %a, %a, 0x0000400800800000;"
+  , "mov.u32 %idx, smem_b;", "shr.u32 %idx, %idx, 4;", "cvt.u64.u32 %b, %idx;"
+  , "or.b64 %b, %b, 0x0000400800400000;"
+  , "mov.u32 %desc, " ++ (case fmt of AmpereF16 => "0x08100010"; AmpereBF16 => "0x08100490") ++ ";"
+  , "mov.u32 %phase, 0;", "mov.u64 %k, 0;", "next_k:"
+  ]
+
+-- Each pass covers 128 successive halfwords. The elected engine consumes
+-- K-major A and B even when global B has its reduction dimension first.
+stageOperand : Bool -> Bool -> Nat -> Nat -> String -> PtxState -> PtxState
+stageOperand lhs tr height stride src st =
+  let (slab, origin, mask, shift, end) = if lhs then ("smem_a", "%m", "127", "10", "2048")
+                                        else ("smem_b", "%n", "63", "9", "1024")
+      (row, col) = if lhs || tr then ("%x", "%y") else ("%y", "%x")
+      loop = "stage_" ++ slab
+  in writeOps st
+    [ "mov.u32 %idx, %lane;", loop ++ ":"
+    , "shr.u32 %off, %idx, 3;", "and.b32 %off, %off, " ++ mask ++ ";"
+    , "cvt.u64.u32 %x, %off;", "add.u64 %x, %x, " ++ origin ++ ";"
+    , "and.b32 %off, %idx, 7;", "shr.u32 %col, %idx, " ++ shift ++ ";"
+    , "mad.lo.u32 %col, %col, 8, %off;", "cvt.u64.u32 %y, %col;", "add.u64 %y, %y, %k;"
+    , "setp.lt.u64 %valid, %x, " ++ show height ++ ";"
+    , "mul.lo.u64 %loc, " ++ row ++ ", " ++ show stride ++ ";"
+    , "add.u64 %loc, %loc, " ++ col ++ ";", "shl.b64 %loc, %loc, 1;"
+    , "add.u64 %ptr, " ++ src ++ ", %loc;", "mov.b16 %half, 0;"
+    , "@%valid ld.global.b16 %half, [%ptr];"
+    , "mov.u32 %addr, " ++ slab ++ ";", "mad.lo.u32 %addr, %idx, 2, %addr;"
+    , "st.shared.b16 [%addr], %half;", "add.u32 %idx, %idx, 128;"
+    , "setp.lt.u32 %again, %idx, " ++ end ++ ";", "@%again bra.uni " ++ loop ++ ";"
+    ]
+
+multiply : CheckedContraction ProfPtxSm100a -> Bool -> Nat -> String -> String ->
+           Session Allocated -> Session Complete
+multiply m tr ldB a b (Reserved s) =
+  let sa = stageOperand True False m.rows m.lhsStride a s
+      sb = stageOperand False tr m.cols ldB b sa
+  in Finished $ writeOps sb
+    [ "fence.proxy.async.shared::cta;", "bar.sync 0;", "tcgen05.fence::after_thread_sync;"
+    , "setp.ne.u64 %acc, %k, 0;"
+    , "@%leader tcgen05.mma.cta_group::1.kind::f16 [%tm], %a, %b, %desc, %acc;"
+    , "@%leader tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [mbar_mma];"
+    , "await_mma:", "mbarrier.try_wait.parity.shared::cta.b64 %ready, [mbar_mma], %phase;"
+    , "@!%ready bra await_mma;", "tcgen05.fence::after_thread_sync;"
+    , "xor.b32 %phase, %phase, 1;", "add.u64 %k, %k, 16;"
+    , "setp.lt.u64 %again, %k, " ++ show m.inner ++ ";", "@%again bra.uni next_k;"
+    ]
+
+readOutput : CheckedContraction ProfPtxSm100a -> String -> Session Complete -> Session Drained
+readOutput m c (Finished st) = Consumed $ writeOps st
+  [ "and.b32 %team, %lane, 96;", "shl.b32 %team, %team, 16;", "add.u32 %team, %team, %tm;"
+  , "cvt.u64.u32 %x, %lane;", "add.u64 %x, %x, %m;", "setp.lt.u64 %valid, %x, " ++ show m.rows ++ ";"
+  , "mul.lo.u64 %x, %x, " ++ show m.outStride ++ ";", "mov.u32 %col, 0;", "next_col:"
+  , "add.u32 %addr, %team, %col;", "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%value}, [%addr];"
+  , "cvt.u64.u32 %y, %col;", "add.u64 %y, %y, %n;"
+  , "setp.lt.and.u64 %ready, %y, " ++ show m.cols ++ ", %valid;"
+  , "add.u64 %loc, %x, %y;", "shl.b64 %loc, %loc, 2;", "add.u64 %ptr, " ++ c ++ ", %loc;"
+  , "tcgen05.wait::ld.sync.aligned;", "@%ready st.global.b32 [%ptr], %value;"
+  , "add.u32 %col, %col, 1;", "setp.lt.u32 %again, %col, 64;", "@%again bra.uni next_col;"
+  ]
+
+release : Session Drained -> PtxState
+release (Consumed st) = writeOps st
+  [ "tcgen05.fence::before_thread_sync;", "bar.sync 0;", "tcgen05.fence::after_thread_sync;"
+  , "@%leader mbarrier.inval.shared::cta.b64 [mbar_mma];"
+  , "@%first tcgen05.dealloc.cta_group::1.sync.aligned.b32 %tm, 64;", "}", "ret;"
+  ]
+
+emitTcGen05 : PtxKernelHeader ProfPtxSm100a -> CheckedContraction ProfPtxSm100a -> TcGen05Packing ->
+              Either String (PtxLaunchPlan ProfPtxSm100a, PtxState)
+emitTcGen05 hdr m plan = do
+  let RhsStrided tr ldB = m.rhsStorage | _ => Left "tcgen05 requires strided inputs"
+  unless (natMod m.inner 16 == 0 && m.outStride >= m.cols && plan.tmemCols == 64 &&
+          plan.stageBA == 4096 && plan.stageBB == 2048 && plan.kSteps == 1)
+     (Left "tcgen05 requires complete K16 panels and a 128x64 CTA with 64 columns")
+  st <- loadValidatedParamsP hdr initPtxState
+  let param = \slot => do
+        let Just id = rootParamIdM (indexKernel hdr.kernel) hdr.kernel.body.root slot
+              | Nothing => Left "missing tcgen05 operand"
+        lookupRegP st id
+  a <- param m.desc.lhsSlot
+  b <- param m.desc.rhsSlot
+  c <- param m.desc.outBufSlot
+  let slabs = [Reserve LeftStages plan.stageBA, Reserve RightStages plan.stageBB, Reserve MbarMma 16, Reserve TmemSlot 16]
+      full = multiply m tr ldB a b (allocate plan.inTy st)
+  Right (MkPtxLaunchPlan hdr slabs 2 (RemTcGen05Tile 64 16), release (readOutput m c full))
+
+export
+emitTensorMma : PtxKernelHeader p -> CheckedContraction p -> Either String (PtxLaunchPlan p, PtxState)
+emitTensorMma hdr m = do
+  let CkDenseSingle = m.kind | _ => Left "PTX MMA requires a dense product without an epilogue"
+  case m.engine of
+    AmpereMatrix plan        => emitWarpMma hdr m plan
+    BlackwellWarpMatrix plan => emitWarpMma hdr m plan
+    TcGen05Matrix plan       => emitTcGen05 hdr m plan
+    _ => Left "non-PTX matrix engine"

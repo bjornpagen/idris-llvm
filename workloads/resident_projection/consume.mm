@@ -3,7 +3,6 @@
 // The source application emits complete backing stores. Bind each allocation
 // once, including a tied transpose, and keep it alive through completion.
 #import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
 #include <mach/mach.h>
 #include <algorithm>
 #include <charconv>
@@ -12,10 +11,8 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
-#ifdef ARRAY_ENTRY
 #include <memory>
 #include "rust/shard/Pull.h"
-#endif
 
 using Clock = std::chrono::steady_clock;
 using Samples = std::vector<double>;
@@ -65,13 +62,7 @@ static bool validIndices(NSString *role, NSData *storage, NSDictionary *op) {
   return !offsets || previous == entries;
 }
 
-#ifdef ARRAY_ENTRY
 extern "C" void ARRAY_ENTRY(void **, int64_t begin, int64_t end);
-#else
-static MTLSize sizeOf(NSArray<NSNumber *> *a) {
-  return MTLSizeMake(a[0].unsignedIntegerValue, a[1].unsignedIntegerValue, a[2].unsignedIntegerValue);
-}
-#endif
 
 int main(int argc, char **argv) {
   @autoreleasepool {
@@ -82,13 +73,9 @@ int main(int argc, char **argv) {
     };
     unsigned long iterations;
     if (argc < 2 || !positive(argv[1], iterations) || iterations < 2) return 2;
-#ifdef ARRAY_ENTRY
     uint32_t width;
     if ((argc != 3 && argc != 4) || !std::string_view(argv[2]).starts_with("--workers=") ||
         !positive(argv[2] + 10, width)) return 2;
-#else
-    if (argc != 2) return 2;
-#endif
     const auto start = Clock::now();
     size_t complete = 0;
     auto fail = [&](NSString *reason) {
@@ -102,19 +89,7 @@ int main(int argc, char **argv) {
     if (!plan) return fail(error.localizedDescription);
     NSDictionary *op = plan[@"operation"];
     NSArray *bindings = op[@"bindings"];
-#ifdef ARRAY_ENTRY
     if (![op[@"target"] isEqual:@"cpu"]) return fail(@"expected a CPU product");
-#else
-    if (![op[@"target"] isEqual:@"metal"]) return fail(@"expected a Metal product");
-    // An empty launch has a manifest only. It publishes no backing files.
-    if ([plan[@"empty"] boolValue]) {
-      for (NSDictionary *b in bindings)
-        if ([b[@"role"] isEqual:@"output"] && [b[@"backingBytes"] unsignedIntegerValue])
-          return fail(@"empty grid has a nonempty result");
-      puts("empty result, no GPU submission");
-      return 0;
-    }
-#endif
     NSMutableDictionary *allocs = [NSMutableDictionary dictionary];
     // The CPU argument table borrows raw bytes through the last join and
     // result read. ARC must retain the backing allocations for this scope.
@@ -159,10 +134,8 @@ int main(int argc, char **argv) {
       auto bytes = alignment[slot].unsignedIntegerValue;
       return base && bytes && base % bytes == 0;
     };
-    Samples wall, gpu;
+    Samples wall;
     wall.reserve(iterations);
-    gpu.reserve(iterations);
-#ifdef ARRAY_ENTRY
     std::vector<void *> args;
     for (NSMutableData *b in buffers) {
       void *base = b.mutableBytes;
@@ -181,83 +154,22 @@ int main(int argc, char **argv) {
     std::unique_ptr<IdrisRtShardRuntime, decltype(closePool)> pool(idris_rt_shard_admit(&request, nullptr, &grant));
     if (!pool) return fail([NSString stringWithFormat:@"CPU width %u refused (%u)", width, grant.refusal]);
     printf("workers=%u row_span=%lld ", grant.admitted, span);
-#else
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (!device) return fail(@"no Metal device");
-    MTLCompileOptions *options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_2;
-    options.mathMode = MTLMathModeSafe;
-    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-    NSString *source = [NSString stringWithContentsOfFile:@"kernel.metal" encoding:NSUTF8StringEncoding error:&error];
-    if (!source) return fail(error.localizedDescription);
-    id<MTLLibrary> lib = [device newLibraryWithSource:source options:options error:&error];
-    if (!lib) return fail(error.localizedDescription);
-    id<MTLFunction> fn = [lib newFunctionWithName:op[@"planName"]];
-    if (!fn) return fail(@"missing kernel entry");
-    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline) return fail(error.localizedDescription);
-    if (pipeline.threadExecutionWidth != [plan[@"simdWidth"] unsignedIntegerValue])
-      return fail(@"Metal SIMD width differs from the compiled schedule");
-    id<MTLCommandQueue> queue = [device newCommandQueue];
-    if (!queue) return fail(@"cannot create command queue");
-    MTLSize grid = sizeOf(plan[@"grid"]), block = sizeOf(plan[@"block"]), limit = device.maxThreadsPerThreadgroup;
-    if (!grid.width || !grid.height || !grid.depth || !block.width || !block.height || !block.depth ||
-        block.width > limit.width || block.height > limit.height || block.depth > limit.depth ||
-        block.width * block.height * block.depth > pipeline.maxTotalThreadsPerThreadgroup ||
-        pipeline.staticThreadgroupMemoryLength > device.maxThreadgroupMemoryLength)
-      return fail(@"launch exceeds device or pipeline capabilities");
-    NSMapTable *bound = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
-                                             valueOptions:NSPointerFunctionsStrongMemory];
-    NSMutableArray<id<MTLBuffer>> *slots = [NSMutableArray array];
-    for (NSMutableData *b in buffers) {
-      id<MTLBuffer> buf = [bound objectForKey:b];
-      if (!buf) {
-        buf = [device newBufferWithBytes:b.bytes length:b.length options:MTLResourceStorageModeShared];
-        if (!buf) return fail(@"Metal allocation failed");
-        [bound setObject:buf forKey:b];
-      }
-      if (buf.length != b.length || !aligned(slots.count, buf.gpuAddress)) return fail(@"Metal binding layout");
-      [slots addObject:buf];
-    }
-    printf("device=%s simd_width=%lu scratch_bytes=%lu ", device.name.UTF8String,
-           pipeline.threadExecutionWidth, pipeline.staticThreadgroupMemoryLength);
-#endif
     const double setup = elapsed(start);
     for (; complete < iterations; ++complete) @autoreleasepool {
       const auto submit = Clock::now();
-#ifdef ARRAY_ENTRY
       if (!idris_rt_shard_run_rows(pool.get(), &rowPlan, args.data()))
         return fail(@"CPU row dispatch failed");
       wall.push_back(elapsed(submit));
-#else
-      id<MTLCommandBuffer> cb = [queue commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      if (!enc) return fail(@"cannot encode");
-      [enc setComputePipelineState:pipeline];
-      for (NSUInteger i = 0; i < slots.count; ++i) [enc setBuffer:slots[i] offset:0 atIndex:i];
-      [enc dispatchThreadgroups:grid threadsPerThreadgroup:block];
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      wall.push_back(elapsed(submit));
-      if (cb.status != MTLCommandBufferStatusCompleted) return fail(cb.error.localizedDescription);
-      gpu.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
-#endif
     }
     printf("completed=%zu/%lu setup_us=%.3f backing_bytes=%lu footprint_bytes=%llu outputs=%lu",
            complete, iterations, setup, backingBytes, footprint(), resultBytes / sizeof(float));
     for (auto [slot, bytes] : results) {
-#ifdef ARRAY_ENTRY
       const void *values = args[slot];
-#else
-      const void *values = slots[slot].contents;
-#endif
       double sum = 0;
       for (NSUInteger i = 0; i < bytes / sizeof(float); ++i) sum += readAt<float>(values, i);
       printf(" %s_sum=%.17g", [bindings[slot][@"slot"] UTF8String], sum);
     }
     report("host", wall);
-    if (!gpu.empty()) report("gpu", gpu);
     puts("");
     return 0;
   }

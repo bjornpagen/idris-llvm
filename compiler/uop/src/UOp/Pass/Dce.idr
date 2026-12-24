@@ -49,7 +49,7 @@ isMustKeepStmt permit ins = case ins of
   InstExtCall (RustCall _) => True
   InstExtCall (BuiltinCall b) =>
     let sym = builtinExtSym b in not (canEliminate sym.effects) || extSymInvalidatesHeapReads sym
-  InstBarrier _ => True
+  InstSync _ => True
   InstShuffle _ => True
   InstRange _ _ => True
   InstReduce _ _ _ => True
@@ -60,8 +60,8 @@ public export
 applyAlwaysKept _ = Refl
 
 public export
-0 barrierAlwaysKept : (permit : CallPermissions) -> (sc : MemScope) ->
-                      isMustKeepStmt permit (InstBarrier sc) = True
+0 barrierAlwaysKept : (permit : CallPermissions) -> (sc : Sync) ->
+                      isMustKeepStmt permit (InstSync sc) = True
 barrierAlwaysKept _ _ = Refl
 
 public export

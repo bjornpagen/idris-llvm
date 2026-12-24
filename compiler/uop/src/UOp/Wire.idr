@@ -25,7 +25,7 @@ import UOp.Types
 ||| A function body has the same layout in every enclosing container.
 public export
 wireVersion : Bits8
-wireVersion = 17
+wireVersion = 18
 
 public export
 uirMagic : List Bits8
@@ -87,6 +87,7 @@ data TagKind
   | TagOp
   | TagOwnership
   | TagRgnKind
+  | TagSync
 
 tagKindCode : TagKind -> Bits8
 tagKindCode TagBool       = 0
@@ -117,6 +118,7 @@ tagKindCode TagShuffle    = 24
 tagKindCode TagOp         = 25
 tagKindCode TagOwnership  = 26
 tagKindCode TagRgnKind    = 27
+tagKindCode TagSync       = 28
 
 public export
 Eq TagKind where
@@ -147,6 +149,7 @@ Show TagKind where
   show TagDrop       = "drop"
   show TagFrame      = "frame"
   show TagMemScope   = "mem_scope"
+  show TagSync       = "sync"
   show TagCacheHint  = "cache_hint"
   show TagShuffle    = "shuffle"
   show TagOp         = "op"
@@ -946,7 +949,7 @@ encodeFields (InstDrop dk)          = [dropKindCode dk]
 encodeFields (InstReuse s c m)      = encodeNat s ++ encodeNat c ++ encodeReusePlan m
 encodeFields (InstHole hk)          = encodeHoleKind hk
 encodeFields (InstFrameOp fk n)       = frameKindCode fk :: encodeNat n
-encodeFields (InstBarrier sc)       = [memScopeCode sc]
+encodeFields (InstSync sc)       = [syncCode sc]
 encodeFields (InstExchange sc ch)     = [memScopeCode sc, cacheHintCode ch]
 encodeFields (InstShuffle sm)       = [shuffleModeCode sm]
 
@@ -1040,7 +1043,7 @@ decodeFields op rest = case op of
       bindE (decodeTag TagFrame frameKindFromCode rest) $ \(fk, r1) =>
       bindE (decodeNat r1) $ \(n, r2) =>
       Right (InstFrameOp fk n, r2)
-    OpBarrier => bindE (decodeTag TagMemScope memScopeFromCode rest) $ \(sc, r1) => Right (InstBarrier sc, r1)
+    OpSync => bindE (decodeTag TagSync syncFromCode rest) $ \(sc, r1) => Right (InstSync sc, r1)
     OpExchange =>
       bindE (decodeTag TagMemScope memScopeFromCode rest) $ \(sc, r1) =>
       bindE (decodeTag TagCacheHint cacheHintFromCode r1) $ \(ch, r2) =>

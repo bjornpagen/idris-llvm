@@ -85,7 +85,7 @@ public export
 applyInvalidatesHeapReads = Refl
 
 public export
-0 barrierInvalidatesHeapReads : (sc : MemScope) -> instInvalidatesHeapReads (InstBarrier sc) = True
+0 barrierInvalidatesHeapReads : (sc : Sync) -> instInvalidatesHeapReads (InstSync sc) = True
 barrierInvalidatesHeapReads _ = Refl
 
 public export
@@ -93,7 +93,7 @@ public export
 applyNeverHashCons _ = Refl
 
 public export
-0 barrierNeverHashCons : (t : Ty) -> (sc : MemScope) -> isRecipe t (InstBarrier sc) = False
+0 barrierNeverHashCons : (t : Ty) -> (sc : Sync) -> isRecipe t (InstSync sc) = False
 barrierNeverHashCons _ _ = Refl
 
 public export

@@ -223,7 +223,7 @@ block part op i height tag j lanes =
 
 dot : RowPartition -> CpuDot hw -> List String
 dot part op =
-  let s = op.decision.sched in
+  let s = op.decision in
   interval "m" "%begin" "%end" s.tileM $ \tag, i, h =>
     tiles (tag ++ ".n") part.cols s.tileN (block part op i h)
 
@@ -276,7 +276,7 @@ segment offsets indices weights samples =
      ["  %successor = add i64 %row, 1"] ++ fetch "i64" "%hi" offsets "%successor" ++
      ["  %count = sub i64 %hi, %lo"] ++ reduce "col" "%count" "float" "%seed" ["%row.sum"] term
 
-arrayBody : HwProfile -> RowPartition -> ArrayAction -> List String
+arrayBody : CpuProfileId -> RowPartition -> ArrayAction -> List String
 arrayBody hw part action =
   let rows = interval "row" "%begin" "%end"
   in case action of
@@ -300,9 +300,9 @@ arrayBody hw part action =
 export
 emitCpuContraction : VerifiedKernel -> List LaunchArg -> Either String String
 emitCpuContraction verified args = do
-  let hw = hwProfileForTarget (kernelTarget verified)
-      fg = verified.graph
-  kernel <- planCpuKernel verified args
+  Right hw <- pure (admitCpuProfile (hwTargetId (kernelTarget verified))) | Left err => Left (show err)
+  let fg = verified.graph
+  kernel <- planCpuKernel hw verified args
   name <- dispatchName fg.fnName
   -- A worker with no output rows has no views to borrow.
   let body = case (kernel.partition.rows, kernel.partition.cols) of

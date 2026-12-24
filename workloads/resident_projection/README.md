@@ -6,12 +6,12 @@ Run `./dev runtime` and `./dev devices` at the repository root on arm64 macOS. T
 
 ```sh
 workloads/resident_projection/run.sh cpu dynamic product 17 53 37 --workers=2
-workloads/resident_projection/run.sh metal dynamic scatter 17 53 23
+workloads/resident_projection/run.sh metal-m2-max dynamic scatter 17 53 23
 workloads/resident_projection/run.sh sm_86 static relaxed-half 32 64 32
-workloads/resident_projection/run.sh tpu static relaxed-product 17 53 37
+workloads/resident_projection/run.sh sm_100a static relaxed-product 17 53 37
 ```
 
-The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. CPU also requires an exact worker count including the caller. In the artifact directory run `./consume 41 --workers=2` for CPU or `./consume 41` for Metal. The GPU grid comes from the verified kernel. PTX and StableHLO stop at source emission.
+The arguments are backend, row binding, operation, M, K and N. Only M can be dynamic. CPU requires an exact worker count including the caller. In the artifact directory run `./consume 41 --workers=2` for CPU. Metal requires `./dev metal-run` and uses the array runner below. The GPU grid comes from the verified kernel. PTX stops at source emission.
 
 Build `build/dev/runtime/libidris_rt.a` from this checkout or set `IDRIS_LLVM_RUNTIME_DIR` to its directory. Use `--workers=1` for the caller alone. A missing, zero or unavailable physical width fails. Setup includes opening the pool. Each nonempty call uses the admitted partition and joins before output reuse. An optional span limits each callback to whole rows with the original backing addresses, as in `./consume 41 --workers=2 5`.
 
@@ -65,13 +65,13 @@ Pass the generated files to the GPU checker.
 ./dev gpu-check "$metal_dir/kernel.metal" "$ptx_dir/kernel.ptx"
 ```
 
-Set `metal_dir` and `ptx_dir` to the artifact directories printed for the Metal and sm_86 runs. The checker inspects compiled Metal pipeline limits on macOS and checks PTX source. Offline Metal warnings and PTX assembly diagnostics require their respective tools. Running the consumer is a separate step.
+Set `metal_dir` and `ptx_dir` to the artifact directories printed for the Metal and sm_86 runs. The checker requires the offline Metal compiler for Metal inputs and `ptxas` for PTX. Running the consumer is a separate step.
 
 The ordinary [pipeline](../../compiler/uop/src/UOp/Pass/Pipeline.idr) runs array fusion before ownership and tail transformation. [Counted](../../compiler/uop/src/UOp/Pass/Counted.idr) takes the narrow backedge form available after the tail pass, before frame planning. It keeps the original lowering when its conditions fail. This is CPU-only.
 
-The explicit bridge checks each concrete view against its backing. [Kernel verification](../../compiler/uop/src/UOp/Schedule/Contraction.idr) keeps the graph together with its array operation, seeded product or reason a specialized match failed. All four backends consume that classification. An unsupported contraction can still be a legal elementwise GPU loop.
+The explicit bridge checks each concrete view against its backing. [Kernel verification](../../compiler/uop/src/UOp/Schedule/Contraction.idr) keeps the graph together with its array operation, seeded product or reason a specialized match failed. All three backends consume that classification. An unsupported contraction can still be a legal elementwise GPU loop.
 
-LLVM takes the checked CPU plan through `emitArrayModule` into a single dispatch entry. Its argument table contains original backing pointers followed by the runtime dimension when present. The caller supplies absolute bounds with `0 <= begin <= end <= M`. Independent output rows can be partitioned without rebasing inputs. Metal and PTX receive verified kernel specifications with physical launch geometry. StableHLO can stream a strict strided fold one column at a time. A zero column stride lets it gather the repeated column once. Nonempty strict floating-point products still require an ordered implementation.
+LLVM takes the checked CPU plan through `emitArrayModule` into a single dispatch entry. Its argument table contains original backing pointers followed by the runtime dimension when present. The caller supplies absolute bounds with `0 <= begin <= end <= M`. Independent output rows can be partitioned without rebasing inputs. Metal and PTX receive verified kernel specifications with physical launch geometry. Nonempty strict floating-point products require an ordered implementation.
 
 ## Operations and storage
 

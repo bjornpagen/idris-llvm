@@ -44,7 +44,6 @@ modules
   , UOp.Proof.Algebra
   , UOp.Proof.Targets
   , UOp.Proof.Quant
-  , UOp.Proof.TpuV7
   , UOp.Proof.All
   , UOp.Schedule.Spec
   , UOp.Schedule.Legality
@@ -155,14 +154,8 @@ modules
   , UOp.Emit.PTX.Mma
   , UOp.Emit.PTX.Kernel
   , UOp.Emit.PTX.BlackwellDequant
-  , UOp.Emit.PTX.Blackwell
   , UOp.Emit.PTX.BlackwellTest
   , UOp.Emit.PTX
-  , UOp.Emit.TPU.Types
-  , UOp.Emit.TPU.StableHLO
-  , UOp.Emit.TPU.Mosaic
-  , UOp.Emit.TPU.Kernels
-  , UOp.Emit.TPU.Test
   , UOp.Examples
   , UOp.BoundsCheck
   , UOp.Main

@@ -1,11 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Verified 45-op UOp contraction workload builder and Metal shader emitter.
-|||
-||| Every kernel is constructed as a pure closed-45-op `FnGraph`, checked via
-||| the compiler's target-specific middle end, extracted strictly through
-||| `extractGpuKernelFromFn` (zero name matching, zero fabricated `CheckedContraction`),
-||| and emitted strictly through `UOp.Emit.Metal`.
+||| Verify closed array workloads, admit each explicit launch, then emit Metal.
 module EmitContractions
 
 import Array.Device.Graph
@@ -101,40 +96,18 @@ geluCoeffBits : GeluCoeff -> Bits64
 geluCoeffBits GeluCoeffCanonical = f64GeluCoeffBits
 geluCoeffBits GeluCoeffCorrupted = f64BadGeluCoeffBits
 
-||| Honest floating-point reduction ordering & approximation contract on `OpReduce`:
-||| - `OrderStrictFmaOnly`: `nfFpContractFlag` (512) ONLY — FMA allowed; strict order preserved.
-||| - `OrderReassocOnly`: `nfReduceReassocFlag` (4096) ONLY — associative lane/warp reordering only.
-||| - `OrderReassocApprox`: `nfReduceReassocFlag .|. nfApproxMathFlag` (20480) — associative
-|||   reordering + online exp/rescaling.
 data ReduceOrder
   = OrderStrictFmaOnly
   | OrderReassocOnly
   | OrderReassocApprox
 
-reduceOrderFlags : ReduceOrder -> Bits16
-reduceOrderFlags OrderStrictFmaOnly = UOp.Op.nfFpContractFlag
-reduceOrderFlags OrderReassocOnly   = UOp.Op.nfReduceReassocFlag
-reduceOrderFlags OrderReassocApprox = UOp.Op.nfReduceReassocFlag
-                                      .|. UOp.Op.nfApproxMathFlag
+reduceOrder : ReduceOrder -> FpContract
+reduceOrder OrderStrictFmaOnly = MkFpContract True False False False False
+reduceOrder OrderReassocOnly   = MkFpContract False True False False False
+reduceOrder OrderReassocApprox = MkFpContract False True False True False
 
-data EmitProfile = EmitM2Live | EmitM6Smoke | EmitM4CoopSmoke
+data EmitProfile = EmitM2Live | EmitM5Simd | EmitM5Coop
 
-profileTarget : EmitProfile -> HwTarget
-profileTarget EmitM2Live      = targetHardware (TgtMetal MetalM2)
-profileTarget EmitM6Smoke     = targetMetalM6
-profileTarget EmitM4CoopSmoke = targetMetalM6
-
-profileEmitter : EmitProfile -> List GpuKernelSpec -> Either String String
-profileEmitter EmitM2Live      = emitMetal
-profileEmitter EmitM6Smoke     = emitMetalM6
-profileEmitter EmitM4CoopSmoke = emitMetal4CoopTensor
-
-||| Honest dense contraction execution contract (replaces conflated `ModeMmaContract`).
-||| - `DenseExact`: `flags = 0` (exact sequential order, no FMA, no MMA).
-||| - `DenseContractOnly`: `flags = 512` (FMA ONLY — does NOT authorize reassociation or MMA).
-||| - `DenseReassocOnly`: `flags = 4096` (Reassociation ONLY — does NOT authorize FMA or MMA).
-||| - `DenseRelaxedMma`: `flags = 4608` (FMA + Reassociation for MMA matching exact declared `accTy`).
-||| - `DenseRelaxedMmaWiden`: `flags = 37376` (`4608 | 32768`, explicit `TF16 -> TF32` accumulator widening).
 data DenseMode
   = DenseExact
   | DenseContractOnly
@@ -142,13 +115,19 @@ data DenseMode
   | DenseRelaxedMma      RhsLayout EmitProfile
   | DenseRelaxedMmaWiden RhsLayout EmitProfile
 
-denseModeFlags : DenseMode -> Bits16
-denseModeFlags DenseExact                 = 0
-denseModeFlags DenseContractOnly          = UOp.Op.nfFpContractFlag
-denseModeFlags DenseReassocOnly           = UOp.Op.nfReduceReassocFlag
-denseModeFlags (DenseRelaxedMma _ _)      = UOp.Op.nfRelaxedMmaFlag
-denseModeFlags (DenseRelaxedMmaWiden _ _) = UOp.Op.nfRelaxedMmaFlag
-                                            .|. UOp.Op.nfAllowAccWidenFlag
+matrixArithmetic : FpContract
+matrixArithmetic = MkFpContract True True False False False
+
+denseArithmetic : DenseMode -> FpContract
+denseArithmetic DenseExact = fpContractStrict
+denseArithmetic DenseContractOnly = reduceOrder OrderStrictFmaOnly
+denseArithmetic DenseReassocOnly = reduceOrder OrderReassocOnly
+denseArithmetic (DenseRelaxedMma _ _) = matrixArithmetic
+denseArithmetic (DenseRelaxedMmaWiden _ _) = { allowAccWiden := True } matrixArithmetic
+
+bufferZero : (dt : BufferDType) -> RegionId -> BuildM (Operand (bufferTy dt))
+bufferZero (BufFloat dt) = floatValue (floatTy dt) {flt = floatProof dt} 0
+bufferZero BufI64 = extent 0
 
 denseModeLayout : DenseMode -> RhsLayout
 denseModeLayout (DenseRelaxedMma lay _)      = lay
@@ -347,7 +326,7 @@ workloadMeta (WDense m n k prec (DenseRelaxedMma layout prof)) =
                                               (_,     RhsBlockedN _) => KindDenseBlk64
              _          => KindEmitOnly
       af = case prof of
-             EmitM4CoopSmoke => AccFragCoopTensor
+             EmitM5Coop => AccFragCoopTensor
              _               => case ps.accDt of
                                   DtF16 => AccFragHalf8x8
                                   _     => AccFragFloat8x8
@@ -361,7 +340,7 @@ workloadMeta (WDense m n k prec (DenseRelaxedMmaWiden layout prof)) =
                              RhsBlockedN _ => KindDenseBlk64
              _          => KindEmitOnly
       af = case prof of
-             EmitM4CoopSmoke => AccFragCoopTensor
+             EmitM5Coop => AccFragCoopTensor
              _               => AccFragFloat8x8
   in MkWorkloadMeta kd prof (BufFloat ps.inDt) (BufFloat ps.outDt) m n k ExpectTiledMma af
 workloadMeta (WDense m n k prec DenseExact) =
@@ -458,41 +437,41 @@ emitGeGluF32 coeff r g u = do
 
 mkDenseFn : String -> Nat -> Nat -> Nat -> DensePrec -> DenseMode -> FnGraph
 mkDenseFn nm m n k prec mode =
-  denseGraph nm (FixedRows m) n k prec (denseModeLayout mode) (denseModeFlags mode) f64PosZeroBits
+  denseGraph nm (FixedRows m) n k prec (denseModeLayout mode) (denseArithmetic mode) f64PosZeroBits
 
 ||| Elementwise GeGLU on packed GateUp output `H[m, 2*halfCols] -> Out[m, halfCols]`.
 mkGeGluFn : String -> Nat -> Nat -> FnGraph
 mkGeGluFn nm rows halfCols =
   let fArr     = TLArray 1 TF32
       fullCols = halfCols + halfCols
-  in buildFnGraph nm [(fArr, Borrow), (fArr, Unique)] TUnit $ do
-       pH    <- emitParam 0 Borrow fArr 0
-       pO    <- emitParam 1 Unique fArr 0
+  in buildFnGraph nm TUnit $ do
+       pH    <- blockParam fArr Borrow
+       pO    <- blockParam fArr Unique
        cM    <- emitI64 (cast rows) 0
        cN    <- emitI64 (cast halfCols) 0
        cFull <- emitI64 (cast fullCols) 0
-       pI    <- emitParam 0 Borrow i64T 1
-       pJ    <- emitParam 0 Borrow i64T 2
-       hRow  <- emitAlu AluMul i64T 2 [pI, cFull]
-       gIx   <- emitAlu AluAdd i64T 2 [hRow, pJ]
+       pI    <- blockParam i64T Borrow
+       pJ    <- blockParam i64T Borrow
+       hRow  <- emitAlu AluMul i64T 2 [pI.argId, cFull]
+       gIx   <- emitAlu AluAdd i64T 2 [hRow, pJ.argId]
        uBase <- emitAlu AluAdd i64T 2 [hRow, cN]
-       uIx   <- emitAlu AluAdd i64T 2 [uBase, pJ]
-       gV    <- emitLoad TF32 2 pH gIx
-       uV    <- emitLoad TF32 2 pH uIx
+       uIx   <- emitAlu AluAdd i64T 2 [uBase, pJ.argId]
+       gV    <- emitLoad TF32 2 pH.argId gIx
+       uV    <- emitLoad TF32 2 pH.argId uIx
        res   <- emitGeGluF32 GeluCoeffCanonical 2 gV uV
-       oRow  <- emitAlu AluMul i64T 2 [pI, cN]
-       oIx   <- emitAlu AluAdd i64T 2 [oRow, pJ]
-       stO   <- emitStore 2 pO oIx res
+       oRow  <- emitAlu AluMul i64T 2 [pI.argId, cN]
+       oIx   <- emitAlu AluAdd i64T 2 [oRow, pJ.argId]
+       stO   <- emitStore 2 pO.argId oIx res
        r2t   <- emitUnitRet 2
-       rnN   <- emitRange nfGpuKernel AxisGlobal 1 cN 2
+       rnN   <- emitRange AxisGlobal 1 cN 2
        r1t   <- emitUnitRet 1
-       rnM   <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       rnM   <- emitRange AxisGlobal 0 cM 1
        r0t   <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pH, pO] [rnM]          r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody [pI]     [rnN]          r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody [pJ]     [gV, uV, stO]  r2t ]
+       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pH, pO] [] [rnM]          r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody [pI] []     [rnN]          r1t
+            , MkRegionNode 2 (Just 1) RgnRangeBody [pJ] []     [gV, uV, stO]  r2t ]
 
-||| Single-kernel fused GateUp + GeGLU with two `OpReduce AcAdd`s (`nfRelaxedMmaFlag = 4608`)
+||| Single-kernel fused GateUp + GeGLU with two `OpReduce AcAdd`s
 ||| over packed weights `B[K, 2*halfCols]` (`RhsNormal`) or `B[2*halfCols, K]`
 ||| (`RhsTransposed`). Widens narrow inputs to `TF32` inside both reductions,
 ||| evaluates overflow-safe GeGLU in `TF32`, and narrows post-activation when `outT /= TF32`.
@@ -510,52 +489,52 @@ mkGateUpGeGluFusedWithCoeff nm rows halfCols inner prec layout {unblocked} coeff
       aT       = TLArray 1 inT
       oT       = TLArray 1 outT
       fullCols = halfCols + halfCols
-      redFl    = UOp.Op.nfRelaxedMmaFlag
-  in buildFnGraph nm [(aT, Borrow), (aT, Borrow), (oT, Unique)] TUnit $ do
-       pA        <- emitParam 0 Borrow aT 0
-       pB        <- emitParam 1 Borrow aT 0
-       pO        <- emitParam 2 Unique oT 0
+      redFl    = matrixArithmetic
+  in buildFnGraph nm TUnit $ do
+       pA        <- blockParam aT Borrow
+       pB        <- blockParam aT Borrow
+       pO        <- blockParam oT Unique
        cM        <- emitI64 (cast rows) 0
        cN        <- emitI64 (cast halfCols) 0
        cK        <- extent inner 0
        rhsStride <- gateUpRhsStride layout unblocked fullCols cK.ref
-       pI        <- emitParam 0 Borrow i64T 1
-       pJ        <- emitParam 0 Borrow i64T 2
-       z0        <- emitZero TF32 2
-       jUp       <- emitAlu AluAdd i64T 2 [pJ, cN]
+       pI        <- blockParam i64T Borrow
+       pJ        <- blockParam i64T Borrow
+       z0        <- floatValue TF32 0 2
+       jUp       <- emitAlu AluAdd i64T 2 [pJ.argId, cN]
        pK1       <- reductionIndex 3
-       iK1       <- emitAlu AluMul i64T 3 [pI, cK.ref]
+       iK1       <- emitAlu AluMul i64T 3 [pI.argId, cK.ref]
        aIx1      <- emitAlu AluAdd i64T 3 [iK1, pK1.counter]
-       aV1       <- emitLoad inT 3 pA aIx1
-       bIx1      <- emitRhsIndex layout 3 pK1.counter pJ rhsStride cK.ref
-       bV1       <- emitLoad inT 3 pB bIx1
+       aV1       <- emitLoad inT 3 pA.argId aIx1
+       bIx1      <- emitRhsIndex layout 3 pK1.counter pJ.argId rhsStride cK.ref
+       bV1       <- emitLoad inT 3 pB.argId bIx1
        aW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 aV1 else pure aV1
        bW1       <- if inT /= TF32 then emitCast CastNumWiden TF32 3 bV1 else pure bV1
        pr1       <- aluValue AluFMul TF32 3 [aW1, bW1]
        (redGate, body3) <- emitReduce redFl AcAdd 2 cK z0 3 pK1 [aV1, bV1] pr1
        pK2       <- reductionIndex 4
-       iK2       <- emitAlu AluMul i64T 4 [pI, cK.ref]
+       iK2       <- emitAlu AluMul i64T 4 [pI.argId, cK.ref]
        aIx2      <- emitAlu AluAdd i64T 4 [iK2, pK2.counter]
-       aV2       <- emitLoad inT 4 pA aIx2
+       aV2       <- emitLoad inT 4 pA.argId aIx2
        bIx2      <- emitRhsIndex layout 4 pK2.counter jUp rhsStride cK.ref
-       bV2       <- emitLoad inT 4 pB bIx2
+       bV2       <- emitLoad inT 4 pB.argId bIx2
        aW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 aV2 else pure aV2
        bW2       <- if inT /= TF32 then emitCast CastNumWiden TF32 4 bV2 else pure bV2
        pr2       <- aluValue AluFMul TF32 4 [aW2, bW2]
        (redUp, body4) <- emitReduce redFl AcAdd 2 cK z0 4 pK2 [aV2, bV2] pr2
        resF32    <- emitGeGluF32 coeff 2 redGate.ref redUp.ref
-       resOut    <- if outT /= TF32 then emitCast CastNumNarrow outT 2 resF32 else pure resF32
-       oRow      <- emitAlu AluMul i64T 2 [pI, cN]
-       oIx       <- emitAlu AluAdd i64T 2 [oRow, pJ]
-       stO       <- emitStore 2 pO oIx resOut
+       resOut    <- if outT /= TF32 then convertFloat CastNumNarrow ps.outDt 2 resF32 else pure resF32
+       oRow      <- emitAlu AluMul i64T 2 [pI.argId, cN]
+       oIx       <- emitAlu AluAdd i64T 2 [oRow, pJ.argId]
+       stO       <- emitStore 2 pO.argId oIx resOut
        r2t       <- emitUnitRet 2
-       rnN       <- emitRange nfGpuKernel AxisGlobal 1 cN 2
+       rnN       <- emitRange AxisGlobal 1 cN 2
        r1t       <- emitUnitRet 1
-       rnM       <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       rnM       <- emitRange AxisGlobal 0 cM 1
        r0t       <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pO] [rnM]                  r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]         [rnN]                  r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]         [redGate.ref, redUp.ref, stO]  r2t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pB, pO] [] [rnM]                  r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []         [rnN]                  r1t
+            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ] []         [redGate.ref, redUp.ref, stO]  r2t
             , body3
             , body4 ]
 
@@ -582,133 +561,133 @@ mkGateUpBadConstFn nm rows halfCols inner =
 mkSoftmaxFn : String -> ReduceOrder -> FnGraph
 mkSoftmaxFn nm ord =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrderFlags ord
-  in buildFnGraph nm [(fArr, Borrow), (fArr, Unique), (i64T, Borrow), (i64T, Borrow)] TUnit $ do
-       pX     <- emitParam 0 Borrow fArr 0
-       pO     <- emitParam 1 Unique fArr 0
-       pR     <- emitParam 2 Borrow i64T 0
-       pC     <- extentParam 3 0
-       pRow   <- emitParam 0 Borrow i64T 1
-       rOff   <- emitAlu AluMul i64T 1 [pRow, pC.ref]
+      redFl = reduceOrder ord
+  in buildFnGraph nm TUnit $ do
+       pX     <- blockParam fArr Borrow
+       pO     <- blockParam fArr Unique
+       pR     <- blockParam i64T Borrow
+       (pCArg, pC) <- typedParam i64T Borrow
+       pRow   <- blockParam i64T Borrow
+       rOff   <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
        negInf <- floatValue TF32 f64NegInfBits 1
-       z0     <- emitZero TF32 1
+       z0     <- floatValue TF32 0 1
        c1     <- reductionIndex 2
        ix1    <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1    <- loadValue TF32 2 pX ix1
+       ld1    <- loadValue TF32 2 pX.argId ix1
        (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
        c2     <- reductionIndex 3
        ix2    <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2    <- emitLoad TF32 3 pX ix2
+       ld2    <- emitLoad TF32 3 pX.argId ix2
        df2    <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
        ex2    <- aluValue AluExp TF32 3 [df2]
        (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3     <- emitParam 0 Borrow i64T 4
-       ix3    <- emitAlu AluAdd i64T 4 [rOff, c3]
-       ld3    <- emitLoad TF32 4 pX ix3
+       c3     <- blockParam i64T Borrow
+       ix3    <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
+       ld3    <- emitLoad TF32 4 pX.argId ix3
        df3    <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
        ex3    <- emitAlu AluExp TF32 4 [df3]
        dv3    <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3    <- emitStore 4 pO ix3 dv3
+       st3    <- emitStore 4 pO.argId ix3 dv3
        r4t    <- emitUnitRet 4
-       rnW    <- emitRange nfGpuKernel AxisLoop 1 pC.ref 4
+       rnW    <- emitRange AxisLoop 1 pC.ref 4
        r1t    <- emitUnitRet 1
-       rnR    <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       rnR    <- emitRange AxisGlobal 0 pR.argId 1
        r0t    <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pC.ref] [rnR]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]           [rMax.ref, rSum.ref, rnW] r1t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg] [] [rnR]             r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []           [rMax.ref, rSum.ref, rnW] r1t
             , body2
             , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3]             [ld3, st3]        r4t ]
+            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []             [ld3, st3]        r4t ]
 
 ||| Both folds and the final column loop use the temperature parameter.
 mkSoftmaxTempFn : String -> FnGraph
 mkSoftmaxTempFn nm =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrderFlags OrderReassocApprox
-  in buildFnGraph nm [(fArr, Borrow), (fArr, Unique), (i64T, Borrow), (i64T, Borrow), (TF32, Borrow)] TUnit $ do
-       pX       <- emitParam 0 Borrow fArr 0
-       pO       <- emitParam 1 Unique fArr 0
-       pR       <- emitParam 2 Borrow i64T 0
-       pC       <- extentParam 3 0
-       pInvTemp <- emitParam 4 Borrow TF32 0
-       pRow     <- emitParam 0 Borrow i64T 1
-       rOff     <- emitAlu AluMul i64T 1 [pRow, pC.ref]
+      redFl = reduceOrder OrderReassocApprox
+  in buildFnGraph nm TUnit $ do
+       pX       <- blockParam fArr Borrow
+       pO       <- blockParam fArr Unique
+       pR       <- blockParam i64T Borrow
+       (pCArg, pC) <- typedParam i64T Borrow
+       pInvTemp <- blockParam TF32 Borrow
+       pRow     <- blockParam i64T Borrow
+       rOff     <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
        negInf   <- floatValue TF32 f64NegInfBits 1
-       z0       <- emitZero TF32 1
+       z0       <- floatValue TF32 0 1
        c1       <- reductionIndex 2
        ix1      <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1      <- emitLoad TF32 2 pX ix1
-       sc1      <- aluValue AluFMul TF32 2 [ld1, pInvTemp]
+       ld1      <- emitLoad TF32 2 pX.argId ix1
+       sc1      <- aluValue AluFMul TF32 2 [ld1, pInvTemp.argId]
        (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1] sc1
        c2       <- reductionIndex 3
        ix2      <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2      <- emitLoad TF32 3 pX ix2
-       sc2      <- emitAlu AluFMul TF32 3 [ld2, pInvTemp]
+       ld2      <- emitLoad TF32 3 pX.argId ix2
+       sc2      <- emitAlu AluFMul TF32 3 [ld2, pInvTemp.argId]
        df2      <- emitAlu AluFSub TF32 3 [sc2, rMax.ref]
        ex2      <- aluValue AluExp TF32 3 [df2]
        (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3       <- emitParam 0 Borrow i64T 4
-       ix3      <- emitAlu AluAdd i64T 4 [rOff, c3]
-       ld3      <- emitLoad TF32 4 pX ix3
-       sc3      <- emitAlu AluFMul TF32 4 [ld3, pInvTemp]
+       c3       <- blockParam i64T Borrow
+       ix3      <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
+       ld3      <- emitLoad TF32 4 pX.argId ix3
+       sc3      <- emitAlu AluFMul TF32 4 [ld3, pInvTemp.argId]
        df3      <- emitAlu AluFSub TF32 4 [sc3, rMax.ref]
        ex3      <- emitAlu AluExp TF32 4 [df3]
        dv3      <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3      <- emitStore 4 pO ix3 dv3
+       st3      <- emitStore 4 pO.argId ix3 dv3
        r4t      <- emitUnitRet 4
-       rnW      <- emitRange nfGpuKernel AxisLoop 1 pC.ref 4
+       rnW      <- emitRange AxisLoop 1 pC.ref 4
        r1t      <- emitUnitRet 1
-       rnR      <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       rnR      <- emitRange AxisGlobal 0 pR.argId 1
        r0t      <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pC.ref, pInvTemp] [rnR]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]                     [rMax.ref, rSum.ref, rnW] r1t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg, pInvTemp] [] [rnR]             r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                     [rMax.ref, rSum.ref, rnW] r1t
             , body2
             , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3]                       [ld3, st3]        r4t ]
+            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []                       [ld3, st3]        r4t ]
 
 ||| The intervening store must execute before the second reduction.
 mkSoftmaxAuxStoreFn : String -> FnGraph
 mkSoftmaxAuxStoreFn nm =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrderFlags OrderReassocApprox
-  in buildFnGraph nm [(fArr, Borrow), (fArr, Unique), (fArr, Unique), (i64T, Borrow), (i64T, Borrow)] TUnit $ do
-       pX      <- emitParam 0 Borrow fArr 0
-       pO      <- emitParam 1 Unique fArr 0
-       pRowMax <- emitParam 2 Unique fArr 0
-       pR      <- emitParam 3 Borrow i64T 0
-       pC      <- extentParam 4 0
-       pRow    <- emitParam 0 Borrow i64T 1
-       rOff    <- emitAlu AluMul i64T 1 [pRow, pC.ref]
+      redFl = reduceOrder OrderReassocApprox
+  in buildFnGraph nm TUnit $ do
+       pX      <- blockParam fArr Borrow
+       pO      <- blockParam fArr Unique
+       pRowMax <- blockParam fArr Unique
+       pR      <- blockParam i64T Borrow
+       (pCArg, pC) <- typedParam i64T Borrow
+       pRow    <- blockParam i64T Borrow
+       rOff    <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
        negInf  <- floatValue TF32 f64NegInfBits 1
-       z0      <- emitZero TF32 1
+       z0      <- floatValue TF32 0 1
        c1      <- reductionIndex 2
        ix1     <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1     <- loadValue TF32 2 pX ix1
+       ld1     <- loadValue TF32 2 pX.argId ix1
        (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
-       stMax   <- emitStore 1 pRowMax pRow rMax.ref
+       stMax   <- emitStore 1 pRowMax.argId pRow.argId rMax.ref
        c2      <- reductionIndex 3
        ix2     <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2     <- emitLoad TF32 3 pX ix2
+       ld2     <- emitLoad TF32 3 pX.argId ix2
        df2     <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
        ex2     <- aluValue AluExp TF32 3 [df2]
        (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
-       c3      <- emitParam 0 Borrow i64T 4
-       ix3     <- emitAlu AluAdd i64T 4 [rOff, c3]
-       ld3     <- emitLoad TF32 4 pX ix3
+       c3      <- blockParam i64T Borrow
+       ix3     <- emitAlu AluAdd i64T 4 [rOff, c3.argId]
+       ld3     <- emitLoad TF32 4 pX.argId ix3
        df3     <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
        ex3     <- emitAlu AluExp TF32 4 [df3]
        dv3     <- emitAlu AluFDiv TF32 4 [ex3, rSum.ref]
-       st3     <- emitStore 4 pO ix3 dv3
+       st3     <- emitStore 4 pO.argId ix3 dv3
        r4t     <- emitUnitRet 4
-       rnW     <- emitRange nfGpuKernel AxisLoop 1 pC.ref 4
+       rnW     <- emitRange AxisLoop 1 pC.ref 4
        r1t     <- emitUnitRet 1
-       rnR     <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       rnR     <- emitRange AxisGlobal 0 pR.argId 1
        r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pRowMax, pR, pC.ref] [rnR]                    r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]                    [rMax.ref, stMax, rSum.ref, rnW] r1t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pRowMax, pR, pCArg] [] [rnR]                    r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                    [rMax.ref, stMax, rSum.ref, rnW] r1t
             , body2
             , body3
-            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3]                      [ld3, st3]               r4t ]
+            , MkRegionNode 4 (Just 1) RgnRangeBody  [c3] []                      [ld3, st3]               r4t ]
 
 ||| Row-wise online vocabulary reduction `(pX, pLse, pEnt, pMax, pR, pC)` computing
 ||| log-sum-exp, Form-B non-negative shifted Shannon entropy, and row maximum.
@@ -716,33 +695,31 @@ mkSoftmaxAuxStoreFn nm =
 mkVocabOnlineFn : String -> ReduceOrder -> FnGraph
 mkVocabOnlineFn nm ord =
   let fArr  = TLArray 1 TF32
-      redFl = reduceOrderFlags ord
-  in buildFnGraph nm
-       [ (fArr, Borrow), (fArr, Unique), (fArr, Unique), (fArr, Unique)
-       , (i64T, Borrow), (i64T, Borrow) ] TUnit $ do
-       pX     <- emitParam 0 Borrow fArr 0
-       pLse   <- emitParam 1 Unique fArr 0
-       pEnt   <- emitParam 2 Unique fArr 0
-       pMax   <- emitParam 3 Unique fArr 0
-       pR     <- emitParam 4 Borrow i64T 0
-       pC     <- extentParam 5 0
-       pRow   <- emitParam 0 Borrow i64T 1
-       rOff   <- emitAlu AluMul i64T 1 [pRow, pC.ref]
+      redFl = reduceOrder ord
+  in buildFnGraph nm TUnit $ do
+       pX     <- blockParam fArr Borrow
+       pLse   <- blockParam fArr Unique
+       pEnt   <- blockParam fArr Unique
+       pMax   <- blockParam fArr Unique
+       pR     <- blockParam i64T Borrow
+       (pCArg, pC) <- typedParam i64T Borrow
+       pRow   <- blockParam i64T Borrow
+       rOff   <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
        negInf <- floatValue TF32 f64NegInfBits 1
-       z0     <- emitZero TF32 1
+       z0     <- floatValue TF32 0 1
        c1     <- reductionIndex 2
        ix1    <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1    <- loadValue TF32 2 pX ix1
+       ld1    <- loadValue TF32 2 pX.argId ix1
        (rMax, body2) <- emitReduce redFl AcMax 1 pC negInf 2 c1 [ld1.ref] ld1
        c2     <- reductionIndex 3
        ix2    <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       ld2    <- emitLoad TF32 3 pX ix2
+       ld2    <- emitLoad TF32 3 pX.argId ix2
        df2    <- emitAlu AluFSub TF32 3 [ld2, rMax.ref]
        ex2    <- aluValue AluExp TF32 3 [df2]
        (rSum, body3) <- emitReduce redFl AcAdd 1 pC z0 3 c2 [ld2] ex2
        c3     <- reductionIndex 4
        ix3    <- emitAlu AluAdd i64T 4 [rOff, c3.counter]
-       ld3    <- emitLoad TF32 4 pX ix3
+       ld3    <- emitLoad TF32 4 pX.argId ix3
        df3    <- emitAlu AluFSub TF32 4 [ld3, rMax.ref]
        ex3    <- emitAlu AluExp TF32 4 [df3]
        sh3    <- emitAlu AluFSub TF32 4 [rMax.ref, ld3]
@@ -752,14 +729,14 @@ mkVocabOnlineFn nm ord =
        lse    <- emitAlu AluFAdd TF32 1 [rMax.ref, logSum]
        wDiv   <- emitAlu AluFDiv TF32 1 [rW.ref, rSum.ref]
        ent    <- emitAlu AluFAdd TF32 1 [logSum, wDiv]
-       stLse  <- emitStore 1 pLse pRow lse
-       stEnt  <- emitStore 1 pEnt pRow ent
-       stMax  <- emitStore 1 pMax pRow rMax.ref
+       stLse  <- emitStore 1 pLse.argId pRow.argId lse
+       stEnt  <- emitStore 1 pEnt.argId pRow.argId ent
+       stMax  <- emitStore 1 pMax.argId pRow.argId rMax.ref
        r1t    <- emitUnitRet 1
-       rnR    <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       rnR    <- emitRange AxisGlobal 0 pR.argId 1
        r0t    <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pLse, pEnt, pMax, pR, pC.ref] [rnR]                                 r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]                         [rMax.ref, rSum.ref, rW.ref, stLse, stEnt, stMax] r1t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pLse, pEnt, pMax, pR, pCArg] [] [rnR]                                 r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []                         [rMax.ref, rSum.ref, rW.ref, stLse, stEnt, stMax] r1t
             , body2
             , body3
             , body4 ]
@@ -772,25 +749,25 @@ mkRowSumFn : String -> BufferDType -> ReduceOrder -> FnGraph
 mkRowSumFn nm dt ord =
   let elT   = bufferTy dt
       arrT  = TLArray 1 elT
-      redFl = reduceOrderFlags ord
-  in buildFnGraph nm [(arrT, Borrow), (arrT, Unique), (i64T, Borrow), (i64T, Borrow)] TUnit $ do
-       pX   <- emitParam 0 Borrow arrT 0
-       pO   <- emitParam 1 Unique arrT 0
-       pR   <- emitParam 2 Borrow i64T 0
-       pC   <- extentParam 3 0
-       pRow <- emitParam 0 Borrow i64T 1
-       rOff <- emitAlu AluMul i64T 1 [pRow, pC.ref]
-       z0   <- emitZero (bufferTy dt) {ok = bufferSum dt} 1
+      redFl = reduceOrder ord
+  in buildFnGraph nm TUnit $ do
+       pX   <- blockParam arrT Borrow
+       pO   <- blockParam arrT Unique
+       pR   <- blockParam i64T Borrow
+       (pCArg, pC) <- typedParam i64T Borrow
+       pRow <- blockParam i64T Borrow
+       rOff <- emitAlu AluMul i64T 1 [pRow.argId, pC.ref]
+       z0   <- bufferZero dt 1
        c1   <- reductionIndex 2
        ix1  <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       ld1  <- loadValue (bufferTy dt) 2 pX ix1
+       ld1  <- loadValue (bufferTy dt) 2 pX.argId ix1
        (rSum, body2) <- emitReduce redFl AcAdd {ok = bufferSum dt} 1 pC z0 2 c1 [ld1.ref] ld1
-       stO  <- emitStore 1 pO pRow rSum.ref
+       stO  <- emitStore 1 pO.argId pRow.argId rSum.ref
        r1t  <- emitUnitRet 1
-       rnR  <- emitRange nfGpuKernel AxisGlobal 0 pR 1
+       rnR  <- emitRange AxisGlobal 0 pR.argId 1
        r0t  <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pC.ref] [rnR]       r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow]           [rSum.ref, stO] r1t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pX, pO, pR, pCArg] [] [rnR]       r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] []           [rSum.ref, stO] r1t
             , body2 ]
 
 ||| Weight repacking kernel `W[N, K] -> W_blk[N/64, K, 64]` over 2D `OpRange AxisGlobal`
@@ -800,26 +777,26 @@ mkPackBlk64Fn : String -> Nat -> Nat -> FloatDType -> FnGraph
 mkPackBlk64Fn nm rows cols dt =
   let elT  = floatTy dt
       arrT = TLArray 1 elT
-  in buildFnGraph nm [(arrT, Borrow), (arrT, Unique)] TUnit $ do
-       pSrc  <- emitParam 0 Borrow arrT 0
-       pDst  <- emitParam 1 Unique arrT 0
+  in buildFnGraph nm TUnit $ do
+       pSrc  <- blockParam arrT Borrow
+       pDst  <- blockParam arrT Unique
        cN    <- emitI64 (cast rows) 0
        cK    <- emitI64 (cast cols) 0
-       pN    <- emitParam 0 Borrow i64T 1
-       pK    <- emitParam 0 Borrow i64T 2
-       srcR  <- emitAlu AluMul i64T 2 [pN, cK]
-       srcIx <- emitAlu AluAdd i64T 2 [srcR, pK]
-       dstIx <- emitBlockedNIndex 64 2 pK pN cK
-       val   <- emitLoad elT 2 pSrc srcIx
-       stDst <- emitStore 2 pDst dstIx val
+       pN    <- blockParam i64T Borrow
+       pK    <- blockParam i64T Borrow
+       srcR  <- emitAlu AluMul i64T 2 [pN.argId, cK]
+       srcIx <- emitAlu AluAdd i64T 2 [srcR, pK.argId]
+       dstIx <- emitBlockedNIndex 64 2 pK.argId pN.argId cK
+       val   <- emitLoad elT 2 pSrc.argId srcIx
+       stDst <- emitStore 2 pDst.argId dstIx val
        r2t   <- emitUnitRet 2
-       rnK   <- emitRange nfGpuKernel AxisGlobal 1 cK 2
+       rnK   <- emitRange AxisGlobal 1 cK 2
        r1t   <- emitUnitRet 1
-       rnN   <- emitRange nfGpuKernel AxisGlobal 0 cN 1
+       rnN   <- emitRange AxisGlobal 0 cN 1
        r0t   <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pSrc, pDst] [rnN]        r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody [pN]         [rnK]        r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody [pK]         [val, stDst] r2t ]
+       pure [ MkRegionNode 0 Nothing  RgnFnBody    [pSrc, pDst] [] [rnN]        r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody [pN] []         [rnK]        r1t
+            , MkRegionNode 2 (Just 1) RgnRangeBody [pK] []         [val, stDst] r2t ]
 
 ||| Shared per-chunk logit body for Stage-1 Fused Online Vocabulary reductions.
 ||| Returns `(pC, col, valid, z, bodyStmts, dotRegionNode)`.
@@ -852,7 +829,7 @@ emitVocabChunkLogit ps layout rBody rDot pA pB pI pChunk cV cK cChunkCols pInvTe
   aW    <- emitAccumOperand psF32 rDot aV
   bW    <- emitAccumOperand psF32 rDot bV
   pr    <- aluValue AluFMul TF32 rDot [aW, bW]
-  (dot, dotRgn) <- emitReduce UOp.Op.nfRelaxedMmaFlag AcAdd rBody cK zDot rDot pKi [aV, bV] pr
+  (dot, dotRgn) <- emitReduce matrixArithmetic AcAdd rBody cK zDot rDot pKi [aV, bV] pr
   z0     <- emitAlu AluFMul TF32 rBody [dot.ref, pInvTemp]
   cZeroF <- emitFloatBits TF32 f64PosZeroBits rBody
   hasCap <- emitAlu AluFLt TBool rBody [cZeroF, pSoftcap]
@@ -875,21 +852,18 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
       i32Arr    = TLArray 1 i32T
       effChunks = max 1 numChunks
       chunkCols = natCeilDiv (natCeilDiv cols 64) effChunks * 64
-      chunkFl   = reduceOrderFlags OrderReassocApprox
-      basePs    = [ (inArr, Borrow), (inArr, Borrow)
-                  , (fArr, Unique), (fArr, Unique), (fArr, Unique), (i32Arr, Unique)
-                  , (TF32, Borrow), (TF32, Borrow) ]
-      fnParams  = if hasMask then basePs ++ [(i32Arr, Borrow)] else basePs
-  in buildFnGraph nm fnParams TUnit $ do
-       pA          <- emitParam 0 Borrow inArr 0
-       pB          <- emitParam 1 Borrow inArr 0
-       pPartMax    <- emitParam 2 Unique fArr 0
-       pPartSum    <- emitParam 3 Unique fArr 0
-       pPartW      <- emitParam 4 Unique fArr 0
-       pPartArgmax <- emitParam 5 Unique i32Arr 0
-       pInvTemp    <- emitParam 6 Borrow TF32 0
-       pSoftcap    <- emitParam 7 Borrow TF32 0
-       mMask       <- if hasMask then map Just (emitParam 8 Borrow i32Arr 0) else pure Nothing
+      chunkFl   = reduceOrder OrderReassocApprox
+  in buildFnGraph nm TUnit $ do
+       pA          <- blockParam inArr Borrow
+       pB          <- blockParam inArr Borrow
+       pPartMax    <- blockParam fArr Unique
+       pPartSum    <- blockParam fArr Unique
+       pPartW      <- blockParam fArr Unique
+       pPartArgmax <- blockParam i32Arr Unique
+       pInvTemp    <- blockParam TF32 Borrow
+       pSoftcap    <- blockParam TF32 Borrow
+       maskArg     <- if hasMask then map Just (blockParam i32Arr Borrow) else pure Nothing
+       let mMask = map (.argId) maskArg
        cM          <- emitI64 (cast rows) 0
        cV          <- emitI64 (cast cols) 0
        cK          <- extent inner 0
@@ -898,25 +872,25 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
        cZeroI64    <- emitI64 0 0
        cI32Zero    <- int32 0 0
        cI32Max     <- int32 i32MaxVal 0
-       pI          <- emitParam 0 Borrow i64T 1
-       pChunk      <- emitParam 0 Borrow i64T 2
+       pI          <- blockParam i64T Borrow
+       pChunk      <- blockParam i64T Borrow
        negInf      <- floatValue TF32 f64NegInfBits 2
-       z0          <- emitZero TF32 2
+       z0          <- floatValue TF32 0 2
        -- Chunk reduction 1: rMax = AcMax (-inf) of (where valid z (-inf))
        (pC3, _, valid3, z3, stmts3, dotR4) <-
-         emitVocabChunkLogit ps layout 3 4 pA pB pI pChunk cV cK cChunkCols.ref pInvTemp pSoftcap cZeroI64 cI32Zero.ref mMask z0
+         emitVocabChunkLogit ps layout 3 4 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
        zMasked3 <- whereValue TF32 3 valid3 z3 negInf.ref
        (rMax, body3) <- emitReduce chunkFl AcMax 2 cChunkCols negInf 3 pC3 stmts3 zMasked3
        -- Chunk reduction 2: rSum = AcAdd (+0) of (where valid (exp(z - rMax)) 0)
        (pC5, _, valid5, z5, stmts5, dotR6) <-
-         emitVocabChunkLogit ps layout 5 6 pA pB pI pChunk cV cK cChunkCols.ref pInvTemp pSoftcap cZeroI64 cI32Zero.ref mMask z0
+         emitVocabChunkLogit ps layout 5 6 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
        df5  <- emitAlu AluFSub TF32 5 [z5, rMax.ref]
        ex5  <- emitAlu AluExp TF32 5 [df5]
        vS5  <- whereValue TF32 5 valid5 ex5 z0.ref
        (rSum, body5) <- emitReduce chunkFl AcAdd 2 cChunkCols z0 5 pC5 stmts5 vS5
        -- Chunk reduction 3: rW = AcAdd (+0) of (where valid (exp(z - rMax) * (rMax - z)) 0)
        (pC7, _, valid7, z7, stmts7, dotR8) <-
-         emitVocabChunkLogit ps layout 7 8 pA pB pI pChunk cV cK cChunkCols.ref pInvTemp pSoftcap cZeroI64 cI32Zero.ref mMask z0
+         emitVocabChunkLogit ps layout 7 8 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
        df7 <- emitAlu AluFSub TF32 7 [z7, rMax.ref]
        ex7 <- emitAlu AluExp TF32 7 [df7]
        sh7 <- emitAlu AluFSub TF32 7 [rMax.ref, z7]
@@ -925,29 +899,29 @@ mkVocabFusedStage1Fn nm rows cols inner numChunks prec layout hasMask =
        (rW, body7) <- emitReduce chunkFl AcAdd 2 cChunkCols z0 7 pC7 stmts7 vW7
        -- Chunk reduction 4: rArgmax = AcMin (INT32_MAX) of (where (valid && z == rMax) (i32)col INT32_MAX)
        (pC9, col9, valid9, z9, stmts9, dotR10) <-
-         emitVocabChunkLogit ps layout 9 10 pA pB pI pChunk cV cK cChunkCols.ref pInvTemp pSoftcap cZeroI64 cI32Zero.ref mMask z0
+         emitVocabChunkLogit ps layout 9 10 pA.argId pB.argId pI.argId pChunk.argId cV cK cChunkCols.ref pInvTemp.argId pSoftcap.argId cZeroI64 cI32Zero.ref mMask z0
        eq9   <- emitAlu AluFEq TBool 9 [z9, rMax.ref]
        win9  <- emitBoolAnd 9 valid9 eq9
        col32 <- emitCast CastTrunc i32T 9 col9
        vA9   <- whereValue i32T 9 win9 col32 cI32Max.ref
        (rArg, body9) <- emitReduce chunkFl AcMin 2 cChunkCols cI32Max 9 pC9 stmts9 vA9
-       -- Store chunk summaries at pI * cNumChunks + pChunk
-       outRow   <- emitAlu AluMul i64T 2 [pI, cNumChunks]
-       outIx    <- emitAlu AluAdd i64T 2 [outRow, pChunk]
-       stMax    <- emitStore 2 pPartMax outIx rMax.ref
-       stSum    <- emitStore 2 pPartSum outIx rSum.ref
-       stW      <- emitStore 2 pPartW outIx rW.ref
-       stArgmax <- emitStore 2 pPartArgmax outIx rArg.ref
+       -- Store chunk summaries at pI.argId * cNumChunks + pChunk.argId
+       outRow   <- emitAlu AluMul i64T 2 [pI.argId, cNumChunks]
+       outIx    <- emitAlu AluAdd i64T 2 [outRow, pChunk.argId]
+       stMax    <- emitStore 2 pPartMax.argId outIx rMax.ref
+       stSum    <- emitStore 2 pPartSum.argId outIx rSum.ref
+       stW      <- emitStore 2 pPartW.argId outIx rW.ref
+       stArgmax <- emitStore 2 pPartArgmax.argId outIx rArg.ref
        r2t      <- emitUnitRet 2
-       rnChunk  <- emitRange nfGpuKernel AxisGlobal 1 cNumChunks 2
+       rnChunk  <- emitRange AxisGlobal 1 cNumChunks 2
        r1t      <- emitUnitRet 1
-       rnM      <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       rnM      <- emitRange AxisGlobal 0 cM 1
        r0t      <- emitUnitRet 0
        let rootPs = [pA, pB, pPartMax, pPartSum, pPartW, pPartArgmax, pInvTemp, pSoftcap]
-                    ++ maybe [] (\m => [m]) mMask
-       pure [ MkRegionNode 0  Nothing  RgnFnBody     rootPs   [rnM]                                                 r0t
-            , MkRegionNode 1  (Just 0) RgnRangeBody  [pI]     [rnChunk]                                             r1t
-            , MkRegionNode 2  (Just 1) RgnRangeBody  [pChunk] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stMax, stSum, stW, stArgmax]   r2t
+                    ++ maybe [] pure maskArg
+       pure [ MkRegionNode 0  Nothing  RgnFnBody     rootPs []   [rnM]                                                 r0t
+            , MkRegionNode 1  (Just 0) RgnRangeBody  [pI] []     [rnChunk]                                             r1t
+            , MkRegionNode 2  (Just 1) RgnRangeBody  [pChunk] [] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stMax, stSum, stW, stArgmax]   r2t
             , body3
             , dotR4
             , body5
@@ -964,40 +938,37 @@ mkVocabOnlineMergeStage2Fn : String -> FnGraph
 mkVocabOnlineMergeStage2Fn nm =
   let fArr   = TLArray 1 TF32
       i32Arr = TLArray 1 i32T
-      redFl  = reduceOrderFlags OrderReassocApprox
-  in buildFnGraph nm
-       [ (fArr, Borrow), (fArr, Borrow), (fArr, Borrow), (i32Arr, Borrow)
-       , (fArr, Unique), (fArr, Unique), (fArr, Unique), (i32Arr, Unique)
-       , (i64T, Borrow), (i64T, Borrow) ] TUnit $ do
-       pPartMax    <- emitParam 0 Borrow fArr 0
-       pPartSum    <- emitParam 1 Borrow fArr 0
-       pPartW      <- emitParam 2 Borrow fArr 0
-       pPartArgmax <- emitParam 3 Borrow i32Arr 0
-       pOutLse     <- emitParam 4 Unique fArr 0
-       pOutEnt     <- emitParam 5 Unique fArr 0
-       pOutMax     <- emitParam 6 Unique fArr 0
-       pOutArgmax  <- emitParam 7 Unique i32Arr 0
-       pRows       <- emitParam 8 Borrow i64T 0
-       pNumChunks  <- extentParam 9 0
-       pRow        <- emitParam 0 Borrow i64T 1
-       rOff        <- emitAlu AluMul i64T 1 [pRow, pNumChunks.ref]
+      redFl  = reduceOrder OrderReassocApprox
+  in buildFnGraph nm TUnit $ do
+       pPartMax    <- blockParam fArr Borrow
+       pPartSum    <- blockParam fArr Borrow
+       pPartW      <- blockParam fArr Borrow
+       pPartArgmax <- blockParam i32Arr Borrow
+       pOutLse     <- blockParam fArr Unique
+       pOutEnt     <- blockParam fArr Unique
+       pOutMax     <- blockParam fArr Unique
+       pOutArgmax  <- blockParam i32Arr Unique
+       pRows       <- blockParam i64T Borrow
+       (pNumChunksArg, pNumChunks) <- typedParam i64T Borrow
+       pRow        <- blockParam i64T Borrow
+       rOff        <- emitAlu AluMul i64T 1 [pRow.argId, pNumChunks.ref]
        negInf      <- floatValue TF32 f64NegInfBits 1
-       z0          <- emitZero TF32 1
+       z0          <- floatValue TF32 0 1
        i32Max      <- int32 i32MaxVal 1
        i32Neg1     <- int32 (-1) 1
        -- Reduction 1: global max across non-empty chunks (partSum > 0)
        c1   <- reductionIndex 2
        ix1  <- emitAlu AluAdd i64T 2 [rOff, c1.counter]
-       pm1  <- emitLoad TF32 2 pPartMax ix1
-       ps1  <- emitLoad TF32 2 pPartSum ix1
+       pm1  <- emitLoad TF32 2 pPartMax.argId ix1
+       ps1  <- emitLoad TF32 2 pPartSum.argId ix1
        ok1  <- emitAlu AluFLt TBool 2 [z0.ref, ps1]
        v1   <- whereValue TF32 2 ok1 pm1 negInf.ref
        (rMax, body2) <- emitReduce redFl AcMax 1 pNumChunks negInf 2 c1 [pm1, ps1] v1
        -- Reduction 2: rescaled sum of exp across non-empty chunks
        c2   <- reductionIndex 3
        ix2  <- emitAlu AluAdd i64T 3 [rOff, c2.counter]
-       pm2  <- emitLoad TF32 3 pPartMax ix2
-       ps2  <- emitLoad TF32 3 pPartSum ix2
+       pm2  <- emitLoad TF32 3 pPartMax.argId ix2
+       ps2  <- emitLoad TF32 3 pPartSum.argId ix2
        ok2  <- emitAlu AluFLt TBool 3 [z0.ref, ps2]
        df2  <- emitAlu AluFSub TF32 3 [pm2, rMax.ref]
        ex2  <- emitAlu AluExp TF32 3 [df2]
@@ -1007,9 +978,9 @@ mkVocabOnlineMergeStage2Fn nm =
        -- Reduction 3: rescaled Form-B shifted entropy numerator across non-empty chunks
        c3   <- reductionIndex 4
        ix3  <- emitAlu AluAdd i64T 4 [rOff, c3.counter]
-       pm3  <- emitLoad TF32 4 pPartMax ix3
-       ps3  <- emitLoad TF32 4 pPartSum ix3
-       pw3  <- emitLoad TF32 4 pPartW ix3
+       pm3  <- emitLoad TF32 4 pPartMax.argId ix3
+       ps3  <- emitLoad TF32 4 pPartSum.argId ix3
+       pw3  <- emitLoad TF32 4 pPartW.argId ix3
        ok3  <- emitAlu AluFLt TBool 4 [z0.ref, ps3]
        df3  <- emitAlu AluFSub TF32 4 [pm3, rMax.ref]
        ex3  <- emitAlu AluExp TF32 4 [df3]
@@ -1022,9 +993,9 @@ mkVocabOnlineMergeStage2Fn nm =
        -- Reduction 4: deterministic lowest-index argmax across non-empty max-achieving chunks
        c4   <- reductionIndex 5
        ix4  <- emitAlu AluAdd i64T 5 [rOff, c4.counter]
-       pm4  <- emitLoad TF32 5 pPartMax ix4
-       ps4  <- emitLoad TF32 5 pPartSum ix4
-       pa4  <- emitLoad i32T 5 pPartArgmax ix4
+       pm4  <- emitLoad TF32 5 pPartMax.argId ix4
+       ps4  <- emitLoad TF32 5 pPartSum.argId ix4
+       pa4  <- emitLoad i32T 5 pPartArgmax.argId ix4
        ok4  <- emitAlu AluFLt TBool 5 [z0.ref, ps4]
        eq4  <- emitAlu AluFEq TBool 5 [pm4, rMax.ref]
        eqV4 <- emitWhere i32T 5 eq4 pa4 i32Max.ref
@@ -1040,17 +1011,17 @@ mkVocabOnlineMergeStage2Fn nm =
        entOut <- emitWhere TF32 1 hasAny entRaw z0.ref
        maxOut <- emitWhere TF32 1 hasAny rMax.ref negInf.ref
        argOut <- emitWhere i32T 1 hasAny rArg.ref i32Neg1.ref
-       stLse  <- emitStore 1 pOutLse pRow lseOut
-       stEnt  <- emitStore 1 pOutEnt pRow entOut
-       stMax  <- emitStore 1 pOutMax pRow maxOut
-       stArg  <- emitStore 1 pOutArgmax pRow argOut
+       stLse  <- emitStore 1 pOutLse.argId pRow.argId lseOut
+       stEnt  <- emitStore 1 pOutEnt.argId pRow.argId entOut
+       stMax  <- emitStore 1 pOutMax.argId pRow.argId maxOut
+       stArg  <- emitStore 1 pOutArgmax.argId pRow.argId argOut
        r1t    <- emitUnitRet 1
-       rnR    <- emitRange nfGpuKernel AxisGlobal 0 pRows 1
+       rnR    <- emitRange AxisGlobal 0 pRows.argId 1
        r0t    <- emitUnitRet 0
        pure [ MkRegionNode 0 Nothing  RgnFnBody
-                [pPartMax, pPartSum, pPartW, pPartArgmax, pOutLse, pOutEnt, pOutMax, pOutArgmax, pRows, pNumChunks.ref]
+                [pPartMax, pPartSum, pPartW, pPartArgmax, pOutLse, pOutEnt, pOutMax, pOutArgmax, pRows, pNumChunksArg] []
                 [rnR] r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stLse, stEnt, stMax, stArg] r1t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pRow] [] [rMax.ref, rSum.ref, rW.ref, rArg.ref, stLse, stEnt, stMax, stArg] r1t
             , body2
             , body3
             , body4
@@ -1063,41 +1034,41 @@ mkScEmbedSparseTop64Fn nm rows dimD topK =
   let i32Arr = TLArray 1 i32T
       fArr   = TLArray 1 TF32
       hArr   = TLArray 1 TF16
-      redFl  = UOp.Op.nfFpContractFlag
-  in buildFnGraph nm [(i32Arr, Borrow), (fArr, Borrow), (hArr, Borrow), (fArr, Unique)] TUnit $ do
-       pIdx    <- emitParam 0 Borrow i32Arr 0
-       pProb   <- emitParam 1 Borrow fArr 0
-       pEmb    <- emitParam 2 Borrow hArr 0
-       pOut    <- emitParam 3 Unique fArr 0
+      redFl  = (reduceOrder OrderStrictFmaOnly)
+  in buildFnGraph nm TUnit $ do
+       pIdx    <- blockParam i32Arr Borrow
+       pProb   <- blockParam fArr Borrow
+       pEmb    <- blockParam hArr Borrow
+       pOut    <- blockParam fArr Unique
        cM      <- emitI64 (cast rows) 0
        cD      <- emitI64 (cast dimD) 0
        cTopK   <- extent topK 0
-       pI      <- emitParam 0 Borrow i64T 1
-       pD      <- emitParam 0 Borrow i64T 2
-       z0      <- emitZero TF32 2
+       pI      <- blockParam i64T Borrow
+       pD      <- blockParam i64T Borrow
+       z0      <- floatValue TF32 0 2
        pT      <- reductionIndex 3
-       rowTopK <- emitAlu AluMul i64T 3 [pI, cTopK.ref]
+       rowTopK <- emitAlu AluMul i64T 3 [pI.argId, cTopK.ref]
        ptIx    <- emitAlu AluAdd i64T 3 [rowTopK, pT.counter]
-       probV   <- emitLoad TF32 3 pProb ptIx
-       idx32   <- emitLoad i32T 3 pIdx ptIx
+       probV   <- emitLoad TF32 3 pProb.argId ptIx
+       idx32   <- emitLoad i32T 3 pIdx.argId ptIx
        idx64   <- emitCast CastSExt i64T 3 idx32
        embRow  <- emitAlu AluMul i64T 3 [idx64, cD]
-       embIx   <- emitAlu AluAdd i64T 3 [embRow, pD]
-       embH    <- emitLoad TF16 3 pEmb embIx
+       embIx   <- emitAlu AluAdd i64T 3 [embRow, pD.argId]
+       embH    <- emitLoad TF16 3 pEmb.argId embIx
        embF    <- emitCast CastNumWiden TF32 3 embH
        prod    <- aluValue AluFMul TF32 3 [probV, embF]
        (red, body3) <- emitReduce redFl AcAdd 2 cTopK z0 3 pT [probV, idx32, embH] prod
-       oRow    <- emitAlu AluMul i64T 2 [pI, cD]
-       oIx     <- emitAlu AluAdd i64T 2 [oRow, pD]
-       stO     <- emitStore 2 pOut oIx red.ref
+       oRow    <- emitAlu AluMul i64T 2 [pI.argId, cD]
+       oIx     <- emitAlu AluAdd i64T 2 [oRow, pD.argId]
+       stO     <- emitStore 2 pOut.argId oIx red.ref
        r2t     <- emitUnitRet 2
-       rnD     <- emitRange nfGpuKernel AxisGlobal 1 cD 2
+       rnD     <- emitRange AxisGlobal 1 cD 2
        r1t     <- emitUnitRet 1
-       rnM     <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       rnM     <- emitRange AxisGlobal 0 cM 1
        r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pIdx, pProb, pEmb, pOut] [rnM]             r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]                      [rnD]             r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pD]                      [red.ref, stO]        r2t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pIdx, pProb, pEmb, pOut] [] [rnM]             r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []                      [rnD]             r1t
+            , MkRegionNode 2 (Just 1) RgnRangeBody  [pD] []                      [red.ref, stO]        r2t
             , body3 ]
 
 buildWorkloadGraph : WorkloadSpec -> FnGraph
@@ -1135,13 +1106,12 @@ mkQuantBitShiftProbeFn =
   let fArr  = TLArray 1 TF32
       u32T  = TInt W32 Unsigned
       uArr  = TLArray 1 u32T
-      redFl = UOp.Op.nfRelaxedMmaFlag
-  in buildFnGraph "wave0_quant_bitshift_probe"
-       [(fArr, Borrow), (uArr, Borrow), (fArr, Borrow), (fArr, Unique)] TUnit $ do
-       pA      <- emitParam 0 Borrow fArr 0
-       pW      <- emitParam 1 Borrow uArr 0
-       pSc     <- emitParam 2 Borrow fArr 0
-       pC      <- emitParam 3 Unique fArr 0
+      redFl = matrixArithmetic
+  in buildFnGraph "wave0_quant_bitshift_probe" TUnit $ do
+       pA      <- blockParam fArr Borrow
+       pW      <- blockParam uArr Borrow
+       pSc     <- blockParam fArr Borrow
+       pC      <- blockParam fArr Unique
        cM      <- emitI64 16 0
        cN      <- emitI64 16 0
        cKw     <- extent 16 0
@@ -1149,37 +1119,37 @@ mkQuantBitShiftProbeFn =
        cOneI64 <- emitI64 1 0
        cSh0    <- emitU32 0 0
        cMask15 <- emitU32 15 0
-       pI      <- emitParam 0 Borrow i64T 1
-       pJ      <- emitParam 0 Borrow i64T 2
-       z0      <- emitZero TF32 2
+       pI      <- blockParam i64T Borrow
+       pJ      <- blockParam i64T Borrow
+       z0      <- floatValue TF32 0 2
        pKw     <- reductionIndex 3
-       aRow    <- emitAlu AluMul i64T 3 [pI, cKw.ref]
+       aRow    <- emitAlu AluMul i64T 3 [pI.argId, cKw.ref]
        aIx     <- emitAlu AluAdd i64T 3 [aRow, pKw.counter]
-       aV      <- emitLoad TF32 3 pA aIx
-       wRow    <- emitAlu AluMul i64T 3 [pJ, cKw.ref]
+       aV      <- emitLoad TF32 3 pA.argId aIx
+       wRow    <- emitAlu AluMul i64T 3 [pJ.argId, cKw.ref]
        wIx     <- emitAlu AluAdd i64T 3 [wRow, pKw.counter]
-       w32     <- emitLoad u32T 3 pW wIx
+       w32     <- emitLoad u32T 3 pW.argId wIx
        sh      <- emitAlu AluShrU u32T 3 [w32, cSh0]
        nib     <- emitAlu AluAnd u32T 3 [sh, cMask15]
        fW      <- emitCast CastUIToFP TF32 3 nib
        kwHalf  <- emitAlu AluShrS i64T 3 [pKw.counter, cOneI64]
-       scRow   <- emitAlu AluMul i64T 3 [pJ, cHalfKw]
+       scRow   <- emitAlu AluMul i64T 3 [pJ.argId, cHalfKw]
        scIx    <- emitAlu AluAdd i64T 3 [scRow, kwHalf]
-       scV     <- emitLoad TF32 3 pSc scIx
+       scV     <- emitLoad TF32 3 pSc.argId scIx
        deq     <- emitAlu AluFMul TF32 3 [fW, scV]
        pr      <- aluValue AluFMul TF32 3 [aV, deq]
        (red, body3) <- emitReduce redFl AcAdd 2 cKw z0 3 pKw [aV, w32, scV] pr
-       cRow    <- emitAlu AluMul i64T 2 [pI, cN]
-       cIx     <- emitAlu AluAdd i64T 2 [cRow, pJ]
-       stC     <- emitStore 2 pC cIx red.ref
+       cRow    <- emitAlu AluMul i64T 2 [pI.argId, cN]
+       cIx     <- emitAlu AluAdd i64T 2 [cRow, pJ.argId]
+       stC     <- emitStore 2 pC.argId cIx red.ref
        r2t     <- emitUnitRet 2
-       rnN     <- emitRange nfGpuKernel AxisGlobal 1 cN 2
+       rnN     <- emitRange AxisGlobal 1 cN 2
        r1t     <- emitUnitRet 1
-       rnM     <- emitRange nfGpuKernel AxisGlobal 0 cM 1
+       rnM     <- emitRange AxisGlobal 0 cM 1
        r0t     <- emitUnitRet 0
-       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pW, pSc, pC] [rnM]          r0t
-            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI]              [rnN]          r1t
-            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ]              [red.ref, stC]     r2t
+       pure [ MkRegionNode 0 Nothing  RgnFnBody     [pA, pW, pSc, pC] [] [rnM]          r0t
+            , MkRegionNode 1 (Just 0) RgnRangeBody  [pI] []              [rnN]          r1t
+            , MkRegionNode 2 (Just 1) RgnRangeBody  [pJ] []              [red.ref, stC]     r2t
             , body3 ]
 
 -- 4. Complete Workload Catalog (Shapes Strictly in M x N x K Order)
@@ -1246,10 +1216,10 @@ allWorkloads =
   , MkWorkloadSpec "vocab_online_lse_ent_255x1027_f32"     (WVocabOnline 255 1027)
   , MkWorkloadSpec "vocab_online_lse_ent_257x4099_f32"     (WVocabOnline 257 4099)
   , MkWorkloadSpec "vocab_online_lse_ent_0x1027_f32"       (WVocabOnline 0   1027)
-    -- Cooperative 1-warp-per-row reduction (nfReduceReassocFlag = 4096 ONLY)
+    -- Cooperative 1-warp-per-row reduction (reassociation only)
   , MkWorkloadSpec "row_sum_warp_17x1027_f32"              (WRowSum 17  1027 RowSumF32Warp)
   , MkWorkloadSpec "row_sum_warp_257x4099_f32"             (WRowSum 257 4099 RowSumF32Warp)
-    -- Strict reduction order preservation (nfFpContractFlag = 512 ONLY)
+    -- Strict reduction order preservation (FMA only)
   , MkWorkloadSpec "row_sum_strict_fma_only_17x1027_f32"   (WRowSum  17 1027 RowSumF32StrictFmaOnly)
   , MkWorkloadSpec "softmax_strict_fma_only_17x1027_f32"   (WSoftmax 17 1027 SoftmaxStrictFmaOnly)
     -- Wave 0 Gate 2: Lane-0 partial-result elimination (i64 and bf16 lack Metal simd_sum)
@@ -1262,8 +1232,8 @@ allWorkloads =
   , MkWorkloadSpec "f16_acc_overflow_1x1x2048"             (WF16AccOverflow 1 1 2048 OverflowNativeF16Acc)
   , MkWorkloadSpec "f16_acc_overflow_widened_1x1x2048"     (WF16AccOverflow 1 1 2048 OverflowWidenedF32Acc)
     -- Target smoke-checks (emit_only)
-  , MkWorkloadSpec "m6_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 (DenseRelaxedMma RhsNormal EmitM6Smoke))
-  , MkWorkloadSpec "m4coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  (DenseRelaxedMma RhsNormal EmitM4CoopSmoke))
+  , MkWorkloadSpec "m5_dense_256x2816x2816_bf16_f32"       (WDense 256 2816 2816 PrecBF16F32 (DenseRelaxedMma RhsNormal EmitM5Simd))
+  , MkWorkloadSpec "m5coop_dense_256x2816x2816_f16_f32"    (WDense 256 2816 2816 PrecF16F32  (DenseRelaxedMma RhsNormal EmitM5Coop))
     -- Wave C: Blocked-N packing (`W[N, K] -> W_blk[N/64, K, 64]`)
   , MkWorkloadSpec "pack_blk64_262144x2816_f16"            (WPackBlk64 262144 2816 DtF16)
   , MkWorkloadSpec "pack_blk64_262144x2816_bf16"           (WPackBlk64 262144 2816 DtBF16)
@@ -1299,11 +1269,12 @@ containsChars needle hs@(_ :: t) = startsWithChars needle hs || containsChars ne
 containsSubstr : String -> String -> Bool
 containsSubstr needle haystack = containsChars (unpack needle) (unpack haystack)
 
-data DetectedAccFrag = DetHalf8x8 | DetFloat8x8 | DetScalar
+data DetectedAccFrag = DetHalf8x8 | DetFloat8x8 | DetCoop | DetScalar
 
 detectedAccFragStr : DetectedAccFrag -> String
 detectedAccFragStr DetHalf8x8  = "simdgroup_half8x8"
 detectedAccFragStr DetFloat8x8 = "simdgroup_float8x8"
+detectedAccFragStr DetCoop     = "cooperative_tensor"
 detectedAccFragStr DetScalar   = "scalar"
 
 verifyEmittedMsl : String -> ExpectedAccFrag -> String -> Either String DetectedAccFrag
@@ -1329,24 +1300,30 @@ verifyEmittedMsl nm exp msl =
            then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
          else Right DetFloat8x8
        AccFragCoopTensor =>
-         if hasHalf || hasFloat
-           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected simdgroup_matrix acc on Metal 4 coop tensor")
-         else if not hasHdr
-           then Left ("MSL header missing for " ++ nm ++ ": expected '// idris-mma-contract:'")
-         else Right DetScalar
+         if hasHalf || hasFloat || not hasHdr || not (containsSubstr "matmul2d<" msl)
+           then Left ("MSL acc_frag mismatch for " ++ nm ++ ": missing cooperative matrix multiply")
+         else Right DetCoop
        AccFragScalar =>
          if hasHalf || hasFloat
            then Left ("MSL acc_frag mismatch for " ++ nm ++ ": unexpected simdgroup MMA acc on non-MMA kernel")
          else Right DetScalar
 
-graphContractName : FnGraph -> GpuKernelSpec -> String
-graphContractName fg spec =
-  case spec.contraction of
-    Just mm => UOp.Op.fpContractName mm.desc.fpContract
-    Nothing =>
-      case filter (\n => n.op == OpReduce) fg.nodes of
-        (r :: _) => UOp.Op.fpContractName (UOp.Op.parseFpContract r.flags)
-        []       => UOp.Op.fpContractName (UOp.Op.parseFpContract 0)
+graphContractName : GpuKernelSpec p -> String
+graphContractName spec = case spec.launch of
+  MapTiledMma mm => fpContractName mm.desc.fpContract
+  _ => fpContractName (fromMaybe fpContractStrict (head' (mapMaybe projection spec.body.nodes)))
+  where
+    projection : UOpNode -> Maybe FpContract
+    projection n = case n.instr of
+      InstReduce _ f _ => Just f
+      _ => Nothing
+
+warpReduction : LaunchMapping p -> Bool
+warpReduction (MapWarpPerRow {}) = True
+warpReduction (MapGroupPerRow {}) = True
+warpReduction (MapGlobalReduce {}) = True
+warpReduction (MapSingleGroup {}) = True
+warpReduction _ = False
 
 record EmittedWorkload where
   constructor MkEmittedWorkload
@@ -1354,6 +1331,7 @@ record EmittedWorkload where
   metalFile   : String
   mslSource   : String
   manifestRow : String
+  execution   : EmitProfile
   note        : String
   isF16MmaOut : Bool
   diagNote    : Maybe String
@@ -1367,12 +1345,13 @@ record VerifiedLaunch where
   vlGridYRule  : String
   vlGridZRule  : String
   vlDescriptor : String
+  gx, gy, gz, bz : Nat
 
 boolBit : Bool -> String
 boolBit True  = "1"
 boolBit False = "0"
 
-verifyLaunchContract : String -> WorkloadMeta -> GpuKernelSpec -> Either String VerifiedLaunch
+verifyLaunchContract : {p : GpuProfileId} -> String -> WorkloadMeta -> GpuKernelSpec p -> Either String VerifiedLaunch
 verifyLaunchContract nm meta spec =
   let exp          = meta.wmExpected
       expMma       = expectedUsesMma exp
@@ -1387,15 +1366,17 @@ verifyLaunchContract nm meta spec =
   in if spec.usesTensorMma /= expMma
        then Left ("MMA mismatch for " ++ nm ++ ": expected usesMma="
                   ++ boolBit expMma ++ ", got " ++ boolBit spec.usesTensorMma)
-     else if spec.usesWarpReduce /= expWarp
+     else if (warpReduction spec.launch) /= expWarp
        then Left ("warp-reduce mismatch for " ++ nm ++ ": expected usesWarp="
-                  ++ boolBit expWarp ++ ", got " ++ boolBit spec.usesWarpReduce)
+                  ++ boolBit expWarp ++ ", got " ++ boolBit (warpReduction spec.launch))
      else if gotMode /= expMode
        then Left ("launchMode mismatch for " ++ nm ++ ": expected "
                   ++ expMode ++ ", got " ++ gotMode ++ " (" ++ desc ++ ")")
-     else case evalLaunchGrid spec argument of
+     else case projectGrid spec.launch argument of
        Left err => Left (nm ++ ": " ++ show err)
-       Right _ => Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc)
+       Right DispatchEmpty => if meta.wmM == 0 then Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc 0 1 1 1)
+                               else Left (nm ++ ": unexpected empty grid")
+       Right (DispatchRun x y z _ _ b) => Right (MkVerifiedLaunch gotMode gxRule gyRule gzRule desc x y z b)
   where
     -- Parametric workloads pass rows and columns immediately after the
     -- buffers. Both affect addresses even for a one-dimensional grid.
@@ -1405,32 +1386,13 @@ verifyLaunchContract nm meta spec =
       in if slot == m then Just (cast meta.wmM)
          else if slot == S m then Just (cast meta.wmN) else Nothing
 
-contractionDiagnostic : HwTarget -> VerifiedKernel -> GpuKernelSpec -> VerifiedLaunch -> String -> Maybe String
-contractionDiagnostic target kernel spec vl noteStr =
-  case spec.contraction of
-    Just _  => Nothing
-    Nothing =>
-      let reason = case kernelForm kernel of
-                     ArrayForm _ => "array kernel"
-                     OtherForm rej => show rej
-                     ProductForm vc 0 _ =>
-                       let d     = vc.desc
-                           notes = explainContractionSelection (hwProfileForTarget target) d
-                           extra = case notes of
-                                     [] => ""
-                                     _  => " [" ++ joinBy "; " notes ++ "]"
-                           cName = UOp.Op.fpContractName d.fpContract
-                       in if not (fpContractAllowsMma d.fpContract)
-                            then "contraction valid as " ++ cName ++ " (MMA refused to preserve arithmetic contract)" ++ extra
-                            else "contraction schedule rejected by target (" ++ cName ++ ")" ++ extra
-                     ProductForm _ _ _ => "MMA requires a +0 reduction seed"
-      in Just (kernel.graph.fnName ++ " [" ++ vl.vlDescriptor ++ "; " ++ noteStr ++ "]: " ++ reason)
 
 record ManifestCtx where
   constructor MkManifestCtx
   mcWorkload  : WorkloadSpec
   mcMeta      : WorkloadMeta
-  mcSpec      : GpuKernelSpec
+  mcProfile   : GpuProfileId
+  mcSpec      : GpuKernelSpec mcProfile
   mcLaunch    : VerifiedLaunch
   mcTileM     : Nat
   mcTileN     : Nat
@@ -1452,15 +1414,15 @@ manifestColumns =
   , ("gridXRule",   \c => c.mcLaunch.vlGridXRule)
   , ("gridYRule",   \c => c.mcLaunch.vlGridYRule)
   , ("gridZRule",   \c => c.mcLaunch.vlGridZRule)
-  , ("gridX",       \c => show c.mcSpec.gridX)
-  , ("gridY",       \c => show c.mcSpec.gridY)
-  , ("gridZ",       \c => show c.mcSpec.gridZ)
+  , ("gridX",       \c => show c.mcLaunch.gx)
+  , ("gridY",       \c => show c.mcLaunch.gy)
+  , ("gridZ",       \c => show c.mcLaunch.gz)
   , ("blockX",      \c => show c.mcSpec.blockX)
   , ("blockY",      \c => show c.mcSpec.blockY)
-  , ("blockZ",      \c => show c.mcSpec.blockZ)
+  , ("blockZ",      \c => show c.mcLaunch.bz)
   , ("sharedBytes", \c => show c.mcSpec.sharedMemBytes)
   , ("usesMma",     \c => boolBit c.mcSpec.usesTensorMma)
-  , ("usesWarp",    \c => boolBit c.mcSpec.usesWarpReduce)
+  , ("usesWarp",    \c => boolBit (warpReduction c.mcSpec.launch))
   , ("tileM",       \c => show c.mcTileM)
   , ("tileN",       \c => show c.mcTileN)
   , ("tileK",       \c => show c.mcTileK)
@@ -1470,40 +1432,56 @@ manifestColumns =
 manifestHeader : String
 manifestHeader = joinBy "\t" (toList (map (\(hdr, _) => hdr) manifestColumns))
 
-formatManifestRow : WorkloadSpec -> WorkloadMeta -> GpuKernelSpec -> VerifiedLaunch -> String -> String
-formatManifestRow w meta spec vl metalFile =
-  let (tm, tn, tk) = case spec.contraction of
-                       Just mm => (mm.sched.tileM, mm.sched.tileN, mm.sched.tileK)
-                       Nothing => (0, 0, 0)
-      ctx          = MkManifestCtx w meta spec vl tm tn tk metalFile
+formatManifestRow : {p : GpuProfileId} -> WorkloadSpec -> WorkloadMeta -> GpuKernelSpec p -> VerifiedLaunch -> String -> String
+formatManifestRow {p} w meta spec vl metalFile =
+  let (tm, tn, tk) = case spec.launch of
+                       MapTiledMma mm => (mm.sched.tileM, mm.sched.tileN, mm.sched.tileK)
+                       _ => (0, 0, 0)
+      ctx = MkManifestCtx w meta p spec vl tm tn tk metalFile
   in joinBy "\t" (toList (map (\(_, cell) => cell ctx) manifestColumns))
 
 isBufF16 : BufferDType -> Bool
 isBufF16 (BufFloat DtF16) = True
 isBufF16 _                = False
 
+-- A workload chooses its operation and profile explicitly. A failed choice is fatal.
+request : {p : GpuProfileId} -> {auto 0 apple : gpuBackend p = BackendMetal} -> WorkloadMeta -> PlanRequest p
+request {apple} meta = case meta.wmExpected of
+  ExpectGroupPerRow => ReqGroupReduce {isMetal = apple}
+  ExpectWarpPerRow => ReqWarpReduce
+  ExpectTiledMma => case meta.wmProfile of
+    EmitM5Simd => ReqMatrixFixed (MkContractionSchedule 64 64 32 2 2 128 1 False False 0 1 False False 0 1 1 TileSimdgroupMma 0)
+    _ => ReqMatrixAuto
+  _ => ReqElement
+
 emitOneWorkload : WorkloadSpec -> Either String EmittedWorkload
-emitOneWorkload w = do
-  let fg     = buildWorkloadGraph w
-      meta   = workloadMeta w.body
-      prof   = meta.wmProfile
-      target = profileTarget prof
-      file   = w.name ++ ".metal"
-  case verifyKernel target fg of
-    Left err => Left ("verification failed for " ++ w.name ++ ": " ++ err)
-    Right verified =>
-      case extractGpuKernelFromFn verified of
-        Nothing   => Left ("extractGpuKernelFromFn returned Nothing for " ++ w.name)
-        Just spec => do
-          vl     <- verifyLaunchContract w.name meta spec
-          source <- profileEmitter prof [spec]
-          detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
-          let cName   = graphContractName verified.graph spec
-              noteStr = "contract=" ++ cName ++ ",acc_frag=" ++ detectedAccFragStr detAcc
-              row     = formatManifestRow w meta spec vl file
-              f16Mma  = isJust spec.contraction && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
-              diag    = contractionDiagnostic target verified spec vl noteStr
-          Right (MkEmittedWorkload w.name file source row noteStr f16Mma diag)
+emitOneWorkload w =
+  let meta = workloadMeta w.body in
+  case meta.wmProfile of
+    EmitM2Live => emitOn ProfMetalM2Max meta
+    _ => emitOn ProfMetalM5Ultra meta
+  where
+    emitOn : (p : GpuProfileId) -> {auto 0 apple : gpuBackend p = BackendMetal} ->
+             WorkloadMeta -> Either String EmittedWorkload
+    emitOn p {apple} meta = do
+      let file = w.name ++ ".metal"
+      kernel <- verifyKernel (gpuProfileTarget p) (buildWorkloadGraph w)
+      Right spec <- pure (planGpuKernel p (request {p} {apple} meta) kernel)
+        | Left err => Left (w.name ++ ": " ++ show err)
+      vl <- verifyLaunchContract w.name meta spec
+      source <- emitMetal {p} {apple} [spec]
+      unless (containsSubstr ("kernel void " ++ w.name ++ "(") source) $
+        Left ("missing entry point " ++ w.name)
+      case meta.wmProfile of
+        EmitM2Live => Right ()
+        _ => unless (containsSubstr "// metal-m5-ultra" source) $
+               Left ("missing M5 profile " ++ w.name)
+      detAcc <- verifyEmittedMsl w.name meta.wmAccFrag source
+      let note = "contract=" ++ graphContractName spec ++ ",acc_frag=" ++ detectedAccFragStr detAcc
+          row = formatManifestRow w meta spec vl file
+          f16 = spec.usesTensorMma && isBufF16 meta.wmInDt && isBufF16 meta.wmOutDt
+          diag = if spec.usesTensorMma then Nothing else Just (w.name ++ " [" ++ vl.vlDescriptor ++ "; " ++ note ++ "]")
+      Right (MkEmittedWorkload w.name file source row meta.wmProfile note f16 diag)
 
 emitAllWorkloads : List WorkloadSpec -> Either String (List EmittedWorkload)
 emitAllWorkloads [] = Right []
@@ -1512,24 +1490,16 @@ emitAllWorkloads (w :: ws) = do
   xs <- emitAllWorkloads ws
   Right (x :: xs)
 
-||| Wave 0 Gate 5 assertion: verifies that `uitofp((u32 >> 0) & 15) * sc` passes
-||| `verifyFn PhPostArrays` and is NEVER misclassified as `ReprPacked4 _` by
-||| `extractContractionChecked`.
 verifyWave0QuantHonesty : Either String String
-verifyWave0QuantHonesty =
+verifyWave0QuantHonesty = do
   let fg = mkQuantBitShiftProbeFn
-  in case verifyFn PhPostArrays emptyTypeEnv [] fg of
-       Left err =>
-         Left ("Wave 0 Gate 5 probe graph failed verifyFn: " ++ show err)
-       Right _ =>
-         case extractContractionChecked fg of
-           Right d =>
-             if isPackedRepr d.lhs.repr || isPackedRepr d.rhs.repr
-               then Left ("Wave 0 Gate 5 FAILED: uitofp((u32>>0)&15)*sc misclassified as ReprPacked4 ("
-                          ++ show (reprElemTy d.lhs.repr) ++ ", " ++ show (reprElemTy d.rhs.repr) ++ ")")
-               else Right "[wave0-quant-check] uitofp((u32>>0)&15)*sc rejected from ReprPacked4 P4E2M1: PASS"
-           Left _ =>
-             Right "[wave0-quant-check] uitofp((u32>>0)&15)*sc rejected from ReprPacked4 P4E2M1: PASS"
+  Right _ <- pure (verifyFn PhPostArrays emptyTypeEnv [] [] fg)
+    | Left err => Left ("quantization probe failed verifyFn: " ++ show err)
+  case parseSeededContraction fg of
+    Right (desc, _) => case desc.inputTy of
+      TPacked4 _ => Left "raw u32 shift/mask was misclassified as a packed FP4 contraction"
+      _ => Right "raw u32 shift/mask is not FP4"
+    Left _ => Right "raw u32 shift/mask is not a direct contraction"
 
 -- 6. CLI Entrypoint (`EmitContractions <out_dir>`)
 
@@ -1549,6 +1519,21 @@ writeShaders dir (e :: es) = do
     Left err => pure (Left ("failed writing " ++ e.metalFile ++ ": " ++ show err))
     Right () => writeShaders dir es
 
+writeManifests : String -> List EmittedWorkload -> IO (Either FileError ())
+writeManifests dir emitted = do
+  let (measured, unrun) = partition live emitted
+  Right () <- save "emit-only.tsv" unrun | Left err => pure (Left err)
+  putStrLn ("Hardware manifest " ++ show (length measured) ++
+            ", unrun M5 emission checks " ++ show (length unrun))
+  save "manifest.tsv" measured
+  where
+    live : EmittedWorkload -> Bool
+    live w = case w.execution of
+      EmitM2Live => True
+      _ => False
+    save : String -> List EmittedWorkload -> IO (Either FileError ())
+    save file rows = writeFile (dir ++ "/" ++ file) (fastUnlines (manifestHeader :: map (.manifestRow) rows))
+
 printDiags : List EmittedWorkload -> IO ()
 printDiags []        = pure ()
 printDiags (e :: es) = do
@@ -1564,40 +1549,6 @@ printMmaContracts (e :: es) = do
     then putStrLn ("  [wave0-mma-acc] " ++ e.name ++ ": " ++ e.note)
     else pure ()
   printMmaContracts es
-
-||| 3-line `selectWeightLayout` cost-model report for `vocab_lmhead_256x262144x2816_f16_f32`
-||| across `reuseCount = 1, 14, 48` (comparing tied vs untied embeddings).
-formatWeightLayoutReport : List String
-formatWeightLayoutReport =
-  let hw = hwProfileFor HwMetalM2Max
-      fg = mkDenseFn "vocab_lmhead_256x262144x2816_f16_f32" 256 262144 2816 PrecF16F32 (DenseRelaxedMma RhsNormal EmitM2Live)
-  in case parseContractionGraph fg of
-       Left err => ["  [weight-layout] parseContractionGraph failed: " ++ show err]
-       Right vc =>
-         case selectContractionSchedule hw vc.desc of
-           Left err => ["  [weight-layout] selectContractionSchedule failed: " ++ show err]
-           Right sched => map (fmtReuse hw vc.desc sched) [1, 14, 48]
-  where
-    fmtChoice : String -> WeightLayoutChoice -> String
-    fmtChoice tag c =
-      tag ++ "=" ++ show c.layout
-      ++ "(packEstNs=" ++ show c.packEstNs
-      ++ ", amortizedPackNs=" ++ show c.amortizedPackNs
-      ++ ", persistentExtraBytes=" ++ show c.persistentExtraBytes
-      ++ ", totalAmortizedNs=" ++ show c.totalAmortizedNs ++ ")"
-
-    fmtReuse : HwProfile -> ContractionDesc -> ContractionSchedule -> Nat -> String
-    fmtReuse hw desc sched r =
-      let tied   = selectWeightLayout hw desc sched (MkLayoutLifetime r True False)
-          untied = selectWeightLayout hw desc sched (MkLayoutLifetime r False True)
-      in "  [weight-layout vocab_lmhead_256x262144x2816_f16_f32 reuse=" ++ show r ++ "] "
-         ++ fmtChoice "tied" tied ++ " | " ++ fmtChoice "untied" untied
-
-printLines : List String -> IO ()
-printLines []        = pure ()
-printLines (l :: ls) = do
-  putStrLn l
-  printLines ls
 
 parseOutDir : List String -> Either String String
 parseOutDir (_ :: "--out-dir" :: d :: _) = Right d
@@ -1636,8 +1587,7 @@ main = do
                       putStrLn ("EmitContractions FAILED: " ++ err)
                       exitWith (ExitFailure 1)
                     Right () => do
-                      let manifestTxt = fastUnlines (manifestHeader :: map (.manifestRow) emitted)
-                      mRes <- writeFile (outDir ++ "/manifest.tsv") manifestTxt
+                      mRes <- writeManifests outDir emitted
                       case mRes of
                         Left err => do
                           putStrLn ("EmitContractions FAILED writing manifest.tsv: " ++ show err)
@@ -1648,5 +1598,4 @@ main = do
                           putStrLn ("EmitContractions: verified and emitted " ++ show (length emitted)
                                     ++ " Metal shaders (" ++ show mmaCnt ++ " MMA) to " ++ outDir)
                           printMmaContracts emitted
-                          printLines formatWeightLayoutReport
                           printDiags emitted

@@ -567,10 +567,6 @@ kernelTarget : VerifiedKernel -> HwTarget
 kernelTarget (MkVerifiedKernel chip _ _ _ _ _) = chip
 
 export
-isTpuKernel : VerifiedKernel -> Bool
-isTpuKernel kernel = hwBackend (kernelTarget kernel) == BackendTPU
-
-export
 (.graph) : VerifiedKernel -> FnGraph
 (.graph) (MkVerifiedKernel _ _ fg _ _ _) = fg
 

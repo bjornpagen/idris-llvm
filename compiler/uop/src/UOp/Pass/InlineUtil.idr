@@ -129,7 +129,7 @@ isBlockOp OpDrop        = True
 isBlockOp OpReset       = True
 isBlockOp OpReuse       = True
 isBlockOp OpIsUnique    = True
-isBlockOp OpBarrier     = True
+isBlockOp OpSync     = True
 isBlockOp _             = False
 
 ||| Machine-checked invariant: `OpGuard` is never a blocking op (Guard is a leaf
@@ -138,10 +138,10 @@ public export
 0 guardNotBlockOp : isBlockOp OpGuard = False
 guardNotBlockOp = Refl
 
-||| Machine-checked invariant: `OpBarrier` is always both a blocking op and
+||| Machine-checked invariant: `OpSync` is always both a blocking op and
 ||| a hard inline blocker (synchronization barriers never cross call boundaries).
 public export
-0 barrierIsBlockOp : isBlockOp OpBarrier = True
+0 barrierIsBlockOp : isBlockOp OpSync = True
 barrierIsBlockOp = Refl
 
 public export

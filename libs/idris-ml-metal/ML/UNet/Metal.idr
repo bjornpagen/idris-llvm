@@ -13,6 +13,7 @@ import Data.String
 import ML.UNet
 import UOp.Schedule.Physical
 import UOp.Types
+import UOp.TargetProofs
 
 %default total
 
@@ -146,7 +147,7 @@ emitConv3x3Relu route stPath name cout inp st0 =
                , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes cout)
                , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes (rows * cout))
                ]
-               "strict_order"
+               StrictOrder
                (optDeps inp.producerId)
                [ BindBuf 0 inp.viewId AccRead
                , BindBuf 1 wVid       AccRead
@@ -195,7 +196,7 @@ emitConv3x3Relu route stPath name cout inp st0 =
             [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (rows * cin))
             , BufferArg 1 ParamReadWrite f32BufTy (f32Bytes (sRows * kCols))
             ]
-            "strict_order"
+            StrictOrder
             imDeps
             [ BindBuf 0 inp.viewId AccRead
             , BindBuf 1 imVid      AccWrite
@@ -207,7 +208,7 @@ emitConv3x3Relu route stPath name cout inp st0 =
             , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (kCols * cout))
             , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (sRows * cout))
             ]
-            "relaxed_mma"
+            relaxedMma
             gmDeps
             [ BindBuf 0 imVid  AccRead
             , BindBuf 1 wVid   AccRead
@@ -220,7 +221,7 @@ emitConv3x3Relu route stPath name cout inp st0 =
             , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes cout)
             , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (rows * cout))
             ]
-            "strict_order"
+            StrictOrder
             acDeps
             [ BindBuf 0 preVid AccRead
             , BindBuf 1 bVid   AccRead
@@ -250,7 +251,7 @@ emitMaxPool2x2 idx inp st0 =
         [ BufferArg 0 ParamReadOnly  f32BufTy (f32Bytes (inRows * c))
         , BufferArg 1 ParamReadWrite f32BufTy (f32Bytes (ouRows * c))
         ]
-        "strict_order"
+        StrictOrder
         (optDeps inp.producerId)
         [ BindBuf 0 inp.viewId AccRead
         , BindBuf 1 outVid     AccWrite
@@ -293,7 +294,7 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
                , BufferArg 3 ParamReadOnly  f32BufTy (f32Bytes (outRows * cskip))
                , BufferArg 4 ParamReadWrite f32BufTy (f32Bytes (outRows * cTotal))
                ]
-               "strict_order"
+               StrictOrder
                upDeps
                [ BindBuf 0 inp.viewId  AccRead
                , BindBuf 1 wVid        AccRead
@@ -316,7 +317,7 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
                , BufferArg 1 ParamReadOnly  f32BufTy (f32Bytes (cin * cols4))
                , BufferArg 2 ParamReadWrite f32BufTy (f32Bytes (inRows * cols4))
                ]
-               "relaxed_mma"
+               relaxedMma
                (optDeps inp.producerId)
                [ BindBuf 0 inp.viewId AccRead
                , BindBuf 1 wVid       AccRead
@@ -331,7 +332,7 @@ emitUpConcat2x2 route layerNm stPath idx cout inp skip st0 =
                , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes (outRows * cskip))
                , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes (outRows * cTotal))
                ]
-               "strict_order"
+               StrictOrder
                upDeps
                [ BindBuf 0 preVid      AccRead
                , BindBuf 1 bVid        AccRead
@@ -369,7 +370,7 @@ emitHeadCrop layerNm stPath crop outViewId inp st0 =
         , BufferArg 2 ParamReadOnly  f32BufTy (f32Bytes 1)
         , BufferArg 3 ParamReadWrite f32BufTy (f32Bytes outRows)
         ]
-        "strict_order"
+        StrictOrder
         (optDeps inp.producerId)
         [ BindBuf 0 inp.viewId AccRead
         , BindBuf 1 wVid       AccRead
@@ -456,7 +457,7 @@ unetPlan schedule planName safetensorsPath h w crop = do
       x0  = MkTensorRef "v_x_in" Nothing cfg.height cfg.width 1
       cursor = Walk (toList schedule.convs) (toList schedule.ups) 1 1 []
   done <- lower safetensorsPath schedule.patchBytes (unetSpecFromBase cfg.baseH cfg.baseW crop) cursor x0 st0
-  pure (MkDagPlan planName (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev))
+  pure (MkDagPlan MetalM2 planName (reverse done.fixedAllocsRev ++ sortScratchDesc (reverse done.scratchAllocsRev))
                            (reverse done.viewsRev) (reverse done.kernelsRev))
 
 export

@@ -636,7 +636,7 @@ data Region : (0 tenv : TypeEnv) ->
             Region tenv sigs cenv ph joins loops (step.stateTy :: ctx) (shiftFacts fctx) retT ->
             Region tenv sigs cenv ph joins loops ctx fctx retT
 
-  SBarrier : MemScope -> Region tenv sigs cenv ph joins loops ctx fctx retT ->
+  SSync : Sync -> Region tenv sigs cenv ph joins loops ctx fctx retT ->
              Region tenv sigs cenv ph joins loops ctx fctx retT
 
   -- Linear & mutable memory

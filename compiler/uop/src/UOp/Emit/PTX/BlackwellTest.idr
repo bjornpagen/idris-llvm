@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Contract, proof-witness, bit-exact dequantization simulation, and randomized
-||| warp-router verification suite for `UOp.Emit.PTX.Blackwell` across all 3
-||| locked NVIDIA tiers (`sm_86`, `sm_120a`, `sm_100a`).
+||| Closed-profile emission and independent dequantization and router oracles.
 module UOp.Emit.PTX.BlackwellTest
 
 import Data.Bits
@@ -13,34 +11,79 @@ import Data.Nat
 import Data.String
 import Data.Vect
 import System
-import UOp.Emit.PTX.Blackwell
+import Data.Either
+import UOp.Arena
+import UOp.Decide
+import UOp.Emit.GpuCommon
+import UOp.Emit.PTX.BlackwellDequant
+import UOp.Emit.PTX.Kernel
 import UOp.Emit.PTX.Types
+import UOp.Schedule.Spec
+import UOp.Schedule.Contraction
+import UOp.TargetProofs
 
 %default total
 
--- 1. Compile-Time Erased Proof Bundle
+fin8List : List (Fin 8)
+fin8List = [0, 1, 2, 3, 4, 5, 6, 7]
 
-public export
-0 blackwellProofBundle :
-  ( (nvArchSpec NvSm86).ptxVersion = "8.0"
-  , (nvArchSpec NvSm86).targetName = "sm_86"
-  , (nvArchSpec NvSm120a).ptxVersion = "8.7"
-  , (nvArchSpec NvSm120a).targetName = "sm_120a"
-  , (nvArchSpec NvSm100a).ptxVersion = "8.7"
-  , (nvArchSpec NvSm100a).targetName = "sm_100a"
-  , (nvArchSpec NvSm100a).tmemBytes = 262144
-  , Not (HasTma NvSm86), Not (HasTcGen05 NvSm86), Not (HasTcGen05 NvSm120a)
-  , Not (HasWarpMxf4 NvSm86), Not (HasWarpMxf4 NvSm100a)
-  , length UOp.Emit.PTX.Blackwell.localSort8Net = 19
-  , length UOp.Emit.PTX.Blackwell.bitonicMerge8Net = 12
-  , length UOp.Emit.PTX.Blackwell.warpBflyStages * 8 = 40
-  , length UOp.Emit.PTX.Blackwell.localSort8Net
-      + length UOp.Emit.PTX.Blackwell.warpBflyStages * length UOp.Emit.PTX.Blackwell.bitonicMerge8Net = 79
+||| Exact 19-comparator Batcher odd-even network sorting 8 keys descending.
+localSort8Net : List (Fin 8, Fin 8)
+localSort8Net =
+  [ (0, 1), (2, 3), (0, 2), (1, 3), (1, 2), (4, 5), (6, 7), (4, 6), (5, 7), (5, 6)
+  , (0, 4), (2, 6), (2, 4), (1, 5), (3, 7), (3, 5), (1, 2), (3, 4), (5, 6) ]
+
+||| Exact 12-comparator 3-stage bitonic merge restoring descending order on 8 keys.
+bitonicMerge8Net : List (Fin 8, Fin 8)
+bitonicMerge8Net =
+  [ (0, 4), (1, 5), (2, 6), (3, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 1), (2, 3), (4, 5), (6, 7) ]
+
+warpBflyStages : List Nat
+warpBflyStages = [1, 2, 4, 8, 16]
+
+0 routerNetworkExactCounts :
+  ( length UOp.Emit.PTX.BlackwellTest.localSort8Net = 19
+  , length UOp.Emit.PTX.BlackwellTest.bitonicMerge8Net = 12
+  , length UOp.Emit.PTX.BlackwellTest.warpBflyStages = 5
+  , length UOp.Emit.PTX.BlackwellTest.warpBflyStages * 8 = 40
+  , length UOp.Emit.PTX.BlackwellTest.localSort8Net
+      + length UOp.Emit.PTX.BlackwellTest.warpBflyStages * length UOp.Emit.PTX.BlackwellTest.bitonicMerge8Net = 79
   )
-blackwellProofBundle =
-  let (c1, c2, _, c4, c5) = routerNetworkExactCounts
-  in (Refl, Refl, Refl, Refl, Refl, Refl, Refl, sm86NoTma, sm86NoTcGen05, sm120aNoTcGen05,
-      sm86NoWarpMxf4, sm100aNoWarpMxf4, c1, c2, c4, c5)
+routerNetworkExactCounts = (Refl, Refl, Refl, Refl, Refl)
+emitCmpDesc : String -> Vect 8 String -> (Fin 8, Fin 8) -> PtxState -> PtxState
+emitCmpDesc tmp ks (i, j) =
+  let ki = index i ks; kj = index j ks
+  in op3 "min.u32" kj tmp kj . op3 "max.u32" ki tmp kj . mov ".b32" tmp ki
+
+||| 0-SMEM / 0-HBM register-only Top-8/256 MoE router across 32 warp lanes
+||| (`40` `shfl.sync.bfly.b32` + `79` compare-exchange `min/max` pairs, `0 B` SMEM).
+emitBitonicTop8Router : Vect 8 String -> PtxState -> (Vect 8 String, PtxState)
+emitBitonicTop8Router ks st0 =
+  let (tmp, s1) = rB32 st0; (peers, s2) = allocN 8 RC_B32 s1
+      s3 = foldl (\s, p => emitCmpDesc tmp ks p s) s2 localSort8Net
+      s4 = foldl (emitStage tmp peers) s3 warpBflyStages
+  in (ks, s4)
+  where
+    revIdx : Fin 8 -> Fin 8
+    revIdx 0 = 7; revIdx 1 = 6; revIdx 2 = 5; revIdx 3 = 4
+    revIdx 4 = 3; revIdx 5 = 2; revIdx 6 = 1; revIdx 7 = 0
+
+    emitStage : String -> Vect 8 String -> PtxState -> Nat -> PtxState
+    emitStage tmp peers st mask =
+      let ms = show mask
+          sShfl = foldl (\s, i => insn ("shfl.sync.bfly.b32 " ++ index i peers ++ ", "
+                                        ++ index (revIdx i) ks ++ ", " ++ ms ++ ", 0x1f, 0xffffffff;") s)
+                        st fin8List
+          sMax  = foldl (\s, i => op3 "max.u32" (index i ks) (index i ks) (index i peers) s) sShfl fin8List
+      in foldl (\s, p => emitCmpDesc tmp ks p s) sMax bitonicMerge8Net
+
+0 blackwellProofBundle :
+  ( ptxIsa PtxSm86 = "8.0",   targetCpuFlag (TgtPtx PtxSm86) = "sm_86"
+  , ptxIsa PtxSm120a = "8.7", targetCpuFlag (TgtPtx PtxSm120a) = "sm_120a"
+  , ptxIsa PtxSm100a = "8.7", targetCpuFlag (TgtPtx PtxSm100a) = "sm_100a"
+  , (gpuLimits ProfPtxSm86).tmem = Nothing, (gpuLimits ProfPtxSm120a).tmem = Nothing
+  , (gpuLimits ProfPtxSm100a).tmem = Just (MkTmemLimits 262144 512 32) )
+blackwellProofBundle = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
 
 -- 2. Contract & Helper Utilities (Zero List/Vect Overload Ambiguity)
 
@@ -51,17 +94,6 @@ allList p (x :: xs) = p x && allList p xs
 natRange : Nat -> List Nat
 natRange Z     = []
 natRange (S k) = natRange k ++ [k]
-
-lineOf : String -> String -> Maybe Nat
-lineOf needle hay = go 0 (lines hay)
-  where
-    go : Nat -> List String -> Maybe Nat
-    go _ []        = Nothing
-    go i (l :: ls) = if isInfixOf needle l then Just i else go (S i) ls
-
-hasMbarInitCount : Nat -> String -> Bool
-hasMbarInitCount n hay =
-  any (\l => isInfixOf "mbarrier.init.shared::cta.b64" l && isInfixOf ("], " ++ show n ++ ";") l) (lines hay)
 
 countInfix : String -> String -> Nat
 countInfix needle hay = length (filter (isInfixOf needle) (lines hay))
@@ -275,65 +307,56 @@ runRouterSimSuite =
        , assertTrue "Top-8/256 router 16 randomized/clustered-tie sweeps match oracle across all 32 lanes" randOk
        ]
 
--- 5. 3-Tier PTX Directive, Exact Instruction Budget & Zero-Spill Contract Suite
+-- Exercise the ordinary checker, planner, and emitter. No hand-assembled entry.
+checkProfile : PtxTier -> Either String String
+checkProfile tier = do
+  let p = ptxProfile tier
+      tgt = TgtPtx tier
+      label = targetCpuFlag tgt
+  fg <- mapFst show (lowerDecideGraph warrenDiv7Theorem)
+  vk <- verifyKernel (gpuProfileTarget p) fg
+  spec <- mapFst show (planGpuKernel (ptxProfile tier) ReqWarpReduce vk)
+  result <- emitPTX tier [spec]
+  let [binding] = result.bindingPlans | _ => Left "expected one PTX entry"
+      src = result.ptxSource
+  _ <- assertTrue label (binding.tier == tier && binding.entryName == spec.name &&
+        binding.blockDim == launchBlockDims spec.launch &&
+        binding.gridRule == launchGridRules spec.launch &&
+        binding.staticSharedBytes == spec.sharedMemBytes && binding.tmemCols == 0 &&
+        binding.requiresNoFmad && balancedBraces src)
+  _ <- assertHas label (".target " ++ label ++ "\n") src
+  _ <- assertHas label (".version " ++ ptxIsa tier ++ "\n") src
+  _ <- assertHas label (".visible .entry " ++ spec.name ++ "(") src
+  _ <- assertHas label "mul.hi.u32" src
+  _ <- traverse (\s => assertLacks label s src)
+       (the (List String) [".local", ".ftz", "tcgen05", "multimem.", "nanosleep", "st.release.sys", "ld.acquire.sys", "st.global.wt"])
+  Left _ <- pure (emitPTX tier [spec, spec]) | _ => Left "duplicate entry accepted"
+  assertTrue (label ++ " admitted once with matching launch and no ungranted operation") True
 
-export
+public export
 runPtxContractSuite : Either String (List String)
 runPtxContractSuite =
-  let k86Shift = emitTierMxf4GemmKernel NvSm86   "gemm_mxf4_sm86_shift" Mxf4ShiftFusedScale
-      k86Lut   = emitTierMxf4GemmKernel NvSm86   "gemm_mxf4_sm86_lut"   Mxf4PrmtLutFtzSafe
-      k120a    = emitTierMxf4GemmKernel NvSm120a "gemm_mxf4_sm120a"     Mxf4ShiftFusedScale
-      k100a    = emitTierMxf4GemmKernel NvSm100a "gemm_mxf4_sm100a"     Mxf4ShiftFusedScale
-      kDequant = emitSm86DequantKernel "dequant_all_sm86"
-      kR86     = emitTop8RouterKernel NvSm86   "moe_top8_sm86"
-      kR120    = emitTop8RouterKernel NvSm120a "moe_top8_sm120a"
-      kR100    = emitTop8RouterKernel NvSm100a "moe_top8_sm100a"
-      allK : List String = [k86Shift, k86Lut, k120a, k100a, kDequant, kR86, kR120, kR100]
-      (_, stMarlin) = emitMarlinInt4Core (MkMarlinConsts "%c0" "%c1" "%c2" "%c3") "%q" initPtxState
-      (_, stShift)  = emitMxf4ShiftToF16x2 "%q" "%sc" initPtxState
-      (_, stLut)    = emitMxf4PrmtLutCore ("%l0", "%l1") "%q" initPtxState
-      (_, stE5)     = emitFp8ToF16x2 Fp8E5M2 "%w" initPtxState
-      (_, stE4)     = emitFp8E4M3Core "%c5c" "%w" initPtxState
-      (_, stRouter) = emitBitonicTop8Router ["%k0","%k1","%k2","%k3","%k4","%k5","%k6","%k7"] initPtxState
+  let src = initPtxState
+      (_, stMarlin) = emitMarlinInt4Core (MkMarlinConsts "%c0" "%c1" "%c2" "%c3") "%q" src
+      (_, stShift)  = emitMxf4ShiftToF16x2 "%q" "%sc" src
+      (_, stLut)    = emitMxf4PrmtLutCore ("%l0", "%l1") "%q" src
+      (_, stE5)     = emitFp8ToF16x2 Fp8E5M2 "%w" src
+      (_, stE4)     = emitFp8E4M3Core "%c5c" "%w" src
+      (_, stRouter) = emitBitonicTop8Router ["%k0","%k1","%k2","%k3","%k4","%k5","%k6","%k7"] src
       rBody = fastConcat (reverse stRouter.bodyRev)
   in runChecks
-       [ assertHas   "sm_86 version 8.0" ".version 8.0" k86Shift
-       , assertHas   "sm_86 target" ".target sm_86" k86Shift
-       , assertHas   "sm_86 NVLink st.global.wt.v4.b32" "st.global.wt.v4.b32" k86Shift
-       , assertHas   "sm_86 NVLink st.release.sys" "st.release.sys.global.u32" k86Shift
-       , assertHas   "sm_86 NVLink ld.acquire.sys" "ld.acquire.sys.global.u32" k86Shift
-       , assertHas   "sm_86 NVLink nanosleep 64" "nanosleep.u32 64" k86Shift
-       , assertHas   "sm_86 MXFP4 prmt LUT0" "0x3E3C3800" k86Lut
-       , assertHas   "sm_86 MXFP4 prmt LUT1" "0x46444240" k86Lut
-       , assertLacks "sm_86 dequantizer NO .ftz" ".ftz" kDequant
-       , assertHas   "sm_120a version 8.7" ".version 8.7" k120a
-       , assertHas   "sm_120a target" ".target sm_120a" k120a
-       , assertHas   "sm_120a TMA 2D" "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes" k120a
-       , assertTrue  "sm_120a mbarrier.init matches 2 TMA loads" (hasMbarInitCount 2 k120a)
-       , assertHas   "sm_120a mbarrier.arrive.expect_tx" "mbarrier.arrive.expect_tx" k120a
-       , assertHas   "sm_120a native kind::mxf4 MMA"
-           "mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0" k120a
-       , assertLacks "sm_120a has ZERO tcgen05" "tcgen05" k120a
-       , assertHas   "sm_100a version 8.7" ".version 8.7" k100a
-       , assertHas   "sm_100a target" ".target sm_100a" k100a
-       , assertTrue  "sm_100a mbarrier.init matches 2 TMA loads" (hasMbarInitCount 2 k100a)
-       , assertTrue  "sm_100a smem_a init precedes cvt.u64.u32 descriptor"
-           (maybe False id (do i <- lineOf "smem_a;" k100a; j <- lineOf "cvt.u64.u32" k100a; Just (i < j)))
-       , assertHas   "sm_100a tcgen05.alloc" "tcgen05.alloc.cta_group::1.sync.aligned" k100a
-       , assertHas   "sm_100a tcgen05.mma kind::mxf4" "tcgen05.mma.cta_group::1.kind::mxf4" k100a
-       , assertHas   "sm_100a tcgen05.ld" "tcgen05.ld" k100a
-       , assertHas   "sm_100a NVLink 5 multimem.ld_reduce" "multimem.ld_reduce.relaxed.sys.global.add.v4.f32" k100a
+       [ checkProfile PtxSm86, checkProfile PtxSm100a, checkProfile PtxSm120a
+       , assertLacks "dequantizer preserves subnormals" ".ftz" (fastConcat stShift.bodyRev)
+       , assertHas "E2M1 LUT low" "0x3E3C3800" (hex32 e2m1Lut0)
+       , assertHas "E2M1 LUT high" "0x46444240" (hex32 e2m1Lut1)
        , assertTrue  "Exact insn budgets: Marlin=9, Shift=19, LUT=19, E5M2=2, E4M3=10"
            (length stMarlin.bodyRev == 9 && length stShift.bodyRev == 19
             && length stLut.bodyRev == 19 && length stE5.bodyRev == 2 && length stE4.bodyRev == 10)
        , assertTrue  "Top-8/256 router exact counts: 40 shfl.sync.bfly.b32, 79 min.u32, 119 max.u32, 0 SMEM"
            (countInfix "shfl.sync.bfly.b32" rBody == 40 && countInfix "min.u32" rBody == 79
-            && countInfix "max.u32" rBody == 119 && not (isInfixOf ".shared" kR86))
-       , assertLacks "ZERO .local spills across all 8 generated kernels" ".local" (fastConcat allK)
-       , assertTrue  "All 8 generated PTX kernels have balanced braces" (allList balancedBraces allK)
+            && countInfix "max.u32" rBody == 119 && not (isInfixOf ".shared" rBody))
        ]
 
-public export
 main : IO ()
 main = do
   putStrLn "=== idris-llvm NVIDIA 3-Tier (sm_86 / sm_120a / sm_100a) PTX Verification ==="
@@ -344,6 +367,6 @@ main = do
       traverse_ putStrLn ds
       putStrLn "--- 0-SMEM Warp Bitonic Top-8 / 256 MoE Router Verification ---"
       traverse_ putStrLn rs
-      putStrLn "--- 3-Tier PTX Directives, Budgets & Zero-Spill Contracts ---"
+      putStrLn "--- Checked PTX profiles and arithmetic contracts ---"
       traverse_ putStrLn ps
       putStrLn "\nALL BLACKWELL / AMPERE PTX PROOFS, SIMULATIONS, AND CONTRACTS PASSED."

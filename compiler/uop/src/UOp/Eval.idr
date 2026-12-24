@@ -370,6 +370,7 @@ data MismatchKind
   | MismatchArrayUpdateOperands
   | MismatchMemoForceTarget
   | MismatchShuffleOperands
+  | MissingParticipants
   | MismatchDupArity
   | MismatchDropArity
   | MismatchIsUniqueArity
@@ -437,6 +438,7 @@ Eq MismatchKind where
   MismatchArrayUpdateOperands  == MismatchArrayUpdateOperands  = True
   MismatchMemoForceTarget      == MismatchMemoForceTarget      = True
   MismatchShuffleOperands      == MismatchShuffleOperands      = True
+  MissingParticipants          == MissingParticipants          = True
   MismatchDupArity             == MismatchDupArity             = True
   MismatchDropArity            == MismatchDropArity            = True
   MismatchIsUniqueArity        == MismatchIsUniqueArity        = True
@@ -505,6 +507,7 @@ Show MismatchKind where
   show MismatchArrayUpdateOperands = "array_update expects (larr, i64)"
   show MismatchMemoForceTarget     = "memo_force expects memo"
   show MismatchShuffleOperands     = "shuffle expects (val, laneOrMask)"
+  show MissingParticipants         = "scalar evaluation cannot rendezvous a GPU team"
   show MismatchDupArity            = "dup expects 1 arg"
   show MismatchDropArity           = "drop expects 1 arg"
   show MismatchIsUniqueArity       = "is_unique expects 1 arg"
@@ -2063,7 +2066,7 @@ evalPureNode nd vs = case nd.instr of
   InstArrayView _    => unavailable
   InstRange _ _      => unavailable
   InstReduce _ _ _   => unavailable
-  InstBarrier _      => unavailable
+  InstSync _      => unavailable
   InstAlloc _        => unavailable
   InstLoad           => unavailable
   InstStore          => unavailable
@@ -2115,7 +2118,7 @@ evalValue nd vs h = case nd.instr of
   InstArrayBuild _ _ => unavailable
   InstRange _ _      => unavailable
   InstReduce _ _ _   => unavailable
-  InstBarrier _      => unavailable
+  InstSync _      => unavailable
   InstAlloc _        => unavailable
   InstLoad           => unavailable
   InstStore          => unavailable
@@ -2299,7 +2302,9 @@ mutual
                    in stay (VArray a LinearStorage) env1 h1
           Right _ => Left (StopFault (FaultMismatch MismatchAllocCount) h)
     in case nd.instr of
-      InstBarrier _ => stay VUnit env h
+      InstSync ArriveCta => Left (StopFault (FaultMismatch MissingParticipants) h)
+      InstSync ArriveWarp => Left (StopFault (FaultMismatch MissingParticipants) h)
+      InstSync _ => stay VUnit env h
       InstGuard gk cause loc =>
         case demandVals fg nd.src env of
           Left f => Left (StopFault f h)
@@ -2624,7 +2629,7 @@ mutual
           InstArrayView _    => nonTerm tn
           InstRange _ _      => nonTerm tn
           InstReduce _ _ _   => nonTerm tn
-          InstBarrier _      => nonTerm tn
+          InstSync _      => nonTerm tn
           InstAlloc _        => nonTerm tn
           InstLoad           => nonTerm tn
           InstStore          => nonTerm tn

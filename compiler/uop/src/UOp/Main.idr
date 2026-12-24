@@ -30,7 +30,6 @@ import UOp.Pass.TailTrmcTest
 import UOp.Schedule.Test
 import UOp.DecideTest
 import UOp.Emit.PTX.BlackwellTest
-import UOp.Emit.TPU.Test
 import UOp.Pass.Test
 import UOp.Proofs
 import UOp.Props
@@ -266,20 +265,29 @@ runHardwareChecks = do
   r72j <- assertEq "AluLop3 0xEA eval ((a & b) | c)"
             (the (Either MachineFault Val) (Right (mkVBits W32 Unsigned 0xC0FF)))
             lop3Res
-  r72k <- assertEq "shuffle and barrier stay scheduled" True
-            (all (\op => opRole op == RoleStmt && not (opCanHashCons op)) [OpShuffle,OpBarrier])
+  r72k <- assertEq "shuffle and sync stay scheduled" True
+            (all (\op => opRole op == RoleStmt && not (opCanHashCons op)) [OpShuffle,OpSync])
   let hwFn = MkFnGraph "hardware_wire" TF32 0
         [ bindNode 4 (TInt W32 Unsigned) 0 [3, 3, 3] (InstAlu (AluLop3 0xEA))
         , bindNode 5 TF32 0 [2, 4] (InstShuffle ShflXor)
-        , bindNode 6 TUnit 0 [] (InstBarrier ScopeCta)
+        , bindNode 6 TUnit 0 [] (InstSync ArriveCta)
         , (mkTermNode 7 0 [5] InstReturn).node
         ]
         [MkRegionNode 0 Nothing RgnFnBody
           [MkBlockArg 0 mxf4BlockTy Borrow, MkBlockArg 1 mxf4BlockTy Borrow,
            MkBlockArg 2 TF32 Borrow, MkBlockArg 3 (TInt W32 Unsigned) Borrow] [] [5,6] 7]
   hwDec <- checked "hardware" PhPostDefunc [] hwFn
-  r72l <- assertEq "shuffle/barrier/lop3/vector wire round trip" True (hwFn == hwDec)
-  Right [r72i, r72j, r72k, r72l]
+  r72l <- assertEq "shuffle/sync/lop3/vector wire round trip" True (hwFn == hwDec)
+  let bytes = map (cast {to = Bits8}) (the (List Nat) [0..255])
+      sig = encodeNode (bindNode 6 TUnit 0 [] (InstSync ArriveCta))
+  r72m <- assertEq "synchronization ABI is closed" [0,1,2,3,4]
+           (map syncCode (mapMaybe syncFromCode bytes))
+  r72n <- assertEq "retired barrier and malformed rendezvous refuse" True
+           (all (\raw => case decodeNode raw of Left _ => True; _ => False)
+             [take 1 sig ++ [28] ++ drop 2 sig, take 4 sig, take 4 sig ++ [5] ++ drop 5 sig])
+  r72o <- assertEq "target bytes and tombstones" (map (cast {to = Bits8}) (the (List Nat) ([0..14] ++ [16,19,21,22,23])))
+           (map concreteTargetCode (mapMaybe concreteTargetFromCode bytes))
+  Right [r72i, r72j, r72k, r72l, r72m, r72n, r72o]
 
 checkPrimitives : Either String (List String)
 checkPrimitives = do
@@ -635,7 +643,6 @@ main = do
      Delay runDequantSimSuite,
      Delay runRouterSimSuite,
      Delay runPtxContractSuite,
-     Delay UOp.Emit.TPU.Test.runSuite,
      Delay runDropSpecSuite,
      Delay runSoAUnboxSuite,
      Delay runScalarSuite]

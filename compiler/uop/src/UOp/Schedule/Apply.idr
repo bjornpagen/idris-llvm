@@ -16,8 +16,9 @@ import UOp.Types
 
 %default total
 
-i64Ty : Ty
-i64Ty = TInt W64 Signed
+public export
+i64T : Ty
+i64T = TInt W64 Signed
 
 public export
 natMax : Nat -> Nat -> Nat
@@ -174,6 +175,7 @@ export
 record GraphAcc where
   constructor MkGraphAcc
   nextId   : UOpId
+  nextRgn  : RegionId
   nodesRev : List UOpNode
 
 export
@@ -182,7 +184,7 @@ data BuildM : Type -> Type where
 
 runBuildM : BuildM a -> (a, List UOpNode)
 runBuildM (MkBuildM f) =
-  let (x, st) = f (MkGraphAcc 0 [])
+  let (x, st) = f (MkGraphAcc 0 1 [])
   in (x, reverse st.nodesRev)
 
 export
@@ -207,7 +209,12 @@ Monad BuildM where
 fresh : (UOpId -> UOpNode) -> BuildM UOpId
 fresh node = MkBuildM $ \st =>
   let nid = st.nextId
-  in (nid, MkGraphAcc (S nid) (node nid :: st.nodesRev))
+  in (nid, { nextId := S nid, nodesRev $= (node nid ::) } st)
+
+||| Child regions are numbered from 1. `buildFnGraph` owns the root region 0.
+export
+freshRgn : BuildM RegionId
+freshRgn = MkBuildM $ \st => (st.nextRgn, { nextRgn $= S } st)
 
 emitRecipe : RegionId -> PureKey -> BuildM UOpId
 emitRecipe r key = fresh $ \u => recipeNode u r key
@@ -249,7 +256,7 @@ int32 v r = Result <$> emitBits W32 Signed v r
 
 export
 reductionIndex : (body : RegionId) -> BuildM (IndexParam body)
-reductionIndex body = Counter <$> blockParam i64Ty Borrow
+reductionIndex body = Counter <$> blockParam i64T Borrow
 
 export
 emitBool : Bool -> RegionId -> BuildM UOpId
@@ -277,10 +284,38 @@ emitCast : (cop : CastOp) -> (ty : Ty) -> RegionId -> UOpId ->
 emitCast cop ty r src {scalar} = emitRecipe r (PKCast cop ty src {scalar})
 
 export
+emitWhere : (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} ->
+            RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+emitWhere ty {scalar} r c a b = emitRecipe r (PKWhere ty c a b {scalar})
+
+export
+whereValue : (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} ->
+             RegionId -> UOpId -> UOpId -> UOpId -> BuildM (Operand ty)
+whereValue t {scalar} r c a b = Result <$> emitWhere t {scalar} r c a b
+
+export
 emitBoolAnd : RegionId -> UOpId -> UOpId -> BuildM UOpId
-emitBoolAnd r a b = do
-  cFalse <- emitBool False r
-  emitRecipe r (PKWhere TBool a b cFalse)
+emitBoolAnd r a b = emitBool False r >>= emitWhere TBool r a b
+
+export
+rowIndex : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
+rowIndex r i stride j = do
+  base <- emitAlu AluMul i64T r [i, stride]
+  emitAlu AluAdd i64T r [base, j]
+
+-- Empty domains have no addresses. Keep the physical pitch positive
+-- without substituting it for a zero trip count.
+export
+pitch : Nat -> UOpId -> BuildM UOpId
+pitch Z _ = emitI64 1 0
+pitch (S _) bound = pure bound
+
+||| Scratch for plain elements only. A managed element is refused here.
+export
+emitAllocLocal : (elem : Ty) -> {auto 0 plain : zeroSlotTy elem = True} ->
+                 RegionId -> UOpId -> BuildM UOpId
+emitAllocLocal elem r count =
+  fresh $ \u => (mkStmtNode u (TLArray 1 elem) r [count] (InstAlloc AllocLocal)).node
 
 export
 emitLoad : Ty -> RegionId -> UOpId -> UOpId -> BuildM UOpId

@@ -203,7 +203,7 @@ requestKey : Evidence -> Either Difference Bytes
 requestKey e = do
   abi <- physical e
   deps <- closure e
-  Right ([0x55,0x49,0x52,0x51,18,concreteTargetCode e.target] ++
+  Right ([0x55,0x49,0x52,0x45,wireVersion,concreteTargetCode e.target] ++
          encodeList encodeByte abi ++ encodeList encodeByte deps ++ encodeModule e.graph)
 
 export

@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# Use the same tools TTCs for TestReports.idr and the dev driver. Supply
+# a completed run directory and its original timing options.
+set -eu
+clock=$1 runner=$2 check=$3 dir=$4 scratch=$5
+shift 5
+mkdir "$scratch"
+reject() {
+    rc=0
+    "$clock" 30 "$@" || rc=$?
+    case "$rc" in 1|2) ;; *) echo "expected refusal from $*; got $rc" >&2; exit 1;; esac
+}
+"$clock" 30 "$check" "$dir" "$@"
+for input in manifest emit-only sustained results; do
+    cat "$dir/$input.tsv" > "$scratch/$input.tsv"
+done
+head -1 "$dir/manifest.tsv" > "$scratch/no-rows.tsv"
+reject "$runner" "$scratch/no-rows.tsv" empty --strict
+reject "$runner" "$dir/emit-only.tsv" unrun --strict
+for field in 25 29 30 41 42; do
+    awk -v f="$field" 'BEGIN {FS=OFS="\t"}
+        !changed && $25=="PASS" { $f = f==25 ? "COMPILE_FAIL" : (f==29 || f==42 ? 0 : 1); changed=1 }
+        { print } END { if (!changed) exit 1 }' "$dir/results.tsv" > "$scratch/results.tsv"
+    reject "$check" "$scratch" "$@"
+done
+cat "$dir/results.tsv" > "$scratch/results.tsv"
+for field in 4 7 8 23; do
+    awk -v f="$field" 'BEGIN {FS=OFS="\t"}
+        NR==2 { $f = f==4 ? "FAIL" : (f==8 ? 1 : 0) }
+        { print }' "$dir/sustained.tsv" > "$scratch/sustained.tsv"
+    reject "$check" "$scratch" "$@"
+done

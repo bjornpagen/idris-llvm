@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| NVIDIA PTX ISA 8.0 (`sm_86`, RTX 3090) validated launch planning,
-||| structured statement & region lowering (strictly decreasing on region depth),
-||| kernel dispatcher, and `emitPTX` entrypoint. Zero `.local` spills.
+||| One profile-indexed dispatch, shared by every admitted PTX architecture.
 module UOp.Emit.PTX.Kernel
 
 import Data.List
@@ -26,11 +24,17 @@ import UOp.Types
 
 %default total
 
-public export
-record PtxEmitResult where
-  constructor MkPtxEmitResult
-  ptxSource    : String
-  bindingPlans : List PtxBindingPlan
+export
+data PtxEmitResult : Type where
+  MkPtxEmitResult : String -> List PtxBindingPlan -> PtxEmitResult
+
+export
+(.ptxSource) : PtxEmitResult -> String
+(.ptxSource) (MkPtxEmitResult src _) = src
+
+export
+(.bindingPlans) : PtxEmitResult -> List PtxBindingPlan
+(.bindingPlans) (MkPtxEmitResult _ bs) = bs
 
 -- 1. Boundary Target, Header, and Launch-Geometry Parsing
 
@@ -45,9 +49,8 @@ ensure : Bool -> String -> Either String ()
 ensure True  _   = Right ()
 ensure False msg = Left msg
 
-validatePtxKernelHeader : GpuKernelSpec -> IndexedGraph -> Either String PtxKernelHeader
+validatePtxKernelHeader : GpuKernelSpec p -> IndexedGraph -> Either String (PtxKernelHeader p)
 validatePtxKernelHeader spec ig = do
-  ensure (spec.profile == HwPtxSm86) ("PTX kernel '" ++ spec.name ++ "' scheduled for " ++ show spec.profile)
   ensure (isValidPtxIdent spec.name) ("invalid PTX kernel identifier: '" ++ spec.name ++ "'")
   let (gx, gy, gz) = launchGridRules spec.launch
   -- kernelBindings numbers the verified root parameters in order. The
@@ -78,11 +81,11 @@ maxParamAlignBytes = foldl step 1
         PParamPtr elSc => max acc (ptxScalarBytes elSc)
         PParamScalar _ => acc
 
-planGeneralPtxLaunch : PtxKernelHeader -> Either String PtxLaunchPlan
+planGeneralPtxLaunch : PtxKernelHeader p -> Either String (PtxLaunchPlan p)
 planGeneralPtxLaunch hdr = do
   allocs <- traverse sharedAlloc hdr.kernel.buffers
   let remMode = case hdr.kernel.launch of MapScalar => RemNone; _ => RemExtentBounds
-  Right (MkPtxLaunchPlan hdr allocs (maxParamAlignBytes hdr.params) remMode 0)
+  Right (MkPtxLaunchPlan hdr allocs (maxParamAlignBytes hdr.params) remMode)
   where
     sharedAlloc : SharedBuffer -> Either String PtxSharedAlloc
     sharedAlloc b = do
@@ -93,7 +96,7 @@ planGeneralPtxLaunch hdr = do
 
 -- No spills. Every lane owns a contiguous, disjoint slice charged
 -- to the block. Re-entering a lexical allocation initializes it again.
-allocateScratchP : GpuKernelSpec -> SharedBuffer -> PtxState -> Either String PtxState
+allocateScratchP : GpuKernelSpec p -> SharedBuffer -> PtxState -> Either String PtxState
 allocateScratchP spec b st = case b.space of
   BlockTile => Right st
   LanePrivate => Left "Metal scratch layout in PTX"
@@ -113,10 +116,10 @@ allocateScratchP spec b st = case b.space of
         s9 = brUnless "eq.u64" cur end again (op3 "add.u64" cur cur "1" s8)
     pure (bindP b.node ptr s9)
 
-data PtxReturnTarget
-  = RetKernel PtxLaunchPlan
-  | RetRangeExit String
-  | RetReduceVal String AcOp PtxScalarTy String
+data PtxReturnTarget : GpuProfileId -> Type where
+  RetKernel : PtxLaunchPlan p -> PtxReturnTarget p
+  RetRangeExit : String -> PtxReturnTarget p
+  RetReduceVal : String -> AcOp -> PtxScalarTy -> String -> PtxReturnTarget p
 
 threadIndexP : ThreadIndex -> PtxState -> (String, PtxState)
 threadIndexP which st =
@@ -133,7 +136,7 @@ threadIndexP which st =
       in (ix, insn ("mad.wide.u32 " ++ ix ++ ", " ++ c ++ ", " ++ n ++ ", " ++ dt ++ ";")
               $ mov ".u32" n ("%ntid" ++ d) $ mov ".u32" c ("%ctaid" ++ d) s5)
 
-emitThread0GuardP : PtxLaunchPlan -> String -> PtxState -> PtxState
+emitThread0GuardP : PtxLaunchPlan p -> String -> PtxState -> PtxState
 emitThread0GuardP plan skipL st0 =
   let (gx, gy, gz) = launchGridRules plan.header.kernel.launch
       (bx, by, bz) = launchBlockDims plan.header.kernel.launch
@@ -247,7 +250,7 @@ emitShuffleP ig nd sm st0 =
     laneTo32 _ origTy _ _ = Left ("shuffle lane/mask operand must be an integer, got " ++ show origTy)
 
 mutual
-  emitStmtsListP : GpuKernelSpec -> IndexedGraph ->
+  emitStmtsListP : GpuKernelSpec p -> IndexedGraph ->
                    Nat -> List GpuSite -> PtxState -> Either String PtxState
   emitStmtsListP _ _ _ [] st = Right st
   emitStmtsListP spec ig depth (site :: rest) st = do
@@ -256,14 +259,14 @@ mutual
       EmitBinding n => emitStmtP spec ig depth n st
     emitStmtsListP spec ig depth rest st1
 
-  emitBodyP : GpuKernelSpec -> IndexedGraph ->
-              Nat -> RegionId -> PtxReturnTarget -> PtxState -> Either String PtxState
+  emitBodyP : GpuKernelSpec p -> IndexedGraph ->
+              Nat -> RegionId -> PtxReturnTarget p -> PtxState -> Either String PtxState
   emitBodyP spec ig depth rid out st = do
     s <- emitRegionP spec ig depth rid out [] ({pendingJoins := []} st)
     pure ({pendingJoins := st.pendingJoins} s)
 
-  emitSerialP : GpuKernelSpec -> IndexedGraph -> Nat -> RegionId -> UOpId -> UOpId ->
-                (String -> PtxReturnTarget) -> PtxState -> Either String PtxState
+  emitSerialP : GpuKernelSpec p -> IndexedGraph -> Nat -> RegionId -> UOpId -> UOpId ->
+                (String -> PtxReturnTarget p) -> PtxState -> Either String PtxState
   emitSerialP spec ig depth body extent param exit st = do
     limit <- lookupRegP st extent
     let (iv, s1) = r64 st
@@ -274,7 +277,7 @@ mutual
     s6 <- emitBodyP spec ig depth body (exit step) (bindP param iv s5)
     Right (label end (insn ("bra " ++ hdr ++ ";") (op3 "add.u64" iv iv "1" (label step s6))))
 
-  emitReduceStepP : GpuKernelSpec -> IndexedGraph ->
+  emitReduceStepP : GpuKernelSpec p -> IndexedGraph ->
                     Nat -> RegionId -> String -> AcOp -> PtxScalarTy ->
                     PtxState -> Either String PtxState
   emitReduceStepP _ _ Z _ _ _ _ _ = Left "region nesting exceeded graph region count"
@@ -283,7 +286,7 @@ mutual
     s2 <- emitBodyP spec ig depth bodyRgn (RetReduceVal accReg ac accSc stepL) s1
     Right (label stepL s2)
 
-  emitStmtP : GpuKernelSpec -> IndexedGraph ->
+  emitStmtP : GpuKernelSpec p -> IndexedGraph ->
               Nat -> UOpNode -> PtxState -> Either String PtxState
   emitStmtP _ _ Z _ _ = Left "region nesting exceeded graph region count"
   emitStmtP spec ig (S depth) nd st0 = do
@@ -291,11 +294,11 @@ mutual
     let st = if nd.ty == TUnit then markUnitEmittedP nd.nodeId ready else ready
     if gpuExpression nd then emitExpressionP ig nd st else case nd.instr of
       InstAlloc _ => do b <- scratchAt spec nd.nodeId; allocateScratchP spec b st
-      InstBarrier ScopeThread => Right st
-      InstBarrier ScopeWarp   => Right (insn "bar.warp.sync 0xffffffff;" st)
-      InstBarrier ScopeCta    => Right (insn "bar.sync 0;" st)
-      InstBarrier ScopeDevice => Right (insn "membar.gl;" st)
-      InstBarrier ScopeSystem => Right (insn "membar.sys;" st)
+      InstSync FenceThread => Right st
+      InstSync ArriveWarp  => Right (insn "bar.warp.sync 0xffffffff;" st)
+      InstSync ArriveCta   => Right (insn "bar.sync 0;" st)
+      InstSync FenceDevice => Right (insn "membar.gl;" st)
+      InstSync FenceSystem => Right (insn "membar.sys;" st)
       InstShuffle sm => emitShuffleP ig nd sm st
       InstLoad =>
         case nd.src of
@@ -341,16 +344,16 @@ mutual
         Right (bindP nd.nodeId acc s2)
       _      => Left ("unsupported statement op in PTX kernel: " ++ opName nd.op)
 
-  emitSwitchArmBodiesP : GpuKernelSpec -> IndexedGraph ->
-                         Nat -> PtxReturnTarget -> List (RegionId, String) ->
+  emitSwitchArmBodiesP : GpuKernelSpec p -> IndexedGraph ->
+                         Nat -> PtxReturnTarget p -> List (RegionId, String) ->
                          String -> List (String, RegionId) -> PtxState -> Either String PtxState
   emitSwitchArmBodiesP _ _ _ _ _ _ [] st = Right st
   emitSwitchArmBodiesP spec ig depth retTgt activeLoops endL ((lbl, tgt) :: rest) st0 = do
     st1 <- emitRegionP spec ig depth tgt retTgt activeLoops (label lbl st0)
     emitSwitchArmBodiesP spec ig depth retTgt activeLoops endL rest (insn ("bra " ++ endL ++ ";") st1)
 
-  flushPendingJoinsP : GpuKernelSpec -> IndexedGraph ->
-                       Nat -> Nat -> PtxReturnTarget -> List (RegionId, String) ->
+  flushPendingJoinsP : GpuKernelSpec p -> IndexedGraph ->
+                       Nat -> Nat -> PtxReturnTarget p -> List (RegionId, String) ->
                        PtxState -> Either String PtxState
   flushPendingJoinsP _ _ Z joinMark _ _ st0 =
     if length st0.pendingJoins <= joinMark then Right st0
@@ -364,8 +367,8 @@ mutual
                  (label ("L_join_r" ++ show jid) ({ pendingJoins := rest, emitted := scope } st0))
         flushPendingJoinsP spec ig d' joinMark retTgt activeLoops st1
 
-  emitRegionP : GpuKernelSpec -> IndexedGraph ->
-                Nat -> RegionId -> PtxReturnTarget -> List (RegionId, String) ->
+  emitRegionP : GpuKernelSpec p -> IndexedGraph ->
+                Nat -> RegionId -> PtxReturnTarget p -> List (RegionId, String) ->
                 PtxState -> Either String PtxState
   emitRegionP _ _ Z _ _ _ _ = Left "region nesting exceeded graph region count"
   emitRegionP spec ig (S depth) rgnId retTgt activeLoops st0 =
@@ -383,8 +386,8 @@ mutual
             end <- flushPendingJoinsP spec ig depth joinMark retTgt activeLoops st2
             pure ({emitted := st0.emitted} end)
 
-  emitTermP : GpuKernelSpec -> IndexedGraph ->
-              Nat -> RegionNode -> UOpNode -> PtxReturnTarget -> List (RegionId, String) ->
+  emitTermP : GpuKernelSpec p -> IndexedGraph ->
+              Nat -> RegionNode -> UOpNode -> PtxReturnTarget p -> List (RegionId, String) ->
               PtxState -> Either String PtxState
   emitTermP spec ig depth rn term retTgt activeLoops st =
     case term.instr of
@@ -466,7 +469,7 @@ mutual
 
 -- 3. Single-Kernel & Module Entrypoints
 
-emitGeneralPtxKernel : PtxKernelHeader -> Either String (PtxLaunchPlan, PtxState)
+emitGeneralPtxKernel : PtxKernelHeader p -> Either String (PtxLaunchPlan p, PtxState)
 emitGeneralPtxKernel hdr = do
   let spec = hdr.kernel
       ig = indexKernel spec
@@ -478,10 +481,8 @@ emitGeneralPtxKernel hdr = do
   st3 <- emitRegionP spec ig depth fg.root (RetKernel plan) [] st2
   Right (plan, st3)
 
-||| Emit one validated `sm_86` PTX kernel alongside its structured `PtxBindingPlan`.
-public export
-emitPtxKernelWithPlan : GpuKernelSpec -> Either String (String, PtxBindingPlan)
-emitPtxKernelWithPlan spec = do
+emitPtxKernelWithPlan : (tier : PtxTier) -> GpuKernelSpec (ptxProfile tier) -> Either String (String, PtxBindingPlan)
+emitPtxKernelWithPlan tier spec = do
   let ig = indexKernel spec
   hdr <- validatePtxKernelHeader spec ig
   let depth   = S (S (length spec.body.regions) * 3)
@@ -490,7 +491,7 @@ emitPtxKernelWithPlan spec = do
         emitStmtsListP spec ig depth sites s
       redStep = \br, acc, ac, ty, s => emitReduceStepP spec ig depth br acc ac ty s
   (plan, st) <- case spec.launch of
-    MapTiledMma _ => emitAmpereTensorMma hdr
+    MapTiledMma m => emitTensorMma hdr m
     MapWarpPerRow _ _ rp rows wm =>
       emitWarpButterflyReducePlan hdr wm (RowPerWarp rp rows) spanFn redStep initPtxState
     MapGlobalReduce _ out wm =>
@@ -498,18 +499,16 @@ emitPtxKernelWithPlan spec = do
     MapGroupPerRow {} => Left "PTX has no online threadgroup reduction implementation"
     MapSingleGroup {} => Left "PTX has no online threadgroup reduction implementation"
     _ => emitGeneralPtxKernel hdr
-  (body, binding) <- wrapPtxLaunchPlan plan st
+  (body, binding) <- wrapPtxLaunchPlan tier plan st
   Right ("// " ++ formatLaunchDescriptor spec.launch ++ "\n" ++ formatPtxBindingPlan binding ++ body, binding)
 
-public export
-emitPTX : List GpuKernelSpec -> Either String PtxEmitResult
-emitPTX kernels = do
-  emitted <- emitKernelBatch emitPtxKernelWithPlan kernels
-  let target = hwTargetOf HwPtxSm86
-      (sources, plans) = unzip emitted
-  let hdr = "// Generated by idris-llvm PTX backend (" ++ targetName (hwTargetId target)
-            ++ ", warp=" ++ show (fromMaybe 32 (hwWarpWidth target)) ++ ", status=emitted)\n"
-            ++ ".version " ++ sm86Limits.ptxVersion ++ "\n"
-            ++ ".target " ++ sm86Limits.archName ++ "\n"
-            ++ ".address_size 64\n\n"
-  Right (MkPtxEmitResult (hdr ++ fastConcat sources) plans)
+export
+emitPTX : (tier : PtxTier) -> List (GpuKernelSpec (ptxProfile tier)) -> Either String PtxEmitResult
+emitPTX tier kernels = do
+  emitted <- emitKernelBatch (emitPtxKernelWithPlan tier) kernels
+  let (sources, plans) = unzip emitted
+      hdr = ".version " ++ ptxIsa tier ++ "\n.target " ++ targetCpuFlag (TgtPtx tier) ++ "\n.address_size 64\n\n"
+      slab = if any (\b => b.optInDynamicSmem) plans
+               then ".extern .shared .align 16 .b8 smem_dyn[];\n"
+               else ""
+  Right (MkPtxEmitResult (hdr ++ slab ++ fastConcat sources) plans)

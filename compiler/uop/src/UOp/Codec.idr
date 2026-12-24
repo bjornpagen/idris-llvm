@@ -137,7 +137,7 @@ showOperands ins =
            OpenReuse False k h => " retag mask=" ++ show k ++ " holes=" ++ show h
     InstHole hk => " ." ++ holeKindName hk
     InstFrameOp fk n => " ." ++ frameKindName fk ++ "#" ++ show n
-    InstBarrier sc => " ." ++ memScopeName sc
+    InstSync sc => " ." ++ show sc
     InstExchange sc ch => " ." ++ memScopeName sc ++ "." ++ cacheHintName ch
     InstShuffle sm => " ." ++ shuffleModeName sm
 

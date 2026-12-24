@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Hardware-agnostic finite-domain exhaustive reflection (`UOp.Decide`):
-||| one closed, well-typed `DecideExpr` AST lowers to a total Idris CPU oracle
-||| (`evalDecide`), Apple Metal 3.2 (`emitDecideMetal`), and NVIDIA PTX ISA 8.0+
-||| (`emitDecidePtx` for `sm_86`/`sm_100a`/`sm_120a`), dispatched automatically
-||| by `chooseDecideBackend` from host hardware capabilities and domain size.
+||| Finite-domain exhaustive reflection (`UOp.Decide`):
+||| one closed, well-typed `DecideExpr` AST with a total Idris CPU oracle
+||| (`evalDecide`, `checkRangeCpu`) and lawful lowering (`lowerDecideGraph`)
+||| into checked `UOp.Arena.FnGraph` reductions consumed by the ordinary
+||| Metal and PTX backends. Target identity is always an explicit
+||| `UOp.TargetProofs.ConcreteTarget`.
 module UOp.Decide
 
 import Data.Bits
@@ -14,56 +15,17 @@ import Data.Maybe
 import Data.So
 import Data.String
 import Data.Vect
+import UOp.Arena
+import UOp.Bits
+import UOp.ExtSym
+import UOp.Op
 import UOp.TargetProofs
+import UOp.Typed
+import UOp.Types
 
 %default total
 
--- 1. Hardware-Agnostic Backend Selection & Dynamic Cost-Model Dispatch
-
-public export
-data DecideBackend = DecideCpuBytecode | DecideCpuSimd | DecideMetal | DecidePtx String | DecideTpu String
-
-public export
-Eq DecideBackend where
-  DecideCpuBytecode == DecideCpuBytecode = True; DecideCpuSimd == DecideCpuSimd = True
-  DecideMetal == DecideMetal = True; DecidePtx a == DecidePtx b = a == b; DecideTpu a == DecideTpu b = a == b
-  _ == _ = False
-
-public export
-Show DecideBackend where
-  show DecideCpuBytecode = "cpu-bytecode"; show DecideCpuSimd = "cpu-simd"
-  show DecideMetal = "metal"; show (DecidePtx a) = "ptx(" ++ a ++ ")"; show (DecideTpu g) = "tpu(" ++ g ++ ")"
-
-public export
-record DecideHardwareCap where
-  constructor MkDecideHardwareCap
-  hasMetal : Bool
-  ptxTarget, tpuTarget : Maybe String
-  cpuSimdBits, pCores  : Nat
-
-public export capAppleM2Max, capNvidiaRtx3090, capNvidiaBlackwell, capGoogleTpuV7, capCpuOnly : DecideHardwareCap
-capAppleM2Max      = MkDecideHardwareCap True  Nothing          Nothing         128 8
-capNvidiaRtx3090   = MkDecideHardwareCap False (Just "sm_86")   Nothing         256 8
-capNvidiaBlackwell = MkDecideHardwareCap False (Just "sm_120a") Nothing         256 16
-capGoogleTpuV7     = MkDecideHardwareCap False Nothing          (Just "tpu-v7") 256 16
-capCpuOnly         = MkDecideHardwareCap False Nothing          Nothing         256 8
-public export probeHostHardware : Bool -> Maybe String -> Maybe String -> Nat -> Nat -> DecideHardwareCap
-probeHostHardware = MkDecideHardwareCap
-
-||| Cost-model dispatch: `N <= 64` stays on CPU/NbE (0 launch overhead),
-||| `<= 16384` uses CPU SIMD, and `> 16384` dispatches Metal -> PTX -> TPU -> CPU.
-public export chooseDecideBackend : DecideHardwareCap -> (domainN : Bits32) -> DecideBackend
-chooseDecideBackend cap n =
-  if n <= 64 then DecideCpuBytecode
-  else if n <= 16384 then (if cap.cpuSimdBits >= 128 then DecideCpuSimd else DecideCpuBytecode)
-  else if cap.hasMetal then DecideMetal
-  else case cap.ptxTarget of
-         Just arch => DecidePtx arch
-         Nothing   => case cap.tpuTarget of
-                        Just gen => DecideTpu gen
-                        Nothing  => if cap.cpuSimdBits >= 128 then DecideCpuSimd else DecideCpuBytecode
-
--- 2. Closed Typed Backend-Neutral AST (Out-of-Bounds & Type Errors Unrepresentable)
+-- 1. Closed Typed AST (Out-of-Bounds & Type Errors Unrepresentable)
 
 public export data DecideTy  = DU32 | DU64 | DBool
 public export data BinU32Op  = U32Add | U32Sub | U32Mul | U32MulHi | U32Div | U32Rem
@@ -94,7 +56,7 @@ data DecideExpr : (vars : Nat) -> DecideTy -> Type where
   Let     : DecideExpr vars DU32 -> DecideExpr (S vars) t -> DecideExpr vars t
   ForAll  : (bound : Nat) -> DecideExpr (S vars) DBool -> DecideExpr vars DBool
 
--- 3. Total Pure-Idris Reference Evaluator (Bit-Exact Semantic Oracle)
+-- 2. Total Pure-Idris Reference Evaluator (Bit-Exact Semantic Oracle)
 
 public export evalBinU32 : BinU32Op -> Bits32 -> Bits32 -> Bits32
 evalBinU32 U32Add a b = a + b; evalBinU32 U32Sub a b = a - b; evalBinU32 U32Mul a b = a * b
@@ -123,7 +85,7 @@ public export evalPred : DecideExpr 1 DBool -> Bits32 -> Bool; evalPred p x = ev
 public export checkRangeCpu : DecideExpr 1 DBool -> (start : Bits32) -> (count : Nat) -> Maybe Bits32
 checkRangeCpu _ _ Z = Nothing; checkRangeCpu p x (S r) = if evalPred p x then checkRangeCpu p (x + 1) r else Just x
 
--- 4. Finite Domain, Hardware-Agnostic Theorem, Fingerprint & Certificate
+-- 3. Finite Domain, Theorem, Outcome Decoder & Explicit-Target Certificate
 
 public export noFailSentinel : Bits32; noFailSentinel = 0xFFFFFFFF
 public export
@@ -132,9 +94,6 @@ data DomainSpec : Type where
   RangeDom : (n : Bits32) -> (0 ok : So (n > 0 && n < 0xFFFFFFFF)) -> DomainSpec
 public export domainSize : DomainSpec -> Bits32
 domainSize (Pow2Dom e) = shiftL 1 (restrict 31 (cast (finToNat e))); domainSize (RangeDom n _) = n
-public export ptsPerThreadFor : Bits32 -> Nat
-ptsPerThreadFor n = if n <= 65536 then 8 else if n <= 1048576 then 16 else 32
-public export decideTgSize : Nat; decideTgSize = 8 * (metalCaps MetalM6).warpWidth
 
 public export
 record DecideTheorem where
@@ -147,17 +106,18 @@ record DecideTheorem where
 public export
 record DecideCertificate where
   constructor MkDecideCertificate
-  theoremName, kernelFingerprint, tcbBoundary : String
-  backend             : DecideBackend
-  domainSize          : Bits32
-  firstCounterexample : Maybe Bits32
-  execMicros          : Bits64
+  theoremName, kernelFingerprint : String
+  target                         : ConcreteTarget
+  domainSize                     : Bits32
+  firstCounterexample            : Maybe Bits32
+  execMicros                     : Bits64
 
 public export decodeOutcome : (domainN : Bits32) -> (rawWord : Bits32) -> Either String (Maybe Bits32)
 decodeOutcome domainN raw =
   if raw == noFailSentinel then Right Nothing
   else if raw < domainN then Right (Just raw)
   else Left ("corrupt counterexample " ++ show raw ++ " >= domain " ++ show domainN)
+
 public export kernelFingerprint : String -> String
 kernelFingerprint src = "fnv1a64:" ++ pack (hex 16 (foldl (\a, c => xor a (cast (ord c)) * 0x100000001b3) 0xcbf29ce484222325 (unpack src)) [])
   where
@@ -167,157 +127,163 @@ kernelFingerprint src = "fnv1a64:" ++ pack (hex 16 (foldl (\a, c => xor a (cast 
       8 => '8'; 9 => '9'; 10 => 'a'; 11 => 'b'; 12 => 'c'; 13 => 'd'; 14 => 'e'; _ => 'f'
     hex : Nat -> Bits64 -> List Char -> List Char
     hex Z _ acc = acc; hex (S k) w acc = hex k (shiftR w 4) (hd w :: acc)
-public export tcbForBackend : DecideBackend -> String
-tcbForBackend DecideCpuBytecode = "UOp.Decide(evalDecide)"
-tcbForBackend DecideCpuSimd     = "UOp.Decide(evalDecide/SIMD)"
-tcbForBackend DecideMetal       = "UOp.Decide->MSL3.2 -> Metal.framework -> MTLStorageModeShared(atomic_fetch_min)"
-tcbForBackend (DecidePtx arch)  = "UOp.Decide->PTX(" ++ arch ++ ") -> ptxas/CUDA -> atom.global.min.u32"
-tcbForBackend (DecideTpu gen)   = "UOp.Decide->StableHLO(" ++ gen ++ ") -> PJRT -> reduce_min"
-public export mkDecideCertificate : DecideTheorem -> DecideBackend -> String -> Bits32 -> Bits64 -> Either String DecideCertificate
-mkDecideCertificate th bk src raw us =
-  map (\ce => MkDecideCertificate th.name (kernelFingerprint src) (tcbForBackend bk) bk (domainSize th.domain) ce us)
+
+public export mkDecideCertificate : DecideTheorem -> ConcreteTarget -> String -> Bits32 -> Bits64 -> Either String DecideCertificate
+mkDecideCertificate th tgt src raw us =
+  map (\ce => MkDecideCertificate th.name (kernelFingerprint src) tgt (domainSize th.domain) ce us)
       (decodeOutcome (domainSize th.domain) raw)
 
--- 5. Single-Pass Apple Metal 3.2 Compute Kernel Emitter (`emitDecideMetal`)
+-- 4. Lawful Lowering to Checked `UOp.Arena.FnGraph` (Single-Authority Reduction)
 
-ind : Nat -> String; ind Z = ""; ind (S k) = "  " ++ ind k
-mslCmp : CmpU32Op -> String
-mslCmp CmpEq = "=="; mslCmp CmpNe = "!="; mslCmp CmpLt = "<"; mslCmp CmpLe = "<="; mslCmp CmpGt = ">"; mslCmp CmpGe = ">="
+public export maxForAllUnroll : Nat; maxForAllUnroll = 16
 
-mslBinU32 : BinU32Op -> String -> String -> String
-mslBinU32 U32Add a b = "(" ++ a ++ " + " ++ b ++ ")";  mslBinU32 U32Sub a b = "(" ++ a ++ " - " ++ b ++ ")"
-mslBinU32 U32Mul a b = "(" ++ a ++ " * " ++ b ++ ")";  mslBinU32 U32MulHi a b = "mulhi(" ++ a ++ ", " ++ b ++ ")"
-mslBinU32 U32Div a b = "((" ++ b ++ " == 0u) ? 0u : (" ++ a ++ " / " ++ b ++ "))"
-mslBinU32 U32Rem a b = "((" ++ b ++ " == 0u) ? 0u : (" ++ a ++ " % " ++ b ++ "))"
-mslBinU32 U32And a b = "(" ++ a ++ " & " ++ b ++ ")";  mslBinU32 U32Or  a b = "(" ++ a ++ " | " ++ b ++ ")"; mslBinU32 U32Xor a b = "(" ++ a ++ " ^ " ++ b ++ ")"
-mslBinU32 U32Shl a b = "(" ++ a ++ " << (" ++ b ++ " & 31u))"; mslBinU32 U32Shr a b = "(" ++ a ++ " >> (" ++ b ++ " & 31u))"
+||| Closed refusal enum for constructs unsupported inside a single-region GPU `AcMin` reduction.
+public export
+data DecideLowerError = ErrDynamicDiv | ErrDynamicRem | ErrForAllUnrollBound Nat Nat | ErrLutTooLarge Nat
 
-emitMslE : Nat -> Vect v String -> DecideExpr v t -> (Nat, List String) -> (String, Nat, List String)
-emitMslE _ env (Var i) (n, ls) = (index i env, n, ls); emitMslE _ _ (LitU32 x) (n, ls) = (show x ++ "u", n, ls)
-emitMslE _ _ (LitU64 x) (n, ls) = (show x ++ "ul", n, ls); emitMslE _ _ (LitBool b) (n, ls) = (if b then "true" else "false", n, ls)
-emitMslE d env (NotB e) s0 = let (a, n1, l1) = emitMslE d env e s0 in ("(!" ++ a ++ ")", n1, l1)
-emitMslE d env (BinB op a b) s0 = let (ea, n1, l1) = emitMslE d env a s0; (eb, n2, l2) = emitMslE d env b (n1, l1) in ("(" ++ ea ++ (case op of BAnd => " && "; BOr => " || "; BXor => " != ") ++ eb ++ ")", n2, l2)
-emitMslE d env (BinU32 op a b) s0 = let (ea, n1, l1) = emitMslE d env a s0; (eb, n2, l2) = emitMslE d env b (n1, l1) in (mslBinU32 op ea eb, n2, l2)
-emitMslE d env (CmpU32 op a b) s0 = let (ea, n1, l1) = emitMslE d env a s0; (eb, n2, l2) = emitMslE d env b (n1, l1) in ("(" ++ ea ++ " " ++ mslCmp op ++ " " ++ eb ++ ")", n2, l2)
-emitMslE d env (MulU64 a b) s0 = let (ea, n1, l1) = emitMslE d env a s0; (eb, n2, l2) = emitMslE d env b (n1, l1) in ("(" ++ ea ++ " * " ++ eb ++ ")", n2, l2)
-emitMslE d env (ShrU64 a sh) s0 = let (ea, n1, l1) = emitMslE d env a s0 in ("(" ++ ea ++ " >> " ++ show (finToNat sh) ++ "ul)", n1, l1)
-emitMslE d env (ZExt64 a) s0 = let (ea, n1, l1) = emitMslE d env a s0 in ("ulong(" ++ ea ++ ")", n1, l1)
-emitMslE d env (Trunc32 a) s0 = let (ea, n1, l1) = emitMslE d env a s0 in ("uint(" ++ ea ++ ")", n1, l1)
-emitMslE d env (BoolU32 b) s0 = let (eb, n1, l1) = emitMslE d env b s0 in ("uint(" ++ eb ++ ")", n1, l1)
-emitMslE d env (Select c t f) s0 = let (ec, n1, l1) = emitMslE d env c s0; (et, n2, l2) = emitMslE d env t (n1, l1); (ef, n3, l3) = emitMslE d env f (n2, l2) in ("(" ++ ec ++ " ? " ++ et ++ " : " ++ ef ++ ")", n3, l3)
-emitMslE d env (LutU32 {k} tb i) s0 =
-  let (ei, n1, l1) = emitMslE d env i s0; lnm = "lut_" ++ show n1; vn = "v" ++ show n1
-      lits = fastConcat (intersperse ", " (map (\w => show w ++ "u") (toList tb)))
-  in (vn, S n1, (ind d ++ "const uint " ++ vn ++ " = " ++ lnm ++ "[" ++ ei ++ " % " ++ show (S k) ++ "u];") :: (ind d ++ "const uint " ++ lnm ++ "[" ++ show (S k) ++ "] = {" ++ lits ++ "};") :: l1)
-emitMslE d env (Let e body) s0 = let (ee, n1, l1) = emitMslE d env e s0; vn = "v" ++ show n1 in emitMslE d (vn :: env) body (S n1, (ind d ++ "const uint " ++ vn ++ " = " ++ ee ++ ";") :: l1)
-emitMslE d env (ForAll bd body) (n0, l0) =
-  let acc = "v" ++ show n0; iv = "i" ++ show n0
-      (eb, n2, l2) = emitMslE (S d) (iv :: env) body (S n0, (ind d ++ "for (uint " ++ iv ++ " = 0u; " ++ iv ++ " < " ++ show bd ++ "u; ++" ++ iv ++ ") {") :: (ind d ++ "bool " ++ acc ++ " = true;") :: l0)
-  in (acc, n2, (ind d ++ "}") :: (ind (S d) ++ "if (!" ++ eb ++ ") { " ++ acc ++ " = false; break; }") :: l2)
+public export
+Eq DecideLowerError where
+  ErrDynamicDiv == ErrDynamicDiv = True; ErrDynamicRem == ErrDynamicRem = True
+  ErrForAllUnrollBound a b == ErrForAllUnrollBound c d = a == c && b == d
+  ErrLutTooLarge a == ErrLutTooLarge b = a == b; _ == _ = False
 
-public export emitDecideMetal : DecideTheorem -> String
-emitDecideMetal th =
-  let domN = domainSize th.domain; kPts = ptsPerThreadFor domN
-      guard = if mod (cast {to = Nat} domN) kPts == 0 then [] else ["      if (x >= DOMAIN_N) { break; }"]
-      (res, _, bodyRev) = emitMslE 1 ["x"] th.pred (0, [])
-  in fastUnlines $
-       [ "// Generated by idris-llvm UOp.Decide -> Metal 3.2 (warp=" ++ show (metalCaps MetalM6).warpWidth ++ ", tg=" ++ show decideTgSize ++ ")"
-       , "// Theorem: " ++ th.name ++ "  Domain: [0, " ++ show domN ++ ")", "#include <metal_stdlib>", "using namespace metal;"
-       , "static inline bool decide_pred_" ++ th.name ++ "(const uint x) {" ] ++ reverse bodyRev ++
-       [ "  return " ++ res ++ ";", "}"
-       , "kernel void decide_" ++ th.name ++ "(device atomic_uint* first_fail [[buffer(0)]], uint gid [[thread_position_in_grid]], uint grid_size [[threads_per_grid]]) {"
-       , "  constexpr uint DOMAIN_N = " ++ show domN ++ "u; constexpr uint PTS_PER_THREAD = " ++ show kPts ++ "u;"
-       , "  const ulong step = ulong(grid_size) * ulong(PTS_PER_THREAD);"
-       , "  for (ulong base = ulong(gid) * ulong(PTS_PER_THREAD); base < ulong(DOMAIN_N); base += step) {"
-       , "    for (uint k = 0u; k < PTS_PER_THREAD; ++k) { const uint x = uint(base) + k;" ] ++ guard ++
-       [ "      if (!decide_pred_" ++ th.name ++ "(x)) { atomic_fetch_min_explicit(first_fail, x, memory_order_relaxed); return; }"
-       , "    }", "  }", "}" ]
+public export
+Show DecideLowerError where
+  show ErrDynamicDiv = "dynamic u32_div divisor cannot be proved nonzero inside a GPU reduction body"
+  show ErrDynamicRem = "dynamic u32_rem divisor cannot be proved nonzero inside a GPU reduction body"
+  show (ErrForAllUnrollBound n lim) = "ForAll bound " ++ show n ++ " exceeds single-region unroll limit " ++ show lim
+  show (ErrLutTooLarge n) = "LUT size " ++ show n ++ " exceeds u32 range"
 
--- 6. Single-Pass NVIDIA PTX ISA 8.0+ Kernel Emitter (`emitDecidePtx`, 0 `.local` Spills)
+u32Ty, u64Ty, i64Ty : Ty
+u32Ty = TInt W32 Unsigned; u64Ty = TInt W64 Unsigned; i64Ty = TInt W64 Signed
 
-record PtxSt where
-  constructor MkPtxSt
-  nR, nRd, nP, nLbl : Nat
-  insRev            : List String
+decideTyToUOp : DecideTy -> Ty
+decideTyToUOp DU32 = u32Ty; decideTyToUOp DU64 = u64Ty; decideTyToUOp DBool = TBool
 
-mkR  : PtxSt -> (String, PtxSt); mkR  s = ("%r"  ++ show s.nR,  { nR  := S s.nR } s)
-mkRd : PtxSt -> (String, PtxSt); mkRd s = ("%rd" ++ show s.nRd, { nRd := S s.nRd } s)
-mkP  : PtxSt -> (String, PtxSt); mkP  s = ("%p"  ++ show s.nP,  { nP  := S s.nP } s)
-emitP : String -> PtxSt -> PtxSt; emitP line s = { insRev := ("  " ++ line) :: s.insRev } s
-ptxCmp : CmpU32Op -> String
-ptxCmp CmpEq = "eq"; ptxCmp CmpNe = "ne"; ptxCmp CmpLt = "lt"; ptxCmp CmpLe = "le"; ptxCmp CmpGt = "gt"; ptxCmp CmpGe = "ge"
+0 decideTyUnmanaged : (t : DecideTy) -> isManagedTy (decideTyToUOp t) = False
+decideTyUnmanaged DU32 = Refl; decideTyUnmanaged DU64 = Refl; decideTyUnmanaged DBool = Refl
 
-emitPtxDivRem : String -> String -> String -> PtxSt -> (String, PtxSt)
-emitPtxDivRem op ea eb s0 =
-  let (r, s1) = mkR s0; (pz, s2) = mkP s1; (d, s3) = mkR s2; (q, s4) = mkR s3
-  in (r, emitP ("selp.u32 " ++ r ++ ", 0, " ++ q ++ ", " ++ pz ++ ";") (emitP (op ++ " " ++ q ++ ", " ++ ea ++ ", " ++ d ++ ";")
-        (emitP ("selp.u32 " ++ d ++ ", 1, " ++ eb ++ ", " ++ pz ++ ";") (emitP ("setp.eq.u32 " ++ pz ++ ", " ++ eb ++ ", 0;") s4))))
+LowerSt : Type; LowerSt = (UOpId, List UOpNode)
 
-emitPtxLut : Nat -> List Bits32 -> String -> String -> PtxSt -> (String, PtxSt)
-emitPtxLut _ [] _ acc s = (acc, s)
-emitPtxLut i (v::xs) idxR acc s0 =
-  let (p, s1) = mkP s0; (r, s2) = mkR s1
-  in emitPtxLut (S i) xs idxR r (emitP ("selp.u32 " ++ r ++ ", " ++ show v ++ ", " ++ acc ++ ", " ++ p ++ ";") (emitP ("setp.eq.u32 " ++ p ++ ", " ++ idxR ++ ", " ++ show i ++ ";") s2))
+emitN : (UOpId -> UOpNode) -> LowerSt -> (UOpId, LowerSt)
+emitN f (u, ns) = (u, (S u, f u :: ns))
 
-emitPtxE : {t : DecideTy} -> Vect v String -> DecideExpr v t -> PtxSt -> (String, PtxSt)
-emitPtxE env (Var i) s0 = (index i env, s0)
-emitPtxE _ (LitU32 x) s0 = let (r, s1) = mkR s0 in (r, emitP ("mov.u32 " ++ r ++ ", " ++ show x ++ ";") s1)
-emitPtxE _ (LitU64 x) s0 = let (r, s1) = mkRd s0 in (r, emitP ("mov.u64 " ++ r ++ ", " ++ show x ++ ";") s1)
-emitPtxE _ (LitBool b) s0 = let (p, s1) = mkP s0 in (p, emitP ("setp.eq.u32 " ++ p ++ ", " ++ (if b then "1, 1;" else "0, 1;")) s1)
-emitPtxE env (NotB e) s0 = let (a, s1) = emitPtxE env e s0; (p, s2) = mkP s1 in (p, emitP ("not.pred " ++ p ++ ", " ++ a ++ ";") s2)
-emitPtxE env (BinB op a b) s0 = let (ea, s1) = emitPtxE env a s0; (eb, s2) = emitPtxE env b s1; (p, s3) = mkP s2 in (p, emitP ((case op of BAnd => "and.pred "; BOr => "or.pred "; BXor => "xor.pred ") ++ p ++ ", " ++ ea ++ ", " ++ eb ++ ";") s3)
-emitPtxE env (CmpU32 op a b) s0 = let (ea, s1) = emitPtxE env a s0; (eb, s2) = emitPtxE env b s1; (p, s3) = mkP s2 in (p, emitP ("setp." ++ ptxCmp op ++ ".u32 " ++ p ++ ", " ++ ea ++ ", " ++ eb ++ ";") s3)
-emitPtxE env (BinU32 op a b) s0 =
-  let (ea, s1) = emitPtxE env a s0; (eb, s2) = emitPtxE env b s1
-  in case op of
-       U32Div => emitPtxDivRem "div.u32" ea eb s2; U32Rem => emitPtxDivRem "rem.u32" ea eb s2
-       U32Shl => let (r, s3) = mkR s2; (m, s4) = mkR s3 in (r, emitP ("shl.b32 " ++ r ++ ", " ++ ea ++ ", " ++ m ++ ";") (emitP ("and.b32 " ++ m ++ ", " ++ eb ++ ", 31;") s4))
-       U32Shr => let (r, s3) = mkR s2; (m, s4) = mkR s3 in (r, emitP ("shr.u32 " ++ r ++ ", " ++ ea ++ ", " ++ m ++ ";") (emitP ("and.b32 " ++ m ++ ", " ++ eb ++ ", 31;") s4))
-       _      => let (r, s3) = mkR s2
-                     mn = case op of U32Add => "add.u32 "; U32Sub => "sub.u32 "; U32Mul => "mul.lo.u32 "; U32MulHi => "mul.hi.u32 "; U32And => "and.b32 "; U32Or => "or.b32 "; _ => "xor.b32 "
-                 in (r, emitP (mn ++ r ++ ", " ++ ea ++ ", " ++ eb ++ ";") s3)
-emitPtxE env (MulU64 a b) s0 = let (ea, s1) = emitPtxE env a s0; (eb, s2) = emitPtxE env b s1; (r, s3) = mkRd s2 in (r, emitP ("mul.lo.u64 " ++ r ++ ", " ++ ea ++ ", " ++ eb ++ ";") s3)
-emitPtxE env (ShrU64 a sh) s0 = let (ea, s1) = emitPtxE env a s0; (r, s2) = mkRd s1 in (r, emitP ("shr.u64 " ++ r ++ ", " ++ ea ++ ", " ++ show (finToNat sh) ++ ";") s2)
-emitPtxE env (ZExt64 a) s0 = let (ea, s1) = emitPtxE env a s0; (r, s2) = mkRd s1 in (r, emitP ("cvt.u64.u32 " ++ r ++ ", " ++ ea ++ ";") s2)
-emitPtxE env (Trunc32 a) s0 = let (ea, s1) = emitPtxE env a s0; (r, s2) = mkR s1 in (r, emitP ("cvt.u32.u64 " ++ r ++ ", " ++ ea ++ ";") s2)
-emitPtxE env (BoolU32 b) s0 = let (eb, s1) = emitPtxE env b s0; (r, s2) = mkR s1 in (r, emitP ("selp.u32 " ++ r ++ ", 1, 0, " ++ eb ++ ";") s2)
-emitPtxE {t} env (Select c a b) s0 =
-  let (ec, s1) = emitPtxE env c s0; (ea, s2) = emitPtxE env a s1; (eb, s3) = emitPtxE env b s2
-  in case t of
-       DU32  => let (r, s4) = mkR  s3 in (r, emitP ("selp.u32 " ++ r ++ ", " ++ ea ++ ", " ++ eb ++ ", " ++ ec ++ ";") s4)
-       DU64  => let (r, s4) = mkRd s3 in (r, emitP ("selp.u64 " ++ r ++ ", " ++ ea ++ ", " ++ eb ++ ", " ++ ec ++ ";") s4)
-       DBool => let (p1, s4) = mkP s3; (p2, s5) = mkP s4; (nc, s6) = mkP s5; (r, s7) = mkP s6
-                in (r, emitP ("or.pred " ++ r ++ ", " ++ p1 ++ ", " ++ p2 ++ ";") (emitP ("and.pred " ++ p2 ++ ", " ++ nc ++ ", " ++ eb ++ ";")
-                      (emitP ("not.pred " ++ nc ++ ", " ++ ec ++ ";") (emitP ("and.pred " ++ p1 ++ ", " ++ ec ++ ", " ++ ea ++ ";") s7))))
-emitPtxE env (LutU32 {k} tb i) s0 =
-  let (ei, s1) = emitPtxE env i s0; (mi, s2) = mkR s1; (r0, s3) = mkR s2
-  in emitPtxLut 1 (toList (tail tb)) mi r0 (emitP ("mov.u32 " ++ r0 ++ ", " ++ show (head tb) ++ ";") (emitP ("rem.u32 " ++ mi ++ ", " ++ ei ++ ", " ++ show (S k) ++ ";") s3))
-emitPtxE env (Let e body) s0 = let (ee, s1) = emitPtxE env e s0 in emitPtxE (ee :: env) body s1
-emitPtxE env (ForAll bd body) s0 =
-  let lbl = show s0.nLbl; (acc, s1) = mkP ({ nLbl := S s0.nLbl } s0); (iv, s2) = mkR s1; (pd, s3) = mkP s2
-      (eb, s5) = emitPtxE (iv :: env) body (emitP ("@" ++ pd ++ " bra L_FA_END_" ++ lbl ++ ";") (emitP ("setp.ge.u32 " ++ pd ++ ", " ++ iv ++ ", " ++ show bd ++ ";")
-                 (emitP ("L_FA_HDR_" ++ lbl ++ ":") (emitP ("mov.u32 " ++ iv ++ ", 0;") (emitP ("setp.eq.u32 " ++ acc ++ ", 1, 1;") s3)))))
-  in (acc, emitP ("L_FA_END_" ++ lbl ++ ":") (emitP ("bra L_FA_HDR_" ++ lbl ++ ";") (emitP ("add.u32 " ++ iv ++ ", " ++ iv ++ ", 1;")
-          (emitP ("@!" ++ acc ++ " bra L_FA_END_" ++ lbl ++ ";") (emitP ("and.pred " ++ acc ++ ", " ++ acc ++ ", " ++ eb ++ ";") s5)))))
+emitK : RegionId -> PureKey -> LowerSt -> (UOpId, LowerSt)
+emitK r k = emitN (\u => recipeNode u r k)
 
-public export emitDecidePtx : (arch : String) -> DecideTheorem -> String
-emitDecidePtx arch th =
-  let domN = domainSize th.domain; kPts = ptsPerThreadFor domN; isaV = if isPrefixOf "sm_1" arch then "8.5" else "8.0"
-      (okP, st1) = emitPtxE ["%r6"] th.pred (MkPtxSt 8 6 4 0 [])
-  in fastUnlines $
-       [ "// Generated by idris-llvm UOp.Decide -> PTX (" ++ arch ++ ", register-only)"
-       , ".version " ++ isaV, ".target " ++ arch, ".address_size 64", ".visible .entry decide_" ++ th.name ++ "(.param .u64 p_first_fail) {"
-       , "  .reg .pred %p<" ++ show st1.nP ++ ">; .reg .u32 %r<" ++ show st1.nR ++ ">; .reg .u64 %rd<" ++ show st1.nRd ++ ">;"
-       , "  ld.param.u64 %rd0, [p_first_fail]; mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;"
-       , "  mad.lo.u32 %r4, %r0, %r1, %r2; mul.lo.u32 %r5, %r3, %r1;"
-       , "  cvt.u64.u32 %rd1, %r4; mul.lo.u64 %rd1, %rd1, " ++ show kPts ++ "; cvt.u64.u32 %rd2, %r5; mul.lo.u64 %rd2, %rd2, " ++ show kPts ++ ";"
-       , "L_OUTER: setp.ge.u64 %p0, %rd1, " ++ show domN ++ "; @%p0 bra L_DONE; mov.u32 %r7, 0;"
-       , "L_INNER: setp.ge.u32 %p1, %r7, " ++ show kPts ++ "; @%p1 bra L_NEXT_OUTER;"
-       , "  cvt.u32.u64 %r6, %rd1; add.u32 %r6, %r6, %r7; setp.ge.u32 %p2, %r6, " ++ show domN ++ "; @%p2 bra L_DONE;" ] ++ reverse st1.insRev ++
-       [ "  @" ++ okP ++ " bra L_CONT; atom.global.min.u32 %r0, [%rd0], %r6; ret;"
-       , "L_CONT: add.u32 %r7, %r7, 1; bra L_INNER;", "L_NEXT_OUTER: add.u64 %rd1, %rd1, %rd2; bra L_OUTER;", "L_DONE: ret;", "}" ]
+emitU32 : RegionId -> Bits32 -> LowerSt -> (UOpId, LowerSt)
+emitU32 r x = emitK r (PKConst (CBits W32 Unsigned (cast x)))
 
--- 7. Five Hardware-Agnostic Theorems (Zero Backend Names!)
+emitAlu2 : RegionId -> (op : AluOp) -> {auto 0 sz : aluArity op = 2} -> Ty -> UOpId -> UOpId -> LowerSt -> (UOpId, LowerSt)
+emitAlu2 r op {sz} ty a b = emitK r (PKAlu op ty [a, b] {size = sz})
+
+emitSel : RegionId -> (ty : Ty) -> {auto 0 scalar : isManagedTy ty = False} -> UOpId -> UOpId -> UOpId -> LowerSt -> (UOpId, LowerSt)
+emitSel r ty {scalar} c t f = emitK r (PKWhere ty c t f {scalar})
+
+lowerLut : RegionId -> Nat -> List Bits32 -> UOpId -> UOpId -> LowerSt -> (UOpId, LowerSt)
+lowerLut _ _ [] _ acc s = (acc, s)
+lowerLut r i (v :: vs) idxU acc s0 =
+  let (ci, s1) = emitU32 r (cast i) s0; (eq, s2) = emitAlu2 r AluEq TBool idxU ci s1
+      (cv, s3) = emitU32 r v s2;        (nx, s4) = emitSel r u32Ty eq cv acc s3
+  in lowerLut r (S i) vs idxU nx s4
+
+lowerBinU32 : RegionId -> BinU32Op -> UOpId -> UOpId -> LowerSt -> Either DecideLowerError (UOpId, LowerSt)
+lowerBinU32 r U32Add   a b s = Right (emitAlu2 r AluAdd   u32Ty a b s)
+lowerBinU32 r U32Sub   a b s = Right (emitAlu2 r AluSub   u32Ty a b s)
+lowerBinU32 r U32Mul   a b s = Right (emitAlu2 r AluMul   u32Ty a b s)
+lowerBinU32 r U32MulHi a b s = Right (emitAlu2 r AluMulHi u32Ty a b s)
+lowerBinU32 r U32And   a b s = Right (emitAlu2 r AluAnd   u32Ty a b s)
+lowerBinU32 r U32Or    a b s = Right (emitAlu2 r AluOr    u32Ty a b s)
+lowerBinU32 r U32Xor   a b s = Right (emitAlu2 r AluXor   u32Ty a b s)
+lowerBinU32 r U32Shl   a b s = let (c, s1) = emitU32 r 31 s; (m, s2) = emitAlu2 r AluAnd u32Ty b c s1 in Right (emitAlu2 r AluShlU u32Ty a m s2)
+lowerBinU32 r U32Shr   a b s = let (c, s1) = emitU32 r 31 s; (m, s2) = emitAlu2 r AluAnd u32Ty b c s1 in Right (emitAlu2 r AluShrU u32Ty a m s2)
+lowerBinU32 _ U32Div   _ _ _ = Left ErrDynamicDiv
+lowerBinU32 _ U32Rem   _ _ _ = Left ErrDynamicRem
+
+lowerExpr : {t : DecideTy} -> RegionId -> Vect v UOpId -> DecideExpr v t -> LowerSt -> Either DecideLowerError (UOpId, LowerSt)
+lowerExpr _ env (Var i) s = Right (index i env, s)
+lowerExpr r _ (LitU32 x) s = Right (emitU32 r x s)
+lowerExpr r _ (LitU64 x) s = Right (emitK r (PKConst (CBits W64 Unsigned (cast x))) s)
+lowerExpr r _ (LitBool b) s = Right (emitK r (PKConst (CBool b)) s)
+lowerExpr r env (NotB e) s0 = map (\(a, s1) => emitK r (PKAlu AluNot TBool [a]) s1) (lowerExpr r env e s0)
+lowerExpr r env (BinB op a b) s0 = do
+  (ea, s1) <- lowerExpr r env a s0; (eb, s2) <- lowerExpr r env b s1
+  Right $ case op of
+    BAnd => let (cf, s3) = emitK r (PKConst (CBool False)) s2 in emitSel r TBool ea eb cf s3
+    BOr  => let (ct, s3) = emitK r (PKConst (CBool True))  s2 in emitSel r TBool ea ct eb s3
+    BXor => emitAlu2 r AluNe TBool ea eb s2
+lowerExpr r _ (BinU32 U32Div _ (LitU32 0)) s0 = Right (emitU32 r 0 s0)
+lowerExpr r _ (BinU32 U32Rem _ (LitU32 0)) s0 = Right (emitU32 r 0 s0)
+lowerExpr r env (BinU32 U32Div a (LitU32 d)) s0 = map (\(ea, s1) => let (ed, s2) = emitU32 r d s1 in emitAlu2 r AluUDiv u32Ty ea ed s2) (lowerExpr r env a s0)
+lowerExpr r env (BinU32 U32Rem a (LitU32 d)) s0 = map (\(ea, s1) => let (ed, s2) = emitU32 r d s1 in emitAlu2 r AluURem u32Ty ea ed s2) (lowerExpr r env a s0)
+lowerExpr r env (BinU32 op a b) s0 = do (ea, s1) <- lowerExpr r env a s0; (eb, s2) <- lowerExpr r env b s1; lowerBinU32 r op ea eb s2
+lowerExpr r env (CmpU32 op a b) s0 = do
+  (ea, s1) <- lowerExpr r env a s0; (eb, s2) <- lowerExpr r env b s1
+  Right $ case op of
+    CmpEq => emitAlu2 r AluEq TBool ea eb s2;  CmpNe => emitAlu2 r AluNe TBool ea eb s2
+    CmpLt => emitAlu2 r AluULt TBool ea eb s2; CmpLe => emitAlu2 r AluULe TBool ea eb s2
+    CmpGt => emitAlu2 r AluULt TBool eb ea s2; CmpGe => emitAlu2 r AluULe TBool eb ea s2
+lowerExpr r env (MulU64 a b) s0 = do (ea, s1) <- lowerExpr r env a s0; (eb, s2) <- lowerExpr r env b s1; Right (emitAlu2 r AluMul u64Ty ea eb s2)
+lowerExpr r env (ShrU64 a sh) s0 = do
+  (ea, s1) <- lowerExpr r env a s0
+  let (cs, s2) = emitK r (PKConst (CBits W64 Unsigned (cast (finToNat sh)))) s1
+  Right (emitAlu2 r AluShrU u64Ty ea cs s2)
+lowerExpr r env (ZExt64 a) s0 = map (\(ea, s1) => emitK r (PKCast CastZExt u64Ty ea) s1) (lowerExpr r env a s0)
+lowerExpr r env (Trunc32 a) s0 = map (\(ea, s1) => emitK r (PKCast CastTrunc u32Ty ea) s1) (lowerExpr r env a s0)
+lowerExpr r env (BoolU32 b) s0 = do
+  (eb, s1) <- lowerExpr r env b s0
+  let (c1, s2) = emitU32 r 1 s1; (c0, s3) = emitU32 r 0 s2
+  Right (emitSel r u32Ty eb c1 c0 s3)
+lowerExpr {t} r env (Select c a b) s0 = do
+  (ec, s1) <- lowerExpr r env c s0; (ea, s2) <- lowerExpr r env a s1; (eb, s3) <- lowerExpr r env b s2
+  Right (emitSel r (decideTyToUOp t) {scalar = decideTyUnmanaged t} ec ea eb s3)
+lowerExpr r _ (LutU32 {k = Z} (v0 :: _) _) s0 = Right (emitU32 r v0 s0)
+lowerExpr r env (LutU32 {k = S k'} tb i) s0 =
+  let lenNat : Nat = S (S k')
+  in if cast {to = Integer} lenNat >= 4294967296 then Left (ErrLutTooLarge lenNat)
+     else do
+       (ei, s1) <- lowerExpr r env i s0
+       let (cl, s2) = emitU32 r (cast lenNat) s1; (mi, s3) = emitAlu2 r AluURem u32Ty ei cl s2
+           (v0, s4) = emitU32 r (head tb) s3
+       Right (lowerLut r 1 (toList (tail tb)) mi v0 s4)
+lowerExpr r env (Let e body) s0 = do (ee, s1) <- lowerExpr r env e s0; lowerExpr r (ee :: env) body s1
+lowerExpr r env (ForAll bd body) s0 =
+  if bd > maxForAllUnroll then Left (ErrForAllUnrollBound bd maxForAllUnroll)
+  else case bd of
+    Z    => Right (emitK r (PKConst (CBool True)) s0)
+    S k' => let (c0, s1) = emitU32 r 0 s0 in lowerExpr r (c0 :: env) body s1 >>= \(a0, s2) => unroll k' 1 a0 s2
+  where
+    unroll : Nat -> Bits32 -> UOpId -> LowerSt -> Either DecideLowerError (UOpId, LowerSt)
+    unroll Z _ acc s = Right (acc, s)
+    unroll (S rem) idx acc s =
+      let (ci, s1) = emitU32 r idx s
+      in do
+        (eb, s2) <- lowerExpr r (ci :: env) body s1
+        let (cf, s3) = emitK r (PKConst (CBool False)) s2
+        let (nx, s4) = emitSel r TBool acc eb cf s3
+        unroll rem (idx + 1) nx s4
+
+||| Lower a finite-domain theorem to a single checked `AcMin` reduction `FnGraph`:
+||| `min_{x in [0, domainSize)} (if pred(x) then 0xFFFFFFFFu else x)`.
+public export
+lowerDecideGraph : DecideTheorem -> Either DecideLowerError FnGraph
+lowerDecideGraph th =
+  let (extId,  s1) = emitK 0 (PKConst (CBits W64 Signed (cast (domainSize th.domain)))) (0, [])
+      (seedId, s2) = emitU32 0 noFailSentinel s1
+      (ivId,   s3) = (fst s2, (S (fst s2), snd s2))
+      (xId,    s4) = emitK 1 (PKCast CastTrunc u32Ty ivId) s3
+  in do
+    (okId, s5) <- lowerExpr 1 [xId] th.pred s4
+    let (sentId, s6) = emitU32 1 noFailSentinel s5
+        (elemId, s7) = emitSel 1 u32Ty okId sentId xId s6
+        (bRetId, s8) = emitN (\u => (mkTermNode u 1 [elemId] InstReturn).node) s7
+        (redId,  s9) = emitN (\u => mkReduction u fpContractStrict AcMin u32Ty 0 extId seedId 1) s8
+        (rRetId, sA) = emitN (\u => (mkTermNode u 0 [redId] InstReturn).node) s9
+        rootR = MkRegionNode 0 Nothing RgnFnBody [] [] [redId] rRetId
+        bodyR = MkRegionNode 1 (Just 0) RgnReduceBody [MkBlockArg ivId i64Ty Borrow] [] [] bRetId
+    Right (MkFnGraph ("decide_" ++ th.name) u32Ty 0 (reverse (snd sA)) [rootR, bodyR])
+
+-- 5. Five Hardware-Agnostic Theorems (Zero Backend Names!)
 
 public export swiz343 : DecideExpr v DU32 -> DecideExpr v DU32
 swiz343 a = BinU32 U32Xor a (BinU32 U32Shr (BinU32 U32And a (LitU32 0x380)) (LitU32 3))

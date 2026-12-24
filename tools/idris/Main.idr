@@ -42,18 +42,18 @@ hostedDir = do
   maybe fallback (\d => if null d then fallback else d) <$> getEnv "IDRIS_LLVM_HOSTED"
 
 dispatch : List String -> IO ()
-dispatch [] = usage
+dispatch [] = usage >> exitFailure
 dispatch ["--help"] = usage
 dispatch ["self-plan", path] = SelfPlan.freeze path
 dispatch ("archive-test" :: args) = require (ArchiveTest.run args)
 dispatch ("wasm-check" :: args) = require (Wasm.run args)
 dispatch ("contracts" :: args) = require ((== 0) <$> runContracts args)
 dispatch ("archive-check" :: args) = require (Archive.check args)
-dispatch ("checker-test" :: compiler :: packages :: _) = require (CheckerTest.run compiler packages)
-dispatch ("checker-test" :: _) =
+dispatch ["checker-test", compiler, packages] = require (CheckerTest.run compiler packages)
+dispatch ["checker-test"] =
   hostedDir >>= \d => require (CheckerTest.run (d ++ "/exec/idris-llvm") (d ++ "/prefix"))
-dispatch ("resident-test" :: dir :: _) = require (CheckerTest.runResident dir)
-dispatch ("resident-test" :: _) = hostedDir >>= require . CheckerTest.runResident
+dispatch ["resident-test", dir] = require (CheckerTest.runResident dir)
+dispatch ["resident-test"] = hostedDir >>= require . CheckerTest.runResident
 dispatch ("package-check" :: args) = require (checkPackage args)
 dispatch ("bench" :: args) = require (Bench.run args)
 dispatch ["bench-build", dir, name, cid, secs] = require (Bench.Compile.build dir name cid secs)
@@ -68,6 +68,7 @@ dispatch ("test" :: args) = do
   let compiler = dir ++ "/exec/idris-llvm"
       packages = dir ++ "/prefix"
   when full $ do
+    require (GpuGate.run ["--self-test"])
     require (PackageTest.run compiler packages)
     require (CheckerTest.run compiler packages)
     require (CheckerTest.runResident dir)

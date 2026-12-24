@@ -3,11 +3,11 @@
 # Working on idris-llvm
 
 `idris-llvm` compiles a strict monomorphic subset of Idris 2 straight to native
-CPU, Wasm64, GPU and TPU code through a closed 38-op (hard cap ≤ 45)
+CPU, Wasm64 and GPU code through a closed 38-op (hard cap ≤ 45)
 Scoped-Region `UOp` IR, a pure `%default total` Idris 2 middle-end and emitter
 suite (`compiler/uop/`), and LLVM 24 (`clang` + O3 + ThinLTO + `lld`) alongside
-pure Idris 2 Apple Metal, NVIDIA PTX and Google TPU (plain-text StableHLO MLIR
-and Mosaic) emitters. There is **no MLIR C++ build/dependency, no TableGen, no
+pure Idris 2 Apple Metal and NVIDIA PTX emitters.
+There is **no MLIR C++ build/dependency, no TableGen, no
 ODS, and no `specgen`**. Comments explain why the code is the way it is; they
 cite no documents and no rule numbers.
 
@@ -59,9 +59,8 @@ cite no documents and no rule numbers.
   AVX2/FMA/BMI2 `zen3` default plus `zen4`/`zen5`). Linux programs use PIE on
   `glibc`. Keep the platform facts in `UOp.TargetProofs`. The device backends
   (`idris-llvm-device`) target Apple Metal (8×8×8 `simdgroup_matrix` and Metal
-  4.0 cooperative tensors), NVIDIA PTX (`sm_86`, `sm_120a`, `sm_100a`) and
-  Google TPU (plain-text StableHLO MLIR and Mosaic for `tpu-v6e`/`tpu-v7`,
-  plus freestanding PJRT host bridge in `packages/device-hosts/Tpu/`).
+  4.0 cooperative tensors) and NVIDIA PTX (`sm_86`, `sm_120a`, `sm_100a`).
+  The Apple profiles `metal-m2-max` and `metal-m5-ultra` are distinct.
   `tools/bootstrap.sh` builds the toolchain on supported native hosts.
 - Nothing assumes x86, arm64, Linux, ELF, glibc or a page size outside the
   target's entry in `tools/idris/Platform.idr`, `HwTarget`, and
@@ -134,7 +133,7 @@ cite no documents and no rule numbers.
 - **Closed Scoped-Region UOp IR (38 ops, hard cap ≤ 45)** formalized, proved,
   optimized, and emitted in `compiler/uop/` (`%default total` Idris 2) with
   ordered `Region` spines (`params`, `stmts[]`, `term`) and canonical binary
-  (`UIR\x11`, wire version 17) / ASCII `.uir` codecs. Zero dual-role ops:
+  (`UIR\x12`, wire version 18) / ASCII `.uir` codecs. Zero dual-role ops:
   `opCanHashCons o == (opRole o == RolePure)` — only `OpConst`, `OpAlu`,
   `OpCast`, and `OpWhere` are `RolePure` (with recipe-checked scalar/unmanaged
   results). `OpField`, `OpTag`, `OpArrayIndex`, and `OpArrayView` are
@@ -162,9 +161,9 @@ cite no documents and no rule numbers.
   `TypeId`s.
 - **Pure Idris 2 emitters (`compiler/uop/src/UOp/Emit/`).** All backends live
   in pure Idris 2 (`UOp.Emit.Driver`, `UOp.Emit.LLVM.*`, `UOp.Emit.Wasm`,
-  `UOp.Emit.Metal.*`, `UOp.Emit.PTX.*`, `UOp.Emit.TPU.*`), driving LLVM 24
+  `UOp.Emit.Metal.*`, `UOp.Emit.PTX.*`), driving LLVM 24
   (`opt` + sharded ThinLTO O3 + `lld`) for CPU/Wasm64 and direct source
-  emission for Metal, PTX, and TPU (StableHLO/Mosaic). Obey all LLVM soundness
+  emission for Metal and PTX. Obey all LLVM soundness
   rules: `!invariant.group` on immutable cell loads + mandatory
   `llvm.launder.invariant.group.p0` on every allocation and recycle;
   `idris_rt_cell` / `idris_rt_free_token` / `idris_rt_free_sized` with proper
@@ -178,7 +177,7 @@ cite no documents and no rule numbers.
   init-section-free, verified by `./dev check-archive`), alongside
   `runtime/rust/platform/cpu.c` and small C/C++/Obj-C++ shims in
   `tools/runtime-libs/` (`snmalloc`/`simdutf`) and `packages/device-hosts/`
-  (`Ml/`, `Tpu/`). Keep native C/C++ helpers plain, iterative, and compiled
+  (`Ml/`). Keep native C/C++ helpers plain, iterative, and compiled
   with assertions ON (never `NDEBUG`).
 
 ## The Idris side (`compiler/` and `libs/`)

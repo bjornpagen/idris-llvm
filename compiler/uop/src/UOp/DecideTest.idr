@@ -1,13 +1,11 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Contract, differential-oracle, proof-witness, kernel-dump, and CPU-baseline
-||| benchmark suite for `UOp.Decide` (hardware-agnostic finite-domain reflection
-||| targeting Apple Metal 3.2, NVIDIA PTX `sm_86`/`sm_100a`/`sm_120a`, and CPU).
+||| Contract, differential-oracle, lawful UOp-lowering, certificate, and
+||| CPU-baseline benchmark suite for `UOp.Decide`.
 |||
 ||| CLI modes:
-|||   (default)          Run all proof, contract, and differential-oracle checks
-|||   --dump-dir <dir>   Emit all 5 `.metal`, `.ptx` (`sm_86` & `sm_120a`), and manifest
-|||   --cpu-bench        Time pure-Idris `evalPred` exhaustive scans on host CPU
+|||   (default)      Run all proof, lowering, contract, and oracle checks
+|||   --cpu-bench    Time pure-Idris `evalPred` exhaustive scans on host CPU
 module UOp.DecideTest
 
 import Data.Bits
@@ -18,36 +16,23 @@ import Data.Maybe
 import Data.String
 import System
 import System.Clock
-import System.File
+import UOp.Arena
 import UOp.Bits
 import UOp.Decide
 import UOp.Emit.GpuCommon
+import UOp.Emit.Metal
+import UOp.Emit.PTX
+import UOp.Eval
 import UOp.Pass.DivConst
 import UOp.Proof.Quant
+import UOp.Schedule.Contraction
+import UOp.Schedule.Spec
 import UOp.TargetProofs
 import UOp.Types
 
 %default total
 
--- 1. Compile-Time Erased Proof Bundles (Dispatch, Single-Source Constants & Witnesses)
-
-public export
-0 dispatchProofs :
-  ( chooseDecideBackend UOp.Decide.capAppleM2Max 16 = DecideCpuBytecode
-  , chooseDecideBackend UOp.Decide.capAppleM2Max 4096 = DecideCpuSimd
-  , chooseDecideBackend UOp.Decide.capAppleM2Max 65536 = DecideMetal
-  , chooseDecideBackend UOp.Decide.capNvidiaRtx3090 65536 = DecidePtx "sm_86"
-  , chooseDecideBackend UOp.Decide.capNvidiaBlackwell 16777216 = DecidePtx "sm_120a"
-  )
-dispatchProofs = (Refl, Refl, Refl, Refl, Refl)
-
-public export
-0 dispatchFallbackProofs :
-  ( chooseDecideBackend UOp.Decide.capGoogleTpuV7 16777216 = DecideTpu "tpu-v7"
-  , chooseDecideBackend UOp.Decide.capCpuOnly 16777216 = DecideCpuSimd
-  , UOp.Decide.decideTgSize = 8 * (metalCaps MetalM6).warpWidth
-  )
-dispatchFallbackProofs = (Refl, Refl, Refl)
+-- 1. Compile-Time Erased Proof Bundles (Single-Source Constants & Witnesses)
 
 public export
 0 singleSourceAnchorProofs :
@@ -75,7 +60,7 @@ balancedBraces s = go (unpack s) 0
     go : List Char -> Integer -> Bool
     go [] d = d == 0
     go ('{' :: cs) d = go cs (d + 1)
-    go ('}' :: cs) d = if d <= 0 then False else go cs (d - 1)
+    go ('}' :: cs) d = d > 0 && go cs (d - 1)
     go (_ :: cs) d = go cs d
 
 assertOk : String -> Bool -> Either String String
@@ -104,9 +89,7 @@ refMxfp4Nibble raw =
       let h = unpackE2M1ViaLutFP16 n
           m = e2m1TwiceMag n
           ev = e2m1ValX2p24 n
-          decOk = case decodeFP16x2p24 h of
-                    Just sm => sm.neg == ev.neg && sm.mag == ev.mag
-                    Nothing => False
+          decOk = maybe False (\sm => sm.neg == ev.neg && sm.mag == ev.mag) (decodeFP16x2p24 h)
       in (h .&. 0x00FF) == 0 && decOk && (m * 8 <= 96)
 
 refMxfp4Word : Bits32 -> Bool
@@ -132,118 +115,111 @@ diffAgree : String -> DecideExpr 1 DBool -> (Bits32 -> Bool) -> List Bits32 -> E
 diffAgree lbl expr ref pts =
   assertOk ("differential oracle: " ++ lbl) (all (\x => evalPred expr x == ref x) pts)
 
--- 4. Full Contract Suite Across Metal, PTX (`sm_86`, `sm_120a`), Certificates & Oracles
+-- 4. Ordinary UOp Lowering, Metal M2 / PTX sm_86 Emission, Evaluator Parity & Certificates
+
+lowerForTarget : (p : GpuProfileId) -> DecideTheorem -> Either String (GpuKernelSpec p)
+lowerForTarget p th = do
+  fg <- mapFst show (lowerDecideGraph th)
+  vk <- verifyKernel (gpuProfileTarget p) fg
+  mapFst show (planGpuKernel p ReqWarpReduce vk)
+
+emitViaMetalM2 : DecideTheorem -> Either String String
+emitViaMetalM2 th = lowerForTarget ProfMetalM2Max th >>= \sp => emitMetal [sp]
+
+emitViaPtxSm86 : DecideTheorem -> Either String String
+emitViaPtxSm86 th = lowerForTarget ProfPtxSm86 th >>= \sp => map (.ptxSource) (emitPTX PtxSm86 [sp])
+
+checkLoweredEvalParity : String -> DecideTheorem -> Either String String
+checkLoweredEvalParity lbl th = do
+  fg <- mapFst show (lowerDecideGraph th)
+  let domN = domainSize th.domain
+      cpuAns = checkRangeCpu th.pred 0 (cast domN)
+  case runFn 4096 [fg] fg [] emptyHeap of
+    OutReturned (VBits W32 Unsigned w) _ => do
+      evalAns <- decodeOutcome domN (cast (rawBits w))
+      assertOk ("UOp.Eval parity: " ++ lbl) (evalAns == cpuAns)
+    _ => Left ("UOp.Eval parity: " ++ lbl ++ " unexpected outcome")
 
 checkTheoremCodegen : DecideTheorem -> List (Either String String)
 checkTheoremCodegen th =
-  let msl = emitDecideMetal th
-      p86 = emitDecidePtx "sm_86" th
-      p12 = emitDecidePtx "sm_120a" th
-      domN = domainSize th.domain
+  let domN = domainSize th.domain
       rawExpect = fromMaybe noFailSentinel th.expectedFail
-      certM = mkDecideCertificate th DecideMetal msl rawExpect 120
-      certP = mkDecideCertificate th (DecidePtx "sm_120a") p12 rawExpect 95
-      corruptReject = case decodeOutcome domN domN of Left _ => True; Right _ => False
-  in [ assertOk (th.name ++ " Metal balanced braces") (balancedBraces msl)
-     , assertHas (th.name ++ " Metal") ("kernel void decide_" ++ th.name) msl
-     , assertHas (th.name ++ " Metal") "atomic_fetch_min_explicit" msl
-     , assertHas (th.name ++ " Metal") "memory_order_relaxed" msl
-     , assertOk (th.name ++ " PTX sm_86 balanced braces") (balancedBraces p86)
-     , assertHas (th.name ++ " PTX sm_86") ".version 8.0" p86
-     , assertHas (th.name ++ " PTX sm_86") ".target sm_86" p86
-     , assertHas (th.name ++ " PTX sm_86") "atom.global.min.u32" p86
-     , assertNo  (th.name ++ " PTX sm_86") ".local" p86
-     , assertHas (th.name ++ " PTX sm_120a") ".version 8.5" p12
-     , assertHas (th.name ++ " PTX sm_120a") ".target sm_120a" p12
-     , assertOk  (th.name ++ " fingerprint deterministic") (kernelFingerprint msl == kernelFingerprint (emitDecideMetal th))
-     , assertOk  (th.name ++ " rejects corrupt counterexample >= N") corruptReject
-     , assertOk  (th.name ++ " Metal certificate outcome matches") (map (.firstCounterexample) certM == Right th.expectedFail)
-     , assertOk  (th.name ++ " PTX certificate outcome matches") (map (.firstCounterexample) certP == Right th.expectedFail)
-     ]
+      corruptReject = isLeft (decodeOutcome domN domN)
+  in case (emitViaMetalM2 th, emitViaPtxSm86 th) of
+       (Left err, _) => [Left (th.name ++ " Metal M2 lowering failed: " ++ err)]
+       (_, Left err) => [Left (th.name ++ " PTX sm_86 lowering failed: " ++ err)]
+       (Right msl, Right p86) =>
+         let certM = mkDecideCertificate th (TgtMetal MetalM2) msl rawExpect 120
+             certP = mkDecideCertificate th (TgtPtx PtxSm86) p86 rawExpect 95
+         in [ assertOk  (th.name ++ " Metal M2 balanced braces") (balancedBraces msl)
+            , assertHas (th.name ++ " Metal M2") ("kernel void decide_" ++ th.name) msl
+            , assertHas (th.name ++ " Metal M2") "simd_min(" msl
+            , assertNo  (th.name ++ " Metal M2") "metal-m6" msl
+            , assertOk  (th.name ++ " PTX sm_86 balanced braces") (balancedBraces p86)
+            , assertHas (th.name ++ " PTX sm_86") ".version 8.0" p86
+            , assertHas (th.name ++ " PTX sm_86") ".target sm_86" p86
+            , assertHas (th.name ++ " PTX sm_86") "min.u32" p86
+            , assertNo  (th.name ++ " PTX sm_86") ".local" p86
+            , assertOk  (th.name ++ " fingerprint deterministic") (Right (kernelFingerprint msl) == map kernelFingerprint (emitViaMetalM2 th))
+            , assertOk  (th.name ++ " rejects corrupt counterexample >= N") corruptReject
+            , assertOk  (th.name ++ " Metal M2 certificate outcome matches") (map (.firstCounterexample) certM == Right th.expectedFail)
+            , assertOk  (th.name ++ " PTX sm_86 certificate outcome matches") (map (.firstCounterexample) certP == Right th.expectedFail)
+            ]
 
 export
 runContractSuite : List (Either String String)
 runContractSuite =
-  concatMap checkTheoremCodegen allDecideTheorems ++
+  let dynDiv   = MkDecideTheorem "dyn_div" (Pow2Dom 4) (CmpU32 CmpEq (BinU32 U32Div (Var FZ) (Var FZ)) (LitU32 1)) Nothing
+      bigFor   = MkDecideTheorem "big_forall" (Pow2Dom 4) (ForAll (S maxForAllUnroll) (CmpU32 CmpGe (Var (FS FZ)) (LitU32 0))) Nothing
+      smFault  = MkDecideTheorem "small_fault_16" (Pow2Dom 4) (CmpU32 CmpNe (Var FZ) (LitU32 9)) (Just 9)
+      smDiv7   = MkDecideTheorem "small_div7_16" (Pow2Dom 4) warrenDiv7Theorem.pred Nothing
+      smMxfp4  = MkDecideTheorem "small_mxfp4_8" (Pow2Dom 3) mxfp4MicroscaleTheorem.pred Nothing
+  in concatMap checkTheoremCodegen allDecideTheorems ++
   [ assertOk  "DivConst.planUDivConst W32 7 1048575 == Just (UDivFastMul 0x92492493 2)"
               (planUDivConst W32 7 1048575 == Just (UDivFastMul 0x92492493 2))
-  , assertHas "warren_div7 Metal uses hardware mulhi" "mulhi(" (emitDecideMetal warrenDiv7Theorem)
-  , assertHas "warren_div7 PTX uses hardware mul.hi.u32" "mul.hi.u32" (emitDecidePtx "sm_86" warrenDiv7Theorem)
-  , assertHas "mxfp4 Metal emits LUT table" "const uint lut_" (emitDecideMetal mxfp4MicroscaleTheorem)
+  , assertOk  "warren_div7 Metal M2 uses hardware mulhi" (either (const False) (isInfixOf "mulhi(") (emitViaMetalM2 warrenDiv7Theorem))
+  , assertOk  "warren_div7 PTX sm_86 uses hardware mul.hi.u32" (either (const False) (isInfixOf "mul.hi.u32") (emitViaPtxSm86 warrenDiv7Theorem))
+  , assertOk  "lowerDecideGraph refuses dynamic divisor honestly" (lowerDecideGraph dynDiv == Left ErrDynamicDiv)
+  , assertOk  "lowerDecideGraph refuses oversized ForAll honestly" (lowerDecideGraph bigFor == Left (ErrForAllUnrollBound (S maxForAllUnroll) maxForAllUnroll))
+  , checkLoweredEvalParity "small_fault_16" smFault
+  , checkLoweredEvalParity "small_div7_16" smDiv7
+  , checkLoweredEvalParity "small_mxfp4_8" smMxfp4
   , diffAgree "swizzle343" swizzle343Theorem.pred refSwizzle343 (filter (< 65536) samplePoints)
   , diffAgree "mxfp4_microscale" mxfp4MicroscaleTheorem.pred refMxfp4Word (filter (< 65536) samplePoints)
   , diffAgree "warren_div7" warrenDiv7Theorem.pred refDiv7 (filter (< 1048576) samplePoints)
   , diffAgree "utf8_branchless" utf8BranchlessTheorem.pred refUtf8 samplePoints
   , diffAgree "bug_inject_24bit" bugInject24Theorem.pred (\x => refUtf8 x && x /= 13371337) samplePoints
-  , assertOk "small CPU exhaustive check swizzle343 [0..1024)" (isNothing (checkRangeCpu swizzle343Theorem.pred 0 1024))
-  , assertOk "bug_inject_24bit boundary 13371336=True, 13371337=False, 13371338=True"
-      (evalPred bugInject24Theorem.pred 13371336 && not (evalPred bugInject24Theorem.pred 13371337) && evalPred bugInject24Theorem.pred 13371338)
-  , assertOk "small CPU bug catch around 13371337" (checkRangeCpu bugInject24Theorem.pred 13371300 64 == Just 13371337)
+  , assertOk  "small CPU exhaustive check swizzle343 [0..1024)" (isNothing (checkRangeCpu swizzle343Theorem.pred 0 1024))
+  , assertOk  "bug_inject_24bit boundary 13371336=True, 13371337=False, 13371338=True"
+              (evalPred bugInject24Theorem.pred 13371336 && not (evalPred bugInject24Theorem.pred 13371337) && evalPred bugInject24Theorem.pred 13371338)
+  , assertOk  "small CPU bug catch around 13371337" (checkRangeCpu bugInject24Theorem.pred 13371300 64 == Just 13371337)
   ]
 
--- 5. Kernel Dump (`--dump-dir`) & Monotonic-Clock CPU Baseline (`--cpu-bench`)
-
-dumpAll : String -> IO ()
-dumpAll dir = do
-  mLines <- go allDecideTheorems []
-  Right () <- writeFile (dir ++ "/manifest.txt") (fastUnlines (reverse mLines))
-    | Left err => do putStrLn ("ERROR writing manifest: " ++ show err); exitFailure
-  putStrLn ("Dumped " ++ show (length allDecideTheorems) ++ " Metal + PTX(sm_86, sm_120a) kernels to " ++ dir)
-  where
-    go : List DecideTheorem -> List String -> IO (List String)
-    go [] acc = pure acc
-    go (th :: rest) acc = do
-      let msl = emitDecideMetal th
-          p86 = emitDecidePtx "sm_86" th
-          p12 = emitDecidePtx "sm_120a" th
-          domN = domainSize th.domain
-          expRaw = fromMaybe noFailSentinel th.expectedFail
-          bk = chooseDecideBackend capAppleM2Max domN
-      Right () <- writeFile (dir ++ "/" ++ th.name ++ ".metal") msl
-        | Left e => do putStrLn ("ERROR writing " ++ th.name ++ ".metal: " ++ show e); exitFailure
-      Right () <- writeFile (dir ++ "/" ++ th.name ++ ".sm86.ptx") p86
-        | Left e => do putStrLn ("ERROR writing " ++ th.name ++ ".sm86.ptx: " ++ show e); exitFailure
-      Right () <- writeFile (dir ++ "/" ++ th.name ++ ".sm120a.ptx") p12
-        | Left e => do putStrLn ("ERROR writing " ++ th.name ++ ".sm120a.ptx: " ++ show e); exitFailure
-      let row = th.name ++ " " ++ show domN ++ " " ++ show (ptsPerThreadFor domN) ++ " "
-                ++ show decideTgSize ++ " " ++ show expRaw ++ " " ++ show bk ++ " "
-                ++ kernelFingerprint msl ++ " " ++ kernelFingerprint p86
-      go rest (row :: acc)
-
-clockNs : IO Integer
-clockNs = do
-  t <- clockTime Monotonic
-  pure (seconds t * 1000000000 + nanoseconds t)
+-- 5. Monotonic-Clock CPU Baseline (`--cpu-bench`)
 
 benchOneCpu : DecideTheorem -> Nat -> IO ()
 benchOneCpu th scanN = do
-  t0 <- clockNs
+  t0 <- clockTime Monotonic
   let res = checkRangeCpu th.pred 0 scanN
-  t1 <- clockNs
+  t1 <- clockTime Monotonic
   let domN : Integer = cast (domainSize th.domain)
-      elUs : Integer = (t1 - t0) `div` 1000
+      elUs : Integer = ((seconds t1 - seconds t0) * 1000000000 + (nanoseconds t1 - nanoseconds t0)) `div` 1000
       estFullUs : Integer = if scanN == 0 then 0 else (elUs * domN) `div` cast scanN
       tag = if cast scanN == domN then "EXACT" else "SCALED_FROM_" ++ show scanN
   putStrLn ("CPU_BENCH " ++ th.name ++ " domain=" ++ show domN ++ " scanned=" ++ show scanN
             ++ " elapsed_us=" ++ show elUs ++ " full_est_us=" ++ show estFullUs
             ++ " mode=" ++ tag ++ " outcome=" ++ show res)
 
-runCpuBench : IO ()
-runCpuBench = do
-  benchOneCpu swizzle343Theorem 65536
-  benchOneCpu mxfp4MicroscaleTheorem 65536
-  benchOneCpu warrenDiv7Theorem 1048576
-  benchOneCpu utf8BranchlessTheorem 16777216
-  benchOneCpu bugInject24Theorem 16777216
-
 main : IO ()
 main = do
   args <- getArgs
   case drop 1 args of
-    ["--dump-dir", dir] => dumpAll dir
-    ["--cpu-bench"]     => runCpuBench
+    ["--cpu-bench"] => traverse_ (uncurry benchOneCpu)
+      [(swizzle343Theorem, 65536), (mxfp4MicroscaleTheorem, 65536), (warrenDiv7Theorem, 1048576),
+       (utf8BranchlessTheorem, 16777216), (bugInject24Theorem, 16777216)]
     _ => do
-      traverse_ (putStrLn . either id id) runContractSuite
-      if all isRight runContractSuite
-        then putStrLn ("ALL " ++ show (length runContractSuite) ++ " UOp.Decide CONTRACT & ORACLE CHECKS PASSED")
+      let results = runContractSuite
+      traverse_ (putStrLn . either id id) results
+      if all isRight results
+        then putStrLn ("ALL " ++ show (length results) ++ " UOp.Decide CONTRACT & ORACLE CHECKS PASSED")
         else exitFailure

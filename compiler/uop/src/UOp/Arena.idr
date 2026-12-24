@@ -64,7 +64,7 @@ data Instruction : Type where
   InstArrayView : Nat -> Instruction
   InstRange : AxisKind -> RegionId -> Instruction
   InstReduce : ScalarStep -> FpContract -> RegionId -> Instruction
-  InstBarrier : MemScope -> Instruction
+  InstSync : Sync -> Instruction
   InstAlloc : AllocKind -> Instruction
   InstLoad : Instruction
   InstStore : Instruction
@@ -105,7 +105,7 @@ instructionOp InstArrayIndex = OpArrayIndex
 instructionOp (InstArrayView _) = OpArrayView
 instructionOp (InstRange _ _) = OpRange
 instructionOp (InstReduce _ _ _) = OpReduce
-instructionOp (InstBarrier _) = OpBarrier
+instructionOp (InstSync _) = OpSync
 instructionOp (InstAlloc _) = OpAlloc
 instructionOp InstLoad = OpLoad
 instructionOp InstStore = OpStore
@@ -162,7 +162,7 @@ Eq Instruction where
   InstReuse s1 c1 m1 == InstReuse s2 c2 m2 = s1 == s2 && c1 == c2 && m1 == m2
   InstHole a == InstHole b = a == b
   InstFrameOp k1 n1 == InstFrameOp k2 n2 = k1 == k2 && n1 == n2
-  InstBarrier s1 == InstBarrier s2 = s1 == s2
+  InstSync s1 == InstSync s2 = s1 == s2
   InstExchange s1 h1 == InstExchange s2 h2 = s1 == s2 && h1 == h2
   InstShuffle m1 == InstShuffle m2 = m1 == m2
   InstTailCall n1 == InstTailCall n2 = n1 == n2
@@ -189,7 +189,7 @@ intrinsicResult (InstReduce step _ _) = Just step.stateTy
 intrinsicResult InstIsUnique = Just TBool
 intrinsicResult (InstReset _) = Just TReuseTok
 intrinsicResult (InstRange _ _) = Just TUnit
-intrinsicResult (InstBarrier _) = Just TUnit
+intrinsicResult (InstSync _) = Just TUnit
 intrinsicResult (InstArrayUpdate _) = Just TUnit
 intrinsicResult InstStore = Just TUnit
 intrinsicResult InstDup = Just TUnit
@@ -230,7 +230,7 @@ operandCount InstTag = Just 1
 operandCount (InstMemoForce _) = Just 1
 operandCount (InstRange _ _) = Just 1
 operandCount (InstReduce _ _ _) = Just 2
-operandCount (InstBarrier _) = Just 0
+operandCount (InstSync _) = Just 0
 operandCount (InstArrayUpdate _) = Just 2
 operandCount (InstShuffle _) = Just 2
 operandCount InstDup = Just 1
@@ -1579,8 +1579,8 @@ mutual
         (u, st2) = allocNode step.stateTy r [ue, ui] (InstReduce step arithmetic bR) st1
     in lowerRegionBody r jEnv lEnv (ECons u vEnv) (Execute u :: stmtsRev) k st2
 
-  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SBarrier sc k) st =
-    let (u, st1) = allocNode TUnit r [] (InstBarrier sc) st
+  lowerRegionBody r jEnv lEnv vEnv stmtsRev (SSync sc k) st =
+    let (u, st1) = allocNode TUnit r [] (InstSync sc) st
     in lowerRegionBody r jEnv lEnv vEnv (Execute u :: stmtsRev) k st1
 
   lowerRegionBody r jEnv lEnv vEnv stmtsRev (SAlloc kind cnt resTy k {valid}) st =
@@ -2216,7 +2216,7 @@ account (BindNode u t h xs i result count) = paid i result count
     paid (InstArrayView _) _ _ = (\_, _ => Refl, Refl)
     paid (InstRange _ _) _ _ = Refl
     paid (InstReduce _ _ _) _ _ = Refl
-    paid (InstBarrier _) _ _ = (\_, _ => Refl, Refl)
+    paid (InstSync _) _ _ = (\_, _ => Refl, Refl)
     paid (InstAlloc _) _ _ = (\_, _ => Refl, Refl)
     paid InstLoad _ _ = (\_, _ => Refl, Refl)
     paid InstStore _ _ = (\_, _ => Refl, Refl)
@@ -3126,7 +3126,7 @@ checkInstruction ph env returns nd tys = do
       checkChild env nd.home RgnReduceBody red.bodyId
       if tys == [TInt W64 Signed, red.accTy] then Right ()
          else Left (ErrTypeMismatch nd.nodeId (TCRInvalidReduce tys nd.ty))
-    InstBarrier _ => Right ()
+    InstSync _ => Right ()
     InstAlloc kind => do
       unless (allocTypesOk kind tys nd.ty) $
         Left (ErrTypeMismatch nd.nodeId (TCRInvalidAlloc kind tys nd.ty))

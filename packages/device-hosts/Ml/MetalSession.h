@@ -28,7 +28,9 @@ struct DeviceInfo {
   bool supports_apple7 = false;
   bool supports_apple8 = false;
   bool supports_apple9 = false;
+  bool supports_apple10 = false;
   bool supports_metal3 = false;
+  bool supports_metal4 = false;
 };
 
 // Strictly excludes runtime data (token IDs, routing histograms, step numbers,
@@ -38,7 +40,7 @@ struct ProgramCacheKey {
   std::string entry_name;
   std::string schedule_id;
   ArithContract arith_contract = ArithContract::StrictOrder;
-  std::string device_name;
+  uint64_t registry_id;
   std::string shape_class;
   std::string view_layout_sig;
   std::string scalar_spec_sig;
@@ -105,6 +107,7 @@ struct CallInputs {
 // unique ProgramCacheKey).
 class MetalSession {
  public:
+  static std::expected<DeviceInfo, PlanError> probe();
   static std::expected<MetalSession, PlanError> create(ValidatedPlan plan);
 
   ~MetalSession();

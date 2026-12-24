@@ -583,7 +583,7 @@ instructionRoundtrip laws (InstReuse s c m) _ rest =
 instructionRoundtrip laws (InstHole hk) _ rest = rewrite wireHoleKindRoundtrip laws hk rest in Refl
 instructionRoundtrip laws (InstFrameOp fk n) _ rest =
   rewrite wireFrameRoundtrip fk in rewrite laws.natLaw n rest in Refl
-instructionRoundtrip _ (InstBarrier sc) _ _ = rewrite wireMemScopeRoundtrip sc in Refl
+instructionRoundtrip _ (InstSync sc) _ _ = rewrite wireSyncRoundtrip sc in Refl
 instructionRoundtrip _ (InstExchange sc ch) _ _ =
   rewrite wireMemScopeRoundtrip sc in rewrite wireCacheHintRoundtrip ch in Refl
 instructionRoundtrip _ (InstShuffle sm) _ _ = rewrite wireShuffleRoundtrip sm in Refl
@@ -1436,10 +1436,10 @@ decodeFieldsCanon canon OpFrameOp bs ins rest prf with (decodeTag TagFrame frame
         (Refl, (),
          rewrite canon.natCanon r1 n r2 hN in
          decodeTagCanon TagFrame frameKindCode frameKindFromCode frameKindFromCodeCanon bs fk r1 hF)
-decodeFieldsCanon _ OpBarrier bs ins rest prf with (decodeTag TagMemScope memScopeFromCode bs) proof hS
+decodeFieldsCanon _ OpSync bs ins rest prf with (decodeTag TagSync syncFromCode bs) proof hS
   _ | Left _ = absurd prf
   _ | Right (sc, r1) = case prf of
-    Refl => (Refl, (), decodeTagCanon TagMemScope memScopeCode memScopeFromCode memScopeFromCodeCanon bs sc r1 hS)
+    Refl => (Refl, (), decodeTagCanon TagSync syncCode syncFromCode syncFromCodeCanon bs sc r1 hS)
 decodeFieldsCanon _ OpExchange bs ins rest prf with (decodeTag TagMemScope memScopeFromCode bs) proof hS
   _ | Left _ = absurd prf
   _ | Right (sc, r1) with (decodeTag TagCacheHint cacheHintFromCode r1) proof hC

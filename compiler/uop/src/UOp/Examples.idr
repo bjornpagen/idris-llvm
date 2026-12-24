@@ -296,13 +296,13 @@ fnConstFoldTarget = MkTypedFn "const_fold_target" [(TInt W64 Signed, Borrow)] (T
     [ (1, TReturn (There (There Here))) ]
     ( TReturn (There (There (There (There (There Here))))) )
 
--- `SBarrier` must flush cached heap reads (`FIELD` before/after stay 2 distinct nodes)
+-- `SSync` must flush cached heap reads (`FIELD` before/after stay 2 distinct nodes)
 
 public export
 fnBarrierNoStaleField : TypedFn UOp.Examples.exampleTypeEnv [] [] PhPostFrames
 fnBarrierNoStaleField = MkTypedFn "barrier_no_stale_field" [(TSum 1, Borrow)] (TInt W64 Signed) $
   SLet (EFieldVal 1 1 0 (TInt W64 Signed) Here) $
-  SBarrier ScopeDevice $
+  SSync FenceSystem $
   SLet (EFieldVal 1 1 0 (TInt W64 Signed) (There Here)) $
   SLet (EAluBin AluAdd (There Here) Here (TInt W64 Signed)) $
   TReturn Here

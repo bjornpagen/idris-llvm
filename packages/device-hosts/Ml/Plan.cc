@@ -808,6 +808,10 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
   ValidatedPlan vp;
   vp.plan_ = std::move(raw);
   const auto& plan = vp.plan_;
+  if (!plan.profile) {
+    return std::unexpected(PlanError{"missing or invalid Metal profile", "plan",
+        ErrorRule::DeviceUnsupported, "select metal-m2-max or metal-m5-ultra"});
+  }
 
   // 1. Validate unique extent names.
   {
@@ -894,6 +898,11 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
             "reference an existing allocation id in AliasOf",
         });
       }
+      const auto& parent = plan.allocations[alias->parent_alloc_idx];
+      const auto& child = plan.allocations[cur];
+      if (alias->byte_offset > parent.byte_size || child.byte_size > parent.byte_size - alias->byte_offset)
+        return std::unexpected(PlanError{"alias exceeds immediate parent", child.id,
+            ErrorRule::AliasOutOfBounds, "keep the entire view inside its parent allocation"});
       if (++steps > n_allocs) {
         return std::unexpected(PlanError{
             "cyclic AliasOf chain detected",
@@ -939,13 +948,13 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
             "align alias byte offset to the allocation's alignment requirement",
         });
       }
-      if (root.role == BufferRole::ReadOnlyWeight && isWritableRole(leaf.role)) {
+      if (!isWritableRole(root.role) && isWritableRole(leaf.role)) {
         return std::unexpected(PlanError{
             "writable alias role '" + std::string(bufferRoleName(leaf.role)) +
-                "' cannot alias ReadOnlyWeight root '" + root.id + "'",
+                "' cannot alias immutable root '" + root.id + "'",
             "alloc." + leaf.id,
             ErrorRule::ReadOnlyWriteViolation,
-            "mark tied weight aliases as readonly_weight",
+            "keep caller inputs and weights read-only",
         });
       }
     }
@@ -1054,6 +1063,18 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
             "provide non-empty kernel id, MSL path, and entry function name",
         });
       }
+      // Each distinct shader is frozen once, before this plan can escape.
+      auto [src, fresh] = vp.sources_.try_emplace(k.msl_source_path);
+      if (fresh) {
+        std::ifstream input(k.msl_source_path, std::ios::binary | std::ios::ate);
+        const std::streamoff n = input.tellg();
+        if (n > 0) src->second.resize(static_cast<size_t>(n));
+        if (n <= 0 || !input.seekg(0).read(src->second.data(), n) || input.peek() != EOF ||
+            src->second.find('\0') != std::string::npos) {
+          return std::unexpected(PlanError{"cannot freeze Metal shader source", "kernel." + k.id,
+              ErrorRule::ShaderCompileFailed, "provide a complete nonempty MSL source file"});
+        }
+      }
       if (!seen.emplace(k.id, static_cast<KernelIdx>(i)).second) {
         return std::unexpected(PlanError{
             "duplicate kernel id '" + k.id + "'",
@@ -1128,14 +1149,15 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
           }
           const AllocIdx alloc_idx = plan.views[ba->view_idx].alloc_idx;
           const AllocIdx root_idx = vp.resolved_allocs_[alloc_idx].root_alloc_idx;
-          if (plan.allocations[root_idx].role == BufferRole::ReadOnlyWeight &&
+          if ((!isWritableRole(plan.allocations[root_idx].role) ||
+               !isWritableRole(plan.allocations[alloc_idx].role)) &&
               ba->access != BindingAccess::ReadOnly) {
             return std::unexpected(PlanError{
-                "kernel attempts mutable access to ReadOnlyWeight '" +
+                "kernel attempts mutable access to immutable storage '" +
                     plan.allocations[root_idx].id + "'",
                 "kernel." + k.id + ".slot[" + std::to_string(b.slot) + "]",
                 ErrorRule::ReadOnlyWriteViolation,
-                "bind ReadOnlyWeight views with access 'r'",
+                "bind immutable views with access 'r'",
             });
           }
           if (!first_v) v_sig << ';';
@@ -1248,18 +1270,34 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
   }
 
   // 6. Proof-carrying physical buffer allocation & DAG-disjoint scratch pooling.
-  // Collect kernel users per root allocation.
+  // Every conflicting access must be ordered by a declared edge path.
+  // Two distinct bindings of one kernel have no such ordering.
+  struct Access { KernelIdx kernel; uint64_t begin, end; bool writes; };
+  std::vector<std::vector<Access>> accesses(n_allocs);
   std::vector<std::vector<KernelIdx>> root_users(n_allocs);
   for (size_t ki = 0; ki < n_kernels; ++ki) {
     for (const KernelBinding& b : plan.kernels[ki].bindings) {
       if (const auto* ba = std::get_if<BufferArg>(&b.payload)) {
-        const AllocIdx alloc_idx = plan.views[ba->view_idx].alloc_idx;
-        const AllocIdx root_idx = vp.resolved_allocs_[alloc_idx].root_alloc_idx;
-        auto& users = root_users[root_idx];
+        const auto& v = plan.views[ba->view_idx];
+        const auto& ra = vp.resolved_allocs_[v.alloc_idx];
+        auto& users = root_users[ra.root_alloc_idx];
         const auto kidx = static_cast<KernelIdx>(ki);
-        if (std::find(users.begin(), users.end(), kidx) == users.end()) {
-          users.push_back(kidx);
+        if (users.empty() || users.back() != kidx) users.push_back(kidx);
+        if (!v.rows || !v.cols) continue;
+        const uint64_t start = ra.phys_byte_offset + v.byte_offset;
+        const uint64_t end = start + ((v.rows - 1u) * v.row_stride_elems +
+            (v.cols - 1u) * v.col_stride_elems + 1u) * dtypeInfo(v.dtype).elem_bytes;
+        const bool writes = ba->access != BindingAccess::ReadOnly;
+        auto& prior = accesses[ra.root_alloc_idx];
+        for (const auto& a : prior) {
+          if ((writes || a.writes) && start < a.end && a.begin < end &&
+              !bitsetGet(reach_bits, words_per_row, kidx, a.kernel) &&
+              !bitsetGet(reach_bits, words_per_row, a.kernel, kidx)) {
+            return std::unexpected(PlanError{"unordered overlapping mutable bindings", v.id,
+                ErrorRule::BindingConflict, "use disjoint views or ordered kernels"});
+          }
         }
+        prior.push_back({kidx, start, end, writes});
       }
     }
   }
@@ -1329,44 +1367,6 @@ std::expected<ValidatedPlan, PlanError> ValidatedPlan::finalize(
     const AllocIdx root = vp.resolved_allocs_[i].root_alloc_idx;
     assert(root_to_phys[root] != std::numeric_limits<PhysBufIdx>::max());
     vp.resolved_allocs_[i].phys_buf_idx = root_to_phys[root];
-  }
-
-  // 7. Precompute buffer barrier insertion points along topo_order.
-  const size_t n_phys = vp.physical_buffers_.size();
-  std::vector<bool> written_since_barrier(n_phys, false);
-  std::vector<bool> read_since_barrier(n_phys, false);
-  vp.needs_barrier_before_topo_.assign(n_kernels, false);
-
-  for (size_t t = 0; t < n_kernels; ++t) {
-    const KernelSpec& k = plan.kernels[vp.topo_order_[t]];
-    bool hazard = !k.depends_on.empty();
-    if (!hazard) {
-      for (const KernelBinding& b : k.bindings) {
-        const auto* ba = std::get_if<BufferArg>(&b.payload);
-        if (!ba) continue;
-        const PhysBufIdx p = vp.viewPhysicalBuffer(ba->view_idx);
-        const bool reads = (ba->access != BindingAccess::WriteOnly);
-        const bool writes = (ba->access != BindingAccess::ReadOnly);
-        if ((reads && written_since_barrier[p]) ||
-            (writes && (written_since_barrier[p] || read_since_barrier[p]))) {
-          hazard = true;
-          break;
-        }
-      }
-    }
-    if (hazard && t > 0u) {
-      vp.needs_barrier_before_topo_[t] = true;
-      std::fill(written_since_barrier.begin(), written_since_barrier.end(),
-                false);
-      std::fill(read_since_barrier.begin(), read_since_barrier.end(), false);
-    }
-    for (const KernelBinding& b : k.bindings) {
-      const auto* ba = std::get_if<BufferArg>(&b.payload);
-      if (!ba) continue;
-      const PhysBufIdx p = vp.viewPhysicalBuffer(ba->view_idx);
-      if (ba->access != BindingAccess::WriteOnly) read_since_barrier[p] = true;
-      if (ba->access != BindingAccess::ReadOnly) written_since_barrier[p] = true;
-    }
   }
 
   return vp;
@@ -1443,6 +1443,14 @@ std::expected<ResolvedPlanDispatch, PlanError> resolvePlanDispatches(
     }
 
     if (*gx == 0u || *gy == 0u || *gz == 0u) {
+      for (const auto& b : k.bindings) {
+        const auto* arg = std::get_if<BufferArg>(&b.payload);
+        if (!arg || arg->access == BindingAccess::ReadOnly) continue;
+        const auto& v = plan.views()[arg->view_idx];
+        if (plan.allocations()[v.alloc_idx].byte_size)
+          return std::unexpected(PlanError{"empty dispatch would expose stale bytes", k.id,
+              ErrorRule::InvalidLayout, "use an empty output allocation or a nonempty dispatch"});
+      }
       out.per_topo_kernel.emplace_back(EmptyDispatch{});
     } else {
       out.per_topo_kernel.emplace_back(LaunchDispatch{
@@ -1571,6 +1579,11 @@ std::expected<ValidatedPlan, PlanError> parseExecutionPlan(
         });
       }
       plan.name = std::string(trimView(cols[1]));
+    } else if (tag == "profile") {
+      if (plan.profile || cols.size() != 2u || !(plan.profile = metalProfile(cols[1]))) {
+        return std::unexpected(PlanError{"invalid or duplicate Metal profile", where,
+            ErrorRule::DeviceUnsupported, "select exactly one metal-m2-max or metal-m5-ultra"});
+      }
     } else if (tag == "extent") {
       if (cols.size() != 2u || trimView(cols[1]).empty()) {
         return std::unexpected(PlanError{
@@ -2038,7 +2051,7 @@ std::expected<ValidatedPlan, PlanError> parseExecutionPlan(
           "unknown plan directive '" + std::string(tag) + "'",
           where,
           ErrorRule::ParseSyntax,
-          "expected plan, extent, alloc, view, or kernel",
+          "expected profile, plan, extent, alloc, view, or kernel",
       });
     }
   }

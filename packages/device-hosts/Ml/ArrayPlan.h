@@ -126,9 +126,10 @@ inline std::expected<ValidatedPlan, PlanError> read(const std::filesystem::path&
   NSArray* args = list(root[@"args"]);
   const auto rows = natural(op[@"m"]);
   if (!root || !bindings || !args || !rows) return error("invalid array manifest", ErrorRule::ParseSyntax);
-  if (text(operation[@"target"]) != "metal" || text(root[@"profile"]) != "metal-m2")
-    return error("expected the compiled Metal target", ErrorRule::DeviceUnsupported);
   ExecutionPlan plan;
+  plan.profile = metalProfile(text(root[@"profile"]));
+  if (!plan.profile || text(operation[@"target"]) != text(root[@"profile"]))
+    return error("expected the compiled Metal target", ErrorRule::DeviceUnsupported);
   plan.name = text(operation[@"planName"]);
   NSDictionary* prec = object(operation[@"precision"]);
   const auto storage = parseDType(text(prec[@"storage"]));
@@ -147,7 +148,8 @@ inline std::expected<ValidatedPlan, PlanError> read(const std::filesystem::path&
   NSArray* align = list(root[@"alignBytes"]);
   KernelSpec kernel;
   if (empty) {
-    if (boolean(root[@"empty"]) != true || root[@"grid"] || root[@"block"] || root[@"alignBytes"])
+    if (boolean(root[@"empty"]) != true || root[@"grid"] || root[@"block"] || root[@"alignBytes"] ||
+        root[@"simdWidth"] || root[@"scratch"])
       return error("empty result must have no launch");
   } else {
     const auto grid = dimensions<3>(root[@"grid"]), block = dimensions<3>(root[@"block"]);
@@ -206,7 +208,8 @@ inline std::expected<ValidatedPlan, PlanError> read(const std::filesystem::path&
       if (placement != "caller_input" && placement != "resident_read_only")
         return error("expected an immutable input");
       if ((plan.name == "weighted_rows" && (!dense || *count != s.rows)) ||
-          ((plan.name == "gram" || plan.name == "projection") && !dense && !(i == 1 && transpose)) ||
+          ((plan.name == "gram" || plan.name == "projection") &&
+              !(orientation == "transposed" ? i == 1 && transpose : dense)) ||
           (tied && !transpose)) return error("invalid input strides");
       const auto role = placement == "resident_read_only" ? BufferRole::ReadOnlyWeight : BufferRole::CallerInput;
       const auto key = std::to_string(*idNum);

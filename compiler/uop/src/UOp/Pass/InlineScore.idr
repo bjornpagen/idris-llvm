@@ -181,7 +181,7 @@ stepScan (MkScan cur mf ex jn cnt) nd =
         (_, InstMemoDelay False _) => SoftBlocked
         (_, InstCrash CrashPremiseFalse _) => cur
         _ => if op == OpDup || op == OpDrop || op == OpReset || op == OpReuse
-                || op == OpBarrier || isNoClauseCrash nd then HardBlocked
+                || op == OpSync || isNoClauseCrash nd then HardBlocked
              else if isBlockOp op then SoftBlocked
              else if op == OpCall || op == OpTailCall || op == OpCrash then case cur of
                LeafClean    => NonLeafClean

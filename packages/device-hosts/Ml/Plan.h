@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -302,9 +303,17 @@ struct KernelSpec {
   std::vector<KernelIdx> depends_on;
 };
 
-// Unvalidated plan assembled by a caller or parsed from a manifest.
+enum class MetalProfile : uint8_t { M2Max, M5Ultra };
+
+constexpr std::optional<MetalProfile> metalProfile(std::string_view name) {
+  if (name == "metal-m2-max") return MetalProfile::M2Max;
+  if (name == "metal-m5-ultra") return MetalProfile::M5Ultra;
+  return {};
+}
+
 struct ExecutionPlan {
   std::string name;
+  std::optional<MetalProfile> profile;
   std::vector<std::string> extent_names;
   std::vector<AllocSpec> allocations;
   std::vector<ViewSpec> views;
@@ -340,6 +349,10 @@ class ValidatedPlan {
   static std::expected<ValidatedPlan, PlanError> finalize(ExecutionPlan raw);
 
   const std::string& name() const { return plan_.name; }
+  MetalProfile profile() const { return *plan_.profile; }
+  const std::string& source(KernelIdx k) const {
+    return sources_.at(plan_.kernels[k].msl_source_path);
+  }
   const std::vector<std::string>& extentNames() const {
     return plan_.extent_names;
   }
@@ -356,9 +369,6 @@ class ValidatedPlan {
     return physical_buffers_;
   }
   const std::vector<KernelIdx>& topoOrder() const { return topo_order_; }
-  const std::vector<bool>& needsBarrierBeforeTopo() const {
-    return needs_barrier_before_topo_;
-  }
   const std::string& viewLayoutSig(ViewIdx idx) const {
     return view_layout_sigs_[idx];
   }
@@ -382,10 +392,10 @@ class ValidatedPlan {
   ValidatedPlan() = default;
 
   ExecutionPlan plan_;
+  std::unordered_map<std::string, std::string> sources_;
   std::vector<ResolvedAlloc> resolved_allocs_;
   std::vector<PhysicalBufferSpec> physical_buffers_;
   std::vector<KernelIdx> topo_order_;
-  std::vector<bool> needs_barrier_before_topo_;
   std::vector<std::string> view_layout_sigs_;
   std::vector<std::string> kernel_view_layout_sigs_;
   std::vector<std::string> kernel_scalar_spec_sigs_;

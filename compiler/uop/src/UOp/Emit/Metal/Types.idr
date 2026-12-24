@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Apple Metal Shading Language (MSL 3.2 / 4.0) type descriptors, reduction
-||| identities, literal formatting, emitter configuration (`GpuMetalM2` vs
-||| `GpuMetalM6` + `PlanMetal4Coop`), and pure `MetalState` builder.
+||| Metal type descriptors, reduction identities and source builder.
 module UOp.Emit.Metal.Types
 
 import Data.Bits
@@ -217,59 +215,6 @@ metalPrecision ig fg =
                  not (user.ty == TF32 || ((user.ty == TF16 || user.ty == TBF16) && exact))
             _ => False
 
--- 2. Metal Emitter Configuration & Pure State
-
-||| Closed 2D threadgroup tile rasterization order for SLC/L2 cache locality.
-||| - `RasterLinear`: identity `(tgid2.y, tgid2.x)` letting Apple Silicon's
-|||   hardware 2D rasterizer schedule tiles directly.
-||| - `RasterSerpentineM bandMinus1`: serpentine row-band swizzle of strictly
-|||   positive height `S bandMinus1` (zero band height unrepresentable by type),
-|||   activating when `num_m > bandHeight` to keep each `A` row-band resident
-|||   in SLC while reversing `B` column sweep direction at band boundaries.
-public export
-data TileRasterOrder
-  = RasterLinear
-  | RasterSerpentineM Nat
-
-public export
-Eq TileRasterOrder where
-  RasterLinear        == RasterLinear        = True
-  RasterSerpentineM a == RasterSerpentineM b = a == b
-  _                   == _                   = False
-
-||| A cooperative tensor always targets the newer Metal profile. Its
-||| source headers and the instruction selector consume this same choice.
-public export
-data MetalMmaPlan
-  = PlanSimdgroup MetalCodegenTier TileRasterOrder
-  | PlanMetal4Coop TileRasterOrder
-
-public export
-Eq MetalMmaPlan where
-  PlanSimdgroup a r1 == PlanSimdgroup b r2 = a == b && r1 == r2
-  PlanMetal4Coop r1 == PlanMetal4Coop r2 = r1 == r2
-  _                 == _                 = False
-
-public export
-record MetalEmitConfig where
-  constructor MkMetalEmitConfig
-  mmaPlan       : MetalMmaPlan
-  emitResidency : Bool
-
-public export
-defaultMetalM2Config : MetalEmitConfig
-defaultMetalM2Config =
-  MkMetalEmitConfig (PlanSimdgroup GpuMetalM2 RasterLinear) False
-
-public export
-defaultMetalM6Config : MetalEmitConfig
-defaultMetalM6Config =
-  MkMetalEmitConfig (PlanSimdgroup GpuMetalM6 (RasterSerpentineM 31)) True
-
-public export
-metal4CoopTensorConfig : MetalEmitConfig
-metal4CoopTensorConfig =
-  MkMetalEmitConfig (PlanMetal4Coop RasterLinear) True
 
 public export
 record MetalState where
@@ -303,7 +248,7 @@ bindVar u nm st =
   , emitted := SS.insert u st.emitted } st
 
 public export
-paramAt : GpuKernelSpec -> Nat -> Either String KernelParam
+paramAt : GpuKernelSpec p -> Nat -> Either String KernelParam
 paramAt spec idx = case listNth idx spec.params of
   Just param => Right param
   Nothing    => Left ("missing parameter " ++ show idx ++ " in Metal kernel " ++ spec.name)
@@ -328,14 +273,14 @@ formatCommaArgs [a]       = ["    " ++ a ++ ") {"]
 formatCommaArgs (a :: as) = ("    " ++ a ++ ",") :: formatCommaArgs as
 
 export
-usesGrid2 : GpuKernelSpec -> Bool
+usesGrid2 : GpuKernelSpec p -> Bool
 usesGrid2 spec = case spec.launch of
   MapTiledMma {} => True
   MapElement2D {} => True
   _ => False
 
 public export
-emitSignature : GpuKernelSpec -> IndexedGraph -> Bool -> MetalState -> MetalState
+emitSignature : GpuKernelSpec p -> IndexedGraph -> Bool -> MetalState -> MetalState
 emitSignature spec ig includeGridSize st0 =
   let st2 = emitLine 0 ("kernel void " ++ spec.name ++ "(") st0
       (pArgs, nextSlot) = mkParamArgs 0 spec.params
@@ -383,7 +328,7 @@ allocateScratch b indent st = do
   pure (bindVar b.node sn (emitLine indent decl st))
 
 public export
-bindRootParams : GpuKernelSpec -> IndexedGraph -> MetalState -> MetalState
+bindRootParams : GpuKernelSpec p -> IndexedGraph -> MetalState -> MetalState
 bindRootParams spec ig st0 =
   case findRgnM ig spec.body.root of
     Nothing => st0

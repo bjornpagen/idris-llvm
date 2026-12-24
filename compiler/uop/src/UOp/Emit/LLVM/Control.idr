@@ -367,10 +367,11 @@ mutual
       InstReduce _ _ _ => case (viewReduction nd, srcs) of
         (Just red, [ext, seed]) => emitReduce lowerSub fc red ext seed >>= bindVal fc uid
         _ => recordError ctx.mod "invalid reduction step, extent or seed"
-      InstBarrier scope => do
+      InstSync scope => do
         case scope of
-          ScopeThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
-          _ => emitLine ctx "fence seq_cst"
+          FenceThread => emitLine ctx "fence syncscope(\"singlethread\") seq_cst"
+          FenceSystem => emitLine ctx "fence seq_cst"
+          _ => recordError ctx.mod ("unsupported device synchronization: " ++ show scope)
         bindVal fc uid unitVal
       InstAlloc AllocBuilder => bindVal fc uid (mkConst lBuilderTy "zeroinitializer")
       InstAlloc _ => case srcs of

@@ -1,8 +1,7 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| NVIDIA PTX ISA 8.0 (`sm_86`, RTX 3090) register bank (zero `.local` spills),
-||| closed parsed scalar/parameter/launch types, canonical sub-word and f16/bf16
-||| invariants, checked memory addressing, and 32-lane warp butterfly helpers.
+||| PTX ABI layout, instruction state and storage accounting.
+||| Profile capabilities and resource limits come from the checked scheduler.
 module UOp.Emit.PTX.Types
 
 import Data.Bits
@@ -12,14 +11,37 @@ import Data.Nat
 import Data.SortedMap as SM
 import Data.SortedSet as SS
 import Data.String
+import Data.Vect
+import Decidable.Equality
 import UOp.Arena
 import UOp.Bits
 import UOp.Emit.GpuCommon
 import UOp.Op
 import UOp.Schedule.Spec
+import UOp.Schedule.Legality
+import UOp.Schedule.Search
+import UOp.TargetProofs
 import UOp.Types
 
 %default total
+
+public export
+ptxProfile : PtxTier -> GpuProfileId
+ptxProfile PtxSm86 = ProfPtxSm86
+ptxProfile PtxSm100a = ProfPtxSm100a
+ptxProfile PtxSm120a = ProfPtxSm120a
+
+public export
+0 profileTarget : (t : PtxTier) -> gpuFamily (ptxProfile t) = TgtPtx t
+profileTarget PtxSm86 = Refl
+profileTarget PtxSm100a = Refl
+profileTarget PtxSm120a = Refl
+
+public export
+ptxIsa : PtxTier -> String
+ptxIsa PtxSm86 = "8.0"
+ptxIsa PtxSm100a = "8.7"
+ptxIsa PtxSm120a = "8.7"
 
 -- 1. PTX Register Classes and Closed Parsed Type Descriptors
 
@@ -37,9 +59,6 @@ Eq PtxRegClass where
   RC_B16  == RC_B16  = True
   _       == _       = False
 
-||| Floating-point scalar formats supported directly by PTX ISA 8.0 on `sm_86`.
-||| `PF16` and `PBF16` live in `RC_F32` registers rounded to exact f16/bf16 values
-||| and convert to/from `.b16` at memory/bitcast boundaries.
 public export
 data PtxFloatTy = PF16 | PBF16 | PF32 | PF64
 
@@ -65,9 +84,6 @@ Show PtxFloatTy where
   show PF32  = "f32"
   show PF64  = "f64"
 
-||| Closed set of scalar value types representable in scalar PTX registers.
-||| Sub-32-bit integers (`W8`, `W16`) live in 32-bit `.b32` registers canonically
-||| sign-extended (`Signed`) or zero-extended (`Unsigned`).
 public export
 data PtxScalarTy
   = PSBool
@@ -98,7 +114,6 @@ public export
 Show PtxScalarTy where
   show = ptxScalarDtypeName
 
-||| Closed set of kernel entry parameter types (scalar or 64-bit device pointer).
 public export
 data PtxParamTy
   = PParamScalar PtxScalarTy
@@ -206,8 +221,6 @@ ptxParamMemTy : PtxParamTy -> String
 ptxParamMemTy (PParamScalar s) = ptxScalarMemTy s
 ptxParamMemTy (PParamPtr _)    = ".u64"
 
-||| Format an integer constant in canonical range for PTX, using hex for
-||| `INT64_MIN` so `ptxas` never sees an unsigned-overflow decimal literal.
 public export
 ptxIntLit : Width -> Signedness -> Integer -> String
 ptxIntLit w s raw =
@@ -228,25 +241,23 @@ ptxIntEqOpc W64 Signed raw =
   if interpBits W64 Signed raw == (-9223372036854775808) then "setp.eq.b64" else "setp.eq.s64"
 ptxIntEqOpc w s _ = "setp.eq" ++ ptxIntSuffix w s
 
--- Only register types that can participate in a warp shuffle reach
--- this boundary. Both warp and CTA levels use the same bit pattern.
 export
 ptxIdentityLit : FoldIdentity -> PtxScalarTy -> Maybe String
 ptxIdentityLit pad (PSFloat ft) = do
   bits <- case pad of
-    MulOne => Just (the Bits64 0x3FF0000000000000)
+    MulOne       => Just (the Bits64 0x3FF0000000000000)
     NegativeZero => Just f64NegZeroBits
-    _ => Nothing
+    _            => Nothing
   pure (if ft == PF64 then hexF64Bits bits else hexF32FromF64Bits bits)
 ptxIdentityLit pad (PSInt w s) =
   let ones = if w == W64 then "0xffffffffffffffff" else "0xffffffff"
   in case pad of
-    AddZero => Just "0"
-    NoBits => Just "0"
-    MulOne => Just "1"
-    AllBits => Just ones
-    DomainMax => Just (if s == Signed then show (widthSignBit w - 1) else ones)
-    DomainMin => Just (if s == Signed then ptxIntLit w Signed (negate (widthSignBit w)) else "0")
+    AddZero      => Just "0"
+    NoBits       => Just "0"
+    MulOne       => Just "1"
+    AllBits      => Just ones
+    DomainMax    => Just (if s == Signed then show (widthSignBit w - 1) else ones)
+    DomainMin    => Just (if s == Signed then ptxIntLit w Signed (negate (widthSignBit w)) else "0")
     NegativeZero => Nothing
 ptxIdentityLit _ PSBool = Nothing
 
@@ -255,13 +266,7 @@ ptxIdentityLit _ PSBool = Nothing
 public export
 record PtxRegBank where
   constructor MkPtxRegBank
-  nPred : Nat
-  nS32  : Nat
-  nS64  : Nat
-  nF32  : Nat
-  nF64  : Nat
-  nB32  : Nat
-  nB16  : Nat
+  nPred, nS32, nS64, nF32, nF64, nB32, nB16 : Nat
 
 public export
 emptyRegBank : PtxRegBank
@@ -277,9 +282,6 @@ allocReg RC_F64  b = ("%fd" ++ show b.nF64,  { nF64  := S b.nF64  } b)
 allocReg RC_B32  b = ("%b"  ++ show b.nB32,  { nB32  := S b.nB32  } b)
 allocReg RC_B16  b = ("%h"  ++ show b.nB16,  { nB16  := S b.nB16  } b)
 
-||| Emit PTX `.reg` declarations. General 32/64-bit integer/address banks use
-||| `.b32`/`.b64` so they satisfy PTX ISA 8.0 relaxed type-checking across
-||| signed, unsigned, bit-size, and bitcast instructions without mismatches.
 public export
 regBankDecls : PtxRegBank -> String
 regBankDecls b =
@@ -297,8 +299,7 @@ regBankDecls b =
     fmt (Z, _)   = Nothing
     fmt (n, pfx) = Just (pfx ++ show n ++ ">;\n")
 
--- A kernel's selected block is exact. Changing it would change both
--- the iteration partition and the collective masks.
+-- 3. Unified Tier-Indexed Launch Plan, Shared Declarations, & Binding Plan
 
 public export
 data PtxRemainderMode
@@ -307,6 +308,7 @@ data PtxRemainderMode
   | RemWarpLockstepMask
   | RemCtaWarpMask Nat
   | RemMmaCpAsyncZeroFill Nat Nat
+  | RemTcGen05Tile Nat Nat
 
 public export
 Eq PtxRemainderMode where
@@ -315,22 +317,26 @@ Eq PtxRemainderMode where
   RemWarpLockstepMask         == RemWarpLockstepMask         = True
   RemCtaWarpMask a            == RemCtaWarpMask b            = a == b
   RemMmaCpAsyncZeroFill n1 k1 == RemMmaCpAsyncZeroFill n2 k2 = n1 == n2 && k1 == k2
+  RemTcGen05Tile n1 k1        == RemTcGen05Tile n2 k2        = n1 == n2 && k1 == k2
   _                           == _                           = False
 
 public export
 Show PtxRemainderMode where
-  show RemNone                        = "none"
-  show RemExtentBounds                = "extent_bounds"
-  show RemWarpLockstepMask            = "warp_lockstep_0xffffffff"
-  show (RemCtaWarpMask nw)            = "cta_warp_mask(warps=" ++ show nw ++ ")"
-  show (RemMmaCpAsyncZeroFill tn tk)  = "mma_cp_async_zero_fill(tileN=" ++ show tn ++ ",tileK=" ++ show tk ++ ")"
+  show RemNone                       = "none"
+  show RemExtentBounds               = "extent_bounds"
+  show RemWarpLockstepMask           = "warp_lockstep_0xffffffff"
+  show (RemCtaWarpMask nw)           = "cta_warp_mask(warps=" ++ show nw ++ ")"
+  show (RemMmaCpAsyncZeroFill tn tk) = "mma_cp_async_zero_fill(tileN=" ++ show tn ++ ",tileK=" ++ show tk ++ ")"
+  show (RemTcGen05Tile tn tk)        = "tcgen05_cta1_tile(tileN=" ++ show tn ++ ",tileK=" ++ show tk ++ ")"
 
 public export
-data PtxParamRole
-  = RoleInputBuffer
-  | RoleOutputBuffer
-  | RoleImplicitOut
-  | RoleScalarArg
+remModeRequiresNoFmad : PtxRemainderMode -> Bool
+remModeRequiresNoFmad (RemMmaCpAsyncZeroFill _ _) = False
+remModeRequiresNoFmad (RemTcGen05Tile _ _)        = False
+remModeRequiresNoFmad _                           = True
+
+public export
+data PtxParamRole = RoleInputBuffer | RoleOutputBuffer | RoleImplicitOut | RoleScalarArg
 
 public export
 Eq PtxParamRole where
@@ -360,30 +366,24 @@ record PtxParamBinding where
 
 public export
 Eq PtxParamBinding where
-  a == b = a.slot == b.slot
-        && a.name == b.name
-        && a.role == b.role
-        && a.ptxParamTy == b.ptxParamTy
-        && a.elemDtype == b.elemDtype
-        && a.scalarBytes == b.scalarBytes
-        && a.alignBytes == b.alignBytes
+  a == b = a.slot == b.slot && a.name == b.name && a.role == b.role
+        && a.ptxParamTy == b.ptxParamTy && a.elemDtype == b.elemDtype
+        && a.scalarBytes == b.scalarBytes && a.alignBytes == b.alignBytes
 
 public export
 Show PtxParamBinding where
   show b = "param[" ++ show b.slot ++ "] " ++ b.name
-        ++ " role=" ++ show b.role
-        ++ " ptx=" ++ b.ptxParamTy
+        ++ " role=" ++ show b.role ++ " ptx=" ++ b.ptxParamTy
         ++ " dtype=" ++ show b.elemDtype
-        ++ " width=" ++ show b.scalarBytes ++ "B"
-        ++ " align=" ++ show b.alignBytes ++ "B"
+        ++ " width=" ++ show b.scalarBytes ++ "B align=" ++ show b.alignBytes ++ "B"
 
 public export
 record PtxKernelParam where
   constructor MkPtxKernelParam
-  slot : Nat
-  name : String
+  slot   : Nat
+  name   : String
   access : ParamAccess
-  ty   : PtxParamTy
+  ty     : PtxParamTy
 
 public export
 record PtxImplicitOut where
@@ -391,81 +391,81 @@ record PtxImplicitOut where
   retTy             : PtxScalarTy
   needsThread0Guard : Bool
 
-||| The same object selects a storage declaration and every use of its
-||| address. A reduction partial or MMA stage has no UOp buffer ID.
 public export
-data SharedObject = LocalBuffer UOpId | WarpSums | LeftStages | RightStages
+data SharedObject = LocalBuffer UOpId | WarpSums | LeftStages | RightStages | MbarMma | TmemSlot
 
 public export
 sharedName : SharedObject -> String
 sharedName (LocalBuffer i) = "smem_n" ++ show i
-sharedName WarpSums = "smem"
-sharedName LeftStages = "smem_a"
-sharedName RightStages = "smem_b"
+sharedName WarpSums        = "smem"
+sharedName LeftStages      = "smem_a"
+sharedName RightStages     = "smem_b"
+sharedName MbarMma         = "mbar_mma"
+sharedName TmemSlot        = "tmem_slot"
 
 public export
 record PtxSharedAlloc where
   constructor Reserve
   object : SharedObject
-  bytes : Nat
+  bytes  : Nat
 
 declaredBytes : List PtxSharedAlloc -> Nat
-declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes sm86Limits.sharedAlignBytes) 0
+declaredBytes = foldl (\acc, a => acc + alignUpNat a.bytes 16) 0
 
 public export
-record PtxKernelHeader where
+record PtxKernelHeader (0 p : GpuProfileId) where
   constructor MkPtxKernelHeader
-  kernel      : GpuKernelSpec
-  params      : List PtxKernelParam
-  implicitOut : Maybe PtxImplicitOut
+  kernel            : GpuKernelSpec p
+  params            : List PtxKernelParam
+  implicitOut       : Maybe PtxImplicitOut
 
-||| Single checked launch plan from which `.reqntid`, shared memory
-||| declarations, remainder masking, vector alignment, and `PtxBindingPlan` all derive.
 public export
-record PtxLaunchPlan where
+record PtxLaunchPlan (0 p : GpuProfileId) where
   constructor MkPtxLaunchPlan
-  header             : PtxKernelHeader
-  sharedAllocs       : List PtxSharedAlloc
-  vectorAlignBytes   : Nat
-  remainderMode      : PtxRemainderMode
-  estRegsPerThread   : Nat
+  header           : PtxKernelHeader p
+  sharedAllocs     : List PtxSharedAlloc
+  vectorAlignBytes : Nat
+  remainderMode    : PtxRemainderMode
 
-||| Inspectable structured binding plan emitted alongside PTX text.
 public export
 record PtxBindingPlan where
   constructor MkPtxBindingPlan
-  entryName          : String
-  params             : List PtxParamBinding
-  blockDim           : (Nat, Nat, Nat)
-  gridRule           : (GridAxisRule, GridAxisRule, GridAxisRule)
-  staticSharedBytes  : Nat
-  vectorAlignBytes   : Nat
-  remainderMode      : PtxRemainderMode
-  maxRegsPerThread   : Nat
+  tier                    : PtxTier
+  entryName               : String
+  params                  : List PtxParamBinding
+  blockDim                : (Nat, Nat, Nat)
+  gridRule                : (GridAxisRule, GridAxisRule, GridAxisRule)
+  staticSharedBytes       : Nat
+  optInDynamicSharedBytes : Nat
+  optInDynamicSmem        : Bool
+  tmemCols                : Nat
+  vectorAlignBytes        : Nat
+  remainderMode           : PtxRemainderMode
+  maxRegsPerThread        : Nat
+  requiresNoFmad          : Bool
 
 public export
 Eq PtxBindingPlan where
-  a == b = a.entryName == b.entryName
-        && a.params == b.params
-        && a.blockDim == b.blockDim
-        && a.gridRule == b.gridRule
+  a == b = a.tier == b.tier && a.entryName == b.entryName && a.params == b.params
+        && a.blockDim == b.blockDim && a.gridRule == b.gridRule
         && a.staticSharedBytes == b.staticSharedBytes
-        && a.vectorAlignBytes == b.vectorAlignBytes
+        && a.optInDynamicSharedBytes == b.optInDynamicSharedBytes
+        && a.optInDynamicSmem == b.optInDynamicSmem
+        && a.tmemCols == b.tmemCols && a.vectorAlignBytes == b.vectorAlignBytes
         && a.remainderMode == b.remainderMode
         && a.maxRegsPerThread == b.maxRegsPerThread
+        && a.requiresNoFmad == b.requiresNoFmad
 
--- The chosen plan fixes reduction order and instruction family. Scalar
--- multiply and add carry .rn, even for source graphs permitting contraction.
--- Ampere consumes the exact stored halfwords and has unspecified rounding
--- and subnormal treatment during matrix accumulation.
 formatPtxArithmetic : PtxRemainderMode -> String
 formatPtxArithmetic (RemMmaCpAsyncZeroFill _ _) =
   "arith=(mma_inputs_exact,f32_accum,rounding_unspecified,subnormals_unspecified,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
+formatPtxArithmetic (RemTcGen05Tile _ _) =
+  "arith=(tcgen05_cta1_f16_exact,tmem_f32_accum,explicit_fma_contract,explicit_reduce_reassoc,no_sfu_approx)"
 formatPtxArithmetic mode =
   let order = case mode of
                 RemWarpLockstepMask => "warp_tree"
-                RemCtaWarpMask _ => "cta_tree"
-                _ => "strict_reduce_order"
+                RemCtaWarpMask _    => "cta_tree"
+                _                   => "strict_reduce_order"
   in "arith=(scalar_add_mul_rn,no_fma_contract," ++ order ++ ",no_sfu_approx) ptxas_req=--fmad=false"
 
 public export
@@ -474,13 +474,15 @@ formatPtxBindingPlan bp =
   let (bx, by, bz) = bp.blockDim
       (gx, gy, gz) = bp.gridRule
       hdrLine = "// @idris-ptx-binding entry=" ++ bp.entryName
-                ++ " arch=" ++ sm86Limits.archName
-                ++ " ptx=" ++ sm86Limits.ptxVersion
-                ++ " status=emitted"
-                ++ " dir=reqntid"
+                ++ " arch=" ++ targetCpuFlag (TgtPtx bp.tier)
+                ++ " ptx=" ++ ptxIsa bp.tier
+                ++ " status=emitted dir=reqntid"
                 ++ " block=" ++ show bx ++ "x" ++ show by ++ "x" ++ show bz
                 ++ " grid=(" ++ show gx ++ "," ++ show gy ++ "," ++ show gz ++ ")"
                 ++ " smem_static=" ++ show bp.staticSharedBytes ++ "B"
+                ++ " smem_dyn=" ++ show bp.optInDynamicSharedBytes ++ "B"
+                ++ " smem_opt_in=" ++ (if bp.optInDynamicSmem then "true" else "false")
+                ++ " tmem_cols=" ++ show bp.tmemCols
                 ++ " vec_align=" ++ show bp.vectorAlignBytes ++ "B"
                 ++ " rem=" ++ show bp.remainderMode
                 ++ " reg_cap=" ++ show bp.maxRegsPerThread
@@ -527,24 +529,40 @@ allocS : PtxRegClass -> PtxState -> (String, PtxState)
 allocS c st = let (r, b1) = allocReg c st.regs in (r, { regs := b1 } st)
 
 public export
-rP : PtxState -> (String, PtxState)
-rP = allocS RC_Pred
+allocN : (n : Nat) -> PtxRegClass -> PtxState -> (Vect n String, PtxState)
+allocN Z     _ st = ([], st)
+allocN (S k) c st = let (r, s1) = allocS c st; (rs, s2) = allocN k c s1 in (r :: rs, s2)
 
 public export
-r32 : PtxState -> (String, PtxState)
-r32 = allocS RC_S32
+vecBrace : Vect (S n) String -> String
+vecBrace xs = "{" ++ joinBy ", " (toList xs) ++ "}"
+
+public export rP   : PtxState -> (String, PtxState); rP   = allocS RC_Pred
+public export r32  : PtxState -> (String, PtxState); r32  = allocS RC_S32
+public export r64  : PtxState -> (String, PtxState); r64  = allocS RC_S64
+public export rF32 : PtxState -> (String, PtxState); rF32 = allocS RC_F32
+public export rB32 : PtxState -> (String, PtxState); rB32 = allocS RC_B32
+public export rB16 : PtxState -> (String, PtxState); rB16 = allocS RC_B16
 
 public export
-r64 : PtxState -> (String, PtxState)
-r64 = allocS RC_S64
+hex32 : Bits32 -> String
+hex32 w = "0x" ++ hexPad 8 (cast w)
 
 public export
-rF32 : PtxState -> (String, PtxState)
-rF32 = allocS RC_F32
+hex64 : Bits64 -> String
+hex64 w = "0x" ++ hexPad 16 (cast w)
 
 public export
-rB32 : PtxState -> (String, PtxState)
-rB32 = allocS RC_B32
+hex8 : Bits8 -> String
+hex8 b = "0x" ++ hexPad 2 (cast b)
+
+public export
+lop3 : String -> String -> String -> String -> Bits8 -> PtxState -> PtxState
+lop3 d a b c imm = insn ("lop3.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ c ++ ", " ++ hex8 imm ++ ";")
+
+public export
+prmt : String -> String -> String -> String -> PtxState -> PtxState
+prmt d a b sel = insn ("prmt.b32 " ++ d ++ ", " ++ a ++ ", " ++ b ++ ", " ++ sel ++ ";")
 
 public export
 bindP : UOpId -> String -> PtxState -> PtxState
@@ -579,15 +597,11 @@ mov ty dst src = op2 ("mov" ++ ty) dst src
 
 public export
 cvt64 : String -> PtxState -> (String, PtxState)
-cvt64 s32 st =
-  let (r, st1) = r64 st
-  in (r, op2 "cvt.s64.s32" r s32 st1)
+cvt64 s32 st = let (r, st1) = r64 st in (r, op2 "cvt.s64.s32" r s32 st1)
 
 public export
 cvtU64 : String -> PtxState -> (String, PtxState)
-cvtU64 u32 st =
-  let (r, st1) = r64 st
-  in (r, op2 "cvt.u64.u32" r u32 st1)
+cvtU64 u32 st = let (r, st1) = r64 st in (r, op2 "cvt.u64.u32" r u32 st1)
 
 public export
 brUnless : String -> String -> String -> String -> PtxState -> PtxState
@@ -605,8 +619,6 @@ emitOffAddr32 base idx32 sh st0 =
 
 -- 5. Sub-Word / FP16 / BF16 Canonicalization and Checked Copy Helpers
 
-||| Re-establish the canonical register invariant for `PSInt w s`:
-||| `W8`/`W16` signed are sign-extended to 32 bits; unsigned are zero-extended.
 public export
 canonIntP : Width -> Signedness -> String -> PtxState -> PtxState
 canonIntP W8  Signed   r = op2 "cvt.s32.s8"  r r
@@ -615,8 +627,6 @@ canonIntP W16 Signed   r = op2 "cvt.s32.s16" r r
 canonIntP W16 Unsigned r = op2 "cvt.u32.u16" r r
 canonIntP _   _        _ = id
 
-||| Re-establish the canonical register invariant for `PSFloat ft`:
-||| `PF16`/`PBF16` values held in `RC_F32` are rounded back to exact f16/bf16.
 public export
 canonFloatP : PtxFloatTy -> String -> PtxState -> PtxState
 canonFloatP PF16 r st0 =
@@ -627,29 +637,17 @@ canonFloatP PBF16 r st0 =
   in op2 "cvt.f32.bf16" r h (op2 "cvt.rn.bf16.f32" h r s1)
 canonFloatP _ _ st0 = st0
 
-||| Ensure low `widthBits w` bits of a sub-32-bit value are zero-extended in a
-||| 32-bit register (no-op for unsigned values or `W32`/`W64`).
 public export
 maskSubWordP : Width -> Signedness -> String -> PtxState -> (String, PtxState)
-maskSubWordP W8 Signed r st0 =
-  let (t, s1) = r32 st0
-  in (t, op3 "and.b32" t r "0xff" s1)
-maskSubWordP W16 Signed r st0 =
-  let (t, s1) = r32 st0
-  in (t, op3 "and.b32" t r "0xffff" s1)
-maskSubWordP _ _ r st0 = (r, st0)
+maskSubWordP W8  Signed r st0 = let (t, s1) = r32 st0 in (t, op3 "and.b32" t r "0xff" s1)
+maskSubWordP W16 Signed r st0 = let (t, s1) = r32 st0 in (t, op3 "and.b32" t r "0xffff" s1)
+maskSubWordP _   _      r st0 = (r, st0)
 
-||| Ensure low `widthBits w` bits of a sub-32-bit value are sign-extended in a
-||| 32-bit register (no-op for signed values or `W32`/`W64`).
 public export
 signExtSubWordP : Width -> Signedness -> String -> PtxState -> (String, PtxState)
-signExtSubWordP W8 Unsigned r st0 =
-  let (t, s1) = r32 st0
-  in (t, op2 "cvt.s32.s8" t r s1)
-signExtSubWordP W16 Unsigned r st0 =
-  let (t, s1) = r32 st0
-  in (t, op2 "cvt.s32.s16" t r s1)
-signExtSubWordP _ _ r st0 = (r, st0)
+signExtSubWordP W8  Unsigned r st0 = let (t, s1) = r32 st0 in (t, op2 "cvt.s32.s8" t r s1)
+signExtSubWordP W16 Unsigned r st0 = let (t, s1) = r32 st0 in (t, op2 "cvt.s32.s16" t r s1)
+signExtSubWordP _   _        r st0 = (r, st0)
 
 public export
 emitCopyScalarP : PtxScalarTy -> String -> String -> PtxState -> PtxState
@@ -660,7 +658,7 @@ emitCopyParamP : PtxParamTy -> String -> String -> PtxState -> PtxState
 emitCopyParamP (PParamScalar sc) dst src = emitCopyScalarP sc dst src
 emitCopyParamP (PParamPtr _)     dst src = mov ".b64" dst src
 
--- 6. Memory Load/Store, Checked Indexed Addressing, Params, Shared, Combine, Warp Butterfly
+-- 6. Memory Load/Store, Zero-Cost View Addressing, Params, Shared, Combine, Warp Butterfly
 
 public export
 emitLoadIntoScalarP : PtxScalarTy -> String -> String -> String -> PtxState -> PtxState
@@ -701,8 +699,6 @@ emitStoreScalarP sc addr val shared st0 =
          in op2 ("st" ++ sp ++ ".b16") mem t (op2 "cvt.rn.bf16.f32" t val st1)
        _ => op2 ("st" ++ sp ++ ptxScalarMemTy sc) mem val st0
 
-||| Convert an integer SSA operand to a 64-bit index register, honoring its
-||| exact width and signedness. Rejects non-integer or unbound indices.
 public export
 toIdx64P : IndexedGraph -> UOpId -> PtxState -> Either String (String, PtxState)
 toIdx64P ig uid st0 = do
@@ -719,50 +715,66 @@ scaleAndAddAddrP : String -> String -> PtxScalarTy -> PtxState -> (String, PtxSt
 scaleAndAddAddrP baseReg idx64 sc st0 =
   let (addr, st1) = r64 st0
       sh = ptxScalarShift sc
-  in if sh == 0 then
-       (addr, op3 "add.u64" addr baseReg idx64 st1)
-     else
-       let (off, st2) = r64 st1
-       in (addr, op3 "add.u64" addr baseReg off (op3 "shl.b64" off idx64 (show sh) st2))
+  in if sh == 0 then (addr, op3 "add.u64" addr baseReg idx64 st1)
+     else let (off, st2) = r64 st1
+          in (addr, op3 "add.u64" addr baseReg off (op3 "shl.b64" off idx64 (show sh) st2))
 
-||| Unified element address computation for `OpArrayIndex`, `OpLoad`, and
-||| `OpStore`. Linearizes `OpArrayView` offsets and strides, rejects unstrided
-||| multi-dimensional accesses, and converts index operands to 64-bit safely.
+||| Unified zero-cost element address computation for `OpArrayIndex`, `OpLoad`,
+||| and `OpStore`. Folds constant `0` origins and constant `0`/`1` strides so
+||| transposed `InstArrayView` achieves exact inner-loop PTX parity.
 public export
 emitIndexedAddrP : IndexedGraph -> UOpId -> List UOpId -> PtxScalarTy -> PtxState ->
                    Either String (String, Bool, PtxState)
 emitIndexedAddrP ig bufId ixIds elSc st0 = do
   Address base starts terms <- either (Left . show) Right (indexAddress (SM.lookup bufId ig.views) bufId ixIds)
-  off :: origins <- pure starts
-    | [] => do
-      baseReg <- lookupRegP st0 base
-      pure (baseReg, SS.contains base st0.sharedBufs, st0)
-  (value, s1) <- toIdx64P ig off st0
-  (idx, s2) <- if null origins && null terms then Right (value, s1) else do
-    let (acc, x) = r64 s1
-    y <- foldlM (accumOrigin acc) (mov ".b64" acc value x) origins
-    z <- accumTerms acc terms y
-    pure (acc, z)
-  baseReg <- lookupRegP s2 base
-  let (addr, s3) = scaleAndAddAddrP baseReg idx elSc s2
-  pure (addr, SS.contains base s2.sharedBufs, s3)
+  let nzStarts = filter (\u => constI64InMap ig.nodeMap u /= Just 0) starts
+      nzTerms  = filter (\(_, str) => constI64InMap ig.nodeMap str /= Just 0) terms
+  (mIdx, s1) <- evalLinear nzStarts nzTerms st0
+  baseReg <- lookupRegP s1 base
+  case mIdx of
+    Nothing  => pure (baseReg, SS.contains base s1.sharedBufs, s1)
+    Just idx =>
+      let (addr, s2) = scaleAndAddAddrP baseReg idx elSc s1
+      in pure (addr, SS.contains base s1.sharedBufs, s2)
   where
-    accumOrigin : String -> PtxState -> UOpId -> Either String PtxState
-    accumOrigin acc st origin = do
-      (u, s) <- toIdx64P ig origin st
-      pure (op3 "add.s64" acc acc u s)
+    emitTerm : (UOpId, UOpId) -> PtxState -> Either String (String, PtxState)
+    emitTerm (ix, str) st = do
+      (ix64, s1) <- toIdx64P ig ix st
+      case constI64InMap ig.nodeMap str of
+        Just 1 => Right (ix64, s1)
+        _ => do
+          (str64, s2) <- toIdx64P ig str s1
+          let (pr, s3) = r64 s2
+          Right (pr, op3 "mul.lo.s64" pr ix64 str64 s3)
 
-    accumTerms : String -> List (UOpId, UOpId) -> PtxState -> Either String PtxState
-    accumTerms _ [] st = Right st
-    accumTerms accR ((ix, str) :: rest) st = do
-      (ix64,  s1) <- toIdx64P ig ix st
-      (str64, s2) <- toIdx64P ig str s1
-      let (pr, s3) = r64 s2
-          s4 = op3 "add.s64" accR accR pr (op3 "mul.lo.s64" pr ix64 str64 s3)
-      accumTerms accR rest s4
+    addOrigin : String -> PtxState -> UOpId -> Either String PtxState
+    addOrigin acc st u = do
+      (v, s1) <- toIdx64P ig u st
+      Right (op3 "add.s64" acc acc v s1)
+
+    addTerm : String -> PtxState -> (UOpId, UOpId) -> Either String PtxState
+    addTerm acc st pair = do
+      (t, s1) <- emitTerm pair st
+      Right (op3 "add.s64" acc acc t s1)
+
+    evalLinear : List UOpId -> List (UOpId, UOpId) -> PtxState -> Either String (Maybe String, PtxState)
+    evalLinear [] [] st = Right (Nothing, st)
+    evalLinear [u] [] st = map (\(r, s) => (Just r, s)) (toIdx64P ig u st)
+    evalLinear [] [t] st = map (\(r, s) => (Just r, s)) (emitTerm t st)
+    evalLinear (u :: us) ts st = do
+      (firstR, s1) <- toIdx64P ig u st
+      let (acc, s2) = r64 s1
+      s3 <- foldlM (addOrigin acc) (mov ".b64" acc firstR s2) us
+      s4 <- foldlM (addTerm acc) s3 ts
+      Right (Just acc, s4)
+    evalLinear [] (t :: ts) st = do
+      (firstR, s1) <- emitTerm t st
+      let (acc, s2) = r64 s1
+      s3 <- foldlM (addTerm acc) (mov ".b64" acc firstR s2) ts
+      Right (Just acc, s3)
 
 public export
-loadValidatedParamsP : PtxKernelHeader -> PtxState -> Either String PtxState
+loadValidatedParamsP : PtxKernelHeader p -> PtxState -> Either String PtxState
 loadValidatedParamsP hdr st0 = do
   rr <- maybe (Left "missing root region in PTX") Right (findRgnM (indexKernel hdr.kernel) hdr.kernel.body.root)
   st1 <- loadList rr.args hdr.params st0
@@ -835,13 +847,6 @@ emitCombineScalarP ac (PSInt w s) dst a b st =
        AcOr  => Right (op3 ("or"  ++ bsfx) dst a b st)
        AcXor => Right (op3 ("xor" ++ bsfx) dst a b st)
 
-||| Complete 32-lane warp butterfly reduction (`offsets = 16, 8, 4, 2, 1`) over
-||| every closed `PtxScalarTy` without wildcards:
-||| - `PSInt W64 _`, `PSFloat PF64`: `mov.b64` split + dual `shfl.sync.bfly.b32` + `mov.b64` reassembly.
-||| - `PSFloat PF16`, `PSFloat PBF16`: canonical `.f32` shuffle + `canonFloatP` rounding combine.
-||| - `PSFloat PF32`, `PSInt W32/W16/W8 _`: `.b32` shuffle + typed combine.
-||| - `PSBool`: `selp.u32` + `shfl.sync.bfly.b32` + `setp.ne.u32`.
-||| Refuses unsupported `(ac, sc)` pairs with `Left` before emitting any instruction.
 public export
 emitWarpButterflyP : AcOp -> PtxScalarTy -> String -> PtxState -> Either String PtxState
 emitWarpButterflyP ac sc acc st0 =
@@ -873,105 +878,66 @@ emitWarpButterflyP ac sc acc st0 =
                       let (bs, s2) = rB32 st1; (bp, s3) = rB32 s2
                           s4 = insn ("selp.u32 " ++ bs ++ ", 1, 0, " ++ acc ++ ";") s3
                       in op3 "setp.ne.u32" peer bp "0" (shfl bp bs os s4)
-                    PSInt W64 _      => shfl64 peer os st1
-                    PSFloat PF64     => shfl64 peer os st1
-                    PSInt W32 _      => shfl32 peer os st1
-                    PSInt W16 _      => shfl32 peer os st1
-                    PSInt W8  _      => shfl32 peer os st1
-                    PSFloat PF32     => shfl32 peer os st1
-                    PSFloat PF16     => shfl32 peer os st1
-                    PSFloat PBF16    => shfl32 peer os st1
+                    PSInt W64 _   => shfl64 peer os st1
+                    PSFloat PF64  => shfl64 peer os st1
+                    PSInt W32 _   => shfl32 peer os st1
+                    PSInt W16 _   => shfl32 peer os st1
+                    PSInt W8  _   => shfl32 peer os st1
+                    PSFloat PF32  => shfl32 peer os st1
+                    PSFloat PF16  => shfl32 peer os st1
+                    PSFloat PBF16 => shfl32 peer os st1
       in emitCombineScalarP ac sc acc acc peer sPeer
 
     go : List Nat -> PtxState -> Either String PtxState
     go []          st = Right st
     go (o :: rest) st = step o st >>= go rest
 
--- 7. Checked `sm_86` Launch Plan Validation, Post-Emit Audit, & Binding Plan Construction
-
-isPowerOfTwoAlign : Nat -> Bool
-isPowerOfTwoAlign 1  = True
-isPowerOfTwoAlign 2  = True
-isPowerOfTwoAlign 4  = True
-isPowerOfTwoAlign 8  = True
-isPowerOfTwoAlign 16 = True
-isPowerOfTwoAlign _  = False
-
-validatePtxLaunchPlan : PtxLaunchPlan -> Either String Nat
-validatePtxLaunchPlan plan = do
-  let hdr = plan.header
-      (gx, gy, gz) = launchGridRules hdr.kernel.launch
-      (bx, by, bz) = launchBlockDims hdr.kernel.launch
-      blockThreads = bx * by * bz
-      warpsPerBlk = natCeilDiv blockThreads sm86Limits.warpSize
-  req (hdr.kernel.profile == HwPtxSm86) "expected an sm_86 kernel"
-  checkGridAxis DimX gx bx
-  checkGridAxis DimY gy by
-  checkGridAxis DimZ gz bz
-  req (isPowerOfTwoAlign plan.vectorAlignBytes)
-      ("PTX invalid vector alignment " ++ show plan.vectorAlignBytes ++ "B for kernel '" ++ hdr.kernel.name ++ "'")
-  req (all (\a => a.bytes > 0) plan.sharedAllocs) "empty PTX shared declaration"
-  let cap = min sm86Limits.maxRegsPerThread
-                (natDiv sm86Limits.regsPerSm (warpsPerBlk * sm86Limits.warpSize))
-  req (plan.estRegsPerThread <= cap)
-      ("PTX kernel '" ++ hdr.kernel.name ++ "' register estimate " ++ show plan.estRegsPerThread
-       ++ " exceeds the sm_86 per-thread limit " ++ show cap ++ " for this block")
-  checkRemainder blockThreads (gx, gy, gz) (bx, by, bz)
-  pure cap
+-- Charge each shared declaration once. The plan owns allocation sizes;
+-- emission cannot silently choose a different budget or opt into a larger CTA.
+validatePtxLaunchPlan : {p : GpuProfileId} -> PtxLaunchPlan p -> Either String Nat
+validatePtxLaunchPlan {p} plan = do
+  let spec = plan.header.kernel
+      bill = spec.staticBill
+      lim = gpuLimits p
+      width = lim.group.subgroupWidth
+      bt = bill.blockX * bill.blockY * bill.blockZ
+      (gx,gy,gz) = launchGridRules spec.launch
+      slab = declaredBytes plan.sharedAllocs
+  let Just sm = lim.sm | Nothing => Left "PTX requires SM limits"
+  unless (bill.clusterBlocks == 1 && all (\a => a.bytes > 0) plan.sharedAllocs)
+     (Left "PTX requires single-CTA scheduling and nonempty scratch objects")
+  unless ((slab == bill.staticSharedBytes && bill.dynamicSharedBytes == 0)
+       || (slab == bill.dynamicSharedBytes && bill.staticSharedBytes == 0 && slab > 0))
+     (Left "PTX declarations disagree with the admitted shared layout")
+  checkGrid DimX gx bill.blockX
+  checkGrid DimY gy bill.blockY
+  checkGrid DimZ gz bill.blockZ
+  case plan.remainderMode of
+    RemTcGen05Tile n k =>
+      unless (bt == 128 && bill.blockX == bt && bill.tmemCols >= n && natMod k 16 == 0)
+         (Left "tcgen05 requires a 128-thread team and enough TMEM for its tile")
+    _ => unless (bill.tmemCols == 0) (Left "unexpected TMEM reservation")
+  let subWarps = natCeilDiv (natCeilDiv bt width) sm.subPartitions
+      chunk = sm.subPartitions * subWarps * width * sm.regGranularity
+  pure (min sm.maxRegsPerThread (natDiv sm.regsPerSm chunk * sm.regGranularity))
   where
-    req : Bool -> String -> Either String ()
-    req True  _   = Right ()
-    req False msg = Left msg
-
-    -- A whole warp covers one row, whereas a scalar launch covers one
-    -- element per lane. Validate the divisor against the chosen mask.
-    checkGridAxis : GridDim -> GridAxisRule -> Nat -> Either String ()
-    checkGridAxis ax (AxisConst n) width =
-      req (n >= 1 && n <= maxGroups HwPtxSm86 ax width)
-          ("PTX sm_86 static grid" ++ dimSuffix ax ++ " out of bounds: " ++ show n)
-    checkGridAxis ax (AxisParamDiv sl d _) width = do
+    checkGrid : GridDim -> GridAxisRule -> Nat -> Either String ()
+    checkGrid ax (AxisConst n) width =
+      unless (n >= 1 && n <= maxGroups p ax width) (Left ("PTX grid outside bounds " ++ dimSuffix ax))
+    checkGrid ax (AxisParamDiv sl d _) width = do
       let matches = case plan.remainderMode of
-            RemExtentBounds => d == width
-            RemWarpLockstepMask => ax == DimX && d * sm86Limits.warpSize == width
-            _ => False
-      req (d >= 1 && matches)
-          ("PTX sm_86 parametric grid" ++ dimSuffix ax ++ " divisor does not match fixed block and mask")
-      case listNth sl plan.header.params of
-        Just p => case p.ty of
-          PParamScalar (PSInt _ _) => Right ()
-          _ => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " is not an integer scalar")
-        Nothing => Left ("PTX grid" ++ dimSuffix ax ++ " param slot " ++ show sl ++ " out of bounds")
+            RemExtentBounds     => d == width
+            RemWarpLockstepMask => ax == DimX && d * (gpuLimits p).group.subgroupWidth == width
+            _                   => False
+      unless (d >= 1 && matches) (Left "PTX dynamic grid divisor mismatch")
+      let Just par = listNth sl plan.header.params | Nothing => Left "missing PTX grid parameter"
+      let PParamScalar (PSInt _ _) = par.ty | _ => Left "non-integer PTX grid parameter"
+      Right ()
 
-    checkRemainder : Nat -> (GridAxisRule, GridAxisRule, GridAxisRule) ->
-                     (Nat, Nat, Nat) -> Either String ()
-    checkRemainder bt (gx, gy, gz) (_, by, bz) =
-      case plan.remainderMode of
-        RemNone =>
-          req (bt == 1)
-              ("PTX RemNone requires 1x1x1 block, got " ++ show bt ++ " threads")
-        RemExtentBounds => Right ()
-        RemWarpLockstepMask =>
-          req (gy == AxisConst 1 && gz == AxisConst 1
-               && by == 1 && bz == 1
-               && natMod bt sm86Limits.warpSize == 0)
-              ("PTX RemWarpLockstepMask requires 1D warp-aligned .reqntid block, got " ++ show bt)
-        RemCtaWarpMask nw =>
-          req (by == 1 && bz == 1
-               && nw >= 2 && nw <= 32
-               && nw * sm86Limits.warpSize == bt
-               && gx == AxisConst 1)
-              ("PTX RemCtaWarpMask(" ++ show nw ++ ") inconsistent with block/grid launch")
-        RemMmaCpAsyncZeroFill tn tk =>
-          req (natMod bt sm86Limits.warpSize == 0
-               && plan.vectorAlignBytes == 16
-               && tn > 0 && tk > 0
-               && natMod tn 8 == 0 && natMod tk 8 == 0)
-              ("PTX RemMmaCpAsyncZeroFill inconsistent with .reqntid / 16B alignment / tile dims")
-
-buildPtxBindingPlan : (plan : PtxLaunchPlan) ->
-                      (0 same : declaredBytes plan.sharedAllocs = plan.header.kernel.sharedMemBytes) -> Nat -> PtxBindingPlan
-buildPtxBindingPlan plan _ regCap =
+buildPtxBindingPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> Nat -> PtxBindingPlan
+buildPtxBindingPlan tier plan regCap =
   let hdr          = plan.header
+      bill         = hdr.kernel.staticBill
       baseBindings = map mkOne hdr.params
       allBindings  = case hdr.implicitOut of
                        Nothing => baseBindings
@@ -979,15 +945,11 @@ buildPtxBindingPlan plan _ regCap =
                          baseBindings ++
                            [ MkPtxParamBinding (length baseBindings) "out_result" RoleImplicitOut
                                ".u64" imp.retTy (ptxScalarBytes imp.retTy) (ptxScalarBytes imp.retTy) ]
-  in MkPtxBindingPlan
-       hdr.kernel.name
-       allBindings
-       (launchBlockDims hdr.kernel.launch)
-       (launchGridRules hdr.kernel.launch)
-       hdr.kernel.sharedMemBytes
-       plan.vectorAlignBytes
-       plan.remainderMode
-       regCap
+  in MkPtxBindingPlan tier hdr.kernel.name allBindings
+       (launchBlockDims hdr.kernel.launch) (launchGridRules hdr.kernel.launch)
+       bill.staticSharedBytes bill.dynamicSharedBytes (bill.dynamicSharedBytes > 0)
+       bill.tmemCols plan.vectorAlignBytes plan.remainderMode regCap
+       (remModeRequiresNoFmad plan.remainderMode)
   where
     mkOne : PtxKernelParam -> PtxParamBinding
     mkOne kp =
@@ -999,27 +961,26 @@ buildPtxBindingPlan plan _ regCap =
           let role  = if kp.access == ParamReadWrite then RoleOutputBuffer else RoleInputBuffer
               align = case (plan.remainderMode, role) of
                         (RemMmaCpAsyncZeroFill _ _, RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
+                        (RemTcGen05Tile _ _,        RoleInputBuffer) => max plan.vectorAlignBytes (ptxScalarBytes elSc)
                         _ => ptxScalarBytes elSc
           in MkPtxParamBinding kp.slot kp.name role ".u64" elSc (ptxScalarBytes elSc) align
 
-renderKernel : PtxLaunchPlan -> PtxState -> String
+renderKernel : PtxLaunchPlan p -> PtxState -> String
 renderKernel plan st =
   let hdr = plan.header
       (bx, by, bz) = launchBlockDims hdr.kernel.launch
       reserve : PtxSharedAlloc -> String
-      reserve a = "  .shared .align " ++ show sm86Limits.sharedAlignBytes ++ " .b8 "
-                  ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
-  in
-  let ps0    = map (\p => "  .param " ++ ptxParamMemTy p.ty ++ " " ++ p.name) hdr.params
-      ps     = case hdr.implicitOut of
-                 Just _  => ps0 ++ ["  .param .u64 out_result"]
-                 Nothing => ps0
-      pStr   = fmtParams ps
-  in ".visible .entry " ++ hdr.kernel.name ++ "(\n" ++ pStr ++ ")\n"
+      reserve a = "  .shared .align 16 .b8 " ++ sharedName a.object ++ "[" ++ show a.bytes ++ "];\n"
+      slabs = if hdr.kernel.staticBill.dynamicSharedBytes > 0 then "" else fastConcat (map reserve plan.sharedAllocs)
+      ps0  = map (\p => "  .param " ++ ptxParamMemTy p.ty ++ " " ++ p.name) hdr.params
+      ps   = case hdr.implicitOut of
+               Just _  => ps0 ++ ["  .param .u64 out_result"]
+               Nothing => ps0
+  in ".visible .entry " ++ hdr.kernel.name ++ "(\n" ++ fmtParams ps ++ ")\n"
      ++ ".reqntid " ++ show bx ++ ", " ++ show by ++ ", " ++ show bz ++ "\n"
      ++ "{\n"
      ++ regBankDecls st.regs
-     ++ fastConcat (map reserve plan.sharedAllocs)
+     ++ slabs
      ++ fastConcat (reverse st.bodyRev)
      ++ "}\n"
   where
@@ -1028,14 +989,9 @@ renderKernel plan st =
     fmtParams [p]       = p ++ "\n"
     fmtParams (p :: ps) = p ++ ",\n" ++ fmtParams ps
 
-||| Discharge the launch's storage obligation against the exact typed
-||| declarations that will be rendered, before publishing either result.
 export
-wrapPtxLaunchPlan : PtxLaunchPlan -> PtxState -> Either String (String, PtxBindingPlan)
-wrapPtxLaunchPlan plan st = do
+wrapPtxLaunchPlan : (tier : PtxTier) -> PtxLaunchPlan (ptxProfile tier) -> PtxState ->
+                    Either String (String, PtxBindingPlan)
+wrapPtxLaunchPlan tier plan st = do
   cap <- validatePtxLaunchPlan plan
-  let Yes same = decNat (declaredBytes plan.sharedAllocs) plan.header.kernel.sharedMemBytes
-    | No _ => Left "PTX shared declarations do not cover the selected scratch layout"
-  when (any (isInfixOf ".local") st.bodyRev) $
-    Left ("PTX kernel '" ++ plan.header.kernel.name ++ "' emitted forbidden .local spill declaration")
-  pure (renderKernel plan st, buildPtxBindingPlan plan same cap)
+  pure (renderKernel plan st, buildPtxBindingPlan tier plan cap)

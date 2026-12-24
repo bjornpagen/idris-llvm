@@ -178,7 +178,7 @@ cafBodyOk table fg =
               (isBlockOp nd.op && nd.op /= OpMemoDelay
                 && not (table && buildsTable nd)) ||
               nd.op == OpLoad || nd.op == OpStore || nd.op == OpExchange ||
-              nd.op == OpBarrier || nd.op == OpShuffle) fg.nodes
+              nd.op == OpSync || nd.op == OpShuffle) fg.nodes
       work = any (\r => r.kind == RgnLoop) fg.regions ||
              any (\nd => isCallNode nd || nd.op == OpExtCall) fg.nodes
   in not bad && work

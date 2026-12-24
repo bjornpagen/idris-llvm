@@ -5,7 +5,7 @@
 // reductions, blocked-64 weight packing, sparse top-64 gather-dot, and rotated
 // 14-step > 48 MiB SLC cold-DRAM sustained benchmarks.
 //
-// Compiles every emitted `.metal` shader live with MTLLanguageVersion3_2 +
+// Compiles every runtime manifest shader live with MTLLanguageVersion3_2 +
 // MTLMathModeSafe, verifies outputs against an independent CPU FP64/FP32 oracle,
 // records strictly separated monotonic wall elapsed (`steady_clock`) and hardware
 // GPU timestamps (`GPUEndTime - GPUStartTime`) with exact run completion counts,
@@ -73,7 +73,6 @@ enum class KernelKind : uint8_t {
   RowSumI64,
   RowSumBF16,
   VocabOnline,
-  EmitOnly,
   PackBlk64,
   DenseBlk64,
   DenseBf16ViaF16,
@@ -106,8 +105,7 @@ enum class RunStatus : uint8_t {
   Fail,
   CompileFail,
   RuntimeFail,
-  EmitOnlyOk,
-  EmitOnlyFail,
+  Empty,
 };
 
 template <class... Ts>
@@ -178,7 +176,6 @@ constexpr KernelKindInfo kindInfo(KernelKind k) {
     case KernelKind::RowSumI64:             return {"row_sum_i64", false, 3u};
     case KernelKind::RowSumBF16:            return {"row_sum_bf16", false, 3u};
     case KernelKind::VocabOnline:           return {"vocab_online", false, 5u};
-    case KernelKind::EmitOnly:              return {"emit_only", false, 0u};
     case KernelKind::PackBlk64:             return {"pack_blk64", false, 1u};
     case KernelKind::DenseBlk64:            return {"dense_blk64", true, 2u};
     case KernelKind::DenseBf16ViaF16:       return {"dense_bf16_via_f16", true, 2u};
@@ -209,7 +206,6 @@ constexpr KernelKind kAllKernelKinds[] = {
   KernelKind::RowSumI64,
   KernelKind::RowSumBF16,
   KernelKind::VocabOnline,
-  KernelKind::EmitOnly,
   KernelKind::PackBlk64,
   KernelKind::DenseBlk64,
   KernelKind::DenseBf16ViaF16,
@@ -264,8 +260,7 @@ constexpr const char *statusName(RunStatus st) {
     case RunStatus::Fail:         return "FAIL";
     case RunStatus::CompileFail:  return "COMPILE_FAIL";
     case RunStatus::RuntimeFail:  return "RUNTIME_FAIL";
-    case RunStatus::EmitOnlyOk:   return "EMIT_ONLY";
-    case RunStatus::EmitOnlyFail: return "EMIT_ONLY_FAIL";
+    case RunStatus::Empty:       return "EMPTY";
   }
 }
 
@@ -554,7 +549,6 @@ ScalarBindings buildRuntimeScalars(const ManifestRow &row) {
     case KernelKind::GateUpGeGluFusedBT:
     case KernelKind::GateUpBadConst:
     case KernelKind::ScSparseTop64:
-    case KernelKind::EmitOnly:
       break;
   }
   return sb;
@@ -1063,6 +1057,7 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     std::exit(2);
   }
   std::vector<ManifestRow> rows;
+  std::set<std::string> names;
   std::string line;
   size_t lineNo = 0;
   bool headerSeen = false;
@@ -1073,14 +1068,9 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     auto fs = splitTabs(line);
     if (!headerSeen) {
       headerSeen = true;
-      if (fs.size() >= 2 && fs[0] == "name" && fs[1] == "kind") {
-        if (fs.size() != 24u) {
-          std::cerr << "runner: fatal: manifest header line " << lineNo
-                    << " expected 24 columns, got " << fs.size() << "\n";
-          std::exit(2);
-        }
-        continue;
-      }
+      if (fs.size() == 24u && fs[0] == "name" && fs[1] == "kind") continue;
+      std::cerr << "runner: fatal: invalid manifest header\n";
+      std::exit(2);
     }
     if (fs.size() != 24u) {
       std::cerr << "runner: fatal: manifest line " << lineNo << " expected 24 columns, got "
@@ -1120,8 +1110,9 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
         parseU64(fs[17], r.sharedBytes) && parseU64(fs[18], mmaFlag) && parseU64(fs[19], warpFlag) &&
         parseU64(fs[20], r.tileM) && parseU64(fs[21], r.tileN) && parseU64(fs[22], r.tileK);
     const uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-    if (!ok || r.M > kMaxI64 || r.N > kMaxI64 || r.K > kMaxI64) {
-      std::cerr << "runner: fatal: manifest line " << lineNo << " invalid integer column\n";
+    if (!ok || r.M > kMaxI64 || r.N > kMaxI64 || r.K > kMaxI64 || mmaFlag > 1 || warpFlag > 1 ||
+        r.name.empty() || !names.insert(r.name).second || fs[23] != r.name + ".metal") {
+      std::cerr << "runner: fatal: invalid or duplicate manifest row " << lineNo << "\n";
       std::exit(2);
     }
     r.usesMma = (mmaFlag != 0);
@@ -1129,16 +1120,16 @@ std::vector<ManifestRow> parseManifest(const std::filesystem::path &manifestPath
     r.metalFile = std::string(fs[23]);
     rows.push_back(std::move(r));
   }
+  if (ifs.bad() || rows.empty()) {
+    std::cerr << "runner: fatal: empty or unreadable manifest\n";
+    std::exit(2);
+  }
   return rows;
 }
 
 std::filesystem::path resolveMetalPath(const std::filesystem::path &manifestDir,
                                        const std::string &metalFile) {
-  std::filesystem::path p(metalFile);
-  if (p.is_absolute()) return p;
-  std::filesystem::path rel = manifestDir / p;
-  if (std::filesystem::exists(rel)) return rel;
-  return p;
+  return manifestDir / metalFile;
 }
 
 // ---------------------------------------------------------------------------
@@ -2934,8 +2925,6 @@ void computeThroughput(KernelResult &res) {
       flops = 2.0 * M * N * K;
       bytes = (M * K) * 8.0 + (M * K * N) * inB + (M * N) * outB;
       break;
-    case KernelKind::EmitOnly:
-      return;
   }
   res.tflops = flops / (wallMs * 1e9);
   res.gbps = bytes / (wallMs * 1e6);
@@ -2982,91 +2971,6 @@ std::string appendMetaNote(const std::string &baseNote, const std::string &metaN
   return baseNote + ";" + metaNote;
 }
 
-KernelResult inspectEmitOnly(const ManifestRow &row, const std::string &label,
-                             const PacingConfig &pacing,
-                             const std::filesystem::path &metalPath) {
-  KernelResult res = makeBaseResult(row, label, pacing);
-
-  const PhysMemSample pm = samplePhysFootprint();
-  res.physFootprintMiB = pm.curMiB;
-  res.peakPhysMiB = pm.curMiB;
-
-  std::ifstream ifs(metalPath);
-  if (!ifs) {
-    res.status = RunStatus::EmitOnlyFail;
-    res.note = "missing:" + metalPath.string();
-    return res;
-  }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  const std::string src = ss.str();
-  const size_t lines = static_cast<size_t>(std::count(src.begin(), src.end(), '\n'));
-  const bool hasKernel = src.find("kernel void") != std::string::npos;
-
-  std::vector<std::string> tags;
-  tags.push_back("bytes=" + std::to_string(src.size()));
-  tags.push_back("lines=" + std::to_string(lines));
-  tags.push_back(extractShaderMetaNote(src));
-  if (src.find("mpp::tensor_ops") != std::string::npos || src.find("matmul2d") != std::string::npos) {
-    tags.push_back("metal4_coop_tensor");
-  }
-  if (src.find("simdgroup_bfloat8x8") != std::string::npos) {
-    tags.push_back("simdgroup_bfloat8x8");
-  } else if (src.find("bfloat") != std::string::npos) {
-    tags.push_back("bfloat");
-  }
-  if (src.find("@idris-metal-residency-set") != std::string::npos) {
-    tags.push_back("residency_set");
-  }
-  if (src.find("metal-m6") != std::string::npos) {
-    tags.push_back("metal-m6");
-  }
-
-  std::ostringstream note;
-  for (size_t i = 0; i < tags.size(); ++i) {
-    if (i > 0) note << ",";
-    note << tags[i];
-  }
-  res.status = (hasKernel && !src.empty()) ? RunStatus::EmitOnlyOk : RunStatus::EmitOnlyFail;
-  res.note = hasKernel ? note.str() : ("no_kernel_void;" + note.str());
-  return res;
-}
-
-std::string sanitizeKernelNameLocal(const std::string &raw) {
-  if (raw.empty()) return "idris_kernel";
-  std::string out;
-  out.reserve(raw.size() + 2);
-  for (unsigned char c : raw) {
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '_';
-    out.push_back(ok ? static_cast<char>(c) : '_');
-  }
-  if (out[0] >= '0' && out[0] <= '9') return "k_" + out;
-  return out;
-}
-
-id<MTLFunction> findKernelFunction(id<MTLLibrary> lib, const std::string &name) {
-  NSString *exact = [NSString stringWithUTF8String:name.c_str()];
-  id<MTLFunction> fn = [lib newFunctionWithName:exact];
-  if (fn) return fn;
-
-  const std::string san = sanitizeKernelNameLocal(name);
-  fn = [lib newFunctionWithName:[NSString stringWithUTF8String:san.c_str()]];
-  if (fn) return fn;
-
-  NSArray<NSString *> *names = [lib functionNames];
-  if (names.count == 1u) {
-    return [lib newFunctionWithName:names[0]];
-  }
-  for (NSString *cand in names) {
-    id<MTLFunction> f = [lib newFunctionWithName:cand];
-    if (f && f.functionType == MTLFunctionTypeKernel) {
-      return f;
-    }
-  }
-  return nil;
-}
-
 struct CompiledShader {
   id<MTLComputePipelineState> pso = nil;
   double compileMs = 0.0;
@@ -3109,7 +3013,7 @@ CompiledShader compileMetalShader(id<MTLDevice> dev,
                                              length:src.size()
                                            encoding:NSUTF8StringEncoding];
   id<MTLLibrary> lib = [dev newLibraryWithSource:nsSrc options:opts error:&compErr];
-  if (!lib) {
+  if (!lib || compErr) {
     cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     cs.errMsg = compErr ? [[compErr localizedDescription] UTF8String] : "unknown_compile_error";
     std::cerr << "[" << label << "] COMPILE_FAIL " << fnName << ": "
@@ -3117,8 +3021,8 @@ CompiledShader compileMetalShader(id<MTLDevice> dev,
     return cs;
   }
 
-  id<MTLFunction> fn = findKernelFunction(lib, fnName);
-  if (!fn) {
+  id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fnName.c_str()]];
+  if (!fn || fn.functionType != MTLFunctionTypeKernel) {
     cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     cs.errMsg = "kernel_function_not_found:" + fnName;
     return cs;
@@ -3132,7 +3036,7 @@ CompiledShader compileMetalShader(id<MTLDevice> dev,
                                     reflection:&refl
                                          error:&psoErr];
   cs.compileMs = std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
-  if (!pso) {
+  if (!pso || psoErr) {
     cs.errMsg = psoErr ? [[psoErr localizedDescription] UTF8String] : "unknown_pso_error";
     std::cerr << "[" << label << "] COMPILE_FAIL(PSO) " << fnName << ": "
               << sanitizeOneLine(cs.errMsg, 240) << "\n";
@@ -3173,18 +3077,17 @@ struct Stage2PipelineCache {
                                      const std::string &label) {
     if (attempted) return compiled;
     attempted = true;
-    std::filesystem::path s2Path = manifestDir / "vocab_fused_s2_merge_f32.metal";
-    std::string fnName = "vocab_fused_s2_merge_f32";
-    if (s2RowOrNull != nullptr) {
-      s2Path = resolveMetalPath(manifestDir, s2RowOrNull->metalFile);
-      fnName = s2RowOrNull->name;
-      launchRules = s2RowOrNull->launchRules;
-      blockX = s2RowOrNull->blockX;
-      blockY = s2RowOrNull->blockY;
-      blockZ = s2RowOrNull->blockZ;
+    if (!s2RowOrNull) {
+      compiled.errMsg = "missing_stage2_contract";
+      return compiled;
     }
+    const auto &s2 = *s2RowOrNull;
+    launchRules = s2.launchRules;
+    blockX = s2.blockX;
+    blockY = s2.blockY;
+    blockZ = s2.blockZ;
     compiled = compileMetalShader(
-        dev, s2Path, fnName, kindInfo(KernelKind::VocabFusedS2).expectedMaxSlot, label);
+        dev, manifestDir / s2.metalFile, s2.name, kindInfo(s2.kind).expectedMaxSlot, label);
     return compiled;
   }
 };
@@ -3452,8 +3355,6 @@ KernelBuffers allocateAndPopulate(id<MTLDevice> dev, const ManifestRow &row, uin
                              [kb.slots[2] contents], row.M, row.N, row.K, row.inTy);
       break;
     }
-    case KernelKind::EmitOnly:
-      break;
   }
   return kb;
 }
@@ -3516,8 +3417,6 @@ void poisonOutputs(const ManifestRow &row, const KernelBuffers &kb) {
       break;
     case KernelKind::ScSparseTop64:
       fillPoison([kb.slots[3] contents], row.outTy, row.M * row.N);
-      break;
-    case KernelKind::EmitOnly:
       break;
   }
 }
@@ -3699,8 +3598,6 @@ OracleMetrics runOracle(const ManifestRow &row, const KernelBuffers &kb) {
           static_cast<const float *>([kb.slots[1] contents]),
           [kb.slots[2] contents],
           [kb.slots[3] contents]);
-    case KernelKind::EmitOnly:
-      return {};
   }
 }
 
@@ -4000,12 +3897,6 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
                     std::vector<KernelResult> &allResults,
                     double &globalPeakMiB) {
   const std::filesystem::path metalPath = resolveMetalPath(manifestDir, row.metalFile);
-  if (row.kind == KernelKind::EmitOnly) {
-    KernelResult r = inspectEmitOnly(row, label, pacing, metalPath);
-    globalPeakMiB = std::max(globalPeakMiB, r.peakPhysMiB);
-    allResults.push_back(std::move(r));
-    return;
-  }
 
   // Isolate shader compilation, PSO, and large MTLBuffers inside a dedicated
   // @autoreleasepool so multi-GB buffers (e.g. vocab_lmhead) release before the
@@ -4059,7 +3950,7 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
               res.gridX = 0; res.gridY = 0; res.gridZ = 0;
               res.blockX = noop.bX; res.blockY = noop.bY; res.blockZ = noop.bZ;
               res.compileMs = cs.compileMs;
-              res.status = RunStatus::Pass;
+              res.status = row.M == 0 ? RunStatus::Empty : RunStatus::RuntimeFail;
               res.timing.wallP50Ms = 0.0;
               res.timing.wallP95Ms = 0.0;
               res.note = "empty_noop";
@@ -4132,24 +4023,18 @@ void runManifestRow(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 // 8b. Rotated 14-Step > 48 MiB SLC Cold-DRAM Sustained Benchmark Mode
 // ---------------------------------------------------------------------------
 
-enum class PrecisionContract : uint8_t {
-  StrictF32,
-  StrictBf16,
-  Fp16F32Acc,
-  Bf16ViaFp16,
-};
-
 struct ContractSpec {
-  PrecisionContract id;
   const char *contractName;
   const char *manifestName;
+  DType input;
+  KernelKind kind;
 };
 
 constexpr ContractSpec kSustained14Contracts[] = {
-  {PrecisionContract::StrictF32,   "strict_f32",    "dense_256x2816x2816_f32"},
-  {PrecisionContract::StrictBf16,  "strict_bf16",   "dense_256x2816x2816_bf16_f32"},
-  {PrecisionContract::Fp16F32Acc,  "fp16_f32acc",   "dense_256x2816x2816_f16_f32"},
-  {PrecisionContract::Bf16ViaFp16, "bf16_via_fp16", "dense_bf16_via_fp16_256x2816x2816"},
+  {"f32", "dense_256x2816x2816_f32", DType::F32, KernelKind::Dense},
+  {"bf16", "dense_256x2816x2816_bf16_f32", DType::BF16, KernelKind::Dense},
+  {"fp16_f32acc", "dense_256x2816x2816_f16_f32", DType::F16, KernelKind::Dense},
+  {"bf16_via_fp16", "dense_bf16_via_fp16_256x2816x2816", DType::BF16, KernelKind::DenseBf16ViaF16},
 };
 
 struct Sustained14Result {
@@ -4158,6 +4043,7 @@ struct Sustained14Result {
   std::string pacingMode = "continuous";
   RunStatus status = RunStatus::RuntimeFail;
   RunAccounting counts;
+  uint64_t verifiedElems = 0;
   double ringMiB = 0.0;
   std::optional<double> step0WallMs;
   std::optional<double> step13WallMs;
@@ -4209,15 +4095,8 @@ void fillColdRingSlot(void *buf, DType dt, uint64_t count, float halfRange, uint
 const ManifestRow *findSustainedContractRow(const std::vector<ManifestRow> &rows,
                                             const ContractSpec &cs) {
   for (const auto &r : rows) {
-    if (r.name == cs.manifestName) return &r;
-  }
-  if (cs.id == PrecisionContract::Bf16ViaFp16) {
-    for (const auto &r : rows) {
-      if (r.kind == KernelKind::DenseBf16ViaF16 &&
-          r.M == 256u && r.N == 2816u && r.K == 2816u) {
-        return &r;
-      }
-    }
+    if (r.name == cs.manifestName && r.kind == cs.kind && r.inTy == cs.input &&
+        r.outTy == DType::F32 && r.M == 256 && r.N == 2816 && r.K == 2816) return &r;
   }
   return nullptr;
 }
@@ -4290,6 +4169,14 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
     const float invSqrtK = 1.0f / std::sqrt(static_cast<float>(std::max<uint64_t>(1u, row->K)));
     fillColdRingSlot([bufA contents], row->inTy, row->M * row->K, 1.0f, 0x12345678u);
     fillPoison([bufC contents], row->outTy, row->M * row->N);
+    // Retain the last rotated layer of each step. Read back only after timing
+    // so CPU verification cannot pace or warm the next GPU dispatch.
+    std::vector<id<MTLBuffer>> outputs(kSteps, nil);
+    for (auto &output : outputs) {
+      output = allocSharedBuf(dev, row->M * row->N * outB, allocErr);
+      if (!output) { sr.note = allocErr; recordMem(); return sr; }
+      fillPoison([output contents], row->outTy, row->M * row->N);
+    }
 
     std::vector<id<MTLBuffer>> ringB(kRingSlots, nil);
     for (size_t s = 0; s < kRingSlots; ++s) {
@@ -4346,7 +4233,7 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
           } else {
             [enc setComputePipelineState:compiled.pso];
             [enc setBuffer:bufA offset:0 atIndex:0];
-            [enc setBuffer:bufC offset:0 atIndex:2];
+            [enc setBuffer:outputs[step] offset:0 atIndex:2];
             for (size_t layer = 0; layer < kRingSlots; ++layer) {
               const size_t slot = (layer + step) % kRingSlots;
               [enc setBuffer:ringB[slot] offset:0 atIndex:1];
@@ -4392,6 +4279,20 @@ Sustained14Result runOneSustained14Contract(id<MTLDevice> dev, id<MTLCommandQueu
 
     sr.step0WallMs = stepWallMs.front();
     sr.step13WallMs = stepWallMs.back();
+    KernelBuffers last;
+    last.slots[0] = bufA;
+    for (size_t step = 0; step < kSteps; ++step) {
+      last.slots[1] = ringB[(step + kRingSlots - 1) % kRingSlots];
+      last.slots[2] = outputs[step];
+      const auto result = runOracle(*row, last);
+      if (!result.passed || !result.verifiedElems || result.nanInfCount) {
+        sr.status = RunStatus::Fail;
+        sr.note = "step_" + std::to_string(step) + ":" + result.note;
+        recordMem();
+        return sr;
+      }
+      sr.verifiedElems += result.verifiedElems;
+    }
     if (stepGpuMs.size() == kSteps) {
       sr.step0GpuMs = stepGpuMs.front();
       sr.step13GpuMs = stepGpuMs.back();
@@ -4449,7 +4350,7 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
          "failed_runs\tcmd_bufs\tcpu_waits\tring_mib\t"
          "step0_wall_ms\tstep13_wall_ms\twall_p50_ms\twall_p95_ms\t"
          "step0_gpu_ms\tstep13_gpu_ms\tgpu_p50_ms\tgpu_p95_ms\t"
-         "tflops\tphys_footprint_mib\tpeak_phys_mib\tnote\n";
+         "tflops\tphys_footprint_mib\tpeak_phys_mib\tverified_elems\tnote\n";
   for (const auto &r : out) {
     ofs << r.order << '\t' << r.contract << '\t' << r.pacingMode << '\t'
         << statusName(r.status) << '\t'
@@ -4468,8 +4369,10 @@ bool runSustained14Benchmark(id<MTLDevice> dev, id<MTLCommandQueue> queue,
         << std::fixed << std::setprecision(4) << r.tflops << '\t'
         << std::fixed << std::setprecision(1) << r.physFootprintMiB << '\t'
         << std::fixed << std::setprecision(1) << r.peakPhysMiB << '\t'
-        << sanitizeOneLine(r.note) << '\n';
+        << r.verifiedElems << '\t' << sanitizeOneLine(r.note) << '\n';
   }
+  ofs.close();
+  if (!ofs) return false;
 
   std::cout << "\n=== Rotated 14-Step >48 MiB SLC Cold-DRAM Sustained [" << label
             << "] | GPU: " << gpuName << " | pacing_mode=" << pacing.label()
@@ -4568,6 +4471,8 @@ void writeTsv(const std::filesystem::path &path, const std::vector<KernelResult>
         << std::fixed << std::setprecision(1) << r.deltaPhysMiB << '\t'
         << sanitizeOneLine(r.note) << '\n';
   }
+  ofs.close();
+  if (!ofs) { std::cerr << "runner: incomplete results TSV\n"; std::exit(2); }
 }
 
 void printTable(const std::string &label, const std::string &gpuName,
@@ -4602,7 +4507,7 @@ void printTable(const std::string &label, const std::string &gpuName,
             << "\n";
   std::cout << std::string(217, '-') << "\n";
 
-  int nPass = 0, nFail = 0, nCompFail = 0, nRtFail = 0, nEmitOnly = 0;
+  int nPass = 0, nFail = 0, nCompFail = 0, nRtFail = 0, nEmpty = 0;
   uint64_t totStarted = 0, totCompleted = 0, totFailed = 0, totCmdBufs = 0, totCpuWaits = 0;
   for (const auto &r : results) {
     switch (r.status) {
@@ -4610,8 +4515,7 @@ void printTable(const std::string &label, const std::string &gpuName,
       case RunStatus::Fail:         ++nFail; break;
       case RunStatus::CompileFail:  ++nCompFail; break;
       case RunStatus::RuntimeFail:  ++nRtFail; break;
-      case RunStatus::EmitOnlyOk:   ++nEmitOnly; break;
-      case RunStatus::EmitOnlyFail: ++nFail; break;
+      case RunStatus::Empty:        ++nEmpty; break;
     }
     totStarted += r.counts.startedRuns;
     totCompleted += r.counts.completedRuns;
@@ -4668,7 +4572,7 @@ void printTable(const std::string &label, const std::string &gpuName,
   std::cout << std::string(217, '-') << "\n";
   std::cout << "Summary [" << label << " | " << pacing.label() << "]: PASS=" << nPass
             << " FAIL=" << nFail << " COMPILE_FAIL=" << nCompFail
-            << " RUNTIME_FAIL=" << nRtFail << " EMIT_ONLY=" << nEmitOnly
+            << " RUNTIME_FAIL=" << nRtFail << " EMPTY=" << nEmpty
             << " | runs=" << totCompleted << "/" << totStarted
             << " (failed=" << totFailed << ", cmd_bufs=" << totCmdBufs
             << ", cpu_waits=" << totCpuWaits << ")"
@@ -4753,8 +4657,8 @@ int main(int argc, char **argv) {
   const ManifestRow *s2ManifestRow = nullptr;
   for (const auto &r : rows) {
     if (r.kind == KernelKind::VocabFusedS2) {
+      if (s2ManifestRow || r.name != "vocab_fused_s2_merge_f32") return 2;
       s2ManifestRow = &r;
-      if (r.name == "vocab_fused_s2_merge_f32") break;
     }
   }
 
@@ -4767,6 +4671,10 @@ int main(int argc, char **argv) {
   for (const auto &row : rows) {
     runManifestRow(dev, queue, row, label, pacing, manifestDir, s2ManifestRow,
                    s2Cache, packCache, warmups, runs, results, globalPeakMiB);
+    if (strict && results.back().status == RunStatus::RuntimeFail) {
+      std::cerr << "runner: stopping after runtime failure; unrun=" << rows.size() - results.size() << "\n";
+      break;
+    }
   }
 
   // Backfill DenseBlk64 amortization notes if PackBlk64 appeared later in manifest.tsv.
@@ -4787,19 +4695,19 @@ int main(int argc, char **argv) {
     writeTsv(*tsvOut, results);
   }
 
-  bool sustainedOk = true;
-  if (sustained14Out) {
-    sustainedOk = runSustained14Benchmark(
-        dev, queue, rows, manifestDir, label, pacing, gpuName, *sustained14Out);
-  }
-
   if (strict) {
+    bool measured = false;
     for (const auto &r : results) {
-      if (r.status != RunStatus::Pass && r.status != RunStatus::EmitOnlyOk) {
-        return 1;
-      }
+      const auto &c = r.counts;
+      if (c.failedRuns || r.nanInfCount) return 1;
+      if (r.status == RunStatus::Empty && r.M == 0 && !c.startedRuns && !c.completedRuns) continue;
+      if (r.status != RunStatus::Pass || !r.verifiedElems || c.warmups != warmups ||
+          c.startedRuns != runs || c.completedRuns != runs || !c.cmdBufs || c.cmdBufs != c.cpuWaits) return 1;
+      measured = true;
     }
-    if (!sustainedOk) return 1;
+    if (!measured || results.size() != rows.size()) return 1;
   }
+  if (sustained14Out && !runSustained14Benchmark(
+          dev, queue, rows, manifestDir, label, pacing, gpuName, *sustained14Out)) return 1;
   return 0;
 }

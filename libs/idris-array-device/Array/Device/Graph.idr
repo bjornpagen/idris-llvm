@@ -19,10 +19,6 @@ import UOp.Types
 %default total
 
 export
-i64T : Ty
-i64T = TInt W64 Signed
-
-export
 u64T : Ty
 u64T = TInt W64 Unsigned
 
@@ -41,6 +37,7 @@ floatProof DtF32 = AFF32
 floatProof DtF16 = AFF16
 floatProof DtBF16 = AFBF16
 
+export
 convertFloat : CastOp -> FloatDType -> RegionId -> UOpId -> BuildM UOpId
 convertFloat op dt r u =
   emitCast op (floatTy dt) r u {scalar = floatCast op (floatProof dt)}
@@ -125,11 +122,6 @@ emitBlockedNIndex bn r kIdx colIdx kExt = do
   t0     <- emitAlu AluAdd i64T r [blkOff, kOff]
   emitAlu AluAdd i64T r [t0, inBlk]
 
-rowIndex : RegionId -> UOpId -> UOpId -> UOpId -> BuildM UOpId
-rowIndex r i pitch j = do
-  base <- emitAlu AluMul i64T r [i, pitch]
-  emitAlu AluAdd i64T r [base, j]
-
 ||| Emit linear RHS element index for `B[K, rhsCols]` (`RhsNormal`: `k * rhsCols + col`),
 ||| transposed `B[rhsCols, K]` (`RhsTransposed`: `col * kExt + k`), or
 ||| N-blocked `B_blk[N/bn, K, bn]` (`RhsBlockedN bn`).
@@ -177,12 +169,6 @@ arrayKernel nm rows buffers body = buildFnGraph nm TUnit $ do
        (loop, regions) <- body (map argId ps) bound
        ret <- emitUnitRet 0
        pure (MkRegionNode 0 Nothing RgnFnBody root [] [loop] ret :: regions)
-
--- Empty domains have no addresses. Keep the physical pitch positive
--- without substituting it for a zero trip count.
-pitch : Nat -> UOpId -> BuildM UOpId
-pitch Z _ = emitI64 1 0
-pitch (S _) bound = pure bound
 
 ||| Output axes are independent. The inner reduction carries the user's
 ||| arithmetic permissions and the source seed rounded to the accumulator.
