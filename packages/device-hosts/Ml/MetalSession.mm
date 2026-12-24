@@ -263,12 +263,8 @@ struct CachedLibrary {
 
 struct CachedPipeline {
   ProgramCacheKey key;
-  id<MTLLibrary> library = nil;
   id<MTLComputePipelineState> pso = nil;
   MTLComputePipelineReflection* reflection = nil;
-  uint32_t max_total_threads_per_threadgroup = 0;
-  uint32_t thread_execution_width = 0;
-  uint64_t static_threadgroup_memory_length = 0;
   std::string compiler_warnings;
 };
 
@@ -307,7 +303,6 @@ struct MetalSession::Impl {
 
   bool resident_buffers_allocated = false;
   std::vector<id<MTLBuffer>> phys_buffers;
-  std::vector<uint64_t> phys_alloc_bytes;
   std::array<uint64_t, 5> bytes_by_role{};
   uint64_t total_allocated_bytes = 0;
   std::vector<bool> weight_initialized;
@@ -323,9 +318,7 @@ struct MetalSession::Impl {
     const auto& phys_specs = plan.physicalBuffers();
     const size_t n_phys = phys_specs.size();
     std::vector<id<MTLBuffer>> new_bufs;
-    std::vector<uint64_t> new_sizes;
     new_bufs.reserve(n_phys);
-    new_sizes.reserve(n_phys);
     std::array<uint64_t, 5> role_bytes{};
     uint64_t total_bytes = 0;
     std::vector<bool> new_weight_init(plan.allocations().size(), false);
@@ -399,11 +392,9 @@ struct MetalSession::Impl {
       }
 
       new_bufs.push_back(buf);
-      new_sizes.push_back(alloc_len);
     }
 
     phys_buffers = std::move(new_bufs);
-    phys_alloc_bytes = std::move(new_sizes);
     bytes_by_role = role_bytes;
     total_allocated_bytes = total_bytes;
     weight_initialized = std::move(new_weight_init);
@@ -423,6 +414,16 @@ struct MetalSession::Impl {
     }
 
     const KernelSpec& k = plan.kernels()[kidx];
+    // A session binding supplies only an offset pointer. Array kernels
+    // instead carry their validated strides in the compiled index.
+    if (std::holds_alternative<SessionLaunch>(k.launch_abi)) {
+      for (const auto& b : k.bindings) if (auto* arg = std::get_if<BufferArg>(&b.payload)) {
+        const auto& v = plan.views()[arg->view_idx];
+        if (v.transposed || v.row_stride_elems != v.cols || v.col_stride_elems != 1)
+          return std::unexpected(PlanError{"session requires contiguous row-major storage", v.id,
+              ErrorRule::InvalidLayout, "bind a dense view or compile an indexed array operation"});
+      }
+    }
     const auto& src = plan.source(kidx);
 
     ProgramCacheKey key{
@@ -541,15 +542,8 @@ struct MetalSession::Impl {
 
       CachedPipeline entry;
       entry.key = key;
-      entry.library = lib;
       entry.pso = pso;
       entry.reflection = refl;
-      entry.max_total_threads_per_threadgroup =
-          static_cast<uint32_t>(pso.maxTotalThreadsPerThreadgroup);
-      entry.thread_execution_width =
-          static_cast<uint32_t>(pso.threadExecutionWidth);
-      entry.static_threadgroup_memory_length =
-          static_cast<uint64_t>(pso.staticThreadgroupMemoryLength);
       entry.compiler_warnings = std::move(warnings);
 
       const size_t storage_idx = pipeline_storage.size();
@@ -1006,9 +1000,9 @@ std::optional<PipelineInfo> MetalSession::pipelineInfo(
   return PipelineInfo{
       .kernel_id = impl_->plan.kernels()[kernel_idx].id,
       .cache_key = cp.key,
-      .max_total_threads_per_threadgroup = cp.max_total_threads_per_threadgroup,
-      .thread_execution_width = cp.thread_execution_width,
-      .static_threadgroup_memory_length = cp.static_threadgroup_memory_length,
+      .max_total_threads_per_threadgroup = static_cast<uint32_t>(cp.pso.maxTotalThreadsPerThreadgroup),
+      .thread_execution_width = static_cast<uint32_t>(cp.pso.threadExecutionWidth),
+      .static_threadgroup_memory_length = cp.pso.staticThreadgroupMemoryLength,
       .compiler_warnings = cp.compiler_warnings,
   };
 }

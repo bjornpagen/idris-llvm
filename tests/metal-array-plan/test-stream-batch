@@ -409,6 +409,9 @@ bad_plan() {
 bad_plan 's/buf:3:vy2:w/buf:3:vy:w/' 'unordered overlapping'
 bad_plan 's/	k1	buf:/	-	buf:/' 'unordered overlapping'
 bad_plan 's/buf:0:vx:r/buf:0:vx:w/' 'why=readonly_write_violation'
+bad_plan '/^view	vx	/s/1	4	4	1	0	0$/2	2	1	2	0	1/' 'session requires contiguous'
+bad_plan '/^view	vx	/s/1	4	4	1	0	0$/2	1	3	1	0	0/' 'session requires contiguous'
+bad_plan '/^view	vx	/s/0$/1/' 'session requires contiguous'
 bad_plan 's/buf:3:vy2:w/buf:31:vy2:w/' 'why=binding_conflict'
 printf 'invalid metal' >"$t1/broken.metal"
 bad_plan '/stage2/s/kernels.metal/broken.metal/' 'why=shader_compile_failed'
