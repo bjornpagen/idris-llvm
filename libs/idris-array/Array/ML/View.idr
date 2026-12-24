@@ -69,46 +69,22 @@ countMatrixEq m n =
 
 0 rowMajorFits : (m, n : Nat) -> ViewFits m n 0 n 1 (m * n)
 rowMajorFits m n i j =
-  let 0 jLt   : LT (finToNat j) n
-      jLt     = elemSmallerThanBound j
-      0 step1 : LTE (finToNat i * n + S (finToNat j)) (finToNat i * n + n)
-      step1   = plusLteMonotoneLeft (finToNat i * n) (S (finToNat j)) n jLt
-      0 lhsEq : S (finToNat i * n + finToNat j) = finToNat i * n + S (finToNat j)
-      lhsEq   = plusSuccRightSucc (finToNat i * n) (finToNat j)
-      0 rhsEq : finToNat i * n + n = S (finToNat i) * n
-      rhsEq   = plusCommutative (finToNat i * n) n
-      0 iLt   : LTE (S (finToNat i)) m
-      iLt     = elemSmallerThanBound i
-      0 step2 : LTE (S (finToNat i) * n) (m * n)
-      step2   = multLteMonotoneLeft (S (finToNat i)) m n iLt
-      0 s1    : LTE (S (finToNat i * n + finToNat j)) (S (finToNat i) * n)
-      s1      = replace {p = \x => LTE x (S (finToNat i) * n)} (sym lhsEq)
-                  (replace {p = LTE (finToNat i * n + S (finToNat j))} rhsEq step1)
-      0 s2    : LT (finToNat i * n + finToNat j) (m * n)
-      s2      = transitive s1 step2
-      0 m1    : finToNat j * 1 = finToNat j
-      m1      = multOneRightNeutral (finToNat j)
-  in replace {p = \x => LT (finToNat i * n + x) (m * n)} (sym m1) s2
+  rewrite multOneRightNeutral (finToNat j) in
+  let ij = plusLteMonotoneLeft (finToNat i * n) _ n (elemSmallerThanBound j)
+      0 endOfRow : LTE (S (finToNat i * n + finToNat j)) (S (finToNat i) * n)
+      endOfRow = rewrite plusSuccRightSucc (finToNat i * n) (finToNat j) in
+                 rewrite plusCommutative n (finToNat i * n) in ij
+  in transitive endOfRow (multLteMonotoneLeft _ m n (elemSmallerThanBound i))
 
 0 stridedFitsFromMax :
   (m', n', offset, rowStride, colStride, blen : Nat) ->
   (0 maxLt : LT (offset + m' * rowStride + n' * colStride) blen) ->
   ViewFits (S m') (S n') offset rowStride colStride blen
-stridedFitsFromMax m' n' offset rowStride colStride blen maxLt i j =
-  let 0 iLte : LTE (finToNat i) m'
-      iLte   = fromLteSucc (elemSmallerThanBound i)
-      0 jLte : LTE (finToNat j) n'
-      jLte   = fromLteSucc (elemSmallerThanBound j)
-      0 rLte : LTE (finToNat i * rowStride) (m' * rowStride)
-      rLte   = multLteMonotoneLeft (finToNat i) m' rowStride iLte
-      0 cLte : LTE (finToNat j * colStride) (n' * colStride)
-      cLte   = multLteMonotoneLeft (finToNat j) n' colStride jLte
-      0 p1   : LTE (offset + finToNat i * rowStride) (offset + m' * rowStride)
-      p1     = plusLteMonotoneLeft offset (finToNat i * rowStride) (m' * rowStride) rLte
-      0 p2   : LTE (offset + finToNat i * rowStride + finToNat j * colStride)
-                   (offset + m' * rowStride + n' * colStride)
-      p2     = plusLteMonotone p1 cLte
-  in transitive (LTESucc p2) maxLt
+stridedFitsFromMax m n off rs cs blen limit i j =
+  let 0 rows = multLteMonotoneLeft _ m rs (fromLteSucc (elemSmallerThanBound i))
+      0 cols = multLteMonotoneLeft _ n cs (fromLteSucc (elemSmallerThanBound j))
+      0 corner = plusLteMonotone (plusLteMonotoneLeft off _ _ rows) cols
+  in transitive (LTESucc corner) limit
 
 0 swapPlusRight : (o, a, b : Nat) -> (o + a) + b = (o + b) + a
 swapPlusRight o a b =
@@ -123,21 +99,45 @@ swapPlusRight o a b =
 ||| A strided 2D view of shape `[m, n]` over an underlying `Array.Core.Vector`.
 ||| `backingLen` and `fits` are erased at quantity 0; runtime dimensions come
 ||| from `extents` and `shape backing` so no length is stored twice.
-public export
+export
 record MatrixView (m : Nat) (n : Nat) (a : Type) where
   constructor MkMatrixView
-  0 backingLen : Nat
-  backing      : Vector backingLen a
-  extents      : Extents [<m, n]
-  backingId    : Nat
-  offset       : Nat
-  rowStride    : Nat
-  colStride    : Nat
-  orientation  : Orientation
-  dtype        : DType
-  placement    : Placement
-  packing      : PackingPolicy
-  0 fits       : ViewFits m n offset rowStride colStride backingLen
+  0 capacity : Nat
+  vector : Vector capacity a
+  dims : Extents [<m, n]
+  label, origin, rs, cs : Nat
+  order : Orientation
+  element : DType
+  placed : Placement
+  packed : PackingPolicy
+  0 inBounds : ViewFits m n origin rs cs capacity
+
+-- An id names a binding, not a proof of physical separation. No view
+-- transform can relabel an input. Actual aliasing is checked at binding.
+export 0 (.backingLen) : MatrixView m n a -> Nat
+(.backingLen) = (.capacity)
+export (.backing) : (v : MatrixView m n a) -> Vector v.backingLen a
+(.backing) = (.vector)
+export (.extents) : MatrixView m n a -> Extents [<m, n]
+(.extents) = (.dims)
+export (.backingId) : MatrixView m n a -> Nat
+(.backingId) = (.label)
+export (.offset) : MatrixView m n a -> Nat
+(.offset) = (.origin)
+export (.rowStride) : MatrixView m n a -> Nat
+(.rowStride) = (.rs)
+export (.colStride) : MatrixView m n a -> Nat
+(.colStride) = (.cs)
+export (.orientation) : MatrixView m n a -> Orientation
+(.orientation) = (.order)
+export (.dtype) : MatrixView m n a -> DType
+(.dtype) = (.element)
+export (.placement) : MatrixView m n a -> Placement
+(.placement) = (.placed)
+export (.packing) : MatrixView m n a -> PackingPolicy
+(.packing) = (.packed)
+export 0 (.fits) : (v : MatrixView m n a) -> ViewFits m n v.offset v.rowStride v.colStride v.backingLen
+(.fits) = (.inBounds)
 
 ||| Runtime row count, equal to `m` by `extents`.
 public export
@@ -173,57 +173,17 @@ totalResidentBytes v = physicalByteSize v + packingExtraBytes v.packing
 -- Smart constructors & O(1) view transforms
 ------------------------------------------------------------------------------
 
-||| Zero-copy contiguous row-major view (`offset=0, rowStride=n, colStride=1`)
-||| over an existing `Array.Core.Matrix m n a`.
 export
-rowMajorView : (backingId : Nat)
-            -> DType
-            -> Placement
-            -> Matrix m n a
-            -> MatrixView m n a
-rowMajorView bid dt plc mat =
-  case shape mat of
-    [<r, c] =>
-      let flat : Vector (r * c) a
-          flat = reshape [<r * c] {same = countMatrixEq r c} mat
-      in MkMatrixView
-           { backingLen  = r * c
-           , backing     = flat
-           , extents     = [<r, c]
-           , backingId   = bid
-           , offset      = 0
-           , rowStride   = c
-           , colStride   = 1
-           , orientation = RowMajor
-           , dtype       = dt
-           , placement   = plc
-           , packing     = KeepStrided
-           , fits        = rowMajorFits r c
-           }
-
-||| Zero-copy contiguous row-major view over an exact-size flat `Vector (m * n) a`.
-export
-rowMajorViewFromVector : (backingId : Nat)
-                      -> (ext : Extents [<m, n])
-                      -> DType
-                      -> Placement
-                      -> Vector (m * n) a
-                      -> MatrixView m n a
+rowMajorViewFromVector : Nat -> Extents [<m, n] -> DType -> Placement ->
+                         Vector (m * n) a -> MatrixView m n a
 rowMajorViewFromVector bid [<r, c] dt plc vec =
-  MkMatrixView
-    { backingLen  = r * c
-    , backing     = vec
-    , extents     = [<r, c]
-    , backingId   = bid
-    , offset      = 0
-    , rowStride   = c
-    , colStride   = 1
-    , orientation = RowMajor
-    , dtype       = dt
-    , placement   = plc
-    , packing     = KeepStrided
-    , fits        = rowMajorFits r c
-    }
+  MkMatrixView (r*c) vec [<r,c] bid 0 c 1 RowMajor dt plc KeepStrided (rowMajorFits r c)
+
+export
+rowMajorView : Nat -> DType -> Placement -> Matrix m n a -> MatrixView m n a
+rowMajorView bid dt plc mat = case shape mat of
+  [<r,c] => rowMajorViewFromVector bid [<r,c] dt plc
+              (reshape [<r * c] {same = countMatrixEq r c} mat)
 
 ||| Boundary-checked strided view over an arbitrary `Vector len a`.
 ||| Validates the maximum addressable slot once in O(1) and packages the erased
@@ -238,64 +198,19 @@ stridedView : (backingId : Nat)
            -> PackingPolicy
            -> Vector len a
            -> Either Refusal (MatrixView m n a)
-stridedView bid [<Z, c] off rs cs orient dt plc pack vec =
-  Right (MkMatrixView
-    { backingLen  = len
-    , backing     = vec
-    , extents     = [<Z, c]
-    , backingId   = bid
-    , offset      = off
-    , rowStride   = rs
-    , colStride   = cs
-    , orientation = orient
-    , dtype       = dt
-    , placement   = plc
-    , packing     = pack
-    , fits        = \i, _ => absurd i
-    })
-stridedView bid [<S m', Z] off rs cs orient dt plc pack vec =
-  Right (MkMatrixView
-    { backingLen  = len
-    , backing     = vec
-    , extents     = [<S m', Z]
-    , backingId   = bid
-    , offset      = off
-    , rowStride   = rs
-    , colStride   = cs
-    , orientation = orient
-    , dtype       = dt
-    , placement   = plc
-    , packing     = pack
-    , fits        = \_, j => absurd j
-    })
-stridedView bid [<S m', S n'] off rs cs orient dt plc pack vec =
-  case shape vec of
-    [<blen] =>
-      case choose (off + m' * rs + n' * cs < blen) of
-        Left below =>
-          let 0 maxLt : LT (off + m' * rs + n' * cs) blen
-              maxLt = ltOpReflectsLT (off + m' * rs + n' * cs) blen below
-          in Right (MkMatrixView
-               { backingLen  = blen
-               , backing     = vec
-               , extents     = [<S m', S n']
-               , backingId   = bid
-               , offset      = off
-               , rowStride   = rs
-               , colStride   = cs
-               , orientation = orient
-               , dtype       = dt
-               , placement   = plc
-               , packing     = pack
-               , fits        = stridedFitsFromMax m' n' off rs cs blen maxLt
-               })
-        Right _ =>
-          Left (MkRefusal
-            ("strided view max slot " ++ show (off + m' * rs + n' * cs) ++
-             " out of bounds for backing length " ++ show blen)
-            "Array.ML.View.stridedView"
-            InvalidBounds
-            "Ensure offset + (m - 1) * rowStride + (n - 1) * colStride < backing length.")
+stridedView bid dims off rs cs orient dt plc pack vec = case shape vec of
+  [<blen] =>
+    let make : {0 x,y : Nat} -> Extents [<x,y] -> (0 fits : ViewFits x y off rs cs blen) -> MatrixView x y a
+        make = \ext, fits => MkMatrixView blen vec ext bid off rs cs orient dt plc pack fits
+        bad = MkRefusal "strided view exceeds backing" "Array.ML.View.stridedView"
+                        InvalidBounds "Keep every element in bounds and empty origins at most one past the end."
+    in case dims of
+         [<Z,c] => if off <= blen then Right (make [<Z,c] (\i,_ => absurd i)) else Left bad
+         [<S r,Z] => if off <= blen then Right (make [<S r,Z] (\_,j => absurd j)) else Left bad
+         [<S r,S c] => case choose (off + r * rs + c * cs < blen) of
+           Left below => Right (make [<S r,S c] (stridedFitsFromMax r c off rs cs blen
+                                  (ltOpReflectsLT (off + r * rs + c * cs) blen below)))
+           Right _ => Left bad
 
 ||| Build a contiguous row-major view by tabulating `f` in row-major order.
 export
@@ -322,26 +237,11 @@ fillView bid ext dt plc v =
 ||| O(1) zero-copy transpose view.
 ||| Preserves the exact underlying `Array` and `backingId`, swapping `(m, n)`
 ||| and `(rowStride, colStride)` and toggling `orientation`.
-public export
+export
 transposeView : MatrixView m n a -> MatrixView n m a
-transposeView (MkMatrixView blen back [<r, c] bid off rs cs orient dt plc pack fits) =
-  MkMatrixView
-    { backingLen  = blen
-    , backing     = back
-    , extents     = [<c, r]
-    , backingId   = bid
-    , offset      = off
-    , rowStride   = cs
-    , colStride   = rs
-    , orientation = flipOrientation orient
-    , dtype       = dt
-    , placement   = plc
-    , packing     = pack
-    , fits        = \j, i =>
-        replace {p = \k => LT k blen}
-          (swapPlusRight off (finToNat i * rs) (finToNat j * cs))
-          (fits i j)
-    }
+transposeView (MkMatrixView blen back [<r,c] bid off rs cs o dt plc pack fits) =
+  MkMatrixView blen back [<c,r] bid off cs rs (flipOrientation o) dt plc pack $ \j,i =>
+    replace {p = \k => LT k blen} (swapPlusRight off (finToNat i * rs) (finToNat j * cs)) (fits i j)
 
 ||| Witness that `transposeView` preserves the physical allocation identity.
 export
@@ -351,17 +251,12 @@ transposePreservesBackingId (MkMatrixView _ _ [<_, _] _ _ _ _ _ _ _ _ _) = Refl
 ||| Update view placement metadata in O(1) without copying backing storage.
 export
 withPlacement : Placement -> MatrixView m n a -> MatrixView m n a
-withPlacement plc v = { placement := plc } v
+withPlacement plc v = { placed := plc } v
 
 ||| Update view packing policy metadata in O(1) without copying backing storage.
 export
 withPacking : PackingPolicy -> MatrixView m n a -> MatrixView m n a
-withPacking pack v = { packing := pack } v
-
-||| Reassign allocation identity metadata in O(1) without copying backing storage.
-export
-withBackingId : Nat -> MatrixView m n a -> MatrixView m n a
-withBackingId bid v = { backingId := bid } v
+withPacking pack v = { packed := pack } v
 
 ------------------------------------------------------------------------------
 -- Total element access and materialization
