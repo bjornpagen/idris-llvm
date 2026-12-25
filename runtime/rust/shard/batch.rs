@@ -135,11 +135,4 @@ impl Runtime {
         });
         found
     }
-
-    pub(super) fn jobs(&self, total: u64, id: u32, mut run: impl FnMut(Range<u64>)) {
-        let mut lane = id;
-        while let Some(range) = self.claim(total, id, &mut lane) {
-            run(range);
-        }
-    }
 }

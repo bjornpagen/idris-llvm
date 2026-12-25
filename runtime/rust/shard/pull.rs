@@ -3,7 +3,7 @@
 //! A generated worker pulls closed descriptors. The pool gate publishes
 //! tasks, protects queue links and retires the whole reserved generation.
 //! Independent leaves borrow disjoint intervals from the same atomic
-//! cursors as Rust jobs. Only admission and final retirement need the gate.
+//! cursors. Only admission and final retirement need the gate.
 //! No borrowed user payload or continuation enters the scheduler.
 
 use super::{AtomicU64, Guard, Life, Mapping, Relaxed, Runtime, Shard, require};

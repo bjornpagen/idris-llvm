@@ -29,13 +29,11 @@ mod hosted;
 mod ordered;
 mod pull;
 mod rows;
-mod scope;
 #[cfg(target_os = "linux")]
 mod topology;
 pub use admission::*;
 pub use hosted::*;
 pub use pull::*;
-pub use scope::{Chunk, Pool};
 
 const CAP: usize = 256;
 const DEFAULT_SCRATCH: usize = 64 * 1024;
@@ -302,7 +300,6 @@ enum Work {
     Whole(Job, *mut c_void),
     Range(RangeJob, u64, *mut c_void),
     Rows(u64, *const rows::Call),
-    Jobs(RangeJob, u64, *mut c_void),
 }
 
 impl Work {
@@ -319,10 +316,6 @@ impl Work {
                 Self::Rows(total, call) => {
                     let range = batch::interval(total, (*handle).id, (*handle).count);
                     (*call).run(range.start as i64, range.end as i64);
-                }
-                Self::Jobs(job, total, ctx) => {
-                    let rt = &*(*handle).rt;
-                    rt.jobs(total, (*handle).id, |range| job(handle, range.start, range.end, ctx));
                 }
             }
         }
