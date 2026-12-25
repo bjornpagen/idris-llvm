@@ -49,14 +49,11 @@ loadSwST fg root = do
   forEachST fg.regions (\rn => insertNatMap rgns rn.rgnId rn)
   pure (MkSwST fg.fnName root nextRef rCap nodes rgns)
 
-allocSwIdST : SwST s -> ST s UOpId
-allocSwIdST g = do nid <- readSTRef g.nextId; writeSTRef g.nextId (S nid); pure nid
-
 addSwStmtST : SwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
               {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
               {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 addSwStmtST g ty home src ins {ok} = do
-  nid <- allocSwIdST g
+  nid <- allotST g.nextId
   insertNatMap g.nodes nid (mkStmtNode nid ty home src ins {ok}).node
   pure nid
 
@@ -118,7 +115,7 @@ isSimpleSwitchTree fg =
 buildWrapper : String -> List BlockArg -> String -> Maybe Nat -> FnGraph
 buildWrapper origName params swName accIdx =
   let pIds = map argId params
-      b0Id = foldl (\n, p => max n (S p.argId)) 0 params
+      b0Id = spanning (.argId) 0 params
       b0 = (mkStmtNode b0Id TBuilder 0 [] (InstAlloc AllocBuilder)).node
       (args, start) = case accIdx >>= (\ai => map (ai,) (nthList ai pIds)) of
         Just (ai, pAcc) =>
@@ -322,7 +319,7 @@ tryLowerSelfRec usedNames swIdx fg0 = do
             g <- loadSwST {s} fg0 rootR
             nCap <- readSTRef g.nextId; uses <- newSTIdTable nCap (the Nat 0); allN <- valuesNatMap g.nodes
             forEachST allN (\nd => forEachST nd.src (\u => modifyIdTable uses u S))
-            bParam <- allocSwIdST g
+            bParam <- allotST g.nextId
             rootArgs <- argumentTableST nCap [rootR]
             insertNatMap g.rgns fg0.root ({ args $= (MkBlockArg bParam TBuilder Owned ::) } rootR)
             visited <- newSTBitSet g.rgnCap; domStmts <- newSTBitSet nCap; anyRecRef <- newSTRef False

@@ -136,7 +136,7 @@ ifConvertPureSwitchesST fg0 =
               addedVec  <- newSTVec 4
               merged <- mapListST (\(a, b, ty) =>
                 ifST (a == b) (pure a) (do
-                  nid <- readSTRef nextIdRef; writeSTRef nextIdRef (S nid)
+                  nid <- allotST nextIdRef
                   _ <- pushSTVec addedVec (mkPureNode nid ty m.rgn.rgnId [m.cond, a, b] InstWhere).node
                   pure nid)) m.argSpecs
               added <- toListSTVec addedVec
@@ -188,7 +188,7 @@ collapseBoolSwitchesST fg =
                     {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
                     {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
         addPureNd ty r src ins {ok} = do
-          nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+          nid <- allotST nextRef
           let nd = (mkPureNode nid ty r src ins {ok}).node
           insertST nm nid nd; _ <- pushSTVec addedVec nd; pure nid
         pureBoolExit : RegionId -> ST s (Maybe (BoolExit, Bool))

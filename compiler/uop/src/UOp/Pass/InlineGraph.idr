@@ -64,11 +64,11 @@ selectInput k xs = select k xs
 
 public export
 maxNodeCapI : List UOpNode -> Nat
-maxNodeCapI = foldl (\m, nd => max m (S nd.nodeId)) 0
+maxNodeCapI = spanning (.nodeId) 0
 
 public export
 maxRgnCapI : List RegionNode -> Nat
-maxRgnCapI = foldl (\m, rn => max m (S rn.rgnId)) 0
+maxRgnCapI = spanning (.rgnId) 0
 
 public export
 allListST : (a -> ST s Bool) -> List a -> ST s Bool

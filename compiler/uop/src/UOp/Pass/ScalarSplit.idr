@@ -263,7 +263,7 @@ rewriteFnWithSplitsST plans callsRef fg = do
     retargeted <- newSTTable cap0 -- callNodeId -> UOpNode
     let emitFieldProj : RegionId -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
         emitFieldProj home sid fi fty u = do
-          nid <- readSTRef nextRef; writeSTRef nextRef (S nid)
+          nid <- allotST nextRef
           let nd = (mkStmtNode nid fty home [u] (InstField sid 0 fi) {result = Refl}).node
           _ <- pushSTVec addedNodes nd
           pure nid

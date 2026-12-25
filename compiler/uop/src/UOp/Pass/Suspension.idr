@@ -81,8 +81,7 @@ replace reg edit n = do
       Right depth <- regionDepthST edit.limit edit.regions edit.root r | Left err => pure (Left err)
       let name = suspensionPrefix ++ show edit.source ++ "_" ++ show u
       _ <- pushSTVec family.sites (MkLambdaSite edit.source sid depth cid u r name (map argSpec body.args))
-      v <- readSTRef edit.fresh
-      writeSTRef edit.fresh (S v)
+      v <- allotST edit.fresh
       ifST (isNil caps) (do
         _ <- pushSTVec edit.extra (mkPureNode v (TSum sid) h [] (InstConst (CAtom sid cid))).node
         pure ()) (do
@@ -94,10 +93,9 @@ replace reg edit n = do
     (InstMemoForce loc, a, [ref]) => do
       Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty
-      v <- readSTRef edit.fresh
-      let t = S v
-          g = S t
-      writeSTRef edit.fresh (S g)
+      v <- allotST edit.fresh
+      t <- allotST edit.fresh
+      g <- allotST edit.fresh
       _ <- pushSTVec edit.extra (mkStmtNode v (TSum family.sid) h [ref] InstLoad).node
       _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
       _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node

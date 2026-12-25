@@ -179,16 +179,7 @@ newFnBuildST nm rt = do
 
 export
 allocRegionIdST : FnBuildST s -> ST s RegionId
-allocRegionIdST b = do
-  rid <- readSTRef b.nextR
-  writeSTRef b.nextR (S rid)
-  pure rid
-
-allocNodeIdST : FnBuildST s -> ST s UOpId
-allocNodeIdST b = do
-  nid <- readSTRef b.nextN
-  writeSTRef b.nextN (S nid)
-  pure nid
+allocRegionIdST b = allotST b.nextR
 
 pushCheckedNodeST : FnBuildST s -> CheckedNode role -> ST s UOpId
 pushCheckedNodeST b cn = do
@@ -198,37 +189,37 @@ pushCheckedNodeST b cn = do
 export
 emitArgST : FnBuildST s -> (Ty, OwnershipMode) -> ST s BlockArg
 emitArgST b (t, m) = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   pure (MkBlockArg nid t m)
 
 export
 emitFieldST : FnBuildST s -> RegionId -> Nat -> Nat -> Nat -> Ty -> UOpId -> ST s UOpId
 emitFieldST b h sid cid fidx fty cell = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   pushCheckedNodeST b (mkStmtNode nid fty h [cell] (InstField sid cid fidx))
 
 export
 emitTagST : FnBuildST s -> RegionId -> UOpId -> ST s UOpId
 emitTagST b h cell = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   pushCheckedNodeST b (mkStmtNode nid (TInt W32 Unsigned) h [cell] InstTag)
 
 export
 emitTailCallTermST : FnBuildST s -> RegionId -> String -> List UOpId -> ST s TermId
 emitTailCallTermST b h fnNm args = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   map MkTermId (pushCheckedNodeST b (mkTermNode nid h args (InstTailCall fnNm)))
 
 export
 emitSwitchTermST : FnBuildST s -> RegionId -> UOpId -> List (Integer, RegionId) -> RegionId -> ST s TermId
 emitSwitchTermST b h scrut arms defR = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   map MkTermId (pushCheckedNodeST b (mkTermNode nid h [scrut] (InstSwitch arms defR)))
 
 export
 emitCrashTermST : FnBuildST s -> RegionId -> CrashCause -> Loc -> ST s TermId
 emitCrashTermST b h cause loc = do
-  nid <- allocNodeIdST b
+  nid <- allotST b.nextN
   map MkTermId (pushCheckedNodeST b (mkTermNode nid h [] (InstCrash cause loc)))
 
 export
@@ -253,10 +244,7 @@ finishFnBuildST b rootR = do
 
 export
 numberValueST : STRef s Nat -> STTable s Nat -> UOpId -> ST s ()
-numberValueST next tbl old = do
-  i <- readSTRef next
-  insertST tbl old i
-  writeSTRef next (S i)
+numberValueST next tbl old = allotST next >>= insertST tbl old
 
 ||| Compact surviving nodes and regions densely (`0..N'-1`, `0..R'-1`) while
 ||| verifying that no surviving node, region, instruction, or root references

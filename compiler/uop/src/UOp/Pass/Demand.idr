@@ -410,7 +410,8 @@ shareSelfRecST safe status checkName self sm fg mRemoved = do
           sub = \u => fromMaybe u (SM.lookup u idMap)
           cloned = map (\nd => let nd' = relabelNode (sub nd.nodeId) c.home nd (remapSrc sub nd.src) in if isSelf nd then retargetCall nd' wName (nd'.src ++ [c.nodeId]) else nd') jNodes
           fgRgns = map (\r => if r.rgnId == c.home then { stmts $= (++ map sub jr.stmts), term := sub jr.term } r else r) fg.regions
-      rmE <- newSTBitSet (S (cap + length jNodes)); setBitST rmE (maybe 0 (.term) (SM.lookup c.home rMap))
+      Just home <- pure (SM.lookup c.home rMap) | Nothing => pure (Left (ErrMissingRegion c.home))
+      rmE <- newSTBitSet (S (cap + length jNodes)); setBitST rmE home.term
       map (map (\fg1 => (fg1, Just worker))) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
 runDemand : UIRModule -> Either VerifyError Demands

@@ -723,7 +723,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   let contName   = "__idr_cont_s" ++ show sccId ++ "_k" ++ show nextTag
 
   -- 4. Build continuation `FnGraph` (`contArena`) in O(N + R + E)
-  contArena <- newEmptyFnArenaST contName TUnit (nCap + 8) (rCap + 2)
+  contArena <- newEmptyFnArenaST contName TUnit
   nodeRemap <- newSTNatMap nCap
   let captured = map (\slot => (slot.ty, slotMode slot.role)) frame.saved
   params <- frameArgsST contArena (captured ++ [(callRetTy, Owned)])
@@ -743,7 +743,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   forEachST (zip regionIds [baseR .. baseR + length regionIds])
     (\(old, new) => insertNatMap rgnRemap old new)
   forEachST regions (\r => forEachST r.args (\a => do
-    fresh <- allocFreshNodeIdST contArena
+    fresh <- allotST contArena.nextNode
     insertNatMap nodeRemap a.argId fresh))
 
   -- Join declarations travel in lexical order. A jump reaches its
@@ -758,7 +758,7 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
     pure (nd.nodeId /= callId && (inTd || (inCs && nd.op == OpConst) || inRm))) fg0.nodes
   let body = prelude ++ tail
   forEachST body (\nd => do
-    nid <- allocFreshNodeIdST contArena
+    nid <- allotST contArena.nextNode
     insertNatMap nodeRemap nd.nodeId nid)
   Right code <- mapCheckedST (relocateNodeST nodeRemap rgnRemap) body | Left err => broken err
   Right children <- mapCheckedST (relocateRegionST nodeRemap rgnRemap) regions | Left err => broken err

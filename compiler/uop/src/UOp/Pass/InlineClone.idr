@@ -149,7 +149,7 @@ clone callee curR entryR args arm site startN startR = do
           whenST (cr /= entryR) (do
             mrn <- lookupST cRM cr
             whenJustST mrn (\rn => do
-              nr <- readSTRef nextRRef; writeSTRef nextRRef (S nr)
+              nr <- allotST nextRRef
               insertST rMap cr nr
               _ <- pushSTVec addedRVec rn; pure ())))
         addedRgns <- toListSTVec addedRVec
@@ -185,17 +185,15 @@ clone callee curR entryR args arm site startN startR = do
           | False => pure Nothing
         nextNRef    <- newSTRef startN
         forEachST addedRgns (\r => forEachST r.args (\a => do
-          i <- readSTRef nextNRef
-          insertST nMap a.argId i
-          writeSTRef nextNRef (S i)))
+          i <- allotST nextNRef
+          insertST nMap a.argId i))
         -- Allocate all identities before mapping even one use. This
         -- covers forward references without provisional source handles.
         added <- newSTVec (length candNodes)
         forEachST candNodes (\n => do
           supplied <- containsST nMap n.nodeId
           unlessST (supplied || (dropRet && n.nodeId == entryTermId)) $ do
-            i <- readSTRef nextNRef
-            writeSTRef nextNRef (S i)
+            i <- allotST nextNRef
             insertST nMap n.nodeId i
             _ <- pushSTVec added n
             pure ())
@@ -335,7 +333,7 @@ requireReaders ix = do
     writeSTRef ix.pending [])
 
 argEnd : Nat -> RegionNode -> Nat
-argEnd high r = foldl (\b, a => max b (S a.argId)) high r.args
+argEnd high r = spanning (.argId) high r.args
 
 export
 indexBody : FnGraph -> ST s (BodyIndex s)
@@ -487,8 +485,7 @@ resumeAt home joinR ty part = do
     case n.instr of
       InstReturn => pure (jump n.src)
       InstTailCall name => do
-        u <- readSTRef next
-        writeSTRef next (S u)
+        u <- allotST next
         insertST calls (offset n.home) u
         _ <- pushSTVec extra (mkStmtNode u ty n.home n.src (InstCall name)).node
         pure (jump [u])
@@ -687,7 +684,7 @@ publish ix edit = do
   commitRows ix.nodes nodeId (indexSources ix (bitSetCap ix.retired)) (nodeWrites edit)
   insertST ix.spines edit.owner.rgnId edit.cut
   commitRows ix.regions rgnId (\_ => pure ()) (regionWrites edit)
-  modifySTRef ix.nextRegion (\b => foldl (\c, r => max c (S r.rgnId)) b edit.written)
+  modifySTRef ix.nextRegion (\b => spanning (.rgnId) b edit.written)
   modifySTRef ix.argumentEnd (\b => foldl argEnd b edit.written)
   top <- ifST (S old == edit.next)
            (readSTRef ix.argumentEnd >>= \floor => liveEnd ix.nodes floor old)

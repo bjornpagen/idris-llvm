@@ -44,29 +44,23 @@ initRwST gi = do
   dN <- newSTBitSet gi.nodeCap; dR <- newSTBitSet gi.rgnCap; pC <- newSTVec 8
   pure (MkRwST nxtN nxtR nVec rVec sRep sMap dN dR pC)
 
-allocRwIdST : RwST s -> ST s UOpId
-allocRwIdST rw = do nid <- readSTRef rw.nextNode; writeSTRef rw.nextNode (S nid); pure nid
-
 pushRwCheckedST : RwST s -> CheckedNode role -> ST s UOpId
 pushRwCheckedST rw cn = do _ <- pushSTVec rw.newNodes cn.node; pure cn.node.nodeId
 
 allocRwPureST : RwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
                 {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
-allocRwPureST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkPureNode nid ty home srcs ins {ok})
+allocRwPureST rw ty home srcs ins {ok} = do nid <- allotST rw.nextNode; pushRwCheckedST rw (mkPureNode nid ty home srcs ins {ok})
 
 allocRwStmtST : RwST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                 {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
-allocRwStmtST rw ty home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkStmtNode nid ty home srcs ins {ok})
+allocRwStmtST rw ty home srcs ins {ok} = do nid <- allotST rw.nextNode; pushRwCheckedST rw (mkStmtNode nid ty home srcs ins {ok})
 
 allocRwTermST : RwST s -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                 {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
                 {auto 0 arity : Fits ins xs} -> ST s UOpId
-allocRwTermST rw home srcs ins {ok} = do nid <- allocRwIdST rw; pushRwCheckedST rw (mkTermNode nid home srcs ins {ok})
-
-allocRwRgnIdST : RwST s -> ST s RegionId
-allocRwRgnIdST rw = do rid <- readSTRef rw.nextRgn; writeSTRef rw.nextRgn (S rid); pure rid
+allocRwTermST rw home srcs ins {ok} = do nid <- allotST rw.nextNode; pushRwCheckedST rw (mkTermNode nid home srcs ins {ok})
 
 -- 2. Per-Column `OpArrayBuild` Body Slicer (Zero `OpCon` Emitted)
 
@@ -110,7 +104,7 @@ mutual
                   UOpNode -> STNatMap s UOpId -> RwST s -> ST s UOpId
   cloneNormalST nodeMap oldR newR fuel nd cmap rw = do
     newSrcs <- remapSrcM (\u => cloneBodyDepST nodeMap oldR newR fuel u cmap rw) nd.src
-    newId <- allocRwIdST rw
+    newId <- allotST rw.nextNode
     _ <- pushSTVec rw.newNodes (relabelNode newId newR nd newSrcs)
     insertNatMap cmap nd.nodeId newId; pure newId
 
@@ -175,10 +169,10 @@ resolveLeafInBodyST nodeMap oldR newR (S fuel) curId path@(f :: rest) curTree cm
 buildColumnArrayNodeST : STGraphIndex s -> Nat -> RegionId -> (rank : Nat) -> Columns rank -> RegionNode ->
                          UOpId -> (exts : List UOpId) -> (0 exact : rank = length exts) -> FlatTree -> SoAColumn -> RwST s -> ST s UOpId
 buildColumnArrayNodeST gi nodeBound homeRgn rank layout oldBody retVal exts exact rootTree col rw = do
-  newR <- allocRwRgnIdST rw
+  newR <- allotST rw.nextRgn
   cmap <- newSTNatMap gi.nodeCap
   args <- mapListST (traverseBlockArg (\u => do
-    fresh <- allocRwIdST rw
+    fresh <- allotST rw.nextNode
     insertNatMap cmap u fresh
     pure fresh)) oldBody.args
   bodyStartId <- readSTRef rw.nextNode

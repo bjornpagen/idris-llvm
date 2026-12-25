@@ -390,7 +390,7 @@ selectArmsST arena basis uses returns inventory arity = go Nothing
 finishAccumST : Basis -> STFnArena s -> AccumOp -> UOpId -> RegionId -> UOpId -> Bool -> ST s UOpId
 finishAccumST (ObservedBase _) _ _ state _ _ _ = pure state
 finishAccumST CountedResult arena op state rid val fromCall = do
-  nid <- allocFreshNodeIdST arena
+  nid <- allotST arena.nextNode
   finalId <- appendCheckedNodeST arena (accumNode op nid rid state val)
   whenST (isBigAccum op) $ do
     dropAcc <- appendFreshStmtST arena TUnit rid [state] (InstDrop DropFull)
@@ -655,10 +655,8 @@ lowerBoolAccumInFnST totalFns fnIds fg = do
         let loopR = body.rgnId
         removed <- newSTBitSet nCap
         forEachST arms (\arm => do
-          rHit <- readSTRef arena.nextRgn
-          writeSTRef arena.nextRgn (S rHit)
-          rMiss <- readSTRef arena.nextRgn
-          writeSTRef arena.nextRgn (S rMiss)
+          rHit <- allotST arena.nextRgn
+          rMiss <- allotST arena.nextRgn
           cAbs <- appendFreshPureST arena TBool rHit [] (InstConst (CBool (boolAbsorbing op)))
           hitRet <- appendFreshTermST arena rHit [cAbs] InstReturn
           missJmp <- appendFreshTermST arena rMiss arm.call.src (InstJump loopR)

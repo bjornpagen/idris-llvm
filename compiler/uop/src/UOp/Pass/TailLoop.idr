@@ -42,14 +42,14 @@ record STFnArena (0 s : Type) where
   nextRgn   : STRef s RegionId
 
 public export
-newEmptyFnArenaST : String -> Ty -> Nat -> Nat -> ST s (STFnArena s)
-newEmptyFnArenaST name rTy initNCap initRCap = do
+newEmptyFnArenaST : String -> Ty -> ST s (STFnArena s)
+newEmptyFnArenaST name rTy = do
   aMap  <- newSTNatMap 4
   rtRef <- newSTRef (the RegionId 0)
-  nMap  <- newSTNatMap (max 4 initNCap)
-  nOrd  <- newSTVec (max 4 initNCap)
-  rMap  <- newSTNatMap (max 4 initRCap)
-  rOrd  <- newSTVec (max 4 initRCap)
+  nMap  <- newSTNatMap 4
+  nOrd  <- newSTVec 4
+  rMap  <- newSTNatMap 4
+  rOrd  <- newSTVec 4
   nxtN  <- newSTRef (the UOpId 0)
   nxtR  <- newSTRef (the RegionId 1)
   pure (MkSTFnArena name rTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
@@ -59,7 +59,7 @@ loadFnArenaST : FnGraph -> ST s (STFnArena s)
 loadFnArenaST fg = do
   let nCap = definitionCapacity fg
   let rCap = regionCapacity fg
-  aMap  <- argumentTableST (max 4 (length fg.regions)) fg.regions
+  aMap  <- argumentTableST nCap fg.regions
   rtRef <- newSTRef fg.root
   nMap  <- newSTNatMap nCap
   nOrd  <- newSTVec (max 4 (length fg.nodes))
@@ -78,13 +78,6 @@ loadFnArenaST fg = do
   pure (MkSTFnArena fg.fnName fg.retTy rtRef nMap aMap nOrd rMap rOrd nxtN nxtR)
 
 public export
-allocFreshNodeIdST : STFnArena s -> ST s UOpId
-allocFreshNodeIdST arena = do
-  nid <- readSTRef arena.nextNode
-  writeSTRef arena.nextNode (S nid)
-  pure nid
-
-public export
 appendCheckedNodeST : STFnArena s -> CheckedNode role -> ST s UOpId
 appendCheckedNodeST arena cn = do
   let nd = cn.node
@@ -97,7 +90,7 @@ appendCheckedNodeST arena cn = do
 public export
 freshArgST : STFnArena s -> Ty -> OwnershipMode -> ST s BlockArg
 freshArgST arena ty mode = do
-  u <- allocFreshNodeIdST arena
+  u <- allotST arena.nextNode
   pure (MkBlockArg u ty mode)
 
 public export
@@ -105,7 +98,7 @@ appendFreshPureST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) ->
                     {auto 0 ok : opRole (instructionOp ins) = RolePure} ->
                     {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 appendFreshPureST arena ty home srcs ins {ok} = do
-  nid <- allocFreshNodeIdST arena
+  nid <- allotST arena.nextNode
   appendCheckedNodeST arena (mkPureNode nid ty home srcs ins {ok})
 
 public export
@@ -113,7 +106,7 @@ appendFreshStmtST : STFnArena s -> (ty : Ty) -> RegionId -> (xs : List UOpId) ->
                     {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
                     {auto 0 arity : Fits ins xs} -> {auto 0 result : Concludes ins ty} -> ST s UOpId
 appendFreshStmtST arena ty home srcs ins {ok} = do
-  nid <- allocFreshNodeIdST arena
+  nid <- allotST arena.nextNode
   appendCheckedNodeST arena (mkStmtNode nid ty home srcs ins {ok})
 
 public export
@@ -121,7 +114,7 @@ appendFreshTermST : STFnArena s -> RegionId -> (xs : List UOpId) -> (ins : Instr
                     {auto 0 ok : opRole (instructionOp ins) = RoleTerm} ->
                     {auto 0 arity : Fits ins xs} -> ST s UOpId
 appendFreshTermST arena home srcs ins {ok} = do
-  nid <- allocFreshNodeIdST arena
+  nid <- allotST arena.nextNode
   appendCheckedNodeST arena (mkTermNode nid home srcs ins {ok})
 
 public export
@@ -139,8 +132,7 @@ putNodeST arena nd = do
   insertNatMap arena.nodeMap nd.nodeId nd
   unlessST has $ do
     _ <- pushSTVec arena.nodeOrder nd.nodeId
-    nxt <- readSTRef arena.nextNode
-    whenST (S nd.nodeId > nxt) (writeSTRef arena.nextNode (S nd.nodeId))
+    modifySTRef arena.nextNode (max (S nd.nodeId))
 
 unbindArgsST : STFnArena s -> RegionNode -> ST s ()
 unbindArgsST arena rn = forEachST rn.args (deleteNatMap arena.argMap . argId)
@@ -153,21 +145,11 @@ putRegionST arena rn = do
     Just old => unbindArgsST arena old
     Nothing => do
       _ <- pushSTVec arena.rgnOrder rn.rgnId
-      nxt <- readSTRef arena.nextRgn
-      whenST (S rn.rgnId > nxt) (writeSTRef arena.nextRgn (S rn.rgnId))
+      modifySTRef arena.nextRgn (max (S rn.rgnId))
   insertNatMap arena.rgnMap rn.rgnId rn
   forEachST rn.args (\a => do
     insertNatMap arena.argMap a.argId a
-    nxt <- readSTRef arena.nextNode
-    whenST (S a.argId > nxt) (writeSTRef arena.nextNode (S a.argId)))
-
-public export
-appendFreshRootRegionST : STFnArena s -> List BlockArg -> List (Nat, RegionId) ->
-                          List UOpId -> UOpId -> ST s RegionId
-appendFreshRootRegionST arena args decls stmts term = do
-  rid <- readSTRef arena.nextRgn
-  putRegionST arena (MkRegionNode rid Nothing RgnFnBody args decls stmts term)
-  pure rid
+    modifySTRef arena.nextNode (max (S a.argId)))
 
 public export
 deleteNodeST : STFnArena s -> UOpId -> ST s ()
@@ -346,11 +328,12 @@ enterLoopST : STFnArena s -> RegionNode -> List UOpId -> List (BlockArg, UOpId) 
 enterLoopST arena body initial state = do
   root <- readSTRef arena.nextRgn
   args <- mapListST (\a => do
-    u <- allocFreshNodeIdST arena
+    u <- allotST arena.nextNode
     pure ({argId := u} a)) body.args
   let actuals = map snd state ++ map argId args
   jump <- appendFreshTermST arena root actuals (InstJump body.rgnId)
-  rid <- appendFreshRootRegionST arena args [(length initial, body.rgnId)] initial jump
+  rid <- readSTRef arena.nextRgn
+  putRegionST arena (MkRegionNode rid Nothing RgnFnBody args [(length initial, body.rgnId)] initial jump)
   putRegionST arena ({parent := Just rid, kind := RgnLoop, args := map fst state ++ body.args} body)
   writeSTRef arena.rootRef rid
   pure rid

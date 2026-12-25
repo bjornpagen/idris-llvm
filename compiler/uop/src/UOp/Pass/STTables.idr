@@ -96,6 +96,14 @@ projectionReads resolveId oldValue newValue pays n moved ok =
         rewrite sym (pays u v found) in
         consume us (v :: acc) (trans (sym (plusSuccRightSucc (length us) (length acc))) count) r done
 
+-- Every pass that adds a declaration takes its number from the one supply it keeps.
+export
+allotST : STRef s Nat -> ST s Nat
+allotST supply = do
+  n <- readSTRef supply
+  writeSTRef supply (S n)
+  pure n
+
 -- 1. STNatMap: growable dense Nat -> a slot map (zero-wrapper alias over STTable)
 
 public export STNatMap : (0 s : Type) -> Type -> Type
@@ -196,6 +204,11 @@ fromPairsIdTable cap def kvs = do
   forEachST kvs (\(k, v) => writeIdTable tbl k v)
   pure tbl
 
+||| The end of a numbering that holds `end` numbers and every key.
+public export
+spanning : (a -> Nat) -> (end : Nat) -> List a -> Nat
+spanning key = foldl (\end, x => max end (S (key x)))
+
 -- The same extent that sizes the visited set bounds every scatter key.
 -- Its evidence is computed at quantity zero, including for sparse rows.
 public export
@@ -221,13 +234,10 @@ maxBounds (S x) (S y) =
 
 export
 idExtent : (key : a -> Nat) -> (rows : List a) -> Nat -> IdExtent key rows
-idExtent key rows start = SizedIds (width start rows) (snd (bounds start rows))
+idExtent key rows start = SizedIds (spanning key start rows) (snd (bounds start rows))
   where
-    width : Nat -> List a -> Nat
-    width = foldl (\n, x => max n (S (key x)))
-
     0 bounds : (n : Nat) -> (xs : List a) ->
-               (LTE n (width n xs), All (\x => LT (key x) (width n xs)) xs)
+               (LTE n (spanning key n xs), All (\x => LT (key x) (spanning key n xs)) xs)
     bounds n [] = (reflexive, [])
     bounds n (x :: xs) =
       let (prev, here) = maxBounds n (S (key x))
@@ -296,9 +306,6 @@ newSTWorklist = newWorklistAny
 export newVisitWorklist : (cap : Nat) -> ST s (STWorklist s VisitOnce)
 newVisitWorklist = newWorklistAny
 
-export worklistCap : STWorklist s m -> Nat
-worklistCap (MkSTWorklist cap _ _) = cap
-
 export pushWorklist : STWorklist s m -> Nat -> ST s Bool
 pushWorklist (MkSTWorklist cap stk bs) x =
   ifST (x < cap)
@@ -316,23 +323,11 @@ popWorklist (MkSTWorklist _ stk bs) = do
 export popVisitOnce : STWorklist s VisitOnce -> ST s (Maybe Nat)
 popVisitOnce (MkSTWorklist _ stk _) = popSTVec stk
 
-export isQueued : STWorklist s Requeue -> Nat -> ST s Bool
-isQueued (MkSTWorklist _ _ bs) = testBitST bs
-
 export isVisited : STWorklist s VisitOnce -> Nat -> ST s Bool
 isVisited (MkSTWorklist _ _ bs) = testBitST bs
 
 export visitedSet : STWorklist s VisitOnce -> STBitSet s
 visitedSet (MkSTWorklist _ _ bs) = bs
-
-export worklistLen : STWorklist s m -> ST s Nat
-worklistLen (MkSTWorklist _ stk _) = lenSTVec stk
-
-export worklistEmpty : STWorklist s m -> ST s Bool
-worklistEmpty wl = do n <- worklistLen wl; pure (n == 0)
-
-export clearWorklist : STWorklist s m -> ST s ()
-clearWorklist (MkSTWorklist _ stk bs) = do clearSTVec stk; clearAllST bs
 
 export drainWorklist : (maxSteps : Nat) -> STWorklist s Requeue -> (Nat -> ST s ()) -> ST s ()
 drainWorklist maxSteps wl f =
@@ -349,21 +344,18 @@ drainVisitOnce wl@(MkSTWorklist cap _ _) f =
 export
 data STUnionFind : (0 s : Type) -> Type where
   MkSTUnionFind : (cap : Nat) -> (parent : STArray s cap Int) ->
-                  (comps : STRef s Nat) -> (cur : STRef s Nat) -> STUnionFind s
+                  (cur : STRef s Nat) -> STUnionFind s
 
 readParent : STUnionFind s -> Nat -> ST s Int
-readParent (MkSTUnionFind _ arr _ _) i = do mv <- readSTArrayNat arr i; pure (fromMaybe (-1) mv)
+readParent (MkSTUnionFind _ arr _) i = do mv <- readSTArrayNat arr i; pure (fromMaybe (-1) mv)
 
 export newSTUnionFind : (cap : Nat) -> ST s (STUnionFind s)
 newSTUnionFind cap = do
-  arr <- newSTArray cap (the Int (-1)); comps <- newSTRef cap; cur <- newSTRef (the Nat 0)
-  pure (MkSTUnionFind cap arr comps cur)
-
-export ufCap : STUnionFind s -> Nat
-ufCap (MkSTUnionFind cap _ _ _) = cap
+  arr <- newSTArray cap (the Int (-1)); cur <- newSTRef (the Nat 0)
+  pure (MkSTUnionFind cap arr cur)
 
 export findUF : STUnionFind s -> Nat -> ST s Nat
-findUF uf@(MkSTUnionFind cap arr _ curRef) x =
+findUF uf@(MkSTUnionFind cap arr curRef) x =
   ifST (x < cap)
     (do writeSTRef curRef x
         whileFuelST cap (do
@@ -377,7 +369,7 @@ findUF uf@(MkSTUnionFind cap arr _ curRef) x =
     (pure x)
 
 export unionUF : STUnionFind s -> Nat -> Nat -> ST s Bool
-unionUF uf@(MkSTUnionFind cap arr comps _) x y =
+unionUF uf@(MkSTUnionFind cap arr _) x y =
   ifST (x < cap && y < cap)
     (do rx <- findUF uf x; ry <- findUF uf y
         ifST (rx == ry) (pure False)
@@ -386,22 +378,8 @@ unionUF uf@(MkSTUnionFind cap arr comps _) x y =
               ifST (sx <= sy)
                 (do writeSTArrayNat arr rx merged; writeSTArrayNat arr ry (cast rx))
                 (do writeSTArrayNat arr ry merged; writeSTArrayNat arr rx (cast ry))
-              modifySTRef comps pred; pure True))
+              pure True))
     (pure False)
-
-export sameClassUF : STUnionFind s -> Nat -> Nat -> ST s Bool
-sameClassUF uf x y = do rx <- findUF uf x; ry <- findUF uf y; pure (rx == ry)
-
-export classSizeUF : STUnionFind s -> Nat -> ST s Nat
-classSizeUF uf@(MkSTUnionFind cap _ _ _) x =
-  ifST (x < cap) (do r <- findUF uf x; p <- readParent uf r; pure (cast (negate p))) (pure 1)
-
-export numComponentsUF : STUnionFind s -> ST s Nat
-numComponentsUF (MkSTUnionFind _ _ comps _) = readSTRef comps
-
-export resetUF : STUnionFind s -> ST s ()
-resetUF (MkSTUnionFind cap arr comps _) = do
-  fillSTArray arr (-1); writeSTRef comps cap
 
 ||| Iterative Tarjan over dense vertex IDs. Components are returned sink first.
 export

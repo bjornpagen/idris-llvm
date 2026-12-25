@@ -135,7 +135,7 @@ canRunNativeFast fg =
 
 buildEntryWrapperST : SccMember -> ST s (FnGraph, UOpId, List UOpId)
 buildEntryWrapperST m = do
-  arena <- newEmptyFnArenaST m.slowName (resultType m.result) (length m.origParams + 12) 2
+  arena <- newEmptyFnArenaST m.slowName (resultType m.result)
   initArg <- case m.loopInit of
     Nothing => pure (the (List UOpId) [])
     Just iCv => do
@@ -151,7 +151,7 @@ fastNameOf name = name ++ "__fast"
 
 buildFastTrampolineST : SccMember -> ST s FnGraph
 buildFastTrampolineST m = do
-  arena <- newEmptyFnArenaST m.origName (resultType m.result) (length m.origParams + 6) 1
+  arena <- newEmptyFnArenaST m.origName (resultType m.result)
   params <- frameArgsST arena m.origParams
   cId <- appendFreshPureST arena (TInt W32 Unsigned) 0 []
            (InstConst (CBits W32 Unsigned (maskBits W32 (cast nativeFastBudget))))
@@ -290,7 +290,7 @@ buildRetDispatcherST sccId group fnsVec removedConts arms evidence = do
       retTy = resultType result
   conts <- map reverse (readSTRef group.resumes)
   let size = length conts
-  dfgArena <- newEmptyFnArenaST (retDispName sccId group.ordinal) TUnit 32 (size + 4)
+  dfgArena <- newEmptyFnArenaST (retDispName sccId group.ordinal) TUnit
   arg <- freshArgST dfgArena retTy Owned
   let vVal = arg.argId
   top <- beginDispatchST dfgArena

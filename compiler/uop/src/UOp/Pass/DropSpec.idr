@@ -215,7 +215,7 @@ initEditST fg = do
   pure st
 
 public export freshNodeIdST : EditST s -> ST s UOpId
-freshNodeIdST st = do nid <- readSTRef st.nextNode; writeSTRef st.nextNode (S nid); pure nid
+freshNodeIdST st = allotST st.nextNode
 
 public export freshStmtNodeST : EditST s -> (ty : Ty) -> RegionId -> (xs : List UOpId) -> (ins : Instruction) ->
                                 {auto 0 ok : opRole (instructionOp ins) = RoleStmt} ->
@@ -234,7 +234,7 @@ freshTermNodeST st home srcs ins {ok} = do
   pure nid
 
 public export freshRgnIdST : EditST s -> ST s RegionId
-freshRgnIdST st = do rid <- readSTRef st.nextRgn; writeSTRef st.nextRgn (S rid); pure rid
+freshRgnIdST st = allotST st.nextRgn
 public export delNodesST : EditST s -> List UOpId -> ST s ()
 delNodesST st ids = forEachST ids (deleteNatMap st.nodeMap)
 public export delRgnsST : EditST s -> List RegionId -> ST s (); delRgnsST st ids = forEachST ids (deleteNatMap st.rgnMap)
@@ -302,7 +302,7 @@ makeCloneBitsST nCap ids nds = do
 
 public export collectSubtreeRgnsST : List RegionNode -> Nat -> List RegionId -> ST s (STBitSet s)
 collectSubtreeRgnsST rs cap0 roots = do
-  let cap = foldl (\m, r => max m (S r.rgnId)) cap0 rs
+  let cap = spanning (.rgnId) cap0 rs
   kids <- newSTNatMap cap; forEachST rs (\r => whenJustST r.parent (\p => consNatMap kids p r.rgnId))
   wl <- newVisitWorklist cap; pushAllWorklist wl roots
   drainVisitOnce wl (\r => do cs <- lookupNatMapOr kids r []; pushAllWorklist wl cs)
