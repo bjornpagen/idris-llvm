@@ -65,7 +65,6 @@ public export
 record Evidence where
   constructor RoundTrip
   ttcFormat : Int
-  keyFormat : Bits32
   target : ConcreteTarget
   owner : Image
   proofs : List Image
@@ -178,7 +177,7 @@ field (i,p) = encodeNat i ++ encodeParameter p
 export
 physical : Evidence -> Either Difference Bytes
 physical e = do
-  True <- pure (e.ttcFormat == ttcVersion && e.keyFormat == buildKeySchemaVersion) | _ => Left Format
+  True <- pure (e.ttcFormat == ttcVersion) | _ => Left Format
   [r] <- pure e.realizations | _ => Left Ambiguous
   True <- pure (retained e.cons.erased 0 e.cons.ty == sort (map fst r.fields)) | _ => Left FieldCoverage
   [(_,TChar,Owned),(_,TSum 0,Owned)] <- pure r.fields | _ => Left FieldOrder
@@ -192,7 +191,7 @@ physical e = do
   routed <- traverse route [Kept 0, Forwarded e.into 0, Forwarded e.outOf 0, Kept 1]
   home <- demand e.required
   let abi = encodeParameter (TSum 0, e.receiving) ++ encodeTy (TSum 0)
-  Right (encodeBits64LE (cast e.ttcFormat) ++ encodeBits64LE (cast e.keyFormat) ++
+  Right (encodeBits64LE (cast e.ttcFormat) ++
          concat slots ++ encodeList field r.fields ++ abi ++ [0, effectsToBits e.effects] ++
          home ++ encodeList (encodeList encodeByte) routed)
 

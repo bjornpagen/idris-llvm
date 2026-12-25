@@ -21,11 +21,6 @@ import Typecomb.Core.Cursor
 
 %default total
 
-||| Schema version of the canonical `BuildKey` byte encoding.
-public export
-buildKeySchemaVersion : Bits32
-buildKeySchemaVersion = 2
-
 ||| Opaque 32-octet build identity for a checked module snapshot.
 export
 data BuildKey : Type where
@@ -165,10 +160,9 @@ computeBuildKey : HasIO io =>
                   io BuildKey
 computeBuildKey ttcFmtVersion opts nativeSourceKey modIdent litClass sb deps = liftIO $ do
   (_, dig) <- withTtcInput $ \_, h => do
-    -- 0x01: Format & key schema version
+    -- 0x01: The checker and its format
     updateU8 h 0x01
     updateU64LE h (cast ttcFmtVersion)
-    updateU32LE h buildKeySchemaVersion
     -- 0x02: Resolved module identity
     updateU8 h 0x02
     feedString h (show modIdent)

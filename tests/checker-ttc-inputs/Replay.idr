@@ -72,7 +72,7 @@ fixture : Image -> Image -> Evidence
 fixture b a =
   let char = PrimVal EmptyFC (PrT CharType)
       fn = arrow RigW Explicit
-  in RoundTrip ttcVersion buildKeySchemaVersion (TgtMac MacHost) b [a]
+  in RoundTrip ttcVersion (TgtMac MacHost) b [a]
        (signature "Sequence" "Cons" (fn char (fn family family)))
        (signature "Sequence" "remember" (fn carrier family))
        (signature "Sequence" "forget" (fn family carrier))
@@ -173,7 +173,6 @@ main = do
   reject "package" ({owner.descriptor := p.payload} a)
   reject "module" ({owner.origin := p.origin} a)
   reject "TTC" ({ttcFormat := 2_025_081_600} a)
-  reject "key schema" ({keyFormat := 0} a)
   reject "carrier" ({realizations := [{carrier.full := a.cons.full} (slots [0,1])]} a)
   reject "declaration quantity" ({cons.quantity := Rig0} a)
   let receiver = \q,i,t => {outOf.ty := arrow q i t carrier} a

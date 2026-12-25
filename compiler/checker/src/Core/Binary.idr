@@ -34,20 +34,15 @@ import public Libraries.Utils.Binary
 
 %default covering
 
-||| TTC files can only be compatible if the version number is the same
-||| Update with the current date in YYYY_MM_DD_00 format, or bump the auxiliary
-||| version number if you're changing the version more than once in the same day.
-|||
-||| The checker writes a different TTC from upstream's (no compiled code, no
-||| source hash, no incremental code generator data), so it must refuse
-||| every TTC a stock Idris writes, whatever the date of either. Stock
-||| versions have ten digits; ours carry an eleventh, leading 1, so no
-||| stock version can equal one of ours, and a stock prelude is rejected
-||| when read rather than misread. Ours also hold their extra data as a
-||| blob (`writeTTCFile`), which upstream's do not.
+||| Raise this for every change that can alter what a checked module holds: a
+||| fix in the checker as much as a change of format. A build key names no
+||| other part of the compiler, so a module checked before a fix is reused
+||| after it unless the number differs. It is the date and a count within the
+||| day, after a leading 1 that no stock Idris version has, so a TTC that
+||| stock Idris wrote is refused and never misread.
 export
 ttcVersion : Int
-ttcVersion = 1_2026_12_25_02
+ttcVersion = 1_2026_12_25_03
 
 record TTCFile ctx extra where
   constructor MkTTCFile
