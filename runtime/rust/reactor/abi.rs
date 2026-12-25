@@ -13,8 +13,8 @@ pub(crate) struct Methods {
 }
 
 // Every collector reports the same terminal cancellation. Zero means
-// pending for a poll or acknowledgement for a separate request. Driver
-// errors are negative, including an operating system cancellation.
+// pending for a poll or acknowledgement for a separate request. Refusals
+// are negative.
 pub(crate) const CANCELLED: i32 = 2;
 
 #[repr(u8)]

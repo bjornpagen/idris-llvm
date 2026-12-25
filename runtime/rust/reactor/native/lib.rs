@@ -42,25 +42,18 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Stop {
-    Cancel,
-    Driver(i32),
-}
-
-#[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Running,
-    Draining(Stop),
-    Stopped(Stop),
+    Draining,
+    Stopped,
     Ready,
 }
 
 impl Phase {
-    // The first terminal event holds the owner gate. A later driver
-    // failure cannot replace a cancellation committed during the wait.
-    fn stop(&mut self, why: Stop) {
+    // The first terminal event holds the owner gate.
+    fn cancel(&mut self) {
         if *self == Self::Running {
-            *self = Self::Draining(why);
+            *self = Self::Draining;
         }
     }
 }
@@ -147,7 +140,7 @@ impl Owner {
     }
 
     fn notify(&mut self, slot: *mut Slot) {
-        if matches!(unsafe { (*slot).phase }, Phase::Running | Phase::Draining(_)) {
+        if matches!(unsafe { (*slot).phase }, Phase::Running | Phase::Draining) {
             self.ready.push(slot);
             if self.sleeping {
                 self.sleeping = false;
@@ -164,7 +157,7 @@ impl Owner {
     }
 
     fn request(&mut self, slot: *mut Slot) {
-        unsafe { (*slot).phase.stop(Stop::Cancel) }
+        unsafe { (*slot).phase.cancel() }
         self.notify(slot);
     }
 }
@@ -295,7 +288,7 @@ unsafe fn pass(endpoint: &Endpoint, count: usize) {
             let cancel = endpoint.with(|owner| {
                 owner.drive = Drive::Busy;
                 let draining = match (*slot).phase {
-                    Phase::Draining(reason) => Phase::Stopped(reason),
+                    Phase::Draining => Phase::Stopped,
                     _ if ready => Phase::Ready,
                     _ => return false,
                 };
@@ -324,7 +317,7 @@ unsafe extern "C" fn watch(raw: *const Progress, task: u64, key: u64, abort: boo
         (*endpoint).with(|owner| {
             if owner.idle().is_err() || (*slot).join != Join::Task(task) { return false; }
             (*slot).join = Join::Suspended(task);
-            if matches!((*slot).phase, Phase::Ready | Phase::Stopped(_)) {
+            if matches!((*slot).phase, Phase::Ready | Phase::Stopped) {
                 owner.completed.push(slot);
             } else if abort {
                 owner.request(slot);
@@ -387,26 +380,8 @@ unsafe extern "C" fn turn(raw: *const Progress, park: bool) -> bool {
         Some((owner.driver, owner.timers.first().map(|pair| pair.0), owner.sleeping))
     });
     let Some((driver, deadline, sleep)) = next else { return false };
-    let event = readiness::wait(endpoint, driver, deadline, sleep);
-    let count = endpoint.with(|owner| {
-        // A broken driver can no longer deliver readiness. Drain every
-        // pending owner now, preserving earlier cancellations and results.
-        if let Err(error) = event {
-            let mut slot = owner.live.head;
-            for _ in 0..owner.live.len {
-                unsafe {
-                    if (*slot).phase == Phase::Running {
-                        (*slot).phase = Phase::Draining(Stop::Driver(error));
-                        owner.ready.push(slot);
-                    }
-                    slot = (*slot).links[LIVE].next;
-                }
-            }
-            owner.ready.len
-        } else {
-            usize::from(owner.ready.len != 0)
-        }
-    });
+    readiness::wait(endpoint, driver, deadline, sleep);
+    let count = endpoint.with(|owner| usize::from(owner.ready.len != 0));
     unsafe { pass(endpoint, count) };
     endpoint.with(|owner| {
         owner.drive = Drive::Idle;
@@ -429,13 +404,8 @@ unsafe fn drive(endpoint: &Endpoint, target: *mut Slot, block: bool) -> Phase {
         if phase != Phase::Running {
             return phase;
         }
-        if (pending == 0 || !defer_readiness)
-            && let Err(error) = readiness::wait(endpoint, driver, deadline, block && pending == 0)
-        {
-            return endpoint.with(|_| unsafe {
-                (*target).phase.stop(Stop::Driver(error));
-                (*target).phase
-            });
+        if pending == 0 || !defer_readiness {
+            readiness::wait(endpoint, driver, deadline, block && pending == 0);
         }
         let count = endpoint.with(|owner| owner.ready.len);
         unsafe { pass(endpoint, count) };
@@ -454,11 +424,11 @@ unsafe fn retire(endpoint: &Endpoint, slot: *mut Slot, phase: Phase, output: *mu
         route((*slot).key).with(|routes| routes.remove(slot));
         endpoint.with(|owner| {
             owner.unschedule(slot);
-            if matches!(phase, Phase::Running | Phase::Draining(_)) {
+            if matches!(phase, Phase::Running | Phase::Draining) {
                 owner.pending -= 1;
             }
         });
-        if !matches!(phase, Phase::Stopped(_)) {
+        if phase != Phase::Stopped {
             ((*slot).methods.destroy)((*slot).data, phase == Phase::Ready, output);
         }
         endpoint.with(|owner| owner.live.remove(slot));
@@ -525,7 +495,7 @@ unsafe extern "C" fn idris_rt_reactor_collect(
             }
             owner.drive = Drive::Busy;
             if action == Action::Cancel {
-                (*slot).phase.stop(Stop::Cancel);
+                (*slot).phase.cancel();
             }
             Ok(slot)
         })
@@ -543,8 +513,7 @@ unsafe extern "C" fn idris_rt_reactor_collect(
     match phase {
         Phase::Running => 0,
         Phase::Ready => 1,
-        Phase::Draining(Stop::Driver(error)) | Phase::Stopped(Stop::Driver(error)) => -error,
-        Phase::Draining(Stop::Cancel) | Phase::Stopped(Stop::Cancel) => abi::CANCELLED,
+        Phase::Draining | Phase::Stopped => abi::CANCELLED,
     }
 }
 

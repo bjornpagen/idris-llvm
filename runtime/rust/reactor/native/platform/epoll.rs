@@ -53,7 +53,7 @@ impl Driver {
     }
 
     pub(crate) fn wait(self, ns: Option<u64>) -> IoResult<Option<u64>> {
-        let millis = ns.map_or(-1, |n| n.div_ceil(1_000_000).min(i32::MAX as u64) as i32);
+        let millis = ns.map_or(-1, |n| n.div_ceil(1_000_000) as i32);
         let mut event = mem::MaybeUninit::uninit();
         match unsafe { libc::epoll_wait(self.queue, event.as_mut_ptr(), 1, millis) } {
             -1 => Err(errno()),

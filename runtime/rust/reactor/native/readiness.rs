@@ -6,40 +6,33 @@ use crate::{
     platform::{self, Driver},
 };
 
-// Absolute deadlines survive interrupts, early wakeups and epoll's bounded
-// millisecond timeout. A timer is re-offered by every unfinished poll.
-pub(super) fn wait(endpoint: &Endpoint, driver: Driver, deadline: Option<u64>, block: bool) -> IoResult<()> {
+// The longest single wait that both kernels accept, in nanoseconds.
+const LONGEST: u64 = i32::MAX as u64 * 1_000_000;
+
+// Absolute deadlines survive interrupts, early wakeups and bounded waits.
+// A timer is re-offered by every unfinished poll. The queue and the bound
+// are ours, so a refused wait is an internal error, not anyone's result.
+pub(super) fn wait(endpoint: &Endpoint, driver: Driver, deadline: Option<u64>, block: bool) {
+    let clock = || platform::now().unwrap_or_else(|_| platform::fatal());
     let event = loop {
-        let ns = match (block, deadline) {
-            (false, _) => Some(0),
-            (true, Some(at)) => match platform::now() {
-                Ok(now) => Some(at.saturating_sub(now)),
-                Err(error) => break Err(error),
-            },
-            (true, None) => None,
-        };
-        match driver.wait(ns) {
-            Err(libc::EINTR) => continue,
-            event => break event,
+        let left = |at: u64| at.saturating_sub(clock()).min(LONGEST);
+        match driver.wait(if block { deadline.map(left) } else { Some(0) }) {
+            Ok(event) => break event,
+            Err(libc::EINTR) => {}
+            Err(_) => platform::fatal(),
         }
     };
-    let now = deadline.map(|_| platform::now()).transpose();
+    let now = deadline.map_or(0, |_| clock());
     endpoint.with(|owner| {
         owner.sleeping = false;
-        if let Some(now) = now? {
-            while let Some((at, slot)) = owner.timers.first() {
-                if at > now {
-                    break;
-                }
-                owner.timers.remove(slot);
-                owner.notify(slot);
-            }
+        while let Some((at, slot)) = owner.timers.first() && at <= now {
+            owner.timers.remove(slot);
+            owner.notify(slot);
         }
-        Ok::<(), i32>(())
-    })?;
+    });
     // A stale key cannot deliver a result. Only a fresh syscall on
     // the owned descriptor can complete a transfer.
-    if let Some(key) = event? && key != 0 {
+    if let Some(key) = event && key != 0 {
         route(key).with(|routes| {
             if let Some(slot) = routes.find(key)
                 && core::ptr::eq(unsafe { (*slot).endpoint }, endpoint)
@@ -48,7 +41,6 @@ pub(super) fn wait(endpoint: &Endpoint, driver: Driver, deadline: Option<u64>, b
             }
         });
     }
-    Ok(())
 }
 
 #[unsafe(no_mangle)]
