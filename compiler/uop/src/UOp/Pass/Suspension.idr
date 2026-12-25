@@ -67,18 +67,18 @@ record Rewrite (0 s : Type) where
 
 -- Read and guard at the original force so black holes retain the exact
 -- failure location. The loaded payload stays owned across the busy store.
-replace : Registry s -> Rewrite s -> UOpNode -> ST s (Maybe UOpNode)
+replace : Registry s -> Rewrite s -> UOpNode -> ST s (Either VerifyError UOpNode)
 replace reg edit n = do
   let u = n.nodeId
       h = n.home
   case (n.instr, n.ty, n.src) of
     (InstMemoDelay caf r, TMemo a, caps) => do
-      Just body <- lookupST edit.regions r | Nothing => pure Nothing
-      Just ty <- closeType (closing reg) a | _ => pure Nothing
+      Just body <- lookupST edit.regions r | Nothing => pure (Left (ErrMissingRegion r))
+      Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty
       let sid = family.sid
       cid <- map (2 +) (lenSTVec family.sites)
-      Just depth <- regionDepthST edit.limit edit.regions edit.root r | _ => pure Nothing
+      Right depth <- regionDepthST edit.limit edit.regions edit.root r | Left err => pure (Left err)
       let name = suspensionPrefix ++ show edit.source ++ "_" ++ show u
       _ <- pushSTVec family.sites (MkLambdaSite edit.source sid depth cid u r name (map argSpec body.args))
       v <- readSTRef edit.fresh
@@ -90,9 +90,9 @@ replace reg edit n = do
         insertST edit.before u [v])
       let cell : (k : AllocKind) -> {auto 0 one : allocArity k = 1} -> UOpNode
           cell k {one} = (mkStmtNode u (TIORef (TSum sid)) h [v] (InstAlloc k) {arity = one}).node
-      pure (Just (if caf && reg.staticCells then cell AllocCaf else cell AllocIORef))
+      pure (Right (if caf && reg.staticCells then cell AllocCaf else cell AllocIORef))
     (InstMemoForce loc, a, [ref]) => do
-      Just ty <- closeType (closing reg) a | _ => pure Nothing
+      Right ty <- closeType (closing reg) a | Left err => pure (Left err)
       family <- intern reg ty
       v <- readSTRef edit.fresh
       let t = S v
@@ -102,30 +102,28 @@ replace reg edit n = do
       _ <- pushSTVec edit.extra (mkStmtNode t tagTy h [v] InstTag).node
       _ <- pushSTVec edit.extra (mkStmtNode g tagTy h [t] (InstGuard GuardNonZero CrashSuspensionForcedItself loc)).node
       insertST edit.before u [v,t,g]
-      pure (Just (mkStmtNode u ty h [ref,v] (InstCall (forceName family.sid))).node)
-    _ => do
-      Just ty <- closeType (closing reg) n.ty | _ => pure Nothing
-      pure (Just (withNodeTyAndSrc ty n (sameSrc n.src)))
+      pure (Right (mkStmtNode u ty h [ref,v] (InstCall (forceName family.sid))).node)
+    _ => map (map (\ty => withNodeTyAndSrc ty n (sameSrc n.src))) (closeType (closing reg) n.ty)
 
-prepare : Registry s -> (Nat, FnGraph) -> ST s (Maybe FnGraph)
+prepare : Registry s -> (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
 prepare reg (i, f) =
-  if allClosed Suspensions f then pure (Just f)
-    else do
+  if allClosed Suspensions f then pure (Right f)
+    else map (mapFst (ErrInFunction f.fnName)) $ do
       let env = closing reg
-      Just ret <- closeType env f.retTy | _ => pure Nothing
-      Just rows <- closeRegions env f.regions | _ => pure Nothing
+      Right ret <- closeType env f.retTy | Left err => pure (Left err)
+      Right rows <- closeRegions env f.regions | Left err => pure (Left err)
       let cap = definitionCapacity f
       rm <- loadRgnTblST rows
       next <- newSTRef cap
       edits <- newSTTable cap
       extras <- newSTVec 8
       let edit = Editing i f.root rm (length rows) next edits extras
-      Just ns <- mapStrictST (replace reg edit) f.nodes | Nothing => pure Nothing
+      Right ns <- mapCheckedST (replace reg edit) f.nodes | Left err => pure (Left err)
       added <- toListSTVec edit.extra
       rs <- mapListST (expandStmtsST (\u => do
         Just xs <- lookupST edit.before u | _ => pure [u]
         pure (xs ++ [u]))) rows
-      pure (Just (MkFnGraph f.fnName ret f.root (ns ++ added) rs))
+      pure (Right (MkFnGraph f.fnName ret f.root (ns ++ added) rs))
 
 -- The entry takes the payload that was read. Cache hits do no writes.
 -- On a miss, install Running before the evaluator can observe this cell
@@ -152,7 +150,7 @@ entryPoint f dispatch =
 
 -- Evaluation is a zero-argument closure call over the same environment
 -- representation, relocation and dispatcher as an ordinary application.
-finish : Registry s -> List FnGraph -> List (Nat, List (List Ty)) -> String -> ST s (Either String UIRModule)
+finish : Registry s -> List FnGraph -> List (Nat, List (List Ty)) -> String -> ST s (Either VerifyError UIRModule)
 finish reg originals sums main = do
   families <- map (map snd . reverse) (readSTRef reg.groups)
   entries <- mapListST (\f => do
@@ -167,16 +165,11 @@ finish reg originals sums main = do
   let sites = concatMap (\(f, fam) => map (\site => (site, f.answer)) fam.sites) entries
       indexed = indexFrom 0 originals
   sources <- liftSourcesST fst sites indexed
-  Just impl <- mapStrictST (\(site, answer) => do
-    Just src <- lookupST sources site.fnIdx | _ => pure Nothing
-    Right fn <- extractBodyST src site answer rmap nmap todo regs nodes | _ => pure Nothing
-    pure (Just fn)) (sortBy (\a, b => compareSites (fst a) (fst b)) sites)
-    | Nothing => pure (Left "incomplete suspension body relocation")
-  Just fs <- mapStrictST (\(i,fg) => do
-    Just src <- lookupST sources i | Nothing => pure (Just fg)
-    Right out <- finalizeOrigST src | _ => pure Nothing
-    pure (Just out)) indexed
-    | Nothing => pure (Left "a suspension still references a detached body")
+  Right impl <- mapCheckedST (\(site, answer) => do
+    Just src <- lookupST sources site.fnIdx | _ => pure (Left (ErrMissingNode site.lamNodeId))
+    map (mapFst (ErrInFunction site.liftedName)) (extractBodyST src site answer rmap nmap todo regs nodes))
+    (sortBy (\a, b => compareSites (fst a) (fst b)) sites) | Left err => pure (Left err)
+  Right fs <- finalizeSourcesST sources indexed | Left err => pure (Left err)
   groups <- mapListST (\(f, call) => do
     let shapes = map (map fst . capParams) call.sites
     body <- buildDispatcherST call
@@ -184,13 +177,11 @@ finish reg originals sums main = do
   pure (Right (MkUIRModule main (sums ++ map fst groups) [] (fs ++ concatMap snd groups ++ impl)))
 
 export
-closeSuspensions : Bool -> UIRModule -> Either String UIRModule
+closeSuspensions : Bool -> UIRModule -> Either VerifyError UIRModule
 closeSuspensions statics m = runST (\s => do
   let top = foldl (\k, (i,_) => max k (S i)) 0 m.sums
   groups <- newSTRef {s} []
   let reg = RegistryOf top groups statics
-  Just sums <- mapStrictST (closeSum (closing reg)) m.sums
-    | _ => pure (Left "unresolved closure in suspension layout")
-  Just fns <- mapStrictST (prepare reg) (indexFrom 0 m.fns)
-    | Nothing => pure (Left "missing suspension body")
+  Right sums <- mapCheckedST (closeSum (closing reg)) m.sums | Left err => pure (Left err)
+  Right fns <- mapCheckedST (prepare reg) (indexFrom 0 m.fns) | Left err => pure (Left err)
   finish reg fns sums m.entryName)

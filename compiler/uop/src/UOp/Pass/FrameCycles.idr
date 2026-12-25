@@ -272,7 +272,7 @@ tryInlinePureContST rArm contArgs cfg dfgArena = do
   names <- fromListNatMap (definitionCapacity cfg) (zip root.params contArgs ++ map (\(n, i) => (n.nodeId, i)) numbered)
   Just target <- lookupNatMap names root.term | Nothing => pure Nothing
   scopes <- fromListNatMap (S root.rgnId) [(root.rgnId, rArm)]
-  Just code <- mapStrictST (relocateNodeST names scopes) body | Nothing => pure Nothing
+  Right code <- mapCheckedST (relocateNodeST names scopes) body | Left _ => pure Nothing
   forEachST code (putNodeST dfgArena)
   pure (Just target)
 

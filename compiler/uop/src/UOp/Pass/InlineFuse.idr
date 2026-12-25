@@ -131,9 +131,10 @@ bindFormals fresh (ra :: ras) (p :: rest) = let fa = argFormal p in if fa.argId 
 bindFormals _ _ _ = Nothing
 
 ||| Specialize a consumer directly from checked argument choices.
-export specializeST : Worker -> FnGraph -> List (ParamArg rows env) -> Bool -> ST s (Maybe FnGraph)
+export specializeST : Worker -> FnGraph -> List (ParamArg rows env) -> Bool -> ST s (Either VerifyError FnGraph)
 specializeST w f args retargetSelf = do
-  Just (formals, opened) <- pure (fastRootRegion f >>= (\r => bindFormals (definitionCapacity f) r.args args)) | Nothing => pure Nothing
+  Just (formals, opened) <- pure (fastRootRegion f >>= (\r => bindFormals (definitionCapacity f) r.args args))
+    | Nothing => pure (Left (ErrBadRootRegion f.root))
   let om = SM.fromList (map (\o@(u, _, _, _) => (u, o)) opened)
       (sub, tags) = foldl (\st@(sb, tg), n => case (n.instr, n.src) of
         (InstTag, [p]) => maybe st (\(_, _, c, _) => (sb, SM.insert n.nodeId c tg)) (SM.lookup p om)
@@ -145,7 +146,7 @@ specializeST w f args retargetSelf = do
           Just $ if retargetSelf && isSelfCall f.fnName n1 then retargetCall n1 w.name (concatMap (\u => maybe [u] (\(_, _, _, fs) => fs) (SM.lookup u om)) n1.src) else n1) f.nodes
       rgns1 = map (\r => let r1 = retainBindings r (filter (\u => isNothing (SM.lookup u sub) && isNothing (SM.lookup u tags)) r.stmts) in if r1.rgnId == f.root then { args := formals } r1 else r1) f.regions
   (g2, _) <- foldConstSwitchesST (MkFnGraph w.name f.retTy f.root nodes1 rgns1)
-  pure . Just . dceFn $ case (filter (\(u, _, _, _) => any (\n => elem u n.src) g2.nodes) opened, fastRootRegion g2) of
+  pure . Right . dceFn $ case (filter (\(u, _, _, _) => any (\n => elem u n.src) g2.nodes) opened, fastRootRegion g2) of
     (need@(_ :: _), Just r0) => let built = map (\(u, s, c, fs) => if null fs then ((mkPureNode u (TSum s) g2.root [] (InstConst (CAtom s c))).node, Nothing) else ((mkStmtNode u (TSum s) g2.root fs (InstCon s c FreshCell)).node, Just u)) need in
       { nodes := map Builtin.fst built ++ g2.nodes, regions := replaceRegion (insertBindings r0 (mapMaybe Builtin.snd built ++ r0.stmts)) g2.regions } g2
     _ => g2
@@ -304,7 +305,7 @@ public export data FusionKind = FusedSpine | RoutedExits
 
 ||| Verify every producer exit under `OrderLaw` and complete constructor coverage,
 ||| then materialize workers and lower recursive steps via `spliceAt`.
-export fuseExitsST : {0 rows : ConstructorRows} -> {0 env : TypeEnv} -> {sid : Nat} -> (prod, consumer : FnGraph) -> FuseSplit rows env consumer.fnName sid -> ((n : UOpNode) -> Nat -> ST s (Maybe (CheckedPayload rows env Owned sid n))) -> (UOpNode -> Maybe UOpNode) -> (List (ParamArg rows env) -> Bool -> ST s (Maybe Worker)) -> ((Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe (Worker, FnGraph))) -> ST s (Maybe (Worker, FnGraph, FusionKind))
+export fuseExitsST : {0 rows : ConstructorRows} -> {0 env : TypeEnv} -> {sid : Nat} -> (prod, consumer : FnGraph) -> FuseSplit rows env consumer.fnName sid -> ((n : UOpNode) -> Nat -> ST s (Maybe (CheckedPayload rows env Owned sid n))) -> (UOpNode -> Maybe UOpNode) -> (List (ParamArg rows env) -> Bool -> ST s (Maybe Worker)) -> ((Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))) -> ST s (Maybe (Worker, FnGraph, FusionKind))
 fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
   Just pRoot <- pure (fastRootRegion prod) | Nothing => pure Nothing
   let (rt, bSpecs, aSpecs, slotIdx) = case sp of
@@ -362,14 +363,14 @@ fuseExitsST {sid} prod consumer sp openPay tailBox needWorker regWorker = do
           ToSelf tm ra => (SM.insert tm.nodeId (mkCall tm w.name (ra ++ bIds ++ aIds)) ed, dp)
           ToStep tm rc _ c _ _ _ _ => (SM.insert tm.nodeId (mkCall tm consumer.fnName (bIds ++ [c] ++ aIds)) ed, SM.insert rc () (SM.insert c () dp))) (SM.fromList (mapMaybe id wRows), the (UMap ()) SM.empty) exits
         g0 = MkFnGraph w.name consumer.retTy prod.root (map (\n => fromMaybe n (SM.lookup n.nodeId edits)) prod.nodes) (replaceRegion ({ args $= (++ (bArgs ++ aArgs)) } pRoot) prod.regions)
-    ifST (st == 0) (pure (Just (dceFn g0))) $ do
+    ifST (st == 0) (pure (Right (dceFn g0))) $ do
       ix <- indexBody g0
-      Just rts <- mapStrictST (\case
+      Right rts <- mapCheckedST (\case
         ToStep tm _ ra _ armR _ pl _ => do
-          Just site <- indexedNode ix tm.nodeId | Nothing => pure Nothing
-          Just edit <- spliceAt ix consumer site armR (Just pl) | Nothing => pure Nothing
-          publish ix edit >> pure (Just (mapMaybe (\n => if n.instr == InstTailCall consumer.fnName then Just (n.nodeId, ra) else Nothing) (additions edit)))
-        _ => pure (Just [])) exits | Nothing => pure Nothing
+          Just site <- indexedNode ix tm.nodeId | Nothing => pure (Left (ErrMissingNode tm.nodeId))
+          Just edit <- spliceAt ix consumer site armR (Just pl) | Nothing => pure (Left (ErrBadJumpTarget site.home armR))
+          publish ix edit >> pure (Right (mapMaybe (\n => if n.instr == InstTailCall consumer.fnName then Just (n.nodeId, ra) else Nothing) (additions edit)))
+        _ => pure (Right [])) exits | Left err => pure (Left err)
       g1 <- readBody ix g0
       let retarget = SM.fromList (concat rts)
-      pure (Just (dceFn ({ nodes := mapMaybe (\nd => if isJust (SM.lookup nd.nodeId drops) then Nothing else Just (maybe nd (\ra => mkCall nd w.name (ra ++ removeAt slotIdx nd.src)) (SM.lookup nd.nodeId retarget))) g1.nodes, regions := map (\r => retainBindings r (filter (\u => isNothing (SM.lookup u drops)) r.stmts)) g1.regions } g1)))
+      pure (Right (dceFn ({ nodes := mapMaybe (\nd => if isJust (SM.lookup nd.nodeId drops) then Nothing else Just (maybe nd (\ra => mkCall nd w.name (ra ++ removeAt slotIdx nd.src)) (SM.lookup nd.nodeId retarget))) g1.nodes, regions := map (\r => retainBindings r (filter (\u => isNothing (SM.lookup u drops)) r.stmts)) g1.regions } g1)))

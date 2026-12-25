@@ -114,25 +114,23 @@ buildNodesByRgnTblST nds rCap = do
   forEachST (reverse nds) (\nd => modifyST tbl nd.home (\cur => Just (nd :: fromMaybe [] cur)))
   pure tbl
 
-record STMaybe (0 s : Type) (a : Type) where
-  constructor MkSTMaybe
-  runSTMaybe : ST s (Maybe a)
+record Checked (0 s : Type) (a : Type) where
+  constructor Check
+  runChecked : ST s (Either VerifyError a)
 
-Functor (STMaybe s) where
-  map f (MkSTMaybe m) = MkSTMaybe (map (map f) m)
+Functor (Checked s) where
+  map f (Check m) = Check (map (map f) m)
 
-Applicative (STMaybe s) where
-  pure x = MkSTMaybe (pure (Just x))
-  (MkSTMaybe mf) <*> (MkSTMaybe mx) = MkSTMaybe $ do
-    f <- mf
-    case f of
-      Nothing => pure Nothing
-      Just g  => map (map g) mx
+Applicative (Checked s) where
+  pure x = Check (pure (Right x))
+  (Check mf) <*> (Check mx) = Check $ do
+    Right f <- mf | Left err => pure (Left err)
+    map (map f) mx
 
-Monad (STMaybe s) where
-  MkSTMaybe m >>= f = MkSTMaybe $ do
-    Just x <- m | Nothing => pure Nothing
-    runSTMaybe (f x)
+Monad (Checked s) where
+  Check m >>= f = Check $ do
+    Right x <- m | Left err => pure (Left err)
+    runChecked (f x)
 
 -- Finish in the required order before constructing the sole success value.
 finishMapST : (List b -> c) -> (a -> ST s (Maybe b)) -> List b -> List a -> ST s (Maybe c)
@@ -159,6 +157,24 @@ visitOrder done f rev (x :: xs) = Visit Refl (\y => visitOrder done f (y :: rev)
 public export
 mapStrictST : (a -> ST s (Maybe b)) -> List a -> ST s (Maybe (List b))
 mapStrictST f xs = finishMapST reverse f [] xs
+
+-- Put the results in front of `out`, the last one first.
+revCheckedST : (a -> ST s (Either e b)) -> List b -> List a -> ST s (Either e (List b))
+revCheckedST _ out [] = pure (Right out)
+revCheckedST f out (x :: xs) = do
+  Right y <- f x | Left err => pure (Left err)
+  revCheckedST f (y :: out) xs
+
+||| Abort on the first failed edit. A missing body never shifts a later
+||| function or constructor into the failed slot.
+export
+mapCheckedST : (a -> ST s (Either e b)) -> List a -> ST s (Either e (List b))
+mapCheckedST f xs = map (map reverse) (revCheckedST f [] xs)
+
+||| A lookup that must succeed. The error names the missing key.
+export
+orMissing : (Nat -> e) -> (Nat -> ST s (Maybe a)) -> Nat -> ST s (Either e a)
+orMissing missing find key = map (maybe (Left (missing key)) Right) (find key)
 
 public export
 resolveSubstST : Nat -> STTable s UOpId -> UOpId -> ST s UOpId
@@ -262,35 +278,36 @@ findKnownConST rLim nm rm curR val = do
           Just (sid, cid) => pure (Just (sid, cid, if nd.op == OpCon then nd.src else [])))
 
 -- Cloning and compaction use the same partial substitution. A missing
--- edge denies the entire edit, including when its old index is still live.
+-- edge denies the entire edit, including when its old index is still live,
+-- and the error names that edge.
 Rename : Type -> Type
-Rename s = Nat -> ST s (Maybe Nat)
+Rename s = Nat -> ST s (Either VerifyError Nat)
 
-renameNode : Rename s -> Rename s -> UOpNode -> ST s (Maybe UOpNode)
+renameNode : Rename s -> Rename s -> UOpNode -> ST s (Either VerifyError UOpNode)
 renameNode value label n = do
-  Just u <- value n.nodeId | _ => pure Nothing
-  Just h <- label n.home | _ => pure Nothing
-  Just inputs <- runSTMaybe (remapSrcM (MkSTMaybe . value) n.src) | _ => pure Nothing
-  runSTMaybe (traverseNodeRegions (MkSTMaybe . label) (relabelNode u h n inputs))
+  Right u <- value n.nodeId | Left err => pure (Left err)
+  Right h <- label n.home | Left err => pure (Left err)
+  Right inputs <- runChecked (remapSrcM (Check . value) n.src) | Left err => pure (Left err)
+  runChecked (traverseNodeRegions (Check . label) (relabelNode u h n inputs))
 
-renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Maybe RegionNode)
+renameRegion : Rename s -> Rename s -> RegionNode -> ST s (Either VerifyError RegionNode)
 renameRegion value label r = do
-  Just i <- label r.rgnId | _ => pure Nothing
-  Just p <- runSTMaybe (traverse (MkSTMaybe . label) r.parent) | _ => pure Nothing
-  Just args <- mapStrictST (\a => map (map (\u => {argId := u} a)) (value a.argId)) r.args
-    | _ => pure Nothing
-  Just ds <- mapStrictST (\(j,x) => map (map (j,)) (label x)) r.decls | _ => pure Nothing
-  Just ss <- mapStrictST value r.stmts | _ => pure Nothing
-  Just t <- value r.term | _ => pure Nothing
-  pure (Just (MkRegionNode i p r.kind args ds ss t))
+  Right i <- label r.rgnId | Left err => pure (Left err)
+  Right p <- runChecked (traverse (Check . label) r.parent) | Left err => pure (Left err)
+  Right args <- mapCheckedST (\a => map (map (\u => {argId := u} a)) (value a.argId)) r.args
+    | Left err => pure (Left err)
+  Right ds <- mapCheckedST (\(j,x) => map (map (j,)) (label x)) r.decls | Left err => pure (Left err)
+  Right ss <- mapCheckedST value r.stmts | Left err => pure (Left err)
+  Right t <- value r.term | Left err => pure (Left err)
+  pure (Right (MkRegionNode i p r.kind args ds ss t))
 
 export
-relocateNodeST : STTable s UOpId -> STTable s RegionId -> UOpNode -> ST s (Maybe UOpNode)
-relocateNodeST ns rs = renameNode (lookupST ns) (lookupST rs)
+relocateNodeST : STTable s UOpId -> STTable s RegionId -> UOpNode -> ST s (Either VerifyError UOpNode)
+relocateNodeST ns rs = renameNode (orMissing ErrMissingNode (lookupST ns)) (orMissing ErrMissingRegion (lookupST rs))
 
 export
-relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Maybe RegionNode)
-relocateRegionST ns rs = renameRegion (lookupST ns) (lookupST rs)
+relocateRegionST : STTable s UOpId -> STTable s RegionId -> RegionNode -> ST s (Either VerifyError RegionNode)
+relocateRegionST ns rs = renameRegion (orMissing ErrMissingNode (lookupST ns)) (orMissing ErrMissingRegion (lookupST rs))
 
 ||| Instructions occupy the dense prefix. Block arguments follow, in
 ||| region order. All consumers use the same enumeration, including DCE.
@@ -299,24 +316,27 @@ definitionsOf : FnGraph -> List Definition
 definitionsOf fg = foldr (\n, rest => Result n :: rest)
   (concatMap (\r => map (Argument r.rgnId) r.args) fg.regions) fg.nodes
 
-rebuildST : FnGraph -> Rename s -> Rename s -> List Definition -> List RegionNode ->
-            (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
-rebuildST fg value label ns rs trim = do
-  Just root <- label fg.root | _ => pure Nothing
-  Just nodes <- move value label [] ns | _ => pure Nothing
-  finishMapST (MkFnGraph fg.fnName fg.retTy root nodes)
-              (\r => trim r >>= renameRegion value label) [] rs
+rebuildST : FnGraph -> (Nat -> ST s (Maybe Nat)) -> (Nat -> ST s (Maybe Nat)) ->
+            List Definition -> List RegionNode ->
+            (RegionNode -> ST s RegionNode) -> ST s (Either VerifyError FnGraph)
+rebuildST fg findNode findRegion ns rs trim = map (mapFst (ErrInFunction fg.fnName)) $ do
+  let value = orMissing ErrMissingNode findNode
+      label = orMissing ErrMissingRegion findRegion
+  Right root <- label fg.root | Left err => pure (Left err)
+  Right nodes <- move value label [] ns | Left err => pure (Left err)
+  map (map (MkFnGraph fg.fnName fg.retTy root nodes))
+      (revCheckedST (\r => trim r >>= renameRegion value label) [] rs)
   where
-    move : Rename s -> Rename s -> List UOpNode -> List Definition -> ST s (Maybe (List UOpNode))
-    move _ _ out [] = pure (Just out)
+    move : Rename s -> Rename s -> List UOpNode -> List Definition -> ST s (Either VerifyError (List UOpNode))
+    move _ _ out [] = pure (Right out)
     move v l out (Argument _ _ :: rest) = move v l out rest
     move v l out (Result n :: rest) = do
-      Just m <- renameNode v l n | _ => pure Nothing
+      Right m <- renameNode v l n | Left err => pure (Left err)
       move v l (m :: out) rest
 
 export
 packGraphST : FnGraph -> Survivors s Definition -> Survivors s RegionNode ->
-              (RegionNode -> ST s RegionNode) -> ST s (Maybe FnGraph)
+              (RegionNode -> ST s RegionNode) -> ST s (Either VerifyError FnGraph)
 packGraphST fg ns rs = rebuildST fg (relocate ns.ranks) (relocate rs.ranks) ns.newest rs.newest
 
 -- The wire can give any number to a definition. The inverse map stores
@@ -328,7 +348,7 @@ record Rank (0 rows : List a) where
   0 rest : List a
   0 here : SuffixAt rows ordinal (row :: rest)
 
-sourceRanks : (key : a -> Nat) -> (rows : List a) -> Rename s
+sourceRanks : (key : a -> Nat) -> (rows : List a) -> Nat -> ST s (Maybe Nat)
 sourceRanks key rows =
   let table = number 0 rows Start SM.empty in
   \u => pure (map (.ordinal) (SM.lookup u table))
@@ -350,7 +370,7 @@ packedSource g =
 -- If either namespace has holes, project every edge through the two
 -- complete declaration tables before allocating any dense pass storage.
 export
-packSourceST : FnGraph -> ST s (Maybe FnGraph)
+packSourceST : FnGraph -> ST s (Either VerifyError FnGraph)
 packSourceST fg =
   let ds = definitionsOf fg in
   rebuildST fg (sourceRanks defId ds) (sourceRanks (.rgnId) fg.regions)
@@ -365,7 +385,7 @@ normalizeDenseIds fg =
       let ds = definitionsOf fg
       ns <- rankLive {s} defId ds (idExtent defId ds 0) (\_ => pure True)
       rs <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0) (\_ => pure True)
-      map (fromMaybe fg) (packGraphST fg ns rs pure))
+      map (either (const fg) id) (packGraphST fg ns rs pure))
   where
     isDenseR : Nat -> Nat -> List RegionNode -> Bool
     isDenseR i _ [] = fg.root < i

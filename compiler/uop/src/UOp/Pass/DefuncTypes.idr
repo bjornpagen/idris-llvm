@@ -67,20 +67,6 @@ allClosed k fg = closedTy k fg.retTy
               && all (all (closedTy k . argTy) . args) fg.regions
               && all (closedTy k . (.ty)) fg.nodes
 
-||| Family numbers name declarations. Body and layout errors have no
-||| invented family number, even when the declaration table is empty.
-public export
-data DefuncError
-  = InvalidFamily Nat String
-  | InvalidBody String String
-  | InvalidLayout String
-
-public export
-Show DefuncError where
-  show (InvalidFamily n e) = "closure #" ++ show n ++ ": " ++ e
-  show (InvalidBody name e) = "@" ++ name ++ ": " ++ e
-  show (InvalidLayout e) = e
-
 export
 dispatchNameFor : Nat -> String
 dispatchNameFor cid = "__idris_apply_clos_" ++ show cid

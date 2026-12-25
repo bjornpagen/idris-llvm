@@ -56,20 +56,21 @@ liveCaptures fg regions =
 -- move the computations producing the captured operands, even if a
 -- slot dies. The checked declaration fixes the formal prefix.
 project : STTable s RegionNode -> Maybe (STWorklist s VisitOnce) ->
-          UOpNode -> RegionId -> Nat -> ST s (Maybe (UOpNode, List BlockArg))
+          UOpNode -> RegionId -> Nat -> ST s (Either VerifyError (UOpNode, List BlockArg))
 project regions live n r arity = do
-  Just body <- lookupST regions r | _ => pure Nothing
+  Just body <- lookupST regions r | _ => pure (Left (ErrMissingRegion r))
   let (params, caps) = splitAtN arity body.args
-  if length params /= arity || length caps /= length n.src then pure Nothing
+  if length params /= arity || length caps /= length n.src
+    then pure (Left (ErrTypeMismatch n.nodeId (TCRRegionArgMismatch r)))
     else case live of
-      Nothing => pure (Just (n, caps))
+      Nothing => pure (Right (n, caps))
       Just demand => do
         kept <- filterListST (\(_, a) => isVisited demand a.argId) (zip n.src caps)
-        if length kept == length caps then pure (Just (n, caps))
+        if length kept == length caps then pure (Right (n, caps))
           else do
             let (xs, ps) = unzip kept
             insertST regions r ({args := params ++ ps} body)
-            pure (Just (pruneCaptureNode xs n, ps))
+            pure (Right (pruneCaptureNode xs n, ps))
 
 record FamilyRow where
   constructor Row
@@ -201,11 +202,11 @@ liftedNameFor i u = "__idris_lam_" ++ show i ++ "_" ++ show u
 
 collectFn : STTable s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
             STRef s (SM.SortedMap String Returned) ->
-            (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
+            (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
 collectFn families environments makers (i, fg) =
   if not (any (isJust . target) fg.nodes)
     then pure (Right fg)
-    else do
+    else map (mapFst (ErrInFunction fg.fnName)) $ do
       regions <- loadRgnTblST fg.regions
       live <- liveCaptures fg regions
       entries <- newSTRef SM.empty
@@ -224,42 +225,36 @@ collectFn families environments makers (i, fg) =
       case live of
         Nothing => pure (Right (withGraphNodes nodes fg))
         Just _ => do
-          Just rs <- mapStrictST (lookupST regions . (.rgnId)) fg.regions
-            | _ => pure (Left (InvalidBody fg.fnName "missing captured region"))
-          pure (Right (withGraphBody nodes rs fg))
+          rs <- mapCheckedST (orMissing ErrMissingRegion (lookupST regions) . (.rgnId)) fg.regions
+          pure (map (\rows => withGraphBody nodes rows fg) rs)
   where
     collect : STTable s RegionNode -> Nat -> Maybe (STWorklist s VisitOnce) ->
               STRef s (SM.SortedMap UOpId Environment) ->
               STRef s (List (String, RegionId)) ->
-              UOpNode -> ST s (Either DefuncError UOpNode)
+              UOpNode -> ST s (Either VerifyError UOpNode)
     collect regions limit live entries lifted nd =
-      let bad : String -> ST s (Either DefuncError UOpNode)
-          bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
       case nd.instr of
         InstLambda cid r => do
-          Just row <- lookupST families cid | _ => pure (Left (InvalidFamily cid "undeclared lambda"))
-          Just (out, ps) <- project regions live nd r (length row.family.sig.argParams)
-            | _ => bad "lost lambda capture slots"
-          Just depth <- regionDepthST limit regions fg.root r
-            | _ => bad "lambda body has no path to the root"
+          Just row <- lookupST families cid | _ => pure (Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredLambda))
+          Right (out, ps) <- project regions live nd r (length row.family.sig.argParams)
+            | Left err => pure (Left err)
+          Right depth <- regionDepthST limit regions fg.root r | Left err => pure (Left err)
           let name = liftedNameFor i nd.nodeId
               site = MkLambdaSite i cid depth row.nextTag nd.nodeId r name (map argSpec ps)
           whenJustST (environment site out.src) (\env => modifySTRef entries (SM.insert nd.nodeId env))
           modifySTRef lifted ((name, r) ::)
           insertST families cid ({ nextTag $= S, family->sites $= (site ::) } row)
           pure (Right out)
-        InstMemoDelay _ r => do
-          Just (out, _) <- project regions live nd r 0 | _ => bad "lost delay capture slots"
-          pure (Right out)
+        InstMemoDelay _ r => map (map fst) (project regions live nd r 0)
         _ => pure (Right nd)
 
 -- Visit regions parent-before-child and statements in execution order so a
 -- resolved `apply -> call` updates `defs` before downstream curried `apply`s.
 resolveFn : SM.SortedMap String Application -> SM.SortedMap String Returned ->
             STTable s FamilyRow -> STTable s (SM.SortedMap UOpId Environment) ->
-            (Nat, FnGraph) -> ST s (Either DefuncError FnGraph)
+            (Nat, FnGraph) -> ST s (Either VerifyError FnGraph)
 resolveFn consumers makers families environments (i, fg) =
-  if not (any relevant fg.nodes) then pure (Right fg) else do
+  if not (any relevant fg.nodes) then pure (Right fg) else map (mapFst (ErrInFunction fg.fnName)) $ do
     ready <- lookupST environments i
     defs <- definitionTableST fg
     let rCap = regionCapacity fg
@@ -270,7 +265,7 @@ resolveFn consumers makers families environments (i, fg) =
     wl <- newVisitWorklist rCap
     _ <- pushWorklist wl fg.root
     updated <- newSTTable (definitionCapacity fg)
-    errRef <- newSTRef (the (Maybe DefuncError) Nothing)
+    errRef <- newSTRef (the (Maybe VerifyError) Nothing)
     let envMap = fromMaybe SM.empty ready
         depth = length fg.nodes
         visitUid : UOpId -> ST s ()
@@ -315,16 +310,16 @@ resolveFn consumers makers families environments (i, fg) =
         _ => retargetCall nd name inputs))
 
     call : SM.SortedMap UOpId Environment -> STTable s Definition -> Nat -> UOpNode ->
-           ST s (Either DefuncError UOpNode)
+           ST s (Either VerifyError UOpNode)
     call ready defs depth nd =
-      let bad : String -> ST s (Either DefuncError UOpNode)
-          bad msg = pure (Left (InvalidBody fg.fnName ("v" ++ show nd.nodeId ++ " " ++ msg))) in
+      let bad : TypeCheckReason -> ST s (Either VerifyError UOpNode)
+          bad why = pure (Left (ErrTypeMismatch nd.nodeId why)) in
       case nd.instr of
         InstApply => do
-          let u :: args = nd.src | [] => bad "has no closure operand"
-          Just value <- lookupST defs u | _ => bad ("lost operand v" ++ show u)
-          let TClosure cid = defTy value | _ => bad "lost closure type"
-          Just row <- lookupST families cid | _ => pure (Left (InvalidFamily cid "undeclared application"))
+          let u :: args = nd.src | [] => bad (TCRInvalidApplyTarget [])
+          Just value <- lookupST defs u | _ => pure (Left (ErrMissingNode u))
+          let TClosure cid = defTy value | ty => bad (TCRInvalidApplyTarget [ty])
+          Just row <- lookupST families cid | _ => pure (Left (ErrClosureSigMismatch nd.nodeId cid ClosUndeclaredApply))
           Nothing <- enter ready defs depth nd u args (ForceAt cid []) | Just hit => pure (Right hit)
           insertST families cid ({ calls $= S } row)
           pure (Right nd)
@@ -1159,7 +1154,7 @@ partitionDispatches m originals families = do
   emitNarrowedDispatchesST ctx indexed families appReach
 
 export
-collectPlan : UIRModule -> ST s (Either DefuncError (List FnGraph, List ResolvedFamily, List ResolvedFamily, Nat))
+collectPlan : UIRModule -> ST s (Either VerifyError (List FnGraph, List ResolvedFamily, List ResolvedFamily, Nat))
 collectPlan m = do
   let start = foldl (\n, (sid, _) => max n (S sid)) 0 m.sums
   families <- newSTTable (length m.closures)

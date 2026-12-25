@@ -746,14 +746,12 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   forEachST body (\nd => do
     nid <- allocFreshNodeIdST contArena
     insertNatMap nodeRemap nd.nodeId nid)
-  Just code <- mapStrictST (relocateNodeST nodeRemap rgnRemap) body
-    | Nothing => failed "incomplete node, source or instruction relocation"
-  Just children <- mapStrictST (relocateRegionST nodeRemap rgnRemap) regions
-    | Nothing => failed "incomplete region, parent or statement relocation"
+  Right code <- mapCheckedST (relocateNodeST nodeRemap rgnRemap) body | Left err => failed (show err)
+  Right children <- mapCheckedST (relocateRegionST nodeRemap rgnRemap) regions | Left err => failed (show err)
   Just stmts <- mapStrictST (lookupNatMap nodeRemap . (.nodeId)) prelude
     | Nothing => failed "unmapped root statement"
-  Just suffix <- relocateRegionST nodeRemap rgnRemap ({ args := [], parent := Nothing } after)
-    | Nothing => failed "incomplete continuation spine"
+  Right suffix <- relocateRegionST nodeRemap rgnRemap ({ args := [], parent := Nothing } after)
+    | Left err => failed (show err)
   moved <- filterListST (containsNatMap nodeRemap . terminal) grants
   Just copied <- mapStrictST (copyGrantST nodeRemap) moved
     | Nothing => failed "incomplete frame loan relocation"

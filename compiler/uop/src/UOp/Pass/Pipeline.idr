@@ -52,9 +52,9 @@ mapLeft _ (Right x) = Right x
 public export
 data PipelineError
   = ErrVerifyStage String VerifyError
-  | ErrDefunc DefuncError
-  | ErrSuspension String
-  | ErrDemand String
+  | ErrDefunc VerifyError
+  | ErrSuspension VerifyError
+  | ErrDemand VerifyError
   | ErrDirectResult String
   | ErrFrames String
   | ErrPerceusStage String OwnershipError
@@ -64,9 +64,9 @@ data PipelineError
 public export
 Show PipelineError where
   show (ErrVerifyStage stg e)  = "verify failed at " ++ stg ++ ": " ++ show e
-  show (ErrSuspension err)     = "suspension conversion failed: " ++ err
+  show (ErrSuspension err)     = "suspension conversion failed: " ++ show err
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
-  show (ErrDemand e)           = "cannot plan constructor demand: " ++ e
+  show (ErrDemand e)           = "cannot plan constructor demand: " ++ show e
   show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
   show (ErrFrames e)         = "cannot lower recursive frames: " ++ e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e

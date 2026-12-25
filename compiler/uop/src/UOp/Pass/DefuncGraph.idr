@@ -98,52 +98,33 @@ mutual
     pure (Just (Element (a :: rest) (rewrite ok in good)))
 
 export
-closeType : Closing s k -> Ty -> ST s (Maybe Ty)
-closeType env ty = do
-  Just (Element t _) <- convert env ty | _ => pure Nothing
-  pure (Just t)
+closeType : Closing s k -> Ty -> ST s (Either VerifyError Ty)
+closeType env ty = map (maybe (Left (ErrOpenType ty)) (Right . fst)) (convert env ty)
 
 export
-closeRegions : Closing s k -> List RegionNode -> ST s (Maybe (List RegionNode))
-closeRegions env = mapStrictST (\r => do
-  Just args <- mapStrictST (\a => do
-    Just t <- closeType env a.argTy | _ => pure Nothing
-    pure (Just ({argTy := t} a))) r.args | _ => pure Nothing
-  pure (Just ({args := args} r)))
+closeRegions : Closing s k -> List RegionNode -> ST s (Either VerifyError (List RegionNode))
+closeRegions env = mapCheckedST (\r =>
+  map (map (\args => {args := args} r))
+      (mapCheckedST (\a => map (map (\t => {argTy := t} a)) (closeType env a.argTy)) r.args))
 
 export
-closeSum : Closing s k -> (Nat, List (List Ty)) -> ST s (Maybe (Nat, List (List Ty)))
-closeSum env (sid, cs) = do
-  Just rows <- mapStrictST (\fields => do
-    Just (Element ts _) <- convertList env fields | _ => pure Nothing
-    pure (Just ts)) cs | _ => pure Nothing
-  pure (Just (sid,rows))
+closeSum : Closing s k -> (Nat, List (List Ty)) -> ST s (Either VerifyError (Nat, List (List Ty)))
+closeSum env (sid, cs) = map (map (sid,)) (mapCheckedST (\fields =>
+  map (maybe (Left (ErrOpenType (TSum sid))) (Right . fst)) (convertList env fields)) cs)
 
 ||| A lift must reach this function's root. The containing region count
 ||| bounds a simple parent path. A cycle or an absent parent is an error.
 export
-regionDepthST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s (Maybe Nat)
+regionDepthST : Nat -> STTable s RegionNode -> RegionId -> RegionId -> ST s (Either VerifyError Nat)
 regionDepthST limit rm root = walk limit 0
   where
-    walk : Nat -> Nat -> RegionId -> ST s (Maybe Nat)
-    walk Z _ _ = pure Nothing
+    walk : Nat -> Nat -> RegionId -> ST s (Either VerifyError Nat)
+    walk Z _ r = pure (Left (ErrCyclicRegionTree r))
     walk (S fuel) depth r = do
-      Just row <- lookupST rm r | Nothing => pure Nothing
+      Just row <- lookupST rm r | Nothing => pure (Left (ErrMissingRegion r))
       case row.parent of
-        Nothing => pure (if r == root && row.kind == RgnFnBody then Just depth else Nothing)
+        Nothing => pure (if r == root && row.kind == RgnFnBody then Right depth else Left (ErrOrphanRegion r))
         Just parent => walk fuel (S depth) parent
-
-||| Abort on the first failed edit. A missing body never shifts a later
-||| function or constructor into the failed slot.
-export
-mapCheckedST : (a -> ST s (Either e b)) -> List a -> ST s (Either e (List b))
-mapCheckedST f = go []
-  where
-    go : List b -> List a -> ST s (Either e (List b))
-    go rev [] = pure (Right (reverse rev))
-    go rev (x :: xs) = do
-      Right y <- f x | Left err => pure (Left err)
-      go (y :: rev) xs
 
 -- Domain-specific node rewrite helpers & checked `FnBuildST` graph builder
 
@@ -282,15 +263,13 @@ numberValueST next tbl old = do
 ||| a removed/stale node or region handle.
 public export
 compactFnGraphCheckedST : FnGraph -> STBitSet s -> STBitSet s ->
-                          (UOpId -> ST s Bool) -> ST s (Either String FnGraph)
+                          (UOpId -> ST s Bool) -> ST s (Either VerifyError FnGraph)
 compactFnGraphCheckedST fg rmNodeBits rmRgnBits unschedule = do
   let ds = definitionsOf fg
   nodes <- rankLive defId ds (idExtent defId ds 0) keep
   regions <- rankLive (.rgnId) fg.regions (idExtent (.rgnId) fg.regions 0)
                       (\r => map not (testBitST rmRgnBits r.rgnId))
-  Just out <- packGraphST fg nodes regions (expandStmtsST retain)
-    | Nothing => pure (Left ("compactFnGraph(" ++ fg.fnName ++ "): stale reference to removed definition or region"))
-  pure (Right out)
+  packGraphST fg nodes regions (expandStmtsST retain)
   where
     keep : Definition -> ST s Bool
     keep (Argument r _) = map not (testBitST rmRgnBits r)

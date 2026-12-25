@@ -169,8 +169,8 @@ dceAndCompactFn permit fg =
        let liveN = visitedSet nodeWL; liveR = visitedSet rgnWL
        nodes <- rankLive defId definitions nodeIds (testBitST liveN . defId)
        regions <- rankLive (.rgnId) fg.regions regionIds (testBitST liveR . rgnId)
-       Just out <- packGraphST fg nodes regions (trim liveN liveR)
-         | Nothing => pure (fg, 0)
+       Right out <- packGraphST fg nodes regions (trim liveN liveR)
+         | Left _ => pure (fg, 0)
        pure (out, minus (length definitions) nodes.count))
   where
     trim : STBitSet s -> STBitSet s -> RegionNode -> ST s RegionNode

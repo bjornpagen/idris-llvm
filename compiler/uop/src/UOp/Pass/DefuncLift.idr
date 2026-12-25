@@ -96,7 +96,7 @@ collectLiveSubtreeST st rootR stk out = do
 
 export
 extractBodyST : OrigST s -> LambdaSite -> Ty -> STTable s RegionId -> STTable s UOpId ->
-                STVec s RegionId -> STVec s RegionId -> STVec s UOpId -> ST s (Either String FnGraph)
+                STVec s RegionId -> STVec s RegionId -> STVec s UOpId -> ST s (Either VerifyError FnGraph)
 extractBodyST st site ty rMap nMap stk subRVec subNVec = do
   subRgns <- collectLiveSubtreeST st site.bodyRgn stk subRVec
   clearSTVec subNVec
@@ -118,42 +118,42 @@ extractBodyST st site ty rMap nMap stk subRVec subNVec = do
       retain u = do
         gone <- testBitST st.zeroCap u
         pure (if gone then [] else [u])
-      move : RegionId -> ST s (Maybe RegionNode)
+      move : RegionId -> ST s (Either VerifyError RegionNode)
       move oldR = do
-        Just r <- lookupST st.rgnTbl oldR | _ => pure Nothing
+        Right r <- orMissing ErrMissingRegion (lookupST st.rgnTbl) oldR | Left err => pure (Left err)
         let parent = if oldR == site.bodyRgn then {parent := Nothing, kind := RgnFnBody} r else r
         expandStmtsST retain parent >>= relocateRegionST nMap rMap
-      bad = "liftLambda(" ++ site.liftedName ++ "): incomplete lexical relocation"
-  Just root <- lookupST rMap site.bodyRgn | _ => pure (Left bad)
-  Just lRgns <- mapStrictST move subRgns | _ => pure (Left bad)
-  Just lNodes <- mapStrictST (\u => do
-    Just nd <- lookupST st.nodeTbl u | _ => pure Nothing
-    relocateNodeST nMap rMap nd) subNodes | _ => pure (Left bad)
+  Right root <- orMissing ErrMissingRegion (lookupST rMap) site.bodyRgn | Left err => pure (Left err)
+  Right lRgns <- mapCheckedST move subRgns | Left err => pure (Left err)
+  Right lNodes <- mapCheckedST (\u => do
+    Right nd <- orMissing ErrMissingNode (lookupST st.nodeTbl) u | Left err => pure (Left err)
+    relocateNodeST nMap rMap nd) subNodes | Left err => pure (Left err)
   forEachST subNodes (setBitST st.rmNodes)
   pure (Right (MkFnGraph site.liftedName ty root lNodes lRgns))
 
 public export
-liftOneLambdaST : STTable s (OrigST s) -> STTable s ResolvedFamily ->
-                  STTable s RegionId -> STTable s UOpId -> STVec s RegionId -> STVec s RegionId ->
-                  STVec s UOpId -> LambdaSite -> ST s (Either String FnGraph)
-liftOneLambdaST origTbl famsTbl rMap nMap stk subRVec subNVec site = do
-  let bad = "missing lambda " ++ site.liftedName
-  Just st <- lookupST origTbl site.fnIdx | _ => pure (Left bad)
-  Just fam <- lookupST famsTbl site.closId | _ => pure (Left bad)
+liftOneLambdaST : STTable s (OrigST s) -> STTable s RegionId -> STTable s UOpId ->
+                  STVec s RegionId -> STVec s RegionId -> STVec s UOpId ->
+                  (ResolvedFamily, LambdaSite) -> ST s (Either VerifyError FnGraph)
+liftOneLambdaST origTbl rMap nMap stk subRVec subNVec (fam, site) = do
+  let bad = Left (ErrMissingNode site.lamNodeId)
+  Just st <- lookupST origTbl site.fnIdx | _ => pure bad
   Right liftedFn <- extractBodyST st site fam.sig.resTy rMap nMap stk subRVec subNVec
     | Left e => pure (Left e)
   let isZeroCap = isNil site.capParams
-  Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure (Left bad)
+  Just lam <- lookupST st.nodeTbl site.lamNodeId | _ => pure bad
   insertST st.nodeTbl site.lamNodeId (retargetLambdaToClosureCtor fam.sumId site.ctorId isZeroCap lam)
   whenST isZeroCap (setBitST st.zeroCap site.lamNodeId)
   pure (Right liftedFn)
 
-public export
-finalizeOrigST : OrigST s -> ST s (Either String FnGraph)
-finalizeOrigST st = do
-  Just nodes <- mapStrictST (lookupST st.nodeTbl . (.nodeId)) st.graph.nodes
-    | _ => pure (Left ("lost a definition in @" ++ st.graph.fnName))
-  compactFnGraphCheckedST (withGraphNodes nodes st.graph) st.rmNodes st.rmRgns (testBitST st.zeroCap)
+-- A function without a site keeps its graph.
+export
+finalizeSourcesST : STTable s (OrigST s) -> List (Nat, FnGraph) -> ST s (Either VerifyError (List FnGraph))
+finalizeSourcesST sources = mapCheckedST (\(i, fg) => do
+  Just st <- lookupST sources i | _ => pure (Right fg)
+  Right nodes <- mapCheckedST (orMissing ErrMissingNode (lookupST st.nodeTbl) . (.nodeId)) fg.nodes
+    | Left err => pure (Left (ErrInFunction fg.fnName err))
+  compactFnGraphCheckedST (withGraphNodes nodes fg) st.rmNodes st.rmRgns (testBitST st.zeroCap))
 
 buildDispatcherCoreST : Bool -> ResolvedFamily -> ST s FnGraph
 buildDispatcherCoreST exactSingle fam = do

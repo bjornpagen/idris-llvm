@@ -108,7 +108,8 @@ transfers ws es g =
 
 -- The worklist deduplicates at insertion. Independently check closure
 -- over the recorded rows, including entry and every unknown-argument fan.
-reachable : Nat -> Workers -> List FnGraph -> ST s (Either String (STBitSet s))
+-- A target outside the numbered arms is an error too.
+reachable : Nat -> Workers -> List FnGraph -> ST s (Either VerifyError (STBitSet s))
 reachable cap ws fs = do
   es <- newSTTable cap
   forEachST (SM.toList ws) (\(_, d) => insertST es d.base (map snd d.order))
@@ -116,15 +117,19 @@ reachable cap ws fs = do
   wl <- newVisitWorklist cap
   _ <- pushWorklist wl 0
   drainVisitOnce wl (\i => lookupOrST es i [] >>= pushAllWorklist wl)
-  rows <- toListST es
-  closed <- allListST (\(i, vs) => do
-    live <- isVisited wl i
-    ifST live (allListST (isVisited wl) vs) (pure True)) rows
-  pure (if closed then Right (visitedSet wl) else Left "constructor transition set is not closed")
+  live <- toListST es >>= filterListST (isVisited wl . fst)
+  lost <- filterListST (map not . isVisited wl) (concatMap snd live)
+  pure (case lost of
+    [] => Right (visitedSet wl)
+    i :: _ => Left (maybe (ErrMissingRegion i) (\(name, r, _) => ErrInFunction name (ErrOrphanRegion r))
+                          (find (\(_, _, at) => at == i) arms)))
+  where
+    arms : List (String, RegionId, Nat)
+    arms = concatMap (\(name, d) => (name, d.root, d.base) :: map (name,) d.order) (SM.toList ws)
 
 -- No DCE of statements or operands here. Keep every region structurally
 -- reachable through the new terminator and the original statements.
-retain : FnGraph -> Either String FnGraph
+retain : FnGraph -> Either VerifyError FnGraph
 retain g = runST (\s => do
   ns <- loadNodeTblST {s} g.nodes
   rs <- loadRgnTblST g.regions
@@ -285,24 +290,24 @@ selectorOnly : Dispatch -> UOpNode -> Bool
 selectorOnly d n = n.nodeId == d.term || not (elem d.scrutinee n.src)
 
 project : (g : FnGraph) -> (d : Dispatch) -> (0 exclusive : So (all (selectorOnly d) g.nodes)) ->
-          RegionId -> List RegionId -> Either String FnGraph
+          RegionId -> List RegionId -> Either VerifyError FnGraph
 project g d _ def rs = do
   let live = SS.fromList rs
       cs = filter (\(_, r) => SS.contains r live && r /= def) d.cases
-  if null cs then splice def >>= retain else do
+  if null cs then mapFst (ErrInFunction g.fnName) (splice def) >>= retain else do
     let next = (mkTermNode d.term d.root [d.scrutinee] (InstSwitch cs def)).node
     retain ({ nodes $= replaceNode next } g)
   where
-    err : String
-    err = g.fnName ++ " failed to project constructor dispatch"
+    spine : RegionNode -> Either VerifyError (List SpineItem)
+    spine = mapFst (\(ErrInvalidDeclOffset r) => ErrBadRootRegion r) . orderedSpine
 
-    splice : RegionId -> Either String FnGraph
+    splice : RegionId -> Either VerifyError FnGraph
     splice r = do
-      Just arm <- pure (lookupRegion r g.regions) | Nothing => Left err
-      if arm.parent /= Just g.root || not (null arm.args) then Left err else do
-        Just root <- pure (fastRootRegion g) | Nothing => Left err
-        before <- either (Left . show) Right (orderedSpine root)
-        after <- either (Left . show) Right (orderedSpine arm)
+      Just arm <- pure (lookupRegion r g.regions) | Nothing => Left (ErrMissingRegion r)
+      if arm.parent /= Just g.root || not (null arm.args) then Left (ErrBadChildRegion g.root r) else do
+        Just root <- pure (fastRootRegion g) | Nothing => Left (ErrMissingRegion g.root)
+        before <- spine root
+        after <- spine arm
         let merged = withSpine ({term := arm.term} root) (before ++ after)
         let move = \n => if n.home == r then rehomeNode g.root n else n
             adopt = \b => if b.rgnId == g.root then merged
@@ -313,27 +318,27 @@ project g d _ def rs = do
 -- Compaction can renumber the root and its arguments. Keep the external
 -- identity and prove agreement on the parameters in declaration order.
 rebind : (f : FnGraph) -> FnGraph ->
-         Either String (Subset FnGraph (\g => graphSignature g = graphSignature f))
+         Either VerifyError (Subset FnGraph (\g => graphSignature g = graphSignature f))
 rebind f g = install f.rootArgs g.rootArgs Refl Refl
   where
     install : (xs,ys : Maybe (List BlockArg)) ->
               (0 before : f.rootArgs = xs) -> (0 after : g.rootArgs = ys) ->
-              Either String (Subset FnGraph (\h => graphSignature h = graphSignature f))
+              Either VerifyError (Subset FnGraph (\h => graphSignature h = graphSignature f))
     install (Just xs) (Just ys) before after =
       case argumentAgreement ys xs of
-        ENo _ => Left (f.fnName ++ " changed its argument contract during projection")
+        ENo _ => Left (ErrInFunction f.fnName (ErrBadRootRegion g.root))
         EYes same =>
           let 0 sides : Maybe (List BlockArg) -> List (Ty, OwnershipMode)
               sides = \args => maybe [] (map argSpec) args
           in Right (Element (MkFnGraph f.fnName f.retTy g.root g.nodes g.regions)
               (cong (\ps => MkFnSig f.fnName ps f.retTy)
                     (trans (cong sides after) (trans same (sym (cong sides before))))))
-    install _ _ _ _ = Left (f.fnName ++ " lost its entry during projection")
+    install _ _ _ _ = Left (ErrInFunction f.fnName (ErrMissingRegion g.root))
 
 -- Only rewritten entries are owed. Discovery reads the original module
 -- throughout. Retained rows are the original graph values.
 export
-optimizeTransitions : (m : UIRModule) -> Either String (BodyRevision (\_ => ()) m.fns)
+optimizeTransitions : (m : UIRModule) -> Either VerifyError (BodyRevision (\_ => ()) m.fns)
 optimizeTransitions m = do
   let demands = observeCalls m
       (cap, ws) = foldl (indexWorker demands) (1, SM.empty) m.fns
@@ -345,7 +350,7 @@ optimizeTransitions m = do
     unchanged [] = Unedited
     unchanged (_ :: fs) = RetainedBody () (unchanged fs)
 
-    edit : STBitSet s -> Workers -> FnGraph -> ST s (Either String (Maybe FnGraph))
+    edit : STBitSet s -> Workers -> FnGraph -> ST s (Either VerifyError (Maybe FnGraph))
     edit seen ws g = do
       Just d <- pure (SM.lookup g.fnName ws) | Nothing => pure (Right Nothing)
       full <- testBitST seen d.base
@@ -361,7 +366,7 @@ optimizeTransitions m = do
     lower : STBitSet s -> Workers -> (fs, out, todo : List FnGraph) ->
             (0 resume : (xs,ys : List FnGraph) -> BodyEdits (\_ => ()) fs xs ys ->
                        BodyEdits (\_ => ()) m.fns (reverseOnto xs out) (reverseOnto ys todo)) ->
-            ST s (Either String (BodyRevision (\_ => ()) m.fns))
+            ST s (Either VerifyError (BodyRevision (\_ => ()) m.fns))
     lower _ _ [] out todo resume =
       pure (Right (Revised (reverseOnto [] out) (reverseOnto [] todo) (resume [] [] Unedited)))
     lower seen ws (f :: more) out todo resume = do

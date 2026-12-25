@@ -57,7 +57,7 @@ record Planner (0 s : Type) (rows : ConstructorRows) (env : TypeEnv) where
   emit      : STRef s (SM.SortedMap (Nat, List (Maybe (Nat, Nat))) (Maybe (Worker, Work)), List FnGraph, Nat, InlineStats)
   routes    : STRef s (SM.SortedMap (Nat, Nat, (Nat, List (Maybe (Nat, Nat)))) (Maybe (Worker, Maybe (Consumer rows))))
   optNotes  : OptNoteLog s
-  error     : STRef s (Maybe String)
+  error     : STRef s (Maybe VerifyError)
 measure : FnGraph -> Work
 measure f = foldl (\(MkWork ft st cn), n => MkWork (S ft) (st + if n.op == OpSwitch then 8 else if n.op == OpCall || n.op == OpTailCall then 6 else if n.op == OpTag || n.op == OpField then 2 else 0)
   (if n.op == OpCon && not (isStaticCell n) then S cn else cn)) (MkWork (2 * length f.regions) 0 0) f.nodes
@@ -132,11 +132,11 @@ argument st callerNm scope (ObservedSlot a sid om eq fwds, u) = lookupST scope.n
   readIdTableOr scope.uses u 0 >>= openPayload st callerNm sid om fwds n >>= pure . maybe (PassArg a u, (0, 0, 0)) (\(pay, g) => (OpenArg a sid om pay eq, g)))
 argument _ _ _ (PlainSlot a, u) = pure (PassArg a u, (0, 0, 0))
 argument _ _ _ (FoldingSlot a _ _ _, u) = pure (PassArg a u, (0, 0, 0))
-register : Planner s rows env -> (Worker -> ST s (Maybe FnGraph)) -> ST s (Maybe (Worker, FnGraph))
+register : Planner s rows env -> (Worker -> ST s (Either VerifyError FnGraph)) -> ST s (Maybe (Worker, FnGraph))
 register st build = readSTRef st.emit >>= (\(sel, ws, ni, sts) => let w = AtWorker ni ("__idris_demand_" ++ show ni) in
   ifST (isJust (smLookup w.name st.originals) || not (symbolAvailable st.demands w.name))
-    (writeSTRef st.error (Just ("duplicate worker " ++ w.name)) >> pure Nothing)
-    (build w >>= maybe (writeSTRef st.error (Just ("cannot lower worker " ++ w.name)) >> pure Nothing)
+    (writeSTRef st.error (Just (ErrDuplicateFunction w.name)) >> pure Nothing)
+    (build w >>= either (\err => writeSTRef st.error (Just (ErrInFunction w.name err)) >> pure Nothing)
       (\f => writeSTRef st.emit (sel, f :: ws, S ni, sts) >> pure (Just (w, f)))))
 hasUniqueRgn : FnGraph -> Bool
 hasUniqueRgn f = any (\r => any (\a => a.argMode == Unique) r.args) f.regions
@@ -208,7 +208,7 @@ planBody st f = ifST (not (anyList isCallNode f.nodes) || isGpuKernelFn f) (pure
   map (maybe f conservativeDce) (editedCalls edits f)
 
 export planConstructorDemandsWithNotes : {0 reg : RustRegistry} -> OptNotesConfig -> (0 base : VerifiedModule PhPostDefunc reg) ->
-                                         WorkerInputs base -> Either String (ConstructorPlan, List OptNote)
+                                         WorkerInputs base -> Either VerifyError (ConstructorPlan, List OptNote)
 planConstructorDemandsWithNotes noteCfg _ inputs = runST (\s => do
   let demands = workerDemands inputs
       m = demandProgram demands
@@ -222,7 +222,7 @@ planConstructorDemandsWithNotes noteCfg _ inputs = runST (\s => do
     let priv = privateBoundary demands f.fnName
         surv = if priv && not (hasUniqueRgn f) then Just (if externalCalls demands f.fnName <= 1 && not carries then Retires else Survives) else Nothing
     pure (S i, smInsert f.fnName (i, f, surv, measure f) om, if priv then fx else i :: fx)) (0, smEmpty, []) m.fns
-  err <- newSTRef (the (Maybe String) Nothing)
+  err <- newSTRef (the (Maybe VerifyError) Nothing)
   st <- the (ST s (Planner s rows (moduleTypeEnv m))) (pure (Search demands originals promised !(newSTTable n) !(newSTTable n)
     !(newSTRef (SM.empty, [], startId, emptyInlineStats)) !(newSTRef SM.empty) !(newOptNoteLog noteCfg) err))
   bodies <- mapListST (planBody st) m.fns

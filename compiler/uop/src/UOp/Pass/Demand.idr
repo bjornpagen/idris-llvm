@@ -210,7 +210,7 @@ resolveWrappersST raw = do
       _ => pure ())
     readSTRef activeRef
 
-unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either String FnGraph)
+unboxFnST : SM.SortedMap Nat () -> Wrappers -> FnGraph -> ST s (Either VerifyError FnGraph)
 unboxFnST zSums tbl fg = do
   let selected = \sid => isJust (SM.lookup sid tbl); hasAnySum = \t => any selected (collectSumIds t [])
       touches = hasAnySum fg.retTy || any (any (hasAnySum . argTy) . (.args)) fg.regions
@@ -325,7 +325,7 @@ indexInventoryST n fs lenEq = newSTArray n (MkFnGraph "" TUnit 0 [] []) >>= (\ar
   go a i (f :: xs) eq m sl = let 0 nxt = trans (plusSuccRightSucc i (length xs)) eq in let s = MkFnSlot i (replace {p = LTE (S i)} nxt (lteAddRight (S i))) in
     writeSTArray a s.slot {ok = s.inBounds} f >> go a (S i) xs nxt (smInsert f.fnName s m) (s :: sl)
 
-reuseDominatedFnST : STArray s n FnStatus -> FnSummary fs n -> FnGraph -> ST s (Either String (FnGraph, Maybe (STBitSet s)))
+reuseDominatedFnST : STArray s n FnStatus -> FnSummary fs n -> FnGraph -> ST s (Either VerifyError (FnGraph, Maybe (STBitSet s)))
 reuseDominatedFnST status sm fg = do
   safeCalls@(_ :: _ :: _) <- ifST (case sm.directCalls of _ :: _ :: _ => True; _ => False) (filterListST (\(_, d) => map (\case FnUnsafe => False; _ => True) (readSTArray status d.slot {ok = d.inBounds})) sm.directCalls) (pure []) | _ => pure (Right (fg, Nothing))
   let cap = definitionCapacity fg; rLim = S (length fg.regions)
@@ -366,9 +366,9 @@ reuseDominatedFnST status sm fg = do
     nds <- mapListST (\nd => map (withNodeSrc nd) (remapSrcM (resolveSubstST cap subst) nd.src)) fg.nodes
     map (map (\fg1 => (fg1, Just removed))) (compactFnGraphCheckedST ({ nodes := nds } fg) removed !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
-shareSelfRecST : (Ty -> Bool) -> STArray s n FnStatus -> (String -> WorkerName) -> FnSlot fs n -> FnSummary fs n -> FnGraph -> Maybe (STBitSet s) -> ST s (Either String (FnGraph, Maybe FnGraph))
+shareSelfRecST : (Ty -> Bool) -> STArray s n FnStatus -> (String -> WorkerName) -> FnSlot fs n -> FnSummary fs n -> FnGraph -> Maybe (STBitSet s) -> ST s (Either VerifyError (FnGraph, Maybe FnGraph))
 shareSelfRecST safe status checkName self sm fg mRemoved = do
-  let skip = pureST {s} (the (Either String (FnGraph, Maybe FnGraph)) (Right (fg, Nothing)))
+  let skip = pureST {s} (the (Either VerifyError (FnGraph, Maybe FnGraph)) (Right (fg, Nothing)))
   Just root <- pure (if sm.hasSelf && not sm.hasBar && not (isSuffixOf "__d" fg.fnName) && not (hasUniqueSumParam fg) && acyclicTransfers fg
     then fastRootRegion fg >>= (\r => if any (\a => a.argMode == Unique || isStrictlyLinearTy a.argTy) r.args then Nothing else Just r) else Nothing) | Nothing => skip
   (True, True) <- foldListST (\(ok, r), d => map (\case FnUnsafe => (False, r); FnTrivial => (ok, r); FnReusable => (ok, True)) (readSTArray status d.slot {ok = d.inBounds})) (True, False) sm.peers | _ => skip
@@ -413,7 +413,7 @@ shareSelfRecST safe status checkName self sm fg mRemoved = do
       rmE <- newSTBitSet (S (cap + length jNodes)); setBitST rmE (maybe 0 (.term) (SM.lookup c.home rMap))
       map (map (\fg1 => (fg1, Just worker))) (compactFnGraphCheckedST ({ nodes := fg.nodes ++ cloned, regions := fgRgns } fg) rmE !(newSTBitSet (regionCapacity fg)) (\_ => pure False))
 
-runDemand : UIRModule -> Either String Demands
+runDemand : UIRModule -> Either VerifyError Demands
 runDemand m0 with (length m0.fns) proof lenEq
   _ | n = do
     m1 <- if n == 0 then Right m0 else runST (\s => do
@@ -470,7 +470,7 @@ data WorkerInputs : {0 reg : RustRegistry} -> (0 base : VerifiedModule PhPostDef
   DerivedInputs : (demands : Demands) -> (0 derived : runDemand base.mod = Right demands) -> WorkerInputs base
 export workerDemands : WorkerInputs base -> Demands
 workerDemands (DerivedInputs d _) = d
-export discoverDemands : (base : VerifiedModule PhPostDefunc reg) -> Either String (WorkerInputs base)
+export discoverDemands : (base : VerifiedModule PhPostDefunc reg) -> Either VerifyError (WorkerInputs base)
 discoverDemands base with (runDemand base.mod) proof ok
   _ | Left err = Left err
   _ | Right d = Right (DerivedInputs d ok)

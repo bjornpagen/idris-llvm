@@ -203,7 +203,7 @@ clone callee curR entryR args arm site startN startR = do
             move n = do
               imported <- testBitST cloneCBits n.nodeId
               let src = if imported then rehomeNode entryR n else n
-              Just nd <- relocateNodeST nMap rMap src | Nothing => pure Nothing
+              Right nd <- relocateNodeST nMap rMap src | Left _ => pure Nothing
               pure $ Just $ case (site, n.nodeId == entryTermId, nd.instr) of
                 (BindCall ty, True, InstTailCall nm) =>
                   (mkStmtNode nd.nodeId ty nd.home nd.src (InstCall nm)).node
@@ -214,12 +214,12 @@ clone callee curR entryR args arm site startN startR = do
             retain rn = ifST (null fieldSubst) (pure rn) $ do
               ss <- filterListST (\sv => map not (containsST fSubstTbl sv)) rn.stmts
               pure (retainBindings rn ss)
-        mFixedRgns <- mapStrictST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
+        mFixedRgns <- mapCheckedST (\rn => retain rn >>= relocateRegionST nMap rMap) addedRgns
         entry <- retain cEntry
         mEst0 <- mapStrictST (lookupST nMap) entry.stmts
         mDecls <- mapStrictST (\(i, r) => map (map (\k => (i, k))) (lookupST rMap r)) entry.decls
         case (mAddedNodes, mFixedRgns, mEst0, mDecls) of
-          (Just addedNodes, Just fixedRgns, Just est0, Just decls) => do
+          (Just addedNodes, Right fixedRgns, Just est0, Just decls) => do
             Just mapped <- (case (dropRet, map (.src) mEntryTerm) of
               (True, Just [v]) => lookupST nMap v
               (False, _) => lookupST nMap entryTermId
