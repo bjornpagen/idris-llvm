@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Discovered local pinned tool paths (never hardcoded to machine-local lab paths).
+/// Discovered local pinned tool paths.
 #[derive(Debug, Clone)]
 pub struct ToolchainPaths {
     pub rustc: PathBuf,
@@ -344,7 +344,7 @@ pub fn discover_toolchain(repo_root: &Path, uses_runtime: bool) -> Result<Toolch
             format!("LLVM 24 `opt` not found under {}", llvm_bin.display()),
             "toolchain discovery (LLVM_BIN)",
             RefusalReason::ToolchainMismatch,
-            "run `make bootstrap` or set LLVM_BIN to the pinned LLVM 24 bin directory",
+            "run `./dev bootstrap` or set LLVM_BIN to the pinned LLVM 24 bin directory",
         ));
     }
 
@@ -356,7 +356,7 @@ pub fn discover_toolchain(repo_root: &Path, uses_runtime: bool) -> Result<Toolch
             format!("stock Idris 2 binary not found at {}", idris2.display()),
             "toolchain discovery (IDRIS2_BIN)",
             RefusalReason::ToolchainMismatch,
-            "run `make bootstrap` or set IDRIS2_BIN to the pinned stock idris2 binary",
+            "run `./dev bootstrap` or set IDRIS2_BIN to the pinned stock idris2 binary",
         ));
     }
 
@@ -368,7 +368,7 @@ pub fn discover_toolchain(repo_root: &Path, uses_runtime: bool) -> Result<Toolch
             format!("Chez Scheme binary not found at {}", chez.display()),
             "toolchain discovery (CHEZ)",
             RefusalReason::ToolchainMismatch,
-            "run `make bootstrap` or set CHEZ to the pinned Chez Scheme binary",
+            "run `./dev bootstrap` or set CHEZ to the pinned Chez Scheme binary",
         ));
     }
 

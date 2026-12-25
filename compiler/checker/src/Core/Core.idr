@@ -520,20 +520,13 @@ export %inline
 coreResult : PrimIO (Either Error a) -> Core a
 coreResult = MkCore
 
--- This would be better if we restrict it to a limited set of IO operations
 export
 %inline
 coreLift : IO a -> Core a
 coreLift op = MkCore (seqCore (toPrim op) (\a, w => MkIORes (Right a) w))
 
-{- Monad, Applicative, Traversable are specialised by hand for Core.
-In theory, this shouldn't be necessary, but it turns out that Idris 1 doesn't
-specialise interfaces under 'case' expressions, and this has a significant
-impact on both compile time and run time.
-
-Of course it would be a good idea to fix this in Idris, but it's not an urgent
-thing on the road to self hosting, and we can make sure this isn't a problem
-in the next version (i.e., in this project...)! -}
+-- Monad, Applicative and Traversable are specialised by hand for Core, so
+-- that no use passes a dictionary.
 
 -- Functor (specialised)
 export %inline
@@ -554,7 +547,6 @@ export %inline
 ignore : Core a -> Core ()
 ignore a = map (\_ => ()) a
 
--- This would be better if we restrict it to a limited set of IO operations
 export
 %inline
 coreLift_ : IO a -> Core ()
@@ -633,8 +625,6 @@ iwhenJust : IMaybe b a -> (a -> Core ()) -> Core ()
 iwhenJust (Just a) k = k a
 iwhenJust Nothing k = pure ()
 
--- Control.Catchable in Idris 1, just copied here (but maybe no need for
--- it since we'll only have the one instance for Core Error...)
 public export
 interface Catchable m t | m where
     throw : {0 a : Type} -> t -> m a

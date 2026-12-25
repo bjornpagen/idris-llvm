@@ -48,7 +48,6 @@ NOTICE -- the attribution notices, which quote the parties' own
 tests/*/*.idr tests/*.mlir tests/*.ll -- a fixture's source, whose line numbers reach its expected output
 upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cc -- a reproducer, which its report quotes and its upstream test copies
 tests/licenses/witness/* -- the files tests/licenses plants for this check to refuse, each without its line or with a wrong one
-bench/records/* -- a record of a measurement, kept as it was taken
 EOF
 }
 

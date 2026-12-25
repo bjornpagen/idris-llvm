@@ -52,10 +52,7 @@ function build(source: string, out: string, paths: string[]) {
 }
 
 const paths = process.argv.slice(2)
-if (paths[0] === "inspect" && paths[1] && paths[2] && paths[3] && paths[4]) {
-  const { declaration, reflect } = await import("./semantic.js")
-  process.stdout.write(declaration(await reflect(resolve(paths[1]), resolve(paths[2]), paths[3], paths.slice(4))))
-} else if (paths[0] === "build" && paths[1] && paths[2]) {
+if (paths[0] === "build" && paths[1] && paths[2]) {
   build(resolve(paths[1]), resolve(paths[2]), paths.slice(3))
 } else if (paths.length && paths.every(path => path.endsWith(".idr.wasm"))) {
   for (const path of paths) {
@@ -63,5 +60,5 @@ if (paths[0] === "inspect" && paths[1] && paths[2] && paths[3] && paths[4]) {
     writeFileSync(stem + ".js", entry(path, stem))
   }
 } else {
-  throw new Error("Usage: idris2ts build <sourceDir> <outDir> [-p package] <file.idr> [...] or idris2ts <file.idr.wasm> [...] or idris2ts inspect <tsconfig> <file.ts> <Module> <export> [...]")
+  throw new Error("Usage: idris2ts build <sourceDir> <outDir> [-p package] <file.idr> [...] or idris2ts <file.idr.wasm> [...]")
 }

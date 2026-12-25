@@ -464,7 +464,6 @@ processDataDef {vars} eopts nest env fc def_vis mbtot dfc n_in mty_raw opts cons
          calcNaty fc (Resolved tidx) cons
          traverse_ updateErasable (Resolved tidx :: connames)
 
-         -- #1404
          whenJust tot $ \ tot => do
              log "declare.data" 5 $ "setting totality flag for \{show n} and its constructors"
              for_ (n :: map (.name.val) cons) $ \ n => setFlag fc n (SetTotal tot)

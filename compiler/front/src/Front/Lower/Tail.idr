@@ -903,9 +903,8 @@ mutual
           Nothing => fallbackAct
       _ => fallbackAct
 
-  ||| Emit a direct static helper function for a non-tail `ExecVal` branch
-  ||| (`ifThenElse`, `either`, `maybe`) so the branch lowers via `OpSwitch`
-  ||| without allocating `memo_delay` closures or duplicating the continuation.
+  ||| Emit a function for a non-tail `ifThenElse`, `either` or `maybe` action,
+  ||| so it lowers by `OpSwitch` with no closure and one continuation.
   emitExecBranchHelper : FC -> LocalEnv vars -> NatSet -> UOpId -> Ty -> Ty ->
                          (UOpId -> LocalEnv vars -> FnBuilder -> Core (Either FrontErr RegionEnd)) ->
                          FnBuilder -> LowerM (UOpId, FnBuilder)

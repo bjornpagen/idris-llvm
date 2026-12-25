@@ -55,8 +55,7 @@ parseSimplerNonTilde indents env rec le st = do
     else if t == TOK_SYM_IDIOM then
       parseIdiomExpr indents env rec le st
     else if t == TOK_SYM_PAREN then do
-      -- Fast-path `(op)` (`opNonNS`) when `pos+2` is `)` and `pos+1` is `TOK_SYMBOL`/`TOK_DOT_IDENT`;
-      -- otherwise go straight to `bracketedExpr` (falling back through `atom` on `(reserved)` only if needed).
+      -- `(op)` is an atom. Anything else is bracketed, `(reserved)` tried as an atom first.
       t1 <- tapeTagIO env.tape (pos + 1)
       t2 <- tapeTagIO env.tape (pos + 2)
       if t2 == TOK_SYM_PAREN_CLOSE && t1 /= TOK_SYM_PAREN_CLOSE && (t1 == TOK_SYMBOL || t1 == TOK_DOT_IDENT) then
@@ -375,8 +374,7 @@ parseArgExpr q indents env rec le st = do
             DErr st1 sev es => pure (DErr st1 sev es)
 
 
--- 128-byte O(1) lookup table: can `TokTag` possibly start `simpleExpr` or `braceArgs`?
--- Eliminates `saveMark` + failed `parseArgExpr` + `restoreMark` at the end of EVERY function application!
+-- Can a token start an argument? Asked first, so that no application ends in a failed parse.
 isArgStartByte : TokTag -> Bool
 isArgStartByte t =
      (t >= TOK_IDENT && t <= TOK_STR_BEGIN_MULTI && t /= TOK_SYMBOL)

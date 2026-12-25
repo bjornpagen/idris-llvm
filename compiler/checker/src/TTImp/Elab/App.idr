@@ -453,7 +453,7 @@ parameters {vars : Scope}
                           settleArg rig elabinfo env fc idx metaval argv (tm, gty))
                     -- if the type isn't resolved, we might encounter an
                     -- implicit that we can't use yet because we don't know
-                    -- about it. In that case, revert to LtoR
+                    -- about it. In that case, use checkLtoR
                       (\err => case err of
                                     InvalidArgs {} => checkLtoR kr arg
                                     _ => throw err)

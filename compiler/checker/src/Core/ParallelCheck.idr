@@ -1,13 +1,8 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Two-Phase Parallel P-Core Module & Body Elaboration Scheduler (`Core.ParallelCheck`):
-|||   Phase 1 (serial): freeze immutable signature/data snapshot in canonical `Fin n` order.
-|||   Phase 2 (parallel): partition body/totality/coverage or module checking into
-|||   independent topological waves scheduled across Apple Silicon P-cores via
-|||   deterministic LPT work-stealing buckets, merged into canonical `Vect n` slots.
-|||
-||| Includes machine-checked `setSlotComm` proving arbitrary P-core completion
-||| interleavings yield propositionally identical canonical TTC output (`stage 2 == stage 3`).
+||| Plans which modules may be checked at once: topological waves, each dealt
+||| to the workers longest unit first, one plan for one graph whatever order
+||| its files were listed in. Nothing is run here.
 module Core.ParallelCheck
 
 import Control.WellFounded
@@ -198,7 +193,7 @@ initBuckets : (p : Nat) -> Nat -> Vect p (WorkerBucket n)
 initBuckets Z     _ = []
 initBuckets (S k) i = MkWorkerBucket i 0 [] :: initBuckets k (S i)
 
-||| Deterministic LPT (Longest-Processing-Time-First) work-stealing assignment
+||| Deterministic LPT (Longest-Processing-Time-First) assignment
 ||| across `S pM1` P-cores with canonical `Fin n` tie-breaking.
 public export
 assignLptBuckets : (b : CoreBudget) -> UnitGraph n -> List (Fin n) -> Vect (pCoreCount b) (WorkerBucket n)
@@ -241,7 +236,7 @@ mkWave b g wIdx us =
 
 ||| Partition `UnitGraph n` into Phase-1 canonical signature order and Phase-2
 ||| parallel topological waves scheduled across `b` P-cores (well-founded on
-||| remaining unscheduled units; zero fuel hacks).
+||| remaining unscheduled units).
 public export
 planParallelWaves : {n : Nat} -> (b : CoreBudget) -> UnitGraph n -> Either GraphError (ParallelPlan n (pCoreCount b))
 planParallelWaves b g = do
@@ -325,49 +320,3 @@ verifyWaveIndependence g plan =
     checkBuckets w =
       let flat = foldr insertFinAsc [] (concatMap (.tasks) (toList w.buckets))
       in if map finToNat flat == map finToNat w.units then Nothing else Just (BucketMismatch w.waveIdx)
-
--- 5. Deterministic Canonical Merge & Machine-Checked Interleaving Invariance
-
-public export
-record CheckedArtifact (n : Nat) where
-  constructor MkCheckedArtifact
-  slot      : Fin n
-  ttcDigest : Bits64
-  elapsedUs : Nat
-
-public export
-setSlot : Fin n -> a -> Vect n a -> Vect n a
-setSlot FZ     v (_ :: xs) = v :: xs
-setSlot (FS k) v (x :: xs) = x :: setSlot k v xs
-
-||| Machine-checked commutativity theorem: two distinct P-core workers writing
-||| their checked results to canonical slots `i /= j` in EITHER completion order
-||| produce propositionally identical (`=`) context/TTC tables.
-public export
-0 setSlotComm :
-  {n : Nat} -> (i, j : Fin n) -> (0 neq : Not (i = j)) ->
-  (vi, vj : a) -> (v : Vect n a) ->
-  setSlot i vi (setSlot j vj v) = setSlot j vj (setSlot i vi v)
-setSlotComm FZ     FZ     neq _  _  (_ :: _) = void (neq Refl)
-setSlotComm FZ     (FS _) _   _  _  (_ :: _) = Refl
-setSlotComm (FS _) FZ     _   _  _  (_ :: _) = Refl
-setSlotComm (FS i) (FS j) neq vi vj (x :: xs) =
-  cong (x ::) (setSlotComm i j (\eq => neq (cong FS eq)) vi vj xs)
-
-public export
-mergeIntoSlots : {n : Nat} -> List (CheckedArtifact n) -> Vect n (Maybe (CheckedArtifact n))
-mergeIntoSlots = foldl (\acc, a => setSlot a.slot (Just a) acc) (replicate n Nothing)
-
-||| Canonical merge order independent of asynchronous P-core completion order.
-public export
-deterministicMergeOrder : {n : Nat} -> List (CheckedArtifact n) -> List (CheckedArtifact n)
-deterministicMergeOrder arrivals = mapMaybe id (toList (mergeIntoSlots arrivals))
-
-||| Corollary: swapping any two distinct P-core arrivals leaves `mergeIntoSlots` invariant.
-public export
-0 mergePairComm :
-  {n : Nat} -> (a, b : CheckedArtifact n) -> (0 neq : Not (a.slot = b.slot)) ->
-  (tbl : Vect n (Maybe (CheckedArtifact n))) ->
-  setSlot a.slot (Just a) (setSlot b.slot (Just b) tbl) =
-  setSlot b.slot (Just b) (setSlot a.slot (Just a) tbl)
-mergePairComm a b neq tbl = setSlotComm a.slot b.slot neq (Just a) (Just b) tbl

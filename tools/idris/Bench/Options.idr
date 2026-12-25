@@ -58,7 +58,6 @@ inventory =
   ,     ("json-hand", "parsing", "Hand-written recursive-descent JSON and expression parser")
   ,     ("json-linear", "parsing", "Quantity-1 linear parser combinators over 200k lines")
   ,     ("json-lines", "parsing", "Synthetic JSON and arithmetic expression workload generator")
-  ,     ("mandelbrot-count", "micro", "Scalar Mandelbrot set pixel membership count (2000x2000)")
   ,     ("collatz", "micro", "Longest Collatz chain search up to 3,000,000")
   ,     ("harmonic", "micro", "Harmonic and alternating series partial sums (200M terms)")
   ,     ("ack", "micro", "Ackermann function A(3, 10) stressing deep recursion")

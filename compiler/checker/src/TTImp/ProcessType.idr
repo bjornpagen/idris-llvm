@@ -43,7 +43,7 @@ getFnString tm
 -- If it's declared as externally defined, set the definition to
 -- ExternFn <arity>, where the arity is assumed to be fixed (i.e.
 -- not dependent on any of the arguments)
--- Similarly set foreign definitions. Possibly combine these?
+-- Similarly set foreign definitions.
 initDef : {vars : _} ->
           {auto c : Ref Ctxt Defs} ->
           {auto u : Ref UST UState} ->

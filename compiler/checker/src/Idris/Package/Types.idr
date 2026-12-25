@@ -40,8 +40,7 @@ Ord PkgVersion where
 ------------------------------------------------------------------------------
 -- Version Bounds
 
--- version must be >= lowerBound and <= upperBound
--- Do we want < and > as well?
+-- Each bound is met with or without equality
 public export
 record PkgVersionBounds where
   constructor MkPkgVersionBounds

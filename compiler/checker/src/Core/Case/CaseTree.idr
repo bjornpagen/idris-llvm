@@ -41,8 +41,7 @@ mutual
        ||| initial clauses are reached in the tree
        STerm : Int -> t vars -> CaseTree' t vars
        ||| A case no clause covers: the match leaves it out, and reaching
-       ||| it is a missing case. Upstream kept a message here that only a
-       ||| debug printer read; that the leaf is unmatched is the whole fact.
+       ||| it is a missing case.
        Unmatched : CaseTree' t vars
        ||| Absurd context
        Impossible : CaseTree' t vars

@@ -35,12 +35,8 @@ data Chain : (iop, pop, a : Type) -> Type where
 
 -- The result of shunting is a parse tree with the precedences made explicit
 -- in the tree.
--- NOTE: I have been wondering if I can use types to express that the
--- subtrees use lower precedence operators, but my attempts so far have
--- ended up with more complicated types than the function 'higher', below,
--- which is the one that compares precedences. So I've just used simple
--- types instead and will rely on tests. It would be interesting to see if
--- there's a better way though!
+-- That subtrees use lower precedence operators is not in the types: they
+-- would be more complicated than 'higher', below, which compares them.
 
 public export
 data Tree iop pop a = Infix FC FC iop (Tree iop pop a) (Tree iop pop a)

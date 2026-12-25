@@ -7,9 +7,7 @@ module Main
 -- use of its variable, so the term it read doubled with each let, past
 -- the step limit here. Each let stays, its value normalised once, and
 -- the graph reads a variable a let binds as its value where it needs to.
--- The stock Idris is patched for it (upstream/171-idris-let-sharing-
--- blowup); the type checker has the change as its own code, and this
--- test checks it.
+-- The stock Idris still doubles here.
 
 import Prelude
 

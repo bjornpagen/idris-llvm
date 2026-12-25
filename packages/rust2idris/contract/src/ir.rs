@@ -318,33 +318,6 @@ pub enum BorrowOrigin {
     SingleOwner { param_index: usize },
 }
 
-/// Conservative 5-bit UOp effect row matching `UOp.Effects`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EffectProfile {
-    pub io: bool,
-    pub crash: bool,
-    pub diverge: bool,
-    pub exit: bool,
-    pub wait: bool,
-}
-
-impl EffectProfile {
-    /// Default for all safe Rust foreign calls: arbitrary safe Rust may do IO,
-    /// abort, diverge, exit, or block. Never optimistically weakened by name.
-    pub const CONSERVATIVE_ALL: Self = Self {
-        io: true,
-        crash: true,
-        diverge: true,
-        exit: true,
-        wait: true,
-    };
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemAccess {
-    MemWrite,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetProfile {
     pub rust_triple: String,
@@ -385,8 +358,6 @@ pub struct VerifiedOperation {
     pub params: Vec<ParamContract>,
     pub returns: ReturnContract,
     pub borrow_origin: BorrowOrigin,
-    pub effects: EffectProfile,
-    pub mem_access: MemAccess,
     pub callee_abi: ExtractedAbi,
 }
 
@@ -458,17 +429,10 @@ pub struct FrameObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDescriptor {
     pub entry: crate::native::Entry,
-    pub contract_sha256: String,
     pub symbol_name: String,
     pub idris_name: String,
     pub operands: Vec<NativeOperand>,
     pub result: NativeResult,
-    pub effects: EffectProfile,
-    pub mem_access: MemAccess,
-    pub can_hash_cons: bool,
-    pub captures_pointers: bool,
-    pub target_llvm: String,
-    pub target_data_layout: String,
     pub local_frame: FrameObservation,
 }
 
@@ -861,8 +825,6 @@ fn verify_operation(
         params,
         returns,
         borrow_origin,
-        effects: EffectProfile::CONSERVATIVE_ALL,
-        mem_access: MemAccess::MemWrite,
         callee_abi: ex.abi.clone(),
     })
 }

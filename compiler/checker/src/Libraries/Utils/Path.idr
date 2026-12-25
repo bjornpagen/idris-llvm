@@ -13,11 +13,7 @@ export infixr 7 <.>
 
 -- Every target this compiler runs on and builds for reads a path with one
 -- grammar: a name is any bytes but '/' and NUL, and '/' alone separates.
--- Upstream read every path with Windows's grammar too, on every platform,
--- asking the host's operating system at run time where it differed: a
--- backslash separated, a leading `x:` was a disk and a ':' or '?' ended the
--- path, so `/tmp/a:b` was read as `/tmp/a`. Here ':', '?' and '\\' are
--- ordinary characters of a name.
+-- So ':', '?' and '\\' are ordinary characters of a name.
 
 ||| A single body in path.
 public export
@@ -84,8 +80,8 @@ Show Path where
 --------------------------------------------------------------------------------
 
 -- Paths are parsed by hand, in one pass over their characters: every search
--- for a module's TTC parses some fifty, so a lexer and a grammar built from
--- combinators, which upstream used, were a tenth of elaboration.
+-- for a module's TTC parses some fifty, and a lexer and a grammar built
+-- from combinators cost a tenth of elaboration.
 
 ||| Parses a String into Path.
 |||

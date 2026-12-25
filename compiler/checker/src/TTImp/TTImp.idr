@@ -771,7 +771,7 @@ implicitsAs n defs ns tm
         = do f' <- setAs is es f
              pure $ IWithApp loc f' a
     setAs is es (IVar loc nm)
-        -- #834 Use the (already) resolved name rather than the local one
+        -- Use the (already) resolved name rather than the local one
         = case !(lookupTyExact (Resolved n) (gamma defs)) of
             Nothing =>
                do log "declare.def.lhs.implicits" 30 $
@@ -809,7 +809,7 @@ implicitsAs n defs ns tm
         findImps : List (Maybe Name) -> List (Maybe Name) ->
                    List Name -> ClosedNF ->
                    Core (List (Name, PiInfo RawImp))
-        -- #834 When we are in a local definition, we have an explicit telescope
+        -- When we are in a local definition, we have an explicit telescope
         -- corresponding to the variables bound in the parent function.
         -- Parameter blocks also introduce additional telescope of implicit, auto,
         -- and explicit variables. So we first peel off all of the quantifiers

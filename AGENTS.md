@@ -66,7 +66,7 @@ cite no documents and no rule numbers.
   target's entry in `tools/idris/Platform.idr`, `HwTarget`, and
   `tools/bootstrap.sh`. Intrinsics go through LLVM; no inline asm, no cpuid
   outside `runtime/rust/platform/cpu.c`, OS calls behind
-  `runtime/rust/platform/` (and `runtime/Platform/`). Heap references are raw,
+  `runtime/rust/platform/`. Heap references are raw,
   untagged addresses (Apple Silicon DMP friendly).
 - **Static linking:** link the OS's C library dynamically (`libSystem`,
   `glibc`) and everything else statically (our tools, every compiled program,

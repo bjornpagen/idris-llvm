@@ -63,8 +63,7 @@ joinClauses loc fn cs ds = IDef loc fn cs :: ds
 
 -- The clauses of one definition are desugared one at a time, each a
 -- definition of its own; neighbouring ones of the same name become one.
--- Upstream kept this in its parser of raw TTImp files, which nothing here
--- reads. The declarations after a definition are collected first, so the
+-- The declarations after a definition are collected first, so the
 -- run of its neighbours has become one definition by the time it is joined
 -- to them, and every recursive call is on the rest of the list.
 collectDefs : List ImpDecl -> List ImpDecl
@@ -233,9 +232,7 @@ checkValidFixity : BindingModifier -> Fixity -> Nat -> Bool
 checkValidFixity NotBinding _ _ = True
 
 -- If the fixity declaration is not binding, either typebind or autobind
--- the fixity can only be `infixr` with precedence `0`. We might want
--- to revisit that in the future, but as of right now we want to be
--- conservative and avoid abuse.
+-- the fixity can only be `infixr` with precedence `0`:
 -- having multiple precedence levels would mean that if
 -- =@ has higher precedence than -@
 -- the expression (x : a) =@ b -@ (y : List a) =@ List b
@@ -931,7 +928,7 @@ mutual
 
   -- Attempt to get the function name from a function pattern. For example,
   --   - given the pattern 'f x y', getClauseFn would return 'f'.
-  --   - given the pattern 'x == y', getClausefn would return '=='.
+  --   - given the pattern 'x == y', getClauseFn would return '=='.
   getClauseFn : RawImp -> Core Name
   getClauseFn (IVar _ n) = pure n
   getClauseFn (IApp _ f _) = getClauseFn f
@@ -1112,7 +1109,7 @@ mutual
 
   desugarDecl ps (MkFCVal fc (PDef clauses))
   -- The clauses won't necessarily all be from the same function, so split
-  -- after desugaring, by function name, using collectDefs from RawImp
+  -- after desugaring, by function name
       = do ncs <- traverse (desugarClause ps False) clauses
            defs <- traverse (uncurry $ toIDef . fromJust) ncs
            pure (collectDefs defs)

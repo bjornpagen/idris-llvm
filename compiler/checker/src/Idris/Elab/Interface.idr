@@ -111,7 +111,7 @@ mkIfaceData vfc def_vis bound constraints n conName ps dets meths
                   mkTy vfc Explicit meths retty
           con = MkWithFCTyName vfc (NoFC conName) !(bindTypeNames vfc [] bound conty) in
 
-          pure $ IData vfc def_vis Nothing {- ?? -}
+          pure $ IData vfc def_vis Nothing
                $ MkImpData vfc n
                    (Just (mkTy vfc Explicit (map (\ (p, _, ty) => (Just p, top, ty)) ps) (IType vfc)))
                    opts [con]
@@ -225,14 +225,12 @@ methodFunction env nest vis cname bindNames params given (mname, sig) ty
     = do cn <- inCurrentNS sig.name.val
          let conapp = apply (IVar vfc cname) (map (IBindVar EmptyFC) bindNames)
          let lhs = INamedApp vfc
-                             (IVar sig.name.fc cn) -- See #3409
+                             (IVar sig.name.fc cn)
                              constructorBindName
                              conapp
          let rhs = IVar EmptyFC mname
 
-         -- EtaExpand implicits on both sides:
-         -- First, obtain all the implicit names in the prefix of
-         -- See idris-lang/Idris2#3474
+         -- Eta-expand the method type's leading implicits on both sides
          (lhs, rhs) <- etaExpandImplicits vfc (implicits ty) lhs rhs
 
          warnShadowing vfc (bindPs params sig.type)
@@ -410,9 +408,7 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
                   (FC, List FnOpt, Name, List ImpClause) ->
                   Core (Name, List ImpClause)
     elabDefault tydecls (dfc, opts, n, cs)
-        = do -- orig <- branch
-
-             dn_in <- (\ i => MN i 0) <$> intern ("Default implementation of " ++ show n)
+        = do dn_in <- (\ i => MN i 0) <$> intern ("Default implementation of " ++ show n)
              dn <- inCurrentNS dn_in
 
              Just sig <- pure (findBy (\ d => d <$ guard (n == d.name.val)) tydecls)
@@ -427,9 +423,6 @@ elabInterface {vars} ifc def_vis env nest constraints iname params dets mcon bod
              log "elab.interface.default" 5 $ "Default method body " ++ show cs'
 
              processDecl [] nest env (IDef vdfc dn cs')
-             -- Reset the original context, we don't need to keep the definition
-             -- Actually we do for the metadata and name map!
---              put Ctxt orig
              pure (n, cs)
       where
         vdfc : FC

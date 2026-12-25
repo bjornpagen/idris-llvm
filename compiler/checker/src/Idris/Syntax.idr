@@ -312,7 +312,7 @@ mutual
       -- If no documentation is provided the first projection is `""`
       names : List1 (String, WithFC Name)
       doc: String
-      type : PTerm' nm -- probably need `WithFC` here to fix #3408
+      type : PTerm' nm
 
   public export
   PTypeDecl' : Type -> Type

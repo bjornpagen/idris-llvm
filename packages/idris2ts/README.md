@@ -141,22 +141,6 @@ Each root can expose multiple operations sharing the same instance and type
 graph. The checker verifies the interface before the Wasm backend processes
 the reachable implementation. Verify both steps when adding an operation.
 
-## Importing a TypeScript declaration
-
-```sh
-pnpm exec idris2ts inspect tsconfig.json src/names.ts Names normalize > names.idrc
-```
-
-This command uses the project's `typescript/sync` semantic client without
-running external mappers. It resolves aliases, concrete substitutions and
-the Effect symbol from the selected project's peer. The binary kind 3
-declaration records the host mode after each operation, 0 for a pure
-signature and 1 for an Effect with no service requirements. TypeScript
-numbers map to Double. Ambiguous overloads, unbound services, callbacks,
-open generics and unsupported data fail explicitly. The declaration supplies
-type information only. A compiler reader and implementation are needed to
-call a TS-owned operation from Idris.
-
 ## Verification
 
 From this package with `IDRIS_LLVM_ROOT` set, run

@@ -5,7 +5,6 @@ use crate::MANIFEST_SCHEMA_VERSION;
 use crate::refusal::{Refusal, RefusalReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::Path;
 
 /// Raw TOML surface parsed once at the manifest boundary.
 #[derive(Debug, Deserialize)]
@@ -136,18 +135,6 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn from_file(path: &Path) -> Result<Self, Refusal> {
-        let text = std::fs::read_to_string(path).map_err(|e| {
-            Refusal::new(
-                format!("cannot read manifest: {e}"),
-                path.display().to_string(),
-                RefusalReason::InvalidManifest,
-                "provide a readable RustImports.toml beside Cargo.toml",
-            )
-        })?;
-        Self::parse_str(&text, &path.display().to_string())
-    }
-
     pub fn parse_str(text: &str, source_label: &str) -> Result<Self, Refusal> {
         let raw: RawManifest = toml::from_str(text).map_err(|e| {
             Refusal::new(
@@ -245,14 +232,6 @@ impl Manifest {
             package_name,
             imports,
         })
-    }
-
-    /// Root Cargo dependency alias (first path segment) required by each import.
-    pub fn dependency_aliases(&self) -> BTreeSet<String> {
-        self.imports
-            .iter()
-            .filter_map(|i| i.path.split("::").next().map(str::to_owned))
-            .collect()
     }
 }
 

@@ -103,9 +103,7 @@ record Session where
   constructor MkSessionOpts
   noprelude : Bool
   totalReq : TotalReq
-  ignoreMissingPkg : Bool -- fail silently on missing packages. This is because
-          -- while we're bootstrapping, we find modules by a different route
-          -- but we still want to have the dependencies listed properly
+  ignoreMissingPkg : Bool -- a missing package is no error
 
   -- Troubleshooting
   logEnabled : Bool -- do we check logging flags at all? This is 'False' until

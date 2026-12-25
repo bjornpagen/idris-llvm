@@ -246,13 +246,10 @@ findBindableNamesQuot env (IPrimVal fc c) = []
 findBindableNamesQuot env (IType fc) = []
 findBindableNamesQuot env (IHole fc x) = []
 findBindableNamesQuot env (Implicit fc bindIfUnsolved) = []
--- These are the ones I'm not sure about
 findBindableNamesQuot env (IMustUnify fc x y)
     = findBindableNamesQuot env y
 findBindableNamesQuot env (IUnifyLog fc k x)
     = findBindableNamesQuot env x
--- Should f `(g `(List ~(x))) bind "x" as a parameter to "f"?
--- Depends how (or if) recursive quoting works
 findBindableNamesQuot env (IQuote fc x) = []
 findBindableNamesQuot env (IQuoteName fc x) = []
 findBindableNamesQuot env (IQuoteDecl fc xs) = []

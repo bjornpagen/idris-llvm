@@ -49,8 +49,7 @@ public export
 data TreeFor = Evaluating | CheckingCoverage
 
 -- The tree built is a compile-time tree of a definition of this
--- multiplicity. Upstream built another, for run time, with erasure and its
--- rewrites applied, for back ends this compiler does not have.
+-- multiplicity.
 public export
 data Phase = CompileTime RigCount TreeFor
 

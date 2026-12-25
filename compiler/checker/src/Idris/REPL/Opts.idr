@@ -18,9 +18,7 @@ namespace VerbosityLvl
    ||| Keep everything.
    InfoLvl
 
--- What the elaborator and the build keep of upstream's REPL options: the
--- state that decides how messages are printed. The REPL and the IDE mode
--- are not part of this compiler, so neither is their state.
+-- The state that decides how messages are printed.
 public export
 record REPLOpts where
   constructor MkREPLOpts

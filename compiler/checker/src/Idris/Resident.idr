@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Typed resident snapshot checker library and bounded wire adapter
-||| (`neon/01-idris-llvm.md`).
+||| Typed resident snapshot checker library and bounded wire adapter.
 |||
 ||| Operations:
 |||   project-open, view-open, apply-batch, snapshot-check, affected-modules,
@@ -671,7 +670,7 @@ viewOpen (MkResidentService ref) pid ownerTok = liftIO $ do
       pure (Right (viewEnv vw CovComplete ActViewOpen vid))
 
 ||| 3. `apply-batch`: Atomically apply a batch of file puts/deletes to an owned view,
-||| advancing `revision`, updating `SnapshotId`, and appending to the replay log.
+||| advancing `revision`, updating `snapshotId`, and appending to the replay log.
 export
 applyBatch : HasIO io => ResidentService -> (viewId : Bits64) -> (ownerToken : Bits64) ->
              List FileEdit -> io (Either ResidentError (ResidentEnvelope Bits64))

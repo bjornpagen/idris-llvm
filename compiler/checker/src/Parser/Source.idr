@@ -5,7 +5,7 @@
 ||| on `Typecomb.Core.Cursor`, `Typecomb.Direct`, `Typecomb.Layout`, and
 ||| `Parser.Lex`:
 |||   unlit -> SWAR `Parser.Lex` (`TokenTape`) -> single-pass zero-copy
-|||   `internBytes` (`mapTapeAuxIO`) -> direct-style `Typecomb.Direct` parse ->
+|||   `internBytes` (`internTapeIO`) -> direct-style `Typecomb.Direct` parse ->
 |||   post-parse live `SourceSpelling` (excluding discarded `PFail` blocks).
 module Parser.Source
 
@@ -646,7 +646,7 @@ parseBlockWithOptHeaderAfter :
 parseBlockWithOptHeaderAfter mincol env acc le st hd item = parseBlockWithOptHeaderAfterIO env.layoutCfg mincol env.tape acc le st hd item
 
 ------------------------------------------------------------------------------
--- Error Conversion Helpers (formerly Parser.Support)
+-- Error Conversion Helpers
 ------------------------------------------------------------------------------
 
 export
@@ -682,7 +682,7 @@ getCharLit str
        Nothing => Just '\0000'
 
 ------------------------------------------------------------------------------
--- Fast 1-Byte Scan for Refused Pragmas & Zero-Copy Interning (`mapTapeAuxIO`)
+-- Fast 1-Byte Scan for Refused Pragmas & Zero-Copy Interning (`internTapeIO`)
 ------------------------------------------------------------------------------
 
 record InternAcc where

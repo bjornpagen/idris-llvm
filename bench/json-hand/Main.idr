@@ -9,8 +9,7 @@ module Main
 -- line is a JSON value or, where it is none, an expression; prints how
 -- many lines were each, the JSON values' nodes and the sum of their
 -- numbers, the expressions' values summed, and how many lines were
--- neither. Written as the workload of the e-graph's measurements has it,
--- partial where base's strIndex is.
+-- neither. Partial where base's strIndex is.
 
 import Prelude
 import Data.String

@@ -78,12 +78,10 @@ addDefaults fc impName params allms defs body
                     -- are going to be referring to the present implementation.
                     -- That is, default method implementations could depend on
                     -- other methods.
-                    -- (See test idris2/interface014 for an example!)
 
                     -- Similarly if any parameters appear in the clauses, they should
                     -- be substituted for the actual parameters because they are going
                     -- to be referring to unbound variables otherwise.
-                    -- (See test idris2/interface018 for an example!)
                     let mupdates = params ++ map specialiseMeth allms
                         cs' = map (substNamesClause [] mupdates) cs in
                         extendBody ms ns
@@ -121,8 +119,7 @@ elabImplementation : {vars : _} ->
                      Maybe (List ImpDecl) ->
                      Core ()
 elabImplementation {vars} ifc vis opts_in pass env nest is cons iname ps named impName_in nusing mbody
-    = do -- let impName_in = maybe (mkImplName fc iname ps) id impln
-         -- If we're in a nested block, update the name
+    = do -- If we're in a nested block, update the name
          let impName_nest = mapNestedName nest impName_in
          impName <- inCurrentNS impName_nest
          -- The interface name might be qualified, so check if it's an

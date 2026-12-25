@@ -1,9 +1,6 @@
 -- SPDX-License-Identifier: BSD-3-Clause
 -- Copyright (c) 2026 Bjorn Pagen
-||| Unified snapshot checker core (`NEON.md`).
-|||
-||| Replaces duplicated orchestration across `checkSource`, `buildAll`, and
-||| `buildMain` with:
+||| The one pipeline behind `checkSource`, `buildAll` and `buildMain`:
 ||| - One snapshot source resolver (overlays resolved before disk, tombstones
 |||   for deleted modules, single-read source caching per snapshot check)
 ||| - One dependency & cycle walk (preserving import order & implicit Prelude)

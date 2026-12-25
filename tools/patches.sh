@@ -36,8 +36,6 @@
 
 : "${patch_dir:?tools/patches.sh is sourced with patch_dir set to the directory of the patches}"
 
-patch_projects='llvm chez idris snmalloc simdutf'
-
 # The top directories of llvm-project no step reads: the projects and
 # runtimes none of them enables, and utils/, the other build systems'
 # files and the documentation's tools.

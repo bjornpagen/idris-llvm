@@ -52,7 +52,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
          conty <- elabAsData tn conName params
          defs <- get Ctxt
 
-         -- #1404
          whenJust mbtot $ \tot => do
            log "declare.record" 5 $ "setting totality flag for " ++ show tn
            setFlag fc tn (SetTotal tot)
@@ -293,9 +292,7 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                                              (IBindVar bfc unName))
                    let rhs = IVar fc' unName
 
-                   -- EtaExpand implicits on both sides:
-                   -- First, obtain all the implicit names in the prefix of
-                   -- See idris-lang/Idris2#3467
+                   -- Eta-expand the field type's leading implicits on both sides
                    (lhs, rhs) <- etaExpandImplicits fc' (writtenImplicits ty') lhs rhs
 
                    log "declare.record.projection.clause" 5 $ "Projection " ++ show lhs ++ " = " ++ show rhs
@@ -324,9 +321,6 @@ elabRecord {vars} eopts fc env nest newns def_vis mbtot tn_in params0 opts conNa
                    -- because the field types will probably mention the UN versions of the projections;
                    -- but only when prefix record projections are enabled, otherwise
                    -- dependent records won't typecheck!
-                   --
-                   -- With the braching on this flag, this change of using `rfNamesNS` remains backward compatible
-                   -- (though the only difference I'm aware is in the output of the `:doc` command)
                    prefix_flag <- isPrefixRecordProjections
                    let upds' = if prefix_flag
                          then (n, IApp bfc (IVar bfc unNameNS) (IVar bfc rname)) :: upds

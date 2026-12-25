@@ -12,7 +12,7 @@ Native programs use reference counting, in-place reuse and a statically
 bounded native stack. They run without a tracing garbage collector or a Scheme
 runtime.
 
-[Quick start](#quick-start) · [Architecture](ARCHITECTURE.md) · [Qualification](QUALIFICATION.md) · [Targets](#targets) · [Libraries](#libraries--packages) · [Rust imports](#native-rust-imports) · [Wasm64](#wasm64-libraries)
+[Quick start](#quick-start) · [Architecture](ARCHITECTURE.md) · [Targets](#targets) · [Libraries](#libraries--packages) · [Rust imports](#native-rust-imports) · [Wasm64](#wasm64-libraries)
 
 ## Quick start
 
@@ -25,9 +25,6 @@ Host prerequisites:
 - **Both:** Git, `m4`, `tar`, `unzip`, `curl`, `ccache`, `rustup`, Make,
   Python 3 and Node.js (`node`, required by `./dev test` and `./dev wasm-test`).
 
-`./dev bootstrap` builds pinned CMake 4.5.1 and Ninja 1.13.2 from source, so
-neither is needed on the host.
-
 ```sh
 git submodule update --init
 ./dev doctor
@@ -35,76 +32,41 @@ git submodule update --init
 ./dev self
 ```
 
-`./dev bootstrap` installs the [pinned toolchain](toolchain.lock.json) in
-`.toolchain/`: LLVM 24 (`clang` and `lld`, no MLIR), Idris 2, Chez Scheme,
-CMake, Ninja, GMP, `snmalloc`, `simdutf`, `simdjson` and the pinned nightly
-Rust toolchain. `./dev self` builds, verifies and publishes the native
-compiler.
+`./dev bootstrap` builds the [pinned toolchain](toolchain.lock.json) in
+`.toolchain/`, its own CMake and Ninja included. `./dev self` builds, verifies
+and publishes the native compiler.
 
 Save this as `Main.idr` in the checkout root (after `./dev self`):
 
 ```idris
 module Main
 
-import Array
-
 main : IO ()
-main = do
-  let xs = Array.fromList [the Int 20, 22]
-  printLn (xs !! [<0] + xs !! [<1])
+main = printLn (foldl (+) 0 [the Int 20, 22])
 ```
 
 ```sh
-tools/compile.sh -p idris-linear -p idris-array Main.idr app
+tools/compile.sh --tool-processes=1 Main.idr app
 ./build/exec/app    # 42
 ```
 
-[tools/compile.sh](tools/compile.sh) requires a published native build from
-`./dev self` and uses the compiler, packages and runtime from that build. Pass
-`--checked` to enable runtime checks for memory and ownership errors.
+[tools/compile.sh](tools/compile.sh) uses the compiler, packages and runtime
+that `./dev self` published. `--tool-processes=N` is required. It is the number
+of tool processes and linker threads the build may use. `-p PKG` adds a package
+and `--checked` enables runtime checks for memory and ownership errors.
 
 ## Pipeline & architecture
 
 | Stage | Implementation |
 | --- | --- |
-| [Type checker](compiler/checker/) | Idris 2 elaboration, linearity and totality checking, with a linear-array lexer/parser and flat-buffer TTC codecs. |
+| [Type checker](compiler/checker/) | Idris 2 elaboration, linearity and totality checking. |
 | [Frontend](compiler/front/src/Front/Lower/) | Erases proofs, specializes polymorphic functions and lowers typed terms to UOp. |
 | [Optimizer](compiler/uop/src/UOp/Pass/Pipeline.idr) | Converts closures to tagged data and direct calls, fuses array operations, infers borrows and plans Perceus RC, reuse and stack frames. |
 | [Code generation](compiler/uop/src/UOp/Emit/) | Pure Idris 2 emitters produce LLVM IR for native CPU and Wasm64 via `idris-llvm` and Apple Metal and NVIDIA PTX via `idris-llvm-device`. |
-| [Runtime](runtime/rust/) | `#![no_std]` Rust runtime (`idris_rt.thin.o` ThinLTO fast paths plus static `snmalloc`, `simdutf` and GMP; TLS-free archive verified by `./dev check-archive`), providing counted cells, frame stacks, strings, arbitrary-precision arithmetic, I/O, worker threads and the I/O reactor. |
+| [Runtime](runtime/rust/) | `#![no_std]` Rust: counted cells, frame stacks, strings, arbitrary-precision arithmetic, I/O, worker threads and the I/O reactor. |
 
-[UOp](compiler/uop/src/UOp/Op.idr) has 38 instruction families (hard cap 45).
-Each region declares its arguments, orders its statements and ends with a
-control transfer. [UOp/Arena.idr](compiler/uop/src/UOp/Arena.idr) verifies
-graph structure, types, compilation phases, scope, dominance, purity and
-linkage; [UOp/Pass/ExpandReuse.idr](compiler/uop/src/UOp/Pass/ExpandReuse.idr),
-[UOp/Pass/Destination.idr](compiler/uop/src/UOp/Pass/Destination.idr) and
-[UOp/Pass/FrameCredits.idr](compiler/uop/src/UOp/Pass/FrameCredits.idr) verify
-ownership transfers, TRMC destinations and frame credits.
-
-**Memory.** [Borrow inference](compiler/uop/src/UOp/Pass/Borrow.idr) lets a
-callee read a value without taking another reference.
-[Perceus](compiler/uop/src/UOp/Pass/Perceus.idr) inserts the remaining
-reference count operations. When the last owner takes a constructor apart,
-[reuse expansion](compiler/uop/src/UOp/Pass/ExpandReuse.idr) reuses its
-storage for a compatible result while leaving shared values intact.
-
-**Recursion.** Proper tail calls keep the native stack flat. Eligible tail
-calls under constructors become [TRMC destination loops](compiler/uop/src/UOp/Pass/TailTrmc.idr)
-that fill the result directly. Eligible non-tail recursive SCCs use a
-statically verified bounded native-stack fast path (`nativeFastBudget = 192`
-frames in [UOp/Pass/FrameCycles.idr](compiler/uop/src/UOp/Pass/FrameCycles.idr))
-before spilling pending activations onto a separate contiguous LIFO frame stack
-([UOp/Pass/FrameTransform.idr](compiler/uop/src/UOp/Pass/FrameTransform.idr)).
-Native stack depth is computed at build time from LLVM `.stack_sizes` and
-frame-size reports across the remaining call graph.
-
-**Parallelism.** The compiler lowers the Idris definitions of ordered maps and
-logical shard updates in [idris-concurrency](libs/idris-concurrency/). Neither
-operation authorizes worker creation. Compiler-generated physical dispatch
-is unavailable until a checked request and executable grant can reach emission
-together. [Runtime admission tests](tests/ordered-admission/) exercise the
-native ABI directly. Code-generation units only partition the compiler's work.
+The [execution contract](ARCHITECTURE.md) explains the instruction set, what
+each stage checks, memory reuse, the bounded stack and foreign calls.
 
 ## Language & compiler guarantees
 
@@ -121,9 +83,7 @@ The middle end uses `%default total`. Its
 [machine-checked proofs](compiler/uop/src/UOp/Proof/) cover properties of
 memory operations, layouts, arithmetic and device schedules. The
 [execution contract](ARCHITECTURE.md) documents the assumptions behind those
-proofs and the remaining trust boundary in LLVM and the runtime;
-[QUALIFICATION.md](QUALIFICATION.md) records full self-host verification and
-empirical measurements.
+proofs and the remaining trust boundary in LLVM and the runtime.
 
 ## Self-hosting
 
@@ -160,9 +120,8 @@ Stage 3 then builds and runs a client using `idris-json`, builds the native
 
 The [resident projection workload](workloads/resident_projection/README.md)
 runs typed array operations on CPU or Metal and emits PTX. The
-[async PostgreSQL workload](workloads/async-postgres/README.md) exercises
-owner-polled Rust futures over a live Unix socket with credit-bounded row
-pulls.
+[async PostgreSQL workload](workloads/async-postgres/README.md) drives Rust
+futures over a live Unix socket.
 
 ## Libraries & packages
 
@@ -172,7 +131,7 @@ pulls.
 - [idris-array](libs/idris-array/) — shape-indexed arrays, `Array.ML` views/sessions, linear arrays/vectors/bytes/parsers and rank-2 `Linear.ST`.
 - [idris-array-device](libs/idris-array-device/) — typed array views lowered to verified CPU, Metal and PTX kernels.
 - [idris-concurrency](libs/idris-concurrency/) — scoped tasks, linear permits, ordered `firstResult`, logical shards and capability-checked physical homes.
-- [idris-hash](libs/idris-hash/) — XXH3 hashing and linear Robin Hood hash tables.
+- [idris-hash](libs/idris-hash/) — XXH3 and KT128 hashing and linear Robin Hood hash tables.
 - [idris-json](libs/idris-json/) — total JSON values, bounded lexer, parser and renderer (BSD-3-Clause, derived from Idris 2).
 - [idris-test](libs/idris-test/) — dependently-typed search, swarm, stateful and interleaving property testing.
 
@@ -187,33 +146,8 @@ pulls.
 [Rust2Idris](packages/rust2idris/README.md) generates Idris bindings and
 LLVM bitcode from locked Cargo projects. The compiler verifies that the
 bindings and linked archive agree on calling convention, frame bounds and
-ownership.
-
-After `./dev self`, build `rust2idris` offline against the pinned toolchain
-and run the [timer client](packages/rust2idris/examples/wake/Main.idr) from
-the checkout root:
-
-```sh
-sh -eu <<'SH'
-root=$(pwd -P)
-. "$root/tools/toolchain.sh"
-use_native_compiler
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export RUSTUP_HOME="$toolchain/rustup" CARGO_HOME="$toolchain/cargo"
-export RUSTC="$(project_rustc)" LLVM_BIN="$toolchain/llvm/bin"
-export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$work/cargo"
-export PATH="${RUSTC%/*}:$LLVM_BIN:$PATH"
-cargo build --manifest-path packages/rust2idris/Cargo.toml --locked --offline
-export PATH="$CARGO_TARGET_DIR/debug:$PATH"
-example=packages/rust2idris/examples/wake
-rust2idris generate --host native --manifest "$example/project/RustImports.toml" --out "$work/timers"
-tools/compile.sh --checked --rust-package "$work/timers" "$example/Main.idr" wake
-"$example/build/exec/wake"
-SH
-```
-
-Expected output: `pending`, `-7`, `42`, `cancelled`.
+ownership. Its README builds the generator and runs the
+[timer client](packages/rust2idris/examples/wake/Main.idr).
 
 ### Wasm64 libraries
 
@@ -245,12 +179,8 @@ mapper and scoped Effect 4 host.
 
 ## Running benchmarks
 
-The [benchmark suite](bench/README.md) contains 34 programs (10 official, 24
-unofficial) with Idris, C and Rust implementations. Run `./dev self` before
-benchmarking `idris-llvm` or `c`. The runner checks outputs against C, records
-peak physical footprint on macOS and peak RSS on Linux, and writes
-`results.json` and `report.html` under `build/bench` (or the directory passed
-to `--record DIR`).
+The [benchmark suite](bench/README.md) compares Idris programs with C and Rust
+ones. Run `./dev self` before benchmarking `idris-llvm` or `c`.
 
 ```sh
 ./dev bench --compilers idris-llvm,c --runs 3 fib tak qsort

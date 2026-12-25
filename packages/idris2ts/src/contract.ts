@@ -42,7 +42,7 @@ function distinct<T extends Named>(xs: readonly T[], key: (x: T) => string | num
 
 // Tags 13–15 carry child shapes or a qualified name. Bytes has its own tag
 // even though it shares a JS representation with List Bits8.
-export const scalars: readonly (string | undefined)[] = [
+const scalars: readonly (string | undefined)[] = [
   "Unit", "Bool", "Int", "Int8", "Int16", "Int32", "Int64", "Bits8", "Bits16", "Bits32",
   "Bits64", "Double", "String", undefined, undefined, undefined, "Bytes"
 ]

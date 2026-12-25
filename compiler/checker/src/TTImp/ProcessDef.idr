@@ -184,7 +184,6 @@ combineLinear loc ((n, count) :: cs)
     lookupAll n ((n', c) :: cs)
        = if n == n' then c :: lookupAll n cs else lookupAll n cs
 
-    -- Those combine rules are obtuse enough that they are worth investigating
     combine : RigCount -> RigCount -> Core RigCount
     combine l r = if l |+| r == top && not (isErased $ l `min` r) && (l `min` r) /= top
                      then throw (LinearUsed loc 2 n)
@@ -235,8 +234,6 @@ checkLHS {vars} trans mult n opts nest env fc lhs_in
                    else implicitsAs n defs vars lhs_bound
 
          logC "declare.def.lhs" 5 $ do pure $ "Checking LHS of " ++ show !(getFullName (Resolved n))
--- todo: add Pretty RawImp instance
---         logC "declare.def.lhs" 5 $ do pure $ show $ indent {ann = ()} 2 $ pretty lhs
          log "declare.def.lhs" 10 $ show lhs
          logEnv "declare.def.lhs" 5 "In env" env
          let lhsMode = if trans
@@ -776,7 +773,6 @@ lookupOrAddAlias eopts nest env fc n [cl@(PatClause _ lhs _)]
        --   3) declare an alias
        log "declare.def" 5 "Not a misspelling: go ahead and declare it!"
        processType eopts nest env fc top Public []
-          -- See #3409
           $ MkWithFCTyName fc (MkFCVal fc n) $ holeyType (map snd args)
        defs <- get Ctxt
        lookupCtxtExact n (gamma defs)

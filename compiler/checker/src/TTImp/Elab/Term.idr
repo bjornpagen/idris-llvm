@@ -300,16 +300,6 @@ checkTerm rig elabinfo nest env (IWithUnambigNames fc ns rhs) exp
             rns  => ambiguousName fc n (map fst rns)
 
 -- Declared in TTImp.Elab.Check
--- check : {vars : _} ->
---         {auto c : Ref Ctxt Defs} ->
---         {auto u : Ref UST UState} ->
---         {auto e : Ref EST (EState vars)} ->
---         {auto s : Ref Syn SyntaxInfo} ->
---         {auto o : Ref ROpts REPLOpts} ->
---         RigCount -> ElabInfo ->
---         NestedNames vars -> Env Term vars -> RawImp ->
---         Maybe (Glued vars) ->
---         Core (Term vars, Glued vars)
 -- If we've just inserted an implicit coercion (in practice, that's either
 -- a force or delay) then check the term with any further insertions
 TTImp.Elab.Check.check rigc elabinfo nest env (ICoerced fc tm) exp
@@ -330,15 +320,6 @@ TTImp.Elab.Check.check rigc elabinfo nest env tm_in exp
                       checkImp rigc elabinfo nest env tm' exp
 
 -- As above, but doesn't add any implicit lambdas, forces, delays, etc
--- checkImp : {vars : _} ->
---            {auto c : Ref Ctxt Defs} ->
---            {auto u : Ref UST UState} ->
---            {auto e : Ref EST (EState vars)} ->
---            {auto s : Ref Syn SyntaxInfo} ->
---            {auto o : Ref ROpts REPLOpts} ->
---            RigCount -> ElabInfo ->
---            NestedNames vars -> Env Term vars -> RawImp -> Maybe (Glued vars) ->
---            Core (Term vars, Glued vars)
 TTImp.Elab.Check.checkImp rigc elabinfo nest env tm exp
     = do res <- checkTerm rigc elabinfo nest env tm exp
          -- LHS arguments can't infer their own type - they need to be inferred

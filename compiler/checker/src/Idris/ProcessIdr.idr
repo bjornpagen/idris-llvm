@@ -3,8 +3,7 @@
 module Idris.ProcessIdr
 
 -- Core.Unify declares `search` and Core.AutoSearch defines it, so a program
--- that elaborates must load Core.AutoSearch, which nothing else imports:
--- upstream's driver reached it through the REPL.
+-- that elaborates must load Core.AutoSearch, which nothing else imports.
 import Core.AutoSearch
 import Core.Binary
 import Core.BuildKey

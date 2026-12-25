@@ -9,8 +9,7 @@
 # at three checks: a reduction (`three`), a type's linearity (`pick`) and
 # a match's coverage (`sized`). It must compile and print 3. Hidden.idr
 # names Data.DPair's Subset itself, and must be refused: the definitions
-# read make none of their names visible. upstream/140 is the same bug in
-# the stock Idris.
+# read make none of their names visible.
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 mkdir "$work/fixture"
 copy_fixture . "$work/fixture"

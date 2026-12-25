@@ -1123,7 +1123,7 @@ mutual
                        qargs <- traverse (quoteCleared defs env) args'
                        qtm <- quoteCleared defs env tmnf
                        pure $ "Unifying: " ++ show mname ++ " " ++ show qargs ++
-                              " with " ++ show qtm) -- first attempt, try 'empty', only try 'defs' when on 'retry'?
+                              " with " ++ show qtm)
            case !(patternEnv env args) of
                 Nothing =>
                   do Just hdef <- lookupCtxtExact (Resolved mref) (gamma defs)

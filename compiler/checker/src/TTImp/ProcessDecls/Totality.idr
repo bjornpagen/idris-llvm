@@ -21,7 +21,7 @@ checkTotalityOK n
 
          let treq = fromMaybe !getDefaultTotalityOption (findSetTotal (flags gdef))
 
-         -- #524: need to check positivity even if we're not in a total context
+         -- Check positivity even if we're not in a total context
          -- because a definition coming later may need to know it is positive
          case definition gdef of
            TCon {} => ignore $ checkPositive fc n

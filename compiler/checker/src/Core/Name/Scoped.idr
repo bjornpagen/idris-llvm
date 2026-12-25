@@ -101,7 +101,7 @@ interface Weaken (0 tm : Scoped) where
   -- default implementations
   weaken = weakenNs (suc zero)
 
--- This cannot be merged with Weaken because of WkCExp
+-- Apart from Weaken, since some instances of that weaken only at the front
 public export
 interface GenWeaken (0 tm : Scoped) where
   constructor MkGenWeaken

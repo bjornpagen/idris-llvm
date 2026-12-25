@@ -109,8 +109,6 @@ genFieldName root
          put UST ({ nextName $= (+1) } ust)
          intern (root ++ show (nextName ust))
 
--- There's probably a generic version of this in the prelude isn't
--- there?
 replace : Ident -> Rec ->
           List (Ident, Rec) -> List (Ident, Rec)
 replace k v [] = []

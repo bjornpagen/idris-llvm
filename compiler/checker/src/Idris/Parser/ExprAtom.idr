@@ -243,7 +243,7 @@ parseBracketedExpr s indents env rec lt st = do
         DErr st2 sev es => pure (DErr st2 sev es)
         DOk lt1 st2 ts => pure (DOk lt1 st2 (PLam fc top Explicit var (PInfer fc) ts.val))
     else if t == TOK_SYMBOL || t == TOK_SYM_BACKQUOTE then
-      -- Direct first-token dispatch (eliminates 3 unconditional `saveMark`/`restoreMark`s on every `(`!)
+      -- The first token decides which alternatives are tried
       alt st
         -- Left section `(op e)`
         (\s0 =>
@@ -881,7 +881,7 @@ parseDoAct indents env rec lt st = do
             DCErr st2 sev es => pure (DErr st2 sev es)
             DCOk st2 => pure (DOk lt1 st2 [DoRewrite (boundToFC env.origin b) b.val])
     else do
-      -- Gate `rig? var (: ty)? <- val` on 2-token lookahead: eliminates `alt` + `saveMark` on all `DoExp` / `DoBindPat`!
+      -- Try `rig? var (: ty)? <- val` only where two tokens of lookahead allow it
       canBind <-
         if t == TOK_IDENT || t == TOK_SYM_UNDERSCORE then do
             t1 <- tapeTagIO env.tape (pos + 1)

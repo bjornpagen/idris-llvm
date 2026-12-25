@@ -44,10 +44,7 @@ data Name : Type where
      -- ordinal among that definition's blocks. So a block's name is as
      -- small at every depth of a nest, where a name holding its parent's
      -- would hold the whole nest, and every comparison, map, TTC and
-     -- message would walk it. Upstream kept the parent as the text its
-     -- message prints, and the session's machine-name counter, so a
-     -- reader had to parse a name back from the text and search the
-     -- context for it.
+     -- message would walk it.
      CaseBlock : (owner : Name) -> (ordinal : Nat) -> Name
      WithBlock : (owner : Name) -> (ordinal : Nat) -> Name
      Resolved : Int -> Name -- resolved, index into context
@@ -79,8 +76,7 @@ export
 matches : Name -> Name -> Bool
 matches (NS ns _) (NS cns _) = isApproximationOf ns cns
 matches (NS {}) _
-  -- gallais: I don't understand this case but that's what was there.
-  = True -- no in library name, so root doesn't match
+  = True -- the candidate is in no namespace, so there is none to compare
 matches _ _ = True -- no prefix, so root must match, so good
 
 -- Update a name imported with 'import as', for creating an alias

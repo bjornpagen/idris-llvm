@@ -7,8 +7,7 @@
 use r2i_cargo::AdapterBuild;
 use r2i_contract::native::imports;
 use r2i_contract::{
-    EffectProfile, HostKind, MemAccess, NativeDescriptor, Refusal, RefusalReason,
-    WrapperVerifyReport,
+    HostKind, NativeDescriptor, Refusal, RefusalReason, WrapperVerifyReport,
 };
 use r2i_rust::{generate_adapter, generate_native_staticlib_crate};
 use std::path::{Path, PathBuf};
@@ -83,17 +82,10 @@ pub fn build_native_artifacts(
             let (operands, result) = wrappers.native(&op)?;
             Ok(NativeDescriptor {
                 entry: op.entry,
-                contract_sha256: contract.contract_sha256.clone(),
                 symbol_name: op.symbol,
                 idris_name: op.idris,
                 operands,
                 result,
-                effects: EffectProfile::CONSERVATIVE_ALL,
-                mem_access: MemAccess::MemWrite,
-                can_hash_cons: false,
-                captures_pointers: true,
-                target_llvm: contract.target.llvm_target.clone(),
-                target_data_layout: contract.target.data_layout.clone(),
                 local_frame,
             })
         })

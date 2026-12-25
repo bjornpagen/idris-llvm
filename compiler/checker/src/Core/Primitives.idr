@@ -371,8 +371,8 @@ mod (B32 x) (B32 y) = B32 <$> remainder x y
 mod (B64 x) (B64 y) = B64 <$> remainder x y
 mod _ _ = Nothing
 
--- A fixed-width integer's shift means the runtime's total shift, written
--- once, in C++: a negative signed amount turns the direction, an amount at
+-- A fixed-width integer's shift means the total shift the compiler
+-- emits: a negative signed amount turns the direction, an amount at
 -- or past the width leaves only the fill, and the result wraps to the
 -- width. Each host's primitive computes it where the amount is a place of
 -- the width, from 0 below it. At any other amount Chez's `ash` moves an

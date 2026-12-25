@@ -68,10 +68,8 @@ Functor Located where
   map f (MkLocated val bd) = MkLocated (f val) bd
 
 ||| A value a parser gives, with the bounds of the input it was parsed from.
-||| A value parsed from no input (`pure`, a token only looked at) has none:
-||| upstream kept a flag beside bounds that were junk when it was set, and
-||| mapping a value, or sequencing it after `pure`, then changed its bounds,
-||| so the functor and monad identities failed.
+||| A value parsed from no input (`pure`, a token only looked at) has none.
+||| A flag beside junk bounds would break the functor and monad identities.
 public export
 data WithBounds : Type -> Type where
   Irrelevant : ty -> WithBounds ty
