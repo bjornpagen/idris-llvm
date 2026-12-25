@@ -48,6 +48,10 @@ expect() {
   "$timeout_cmd" 5 perl -e 'print pack("f<*", @ARGV)' -- "$@" >"$work/expected"
   cmp "$work/expected" "$result"
 }
+expect_out() {
+  run_array --output "out=$dir/$1"
+  expect "$@"
+}
 reject() {
   code=0
   run_array --output "out=$dir/refused" 2>"$dir/reason" || code=$?
@@ -57,13 +61,14 @@ reject() {
   fi
 }
 
-# The two views of the same input must not allocate a second backing.
+# Each call uploads one 3×5 F32 input for both views and reads back the 3×3 Gram matrix.
 for rows in static dynamic; do
   emit "$rows" gram 3 5 1
-  run_array --output "out=$dir/scores"
-  expect scores 6.484375 2.96875 -0.546875 2.96875 1.40625 -0.15625 -0.546875 -0.15625 0.234375
-  grep -Fq '[call 1] allocs=2 ' "$dir/log"
-  grep -Fq '[call 2] allocs=0 ' "$dir/log"
+  expect_out scores 6.484375 2.96875 -0.546875 2.96875 1.40625 -0.15625 -0.546875 -0.15625 0.234375
+  awk '/^\[call / {
+    n++
+    if ($2 != n "]" || $3 != "allocs=" (n == 1 ? 2 : 0) || !/ weight_xfer=0 h2d=60 d2h=36 /) bad=1
+  } END { exit (bad || n != 2) }' "$dir/log"
 done
 # Reject tampering even when a test issuer re-seals a structurally bad body.
 "$timeout_cmd" 45 python3 -B - "$dir" "$runner" "$key" <<'PY'
@@ -104,8 +109,7 @@ corrupt('wire',17,'wrong GPU profile')
 print('GPUPlan canonical round trip and 15 hostile replacements passed')
 PY
 emit dynamic transpose 3 5 2
-run_array --output "out=$dir/product"
-expect product 3.125 2.421875 1.5625 1.25 0 0.078125
+expect_out product 3.125 2.421875 1.5625 1.25 0 0.078125
 grep -F '[call 2]' "$dir/log" | grep -Fq 'weight_xfer=0 '
 printf x >>"$dir/2.bin"
 reject 'payload'
@@ -115,13 +119,11 @@ reject 'payload'
 emit dynamic product 2 3 2
 "$timeout_cmd" 5 perl -e 'print pack("f<*", -1, 1+2**-23, 0, 2**24, 1, -2**24)' >"$dir/1.bin"
 "$timeout_cmd" 5 perl -e 'print pack("f<*", 1, 1, 1-2**-23, 1, 1, 1)' >"$dir/2.bin"
-run_array --output "out=$dir/ordered"
-expect ordered 0 1.1920928955078125e-7 0 0
+expect_out ordered 0 1.1920928955078125e-7 0 0
 
 # Nonzero offset, stride two and row padding reveal a double-applied offset.
 emit dynamic scale 3 5 2
-run_array --output "out=$dir/values"
-expect values -0.625 -0.5 -0.375 -0.25 -0.125 0.0625 0.1875 0.3125 0.4375 0.5625 -0.6875 -0.5625 -0.4375 -0.3125 -0.1875
+expect_out values -0.625 -0.5 -0.375 -0.25 -0.125 0.0625 0.1875 0.3125 0.4375 0.5625 -0.6875 -0.5625 -0.4375 -0.3125 -0.1875
 
 emit static fanout 3 5 1
 run_array --output "scaled=$dir/b" --output "out=$dir/a"
@@ -129,23 +131,19 @@ expect a -4.125 -1 2.125
 expect b -2.0625 -0.5 1.0625
 
 emit dynamic scatter 3 5 2
-run_array --output "out=$dir/scatter"
-expect scatter 8.140625 1.5 1.5
+expect_out scatter 8.140625 1.5 1.5
 # Change a live indirect index without changing the size of its file.
 printf '\002' | dd of="$dir/2.bin" bs=1 conv=notrunc 2>/dev/null
 reject 'indirect indices'
 
 emit static sum 3 0 1
-run_array --output "out=$dir/seeds"
-expect seeds 1.5 1.5 1.5
+expect_out seeds 1.5 1.5 1.5
 emit dynamic product 0 5 2
-run_array --output "out=$dir/empty"
-expect empty
+expect_out empty
 test ! -e "$dir/1.bin" && test ! -e "$dir/2.bin" || exit 1
 grep -Fq 'empty result, no GPU submission' "$dir/log"
 emit dynamic segments 0 3 2
-run_array --output "out=$dir/segments"
-expect segments
+expect_out segments
 test ! -e "$dir/1.bin"
 grep -Fq 'empty result, no GPU submission' "$dir/log"
 echo 'Metal array launch and full result contracts passed'
