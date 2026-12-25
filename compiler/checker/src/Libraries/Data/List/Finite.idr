@@ -71,15 +71,6 @@ elemAppendRight : {xs : List a} -> Elem x ys -> Elem x (xs ++ ys)
 elemAppendRight {xs = []} e = e
 elemAppendRight {xs = _ :: _} e = There (elemAppendRight e)
 
-||| A member of two lists joined is one of the first or one of the second.
-public export
-elemAppendSplit : {xs : List a} -> Elem x (xs ++ ys) -> Either (Elem x xs) (Elem x ys)
-elemAppendSplit {xs = []} e = Right e
-elemAppendSplit {xs = _ :: _} Here = Left Here
-elemAppendSplit {xs = _ :: _} (There e) = case elemAppendSplit e of
-  Left l => Left (There l)
-  Right r => Right r
-
 ||| A member of one value's list is one of every value's lists joined.
 public export
 elemFlatMap : {f : a -> List b} -> {xs : List a} -> Elem x xs -> Elem y (f x) -> Elem y (flatMap f xs)
@@ -115,13 +106,6 @@ public export
 below : Nat -> List Nat
 below Z = []
 below (S s) = s :: below s
-
-||| A number below a bound is among the numbers below it.
-public export
-elemBelow : {s, k : Nat} -> LT k s -> Elem k (below s)
-elemBelow {s = S s'} (LTESucc le) = case isLT k s' of
-  Yes lt => There (elemBelow lt)
-  No ge => rewrite antisymmetric le (notLTImpliesGTE ge) in Here
 
 ||| Every pair of a value of one list and a value of another, the first
 ||| list's order outermost.

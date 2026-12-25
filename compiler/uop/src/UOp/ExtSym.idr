@@ -511,11 +511,6 @@ symFromCodeCanon b s prf with (decodeSym b)
   symFromCodeCanon b s Refl | Just (Element s ok) = ok
   symFromCodeCanon b _ Refl | Nothing impossible
 
-||| A symbol has exactly one encoding, and the decoder must recognize it.
-public export
-symbolTag : (s : BuiltinSym) -> Subset Bits8 (\b => symFromCode b = Just s)
-symbolTag s = Element (symCode s) (symCodeRoundtrip s)
-
 public export
 Eq BuiltinSym where
   a == b = symCode a == symCode b

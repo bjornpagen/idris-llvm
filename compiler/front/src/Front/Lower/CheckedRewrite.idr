@@ -1353,10 +1353,6 @@ initRewriteSession rs =
                     NameMap.empty rs.allRules
   in MkRewriteSession rs heads emptyActive emptyRewriteStats
 
-export
-sessionStats : RewriteSession -> RewriteStats
-sessionStats = (.rwStats)
-
 export covering
 resolveAndAdmitRules : {auto c : Ref Ctxt Defs} -> {auto s : Ref Syn SyntaxInfo} ->
                        {auto ls : Ref LSt LowerState} ->

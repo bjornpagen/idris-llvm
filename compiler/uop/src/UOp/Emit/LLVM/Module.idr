@@ -261,15 +261,6 @@ data OrderedUnits : (0 plan : ShardPlan modUir tbl) -> (0 shards : List CguShard
   NextUnit : ShardReceipt plan sh f -> OrderedUnits plan more f -> OrderedUnits plan (sh :: more) f
 
 export
-unconsUnits : OrderedUnits plan (sh :: more) f -> (ShardReceipt plan sh f, OrderedUnits plan more f)
-unconsUnits (NextUnit r xs) = (r, xs)
-
-export
-toListUnits : ({0 sh : CguShard} -> ShardReceipt plan sh f -> b) -> OrderedUnits plan shards f -> List b
-toListUnits _ EndUnits = []
-toListUnits g (NextUnit r xs) = g r :: toListUnits g xs
-
-export
 unitPayloads : OrderedUnits plan shards f -> All f shards
 unitPayloads EndUnits = []
 unitPayloads (NextUnit r xs) = receiptValue r :: unitPayloads xs

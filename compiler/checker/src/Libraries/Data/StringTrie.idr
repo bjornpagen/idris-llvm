@@ -15,10 +15,6 @@ record StringTrie a where
   node : These a (StringMap (StringTrie a))
 
 public export
-empty : StringTrie a
-empty = MkStringTrie $ That empty
-
-public export
 singleton : List String -> a -> StringTrie a
 singleton []      v = MkStringTrie $ This v
 singleton (k::ks) v = MkStringTrie $ That $ singleton k (singleton ks v)

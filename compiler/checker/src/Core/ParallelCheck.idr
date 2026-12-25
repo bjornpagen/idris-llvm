@@ -43,9 +43,6 @@ record CoreBudget where
   pCoresM1 : Nat
 
 public export pCoreCount : CoreBudget -> Nat; pCoreCount b = S b.pCoresM1
-public export appleM2MaxPCores : CoreBudget; appleM2MaxPCores = MkCoreBudget 7
-public export mkCoreBudget : Nat -> Maybe CoreBudget
-mkCoreBudget Z = Nothing; mkCoreBudget (S k) = Just (MkCoreBudget k)
 
 public export
 record RawUnit where

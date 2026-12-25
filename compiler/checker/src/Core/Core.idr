@@ -942,12 +942,6 @@ writeFile fname content =
     Left err => throw $ FileErr fname err
 
 -- Reading a file is the base library's, which is not total.
-export covering
-readFile : (fname : String) -> Core String
-readFile fname =
-  coreLift (readFile fname) >>= \case
-    Right content => pure content
-    Left err => throw $ FileErr fname err
 
 namespace Functor
 

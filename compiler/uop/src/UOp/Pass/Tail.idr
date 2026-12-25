@@ -194,11 +194,6 @@ accumInstr AccBigAdd = InstExtCall (BuiltinCall SymBigAdd)
 accumInstr AccBigMul = InstExtCall (BuiltinCall SymBigMul)
 
 export
-accumTy : AccumOp -> Ty
-accumTy (WordAccum w s _ _ _) = TInt w s
-accumTy _ = TBig
-
-export
 accumNode : (op : AccumOp) -> UOpId -> RegionId -> UOpId -> UOpId ->
             CheckedNode (if isBigAccum op then RoleStmt else RolePure)
 accumNode (WordAccum w sign alu _ _ {binary}) u r a b =
@@ -210,20 +205,6 @@ accumIdentityConst : AccumOp -> ConstVal
 accumIdentityConst (WordAccum w s _ bits _) = CBits w s bits
 accumIdentityConst AccBigAdd = CBig 0
 accumIdentityConst AccBigMul = CBig 1
-
-export
-accumBigUsesBuiltinSym : (op : AccumOp) -> isBigAccum op = True ->
-                         Either (accumInstr op = InstExtCall (BuiltinCall SymBigAdd))
-                                (accumInstr op = InstExtCall (BuiltinCall SymBigMul))
-accumBigUsesBuiltinSym AccBigAdd _ = Left Refl
-accumBigUsesBuiltinSym AccBigMul _ = Right Refl
-accumBigUsesBuiltinSym (WordAccum _ _ _ _ _) h = absurd h
-
-export
-accumIdentityTy : (op : AccumOp) -> constTy (accumIdentityConst op) = accumTy op
-accumIdentityTy (WordAccum _ _ _ _ _) = Refl
-accumIdentityTy AccBigAdd = Refl
-accumIdentityTy AccBigMul = Refl
 
 wordAccum : Width -> Signedness -> (alu : AluOp) -> (0 binary : aluArity alu = 2) -> Maybe AccumOp
 wordAccum w s alu binary with (wordIdentity w s alu) proof law

@@ -47,10 +47,6 @@ insert : UserName -> v -> UserNameMap v -> UserNameMap v
 insert k v (MkUNM m) = MkUNM (IntMap.insert (userNameKey k) (k, v) m)
 
 export
-insertFrom : List (UserName, v) -> UserNameMap v -> UserNameMap v
-insertFrom = flip $ foldl $ flip $ uncurry insert
-
-export
 delete : UserName -> UserNameMap v -> UserNameMap v
 delete k (MkUNM m) = MkUNM (IntMap.delete (userNameKey k) m)
 

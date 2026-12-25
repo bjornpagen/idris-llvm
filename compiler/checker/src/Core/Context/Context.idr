@@ -336,11 +336,6 @@ export
 Eq SCCall where
   x == y = fnCall x == fnCall y && fnArgs x == fnArgs y
 
-||| Whether a definition's type computes a type: past its arguments, a
-||| universe, or a name whose definition computes one.
-public export
-data TypeComputing = ComputesAType | ComputesNoType
-
 ||| Whether a definition is an implementation: its type, past its
 ||| arguments, an interface's, the record type declared with a unique
 ||| search.
@@ -358,12 +353,6 @@ data Implementing = Implementation | NoImplementation
 ||| of the definition it belongs to.
 public export
 data Belonging = OwnDefinition | BlockOf Name
-
-||| Whether Idris proved that every call of a definition ends: its
-||| termination check's verdict, which follows everything the definition
-||| calls, so unfolding only such definitions ends.
-public export
-data Ending = ProvedToEnd | NotProvedToEnd
 
 public export
 record GlobalDef where

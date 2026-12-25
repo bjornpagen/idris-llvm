@@ -6,7 +6,6 @@
 #include "cpu_features.h"
 #include <stdint.h>
 
-__attribute__((annotate("idris-rt-baseline")))
 uint64_t idris_rt_cpu_features(void) {
 #if defined(__aarch64__) && defined(__APPLE__)
   extern void __init_cpu_features_resolver(void);

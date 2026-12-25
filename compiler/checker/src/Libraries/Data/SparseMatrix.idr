@@ -25,27 +25,10 @@ namespace Vector
   Vector : Type -> Type
   Vector a = List (Nat, a)
 
-  export
-  lookupOrd : Ord k => k -> List (k, a) -> Maybe a
-  lookupOrd i [] = Nothing
-  lookupOrd i ((k, x) :: xs) =
-    case compare i k of
-      LT => Nothing
-      EQ => Just x
-      GT => lookupOrd i xs
-
 namespace Vector1
   public export
   Vector1 : Type -> Type
   Vector1 a = List1 (Nat, a)
-
-  export
-  lookupOrd : Ord k => k -> List1 (k, a) -> Maybe a
-  lookupOrd i ((k, x) ::: xs) =
-    case compare i k of
-      LT => Nothing
-      EQ => Just x
-      GT => lookupOrd i xs
 
   export
   maxIndex : Vector1 a -> Nat

@@ -1071,15 +1071,14 @@ spellTapeIO env spans0 = go (cast env.tape.count) (MkSpellAcc 0 empty [<] [<] sp
           else go k (MkSpellAcc (i + 1) seen spelt holes spans)
 
 ------------------------------------------------------------------------------
--- Public Parser Entry Points (`runParserBytes` + `runParserTo` + `runParser`)
+-- Public Parser Entry Point (`runParserBytes`)
 ------------------------------------------------------------------------------
 
 runRawTapeWith : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
                  (origin : OriginDesc) -> TokenTape ->
-                 (ty -> List FailSpan) ->
-                 ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem ty)) ->
-                 Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
-runRawTapeWith origin raw failSpansOf rule = do
+                 ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem Module)) ->
+                 Core (Either Error (List Warning, List PragmaUse, SourceSpelling, Module))
+runRawTapeWith origin raw rule = do
   defs <- get Ctxt
   let idsRef = defs.gamma.idents
   tbl0 <- get Interned @{idsRef}
@@ -1095,7 +1094,7 @@ runRawTapeWith origin raw failSpansOf rule = do
     Left errs =>
       pure (Left (fromParsingErrors origin (map renderPError errs)))
     Right (lg, parsed) => do
-      let spans    = if hasFail then failSpansOf parsed else []
+      let spans    = if hasFail then moduleFailSpans parsed else []
           uses     = lg.prags <>> []
           liveUses = if isNil spans then uses else filter (not . pragmaInSpans spans) uses
       spelling <-
@@ -1120,7 +1119,7 @@ runParserBytes origin Nothing stopOnColon src rule = do
   Right raw <-
     coreResult (\w => case toPrim (lexSourceBufIO stopOnColon src) w of MkIORes r w' => MkIORes (Right r) w')
     | Left err => pure (Left (fromLexError origin err))
-  runRawTapeWith origin raw moduleFailSpans rule
+  runRawTapeWith origin raw rule
 runParserBytes origin (Just lit) stopOnColon src rule = do
   str <-
     coreResult (\w => case toPrim (sliceUtf8IO src 0 (sourceLen src)) w of MkIORes r w' => MkIORes (Right r) w')
@@ -1130,29 +1129,4 @@ runParserBytes origin (Just lit) stopOnColon src rule = do
       Right raw <-
         coreResult (\w => case toPrim (lexStringIO stopOnColon code) w of MkIORes r w' => MkIORes (Right r) w')
         | Left err => pure (Left (fromLexError origin err))
-      runRawTapeWith origin raw moduleFailSpans rule
-
-||| Lex and parse from a `String`, optionally stopping at the first top-level `':'`.
-export
-runParserTo : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
-              (origin : OriginDesc) ->
-              Maybe LiterateStyle ->
-              (stopOnColon : Bool) ->
-              String ->
-              ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem ty)) ->
-              Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
-runParserTo origin lit stopOnColon str rule =
-  case unlit lit str of
-    Left err => pure (Left (fromLitError origin err))
-    Right code => do
-      Right raw <-
-        coreResult (\w => case toPrim (lexStringIO stopOnColon code) w of MkIORes r w' => MkIORes (Right r) w')
-        | Left err => pure (Left (fromLexError origin err))
-      runRawTapeWith origin raw (const []) rule
-
-export
-runParser : {auto c : Ref Ctxt Defs} -> {0 e : Bool} ->
-            (origin : OriginDesc) -> Maybe LiterateStyle -> String ->
-            ({0 rem : Nat} -> PRead -> (0 acc : Accessible LT rem) -> PState rem -> IO (PRes e rem ty)) ->
-            Core (Either Error (List Warning, List PragmaUse, SourceSpelling, ty))
-runParser origin lit = runParserTo origin lit False
+      runRawTapeWith origin raw rule

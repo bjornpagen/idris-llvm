@@ -44,17 +44,6 @@ forEachManagedField ctx cell cl onF =
       fv <- loadDecorated ctx (llvmTy ctx.mod.layouts s.ty) s.ty cell s.byteOffset (max (alignBytes s.align) 1) False True
       onF s fv)
 
-public export forEachManagedProdField : EmitCtx s -> LlvmVal -> List Ty -> (LlvmVal -> Ty -> ST s ()) -> ST s ()
-forEachManagedProdField ctx val tys onF = go 0 tys
-  where
-    go : Nat -> List Ty -> ST s ()
-    go _ [] = pure ()
-    go i (t :: ts) = do
-      whenST (isManagedTy t) $ do
-        fv <- emitExtractValue ctx val i (llvmTy ctx.mod.layouts t)
-        onF fv t
-      go (S i) ts
-
 public export rtCell : ModCtx s -> ST s String
 rtCell mod =
   declRtFull mod "idris_rt_cell" lPtr "noalias nonnull align 8" [(lI64, "")] EffDefault False False

@@ -574,5 +574,3 @@ lowerStringWritersWithStats mod =
       where
         keep : State
         keep = (used, idx, fg :: rew, add, st)
-
-public export lowerStringWriters : UIRModule -> UIRModule; lowerStringWriters = Builtin.fst . lowerStringWritersWithStats
