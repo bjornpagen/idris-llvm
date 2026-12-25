@@ -56,17 +56,27 @@ zipVectList []        []        = Just []
 zipVectList (_ :: xs) (y :: ys) = (y ::) <$> zipVectList xs ys
 zipVectList _         _         = Nothing
 
+-- Only a double has no pure reading here.
+export
+constToUOp : Constant -> Maybe ConstVal
+constToUOp (I n)   = Just (CBits W64 Signed (cast n))
+constToUOp (I8 n)  = Just (CBits W8 Signed (cast n))
+constToUOp (I16 n) = Just (CBits W16 Signed (cast n))
+constToUOp (I32 n) = Just (CBits W32 Signed (cast n))
+constToUOp (I64 n) = Just (CBits W64 Signed (cast n))
+constToUOp (B8 n)  = Just (CBits W8 Unsigned (cast n))
+constToUOp (B16 n) = Just (CBits W16 Unsigned (cast n))
+constToUOp (B32 n) = Just (CBits W32 Unsigned (cast n))
+constToUOp (B64 n) = Just (CBits W64 Unsigned (cast n))
+constToUOp (BI n)  = Just (CBig n)
+constToUOp (Ch ch) = Just (CChar ch)
+constToUOp (Str s) = Just (CStr s)
+constToUOp _       = Nothing
+
 public export
 lowerConstant : FC -> Constant -> FnBuilder -> LowerM (UOpId, FnBuilder)
-lowerConstant _ c b = case c of
-  I n   => ok (emitConst (CBits W64 Signed (cast n)) b);   I8 n  => ok (emitConst (CBits W8 Signed (cast n)) b)
-  I16 n => ok (emitConst (CBits W16 Signed (cast n)) b);   I32 n => ok (emitConst (CBits W32 Signed (cast n)) b)
-  I64 n => ok (emitConst (CBits W64 Signed (cast n)) b);   B8 n  => ok (emitConst (CBits W8 Unsigned (cast n)) b)
-  B16 n => ok (emitConst (CBits W16 Unsigned (cast n)) b); B32 n => ok (emitConst (CBits W32 Unsigned (cast n)) b)
-  B64 n => ok (emitConst (CBits W64 Unsigned (cast n)) b); BI n  => ok (emitConst (CBig n) b)
-  Ch ch => ok (emitConst (CChar ch) b);                    Str s => ok (emitConst (CStr s) b)
-  Db d  => doubleToBits64 d >>= \bits => ok (emitConst (CF64 bits) b)
-  _     => ok (emitConst CUnit b)
+lowerConstant _ (Db d) b = doubleToBits64 d >>= \bits => ok (emitConst (CF64 bits) b)
+lowerConstant _ c      b = ok (emitConst (fromMaybe CUnit (constToUOp c)) b)
 
 public export
 lowerExprListH : LowerCallbacks -> FC -> LocalEnv vars -> List (Term vars, Ty) ->

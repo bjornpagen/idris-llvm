@@ -478,7 +478,7 @@ emitArrayRepeat loc el extent value b = do
 
 export
 emitConst : ConstVal -> FnBuilder -> (UOpId, FnBuilder)
-emitConst cv = emitPure (PKConst cv)
+emitConst cv = emitPure (PKConst (case cv of CBits w s n => CBits w s (maskBits w n); _ => cv)) -- as the wire spells it
 
 export
 emitBuilder : FnBuilder -> (UOpId, FnBuilder)

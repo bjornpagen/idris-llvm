@@ -181,4 +181,7 @@ grep -Fq 'a -> {0 k : Nat} -> Packet a k' "$tmp/Main.idr"
 printf '%s\n' 'main : IO ()' 'main = putStrLn (pack (forget (remember (unpack !getLine))))' >> "$tmp/Main.idr"
 compile --prefix "$prefix" --no-opt --dump-uir --emit=request -o "$tmp/index.uir" "$tmp/Main.idr" > "$tmp/graph" 2>&1
 awk '$1 == "sum" {s++} $3 == "con" {c++} END {exit !(s == 1 && c == 1)}' "$tmp/graph"
+# Opening a file compares a handle with -1, which the request must spell as the wire does.
+printf '%s\n' 'module Main' 'import System.File' 'main : IO ()' 'main = ignore (readFile "none")' > "$tmp/Main.idr"
+compile --prefix "$prefix" --emit=request -o "$tmp/null.uir" "$tmp/Main.idr"
 exit "$failed"

@@ -32,6 +32,7 @@ import Front.Diag
 import Front.Lower.Audit
 import Front.Lower.Env
 import Front.Lower.FnSig
+import Front.Lower.Hooks.Util
 import Front.Lower.RelParam
 import Front.Lower.State
 import Front.Lower.Unify
@@ -1167,21 +1168,6 @@ mutual
   matchActiveList sums b act (p :: ps) (u :: us) env =
     matchActivePat sums b act p u env >>= matchActiveList sums b act ps us
   matchActiveList _ _ _ _ _ _ = Nothing
-
-constToUOp : Constant -> Maybe ConstVal
-constToUOp (I n)   = Just (CBits W64 Signed (cast n))
-constToUOp (I8 n)  = Just (CBits W8 Signed (cast n))
-constToUOp (I16 n) = Just (CBits W16 Signed (cast n))
-constToUOp (I32 n) = Just (CBits W32 Signed (cast n))
-constToUOp (I64 n) = Just (CBits W64 Signed (cast n))
-constToUOp (B8 n)  = Just (CBits W8 Unsigned (cast n))
-constToUOp (B16 n) = Just (CBits W16 Unsigned (cast n))
-constToUOp (B32 n) = Just (CBits W32 Unsigned (cast n))
-constToUOp (B64 n) = Just (CBits W64 Unsigned (cast n))
-constToUOp (BI n)  = Just (CBig n)
-constToUOp (Ch ch) = Just (CChar ch)
-constToUOp (Str s) = Just (CStr s)
-constToUOp _       = Nothing
 
 wrapOut : (pos : CallPos) -> (UOpId, FnBuilder) -> RewriteOut pos
 wrapOut ExprPos r      = r
