@@ -39,7 +39,8 @@ chain (Drop p) (Keep q) = Drop (chain p q)
 chain (Keep p) (Keep q) = Keep (chain p q)
 
 ||| The least thinning that keeps what each of two keeps, and how each sits
-||| in it.
+||| in it. A scope kept name by name stays so, as `Refl` is read as the outer
+||| environment; one that is all of the least scope sits in it by `Refl`.
 export
 keepBoth : {zs : List a} -> Thin xs zs -> Thin ys zs ->
            (us : List a ** (Thin us zs, Thin xs us, Thin ys us))
@@ -48,8 +49,8 @@ keepBoth p Refl = (zs ** (Refl, p, Refl))
 keepBoth {zs = _ :: _} (Drop p) (Drop q)
     = let (us ** (u, l, r)) = keepBoth p q in (us ** (Drop u, l, r))
 keepBoth {zs = z :: _} (Drop p) (Keep q)
-    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, Drop l, Keep r))
+    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, Drop l, keep r))
 keepBoth {zs = z :: _} (Keep p) (Drop q)
-    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, Keep l, Drop r))
+    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, keep l, Drop r))
 keepBoth {zs = z :: _} (Keep p) (Keep q)
-    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, Keep l, Keep r))
+    = let (us ** (u, l, r)) = keepBoth p q in (z :: us ** (Keep u, keep l, keep r))

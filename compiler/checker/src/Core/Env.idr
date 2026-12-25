@@ -137,6 +137,11 @@ multiplicityAt : {idx : Nat} -> (0 p : IsVar x idx vars) -> Env tm vars -> RigCo
 multiplicityAt {idx = Z}   First     (b :: _)   = multiplicity b
 multiplicityAt {idx = S k} (Later p) (_ :: env) = multiplicityAt p env
 
+-- The binder a variable is generalised by: its own where that is a Pi.
+asPi : FC -> Binder (Term vars) -> Binder (Term vars)
+asPi _ b@(Pi {}) = b
+asPi fc b = Pi fc (multiplicity b) Explicit (binderType b)
+
 -- Make a type which abstracts over an environment
 -- Don't include 'let' bindings, since they have a concrete value and
 -- shouldn't be generalised
@@ -144,24 +149,15 @@ export
 abstractEnvType : {vars : _} ->
                   FC -> Env Term vars -> (tm : Term vars) -> ClosedTerm
 abstractEnvType fc [] tm = tm
-abstractEnvType fc (Let fc' c val ty :: env) tm
-    = abstractEnvType fc env (Bind fc _ (Let fc' c val ty) tm)
-abstractEnvType fc (Pi fc' c e ty :: env) tm
-    = abstractEnvType fc env (Bind fc _ (Pi fc' c e ty) tm)
-abstractEnvType fc (b :: env) tm
-    = let bnd = Pi (binderLoc b) (multiplicity b) Explicit (binderType b)
-       in abstractEnvType fc env (Bind fc _ bnd tm)
+abstractEnvType fc (b@(Let {}) :: env) tm = abstractEnvType fc env (Bind fc _ b tm)
+abstractEnvType fc (b :: env) tm = abstractEnvType fc env (Bind fc _ (asPi (binderLoc b) b) tm)
 
 -- As above, but abstract over all binders including lets
 export
 abstractFullEnvType : {vars : _} ->
                       FC -> Env Term vars -> (tm : Term vars) -> ClosedTerm
 abstractFullEnvType fc [] tm = tm
-abstractFullEnvType fc (Pi fc' c e ty :: env) tm
-    = abstractFullEnvType fc env (Bind fc _ (Pi fc' c e ty) tm)
-abstractFullEnvType fc (b :: env) tm
-    = let bnd = Pi fc (multiplicity b) Explicit (binderType b)
-      in abstractFullEnvType fc env (Bind fc _ bnd tm)
+abstractFullEnvType fc (b :: env) tm = abstractFullEnvType fc env (Bind fc _ (asPi fc b) tm)
 
 ||| How many arguments a type is written with.
 export
@@ -249,35 +245,26 @@ bindUp AType _ _ (_ ** (_, Let {})) (kept ** (Drop th, sc)) = (kept ** (th, sc))
 bindUp _ fc x (_ ** (thb, b)) covered
     = let (_ ** (ths, sc)) = popped covered
           (u ** (thu, l, r)) = keepBoth thb ths in
-          (u ** (thu, Bind fc x (map (\t => thin t l) b) (thin sc (Keep r))))
+          (u ** (thu, Bind fc x (map (\t => thin t l) b) (thin sc (keep r))))
 
 mutual
-  coverPi : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) ->
-            (kept : Scope ** (Thin kept vars, PiInfo (Term kept)))
-  coverPi _ Implicit = ([] ** (none, Implicit))
-  coverPi _ Explicit = ([] ** (none, Explicit))
-  coverPi _ AutoImplicit = ([] ** (none, AutoImplicit))
-  coverPi how (DefImplicit t) = let (k ** (th, t')) = cover how t in (k ** (th, DefImplicit t'))
-
-  coverPiTy : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) -> Term vars ->
-              (kept : Scope ** (Thin kept vars, PiInfo (Term kept), Term kept))
-  coverPiTy how p ty
-      = let (_ ** (thp, p')) = coverPi how p
-            (_ ** (tht, ty')) = cover AType ty
-            (u ** (thu, l, r)) = keepBoth thp tht in
-            (u ** (thu, map (\t => thin t l) p', thin ty' r))
+  coverPi : {vars : Scope} -> CoveredAs -> PiInfo (Term vars) -> Term vars ->
+            (kept : Scope ** (Thin kept vars, PiInfo (Term kept), Term kept))
+  coverPi how (DefImplicit t) ty
+      = let (k ** (th, t', ty')) = pairUp (cover how t) (cover AType ty) in (k ** (th, DefImplicit t', ty'))
+  coverPi _ p ty = let (k ** (th, ty')) = cover AType ty in (k ** (th, forgetDef p, ty'))
 
   ||| A binder over the part of its scope its terms mention.
   coverBinder : {vars : Scope} -> CoveredAs -> Binder (Term vars) ->
                 (kept : Scope ** (Thin kept vars, Binder (Term kept)))
   coverBinder how (Lam fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, Lam fc c p' ty'))
+      = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, Lam fc c p' ty'))
   coverBinder how (Let fc c val ty)
       = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, Let fc c val' ty'))
   coverBinder how (Pi fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, Pi fc c p' ty'))
+      = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, Pi fc c p' ty'))
   coverBinder how (PVar fc c p ty)
-      = let (k ** (th, p', ty')) = coverPiTy how p ty in (k ** (th, PVar fc c p' ty'))
+      = let (k ** (th, p', ty')) = coverPi how p ty in (k ** (th, PVar fc c p' ty'))
   coverBinder how (PLet fc c val ty)
       = let (k ** (th, val', ty')) = pairUp (cover how val) (cover AType ty) in (k ** (th, PLet fc c val' ty'))
   coverBinder _ (PVTy fc c ty)
