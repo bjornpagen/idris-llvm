@@ -54,6 +54,15 @@ collect path done name = do
     prior <- foldlM (collect (name :: path)) done pkg.imports
     pure (pkg :: prior)
 
+-- The client libraries are public even when the compiler stops using one.
+export
+clientRoots : List String
+clientRoots = ["idris-linear","idris-array","idris-concurrency","typecomb","idris-hash","idris-json"]
+
+export
+packageOrder : List String -> IO (List Sources)
+packageOrder roots = reverse <$> foldlM (collect []) [] ("prelude" :: "base" :: roots)
+
 -- The pipeline and emitter share a source directory. Snapshot only the
 -- declared files, so a local source cannot shadow an installed dependency.
 export
@@ -97,11 +106,8 @@ freeze dir = do
   snapshot dir (dir ++ "/src/" ++ exe) front
   let flags = concatMap (\dep => if dep == "base" then [] else ["-p",dep]) front.imports
   writePlan (dir ++ "/plan") [unwords (exe :: (stem main ++ ".idr") :: flags)]
-  -- The implicit standard libraries and the published client libraries
-  -- are roots even when the compiler itself does not import them.
-  let roots = ["prelude","base"] ++ front.imports ++ ["idris-hash","idris-json"]
-  packages <- foldlM (collect []) [] roots
-  rows <- for (reverse packages) $ \pkg => do
+  packages <- packageOrder (front.imports ++ clientRoots)
+  rows <- for packages $ \pkg => do
     let dest = dir ++ "/packages/" ++ pkg.name
     snapshot dir (dest ++ "/" ++ pkg.dir) pkg
     invoke ["cp", manifest pkg.name, dest]

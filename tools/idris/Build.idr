@@ -35,12 +35,11 @@ packageName (Executable Compiler) = "idris-llvm-front"
 packageName (Executable Proofs) = "idris-llvm-uop"
 
 data Product = Configure | Runtime | MetalRunner | Seed (List String) (List Program)
-             | Install String | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
+             | InstallClients | ArchiveContracts | VerifyPrefix | SelfHost | WasmClient
 
 record Environment where
   constructor Env
   root, api, scratch, timeout, output, previous, runtimeDir : String
-  core : List String
 
 stock : Environment -> String
 stock cfg = cfg.root ++ "/.toolchain/idris2"
@@ -64,12 +63,6 @@ seed cfg =
 compiler : Environment -> String
 compiler cfg = cfg.output ++ "/exec/idris-llvm"
 
-property : String -> String -> IO JSON
-property key path = do
-  JObject fields <- packageInfo path | _ => die path
-  Just val <- pure (lookup key fields) | _ => die ("missing " ++ key ++ " in " ++ path)
-  pure val
-
 textField : String -> String -> JSON -> IO String
 textField path key info = do
   JObject fields <- pure info | _ => die path
@@ -90,14 +83,12 @@ environment = do
   (_,0) <- System.Escaped.run [clock,"60","sh","tools/verify-pins.sh","seed"]
     | _ => die "the installed Idris compiler failed verification"
   version <- field "version" ".toolchain/idris2/src/libs/prelude/prelude.ipkg"
-  JArray deps <- property "depends" (manifest "idris-llvm-pipeline") | _ => die "missing dependencies"
-  core <- filter (/= "base") <$> traverse dependency deps
   preset <- setting "PRESET" "dev"
   unless (elem preset ["dev","release","lint"]) $ die ("unknown PRESET " ++ preset)
   output <- setting "IDRIS_LLVM_HOSTED" ""
   previous <- setting "IDRIS_LLVM_PREVIOUS" ""
   runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/" ++ preset ++ "/runtime")
-  pure $ Env root ("idris2-" ++ version) work clock output previous runtime core
+  pure $ Env root ("idris2-" ++ version) work clock output previous runtime
 
 exec : Environment -> List String -> IO ()
 exec cfg argv = do
@@ -210,9 +201,12 @@ execute : Environment -> Product -> IO ()
 execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
 execute cfg Runtime = Native.runtime cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
 execute cfg MetalRunner = Native.metal cfg.root cfg.runtimeDir cfg.timeout (exec cfg)
-execute cfg (Seed names programs) = do
+execute cfg (Seed roots programs) = do
   unless (cfg.output == cfg.scratch ++ "/hosted") (die "missing private package directory")
   exec cfg ["mkdir","-p",hostStore cfg ++ "/" ++ cfg.api]
+  let binaries = map (packageName . Executable) programs
+  packages <- packageOrder (roots ++ binaries)
+  let names = filter (\n => not (elem n ("prelude" :: "base" :: binaries))) (map (.name) packages)
   inputs <- recipe cfg names
   traverse_ (buildSeed cfg inputs . Library) names
   for_ programs $ \program => do
@@ -220,14 +214,15 @@ execute cfg (Seed names programs) = do
     (root,0) <- System.Escaped.run [cfg.timeout,"60",inputs.sha,manifest (packageName pkg)]
       | _ => die "cannot identify seed executable"
     buildSeed cfg ({ inputs $= (++ root) } inputs) pkg
-execute cfg (Install name) = install cfg name
+execute cfg InstallClients = traverse_ (install cfg . (.name)) !(packageOrder clientRoots)
 execute cfg ArchiveContracts = do
   True <- ArchiveTest.run [cfg.runtimeDir ++ "/libidris_rt.a"]
     | False => die "runtime archive contracts failed"
   pure ()
 execute cfg VerifyPrefix = do
   when (null cfg.output) (die "missing hosted compiler; run ./dev build")
-  for_ (["prelude","base"] ++ cfg.core ++ ["typecomb","idris-hash","idris-json"]) $ \name => do
+  for_ !(packageOrder clientRoots) $ \pkg => do
+    let name = pkg.name
     suffix <- packageDir cfg name !(packageInfo (manifest name))
     verify (nativeStore cfg ++ suffix) name
 execute cfg SelfHost = do
@@ -237,26 +232,22 @@ execute cfg WasmClient = do
   True <- Wasm.run [compiler cfg,nativeStore cfg] | False => die "Wasm64 contracts failed"
   pure ()
 
-plan : Environment -> String -> Maybe (List Product)
-plan cfg target =
-  let core = cfg.core
-      deps = ["typecomb","idris-hash","idris-llvm-checker","idris-llvm-pipeline","idris-llvm-emit"]
-      local = map Install (["prelude","base"] ++ core ++ ["typecomb","idris-hash","idris-json"])
-      hosted = core ++ deps ++ ["idris-json"]
-      build = [Configure, Runtime, Seed hosted [Compiler]] ++ local in
+plan : String -> Maybe (List Product)
+plan target =
+  let build = [Configure, Runtime, Seed clientRoots [Compiler], InstallClients] in
   case target of
     "configure" => Just [Configure]
     "runtime" => Just [Configure, Runtime]
     "metal-run" => Just [Configure, Runtime, MetalRunner]
-    "devices" => Just [Seed (core ++ ["idris-llvm-pipeline","idris-llvm-emit","idris-llvm-device","idris-array-device"]) []]
+    "devices" => Just [Seed ["idris-array-device"] []]
     "compiler" => Just build
-    "uop-check" => Just [Seed core [Proofs]]
+    "uop-check" => Just [Seed [] [Proofs]]
     "check-archive" => Just [ArchiveContracts]
     "verify-prefix" => Just [VerifyPrefix]
     "build" => Just build
-    "test" => Just ([Configure,Runtime,Seed hosted [Compiler,Proofs]] ++ local ++ [ArchiveContracts,WasmClient])
+    "test" => Just [Configure,Runtime,Seed clientRoots [Compiler,Proofs],InstallClients,ArchiveContracts,WasmClient]
     "wasm-test" => Just (build ++ [WasmClient])
-    "self" => Just [Configure, Runtime, Seed hosted [Compiler], SelfHost]
+    "self" => Just [Configure, Runtime, Seed clientRoots [Compiler], SelfHost]
     _ => Nothing
 
 export
@@ -274,5 +265,5 @@ export
 runBuild : String -> IO ()
 runBuild target = do
   cfg <- environment
-  Just steps <- pure (plan cfg target) | Nothing => die ("unknown target " ++ target)
+  Just steps <- pure (plan target) | Nothing => die ("unknown target " ++ target)
   traverse_ (execute cfg) steps
