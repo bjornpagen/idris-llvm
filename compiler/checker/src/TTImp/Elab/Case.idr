@@ -117,14 +117,13 @@ findImpsIn fc env ns ty
     = when (not (isNil ns)) $
            throw (TryWithImplicits fc env (reverse ns))
 
-findScrutinee : {vs : _} ->
-                Env Term vs -> RawImp -> Maybe (Var vs)
-findScrutinee {vs = n' :: _} (b :: bs) (IVar loc' n)
-    = if n' == n && not (isLet b)
-         then Just first
-         else do MkVar p <- findScrutinee bs (IVar loc' n)
-                 Just (MkVar (Later p))
-findScrutinee _ _ = Nothing
+-- The variable a scrutinee written as a name is, read from the checked term:
+-- the name does not say, as a local definition may hide the variable it
+-- names. One of a delayed type is checked as forced.
+scrutineeVar : Term vs -> Maybe (Var vs)
+scrutineeVar (Local _ (Just False) _ p) = Just (MkVar p)
+scrutineeVar (TForce _ _ tm) = scrutineeVar tm
+scrutineeVar _ = Nothing
 
 getNestData : (Name, (Maybe Name, NestedApp vars)) ->
               (Name, Maybe Name, List (Term vars))
@@ -147,43 +146,6 @@ bindCaseLocals fc ((n, mn, envns) :: rest) argns rhs
     getNameFrom (Local _ _ i _) = fromMaybe n (getArg argns i)
     getNameFrom _ = n
 
--- Whether a variable occurs in a term. Each kind of node a term holds terms
--- in is walked by a function of its own, so that every recursive call is on
--- a part of the term it was given.
-mutual
-  total
-  occursPi : Var vs -> PiInfo (Term vs) -> Bool
-  occursPi v (DefImplicit t) = occurs v t
-  occursPi v _ = False
-
-  total
-  occursBinder : Var vs -> Binder (Term vs) -> Bool
-  occursBinder v (Lam _ _ p ty) = occursPi v p || occurs v ty
-  occursBinder v (Let _ _ val ty) = occurs v val || occurs v ty
-  occursBinder v (Pi _ _ p ty) = occursPi v p || occurs v ty
-  occursBinder v (PVar _ _ p ty) = occursPi v p || occurs v ty
-  occursBinder v (PLet _ _ val ty) = occurs v val || occurs v ty
-  occursBinder v (PVTy _ _ ty) = occurs v ty
-
-  total
-  occursIn : Var vs -> List (Term vs) -> Bool
-  occursIn v [] = False
-  occursIn v (t :: ts) = occurs v t || occursIn v ts
-
-  total
-  occurs : Var vs -> Term vs -> Bool
-  occurs v (Local _ _ idx p) = v == MkVar p
-  occurs v (Meta _ _ _ args) = occursIn v args
-  occurs (MkVar v) (Bind _ _ b sc)
-      = occursBinder (MkVar v) b || occurs (MkVar (Later v)) sc
-  occurs v (App _ f a) = occurs v f || occurs v a
-  occurs v (As _ _ n p) = occurs v n || occurs v p
-  occurs v (TDelayed _ _ t) = occurs v t
-  occurs v (TDelay _ _ t a) = occurs v t || occurs v a
-  occurs v (TForce _ _ t) = occurs v t
-  occurs v (Erased _ (Dotted t)) = occurs v t
-  occurs v _ = False
-
 -- Whether a metavariable is unsolved: its definition is still a hole.
 stillHole : {auto c : Ref Ctxt Defs} -> Int -> Core Bool
 stillHole i
@@ -194,41 +156,8 @@ stillHole i
                      Hole {} => True
                      _ => False
 
--- Whether an unsolved metavariable is applied to a variable: the variable
--- occurs in its arguments, anywhere in the term.
-mutual
-  heldPi : {auto c : Ref Ctxt Defs} -> Var vs -> PiInfo (Term vs) -> Core Bool
-  heldPi v (DefImplicit t) = inHoleArgs v t
-  heldPi v _ = pure False
-
-  heldBinder : {auto c : Ref Ctxt Defs} -> Var vs -> Binder (Term vs) -> Core Bool
-  heldBinder v (Lam _ _ p ty) = pure (!(heldPi v p) || !(inHoleArgs v ty))
-  heldBinder v (Let _ _ val ty) = pure (!(inHoleArgs v val) || !(inHoleArgs v ty))
-  heldBinder v (Pi _ _ p ty) = pure (!(heldPi v p) || !(inHoleArgs v ty))
-  heldBinder v (PVar _ _ p ty) = pure (!(heldPi v p) || !(inHoleArgs v ty))
-  heldBinder v (PLet _ _ val ty) = pure (!(inHoleArgs v val) || !(inHoleArgs v ty))
-  heldBinder v (PVTy _ _ ty) = inHoleArgs v ty
-
-  heldIn : {auto c : Ref Ctxt Defs} -> Var vs -> List (Term vs) -> Core Bool
-  heldIn v [] = pure False
-  heldIn v (t :: ts) = pure (!(inHoleArgs v t) || !(heldIn v ts))
-
-  inHoleArgs : {auto c : Ref Ctxt Defs} -> Var vs -> Term vs -> Core Bool
-  inHoleArgs v (Meta _ _ i args)
-      = if !(stillHole i)
-           then pure (occursIn v args)
-           else heldIn v args
-  inHoleArgs (MkVar v) (Bind _ _ b sc)
-      = pure (!(heldBinder (MkVar v) b) || !(inHoleArgs (MkVar (Later v)) sc))
-  inHoleArgs v (App _ f a) = pure (!(inHoleArgs v f) || !(inHoleArgs v a))
-  inHoleArgs v (As _ _ n p) = pure (!(inHoleArgs v n) || !(inHoleArgs v p))
-  inHoleArgs v (TDelayed _ _ t) = inHoleArgs v t
-  inHoleArgs v (TDelay _ _ t a) = pure (!(inHoleArgs v t) || !(inHoleArgs v a))
-  inHoleArgs v (TForce _ _ t) = inHoleArgs v t
-  inHoleArgs v _ = pure False
-
 -- A variable replaced by another in the arguments of every unsolved
--- metavariable, and nowhere else: the same places `inHoleArgs` looks in.
+-- metavariable, and nowhere else.
 mutual
   changeInHolesPi : {auto c : Ref Ctxt Defs} ->
                     (old : Var vs) -> (new : Var vs) -> PiInfo (Term vs) ->
@@ -302,14 +231,16 @@ splitTwice (S k) (Bind fc x b sc)
               | Nothing => pure Nothing
          pure (Just (Bind fc x b sc', copy))
 splitTwice Z (Bind fc x b@(Pi pfc _ _ ty) sc)
-    = if !(inHoleArgs (MkVar First) sc)
-         then do copy <- genVarName (known Kscr)
-                 sc' <- changeInHoles (MkVar (Later First)) (MkVar First)
-                                      (the (Term (copy :: x :: vs)) (weaken sc))
-                 pure (Just (Bind fc x b
-                               (Bind fc copy (Pi pfc erased Explicit (weaken ty)) sc'),
-                             copy))
-         else pure Nothing
+    = do sc' <- changeInHoles (MkVar (Later First)) (MkVar First)
+                              (the (Term (x :: x :: vs)) (weaken sc))
+         -- The second is new to the scope, so a scope that does not mention
+         -- it held the first in no such metavariable.
+         let Nothing = shrink sc' (Drop Refl)
+               | Just _ => pure Nothing
+         copy <- genVarName (known Kscr)
+         pure (Just (Bind fc x b
+                       (Bind fc copy (Pi pfc erased Explicit (weaken ty)) (compat sc')),
+                     copy))
 splitTwice _ _ = pure Nothing
 
 -- How a case function takes its scrutinee: as an argument after the
@@ -364,9 +295,12 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
                                 else Private
                         Nothing => Public
 
-         -- if the scrutinee is ones of the arguments in 'env' we should
-         -- split on that, rather than adding it as a new argument
-         let splitOn = findScrutinee env scr
+         -- if the scrutinee is one of the arguments in 'env' we should split
+         -- on that, rather than adding it as a new argument. It is a hole's
+         -- solution where its type was postponed when it was checked.
+         splitOn <- case scr of
+                         IVar _ _ => scrutineeVar <$> fillHoles defs env scrtm
+                         _ => pure Nothing
 
          caseretty_in <- getTerm expected
 
@@ -536,16 +470,6 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
               reverse (take i args' ++
                        IAs fc EmptyFC UseLeft copy (Implicit fc True) :: drop i args')
 
-    -- Names used in the pattern we're matching on, so don't bind them
-    -- in the generated case block
-    usedIn : RawImp -> List Name
-    usedIn (IBindVar _ n) = [n]
-    usedIn (IApp _ f a) = usedIn f ++ usedIn a
-    usedIn (IAs _ _ _ n a) = n :: usedIn a
-    usedIn (IAlternative _ _ alts) = concatMap usedIn alts
-    usedIn (ITypeOrValue _ ovl) = concatMap usedIn (overlaidParts ovl)
-    usedIn _ = []
-
     -- Get a name update for the LHS (so that if there's a nested data declaration
     -- the constructors are applied to the environment in the case block)
     nestLHS : FC -> (Name, Maybe Name, List (Term vars)) -> (Name, RawImp)
@@ -558,26 +482,28 @@ caseBlock {vars} rigc elabinfo fc nest env opts scr scrtm scrty caseRig alts exp
         = let fc = getFC lhs in
               substNames [] (map (nestLHS fc) nest) lhs
 
+    -- A name the pattern binds is the pattern's in the clause: the variable
+    -- of the environment it hides is renamed, and a local definition it
+    -- hides is not rebuilt there.
     updateClause : Name -> Taking vars ->
                    List (Name, Maybe Name, List (Term vars)) ->
                    Env Term vars -> ImpClause -> ImpClause
-    updateClause casen taking nest env (PatClause loc' lhs rhs)
-        = let (ns, args) = addEnv 0 env (usedIn lhs)
-              args' = mkSplit taking lhs args
-              lhs' = apply (IVar loc' casen) args' in
-              PatClause loc' (applyNested nest lhs')
-                        (bindCaseLocals loc' nest ns rhs)
-    -- With isn't allowed in a case block but include for completeness
-    updateClause casen taking nest env (WithClause loc' lhs rig wval prf flags cs)
-        = let (_, args) = addEnv 0 env (usedIn lhs)
-              args' = mkSplit taking lhs args
-              lhs' = apply (IVar loc' casen) args' in
-              WithClause loc' (applyNested nest lhs') rig wval prf flags cs
-    updateClause casen taking nest env (ImpossibleClause loc' lhs)
-        = let (_, args) = addEnv 0 env (usedIn lhs)
-              args' = mkSplit taking lhs args
-              lhs' = apply (IVar loc' casen) args' in
-              ImpossibleClause loc' (applyNested nest lhs')
+    updateClause casen taking nest env clause
+        = case clause of
+               PatClause loc' lhs rhs =>
+                  let bound = findIBindVars lhs
+                      seen = filter (\ (n, _) => not (n `elem` bound)) nest in
+                      PatClause loc' (caseLHS loc' lhs)
+                                (bindCaseLocals loc' seen (fst (addEnv 0 env bound)) rhs)
+               -- With isn't allowed in a case block but include for completeness
+               WithClause loc' lhs rig wval prf flags cs =>
+                  WithClause loc' (caseLHS loc' lhs) rig wval prf flags cs
+               ImpossibleClause loc' lhs => ImpossibleClause loc' (caseLHS loc' lhs)
+      where
+        caseLHS : FC -> RawImp -> RawImp
+        caseLHS loc' lhs
+            = applyNested nest (apply (IVar loc' casen)
+                  (mkSplit taking lhs (snd (addEnv 0 env (findIBindVars lhs)))))
 
 
 -- The delayed elaborator of a case block. It is a function of its own,
@@ -622,7 +548,17 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
 
            scrty <- getTerm gscrty
            logTermNF "elab.case" 5 "Scrutinee type" env scrty
-           checkConcrete !(solvedType scrty)
+           -- The case block's type is built from the scrutinee's, so a
+           -- scrutinee whose type is still unknown is an error.
+           when (unknown !(solvedType scrty)) $
+             throw (GenericMsg fc "Can't infer type for case scrutinee")
+           -- Where no pattern names a type, the one expected is an unknown
+           -- made above, which only the scrutinee's check mentions: nothing
+           -- later can fix it. That check leaves it open for a delayed type,
+           -- as a force might come between. None does, as the block is built
+           -- from the type found.
+           when (unknown !(nf !(get Ctxt) env scrtyv)) $
+             ignore $ convert fc elabinfo env gscrty (gnf env scrtyv)
            caseBlock rig elabinfo fc nest env opts scr scrtm_in scrty caseRig alts exp
   where
     -- The scrutinee's type, normalised. Checking the scrutinee may have
@@ -643,12 +579,10 @@ checkCaseDelayed rig elabinfo nest env fc opts scr scrty_in alts exp
                         nf defs env ty
                   tynf => pure tynf
 
-    -- The case block's type is built from the scrutinee's, so a scrutinee
-    -- whose type is still unknown is an error.
-    checkConcrete : NF vs -> Core ()
-    checkConcrete (NApp _ (NMeta n i _) _)
-        = throw (GenericMsg fc "Can't infer type for case scrutinee")
-    checkConcrete _ = pure ()
+    -- Whether a type's head is still an unknown.
+    unknown : NF vs -> Bool
+    unknown (NApp _ (NMeta {}) _) = True
+    unknown _ = False
 
     applyTo : Defs -> RawImp -> ClosedNF -> Core RawImp
     applyTo defs ty (NBind fc _ (Pi _ _ Explicit _) sc)
