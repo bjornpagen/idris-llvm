@@ -601,9 +601,7 @@ fullNames : Context -> OnNames
 fullNames gam = MkOnNames (full gam) fullMeta
   where
     fullMeta : Name -> Int -> Core (Name, Int)
-    fullMeta x i = pure $ case !(lookupCtxtExactById i gam) of
-                               Nothing => (x, i)
-                               Just gdef => (fullname gdef, i)
+    fullMeta x i = pure (fromMaybe x !(definedName gam i), i)
 
 resolvedNames : Context -> OnNames
 resolvedNames gam = MkOnNames (indexedNameM gam) resolveMeta
@@ -1780,16 +1778,21 @@ getTotality : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Core Totality
 getTotality loc n = totality <$> definitionOf loc n
 
+-- What is recorded of a type constructor there is, which is read once.
+changeTyCon : {auto c : Ref Ctxt Defs} -> FC -> Name ->
+              (GlobalDef -> (arity : Nat) -> (params, dets : NatSet) -> TypeFlags -> List Name ->
+               Maybe (List Name) -> Maybe NatSet -> Core Def) -> Core ()
+changeTyCon fc n change
+    = do g <- definitionOf fc n
+         let TCon a ps dets fl ms cons det = definition g
+              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor"))
+         ignore $ addDef n ({ definition := !(change g a ps dets fl ms cons det) } g)
+
 export
 setMutWith : {auto c : Ref Ctxt Defs} ->
              FC -> Name -> List Name -> Core ()
 setMutWith fc tn tns
-    = do defs <- get Ctxt
-         Just g <- lookupCtxtExact tn (gamma defs)
-              | _ => throw (UndefinedName fc tn)
-         let TCon a ps dets u _ cons det = definition g
-              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor [setMutWith]"))
-         updateDef tn (const (Just (TCon a ps dets u tns cons det)))
+    = changeTyCon fc tn $ \_, a, ps, dets, fl, _, cons, det => pure (TCon a ps dets fl tns cons det)
 
 export
 addMutData : {auto c : Ref Ctxt Defs} ->
@@ -1805,13 +1808,9 @@ export
 setDetermining : {auto c : Ref Ctxt Defs} ->
                  FC -> Name -> List1 Name -> Core ()
 setDetermining fc tyn args
-    = do defs <- get Ctxt
-         Just g <- lookupCtxtExact tyn (gamma defs)
-              | _ => throw (UndefinedName fc tyn)
-         let TCon a ps _ u cons ms det = definition g
-              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor [setDetermining]"))
-         apos <- getPos 0 (forget args) g.type
-         updateDef tyn (const (Just (TCon a ps apos u cons ms det)))
+    = changeTyCon fc tyn $ \g, a, ps, _, fl, ms, cons, det =>
+        do apos <- getPos 0 (forget args) g.type
+           pure (TCon a ps apos fl ms cons det)
   where
     -- Type isn't normalised, but the argument names refer to those given
     -- explicitly in the type, so there's no need.
@@ -1829,36 +1828,21 @@ export
 setDetags : {auto c : Ref Ctxt Defs} ->
             FC -> Name -> Maybe NatSet -> Core ()
 setDetags fc tyn args
-    = do defs <- get Ctxt
-         Just g <- lookupCtxtExact tyn (gamma defs)
-              | _ => throw (UndefinedName fc tyn)
-         let TCon a ps det u cons ms _ = definition g
-              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor [setDetermining]"))
-         updateDef tyn (const (Just (TCon a ps det u cons ms args)))
+    = changeTyCon fc tyn $ \_, a, ps, dets, fl, ms, cons, _ => pure (TCon a ps dets fl ms cons args)
 
 export
 setUniqueSearch : {auto c : Ref Ctxt Defs} ->
                   FC -> Name -> Bool -> Core ()
 setUniqueSearch fc tyn u
-    = do defs <- get Ctxt
-         Just g <- lookupCtxtExact tyn (gamma defs)
-              | _ => throw (UndefinedName fc tyn)
-         let TCon a ps ds fl cons ms det = definition g
-              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor [setDetermining]"))
-         let fl' = { uniqueAuto := u } fl
-         updateDef tyn (const (Just (TCon a ps ds fl' cons ms det)))
+    = changeTyCon fc tyn $ \_, a, ps, dets, fl, ms, cons, det =>
+        pure (TCon a ps dets ({ uniqueAuto := u } fl) ms cons det)
 
 export
 setExternal : {auto c : Ref Ctxt Defs} ->
               FC -> Name -> Bool -> Core ()
 setExternal fc tyn u
-    = do defs <- get Ctxt
-         Just g <- lookupCtxtExact tyn (gamma defs)
-              | _ => throw (UndefinedName fc tyn)
-         let TCon a ps ds fl cons ms det = definition g
-              | _ => throw (GenericMsg fc (show (fullname g) ++ " is not a type constructor [setDetermining]"))
-         let fl' = { external := u } fl
-         updateDef tyn (const (Just (TCon a ps ds fl' cons ms det)))
+    = changeTyCon fc tyn $ \_, a, ps, dets, fl, ms, cons, det =>
+        pure (TCon a ps dets ({ external := u } fl) ms cons det)
 
 export
 addHintFor : {auto c : Ref Ctxt Defs} ->
