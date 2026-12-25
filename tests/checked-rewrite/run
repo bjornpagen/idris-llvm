@@ -6,17 +6,12 @@
 . "$IDRIS_LLVM_ROOT/tools/testutils.sh"
 set -e
 step_limit=300
-packages=$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
-check() {
-  pinned_idris -p base -p typecomb -p idris-llvm-checker -p idris-llvm-pipeline -p idris-llvm-emit \
-    -p idris-linear -p idris-array -p idris-concurrency -p idris-hash "$@" >&2
-}
-check --source-dir "$root/compiler/front/src" --build-dir "$work/front" \
-  --check "$root/compiler/front/src/Front/Lower/CheckedRewrite.idr"
+# The build that is tested has checked the front end already.
 mkdir "$work/packages"
-cp -R "$work/front/ttc" "$work/packages/t3-front-0.1.0"
-packages=$work/packages:$packages
-check -p t3-front --source-dir "$here/witness" --build-dir "$work/test" --output-dir "$work/bin" \
-  -o witness "$here/witness/Main.idr"
+ln -s "$IDRIS_LLVM_HOSTED/exec/ttc" "$work/packages/t3-front-0.1.0"
+packages=$work/packages:$(echo "$IDRIS_LLVM_HOSTED"/host/idris2-*)
+pinned_idris -p base -p typecomb -p idris-llvm-checker -p idris-llvm-pipeline -p idris-llvm-emit \
+  -p idris-linear -p idris-array -p idris-concurrency -p idris-hash -p t3-front --source-dir "$here/witness" \
+  --build-dir "$work/test" --output-dir "$work/bin" -o witness "$here/witness/Main.idr" >&2
 PATH="$chez_prefix/bin:$PATH" bounded "$work/bin/witness" > "$work/out" || { cat "$work/out"; exit 1; }
 grep -v '^PASS: ' "$work/out"
