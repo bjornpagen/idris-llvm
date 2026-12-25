@@ -188,44 +188,19 @@ lexPkgBufIO src = do
                     w' <- pushTapeTokIO w tag 0 p (endN - p) (packLC line col) (packLC line colN)
                     leaf k len (MkPkgLexSt endN line colN w')
                   else pure (Left (Left (NoRuleApply line col)))
-          else if b == 44
+          else if b == 44 || b == 46
             then do
-              w' <- pushTapeTokIO w PK_SEP 0 p 1 (packLC line col) (packLC line (col + 1))
+              w' <- pushTapeTokIO w (if b == 44 then PK_SEP else PK_DOT) 0 p 1 (packLC line col) (packLC line (col + 1))
               leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
-          else if b == 46
-            then do
-              w' <- pushTapeTokIO w PK_DOT 0 p 1 (packLC line col) (packLC line (col + 1))
-              leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
-          else if b == 60
+          else if b == 60 || b == 61 || b == 62
             then do
               isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
-              if isEq
-                then do
-                  w' <- pushTapeTokIO w PK_LTE 0 p 2 (packLC line col) (packLC line (col + 2))
-                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
-                else do
-                  w' <- pushTapeTokIO w PK_LT 0 p 1 (packLC line col) (packLC line (col + 1))
-                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
-          else if b == 62
-            then do
-              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
-              if isEq
-                then do
-                  w' <- pushTapeTokIO w PK_GTE 0 p 2 (packLC line col) (packLC line (col + 2))
-                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
-                else do
-                  w' <- pushTapeTokIO w PK_GT 0 p 1 (packLC line col) (packLC line (col + 1))
-                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
-          else if b == 61
-            then do
-              isEq <- if p + 1 < len then (== 61) <$> byteAtIO src (p + 1) else pure False
-              if isEq
-                then do
-                  w' <- pushTapeTokIO w PK_EQOP 0 p 2 (packLC line col) (packLC line (col + 2))
-                  leaf k len (MkPkgLexSt (p + 2) line (col + 2) w')
-                else do
-                  w' <- pushTapeTokIO w PK_EQUALS 0 p 1 (packLC line col) (packLC line (col + 1))
-                  leaf k len (MkPkgLexSt (p + 1) line (col + 1) w')
+              let n : Int = if isEq then 2 else 1
+                  tag = if b == 60 then (if isEq then PK_LTE else PK_LT)
+                        else if b == 61 then (if isEq then PK_EQOP else PK_EQUALS)
+                        else (if isEq then PK_GTE else PK_GT)
+              w' <- pushTapeTokIO w tag 0 p n (packLC line col) (packLC line (col + n))
+              leaf k len (MkPkgLexSt (p + n) line (col + n) w')
           else if b == 38
             then do
               isAnd <- if p + 1 < len then (== 38) <$> byteAtIO src (p + 1) else pure False
