@@ -6,6 +6,7 @@ module UOp.Pass.FoldPlan
 import Data.List
 import Data.Maybe
 import Data.SortedMap as SM
+import Data.SortedSet as SS
 import Linear.ST
 import UOp.Arena
 import UOp.ExtSym
@@ -85,30 +86,27 @@ requests sources g = if isGpuKernelFn g then [] else case mapMaybe reader g.node
              all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) body.params)
       pure (Fuse body args make read foldName)
 
+PairKey : Type
+PairKey = (String,String)
+
 record Plan where
   constructor Workers
   next : Nat
-  cache : SM.SortedMap (String,String) (Maybe String)
+  workers : SM.SortedMap PairKey String
+  failed : SS.SortedSet PairKey
   generated : List FnGraph
   projected : SM.SortedMap String (Maybe (Ty, FoldForm))
 
 -- Reserve the actual result before following children. Back edges
 -- reach that same reservation, including between distinct sum types.
 -- A failed family leaves no partially rewritten body in the next plan.
-PairKey : Type
-PairKey = (String,String)
-
 reserve : Sources -> (Plan, List PairKey) -> PairKey -> Maybe (Plan, List PairKey)
-reserve sources pending@(plan, todo) key = case SM.lookup key plan.cache of
-  Just Nothing => Nothing
-  Just (Just _) => Just pending
-  Nothing => do
+reserve sources pending@(plan, todo) key = do
+  guard (not (SS.contains key plan.failed))
+  if isJust (SM.lookup key plan.workers) then Just pending else do
     let name = "__idris_fold_" ++ show plan.next
     guard (symbolAvailable sources.scope name)
-    pure (({next $= S, cache $= SM.insert key (Just name)} plan), key :: todo)
-
-reserved : Plan -> PairKey -> Maybe String
-reserved plan key = fromMaybe Nothing (SM.lookup key plan.cache)
+    pure (({next $= S, workers $= SM.insert key name} plan), key :: todo)
 
 -- Each visit charges one distinct element of the original product
 -- space. Only demanded pairs acquire storage or generate code.
@@ -116,29 +114,29 @@ family : Sources -> Nat -> (Plan, List PairKey) -> Maybe Plan
 family _ _ (plan, []) = Just plan
 family _ Z (_, _ :: _) = Nothing
 family sources (S fuel) (plan, key@(producer, consumer) :: rest) = do
-  name <- reserved plan key
+  name <- SM.lookup key plan.workers
   g <- SM.lookup producer sources.defs
   guard (privateBoundary sources.scope producer && not (isGpuKernelFn g) &&
          all (\(ty, mode) => mode == Owned && not (isStrictlyLinearTy ty)) g.params)
   slice <- projected sources.folds consumer g
   (next, todo) <- foldlM (reserve sources) (plan, rest) (dependencies slice)
-  (body, law) <- summarizeProducer g sources.folds consumer name slice (reserved next)
+  (body, law) <- summarizeProducer g sources.folds consumer name slice next.workers
   let old = SM.insert producer Nothing (SM.insert consumer Nothing next.projected)
       laws = SM.insert name (Just law) old
   family sources fuel (({generated $= (body ::), projected := laws} next), todo)
 
-select : Sources -> Request -> Plan -> (Plan, Maybe String)
+select : Sources -> Request -> Plan -> Either Plan (Plan, String)
 select sources req plan =
-  let key = (req.producer.fnName, req.foldName)
-  in case SM.lookup key plan.cache of
-    Just decided => (plan, decided)
-    Nothing => case reserve sources (plan, []) key >>= family sources sources.pairs of
-      Nothing => ({cache $= SM.insert key Nothing} plan, Nothing)
-      Just next => (next, reserved next key)
+  let key = (req.producer.fnName, req.foldName) in
+  case SM.lookup key plan.workers of
+    Just w => Right (plan, w)
+    Nothing => maybe (Left ({failed $= SS.insert key} plan)) Right $ do
+      next <- reserve sources (plan, []) key >>= family sources sources.pairs
+      map (next,) (SM.lookup key next.workers)
 
 apply : Sources -> CallEdits s -> Plan -> Request -> ST s Plan
 apply sources edits plan req = do
-  let (next, Just w) = select sources req plan | (next, Nothing) => pure next
+  let Right (next, w) = select sources req plan | Left next => pure next
       retire = foldl (\acc, ct => SM.insert ct.callee Nothing acc) next.projected
                      (mapMaybe directCall [req.create])
   _ <- setBitST edits.removed req.create.nodeId
@@ -168,7 +166,7 @@ synthesizeFolds demands = do
                             (count * length (SM.toList folds))
       sites = map (\g => (g, requests sources g)) m.fns
   guard (any (not . null . snd) sites)
-  let (plan, bodies) = foldl (rewriteCaller sources) (Workers count SM.empty [] SM.empty, []) sites
+  let (plan, bodies) = foldl (rewriteCaller sources) (Workers count SM.empty SS.empty [] SM.empty, []) sites
   guard (not (null plan.generated))
   let all = { fns := reverseOnto (reverse plan.generated) bodies } m
       live = retireDetached demands (\nm => isJust (SM.lookup nm plan.projected)) all

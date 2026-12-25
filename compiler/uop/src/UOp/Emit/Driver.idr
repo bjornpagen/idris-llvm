@@ -404,15 +404,15 @@ parseCli args = go args emptyRawCli
       Just kind => Right ({output := OutputKind kind} r)
       Nothing => Left ("unknown emit kind: " ++ name)
 
-    optFilter : OptNotesTarget -> Maybe String
-    optFilter OptNotesNone       = Nothing
+    optFilter : OptNotesTarget -> String
+    optFilter OptNotesNone       = ""
     optFilter (OptNotesStderr f) = f
     optFilter (OptNotesFile _ f) = f
 
     setOptFilter : String -> OptNotesTarget -> OptNotesTarget
-    setOptFilter pat OptNotesNone       = OptNotesStderr (Just pat)
-    setOptFilter pat (OptNotesStderr _) = OptNotesStderr (Just pat)
-    setOptFilter pat (OptNotesFile p _) = OptNotesFile p (Just pat)
+    setOptFilter pat OptNotesNone       = OptNotesStderr pat
+    setOptFilter pat (OptNotesStderr _) = OptNotesStderr pat
+    setOptFilter pat (OptNotesFile p _) = OptNotesFile p pat
 
     acceptsValue : String -> Bool
     acceptsValue k = elem k (the (List String) ["--target", "--emit", "--cgu", "--lto-cache", "--save-request",

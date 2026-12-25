@@ -347,10 +347,10 @@ finish g out = do
 
 export
 summarizeProducer : (g : FnGraph) -> (0 rules : SM.SortedMap String FoldSpec) -> (0 observer : String) ->
-                    String -> Reading rules observer g -> ((String,String) -> Maybe String) -> Maybe (FnGraph, Ty, FoldForm)
-summarizeProducer g _ _ name (ReadWith spec bodies links) resolve = do
+                    String -> Reading rules observer g -> SM.SortedMap (String,String) String -> Maybe (FnGraph, Ty, FoldForm)
+summarizeProducer g _ _ name (ReadWith spec bodies links) workers = do
   root <- fastRootRegion g
-  routes <- traverse (\(u, key) => map (u,) (resolve key)) links
+  routes <- traverse (\(u, key) => map (u,) (SM.lookup key workers)) links
   let targets = SM.fromList routes
       calls = filter (\n => n.op == OpCall) g.nodes
       whole = spec.result /= TBig && all (scalar . argSpec) root.args &&

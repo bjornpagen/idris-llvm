@@ -222,13 +222,12 @@ collectSource suspended need sources (g ** cs) =
     else sources
 
 -- Synthetic sentinel rows have no suspended call.
-originalName : Activation -> Maybe String
-originalName a = case a.continuation of Sentinel => Nothing; _ => Just a.original
+suspends : Activation -> Bool
+suspends a = case a.continuation of Sentinel => False; Inlined => True; Continue _ => True
 
 amounts : Maybe (Suspension table) -> Activation -> Check (List (Maybe Credit))
-amounts origin a = case originalName a of
-  Nothing => Right (map result a.fields)
-  Just _ => do
+amounts origin a =
+  if not (suspends a) then Right (map result a.fields) else do
     Just input <- pure origin
       | Nothing => Left (ErrUnverifiedCredit a.site CFMissingSuspensionSource)
     traverse (saved input.siteCredits) a.fields
@@ -287,12 +286,11 @@ destinations targets a r all = case (a.continuation, a.destinations) of
 -- A shallow reset after resumption may rely on a tag selected before
 -- suspension. Recover only facts established at the original call and
 -- rename both ends of a FIELD together. No credit is created here.
-originOf : SM.SortedMap String View -> Activation -> Maybe String
-originOf graphs a = do
-  Continue name <- pure a.continuation | _ => Nothing
-  g <- SM.lookup name graphs
-  guard g.needsOrigins
-  pure a.original
+needsOrigin : SM.SortedMap String View -> Activation -> Bool
+needsOrigin graphs a = case a.continuation of
+  Continue name => maybe False (.needsOrigins) (SM.lookup name graphs)
+  Sentinel => False
+  Inlined => False
 
 inherit : LayoutTable -> Maybe View -> Activation -> Route -> Coverage -> Coverage
 inherit layouts original a r c = case original of
@@ -363,11 +361,11 @@ verifyFrameCredits : (layouts : LayoutTable) -> (counted : Counted layouts origi
                      FrameLoans layouts originalGraph counted m -> Either OwnershipError ()
 verifyFrameCredits layouts counted m linked loans = do
   let rows = activations loans
-      suspended = SS.fromList (mapMaybe originalName rows)
+      suspended = SS.fromList (map (.original) (filter suspends rows))
       used = SS.fromList (concatMap participating rows)
       graphs = SM.fromList (mapMaybe (\g => if SS.contains g.fnName used
                                 then Just (g.fnName, index g) else Nothing) m.fns)
-      need = SS.fromList (mapMaybe (originOf graphs) rows)
+      need = SS.fromList (map (.original) (filter (needsOrigin graphs) rows))
       targets = SM.fromList (mapMaybe (target graphs) rows)
       sources = foldl (collectSource suspended need) SM.empty (countedRows counted)
   claims <- foldlM (recordSite layouts sources targets graphs) SM.empty rows

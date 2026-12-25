@@ -62,13 +62,11 @@ parseNatStr s = case unpack (trim s) of
     go acc (c :: rest) =
       if isDigitC c then go (acc * 10 + cast (ord c - ord '0')) rest else Nothing
 
-stripSuffix : String -> String -> Maybe String
-stripSuffix suf s =
+dropSuffix : String -> String -> String
+dropSuffix suf s =
   let sl = length suf
       l  = length s
-  in if l >= sl && substr (minus l sl) sl s == suf
-       then Just (substr 0 (minus l sl) s)
-       else Nothing
+  in if l >= sl && substr (minus l sl) sl s == suf then substr 0 (minus l sl) s else s
 
 stripTrailingFnGen : String -> String
 stripTrailingFnGen s =
@@ -87,11 +85,7 @@ stripTrailingFnGen s =
 ||| profile hints remain useful across compiler rebuilds that renumber functions.
 public export
 normalizeSymbolBase : String -> String
-normalizeSymbolBase raw =
-  let s0 = fromMaybe raw (stripSuffix "__fast" raw)
-      s1 = fromMaybe s0  (stripSuffix "__slow" s0)
-      s2 = fromMaybe s1  (stripSuffix "__fr" s1)
-  in stripTrailingFnGen s2
+normalizeSymbolBase = stripTrailingFnGen . dropSuffix "__fr" . dropSuffix "__slow" . dropSuffix "__fast"
 
 insertMax : String -> Nat -> StrMap Nat -> StrMap Nat
 insertMax k v m = case smLookup k m of

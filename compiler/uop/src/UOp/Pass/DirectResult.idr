@@ -181,12 +181,33 @@ plan g call p = do
       start = { nodes := kept, regions := [{ stmts := pre, term := call.nodeId } root] } g
   pure (Connect call start p env lits ks)
 
+||| A transfer that does not fit the worker's graph, or a promise that the
+||| finished module no longer keeps. The name is the promised function.
+public export
+data DirectError
+  = BrokenTransfer VerifyError
+  | LostTail String String
+  | LostWorker String
+  | LostIncoming String
+  | LostResult String Ty Ty
+  | LostLoop String
+  | RebuiltSum String Nat
+
+export
+Show DirectError where
+  show (BrokenTransfer err) = show err
+  show (LostTail owner callee) = owner ++ " lost its tail transfer to " ++ callee
+  show (LostWorker name) = name ++ " lost its worker"
+  show (LostIncoming name) = name ++ " lost its incoming transfer"
+  show (LostResult name ty got) = name ++ " lost its observed result " ++ show ty ++ ", got " ++ show got
+  show (LostLoop name) = name ++ " lost its closed scalar loop after frame lowering"
+  show (RebuiltSum name sid) = name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering"
+
 -- The only outputs of a successful plan are a tail transfer and the
 -- worker's branch bodies. The intermediate result has no value slot.
-lower : Transfer -> Either String (FnGraph, FnGraph)
-lower tr = do
-  let g = tr.worker.body
-  Just root <- pure (fastRootRegion g) | Nothing => Left g.fnName
+lower : Transfer -> Either DirectError (FnGraph, FnGraph)
+lower tr = let g = tr.worker.body in mapFst (BrokenTransfer . ErrInFunction g.fnName) $ do
+  Just root <- pure (fastRootRegion g) | Nothing => Left (ErrMissingRegion g.root)
   let steps = mapMaybe (\n => if n.op == OpTailCall then Just (slotsOf n.src) else Nothing) g.nodes
       stable = filter (\(v, _) => isJust (lookupAssoc v tr.captures))
                  (mapMaybe (invariant steps) (zip [0 .. length root.args] (zip tr.site.src root.args)))
@@ -212,10 +233,8 @@ lower tr = do
       bind : RegionNode -> RegionNode
       bind = \r => if r.rgnId == g.root
                       then { args $= (++ params) } (insertBindings r (cells ++ r.stmts)) else r
-      err = tr.start.fnName ++ " -> " ++ g.fnName
-  InstCall nm <- pure tr.site.instr | _ => Left err
-  let jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall nm)).node
-  blocks <- traverse (move g err ren offset) tr.branches
+      jump = (mkTermNode tr.site.nodeId tr.start.root (tr.site.src ++ args) (InstTailCall g.fnName)).node
+  blocks <- traverse (move g ren offset) tr.branches
   let worker = { retTy := tr.start.retTy, nodes := map recur keep ++ constants ++ concat blocks,
                  regions := map (bind . fixRegion) g.regions } g
   pure (({ nodes $= (++ [jump]) } tr.start), normalizeDenseIds worker)
@@ -226,13 +245,15 @@ lower tr = do
       guard (all (\xs => slotAt i xs == Just param.argId) steps)
       pure (v, param.argId)
 
-    move : FnGraph -> String -> List (UOpId, UOpId) -> Nat -> ExitBody -> Either String (List UOpNode)
-    move g err ren off k = do
-      Just ret <- pure (lookupNode k.result.term g.nodes) | Nothing => Left err
+    move : FnGraph -> List (UOpId, UOpId) -> Nat -> ExitBody -> Either VerifyError (List UOpNode)
+    move g ren off k = do
+      ret <- known k.result.term (lookupNode k.result.term g.nodes)
       let names = SM.fromList (k.binders ++ ren)
-      traverse (\n => do
-        Just ss <- pure (remapSrcM (\u => SM.lookup u names) n.src) | Nothing => Left err
-        pure (relabelNode (off + n.nodeId) ret.home n ss)) k.code
+      traverse (\n => map (relabelNode (off + n.nodeId) ret.home n)
+        (remapSrcM (\u => known u (SM.lookup u names)) n.src)) k.code
+      where
+        known : UOpId -> Maybe a -> Either VerifyError a
+        known u = maybe (Left (ErrMissingNode u)) Right
 
 -- A transfer commits to a tail edge without a cell. An observation
 -- commits to the scalar interface chosen by its original consumer.
@@ -257,7 +278,7 @@ allocates sid n = n.ty == TSum sid && (n.op == OpCon || n.op == OpReuse) && not 
 
 export
 checkDirectReturns : DirectReturns -> (m : UIRModule) -> FrameLoans table originalGraph credits m ->
-                     Either String ()
+                     Either DirectError ()
 checkDirectReturns (CheckedReturns promised) m loans =
   if null promised then Right () else do
     let wrappers = foldl (\s, a => case a.continuation of
@@ -287,7 +308,7 @@ checkDirectReturns (CheckedReturns promised) m loans =
       _ => entries
 
     visit : SM.SortedMap String String -> String -> String -> Bool -> SM.SortedMap String () ->
-            Either String (SM.SortedMap String ())
+            Either DirectError (SM.SortedMap String ())
     visit entries owner callee tail acc = case SM.lookup callee promised of
       Nothing => Right $ case SM.lookup callee entries of
         Just outer => if tail && owner /= outer && owner /= callee then SM.insert outer () acc else acc
@@ -297,37 +318,31 @@ checkDirectReturns (CheckedReturns promised) m loans =
         in case law of
           ObserveAs _ _ => Right next
           TransferFields _ =>
-            if tail then Right next else Left (owner ++ " lost its tail transfer to " ++ callee)
+            if tail then Right next else Left (LostTail owner callee)
 
     collect : SM.SortedMap String () -> SM.SortedMap String FnGraph -> FnGraph -> SM.SortedMap String FnGraph
     collect wrappers fs g =
       if isJust (SM.lookup g.fnName promised) || isJust (SM.lookup g.fnName wrappers)
         then SM.insert g.fnName g fs else fs
-    check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, ReturnLaw) -> Either String ()
+    check : SM.SortedMap String FnGraph -> SM.SortedMap String () -> (String, ReturnLaw) -> Either DirectError ()
     check seen reached (name, law) = do
-      Just g <- pure (SM.lookup name seen) | Nothing => Left (name ++ " lost its worker")
-      Just () <- pure (SM.lookup name reached) | Nothing => Left (name ++ " lost its incoming transfer")
+      Just g <- pure (SM.lookup name seen) | Nothing => Left (LostWorker name)
+      Just () <- pure (SM.lookup name reached) | Nothing => Left (LostIncoming name)
       case law of
         ObserveAs ty form => do
-          True <- pure (g.retTy == ty)
-            | False => Left (name ++ " lost its observed result " ++ show ty ++ ", got " ++ show g.retTy)
+          when (g.retTy /= ty) (Left (LostResult name ty g.retTy))
           case form of
             ScalarWorker => Right ()
-            ClosedLoop =>
-              if not (isClosedLoop g)
-                then Left (name ++ " lost its closed scalar loop after frame lowering")
-                else Right ()
+            ClosedLoop => unless (isClosedLoop g) (Left (LostLoop name))
         TransferFields sid =>
-          if g.retTy == TSum sid || any (allocates sid) g.nodes
-            then Left (name ++ " rebuilt sum#" ++ show sid ++ " after direct return lowering")
-            else Right ()
+          when (g.retTy == TSum sid || any (allocates sid) g.nodes) (Left (RebuiltSum name sid))
 
 record Changes where
   constructor Changed
   bodies : SM.SortedMap String FnGraph
   obligations : SM.SortedMap String ReturnLaw
 
-routeDirect : Demands -> Either String (Maybe (Demands, DirectReturns))
+routeDirect : Demands -> Either DirectError (Maybe (Demands, DirectReturns))
 routeDirect demands = do
   let m = demandProgram demands
       workers = SM.fromList (mapMaybe candidate m.fns)
@@ -365,7 +380,7 @@ routeDirect demands = do
              all (\k => not (any (allocates p.sid) k.code)) t.branches)
       pure t
 
-    process : SM.SortedMap String Producer -> Changes -> FnGraph -> Either String Changes
+    process : SM.SortedMap String Producer -> Changes -> FnGraph -> Either DirectError Changes
     process workers done g =
       if isJust (SM.lookup g.fnName done.bodies) then Right done else
         case fastRootRegion g of
@@ -391,7 +406,7 @@ routeDirect demands = do
 ||| Recount only when a synthesized worker has changed the graph. Even a
 ||| fold-only change requires both the original and new ownership checks.
 export
-routeResults : Demands -> Either String (Maybe (Demands, DirectReturns))
+routeResults : Demands -> Either DirectError (Maybe (Demands, DirectReturns))
 routeResults demands = do
   Just (m, observed) <- pure (synthesizeFolds demands) | Nothing => routeDirect demands
   let next = observeCalls m

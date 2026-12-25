@@ -50,8 +50,8 @@ checkOptNotes = do
   let demo = mkFullPipelineDemoMod
   src <- assertOk "admit demo for opt-notes" (admitSource noImports ProgramImage "TestWave3" demo)
   let optsOff  = defaultPipelineOptions
-      optsOn   = { optNotes := OptNotesOn Nothing } defaultPipelineOptions
-      optsFilt = { optNotes := OptNotesOn (Just "keep_odd") } defaultPipelineOptions
+      optsOn   = { optNotes := OptNotesOn "" } defaultPipelineOptions
+      optsFilt = { optNotes := OptNotesOn "keep_odd" } defaultPipelineOptions
   resOff  <- assertOk "pipeline opt-notes off" (runMiddleEndWith optsOff targetAppleM6 noImports src)
   resOn   <- assertOk "pipeline opt-notes on" (runMiddleEndWith optsOn targetAppleM6 noImports src)
   resFilt <- assertOk "pipeline opt-notes filtered" (runMiddleEndWith optsFilt targetAppleM6 noImports src)
@@ -71,7 +71,7 @@ checkOptNotes = do
       c3 = assertEq "opt-notes filter restricts function notes to matching substring"
              (True, True)
              (not (null notesFilt),
-              all (\n => optNotesMatches (OptNotesOn (Just "keep_odd")) n.fnName) notesFilt)
+              all (\n => optNotesMatches (OptNotesOn "keep_odd") n.fnName) notesFilt)
   traverse id [c1, c2, c3]
 
 -- 2. ProfileHints: report + edge parsing, generation-suffix stripping, and untrusted safety.

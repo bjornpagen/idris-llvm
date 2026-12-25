@@ -324,10 +324,12 @@ Show OptNote where
   show n = "[opt-note] " ++ show n.pass ++ " " ++ n.fnName
         ++ " (" ++ show n.subject ++ "): " ++ show n.outcome
 
+||| Notes are on for each function whose name contains the given part.
+||| Every name contains the empty part.
 public export
 data OptNotesConfig
   = OptNotesOff
-  | OptNotesOn (Maybe String)
+  | OptNotesOn String
 
 public export
 Eq OptNotesConfig where
@@ -338,8 +340,8 @@ Eq OptNotesConfig where
 public export
 data OptNotesTarget
   = OptNotesNone
-  | OptNotesStderr (Maybe String)
-  | OptNotesFile String (Maybe String)
+  | OptNotesStderr String
+  | OptNotesFile String String
 
 public export
 Eq OptNotesTarget where
@@ -362,8 +364,7 @@ optNotesEnabled (OptNotesOn _) = True
 public export
 optNotesMatches : OptNotesConfig -> String -> Bool
 optNotesMatches OptNotesOff _ = False
-optNotesMatches (OptNotesOn Nothing) _ = True
-optNotesMatches (OptNotesOn (Just pat)) name = fastHasSubstr pat name
+optNotesMatches (OptNotesOn part) name = fastHasSubstr part name
 
 public export
 record OptNoteLog (0 s : Type) where

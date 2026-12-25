@@ -55,8 +55,8 @@ data PipelineError
   | ErrDefunc VerifyError
   | ErrSuspension VerifyError
   | ErrDemand VerifyError
-  | ErrDirectResult String
-  | ErrFrames String
+  | ErrDirectResult DirectError
+  | ErrFrames FrameError
   | ErrPerceusStage String OwnershipError
   | ErrSpecialized String OwnershipError
   | ErrRefusal UniquenessRefusal
@@ -67,8 +67,8 @@ Show PipelineError where
   show (ErrSuspension err)     = "suspension conversion failed: " ++ show err
   show (ErrDefunc errs)        = "defunctionalization failed: " ++ show errs
   show (ErrDemand e)           = "cannot plan constructor demand: " ++ show e
-  show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ e
-  show (ErrFrames e)         = "cannot lower recursive frames: " ++ e
+  show (ErrDirectResult e)     = "cannot transfer constructed result: " ++ show e
+  show (ErrFrames e)         = "cannot lower recursive frames: " ++ show e
   show (ErrPerceusStage stg e) = "Perceus ownership failed at " ++ stg ++ ": " ++ show e
   show (ErrSpecialized name e) = "specialized ownership failed at " ++ name ++ ": " ++ show e
   show (ErrRefusal r)          = show r

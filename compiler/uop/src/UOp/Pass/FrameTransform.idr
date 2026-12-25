@@ -157,7 +157,7 @@ record SccMember where
   origName   : String
   frName     : String
   slowName   : String
-  fastName   : Maybe String
+  nativeFast : Bool
   origParams : List (Ty, OwnershipMode)
   result     : ResultFrame
   index      : Nat
@@ -433,13 +433,14 @@ terminalGrant grant = (grant.terminal, grant.roots)
 -- A shared join can be retained in the caller and copied into the
 -- continuation. Relocate the grant with exactly the same substitution as
 -- its frame stores and tail. A partial substitution cannot create a right.
-copyGrantST : STNatMap s UOpId -> FrameGrant -> ST s (Maybe FrameGrant)
+copyGrantST : STNatMap s UOpId -> FrameGrant -> ST s (Either OwnershipError FrameGrant)
 copyGrantST names grant = do
-  Just term <- lookupNatMap names grant.terminal | Nothing => pure Nothing
-  Just roots <- mapStrictST (lookupNatMap names) grant.roots | Nothing => pure Nothing
-  Just (cont, stores) <- pure grant.suspended | Nothing => pure Nothing
-  Just writes <- mapStrictST (lookupNatMap names) stores | Nothing => pure Nothing
-  pure (Just (HeldAt term roots (Just (cont, writes))))
+  let copied = orMissing (`ErrUnverifiedCredit` CFMissingSuspensionSource) (lookupNatMap names)
+  Right term <- copied grant.terminal | Left err => pure (Left err)
+  Right roots <- mapCheckedST copied grant.roots | Left err => pure (Left err)
+  let Just (cont, stores) = grant.suspended
+    | Nothing => pure (Left (ErrUnverifiedCredit grant.terminal CFMissingSuspension))
+  map (map (\writes => HeldAt term roots (Just (cont, writes)))) (mapCheckedST copied stores)
 
 public export
 record ReturnPoint where
@@ -450,13 +451,13 @@ record ReturnPoint where
   reads : List UOpId
 
 export
-activationST : STNatMap s ReturnPoint -> String -> FrameGrant -> ST s (Maybe Activation)
+activationST : STNatMap s ReturnPoint -> String -> FrameGrant -> ST s (Either OwnershipError Activation)
 activationST returns caller (HeldAt site actuals (Just (cr, stores))) = do
-  Just point <- lookupNatMap returns cr.tag | Nothing => pure Nothing
-  pure (Just (Activated caller site cr.original cr.callId cr.tag cr.originLayouts cr.frame (savedExtent cr.rights)
+  Just point <- lookupNatMap returns cr.tag | Nothing => pure (Left (ErrUnverifiedCredit site CFInvalidFrameRoute))
+  pure (Right (Activated caller site cr.original cr.callId cr.tag cr.originLayouts cr.frame (savedExtent cr.rights)
               point.dispatcher point.region point.action stores point.reads
               actuals cr.destinations))
-activationST _ _ _ = pure Nothing
+activationST _ _ (HeldAt site _ Nothing) = pure (Left (ErrUnverifiedCredit site CFMissingSuspension))
 
 public export
 record Fragment where
@@ -466,6 +467,22 @@ record Fragment where
   via   : List (UOpId, (UOpId, List UOpId))
 
 -- Split ONE cyclic non-tail `OpCall` in `fg0` into a frame-stack push + tailcall + continuation fn
+
+||| A split meets a broken graph, an unpaid loan, or a frame that has no
+||| layout. The name is the function that was being split.
+public export
+data FrameError
+  = BrokenFrame String VerifyError
+  | UnpaidFrame String OwnershipError
+  | FrameTooWide String
+  | MissingMember Nat
+
+export
+Show FrameError where
+  show (BrokenFrame fn err) = "@" ++ fn ++ ": " ++ show err
+  show (UnpaidFrame fn err) = "@" ++ fn ++ ": " ++ show err
+  show (FrameTooWide fn) = fn ++ ": frame size or tag exceeds signed i64"
+  show (MissingMember i) = "missing SCC member #" ++ show i
 
 public export
 record SplitResult where
@@ -478,50 +495,54 @@ record SplitResult where
 -- off an enclosing owner. Stop each path at its first credited value or
 -- external pin. Any credited root must itself have a continuation binder.
 roleST : STFnArena s -> Nat -> SplitReads table g -> CallCredits table g ->
-         UOpId -> UOpId -> ST s (Either String SpillRole)
+         UOpId -> UOpId -> ST s (Either OwnershipError SpillRole)
 roleST arena cap reads ledger site u = do
-  let Right k = remainingCredit ledger site u | Left e => pure (Left (show e))
+  let Right k = remainingCredit ledger site u | Left e => pure (Left e)
   ifST (k > 0) (pure (Right (Held k))) $
     ifST (readableAtSplit reads u) (pure (Right Pinned)) $ do
       pending <- newVisitWorklist cap
       roots <- newSTRef []
-      err <- newSTRef (the (Maybe String) Nothing)
-      let parents : UOpId -> ST s ()
+      err <- newSTRef (the (Maybe OwnershipError) Nothing)
+      let unbacked : UOpId -> OwnershipError
+          unbacked v = ErrUnverifiedCredit v CFMissingSuspensionSource
+          parents : UOpId -> ST s ()
           parents v = do
             def <- lookupNodeST arena v
             case maybe [] loanParents def of
-              [] => writeSTRef err (Just ("no live root for v" ++ show v))
+              [] => writeSTRef err (Just (unbacked v))
               ps => pushAllWorklist pending ps
       parents u
       drainVisitOnce pending (\v => do
         Nothing <- readSTRef err | Just _ => pure ()
-        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just (show e))
+        let Right amount = remainingCredit ledger site v | Left e => writeSTRef err (Just e)
         ifST (amount > 0) (modifySTRef roots (v ::)) $
           unlessST (readableAtSplit reads v) (parents v))
       Nothing <- readSTRef err | Just e => pure (Left e)
-      x :: xs <- readSTRef roots | [] => pure (Left ("unbacked suspension of v" ++ show u))
+      x :: xs <- readSTRef roots | [] => pure (Left (unbacked u))
       pure (Right (Via x xs))
 
 rebindLoansST : STNatMap s UOpId -> FrameLayout table 0 ->
-                ST s (Maybe (List (UOpId, (UOpId, List UOpId))))
+                ST s (Either VerifyError (List (UOpId, (UOpId, List UOpId))))
 rebindLoansST names row =
-  mapStrictST bind (mapMaybe loan row.saved)
+  mapCheckedST bind (mapMaybe loan row.saved)
   where
     loan : Spill table -> Maybe (UOpId, UOpId, List UOpId)
     loan f = case f.role of
       Via x xs => Just (f.source, x, xs)
-      _ => Nothing
-    bind : (UOpId, UOpId, List UOpId) -> ST s (Maybe (UOpId, (UOpId, List UOpId)))
+      Plain => Nothing
+      Pinned => Nothing
+      Held _ => Nothing
+    bind : (UOpId, UOpId, List UOpId) -> ST s (Either VerifyError (UOpId, (UOpId, List UOpId)))
     bind (v, x, xs) = do
-      Just v' <- lookupNatMap names v | Nothing => pure Nothing
-      Just x' <- lookupNatMap names x | Nothing => pure Nothing
-      Just xs' <- mapStrictST (lookupNatMap names) xs | Nothing => pure Nothing
-      pure (Just (v', (x', xs')))
+      let known = orMissing ErrMissingNode (lookupNatMap names)
+      Right v' <- known v | Left err => pure (Left err)
+      Right x' <- known x | Left err => pure (Left err)
+      map (map (\xs' => (v', (x', xs')))) (mapCheckedST known xs)
 
 export
 splitOneCyclicCallSiteST : Nat -> Nat -> Nat -> StrMap SccMember -> (layouts : LayoutTable) -> Fragment ->
                            (g : FnGraph) -> CallCredits layouts g -> SplitReads layouts g ->
-                           UOpId -> ST s (Either String SplitResult)
+                           UOpId -> ST s (Either FrameError SplitResult)
 splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grants via)
                          g ledger reads site = do
   let original = g.fnName
@@ -529,7 +550,11 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   callerArena <- loadFnArenaST fg0
   nCap <- readSTRef callerArena.nextNode
   rCap <- readSTRef callerArena.nextRgn
-  let stale = pure (Left (fg0.fnName ++ ": missing recursive call v" ++ show site))
+  let broken : VerifyError -> ST s (Either FrameError SplitResult)
+      broken = pure . Left . BrokenFrame fg0.fnName
+      unpaid : OwnershipError -> ST s (Either FrameError SplitResult)
+      unpaid = pure . Left . UnpaidFrame original
+      stale = broken (ErrMissingNode site)
   Just callNd <- lookupNodeST callerArena site | Nothing => stale
   let InstCall name = callNd.instr | _ => stale
   let Just calleeMem = smLookup name memMap | Nothing => stale
@@ -604,8 +629,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   _ <- pushWorklist tailDefWL rn.term
   pushAllWorklist tailDefWL afterStmts
   regionIds <- toListSTVec tailRgnsVec
-  Just regions <- mapStrictST (lookupRegionST callerArena) regionIds
-    | Nothing => pure (Left (fg0.fnName ++ ": missing reachable region"))
+  Right regions <- mapCheckedST (orMissing ErrMissingRegion (lookupRegionST callerArena)) regionIds
+    | Left err => broken err
   forEachST regions (\r => pushAllWorklist tailDefWL r.params)
   forEachST fg0.nodes (\nd => do
     inTr <- testBitST tailRgnBS nd.home
@@ -682,27 +707,19 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
                 mSn <- lookupNodeST callerArena srcU
                 whenJustST mSn (\sn => whenST (sn.op == OpConst && isImmortalVal sn) (setBitST constBS srcU))))))
 
-  capMetaRev <- newSTRef (the (List (CapMeta layouts)) [])
-  missing <- newSTRef (the (Maybe String) Nothing)
-  forRangeST 0 capsLen (\i => do
-    Nothing <- readSTRef missing | Just _ => pure ()
-    mU <- readSTVec capsVec i
-    whenJustST mU (\u => do
-      stillCap <- testBitST capBS u
-      whenST stillCap $ do
-        Just t <- lookupValueTyST callerArena.nodeMap callerArena.argMap u
-          | Nothing => writeSTRef missing (Just ("missing capture v" ++ show u))
-        Right role <- ifST (requiresCredit layouts t)
-                        (roleST callerArena nCap reads ledger site u) (pure (Right Plain))
-          | Left e => writeSTRef missing (Just e)
-        modifySTRef capMetaRev (MkCapMeta u t role (frameSizeAlign layouts t) Refl ::)))
-  Nothing <- readSTRef missing
-    | Just e => pure (Left (original ++ " at v" ++ show callId ++ ": " ++ e))
-  rawMetas <- readSTRef capMetaRev
-  let sortedMetas = sortCapMetasDesc (reverse rawMetas)
+  kept <- toListSTVec capsVec >>= filterListST (testBitST capBS)
+  Right metas <- mapCheckedST (\u => do
+    Just t <- lookupValueTyST callerArena.nodeMap callerArena.argMap u
+      | Nothing => pure (Left (BrokenFrame original (ErrMissingNode u)))
+    Right role <- ifST (requiresCredit layouts t)
+                    (roleST callerArena nCap reads ledger site u) (pure (Right Plain))
+      | Left err => pure (Left (UnpaidFrame original err))
+    pure (Right (MkCapMeta u t role (frameSizeAlign layouts t) Refl))) kept
+    | Left err => pure (Left err)
+  let sortedMetas = sortCapMetasDesc metas
   let (frame, unitCaps) = packCapMetas sortedMetas 0
   let Just fits = encodeFrame frame (S next)
-    | Nothing => pure (Left (fg0.fnName ++ ": frame size or tag exceeds signed i64"))
+    | Nothing => pure (Left (FrameTooWide fg0.fnName))
   let contName   = "__idr_cont_s" ++ show sccId ++ "_k" ++ show nextTag
 
   -- 4. Build continuation `FnGraph` (`contArena`) in O(N + R + E)
@@ -713,18 +730,15 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   let actuals = map argId params
   forEachST (zip (map (.source) frame.saved ++ [callId]) actuals)
     (uncurry (insertNatMap nodeRemap))
-  Just aliases <- rebindLoansST nodeRemap frame
-    | Nothing => pure (Left (original ++ ": missing backing slot for local loan"))
+  Right aliases <- rebindLoansST nodeRemap frame | Left err => broken err
   let Just (pairs ** rights) = checkSaved ledger frame fits
-    | Nothing => pure (Left (original ++ ": partial or duplicated destination"))
+    | Nothing => unpaid (ErrUnverifiedCredit site CFBrokenFrameDestination)
   forEachST unitCaps (\(u, t) => do
     cNew <- emitEmptyST contArena t
     insertNatMap nodeRemap u cNew)
 
   -- Reserve the entire destination namespace before resolving forward
   -- edges. No partially relocated node or region enters the new graph.
-  let failed : String -> ST s (Either String SplitResult)
-      failed why = pure (Left (fg0.fnName ++ " at v" ++ show callId ++ " -> " ++ contName ++ ": " ++ why))
   baseR <- readSTRef contArena.nextRgn
   forEachST (zip regionIds [baseR .. baseR + length regionIds])
     (\(old, new) => insertNatMap rgnRemap old new)
@@ -735,8 +749,8 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   -- Join declarations travel in lexical order. A jump reaches its
   -- target without acquiring ownership of the declaration.
   imports <- filterListST (testBitST tailRgnBS . snd) (concatMap (.decls) spines)
-  Just imported <- mapStrictST (lookupNatMap rgnRemap . snd) imports
-    | Nothing => failed "missing lexical binding"
+  Right imported <- mapCheckedST (orMissing ErrMissingRegion (lookupNatMap rgnRemap) . snd) imports
+    | Left err => broken err
   tail <- filterListST (\nd => do
     inTd <- testBitST tailDefBS nd.nodeId
     inCs <- testBitST constBS nd.nodeId
@@ -746,15 +760,14 @@ splitOneCyclicCallSiteST sccId next newContFnIdx memMap layouts (Built fg0 grant
   forEachST body (\nd => do
     nid <- allocFreshNodeIdST contArena
     insertNatMap nodeRemap nd.nodeId nid)
-  Right code <- mapCheckedST (relocateNodeST nodeRemap rgnRemap) body | Left err => failed (show err)
-  Right children <- mapCheckedST (relocateRegionST nodeRemap rgnRemap) regions | Left err => failed (show err)
-  Just stmts <- mapStrictST (lookupNatMap nodeRemap . (.nodeId)) prelude
-    | Nothing => failed "unmapped root statement"
+  Right code <- mapCheckedST (relocateNodeST nodeRemap rgnRemap) body | Left err => broken err
+  Right children <- mapCheckedST (relocateRegionST nodeRemap rgnRemap) regions | Left err => broken err
+  Right stmts <- mapCheckedST (orMissing ErrMissingNode (lookupNatMap nodeRemap) . (.nodeId)) prelude
+    | Left err => broken err
   Right suffix <- relocateRegionST nodeRemap rgnRemap ({ args := [], parent := Nothing } after)
-    | Left err => failed (show err)
+    | Left err => broken err
   moved <- filterListST (containsNatMap nodeRemap . terminal) grants
-  Just copied <- mapStrictST (copyGrantST nodeRemap) moved
-    | Nothing => failed "incomplete frame loan relocation"
+  Right copied <- mapCheckedST (copyGrantST nodeRemap) moved | Left err => unpaid err
   forEachST code (putNodeST contArena)
   let start = MkRegionNode 0 Nothing RgnFnBody params (map (\label => (length stmts, label)) imported) stmts suffix.term
   putRegionST contArena (appendRegion start suffix)
