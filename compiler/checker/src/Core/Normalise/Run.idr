@@ -46,6 +46,13 @@ mkClosure o opts locs env tm@(Local _ _ idx _) = lookupOrClose idx locs
     lookupOrClose (S i) (ConsL _ rest) = lookupOrClose i rest
 mkClosure o opts locs env tm = MkClosure o opts locs env tm
 
+||| A value as the function, over a binder, that applies it to its argument.
+public export
+etaExpanded : FC -> Name -> Binder (Closure free) -> Env Term free -> NF free -> NF free
+etaExpanded fc x b env v
+    = NBind fc x b (Evaluating {x} Leaf defaultOpts env (ConsL {x} (MkNFClosure defaultOpts env v) EmptyL)
+                      (App fc (Local fc Nothing 1 (Later First)) (Local fc Nothing 0 First)) [])
+
 ||| Close a binder's PiInfo over the local environment without allocating a
 ||| higher-order `map` closure.
 public export

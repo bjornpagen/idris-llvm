@@ -151,50 +151,41 @@ fastConvClosures x y
     = (do compareAtom !(closureAtom x) !(closureAtom y))
       <|> (do guard (!(markOf x) == !(markOf y)); Just True)
 
-data SpineCheck : Type -> Type where
-  SpineNeq     : SpineCheck a
-  SpineEq      : SpineCheck a
-  SpineSingle  : a -> a -> SpineCheck a
-  SpinePending : List a -> List a -> SpineCheck a
-
 sameLength : List a -> List b -> Bool
 sameLength [] [] = True
 sameLength (_ :: xs) (_ :: ys) = sameLength xs ys
 sameLength _ _ = False
 
-checkSpine : (a -> Closure vars) -> List a -> List a -> SpineCheck (Closure vars)
-checkSpine f [] [] = SpineEq
+||| The pairs of two spines left to compare once those decided without
+||| running the evaluator are, or nothing where the spines differ.
+checkSpine : (a -> Closure vars) -> List a -> List a -> Maybe (List (Closure vars, Closure vars))
+checkSpine f [] [] = Just []
 checkSpine f (x :: xs) (y :: ys) = case fastConvClosures (f x) (f y) of
-  Just False => SpineNeq
+  Just False => Nothing
   Just True => checkSpine f xs ys
-  Nothing => case checkSpine f xs ys of
-    SpineNeq => SpineNeq
-    SpineEq => SpineSingle (f x) (f y)
-    SpineSingle x' y' => SpinePending [f x, x'] [f y, y']
-    SpinePending rx ry => SpinePending (f x :: rx) (f y :: ry)
-checkSpine _ _ _ = SpineNeq
+  Nothing => ((f x, f y) ::) <$> checkSpine f xs ys
+checkSpine _ _ _ = Nothing
 
 mutual
   allConvNF : {auto c : Ref Ctxt Defs} ->
               {0 vars : Scope} ->
               Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
-              List (NF vars) -> List (NF vars) -> Core Bool
-  allConvNF ask q defs env [] [] = pure True
-  allConvNF ask q defs env (x :: xs) (y :: ys)
-      = do ok <- allConvNF ask q defs env xs ys
+              List (NF vars, NF vars) -> Core Bool
+  allConvNF ask q defs env [] = pure True
+  allConvNF ask q defs env ((x, y) :: rest)
+      = do ok <- allConvNF ask q defs env rest
            if ok then convGen ask q defs env x y
                  else pure False
-  allConvNF _ _ _ _ _ _ = pure False
 
   -- return False if anything differs at the head, to quickly find
   -- conversion failures without going deeply into all the arguments.
   -- True means they might still match, as two local functions might.
   quickConv : {auto c : Ref Ctxt Defs} ->
               {0 vars : Scope} ->
-              Defs -> List (NF vars) -> List (NF vars) -> Core Bool
-  quickConv defs [] [] = pure True
-  quickConv defs (x :: xs) (y :: ys)
-      = if !(quickConvArg x y) then quickConv defs xs ys else pure False
+              Defs -> List (NF vars, NF vars) -> Core Bool
+  quickConv defs [] = pure True
+  quickConv defs ((x, y) :: rest)
+      = if !(quickConvArg x y) then quickConv defs rest else pure False
     where
       quickConvHead : NHead vars -> NHead vars -> Core Bool
       quickConvHead (NLocal _ idx _) (NLocal _ idx' _) = pure $ idx == idx'
@@ -220,21 +211,15 @@ mutual
       quickConvArg (NErased {}) _ = pure True
       quickConvArg _ (NErased {}) = pure True
       quickConvArg _ _ = pure False
-  quickConv _ _ _ = pure False
 
   runSpineCheck : {auto c : Ref Ctxt Defs} ->
                   {0 vars : Scope} ->
                   Comparison -> Ref QVar Int -> Defs -> Env Term vars ->
-                  SpineCheck (Closure vars) -> Core Bool
-  runSpineCheck _ _ _ _ SpineNeq = pure False
-  runSpineCheck _ _ _ _ SpineEq = pure True
-  runSpineCheck ask q defs env (SpineSingle x y) = convGen ask q defs env x y
-  runSpineCheck ask q defs env (SpinePending xs ys)
-      = do xsnf <- traverse (evalClosureWith ask.scope defs) xs
-           ysnf <- traverse (evalClosureWith ask.scope defs) ys
-           if !(quickConv defs xsnf ysnf)
-              then allConvNF ask q defs env xsnf ysnf
-              else pure False
+                  Maybe (List (Closure vars, Closure vars)) -> Core Bool
+  runSpineCheck _ _ _ _ Nothing = pure False
+  runSpineCheck ask q defs env (Just rest)
+      = do nfs <- traverse (\(x, y) => (,) <$> evalClosureWith ask.scope defs x <*> evalClosureWith ask.scope defs y) rest
+           if !(quickConv defs nfs) then allConvNF ask q defs env nfs else pure False
 
   allConv : {auto c : Ref Ctxt Defs} ->
             {0 vars : Scope} ->
@@ -443,22 +428,12 @@ mutual
                         convGen ask q defs env bsc bsc'
                 else pure False
 
-    convGen ask q defs env tmx@(NBind fc x (Lam fc' c ix tx) scx) tmy
-        = do etay <- nfWith ask.scope defs env
-                       (Bind fc x (Lam fc' c !(traverse (quoteCleared defs env) ix) !(quoteCleared defs env tx))
-                          (App fc (weaken !(quoteCleared defs env tmy))
-                               (Local fc Nothing _ First)))
-             convGen ask q defs env tmx etay
-    convGen ask q defs env tmx tmy@(NBind fc y (Lam fc' c iy ty) scy)
-        = do etax <- nfWith ask.scope defs env
-                       (Bind fc y (Lam fc' c !(traverse (quoteCleared defs env) iy) !(quoteCleared defs env ty))
-                          (App fc (weaken !(quoteCleared defs env tmx))
-                               (Local fc Nothing _ First)))
-             convGen ask q defs env etax tmy
+    convGen ask q defs env tmx@(NBind fc x b@(Lam {}) _) tmy = convGen ask q defs env tmx (etaExpanded fc x b env tmy)
+    convGen ask q defs env tmx tmy@(NBind fc y b@(Lam {}) _) = convGen ask q defs env (etaExpanded fc y b env tmx) tmy
 
     convGen ask q defs env (NApp _ val args) (NApp _ val' args')
-        = case (if !(chkConvHead ask q defs env val val') then checkSpine snd args args' else SpineNeq) of
-               SpineEq => pure True
+        = case (if !(chkConvHead ask q defs env val val') then checkSpine snd args args' else Nothing) of
+               Just [] => pure True
                spine =>
                  do Nothing <- chkConvCaseBlock ask q defs env val (map snd args) val' (map snd args')
                        | Just answer => pure answer

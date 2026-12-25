@@ -48,5 +48,11 @@ grow x0 =
       x25 = N x24 x24
   in x25
 
+-- Twenty-eight `let`s, each only its variable: a value read back at its `let`
+-- and again as the scope doubles at each. On one line, as `in` must stand
+-- right of every `let` it is in.
+nested : Nat -> Nat
+nested n = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = let a = n in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a in a
+
 main : IO ()
-main = printLn (depth (grow L))
+main = printLn (nested (depth (grow L)))
