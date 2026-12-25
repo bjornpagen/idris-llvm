@@ -99,39 +99,6 @@ getRigNeeded (InLHS r) = if isErased r then erased
                                      else linear
 getRigNeeded _ = linear
 
--- Make sure the types of holes have the references to solved holes normalised
--- away (since solved holes don't get written to .tti)
-normaliseHoleTypes : {auto c : Ref Ctxt Defs} ->
-                     {auto u : Ref UST UState} ->
-                     List Int -> Core ()
-normaliseHoleTypes hs
-    = do defs <- get Ctxt
-         traverse_ (normaliseH defs) hs
-  where
-    updateType : Defs -> Int -> GlobalDef -> Core ()
-    updateType defs i def
-        = do let ty = def.type
-             ty' <- normaliseSizeLimit defs 10 Env.empty ty (normaliseHoles defs Env.empty ty)
-             ignore $ addDef (Resolved i) ({ type := ty' } def)
-             update UST { openDots $= map (i ::) }
-
-    normaliseH : Defs -> Int -> Core ()
-    normaliseH defs i
-        = whenJust !(lookupCtxtExact (Resolved i) (gamma defs)) $ \ gdef =>
-            case definition gdef of
-              Hole {} => updateType defs i gdef
-              _ => pure ()
-
-addHoleToSave : {auto c : Ref Ctxt Defs} ->
-                Name -> Core ()
-addHoleToSave n
-    = do defs <- get Ctxt
-         Just ty <- lookupTyExact n (gamma defs)
-              | Nothing => pure ()
-         let ms = keys (getMetas ty)
-         addToSave n
-         traverse_ addToSave ms
-
 -- Elaborate a term, returning with it and its type whether it, as a
 -- pattern, has a dot, and what of it is left to unification (`unified`).
 export
@@ -220,25 +187,15 @@ elabTermSubMarked {vars} defining mode opts nest env env' sub tm ty
                           -- Linearity checking looks in case blocks, so no
                           -- need to check here.
                       else pure chktm
-         -- The holes are finished where their state is put back, by the
-         -- elaboration that saved it. A case block's is nested in that
-         -- one, which still holds every hole the block leaves, so the
-         -- block leaves them to it: each block finishing every hole outside
-         -- it would read a nest's holes once for each block they are in. A
-         -- local definition's leaves, likewise, the holes it saved, which
-         -- are those of the elaboration directly around it.
          when (not incase) $
            do hs <- getHoles
-              normaliseHoleTypes (filter (\h => isNothing (IntMap.lookup h oldhs)) (IntMap.keys hs))
               -- Put the current hole state back to what it was (minus
               -- anything which has been solved in the meantime)
               restoreHoles (IntMap.fromList (filter (\h => isJust (IntMap.lookup (fst h) hs))
                                                     (IntMap.toList oldhs)))
 
-         -- Make a note to save all the user holes and the things they
-         -- reference
          est <- get EST
-         traverse_ addHoleToSave (keys (saveHoles est))
+         traverse_ addToSave (keys (saveHoles est))
 
          -- On the LHS, finish by tidying up the plets (changing things that
          -- were of the form x@_, where the _ is inferred to be a variable,

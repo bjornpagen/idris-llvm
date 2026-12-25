@@ -75,6 +75,21 @@ processDecls decls
              | Just err => pure (if null errs then [err] else errs)
          pure errs
 
+-- The type of each hole left, as its goal and the module's file show it: with
+-- no solved unknown, which the file does not keep. A later declaration may
+-- still solve an unknown of the type, or define a name in it, so it is read
+-- once all are processed, in the namespace of its hole.
+finishHoles : {auto c : Ref Ctxt Defs} -> {auto u : Ref UST UState} -> Core ()
+finishHoles
+    = do ns <- getNS
+         for_ (keys !getHoles) $ \i =>
+           whenJust !(lookupCtxtExact (Resolved i) (gamma !(get Ctxt))) $ \def => do
+             setNS (fst (splitNS (fullname def)))
+             defs <- get Ctxt
+             ty <- normaliseSizeLimit defs 10 Env.empty def.type (normaliseHoles defs Env.empty def.type)
+             ignore $ addDef (Resolved i) ({ type := ty } def)
+         setNS ns
+
 -- Pending local modules and active ancestors cannot be satisfied by a
 -- same-named installed module. Only a fully checked closure gets a digest.
 export
@@ -317,6 +332,7 @@ processMod sourceFileName msg sourcebytes origin
         update Ctxt { currentNS := miAsNamespace ns, ownNS := miAsNamespace origin }
         errs <- logTime 2 "Processing decls" $
                     processDecls (decls mod)
+        when (null errs) finishHoles
         totErrs <- logTime 3 ("Totality check overall")
                     getTotalityErrors
         pure (errs ++ totErrs, decls mod))

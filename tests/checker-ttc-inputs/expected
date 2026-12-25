@@ -1,3 +1,4 @@
+?Main.Inner.whole : Nat
 direct warm 1 1 accepted
 direct warm 2 1 refused(ok)
 direct warm 2 2 accepted

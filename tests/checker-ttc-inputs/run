@@ -50,6 +50,12 @@ step() {
   fi
 }
 
+# A goal is told once the file is read, so a type defined after the hole is
+# known, though only the hole's own namespace may look into it.
+printf '%s\n' 'module Main' 'namespace Inner' '  Size : Type' '  early : Size' '  early = ?whole' \
+  '  Size = Nat' '  middle : Nat' '  middle = 1' 'main : IO ()' 'main = pure ()' > "$tmp/Main.idr"
+compile --prefix "$prefix" --check "$tmp/Main.idr" | grep '^?'
+
 for variant in direct via-same; do
   for mode in warm cold; do
     for pair in "1 1" "2 1" "2 2" "1 2" "1 1"; do
