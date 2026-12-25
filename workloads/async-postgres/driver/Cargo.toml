@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
 [package]
 name = "pg_stream"
 version = "0.1.0"

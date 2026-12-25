@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
 version = 1
 module = "Rust.Portal"
 package = "rust-portal"

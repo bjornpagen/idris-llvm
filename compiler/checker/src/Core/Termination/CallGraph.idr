@@ -672,6 +672,8 @@ mutual
 
           lookupTm : Term vs -> List (Term vs, Term vs') -> Maybe (Term vs')
           lookupTm tm [] = Nothing
+          -- Two names of one value are found as the inner one, with its shape.
+          lookupTm (As _ _ _ tm@(As {})) tms = lookupTm tm tms
           -- An @ in the parent keeps the variable and what its pattern
           -- says of the shape. A pattern that is a variable says nothing,
           -- and its @ compares as the variable alone, so the variable
@@ -683,10 +685,10 @@ mutual
                                Erased _ Placeholder => tm'
                                pat => As fc s tm' pat
           lookupTm tm ((As fc s p tm', v) :: tms)
-              = if tm == p
-                   then Just v
-                   else do tm' <- lookupTm tm ((tm', v) :: tms)
-                           Just $ As fc s (urhs p) tm'
+              = if tm == p then Just v else
+                   case lookupTm tm [(tm', v)] of
+                        Just found => Just $ As fc s (urhs p) found
+                        Nothing => lookupTm tm tms
           lookupTm tm ((tm', v) :: tms)
               = if tm == tm'
                    then Just v

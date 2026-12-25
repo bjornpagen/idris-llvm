@@ -96,22 +96,6 @@ sha256() {
   "$sha256_tool" "$@"
 }
 
-# memory_used_kib: the memory in use on the machine, in KiB: what is not
-# available (/proc/meminfo) on Linux; on macOS, vm_stat's active, wired and
-# compressed pages, in the page size it states. 0 when neither says.
-memory_used_kib() {
-  if [ -r /proc/meminfo ]; then
-    awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { print (t > 0 ? t - a : 0) }' /proc/meminfo
-  elif command -v vm_stat > /dev/null 2>&1; then
-    vm_stat | awk '
-      /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") size = $(i + 1) }
-      /^Pages (active|wired down|occupied by compressor):/ { sub(/\./, "", $NF); pages += $NF }
-      END { print (size > 0 ? int(pages * size / 1024) : 0) }'
-  else
-    echo 0
-  fi
-}
-
 # peak_memory FILE CMD...: runs CMD as this shell's child, its output and
 # exit status its own (128 plus the signal that killed it), and writes to
 # FILE, in KiB on one line, the most memory CMD's process held at once, as

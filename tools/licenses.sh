@@ -4,8 +4,8 @@
 # Every file of the tree names its licence at its head, in its kind's
 # comment syntax: its first line, or the line after a script's #!, with its
 # copyright holder on the next. Ours is 0BSD, and ours is its holder. The
-# type checker's, Idris's checker copied into compiler/checker, is
-# BSD-3-Clause, and each of its files names its own holder: Idris's (Edwin
+# type checker's, Idris's checker copied into compiler/checker, and what
+# else is adapted from Idris (NOTICE) is BSD-3-Clause, and each of its files names its own holder: Idris's (Edwin
 # Brady and the Idris contributors) on a file copied from Idris, ours on
 # one written here. This script is the one place that knows the scope,
 # which is every file git tracks or would track, less the exclusions
@@ -37,13 +37,16 @@ exclusions() {
 third_party/* -- the pinned submodules: their parties' trees, untouched
 .claude/* -- the agent harness's configuration, whose front matter must open each file
 .gitmodules -- git's record of the submodules, which git submodule writes
-LICENSE LICENSES/*.txt compiler/checker/LICENSE -- the licence texts themselves
+LICENSE LICENSES/*.txt compiler/checker/LICENSE libs/idris-json/LICENSE -- the licence texts themselves
 NOTICE -- the attribution notices, which quote the parties' own
 *.json *.tsv *.svg -- a kind with no comment syntax
 *.patch *.diff -- a patch or a diff, every line of which is applied
 */expected */expected-* */expected.* *.check *.expected -- what a test compares its output with
 */stdin */input */input-from *.in *.out -- what a test or a benchmark reads, byte for byte
-*/packages */heap-free */libm-lines */targets */about */compilers -- a mark or a datum of a fixture or a benchmark, which its harness reads
+*.lock */pnpm-lock.yaml bench/report.html -- a file a tool generates whole
+*/.gitignore -- git's list of what a build leaves
+*/rustc-commit tests/ordered-admission/cases.txt -- a datum a program reads whole
+*/packages */programs */heap-free */libm-lines */targets */about */compilers */variants */limits */no-prelude */compile-only -- a mark or a datum of a fixture or a benchmark, which its harness reads
 */allowlist */allowed */uncovered */without-fixture -- a list a spec test reads
 tests/*/*.idr tests/*.mlir tests/*.ll -- a fixture's source, whose line numbers reach its expected output
 upstream/*/*.mlir upstream/*/*.ll upstream/*/*.sh upstream/*/*.idr upstream/*/*.c upstream/*/*.cc -- a reproducer, which its report quotes and its upstream test copies
@@ -67,11 +70,12 @@ ours='2026 Bjorn Pagen'
 # The parts of the tree: `patterns -- identifier [holder]`, the first that
 # matches. A part with a holder is that holder's in every file. A part
 # without one is a tree of several holders, each file naming its own on its
-# copyright line, `Copyright (c) <years> <holder>`: the checker's, which
-# holds Idris's files and ours.
+# copyright line, `Copyright (c) <years> <holder>`: the checker's and what
+# else is adapted from Idris, which holds Idris's files and ours.
 parts() {
   cat << EOF
-compiler/checker/* -- BSD-3-Clause
+compiler/checker/src/Core/BuildKey.idr -- 0BSD $ours
+compiler/checker/* libs/idris-json/* compiler/front/src/Front/Holes.idr -- BSD-3-Clause
 * -- 0BSD $ours
 EOF
 }
@@ -161,6 +165,8 @@ awk -F'\t' -v ours="$ours" '
     lead = substr(head, 1, k - 1) "Copyright (c) "
     tail = shut == "" ? "" : " " shut
     named = line[at + 1]
+    # An adapted file may say of what before its holder.
+    if (holder == "" && index(named, lead) != 1 && index(line[at + 2], lead) == 1) named = line[at + 2]
     if (holder != "") {
       if (named != lead holder tail) { print "holder\t" f "\t" at + 1 "\t" lead holder tail; next }
     } else {
@@ -203,7 +209,8 @@ if [ "$apply" -eq 0 ]; then
   [ -s "$work/fix" ] && bad=1
 else
   # missing|file|line|open|close|identifier|holder: the two lines go in
-  # at that line; holder|file|line|text: that line becomes the text.
+  # at that line; holder|file|line|text: that line, where it is a
+  # copyright line, becomes the text, and otherwise follows it.
   while IFS='|' read -r what file at first second id holder; do
     tmp=$file.lic-tmp
     if [ "$what" = missing ]; then
@@ -214,7 +221,9 @@ else
         { print }
         END { if (NR < at) header() }' "$file" > "$tmp"
     else
-      awk -v at="$at" -v text="$first" 'NR == at { print text; next } { print }' "$file" > "$tmp"
+      awk -v at="$at" -v text="$first" '
+        NR == at { print text; if (index($0, "Copyright (c) ") == 0) print; next }
+        { print }' "$file" > "$tmp"
     fi
     # Back through the file itself, so its mode (a script's executable
     # bit) survives the rewrite.

@@ -156,7 +156,7 @@ llvm_stage2_current() {
 }
 
 # Build outputs consumed by the self-host and the developer commands.
-dev_prefix=$root/build/${PRESET:-dev}
+dev_prefix=$root/build/dev
 # The sysroot programs link against: GMP, beside the system's C library.
 sysroot=$toolchain/sysroot
 cmake=$toolchain/cmake/bin/cmake

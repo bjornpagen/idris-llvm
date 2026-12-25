@@ -23,7 +23,7 @@ Host prerequisites:
 - **Linux:** C and C++ compilers, glibc development files, kernel headers,
   `flock` (`util-linux`) and GNU `/usr/bin/time`.
 - **Both:** Git, `m4`, `tar`, `unzip`, `curl`, `ccache`, `rustup`, Make,
-  Python 3 and Node.js (`node`, required by `./dev test` and `./dev wasm-test`).
+  Python 3 and Node.js 26 (`node`, whose V8 loads Memory64 tables, required by `./dev test` and `./dev wasm-test`).
 
 ```sh
 git submodule update --init

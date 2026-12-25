@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: 0BSD -->
+<!-- Copyright (c) 2026 Bjorn Pagen -->
 # Async PostgreSQL workload
 
 An Idris client owns one portal on one connection. Its Rust provider implements a single [extended-query exchange](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY) with [binary PostgreSQL messages](https://www.postgresql.org/docs/current/protocol-message-formats.html). The fixed statement binds an int8 row count and a float8 delay. The client checks the RowDescription before accepting one int8 per row.

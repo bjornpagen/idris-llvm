@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
 """Independent byte contract, indexed in shortlex order including the empty word."""
 from itertools import product
 from pathlib import Path

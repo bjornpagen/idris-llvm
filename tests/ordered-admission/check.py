@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
 """Compare the ordered-admission executable's traces with the contract."""
 from pathlib import Path
 import errno, subprocess, sys

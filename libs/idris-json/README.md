@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: BSD-3-Clause -->
+<!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris-json
 
 `./dev front` installs the package into this checkout's stock and native

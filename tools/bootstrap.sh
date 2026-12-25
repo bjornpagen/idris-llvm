@@ -102,7 +102,7 @@ unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_P
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 # Where the toolchain and its parts are (tools/toolchain.sh, which sources
-# the host's tools where Linux and macOS differ: SHA-256, the memory).
+# the host's tools where Linux and macOS differ).
 . "$root/tools/toolchain.sh"
 # The patches carried on the pinned upstreams: read from the tree until
 # the run holds the toolchain (a query, which takes no lock, reads them
@@ -598,47 +598,6 @@ build_dir() {
   fi
 }
 
-size_mib() {
-  du -sk "$1" 2> /dev/null | awk '{ print int($1 / 1024) }'
-}
-
-used_kib() {
-  memory_used_kib 2> /dev/null || echo 0
-}
-
-# The most memory in use on the machine while a build runs,
-# sampled every 5 seconds (there is no /usr/bin/time here), until the
-# build stops or the bootstrap is gone (killed, it cannot stop it).
-sampler=
-sample_memory() {
-  peak_file=$logs/$step.peak
-  baseline_kib=$(used_kib)
-  echo "$baseline_kib" > "$peak_file"
-  sample_owner=$$
-  (
-    peak=0
-    while alive "$sample_owner"; do
-      now=$(used_kib)
-      case $now in '' | *[!0-9]*) now=0 ;; esac
-      if [ "$now" -gt "$peak" ]; then
-        peak=$now
-        echo "$peak" > "$peak_file"
-      fi
-      sleep 5
-    done
-  ) &
-  sampler=$!
-}
-
-stop_sampling() {
-  if [ -n "$sampler" ]; then
-    kill "$sampler" 2> /dev/null || true
-    wait "$sampler" 2> /dev/null || true
-    sampler=
-  fi
-  peak_kib=$(cat "$peak_file" 2> /dev/null) || peak_kib=0
-}
-
 finish() {
   rm -rf "$build"
   finished
@@ -869,7 +828,9 @@ verify_release() {
   release_got=$(sha256 "$release_dir/release" | cut -c1-64)
   [ "$release_got" = "$release_sha256" ] ||
     die "$release_url has SHA-256 $release_got; toolchain.lock.json records $release_sha256"
-  tar -xf "$release_dir/release" -C "$release_dir/files" || die "cannot unpack $release_url"
+  # Root's tar would keep the owner the tarball names, and git refuses a
+  # directory another user owns.
+  tar --no-same-owner -xf "$release_dir/release" -C "$release_dir/files" || die "cannot unpack $release_url"
   release_top=$(ls "$release_dir/files")
   [ -d "$release_dir/files/$release_top" ] || die "$release_url does not unpack into one directory"
   release_tree=$(cd "$release_dir/files/$release_top" && git init -q && git add -A -f && git write-tree) ||
@@ -1351,17 +1312,14 @@ step_stage1() {
   build_dir resume
   if [ "$resumed" = no ]; then need_disk 8 "the stage-1 build"; fi
   eval "set -- $({ args_stage1; llvm_revision_flags; ccache_flags host; } | quote_lines)"
-  sample_memory
   run configure "$cmake" -S "$llvm_tree/llvm" -B "$build" "$@" \
     "-DPython3_EXECUTABLE=$(command -v python3)" \
     "-DLLVM_PARALLEL_COMPILE_JOBS=$jobs" -DLLVM_PARALLEL_LINK_JOBS=1
   run "build (hours; progress in the log)" "$ninja" -C "$build" -j "$jobs" distribution
-  build_mib=$(size_mib "$build")
   # The runtimes are installed into stage 1's tree, so they go with it.
   rm -rf "$stage1"
   rm -f "$(stamp_of runtimes)"
   run install "$ninja" -C "$build" install-distribution
-  stop_sampling
   config_file > "$stage1/bin/$triple.cfg"
   version_is "$stage1/bin/clang" "clang version $llvm_version"
   version_is "$stage1/bin/ld.lld" "LLD $lld_version"
@@ -1369,10 +1327,7 @@ step_stage1() {
     die "stage 1's resource directory is not $stage1/lib/clang/$llvm_major"
   write_stamp "$(stamp_of stage1)" step stage1 revision "$llvm_revision" "$llvm_name_key" "$llvm_name" \
     version "$llvm_version" targets "$stage1_targets" inputs "$step_inputs" patches "$(patch_stamp stage1)" \
-    host_compiler "$("$host_cxx" --version 2>&1 | head -n 1)" jobs "$jobs" compiler_cache "$ccache_state" \
-    seconds "$(($(date +%s) - started))" peak_memory_mib "$((peak_kib / 1024))" \
-    baseline_memory_mib "$((baseline_kib / 1024))" build_dir_mib "$build_mib" \
-    install_mib "$(size_mib "$stage1")" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    host_compiler "$("$host_cxx" --version 2>&1 | head -n 1)" compiler_cache "$ccache_state" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   finish
 }
 
@@ -1461,19 +1416,16 @@ step_stage2() {
   build_dir resume
   if [ "$resumed" = no ]; then need_disk "$stage2_disk" "the stage-2 build and install"; fi
   eval "set -- $({ args_stage2; llvm_revision_flags; ccache_flags stage1; } | quote_lines)"
-  sample_memory
   run configure "$cmake" -S "$llvm_tree/llvm" -B "$build" "$@" \
     "-DPython3_EXECUTABLE=$(command -v python3)" \
     "-DLLVM_PARALLEL_COMPILE_JOBS=$jobs" -DLLVM_PARALLEL_LINK_JOBS=1
   run "build (progress in the log)" "$ninja" -C "$build" -j "$jobs" distribution
-  build_mib=$(size_mib "$build")
   rm -f "$build/.inputs"
   "$ninja" -C "$build" -t commands install-distribution | grep -e '-DCMAKE_INSTALL_COMPONENT=' > "$build/install.sh" ||
     die "stage 2 has no install commands"
   find "$build" -name '*.o' -type f -exec rm -f {} +
   rm -rf "$llvm_prefix"
   run install sh -e "$build/install.sh"
-  stop_sampling
   install_runtimes "$llvm_prefix"
   config_file > "$llvm_prefix/bin/$triple.cfg"
   toolchain_file > "$llvm_prefix/toolchain.cmake"
@@ -1513,10 +1465,8 @@ step_stage2() {
   write_stamp "$(stamp_of stage2)" step stage2 revision "$llvm_revision" llvm_revision "$llvm_revision" \
     "$llvm_name_key" "$llvm_name" version "$llvm_version" triple "$triple" targets "$llvm_targets" \
     libc "$libc" libc_version "$libc_version" page_size "$page_size" \
-    inputs "$step_inputs" patches "$(patch_stamp stage2)" jobs "$jobs" compiler_cache "$ccache_state" \
-    seconds "$(($(date +%s) - started))" peak_memory_mib "$((peak_kib / 1024))" \
-    baseline_memory_mib "$((baseline_kib / 1024))" build_dir_mib "$build_mib" \
-    install_mib "$(size_mib "$llvm_prefix")" built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    inputs "$step_inputs" patches "$(patch_stamp stage2)" compiler_cache "$ccache_state" \
+    built "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   llvm_tree_done
   finish
 }
@@ -1726,14 +1676,6 @@ idris_make() {
 
 # --- Main ---------------------------------------------------------------
 
-# alive PID: the process exists. A sandbox may refuse to signal a process
-# it did not start; only "no such process" means it is gone.
-alive() {
-  alive_error=$(kill -0 "$1" 2>&1) && return 0
-  case $alive_error in *'o such process'*) return 1 ;; esac
-  return 0
-}
-
 # A query prints what it names and builds nothing, so it takes no lock.
 if [ -n "$query" ]; then
   [ -z "$steps" ] || usage "--identity builds no step"
@@ -1762,11 +1704,7 @@ case $lock_status in
   *) die "cannot lock $toolchain (descriptor lock failed with status $lock_status)" ;;
 esac
 echo $$ > "$holder"
-cleanup() {
-  if [ -n "$sampler" ]; then kill "$sampler" 2> /dev/null || true; fi
-  rm -f "$holder"
-}
-trap cleanup EXIT
+trap 'rm -f "$holder"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # Every step's inputs, the patches it applies and its stamp are read from

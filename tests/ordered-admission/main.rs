@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: 0BSD
+// Copyright (c) 2026 Bjorn Pagen
 // External hooks count effects around the actual shard implementation.
 use idris_rt_shard as shard;
 

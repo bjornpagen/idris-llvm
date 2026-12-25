@@ -18,16 +18,26 @@ lock_directory 9 || { echo "runtime build in progress in $dev_prefix" >&2; exit 
 cargo=${RUSTC%/*}/cargo
 host=$("$RUSTC" -vV | sed -n 's/^host: //p')
 cd "$root/runtime/rust"
-release=$CARGO_TARGET_DIR/$host/release
+
+# Cargo's directory layout is private. Its messages name the archive it
+# built or reused for this exact invocation.
+archive=
+build() {
+  name=$1
+  shift
+  "$cargo" rustc --release --frozen --message-format=json-render-diagnostics "$@" > "$out/cargo.tmp"
+  archive=$(grep -oE "\"[^\"]*/lib$name(-[0-9a-f]+)?[.](a|rlib)\"" "$out/cargo.tmp" | tr -d '"' | sort -u)
+  rm "$out/cargo.tmp"
+  [ -f "$archive" ] || { echo "expected one $name archive, not: $archive" >&2; exit 1; }
+}
 
 # One Rust codegen unit feeds both the native archive and the program link.
 # Compiler-rt owns builtins.
 member() {
-  input=$1 name=$2
-  unit=$("$ar" t "$input" | awk -v name="$name-" 'index($0,name)==1 && /[.]o$/ {print; n++} END {exit n!=1}') ||
-    { echo "expected one $name codegen unit in $input" >&2; exit 1; }
-  "$ar" p "$input" "$unit" > "$out/$3.bc.tmp"
-  mv "$out/$3.bc.tmp" "$out/$3.bc"
+  unit=$("$ar" t "$archive" | awk -v name="$name-" 'index($0,name)==1 && /[.]o$/ {print; n++} END {exit n!=1}') ||
+    { echo "expected one $name codegen unit in $archive" >&2; exit 1; }
+  "$ar" p "$archive" "$unit" > "$out/$1.bc.tmp"
+  mv "$out/$1.bc.tmp" "$out/$1.bc"
 }
 unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS="-Dwarnings -Cpanic=abort -Ccodegen-units=1 -Cembed-bitcode=yes $*"
@@ -36,14 +46,14 @@ native() {
   shift
   # Fold core and ryu into one Rust module. Its next link is ThinLTO with
   # the program, so rustc's default full-LTO marker would isolate it.
-  "$cargo" rustc -p idris-rt --release --frozen --target "$host" -Zbuild-std=core,alloc \
+  build idris_rt -p idris-rt --target "$host" -Zbuild-std=core,alloc \
     -Zbuild-std-features= --crate-type staticlib -- -Clto=fat -Clinker-plugin-lto \
     -Zllvm-module-flag=ThinLTO:u32:1:override "$@"
-  member "$release/libidris_rt.a" idris_rt "$module"
+  member "$module"
   # Only generated programs pull in the reference to idris_rt_program_built.
-  "$cargo" rustc -p idris-rt-entry --release --frozen --target "$host" \
+  build idris_rt_entry -p idris-rt-entry --target "$host" \
     -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto "$@"
-  member "$release/libidris_rt_entry.rlib" idris_rt_entry "${module}_entry"
+  member "${module}_entry"
 }
 native idris_rt
 native idris_rt_checked --cfg idris_rt_checked
@@ -51,10 +61,9 @@ for package in idris-rt-shard idris-rt-reactor-native; do
   # Account for every byte in reactor-stack, including leaf scratch.
   frame=
   if [ "$package" = idris-rt-reactor-native ]; then frame=-Cno-redzone=yes; fi
-  "$cargo" rustc -p "$package" --release --frozen --target "$host" \
+  build "$(printf '%s' "$package" | tr - _)" -p "$package" --target "$host" \
     -Zbuild-std=core -Zbuild-std-features= -- -Clinker-plugin-lto $frame
-  name=$(printf '%s' "$package" | tr - _)
-  member "$release/lib$name.rlib" "$name" "$name"
+  member "$name"
 done
 
 # Providers need rustc's CPU and feature deltas. Clang's expanded features
@@ -72,8 +81,8 @@ done
 
 wasm=wasm64-unknown-unknown
 export RUSTFLAGS="-Dwarnings -Ctarget-feature=+simd128,+bulk-memory,+tail-call"
-"$cargo" rustc -p idris-rt --release --frozen --target "$wasm" \
+build idris_rt -p idris-rt --target "$wasm" \
   -Zbuild-std=core,alloc --crate-type staticlib
 mkdir -p "$out/../$wasm"
-cp "$CARGO_TARGET_DIR/$wasm/release/libidris_rt.a" "$out/$wasm.tmp"
+cp "$archive" "$out/$wasm.tmp"
 mv "$out/$wasm.tmp" "$out/../$wasm/libidris_rt.a"

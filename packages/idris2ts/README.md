@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: 0BSD -->
+<!-- Copyright (c) 2026 Bjorn Pagen -->
 # idris2ts
 
 A TypeScript 7.1 content mapper and a scoped Effect 4 host for Idris 2 libraries.

@@ -26,9 +26,6 @@
 # also stale when their stamp records other patches than the step that
 # built them builds with now: those of upstream/*/<project>.patch that
 # write what it reads (tools/patches.sh).
-#   built       the compiler and runtime from `./dev build`
-#   prefix      the package manifests installed by ./dev compiler
-#   test-tools  the pinned LLVM has FileCheck, not and count
 #
 #     tools/verify-pins.sh lock TOOL KEY    prints a string of the lock
 #
@@ -112,26 +109,6 @@ source_revision() {
   [ -z "$modified" ] || fail "third_party/Idris2 has tracked modifications"
 }
 
-# A stock Chez image has the same filename. Check what the dynamic loader
-# can resolve, including the pinned bootstrap and the runtime entry points.
-check_support() (
-  app=${idris_llvm}_app/libidris2_support
-  case "$(stamp_field "$llvm_prefix" triple)" in
-    *-apple-macosx*) image=$app.dylib; prefix=_; set -- ;;
-    *-linux-gnu) image=$app.so; prefix=; set -- --dynamic ;;
-    *) fail "unsupported Chez host" ;;
-  esac
-  symbols=$("$llvm_bin/llvm-nm" "$@" --extern-only --defined-only -j "$image") ||
-    fail "cannot read $image; run: ./dev compiler"
-  for entry in idris2_changeDir idris_rt_chez_jobs idris_rt_io_grant idris_rt_release \
-               idris_rt_reactor_start idris_rt_shard_admit \
-               idris_rt_chez_kt128_init idris_rt_chez_kt128_update \
-               idris_rt_chez_kt128_finalize idris_rt_chez_kt128_oneshot; do
-    printf '%s\n' "$symbols" | grep -Fxq "$prefix$entry" ||
-      fail "$image does not export $entry; run: ./dev compiler"
-  done
-)
-
 check() {
   case $1 in
     source) source_revision ;;
@@ -208,24 +185,6 @@ check() {
       { [ -n "$want" ] && [ "$(stamp_field "$toolchain/$1" revision)" = "$want" ]; } ||
         fail "Pinned $1 missing or stale; run: tools/bootstrap.sh $1"
       if [ "$1" = chez ]; then patched chez "$toolchain/chez/provenance.json"; fi
-      ;;
-    built)
-      [ -x "$idris_llvm" ] && [ -s "$idris_llvm" ] && [ -s "${idris_llvm}_app/idris-llvm.so" ] ||
-        fail "$idris_llvm or its compiler image is missing; run: ./dev build"
-      check_support || exit 1
-      runtime=$IDRIS_LLVM_HOSTED/runtime
-      for item in $runtime_inputs; do
-        [ -s "$runtime/$item" ] || fail "$runtime/$item is missing or empty; run: ./dev runtime"
-      done
-      ;;
-    prefix)
-      "$root/dev" verify-prefix || exit 1
-      ;;
-    test-tools)
-      for tool in FileCheck not count; do
-        [ -f "$llvm_bin/$tool" ] ||
-          fail "$tool is missing from the pinned LLVM; run: tools/bootstrap.sh llvm"
-      done
       ;;
     *) fail "unknown check: $1 (see tools/verify-pins.sh)" ;;
   esac

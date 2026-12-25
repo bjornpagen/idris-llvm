@@ -83,11 +83,9 @@ environment = do
   (_,0) <- System.Escaped.run [clock,"60","sh","tools/verify-pins.sh","seed"]
     | _ => die "the installed Idris compiler failed verification"
   version <- field "version" ".toolchain/idris2/src/libs/prelude/prelude.ipkg"
-  preset <- setting "PRESET" "dev"
-  unless (elem preset ["dev","release","lint"]) $ die ("unknown PRESET " ++ preset)
   output <- setting "IDRIS_LLVM_HOSTED" ""
   previous <- setting "IDRIS_LLVM_PREVIOUS" ""
-  runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/" ++ preset ++ "/runtime")
+  runtime <- setting "IDRIS_LLVM_RUNTIME_DIR" (root ++ "/build/dev/runtime")
   pure $ Env root ("idris2-" ++ version) work clock output previous runtime
 
 exec : Environment -> List String -> IO ()

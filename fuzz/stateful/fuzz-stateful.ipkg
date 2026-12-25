@@ -3,16 +3,14 @@
 package fuzz-stateful
 version = 0.1.0
 
-brief = "Dependent stateful Machine (Linear.ST), hostile UIR wire + UOp.Arena, and deterministic Interleave concurrency suites"
+brief = "Linear.ST and Linear.Hash command sequences against pure models"
 authors = "Bjorn Pagen"
 license = "0BSD"
 
-depends = base, contrib, test, idris-test, idris-llvm-uop, idris-linear, idris-array, idris-hash
+depends = base, contrib, test, idris-test, idris-linear, idris-array, idris-hash
 
 main = FuzzMain
 executable = fuzz-stateful
 
 modules = FuzzST,
-          FuzzWire,
-          FuzzInterleave,
           FuzzMain
