@@ -168,14 +168,10 @@ isProofTermTrusted tm =
     markUntrusted : Name -> Core Bool
     markUntrusted k = update LSt { trustedMap $= insert k False } >> pure False
 
-    -- Generated functions can still be unchecked. Failure to establish
-    -- termination or positivity leaves the runtime check in place.
+    -- Generated functions can still be unchecked. One that is not found to
+    -- end leaves the runtime check in place.
     checked : Name -> GlobalDef -> Core Bool
-    checked fullN gd = do
-      result <- case gd.totality.isTerminating of
-        Unchecked => catch (checkTotal gd.location fullN) (\_ => pure Unchecked)
-        t => pure t
-      pure $ case result of IsTerminating => True; _ => False
+    checked fullN gd = (\case IsTerminating => True; _ => False) <$> checkTotal gd.location fullN
 
     -- A name only `stated` in a type must end, or the type can prove anything.
     -- There a primitive ends, and an installed library's assertion is taken.

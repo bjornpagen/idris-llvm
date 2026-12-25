@@ -127,7 +127,8 @@ emitModuleFn mod hasMainEntry idx = do
   Just sig <- readSTVec mod.fnSigsByIdx idx
     | Nothing => recordError mod (ErrMissingFunction idx)
   let fg = sig.graph
-  (fnTier, fnNoInline) <- map (fromMaybe (OptHot, False)) (readSTVec mod.fnOptTiers idx)
+  Just (fnTier, fnNoInline) <- readSTVec mod.fnOptTiers idx
+    | Nothing => recordError mod (ErrMissingFunction idx)
   let baseAttrs = targetFnAttrs mod.opts fnTier fnNoInline
       isHotFn   = case fnTier of
                     OptHot => fnHotness mod.opts.profileHints fg.fnName == HotHint

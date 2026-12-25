@@ -618,7 +618,7 @@ mutual
       _ => checkPair mode seen hb idx h (checkAny mode args)
     where
       subArg : {0 vs : Scope} -> List (Term vars) -> Nat -> Term vs -> Maybe (Term vars)
-      subArg as sh (Local _ _ k _)          = if k >= sh then Just (fromMaybe (Erased EmptyFC Placeholder) (getAt (minus k sh) as)) else Nothing
+      subArg as sh (Local _ _ k _)          = if k >= sh then getAt (minus k sh) as else Nothing
       subArg _  _  (Ref rfc nt n)           = Just (Ref rfc nt n)
       subArg as sh (App afc f x)            = [| App (pure afc) (subArg as sh f) (subArg as sh x) |]
       subArg as sh (TDelayed dfc lr t)      = TDelayed dfc lr <$> subArg as sh t
@@ -686,7 +686,9 @@ mutual
               Just stc => checkRelPosArgs fullT (relPosForSpecial mode stc) NatSet.empty rhsArgs extra
               Nothing => do
                 hoPos <- hoParamPositions fullT fam
-                let subArgs = map (\a => fromMaybe (Erased EmptyFC Placeholder) (subArg callArgs depth a)) rhsArgs
+                -- Only these positions are read. One that a case binds has no form here, so there is no answer.
+                let readArg = \i, a => if NatSet.elem i hoPos then subArg callArgs depth a else Just (Erased EmptyFC Placeholder)
+                    Just subArgs = sequence (zipWith readArg [0 .. length rhsArgs] rhsArgs) | Nothing => pure Nothing
                 relPos <- discoverRelPos mode fullT fam !(extractAt hoPos hb subArgs)
                 checkRelPosArgs fullT relPos hoPos rhsArgs extra
           _ => pure Nothing

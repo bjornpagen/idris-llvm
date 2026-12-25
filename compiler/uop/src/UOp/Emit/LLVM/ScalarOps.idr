@@ -44,10 +44,9 @@ emitMinMax ctx isMin ty lhs rhs =
                _             => if isMin then "umin" else "umax"
   in emitIntrinsic ctx ("llvm." ++ base ++ "." ++ llvmIntrSuffix lhs.ty) lhs.ty [lhs, rhs]
 
-emitTotalShift : EmitCtx s -> LlvmVal -> LlvmVal -> Bool -> Bool -> ST s LlvmVal
-emitTotalShift ctx a places left isSigned = do
-  let bw = fromMaybe 64 (llvmIntBits a.ty)
-      bwM1 = minus bw 1
+emitTotalShift : EmitCtx s -> (left, isSigned : Bool) -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitTotalShift ctx left isSigned bw a places = do
+  let bwM1 = minus bw 1
   huge <- emitICmp ctx "uge" places (mkConstInt bw (cast bw))
   masked <- emitBinOp ctx "and" places (mkConstInt bw (cast bwM1))
   bigVal <- ifST (not left && isSigned)
@@ -56,10 +55,9 @@ emitTotalShift ctx a places left isSigned = do
   sh <- emitBinOp ctx (if left then "shl" else if isSigned then "ashr" else "lshr") a masked
   emitSelect ctx huge bigVal sh
 
-emitEuclid : EmitCtx s -> LlvmVal -> LlvmVal -> Bool -> ST s LlvmVal
-emitEuclid ctx a bVal isMod = do
-  let bw = fromMaybe 64 (llvmIntBits a.ty)
-      zero = mkConstInt bw 0
+emitEuclid : EmitCtx s -> (isMod : Bool) -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
+emitEuclid ctx isMod bw a bVal = do
+  let zero = mkConstInt bw 0
       one  = mkConstInt bw 1
       intMin = mkConstInt bw (negate (pow2Nat (minus bw 1)))
   eqMin <- emitICmp ctx "eq" a intMin
@@ -85,7 +83,7 @@ emitConst ctx nd cv = case cv of
   CBool b       => pure (boolVal b)
   CBits _ _ n   => case llvmTy ctx.mod.layouts nd.ty of
     LInt bw => pure (makeMaskedIntConst bw n)
-    _       => pure unitVal
+    _       => failEmitVal ctx (malformed nd)
   CF64 bits     => pure (mkConst lF64 ("0x" ++ hexBits bits))
   CChar c       => pure (ci32 (cast (ord c)))
   CFin b v      => pure (mkConstInt (widthBits (finBoundWidth b)) (cast v))
@@ -139,8 +137,11 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
   where
     ctx : EmitCtx s
     ctx = fc.emit
-    bits : LlvmVal -> Nat
-    bits v = fromMaybe 64 (llvmIntBits v.ty)
+    -- An operation on integers starts from the width of its last operand.
+    sized : (Nat -> LlvmVal -> ST s LlvmVal) -> LlvmVal -> ST s LlvmVal
+    sized f v = maybe (failEmitVal ctx (malformed nd)) (\bw => f bw v) (llvmIntBits v.ty)
+    integers : (Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal) -> Lowering s
+    integers f = Binary (\a => sized (\bw => f bw a))
     intrinsic : String -> LlvmVal -> List LlvmVal -> ST s LlvmVal
     intrinsic name v = emitIntrinsic ctx ("llvm." ++ name ++ "." ++ llvmIntrSuffix v.ty) v.ty
     math : String -> Lowering s
@@ -157,15 +158,14 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
       case known of
         Just eq => if same then pure eq else emitBinOp ctx "xor" eq (boolVal True)
         Nothing => emitICmp ctx (if same then "eq" else "ne") a b
-    emitSignedShift : EmitCtx s -> Bool -> LlvmVal -> LlvmVal -> ST s LlvmVal
-    emitSignedShift ctx isLeft s0 s1 = do
-      let bw = fromMaybe 64 (llvmIntBits s1.ty); zero = mkConstInt bw 0
+    emitSignedShift : EmitCtx s -> Bool -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
+    emitSignedShift ctx isLeft bw s0 s1 = do
+      let zero = mkConstInt bw 0
       turned <- emitICmp ctx "slt" s1 zero; neg1 <- emitBinOp ctx "sub" zero s1; places <- emitSelect ctx turned neg1 s1
-      l <- emitTotalShift ctx s0 places True True; r <- emitTotalShift ctx s0 places False True
+      l <- emitTotalShift ctx True True bw s0 places; r <- emitTotalShift ctx False True bw s0 places
       emitSelect ctx turned (if isLeft then r else l) (if isLeft then l else r)
-    emitLop3 : EmitCtx s -> Bits8 -> LlvmVal -> LlvmVal -> LlvmVal -> ST s LlvmVal
-    emitLop3 ctx imm a b c = do
-      let bw = fromMaybe 32 (llvmIntBits a.ty)
+    emitLop3 : EmitCtx s -> Bits8 -> LlvmVal -> LlvmVal -> Nat -> LlvmVal -> ST s LlvmVal
+    emitLop3 ctx imm a b bw c =
       ifST (imm == 0) (pure (mkConstInt bw 0)) $
         ifST (imm == 0xFF) (pure (mkConstInt bw (-1))) $ do
           let ones = mkConstInt bw (-1)
@@ -189,10 +189,9 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
           m6 <- addTerm 0x40 a  b  nc m5
           m7 <- addTerm 0x80 a  b  c  m6
           pure (fromMaybe (mkConstInt bw 0) m7)
-    emitMulHi : EmitCtx s -> Ty -> LlvmVal -> LlvmVal -> ST s LlvmVal
-    emitMulHi ctx resTy s0 s1 = do
-      let bw = fromMaybe 64 (llvmIntBits s0.ty)
-          wTy = LInt (bw + bw)
+    emitMulHi : EmitCtx s -> Ty -> Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
+    emitMulHi ctx resTy bw s0 s1 = do
+      let wTy = LInt (bw + bw)
           extOp = case resTy of TInt _ Signed => "sext"; _ => "zext"
       w0 <- emitCastInst ctx extOp s0 wTy
       w1 <- emitCastInst ctx extOp s1 wTy
@@ -233,9 +232,8 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
         go : Nat -> Nat -> List Nat
         go _ Z     = []
         go i (S m) = i :: (i + n) :: go (S i) m
-    lut4 : LlvmVal -> LlvmVal -> ST s LlvmVal
-    lut4 ix table = do
-      let bw = bits table
+    lut4 : Nat -> LlvmVal -> LlvmVal -> ST s LlvmVal
+    lut4 bw ix table = do
       nib <- emitCastInst ctx "zext" ix (LInt bw)
       msk <- emitBinOp ctx "and" nib (mkConstInt bw 15)
       sh  <- emitBinOp ctx "shl" msk (mkConstInt bw 2)
@@ -270,8 +268,8 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     lowering AluPopcnt = math "ctpop"
     lowering AluExp2 = math "exp2"
     lowering AluLog2 = math "log2"
-    lowering AluNeg = Unary (\a => emitBinOp ctx "sub" (mkConstInt (bits a) 0) a)
-    lowering AluBitNot = Unary (\a => emitBinOp ctx "xor" a (mkConstInt (bits a) (-1)))
+    lowering AluNeg = Unary (sized (\bw => emitBinOp ctx "sub" (mkConstInt bw 0)))
+    lowering AluBitNot = Unary (sized (\bw, a => emitBinOp ctx "xor" a (mkConstInt bw (-1))))
     lowering AluNot = Unary (\a => emitBinOp ctx "xor" a (boolVal True))
     lowering AluFNeg = Unary (\a => do
       r <- freshReg ctx "fneg"
@@ -305,18 +303,18 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     lowering AluFNe = Binary (emitFCmp ctx "une")
     lowering AluFLt = Binary (emitFCmp ctx "olt")
     lowering AluFLe = Binary (emitFCmp ctx "ole")
-    lowering AluEuclidDiv = Binary (\a, b => emitEuclid ctx a b False)
-    lowering AluEuclidMod = Binary (\a, b => emitEuclid ctx a b True)
+    lowering AluEuclidDiv = integers (emitEuclid ctx False)
+    lowering AluEuclidMod = integers (emitEuclid ctx True)
     lowering AluFPow = Binary (\a, b => intrinsic "pow" a [a, b])
-    lowering AluShlU = Binary (\a, b => emitTotalShift ctx a b True False)
-    lowering AluShrU = Binary (\a, b => emitTotalShift ctx a b False False)
-    lowering AluShlS = Binary (emitSignedShift ctx True)
-    lowering AluShrS = Binary (emitSignedShift ctx False)
+    lowering AluShlU = integers (emitTotalShift ctx True False)
+    lowering AluShrU = integers (emitTotalShift ctx False False)
+    lowering AluShlS = integers (emitSignedShift ctx True)
+    lowering AluShrS = integers (emitSignedShift ctx False)
     lowering AluMin = Binary (emitMinMax ctx True nd.ty)
     lowering AluMax = Binary (emitMinMax ctx False nd.ty)
     lowering AluRotl = Binary (\a, b => intrinsic "fshl" a [a, a, b])
-    lowering AluMulHi = Binary (emitMulHi ctx nd.ty)
-    lowering AluLut4 = Binary lut4
+    lowering AluMulHi = integers (emitMulHi ctx nd.ty)
+    lowering AluLut4 = integers lut4
     lowering AluExtract = Binary (\a, b => do
       r <- freshReg ctx "vext"
       emitLine ctx (r ++ " = extractelement " ++ showTypedVal a ++ ", " ++ showTypedVal b)
@@ -324,7 +322,7 @@ emitAlu fc nd aluOp srcs = case (lowering aluOp, srcs) of
     lowering AluZipLo = Binary (zip "ziplo" (const 0))
     lowering AluZipHi = Binary (zip "ziphi" (\n => divNatNZ n 2 ItIsSucc))
     lowering AluFma = Ternary (\a, b, c => intrinsic "fma" a [a, b, c])
-    lowering (AluLop3 imm) = Ternary (emitLop3 ctx imm)
+    lowering (AluLop3 imm) = Ternary (\a, b => sized (emitLop3 ctx imm a b))
     lowering AluPrmt = Ternary (emitPrmt ctx)
     lowering AluInsert = Ternary (\a, b, c => do
       r <- freshReg ctx "vins"

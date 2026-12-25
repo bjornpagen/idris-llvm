@@ -1297,9 +1297,8 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
               Just ci =>
                 bindL (emitArgs rem sums fc erSub rtSub rsArgs ci.fieldTys b act) $ \case
                   Nothing => ok Nothing
-                  Just (fUids, b1, act1, sArg) => case emitCon (fcToLoc fc) ci fUids b1 of
-                    Left _ => ok Nothing
-                    Right (u, b2) =>
+                  Just (fUids, b1, act1, sArg) =>
+                    bindL (pure (emitCon (fcToLoc fc) ci fUids b1)) $ \(u, b2) =>
                       ok (Just (wrapOut p (u, b2), recordPureCon b2 u cn pairs fUids wantTy act1, sArg))
       emitRHS p rem sums fc erSub rtSub wantTy (PApp KFun fn es rsArgs) b act =
         case traverse (lookupErased erSub) es of
@@ -1318,10 +1317,8 @@ applyRewriteKernel pos rs hooks rawAct site b0 stats0 = do
                         Just (out, act2, sNorm) => ok (Just (out, act2, sArg + sNorm))
                         Nothing => case p of
                           TailPos => ok (Just ((TailTo fnInfo aUids, b1), act1, sArg))
-                          ExprPos => case emitCall (fcToLoc fc) fnInfo aUids b1 of
-                            Left _ => ok Nothing
-                            Right (u, b2) =>
-                              ok (Just ((u, b2), recordPureCall b2 u fn pairs aUids wantTy act1, sArg))
+                          ExprPos => bindL (pure (emitCall (fcToLoc fc) fnInfo aUids b1)) $ \(u, b2) =>
+                            ok (Just ((u, b2), recordPureCall b2 u fn pairs aUids wantTy act1, sArg))
 
 ||| Single callback entrypoint delegating directly to `applyRewriteKernel`.
 export covering
