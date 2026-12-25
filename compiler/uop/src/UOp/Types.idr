@@ -577,10 +577,6 @@ public export
 isSendTy : TypeEnv -> Ty -> Bool
 isSendTy e t = isJust (inspectTy LocalOnly (visitSum LocalOnly e e.sums) t [])
 
-public export
-coveredPromise : TypeEnv -> Ty -> Bool
-coveredPromise e t = isNothing (inspectTy PromisedCell (visitSum PromisedCell e e.sums) t [])
-
 ||| Dependencies on other sums for static cell promotion. A direct
 ||| promise or a linear array forbids promotion before any graph walk.
 export

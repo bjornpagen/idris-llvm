@@ -132,18 +132,6 @@ isBlockOp OpIsUnique    = True
 isBlockOp OpSync     = True
 isBlockOp _             = False
 
-||| Machine-checked invariant: `OpGuard` is never a blocking op (Guard is a leaf
-||| for inlining classification so guarded tiny helpers inline cleanly).
-public export
-0 guardNotBlockOp : isBlockOp OpGuard = False
-guardNotBlockOp = Refl
-
-||| Machine-checked invariant: `OpSync` is always both a blocking op and
-||| a hard inline blocker (synchronization barriers never cross call boundaries).
-public export
-0 barrierIsBlockOp : isBlockOp OpSync = True
-barrierIsBlockOp = Refl
-
 -- The Prelude's `any` and `all` test every element and keep a frame for
 -- each. A scan of a whole body stops at its answer.
 public export

@@ -103,14 +103,6 @@ widthFromCodeCanon b w eq with (decEq b 0)
         _ | No _ = absurd eq
 
 public export
-0 widthCodeInj : (a, b : Width) -> widthCode a = widthCode b -> a = b
-widthCodeInj a b eq =
-  justInj (trans (sym (widthCodeRoundtrip a)) (trans (cong widthFromCode eq) (widthCodeRoundtrip b)))
-  where
-    justInj : {0 x, y : t} -> Just x = Just y -> x = y
-    justInj Refl = Refl
-
-public export
 widthMod : Width -> Integer
 widthMod W8  = 256
 widthMod W16 = 65536
@@ -123,34 +115,6 @@ widthSignBit W8  = 128
 widthSignBit W16 = 32768
 widthSignBit W32 = 2147483648
 widthSignBit W64 = 9223372036854775808
-
-public export
-0 widthBitsPos : (w : Width) -> (widthBits w > 0) = True
-widthBitsPos W8  = Refl
-widthBitsPos W16 = Refl
-widthBitsPos W32 = Refl
-widthBitsPos W64 = Refl
-
-public export
-0 widthModPos : (w : Width) -> (widthMod w > 0) = True
-widthModPos W8  = Refl
-widthModPos W16 = Refl
-widthModPos W32 = Refl
-widthModPos W64 = Refl
-
-public export
-0 widthModTwiceSign : (w : Width) -> widthMod w = 2 * widthSignBit w
-widthModTwiceSign W8  = Refl
-widthModTwiceSign W16 = Refl
-widthModTwiceSign W32 = Refl
-widthModTwiceSign W64 = Refl
-
-public export
-0 widthModPow2 : (w : Width) -> widthMod w = shiftL (the Integer 1) (widthBits w)
-widthModPow2 W8  = Refl
-widthModPow2 W16 = Refl
-widthModPow2 W32 = Refl
-widthModPow2 W64 = Refl
 
 public export
 data Signedness = Signed | Unsigned
@@ -208,14 +172,6 @@ signedFromCodeCanon b s eq with (decEq b 0)
   _ | No _ with (decEq b 1)
     _ | Yes p = case eq of Refl => sym p
     _ | No _ = absurd eq
-
-public export
-0 signedCodeInj : (a, b : Signedness) -> signedCode a = signedCode b -> a = b
-signedCodeInj a b eq =
-  justInj (trans (sym (signedCodeRoundtrip a)) (trans (cong signedFromCode eq) (signedCodeRoundtrip b)))
-  where
-    justInj : {0 x, y : t} -> Just x = Just y -> x = y
-    justInj Refl = Refl
 
 ||| Normalize an integer into the exact unsigned range `[0, 2^w)`.
 public export
@@ -289,20 +245,6 @@ export
 Show (BitsWord w) where
   show (MkBitsWord r) = show r
 
-export
-0 bitsWordInj : {0 w : Width} -> (a, b : BitsWord w) -> rawBits a = rawBits b -> a = b
-bitsWordInj (MkBitsWord _) (MkBitsWord _) Refl = Refl
-
-export
-0 rawBitsOfWord : (w : Width) -> (x : Integer) -> rawBits (bitsWord w x) = maskBits w x
-rawBitsOfWord _ _ = Refl
-
-export
-0 bitsWordFromRaw : {w : Width} -> (x : BitsWord w) ->
-                    (0 norm : maskBits w (rawBits x) = rawBits x) ->
-                    bitsWord w (rawBits x) = x
-bitsWordFromRaw (MkBitsWord _) norm = cong MkBitsWord norm
-
 ||| Normalized fixed-width word proven nonzero.
 ||| Division and remainder operations accept `NonZeroWord w` so division by
 ||| zero is unrepresentable at call sites.
@@ -316,24 +258,6 @@ nonZeroWord : {0 w : Width} -> BitsWord w -> Maybe (NonZeroWord w)
 nonZeroWord word with (rawBits word == 0) proof eq
   _ | True  = Nothing
   _ | False = Just (MkNonZeroWord word eq)
-
-export
-nonZeroVal : {0 w : Width} -> NonZeroWord w -> BitsWord w
-nonZeroVal (MkNonZeroWord word _) = word
-
-export
-0 nonZeroProof : {0 w : Width} -> (d : NonZeroWord w) -> (rawBits (nonZeroVal d) == 0) = False
-nonZeroProof (MkNonZeroWord _ nz) = nz
-
-export
-0 nonZeroWordRoundtrip : {0 w : Width} -> (d : NonZeroWord w) ->
-                         nonZeroWord (nonZeroVal d) = Just d
-nonZeroWordRoundtrip (MkNonZeroWord word nz) with (rawBits word == 0)
-  nonZeroWordRoundtrip (MkNonZeroWord word Refl) | False = Refl
-
-export
-0 nonZeroWordZero : {0 w : Width} -> nonZeroWord (zeroWord {w}) = Nothing
-nonZeroWordZero = Refl
 
 toBits64 : Width -> Integer -> Bits64
 toBits64 w x = cast (maskBits w x)
@@ -459,15 +383,6 @@ public export
 bitMulHi : Width -> Signedness -> Integer -> Integer -> Integer
 bitMulHi w s a b =
   maskBits w ((interpBits w s a * interpBits w s b) `div` widthMod w)
-
-public export
-0 mulHiRadix : (w : Width) -> (s : Signedness) -> (a, b : Integer) ->
-  let radix = shiftL (the Integer 1) (widthBits w) in
-  bitMulHi w s a b = ((interpBits w s a * interpBits w s b) `div` radix) `mod` radix
-mulHiRadix W8  s a b = Refl
-mulHiRadix W16 s a b = Refl
-mulHiRadix W32 s a b = Refl
-mulHiRadix W64 s a b = Refl
 
 ||| Exact 3-input bitwise truth-table LUT matching PTX `lop3.b32` (generalized to any `Width`).
 ||| Index `idx = (a_i << 2) | (b_i << 1) | c_i`; output bit `i = (imm >> idx) & 1`.
@@ -666,27 +581,6 @@ bitMax w Unsigned a b = if bitULe w a b then maskBits w b else maskBits w a
 
 -- Integer casts
 
-||| Zero-extend a normalized word to a strictly wider width.
-export
-castZExtWord : (fromW, toW : Width) ->
-               {auto 0 ok : widthBits fromW < widthBits toW = True} ->
-               BitsWord fromW -> BitsWord toW
-castZExtWord _ toW (MkBitsWord r) = MkBitsWord (maskBits toW r)
-
-||| Sign-extend a normalized word to a strictly wider width.
-export
-castSExtWord : (fromW, toW : Width) ->
-               {auto 0 ok : widthBits fromW < widthBits toW = True} ->
-               BitsWord fromW -> BitsWord toW
-castSExtWord fromW toW (MkBitsWord r) = MkBitsWord (maskBits toW (toSignedNorm fromW r))
-
-||| Truncate a normalized word to a strictly narrower width.
-export
-castTruncWord : (fromW, toW : Width) ->
-                {auto 0 ok : widthBits toW < widthBits fromW = True} ->
-                BitsWord fromW -> BitsWord toW
-castTruncWord _ toW (MkBitsWord r) = MkBitsWord (maskBits toW r)
-
 public export
 castZExtBits : Width -> Width -> Integer -> Integer
 castZExtBits fromW toW a = maskBits toW (maskBits fromW a)
@@ -698,27 +592,6 @@ castSExtBits fromW toW a = maskBits toW (toSigned fromW a)
 public export
 castTruncBits : Width -> Width -> Integer -> Integer
 castTruncBits fromW toW a = maskBits toW (maskBits fromW a)
-
-export
-0 castZExtWordSpec : (fromW, toW : Width) ->
-                     {auto 0 ok : widthBits fromW < widthBits toW = True} ->
-                     (a : Integer) ->
-                     rawBits (castZExtWord fromW toW (bitsWord fromW a)) = castZExtBits fromW toW a
-castZExtWordSpec _ _ _ = Refl
-
-export
-0 castSExtWordSpec : (fromW, toW : Width) ->
-                     {auto 0 ok : widthBits fromW < widthBits toW = True} ->
-                     (a : Integer) ->
-                     rawBits (castSExtWord fromW toW (bitsWord fromW a)) = castSExtBits fromW toW a
-castSExtWordSpec _ _ _ = Refl
-
-export
-0 castTruncWordSpec : (fromW, toW : Width) ->
-                      {auto 0 ok : widthBits toW < widthBits fromW = True} ->
-                      (a : Integer) ->
-                      rawBits (castTruncWord fromW toW (bitsWord fromW a)) = castTruncBits fromW toW a
-castTruncWordSpec _ _ _ = Refl
 
 -- Code points in the surrogate interval have no character value.
 public export
@@ -775,15 +648,6 @@ finiteF64ToBits w bits =
            magnitude = bitShl W64 Signed (cast significand) power
        in Just (if bits .&. doubleSignBit == 0 then maskBits w magnitude else bitNeg w magnitude)
 
-||| True iff IEEE-754 binary64 decimal text begins with '-' (sign set and not NaN).
-public export
-minusLeadsF64Bits : Bits64 -> Bool
-minusLeadsF64Bits b =
-  let signSet = (b .&. doubleSignBit) /= 0
-      mag     = b .&. doubleMagMask
-      isNan   = mag > doubleExpMask
-  in signSet && not isNan
-
 ||| Exact IEEE-754 binary64 bit equality (distinguishes -0.0 from +0.0, reflexive on NaN).
 public export
 eqF64Bits : Bits64 -> Bits64 -> Bool
@@ -810,149 +674,9 @@ public export
 f64QuietNaNBits : Bits64
 f64QuietNaNBits = 0x7FF8000000000000
 
-export
-finiteF64ToWord : (w : Width) -> Bits64 -> Maybe (BitsWord w)
-finiteF64ToWord w bits = map (bitsWord w) (finiteF64ToBits w bits)
-
-public export
-0 finiteF64ToBitsSpec : (w : Width) -> (bits : Bits64) ->
-                        isJust (finiteF64ToBits w bits) = isFiniteF64Bits bits
-finiteF64ToBitsSpec w bits with (isFiniteF64Bits bits)
-  _ | False = Refl
-  _ | True  = Refl
-
-export
-0 finiteF64ToWordSpec : (w : Width) -> (bits : Bits64) ->
-                        isJust (finiteF64ToWord w bits) = isFiniteF64Bits bits
-finiteF64ToWordSpec w bits with (isFiniteF64Bits bits)
-  _ | False = Refl
-  _ | True  = Refl
-
--- Erased modular arithmetic specification laws
-
 public export
 0 maskZero : (w : Width) -> maskBits w 0 = 0
 maskZero W8  = Refl
 maskZero W16 = Refl
 maskZero W32 = Refl
 maskZero W64 = Refl
-
-public export
-0 maskOne : (w : Width) -> maskBits w 1 = 1
-maskOne W8  = Refl
-maskOne W16 = Refl
-maskOne W32 = Refl
-maskOne W64 = Refl
-
-||| Primitive modular-arithmetic laws for built-in `Integer` operations
-||| (`mod`, `+`, `-`, `*`, `negate`, `<`, `<=`) that do not reduce on symbolic
-||| variables. All fields are erased (quantity 0).
-public export
-record IntModLaws where
-  constructor MkIntModLaws
-  0 maskIdem    : (w : Width) -> (x : Integer) -> maskBits w (maskBits w x) = maskBits w x
-  0 maskRangeLo : (w : Width) -> (x : Integer) -> (0 <= maskBits w x) = True
-  0 maskRangeHi : (w : Width) -> (x : Integer) -> (maskBits w x < widthMod w) = True
-  0 maskNeg     : (w : Width) -> (a : Integer) ->
-                  maskBits w (negate (maskBits w a)) = maskBits w (negate a)
-  0 maskAddL    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (maskBits w a + b) = maskBits w (a + b)
-  0 maskAddR    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (a + maskBits w b) = maskBits w (a + b)
-  0 maskSubL    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (maskBits w a - b) = maskBits w (a - b)
-  0 maskSubR    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (a - maskBits w b) = maskBits w (a - b)
-  0 maskMulL    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (maskBits w a * b) = maskBits w (a * b)
-  0 maskMulR    : (w : Width) -> (a, b : Integer) ->
-                  maskBits w (a * maskBits w b) = maskBits w (a * b)
-  0 addComm     : (a, b : Integer) -> a + b = b + a
-  0 mulComm     : (a, b : Integer) -> a * b = b * a
-  0 addZeroR    : (a : Integer) -> a + 0 = a
-  0 subZeroR    : (a : Integer) -> a - 0 = a
-  0 subSelf     : (a : Integer) -> a - a = 0
-  0 mulOneR     : (a : Integer) -> a * 1 = a
-  0 mulZeroR    : (a : Integer) -> a * 0 = 0
-  0 negNeg      : (a : Integer) -> negate (negate a) = a
-
-public export
-0 bitAddComm : (0 laws : IntModLaws) -> (w : Width) -> (a, b : Integer) ->
-               bitAdd w a b = bitAdd w b a
-bitAddComm laws w a b = cong (maskBits w) (laws.addComm (maskBits w a) (maskBits w b))
-
-public export
-0 bitAddZeroR : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-                bitAdd w a 0 = maskBits w a
-bitAddZeroR laws w a =
-  trans (cong (\x => maskBits w (maskBits w a + x)) (maskZero w)) $
-  trans (cong (maskBits w) (laws.addZeroR (maskBits w a)))
-        (laws.maskIdem w a)
-
-public export
-0 bitAddMask : (0 laws : IntModLaws) -> (w : Width) -> (a, b : Integer) ->
-               bitAdd w a b = maskBits w (a + b)
-bitAddMask laws w a b =
-  trans (laws.maskAddL w a (maskBits w b)) (laws.maskAddR w a b)
-
-public export
-0 bitSubZeroR : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-                bitSub w a 0 = maskBits w a
-bitSubZeroR laws w a =
-  trans (cong (\x => maskBits w (maskBits w a - x)) (maskZero w)) $
-  trans (cong (maskBits w) (laws.subZeroR (maskBits w a)))
-        (laws.maskIdem w a)
-
-public export
-0 bitSubSelf : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-               bitSub w a a = 0
-bitSubSelf laws w a =
-  trans (cong (maskBits w) (laws.subSelf (maskBits w a)))
-        (maskZero w)
-
-public export
-0 bitSubMask : (0 laws : IntModLaws) -> (w : Width) -> (a, b : Integer) ->
-               bitSub w a b = maskBits w (a - b)
-bitSubMask laws w a b =
-  trans (laws.maskSubL w a (maskBits w b)) (laws.maskSubR w a b)
-
-public export
-0 bitMulComm : (0 laws : IntModLaws) -> (w : Width) -> (a, b : Integer) ->
-               bitMul w a b = bitMul w b a
-bitMulComm laws w a b = cong (maskBits w) (laws.mulComm (maskBits w a) (maskBits w b))
-
-public export
-0 bitMulZeroR : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-                bitMul w a 0 = 0
-bitMulZeroR laws w a =
-  trans (cong (\x => maskBits w (maskBits w a * x)) (maskZero w)) $
-  trans (cong (maskBits w) (laws.mulZeroR (maskBits w a)))
-        (maskZero w)
-
-public export
-0 bitMulOneR : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-               bitMul w a 1 = maskBits w a
-bitMulOneR laws w a =
-  trans (cong (\x => maskBits w (maskBits w a * x)) (maskOne w)) $
-  trans (cong (maskBits w) (laws.mulOneR (maskBits w a)))
-        (laws.maskIdem w a)
-
-public export
-0 bitMulMask : (0 laws : IntModLaws) -> (w : Width) -> (a, b : Integer) ->
-               bitMul w a b = maskBits w (a * b)
-bitMulMask laws w a b =
-  trans (laws.maskMulL w a (maskBits w b)) (laws.maskMulR w a b)
-
-public export
-0 bitNegInvol : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-                bitNeg w (bitNeg w a) = maskBits w a
-bitNegInvol laws w a =
-  trans (cong (\x => maskBits w (negate x)) (laws.maskIdem w (negate (maskBits w a)))) $
-  trans (laws.maskNeg w (negate (maskBits w a))) $
-  trans (cong (maskBits w) (laws.negNeg (maskBits w a)))
-        (laws.maskIdem w a)
-
-export
-0 bitsWordMaskIdem : (0 laws : IntModLaws) -> (w : Width) -> (a : Integer) ->
-                     bitsWord w (rawBits (bitsWord w a)) = bitsWord w a
-bitsWordMaskIdem laws w a = bitsWordInj _ _ (laws.maskIdem w a)

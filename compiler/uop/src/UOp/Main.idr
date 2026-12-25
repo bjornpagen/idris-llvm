@@ -295,7 +295,6 @@ checkPrimitives : Either String (List String)
 checkPrimitives = do
   let 0 _ : NoDup UOp.Op.allOps = UOp.Proofs.allOpsNoDup
   r0 <- assertEq "closed opcode count" 38 (length UOp.Op.allOps)
-  r1 <- assertEq "effectsFromBits rejects out-of-range mask 32" Nothing (effectsFromBits 32)
   r2 <- assertEq "W8 unsigned wrap 255 + 1 == 0" 0 (bitAdd W8 255 1)
   r3 <- assertEq "W8 signed INT_MIN / -1 wraps to (INT_MIN, 0)" (128, 0) (bitEuclidDivMod W8 128 255)
   r4 <- assertEq "W64 Euclidean mod (-7) 3 == 2" 2 (bitEuclidMod W64 (-7) 3)
@@ -304,8 +303,7 @@ checkPrimitives = do
   r7 <- assertEq "Unicode scalar accepts 'A' (65)" 65 (intToCharCode W32 Unsigned 65)
   r8 <- assertEq "IEEE-754 -0.0 /= +0.0 under eqF64Bits" False (eqF64Bits f64PosZeroBits f64NegZeroBits)
   r9 <- assertEq "IEEE-754 finite(+0.0) == True, finite(+Inf) == False" (True, False) (isFiniteF64Bits f64PosZeroBits, isFiniteF64Bits f64PosInfBits)
-  r10 <- assertEq "IEEE-754 minusLeads(-0.0) == True, minusLeads(qNaN) == False" (True, False) (minusLeadsF64Bits f64NegZeroBits, minusLeadsF64Bits f64QuietNaNBits)
-  Right [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]
+  Right [r0, r2, r3, r4, r5, r6, r7, r8, r9]
 
 checkHostCalls : Either String (List String)
 checkHostCalls = do

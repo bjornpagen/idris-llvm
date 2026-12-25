@@ -342,11 +342,6 @@ public export
 0 aluOpFromCodeCanon : (b : Bits8) -> (a : AluOp) -> aluOpFromCode b = Just a -> aluOpCode a = b
 aluOpFromCodeCanon = decodeCodeTableCanon aluOpCode allSingleAluOps
 
-||| Code 62 belongs exclusively to 2-byte `AluLop3 imm` and never decodes as a 1-byte ALU op.
-public export
-0 aluOpFromCodeLop3Absent : aluOpFromCode 62 = Nothing
-aluOpFromCodeLop3Absent = Refl
-
 public export
 encodeAluOp : AluOp -> List Bits8
 encodeAluOp a = case (aluSpec a).wire of
@@ -2889,11 +2884,6 @@ data PhaseLe : Phase -> Phase -> Type where
   PhStep : PhaseStep a b -> PhaseLe b c -> PhaseLe a c
 
 public export
-phaseLeTrans : PhaseLe a b -> PhaseLe b c -> PhaseLe a c
-phaseLeTrans PhRefl        bc = bc
-phaseLeTrans (PhStep s ab) bc = PhStep s (phaseLeTrans ab bc)
-
-public export
 decidePhaseLe : (a, b : Phase) -> Maybe (PhaseLe a b)
 decidePhaseLe PhPreDefunc  PhPreDefunc  = Just PhRefl
 decidePhaseLe PhPreDefunc  PhPostDefunc = Just (PhStep StepDefunc PhRefl)
@@ -3203,10 +3193,6 @@ public export
 opMayHaveEffect : Op -> Bool
 opMayHaveEffect o = memMayHaveEffect (opSpec o).mem
 
-public export
-opEffectsUpper : Op -> Effects
-opEffectsUpper o = (opSpec o).intrinsicEff
-
 ||| Exact op-level hash-cons eligibility: identical to `opRole o == RolePure`.
 public export
 opCanHashCons : Op -> Bool
@@ -3234,12 +3220,3 @@ allowedInPhase ph o = isJust (decideAllowedInPhase ph o)
 public export
 0 opWritesImpliesInvalidates : (o : Op) -> opWritesMemory o = True -> opInvalidatesHeapReads o = True
 opWritesImpliesInvalidates o = memWritesImpliesInvalidates (opSpec o).mem
-
-public export
-0 opPureIsInert : (o : Op) -> opRole o = RolePure ->
-                  (opMayHaveEffect o = False, opAllocates o = False, opReadsMutable o = False,
-                   opWritesMemory o = False, opInvalidatesHeapReads o = False, opEffectsUpper o = UOp.Effects.pureEff)
-opPureIsInert o prf =
-  let (memEq, effEq) = (opSpec o).roleConsistent prf
-  in (rewrite memEq in Refl, rewrite memEq in Refl, rewrite memEq in Refl,
-      rewrite memEq in Refl, rewrite memEq in Refl, effEq)

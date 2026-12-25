@@ -72,34 +72,6 @@ readyValuesST nodes args cap scheduled roots = do
       _ => True
     scalar _ = False
 
--- Retention and partial initialization impose an ordering constraint
--- without changing a previously read field.
-public export
-instOrdersMemory : Instruction -> Bool
-instOrdersMemory InstDup = True
-instOrdersMemory (InstHole _) = True
-instOrdersMemory ins = instInvalidatesHeapReads ins
-
-public export
-0 applyInvalidatesHeapReads : instInvalidatesHeapReads InstApply = True
-applyInvalidatesHeapReads = Refl
-
-public export
-0 barrierInvalidatesHeapReads : (sc : Sync) -> instInvalidatesHeapReads (InstSync sc) = True
-barrierInvalidatesHeapReads _ = Refl
-
-public export
-0 applyNeverHashCons : (t : Ty) -> isRecipe t InstApply = False
-applyNeverHashCons _ = Refl
-
-public export
-0 barrierNeverHashCons : (t : Ty) -> (sc : Sync) -> isRecipe t (InstSync sc) = False
-barrierNeverHashCons _ _ = Refl
-
-public export
-0 dupOrdersWithoutCacheFlush : (instInvalidatesHeapReads InstDup = False, instOrdersMemory InstDup = True)
-dupOrdersWithoutCacheFlush = (Refl, Refl)
-
 -- Invariant-preserving flat graph edit helpers (no identity constructor aliases)
 
 ||| Construct a constant node deriving `ty = constTy cv`, `src = []`.

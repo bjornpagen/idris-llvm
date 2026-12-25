@@ -23,10 +23,6 @@ import UOp.Types
 %hide Prelude.(>>)
 %default total
 
-public export
-0 applyNeverEliminable : canEliminate (localEffects InstApply) = False
-applyNeverEliminable = Refl
-
 ||| A pass can consult a snapshot or decline to delete calls. There is no
 ||| callback for manufacturing an optimistic answer when information is absent.
 export
