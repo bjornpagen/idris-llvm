@@ -654,12 +654,6 @@ perrorRaw (CaseCompile fc n UnknownType)
     = pure $ errorDesc (reflow "Can't infer type to match in"
        <++> code (pretty0 !(prettyName n)) <+> dot)
         <+> line <+> !(ploc fc)
-perrorRaw (CaseCompile fc n (NotFullyApplied cn))
-    = pure $ errorDesc ("Constructor" <++> code (pretty0 cn) <++> reflow "is not fully applied.")
-         <+> line <+> !(ploc fc)
-perrorRaw (CaseCompile fc n (MatchErased (_ ** (env, tm))))
-    = pure $ errorDesc (reflow "Attempt to match on erased argument" <++> code !(pshow env tm) <++> "in"
-        <++> code (pretty0 !(prettyName n)) <+> dot) <+> line <+> !(ploc fc)
 perrorRaw (BadDotPattern fc env reason x y)
     = pure $ errorDesc (reflow "Can't match on" <++> code !(pshow env x)
         <++> parens (pretty reason) <+> dot) <+> line <+> !(ploc fc)

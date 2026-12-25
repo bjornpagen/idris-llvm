@@ -34,8 +34,6 @@ data TTCErrorMsg
 public export
 data CaseError = DifferingArgNumbers
                | DifferingTypes
-               | MatchErased (vars ** (Env Term vars, Term vars))
-               | NotFullyApplied Name
                | UnknownType
 
 public export

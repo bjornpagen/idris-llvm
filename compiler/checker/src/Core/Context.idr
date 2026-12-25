@@ -896,27 +896,6 @@ HasNames Covering where
       = NonCoveringCall <$> traverse (indexedNameM gam) ns
 
 export
-HasNames CaseError where
-  full gam DifferingArgNumbers = pure DifferingArgNumbers
-  full gam DifferingTypes = pure DifferingTypes
-  full gam (MatchErased (vs ** (rho, t))) = do
-    rho <- full gam rho
-    t <- full gam t
-    pure (MatchErased (vs ** (rho, t)))
-  full gam (NotFullyApplied n) = NotFullyApplied <$> full gam n
-  full gam UnknownType = pure UnknownType
-
-  resolved gam DifferingArgNumbers = pure DifferingArgNumbers
-  resolved gam DifferingTypes = pure DifferingTypes
-  resolved gam (MatchErased (vs ** (rho, t))) = do
-    rho <- resolved gam rho
-    t <- resolved gam t
-    pure (MatchErased (vs ** (rho, t)))
-  resolved gam (NotFullyApplied n) = NotFullyApplied <$> resolved gam n
-  resolved gam UnknownType = pure UnknownType
-
-
-export
 HasNames Warning where
   full gam (ParserWarning fc x) = pure (ParserWarning fc x)
   full gam (UnreachableClause fc rho s) = UnreachableClause fc <$> full gam rho <*> full gam s
@@ -1013,7 +992,7 @@ onNamesError to gam (AlreadyDefined fc n) = AlreadyDefined fc <$> naming to gam 
 onNamesError to gam (NotFunctionType fc rho s) = NotFunctionType fc <$> naming to gam rho <*> naming to gam s
 onNamesError to gam (RewriteNoChange fc rho s t) = RewriteNoChange fc <$> naming to gam rho <*> naming to gam s <*> naming to gam t
 onNamesError to gam (NotRewriteRule fc rho s) = NotRewriteRule fc <$> naming to gam rho <*> naming to gam s
-onNamesError to gam (CaseCompile fc n x) = CaseCompile fc <$> naming to gam n <*> naming to gam x
+onNamesError to gam (CaseCompile fc n x) = CaseCompile fc <$> naming to gam n <*> pure x
 onNamesError to gam (MatchTooSpecific fc rho s) = MatchTooSpecific fc <$> naming to gam rho <*> naming to gam s
 onNamesError to gam (BadDotPattern fc rho x s t)
   = BadDotPattern fc <$> naming to gam rho <*> pure x <*> naming to gam s <*> naming to gam t
