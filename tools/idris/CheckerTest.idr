@@ -1,17 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| Automated unified checker & TTC soundness test suite wired into `./dev test`.
-|||
-||| Verifies:
-|||  1. T02 five-step fixed-timestamp transitive public import (`Leaf -> Via -> Main`)
-|||  2. Backward, future, and equal-length fixed-timestamp edits vs cold oracle
-|||  3. Valid -> invalid -> valid root and transitive edit recovery (no stale TTC)
-|||  4. Option sensitivity (`--total`, `--no-prelude`) without touching source files
-|||  5. Corrupt (mid-file byte flip), truncated, and old-format TTC recovery
-|||  6. Parity across `--check`, `--interface`, `--emit=request`, `--build-pkg`,
-|||     plus zero disk TTC writes during draft `--check` and `--interface`
-|||  7. Deleted import and moved/shadowed resolution invalidation
-|||  8. Leaf edit sparing unrelated sibling module on warm rebuild
+||| Source changes, cache integrity and draft isolation on a public import chain.
 module CheckerTest
 
 import Contracts.Process
@@ -104,12 +93,18 @@ testT02FixedAndSkewedTimestamps budget cli tmp = inDir tmp "t02" $ \dir =>
       True <- expectReq budget cli "t02" dir ["--total"] pred desc | False => pure False
       go dir rest
 
--- 3. Corrupt mid-file byte flip (preserving exact file size!), truncated TTC, old-format TTC
+-- A private build has one interface generation. Never mutate a guessed path.
+interfaceDir : String -> IO String
+interfaceDir dir = do
+  let root = dir ++ "/out.uir.idris-build/ttc"
+  Right [version] <- listDir root | _ => die ("expected one interface generation in " ++ root)
+  pure (root ++ "/" ++ version ++ "/")
+
 testCorruptAndTruncatedTtc : Budget -> List String -> String -> IO Bool
 testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   writeT02 dir "1" "1"
   True <- expectReq budget cli "corrupt" dir ["--total"] (\rc, _ => rc == 0) "initial build failed" | False => pure False
-  let viaTtc = dir ++ "/out.uir.idris-build/ttc/12026122400/Via.ttc"
+  let viaTtc = !(interfaceDir dir) ++ "Via.ttc"
   True <- exists viaTtc | False => issue "corrupt" ("expected TTC at " ++ viaTtc)
   -- (a) Truncate Via.ttc -> must rebuild cleanly and still catch invalid Leaf=2!
   writeStr viaTtc "TT2short"
@@ -118,13 +113,18 @@ testCorruptAndTruncatedTtc budget cli tmp = inDir tmp "corrupt" $ \dir => do
   -- Rebuild valid state 1=1
   writeT02 dir "1" "1"
   True <- expectReq budget cli "corrupt" dir ["--total"] (\rc, _ => rc == 0) "valid rebuild failed" | False => pure False
-  -- (b) Flip a byte near the end of Via.ttc WITHOUT changing file size -> digest check MUST catch it & rebuild!
-  Right buf <- createBufferFromFile viaTtc | Left err => issue "corrupt" ("read viaTtc: " ++ show err)
-  sz <- rawSize buf
-  True <- pure (sz > 100) | False => issue "corrupt" ("unexpected small viaTtc size " ++ show sz)
-  setBits8 buf (sz - 4) (!(getBits8 buf (sz - 4)) + 1)
-  Right () <- writeBufferToFile viaTtc buf sz | Left (err, _) => issue "corrupt" ("write flipped viaTtc: " ++ show err)
-  expectReq budget cli "corrupt" dir ["--total"] (\rc, _ => rc == 0) "mid-file byte flip was not cleanly recovered"
+  -- Change the version after the TT2 marker, then the payload. Successful
+  -- compilation alone cannot distinguish a repair from a skipped read.
+  good <- bytes viaTtc
+  let sz : Int = cast (length good)
+  when (sz <= 100) (die "short Via.ttc")
+  for_ [4, sz - 4] $ \i => do
+    Right buf <- createBufferFromFile viaTtc | Left err => die (show err)
+    setBits8 buf i (!(getBits8 buf i) + 1)
+    Right () <- writeBufferToFile viaTtc buf sz | Left (err, _) => die (show err)
+    Right (0, _) <- compileReq budget cli dir ["--total"] | _ => die "corrupt Via.ttc rebuild failed"
+    unless (!(bytes viaTtc) == good) (die ("Via.ttc not restored at " ++ show i))
+  pure True
 
 -- 4. Option sensitivity (--total, --no-prelude) without touching source timestamps
 testOptionSensitivity : Budget -> List String -> String -> IO Bool
@@ -159,9 +159,9 @@ testDeletedImport : Budget -> List String -> String -> IO Bool
 testDeletedImport budget cli tmp = inDir tmp "delimp" $ \dir => do
   writeT02 dir "1" "1"
   True <- expectReq budget cli "delimp" dir ["--total"] (\rc, _ => rc == 0) "initial build failed" | False => pure False
-  ignore (removeFile (dir ++ "/Leaf.idr"))
-  ignore (removeFile (dir ++ "/out.uir.idris-build/ttc/12026122400/Leaf.ttc"))
-  expectReq budget cli "delimp" dir ["--total"] (\rc, _ => rc /= 0) "deleted Leaf module was still accepted via stale Via/Main TTC!"
+  Right () <- removeFile (dir ++ "/Leaf.idr") | Left err => issue "delimp" (show err)
+  Right () <- removeFile (!(interfaceDir dir) ++ "Leaf.ttc") | Left err => issue "delimp" (show err)
+  expectReq budget cli "delimp" dir ["--total"] (\rc, m => rc == 3 && isInfixOf "Leaf" m) "expected missing Leaf"
 
 -- 7. Resident snapshot checker adversarial suite against hosted checker packages
 export
