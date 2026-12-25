@@ -10,7 +10,6 @@ import Data.List1
 import Data.Maybe
 import Data.Nat
 import Data.Nat.Order.Properties
-import Data.SortedMap
 import Data.String
 
 import Parser.Lex
@@ -22,6 +21,7 @@ import Typecomb.Direct
 import Typecomb.Lex.Swar
 import System
 import System.Directory
+import System.Escape
 import System.File
 
 import Libraries.Data.StringMap
@@ -894,30 +894,45 @@ buildPackage file bindings = do
       cwd <- getWorkingDir
       pure (pkg, Just (MkPackageProgram entry (cwd </> source) (cwd </> out </> exe)))
 
--- An executable may also list its main among the exported modules. Only
--- the first occurrence of a module contributes an installed interface.
-install : PkgDesc -> String -> String -> String -> Core ()
-install pkg src libDir ttcDir = do
-  Right _ <- coreLift (mkdirAll libDir) | Left err => throw (FileErr libDir err)
-  let names = foldl (\m, (n, _) => SortedMap.insert n () m) SortedMap.empty (packageModules pkg)
-  traverse_ (copyInterface . fst) (SortedMap.toList names)
-  let pkgFile = libDir </> pkg.name <.> "ipkg"
-  coreLift $ putStrLn $ "Installing package file for \{pkg.name} to \{libDir}"
-  let metadata = the (PkgDesc -> PkgDesc)
-                    { depends := pkg.depends, version := pkg.version } (initPkgDesc pkg.name)
-  let pkgStr = show (pretty metadata)
-  Right () <- coreLift (writeFile pkgFile pkgStr) | Left err => throw (FileErr pkgFile err)
-  pure ()
+-- A package is one folder of interfaces, written whole to `staged` and then
+-- renamed into place, so a refused install leaves the one before it as it was
+-- and a module no longer in the package goes with the old folder. The old one
+-- is moved into `staged` first: a crash between the two renames leaves it
+-- there and no package installed, until the package is installed again.
+install : PkgDesc -> (src, libDir, ttcDir, staged : String) -> Core ()
+install pkg src libDir ttcDir staged = do
+  coreLift $ putStrLn "Installing \{pkg.name} to \{libDir}"
+  sh """
+    for d in "$L" "$T"; do [ ! -L "$d" ] && { [ ! -e "$d" ] || [ -d "$d" -a -w "$d" ]; } || exit 1; done
+    [ -z "$(find "$T" -type d ! -perm -u+w -o ! -type d ! -name '*.ttc' 2>/dev/null)" ] &&
+    /bin/mkdir -p "$L" && /bin/mkdir "$S" "$S/ttc"
+    """
+  done <- breakpointCore $ do
+    traverse_ (copyInterface . fst) (packageModules pkg)
+    writeFile (staged </> "ipkg") (installedDesc pkg)
+    sh """
+      /bin/mv -f "$S/ipkg" "$L/"\{escapeArg pkg.name}.ipkg && { [ ! -e "$T" ] || /bin/mv "$T" "$S/old"; } &&
+      { /bin/mv "$S/ttc" "$T" || { /bin/mv "$S/old" "$T"; false; }; }
+      """
+  ignore $ breakpointCore $ sh """
+    { [ -e "$T" ] || [ ! -e "$S/old" ]; } && /bin/rm -rf "$S"; /bin/rmdir "$L" 2>/dev/null
+    """
+  either throw pure done
   where
+    sh : String -> Core ()
+    sh cmd = do
+      Right proc <- coreLift (popen "L=\{escapeArg libDir}; T=\{escapeArg ttcDir}; S=\{escapeArg staged}\n\{cmd}" Read)
+        | Left err => throw (FileErr ttcDir err)
+      0 <- coreLift (pclose proc)
+        | _ => throw (UserError "cannot replace \{ttcDir}: is it a link, not writable, or holding other files?")
+      pure ()
+
     copyInterface : ModuleIdent -> Core ()
     copyInterface ns = do
       let file = ModuleIdent.toPath ns <.> "ttc"
-      let source = src </> file
-      let dest = ttcDir </> file
-      let Just (dir, _) = splitParent dest | Nothing => throw (UserError ("Invalid path " ++ dest))
-      Right _ <- coreLift (mkdirAll dir) | Left err => throw (FileErr dir err)
-      coreLift (putStrLn ("Installing " ++ source ++ " to " ++ dir))
-      Right _ <- coreLift (copyFile source dest) | Left (err, _) => throw (FileErr dest err)
+          dest = staged </> "ttc" </> file
+      Right _ <- coreLift (mkdirAll (maybe "" fst (splitParent dest))) | Left err => throw (FileErr dest err)
+      Right _ <- coreLift (copyFile (src </> file) dest) | Left (err, _) => throw (FileErr (src </> file) err)
       pure ()
 
 -- Resolve paths in the package directory. The driver publishes the
@@ -925,10 +940,8 @@ install pkg src libDir ttcDir = do
 export
 prepareInstall : {auto c : Ref Ctxt Defs} -> PkgDesc -> Core (Core ())
 prepareInstall pkg = do
-  build <- ttcBuildDirectory
-  let lib = installDir pkg
+  src <- [| getWorkingDir </> ttcBuildDirectory |]
   stage <- fromMaybe "" <$> coreLift (getEnv "DESTDIR")
-  cwd <- getWorkingDir
-  dest <- libInstallDirectory lib
-  ttc <- ttcInstallDirectory lib
-  pure (install pkg (cwd </> build) (stage ++ dest) (stage ++ ttc))
+  dest <- (stage ++) <$> libInstallDirectory (installDir pkg)
+  ttc <- (stage ++) <$> ttcInstallDirectory (installDir pkg)
+  pure (install pkg src dest ttc (dest </> ".new.\{show !(coreLift getPID)}"))

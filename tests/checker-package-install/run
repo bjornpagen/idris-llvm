@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (c) 2026 Bjorn Pagen
+# What a later build finds after a package is installed, replaced or refused.
+set -eu
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/package-install.XXXXXX")
+trap 'rc=$?; [ "$rc" = 0 ] || cat "$tmp/log" >&2; rm -rf "$tmp"' EXIT
+std=$(echo "$IDRIS_LLVM_PREFIX"/idris2-*)
+at=$tmp/pre/${std##*/}
+# pkg ACTION NAME DEPENDS LINE [MODULE...]: LINE is the body of each module.
+pkg() {
+  act=$1 dir=$tmp/$2 line=$4
+  mkdir -p "$dir"
+  printf '%s\n' "package $2" "depends = base$3" > "$dir/$2.ipkg"
+  shift 4
+  [ "$#" = 0 ] || echo "modules = $(echo "$*" | tr ' ' ,)" >> "$dir/${dir##*/}.ipkg"
+  for m; do printf '%s\n' "module $m" "$line" > "$dir/$m.idr"; done
+  "${IDRIS_LLVM_TIMEOUT:-timeout}" 60 "$IDRIS_LLVM_COMPILER" --prefix "$tmp/pre" --package-path "$std" \
+    "--$act-pkg" "$dir/${dir##*/}.ipkg" > "$tmp/log" 2>&1
+}
+refused() { want=$1; shift; ! pkg "$@" && grep -q "$want" "$tmp/log"; }
+
+pkg install a '' '' A Extra
+pkg build user ', a' 'import Extra' User
+pkg install a '' '' A
+refused 'Extra not found' build user ', a' 'import Extra' User
+ttc=$(basename "$at"/a-0/*/)
+mkdir "$at/a-0/$ttc/B.ttc"
+echo mine > "$at/a-0/$ttc/B.ttc/keep"
+cp -R "$at" "$tmp/before"
+refused a-0 install a '' 'data T = MkT' A B
+diff -r "$at" "$tmp/before"
+pkg install all ', a' ''
+pkg build user ', all' 'import A' User
+echo 'installs replace whole packages'

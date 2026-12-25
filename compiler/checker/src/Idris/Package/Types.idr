@@ -6,11 +6,10 @@ import Core.Core
 import Core.FC
 import Core.Name.Namespace
 import Data.List
+import Data.List1
 import Data.Maybe
 import Data.String
 import Idris.Version
-import Parser.Lexer.Property
-import Libraries.Text.PrettyPrint.Prettyprinter
 
 %default total
 
@@ -23,10 +22,6 @@ data PkgVersion = MkPkgVersion (List1 Nat)
 export
 Show PkgVersion where
   show (MkPkgVersion vs) = showSep "." (map show (forget vs))
-
-export
-Pretty Void PkgVersion where
-  pretty = pretty . show
 
 export
 Eq PkgVersion where
@@ -63,22 +58,6 @@ Show PkgVersionBounds where
 
       upperBounds : Maybe String
       upperBounds = p.upperBound <&> \v => (if p.upperInclusive then "<= " else "< ") ++ show v
-
-export
-Pretty Void PkgVersionBounds where
-  pretty (MkPkgVersionBounds lowerBound lowerInclusive upperBound upperInclusive)
-      = concatWith (surround " && ") $
-          catMaybes [ bounds True lowerInclusive lowerBound
-                    , bounds False upperInclusive upperBound
-                    ]
-    where
-      operator : (greater : Bool) -> (inclusive : Bool) -> Doc Void
-      operator greater inclusive = pretty $ the String
-        (if greater then ">" else "<") ++ (if inclusive then "=" else "")
-
-      bounds : (greater : Bool) -> (inclusive : Bool) -> Maybe PkgVersion -> Maybe (Doc Void)
-      bounds greater inclusive Nothing = Nothing
-      bounds greater inclusive (Just v) = Just $ operator greater inclusive <++> pretty v
 
 export
 anyBounds : PkgVersionBounds
@@ -129,10 +108,6 @@ record Depends where
   pkgname : String
   pkgbounds : PkgVersionBounds
 
-export
-Pretty Void Depends where
-  pretty dep = pretty dep.pkgname <+> pretty dep.pkgbounds
-
 ------------------------------------------------------------------------------
 -- Package description
 
@@ -162,63 +137,13 @@ initPkgDesc pname
                 Nothing Nothing Nothing Nothing Nothing Nothing Nothing
                 [<]
 
+||| The description an installed package keeps, as the `.ipkg` reader takes it.
 export
-Pretty Void PkgDesc where
-  pretty desc = vcat
-    [ named PropPackage <++> pretty desc.name
-    , verField PropVersion desc.version
-
-    , comment "the Idris2 version required (e.g. langversion >= 0.5.1)"
-    , verSeqField PropLangVersion desc.langversion
-
-    , comment  "packages to add to search path"
-    , seqField PropDepends desc.depends
-
-    , comment "modules to install"
-    , seqField PropModules (fst <$> desc.modules)
-
-    , comment "main file (i.e. file to load at REPL)"
-    , field PropMain (map (pretty . fst) desc.mainmod)
-    , strField PropExecutable desc.executable
-
-    , strField PropOpts (snd <$> desc.options)
-    , strField PropSourceDir desc.sourcedir
-    , strField PropDataDir desc.datadir
-    , strField PropBuildDir desc.builddir
-    , strField PropOutputDir desc.outputdir
-    ]
-
+installedDesc : PkgDesc -> String
+installedDesc pkg = unlines $ "package \{pkg.name}" :: catMaybes
+    [ ("version = " ++) . show <$> pkg.version
+    , guard (not (null pkg.depends)) $> "depends = " ++ joinBy ", " (map dependency pkg.depends) ]
   where
-
-    comment : String -> Doc Void
-    comment str = hardline <+> "--" <++> pretty str
-
-    -- A property as the description writes it, the spelling the lexer
-    -- reads back (`propertyOfBuf`).
-    named : Property -> Doc Void
-    named p = pretty (propertySpelling p)
-
-    field : {default True printEquals : Bool} -> Property -> Maybe (Doc Void) -> Doc Void
-    field {printEquals} p Nothing = hsep $ catMaybes
-      [ Just $ "--"
-      , Just $ named p
-      , (guard printEquals *> Just equals) ]
-    field {printEquals} p (Just d) = hsep $ catMaybes
-      [ Just $ named p
-      , (guard printEquals *> Just equals)
-      , Just d ]
-
-    verField : Property -> Maybe PkgVersion -> Doc Void
-    verField p = field p . map pretty
-
-    verSeqField : Property -> Maybe PkgVersionBounds -> Doc Void
-    verSeqField p = field {printEquals=False} p . map pretty
-
-    strField : Property -> Maybe String -> Doc Void
-    strField p = field p . map (dquotes . pretty)
-
-    seqField : Pretty Void a => Property -> List a -> Doc Void
-    seqField p [] = hsep [ pretty "--", named p, equals ]
-    seqField p xs = named p
-                <++> equals
-                <++> align (group (vsep (punctuate comma (map pretty xs))))
+    dependency : Depends -> String
+    dependency (MkDepends name (MkPkgVersionBounds Nothing _ Nothing _)) = name
+    dependency (MkDepends name bounds) = "\{name} \{show bounds}"

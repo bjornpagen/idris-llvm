@@ -185,15 +185,9 @@ buildSeed cfg plan action = do
 -- declared sources in an empty directory and replace the installation.
 install : Environment -> String -> IO ()
 install cfg name = do
-  info <- packageInfo (manifest name)
-  suffix <- packageDir cfg name info
-  let stage = cfg.scratch ++ "/install"
-      dest = nativeStore cfg ++ suffix
-  source <- projectFile cfg !(readSources name info)
-  exec cfg ["mkdir","-p",nativeStore cfg ++ "/" ++ cfg.api]
+  source <- projectFile cfg !(readSources name !(packageInfo (manifest name)))
   exec cfg [compiler cfg,"--prefix",nativeStore cfg,"--install-pkg",source]
-  verify dest name
-  exec cfg ["rm","-rf",stage]
+  exec cfg ["rm","-rf",cfg.scratch ++ "/install"]
 
 execute : Environment -> Product -> IO ()
 execute cfg Configure = exec cfg ["sh","tools/verify-pins.sh","llvm","sysroot"]
